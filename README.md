@@ -35,7 +35,7 @@
 
 请以`D:\project\Avenlo`作为项目入口，正式源码/构建工作目录为`D:\project\Avenlo\dsh`。外层保留产品规则、计划和研究资料，内层沿用官方Git工作区与完整目录；后续直接在该源码基础上改造。源码自带MIT许可、锁文件、Electron桌面包和Windows打包入口；命令存在不代表已构建通过。
 
-GitHub使用整个Avenlo作为仓库根，`dsh/`保存实际文件，不是子模块。云端按实际检出目录定位，先读取根AGENTS/EXECPLAN，再进入`dsh/`；本机内部Git目录不会随项目上传。目标仓库为`Hapibit/Avenlo`，私有发布状态以实际远端核对为准。
+已上传到[私有仓库Hapibit/Avenlo](https://github.com/Hapibit/Avenlo)。整个Avenlo作为仓库根，`dsh/`保存实际文件，不是子模块。云端按实际检出目录定位，先读取根AGENTS/EXECPLAN，再进入`dsh/`；本机内部Git目录不会随项目上传。GitHub上传完成不代表Codex云端环境已经建立或任务已经启动。
 
 ## 待验证
 
