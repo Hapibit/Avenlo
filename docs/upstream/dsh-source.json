@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "source": "https://github.com/deepseek-ai/deepseek-harness.git",
+  "tag": "dsh-v0.2.1-rc.5",
+  "commit": "b830ec950faba0a46dda564be3e2d854afed94f1",
+  "tree": "83b5907ce7d490eaafc7f5acadb81876b25bb77a",
+  "checkoutPath": "dsh",
+  "checkoutMode": "detached",
+  "shallow": true,
+  "trackedFiles": 16353,
+  "license": "MIT",
+  "licenseFile": "dsh/LICENSE",
+  "licenseSha256": "EBB4F09972AEE8608BE255DEBAF78451A68E95C290F55C240DEC2ECFA16EA6BE",
+  "packageManager": "pnpm@11.28.5",
+  "nodeEngines": "^22.19.0 || >=24.0.0",
+  "verifiedAtUtc": "2026-11-09T16:58:49Z",
+  "verification": {
+    "officialTagMatches": true,
+    "packageVersionMatches": true,
+    "workingTreeClean": true,
+    "gitFsckPassed": true
+  },
+  "execution": {
+    "dependenciesInstalled": false,
+    "projectScriptsExecuted": false,
+    "servicesStarted": false
+  }
+}
