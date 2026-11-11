@@ -1,0 +1,34 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/core/plugin-state/README.md
+/:
+  en: a8a4096a4ddea23c
+  zh: f5403f4cbed3c536
+/deepseek-ai-dsh-plugin-state:
+  en: 48c9b6d983ee0bef
+  zh: 8f6aa096c18ecfaf
+/deepseek-ai-dsh-plugin-state/summary:
+  en: fe881a8d4d608575
+  zh: 9ea78896f4ab0a3c
+/deepseek-ai-dsh-plugin-state/domain-handles:
+  en: c800a653f5b6d6bb
+  zh: 58539a46a88f0c3a
+/deepseek-ai-dsh-plugin-state/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-plugin-state/model-experience/current-state:
+  en: e888c30254dcdf7e
+  zh: 28e6c8c2415c96f6
+/deepseek-ai-dsh-plugin-state/model-experience/current-state/what-the-model-sees:
+  en: c0508e4e39702f0b
+  zh: 02f371bd801c1dd7
+/deepseek-ai-dsh-plugin-state/model-experience/current-state/token-effect:
+  en: 9743f2921d7ddb40
+  zh: bc34bf2800cb291c
+/deepseek-ai-dsh-plugin-state/model-experience/current-state/kv-cache-effect:
+  en: 8bb900ba7ce0da87
+  zh: a678753beb75dae8
+/deepseek-ai-dsh-plugin-state/known-limitations-and-deferred-work:
+  en: 1ba3b5a2b94661c5
+  zh: 79099652de5f7acb

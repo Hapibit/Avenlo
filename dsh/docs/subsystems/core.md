@@ -6,6 +6,8 @@ The **core** subsystem is [`packages/core`](../../packages/core/README.md) — t
 
 ## The spine, package by package
 
+`plugin-state` owns current domain values outside Session history. Its public `register(domain, options?)` returns one fiber-owned `DomainHandle` with `write/read/clear`; another fiber cannot claim the same domain and scope. `DomainScope` is global or a specific Session, and `DomainOptions.maxBytes` bounds the whole serialized entry at write time. Only the service's required `systemPrompt.context()` provider projects the complete applicable state; it adds no fields to `AssembleContext` and no dependency to agent or Loop. See the [package contract](../../packages/core/plugin-state/README.md).
+
 A turn flows through the six packages in one loop: the driver in [`agent-loop`](../../packages/core/agent-loop) claims a queued prompt, opens a turn on the [session log](session.md) (`ctx.sessions`), assembles the request prefix through [system-prompt](system-prompt.md) (`ctx.systemPrompt`) and derives history from the log, streams the model response through the [LLM seam](llm-streaming.md), dispatches tool calls through the [tool registry](tools.md) (`ctx.tools`), and appends every model-visible fact back onto the log before the next step derives from it. The conversation vocabulary the loop moves — `Message`, `ContentBlock`, `StreamChunk`, the model request — is declared by [`packages/llm`](../../packages/llm/README.md) and documented on [llm-streaming.md](llm-streaming.md).
 
 | Package | Owns | Page |

@@ -26,6 +26,7 @@ Use the core packages to build or extend an agent that records durable session h
 |---|---|---|
 | [`scope/`](scope/README.md) | Scoped registration and event routing that isolate one agent's contributions | library — no ctx key |
 | [`session/`](session/README.md) | The append-only session event log every agent's history derives from | `ctx.sessions` |
+| [`plugin-state/`](plugin-state/README.md) | Fiber-owned current domain state, projected through required logical-model context | `ctx.pluginState` |
 | [`system-prompt/`](system-prompt/README.md) | System-prompt assembly from ordered sections, tool schemas, and variables | `ctx.systemPrompt` |
 | [`tools/`](tools/README.md) | The tool registry and guarded execution pipeline the loop dispatches through | `ctx.tools` |
 | [`agent-tool-presentation/`](agent-tool-presentation/README.md) | Per-agent tool-presentation selector for presets | no ctx key |

@@ -23,7 +23,7 @@ declare module '@deepseek-ai/cordis' {
      * A supplied signal controls only this explicit assembly request and must not
      * be retained to control later turns. A registered complete section is
      * restored after this waterfall, so listeners cannot add to or replace
-     * that scope's system prompt.
+     * that scope's ordinary system prompt. Registered teaching text is preserved separately.
      * @param assembly - the mutable assembly built from registered providers.
      * @param context - the caller's per-assembly context.
      * @mode waterfall
@@ -69,7 +69,8 @@ export interface PromptSection {
   /**
    * Treat this contribution as the complete system prompt. Assembly still
    * runs the cooperative waterfall so tools, contexts, and variables can be
-   * resolved, then restores this exact section as the sole prompt section.
+   * resolved, then restores this exact ordinary section. A registered teaching policy
+   * remains before it.
    * More than one effective complete section makes assembly fail.
    */
   readonly complete?: boolean
@@ -130,6 +131,7 @@ export interface PromptAssembly {
 
 const SECTION_ORDERS = {
   HARNESS_IDENTITY: -1000,
+  TEACHING_POLICY: -500,
   DEPLOYMENT_PERSONA_PREFIX: 0,
   PLAN_POLICY: 500,
   TEAM_POLICY: 600,
@@ -191,6 +193,9 @@ export const PERSONA_PREFIX_SECTION = 'deployment:persona-prefix'
 
 /** Deployment persona suffix section name shared by global and scoped contributions. */
 export const PERSONA_SUFFIX_SECTION = 'deployment:persona-suffix'
+
+/** 已注册教学规则的固定名称；其原文在 waterfall 和 complete 裁决后恢复。 */
+export const TEACHING_POLICY_SECTION = 'teaching:policy'
 
 /** Valid variable names: how they are written between the braces. */
 const VARIABLE_NAME = /^[a-z][a-z0-9_]*$/
@@ -441,6 +446,7 @@ export class SystemPrompt extends Service {
     () => { this.ctx.emit('system-prompt/change') },
   )
   private readonly toolOrder: string[] | undefined
+  private readonly requiredContextSources = new WeakMap<PromptAssembly, ReadonlySet<string>>()
 
   constructor(ctx: Context, config: Config) {
     super(ctx, 'systemPrompt')
@@ -575,6 +581,8 @@ export class SystemPrompt extends Service {
    * suppression removes optional contexts, and missing required registrations
    * are restored in registry order. Sections, tools, and interpolation variables
    * retain the accepted assembly; their providers and waterfall do not rerun.
+   * Required registrations removed since assembly are discarded, rather than
+   * being retained as waterfall-only facts.
    * @param assembly - accepted assembly for this scope and step.
    * @param context - the same scope and current plugin-defined assembly fields.
    * @returns the accepted assembly with current runtime-context provider text.
@@ -584,10 +592,12 @@ export class SystemPrompt extends Service {
     const suppressed = !this.layers.global.runtimeContextSuppressors.isEmpty()
       || this.layers.chainLayers(context.scope).some(layer => !layer.runtimeContextSuppressors.isEmpty())
     const required = new Map([...providers].filter(([, entry]) => entry.required === true))
+    const originalRequired = this.requiredContextSources.get(assembly)
     const contexts: AssembledContext[] = []
     for (const accepted of assembly.contexts) {
       const provider = providers.get(accepted.name)
       required.delete(accepted.name)
+      if (provider === undefined && originalRequired?.has(accepted.name)) continue
       if (suppressed && provider?.required !== true) continue
       contexts.push(provider === undefined ? accepted : resolveContext(provider, context))
     }
@@ -598,7 +608,15 @@ export class SystemPrompt extends Service {
       })
       contexts.splice(index < 0 ? contexts.length : index, 0, resolveContext(provider, context))
     }
-    return { ...assembly, contexts }
+    return this.trackRequiredContexts({ ...assembly, contexts }, providers)
+  }
+
+  /** 保留注册来源而不保留状态副本，以便下一次刷新识别已卸载的 required provider。 */
+  private trackRequiredContexts(assembly: PromptAssembly, providers: ReadonlyMap<string, PromptContext>): PromptAssembly {
+    this.requiredContextSources.set(assembly, new Set([...providers]
+      .filter(([, provider]) => provider.required === true)
+      .map(([name]) => name)))
+    return assembly
   }
 
   /**
@@ -606,7 +624,7 @@ export class SystemPrompt extends Service {
    * canonical ordering, then run the assembly waterfall. Scoped sections and
    * variables shadow globals. The returned waterfall value is authoritative
    * except that an effective complete section is restored afterwards as the
-   * sole prompt section.
+   * sole ordinary prompt section; a registered teaching policy is restored ahead of it.
    * @param context - the optional scope and plugin-defined assembly fields.
    * @returns the post-waterfall assembly with any complete prompt enforced.
    */
@@ -655,6 +673,7 @@ export class SystemPrompt extends Service {
       throw new Error(`multiple complete prompt sections are active: ${completeSections.map(section => JSON.stringify(section.name)).join(', ')}`)
     }
     let completeSection: AssembledSection | undefined
+    let teachingSection: AssembledSection | undefined
     const sections = sectionDefinitions
       .map((section) => {
         const assembled = {
@@ -663,6 +682,7 @@ export class SystemPrompt extends Service {
           ...section.interpolate !== undefined ? { interpolate: section.interpolate } : {},
         }
         if (section.complete === true) completeSection = { ...assembled }
+        if (section.name === TEACHING_POLICY_SECTION) teachingSection = { ...assembled }
         return assembled
       })
     const assembly: PromptAssembly = {
@@ -678,13 +698,24 @@ export class SystemPrompt extends Service {
       scopeTarget(this, scope), 'system-prompt/assemble', assembly, context,
       () => Promise.resolve(assembly),
     )
-    if (completeSection === undefined && !runtimeContextSuppressed) return transformed
+    if (completeSection === undefined && !runtimeContextSuppressed && teachingSection === undefined) return this.trackRequiredContexts(transformed, contextByName)
     const requiredContexts = new Set([...contextByName.values()].filter(entry => entry.required === true).map(entry => entry.name))
-    return {
+    const accepted = {
       ...transformed,
       sections: completeSection === undefined ? transformed.sections : [completeSection],
       contexts: runtimeContextSuppressed ? transformed.contexts.filter(entry => requiredContexts.has(entry.name)) : transformed.contexts,
     }
+    if (teachingSection === undefined) return this.trackRequiredContexts(accepted, contextByName)
+    const ordinary = accepted.sections.filter(section => section.name !== TEACHING_POLICY_SECTION)
+    const identity = completeSection === undefined ? ordinary.find(section => section.name === 'harness:identity') : undefined
+    return this.trackRequiredContexts({
+      ...accepted,
+      sections: [
+        ...identity === undefined ? [] : [identity],
+        teachingSection,
+        ...ordinary.filter(section => section !== identity),
+      ],
+    }, contextByName)
   }
 }
 

@@ -1,0 +1,13 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/avenlo/README.md
+/:
+  en: 4563c894780ec4b2
+  zh: 480e48d63ee389f1
+/avenlo-product-packages:
+  en: 6babedb1679baa97
+  zh: d4d90228c52854d4
+/avenlo-product-packages/summary:
+  en: a4229c6ead348aa7
+  zh: 77119d23406e8b96

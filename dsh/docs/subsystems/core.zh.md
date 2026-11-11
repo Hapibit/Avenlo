@@ -6,6 +6,8 @@
 
 ## 主干逐包速览
 
+`plugin-state` 在 Session 历史之外拥有各域当前值。公开的 `register(domain, options?)` 返回属于一个 fiber 的 `DomainHandle`，只有 `write/read/clear`；其他 fiber 不能抢占同域同作用域。`DomainScope` 为全局或具体 Session，`DomainOptions.maxBytes` 在写入时限制整个序列化条目。只有该服务注册的必需 `systemPrompt.context()` provider 投影完整适用状态；不向 `AssembleContext` 加字段，也不让 agent 或 Loop 反向依赖它。详见[包契约](../../packages/core/plugin-state/README.zh.md)。
+
 一个轮次按同一条循环流经六个包：[`agent-loop`](../../packages/core/agent-loop) 中的 driver 认领一条排队的提示词，在[会话日志](session.zh.md)（`ctx.sessions`）上开启轮次，通过 [system-prompt](system-prompt.zh.md)（`ctx.systemPrompt`）组装请求前缀并从日志派生历史，经 [LLM（大语言模型） seam](llm-streaming.zh.md) 流式获取模型响应，经[工具注册表](tools.zh.md)（`ctx.tools`）分发工具调用，并把每个模型可见的事实追加回日志，供下一步派生。循环搬运的对话词汇——`Message`、`ContentBlock`、`StreamChunk`、模型请求——由 [`packages/llm`](../../packages/llm/README.zh.md) 声明，记录在 [llm-streaming.md](llm-streaming.zh.md)。
 
 | 包 | 负责内容 | 页面 |

@@ -27,6 +27,8 @@ English | [中文](README.zh.md)
 
 Mount `dsh-system-prompt` wherever agents run: it provides `ctx.systemPrompt`, the registry every prompt contribution lands in. Contributions are scoped — registering through `agent.ctx` affects that agent alone and shadows a same-named global.
 
+The independent `@deepseek-ai/dsh-system-prompt/teaching-policy` entry registers fixed literal rules in `TEACHING_POLICY` at order −500. A registered `teaching:policy` section is restored from its original text after the waterfall and complete-prompt restoration. It precedes the deployment persona; the existing harness identity stays ahead of it when present. With a complete prompt, teaching precedes that sole ordinary section. Teaching is a system section, never runtime state, and does not change tool permissions.
+
 <a id="configure-the-prompt"></a>
 ### Configure the prompt
 

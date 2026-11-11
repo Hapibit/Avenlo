@@ -1,0 +1,30 @@
+- id: headless-startup
+  disabled: true
+- id: headless-runner
+  disabled: true
+- id: llm-deepseek
+  disabled: true
+- id: session-title-llm
+  disabled: true
+- id: agent-loop
+  config:
+    agents:
+      - id: main
+        provider: avenlo-smoke
+        model: avenlo-smoke
+        cwd: !!js process.cwd()
+- id: shell-env
+  config:
+    dshHome: './.dsh-home'
+- id: agent-instructions
+  disabled: true
+- id: skill-filesystem
+  config:
+    dshHome: './.dsh-home'
+    agentsHome: './.agents-home'
+- id: session-persistence-jsonl
+  config:
+    root: './.sessions'
+- insert:
+    - id: avenlo-smoke-adapter
+      name: './product-adapter.ts'

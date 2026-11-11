@@ -40,6 +40,18 @@
     - id: session
       name: '@deepseek-ai/dsh-session'
 
+    - id: plugin-state
+      name: '@deepseek-ai/dsh-plugin-state'
+
+    - id: teaching-policy
+      name: '@deepseek-ai/dsh-system-prompt/teaching-policy'
+
+    - id: avenlo-memory
+      name: '@deepseek-ai/dsh-avenlo-memory'
+
+    - id: avenlo-companion
+      name: '@deepseek-ai/dsh-avenlo-companion'
+
     - id: session-log-deepseek
       name: '@deepseek-ai/dsh-session-log-deepseek'
 

@@ -128,7 +128,10 @@
     "@deepseek-ai/dsh-otel": "workspace:*",
     "@deepseek-ai/dsh-working-directory": "workspace:*",
     "@deepseek-ai/dsh-tool-working-directory": "workspace:*",
-    "@deepseek-ai/dsh-web-deepseek-api": "workspace:*"
+    "@deepseek-ai/dsh-web-deepseek-api": "workspace:*",
+    "@deepseek-ai/dsh-plugin-state": "workspace:*",
+    "@deepseek-ai/dsh-avenlo-memory": "workspace:*",
+    "@deepseek-ai/dsh-avenlo-companion": "workspace:*"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "workspace:~"

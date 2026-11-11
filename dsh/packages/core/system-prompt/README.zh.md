@@ -27,6 +27,8 @@ kind: "package-reference"
 
 在任何运行 agent 的地方挂载 `dsh-system-prompt`：它提供 `ctx.systemPrompt`，即每个提示词贡献所落入的注册表。贡献带作用域——通过 `agent.ctx` 注册只影响该 agent，并遮蔽同名全局项。
 
+独立入口 `@deepseek-ai/dsh-system-prompt/teaching-policy` 在顺序为 −500 的 `TEACHING_POLICY` 位置注册固定、原样文本规则。已注册的 `teaching:policy` 段会在 waterfall 和 complete 提示恢复后按原文恢复，排在部署人格之前；已启用的官方 identity 仍在其前面。complete 生效时，教学规则排在那一条普通段之前。教学规则属于 system section，不进入运行时状态，也不修改工具权限。
+
 <a id="configure-the-prompt"></a>
 ### 配置提示词
 

@@ -1,0 +1,37 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/avenlo/companion/README.md
+/:
+  en: eba1e148f29c205d
+  zh: 9207a23467452424
+/deepseek-ai-dsh-avenlo-companion:
+  en: 17e3e503f83c2ea4
+  zh: 0b0c4959d7b2922c
+/deepseek-ai-dsh-avenlo-companion/summary:
+  en: 76e9e1c6ff522405
+  zh: 2c00a5b407824dcd
+/deepseek-ai-dsh-avenlo-companion/persona-and-simulated-state:
+  en: 58b457a2e8d19d18
+  zh: 9123d96e8745e3ed
+/deepseek-ai-dsh-avenlo-companion/source-reuse:
+  en: 9183cdc761829d1a
+  zh: 85697bc22021a5ad
+/deepseek-ai-dsh-avenlo-companion/model-experience:
+  en: 215e7ba838619b7b
+  zh: 215e7ba838619b7b
+/deepseek-ai-dsh-avenlo-companion/model-experience/persona-and-current-expression:
+  en: 113396c5ae89003f
+  zh: 113396c5ae89003f
+/deepseek-ai-dsh-avenlo-companion/model-experience/persona-and-current-expression/what-the-model-sees:
+  en: 12e5876493d04589
+  zh: d207ba725b97ed45
+/deepseek-ai-dsh-avenlo-companion/model-experience/persona-and-current-expression/token-effect:
+  en: e010c1c8d6ec3ce6
+  zh: 4895cdfafb8b0929
+/deepseek-ai-dsh-avenlo-companion/model-experience/persona-and-current-expression/kv-cache-effect:
+  en: 878b46fbdad13056
+  zh: c33651db38c6a802
+/deepseek-ai-dsh-avenlo-companion/known-limitations-and-deferred-work:
+  en: bee0f3a2c2e19eaf
+  zh: fad1e72c4f1a996a

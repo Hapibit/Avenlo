@@ -26,6 +26,10 @@ describe('dsh-sdk-minimal bundle', () => {
     expect(patches).toHaveLength(1)
     const rows = patches[0]?.insert ?? []
     expect(rows.map(row => [row.id, row.name])).toEqual([
+      ['plugin-state', '@deepseek-ai/dsh-plugin-state'],
+      ['teaching-policy', '@deepseek-ai/dsh-system-prompt/teaching-policy'],
+      ['avenlo-memory', '@deepseek-ai/dsh-avenlo-memory'],
+      ['avenlo-companion', '@deepseek-ai/dsh-avenlo-companion'],
       ['sdk-app-startup', '@deepseek-ai/dsh-sdk-app'],
       ['sdk-jsonrpc-server', '@deepseek-ai/dsh-sdk-jsonrpc-server'],
       ['deepseek-llm-api-extensions', '@deepseek-ai/dsh-deepseek-llm-api-extensions'],

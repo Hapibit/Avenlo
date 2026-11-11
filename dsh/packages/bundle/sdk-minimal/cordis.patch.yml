@@ -3,6 +3,18 @@
 # User profile, home, and invocation patches still apply above it.
 
 - insert:
+    - id: plugin-state
+      name: '@deepseek-ai/dsh-plugin-state'
+
+    - id: teaching-policy
+      name: '@deepseek-ai/dsh-system-prompt/teaching-policy'
+
+    - id: avenlo-memory
+      name: '@deepseek-ai/dsh-avenlo-memory'
+
+    - id: avenlo-companion
+      name: '@deepseek-ai/dsh-avenlo-companion'
+
     - id: sdk-app-startup
       name: '@deepseek-ai/dsh-sdk-app'
       config:
