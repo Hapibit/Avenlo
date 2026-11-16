@@ -48,9 +48,15 @@ An owning consumer may set `WorkflowStartRequest.subagentProvider` and lower `Wo
 
 The Node PTC provider's `maxPendingCalls` also limits workflow concurrency: child startup, result waits and disposal use those slots. Progress batches use at most one additional slot. Leave headroom when setting `maxConcurrentAgents`.
 
+An `agent()` call without a model override uses the backend's configured default or the parent's route. For an explicit provider or model, the engine captures the calling Session's [model-selection policy](../../subagent/tool-subagent/README.md) from a selection-enabled tool visible in the current scope. It fills an omitted field from the backend's declared defaults or the parent's route, then rejects a missing or unapproved route and adapter preflight failures before starting a child. The captured policy stays with the workflow run when settings or the preset change.
+
 ### Results and failures
 
 The script runs with top-level `await`; `meta` and `args` arrive as JSON data. Every `agent()` call starts a managed subagent Activation under the run's fixed parent and waits for its text or structured result. The workflow records its own members and collects their results without adding them to the parent's subagent catalog or sending child settlement notices to the parent model. The final lossless-JSON return value becomes the run result; an ordinary child failure resolves `agent()` to `null`.
+
+After the script's value is materialized or its error is rendered, `agentActivity` counts accepted calls observed to fail and accepted calls still queued, starting, running, or being cleaned up. The counts can overlap, and a script may have handled a recorded failure. Cancellation or an abrupt process failure can leave this snapshot unavailable; absence does not mean zero. `stageFailures` separately counts ordinary `parallel()` or `pipeline()` stage throws that the guest converted to `null`; it does not include child-agent failures and does not claim the script left them unhandled.
+
+New `agent()` calls cannot start after result materialization. A late attempt observed before the final result is returned fails the workflow; a callback that runs after that result cannot alter the captured snapshot. After tracked child cleanup settles, `cleanupFailures` reports the disposal failures the host observed. Zero does not prove a provider stopped every resource, and absence means the count is unavailable.
 
 Invalid metadata, an unparseable body, an unavailable provider route or a per-run cap above the ceiling is rejected before a run is published. During execution, hook misuse and tripped cooperative caps fail the workflow. Process failures, unavailable required confinement and PTC output or control limits also fail the run.
 

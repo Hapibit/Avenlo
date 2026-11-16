@@ -225,16 +225,63 @@ describe('dsh-workflow-ptc', { timeout: 120_000 }, () => {
       const info = events[0]![1][0] as WorkflowRunInfo
       expect(info.meta.name).toBe('test-flow')
       const end = events.at(-1)![1][1] as Record<string, unknown>
-      expect(end).toEqual({ stopReason: 'completed', agentsStarted: 2 })
+      expect(end).toEqual({ stopReason: 'completed', agentsStarted: 2, agentActivity: { failed: 0, incomplete: 0 }, stageFailures: 0, cleanupFailures: 0 })
       expect('value' in end).toBe(false)
     })
 
-    it('agent({schema, model}) forwards outputSchema and agentOptions to the provider through PTC bindings', async () => {
+    it('preserves handled failures and dropped calls across the PTC process', async () => {
+      const { ctx, parent, provider } = await setup({ manual: true })
+      const handle = ctx.workflowEngine.start({
+        ...scripted('const failed = await agent("failed"); agent("dropped"); return failed === null ? "handled" : "unexpected"'),
+        parent,
+      })
+      try {
+        await waitFor(() => { expect(provider.runs).toHaveLength(1) })
+        provider.runs[0]!.settle({ output: [], stopReason: 'error' })
+        const result = await handle.result
+        expect(result).toMatchObject({
+          value: 'handled', stopReason: 'completed', agentActivity: { failed: 1, incomplete: 1 },
+        })
+        expect(provider.runs[0]!.disposed).toBe(true)
+      } finally { await handle.dispose() }
+    })
+
+    it('reports a child call made while materializing a returned value', async () => {
+      const { ctx, parent } = await setup({ manual: true })
+      const handle = ctx.workflowEngine.start({
+        ...scripted('return { get answer() { agent("late"); return 42 } }'),
+        parent,
+      })
+      try {
+        const result = await handle.result
+        expect(result).toMatchObject({
+          value: { answer: 42 }, stopReason: 'completed', agentsStarted: 1,
+          agentActivity: { failed: 0, incomplete: 1 },
+        })
+      } finally { await handle.dispose() }
+    })
+
+    it('rejects a post-materialization microtask without starting a child or crashing PTC', async () => {
+      const { ctx, parent, provider } = await setup()
+      const handle = ctx.workflowEngine.start({
+        ...scripted('return { get answer() { Promise.resolve().then(() => agent("late")); return 42 } }'),
+        parent,
+      })
+      try {
+        const result = await handle.result
+        expect(result.stopReason).toBe('error')
+        expect(result.error).toContain('agent() cannot start after workflow result materialization')
+        expect(result.error).not.toContain('workflow execution failed')
+        expect(provider.runs).toHaveLength(0)
+      } finally { await handle.dispose() }
+    })
+
+    it('agent({schema}) forwards outputSchema to the provider through PTC bindings', async () => {
       const { ctx, parent, provider } = await setup({
         reply: () => ({ output: [], structured: { files: ['x.ts', 'y.ts'] }, stopReason: 'completed' }),
       })
       const result = await run(ctx, parent, scripted(`
-        const found = await agent('list files', { model: 'deepseek-v4-pro', schema: { type: 'object', properties: { files: { type: 'array', items: { type: 'string' } } }, required: ['files'] } })
+        const found = await agent('list files', { schema: { type: 'object', properties: { files: { type: 'array', items: { type: 'string' } } }, required: ['files'] } })
         return { first: found.files[0], count: found.files.length }
       `))
       expect(result.stopReason, result.error?.split('\n')[0]).toBe('completed')
@@ -244,16 +291,17 @@ describe('dsh-workflow-ptc', { timeout: 120_000 }, () => {
         properties: { files: { type: 'array', items: { type: 'string' } } },
         required: ['files'],
       })
-      expect(provider.runs[0]!.request.agentOptions).toEqual({ model: 'deepseek-v4-pro' })
+      expect(provider.runs[0]!.request.agentOptions).toBeUndefined()
       expect(provider.runs[0]!.request.parent).toBeDefined()
     })
 
-    it('agent({provider}) forwards provider-only agentOptions through PTC bindings', async () => {
+    it('rejects a provider-only override when the Session has no selection authority', async () => {
       const { ctx, parent, provider } = await setup()
       const result = await run(ctx, parent, scripted("return await agent('route me', { provider: 'openai' })"))
 
-      expect(result.value).toBe('stub reply')
-      expect(provider.runs[0]!.request.agentOptions).toEqual({ provider: 'openai' })
+      expect(result.stopReason).toBe('error')
+      expect(result.error).toContain('child model selection is disabled')
+      expect(provider.runs).toHaveLength(0)
     })
 
     it('a start-request provider override selects every child without changing the engine default', async () => {
@@ -547,9 +595,15 @@ describe('dsh-workflow-ptc', { timeout: 120_000 }, () => {
       }
       ctx.subagents.registerProvider(provider)
       await ctx.plugin(PtcWorkflowEngine, { provider: 'bad-dispose', maxConcurrentAgents: 2 })
+      const ended: WorkflowResultInfo[] = []
+      ctx.on('workflow/end', (_info, result) => { ended.push(result) })
       const result = await run(ctx, await fakeParent(ctx), scripted("return await agent('p')"))
       expect(result.stopReason).toBe('completed')
       expect(result.value).toBe('fine')
+      expect(result.agentActivity).toEqual({ failed: 0, incomplete: 0 })
+      expect(result.cleanupFailures).toBe(1)
+      expect(ended).toHaveLength(1)
+      expect(ended[0]!.cleanupFailures).toBe(1)
     })
 
     it('a child dispose() rejecting an UNRENDERABLE value still acks — the containment warn is total', async () => {
@@ -610,7 +664,7 @@ describe('dsh-workflow-ptc', { timeout: 120_000 }, () => {
       expect(ends).toEqual([expect.objectContaining({ seq: 1, outcome: 'cancelled' })])
       // workflow/end is an observer's only death signal: it fires for a
       // cancelled run too, mirroring the settled outcome data.
-      expect(runEnds).toEqual([{ stopReason: 'cancelled', error: result.error, agentsStarted: result.agentsStarted }])
+      expect(runEnds).toEqual([{ stopReason: 'cancelled', error: result.error, agentsStarted: result.agentsStarted, cleanupFailures: 0 }])
     })
 
     it('an already-aborted request signal prevents script execution', async () => {
@@ -728,7 +782,7 @@ describe('dsh-workflow-ptc', { timeout: 120_000 }, () => {
       const result = await handle.result
       expect(result.stopReason).toBe('cancelled')
       expect(result.error).toContain('user aborted')
-      expect(runEnds).toEqual([{ stopReason: 'cancelled', error: result.error, agentsStarted: 0 }])
+      expect(runEnds).toEqual([{ stopReason: 'cancelled', error: result.error, agentsStarted: 0, cleanupFailures: 0 }])
       await handle.dispose()
     })
 
@@ -1020,6 +1074,9 @@ await new Promise(() => {})`))
           value: 'survived reload',
           stopReason: 'completed',
           agentsStarted: 1,
+          agentActivity: { failed: 0, incomplete: 0 },
+          stageFailures: 0,
+          cleanupFailures: 0,
         })
         expect(provider.runs).toHaveLength(1)
       } finally {

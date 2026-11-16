@@ -31,7 +31,9 @@ The `workflow` tool runs a model-authored orchestration script that fans work ou
 
 The model submits three parameters plus one flag: `meta` (required identity data: `name`, `description`, and optional `whenToUse` and `phases`), `script` (required plain JavaScript body — no `export const meta` statement; its parameter description carries the body rules and the tool description carries the hook contract), `args` (optional JSON object exposed to the script as the `args` global; wrap a bare list in a field so the wire schema stays honest), and `run_in_background` (optional; present only while `enableRunInBackground` holds).
 
-A foreground success returns the envelope `{ kind: 'foreground', runId, agentsStarted, result }`, rendered to the model as `workflow "<name>" completed (<count> agent<optional-s>).` followed by `Return value:` and the pretty-printed JSON. A workflow that cannot start — a script parse or meta validation failure — returns an error the model can correct from. Cancellation and execution failures return `Error: workflow run was cancelled` or `Error: workflow run failed: <error>`; partial output is never reported as success.
+`meta` accepts only those fields; each `phases` entry accepts `title`, `detail`, `provider`, and `model`. The `name`, `description`, and phase `title` must be non-empty strings. Put arbitrary script input in `args`.
+
+A foreground success returns `{ kind: 'foreground', runId, agentsStarted, result, agentActivity?, stageFailures?, cleanupFailures? }`. When available, `agentActivity` reports how many child calls had failed or remained incomplete when the script settled. A failure may have been handled by the script, and later cleanup can change an incomplete call's final state. If the engine cannot provide the observation, the output says child activity is unavailable rather than implying zero. `stageFailures` counts ordinary stage throws converted to null even when the script filtered them out; it is separate from child failures. Host-reported child cleanup errors are counted separately in optional `cleanupFailures`; zero reported errors does not certify that every resource stopped. A workflow that cannot start — a script parse or meta validation failure — returns an error the model can correct from. Cancellation and execution failures return `Error: workflow run was cancelled` or `Error: workflow run failed: <error>` without a successful run envelope. A completed run can still contain null results for failed children or stages, so completion alone does not establish coverage. Fatal infrastructure errors, including child startup or result-channel failures, end the entire script even inside `pipeline` or `parallel`.
 
 ### What to expect during a run
 
@@ -39,7 +41,7 @@ While the script runs, the parent turn waits: the tool starts the run, awaits it
 
 ### Background runs
 
-`run_in_background: true` returns `{ kind: 'background', jobId, runId }` immediately: the run is registered on `ctx.jobs` as an owned `workflow` job, so the session-header job list streams its `phase()`, `log()`, and member lifecycle lines live from the job's output ring, and the row's progress line tracks the current phase. No tool-step signal reaches the run — `job_kill`, the list's stop control, and owner teardown are what cancel it. Settlement is the job's settlement: a completed run carries the same rendered return value as the job's result (the completion notice announces it, the model's first `job_output` after settlement carries it once), a cancelled run settles `killed` with the kill reason, and a failed run settles `failed` with the script's failure message. Without a live job registry and a controller serving the caller the call fails, naming the missing composition pieces.
+`run_in_background: true` returns `{ kind: 'background', jobId, runId }` immediately: the run is registered on `ctx.jobs` as an owned `workflow` job, so the session-header job list streams its `phase()`, `log()`, and member lifecycle lines live from the job's output ring, and the row's progress line tracks the current phase. No tool-step signal reaches the run — `job_kill`, the list's stop control, and owner teardown are what cancel it. Settlement is the job's settlement: a completed run carries the same rendered return value as the job's result (a completion notice, when delivered, reports status and points to `job_output`; the model's first `job_output` after settlement carries the result once), a cancelled run settles `killed` with the kill reason, and a failed run settles `failed` with the script's failure message. Without a live job registry and a controller serving the caller the call fails, naming the missing composition pieces.
 
 ### Config
 
@@ -67,7 +69,7 @@ The consumer owns the model-facing schema, the `tool:<toolName>` system-prompt g
 
 ### Run lifecycle
 
-`execute` starts the run and awaits `run.result` inside a `try/finally` that always disposes the run. `exec.signal` is bridged to `run.cancel()`, including the already-aborted-before-start case. A non-`completed` stop reason maps to an `isError` result reporting the reason; completion renders `{ kind, runId, agentsStarted, result }`, with the Native renderer truncating only that projection at `maxResultChars`.
+`execute` starts the run and awaits `run.result` inside a `try/finally` that always disposes the run. `exec.signal` is bridged to `run.cancel()`, including the already-aborted-before-start case. A non-`completed` stop reason maps to an `isError` result reporting the reason; completion renders `{ kind, runId, agentsStarted, result, agentActivity?, cleanupFailures? }`; the Native renderer truncates the JSON return value at `maxResultChars` and separately reports available child activity.
 
 ### Background lifecycle
 
@@ -121,7 +123,7 @@ Every parent request in this plugin's registration scope receives the workflow g
 ##### Workflow guidance
 
 ```markdown
-Use the <toolName> tool ONLY when the user explicitly asks for a workflow or for large multi-agent orchestration: you write a JavaScript script (the tool description documents the exact format) that fans work out across many subagents with phases and structured results. For one or two delegations, prefer plain subagent calls.
+Use the <toolName> tool ONLY when the user explicitly asks for a workflow or for large multi-agent orchestration: you write a JavaScript script (the tool description documents the exact format) that fans work out across many subagents with phases and structured results. For one or two delegations, prefer plain subagent calls. Preserve each expected input's identity and compare expected and returned outcomes before filtering or aggregation. In pipelines, check each stage: a failed agent() returns null that can pass to later stages. Retain that failure for its input unless recovery is verified. Return successful, failed, and missing items separately where known; treat null as unresolved when its meaning is uncertain and report failed or unresolved items. Avoid filter(Boolean), which can also discard valid falsy values. Do not claim complete coverage while items remain unresolved.
 ```
 
 #### Token effect
@@ -150,7 +152,7 @@ Prefix-stable while `toolName`, definition, and visibility are unchanged. Renami
 
 #### What the model sees
 
-The full model-written script, metadata, and args remain in the assistant tool call. A foreground success is exactly `workflow "<name>" completed (<count> agent<optional-s>).`, newline, `Return value:`, newline, and pretty-printed data-dependent JSON; a cap adds `… [truncated: <omitted> more characters]` on a new line. A background acceptance is exactly `workflow "<name>" started in the background as job <jobId>. Its return value arrives with the completion notice; check on it with job_output, stop it with job_kill.`, and the same rendered value later reaches the model through the job's completion notice and `job_output`. Failures are exactly `Error: workflow run was cancelled`, optionally suffixed ` (<error>)`, `Error: workflow run failed: <error-or-unknown error>`, or defensively `Error: workflow run ended abnormally (<reason>)`; a call without an owning agent becomes `Error: workflow tool requires a calling agent (exec.agent was undefined)`. Intermediate child messages are omitted.
+The full model-written script, metadata, and args remain in the assistant tool call. A foreground success reports script completion, the child activity observed at script settlement (or that it is unavailable), and the pretty-printed return value; a cap adds `… [truncated: <omitted> more characters]` on a new line. A background acceptance is exactly `workflow "<name>" started in the background as job <jobId>. Check status and read its return value with job_output; stop it with job_kill.`, and the completion notice reports status when delivered, and the same rendered value later reaches the model through `job_output`. Failures report `Error: workflow run was cancelled` or `Error: workflow run failed: <error-or-unknown error>` with the available child observation (or its absence), or defensively `Error: workflow run ended abnormally (<reason>)`; a call without an owning agent becomes `Error: workflow tool requires a calling agent (exec.agent was undefined)`. Intermediate child messages are omitted.
 
 #### Token effect
 
@@ -169,7 +171,7 @@ These limits define what the tool does not yet support. They are current constra
 
 - **A background run reports no intermediate value to the model** — `job_output` before settlement returns status only; the return value arrives whole at completion, and cancellation still discards partial output.
 - **`args` must be an object and Native result text is bounded** — callers wrap top-level arrays and scalars in a field; the canonical workflow result stays complete, while JSON beyond `maxResultChars` is truncated in the model-facing projection rather than stored behind a retrieval handle.
-- **Workflow policy is fixed per tool registration** — provider selection, caps, and tool name are deployment config, not model-call arguments.
+- **Workflow policy is fixed per tool registration** — the subagent backend, caps, and tool name are deployment config. The PTC workflow engine enforces the active Session and visible subagent-tool policy before an explicit provider or model override; a call without an override inherits its parent route. Other engines must enforce their own policy. Phase metadata does not select a route.
 - **Durable records are top-level and observational** — nested PTC mode dispatches are not recorded, and a recording failure intentionally degrades to an incomplete prefix rather than changing execution.
 - **No recorded-session scenario replays a background run yet** — unit and real-engine composition suites cover the path; the snapshot tree pins only the schema and prompt text.
 

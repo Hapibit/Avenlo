@@ -1,16 +1,33 @@
-/** Real automatic compaction and AgentLoop request-admission regression. */
+/** Real automatic/manual compaction and AgentLoop request-admission regression. */
 import { mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { createUserMessage, LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
-import type { GenerateOptions, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, LlmResolvedModelInfo, RequestMessage, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import { defineContentToolFixture } from '@deepseek-ai/dsh-tools'
 import BasicCompaction from '@deepseek-ai/dsh-compaction-basic'
 import { expect, it } from 'vitest'
+
+const OLD_VALUE = 'stale-old-runtime-value-8f2a'
+const NEW_VALUE = 'stale-new-runtime-value-4b71'
+
+function requestText(request: GenerateOptions): string {
+  return request.messages
+    .flatMap(message => message.content.flatMap(block => block.type === 'text' ? [block.text] : []))
+    .join('\n')
+}
+
+function runtimeMessages(request: GenerateOptions): readonly RequestMessage[] {
+  return request.messages.filter(message => message.source?.kind === 'runtime-context')
+}
+
+function messageText(message: RequestMessage): string {
+  return message.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
+}
 
 class CompactionAdapter extends LlmAdapter {
   readonly conversation: GenerateOptions[] = []
@@ -37,6 +54,98 @@ class CompactionAdapter extends LlmAdapter {
     }
   }
 }
+
+/** Text-only adapter; keeps each turn to exactly one conversation request. */
+class TextOnlyAdapter extends LlmAdapter {
+  readonly conversation: GenerateOptions[] = []
+  readonly summaries: GenerateOptions[] = []
+
+  override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+    return Promise.resolve({ provider, id: model, name: model, context: { contextWindow: 2048 } })
+  }
+
+  override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    const last = options.messages.at(-1)
+    const summarizing = last?.content.some(block => block.type === 'text' && block.text.includes('acting as a compaction engine')) === true
+    if (summarizing) this.summaries.push(options)
+    else this.conversation.push(options)
+    yield { type: 'block-start', index: 0, blockType: 'text' }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: summarizing ? 'Earlier work completed.' : 'acknowledged' } }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+}
+
+it('omits stale runtime-context snapshots from the summarizer input and the next request', async () => {
+  const ctx = new Context()
+  try {
+    await mountAgentLoopTestDependencies(ctx, {
+      systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false },
+    })
+    await ctx.plugin(TokenMeter)
+    const adapter = new TextOnlyAdapter()
+    ctx.llm.registerAdapter(['mock'], adapter)
+    let state = OLD_VALUE
+    ctx.systemPrompt.context({ name: 'test-runtime-state', order: 5, required: true, text: () => state })
+    const compact = new BasicCompaction(ctx, { auto: false, maxTokens: 32 })
+    const harness = await mountAgentLoopTestHarness(ctx)
+    const agent = await harness.create(SessionId('compaction-runtime-context'), { provider: 'mock', model: 'mock' })
+    const send = async (text: string): Promise<void> => {
+      agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
+      await agent.whenIdle()
+    }
+
+    await send(`first ordinary message ${'history '.repeat(40)}`)
+    state = NEW_VALUE
+    await send(`second ordinary message ${'history '.repeat(40)}`)
+    state = ''
+    await send(`third ordinary message ${'history '.repeat(40)}`)
+
+    const snapshots = agent.session.snapshotEvents()
+      .filter(event => event.type === 'user/message' && event.data.source.kind === 'runtime-context')
+    expect(snapshots).toHaveLength(3)
+    const snapshotTexts = snapshots.map(event => event.type === 'user/message'
+      ? event.data.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
+      : '')
+    expect(snapshotTexts[0]).toContain(OLD_VALUE)
+    expect(snapshotTexts[1]).toContain(NEW_VALUE)
+    expect(snapshotTexts[2]).toContain('none')
+    const originalSeqs = snapshots.map(event => event.seq)
+
+    const result = await compact.compactNow(agent, new AbortController().signal)
+    expect(result).not.toBeNull()
+    // Range selection still shadows the snapshots; only the summarizer input omits them.
+    expect(result?.shadowedSeqs).toContain(originalSeqs[0])
+
+    await send(`post-compaction message ${'history '.repeat(40)}`)
+
+    // The summarizer condensed ordinary history without replaying any runtime snapshot.
+    expect(adapter.summaries).toHaveLength(1)
+    const summaryRequest = adapter.summaries[0]!
+    expect(summaryRequest.messages.some(message => message.source?.kind === 'runtime-context')).toBe(false)
+    const summarized = requestText(summaryRequest)
+    expect(summarized).toContain('first ordinary message')
+    expect(summarized).not.toContain(OLD_VALUE)
+    expect(summarized).not.toContain(NEW_VALUE)
+
+    // The next model request carries only the fresh/current snapshot.
+    const request = adapter.conversation.at(-1)!
+    expect(runtimeMessages(request)).toHaveLength(1)
+    expect(messageText(runtimeMessages(request)[0]!)).toContain('none')
+    const body = requestText(request)
+    expect(body).not.toContain(OLD_VALUE)
+    expect(body).not.toContain(NEW_VALUE)
+
+    // Compaction filtered the summarizer input; the logged snapshots stay untouched.
+    const logged = agent.session.snapshotEvents()
+      .filter(event => event.type === 'user/message' && event.data.source.kind === 'runtime-context')
+    const loggedTexts = logged.map(event => event.type === 'user/message'
+      ? event.data.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
+      : '')
+    expect(loggedTexts.slice(0, 3)).toEqual(snapshotTexts)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
 
 it('retains required cwd in the first request after proactive compaction with optional context disabled', async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-compaction-admission-')))

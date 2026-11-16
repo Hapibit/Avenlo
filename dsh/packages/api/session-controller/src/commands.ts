@@ -11,13 +11,15 @@ import type {
 } from '@deepseek-ai/dsh-attachment'
 import type { FileUploadReceiptId } from '@deepseek-ai/dsh-client-file-upload/types'
 import type {} from '@deepseek-ai/dsh-client-file-upload'
+import type { JobId, JobView } from '@deepseek-ai/dsh-jobs'
+import type { GoalWebPromptAdmission } from '@deepseek-ai/dsh-goal'
 import {
   ReasoningEffortId, assistantStreamChunks, createUserMessage, freezeMessage,
 } from '@deepseek-ai/dsh-llm'
 import type { MessageSource } from '@deepseek-ai/dsh-llm'
 import { buildForkSeed } from '@deepseek-ai/dsh-session/fork'
 import { SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
-import type { SessionEvent, SessionHeader, SessionId, UserMessage } from '@deepseek-ai/dsh-session'
+import type { SessionEvent, SessionHeader, SessionId, Session, UserMessage } from '@deepseek-ai/dsh-session'
 import { SessionQueryError, type SessionObservation } from '@deepseek-ai/dsh-session-query'
 import { SessionTitleInvalidError } from '@deepseek-ai/dsh-session-title'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
@@ -64,6 +66,15 @@ type PromptContentCandidate =
   | SessionPromptRequest['content'][number]
   | Extract<SessionUpdateQueueRequest['action'], { readonly kind: 'edit' }>['content'][number]
 
+/** Maximum user-visible wait for cooperative Session stopping. */
+const SESSION_STOP_TIMEOUT_MS = 30_000
+
+/** Observe immediately while retaining the rejection for the stop's later join. */
+function observeStopWait<T>(wait: Promise<T>): Promise<T> {
+  void wait.catch(() => undefined)
+  return wait
+}
+
 /**
  * Whether prompt content carries non-whitespace text or an attachment.
  * @param content - submitted or edited prompt parts.
@@ -89,8 +100,24 @@ function latestCompletedPrefixBoundary(events: readonly SessionEvent[]): Session
   return boundary
 }
 
+/**
+ * Claimed prompt identities shared by every controller instance mounted on one
+ * Host root, so a replacement controller keeps the dedup window a live step
+ * opened before that controller was constructed. Keyed by the live Session:
+ * a recreated Session never inherits a claim from its predecessor.
+ */
+const claimedPromptsByRoot = new WeakMap<Context, Map<Session, Set<SessionRequestId>>>()
+
 /** Implements Session business commands delegated by the Session Controller Remote service. */
 export class SessionCommandController {
+  private readonly stopRevisions = new WeakMap<Agent, number>()
+  private readonly stops = new WeakMap<Agent, { promise: Promise<SessionCancelValue>; refresh: () => void }>()
+  /**
+   * Prompts a live step has claimed from either inbox list but not yet logged as
+   * `user/message`. Shared per Host root so a second controller instance on the
+   * same Host observes claims recorded before it was constructed.
+   */
+  private readonly claimedPrompts: Map<Session, Set<SessionRequestId>>
   /**
    * @param ctx - Host context carrying Agent, model, attachment, title, and Workspace services.
    * @param agents - sole owner of create, resume, and Session-local model selection.
@@ -100,7 +127,36 @@ export class SessionCommandController {
     private readonly ctx: Context,
     private readonly agents: ApiSessionAgentController,
     private readonly defaultCwd: string,
-  ) {}
+  ) {
+    let claimedPrompts = claimedPromptsByRoot.get(ctx.root)
+    if (claimedPrompts === undefined) {
+      claimedPrompts = new Map()
+      claimedPromptsByRoot.set(ctx.root, claimedPrompts)
+    }
+    this.claimedPrompts = claimedPrompts
+    ctx.on('agent/inbox/claimed', ({ agent, message }) => {
+      const source = message.source
+      if (source.kind !== 'user' || !('rpcId' in source)) return
+      const claims = this.claimedPrompts.get(agent.session) ?? new Set<SessionRequestId>()
+      claims.add(source.rpcId)
+      this.claimedPrompts.set(agent.session, claims)
+    })
+    ctx.on('session/disposed', (session) => {
+      this.claimedPrompts.delete(session)
+    })
+    ctx.on('session/event', (session, event) => {
+      if (event.type === 'turn/end') {
+        this.claimedPrompts.delete(session)
+        return
+      }
+      if (event.type !== 'user/message') return
+      const source = event.data.source
+      if (source.kind !== 'user' || !('rpcId' in source)) return
+      const claims = this.claimedPrompts.get(session)
+      claims?.delete(source.rpcId)
+      if (claims?.size === 0) this.claimedPrompts.delete(session)
+    })
+  }
 
   /**
    * Create one ordinary Session for a new conversation, reusing the named
@@ -314,11 +370,18 @@ export class SessionCommandController {
    * has already validated the content and built the durable message source.
    * @param request - Session identity, prompt content, and delivery mode.
    * @param source - the `user-rpc` source recorded on the accepted message.
+   * @param webAdmission - optional one-shot proof from the owning Web invocation.
    * @returns acknowledgement that the Agent accepted the prompt.
    */
-  async prompt(request: SessionPromptRequest, source: MessageSource): Promise<SessionPromptValue> {
+  async prompt(
+    request: SessionPromptRequest,
+    source: MessageSource,
+    webAdmission?: GoalWebPromptAdmission,
+  ): Promise<SessionPromptValue> {
+    const resolvingAgent = this.ctx.agents.get(request.sessionId)
+    const revision = resolvingAgent === undefined ? 0 : this.stopRevisions.get(resolvingAgent) ?? 0
     const agent = await this.resolveAgent(request.sessionId)
-    if (hasPromptRequest(agent, request.requestId)) return { accepted: true }
+    if (this.hasPromptRequest(agent, request.requestId)) return { accepted: true }
     const hasImage = request.content.some(part => part.type === 'image')
     const admit = async (): Promise<SessionPromptValue> => {
       try {
@@ -338,6 +401,9 @@ export class SessionCommandController {
           receiptId => this.ctx.fileUploads.resolve(agent, receiptId),
         )
         const content = await this.ctx.attachments.admitPromptContent(admission.content)
+        // Two retries can both pass the early check while attachment admission
+        // awaits. Recheck immediately before enqueue, without another await.
+        if (this.hasPromptRequest(agent, request.requestId)) return { accepted: true }
         const message: UserMessage = createUserMessage({ content, source })
         if (this.ctx.agents.get(agent.id) !== agent) {
           throw new RemoteError(
@@ -347,9 +413,18 @@ export class SessionCommandController {
           )
         }
         using binding = this.ctx.fileUploads.bindPrompt(agent, admission.receiptIds, request.requestId)
-        if (request.mode === 'steer') agent.steer(message)
-        else agent.followup(message)
-        binding.commit()
+        const stopped = (this.stopRevisions.get(agent) ?? 0) !== revision
+        const ticket = stopped ? undefined : webAdmission?.stage(agent, message)
+        try {
+          if (stopped) agent.inbox.append('next-turn', message)
+          else if (request.mode === 'steer') agent.steer(message)
+          else agent.followup(message)
+          binding.commit()
+          ticket?.commit()
+        } catch (error) {
+          ticket?.revoke()
+          throw error
+        }
       } catch (error) {
         if (remoteErrorOf(error) !== undefined) throw error
         if (error instanceof AttachmentError) {
@@ -494,20 +569,268 @@ export class SessionCommandController {
    * @param request - Session whose active Agent turn is cancelled.
    * @returns acknowledgement that cancellation was requested.
    */
-  cancel(request: SessionCancelRequest): SessionCancelValue {
+  cancel(request: SessionCancelRequest): Promise<SessionCancelValue> {
     const agent = this.ctx.agents.get(request.sessionId)
     if (agent === undefined) {
+      if (request.parentSessionId !== undefined) {
+        throw new RemoteError('session/stop-unconfirmed', 'The child Session work could not be confirmed stopped.', {
+          reason: 'The addressed child has no verifiable live Agent',
+        })
+      }
       throw new RemoteError(
         'session/not-found',
         `session "${request.sessionId}" not found (not attached)`,
         { sessionId: request.sessionId },
       )
     }
-    if (hasApiSessionSubagentOwner(this.ctx, agent.session, agent)) {
+    if (request.parentSessionId !== undefined) {
+      const owned = this.ctx.get('subagents')?.ownedChildForStop(request.sessionId, request.parentSessionId)
+      if (owned !== agent) {
+        throw new RemoteError('session/stop-unconfirmed', 'The direct child ownership could not be verified.', {
+          reason: 'The child Activation or runtime owner could not be verified',
+        })
+      }
+    } else if (hasApiSessionSubagentOwner(this.ctx, agent.session, agent)) {
       throw apiSessionSubagentOwnershipError(request.sessionId)
     }
-    agent.cancel({ kind: 'user' }, { keepInbox: true })
-    return { accepted: true }
+    const previous = this.stops.get(agent)
+    if (previous !== undefined) {
+      previous.refresh()
+      return previous.promise
+    }
+    const result = Promise.withResolvers<SessionCancelValue>()
+    const transaction = { promise: result.promise, refresh: () => {} }
+    this.stops.set(agent, transaction)
+    void this.stopOwnedWork(agent, transaction).then(result.resolve, result.reject).finally(() => {
+      if (this.stops.get(agent) === transaction) this.stops.delete(agent)
+    })
+    return result.promise
+  }
+
+  /** Stop only work proven to belong to the exact live Session tree. */
+  private async stopOwnedWork(agent: Agent, transaction: { refresh: () => void }): Promise<SessionCancelValue> {
+    const failures: unknown[] = []
+    const goals = this.ctx.get('goals')
+    const disarmGoal = (owner: Agent): void => {
+      try { goals?.disarm(owner) } catch (error) { failures.push(error) }
+    }
+    const jobs = this.ctx.get('jobs')
+    const owners = new Map<SessionId, Agent>()
+    const captured = new Set<JobId>()
+    const late = new Set<JobId>()
+    const waits: Promise<void>[] = []
+    const pendingKills: { id: JobId; owner: SessionId; waitAbort: AbortController }[] = []
+    const captureJobs = (owner: Agent, snapshot?: readonly JobView[]): void => {
+      if (this.ctx.agents.get(owner.id) !== owner) {
+        failures.push(new Error(`session "${owner.id}" changed while stopping`))
+        return
+      }
+      owners.set(owner.id, owner)
+      if (jobs === undefined) return
+      let listed = snapshot
+      if (listed === undefined) {
+        try {
+          listed = jobs.list(owner.id)
+        } catch (error) {
+          failures.push(error)
+          return
+        }
+      }
+      for (const job of listed) {
+        const active = job.status === 'running' || job.status === 'stopping'
+        if (job.owner !== owner.id || (!active && job.status !== 'failed') || captured.has(job.id)) continue
+        captured.add(job.id)
+        late.delete(job.id)
+        const waitAbort = active ? new AbortController() : undefined
+        if (waitAbort !== undefined) {
+          try { jobs.suppressCompletionWake(job.id, owner.id) } catch (error) { failures.push(error) }
+          pendingKills.push({ id: job.id, owner: owner.id, waitAbort })
+        }
+        let wait: Promise<JobView>
+        try {
+          // The waiter must exist before kill so settlement cannot wake the
+          // Session as an unobserved background result.
+          wait = jobs.wait(job.id, SESSION_STOP_TIMEOUT_MS, owner.id, waitAbort?.signal)
+        } catch (error) {
+          failures.push(error)
+          continue
+        }
+        waits.push(observeStopWait(wait.then((settled) => {
+          if ((settled.status !== 'completed' && settled.status !== 'killed' && settled.status !== 'failed')
+            || !jobs.isProducerReportedForStop(settled, job.id, owner.id)) {
+            throw new Error(`job "${job.id}" did not confirm it stopped (${settled.status})`)
+          }
+        })))
+      }
+    }
+    // Runtime ownership, rather than a source kind, identifies new work on any input path.
+    const belongsToRoot = (owner: Agent): boolean => {
+      const seen = new Set<Agent>()
+      let current: Agent | undefined = owner
+      while (current !== undefined && !seen.has(current)) {
+        if (current === agent) return true
+        seen.add(current)
+        const child: Agent = current
+        current = this.ctx.agents.list().find(parent => this.ctx.agents.isOwnedBy(child.id, parent))
+      }
+      return false
+    }
+    let unsubscribe: (() => void) | undefined
+    try {
+      unsubscribe = jobs?.events.subscribe({ owners: 'all' }, (event) => {
+        if (event.type !== 'registered' || event.job.owner === undefined || captured.has(event.job.id)) return
+        const owner = this.ctx.agents.get(event.job.owner)
+        if (owner !== undefined && belongsToRoot(owner)) {
+          late.add(event.job.id)
+        }
+      })
+    } catch (error) { failures.push(error) }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let killedCount = 0
+    let refreshing = false
+    let samplingReentrant = false
+    let stoppingDescendants = false
+    let initialDescendantsCaptured = false
+    let cancellingRoot = false
+    let initialRootCancelPending = true
+    const captureRootIdle = (): Promise<void> => {
+      let idle: Promise<void>
+      try { idle = agent.whenIdle() } catch (error) {
+        failures.push(error)
+        idle = Promise.reject(error)
+      }
+      waits.push(observeStopWait(idle))
+      return idle
+    }
+    const stopDescendants = (idle: Promise<void>, onAgent: (child: Agent) => void): void => {
+      if (stoppingDescendants) {
+        failures.push(new Error('reentrant descendant stop could not be confirmed'))
+        return
+      }
+      stoppingDescendants = true
+      try {
+        const descendants = this.ctx.get('subagents')?.stopDescendants(agent, onAgent, idle)
+        if (descendants !== undefined) waits.push(observeStopWait(descendants))
+        else if (owners.size > 1) failures.push(new Error('descendant stop is unavailable'))
+      } catch (error) { failures.push(error) } finally { stoppingDescendants = false }
+    }
+    const cancelRoot = (): void => {
+      if (cancellingRoot) return
+      cancellingRoot = true
+      try { agent.cancel({ kind: 'user' }, { keepInbox: true }) } catch (error) {
+        failures.push(error)
+      } finally { cancellingRoot = false }
+    }
+    const captureReentrant = (): void => {
+      if (samplingReentrant) {
+        failures.push(new Error('reentrant stop snapshot could not be confirmed'))
+        return
+      }
+      samplingReentrant = true
+      try {
+        if (!initialDescendantsCaptured) {
+          failures.push(new Error('reentrant stop before descendant capture could not be confirmed'))
+        }
+        const snapshotOwners = new Set<Agent>([agent, ...owners.values()])
+        const snapshots: { owner: Agent; jobs: readonly JobView[] }[] = []
+        for (const owner of snapshotOwners) {
+          if (this.ctx.agents.get(owner.id) !== owner) {
+            failures.push(new Error(`session "${owner.id}" changed while stopping`))
+            continue
+          }
+          try { snapshots.push({ owner, jobs: jobs?.list(owner.id) ?? [] }) } catch (error) { failures.push(error) }
+        }
+        // Queue only work visible to this explicit request, before its cancels.
+        for (const snapshot of snapshots) captureJobs(snapshot.owner, snapshot.jobs)
+        this.stopRevisions.set(agent, (this.stopRevisions.get(agent) ?? 0) + 1)
+        disarmGoal(agent)
+        const idle = captureRootIdle()
+        stopDescendants(idle, (child) => {
+          if (!snapshotOwners.has(child)) {
+            failures.push(new Error(`session "${child.id}" was not captured by the reentrant stop`))
+            return
+          }
+          this.stopRevisions.set(child, (this.stopRevisions.get(child) ?? 0) + 1)
+          disarmGoal(child)
+        })
+        initialRootCancelPending = false
+        cancelRoot()
+      } finally { samplingReentrant = false }
+    }
+    const captureAndCancel = (): void => {
+      if (refreshing) {
+        captureReentrant()
+        return
+      }
+      refreshing = true
+      initialDescendantsCaptured = false
+      initialRootCancelPending = true
+      try {
+        this.stopRevisions.set(agent, (this.stopRevisions.get(agent) ?? 0) + 1)
+        disarmGoal(agent)
+        const idle = captureRootIdle()
+        captureJobs(agent)
+        stopDescendants(idle, (child) => {
+          this.stopRevisions.set(child, (this.stopRevisions.get(child) ?? 0) + 1)
+          disarmGoal(child)
+          captureJobs(child)
+        })
+        initialDescendantsCaptured = true
+        if (initialRootCancelPending) {
+          initialRootCancelPending = false
+          cancelRoot()
+        }
+        while (killedCount < pendingKills.length) {
+          const job = pendingKills[killedCount++]!
+          try { jobs?.kill(job.id, job.owner, 'session stopped by user') } catch (error) {
+            job.waitAbort.abort()
+            failures.push(error)
+          }
+        }
+      } finally { refreshing = false }
+    }
+    transaction.refresh = captureAndCancel
+    try {
+      captureAndCancel()
+      const timeout = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new RemoteError(
+          'session/stop-unconfirmed', 'The stop was requested, but the work did not settle before the timeout.',
+          { reason: 'Timed out waiting for Session work to stop' },
+        )), SESSION_STOP_TIMEOUT_MS)
+      })
+      const results: PromiseSettledResult<void>[] = []
+      let joined = 0
+      while (joined < waits.length) {
+        const batch = waits.slice(joined)
+        joined = waits.length
+        results.push(...await Promise.race([Promise.allSettled(batch), timeout]))
+      }
+      for (const result of results) {
+        if (result.status === 'rejected') failures.push(result.reason)
+      }
+      let unattributedActiveJobs = 0
+      if (jobs !== undefined) {
+        try {
+          unattributedActiveJobs = jobs.list(agent.id).filter(job => job.owner === undefined
+            && (job.status === 'running' || job.status === 'stopping')).length
+        } catch (error) { failures.push(error) }
+      }
+      if (failures.length > 0) {
+        const reason = failures.map(error => error instanceof Error ? error.message : String(error)).join('; ')
+        throw new RemoteError('session/stop-unconfirmed', `Could not confirm all owned work stopped: ${reason}`, { reason })
+      }
+      return {
+        accepted: true,
+        ownedStopped: late.size === 0,
+        ...unattributedActiveJobs > 0 ? { unattributedActiveJobs } : {},
+        ...late.size > 0 ? { unconfirmedLateJobs: late.size } : {},
+      }
+    } finally {
+      if (this.stops.get(agent) === transaction) this.stops.delete(agent)
+      transaction.refresh = () => {}
+      if (timer !== undefined) clearTimeout(timer)
+      unsubscribe?.()
+    }
   }
 
   private async resolveAgent(sessionId: SessionId): Promise<Agent> {
@@ -547,6 +870,17 @@ export class SessionCommandController {
     return { id: inspected.meta.id, header: inspected.meta, events: inspected.events }
   }
 
+  /**
+   * Whether this Session already accepted, queued, claimed, or committed the request id.
+   * @param agent - resolved Agent receiving the prompt.
+   * @param requestId - caller-stable request identity.
+   * @returns true when a retry must not enqueue another message.
+   */
+  private hasPromptRequest(agent: Agent, requestId: SessionRequestId): boolean {
+    if (this.claimedPrompts.get(agent.session)?.has(requestId) === true) return true
+    return hasCommittedOrPendingPrompt(agent, requestId)
+  }
+
   private async forkWorkspace(source: SessionHeader): Promise<Workspace | undefined> {
     const workspaces = this.ctx.workspaceRegistry.list()
     const direct = workspaces.find(workspace => workspace.sessionIds.includes(source.id))
@@ -581,7 +915,7 @@ function resolvePromptFileReceipts(
   return { content: resolved, receiptIds: [...receiptIds] }
 }
 
-function hasPromptRequest(agent: Agent, requestId: SessionRequestId): boolean {
+function hasCommittedOrPendingPrompt(agent: Agent, requestId: SessionRequestId): boolean {
   const matches = (message: UserMessage): boolean => {
     const source = message.source
     return source.kind === 'user' && 'rpcId' in source && source.rpcId === requestId
@@ -590,6 +924,9 @@ function hasPromptRequest(agent: Agent, requestId: SessionRequestId): boolean {
   // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
   return agent.session.snapshotEvents().some((event) => {
     if (event.type !== 'user/message') return false
+    // A fork child inherits its parent's log: only child-owned events can prove
+    // this request was committed for this Session rather than for its parent.
+    if (!agent.session.isOwnSeq(event.seq)) return false
     const source = event.data.source
     return source.kind === 'user' && 'rpcId' in source && source.rpcId === requestId
   })

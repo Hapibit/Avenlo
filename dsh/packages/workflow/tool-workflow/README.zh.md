@@ -31,7 +31,9 @@ kind: "package-reference"
 
 模型提交三个参数外加一个开关：`meta`（必需的身份数据：`name`、`description`，以及可选的 `whenToUse` 与 `phases`）、`script`（必需的纯 JavaScript 脚本体——不含 `export const meta` 语句；其参数描述携带脚本体规则，工具描述携带钩子约定）、`args`（可选 JSON 对象，作为全局变量 `args` 向脚本公开；裸列表应包装到字段中，使协议 schema 如实表达形态），以及 `run_in_background`（可选；仅在 `enableRunInBackground` 生效时存在）。
 
-前台成功返回包络 `{ kind: 'foreground', runId, agentsStarted, result }`，向模型渲染为 `workflow "<name>" completed (<count> agent<optional-s>).`，后接 `Return value:` 与美化打印的 JSON。无法启动的工作流——脚本解析或 meta 校验失败——返回模型可以修正的错误。取消与执行失败返回 `Error: workflow run was cancelled` 或 `Error: workflow run failed: <error>`；部分输出绝不会被报告为成功。
+`meta` 只接受上述字段；每个 `phases` 项接受 `title`、`detail`、`provider` 和 `model`。`name`、`description` 和阶段 `title` 必须是非空字符串。任意脚本输入放在 `args` 中。
+
+前台成功返回 `{ kind: 'foreground', runId, agentsStarted, result, agentActivity?, stageFailures?, cleanupFailures? }`。可获取时，`agentActivity` 记录脚本结束时观察到的子调用失败数与尚未完成数。失败可能已由脚本处理，未完成调用的最终状态也可能在后续清理中变化；引擎无法提供观察结果时，输出会明确说明无法获取，而不是当作零。`stageFailures` 统计即使被脚本过滤掉、仍转换为 null 的普通阶段异常，与子任务失败分开。宿主报告的子任务清理错误另由可选的 `cleanupFailures` 计数；零错误不证明所有资源都已停止。无法启动的工作流——脚本解析或 meta 校验失败——返回模型可以修正的错误。取消与执行失败返回 `Error: workflow run was cancelled` 或 `Error: workflow run failed: <error>`，不会返回成功的运行包络。已完成的运行仍可能包含因子任务或阶段失败而产生的 null 结果，因此运行完成本身不能证明覆盖完整。子任务启动或结果通道失败等致命基础设施错误，即使发生在 `pipeline` 或 `parallel` 中，也会终止整个脚本。
 
 ### 运行期间的预期
 
@@ -39,7 +41,7 @@ kind: "package-reference"
 
 ### 后台运行
 
-`run_in_background: true` 会立刻返回 `{ kind: 'background', jobId, runId }`：运行以自有 `workflow` 任务身份注册到 `ctx.jobs`，会话头部任务列表因此从该任务的输出环实时流式显示它的 `phase()`、`log()` 与成员生命周期行，行的进度行跟随当前阶段。没有任何工具步骤信号到达该运行——`job_kill`、列表里的停止控件与 owner 拆除才是取消它的途径。结算即任务的结算：完成的运行把同一份渲染后的返回值作为任务的 result 交出（完成通知宣布它，模型结算后的第一次 `job_output` 携带它一次），被取消的运行以 kill 原因结算为 `killed`，失败的运行以脚本的失败信息结算为 `failed`。没有活体任务注册表与服务于调用方的控制器时调用失败，并点名缺失的组合部件。
+`run_in_background: true` 会立刻返回 `{ kind: 'background', jobId, runId }`：运行以自有 `workflow` 任务身份注册到 `ctx.jobs`，会话头部任务列表因此从该任务的输出环实时流式显示它的 `phase()`、`log()` 与成员生命周期行，行的进度行跟随当前阶段。没有任何工具步骤信号到达该运行——`job_kill`、列表里的停止控件与 owner 拆除才是取消它的途径。结算即任务的结算：完成的运行把同一份渲染后的返回值作为任务的 result 交出（完成通知如有投递会报告状态并提示 `job_output`，模型结算后的第一次 `job_output` 携带返回值一次），被取消的运行以 kill 原因结算为 `killed`，失败的运行以脚本的失败信息结算为 `failed`。没有活体任务注册表与服务于调用方的控制器时调用失败，并点名缺失的组合部件。
 
 ### 配置
 
@@ -67,7 +69,7 @@ kind: "package-reference"
 
 ### 运行生命周期
 
-`execute` 启动运行，并在 `try/finally` 内等待 `run.result`；该结构总会对运行执行 dispose。`exec.signal` 会桥接到 `run.cancel()`，包括启动前已经中止的情况。非 `completed` 结束原因会映射为报告原因的 `isError` 结果；完成时渲染 `{ kind, runId, agentsStarted, result }`，Native 渲染器只会在 `maxResultChars` 处截断该投影。
+`execute` 启动运行，并在 `try/finally` 内等待 `run.result`；该结构总会对运行执行 dispose。`exec.signal` 会桥接到 `run.cancel()`，包括启动前已经中止的情况。非 `completed` 结束原因会映射为报告原因的 `isError` 结果；完成时渲染 `{ kind, runId, agentsStarted, result, agentActivity?, cleanupFailures? }`；Native 渲染器在 `maxResultChars` 处截断 JSON 返回值，并单独报告可获取的子任务状态。
 
 ### 后台生命周期
 
@@ -121,7 +123,7 @@ kind: "package-reference"
 ##### 工作流指导
 
 ```markdown
-Use the <toolName> tool ONLY when the user explicitly asks for a workflow or for large multi-agent orchestration: you write a JavaScript script (the tool description documents the exact format) that fans work out across many subagents with phases and structured results. For one or two delegations, prefer plain subagent calls.
+Use the <toolName> tool ONLY when the user explicitly asks for a workflow or for large multi-agent orchestration: you write a JavaScript script (the tool description documents the exact format) that fans work out across many subagents with phases and structured results. For one or two delegations, prefer plain subagent calls. Preserve each expected input's identity and compare expected and returned outcomes before filtering or aggregation. In pipelines, check each stage: a failed agent() returns null that can pass to later stages. Retain that failure for its input unless recovery is verified. Return successful, failed, and missing items separately where known; treat null as unresolved when its meaning is uncertain and report failed or unresolved items. Avoid filter(Boolean), which can also discard valid falsy values. Do not claim complete coverage while items remain unresolved.
 ```
 
 #### Token 影响
@@ -150,7 +152,7 @@ Use the <toolName> tool ONLY when the user explicitly asks for a workflow or for
 
 #### 模型看到什么
 
-由模型编写的完整脚本、元数据与 args 会保留在 assistant 工具调用中。前台成功结果精确为 `workflow "<name>" completed (<count> agent<optional-s>).`、换行、`Return value:`、换行，以及美化打印且依赖数据的 JSON；达到上限时，会在新行添加 `… [truncated: <omitted> more characters]`。后台受理结果精确为 `workflow "<name>" started in the background as job <jobId>. Its return value arrives with the completion notice; check on it with job_output, stop it with job_kill.`，同样渲染的值稍后经任务完成播报与 `job_output` 抵达模型。失败结果精确为 `Error: workflow run was cancelled`（可以追加后缀 ` (<error>)`）、`Error: workflow run failed: <error-or-unknown error>` 或防御性的 `Error: workflow run ended abnormally (<reason>)`；没有所属 agent 的调用变为 `Error: workflow tool requires a calling agent (exec.agent was undefined)`。中间子 agent 消息会被省略。
+由模型编写的完整脚本、元数据与 args 会保留在 assistant 工具调用中。前台成功结果报告脚本完成、脚本结束时观察到的子调用状态（或无法获取状态），以及美化打印的返回值；达到上限时，会在新行添加 `… [truncated: <omitted> more characters]`。后台受理结果精确为 `workflow "<name>" started in the background as job <jobId>. Check status and read its return value with job_output; stop it with job_kill.`，完成播报如有投递会报告状态，同样渲染的值随后通过 `job_output` 抵达模型。失败结果报告 `Error: workflow run was cancelled` 或 `Error: workflow run failed: <error-or-unknown error>`，并附可获取的子调用观察结果（或说明无法获取），防御性情况报告 `Error: workflow run ended abnormally (<reason>)`；没有所属 agent 的调用变为 `Error: workflow tool requires a calling agent (exec.agent was undefined)`。中间子 agent 消息会被省略。
 
 #### Token 影响
 
@@ -169,7 +171,7 @@ Use the <toolName> tool ONLY when the user explicitly asks for a workflow or for
 
 - **后台运行不向模型报告中间值**——结算前的 `job_output` 只返回状态；返回值在完成时整体送达，取消仍会丢弃局部输出。
 - **`args` 必须是对象，Native 结果文本有界**——调用方把顶层数组／标量包装到字段中；规范工作流结果保持完整，超过 `maxResultChars` 的 JSON 会在面向模型的投影中截断，而不是存储在检索句柄背后。
-- **每次工具注册的工作流策略固定**——提供方选择、上限与工具名称属于部署配置，不是模型调用参数。
+- **每次工具注册的工作流策略固定**——子代理执行后端、上限与工具名称属于部署配置。PTC 工作流引擎在显式覆盖提供方或模型前，检查当前 Session 与可见子代理工具的策略；未覆盖时继承父级路由。其他引擎须自行执行其策略。阶段元数据不会选择模型路由。
 - **持久记录只覆盖顶层且只供观察**——嵌套 PTC mode dispatch 不记录；记录故障会刻意退化为不完整前缀，而不改变执行。
 - **尚无回放后台运行的 recorded-session 场景**——单元与真实引擎组合套件覆盖该路径；快照树只钉住 schema 与提示词文本。
 

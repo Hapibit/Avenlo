@@ -50,7 +50,7 @@ return { reviewed: reviews.length }
 
 插件消费方可以直接启动运行：`ctx.workflowEngine.start({ script, meta, args?, parent, signal? })`。`parent` 把每个子 agent 归属于调用它的 agent；`signal` 在中止时取消运行。`start()` 在运行存在之前校验 meta 块并解析脚本，因此格式错误的请求会立即以违规清单失败。
 
-返回的运行公开 `id`、`meta`、`result`、`cancel(reason?)` 与 `dispose()`。result 绝不拒绝：脚本失败以 `stopReason: 'error'` 兑现，取消以 `'cancelled'` 兑现。调用方拥有该运行——每条路径都要调用 `dispose()`；它会取消剩余工作，并按提供方的生命周期约定等待脚本与子 agent 清理完成。
+返回的运行公开 `id`、`meta`、`result`、`cancel(reason?)` 与 `dispose()`。result 绝不拒绝：脚本失败以 `stopReason: 'error'` 兑现，取消以 `'cancelled'` 兑现。可获取时，`agentActivity` 记录脚本结束时已观察的子调用失败数和未完成调用数；缺失表示未知。两项计数可能重叠，不能证明失败是否已处理或后续清理结果。可获取时，`stageFailures` 单独计数被转换为 `null` 的普通 `parallel()`／`pipeline()` 阶段异常；它不是子 agent 计数，也不断言脚本未处理这些失败。可获取时，`cleanupFailures` 单独计数宿主清理时报出的错误；零不证明所有资源都已停止。调用方拥有该运行——每条路径都要调用 `dispose()`；它会取消剩余工作，并按提供方的生命周期约定等待脚本与子 agent 清理完成。
 
 ### 失败与恢复
 

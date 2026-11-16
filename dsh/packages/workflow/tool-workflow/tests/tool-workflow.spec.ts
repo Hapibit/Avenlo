@@ -3,7 +3,7 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime, { TOOL_ABORTED_BEFORE_DISPATCH } from '@deepseek-ai/dsh-tools'
+import ToolRuntime, { assertObjectJsonSchema, TOOL_ABORTED_BEFORE_DISPATCH, validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import type { ToolExecutionResult, ToolExecutionToken } from '@deepseek-ai/dsh-tools'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { unsupportedInbox } from '@deepseek-ai/dsh-agent-loop-testkit'
@@ -19,7 +19,7 @@ import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
 import * as ToolTasks from '@deepseek-ai/dsh-tool-jobs'
 import SubagentRuntime from '@deepseek-ai/dsh-subagent'
 import PtcWorkflowEngine from '@deepseek-ai/dsh-workflow-ptc'
-import { mountWorkflowRuntime } from '../../workflow-ptc/tests/setup.ts'
+import { fakeParent, mountWorkflowRuntime } from '../../workflow-ptc/tests/setup.ts'
 import * as toolWorkflow from '../src/index.ts'
 import type {} from '../src/types.ts'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
@@ -147,6 +147,59 @@ describe('dsh-tool-workflow', () => {
     expect(rendered).toContain('workflow "audit" completed (7 agents)')
     expect(rendered).toContain('"findings"')
     expect(engine.disposed).toBe(1)
+  })
+
+  it('reports observed child failures and unfinished calls without changing a completed script into an error', async () => {
+    const { ctx, engine, parent } = await setup()
+    const pending = execute(ctx, { script: SCRIPT, meta: META }, { agent: parent })
+    await vi.waitFor(() => { expect(engine.requests).toHaveLength(1) })
+    engine.settle({
+      value: 'partial', stopReason: 'completed', agentsStarted: 3,
+      agentActivity: { failed: 1, incomplete: 1 },
+    })
+    const result = await pending
+    expect(result.isError).toBe(false)
+    expect(result.value).toMatchObject({ agentActivity: { failed: 1, incomplete: 1 }, result: 'partial' })
+    const rendered = (result.content[0] as { text: string }).text
+    expect(rendered).toContain('1 failed')
+    expect(rendered).toContain('1 incomplete')
+    expect(rendered).toContain('may have been handled')
+  })
+
+  it('reports ordinary stage failures even when the filtered value looks complete', async () => {
+    const { ctx, engine, parent } = await setup()
+    const pending = execute(ctx, { script: SCRIPT, meta: META }, { agent: parent })
+    await vi.waitFor(() => { expect(engine.requests).toHaveLength(1) })
+    engine.settle({ value: ['kept'], stopReason: 'completed', agentsStarted: 0, stageFailures: 2 })
+    const result = await pending
+    expect(result.isError).toBe(false)
+    expect(result.value).toMatchObject({ result: ['kept'], stageFailures: 2 })
+    const rendered = (result.content[0] as { text: string }).text
+    expect(rendered).toContain('2 ordinary stage failures')
+    expect(rendered).toContain('may have handled or filtered')
+  })
+
+  it('reports child activity as unavailable when an engine does not provide it', async () => {
+    const { ctx, engine, parent } = await setup()
+    const pending = execute(ctx, { script: SCRIPT, meta: META }, { agent: parent })
+    await vi.waitFor(() => { expect(engine.requests).toHaveLength(1) })
+    engine.settle({ value: 'legacy', stopReason: 'completed', agentsStarted: 1 })
+    const result = await pending
+    expect((result.content[0] as { text: string }).text).toContain('child activity unavailable')
+  })
+
+  it('preserves a successful script result while reporting a child cleanup failure', async () => {
+    const { ctx, engine, parent } = await setup()
+    const pending = execute(ctx, { script: SCRIPT, meta: META }, { agent: parent })
+    await vi.waitFor(() => { expect(engine.requests).toHaveLength(1) })
+    engine.settle({
+      value: 'answer', stopReason: 'completed', agentsStarted: 1,
+      agentActivity: { failed: 0, incomplete: 0 }, cleanupFailures: 1,
+    })
+    const result = await pending
+    expect(result.isError).toBe(false)
+    expect(result.value).toMatchObject({ result: 'answer', cleanupFailures: 1 })
+    expect((result.content[0] as { text: string }).text).toContain('1 child cleanup failure')
   })
 
   it('records one top-level run and its members in the calling Session after cleanup', async () => {
@@ -316,7 +369,7 @@ describe('dsh-tool-workflow', () => {
     const bare = execute(ctx, { script: SCRIPT, meta: META }, { agent: parent })
     await vi.waitFor(() => { expect(engine.requests.length).toBe(2) })
     engine.settle({ value: null, stopReason: 'cancelled', agentsStarted: 0 })
-    expect(((await bare).content[0] as { text: string }).text.trim().endsWith('cancelled')).toBe(true)
+    expect(((await bare).content[0] as { text: string }).text.trim().endsWith('cancelled; child activity unavailable; child cleanup status unavailable')).toBe(true)
   })
 
   it('an error result without a message renders the unknown-error fallback', async () => {
@@ -360,6 +413,42 @@ describe('dsh-tool-workflow', () => {
     const result = await execute(ctx, {}, { agent: parent })
     expect(result.isError).toBe(true)
     expect(result.error?.info?.code).toBe('INVALID_ARGS')
+  })
+
+  it.each([
+    ['metadata', { ...META, color: 'red' }, 'value.meta.color'],
+    ['phase', { ...META, phases: [{ title: 'Scan', order: 1 }] }, 'value.meta.phases[0].order'],
+  ])('advertises and rejects unknown %s fields before starting the workflow', async (_label, meta, field) => {
+    const { ctx, engine, parent } = await setup()
+    const parameters = (await ctx.systemPrompt.assemble()).tools.find(tool => tool.name === 'workflow')?.parameters
+    assertObjectJsonSchema(parameters)
+    const args = { script: SCRIPT, meta }
+    expect(validateJsonSchemaValue(parameters, args)).toContain(`"${field}" is not a declared property (additionalProperties: false)`)
+    engine.startError = new Error('invalid metadata reached the engine')
+    const result = await execute(ctx, args, { agent: parent })
+    expect(result.isError).toBe(true)
+    expect(result.error?.info?.code).toBe('INVALID_ARGS')
+  })
+
+  it('accepts all declared metadata fields and arbitrary script args', async () => {
+    const { ctx, engine, parent } = await setup()
+    const args = {
+      script: SCRIPT,
+      meta: {
+        ...META,
+        whenToUse: 'audit a repository',
+        phases: [{ title: 'Scan', detail: 'read files', provider: 'provider', model: 'model' }],
+      },
+      args: { files: ['a.ts'], nested: { extra: true } },
+    }
+    const parameters = (await ctx.systemPrompt.assemble()).tools.find(tool => tool.name === 'workflow')?.parameters
+    assertObjectJsonSchema(parameters)
+    expect(validateJsonSchemaValue(parameters, args)).toEqual([])
+    const pending = execute(ctx, args, { agent: parent })
+    await vi.waitFor(() => { expect(engine.requests).toHaveLength(1) })
+    expect(engine.requests[0]).toMatchObject({ meta: args.meta, args: args.args })
+    engine.settle({ value: null, stopReason: 'completed', agentsStarted: 0 })
+    expect((await pending).isError).toBe(false)
   })
 
   it('skips workflow startup when exec.signal is already aborted', async () => {
@@ -460,6 +549,7 @@ describe('dsh-tool-workflow', () => {
         id: session.id, options: {}, session, inbox: unsupportedInbox(), status: 'idle', ctx,
         send: () => {}, followup: () => {}, steer: () => {}, inject: () => {}, cancel: () => {},
         runMaintenance: task => task(new AbortController().signal), whenIdle: () => Promise.resolve(),
+        tryGenerateEphemeral: async () => ({ kind: 'unavailable' as const }),
       }
       await ctx.agents.register(parent)
       return { ctx, engine, parent, session }
@@ -470,6 +560,20 @@ describe('dsh-tool-workflow', () => {
       return ctx.jobs.readAt(jobId, 0, owner.id).chunks.map(chunk => chunk.text).join('')
     }
 
+    it('reports observed child activity in both job status and the returned result', async () => {
+      const { ctx, engine, parent } = await setupBackground()
+      const result = await execute(ctx, { script: SCRIPT, meta: META, run_in_background: true }, { agent: parent })
+      if (result.isError) throw new Error('expected background acceptance')
+      const jobId = (result.value as { jobId: string }).jobId as JobId
+      engine.settle({
+        value: 'partial', stopReason: 'completed', agentsStarted: 3,
+        agentActivity: { failed: 1, incomplete: 1 },
+      })
+      await vi.waitFor(() => { expect(ctx.jobs.get(jobId, parent.id).status).toBe('completed') })
+      expect(ctx.jobs.get(jobId, parent.id).detail).toContain('1 failed, 1 incomplete')
+      expect(ctx.jobs.read(jobId, parent.id).result).toContain('1 failed')
+    })
+
     it('registers an owned job, mirrors progress into its ring, and settles with the rendered value', async () => {
       const { ctx, engine, parent, session } = await setupBackground()
       const result = await execute(ctx, { script: SCRIPT, meta: META, run_in_background: true }, { agent: parent })
@@ -479,6 +583,7 @@ describe('dsh-tool-workflow', () => {
       expect(result.value).toEqual({ kind: 'background', jobId, runId: 'run-1' })
       expect((result.content[0] as { text: string }).text)
         .toContain(`workflow "audit" started in the background as job ${jobId}`)
+      expect((result.content[0] as { text: string }).text).toContain('read its return value with job_output')
       // The engine run carries no tool-step signal: the job owns cancellation.
       expect(engine.requests[0]!.signal).toBeUndefined()
 
@@ -509,7 +614,7 @@ describe('dsh-tool-workflow', () => {
       engine.settleRun(runId, { value: { findings: 2 }, stopReason: 'completed', agentsStarted: 4 })
       await vi.waitFor(() => { expect(jobs.get(job.id, parent.id).status).toBe('completed') })
       const settled = jobs.get(job.id, parent.id)
-      expect(settled.detail).toBe('4 agents')
+      expect(settled.detail).toBe('4 agents; child activity unavailable; child cleanup status unavailable')
       expect(settled.progress).toBeUndefined()
       const read = jobs.read(job.id, parent.id)
       expect(read.result).toContain('workflow "audit" completed (4 agents)')
@@ -534,7 +639,7 @@ describe('dsh-tool-workflow', () => {
       expect(jobs.kill(jobId, parent.id, 'operator stop')).toBe('requested')
       expect(engine.cancels).toEqual(['operator stop'])
       await vi.waitFor(() => { expect(jobs.get(jobId, parent.id).status).toBe('killed') })
-      expect(jobs.get(jobId, parent.id).detail).toBe('operator stop')
+      expect(jobs.get(jobId, parent.id).detail).toBe('child activity unavailable; child cleanup status unavailable; operator stop')
       expect(engine.disposed).toBe(1)
 
       // A reasonless kill falls back to the producer's default cancel reason.
@@ -555,7 +660,7 @@ describe('dsh-tool-workflow', () => {
       engine.settleRun(WorkflowRunId('run-1'), { value: null, stopReason: 'error', error: 'script exploded', agentsStarted: 2 })
       const jobs = ctx.jobs
       await vi.waitFor(() => { expect(jobs.get(firstId, parent.id).status).toBe('failed') })
-      expect(jobs.get(firstId, parent.id).detail).toBe('script exploded')
+      expect(jobs.get(firstId, parent.id).detail).toBe('script exploded; child activity unavailable; child cleanup status unavailable')
 
       // A failure without a message falls back to the unknown-error detail.
       const second = await execute(ctx, { script: SCRIPT, meta: META, run_in_background: true }, { agent: parent })
@@ -563,7 +668,27 @@ describe('dsh-tool-workflow', () => {
       const secondId = (second.value as { jobId: string }).jobId as JobId
       engine.settleRun(WorkflowRunId('run-2'), { value: null, stopReason: 'error', agentsStarted: 0 })
       await vi.waitFor(() => { expect(jobs.get(secondId, parent.id).status).toBe('failed') })
-      expect(jobs.get(secondId, parent.id).detail).toBe('unknown error')
+      expect(jobs.get(secondId, parent.id).detail).toBe('unknown error; child activity unavailable; child cleanup status unavailable')
+    })
+
+    it('carries observed child cleanup failures into the settled job', async () => {
+      const { ctx, engine, parent, session } = await setupBackground()
+      const result = await execute(
+        ctx,
+        { script: SCRIPT, meta: META, run_in_background: true },
+        { agent: parent, parent: {} as ToolExecutionToken },
+      )
+      if (result.isError) throw new Error('expected background acceptance')
+      const jobId = (result.value as { jobId: string }).jobId as JobId
+      engine.settleRun(WorkflowRunId('run-1'), {
+        value: 'ok',
+        stopReason: 'completed',
+        agentsStarted: 1,
+        cleanupFailures: 1,
+      })
+      await vi.waitFor(() => { expect(ctx.jobs.get(jobId, parent.id).status).toBe('completed') })
+      expect(ctx.jobs.get(jobId, parent.id).cleanupFailures).toBe(1)
+      expect(session.snapshotEvents().at(-1)?.data).toMatchObject({ cleanupFailures: 1 })
     })
 
     it('a nested transport call records job lifecycle but no workflow events, and a dispose failure still settles', async () => {
@@ -580,10 +705,12 @@ describe('dsh-tool-workflow', () => {
       engine.settleRun(WorkflowRunId('run-1'), { value: 'ok', stopReason: 'completed', agentsStarted: 1 })
       const jobs = ctx.jobs
       await vi.waitFor(() => { expect(jobs.get(jobId, parent.id).status).toBe('completed') })
-      expect(jobs.get(jobId, parent.id).detail).toBe('1 agent')
+      expect(jobs.get(jobId, parent.id).detail).toBe('1 agent; child activity unavailable; 1 child cleanup failure reported')
+      expect(jobs.get(jobId, parent.id).cleanupFailures).toBe(1)
+      expect(jobs.read(jobId, parent.id).result).toContain('"ok"')
       expect(warn.mock.calls.map(args => String(args[0])).join('\n')).toContain('dispose failed')
       expect(session.snapshotEvents().map(event => event.type)).toEqual(['job/registered', 'job/settled'])
-      expect(session.snapshotEvents().at(-1)?.data).toMatchObject({ producerReported: true })
+      expect(session.snapshotEvents().at(-1)?.data).toMatchObject({ producerReported: true, cleanupFailures: 1 })
     })
 
     it('a synchronous engine rejection registers no job', async () => {
@@ -621,6 +748,39 @@ describe('dsh-tool-workflow', () => {
   })
 
   describe('composition with the sandboxed PTC workflow engine', () => {
+    it('reports handled failures and dropped calls to the model through the real PTC engine', async () => {
+      const ctx = new Context()
+      onTestFinished(async () => { await ctx.fiber.dispose() })
+      await ctx.plugin(SystemPrompt)
+      await ctx.plugin(ToolRuntime)
+      await ctx.plugin(SessionProjectionRegistry)
+      provideWorkingDirectoryFixture(ctx)
+      await ctx.plugin(SubagentRuntime)
+      ctx.subagents.registerProvider({
+        name: 'spawn',
+        capabilities: { agentOptions: true, agentPreset: false, outputSchema: true, depthLimit: true },
+        inheritsParentContext: false,
+        start: async () => ({
+          id: SessionId('controlled-child'),
+          result: Promise.resolve({ output: [], stopReason: 'error' }),
+          dispose: async () => {},
+        }),
+      })
+      await mountWorkflowRuntime(ctx)
+      await ctx.plugin(PtcWorkflowEngine, {})
+      await ctx.plugin(toolWorkflow, {})
+      const parent = await fakeParent(ctx)
+      const result = await execute(ctx, {
+        script: 'const failed = await agent("failed"); agent("dropped"); return failed === null ? "handled" : "unexpected"',
+        meta: { name: 'partial', description: 'reports observed child activity' },
+      }, { agent: parent })
+      expect(result.isError).toBe(false)
+      expect(result.value).toMatchObject({ result: 'handled', agentActivity: { failed: 1, incomplete: 1 } })
+      const rendered = (result.content[0] as { text: string }).text
+      expect(rendered).toContain('1 failed, 1 incomplete')
+      expect(rendered).toContain('may have been handled')
+    }, 15_000)
+
     it('an abort releases the tool even when the script parks on a promise no hook owns', async () => {
       const ctx = new Context()
       onTestFinished(async () => { await ctx.fiber.dispose() })
@@ -679,6 +839,7 @@ describe('dsh-tool-workflow', () => {
         id: session.id, options: {}, session, inbox: unsupportedInbox(), status: 'idle', ctx,
         send: () => {}, followup: () => {}, steer: () => {}, inject: () => {}, cancel: () => {},
         runMaintenance: task => task(new AbortController().signal), whenIdle: () => Promise.resolve(),
+        tryGenerateEphemeral: async () => ({ kind: 'unavailable' as const }),
       }
       await ctx.agents.register(parent)
 
@@ -693,7 +854,7 @@ describe('dsh-tool-workflow', () => {
       const jobs = ctx.jobs
 
       await vi.waitFor(() => { expect(jobs.get(jobId, parent.id).status).toBe('completed') }, { timeout: 10_000 })
-      expect(jobs.get(jobId, parent.id).detail).toBe('0 agents')
+      expect(jobs.get(jobId, parent.id).detail).toBe('0 agents; 0 failed, 0 incomplete when the script settled; 0 child cleanup failures reported')
       const ring = jobs.readAt(jobId, 0, parent.id).chunks.map(chunk => chunk.text).join('')
       expect(ring).toContain('halfway')
       expect(jobs.read(jobId, parent.id).result).toContain('"ok": true')

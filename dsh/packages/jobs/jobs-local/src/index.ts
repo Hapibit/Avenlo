@@ -13,14 +13,15 @@
 import { randomUUID } from 'node:crypto'
 import { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { ScopedLayers, scopeOf } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { deadline, timeoutOf } from '@deepseek-ai/dsh-timeout'
-import { JobRegistry, JobId } from '@deepseek-ai/dsh-jobs'
+import { JobRegistry, JobId, createJobCompletionMessage } from '@deepseek-ai/dsh-jobs'
 import type {
   JobAppendOptions, JobEvent, JobEvents, JobHandle, JobKind, JobOutcome, JobOutputRead, JobOutputSource,
-  JobRead, JobRegisteredData, JobSettleCause, JobSettledData, JobSpec, JobStatus, JobToolCall, JobView,
+  JobRead, JobReadStage, JobRegisteredData, JobSettleCause, JobSettledData, JobSpec, JobStatus, JobToolCall, JobView,
 } from '@deepseek-ai/dsh-jobs'
 import { JobEventHub, JobLayer } from './events.ts'
 import { startPump } from './pump.ts'
@@ -89,17 +90,23 @@ interface TrackedJob {
   modelCursor: number
   /** Whether the first post-settlement read already handed out `result`. */
   resultDelivered: boolean
+  /** The one uncommitted delivery staged by {@link JobRegistry.stageRead}. */
+  pendingRead: PendingJobRead | undefined
   /** Producer-shared progress line and commit binding. */
   state: ProducerState
   /** Terminal reason; a recorded kill reason is merged in at settlement. */
   detail: string | undefined
   result: string | undefined
+  /** Producer-reported cleanup failures at settlement; absence means unreported. */
+  cleanupFailures: number | undefined
   startedAt: number
   finishedAt: number | undefined
   /** Reason recorded by {@link JobRegistry.kill}, merged into a `killed` settlement's detail. */
   killReason: string | undefined
   /** Set once a kill or teardown cancel ran; settlement reports it as the cause. */
   settleCause: JobSettleCause | undefined
+  /** Whether the first settlement came from the producer fulfilling `done`. */
+  producerReported: boolean | undefined
   /** Resolves once the terminal record is committed and announced. */
   settled: Promise<void>
   /** Resolver for {@link settled}, called by the first effective settlement. */
@@ -115,6 +122,15 @@ interface TrackedJob {
    * follows a source that withdraws its file.
    */
   spillPaths: (string | undefined)[]
+}
+
+/** One read staged for a tool result that has not been accepted yet. */
+interface PendingJobRead {
+  readonly token: object
+  readonly chunks: JobRead['chunks']
+  readonly lossy: boolean
+  readonly result: string | undefined
+  readonly next: number
 }
 
 /** True for the three terminal {@link JobStatus} values. */
@@ -160,6 +176,12 @@ export class LocalJobRegistry extends JobRegistry {
   /** Schemastery-defaulted pull-source poll interval. */
   private readonly pumpPollMs: number
   private store = new Map<JobId, TrackedJob>()
+  private readonly pendingReads = new Map<object, TrackedJob>()
+  private readonly suppressedWakes = new WeakSet<TrackedJob>()
+  /** Terminal wait views retain their exact job only while the view is reachable. */
+  private readonly stopWaitReceipts = new WeakMap<JobView, TrackedJob>()
+  private readonly settlementDeliveries = new Map<JobEvent, { job: TrackedJob; delivered: boolean }>()
+  private readonly feedbackDeliveries = new Map<UserMessage, { agent: Agent; fromSeq: number; nextTurn: readonly UserMessage[]; nextStep: readonly UserMessage[] }>()
   /**
    * Controllers and scoped subscriptions layered by the scope that registered
    * them, in the tools-registry shape: a contribution files into its
@@ -202,6 +224,51 @@ export class LocalJobRegistry extends JobRegistry {
     return {
       subscribe: (filter, listener) => this.hub.subscribe(registrar, filter, listener),
     }
+  }
+
+  override suppressCompletionWake(id: JobId, caller: SessionId): void { this.suppressedWakes.add(this.expect(id, caller)) }
+  override isCompletionWakeSuppressed(id: JobId, caller: SessionId): boolean { return this.suppressedWakes.has(this.expect(id, caller)) }
+  override isProducerReportedForStop(view: JobView, id: JobId, owner: SessionId): boolean {
+    const job = this.stopWaitReceipts.get(view)
+    if (job === undefined || job.id !== id || job.owner?.id !== owner || job.producerReported !== true) return false
+    // Workflow producers must report cleanup; absence is unconfirmed, not zero.
+    if ((job.kind as string) === 'workflow') return job.cleanupFailures === 0
+    return (job.cleanupFailures ?? 0) === 0
+  }
+  override isDeliveringWorkFeedback(agent: Agent, message: UserMessage): boolean {
+    if (this.selfCtx.get('agents')?.get(agent.id) !== agent) return false
+    for (const [original, window] of this.feedbackDeliveries) {
+      if (window.agent !== agent) continue
+      if (original === message) return true
+      // Session append detaches the message; accept only its exact committed insertion snapshot.
+      // oxlint-disable-next-line typescript/no-deprecated -- map the producer window to the durable insertion identity.
+      const events = agent.session.snapshotEvents().slice(window.fromSeq)
+      const canonical = JSON.stringify(original)
+      const pending = { 'next-turn': [...window.nextTurn], 'next-step': [...window.nextStep] }
+      let firstInsertion: UserMessage | undefined
+      let canceled = false
+      for (const event of events) {
+        if (event.type !== 'agent/inbox/spliced') continue
+        const splice = event.data
+        const removed = pending[splice.target].splice(splice.start, splice.removedCount ?? 0, ...splice.inserted)
+        if (firstInsertion !== undefined && removed.includes(firstInsertion) && splice.outcome === 'canceled') canceled = true
+        firstInsertion ??= splice.inserted.find(item => JSON.stringify(item) === canonical)
+      }
+      if (firstInsertion === message && !canceled) return true
+    }
+    return false
+  }
+  override deliverCompletionNotice(event: Extract<JobEvent, { type: 'settled' }>, deliver: (message: UserMessage) => void): boolean {
+    const active = this.settlementDeliveries.get(event)
+    if (active === undefined || active.delivered) return false
+    const owner = active.job.owner
+    if (owner === undefined || this.selfCtx.get('agents')?.get(owner.id) !== owner) return false
+    active.delivered = true
+    const message = createJobCompletionMessage(this.view(active.job))
+    if (!this.suppressedWakes.has(active.job)) this.feedbackDeliveries.set(message, { agent: owner, fromSeq: owner.session.seq,
+      nextTurn: [...owner.inbox.nextTurn], nextStep: [...owner.inbox.nextStep] })
+    try { deliver(message) } finally { this.feedbackDeliveries.delete(message) }
+    return true
   }
 
   start(spec: JobSpec): JobId {
@@ -254,13 +321,16 @@ export class LocalJobRegistry extends JobRegistry {
       ring,
       modelCursor: 0,
       resultDelivered: false,
+      pendingRead: undefined,
       state,
       detail: undefined,
       result: undefined,
+      cleanupFailures: undefined,
       startedAt: Date.now(),
       finishedAt: undefined,
       killReason: undefined,
       settleCause: undefined,
+      producerReported: undefined,
       settled,
       markSettled,
       waitResolvers: new Set(),
@@ -318,7 +388,60 @@ export class LocalJobRegistry extends JobRegistry {
   }
 
   read(id: JobId, caller?: SessionId): JobRead {
-    return this.readJob(this.expect(id, caller))
+    const job = this.expect(id, caller)
+    if (job.pendingRead !== undefined) throw new Error(`jobs: job ${job.id} already has a staged read; acknowledge or release it first`)
+    return this.readJob(job)
+  }
+
+  override stageRead(id: JobId, caller?: SessionId): JobReadStage {
+    const job = this.expect(id, caller)
+    if (job.pendingRead !== undefined) throw new Error(`jobs: job ${job.id} already has a staged read; acknowledge or release it first`)
+    const read = job.ring.readFrom(job.modelCursor)
+    const result = isTerminal(job.status) && !job.resultDelivered ? job.result : undefined
+    const token = {}
+    const pending: PendingJobRead = {
+      token,
+      chunks: read.chunks,
+      lossy: read.lossy,
+      result,
+      next: job.ring.total,
+    }
+    job.pendingRead = pending
+    this.pendingReads.set(token, job)
+    return {
+      chunks: pending.chunks,
+      lossy: pending.lossy,
+      ...result !== undefined ? { result } : {},
+      job: this.view(job),
+      token,
+    }
+  }
+
+  override ackRead(token: object, caller?: SessionId): void {
+    const job = this.pendingReads.get(token)
+    if (job === undefined) return
+    this.expect(job.id, caller)
+    const pending = job.pendingRead
+    if (pending?.token !== token) {
+      this.pendingReads.delete(token)
+      return
+    }
+    job.modelCursor = Math.max(job.modelCursor, pending.next)
+    if (pending.result !== undefined) job.resultDelivered = true
+    // Same rule as settlement: an acknowledgement consumes only the bytes its
+    // stage captured, so bytes that arrived later stay on top of the settled
+    // cap until the read that hands them to the model trims them.
+    if (isTerminal(job.status)) job.ring.trim(Math.max(this.settledRetainBytes, job.ring.total - job.modelCursor))
+    job.pendingRead = undefined
+    this.pendingReads.delete(token)
+  }
+
+  override releaseRead(token: object, caller?: SessionId): void {
+    const job = this.pendingReads.get(token)
+    if (job === undefined) return
+    this.expect(job.id, caller)
+    if (job.pendingRead?.token === token) job.pendingRead = undefined
+    this.pendingReads.delete(token)
   }
 
   readAt(id: JobId, from: number, caller?: SessionId): JobOutputRead {
@@ -426,6 +549,7 @@ export class LocalJobRegistry extends JobRegistry {
       status: job.status,
       ...job.state.progress !== undefined ? { progress: job.state.progress } : {},
       ...job.detail !== undefined ? { detail: job.detail } : {},
+      ...job.cleanupFailures === undefined ? {} : { cleanupFailures: job.cleanupFailures },
       startedAt: job.startedAt,
       ...job.finishedAt !== undefined ? { finishedAt: job.finishedAt } : {},
       output: {
@@ -437,13 +561,15 @@ export class LocalJobRegistry extends JobRegistry {
   }
 
   private emit(event: JobEvent, owner: Agent | undefined): void {
-    this.hub.emit(event, owner)
+    const job = event.type === 'settled' ? this.store.get(event.job.id) : undefined
+    if (job !== undefined) this.settlementDeliveries.set(event, { job, delivered: false })
+    try { this.hub.emit(event, owner) } finally { this.settlementDeliveries.delete(event) }
   }
 
   /** Publish committed facts before live subscribers or completion waiters react. */
   private recordSessionEvent(
     job: TrackedJob,
-    settlement?: Pick<JobSettledData, 'finishedAt' | 'status' | 'cause' | 'producerReported' | 'detail'>,
+    settlement?: Pick<JobSettledData, 'finishedAt' | 'status' | 'cause' | 'producerReported' | 'cleanupFailures' | 'detail'>,
   ): void {
     const owner = job.owner
     if (owner === undefined) return
@@ -524,7 +650,9 @@ export class LocalJobRegistry extends JobRegistry {
         d.signal.addEventListener('abort', onAbort, { once: true })
       })
     }
-    return this.view(job)
+    const view = this.view(job)
+    if (isTerminal(job.status)) this.stopWaitReceipts.set(view, job)
+    return view
   }
 
   /**
@@ -602,6 +730,7 @@ export class LocalJobRegistry extends JobRegistry {
    */
   private settle(job: TrackedJob, outcome: JobOutcome, cause: JobSettleCause, producerReported: boolean): void {
     if (isTerminal(job.status)) return
+    job.producerReported = producerReported
     job.status = outcome.status
     // A killed settlement carries the recorded kill reason in its detail:
     // producer facts first (`signal: SIGTERM; cancelled by the user`). A job
@@ -616,9 +745,11 @@ export class LocalJobRegistry extends JobRegistry {
     }
     job.state.progress = undefined
     job.result = outcome.result
+    job.cleanupFailures = outcome.cleanupFailures
     job.finishedAt = Date.now()
     this.recordSessionEvent(job, {
       finishedAt: job.finishedAt, status: outcome.status, cause, producerReported,
+      ...job.cleanupFailures === undefined ? {} : { cleanupFailures: job.cleanupFailures },
       ...job.detail !== undefined ? { detail: job.detail } : {},
     })
     // Settlement ends the stream: trim to the settled cap before any observer
@@ -662,6 +793,10 @@ export class LocalJobRegistry extends JobRegistry {
   /** Drop settled records and announce each removal, the one visible-set change no per-job record carries. */
   private drop(jobs: readonly TrackedJob[]): void {
     for (const job of jobs) {
+      if (job.pendingRead !== undefined) {
+        this.pendingReads.delete(job.pendingRead.token)
+        job.pendingRead = undefined
+      }
       this.store.delete(job.id)
       this.emit({ type: 'removed', job: this.view(job) }, job.owner)
     }

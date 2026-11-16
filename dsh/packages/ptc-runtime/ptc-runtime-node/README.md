@@ -85,7 +85,7 @@ Service consumers pass an object as `stateOwner` to reuse its environment and aw
 
 ### Deadlines and cancellation
 
-For calls carrying a Session policy, a mode change cancels admission even while waiting for cleanup or process startup. Restoring the previous mode does not revive a canceled call.
+For calls carrying a Session policy, a mode change cancels admission even while waiting for cleanup or process startup. Restoring the previous mode does not revive a canceled call. A committed `plan/mode` switch to active aborts programs already running for that same Session, in per-call and retained modes alike; an interrupted retained evaluation clears its variables with the process. Only runs whose resolved policy carries that Session identity are matched — runs without one and other Sessions are unaffected — and the observer reacts to committed events only, so a selection still queued for an open turn's next accepted pre-step aborts nothing until it is appended. An idle retained environment is untouched because no evaluation was aborted, and admission of later runs remains plan mode's tool-guard concern. The abort uses the normal cancellation path and does not change the sandbox mode, strengthen confinement, or replace OS sandboxing.
 
 The PTC consumer exposes per-call timeout and approved sandbox choices as described in [dsh-tools](../../core/tools/README.md#ptc-mode). The runtime's readonly `timeout` descriptor reports its effective default and maximum to that consumer. The provider owns execution syntax, output syntax and state-retention guidance in `executionInstructions`. The tool consumer appends those mode-specific rules to its model-visible schema without inferring persistence from `programFormat`.
 

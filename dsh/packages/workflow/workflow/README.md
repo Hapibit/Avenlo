@@ -50,7 +50,7 @@ When the script settles, the run's result resolves with the returned value, the 
 
 Plugin consumers can start a run directly: `ctx.workflowEngine.start({ script, meta, args?, parent, signal? })`. `parent` attributes every child to the invoking agent; `signal` cancels the run when aborted. `start()` validates the meta block and parses the script before a run exists, so a malformed request fails immediately with a violation list.
 
-A returned run exposes `id`, `meta`, `result`, `cancel(reason?)`, and `dispose()`. The result never rejects: a script failure resolves with `stopReason: 'error'`, cancellation with `'cancelled'`. The caller owns the run — call `dispose()` on every path; it cancels remaining work and waits for script and child cleanup under the providers' lifecycle contracts.
+A returned run exposes `id`, `meta`, `result`, `cancel(reason?)`, and `dispose()`. The result never rejects: a script failure resolves with `stopReason: 'error'`, cancellation with `'cancelled'`. When provided, `agentActivity` records child-call failures observed and calls incomplete at script settlement; a missing observation means unknown. The counts can overlap and do not establish whether a failure was handled or what cleanup later accomplished. `stageFailures`, when provided, separately counts ordinary `parallel()` or `pipeline()` stage throws converted to `null`; it is not a child-agent count and does not assert the script left them unhandled. `cleanupFailures`, when provided, separately counts errors reported by host cleanup; zero does not certify all resources stopped. The caller owns the run — call `dispose()` on every path; it cancels remaining work and waits for script and child cleanup under the providers' lifecycle contracts.
 
 ### Failures and recovery
 

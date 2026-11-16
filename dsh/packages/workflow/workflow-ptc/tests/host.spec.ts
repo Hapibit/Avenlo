@@ -9,6 +9,7 @@ import SessionProjections from '@deepseek-ai/dsh-session-projection'
 import SandboxPolicy from '@deepseek-ai/dsh-sandbox-policy'
 import SubagentRuntime from '@deepseek-ai/dsh-subagent'
 import type { SubagentActivation, SubagentResult } from '@deepseek-ai/dsh-subagent'
+import type { WorkflowResultInfo } from '@deepseek-ai/dsh-workflow'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import PtcWorkflowEngine from '../src/index.ts'
 import { fakeParent } from './setup.ts'
@@ -71,7 +72,7 @@ describe('workflow host callback validation', () => {
     setSandboxMode(parent.session, 'danger-full-access')
     const handle = start()
     try {
-      expect(await handle.result).toEqual({ value: null, stopReason: 'completed', agentsStarted: 0 })
+      expect(await handle.result).toEqual({ value: null, stopReason: 'completed', agentsStarted: 0, cleanupFailures: 0 })
     } finally { await handle.dispose() }
   })
 
@@ -184,12 +185,114 @@ describe('workflow host callback validation', () => {
 })
 
 describe('workflow runtime outcomes', () => {
+  it('waits for a shared pending disposal and reports its failure once', async () => {
+    const disposing = Promise.withResolvers<undefined>()
+    const release = Promise.withResolvers<undefined>()
+    const dispose = vi.fn(async () => {
+      disposing.resolve(undefined)
+      await release.promise
+      throw new Error('cleanup failed')
+    })
+    const { ctx, start } = await setup(async (bindings) => {
+      const child = await bindings.startChild!({ prompt: 'work' })
+      void bindings.disposeChild!(child)
+      return completed
+    })
+    vi.spyOn(ctx.subagents, 'startActivation').mockResolvedValue({
+      childId: SessionId('cleanup-child'),
+      result: Promise.resolve({ output: [], stopReason: 'completed' }),
+      dispose,
+    })
+    const ended: WorkflowResultInfo[] = []
+    ctx.on('workflow/end', (_info, result) => { ended.push(result) })
+    const handle = start()
+    let settled = false
+    void handle.result.then(() => { settled = true })
+    try {
+      await disposing.promise
+      expect(settled).toBe(false)
+      release.resolve(undefined)
+      const result = await handle.result
+      expect(result).toMatchObject({ stopReason: 'completed', cleanupFailures: 1 })
+      expect(dispose).toHaveBeenCalledOnce()
+      expect(ended[0]?.cleanupFailures).toBe(1)
+    } finally {
+      release.resolve(undefined)
+      await handle.dispose()
+    }
+  })
+
+  it('detaches activity for the caller and workflow/end from the runtime result', async () => {
+    const runtimeActivity = { failed: 1, incomplete: 1 }
+    const { ctx, start } = await setup(() => Promise.resolve({
+      logs: [], value: { value: 'handled', stopReason: 'completed', agentsStarted: 2, agentActivity: runtimeActivity },
+    }))
+    let eventActivity: { failed: number; incomplete: number } | undefined
+    ctx.on('workflow/end', (_info, result) => {
+      eventActivity = result.agentActivity
+      if (eventActivity !== undefined) eventActivity.failed = 9
+    })
+    const handle = start()
+    try {
+      const result = await handle.result
+      expect(result.agentActivity).toEqual({ failed: 1, incomplete: 1 })
+      expect(runtimeActivity).toEqual({ failed: 1, incomplete: 1 })
+      expect(eventActivity).toEqual({ failed: 9, incomplete: 1 })
+      result.agentActivity!.incomplete = 8
+      expect(eventActivity!.incomplete).toBe(1)
+    } finally { await handle.dispose() }
+  })
+
+  it('accepts overlapping failed and incomplete observations of one call', async () => {
+    const { start } = await setup(() => Promise.resolve({
+      logs: [], value: { value: null, stopReason: 'completed', agentsStarted: 1, agentActivity: { failed: 1, incomplete: 1 } },
+    }))
+    const handle = start()
+    try {
+      await expect(handle.result).resolves.toMatchObject({
+        stopReason: 'completed', agentsStarted: 1, agentActivity: { failed: 1, incomplete: 1 },
+      })
+    } finally { await handle.dispose() }
+  })
+
+  it.each([
+    { name: 'null', activity: null },
+    { name: 'array', activity: [] },
+    { name: 'negative', activity: { failed: -1, incomplete: 0 } },
+    { name: 'fraction', activity: { failed: 0, incomplete: 0.5 } },
+    { name: 'unsafe integer', activity: { failed: Number.MAX_SAFE_INTEGER + 1, incomplete: 0 } },
+    { name: 'more failures than admitted', activity: { failed: 2, incomplete: 0 } },
+    { name: 'more incomplete than admitted', activity: { failed: 0, incomplete: 2 } },
+    { name: 'string', activity: { failed: '1', incomplete: 0 } },
+    { name: 'missing field', activity: { failed: 0 } },
+  ])('rejects malformed runtime activity: $name', async ({ activity: agentActivity }) => {
+    const { start } = await setup(() => Promise.resolve({
+      logs: [], value: { value: null, stopReason: 'completed', agentsStarted: 1, agentActivity },
+    }))
+    const handle = start()
+    try {
+      const result = await handle.result
+      expect(result.stopReason).toBe('error')
+      expect(result.agentActivity).toBeUndefined()
+    } finally { await handle.dispose() }
+  })
+
+  it('leaves activity unknown after an execution substrate failure', async () => {
+    const { start } = await setup(() => Promise.resolve({ logs: [], error: { kind: 'worker-exit', message: 'worker exited' } }))
+    const handle = start()
+    try {
+      const result = await handle.result
+      expect(result.stopReason).toBe('error')
+      expect(result.agentActivity).toBeUndefined()
+    } finally { await handle.dispose() }
+  })
+
   it('collects child results without parent delivery and waits for child cleanup before settling', async () => {
     const disposing = Promise.withResolvers<undefined>()
     const released = Promise.withResolvers<undefined>()
     const schema = { type: 'object' as const, properties: { answer: { type: 'number' as const } } }
     const { ctx, parent, start } = await setup(async (bindings) => {
-      const child = await bindings.startChild!({ prompt: 'answer', schema, model: 'selected' })
+      const child = await bindings.startChild!({ prompt: 'answer', schema })
       expect(child).toEqual({ callId: 1, childId: 'ready-child' })
       expect(await bindings.childResult!(child)).toEqual({ output: [], structured: { answer: 42 }, stopReason: 'completed' })
       await bindings.disposeChild!(child)
@@ -215,7 +318,7 @@ describe('workflow runtime outcomes', () => {
         provider: 'stub', label: 'host-test child 1', delivery: 'caller',
         request: {
           cwd: ctx.workingDirectory.get(parent.session),
-          prompt: [{ type: 'text', text: 'answer' }], outputSchema: schema, agentOptions: { model: 'selected' },
+          prompt: [{ type: 'text', text: 'answer' }], outputSchema: schema,
         },
       })
       released.resolve(undefined)
@@ -232,6 +335,8 @@ describe('workflow runtime outcomes', () => {
     [{ value: null, stopReason: 'cancelled', agentsStarted: -1 }, 'invalid workflow agent count'],
     [{ stopReason: 'completed', agentsStarted: 0 }, 'missing its value'],
     [{ value: null, stopReason: 'error', agentsStarted: 0, error: 5 }, 'error must be a string'],
+    [{ value: null, stopReason: 'completed', agentsStarted: 0, stageFailures: -1 }, 'invalid workflow stage failure count'],
+    [{ value: null, stopReason: 'completed', agentsStarted: 0, stageFailures: 0.5 }, 'invalid workflow stage failure count'],
   ] as const)('maps an invalid terminal result %j to a workflow error', async (value, message) => {
     const { start } = await setup(() => Promise.resolve({ logs: [], value }))
     const handle = start()
@@ -254,8 +359,34 @@ describe('workflow runtime outcomes', () => {
       const result = await handle.result
       expect(result.stopReason).toBe('cancelled')
       expect(result.error).toContain('stop requested')
+      expect(result.agentActivity).toBeUndefined()
     } finally {
       failure.reject(new Error('test cleanup'))
+      await handle.dispose()
+    }
+  })
+
+  it('carries stage failures already observed by a value that lost the cancellation race', async () => {
+    const entered = Promise.withResolvers<undefined>()
+    const release = Promise.withResolvers<undefined>()
+    const { start } = await setup(async () => {
+      entered.resolve(undefined)
+      await release.promise
+      return {
+        logs: [],
+        value: { value: 'late value', stopReason: 'completed', agentsStarted: 0, stageFailures: 2 },
+      }
+    })
+    const handle = start()
+    try {
+      await entered.promise
+      handle.cancel('stop requested')
+      release.resolve(undefined)
+      const result = await handle.result
+      expect(result).toMatchObject({ value: null, stopReason: 'cancelled', stageFailures: 2 })
+      expect(result.error).toContain('stop requested')
+    } finally {
+      release.resolve(undefined)
       await handle.dispose()
     }
   })
@@ -264,10 +395,10 @@ describe('workflow runtime outcomes', () => {
     await expect(setup(undefined, 'python')).rejects.toThrow('requires the Node TypeScript PTC runtime')
   })
 
-  it('disposes a child published after workflow cancellation', async () => {
+  it.each([false, true])('reports late-child cleanup failure after cancellation: %s', async (failCleanup) => {
     const entered = Promise.withResolvers<undefined>()
     const publication = Promise.withResolvers<SubagentActivation>()
-    const disposed = vi.fn(() => Promise.resolve())
+    const disposed = vi.fn(() => failCleanup ? Promise.reject(new Error('late cleanup failed')) : Promise.resolve())
     const { ctx, start } = await setup(async (bindings) => {
       await expect(bindings.startChild!({ prompt: 'child' })).rejects.toThrow('workflow child started after cancellation')
       return completed
@@ -286,7 +417,9 @@ describe('workflow runtime outcomes', () => {
       await entered.promise
       handle.cancel('stop during child startup')
       publication.resolve(child)
-      expect((await handle.result).stopReason).toBe('cancelled')
+      const result = await handle.result
+      expect(result.stopReason).toBe('cancelled')
+      expect(result.cleanupFailures).toBe(failCleanup ? 1 : 0)
       expect(disposed).toHaveBeenCalledOnce()
     } finally {
       publication.resolve(child)

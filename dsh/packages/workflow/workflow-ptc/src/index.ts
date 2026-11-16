@@ -8,8 +8,10 @@ import { randomUUID } from 'node:crypto'
 import { availableParallelism } from 'node:os'
 import * as vm from 'node:vm'
 import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-ptc-runtime'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
+import type {} from '@deepseek-ai/dsh-tool-subagent/model-selection-settings'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import z from '@deepseek-ai/schemastery'
 import WorkflowEngine, { WorkflowError, WorkflowRunId } from '@deepseek-ai/dsh-workflow'
@@ -155,6 +157,8 @@ class PtcWorkflowEngine extends WorkflowEngine {
     // Captured service handles keep a holder-owned run usable after engine unload.
     const runCtx = this.ctx
     const subagents = runCtx.subagents
+    const modelSelection = runCtx.get('subagentModelSelection')?.captureFor(request.parent)
+    const llm = runCtx.get('llm')
     const run = new PtcWorkflowRun(
       runCtx,
       subagents,
@@ -165,6 +169,8 @@ class PtcWorkflowEngine extends WorkflowEngine {
       init,
       subagentProvider,
       runCtx.sandboxPolicy.resolve({ session: request.parent.session }),
+      modelSelection,
+      llm,
       {
         phase: (title) => { this.emitWorkflowEvent('workflow/phase', info, title) },
         log: (message) => { this.emitWorkflowEvent('workflow/log', info, message) },
@@ -182,6 +188,9 @@ class PtcWorkflowEngine extends WorkflowEngine {
         stopReason: settled.stopReason,
         ...settled.error !== undefined ? { error: settled.error } : {},
         agentsStarted: settled.agentsStarted,
+        ...settled.agentActivity === undefined ? {} : { agentActivity: { ...settled.agentActivity } },
+        ...settled.stageFailures === undefined ? {} : { stageFailures: settled.stageFailures },
+        ...settled.cleanupFailures === undefined ? {} : { cleanupFailures: settled.cleanupFailures },
       })
     })
 

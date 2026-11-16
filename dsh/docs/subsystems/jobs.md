@@ -59,6 +59,8 @@ interface JobSettledData extends JobRegisteredData {
   readonly cause: JobSettleCause
   /** True when done fulfilled; false for rejection or forced failure. Does not certify resource release. */
   readonly producerReported: boolean
+  /** Producer-reported cleanup failures; absence means unreported. */
+  readonly cleanupFailures?: number
   /** Terminal reason, including a recorded kill reason when applicable. */
   readonly detail?: string
 }
@@ -187,6 +189,12 @@ interface JobOutcome {
    * the stream; this is handed out once by the model's next {@link JobRegistry.read}.
    */
   result?: string
+  /**
+   * Cleanup failures the producer observed after its work settled. Absence
+   * means the producer did not report cleanup; zero is its report, not proof
+   * that every external resource is gone.
+   */
+  cleanupFailures?: number
 }
 ```
 
@@ -295,6 +303,11 @@ interface JobView {
   readonly progress?: string
   /** Terminal reason (`exit code: 3`); a recorded kill reason is merged in. */
   readonly detail?: string
+  /**
+   * Cleanup failures the producer reported with its terminal outcome. Absence
+   * means unreported; zero does not prove every external resource was released.
+   */
+  readonly cleanupFailures?: number
   /** Epoch ms when the job was registered. */
   readonly startedAt: number
   /** Epoch ms when the job settled; absent while live. */
@@ -456,6 +469,49 @@ Implementations must honor these semantics:
 
 ```ts cordis-catalog
 /**
+ * Query the exact synchronous producer delivery.
+ * @param _agent - recipient.
+ * @param _message - original message.
+ * @returns true only inside a verified delivery.
+ */
+isDeliveringWorkFeedback(_agent: Agent, _message: UserMessage): boolean
+
+/**
+ * Deliver a canonical notice for the current settlement.
+ * @param _event - original event.
+ * @param _deliver - synchronous consumer.
+ * @returns whether this provider delivered it.
+ */
+deliverCompletionNotice(_event: Extract<JobEvent, { type: 'settled' }>, _deliver: (message: UserMessage) => void): boolean
+
+/**
+ * Park automatic wakes for a stop-owned execution.
+ * @param _id - exact job.
+ * @param _caller - owner session.
+ */
+suppressCompletionWake(_id: JobId, _caller: SessionId): void
+
+/**
+ * Query stop ownership without changing collection.
+ * @param _id - exact job.
+ * @param _caller - owner session.
+ * @returns whether a completion must remain quiet.
+ */
+isCompletionWakeSuppressed(_id: JobId, _caller: SessionId): boolean
+
+/**
+ * Check whether a terminal wait view identifies the specified owned job and
+ * its producer fulfilled `done` for the first settlement.
+ * A true result is the producer's release declaration, not independent
+ * verification of its resources. Unsupported providers return false.
+ * @param _view - the original view returned by {@link wait}.
+ * @param _id - the captured job id.
+ * @param _owner - the captured owning Session.
+ * @returns whether the exact job's producer fulfilled `done`.
+ */
+isProducerReportedForStop(_view: JobView, _id: JobId, _owner: SessionId): boolean
+
+/**
  * Preflight access, validation, owner cleanup, and implementation-owned
  * admission before starting and atomically registering work. Any preflight
  * rejection leaves no job id or execution resource. A throwing starter
@@ -548,7 +604,7 @@ abstract remove(id: JobId, caller?: SessionId): void
 abstract attachController(name: string): () => void
 ```
 
-Types: [SessionId](core.md)
+Types: [Agent](core.md) · [SessionId](core.md) · [UserMessage](session.md)
 
 Source: [`packages/jobs/jobs/src/index.ts`](../../packages/jobs/jobs/src/index.ts)
 <!-- END GENERATED cordis-surface -->

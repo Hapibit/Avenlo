@@ -6,7 +6,7 @@
  * sees. Foreground execution awaits `run.result` and always disposes the run; non-completed reasons
  * become tool errors. `run_in_background: true` instead registers the run as an owned `ctx.jobs` job
  * and returns its id immediately — the job's output ring streams live progress, and the run's value
- * arrives with the job's completion notice. Presentation is an args-only generic card
+ * can be read with job_output after settlement. Presentation is an args-only generic card
  * titled from `meta.name`. Explicit-ask usage guidance is registered as the tool's own prompt
  * section rather than deployment persona prose.
  * @module @deepseek-ai/dsh-tool-workflow
@@ -22,7 +22,7 @@ import type { JobId, JobOutcome, JobToolCall } from '@deepseek-ai/dsh-jobs'
 import type { Session, SessionEventMap } from '@deepseek-ai/dsh-session'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type {
-  WorkflowResult, WorkflowRun, WorkflowRunId, WorkflowStopReason,
+  WorkflowAgentActivity, WorkflowResult, WorkflowRun, WorkflowRunId, WorkflowStopReason,
 } from '@deepseek-ai/dsh-workflow'
 import { createWorkflowRecordMirror } from './record.ts'
 import type { WorkflowRecordMirror } from './record.ts'
@@ -158,12 +158,12 @@ function createWorkflowRecorder(ctx: Context): WorkflowRecorder {
 const DESCRIPTION = `Run a JavaScript workflow script that orchestrates subagents at scale. Use this for work that fans out across many independent pieces — an audit over many files, a migration, multi-angle research, adversarial verification of findings — where you write the orchestration as a script instead of delegating turn by turn.
 
 Script-body hooks:
-- \`agent(prompt, opts?): Promise<any>\` — run one subagent to completion. Without \`opts.schema\` it resolves to the child's final text; with \`opts.schema\` (an object-rooted JSON Schema using ONLY type/properties/required/additionalProperties/items/enum/const/oneOf) it resolves to the validated object. Resolves \`null\` when the child fails (filter with \`.filter(Boolean)\`). Other opts: \`label\` (display), \`phase\` (progress group), and independent \`provider\`/\`model\` LLM target overrides.
-- \`pipeline(items, ...stages): Promise<any[]>\` — run each item through the stages independently with NO barrier between stages (prefer this for multi-stage work). Each stage receives \`(prev, item, index)\`. A stage throw drops that ITEM to \`null\` and skips its remaining stages.
-- \`parallel(thunks): Promise<any[]>\` — run zero-argument functions concurrently and await ALL of them (a barrier; use only when a stage genuinely needs every prior result together). A throwing thunk resolves to \`null\`.
+- \`agent(prompt, opts?): Promise<any>\` — run one subagent to completion. Without \`opts.schema\` it resolves to the child's final text; with \`opts.schema\` (an object-rooted JSON Schema using ONLY type/properties/required/additionalProperties/items/enum/const/oneOf) it resolves to the validated object. Resolves \`null\` when the child fails; keep the input associated with its outcome and account for failures before filtering. Other opts: \`label\` (display), \`phase\` (progress group), and independent \`provider\`/\`model\` LLM target overrides. Use model or provider overrides only when authorized; otherwise use the configured default.
+- \`pipeline(items, ...stages): Promise<any[]>\` — run each item through the stages independently with NO barrier between stages (prefer this for multi-stage work). Each stage receives \`(prev, item, index)\`. An ordinary stage throw drops that ITEM to \`null\` and skips its remaining stages. A returned \`null\`, including a failed \`agent()\`, is passed to the next stage; retain the failure for its input unless recovery is verified.
+- \`parallel(thunks): Promise<any[]>\` — run zero-argument functions concurrently and await ALL of them (a barrier; use only when a stage genuinely needs every prior result together). An ordinary throwing thunk resolves to \`null\`.
 - \`phase(title)\` — start a progress phase; \`log(message)\` — narrate progress; \`args\` — the tool call's \`args\` input, verbatim.
 
-Misused hooks (bad arguments, unknown options, unsupported schemas, tripped caps) end the whole script instead of producing \`null\`. The script has no filesystem, network, timer, or Node.js APIs; the agents do the work.`
+Misused hooks (bad arguments, unknown options, unsupported schemas, tripped caps) and fatal infrastructure errors, including failure to start a child or receive its result, end the whole script instead of producing \`null\`. The script has no filesystem, network, timer, or Node.js APIs; the agents do the work.`
 
 type WorkflowCallArgs = {
   script: string
@@ -195,18 +195,43 @@ function presentWorkflowResult(args: WorkflowCallArgs, result: { content: Conten
 
 /** A non-`completed` stop reason means the script did not finish cleanly. */
 function stopReasonError(result: WorkflowResult): string | undefined {
+  const activity = `${describeAgentActivity(result.agentActivity)}; ${describeCleanup(result.cleanupFailures)}`
   switch (result.stopReason) {
     case 'completed':
       return undefined
     case 'cancelled':
-      return `workflow run was cancelled${result.error !== undefined ? ` (${result.error})` : ''}`
+      return `workflow run was cancelled${result.error !== undefined ? ` (${result.error})` : ''}; ${activity}`
     case 'error':
-      return `workflow run failed: ${result.error ?? 'unknown error'}`
+      return `workflow run failed: ${result.error ?? 'unknown error'}; ${activity}`
     /* v8 ignore start -- defensive: WorkflowStopReason is a closed union, exhaustive by construction; a future variant fails here loudly */
     default:
       return `workflow run ended abnormally (${String(result.stopReason satisfies never)})`
     /* v8 ignore stop */
   }
+}
+
+/** Describe only outcomes observed when the script settled; absence is not success. */
+function describeAgentActivity(activity: WorkflowAgentActivity | undefined): string {
+  if (activity === undefined) return 'child activity unavailable'
+  return `${activity.failed} failed, ${activity.incomplete} incomplete when the script settled`
+}
+
+/** Report observed ordinary-stage failures without claiming the script left them unhandled. */
+function describeStageFailures(failures: number | undefined): string {
+  if (failures === undefined || failures === 0) return ''
+  return `${failures} ordinary stage failure${failures === 1 ? '' : 's'} converted to null; the script may have handled or filtered them`
+}
+
+/** Append the stage-failure clause only when the engine reported one. */
+function stageFailureClause(failures: number | undefined): string {
+  const text = describeStageFailures(failures)
+  return text.length === 0 ? '' : `; ${text}`
+}
+
+/** Report observed cleanup errors without claiming successful cleanup is certain. */
+function describeCleanup(failures: number | undefined): string {
+  if (failures === undefined) return 'child cleanup status unavailable'
+  return `${failures} child cleanup failure${failures === 1 ? '' : 's'} reported`
 }
 
 /**
@@ -221,13 +246,22 @@ function jobOutcomeOf(result: WorkflowResult, name: string, maxChars: number): J
     case 'completed':
       return {
         status: 'completed',
-        detail: `${result.agentsStarted} agent${result.agentsStarted === 1 ? '' : 's'}`,
-        result: renderResult(name, result.agentsStarted, result.value as JsonValue, maxChars),
+        detail: `${result.agentsStarted} agent${result.agentsStarted === 1 ? '' : 's'}${stageFailureClause(result.stageFailures)}; ${describeAgentActivity(result.agentActivity)}; ${describeCleanup(result.cleanupFailures)}`,
+        ...result.cleanupFailures === undefined ? {} : { cleanupFailures: result.cleanupFailures },
+        result: renderResult(name, result.agentsStarted, result.value as JsonValue, maxChars, result.agentActivity, result.cleanupFailures, result.stageFailures),
       }
     case 'cancelled':
-      return { status: 'killed' }
+      return {
+        status: 'killed',
+        detail: `${describeStageFailures(result.stageFailures).length === 0 ? '' : `${describeStageFailures(result.stageFailures)}; `}${describeAgentActivity(result.agentActivity)}; ${describeCleanup(result.cleanupFailures)}`,
+        ...result.cleanupFailures === undefined ? {} : { cleanupFailures: result.cleanupFailures },
+      }
     case 'error':
-      return { status: 'failed', detail: result.error ?? 'unknown error' }
+      return {
+        status: 'failed',
+        detail: `${result.error ?? 'unknown error'}${stageFailureClause(result.stageFailures)}; ${describeAgentActivity(result.agentActivity)}; ${describeCleanup(result.cleanupFailures)}`,
+        ...result.cleanupFailures === undefined ? {} : { cleanupFailures: result.cleanupFailures },
+      }
     /* v8 ignore start -- defensive: WorkflowStopReason is a closed union, exhaustive by construction; a future variant fails here loudly */
     default:
       return { status: 'failed', detail: `workflow run ended abnormally (${String(result.stopReason satisfies never)})` }
@@ -236,13 +270,15 @@ function jobOutcomeOf(result: WorkflowResult, name: string, maxChars: number): J
 }
 
 /** Render the run's outcome text: the meta name, agent count, and the JSON value (capped). */
-function renderResult(name: string, agentsStarted: number, value: JsonValue, maxChars: number): string {
+function renderResult(name: string, agentsStarted: number, value: JsonValue, maxChars: number, activity?: WorkflowAgentActivity, cleanupFailures?: number, stageFailures?: number): string {
   // The engine returns JSON data (null for a valueless script), so stringify never yields undefined.
   const rendered = JSON.stringify(value, null, 2)
   const clipped = rendered.length > maxChars
     ? `${rendered.slice(0, maxChars)}\n… [truncated: ${rendered.length - maxChars} more characters]`
     : rendered
-  return `workflow "${name}" completed (${agentsStarted} agent${agentsStarted === 1 ? '' : 's'}).\nReturn value:\n${clipped}`
+  const observation = describeAgentActivity(activity)
+  const qualification = activity !== undefined && activity.failed > 0 ? '; failures may have been handled by the script' : ''
+  return `workflow "${name}" completed (${agentsStarted} agent${agentsStarted === 1 ? '' : 's'}).\n${observation}${qualification}${stageFailureClause(stageFailures)}; ${describeCleanup(cleanupFailures)}.\nReturn value:\n${clipped}`
 }
 
 /**
@@ -291,6 +327,7 @@ function startBackgroundRun(
       deps.mirror.start(run.id, job)
       if (recordsRun) deps.recorder.start(parent.session, run)
       const done = run.result.then(async (result): Promise<JobOutcome> => {
+        let settled = result
         try {
           // Keep member listeners alive through disposal: an engine may
           // synthesize cancelled member endings while reaching quiescence.
@@ -298,13 +335,16 @@ function startBackgroundRun(
         } catch (error: unknown) {
           // done must not reject; a failed disposal still has a settled result to report.
           ctx.logger.warn(`background workflow run ${run.id} dispose failed: ${String(error)}`)
+          // A rejected dispose is an observed cleanup failure; it must reach
+          // the job outcome instead of reading as zero cleanup failures.
+          settled = { ...result, cleanupFailures: (result.cleanupFailures ?? 0) + 1 }
         }
         deps.mirror.stop(run.id)
         if (recordsRun) {
           deps.recorder.finish(run.id, result.stopReason)
           deps.recorder.abandon(run.id)
         }
-        return jobOutcomeOf(result, args.meta.name, deps.maxResultChars)
+        return jobOutcomeOf(settled, args.meta.name, deps.maxResultChars)
       })
       return {
         cancel: (reason?: string) => { run.cancel(reason ?? 'background workflow job killed') },
@@ -326,7 +366,7 @@ export function apply(ctx: Context, config: Config): void {
   ctx.systemPrompt.section({
     name: `tool:${toolName}`,
     order: ctx.systemPrompt.getSectionOrder('TOOL_WORKFLOW'),
-    text: `Use the ${toolName} tool ONLY when the user explicitly asks for a workflow or for large multi-agent orchestration: you write a JavaScript script (the tool description documents the exact format) that fans work out across many subagents with phases and structured results. For one or two delegations, prefer plain subagent calls.`,
+    text: `Use the ${toolName} tool ONLY when the user explicitly asks for a workflow or for large multi-agent orchestration: you write a JavaScript script (the tool description documents the exact format) that fans work out across many subagents with phases and structured results. For one or two delegations, prefer plain subagent calls. Preserve each expected input's identity and compare expected and returned outcomes before filtering or aggregation. In pipelines, check each stage: a failed agent() returns null that can pass to later stages. Retain that failure for its input unless recovery is verified. Return successful, failed, and missing items separately where known; treat null as unresolved when its meaning is uncertain and report failed or unresolved items. Avoid filter(Boolean), which can also discard valid falsy values. Do not claim complete coverage while items remain unresolved.`,
   })
   ctx.tools.register(defineTool({
     name: toolName,
@@ -340,24 +380,24 @@ export function apply(ctx: Context, config: Config): void {
       },
       meta: {
         type: 'object',
-        additionalProperties: true,
+        additionalProperties: false,
         required: true,
         description: 'The workflow identity as plain JSON, not code.',
         properties: {
-          name: { type: 'string', required: true, description: 'Short kebab-case workflow name.' },
-          description: { type: 'string', required: true, description: 'One-line description of what the workflow does.' },
+          name: { type: 'string', required: true, description: 'Non-empty workflow name; prefer short kebab-case.' },
+          description: { type: 'string', required: true, description: 'Non-empty description of what the workflow does; prefer one line.' },
           whenToUse: { type: 'string', description: 'Optional guidance on when this workflow applies.' },
           phases: {
             type: 'array',
-            description: 'Optional phase declarations matched by phase() calls.',
+            description: 'Optional phase descriptions for progress displays. phase() sets a label; it does not set model or provider routing.',
             items: {
               type: 'object',
-              additionalProperties: true,
+              additionalProperties: false,
               properties: {
-                title: { type: 'string', required: true, description: 'The phase title phase() calls match by exact string.' },
+                title: { type: 'string', required: true, description: 'The non-empty phase title used as a progress label.' },
                 detail: { type: 'string', description: 'Optional one-line description of the phase.' },
-                provider: { type: 'string', description: 'Optional provider override this phase is expected to use.' },
-                model: { type: 'string', description: 'Optional model override this phase is expected to use.' },
+                provider: { type: 'string', description: 'Expected provider for this phase; informational only and does not route agent() calls.' },
+                model: { type: 'string', description: 'Expected model for this phase; informational only and does not route agent() calls.' },
               },
             },
           },
@@ -371,7 +411,7 @@ export function apply(ctx: Context, config: Config): void {
       ...enableRunInBackground ? {
         run_in_background: {
           type: 'boolean' as const,
-          description: 'Run as a background job: return a job id immediately instead of waiting; the return value arrives with the completion notice.',
+          description: 'Run as a background job: return a job id immediately instead of waiting; read the return value with job_output after it finishes.',
         },
       } : {},
     },
@@ -394,6 +434,16 @@ export function apply(ctx: Context, config: Config): void {
               kind: { type: 'string', required: true, const: 'foreground' },
               runId: { type: 'string', required: true },
               agentsStarted: { type: 'integer', required: true },
+              agentActivity: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  failed: { type: 'integer', required: true },
+                  incomplete: { type: 'integer', required: true },
+                },
+              },
+              cleanupFailures: { type: 'integer' },
+              stageFailures: { type: 'integer' },
               result: { type: 'json', required: true },
             },
           },
@@ -402,8 +452,8 @@ export function apply(ctx: Context, config: Config): void {
       render: (args, value) => [{
         type: 'text',
         text: value.kind === 'background'
-          ? `workflow "${args.meta.name}" started in the background as job ${value.jobId}. Its return value arrives with the completion notice; check on it with job_output, stop it with job_kill.`
-          : renderResult(args.meta.name, value.agentsStarted, value.result, maxResultChars),
+          ? `workflow "${args.meta.name}" started in the background as job ${value.jobId}. Check status and read its return value with job_output; stop it with job_kill.`
+          : renderResult(args.meta.name, value.agentsStarted, value.result, maxResultChars, value.agentActivity, value.cleanupFailures, value.stageFailures),
       }],
     },
     async execute(args, exec) {
@@ -463,6 +513,9 @@ export function apply(ctx: Context, config: Config): void {
           kind: 'foreground' as const,
           runId: run.id,
           agentsStarted: result.agentsStarted,
+          ...result.agentActivity === undefined ? {} : { agentActivity: { ...result.agentActivity } },
+          ...result.stageFailures === undefined ? {} : { stageFailures: result.stageFailures },
+          ...result.cleanupFailures === undefined ? {} : { cleanupFailures: result.cleanupFailures },
           result: result.value as JsonValue,
         }
       } finally {

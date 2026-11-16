@@ -9,8 +9,8 @@
   en: bec45b226b0c8de7
   zh: 4058bc63ef4cf091
 /deepseek-ai-dsh-plan-mode/summary:
-  en: def14e1297455361
-  zh: 3208d09bbb0edc3c
+  en: 38e32d8bfe34d2ef
+  zh: a07dc0aaee788795
 /deepseek-ai-dsh-plan-mode/table-of-contents:
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
@@ -18,8 +18,8 @@
   en: 97a276da34bf0e32
   zh: 8d13a8c5ef1436d7
 /deepseek-ai-dsh-plan-mode/use-this-package/when-to-choose-it:
-  en: a239fa47a3039164
-  zh: 1181872cdf846357
+  en: a4743e1d093e2736
+  zh: fc25ff77f1e1e48f
 /deepseek-ai-dsh-plan-mode/use-this-package/minimal-configuration:
   en: 30b67de3f6e97eab
   zh: 746cc81fbf5e0ed1
@@ -36,17 +36,17 @@
   en: 16370ef642feec6a
   zh: 72aab8cf7795472e
 /deepseek-ai-dsh-plan-mode/understand-the-implementation/design-philosophy:
-  en: 0acc88b042a99380
-  zh: e4cf66b77f2fc7ae
+  en: 6747905cee97556b
+  zh: 8a9fb4d5bd449bd8
 /deepseek-ai-dsh-plan-mode/understand-the-implementation/durable-state-and-step-boundary-appends:
-  en: ff946ab59a7b4a0f
-  zh: b1c79937770f57ad
+  en: 22bb8cc18f654090
+  zh: 55ba22e89ed6c37e
 /deepseek-ai-dsh-plan-mode/understand-the-implementation/the-plan-command:
   en: a7bf35c2a9da52bc
   zh: dea9f4b3a41f1a6d
 /deepseek-ai-dsh-plan-mode/understand-the-implementation/the-exit-tool:
-  en: 56798d0f45fb5775
-  zh: 282e4a522ce6dae0
+  en: 657e9ccc3c6c0681
+  zh: 2be04aea973d21ab
 /deepseek-ai-dsh-plan-mode/understand-the-implementation/session-projection-unit:
   en: 74cd6bdf50af51f5
   zh: 67609cf7202ececb
@@ -96,11 +96,11 @@
   en: d1b1418f20ee119d
   zh: c2b89ea3cae57175
 /deepseek-ai-dsh-plan-mode/model-experience/exit-tool-schema-and-review-exchange/kv-cache-effect:
-  en: 6b1404ea11f1e60d
-  zh: 348d0579de218652
+  en: a4416513c3268317
+  zh: 11da036501cb66cd
 /deepseek-ai-dsh-plan-mode/known-limitations-and-deferred-work:
-  en: a87aabfede0087fd
-  zh: 201e9b3766980005
+  en: b25413e2fdf7e3ba
+  zh: 5de717c18d82fef9
 /deepseek-ai-dsh-plan-mode/known-limitations-and-deferred-work/dev-note:
   en: 7de02cd33a767bd6
   zh: d9e54003f230f725

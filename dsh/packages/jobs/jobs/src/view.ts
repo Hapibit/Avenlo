@@ -82,6 +82,11 @@ export interface JobView {
   readonly progress?: string
   /** Terminal reason (`exit code: 3`); a recorded kill reason is merged in. */
   readonly detail?: string
+  /**
+   * Cleanup failures the producer reported with its terminal outcome. Absence
+   * means unreported; zero does not prove every external resource was released.
+   */
+  readonly cleanupFailures?: number
   /** Epoch ms when the job was registered. */
   readonly startedAt: number
   /** Epoch ms when the job settled; absent while live. */
