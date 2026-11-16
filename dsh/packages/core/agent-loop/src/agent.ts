@@ -4,6 +4,7 @@
  * @module dsh-agent-loop/agent
  */
 
+import { isDeepStrictEqual } from 'node:util'
 import type {
   Agent,
   AgentCancelCause,
@@ -16,7 +17,7 @@ import type {
   RequestErrorAction,
 } from '@deepseek-ai/dsh-agent'
 import { agentEvents, assembleContextFor } from '@deepseek-ai/dsh-agent'
-import type { GenerateOptions, LlmCallConfig, Message, PreparedLlmCall } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, LlmCallConfig, Message, MessageId, PreparedLlmCall } from '@deepseek-ai/dsh-llm'
 import {
   LlmError,
   createAssistantMessage,
@@ -47,9 +48,15 @@ type Phase =
     lastTurn: number
     wakeRequested: boolean
   }
-  | { kind: 'running'; abort: AbortController; turn: number; step: number; wakeRequested: boolean }
+  | { kind: 'running'; abort: AbortController; turn: number; step: number; wakeRequested: boolean; rejected: boolean }
 
 type StepEndReason = Extract<TurnEndReason, { kind: 'completed' | 'max-tokens' }>
+
+interface PendingWake {
+  readonly insertionSeq: number
+  readonly triedBatches: Set<string>
+  remaining?: number
+}
 
 type PreparedStep =
   | { kind: 'reject' }
@@ -98,7 +105,10 @@ function abortedCancelCause(signal: AbortSignal): AgentCancelCause | undefined {
 export class ReactLoopAgent implements Agent {
   readonly inbox: ReactLoopInbox
   private phase: Phase
+  private ephemeralAbort: AbortController | undefined
   private activityDone: Promise<void> = Promise.resolve()
+  /** Waking sends whose exact committed input may still survive a rejected proposal. */
+  private readonly pendingWakes = new Map<MessageId, PendingWake>()
 
   /** The agent-scoped registration boundary; the lifecycle owner unwinds it after the driver exits. */
   readonly scope: Scope
@@ -130,6 +140,11 @@ export class ReactLoopAgent implements Agent {
     this.scope = createScope(loopCtx, this)
     this.ctx = this.scope.ctx
     this.inbox = new ReactLoopInbox(this.ctx.sessionProjections, session, this.dispatch)
+    this.ctx.on('agent/inbox/discarded', ({ agent, message }) => {
+      if (agent !== this) return
+      const wake = this.pendingWakes.get(message.id)
+      if (wake !== undefined && this.isWakeOccurrence(wake, message)) this.pendingWakes.delete(message.id)
+    })
     /* v8 ignore next -- the loop registers its own turnBoundary unit, so the key is always present */
     const lastTurn = this.loopCtx.sessionProjections.stateOf(session, 'turnBoundary')?.lastTurn ?? 0
     this.phase = { kind: 'idle', lastTurn }
@@ -151,12 +166,68 @@ export class ReactLoopAgent implements Agent {
     }
   }
 
+  async tryGenerateEphemeral(input: { prompt: string; signal: AbortSignal }): Promise<{ kind: 'text'; text: string } | { kind: 'unavailable' }> {
+    if (this.phase.kind !== 'idle' || this.inbox.hasPending || this.ephemeralAbort || input.signal.aborted || !input.prompt.trim() || input.prompt.length > 8000) return { kind: 'unavailable' }
+    const lastTurn = this.phase.lastTurn
+    const abort = new AbortController()
+    this.ephemeralAbort = abort
+    const timeout = setTimeout(() => abort.abort(), 30_000)
+    const signal = AbortSignal.any([abort.signal, input.signal])
+    const work = (async (): Promise<{ kind: 'text'; text: string } | { kind: 'unavailable' }> => {
+      try {
+        const { config, preparedCall } = await this.prepareRequest(lastTurn, 0, signal, 128)
+        if (!preparedCall?.streamEphemeral || signal.aborted) return { kind: 'unavailable' }
+        let text = ''
+        let finished = false
+        for await (const chunk of preparedCall.streamEphemeral({ ...config, messages: [{ role: 'user', content: [{ type: 'text', text: input.prompt }] }], signal })) {
+          if (signal.aborted) return { kind: 'unavailable' }
+          if (chunk.type === 'block-start' && chunk.blockType !== 'text' && chunk.blockType !== 'reasoning') return { kind: 'unavailable' }
+          if (chunk.type === 'text-delta') text += chunk.text
+          if (text.length > 2000) return { kind: 'unavailable' }
+          if (chunk.type === 'finish') finished = chunk.reason.kind === 'stop'
+        }
+        return finished && text.trim() && !signal.aborted ? { kind: 'text', text: text.trim() } : { kind: 'unavailable' }
+      } catch {
+        return { kind: 'unavailable' }
+      } finally {
+        clearTimeout(timeout)
+        if (this.ephemeralAbort === abort) this.ephemeralAbort = undefined
+      }
+    })()
+    let onAbort: (() => void) | undefined
+    const canceled = new Promise<{ kind: 'unavailable' }>((resolve) => {
+      onAbort = () => resolve({ kind: 'unavailable' })
+      if (signal.aborted) onAbort()
+      else signal.addEventListener('abort', onAbort, { once: true })
+    })
+    try {
+      return await Promise.race([work, canceled])
+    } finally {
+      if (onAbort) signal.removeEventListener('abort', onAbort)
+    }
+  }
+
   send(message: UserMessage, target: InboxTarget, wakeup: boolean): void {
+    this.ephemeralAbort?.abort()
     // Waking input cannot join an aborted activity, so it starts the next turn.
     // Captured before the insertion so a reentrant cancel from a splice observer cannot reclassify it.
     const wakingAfterAbort = wakeup && this.phase.kind !== 'idle' && this.phase.abort.signal.aborted
     const resolvedTarget = wakingAfterAbort ? 'next-turn' : target
-    this.inbox.splice(resolvedTarget, Infinity, 0, [message])
+    const previous = this.pendingWakes.get(message.id)
+    const wake: PendingWake | undefined = wakeup
+      ? { insertionSeq: this.session.seq, triedBatches: new Set() }
+      : undefined
+    if (wake === undefined) this.pendingWakes.delete(message.id)
+    else this.pendingWakes.set(message.id, wake)
+    try {
+      this.inbox.splice(resolvedTarget, Infinity, 0, [message])
+    } catch (error: unknown) {
+      if (this.pendingWakes.get(message.id) === wake) {
+        if (previous === undefined) this.pendingWakes.delete(message.id)
+        else this.pendingWakes.set(message.id, previous)
+      }
+      throw error
+    }
     if (wakeup) this.wakeDriver(wakingAfterAbort)
   }
 
@@ -173,14 +244,18 @@ export class ReactLoopAgent implements Agent {
   }
 
   cancel(cause: AgentCancelCause, options: CancelOptions = {}): void {
+    this.ephemeralAbort?.abort()
     if (!options.keepInbox) {
       this.inbox.clear()
-      if (this.phase.kind !== 'idle') this.phase.wakeRequested = false
     }
+    // Park wakes already queued before cancellation; a later send can latch a new wake.
+    if (this.phase.kind !== 'idle') this.phase.wakeRequested = false
+    this.pendingWakes.clear()
     if (this.phase.kind !== 'idle') this.phase.abort.abort(cause)
   }
 
   runMaintenance<T>(job: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    this.ephemeralAbort?.abort()
     if (this.phase.kind !== 'idle') throw new Error(`agent "${this.id}" already has active work`)
     const done = Promise.withResolvers<void>()
     const maintenance: Phase = {
@@ -230,6 +305,7 @@ export class ReactLoopAgent implements Agent {
       turn: this.phase.lastTurn,
       step: 0,
       wakeRequested: false,
+      rejected: false,
     })
     this.loopCtx.agents.withInitiator(this, () => this.kick()).then(driver.resolve, driver.reject)
   }
@@ -250,24 +326,78 @@ export class ReactLoopAgent implements Agent {
   }
 
   private async kick(): Promise<void> {
+    let finishedNormally = false
     try {
       while (await this.turn()) {}
+      finishedNormally = true
     } catch (_error) {
       // Reported failures and cancellation are contained at the driver boundary.
     } finally {
       /* v8 ignore next -- kick owns a running phase until this driver boundary */
       if (this.phase.kind === 'running') {
-        const { turn, wakeRequested } = this.phase
+        const { turn, wakeRequested, rejected, abort } = this.phase
+        const replayRejected = finishedNormally && rejected && !abort.signal.aborted
+        if (!replayRejected && !wakeRequested) this.pendingWakes.clear()
         this.setPhase({ kind: 'idle', lastTurn: turn })
-        if (wakeRequested && this.inbox.hasPending) this.wakeDriver()
+        if (this.status === 'idle'
+          && (wakeRequested ? this.inbox.hasPending : replayRejected && this.takeRejectedWake())) {
+          this.wakeDriver()
+        }
       }
     }
+  }
+
+  /** Return the snapshot committed for one waking send, even during reentrant insertion. */
+  private wakeMessage(wake: PendingWake): UserMessage | undefined {
+    // oxlint-disable-next-line typescript/no-deprecated -- The inserted snapshot is the identity of this live send.
+    const event = this.session.snapshotEvents()[wake.insertionSeq]
+    return event?.type === 'agent/inbox/spliced' ? event.data.inserted[0] : undefined
+  }
+
+  /** A discard cannot cancel a newer send reentered with the same message ID. */
+  private isWakeOccurrence(wake: PendingWake, message: UserMessage): boolean {
+    if (this.wakeMessage(wake) === message) return true
+    // oxlint-disable-next-line typescript/no-deprecated -- Restored messages receive a new committed snapshot.
+    const events = this.session.snapshotEvents()
+    for (let index = events.length - 1; index >= wake.insertionSeq; index -= 1) {
+      const event = events[index]
+      if (event?.type === 'agent/inbox/spliced' && event.data.inserted.includes(message)) return true
+    }
+    return false
+  }
+
+  /** Wake pending input in inbox order, without retrying a rejected batch indefinitely. */
+  private takeRejectedWake(): boolean {
+    const pending = [...this.inbox.nextStep, ...this.inbox.nextTurn]
+    const byId = new Map(pending.map(message => [message.id, message]))
+    for (const [id, wake] of this.pendingWakes) {
+      const message = byId.get(id)
+      if (message === undefined || !isDeepStrictEqual(message, this.wakeMessage(wake))) {
+        this.pendingWakes.delete(id)
+      }
+    }
+    const batch = JSON.stringify([...this.inbox.nextStep, ...this.inbox.nextTurn.slice(0, 1)].map(message => message.id))
+    for (const message of pending) {
+      const wake = this.pendingWakes.get(message.id)
+      if (wake === undefined) continue
+      wake.remaining ??= pending.length
+      if (wake.remaining === 0 || wake.triedBatches.has(batch)) {
+        this.loopCtx.logger.warn(`agent "${this.id}": waking input remains queued after rejected pre-step; another wake is required`)
+        this.pendingWakes.delete(message.id)
+        continue
+      }
+      wake.remaining -= 1
+      wake.triedBatches.add(batch)
+      return true
+    }
+    return false
   }
 
   private async preStep(target: InboxTarget, position: { turn: number; step: number }): Promise<PreparedStep> {
     /* v8 ignore next -- private callers establish the running phase before proposing a step */
     if (this.phase.kind !== 'running') throw new Error(`agent "${this.id}": pre-step outside running phase`)
     const signal = this.phase.abort.signal
+    const wakesBeforeClaim = new Map(this.pendingWakes)
     const claimed = this.inbox.claim(target, position.turn)
     const assembly = await this.loopCtx.systemPrompt.assemble(assembleContextFor(this, signal))
     signal.throwIfAborted()
@@ -284,6 +414,11 @@ export class ReactLoopAgent implements Agent {
     )
     signal.throwIfAborted()
     if (decision.kind === 'reject') return decision
+    for (const message of claimed) {
+      const wake = wakesBeforeClaim.get(message.id)
+      if (wake !== undefined && this.pendingWakes.get(message.id) === wake
+        && isDeepStrictEqual(message, this.wakeMessage(wake))) this.pendingWakes.delete(message.id)
+    }
     return { ...decision, assembly }
   }
 
@@ -317,6 +452,7 @@ export class ReactLoopAgent implements Agent {
         const step = phase.step + 1
         const decision = await this.preStep(target, { turn, step })
         if (decision.kind === 'reject') {
+          phase.rejected = true
           turnEnds = { kind: 'blocked' }
           return false
         }
@@ -565,6 +701,7 @@ export class ReactLoopAgent implements Agent {
     turn: number,
     step: number,
     signal: AbortSignal,
+    maxOutputTokens?: number,
   ): Promise<{ config: LlmCallConfig; preparedCall?: PreparedLlmCall }> {
     const { session } = this
 
@@ -590,11 +727,12 @@ export class ReactLoopAgent implements Agent {
           ...maxTokens === undefined ? {} : { maxTokens },
         },
     ))
-    const proposedConfig = await this.dispatch.waterfall(
+    let proposedConfig = await this.dispatch.waterfall(
       'agent/request', { turn, step, signal },
       () => Promise.resolve(seedConfig),
     )
     signal.throwIfAborted()
+    if (maxOutputTokens !== undefined) proposedConfig = { ...proposedConfig, maxTokens: Math.min(proposedConfig.maxTokens ?? maxOutputTokens, maxOutputTokens) }
     if (!proposedConfig.provider || !proposedConfig.model) {
       throw new Error(`agent "${this.id}" has no provider/model: set AgentOptions.provider and AgentOptions.model or supply both via the agent/request waterfall`)
     }
@@ -685,7 +823,16 @@ export class ReactLoopAgent implements Agent {
 
     // canonicalHeader is shallow; append logs a detached snapshot, not these local values.
     deepFreeze(header)
-    const boundaryMessages = session.deriveMessages()
+    // Only the newest runtime-context snapshot describes current state; earlier
+    // snapshots remain in the Session log but must not replay stale values.
+    const derivedMessages = session.deriveMessages()
+    const latestRuntimeContext = derivedMessages.findLastIndex(
+      message => message.source?.kind === 'runtime-context',
+    )
+    const boundaryMessages = latestRuntimeContext < 0
+      ? derivedMessages
+      : derivedMessages.filter((message, index) => message.source?.kind !== 'runtime-context'
+        || index === latestRuntimeContext)
     for (const message of boundaryMessages) {
       if (this.frozenMessages.has(message)) continue
       deepFreeze(message)

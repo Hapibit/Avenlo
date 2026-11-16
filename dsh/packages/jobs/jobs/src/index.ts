@@ -10,10 +10,14 @@
  */
 
 import { Context, Service } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import type { JobEvent } from './types.ts'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { installJobArchiveAdmission } from './archive-admission.ts'
-import type { JobEvents, JobId, JobOutputRead, JobRead, JobSpec, JobView } from './types.ts'
+import type { JobEvents, JobId, JobOutputRead, JobRead, JobReadStage, JobSpec, JobView } from './types.ts'
 
+export { createJobCompletionMessage } from './completion.ts'
 export { JobId } from './types.ts'
 export type {
   JobAppendOptions,
@@ -31,6 +35,7 @@ export type {
   JobOutputRead,
   JobOutputSource,
   JobRead,
+  JobReadStage,
   JobRegisteredData,
   JobSettledData,
   JobSettleCause,
@@ -99,6 +104,46 @@ export abstract class JobRegistry extends Service {
     installJobArchiveAdmission(ctx, this)
   }
 
+  /**
+   * Query the exact synchronous producer delivery.
+   * @param _agent - recipient.
+   * @param _message - original message.
+   * @returns true only inside a verified delivery.
+   */
+  isDeliveringWorkFeedback(_agent: Agent, _message: UserMessage): boolean { return false }
+  /**
+   * Deliver a canonical notice for the current settlement.
+   * @param _event - original event.
+   * @param _deliver - synchronous consumer.
+   * @returns whether this provider delivered it.
+   */
+  deliverCompletionNotice(_event: Extract<JobEvent, { type: 'settled' }>, _deliver: (message: UserMessage) => void): boolean { return false }
+  /**
+   * Park automatic wakes for a stop-owned execution.
+   * @param _id - exact job.
+   * @param _caller - owner session.
+   */
+  suppressCompletionWake(_id: JobId, _caller: SessionId): void { throw new Error('job provider cannot suppress completion wakes') }
+  /**
+   * Query stop ownership without changing collection.
+   * @param _id - exact job.
+   * @param _caller - owner session.
+   * @returns whether a completion must remain quiet.
+   */
+  isCompletionWakeSuppressed(_id: JobId, _caller: SessionId): boolean { return false }
+
+  /**
+   * Check whether a terminal wait view identifies the specified owned job and
+   * its producer fulfilled `done` for the first settlement.
+   * A true result is the producer's release declaration, not independent
+   * verification of its resources. Unsupported providers return false.
+   * @param _view - the original view returned by {@link wait}.
+   * @param _id - the captured job id.
+   * @param _owner - the captured owning Session.
+   * @returns whether the exact job's producer fulfilled `done`.
+   */
+  isProducerReportedForStop(_view: JobView, _id: JobId, _owner: SessionId): boolean { return false }
+
   /** Lifecycle and output events, filtered per subscription. */
   abstract readonly events: JobEvents
 
@@ -137,6 +182,40 @@ export abstract class JobRegistry extends Service {
    * @returns the chunks since the cursor, the lossy flag, the result once, and the post-read projection.
    */
   abstract read(id: JobId, caller?: SessionId): JobRead
+
+  /**
+   * Stage one model read without advancing the cursor. A successful tool
+   * result must call {@link ackRead}; a failed, blocked, or cancelled delivery
+   * calls {@link releaseRead}. The default consumes immediately for
+   * registries that predate staged delivery.
+   * @param id - job to read.
+   * @param caller - reading session checked against the owner.
+   * @returns the chunks, result once, post-read projection, and ack token.
+   */
+  stageRead(id: JobId, caller?: SessionId): JobReadStage {
+    return { ...this.read(id, caller), token: {} }
+  }
+
+  /**
+   * Commit a staged read after its tool result was accepted. Implementations
+   * must make repeated acknowledgements harmless.
+   * @param token - token returned by {@link stageRead}.
+   * @param caller - reading session checked against the owner.
+   */
+  ackRead(token: object, caller?: SessionId): void {
+    void token
+    void caller
+  }
+
+  /**
+   * Discard a staged read without advancing the cursor, leaving it readable.
+   * @param token - token returned by {@link stageRead}.
+   * @param caller - reading session checked against the owner.
+   */
+  releaseRead(token: object, caller?: SessionId): void {
+    void token
+    void caller
+  }
 
   /**
    * Read retained ring output without moving the model cursor. Resume with

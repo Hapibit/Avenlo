@@ -1,16 +1,19 @@
 /** Workflow child ownership and progress over the shared sandboxed PTC executor. */
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { Agent, AgentOptions } from '@deepseek-ai/dsh-agent'
+import type { LlmRuntime } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import type { PtcBindingFunction, PtcJsonValue, PtcRuntime } from '@deepseek-ai/dsh-ptc-runtime'
 import type { SandboxExecutionPolicy } from '@deepseek-ai/dsh-sandbox'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import { parentAgentOptionsForDelegation } from '@deepseek-ai/dsh-subagent'
 import type SubagentRuntime from '@deepseek-ai/dsh-subagent'
 import type { SubagentActivation } from '@deepseek-ai/dsh-subagent'
+import type { CapturedSubagentModelSelection } from '@deepseek-ai/dsh-tool-subagent/model-selection-settings'
 import { assertObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import { assertNever, snapshotJsonValue } from '@deepseek-ai/dsh-util-values'
-import type { WorkflowAgentEndInfo, WorkflowAgentInfo, WorkflowMeta, WorkflowResult, WorkflowRun, WorkflowRunId } from '@deepseek-ai/dsh-workflow'
+import type { WorkflowAgentActivity, WorkflowAgentEndInfo, WorkflowAgentInfo, WorkflowMeta, WorkflowResult, WorkflowRun, WorkflowRunId } from '@deepseek-ai/dsh-workflow'
 import { WORKFLOW_GUEST_SOURCE } from './guest-source.ts'
 import type { WorkflowProgress } from './guest-types.ts'
 import { renderThrown } from './realm.ts'
@@ -92,16 +95,49 @@ function progressBatch(value: unknown): WorkflowProgress[] {
   return value.map(progress)
 }
 
+function workflowActivity(value: unknown, agentsStarted: number): WorkflowAgentActivity {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('invalid workflow agent activity')
+  const activity = object(value)
+  const { failed, incomplete } = activity
+  if (typeof failed !== 'number' || !Number.isSafeInteger(failed) || failed < 0 || failed > agentsStarted
+    || typeof incomplete !== 'number' || !Number.isSafeInteger(incomplete) || incomplete < 0 || incomplete > agentsStarted) {
+    throw new Error('invalid workflow agent activity')
+  }
+  return { failed, incomplete }
+}
+
 function workflowResult(value: unknown): WorkflowResult {
   const result = object(value)
   if (result.stopReason !== 'completed' && result.stopReason !== 'error' && result.stopReason !== 'cancelled') throw new Error('invalid workflow stop reason')
   if (!Number.isSafeInteger(result.agentsStarted) || (result.agentsStarted as number) < 0) throw new Error('invalid workflow agent count')
   if (!Object.hasOwn(result, 'value')) throw new Error('workflow result is missing its value')
+  const agentActivity = result.agentActivity === undefined
+    ? undefined
+    : workflowActivity(result.agentActivity, result.agentsStarted as number)
+  if (result.stageFailures !== undefined
+    && (!Number.isSafeInteger(result.stageFailures) || (result.stageFailures as number) < 0)) {
+    throw new Error('invalid workflow stage failure count')
+  }
   return {
     value: result.value,
     stopReason: result.stopReason,
     agentsStarted: result.agentsStarted as number,
+    ...agentActivity === undefined ? {} : { agentActivity },
+    ...result.stageFailures === undefined ? {} : { stageFailures: result.stageFailures as number },
     ...result.error === undefined ? {} : { error: text(result.error, 'error') },
+  }
+}
+
+/**
+ * Salvage the guest-observed stage-failure count from a terminal value that
+ * settled before cancellation was observed. Cancellation still owns the stop
+ * reason; a malformed value contributes no observation.
+ */
+function observedStageFailures(value: PtcJsonValue): number | undefined {
+  try {
+    return workflowResult(value).stageFailures
+  } catch {
+    return undefined
   }
 }
 
@@ -117,6 +153,7 @@ export class PtcWorkflowRun implements WorkflowRun {
   private readonly pending = new Set<Promise<unknown>>()
   private readonly liveAgents = new Map<number, WorkflowAgentInfo>()
   private started = 0
+  private cleanupFailures = 0
   private terminal = false
   private cancelReason: string | undefined
   private disposed: Promise<void> | undefined
@@ -133,6 +170,8 @@ export class PtcWorkflowRun implements WorkflowRun {
     private readonly init: WorkerInit,
     private readonly provider: string,
     private readonly policy: SandboxExecutionPolicy,
+    private readonly modelSelection: CapturedSubagentModelSelection | undefined,
+    private readonly llm: LlmRuntime | undefined,
     private readonly observer: ExecutionObserver,
     private readonly signal?: AbortSignal,
   ) {
@@ -200,22 +239,47 @@ export class PtcWorkflowRun implements WorkflowRun {
   private async startChild(request: ChildStartRequest): Promise<PtcJsonValue> {
     this.requireActive()
     const callId = ++this.started
+    const cwd = await this.cwd
+    this.requireActive()
+    let agentOptions: AgentOptions | undefined
+    if (request.provider !== undefined || request.model !== undefined) {
+      if (this.modelSelection === undefined) {
+        throw new Error('child model selection is disabled for this Session or preset')
+      }
+      if (this.ctx.get('agents')?.get(this.parent.id) !== this.parent) {
+        throw new Error('child model selection requires the exact live parent agent')
+      }
+      if (this.llm === undefined) {
+        throw new Error('cannot resolve the selected child LLM route because the `llm` service is unavailable')
+      }
+      const backend = this.subagents.getProvider(this.provider)
+      if (backend === undefined) throw new Error(`no subagent provider registered for "${this.provider}"`)
+      if (!backend.capabilities.agentOptions) {
+        throw new Error(`subagent provider "${this.provider}" does not support child agentOptions`)
+      }
+      const parentOptions = parentAgentOptionsForDelegation(this.parent)
+      agentOptions = await this.modelSelection.select(request, parentOptions, backend.agentRouteDefaults, this.llm, this.controller.signal)
+      this.requireActive()
+      if (this.subagents.getProvider(this.provider) !== backend) {
+        throw new Error(`subagent provider "${this.provider}" changed while resolving the child LLM route; retry the delegation`)
+      }
+      const currentParent = parentAgentOptionsForDelegation(this.parent)
+      if (currentParent.provider !== parentOptions.provider || currentParent.model !== parentOptions.model
+        || currentParent.reasoningEffort !== parentOptions.reasoningEffort) {
+        throw new Error('parent LLM route changed while resolving the child route; retry the delegation')
+      }
+    }
     const run = await this.subagents.startActivation({
       provider: this.provider,
       label: `${this.meta.name} child ${callId}`,
       delivery: 'caller',
       signal: this.controller.signal,
       request: {
-        cwd: await this.cwd,
+        cwd,
         prompt: [{ type: 'text', text: request.prompt }],
         parent: this.parent,
         ...request.schema === undefined ? {} : { outputSchema: request.schema },
-        ...request.provider === undefined && request.model === undefined ? {} : {
-          agentOptions: {
-            ...request.provider === undefined ? {} : { provider: request.provider },
-            ...request.model === undefined ? {} : { model: request.model },
-          },
-        },
+        ...agentOptions === undefined ? {} : { agentOptions },
       },
     })
     const record: ChildRecord = { callId, run }
@@ -248,6 +312,7 @@ export class PtcWorkflowRun implements WorkflowRun {
 
   private disposeChild(record: ChildRecord): Promise<void> {
     record.disposal ??= Promise.resolve().then(() => record.run.dispose()).catch((error: unknown) => {
+      this.cleanupFailures += 1
       this.ctx.logger.warn(`workflow-ptc: child dispose failed: ${renderThrown(error)}`)
     }).finally(() => {
       this.children.delete(record.callId)
@@ -275,8 +340,14 @@ export class PtcWorkflowRun implements WorkflowRun {
     this.observer.agentEnd(info)
   }
 
-  private cancelled(): WorkflowResult {
-    return { value: null, stopReason: 'cancelled', error: `workflow run cancelled: ${this.cancelReason}`, agentsStarted: this.started }
+  private cancelled(stageFailures?: number): WorkflowResult {
+    return {
+      value: null,
+      stopReason: 'cancelled',
+      error: `workflow run cancelled: ${this.cancelReason}`,
+      agentsStarted: this.started,
+      ...stageFailures === undefined ? {} : { stageFailures },
+    }
   }
 
   private async drive(): Promise<WorkflowResult> {
@@ -296,8 +367,11 @@ export class PtcWorkflowRun implements WorkflowRun {
         signal: this.controller.signal,
       }))
       this.terminal = true
-      if (this.cancelReason !== undefined) result = this.cancelled()
-      else if (outcome.error !== undefined) result = { value: null, stopReason: 'error', error: `workflow execution failed (${outcome.error.kind}): ${outcome.error.message}`, agentsStarted: this.started }
+      if (this.cancelReason !== undefined) {
+        // A value that settled before cancellation was observed still carries
+        // the guest's stage-failure count; the stop reason stays cancelled.
+        result = this.cancelled(outcome.value === undefined ? undefined : observedStageFailures(outcome.value))
+      } else if (outcome.error !== undefined) result = { value: null, stopReason: 'error', error: `workflow execution failed (${outcome.error.kind}): ${outcome.error.message}`, agentsStarted: this.started }
       else result = workflowResult(outcome.value)
     } catch (error: unknown) {
       this.terminal = true
@@ -315,6 +389,6 @@ export class PtcWorkflowRun implements WorkflowRun {
       this.children.clear()
       for (const info of this.liveAgents.values()) this.endAgent({ ...info, outcome: 'cancelled' })
     }
-    return result
+    return { ...result, cleanupFailures: this.cleanupFailures }
   }
 }

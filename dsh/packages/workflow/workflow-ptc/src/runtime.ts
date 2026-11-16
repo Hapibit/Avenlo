@@ -6,6 +6,7 @@
  */
 
 import * as vm from 'node:vm'
+import { setImmediate as nextTurn } from 'node:timers/promises'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
@@ -13,6 +14,7 @@ import { assertObjectJsonSchema, JsonSchemaError } from '@deepseek-ai/dsh-tools'
 import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import { isFatalWorkflowError, WorkflowError } from '@deepseek-ai/dsh-workflow'
 import type {
+  WorkflowAgentActivity,
   WorkflowAgentEndInfo,
   WorkflowAgentInfo,
   WorkflowMeta,
@@ -56,6 +58,11 @@ function defaultLabel(prompt: string): string {
 export class WorkflowExecution {
   /** 1-based count of `agent()` calls started (the `agentsStarted` result field). */
   private started = 0
+  private failed = 0
+  private incomplete = 0
+  private stageFailures = 0
+  private acceptingAgents = true
+  private lateAgentAttempted = false
   private activeSlots = 0
   private readonly slotWaiters: (() => void)[] = []
   private currentPhase: string | undefined
@@ -83,7 +90,13 @@ export class WorkflowExecution {
     this.context = vm.createContext({}, { name: `workflow:${meta.name}` })
 
     const globals: Record<string, unknown> = {
-      agent: (prompt: unknown, opts?: unknown) => this.contain(this.agent(prompt, opts)),
+      agent: (prompt: unknown, opts?: unknown) => {
+        if (!this.acceptingAgents) {
+          this.lateAgentAttempted = true
+          return Promise.resolve(null)
+        }
+        return this.contain(this.agent(prompt, opts))
+      },
       parallel: (thunks: unknown) => this.contain(this.parallel(thunks)),
       pipeline: (items: unknown, ...stages: unknown[]) => this.contain(this.pipeline(items, stages)),
       phase: (title: unknown) => { this.phase(title) },
@@ -103,14 +116,55 @@ export class WorkflowExecution {
    * @returns A completed or error result; script failures never reject.
    */
   async drive(): Promise<WorkflowResult> {
+    let result: WorkflowResult
     try {
       const scriptPromise = this.compiled.runInContext(this.context, { timeout: this.limits.syncTimeoutMs }) as Promise<unknown>
       const raw: unknown = await this.contain(Promise.resolve(scriptPromise))
       const value = raw === undefined ? null : this.materializeResult(raw)
-      return { value, stopReason: 'completed', agentsStarted: this.started }
+      result = {
+        value,
+        stopReason: 'completed',
+        agentsStarted: this.started,
+        agentActivity: this.activity(),
+        // Always reported on a graceful settlement: callers must distinguish
+        // "no ordinary stage throw" (zero) from "observation unavailable".
+        stageFailures: this.stageFailures,
+      }
     } catch (error: unknown) {
-      return { value: null, stopReason: 'error', error: renderThrown(error), agentsStarted: this.started }
+      const message = renderThrown(error)
+      result = {
+        value: null,
+        stopReason: 'error',
+        error: message,
+        agentsStarted: this.started,
+        agentActivity: this.activity(),
+        stageFailures: this.stageFailures,
+      }
     }
+    this.acceptingAgents = false
+    // Drain the result accessor's promise callbacks before publishing the snapshot.
+    await nextTurn()
+    return result
+  }
+
+  /**
+   * Report an agent call rejected after result materialization.
+   * @param result - Snapshot captured when agent admission closed.
+   * @returns The snapshot, or a visible failure when a late call was attempted.
+   */
+  finish(result: WorkflowResult): WorkflowResult {
+    if (!this.lateAgentAttempted) return result
+    const message = 'agent() cannot start after workflow result materialization'
+    return {
+      ...result,
+      value: null,
+      stopReason: 'error',
+      error: result.error === undefined ? message : `${result.error}; ${message}`,
+    }
+  }
+
+  private activity(): WorkflowAgentActivity {
+    return { failed: this.failed, incomplete: this.incomplete }
   }
 
   /**
@@ -172,59 +226,71 @@ export class WorkflowExecution {
       )
     }
     this.started += 1
+    this.incomplete += 1
     const seq = this.started
     const label = opts.label ?? defaultLabel(rawPrompt)
     const phase = opts.phase ?? this.currentPhase
+    let failed = false
+    const recordFailure = (): void => {
+      if (failed) return
+      failed = true
+      this.failed += 1
+    }
 
-    await this.acquireSlot()
     try {
-      let run: ChildHandle
+      await this.acquireSlot()
       try {
-        run = await this.children.startAgent({
-          prompt: rawPrompt,
-          ...opts.schema !== undefined ? { schema: opts.schema } : {},
-          ...opts.provider !== undefined ? { provider: opts.provider } : {},
-          ...opts.model !== undefined ? { model: opts.model } : {},
-        })
-      } catch (error: unknown) {
-        throw new WorkflowError(`agent() could not start a child: ${renderThrown(error)}`, 'AGENT_START', { cause: error })
-      }
-      const info: WorkflowAgentInfo = { seq, label, ...phase !== undefined ? { phase } : {}, childId: brandString<SessionId>(run.id) }
-      this.observer.agentStart(info)
-      try {
-        let result
+        let run: ChildHandle
         try {
-          result = await run.result
+          run = await this.children.startAgent({
+            prompt: rawPrompt,
+            ...opts.schema !== undefined ? { schema: opts.schema } : {},
+            ...opts.provider !== undefined ? { provider: opts.provider } : {},
+            ...opts.model !== undefined ? { model: opts.model } : {},
+          })
         } catch (error: unknown) {
-          // A rejected child result is an INFRASTRUCTURE fault relayed by the
-          // host — distinct from a child that failed and resolved. Pair the
-          // lifecycle before propagating, and propagate FATAL: an ordinary
-          // throw would dissolve to a per-item null inside the combinators,
-          // and a broken provider must not read as a failed child.
-          this.observer.agentEnd({ ...info, outcome: 'failed' })
-          throw new WorkflowError(`child agent run failed: ${renderThrown(error)}`, 'AGENT_RESULT', { cause: error })
+          throw new WorkflowError(`agent() could not start a child: ${renderThrown(error)}`, 'AGENT_START', { cause: error })
         }
-        if (result.stopReason === 'completed') {
-          if (opts.schema !== undefined) {
-            // The provider honored outputSchema (capability-gated at start), so
-            // a completed run without a structured value is a child failure.
-            if (result.structured === undefined) {
-              this.observer.agentEnd({ ...info, outcome: 'failed' })
-              return null
+        const info: WorkflowAgentInfo = { seq, label, ...phase !== undefined ? { phase } : {}, childId: brandString<SessionId>(run.id) }
+        try {
+          this.observer.agentStart(info)
+          let result
+          try {
+            result = await run.result
+          } catch (error: unknown) {
+            // Rejected result channels are fatal, but still describe one observed failure.
+            recordFailure()
+            this.observer.agentEnd({ ...info, outcome: 'failed' })
+            throw new WorkflowError(`child agent run failed: ${renderThrown(error)}`, 'AGENT_RESULT', { cause: error })
+          }
+          if (result.stopReason === 'completed') {
+            if (opts.schema !== undefined) {
+              // A completed structured child without a value is a child failure.
+              if (result.structured === undefined) {
+                recordFailure()
+                this.observer.agentEnd({ ...info, outcome: 'failed' })
+                return null
+              }
+              this.observer.agentEnd({ ...info, outcome: 'completed' })
+              return result.structured
             }
             this.observer.agentEnd({ ...info, outcome: 'completed' })
-            return result.structured
+            return outputText(result.output)
           }
-          this.observer.agentEnd({ ...info, outcome: 'completed' })
-          return outputText(result.output)
+          recordFailure()
+          this.observer.agentEnd({ ...info, outcome: 'failed' })
+          return null
+        } finally {
+          await run.dispose()
         }
-        this.observer.agentEnd({ ...info, outcome: 'failed' })
-        return null
       } finally {
-        await run.dispose()
+        this.releaseSlot()
       }
+    } catch (error: unknown) {
+      recordFailure()
+      throw error
     } finally {
-      this.releaseSlot()
+      this.incomplete -= 1
     }
   }
 
@@ -302,6 +368,7 @@ export class WorkflowExecution {
         // a script-built object can never pass it, so fatality cannot be
         // forged (nor accidentally dissolved).
         if (isFatalWorkflowError(error)) throw error
+        this.stageFailures += 1
         return null
       }
     }))
@@ -334,6 +401,7 @@ export class WorkflowExecution {
         // remaining stages; a fatal WorkflowError (see parallel()) kills the
         // whole script.
         if (isFatalWorkflowError(error)) throw error
+        this.stageFailures += 1
         return null
       }
     }))

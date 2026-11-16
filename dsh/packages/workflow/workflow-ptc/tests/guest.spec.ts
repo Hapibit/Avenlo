@@ -38,7 +38,7 @@ describe('workflow guest callbacks', () => {
       log('starting')
       return await agent(args.prompt, { label: 'Answer', provider: 'openai', model: 'small', schema: { type: 'object' } })
     `, { childResult: async () => ({ output: [], structured: { answer: 42 }, stopReason: 'completed' }) })
-    await expect(runWorkflowGuest(test.host)).resolves.toEqual({ value: { answer: 42 }, stopReason: 'completed', agentsStarted: 1 })
+    await expect(runWorkflowGuest(test.host)).resolves.toEqual({ value: { answer: 42 }, stopReason: 'completed', agentsStarted: 1, agentActivity: { failed: 0, incomplete: 0 }, stageFailures: 0 })
     expect(test.requests).toEqual([{ prompt: 'answer this', provider: 'openai', model: 'small', schema: { type: 'object' } }])
     expect(test.events).toEqual([
       { type: 'phase', title: 'Read' },
@@ -55,12 +55,33 @@ describe('workflow guest callbacks', () => {
       const second = await pipeline([1, 2, 3], (prev, item, index) => prev + item + index, value => { if (value === 5) throw 'skip'; return value * 2 })
       return { first, second }
     `)
-    await expect(runWorkflowGuest(host)).resolves.toMatchObject({ value: { first: ['a', null, null], second: [4, null, 16] }, stopReason: 'completed' })
+    await expect(runWorkflowGuest(host)).resolves.toMatchObject({ value: { first: ['a', null, null], second: [4, null, 16] }, stopReason: 'completed', stageFailures: 3 })
+  })
+
+  it('reports zero stage failures instead of omitting the observation', async () => {
+    const { host } = fixture('return await parallel([() => 1])')
+    await expect(runWorkflowGuest(host)).resolves.toMatchObject({ stopReason: 'completed', stageFailures: 0 })
+  })
+
+  it('reports ordinary stage failures even when the script filters every null result', async () => {
+    const { host } = fixture(`
+      const rows = await pipeline([1, 2], value => {
+        if (value === 2) throw new Error('second failed')
+        return value
+      })
+      return rows.filter(row => row !== null)
+    `)
+    await expect(runWorkflowGuest(host)).resolves.toMatchObject({
+      value: [1],
+      stopReason: 'completed',
+      agentActivity: { failed: 0, incomplete: 0 },
+      stageFailures: 1,
+    })
   })
 
   it('does not expose ambient Node globals and maps a missing return to null', async () => {
     const test = fixture('log([typeof process, typeof setTimeout, typeof fetch].join(","))')
-    await expect(runWorkflowGuest(test.host)).resolves.toEqual({ value: null, stopReason: 'completed', agentsStarted: 0 })
+    await expect(runWorkflowGuest(test.host)).resolves.toEqual({ value: null, stopReason: 'completed', agentsStarted: 0, agentActivity: { failed: 0, incomplete: 0 }, stageFailures: 0 })
     expect(test.events).toEqual([{ type: 'log', message: 'undefined,undefined,undefined' }])
   })
 
@@ -85,7 +106,7 @@ describe('workflow guest callbacks', () => {
       progress: async () => { throw new Error('progress delivery failed') },
     })
     const result = await runWorkflowGuest(host)
-    expect(result).toMatchObject({ value: null, stopReason: 'error', agentsStarted: 1 })
+    expect(result).toMatchObject({ value: null, stopReason: 'error', agentsStarted: 1, agentActivity: { failed: 0, incomplete: 0 } })
     expect(result.error).toContain('progress delivery failed')
   })
 
@@ -228,6 +249,56 @@ describe('workflow guest callbacks', () => {
     expect(result.error.includes('dsh-workflow-guest.js:')).toBe(true)
     expect(result.error.includes('data:text/javascript')).toBe(false)
   })
+
+  it('contains a delayed child-result chain in a strict plain Node process', async () => {
+    const active = promisify(execFile)(process.execPath, ['--unhandled-rejections=strict', '--input-type=module', '--eval', `
+      let source = ''
+      for await (const chunk of process.stdin) source += chunk
+      const { runWorkflowGuest } = await import('data:text/javascript,' + encodeURIComponent(source))
+      const getterStarts = []
+      const denied = await runWorkflowGuest({
+        begin: async () => ({
+          meta: { name: 'late-getter', description: 'deny late delegation' },
+          body: 'return { get answer() { Promise.resolve().then(() => agent("late")); return 42 } }',
+          limits: { maxConcurrentAgents: 2, maxTotalAgents: 2, maxItemsPerCall: 2, syncTimeoutMs: 5000 },
+        }),
+        startChild: async ({ prompt }) => { getterStarts.push(prompt); return { callId: 1, childId: 'unexpected' } },
+        childResult: async () => ({ output: [], stopReason: 'completed' }),
+        disposeChild: async () => null,
+        progress: async () => null,
+      })
+      const child = Promise.withResolvers()
+      const starts = []
+      const result = await runWorkflowGuest({
+        begin: async () => ({
+          meta: { name: 'late-child-chain', description: 'deny late delegation' },
+          body: 'agent("first").then(() => agent("late")); return "done"',
+          limits: { maxConcurrentAgents: 2, maxTotalAgents: 2, maxItemsPerCall: 2, syncTimeoutMs: 5000 },
+        }),
+        startChild: async ({ prompt }) => { starts.push(prompt); return { callId: starts.length, childId: String(starts.length) } },
+        childResult: () => child.promise,
+        disposeChild: async () => null,
+        progress: async () => null,
+      })
+      child.resolve({ output: [], stopReason: 'completed' })
+      await new Promise(resolve => setImmediate(resolve))
+      process.stdout.write(JSON.stringify({ denied, getterStarts, result, starts }))
+    `], { encoding: 'utf8', timeout: 30_000 })
+    onTestFinished(async () => { active.child.kill(); await active.catch(() => {}) })
+    active.child.stdin!.end(WORKFLOW_GUEST_SOURCE)
+    const { stdout } = await active
+    const observed = JSON.parse(stdout) as {
+      denied: { stopReason: string; error?: string }
+      getterStarts: string[]
+      result: { stopReason: string; agentActivity: { incomplete: number } }
+      starts: string[]
+    }
+    expect(observed.denied.stopReason).toBe('error')
+    expect(observed.denied.error).toContain('agent() cannot start after workflow result materialization')
+    expect(observed.getterStarts).toEqual([])
+    expect(observed.result).toMatchObject({ stopReason: 'completed', agentActivity: { incomplete: 1 } })
+    expect(observed.starts).toEqual(['first'])
+  })
 })
 
 describe('workflow child results', () => {
@@ -236,9 +307,174 @@ describe('workflow child results', () => {
     ['missing structured value', { output: [], stopReason: 'completed' }],
   ] as const)('returns null for a %s and disposes its child', async (_name, result) => {
     const test = fixture('return await agent("work", {schema: {type: "object"}})', { childResult: async () => ({ ...result, output: [] }) })
-    await expect(runWorkflowGuest(test.host)).resolves.toMatchObject({ value: null, stopReason: 'completed', agentsStarted: 1 })
+    await expect(runWorkflowGuest(test.host)).resolves.toMatchObject({ value: null, stopReason: 'completed', agentsStarted: 1, agentActivity: { failed: 1, incomplete: 0 } })
     expect(test.events.at(-1)).toMatchObject({ type: 'agent-end', info: { outcome: 'failed' } })
     expect(test.disposed).toEqual([1])
+  })
+
+  it('reports a failed child even when the script handles its null result', async () => {
+    const test = fixture('const value = await agent("work"); return value === null ? "handled" : value', {
+      childResult: async () => ({ output: [], stopReason: 'error' }),
+    })
+    await expect(runWorkflowGuest(test.host)).resolves.toMatchObject({
+      value: 'handled', stopReason: 'completed', agentActivity: { failed: 1, incomplete: 0 },
+    })
+  })
+
+  it.each([
+    ['returns', 'return "done"', 'completed', 'done'],
+    ['throws', 'throw new Error("script failed")', 'error', null],
+  ] as const)('counts starting and queued calls when the script %s', async (_name, ending, stopReason, value) => {
+    const release = Promise.withResolvers<undefined>()
+    const disposed = Promise.withResolvers<undefined>()
+    let starts = 0
+    let disposals = 0
+    const test = fixture(`agent("starting"); agent("queued"); ${ending}`, {
+      async startChild() {
+        const callId = ++starts
+        if (callId === 1) await release.promise
+        return { callId, childId: `child-${callId}` }
+      },
+      childResult: async () => ({ output: [], stopReason: 'completed' }),
+      async disposeChild() {
+        if (++disposals === 2) disposed.resolve(undefined)
+        return null
+      },
+    }, { maxConcurrentAgents: 1 })
+    onTestFinished(async () => { release.resolve(undefined); await disposed.promise })
+    const result = await runWorkflowGuest(test.host)
+    expect(result).toMatchObject({ value, stopReason, agentsStarted: 2, agentActivity: { failed: 0, incomplete: 2 } })
+    expect(starts).toBe(1)
+    release.resolve(undefined)
+    await disposed.promise
+    expect(result.agentActivity).toEqual({ failed: 0, incomplete: 2 })
+  })
+
+  it.each([
+    ['returns', 'return 42', 'completed', { answer: 42 }],
+    ['throws', 'throw new Error("accessor failed")', 'error', null],
+  ] as const)('captures accepted calls when a returned value accessor %s', async (_name, ending, stopReason, value) => {
+    const release = Promise.withResolvers<undefined>()
+    const disposed = Promise.withResolvers<undefined>()
+    let started = false
+    const test = fixture(`return { get answer() { agent("late"); ${ending} } }`, {
+      async startChild() { started = true; await release.promise; return { callId: 1, childId: 'late-child' } },
+      childResult: async () => ({ output: [], stopReason: 'completed' }),
+      async disposeChild() { disposed.resolve(undefined); return null },
+    })
+    onTestFinished(async () => { release.resolve(undefined); if (started) await disposed.promise })
+    const result = await runWorkflowGuest(test.host)
+    expect(result).toMatchObject({ value, stopReason, agentsStarted: 1, agentActivity: { failed: 0, incomplete: 1 } })
+    release.resolve(undefined)
+    await disposed.promise
+  })
+
+  it('does not count an invalid call made by a returned value accessor', async () => {
+    const test = fixture('return { get answer() { agent(1); return 42 } }')
+    await expect(runWorkflowGuest(test.host)).resolves.toMatchObject({
+      value: { answer: 42 }, stopReason: 'completed', agentsStarted: 0, agentActivity: { failed: 0, incomplete: 0 },
+    })
+  })
+
+  it.each([
+    ['one', 'Promise.resolve().then(() => agent("late"))'],
+    ['nested', 'let task = Promise.resolve(); for (let i = 0; i < 25; i++) task = task.then(() => null); task.then(() => agent("late"))'],
+  ])('rejects a post-materialization %s microtask chain without starting a child', async (_name, expression) => {
+    const test = fixture(`return { get answer() { ${expression}; return 42 } }`)
+    const result = await runWorkflowGuest(test.host)
+    await setImmediate()
+    expect(test.requests).toEqual([])
+    expect(result.stopReason).toBe('error')
+    expect(result.error).toContain('agent() cannot start after workflow result materialization')
+  })
+
+  it('rejects a new agent call chained from an already accepted child result', async () => {
+    const child = Promise.withResolvers<ChildResult>()
+    const reported = Promise.withResolvers<string>()
+    const test = fixture('agent("first").then(() => agent("late")).then(value => log(value === null ? "denied" : "unexpected")); return "done"', {
+      childResult: () => child.promise,
+      async progress(events) {
+        for (const event of events) if (event.type === 'log') reported.resolve(event.message)
+        return null
+      },
+    })
+    onTestFinished(() => { child.resolve({ output: [], stopReason: 'completed' }); reported.resolve('cleanup') })
+    const result = await runWorkflowGuest(test.host)
+    expect(result).toMatchObject({ stopReason: 'completed', value: 'done', agentsStarted: 1, agentActivity: { failed: 0, incomplete: 1 } })
+    child.resolve({ output: [{ type: 'text', text: 'first done' }], stopReason: 'completed' })
+    expect(await reported.promise).toBe('denied')
+    expect(test.requests.map(request => request.prompt)).toEqual(['first'])
+  })
+
+  it('counts a failed child as incomplete while its cleanup is pending', async () => {
+    const disposing = Promise.withResolvers<undefined>()
+    const release = Promise.withResolvers<undefined>()
+    const disposed = Promise.withResolvers<undefined>()
+    const test = fixture('agent("failed"); return await agent("kept")', {
+      async childResult({ callId }) {
+        if (callId === 1) return { output: [], stopReason: 'error' }
+        await disposing.promise
+        return { output: [{ type: 'text', text: 'kept result' }], stopReason: 'completed' }
+      },
+      async disposeChild({ callId }) {
+        if (callId === 1) {
+          disposing.resolve(undefined)
+          await release.promise
+          disposed.resolve(undefined)
+        }
+        return null
+      },
+    })
+    onTestFinished(async () => { release.resolve(undefined); await disposed.promise })
+    const result = await runWorkflowGuest(test.host)
+    expect(result).toMatchObject({ value: 'kept result', stopReason: 'completed', agentActivity: { failed: 1, incomplete: 1 } })
+    release.resolve(undefined)
+    await disposed.promise
+    expect(result.agentActivity).toEqual({ failed: 1, incomplete: 1 })
+  })
+
+  it('reports an observed child-start failure even when the script catches it', async () => {
+    const test = fixture('try { await agent("work") } catch { return "handled" }', {
+      startChild: async () => { throw new Error('provider unavailable') },
+    })
+    await expect(runWorkflowGuest(test.host)).resolves.toMatchObject({
+      value: 'handled', stopReason: 'completed', agentActivity: { failed: 1, incomplete: 0 },
+    })
+  })
+
+  it.each(['completed', 'error'] as const)('counts a child and cleanup failure once when its result is %s', async (stopReason) => {
+    const test = fixture('try { await agent("work") } catch { return "handled" }', {
+      childResult: async () => ({ output: [], stopReason }),
+      disposeChild: async () => { throw new Error('cleanup failed') },
+    })
+    await expect(runWorkflowGuest(test.host)).resolves.toMatchObject({
+      value: 'handled', stopReason: 'completed', agentsStarted: 1, agentActivity: { failed: 1, incomplete: 0 },
+    })
+  })
+
+  it('cleans up and counts a child when its start observer throws', async () => {
+    const test = fixture('try { await agent("work") } catch { return "handled" }', {
+      progress: (events) => {
+        if (events.some(event => event.type === 'agent-start')) throw new Error('start observer failed')
+        return Promise.resolve(null)
+      },
+    })
+    const result = await runWorkflowGuest(test.host)
+    expect(result).toMatchObject({
+      value: 'handled', stopReason: 'completed', agentsStarted: 1, agentActivity: { failed: 1, incomplete: 0 },
+    })
+    expect(test.disposed).toEqual([1])
+  })
+
+  it('does not count invalid or over-limit calls that were never admitted', async () => {
+    const invalid = fixture('try { await agent(1) } catch {} return "handled"')
+    await expect(runWorkflowGuest(invalid.host)).resolves.toMatchObject({
+      value: 'handled', stopReason: 'completed', agentsStarted: 0, agentActivity: { failed: 0, incomplete: 0 },
+    })
+    const capped = fixture('await agent("first"); try { await agent("second") } catch {} return "handled"', {}, { maxTotalAgents: 1 })
+    await expect(runWorkflowGuest(capped.host)).resolves.toMatchObject({
+      value: 'handled', stopReason: 'completed', agentsStarted: 1, agentActivity: { failed: 0, incomplete: 0 },
+    })
   })
 
   it('returns text blocks and derives a short first-line label unless options override it', async () => {
@@ -260,6 +496,7 @@ describe('workflow child results', () => {
     const result = await runWorkflowGuest(test.host)
     expect(result.stopReason).toBe('error')
     expect(result.error).toContain('agent() could not start a child')
+    expect(result.agentActivity).toEqual({ failed: 1, incomplete: 0 })
     expect(test.events).toEqual([])
   })
 
@@ -270,6 +507,7 @@ describe('workflow child results', () => {
     const result = await runWorkflowGuest(test.host)
     expect(result.stopReason).toBe('error')
     expect(result.error).toContain('child agent run failed')
+    expect(result.agentActivity).toEqual({ failed: 1, incomplete: 0 })
     expect(test.events.at(-1)).toMatchObject({ type: 'agent-end', info: { outcome: 'failed' } })
     expect(test.disposed).toEqual([1])
   })

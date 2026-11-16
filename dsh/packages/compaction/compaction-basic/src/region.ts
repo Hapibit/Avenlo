@@ -530,13 +530,32 @@ function completeCompaction(
 }
 
 /**
+ * Whether a surface event is a loop-owned runtime-context snapshot. These
+ * snapshots describe live state rather than conversation content: request
+ * admission replays only the newest one, so summarizing an older snapshot
+ * would let a checkpoint resurrect stale values into later requests. The
+ * source kind is loop-owned module augmentation, so membership is read
+ * structurally rather than imported from the loop package.
+ * @param event - surface event under consideration.
+ * @returns true for a runtime-context `user/message`.
+ */
+function isRuntimeContextEvent(event: SessionEvent): boolean {
+  if (event.type !== 'user/message') return false
+  const source: { readonly kind: string } = event.data.source
+  return source.kind === 'runtime-context'
+}
+
+/**
  * Reconstruct the last routed request's cacheable prefix for the shadowed
  * region: the system prompt held by the `system/message` at surface node 0,
  * the header's tool schemas, then the region's own derived messages in surface
- * order. The summarizer appends only the compaction instruction after this, so
- * the call is a genuine prefix of the conversation and reuses the provider's
- * KV cache. A surface without a system head, or whose head projects to no
- * message, contributes no leading system message.
+ * order. Loop-owned runtime-context snapshots are omitted from the replayed
+ * messages because they mirror current state, not history; the loop keeps only
+ * the newest snapshot in a model request, and a checkpoint must not carry an
+ * older one forward. The summarizer appends only the compaction instruction
+ * after this, so the call stays a genuine prefix of the conversation apart from
+ * those omitted state snapshots. A surface without a system head, or whose
+ * head projects to no message, contributes no leading system message.
  * @param session - session supplying the surface head, request header, and per-node projection.
  * @param shadowedSeqs - the surface-node seqs, in order, being compacted.
  * @returns the replayed conversation prefix to condense.
@@ -554,7 +573,9 @@ function buildSummarizationInput(
     // shadowedSeqs are current surface seqs, so each is a valid log index.
     // Existing Session history read; migration deferred.
     // oxlint-disable-next-line typescript/no-non-null-assertion, typescript/no-deprecated
-    .map(seq => session.deriveEventMessage(session.eventAt(seq)!))
+    .map(seq => session.eventAt(seq)!)
+    .filter(event => !isRuntimeContextEvent(event))
+    .map(event => session.deriveEventMessage(event))
     .filter((message): message is Message => message !== null)
   return {
     ...header?.tools === undefined ? {} : { tools: header.tools },

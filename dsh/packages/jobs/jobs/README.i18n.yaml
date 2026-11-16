@@ -3,17 +3,20 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/jobs/jobs/README.md
 /:
-  en: 4055a3bc920e4ac2
-  zh: 3bc99f3b5bc2fd71
+  en: cb3f91d54eee30e5
+  zh: cb3f91d54eee30e5
+/description-the-background-job-registry-contract-for-users-and-maintainers-composing-implementing-or-debugging-background-work-ids-ownership-lifecycle-the-output-ring-and-the-event-stream-kind-package-reference:
+  en: 58036a6ceb98e8b4
+  zh: 4ef39d293f80b6cd
 /deepseek-ai-dsh-jobs:
-  en: 721d849fde0fbebe
-  zh: 9578ffb37edc5d7b
+  en: 0343ca654de39c14
+  zh: 901ffa0b1382d892
 /deepseek-ai-dsh-jobs/summary:
   en: eea29995f4b49a6d
   zh: acdded5ddee3a974
 /deepseek-ai-dsh-jobs/table-of-contents:
-  en: d152484eb41ac6b4
-  zh: 09388d293f9be9cb
+  en: eb6ed279e78f8b65
+  zh: 5583226de8ecca29
 /deepseek-ai-dsh-jobs/use-this-package:
   en: 1246c880d1c61927
   zh: 157c703fd2da6b9c
@@ -33,20 +36,20 @@
   en: fcfee3f72ea703ac
   zh: 80299901bd44783b
 /deepseek-ai-dsh-jobs/understand-the-implementation:
-  en: 7e13d669ecc96d59
-  zh: b5fe7ae65812d926
+  en: 854616f6d13a5b39
+  zh: 58722d626b3fe1a2
 /deepseek-ai-dsh-jobs/understand-the-implementation/design-philosophy:
-  en: 2a42e1e06dfc469e
-  zh: 5c2c77eca52846f0
+  en: fbd47d1a4a7e3146
+  zh: 02ba170335451f6e
 /deepseek-ai-dsh-jobs/understand-the-implementation/source-map:
-  en: c9a58b4340999ae4
-  zh: ef68a0b71a06d183
+  en: feb9dc4eaaa1ad18
+  zh: f33ab5b14e312bfa
 /deepseek-ai-dsh-jobs/understand-the-implementation/service-operations:
-  en: b2e4ef34ccf1e749
-  zh: 128b57b57ed09316
+  en: b10521d04155749d
+  zh: faa6ffb81dce79ce
 /deepseek-ai-dsh-jobs/further-exploration:
-  en: e8ef9de5f929d7e8
-  zh: 850c4aefbdd40c44
+  en: eb0fb30a623bcfca
+  zh: b2d2b433e4e67b43
 /deepseek-ai-dsh-jobs/model-experience:
   en: efb58cac0fc08163
   zh: 838791f77fd79917
@@ -54,8 +57,8 @@
   en: e290ccc9b3c92c08
   zh: d75d48f485447a74
 /deepseek-ai-dsh-jobs/known-limitations-and-deferred-work:
-  en: bf4e5e0bd25d579e
-  zh: ed995c02012f0c72
+  en: fe47487a33bebf62
+  zh: 10a4110a5f861b08
 /deepseek-ai-dsh-jobs/known-limitations-and-deferred-work/dev-note:
-  en: e67f633dc6fe7773
-  zh: 3bb0c20c93f16f98
+  en: 34651d247c0d1bba
+  zh: b8b78bf26d28e4d6

@@ -10,22 +10,16 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import { boundContextSummary, createUserMessage, type ContentBlock } from '@deepseek-ai/dsh-llm'
-import type { ContextFormed } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, UserMessage } from '@deepseek-ai/dsh-llm'
 import { TextRetainer } from '@deepseek-ai/dsh-output-retention'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { GenericCallView, ToolDefinition, ToolExecution } from '@deepseek-ai/dsh-tools'
-import { JobId } from '@deepseek-ai/dsh-jobs'
-import type { JobView, JobRead } from '@deepseek-ai/dsh-jobs'
+import { JobId, createJobCompletionMessage } from '@deepseek-ai/dsh-jobs'
+import type { JobRead } from '@deepseek-ai/dsh-jobs'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent'
 import { publicJob, renderModelDelta, statusLine } from './render.ts'
 import type { PublicJobSnapshot } from './render.ts'
-declare module '@deepseek-ai/dsh-llm' {
-  interface MessageSourceMap {
-    'tool-jobs': { kind: 'tool-jobs' } & ContextFormed
-  }
-}
 
 export const name = 'tool-jobs'
 export const inject = ['tools', 'jobs', 'systemPrompt']
@@ -90,11 +84,6 @@ function retainTail(text: string, maxBytes: number): string {
   return retainer.finish().text
 }
 
-function retainHead(text: string, maxBytes: number): string {
-  const retainer = new TextRetainer({ kind: 'head', maxBytes })
-  retainer.push(text)
-  return retainer.finish().text
-}
 
 function fitWithSuffix(
   content: string,
@@ -110,38 +99,6 @@ function fitWithSuffix(
   return `${retainTail(content, maxBytes - fixedBytes)}${fixed}`
 }
 
-/**
- * One-line account of a settled job for the `notice` form's collapsed row.
- * @param job - the settled job.
- * @returns its kind, label, and status, bounded like every notice summary.
- */
-function completionSummary(job: JobView): string {
-  return boundContextSummary(`${job.kind} ${job.label} ${statusLine(publicJob(job))}`)
-}
-
-function fitCompletionNotice(job: JobView): string {
-  const prefix = `background job ${job.id}`
-  const detail = ` (${job.kind}: ${job.label}) finished ${statusLine(publicJob(job))}`
-  const action = '\nDone; job_output.'
-  const complete = `${prefix}${detail}. Read its output with job_output.`
-  const maxBytes = job.outputLimitBytes
-  if (maxBytes === undefined || encoder.encode(complete).byteLength <= maxBytes) return complete
-  const omitted = '\n[notice truncated]'
-  const fixed = `${prefix}${omitted}${action}`
-  const fixedBytes = encoder.encode(fixed).byteLength
-  if (fixedBytes <= maxBytes) {
-    return fixedBytes === maxBytes
-      ? fixed
-      : `${prefix}${retainHead(detail, maxBytes - fixedBytes)}${omitted}${action}`
-  }
-  const compact = `${prefix}${action}`
-  const compactBytes = encoder.encode(compact).byteLength
-  if (compactBytes <= maxBytes) return compact
-  // A partial UUID cannot identify the job. Point the model at the listing instead.
-  const recovery = 'background job ended; use job_list for id.'
-  if (encoder.encode(recovery).byteLength <= maxBytes) return recovery
-  return retainHead('job_list', maxBytes)
-}
 
 function rawSingleText(content: readonly ContentBlock[]): string | undefined {
   if (content.length !== 1) return undefined
@@ -178,6 +135,24 @@ function validateJobId(value: string): JobId {
 /** Pending presentation shared by the three generic job controls. */
 function presentJobCall(title: string, kind: 'read' | 'execute', rawInput?: string): GenericCallView {
   return { card: 'generic', title, kind, ...rawInput !== undefined ? { rawInput } : {} }
+}
+
+/** The owning session type, without importing the session package for one alias. */
+type AgentSession = Agent['session']
+
+/**
+ * One `job_output` read whose tool result has not been accepted yet. The
+ * registry cursor advances only after the result is observably accepted: the
+ * durable `tool/result` append for an agent-loop call, or the tools pipeline
+ * itself for a caller that never appends.
+ */
+interface StagedRead {
+  readonly token: object
+  readonly exec: ToolExecution
+  readonly session: AgentSession | undefined
+  /** `exec.callId`, matched against the durable `tool/result` message's id. */
+  readonly callId: string
+  timer: ReturnType<typeof setTimeout> | undefined
 }
 
 /** The consuming read as the model sees it: the delta, then the result once, then the status line. */
@@ -218,6 +193,68 @@ export function apply(ctx: Context, config: Config): void {
   }
 
   const outputLimits = new WeakMap<ToolExecution, number>()
+  const stagedReads = new WeakMap<ToolExecution, StagedRead>()
+  /** Staged reads waiting for the owning session to durably append their result. */
+  const awaitingAppend = new WeakMap<AgentSession, Map<string, StagedRead>>()
+  /** Every token this plugin still owes an ack or release, for unload cleanup. */
+  const unsettledReads = new Set<StagedRead>()
+  const settleStagedRead = (staged: StagedRead, accepted: boolean): void => {
+    if (staged.timer !== undefined) {
+      clearTimeout(staged.timer)
+      staged.timer = undefined
+    }
+    const waiting = staged.session === undefined ? undefined : awaitingAppend.get(staged.session)
+    waiting?.delete(staged.callId)
+    unsettledReads.delete(staged)
+    const caller = staged.exec.agent?.id
+    try {
+      if (accepted) ctx.jobs.ackRead(staged.token, caller)
+      else ctx.jobs.releaseRead(staged.token, caller)
+    } catch (error: unknown) {
+      ctx.logger.warn(`tool-jobs: failed to ${accepted ? 'acknowledge' : 'release'} a staged read: ${String(error)}`)
+      // A failed acknowledgement must not leave the job permanently unreadable.
+      try {
+        ctx.jobs.releaseRead(staged.token, caller)
+      } catch (releaseError: unknown) {
+        ctx.logger.warn(`tool-jobs: staged read stays unreadable: ${String(releaseError)}`)
+      }
+    }
+  }
+  // The commit follows acceptance, not content finalization: an error, block,
+  // or cancellation releases the read, and a successful top-level agent call
+  // waits until its durable `tool/result` append. A throwing finalizeContent
+  // lands here as an error result, so its staged read cannot leak.
+  ctx.on('tools/result', (exec, result) => {
+    const staged = stagedReads.get(exec)
+    if (staged === undefined) return
+    stagedReads.delete(exec)
+    if (result.isError || staged.session === undefined || exec.parent !== undefined) {
+      // A failed result is no delivery; a nested PTC call has no durable
+      // append and hands its value to the program right after this signal.
+      settleStagedRead(staged, !result.isError)
+      return
+    }
+    // The agent loop appends `tool/result` after the registry returns; that
+    // append is the acceptance this read waits for.
+    let waiting = awaitingAppend.get(staged.session)
+    if (waiting === undefined) {
+      waiting = new Map()
+      awaitingAppend.set(staged.session, waiting)
+    }
+    waiting.set(staged.callId, staged)
+    // A direct `ctx.tools.execute` caller (a mod hook, a test) never appends;
+    // release then, so no bytes are consumed without a model-visible result.
+    staged.timer = setTimeout(() => { settleStagedRead(staged, false) }, 0)
+  })
+  ctx.on('session/event', (session, event) => {
+    if (event.type !== 'tool/result') return
+    const staged = awaitingAppend.get(session)?.get(event.data.message.toolCallId)
+    if (staged !== undefined) settleStagedRead(staged, true)
+  })
+  ctx.effect(() => () => {
+    // Unloading must not strand tokens that would block every later read.
+    for (const staged of [...unsettledReads]) settleStagedRead(staged, false)
+  })
   ctx.on('tools/pre-execute', (exec, next) => {
     const maxBytes = visibleOutputLimit(ctx, exec)
     if (maxBytes !== undefined) outputLimits.set(exec, maxBytes)
@@ -226,22 +263,23 @@ export function apply(ctx: Context, config: Config): void {
   const finalizeJobContent: NonNullable<ToolDefinition['finalizeContent']> = (exec, result) => {
     const maxBytes = outputLimits.get(exec) ?? visibleOutputLimit(ctx, exec)
     outputLimits.delete(exec)
-    if (maxBytes === undefined) return undefined
-    if (exec.name === 'job_output' && !result.isError) {
+    let content: ReturnType<NonNullable<ToolDefinition['finalizeContent']>>
+    if (maxBytes === undefined) content = undefined
+    else if (exec.name === 'job_output' && !result.isError) {
       // This definition owns and schema-validates the canonical value. Preserve
       // its output/status split only while policy left the default rendering intact.
       const value = result.value as unknown as { text: string; job: PublicJobSnapshot }
       const body = value.text.length > 0 ? value.text : '(no new output)'
-      const content = body.endsWith('\n') ? body.slice(0, -1) : body
+      const text = body.endsWith('\n') ? body.slice(0, -1) : body
       const suffix = `\n${statusLine(value.job)}`
-      if (rawSingleText(result.content) === `${content}${suffix}`) {
-        return [{
-          type: 'text',
-          text: fitWithSuffix(content, suffix, maxBytes, '\n[output truncated]'),
-        }]
-      }
-    }
-    return boundSingleText(result.content, maxBytes)
+      content = rawSingleText(result.content) === `${text}${suffix}`
+        ? [{
+            type: 'text',
+            text: fitWithSuffix(text, suffix, maxBytes, '\n[output truncated]'),
+          }]
+        : boundSingleText(result.content, maxBytes)
+    } else content = boundSingleText(result.content, maxBytes)
+    return content
   }
 
   // Producers may start work only while a controller is attached.
@@ -282,30 +320,22 @@ export function apply(ctx: Context, config: Config): void {
     // absent here when it left before settlement — and then no inbox is left.
     const owner = ctx.get('agents')?.get(event.job.owner)
     if (owner === undefined) return
-    const message = createUserMessage({
-      content: [{
-        type: 'text',
-        text: fitCompletionNotice(event.job),
-      }],
-      source: {
-        kind: 'tool-jobs',
-        form: 'notice',
-        summary: completionSummary(event.job),
-      },
-    })
-    if (delivery === 'wakeup' && owner.status === 'idle') {
-      if (wakeBudget === undefined) {
-        owner.followup(message)
-        return
+    const deliver = (message: UserMessage): void => {
+      if (!ctx.jobs.isCompletionWakeSuppressed(event.job.id, owner.id) && delivery === 'wakeup' && owner.status === 'idle') {
+        if (wakeBudget === undefined) {
+          owner.followup(message)
+          return
+        }
+        const spent = spentWakes.get(owner) ?? 0
+        if (spent < wakeBudget) {
+          spentWakes.set(owner, spent + 1)
+          owner.followup(message)
+          return
+        }
       }
-      const spent = spentWakes.get(owner) ?? 0
-      if (spent < wakeBudget) {
-        spentWakes.set(owner, spent + 1)
-        owner.followup(message)
-        return
-      }
+      owner.inject(message)
     }
-    owner.inject(message)
+    if (!ctx.jobs.deliverCompletionNotice(event, deliver)) deliver(createJobCompletionMessage(event.job))
   })
 
   ctx.tools.register(defineTool({
@@ -344,7 +374,17 @@ export function apply(ctx: Context, config: Config): void {
         // set before any later settlement, which then notifies as usual.
         await jobs.wait(id, Math.min(args.timeout_ms ?? waitDefault, waitCap), exec.agent?.id, exec.signal)
       }
-      return readBody(jobs.read(id, exec.agent?.id))
+      const stage = jobs.stageRead(id, exec.agent?.id)
+      const staged: StagedRead = {
+        token: stage.token,
+        exec,
+        session: exec.agent?.session,
+        callId: exec.callId,
+        timer: undefined,
+      }
+      stagedReads.set(exec, staged)
+      unsettledReads.add(staged)
+      return readBody(stage)
     },
     presentCall: args => presentJobCall(`Read output from background job ${args.job_id}`, 'read', args.job_id),
   }))

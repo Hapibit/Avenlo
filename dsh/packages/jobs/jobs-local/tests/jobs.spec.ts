@@ -8,7 +8,7 @@ import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { bindScopeParent, createScope, scopeOf } from '@deepseek-ai/dsh-scope'
 import type { ScopeKey } from '@deepseek-ai/dsh-scope'
-import { JobId } from '@deepseek-ai/dsh-jobs'
+import { JobId, JobRegistry } from '@deepseek-ai/dsh-jobs'
 import type {
   JobEvent, JobEventFilter, JobHandle, JobHooks, JobKind, JobOutcome, JobOutputSource, JobSpec, JobView,
 } from '@deepseek-ai/dsh-jobs'
@@ -58,6 +58,7 @@ function stubAgent(ctx: Context, rawId: string, presetScope?: ScopeKey): Agent {
     cancel() {},
     runMaintenance: <T>(job: (signal: AbortSignal) => Promise<T>) => job(new AbortController().signal),
     whenIdle() { return Promise.resolve() },
+    tryGenerateEphemeral: async () => ({ kind: 'unavailable' as const }),
   } satisfies Agent
   agentScopeDisposers.set(agent, async () => { await scopeFiber.dispose() })
   return agent
@@ -168,6 +169,261 @@ function scriptedSource(reads: { text: string; lossy?: boolean }[], channel?: 's
     },
   }
 }
+
+function producerStopReceipt(ctx: Context, view: JobView, id: JobId, owner: SessionId): boolean {
+  expect(ctx.jobs.isProducerReportedForStop).toBeTypeOf('function')
+  return ctx.jobs.isProducerReportedForStop(view, id, owner)
+}
+
+describe('LocalJobRegistry producer stop receipts', () => {
+  it.each(['completed', 'killed', 'failed'] as const)(
+    'recognizes a producer-fulfilled %s outcome without consuming its result',
+    async (status) => {
+      const ctx = await harness()
+      const owner = await liveAgent(ctx, `reported-${status}`)
+      const work = producer({ owner })
+      try {
+        const id = ctx.jobs.start(work.spec)
+        const waiting = ctx.jobs.wait(id, 5_000, owner.id)
+        work.settle({ status, result: 'producer result remains readable' })
+        const view = await waiting
+        expect(view.status).toBe(status)
+        expect(producerStopReceipt(ctx, view, id, owner.id)).toBe(true)
+        expect(ctx.jobs.read(id, owner.id).result).toBe('producer result remains readable')
+      } finally {
+        work.settle({ status: 'completed' })
+        await ctx.fiber.dispose()
+      }
+    },
+  )
+
+  it('keeps a staged result readable until acknowledgement and delivers it once', async () => {
+    const ctx = await harness()
+    const owner = await liveAgent(ctx, 'staged-delivery')
+    const work = producer({ owner })
+    try {
+      const id = ctx.jobs.start(work.spec)
+      const waiting = ctx.jobs.wait(id, 5_000, owner.id)
+      work.settle({ status: 'completed', result: 'staged-result' })
+      await waiting
+      const stage = ctx.jobs.stageRead(id, owner.id)
+      expect(stage.result).toBe('staged-result')
+      expect(() => ctx.jobs.stageRead(id, owner.id)).toThrow(/already has a staged read/)
+      expect(() => ctx.jobs.read(id, owner.id)).toThrow(/already has a staged read/)
+
+      ctx.jobs.releaseRead(stage.token, owner.id)
+      const retry = ctx.jobs.stageRead(id, owner.id)
+      expect(retry.result).toBe('staged-result')
+      ctx.jobs.ackRead(retry.token, owner.id)
+      ctx.jobs.ackRead(retry.token, owner.id)
+
+      const after = ctx.jobs.stageRead(id, owner.id)
+      expect(after.result).toBeUndefined()
+      expect(after.job.status).toBe('completed')
+      ctx.jobs.ackRead(after.token, owner.id)
+    } finally {
+      work.settle({ status: 'completed' })
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('acknowledging a staged read after settlement keeps output that arrived after the stage', async () => {
+    const ctx = await harness({ retainBytes: 1024, settledRetainBytes: 4 })
+    const work = producer()
+    try {
+      const id = ctx.jobs.start(work.spec)
+      const stage = ctx.jobs.stageRead(id)
+      expect(stage.chunks).toEqual([])
+      // The producer flushes after the tool staged its read but before the
+      // result is accepted: these bytes are not in the stage snapshot.
+      work.job().append('abcdefgh')
+      work.settle({ status: 'completed' })
+      await tick()
+      ctx.jobs.ackRead(stage.token)
+      // Settlement kept the unconsumed bytes, so the acknowledgement must not
+      // trim them to the settled cap: the model has not read them yet.
+      expect(ctx.jobs.get(id).output).toEqual({ total: 8, earliest: 0 })
+      expect(ctx.jobs.read(id)).toMatchObject({ chunks: [{ at: 0, text: 'abcdefgh' }], lossy: false })
+      // The terminal read consumed the stream and now trims to the settled cap.
+      expect(ctx.jobs.get(id).output).toEqual({ total: 8, earliest: 4 })
+    } finally {
+      work.settle({ status: 'completed' })
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('requires an explicit cleanup report for workflow jobs', async () => {
+    const ctx = await harness()
+    const owner = await liveAgent(ctx, 'reported-workflow-cleanup')
+    const work = producer({ owner, kind: 'workflow' })
+    try {
+      const id = ctx.jobs.start(work.spec)
+      const waiting = ctx.jobs.wait(id, 5_000, owner.id)
+      work.settle({ status: 'completed' })
+      const view = await waiting
+      expect(producerStopReceipt(ctx, view, id, owner.id)).toBe(false)
+    } finally {
+      work.settle({ status: 'completed' })
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('fails closed when the producer reports cleanup failures', async () => {
+    const ctx = await harness()
+    const owner = await liveAgent(ctx, 'reported-cleanup')
+    const work = producer({ owner })
+    try {
+      const id = ctx.jobs.start(work.spec)
+      const waiting = ctx.jobs.wait(id, 5_000, owner.id)
+      work.settle({ status: 'completed', cleanupFailures: 1 })
+      const view = await waiting
+      expect(view).toMatchObject({ status: 'completed', cleanupFailures: 1 })
+      expect(producerStopReceipt(ctx, view, id, owner.id)).toBe(false)
+      expect(ctx.jobs.read(id, owner.id).job.cleanupFailures).toBe(1)
+    } finally {
+      work.settle({ status: 'completed' })
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('fails closed for an unsupported provider, another owner or job, and a copied view', async () => {
+    const ctx = await harness()
+    const owner = await liveAgent(ctx, 'reported-identity')
+    const work = producer({ owner })
+    try {
+      const id = ctx.jobs.start(work.spec)
+      const waiting = ctx.jobs.wait(id, 5_000, owner.id)
+      work.settle({ status: 'failed' })
+      const view = await waiting
+      expect(producerStopReceipt(ctx, view, id, owner.id)).toBe(true)
+      expect(producerStopReceipt(ctx, { ...view }, id, owner.id)).toBe(false)
+      expect(producerStopReceipt(ctx, view, JobId('bash-another'), owner.id)).toBe(false)
+      expect(producerStopReceipt(ctx, view, id, SessionId('another-session'))).toBe(false)
+      expect(producerStopReceipt(ctx, ctx.jobs.get(id, owner.id), id, owner.id)).toBe(false)
+      expect(JobRegistry.prototype.isProducerReportedForStop.call(ctx.jobs, view, id, owner.id)).toBe(false)
+    } finally {
+      work.settle({ status: 'completed' })
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('never upgrades a timed-out wait view after the producer later fulfills done', async () => {
+    const ctx = await harness()
+    const owner = await liveAgent(ctx, 'reported-timeout')
+    const work = producer({ owner })
+    try {
+      const id = ctx.jobs.start(work.spec)
+      vi.useFakeTimers()
+      const waiting = ctx.jobs.wait(id, 10, owner.id)
+      await vi.advanceTimersByTimeAsync(10)
+      const timedOut = await waiting
+      expect(timedOut.status).toBe('running')
+      const finalWaiting = ctx.jobs.wait(id, 5_000, owner.id)
+      work.settle({ status: 'failed' })
+      const settled = await finalWaiting
+      expect(producerStopReceipt(ctx, timedOut, id, owner.id)).toBe(false)
+      expect(producerStopReceipt(ctx, settled, id, owner.id)).toBe(true)
+    } finally {
+      work.settle({ status: 'completed' })
+      vi.useRealTimers()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('does not treat a rejected producer done promise as a producer report', async () => {
+    const ctx = await harness()
+    const owner = await liveAgent(ctx, 'reported-rejected')
+    const work = producer({ owner })
+    try {
+      const id = ctx.jobs.start(work.spec)
+      const waiting = ctx.jobs.wait(id, 5_000, owner.id)
+      work.reject(new Error('producer rejected done'))
+      const view = await waiting
+      expect(view.status).toBe('failed')
+      expect(producerStopReceipt(ctx, view, id, owner.id)).toBe(false)
+    } finally {
+      work.settle({ status: 'completed' })
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('retains forced-failure uncertainty after removal and a later producer fulfillment', async () => {
+    const ctx = await harness()
+    const owner = await liveAgent(ctx, 'reported-forced')
+    const done = Promise.withResolvers<JobOutcome>()
+    const work = producer({
+      owner, done: done.promise,
+      cancel() { throw new Error('teardown cannot verify producer release') },
+    })
+    try {
+      const id = ctx.jobs.start(work.spec)
+      const waiting = ctx.jobs.wait(id, 5_000, owner.id)
+      const disposing = disposeAgentScope(owner)
+      const view = await waiting
+      expect(view.status).toBe('failed')
+      expect(producerStopReceipt(ctx, view, id, owner.id)).toBe(false)
+      await disposing
+      expect(() => ctx.jobs.get(id, owner.id)).toThrow(/unknown job/u)
+      done.resolve({ status: 'completed' })
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(producerStopReceipt(ctx, view, id, owner.id)).toBe(false)
+    } finally {
+      done.resolve({ status: 'completed' })
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it.each(['reported', 'rejected'] as const)(
+    'keeps the %s wait receipt on its original job after read, removal and id reuse',
+    async (firstOutcome) => {
+      const ctx = await harness()
+      const owner = await liveAgent(ctx, `reported-reuse-${firstOutcome}`)
+      const first = producer({ owner })
+      const second = producer({ owner })
+      const swapped = Promise.withResolvers<void>()
+      let secondId: JobId | undefined
+      let consumed: string | undefined
+      let replaced = false
+      randomUuid
+        .mockReturnValueOnce('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')
+        .mockReturnValueOnce('aaaaaaaa-aaaa-4aaa-8aaa-bbbbbbbbbbbb')
+      try {
+        const firstId = ctx.jobs.start(first.spec)
+        ctx.jobs.events.subscribe({ owners: 'all' }, (event) => {
+          if (event.type !== 'settled' || event.job.id !== firstId || replaced) return
+          replaced = true
+          try {
+            consumed = ctx.jobs.read(firstId, owner.id).result
+            ctx.jobs.remove(firstId, owner.id)
+            secondId = ctx.jobs.start(second.spec)
+            swapped.resolve()
+          } catch (error) {
+            swapped.reject(error)
+          }
+        })
+        const waiting = ctx.jobs.wait(firstId, 5_000, owner.id)
+        if (firstOutcome === 'reported') first.settle({ status: 'failed', result: 'first result' })
+        else first.reject(new Error('first producer rejected done'))
+        const firstView = await waiting
+        await swapped.promise
+        expect(secondId).toBe(firstId)
+        if (firstOutcome === 'reported') second.reject(new Error('second producer rejected done'))
+        else second.settle({ status: 'failed', result: 'second result' })
+        const secondView = await ctx.jobs.wait(secondId!, 5_000, owner.id)
+        expect(firstView.status).toBe('failed')
+        expect(secondView.status).toBe('failed')
+        expect(consumed).toBe(firstOutcome === 'reported' ? 'first result' : undefined)
+        expect(producerStopReceipt(ctx, firstView, firstId, owner.id)).toBe(firstOutcome === 'reported')
+        expect(producerStopReceipt(ctx, secondView, secondId!, owner.id)).toBe(firstOutcome === 'rejected')
+      } finally {
+        first.settle({ status: 'completed' })
+        second.settle({ status: 'completed' })
+        randomUuid.mockRestore()
+        await ctx.fiber.dispose()
+      }
+    },
+  )
+})
 
 describe('LocalJobRegistry.start', () => {
   it('preserves the SessionId brand on public owner projections', () => {

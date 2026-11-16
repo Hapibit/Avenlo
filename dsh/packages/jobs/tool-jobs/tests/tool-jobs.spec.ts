@@ -5,14 +5,15 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import AgentRegistry, { emitAgentEvent } from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import { createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import SessionStore, { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { bindScopeParent, createScope, scopeOf } from '@deepseek-ai/dsh-scope'
 import { JobId } from '@deepseek-ai/dsh-jobs'
 import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
 import type { JobAppendOptions, JobHandle, JobHooks, JobOutcome, JobOutputSource, JobSpec, JobView } from '@deepseek-ai/dsh-jobs'
 import * as ToolJobs from '@deepseek-ai/dsh-tool-jobs'
 import { publicJob, renderModelDelta, statusLine } from '../src/render.ts'
+import { SessionCommandController } from '../../../api/session-controller/src/commands.ts'
 
 declare module '@deepseek-ai/dsh-jobs' {
   interface JobKindMap {
@@ -45,6 +46,7 @@ async function setup(config: ToolJobs.Config = {}, registry: RegistryConfig = {}
   const ctx = new Context()
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
+  await ctx.plugin(SessionStore)
   const agentsFiber = await ctx.plugin(AgentRegistry)
   await ctx.plugin(LocalJobRegistry, registry)
   const toolsFiber = await ctx.plugin(ToolJobs, config)
@@ -80,7 +82,10 @@ async function fakeAgent(ctx: Context, sessionId: string, delivery: FakeDelivery
     inject: delivery.inject ?? (() => {}),
     followup: delivery.followup ?? (() => {}),
     status: delivery.status ?? 'running',
-    session: { id, header: { version: 0, id, createdAt: 0 } },
+    // Two Agent instances may share one SessionId (a replacement lifecycle);
+    // the store keeps one attached session per id, so reuse it.
+    session: ctx.sessions.get(id) ?? ctx.sessions.create(id),
+    inbox: { nextTurn: [], nextStep: [] },
   } as unknown as Agent
   agentRegistryDisposers.set(agent, await ctx.agents.register(agent))
   agentScopeFibers.set(agent, scopeFiber)
@@ -134,9 +139,173 @@ function producer(overrides: Partial<Omit<JobSpec, 'run' | 'output'> & JobHooks>
   }
 }
 
+describe('Session stop producer settlement', () => {
+  it.each(['completed', 'killed', 'failed'] as const)(
+    'confirms a producer-fulfilled %s outcome after another reader collects the result',
+    async (status) => {
+      const { ctx } = await setup()
+      const owner = await fakeAgent(ctx, `stop-producer-${status}`, { status: 'idle' })
+      Object.assign(owner, { cancel: vi.fn(), whenIdle: () => Promise.resolve() })
+      const done = Promise.withResolvers<JobOutcome>()
+      const work = producer({ owner: owner.id, done: done.promise, cancel() {} })
+      let stopping: Promise<unknown> | undefined
+      let consumed: string | undefined
+      try {
+        const id = ctx.jobs.start(work.spec)
+        ctx.jobs.events.subscribe({ owners: 'all' }, (event) => {
+          if (event.type === 'settled' && event.job.id === id) {
+            consumed = ctx.jobs.read(id, owner.id).result
+          }
+        })
+        const commands = new SessionCommandController(ctx, {} as never, '/workspace')
+        stopping = commands.cancel({ sessionId: owner.id })
+        done.resolve({ status, result: 'collected by another reader' })
+        await expect(stopping).resolves.toEqual({ accepted: true, ownedStopped: true })
+        expect(consumed).toBe('collected by another reader')
+        expect(ctx.jobs.read(id, owner.id).result).toBeUndefined()
+        expect(ctx.jobs.get(id, owner.id).status).toBe(status)
+      } finally {
+        done.resolve({ status: 'completed' })
+        if (stopping !== undefined) await Promise.allSettled([stopping])
+        await ctx.fiber.dispose()
+      }
+    },
+  )
+
+  it('does not trust a forged Session settlement when producer done rejects', async () => {
+    const { ctx } = await setup()
+    const owner = await fakeAgent(ctx, 'stop-forged-settlement', { status: 'idle' })
+    Object.assign(owner, { cancel: vi.fn(), whenIdle: () => Promise.resolve() })
+    const done = Promise.withResolvers<JobOutcome>()
+    const work = producer({ owner: owner.id, done: done.promise, cancel() {} })
+    let stopping: Promise<unknown> | undefined
+    try {
+      const id = ctx.jobs.start(work.spec)
+      const commands = new SessionCommandController(ctx, {} as never, '/workspace')
+      stopping = commands.cancel({ sessionId: owner.id })
+      const observed = Promise.allSettled([stopping])
+      owner.session.append('job/settled', {
+        jobId: id, owner: owner.id, kind: 'bash', label: 'forged settlement',
+        startedAt: 0, finishedAt: 1, status: 'failed', cause: 'producer', producerReported: true,
+      })
+      done.reject(new Error('producer rejected done'))
+      const [result] = await observed
+      expect(result).toMatchObject({ status: 'rejected', reason: { code: 'session/stop-unconfirmed' } })
+    } finally {
+      done.resolve({ status: 'completed' })
+      if (stopping !== undefined) await Promise.allSettled([stopping])
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('reports a teardown-forced failure as unconfirmed after the owned record is removed', async () => {
+    const { ctx } = await setup()
+    const owner = await fakeAgent(ctx, 'stop-forced-settlement', { status: 'idle' })
+    Object.assign(owner, { cancel: vi.fn(), whenIdle: () => Promise.resolve() })
+    const done = Promise.withResolvers<JobOutcome>()
+    let cancellations = 0
+    const work = producer({
+      owner: owner.id, done: done.promise,
+      cancel() {
+        cancellations += 1
+        if (cancellations > 1) throw new Error('teardown cannot verify producer release')
+      },
+    })
+    let stopping: Promise<unknown> | undefined
+    try {
+      const id = ctx.jobs.start(work.spec)
+      const commands = new SessionCommandController(ctx, {} as never, '/workspace')
+      stopping = commands.cancel({ sessionId: owner.id })
+      const observed = Promise.allSettled([stopping])
+      await disposeAgentScope(owner)
+      const [result] = await observed
+      expect(result).toMatchObject({ status: 'rejected', reason: { code: 'session/stop-unconfirmed' } })
+      expect(() => ctx.jobs.get(id, owner.id)).toThrow(/unknown job/u)
+      expect(cancellations).toBe(2)
+    } finally {
+      done.resolve({ status: 'completed' })
+      if (stopping !== undefined) await Promise.allSettled([stopping])
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('does not confirm a stop whose producer remains pending beyond the deadline', async () => {
+    const { ctx } = await setup()
+    const owner = await fakeAgent(ctx, 'stop-pending-timeout', { status: 'idle' })
+    Object.assign(owner, { cancel: vi.fn(), whenIdle: () => Promise.resolve() })
+    const done = Promise.withResolvers<JobOutcome>()
+    const work = producer({ owner: owner.id, done: done.promise, cancel() {} })
+    let stopping: Promise<unknown> | undefined
+    try {
+      ctx.jobs.start(work.spec)
+      vi.useFakeTimers()
+      const commands = new SessionCommandController(ctx, {} as never, '/workspace')
+      stopping = commands.cancel({ sessionId: owner.id })
+      const observed = Promise.allSettled([stopping])
+      await vi.advanceTimersByTimeAsync(30_001)
+      const [result] = await observed
+      expect(result).toMatchObject({ status: 'rejected', reason: { code: 'session/stop-unconfirmed' } })
+    } finally {
+      done.resolve({ status: 'completed' })
+      vi.useRealTimers()
+      if (stopping !== undefined) await Promise.allSettled([stopping])
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('stops jobs from both Agent instances of one SessionId without stopping another Session', async () => {
+    const { ctx } = await setup()
+    const oldOwner = await fakeAgent(ctx, 'stop-shared-session', { status: 'idle' })
+    Object.assign(oldOwner, { cancel: vi.fn(), whenIdle: () => Promise.resolve() })
+    const oldDone = Promise.withResolvers<JobOutcome>()
+    const newDone = Promise.withResolvers<JobOutcome>()
+    const otherDone = Promise.withResolvers<JobOutcome>()
+    const oldCancel = vi.fn(() => { oldDone.resolve({ status: 'killed' }) })
+    const newCancel = vi.fn(() => { newDone.resolve({ status: 'killed' }) })
+    const otherCancel = vi.fn()
+    let stopping: Promise<unknown> | undefined
+    try {
+      ctx.jobs.start(producer({ owner: oldOwner.id, done: oldDone.promise, cancel: oldCancel }).spec)
+      await detachAgent(oldOwner)
+      const newOwner = await fakeAgent(ctx, 'stop-shared-session', { status: 'idle' })
+      Object.assign(newOwner, { cancel: vi.fn(), whenIdle: () => Promise.resolve() })
+      ctx.jobs.start(producer({ owner: newOwner.id, done: newDone.promise, cancel: newCancel }).spec)
+      const otherOwner = await fakeAgent(ctx, 'stop-another-session', { status: 'idle' })
+      Object.assign(otherOwner, { cancel: vi.fn(), whenIdle: () => Promise.resolve() })
+      const otherId = ctx.jobs.start(producer({ owner: otherOwner.id, done: otherDone.promise, cancel: otherCancel }).spec)
+
+      const commands = new SessionCommandController(ctx, {} as never, '/workspace')
+      stopping = commands.cancel({ sessionId: newOwner.id })
+      await expect(stopping).resolves.toEqual({ accepted: true, ownedStopped: true })
+      expect(oldCancel).toHaveBeenCalledTimes(1)
+      expect(newCancel).toHaveBeenCalledTimes(1)
+      expect(otherCancel).not.toHaveBeenCalled()
+      expect(ctx.jobs.get(otherId, otherOwner.id).status).toBe('running')
+    } finally {
+      oldDone.resolve({ status: 'completed' })
+      newDone.resolve({ status: 'completed' })
+      otherDone.resolve({ status: 'completed' })
+      if (stopping !== undefined) await Promise.allSettled([stopping])
+      await ctx.fiber.dispose()
+    }
+  })
+})
+
 let callCounter = 0
-function call(ctx: Context, name: string, args: unknown, agent?: Agent) {
-  return ctx.tools.execute({ signal: testToolSignal, callId: ToolCallId(`call-${++callCounter}`), name, arguments: args, ...agent ? { agent } : {} })
+async function call(ctx: Context, name: string, args: unknown, agent?: Agent) {
+  const callId = ToolCallId(`call-${++callCounter}`)
+  const result = await ctx.tools.execute({ signal: testToolSignal, callId, name, arguments: args, ...agent ? { agent } : {} })
+  // The agent loop appends every tool result to the owning session after the
+  // registry returns; mirror that so a staged job read commits exactly then.
+  if (agent !== undefined) {
+    agent.session.append('tool/result', {
+      turn: 0,
+      step: 0,
+      message: createToolResultMessage({ callId, content: result.content, isError: result.isError }),
+      ...result.error?.info === undefined ? {} : { error: result.error.info },
+    }, { surfaceOp: 'append' })
+  }
+  return result
 }
 
 function text(result: { content: { type: string; text?: string }[] }): string {
@@ -156,6 +325,89 @@ async function settleTasks(ctx: Context, owner: Agent, count: number): Promise<v
 }
 
 describe('tool-jobs setup', () => {
+  it('does not wake a stopped Session when its observed job settles after the stop timeout', async () => {
+    vi.useFakeTimers()
+    try {
+      const { ctx } = await setup()
+      const wake = vi.fn()
+      const inject = vi.fn()
+      const owner = await fakeAgent(ctx, 'late-stop-owner', { status: 'idle', followup: wake, inject })
+      Object.assign(owner, { cancel: vi.fn(), whenIdle: () => Promise.resolve() })
+      const p = producer({ owner: owner.id })
+      const id = ctx.jobs.start(p.spec)
+      const commands = new SessionCommandController(ctx, {} as never, '/workspace')
+      const stopping = commands.cancel({ sessionId: owner.id })
+      const rejected = expect(stopping).rejects.toMatchObject({ code: 'session/stop-unconfirmed' })
+      await vi.advanceTimersByTimeAsync(30_001)
+      await rejected
+      p.settle({ status: 'completed', result: 'late retained result' })
+      await vi.advanceTimersByTimeAsync(1)
+      expect(wake).not.toHaveBeenCalled()
+      expect(inject).toHaveBeenCalledTimes(1)
+      expect(ctx.jobs.isDeliveringWorkFeedback(owner, inject.mock.calls[0]![0])).toBe(false)
+      const collected = ctx.jobs.read(id, owner.id)
+      expect(collected.job.status).toBe('completed')
+      expect(collected.result).toBe('late retained result')
+      const fresh = producer({ owner: owner.id })
+      ctx.jobs.start(fresh.spec)
+      fresh.settle({ status: 'completed' })
+      await vi.advanceTimersByTimeAsync(1)
+      expect(wake).toHaveBeenCalledTimes(1)
+      expect(ctx.jobs.list(owner.id).find(job => job.id === id)?.status).toBe('completed')
+      await ctx.fiber.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('certifies only canonical real settlement delivery and rejects copied messages and replay', async () => {
+    const { ctx } = await setup()
+    let received: import('@deepseek-ai/dsh-llm').UserMessage | undefined
+    let verified = false
+    let copiedVerified = true
+    const owner = await fakeAgent(ctx, 'feedback-owner', { status: 'idle', followup: (value) => {
+      const message = value as import('@deepseek-ai/dsh-llm').UserMessage
+      received = message
+      verified = ctx.jobs.isDeliveringWorkFeedback(owner, message)
+      copiedVerified = ctx.jobs.isDeliveringWorkFeedback(owner, { ...message })
+    } })
+    let event: Extract<import('@deepseek-ai/dsh-jobs').JobEvent, { type: 'settled' }> | undefined
+    ctx.jobs.events.subscribe({ owners: 'all' }, value => { if (value.type === 'settled') event = value })
+    const p = producer({ owner: owner.id })
+    ctx.jobs.start(p.spec)
+    p.settle({ status: 'completed', result: 'retained output' })
+    await tick()
+    expect(verified).toBe(true)
+    expect(copiedVerified).toBe(false)
+    if (received === undefined || event === undefined) throw new Error('missing completion delivery')
+    expect(ctx.jobs.isDeliveringWorkFeedback(owner, received)).toBe(false)
+    expect(ctx.jobs.deliverCompletionNotice(event, () => { throw new Error('replayed event delivered') })).toBe(false)
+    expect(ctx.jobs.deliverCompletionNotice({ ...event }, () => { throw new Error('forged event delivered') })).toBe(false)
+    await ctx.fiber.dispose()
+  })
+
+  it('refreshes a pending explicit stop for new owned work without the first stop killing it', async () => {
+    const { ctx } = await setup()
+    const owner = await fakeAgent(ctx, 'repeat-stop-owner', { status: 'idle' })
+    Object.assign(owner, { cancel: vi.fn(), whenIdle: () => Promise.resolve() })
+    const original = producer({ owner: owner.id })
+    ctx.jobs.start(original.spec)
+    const commands = new SessionCommandController(ctx, {} as never, '/workspace')
+    const firstStop = commands.cancel({ sessionId: owner.id })
+    const fresh = producer({ owner: owner.id })
+    ctx.jobs.start(fresh.spec)
+    expect(fresh.cancels).toHaveLength(0)
+    const secondStop = commands.cancel({ sessionId: owner.id })
+    const observed = Promise.allSettled([firstStop, secondStop])
+    const secondCapturedFresh = fresh.cancels.length
+    original.settle({ status: 'killed' })
+    fresh.settle({ status: 'killed' })
+    await observed
+    await ctx.fiber.dispose()
+    expect(secondCapturedFresh).toBe(1)
+    expect(original.cancels).toHaveLength(1)
+  })
+
   it('attaches the job controller on load and detaches it with the fiber', async () => {
     const { ctx, toolsFiber } = await setup()
     expect(() => ctx.jobs.start(producer().spec)).not.toThrow()
@@ -451,6 +703,91 @@ describe('job_output', () => {
     expect((await call(ctx, 'job_output', { job_id: startedId(ctx, 'bash-1') }, alice)).isError).toBe(false)
   })
 
+  it('retries a completed result when post-execute rejects the first delivery', async () => {
+    const { ctx } = await setup()
+    const owner = await fakeAgent(ctx, 'delivery-retry-owner')
+    const work = producer({ owner: owner.id })
+    const id = ctx.jobs.start(work.spec)
+    work.settle({ status: 'completed', result: 'final-result' })
+    await tick()
+    let failed = false
+    ctx.on('tools/post-execute', (exec, result, next) => {
+      void result
+      if (!failed && exec.name === 'job_output') {
+        failed = true
+        throw new Error('post hook failed')
+      }
+      return next()
+    })
+
+    const first = await call(ctx, 'job_output', { job_id: id }, owner)
+    expect(first.isError).toBe(true)
+    const second = await call(ctx, 'job_output', { job_id: id }, owner)
+    expect(second.isError).toBe(false)
+    expect(text(second)).toContain('final-result')
+  })
+
+  it('advances the cursor only when the tool result is appended', async () => {
+    const { ctx } = await setup()
+    const owner = await fakeAgent(ctx, 'append-commit-owner')
+    const work = producer({ owner: owner.id })
+    const id = ctx.jobs.start(work.spec)
+    work.settle({ status: 'completed', result: 'final-result' })
+    await tick()
+
+    const callId = ToolCallId('append-commit')
+    const first = await ctx.tools.execute({
+      signal: testToolSignal, callId, name: 'job_output', arguments: { job_id: id }, agent: owner,
+    })
+    expect(first.isError).toBe(false)
+    expect(text(first)).toContain('final-result')
+    // The result is not durably accepted yet, so the read is still staged.
+    expect(() => ctx.jobs.stageRead(id, owner.id)).toThrow(/already has a staged read/u)
+    owner.session.append('tool/result', {
+      turn: 0, step: 0,
+      message: createToolResultMessage({ callId, content: first.content, isError: false }),
+    }, { surfaceOp: 'append' })
+    const second = await ctx.tools.execute({
+      signal: testToolSignal, callId: ToolCallId('append-commit-next'), name: 'job_output', arguments: { job_id: id }, agent: owner,
+    })
+    expect(second.isError).toBe(false)
+    expect(text(second)).not.toContain('final-result')
+    expect(text(second)).toContain('[status: completed]')
+  })
+
+  it('keeps a completed result retryable when the session append throws', async () => {
+    const { ctx } = await setup()
+    const owner = await fakeAgent(ctx, 'append-throw-owner')
+    const work = producer({ owner: owner.id })
+    const id = ctx.jobs.start(work.spec)
+    work.settle({ status: 'completed', result: 'final-result' })
+    await tick()
+
+    const callId = ToolCallId('append-throw')
+    const first = await ctx.tools.execute({
+      signal: testToolSignal, callId, name: 'job_output', arguments: { job_id: id }, agent: owner,
+    })
+    expect(first.isError).toBe(false)
+    const session = owner.session as unknown as { append: (...args: unknown[]) => unknown }
+    const append = session.append.bind(owner.session)
+    session.append = (...args: unknown[]) => {
+      if (args[0] === 'tool/result') throw new Error('session append failed')
+      return append(...args)
+    }
+    expect(() => owner.session.append('tool/result', {
+      turn: 0, step: 0,
+      message: createToolResultMessage({ callId, content: first.content, isError: false }),
+    }, { surfaceOp: 'append' })).toThrow('session append failed')
+    // No durable append followed: the fallback releases the read, so a retry
+    // returns the same result instead of consuming bytes the model never saw.
+    await tick()
+    const retry = await ctx.tools.execute({
+      signal: testToolSignal, callId: ToolCallId('append-throw-retry'), name: 'job_output', arguments: { job_id: id }, agent: owner,
+    })
+    expect(retry.isError).toBe(false)
+    expect(text(retry)).toContain('final-result')
+  })
+
   it('bounds pre-, around-, and post-execute policy outcomes and failures', async () => {
     const { ctx } = await setup()
     for (let index = 0; index < 5; index += 1) {
@@ -722,7 +1059,8 @@ describe('completion notices across scoped mounts', () => {
       id: SessionId('sess-scoped'),
       ctx: agentScope.ctx,
       inject,
-      session: { id: SessionId('sess-scoped'), header: { version: 0, id: SessionId('sess-scoped'), createdAt: 0 } },
+      session: Session.create(SessionId('sess-scoped')),
+      inbox: { nextTurn: [], nextStep: [] },
     } as unknown as Agent
     const dispose = await ctx.agents.register(owner)
 

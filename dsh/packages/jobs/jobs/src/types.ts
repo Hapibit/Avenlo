@@ -46,6 +46,8 @@ export interface JobSettledData extends JobRegisteredData {
   readonly cause: JobSettleCause
   /** True when done fulfilled; false for rejection or forced failure. Does not certify resource release. */
   readonly producerReported: boolean
+  /** Producer-reported cleanup failures; absence means unreported. */
+  readonly cleanupFailures?: number
   /** Terminal reason, including a recorded kill reason when applicable. */
   readonly detail?: string
 }
@@ -81,6 +83,12 @@ export interface JobOutcome {
    * the stream; this is handed out once by the model's next {@link JobRegistry.read}.
    */
   result?: string
+  /**
+   * Cleanup failures the producer observed after its work settled. Absence
+   * means the producer did not report cleanup; zero is its report, not proof
+   * that every external resource is gone.
+   */
+  cleanupFailures?: number
 }
 
 /** One incremental read from a {@link JobOutputSource}. */
@@ -237,6 +245,16 @@ export interface JobOutputRead {
   next: number
   /** True when `from` fell below the oldest retained byte, so bytes are missing before `chunks`. */
   lossy: boolean
+}
+
+/**
+ * One uncommitted model read staged by {@link JobRegistry.stageRead}. The
+ * token is a process-local object, never persisted; it is valid until the
+ * matching ack or release.
+ */
+export interface JobReadStage extends JobRead {
+  /** Registry-issued identity used by {@link JobRegistry.ackRead} or {@link JobRegistry.releaseRead}. */
+  readonly token: object
 }
 
 /**

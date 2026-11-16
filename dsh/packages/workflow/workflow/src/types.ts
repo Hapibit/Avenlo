@@ -62,6 +62,14 @@ export interface WorkflowMeta {
  */
 export type WorkflowStopReason = 'completed' | 'cancelled' | 'error'
 
+/** Observed agent-call outcomes when the script settled; counts may overlap while a failed call is still cleaning up. */
+export interface WorkflowAgentActivity {
+  /** Calls observed to fail before settlement; a script may have handled them. */
+  failed: number
+  /** Accepted calls still running or waiting to start when the script settled. */
+  incomplete: number
+}
+
 /**
  * The outcome resolved by a live workflow run. `value` is
  * the script's materialized return value (plain host-realm JSON data; `null`
@@ -84,6 +92,25 @@ export interface WorkflowResult {
    * inside a terminated script are unknowable then.
    */
   agentsStarted: number
+  /**
+   * Script-side observations at settlement. Absent when an engine cannot
+   * provide them, such as after abrupt process termination. This does not
+   * state whether failures were handled or what later cleanup accomplished.
+   */
+  agentActivity?: WorkflowAgentActivity
+  /**
+   * Ordinary `parallel()` or `pipeline()` stage calls observed to fail before
+   * settlement, converted to `null` for the script. This is separate from
+   * child-agent failures and does not claim the script left them unhandled.
+   * Zero is an observation that none were converted; absence means the engine
+   * could not provide the count (for example after abrupt process termination).
+   */
+  stageFailures?: number
+  /**
+   * Cleanup failures observed by the host after the script settled. Absence
+   * means unknown; zero does not prove a provider stopped every resource.
+   */
+  cleanupFailures?: number
 }
 
 /** Identifying detail for a run, carried by every `workflow/*` event as borrowed immutable data, never the live run. */
@@ -128,4 +155,10 @@ export interface WorkflowResultInfo {
   error?: string
   /** How many `agent()` calls the run accepted (see {@link WorkflowResult.agentsStarted}). */
   agentsStarted: number
+  /** Observations at script settlement, or absent when unavailable. */
+  agentActivity?: WorkflowAgentActivity
+  /** Ordinary stage failures converted to `null` before settlement; zero means none observed, absence means unavailable (see {@link WorkflowResult.stageFailures}). */
+  stageFailures?: number
+  /** Host-observed cleanup failures, or absent when unavailable. */
+  cleanupFailures?: number
 }

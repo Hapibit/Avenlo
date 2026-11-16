@@ -26,7 +26,18 @@ import { STARTUP_ENVIRONMENT_NAMES } from './environment.ts'
 import { decodePtcJsonWire } from './json-wire.ts'
 import type { ProgramBootData } from './protocol.ts'
 
-interface LiveRun { controller: AbortController; finished: Promise<void> }
+declare module '@deepseek-ai/dsh-session/types' {
+  interface SessionEventMap {
+    /** Plan mode's log-only whole-value switch; the runtime observes it without owning the mode. */
+    'plan/mode': { active: boolean }
+  }
+}
+
+interface LiveRun {
+  controller: AbortController
+  finished: Promise<void>
+  readonly sessionId?: string
+}
 const STRIP_PREFIX = 'async function __dsh_program__() {\n'
 const STRIP_SUFFIX = '\n}'
 
@@ -59,6 +70,17 @@ export class NodePtcRuntime extends PtcRuntime {
     if (this.config.executionMode === 'persistent-in-memory') {
       this.inMemory = new InMemoryExecution(ctx, this.config, this.processes)
     }
+    // Plan mode commits the log-only switch at an accepted step boundary; a
+    // selection still queued for the next pre-step is not observable here.
+    // Only runs carrying the same Session identity are aborted — a run without
+    // one cannot be attributed. Global delivery bypasses agent-scope filtering,
+    // matching this package's sandbox-policy observer on the same feed.
+    ctx.on('session/event', (session, event) => {
+      if (event.type !== 'plan/mode' || event.data.active !== true) return
+      for (const run of this.live) {
+        if (run.sessionId === session.id) run.controller.abort(new Error('plan mode restricted execution'))
+      }
+    }, { global: true })
     ctx.effect(() => async () => {
       this.disposed = true
       const active = [...this.live]
@@ -110,7 +132,11 @@ export class NodePtcRuntime extends PtcRuntime {
       controller.abort(new Error('sandbox mode changed'))
       await completion.promise
     })
-    const live = { controller, finished: completion.promise }
+    const live: LiveRun = {
+      controller,
+      finished: completion.promise,
+      ...spec.sandboxPolicy?.sessionId === undefined ? {} : { sessionId: spec.sandboxPolicy.sessionId },
+    }
     this.live.add(live)
     try {
       await this.processes.wait(spec.sandboxPolicy?.sessionId)

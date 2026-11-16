@@ -87,6 +87,25 @@ interface WorkflowResult {
    * inside a terminated script are unknowable then.
    */
   agentsStarted: number
+  /**
+   * Script-side observations at settlement. Absent when an engine cannot
+   * provide them, such as after abrupt process termination. This does not
+   * state whether failures were handled or what later cleanup accomplished.
+   */
+  agentActivity?: WorkflowAgentActivity
+  /**
+   * Ordinary `parallel()` or `pipeline()` stage calls observed to fail before
+   * settlement, converted to `null` for the script. This is separate from
+   * child-agent failures and does not claim the script left them unhandled.
+   * Zero is an observation that none were converted; absence means the engine
+   * could not provide the count (for example after abrupt process termination).
+   */
+  stageFailures?: number
+  /**
+   * Cleanup failures observed by the host after the script settled. Absence
+   * means unknown; zero does not prove a provider stopped every resource.
+   */
+  cleanupFailures?: number
 }
 ```
 
