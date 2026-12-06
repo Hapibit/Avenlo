@@ -296,6 +296,24 @@ flowchart LR
   pkg_cordis_host_runner["cordis-host-runner"]
   svc_dynamicCordisRunner["ctx.dynamicCordisRunner<br/>Dynamic Cordis package host runner"]
   svc_cordisInspect["ctx.cordisInspect<br/>Dynamic Cordis inspect registry"]
+  pkg_avenlo_pet["avenlo-pet"]
+  svc_avenloPetUi["ctx.avenloPetUi<br/>Avenlo pet UI remote"]
+  pkg_avenlo_companion["avenlo-companion"]
+  svc_avenloCompanion["ctx.avenloCompanion<br/>Avenlo companion state service"]
+  pkg_avenlo_voice["avenlo-voice"]
+  svc_avenloCompanionUi["ctx.avenloCompanionUi<br/>Avenlo companion UI remote"]
+  pkg_avenlo_knowledge["avenlo-knowledge"]
+  svc_avenloKnowledgeUi["ctx.avenloKnowledgeUi<br/>Avenlo knowledge UI remote"]
+  pkg_avenlo_memory["avenlo-memory"]
+  svc_avenloMemoryUi["ctx.avenloMemoryUi<br/>Avenlo memory UI remote"]
+  pkg_avenlo_observation["avenlo-observation"]
+  svc_avenloObservationBackend["ctx.avenloObservationBackend<br/>Avenlo desktop observation backend"]
+  svc_avenloObservationUi["ctx.avenloObservationUi<br/>Avenlo observation UI remote"]
+  pkg_avenlo_practice["avenlo-practice"]
+  svc_avenloPracticeUi["ctx.avenloPracticeUi<br/>Avenlo practice UI remote"]
+  pkg_plugin_state["plugin-state"]
+  svc_pluginState["ctx.pluginState<br/>Plugin state domains"]
+  pkg_avenlo_graph["avenlo-graph"]
   pkg_agent --> svc_agents
   pkg_agent_default_model --> svc_agentDefaultModel
   pkg_agent_loop --> svc_agentLoop
@@ -316,6 +334,14 @@ flowchart LR
   pkg_attachment --> svc_attachments
   pkg_attachment_local --> svc_attachments
   pkg_authorization --> svc_authorization
+  pkg_avenlo_companion --> svc_avenloCompanion
+  pkg_avenlo_companion --> svc_avenloCompanionUi
+  pkg_avenlo_knowledge --> svc_avenloKnowledgeUi
+  pkg_avenlo_memory --> svc_avenloMemoryUi
+  pkg_avenlo_observation --> svc_avenloObservationBackend
+  pkg_avenlo_observation --> svc_avenloObservationUi
+  pkg_avenlo_pet --> svc_avenloPetUi
+  pkg_avenlo_practice --> svc_avenloPracticeUi
   pkg_bash_local --> svc_shell
   pkg_bash_sandbox --> svc_shell
   pkg_browser_use --> svc_browserUse
@@ -384,6 +410,7 @@ flowchart LR
   pkg_plugin_manager --> svc_pluginManager
   pkg_plugin_market --> svc_pluginMarket
   pkg_plugin_package_inventory_deepseek --> svc_deepseekLlmApiExtensions
+  pkg_plugin_state --> svc_pluginState
   pkg_ptc_runtime --> svc_ptcRuntime
   pkg_ptc_runtime_node --> svc_ptcRuntime
   pkg_pwsh_local --> svc_shell
@@ -469,6 +496,9 @@ flowchart LR
   svc_attachments --> pkg_llm_pi_ai
   svc_attachments --> pkg_tool_fs
   svc_authorization --> pkg_llm_pi_ai
+  svc_avenloCompanion --> pkg_avenlo_pet
+  svc_avenloCompanion --> pkg_avenlo_voice
+  svc_avenloObservationBackend --> pkg_avenlo_observation
   svc_browserUse --> pkg_experimental_browser_use_chrome_devtools_mcp
   svc_browserUse --> pkg_experimental_browser_use_playwright_mcp
   svc_browserUse --> pkg_experimental_browser_use_stagehand_native
@@ -510,6 +540,12 @@ flowchart LR
   svc_pluginMarket --> pkg_client_ui_plugin_market
   svc_pluginMarket --> pkg_plugin_market
   svc_pluginRegistryProbe --> pkg_client_ui_plugin_manager
+  svc_pluginState --> pkg_avenlo_companion
+  svc_pluginState --> pkg_avenlo_graph
+  svc_pluginState --> pkg_avenlo_observation
+  svc_pluginState --> pkg_avenlo_pet
+  svc_pluginState --> pkg_avenlo_practice
+  svc_pluginState --> pkg_avenlo_voice
   svc_profileContext --> pkg_plugin_manager
   svc_ptcRuntime --> pkg_tools
   svc_ptcRuntime --> pkg_workflow_ptc
@@ -642,7 +678,7 @@ flowchart LR
 | `ctx.credentialsController` | `core` | [`api-settings-controller`](../packages/api/settings-controller) | - | - | - | 把凭据引用 seam 投影到生成的 Remote namespace：批量扇出、视图投影与拒绝映射都在这里，而不在 seam Definition 上。 |
 | `ctx.settingsController` | `core` | [`api-settings-controller`](../packages/api/settings-controller) | - | - | - | 把用户设置 seam 投影到生成的 Remote namespace：读取一律脱敏，所有拒绝在这里分类，而不在 seam Definition 上。 |
 | `ctx.workspaceFiles` | `core` | [`api-workspace-files`](../packages/api/workspace-files) | - | - | - | 为会话工作区根内的文件提供 stat、分页文本、字节窗口、目录列举与变更流，经 lstat、包含关系与 stat 重检限定。 |
-| `ctx.workspaceChanges` | `core` | [`workspace-changes`](../packages/deliverables/workspace-changes) | - | - | - | Serves the summary each workspace/changes event announced and each listed file's turn-start and turn-end comparison, by Session and event sequence, until that Session is disposed; the log carries only the turn. |
+| `ctx.workspaceChanges` | `core` | [`workspace-changes`](../packages/deliverables/workspace-changes) | - | - | - | 按 Session 与事件序号提供每次 `workspace/changes` 事件宣布的摘要以及各所列文件的回合起止对比，直至该 Session 释放；日志仅记录回合变更摘要。 |
 | `ctx.terminalController` | `core` | [`api-terminal-controller`](../packages/api/terminal-controller) | - | - | - | 通过子进程提供方与类型化 Remote 传输管理用户终端进程、解析默认 shell，并恢复有界终端屏幕。 |
 | `ctx.workspaceController` | `core` | [`api-workspace-controller`](../packages/api/workspace-controller) | - | - | - | 通过生成的 Remote namespace 负责 Workspace 命令和可在重连后收敛的 Workspace 状态投递。 |
 | `ctx.directoryPickerController` | `core` | [`api-workspace-controller`](../packages/api/workspace-controller) | - | - | - | 把选目录 seam 送上线：能力门禁、取消传播，以及浏览器目录流程用于分支判断的 seam 错误码。 |
@@ -650,8 +686,8 @@ flowchart LR
 | `ctx.typertGateway` | `core` | [`api-gateway`](../packages/api/gateway) | - | - | - | 将生成的 Remote 描述符与实时 Cordis 服务关联，解析已注册的身份，并通过共享的 Connection RPC 载体提供一元调用。 |
 | `ctx.remoteAccess` | `core` | [`api-remote-access`](../packages/api/remote-access) | - | [`api-gateway`](../packages/api/gateway), [`api-session-controller`](../packages/api/session-controller), [`api-workspace-controller`](../packages/api/workspace-controller) | - | 通过业务方注册的基于 role 的 policy 判定非 owner Peer 可调用哪些 Remote 方法，过滤列表结果，并为每个 Peer 推送访问快照。 |
 | `ctx.sessionPersistence` | `seam` | [`session-persistence`](../packages/session/session-persistence) | [`session-persistence-jsonl`](../packages/session/session-persistence-jsonl) | [`agent-loop`](../packages/core/agent-loop), [`tool-bash`](../packages/shell/tool-bash), [`hooks-claude-code`](../packages/experimental/hooks-claude-code), [`hooks-codex`](../packages/experimental/hooks-codex), [`session-query`](../packages/session-query/session-query), [`session-query-sqlite`](../packages/session-query/session-query-sqlite), [`message-feedback`](../packages/feedback/message-feedback) | - | JSONL backend 把 SessionEvent 词汇持久化为每个 Session 一份产物。 |
-| `ctx.configEditor` | `core` | [`config-editor`](../packages/boot/config-editor) | - | [`settings`](../packages/settings/settings), [`agent-default-model`](../packages/core/agent-default-model) | - | Persists profile config patches under the application file lock and HMR queue, then reconciles Loader entries. |
-| `ctx.settings` | `core` | [`settings`](../packages/settings/settings) | - | [`api-settings-controller`](../packages/api/settings-controller) | - | Forms project volatile Config fields from active profile entries and delegate validated edits to config-editor. Plugins consume their own Config references. |
+| `ctx.configEditor` | `core` | [`config-editor`](../packages/boot/config-editor) | - | [`settings`](../packages/settings/settings), [`agent-default-model`](../packages/core/agent-default-model) | - | 在应用文件锁与 HMR 队列下持久化 profile 配置补丁，随后调和 Loader 条目。 |
+| `ctx.settings` | `core` | [`settings`](../packages/settings/settings) | - | [`api-settings-controller`](../packages/api/settings-controller) | - | 从活跃 profile 条目投影出表单易失 Config 字段，并将校验通过的修改委派给 `config-editor`。插件各自消费自身的 Config 引用。 |
 | `ctx.subagentModelSelection` | `core` | [`tool-subagent`](../packages/subagent/tool-subagent) | - | [`tool-subagent`](../packages/subagent/tool-subagent) | - | 拥有默认关闭的设置命名空间；Agent 作用域的委派工具会在组合新顶层 Session 时读取它。 |
 | `ctx.credentials` | `seam` | [`credentials`](../packages/credentials/credentials) | [`credentials-local`](../packages/credentials/credentials-local) | [`api-settings-controller`](../packages/api/settings-controller), [`llm-deepseek`](../packages/llm/llm-deepseek), [`llm-pi-ai`](../packages/llm/llm-pi-ai) | - | 配置携带对机密信息的引用；提供方拥有实际值。消费方按操作解析，因此轮换后的凭据会在紧接着的下一次请求中生效；settings controller 提供不含实际值的视图和只写存储。 |
 | `ctx.deepseekAccount` | `seam` | [`deepseek-account`](../packages/credentials/deepseek-account) | [`deepseek-account-platform`](../packages/credentials/deepseek-account-platform) | [`api-account-controller`](../packages/api/account-controller), [`llm-deepseek`](../packages/llm/llm-deepseek) | - | Host 负责浏览器授权和本地凭证；UI 使用方只接收不含 token 的状态。 |
@@ -679,7 +715,7 @@ flowchart LR
 | `ctx.sessionProjectionCache` | `core` | [`session-projection-cache`](../packages/session/session-projection-cache) | - | [`api-session-controller`](../packages/api/session-controller), [`session-query`](../packages/session-query/session-query), [`session-reference`](../packages/context/session-reference) | - | 按会话持久保存投影单元状态的检查点（节流检查点，以及轮次／结束／分离时的必选检查点），提供缓存投影视图，并加速 prepared Session 的投影恢复。 |
 | `ctx.skills` | `seam` | [`skill`](../packages/skill/skill) | [`sandbox-windows-acl`](../packages/sandbox/sandbox-windows-acl), [`skill-badge`](../packages/experimental/skill-badge), [`skill-filesystem`](../packages/skill/skill-filesystem), [`skill-office`](../packages/skill/skill-office) | [`tool-skill`](../packages/skill/tool-skill) | - | 合并提供方的 skill（技能）目录；tool-skill 渲染会话前缀目录，并加载完整的 skill 正文。 |
 | `ctx.agents` | `core` | [`agent`](../packages/core/agent) | - | [`agent-loop`](../packages/core/agent-loop), [`acp`](../packages/acp/acp), [`subagent`](../packages/subagent/subagent) | - | 拥有实时 Agent 句柄、创建／恢复工厂 seam，以及进程本地的发起方传播。 |
-| `ctx.agentDefaultModel` | `core` | [`agent-default-model`](../packages/core/agent-default-model) | - | [`api-session-controller`](../packages/api/session-controller), [`headless`](../packages/bundle/headless) | - | Reads the default ModelSelection from volatile Config and saves selections through the profile editor. |
+| `ctx.agentDefaultModel` | `core` | [`agent-default-model`](../packages/core/agent-default-model) | - | [`api-session-controller`](../packages/api/session-controller), [`headless`](../packages/bundle/headless) | - | 从易失 Config 读取默认 ModelSelection，并通过 profile 编辑器保存选择结果。 |
 | `ctx.agentLoop` | `bundle` | [`agent-loop`](../packages/core/agent-loop) | - | [`base`](../packages/bundle/base), [`sdk-minimal`](../packages/bundle/sdk-minimal) | - | 唯一的具体循环插件；扩展包依赖 dsh-agent 的事件和服务，而不依赖此包。 |
 | `ctx.schedule` | `core` | [`schedule`](../packages/schedule/schedule) | - | - | - | 独立于 Session 的加载状态存储任务，并将到期消息排入原 Session。 |
 | `ctx.goals` | `core` | [`goal`](../packages/goal/goal) | - | - | - | 从会话日志折叠带修订版本的目标状态，并将实时延续激活保留在进程本地。 |
@@ -712,5 +748,14 @@ flowchart LR
 | `ctx.lsp` | `seam` | [`lsp`](../packages/lsp/lsp) | [`lsp-stdio`](../packages/lsp/lsp-stdio) | [`tool-lsp`](../packages/lsp/tool-lsp) | - | 提供方注册与选择，加上恰好四种操作的标准化查询执行；该 seam 不提供协议逃生口，后端必须转换为标准化请求和结果。 |
 | `ctx.dynamicCordisRunner` | `core` | [`cordis-host-runner`](../packages/extensions/cordis-host-runner) | - | [`tool-cordis`](../packages/extensions/tool-cordis) | - | 拥有内存定义注册表、Host 半的 vm 沙箱和 request-run 往返流程；浏览器页面通过其 Remote 命名空间在线访问同一服务。 |
 | `ctx.cordisInspect` | `core` | [`cordis-host-runner`](../packages/extensions/cordis-host-runner) | - | [`tool-cordis`](../packages/extensions/tool-cordis) | - | 注册 Host inspect 提供方、镜像 Client 提供方 manifest，并通过动态 Cordis 传输路由 Client 查询。 |
+| `ctx.avenloPetUi` | `core` | [`avenlo-pet`](../packages/avenlo/pet) | - | - | - | 负责桌宠配置、外观、动作播放、个人待办与回原 Session 动作的 Host UI 服务；约定由包 README 维护。 |
+| `ctx.avenloCompanion` | `core` | [`avenlo-companion`](../packages/avenlo/companion) | - | [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-voice`](../packages/avenlo/voice) | - | 同进程 Host 服务，提供搭子快照、静默状态和主动度。模拟心情及身体均开启时，接受当前活动根 Session 中已核验的桌宠动作。 |
+| `ctx.avenloCompanionUi` | `core` | [`avenlo-companion`](../packages/avenlo/companion) | - | - | - | 负责搭子人设、模拟心情与身体、成长、生活作息及回原 Session 生成动作的 Host UI 服务；约定由包 README 维护。 |
+| `ctx.avenloKnowledgeUi` | `core` | [`avenlo-knowledge`](../packages/avenlo/knowledge) | - | - | - | 负责工作区文件夹知识库状态读取与手动增量同步的 Host UI 服务；约定由包 README 维护。 |
+| `ctx.avenloMemoryUi` | `core` | [`avenlo-memory`](../packages/avenlo/memory) | - | - | - | 负责人工记忆簿查看、审阅、范围筛选、账本核验与更正的 Host UI 服务；约定由包 README 维护。 |
+| `ctx.avenloObservationBackend` | `seam` | [`avenlo-observation`](../packages/avenlo/observation) | - | [`avenlo-observation`](../packages/avenlo/observation) | - | 负责只读桌面窗口／屏幕探查与二阶输入执行的可选 Host 能力 seam；未挂载时默认回退到内置本地探查器。 |
+| `ctx.avenloObservationUi` | `core` | [`avenlo-observation`](../packages/avenlo/observation) | - | - | - | 负责逐会话电脑观察与控制隐私指示及即时撤销的 Host UI 服务；约定由包 README 维护。 |
+| `ctx.avenloPracticeUi` | `core` | [`avenlo-practice`](../packages/avenlo/practice) | - | - | - | 仅拥有者可用的 Host UI 服务，持续提供已打开根 Session 的实践边界，并通过实践控制器确认解除当前展示的版本。 |
+| `ctx.pluginState` | `core` | [`plugin-state`](../packages/core/plugin-state) | - | [`avenlo-companion`](../packages/avenlo/companion), [`avenlo-graph`](../packages/avenlo/graph), [`avenlo-observation`](../packages/avenlo/observation), [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-practice`](../packages/avenlo/practice), [`avenlo-voice`](../packages/avenlo/voice) | - | 基于共享插件状态存储的 fiber 属主域句柄；消费方仅获取自身域，不能枚举或读取其他域。 |
 
 维护模式：混合模式。服务从 Cordis 声明中发现；接口、实现和消费方角色在 `scripts/gen-doc-graphs.ts` 中分类，并设有完整性守卫。

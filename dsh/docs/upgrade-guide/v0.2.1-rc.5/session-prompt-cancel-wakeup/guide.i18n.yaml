@@ -1,0 +1,16 @@
+# Bilingual-pair consistency record for guide.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/upgrade-guide/v0.2.1-rc.5/session-prompt-cancel-wakeup/guide.md
+/:
+  en: b594ad81bcbe237c
+  zh: 77aaed52659dbc55
+/prompts-across-session-cancel-now-wake-and-execute:
+  en: 8bdf6ffd2a9e93ed
+  zh: 9640d23dea21c205
+/prompts-across-session-cancel-now-wake-and-execute/change:
+  en: 47bbb44ce460631d
+  zh: f700427528e9bea8
+/prompts-across-session-cancel-now-wake-and-execute/migration:
+  en: 2f27d65e881a0657
+  zh: 58f70119bda89590

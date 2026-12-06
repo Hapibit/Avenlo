@@ -294,6 +294,24 @@ flowchart LR
   pkg_cordis_host_runner["cordis-host-runner"]
   svc_dynamicCordisRunner["ctx.dynamicCordisRunner<br/>Dynamic Cordis package host runner"]
   svc_cordisInspect["ctx.cordisInspect<br/>Dynamic Cordis inspect registry"]
+  pkg_avenlo_pet["avenlo-pet"]
+  svc_avenloPetUi["ctx.avenloPetUi<br/>Avenlo pet UI remote"]
+  pkg_avenlo_companion["avenlo-companion"]
+  svc_avenloCompanion["ctx.avenloCompanion<br/>Avenlo companion state service"]
+  pkg_avenlo_voice["avenlo-voice"]
+  svc_avenloCompanionUi["ctx.avenloCompanionUi<br/>Avenlo companion UI remote"]
+  pkg_avenlo_knowledge["avenlo-knowledge"]
+  svc_avenloKnowledgeUi["ctx.avenloKnowledgeUi<br/>Avenlo knowledge UI remote"]
+  pkg_avenlo_memory["avenlo-memory"]
+  svc_avenloMemoryUi["ctx.avenloMemoryUi<br/>Avenlo memory UI remote"]
+  pkg_avenlo_observation["avenlo-observation"]
+  svc_avenloObservationBackend["ctx.avenloObservationBackend<br/>Avenlo desktop observation backend"]
+  svc_avenloObservationUi["ctx.avenloObservationUi<br/>Avenlo observation UI remote"]
+  pkg_avenlo_practice["avenlo-practice"]
+  svc_avenloPracticeUi["ctx.avenloPracticeUi<br/>Avenlo practice UI remote"]
+  pkg_plugin_state["plugin-state"]
+  svc_pluginState["ctx.pluginState<br/>Plugin state domains"]
+  pkg_avenlo_graph["avenlo-graph"]
   pkg_agent --> svc_agents
   pkg_agent_default_model --> svc_agentDefaultModel
   pkg_agent_loop --> svc_agentLoop
@@ -314,6 +332,14 @@ flowchart LR
   pkg_attachment --> svc_attachments
   pkg_attachment_local --> svc_attachments
   pkg_authorization --> svc_authorization
+  pkg_avenlo_companion --> svc_avenloCompanion
+  pkg_avenlo_companion --> svc_avenloCompanionUi
+  pkg_avenlo_knowledge --> svc_avenloKnowledgeUi
+  pkg_avenlo_memory --> svc_avenloMemoryUi
+  pkg_avenlo_observation --> svc_avenloObservationBackend
+  pkg_avenlo_observation --> svc_avenloObservationUi
+  pkg_avenlo_pet --> svc_avenloPetUi
+  pkg_avenlo_practice --> svc_avenloPracticeUi
   pkg_bash_local --> svc_shell
   pkg_bash_sandbox --> svc_shell
   pkg_browser_use --> svc_browserUse
@@ -382,6 +408,7 @@ flowchart LR
   pkg_plugin_manager --> svc_pluginManager
   pkg_plugin_market --> svc_pluginMarket
   pkg_plugin_package_inventory_deepseek --> svc_deepseekLlmApiExtensions
+  pkg_plugin_state --> svc_pluginState
   pkg_ptc_runtime --> svc_ptcRuntime
   pkg_ptc_runtime_node --> svc_ptcRuntime
   pkg_pwsh_local --> svc_shell
@@ -467,6 +494,9 @@ flowchart LR
   svc_attachments --> pkg_llm_pi_ai
   svc_attachments --> pkg_tool_fs
   svc_authorization --> pkg_llm_pi_ai
+  svc_avenloCompanion --> pkg_avenlo_pet
+  svc_avenloCompanion --> pkg_avenlo_voice
+  svc_avenloObservationBackend --> pkg_avenlo_observation
   svc_browserUse --> pkg_experimental_browser_use_chrome_devtools_mcp
   svc_browserUse --> pkg_experimental_browser_use_playwright_mcp
   svc_browserUse --> pkg_experimental_browser_use_stagehand_native
@@ -508,6 +538,12 @@ flowchart LR
   svc_pluginMarket --> pkg_client_ui_plugin_market
   svc_pluginMarket --> pkg_plugin_market
   svc_pluginRegistryProbe --> pkg_client_ui_plugin_manager
+  svc_pluginState --> pkg_avenlo_companion
+  svc_pluginState --> pkg_avenlo_graph
+  svc_pluginState --> pkg_avenlo_observation
+  svc_pluginState --> pkg_avenlo_pet
+  svc_pluginState --> pkg_avenlo_practice
+  svc_pluginState --> pkg_avenlo_voice
   svc_profileContext --> pkg_plugin_manager
   svc_ptcRuntime --> pkg_tools
   svc_ptcRuntime --> pkg_workflow_ptc
@@ -710,5 +746,14 @@ flowchart LR
 | `ctx.lsp` | `seam` | [`lsp`](../packages/lsp/lsp) | [`lsp-stdio`](../packages/lsp/lsp-stdio) | [`tool-lsp`](../packages/lsp/tool-lsp) | - | Provider registration and selection plus normalized query execution over exactly four operations; the seam offers no protocol escape hatch, so a backend translates into the normalized request and result. |
 | `ctx.dynamicCordisRunner` | `core` | [`cordis-host-runner`](../packages/extensions/cordis-host-runner) | - | [`tool-cordis`](../packages/extensions/tool-cordis) | - | Owns the in-memory definition registry, the vm sandbox for host halves, and the request-run round trip; browser pages reach the same service over the wire through its remote namespace. |
 | `ctx.cordisInspect` | `core` | [`cordis-host-runner`](../packages/extensions/cordis-host-runner) | - | [`tool-cordis`](../packages/extensions/tool-cordis) | - | Registers host inspect providers, mirrors the client provider manifest, and routes client queries through the dynamic Cordis transport. |
+| `ctx.avenloPetUi` | `core` | [`avenlo-pet`](../packages/avenlo/pet) | - | - | - | Host UI service for pet configuration, appearance, playback, personal todos, and original-Session actions; the package README owns the contract. |
+| `ctx.avenloCompanion` | `core` | [`avenlo-companion`](../packages/avenlo/companion) | - | [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-voice`](../packages/avenlo/voice) | - | Host service for in-process companion snapshots, silence, and proactivity. Accepts verified Pet actions for the active root Session when simulated mood and body are enabled. |
+| `ctx.avenloCompanionUi` | `core` | [`avenlo-companion`](../packages/avenlo/companion) | - | - | - | Host UI service for persona, simulated mood and body, growth, lifestyle, and original-Session generation; the package README owns the contract. |
+| `ctx.avenloKnowledgeUi` | `core` | [`avenlo-knowledge`](../packages/avenlo/knowledge) | - | - | - | Host UI service for workspace-folder knowledge base status and manual incremental synchronization; the package README owns the contract. |
+| `ctx.avenloMemoryUi` | `core` | [`avenlo-memory`](../packages/avenlo/memory) | - | - | - | Host UI service for the human memory book, review, scope filters, ledger verification, and corrections; the package README owns the contract. |
+| `ctx.avenloObservationBackend` | `seam` | [`avenlo-observation`](../packages/avenlo/observation) | - | [`avenlo-observation`](../packages/avenlo/observation) | - | Optional Host capability seam for read-only desktop window/screen inspection and Tier 2 input execution; defaults to the built-in local inspector when unmounted. |
+| `ctx.avenloObservationUi` | `core` | [`avenlo-observation`](../packages/avenlo/observation) | - | - | - | Host UI service for per-session computer observation and control privacy indicators and instant revocation; the package README owns the contract. |
+| `ctx.avenloPracticeUi` | `core` | [`avenlo-practice`](../packages/avenlo/practice) | - | - | - | Owner-only Host UI service that streams the open root Session practice boundary and confirms release of the visible version through the Practice controller. |
+| `ctx.pluginState` | `core` | [`plugin-state`](../packages/core/plugin-state) | - | [`avenlo-companion`](../packages/avenlo/companion), [`avenlo-graph`](../packages/avenlo/graph), [`avenlo-observation`](../packages/avenlo/observation), [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-practice`](../packages/avenlo/practice), [`avenlo-voice`](../packages/avenlo/voice) | - | Fiber-owned domain handles over the shared plugin-state store; consumers receive only their own domain and cannot enumerate or read other domains. |
 
 Maintenance mode: hybrid: services are discovered from Cordis declarations; interface/implementation/consumer roles are classified in `scripts/gen-doc-graphs.ts` with a completeness guard.

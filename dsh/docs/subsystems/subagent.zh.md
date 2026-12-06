@@ -414,7 +414,27 @@ Singleton settings owner read when delegation tools are composed for a Session.
  * @returns the enabled state and exact allowed routes.
  */
 current(): SubagentModelSelectionSettings
+
+/**
+ * Bind the policy of one installed delegation tool to its Session and composition.
+ * @param ctx - Context that owns the registration lifetime.
+ * @param session - Exact Session whose tool received this policy.
+ * @param compositionScope - Scope that installed the tool.
+ * @param definition - Installed tool identity, checked against the caller's view.
+ * @param policy - Policy sampled when the Session's tool was installed.
+ * @returns The disposer that removes the scoped authority.
+ */
+registerScopedSelection( ctx: Context, session: Session, compositionScope: ScopeKey, definition: ToolDefinition, policy: ModelSelectionPolicy, ): () => void
+
+/**
+ * Capture the current Agent's installed policy without sampling new settings.
+ * @param agent - Exact Agent and Session starting the workflow.
+ * @returns A detached authority, or undefined when no matching tool is visible.
+ */
+captureFor(agent: Agent): CapturedSubagentModelSelection | undefined
 ```
+
+Types: [Agent](core.zh.md) · [ScopeKey](scope.zh.md) · [Session](session.zh.md) · [ToolDefinition](tools.zh.md)
 
 Source: [`packages/subagent/tool-subagent/src/model-selection-settings.ts`](../../packages/subagent/tool-subagent/src/model-selection-settings.ts)
 
@@ -445,6 +465,14 @@ startActivation(spec: SubagentActivationSpec & { readonly childId: SessionId }):
  * @returns activation with a message id only for local children.
  */
 startActivation(spec: SubagentActivationSpec): Promise<SubagentActivation>
+
+/**
+ * Verify the exact current provider and its reviewed preparation function.
+ * @internal
+ * @param provider - the provider instance to verify against the registered read-only planning provider.
+ * @returns whether the provider is the exact registered instance and passes the read-only planning review.
+ */
+supportsReadOnlyPlanning(provider: SubagentProvider): boolean
 
 /**
  * Join progressing descendants without cancelling them. Idle descendants whose
@@ -488,6 +516,34 @@ async sendMessage( sender: Agent, targetId: SessionId, content: ContentBlock[], 
 interrupt(targetSessionId: SessionId, authority: SubagentInterruptAuthority): void
 
 /**
+ * Query the manager's exact synchronous producer delivery.
+ * @param agent - live recipient.
+ * @param message - original message.
+ * @returns true only inside a real work delivery.
+ */
+isDeliveringWorkFeedback(agent: Agent, message: UserMessage): boolean
+
+/**
+ * Prove a live local child using its direct Activation and runtime owner.
+ * The parent itself may already be offline; its exact owner identity remains
+ * attached to the live child entry.
+ * @param childId - requested child Session.
+ * @param parentId - claimed direct parent Session.
+ * @returns the exact child Agent, or undefined when ownership cannot be established.
+ */
+ownedChildForStop(childId: SessionId, parentId: SessionId): Agent | undefined
+
+/**
+ * Count actively progressing descendant subagents owned by `parent`, excluding
+ * idle parked continuable children. Returns `0` when `parent` is not live or no
+ * manager is active.
+ *
+ * @param parent - Exact live parent Agent whose background subagent activity is inspected.
+ * @returns Non-negative count of active owned subagents.
+ */
+activeDescendantCount(parent: Agent): number
+
+/**
  * Close subagent admission below exact live parent Agents, stop only their
  * visible descendant Activations synchronously, then await admitted scoped
  * materializations and release those forests child-first. The scoped cutoff
@@ -498,6 +554,16 @@ interrupt(targetSessionId: SessionId, authority: SubagentInterruptAuthority): vo
  * @throws an aggregate error after all branches settle when any failed.
  */
 async drainDescendants(parents: readonly Agent[]): Promise<void>
+
+/**
+ * Interrupt the exact parent's managed descendants while retaining their
+ * pending input. New admissions are rejected until the scoped stop settles.
+ * @param parent - exact live owner whose activity is being stopped.
+ * @param onAgent - optional host-owned stop for each resident local child.
+ * @param rootIdle - optional observation held until the root's active work ends.
+ * @returns once cancellation and already-admitted creation settle.
+ */
+async stopDescendants(parent: Agent, onAgent?: (agent: Agent) => void, rootIdle?: Promise<void>): Promise<void>
 
 /**
  * Release selected resident direct children of one exact live
@@ -600,7 +666,7 @@ getProvider(name: string): SubagentProvider | undefined
 list(): string[]
 ```
 
-Types: [Agent](core.zh.md) · [ContentBlock](llm-streaming.zh.md) · [MessageId](llm-streaming.zh.md) · [SessionId](core.zh.md)
+Types: [Agent](core.zh.md) · [ContentBlock](llm-streaming.zh.md) · [MessageId](llm-streaming.zh.md) · [SessionId](core.zh.md) · [UserMessage](session.zh.md)
 
 Source: [`packages/subagent/subagent/src/index.ts`](../../packages/subagent/subagent/src/index.ts)
 

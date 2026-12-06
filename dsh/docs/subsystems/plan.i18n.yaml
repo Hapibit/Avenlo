@@ -3,20 +3,20 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write docs/subsystems/plan.md
 /plan-mode:
-  en: 234f6e4c49714997
-  zh: add95d36252b572d
+  en: eaf937ffc8f760af
+  zh: 4bc2ce4e0c237eb5
 /plan-mode/logged-state-and-recovery:
   en: dd1e8ba31e6fd535
   zh: a22dbccc60c73bc9
 /plan-mode/pending-selections-and-the-pre-step-append:
-  en: 8d7e5b7824921ed5
-  zh: 910fad43593f29f4
+  en: e052f1e991c9f90c
+  zh: 4bd2da81b63378f2
 /plan-mode/configuration:
-  en: ee04468005fae8e1
-  zh: 1347d554102951f2
+  en: 59e757fec8a91f8f
+  zh: f60c76ae45a48daa
 /plan-mode/the-exit-tool-and-the-plan-command:
-  en: b5bbc440552d7ade
-  zh: 17fb1cfed1bc48ef
+  en: 7f9da7321be79989
+  zh: 9cec57bbe2ddd318
 /plan-mode/the-service:
   en: 07c3eec12e0dc75c
   zh: 183d73f6672e2c5a

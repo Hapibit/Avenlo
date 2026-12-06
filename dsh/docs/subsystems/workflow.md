@@ -130,6 +130,10 @@ interface WorkflowRun {
 }
 ```
 
+## Concurrency and backpressure
+
+The PTC workflow engine's default `maxConcurrentAgents: 0` resolves to `min(8, max(1, availableParallelism() - 2))`, matching `dsh-subagent`'s default `maxActiveSubagents = 8`. When `ctx.subagents.startActivation()` rejects with `SubagentError` code `ACTIVATION_LIMIT_REACHED` — for example because `maxActiveSubagents` was lowered below `maxConcurrentAgents` or sibling subagents hold slots — the host adapter waits and retries instead of failing with `AGENT_START`: it awaits any active child of the workflow run to settle, or backs off in short abortable intervals up to 500 ms when no local workflow child is active, exiting on run cancellation.
+
 ## Failure discipline: `WorkflowError.fatal`
 
 Hook misuse inside a script — bad arguments, unknown/deferred `agent()` options, a schema outside the [structured-output subset](../../packages/core/tools/README.md), a tripped cap, a seam start failure, cancellation — throws a `WorkflowError` with `fatal: true`. The `parallel()`/`pipeline()` combinators RE-THROW fatal errors instead of mapping the item to `null`: a typo'd option must kill the script loudly, never dissolve into something that reads as an ordinary child failure. The per-item `null` is reserved for child-run failures (a non-`completed` stop reason) and ordinary in-stage script errors.

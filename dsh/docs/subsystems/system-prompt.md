@@ -20,6 +20,12 @@ interface AssembleContext {
   scope?: ScopeKey
   /** Explicit control signal for the turn that requested this assembly, when any. */
   signal?: AbortSignal
+  /**
+   * Read-only or ephemeral assembly hint. When `true`, listeners must not
+   * append Session events, enqueue inbox messages, or mutate agent presentation
+   * or step-admission state.
+   */
+  readonly readonly?: boolean
 }
 ```
 
@@ -186,8 +192,8 @@ variable(name: string, provider: (context: AssembleContext) => string | undefine
  * suppression removes optional contexts, and missing required registrations
  * are restored in registry order. Sections, tools, and interpolation variables
  * retain the accepted assembly; their providers and waterfall do not rerun.
- * Required registrations removed since assembly are discarded, rather than
- * being retained as waterfall-only facts.
+ * Registered contexts (required and optional) removed since assembly are
+ * discarded rather than retained as waterfall-only facts.
  * @param assembly - accepted assembly for this scope and step.
  * @param context - the same scope and current plugin-defined assembly fields.
  * @returns the accepted assembly with current runtime-context provider text.
@@ -252,6 +258,26 @@ Emitted when any prompt provider changes. This registry notification is unfilter
  */
 'system-prompt/change'(): void
 ```
+
+Source: [`packages/core/system-prompt/src/index.ts`](../../packages/core/system-prompt/src/index.ts)
+
+<a id="system-promptpre-assemble--serial"></a>
+
+#### `system-prompt/pre-assemble` — serial
+
+Settle scope-owned presentation changes before collecting providers. A failure rejects the assembly; the supplied signal is not retained.
+
+```ts cordis-catalog
+/**
+ * Settle scope-owned presentation changes before collecting providers.
+ * A failure rejects the assembly; the supplied signal is not retained.
+ * @param context - the caller's per-assembly context.
+ * @mode serial
+ */
+'system-prompt/pre-assemble'(this: Scoped<SystemPrompt>, context: AssembleContext): Promise<void> | void
+```
+
+Types: [Scoped](scope.md)
 
 Source: [`packages/core/system-prompt/src/index.ts`](../../packages/core/system-prompt/src/index.ts)
 <!-- END GENERATED cordis-surface -->

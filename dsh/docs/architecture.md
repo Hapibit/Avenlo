@@ -113,7 +113,7 @@ The loop sends immutable requests with live cancellation and reuses freeze evide
 
 Failed steps [record missing tool results](../packages/core/agent-loop/README.md#understand-the-implementation).
 
-Details: the [sequence diagram](agent-lifecycle.md), the [tool pipeline](tool-execution-pipeline.md), and [cancellation and error recovery](subsystems/core.md#the-agent-handle).
+Details: [sequence diagram](agent-lifecycle.md), [tool pipeline](tool-execution-pipeline.md), [cancellation and error recovery](subsystems/core.md#the-agent-handle), and [pre-step rejection and `keepInbox` cancellation](../packages/core/agent-loop/README.md#understand-the-implementation).
 
 ## Session log
 

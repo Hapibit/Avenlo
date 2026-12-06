@@ -1342,7 +1342,7 @@ The six terminal tools are opt-in and complement one-shot shell/filesystem tools
 
 ### `create_goal`
 
-Create a persisted goal that keeps this session working across automatic continuation rounds. Use it when the direct human request is a long-running objective, even if the user did not say "goal"; not for single-turn work.
+Create a persisted goal that keeps this session working across automatic continuation rounds. Consider it when the direct human request calls for automatic continuation across rounds, even if the user did not say "goal". A long or multi-step request alone does not require a goal; ordinary learning, investigation, and delegation can be handled directly.
 
 ```json
 {
@@ -1396,13 +1396,16 @@ Update the current goal.
     },
     "action": {
       "type": "string",
-      "description": "edit, pause, and resume require a direct top-level human request. complete and blocked are also allowed during an automatic continuation of this goal; blocked is rejected before the configured minimum round count.",
+      "description": "edit, pause, and resume require a direct top-level human request. resume can rearm an active-but-disarmed or blocked goal only while the round cap has remaining capacity; a paused goal must be resumed by the user through an available goal control. complete and blocked are also allowed during an automatic continuation of this goal; the minimum round count applies only to autonomous blocked calls. continue, yield, and wait decide only the current continuation boundary and require decision_round.",
       "enum": [
         "edit",
         "pause",
         "resume",
         "complete",
-        "blocked"
+        "blocked",
+        "continue",
+        "yield",
+        "wait"
       ]
     },
     "objective": {
@@ -1413,9 +1416,13 @@ Update the current goal.
       "type": "number",
       "description": "Replacement cap; valid only with action edit."
     },
+    "decision_round": {
+      "type": "integer",
+      "description": "For continue, yield, or wait: the current roundsStarted value from get_goal."
+    },
     "blocked_reason": {
       "type": "string",
-      "description": "Required only with action blocked: the concrete condition that persisted across rounds and blocks progress."
+      "description": "Required only with action blocked: the concrete condition blocking progress. For an automatic goal round, describe the condition that persisted for the required consecutive rounds."
     }
   },
   "required": [
@@ -2106,7 +2113,7 @@ Delegate a self-contained task to a subagent (a separate agent that works in its
     },
     "prompt": {
       "type": "string",
-      "description": "The complete, self-contained task for the subagent. It does not share this conversation's context, so include everything it needs."
+      "description": "The complete, self-contained task for the subagent. It does not share this conversation's context, so include the task objective, necessary facts, current constraints and corrections, task boundaries, and expected results and evidence."
     }
   },
   "required": [
@@ -2669,12 +2676,12 @@ Explicit experimental composition only. Creates a new branch and checkout from a
 Run a JavaScript workflow script that orchestrates subagents at scale. Use this for work that fans out across many independent pieces — an audit over many files, a migration, multi-angle research, adversarial verification of findings — where you write the orchestration as a script instead of delegating turn by turn.
 
 Script-body hooks:
-- `agent(prompt, opts?): Promise<any>` — run one subagent to completion. Without `opts.schema` it resolves to the child's final text; with `opts.schema` (an object-rooted JSON Schema using ONLY type/properties/required/additionalProperties/items/enum/const/oneOf) it resolves to the validated object. Resolves `null` when the child fails (filter with `.filter(Boolean)`). Other opts: `label` (display), `phase` (progress group), and independent `provider`/`model` LLM target overrides.
-- `pipeline(items, ...stages): Promise<any[]>` — run each item through the stages independently with NO barrier between stages (prefer this for multi-stage work). Each stage receives `(prev, item, index)`. A stage throw drops that ITEM to `null` and skips its remaining stages.
-- `parallel(thunks): Promise<any[]>` — run zero-argument functions concurrently and await ALL of them (a barrier; use only when a stage genuinely needs every prior result together). A throwing thunk resolves to `null`.
+- `agent(prompt, opts?): Promise<any>` — run one subagent to completion. Without `opts.schema` it resolves to the child's final text; with `opts.schema` (an object-rooted JSON Schema using ONLY type/properties/required/additionalProperties/items/enum/const/oneOf) it resolves to the validated object. Resolves `null` when the child fails; keep the input associated with its outcome and account for failures before filtering. Other opts: `label` (display), `phase` (progress group), and independent `provider`/`model` LLM target overrides. Use model or provider overrides only when authorized; otherwise use the configured default.
+- `pipeline(items, ...stages): Promise<any[]>` — run each item through the stages independently with NO barrier between stages (prefer this for multi-stage work). Each stage receives `(prev, item, index)`. An ordinary stage throw drops that ITEM to `null` and skips its remaining stages. A returned `null`, including a failed `agent()`, is passed to the next stage; retain the failure for its input unless recovery is verified.
+- `parallel(thunks): Promise<any[]>` — run zero-argument functions concurrently and await ALL of them (a barrier; use only when a stage genuinely needs every prior result together). An ordinary throwing thunk resolves to `null`.
 - `phase(title)` — start a progress phase; `log(message)` — narrate progress; `args` — the tool call's `args` input, verbatim.
 
-Misused hooks (bad arguments, unknown options, unsupported schemas, tripped caps) end the whole script instead of producing `null`. The script has no filesystem, network, timer, or Node.js APIs; the agents do the work.
+Misused hooks (bad arguments, unknown options, unsupported schemas, tripped caps) and fatal infrastructure errors, including failure to start a child or receive its result, end the whole script instead of producing `null`. The script has no filesystem, network, timer, or Node.js APIs; the agents do the work.
 
 ```json
 {
@@ -2687,15 +2694,15 @@ Misused hooks (bad arguments, unknown options, unsupported schemas, tripped caps
     "meta": {
       "type": "object",
       "description": "The workflow identity as plain JSON, not code.",
-      "additionalProperties": true,
+      "additionalProperties": false,
       "properties": {
         "name": {
           "type": "string",
-          "description": "Short kebab-case workflow name."
+          "description": "Non-empty workflow name; prefer short kebab-case."
         },
         "description": {
           "type": "string",
-          "description": "One-line description of what the workflow does."
+          "description": "Non-empty description of what the workflow does; prefer one line."
         },
         "whenToUse": {
           "type": "string",
@@ -2703,14 +2710,14 @@ Misused hooks (bad arguments, unknown options, unsupported schemas, tripped caps
         },
         "phases": {
           "type": "array",
-          "description": "Optional phase declarations matched by phase() calls.",
+          "description": "Optional phase descriptions for progress displays. phase() sets a label; it does not set model or provider routing.",
           "items": {
             "type": "object",
-            "additionalProperties": true,
+            "additionalProperties": false,
             "properties": {
               "title": {
                 "type": "string",
-                "description": "The phase title phase() calls match by exact string."
+                "description": "The non-empty phase title used as a progress label."
               },
               "detail": {
                 "type": "string",
@@ -2718,11 +2725,11 @@ Misused hooks (bad arguments, unknown options, unsupported schemas, tripped caps
               },
               "provider": {
                 "type": "string",
-                "description": "Optional provider override this phase is expected to use."
+                "description": "Expected provider for this phase; informational only and does not route agent() calls."
               },
               "model": {
                 "type": "string",
-                "description": "Optional model override this phase is expected to use."
+                "description": "Expected model for this phase; informational only and does not route agent() calls."
               }
             },
             "required": [
@@ -2743,7 +2750,7 @@ Misused hooks (bad arguments, unknown options, unsupported schemas, tripped caps
     },
     "run_in_background": {
       "type": "boolean",
-      "description": "Run as a background job: return a job id immediately instead of waiting; the return value arrives with the completion notice."
+      "description": "Run as a background job: return a job id immediately instead of waiting; read the return value with job_output after it finishes."
     }
   },
   "required": [

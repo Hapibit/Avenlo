@@ -67,6 +67,12 @@ interface AgentHandle {
 interface Agent {
   /** Session-backed Agent identity. */
   readonly id: SessionId
+  /**
+   * Generate a bounded transient reply without appending a Session event.
+   * @param input - transient prompt, cancellation signal, and optional budget and read-only context flags.
+   * @returns the trimmed text reply, or `{ kind: 'unavailable' }` when busy, cancelled, unsupported, or rejected.
+   */
+  tryGenerateEphemeral(input: EphemeralGenerationInput): Promise<{ kind: 'text'; text: string } | { kind: 'unavailable' }>
   /** The provider route and model this agent's requests use. */
   readonly options: AgentOptions
   /** The live session this agent drives; its log is the durable source of truth. */
@@ -772,6 +778,24 @@ roots(): Agent[]
 ```
 
 Source: [`packages/core/agent/src/index.ts`](../../packages/core/agent/src/index.ts)
+
+<a id="ctxpluginstate--pluginstateapi"></a>
+
+### `ctx.pluginState` — `PluginStateApi`
+
+插件公开服务只允许申请本 fiber 的域句柄。
+
+```ts cordis-catalog
+/**
+ * 将域和作用域绑定到调用方 fiber；重复注册本域返回原句柄。
+ * @param domain - 非空域标识，不作为插件名字或权限声明解释。
+ * @param options - 作用域及整个域条目的字节上限，默认全局、16 KiB。
+ * @returns 只能操作本域的冻结句柄；所有者卸载后句柄失效。
+ */
+register(domain: string, options?: DomainOptions): DomainHandle
+```
+
+Source: [`packages/core/plugin-state/src/types.ts`](../../packages/core/plugin-state/src/types.ts)
 
 <a id="agent-events"></a>
 

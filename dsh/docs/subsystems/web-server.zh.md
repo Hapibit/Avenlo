@@ -101,6 +101,18 @@ Host `ctx.connection` members consumed by transport-independent adapters.
 
 ```ts cordis-catalog
 /**
+ * Consume one browser HTTP RPC ticket for its exact dispatch values.
+ * Providers that do not admit authenticated browser HTTP RPC calls may omit this operation.
+ * @param ticket - opaque ticket delivered to the RPC handler.
+ * @param endpoint - decoded RPC endpoint.
+ * @param payload - exact decoded RPC payload.
+ * @param signal - the Fetch request's cancellation signal.
+ * @param peer - the Peer selected by HTTP authentication.
+ * @returns A lifetime check when the ticket was valid, otherwise undefined.
+ */
+claimBrowserHttpRpc?( ticket: BrowserHttpRpcTicket, endpoint: string, payload: unknown, signal: AbortSignal, peer: PeerScope, ): BrowserHttpRpcLease | undefined
+
+/**
  * Compose exact Fetch routes and the shared-channel RPC interceptor.
  * @param channel - shared channel mounted by Connection.
  * @returns Fetch handler for trusted, authenticated requests.

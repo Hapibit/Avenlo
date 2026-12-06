@@ -1,0 +1,1596 @@
+{
+  "initial": [
+    {
+      "name": "avenlo_companion_body",
+      "description": "读取或显式操作搭子的模拟身体；状态不代表用户健康、真实经历或事实。只支持读取、安抚、惹怒、平复、重抽，不接受自定义增量或身体配置。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "get",
+              "comfort",
+              "annoy",
+              "calm",
+              "reroll"
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ]
+      }
+    },
+    {
+      "name": "avenlo_companion_get",
+      "description": "读取全局人设、可见模拟成长、已回落心情与已结算模拟生理，另附本会话表达姿态；不读取记忆库。",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "avenlo_companion_growth",
+      "description": "在本主回合内追加、编辑或撤销有界模拟成长。总开关只归用户入口；不是事实记忆，不写日记或调用额外模型。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "add",
+              "edit",
+              "remove"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "description": "编辑或撤销时的条目身份。"
+          },
+          "text": {
+            "type": "string",
+            "description": "模拟特征正文，最多 240 UTF-8 字节。"
+          },
+          "weight": {
+            "type": "number",
+            "description": "显著程度 0–100。"
+          },
+          "pinned": {
+            "type": "boolean"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "source_seq": {
+            "type": "integer",
+            "description": "本会话本轮用户原话seq，仅唯一合格输入可省。"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      }
+    },
+    {
+      "name": "avenlo_companion_life",
+      "description": "读取本会话和主人界面可见的有界角色生活资料，或显式保存模拟日记、复盘、承诺、作息和日程。get 可选日期、日/周/月周期及分页；不传日期和周期时读取近期资料。角色内容是模拟、自述，不是用户事实或真实经历；不会改变生活设置。request_id 仅由生活页面的真实生成请求提供。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "get",
+              "write"
+            ]
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "command": {
+            "type": "object",
+            "description": "按 kind 提供相应字段：diary 需 date/text；diary-edit 需 id/date/text/expectedText；review 需 period/date/text；promise 需 text；promise-status 需 id/status；promise-remove 需 id；schedule 需 wakeHour/sleepHour/note；dayplan 需 date/title/mood/items。",
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "diary",
+                  "diary-edit",
+                  "review",
+                  "promise",
+                  "promise-status",
+                  "promise-remove",
+                  "schedule",
+                  "dayplan"
+                ]
+              },
+              "date": {
+                "type": "string",
+                "description": "角色产物日期 YYYY-MM-DD。"
+              },
+              "text": {
+                "type": "string",
+                "description": "模拟角色文本，不是用户事实、真实经历或凭据。"
+              },
+              "moodLabel": {
+                "type": "string",
+                "description": "日记的模拟心情，可省略。"
+              },
+              "id": {
+                "type": "string",
+                "description": "已有日记或承诺的稳定身份。"
+              },
+              "expectedText": {
+                "type": "string",
+                "description": "编辑日记前已读取的原文；变化时拒绝。"
+              },
+              "period": {
+                "type": "string",
+                "enum": [
+                  "daily",
+                  "weekly",
+                  "monthly"
+                ]
+              },
+              "dueAt": {
+                "type": "number",
+                "description": "模拟承诺到期时间，Unix 毫秒；不设置可省略。"
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "done",
+                  "missed"
+                ]
+              },
+              "wakeHour": {
+                "type": "number",
+                "description": "模拟起床小时，0 至小于 24。"
+              },
+              "sleepHour": {
+                "type": "number",
+                "description": "模拟入睡小时，0 至 24。"
+              },
+              "note": {
+                "type": "string",
+                "description": "模拟作息说明，可以为空。"
+              },
+              "blocks": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "start": {
+                      "type": "number"
+                    },
+                    "end": {
+                      "type": "number"
+                    },
+                    "text": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "start",
+                    "end",
+                    "text"
+                  ]
+                }
+              },
+              "title": {
+                "type": "string",
+                "description": "模拟日程标题，可以为空。"
+              },
+              "mood": {
+                "type": "string",
+                "description": "模拟日程心情，可以为空。"
+              },
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "start": {
+                      "type": "string",
+                      "description": "开始时间，例如 09:00。"
+                    },
+                    "end": {
+                      "type": "string",
+                      "description": "结束时间，例如 10:00，允许 24:00。"
+                    },
+                    "activity": {
+                      "type": "string"
+                    },
+                    "location": {
+                      "type": "string"
+                    },
+                    "detail": {
+                      "type": "string"
+                    },
+                    "with": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "start",
+                    "end",
+                    "activity",
+                    "location",
+                    "detail",
+                    "with"
+                  ]
+                }
+              },
+              "dayType": {
+                "type": "string"
+              },
+              "hint": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "date": {
+            "type": "string",
+            "description": "仅读取：目标日期 YYYY-MM-DD；提供日期但未提供周期时按日读取。"
+          },
+          "period": {
+            "type": "string",
+            "description": "仅读取：按日、ISO 周或自然月选择；未给日期时以当前日期定位。",
+            "enum": [
+              "daily",
+              "weekly",
+              "monthly"
+            ]
+          },
+          "offset": {
+            "type": "integer",
+            "description": "仅读取：分页偏移量，从 0 开始。"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "仅读取：每类记录最多返回 1 至 20 项。"
+          },
+          "itemOffset": {
+            "type": "integer",
+            "description": "仅读取：显式日期的日视图中，日程子项的分页偏移量，从 0 开始。"
+          },
+          "itemLimit": {
+            "type": "integer",
+            "description": "仅读取：显式日期的日视图中，日程子项每页 1 至 20 项。"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      }
+    },
+    {
+      "name": "avenlo_companion_mood",
+      "description": "由根会话改变搭子全局模拟心情，跨会话与重启保留并按时间回落；不推断用户情绪，不写事实记忆。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": "string",
+            "description": "当前模拟状态的简短描述。"
+          },
+          "reason": {
+            "type": "string",
+            "description": "此次表达变化的真实任务来源，不冒充用户事实。"
+          },
+          "energy_delta": {
+            "type": "number"
+          },
+          "warmth_delta": {
+            "type": "number"
+          },
+          "calm_delta": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "reason"
+        ]
+      }
+    },
+    {
+      "name": "avenlo_companion_posture",
+      "description": "只改变本根会话的临时表达姿态，例如严肃、简洁；不改全局人设或心情。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "constraints": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "label"
+        ]
+      }
+    },
+    {
+      "name": "avenlo_companion_profile_set",
+      "description": "按用户的明确要求修改唯一产品人设。临时语气要求不应自动改写长期设定；成长附录低于基础设定。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "用户为搭子选择的名字。"
+          },
+          "description": {
+            "type": "string",
+            "description": "用户选择的基础设定，最多 2048 UTF-8 字节。"
+          },
+          "style_length": {
+            "type": "string",
+            "enum": [
+              "short",
+              "normal",
+              "long"
+            ]
+          },
+          "sass": {
+            "type": "integer",
+            "description": "兼容调皮档位 0–2（温和 / 自然 / 俏皮活泼）；与 playfulness 同步映射，独立于主动程度。"
+          },
+          "playfulness": {
+            "type": "integer",
+            "description": "调皮程度 0–100（温和到俏皮活泼）；独立于主动程度。"
+          },
+          "proactivity": {
+            "type": "integer",
+            "description": "主动程度 0–100（安静免打扰到积极陪伴）；独立于调皮程度。"
+          },
+          "cute": {
+            "type": "integer",
+            "description": "可爱表达 0–2。"
+          },
+          "action": {
+            "type": "integer",
+            "description": "文字动作表达 0–2，不等同真实桌宠动画。"
+          },
+          "swear_level": {
+            "type": "string",
+            "enum": [
+              "off",
+              "light",
+              "mid",
+              "custom"
+            ]
+          },
+          "swear_words": {
+            "type": "array",
+            "description": "用户选择的词表，最多 12 项，每项非空且最多 64 UTF-8 字节；空列表清除词表。",
+            "items": {
+              "type": "string"
+            }
+          },
+          "filler": {
+            "type": "boolean",
+            "description": "是否使用语气词；省略保留当前值。"
+          },
+          "self_mock": {
+            "type": "boolean",
+            "description": "是否使用自嘲表达；省略保留当前值。"
+          },
+          "custom_style": {
+            "type": "string",
+            "description": "用户选择的额外表达风格。"
+          }
+        }
+      }
+    },
+    {
+      "name": "avenlo_companion_todo",
+      "description": "管理用户与桌宠、搭子页面共享的个人待办。仅在用户明确要求时使用。update 和 remove 需要待办身份和此前 list 返回的 updatedAt；版本冲突时先重新 list。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "list",
+              "add",
+              "update",
+              "remove"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "description": "update 和 remove 的待办身份。"
+          },
+          "expected_updated_at": {
+            "type": "number",
+            "description": "update 和 remove 必填，取此前 list 返回的该行 updatedAt（Unix 毫秒）。"
+          },
+          "text": {
+            "type": "string",
+            "description": "add 必填，update 可修改正文，最多 200 个 Unicode 码点。"
+          },
+          "due_at": {
+            "type": "number",
+            "description": "到期时刻，Unix 毫秒。"
+          },
+          "clear_due": {
+            "type": "boolean",
+            "description": "update 时清除期限。"
+          },
+          "done": {
+            "type": "boolean",
+            "description": "update 时设置完成状态。"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      }
+    },
+    {
+      "name": "avenlo_companion_vitals",
+      "description": "显式改变搭子自己的模拟生理，跨会话和重启保留并按时间结算。只接受搭子自己的吃饭、喝水、睡过或熬夜事件及有界增量；用户说吃饭、喝茶、困了或健康陈述不代表搭子事件。不推断用户身体或健康事实，不写记忆，不改心情，不影响任务权限、回复完整性或响应时机。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "event": {
+            "type": "string",
+            "enum": [
+              "ate",
+              "drank",
+              "slept",
+              "stayed_up"
+            ]
+          },
+          "delta": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "hunger": {
+                "type": "number",
+                "description": "额外饥饿变化，-0.25至0.25；超界在执行前拒绝。"
+              },
+              "thirst": {
+                "type": "number",
+                "description": "额外口渴变化，-0.25至0.25；超界在执行前拒绝。"
+              },
+              "sleepiness": {
+                "type": "number",
+                "description": "额外困倦变化，-0.25至0.25；超界在执行前拒绝。"
+              }
+            }
+          }
+        },
+        "required": [
+          "event"
+        ]
+      }
+    },
+    {
+      "name": "avenlo_graph_patch",
+      "description": "对已有 .graph.json / .json 图文件执行结构化增量补丁（每次 1 至 100 步），保留未涉及的节点、坐标、附件与扩展字段。 修改已有大图的一部分节点或连线时优先使用本工具，减少全量 JSON 重写。覆盖前须先用 avenlo_graph_read 获取最新 hash 并传为 expected_hash。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "图文件路径，相对会话工作目录或该目录内的绝对路径。"
+          },
+          "expected_hash": {
+            "type": "string",
+            "description": "当前磁盘图版本的 64 位小写 SHA-256 hash。"
+          },
+          "ops": {
+            "type": "array",
+            "description": "按顺序应用的增量补丁数组（1 至 100 步）。",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {
+                  "type": "string",
+                  "description": "补丁操作类型。",
+                  "enum": [
+                    "add_node",
+                    "update_node",
+                    "remove_node",
+                    "add_edge",
+                    "update_edge",
+                    "remove_edge",
+                    "set_meta"
+                  ]
+                },
+                "id": {
+                  "type": "string",
+                  "description": "update_node/remove_node/update_edge/remove_edge 目标 id。"
+                },
+                "node": {
+                  "type": "object",
+                  "description": "add_node 完整节点对象。",
+                  "additionalProperties": true
+                },
+                "patch": {
+                  "type": "object",
+                  "description": "update_node/update_edge 待修改字段；传 null 删除可选字段。",
+                  "additionalProperties": true
+                },
+                "edge": {
+                  "type": "object",
+                  "description": "add_edge 完整边对象。",
+                  "additionalProperties": true
+                },
+                "name": {
+                  "oneOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "set_meta 目标图名称。"
+                },
+                "graphType": {
+                  "oneOf": [
+                    {
+                      "type": "string",
+                      "enum": [
+                        "knowledge",
+                        "architecture",
+                        "exploration",
+                        "practice",
+                        "project",
+                        "dialogue",
+                        "general"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "set_meta 目标图类别。"
+                },
+                "parentGraph": {
+                  "oneOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "set_meta 父总图路径。"
+                }
+              },
+              "required": [
+                "op"
+              ]
+            }
+          }
+        },
+        "required": [
+          "path",
+          "expected_hash",
+          "ops"
+        ]
+      }
+    },
+    {
+      "name": "avenlo_graph_read",
+      "description": "读取当前会话工作目录内已通过校验的 .graph.json / .json 图文件原文，返回文件字节的 SHA-256 hash（供 avenlo_graph_write 或 avenlo_graph_patch 作 expected_hash）。文件大小上限 2 MiB。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "图文件路径，相对会话工作目录或该目录内的绝对路径。"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    },
+    {
+      "name": "avenlo_graph_read_material",
+      "description": "只读读取当前工作区图文件内指定节点的资料内容、工作区附件摘录与关联本地源码摘录（拒绝符号链接或工作区越界路径）。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "图文件路径，相对会话工作目录或该目录内的绝对路径。"
+          },
+          "node_id": {
+            "type": "string",
+            "description": "目标节点 id。"
+          }
+        },
+        "required": [
+          "path",
+          "node_id"
+        ]
+      }
+    },
+    {
+      "name": "avenlo_graph_write",
+      "description": "写入当前会话工作目录内可编辑的 Avenlo 图。明确新建图时默认使用 .avenlo/graphs/<name>.graph.json。JSON 必须含 format \"avenlo-graph\"、version 1、nodes 与 edges，name 可选。 顶层 graphType 可选：knowledge/architecture/exploration/practice/project/dialogue/general。用节点 shape 和边关系表达流程、状态、时序或类图。 节点需要唯一字符串 id、字符串 label。x/y 为有限数字，省略的坐标按节点顺序在四列网格中补齐。普通节点省略 kind，按需指定 shape（card/process/decision/startend/state/class/entity/sequence/actor/usecase/component/database/server/cloud）。分组和素材节点的 kind 取 frame/note/file/link 之一。可选 color（gray/violet/amber/green/sky/rose）和 certainty（verified/inferred/uncertain）。分组节点可设 collapsed。 可选 sources 数组，每项含 kind（file/kb/url/session）和非空 label，可用工作区相对 path 加 line/page 或 http(s) href。边需要唯一字符串 id 和已存在节点的 source/target，可选 label 和 edgeKind（association/inheritance/aggregation/composition/dependency）。 覆盖现有文件前须先用 avenlo_graph_read 取得最新字节 hash 并传为 expected_hash；冲突时重新读取并合并用户改动。省略 expected_hash 只允许创建新文件。输入和写入内容均不得超过 2 MiB。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "图文件路径，相对会话工作目录或该目录内的绝对路径。"
+          },
+          "json": {
+            "type": "string",
+            "description": "完整图文件 JSON 文本。工具按节点顺序补齐省略的 x/y，保留明确提供的坐标。普通节点省略 kind，分组和素材节点的 kind 取 frame/note/file/link 之一。"
+          },
+          "expected_hash": {
+            "type": "string",
+            "description": "新建时省略；覆盖时传 avenlo_graph_read 返回的最新 64 位小写 SHA-256。缺失或冲突均保护已有文件。"
+          }
+        },
+        "required": [
+          "path",
+          "json"
+        ]
+      }
+    },
+    {
+      "name": "avenlo_memory_correct",
+      "description": "更正当前会话可见的已有事实：必须先用 avenlo_memory_search 查得真实条目 id 并传入 replaces；旧值停用并保留历史，不因删除新值而复活。严禁写入一次性任务指令、普通技术问答、临时语气要求、未确认推测或角色台词。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "category": {
+            "type": "string",
+            "enum": [
+              "user_fact",
+              "ai_background",
+              "shared_experience"
+            ]
+          },
+          "text": {
+            "type": "string",
+            "description": "由用户原话支持的正文，最多4096字节。"
+          },
+          "detail": {
+            "type": "string",
+            "description": "会随正文保留的来源说明，不是授权证明；敏感内容须确认，凭据拒绝保存。"
+          },
+          "nature": {
+            "type": "string",
+            "enum": [
+              "reported",
+              "observed",
+              "fictional"
+            ]
+          },
+          "scope": {
+            "type": "string",
+            "description": "可选范围，身份由当前会话解析；扩大范围需要确认。",
+            "enum": [
+              "global",
+              "workspace",
+              "session"
+            ]
+          },
+          "expires_at": {
+            "type": "string",
+            "description": "可选到期时间，严格ISO UTC。"
+          },
+          "replaces": {
+            "type": "string",
+            "description": "更正目标，correct必填。"
+          },
+          "merge": {
+            "type": "array",
+            "description": "明确要合并的至少两个当前可见身份，不能同时给replaces。",
+            "items": {
+              "type": "string"
+            }
+          },
+          "derived_from": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "source_seq": {
+            "type": "integer",
+            "description": "当前会话原用户消息seq；仅唯一输入可省。"
+          }
+        },
+        "required": [
+          "category",
+          "text",
+          "detail",
+          "nature"
+        ]
+      }
+    },
+    {
+      "name": "avenlo_memory_draft",
+      "description": "可选的谨慎草稿，尚不生效；默认保存应使用 avenlo_memory_remember 或 avenlo_memory_correct。敏感正文或来源说明须先取得保留许可，许可不代表批准生效。真实事件、用户表述与角色设定必须标明。更正用 replaces，派生保留 derived_from。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "category": {
+            "type": "string",
+            "enum": [
+              "user_fact",
+              "ai_background",
+              "shared_experience"
+            ]
+          },
+          "text": {
+            "type": "string",
+            "description": "候选正文，UTF-8 最多 4096 字节。"
+          },
+          "detail": {
+            "type": "string",
+            "description": "会与候选一起保留的来源说明，同正文适用敏感确认与凭据拒绝。"
+          },
+          "nature": {
+            "type": "string",
+            "description": "表述、带事件引用的观察，或角色/模拟设定；批准不证明真实性。",
+            "enum": [
+              "reported",
+              "observed",
+              "fictional"
+            ]
+          },
+          "replaces": {
+            "type": "string",
+            "description": "被更正的已生效条目身份。"
+          },
+          "derived_from": {
+            "type": "array",
+            "description": "本条依赖的已生效条目。",
+            "items": {
+              "type": "string"
+            }
+          },
+          "source_seq": {
+            "type": "integer",
+            "description": "本会话真实用户输入的seq；只有一条输入时可省略，否则必须明确指定。"
+          }
+        },
+        "required": [
+          "category",
+          "text",
+          "detail",
+          "nature"
+        ]
+      }
+    },
+    {
+      "name": "avenlo_memory_experience",
+      "description": "列出本会话已完成回合中工具报告成功的经历候选；选择候选可记为自身经历或有真人同回合输入的共同经历。工具报告不证明业务整体成功或用户掌握。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "list",
+              "remember"
+            ]
+          },
+          "candidate_id": {
+            "type": "string",
+            "description": "remember 时选择刚列出的候选身份。"
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "ai_background",
+              "shared_experience"
+            ]
+          },
+          "scope": {
+            "type": "string",
+            "description": "默认当前官方工作区，没有工作区时仅限本会话。扩大为 global 须用户确认。",
+            "enum": [
+              "global",
+              "workspace",
+              "session"
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ]
+      }
+    },
+    {
+      "name": "avenlo_memory_forget",
+      "description": "忘记指定事实及历史、派生与同源近窗。匹配本轮用户明确要求时直接执行；其他情况询问，取消不删除。原对话和远端副本不在删除范围。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "ids": {
+            "type": "array",
+            "description": "本次忘记的 1–20 个条目身份。",
+            "items": {
+              "type": "string"
+            }
+          },
+          "source_seq": {
+            "type": "integer",
+            "description": "当前会话用户原话seq；仅唯一输入可省。"
+          }
+        },
+        "required": [
+          "ids"
+        ]
+      }
+    },
+    {
+      "name": "avenlo_memory_remember",
+      "description": "按用户原话记住长期事实、背景或共同经历，默认直接生效。稳定长期事实默认跨会话（global），明确项目/工作区语境限工作区（workspace），临时或到期近况限本会话（session）；尊重谨慎模式与到期。严禁写入一次性任务指令、普通技术问答、临时语气要求、未确认推测或角色台词。相同事实去重，更正/合并保留历史。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "category": {
+            "type": "string",
+            "enum": [
+              "user_fact",
+              "ai_background",
+              "shared_experience"
+            ]
+          },
+          "text": {
+            "type": "string",
+            "description": "由用户原话支持的正文，最多4096字节。"
+          },
+          "detail": {
+            "type": "string",
+            "description": "会随正文保留的来源说明，不是授权证明；敏感内容须确认，凭据拒绝保存。"
+          },
+          "nature": {
+            "type": "string",
+            "enum": [
+              "reported",
+              "observed",
+              "fictional"
+            ]
+          },
+          "scope": {
+            "type": "string",
+            "description": "可选范围，身份由当前会话解析；扩大范围需要确认。",
+            "enum": [
+              "global",
+              "workspace",
+              "session"
+            ]
+          },
+          "expires_at": {
+            "type": "string",
+            "description": "可选到期时间，严格ISO UTC。"
+          },
+          "replaces": {
+            "type": "string",
+            "description": "更正目标，correct必填。"
+          },
+          "merge": {
+            "type": "array",
+            "description": "明确要合并的至少两个当前可见身份，不能同时给replaces。",
+            "items": {
+              "type": "string"
+            }
+          },
+          "derived_from": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "source_seq": {
+            "type": "integer",
+            "description": "当前会话原用户消息seq；仅唯一输入可省。"
+          }
+        },
+        "required": [
+          "category",
+          "text",
+          "detail",
+          "nature"
+        ]
+      }
+    },
+    {
+      "name": "avenlo_memory_review",
+      "description": "向用户展示一条或一批草稿并等待其批准/拒绝。一次回答可以处理多条；模型不能自报用户已经批准。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "ids": {
+            "type": "array",
+            "description": "本次展示的 1–8 个草稿身份。",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "ids"
+        ]
+      }
+    },
+    {
+      "name": "avenlo_memory_search",
+      "description": "召回当前会话可见且仍有效的长期记忆，返回实际检索模式（keyword / hybrid-partial / hybrid）及使用统计。当用户提及“还记得/之前说过/上次我们/按老规矩/按我的习惯或偏好”，或涉及跨会话项目约定且当前 <recent_memory> 与 <core_memory> 未涵盖时，必须先调用本工具检索，严禁凭印象猜测。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "要回忆的关键词或查询短语。"
+          },
+          "category": {
+            "type": "string",
+            "description": "可选的三类记忆归属。",
+            "enum": [
+              "user_fact",
+              "ai_background",
+              "shared_experience"
+            ]
+          },
+          "limit": {
+            "type": "integer",
+            "description": "最多返回数量，1–20，默认 5；执行器检查上限。"
+          }
+        },
+        "required": [
+          "query"
+        ]
+      }
+    },
+    {
+      "name": "avenlo_recent_note",
+      "description": "保留一条已发生事件的短要点，不复制整段当前正文，不当作已批准长期事实。当前来源仍在正文时对本会话去重，压缩后可再加载。明确选择是否跨会话分享。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string",
+            "description": "会随要点保留的来源说明，关联当前 Session 真实输入；敏感说明需确认，凭据拒绝。"
+          },
+          "sharing": {
+            "type": "string",
+            "enum": [
+              "session",
+              "shared"
+            ]
+          },
+          "memory_ids": {
+            "type": "array",
+            "description": "如依赖已批准记忆，必须列出身份，以便删除/更正传播。",
+            "items": {
+              "type": "string"
+            }
+          },
+          "source_seq": {
+            "type": "integer",
+            "description": "本会话真实用户输入的seq；有多条用户输入时不可省略。"
+          }
+        },
+        "required": [
+          "text",
+          "detail",
+          "sharing"
+        ]
+      }
+    },
+    {
+      "name": "create_goal",
+      "description": "Create a persisted goal that keeps this session working across automatic continuation rounds. Consider it when the direct human request calls for automatic continuation across rounds, even if the user did not say \"goal\". A long or multi-step request alone does not require a goal; ordinary learning, investigation, and delegation can be handled directly.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "objective": {
+            "type": "string",
+            "description": "The concrete completion objective inferred from the direct human request."
+          },
+          "max_goal_rounds": {
+            "type": "number",
+            "description": "Optional positive safe-integer limit on automatic continuation rounds."
+          }
+        },
+        "required": [
+          "objective"
+        ]
+      }
+    },
+    {
+      "name": "edit",
+      "description": "Edit an existing UTF-8 text file by replacing literal text.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file_path": {
+            "type": "string",
+            "description": "Path to edit, resolved by the filesystem backend. Provide `file_path` before `old_string` and `new_string` in the arguments."
+          },
+          "old_string": {
+            "type": "string",
+            "description": "Literal text to replace."
+          },
+          "new_string": {
+            "type": "string",
+            "description": "Literal replacement text. Use an empty string to delete the match."
+          },
+          "replace_all": {
+            "type": "boolean",
+            "description": "Replace all matches. Defaults to false; when false, old_string must appear exactly once."
+          },
+          "sandbox_permissions": {
+            "type": "string",
+            "description": "The narrowest wider sandbox mode for a one-shot retry of the exact operation the sandbox just denied; the retry asks the user for approval.",
+            "enum": [
+              "workspace-write",
+              "danger-full-access"
+            ]
+          },
+          "justification": {
+            "type": "string",
+            "description": "Required with sandbox_permissions: one sentence for the user explaining why this exact file operation needs the wider access. Use the language of the user’s current request."
+          }
+        },
+        "required": [
+          "file_path",
+          "old_string",
+          "new_string"
+        ]
+      }
+    },
+    {
+      "name": "exit_plan_mode",
+      "description": "Use only in plan mode. Present your plan for the user's review and, on approval, leave plan mode. The user may approve (carry out the plan from your next step) or keep planning — their feedback comes back in the tool result; revise and present again.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "plan": {
+            "type": "string",
+            "description": "The complete plan, as markdown, starting with a # heading that names it."
+          }
+        },
+        "required": [
+          "plan"
+        ]
+      }
+    },
+    {
+      "name": "get_goal",
+      "description": "Read the current session goal, including the id and revision that update_goal requires.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "glob",
+      "description": "Find files, not directories, whose paths match a glob pattern, including hidden and ignored files. Returns up to 100 paths in modification-time order; a larger result keeps the first paths and reports where the complete list was saved.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "pattern": {
+            "type": "string",
+            "description": "Glob pattern to match file paths against (e.g. \"**/*.ts\", \"src/**/*.test.js\"). A pattern with no \"/\" matches the basename at any depth, so \"*\" and \"*.ts\" both search the whole tree; include a separator to anchor the depth."
+          },
+          "path": {
+            "type": "string",
+            "description": "Directory to search in. Defaults to the session workspace; a relative path resolves against it."
+          }
+        },
+        "required": [
+          "pattern"
+        ]
+      }
+    },
+    {
+      "name": "grep",
+      "description": "Search file contents with a ripgrep regular expression. Returns matching lines with line numbers, grouped by file. Returns up to 250 matches; a larger result reports where the complete match list was saved.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "pattern": {
+            "type": "string",
+            "description": "Regular expression to search for (ripgrep syntax)."
+          },
+          "path": {
+            "type": "string",
+            "description": "File or directory to search. Defaults to the session workspace; a relative path resolves against it."
+          },
+          "include": {
+            "type": "string",
+            "description": "One glob filter for which files to search (e.g. \"*.ts\", \"*.{js,jsx}\"). Not a list; negation is not supported."
+          }
+        },
+        "required": [
+          "pattern"
+        ]
+      }
+    },
+    {
+      "name": "interrupt_agent",
+      "description": "Ask a subagent to stop its current work. This call returns without waiting for it to stop. You can continue a local direct child's conversation later with send_message. External executions stop permanently and cannot receive follow-ups. Subagents it started will keep running.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "agent_id": {
+            "type": "string",
+            "description": "The id of an agent created under you: your direct child or a deeper descendant."
+          }
+        },
+        "required": [
+          "agent_id"
+        ]
+      }
+    },
+    {
+      "name": "job_kill",
+      "description": "Request cancellation of a running background job.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "job_id": {
+            "type": "string",
+            "description": "Job id returned by the tool that started the background work."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Optional short reason, recorded in the log and forwarded to the job."
+          }
+        },
+        "required": [
+          "job_id"
+        ]
+      }
+    },
+    {
+      "name": "job_list",
+      "description": "List your background jobs (running and finished) with their ids, kinds, and statuses.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "job_output",
+      "description": "Read a background job: output since the previous read for stream jobs, or the result of a finished final-output job.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "job_id": {
+            "type": "string",
+            "description": "Job id returned by the tool that started the background work."
+          },
+          "wait": {
+            "type": "boolean",
+            "description": "Block until the job finishes or the timeout expires; a timed-out wait leaves the job running. Defaults to false."
+          },
+          "timeout_ms": {
+            "type": "number",
+            "description": "Max wait in milliseconds with wait: true. Defaults to and is capped by configuration."
+          }
+        },
+        "required": [
+          "job_id"
+        ]
+      }
+    },
+    {
+      "name": "list_agents",
+      "description": "List subagents you started, with their ids, labels, and status. running means it is working; inactive means it is not currently working. You will be notified when a subagent finishes; there is no need to keep checking its status. Use send_message to continue the conversation.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "description": "children (default) lists direct children, which accept send_message in any status. descendants lists the whole tree below you with each entry's parent session id and depth; entries deeper than 1 accept only interrupt_agent.",
+            "enum": [
+              "children",
+              "descendants"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "read",
+      "description": "Read a UTF-8 text file and return line-numbered content.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file_path": {
+            "type": "string",
+            "description": "Path to read, resolved by the filesystem backend."
+          },
+          "offset": {
+            "type": "number",
+            "description": "1-based first line to return. Defaults to 1."
+          },
+          "limit": {
+            "type": "number",
+            "description": "Maximum number of lines to return. Defaults to 2000."
+          }
+        },
+        "required": [
+          "file_path"
+        ]
+      }
+    },
+    {
+      "name": "read_image",
+      "description": "Read a PNG/JPEG/WebP/GIF file and return the image itself. Large images are downscaled automatically; do not install image libraries or create thumbnails to inspect an image.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file_path": {
+            "type": "string",
+            "description": "Path to the image file, resolved by the filesystem backend."
+          }
+        },
+        "required": [
+          "file_path"
+        ]
+      }
+    },
+    {
+      "name": "send_message",
+      "description": "Send a message to an agent. A working agent receives it at its next step; an idle agent starts a new turn with it. Returns delivery confirmation, not the agent's answer.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "agent_id": {
+            "type": "string",
+            "description": "The agent id of your direct continuable child, or your direct parent when you are a resident continuable child."
+          },
+          "message": {
+            "type": "string",
+            "description": "The message to deliver to the agent."
+          }
+        },
+        "required": [
+          "agent_id",
+          "message"
+        ]
+      }
+    },
+    {
+      "name": "skill",
+      "description": "Load the full instructions for a skill. Call it before acting on a task that names or clearly matches a skill in the session skill catalog.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The exact skill name from the available skills list."
+          }
+        },
+        "required": [
+          "name"
+        ]
+      }
+    },
+    {
+      "name": "subagent",
+      "description": "Delegate a self-contained task to a subagent (a separate agent that works in its own context) to offload focused, independent work — research, a scoped implementation, an analysis — so it does not consume this conversation's context. The subagent returns its result, not its intermediate steps. This tool starts an independently managed subagent and immediately returns its id. The runtime notifies you when it finishes. The child reports results with `send_message`; use `send_message` to steer it while running or continue its conversation after it finishes.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "cwd": {
+            "type": "string",
+            "description": "Initial child working directory. Relative paths use your current directory; omitted inherits it. Later directory changes in either agent are independent."
+          },
+          "description": {
+            "type": "string",
+            "description": "A short (3-5 word) description of the delegated task, for display."
+          },
+          "prompt": {
+            "type": "string",
+            "description": "The complete, self-contained task for the subagent. It does not share this conversation's context, so include the task objective, necessary facts, current constraints and corrections, task boundaries, and expected results and evidence."
+          }
+        },
+        "required": [
+          "description",
+          "prompt"
+        ]
+      }
+    },
+    {
+      "name": "subagent_fork",
+      "description": "Delegate a task to a subagent that inherits this conversation: a child agent seeded with all completed turns so far (it does not see the current in-flight turn). Use this when the subtask builds on this conversation's context — a follow-up analysis, a review, a continuation — without consuming this conversation's context for the work itself. You receive its result, not its intermediate steps. This tool starts an independently managed subagent and immediately returns its id. The runtime notifies you when it finishes. The child reports results with `send_message`; use `send_message` to steer it while running or continue its conversation after it finishes.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "cwd": {
+            "type": "string",
+            "description": "Initial child working directory. Relative paths use your current directory; omitted inherits it. Later directory changes in either agent are independent."
+          },
+          "description": {
+            "type": "string",
+            "description": "A short (3-5 word) description of the delegated task, for display."
+          },
+          "prompt": {
+            "type": "string",
+            "description": "The task for the subagent. It already sees this conversation's completed turns, but not the current in-flight turn. Explicitly include this turn's requirements and corrections, task boundaries, and expected results and evidence; refer to completed turns for facts already available there."
+          }
+        },
+        "required": [
+          "description",
+          "prompt"
+        ]
+      }
+    },
+    {
+      "name": "todo_write",
+      "description": "Record and update a task list to plan multi-step work and show progress; skip it for trivial single-step tasks. Add one todo per concrete step before you start. While work remains, keep the todos being worked on `in_progress`, several only when work runs in parallel. Mark each todo `completed` as soon as it is done.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "todos": {
+            "type": "array",
+            "description": "The COMPLETE task list, replacing any previous list.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "content": {
+                  "type": "string",
+                  "description": "What the task is — a short imperative line."
+                },
+                "status": {
+                  "type": "string",
+                  "description": "pending (not started) | in_progress (now) | completed (done).",
+                  "enum": [
+                    "pending",
+                    "in_progress",
+                    "completed"
+                  ]
+                }
+              },
+              "required": [
+                "content",
+                "status"
+              ]
+            }
+          }
+        },
+        "required": [
+          "todos"
+        ]
+      }
+    },
+    {
+      "name": "update_goal",
+      "description": "Update the current goal.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "goal_id": {
+            "type": "string",
+            "description": "Exact id returned by get_goal."
+          },
+          "revision": {
+            "type": "number",
+            "description": "Exact positive revision returned by get_goal."
+          },
+          "action": {
+            "type": "string",
+            "description": "edit, pause, and resume require a direct top-level human request. resume can rearm an active-but-disarmed or blocked goal only while the round cap has remaining capacity; a paused goal must be resumed by the user through an available goal control. complete and blocked are also allowed during an automatic continuation of this goal; the minimum round count applies only to autonomous blocked calls. continue, yield, and wait decide only the current continuation boundary and require decision_round.",
+            "enum": [
+              "edit",
+              "pause",
+              "resume",
+              "complete",
+              "blocked",
+              "continue",
+              "yield",
+              "wait"
+            ]
+          },
+          "objective": {
+            "type": "string",
+            "description": "Replacement objective; valid only with action edit."
+          },
+          "max_goal_rounds": {
+            "type": "number",
+            "description": "Replacement cap; valid only with action edit."
+          },
+          "decision_round": {
+            "type": "integer",
+            "description": "For continue, yield, or wait: the current roundsStarted value from get_goal."
+          },
+          "blocked_reason": {
+            "type": "string",
+            "description": "Required only with action blocked: the concrete condition blocking progress. For an automatic goal round, describe the condition that persisted for the required consecutive rounds."
+          }
+        },
+        "required": [
+          "goal_id",
+          "revision",
+          "action"
+        ]
+      }
+    },
+    {
+      "name": "web_fetch",
+      "description": "Fetch the content of a specific HTTP(S) URL and return it decoded to text.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "The HTTP(S) URL to fetch."
+          }
+        },
+        "required": [
+          "url"
+        ]
+      }
+    },
+    {
+      "name": "web_search",
+      "description": "Search the web for current information. Returns an optional summary answer and a list of source URLs.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "queries": {
+            "type": "array",
+            "description": "1–4 search queries; their results are merged.",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "queries"
+        ]
+      }
+    },
+    {
+      "name": "workflow",
+      "description": "Run a JavaScript workflow script that orchestrates subagents at scale. Use this for work that fans out across many independent pieces — an audit over many files, a migration, multi-angle research, adversarial verification of findings — where you write the orchestration as a script instead of delegating turn by turn.\n\nScript-body hooks:\n- `agent(prompt, opts?): Promise<any>` — run one subagent to completion. Without `opts.schema` it resolves to the child's final text; with `opts.schema` (an object-rooted JSON Schema using ONLY type/properties/required/additionalProperties/items/enum/const/oneOf) it resolves to the validated object. Resolves `null` when the child fails; keep the input associated with its outcome and account for failures before filtering. Other opts: `label` (display), `phase` (progress group), and independent `provider`/`model` LLM target overrides. Use model or provider overrides only when authorized; otherwise use the configured default.\n- `pipeline(items, ...stages): Promise<any[]>` — run each item through the stages independently with NO barrier between stages (prefer this for multi-stage work). Each stage receives `(prev, item, index)`. An ordinary stage throw drops that ITEM to `null` and skips its remaining stages. A returned `null`, including a failed `agent()`, is passed to the next stage; retain the failure for its input unless recovery is verified.\n- `parallel(thunks): Promise<any[]>` — run zero-argument functions concurrently and await ALL of them (a barrier; use only when a stage genuinely needs every prior result together). An ordinary throwing thunk resolves to `null`.\n- `phase(title)` — start a progress phase; `log(message)` — narrate progress; `args` — the tool call's `args` input, verbatim.\n\nMisused hooks (bad arguments, unknown options, unsupported schemas, tripped caps) and fatal infrastructure errors, including failure to start a child or receive its result, end the whole script instead of producing `null`. The script has no filesystem, network, timer, or Node.js APIs; the agents do the work.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "script": {
+            "type": "string",
+            "description": "The plain JavaScript body, not TypeScript and without an `export const meta` statement; top-level await is allowed. End with `return <value>`; the JSON-serializable value is this tool's result."
+          },
+          "meta": {
+            "type": "object",
+            "description": "The workflow identity as plain JSON, not code.",
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "Non-empty workflow name; prefer short kebab-case."
+              },
+              "description": {
+                "type": "string",
+                "description": "Non-empty description of what the workflow does; prefer one line."
+              },
+              "whenToUse": {
+                "type": "string",
+                "description": "Optional guidance on when this workflow applies."
+              },
+              "phases": {
+                "type": "array",
+                "description": "Optional phase descriptions for progress displays. phase() sets a label; it does not set model or provider routing.",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "title": {
+                      "type": "string",
+                      "description": "The non-empty phase title used as a progress label."
+                    },
+                    "detail": {
+                      "type": "string",
+                      "description": "Optional one-line description of the phase."
+                    },
+                    "provider": {
+                      "type": "string",
+                      "description": "Expected provider for this phase; informational only and does not route agent() calls."
+                    },
+                    "model": {
+                      "type": "string",
+                      "description": "Expected model for this phase; informational only and does not route agent() calls."
+                    }
+                  },
+                  "required": [
+                    "title"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "name",
+              "description"
+            ]
+          },
+          "args": {
+            "type": "object",
+            "description": "Optional JSON input exposed to the script as the `args` global (wrap a bare list as a field, e.g. {\"files\": [...]}).",
+            "additionalProperties": true
+          },
+          "run_in_background": {
+            "type": "boolean",
+            "description": "Run as a background job: return a job id immediately instead of waiting; read the return value with job_output after it finishes."
+          }
+        },
+        "required": [
+          "script",
+          "meta"
+        ]
+      }
+    },
+    {
+      "name": "working_directory",
+      "description": "Read the current working directory, or change it with cd. Relative paths use the current directory. Existing shells and running processes keep their own directories.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "cd": {
+            "type": "string",
+            "description": "Existing directory to enter. Omit to read the current directory."
+          }
+        }
+      }
+    },
+    {
+      "name": "write",
+      "description": "Create or fully replace a UTF-8 text file.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file_path": {
+            "type": "string",
+            "description": "Path to write, resolved by the filesystem backend. Provide `file_path` before `content` in the arguments."
+          },
+          "content": {
+            "type": "string",
+            "description": "Full UTF-8 text content to write."
+          },
+          "sandbox_permissions": {
+            "type": "string",
+            "description": "The narrowest wider sandbox mode for a one-shot retry of the exact operation the sandbox just denied; the retry asks the user for approval.",
+            "enum": [
+              "workspace-write",
+              "danger-full-access"
+            ]
+          },
+          "justification": {
+            "type": "string",
+            "description": "Required with sandbox_permissions: one sentence for the user explaining why this exact file operation needs the wider access. Use the language of the user’s current request."
+          }
+        },
+        "required": [
+          "file_path",
+          "content"
+        ]
+      }
+    }
+  ],
+  "changes": []
+}

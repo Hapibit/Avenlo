@@ -184,7 +184,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-api-gateway`
 
 - `inject`: `typert` · `remoteAccess`
-- `source`: [`packages/api/gateway/src/index.ts:156`](../packages/api/gateway/src/index.ts)
+- `source`: [`packages/api/gateway/src/index.ts:159`](../packages/api/gateway/src/index.ts)
 
 ```ts config-catalog
 /** Gateway transport configuration. */
@@ -222,7 +222,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-api-session-controller`
 
 - `inject`: `agentDefaultModel` · `agents` · `attachments` · `fileUploads` · `fs` · `llm` · `remoteAccess` · `sessions` · `sessionProjections` · `sessionQuery` · `typert` · `workspaceRegistry`
-- `source`: [`packages/api/session-controller/src/index.ts:94`](../packages/api/session-controller/src/index.ts)
+- `source`: [`packages/api/session-controller/src/index.ts:95`](../packages/api/session-controller/src/index.ts)
 
 ```ts config-catalog
 /** Session Controller deployment policy. */
@@ -382,6 +382,271 @@ export interface Config {
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-attachment-local -->
 
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-avenlo-companion -->
+<a id="deepseek-aidsh-avenlo-companion"></a>
+
+## `@deepseek-ai/dsh-avenlo-companion`
+
+- `inject`: `pluginState` · `systemPrompt`
+- `source`: [`packages/avenlo/companion/src/index.ts:247`](../packages/avenlo/companion/src/index.ts)
+
+```ts config-catalog
+/** Companion部署可配置的状态和成长上限。 */
+export type Config = CompanionLimits
+
+/** 只作用于本包完整结果的部署上限。 */
+export type CompanionLimits = {
+  /**
+   * 包含 domain、scope 与 value 的完整状态平面快照 UTF-8 字节上限（512–16384）。
+   */
+  maxSnapshotBytes?: number
+  /**
+   * 模拟成长附录最多持久保留的完整条目数（1–30）。
+   */
+  maxGrowthEntries?: number
+  /**
+   * 单次向模型状态平面投影的已启用成长条目上限（1–12）。
+   */
+  maxVisibleGrowthEntries?: number
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-avenlo-companion -->
+
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-avenlo-explain -->
+<a id="deepseek-aidsh-avenlo-explain"></a>
+
+## `@deepseek-ai/dsh-avenlo-explain`
+
+- `source`: [`packages/avenlo/explain/src/index.ts:89`](../packages/avenlo/explain/src/index.ts)
+
+```ts config-catalog
+/** Validated deployment configuration for `@deepseek-ai/dsh-avenlo-explain`. */
+export interface Config extends ExplainLimits {}
+
+/** Deployment-configurable limits for `@deepseek-ai/dsh-avenlo-explain`. */
+export interface ExplainLimits {
+  /** Maximum UTF-8 byte length allowed for one `html` argument (4096..524288, default 131072 / 128 KiB). */
+  readonly maxWidgetBytes?: number
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-avenlo-explain -->
+
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-avenlo-memory -->
+<a id="deepseek-aidsh-avenlo-memory"></a>
+
+## `@deepseek-ai/dsh-avenlo-memory`
+
+- `inject`: `systemPrompt`
+- `source`: [`packages/avenlo/memory/src/index.ts:143`](../packages/avenlo/memory/src/index.ts)
+
+```ts config-catalog
+/**
+ * Avenlo 记忆插件部署配置：支持下调近期投影硬顶，以及热切换的本地/百炼混合检索配置。
+ */
+export interface Config extends MemoryLimits {
+  /** 记忆检索模式（缺省默认 `'lexical'`；支持运行期热切换）。 */
+  readonly embeddingMode?: ReturnType<typeof embeddingModeSchema> | MemoryEmbeddingMode
+  /** 本机环回嵌入配置（仅限 `127.0.0.1` / `localhost` / `[::1]`，禁内嵌凭据）。 */
+  readonly localEmbedding?: ReturnType<typeof localEmbeddingSchema> | Partial<MemoryLocalEmbeddingSettings>
+  /** 阿里云百炼云端嵌入配置及三域显式授权范围。 */
+  readonly bailianEmbedding?: ReturnType<typeof bailianEmbeddingSchema> | Partial<MemoryBailianEmbeddingSettings>
+}
+
+/** 完整 context 的条数/字节上限与可选混合检索配置。 */
+export interface MemoryLimits {
+  /**
+   * 单次近期记忆完整上下文投影允许保留的最大条目数（1–8，只允许下调产品硬顶）。
+   */
+  maxRecentItems?: number
+  /**
+   * 单次近期记忆完整上下文投影允许占用的最大 UTF-8 字节数（64–4096，含包装与元数据）。
+   */
+  maxRecentBytes?: number
+  /**
+   * 可选的语义嵌入混合检索配置；缺省或请求失败时透明回退为纯本地词法检索。
+   */
+  embedding?: MemoryEmbeddingConfig
+}
+
+/** 记忆检索向量模式标识。 */
+export type MemoryEmbeddingMode = typeof MEMORY_EMBEDDING_MODES[number]
+
+/** 本机环回 OpenAI 兼容嵌入配置（仅限 127.0.0.1 / localhost / [::1]，禁止凭据与重定向）。 */
+export interface MemoryLocalEmbeddingSettings {
+  /** 本机环回 HTTP(S) 服务地址。 */
+  readonly endpoint: string
+  /** 本机嵌入模型名称。 */
+  readonly model: string
+  /** 可选正整数输出向量维度（1–8192）。 */
+  readonly dimensions?: number
+}
+
+/** 阿里云百炼云端嵌入配置及三域显式外发授权开关。 */
+export interface MemoryBailianEmbeddingSettings {
+  /** 百炼地域（北京或新加坡）。 */
+  readonly region: MemoryBailianRegion
+  /** 百炼文本嵌入模型。 */
+  readonly model: MemoryBailianModel
+  /** 是否允许全局作用域（global）记忆参与百炼云端嵌入。 */
+  readonly authorizeGlobal: boolean
+  /** 是否允许会话私有作用域（session）记忆参与百炼云端嵌入。 */
+  readonly authorizeSession: boolean
+  /** 已显式授权参与百炼云端嵌入的已注册工作区 ID 列表。 */
+  readonly workspaceIds: readonly string[]
+}
+
+/**
+ * 可选的 OpenAI 兼容嵌入检索配置；未配置 baseUrl 与 model 时保持零外部请求词法检索。
+ */
+export interface MemoryEmbeddingConfig {
+  /**
+   * OpenAI 兼容 embeddings HTTP(S) 服务地址；未配置时不发起外部请求。
+   */
+  baseUrl?: string
+  /**
+   * 嵌入模型标识；与地址及维度共同组成派生索引指纹。
+   */
+  model?: string
+  /**
+   * 可选 Bearer 认证密钥；不复用聊天模型凭据，也不会写入持久记忆文件。
+   */
+  apiKey?: string
+  /**
+   * 可选正整数输出向量维度（1–8192）；指定时随请求发送并核验返回维度。
+   */
+  dimensions?: number
+}
+
+/** 阿里云百炼官方 Embeddings 地域标识。 */
+export type MemoryBailianRegion = typeof MEMORY_BAILIAN_REGIONS[number]
+
+/** 阿里云百炼官方 Embeddings 模型类型。 */
+export type MemoryBailianModel = typeof MEMORY_BAILIAN_MODELS[number]
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-avenlo-memory -->
+
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-avenlo-observation -->
+<a id="deepseek-aidsh-avenlo-observation"></a>
+
+## `@deepseek-ai/dsh-avenlo-observation`
+
+- `inject`: `pluginState`
+- `source`: [`packages/avenlo/observation/src/index.ts:275`](../packages/avenlo/observation/src/index.ts)
+
+```ts config-catalog
+/** Validated deployment configuration for `@deepseek-ai/dsh-avenlo-observation`. */
+export interface Config extends ObservationLimits {}
+
+/** Deployment-configurable limits for `@deepseek-ai/dsh-avenlo-observation`. */
+export interface ObservationLimits {
+  /** Maximum number of visible windows queried from the local OS inspector (1-100, default 30). */
+  readonly windowListLimit?: number
+  /** Subprocess timeout in milliseconds for local OS inspection queries (500-30000, default 5000). */
+  readonly commandTimeoutMs?: number
+  /** Subprocess timeout in milliseconds for `win32` screenshot capture (500-30000, default 8000). */
+  readonly screenshotTimeoutMs?: number
+  /** Per-session `pluginState` UTF-8 byte ceiling (512-8192, default 8192). */
+  readonly maxStateBytes?: number
+  /** Opt-in toggle enabling Windows Tier 2 input actions (`click`, `type_text`, `press_key`) (default `false`). */
+  readonly enableControl?: boolean
+  /** Opt-in toggle enabling L0 zero-token ambient foreground rhythm sensing (default `false`). */
+  readonly ambientEnabled?: boolean
+  /** Poll interval in milliseconds for L0 ambient foreground sensing (5000-120000, default 20000). */
+  readonly ambientIntervalMs?: number
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-avenlo-observation -->
+
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-avenlo-pet -->
+<a id="deepseek-aidsh-avenlo-pet"></a>
+
+## `@deepseek-ai/dsh-avenlo-pet`
+
+- `inject`: `pluginState` · `agents` · `tools`
+- `source`: [`packages/avenlo/pet/src/config.ts:12`](../packages/avenlo/pet/src/config.ts)
+
+```ts config-catalog
+/** Host部署配置；可缩小字节预算，也可在首次空目录启动时自动预置内置大肥鱼形象。 */
+export interface Config extends Partial<PetLimits> {
+  /** 首次初始化未修改过的空 `pet.json` 时，自动安装并启用内置大肥鱼形象。 */
+  autoProvisionBuiltin?: boolean
+}
+
+/** 所有预算由插件配置显式解析，不增第三方运行时。 */
+export interface PetLimits {
+  /** 同一集合最多可保存的独立宠物数量上限。 */
+  maxPets: number
+  /** 发布到全局插件状态域与单宠视图的序列化字节上限。 */
+  maxSnapshotBytes: number
+  /** 导入单个形象清单 JSON 文件的最大字节上限。 */
+  maxManifestBytes: number
+  /** 单个动作视频素材文件的最大字节上限。 */
+  maxAssetBytes: number
+  /** 一次形象导入或单套形象所有动作素材累计字节上限。 */
+  maxTotalAssetBytes: number
+  /** 单套形象可声明的最大动作数量上限。 */
+  maxAppearanceActions: number
+  /** 单只宠物最多可配置的形态成长阶段数量上限。 */
+  maxGrowthStages: number
+  /** 单只宠物保留的已处理成长事件去重记录上限。 */
+  maxGrowthEvents: number
+  /** 运行期动作播放与取消回执保留的最大记录条数。 */
+  maxPlaybackRecords: number
+  /** 已进入终态的动作播放回执在内存中的保留毫秒数。 */
+  playbackKeepMs: number
+  /** 工具命令等待渲染端动作终态回执的最长超时毫秒数。 */
+  actionWaitMs: number
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-avenlo-pet -->
+
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-avenlo-practice -->
+<a id="deepseek-aidsh-avenlo-practice"></a>
+
+## `@deepseek-ai/dsh-avenlo-practice`
+
+- `inject`: `tools`
+- `source`: [`packages/avenlo/practice/src/index.ts:198`](../packages/avenlo/practice/src/index.ts)
+
+```ts config-catalog
+/** Validated deployment configuration for `@deepseek-ai/dsh-avenlo-practice`. */
+export interface Config extends PracticeLimits {}
+
+/** Configurable byte ceiling and optional persistence overrides for `@deepseek-ai/dsh-avenlo-practice`. */
+export interface PracticeLimits {
+  /** Maximum UTF-8 bytes per session `pluginState` envelope (512 to 4096, default 4096). */
+  readonly maxStateBytes?: number
+  /** Optional `$DSH_HOME` root override used to store per-session boundary JSON files. */
+  readonly dshHome?: string
+  /** Optional guard prompt locale (`'zh'` default or `'en'`). */
+  readonly locale?: 'zh' | 'en'
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-avenlo-practice -->
+
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-avenlo-voice -->
+<a id="deepseek-aidsh-avenlo-voice"></a>
+
+## `@deepseek-ai/dsh-avenlo-voice`
+
+- `inject`: `agents` · `commands` · `sessions`
+- `source`: [`packages/avenlo/voice/src/index.ts:139`](../packages/avenlo/voice/src/index.ts)
+
+```ts config-catalog
+/** 实时语音插件部署配置。 */
+export interface Config {
+  /** 是否启用实时语音插件。 */
+  readonly enabled?: boolean
+  /** 默认实时语音音色标识。 */
+  readonly voice?: string
+  /** 发言定稿前的短静默窗口，毫秒。 */
+  readonly turnSettleMs?: number
+  /** 已听到继续说话但没有收到下一段转写时的等待上限，毫秒。 */
+  readonly turnContinuationMs?: number
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-avenlo-voice -->
+
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-bash-local -->
 <a id="deepseek-aidsh-bash-local"></a>
 
@@ -437,7 +702,7 @@ export type Config = LocalConfig
 ## `@deepseek-ai/dsh-client-connection`
 
 - `inject`: `credentials`
-- `source`: [`packages/client/connection/src/index.ts:96`](../packages/client/connection/src/index.ts)
+- `source`: [`packages/client/connection/src/index.ts:97`](../packages/client/connection/src/index.ts)
 
 ```ts config-catalog
 /** Browser authentication, request limits, and connection recovery configuration. */
@@ -1269,7 +1534,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-experimental-tool-agent-team`
 
 - `inject`: `agents` · `agentTeams` · `tools` · `systemPrompt`
-- `source`: [`packages/experimental/tool-agent-team/src/index.ts:17`](../packages/experimental/tool-agent-team/src/index.ts)
+- `source`: [`packages/experimental/tool-agent-team/src/index.ts:18`](../packages/experimental/tool-agent-team/src/index.ts)
 
 ```ts config-catalog
 /** Tool routing configuration. */
@@ -1420,7 +1685,7 @@ export type Config = LocalConfig
 ## `@deepseek-ai/dsh-goal`
 
 - `inject`: `agents` · `sessionProjections`
-- `source`: [`packages/goal/goal/src/index.ts:172`](../packages/goal/goal/src/index.ts)
+- `source`: [`packages/goal/goal/src/index.ts:276`](../packages/goal/goal/src/index.ts)
 
 ```ts config-catalog
 /** Deployment defaults for goal creation. */
@@ -1430,6 +1695,33 @@ export interface Config {
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-goal -->
+
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-goal-round-driver -->
+<a id="deepseek-aidsh-goal-round-driver"></a>
+
+## `@deepseek-ai/dsh-goal-round-driver`
+
+- `inject`: `agents` · `goals` · `sessions`
+- `source`: [`packages/goal/goal-round-driver/src/index.ts:42`](../packages/goal/goal-round-driver/src/index.ts)
+
+```ts config-catalog
+/** Configuration options for the same-session goal-round driver. */
+export interface Config {
+  /** Optional command-based completion verifier; disabled by default when omitted or without a command. */
+  readonly completionVerifier?: CompletionVerifierConfig
+}
+
+/** External command configuration for verifying autonomous round completions. */
+export interface CompletionVerifierConfig {
+  /** Executable and arguments run to verify completion; empty or omitted disables command verification. */
+  readonly command?: readonly string[]
+  /** Maximum execution time in milliseconds before terminating the verifier process tree. */
+  readonly timeoutMs?: number
+  /** Working directory for the verifier command; falls back to session workingDirectory, then session header cwd, then host cwd. */
+  readonly cwd?: string
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-goal-round-driver -->
 
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-headless -->
 <a id="deepseek-aidsh-headless"></a>
@@ -1702,7 +1994,7 @@ export interface TlsConfig {
 
 ## `@deepseek-ai/dsh-jobs-local`
 
-- `source`: [`packages/jobs/jobs-local/src/index.ts:46`](../packages/jobs/jobs-local/src/index.ts)
+- `source`: [`packages/jobs/jobs-local/src/index.ts:47`](../packages/jobs/jobs-local/src/index.ts)
 
 ```ts config-catalog
 /** Configuration for the process-local job registry. */
@@ -3317,7 +3609,7 @@ export type JournalMode = 'wal' | 'delete' | 'truncate' | 'persist'
 
 - `inject`: `workingDirectory`
 - `refs`: `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/subagent/subagent/src/index.ts:186`](../packages/subagent/subagent/src/index.ts)
+- `source`: [`packages/subagent/subagent/src/index.ts:188`](../packages/subagent/subagent/src/index.ts)
 
 ```ts config-catalog
 /** Host configuration for continuable subagent capacity. */
@@ -3500,7 +3792,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-subagent-fork-in-process`
 
 - `inject`: `subagents`
-- `source`: [`packages/subagent/subagent-fork-in-process/src/index.ts:29`](../packages/subagent/subagent-fork-in-process/src/index.ts)
+- `source`: [`packages/subagent/subagent-fork-in-process/src/index.ts:30`](../packages/subagent/subagent-fork-in-process/src/index.ts)
 
 ```ts config-catalog
 /** Config: the registry name to register the provider under. */
@@ -3517,7 +3809,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-subagent-spawn-in-process`
 
 - `inject`: `subagents`
-- `source`: [`packages/subagent/subagent-spawn-in-process/src/index.ts:23`](../packages/subagent/subagent-spawn-in-process/src/index.ts)
+- `source`: [`packages/subagent/subagent-spawn-in-process/src/index.ts:24`](../packages/subagent/subagent-spawn-in-process/src/index.ts)
 
 ```ts config-catalog
 /** Config: the registry name to register the provider under. */
@@ -3533,7 +3825,7 @@ export interface Config {
 
 ## `@deepseek-ai/dsh-system-prompt`
 
-- `source`: [`packages/core/system-prompt/src/index.ts:258`](../packages/core/system-prompt/src/index.ts)
+- `source`: [`packages/core/system-prompt/src/index.ts:276`](../packages/core/system-prompt/src/index.ts)
 
 ```ts config-catalog
 /** Plugin config: the deployment-authored fragment of the system prompt (see {@link Config.personaPrefix} for its contract). */
@@ -3817,7 +4109,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-tool-goal`
 
 - `inject`: `agents` · `goals` · `tools` · `systemPrompt` · `sessionProjections`
-- `source`: [`packages/goal/tool-goal/src/index.ts:32`](../packages/goal/tool-goal/src/index.ts)
+- `source`: [`packages/goal/tool-goal/src/index.ts:33`](../packages/goal/tool-goal/src/index.ts)
 
 ```ts config-catalog
 /** Model policy and hard lower bounds for goal-state updates. */
@@ -3834,7 +4126,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-tool-jobs`
 
 - `inject`: `tools` · `jobs` · `systemPrompt`
-- `source`: [`packages/jobs/tool-jobs/src/index.ts:41`](../packages/jobs/tool-jobs/src/index.ts)
+- `source`: [`packages/jobs/tool-jobs/src/index.ts:36`](../packages/jobs/tool-jobs/src/index.ts)
 
 ```ts config-catalog
 /** Configures bounded `job_output` waits and completion-notice delivery. */
@@ -4021,7 +4313,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-tool-str-replace-editor`
 
 - `inject`: `tools` · `fs`
-- `source`: [`packages/fs/tool-str-replace-editor/src/index.ts:506`](../packages/fs/tool-str-replace-editor/src/index.ts)
+- `source`: [`packages/fs/tool-str-replace-editor/src/index.ts:507`](../packages/fs/tool-str-replace-editor/src/index.ts)
 
 ```ts config-catalog
 /** Configuration for the string-replacement editor tool. */
@@ -4041,7 +4333,7 @@ export interface Config {
 
 - `inject`: `tools` · `subagents` · `systemPrompt` · `sessionProjections`
 - `refs`: [`AgentOptions`](subsystems/core.zh.md)
-- `source`: [`packages/subagent/tool-subagent/src/index.ts:50`](../packages/subagent/tool-subagent/src/index.ts)
+- `source`: [`packages/subagent/tool-subagent/src/index.ts:51`](../packages/subagent/tool-subagent/src/index.ts)
 
 ```ts config-catalog
 /** Config: which registered provider this tool delegates to, plus child defaults. */
@@ -4212,7 +4504,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-tools`
 
 - `inject`: `systemPrompt`
-- `source`: [`packages/core/tools/src/index.ts:675`](../packages/core/tools/src/index.ts)
+- `source`: [`packages/core/tools/src/index.ts:857`](../packages/core/tools/src/index.ts)
 
 ```ts config-catalog
 /** Plugin config: how the registered tools are presented to the model. */
@@ -4511,14 +4803,14 @@ export interface Config {
 ## `@deepseek-ai/dsh-workflow-ptc`
 
 - `inject`: `subagents` · `ptcRuntime` · `sandboxPolicy` · `workingDirectory`
-- `source`: [`packages/workflow/workflow-ptc/src/index.ts:33`](../packages/workflow/workflow-ptc/src/index.ts)
+- `source`: [`packages/workflow/workflow-ptc/src/index.ts:35`](../packages/workflow/workflow-ptc/src/index.ts)
 
 ```ts config-catalog
 /** Plugin config (all optional — `static Config` supplies the defaults). */
 export interface Config {
   /** The `ctx.subagents` provider children run on (default `spawn`). */
   provider?: string
-  /** Concurrent `agent()` ceiling; `0` (the default) auto-resolves to `min(16, max(1, cores - 2))`. */
+  /** Concurrent `agent()` ceiling; `0` (the default) auto-resolves to `min(8, max(1, cores - 2))`. */
   maxConcurrentAgents?: number
   /** Total `agent()` calls one run may start — the runaway-loop backstop (default 1000). */
   maxTotalAgents?: number
@@ -4536,7 +4828,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-working-directory`
 
 - `inject`: `fs` · `sessionProjections` · `systemPrompt`
-- `source`: [`packages/session/working-directory/src/index.ts:56`](../packages/session/working-directory/src/index.ts)
+- `source`: [`packages/session/working-directory/src/index.ts:67`](../packages/session/working-directory/src/index.ts)
 
 ```ts config-catalog
 /** Deployment default for Sessions without an original project directory. */
@@ -4588,6 +4880,7 @@ export interface Config {
 | `@deepseek-ai/dsh-api-remote-access` | — | [`packages/api/remote-access/src/index.ts`](../packages/api/remote-access/src/index.ts) |
 | `@deepseek-ai/dsh-api-remotes` | `typertGateway` | [`packages/api/remotes/src/index.ts`](../packages/api/remotes/src/index.ts) |
 | `@deepseek-ai/dsh-authorization` | `credentials` | [`packages/credentials/authorization/src/index.ts`](../packages/credentials/authorization/src/index.ts) |
+| `@deepseek-ai/dsh-avenlo-graph` | `pluginState` | [`packages/avenlo/graph/src/index.ts`](../packages/avenlo/graph/src/index.ts) |
 | `@deepseek-ai/dsh-browser-use` | — | [`packages/browser-use/browser-use/src/index.ts`](../packages/browser-use/browser-use/src/index.ts) |
 | `@deepseek-ai/dsh-client-file-upload` | `agents` · `attachments` · `commands` · `connection` | [`packages/client/file-upload/src/index.ts`](../packages/client/file-upload/src/index.ts) |
 | `@deepseek-ai/dsh-client-locale` | — | [`packages/client/locale/src/index.ts`](../packages/client/locale/src/index.ts) |
@@ -4596,6 +4889,12 @@ export interface Config {
 | `@deepseek-ai/dsh-client-ui-agent-preset` | — | [`packages/client/ui-agent-preset/src/index.ts`](../packages/client/ui-agent-preset/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-approval` | — | [`packages/client/ui-approval/src/index.ts`](../packages/client/ui-approval/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-attachment` | — | [`packages/client/ui-attachment/src/index.ts`](../packages/client/ui-attachment/src/index.ts) |
+| `@deepseek-ai/dsh-client-ui-avenlo-explain` | — | [`packages/client/ui-avenlo-explain/src/index.ts`](../packages/client/ui-avenlo-explain/src/index.ts) |
+| `@deepseek-ai/dsh-client-ui-avenlo-graph` | — | [`packages/client/ui-avenlo-graph/src/index.ts`](../packages/client/ui-avenlo-graph/src/index.ts) |
+| `@deepseek-ai/dsh-client-ui-avenlo-knowledge` | — | [`packages/client/ui-avenlo-knowledge/src/index.ts`](../packages/client/ui-avenlo-knowledge/src/index.ts) |
+| `@deepseek-ai/dsh-client-ui-avenlo-memory` | — | [`packages/client/ui-avenlo-memory/src/index.ts`](../packages/client/ui-avenlo-memory/src/index.ts) |
+| `@deepseek-ai/dsh-client-ui-avenlo-observation` | — | [`packages/client/ui-avenlo-observation/src/index.ts`](../packages/client/ui-avenlo-observation/src/index.ts) |
+| `@deepseek-ai/dsh-client-ui-avenlo-pet` | — | [`packages/client/ui-avenlo-pet/src/index.ts`](../packages/client/ui-avenlo-pet/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-brand-official` | — | [`packages/client/ui-brand-official/src/index.ts`](../packages/client/ui-brand-official/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-chat` | — | [`packages/client/ui-chat/src/index.ts`](../packages/client/ui-chat/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-commands` | — | [`packages/client/ui-commands/src/index.ts`](../packages/client/ui-commands/src/index.ts) |
@@ -4661,7 +4960,6 @@ export interface Config {
 | `@deepseek-ai/dsh-experimental-tool-worktree` | `tools` · `worktrees` | [`packages/experimental/tool-worktree/src/index.ts`](../packages/experimental/tool-worktree/src/index.ts) |
 | `@deepseek-ai/dsh-fs-observation-policy` | — | [`packages/fs/fs-observation-policy/src/index.ts`](../packages/fs/fs-observation-policy/src/index.ts) |
 | `@deepseek-ai/dsh-fs-ssh` | `ssh` · `sandboxPolicy` | [`packages/ssh/fs-ssh/src/index.ts`](../packages/ssh/fs-ssh/src/index.ts) |
-| `@deepseek-ai/dsh-goal-round-driver` | `agents` · `goals` · `sessions` | [`packages/goal/goal-round-driver/src/index.ts`](../packages/goal/goal-round-driver/src/index.ts) |
 | `@deepseek-ai/dsh-harness-dev-context` | `systemPrompt` · `sessionProjections` · `webApp` | [`packages/context/harness-dev-context/src/index.ts`](../packages/context/harness-dev-context/src/index.ts) |
 | `@deepseek-ai/dsh-host-directory-picker-auto` | `webServer` · `connection` · `loader` | [`packages/host/directory-picker-auto/src/index.ts`](../packages/host/directory-picker-auto/src/index.ts) |
 | `@deepseek-ai/dsh-host-directory-picker-native` | — | [`packages/host/directory-picker-native/src/index.ts`](../packages/host/directory-picker-native/src/index.ts) |
@@ -4670,6 +4968,7 @@ export interface Config {
 | `@deepseek-ai/dsh-lsp` | — | [`packages/lsp/lsp/src/index.ts`](../packages/lsp/lsp/src/index.ts) |
 | `@deepseek-ai/dsh-mcp-resources` | `tools` | [`packages/mcp/mcp-resources/src/index.ts`](../packages/mcp/mcp-resources/src/index.ts) |
 | `@deepseek-ai/dsh-otel` | — | [`packages/telemetry/otel/src/index.ts`](../packages/telemetry/otel/src/index.ts) |
+| `@deepseek-ai/dsh-plugin-state` | `systemPrompt` | [`packages/core/plugin-state/src/index.ts`](../packages/core/plugin-state/src/index.ts) |
 | `@deepseek-ai/dsh-sandbox-ssh` | `ssh` | [`packages/ssh/sandbox-ssh/src/index.ts`](../packages/ssh/sandbox-ssh/src/index.ts) |
 | `@deepseek-ai/dsh-session` | — | [`packages/core/session/src/index.ts`](../packages/core/session/src/index.ts) |
 | `@deepseek-ai/dsh-session-checkpoint-policy` | `llm` · `sessionPersistence` · `sessions` · `tools` | [`packages/session/session-checkpoint-policy/src/index.ts`](../packages/session/session-checkpoint-policy/src/index.ts) |
@@ -4728,6 +5027,7 @@ export interface Config {
 | `@deepseek-ai/dsh-anonymous-user-id` | — | [`packages/identity/anonymous-user-id/src/index.ts`](../packages/identity/anonymous-user-id/src/index.ts) |
 | `@deepseek-ai/dsh-app-boot` | — | [`packages/boot/app-boot/src/index.ts`](../packages/boot/app-boot/src/index.ts) |
 | `@deepseek-ai/dsh-atomic-write` | — | [`packages/util/atomic-write/src/index.ts`](../packages/util/atomic-write/src/index.ts) |
+| `@deepseek-ai/dsh-avenlo-knowledge` | — | [`packages/avenlo/knowledge/src/index.ts`](../packages/avenlo/knowledge/src/index.ts) |
 | `@deepseek-ai/dsh-base` | — | [`packages/bundle/base/src/index.ts`](../packages/bundle/base/src/index.ts) |
 | `@deepseek-ai/dsh-brand` | — | [`packages/util/brand/src/index.ts`](../packages/util/brand/src/index.ts) |
 | `@deepseek-ai/dsh-chunked-list` | — | [`packages/util/chunked-list/src/index.ts`](../packages/util/chunked-list/src/index.ts) |

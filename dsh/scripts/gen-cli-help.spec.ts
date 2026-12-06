@@ -1,7 +1,7 @@
 /** Command discovery and complete output preservation for the CLI reference. */
 
 import { describe, expect, it } from 'vitest'
-import { collectCliHelp, parseCliHelp, prefetchHelp, topLevelHelpArgs } from './gen-cli-help.ts'
+import { cliHelpConcurrency, collectCliHelp, parseCliHelp, prefetchHelp, topLevelHelpArgs } from './gen-cli-help.ts'
 
 interface PendingRead {
   args: string
@@ -84,6 +84,30 @@ describe('CLI help discovery', () => {
 })
 
 describe('CLI help prefetch', () => {
+  it('starts only one help subprocess when the parent gate is serial', async () => {
+    const { reads, read } = controlledReads()
+    const concurrency = cliHelpConcurrency({ DSH_GATE_CONCURRENCY: '1' }, 8)
+    const reader = prefetchHelp(read, [['headless'], ['web'], ['sdk']], concurrency)
+    await flush()
+    const started = reads.map(entry => entry.args)
+    const closing = reader.close()
+    for (const entry of reads) entry.resolve('Usage: dsh\n')
+    await closing
+    expect(started).toEqual(['headless'])
+  })
+
+  it('caps nested help reads by the requested and local budgets', () => {
+    expect(cliHelpConcurrency({ DSH_GATE_CONCURRENCY: '3' }, 8)).toBe(3)
+    expect(cliHelpConcurrency({ DSH_GATE_CONCURRENCY: '64' }, 16)).toBe(12)
+    expect(cliHelpConcurrency({ DSH_GATE_CONCURRENCY: '' }, 4)).toBe(4)
+    expect(cliHelpConcurrency({}, 16)).toBe(12)
+    expect(cliHelpConcurrency({ CI: 'true' }, 16)).toBe(16)
+  })
+
+  it.each(['0', 'invalid'])('rejects an invalid inherited gate worker count %j', (value) => {
+    expect(() => cliHelpConcurrency({ DSH_GATE_CONCURRENCY: value }, 8)).toThrow('DSH_GATE_CONCURRENCY must be a positive integer')
+  })
+
   it('starts prefetched reads within the limit and serves them in request order', async () => {
     const { reads, read } = controlledReads()
     const reader = prefetchHelp(read, [['a'], ['b'], ['c']], 2)

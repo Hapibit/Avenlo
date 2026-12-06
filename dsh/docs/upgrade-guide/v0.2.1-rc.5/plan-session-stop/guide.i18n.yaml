@@ -1,0 +1,16 @@
+# Bilingual-pair consistency record for guide.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/upgrade-guide/v0.2.1-rc.5/plan-session-stop/guide.md
+/:
+  en: 266952d1290a8f84
+  zh: 37532ada9e80be9d
+/plan-mode-and-session-stop-behavior:
+  en: 10ee42edcb443633
+  zh: 0399cf73c1b98101
+/plan-mode-and-session-stop-behavior/change:
+  en: e99d5b7905128c33
+  zh: ead568ae7b23193e
+/plan-mode-and-session-stop-behavior/migration:
+  en: 5a9fc505eaadebf4
+  zh: 9e6d89e73dd38e84

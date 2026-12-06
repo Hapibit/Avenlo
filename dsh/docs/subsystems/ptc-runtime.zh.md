@@ -41,6 +41,8 @@ interface PtcRunRequest {
   timeoutMs?: number | null
   /** Resolved authority for this execution. Providers without confinement reject an explicit policy. */
   sandboxPolicy?: SandboxExecutionPolicy
+  /** Requires a fresh process enforcing full read-only file policy. Providers without this capability reject the request. */
+  strictReadOnly?: true
   /**
    * Abort the run: the runtime stops the program (hard, even mid-loop) and
    * resolves with a {@link PtcRunFailure} of kind `'abort'`. In-flight
@@ -98,6 +100,11 @@ interface PtcRunResult {
   logs: string[]
   /** Present iff the run failed; see {@link PtcRunFailure} for the taxonomy. */
   error?: PtcRunFailure
+  /**
+   * Positive count of unconfirmed or failed managed-process cleanups observed
+   * while settling this run. Omitted when cleanup completed cleanly or did not run.
+   */
+  readonly cleanupFailures?: number
 }
 ```
 

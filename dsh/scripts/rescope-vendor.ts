@@ -140,6 +140,78 @@ const GENERIC_SKIPS: readonly GenericSkip[] = [
   { file: 'packages/extensions/ui-cordis/src/client/locales.ts', upstream: ['cordis'] },
 ]
 
+type LiteralContext = readonly [before: string, after: string]
+
+// These contexts identify specific product values on lines the generic token scan also inspects.
+// They protect one occurrence at a time, so a real dependency on the same line still participates.
+const creatorAnalyticsContext = [['case ', ": return 'creator'"]] as const
+const creatorDraftContext = [['agentPreset: ', ', prompt']] as const
+const presetLiteralContexts: Readonly<Record<string, readonly LiteralContext[]>> = {
+  'apps/cli/tests/optional-bundle-transitions.e2e.ts': [
+    ['await agent(', ')'], ["for (const preset of ['standard', ", ", 'ptc', 'minimal']"],
+  ],
+  'apps/web/tests/agent-preset-selection.e2e.ts': [
+    ["'payload.args.request.agentPreset', ", ')'], ['value: { agentPreset: ', ' }'],
+    ['creator.session.header.agentPreset).toBe(', ')'], ["stateOf(creator.session, 'agentPreset')).toBe(", ')'],
+    ['agentPresets.composedPreset(creator.ctx)).toBe(', ')'],
+  ],
+  'apps/web/tests/developer-tools-settings.e2e.ts': [
+    ["expect.poll(visiblePresets).toEqual(['standard', ", ", 'custom'])"],
+    ["expect.poll(visiblePresets).toEqual(['standard', 'ptc', 'minimal', ", ", 'custom'])"],
+    ['expect.poll(livePresets, { timeout: 15_000 }).toEqual([', '])'],
+    ['expect(await livePresets()).toEqual([', '])'],
+    ['expect.poll(livePresets, { timeout: 15_000 }).toContain(', ')'],
+  ],
+  'packages/bundle/web-app/cordis.patch.yml': [['# reminder tools belong to the `standard`, ', ', and `ptc` presets,']],
+  'packages/client/ui-agent-preset/src/client/CreatePluginMenuItem.tsx': [['option.id === ', ')']],
+  'packages/client/ui-agent-preset/src/client/analytics.ts': creatorAnalyticsContext,
+  'packages/client/ui-agent-preset/tests/analytics.client.spec.ts': [['[', ", 'creator']"]],
+  'packages/client/ui-agent-preset/tests/components.client.spec.tsx': [
+    ['{ id: ', ' }'], ['expect(actions.select).toHaveBeenCalledWith(', ')'],
+  ],
+  'packages/client/ui-agent-preset/tests/create-plugin-menu-item.client.spec.tsx': [['{ id: ', ' }']],
+  'packages/client/ui-agent-preset/tests/section-store.client.spec.ts': [["['standard', undefined], [", ", undefined], ['custom'"]],
+  'packages/client/ui-conversation/src/client/input/submission-analytics.ts': creatorAnalyticsContext,
+  'packages/client/ui-conversation/tests/service-orchestration.client.spec.ts': [['{ preset: ', ", category: 'creator' }"]],
+  'packages/client/ui-entry-customization/src/client/index.ts': creatorDraftContext,
+  'packages/client/ui-entry-customization/tests/menu.client.spec.tsx': creatorDraftContext,
+  'packages/client/ui-workspace/tests/workspaces-service.client.spec.ts': [['projectionValues: { agentPreset: ', ' }']],
+  'packages/experimental/agent-team-profile/tests/profile.spec.ts': [["it.each(['standard', 'ptc', ", '] as const)']],
+}
+
+const presetRosterDocs = new Set([
+  'docs/subsystems/schedule.md',
+  'docs/subsystems/schedule.zh.md',
+  'docs/upgrade-guide/v0.2.0-rc.2/schedule-bundle-retired/guide.md',
+  'docs/upgrade-guide/v0.2.0-rc.2/schedule-bundle-retired/guide.zh.md',
+  'docs/upgrade-guide/v0.2.1-alpha.1/subagent-preset-composition/guide.md',
+  'docs/upgrade-guide/v0.2.1-alpha.1/subagent-preset-composition/guide.zh.md',
+  'docs/user/guide/schedule.md',
+  'docs/user/guide/schedule.zh.md',
+])
+const presetRosterContexts: readonly LiteralContext[] = [
+  ['`standard`, ', ', and `ptc`'], ['`standard`、', ' 与 `ptc`'], ['`standard`、', ' 和 `ptc` preset'],
+  ['`ptc`, and ', ' delegation tools'], ['`ptc` 和 ', ' 委派工具'],
+]
+
+const inspectorListenerFiles = new Set([
+  'packages/extensions/cordis-host-runner/tests/inspect-registry.spec.ts',
+  'snapshots/session/cordis-inspect-liveness/client-fixture.mjs',
+  'snapshots/session/cordis-inspect-timeout/client-fixture.mjs',
+])
+
+function isCordisProductLiteral(file: string, subpath: string, before: string, after: string): boolean {
+  if (subpath !== '') {
+    return inspectorListenerFiles.has(file) && (subpath === '/inspect-query' || subpath === '/inspect-query-resolved')
+      && before.endsWith('ctx.on(') && after.startsWith(',')
+  }
+  if (file === 'scripts/rescope-vendor.spec.ts') {
+    return before === 'const upstreamCordis = ' && (after === '' || after === '\r')
+  }
+  const contexts = presetRosterDocs.has(file) ? presetRosterContexts : presetLiteralContexts[file]
+  return contexts?.some(([prefix, suffix]) => before.endsWith(prefix) && after.startsWith(suffix)) === true
+}
+
 /** A string that must appear exactly `count` times once the rescope has run. */
 interface PostCondition {
   readonly file: string
@@ -474,6 +546,9 @@ function patterns(reverse: boolean): Pattern[] {
     }))
 }
 
+const forwardPatterns = patterns(false)
+const reversePatterns = patterns(true)
+
 function skipped(file: string, pattern: Pattern): boolean {
   return GENERIC_SKIPS.some(skip => skip.file === file && skip.upstream.includes(pattern.upstream))
 }
@@ -482,7 +557,12 @@ function rewriteLine(line: string, file: string, all: readonly Pattern[]): strin
   let out = line
   for (const pattern of all) {
     if (skipped(file, pattern)) continue
-    out = out.replace(pattern.token, (_match, quote: string, subpath: string) => `${quote}${pattern.to}${subpath}${quote}`)
+    out = out.replace(pattern.token, (match: string, quote: string, subpath: string, offset: number, source: string) => {
+      if (pattern.from === 'cordis' && isCordisProductLiteral(file, subpath, source.slice(0, offset), source.slice(offset + match.length))) {
+        return match
+      }
+      return `${quote}${pattern.to}${subpath}${quote}`
+    })
     out = out.replace(pattern.yamlName, (_match, prefix: string, suffix: string) => `${prefix}${pattern.to}${suffix}`)
   }
   return out
@@ -498,8 +578,13 @@ function rewriteLine(line: string, file: string, all: readonly Pattern[]): strin
  * prose is a record of what was true when it was written, and the same spelling
  * can mean something else entirely — the Python SDK's `cordis` option, or the
  * unvendored `@cordisjs/plugin-http`.
+ * @param text - Complete source of one selected file.
+ * @param file - Repository-relative path with forward slash separators.
+ * @param reverse - Whether to restore upstream names.
+ * @returns Rewritten source and the number of changed lines.
  */
-function rewrite(text: string, file: string, all: readonly Pattern[]): { text: string; lines: number } {
+export function rewriteVendorNames(text: string, file: string, reverse = false): { text: string; lines: number } {
+  const all = reverse ? reversePatterns : forwardPatterns
   const markdown = file.endsWith('.md')
   const prose = markdown && file.startsWith('docs/')
   let insideFence = false
@@ -567,7 +652,6 @@ function main(): void {
   const args = process.argv.slice(2)
   const mode = args.includes('--apply') ? 'apply' : args.includes('--check') ? 'check' : 'dry'
   const reverse = args.includes('--reverse')
-  const all = patterns(reverse)
   const files = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' })
     .split('\0')
     .filter(file => file !== '' && !isRescopeExcluded(file))
@@ -613,7 +697,7 @@ function main(): void {
   for (const file of files) {
     const path = resolve(root, file)
     const before = readFileSync(path, 'utf8')
-    const { text: after, lines } = rewrite(before, file, all)
+    const { text: after, lines } = rewriteVendorNames(before, file, reverse)
     if (after === before) continue
     outstanding.push(file)
     const kind = classify(file)

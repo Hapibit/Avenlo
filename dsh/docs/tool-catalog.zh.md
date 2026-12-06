@@ -1348,7 +1348,7 @@ glob 和 grep 是无条件可用的发现工具，通过 ctx.subprocess spawn �
 
 ### `create_goal`
 
-创建一个持久化目标，使当前会话跨自动延续 Round 持续工作。当直接人类请求是长期目标时使用，即使用户没有说「目标」；不要用于单轮工作。
+创建一个持久化目标，使当前会话跨自动延续 Round 持续工作。当人类直接请求需要跨轮自动续行时可以考虑，即使用户没有说「目标」。请求耗时较长或包含多个步骤本身不要求创建目标；普通学习、排查和委托可以直接处理。
 
 ```json
 {
@@ -1402,13 +1402,16 @@ glob 和 grep 是无条件可用的发现工具，通过 ctx.subprocess spawn �
     },
     "action": {
       "type": "string",
-      "description": "edit, pause, and resume require a direct top-level human request. complete and blocked are also allowed during an automatic continuation of this goal; blocked is rejected before the configured minimum round count.",
+      "description": "edit, pause, and resume require a direct top-level human request. resume can rearm an active-but-disarmed or blocked goal only while the round cap has remaining capacity; a paused goal must be resumed by the user through an available goal control. complete and blocked are also allowed during an automatic continuation of this goal; the minimum round count applies only to autonomous blocked calls. continue, yield, and wait decide only the current continuation boundary and require decision_round.",
       "enum": [
         "edit",
         "pause",
         "resume",
         "complete",
-        "blocked"
+        "blocked",
+        "continue",
+        "yield",
+        "wait"
       ]
     },
     "objective": {
@@ -1419,9 +1422,13 @@ glob 和 grep 是无条件可用的发现工具，通过 ctx.subprocess spawn �
       "type": "number",
       "description": "Replacement cap; valid only with action edit."
     },
+    "decision_round": {
+      "type": "integer",
+      "description": "For continue, yield, or wait: the current roundsStarted value from get_goal."
+    },
     "blocked_reason": {
       "type": "string",
-      "description": "Required only with action blocked: the concrete condition that persisted across rounds and blocks progress."
+      "description": "Required only with action blocked: the concrete condition blocking progress. For an automatic goal round, describe the condition that persisted for the required consecutive rounds."
     }
   },
   "required": [
@@ -2112,7 +2119,7 @@ lsp 工具将提供方选择和语言服务器子进程置于 ctx.lsp 之后，�
     },
     "prompt": {
       "type": "string",
-      "description": "The complete, self-contained task for the subagent. It does not share this conversation's context, so include everything it needs."
+      "description": "The complete, self-contained task for the subagent. It does not share this conversation's context, so include the task objective, necessary facts, current constraints and corrections, task boundaries, and expected results and evidence."
     }
   },
   "required": [
@@ -2677,12 +2684,12 @@ todo_write 是会话所有的状态；UI 将最新的 todo/write 事件渲染为
 
 脚本函数体提供以下钩子：
 
-- `agent(prompt, opts?): Promise<any>`：运行一个 subagent 直至完成。不提供 `opts.schema` 时，解析为子级最终文本；提供 `opts.schema` 时，它必须是以对象为根、且**只能**使用 type/properties/required/additionalProperties/items/enum/const/oneOf 的 JSON Schema，此时解析为通过校验的对象。子级失败时解析为 `null`，可使用 `.filter(Boolean)` 过滤。其他选项包括 `label`（显示名称）、`phase`（进度组），以及相互独立的 `provider`／`model` LLM（大语言模型）目标覆盖项。
-- `pipeline(items, ...stages): Promise<any[]>`：让每个条目分别经过各阶段，阶段之间**没有**屏障；多阶段工作优先使用它。每个阶段接收 `(prev, item, index)`。阶段异常会将该**条目**变为 `null`，并跳过它的剩余阶段。
-- `parallel(thunks): Promise<any[]>`：并发运行零参数函数并等待**全部**完成。它会形成屏障，仅当某个阶段确实需要汇总全部先前结果时使用。抛出异常的 thunk 解析为 `null`。
+- `agent(prompt, opts?): Promise<any>`：运行一个 subagent 直至完成。不提供 `opts.schema` 时，解析为子级最终文本；提供 `opts.schema` 时，它必须是以对象为根、且**只能**使用 type/properties/required/additionalProperties/items/enum/const/oneOf 的 JSON Schema，此时解析为通过校验的对象。子级失败时解析为 `null`；过滤前保留输入与结果的关联并处理失败项。其他选项包括 `label`（显示名称）、`phase`（进度组），以及相互独立的 `provider`／`model` LLM（大语言模型）目标覆盖项。仅在已获授权时覆盖模型或提供方，否则使用配置的默认项。
+- `pipeline(items, ...stages): Promise<any[]>`：让每个条目分别经过各阶段，阶段之间**没有**屏障；多阶段工作优先使用它。每个阶段接收 `(prev, item, index)`。普通阶段异常会将该**条目**变为 `null`，并跳过它的剩余阶段。阶段返回的 `null`（包括失败的 `agent()` 结果）会传给下一阶段；除非已验证恢复成功，否则需为原输入保留该失败记录。
+- `parallel(thunks): Promise<any[]>`：并发运行零参数函数并等待**全部**完成。它会形成屏障，仅当某个阶段确实需要汇总全部先前结果时使用。抛出普通异常的 thunk 解析为 `null`。
 - `phase(title)`：开始一个进度阶段；`log(message)`：说明进度；`args`：工具调用的 `args` 输入，原样提供。
 
-如果误用钩子（参数错误、未知选项、不受支持的 schema、触发上限），整个脚本会终止，而不会产生 `null`。脚本没有文件系统、网络、定时器或 Node.js API；具体工作由 agent 完成。
+如果误用钩子（参数错误、未知选项、不受支持的 schema、触发上限）或发生致命基础设施错误（包括子任务启动或接收结果失败），整个脚本会终止，而不会产生 `null`。脚本没有文件系统、网络、定时器或 Node.js API；具体工作由 agent 完成。
 
 ```json
 {
@@ -2695,15 +2702,15 @@ todo_write 是会话所有的状态；UI 将最新的 todo/write 事件渲染为
     "meta": {
       "type": "object",
       "description": "The workflow identity as plain JSON, not code.",
-      "additionalProperties": true,
+      "additionalProperties": false,
       "properties": {
         "name": {
           "type": "string",
-          "description": "Short kebab-case workflow name."
+          "description": "Non-empty workflow name; prefer short kebab-case."
         },
         "description": {
           "type": "string",
-          "description": "One-line description of what the workflow does."
+          "description": "Non-empty description of what the workflow does; prefer one line."
         },
         "whenToUse": {
           "type": "string",
@@ -2711,14 +2718,14 @@ todo_write 是会话所有的状态；UI 将最新的 todo/write 事件渲染为
         },
         "phases": {
           "type": "array",
-          "description": "Optional phase declarations matched by phase() calls.",
+          "description": "Optional phase descriptions for progress displays. phase() sets a label; it does not set model or provider routing.",
           "items": {
             "type": "object",
-            "additionalProperties": true,
+            "additionalProperties": false,
             "properties": {
               "title": {
                 "type": "string",
-                "description": "The phase title phase() calls match by exact string."
+                "description": "The non-empty phase title used as a progress label."
               },
               "detail": {
                 "type": "string",
@@ -2726,11 +2733,11 @@ todo_write 是会话所有的状态；UI 将最新的 todo/write 事件渲染为
               },
               "provider": {
                 "type": "string",
-                "description": "Optional provider override this phase is expected to use."
+                "description": "Expected provider for this phase; informational only and does not route agent() calls."
               },
               "model": {
                 "type": "string",
-                "description": "Optional model override this phase is expected to use."
+                "description": "Expected model for this phase; informational only and does not route agent() calls."
               }
             },
             "required": [
@@ -2751,7 +2758,7 @@ todo_write 是会话所有的状态；UI 将最新的 todo/write 事件渲染为
     },
     "run_in_background": {
       "type": "boolean",
-      "description": "Run as a background job: return a job id immediately instead of waiting; the return value arrives with the completion notice."
+      "description": "Run as a background job: return a job id immediately instead of waiting; read the return value with job_output after it finishes."
     }
   },
   "required": [
