@@ -1,6 +1,6 @@
 /** Boot the materialized target runtime without access to a user's Harness profile. */
 
-import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -91,7 +91,18 @@ import { readFile } from 'node:fs/promises'
 export function apply(ctx) {
   if (!(ctx instanceof Context)) throw new Error('desktop runtime: external plugin loaded another Cordis instance')
   ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: '/desktop-smoke',
-    handler(_request, response) { response.end('plugin route ready') } }))
+    handler(_request, response) {
+      try {
+        const ids = new Set(['avenlo-knowledge', 'ui-avenlo-knowledge'])
+        const knowledge = [...ctx.loader.entries()].filter(entry => ids.has(entry.options.id))
+          // The pinned Cordis publication erases the FiberState const enum.
+          .map(entry => ({ id: entry.options.id, name: entry.options.name, active: entry.fiber?.state === 2 }))
+        response.end(JSON.stringify({ knowledge, client: ctx.clientModules.clientPath('@deepseek-ai/dsh-client-ui-avenlo-knowledge') !== undefined }))
+      } catch (error) {
+        response.statusCode = 500
+        response.end(inspect(error, { depth: 2 }))
+      }
+    } }))
   ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: '/desktop-smoke-install',
     async handler(_request, response) {
       try {
@@ -135,7 +146,7 @@ export function apply(ctx) {
   }
 }
 `)
-    writeFileSync(join(plugin, 'bundle.yml'), '- insert:\n    - id: desktop-runtime-smoke-plugin\n      name: desktop-runtime-smoke-plugin\n      inject: [webServer, officeToPdf, skills, pluginManager]\n')
+    writeFileSync(join(plugin, 'bundle.yml'), '- insert:\n    - id: desktop-runtime-smoke-plugin\n      name: desktop-runtime-smoke-plugin\n      inject: [loader, webServer, officeToPdf, skills, pluginManager, clientModules]\n')
     cpSync(plugin, join(profile, 'node_modules', pluginName), { recursive: true })
     const manifest = JSON.parse(readFileSync(join(profile, 'package.json'), 'utf8')) as {
       dependencies?: Record<string, string>
@@ -156,7 +167,61 @@ export function apply(ctx) {
       throw new Error('desktop runtime: packaged frontend smoke failed')
     }
     const pluginResponse = await fetch(new URL('/desktop-smoke', ready.url), { headers: { cookie } })
-    if (await pluginResponse.text() !== 'plugin route ready') throw new Error('desktop runtime: plugin HTTP route failed')
+    const pluginBody = await pluginResponse.text()
+    if (!pluginResponse.ok || !pluginBody) {
+      throw new Error(`desktop runtime: package verification route returned HTTP ${pluginResponse.status}: ${pluginBody || 'empty body'}`)
+    }
+    const knowledge = JSON.parse(pluginBody) as {
+      knowledge: { id: string; name: string; active: boolean }[]
+      client: boolean
+    }
+    const expectedKnowledge = [
+      { id: 'avenlo-knowledge', name: '@deepseek-ai/dsh-avenlo-knowledge/raglite', active: true },
+      { id: 'ui-avenlo-knowledge', name: '@deepseek-ai/dsh-client-ui-avenlo-knowledge', active: true },
+    ]
+    if (!knowledge.client || JSON.stringify(knowledge.knowledge) !== JSON.stringify(expectedKnowledge)) {
+      throw new Error('desktop runtime: the default RAGLite Host and Client must both load from the packaged bundle')
+    }
+    const kbWorkspaceDir = join(home, 'kb-smoke-ws')
+    mkdirSync(kbWorkspaceDir, { recursive: true })
+    const kbWorkspace = realpathSync(kbWorkspaceDir)
+    const rpcCall = async <Value>(method: string, args: Record<string, unknown>): Promise<Value> => {
+      const rpcResponse = await fetch(new URL(`/api/${method}`, ready.url), {
+        method: 'POST',
+        headers: { cookie, 'content-type': 'application/json' },
+        body: JSON.stringify({ type: 'client-request', rpcId: `${method}-smoke`, method, payload: { args } }),
+      })
+      if (!rpcResponse.ok) throw new Error(`desktop runtime: ${method} returned HTTP ${rpcResponse.status}`)
+      const payload = await rpcResponse.json() as {
+        result: { ok: true; value: Value } | { ok: false; error: { message: string } }
+      }
+      if (!payload.result.ok) throw new Error(`desktop runtime: ${method} failed: ${payload.result.error.message}`)
+      return payload.result.value
+    }
+    const { workspace: kbWs } = await rpcCall<{ workspace: { workspaceId: string } }>('workspace/create', {
+      request: { path: kbWorkspace },
+    })
+    const uploadResponse = await fetch(new URL(`/api/avenlo/knowledge/upload?${new URLSearchParams({
+      workspaceId: kbWs.workspaceId,
+      name: 'desktop-smoke-guide.md',
+    })}`, ready.url), {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/octet-stream' },
+      body: Buffer.from('# Desktop Smoke\n\ndesktop_knowledge_worker_sentinel verified inside packaged runtime.\n', 'utf8'),
+      signal: AbortSignal.timeout(30_000),
+    })
+    const uploadResult = await uploadResponse.json() as { ok: boolean; value?: { file?: { status?: string } } }
+    if (!uploadResponse.ok || !uploadResult.ok || uploadResult.value?.file?.status !== 'indexed') {
+      throw new Error(`desktop runtime: knowledge upload failed: ${JSON.stringify(uploadResult)}`)
+    }
+    const searchResult = await rpcCall<{ hits: Array<{ path: string; snippet: string }> }>('avenloKnowledge/searchWorkspaceIndex', {
+      workspaceId: kbWs.workspaceId,
+      query: 'desktop_knowledge_worker_sentinel',
+    })
+    if (searchResult.hits.length !== 1 || searchResult.hits[0]?.path !== '.avenlo/knowledge/desktop-smoke-guide.md') {
+      throw new Error(`desktop runtime: packaged knowledge worker search failed: ${JSON.stringify(searchResult)}`)
+    }
+    console.log('desktop runtime: default RAGLite knowledge Host, Client, upload, and worker search passed')
     const installation = await fetch(new URL('/desktop-smoke-install', ready.url), {
       headers: { cookie }, signal: AbortSignal.timeout(120_000),
     })

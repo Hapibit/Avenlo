@@ -5,17 +5,88 @@ import { extname, resolve, sep } from 'node:path'
 const MIME: Readonly<Record<string, string>> = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.json': 'application/json',
-  '.woff2': 'font/woff2', '.png': 'image/png', '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2', '.png': 'image/png', '.ico': 'image/x-icon', '.wav': 'audio/wav',
+  '.mp3': 'audio/mpeg',
 }
 const BOOT = '<script>globalThis.__DSH_BOOT_READY__ = Promise.withResolvers()</script>'
+const APPLICATION_POLICY = [
+  "default-src 'self'",
+  // The packaged Cordis loader evaluates config expressions. Script resources remain limited to this origin.
+  "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
+  "style-src 'self' 'unsafe-inline'",
+  // CSP host expressions cannot match IPv6 literals. The Electron request gate restricts these socket schemes to the owned Host.
+  "connect-src 'self' ws: wss:",
+  "img-src 'self' blob: data: https: http:",
+  "media-src 'self' blob: data:",
+  "font-src 'self' data:",
+  "worker-src 'self' blob:",
+  "frame-src 'self' blob: data: about:",
+  "base-uri 'none'",
+  "object-src 'none'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+].join('; ')
+
+/** Options controlling static local web document responses. */
+export interface ServeWebDocumentOptions {
+  /** Whether to inject `__DSH_BOOT_READY__` into `/index.html` (default `true`). */
+  injectBootReady?: boolean
+}
+
+type ByteRangeResult =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'unsatisfiable' }
+  | { readonly kind: 'range'; readonly start: number; readonly end: number }
+
+const SINGLE_BYTE_RANGE_RE = /^bytes=(\d*)-(\d*)$/iu
+
+function parseSingleByteRange(header: string | null, total: number): ByteRangeResult {
+  if (header === null) return { kind: 'none' }
+  const trimmed = header.trim()
+  if (!/^bytes=/iu.test(trimmed)) return { kind: 'none' }
+  const match = SINGLE_BYTE_RANGE_RE.exec(trimmed)
+  if (match === null) {
+    // Multiple comma-separated ranges fall back to 200 full content per RFC 9110; malformed single range is 416.
+    return trimmed.includes(',') ? { kind: 'none' } : { kind: 'unsatisfiable' }
+  }
+  const startPart = match[1] ?? ''
+  const endPart = match[2] ?? ''
+  if (total <= 0 || (startPart === '' && endPart === '')) {
+    return { kind: 'unsatisfiable' }
+  }
+  if (startPart === '') {
+    const suffix = Number(endPart)
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return { kind: 'unsatisfiable' }
+    const start = Math.max(0, total - suffix)
+    return { kind: 'range', start, end: total - 1 }
+  }
+  const start = Number(startPart)
+  if (!Number.isSafeInteger(start) || start < 0 || start >= total) {
+    return { kind: 'unsatisfiable' }
+  }
+  if (endPart === '') {
+    return { kind: 'range', start, end: total - 1 }
+  }
+  const requestedEnd = Number(endPart)
+  if (!Number.isSafeInteger(requestedEnd) || requestedEnd < start) {
+    return { kind: 'unsatisfiable' }
+  }
+  return { kind: 'range', start, end: Math.min(requestedEnd, total - 1) }
+}
 
 /**
  * Read an application-owned static asset; the index waits for asynchronous Host injections.
+ * Supports `Content-Length`, `Accept-Ranges: bytes`, and single-interval HTTP `Range` (`206`/`416`).
  * @param request - Local application request.
  * @param root - Packaged Web dist directory.
- * @returns Static response, or a missing/invalid path response.
+ * @param options - Optional HTML boot-injection controls.
+ * @returns Static response, or a missing/invalid/range-error response.
  */
-export async function serveWebDocument(request: Request, root: string): Promise<Response> {
+export async function serveWebDocument(
+  request: Request,
+  root: string,
+  options?: ServeWebDocumentOptions,
+): Promise<Response> {
   if (!['GET', 'HEAD'].includes(request.method)) return new Response(null, { status: 405 })
   const url = new URL(request.url)
   let pathname: string
@@ -28,10 +99,44 @@ export async function serveWebDocument(request: Request, root: string): Promise<
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return new Response(null, { status: 404 })
     throw error
   }
-  const content = pathname === '/' || pathname === '/index.html'
-    ? body.toString().replace('<head>', '<head>' + BOOT) : new Uint8Array(body)
-  return new Response(request.method === 'HEAD' ? null : content, {
-    headers: { 'content-type': MIME[extname(target)] ?? 'application/octet-stream' },
+  const ext = extname(target).toLowerCase()
+  const injectBootReady = options?.injectBootReady !== false
+  const payload: Uint8Array = injectBootReady && (pathname === '/' || pathname === '/index.html')
+    ? Buffer.from(body.toString().replace('<head>', '<head>' + BOOT), 'utf8')
+    : new Uint8Array(body)
+  const total = payload.byteLength
+  const baseHeaders: Record<string, string> = {
+    'content-type': MIME[ext] ?? 'application/octet-stream',
+    'accept-ranges': 'bytes',
+    ...(ext === '.html' ? { 'content-security-policy': APPLICATION_POLICY } : {}),
+  }
+  const parsedRange = parseSingleByteRange(request.headers.get('range'), total)
+  if (parsedRange.kind === 'unsatisfiable') {
+    return new Response(null, {
+      status: 416,
+      headers: {
+        ...baseHeaders,
+        'content-range': `bytes */${String(total)}`,
+        'content-length': '0',
+      },
+    })
+  }
+  if (parsedRange.kind === 'range') {
+    const slice = payload.subarray(parsedRange.start, parsedRange.end + 1)
+    return new Response(request.method === 'HEAD' ? null : new Uint8Array(slice), {
+      status: 206,
+      headers: {
+        ...baseHeaders,
+        'content-length': String(slice.byteLength),
+        'content-range': `bytes ${String(parsedRange.start)}-${String(parsedRange.end)}/${String(total)}`,
+      },
+    })
+  }
+  return new Response(request.method === 'HEAD' ? null : new Uint8Array(payload), {
+    headers: {
+      ...baseHeaders,
+      'content-length': String(total),
+    },
   })
 }
 

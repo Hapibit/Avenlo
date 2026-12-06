@@ -20,7 +20,7 @@ Function un.CleanData
   ${IfNot} ${Errors}
     Return
   ${EndIf}
-  ; Only a DSH_HOME published as a Windows environment variable is visible here.
+  ; Inherited DSH_HOME protects even an uninitialized home. The helper also checks on-disk profile markers.
   ReadEnvStr $UnHome DSH_HOME
   ClearErrors
   StrCpy $UnTarget "$APPDATA\${PRODUCT_FILENAME}"

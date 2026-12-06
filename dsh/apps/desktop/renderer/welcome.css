@@ -14,11 +14,14 @@ body {
   --dsw-alias-border-l2: #0000001a;
   --dsw-alias-border-l4: #00000029;
   --dsw-alias-label-caption: #adb2b8;
+  --dsw-alias-state-business-primary: #4176e6;
+  --dsw-alias-state-error-primary: #ec1313;
   --welcome-tint: var(--dsw-desktop-window-tint);
   --ds-transition-duration: 0.2s;
   --ds-transition-duration-slow: 0.3s;
   --ds-ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
-  --dsw-font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --dsw-font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
+    'Hiragino Sans GB', 'Microsoft YaHei', 'Helvetica Neue', Helvetica, Arial, sans-serif;
   --dsw-font-family-brand: 'Montserrat', var(--dsw-font-family);
 }
 
@@ -34,6 +37,8 @@ body {
     --dsw-alias-border-l2: #ffffff1f;
     --dsw-alias-border-l4: #ffffff33;
     --dsw-alias-label-caption: #81858c;
+    --dsw-alias-state-business-primary: #7aaaff;
+    --dsw-alias-state-error-primary: #f25a5a;
   }
 }
 
@@ -66,7 +71,7 @@ body {
   background: var(--welcome-tint);
   color: var(--dsw-alias-label-primary);
   font-family: var(--dsw-font-family-brand);
-  font-weight: 300;
+  font-weight: 400;
   user-select: none;
   -webkit-font-smoothing: antialiased;
 }
@@ -104,12 +109,13 @@ body {
 
 .tagline {
   margin: 0;
+  max-width: 100%;
   color: var(--dsw-alias-label-secondary);
   font-size: 24px;
-  font-weight: 300;
+  font-weight: 400;
   line-height: 40px;
   text-align: center;
-  white-space: nowrap;
+  text-wrap: balance;
 }
 
 .tagline h1,
@@ -148,8 +154,8 @@ body {
   justify-content: center;
   height: 44px;
   padding: 8px 16px;
-  border: 1px solid transparent;
-  border-radius: 10px;
+  border: 0.5px solid transparent;
+  border-radius: 12px;
   font-family: var(--dsw-font-family);
   font-size: 14px;
   font-weight: 500;
@@ -170,7 +176,7 @@ body {
 }
 
 .actions button:focus-visible {
-  outline: 2px solid var(--dsw-alias-label-primary);
+  outline: 2px solid var(--dsw-alias-state-business-primary);
   outline-offset: 3px;
 }
 
@@ -204,7 +210,7 @@ body {
   background: transparent;
   color: var(--dsw-alias-label-secondary);
   font-family: var(--dsw-font-family-brand);
-  font-weight: 300;
+  font-weight: 400;
   font-size: 14px;
   line-height: 20px;
 }
@@ -235,6 +241,8 @@ body {
   align-items: center;
   gap: 40px;
   width: 440px;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .key-heading {
@@ -248,18 +256,18 @@ body {
 .key-heading h1 {
   margin: 0;
   font-size: 20px;
-  font-weight: 400;
+  font-weight: 500;
   line-height: 32px;
-  letter-spacing: 0.01em;
+  letter-spacing: normal;
 }
 
 .key-heading p {
   margin: 0;
   color: var(--dsw-alias-label-secondary);
   font-size: 16px;
-  font-weight: 300;
-  line-height: 22px;
-  letter-spacing: 0.02em;
+  font-weight: 400;
+  line-height: 24px;
+  letter-spacing: normal;
 }
 
 .key-field {
@@ -273,7 +281,7 @@ body {
   width: 100%;
   height: 48px;
   padding: 7px 14px;
-  border: 1px solid var(--dsw-alias-border-l4);
+  border: 0.5px solid var(--dsw-alias-border-l4);
   border-radius: 12px;
   outline: none;
   background: transparent;
@@ -286,7 +294,7 @@ body {
 }
 
 .key-field input:focus {
-  border-color: var(--dsw-alias-brand-primary);
+  border-color: var(--dsw-alias-state-business-primary);
 }
 
 .key-field input::placeholder {
@@ -299,7 +307,7 @@ body {
   top: 100%;
   width: 100%;
   margin: 8px 0 0;
-  color: var(--dsw-alias-label-primary);
+  color: var(--dsw-alias-state-error-primary);
   font-size: 14px;
   line-height: 22px;
 }
@@ -314,12 +322,12 @@ body {
 }
 
 .auth-expired { gap: 12px; padding-top: 28px; }
-#auth-status { font-size: 20px; line-height: 24px; font-weight: 400; letter-spacing: normal; }
-.auth-expired p { line-height: 16px; letter-spacing: normal; }
+#auth-status { font-size: 20px; line-height: 28px; font-weight: 500; letter-spacing: normal; }
+.auth-expired p { line-height: 24px; letter-spacing: normal; }
 
 
 .auth-waiting { gap: 12px; padding-top: 28px; }
-.auth-waiting p { line-height: 16px; letter-spacing: normal; }
+.auth-waiting p { line-height: 24px; letter-spacing: normal; }
 .auth-waiting .copy-link {
   margin-top: 20px;
   padding: 0;

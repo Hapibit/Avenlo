@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { resolveDesktopPaths } from '../src/paths.ts'
 import { DesktopProjectManager } from '../src/project-manager.ts'
-import { readProfilePlugins } from '@deepseek-ai/dsh-app-boot'
+import { composeEntries, loadProfileDirectory, readProfileManifest, readProfilePlugins } from '@deepseek-ai/dsh-app-boot'
 import { runtimeFixture } from './runtime-fixture.ts'
 
 const roots: string[] = []
@@ -75,6 +75,35 @@ describe('desktop external plugin profile', () => {
     expect(lstatSync(path).isDirectory()).toBe(true)
     expect(lstatSync(join(profile, 'node_modules/plugin')).isDirectory()).toBe(true)
   })
+
+  it('opens an existing Desktop profile with its recognizable legacy knowledge settings in the new bundle', async () => {
+    const { manager } = setup()
+    const knowledge = '@deepseek-ai/dsh-avenlo-knowledge'
+    const modules = join(manager.runtime.dsh, 'node_modules')
+    const anchor = join(modules, '@deepseek-ai/dsh', 'package.json')
+    const profile = manager.paths.profile
+    mkdirSync(profile, { recursive: true })
+    writeFileSync(join(profile, 'package.json'), JSON.stringify({
+      name: 'dsh-profile-desktop', private: true, dependencies: {},
+      dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'] } },
+    }))
+    const previous = '- id: avenlo-knowledge\n  config: { localEmbedding: {} }\n'
+    writeFileSync(join(profile, 'cordis.patch.yml'), previous)
+    writeFileSync(join(modules, knowledge, 'bundle.yml'), JSON.stringify([{ insert: [
+      { id: 'avenlo-knowledge', name: `${knowledge}/raglite` },
+      { id: 'ui-avenlo-knowledge', name: '@deepseek-ai/dsh-client-ui-avenlo-knowledge' },
+    ] }]))
+
+    await manager.applyRelease()
+    const loaded = loadProfileDirectory('dsh', profile, anchor)
+    const rows = composeEntries([...loaded.layers.map(layer => layer.patches), loaded.patches])
+    expect(rows.map(row => [row.id, row.name])).toEqual([
+      ['avenlo-knowledge', `${knowledge}/raglite`],
+      ['ui-avenlo-knowledge', '@deepseek-ai/dsh-client-ui-avenlo-knowledge'],
+    ])
+    expect(readProfileManifest('dsh', profile).version).toBe('1.0.0')
+    expect(readFileSync(loaded.patchPath, 'utf8')).toBe(previous)
+  })
   it('reuses plugin files without scanning manifests and can disable them', async () => {
     const { manager } = setup()
     await manager.applyRelease()
@@ -122,6 +151,7 @@ describe('desktop external plugin profile', () => {
     expect(manifest.dependencies.plugin).toBe('1.0.0')
     expect(manifest.dsh.profile.bundles).not.toContain('plugin')
     expect(manifest.dsh.profile.bundles).toContain('@deepseek-ai/dsh-web-app')
+    expect(manifest.dsh.profile.bundles).toContain('@deepseek-ai/dsh-avenlo-knowledge')
     await manager.applyRelease()
     expect(readFileSync(patch, 'utf8')).toContain('[]')
   })

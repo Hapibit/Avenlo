@@ -3,6 +3,7 @@ import type { AfterPackContext, BeforePackContext } from 'app-builder-lib'
 /** Electron-builder fields asserted by the Desktop release tests. */
 export interface DesktopElectronBuilderConfig {
   readonly appId: string
+  readonly productName: string
   readonly artifactName: string
   readonly protocols: readonly [{ readonly name: 'DeepSeek Harness'; readonly schemes: readonly ['dsh'] }]
   readonly directories: {
@@ -47,7 +48,7 @@ export interface DesktopElectronBuilderConfig {
     readonly oneClick: false
     readonly perMachine: false
     readonly allowElevation: false
-    readonly allowToChangeInstallationDirectory: false
+    readonly allowToChangeInstallationDirectory: true
     readonly installerLanguages: readonly ['en_US', 'zh_CN']
   }
   readonly beforeBuild: () => Promise<boolean>

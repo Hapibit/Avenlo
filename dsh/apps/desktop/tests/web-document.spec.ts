@@ -19,6 +19,16 @@ it('serves the Web entry and assets without starting or contacting a Host', asyn
   const fetch = vi.fn()
   vi.stubGlobal('fetch', fetch)
   const response = await serveWebDocument(new Request('dsh-app://app/'), root)
+  const policy = response.headers.get('content-security-policy')
+  expect(policy).toContain("object-src 'none'")
+  // Cordis evaluates loader configuration in the application document during startup.
+  expect(policy?.split('; ').find(directive => directive.startsWith('script-src ')))
+    .toBe("script-src 'self' 'unsafe-inline' 'unsafe-eval'")
+  expect(policy).toContain("connect-src 'self' ws: wss:")
+  const frameSrc = policy?.split('; ').find(directive => directive.startsWith('frame-src '))
+  expect(frameSrc).toBe("frame-src 'self' blob: data: about:")
+  expect(frameSrc).not.toContain('https:')
+  expect(frameSrc).not.toContain('http:')
   const html = await response.text()
   expect(html.indexOf('Promise.withResolvers()')).toBeLessThan(html.indexOf('assets/entry.js'))
   expect(await (await serveWebDocument(new Request('dsh-app://app/assets/entry.js'), root)).text()).toContain('entryLoaded')
@@ -85,4 +95,91 @@ it('refuses another page origin without forwarding its request', async () => {
   const response = await forwardWebRequest(new Request('dsh-app://app/api/read', { headers: { origin: 'https://other.example' } }), 'http://127.0.0.1:1234/', 'session=owned')
   expect(response.status).toBe(403)
   expect(fetch).not.toHaveBeenCalled()
+})
+
+it('can omit inline boot injection for strict script-src self documents such as pet.html', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'desktop-pet-web-'))
+  roots.push(root)
+  await writeFile(join(root, 'index.html'), '<html><head><title>Pet</title></head><body><script src="pet.js"></script></body></html>')
+
+  const noBoot = await serveWebDocument(new Request('dsh-app://pet/index.html'), root, { injectBootReady: false })
+  const noBootHtml = await noBoot.text()
+  expect(noBootHtml).not.toContain('Promise.withResolvers')
+  expect(noBootHtml).not.toContain('<script>')
+
+  const withBoot = await serveWebDocument(new Request('dsh-app://app/index.html'), root)
+  expect(await withBoot.text()).toContain('Promise.withResolvers')
+})
+
+it('serves .mp3 assets with audio/mpeg, Accept-Ranges, Content-Length, and single-interval 206/416 Range responses', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'desktop-mp3-'))
+  roots.push(root)
+  const audioBytes = Uint8Array.from([0x49, 0x44, 0x33, 0x04, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05])
+  await writeFile(join(root, 'tap-1.mp3'), audioBytes)
+
+  const full = await serveWebDocument(new Request('dsh-app://pet/tap-1.mp3'), root)
+  expect(full.status).toBe(200)
+  expect(full.headers.get('content-type')).toBe('audio/mpeg')
+  expect(full.headers.get('accept-ranges')).toBe('bytes')
+  expect(full.headers.get('content-length')).toBe(String(audioBytes.byteLength))
+  expect(new Uint8Array(await full.arrayBuffer())).toEqual(audioBytes)
+
+  const closedRange = await serveWebDocument(
+    new Request('dsh-app://pet/tap-1.mp3', { headers: { range: 'bytes=2-5' } }),
+    root,
+  )
+  expect(closedRange.status).toBe(206)
+  expect(closedRange.headers.get('content-type')).toBe('audio/mpeg')
+  expect(closedRange.headers.get('accept-ranges')).toBe('bytes')
+  expect(closedRange.headers.get('content-range')).toBe('bytes 2-5/10')
+  expect(closedRange.headers.get('content-length')).toBe('4')
+  expect(new Uint8Array(await closedRange.arrayBuffer())).toEqual(audioBytes.slice(2, 6))
+
+  const openRange = await serveWebDocument(
+    new Request('dsh-app://pet/tap-1.mp3', { headers: { range: 'bytes=7-' } }),
+    root,
+  )
+  expect(openRange.status).toBe(206)
+  expect(openRange.headers.get('content-range')).toBe('bytes 7-9/10')
+  expect(openRange.headers.get('content-length')).toBe('3')
+  expect(new Uint8Array(await openRange.arrayBuffer())).toEqual(audioBytes.slice(7))
+
+  const suffixRange = await serveWebDocument(
+    new Request('dsh-app://pet/tap-1.mp3', { headers: { range: 'bytes=-3' } }),
+    root,
+  )
+  expect(suffixRange.status).toBe(206)
+  expect(suffixRange.headers.get('content-range')).toBe('bytes 7-9/10')
+  expect(new Uint8Array(await suffixRange.arrayBuffer())).toEqual(audioBytes.slice(7))
+
+  const headRange = await serveWebDocument(
+    new Request('dsh-app://pet/tap-1.mp3', { method: 'HEAD', headers: { range: 'bytes=0-3' } }),
+    root,
+  )
+  expect(headRange.status).toBe(206)
+  expect(headRange.headers.get('content-range')).toBe('bytes 0-3/10')
+  expect(headRange.headers.get('content-length')).toBe('4')
+  expect((await headRange.arrayBuffer()).byteLength).toBe(0)
+
+  const clampedRange = await serveWebDocument(
+    new Request('dsh-app://pet/tap-1.mp3', { headers: { range: 'bytes=8-99' } }),
+    root,
+  )
+  expect(clampedRange.status).toBe(206)
+  expect(clampedRange.headers.get('content-range')).toBe('bytes 8-9/10')
+  expect(new Uint8Array(await clampedRange.arrayBuffer())).toEqual(audioBytes.slice(8))
+
+  const outOfBounds = await serveWebDocument(
+    new Request('dsh-app://pet/tap-1.mp3', { headers: { range: 'bytes=10-12' } }),
+    root,
+  )
+  expect(outOfBounds.status).toBe(416)
+  expect(outOfBounds.headers.get('content-range')).toBe('bytes */10')
+
+  const reversedRange = await serveWebDocument(
+    new Request('dsh-app://pet/tap-1.mp3', { headers: { range: 'bytes=6-3' } }),
+    root,
+  )
+  expect(reversedRange.status).toBe(416)
+  expect(reversedRange.headers.get('content-range')).toBe('bytes */10')
 })

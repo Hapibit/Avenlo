@@ -1,6 +1,13 @@
 /** Types for the pinned NSIS directory installation adapter. */
 
 /**
+ * Use the custom welcome page as the sole directory selector.
+ * @param source Pinned upstream assistedInstaller.nsh contents.
+ * @returns Assisted flow with the progress, finish and uninstall pages preserved.
+ */
+export function directoryInstallerPages(source: string): string
+
+/**
  * Replace payload installation while preserving registration and uninstall UI.
  * @param source Pinned electron-builder installSection.nsh contents.
  * @returns Section with staged directory replacement.

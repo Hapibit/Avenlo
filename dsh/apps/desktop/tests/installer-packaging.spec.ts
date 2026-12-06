@@ -3,12 +3,38 @@ import { readFileSync } from 'node:fs'
 import { Arch, Platform } from 'electron-builder'
 import { Packager } from 'app-builder-lib'
 import { describe, expect, it, vi } from 'vitest'
+import { directoryInstallerPages } from '../scripts/windows-directory-installer.mjs'
 
 const { execute } = vi.hoisted(() => ({ execute: vi.fn(async () => undefined) }))
 vi.mock('node:child_process', async (importOriginal) => {
   const original = await importOriginal<typeof import('node:child_process')>()
   const { promisify } = await import('node:util')
   return { ...original, execFile: Object.assign(vi.fn(), { [promisify.custom]: execute }) }
+})
+
+it('uses the custom welcome directory selection and goes directly to the progress page', () => {
+  const source = readFileSync(new URL('../node_modules/app-builder-lib/templates/nsis/assistedInstaller.nsh', import.meta.url), 'utf8')
+  const pages = directoryInstallerPages(source)
+  expect(pages).not.toContain('MUI_PAGE_DIRECTORY')
+  expect(pages).not.toContain('instFilesPre')
+  expect(pages.indexOf('!insertmacro customWelcomePage')).toBeGreaterThanOrEqual(0)
+  expect(pages.indexOf('!insertmacro customWelcomePage')).toBeLessThan(pages.indexOf('!insertmacro customPageAfterChangeDir'))
+  expect(pages.indexOf('!insertmacro customPageAfterChangeDir')).toBeLessThan(pages.indexOf('!insertmacro MUI_PAGE_INSTFILES'))
+  expect(pages.indexOf('!insertmacro MUI_PAGE_INSTFILES')).toBeLessThan(pages.indexOf('!insertmacro customFinishPage'))
+  expect(pages).toContain('!insertmacro MUI_UNPAGE_INSTFILES')
+  expect(pages).toContain('ReadRegStr $perUserInstallationFolder')
+  expect(directoryInstallerPages(source.replaceAll('\n', '\r\n'))).toBe(pages)
+  expect(() => directoryInstallerPages(source.replace('!insertmacro MUI_PAGE_DIRECTORY', ''))).toThrow('template changed')
+})
+
+it('offers an application subfolder when browsing to a drive root and still validates the selected path', () => {
+  const pages = readFileSync(new URL('../installer/pages.nsh', import.meta.url), 'utf8')
+  const browse = pages.split('Function InstallerBrowsePath')[1]?.split('FunctionEnd')[0] ?? ''
+  expect(browse).toContain('StrLen $1 $0')
+  expect(browse).toContain('StrCpy $0 "$0${APP_FILENAME}"')
+  expect(browse).toContain('Call InstallerValidateEditedPath')
+  const leave = pages.split('Function InstallerWelcomeLeave')[1]?.split('FunctionEnd')[0] ?? ''
+  expect(leave).toContain('Call InstallerPreflight')
 })
 
 describe('installer preparation preserves application dependencies', () => {
@@ -74,7 +100,36 @@ describe('installer preparation preserves application dependencies', () => {
       DSH_DESKTOP_TARGET_ARCH: 'x64',
       DSH_DESKTOP_UNSIGNED: '1',
     }, 'win32', 'x64')
-    expect(config.artifactName).toBe('deepseek-harness-${version}-${os}-${arch}-unsigned.${ext}')
+    expect(config.artifactName).toBe('Avenlo-${version}-${os}-${arch}-unsigned.${ext}')
+    expect(config.productName).toBe('Avenlo')
+    expect(config.protocols).toEqual([{ name: 'Avenlo', schemes: ['dsh'] }])
+    expect(config.mac.extendInfo).toEqual({
+      CFBundleLocalizations: ['en', 'zh_CN'],
+      NSMicrophoneUsageDescription: 'Avenlo uses your microphone to transcribe speech into message drafts.',
+    })
+    expect(config.nsis.allowToChangeInstallationDirectory).toBe(true)
+    const overridden = createElectronBuilderConfig({
+      DSH_DESKTOP_APP_ID: 'com.example.installer',
+      DSH_DESKTOP_PRODUCT_NAME: 'Custom Avenlo Build',
+      DSH_DESKTOP_MANDATORY_UPDATE_TEST_ORIGIN: 'https://policy.example.com',
+      DSH_DESKTOP_MANDATORY_UPDATE_CONFIG: JSON.stringify({ allowedAuthOrigins: ['https://login.example.com'] }),
+      DSH_DESKTOP_TARGET_PLATFORM: 'win32',
+      DSH_DESKTOP_TARGET_ARCH: 'x64',
+      DSH_DESKTOP_UNSIGNED: '1',
+    }, 'win32', 'x64')
+    expect(overridden.productName).toBe('Custom Avenlo Build')
+  })
+
+  it('ships third-party notices covering dsh-pet MIT code and CC BY-NC-SA 4.0 character assets', () => {
+    const notices = readFileSync(new URL('../THIRD_PARTY_NOTICES.md', import.meta.url), 'utf8')
+    expect(notices).toContain('PC2005-cloud/dsh-pet')
+    expect(notices).toContain('0.4.7')
+    expect(notices).toContain('MIT')
+    expect(notices).toContain('CC BY-NC-SA 4.0')
+    expect(notices).toContain('上善无形')
+    expect(notices).toContain('溟月')
+    expect(notices).toContain('ZipZipPipe')
+    expect(notices).not.toContain('click-duck.wav')
   })
 
   it('packages every preload entry point the shell loads', async () => {

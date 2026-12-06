@@ -61,6 +61,7 @@ const harness = await vi.hoisted(async () => {
     environment: { ...base, DSH_TEST_LOGIN_SHELL: 'login' }, failures: [{ shell: '/account/shell', reason: 'timeout' }],
   })
   const loginShell = vi.fn((base: NodeJS.ProcessEnv, _config: unknown, _options: { signal?: AbortSignal }) => readLoginShell(base))
+  const readLocalePreference = vi.fn(async (): Promise<string | null> => null)
   const updateCheck = vi.fn(async (_manual?: boolean): Promise<DesktopUpdateState> => updateState)
   const updateDownload = vi.fn(async (_version: string): Promise<DesktopUpdateState> => updateState)
   const updateInstall = vi.fn(async (_version: string): Promise<DesktopUpdateState> => updateState)
@@ -159,6 +160,7 @@ const harness = await vi.hoisted(async () => {
     getVersion: () => '1.0.0',
     getAppPath: (): string => 'desktop-test-app',
     setAppLogsPath: vi.fn(),
+    commandLine: { appendSwitch: vi.fn() },
     getPath: vi.fn<(name: string) => string>(),
     setAboutPanelOptions: vi.fn<(options: Electron.AboutPanelOptionsOptions) => void>(),
     requestSingleInstanceLock: () => true,
@@ -193,7 +195,7 @@ const harness = await vi.hoisted(async () => {
     failWindow(error: Error) { windowFailure = error },
     windows, hosts, handlers, app, FakeWindow, FakeHost, powerMonitor, nativeTheme, analytics,
     trays, FakeTray, backgroundNotice, shellDialog,
-    menu, popup, socketHeaders: vi.fn(), loginShell, readLoginShell, updateCheck, updateDownload, updateInstall,
+    menu, popup, socketHeaders: vi.fn(), loginShell, readLoginShell, readLocalePreference, updateCheck, updateDownload, updateInstall,
     platformDispose,
     platformCloseAndWait,
 
@@ -250,6 +252,7 @@ const harness = await vi.hoisted(async () => {
       prepareUpdate = undefined
       publishUpdate = undefined
       updateState = { phase: 'idle' }
+      readLocalePreference.mockReset().mockImplementation(async () => null)
       updateCheck.mockReset().mockImplementation(async () => updateState)
       loginShell.mockReset().mockImplementation(base => readLoginShell(base))
       updateDownload.mockReset().mockImplementation(async () => updateState)
@@ -295,6 +298,14 @@ vi.mock('electron', () => ({
   } },
   protocol: { registerSchemesAsPrivileged: vi.fn(), handle: harness.protocolHandle },
   powerMonitor: harness.powerMonitor,
+  screen: {
+    on: vi.fn(),
+    removeListener: vi.fn(),
+    getAllDisplays: () => [{ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1080 } }],
+    getDisplayMatching: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }),
+    getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }),
+    getCursorScreenPoint: () => ({ x: -10000, y: -10000 }),
+  },
   Tray: harness.FakeTray,
   nativeImage: { createFromPath: (path: string) => ({ path }) },
 }))
@@ -364,7 +375,7 @@ vi.mock('../src/welcome-backend.ts', () => ({
   connectDesktopWelcome: async () => ({
     analyticsEnabled: async () => harness.analyticsEnabled,
     report: harness.analytics,
-    readLocalePreference: async () => null,
+    readLocalePreference: harness.readLocalePreference,
     read: async (): Promise<unknown> => (await harness.hosts.at(-1)!.fetch()).json() as Promise<unknown>,
     save: async () => ({ ok: true }),
     account: { watch: harness.watchAccount, state: async () => ({ status: 'signed-out', attempt: null }) },
@@ -542,10 +553,24 @@ describe('desktop main startup', () => {
     await readyForUpdate()
     const submenu = applicationMenuItems()
     const options = harness.app.setAboutPanelOptions.mock.calls[0]![0]
-    const expected = JSON.parse(readFileSync(new URL('./expected/about-panel.json', import.meta.url), 'utf8')) as Record<string, unknown>
+    const zh = locale === 'zh-CN'
     const [about, separator] = submenu
-    expect({ menu: [{ label: about!.label, role: about!.role }, separator], options: { ...options, iconPath: '<app icon>' } })
-      .toEqual(expected[`${platform}:${locale}`])
+    expect({
+      menu: [{ label: about!.label, ...(about!.role === undefined ? {} : { role: about!.role }) }, separator],
+      options: { ...options, iconPath: '<app icon>' },
+    }).toEqual({
+      menu: [
+        { label: zh ? '关于 Avenlo' : 'About Avenlo', ...(platform === 'darwin' ? { role: 'about' } : {}) },
+        { type: 'separator' },
+      ],
+      options: {
+        applicationName: 'Avenlo',
+        applicationVersion: '1.0.0',
+        version: '',
+        copyright: '',
+        iconPath: '<app icon>',
+      },
+    })
     expect(options.iconPath).toBe(packaged ? join('desktop-test-resources', 'icon.png')
       : join('desktop-test-app', 'resources', 'icon-windows.png'))
     if (platform !== 'win32') { expect(about!.click).toBeUndefined(); return }
@@ -553,9 +578,8 @@ describe('desktop main startup', () => {
     harness.dialog.showMessageBox.mockResolvedValueOnce({ response: 0 })
     ;(about!.click as () => void)()
     await vi.advanceTimersByTimeAsync(0)
-    const zh = locale === 'zh-CN'
     expect(harness.dialog.showMessageBox).toHaveBeenLastCalledWith(expect.objectContaining({
-      type: 'info', title: zh ? '关于 DeepSeek Harness' : 'About DeepSeek Harness', message: 'DeepSeek Harness',
+      type: 'info', title: zh ? '关于 Avenlo' : 'About Avenlo', message: 'Avenlo',
       detail: zh ? '版本 V1.0.0' : 'Version V1.0.0', buttons: [zh ? '确定' : 'OK'], cancelId: 0,
     }))
     // A dialog that cannot open is logged, not surfaced as an unhandled rejection.
@@ -826,6 +850,7 @@ describe('desktop main startup', () => {
     await import('../src/main.ts')
     await harness.preparing.promise
     const window = harness.windows[0]!
+    expect(window.options).toMatchObject({ title: 'Avenlo' })
     expect(window.urls).toEqual(['dsh-app://app/'])
     if (platform === 'darwin') {
       expect(window.options).toMatchObject({ titleBarStyle: 'hiddenInset', vibrancy: 'sidebar', backgroundColor: '#00000000' })
@@ -973,7 +998,7 @@ describe('desktop main startup', () => {
     expect(() => handler(event, 'application', NaN, 34)).toThrow('invalid popup request')
     const application = handler(event, 'application', 48, 34)
     expect(harness.menu.buildFromTemplate.mock.lastCall![0].map(item => item.label ?? item.type)).toEqual([
-      '关于 DeepSeek Harness', 'separator', '检查更新…', '管理 dsh 命令…', 'separator', '退出',
+      '关于 Avenlo', 'separator', '检查更新…', '管理 dsh 命令…', 'separator', '退出',
     ])
     expect(harness.popup.mock.lastCall![0]).toMatchObject({ window, x: 48, y: 34 })
     expect(harness.popup.mock.lastCall![0].callback).toBeTypeOf('function')
@@ -1028,40 +1053,51 @@ describe('desktop main startup', () => {
         item.role === 'hide' || item.role === 'hideOthers' || item.role === 'unhide' || item.role === 'quit'
         || item.label === en.checkUpdatesMenu || item.label === zh.checkUpdatesMenu
         || item.label === en.cliCommandMenu || item.label === zh.cliCommandMenu)
-      await expect(JSON.stringify(commands, null, 2) + '\n')
-        .toMatchFileSnapshot(`./expected/application-menu-${locale}.json`)
+      const isZh = locale === 'zh-CN'
+      expect(JSON.parse(JSON.stringify(commands))).toEqual([
+        { label: isZh ? '检查更新…' : 'Check for Updates…' },
+        { label: isZh ? '管理 dsh 命令…' : 'Manage dsh Command…' },
+        { role: 'hide', label: isZh ? '隐藏 Avenlo' : 'Hide Avenlo' },
+        { role: 'hideOthers', label: isZh ? '隐藏其他' : 'Hide Others' },
+        { role: 'unhide', label: isZh ? '显示全部' : 'Show All' },
+        { role: 'quit', label: isZh ? '退出 Avenlo' : 'Quit Avenlo' },
+      ])
       expect(harness.app.name).toBe('@deepseek-ai/dsh-desktop')
     } finally { harness.app.name = originalName }
   })
 
-  it.each(['http:', 'https:'] as const)('attaches %s Host socket credentials only to the owned application origin and window', async (protocol) => {
-    await import('../src/main.ts')
-    await harness.preparing.promise
-    harness.prepared.resolve()
-    await harness.hostStarted.promise
-    harness.hosts[0]!.url = `${protocol}//127.0.0.1:3080/?token=test`
-    harness.hosts[0]!.ready.resolve()
-    await Promise.resolve(invoke(DESKTOP_IPC.boot))
-    const handler = harness.socketHeaders.mock.calls[0]![1] as (
-      details: { url: string; webContentsId: number; requestHeaders: Record<string, string> },
-      callback: (result: unknown) => void,
-    ) => void
-    const callback = vi.fn()
-    const socketProtocol = protocol === 'https:' ? 'wss:' : 'ws:'
-    const details = { url: `${socketProtocol}//127.0.0.1:3080/api/remote.mux`, webContentsId: 42, requestHeaders: { Origin: 'dsh-app://app' } }
-    handler(details, callback)
-    expect(callback).toHaveBeenLastCalledWith({ requestHeaders: {
-      origin: `${protocol}//127.0.0.1:3080`, cookie: 'test-cookie', 'sec-fetch-site': 'same-origin',
-    } })
-    handler({ ...details, requestHeaders: { Origin: 'https://other.example' } }, callback)
-    expect(callback).toHaveBeenLastCalledWith({ cancel: true })
-    handler({ ...details, webContentsId: 43 }, callback)
-    expect(callback).toHaveBeenLastCalledWith({})
-    handler({ ...details, url: `${socketProtocol}//127.0.0.1:9999/api/remote.mux` }, callback)
-    expect(callback).toHaveBeenLastCalledWith({})
-    handler({ ...details, url: `${socketProtocol === 'wss:' ? 'ws:' : 'wss:'}//127.0.0.1:3080/api/remote.mux` }, callback)
-    expect(callback).toHaveBeenLastCalledWith({})
-  })
+  it.each([['http:', '127.0.0.1'], ['https:', '127.0.0.1'], ['http:', '[::1]']] as const)(
+    'attaches %s %s Host socket credentials only to the owned application origin and window', async (protocol, host) => {
+      await import('../src/main.ts')
+      await harness.preparing.promise
+      harness.prepared.resolve()
+      await harness.hostStarted.promise
+      harness.hosts[0]!.url = `${protocol}//${host}:3080/?token=test`
+      harness.hosts[0]!.ready.resolve()
+      await Promise.resolve(invoke(DESKTOP_IPC.boot))
+      const handler = harness.socketHeaders.mock.calls[0]![1] as (
+        details: { url: string; webContentsId: number; requestHeaders: Record<string, string> },
+        callback: (result: unknown) => void,
+      ) => void
+      const callback = vi.fn()
+      const socketProtocol = protocol === 'https:' ? 'wss:' : 'ws:'
+      const target = `${socketProtocol}//${host}:3080`
+      const details = { url: `${target}/api/remote.mux`, webContentsId: 42, requestHeaders: { Origin: 'dsh-app://app' } }
+      handler(details, callback)
+      expect(callback).toHaveBeenLastCalledWith({ requestHeaders: {
+        origin: `${protocol}//${host}:3080`, cookie: 'test-cookie', 'sec-fetch-site': 'same-origin',
+      } })
+      handler({ ...details, requestHeaders: { Origin: 'https://other.example' } }, callback)
+      expect(callback).toHaveBeenLastCalledWith({ cancel: true })
+      handler({ ...details, webContentsId: 43 }, callback)
+      expect(callback).toHaveBeenLastCalledWith({})
+      handler({ ...details, url: `${socketProtocol}//${host}:9999/api/remote.mux` }, callback)
+      expect(callback).toHaveBeenLastCalledWith({ cancel: true })
+      handler({ ...details, url: `${socketProtocol === 'wss:' ? 'ws:' : 'wss:'}//${host}:3080/api/remote.mux` }, callback)
+      expect(callback).toHaveBeenLastCalledWith({ cancel: true })
+      handler({ ...details, url: `${target}/unconfigured-route` }, callback)
+      expect(callback).toHaveBeenLastCalledWith({ cancel: true })
+    })
 
   it('shares login key discovery with onboarding and rejects foreign renderers', async () => {
     await readyForUpdate()
@@ -1172,6 +1208,15 @@ describe('desktop main startup', () => {
     window.webContents.emit('will-navigate', internal, 'dsh-app://app/session/task-1')
     expect(internal.preventDefault).not.toHaveBeenCalled()
     expect(harness.openExternal).not.toHaveBeenCalled()
+
+    const evilFrame = { isMainFrame: false, url: 'https://attacker.invalid/?leak=secret', preventDefault: vi.fn() }
+    window.webContents.emit('will-frame-navigate', evilFrame)
+    expect(evilFrame.preventDefault).toHaveBeenCalledOnce()
+    expect(harness.openExternal).not.toHaveBeenCalled()
+
+    const srcdocFrame = { isMainFrame: false, url: 'about:srcdoc', preventDefault: vi.fn() }
+    window.webContents.emit('will-frame-navigate', srcdocFrame)
+    expect(srcdocFrame.preventDefault).not.toHaveBeenCalled()
   })
 
   async function readyForUpdate() {
@@ -1256,19 +1301,19 @@ describe('desktop main startup', () => {
     expect(harness.trays[0]!.destroy).toHaveBeenCalledOnce()
   })
 
-  it('routes closing through the tray confirmation and keeps the Host running', async () => {
+  it('hides the main window directly to the tray on close and keeps the Host running', async () => {
     const host = await readyWorkspace()
     const window = harness.windows[0]!
     expect(harness.trays).toHaveLength(1)
     expect(harness.trays[0]!.image).toEqual({ path: join('desktop-test-resources', 'tray.ico') })
-    expect(harness.backgroundNotice.markerPath).toBe(join(harness.app.getPath('userData'), 'background-close-confirmed'))
+    expect(harness.backgroundNotice.markerPath).toBeUndefined()
     window.show.mockClear()
     window.close()
     expect(window.isDestroyed()).toBe(false)
     expect(window.hide).toHaveBeenCalledOnce()
     expect(host.stop).not.toHaveBeenCalled()
     expect(harness.app.quit).not.toHaveBeenCalled()
-    expect(harness.backgroundNotice.close).toHaveBeenCalledOnce()
+    expect(harness.backgroundNotice.close).not.toHaveBeenCalled()
     harness.trays[0]!.emit('click')
     expect(window.show).toHaveBeenCalledOnce()
     expect(window.focus).toHaveBeenCalled()
@@ -1280,20 +1325,12 @@ describe('desktop main startup', () => {
     expect(harness.trays[0]!.setContextMenu.mock.calls.length).toBe(relabels + 1)
   })
 
-  it('keeps the workspace visible while acknowledgement is pending and ignores a destroyed window', async () => {
+  it('registers the Chromium autoplay policy switch before startup completes', async () => {
     await readyWorkspace()
-    const window = harness.windows[0]!
-    const approval = Promise.withResolvers<() => void>()
-    harness.backgroundNotice.close.mockImplementationOnce((hide) => { approval.resolve(hide) })
-    window.close()
-    const hide = await approval.promise
-    expect(window.hide).not.toHaveBeenCalled()
-    window.destroy()
-    hide()
-    expect(window.hide).not.toHaveBeenCalled()
+    expect(harness.app.commandLine.appendSwitch).toHaveBeenCalledWith('autoplay-policy', 'no-user-gesture-required')
   })
 
-  it('focuses an existing shell dialog instead of replacing it with a close confirmation', async () => {
+  it('focuses an existing shell dialog instead of hiding on close', async () => {
     await readyWorkspace()
     const window = harness.windows[0]!
     harness.shellDialog.isOpen = true
@@ -1491,7 +1528,9 @@ describe('desktop main startup', () => {
     await harness.quitCompleted.promise
   })
 
+  // Avenlo: automatic update polling requires AVENLO_DESKTOP_AUTO_UPDATE=1.
   it('shares the failed-check deadline across focus and resume, while explicit checks reset polling', async () => {
+    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
     vi.stubEnv('DSH_DESKTOP_UPDATE_CHECK_INTERVAL_MS', '1000')
     vi.stubEnv('DSH_DESKTOP_UPDATE_CHECK_MAX_BACKOFF_MS', '4000')
     vi.stubEnv('DSH_DESKTOP_UPDATE_CHECK_JITTER', '0')
@@ -1517,7 +1556,29 @@ describe('desktop main startup', () => {
       harness.powerMonitor.emit('resume')
       expect(harness.updateCheck).toHaveBeenCalledTimes(4)
       expect(vi.getTimerCount()).toBe(0)
-    } finally { host.exited.resolve(); await harness.quitCompleted.promise }
+    } finally {
+      host.exited.resolve()
+      await harness.quitCompleted.promise
+      vi.unstubAllEnvs()
+    }
+  })
+
+  // Avenlo: automatic update checks stay disabled by default while manual menu checks still invoke updateCheck.
+  it('skips automatic update checks when AVENLO_DESKTOP_AUTO_UPDATE is unset while keeping manual menu checks working', async () => {
+    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', undefined)
+    vi.stubEnv('DSH_DESKTOP_UPDATE_CHECK_INTERVAL_MS', '1000')
+    vi.stubEnv('DSH_DESKTOP_UPDATE_CHECK_JITTER', '0')
+    await readyForUpdate()
+    await vi.advanceTimersByTimeAsync(0)
+    harness.windows[0]!.emit('focus')
+    harness.powerMonitor.emit('resume')
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(harness.updateCheck).not.toHaveBeenCalled()
+    const action = applicationMenuItems().find(item => item.label === en.checkUpdatesMenu)
+    expect(action?.click).toBeTypeOf('function')
+    Reflect.apply(action!.click!, undefined, [])
+    await vi.waitFor(() => { expect(harness.updateCheck).toHaveBeenCalledExactlyOnceWith(true) })
+    await vi.advanceTimersByTimeAsync(0)
   })
 
   it('blocks subsequent product operations without stopping the Host and clears only on a fresh no-force policy', async () => {
@@ -2286,22 +2347,24 @@ describe('desktop main startup', () => {
     expect(harness.hosts).toHaveLength(1)
   })
 
-  it('keeps recovery visible when the backend fails during the welcome preference read', async () => {
-    const preferences = Promise.withResolvers<Response>()
+  // Avenlo: startup reads readLocalePreference() directly instead of full welcome state.
+  it('keeps recovery visible when the backend fails during the startup locale preference read', async () => {
+    const preferences = Promise.withResolvers<string | null>()
+    harness.readLocalePreference.mockReturnValueOnce(preferences.promise)
     await import('../src/main.ts')
     await harness.preparing.promise
     harness.prepared.resolve()
     await harness.hostStarted.promise
     const host = harness.hosts[0]!
-    host.fetch.mockReturnValueOnce(preferences.promise)
-    const startup = expect(Promise.resolve(invoke(DESKTOP_IPC.boot))).rejects.toThrow('Desktop Host is unavailable')
+    const startup = Promise.resolve(invoke(DESKTOP_IPC.boot))
+    void startup.catch(() => {})
     host.ready.resolve()
-    await vi.waitFor(() => { expect(host.fetch).toHaveBeenCalledOnce() })
+    await vi.waitFor(() => { expect(harness.readLocalePreference).toHaveBeenCalledOnce() })
     host.exited.resolve()
     host.onFailure!(new Error('backend exited during startup preferences'))
     await harness.dialogShown.promise
-    preferences.resolve(Response.json({ hasApiKey: true, localePreference: null }))
-    await startup
+    preferences.resolve(null)
+    await expect(startup).rejects.toThrow('Desktop Host is unavailable')
     expect(harness.windows[0]!.urls).not.toContain('http://127.0.0.1:3080/?token=test')
     const failureDialog = harness.dialog.showMessageBox.mock.calls[0]![0] as { detail: string }
     expect(failureDialog.detail).toContain('backend exited during startup preferences')
@@ -2329,7 +2392,8 @@ describe('desktop main startup', () => {
   })
 })
 
-it.each(['failed', 'expired'] as const)('focuses DSH once when browser authorization becomes %s', async (phase) => {
+// Avenlo: API-key-only Desktop ignores DeepSeek account status pushes.
+it.each(['failed', 'expired'] as const)('ignores DeepSeek account status pushes in API-key-only Desktop when browser authorization becomes %s', async (phase) => {
   await import('../src/main.ts')
   await harness.preparing.promise
   harness.prepared.resolve()
@@ -2344,16 +2408,20 @@ it.each(['failed', 'expired'] as const)('focuses DSH once when browser authoriza
   }
   harness.publishAccount(state)
   harness.publishAccount(state)
-  expect(window.focus).toHaveBeenCalledTimes(1)
+  expect(window.focus).not.toHaveBeenCalled()
+  expect(harness.openExternal).not.toHaveBeenCalled()
 })
 
-it.each([['light', false], ['dark', true]] as const)('opens Platform authorization in the effective %s palette', async (theme, shouldUseDarkColors) => {
+// Avenlo: API-key-only Desktop ignores DeepSeek account authorization URLs regardless of palette.
+it.each([['light', false], ['dark', true]] as const)('ignores DeepSeek account authorization URLs in API-key-only Desktop under the %s palette', async (_theme, shouldUseDarkColors) => {
   await import('../src/main.ts')
   await harness.preparing.promise
   harness.prepared.resolve()
   await harness.hostStarted.promise
   harness.hosts[0]!.ready.resolve()
   await Promise.resolve(invoke(DESKTOP_IPC.boot))
+  const window = harness.windows[0]!
+  window.focus.mockClear()
   harness.nativeTheme.shouldUseDarkColors = shouldUseDarkColors
   const state: AccountView = {
     status: 'signed-out', links: { usageUrl: 'https://platform.deepseek.com/usage', topUpUrl: 'https://platform.deepseek.com/top_up' },
@@ -2362,7 +2430,8 @@ it.each([['light', false], ['dark', true]] as const)('opens Platform authorizati
   }
   harness.publishAccount(state)
   harness.publishAccount(state)
-  expect(harness.openExternal).toHaveBeenCalledExactlyOnceWith(`https://platform.deepseek.com/dsh/authorize?state=state-1&theme=${theme}`)
+  expect(window.focus).not.toHaveBeenCalled()
+  expect(harness.openExternal).not.toHaveBeenCalled()
 })
 
 it('disables native product events for a disabled Desktop launch', async () => {

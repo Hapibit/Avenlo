@@ -25,6 +25,7 @@ import {
 } from '../src/core-package-set.ts'
 import { capture } from '../../../scripts/release/process.ts'
 import { tarballFiles } from '../../../scripts/release/tarball.ts'
+import { bundlePatchFiles, PROFILE_TEMPLATES } from '../../../packages/boot/app-boot/src/profile.ts'
 import { resolveDesktopTargetBuildPaths } from './desktop-build-paths.mjs'
 
 const DSH_PACKAGE = '@deepseek-ai/dsh'
@@ -127,12 +128,45 @@ export function assertDesktopHostPackageFiles(files: readonly string[]): void {
   }
 }
 
+/**
+ * Require the profile bundle declaration and every patch it references in its own tarball.
+ * @param packed - Package selected by the default Desktop profile.
+ * @param files - Tarball paths rooted at `package/`.
+ */
+export function assertDesktopProfileBundleFiles(packed: PackedDesktopPackage, files: readonly string[]): void {
+  const dsh = packed.manifest.dsh as { bundle?: Parameters<typeof bundlePatchFiles>[0] } | undefined
+  const bundle = dsh?.bundle
+  const name = String(packed.manifest.name)
+  if (bundle === undefined || bundle === null || typeof bundle !== 'object') {
+    throw new Error(`desktop package set: ${name} has no dsh.bundle.patch; repack the current DSH release inputs`)
+  }
+  const available = new Set(files)
+  const missing = bundlePatchFiles(bundle).filter(file => !available.has(`package/${file.replace(/^\.\//u, '')}`))
+  if (missing.length > 0) {
+    throw new Error(`desktop package set: ${name} tarball omits profile patch(es): ${missing.join(', ')}`)
+  }
+}
+
 /** Prepare a package set from release tarball directories. */
 export function prepareDesktopPackageSet(inputs: readonly string[], output: string): void {
   const selected = selectDesktopPackageClosure(packedPackages(inputs))
   const host = selected.find(packed => packed.manifest.name === DESKTOP_HOST_PACKAGE)
   if (host === undefined) throw new Error(`desktop package set: selected closure omits ${DESKTOP_HOST_PACKAGE}`)
   assertDesktopHostPackageFiles(tarballFiles(host.tarball))
+  const dsh = selected.find(packed => packed.manifest.name === DSH_PACKAGE)
+  if (dsh === undefined) throw new Error(`desktop package set: selected closure omits ${DSH_PACKAGE}`)
+  const dshDependencies = new Set(dependencyNames(dsh.manifest, 'dependencies'))
+  const workspace = yaml.load(readFileSync(join(REPOSITORY_ROOT, 'pnpm-workspace.yaml'), 'utf8')) as { packages: string[] }
+  const workspaceNames = new Set(globSync(workspace.packages.map(pattern => `${pattern}/package.json`), { cwd: REPOSITORY_ROOT })
+    .map(path => (JSON.parse(readFileSync(join(REPOSITORY_ROOT, path), 'utf8')) as { name: string }).name))
+  for (const name of PROFILE_TEMPLATES.web!.bundles) {
+    const bundle = selected.find(packed => packed.manifest.name === name)
+    if (bundle === undefined) {
+      if (!workspaceNames.has(name) && dshDependencies.has(name)) continue
+      throw new Error(`desktop package set: selected closure omits default Desktop bundle ${name}; repack the current DSH release inputs`)
+    }
+    assertDesktopProfileBundleFiles(bundle, tarballFiles(bundle.tarball))
+  }
   rmSync(output, { recursive: true, force: true })
   const packageDir = join(output, DESKTOP_PACKAGES_DIR)
   mkdirSync(packageDir, { recursive: true })

@@ -22,6 +22,10 @@ flowchart LR
   cfg --> plugin_dsh_base_deepseek_llm_api_extensions
   plugin_dsh_base_session["session<br/>@deepseek-ai/dsh-session"]
   cfg --> plugin_dsh_base_session
+  plugin_dsh_base_plugin_state["plugin-state<br/>@deepseek-ai/dsh-plugin-state"]
+  cfg --> plugin_dsh_base_plugin_state
+  plugin_dsh_base_teaching_policy["teaching-policy<br/>@deepseek-ai/dsh-system-prompt/teaching-policy"]
+  cfg --> plugin_dsh_base_teaching_policy
   plugin_dsh_base_session_log_deepseek["session-log-deepseek<br/>@deepseek-ai/dsh-session-log-deepseek"]
   cfg --> plugin_dsh_base_session_log_deepseek
   plugin_dsh_base_typert["typert<br/>@deepseek-ai/dsh-typert-registry"]
@@ -211,6 +215,8 @@ flowchart LR
 | `llm` | `@deepseek-ai/dsh-llm` |
 | `deepseek-llm-api-extensions` | `@deepseek-ai/dsh-deepseek-llm-api-extensions` |
 | `session` | `@deepseek-ai/dsh-session` |
+| `plugin-state` | `@deepseek-ai/dsh-plugin-state` |
+| `teaching-policy` | `@deepseek-ai/dsh-system-prompt/teaching-policy` |
 | `session-log-deepseek` | `@deepseek-ai/dsh-session-log-deepseek` |
 | `typert` | `@deepseek-ai/dsh-typert-registry` |
 | `typert-loader` | `@deepseek-ai/dsh-typert-loader` |

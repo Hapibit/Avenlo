@@ -4,6 +4,7 @@
 #define UNICODE
 #include <windows.h>
 #include <cassert>
+#include <cstdio>
 #include "../installer/uninstall-data.h"
 
 static void File(const std::wstring& path, DWORD attributes = FILE_ATTRIBUTE_NORMAL) {
@@ -61,7 +62,9 @@ int wmain(int argc, wchar_t** argv) {
     HANDLE held = CreateFileW((cache + L"\\CURRENT").c_str(), GENERIC_READ, FILE_SHARE_READ,
         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     assert(held != INVALID_HANDLE_VALUE);
-    assert(uninstall_data::Remove(cache.c_str(), installation.c_str(), nullptr) == ERROR_SHARING_VIOLATION);
+    const DWORD lockedResult = uninstall_data::Remove(cache.c_str(), installation.c_str(), nullptr);
+    if (lockedResult != ERROR_SHARING_VIOLATION) std::fprintf(stderr, "Locked fixture removal: %lu\n", lockedResult);
+    assert(lockedResult == ERROR_SHARING_VIOLATION);
     assert(Exists(cache + L"\\CURRENT"));
     assert(!Exists(cache + L"\\LOCK"));
     assert(!Exists(cache + L"\\MANIFEST"));
@@ -69,6 +72,21 @@ int wmain(int argc, wchar_t** argv) {
     assert(uninstall_data::Remove(cache.c_str(), installation.c_str(), nullptr) == ERROR_SUCCESS);
     assert(Exists(data + L"\\Local State"));
     assert(uninstall_data::Remove(cache.c_str(), installation.c_str(), nullptr) == ERROR_SUCCESS);
+
+    // The real profile layout protects a nested home even without DSH_HOME.
+    const std::wstring home = data + L"\\retained-home";
+    const std::wstring profiles = home + L"\\profiles";
+    const std::wstring desktop = profiles + L"\\desktop";
+    assert(CreateDirectoryW(home.c_str(), nullptr));
+    assert(CreateDirectoryW(profiles.c_str(), nullptr));
+    assert(CreateDirectoryW(desktop.c_str(), nullptr));
+    File(desktop + L"\\package.json");
+    File(desktop + L"\\cordis.patch.yml");
+    assert(uninstall_data::Remove(data.c_str(), installation.c_str(), nullptr) == ERROR_ACCESS_DENIED);
+    assert(Exists(desktop + L"\\package.json"));
+    assert(Exists(data + L"\\Local State"));
+    assert(uninstall_data::Remove(desktop.c_str(), installation.c_str(), nullptr) == ERROR_ACCESS_DENIED);
+    assert(DeleteFileW((desktop + L"\\cordis.patch.yml").c_str()));
 
     // Empty ordinary parents below the stop directory are removed; the stop directory and populated parents stay.
     const std::wstring scope = root + L"\\@scope";

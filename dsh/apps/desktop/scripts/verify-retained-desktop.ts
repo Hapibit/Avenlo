@@ -38,7 +38,8 @@ export async function verifyRetainedDesktopSignatures(
   if (listing.some(name => name.startsWith('/') || name.includes('\\') || name.split('/').includes('..'))) throw new Error('desktop publish: unsafe ZIP path')
   const extracted = await mkdtemp(join(tmpdir(), 'desktop-publish-verify-'))
   try {
+    const productName = env.DSH_DESKTOP_PRODUCT_NAME?.trim() || 'Avenlo'
     run('/usr/bin/ditto', ['-x', '-k', zipPath, extracted])
-    verifyMacOSNotarizedApplication(join(extracted, 'DeepSeek Harness.app'), config.macOS)
+    verifyMacOSNotarizedApplication(join(extracted, `${productName}.app`), config.macOS)
   } finally { await rm(extracted, { recursive: true, force: true }) }
 }
