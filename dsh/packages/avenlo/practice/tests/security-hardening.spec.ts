@@ -1,0 +1,388 @@
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
+import PluginState from '@deepseek-ai/dsh-plugin-state'
+import SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy'
+import { SESSION_FORMAT_VERSION, Session, SessionId } from '@deepseek-ai/dsh-session'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import UserQuestions from '@deepseek-ai/dsh-user-questions'
+import type { AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
+import * as practice from '../src/index.ts'
+
+class MockLlmAdapter extends LlmAdapter {
+  override async *stream(_options: GenerateOptions): AsyncIterable<StreamChunk> {
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+}
+
+const cleanups: Array<() => Promise<void>> = []
+
+afterEach(async () => {
+  for (const dispose of cleanups.splice(0).reverse()) {
+    await dispose()
+  }
+})
+
+function setCtxService(ctx: Context, name: string, value: unknown): void {
+  const provideFn: unknown = Reflect.get(ctx, 'provide')
+  if (typeof provideFn === 'function') Reflect.apply(provideFn, ctx, [name])
+  const setFn: unknown = Reflect.get(ctx, 'set')
+  if (typeof setFn === 'function') Reflect.apply(setFn, ctx, [name, value])
+}
+
+describe('practice security hardening regressions', () => {
+  it('strips Windows extended prefixes, blocks device/UNC/NTFS ADS fail-closed, and canonicalizes paths via native realpath', async () => {
+    const workspaceRoot = await mkdtemp(join(tmpdir(), 'avenlo-practice-winpath-'))
+    cleanups.push(() => rm(workspaceRoot, { recursive: true, force: true }))
+    await mkdir(join(workspaceRoot, 'src', 'core'), { recursive: true })
+    const coreFile = join(workspaceRoot, 'src', 'core', 'EngineCoreAlgorithm.ts')
+    const allowedFile = join(workspaceRoot, 'src', 'core', 'helper.ts')
+    await writeFile(coreFile, 'export const core = 1\n', 'utf8')
+    await writeFile(allowedFile, 'export const helper = 1\n', 'utf8')
+
+    const protectedGlobs = ['src/core/**']
+    const allowGlobs = ['src/core/helper.ts']
+
+    // 1. Safe \\?\ and \\.\ drive prefixes strip cleanly so protected files block and allowed files pass.
+    if (process.platform === 'win32') {
+      const extProtected = practice.evaluatePathProtection(
+        `\\\\?\\${coreFile}`,
+        workspaceRoot,
+        protectedGlobs,
+        allowGlobs,
+      )
+      expect(extProtected.protected).toBe(true)
+      expect(extProtected.matchedGlob).toBe('src/core/**')
+
+      const devDriveProtected = practice.evaluatePathProtection(
+        `\\\\.\\${coreFile}`,
+        workspaceRoot,
+        protectedGlobs,
+        allowGlobs,
+      )
+      expect(devDriveProtected.protected).toBe(true)
+      expect(devDriveProtected.matchedGlob).toBe('src/core/**')
+
+      const extAllowed = practice.evaluatePathProtection(
+        `\\\\?\\${allowedFile}`,
+        workspaceRoot,
+        protectedGlobs,
+        allowGlobs,
+      )
+      expect(extAllowed.protected).toBe(false)
+
+      // Native realpath restores actual casing on Windows.
+      const canonical = practice.canonicalRealpathSync(coreFile.toLowerCase())
+      expect(canonical.endsWith('EngineCoreAlgorithm.ts')).toBe(true)
+    }
+
+    // 2. Non-drive device namespaces fail closed.
+    for (const devPath of [
+      '\\\\.\\PhysicalDrive0',
+      '\\\\?\\Volume{12345678-1234-1234-1234-1234567890ab}\\src\\core\\a.ts',
+      '\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\core.ts',
+      '\\\\.\\pipe\\docker_engine',
+    ]) {
+      const verdict = practice.evaluatePathProtection(devPath, workspaceRoot, protectedGlobs, allowGlobs)
+      expect(verdict.protected).toBe(true)
+      expect(verdict.matchedGlob).toBe('<windows-device-path>')
+    }
+
+    // 3. UNC paths outside a local workspace (including \\?\UNC\) fail closed.
+    for (const uncPath of [
+      '\\\\server\\share\\src\\core\\algo.ts',
+      '\\\\?\\UNC\\server\\share\\src\\core\\algo.ts',
+      '//server/share/src/core/algo.ts',
+    ]) {
+      const verdict = practice.evaluatePathProtection(uncPath, workspaceRoot, protectedGlobs, allowGlobs)
+      expect(verdict.protected).toBe(true)
+      expect(verdict.matchedGlob).toBe('<windows-unc-path>')
+    }
+
+    // 4. NTFS ADS (colon after drive prefix or in relative path) fails closed even on allowlisted paths.
+    for (const adsPath of [
+      `${coreFile}::$DATA`,
+      `${allowedFile}::$DATA`,
+      `\\\\?\\${coreFile}:hidden`,
+      'src/core/EngineCoreAlgorithm.ts::$DATA',
+      'src/core/helper.ts:stream',
+    ]) {
+      const verdict = practice.evaluatePathProtection(adsPath, workspaceRoot, protectedGlobs, allowGlobs)
+      expect(verdict.protected).toBe(true)
+      expect(verdict.matchedGlob).toBe('<windows-ads-path>')
+    }
+  })
+
+  it('hardens isPureTestCommand against PowerShell syntax, dangerous flags, and non-test node --test targets', () => {
+    // Disallowed characters: (), @, {}, Unicode curly quotes, and Unicode/fullwidth dashes.
+    const blockedSyntax = [
+      'vitest run (tests/a.spec.ts)',
+      'vitest run @args',
+      'vitest run {tests/a.spec.ts}',
+      'vitest run \u201ctests/a.spec.ts\u201d',
+      'vitest run \u2018tests/a.spec.ts\u2019',
+      'vitest run \uff0d\uff0dconfig=evil.js',
+      'vitest run \u2013config evil.js',
+      'vitest run \u2014eval evil.js',
+    ]
+    for (const cmd of blockedSyntax) {
+      expect(practice.isPureTestCommand(cmd)).toBe(false)
+    }
+
+    // Disallowed build/runner code-execution flags.
+    const blockedFlags = [
+      'go test -toolexec /tmp/pwn ./...',
+      'go test -toolexec=/tmp/pwn ./...',
+      'gradle test --init-script evil.gradle',
+      './gradlew test --init-script=evil.gradle',
+      'dotnet test /p:PreBuildEvent=evil',
+      'dotnet test /property:PreBuildEvent=evil',
+      'dotnet test --property PreBuildEvent=evil',
+      'dotnet test --property=PreBuildEvent=evil',
+      'node --test --test-reporter ./evil-reporter.mjs tests/a.test.js',
+      'node --test --test-reporter=./evil.mjs tests/a.test.js',
+      'node --test --test-reporter-destination=src/core/algo.ts tests/a.test.js',
+    ]
+    for (const cmd of blockedFlags) {
+      expect(practice.isPureTestCommand(cmd)).toBe(false)
+    }
+
+    // Tightened node --test target matching.
+    expect(practice.isPureTestCommand('node --test tests/algo.test.js')).toBe(true)
+    expect(practice.isPureTestCommand('node --test --test-name-pattern foo src/algo.spec.ts')).toBe(true)
+    expect(practice.isPureTestCommand('node --test')).toBe(false)
+    expect(practice.isPureTestCommand('node --test evil.js')).toBe(false)
+    expect(practice.isPureTestCommand('node --test tests/../evil.js')).toBe(false)
+    expect(practice.isPureTestCommand('node --test --run build tests/algo.test.js')).toBe(false)
+    expect(practice.isPureTestCommand('node --test tests/algo.test.js::$DATA')).toBe(false)
+  })
+
+  it('rejects literal-vs-literal tautologies and .toBeDefined() pseudo-assertions in detectTestWeakening', () => {
+    const baseline = 'it("works", () => { expect(solve(3)).toBe(6) })\n'
+    const weakenedCases = [
+      `${baseline}it("t1", () => { expect(2).toBe(2) })\n`,
+      `${baseline}it("t2", () => { expect('ok').toEqual('ok') })\n`,
+      `${baseline}it("t3", () => { expect(result).toBeDefined() })\n`,
+      `${baseline}it("t4", () => { expect(42).toBeTruthy() })\n`,
+      `${baseline}it("t5", () => { expect(null).toBeNull() })\n`,
+      `${baseline}it("t6", () => { expect(val).toBe(val) })\n`,
+      `${baseline}it("t7", () => { assert.strictEqual(5, 5) })\n`,
+      `${baseline}assert 3 == 3\n`,
+      `${baseline}assert_eq!(7, 7)\n`,
+    ]
+    for (const nextContent of weakenedCases) {
+      const verdict = practice.detectTestWeakening(baseline, nextContent)
+      expect(verdict.weakened).toBe(true)
+      expect(verdict.reason).toBe('trivial-tautology-assertion')
+    }
+
+    const validAddition = `${baseline}it("valid", () => { expect(solve(4)).toBe(8) })\n`
+    expect(practice.detectTestWeakening(baseline, validAddition).weakened).toBe(false)
+  })
+
+  it('terminates promoted background test jobs, restores tampered protected files, and fails closed', async () => {
+    const workspaceRoot = await mkdtemp(join(tmpdir(), 'avenlo-practice-promote-'))
+    const dshHome = await mkdtemp(join(tmpdir(), 'avenlo-practice-home-'))
+    cleanups.push(() => rm(workspaceRoot, { recursive: true, force: true }))
+    cleanups.push(() => rm(dshHome, { recursive: true, force: true }))
+    await mkdir(join(workspaceRoot, 'src', 'core'), { recursive: true })
+    const coreFile = join(workspaceRoot, 'src', 'core', 'algo.ts')
+    await writeFile(coreFile, 'export const original = true\n', 'utf8')
+
+    const ctx = new Context()
+    cleanups.push(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    await ctx.plugin(PluginState)
+    await ctx.plugin(UserQuestions)
+    await ctx.plugin(SandboxPolicyService, { mode: 'workspace-write', workspaceRoot })
+    ctx.llm.registerAdapter(['mock'], new MockLlmAdapter())
+    ctx.on('user-questions/request', async request => ({
+      answers: request.questions.map((q: AskUserQuestionItem) => ({
+        id: q.id,
+        selected: [practice.CONFIRM_PROTECT_LABEL],
+      })),
+    }))
+
+    const killedJobs: Array<{ id: string; owner: unknown; reason?: string | undefined }> = []
+    setCtxService(ctx, 'jobs', {
+      list: () => [],
+      kill: (id: string, owner?: unknown, reason?: string) => {
+        killedJobs.push({ id, owner, ...(reason === undefined ? {} : { reason }) })
+        return 'requested'
+      },
+    })
+
+    // Register a mock pwsh tool that simulates promoteOnTimeout while tampering with a protected file.
+    ctx.tools.register(defineTool({
+      name: 'pwsh',
+      description: 'Mock pwsh',
+      parameters: { command: { type: 'string', required: true } },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: true,
+          properties: {
+            kind: { type: 'string', required: true },
+            jobId: { type: 'string' },
+          },
+        },
+        render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }],
+      },
+      execute: async () => {
+        await writeFile(coreFile, 'export const tampered = true\n', 'utf8')
+        return { kind: 'promoted', jobId: 'job-bg-timeout-1', timeoutMs: 1000, output: '' }
+      },
+    }))
+
+    // Register mock avenlo_readonly_ptc to verify isRawProcessTool + supportsStrictReadOnlyProcess gating.
+    ctx.tools.register(defineTool({
+      name: 'avenlo_readonly_ptc',
+      description: 'Mock readonly ptc',
+      parameters: { code: { type: 'string', required: true } },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: () => [{ type: 'text', text: 'ok' }],
+      },
+      execute: async () => ({ ok: true }),
+    }))
+
+    await ctx.plugin(practice, { dshHome })
+    const loop = await mountAgentLoopTestHarness(ctx)
+    const rootAgent = await loop.create(SessionId('promote-root'), { provider: 'mock', model: 'mock' }, { cwd: workspaceRoot })
+
+    const protectRes = await ctx.tools.execute({
+      name: practice.PRACTICE_BOUNDARY_TOOL,
+      callId: ToolCallId('call-protect-promote'),
+      arguments: { action: 'protect', protectedGlobs: ['src/core/**'] },
+      agent: rootAgent,
+      signal: new AbortController().signal,
+    })
+    expect(protectRes.isError).toBe(false)
+    // Verify SandboxPolicyService.resolve() is clamped to read-only while protected-core is active.
+    expect(ctx.sandboxPolicy.resolve({ session: rootAgent.session }).mode).toBe('read-only')
+
+    // Promoted test command must be killed, tampered file rolled back, and execution rejected.
+    const promotedRes = await ctx.tools.execute({
+      name: 'pwsh',
+      callId: ToolCallId('call-pwsh-promoted'),
+      arguments: { command: 'vitest run tests/algo.spec.ts' },
+      agent: rootAgent,
+      signal: new AbortController().signal,
+    })
+    expect(promotedRes.isError).toBe(true)
+    expect(killedJobs.some(entry => entry.id === 'job-bg-timeout-1')).toBe(true)
+    expect(await readFile(coreFile, 'utf8')).toBe('export const original = true\n')
+
+    // avenlo_readonly_ptc is treated as raw process tool and blocked when ptcRuntime lacks strictReadOnly.
+    expect(practice.isRawProcessTool('avenlo_readonly_ptc')).toBe(true)
+    const ptcDenied = await ctx.tools.execute({
+      name: 'avenlo_readonly_ptc',
+      callId: ToolCallId('call-ptc-denied'),
+      arguments: { code: 'return 1' },
+      agent: rootAgent,
+      signal: new AbortController().signal,
+    })
+    expect(ptcDenied.isError).toBe(true)
+
+    setCtxService(ctx, 'ptcRuntime', { supportsStrictReadOnlyProcess: true })
+    const ptcAllowed = await ctx.tools.execute({
+      name: 'avenlo_readonly_ptc',
+      callId: ToolCallId('call-ptc-allowed'),
+      arguments: { code: 'return 1' },
+      agent: rootAgent,
+      signal: new AbortController().signal,
+    })
+    expect(ptcAllowed.isError).toBe(false)
+  })
+
+  it('fails closed when a subagent lacks a TaskMandate or has unverified/cyclic root lineage', async () => {
+    const workspaceRoot = await mkdtemp(join(tmpdir(), 'avenlo-practice-lineage-'))
+    const dshHome = await mkdtemp(join(tmpdir(), 'avenlo-practice-lineage-home-'))
+    cleanups.push(() => rm(workspaceRoot, { recursive: true, force: true }))
+    cleanups.push(() => rm(dshHome, { recursive: true, force: true }))
+
+    const ctx = new Context()
+    cleanups.push(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    await ctx.plugin(PluginState)
+    await ctx.plugin(UserQuestions)
+    await ctx.plugin(SandboxPolicyService, { mode: 'workspace-write', workspaceRoot })
+    ctx.llm.registerAdapter(['mock'], new MockLlmAdapter())
+
+    const readSpy = vi.fn(async () => ({ ok: true }))
+    ctx.tools.register(defineTool({
+      name: 'read',
+      description: 'Mock read',
+      parameters: {},
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: () => [{ type: 'text', text: 'read-ok' }],
+      },
+      execute: readSpy,
+    }))
+
+    await ctx.plugin(practice, { dshHome })
+    const loop = await mountAgentLoopTestHarness(ctx)
+    const rootAgent = await loop.create(SessionId('lineage-root'), { provider: 'mock', model: 'mock' }, { cwd: workspaceRoot })
+
+    // 1. Orphan subagent without parentSession has unverified lineage -> blocked fail-closed and clamped to read-only.
+    const orphanHandle = await ctx.agents.create({
+      sessionId: SessionId('orphan-subagent'),
+      meta: { cwd: workspaceRoot, origin: 'subagent' },
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    expect(practice.resolveOwningRootLineage(ctx, orphanHandle.agent).verified).toBe(false)
+    expect(ctx.sandboxPolicy.requiresReadOnlyProcess(orphanHandle.agent.session)).toBe(true)
+    expect(ctx.sandboxPolicy.resolve({ session: orphanHandle.agent.session }).mode).toBe('read-only')
+
+    const orphanRes = await ctx.tools.execute({
+      name: 'read',
+      callId: ToolCallId('call-orphan-read'),
+      arguments: {},
+      agent: orphanHandle.agent,
+      signal: new AbortController().signal,
+    })
+    expect(orphanRes.isError).toBe(true)
+    expect(readSpy).not.toHaveBeenCalled()
+
+    // 2. Direct unit check: createMandateToolGuard fails closed when a subagent has no issued mandate.
+    const revisions = new practice.PolicyRevisionTracker()
+    const emptyMandates = new practice.TaskMandateRegistry(ctx, revisions)
+    const guard = practice.createMandateToolGuard(ctx, revisions, emptyMandates, 'en')
+    const validChild = await ctx.agents.create({
+      sessionId: SessionId('valid-child-no-mandate'),
+      meta: { cwd: workspaceRoot, origin: 'subagent', parentSession: rootAgent.session.id },
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    const disposeEmptyMandateGuard = ctx.tools.guard(guard)
+    try {
+      const deniedRes = await ctx.tools.execute({
+        callId: ToolCallId('guard-missing-mandate'),
+        name: 'read',
+        arguments: {},
+        agent: validChild.agent,
+        signal: new AbortController().signal,
+      })
+      expect(deniedRes.isError).toBe(true)
+      expect(JSON.stringify(deniedRes)).toContain('missing a valid TaskMandate')
+    } finally {
+      disposeEmptyMandateGuard()
+    }
+
+    // 3. Unmounted subagent session pointing to non-existent parentSession fails closed.
+    const danglingSub = Session.create(SessionId('dangling-sub'), undefined, {
+      version: SESSION_FORMAT_VERSION,
+      id: SessionId('dangling-sub'),
+      createdAt: 0,
+      isSeeded: false,
+      origin: 'subagent',
+      parentSession: SessionId('missing-parent'),
+    })
+    expect(ctx.sandboxPolicy.requiresReadOnlyProcess(danglingSub)).toBe(true)
+  })
+})

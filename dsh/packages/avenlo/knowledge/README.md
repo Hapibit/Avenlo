@@ -1,0 +1,81 @@
+---
+description: "Avenlo workspace knowledge base with built-in native node:sqlite FTS5/vector indexing, immutable originals, and optional Codfish/remote RAGFlow backends."
+kind: "package-bundle"
+---
+
+# @deepseek-ai/dsh-avenlo-knowledge
+
+English | [中文](README.zh.md)
+
+## Summary
+
+The knowledge bundle activates workspace indexing and settings UI together. Default Web and Desktop profiles select `./raglite` ([cordis.patch.yml](cordis.patch.yml)), backed by native `node:sqlite` FTS5 and vector RRF fusion on a resident Worker pool. Each registered workspace keeps immutable originals, verified PDF physical-page links, versioned replacement and revocation, and adjacent supporting chunks without external CPython or DuckDB binaries.
+
+Optional `./codfish` scans full workspace directories with term-frequency tables and optional embeddings, while remote-only `./ragflow` connects to an external RAGFlow service. Removing an original revokes its page links. [Source and licenses](THIRD_PARTY_NOTICES.md)
+
+## Table of Contents
+
+- [Workspace scoping, caching, and self-healing](#workspace-scoping-caching-and-self-healing)
+- [Multi-format and PDF extraction](#multi-format-and-pdf-extraction)
+- [Source reuse](#source-reuse)
+- [Model Experience](#model-experience)
+- [Known Limitations and Deferred Work](#known-limitations-and-deferred-work)
+- [Dev Note](#dev-note)
+
+-----
+
+<a id="workspace-scoping-caching-and-self-healing"></a>
+## Workspace scoping, caching, and self-healing
+
+In default `./raglite` mode, each registered workspace maintains a private Host-owned `raglite-sqlite-v1.sqlite` (FTS5 + Float32 vectors) and immutable revision slots via the resident Worker pool (`node:sqlite`), evicting least-recently-used stores beyond 16 entries. Each Worker also maintains a bounded LRU dense vector matrix cache (`8` entries / `32 MiB`) invalidated on revision replacements, removals, or database closure, and honors cooperative read cancellation via `SharedArrayBuffer`. Under optional `./codfish`, full workspace directory scans use a `size + mtimeMs + ctimeMs` fast path outside a `>2s` modification race window and run snapshot reads, missing-embedding scans, search, and writes inside the same resident Worker pool with `SharedArrayBuffer` read cancellation.
+
+When the optional `./ragflow` connector is mounted, Settings → Knowledge Base accepts an external RAGFlow URL and API key bound to the normalized address (or `RAGFLOW_BASE_URL` and `RAGFLOW_API_KEY`). Built-in local Docker orchestration and its settings UI buttons have been removed; legacy runtime lifecycle RPCs return an unavailable status while operators connect directly to external services.
+
+<a id="multi-format-and-pdf-extraction"></a>
+## Multi-format and PDF extraction
+
+Local ingestion parses PDF, DOCX, PPTX, XLSX, CSV/TSV, Markdown, and text files inside canonical workspace boundaries, with optional page-level local OCR when configured for image-only PDFs. Under default `./raglite`, uploaded originals are tracked under logical `.avenlo/knowledge/` paths with immutable revision IDs, SHA-256 verification, version updates, removal revocation, and physical PDF page preview.
+
+<a id="source-reuse"></a>
+## Source reuse
+
+The default `./raglite` entry runs on native `node:sqlite` FTS5 + dense vector RRF + resident Worker pool (`lib/index-worker.js`) with zero CPython or DuckDB subprocesses. `./codfish` adapts CodfishYao 1.2.6 (`node:sqlite` term-frequency/hash tables and optional dense embeddings), and `./ragflow` implements pure remote RAGFlow API integration; see [third-party notices](THIRD_PARTY_NOTICES.md).
+
+-----
+
+<a id="model-experience"></a>
+## Model Experience
+
+### On-demand retrieval and citation tools
+
+#### What the model sees
+
+Root Sessions receive `avenlo_kb_status`, `avenlo_kb_sync`, `avenlo_kb_search`, and `avenlo_kb_read`. Under default `./raglite`, `avenlo_kb_search` and `avenlo_kb_read` return verified source excerpts bound to logical `.avenlo/knowledge/` paths, SHA-256 digests, UUIDv4 `revisionId` values, physical PDF page numbers or sheet/line coordinates, and adjacent `supportingHits` when compound rules or exceptions span neighboring chunks; `avenloKnowledgeCitations` metadata drives PDF page preview without entering prompt text. Optional `./codfish` verifies workspace-relative paths, SHA-256 digests, and page, worksheet, or line coordinates across full-directory files, while remote-only `./ragflow` returns dataset-scoped `documentId` and `chunkId` citations with service-reported PDF pages.
+
+#### Token effect
+
+Queries return a bounded JSON payload (capped at `32 KiB`, with `4,000`-character evidence pages and `nextOffsetChars` continuation in `avenlo_kb_read`) so unqueried workspace files consume zero context tokens; answer generation and speech stay on the conversation's selected models. Under default `./raglite` and optional `./codfish`, embeddings run either locally via an Ollama or OpenAI-compatible loopback endpoint (`127.0.0.1`, `localhost`, or `[::1]`), through explicitly workspace-authorized Beijing or Singapore Alibaba Bailian (`text-embedding-v4` / `qwen3.7-text-embedding`), or not at all in lexical-only mode (`node:sqlite` FTS5 for `./raglite`, term-frequency tables for `./codfish`); under remote-only `./ragflow`, embedding jobs execute on the external RAGFlow service.
+
+#### KV Cache effect
+
+The package registers no dynamic system-prompt sections and mutates no historical messages, preserving existing request prefixes across steps; tool schemas stay stable for the lifetime of the root Agent unless the plugin itself is loaded or unloaded.
+
+## Known Limitations and Deferred Work
+
+<a id="known-limitations-and-deferred-work"></a>
+
+- Settings → Knowledge Base configures optional custom local scanned PDF OCR runtime and PP-OCRv5 model directories (`localPdfOcr` live Host config) for `./raglite` and `./codfish`; on Windows (`win-x64`) desktop installations, a verified CPU OCR runtime (`mupdf`, `ppu-paddle-ocr`, `onnxruntime`, `ppu-ocv`, `@napi-rs/canvas`, `@techstark/opencv-js`) and PP-OCRv5 models are bundled under `resources/runtime/ocr` (`AVENLO_BUNDLED_OCR_DIR`) and active automatically out of the box, while standalone/custom deployments without those paths mark image-only PDF pages `ocr_required` until valid directories are provided.
+- Dense vector retrieval in default `./raglite` performs an exact Float32 cosine scan over active workspace chunks rather than an approximate ANN index; each Worker caches contiguous vector matrices up to `8` entries / `32 MiB` and streams directly from SQLite when a workspace's vector table exceeds `32 MiB`.
+- When using the optional remote-only `./ragflow` backend, configure the Alibaba Bailian provider inside the external RAGFlow service before creating a `text-embedding-v4@Tongyi-Qianwen` dataset (the RAGFlow API key and Bailian credential belong to separate services), note that `./ragflow` citations identify remote chunks without local SHA-256/revision slots, and see the [capacity guide](../../../scripts/verify-avenlo-ragflow-capacity.md) for live and simulated external dataset verification.
+
+<a id="dev-note"></a>
+### Dev Note
+
+<details>
+<summary>Working context for maintainers — click to expand</summary>
+
+Build the Host and Client, then run `pnpm pack` in this package. Give that archive to [the portable pack script](../../../scripts/pack-avenlo-knowledge-plugin.mjs) with `--host-tarball` and `--output-directory`. The resulting archive includes the Client, self-contained `lib/index-worker.js`, and production dependencies for the build platform. It uses the matching DSH installation for the declared peers. Install it from the Plugins page in a profile whose installation does not already provide this bundle. Avenlo includes the bundle and exposes its activation switch on the same page. The [capacity verification](../../../scripts/verify-avenlo-ragflow-capacity.md) documents external RAGFlow test-backend requirements.
+
+For desktop packaging (`app.asar`), `lib/index-worker.js` and `assets/local-pdf-ocr.mjs` are unpacked into `app.asar.unpacked` so Node `worker_threads` and OCR subprocesses execute directly outside the archive without external Python or DuckDB binaries.
+
+</details>

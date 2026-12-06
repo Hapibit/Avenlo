@@ -1,0 +1,136 @@
+---
+description: "Avenlo 图文件 Host 插件：提供限定在会话工作目录内的 .graph.json 读写工具、原子写盘通知与根会话选区投影。"
+kind: "package-reference"
+---
+
+# @deepseek-ai/dsh-avenlo-graph
+
+[English](README.md) | 中文
+
+## 概述
+
+`@deepseek-ai/dsh-avenlo-graph` 为存活的 Agent 提供限定在会话工作目录内的 `.graph.json` 读写工具（`avenlo_graph_read`、`avenlo_graph_write`），并为所属根会话维护 `avenlo-graph-selection` 状态投影及面向右侧图工作台的写盘通知队列。写入时在跨进程文件锁内使用字节 SHA-256 `expected_hash` 做乐观并发校验后再执行原子替换。subagent 共用所属根会话的写盘通知，不单独创建选区域。本包同时提供仅限拥有者调用的 `avenloGraph` Remote 接口以支持浏览器端图共编，不维护独立的服务端图数据库。
+
+## 目录
+
+- [使用本包](#use-this-package)
+- [理解实现](#understand-the-implementation)
+- [进一步探索](#further-exploration)
+- [模型体验](#model-experience)
+- [已知限制与延期工作](#known-limitations-and-deferred-work)
+- [开发备注](#dev-note)
+
+-----
+
+<a id="use-this-package"></a>
+## 使用本包
+
+当 Agent 组合需要工作区 `.graph.json` 共编与实时选区感知时，与 `pluginState`、`agents` 和 `tools` 一并挂载本插件。共享的 [`@deepseek-ai/dsh-base`](../../bundle/base/README.zh.md) 组合包已默认包含 `avenlo-graph` 配置行。
+
+### 何时选择
+
+当模型与用户需要在会话工作目录内协作编辑结构化 `.graph.json` 文件、并要求并发冲突检测与实时选区上下文时，选择 `@deepseek-ai/dsh-avenlo-graph`。若只需将自包含的离线 HTML 讲解卡片写入 `tool/result` 元数据而无需落盘图文件，请改用 [`@deepseek-ai/dsh-avenlo-explain`](../explain/README.zh.md)。
+
+### 最小配置
+
+本插件不声明任何 Cordis 配置键；在 `cordis.yml` 中于 `pluginState` 之后挂载即可：
+
+```yaml
+- name: '@deepseek-ai/dsh-plugin-state'
+- name: '@deepseek-ai/dsh-avenlo-graph'
+```
+
+每个存活的 Agent 都会注册 `avenlo_graph_read`（声明 `planAccess: 'read'`）与 `avenlo_graph_write`。用户打开工作区或指定目录后，两个工具以会话的有效工作目录解析路径。工具通过 `realpath` 与 `lstat` 校验真实目录边界，限制单文件不超过 2 MiB，接受通过 `parseGraphJson` 校验的 `.graph.json` 或 `.json` 文件。
+
+模型可调用 `avenlo_graph_write` 时，系统提示与工具说明引导它将明确新建的图写到 `.avenlo/graphs/<name>.graph.json`。用户要求“改当前图”时，目标来自当前会话投影的 `graph.filePath`；选区只限定修改范围，空选区仍保留同一文件目标，不另建图替代。修改前先读最新内容与 hash，保留未涉及的节点、边、坐标和用户改动；图有未保存改动或缺少绑定路径时先处理草稿或确认目标。工具写入时按节点顺序在固定网格上填补缺失坐标，显式提供的有限坐标和其他图字段原样保留。磁盘图文件和拥有者界面写入仍要求提供两个坐标。
+
+### 并发校验、选区与 Remote 接口
+
+目标文件已存在时，`avenlo_graph_write` 必须携带 `avenlo_graph_read` 返回的精确 `expected_hash`。新建文件时省略该字段。写入在 `withFileLock` 锁内核验文件存在性或其磁盘字节的 SHA-256，再执行 `writeFileAtomic`。发生冲突时先重新读取并合并改动。成功后若执行会话与所属根会话共用工作目录，则向根会话入队 `{ filePath, sha256, updatedAt }` 通知，队列上限 32 条。
+
+宿主仅在存活的根 Agent（`ctx.agents.roots()`）上挂载 `avenlo-graph-selection` `pluginState` 域（上限 12 KiB）。认证后的拥有者界面通过 `GraphUiRemote`（`ctx.avenloGraphUi`，命名空间 `avenloGraph`）调用 `update`、`clear`、`current`、`watch`、`watchWrites`、`readGraph` 与 `writeGraph`；所有 Remote 方法均同时校验 `principal.kind === 'owner'` 与存活根 `sessionId`。
+
+`storeAttachment` 和 `readAttachment` 使用原生附件服务保存、读取不超过 8 MiB 的原件。附件别名绑定图的规范工作区。读取核对当前工作区，原生服务核对字节长度与哈希。引用保存在图文件里，原件由保存该附件的 Host 提供。
+
+`prepareEdit` 为当前图的路径、工作区和磁盘哈希签发临时凭据。图工具从根会话当前回合的实际用户消息解析凭据，核对提交目标和版本。会话替换使凭据失效，磁盘原图变化后需要重新发起编辑。
+
+取消选择时用 `update` 上报空选区并保留图绑定。`clear` 清空整份图与选区投影。绑定的 `graph.workspaceId` 是规范工作目录的 64 位十六进制 SHA-256，校验后以小写随有效 `graph.filePath` 投影。工具目标与绑定路径一致时，读取和写入都要求工作区身份可验证。旧绑定缺少身份或工作区不符时，可重新绑定到当前工作区文件后继续编辑。其他图路径仍在当前工作目录内解析。`complete: true` 人设会在装配后移除本插件追加的系统提示段。工具说明与 required `plugin-state` 上下文仍可进入模型请求。
+
+-----
+
+<a id="understand-the-implementation"></a>
+## 理解实现
+
+<details>
+<summary>实现细节——点击展开</summary>
+
+本节概述运行时所有权与校验架构；完整外部约定见[使用本包](#use-this-package)。
+
+### 设计理念
+
+[`apply`](src/index.ts) 在插件 fiber 上注册 `GraphUiRemote`，仅为存活根 Agent 挂载 `avenlo-graph-selection` 域，并为每个存活 Agent 安装 `avenlo_graph_read` 与 `avenlo_graph_write`。委托写入时，`resolveRootSessionId` 优先沿运行时拥有者向上查找，创建者不在注册表时，再从 subagent 的会话头查找存活的父 Agent。`GraphSelectionRegistry` 按根会话维护状态域、选区修订号及写盘队列。Agent 销毁或插件卸载时清空该域与队列。
+
+### 源码地图
+
+| 文件 | 职责 |
+|---|---|
+| [`src/index.ts`](src/index.ts) | 插件入口（`avenlo-graph`）：根会话解析、选区域挂载/卸载及工具注册 |
+| [`src/tools.ts`](src/tools.ts) | `avenlo_graph_read`、`avenlo_graph_write`、规范 `realpath` 边界校验与带锁原子写 |
+| [`src/graph-file.ts`](src/graph-file.ts) | 纯函数 `parseGraphJson` 格式校验（`format`、`version`、`graphType`、节点、边、`sources`、`certainty`） |
+| [`src/selection.ts`](src/selection.ts) | `GraphSelectionRegistry`、字段规范化、12 KiB `pluginState` 域与 32 条写盘事件流 |
+| [`src/selection-types.ts`](src/selection-types.ts) | 选区、图类型、节点形状、边类型与写盘事件的纯 JSON 类型定义 |
+| [`src/remote.ts`](src/remote.ts) | 仅限拥有者的 `GraphUiRemote`（`avenloGraph`），负责选区同步、写盘流订阅与工作区图读写 |
+
+</details>
+
+-----
+
+<a id="further-exploration"></a>
+## 进一步探索
+
+如需了解宿主组合、工具守卫与 Remote 传输约定，请继续阅读相邻文档。
+
+- [Avenlo 包组总览](../README.zh.md)——同级 Avenlo 服务端包概览。
+- [Base 组合包](../../bundle/base/README.zh.md)——默认挂载 `avenlo-graph` 的共享配置层。
+- [工具子系统](../../../docs/subsystems/tools.zh.md)——工具注册、Plan Mode 门控与工具守卫。
+- [Typert 子系统](../../../docs/subsystems/typert.zh.md)——生成的 Remote 约定与客户端绑定。
+
+-----
+
+<a id="model-experience"></a>
+## 模型体验
+
+### 图工具与选区投影
+
+#### 模型看到什么
+
+`<current_plugin_state>` 中的 `avenlo-graph-selection` 快照包括图名、可选 `graphType`、脏标记和保存标记、数量及有界选区摘要。已绑定工作区图文件可在同一 12 KiB 域内携带通过校验的相对 `graph.filePath`。根会话向所属的委托子代理投影该域的当前值，各独立根会话各自持有图状态。
+
+#### Token 影响
+
+`avenlo_graph_read` 返回完整已校验 JSON 原文（上限 2 MiB）与 SHA-256 `hash`。`avenlo_graph_write` 在一行中返回节点数、边数及文件相对路径。
+
+#### KV Cache 影响
+
+本包不注册 `system/message` 段落，且工具定义在 Agent 生命周期内保持恒定。选区变化仅在每步及 overflow 重试时替换 `runtime-context` 中的 `<current_plugin_state>`，不改写既有消息历史。
+
+## 已知限制与延期工作
+
+<a id="known-limitations-and-deferred-work"></a>
+
+以下约束界定了当前 Host 图包的能力边界。
+
+- **工作目录边界与 2 MiB 上限**。图文件操作要求关联项目目录，拒绝符号链接、跳出工作区的目录联接和超过 2 MiB 的载荷。
+- **乐观哈希校验与画布合并**。Host 覆写前核验最新的 `expected_hash`。画布会将外部更新与本地编辑合并。有冲突时可预览并采纳无冲突内容，冲突字段保留用户自己的修改。
+- **内存选区与有界写盘队列**——`avenlo-graph-selection` 状态与 32 条容量的写盘队列（`MAX_WRITE_QUEUE = 32`）在 Agent 销毁或插件卸载时清空；未消费的突发写盘超过 32 条时会丢弃最旧通知并累加丢弃计数。
+- **画布渲染与桌面验收另行负责**——React Flow 渲染、节点交互及窗口级共编验收归属 `@deepseek-ai/dsh-client-ui-avenlo-graph` 与桌面端集成测试。
+
+<a id="dev-note"></a>
+### 开发备注
+
+<details>
+<summary>维护者的工作上下文——点击展开</summary>
+
+无。
+
+</details>

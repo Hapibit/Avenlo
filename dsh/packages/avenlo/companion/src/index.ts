@@ -1,69 +1,623 @@
-/** 唯一产品人设文件和明确 Session scope 的 companion 当前态。 */
+/** Host 拥有全局搭子投影，根会话只另登记自己的表达姿态。 */
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-plugin-state'
 import type {} from '@deepseek-ai/dsh-tools'
+import type {} from '@deepseek-ai/dsh-system-prompt'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import type { DomainHandle } from '@deepseek-ai/dsh-plugin-state'
 import { CompanionStore } from './store.ts'
+import type { CompanionExtendedPetAction, CompanionVibePreset } from './store.ts'
+import { PET_INTERACTION_SPECS } from './body-action-transition.ts'
+import { emitCompanionUpdated } from './events.ts'
+import {
+  bucketDesktopPulseMinutes,
+  renderExpressionContext,
+  renderTutoringAffectDynamicContext,
+  renderTutoringAffectGuide,
+} from './context.ts'
+import type { ExpressionContextOptions } from './context.ts'
+import { computeRelationshipSummary } from './relationship.ts'
 import { registerCompanionTools } from './tools.ts'
-import type { CompanionLimits } from './types.ts'
+import { CompanionUiRemote } from './remote.ts'
+import { CompanionGenerationBridge } from './generation.ts'
+import { CompanionLifeScheduler } from './life-scheduler.ts'
+import { builtinLifeSource, initializationDay } from './life.ts'
+import {
+  AttentionGate,
+  type AmbientCalibrationSnapshot,
+  type AmbientCandidate,
+  type AmbientCandidateInput,
+  type AmbientEmitOptions,
+  type AttentionEscalation,
+  type AttentionEscalationChangedEvent,
+  type AttentionEscalationInput,
+  type AttentionGateOptions,
+  type AttentionGateService,
+  type EscalationSeverity,
+  type ListEscalationsOptions,
+  type ProactiveFeedbackOutcome,
+} from './attention-gate.ts'
+import type {
+  GrowthMemoryReconcileResult,
+  MemoryChangeImpact,
+  PersonaTreeNode,
+  PersonaTreeQueryResult,
+  PersonaTreeView,
+} from './persona-tree.ts'
+import type {
+  CompanionLimits,
+  CompanionRecentPetMoment,
+  CompanionRelationshipSummary,
+  CompanionService,
+  CompanionSnapshot,
+} from './types.ts'
 
-export type { PersonaRecord, CompanionStyle, GrowthTrait, CompanionSnapshot, CompanionLimits } from './types.ts'
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    avenloAttentionGate: AttentionGateService
+    avenloCompanion: CompanionService & {
+      recordPetInteraction(sessionId: SessionId | null, action: CompanionExtendedPetAction, signal: AbortSignal): Promise<boolean>
+      setVibePreset(
+        preset: CompanionVibePreset,
+        signal?: AbortSignal,
+        options?: { readonly preserveSilent?: boolean },
+      ): Promise<void>
+      /** 只读推演当前 5 阶段关系成长摘要与里程碑清单。 */
+      relationshipSummary(now?: number): CompanionRelationshipSummary
+      /** 只读读取 10 分钟内未过期的桌宠互动情绪余韵。 */
+      recentPetMoment(now?: number): CompanionRecentPetMoment | undefined
+    }
+  }
+  interface Events {
+    /**
+     * Broadcast global panic silence so active voice calls and computer observation revoke immediately.
+     * @param silent - Effective global panic silence flag (`true` when panic mute engages).
+     * @mode emit
+     */
+    'avenlo/panic-silent'(silent: boolean): void
+    /**
+     * Broadcast explicit companion silence toggle changes committed by the owner.
+     * @param silent - Effective explicit silence flag (`true` when muted, `false` when unmuted).
+     * @mode emit
+     */
+    'avenlo/silent-changed'(silent: boolean): void
+    /**
+     * Broadcast when an opt-in scheduled companion diary or dayplan commits cleanly.
+     * @param info - Committed root Session identity and generated artifact kind.
+     * @mode emit
+     */
+    'avenlo/companion-life-generated'(info: { sessionId: string; kind: 'diary' | 'dayplan' }): void
+    /**
+     * Broadcast after committed companion persona, mood, growth, vibe, vitals, or learning updates.
+     * @param detail - Updated domain kind (`persona` | `mood` | `growth` | `vibe` | `vitals` | `learning`).
+     * @mode emit
+     */
+    'avenlo/companion-updated'(detail: { readonly kind: string }): void
+    /**
+     * Read-only broadcast when structured attention escalations are raised, updated, acknowledged, cleared, or suspended.
+     * @param event - Escalation state change summary.
+     * @mode emit
+     */
+    'avenlo/attention-escalation-changed'(event: {
+      readonly action: 'raised' | 'updated' | 'acknowledged' | 'cleared' | 'panic-silent-changed'
+      readonly sessionId: string | null
+      readonly escalationId?: string
+      readonly panicSilent: boolean
+      readonly count: number
+    }): void
+    /**
+     * Listen for committed objective memory invalidations/replacements from `avenlo-memory`
+     * to automatically demote or flag dependent DualMem subjective insights & PersonaTree nodes.
+     * @param detail - Memory invalidation kind and optional affected memory IDs.
+     * @mode emit
+     */
+    'avenlo/memory-changed'(detail: {
+      readonly kind: 'forget' | 'correct' | 'undo' | 'revert'
+      readonly affectedIds?: readonly string[]
+    }): void
+  }
+}
+
+interface OptionalServiceLookup {
+  get(name: string, strict?: boolean): unknown
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function readSanitizedDesktopPulse(ctx: Context): ExpressionContextOptions['desktopPulse'] {
+  const reader: OptionalServiceLookup = ctx
+  const service = reader.get('avenloDesktopPulse')
+  if (!isPlainObject(service) || typeof service['current'] !== 'function') return undefined
+  try {
+    const snap: unknown = Reflect.apply(service['current'], service, [])
+    if (!isPlainObject(snap)) return undefined
+    if (snap['enabled'] !== true || snap['paused'] === true) return undefined
+    const rawCategory = snap['category']
+    if (typeof rawCategory !== 'string') return undefined
+    const category = rawCategory.trim()
+    if (category.length === 0 || category === 'blind' || !/^[a-z0-9_-]{1,32}$/iu.test(category)) return undefined
+    const rawMinutes = snap['continuousMinutes']
+    const rawMs = snap['continuousCategoryMs']
+    const rawMinutesVal = typeof rawMinutes === 'number' && Number.isFinite(rawMinutes)
+      ? Math.max(0, Math.floor(rawMinutes))
+      : typeof rawMs === 'number' && Number.isFinite(rawMs)
+        ? Math.max(0, Math.floor(rawMs / 60_000))
+        : 0
+    const continuousMinutes = bucketDesktopPulseMinutes(rawMinutesVal)
+    // Strictly emit only { category, continuousMinutes }; raw window titles/process names never cross this seam.
+    return { category, continuousMinutes }
+  } catch (pulseError) {
+    void pulseError
+    return undefined
+  }
+}
+
+function hasActiveVoiceCall(ctx: Context): boolean {
+  const reader: OptionalServiceLookup = ctx
+  const service = reader.get('avenloVoicePresence')
+  if (!isPlainObject(service) || typeof service['hasActiveCall'] !== 'function') return false
+  try {
+    return Reflect.apply(service['hasActiveCall'], service, []) === true
+  } catch (callError) {
+    void callError
+    return false
+  }
+}
+
+function quantizeStep001(value: number): number {
+  const rounded = Math.round(value * 100) / 100
+  return Object.is(rounded, -0) ? 0 : rounded
+}
+
+type CompanionPluginStatePayload = CompanionSnapshot | Omit<CompanionSnapshot, 'mood'>
+
+function zeroCompanionContinuousFloats(payload: CompanionPluginStatePayload): unknown {
+  const nextMood = 'mood' in payload
+    ? { mood: { ...payload.mood, current: { energy: 0, warmth: 0, calm: 0 } } }
+    : {}
+  const nextVitals = payload.vitals === undefined
+    ? {}
+    : { vitals: { ...payload.vitals, current: { hunger: 0, thirst: 0, sleepiness: 0 } } }
+  return { ...payload, ...nextMood, ...nextVitals }
+}
+
+function maxCompanionContinuousFloatDelta(
+  previous: CompanionPluginStatePayload,
+  current: CompanionPluginStatePayload,
+): number {
+  let maxDelta = 0
+  if ('mood' in previous && 'mood' in current) {
+    for (const key of ['energy', 'warmth', 'calm'] as const) {
+      maxDelta = Math.max(maxDelta, Math.abs(previous.mood.current[key] - current.mood.current[key]))
+    }
+  }
+  if (previous.vitals !== undefined && current.vitals !== undefined) {
+    for (const key of ['hunger', 'thirst', 'sleepiness'] as const) {
+      maxDelta = Math.max(maxDelta, Math.abs(previous.vitals.current[key] - current.vitals.current[key]))
+    }
+  }
+  return maxDelta
+}
+
+/**
+ * 将投射至 `pluginState` 的模拟心情与生理数值量化到 `0.01` 步长，不改动原始 Store 精确快照。
+ * @param snapshot - `CompanionStore.snapshot()` 返回的已结算全局快照。
+ * @returns 字段顺序保持不变、连续浮点已按 `0.01` 分桶的新快照副本。
+ */
+export function quantizeCompanionSnapshotForPluginState(snapshot: CompanionSnapshot): CompanionSnapshot {
+  const quantizedMood: CompanionSnapshot['mood'] = {
+    ...snapshot.mood,
+    current: {
+      energy: quantizeStep001(snapshot.mood.current.energy),
+      warmth: quantizeStep001(snapshot.mood.current.warmth),
+      calm: quantizeStep001(snapshot.mood.current.calm),
+    },
+  }
+  if (snapshot.vitals === undefined) {
+    return { ...snapshot, mood: quantizedMood }
+  }
+  return {
+    ...snapshot,
+    mood: quantizedMood,
+    vitals: {
+      ...snapshot.vitals,
+      current: {
+        hunger: quantizeStep001(snapshot.vitals.current.hunger),
+        thirst: quantizeStep001(snapshot.vitals.current.thirst),
+        sleepiness: quantizeStep001(snapshot.vitals.current.sleepiness),
+      },
+    },
+  }
+}
+
+export type {
+  PersonaRecord,
+  CompanionStyle,
+  GrowthTrait,
+  GrowthNodeLayer,
+  GrowthStreamKind,
+  GrowthEvidenceStatus,
+  CompanionSnapshot,
+  CompanionService,
+  CompanionLimits,
+  VitalsState,
+  VitalsSnapshot,
+  VitalsEvent,
+  VitalsChange,
+  CompanionAmbientNow,
+  CompanionAmbientPromiseItem,
+  CompanionAmbientTimelineItem,
+  CompanionLearningHighlight,
+  CompanionLearningReactionKind,
+  CompanionLearningSignal,
+  CompanionRecentPetMoment,
+  CompanionRelationshipStageId,
+  CompanionRelationshipMilestone,
+  CompanionRelationshipSummary,
+  CompanionLifeHeroSnapshot,
+  CompanionTeachingStyle,
+} from './types.ts'
+export type { CompanionExtendedPetAction, CompanionVibePreset } from './store.ts'
+export type { ExpressionContextOptions } from './context.ts'
+export type { LifeCommand, LifeOverview, BodyUpdate, BodyAction, BodyActionOutcome, BodyOverview, CompanionLifestyleView } from './types.ts'
+/** Companion部署可配置的状态和成长上限。 */
 export type Config = CompanionLimits
+export { CompanionUiRemote } from './remote.ts'
+export { AttentionGate } from './attention-gate.ts'
+export { buildPersonaTree, queryPersonaTree, reconcileGrowthWithMemoryChange } from './persona-tree.ts'
+export type {
+  GrowthMemoryReconcileResult,
+  MemoryChangeImpact,
+  PersonaTreeNode,
+  PersonaTreeQueryResult,
+  PersonaTreeView,
+}
+export type {
+  AmbientCalibrationSnapshot,
+  AmbientCandidate,
+  AmbientCandidateInput,
+  AmbientEmitOptions,
+  AttentionEscalation,
+  AttentionEscalationChangedEvent,
+  AttentionEscalationInput,
+  AttentionGateOptions,
+  AttentionGateService,
+  EscalationSeverity,
+  ListEscalationsOptions,
+  ProactiveFeedbackOutcome,
+}
+/** Companion部署可配置的状态和成长上限。 */
 export const Config: z<Config> = z.object({
   maxSnapshotBytes: z.number().step(1).min(512).max(16_384).default(16_384),
   maxGrowthEntries: z.number().step(1).min(1).max(30).default(12),
   maxVisibleGrowthEntries: z.number().step(1).min(1).max(12).default(8),
 })
 export const name = 'avenlo-companion'
-export const inject = ['pluginState']
+export const inject = ['pluginState', 'systemPrompt']
 
-/** 打开一个人设拥有者；只向自己的域写入，不注册 section/context。 */
+/** 打开唯一的人设拥有者，并为领取中的任务注册动态上下文。 */
 export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   const lifetime = new AbortController()
   ctx.effect(() => () => { lifetime.abort(new Error('avenlo-companion disposed')) })
   const store = await CompanionStore.open(dshHomePath('avenlo', 'companion', 'persona.json'), config)
+  ctx.effect(() => async () => {
+    await store.flushLearningHighlights().catch(() => {})
+    store.dispose()
+  })
+  await store.initializeLegacyDefaults(lifetime.signal)
   lifetime.signal.throwIfAborted()
-  await ctx.inject(['agents', 'tools'], async scope => {
-    const installed = new Map<Agent, ReturnType<Context['inject']>>()
-    const live = new Map<Agent, { owner: Context; handle: DomainHandle }>()
-    const publish = () => {
-      for (const [agent, entry] of live) {
-        if (entry.owner.fiber.uid === null || scope.agents.get(agent.id) !== agent) continue
-        entry.handle.write(store.snapshot(agent.session.id))
+  const generation = new CompanionGenerationBridge(ctx, store, lifetime.signal)
+  ctx.effect(() => () => { generation.dispose() })
+  const publishTarget: { current?: () => void } = {}
+  const scheduler = new CompanionLifeScheduler(ctx, store, generation, lifetime.signal, () => {
+    publishTarget.current?.()
+  })
+  ctx.effect(() => async () => { await scheduler.dispose() })
+  ctx.systemPrompt.section({
+    name: 'avenlo-companion:tutoring-affect-guide', order: 350, interpolate: false,
+    text: (context) => {
+      const agent = context.agent
+      const agents = ctx.get('agents')
+      if (
+        agent === undefined
+        || agents?.get(agent.id) !== agent
+        || !agents.roots().includes(agent)
+        || agent.session.header.origin === 'subagent'
+      ) return ''
+      return renderTutoringAffectGuide()
+    },
+  })
+  ctx.systemPrompt.context({
+    name: 'avenlo-companion:tutoring-affect', order: 238, required: true, interpolate: false,
+    text: (context) => {
+      const agent = context.agent
+      const agents = ctx.get('agents')
+      if (
+        agent === undefined
+        || agents?.get(agent.id) !== agent
+        || !agents.roots().includes(agent)
+        || agent.session.header.origin === 'subagent'
+      ) return ''
+      const now = Date.now()
+      return renderTutoringAffectDynamicContext(
+        store.getLearningTrail(agent.session.id, now),
+        store.getTeachingStyle(),
+        now,
+      )
+    },
+  })
+  ctx.systemPrompt.context({
+    name: 'avenlo-companion:expression', order: 239, required: true, interpolate: false,
+    text: (context) => {
+      const agent = context.agent
+      const agents = ctx.get('agents')
+      if (
+        agent === undefined
+        || agents?.get(agent.id) !== agent
+        || !agents.roots().includes(agent)
+        || agent.session.header.origin === 'subagent'
+      ) return ''
+      const now = Date.now()
+      const sessionId = agent.session.id
+      const day = initializationDay(now)
+      const life = store.lifeOverview(day)
+      const customSchedule = life.schedule.source !== builtinLifeSource
+      const snapshot = store.snapshot(sessionId, now)
+      const recentPetMoment = store.getRecentPetMoment(now)
+      const desktopPulse = readSanitizedDesktopPulse(ctx)
+      const body = store.bodyOverview(day.slice(0, 7), day, now)
+      const relSummary = computeRelationshipSummary({ body, life, now })
+      const hasProgressedMilestone = relSummary.milestones.some(
+        item => item.achieved && item.id !== 'first-meeting',
+      )
+      const relationship = relSummary.stageId !== 'acquaintance' || hasProgressedMilestone
+        ? { stageLabel: relSummary.stageLabel, toneHint: relSummary.toneHint }
+        : undefined
+      const subjectiveInsights = !snapshot.silent ? store.activeSubjectiveInsights(3) : []
+      return renderExpressionContext(snapshot, {
+        ambient: store.ambientNow(sessionId, now, { life, body }),
+        customSchedule,
+        ...(recentPetMoment === undefined ? {} : { recentPetMoment }),
+        ...(desktopPulse === undefined ? {} : { desktopPulse }),
+        ...(relationship === undefined ? {} : { relationship }),
+        ...(subjectiveInsights.length > 0 ? { subjectiveInsights } : {}),
+      })
+    },
+  })
+  ctx.systemPrompt.context({
+    name: 'avenlo-companion:task', order: 240, required: true, interpolate: false,
+    text: context => context.agent === undefined ? '' : generation.renderContext(context.agent, context.signal ?? lifetime.signal),
+  })
+  const handle = ctx.pluginState.register('avenlo-companion', { scope: { kind: 'global' }, rootsOnly: true, maxBytes: store.maxSnapshotBytes })
+  const postures = new Map<Agent, DomainHandle>()
+  const postureSerialized = new Map<Agent, string>()
+  let lastPluginStateJson: string | undefined
+  let lastPublishedPayload: CompanionPluginStatePayload | undefined
+  let lastPublishedStructureJson: string | undefined
+  const remote: { current?: CompanionUiRemote } = {}
+  const publish = (changed = true) => {
+    lifetime.signal.throwIfAborted()
+    const snapshot = quantizeCompanionSnapshotForPluginState(store.snapshot())
+    let payload: CompanionPluginStatePayload
+    if (store.moodEnabled()) {
+      // Preserve the field order already recorded in model request prefixes.
+      payload = snapshot
+    } else {
+      const { mood: _mood, ...withoutMood } = snapshot
+      payload = withoutMood
+    }
+    const nextJson = JSON.stringify(payload)
+    const structureJson = JSON.stringify(zeroCompanionContinuousFloats(payload))
+    const minorPassiveDriftOnly = !changed
+      && lastPublishedPayload !== undefined
+      && structureJson === lastPublishedStructureJson
+      && maxCompanionContinuousFloatDelta(lastPublishedPayload, payload) < 0.02
+    if (nextJson !== lastPluginStateJson && !minorPassiveDriftOnly) {
+      lastPluginStateJson = nextJson
+      lastPublishedPayload = payload
+      lastPublishedStructureJson = structureJson
+      handle.write(payload)
+    }
+    for (const [agent, posture] of postures) {
+      const value = store.snapshot(agent.session.id).posture
+      if (value !== undefined) {
+        const nextPostureJson = JSON.stringify(value)
+        if (nextPostureJson !== postureSerialized.get(agent)) {
+          postureSerialized.set(agent, nextPostureJson)
+          posture.write(value)
+        }
       }
     }
+    if (changed) {
+      void scheduler.sync().catch(() => {
+        ctx.logger.warn('companion: failed to sync optional life schedules')
+      })
+      remote.current?.changed()
+    }
+  }
+  publishTarget.current = () => {
+    if (!lifetime.signal.aborted) {
+      publish()
+    }
+  }
+  const attentionGate = new AttentionGate({
+    maxDailyNotices: 8,
+    minGapMs: 12 * 60_000,
+    isSilent: () => store.silent(),
+    readProactivity: () => store.proactivity(),
+    hasActiveCall: () => hasActiveVoiceCall(ctx),
+    onEscalationChanged: (event) => {
+      try {
+        ctx.emit('avenlo/attention-escalation-changed', event)
+      } catch (emitError) {
+        void emitError
+      }
+    },
+  })
+  ctx.effect(() => {
+    const offPanic = ctx.on('avenlo/panic-silent', (silent) => {
+      attentionGate.setPanicSilent(silent)
+    }, { global: true })
+    const offSilent = ctx.on('avenlo/silent-changed', (silent) => {
+      if (!silent) attentionGate.setPanicSilent(false)
+    }, { global: true })
+    const offMemoryChanged = ctx.on('avenlo/memory-changed', (detail) => {
+      if (lifetime.signal.aborted) return
+      void store.reconcileMemoryChange(detail, { signal: lifetime.signal }).then((outcome) => {
+        if (lifetime.signal.aborted || outcome.changedIds.length === 0) return
+        publish()
+        emitCompanionUpdated(ctx, 'growth')
+      }).catch(() => {
+        // Reconcile errors must never interrupt the objective memory change broadcast.
+      })
+    }, { global: true })
+    return () => {
+      offPanic()
+      offSilent()
+      offMemoryChanged()
+    }
+  })
+  ctx.provide('avenloAttentionGate', attentionGate)
+  ctx.provide('avenloCompanion', {
+    snapshot: () => store.snapshot(),
+    snapshotFor: (sessionId: string) => store.snapshot(sessionId as SessionId),
+    silent: () => store.silent(),
+    proactivity: () => store.proactivity(),
+    ambientNow: (sessionId?: string, now?: number) => store.ambientNow(sessionId, now),
+    relationshipSummary: (now?: number) => store.relationshipSummary(now),
+    recentPetMoment: (now?: number) => store.getRecentPetMoment(now),
+    anger: (now?: number) => store.currentAnger(now),
+    bodyOverview: (month: string, day: string, now?: number) => store.bodyOverview(month, day, now),
+    lifeOverview: (day: string) => store.lifeOverview(day),
+    async generateLifeSilently(kind, date, signal) {
+      const combined = AbortSignal.any([lifetime.signal, signal])
+      combined.throwIfAborted()
+      const agents = ctx.get('agents')
+      const preferredAgent = agents?.roots().find(
+        candidate => agents.get(candidate.id) === candidate && candidate.status === 'idle',
+      )
+      const result = await generation.generateSilently(kind, date, combined, {
+        ...(preferredAgent === undefined ? {} : { preferredAgent }),
+      })
+      publish()
+      return result
+    },
+    async setVibePreset(preset, signal, options) {
+      const combined = signal === undefined ? lifetime.signal : AbortSignal.any([lifetime.signal, signal])
+      combined.throwIfAborted()
+      const beforeSilent = store.silent()
+      await store.setVibePreset(preset, combined, options)
+      publish()
+      const afterSilent = store.silent()
+      if (afterSilent !== beforeSilent) {
+        ctx.emit('avenlo/silent-changed', afterSilent)
+      }
+      emitCompanionUpdated(ctx, 'vibe')
+    },
+    async recordPetInteraction(sessionId, action, signal) {
+      const combined = AbortSignal.any([lifetime.signal, signal])
+      combined.throwIfAborted()
+      const notifyIfCommitted = (recorded: boolean): void => {
+        if (!recorded) return
+        publish()
+        const specKind = PET_INTERACTION_SPECS[action].kind
+        emitCompanionUpdated(ctx, specKind === 'mood' ? 'mood' : 'vitals')
+      }
+      if (sessionId === null) {
+        const recorded = await store.recordPetInteraction(null, action, () => !combined.aborted, combined)
+        notifyIfCommitted(recorded)
+        return recorded
+      }
+      const agents = ctx.get('agents')
+      if (agents === undefined) return false
+      const agent = agents.roots().find(root => root.session.id === sessionId)
+      if (agent === undefined) return false
+      const live = () => agents.get(agent.id) === agent
+        && agents.roots().includes(agent)
+        && ctx.get('sessions')?.get(sessionId) === agent.session
+      const recorded = await store.recordPetInteraction(sessionId, action, live, combined)
+      notifyIfCommitted(recorded)
+      return recorded
+    },
+    learningSignalFor: (sessionId: string, now?: number) => store.getLearningSignal(sessionId as SessionId, now),
+    learningTrailFor: (sessionId: string, now?: number) => store.getLearningTrail(sessionId as SessionId, now),
+    learningHighlights: () => store.getLearningHighlights(),
+    teachingStyle: () => store.getTeachingStyle(),
+    async setTeachingStyle(style, signal) {
+      const combined = signal === undefined ? lifetime.signal : AbortSignal.any([lifetime.signal, signal])
+      combined.throwIfAborted()
+      await store.setTeachingStyle(style, combined)
+      publish()
+      emitCompanionUpdated(ctx, 'persona')
+    },
+    personaTree: () => store.personaTree(),
+    queryPersonaTree: (query: string, maxNodes?: number) => store.queryPersonaTree(query, maxNodes),
+  })
+  publish(false)
+  await scheduler.sync(lifetime.signal)
+  remote.current = new CompanionUiRemote(ctx, store, lifetime.signal, publish, generation, scheduler)
+  ctx.on('agent/request', async ({ agent, signal }, next) => {
+    const result = await next()
+    signal.throwIfAborted()
+    const agents = ctx.get('agents')
+    if (
+      agent.session.header.origin === 'subagent'
+      || (agents !== undefined && !agents.roots().includes(agent))
+    ) return result
+    publish(false)
+    return result
+  }, { global: true })
+  await ctx.inject(['agents', 'tools'], async (scope) => {
+    const installed = new Map<Agent, ReturnType<Context['inject']>>()
     const install = (agent: Agent): ReturnType<Context['inject']> => {
       const existing = installed.get(agent)
       if (existing !== undefined) return existing
-      const fiber = agent.ctx.inject(['pluginState', 'tools'], async owner => {
+      if (!scope.agents.roots().includes(agent) || agent.session.header.origin === 'subagent') {
+        const noop = agent.ctx.inject([], () => {})
+        installed.set(agent, noop)
+        return noop
+      }
+      const fiber = agent.ctx.inject(['tools'], async (owner) => {
         owner.effect(() => async () => {
-          live.delete(agent)
+          postures.get(agent)?.clear()
+          postures.delete(agent)
+          postureSerialized.delete(agent)
           installed.delete(agent)
           await store.detachSession(agent.session.id)
         })
         await store.attachSession(agent.session.id)
-        owner.fiber.assertActive()
-        lifetime.signal.throwIfAborted()
-        const handle = owner.pluginState.register('avenlo-companion', {
+        const posture = ctx.pluginState.register('avenlo-companion-posture', {
           scope: { kind: 'session', id: agent.session.id }, maxBytes: store.maxSnapshotBytes,
         })
-        live.set(agent, { owner, handle })
-        handle.write(store.snapshot(agent.session.id))
-        registerCompanionTools(owner, agent, store, publish, lifetime.signal)
+        postures.set(agent, posture)
+        owner.fiber.assertActive()
+        lifetime.signal.throwIfAborted()
+        publish()
+        registerCompanionTools(owner, agent, store, publish, lifetime.signal, generation, (kind) => {
+          emitCompanionUpdated(ctx, kind)
+        })
       })
       installed.set(agent, fiber)
       return fiber
     }
     scope.on('agent/created', async ({ agent }) => { await install(agent) })
-    scope.on('agent/disposed', async ({ agent }) => { await installed.get(agent)?.dispose() })
+    scope.on('agent/disposed', ({ agent }) => {
+      const fiber = installed.get(agent)
+      if (fiber !== undefined) void Promise.resolve(fiber.dispose()).catch(() => {
+        scope.logger.warn('companion: failed to dispose the agent scope')
+      })
+    })
     scope.effect(() => async () => {
       const fibers = [...installed.values()]
       installed.clear()
       await Promise.all(fibers.map(fiber => fiber.dispose()))
-      live.clear()
+      postures.clear()
+      postureSerialized.clear()
       await store.idle()
     })
     for (const agent of scope.agents.list()) await install(agent)

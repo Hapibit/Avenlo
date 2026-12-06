@@ -1,12 +1,14 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { CompanionStore } from '../src/store.ts'
 
 const directories: string[] = []
 afterEach(async () => {
+  vi.useRealTimers()
+  vi.restoreAllMocks()
   for (const path of directories.splice(0)) {
     if (!resolve(path).startsWith(resolve(tmpdir()) + sep + 'avenlo-companion-')) throw new Error('unexpected cleanup path')
     await rm(path, { recursive: true, force: true })
@@ -16,6 +18,13 @@ async function fixture(maxSnapshotBytes?: number) {
   const root = await mkdtemp(join(tmpdir(), 'avenlo-companion-'))
   directories.push(root)
   const path = join(root, 'avenlo', 'companion', 'persona.json')
+  if (maxSnapshotBytes !== undefined) {
+    await mkdir(join(root, 'avenlo', 'companion'), { recursive: true })
+    await writeFile(path, JSON.stringify({ format: 1, persona: {
+      name: 'Avenlo', description: '', growthEnabled: true, growth: [],
+      style: { length: 'normal', sass: 0, cute: 0, action: 0, swearLevel: 'off', swearWords: [], filler: false, selfMock: false, custom: '' },
+    } }))
+  }
   return { path, store: await CompanionStore.open(path, maxSnapshotBytes === undefined ? {} : { maxSnapshotBytes }) }
 }
 
@@ -26,25 +35,30 @@ it('persists the one product persona while leaving mood and memories out of that
   expect(store.persona().style.swearLevel).toBe('off')
   const reopened = await CompanionStore.open(path)
   expect(reopened.persona()).toEqual(store.persona())
-  const disk = JSON.parse(await readFile(path, 'utf8'))
+  const disk: unknown = JSON.parse(await readFile(path, 'utf8'))
   expect(disk).not.toHaveProperty('mood')
   expect(disk).not.toHaveProperty('memories')
 })
 
-it('keeps simulated mood scoped to a live Session and does not restore it as a remembered experience', async () => {
+it('shares durable mood across root Sessions while keeping their posture independent', async () => {
+  vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000)
   const { store, path } = await fixture()
   const first = SessionId('s1'), second = SessionId('s2')
   await store.attachSession(first)
   await store.attachSession(second)
   await store.setMood(first, { label: '专注', deltas: { energy: 0.4 }, reason: '当前任务表达姿态' })
   expect(store.snapshot(first).mood.label).toBe('专注')
-  expect(store.snapshot(second).mood.label).not.toBe('专注')
+  expect(store.snapshot(second).mood.label).toBe('专注')
+  await store.setPosture(second, { label: '严肃', constraints: ['简洁'] })
+  expect(store.snapshot(second).posture?.label).toBe('严肃')
+  expect(store.snapshot(first).posture?.label).not.toBe('严肃')
   expect(store.snapshot(first).mood.simulated).toBe(true)
   await store.detachSession(first)
-  expect(() => store.snapshot(first)).toThrow(/Session|session/)
+  expect(store.snapshot(first).mood.label).toBe('专注')
+  expect(store.snapshot(first).posture).toBeUndefined()
   const reopened = await CompanionStore.open(path)
   await reopened.attachSession(first)
-  expect(reopened.snapshot(first).mood.label).not.toBe('专注')
+  expect(reopened.snapshot(first).mood.label).toBe('专注')
 })
 
 it('bounds editable growth independently of the base persona and allows disabling or removing it', async () => {
@@ -66,6 +80,7 @@ it('bounds editable growth independently of the base persona and allows disablin
 })
 
 it('rejects a snapshot over its complete UTF-8 domain budget without changing the old persona or mood', async () => {
+  vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000)
   const { store } = await fixture(1200)
   const session = SessionId('s1')
   await store.attachSession(session)
@@ -78,13 +93,14 @@ it('rejects a snapshot over its complete UTF-8 domain budget without changing th
 
 it('fails closed when a durable style violates the supported levels', async () => {
   const { path } = await fixture()
-  const document = JSON.parse(await readFile(path, 'utf8'))
+  const document = JSON.parse(await readFile(path, 'utf8')) as { persona: { style: { sass: number } } }
   document.persona.style.sass = 99
   await writeFile(path, JSON.stringify(document), 'utf8')
   await expect(CompanionStore.open(path)).rejects.toThrow(/style|level|风格/)
 })
 
-it('keeps persistent persona and transient mood unchanged when the operation is cancelled before mutation', async () => {
+it('keeps durable persona and mood unchanged when cancelled before mutation', async () => {
+  vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000)
   const { store } = await fixture()
   const session = SessionId('s1')
   await store.attachSession(session)

@@ -3,35 +3,47 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/avenlo/companion/README.md
 /:
-  en: eba1e148f29c205d
-  zh: 9207a23467452424
+  en: c29a87005efde717
+  zh: 6303e118ca023a10
 /deepseek-ai-dsh-avenlo-companion:
   en: 17e3e503f83c2ea4
   zh: 0b0c4959d7b2922c
 /deepseek-ai-dsh-avenlo-companion/summary:
-  en: 76e9e1c6ff522405
-  zh: 2c00a5b407824dcd
+  en: e3c4a8e0793e27ab
+  zh: cb50b13d2e220d9b
+/deepseek-ai-dsh-avenlo-companion/table-of-contents:
+  en: 3b27627319aef32f
+  zh: 8d11ad60a0d7b0f6
+/deepseek-ai-dsh-avenlo-companion/life-and-body-interface:
+  en: b02889ca28598875
+  zh: c92a3cc41dc8ff76
+/deepseek-ai-dsh-avenlo-companion/task-context:
+  en: da6b1a7d1822037e
+  zh: 7e215cf601c45b71
 /deepseek-ai-dsh-avenlo-companion/persona-and-simulated-state:
-  en: 58b457a2e8d19d18
-  zh: 9123d96e8745e3ed
+  en: 6e3bbc00de97d9ff
+  zh: 9b555451d15e4a5d
 /deepseek-ai-dsh-avenlo-companion/source-reuse:
-  en: 9183cdc761829d1a
-  zh: 85697bc22021a5ad
+  en: 53e9d47b09451f6e
+  zh: 999d3b3cf2cee780
 /deepseek-ai-dsh-avenlo-companion/model-experience:
   en: 215e7ba838619b7b
-  zh: 215e7ba838619b7b
+  zh: a311da3843709f90
 /deepseek-ai-dsh-avenlo-companion/model-experience/persona-and-current-expression:
   en: 113396c5ae89003f
-  zh: 113396c5ae89003f
+  zh: 995a6d805f6a6430
 /deepseek-ai-dsh-avenlo-companion/model-experience/persona-and-current-expression/what-the-model-sees:
-  en: 12e5876493d04589
-  zh: d207ba725b97ed45
+  en: 7b2e1f5dbb8c6561
+  zh: a1ea43db7c12fb30
 /deepseek-ai-dsh-avenlo-companion/model-experience/persona-and-current-expression/token-effect:
-  en: e010c1c8d6ec3ce6
-  zh: 4895cdfafb8b0929
+  en: 9c961ad75996d8b8
+  zh: 8c0bca2423a3146e
 /deepseek-ai-dsh-avenlo-companion/model-experience/persona-and-current-expression/kv-cache-effect:
-  en: 878b46fbdad13056
-  zh: c33651db38c6a802
+  en: 17b4b550ebf30bb4
+  zh: ee31edcfd3be6241
 /deepseek-ai-dsh-avenlo-companion/known-limitations-and-deferred-work:
-  en: bee0f3a2c2e19eaf
-  zh: fad1e72c4f1a996a
+  en: d951483da245fb71
+  zh: 4e6292fffd6b6308
+/deepseek-ai-dsh-avenlo-companion/known-limitations-and-deferred-work/dev-note:
+  en: e67f633dc6fe7773
+  zh: 3bb0c20c93f16f98

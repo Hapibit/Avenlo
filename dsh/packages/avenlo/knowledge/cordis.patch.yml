@@ -1,0 +1,6 @@
+# The profile owns activation for both the workspace knowledge Host and its UI.
+- insert:
+    - id: avenlo-knowledge
+      name: '@deepseek-ai/dsh-avenlo-knowledge/raglite'
+    - id: ui-avenlo-knowledge
+      name: '@deepseek-ai/dsh-client-ui-avenlo-knowledge'

@@ -1,0 +1,17 @@
+{
+  "extends": "../../../tsconfig.base.json",
+  "compilerOptions": { "rootDir": "src", "outDir": "lib/types" },
+  "include": ["src"],
+  "references": [
+    { "path": "../../../vendor/cordis" },
+    { "path": "../../../vendor/schemastery" },
+    { "path": "../../attachment/attachment" },
+    { "path": "../../computer-use/computer-use" },
+    { "path": "../../core/agent" },
+    { "path": "../../core/plugin-state" },
+    { "path": "../../core/session" },
+    { "path": "../../core/tools" },
+    { "path": "../../interaction/user-questions" },
+    { "path": "../../typert/protocol" }
+  ]
+}

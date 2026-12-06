@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Avenlo 工作区知识库",
+    "description": "按工作区维护本地 SQLite FTS5 与词向量索引、不可变原件与物理页引文，并支持 Codfish 或纯远端 RAGFlow 接入。"
+  }
+}

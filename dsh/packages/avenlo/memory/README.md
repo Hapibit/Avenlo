@@ -1,5 +1,5 @@
 ---
-description: "Avenlo bounded recent events and user-approved local memories."
+description: "Avenlo scoped memory, in-turn evolution and bounded recent notes."
 kind: "package-reference"
 ---
 
@@ -9,43 +9,97 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-One Host plugin owns `$DSH_HOME/avenlo/memory/memories.json` and `recent.json`, resolved by `dshHomePath`. It registers one synchronous `avenlo-memory:recent` context at order 230 with `required: true` and `interpolate: false`. It uses the existing Session, Loop and compaction implementation; it does not use an `agent/request` prefetch, another context injector, a private model or a message-format change.
+One Host owns the local memories.json and recent.json under $DSH_HOME/avenlo/memory, resolved by dshHomePath. Memories take effect directly by default; optional cautious mode retains drafts. The three categories remain user_fact, ai_background and shared_experience. Knowledge-base data and companion state have separate owners.
 
+## Table of Contents
+
+- [Ownership and writes](#ownership-and-writes)
+- [Recent events](#recent-events)
+- [Source reuse](#source-reuse)
+- [Model Experience](#model-experience)
+- [Known Limitations and Deferred Work](#known-limitations-and-deferred-work)
+- [Dev Note](#dev-note)
+
+-----
+
+<a id="ownership-and-writes"></a>
 ## Ownership and writes
 
-The long-term file owns drafts, three memory categories (`user_fact`, `ai_background`, `shared_experience`), approval records, fact identities and persistent replacement/derived invalidation links. A draft is not searchable and is not automatically added to recent context. Corrections and derived invalidation commit together in that file. Deleting a replacement cannot reactivate an old value. Recent readers consult this same validity source before returning referenced notes.
+The global user manager has its own authenticated-owner RPC path on this same Store and does not require an Agent or a selected Session. Owner management can read the library while each record keeps its model usage scope. Its Host-created owner-ui source records an operation identity and reported user input without a fabricated Session or transcript sequence. Recent-note sources remain actual Session sources. Model tools and MemoryView retain their original restrictions; owner methods are not model tools.
 
-`avenlo_memory_draft`, `avenlo_memory_review`, `avenlo_memory_search`, `avenlo_memory_forget` and `avenlo_recent_note` are registered per live Agent and removed on unload. Their execution checks the exact calling root Agent; child tasks do not automatically acquire the memory store. Sources bind to the calling Session's real task input. Nature distinguishes reported, observed and fictional content; user approval authorizes retention and does not establish factual truth.
+Owner writes prepare an exact Host snapshot, then commit only its one-use ID. Sensitive/scope/draft confirmations show that snapshot in the user page; caller-provided owner/confirmed/source fields cannot authorize a write. Locked commit checks reject stale library contents, changed official workspace membership, expiry, cancellation and replay. Backup IO is followed by a fresh admission check before the first business atomic write. No-change reads and recall misses do not write or upgrade the library.
 
-The Host calls `userQuestions.ask()` directly with the exact reviewed draft batch. One answer may approve all, reject all or approve selected entries; unselected entries remain drafts. Missing answerers, cancellation before atomic work starts, wrong question identities, ambiguous options and free-text claims cannot approve records. No model argument can supply an approval result. `MemoryHost.confirm(ids)` and `reject(ids)` are independently testable without a Client. The shipped question UI is reused; this package adds no Client or remote API.
+New code reads memory formats 1 and 2. Before the first actual write to a format-1 library it keeps the exact original as memories.format1.backup.json, then writes format 2 with both legacy Session and owner-ui sources, including nested drafts and audit. Opening/reading alone preserves the old bytes. A conflicting backup fails instead of replacing it. Old readers reject the new version; downgrade is unsupported. recent.json and the official Session format retain their existing versions. This migration is separate from the knowledge base.
 
+remember/correct deduplicate literal equivalents, replace explicit or narrowly recognized facts, and merge explicit complementary targets. Replacement invalidates dependent facts; deleting a new value never revives an old row. Fact changes and evolution audit commit in the same file. Undo creates new versions and remaps the affected dependency chain. Concurrent or already-forgotten changes reject stale undo.
+
+Finite matching recognizes complete user/I and prefer/like equivalents, opposite preferences about the same object, names and explicit current residences. A complete plan can enumerate its tasks to supplement plans for the same time and action. Different times, actions or scopes are not merged, and unstated tasks are never inferred. Direct writes and cautious approvals share one commit path. Every commit checks remaining same-slot facts outside its actual invalidation closure, including writes with explicit targets; conflicting drafts fail the whole batch without silently replacing newer facts. Conflict checks cover scopes that can appear together: global conflicts with any narrower scope, and the current view combines its Session and workspace facts. Disjoint private Sessions stay independent. Automatic target selection still uses the exact scope. Undo applies the same conflict checks before restoring a new version. Source confirmation, human editing and scope changes never bypass cautious mode.
+
+Personal preferences and names default to global. Project facts and verified experiences default to the registered workspace, falling back to the current Session if it has no workspace membership. An explicit workspace write requires that membership. Temporary circumstances and facts with expiry default to the Session. SDK-minimal does not infer membership from cwd. Search and user lists filter by current visibility. ISO UTC expiresAt is strictly parsed. Expired records remain in history, and model recall updates lastUsedAt/useCount without counting user browsing.
+
+Scope classification does not require workspace identity. Explicit global selection for project content requires confirmation. Reads evaluate expiry and dependencies along the current version's directed history. Settlement covers every expired item at its existing scope. Merged sources retain external dependencies. An independent branch restored by undo excludes dependencies added only by the undone revision.
+
+Format-one files missing scope/use fields read as global, no expiry, count zero and lastUsedAt=createdAt. Missing evolution/cautious fields become an empty audit and cautious mode off. Malformed fields fail without replacing the file with an empty library. Secrets, passwords, passphrases, identity and bank numbers are refused before draft, long-term or recent writes; other sensitive content needs confirmation.
+
+Model tools check verified full source text and candidate text before clause matching. The Host rechecks before confirmation and Store entries recheck before writing. Labelled credential checks include parenthesized descriptions, values without a colon, retention verbs after the label, PIN/passport values and grouped card numbers; ordinary technical topics remain supported. Full source text travels only in the non-persistent verifiedSourceText call argument, never a model parameter or file field. Unextracted direct user input uses its own text as the source. Confirmation cannot authorize credential retention.
+
+Sensitive retention checks cover both saved text and source.detail, including bounded first-person diabetes and hypertension statements; unused source text alone does not add a card. The card displays those fields, scope and explicit or inferred evolution references before saving. Confirmation freezes its target set; a new automatic target appearing during the wait requires another operation. Retention permission leaves a draft inactive in cautious mode and never automatically opens another approval card. Sensitive shared notes use the existing sharing card. Draft review validates replacement, merge and derivation references against the current view before issuing any question, so another Session cannot obtain a private old value from a global draft. Omitting the view limits review and forgetting to global records and references; internal ID reads retain their trusted behavior.
+
+The Host validates source_seq against this Session's own native user messages. It can be omitted when the Session has a sole eligible input or when the current turn has a single eligible input; when the current turn needs disambiguation, omitting it returns up to eight recent Session source references (`source_refs`) for an explicit retry without silent guessing. Direct authority additionally needs an owner marker, this tool's current turn, and local safety gating: either the owner user-rpc marker or a final ASR source carrying `voice-final` (plus Host-verified Omni ASR text); internal voice handoffs remain `avenlo-voice` (legacy read-only `dsh-livevoice`) and do not qualify. Runtime contexts and inherited/foreign sequences fail. An unmarked user message, including /plan, does not establish human authority and requires confirmation; SDK/ACP callers share that limitation. Negative instructions reject drafts too. Base-persona changes, ambiguous deletion and global scope elevation retain official userQuestions confirmation; no model approved flag substitutes for a human answer.
+
+The user-only avenloMemory Remote exposes the same Store through the [memory book](../../client/ui-avenlo-memory/README.md): manual remembering, correction, forgetting, scope changes, audit undo, sanitized digest reading, and cautious-mode control, backed by inline one-click undo chips in chat; verified pet inputs travel through the unified root Session (`avenlo-pet` source verified via `avenloPetPresence`), while any legacy `avenlo-pet:<petId>` cue namespaces stay isolated without touching root Session sequences. Optional draft review uses one single-choice item per draft; skipped/text-only answers retain it.
+
+Remember, correct, draft, and recent tools preserve all hard safety redlines (refusing secrets/credentials, cancellation gestures, questions/hypotheticals, injected instruction tokens, fabricated technical entities or identities, and same-topic polarity flips) while permitting natural semantic paraphrasing, cross-lingual summarization, and natural corrections from the cloud model; exact clause matching preserves negation and identifiers such as C++. Save-prefix separators and cross-session global promise expiry remain guarded, and whole-line cancellation gestures block retention. “The last one” identifies only the uniquely latest fact sourced from this Session's own input, never a global entry updated by another Session. The zero-token hippocampal cue ring (`cues.json`) consolidates under a per-session single-flight lock on manual trigger, compaction, or nightly dream without silently dropping rejected candidates.
+
+The read-only evolution projection includes an undone flag computed from the complete audit before private filtering and pagination. It exposes no hidden undo record and promises only prior-undo status, not that every other undo precondition is satisfied. The flag is absent from the persisted format-one audit.
+
+<a id="recent-events"></a>
 ## Recent events
 
-Callers provide short notes rather than copied transcript messages. Notes retain source Session/event positions and explicit `session` or `shared` visibility. A reader omits its own still-visible source; another permitted root Session can receive shared notes. `session/event` follows exact compaction `shadowedSeqs`, waits for the actual surface replacement and records prepared notes; it never generates a new summary. `turn/end` only prunes and enforces bounds.
+One root-only required literal context, avenlo-memory:recent at order 230, projects up to 4096 UTF-8 bytes across reserved budgets for `<recent_memory>`, `<core_memory>` (pinned, workspace, top user facts, and top shared experiences / AI background), and local BM25 `<recalled_memory>`, truncating oversized entries instead of dropping entire sections. Notes retain sources and memory links; shared notes require a user sharing decision; untrusted-source session notes require confirmation. Fact invalidation and same-source cleanup remove linked recent content, including legacy copies. Same-source cleanup is deliberately conservative and can remove independent events from the same input. Visible transcript sources suppress duplicate recent text. Compaction only marks existing note sources; no transcript summarizer runs here. Live-voice projection `avenloMemoryContext.renderForSession` fits the voice summary and UTF-8 bounded `<recent_memory>` within 1200 chars without duplicating `<core_memory>`.
 
-`maxRecentItems` defaults to 8 and can be lowered to 1. `maxRecentBytes` defaults to 2048 UTF-8 bytes and can be lowered to 64. The complete XML-wrapped JSON context, including metadata, fits the limit. Whole old notes are evicted; one oversized note is rejected without replacing the previous value. `writeRecent(writer, note)` accepts an explicitly supplied write-only `RecentWriter`; it does not discover a hidden singleton or give other packages long-term reads. Future product composition must pass that capability deliberately.
+Copy matching requires complete normalized equality; explicit memoryIds and shared source attribution still apply. A recent note created before its long-term fact also becomes invalid after correction/replacement when it shares a source or the complete old text; unrelated notes from other sources remain. Forgetting a merge traverses every historical source and cleans old recent notes; independent branches restored by undo remain separate. Historical-source coverage for recent references supports linking and cleanup, but a new version ID cannot make superseded text current again.
 
+<a id="source-reuse"></a>
+## Source reuse
+
+The pinned slow-stack/mneme source supplies BM25 ranking, vector serialization and SQLite metadata, hybrid ranking, and structured tool receipts. Avenlo keeps its own fact storage and permissions. Adaptation details and MIT attribution are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+-----
+
+<a id="model-experience"></a>
 ## Model Experience
 
 ### Recent context and retrieval
 
 #### What the model sees
 
-The corresponding live root Agent receives `<recent_memory>` in the official runtime-context user message. Empty or diagnostic assemblies emit no recent text. Long-term content arrives only through tools after approval; current companion state is owned by its separate package and the existing plugin-state provider.
+The root logical Agent receives `<recent_memory>` in the official runtime-context user message. Long-term facts arrive through bounded retrieval tools, filtered by scope and expiry. Child tasks cannot use the long-term memory tools; an official fork may retain historical parent tool results already in its copied log.
 
 #### Token effect
 
-Recent text has a complete 2048-byte maximum, which is a byte bound rather than a token reservation. Tool retrieval returns at most 20 approved records and defaults to 5. No automatic summarization, embedding or additional model request runs in this package. The initial search is keyword/full-text substring matching; semantic retrieval remains later product work.
+Recent context is byte-bounded. Search defaults to five and caps at twenty current records. Blank queries return an empty result, and drafts, expired facts, invalidated facts and records outside the current scope are excluded. Configured embedding requests allow hybrid recall; otherwise the same tool reports BM25. Mneme-derived SQLite vector storage reuses record vectors across restart by record revision and model fingerprint. The cache contains no source text or authorization and can be removed and rebuilt from current authorized records. Plan-mode recall does not write the cache or usage statistics. Search and mutation tools expose structured results while preserving their existing rendered text.
 
 #### KV Cache effect
 
-The system head is not rewritten. The existing runtime-context refresh rereads the committed in-memory recent snapshot on every Loop attempt, including overflow retries. Official compaction can shadow an old context message; the next request projects the retained notes again.
+No system-head rewrite occurs. Official refresh reprojects recent notes on every attempt, including overflow retries, after compaction can shadow an old snapshot. Long-term evolution does not create another context provider.
 
 ## Known Limitations and Deferred Work
 
-- JSON storage scans local records; semantic embeddings, a memory workbench and automatic consolidation are outside this slice.
-- Writer locks and atomic single-file replacement protect read-modify-write. The underlying utility does not guarantee fsync power-loss durability. Cross-process writers merge on writes, but this Host's live projection is not a cross-process hot-reload protocol.
-- Cancellation stops queued work and lock acquisition before atomic work starts. Once the atomic utility has been called, it may still commit; a successful write publishes the corresponding committed view. Stop does not revoke an already recorded approval; use explicit forgetting to invalidate retained facts.
-- The configured question answerer is trusted to represent the user. This is not a sandbox against malicious Host code, file edits or a deliberately automated answerer.
-- Invalidation excludes records and referenced notes from future store reads; it does not erase historical Session messages, compaction summaries or data already sent to a remote model.
-- UI behavior, real provider responses and installation packaging remain separate acceptance surfaces.
+<a id="known-limitations-and-deferred-work"></a>
+
+- Rule matching cannot understand arbitrary paraphrases; unsupported or ambiguous instructions fail or ask. Host code and the question answerer are trusted, not a malicious-plugin sandbox.
+- Locks and atomic replacement protect each file. Forgetting writes long-term invalidation (`memories.json`) before recent cleanup (`recent.json`); failure between files is reported, not claimed as transactional success, and `bounded` filters stale references on reload. The utility does not guarantee fsync power-loss durability or cross-process live reload.
+- Cancellation is effective before atomic commit. After commit, the audit and actual facts remain even if the official tool response later becomes cancelled. Stop is not rollback.
+- Logical forgetting excludes future retrieval and recent projection; audit history, original Session messages and already-sent remote contexts are not erased.
+- Real models, browser/device interaction and installation packaging require separate acceptance.
+
+<a id="dev-note"></a>
+### Dev Note
+
+<details>
+<summary>Working context for maintainers — click to expand</summary>
+
+None.
+
+</details>

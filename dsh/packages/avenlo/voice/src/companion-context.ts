@@ -1,0 +1,452 @@
+import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-agent'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import { parseRealtimeDelegation } from './handoff.js'
+import { hasToolCalls, textFromBlocks } from './text.js'
+
+interface CompanionStyleLike {
+  length?: string
+  sass?: number
+  playfulness?: number
+  cute?: number
+  action?: number
+  swearLevel?: string
+  filler?: boolean
+  selfMock?: boolean
+  custom?: string
+}
+
+interface CompanionSnapshotLike {
+  persona?: { name?: string; description?: string; style?: CompanionStyleLike }
+  growthEnabled?: boolean
+  growth?: { text?: string; enabled?: boolean; pinned?: boolean }[]
+  mood?: { label?: string; current?: Record<string, number> }
+  vitals?: { label?: string; hints?: string[] }
+  posture?: { label?: string; constraints?: string[] }
+}
+
+interface CompanionApi {
+  snapshot?(): unknown
+  snapshotFor?(sessionId: string): unknown
+  getSnapshot?(): unknown
+  silent?(): boolean
+  proactivity?(): number
+  ambientNow?(sessionId?: string, now?: number): unknown
+  relationshipSummary?(now?: number): unknown
+  recentPetMoment?(now?: number): unknown
+  teachingStyle?(): unknown
+  learningSignalFor?(sessionId: string, now?: number): unknown
+  learningTrailFor?(sessionId: string, now?: number): unknown
+}
+
+const TEACHING_STYLE_HINTS: Readonly<Record<string, string>> = {
+  'analogy-first': 'analogy-first (lead with intuitive analogies before details)',
+  'hands-on-lab': 'hands-on-lab (encourage interactive exploration and concrete examples)',
+  'concise-direct': 'concise-direct (lead with key conclusions and core invariants)',
+}
+
+interface SanitizedLearningSignal {
+  readonly kind: 'explored' | 'aha' | 'confused'
+  readonly topic: string
+  readonly title: string
+  readonly detail: string
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null
+}
+
+function text(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+/** User-authored persona text must not break the <companion> section. */
+function clean(value: unknown, max: number): string {
+  return text(value).replaceAll(/<\/?companion>/giu, '').replaceAll(/\s+/gu, ' ').slice(0, max)
+}
+
+function styleLine(style: CompanionStyleLike | undefined): string {
+  if (style === undefined) return ''
+  const parts: string[] = []
+  const length = clean(style.length, 24)
+  if (length.length > 0) parts.push(`length=${length}`)
+  if (typeof style.sass === 'number' && Number.isFinite(style.sass)) parts.push(`sass=${style.sass}`)
+  if (typeof style.playfulness === 'number' && Number.isFinite(style.playfulness)) {
+    parts.push(`playfulness=${style.playfulness}`)
+  }
+  if (typeof style.cute === 'number' && Number.isFinite(style.cute)) parts.push(`cute=${style.cute}`)
+  if (typeof style.action === 'number' && Number.isFinite(style.action)) parts.push(`action=${style.action}`)
+  const swearLevel = clean(style.swearLevel, 24)
+  if (swearLevel.length > 0 && swearLevel !== 'off') parts.push(`swearLevel=${swearLevel}`)
+  if (style.filler === true) parts.push('filler=on')
+  if (style.selfMock === true) parts.push('self-mock=on')
+  const custom = clean(style.custom, 200)
+  if (custom.length > 0) parts.push(`custom=${custom}`)
+  return parts.join('; ')
+}
+
+function renderRelationshipLine(api: CompanionApi | undefined): string {
+  try {
+    const rel = typeof api?.relationshipSummary === 'function' ? api.relationshipSummary() : undefined
+    if (!isRecord(rel)) return ''
+    const stageLabel = clean(rel.stageLabel, 40)
+    if (stageLabel.length === 0) return ''
+    const toneHint = clean(rel.toneHint, 120)
+    return `Relationship: ${stageLabel}${toneHint.length > 0 ? ` (${toneHint})` : ''}`
+  } catch {
+    return ''
+  }
+}
+
+function renderRecentPetMomentLine(api: CompanionApi | undefined): string {
+  try {
+    const moment = typeof api?.recentPetMoment === 'function' ? api.recentPetMoment() : undefined
+    if (!isRecord(moment)) return ''
+    const summary = clean(moment.summary, 140)
+    if (summary.length === 0) return ''
+    const kind = clean(moment.kind, 24)
+    return `Recent pet moment (simulated, expression only): ${kind.length > 0 ? `[${kind}] ` : ''}${summary}`
+  } catch {
+    return ''
+  }
+}
+
+function renderTeachingStyleLine(api: CompanionApi | undefined): string {
+  try {
+    const raw = typeof api?.teachingStyle === 'function' ? api.teachingStyle() : undefined
+    const style = clean(raw, 40)
+    if (style.length === 0 || style === 'balanced') return ''
+    return `Teaching style: ${TEACHING_STYLE_HINTS[style] ?? style}`
+  } catch {
+    return ''
+  }
+}
+
+function parseLearningSignal(value: unknown): SanitizedLearningSignal | undefined {
+  if (!isRecord(value)) return undefined
+  const kind = value.kind
+  if (kind !== 'explored' && kind !== 'aha' && kind !== 'confused') return undefined
+  const topic = clean(value.topic, 40)
+  if (topic.length === 0) return undefined
+  return {
+    kind,
+    topic,
+    title: clean(value.title, 48),
+    detail: clean(value.detail, 100),
+  }
+}
+
+function readLearningTrail(api: CompanionApi | undefined, sessionId: string): SanitizedLearningSignal[] {
+  if (sessionId.trim().length === 0) return []
+  try {
+    if (typeof api?.learningTrailFor === 'function') {
+      const rawTrail = api.learningTrailFor(sessionId)
+      if (Array.isArray(rawTrail)) {
+        const parsed = rawTrail
+          .map(parseLearningSignal)
+          .filter((item): item is SanitizedLearningSignal => item !== undefined)
+        if (parsed.length > 0) return parsed.slice(-5)
+      }
+    }
+  } catch {
+    // Fall through to single-signal lookup.
+  }
+  try {
+    if (typeof api?.learningSignalFor === 'function') {
+      const single = parseLearningSignal(api.learningSignalFor(sessionId))
+      if (single !== undefined) return [single]
+    }
+  } catch {
+    return []
+  }
+  return []
+}
+
+function learningHint(latest: SanitizedLearningSignal, trail: readonly SanitizedLearningSignal[]): string {
+  if (latest.kind === 'confused') {
+    const confusedCount = trail.filter(item => item.kind === 'confused').length
+    return confusedCount >= 2
+      ? 'switch angle with a tiny intuitive example; no quizzes'
+      : 'gently unpack this sticking point without restarting or quizzing'
+  }
+  if (latest.kind === 'aha') {
+    return 'celebrate briefly and distill one core intuition; no quizzes'
+  }
+  return 'continue naturally from this interactive state'
+}
+
+function renderLearningLine(api: CompanionApi | undefined, sessionId: string): string {
+  const trail = readLearningTrail(api, sessionId)
+  const latest = trail.at(-1)
+  if (latest === undefined) return ''
+  const label = latest.title.length > 0 && !latest.topic.includes(latest.title)
+    ? `${latest.title} (${latest.topic})`
+    : latest.topic
+  const detailPart = latest.detail.length > 0 ? ` — ${latest.detail}` : ''
+  const trailPart = trail.length > 1
+    ? ` [trail: ${trail.slice(-3).map(item => item.kind).join('->')}]`
+    : ''
+  const prefix = `Learning (${latest.kind}): `
+  const suffix = `; ${learningHint(latest, trail)}`
+  const maxLineLength = 240
+  const bodyBudget = Math.max(0, maxLineLength - prefix.length - suffix.length)
+  const fullBody = `${label}${detailPart}${trailPart}`
+  if (fullBody.length <= bodyBudget) {
+    return `${prefix}${fullBody}${suffix}`
+  }
+  const clippedLabel = label.slice(0, bodyBudget)
+  const remaining = bodyBudget - clippedLabel.length
+  const keptTrail = trailPart.length > 0 && remaining >= trailPart.length ? trailPart : ''
+  const detailBudget = remaining - keptTrail.length
+  const detailPrefix = ' — '
+  const clippedDetail = latest.detail.length > 0 && detailBudget > detailPrefix.length
+    ? `${detailPrefix}${latest.detail.slice(0, detailBudget - detailPrefix.length)}`
+    : ''
+  return `${prefix}${clippedLabel}${clippedDetail}${keptTrail}${suffix}`
+}
+
+function isMutedNode(value: unknown): boolean {
+  if (!isRecord(value)) return false
+  return value.silent === true || value.muted === true
+}
+
+function isProactiveSilentNode(value: unknown): boolean {
+  return isMutedNode(value) || (isRecord(value) && value.proactivity === 0)
+}
+
+/** Read one snapshot-shaped value from the companion service without throwing. */
+function companionSnapshot(ctx: Context, sessionId?: string): unknown {
+  try {
+    const api = ctx.get('avenloCompanion') as CompanionApi | undefined
+    return (sessionId !== undefined ? api?.snapshotFor?.(sessionId) : undefined)
+      ?? api?.snapshot?.()
+      ?? api?.getSnapshot?.()
+      ?? api
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Check whether the companion service or session posture currently requests proactive silence.
+ * Zero proactivity suppresses proactive reminders and greetings, but is not a call-wide mute.
+ * @param ctx - host context exposing the optional `avenloCompanion` service.
+ * @param sessionId - optional session identifier for session-specific posture.
+ * @returns true when explicit silence or zero proactivity is active.
+ */
+export function isCompanionSilent(ctx: Context | undefined, sessionId?: string): boolean {
+  if (ctx === undefined || typeof ctx.get !== 'function') return false
+  try {
+    const api = ctx.get('avenloCompanion') as CompanionApi | undefined
+    if (typeof api?.silent === 'function' && api.silent()) return true
+    if (typeof api?.proactivity === 'function' && api.proactivity() === 0) return true
+  } catch {
+    return false
+  }
+  const raw = companionSnapshot(ctx, sessionId)
+  if (!isRecord(raw)) return false
+  const persona = isRecord(raw.persona) ? raw.persona : undefined
+  const style = persona !== undefined && isRecord(persona.style) ? persona.style : undefined
+  return isProactiveSilentNode(raw) || isProactiveSilentNode(persona) || isProactiveSilentNode(style)
+    || isProactiveSilentNode(raw.posture) || isProactiveSilentNode(raw.settings)
+}
+
+/**
+ * Check whether the companion service or session posture requests an explicit mute.
+ * Unlike {@link isCompanionSilent}, zero proactivity does not mute a user-initiated call.
+ * @param ctx - host context exposing the optional `avenloCompanion` service.
+ * @param sessionId - optional session identifier for session-specific posture.
+ * @returns true only when explicit silence or mute is active.
+ */
+export function isCompanionMuted(ctx: Context | undefined, sessionId?: string): boolean {
+  if (ctx === undefined || typeof ctx.get !== 'function') return false
+  try {
+    const api = ctx.get('avenloCompanion') as CompanionApi | undefined
+    if (typeof api?.silent === 'function' && api.silent()) return true
+  } catch {
+    return false
+  }
+  const raw = companionSnapshot(ctx, sessionId)
+  if (!isRecord(raw)) return false
+  const persona = isRecord(raw.persona) ? raw.persona : undefined
+  const style = persona !== undefined && isRecord(persona.style) ? persona.style : undefined
+  return isMutedNode(raw) || isMutedNode(persona) || isMutedNode(style)
+    || isMutedNode(raw.posture) || isMutedNode(raw.settings)
+}
+
+/**
+ * Compact read-only projection of the companion's persona/mood/vitals for the
+ * voice model. The voice never owns or writes this state.
+ * @param ctx - host context exposing the `avenloCompanion` service.
+ * @param sessionId - the session whose posture should be included.
+ * @returns a bounded prompt section, or an empty string when unavailable.
+ */
+export function renderCompanionContext(ctx: Context, sessionId: string): string {
+  let raw: unknown
+  let api: CompanionApi | undefined
+  try {
+    api = typeof ctx.get === 'function' ? ctx.get('avenloCompanion') as CompanionApi | undefined : undefined
+    raw = api?.snapshotFor?.(sessionId) ?? api?.snapshot?.()
+  } catch {
+    return ''
+  }
+  if (!isRecord(raw)) return ''
+  const snapshot = raw as CompanionSnapshotLike
+  const lines: string[] = []
+  const name = clean(snapshot.persona?.name, 80)
+  if (name.length > 0) lines.push(`Name: ${name}`)
+  const description = clean(snapshot.persona?.description, 400)
+  if (description.length > 0) lines.push(`Persona: ${description}`)
+  const style = styleLine(snapshot.persona?.style)
+  if (style.length > 0) lines.push(`Tone: ${style}`)
+  const growth = (snapshot.growth ?? [])
+    .filter(trait => trait.enabled !== false && text(trait.text).length > 0)
+    .sort((left, right) => Number(right.pinned === true) - Number(left.pinned === true))
+    .slice(0, 6)
+    .map(trait => clean(trait.text, 120))
+  if (snapshot.growthEnabled !== false && growth.length > 0) {
+    lines.push(`Growth: ${growth.join('; ').slice(0, 500)}`)
+  }
+  const moodLabel = clean(snapshot.mood?.label, 120)
+  if (moodLabel.length > 0) {
+    const values = isRecord(snapshot.mood?.current) ? snapshot.mood.current : {}
+    const dims = (['energy', 'warmth', 'calm'] as const)
+      .flatMap((key) => {
+        const value = values[key]
+        return typeof value === 'number' && Number.isFinite(value) ? [`${key}=${value.toFixed(2)}`] : []
+      })
+    lines.push(`Mood (simulated, expression only): ${moodLabel}${dims.length > 0 ? ` (${dims.join(', ')})` : ''}`)
+  }
+  const vitalsLabel = clean(snapshot.vitals?.label, 120)
+  if (vitalsLabel.length > 0) {
+    const hints = (snapshot.vitals?.hints ?? []).map(hint => clean(hint, 120)).filter(Boolean).slice(0, 3)
+    lines.push(`Body (simulated, never limits replies): ${vitalsLabel}${hints.length > 0 ? ` — ${hints.join('; ')}` : ''}`)
+  }
+  const posture = clean(snapshot.posture?.label, 120)
+  if (posture.length > 0) lines.push(`Current posture: ${posture}`)
+  const relationship = renderRelationshipLine(api)
+  if (relationship.length > 0) lines.push(relationship)
+  const recentPetMoment = renderRecentPetMomentLine(api)
+  if (recentPetMoment.length > 0) lines.push(recentPetMoment)
+  const teachingStyle = renderTeachingStyleLine(api)
+  if (teachingStyle.length > 0) lines.push(teachingStyle)
+  const learning = renderLearningLine(api, sessionId)
+  if (learning.length > 0) lines.push(learning)
+  try {
+    const ambient = typeof api?.ambientNow === 'function' ? api.ambientNow(sessionId) : undefined
+    if (isRecord(ambient) && text(ambient.activity).length > 0) {
+      const activity = clean(ambient.activity, 60)
+      const location = clean(ambient.location, 30)
+      const start = clean(ambient.start, 10)
+      const end = clean(ambient.end, 10)
+      const resting = ambient.resting === 'nap' || ambient.resting === 'sleep' ? `, ${ambient.resting}` : ''
+      const promises = Array.isArray(ambient.duePromises)
+        ? ambient.duePromises
+          .filter((item): item is { text?: unknown } => isRecord(item))
+          .map(item => clean(item.text, 40))
+          .filter(Boolean)
+          .slice(0, 2)
+        : []
+      const nowLine = `Now (simulated): ${activity}${location ? ` @ ${location}` : ''}${start && end ? ` (${start}-${end}${resting})` : ''}${promises.length > 0 ? `; due: ${promises.join(' / ')}` : ''}`
+      lines.push(nowLine.slice(0, 220))
+    }
+  } catch {
+    // Optional fast ambient projection never blocks call instructions.
+  }
+  if (lines.length === 0) return ''
+  const body = lines.join('\n').slice(0, 1750)
+  return `<companion>\n${body}\nStay in this character. Let the mood colour wording and pace, but NEVER refuse, delay, or shorten a reply because of mood, hunger, thirst, or sleepiness.\n</companion>`
+}
+
+interface MemoryContextApi {
+  renderForSession?(sessionId: string): string
+}
+
+/**
+ * Read-only bounded projection of approved long-term memories and recent notes
+ * for the bound session. Returns empty string when unavailable or failing.
+ * @param ctx - host context exposing the optional `avenloMemoryContext` service.
+ * @param sessionId - bound root session identifier.
+ * @returns XML-wrapped memory context block or empty string.
+ */
+export function renderMemoryContext(ctx: Context, sessionId: string): string {
+  if (typeof ctx.get !== 'function') return ''
+  let raw = ''
+  try {
+    const api = ctx.get('avenloMemoryContext') as MemoryContextApi | undefined
+    raw = typeof api?.renderForSession === 'function' ? api.renderForSession(sessionId) : ''
+  } catch {
+    return ''
+  }
+  const body = raw.replaceAll(/<\/?memory>/giu, '').trim().slice(0, 1200)
+  if (!body) return ''
+  return [
+    '<memory>',
+    'Approved long-term memories for this session (read-only background; do not invent facts beyond this; Reconsider 5-step gate [Validity/Boundary/Value/Timing/Scope] -> Ignore / Scoped-Implicit / Scoped-Explicit / Ask-First):',
+    body,
+    '</memory>',
+  ].join('\n')
+}
+
+function summarizeTurnText(value: string): string {
+  return value.replaceAll(/<\/?recent_conversation>/giu, '').replaceAll(/\s+/gu, ' ').trim().slice(0, 160)
+}
+
+function extractTurnLine(event: SessionEvent): string | undefined {
+  if (event.type === 'user/message') {
+    const raw = textFromBlocks(event.data.content)
+    if (!raw) return undefined
+    const envelopeIdx = raw.indexOf('<realtime_delegation>')
+    const delegated = envelopeIdx >= 0 ? parseRealtimeDelegation(raw.slice(envelopeIdx)) : undefined
+    const textValue = summarizeTurnText(delegated?.input ?? raw)
+    return textValue ? `User: ${textValue}` : undefined
+  }
+  if (event.type === 'assistant/message') {
+    if (hasToolCalls(event.data.message.content)) return undefined
+    const textValue = summarizeTurnText(textFromBlocks(event.data.message.content))
+    return textValue ? `Assistant: ${textValue}` : undefined
+  }
+  return undefined
+}
+
+/**
+ * Read-only bounded projection of the last few text turns in the bound DSH
+ * Session so voice startup inherits immediate chat context.
+ * @param ctx - host context exposing the `agents` service.
+ * @param sessionId - bound root session identifier.
+ * @returns XML-wrapped recent conversation block or empty string.
+ */
+export function renderRecentConversationContext(ctx: Context, sessionId: string): string {
+  if (typeof ctx.get !== 'function') return ''
+  let events: readonly SessionEvent[] = []
+  try {
+    const agents = ctx.get('agents')
+    const agent = agents?.roots().find(candidate => candidate.session.id === sessionId)
+    if (agent === undefined) return ''
+    // oxlint-disable-next-line typescript/no-deprecated -- Read-only voice startup snapshot reads recent turns.
+    events = agent.session.snapshotEvents()
+  } catch {
+    return ''
+  }
+  const selected: string[] = []
+  let total = 0
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    const line = extractTurnLine(event)
+    if (line === undefined) continue
+    const sep = selected.length > 0 ? 1 : 0
+    const nextTotal = total + sep + line.length
+    if (nextTotal > 900) {
+      if (selected.length === 0) {
+        selected.push(line.slice(0, 900))
+      }
+      break
+    }
+    selected.push(line)
+    total = nextTotal
+    if (selected.length >= 6) break
+  }
+  if (selected.length === 0) return ''
+  selected.reverse()
+  return `<recent_conversation>\nRecent turns in this bound chat session:\n${selected.join('\n')}\n</recent_conversation>`
+}

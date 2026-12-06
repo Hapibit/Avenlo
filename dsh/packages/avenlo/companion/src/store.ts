@@ -1,68 +1,146 @@
-/** 唯一产品人设文件；Session 模拟状态仅存在本实例内。 */
-import { randomUUID } from 'node:crypto'
-import { mkdir, readFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
-import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
-import { SessionId } from '@deepseek-ai/dsh-session'
-import { applyMoodEvent, createMood, pruneGrowth, styleOf, visibleGrowth } from './model.ts'
-import type { CompanionLimits, CompanionSnapshot, GrowthId, GrowthInput, GrowthTrait, GrowthUpdate, MoodChange, MoodState, PersonaRecord, PersonaUpdate } from './types.ts'
+/** 持久全局人设、心情与独立模拟生理；根会话表达姿态由本实例拥有。 */
+import { isDeepStrictEqual } from 'node:util'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import { computeAmbientNow } from './ambient.ts'
+import {
+  buildBodyActionTransition,
+  bodyMetricValue,
+  canPersistSootheIntimacy,
+  collectBodyMetricDeltas,
+  createRerollOutcome,
+  evaluateBodyActionCooldown,
+  PET_INTERACTION_SPECS,
+  VIBE_PRESET_SPECS,
+  type AffectBodyAction,
+} from './body-action-transition.ts'
+import type { BodyAction, BodyOverview, BodyUpdate } from './body-state.ts'
+import type { HomeBodyStore } from './body-store.ts'
+import { checkNoCredentialRetention } from './growth-retention.ts'
+import type { HomeLifeStore } from './life-store.ts'
+import { normalizeAutoScheduleSettings } from './life.ts'
+import type { DayPlan, LifeCommand, LifeOverview } from './life.ts'
+import { createMood, decayMood, settleVitals } from './model.ts'
+import {
+  buildPersonaTree,
+  detachDanglingParents,
+  inferGrowthStream,
+  queryPersonaTree,
+  reconcileGrowthWithMemoryChange,
+  sanitizeEvidenceMemoryIds,
+  type MemoryChangeImpact,
+  type PersonaTreeQueryResult,
+  type PersonaTreeView,
+} from './persona-tree.ts'
+import { computeRelationshipSummary } from './relationship.ts'
+import {
+  appendGrowthTrait,
+  applyBase,
+  assertLifeCommandAllowed,
+  assertPostureValid,
+  assertSnapshotBudget,
+  boolean,
+  buildCompanionSnapshot,
+  commitMoodRecord,
+  commitVitalsRecord,
+  currentDay,
+  initializeLegacyPersonaFile,
+  MAX_LEARNING_HIGHLIGHTS,
+  mutatePersonaFile,
+  openCompanionEnvironment,
+  readBaseline,
+  readMood,
+  restoreBaselineRecord,
+  sanitizeLearningField,
+  sanitizeLearningSourceDoc,
+  sanitizeSafeLearningText,
+  saveBaselineRecord,
+  siblingStorePath,
+  validatePersonaRecord,
+  writeLearningHighlightsFile,
+  type SettledSnapshot,
+} from './store-persistence.ts'
+import type {
+  BodyActionOutcome,
+  CompanionAmbientNow,
+  CompanionExtendedPetAction,
+  CompanionLearningHighlight,
+  CompanionLearningReactionKind,
+  CompanionLearningSignal,
+  CompanionLifeHeroSnapshot,
+  CompanionLimits,
+  CompanionRecentPetMoment,
+  CompanionVibePreset,
+  GrowthId,
+  GrowthInput,
+  GrowthUpdate,
+  MoodChange,
+  MoodState,
+  PersonaBaseline,
+  PersonaRecord,
+  PersonaUpdate,
+  SessionPosture,
+  VitalsChange,
+  VitalsSnapshot,
+  VitalsState,
+} from './types.ts'
 
-const defaultPersona = (): PersonaRecord => ({ name: 'Avenlo', description: '', style: styleOf({}), growthEnabled: false, growth: [] })
-const POLICY = '可编辑、可撤销的模拟成长附录，低于基础人设；不是用户事实或真实共同经历。'
+export type { CompanionExtendedPetAction, CompanionVibePreset } from './types.ts'
+export { MAX_LEARNING_HIGHLIGHTS } from './store-persistence.ts'
 
-function bounded(text: string, bytes: number, field: string, empty = false): void {
-  if ((!empty && text.trim().length === 0) || Buffer.byteLength(text) > bytes) throw new Error(`companion: ${field} exceeds UTF-8 byte limit or is empty`)
-}
-function object(value: unknown): Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('companion: invalid JSON object')
-  return value as Record<string, unknown>
-}
-function string(value: unknown): string { if (typeof value !== 'string') throw new Error('companion: invalid string'); return value }
-function boolean(value: unknown): boolean { if (typeof value !== 'boolean') throw new Error('companion: invalid boolean'); return value }
-function number(value: unknown): number { if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error('companion: invalid number'); return value }
+/** 纯内存桌宠瞬态互动情绪余韵保留时长（10 分钟）。 */
+export const RECENT_PET_MOMENT_TTL_MS = 10 * 60_000
+/** 纯内存会话级学习探索反馈信号保留时长（20 分钟）。 */
+export const LEARNING_SIGNAL_TTL_MS = 20 * 60_000
+/** 每个存活根会话最多保留的近期学习探索微轨迹条数。 */
+export const MAX_LEARNING_TRAIL_ENTRIES = 5
+/** 高频学习信号触发 `persona.json` 落盘的去抖合并窗口（毫秒）。 */
+export const LEARNING_HIGHLIGHTS_DEBOUNCE_MS = 200
+const LEARNING_TRAIL_DEDUP_MS = 5_000
 
-function parse(value: unknown): PersonaRecord {
-  const document = object(value)
-  if (document.format !== 1) throw new Error('companion: unsupported file format')
-  const raw = object(document.persona)
-  const style = object(raw.style)
-  const length = style.length, swearLevel = style.swearLevel
-  if (length !== 'short' && length !== 'normal' && length !== 'long') throw new Error('companion: invalid style length')
-  if (swearLevel !== 'off' && swearLevel !== 'light' && swearLevel !== 'mid' && swearLevel !== 'custom') throw new Error('companion: invalid swear policy')
-  if (!Array.isArray(style.swearWords) || !Array.isArray(raw.growth)) throw new Error('companion: invalid arrays')
-  const growth = raw.growth.map((value): GrowthTrait => {
-    const item = object(value)
-    return {
-      id: string(item.id) as GrowthId, text: string(item.text), source: string(item.source), weight: number(item.weight),
-      pinned: boolean(item.pinned), enabled: boolean(item.enabled), createdAt: number(item.createdAt), updatedAt: number(item.updatedAt),
-    }
-  })
+function cloneLearningHighlight(item: CompanionLearningHighlight): CompanionLearningHighlight {
   return {
-    name: string(raw.name), description: string(raw.description), growthEnabled: boolean(raw.growthEnabled), growth,
-    style: { length, sass: number(style.sass), cute: number(style.cute), action: number(style.action), swearLevel,
-      swearWords: style.swearWords.map(string), filler: boolean(style.filler), selfMock: boolean(style.selfMock), custom: string(style.custom) },
+    ...item,
+    ...(item.sourceDoc === undefined ? {} : { sourceDoc: { ...item.sourceDoc } }),
   }
-}
-async function read(path: string): Promise<PersonaRecord | undefined> {
-  let text: string
-  try { text = await readFile(path, 'utf8') }
-  catch (error) {
-    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') return undefined
-    throw error
-  }
-  const value: unknown = JSON.parse(text)
-  return parse(value)
 }
 
-/** 一个持久人设、多个独立 Session 当前态；没有记忆库或私有生成器。 */
+/** 一个持久人设和全局心情；姿态随根会话释放，不包含记忆后端。 */
 export class CompanionStore {
   private pending: Promise<void> = Promise.resolve()
-  private readonly moods = new Map<SessionId, MoodState>()
+  private lastHighlightPersist: Promise<void> = Promise.resolve()
+  private highlightPersistTimer: ReturnType<typeof setTimeout> | undefined
+  private highlightDirty = false
+  private disposed = false
+  private readonly postures = new Map<SessionId, SessionPosture>()
+  private readonly learningTrails = new Map<SessionId, CompanionLearningSignal[]>()
+  private readonly learningHighlights: CompanionLearningHighlight[]
+  private vibePreset: CompanionVibePreset | undefined
+  private vibeProactivityOverride: number | undefined
+  private defaultPosture: SessionPosture = { label: '自然' }
+  /** 包含domain、scope及value的完整UTF-8字节上限。 */
   readonly maxSnapshotBytes: number
   private readonly maxGrowth: number
   private readonly maxVisible: number
+  private eventNo: number
+  private lastPettingAt = Number.NEGATIVE_INFINITY
+  private recentPetMoment: CompanionRecentPetMoment | undefined
+  private lastBodyAction: AffectBodyAction | undefined
+  private lastBodyActionAt = Number.NEGATIVE_INFINITY
+  private bodyActionStreak = 0
+  private lastEffectiveSootheIntimacyAt = Number.NEGATIVE_INFINITY
 
-  private constructor(private readonly path: string, private record: PersonaRecord, limits: CompanionLimits) {
+  private constructor(
+    private readonly path: string,
+    private record: PersonaRecord,
+    private mood: MoodState,
+    private vitals: VitalsState,
+    limits: CompanionLimits,
+    private readonly life: HomeLifeStore,
+    private readonly body: HomeBodyStore,
+    initialLearningHighlights: readonly CompanionLearningHighlight[] = [],
+  ) {
+    this.learningHighlights = initialLearningHighlights.slice(0, MAX_LEARNING_HIGHLIGHTS).map(cloneLearningHighlight)
+    this.eventNo = Math.max(mood.lastSource?.eventNo ?? 0, vitals.lastSource?.eventNo ?? 0)
     this.maxSnapshotBytes = limits.maxSnapshotBytes ?? 16_384
     this.maxGrowth = limits.maxGrowthEntries ?? 12
     this.maxVisible = limits.maxVisibleGrowthEntries ?? 8
@@ -70,139 +148,1099 @@ export class CompanionStore {
     if (!Number.isInteger(this.maxGrowth) || this.maxGrowth < 1 || this.maxGrowth > 30) throw new Error('companion: invalid growth limit')
     if (!Number.isInteger(this.maxVisible) || this.maxVisible < 1 || this.maxVisible > 12) throw new Error('companion: invalid visible growth limit')
     this.validate(record)
+    this.assertSnapshot(record, mood)
   }
 
-  /** 在 apply 时打开唯一文件；不存在时一次创建中性初值。 */
+  /** 在 apply 时打开唯一文件；不存在时创建内置人设与有界模拟成长，已有设定原样读取。
+   * 为私有生活/身体Store提供同一初始化时刻，仅在其文件缺失时创建内置模拟状态。
+   * @param path - 领域拥有者的本地持久文件路径。
+   * @param limits - 可下调的完整结果上限。
+   * @returns 唯一人设/心情拥有者；损坏文件拒绝打开。
+   */
   static async open(path: string, limits: CompanionLimits = {}): Promise<CompanionStore> {
-    await mkdir(dirname(path), { recursive: true, mode: 0o700 })
-    const record = await withFileLock(path, async () => {
-      const existing = await read(path)
-      if (existing !== undefined) return existing
-      const initial = defaultPersona()
-      await writeFileAtomic(path, `${JSON.stringify({ format: 1, persona: initial }, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
-      return initial
-    })
-    return new CompanionStore(path, record, limits)
+    const { life, body, record, learningHighlights, mood, vitals } = await openCompanionEnvironment(path, limits.maxGrowthEntries ?? 12)
+    return new CompanionStore(path, record, mood, vitals, limits, life, body, learningHighlights)
   }
 
-  private serialize<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  /** 插件启动时将完整匹配旧空白模板的档案接续为内置默认。
+   * @param signal - 等待锁及提交前的取消信号。
+   * @returns 完成原字节备份和原子提交后结束，定制档案直接读取。
+   */
+  initializeLegacyDefaults(signal?: AbortSignal): Promise<void> {
+    return this.serialize(async () => {
+      this.record = await initializeLegacyPersonaFile(
+        this.path,
+        this.maxGrowth,
+        (current) => { this.validate(current) },
+        (initial) => {
+          this.validate(initial)
+          this.assertSnapshot(initial, decayMood(this.mood, Date.now()))
+        },
+        signal,
+      )
+    }, signal)
+  }
+
+  private serialize<T>(operation: () => T | Promise<T>, signal?: AbortSignal): Promise<T> {
     const task = this.pending.then(() => { signal?.throwIfAborted(); return operation() })
     this.pending = task.then(() => {}, () => {})
     return task
   }
   private mutate<T>(change: (next: PersonaRecord) => T, signal?: AbortSignal): Promise<T> {
-    return this.serialize(() => withFileLock(this.path, async () => {
-      const next = await read(this.path)
-      signal?.throwIfAborted()
-      if (next === undefined) throw new Error('companion: persona file disappeared')
-      const result = change(next)
-      this.validate(next)
-      for (const [session, mood] of this.moods) this.assertSnapshot(next, mood, session)
-      signal?.throwIfAborted()
-      await writeFileAtomic(this.path, `${JSON.stringify({ format: 1, persona: next }, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
-      this.record = next
-      return structuredClone(result)
-    }, signal === undefined ? undefined : { signal }), signal)
+    return this.serialize(() => mutatePersonaFile({
+      path: this.path,
+      change,
+      validateNext: (next) => {
+        validatePersonaRecord(next, this.maxGrowth)
+        this.assertSnapshot(next, decayMood(this.mood, Date.now()), this.vitals, [createMood(0)])
+      },
+      onCommitted: (next) => { this.record = next },
+      signal,
+    }), signal)
   }
   private validate(record: PersonaRecord): void {
-    bounded(record.name, 128, 'name')
-    bounded(record.description, 2048, 'persona description', true)
-    bounded(record.style.custom, 1200, 'custom style', true)
-    for (const value of [record.style.sass, record.style.cute, record.style.action]) {
-      if (!Number.isInteger(value) || value < 0 || value > 2) throw new Error('companion: invalid durable style level')
-    }
-    if (record.style.swearWords.length > 12) throw new Error('companion: too many style words')
-    for (const word of record.style.swearWords) bounded(word, 64, 'style word')
-    if (record.growth.length > this.maxGrowth) throw new Error('companion: growth entry limit exceeded')
-    if (new Set(record.growth.map(item => item.id)).size !== record.growth.length) throw new Error('companion: duplicate growth id')
-    for (const item of record.growth) {
-      bounded(item.text, 240, 'growth text'); bounded(item.source, 512, 'growth source')
-      if (!Number.isFinite(item.weight) || item.weight < 0 || item.weight > 100) throw new Error('companion: invalid growth weight')
-    }
-    if (Buffer.byteLength(JSON.stringify(record)) > 12_000) throw new Error('companion: persona record byte limit exceeded')
-    this.assertSnapshot(record, createMood(0), SessionId('configuration-check'))
+    validatePersonaRecord(record, this.maxGrowth)
+    this.assertSnapshot(record, createMood(0))
   }
-  private buildSnapshot(record: PersonaRecord, mood: MoodState): CompanionSnapshot {
-    return {
-      persona: { name: record.name, description: record.description, style: structuredClone(record.style) },
-      growthPolicy: POLICY,
-      growth: record.growthEnabled ? structuredClone(visibleGrowth(record.growth, this.maxVisible, Date.now())) : [],
-      mood: { ...structuredClone(mood), simulated: true },
-    }
-  }
-  private assertSnapshot(record: PersonaRecord, mood: MoodState, session: SessionId): void {
-    const value = this.buildSnapshot(record, mood)
-    const bytes = Buffer.byteLength(JSON.stringify({ domain: 'avenlo-companion', scope: { kind: 'session', id: session }, value }))
-    if (bytes > this.maxSnapshotBytes) throw new Error(`companion: complete domain exceeds ${this.maxSnapshotBytes} bytes`)
-  }
-
-  /** 人设当前值的副本；不读取别的插件或记忆后端。 */
-  persona(): PersonaRecord { return structuredClone(this.record) }
-  /** 显式编辑唯一基础设定；超限在持久化前拒绝。 */
-  updatePersona(update: PersonaUpdate, signal?: AbortSignal): Promise<void> {
-    return this.mutate(next => {
-      if (update.name !== undefined) next.name = update.name.trim()
-      if (update.description !== undefined) next.description = update.description.trim()
-      if (update.style !== undefined) next.style = styleOf({ ...next.style, ...update.style })
-    }, signal)
-  }
-  /** 为一个真实 live Session 创建新的短时状态。 */
-  attachSession(session: SessionId): Promise<void> {
-    return this.serialize(async () => {
-      if (this.moods.has(session)) return
-      const mood = createMood(Date.now())
-      this.assertSnapshot(this.record, mood, session)
-      this.moods.set(session, mood)
+  private buildSnapshot(
+    record: PersonaRecord,
+    mood: MoodState,
+    vitals: VitalsSnapshot = settleVitals(this.vitals, Date.now(), this.life.currentSchedule()),
+    now = Date.now(),
+  ): SettledSnapshot {
+    return buildCompanionSnapshot({
+      record,
+      mood,
+      vitals,
+      proactivityOverride: this.vibeProactivityOverride,
+      maxVisible: this.maxVisible,
+      now,
     })
   }
-  /** 释放短时状态；重开不从旧文件恢复它。 */
-  detachSession(session: SessionId): Promise<void> { return this.serialize(async () => { this.moods.delete(session) }) }
-  /** 当前人设与当前 Session 模拟状态的有界值。 */
-  snapshot(session: SessionId): CompanionSnapshot {
-    const mood = this.moods.get(session)
-    if (mood === undefined) throw new Error('companion: Session is not attached')
-    return this.buildSnapshot(this.record, mood)
+  private assertSnapshot(
+    record: PersonaRecord,
+    mood: MoodState,
+    vitals: VitalsState = this.vitals,
+    extraMoods?: readonly MoodState[],
+  ): void {
+    assertSnapshotBudget({
+      record,
+      mood,
+      vitals,
+      schedule: this.life.currentSchedule(),
+      proactivityOverride: this.vibeProactivityOverride,
+      maxVisible: this.maxVisible,
+      maxSnapshotBytes: this.maxSnapshotBytes,
+      ...(extraMoods === undefined ? {} : { extraMoods }),
+    })
   }
-  /** 只按逻辑工具指令改变本 Session 状态，不推断用户情绪。 */
-  setMood(session: SessionId, change: MoodChange, signal?: AbortSignal): Promise<void> {
+
+  /** 人设当前值的副本；不读取别的插件或记忆后端。
+   * @returns 脱离内部引用的人设副本。
+   */
+  persona(): PersonaRecord { return structuredClone(this.record) }
+  /**
+   * 为确认卡验证新值与完整域预算，不修改磁盘或当前态。
+   * @param update - 模型提出的基础人设变更。
+   * @returns 验证后的完整人设副本。
+   */
+  previewPersona(update: PersonaUpdate): PersonaRecord {
+    const next = this.persona()
+    applyBase(next, update)
+    this.validate(next)
+    this.assertSnapshot(next, decayMood(this.mood, Date.now()))
+    return next
+  }
+  /** 显式编辑唯一基础设定；超限在持久化前拒绝。
+   * @param update - 仅本次指定的字段，未提供字段保留原值。
+   * @param signal - 等待和原子提交开始前的取消信号；提交后不回滚。
+   * @param expected - 确认时展示的精确内容，持锁后重验。
+   */
+  updatePersona(update: PersonaUpdate, signal?: AbortSignal, expected?: Pick<PersonaRecord, 'name' | 'description' | 'style'>): Promise<void> {
+    return this.mutate((next) => {
+      if (expected !== undefined && !isDeepStrictEqual({ name: next.name, description: next.description, style: next.style }, expected)) {
+        throw new Error('companion: 基础人设已变化，请重新确认。')
+      }
+      applyBase(next, update)
+      if (update.style?.proactivity !== undefined) {
+        this.vibeProactivityOverride = undefined
+      }
+    }, signal)
+  }
+  /** 将当前基础人设保存为独立版本化基准；不改变 persona.json、成长、心情或生理。
+   * @param signal - 等待锁及原子提交前的取消信号；已提交不回滚。
+   */
+  savePersonaBaseline(signal?: AbortSignal): Promise<void> {
+    return this.serialize(() => saveBaselineRecord(this.path, signal), signal)
+  }
+  /** 异步读取独立保存的人格基准；文件缺失返回 null，内容损坏抛错。
+   * @param signal - 等待在途写入及读取文件前的取消信号。
+   * @returns 基准快照，或尚未保存时的 null。
+   */
+  async personaBaseline(signal?: AbortSignal): Promise<PersonaBaseline | null> {
+    await this.pending
+    signal?.throwIfAborted()
+    const baseline = await readBaseline(siblingStorePath(this.path, 'persona-baseline.json'))
+    signal?.throwIfAborted()
+    return baseline === undefined ? null : structuredClone(baseline)
+  }
+  /** 用独立基准恢复姓名、描述和风格；成长、心情、生理及生活/身体状态保持不变。
+   * @param signal - 等待锁及原子提交前的取消信号；已提交不回滚。
+   * @returns 已恢复并写回磁盘的基准快照。
+   */
+  restorePersonaBaseline(signal?: AbortSignal): Promise<PersonaBaseline> {
     return this.serialize(async () => {
-      const current = this.moods.get(session)
-      if (current === undefined) throw new Error('companion: Session is not attached')
-      const next = applyMoodEvent(current, change, Date.now())
-      bounded(next.label, 128, 'mood label'); bounded(next.reason, 256, 'mood reason')
-      this.assertSnapshot(this.record, next, session)
-      this.moods.set(session, next)
+      const { next, baseline } = await restoreBaselineRecord(this.path, (candidate) => {
+        this.validate(candidate)
+        this.assertSnapshot(candidate, decayMood(this.mood, Date.now()))
+      }, signal)
+      this.record = next
+      this.vibeProactivityOverride = undefined
+      return baseline
     }, signal)
   }
-  /** 用户可控制模拟附录是否参与表达；不创建长期记忆。 */
-  setGrowthEnabled(enabled: boolean, signal?: AbortSignal): Promise<void> { return this.mutate(next => { next.growthEnabled = enabled }, signal) }
-  /** 添加模拟成长；完整返回被逐出的身份，避免静默丢弃用户条目。 */
-  addGrowth(input: GrowthInput, signal?: AbortSignal): Promise<{ id: GrowthId; retained: boolean; evicted: GrowthId[] }> {
-    return this.mutate(next => {
-      if (!next.growthEnabled) throw new Error('companion: growth is disabled by the user')
-      const now = Date.now(), id = randomUUID() as GrowthId
-      const item: GrowthTrait = { id, text: input.text.trim(), source: input.source, weight: input.weight ?? 1, pinned: input.pinned ?? false, enabled: input.enabled ?? true, createdAt: now, updatedAt: now }
-      const all = [...next.growth, item]
-      next.growth = pruneGrowth(all, this.maxGrowth, now)
-      const retained = new Set(next.growth.map(entry => entry.id))
-      return { id, retained: retained.has(id), evicted: all.filter(entry => !retained.has(entry.id)).map(entry => entry.id) }
+  /** 为根会话准备表达姿态，不重置全局心情。
+   * @param session - 真实根 Session 身份；省略快照参数时只返回全局域。
+   */
+  attachSession(session: SessionId): Promise<void> {
+    return this.serialize(() => {
+      if (!this.postures.has(session)) this.postures.set(session, structuredClone(this.defaultPosture))
+    })
+  }
+  /** 只释放根会话姿态，保留全局心情。
+   * @param session - 真实根 Session 身份；省略快照参数时只返回全局域。
+   */
+  detachSession(session: SessionId): Promise<void> {
+    return this.serialize(() => {
+      this.postures.delete(session)
+      this.learningTrails.delete(session)
+    })
+  }
+  /** 全局投影不含姿态；指定会话时另附该会话的只读姿态。
+   * @param session - 真实根 Session 身份；省略快照参数时只返回全局域。
+   * @param now - 可选只读取样毫秒时间，默认当前时间。
+   * @returns 全局值，指定根会话时另附自身姿态。
+   */
+  snapshot(session?: SessionId, now = Date.now()): SettledSnapshot {
+    const safeNow = Number.isFinite(now) ? now : Date.now()
+    const schedule = this.life.currentSchedule()
+    const value = this.buildSnapshot(
+      this.record,
+      decayMood(this.mood, safeNow),
+      settleVitals(this.vitals, safeNow, schedule),
+      safeNow,
+    )
+    const posture = session === undefined ? undefined : this.postures.get(session)
+    return {
+      ...value,
+      ...(!this.moodEnabled() ? { moodEnabled: false } : {}),
+      ...(posture === undefined ? {} : { posture: structuredClone(posture) }),
+    }
+  }
+  /** 根会话工具改变全局心情；持锁读取最新事件，结算后原子提交。
+   * @param session - 真实根 Session 身份；省略快照参数时只返回全局域。
+   * @param change - 逻辑模型明确下达的模拟状态变化。
+   * @param signal - 等待和原子提交开始前的取消信号；提交后不回滚。
+   */
+  setMood(session: SessionId, change: MoodChange, signal?: AbortSignal): Promise<void> {
+    return this.serialize(() => this.commitMood(session, change, signal), signal)
+  }
+
+  private async commitMood(
+    session: SessionId | undefined,
+    change: MoodChange,
+    signal?: AbortSignal,
+    checkLive?: () => void,
+  ): Promise<void> {
+    const { mood, eventNo } = await commitMoodRecord({
+      personaPath: this.path,
+      session,
+      change,
+      isSessionAttached: target => this.postures.has(target),
+      moodEnabled: () => this.moodEnabled(),
+      nextEventNumber: persisted => this.nextEventNumber(persisted),
+      assertBudget: (next) => { this.assertSnapshot(this.record, next) },
+      signal,
+      checkLive,
+    })
+    this.mood = mood
+    this.eventNo = eventNo
+  }
+  private nextEventNumber(persisted = 0): number {
+    const next = Math.max(this.eventNo, persisted) + 1
+    if (!Number.isSafeInteger(next)) throw new Error('companion: invalid event number')
+    return next
+  }
+  /** 根会话显式改变独立模拟生理；先结算，预算与取消通过后提交 vitals.json，进食事件同步回升代谢激素。
+   * @param session - 已附加的真实根Session，不能由工具参数冒用。
+   * @param change - 搭子自己的显式事件及有界增量，不接受用户健康文本。
+   * @param signal - 排队和原子提交开始前的取消；已提交的数据不回滚。
+   */
+  setVitals(session: SessionId, change: VitalsChange, signal?: AbortSignal): Promise<void> {
+    return this.serialize(() => this.commitVitals(session, change, signal), signal)
+  }
+
+  private async commitVitals(
+    session: SessionId | undefined,
+    change: VitalsChange,
+    signal?: AbortSignal,
+    checkLive?: () => void,
+  ): Promise<void> {
+    const { vitals, eventNo, meal } = await commitVitalsRecord({
+      personaPath: this.path,
+      session,
+      change,
+      isSessionAttached: target => this.postures.has(target),
+      scheduleAt: now => this.life.overview(currentDay(now)).schedule,
+      nextEventNumber: persisted => this.nextEventNumber(persisted),
+      assertBudget: (stored, now) => { this.assertSnapshot(this.record, decayMood(this.mood, now), stored) },
+      signal,
+      checkLive,
+    })
+    this.vitals = vitals
+    this.eventNo = eventNo
+    if (meal !== undefined && this.body.enabled()) {
+      await this.body.meal(meal.beforeHunger, meal.current, meal.now, this.life.overview(currentDay(meal.now)).schedule)
+    }
+  }
+
+  private recordRecentMoment(kind: CompanionExtendedPetAction, at: number, summary: string): void {
+    this.recentPetMoment = { kind, at, expiresAt: at + RECENT_PET_MOMENT_TTL_MS, summary }
+  }
+
+  /**
+   * 读取纯内存保留的最近 10 分钟内桌宠互动情绪余韵；过期自动清理并返回 `undefined`，绝不写盘。
+   * @param now - 可选判定时间戳（Unix 毫秒），默认当前系统时间。
+   * @returns 未过期的桌宠互动余韵副本，或不存在/已过期时的 `undefined`。
+   */
+  getRecentPetMoment(now = Date.now()): CompanionRecentPetMoment | undefined {
+    const current = this.recentPetMoment
+    if (current === undefined) return undefined
+    const safeNow = Number.isFinite(now) ? now : Date.now()
+    if (safeNow >= current.expiresAt) {
+      this.recentPetMoment = undefined
+      return undefined
+    }
+    return { ...current }
+  }
+
+  /**
+   * 记录指定存活根会话的瞬态学习探索信号（`explored` / `aha` / `confused`），仅存于内存并严格按会话隔离。
+   * @param session - 已附加的根 Session 身份。
+   * @param input - 经客户端校验并待落入教学上下文的学习事件负载。
+   * @param now - 可选判定时间戳（Unix 毫秒），默认当前系统时间。
+   * @returns 记录成功后的学习信号副本；会话未附加或主题无效时返回 `undefined`。
+   */
+  recordLearningSignal(
+    session: SessionId,
+    input: {
+      readonly kind: CompanionLearningReactionKind
+      readonly topic: string
+      readonly title?: string
+      readonly detail?: string
+      readonly graphFilePath?: string
+      readonly sourceDoc?: { readonly path: string; readonly page?: number }
+    },
+    now = Date.now(),
+  ): CompanionLearningSignal | undefined {
+    if (!this.postures.has(session)) return undefined
+    const validKinds: readonly string[] = ['explored', 'aha', 'confused']
+    if (!validKinds.includes(input.kind)) return undefined
+    if (typeof input.topic !== 'string') return undefined
+    try {
+      checkNoCredentialRetention([input.topic])
+    } catch (credentialError) {
+      void credentialError
+      return undefined
+    }
+    const topic = sanitizeLearningField(input.topic, 32)
+    if (topic === undefined) return undefined
+    let title: string | undefined
+    if (typeof input.title === 'string') {
+      let titleSafe = true
+      try { checkNoCredentialRetention([input.title]) }
+      catch (credentialError) { void credentialError; titleSafe = false }
+      if (titleSafe) title = sanitizeLearningField(input.title, 48)
+    }
+    let detail: string | undefined
+    if (typeof input.detail === 'string') {
+      let detailSafe = true
+      try { checkNoCredentialRetention([input.detail]) }
+      catch (credentialError) { void credentialError; detailSafe = false }
+      if (detailSafe) detail = sanitizeLearningField(input.detail, 160)
+    }
+    const graphFilePath = sanitizeSafeLearningText(input.graphFilePath, 256)
+    const sourceDoc = sanitizeLearningSourceDoc(input.sourceDoc)
+    const safeNow = Number.isFinite(now) ? now : Date.now()
+    const signal: CompanionLearningSignal = {
+      kind: input.kind,
+      topic,
+      ...(title === undefined ? {} : { title }),
+      ...(detail === undefined ? {} : { detail }),
+      at: safeNow,
+      expiresAt: safeNow + LEARNING_SIGNAL_TTL_MS,
+    }
+    const existing = (this.learningTrails.get(session) ?? []).filter(item => item.expiresAt > safeNow)
+    const latest = existing.at(-1)
+    if (
+      latest !== undefined
+      && latest.kind === signal.kind
+      && latest.topic === signal.topic
+      && (latest.detail ?? '') === (signal.detail ?? '')
+      && safeNow - latest.at < LEARNING_TRAIL_DEDUP_MS
+    ) {
+      const refreshed: CompanionLearningSignal = { ...latest, at: safeNow, expiresAt: signal.expiresAt }
+      existing[existing.length - 1] = refreshed
+      this.learningTrails.set(session, existing)
+      return { ...refreshed }
+    }
+    const nextTrail = [...existing, signal].slice(-MAX_LEARNING_TRAIL_ENTRIES)
+    this.learningTrails.set(session, nextTrail)
+    this.recordLearningHighlight(signal, session, { graphFilePath, sourceDoc })
+    return { ...signal }
+  }
+
+  private recordLearningHighlight(
+    signal: CompanionLearningSignal,
+    session: SessionId,
+    anchors?: {
+      readonly graphFilePath?: string | undefined
+      readonly sourceDoc?: { readonly path: string; readonly page?: number } | undefined
+    },
+  ): void {
+    const existingIdx = this.learningHighlights.findIndex(item => item.topic === signal.topic)
+    const existing = existingIdx >= 0 ? this.learningHighlights[existingIdx] : undefined
+    const preserveExistingKind = existing !== undefined
+      && signal.kind === 'explored'
+      && (existing.kind === 'aha' || existing.kind === 'confused')
+    const sessionId = sanitizeSafeLearningText(String(session), 128) ?? existing?.sessionId
+    const graphFilePath = anchors?.graphFilePath ?? existing?.graphFilePath
+    const sourceDoc = anchors?.sourceDoc ?? existing?.sourceDoc
+    const nextEntry: CompanionLearningHighlight = {
+      topic: signal.topic,
+      ...(signal.title !== undefined ? { title: signal.title } : existing?.title !== undefined ? { title: existing.title } : {}),
+      kind: preserveExistingKind ? existing.kind : signal.kind,
+      at: signal.at,
+      ...(sessionId === undefined ? {} : { sessionId }),
+      ...(graphFilePath === undefined ? {} : { graphFilePath }),
+      ...(sourceDoc === undefined ? {} : { sourceDoc: { ...sourceDoc } }),
+    }
+    if (existingIdx >= 0) this.learningHighlights.splice(existingIdx, 1)
+    this.learningHighlights.unshift(nextEntry)
+    if (this.learningHighlights.length > MAX_LEARNING_HIGHLIGHTS) {
+      this.learningHighlights.length = MAX_LEARNING_HIGHLIGHTS
+    }
+    this.scheduleLearningHighlightsPersist()
+  }
+
+  private scheduleLearningHighlightsPersist(): void {
+    if (this.disposed) return
+    this.highlightDirty = true
+    if (this.highlightPersistTimer !== undefined) {
+      clearTimeout(this.highlightPersistTimer)
+    }
+    this.highlightPersistTimer = setTimeout(() => {
+      this.highlightPersistTimer = undefined
+      void this.commitLearningHighlightsPersist()
+    }, LEARNING_HIGHLIGHTS_DEBOUNCE_MS)
+    this.highlightPersistTimer.unref()
+  }
+
+  private commitLearningHighlightsPersist(): Promise<void> {
+    if (!this.highlightDirty) return this.lastHighlightPersist
+    this.highlightDirty = false
+    const snapshot = this.learningHighlights.map(cloneLearningHighlight)
+    const task = this.serialize(() => writeLearningHighlightsFile(
+      this.path,
+      snapshot,
+    ))
+    this.lastHighlightPersist = task
+    // Prevent unhandled rejections when callers invoke recordLearningSignal without awaiting flushLearningHighlights,
+    // and restore highlightDirty so a later flush retries persisting the unsaved snapshot after transient I/O errors.
+    void task.catch((error: unknown) => {
+      if (!this.disposed) {
+        this.highlightDirty = true
+      }
+      if (this.lastHighlightPersist === task) {
+        this.lastHighlightPersist = Promise.resolve()
+      }
+      console.warn('companion: failed to persist learningHighlights', error)
+    })
+    return task
+  }
+
+  /**
+   * 立即取消去抖定时器并等待共学亮点原子持久化完成。
+   * @param signal - 可选取消信号。
+   */
+  async flushLearningHighlights(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted()
+    if (this.highlightPersistTimer !== undefined) {
+      clearTimeout(this.highlightPersistTimer)
+      this.highlightPersistTimer = undefined
+    }
+    const task = this.highlightDirty ? this.commitLearningHighlightsPersist() : this.lastHighlightPersist
+    await task
+    signal?.throwIfAborted()
+  }
+
+  /**
+   * 读取持久化且按最近时间倒序排列的共学亮点副本（最多 16 条）。
+   * @returns 脱离内部引用的共学亮点数组副本。
+   */
+  getLearningHighlights(): readonly CompanionLearningHighlight[] {
+    return this.learningHighlights.map(cloneLearningHighlight)
+  }
+
+  /**
+   * 停机或销毁时安全清理待执行的共学亮点去抖定时器。
+   */
+  dispose(): void {
+    this.disposed = true
+    if (this.highlightPersistTimer !== undefined) {
+      clearTimeout(this.highlightPersistTimer)
+      this.highlightPersistTimer = undefined
+    }
+  }
+
+  /**
+   * 读取指定根会话尚未过期的有序学习探索微轨迹（最多 5 条）；过期项自动剔除。
+   * @param session - 目标根 Session 身份。
+   * @param now - 可选判定时间戳（Unix 毫秒），默认当前系统时间。
+   * @returns 按时间升序排列的未过期学习信号副本数组。
+   */
+  getLearningTrail(session: SessionId, now = Date.now()): readonly CompanionLearningSignal[] {
+    const current = this.learningTrails.get(session)
+    if (current === undefined || current.length === 0) return []
+    const safeNow = Number.isFinite(now) ? now : Date.now()
+    const live = current.filter(item => item.expiresAt > safeNow)
+    if (live.length === 0) {
+      this.learningTrails.delete(session)
+      return []
+    }
+    if (live.length !== current.length) {
+      this.learningTrails.set(session, live)
+    }
+    return live.map(item => ({ ...item }))
+  }
+
+  /**
+   * 读取指定根会话尚未过期的学习探索反馈信号；过期自动清理并返回 `undefined`。
+   * @param session - 目标根 Session 身份。
+   * @param now - 可选判定时间戳（Unix 毫秒），默认当前系统时间。
+   * @returns 未过期的学习信号副本，或不存在/已过期时的 `undefined`。
+   */
+  getLearningSignal(session: SessionId, now = Date.now()): CompanionLearningSignal | undefined {
+    const trail = this.getLearningTrail(session, now)
+    return trail.at(-1)
+  }
+
+  /** Reuse the Companion writer and owner switches for an explicit, accepted Pet action.
+   * @param session - Active root that received the action, or `null` for sessionless owner pet interactions.
+   * @param action - Accepted Pet action.
+   * @param live - Revalidates the exact root (or lifetime) before the durable commit.
+   * @param signal - Cancellation before durable commit.
+   * @returns Whether the action was recorded.
+   */
+  recordPetInteraction(
+    session: SessionId | null,
+    action: CompanionExtendedPetAction,
+    live: () => boolean,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    return this.serialize(async () => {
+      if (!live() || !this.moodEnabled()) return false
+      if (session !== null && !this.postures.has(session)) return false
+      if (!Object.hasOwn(PET_INTERACTION_SPECS, action)) return false
+      const spec = PET_INTERACTION_SPECS[action]
+      const now = Date.now()
+      if (spec.kind === 'mood' && spec.cooldownMs !== undefined && now - this.lastPettingAt < spec.cooldownMs) {
+        return false
+      }
+      const checkLive = () => {
+        if (!live()) throw new Error('companion: root Session changed during the Pet action')
+      }
+      const sourceSession = session ?? undefined
+      if (spec.kind === 'mood') {
+        await this.commitMood(sourceSession, spec.mood, signal, checkLive)
+        if (spec.bodyReaction !== undefined && this.body.enabled()) {
+          const day = currentDay(now)
+          const schedule = this.life.overview(day).schedule
+          const canonical = this.snapshot(undefined, now).vitals.current
+          const isComfortSoothe = spec.bodyReaction.action === 'comfort' && spec.bodyReaction.persistSoothe
+          const persistSoothe = isComfortSoothe
+            ? canPersistSootheIntimacy({
+              now,
+              lastEffectiveSootheIntimacyAt: this.lastEffectiveSootheIntimacyAt,
+              beforeBodyState: this.body.snapshot(canonical, schedule, now),
+              beforeBodyOverview: this.body.overview(day.slice(0, 7), day, canonical, schedule, now),
+            })
+            : false
+          await this.body.act(spec.bodyReaction.action, signal, canonical, schedule, persistSoothe)
+          if (isComfortSoothe && persistSoothe) {
+            this.lastEffectiveSootheIntimacyAt = now
+          }
+        }
+      } else {
+        await this.commitVitals(sourceSession, { event: spec.event }, signal, checkLive)
+      }
+      if (spec.counterKind !== undefined) {
+        await this.body.recordInteractionCount(spec.counterKind, signal)
+      }
+      if (action === 'petting') {
+        this.lastPettingAt = now
+      }
+      this.recordRecentMoment(action, now, spec.summary)
+      return true
     }, signal)
   }
-  /** 用户可更正已有模拟附录，不改基础人设或回写长期事实。 */
+  /** 只修改已附加根会话的短时表达约束；完整域超限时保留旧值。
+   * @param session - 真实根 Session 身份；省略快照参数时只返回全局域。
+   * @param posture - 仅本根会话的标签和有界约束。
+   * @param signal - 等待和原子提交开始前的取消信号；提交后不回滚。
+   */
+  setPosture(session: SessionId, posture: SessionPosture, signal?: AbortSignal): Promise<void> {
+    return this.serialize(() => {
+      if (!this.postures.has(session)) throw new Error('companion: root Session is not attached')
+      assertPostureValid(session, posture, this.maxSnapshotBytes)
+      this.postures.set(session, structuredClone(posture))
+    }, signal)
+  }
+  /** 读取当前全局静默免打扰开关状态。
+   * @returns 开启免打扰时为 true，否则为 false。
+   */
+  silent(): boolean { return this.record.silent }
+  /** 读取当前全局主动程度（0–100），若有瞬态氛围预设则优先返回调制值。
+   * @returns 0 至 100 的整数主动程度。
+   */
+  proactivity(): number { return this.vibeProactivityOverride ?? this.record.style.proactivity }
+
+  /**
+   * 读取当前生效的瞬态氛围档位预设。
+   * @returns 当前档位或未设置时的 undefined。
+   */
+  currentVibePreset(): CompanionVibePreset | undefined { return this.vibePreset }
+
+  /**
+   * 按 4 档相处氛围预设调制运行期默认主动度与所有已附加根会话的瞬态姿态（posture），
+   * 仅在显式切换至/离开 `focus-silent` 时同步静默开关；启动恢复传 `preserveSilent: true` 以保留既有 `silent: true`。
+   * @param preset - 用户选择的氛围档位。
+   * @param signal - 可选取消信号。
+   * @param options - 可选控制项（如启动同步时保留已有 `persona.json` 静默状态）。
+   */
+  setVibePreset(
+    preset: CompanionVibePreset,
+    signal?: AbortSignal,
+    options?: { readonly preserveSilent?: boolean },
+  ): Promise<void> {
+    return this.serialize(async () => {
+      if (!Object.hasOwn(VIBE_PRESET_SPECS, preset)) {
+        throw new Error('companion: invalid vibe preset')
+      }
+      const preserveSilent = options?.preserveSilent === true
+      const shouldUpdateSilent = !preserveSilent && (
+        preset === 'focus-silent'
+          ? !this.record.silent
+          : this.vibePreset === 'focus-silent' && this.record.silent
+      )
+      if (shouldUpdateSilent) {
+        const desiredSilent = preset === 'focus-silent'
+        await mutatePersonaFile({
+          path: this.path,
+          change: (next) => { next.silent = boolean(desiredSilent) },
+          validateNext: (next) => {
+            this.validate(next)
+            this.assertSnapshot(next, decayMood(this.mood, Date.now()))
+          },
+          onCommitted: (next) => { this.record = next },
+          signal,
+        })
+      }
+      const spec = VIBE_PRESET_SPECS[preset]
+      this.vibePreset = preset
+      this.vibeProactivityOverride = spec.proactivity
+      this.defaultPosture = structuredClone(spec.posture)
+      for (const sessionId of this.postures.keys()) {
+        this.postures.set(sessionId, structuredClone(spec.posture))
+      }
+    }, signal)
+  }
+  /** 用户一键控制全局静默免打扰开关，即时写入并约束所有表达入口。
+   * @param silent - 用户明确选择的免打扰状态。
+   * @param signal - 等待和原子提交开始前的取消信号；提交后不回滚。
+   */
+  setSilent(silent: boolean, signal?: AbortSignal): Promise<void> {
+    return this.mutate((next) => { next.silent = boolean(silent) }, signal)
+  }
+  /** 用户可控制模拟附录是否参与表达；不创建长期记忆。
+   * @param enabled - 用户入口明确选择的开关值。
+   * @param signal - 等待和原子提交开始前的取消信号；提交后不回滚。
+   */
+  setGrowthEnabled(enabled: boolean, signal?: AbortSignal): Promise<void> {
+    return this.mutate((next) => { next.growthEnabled = enabled }, signal)
+  }
+  /** 添加模拟成长；完整返回被逐出的身份，避免静默丢弃用户条目。
+   * @param input - 调用方准备并标注真实来源的候选值。
+   * @param signal - 等待和原子提交开始前的取消信号；提交后不回滚。
+   * @param distinct - 设置页的演化请求跳过同内容条目，其他写入口保留原行为。
+   * @returns 新身份、是否保留、被逐出的条目和本次记录修订。
+   */
+  addGrowth(input: GrowthInput, signal?: AbortSignal, distinct = false): Promise<{
+    id: GrowthId
+    retained: boolean
+    evicted: GrowthId[]
+    revision: number
+  }> {
+    return this.mutate(next => appendGrowthTrait(next, input, this.maxGrowth, distinct), signal)
+  }
+  /** 用户可更正已有模拟附录，不改基础人设或回写长期事实。
+   * @param id - 待操作的稳定条目或演化身份，不接受列表序号。
+   * @param update - 仅本次指定的字段，未提供字段保留原值。
+   * @param signal - 等待和原子提交开始前的取消信号；提交后不回滚。
+   */
   editGrowth(id: GrowthId, update: GrowthUpdate, signal?: AbortSignal): Promise<void> {
-    return this.mutate(next => {
+    return this.mutate((next) => {
+      if (!next.growthEnabled) throw new Error('companion: growth is disabled by the user')
       const item = next.growth.find(entry => entry.id === id)
       if (item === undefined) throw new Error('companion: unknown growth entry')
-      Object.assign(item, update, { updatedAt: Date.now() })
+      const { parentId, evidenceMemoryIds, ...rest } = update
+      const trimmedText = rest.text === undefined ? {} : { text: rest.text.trim() }
+      Object.assign(item, rest, trimmedText, { updatedAt: Date.now() })
+      if (parentId === null) {
+        delete item.parentId
+      } else if (parentId !== undefined) {
+        if (parentId === id) {
+          throw new Error('companion: growth parentId cycle detected')
+        }
+        if (!next.growth.some(entry => entry.id === parentId)) {
+          throw new Error('companion: unknown growth parentId')
+        }
+        item.parentId = parentId
+      }
+      if (evidenceMemoryIds !== undefined) {
+        const sanitized = sanitizeEvidenceMemoryIds(evidenceMemoryIds)
+        if (sanitized === undefined) {
+          delete item.evidenceMemoryIds
+          delete item.evidenceStatus
+          delete item.invalidatedEvidenceIds
+        } else {
+          item.evidenceMemoryIds = sanitized
+          item.evidenceStatus = update.evidenceStatus ?? 'grounded'
+          delete item.invalidatedEvidenceIds
+        }
+      } else if (update.evidenceStatus === 'grounded') {
+        delete item.invalidatedEvidenceIds
+      }
     }, signal)
   }
-  /** 撤销一个当前模拟特征。 */
+  /** 撤销一个当前模拟特征，并同步解绑指向它的子节点 `parentId`。
+   * @param id - 待操作的稳定条目或演化身份，不接受列表序号。
+   * @param signal - 等待和原子提交开始前的取消信号；提交后不回滚。
+   */
   removeGrowth(id: GrowthId, signal?: AbortSignal): Promise<void> {
-    return this.mutate(next => {
+    return this.mutate((next) => {
+      if (!next.growthEnabled) throw new Error('companion: growth is disabled by the user')
       if (!next.growth.some(entry => entry.id === id)) throw new Error('companion: unknown growth entry')
-      next.growth = next.growth.filter(entry => entry.id !== id)
+      next.growth = detachDanglingParents(next.growth.filter(entry => entry.id !== id))
     }, signal)
   }
-  /** 卸载前等待已开始的本域操作，不创建额外发布代次。 */
-  idle(): Promise<void> { return this.pending }
+  /**
+   * 响应 `avenlo/memory-changed` 事件：当绑定客观事实被遗忘/更正/撤销/撤回时，
+   * 自动降权或标待复核依赖该证据的 DualMem 主观洞察与 PersonaTree 节点（并向上传播至父节点）。
+   * 若当前没有任何成长条目绑定 `evidenceMemoryIds`，直接零磁盘 I/O 短路返回。
+   */
+  async reconcileMemoryChange(
+    impact: MemoryChangeImpact,
+    options?: { readonly exists?: (id: string) => boolean; readonly signal?: AbortSignal },
+  ): Promise<{
+    readonly changedIds: readonly GrowthId[]
+    readonly demotedIds: readonly GrowthId[]
+    readonly flaggedIds: readonly GrowthId[]
+  }> {
+    return this.serialize(async () => {
+      const hasLinkedEvidence = this.record.growth.some(item => (item.evidenceMemoryIds?.length ?? 0) > 0)
+      if (!hasLinkedEvidence) {
+        return { changedIds: [], demotedIds: [], flaggedIds: [] }
+      }
+      const affectedIds = impact.affectedIds
+      if (
+        options?.exists === undefined
+        && affectedIds !== undefined
+        && affectedIds.length > 0
+      ) {
+        const affectedSet = new Set(affectedIds)
+        const anyReferenced = this.record.growth.some(item =>
+          item.evidenceMemoryIds?.some(refId => affectedSet.has(refId)) === true,
+        )
+        if (!anyReferenced) {
+          return { changedIds: [], demotedIds: [], flaggedIds: [] }
+        }
+      }
+      return mutatePersonaFile({
+        path: this.path,
+        skipWriteIfUnchanged: true,
+        change: (next) => {
+          const reconciled = reconcileGrowthWithMemoryChange(next.growth, impact, {
+            ...(options?.exists === undefined ? {} : { exists: options.exists }),
+          })
+          if (reconciled.changedIds.length > 0) {
+            next.growth = reconciled.updated
+          }
+          return {
+            changedIds: reconciled.changedIds,
+            demotedIds: reconciled.demotedIds,
+            flaggedIds: reconciled.flaggedIds,
+          }
+        },
+        validateNext: (next) => {
+          validatePersonaRecord(next, this.maxGrowth)
+          this.assertSnapshot(next, decayMood(this.mood, Date.now()), this.vitals, [createMood(0)])
+        },
+        onCommitted: (next) => { this.record = next },
+        signal: options?.signal,
+      })
+    }, options?.signal)
+  }
+  /** 纯只读构建 PersonaTree 三层成长树与 DualMem 主观洞察流总览。 */
+  personaTree(): PersonaTreeView {
+    return buildPersonaTree(this.record.growth)
+  }
+  /** 纯只读按查询主题下钻 PersonaTree，拉取匹配特质/主观洞察及其支撑证据节点。 */
+  queryPersonaTree(query: string, maxNodes = 6): PersonaTreeQueryResult {
+    if (!this.record.growthEnabled) return { matched: [], supporting: [], combined: [] }
+    return queryPersonaTree(this.record.growth, query, { maxNodes })
+  }
+  /** 提取当前启用且未被源记忆降权的 DualMem 主观洞察短句（供表达上下文投影）。 */
+  activeSubjectiveInsights(maxItems = 3): readonly string[] {
+    if (!this.record.growthEnabled || maxItems <= 0) return []
+    return this.record.growth
+      .filter(item =>
+        item.enabled
+        && inferGrowthStream(item) === 'subjective_insight'
+        && item.evidenceStatus !== 'demoted'
+        && (item.pinned || item.weight >= 1),
+      )
+      .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.weight - a.weight || b.updatedAt - a.updatedAt)
+      .slice(0, maxItems)
+      .map(item => item.text)
+  }
+  /** 清空全部模拟成长条目；保留基础人设、成长开关、心情、生理与生活/身体状态。
+   * @param signal - 等待和原子提交开始前的取消信号；提交后不回滚。
+   * @returns 实际删除的条目数量。
+   */
+  clearGrowth(signal?: AbortSignal): Promise<number> {
+    return this.mutate((next) => {
+      const removed = next.growth.length
+      next.growth = []
+      return removed
+    }, signal)
+  }
+  /** 读取指定日完整编辑基线。
+   * @param date - 支持历法范围内的目标日期。
+   * @param signal - 读取取消信号。
+   * @returns 同一生活拥有者的计划副本；缺失时返回null。
+   */
+  readDayPlan(date: string, signal: AbortSignal): Promise<DayPlan | null> { return this.life.readDayPlan(date, signal) }
+
+  /** 读取当前搭子模拟生活的副本。
+   * @param day - 以本地公历键指定日程锚点。
+   * @returns 设置、日记、复盘、承诺、作息及相关日程。
+   */
+  lifeOverview(day: string): LifeOverview { return this.life.overview(day) }
+
+  /** Read the owner's effective simulated mood setting.
+   * @returns Whether the owner permits simulated mood changes and projection.
+   */
+  moodEnabled(): boolean { return this.life.moodEnabled() }
+
+  /** Delete the exact diary or review approved by the owner.
+   * @param target - Diary or review version shown in the confirmation.
+   * @param signal - Cancellation before persistence.
+   */
+  removeLifeHistory(target: Parameters<HomeLifeStore['removeHistory']>[0], signal: AbortSignal): Promise<void> {
+    const captured = structuredClone(target)
+    return this.serialize(() => this.life.removeHistory(captured, signal), signal)
+  }
+
+  /** 将规范饥渴困、周期和搭子的当前心情组合成模拟身体快照。
+   * @param month - 日历面板显示的 YYYY-MM。
+   * @param day - 本次身体状态的本地日期。
+   * @param now - 可选只读取样毫秒时间，默认当前时间。
+   * @returns 身体指标、设置及允许展示的全局心情标签。
+   */
+  bodyOverview(month: string, day: string, now = Date.now()): BodyOverview {
+    const safeNow = Number.isFinite(now) ? now : Date.now()
+    const schedule = this.life.currentSchedule()
+    const settings = this.life.currentSettings()
+    const snapshot = this.snapshot(undefined, safeNow)
+    const body = this.body.overview(month, day, snapshot.vitals.current, schedule, safeNow)
+    return {
+      ...body,
+      moodEnabled: settings.moodEnabled,
+      ...(settings.moodEnabled && body.config.enabled ? { moodLabel: snapshot.mood.label } : {}),
+    }
+  }
+
+  /**
+   * 纯只读读取当前已结算模拟生理中的基础愤怒度（`0..1`），供同进程桌宠主动行为评估使用。
+   * @param now - 可选计算时刻（Unix 毫秒），默认当前系统时间。
+   * @returns `0..1` 区间的基础生理愤怒度。
+   */
+  currentAnger(now = Date.now()): number {
+    const safeNow = Number.isFinite(now) ? now : Date.now()
+    const schedule = this.life.currentSchedule()
+    const canonical = this.snapshot(undefined, safeNow).vitals.current
+    return this.body.snapshot(canonical, schedule, safeNow).physiology.anger
+  }
+
+  /**
+   * 纯只读推演搭子此刻的模拟日常状态与临期约定，不写盘或推进生理时钟。
+   * @param sessionId - 可选根会话标识，用于按会话可见性过滤计划、作息与约定。
+   * @param now - 可选计算时刻（Unix 毫秒），默认当前系统时间。
+   * @param precomputed - 可选已取样的生活与身体快照，避免同一回合重复克隆全量历史。
+   * @returns 有界且标明 `simulated: true` 的此刻日常视图。
+   */
+  ambientNow(
+    sessionId?: string,
+    now = Date.now(),
+    precomputed?: { readonly life?: LifeOverview; readonly body?: BodyOverview },
+  ): CompanionAmbientNow {
+    const safeNow = Number.isFinite(now) ? now : Date.now()
+    const day = currentDay(safeNow)
+    const life = precomputed?.life ?? this.life.overview(day)
+    const body = precomputed?.body ?? this.bodyOverview(day.slice(0, 7), day, safeNow)
+    return computeAmbientNow(life, body, safeNow, sessionId)
+  }
+
+  /**
+   * 纯只读推演搭子当前 5 阶段关系成长摘要与共同里程碑，不写盘或消耗模型 Token。
+   * @param now - 可选计算时刻（Unix 毫秒），默认当前系统时间。
+   * @returns 有界的关系阶段、语气提示、分值进度及共同里程碑列表。
+   */
+  relationshipSummary(now = Date.now()): import('./types.ts').CompanionRelationshipSummary {
+    const safeNow = Number.isFinite(now) ? now : Date.now()
+    const day = currentDay(safeNow)
+    const life = this.life.overview(day)
+    const body = this.bodyOverview(day.slice(0, 7), day, safeNow)
+    return computeRelationshipSummary({ body, life, now: safeNow })
+  }
+
+  /**
+   * 组合搭子主页生命仪表盘首屏所需的纯只读整合快照（0-Token，不落盘）。
+   * @param sessionId - 可选根会话标识，用于过滤会话可见日常与临期约定。
+   * @param now - 可选计算时刻（Unix 毫秒），默认当前系统时间。
+   * @returns 包含生理、此刻日常、10 分钟桌宠余韵、关系成长与自主调度状态的首屏快照。
+   */
+  lifeHeroSnapshot(sessionId?: string, now = Date.now()): CompanionLifeHeroSnapshot {
+    const safeNow = Number.isFinite(now) ? now : Date.now()
+    const day = currentDay(safeNow)
+    const life = this.life.overview(day)
+    const snapshot = this.snapshot(undefined, safeNow)
+    const body = this.bodyOverview(day.slice(0, 7), day, safeNow)
+    const ambientNow = computeAmbientNow(life, body, safeNow, sessionId)
+    const recentPetMoment = this.getRecentPetMoment(safeNow)
+    const relationship = computeRelationshipSummary({ body, life, now: safeNow })
+    const { autoScheduleEnabled } = normalizeAutoScheduleSettings(life.settings)
+    const teachingStyle = life.settings.teachingStyle ?? 'balanced'
+    const highlights = this.learningHighlights.map(cloneLearningHighlight)
+    return {
+      name: snapshot.persona.name,
+      silent: snapshot.silent,
+      moodLabel: snapshot.moodEnabled === false ? '' : snapshot.mood.label,
+      vitals: {
+        hunger: snapshot.vitals.current.hunger,
+        thirst: snapshot.vitals.current.thirst,
+        sleepiness: snapshot.vitals.current.sleepiness,
+        label: snapshot.vitals.label,
+      },
+      ambientNow,
+      ...(recentPetMoment === undefined ? {} : { recentPetMoment }),
+      relationship,
+      autoScheduleEnabled,
+      diaryHour: life.settings.diaryHour,
+      vibePreset: this.vibePreset ?? 'normal-buddy',
+      teachingStyle,
+      ...(highlights.length > 0 ? { recentLearningHighlights: highlights } : {}),
+    }
+  }
+
+  /**
+   * 读取当前持久化的用户教学风格偏好（默认 `'balanced'`）。
+   * @returns 当前生效的教学风格枚举值。
+   */
+  getTeachingStyle(): import('./types.ts').CompanionTeachingStyle {
+    return this.life.overview(currentDay()).settings.teachingStyle ?? 'balanced'
+  }
+
+  /**
+   * 校验并持久化用户的教学风格偏好。
+   * @param style - 用户明确选择的教学风格枚举值。
+   * @param signal - 可选的持久化前取消信号。
+   */
+  setTeachingStyle(style: import('./types.ts').CompanionTeachingStyle, signal?: AbortSignal): Promise<void> {
+    const validStyles: ReadonlySet<string> = new Set([
+      'balanced', 'analogy-first', 'hands-on-lab', 'concise-direct',
+    ])
+    if (!validStyles.has(style)) {
+      throw new Error('companion: invalid teaching style')
+    }
+    return this.applyLife({ kind: 'settings', settings: { teachingStyle: style } }, { human: true }, signal ?? new AbortController().signal)
+  }
+
+  /** 提交搭子的显式生活记录，模型写入前重验对应开关。
+   * @param command - 目标记录、待提交值及编辑基线。
+   * @param source - Host 核验的拥有者或会话来源。
+   * @param signal - 写入前的排队及文件锁取消信号。
+   */
+  applyLife(command: LifeCommand, source: Parameters<HomeLifeStore['apply']>[1], signal: AbortSignal): Promise<void> {
+    return this.serialize(() => {
+      assertLifeCommandAllowed(command, source, () => this.life.overview(currentDay()).settings)
+      return this.life.apply(command, source, signal)
+    }, signal)
+  }
+
+  /** 持久化拥有者对模拟身体配置的编辑。
+   * @param update - 明确提交的身体配置字段。
+   * @param signal - 排队及文件锁等待期间的取消信号。
+   */
+  updateBody(update: BodyUpdate, signal: AbortSignal): Promise<void> {
+    return this.serialize(() => {
+      checkNoCredentialRetention([update.note, update.extraPrompt, update.alwaysPrompt].filter((value): value is string => typeof value === 'string'))
+      return this.body.update(update, signal)
+    }, signal)
+  }
+
+  /** 处理允许的模拟互动：安抚、惹怒和平复同步更新独立身体递质与条件式全局心情，重抽更新模拟周期症状。
+   * @param action - 拟执行的模拟动作。
+   * @param day - 用于读取当前模拟状态的本地日期。
+   * @param signal - 写入前的取消信号。
+   * @param session - 模型调用所属的根会话。拥有者直接操作时省略。
+   * @returns 本次互动前后心情变化、衍生指标变化、亲密度增量与拟人反馈。
+   */
+  actBody(action: BodyAction, day: string, signal: AbortSignal, session?: SessionId): Promise<BodyActionOutcome> {
+    return this.serialize(async () => {
+      const now = Date.now()
+      const life = this.life.overview(day)
+      const beforeSnapshot = this.snapshot(undefined, now)
+      const month = day.slice(0, 7)
+      const beforeBodyOverview = this.body.overview(month, day, beforeSnapshot.vitals.current, life.schedule, now)
+      if (!life.settings.moodEnabled || !this.moodEnabled() || !beforeBodyOverview.config.enabled || !this.body.enabled()) {
+        throw new Error('companion: simulated body or mood is disabled')
+      }
+      if (session !== undefined && !this.postures.has(session)) {
+        throw new Error('companion: root Session is not attached')
+      }
+      if (action === 'reroll') {
+        await this.body.act(action, signal, beforeSnapshot.vitals.current, life.schedule)
+        return createRerollOutcome(beforeSnapshot.mood.label)
+      }
+      if (!['comfort', 'annoy', 'calm'].includes(action)) {
+        throw new Error('companion: unknown simulated body action')
+      }
+
+      const validateMoodPreconditions = async () => {
+        if (!this.moodEnabled() || !this.life.overview(day).settings.moodEnabled) {
+          throw new Error('companion: mood is disabled')
+        }
+        if (session !== undefined && !this.postures.has(session)) {
+          throw new Error('companion: root Session is not attached')
+        }
+        const persistedMood = await readMood(siblingStorePath(this.path, 'mood.json'))
+        if (persistedMood === undefined) {
+          throw new Error('companion: mood file disappeared')
+        }
+        this.assertSnapshot(this.record, decayMood(persistedMood, now))
+      }
+
+      await validateMoodPreconditions()
+      const beforeBodyState = this.body.snapshot(beforeSnapshot.vitals.current, life.schedule, now)
+      const pacing = evaluateBodyActionCooldown({
+        action,
+        now,
+        lastBodyAction: this.lastBodyAction,
+        lastBodyActionAt: this.lastBodyActionAt,
+        bodyActionStreak: this.bodyActionStreak,
+        lastEffectiveSootheIntimacyAt: this.lastEffectiveSootheIntimacyAt,
+        beforeBodyState,
+        beforeBodyOverview,
+      })
+
+      const bodyRollback = await this.body.captureRollbackState()
+      await this.body.act(action, signal, beforeSnapshot.vitals.current, life.schedule, {
+        persistSoothe: pacing.persistSoothe,
+        fatigue: pacing.fatigue,
+        beforeWrite: validateMoodPreconditions,
+      })
+
+      let afterBodyOverview!: BodyOverview
+      let transition!: ReturnType<typeof buildBodyActionTransition>
+      let afterNow = now
+      try {
+        const afterBodyState = this.body.snapshot()
+        afterNow = Math.max(now, afterBodyState.physiology.lastUpdate)
+        afterBodyOverview = this.body.overview(month, day, beforeSnapshot.vitals.current, life.schedule, afterNow)
+        const afterIrritability = bodyMetricValue(afterBodyOverview.derived, 'irritability')
+
+        transition = buildBodyActionTransition({
+          action,
+          fatigue: pacing.fatigue,
+          saturated: pacing.saturated,
+          beforeMood: beforeSnapshot.mood,
+          beforeBody: beforeBodyState,
+          beforeIrritability: pacing.beforeIrritability,
+          afterBody: afterBodyState,
+          afterIrritability,
+        })
+
+        await this.commitMood(
+          session,
+          {
+            ...(transition.nextLabel === undefined ? {} : { label: transition.nextLabel }),
+            reason: '搭子互动调整模拟心情',
+            ...(transition.deltas === undefined ? {} : { deltas: transition.deltas }),
+          },
+          signal,
+        )
+      } catch (error) {
+        try {
+          await this.body.restoreRollbackState(bodyRollback)
+        } catch (rollbackError) {
+          try {
+            await this.body.resyncFromDisk()
+          } catch (resyncError) {
+            console.warn('companion: body rollback and disk resync failed after mood commit failure', {
+              rollbackError,
+              resyncError,
+            })
+          }
+          console.warn('companion: failed to restore body rollback state after mood commit failure; resynced from disk', rollbackError)
+        }
+        throw error
+      }
+
+      this.lastBodyAction = action
+      this.lastBodyActionAt = afterNow
+      this.bodyActionStreak = pacing.nextStreak
+      if (pacing.persistSoothe) {
+        this.lastEffectiveSootheIntimacyAt = afterNow
+      }
+
+      const moodLabelAfter = this.mood.label
+      const reactionLine = transition.reactionLineFor(moodLabelAfter)
+      this.recordRecentMoment(transition.momentKind, afterNow, reactionLine)
+
+      return {
+        action,
+        moodLabelBefore: beforeSnapshot.mood.label,
+        moodLabelAfter,
+        deltas: collectBodyMetricDeltas(beforeBodyOverview, afterBodyOverview),
+        intimacyDelta: Math.max(0, afterBodyOverview.config.intimacy - beforeBodyOverview.config.intimacy),
+        saturated: pacing.saturated,
+        reactionLine,
+      }
+    }, signal)
+  }
+
+  /** 等待本实例及其生活和身体存储中的在途写入结算。 */
+  async idle(): Promise<void> { await Promise.all([this.pending, this.life.idle(), this.body.idle()]) }
 }

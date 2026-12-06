@@ -1,0 +1,923 @@
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve, sep } from 'node:path'
+import { afterEach, expect, it, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { TestSessionQueryEngine } from '../../../session-query/session-query/tests/test-service.ts'
+import { createUserMessage, LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
+import PlanModeController from '@deepseek-ai/dsh-plan-mode'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import type { ToolExecutionResult, ToolExecutionToken, ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import { withFileLock } from '@deepseek-ai/dsh-atomic-write'
+import { CompanionGenerationBridge } from '../src/generation.ts'
+import { registerLifestyleTools } from '../src/lifestyle-tools.ts'
+import { defaultLifeSettings } from '../src/life.ts'
+import { CompanionStore } from '../src/store.ts'
+import { checkGrowthRetention } from '../src/growth-retention.ts'
+import { registerCompanionTools } from '../src/tools.ts'
+import { TodoStore } from '../../pet/src/todo-store.ts'
+import { PetStore } from '../../pet/src/store.ts'
+import { PetUiRemote } from '../../pet/src/remote.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { PeerId, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
+
+const cleanup: (() => Promise<void>)[] = []
+const date = '2026-11-13'
+const signal = () => new AbortController().signal
+
+function submitLegacyTrial(agent: Agent): void {
+  agent.followup(createUserMessage({
+    source: { kind: 'avenlo-companion-generation', requestId: 'legacy-trial', purpose: 'style-trial' },
+    content: [{ type: 'text', text: '历史试说' }],
+  }))
+}
+const item = { start: '09:00', end: '10:00', activity: '读书', location: '家', detail: '', with: '' }
+afterEach(async () => {
+  for (const dispose of cleanup.splice(0).reverse()) await dispose()
+  vi.restoreAllMocks()
+})
+
+class FakeAdapter extends LlmAdapter {
+  readonly requests: GenerateOptions[] = []
+  next: ((request: GenerateOptions) => { name: string; arguments: object }) | undefined
+  onRequest: ((request: GenerateOptions, index: number) => { name: string; arguments: object } | undefined) | undefined
+  override async *stream(request: GenerateOptions): AsyncIterable<StreamChunk> {
+    this.requests.push(request)
+    const call = this.onRequest?.(request, this.requests.length - 1) ?? this.next?.(request)
+    this.next = undefined
+    if (call !== undefined) {
+      yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: ToolCallId(`life-${this.requests.length}`), name: call.name, arguments: JSON.stringify(call.arguments) } }
+      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+    } else {
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: '完成' } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+}
+
+function parsed(result: ToolExecutionResult): Record<string, unknown> {
+  expect(result.isError, JSON.stringify(result)).toBe(false)
+  if (result.isError || typeof result.value !== 'object' || result.value === null || Array.isArray(result.value) || typeof result.value.result !== 'string') throw new Error('missing tool JSON result')
+  return JSON.parse(result.value.result) as Record<string, unknown>
+}
+
+async function fixture(withQuery = true) {
+  vi.spyOn(Date, 'now').mockReturnValue(new Date(2026, 10, 13, 10).getTime())
+  const root = await mkdtemp(join(tmpdir(), 'avenlo-lifestyle-loop-'))
+  cleanup.push(async () => {
+    if (!resolve(root).startsWith(resolve(tmpdir()) + sep + 'avenlo-lifestyle-loop-')) throw new Error('unexpected cleanup path')
+    await rm(root, { recursive: true, force: true })
+  })
+  // 已有生活配置、尚无日程的旧资料，保留空目标创建和工具防护场景。
+  await writeFile(join(root, 'life-settings.json'), JSON.stringify(defaultLifeSettings()))
+  const path = join(root, 'persona.json'), store = await CompanionStore.open(path), ctx = new Context()
+  cleanup.push(() => ctx.fiber.dispose())
+  await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+  if (withQuery) await ctx.plugin(TestSessionQueryEngine)
+  const adapter = new FakeAdapter(); ctx.llm.registerAdapter(['mock'], adapter)
+  const loop = await mountAgentLoopTestHarness(ctx)
+  const a = await loop.create(SessionId('life-root-a'), { provider: 'mock', model: 'mock' })
+  const b = await loop.create(SessionId('life-root-b'), { provider: 'mock', model: 'mock' })
+  await store.attachSession(a.session.id)
+  await store.attachSession(b.session.id)
+  const lifetime = new AbortController(), bridge = new CompanionGenerationBridge(ctx, store, lifetime.signal)
+  cleanup.push(async () => { bridge.dispose() })
+  let publications = 0, serial = 0
+  const unregisterA = registerLifestyleTools(a.ctx, a, store, () => { publications++ }, lifetime.signal, bridge)
+  const unregisterB = registerLifestyleTools(b.ctx, b, store, () => { publications++ }, lifetime.signal, bridge)
+  cleanup.push(async () => { unregisterA(); unregisterB() })
+  const call = (name: string, args: object, agent: Agent = a, abort = signal()) => ctx.tools.execute({
+    name, arguments: args, agent, callId: ToolCallId(`direct-${++serial}`), signal: abort,
+  })
+  const send = async (name: string, args: object, agent: Agent = a, text = '请完成模拟角色操作。') => {
+    adapter.next = () => ({ name, arguments: args })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user', rpcId: `request-${++serial}` } }))
+    await agent.whenIdle()
+    const event = agent.session.snapshotEvents().findLast(entry => entry.type === 'tool/result')
+    if (event?.type !== 'tool/result') throw new Error('missing model tool result')
+    return event.data.message
+  }
+  const reopen = () => CompanionStore.open(path)
+  return {
+    root, path, ctx, adapter, loop, a, b, store, bridge, lifetime,
+    call, send, reopen, unregisterB, publications: () => publications,
+  }
+}
+
+it('keeps reads available and refuses historical writes when the Session Query service is absent', async () => {
+  const h = await fixture(false)
+  expect((await h.call('avenlo_companion_life', { action: 'get' })).isError).toBe(false)
+  const write = await h.call('avenlo_companion_life', {
+    action: 'write',
+    command: { kind: 'diary', date, text: '不可保存' },
+  })
+  expect(write.isError).toBe(true)
+  expect(JSON.stringify(write)).toContain('Session 查询服务不可用')
+  expect(h.store.lifeOverview(date).diary).toEqual([])
+})
+
+it('executes model tool calls through the real loop, persists simulated life and body, and publishes after saving', async () => {
+  const h = await fixture()
+  const result = await h.send('avenlo_companion_life', { action: 'write', command: { kind: 'diary', date, text: '模拟角色今天读了一本书' } })
+  expect(result.isError).not.toBe(true)
+  expect(JSON.stringify(result.content)).toContain('saved')
+  expect((await h.reopen()).lifeOverview(date).diary).toMatchObject([{ text: '模拟角色今天读了一本书', source: h.a.session.id }])
+  expect(h.publications()).toBe(1)
+  const before = h.store.snapshot().vitals.current
+  const body = await h.send('avenlo_companion_body', { action: 'annoy' })
+  expect(body.isError).not.toBe(true)
+  expect((await h.reopen()).bodyOverview('2026-11', date).moodLabel).toBe('有点生气')
+  expect((await h.reopen()).snapshot().mood.lastSource?.sessionId).toBe(h.a.session.id)
+  expect((await h.reopen()).snapshot().vitals.current).toEqual(before)
+  expect(h.publications()).toBe(2)
+  expect(h.adapter.requests[0]!.tools!.find(tool => tool.name === 'avenlo_companion_life')?.parameters).toMatchObject({ properties: {
+    command: { type: 'object' }, date: { type: 'string' }, period: { enum: ['daily', 'weekly', 'monthly'] },
+    offset: { type: 'integer' }, limit: { type: 'integer' }, itemOffset: { type: 'integer' }, itemLimit: { type: 'integer' },
+  } })
+})
+
+it('reads only the current Session and owner UI records, bounds output, and never exposes legacy unowned records', async () => {
+  const h = await fixture()
+  for (let i = 0; i < 12; i++) await h.store.applyLife({ kind: 'diary', date, text: `本会话${i}` }, { human: false, sessionId: h.a.session.id }, signal())
+  await h.store.applyLife({ kind: 'diary', date, text: '主人日记' }, { human: true }, signal())
+  await h.store.applyLife({ kind: 'diary', date, text: '其他会话日记' }, { human: false, sessionId: h.b.session.id }, signal())
+  await h.store.applyLife({ kind: 'review', date, period: 'daily', text: '其他会话复盘' }, { human: false, sessionId: h.b.session.id }, signal())
+  await h.store.applyLife({ kind: 'promise', text: '本会话承诺' }, { human: false, sessionId: h.a.session.id }, signal())
+  await h.store.applyLife({ kind: 'promise', text: '其他会话承诺' }, { human: false, sessionId: h.b.session.id }, signal())
+  await h.store.applyLife({ kind: 'dayplan', date, title: '其他会话日程', mood: '', items: [item] }, { human: false, sessionId: h.b.session.id }, signal())
+  await h.store.applyLife({ kind: 'schedule', wakeHour: 8, sleepHour: 23, note: '其他会话作息' }, { human: false, sessionId: h.b.session.id }, signal())
+  const result = await h.send('avenlo_companion_life', { action: 'get' })
+  expect(result.isError).not.toBe(true)
+  const payload = JSON.parse(result.content.map(block => block.type === 'text' ? block.text : '').join('')) as Record<string, unknown>
+  const text = JSON.stringify(payload)
+  expect(text).toContain('主人日记'); expect(text).toContain('本会话承诺')
+  expect(text).not.toContain('其他会话')
+  expect(payload).toMatchObject({ simulated: true, diary: { count: 13, more: true }, schedule: null, today: null })
+
+  const legacyRoot = join(h.root, 'legacy')
+  await mkdir(legacyRoot)
+  await writeFile(join(legacyRoot, 'life-settings.json'), JSON.stringify(defaultLifeSettings()))
+  const legacyStore = await CompanionStore.open(join(legacyRoot, 'persona.json'))
+  await legacyStore.applyLife({ kind: 'schedule', wakeHour: 8, sleepHour: 23, note: '暂存' }, { human: true }, signal())
+  await legacyStore.applyLife({ kind: 'diary', date, text: '无来源旧日记' }, { human: true }, signal())
+  await legacyStore.applyLife({ kind: 'review', date, period: 'daily', text: '无来源旧复盘' }, { human: true }, signal())
+  await legacyStore.applyLife({ kind: 'dayplan', date, title: '无来源旧日程', mood: '', items: [item] }, { human: true }, signal())
+  const oldView = legacyStore.lifeOverview(date)
+  await writeFile(join(legacyRoot, 'diary.json'), JSON.stringify({ version: 1,
+    entries: oldView.diary.map(entry => ({ ...entry, source: '' })),
+    reviews: { [`daily:${date}`]: { ...oldView.reviews[0]!, meta: {} } },
+  }))
+  const { source: _planSource, ...noPlanSource } = oldView.today!
+  await writeFile(join(legacyRoot, 'dayplan', `${date}.json`), JSON.stringify(noPlanSource))
+  const legacy = legacyStore.lifeOverview(date).schedule
+  const { source: _source, ...noSource } = { ...legacy, note: '无来源旧作息' }
+  await writeFile(join(legacyRoot, 'schedule.json'), JSON.stringify(noSource))
+  const reopened = await CompanionStore.open(join(legacyRoot, 'persona.json'))
+  const legacyAgent = await h.loop.create(SessionId('life-legacy'), { provider: 'mock', model: 'mock' })
+  const dispose = registerLifestyleTools(legacyAgent.ctx, legacyAgent, reopened, () => {}, h.lifetime.signal)
+  const oldResult = parsed(await h.call('avenlo_companion_life', { action: 'get' }, legacyAgent))
+  expect(oldResult).toMatchObject({ schedule: null, today: null, diary: { count: 0 }, reviews: { count: 0 } })
+  expect(JSON.stringify(oldResult)).not.toContain('无来源旧')
+  dispose()
+})
+
+it('keeps the recent view for the old get and reads explicit days and periods at their range end', async () => {
+  const h = await fixture()
+  for (const [day, text] of [
+    ['2020-12-28', '周一日记'], ['2021-01-03', '周末日记'], ['2021-01-04', '下周日记'],
+    ['2028-02-29', '闰日日记'], ['9999-12-31', '历法末日日记'],
+  ] as const) await h.store.applyLife({ kind: 'diary', date: day, text }, { human: true }, signal())
+  for (const [day, title] of [['2021-01-03', '周末日程'], ['2028-02-29', '闰日日程'], ['9999-12-31', '历法末日日程']] as const) {
+    await h.store.applyLife({ kind: 'dayplan', date: day, title, mood: '', items: [item] }, { human: true }, signal())
+  }
+  await h.store.applyLife({ kind: 'diary', date: '2028-02-29', text: '其他会话闰日' }, { human: false, sessionId: h.b.session.id }, signal())
+  const overview = vi.spyOn(h.store, 'lifeOverview')
+  const recent = parsed(await h.call('avenlo_companion_life', { action: 'get' }))
+  expect(overview).toHaveBeenLastCalledWith(date)
+  expect(recent).toMatchObject({ day: date, simulated: true, diary: { count: 5, more: false }, today: null, tomorrow: null })
+
+  const daily = parsed(await h.call('avenlo_companion_life', { action: 'get', date: '2028-02-29' }))
+  expect(overview).toHaveBeenLastCalledWith('2028-02-29')
+  expect(daily).toMatchObject({ range: { from: '2028-02-29', to: '2028-02-29' }, diary: { count: 1 }, dayplans: { count: 1 } })
+  expect(JSON.stringify(daily)).toContain('闰日日记')
+  expect(JSON.stringify(daily)).toContain('闰日日程')
+  expect(JSON.stringify(daily)).not.toContain('其他会话闰日')
+  expect(JSON.stringify(daily)).not.toContain('周末日记')
+
+  const week = parsed(await h.call('avenlo_companion_life', { action: 'get', date: '2021-01-01', period: 'weekly' }))
+  expect(overview).toHaveBeenLastCalledWith('2021-01-03')
+  expect(week).toMatchObject({ range: { from: '2020-12-28', to: '2021-01-03' }, diary: { count: 2 }, dayplans: { count: 1 } })
+  expect(JSON.stringify(week)).toContain('周一日记')
+  expect(JSON.stringify(week)).toContain('周末日程')
+  expect(JSON.stringify(week)).not.toContain('下周日记')
+
+  const currentMonth = parsed(await h.call('avenlo_companion_life', { action: 'get', period: 'monthly' }))
+  expect(overview).toHaveBeenLastCalledWith('2026-11-30')
+  expect(currentMonth).toMatchObject({ range: { from: '2026-11-01', to: '2026-11-30' } })
+
+  const lastMonth = parsed(await h.call('avenlo_companion_life', { action: 'get', date: '9999-12-12', period: 'monthly' }))
+  expect(overview).toHaveBeenLastCalledWith('9999-12-30')
+  expect(lastMonth).toMatchObject({ range: { from: '9999-12-01', to: '9999-12-31' }, diary: { count: 1 }, dayplans: { count: 1 } })
+  expect(JSON.stringify(lastMonth)).toContain('历法末日日程')
+  expect(h.publications()).toBe(0)
+})
+
+it('paginates visible records after filtering and rejects invalid queries or read-only fields on writes', async () => {
+  const h = await fixture()
+  for (const text of ['一号', '二号', '三号']) await h.store.applyLife({ kind: 'diary', date, text }, { human: true }, signal())
+  await h.store.applyLife({ kind: 'diary', date, text: '私有会话' }, { human: false, sessionId: h.b.session.id }, signal())
+  const first = parsed(await h.call('avenlo_companion_life', { action: 'get', date, offset: 0, limit: 2 }))
+  const second = parsed(await h.call('avenlo_companion_life', { action: 'get', date, offset: 2, limit: 2 }))
+  expect(first).toMatchObject({ diary: { count: 3, offset: 0, limit: 2, hasMore: true, nextOffset: 2 } })
+  expect(second).toMatchObject({ diary: { count: 3, offset: 2, limit: 2, hasMore: false } })
+  const firstText = JSON.stringify(first), secondText = JSON.stringify(second)
+  expect(firstText + secondText).not.toContain('私有会话')
+  for (const text of ['一号', '二号', '三号']) expect(Number(firstText.includes(text)) + Number(secondText.includes(text))).toBe(1)
+  expect((await h.call('avenlo_companion_life', { action: 'get', date, limit: 1 })).isError).toBe(false)
+  expect((await h.call('avenlo_companion_life', { action: 'get', date, limit: 20 })).isError).toBe(false)
+  for (const query of [
+    { date: '2025-02-29' }, { date: '../secret' }, { date: null }, { period: 'yearly' }, { period: null },
+    { offset: -1 }, { offset: 1.5 }, { offset: Number.MAX_SAFE_INTEGER + 1 },
+    { offset: null }, { limit: 0 }, { limit: 21 }, { limit: 1.5 }, { limit: null },
+    { itemOffset: 0 }, { itemLimit: 1 }, { date, period: 'weekly', itemOffset: 0 },
+    { date, itemOffset: -1 }, { date, itemOffset: 0.5 }, { date, itemLimit: 0 }, { date, itemLimit: 21 },
+    { command: { kind: 'promise', text: 'x' } }, { request_id: 'forged' },
+  ]) expect((await h.call('avenlo_companion_life', { action: 'get', ...query })).isError, JSON.stringify(query)).toBe(true)
+  for (const query of [{ date }, { period: 'daily' }, { offset: 0 }, { limit: 1 }, { itemOffset: 0 }, { itemLimit: 1 }]) {
+    const result = await h.send('avenlo_companion_life', { action: 'write', ...query, command: { kind: 'diary', date, text: '不得写入' } })
+    expect(result.isError, JSON.stringify(query)).toBe(true)
+  }
+  expect((await h.reopen()).lifeOverview(date).diary).toHaveLength(4)
+  expect(h.publications()).toBe(0)
+})
+
+it('reads subsequent day-plan items through the registered model tool', async () => {
+  const h = await fixture()
+  await h.store.applyLife({ kind: 'dayplan', date, title: '分页计划', mood: '', items: [
+    { ...item, activity: '第一页', start: '00:00', end: '12:00' },
+    { ...item, activity: '第二页', start: '12:00', end: '24:00' },
+  ] }, { human: true }, signal())
+  const first = parsed(await h.call('avenlo_companion_life', { action: 'get', date, itemOffset: 0, itemLimit: 1 }))
+  const second = parsed(await h.call('avenlo_companion_life', { action: 'get', date, period: 'daily', itemOffset: 1, itemLimit: 1 }))
+  expect(JSON.stringify(first)).toContain('第一页')
+  expect(JSON.stringify(first)).not.toContain('第二页')
+  expect(JSON.stringify(second)).toContain('第二页')
+  expect(JSON.stringify(second)).not.toContain('第一页')
+  expect(h.publications()).toBe(0)
+})
+
+it('rejects forged privileges, invalid kinds, credentials and disabled feature writes without publication', async () => {
+  const h = await fixture()
+  for (const args of [
+    { action: 'write', command: { kind: 'settings', settings: { diaryEnabled: false } } },
+    { action: 'write', command: { kind: 'diary', date, text: '伪造', human: true } },
+    { action: 'write', command: { kind: 'diary', date, text: '伪造', source: 'owner-ui' } },
+    { action: 'write', command: { kind: 'diary', date, text: '伪造', expected: {} } },
+    { action: 'write', command: { kind: 'diary', date, text: '伪造', approvedOverwrite: true } },
+    { action: 'write', approvedOverwrite: true, command: { kind: 'diary', date, text: '伪造' } },
+    { action: 'write', request_id: 'invented', command: { kind: 'diary', date, text: '伪造' } },
+    { action: 'write', command: { kind: 'diary', date, text: '密码：synthetic-secret' } },
+  ]) expect((await h.call('avenlo_companion_life', args)).isError).toBe(true)
+  await h.store.applyLife({ kind: 'settings', settings: { diaryEnabled: false, reviewEnabled: false, promiseEnabled: false, scheduleEnabled: false, dayplanEnabled: false } }, { human: true }, signal())
+  for (const command of [
+    { kind: 'diary', date, text: '关闭后日记' }, { kind: 'review', date, period: 'daily', text: '关闭后复盘' },
+    { kind: 'promise', text: '关闭后承诺' }, { kind: 'schedule', wakeHour: 8, sleepHour: 23, note: '' },
+    { kind: 'dayplan', date, title: '', mood: '', items: [item] },
+  ]) expect((await h.call('avenlo_companion_life', { action: 'write', command })).isError).toBe(true)
+  expect((await h.reopen()).lifeOverview(date).diary).toEqual([])
+  expect(h.publications()).toBe(0)
+})
+
+it('keeps model edits within their source and permits editing a full-length visible diary entry', async () => {
+  const h = await fixture(), longText = '角色日记'.repeat(200)
+  expect((await h.send('avenlo_companion_life', { action: 'write', command: { kind: 'diary', date, text: longText } })).isError).not.toBe(true)
+  await h.store.applyLife({ kind: 'diary', date, text: '主人私有日记' }, { human: true }, signal())
+  await h.store.applyLife({ kind: 'promise', text: '主人承诺' }, { human: true }, signal())
+  const before = h.store.lifeOverview(date)
+  const owned = before.diary.find(entry => entry.source === h.a.session.id)!
+  const human = before.diary.find(entry => entry.source === 'owner-ui')!
+  const ownerPromise = before.promises.find(entry => entry.source === 'owner-ui')!
+  const view = JSON.stringify(parsed(await h.call('avenlo_companion_life', { action: 'get' })))
+  expect(view).toContain(longText)
+  const edit = { kind: 'diary-edit', id: owned.id, date, expectedText: longText, text: '已编辑的模拟记录' }
+  expect((await h.send('avenlo_companion_life', { action: 'write', command: edit })).isError).not.toBe(true)
+  for (const command of [
+    { ...edit, id: human.id, expectedText: human.text },
+    { kind: 'promise-remove', id: ownerPromise.id },
+    { kind: 'promise-status', id: ownerPromise.id, status: 'done' },
+  ]) expect((await h.call('avenlo_companion_life', { action: 'write', command })).isError).toBe(true)
+  const after = (await h.reopen()).lifeOverview(date)
+  expect(after.diary.find(entry => entry.id === owned.id)?.text).toBe('已编辑的模拟记录')
+  expect(after.diary.find(entry => entry.id === human.id)?.text).toBe('主人私有日记')
+  expect(after.promises.find(entry => entry.id === ownerPromise.id)?.status).toBe('pending')
+  expect(h.publications()).toBe(2)
+})
+
+it('allows a simulated first-person role report without weakening growth fact rejection', async () => {
+  const h = await fixture()
+  const text = '我今天生病了'
+  const saved = await h.send('avenlo_companion_life', { action: 'write', command: { kind: 'diary', date, text } })
+  expect(saved.isError, JSON.stringify(saved.content)).not.toBe(true)
+  expect(JSON.parse(saved.content.map(block => block.type === 'text' ? block.text : '').join('')))
+    .toMatchObject({ saved: true, simulated: true, nature: 'role-self-report', truth: 'simulation_not_user_fact_or_real_experience' })
+  expect((await h.reopen()).lifeOverview(date).diary[0]?.text).toBe(text)
+  const result = await h.send('avenlo_companion_life', { action: 'get' })
+  expect(result.isError).not.toBe(true)
+  const view = JSON.parse(result.content.map(block => block.type === 'text' ? block.text : '').join('')) as Record<string, unknown>
+  expect(JSON.stringify(view)).toContain(text)
+  expect(view).toMatchObject({ simulated: true, nature: 'role-self-report', diary: { count: 1, more: false } })
+  expect(() =>{  checkGrowthRetention([], text) }).toThrow()
+  expect(() =>{  checkGrowthRetention([], '用户今天生病了') }).toThrow()
+})
+
+it.each([
+  'ghp_0123456789abcdefghijklmnopqrstuvwxyz',
+  `github_pat_${'a'.repeat(50)}_${'b'.repeat(20)}`,
+  `sk-proj-${'a'.repeat(30)}`,
+  `AKIA${'A'.repeat(16)}`,
+  '密码：synthetic-password', '身份证号码：123456789012345678', '银行卡号：1234567890123456',
+])('rejects a model-created credential or identification pattern without returning its contents', async (secret) => {
+  const h = await fixture()
+  const result = await h.send('avenlo_companion_life', { action: 'write', command: { kind: 'diary', date, text: secret } })
+  expect(result.isError).toBe(true)
+  expect(JSON.stringify(result.content)).not.toContain(secret)
+  expect((await h.reopen()).lifeOverview(date).diary).toEqual([])
+  expect(h.publications()).toBe(0)
+})
+
+it('rejects a credential split across role fields without committing a partial schedule', async () => {
+  const h = await fixture()
+  const command = { kind: 'schedule', wakeHour: 8, sleepHour: 23, note: '密码：', blocks: [{ start: 9, end: 10, text: 'synthetic-secret' }] }
+  const result = await h.send('avenlo_companion_life', { action: 'write', command })
+  expect(result.isError).toBe(true)
+  expect((await h.reopen()).lifeOverview(date).schedule.source).toBeUndefined()
+  expect(h.publications()).toBe(0)
+})
+
+it('reports scoped omissions for credentials in legacy owner content without exposing their text', async () => {
+  const h = await fixture(), directory = join(h.root, 'legacy-secrets')
+  await mkdir(directory)
+  await writeFile(join(directory, 'life-settings.json'), JSON.stringify(defaultLifeSettings()))
+  const oldStore = await CompanionStore.open(join(directory, 'persona.json'))
+  await oldStore.applyLife({ kind: 'diary', date, text: '我今天生病了' }, { human: true }, signal())
+  await oldStore.applyLife({ kind: 'diary', date, text: 'DIARY_SECRET' }, { human: true }, signal())
+  await oldStore.applyLife({ kind: 'diary', date, text: 'OTHER_SECRET' }, { human: false, sessionId: h.b.session.id }, signal())
+  await oldStore.applyLife({ kind: 'review', date, period: 'daily', text: '我今天生病了' }, { human: true }, signal())
+  await oldStore.applyLife({ kind: 'review', date, period: 'weekly', text: 'REVIEW_SECRET' }, { human: true }, signal())
+  await oldStore.applyLife({ kind: 'promise', text: 'PROMISE_SECRET' }, { human: true }, signal())
+  await oldStore.applyLife({ kind: 'schedule', wakeHour: 8, sleepHour: 23, note: 'SCHEDULE_SECRET' }, { human: true }, signal())
+  await oldStore.applyLife({ kind: 'dayplan', date, title: 'PLAN_SECRET', mood: '', items: [item] }, { human: true }, signal())
+  const replacements: [string, [string, string][]][] = [
+    ['diary.json', [['DIARY_SECRET', `ghp_${'a'.repeat(36)}`], ['OTHER_SECRET', `ghp_${'b'.repeat(36)}`], ['REVIEW_SECRET', `github_pat_${'c'.repeat(50)}`]]],
+    ['promises.json', [['PROMISE_SECRET', '密码：synthetic-password']]],
+    ['schedule.json', [['SCHEDULE_SECRET', `sk-proj-${'d'.repeat(30)}`]]],
+    [join('dayplan', `${date}.json`), [['PLAN_SECRET', `AKIA${'A'.repeat(16)}`]]],
+  ]
+  for (const [name, changes] of replacements) {
+    const path = join(directory, name)
+    let contents = await readFile(path, 'utf8')
+    for (const [before, after] of changes) contents = contents.replace(before, after)
+    await writeFile(path, contents)
+  }
+  const reopened = await CompanionStore.open(join(directory, 'persona.json'))
+  const legacyAgent = await h.loop.create(SessionId('legacy-credentials-root'), { provider: 'mock', model: 'mock' })
+  const dispose = registerLifestyleTools(legacyAgent.ctx, legacyAgent, reopened, () => {}, h.lifetime.signal)
+  const view = parsed(await h.call('avenlo_companion_life', { action: 'get' }, legacyAgent))
+  const text = JSON.stringify(view)
+  expect(text).toContain('我今天生病了')
+  expect(text).not.toContain('ghp_'); expect(text).not.toContain('github_pat_'); expect(text).not.toContain('synthetic-password')
+  expect(text).not.toContain('sk-proj-'); expect(text).not.toContain('AKIA')
+  expect(view).toMatchObject({ simulated: true, nature: 'role-self-report', diary: { count: 1 }, reviews: { count: 1 },
+    omitted: { count: 5, reason: 'credential_or_id_pattern', diary: 1, reviews: 1, promises: 1, schedule: 1, today: 1, tomorrow: 0 } })
+  dispose()
+})
+
+it('honors an explicit same-turn request not to save even for a harmless role draft', async () => {
+  const h = await fixture()
+  const result = await h.send('avenlo_companion_life', { action: 'write', command: { kind: 'diary', date, text: '一段模拟日记' } }, h.a, '这次不要保存')
+  expect(result.isError).toBe(true)
+  expect((await h.reopen()).lifeOverview(date).diary).toEqual([])
+})
+
+it('does not accept arbitrary body data or act while the owner has disabled the simulation', async () => {
+  const h = await fixture()
+  const before = h.store.bodyOverview('2026-11', date)
+  for (const args of [
+    { action: 'annoy', delta: { anger: 1 } }, { action: 'comfort', config: { enabled: true } },
+    { action: 'get', health: '用户病情' }, { action: 'ate' },
+  ]) expect((await h.call('avenlo_companion_body', args)).isError).toBe(true)
+  await h.store.updateBody({ enabled: false }, signal())
+  expect(parsed(await h.call('avenlo_companion_body', { action: 'get' }))).toMatchObject({ simulated: true, enabled: false })
+  expect((await h.send('avenlo_companion_body', { action: 'annoy' })).isError).toBe(true)
+  const after = (await h.reopen()).bodyOverview('2026-11', date)
+  expect(after.state).toEqual(before.state)
+  expect(h.publications()).toBe(0)
+})
+
+it('returns the current body date, capture time and all valid notes for both reads and actions', async () => {
+  const h = await fixture()
+  await h.store.updateBody({ note: '需要休息', alwaysPrompt: '表达时放慢', extraPrompt: '今天想安静' }, signal())
+  const capturedAt = new Date(2026, 10, 13, 10).toISOString()
+  const physical: unknown = expect.any(Object), list: unknown = expect.any(Array)
+  const expected = { simulated: true, enabled: true, day: '2026-11-13', month: '2026-11', capturedAt,
+    config: { note: '需要休息', alwaysPrompt: '表达时放慢', extraPrompt: '今天想安静' },
+    omitted: { count: 0 }, physical, state: list, neurotransmitters: list }
+  expect(parsed(await h.call('avenlo_companion_body', { action: 'get' }))).toMatchObject(expected)
+  const acted = await h.send('avenlo_companion_body', { action: 'comfort' })
+  expect(acted.isError).not.toBe(true)
+  const payload = JSON.parse(acted.content.map(block => block.type === 'text' ? block.text : '').join('')) as Record<string, unknown>
+  expect(payload).toMatchObject({
+    ...expected,
+    saved: true,
+    outcome: { action: 'comfort', moodLabelBefore: '平静', moodLabelAfter: '暖洋洋', intimacyDelta: 2, saturated: false },
+  })
+  vi.mocked(Date.now).mockReturnValue(new Date(2026, 10, 14, 10).getTime())
+  expect(parsed(await h.call('avenlo_companion_body', { action: 'get' }))).toMatchObject({
+    day: '2026-11-14', month: '2026-11', capturedAt: new Date(2026, 10, 14, 10).toISOString(),
+    config: { note: '需要休息', alwaysPrompt: '表达时放慢', extraPrompt: '' },
+  })
+  expect(h.publications()).toBe(1)
+})
+
+it('omits unsafe legacy body notes on reads and actions without exposing their contents', async () => {
+  const h = await fixture(), directory = join(h.root, 'legacy-body-secrets')
+  const oldStore = await CompanionStore.open(join(directory, 'persona.json'))
+  await oldStore.updateBody({ note: 'NOTE_MARKER', alwaysPrompt: 'ALWAYS_MARKER', extraPrompt: 'EXTRA_MARKER' }, signal())
+  const path = join(directory, 'body.json')
+  const raw = await readFile(path, 'utf8')
+  await writeFile(path, raw.replace('NOTE_MARKER', `ghp_${'a'.repeat(36)}`)
+    .replace('ALWAYS_MARKER', `sk-proj-${'b'.repeat(30)}`).replace('EXTRA_MARKER', '密码：synthetic-password'))
+  const reopened = await CompanionStore.open(join(directory, 'persona.json'))
+  const legacyAgent = await h.loop.create(SessionId('legacy-body-root'), { provider: 'mock', model: 'mock' })
+  await reopened.attachSession(legacyAgent.session.id)
+  const dispose = registerLifestyleTools(legacyAgent.ctx, legacyAgent, reopened, () => {}, h.lifetime.signal)
+  const result = parsed(await h.call('avenlo_companion_body', { action: 'get' }, legacyAgent))
+  const text = JSON.stringify(result)
+  expect(text).not.toContain('ghp_'); expect(text).not.toContain('sk-proj-'); expect(text).not.toContain('synthetic-password')
+  expect(result).toMatchObject({ omitted: { count: 3, note: true, alwaysPrompt: true, extraPrompt: true } })
+  const acted = await h.send('avenlo_companion_body', { action: 'comfort' }, legacyAgent)
+  expect(acted.isError).not.toBe(true)
+  expect(JSON.stringify(acted.content)).not.toContain('synthetic-password')
+  expect(JSON.stringify(acted.content)).not.toContain('ghp_')
+  dispose()
+})
+
+it('persists all supported simulated life operations through the model loop', async () => {
+  const h = await fixture()
+  const write = async (command: object) => {
+    const result = await h.send('avenlo_companion_life', { action: 'write', command })
+    expect(result.isError, JSON.stringify(result.content)).not.toBe(true)
+    expect(JSON.stringify(result.content)).toContain('saved')
+  }
+  await write({ kind: 'promise', text: '角色答应下次继续读书' })
+  const id = h.store.lifeOverview(date).promises[0]!.id
+  await write({ kind: 'promise-status', id, status: 'done' })
+  expect((await h.reopen()).lifeOverview(date).promises[0]!.status).toBe('done')
+  await write({ kind: 'promise-remove', id })
+  await write({ kind: 'review', date, period: 'daily', text: '模拟复盘' })
+  await write({ kind: 'schedule', wakeHour: 8, sleepHour: 23, note: '角色作息' })
+  await write({ kind: 'dayplan', date, title: '角色日程', mood: '平静', items: [item] })
+  const reopened = await h.reopen(), view = reopened.lifeOverview(date)
+  expect(view.promises).toEqual([])
+  const turn: unknown = expect.any(Number)
+  expect(view.reviews[0]).toMatchObject({ text: '模拟复盘', meta: { source: h.a.session.id, turn } })
+  expect(view.schedule).toMatchObject({ note: '角色作息', source: h.a.session.id })
+  expect(view.today).toMatchObject({ title: '角色日程', source: h.a.session.id })
+  expect(h.publications()).toBe(6)
+})
+
+it('does not treat a Session named owner-ui as the reserved human source', async () => {
+  const h = await fixture()
+  const alias = await h.loop.create(SessionId('owner-ui'), { provider: 'mock', model: 'mock' })
+  const dispose = registerLifestyleTools(alias.ctx, alias, h.store, () => {}, h.lifetime.signal)
+  expect((await h.call('avenlo_companion_life', { action: 'get' }, alias)).isError).toBe(true)
+  expect((await h.call('avenlo_companion_life', { action: 'write', command: { kind: 'diary', date, text: '伪装' } }, alias)).isError).toBe(true)
+  expect((await h.reopen()).lifeOverview(date).diary).toEqual([])
+  dispose()
+})
+
+it('denies child, foreign, disposed and canceled executions including direct calls to the definition', async () => {
+  const h = await fixture()
+  const definition = h.a.ctx.tools.get('avenlo_companion_life', h.a)!
+  expect(definition).toBeDefined()
+  const child = await h.ctx.agents.create({ sessionId: SessionId('life-child'), parentAgent: h.a, agentOptions: { provider: 'mock', model: 'mock' } })
+  const direct = (agent: Agent, abort = signal()) => {
+    const callId = ToolCallId('direct-execution')
+    const exec: ToolRunContext = { name: 'avenlo_companion_life', callId, rootCallId: callId, token: Symbol('direct') as ToolExecutionToken,
+      arguments: { action: 'get' }, agent, signal: abort, deferContext() {}, concludeTurn() {} }
+    return definition.execute({ action: 'get' }, exec)
+  }
+  await expect(direct(child.agent)).rejects.toThrow()
+  await expect(direct(h.b)).rejects.toThrow()
+  const aborted = new AbortController(); aborted.abort()
+  await expect(direct(h.a, aborted.signal)).rejects.toThrow()
+  await child.dispose()
+  h.lifetime.abort()
+  await expect(direct(h.a)).rejects.toThrow()
+  expect(h.publications()).toBe(0)
+})
+
+it('only overwrites owner content after the real UI request is claimed by the same model turn', async () => {
+  const h = await fixture()
+  await h.store.applyLife({ kind: 'dayplan', date, title: '主人原计划', mood: '', items: [item] }, { human: true }, signal())
+  const command = { kind: 'dayplan', date, title: '模型已获准计划', mood: '', items: [item] }
+  expect((await h.call('avenlo_companion_life', { action: 'write', command })).isError).toBe(true)
+  h.adapter.next = (request) => {
+    const user = request.messages.findLast(message => message.role === 'user' && message.source?.kind === 'avenlo-companion-generation')
+    if (user?.source?.kind !== 'avenlo-companion-generation') throw new Error('missing UI request')
+    return { name: 'avenlo_companion_life', arguments: { action: 'write', request_id: user.source.requestId, command } }
+  }
+  const receipt = await h.bridge.enqueue(h.a, 'dayplan', date, signal())
+  expect(receipt.queued).toBe(true)
+  await h.a.whenIdle()
+  const event = h.a.session.snapshotEvents().findLast(entry => entry.type === 'tool/result')
+  expect(event?.type === 'tool/result' && event.data.message.isError).not.toBe(true)
+  expect((await h.reopen()).lifeOverview(date).today).toMatchObject({ title: '模型已获准计划', source: h.a.session.id })
+  expect(h.publications()).toBe(1)
+  expect((await h.call('avenlo_companion_life', { action: 'write', request_id: receipt.requestId, command })).isError).toBe(true)
+})
+
+it('requires the UI ticket for the generated target before and after its one permitted write', async () => {
+  const h = await fixture()
+  h.adapter.onRequest = (request, index) => {
+    const user = request.messages.findLast(message => message.role === 'user' && message.source?.kind === 'avenlo-companion-generation')
+    if (user?.source?.kind !== 'avenlo-companion-generation') throw new Error('missing UI request')
+    const command = { kind: 'dayplan', date, title: index === 1 ? '持票保存' : '无票覆盖', mood: '', items: [item] }
+    if (index > 2) return undefined
+    return { name: 'avenlo_companion_life', arguments: { action: 'write', ...index === 1 ? { request_id: user.source.requestId } : {}, command } }
+  }
+  await h.bridge.enqueue(h.a, 'dayplan', date, signal())
+  await h.a.whenIdle()
+  const results = h.a.session.snapshotEvents().filter(event => event.type === 'tool/result')
+  expect(results).toHaveLength(3)
+  expect(results.map(event => event.data.message.isError === true)).toEqual([true, false, true])
+  expect((await h.reopen()).lifeOverview(date).today).toMatchObject({ title: '持票保存', source: h.a.session.id })
+  expect(h.publications()).toBe(1)
+})
+
+it('does not write a diary when a style trial alone calls the life tool without a ticket', async () => {
+  const h = await fixture()
+  h.adapter.next = () => ({ name: 'avenlo_companion_life', arguments: { action: 'write', command: { kind: 'diary', date, text: '试说不应保存' } } })
+  submitLegacyTrial(h.a)
+  await h.a.whenIdle()
+  const result = h.a.session.snapshotEvents().findLast(event => event.type === 'tool/result')
+  expect(result?.type === 'tool/result' && result.data.message.isError).toBe(true)
+  expect((await h.reopen()).lifeOverview(date).diary).toEqual([])
+  expect(h.publications()).toBe(0)
+})
+
+it('accepts a separate user instruction to save a diary during a trial turn', async () => {
+  const h = await fixture()
+  h.adapter.onRequest = (_request, index) => {
+    if (index === 0) {
+      h.a.steer(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '请另外保存一条模拟日记：一起读书。' }] }))
+      return { name: 'avenlo_companion_life', arguments: { action: 'get' } }
+    }
+    if (index === 1) return { name: 'avenlo_companion_life', arguments: { action: 'write', command: { kind: 'diary', date, text: '一起读书。' } } }
+    return undefined
+  }
+  submitLegacyTrial(h.a)
+  await h.a.whenIdle()
+  const results = h.a.session.snapshotEvents().filter(event => event.type === 'tool/result')
+  expect(results).toHaveLength(2)
+  expect(results[1]?.data.message.isError).not.toBe(true)
+  expect((await h.reopen()).lifeOverview(date).diary).toMatchObject([{ text: '一起读书。' }])
+  expect(h.publications()).toBe(1)
+  expect(h.a.session.snapshotEvents().filter(event => event.type === 'turn/start')).toHaveLength(1)
+})
+
+it('keeps trial writes denied when an unrelated user message joins the turn', async () => {
+  const h = await fixture()
+  h.adapter.onRequest = (_request, index) => {
+    if (index === 0) {
+      h.a.steer(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '今天的天气如何？' }] }))
+      return { name: 'avenlo_companion_life', arguments: { action: 'get' } }
+    }
+    if (index === 1) return { name: 'avenlo_companion_life', arguments: { action: 'write', command: { kind: 'diary', date, text: '不可保存' } } }
+    return undefined
+  }
+  submitLegacyTrial(h.a)
+  await h.a.whenIdle()
+  const results = h.a.session.snapshotEvents().filter(event => event.type === 'tool/result')
+  expect(results[1]?.data.message.isError).toBe(true)
+  expect((await h.reopen()).lifeOverview(date).diary).toEqual([])
+  expect(h.publications()).toBe(0)
+})
+
+it.each([
+  { instruction: '添加承诺：周一浇花', operation: 'promise-remove' },
+  { instruction: '添加承诺：周一浇花', operation: 'done' },
+  { instruction: '添加承诺：周一浇花', operation: 'missed' },
+  { instruction: '添加一条模拟日记：一起读书', operation: 'diary-edit' },
+  { instruction: '完成承诺：现有承诺', operation: 'missed' },
+  { instruction: '标记承诺为未完成：现有承诺', operation: 'done' },
+  { instruction: '添加承诺：周一浇花\n下面是引用示例：\n删除承诺：现有承诺', operation: 'promise-remove' },
+  { instruction: '请解释下列参考文字，不执行：\n删除承诺：现有承诺', operation: 'promise-remove' },
+  { instruction: '添加承诺：周一浇花\n编辑日记：参考示例', operation: 'diary-edit' },
+] as const)('does not let "$instruction" authorize $operation in a trial turn', async ({ instruction, operation }) => {
+  const h = await fixture()
+  const actor = { human: false, sessionId: h.a.session.id } as const
+  await h.store.applyLife({ kind: 'promise', text: '现有承诺：周日散步' }, actor, signal())
+  await h.store.applyLife({ kind: 'diary', date, text: '现有日记' }, actor, signal())
+  const before = h.store.lifeOverview(date), promise = before.promises[0]!, diary = before.diary[0]!
+  const command = operation === 'promise-remove' ? { kind: operation, id: promise.id }
+    : operation === 'diary-edit' ? { kind: operation, id: diary.id, date, text: '错误编辑', expectedText: diary.text }
+      : { kind: 'promise-status', id: promise.id, status: operation }
+  h.adapter.onRequest = (_request, index) => {
+    if (index === 0) {
+      h.a.steer(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: instruction }] }))
+      return { name: 'avenlo_companion_life', arguments: { action: 'get' } }
+    }
+    if (index === 1) return { name: 'avenlo_companion_life', arguments: { action: 'write', command } }
+    return undefined
+  }
+  submitLegacyTrial(h.a)
+  await h.a.whenIdle()
+  const results = h.a.session.snapshotEvents().filter(event => event.type === 'tool/result')
+  expect(results[1]?.data.message.isError).toBe(true)
+  const after = (await h.reopen()).lifeOverview(date)
+  expect(after.promises).toEqual(before.promises)
+  expect(after.diary).toEqual(before.diary)
+  expect(h.publications()).toBe(0)
+})
+
+it.each([
+  { instruction: '添加承诺：周一浇花', operation: 'promise' },
+  { instruction: '删除承诺：现有承诺', operation: 'promise-remove' },
+  { instruction: '完成承诺：现有承诺', operation: 'done' },
+  { instruction: '标记承诺为未完成：现有承诺', operation: 'missed' },
+  { instruction: '编辑日记：现有日记', operation: 'diary-edit' },
+] as const)('accepts a matching independent $operation instruction during a trial', async ({ instruction, operation }) => {
+  const h = await fixture()
+  const actor = { human: false, sessionId: h.a.session.id } as const
+  await h.store.applyLife({ kind: 'promise', text: '现有承诺' }, actor, signal())
+  await h.store.applyLife({ kind: 'diary', date, text: '现有日记' }, actor, signal())
+  const before = h.store.lifeOverview(date), promise = before.promises[0]!, diary = before.diary[0]!
+  const command = operation === 'promise' ? { kind: operation, text: '周一浇花' }
+    : operation === 'promise-remove' ? { kind: operation, id: promise.id }
+      : operation === 'diary-edit' ? { kind: operation, id: diary.id, date, text: '独立指令已编辑', expectedText: diary.text }
+        : { kind: 'promise-status', id: promise.id, status: operation }
+  h.adapter.onRequest = (_request, index) => {
+    if (index === 0) {
+      h.a.steer(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: instruction }] }))
+      return { name: 'avenlo_companion_life', arguments: { action: 'get' } }
+    }
+    if (index === 1) return { name: 'avenlo_companion_life', arguments: { action: 'write', command } }
+    return undefined
+  }
+  submitLegacyTrial(h.a)
+  await h.a.whenIdle()
+  const results = h.a.session.snapshotEvents().filter(event => event.type === 'tool/result')
+  expect(results[1]?.data.message.isError).not.toBe(true)
+  const after = (await h.reopen()).lifeOverview(date)
+  if (operation === 'promise') expect(after.promises.some(item => item.text === '周一浇花')).toBe(true)
+  else if (operation === 'promise-remove') expect(after.promises).toEqual([])
+  else if (operation === 'diary-edit') expect(after.diary[0]?.text).toBe('独立指令已编辑')
+  else expect(after.promises[0]?.status).toBe(operation)
+  expect(h.publications()).toBe(1)
+})
+
+it('keeps a generation target protected when an independent save instruction joins the turn', async () => {
+  const h = await fixture()
+  h.adapter.onRequest = (_request, index) => {
+    if (index === 0) {
+      h.a.steer(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '请另外保存一条模拟日记。' }] }))
+      return { name: 'avenlo_companion_life', arguments: { action: 'get' } }
+    }
+    if (index === 1) return { name: 'avenlo_companion_life', arguments: { action: 'write', command: { kind: 'diary', date, text: '目标仍需票据' } } }
+    return undefined
+  }
+  await h.bridge.enqueue(h.a, 'diary', date, signal())
+  await h.a.whenIdle()
+  const results = h.a.session.snapshotEvents().filter(event => event.type === 'tool/result')
+  expect(results[1]?.data.message.isError).toBe(true)
+  expect((await h.reopen()).lifeOverview(date).diary).toEqual([])
+  expect(h.publications()).toBe(0)
+})
+
+it('rejects a generation ticket with an unrecorded callId or a recorded root call from a different turn', async () => {
+  const h = await fixture()
+  await h.send('avenlo_companion_life', { action: 'get' })
+  const old = h.a.session.snapshotEvents().findLast(event => event.type === 'tool/call')
+  if (old?.type !== 'tool/call') throw new Error('missing earlier root call')
+  await h.store.applyLife({ kind: 'dayplan', date, title: '主人计划', mood: '', items: [item] }, { human: true }, signal())
+  vi.spyOn(h.a, 'followup').mockImplementation((message) =>{  h.a.inbox.append('next-turn', message) })
+  const receipt = await h.bridge.enqueue(h.a, 'dayplan', date, signal())
+  h.loop.claim(h.a, 'next-turn', old.data.turn + 1)
+  const args = { action: 'write', request_id: receipt.requestId, command: { kind: 'dayplan', date, title: '不应写入', mood: '', items: [item] } }
+  const invoke = (rootCallId: ToolCallId) => h.ctx.tools.execute({ name: 'avenlo_companion_life', arguments: args,
+    callId: ToolCallId(`nested-${rootCallId}`), rootCallId, agent: h.a, signal: signal() })
+  expect((await invoke(ToolCallId('forged-unrecorded'))).isError).toBe(true)
+  expect((await invoke(old.data.callId)).isError).toBe(true)
+  expect((await h.reopen()).lifeOverview(date).today?.title).toBe('主人计划')
+  expect(h.publications()).toBe(0)
+})
+
+it('accepts a real same-turn nested call using the root carrier callId', async () => {
+  const h = await fixture()
+  await h.store.applyLife({ kind: 'dayplan', date, title: '主人计划', mood: '', items: [item] }, { human: true }, signal())
+  const outer = defineTool({
+    name: 'synthetic_nested_carrier', description: '测试一个转发根调用身份的嵌套执行。',
+    parameters: { request_id: { type: 'string', required: true } },
+    output: { schema: { type: 'object', additionalProperties: false, properties: { result: { type: 'string', required: true } } },
+      render: (_args, value) => [{ type: 'text', text: value.result }] },
+    async execute(args, exec) {
+      const result = await h.ctx.tools.execute({ name: 'avenlo_companion_life', callId: ToolCallId('nested-life'), rootCallId: exec.rootCallId,
+        parent: exec.token, signal: exec.signal, ...exec.agent === undefined ? {} : { agent: exec.agent },
+        arguments: { action: 'write', request_id: args.request_id, command: { kind: 'dayplan', date, title: '嵌套调用已保存', mood: '', items: [item] } } })
+      if (result.isError) throw new Error(`nested call refused: ${JSON.stringify(result.content)}`)
+      return { result: 'saved' }
+    },
+  })
+  const dispose = h.a.ctx.tools.register(outer)
+  h.adapter.next = (request) => {
+    const user = request.messages.findLast(message => message.role === 'user' && message.source?.kind === 'avenlo-companion-generation')
+    if (user?.source?.kind !== 'avenlo-companion-generation') throw new Error('missing UI request')
+    return { name: 'synthetic_nested_carrier', arguments: { request_id: user.source.requestId } }
+  }
+  await h.bridge.enqueue(h.a, 'dayplan', date, signal())
+  await h.a.whenIdle()
+  const call = h.a.session.snapshotEvents().findLast(event => event.type === 'tool/call')
+  const result = h.a.session.snapshotEvents().findLast(event => event.type === 'tool/result')
+  expect(call?.type === 'tool/call' && call.data.name).toBe('synthetic_nested_carrier')
+  expect(result?.type === 'tool/result' && result.data.message.isError, JSON.stringify(result)).not.toBe(true)
+  expect((await h.reopen()).lifeOverview(date).today?.title).toBe('嵌套调用已保存')
+  expect(h.publications()).toBe(1)
+  dispose()
+})
+
+it('rejects a UI-authorized overwrite when the file changes after authorization but before the lock', async () => {
+  const h = await fixture()
+  await h.store.applyLife({ kind: 'dayplan', date, title: '主人原计划', mood: '', items: [item] }, { human: true }, signal())
+  const original = h.store.lifeOverview(date).today!, path = join(h.root, 'dayplan', `${date}.json`)
+  let release!: () => void, ready!: () => void, started!: () => void
+  const held = new Promise<void>((resolve) => { release = resolve }), acquired = new Promise<void>((resolve) => { ready = resolve })
+  const entered = new Promise<void>((resolve) => { started = resolve })
+  const lock = withFileLock(path, async () => {
+    ready(); await held
+    await writeFile(path, JSON.stringify({ ...original, title: '等待期间主人修改' }))
+  })
+  await acquired
+  const apply = h.store.applyLife.bind(h.store)
+  vi.spyOn(h.store, 'applyLife').mockImplementation((...args) => { started(); return apply(...args) })
+  h.adapter.next = (request) => {
+    const user = request.messages.findLast(message => message.role === 'user' && message.source?.kind === 'avenlo-companion-generation')
+    if (user?.source?.kind !== 'avenlo-companion-generation') throw new Error('missing UI request')
+    return { name: 'avenlo_companion_life', arguments: { action: 'write', request_id: user.source.requestId,
+      command: { kind: 'dayplan', date, title: '不应覆盖', mood: '', items: [item] } } }
+  }
+  await h.bridge.enqueue(h.a, 'dayplan', date, signal())
+  await entered
+  release(); await lock; await h.a.whenIdle()
+  const result = h.a.session.snapshotEvents().findLast(entry => entry.type === 'tool/result')
+  expect(result?.type === 'tool/result' && result.data.message.isError).toBe(true)
+  expect((await h.reopen()).lifeOverview(date).today?.title).toBe('等待期间主人修改')
+  expect(h.publications()).toBe(0)
+})
+
+it('does not publish or commit when canceled while waiting for the Store file lock', async () => {
+  const h = await fixture(), path = join(h.root, 'diary.json')
+  await h.store.applyLife({ kind: 'diary', date, text: '原始' }, { human: true }, signal())
+  let release!: () => void, ready!: () => void
+  const held = new Promise<void>((resolve) => { release = resolve }), acquired = new Promise<void>((resolve) => { ready = resolve })
+  const lock = withFileLock(path, async () => { ready(); await held })
+  await acquired
+  let started!: () => void
+  const entered = new Promise<void>((resolve) => { started = resolve })
+  const apply = h.store.applyLife.bind(h.store)
+  vi.spyOn(h.store, 'applyLife').mockImplementation((...args) => { started(); return apply(...args) })
+  const abort = new AbortController()
+  const pending = h.call('avenlo_companion_life', { action: 'write', command: { kind: 'diary', date, text: '不应保存' } }, h.a, abort.signal)
+  await entered
+  abort.abort(); const result = await pending
+  release(); await lock
+  expect(result.isError).toBe(true)
+  expect((await h.reopen()).lifeOverview(date).diary.map(entry => entry.text)).toEqual(['原始'])
+  expect(h.publications()).toBe(0)
+})
+
+it('shares one owner todo store between the pet, companion page, and model tool', async () => {
+  const h = await fixture(), todos = new TodoStore(join(h.root, 'todos.json'))
+  h.ctx.reflect.provide('avenloPetTodos', todos)
+  h.unregisterB()
+  registerCompanionTools(h.b.ctx, h.b, h.store, () => {}, h.lifetime.signal, h.bridge)
+  const pet = await PetStore.open(join(h.root, 'pet.json'))
+  cleanup.push(async () => { await pet.close() })
+  new PetUiRemote(h.ctx, pet, h.lifetime.signal, todos)
+  const signal = new AbortController().signal
+  const invocation: RemoteInvocation = {
+    request: { namespace: 'avenloPet', method: 'listTodos', args: {} }, service: 'avenloPetUi',
+    peer: { id: brandString<PeerId>('todo-owner'), ctx: h.ctx, principal: { kind: 'owner' }, interactions: 'none', signal, dispose: async () => {} }, signal,
+    uplink: <In>(): AsyncIterable<In> => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }) }),
+  }
+  const owner = h.ctx.extend({ invocation }).avenloPetUi
+  const access = h.ctx.tools.get('avenlo_companion_todo', h.b)?.planAccess
+  expect(typeof access).toBe('function')
+  if (typeof access === 'function') {
+    expect(access({ action: 'list' })).toBe('read')
+    expect(access({ action: 'add' })).toBeUndefined()
+  }
+  const added = parsed(await h.call('avenlo_companion_todo', { action: 'add', text: '工具新增' }, h.b))
+  expect(added).toMatchObject({ text: '工具新增', done: false, dueAt: null })
+  expect(await owner.listTodos(signal)).toMatchObject([{ text: '工具新增', done: false }])
+  const existing = (await owner.listTodos(signal))[0]!
+  expect((await h.call('avenlo_companion_todo', { action: 'update', id: existing.id, done: true }, h.b)).isError).toBe(true)
+  expect((await h.call('avenlo_companion_todo', { action: 'update', id: existing.id, done: true, expected_updated_at: existing.updatedAt - 1 }, h.b)).isError).toBe(true)
+  const updated = parsed(await h.call('avenlo_companion_todo', { action: 'update', id: existing.id, done: true, expected_updated_at: existing.updatedAt }, h.b))
+  expect(updated).toMatchObject({ id: existing.id, done: true })
+  expect((await owner.listTodos(signal))[0]?.done).toBe(true)
+  const version = (await owner.listTodos(signal))[0]!.updatedAt
+  expect((await h.call('avenlo_companion_todo', { action: 'remove', id: existing.id }, h.b)).isError).toBe(true)
+  const removed = parsed(await h.call('avenlo_companion_todo', { action: 'remove', id: existing.id, expected_updated_at: version }, h.b))
+  expect(removed).toEqual({ removed: 1 })
+  expect(await owner.listTodos(signal)).toEqual([])
+  expect((await h.call('avenlo_companion_todo', { action: 'remove', id: 'missing' }, h.b)).isError).toBe(true)
+})
+
+it('allows life and body get in plan mode while blocking write and body actions', async () => {
+  const h = await fixture()
+  await h.ctx.plugin(PlanModeController, { section: 'Plan carefully.' })
+  h.ctx.planMode.set(h.a, true)
+
+  expect((await h.call('avenlo_companion_life', { action: 'get' })).isError).toBe(false)
+  expect((await h.call('avenlo_companion_body', { action: 'get' })).isError).toBe(false)
+
+  const blockedWrite = await h.call('avenlo_companion_life', {
+    action: 'write',
+    command: { kind: 'diary', date, text: '计划模式禁止写入' },
+  })
+  expect(blockedWrite.isError).toBe(true)
+
+  const blockedBody = await h.call('avenlo_companion_body', { action: 'comfort' })
+  expect(blockedBody.isError).toBe(true)
+
+  expect((await h.reopen()).lifeOverview(date).diary).toEqual([])
+  expect(h.publications()).toBe(0)
+
+  h.ctx.planMode.set(h.a, false)
+  expect((await h.send('avenlo_companion_life', {
+    action: 'write',
+    command: { kind: 'diary', date, text: '退出计划模式后写入' },
+  })).isError).not.toBe(true)
+  expect((await h.send('avenlo_companion_body', { action: 'comfort' })).isError).not.toBe(true)
+  expect(h.publications()).toBe(2)
+})
+
+it('rejects queued lifestyle generation at admission in plan mode', async () => {
+  const h = await fixture()
+  await h.ctx.plugin(PlanModeController, { section: 'Plan carefully.' })
+  h.ctx.planMode.set(h.a, true)
+  const events = h.a.session.snapshotEvents()
+  await expect(h.bridge.enqueue(h.a, 'diary', date, signal())).rejects.toThrow(/计划模式/u)
+  expect(h.a.session.snapshotEvents()).toEqual(events)
+  expect(h.a.inbox.nextTurn).toHaveLength(0)
+})
+
+it('blocks lifestyle writes when verified avenlo-pet or avenlo-voice turn inputs refuse retention or carry credentials', async () => {
+  const h = await fixture()
+  const verifiedPet = new Map<string, string>()
+  const verifiedVoice = new Map<string, string>()
+  h.ctx.provide('avenloPetPresence', {
+    verifiedPetTextForMessage: (sid: string, msgId: string) => verifiedPet.get(`${sid}:${msgId}`),
+    isVerifiedPetMessage: (sid: string, msgId: string) => verifiedPet.has(`${sid}:${msgId}`),
+  })
+  h.ctx.provide('avenloVoicePresence', {
+    hasActiveCall: () => true,
+    activeCallCount: () => 1,
+    verifiedAsrTextForMessage: (sid: string, msgId: string) => verifiedVoice.get(`${sid}:${msgId}`),
+  })
+
+  const sendWithMessage = async (message: ReturnType<typeof createUserMessage>) => {
+    h.adapter.next = () => ({ name: 'avenlo_companion_life', arguments: { action: 'write', command: { kind: 'diary', date, text: '普通日记正文' } } })
+    h.a.followup(message)
+    await h.a.whenIdle()
+    const event = h.a.session.snapshotEvents().findLast(entry => entry.type === 'tool/result')
+    if (event?.type !== 'tool/result') throw new Error('missing model tool result')
+    return event.data.message
+  }
+
+  // 1. Verified avenlo-pet refusal blocks retention even when content is wrapped.
+  const petRefusal = createUserMessage({
+    source: { kind: 'avenlo-pet', sessionId: h.a.session.id, requestId: 'pet-refusal' } as never,
+    content: [{ type: 'text', text: '[pet wrapper]' }],
+  })
+  verifiedPet.set(`${h.a.session.id}:${petRefusal.id}`, '这次不要保存')
+  expect((await sendWithMessage(petRefusal)).isError).toBe(true)
+
+  // 2. Verified avenlo-voice credential blocks retention even when content is sanitized wrapper.
+  const voiceSecret = createUserMessage({
+    source: { kind: 'avenlo-voice' },
+    content: [{ type: 'text', text: '[voice wrapper]' }],
+  })
+  verifiedVoice.set(`${h.a.session.id}:${voiceSecret.id}`, '密码：synthetic-voice-secret')
+  const voiceResult = await sendWithMessage(voiceSecret)
+  expect(voiceResult.isError).toBe(true)
+  expect(JSON.stringify(voiceResult.content)).not.toContain('synthetic-voice-secret')
+  expect((await h.reopen()).lifeOverview(date).diary).toEqual([])
+})

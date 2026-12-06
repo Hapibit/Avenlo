@@ -1,0 +1,32 @@
+- id: headless-startup
+  disabled: true
+- id: headless-runner
+  disabled: true
+- id: llm-deepseek
+  disabled: true
+- id: session-title-llm
+  disabled: true
+- id: agent-loop
+  config:
+    agents:
+      - id: main
+        provider: avenlo-vitals-test
+        model: avenlo-vitals-test
+        cwd: !!js process.cwd()
+- id: shell-env
+  config:
+    dshHome: './.dsh-home'
+- id: agent-instructions
+  disabled: true
+- id: skill-filesystem
+  config:
+    dshHome: './.dsh-home'
+    agentsHome: './.agents-home'
+- id: session-persistence-jsonl
+  config:
+    root: './.sessions'
+- insert:
+    - id: avenlo-companion
+      name: '../../src/index.ts'
+    - id: avenlo-vitals-test-adapter
+      name: './vitals-adapter.ts'

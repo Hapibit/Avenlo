@@ -6,8 +6,16 @@ import type { MemoryRecord } from '../src/types.ts'
 
 function record(index: number): MemoryRecord {
   const id = memoryId(`dag-${index}`)
-  return { id, factId: id, category: 'shared_experience', text: `已批准派生 ${index}`, status: 'active', approvedBy: 'synthetic-user-approval', createdAt: '2026-11-11T00:00:00.000Z', source: { sessionId: SessionId('graph-fixture'), seqs: [1], detail: '合法合成派生图', nature: 'observed' } }
+  return { id, factId: id, category: 'shared_experience', text: `已批准派生 ${index}`, status: 'active', scope: { kind: 'global' }, lastUsedAt: '2026-11-11T00:00:00.000Z', useCount: 0, approvedBy: 'synthetic-user-approval', createdAt: '2026-11-11T00:00:00.000Z', source: { sessionId: SessionId('graph-fixture'), seqs: [1], detail: '合法合成派生图', nature: 'observed' } }
 }
+
+it('does not hide a historical derivation cycle inside a merged result', () => {
+  const first = record(0), second = record(1), merged = record(2)
+  first.status = 'superseded'; second.status = 'superseded'
+  first.derivedFrom = [second.id]; second.derivedFrom = [first.id]
+  merged.factId = first.factId; merged.historyFrom = [first.id, second.id]
+  expect(memoryValidity({ records: [first, second, merged] })(merged.id)).toBe(false)
+})
 
 it('evaluates a shared-ancestor DAG within a linear record-read budget', () => {
   let reads = 0

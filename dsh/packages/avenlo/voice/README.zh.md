@@ -1,0 +1,160 @@
+---
+description: "Avenlo 实时语音组合包：将绑定 DSH 会话接入阿里云百炼 WebSocket 实时语音（Omni 或 ASR+TTS）并提供音色试听缓存。"
+kind: "package-bundle"
+---
+
+# @deepseek-ai/dsh-avenlo-voice
+
+[English](README.md) | 中文
+
+## 概述
+
+`@deepseek-ai/dsh-avenlo-voice` 通过 `Ctrl+Shift+L`、`Cmd+Shift+L`、`/live` 或输入框通话按钮，将绑定的 DSH 会话接入阿里云百炼 WebSocket 实时语音（Omni 模式使用 `qwen3.8-omni-flash-realtime`，`asr-tts` 模式使用 `qwen-audio-3.1-asr-flash-streaming` 与 `cosyvoice-v3-flash`）。本包已彻底删除 Codex OAuth 与 WebRTC 信令，正式重命名为 `avenlo-voice`，并提供凭据与偏好无缝迁移及对历史 `dsh-livevoice` 会话日志只读兼容。内置精选 Omni/TTS 音色、音色复刻/设计、磁盘 WAV 试听缓存及搭子静默抑制；Web 和桌面端由 `@deepseek-ai/dsh-web-app` 挂载本包。
+
+## 目录
+
+- [使用本包](#use-this-package)
+- [理解实现](#understand-the-implementation)
+- [进一步探索](#further-exploration)
+- [模型体验](#model-experience)
+- [已知限制与延期工作](#known-limitations-and-deferred-work)
+- [开发备注](#dev-note)
+
+-----
+
+<a id="use-this-package"></a>
+## 使用本包
+
+通过 Composer 中的 **Live** 按钮、`Ctrl+Shift+L`（macOS 为 `Cmd+Shift+L`）或 `/live` 开启实时通话。焦点不在输入框与弹窗内时按 `Esc` 结束通话；焦点位于实时语音条时按 `Space` 静音或取消静音。
+
+通话绑定所选主会话。通过宿主鉴权的所有者可从未归档的主会话发起通话，宿主在需要时通过会话控制器恢复其 Agent。若当前会话不可用，打开一个可用的主会话后重试。
+
+### 安装到 profile
+
+[`@deepseek-ai/dsh-base`](../../bundle/base/README.zh.md) 已包含 `avenlo-voice` 配置行，基于 base 的 profile 会自动挂载。自定义 profile 可通过 `dsh plugin` 安装或移除本组合包层：
+
+```text
+dsh plugin --profile <name> add @deepseek-ai/dsh-avenlo-voice
+dsh plugin --profile <name> remove @deepseek-ai/dsh-avenlo-voice
+```
+
+配置调和会激活 [`cordis.patch.yml`](cordis.patch.yml) 并插入 `avenlo-voice` 插件行。部署配置支持两个字段（`Config`），完整定义见[配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-avenlo-voice)：
+
+| 字段 | 默认值 | 含义 |
+|---|---|---|
+| `enabled` | `true` | 启动时启用或禁用宿主实时语音插件 |
+| `voice` | `'Tina'` | 未另行配置时的默认阿里云 Omni 实时语音音色标识 |
+
+### 你得到什么
+
+宿主优先读取语音独立凭据 `avenlo-voice/aliyun`。使用百炼官方端点时，也可复用模型设置保存的 `DASHSCOPE_API_KEY` 命名凭据。进程环境变量可作后备。其他设置保存在 `$DSH_HOME/avenlo-voice/config.json`。已有的 `dsh-livevoice/aliyun` 凭据和浏览器 `dsh-livevoice.voice` 偏好迁移到新名称，旧会话交接记录仍可读取。
+
+通话默认使用「独立流式识别」（`asr-tts`，`qwen-audio-3.1-asr-flash-streaming`）。「Omni 实时识别」（`omni`）沿用已保存的 Qwen-Omni 连接转写。两种方式都以 `{ kind: 'user', form: 'voice-final' }` 将最终转写交给绑定的 DSH 会话。会话决定答案及所需工具。完成本轮后，CosyVoice v3 Flash 播报一次明确标记的口述答案，普通纯文本短答可直接播报。长答缺少标记时，宿主把定稿原句编号，同一会话模型可通过一次无工具请求选择。选择无法核对时，通话显示本轮仅有文字回复。完整答案和出处留在文字对话中。
+
+最终分段后静默 `turnSettleMs` 毫秒，宿主提交一次合并转写。下一段识别期间，新的转写进度或有声麦克风输入可以延长等待。如果本地先检测到续说，宿主最多等 `turnContinuationMs` 接收 Omni 的下一段起点或定稿。挂断会丢弃待提交输入。再次开口会清空播放并取消等待中的合成。此前回合的迟到结果留在文字对话中。
+
+音色目录提供精选 Omni 音色（默认 `Tina`）和 CosyVoice v3 Flash 音色（北京默认 `longanhuan_v3`，新加坡默认 `longanhuan`），支持通过 `POST /plugins/avenlo-voice/voices` 进行声音复刻或音色设计。宿主将 `POST /plugins/avenlo-voice/voices/preview` 生成的 24 kHz WAV 试听音频缓存于 `$DSH_HOME/avenlo-voice/previews/<kind>/`。缓存使用不透明的文件名，按生效的端点、地域、工作空间、合成模型、凭据和音色区分。旧缓存文件仍按常规规则淘汰。百炼在 WebSocket 握手时返回 HTTP 401 或 403，设置页会提示检查 API Key 和地域。
+
+当 `avenloCompanion` 请求主动静默（`silent`、`muted` 或 `proactivity === 0`）时，主动语音播报与 `ctx.avenloReminderSpeech.synthesize` 会被抑制，同时界面字幕照常更新；用户主动拨打的通话只受显式 `silent` / `muted` 影响，`proactivity === 0` 不会让通话只显示文字而不播报。在缺少 `com.apple.security.device.audio-input` 权限的 macOS 桌面构建中，恢复界面提供系统隐私设置跳转与不连接任何模型的纯本地麦克风自检。
+
+在设置页确认后可从本地列表移除自定义 Omni 音色。移除当前音色后清理默认选择，保存失败时保留已保存列表。音色卡片试听和音色设计样音互斥播放。
+
+点击通话时创建音频上下文，当前通话复用该上下文。浏览器暂停音频时可点击「恢复播放」。浏览器拦截自动试听时可手动操作音频控件。设置页记住当前连接最近确认通过的自定义 TTS 音色状态，宿主在选择或使用该音色时仍会重新核验。
+
+-----
+
+<a id="understand-the-implementation"></a>
+## 理解实现
+
+输入区在通话和失败时使用紧凑的控制条。待确认的自定义播报音色可在卡片上直接刷新状态，百炼确认可用后即可试听和选用。
+
+<details>
+<summary>实现细节——点击展开</summary>
+
+本节概述宿主与客户端架构及阿里云传输接线；可观察用法与限制见[使用本包](#use-this-package)。
+
+### 设计理念
+
+[`apply`](src/index.ts) 注册 `avenloReminderSpeech`、`LiveCallRegistry`、`/live` 斜杠命令以及 `/plugins/avenlo-voice/*` 宿主 WebServer 路由（`status`、`settings`、`voices`、`voices/preview`、`microphone-settings`、`calls`、`events`、`audio` WebSocket 升级、`stop` 与 `cancel`）。`LiveCallRegistry` 通过 `enqueue` 串行保障同一宿主仅维持一通活跃通话，按会话开启可释放的 `avenlo-voice` `pluginState` 域（上限 4096 字节），并在 `/plugins/avenlo-voice/audio` 上双工传输 16 kHz 上行 / 24 kHz 下行 PCM16 音频。客户端入口（`./client`）注册 `ctx.avenloVoice`、快捷键守卫、设置页及输入框实时语音组件。
+
+### 源码地图
+
+| 文件 | 职责 |
+|---|---|
+| [`cordis.patch.yml`](cordis.patch.yml) | 插入 `avenlo-voice` 宿主插件行的 profile 组合包层 |
+| [`src/index.ts`](src/index.ts) | 插件入口（`avenlo-voice`）、`Config` schema、`avenloReminderSpeech` 与 `/live` 命令 |
+| [`src/controller.ts`](src/controller.ts) | `LiveCallRegistry`、`avenlo-voice` `pluginState` 域、会话语音输入与已完成回复播报 |
+| [`src/routes.ts`](src/routes.ts) | 仅限本地回环且要求通过所有者认证的 `/plugins/avenlo-voice/*` HTTP、SSE 和精确路径的音频 WebSocket 路由 |
+| [`src/settings.ts`](src/settings.ts) | `$DSH_HOME/avenlo-voice/config.json` 原子落盘与 `dsh-livevoice/aliyun` 凭据迁移 |
+| [`src/aliyun/preview.ts`](src/aliyun/preview.ts) | 试听参数校验与 `$DSH_HOME/avenlo-voice/previews/` 24 kHz WAV 磁盘缓存合成 |
+| [`src/prompts.ts`](src/prompts.ts) | 实时语音提示词模板（`LIVE_INSTRUCTIONS_TEMPLATE`）与 `"Agent Final Message"` 封装 |
+| [`src/client/index.tsx`](src/client/index.tsx) | 客户端插件（`avenlo-voice-client`）、`ctx.avenloVoice`、slot 注入与 `Ctrl+Shift+L` / `Esc` / `Space` 守卫 |
+
+</details>
+
+-----
+
+<a id="further-exploration"></a>
+## 进一步探索
+
+如需了解宿主凭据、组合包分层与会话消息语义，请继续阅读相邻文档。
+
+- [Avenlo 包组总览](../README.zh.md)——同级 Avenlo 服务端包概览。
+- [Base 组合包](../../bundle/base/README.zh.md)——默认挂载 `avenlo-voice` 的共享配置层。
+- [配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-avenlo-voice)——自动生成的 `Config` 类型与默认值。
+- [凭据子系统](../../../docs/subsystems/credentials.zh.md)——保存 `avenlo-voice/aliyun` 的宿主凭据存储。
+- [会话子系统](../../../docs/subsystems/session.zh.md)——绑定会话的收件箱、steering（中途引导）、followup 与事件日志语义。
+
+-----
+
+<a id="model-experience"></a>
+## 模型体验
+
+### 绑定会话状态与语音输入
+
+#### 模型看到什么
+
+通话期间，绑定的 DSH 会话在 `<current_plugin_state>` 中收到会话内的 `avenlo-voice` 域状态 `{ active: true, provider: 'aliyun', phase, sessionId, mode: 'session-owned', spokenGuidance }`（上限 4096 字节）。每条最终转写带有 `{ kind: 'user', form: 'voice-final', callToken, transcriptId }`。旧会话记录中仍可读到 `avenlo-voice` 与 `dsh-livevoice` 交接。
+
+#### Token 影响
+
+活跃通话为 DSH 智能体提供不超过 4096 字节的 `avenlo-voice` JSON 状态和 `user-voice` 用户消息。不增加工具或系统提示词段落。
+
+#### KV Cache 影响
+
+本包从不改写 DSH 会话的 `system/message`。通话阶段切换仅刷新 `runtime-context` 中的 `<current_plugin_state>`，挂断或卸载插件时立即清除并释放该域句柄；语音交互消息按顺序追加到会话历史中。
+
+### 外部阿里云 Omni 实时语音会话
+
+#### 模型看到什么
+
+「Omni 实时识别」向百炼发送麦克风音频和启用输入转写的纯文本会话配置。宿主丢弃自动回复并请求百炼取消对应生成。「独立流式识别」将麦克风音频发给 `qwen-audio-3.1-asr-flash-streaming`。两种方式均将会话的简短答复交给 `cosyvoice-v3-flash` 合成。已保存的 Omni 音色可用于试听和自定义音色管理。
+
+#### Token 影响
+
+百炼独立计算音频服务用量。绑定 DSH 会话的模型只接收最终输入转写。
+
+#### KV Cache 影响
+
+与绑定 DSH 会话的 LLM 请求前缀相互独立。每次 Omni 通话收到 `session.created` 后发送 `session.update`，收到 `session.updated` 后才发送实时音频。Omni 音色试听沿用相同握手顺序，并通过文本提示请求音频。
+
+## 已知限制与延期工作
+
+<a id="known-limitations-and-deferred-work"></a>
+
+以下约束界定了 `@deepseek-ai/dsh-avenlo-voice` 当前的许可、传输与运行边界。
+
+- **上游许可限制（`private: true`）**——上游 `aa2246740/dsh-livevoice` 未提供 `LICENSE` 文件与 manifest（元数据清单）`license` 字段；详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，在取得上游明确授权或完成洁净室重写前仅限本地私有开发与评估，禁止外部再分发。
+- **单宿主单通话限制与仅限阿里云传输**——`LiveCallRegistry` 在同一宿主内强制互斥单通通话（新建通话会先关闭前序通话），要求绑定会话存在存活 Agent，且传输层仅支持阿里云百炼 WebSocket（`omni` 或 `asr-tts`）；Codex OAuth 与 WebRTC 信令已全部删除。
+- 通话、复刻与试听需要百炼 API Key。Qwen 3.8 Omni 使用工作空间专属域名。ASR 和 TTS 合成使用对应地域的共享端点，已配置工作空间时，自定义播报音色请求附带工作空间 ID。试听合成限时 25 秒，自定义 TTS 音色状态查询的网络超时为 6 秒。每个试听缓存目录最多保留 64 个 WAV 文件和 32 MiB。
+- **音频设备、系统权限与真实云端联调另行验收**——浏览器 Web Audio 采集与播放、macOS 麦克风签名授权、Windows 打包表现及真实百炼 WebSocket 联调需在具备真实凭据的窗口与设备验收中完成。
+
+<a id="dev-note"></a>
+### 开发备注
+
+<details>
+<summary>维护者的工作上下文——点击展开</summary>
+
+无。
+
+</details>

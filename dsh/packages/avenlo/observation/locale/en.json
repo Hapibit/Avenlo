@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "avenlo-observation",
+    "description": "Computer observation tools with split observe vs control user consent and session plugin-state projection."
+  }
+}
