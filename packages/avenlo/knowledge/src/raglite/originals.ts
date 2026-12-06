@@ -139,12 +139,14 @@ async function originalFile(
   const slot = originalSlot(directory, original.slot)
   const { absolutePath: filename } = resolveInsideWorkspace(slot, path)
   try {
+    const canonicalDirectory = await realpath(directory)
+    const { absolutePath: expectedFilename } = resolveInsideWorkspace(originalSlot(canonicalDirectory, original.slot), path)
     const canonical = await realpath(filename)
     const stat = await lstat(filename, { bigint: true })
-    if (relative(filename, canonical).length !== 0 || !stat.isFile() || stat.nlink !== 1n || stat.size !== BigInt(original.size)) {
+    if (relative(expectedFilename, canonical).length !== 0 || !stat.isFile() || stat.nlink !== 1n || stat.size !== BigInt(original.size)) {
       throw new UnavailableOriginalError()
     }
-    return { filename, stat }
+    return { filename: canonical, stat }
   } catch (error) {
     if (!isMissing(error)) throw error
     throw new UnavailableOriginalError()
