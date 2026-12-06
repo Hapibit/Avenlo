@@ -144,12 +144,13 @@ async function main(): Promise<void> {
     () => preparePrimaryRuntime({ deferSmoke: values['defer-primary-runtime-smoke'] }))
   const { pnpm } = await readPrimaryRuntime(join(runtimeRoot, 'primary-runtime'))
   if (pnpm === undefined) throw new Error('desktop runtime: primary-runtime manifest has no pnpm version')
+  const runDir = process.env.DSH_DESKTOP_PACKAGING_RUN_DIR
   const ocrResult = await applyBundledOcrMode({
     platform: target.platform,
     mode: bundledOcrMode,
     runtimeRoot,
     downloadsRoot: buildPaths.downloads,
-    runDir: process.env.DSH_DESKTOP_PACKAGING_RUN_DIR,
+    ...(runDir === undefined ? {} : { runDir }),
   })
   if (ocrResult.status === 'skipped' && ocrResult.reason === 'lite-mode') {
     process.stdout.write(`desktop runtime: ${BUNDLED_OCR_MODE_ENV}=lite; skipping bundled OCR preparation\n`)

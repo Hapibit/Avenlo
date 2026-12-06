@@ -238,12 +238,12 @@ describe('store-evolution: ledger integrity & validation helpers', () => {
       guards: [ghostGuard],
       undoOf: 'evo-missing-undo',
     }
+    const { undoOf: _omittedUndoOf, ...evo1Base } = evo1
     const evo2: MemoryEvolution = {
-      ...evo1,
+      ...evo1Base,
       oldIds: [],
       newIds: [],
       guards: [],
-      undoOf: undefined,
     }
     const issues = ledgerIssues(makeDoc({
       records: [

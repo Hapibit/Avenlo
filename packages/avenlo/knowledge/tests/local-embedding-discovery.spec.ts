@@ -108,9 +108,9 @@ describe('local embedding loopback auto-discovery', () => {
       { runtime: 'lmstudio', baseUrl: 'http://127.0.0.1:1234' },
     ])
 
-    const calls: Array<{ readonly url: string; readonly init?: RequestInit }> = []
+    const calls: Array<{ readonly url: string; readonly init?: RequestInit | undefined }> = []
     const mockFetch: LocalEmbeddingDiscoveryFetch = async (url, init) => {
-      calls.push({ url, init })
+      calls.push(init === undefined ? { url } : { url, init })
       if (url === 'http://127.0.0.1:11434/api/tags') {
         return jsonResponse({
           models: [
