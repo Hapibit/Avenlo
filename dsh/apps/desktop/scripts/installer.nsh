@@ -66,7 +66,6 @@ ManifestDPIAware true
   File "/oname=$PLUGINSDIR\brand-dark.bmp" "${INSTALLER_BUILD_DIR}\brand-dark.bmp"
   File "/oname=$PLUGINSDIR\brand-dark-2x.bmp" "${INSTALLER_BUILD_DIR}\brand-dark-2x.bmp"
   File "/oname=$PLUGINSDIR\window-frame.dll" "${INSTALLER_BUILD_DIR}\window-frame.dll"
-  Call InstallerCheckAppRunning
   ${If} ${Silent}
     Call InstallerPreflight
     ${If} $InstallerError != ""
@@ -74,6 +73,7 @@ ManifestDPIAware true
       Quit
     ${EndIf}
   ${EndIf}
+  Call InstallerCheckAppRunning
 !macroend
 
 !macro customInstallMode
@@ -92,7 +92,13 @@ ManifestDPIAware true
 !macroend
 
 !macro customPageAfterChangeDir
+  !ifdef MUI_PAGE_CUSTOMFUNCTION_PRE
+    !undef MUI_PAGE_CUSTOMFUNCTION_PRE
+  !endif
   !define MUI_PAGE_CUSTOMFUNCTION_PRE InstallerBeforeInstall
+  !ifdef MUI_PAGE_CUSTOMFUNCTION_SHOW
+    !undef MUI_PAGE_CUSTOMFUNCTION_SHOW
+  !endif
   !define MUI_PAGE_CUSTOMFUNCTION_SHOW InstallerProgressShow
 !macroend
 

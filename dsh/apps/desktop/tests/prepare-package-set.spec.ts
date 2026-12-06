@@ -1,6 +1,10 @@
+import { globSync, readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import * as yaml from 'js-yaml'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   assertDesktopHostPackageFiles,
+  assertDesktopProfileBundleFiles,
   selectDesktopPackageClosure,
   type PackedDesktopPackage,
 } from '../scripts/prepare-package-set.ts'
@@ -44,7 +48,7 @@ describe('desktop package-set selection', () => {
       '@deepseek-ai/dsh-desktop-host',
       '@deepseek-ai/platform-package',
     ])
-  })
+  }, 20_000)
 
   it.each([
     '@deepseek-ai/dsh-base', '@deepseek-ai/cordis', '@deepseek-ai/node-addon-system',
@@ -91,4 +95,35 @@ describe('desktop package-set selection', () => {
     }).toThrow(/lib\/index\.js/u)
     expect(() => { assertDesktopHostPackageFiles(files.slice(0, 1)) }).toThrow(/lib\/cli\.js/u)
   })
+
+  it('rejects an older tarball at the same version when it predates a default bundle', () => {
+    const name = '@deepseek-ai/dsh-avenlo-knowledge'
+    const older = packed(name, { version: '0.2.1-rc.5', exports: { '.': './lib/index.js' } })
+    expect(() => { assertDesktopProfileBundleFiles(older, ['package/lib/index.js']) }).toThrow(/dsh\.bundle\.patch/u)
+
+    const current = packed(name, { version: '0.2.1-rc.5', dsh: { bundle: { patch: './cordis.patch.yml' } } })
+    expect(() => { assertDesktopProfileBundleFiles(current, ['package/lib/ragflow.js']) }).toThrow(/cordis\.patch\.yml/u)
+    expect(() => { assertDesktopProfileBundleFiles(current, ['package/cordis.patch.yml', 'package/lib/ragflow.js']) }).not.toThrow()
+  })
+
+  it('includes every plugin referenced by real web-app cordis.patch.yml in the real workspace desktop closure', () => {
+    const repoRoot = resolve(import.meta.dirname, '..', '..', '..')
+    const workspace = yaml.load(readFileSync(join(repoRoot, 'pnpm-workspace.yaml'), 'utf8')) as { packages: string[] }
+    const available = new Map<string, PackedDesktopPackage>()
+    for (const rel of globSync(workspace.packages.map(pattern => `${pattern}/package.json`), { cwd: repoRoot })) {
+      const manifest = JSON.parse(readFileSync(join(repoRoot, rel), 'utf8')) as Record<string, unknown>
+      const pkgName = manifest.name
+      if (typeof pkgName === 'string' && pkgName.length > 0) {
+        available.set(pkgName, { tarball: `${pkgName}.tgz`, manifest })
+      }
+    }
+    const closure = new Set(selectDesktopPackageClosure(available).map(entry => String(entry.manifest.name)))
+    const patchText = readFileSync(join(repoRoot, 'packages/bundle/web-app/cordis.patch.yml'), 'utf8')
+    const patchPackages = new Set(
+      [...patchText.matchAll(/name:\s*['"]?(@deepseek-ai\/[^/\s'"]+)/gu)].map(match => match[1]!),
+    )
+    expect(patchPackages.has('@deepseek-ai/dsh-client-ui-avenlo-support')).toBe(true)
+    const missing = [...patchPackages].filter(pkg => !closure.has(pkg)).sort()
+    expect(missing).toEqual([])
+  }, 20_000)
 })

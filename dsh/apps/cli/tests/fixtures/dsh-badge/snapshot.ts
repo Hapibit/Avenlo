@@ -40,6 +40,7 @@ try {
     cancel: () => {},
     runMaintenance: job => job(new AbortController().signal),
     whenIdle: () => Promise.resolve(),
+    tryGenerateEphemeral: async () => ({ kind: 'unavailable' as const }),
   }
   const decision = await agentEvents(ctx, agent).waterfall(
     'agent/pre-step',

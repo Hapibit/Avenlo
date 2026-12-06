@@ -80,6 +80,41 @@ export default defineConfig([
           },
         },
       })
+      await build({
+        configFile: false,
+        plugins: [{
+          name: 'desktop-pet-document',
+          async generateBundle() {
+            this.emitFile({
+              type: 'asset',
+              fileName: 'index.html',
+              source: await readFile(new URL('./src/client/pet.html', import.meta.url)),
+            })
+          },
+        }],
+        root: fileURLToPath(new URL('.', import.meta.url)),
+        base: './',
+        define: { 'process.env.NODE_ENV': JSON.stringify('production') },
+        build: {
+          outDir: 'lib/pet',
+          emptyOutDir: true,
+          assetsInlineLimit: 0,
+          cssCodeSplit: false,
+          rollupOptions: {
+            input: fileURLToPath(new URL('./src/client/pet.ts', import.meta.url)),
+            output: {
+              format: 'es',
+              entryFileNames: 'pet.js',
+              chunkFileNames: 'chunks/[name]-[hash].js',
+              assetFileNames: (assetInfo) => {
+                const names = assetInfo.names
+                if (names.some(file => file.endsWith('.css'))) return 'pet.css'
+                return 'memes/[name]-[hash][extname]'
+              },
+            },
+          },
+        },
+      })
     },
     outDir: 'lib',
     format: ['esm'],
@@ -90,7 +125,7 @@ export default defineConfig([
     clean: false,
     deps: { neverBundle: ['electron'] },
   },
-  ...(['preload-app', 'preload-welcome', 'preload-platform-account', 'preload-mandatory', 'preload-update-dialog'] as const).map(name => ({
+  ...(['preload-app', 'preload-welcome', 'preload-platform-account', 'preload-mandatory', 'preload-update-dialog', 'preload-pet'] as const).map(name => ({
     // Sandboxed Electron preloads run as CommonJS even though the application package is ESM.
     entry: { [name]: `lib/types/${name}.js` },
     plugins: [packagedImportsPlugin(preloadImports)],

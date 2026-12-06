@@ -1,0 +1,943 @@
+import { readFileSync } from 'node:fs'
+import { EventEmitter } from 'node:events'
+import { resolve } from 'node:path'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import {
+  convertPhysicalRectToDip,
+  createPetWindow,
+  loadWin32Koffi,
+  setExternalDragButtonProbeForTest,
+  setForegroundWindowProbeForTest,
+} from '../src/pet-window.ts'
+import type { BrowserWindowConstructorOptions } from 'electron'
+
+type Area = { x: number; y: number; width: number; height: number }
+const electron = vi.hoisted(() => ({
+  create: vi.fn<(options: BrowserWindowConstructorOptions) => FakeWindow>(),
+  displays: vi.fn<() => { workArea: Area }[]>(),
+  primary: vi.fn<() => { workArea: Area }>(),
+  matching: vi.fn<(bounds: Area) => { workArea: Area }>(),
+  cursor: vi.fn<() => { x: number; y: number }>(),
+}))
+vi.mock('electron', () => ({
+  BrowserWindow: function (options: BrowserWindowConstructorOptions) { return electron.create(options) },
+  screen: {
+    getAllDisplays: electron.displays,
+    getPrimaryDisplay: electron.primary,
+    getDisplayMatching: electron.matching,
+    getCursorScreenPoint: electron.cursor,
+  },
+}))
+
+class FakeWindow extends EventEmitter {
+  destroyed = false
+  visible = false
+  cancelled = false
+  topmostFlag = false
+  inTopmostBand = false
+  bounds: Area = { x: 0, y: 0, width: 320, height: 320 }
+  resolveLoad!: () => void
+  rejectLoad!: (error: Error) => void
+  webContents = Object.assign(new EventEmitter(), {
+    setWindowOpenHandler: vi.fn<(handler: (details: { url: string }) => { action: 'allow' | 'deny' }) => void>(),
+    send: vi.fn(),
+  })
+  loadURL = vi.fn(() => new Promise<void>((resolveLoad, rejectLoad) => {
+    this.resolveLoad = resolveLoad
+    this.rejectLoad = rejectLoad
+  }))
+  showInactive = vi.fn(() => {
+    this.visible = true
+    this.emit('show')
+    // 模拟系统在显示完成时丢失置顶层级，但保留 Electron 的置顶标志。
+    this.inTopmostBand = false
+  })
+  hide = vi.fn(() => { this.visible = false })
+  close = vi.fn(() => { if (!this.cancelled) this.destroy() })
+  destroy = vi.fn(() => { this.destroyed = true; this.visible = false; this.emit('closed') })
+  isDestroyed = () => this.destroyed
+  isVisible = () => this.visible
+  setBounds = vi.fn((bounds: Area) => { this.bounds = bounds })
+  getBounds = () => this.bounds
+  getContentBounds = () => this.bounds
+  setIgnoreMouseEvents = vi.fn()
+  setAlwaysOnTop = vi.fn((flag: boolean, _level?: string) => {
+    this.topmostFlag = flag
+    this.inTopmostBand = flag
+  })
+  isAlwaysOnTop = () => this.topmostFlag
+  setFocusable = vi.fn()
+  focus = vi.fn()
+}
+
+const options = () => ({
+  documentUrl: 'dsh-app://pet/index.html',
+  preloadPath: resolve('preload-pet.cjs'),
+  bounds: { x: 20, y: 30, width: 320, height: 320 },
+})
+const primaryArea = { x: 0, y: 0, width: 1920, height: 1080 }
+let windows: FakeWindow[]
+beforeEach(() => {
+  vi.clearAllMocks()
+  windows = []
+  electron.create.mockImplementation((created) => {
+    const win = new FakeWindow()
+    const { x, y, width, height } = created
+    if ([x, y, width, height].every(value => typeof value === 'number')) {
+      win.bounds = { x: x!, y: y!, width: width!, height: height! }
+    }
+    win.topmostFlag = created.alwaysOnTop === true
+    win.inTopmostBand = win.topmostFlag
+    windows.push(win)
+    return win
+  })
+  electron.displays.mockReturnValue([{ workArea: primaryArea }])
+  electron.primary.mockReturnValue({ workArea: primaryArea })
+  electron.matching.mockReturnValue({ workArea: primaryArea })
+  electron.cursor.mockReturnValue({ x: -5000, y: -5000 })
+})
+afterEach(() => {
+  setExternalDragButtonProbeForTest(undefined)
+  setForegroundWindowProbeForTest(undefined)
+  vi.useRealTimers()
+})
+
+it('caps a configured pet on its target display and restores the configured size on a wider display', () => {
+  const small = { x: -600, y: 0, width: 600, height: 900 }
+  electron.matching.mockImplementation(rect => ({ workArea: rect.x < 0 ? small : primaryArea }))
+  const pet = createPetWindow({ ...options(), sizePercent: 20, bounds: { x: -550, y: 50, width: 1000, height: 1000 } })
+  try {
+    expect(pet.getLayout().bounds).toEqual({ x: -550, y: 50, width: 320, height: 320 })
+    pet.setBounds({ x: 50, y: 30, width: 1000, height: 1000 })
+    expect(pet.getLayout().bounds).toEqual({ x: 50, y: 30, width: 1000, height: 1000 })
+    pet.setBounds({ x: -550, y: 50, width: 1000, height: 1000 })
+    expect(pet.getLayout().bounds.width).toBe(320)
+  } finally { pet.dispose() }
+})
+
+it('uses the saved actual display hint for first open when the configured frame overlaps a larger screen', () => {
+  const secondary = { x: -800, y: 0, width: 800, height: 900 }
+  electron.matching.mockImplementation(rect => ({ workArea: rect.x < 0 && rect.width < 1000 ? secondary : primaryArea }))
+  const pet = createPetWindow({ ...options(), sizePercent: 20,
+    bounds: { x: -700, y: 40, width: 1800, height: 1800 }, displayHint: { x: -700, y: 40, width: 320, height: 320 } })
+  try {
+    expect(pet.getLayout().bounds).toEqual({ x: -700, y: 40, width: 427, height: 427 })
+  } finally { pet.dispose() }
+})
+
+it('applies a changed screen percentage without multiplying logical pixels by display scale', () => {
+  const pet = createPetWindow({ ...options(), sizePercent: 20, bounds: { x: 20, y: 30, width: 1000, height: 1000 } })
+  try {
+    pet.configureBounds({ x: 20, y: 30, width: 1000, height: 1000 }, 5)
+    expect(pet.getLayout().bounds.width).toBe(256)
+    expect(pet.getLayout().bounds.height).toBe(256)
+  } finally { pet.dispose() }
+})
+
+it('places an explicit home on the existing negative-coordinate display and otherwise preserves position', () => {
+  const area = { x: -1280, y: -100, width: 1280, height: 1024 }
+  electron.matching.mockReturnValue({ workArea: area })
+  const pet = createPetWindow({ ...options(), bounds: { x: -900, y: 20, width: 462, height: 462 }, sizePercent: 20 })
+  try {
+    pet.configureBounds({ x: -900, y: 20, width: 462, height: 462 }, 20)
+    expect(pet.getLayout().bounds).toMatchObject({ x: -900, y: 20 })
+    pet.configureBounds({ x: -900, y: 20, width: 462, height: 462 }, 20,
+      { anchor: 'bottom-right', offsetX: 24, offsetY: 100 })
+    expect(pet.getLayout().bounds).toEqual({ x: -486, y: 362, width: 462, height: 462 })
+  } finally { pet.dispose() }
+})
+
+it('creates a sandboxed transparent topmost pet and displays without focus', async () => {
+  const pet = createPetWindow(options())
+  const win = windows[0]!
+  expect(electron.create).toHaveBeenCalledWith(expect.objectContaining({
+    transparent: true, frame: false, alwaysOnTop: true, skipTaskbar: true,
+    show: false, resizable: false, hasShadow: false, focusable: false,
+  }))
+  expect(electron.create.mock.calls[0]?.[0].webPreferences).toMatchObject({
+    preload: options().preloadPath, nodeIntegration: false, contextIsolation: true,
+    sandbox: true, webSecurity: true,
+  })
+  expect(win.visible).toBe(false)
+  win.resolveLoad()
+  await pet.ready
+  expect(win.showInactive).toHaveBeenCalledTimes(1)
+  expect(pet.window).toBe(win)
+})
+
+it('reasserts the topmost level at creation and after ready-to-show displays the window', async () => {
+  const pet = createPetWindow(options())
+  const win = windows[0]!
+  const level = process.platform === 'darwin' ? 'floating' : 'screen-saver'
+  expect(win.setAlwaysOnTop).toHaveBeenCalledWith(true, level)
+  expect(win.setAlwaysOnTop.mock.invocationCallOrder[0]).toBeLessThan(win.loadURL.mock.invocationCallOrder[0]!)
+
+  win.emit('ready-to-show')
+  expect(win.inTopmostBand).toBe(true)
+  expect(win.setAlwaysOnTop.mock.invocationCallOrder.at(-1)).toBeGreaterThan(win.showInactive.mock.invocationCallOrder[0]!)
+  expect(win.focus).not.toHaveBeenCalled()
+  win.resolveLoad()
+  await pet.ready
+  pet.dispose()
+})
+
+it('restores topmost after loading and after reopening a hidden window without taking focus', async () => {
+  vi.useFakeTimers()
+  const pet = createPetWindow(options())
+  const win = windows[0]!
+  win.resolveLoad()
+  await pet.ready
+  expect(win.inTopmostBand).toBe(true)
+  expect(win.setAlwaysOnTop.mock.invocationCallOrder.at(-1)).toBeGreaterThan(win.showInactive.mock.invocationCallOrder[0]!)
+
+  pet.hide()
+  win.topmostFlag = false
+  win.inTopmostBand = false
+  const callsWhileHidden = win.setAlwaysOnTop.mock.calls.length
+  vi.advanceTimersByTime(6000)
+  expect(win.setAlwaysOnTop).toHaveBeenCalledTimes(callsWhileHidden)
+  expect(pet.show()).toBe(true)
+  expect(win.inTopmostBand).toBe(true)
+  expect(win.setAlwaysOnTop.mock.invocationCallOrder.at(-1)).toBeGreaterThan(win.showInactive.mock.invocationCallOrder.at(-1)!)
+  expect(win.focus).not.toHaveBeenCalled()
+  pet.dispose()
+})
+
+it('restores a lost topmost band during movement even if the topmost flag remains set', async () => {
+  vi.useFakeTimers()
+  const pet = createPetWindow(options())
+  const win = windows[0]!
+  win.resolveLoad()
+  await pet.ready
+  const callsBeforeMove = win.setAlwaysOnTop.mock.calls.length
+  win.inTopmostBand = false
+  expect(win.isAlwaysOnTop()).toBe(true)
+  for (let i = 0; i < 20; i++) {
+    pet.setBounds({ x: 200 + i, y: 300, width: 320, height: 320 })
+    vi.advanceTimersByTime(60)
+  }
+  expect(win.setAlwaysOnTop.mock.calls.length - callsBeforeMove).toBeLessThanOrEqual(1)
+  vi.advanceTimersByTime(6000)
+  expect(win.inTopmostBand).toBe(true)
+  expect(win.setAlwaysOnTop.mock.calls.length - callsBeforeMove).toBeLessThanOrEqual(2)
+  expect(win.setAlwaysOnTop.mock.calls.every(([flag]) => flag)).toBe(true)
+  expect(win.focus).not.toHaveBeenCalled()
+  pet.dispose()
+})
+
+it('recovers a cleared topmost flag while visible and stops when hidden or destroyed without affecting another window', async () => {
+  vi.useFakeTimers()
+  const first = createPetWindow(options())
+  const firstWindow = windows[0]!
+  const second = createPetWindow(options())
+  const secondWindow = windows[1]!
+  firstWindow.resolveLoad()
+  secondWindow.resolveLoad()
+  await Promise.all([first.ready, second.ready])
+
+  firstWindow.topmostFlag = false
+  firstWindow.inTopmostBand = false
+  firstWindow.emit('always-on-top-changed', {}, false)
+  vi.advanceTimersByTime(6000)
+  expect(firstWindow.isAlwaysOnTop()).toBe(true)
+  expect(firstWindow.inTopmostBand).toBe(true)
+
+  first.hide()
+  const callsWhileHidden = firstWindow.setAlwaysOnTop.mock.calls.length
+  const otherCalls = secondWindow.setAlwaysOnTop.mock.calls.length
+  firstWindow.emit('always-on-top-changed', {}, false)
+  vi.advanceTimersByTime(6000)
+  expect(firstWindow.setAlwaysOnTop).toHaveBeenCalledTimes(callsWhileHidden)
+  expect(secondWindow.setAlwaysOnTop.mock.calls.length).toBeGreaterThan(otherCalls)
+
+  first.destroy()
+  firstWindow.emit('show')
+  firstWindow.emit('always-on-top-changed', {}, false)
+  vi.advanceTimersByTime(6000)
+  expect(firstWindow.setAlwaysOnTop).toHaveBeenCalledTimes(callsWhileHidden)
+  expect(firstWindow.focus).not.toHaveBeenCalled()
+  second.dispose()
+})
+
+it('keeps a hidden pet hidden when readiness arrives and permits inactive reopening', async () => {
+  const pet = createPetWindow(options())
+  pet.hide()
+  windows[0]!.emit('ready-to-show')
+  windows[0]!.resolveLoad()
+  await pet.ready
+  expect(windows[0]!.visible).toBe(false)
+  expect(pet.show()).toBe(true)
+  expect(windows[0]!.visible).toBe(true)
+})
+
+it('distinguishes hide, cancellable close and unconditional destruction', () => {
+  const pet = createPetWindow(options())
+  const win = windows[0]!
+  pet.hide()
+  expect(win.destroyed).toBe(false)
+  win.cancelled = true
+  pet.close()
+  expect(win.destroyed).toBe(false)
+  pet.destroy()
+  expect(win.destroyed).toBe(true)
+  expect(pet.show()).toBe(false)
+  expect(pet.setBounds(options().bounds)).toBe(false)
+})
+
+it('disposes only its own listeners and makes late old-window events harmless', async () => {
+  const old = createPetWindow(options())
+  const oldWindow = windows[0]!
+  const external = vi.fn()
+  oldWindow.webContents.on('will-navigate', external)
+  old.dispose()
+  old.dispose()
+  const current = createPetWindow(options())
+  oldWindow.emit('ready-to-show')
+  oldWindow.resolveLoad()
+  await old.ready
+  expect(oldWindow.destroy).toHaveBeenCalledTimes(1)
+  expect(oldWindow.listenerCount('ready-to-show')).toBe(0)
+  expect(oldWindow.webContents.listeners('will-navigate')).toEqual([external])
+  expect(windows[1]!.destroyed).toBe(false)
+  expect(windows[1]!.showInactive).not.toHaveBeenCalled()
+  current.dispose()
+})
+
+it('passes transparent areas through while body, menus and dragging retain input', () => {
+  const pet = createPetWindow(options())
+  const win = windows[0]!
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+  for (const state of [
+    { interactive: true, dragging: false, menuOpen: false },
+    { interactive: false, dragging: true, menuOpen: false },
+    { interactive: false, dragging: false, menuOpen: true },
+  ]) {
+    pet.setInputState(state)
+    expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+    pet.setInputState({ interactive: false, dragging: false, menuOpen: false })
+    expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+  }
+})
+
+it('enables native mouse input on the first interactive renderer report', async () => {
+  const pet = createPetWindow(options())
+  const win = windows[0]!
+  win.resolveLoad()
+  await pet.ready
+  // 创建时写入 setIgnoreMouseEvents(true)；首个 interactive 报告必须真正写入 false，
+  // 不能因为初始状态记录反了而被去重跳过。
+  pet.setInputState({ interactive: true, dragging: false, menuOpen: false })
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+})
+
+it('keeps the body clickable after a programmatic move under a stationary cursor', async () => {
+  vi.useFakeTimers()
+  const pet = createPetWindow(options())
+  const win = windows[0]!
+  win.resolveLoad()
+  await pet.ready
+  // 渲染端尚未收到 pointerenter：光标静止，窗口移动到光标下方。
+  electron.cursor.mockReturnValue({ x: 500 + 160, y: 300 + 160 })
+  pet.setBounds({ x: 500, y: 300, width: 320, height: 320 })
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+  // 渲染端随后报告全假（例如移动前遗留的 pointerleave），光标仍在身体上，必须保持可点击。
+  pet.setInputState({ interactive: false, dragging: false, menuOpen: false })
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+  // 窗口继续移动，指针兜底同样不能把输入关掉。
+  pet.setBounds({ x: 520, y: 320, width: 320, height: 320 })
+  vi.advanceTimersByTime(240)
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+  // 光标离开身体后恢复透明穿透。
+  electron.cursor.mockReturnValue({ x: 0, y: 0 })
+  vi.advanceTimersByTime(120)
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+})
+
+it('keeps input during drag release and renderer-owned interaction even with the cursor elsewhere', async () => {
+  vi.useFakeTimers()
+  const pet = createPetWindow(options())
+  const win = windows[0]!
+  win.resolveLoad()
+  await pet.ready
+  electron.cursor.mockReturnValue({ x: 500 + 160, y: 300 + 160 })
+  pet.setBounds({ x: 500, y: 300, width: 320, height: 320 })
+  pet.setInputState({ interactive: true, dragging: true, menuOpen: false })
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+  // 拖拽释放会报告全假，但光标仍在身体上：不能立刻变回穿透。
+  pet.setInputState({ interactive: false, dragging: false, menuOpen: false })
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+  vi.advanceTimersByTime(120)
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+  // 光标离开后，渲染端明确占用的状态仍然优先，不会被兜底改写。
+  electron.cursor.mockReturnValue({ x: 0, y: 0 })
+  pet.setInputState({ interactive: true, dragging: false, menuOpen: false })
+  vi.advanceTimersByTime(240)
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+  pet.setInputState({ interactive: false, dragging: false, menuOpen: true })
+  vi.advanceTimersByTime(240)
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+  pet.setInputState({ interactive: false, dragging: false, menuOpen: false })
+  vi.advanceTimersByTime(120)
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+})
+
+it('leaves transparent margins click-through while the body hit area accepts input', async () => {
+  vi.useFakeTimers()
+  const pet = createPetWindow(options())
+  const win = windows[0]!
+  win.resolveLoad()
+  await pet.ready
+  pet.setBounds({ x: 500, y: 300, width: 320, height: 320 })
+  // 左侧透明边距（身体从 24% 开始）。
+  electron.cursor.mockReturnValue({ x: 500 + 320 * 0.1, y: 300 + 160 })
+  vi.advanceTimersByTime(120)
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+  // 身体中心。
+  electron.cursor.mockReturnValue({ x: 500 + 160, y: 300 + 160 })
+  vi.advanceTimersByTime(120)
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+  // 底部透明边距（身体在 90% 结束）。
+  electron.cursor.mockReturnValue({ x: 500 + 160, y: 300 + 320 * 0.95 })
+  vi.advanceTimersByTime(120)
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+})
+
+it('clears the pointer fallback when the window is disposed', async () => {
+  vi.useFakeTimers()
+  const pet = createPetWindow(options())
+  const win = windows[0]!
+  win.resolveLoad()
+  await pet.ready
+  pet.dispose()
+  const calls = win.setIgnoreMouseEvents.mock.calls.length
+  electron.cursor.mockReturnValue({ x: 500 + 160, y: 300 + 160 })
+  vi.advanceTimersByTime(1200)
+  expect(win.setIgnoreMouseEvents).toHaveBeenCalledTimes(calls)
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('preserves renderer-computed logical bounds without clamping them to the viewport', () => {
+  const pet = createPetWindow(options())
+  const win = windows[0]!
+  pet.setBounds({ x: -1200, y: 750, width: 320, height: 320 })
+  expect(pet.getLayout()).toEqual({ bounds: { x: -1200, y: 750, width: 320, height: 320 }, viewport: win.bounds })
+  expect(win.bounds.width).toBeGreaterThan(320)
+  pet.setBounds({ x: 0, y: 0, width: 2500, height: 1500 })
+  expect(pet.getLayout()).toEqual({ bounds: { x: 0, y: 0, width: 2500, height: 1500 }, viewport: win.bounds })
+  expect(win.bounds.width).toBeGreaterThan(2500)
+})
+
+it('allows moving onto a secondary display instead of clamping to one screen', () => {
+  const areas = [
+    { workArea: { x: 0, y: 0, width: 1920, height: 1080 } },
+    { workArea: { x: -1280, y: 0, width: 1280, height: 1024 } },
+  ]
+  electron.displays.mockReturnValue(areas)
+  electron.matching.mockImplementation(bounds => bounds.x < 0 ? areas[1]! : areas[0]!)
+  const pet = createPetWindow({ ...options(), bounds: { x: -900, y: 400, width: 320, height: 320 } })
+  // 创建位置可以直接落在副屏工作区。
+  expect(pet.getLayout().bounds).toEqual({ x: -900, y: 400, width: 320, height: 320 })
+  pet.setBounds({ x: -900, y: 400, width: 320, height: 320 })
+  expect(pet.getLayout().bounds).toEqual({ x: -900, y: 400, width: 320, height: 320 })
+  // 甩抛/跨屏物理在渲染端按逐屏工作区求解；窗口层的透明余量不再夹回。
+  pet.setBounds({ x: -5000, y: -5000, width: 320, height: 320 })
+  expect(pet.getLayout().bounds).toEqual({ x: -5000, y: -5000, width: 320, height: 320 })
+  pet.setBounds({ x: 5000, y: 5000, width: 320, height: 320 })
+  expect(pet.getLayout().bounds).toEqual({ x: 5000, y: 5000, width: 320, height: 320 })
+})
+
+it.each(['https://example.com/pet.html',
+  'file:///tmp/pet.html',
+  'dsh-app://app/index.html',
+  'dsh-app://other/pet.html',
+  'dsh-app://user@pet/index.html',
+  'dsh-app://pet/index.html?url=https://evil.test',
+  'dsh-app://pet/other.html'])('rejects untrusted document %s before creating a window',
+  (documentUrl) => {
+    expect(() => createPetWindow({ ...options(), documentUrl })).toThrow()
+    expect(electron.create).not.toHaveBeenCalled()
+  })
+
+it.each([
+  { x: Number.NaN, y: 0, width: 10, height: 10 },
+  { x: 0, y: Infinity, width: 10, height: 10 },
+  { x: 0, y: 0, width: 0, height: 10 },
+  { x: 0, y: 0, width: 10.5, height: 10 },
+])('rejects invalid geometry without touching native bounds: %j', (bounds) => {
+  expect(() => createPetWindow({ ...options(), bounds })).toThrow()
+  const pet = createPetWindow(options())
+  expect(() => pet.setBounds(bounds)).toThrow()
+  expect(windows[0]!.setBounds).not.toHaveBeenCalled()
+})
+
+it('rejects relative preload paths and blocks navigation and popups', () => {
+  expect(() => createPetWindow({ ...options(), preloadPath: '../preload.cjs' })).toThrow()
+  createPetWindow(options())
+  const win = windows[0]!
+  const event = { preventDefault: vi.fn() }
+  win.webContents.emit('will-navigate', event, 'https://evil.test/')
+  expect(event.preventDefault).toHaveBeenCalledOnce()
+  const handler = win.webContents.setWindowOpenHandler.mock.calls[0]![0]
+  expect(handler({ url: 'https://evil.test/' })).toEqual({ action: 'deny' })
+})
+
+it('reports document load failure, destroys its window and releases listeners', async () => {
+  const pet = createPetWindow(options())
+  const failure = new Error('missing pet document')
+  windows[0]!.rejectLoad(failure)
+  await expect(pet.ready).rejects.toThrow('missing pet document')
+  expect(windows[0]!.destroyed).toBe(true)
+  expect(windows[0]!.listenerCount('ready-to-show')).toBe(0)
+  expect(windows[0]!.webContents.listenerCount('will-navigate')).toBe(0)
+})
+
+
+it('focuses the window once when a menu or chat overlay opens so outside clicks blur it', () => {
+  const pet = createPetWindow(options())
+  const win = windows[0]!
+  pet.setInputState({ interactive: true, dragging: false, menuOpen: true })
+  expect(win.focus).toHaveBeenCalledTimes(1)
+  pet.setInputState({ interactive: true, dragging: false, menuOpen: true })
+  expect(win.focus).toHaveBeenCalledTimes(1)
+  pet.setInputState({ interactive: true, dragging: false, menuOpen: false })
+  pet.setInputState({ interactive: true, dragging: false, menuOpen: true })
+  expect(win.focus).toHaveBeenCalledTimes(2)
+})
+
+
+it('asks the renderer to close an overlay when the cursor leaves the whole window', () => {
+  vi.useFakeTimers()
+  const pet = createPetWindow(options())
+  const win = windows[0]!
+  win.resolveLoad()
+  void pet.ready
+  win.visible = true
+  pet.setInputState({ interactive: true, dragging: false, menuOpen: true })
+  electron.cursor.mockReturnValue({ x: 100, y: 100 })
+  vi.advanceTimersByTime(120)
+  electron.cursor.mockReturnValue({ x: win.bounds.x - 5, y: win.bounds.y - 5 })
+  vi.advanceTimersByTime(180)
+  expect(win.webContents.send).toHaveBeenCalledWith('dsh:pet:message', { type: 'overlay-cancel' })
+  vi.advanceTimersByTime(240)
+  expect(win.webContents.send).toHaveBeenCalledTimes(1)
+})
+
+it('keeps a fixed large native viewport around the logical pet while moving', () => {
+  const pet = createPetWindow(options())
+  const win = windows[0]!
+  const viewport = { ...win.bounds }
+  expect(viewport.width).toBeGreaterThan(320)
+  expect(viewport.height).toBeGreaterThan(320)
+  expect(viewport.x).toBeLessThanOrEqual(20)
+  expect(viewport.y).toBeLessThanOrEqual(30)
+  expect(viewport.x + viewport.width).toBeGreaterThanOrEqual(340)
+  expect(viewport.y + viewport.height).toBeGreaterThanOrEqual(350)
+
+  pet.setBounds({ x: 700, y: 400, width: 320, height: 320 })
+  expect(win.bounds.width).toBe(viewport.width)
+  expect(win.bounds.height).toBe(viewport.height)
+  expect(win.bounds.x).toBeLessThanOrEqual(700)
+  expect(win.bounds.y).toBeLessThanOrEqual(400)
+  expect(win.bounds.x + win.bounds.width).toBeGreaterThanOrEqual(1020)
+  expect(win.bounds.y + win.bounds.height).toBeGreaterThanOrEqual(720)
+})
+
+it('slides the viewport at either screen edge while leaving the pet anchor unchanged', () => {
+  const left = createPetWindow({ ...options(), bounds: { x: 20, y: 200, width: 320, height: 320 } })
+  const leftLayout = left.getLayout()
+  expect(leftLayout.bounds).toEqual({ x: 20, y: 200, width: 320, height: 320 })
+  expect(leftLayout.viewport.x).toBeLessThanOrEqual(20)
+  expect(leftLayout.viewport.x + leftLayout.viewport.width - 340).toBeGreaterThanOrEqual(600)
+
+  const right = createPetWindow({ ...options(), bounds: { x: 1580, y: 200, width: 320, height: 320 } })
+  const rightLayout = right.getLayout()
+  expect(rightLayout.bounds).toEqual({ x: 1580, y: 200, width: 320, height: 320 })
+  expect(1580 - rightLayout.viewport.x).toBeGreaterThanOrEqual(600)
+  expect(rightLayout.viewport.x + rightLayout.viewport.width).toBeGreaterThanOrEqual(1900)
+})
+
+it('fits the initial pet to the display work area without clamping later motion', () => {
+  const workArea = { x: 0, y: 0, width: 1366, height: 728 }
+  electron.displays.mockReturnValue([{ workArea }])
+  electron.primary.mockReturnValue({ workArea })
+  electron.matching.mockReturnValue({ workArea })
+  const pet = createPetWindow({ ...options(), bounds: { x: 300, y: 200, width: 1000, height: 1000 } })
+  expect(pet.getLayout().bounds).toEqual({ x: 300, y: 0, width: 1000, height: 728 })
+  pet.setBounds({ x: 1500, y: -100, width: 1000, height: 728 })
+  expect(pet.getLayout().bounds).toEqual({ x: 1500, y: -100, width: 1000, height: 728 })
+})
+
+it('fits configured coordinates to the matching display when monitors have different heights', () => {
+  const primary = { workArea: { x: 0, y: 0, width: 1920, height: 1080 } }
+  const secondary = { workArea: { x: -1280, y: 0, width: 1280, height: 728 } }
+  electron.displays.mockReturnValue([primary, secondary])
+  electron.matching.mockImplementation(bounds => bounds.x < 0 ? secondary : primary)
+  const pet = createPetWindow({ ...options(), bounds: { x: -1200, y: 600, width: 1000, height: 1000 } })
+  expect(pet.getLayout().bounds).toEqual({ x: -1200, y: 0, width: 1000, height: 728 })
+  pet.setBounds({ x: -1200, y: 600, width: 1000, height: 728 })
+  expect(pet.getLayout().bounds).toEqual({ x: -1200, y: 600, width: 1000, height: 728 })
+  pet.configureBounds({ x: -1200, y: 600, width: 1000, height: 1000 })
+  expect(pet.getLayout().bounds).toEqual({ x: -1200, y: 0, width: 1000, height: 728 })
+})
+
+it('reports the actual native content bounds rather than the outer window bounds', () => {
+  const pet = createPetWindow(options())
+  const win = windows[0]!
+  win.getContentBounds = () => ({ x: win.bounds.x + 4, y: win.bounds.y + 6, width: win.bounds.width - 8, height: win.bounds.height - 12 })
+  expect(pet.getLayout().viewport).toEqual({
+    x: win.bounds.x + 4, y: win.bounds.y + 6, width: win.bounds.width - 8, height: win.bounds.height - 12,
+  })
+  expect(pet.getLayout().viewport).not.toEqual(win.getBounds())
+})
+
+it('uses body and overlay rectangles for hit-testing even while an overlay is interactive', async () => {
+  vi.useFakeTimers()
+  const pet = createPetWindow(options())
+  const win = windows[0]!
+  win.resolveLoad()
+  await pet.ready
+  const state = {
+    interactive: true, dragging: false, menuOpen: true,
+    body: { x: 100.5, y: 80.5, width: 100, height: 120 },
+    rects: [{ x: 300.5, y: 80.5, width: 100, height: 40 }],
+  }
+  electron.cursor.mockReturnValue({ x: win.bounds.x + 10, y: win.bounds.y + 10 })
+  pet.setInputState(state)
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+  electron.cursor.mockReturnValue({ x: win.bounds.x + 120, y: win.bounds.y + 100 })
+  vi.advanceTimersByTime(60)
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+  electron.cursor.mockReturnValue({ x: win.bounds.x + 320, y: win.bounds.y + 100 })
+  vi.advanceTimersByTime(60)
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+  electron.cursor.mockReturnValue({ x: win.bounds.x + 10, y: win.bounds.y + 10 })
+  vi.advanceTimersByTime(60)
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+  pet.setInputState({ ...state, dragging: true })
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+})
+
+it('focuses an editor without cancelling it on native blur or pointer timeout', async () => {
+  vi.useFakeTimers()
+  const pet = createPetWindow(options())
+  const win = windows[0]
+  if (!win) throw new Error('missing pet window')
+  win.resolveLoad()
+  await pet.ready
+  electron.cursor.mockReturnValue({ x: win.bounds.x + 5, y: win.bounds.y + 5 })
+  const inputState = {
+    interactive: true, dragging: false, menuOpen: false, panelOpen: true,
+    body: { x: 100, y: 100, width: 100, height: 100 },
+    rects: [{ x: 300, y: 100, width: 100, height: 100 }],
+  }
+  pet.setInputState(inputState)
+  expect(win.focus).toHaveBeenCalledOnce()
+  vi.advanceTimersByTime(240)
+  win.emit('blur')
+  expect(win.webContents.send).not.toHaveBeenCalled()
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+})
+
+it('cancels an overlay outside its hit regions within 300ms without first seeing the cursor inside', async () => {
+  vi.useFakeTimers()
+  const pet = createPetWindow(options())
+  const win = windows[0]!
+  win.resolveLoad()
+  await pet.ready
+  electron.cursor.mockReturnValue({ x: win.bounds.x + 5, y: win.bounds.y + 5 })
+  pet.setInputState({
+    interactive: true, dragging: false, menuOpen: true,
+    body: { x: 100, y: 100, width: 100, height: 100 },
+    rects: [{ x: 300, y: 100, width: 100, height: 100 }],
+  })
+  vi.advanceTimersByTime(240)
+  expect(win.webContents.send).toHaveBeenCalledWith('dsh:pet:message', { type: 'overlay-cancel' })
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+  vi.advanceTimersByTime(240)
+  expect(win.webContents.send).toHaveBeenCalledTimes(1)
+})
+
+it('keeps an overlay open while crossing its gap without blocking clicks through the gap', async () => {
+  vi.useFakeTimers()
+  const pet = createPetWindow(options())
+  const win = windows[0]!
+  win.resolveLoad()
+  await pet.ready
+  const state = {
+    interactive: true, dragging: false, menuOpen: true,
+    body: { x: 100, y: 100, width: 100, height: 100 },
+    rects: [{ x: 300, y: 100, width: 100, height: 100 }],
+    overlayRects: [{ x: 200, y: 140, width: 100, height: 20 }],
+  }
+  electron.cursor.mockReturnValue({ x: win.bounds.x + 250, y: win.bounds.y + 150 })
+  pet.setInputState(state)
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+  vi.advanceTimersByTime(240)
+  expect(win.webContents.send).not.toHaveBeenCalledWith('dsh:pet:message', { type: 'overlay-cancel' })
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+  electron.cursor.mockReturnValue({ x: win.bounds.x + 10, y: win.bounds.y + 10 })
+  vi.advanceTimersByTime(240)
+  expect(win.webContents.send).toHaveBeenCalledOnce()
+  expect(win.webContents.send).toHaveBeenCalledWith('dsh:pet:message', { type: 'overlay-cancel' })
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+})
+
+it('shares a single pointer interval across multiple visible pet windows and clears it when all hide or dispose', async () => {
+  vi.useFakeTimers()
+  const first = createPetWindow(options())
+  const second = createPetWindow({ ...options(), bounds: { x: 600, y: 300, width: 320, height: 320 } })
+  // Before show, neither window is visible so zero intervals run.
+  expect(vi.getTimerCount()).toBe(0)
+
+  windows[0]?.resolveLoad()
+  windows[1]?.resolveLoad()
+  await Promise.all([first.ready, second.ready])
+
+  // Two visible pet windows share exactly ONE module-level interval!
+  expect(vi.getTimerCount()).toBe(1)
+
+  // Hiding one keeps the shared interval running for the remaining visible window.
+  first.hide()
+  expect(vi.getTimerCount()).toBe(1)
+
+  // Hiding the last visible window immediately clears the interval to zero.
+  second.hide()
+  expect(vi.getTimerCount()).toBe(0)
+
+  // Re-showing restarts the single shared interval, and disposing all windows clears it to zero.
+  first.show()
+  second.show()
+  expect(vi.getTimerCount()).toBe(1)
+  first.dispose()
+  expect(vi.getTimerCount()).toBe(1)
+  second.dispose()
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('allows same-origin asset fetches in pet.html CSP while keeping external network blocked', () => {
+  const html = readFileSync(resolve(import.meta.dirname, '../src/client/pet.html'), 'utf8')
+  expect(html).toContain("connect-src 'self'")
+  expect(html).not.toContain("connect-src 'none'")
+  expect(html).toContain("default-src 'none'")
+  expect(html).toContain("script-src 'self'")
+  expect(html).toContain("media-src 'self' blob: data:")
+  expect(html).toContain("object-src 'none'")
+  expect(html).toContain("frame-src 'none'")
+})
+
+it('only enables native focusability while menuOpen or panelOpen is active and tightens the external drag magnet zone', async () => {
+  vi.useFakeTimers()
+  const pet = createPetWindow(options())
+  const win = windows[0]!
+  win.resolveLoad()
+  await pet.ready
+
+  const bodyState = {
+    interactive: true, dragging: false, menuOpen: false,
+    body: { x: 100, y: 100, width: 120, height: 160 },
+    rects: [],
+  }
+  // Body/dock interaction must never make the window focusable or steal focus.
+  pet.setInputState(bodyState)
+  expect(win.setFocusable).not.toHaveBeenCalled()
+  expect(win.focus).not.toHaveBeenCalled()
+
+  // Opening menu/panel enables focusable before focus() and clears it back when closed.
+  pet.setInputState({ ...bodyState, menuOpen: true })
+  expect(win.setFocusable).toHaveBeenLastCalledWith(true)
+  expect(win.focus).toHaveBeenCalledTimes(1)
+  pet.setInputState(bodyState)
+  expect(win.setFocusable).toHaveBeenLastCalledWith(false)
+
+  // External drag outside body + 20px (even inside logical 320x320 bounds) must stay click-through.
+  pet.setInputState({ ...bodyState, interactive: false })
+  setExternalDragButtonProbeForTest(() => true)
+  electron.cursor.mockReturnValue({ x: win.bounds.x + 20, y: win.bounds.y + 20 })
+  vi.advanceTimersByTime(60)
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+
+  // External drag within body + 20px turns off click-through up to the 1000ms lease, then expires.
+  electron.cursor.mockReturnValue({ x: win.bounds.x + 90, y: win.bounds.y + 90 })
+  vi.advanceTimersByTime(60)
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+  vi.advanceTimersByTime(1020)
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+})
+
+it('emits normalized cross-screen cursor gaze past deadband and suppresses while dragging, hidden, or minimized', async () => {
+  vi.useFakeTimers()
+  const onCursorGaze = vi.fn<(gaze: { nx: number; ny: number }) => void>()
+  const pet = createPetWindow({ ...options(), onCursorGaze })
+  const win = windows[0]! as FakeWindow & { isMinimized?: () => boolean }
+  let minimized = false
+  win.isMinimized = () => minimized
+  win.resolveLoad()
+  await pet.ready
+
+  // First stationary sample does not emit
+  vi.advanceTimersByTime(60)
+  expect(onCursorGaze).not.toHaveBeenCalled()
+
+  // Moving cursor onto secondary monitor to the right emits positive nx in (0, 1]
+  electron.cursor.mockReturnValue({ x: 2400, y: 190 })
+  vi.advanceTimersByTime(60)
+  expect(onCursorGaze).toHaveBeenCalledTimes(1)
+  const firstGaze = onCursorGaze.mock.calls[0]![0]
+  expect(firstGaze.nx).toBeGreaterThan(0.2)
+  expect(firstGaze.nx).toBeLessThanOrEqual(1)
+  expect(Math.abs(firstGaze.ny)).toBeLessThanOrEqual(1)
+
+  // Moving within <3px deadband does not emit
+  electron.cursor.mockReturnValue({ x: 2401, y: 191 })
+  vi.advanceTimersByTime(60)
+  expect(onCursorGaze).toHaveBeenCalledTimes(1)
+
+  // Dragging, minimized, and hidden suppress gaze emission
+  pet.setInputState({ interactive: true, dragging: true, menuOpen: false })
+  electron.cursor.mockReturnValue({ x: -300, y: 190 })
+  vi.advanceTimersByTime(60)
+  expect(onCursorGaze).toHaveBeenCalledTimes(1)
+
+  minimized = true
+  pet.setInputState({ interactive: false, dragging: false, menuOpen: false })
+  electron.cursor.mockReturnValue({ x: -400, y: 190 })
+  vi.advanceTimersByTime(60)
+  expect(onCursorGaze).toHaveBeenCalledTimes(1)
+
+  minimized = false
+  pet.hide()
+  electron.cursor.mockReturnValue({ x: -500, y: 190 })
+  vi.advanceTimersByTime(60)
+  expect(onCursorGaze).toHaveBeenCalledTimes(1)
+
+  pet.show()
+  electron.cursor.mockReturnValue({ x: -600, y: 190 })
+  vi.advanceTimersByTime(60)
+  expect(onCursorGaze).toHaveBeenCalledTimes(2)
+  expect(onCursorGaze.mock.calls[1]![0].nx).toBeLessThan(0)
+  pet.dispose()
+})
+
+it('falls back to the bundled dsh runtime manifest when loading koffi from packaged app.asar/lib/main.js', () => {
+  const fakeKoffi = { load: vi.fn() }
+  const seenFroms: string[] = []
+  const asarMainUrl = 'file:///C:/Program%20Files/Avenlo/resources/app.asar/lib/main.js'
+  const loaded = loadWin32Koffi(asarMainUrl, (from) => {
+    const href = typeof from === 'string' ? from : from.href
+    seenFroms.push(href)
+    return (id: string) => {
+      expect(id).toBe('koffi')
+      if (href.endsWith('/lib/main.js')) throw new Error('MODULE_NOT_FOUND')
+      if (href.endsWith('/app.asar/dsh/package.json')) return fakeKoffi
+      throw new Error(`unexpected lookup: ${href}`)
+    }
+  })
+  expect(loaded).toBe(fakeKoffi)
+  expect(seenFroms).toEqual([
+    asarMainUrl,
+    'file:///C:/Program%20Files/Avenlo/resources/app.asar/dsh/package.json',
+  ])
+})
+
+it('never snaps back to the primary display during multi-DPI secondary display boundary clamping (#439)', () => {
+  const primaryDisplay = {
+    bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+    workArea: { x: 0, y: 0, width: 1920, height: 1040 },
+  }
+  // Secondary 4K@150% display to the left with smaller DIP workArea
+  const secondaryDisplay = {
+    bounds: { x: -1280, y: 0, width: 1280, height: 720 },
+    workArea: { x: -1280, y: 0, width: 1280, height: 680 },
+  }
+  electron.displays.mockReturnValue([primaryDisplay, secondaryDisplay])
+  electron.primary.mockReturnValue(primaryDisplay)
+  electron.matching.mockImplementation((rect) => {
+    const intersects = (box: Area) => rect.x < box.x + box.width && rect.x + rect.width > box.x
+      && rect.y < box.y + box.height && rect.y + rect.height > box.y
+    if (intersects(secondaryDisplay.bounds)) return secondaryDisplay
+    if (intersects(primaryDisplay.bounds)) return primaryDisplay
+    // Simulate Electron falling back to primaryDisplay when rect is pushed off secondary edge after DPI scale change
+    return primaryDisplay
+  })
+
+  const pet = createPetWindow({
+    ...options(),
+    bounds: { x: -1200, y: 100, width: 320, height: 320 },
+  })
+  try {
+    // Pet was at x=-1800 before DPI increase shrunk secondary bounds to [-1280, 0]
+    expect(pet.configureBounds({ x: -1800, y: 800, width: 320, height: 320 })).toBe(true)
+    const layout = pet.getLayout()
+    expect(layout.bounds.x).toBe(-1280)
+    expect(layout.bounds.y).toBe(680 - 320)
+    expect(layout.bounds.x).toBeLessThan(0)
+  } finally {
+    pet.dispose()
+  }
+})
+
+it('softly yields topmost band when opt-in window-supervisor detects an overlapping foreground window', async () => {
+  vi.useFakeTimers()
+  const pet = createPetWindow({ ...options(), bounds: { x: 100, y: 100, width: 320, height: 320 } })
+  const win = windows[0]!
+  win.resolveLoad()
+  await pet.ready
+
+  let overlap = true
+  setForegroundWindowProbeForTest(() => (overlap
+    ? { rect: { x: 0, y: 0, width: 1200, height: 800 }, isZoomed: true, title: 'Editor' }
+    : { rect: { x: 900, y: 900, width: 400, height: 300 }, isZoomed: false, title: 'Terminal' }))
+
+  // Opt-in enabled while foreground window overlaps -> softly yields and suspends 5s reassertTopmost
+  expect(pet.setWindowSupervisor?.(true)).toBe(true)
+  expect(win.topmostFlag).toBe(false)
+  const callsAfterYield = win.setAlwaysOnTop.mock.calls.length
+  vi.advanceTimersByTime(6000)
+  expect(win.setAlwaysOnTop).toHaveBeenCalledTimes(callsAfterYield)
+
+  // Once foreground window no longer overlaps -> restores topmost band
+  overlap = false
+  vi.advanceTimersByTime(300)
+  expect(win.topmostFlag).toBe(true)
+  expect(win.inTopmostBand).toBe(true)
+
+  // Disabling window-supervisor restores topmost if yielded
+  overlap = true
+  vi.advanceTimersByTime(300)
+  expect(win.topmostFlag).toBe(false)
+  expect(pet.setWindowSupervisor?.(false)).toBe(true)
+  expect(win.topmostFlag).toBe(true)
+  pet.dispose()
+})
+
+it('converts Win32 physical rects via screenToDipPoint on mixed-DPI displays and passes win to screenToDipRect fallback', () => {
+  // Primary 150% monitor [0, 1920) -> DIP [0, 1280); Secondary 100% monitor [1920, 3840) -> DIP [1280, 3200)
+  const screenToDipPoint = vi.fn(({ x, y }: { x: number; y: number }) => (
+    x >= 1920
+      ? { x: 1280 + (x - 1920), y }
+      : { x: Math.round(x / 1.5), y: Math.round(y / 1.5) }
+  ))
+  const screenToDipRect = vi.fn()
+  const dip = convertPhysicalRectToDip(
+    { left: 2020, top: 100, right: 3020, bottom: 900 },
+    { screenToDipPoint, screenToDipRect },
+    null,
+  )
+  expect(dip).toEqual({ x: 1380, y: 100, width: 1000, height: 800 })
+  expect(screenToDipPoint).toHaveBeenCalledTimes(2)
+  expect(screenToDipRect).not.toHaveBeenCalled()
+
+  // Fallback when screenToDipPoint is unavailable: must pass the owning BrowserWindow, not null
+  const pet = createPetWindow(options())
+  const win = windows[0]!
+  const rectFallback = vi.fn((_w, r: Area) => ({ x: r.x / 2, y: r.y / 2, width: r.width / 2, height: r.height / 2 }))
+  const converted = convertPhysicalRectToDip(
+    { left: 200, top: 100, right: 600, bottom: 500 },
+    { screenToDipRect: rectFallback },
+    pet.window,
+  )
+  expect(rectFallback).toHaveBeenCalledWith(pet.window, { x: 200, y: 100, width: 400, height: 400 })
+  expect(converted).toEqual({ x: 100, y: 50, width: 200, height: 200 })
+  expect(win.destroyed).toBe(false)
+  pet.dispose()
+})

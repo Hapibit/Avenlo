@@ -13,6 +13,22 @@ function replaceOnce(source, before, after) {
 }
 
 /**
+ * Keep the custom welcome page as the only directory selector.
+ * @param {string} source - Pinned electron-builder assistedInstaller.nsh contents.
+ * @returns {string} Assisted flow with the existing progress, finish and uninstall pages.
+ */
+export function directoryInstallerPages(source) {
+  const normalized = source.replaceAll('\r\n', '\n')
+  const matches = [...normalized.matchAll(/^  !ifdef allowToChangeInstallationDirectory\n[\s\S]*?^  !endif\n\n/gm)]
+  const directory = matches[0]?.[0]
+  if (matches.length !== 1 || directory === undefined || !directory.includes('!insertmacro MUI_PAGE_DIRECTORY')
+    || !directory.includes('Function instFilesPre')) {
+    throw new Error('Desktop NSIS assisted directory page template changed')
+  }
+  return replaceOnce(normalized, directory, '')
+}
+
+/**
  * Preserve upstream registration and uninstall UI while replacing payload installation.
  * @param {string} source - Pinned electron-builder installSection.nsh contents.
  * @returns {string} Section with staging before shutdown and directory promotion before registration.
@@ -27,6 +43,7 @@ export function directoryInstallSection(source) {
 !macroundef uninstallOldVersion
 !macro uninstallOldVersion ROOT_KEY
   !insertmacro readReg $R4 "\${ROOT_KEY}" "\${INSTALL_REGISTRY_KEY}" InstallLocation
+  !insertmacro InstallerTrimTrailingSeparators $R4
   \${If} $R4 == $INSTDIR
     StrCpy $R0 0
     ClearErrors
@@ -72,6 +89,9 @@ export function installWindowsDirectoryInstaller() {
     await copyFile(sourceTool, tool)
     await this.packager.signIf(tool)
     let adapted = replaceOnce(source, '!include "installSection.nsh"', `!include "${section}"`)
+    const pages = join(directory, 'assistedInstaller.nsh')
+    await writeFile(pages, directoryInstallerPages(await readFile(join(templates, 'assistedInstaller.nsh'), 'utf8')))
+    adapted = replaceOnce(adapted, '!include "assistedInstaller.nsh"', `!include "${pages}"`)
     for (const helper of ['allowOnlyOneInstallerInstance.nsh', 'installUtil.nsh']) {
       const path = join(directory, helper)
       await writeFile(path, directoryInstallerExits(await readFile(join(templates, 'include', helper), 'utf8')))
@@ -94,5 +114,31 @@ export function directoryUninstaller(source) {
   const start = normalized.indexOf('  Var /GLOBAL isDeleteAppData\n')
   const end = normalized.indexOf('  DeleteRegKey SHELL_CONTEXT "${UNINSTALL_REGISTRY_KEY}"', start)
   if (start < 0 || end < 0) throw new Error('NSIS uninstaller data removal template changed')
-  return replaceOnce(normalized.slice(0, start) + normalized.slice(end), 'RMDir /r $INSTDIR', 'RMDir /r "\\\\?\\$INSTDIR"')
+  const cleanup = '  !ifmacrodef customUnInstall\n    !insertmacro customUnInstall\n  !endif\n\n'
+  const result = replaceOnce(normalized.slice(0, start) + normalized.slice(end), cleanup, '')
+  return replaceOnce(result, '    RMDir /r $INSTDIR\n  !endif\n\n', [
+    '    ClearErrors',
+    '    RMDir /r "\\\\?\\$INSTDIR"',
+    '  !endif',
+    '',
+    '  ${If} ${Errors}',
+    '    SetErrorLevel 2',
+    '    Abort "$(UNINSTALLER_REMOVE_FAILED)"',
+    '  ${EndIf}',
+    '  System::Call \'kernel32::GetFileAttributesW(w "\\\\?\\$INSTDIR") i.r0 ?e\'',
+    '  Pop $R0',
+    '  StrCpy $R1 0',
+    '  ${If} $0 == -1',
+    '    ${If} $R0 == 2',
+    '    ${OrIf} $R0 == 3',
+    '      StrCpy $R1 1',
+    '    ${EndIf}',
+    '  ${EndIf}',
+    '  ${If} $R1 != 1',
+    '    SetErrorLevel 2',
+    '    Abort "$(UNINSTALLER_REMOVE_FAILED)"',
+    '  ${EndIf}',
+    '',
+    cleanup,
+  ].join('\n'))
 }

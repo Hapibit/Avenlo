@@ -11,6 +11,7 @@ import { readPrimaryRuntime } from '../../../packages/skill/tool-workspace-depen
 import { desktopTargetPlatform, resolveDesktopBuildTarget, resolveDesktopTargetBuildPaths } from './desktop-build-paths.mjs'
 import { packagingStep } from './packaging-step.mjs'
 import { preparePrimaryRuntime } from './prepare-primary-runtime.ts'
+import { prepareBundledOcr } from './prepare-bundled-ocr.ts'
 import { prepareDesktopCli } from './prepare-cli.ts'
 import { prepareCommandLink } from './prepare-command-link.ts'
 
@@ -58,6 +59,10 @@ async function main(): Promise<void> {
     () => preparePrimaryRuntime({ deferSmoke: values['defer-primary-runtime-smoke'] }))
   const { pnpm } = await readPrimaryRuntime(join(RUNTIME_ROOT, 'primary-runtime'))
   if (pnpm === undefined) throw new Error('desktop runtime: primary-runtime manifest has no pnpm version')
+  if (target.platform === 'win32' && process.env.DSH_DESKTOP_SKIP_BUNDLED_OCR !== '1') {
+    await packagingStep(process.env.DSH_DESKTOP_PACKAGING_RUN_DIR, 'prepare:bundled-ocr',
+      () => prepareBundledOcr({ target: 'win-x64', runtimeRoot: RUNTIME_ROOT, downloadsRoot: BUILD_PATHS.downloads }))
+  }
   await packagingStep(process.env.DSH_DESKTOP_PACKAGING_RUN_DIR, 'prepare:cli', async () => { prepareCli(target) })
   writeFileSync(join(RUNTIME_ROOT, 'versions.json'), `${JSON.stringify({
     schemaVersion: 1,

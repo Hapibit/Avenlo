@@ -44,5 +44,8 @@ export function desktopRuntimeFileExclusion(
     if (file.endsWith('.pdb')) return 'node-pty debug symbols'
   }
   if (name === '@koromix/koffi-win32-x64' && entry === 'win32_x64/koffi.lib') return 'Koffi import library'
+  if (name === '@napi-rs/canvas' || name.startsWith('@napi-rs/canvas-')) {
+    return 'optional PDF canvas renderer (bundled OCR ships isolated runtime)'
+  }
   return undefined
 }

@@ -60,6 +60,66 @@ inline DWORD Unlink(const std::wstring& extended, DWORD attributes) {
     return removed ? ERROR_SUCCESS : GetLastError();
 }
 
+inline bool IsDirectory(DWORD attributes) {
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)
+        && !(attributes & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+
+inline bool IsMarkerFile(const std::wstring& path) {
+    const DWORD attributes = GetFileAttributesW((L"\\\\?\\" + path).c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES
+        && !(attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+}
+
+// initProfile writes both files under profiles/<name>. Check their types without opening their contents.
+inline bool IsHarnessHome(const std::wstring& path) {
+    const std::wstring profiles = path + L"\\profiles";
+    Handles pinnedProfiles;
+    if (Pin(profiles, pinnedProfiles) != ERROR_SUCCESS) return false;
+    WIN32_FIND_DATAW entry{};
+    HANDLE search = FindFirstFileW((L"\\\\?\\" + profiles + L"\\*").c_str(), &entry);
+    if (search == INVALID_HANDLE_VALUE) return false;
+    bool found = false;
+    do {
+        if (!IsDirectory(entry.dwFileAttributes) || wcscmp(entry.cFileName, L".") == 0 || wcscmp(entry.cFileName, L"..") == 0) continue;
+        const std::wstring profile = profiles + L"\\" + entry.cFileName;
+        Handles pinnedProfile;
+        if (Pin(profile, pinnedProfile) == ERROR_SUCCESS && IsMarkerFile(profile + L"\\package.json")
+            && IsMarkerFile(profile + L"\\cordis.patch.yml")) {
+            found = true;
+            break;
+        }
+    } while (FindNextFileW(search, &entry));
+    FindClose(search);
+    return found;
+}
+
+// Refuse the entire cleanup candidate before deleting any siblings of a retained home.
+inline DWORD CheckForHarnessHome(const std::wstring& path) {
+    Handles pinned;
+    DWORD error = Pin(path, pinned);
+    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return ERROR_SUCCESS;
+    if (error) return error;
+    if (IsHarnessHome(path)) return ERROR_ACCESS_DENIED;
+    WIN32_FIND_DATAW entry{};
+    HANDLE search = FindFirstFileW((L"\\\\?\\" + path + L"\\*").c_str(), &entry);
+    if (search == INVALID_HANDLE_VALUE) {
+        error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : error;
+    }
+    do {
+        if (!IsDirectory(entry.dwFileAttributes) || wcscmp(entry.cFileName, L".") == 0 || wcscmp(entry.cFileName, L"..") == 0) continue;
+        error = CheckForHarnessHome(path + L"\\" + entry.cFileName);
+        if (error) break;
+    } while (FindNextFileW(search, &entry));
+    if (!error) {
+        const DWORD enumerationError = GetLastError();
+        if (enumerationError != ERROR_NO_MORE_FILES) error = enumerationError;
+    }
+    FindClose(search);
+    return error;
+}
+
 // Every sibling is attempted; the first error is returned after the whole tree has been visited.
 inline DWORD RemoveTree(const std::wstring& path) {
     const std::wstring extended = L"\\\\?\\" + path;
@@ -73,6 +133,7 @@ inline DWORD RemoveTree(const std::wstring& path) {
         Handles pinned;
         DWORD error = Pin(path, pinned);
         if (error) return error;
+        if (IsHarnessHome(path)) return ERROR_ACCESS_DENIED;
         WIN32_FIND_DATAW entry{};
         HANDLE search = FindFirstFileW((extended + L"\\*").c_str(), &entry);
         if (search == INVALID_HANDLE_VALUE) {
@@ -122,6 +183,7 @@ inline DWORD Remove(LPCWSTR input, LPCWSTR installation, LPCWSTR protectedRoot) 
         &FOLDERID_LocalAppData, &FOLDERID_Desktop, &FOLDERID_Documents, &FOLDERID_Downloads,
         &FOLDERID_Pictures, &FOLDERID_Music, &FOLDERID_Videos, &FOLDERID_Public, &FOLDERID_ProgramData,
         &FOLDERID_Windows, &FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86};
+    size_t markerBoundary = 3;
     for (const KNOWNFOLDERID* id : protectedFolders) {
         PWSTR value = nullptr;
         HRESULT result = SHGetKnownFolderPath(*id, KF_FLAG_DONT_VERIFY, nullptr, &value);
@@ -130,22 +192,21 @@ inline DWORD Remove(LPCWSTR input, LPCWSTR installation, LPCWSTR protectedRoot) 
         const std::wstring folder(value);
         CoTaskMemFree(value);
         if (Contains(path, folder)) return ERROR_ACCESS_DENIED;
+        if (Contains(folder, path) && folder.size() > markerBoundary) markerBoundary = folder.size();
         if ((id == &FOLDERID_Windows || id == &FOLDERID_ProgramFiles || id == &FOLDERID_ProgramFilesX86)
             && Contains(folder, path)) return ERROR_ACCESS_DENIED;
     }
     Handles parents;
     for (size_t end = path.find(L'\\', 3); end != std::wstring::npos; end = path.find(L'\\', end + 1)) {
-        DWORD error = Pin(path.substr(0, end), parents);
+        const std::wstring ancestor = path.substr(0, end);
+        DWORD error = Pin(ancestor, parents);
         if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return ERROR_SUCCESS;
         if (error) return error;
+        // A marker in a shell namespace root cannot identify one application-data tree.
+        if (end > markerBoundary && IsHarnessHome(ancestor)) return ERROR_ACCESS_DENIED;
     }
-    // A selected root must be a real directory, even though links inside it may be removed.
-    {
-        Handles root;
-        DWORD error = Pin(path, root);
-        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return ERROR_SUCCESS;
-        if (error) return error;
-    }
+    const DWORD error = CheckForHarnessHome(path);
+    if (error) return error;
     return RemoveTree(path);
 }
 

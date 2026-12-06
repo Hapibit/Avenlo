@@ -10,6 +10,8 @@
     "src/locale.ts"
   ],
   "references": [
+    { "path": "../../packages/avenlo/pet" },
+    { "path": "../../packages/client/ui-avenlo-pet" },
     {
       "path": "../../packages/client/ui-primitives"
     },

@@ -26,7 +26,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { Page } from 'playwright'
 import { expect } from 'vitest'
@@ -304,6 +304,10 @@ export interface WebScaffold {
 
 /** Options for {@link launchWebScaffold}. */
 export interface LaunchOptions {
+  /** Exercise an explicit compatibility backend or the uninstalled state. Defaults to the shipped knowledge bundle. */
+  knowledgeBackend?: 'codfish' | 'raglite' | 'disabled'
+  /** Existing credentials for an opt-in Bailian acceptance run. Node must deny writes to this file and directory. */
+  readOnlyBailianCredentialFile?: string
   /** Override the developer-tools preference; omitted uses the shipped default. */
   developerTools?: boolean
   /** Enable the real Open In rows with deterministic launch-environment facts. */
@@ -336,6 +340,8 @@ export interface LaunchOptions {
    */
   profile?: {
     hmr?: boolean
+    /** Installation manifest for tests that install a package supplied by another build. */
+    installAnchor?: string
     /** Launcher-owned invocation and environment for profile package operations. */
     packageManager?: ProfileContext['packageManager']
     packages: { dir: string; enabled?: boolean }[]
@@ -481,6 +487,11 @@ export async function launchWebScaffold(options: LaunchOptions = {}): Promise<We
     bundlePatchPaths,
   } = appBoot()
   const mode = webSnapshotMode()
+  if (options.readOnlyBailianCredentialFile !== undefined && (
+    !isAbsolute(options.readOnlyBailianCredentialFile) || process.permission === undefined
+    || process.permission.has('fs.write', dirname(options.readOnlyBailianCredentialFile))
+    || process.permission.has('fs.write', options.readOnlyBailianCredentialFile)
+  )) throw new Error('Live provider credentials require an absolute path outside all writable directories')
   const replayFixture = options.replayFixture === undefined
     ? undefined
     : await selectedSessionFixture(options.replayFixture, options.replayOverride !== undefined)
@@ -526,9 +537,8 @@ export async function launchWebScaffold(options: LaunchOptions = {}): Promise<We
     workspacePrefix += '-'.repeat(paddingLength)
   }
   const workspaceCwd = await realpath(await mkdtemp(join(workspaceParent, workspacePrefix)))
-  // Isolated harness home: the settings/credentials rows resolve $DSH_HOME
-  // paths at load, and an in-process boot must NEVER touch the developer's
-  // real ~/.dsh document or credential file.
+  // Session history, editable settings and browser credentials always use a disposable
+  // home. A live Bailian test can bind its model consumers to a separate read-only provider.
   const harnessHome = options.harnessHome ?? join(workspaceCwd, '.dsh-home')
   // Skill discovery is model-visible input, and its roots now resolve inside a
   // PRESET — a subtree this lane's include patches cannot reach, because the
@@ -576,11 +586,20 @@ export async function launchWebScaffold(options: LaunchOptions = {}): Promise<We
   // drifting).
   const basePatches = loadOverlayPatches('web e2e scaffold', BASE_PATCH_PATH)
   const surfacePatches = bundlePatchPaths(WEB_BUNDLE_DIR, WEB_BUNDLE_PATCH).flatMap(file => loadOverlayPatches('web e2e scaffold', file))
+  const knowledgePackage = '@deepseek-ai/dsh-avenlo-knowledge'
+  const knowledgePatches = loadOverlayPatches('web e2e scaffold', join(REPO_ROOT, 'packages/avenlo/knowledge/cordis.patch.yml'))
+  const alternativeKnowledge: PatchOptions[] = options.knowledgeBackend === 'raglite'
+    ? loadOverlayPatches('web e2e scaffold', join(REPO_ROOT, 'packages/avenlo/knowledge/cordis.raglite.patch.yml'))
+    : options.knowledgeBackend === 'codfish' ? [{
+      insert: knowledgePatches.flatMap(patch => patch.insert ?? []).map(row => row.id === 'avenlo-knowledge'
+        ? { ...row, name: knowledgePackage + '/codfish' } : row),
+    }] : []
   const extraOverlayPatches = options.extraOverlayPath === undefined
     ? []
     : (typeof options.extraOverlayPath === 'string' ? [options.extraOverlayPath] : options.extraOverlayPath)
       .flatMap(path => loadOverlayPatches('web e2e scaffold', path))
-  const composedRows = composeEntries([basePatches, surfacePatches, extraOverlayPatches])
+  const activeKnowledge = options.knowledgeBackend === undefined ? knowledgePatches : alternativeKnowledge
+  const composedRows = composeEntries([basePatches, surfacePatches, activeKnowledge, extraOverlayPatches])
   const webRuntimeConfig = composedRows.find(row => row.id === 'web-runtime')?.config as {
     surfaceContext?: boolean
   } | undefined
@@ -670,6 +689,15 @@ export async function launchWebScaffold(options: LaunchOptions = {}): Promise<We
         },
       }],
     { id: 'credentials', config: { dshHome: harnessHome } },
+    // Connection creates a fresh owner cookie in the disposable store. Only the three
+    // registered cloud consumers use the separate, filesystem-enforced read-only provider.
+    ...options.readOnlyBailianCredentialFile === undefined ? [] : [
+      { insert: [{
+        id: 'live-bailian-credentials', name: '@deepseek-ai/dsh-credentials-local',
+        isolate: { credentials: 'live-bailian' }, config: { path: options.readOnlyBailianCredentialFile, watch: false },
+      }] },
+      ...['avenlo-knowledge', 'avenlo-voice', 'llm-pi-ai'].map(id => ({ id, isolate: { credentials: 'live-bailian' } })),
+    ],
     // The shipped directory-picker row is the -auto chooser, which resolves
     // the interaction from the RUNNING host (display, SSH launch, bind). The
     // lane's goldens are interaction-specific (workspace-management drives
@@ -712,7 +740,7 @@ export async function launchWebScaffold(options: LaunchOptions = {}): Promise<We
   const formEntries = new Set(['agent-default-model', 'agent-preset-registry', 'llm-deepseek', 'llm-pi-ai',
     'web', 'web-search-deepseek', 'web-deepseek-api', 'agent-loop', 'subagent', 'bash-sandbox', 'pwsh-sandbox',
     'session-log-deepseek', 'ui-theme', 'locale', 'ui-chat', 'ui-conversation', 'ui-settings', 'ui-settings-general', 'permission'])
-  const formDefaults: PatchOptions[] = []
+  const formDefaults: PatchOptions[] = [...alternativeKnowledge]
   const processOverlays = overlayPatches.map((patch) => {
     if (patch.id === undefined || !formEntries.has(patch.id) || patch.config === undefined) return patch
     const config: unknown = patch.config
@@ -770,7 +798,8 @@ export async function launchWebScaffold(options: LaunchOptions = {}): Promise<We
       patchPath: join(profileDir, 'cordis.patch.yml'),
       patches: [],
     }
-    const resolutionOptions = { installAnchor: INSTALL_ANCHOR, home: harnessHome, profile }
+    const installAnchor = options.profile?.installAnchor ?? INSTALL_ANCHOR
+    const resolutionOptions = { installAnchor, home: harnessHome, profile }
     await mkdir(profileDir, { recursive: true })
     const rootConfig = join(profileDir, 'cordis.yml')
     await writeFile(rootConfig, '[]\n')
@@ -780,7 +809,10 @@ export async function launchWebScaffold(options: LaunchOptions = {}): Promise<We
       // A real profile: the shipped web bundles plus each fixture package,
       // installed the way `dsh plugin add` leaves them.
       const dependencies: Record<string, string> = {}
-      const bundles = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', ...options.profile?.bundles ?? []]
+      const bundles = [...new Set([
+        ...appBoot().PROFILE_TEMPLATES.web!.bundles.filter(name => name !== knowledgePackage || options.knowledgeBackend === undefined),
+        ...options.profile?.bundles ?? [],
+      ])]
       for (const entry of options.profile?.packages ?? []) {
         const manifest = JSON.parse(await readFile(join(entry.dir, 'package.json'), 'utf8')) as { name: string }
         dependencies[manifest.name] = `file:${entry.dir}`
@@ -801,10 +833,10 @@ export async function launchWebScaffold(options: LaunchOptions = {}): Promise<We
       manifest.dependencies = dependencies
       await writeFile(join(profileDir, 'package.json'), JSON.stringify(manifest, null, 2) + '\n')
       profileContext = {
-        name: 'scaffold', dir: profileDir, patchPath: profile.patchPath, installAnchor: INSTALL_ANCHOR,
+        name: 'scaffold', dir: profileDir, patchPath: profile.patchPath, installAnchor,
         ...options.profile?.packageManager === undefined ? {} : { packageManager: options.profile.packageManager },
         cwd: workspaceCwd, home: harnessHome,
-        startedBundles: loadProfileDirectory('dsh', profileDir, INSTALL_ANCHOR).layers.map(layer => layer.packageName),
+        startedBundles: loadProfileDirectory('dsh', profileDir, installAnchor).layers.map(layer => layer.packageName),
         overlays: processOverlays, telemetryDisabledEnv: undefined,
       }
       // HMR gates file-driven reloads on application readiness, which the

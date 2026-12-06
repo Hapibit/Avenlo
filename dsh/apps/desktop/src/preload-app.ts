@@ -9,10 +9,12 @@ import { syncNativeTheme } from './preload-theme.ts'
 import { syncWindowsAppearance } from './preload-windows.ts'
 import { installMandatoryUpdateOverlay } from './preload-mandatory-overlay.ts'
 import { createDesktopBrowserBridge } from './preload-browser.ts'
+import { createDesktopPetApi } from './preload-pet-control.ts'
 
 function createProductApi(): DshDesktopProductApi {
   return {
     protocolVersion: 1,
+    pet: createDesktopPetApi(),
     browser: createDesktopBrowserBridge(),
     deviceInfo: () => ipcRenderer.invoke(DESKTOP_IPC.deviceInfo) as Promise<string>,
     keyboard: {

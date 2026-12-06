@@ -10,8 +10,9 @@ const state = vi.hoisted(() => ({
   root: '',
   target: 'mac-arm64' as 'mac-arm64' | 'mac-x64' | 'win-x64',
   pnpm: '11.7.0' as string | undefined,
-  failure: undefined as 'electron' | 'primary' | 'cli' | undefined,
+  failure: undefined as 'electron' | 'primary' | 'ocr' | 'cli' | undefined,
   preparePrimary: vi.fn(),
+  prepareBundledOcr: vi.fn(),
   commandLink: vi.fn(),
 }))
 vi.mock('../scripts/desktop-build-paths.mjs', async importOriginal => ({
@@ -43,6 +44,9 @@ vi.mock('node:fs', async (importOriginal) => {
 vi.mock('../scripts/prepare-primary-runtime.ts', () => ({
   preparePrimaryRuntime: state.preparePrimary,
 }))
+vi.mock('../scripts/prepare-bundled-ocr.ts', () => ({
+  prepareBundledOcr: state.prepareBundledOcr,
+}))
 
 const originalArgv = process.argv
 beforeEach(() => {
@@ -54,6 +58,10 @@ beforeEach(() => {
   state.failure = undefined
   process.argv = [process.execPath, 'prepare-runtime.ts']
   vi.stubEnv('DSH_DESKTOP_PACKAGING_RUN_DIR', undefined)
+  vi.stubEnv('DSH_DESKTOP_SKIP_BUNDLED_OCR', undefined)
+  state.prepareBundledOcr.mockImplementation(async () => {
+    if (state.failure === 'ocr') throw new Error('bundled ocr preparation failed')
+  })
   state.preparePrimary.mockImplementation(async () => {
     if (state.failure === 'primary') throw new Error('primary preparation failed')
     const root = join(state.root, 'runtime', 'primary-runtime')
@@ -91,16 +99,27 @@ it.each(['mac-arm64', 'mac-x64', 'win-x64'] as const)('prepares %s with one pnpm
     schemaVersion: 1, node: '24.18.1', pnpm: '11.7.0',
   })
   expect(state.preparePrimary).toHaveBeenCalledWith({ deferSmoke: windows })
-  if (windows) expect(state.commandLink).not.toHaveBeenCalled()
-  else expect(state.commandLink).toHaveBeenCalledWith(join(runtime, 'cli'), target === 'mac-arm64' ? 'arm64' : 'x64', '12.0')
+  if (windows) {
+    expect(state.commandLink).not.toHaveBeenCalled()
+    expect(state.prepareBundledOcr).toHaveBeenCalledWith({
+      target: 'win-x64',
+      runtimeRoot: runtime,
+      downloadsRoot: join(state.root, 'downloads'),
+    })
+  } else {
+    expect(state.commandLink).toHaveBeenCalledWith(join(runtime, 'cli'), target === 'mac-arm64' ? 'arm64' : 'x64', '12.0')
+    expect(state.prepareBundledOcr).not.toHaveBeenCalled()
+  }
 })
 
 it.each([
   ['electron', 'Electron extraction failed'],
   ['primary', 'primary preparation failed'],
+  ['ocr', 'bundled ocr preparation failed'],
   ['cli', 'command manager copy failed'],
 ] as const)('does not publish versions when %s preparation fails', async (failure, error) => {
   state.failure = failure
+  if (failure === 'ocr') state.target = 'win-x64'
   const runtime = join(state.root, 'runtime')
   mkdirSync(runtime)
   writeFileSync(join(runtime, 'versions.json'), 'stale versions')

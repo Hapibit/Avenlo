@@ -25,6 +25,19 @@ it('allows only audio checks from the owned primary application frame', () => {
   expect(f.check(f.primary, 'media', 'dsh-app://app', { ...details, mediaType: 'video' })).toBe(false)
   expect(f.check(f.primary, 'clipboard-sanitized-write', 'dsh-app://app', details)).toBe(true)
 })
+
+it('denies unlisted permissions and prevents other frames from using the application clipboard grant', () => {
+  const f = fixture('win32')
+  const details = { isMainFrame: true, requestingUrl: 'dsh-app://app/' }
+  for (const permission of ['geolocation', 'serial', 'clipboard-read'] as const) {
+    const result = vi.fn<(granted: boolean) => void>()
+    expect(f.check(f.primary, permission, 'dsh-app://app/', details)).toBe(false)
+    f.request(f.primary, permission, result, details)
+    expect(result).toHaveBeenCalledExactlyOnceWith(false)
+  }
+  expect(f.check(f.primary, 'clipboard-sanitized-write', 'dsh-app://app/', { isMainFrame: false })).toBe(false)
+  expect(f.check(f.primary, 'clipboard-sanitized-write', 'https://example.invalid/', details)).toBe(false)
+})
 it.each(['not-determined', 'granted', 'denied', 'restricted', 'unknown'] as const)(
   'reports existing macOS microphone authorization for %s', (status) => {
     const f = fixture()

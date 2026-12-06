@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs'
+import sharp from 'sharp'
 import { describe, expect, it } from 'vitest'
 import { packIco, TRAY_ICON_PATHS, TRAY_ICON_SIZES, unpackIco, type IcoEntry } from '../scripts/render-tray-icon.ts'
+import { renderInstallerBrand } from '../scripts/render-windows-brand.ts'
 
 /** Smallest valid-looking PNG stream: signature plus an IHDR chunk declaring the given edge. */
 function pngStub(width: number, height = width): Buffer {
@@ -14,6 +16,32 @@ function pngStub(width: number, height = width): Buffer {
 }
 
 describe('tray icon packaging', () => {
+  it('ships a Windows application bitmap rasterized from the current Avenlo vector', async () => {
+    const vector = readFileSync(TRAY_ICON_PATHS.source)
+    const bitmap = readFileSync(new URL('../resources/icon-windows.png', import.meta.url))
+    const [expected, actual] = await Promise.all([
+      sharp(vector).ensureAlpha().raw().toBuffer(),
+      sharp(bitmap).ensureAlpha().raw().toBuffer(),
+    ])
+    expect(actual.equals(expected)).toBe(true)
+  })
+
+  it.each([
+    { name: 'brand', dark: false, scale: 1 },
+    { name: 'brand-2x', dark: false, scale: 2 },
+    { name: 'brand-dark', dark: true, scale: 1 },
+    { name: 'brand-dark-2x', dark: true, scale: 2 },
+  ] as const)('ships $name from the current Avenlo wordmark', async ({ name, dark, scale }) => {
+    const wordmark = readFileSync(new URL('../renderer/assets/welcome-brand.svg', import.meta.url), 'utf8')
+    const bitmap = readFileSync(new URL(`../installer/assets/${name}.png`, import.meta.url))
+    const rendered = await renderInstallerBrand(wordmark, dark, scale)
+    const [expected, actual] = await Promise.all([
+      sharp(rendered).ensureAlpha().raw().toBuffer(),
+      sharp(bitmap).ensureAlpha().raw().toBuffer(),
+    ])
+    expect(actual.equals(expected)).toBe(true)
+  })
+
   it('packs PNG entries into a Vista-style ICO directory and reads them back', () => {
     const entries: IcoEntry[] = [{ size: 16, png: pngStub(16) }, { size: 256, png: pngStub(256) }]
     const ico = packIco(entries)
