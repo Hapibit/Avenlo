@@ -30,14 +30,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
       # Reads pinned pnpm@11.28.5 from package.json packageManager.
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v5.0.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7.0.0
         with:
           node-version: '24'
           cache: 'pnpm'
@@ -50,4 +50,16 @@ jobs:
 
       # loader-composition.spec.ts boots the full dsh host (requires build:native-system + build:lib:host).
       - name: Run core Avenlo unit tests
-        run: pnpm exec vitest run apps/desktop/tests/bundled-ocr-mode.spec.ts packages/avenlo/memory packages/avenlo/knowledge packages/avenlo/practice packages/avenlo/graph --exclude packages/avenlo/memory/tests/loader-composition.spec.ts
+        shell: bash
+        run: |
+          mapfile -t test_files < <(
+            find \
+              packages/avenlo/memory/tests \
+              packages/avenlo/knowledge/tests \
+              packages/avenlo/practice/tests \
+              packages/avenlo/graph/tests \
+              -type f \( -name '*.spec.ts' -o -name '*.test.ts' \) \
+              ! -name 'loader-composition.spec.ts' \
+              | sort
+          )
+          pnpm exec vitest run apps/desktop/tests/bundled-ocr-mode.spec.ts "${test_files[@]}"

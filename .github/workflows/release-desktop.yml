@@ -39,15 +39,15 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
       # Reads pinned pnpm@11.28.5 from package.json packageManager.
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v5.0.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7.0.0
         with:
           node-version: '24'
           cache: 'pnpm'
@@ -112,7 +112,7 @@ jobs:
           Get-Content -Path $checksumPath
 
       - name: Upload installer artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.1
         with:
           name: avenlo-win-x64-${{ inputs.ocr_mode || 'full' }}-${{ github.run_id }}
           path: release-staging/
