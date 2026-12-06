@@ -1,9 +1,12 @@
 /** Shared zoom viewport, gesture handling, anchoring, and fit-width measurement. */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent,
-  type ReactNode, type RefCallback } from 'react'
+  type ReactNode } from 'react'
+import type { ZoomViewportProps } from '../contract/zoom.ts'
 import { ZoomControls, type ZoomControlsHandle } from './ZoomControls.tsx'
-import { FIT_WIDTH, MAX_FIXED_ZOOM, MIN_FIXED_ZOOM, type ZoomLabels, type ZoomPreference } from './types.ts'
+import { FIT_WIDTH, MAX_FIXED_ZOOM, MIN_FIXED_ZOOM } from './types.ts'
 import css from './ZoomViewport.module.css'
+
+export type { ZoomViewportProps } from '../contract/zoom.ts'
 
 const PINCH_SETTLE_DELAY_MS = 120
 const CONTROLS_HIDE_DELAY_MS = 420
@@ -31,20 +34,6 @@ function pointerAnchor(clientX: number, clientY: number): PointerAnchor | undefi
 export function fitWidthZoom(viewportWidth: number, intrinsicWidth: number | undefined, horizontalInset = 0): number {
   if (intrinsicWidth === undefined || intrinsicWidth <= 0) return 1
   return Math.min(1, Math.max(1, viewportWidth - horizontalInset) / intrinsicWidth)
-}
-
-/** Shared viewport inputs for renderer-owned content and tab state. */
-export interface ZoomViewportProps {
-  readonly preference: ZoomPreference
-  readonly intrinsicWidth: number | undefined
-  readonly horizontalInset?: number
-  readonly labels: ZoomLabels
-  readonly signal: AbortSignal
-  readonly scrollportRef: RefCallback<HTMLElement>
-  readonly onPreference: (preference: ZoomPreference) => void
-  /** Resolved scale after a gesture settles or fit-width measurement changes. */
-  readonly onRenderZoom?: (zoom: number) => void
-  readonly children: ReactNode
 }
 
 /**

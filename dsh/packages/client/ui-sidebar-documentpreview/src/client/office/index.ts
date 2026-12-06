@@ -1,16 +1,14 @@
 /** Office preview registration backed by authorized Host rendering and the existing PDF body. */
 import type { Context } from '@deepseek-ai/cordis'
-import { retainDocumentTabs } from '../document/tab-lifetime.ts'
+import { retainDocumentTabs } from '../tab-lifetime.ts'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-office-to-pdf/remote'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-api-workspace-files/remote'
 import { failureLine } from '../failure-line.ts'
-import { documentTabInfoFactory } from '../document/contract.ts'
+import { documentTabInfoFactory } from '../contract/document.ts'
 import { en, zh, type OfficePreviewKey } from './locales.ts'
 import { OfficePreviewCache, type ReadOfficeBytes, type ReadOfficeDocument } from './cache.ts'
-import { pdfBodyRegistration } from '../pdf/index.ts'
-import { LazyPdfBody } from '../pdf/LazyPdfBody.tsx'
 import { OfficeBody, type OfficeBodyInjected } from './OfficeBody.tsx'
 import { OfficeFontAction } from './OfficeFontAction.tsx'
 import { officeFace } from './face.ts'
@@ -27,8 +25,9 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
  * Register Office previews with versioned PDF reuse and missing-font notices.
  * @param ctx - Client renderer registry, localized copy, and optional Host Remotes.
  * @param config - Resolved Office preview cache limits.
+ * @param registerPdf - assembly callback for the nested PDF body under the Office implementation's key.
  */
-export function apply(ctx: Context, config: Config['office']): void {
+export function apply(ctx: Context, config: Config['office'], registerPdf: (key: string) => void): void {
   const id = '@deepseek-ai/dsh-client-ui-sidebar-documentpreview/office'
   const extensions = ['doc', 'docx', 'ppt', 'pptx']
   ctx.effect(() => ctx.locale.register('sidebarOffice', { zh, en }))
@@ -63,10 +62,7 @@ export function apply(ctx: Context, config: Config['office']): void {
       retainTab: (tabId, signal) => { retainTab(tabId, signal, actions.forget) },
     }),
   }, OfficeBody)))
-  const pdfPresentation = pdfBodyRegistration(ctx)
-  ctx.effect(() => ctx.slots.inject('sidebar.right.tab.document.office.pdf', () => ctx.slots.register({
-    name: 'sidebar.right.tab.document.office.pdf', key: id, locale: 'sidebarPdf', ...pdfPresentation,
-  }, LazyPdfBody)))
+  registerPdf(id)
   ctx.inject(['remote', 'remote.officeToPdf', 'remote.workspaceFiles'], (scope) => {
     const convert: ReadOfficeBytes = async (file, signal, priority) => {
       signal.throwIfAborted()

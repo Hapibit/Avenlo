@@ -17,7 +17,8 @@ describe('analyticsMode', () => {
     expect(analyticsMode(id)).toBe(category)
   })
 
-  it('treats any other preset id as other', () => {
+  it('treats super-agent and any other preset id as other', () => {
+    expect(analyticsMode('super-agent')).toBe('other')
     expect(analyticsMode('mine')).toBe('other')
     expect(analyticsMode('private-id')).toBe('other')
   })

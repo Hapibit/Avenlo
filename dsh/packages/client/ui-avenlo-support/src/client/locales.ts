@@ -1,0 +1,86 @@
+/**
+ * `avenlo.support` namespace dictionaries.
+ *
+ * `zh` is the key-set source of truth; `en` matches every key identically.
+ */
+
+/** Simplified Chinese dictionary (the key-set source of truth). */
+export const zh = {
+  trigger: '设置与帮助',
+  settings: '设置',
+  apiKey: '配置 API Key',
+  help: '使用帮助',
+  feedback: '意见反馈',
+  about: '关于 Avenlo',
+  close: '关闭',
+  cancel: '取消',
+  localeTag: 'zh',
+  versionFallback: 'dev',
+  helpTitle: '使用帮助',
+  helpFirstRunTitle: '首次配置',
+  helpFirstRunBody: '请在「设置 → 模型」中填写你的 API Key 以启用对话与学习辅助功能。',
+  helpShortcutTitle: '设置快捷键',
+  helpShortcutBody: '按下 {shortcut} 可随时快速打开或关闭设置面板。',
+  helpLocalTitle: '本地存储说明',
+  helpLocalBody: '反馈草稿、记忆档案与偏好设置均仅保存在本机，不会自动发送至任何远端服务。',
+  feedbackTitle: '意见反馈',
+  feedbackDescription: '填写遇到的问题或改进建议。所有信息仅由你本地复制，不会自动发出网络请求。',
+  feedbackTextareaAria: '反馈内容',
+  feedbackPlaceholder: '请描述你的问题、复现步骤或建议…',
+  feedbackIncludeDiagnostics: '附带诊断信息',
+  feedbackCopy: '复制反馈内容',
+  feedbackCopied: '反馈内容已复制到剪贴板，可发送给开发者',
+  feedbackCopyFailed: '复制失败，请检查剪贴板权限或手动复制内容',
+  feedbackBodyHeading: '反馈内容',
+  diagnosticsHeading: '诊断信息',
+  diagnosticsVersion: '版本',
+  diagnosticsUserAgent: 'User-Agent',
+  diagnosticsScreen: '屏幕',
+  diagnosticsLocale: '语言',
+  aboutTitle: 'Avenlo',
+  aboutTagline: '以陪伴与个性化学习为特色的通用智能体',
+  aboutAttribution: '基于 DeepSeek Harness（MIT 许可）二次开发',
+  aboutPrivacy: '你的对话、记忆档案与配置偏好均保存在本地，不向远端自动上报遥测数据。',
+} satisfies Record<string, string>
+
+/** The `avenlo.support` namespace key union. */
+export type SupportKey = keyof typeof zh
+
+/** English dictionary, checked complete against the `zh` key set. */
+export const en = {
+  trigger: 'Settings & Help',
+  settings: 'Settings',
+  apiKey: 'Configure API Key',
+  help: 'Help',
+  feedback: 'Feedback',
+  about: 'About Avenlo',
+  close: 'Close',
+  cancel: 'Cancel',
+  localeTag: 'en',
+  versionFallback: 'dev',
+  helpTitle: 'Help',
+  helpFirstRunTitle: 'First run',
+  helpFirstRunBody: 'Enter your API Key in "Settings → Models" to start conversations and learning sessions.',
+  helpShortcutTitle: 'Settings shortcut',
+  helpShortcutBody: 'Press {shortcut} to toggle the Settings panel.',
+  helpLocalTitle: 'Local-only storage',
+  helpLocalBody: 'Feedback drafts, memory records, and preferences stay on this machine and are never uploaded automatically.',
+  feedbackTitle: 'Feedback',
+  feedbackDescription: 'Describe an issue or suggestion. Everything stays local and is only copied to your clipboard—no network requests are made.',
+  feedbackTextareaAria: 'Feedback details',
+  feedbackPlaceholder: 'Describe the issue, steps to reproduce, or suggestion…',
+  feedbackIncludeDiagnostics: 'Include diagnostics',
+  feedbackCopy: 'Copy feedback',
+  feedbackCopied: 'Feedback copied to clipboard and ready to send to developers',
+  feedbackCopyFailed: 'Could not copy feedback. Please check clipboard permissions or copy manually.',
+  feedbackBodyHeading: 'Feedback',
+  diagnosticsHeading: 'Diagnostics',
+  diagnosticsVersion: 'Version',
+  diagnosticsUserAgent: 'User-Agent',
+  diagnosticsScreen: 'Screen',
+  diagnosticsLocale: 'Locale',
+  aboutTitle: 'Avenlo',
+  aboutTagline: 'A general-purpose agent centered on companionship and personalized learning',
+  aboutAttribution: 'Built on DeepSeek Harness (MIT License)',
+  aboutPrivacy: 'Your conversations, memory records, and preferences remain local on this device with no automatic outbound telemetry.',
+} satisfies Record<SupportKey, string>

@@ -58,8 +58,11 @@ describe('published document preview licenses', () => {
 
       const client = run('tar', ['-xOf', resolve(packageRoot, packed.filename), 'package/lib/client.js'], packageRoot, task.timeout)
       const pdf = run('tar', ['-xOf', resolve(packageRoot, packed.filename), 'package/lib/client.pdf.js'], packageRoot, task.timeout)
-      expect([...client.matchAll(/require\.async\("(\.\/client[^"/]*\.js)"\)/gu)].map(match => match[1]))
-        .toEqual(['./client.frontmatter-fields.js', './client.pdf.js', './client.excel.js'])
+      // The general file viewer and verified knowledge citations both load the same lazy PDF chunk.
+      const lazyChunks = [...client.matchAll(/\b[$\w]+\.async\(["'`](\.\/client[^"'`/]*\.js)["'`]\)/gu)].map(match => match[1])
+      expect(new Set(lazyChunks)).toEqual(new Set(['./client.frontmatter-fields.js', './client.pdf.js', './client.excel.js']))
+      expect(packed.files.filter(file => file.path === 'lib/client.pdf.js')).toHaveLength(1)
+      expect(pdf).toContain('renderPdfOriginalPage')
       expect(client).not.toMatch(/\brequire\("\.\/client[^"/]*\.js"\)/u)
       expect([...pdf.matchAll(/require\("(\.\/client[^"/]*\.js)"\)/gu)].map(match => match[1]))
         .toEqual([])

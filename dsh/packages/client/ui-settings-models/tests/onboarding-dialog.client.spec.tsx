@@ -241,6 +241,18 @@ describe('DeepSeekOnboardingDialog', () => {
     expect(h.mutate).not.toHaveBeenCalled()
   })
 
+  // Avenlo: secondary action in the onboarding footer routes directly to Models settings for other providers.
+  it('routes the other-provider button to Models settings after completing onboarding', async () => {
+    const h = harness()
+    render(<DeepSeekOnboardingDialog {...h.props} />)
+    await screen.findByRole('dialog')
+    fireEvent.click(screen.getByRole('button', { name: en.onboardingOtherProvider }))
+    expect(h.complete).toHaveBeenCalledOnce()
+    expect(h.openSection).toHaveBeenCalledExactlyOnceWith('models')
+    expect(h.set).not.toHaveBeenCalled()
+    expect(h.mutate).not.toHaveBeenCalled()
+  })
+
   it('does not block the product when DeepSeek setup is unavailable', async () => {
     for (const h of [
       harness({ describeFailure: 'credentials service is absent' }),
@@ -312,4 +324,31 @@ it('keeps explicit API key setup available when automatic onboarding is disabled
   render(<DeepSeekOnboardingDialog {...h.props} />)
   await waitFor(() => { expect(screen.getByRole('dialog')).toBeTruthy() })
   expect(h.complete).not.toHaveBeenCalled()
+})
+
+it('closes explicit API key dialog after saving credentials and completes cleanly when llm-deepseek row is absent', async () => {
+  // 1. Explicit save completes and closes the modal immediately after ProviderEditor reports changed=true.
+  const h = harness({ configured: () => true })
+  h.props.automatic = false
+  h.props.explicit = true
+  const view = render(<DeepSeekOnboardingDialog {...h.props} />)
+  await screen.findByRole('dialog')
+  fireEvent.change(screen.getByLabelText(en.keyInput), { target: { value: 'sk-updated-explicit' } })
+  fireEvent.click(screen.getByRole('button', { name: en.onboardingSave }))
+  await waitFor(() => {
+    expect(h.set).toHaveBeenCalledWith('DEEPSEEK_API_KEY', 'sk-updated-explicit')
+    expect(h.complete).toHaveBeenCalledOnce()
+  })
+  view.unmount()
+
+  // 2. Explicit open when llm-deepseek settings namespace is absent completes instead of stalling requestedOnboarding.
+  const missing = harness({ configured: () => true, settingsNamespace: false })
+  missing.props.automatic = false
+  missing.props.explicit = true
+  const view2 = render(<DeepSeekOnboardingDialog {...missing.props} />)
+  await waitFor(() => {
+    expect(missing.complete).toHaveBeenCalledOnce()
+  })
+  expect(screen.queryByRole('dialog')).toBeNull()
+  view2.unmount()
 })

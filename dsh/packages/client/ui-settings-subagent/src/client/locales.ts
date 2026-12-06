@@ -11,7 +11,7 @@ export type SubagentSettingsLocaleKey =
   | 'subagentDepthHelpLabel' | 'subagentDepthHelp'
   | 'subagentDepthZero' | 'subagentDepthOne' | 'subagentDepthOverride'
   | 'subagentMaxActive'
-  | 'subagentCapacityHelpLabel' | 'subagentCapacityHelp'
+  | 'subagentCapacityHelpLabel' | 'subagentCapacityHelp' | 'subagentCapacityWorkflowQueue'
   | 'subagentDepthInvalid'
   | 'subagentCapacityInvalid'
   | 'subagentModelSelectionTitle'
@@ -42,6 +42,7 @@ export const en: Record<SubagentSettingsLocaleKey, string> = {
   subagentMaxActive: 'Subagent parallelism limit',
   subagentCapacityHelpLabel: 'About the Subagent parallelism limit',
   subagentCapacityHelp: 'Total live Subagents under the same main Agent, across all recursion levels. The main Agent is excluded. New start requests are rejected when the limit is reached.',
+  subagentCapacityWorkflowQueue: 'Workflow child-agent concurrency also queues under this limit.',
   subagentDepthInvalid: 'Enter a whole number of 0 or more.',
   subagentCapacityInvalid: 'Enter a whole number of 1 or more.',
   subagentModelSelectionTitle: 'Model selection',
@@ -81,6 +82,7 @@ export const zh: Record<SubagentSettingsLocaleKey, string> = {
   subagentMaxActive: '子智能体并行数量上限',
   subagentCapacityHelpLabel: '子智能体并行数量上限说明',
   subagentCapacityHelp: '同一主 Agent 下，所有递归层级同时存活的子智能体总数，主 Agent 不计入。达到上限时，新的启动请求会被拒绝。',
+  subagentCapacityWorkflowQueue: '工作流子任务并发亦按此上限排队。',
   subagentDepthInvalid: '请输入不小于 0 的整数。',
   subagentCapacityInvalid: '请输入不小于 1 的整数。',
   subagentModelSelectionTitle: '模型选择',

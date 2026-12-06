@@ -48,6 +48,12 @@ interface RetryCountdown {
   seconds: number
 }
 
+const TRANSPORT_ERROR_PATTERN = new RegExp(
+  'transport failed|request to .* failed|^fetch failed|^network|could not reach'
+  + '|socket hang up|econnreset|etimedout|econnrefused|eai_again|und_err_|timed out',
+  'iu',
+)
+
 function failureMessage(
   message: string,
   code: unknown,
@@ -57,6 +63,18 @@ function failureMessage(
   if (code === 'INTERRUPTED') return t('message.failure.interrupted')
   if (code === 'ACCOUNT_SIGN_IN_REQUIRED') return t('message.failure.accountSignInRequired')
   if (code === 'QUOTA' || code === 'ACCOUNT_QUOTA') return t('message.failure.quota')
+  if (code === 'TRANSPORT' && (
+    message === 'DeepSeek Messages transport failed'
+    || TRANSPORT_ERROR_PATTERN.test(message)
+  )) {
+    return t('message.failure.transport')
+  }
+  if (code === 'TIMEOUT' && (
+    message.trim().length === 0
+    || /\btime(?:d)?\s*out\b|timeout|etimedout/iu.test(message)
+  )) {
+    return t('message.failure.timeout')
+  }
   return code === 'AUTH' ? t('message.failure.auth') : message
 }
 
@@ -140,7 +158,7 @@ function TurnErrorItem({ node, t }: {
         <span className={css.turnErrorTitle}>{node.code === 'ACCOUNT_SIGNED_OUT' || node.code === 'INTERRUPTED' ? t('message.taskStopped') : t('message.turnError')}</span>
         <span className={css.turnErrorMessage}>{failureMessage(node.message, node.code, t)}</span>
       </div>
-      {node.code !== undefined && node.code !== 'INTERRUPTED' && <code className={css.turnErrorCode}>{node.code}</code>}
+      {node.code !== undefined && node.code !== 'INTERRUPTED' && node.code !== 'TRANSPORT' && node.code !== 'TIMEOUT' && <code className={css.turnErrorCode}>{node.code}</code>}
     </div>
   )
 }

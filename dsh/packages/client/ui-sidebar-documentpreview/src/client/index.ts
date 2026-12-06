@@ -29,15 +29,18 @@ import { createReadPage } from './rpc.ts'
 import { createTextStore } from './store.ts'
 import { en, zh } from './locales.ts'
 import { DocumentPreviewRegistry } from './document/registry.ts'
-import { documentTabInfoFactory } from './document/contract.ts'
+import { documentTabInfoFactory } from './contract/document.ts'
 import { apply as registerText } from './text/index.ts'
 import { apply as registerMarkdown } from './markdown/index.ts'
 import { apply as registerHtml } from './html/index.ts'
 import { apply as registerImage } from './image/index.ts'
-import { apply as registerPdf } from './pdf/index.ts'
+import { apply as registerPdf, pdfBodyRegistration } from './pdf/index.ts'
+import { LazyPdfBody } from './pdf/LazyPdfBody.tsx'
 import { apply as registerCode } from './code/index.ts'
 import { apply as registerOffice } from './office/index.ts'
 import { apply as registerExcel } from './excel/index.ts'
+import { DEFAULT_ZOOM, createZoomStore } from './zoom/store.ts'
+import { ZoomViewport, zoomSurfaceClass } from './zoom/ZoomViewport.tsx'
 import { Config } from '../config.ts'
 
 // Values stay package-private unless another package needs them; the plugin
@@ -48,8 +51,8 @@ export type { TextPreviewProps } from './TextPreview.tsx'
 export type { TextInjected } from './face.ts'
 export type { ReadDocumentBytes, DocumentFileBytes, ReadWorkspaceFilePage, SessionFile, WorkspaceFilesReadRemote } from './rpc.ts'
 export type { TextPage, TextState, TextStore, TextTabState } from './store.ts'
-export type { DocumentContent, DocumentPreviewProps, DocumentTextPage } from './document/contract.ts'
-export type { DocumentLoadMode, DocumentPreviewDefinition } from './document/registry.ts'
+export type { DocumentContent, DocumentPreviewProps, DocumentTextPage } from './contract/document.ts'
+export type { DocumentLoadMode, DocumentPreviewDefinition } from './contract/document.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -87,7 +90,11 @@ export const inject = ['slots', 'locale', 'sidebarRightTabs', 'remote', 'remote.
  */
 export function apply(ctx: ClientContext): void {
   const config = Config((globalThis as { __DSH_DOCUMENT_PREVIEW_CONFIG__?: unknown }).__DSH_DOCUMENT_PREVIEW_CONFIG__ ?? {})
-  const previews = new DocumentPreviewRegistry()
+  const previews = new DocumentPreviewRegistry(async (data, page, canvas, signal) => {
+    const pdf = await import('./pdf/pdf.tsx')
+    signal.throwIfAborted()
+    return pdf.renderPdfOriginalPage(data, page, canvas, signal)
+  })
   const disposePreviews = ctx.reflect.provide('documentPreviews', previews)
   ctx.effect(() => disposePreviews)
   ctx.effect(() => ctx.sidebarRightTabs.register(textDefinition()), 'ui-sidebar-documentpreview: text type')
@@ -122,9 +129,15 @@ export function apply(ctx: ClientContext): void {
   registerText(ctx)
   registerMarkdown(ctx)
   registerHtml(ctx)
-  registerImage(ctx)
-  registerPdf(ctx)
-  registerOffice(ctx, config.office)
+  const zoom = { ZoomViewport, zoomSurfaceClass }
+  registerImage(ctx, createZoomStore, { ...zoom, defaultZoom: DEFAULT_ZOOM })
+  registerPdf(ctx, zoom)
+  registerOffice(ctx, config.office, (key) => {
+    const pdfPresentation = pdfBodyRegistration(ctx, zoom)
+    ctx.effect(() => ctx.slots.inject('sidebar.right.tab.document.office.pdf', () => ctx.slots.register({
+      name: 'sidebar.right.tab.document.office.pdf', key, locale: 'sidebarPdf', ...pdfPresentation,
+    }, LazyPdfBody)))
+  })
   registerExcel(ctx, config.excel)
   registerCode(ctx)
 }

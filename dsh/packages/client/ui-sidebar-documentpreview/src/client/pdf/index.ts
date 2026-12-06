@@ -1,14 +1,14 @@
 /** Builtin PDF registration through document metadata and the keyed body slot. */
 import type { Context } from '@deepseek-ai/cordis'
-import { retainDocumentTabs } from '../document/tab-lifetime.ts'
+import { retainDocumentTabs } from '../tab-lifetime.ts'
 import type {} from '../index.ts'
-import type { DocumentPreviewDefinition } from '../document/registry.ts'
+import type { DocumentPreviewDefinition } from '../contract/document.ts'
+import type { ZoomPresentation } from '../contract/zoom.ts'
 import type { PdfBodyInjected } from './pdf.tsx'
 import { LazyPdfBody } from './LazyPdfBody.tsx'
 import type { BoundActions } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { createPdfStore, type PdfStore } from './store.ts'
-import { ZoomViewport, zoomSurfaceClass } from '../zoom/ZoomViewport.tsx'
 import { en, zh } from './locales.ts'
 
 /** PDF metadata and keyed body share this package-local implementation identity. */
@@ -23,12 +23,16 @@ export function pdfBodyDefinition(title: () => string): DocumentPreviewDefinitio
   return { id: PDF_BODY_ID, extensions: ['pdf'], binaryExtensions: ['pdf'], priority: 'builtin', title, loading: 'bytes-complete', wrap: false }
 }
 
-/** @param ctx - context carrying the locale, document registry, and slot registry. */
-export function apply(ctx: Context): void {
+/**
+ * Register the builtin lazy PDF body and dictionary.
+ * @param ctx - context carrying the locale, document registry, and slot registry.
+ * @param zoom - main-bundle zoom presentation supplied by assembly.
+ */
+export function apply(ctx: Context, zoom: ZoomPresentation): void {
   ctx.effect(() => ctx.locale.register('sidebarPdf', { zh, en }))
   const t = ctx.locale.bind('sidebarPdf')
   ctx.effect(() => ctx.documentPreviews.register(pdfBodyDefinition(() => t('title'))))
-  const presentation = pdfBodyRegistration(ctx)
+  const presentation = pdfBodyRegistration(ctx, zoom)
   ctx.effect(() => ctx.slots.inject('sidebar.right.tab.document', () => ctx.slots.register({
     name: 'sidebar.right.tab.document', key: PDF_BODY_ID, locale: 'sidebarPdf', ...presentation,
   }, LazyPdfBody)))
@@ -37,9 +41,10 @@ export function apply(ctx: Context): void {
 /**
  * Retain PDF viewing state for a document entry's tab lifetime.
  * @param ctx - owning registration context.
- * @returns the store and injection shared by ordinary and Office PDF registrations.
+ * @param zoom - viewport and stylesheet supplied by the main bundle.
+ * @returns one store and its injection for the current PDF registration.
  */
-export function pdfBodyRegistration(ctx: Context): {
+export function pdfBodyRegistration(ctx: Context, zoom: ZoomPresentation): {
   store: PdfStore
   inject: (sessionId: SessionId, actions: BoundActions<PdfStore>) => PdfBodyInjected
 } {
@@ -49,8 +54,7 @@ export function pdfBodyRegistration(ctx: Context): {
     store,
     inject: (_sessionId, actions): PdfBodyInjected => ({
       retainTab: (tabId, signal) => { retainTab(tabId, signal, actions.forget) },
-      ZoomViewport,
-      zoomSurfaceClass,
+      ...zoom,
     }),
   }
 }

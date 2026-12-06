@@ -17,7 +17,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import type { ChangeEvent, KeyboardEvent, MouseEvent } from 'react'
 import clsx from 'clsx'
 import {
-  IconPlusOutlineMedium, IconWarningOutlineRegular, Toast, Tooltip,
+  IconCloseOutlineMedium, IconPlusOutlineMedium, IconWarningOutlineRegular, Toast, Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 // Type-only: the `plan` projection key merge (the TodoDock posture — the
 // composer reads a host-computed value; the domain owns the key).
@@ -28,13 +28,9 @@ import type {} from '@deepseek-ai/dsh-goal/client'
 // wire types: apiproxy's sessions contract declares it, and client-runtime's
 // api-remotes import already places it in every client program.
 import type { Translate } from '@deepseek-ai/dsh-client-ui-slots'
+import { resolveSubmitMode } from '../contract/composer-submission.ts'
 import type { ComposerBarProps } from '../contract/slots.ts'
-import { DraftEditor } from '../input/editor/DraftEditor.tsx'
-import {
-  focusDraftEditor, installDraftFilePicker, installDraftKeymap, installDraftWheel,
-  keepDraftFocus, revealDraftSelection,
-} from '../input/editor/view-binding.ts'
-import { resolveSubmitMode } from '../input/submission-policy.ts'
+import type { DraftView } from '../contract/draft-view.ts'
 import { attachmentErrorText, imageSizeText } from '../image-labels.ts'
 import { isImageMediaType } from '../service.ts'
 import { ContextMeter } from './ContextMeter.tsx'
@@ -43,19 +39,38 @@ import css from './InputBar.module.css'
 
 export type InputBarProps = ComposerBarProps
 
-export const InputBar = memo(function InputBar({
+/**
+ * Connect the shell to the editor implementation selected by the assembly.
+ * @param draftView - Composer-owned draft presentation and DOM bindings.
+ * @returns The composer slot component with its existing props.
+ */
+export function createInputBar(draftView: DraftView) {
+  return function ComposerBar(props: InputBarProps) {
+    return <InputBar {...props} draftView={draftView} />
+  }
+}
+
+const InputBar = memo(function InputBar({
   useSession, useInput, inputActions, keyboard, addFiles, removeAttachment, resolveDraftAttachments,
   retryFileUpload,
-  toggleCommandMenu, stop, t,
+  toggleCommandMenu, stop, hangUpVoice, t,
   renderSlot, useBusyEnter, useFileUploads, useNotices, useLexicon, useMenuLauncher, useStopShortcut,
+  useVoiceActive,
   useProjection, sessionId, variant, disabled: inert = false, blocked,
   workspacePickerOpen = false, onRequestWorkspace,
-  placeholder, accessory,
-}: InputBarProps) {
+  placeholder, accessory, draftView,
+}: InputBarProps & { draftView: DraftView }) {
+  const {
+    DraftEditor, focusDraftEditor, installDraftFilePicker, installDraftKeymap, installDraftWheel,
+    keepDraftFocus, revealDraftSelection,
+  } = draftView
   const input = useInput(s => s)
   const notice = useNotices(s => s)
   const busyEnter = useBusyEnter(s => s)
   const stopKeys = useStopShortcut(keys => keys)
+  const voiceActive = useVoiceActive(active => active)
+  const activeSession = useRef(sessionId)
+  activeSession.current = sessionId
   void useLexicon // hook seat stays bound by the inject compartment; text-ref decoration rides the shell's editor transforms
   const commandMenuOpen = useMenuLauncher(source => source === 'command')
   const [activity, setActivity] = useState(false)
@@ -74,6 +89,8 @@ export const InputBar = memo(function InputBar({
   const live = input !== undefined && keyboard !== undefined && inputActions !== undefined
   const draft = input?.draft ?? ''
   const editor = keyboard?.editor ?? null
+  const [composingEditor, setComposingEditor] = useState<typeof editor>(null)
+  const composing = editor !== null && editor === composingEditor
   const attachments = useMemo(
     () => input === undefined || resolveDraftAttachments === undefined ? [] : resolveDraftAttachments(input.attachmentIds),
     [resolveDraftAttachments, input?.attachmentIds],
@@ -111,6 +128,24 @@ export const InputBar = memo(function InputBar({
     const { error } = promptError
     if (error.code === 'session/writer-held') {
       showToast(t('error.sessionInUse'))
+      return
+    }
+    if (promptError.op === 'stop' && error.code === 'session/stop-unattributed') {
+      const count = error.details.count
+      showToast(t(count === 1 ? 'error.stopUnattributedOne' : 'error.stopUnattributedMany', { count }))
+      return
+    }
+    if (promptError.op === 'stop' && error.code === 'session/stop-unconfirmed') {
+      const count = error.details.lateCount
+      if (count !== undefined && count > 0) {
+        const first = t(count === 1 ? 'error.stopLateOne' : 'error.stopLateMany', { count })
+        const unattributed = error.details.unattributedCount
+        const second = unattributed === undefined || unattributed <= 0 ? undefined
+          : t(unattributed === 1 ? 'error.stopUnattributedOne' : 'error.stopUnattributedMany', { count: unattributed })
+        showToast(second === undefined ? first : t('error.stopJoin', { first, second }))
+      } else {
+        showToast(`${t('error.stopUnconfirmed')} ${error.message} (${error.code})`)
+      }
       return
     }
     showToast(error.code === 'session/attachment-invalid' || error.code === 'subagent/attachment-invalid'
@@ -266,7 +301,14 @@ export const InputBar = memo(function InputBar({
 
   useEffect(() => {
     if (editor === null || keyboard === undefined) return
-    return installDraftKeymap(editor, keyboard, gate)
+    let mounted = true
+    const dispose = installDraftKeymap(editor, keyboard, gate, (active) => {
+      if (mounted) setComposingEditor(active ? editor : null)
+    })
+    return () => {
+      mounted = false
+      dispose()
+    }
   }, [editor, keyboard])
 
   // Button presses steal focus from the editor; suppress at mousedown so
@@ -320,25 +362,35 @@ export const InputBar = memo(function InputBar({
   // describes a delivery the click cannot or does not perform; every other
   // state keeps plain Send. A continuable child keeps Send primary and
   // exposes Stop independently.
-  const primaryStops = running && subagent === null && (empty || blocked !== undefined)
+  const ordinaryStop = running && subagent === null && (empty || blocked !== undefined)
+  const callActive = voiceActive && hangUpVoice !== undefined && !removed && !inert
+  // The draft may carry attachment IDs before their display metadata resolves.
+  const primaryHangsUp = callActive && empty && input?.attachmentIds.length === 0 && !composing
+  const primaryStops = ordinaryStop && !callActive
+  const sendDisabled = empty || disabled || machineBusy || uploadsPending || (callActive && composing)
   // Disabled native buttons may omit mouseleave; their tooltip must close from state.
-  const primaryDisabled = primaryStops ? stop === undefined : empty || disabled || machineBusy || uploadsPending
-  const interruptible = running && continuable
+  const primaryDisabled = !primaryHangsUp && (primaryStops ? stop === undefined : sendDisabled)
+  const interruptible = (running && continuable) || (ordinaryStop && callActive)
   const primarySubmitMode = resolveSubmitMode(busyEnter, running, 'enter', steeringAvailable)
   const plainMessageDraft = !empty && input?.phase === 'plain' && !draft.trimStart().startsWith('/')
-  const primaryLabel = primaryStops
-    ? t('input.stop')
-    : running && steeringAvailable && !disabled && !uploadsPending && plainMessageDraft
-      ? t(primarySubmitMode === 'steer' ? 'input.send.steer' : 'input.send.queue')
-      : t('input.send')
+  const sendLabel = running && steeringAvailable && !sendDisabled && plainMessageDraft
+    ? t(primarySubmitMode === 'steer' ? 'input.send.steer' : 'input.send.queue')
+    : t('input.send')
+  const primaryLabel = primaryHangsUp ? t('input.hangUpVoice') : primaryStops ? t('input.stop') : sendLabel
   const onPrimary = (): void => {
+    if (primaryHangsUp) {
+      void hangUpVoice().catch(() => {
+        if (activeSession.current === sessionId) showToast(t('input.hangUpVoiceFailed'))
+      })
+      return
+    }
     if (primaryStops) {
       stop?.()
       return
     }
     if (keyboard === undefined) return // absent machine: the button is disabled
-    /* v8 ignore next -- defensive: the primary button is disabled for empty, disabled, and pending-upload states. */
-    if (!empty && !disabled && !machineBusy && !uploadsPending) keyboard.submit(primarySubmitMode, 'click')
+    /* v8 ignore next -- defensive: the primary button is disabled in these states. */
+    if (!sendDisabled) keyboard.submit(primarySubmitMode, 'click')
   }
 
   // Claim ghost hint: rendered by CSS as generated content after the last
@@ -470,10 +522,10 @@ export const InputBar = memo(function InputBar({
           </div>
           <div className={clsx(css.trailing, activity && css.trailingActive)}>
             <div className={css.standardControls} hidden={activity}>
+              {sessionId === undefined ? null : renderSlot('conversation.input.model', { locked: modelSeatLocked })}
               {input === undefined || sessionId === undefined
                 ? null
                 : renderSlot('conversation.input.right', {})}
-              {sessionId === undefined ? null : renderSlot('conversation.input.model', { locked: modelSeatLocked })}
             </div>
             {input === undefined || sessionId === undefined ? null : <div className={activity ? css.activityExpanded : css.activity}>
               {renderSlot('conversation.input.activity', { locked, onActiveChange: setActivity })}
@@ -494,22 +546,28 @@ export const InputBar = memo(function InputBar({
                 </button>
               </Tooltip>
             )}
-            <Tooltip label={primaryStops ? t('input.stop') : primaryLabel} shortcutKeys={primaryStops ? stopKeys : undefined} side="top" delayMs={500} disabled={primaryDisabled}>
+            <Tooltip label={primaryLabel} shortcutKeys={primaryStops ? stopKeys : undefined} side="top" delayMs={500} disabled={primaryDisabled}>
               <button
                 type="button"
-                className={css.primary}
+                className={clsx(css.primary, primaryHangsUp && css.hangUp)}
                 aria-label={primaryLabel}
                 disabled={primaryDisabled}
                 onMouseDown={keepFocus}
                 onClick={onPrimary}
               >
-                {primaryStops ? (
+                {primaryHangsUp ? <IconCloseOutlineMedium size={16} /> : primaryStops ? (
                   <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden>
                     <rect x="3" y="3" width="10" height="10" rx="3" fill="currentColor" />
                   </svg>
                 ) : (
-                  <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden>
-                    <path d="M8.3125 0.980183C8.66767 1.0531 8.97902 1.20418 9.2627 1.43233C9.48724 1.61297 9.73029 1.85793 9.97949 2.10714L14.707 6.83468L13.293 8.24874L9 3.95577V15.0417H7V3.95577L2.70703 8.24874L1.29297 6.83468L6.02051 2.10714C6.26971 1.85793 6.51277 1.61297 6.7373 1.43233C6.97662 1.23986 7.28445 1.04402 7.6875 0.980183C7.8973 0.947006 8.1031 0.95516 8.3125 0.980183Z" fill="currentColor" />
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" aria-hidden>
+                    <path
+                      d="M12 19V5.5M6.5 11 12 5.5 17.5 11"
+                      stroke="currentColor"
+                      strokeWidth="2.3"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
                   </svg>
                 )}
               </button>

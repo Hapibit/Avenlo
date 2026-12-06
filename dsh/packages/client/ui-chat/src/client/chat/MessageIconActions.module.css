@@ -4,15 +4,18 @@
 
 .actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  height: calc(28px + var(--dsh-content-font-delta, 0px));
+  min-width: 0;
+  min-height: calc(28px + var(--dsh-content-font-delta, 0px));
 }
 
 /* The user clock keeps the secondary tier. */
 .timeStart {
   padding-right: 12px;
   font-size: var(--dsh-content-font-size-secondary, 13px);
+  font-variant-numeric: tabular-nums;
   line-height: calc(24px + var(--dsh-content-font-delta, 0px));
   color: var(--dsw-alias-label-tertiary);
   white-space: nowrap;
@@ -22,8 +25,10 @@
    the action icons' resting color. */
 .timeEnd {
   font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 1px);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
   line-height: calc(24px + var(--dsh-content-font-delta, 0px));
-  color: inherit;
+  color: var(--dsw-alias-label-secondary);
   white-space: nowrap;
 }
 

@@ -1,0 +1,46 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/client/ui-avenlo-memory/README.md
+/:
+  en: fa8bed24b9c80fa4
+  zh: 6f60c7346e6a4d42
+/deepseek-ai-dsh-client-ui-avenlo-memory:
+  en: 78f488c5dd914d45
+  zh: 1266384c63a62dfc
+/deepseek-ai-dsh-client-ui-avenlo-memory/summary:
+  en: 43388a6d7cb3d64c
+  zh: 87fd9136fdbdbc67
+/deepseek-ai-dsh-client-ui-avenlo-memory/table-of-contents:
+  en: d152484eb41ac6b4
+  zh: 09388d293f9be9cb
+/deepseek-ai-dsh-client-ui-avenlo-memory/use-this-package:
+  en: 88749f6fac0e8206
+  zh: de4d14417a2d92db
+/deepseek-ai-dsh-client-ui-avenlo-memory/understand-the-implementation:
+  en: c5dd3a0d84c85421
+  zh: 8991a88c4e242443
+/deepseek-ai-dsh-client-ui-avenlo-memory/further-exploration:
+  en: 38966aef395fc4b1
+  zh: 7d7974fbb76e2186
+/deepseek-ai-dsh-client-ui-avenlo-memory/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-client-ui-avenlo-memory/model-experience/human-memory-book:
+  en: 8be5d17e3719c29c
+  zh: 7258e94ba6d12e3e
+/deepseek-ai-dsh-client-ui-avenlo-memory/model-experience/human-memory-book/what-the-model-sees:
+  en: 12d7944add400967
+  zh: 5e9fa9f92332829c
+/deepseek-ai-dsh-client-ui-avenlo-memory/model-experience/human-memory-book/token-effect:
+  en: a4ba9c5288864fd1
+  zh: 918c82a39b541ab6
+/deepseek-ai-dsh-client-ui-avenlo-memory/model-experience/human-memory-book/kv-cache-effect:
+  en: 8c8d703df987bf4a
+  zh: b0d781988ef3ff2e
+/deepseek-ai-dsh-client-ui-avenlo-memory/known-limitations-and-deferred-work:
+  en: 6ea2f3e5e16337e6
+  zh: fc0b6d9ebf232056
+/deepseek-ai-dsh-client-ui-avenlo-memory/known-limitations-and-deferred-work/dev-note:
+  en: e67f633dc6fe7773
+  zh: 3bb0c20c93f16f98

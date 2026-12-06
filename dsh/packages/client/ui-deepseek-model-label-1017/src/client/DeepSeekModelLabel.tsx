@@ -17,6 +17,6 @@ export function DeepSeekModelLabel({ provider, model, t }:
   const official = provider.id === 'deepseek-account' || provider.id === 'deepseek-official'
   if (!official || model.id !== 'deepseek-flash' || model.name !== MODEL_NAME) return model.name
   return <span className={css.label}>
-    <span>{model.name}</span>{' '}<Tag tone="info">{t('badge.label')}</Tag>
+    <span className={css.modelName}>{model.name}</span>{' '}<Tag tone="info" className={css.badge}>{t('badge.label')}</Tag>
   </span>
 }

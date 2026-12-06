@@ -22,7 +22,7 @@ import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
 import type { DraftAttachmentId } from '../src/client/contract/input.ts'
 import { SessionInputShell } from '../src/client/input/facade.ts'
-import { InputBar } from '../src/client/skeleton/InputBar.tsx'
+import { ComposerBar as InputBar } from '../src/client/apply.ts'
 import type { InputBarProps } from '../src/client/skeleton/InputBar.tsx'
 import { zh } from '../src/client/locales.ts'
 
@@ -85,6 +85,8 @@ function mountBar(shell: SessionInputShell, over?: { running?: boolean; disabled
     toggleCommandMenu: vi.fn(),
     useBusyEnter: bindSnapshotSelector(createSnapshotStore<'queue' | 'steer'>('queue')),
     useStopShortcut: bindSnapshotSelector(createSnapshotStore<readonly string[]>([])),
+    useVoiceActive: select => select(false),
+    hangUpVoice: undefined,
     useNotices: bindSnapshotSelector(shell.notices),
     useLexicon: bindSnapshotSelector(shell.lexicon),
     useMenuLauncher: bindSnapshotSelector(createSnapshotStore<string | null>(null)),

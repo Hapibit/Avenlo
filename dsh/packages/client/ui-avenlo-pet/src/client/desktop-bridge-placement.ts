@@ -1,0 +1,187 @@
+/**
+ * Window placement, home anchor, and native geometry reconciliation controller
+ * extracted from `desktop-bridge.ts`.
+ */
+import type { PetDesktopApi, PetDesktopBounds, PetDesktopEvent } from '@deepseek-ai/dsh-avenlo-pet/desktop'
+import type { PetView } from '@deepseek-ai/dsh-avenlo-pet/types'
+import type { BridgeProjection, PetBridgeRemote } from './desktop-bridge-types.ts'
+
+/** Host dependencies supplied to the desktop pet placement controller. */
+export interface PetBridgePlacementHost {
+  readonly desktop: PetDesktopApi
+  readonly remote: PetBridgeRemote
+  readonly lifetimeSignal: AbortSignal
+  readonly cancelled: () => boolean
+  readonly getView: () => PetView | undefined
+  readonly getProjection: () => BridgeProjection | undefined
+  readonly isCurrentProjection: (item: BridgeProjection) => boolean
+  readonly fail: (error: unknown) => void
+}
+
+/** Controller managing desktop pet bounds, home anchor keys, and native placement sync. */
+export interface PetBridgePlacementController {
+  readonly requestedBounds: (frame: PetView) => PetDesktopBounds
+  readonly requestedKey: (frame: PetView) => string
+  readonly homeKey: (frame: PetView) => string
+  readonly appliedHomeKey: () => string | undefined
+  readonly setAppliedHomeKey: (key: string) => void
+  readonly setAppliedPlacementKey: (key: string) => void
+  readonly bumpPlacementRevision: (revision: number) => void
+  readonly syncPlacement: () => void
+  readonly handleNativePlacement: (event: Extract<PetDesktopEvent, { type: 'placement' }>) => Promise<void>
+  readonly reset: () => void
+}
+
+/**
+ * Create a placement controller reconciling persisted pet geometry with native window moves.
+ * @param host - Desktop bridge APIs, state readers, and error handler.
+ * @returns Placement computation and reconciliation handlers.
+ */
+export function createPetBridgePlacementController(host: PetBridgePlacementHost): PetBridgePlacementController {
+  const { desktop, remote, lifetimeSignal, cancelled, getView, getProjection, isCurrentProjection, fail } = host
+
+  let placementPending: { generation: number; bounds: PetDesktopBounds } | undefined
+  let placementWriting = false
+  let placementRevision = 0
+  let nativePlacement: { key: string; revision?: number } | undefined
+  let appliedPlacementKey = ''
+  let openingPlacementKey = ''
+  let placementOpening = false
+  let queuedOpen: {
+    item: BridgeProjection
+    bounds: PetDesktopBounds
+    key: string
+    visible: boolean
+    sizePercent: number
+    homeKey: string
+    home?: { anchor: PetView['profile']['anchor']; offsetX: number; offsetY: number }
+  } | undefined
+  let appliedHome: string | undefined
+
+  const placementKey = (bounds: PetDesktopBounds): string => JSON.stringify([bounds.x, bounds.y, bounds.width, bounds.height])
+  const requestedBounds = (frame: PetView): PetDesktopBounds => {
+    const size = frame.profile.sizePx
+    return { ...frame.placement, width: size, height: size }
+  }
+  const homeKey = (frame: PetView): string => JSON.stringify([frame.profile.anchor, frame.profile.offsetX, frame.profile.offsetY])
+  const requestedKey = (frame: PetView): string => JSON.stringify([requestedBounds(frame), frame.profile.sizePercent, homeKey(frame)])
+
+  const flushPlacement = async (): Promise<void> => {
+    if (placementWriting) return
+    placementWriting = true
+    try {
+      while (!cancelled() && placementPending !== undefined) {
+        const pending = placementPending
+        placementPending = undefined
+        const view = getView()
+        if (view === undefined || pending.generation !== view.renderer.generation) continue
+        const result = await remote.configure({ placement: pending.bounds }, Math.max(view.revision, placementRevision), lifetimeSignal)
+        placementRevision = Math.max(placementRevision, result.revision)
+        if (nativePlacement?.key === placementKey(pending.bounds)) nativePlacement.revision = result.revision
+      }
+    } catch (error) {
+      nativePlacement = undefined
+      placementPending = undefined
+      fail(error)
+    } finally {
+      placementWriting = false
+      syncPlacement()
+    }
+  }
+
+  const flushNativePlacement = async (): Promise<void> => {
+    if (placementOpening) return
+    placementOpening = true
+    try {
+      while (!cancelled() && queuedOpen !== undefined) {
+        const next = queuedOpen
+        queuedOpen = undefined
+        if (!isCurrentProjection(next.item)) continue
+        const previousKey = appliedPlacementKey
+        openingPlacementKey = next.key
+        appliedPlacementKey = next.key
+        try {
+          const opened = await desktop.open({
+            generation: next.item.generation, bounds: next.bounds, visible: next.visible,
+            sizePercent: next.sizePercent, ...(next.home === undefined ? {} : { home: next.home }),
+          })
+          if (isCurrentProjection(next.item)) appliedHome = next.homeKey
+          if (isCurrentProjection(next.item) && opened.generation !== next.item.generation) {
+            throw new Error('Native pet generation mismatch')
+          }
+        } catch (error) {
+          if (isCurrentProjection(next.item)) {
+            if (appliedPlacementKey === next.key) appliedPlacementKey = previousKey
+            fail(error)
+          }
+        } finally {
+          openingPlacementKey = ''
+        }
+      }
+    } finally {
+      placementOpening = false
+    }
+  }
+
+  function syncPlacement(): void {
+    const item = getProjection()
+    if (item === undefined || !isCurrentProjection(item) || !item.activated) return
+    const view = getView()
+    const frame = view?.pendingAppearance === null ? view : item.committed
+    if (frame === undefined) return
+    if (nativePlacement !== undefined) {
+      if (placementWriting || placementPending !== undefined || nativePlacement.revision === undefined) return
+      if (frame.revision < nativePlacement.revision
+        || (frame.revision === nativePlacement.revision && placementKey(frame.placement) !== nativePlacement.key)) return
+      nativePlacement = undefined
+    }
+    const placement = requestedBounds(frame)
+    const key = requestedKey(frame)
+    if (key === appliedPlacementKey || key === openingPlacementKey) {
+      queuedOpen = undefined
+      return
+    }
+    if (key === queuedOpen?.key) return
+    const nextHomeKey = homeKey(frame)
+    const home = appliedHome !== undefined && appliedHome !== nextHomeKey
+      ? { anchor: frame.profile.anchor, offsetX: frame.profile.offsetX, offsetY: frame.profile.offsetY }
+      : undefined
+    queuedOpen = {
+      item, bounds: placement, key, visible: frame.enabled, sizePercent: frame.profile.sizePercent, homeKey: nextHomeKey,
+      ...(home === undefined ? {} : { home }),
+    }
+    void flushNativePlacement()
+  }
+
+  const handleNativePlacement = async (event: Extract<PetDesktopEvent, { type: 'placement' }>): Promise<void> => {
+    const frame = getView()
+    if (frame === undefined) return
+    const key = placementKey(event.bounds)
+    if (key === placementKey(frame.placement) || key === nativePlacement?.key) return
+    appliedPlacementKey = requestedKey({ ...frame, placement: event.bounds })
+    queuedOpen = undefined
+    nativePlacement = { key }
+    placementPending = { generation: event.generation, bounds: event.bounds }
+    await flushPlacement()
+  }
+
+  const reset = (): void => {
+    appliedPlacementKey = ''
+    openingPlacementKey = ''
+    queuedOpen = undefined
+    nativePlacement = undefined
+  }
+
+  return {
+    requestedBounds,
+    requestedKey,
+    homeKey,
+    appliedHomeKey: () => appliedHome,
+    setAppliedHomeKey: (key: string) => { appliedHome = key },
+    setAppliedPlacementKey: (key: string) => { appliedPlacementKey = key },
+    bumpPlacementRevision: (revision: number) => { placementRevision = Math.max(placementRevision, revision) },
+    syncPlacement,
+    handleNativePlacement,
+    reset,
+  }
+}

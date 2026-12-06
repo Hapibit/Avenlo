@@ -1,0 +1,38 @@
+/* ThoughtDAG ZoomText (MIT): the plaque's summary line. Muted ink, inherited
+   type; a line that outgrows the plaque fades out at the bottom; the words
+   themselves carry the level change (FLIP), so the line only lays them out. */
+.root {
+  position: relative;
+  margin-top: 6px;
+  color: var(--tdag-ink-muted);
+  line-height: 1.375;
+  overflow-wrap: anywhere;
+}
+
+.line {
+  max-height: 4.125em; /* three lines at the 1.375 leading */
+  overflow: hidden;
+}
+
+/* TD index.css:608-612 — overlong text ends in a bottom fade (40px there,
+   scaled to the smaller inherited type here). */
+.line[data-clipped] {
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 1.5em), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 1.5em), transparent);
+}
+
+/* One span per word: the morph moves it with a transform, so the browser
+   must not re-layout it mid-animation. */
+.word {
+  display: inline-block;
+  will-change: transform, opacity;
+}
+
+/* The previous step's line while the new one slides in; surviving words are
+   hidden in it, so only the leaving words fade in place. */
+.ghost {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}

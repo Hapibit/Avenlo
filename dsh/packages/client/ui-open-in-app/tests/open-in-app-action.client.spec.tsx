@@ -156,3 +156,13 @@ it('opens the displayed directory and follows its changes', async () => {
   await act(async () => { fireEvent.click(screen.getByRole('button')) })
   expect(b.launch).toHaveBeenLastCalledWith('finder', '/another-directory')
 })
+
+it('uses a monochrome SVG trigger while keeping native app icons in the dropdown menu', () => {
+  const b = bench({ apps: ['finder', 'cursor'], choice: 'finder', absolutePath: '/w' })
+  render(<OpenInAppAction {...b.props} monochromeTriggerIcon />)
+  const main = screen.getByRole('button', { name: t('open.title', { app: zh['app.finder'] }) })
+  expect(main.querySelector('img')).toBeNull()
+  expect(main.querySelector('svg')).not.toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: zh['path.more'] }))
+  expect(screen.getByRole('menuitem', { name: 'Cursor' }).querySelector('img')?.getAttribute('src')).toBe('open-in-app/icon/cursor')
+})

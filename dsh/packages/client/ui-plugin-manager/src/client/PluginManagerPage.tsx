@@ -107,6 +107,12 @@ const BUILTIN_PROFILE_BUNDLES = new Set([
   '@deepseek-ai/dsh-sdk-minimal',
 ])
 
+/** Avenlo ships its knowledge bundle with a user-facing switch. */
+function showsInstallationBundleSwitch(pkg: PackageView): boolean {
+  return pkg.name === '@deepseek-ai/dsh-avenlo-knowledge'
+    && pkg.availability === 'installation' && pkg.readOnlyReason === undefined
+}
+
 /** The optional bundles the main list always holds, in this order; new bundles join the main list. */
 const EXTENSION_BUNDLES = [
   '@deepseek-ai/dsh-experimental-agent-team-profile',
@@ -379,7 +385,8 @@ function RowsSection({ rows, t, resolveText, toggle, configure }: {
 
 /** Declared install source and versions; unavailable files retain their recorded dependency spec. */
 function SourceSection({ pkg, t }: { readonly pkg: PackageView; readonly t: Translate }): ReactNode {
-  if (pkg.source === undefined && !pkg.installed && pkg.availability === 'installation' && !pkg.optional) return null
+  if (pkg.source === undefined && !pkg.installed && pkg.availability === 'installation' && !pkg.optional
+    && !showsInstallationBundleSwitch(pkg)) return null
   return (
     <section className={css.detailSection} data-plugin-source>
       <h4 className={css.sectionTitle}>{t('sourceTitle')}</h4>
@@ -1536,7 +1543,7 @@ export function PluginManagerPage(props: PluginManagerPageProps): ReactNode {
   // selected name the Host cannot read; the installation's other bundles are inspected in the Settings
   // Plugins section's Plugin list tab.
   const listed = state.packages.filter(pkg => !BUILTIN_PROFILE_BUNDLES.has(pkg.name)
-    && (pkg.installed || pkg.official || pkg.error !== undefined))
+    && (pkg.installed || pkg.official || pkg.error !== undefined || showsInstallationBundleSwitch(pkg)))
   const mine = listed.filter(pkg => !pkg.official)
   const official = listed.filter(pkg => pkg.official)
   // Both lists read one order over every offered bundle: the main list holds the always-held ones plus the held-back

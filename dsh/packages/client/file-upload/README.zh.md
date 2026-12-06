@@ -27,6 +27,8 @@ kind: "package-reference"
 
 在注入 `fileUpload` 的消费方之前挂载本包，再调用 `ctx.fileUpload.upload(sessionId, body, name, signal, onProgress)`。Session 标识同时用于寻址原始路由和生成的 Remote 兜底；调用方不组装这两种请求。
 
+需要把原件保存在工作区的功能可以通过 `ctx.fileUpload.post({ path, body, signal, onProgress })` 调用自己的 Host 路由。相对路径从当前页面解析，目标工作区由该路由校验，结果也由它返回。会话附件继续用 `upload()` 领取随消息发送的凭证。
+
 ```yaml
 - id: file-upload
   name: '@deepseek-ai/dsh-client-file-upload'

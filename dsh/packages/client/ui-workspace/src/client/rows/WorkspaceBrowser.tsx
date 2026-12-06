@@ -40,6 +40,7 @@ import { ProjectRowItem, SearchResultItem, SessionNodeItem } from './Rows.tsx'
 import { AnimatedRows } from './AnimatedRows.tsx'
 import { FLAT_SESSION_ORDER_KEY, type SessionGroupBy } from '../stores.ts'
 import { WorkspacePickFlow } from '../WorkspacePicker.tsx'
+import actionsCss from '../WorkspaceActions.module.css'
 import css from './WorkspaceBrowser.module.css'
 
 /**
@@ -1491,7 +1492,7 @@ export function WorkspaceBrowser({
         )}
       >
         <input
-          className={css.renameInput}
+          className={actionsCss.renameInput}
           value={renameDraft}
           aria-label={t('field.workspaceName')}
           data-modal-autofocus
@@ -1508,9 +1509,9 @@ export function WorkspaceBrowser({
           }}
         />
         {renameDuplicate && (
-          <div className={css.renameError} role="alert">{t('conflict.named', { name: renameTrimmed })}</div>
+          <div className={actionsCss.renameError} role="alert">{t('conflict.named', { name: renameTrimmed })}</div>
         )}
-        {renameError !== null && <div className={css.renameError} role="alert">{renameError}</div>}
+        {renameError !== null && <div className={actionsCss.renameError} role="alert">{renameError}</div>}
       </Modal>
 
       <Modal
@@ -1526,7 +1527,7 @@ export function WorkspaceBrowser({
             <Button variant="outline" disabled={deleting} onClick={closeDelete}>{t('cancel')}</Button>
             <Button
               variant="outline"
-              className={css.deleteAction}
+              className={actionsCss.deleteAction}
               disabled={deleting}
               onClick={confirmDelete}
             >
@@ -1535,8 +1536,8 @@ export function WorkspaceBrowser({
           </>
         )}
       >
-        {deleting && <div className={css.deleteStatus} role="status">{t('delete.pending')}</div>}
-        {deleteError !== null && <div className={css.renameError} role="alert">{deleteError}</div>}
+        {deleting && <div className={actionsCss.deleteStatus} role="status">{t('delete.pending')}</div>}
+        {deleteError !== null && <div className={actionsCss.renameError} role="alert">{deleteError}</div>}
       </Modal>
     </div>
   )

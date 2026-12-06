@@ -20,23 +20,23 @@
   max-width: min(calc(var(--dsh-chat-content-width, 748px) * 0.702), 82%);
 }
 .bubble {
-  /* Figma's 525px cap held as a share of the width axis (525/748 ≈ 0.702) so
-     the bubble widens with a user-dragged or adaptive column; percentage
-     keeps narrow windows sane. */
+  /* Avenlo: luminous berry-lavender pill bubble aligned with mist-white & deep-sea palettes. */
   max-width: 100%;
-  background: var(--dsw-specific-bubble);
+  background: var(--avenlo-gradient-bubble, var(--dsw-specific-bubble));
+  border: 0.5px solid rgba(232, 39, 123, 0.15);
   border-radius: var(--dsw-radius-xl);
-  /* 42px single-line bubble at the default size: 22 line + 10 vertical
-     padding each side; the Settings font-size preference moves size and line
-     height together through the body-published axis. */
-  padding: 10px 16px;
+  padding: 9px 16px;
   font-size: var(--dsh-content-font-size, 14px);
   line-height: calc(22px + var(--dsh-content-font-delta, 0px));
-  color: var(--dsw-alias-label-primary);
+  color: var(--dsw-alias-label-primary-bluish);
   /* The projected user text is inline runs; the bubble owns wrapping so a
      decorated single-line message stays one line. */
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+:global(body[data-ds-dark-theme]) .bubble {
+  border-color: rgba(247, 37, 133, 0.26);
 }
 
 .referenceSummary {
@@ -236,7 +236,8 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .compactionButton {
+  .compactionButton,
+  .retrySummary::after {
     transition: none;
   }
 }
@@ -319,10 +320,12 @@
 
 .fileCard {
   display: inline-flex;
-  flex: 0 0 240px;
+  flex: 0 1 240px;
   align-items: center;
   gap: 10px;
   width: 240px;
+  max-width: 100%;
+  min-width: 0;
   min-height: 64px;
   padding: 8px 12px;
   border: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.12));

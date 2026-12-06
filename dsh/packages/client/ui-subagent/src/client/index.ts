@@ -64,13 +64,51 @@ export function apply(ctx: ClientContext): void {
     openChildAside(address: SubagentAddress) {
       ctx.sidebarRight.openResource(subagentChatAddress(address), {
         kind: 'subagentchat',
-        preferNewPane: true,
       })
     },
     refreshProjection(parentSessionId: SessionId) {
       void ctx.sessions.refreshProjections(parentSessionId)
     },
   })
+  ctx.effect(() => {
+    if (typeof window === 'undefined') return () => {}
+    const readAddress = (event: Event): SubagentAddress | null => {
+      const detail = (event as CustomEvent<{ readonly address?: unknown } | undefined>).detail
+      const candidate = detail?.address
+      if (typeof candidate !== 'object' || candidate === null) return null
+      const record = candidate as Record<string, unknown>
+      if (
+        typeof record.parentSessionId !== 'string'
+        || typeof record.childSessionId !== 'string'
+        || (record.mode !== 'continuable' && record.mode !== 'one-shot' && record.mode !== 'unknown')
+      ) {
+        return null
+      }
+      return {
+        parentSessionId: record.parentSessionId as SessionId,
+        childSessionId: record.childSessionId as SessionId,
+        mode: record.mode,
+      }
+    }
+    const onOpenAside = (event: Event): void => {
+      const address = readAddress(event)
+      if (address === null) return
+      ctx.sidebarRight.openResource(subagentChatAddress(address), {
+        kind: 'subagentchat',
+      })
+    }
+    const onOpenMain = (event: Event): void => {
+      const address = readAddress(event)
+      if (address === null) return
+      ctx.uiWorkspace.openSession(address)
+    }
+    window.addEventListener('avenlo:open-subagent-aside', onOpenAside)
+    window.addEventListener('avenlo:open-subagent-main', onOpenMain)
+    return () => {
+      window.removeEventListener('avenlo:open-subagent-aside', onOpenAside)
+      window.removeEventListener('avenlo:open-subagent-main', onOpenMain)
+    }
+  }, 'ui-subagent: aggregate card bridge')
   ctx.slots.inject(
     'conversation.session.header.lineage',
     () => ctx.slots.register({

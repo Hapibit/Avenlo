@@ -410,6 +410,18 @@ export function RightbarSeat({
     ? () => { syncPresentation({ shown: false, track: false, fullscreen: false }) }
     : undefined, [syncPresentation, active])
 
+  useEffect(() => {
+    if (typeof window === 'undefined' || !active) return
+    window.dispatchEvent(new CustomEvent('avenlo:sidebar-right-state', {
+      detail: { sessionId, open: shown },
+    }))
+    return () => {
+      window.dispatchEvent(new CustomEvent('avenlo:sidebar-right-state', {
+        detail: { sessionId, open: false },
+      }))
+    }
+  }, [active, sessionId, shown])
+
   // The Tab domain is not synced here: the controller adopted this session's
   // store as the runtime minted it and reconciles on the store's own commits,
   // on screen or not.

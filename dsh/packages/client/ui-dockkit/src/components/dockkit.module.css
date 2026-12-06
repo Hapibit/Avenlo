@@ -171,7 +171,7 @@
 }
 
 .tabCell[data-dockkit-host='dock'][data-dockkit-column='0'] > .tabHost {
-  border-left: 0.5px solid var(--dsw-alias-border-l4);
+  border-left: 0.5px solid var(--dsw-alias-border-l3);
 }
 
 .tabHostHeader {
@@ -476,10 +476,11 @@
   background: var(--dsw-alias-interactive-bg-hover);
 }
 
-/* The active chip is the filled tab, in the tag fill; the rest are bare text. */
+/* Avenlo: crisp pill-tab active fill aligned with expanded Codex right sidebar. */
 .tabActive {
   color: var(--dsw-alias-label-primary);
-  background: var(--dsw-alias-markdown-tag);
+  background: var(--dsw-specific-selector);
+  font-weight: 500;
 }
 
 /* A pane's lone unclosable chip is a label, not a choice: no tab, no

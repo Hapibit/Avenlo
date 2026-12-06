@@ -1,8 +1,8 @@
 .checkbox {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 14px;
+  gap: 7px;
+  font-size: 13px;
   line-height: 20px;
   color: var(--dsw-alias-label-primary);
   cursor: pointer;
@@ -10,10 +10,10 @@
 
 .checkbox input {
   flex: 0 0 auto;
-  width: 16px;
-  height: 16px;
+  width: 15px;
+  height: 15px;
   margin: 0;
-  accent-color: var(--dsw-alias-brand-primary);
+  accent-color: var(--dsw-alias-state-business-primary);
   cursor: inherit;
 }
 

@@ -27,6 +27,8 @@ This package lets browser features store a `Blob`, exact bytes, or a `ReadableSt
 
 Mount the package before a consumer that injects `fileUpload`, then call `ctx.fileUpload.upload(sessionId, body, name, signal, onProgress)`. The Session identity addresses both the raw route and generated Remote fallback; callers do not assemble either request.
 
+Features that store an original in a workspace can use `ctx.fileUpload.post({ path, body, signal, onProgress })` with their own document-relative Host route. That route checks the target workspace and returns its own response. Session attachments continue to use `upload()` for a prompt receipt.
+
 ```yaml
 - id: file-upload
   name: '@deepseek-ai/dsh-client-file-upload'

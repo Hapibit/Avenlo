@@ -18,6 +18,7 @@ usePinnedBrowserLanguages('zh-CN')
 afterEach(cleanup)
 
 const HOLES = ['conversation.hero.workspace.directoryFlow', 'sidebar.workspaces.directoryFlow'] as const
+const HEADER_HOLE = 'conversation.session.header.directoryFlow'
 
 const HOME = '/home/u'
 const homeListing: DirectoryListing = {
@@ -52,6 +53,19 @@ function owner(overrides: Partial<DirectoryFlowOwnerProps> = {}): DirectoryFlowO
 }
 
 describe('directory-picker-browse client half', () => {
+  it('fills a Session header occurrence independently of the workspace flows and releases it on disposal', async () => {
+    const b = await bench()
+    const fiber = b.ctx.plugin({ inject: [...inject], apply })
+    await fiber.await()
+    const declareHeader = b.slots.register({
+      name: 'root', children: { [HEADER_HOLE]: { kind: 'single', scope: 'root' } },
+    } as never, () => null)
+    expect(b.slots.entries(HEADER_HOLE).map(entry => entry.component)).toEqual([BrowseDirectoryFlow])
+    await fiber.dispose()
+    expect(b.slots.entries(HEADER_HOLE)).toHaveLength(0)
+    declareHeader()
+  })
+
   it('declares the services it drives', () => {
     expect(inject).toEqual(['slots', 'uiWorkspace', 'locale'])
   })

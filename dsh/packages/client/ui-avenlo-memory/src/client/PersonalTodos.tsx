@@ -1,0 +1,202 @@
+/** 个人待办界面，记录和写入均由桌宠 Host 持有。 */
+import { useEffect, useRef, useState } from 'react'
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
+import { TODO_TEXT_MAX } from '@deepseek-ai/dsh-avenlo-pet/todo-constraints'
+import type { MemoryKey } from './locales.ts'
+import type { PersonalTodo, PersonalTodoActions } from './types.ts'
+import { formatFriendlyMemoryError, isImeComposing } from './ui-helpers.ts'
+import css from './PersonalTodos.module.css'
+
+interface Props { active: boolean; t: (key: MemoryKey) => string; actions?: PersonalTodoActions; refreshKey?: number }
+type Translate = Props['t']
+function localDate(value: number): string {
+  const date = new Date(value), pad = (n: number) => String(n).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+function TodoRow({ item, t, busy, editing, confirmingDelete, onToggle, onEdit, onRequestRemove, onCancelRemove, onConfirmRemove }: {
+  item: PersonalTodo
+  t: Translate
+  busy: boolean
+  editing: boolean
+  confirmingDelete: boolean
+  onToggle: (done: boolean) => void
+  onEdit: () => void
+  onRequestRemove: () => void
+  onCancelRemove: () => void
+  onConfirmRemove: () => void
+}) {
+  const dueAt = item.dueAt
+  const due = dueAt === null ? null : new Date(dueAt).toLocaleString()
+  return <li className={css.row} data-done={item.done} data-editing={editing}>
+    <label className={css.check}>
+      <input type="checkbox" aria-label={`${t('todoComplete')}：${item.text}`} checked={item.done} disabled={busy}
+        onChange={(event) => { onToggle(event.currentTarget.checked) }} />
+      <span className={css.text}>{item.text}</span>
+    </label>
+    <div className={css.rowMeta}>
+      {dueAt !== null && due !== null && (
+        // biome-ignore lint/a11y/useAriaPropsSupportedByRole: preserves accessible due-date label on inline chip.
+        <span
+          className={css.dueChip}
+          data-overdue={!item.done && dueAt < Date.now()}
+          aria-label={`${t('todoDue')}：${due}`}
+          title={`${t('todoDue')}：${due}`}
+        >
+          {due}
+        </span>
+      )}
+      <div className={css.rowActions}>
+        <Button size="sm" variant="outline" className={css.compactAction} disabled={busy} onClick={onEdit}>{t('todoEdit')}</Button>
+        {confirmingDelete ? <>
+          <Button size="sm" variant="ghost" className={`${css.compactAction} ${css.dangerAction}`} disabled={busy} onClick={onConfirmRemove}>{t('confirmRemove')}</Button>
+          <Button size="sm" variant="outline" className={css.compactAction} disabled={busy} onClick={onCancelRemove}>{t('cancelSettings')}</Button>
+        </> : <Button size="sm" variant="ghost" className={`${css.compactAction} ${css.dangerAction}`} disabled={busy} onClick={onRequestRemove}>{t('todoDelete')}</Button>}
+      </div>
+    </div>
+  </li>
+}
+
+/** @param props 待办 Host 回调与页面可见状态。 @returns 同一份个人待办的用户界面。 */
+export function PersonalTodos({ active, t, actions, refreshKey }: Props) {
+  const [items, setItems] = useState<readonly PersonalTodo[]>([])
+  const [state, setState] = useState<'loading' | 'ready' | 'unavailable' | 'error'>('loading')
+  const [text, setText] = useState(''), [due, setDue] = useState(''), [editing, setEditing] = useState<string | null>(null)
+  const [editingVersion, setEditingVersion] = useState<number | null>(null)
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false), [revision, setRevision] = useState(0)
+  const [writeError, setWriteError] = useState<string | null>(null)
+  const composingRef = useRef(false)
+  const shouldRebase = useRef(false)
+  const editingRef = useRef<string | null>(null)
+  editingRef.current = editing
+  const write = useRef<AbortController | null>(null)
+  // biome-ignore lint/correctness/useExhaustiveDependencies: revision/refreshKey trigger reloads; editing uses ref.
+  useEffect(() => {
+    if (!active) return
+    if (!actions || !actions.available()) { setState('unavailable'); return }
+    if (write.current !== null) return
+    const controller = new AbortController()
+    void actions.list(controller.signal).then((value) => {
+      if (controller.signal.aborted || write.current !== null) return
+      setItems(value)
+      setState('ready')
+      const currentEditing = editingRef.current
+      if (currentEditing !== null) {
+        const current = value.find(item => item.id === currentEditing)
+        if (current === undefined) {
+          setWriteError(t('todoGone'))
+          setEditingVersion(null)
+        } else if (shouldRebase.current) setEditingVersion(current.updatedAt)
+      }
+      shouldRebase.current = false
+    }, () => { if (!controller.signal.aborted) setState('error') })
+    return () => { controller.abort() }
+  }, [active, actions, revision, refreshKey, t])
+  // biome-ignore lint/correctness/useExhaustiveDependencies: resets busy state and aborts in-flight write when actions changes.
+  useEffect(() => {
+    setBusy(false)
+    return () => { write.current?.abort(); write.current = null }
+  }, [actions])
+  // biome-ignore lint/correctness/useExhaustiveDependencies: restarts background poll cycle after revision or refreshKey updates.
+  useEffect(() => {
+    if (!active || !actions || state !== 'ready' || busy || editing !== null || text !== '' || due !== '') return
+    let pending: AbortController | undefined
+    const timer = setInterval(() => {
+      if (document.hidden || pending !== undefined) return
+      const controller = new AbortController()
+      pending = controller
+      void actions.list(controller.signal).then((value) => {
+        if (!controller.signal.aborted && write.current === null) setItems(value)
+      }, () => { if (!controller.signal.aborted) setState('error') })
+        .finally(() => { if (pending === controller) pending = undefined })
+    }, 5000)
+    return () => { clearInterval(timer); pending?.abort() }
+  }, [active, actions, state, busy, editing, text, due, revision, refreshKey])
+  const perform = async (task: (signal: AbortSignal) => Promise<void>, reset = false): Promise<void> => {
+    if (!actions || write.current !== null) return
+    const controller = new AbortController(); write.current = controller; setBusy(true); setWriteError(null)
+    try {
+      await task(controller.signal)
+      if (!controller.signal.aborted) {
+        if (reset) { setText(''); setDue(''); setEditing(null); setEditingVersion(null) }
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) setWriteError(formatFriendlyMemoryError(error, t('todoFailure')))
+    } finally {
+      if (write.current === controller) {
+        write.current = null
+        setBusy(false)
+        setRevision(value => value + 1)
+      }
+    }
+  }
+  if (!active) return null
+  if (state === 'unavailable') return <section className={css.card}><p role="status" className={css.status}>{t('todoUnavailable')}</p></section>
+  const pending = items.filter(item => !item.done)
+  const done = items.filter(item => item.done)
+  const toggle = (item: PersonalTodo, value: boolean) => {
+    if (actions) void perform(signal => actions.update(item.id, { done: value }, item.updatedAt, signal))
+  }
+  const edit = (item: PersonalTodo) => { setEditing(item.id); setEditingVersion(item.updatedAt); setText(item.text); setDue(item.dueAt === null ? '' : localDate(item.dueAt)) }
+  const removeItem = (item: PersonalTodo) => {
+    setConfirmDeleteId(null)
+    if (actions) void perform(signal => actions.remove(item.id, item.updatedAt, signal), editing === item.id)
+  }
+  const row = (item: PersonalTodo) => <TodoRow key={item.id} item={item} t={t} busy={busy || state !== 'ready'} editing={editing === item.id}
+    confirmingDelete={confirmDeleteId === item.id}
+    onToggle={(value) => { toggle(item, value) }} onEdit={() => { setConfirmDeleteId(null); edit(item) }}
+    onRequestRemove={() => { setConfirmDeleteId(item.id) }}
+    onCancelRemove={() => { setConfirmDeleteId(null) }}
+    onConfirmRemove={() => { removeItem(item) }} />
+  const clean = text.trim()
+  const tooLong = Array.from(clean).length > TODO_TEXT_MAX
+  const dueAt = due ? new Date(due).getTime() : null
+  const invalid = clean === '' || tooLong || (dueAt !== null && !Number.isFinite(dueAt)) || (editing !== null && editingVersion === null)
+  return <section className={css.card} aria-label={t('todoTab')}>
+    <header className={css.header}><h2>{t('todoTab')}</h2></header>
+    {(state === 'error' || writeError !== null) && <div className={css.alert} role="alert">
+      <div><strong>{t('todoFailure')}</strong><p>{writeError ?? t('todoConflictHint')}</p></div>
+      <div className={css.composerActions}>
+        <Button size="sm" variant="outline" disabled={busy} onClick={() => { shouldRebase.current = true; setWriteError(null); setRevision(value => value + 1) }}>{t('retry')}</Button>
+        {writeError !== null && state !== 'error' && (
+          <Button size="sm" variant="ghost" disabled={busy} onClick={() => { setWriteError(null) }}>{t('close')}</Button>
+        )}
+      </div>
+    </div>}
+    <form className={css.composer} onSubmit={(event) => {
+      event.preventDefault()
+      if (composingRef.current || invalid || !actions || state !== 'ready') return
+      if (editing === null) void perform(signal => actions.add({ text: clean, dueAt }, signal), true)
+      else if (editingVersion !== null) {
+        void perform(signal => actions.update(editing, { text: clean, dueAt }, editingVersion, signal), true)
+      }
+    }}>
+      <label className={css.field}><span>{t('todoText')}</span><input className={css.input} value={text} aria-invalid={tooLong || undefined}
+        onCompositionStart={() => { composingRef.current = true }}
+        onCompositionEnd={() => { composingRef.current = false }}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' && isImeComposing(event)) {
+            event.preventDefault()
+          }
+        }}
+        onChange={(event) => { setText(event.currentTarget.value) }} required /></label>
+      <label className={`${css.field} ${css.dueField}`}><span>{t('todoDue')}</span><input className={`${css.input} ${css.dateInput}`} type="datetime-local" value={due} onChange={(event) => { setDue(event.currentTarget.value) }} /></label>
+      <div className={css.composerActions}>
+        <Button type="submit" variant="primary" disabled={invalid || busy || state !== 'ready'}>{t(editing === null ? 'todoAdd' : 'todoSave')}</Button>
+        {editing !== null && <Button type="button" variant="outline" disabled={busy} onClick={() => { setEditing(null); setEditingVersion(null); setText(''); setDue(''); setWriteError(null) }}>{t('cancel')}</Button>}
+      </div>
+    </form>
+    {tooLong && <p className={css.status} role="alert">{t('todoTooLong').replace('{count}', String(TODO_TEXT_MAX))}</p>}
+    {state === 'loading' && <p role="status" className={css.status}>{t('loading')}</p>}
+    {state === 'ready' && items.length === 0 && <div className={css.empty}><p>{t('todoEmpty')}</p></div>}
+    {pending.length > 0 && <section className={css.group} aria-label={t('lifePending')}>
+      <div className={css.groupHeader}><span className={css.groupLabel}>{t('lifePending')}</span><span className={css.groupCount}>{pending.length}</span></div>
+      <ul className={css.list}>{pending.map(row)}</ul>
+    </section>}
+    {done.length > 0 && <section className={css.group} aria-label={t('lifeDone')}>
+      <div className={css.groupHeader}><span className={css.groupLabel}>{t('lifeDone')}</span><span className={css.groupCount}>{done.length}</span></div>
+      <ul className={css.list}>{done.map(row)}</ul>
+    </section>}
+  </section>
+}

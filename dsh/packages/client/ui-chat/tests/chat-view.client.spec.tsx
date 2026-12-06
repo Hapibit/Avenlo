@@ -2367,13 +2367,29 @@ describe('ChatView', () => {
       '本轮运行失败plugin exploded',
       '本轮运行失败当前请求的额度已用尽QUOTA',
       '本轮运行失败当前请求的额度已用尽ACCOUNT_QUOTA',
-      '任务已停止DSH 进程在本轮完成前退出（例如被强制结束、崩溃或关闭超时），重新启动后本轮已中止。未完成的工具调用结果未知。',
+      '任务已停止Avenlo 进程在本轮完成前退出（例如被强制结束、崩溃或关闭超时），重新启动后本轮已中止。未完成的工具调用结果未知。',
     ])
     // The transient notice is the frame-wide host's job; the failure row keeps
     // neither a recharge affordance nor a toast of its own.
     expect(view.queryByRole('alert')).toBeNull()
     expect(view.queryByRole('dialog')).toBeNull()
     expect(view.queryByRole('button', { name: '去充值' })).toBeNull()
+  })
+
+  it('localizes English transport and timeout failures without exposing raw enum badges while keeping custom short text', () => {
+    const h = makeHarness({ nodes: [
+      user(1, 'try'),
+      { kind: 'turn-error', seq: 2, time: 2_000, turn: 1, step: 0, message: 'socket hang up', code: 'TRANSPORT' },
+      { kind: 'turn-error', seq: 3, time: 3_000, turn: 1, step: 0, message: '连接被重置', code: 'TRANSPORT' },
+      { kind: 'turn-error', seq: 4, time: 4_000, turn: 1, step: 0, message: 'DeepSeek Messages stream idle timeout', code: 'TIMEOUT' },
+    ] })
+    const view = render(<h.ChatView {...h.props} />)
+    const statuses = view.getAllByRole('status')
+    expect(statuses.map(status => status.textContent)).toEqual([
+      '本轮运行失败网络连接或流式传输中断（与模型额度无关），请检查网络或代理设置后重试。',
+      '本轮运行失败连接被重置',
+      '本轮运行失败模型响应超时或流式连接长时间无返回，请稍后重试。',
+    ])
   })
 
   it('renders the max-tokens notice with localized guidance, distinct from turn errors', () => {

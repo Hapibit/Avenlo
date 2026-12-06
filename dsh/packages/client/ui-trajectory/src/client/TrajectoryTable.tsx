@@ -743,12 +743,36 @@ function statusLabel(state: RecordState, t: TrajectoryTranslate): string {
   return t('status.completed')
 }
 
+const TRAJECTORY_TRANSPORT_ERROR_PATTERN = new RegExp(
+  'transport failed|request to .* failed|^fetch failed|^network|could not reach'
+  + '|socket hang up|econnreset|etimedout|econnrefused|eai_again|und_err_|timed out',
+  'iu',
+)
+
 function requestErrorMessage(
   request: Pick<TrajectoryRequestNumber, 'error' | 'errorCode'>,
   t: TrajectoryTranslate,
 ): string | undefined {
   if (request.errorCode === 'AUTH') return t('details.failure.auth')
+  if (request.errorCode === 'ACCOUNT_SIGNED_OUT') return t('details.failure.accountSignedOut')
+  if (request.errorCode === 'ACCOUNT_SIGN_IN_REQUIRED') return t('details.failure.accountSignInRequired')
+  if (request.errorCode === 'QUOTA' || request.errorCode === 'ACCOUNT_QUOTA') return t('details.failure.quota')
   if (request.error === COMPACTION_INTERRUPTED_ERROR) return t('layout.compactionInterrupted')
+  if (request.errorCode === 'INTERRUPTED') return t('details.failure.interrupted')
+  const error = request.error ?? ''
+  if (request.errorCode === 'TRANSPORT' && (
+    error.trim().length === 0
+    || error === 'DeepSeek Messages transport failed'
+    || TRAJECTORY_TRANSPORT_ERROR_PATTERN.test(error)
+  )) {
+    return t('details.failure.transport')
+  }
+  if (request.errorCode === 'TIMEOUT' && (
+    error.trim().length === 0
+    || /\btime(?:d)?\s*out\b|timeout|etimedout/iu.test(error)
+  )) {
+    return t('details.failure.timeout')
+  }
   return request.error
 }
 

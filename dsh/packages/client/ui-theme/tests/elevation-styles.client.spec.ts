@@ -18,7 +18,9 @@ const STROKE_COLOR = '--dsw-elevation-stroke-color'
 /** Shadow-token references that mark a rule as an elevated surface. */
 const ELEVATED_SHADOW = /--dsw-(?:shadow-lv|elevation-)/
 /** Neutral border tokens; the state palette (--dsw-alias-state-*) stays allowed. */
-const NEUTRAL_BORDER = /--dsw-alias-border-/
+const NEUTRAL_BORDER = /--(?:dsw-alias-(?:border-|settings-card-stroke\b)|dsw-static-neutral-|tdag-(?:line|border)\b|dsh-boot-border\b)/
+/** Additional neutral strokes (label tokens or literal colors) when paired with a 1px solid border. */
+const ONE_PX_NEUTRAL_STROKE = /--dsw-alias-label-|#[0-9a-f]{3,8}\b|rgba?\((?![^)]*\/\s*0\s*\))(?![^)]*,\s*0\s*\))/i
 
 const sheetCss = readFileSync(
   fileURLToPath(new URL('../src/styles/gradient-shadow-text.css', import.meta.url)), 'utf8')
@@ -64,7 +66,8 @@ describe('elevation tokens', () => {
       .filter(rule => rule.selectors.includes(selector))
       .flatMap(rule => rule.declarations)
       .findLast(([property]) => property === token)?.[1]
-    expect(value('body')).toBe('rgba(248, 249, 250, 0.58)')
+    // Avenlo: crisp near-opaque light popover fill aligned with Codex light workbench.
+    expect(value('body')).toBe('rgba(255, 255, 255, 0.96)')
     expect(value('body[data-ds-dark-theme]')).toBe('rgba(67, 69, 74, 0.45)')
     expect(value('body', '--dsw-specific-menu')).toBe('var(--dsw-menu-surface-fill)')
     expect(value("html[data-platform='darwin'] body", '--dsw-specific-menu')).toBe('rgba(248, 249, 250, 0.94)')
@@ -193,8 +196,10 @@ function wideNeutralBorders(css: string, exempt: Set<string> = new Set()): strin
   for (const rule of parseRules(css)) {
     for (const [property, value] of rule.declarations) {
       if (!BORDER_EDGE.test(property)) continue
-      if (!value.includes('solid') || !NEUTRAL_BORDER.test(value)) continue
-      if (value.startsWith('0.5px ')) continue
+      if (!/^\d+(?:\.\d+)?px\s+solid\b/.test(value)) continue
+      const isOnePxNeutral = /^1px\s+solid\b/.test(value) && ONE_PX_NEUTRAL_STROKE.test(value)
+      if (!NEUTRAL_BORDER.test(value) && !isOnePxNeutral) continue
+      if (value.startsWith('0.5px ') || value.startsWith('0px ')) continue
       if (rule.selectors.some(selector => exempt.has(selector))) continue
       wide.push(`${rule.selectors.join(', ')} ${property}: ${value}`)
     }
@@ -225,16 +230,26 @@ function wideFilledDividers(css: string): string[] {
 
 describe('neutral solid borders are hairlines', () => {
   /**
-   * Spinner ring tracks, keyed `<basename> <selector>`: the border is the
-   * drawn graphic (a rotating ring), not an outline, so it keeps its width.
+   * Drawn glyphs and legacy reply seams, keyed `<basename> <selector>`, that
+   * intentionally keep their explicit stroke weight.
    */
   const RING_TRACKS = new Set([
     'boot-page.module.css .spinner',
+    'ToolDetails.module.css .pending',
+    'QuestionReplyView.module.css .details',
   ])
 
   it('rejects a wide neutral border and a wide filled divider', () => {
     expect(wideNeutralBorders('.a { border: 1px solid var(--dsw-alias-border-l2); }'))
       .toEqual(['.a border: 1px solid var(--dsw-alias-border-l2)'])
+    expect(wideNeutralBorders('.a { border: 1px solid var(--tdag-line); }'))
+      .toEqual(['.a border: 1px solid var(--tdag-line)'])
+    expect(wideNeutralBorders('.a { border: 1px solid var(--dsw-alias-label-tertiary); }'))
+      .toEqual(['.a border: 1px solid var(--dsw-alias-label-tertiary)'])
+    expect(wideNeutralBorders('.a { border: 1px solid #e6e7eb; }'))
+      .toEqual(['.a border: 1px solid #e6e7eb'])
+    expect(wideNeutralBorders('.a { border: 1px solid transparent; }')).toEqual([])
+    expect(wideNeutralBorders('.a { border: 1px solid var(--dsw-alias-state-error-primary); }')).toEqual([])
     expect(wideNeutralBorders('.a { border: 0.5px solid var(--dsw-alias-border-l2); }')).toEqual([])
     expect(wideFilledDividers('.a { background: var(--dsw-alias-border-l2); height: 1px; }'))
       .toEqual(['.a height: 1px'])

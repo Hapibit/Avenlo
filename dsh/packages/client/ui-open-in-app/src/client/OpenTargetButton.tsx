@@ -31,6 +31,7 @@ export interface OpenTargetButtonProps {
   readonly busy?: boolean
   readonly loading?: boolean
   readonly prominent?: boolean
+  readonly monochromeTriggerIcon?: boolean | undefined
   readonly t: TranslateNS<typeof NS>
   readonly execute: (operation: OpenTargetOperation) => Promise<OpenInAppPathFailure | null>
   readonly refresh?: () => void
@@ -62,6 +63,20 @@ export function useOpenTargetGesture(execute: OpenTargetButtonProps['execute'], 
       }).finally(() => { inFlight.current = false; setPending(false) })
     },
   }
+}
+
+/** Crisp monochrome folder outline used in session header toolbars so compact triggers stay unified with adjacent SVGs. */
+function HeaderDirectoryGlyph({ size = 16 }: { size?: number }): ReactNode {
+  return (
+    <svg width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true">
+      <path
+        d="M3 5.75C3 4.78 3.78 4 4.75 4H7.95C8.4 4 8.83 4.2 9.12 4.55L10.18 5.85H15.25C16.22 5.85 17 6.63 17 7.6V14.25C17 15.22 16.22 16 15.25 16H4.75C3.78 16 3 15.22 3 14.25V5.75Z"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
 }
 
 /** One application image with a per-image fallback, shared by main and menu buttons. */
@@ -105,7 +120,9 @@ export function OpenTargetButton(props: OpenTargetButtonProps): ReactNode {
     ? <span className={css.skeleton} data-open-target-skeleton aria-hidden="true" style={{ width: props.prominent ? 18 : 13, height: props.prominent ? 18 : 13 }} />
     : revealDefault
       ? <IconFolderOpenOutlineRegular size={props.prominent ? 18 : 13} />
-      : <ApplicationIcon key={preferred?.icon} source={preferred?.icon ?? null} size={props.prominent ? 18 : 13} />
+      : props.monochromeTriggerIcon === true && kind === 'directory' && !props.prominent
+        ? <HeaderDirectoryGlyph size={16} />
+        : <ApplicationIcon key={preferred?.icon} source={preferred?.icon ?? null} size={props.prominent ? 18 : 13} />
   return (
     <>
       <Menu
@@ -131,13 +148,19 @@ export function OpenTargetButton(props: OpenTargetButtonProps): ReactNode {
         onSelect={(id) => { run(id === 'reveal' ? { kind: 'reveal' } : { kind: 'application', id: id.slice(4) }) }}
         anchor={(
           <div className={css.split} data-open-target={kind} data-size={props.prominent ? 'large' : 'compact'}
+            data-open={menuOpen && !disabled ? 'true' : undefined}
             data-open-path={kind === 'file' && !props.prominent ? '' : undefined} data-state={disabled ? 'busy' : 'idle'}>
             <Tooltip portal label={primaryLabel} shortcutKeys={props.shortcut?.keys} side="bottom" delayMs={500}>
               <button type="button" className={css.main} disabled={disabled} aria-label={props.prominent ? undefined : primaryLabel}
                 aria-keyshortcuts={props.shortcut?.aria}
                 data-open-path-open={kind === 'file' && !props.prominent ? '' : undefined}
                 data-open-path-unpreviewable={props.prominent ? '' : undefined} onClick={primary}>
-                {icon}{(props.prominent) && (revealDefault ? t('path.reveal') : t('path.open'))}
+                {icon}
+                {props.prominent
+                  ? (revealDefault ? t('path.reveal') : t('path.open'))
+                  : kind === 'directory' && (
+                    <span className={css.compactLabel} aria-hidden="true">{t('path.open')}</span>
+                  )}
               </button>
             </Tooltip>
             {hasMenu && <button

@@ -1,0 +1,297 @@
+/* Dashed region box whose title bar counter-scales against zoom so region names stay readable on the map. */
+.frame {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  border: 1px solid color-mix(in srgb, var(--frame-color, var(--tdag-ink)) 26%, transparent);
+  border-radius: var(--dsw-radius-lg);
+  background: color-mix(in srgb, var(--frame-color, var(--tdag-ink)) 4%, transparent);
+  transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.frameCollapsed {
+  border-width: 1px;
+  border-style: solid;
+  border-radius: var(--dsw-radius-md);
+  background: color-mix(in srgb, var(--frame-color, var(--tdag-ink)) 9%, var(--tdag-card));
+  box-shadow: var(--tdag-shadow);
+}
+
+.hiddenBadge {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 999px;
+  corner-shape: round;
+  background: color-mix(in srgb, var(--frame-color, var(--tdag-ink)) 15%, transparent);
+  color: var(--tdag-ink-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.subgraphBadge {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border: 1px solid color-mix(in srgb, var(--tdag-accent) 42%, transparent);
+  border-radius: 999px;
+  corner-shape: round;
+  background: color-mix(in srgb, var(--tdag-accent) 14%, var(--tdag-card));
+  color: var(--tdag-accent);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.14s ease;
+}
+
+.subgraphBadge:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 1px;
+}
+
+.subgraphBadge:active {
+  transform: scale(0.97);
+}
+
+.selected {
+  box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--tdag-accent) 45%, transparent);
+}
+
+/* Fixed wayfinding palette: each class sets the frame edge/fill color and dot fill. */
+.frameGray {
+  --frame-color: var(--tdag-ink-muted);
+  --frame-dot: color-mix(in srgb, var(--tdag-ink) 34%, transparent);
+}
+
+.frameViolet {
+  --frame-color: var(--tdag-accent);
+  --frame-dot: var(--tdag-accent);
+}
+
+.frameAmber {
+  --frame-color: var(--dsw-alias-state-warn-primary, #d97706);
+  --frame-dot: var(--dsw-alias-state-warn-primary, #d97706);
+}
+
+.frameGreen {
+  --frame-color: var(--dsw-alias-state-success-primary, #059669);
+  --frame-dot: var(--dsw-alias-state-success-primary, #059669);
+}
+
+.frameSky {
+  --frame-color: var(--dsw-alias-state-business-primary, #0284c7);
+  --frame-dot: var(--dsw-alias-state-business-primary, #0284c7);
+}
+
+.frameRose {
+  --frame-color: var(--dsw-alias-state-error-primary, #e11d48);
+  --frame-dot: var(--dsw-alias-state-error-primary, #e11d48);
+}
+
+.titleBar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 14px 7px;
+  border-bottom: 0.5px solid color-mix(in srgb, var(--frame-color, var(--tdag-ink)) 14%, transparent);
+  cursor: grab;
+}
+
+.titleBar:active {
+  cursor: grabbing;
+}
+
+.titleInput {
+  flex: 1;
+  min-width: 96px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--tdag-ink);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  outline: none;
+}
+
+.titleInput::placeholder {
+  color: var(--tdag-ink-faint);
+}
+
+.titleLabel {
+  flex: 1;
+  min-width: 96px;
+  overflow: hidden;
+  color: var(--tdag-ink-muted);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  user-select: none;
+}
+
+.titleLabelPlain {
+  letter-spacing: normal;
+  text-transform: none;
+}
+
+.placeholder {
+  color: var(--tdag-ink-faint);
+  letter-spacing: normal;
+  text-transform: none;
+}
+
+.iconButton {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  corner-shape: round;
+  background: transparent;
+  cursor: pointer;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.iconButton:focus-visible,
+.dot:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 1px;
+}
+
+.carryOn {
+  color: var(--tdag-ink-muted);
+}
+
+.carryOff {
+  color: var(--tdag-ink-faint);
+}
+
+.palette {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 4px;
+}
+
+.dot {
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  border: 0;
+  border-radius: 9999px;
+  corner-shape: round;
+  background: var(--frame-dot);
+  cursor: pointer;
+  transition: transform 0.15s ease;
+}
+
+.dotActive {
+  box-shadow: 0 0 0 1px var(--tdag-card), 0 0 0 2.5px color-mix(in srgb, var(--tdag-ink) 45%, transparent);
+}
+
+.deleteButton {
+  color: var(--tdag-ink-faint);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .iconButton:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+
+  .carryOn:hover {
+    color: var(--tdag-ink);
+  }
+
+  .carryOff:hover {
+    color: var(--tdag-ink-muted);
+  }
+
+  .dot:hover {
+    transform: scale(1.2);
+  }
+
+  .deleteButton:hover {
+    background: var(--dsw-alias-interactive-bg-hover-danger);
+    color: var(--dsw-alias-state-error-primary);
+  }
+
+  .subgraphBadge:hover {
+    background: color-mix(in srgb, var(--tdag-accent) 22%, var(--tdag-card));
+    border-color: var(--tdag-accent);
+  }
+}
+
+.body {
+  flex: 1;
+}
+
+.edgeBottom,
+.edgeLeft,
+.edgeRight {
+  position: absolute;
+  cursor: grab;
+}
+
+.edgeBottom:active,
+.edgeLeft:active,
+.edgeRight:active {
+  cursor: grabbing;
+}
+
+.edgeBottom {
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 10px;
+}
+
+.edgeLeft {
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 10px;
+}
+
+.edgeRight {
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 10px;
+}
+
+.resizeLine {
+  border-color: color-mix(in srgb, var(--tdag-accent) 45%, transparent) !important;
+}
+
+.resizeHandle {
+  width: 10px !important;
+  height: 10px !important;
+  border-radius: 2px !important;
+  background: var(--tdag-accent) !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .frame,
+  .iconButton,
+  .dot,
+  .subgraphBadge {
+    transition: none;
+  }
+
+  .dot:hover {
+    transform: none;
+  }
+}

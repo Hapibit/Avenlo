@@ -7,7 +7,8 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { TabId } from '@deepseek-ai/dsh-client-ui-dockkit'
 import { ImageBody, imageMediaType, type ImageBodyProps } from '../src/client/image/ImageBody.tsx'
 import { en } from '../src/client/image/locales.ts'
-import { createZoomStore, type ZoomState } from '../src/client/zoom/store.ts'
+import { DEFAULT_ZOOM, createZoomStore, type ZoomState } from '../src/client/zoom/store.ts'
+import { ZoomViewport, zoomSurfaceClass } from '../src/client/zoom/ZoomViewport.tsx'
 
 const translations: ReadonlyMap<string, string> = new Map(Object.entries(en))
 let createDescriptor: PropertyDescriptor | undefined
@@ -51,6 +52,9 @@ function props(path = 'asset.png', data: Uint8Array<ArrayBuffer> = new Uint8Arra
     useResource: () => ({ value: undefined }),
     useStore,
     actions: instance.actions,
+    ZoomViewport,
+    zoomSurfaceClass,
+    defaultZoom: DEFAULT_ZOOM,
     retainTab: vi.fn(),
     scrollportRef: vi.fn(),
     t: (key, params) => {

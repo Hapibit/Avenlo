@@ -1063,6 +1063,50 @@ describe('TrajectoryTable', () => {
     expect(screen.getByText('API key is invalid')).toBeTruthy()
   })
 
+  it.each([
+    ['TRANSPORT', 'socket hang up', 'Network or stream transport interrupted (unrelated to quota). Check your connection or proxy and retry.'],
+    ['TRANSPORT', '连接被重置', '连接被重置'],
+    ['TIMEOUT', 'DeepSeek Messages stream idle timeout', 'The model response timed out. Please try again.'],
+    ['QUOTA', 'quota exceeded', 'Request quota exhausted.'],
+    ['ACCOUNT_QUOTA', 'quota exceeded', 'Request quota exhausted.'],
+    ['ACCOUNT_SIGNED_OUT', 'signed out', 'Stopped because you signed out of DeepSeek.'],
+    ['ACCOUNT_SIGN_IN_REQUIRED', 'sign in required', 'Sign in to DeepSeek and ensure the request destination supports account authentication.'],
+  ] as const)('localizes %s request failure appropriately', (errorCode, error, expected) => {
+    const turns: readonly TrajectoryTurnModel[] = [{
+      turn: 1,
+      groups: [{
+        title: 'Step 1',
+        cells: [{
+          index: 1,
+          kind: 'message',
+          text: '',
+          requestOnly: true,
+          isError: true,
+          timeSeconds: 0.1,
+        }],
+      }],
+    }]
+    render(
+      <TrajectoryTable
+        turns={turns}
+        requestNumbers={[{
+          turn: 1,
+          step: 1,
+          seq: 1,
+          group: 'Step 1',
+          number: 1,
+          status: 'error',
+          error,
+          errorCode,
+        }]}
+        {...FOLD_PROPS}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Request #1' }))
+    expect(screen.getByText(expected)).toBeTruthy()
+  })
+
   it('shows the custom role tooltip only from the responsive icon', () => {
     const view = render(<TrajectoryTable turns={TURNS} {...FOLD_PROPS} />)
     const toolTag = view.container.querySelector<HTMLElement>('[data-role-kind="tool"]')

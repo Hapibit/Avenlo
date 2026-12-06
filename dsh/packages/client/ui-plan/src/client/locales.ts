@@ -18,6 +18,8 @@ export const zh = {
   'preview.expired': '临时计划预览已失效，请从仍在等待审批的卡片重新打开。',
   'chip.on.aria': '计划模式已开启，按下关闭',
   'chip.on.title': '计划模式已开启 — 点击关闭（/plan off）',
+  'chip.inherited.aria': '继承自父会话的计划只读限制生效中',
+  'chip.inherited.title': '当前继承自父会话的计划模式只读限制，请在父会话中关闭（/plan off）',
   'chip.exitFailed': '退出计划模式失败',
 } satisfies Record<string, string>
 
@@ -42,5 +44,7 @@ export const en = {
   'preview.expired': 'This temporary plan preview has expired. Reopen it from the pending review card.',
   'chip.on.aria': 'Plan mode on, press to turn off',
   'chip.on.title': 'Plan mode on — click to turn off (/plan off)',
+  'chip.inherited.aria': 'Inherited read-only plan mode from parent session',
+  'chip.inherited.title': 'Inherited read-only plan mode from parent session — turn off in the parent session (/plan off)',
   'chip.exitFailed': 'Failed to exit plan mode',
 } satisfies Record<PlanKey, string>

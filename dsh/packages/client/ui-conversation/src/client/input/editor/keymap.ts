@@ -24,6 +24,8 @@ import type { ArbitrateKey, ArbitrateOutcome } from '../../contract/draft-editor
 
 /** The bar-supplied behavior behind each intercepted gesture. */
 export interface ComposerKeymapHandlers {
+  /** Report composition changes after reconciling the editor's current root. */
+  onCompositionChange?(composing: boolean): void
   /** Keyboard arbitration while the menu is open ('pass' when no pipeline). */
   arbitrate(key: ArbitrateKey, composing: boolean): ArbitrateOutcome
   /** Space adjudication; true = a claim was applied — the keystroke is consumed. */
@@ -64,8 +66,14 @@ export function registerComposerKeymap(editor: LexicalEditor, handlers: Composer
   let composing = false
   let composingUntil = 0
   let rootElement: HTMLElement | null = null
+  let reportedComposing: boolean | undefined
   const syncComposition = (): void => {
-    rootElement?.toggleAttribute('data-composer-composing', composing || editor.isComposing())
+    const active = rootElement !== null && (composing || editor.isComposing())
+    rootElement?.toggleAttribute('data-composer-composing', active)
+    if (active !== reportedComposing) {
+      reportedComposing = active
+      handlers.onCompositionChange?.(active)
+    }
   }
   const onCompositionStart = (): void => {
     composing = true

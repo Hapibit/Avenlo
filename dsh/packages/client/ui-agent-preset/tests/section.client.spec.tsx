@@ -189,6 +189,7 @@ it('keeps a broken card focusable for diagnostics and refuses to select it', () 
 })
 it.each([
   ['standard', en.presetStandardName, 'How it works', 'Fix a bug'],
+  ['super-agent', en.presetSuperAgentName, 'Built on Standard mode', 'Audit and refactor across modules'],
   ['ptc', en.presetPtcName, 'How tools are called', 'Check a set of configuration files'],
   ['minimal', en.presetMinimalName, 'What is included', 'Compare performance on a small bug fix'],
   ['cordis', en.presetCordisName, 'What you can create', 'Add a UI'],

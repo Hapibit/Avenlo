@@ -1,0 +1,73 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/client/ui-avenlo-graph/README.md
+/:
+  en: 82106d8f95688dfa
+  zh: 80fd5de76f8bcc37
+/deepseek-ai-dsh-client-ui-avenlo-graph:
+  en: c91e2b992d3486b1
+  zh: e1b29676f5a85572
+/deepseek-ai-dsh-client-ui-avenlo-graph/summary:
+  en: b0324cd6107c6db8
+  zh: ffceed13da17b65f
+/deepseek-ai-dsh-client-ui-avenlo-graph/table-of-contents:
+  en: d152484eb41ac6b4
+  zh: 09388d293f9be9cb
+/deepseek-ai-dsh-client-ui-avenlo-graph/use-this-package:
+  en: d87a85f709a8e2f7
+  zh: 5f350bb08ee899de
+/deepseek-ai-dsh-client-ui-avenlo-graph/use-this-package/when-to-choose-it:
+  en: 3450e877897e99d0
+  zh: 1c71610ebf168246
+/deepseek-ai-dsh-client-ui-avenlo-graph/use-this-package/minimal-configuration:
+  en: dd6556c665d0477c
+  zh: 73e1964f54d71de0
+/deepseek-ai-dsh-client-ui-avenlo-graph/use-this-package/editing-inspector-and-persistence:
+  en: 21eb19bf17c120b9
+  zh: 03c08aee2a3c2549
+/deepseek-ai-dsh-client-ui-avenlo-graph/understand-the-implementation:
+  en: 42b15ac6321706aa
+  zh: 4ed0861911abaf5d
+/deepseek-ai-dsh-client-ui-avenlo-graph/understand-the-implementation/design-concept:
+  en: 0cea147d69958d49
+  zh: 727d157b0fdf2a7c
+/deepseek-ai-dsh-client-ui-avenlo-graph/understand-the-implementation/source-map:
+  en: 03d40a2f11f0b2cb
+  zh: f45530439caae04a
+/deepseek-ai-dsh-client-ui-avenlo-graph/further-exploration:
+  en: ef592b31daa240b5
+  zh: 90953fbbbee535f1
+/deepseek-ai-dsh-client-ui-avenlo-graph/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-client-ui-avenlo-graph/model-experience/synchronized-graph-selection:
+  en: e39918f118395517
+  zh: 8ffe1358a8fed422
+/deepseek-ai-dsh-client-ui-avenlo-graph/model-experience/synchronized-graph-selection/what-the-model-sees:
+  en: 74aa15bcc8ae288f
+  zh: 8c3e5fa0f7a85aaf
+/deepseek-ai-dsh-client-ui-avenlo-graph/model-experience/synchronized-graph-selection/token-effect:
+  en: c21220d621d2b63a
+  zh: 8e4cfe8821a0a944
+/deepseek-ai-dsh-client-ui-avenlo-graph/model-experience/synchronized-graph-selection/kv-cache-effect:
+  en: da4388cb09b7b49c
+  zh: 952c0768a899cdc8
+/deepseek-ai-dsh-client-ui-avenlo-graph/model-experience/user-initiated-ask-and-send-actions:
+  en: d2635c0ddf551694
+  zh: f03b4cacd0bf3c4f
+/deepseek-ai-dsh-client-ui-avenlo-graph/model-experience/user-initiated-ask-and-send-actions/what-the-model-sees:
+  en: db1993eeca4199f7
+  zh: 2f5c22db4ddb22cc
+/deepseek-ai-dsh-client-ui-avenlo-graph/model-experience/user-initiated-ask-and-send-actions/token-effect:
+  en: c410b260bd52346b
+  zh: 3965089a5adc9004
+/deepseek-ai-dsh-client-ui-avenlo-graph/model-experience/user-initiated-ask-and-send-actions/kv-cache-effect:
+  en: 5d054eb30ad5888a
+  zh: c00454be8290e33b
+/deepseek-ai-dsh-client-ui-avenlo-graph/known-limitations-and-deferred-work:
+  en: 4342f1a35ea1f8fb
+  zh: ac56356dd61bddbd
+/deepseek-ai-dsh-client-ui-avenlo-graph/known-limitations-and-deferred-work/dev-note:
+  en: 20460b5c85167ae5
+  zh: c04a8bb24580ab29

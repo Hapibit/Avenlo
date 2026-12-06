@@ -136,7 +136,10 @@ describe('MarkdownBody', () => {
       '---', '', '# Body',
     ].join('\n')
     const view = render(<MarkdownBody {...props(content([text], true))} />)
-    const fields = await vi.waitUntil(() => view.container.querySelector('[data-document-frontmatter] dl'))
+    // Resolve the real lazy import before asserting the markup instead of timing Vitest's transform.
+    await act(async () => { await import('../src/client/markdown/frontmatter-fields.tsx') })
+    const fields = view.container.querySelector('[data-document-frontmatter] dl')
+    if (fields === null) throw new Error('The frontmatter fields did not render after their module loaded')
     expect([...fields.querySelectorAll('dt')].map(node => node.textContent))
       .toEqual(['name', 'description', 'metadata', 'anchor', 'copy', 'license', 'version', 'beta', '1', 'orphan'])
     expect([...fields.querySelectorAll('dd')].map(node => node.textContent)).toEqual([
@@ -160,7 +163,9 @@ describe('MarkdownBody', () => {
 
   it('collapses frontmatter without content and keeps an unterminated opening rule as Markdown', async () => {
     const view = render(<MarkdownBody {...props(content(['---\nname: pdf\n---\nBody.'], true))} />)
-    const block = await vi.waitUntil(() => view.container.querySelector('[data-document-frontmatter]:has(dl)'))
+    await act(async () => { await import('../src/client/markdown/frontmatter-fields.tsx') })
+    const block = view.container.querySelector('[data-document-frontmatter]:has(dl)')
+    if (block === null) throw new Error('The frontmatter block did not render after its module loaded')
     view.rerender(<MarkdownBody {...props(content(['---\n# comment\n---\nBody.'], true))} />)
     expect(view.container.querySelector('[data-document-frontmatter]')).toBe(block)
     expect(block.childElementCount).toBe(0)

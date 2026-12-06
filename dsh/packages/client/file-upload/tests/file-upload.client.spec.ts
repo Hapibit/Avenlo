@@ -212,6 +212,25 @@ describe('file upload worker body', () => {
 })
 
 describe('file upload service', () => {
+  it('sends a workspace upload only to a document-relative Host route', async () => {
+    const fetch = vi.fn(() => Promise.resolve(new Response('saved', { status: 200 })))
+    ;(globalThis as UploadGlobal).__DSH_FILE_UPLOAD__ = { fetch }
+    const ctx = new Context()
+    const fiber = ctx.plugin(FileUploadRuntime)
+    await fiber
+    try {
+      const body = new Blob(['sample'])
+      await expect(ctx.fileUpload.post({ path: 'https://example.invalid/upload', body }))
+        .rejects.toThrow(/document-relative/u)
+      expect(fetch).not.toHaveBeenCalled()
+      const path = 'api/avenlo/knowledge/upload?workspaceId=test&name=sample.md'
+      await expect(ctx.fileUpload.post({ path, body })).resolves.toEqual({ status: 200, body: 'saved' })
+      expect(fetch).toHaveBeenCalledWith(path, { method: 'POST', body })
+    } finally {
+      await fiber.dispose()
+    }
+  })
+
   it('uses a page-owned Host fetch for Blob and ReadableStream bodies', async () => {
     const fetch = vi.fn((_url: string | URL, _init?: RequestInit) =>
       Promise.resolve(new Response('accepted', { status: 202 })))

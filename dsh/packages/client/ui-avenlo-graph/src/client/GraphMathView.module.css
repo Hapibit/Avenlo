@@ -1,0 +1,123 @@
+/* Interactive mathematical visualization card inside GraphNodeView. */
+.root {
+  margin-top: 8px;
+  padding: 8px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--tdag-surface);
+  --math-grid: color-mix(in srgb, var(--tdag-ink) 9%, transparent);
+  --math-axis: color-mix(in srgb, var(--tdag-ink) 42%, transparent);
+  --math-ghost: color-mix(in srgb, var(--tdag-ink) 18%, transparent);
+  --math-curve-a: #2563eb;
+  --math-curve-b: #e11d48;
+  --math-curve-c: #059669;
+  --math-curve-d: #d97706;
+  --math-area: rgba(37, 99, 235, 0.16);
+}
+
+:global(body[data-ds-dark-theme]) .root {
+  --math-grid: color-mix(in srgb, var(--tdag-ink) 12%, transparent);
+  --math-axis: color-mix(in srgb, var(--tdag-ink) 48%, transparent);
+  --math-ghost: color-mix(in srgb, var(--tdag-ink) 22%, transparent);
+  --math-curve-a: #60a5fa;
+  --math-curve-b: #fb7185;
+  --math-curve-c: #34d399;
+  --math-curve-d: #fbbf24;
+  --math-area: rgba(96, 165, 250, 0.22);
+}
+
+.svgWrap {
+  position: relative;
+  width: 100%;
+  border-radius: var(--dsw-radius-xs);
+  overflow: hidden;
+  background: color-mix(in srgb, var(--tdag-card) 78%, transparent);
+}
+
+.svgCanvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  user-select: none;
+  touch-action: none;
+}
+
+.canvas3d {
+  display: block;
+  width: 100%;
+  height: 186px;
+  cursor: grab;
+  border-radius: var(--dsw-radius-xs);
+  background: color-mix(in srgb, var(--tdag-card) 82%, transparent);
+  touch-action: none;
+}
+
+.canvas3d:active {
+  cursor: grabbing;
+}
+
+.formulaRow {
+  margin-bottom: 6px;
+  font-size: 12.5px;
+  color: var(--tdag-ink);
+  overflow-x: auto;
+}
+
+.metaRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--tdag-ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  corner-shape: round;
+  background: color-mix(in srgb, var(--tdag-ink) 7%, transparent);
+  color: var(--tdag-ink);
+}
+
+.sliders {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 7px;
+  padding-top: 6px;
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+}
+
+.sliderRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--tdag-ink-muted);
+}
+
+.sliderLabel {
+  flex: none;
+  min-width: 48px;
+  color: var(--tdag-ink);
+  font-weight: 500;
+}
+
+.sliderInput {
+  flex: 1 1 auto;
+  min-width: 0;
+  accent-color: var(--tdag-accent);
+  cursor: pointer;
+}
+
+.sliderVal {
+  flex: none;
+  min-width: 36px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}

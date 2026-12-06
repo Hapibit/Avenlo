@@ -90,4 +90,15 @@ describe('composer control row measurement', () => {
     await Promise.resolve()
     expect(row.hasAttribute('data-model-compact')).toBe(false)
   })
+
+  it('uses scrollWidth when an unwrapped group overflows its flex container width', () => {
+    const { row, tools, sizes, resize } = fixture()
+    sizes.row = 420
+    sizes.tools = 140
+    sizes.trailing = 200
+    Object.defineProperty(tools, 'scrollWidth', { configurable: true, value: 230 })
+    resize()
+    expect(row.hasAttribute('data-model-compact')).toBe(true)
+    expect(row.hasAttribute('data-measuring-row')).toBe(false)
+  })
 })

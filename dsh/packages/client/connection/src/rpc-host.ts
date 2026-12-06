@@ -27,6 +27,7 @@ import type {
   ConnectionRpcFailure,
   ConnectionRpcHandler,
   ConnectionRpcResult,
+  BrowserHttpRpcTicket,
   ConnectionRequestRejection,
   ConnectionTrustRequest,
   HostConnectionHandle,
@@ -44,7 +45,31 @@ interface PeerRecord {
 
 interface ConnectionRpcInterceptor {
   readonly matches: ConnectionRpcEndpointMatcher
-  readonly fetchHandler: ConnectionFetchHandler
+  readonly fetchHandler: ConnectionRpcFetchHandler
+}
+
+interface BrowserHttpCarrier {
+  readonly request: Request
+  readonly peer: PeerScope
+  readonly routeActive: () => boolean
+}
+
+interface IssuedBrowserHttpRpc {
+  readonly ticket: BrowserHttpRpcTicket
+  readonly revoke: () => void
+}
+
+type BrowserHttpTicketIssuer = (
+  carrier: BrowserHttpCarrier, request: Request, peer: PeerScope, endpoint: string, payload: unknown,
+) => IssuedBrowserHttpRpc | undefined
+
+interface ConnectionRpcFetchHandler extends ConnectionFetchHandler {
+  dispatch(request: Request, peer: PeerScope, carrier?: BrowserHttpCarrier): Promise<Response>
+}
+
+interface BrowserHttpRouteOptions {
+  readonly maxRequestBodyBytes: number
+  readonly assertCapacity: (ctx: Context) => void
 }
 
 interface RegisteredFetchRoute {
@@ -75,6 +100,8 @@ export class HostConnectionService extends Service implements HostConnectionHand
   private disposed = false
   private readonly interceptors = new Map<string, ConnectionRpcInterceptor>()
   private readonly fetchRoutes = new Map<string, RegisteredFetchRoute>()
+  private readonly issueBrowserHttpRpc: BrowserHttpTicketIssuer
+  readonly claimBrowserHttpRpc: NonNullable<HostConnectionHandle['claimBrowserHttpRpc']>
 
   readonly allowsRemoteAuthorities: boolean
 
@@ -83,15 +110,51 @@ export class HostConnectionService extends Service implements HostConnectionHand
    * @param ctx - owning Connection plugin context.
    * @param trustedHosts - deployment authorities accepted by the Host/Origin fence.
    * @param browserAuth - process token and persistent browser-session owner.
+   * @param http - optional authenticated HTTP route and its body-capacity check.
    */
   constructor(
     ctx: Context,
     private readonly trustedHosts: readonly string[],
     private readonly browserAuth: BrowserAuth,
+    http?: BrowserHttpRouteOptions,
   ) {
     super(ctx, 'connection')
     this.owner = ctx
     this.browserPeer = new Peer(ctx, { principal: { kind: 'owner' } })
+    const carriers = new WeakSet<BrowserHttpCarrier>()
+    const tickets = new WeakMap<BrowserHttpRpcTicket, {
+      readonly endpoint: string
+      readonly payload: unknown
+      readonly signal: AbortSignal
+      readonly peer: PeerScope
+      readonly live: () => boolean
+    }>()
+    this.issueBrowserHttpRpc = (carrier, request, peer, endpoint, payload) => {
+      const live = (): boolean => carriers.has(carrier) && !this.disposed && carrier.routeActive()
+        && !request.signal.aborted && !peer.signal.aborted
+      if (carrier.request !== request || carrier.peer !== peer || peer !== this.browserPeer || !live()) return undefined
+      const ticket = {} as BrowserHttpRpcTicket
+      tickets.set(ticket, { endpoint, payload, signal: request.signal, peer, live })
+      return { ticket, revoke: () => { tickets.delete(ticket) } }
+    }
+    this.claimBrowserHttpRpc = (ticket, endpoint, payload, signal, peer) => {
+      const record = tickets.get(ticket)
+      if (record === undefined) return undefined
+      tickets.delete(ticket)
+      if (record.endpoint !== endpoint || record.payload !== payload || record.signal !== signal
+        || record.peer !== peer || !record.live()) return undefined
+      return record.live
+    }
+    const dispatchBrowserHttp = async (request: Request, peer: PeerScope, routeActive: () => boolean): Promise<Response> => {
+      if (peer !== this.browserPeer) return this.dispatchShared(API_PATH, request, peer)
+      const carrier: BrowserHttpCarrier = { request, peer, routeActive }
+      carriers.add(carrier)
+      try {
+        return await this.dispatchShared(API_PATH, request, peer, carrier)
+      } finally {
+        carriers.delete(carrier)
+      }
+    }
     ctx.effect(() => async () => {
       this.disposed = true
       const peers = [this.browserPeer, ...Array.from(this.peers.values(), record => record.peer)]
@@ -99,6 +162,43 @@ export class HostConnectionService extends Service implements HostConnectionHand
       await Promise.all(peers.map(peer => peer.dispose()))
     }, 'client-connection: Peer scopes')
     this.allowsRemoteAuthorities = trustedHosts.some(isRemoteAuthority)
+    if (http !== undefined) {
+      ctx.inject(['webServer'], (webCtx) => {
+        http.assertCapacity(webCtx)
+        const fetchHandler = this.createSharedFetchHandler(API_PATH)
+        let routeActive = false
+        const route: WebRoute = {
+          kind: 'prefix',
+          path: API_PATH,
+          handler: async (req, res) => {
+            const admission = this.admit(req)
+            if ('rejection' in admission) {
+              res.writeHead(admission.rejection)
+              res.end(admission.rejection === 401 ? 'unauthorized' : 'forbidden')
+              return
+            }
+            let dispatched = false
+            const handler: ConnectionFetchHandler = admission.peer === this.browserPeer
+              ? {
+                requestBodyMode: request => fetchHandler.requestBodyMode(request),
+                fetch: (request, peer) => {
+                  if (dispatched) return fetchHandler.fetch(request, peer)
+                  dispatched = true
+                  return dispatchBrowserHttp(request, peer, () => routeActive)
+                },
+              }
+              : fetchHandler
+            await webCtx.waterfall('connection/request', req, res,
+              () => bridge(req, res, handler, admission.peer, http.maxRequestBodyBytes))
+          },
+        }
+        webCtx.effect(() => {
+          const release = webCtx.webServer.register(route)
+          routeActive = true
+          return () => { routeActive = false; release() }
+        }, 'client-connection: /api route')
+      })
+    }
   }
 
   /** Generic channel registry scoped to the Context reading this service. */
@@ -212,23 +312,28 @@ export class HostConnectionService extends Service implements HostConnectionHand
         const route = this.fetchRoutes.get(url.pathname)
         return route?.methods.has(method) === true ? route.requestBody : 'buffered'
       },
-      fetch: (request, peer) => {
-        const pathname = new URL(request.url).pathname
-        const route = this.fetchRoutes.get(pathname)
-        if (route?.methods.has(request.method) === true) {
-          // Exact routes bypass Gateway access checks, so only the owner reaches them.
-          // oxlint-disable-next-line typescript/no-unnecessary-condition -- other packages merge non-owner kinds into PrincipalMap.
-          if (peer.principal.kind !== 'owner') return Promise.resolve(new Response('forbidden', { status: 403 }))
-          return route.fetch(request)
-        }
-        const endpoint = endpointFromPath(channel, pathname)
-        const interceptor = this.interceptors.get(channel)
-        if (endpoint === undefined || interceptor === undefined || !interceptor.matches(endpoint)) {
-          return Promise.resolve(new Response('not found', { status: 404 }))
-        }
-        return interceptor.fetchHandler.fetch(request, peer)
-      },
+      fetch: (request, peer) => this.dispatchShared(channel, request, peer),
     }
+  }
+
+  /** Dispatch a shared request without exposing the HTTP carrier to exact routes. */
+  private dispatchShared(
+    channel: '/api', request: Request, peer: PeerScope, carrier?: BrowserHttpCarrier,
+  ): Promise<Response> {
+    const pathname = new URL(request.url).pathname
+    const route = this.fetchRoutes.get(pathname)
+    if (route?.methods.has(request.method) === true) {
+      // Exact routes bypass Gateway access checks, so only the owner reaches them.
+      // oxlint-disable-next-line typescript/no-unnecessary-condition -- other packages merge non-owner kinds into PrincipalMap.
+      if (peer.principal.kind !== 'owner') return Promise.resolve(new Response('forbidden', { status: 403 }))
+      return route.fetch(request)
+    }
+    const endpoint = endpointFromPath(channel, pathname)
+    const interceptor = this.interceptors.get(channel)
+    if (endpoint === undefined || interceptor === undefined || !interceptor.matches(endpoint)) {
+      return Promise.resolve(new Response('not found', { status: 404 }))
+    }
+    return interceptor.fetchHandler.dispatch(request, peer, carrier)
   }
 
   private registerFetchRoute(
@@ -287,7 +392,7 @@ export class HostConnectionService extends Service implements HostConnectionHand
     }
     const interceptor: ConnectionRpcInterceptor = {
       matches,
-      fetchHandler: rpcFetchHandler(channel, handler),
+      fetchHandler: rpcFetchHandler(channel, handler, (...args) => this.issueBrowserHttpRpc(...args)),
     }
     return owner.effect(() => {
       if (this.interceptors.has(channel)) {
@@ -304,47 +409,56 @@ export class HostConnectionService extends Service implements HostConnectionHand
 function rpcFetchHandler(
   channel: string,
   handler: ConnectionRpcHandler,
-): ConnectionFetchHandler {
+  issueBrowserHttpRpc?: BrowserHttpTicketIssuer,
+): ConnectionRpcFetchHandler {
+  const dispatch = async (request: Request, peer: PeerScope, carrier?: BrowserHttpCarrier): Promise<Response> => {
+    const endpoint = endpointFromPath(channel, new URL(request.url).pathname)
+    if (request.method !== 'POST' || endpoint === undefined) {
+      return new Response('not found', { status: 404 })
+    }
+
+    const mediaType = request.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase()
+    if (mediaType !== 'application/json') {
+      return new Response('content type must be application/json', { status: 415 })
+    }
+
+    let body: unknown
+    try {
+      body = await request.json()
+    } catch {
+      return new Response('body is not JSON', { status: 400 })
+    }
+
+    const envelope = clientRequestSchema.safeParse(body)
+    if (!envelope.success) {
+      return invalidEnvelopeResponse(body, envelope.error.issues)
+    }
+    const message: ClientRequest = envelope.data
+    if (message.method !== endpoint) {
+      return errorResponse(message.rpcId, {
+        code: 'gateway/bad-request',
+        message: `method ${JSON.stringify(message.method)} does not match endpoint ${JSON.stringify(endpoint)}`,
+        details: { issues: [] },
+      })
+    }
+
+    let issued: IssuedBrowserHttpRpc | undefined
+    try {
+      issued = carrier === undefined ? undefined : issueBrowserHttpRpc?.(carrier, request, peer, endpoint, message.payload)
+      const result = issued === undefined
+        ? await handler(endpoint, message.payload, request.signal, peer)
+        : await handler(endpoint, message.payload, request.signal, peer, issued.ticket)
+      return fullResponse(message.rpcId, result)
+    } catch (error) {
+      return new Response(`handler failure: ${String(error)}`, { status: 500 })
+    } finally {
+      issued?.revoke()
+    }
+  }
   return {
     requestBodyMode: () => 'buffered',
-    async fetch(request: Request, peer: PeerScope): Promise<Response> {
-      const endpoint = endpointFromPath(channel, new URL(request.url).pathname)
-      if (request.method !== 'POST' || endpoint === undefined) {
-        return new Response('not found', { status: 404 })
-      }
-
-      const mediaType = request.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase()
-      if (mediaType !== 'application/json') {
-        return new Response('content type must be application/json', { status: 415 })
-      }
-
-      let body: unknown
-      try {
-        body = await request.json()
-      } catch {
-        return new Response('body is not JSON', { status: 400 })
-      }
-
-      const envelope = clientRequestSchema.safeParse(body)
-      if (!envelope.success) {
-        return invalidEnvelopeResponse(body, envelope.error.issues)
-      }
-      const message: ClientRequest = envelope.data
-      if (message.method !== endpoint) {
-        return errorResponse(message.rpcId, {
-          code: 'gateway/bad-request',
-          message: `method ${JSON.stringify(message.method)} does not match endpoint ${JSON.stringify(endpoint)}`,
-          details: { issues: [] },
-        })
-      }
-
-      try {
-        const result = await handler(endpoint, message.payload, request.signal, peer)
-        return fullResponse(message.rpcId, result)
-      } catch (error) {
-        return new Response(`handler failure: ${String(error)}`, { status: 500 })
-      }
-    },
+    fetch: (request, peer) => dispatch(request, peer),
+    dispatch,
   }
 }
 

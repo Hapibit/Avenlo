@@ -1,0 +1,46 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/client/ui-avenlo-pet/README.md
+/:
+  en: c98d0583d03aa812
+  zh: ff6a468636ddd944
+/deepseek-ai-dsh-client-ui-avenlo-pet:
+  en: aa91e89be965015d
+  zh: 380021294dcccfc8
+/deepseek-ai-dsh-client-ui-avenlo-pet/summary:
+  en: 5717869c4463897f
+  zh: f5a0c934fedff8f0
+/deepseek-ai-dsh-client-ui-avenlo-pet/table-of-contents:
+  en: d152484eb41ac6b4
+  zh: 09388d293f9be9cb
+/deepseek-ai-dsh-client-ui-avenlo-pet/use-this-package:
+  en: 72ad66782905b858
+  zh: 56b6fe2c110c798c
+/deepseek-ai-dsh-client-ui-avenlo-pet/understand-the-implementation:
+  en: 945094539c9daff5
+  zh: a0ec8725a485456b
+/deepseek-ai-dsh-client-ui-avenlo-pet/further-exploration:
+  en: 2d1f66cbf30888be
+  zh: 970071c6566a2f6c
+/deepseek-ai-dsh-client-ui-avenlo-pet/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-client-ui-avenlo-pet/model-experience/settings-controls-and-pet-carrier-interactions:
+  en: 2704df84f6e80ab8
+  zh: 736dc57e95e2927c
+/deepseek-ai-dsh-client-ui-avenlo-pet/model-experience/settings-controls-and-pet-carrier-interactions/what-the-model-sees:
+  en: 53e751662cd02c59
+  zh: a5918eec91964baa
+/deepseek-ai-dsh-client-ui-avenlo-pet/model-experience/settings-controls-and-pet-carrier-interactions/token-effect:
+  en: 2911579c178a20cb
+  zh: 6ff706c704fddc0f
+/deepseek-ai-dsh-client-ui-avenlo-pet/model-experience/settings-controls-and-pet-carrier-interactions/kv-cache-effect:
+  en: 978d875e280a3de1
+  zh: e5126321007aa957
+/deepseek-ai-dsh-client-ui-avenlo-pet/known-limitations-and-deferred-work:
+  en: d7bf8d8944adbf1f
+  zh: a6c05d27072ed466
+/deepseek-ai-dsh-client-ui-avenlo-pet/known-limitations-and-deferred-work/dev-note:
+  en: e67f633dc6fe7773
+  zh: 3bb0c20c93f16f98

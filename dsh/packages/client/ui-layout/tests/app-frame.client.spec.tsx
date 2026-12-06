@@ -326,9 +326,12 @@ describe('AppFrame normal width concessions', () => {
 
   it('uses the post-collapse left rail to permit a narrow first opening', () => {
     frameWidth = 800
-    const { frame, instance, rightOwner } = mountFrame()
+    const { frame, instance, rightOwner, sidebarOwner } = mountFrame()
     act(() => { instance.actions.toggleSidebar() })
-    expect(tracks(frame)).toEqual([280, 0])
+    // Previously asserted tracks(frame) === [280, 0] when narrow expansion squeezed center;
+    // narrow expansion now renders as an overlay drawer so the grid track stays at the 56px rail.
+    expect(tracks(frame)).toEqual([56, 0])
+    expect(sidebarOwner()).toEqual({ collapsed: false, width: 280 })
     expect(rightOwner()).toEqual({ width: 344, viewportWidth: 800, canShow: true })
     act(() => { instance.actions.openRightbar(true, false) })
     expect(tracks(frame)).toEqual([56, 360])
@@ -351,16 +354,20 @@ describe('AppFrame normal width concessions', () => {
   })
 
   it('auto-collapses only below 1024px and preserves the wide sidebar preference', () => {
-    const { frame, instance } = mountFrame()
+    const { frame, instance, sidebarOwner } = mountFrame()
     act(() => { instance.actions.setSidebar(400) })
     resize(1024)
     expect(tracks(frame)[0]).toBe(400)
     resize(1023)
     expect(tracks(frame)[0]).toBe(56)
     act(() => { instance.actions.toggleSidebar() })
-    expect(tracks(frame)[0]).toBe(400)
+    // Previously asserted tracks(frame)[0] === 400 when narrow expansion widened the grid track;
+    // the drawer overlay now receives the 400px width while the grid column stays at 56px.
+    expect(tracks(frame)[0]).toBe(56)
+    expect(sidebarOwner()).toEqual({ collapsed: false, width: 400 })
     resize(980)
-    expect(tracks(frame)[0]).toBe(400)
+    expect(tracks(frame)[0]).toBe(56)
+    expect(sidebarOwner()).toEqual({ collapsed: false, width: 400 })
     act(() => { instance.actions.toggleSidebar() })
     expect(tracks(frame)[0]).toBe(56)
     resize(1920)
@@ -368,12 +375,164 @@ describe('AppFrame normal width concessions', () => {
   })
 
   it('re-expands a wide-closed sidebar at the default width while narrow', () => {
-    const { frame, instance } = mountFrame()
+    const { frame, instance, sidebarOwner } = mountFrame()
     act(() => { instance.actions.toggleSidebar() })
     resize(980)
     act(() => { instance.actions.toggleSidebar() })
-    expect(tracks(frame)[0]).toBe(280)
+    // Previously asserted tracks(frame)[0] === 280; narrow expansion now opens as a 280px drawer over the 56px rail track.
+    expect(tracks(frame)[0]).toBe(56)
+    expect(sidebarOwner()).toEqual({ collapsed: false, width: 280 })
     expect(instance.getSnapshot().layoutInfo.sidebar).toBe(0)
+  })
+
+  it('opens the left sidebar at 390px as an overlay drawer with backdrop without squeezing center', () => {
+    frameWidth = 390
+    const { frame, instance, sidebarOwner } = mountFrame()
+    expect(tracks(frame)).toEqual([56, 0])
+    expect(sidebarOwner()).toEqual({ collapsed: true, width: 56 })
+    expect(frame.querySelector('[data-sidebar-backdrop]')).toBeNull()
+    expect(frame.dataset.sidebarOverlay).toBeUndefined()
+
+    act(() => { instance.actions.toggleSidebar() })
+    expect(tracks(frame)).toEqual([56, 0])
+    expect(sidebarOwner()).toEqual({ collapsed: false, width: 280 })
+    expect(frame.dataset.sidebarOverlay).toBe('true')
+    expect(frame.dataset.sidebarCollapsed).toBeUndefined()
+    expect(frame.querySelector('[data-sidebar-drawer="true"]')).not.toBeNull()
+    expect(frame.querySelector('[data-sidebar-backdrop]')).not.toBeNull()
+    expect(frame.querySelector('[data-side="sidebar"]')).toBeNull()
+
+    // Clamps saved desktop widths (e.g. 420px) to the 390px viewport so the drawer never overflows.
+    act(() => { instance.actions.setSidebar(420) })
+    expect(sidebarOwner()).toEqual({ collapsed: false, width: 390 })
+    expect(frame.querySelector<HTMLElement>('[data-sidebar-drawer="true"]')?.style.width).toBe('390px')
+  })
+
+  it('closes the narrow overlay drawer on backdrop click or unmodified Escape', () => {
+    frameWidth = 390
+    const { frame, instance } = mountFrame()
+    act(() => { instance.actions.toggleSidebar() })
+    const backdrop = frame.querySelector<HTMLElement>('[data-sidebar-backdrop]')
+    expect(backdrop).not.toBeNull()
+    act(() => { backdrop!.click() })
+    expect(instance.getSnapshot().layoutInfo.narrowExpanded).toBe(false)
+    expect(frame.querySelector('[data-sidebar-backdrop]')).toBeNull()
+
+    act(() => { instance.actions.toggleSidebar() })
+    expect(frame.querySelector('[data-sidebar-backdrop]')).not.toBeNull()
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    })
+    expect(instance.getSnapshot().layoutInfo.narrowExpanded).toBe(false)
+    expect(frame.querySelector('[data-sidebar-backdrop]')).toBeNull()
+  })
+
+  it.each([
+    { label: 'non-Escape key', init: { key: 'Enter' } },
+    { label: 'defaultPrevented Escape', init: { key: 'Escape', cancelable: true }, preventDefault: true },
+    { label: 'IME composing Escape', init: { key: 'Escape', isComposing: true } },
+    { label: 'repeated Escape', init: { key: 'Escape', repeat: true } },
+    { label: 'Shift+Escape', init: { key: 'Escape', shiftKey: true } },
+    { label: 'Ctrl+Escape', init: { key: 'Escape', ctrlKey: true } },
+    { label: 'Alt+Escape', init: { key: 'Escape', altKey: true } },
+    { label: 'Meta+Escape', init: { key: 'Escape', metaKey: true } },
+  ])('keeps the narrow overlay drawer open on $label', ({ init, preventDefault }) => {
+    frameWidth = 390
+    const { frame, instance } = mountFrame()
+    act(() => { instance.actions.toggleSidebar() })
+    const event = new KeyboardEvent('keydown', { bubbles: true, ...init })
+    if (preventDefault) event.preventDefault()
+    act(() => { document.dispatchEvent(event) })
+    expect(instance.getSnapshot().layoutInfo.narrowExpanded).toBe(true)
+    expect(frame.querySelector('[data-sidebar-backdrop]')).not.toBeNull()
+  })
+
+  it('does not steal Escape from higher-layer modal dialogs or menus while narrow drawer is open', () => {
+    frameWidth = 390
+    const { frame, instance } = mountFrame()
+    act(() => { instance.actions.toggleSidebar() })
+
+    for (const attrs of [
+      { 'aria-modal': 'true' },
+      { role: 'dialog' },
+      { role: 'menu' },
+    ]) {
+      const layer = document.createElement('div')
+      for (const [k, v] of Object.entries(attrs)) layer.setAttribute(k, v)
+      document.body.append(layer)
+      try {
+        act(() => {
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+        })
+        expect(instance.getSnapshot().layoutInfo.narrowExpanded).toBe(true)
+        expect(frame.querySelector('[data-sidebar-backdrop]')).not.toBeNull()
+      } finally {
+        layer.remove()
+      }
+    }
+
+    // Hidden modals do not block Escape for the drawer.
+    const hiddenModal = document.createElement('div')
+    hiddenModal.setAttribute('aria-modal', 'true')
+    hiddenModal.hidden = true
+    document.body.append(hiddenModal)
+    try {
+      act(() => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+      })
+      expect(instance.getSnapshot().layoutInfo.narrowExpanded).toBe(false)
+    } finally {
+      hiddenModal.remove()
+    }
+  })
+
+  it('unmounts macOS shell.leading while the narrow drawer is open and preserves 0px grid tracks', () => {
+    document.documentElement.dataset.platform = 'darwin'
+    frameWidth = 390
+    const { frame, instance, sidebarOwner, queryByTestId } = mountFrame()
+    expect(tracks(frame)).toEqual([0, 0])
+    expect(queryByTestId('shell.leading-content')).toBeTruthy()
+
+    act(() => { instance.actions.toggleSidebar() })
+    expect(tracks(frame)).toEqual([0, 0])
+    expect(sidebarOwner()).toEqual({ collapsed: false, width: 280 })
+    expect(queryByTestId('shell.leading-content')).toBeNull()
+    expect(frame.querySelector('[data-sidebar-backdrop]')).not.toBeNull()
+
+    act(() => { frame.querySelector<HTMLElement>('[data-sidebar-backdrop]')!.click() })
+    expect(queryByTestId('shell.leading-content')).toBeTruthy()
+  })
+
+  it('keeps zero-width tracks for the narrow overlay drawer under Windows titlebar', () => {
+    document.documentElement.setAttribute('data-windows-titlebar', '')
+    frameWidth = 390
+    try {
+      const { frame, instance, sidebarOwner, queryByTestId } = mountFrame()
+      expect(tracks(frame)).toEqual([0, 0])
+      expect(sidebarOwner()).toEqual({ collapsed: true, width: 0 })
+
+      act(() => { instance.actions.toggleSidebar() })
+      expect(tracks(frame)).toEqual([0, 0])
+      expect(sidebarOwner()).toEqual({ collapsed: false, width: 280 })
+      expect(frame.dataset.sidebarOverlay).toBe('true')
+      expect(frame.querySelector('[data-sidebar-backdrop]')).not.toBeNull()
+      expect(frame.querySelector('[data-side="sidebar"]')).toBeNull()
+      expect(queryByTestId('shell.leading-content')).toBeNull()
+    } finally {
+      document.documentElement.removeAttribute('data-windows-titlebar')
+    }
+  })
+
+  it('keeps desktop >= 1024px sidebar track and resize handle completely unchanged', () => {
+    frameWidth = 1024
+    const { frame, instance, sidebarOwner } = mountFrame()
+    expect(tracks(frame)).toEqual([280, 0])
+    expect(sidebarOwner()).toEqual({ collapsed: false, width: 280 })
+    expect(frame.dataset.sidebarOverlay).toBeUndefined()
+    expect(frame.querySelector('[data-sidebar-backdrop]')).toBeNull()
+    drag(handleFor(frame, 'sidebar'), 280, 340)
+    expect(tracks(frame)).toEqual([340, 0])
+    expect(instance.getSnapshot().layoutInfo.sidebar).toBe(340)
   })
 })
 

@@ -1,0 +1,161 @@
+.wrapper {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.capsule {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 4px 0 9px;
+  border-radius: 999px;
+  corner-shape: round;
+  font-size: 12px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  max-width: 280px;
+}
+
+.observeTier {
+  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary) 42%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 12%, transparent);
+  color: var(--dsw-alias-label-primary);
+}
+
+.controlTier {
+  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 45%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 12%, transparent);
+  color: var(--dsw-alias-label-primary);
+}
+
+.unavailableTier {
+  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary) 42%, var(--dsw-alias-border-l3));
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 10%, transparent);
+  color: var(--dsw-alias-label-primary);
+}
+
+.pulseDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  corner-shape: round;
+  flex-shrink: 0;
+}
+
+.observeTier .pulseDot,
+.unavailableTier .pulseDot {
+  background: var(--dsw-alias-state-warn-primary);
+}
+
+.controlTier .pulseDot {
+  background: var(--dsw-alias-state-error-primary);
+}
+
+.statusText {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 500;
+}
+
+.stopBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  corner-shape: round;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  line-height: 1;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease, transform 100ms ease-out;
+}
+
+.alertBubble {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  box-sizing: border-box;
+  width: max-content;
+  max-width: min(280px, calc(100vw - 24px));
+  padding: 6px 10px;
+  border: 0;
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-specific-menu);
+  backdrop-filter: var(--dsw-menu-backdrop-filter);
+  box-shadow: var(--dsw-elevation-panel);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: normal;
+}
+
+.alertText {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.noticeText {
+  color: var(--dsw-alias-label-secondary);
+}
+
+@container (max-width: 640px) {
+  .capsule {
+    max-width: 176px;
+    padding: 0 4px 0 7px;
+  }
+}
+
+.stopBtn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.observeTier .stopBtn {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 45%, transparent);
+}
+
+.controlTier .stopBtn {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 48%, transparent);
+}
+
+.stopBtn:focus-visible {
+  outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .observeTier .stopBtn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 18%, transparent);
+  }
+
+  .controlTier .stopBtn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 18%, transparent);
+  }
+}
+
+.stopBtn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stopBtn {
+    transition: none;
+  }
+
+  .stopBtn:active:not(:disabled) {
+    transform: none;
+  }
+}

@@ -16,7 +16,6 @@ import {
 } from '../src/onboarding-copy.ts'
 import { ModelsSection } from '../src/client/ModelsSection.tsx'
 import { DeepSeekOnboardingDialog } from '../src/client/DeepSeekOnboardingDialog.tsx'
-import { WelcomeNotice } from '../src/client/WelcomeNotice.tsx'
 import type { IndexInjection } from '@deepseek-ai/dsh-host-webserver'
 import * as hostPlugin from '../src/index.ts'
 import { ONBOARDING_CONFIG_GLOBAL } from '../src/onboarding-config.ts'
@@ -67,7 +66,9 @@ function declare(slots: SlotRegistry): () => void {
 }
 
 describe('ui-settings-models apply', () => {
-  it('keeps manual credential onboarding available when the native shell owns automatic onboarding', async () => {
+  // Avenlo: welcome-notice is removed; credentialOnboarding: false still disables automatic onboarding,
+  // while Desktop (dshDesktop) uses automatic API-key onboarding by default.
+  it('registers only deepseek-official when credentialOnboarding is false and enables automatic onboarding under Desktop', async () => {
     const { ctx, slots } = await bench()
     declare(slots)
     try {
@@ -79,7 +80,7 @@ describe('ui-settings-models apply', () => {
       for (const row of rows) if (row.kind === 'global') vi.stubGlobal(row.name, row.value)
       const plugin = ctx.plugin({ inject: [...inject], apply })
       await plugin.await()
-      expect(slots.entries('settings.onboarding').map(entry => entry.options.id)).toEqual(['welcome-notice', 'deepseek-official'])
+      expect(slots.entries('settings.onboarding').map(entry => entry.options.id)).toEqual(['deepseek-official'])
       const onboarding = slots.entries('settings.onboarding').find(entry => entry.options.id === 'deepseek-official')!
       expect((onboarding.inject as () => { automatic: boolean })().automatic).toBe(false)
       expect(slots.entries('settings.section').map(entry => entry.options.id)).toEqual(['models'])
@@ -91,6 +92,26 @@ describe('ui-settings-models apply', () => {
       expect(after).toEqual([])
     } finally {
       await ctx.fiber.dispose()
+    }
+
+    vi.unstubAllGlobals()
+    vi.stubGlobal('dshDesktop', {})
+    const desktop = await bench()
+    declare(desktop.slots)
+    try {
+      const host = desktop.ctx.plugin(hostPlugin, {})
+      await host.await()
+      const rows: IndexInjection[] = []
+      desktop.ctx.emit('webserver/index-inject', rows)
+      expect(rows).toEqual([{ kind: 'global', name: ONBOARDING_CONFIG_GLOBAL, value: { credentialOnboarding: true } }])
+      for (const row of rows) if (row.kind === 'global') vi.stubGlobal(row.name, row.value)
+      const plugin = desktop.ctx.plugin({ inject: [...inject], apply })
+      await plugin.await()
+      expect(desktop.slots.entries('settings.onboarding').map(entry => entry.options.id)).toEqual(['deepseek-official'])
+      const onboarding = desktop.slots.entries('settings.onboarding').find(entry => entry.options.id === 'deepseek-official')!
+      expect((onboarding.inject as () => { automatic: boolean })().automatic).toBe(true)
+    } finally {
+      await desktop.ctx.fiber.dispose()
     }
   })
 
@@ -132,11 +153,9 @@ describe('ui-settings-models apply', () => {
     expect(injected.hooks.snapshot).toBe(injected.controller.store)
     expect(typeof injected.operations.writeSettings).toBe('function')
     const onboarding = before.slots.entries('settings.onboarding')
-    expect(onboarding).toHaveLength(2)
-    expect(onboarding.find(entry => entry.options.id === 'welcome-notice')).toMatchObject({
-      component: WelcomeNotice,
-      options: { id: 'welcome-notice', order: -100 },
-    })
+    // Avenlo: welcome-notice is removed; only deepseek-official registers in settings.onboarding.
+    expect(onboarding).toHaveLength(1)
+    expect(onboarding.find(entry => entry.options.id === 'welcome-notice')).toBeUndefined()
     const deepSeek = onboarding.find(entry => entry.options.id === 'deepseek-official')!
     expect(deepSeek.component).toBe(DeepSeekOnboardingDialog)
     const analytics = (deepSeek.inject!() as object) as import('../src/client/DeepSeekOnboardingDialog.tsx').DeepSeekOnboardingInjected
@@ -159,7 +178,8 @@ describe('ui-settings-models apply', () => {
     declare(after.slots)
     await Promise.resolve()
     expect(after.slots.entries('settings.section')[0]!.component).toBe(ModelsSection)
-    expect(after.slots.entries('settings.onboarding')).toHaveLength(2)
+    expect(after.slots.entries('settings.onboarding')).toHaveLength(1)
+    expect(after.slots.entries('settings.onboarding').find(entry => entry.options.id === 'welcome-notice')).toBeUndefined()
     // The self-inflicted ledger notifications hit the duplicate guard.
     expect(after.slots.entries('settings.section')).toHaveLength(1)
   })
@@ -198,7 +218,9 @@ describe('ui-settings-models apply', () => {
     declare(b.slots)
     await Promise.resolve()
     expect(b.slots.entries('settings.section')[0]!.component).toBe(ModelsSection)
-    expect(b.slots.entries('settings.onboarding')).toHaveLength(2)
+    // Avenlo: only deepseek-official re-registers on HMR collapse; welcome-notice is omitted.
+    expect(b.slots.entries('settings.onboarding')).toHaveLength(1)
+    expect(b.slots.entries('settings.onboarding').find(entry => entry.options.id === 'welcome-notice')).toBeUndefined()
     // The locale path also recovers through the same ledger re-check.
     b.locale.setLocale('en')
     expect(resolveSlotLabel(b.slots.entries('settings.section')[0]!.options.label)).toBe('Models')
@@ -286,9 +308,8 @@ describe('pushed invalidations', () => {
     expect(load).toHaveBeenCalledTimes(1)
   })
 
-  it('welcome state follows the shared mirror across document commits', async () => {
-    // The welcome notice derives from its settings scope: a document commit
-    // reaches it through the mirror's one refresh, with no routing here.
+  // Avenlo: welcome-notice is removed; deepseek-official onboarding still observes refreshed mirror state across document commits.
+  it('omits welcome-notice while onboarding models state follows the shared mirror across document commits', async () => {
     const mock = RemoteMock.create().load(remoteDefaultResponses)
     const namespace = {
       ns: WELCOME_NOTICE_SETTINGS_NAMESPACE,
@@ -303,15 +324,17 @@ describe('pushed invalidations', () => {
     const b = await bench(mock)
     declare(b.slots)
     await b.ctx.plugin({ inject: [...inject], apply }).await()
+    expect(b.slots.entries('settings.onboarding').find(candidate => candidate.options.id === 'welcome-notice')).toBeUndefined()
     const entry = b.slots.entries('settings.onboarding')
-      .find(candidate => candidate.options.id === 'welcome-notice')!
+      .find(candidate => candidate.options.id === 'deepseek-official')!
     const injected = (
       entry.inject as unknown as
-      () => import('../src/client/WelcomeNotice.tsx').WelcomeNoticeInjected
+      () => import('../src/client/DeepSeekOnboardingDialog.tsx').DeepSeekOnboardingInjected
     )()
     await injected.controller.load()
     await vi.waitFor(() => {
-      expect(injected.hooks.welcome.getSnapshot()).toMatchObject({ status: 'ready', acknowledged: false })
+      expect(injected.hooks.models.getSnapshot()).toMatchObject({ status: 'ready' })
+      expect(injected.hooks.models.getSnapshot().namespaces.get(WELCOME_NOTICE_SETTINGS_NAMESPACE)?.revision).toBe(0)
     })
     mock.remote.settings.describe.mockResolvedValue(ok({
       ...document,
@@ -319,7 +342,7 @@ describe('pushed invalidations', () => {
     }))
     b.remote.emit('settings/document-updated', ['ui-settings-general', 1])
     await vi.waitFor(() => {
-      expect(injected.hooks.welcome.getSnapshot()).toMatchObject({ status: 'ready', acknowledged: true })
+      expect(injected.hooks.models.getSnapshot().namespaces.get(WELCOME_NOTICE_SETTINGS_NAMESPACE)?.revision).toBe(1)
     })
   })
 

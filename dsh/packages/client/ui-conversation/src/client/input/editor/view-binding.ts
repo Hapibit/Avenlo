@@ -2,24 +2,9 @@
 import type { MouseEvent, MutableRefObject, RefObject } from 'react'
 import type { LexicalEditor } from 'lexical'
 import type { ComposerKeyboard } from '../../contract/draft-editor.ts'
-import type { ComposerBarProps } from '../../contract/slots.ts'
-import type { BusyEnterBehavior } from '../../contract/composer-submission.ts'
-import { resolveSubmitMode } from '../submission-policy.ts'
+import type { DraftViewGate } from '../../contract/draft-view.ts'
+import { resolveSubmitMode } from '../../contract/composer-submission.ts'
 import { registerComposerKeymap } from './keymap.ts'
-
-interface DraftViewGate {
-  locked: boolean
-  machineBusy: boolean
-  canSteerQueue: boolean
-  running: boolean
-  steeringAvailable: boolean
-  busyEnter: BusyEnterBehavior
-  intakeFiles: (files: readonly File[], directories?: ReadonlySet<File>) => void
-  uploadsPending: boolean
-  showToast: (text: string) => void
-  t: ComposerBarProps['t']
-  canAcceptDrop: boolean
-}
 
 /**
  * Reveal the DOM selection within the draft's own scrollport.
@@ -101,14 +86,17 @@ export function installDraftFilePicker(
  * @param editor - the borrowed Session-owned editor.
  * @param keyboard - the existing composer keyboard operations.
  * @param gate - live view values read by the installed handlers.
+ * @param onCompositionChange - composition state after the native draft reconciles.
  * @returns the keymap disposer.
  */
 export function installDraftKeymap(
   editor: LexicalEditor,
   keyboard: ComposerKeyboard,
   gate: MutableRefObject<DraftViewGate>,
+  onCompositionChange: (composing: boolean) => void,
 ): () => void {
   return registerComposerKeymap(editor, {
+    onCompositionChange,
     arbitrate: (key, composing) => keyboard.arbitrate(key, composing),
     space: () => {
       if (gate.current.machineBusy || gate.current.locked) return false

@@ -1,0 +1,106 @@
+---
+description: "Avenlo 记忆簿：范围化编辑、演化历史与搭子设置。"
+kind: "package-reference"
+---
+
+# @deepseek-ai/dsh-client-ui-avenlo-memory
+
+[English](README.md) | 中文
+
+## 概述
+
+从左侧栏打开「搭子」可编辑人设和成长，也可直接管理记忆。会话头部「记忆簿」展示当前范围记录。搭子服务不可用时仍可使用记忆。支持搜索、筛选、更正、忘记与审阅谨慎草稿，历史页分别展示变更和演化。设置页成长使用所选主会话，反馈原成长工具保存的条目。记忆回顾返回建议。
+
+## 目录
+
+- [使用本包](#use-this-package)
+- [理解实现](#understand-the-implementation)
+- [进一步探索](#further-exploration)
+- [模型体验](#model-experience)
+- [已知限制与延期工作](#known-limitations-and-deferred-work)
+- [开发备注](#dev-note)
+
+-----
+
+<a id="use-this-package"></a>
+## 使用本包
+
+在左侧“搭子”整页进入“生活”，再切换“当前身体状态”“日记 · 复盘”“作息”。默认显示直观的心情、身体感受和操作，递质、激素等指标在“查看详细指标”中展开；周期按角色需要配置，未设置不生成阶段。指标与周期配色沿用home@1.3.4，称呼不固定性别。`CompanionLifestyle`只保存tab/day/month/revision，用官方`avenlolifestyle` Resource读取同一Host；写入经已有Remote返回同一Store。换月、离开或卸载取消无限流，跨日更新默认日期与当前月份，手动浏览的历史月份保留。
+
+读取和直接编辑不要求Session。存在生成回调时，按钮使用用户已选定的原主会话和其逻辑模型；未选定时只禁用生成，不影响全局编辑。入队仅显示“已排队”，工具实际保存后由资源流显示产物；已有复盘、日程和作息的生成替换含义在界面说明。无生成回调时完全隐藏按钮和会话提示。界面采用DSH令牌与原生Menu的简洁设置页样式，不另建browser Store或模型。
+
+口吻试说绑定点击时选中的主会话。`enqueueStyleTrial` 使用该会话的模型和已保存人设，临时回复直接显示在设置卡片中。生活内容生成继续沿用原会话队列和任务授权。
+
+主面板通过已认证owner RPC管理，不需要Agent。普通记忆直接保存，敏感或受控变更展示Host生成的精确预览，只提交一次性计划ID。保存人设展示新旧值，Store锁内重验原基础设定。成功、取消、失败分别反馈，不发送模型prompt或增加模型调用。会话快捷入口保留原Agent查找与官方问答路径。
+
+现状、历史、演化分别分页，每页最多20条，各自夹到自身页数；切换历史页不改变现状页。草稿每页8条，近期沿用 Host 界限。操作失败保留原显示并给出可重试错误；谨慎写入明确反馈已留草稿。成长与谨慎总开关只归用户入口，不暴露为模型工具。
+
+-----
+
+<a id="understand-the-implementation"></a>
+## 理解实现
+
+<details>
+<summary>实现细节——点击展开</summary>
+
+生活草稿跨顶层页签切换及owner资源临时loading保留。生活页签失活时释放读取流，已挂载编辑器保留输入。日程编辑先调用owner `readDayPlan`再打开，保存携带实际读取的完整基线；日记编辑携带原正文、日期和心情。冲突保留草稿。重要度成功保存只清除该次提交的草稿，期间新输入继续保留。
+
+生活面板仅在对应页签显示，隐藏规则覆盖父容器布局。亲密度保持原生0至400滑条与键盘操作，名称和数值分列，细轨道显示当前比例，44px操作区域适配窄屏并呈现焦点与禁用状态。
+
+client/mount.ts通过原Remote登记官方sidebar.panellist/main入口与有限avenloowner/avenlomemory资源。可选的搭子Remote缺失时，记忆页面仍然可用。全局主面板不使用SessionProvider、不伪造会话身份。管理可读权限不改变模型使用范围：「全部」展示用户库，记录仍保留global/workspace/session范围。主面板新增默认global，选择具体较窄目标沿用会话快捷入口。卸载撤回登记，部分挂载失败回滚。
+
+CompanionSettings移植home@1.3.4 PersonaTab与PersonaEvoCard的可编辑草稿、保存/取消和逐条增改/置顶/启停/删除；全局记忆流程参考SafetyTab memories及LearnTab操作。仅复用UI流程，[MIT归属](THIRD_PARTY_NOTICES.md)保留，排除home API、私有生成与整库文本覆盖。用户回调复用原Store，不成为模型工具。人设/成长草稿及CAS基线归MemoryEntry，切页和资源loading不丢输入；词表只在确认/保存时解析。
+
+HomeCard/HomeField沿用原件Card/Field层级，设置页正文宽度最多960px，采用14px圆角、统一内边距及字号层级。页头在滚动时保留导航，名字/设定、口吻档位和生活表单按实际容器宽度切换列数，保存行与字段分组对齐。名字人设默认可编辑，表达区保留独立保存入口。共享DSH控件提供焦点和错误语义，HomeTabs支持方向键/Home/End。
+
+CompanionSummary移植固定dsh-dafeiyu-home@1.3.4 client.js的MoodCard.bar百分比行与BodyTab.vBar状态分组，[MIT归属](THIRD_PARTY_NOTICES.md)保留。原渲染器和颜色换成DSH官方Button、Checkbox、SegmentedTabs、Tag与导航图标。饥饿/口渴/困倦使用既有Host已结算快照，旧响应明确提示未读取；不复制home HTTP API、关键词、周期、激素或私有模型。globalCurrent读取同一Store，仅绑定根会话的视图提供已有写操作。
+
+MemoryEntry 使用框架提供的 resource/locale hooks 和普通回调。更正输入按记录ID归属当前Session入口，切页签/分页、刷新或关闭后重开仍保留；Host成功提交或用户取消编辑才清除，失败/取消保存则保留。正文或到期基线已变时阻止旧输入覆盖，须取消后重新编辑；旧草稿不套用到新版本ID。用户开关与问答暂隐分开，迟到结果不能重开用户已关闭的面板。编辑草稿及页签/分页/反馈仅为本地交互状态，共享事实始终来自 Host resource；组件没有 fetch、订阅、数据库或第二真源。卸载取消操作和读取，Escape 关闭并回焦触发按钮；所有文案走既有中英语典，样式使用官方主题变量。
+
+</details>
+
+-----
+
+<a id="further-exploration"></a>
+## 进一步探索
+
+- [Host记忆](../../avenlo/memory/README.zh.md)拥有范围、到期、演化、检索和忘记。
+- [Host搭子](../../avenlo/companion/README.zh.md)拥有全局人设/心情与会话姿态。
+- [Slots](../../../docs/subsystems/slots.zh.md)与[Client resources](../../../docs/subsystems/client-resources.zh.md)定义扩展机制。
+
+-----
+
+<a id="model-experience"></a>
+## 模型体验
+
+### 人类记忆簿
+
+#### 模型看到什么
+
+`conversation.session.header.utilities` 入口不增模型工具、section 或 runtime-context；模型可见事实和状态保持原 Host 拥有者。
+
+#### Token 影响
+
+打开、编辑和浏览调用原 Host Remote，不增加模型调用。可选确认保留官方问答路径。
+
+#### KV Cache 影响
+
+界面与本地编辑草稿不进入模型请求；后续 Host 投影和检索沿用各自策略。
+
+## 已知限制与延期工作
+
+<a id="known-limitations-and-deferred-work"></a>
+
+- 记忆的有限resource仍需重开或刷新；“她”页签订阅同一Host的提交，换月和卸载撤回流。跨进程热更新未提供，不擦除历史Session或已发送的远端上下文。
+- 语义检索、语音、图、观察及桌宠UI不属于本包。全局管理可保留原范围或确认升为global，选择另一个具体工作区/会话仍走上下文快捷入口。
+- 组件/resource/Host 测试不同于真实浏览器、设备和安装包验收。
+
+<a id="dev-note"></a>
+### 开发备注
+
+<details>
+<summary>维护者的工作上下文——点击展开</summary>
+
+无。
+
+</details>

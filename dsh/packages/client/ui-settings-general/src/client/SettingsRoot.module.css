@@ -33,10 +33,26 @@
   font-family: inherit;
   font-size: 14px;
   line-height: 22px;
+  transition:
+    background-color 140ms ease-out,
+    color 140ms ease-out,
+    opacity 120ms ease-out,
+    transform 100ms ease-out;
 }
 
-.trigger:hover {
-  background: var(--dsw-alias-interactive-bg-hover);
+@media (hover: hover) and (pointer: fine) {
+  .trigger:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
+.trigger:active {
+  transform: scale(0.97);
+}
+
+.trigger:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
 }
 
 /* Rail trigger: the same 36x36 box and 12px rounding as the other rail
@@ -49,11 +65,6 @@
   justify-content: center;
   gap: 0;
   padding: 0;
-}
-
-.triggerLabel {
-  overflow: hidden;
-  white-space: nowrap;
 }
 
 /* Full-viewport layer (figma Mask 501:29946 #000@24%): mask tokens match the
@@ -86,8 +97,9 @@
   position: relative;
   z-index: 1;
   display: flex;
-  width: 800px;
+  width: min(880px, calc(100vw - 48px));
   height: min(800px, calc(100vh - 2 * max(24px, var(--dsh-frame-overlay-top, 24px))));
+  height: min(800px, calc(100dvh - 2 * max(24px, var(--dsh-frame-overlay-top, 24px))));
   max-width: calc(100vw - 48px);
   border-radius: var(--dsw-radius-panel);
   overflow: hidden;
@@ -106,66 +118,99 @@
   outline: none;
 }
 
-/* Nav rail (figma .Setting-nav 501:29958): 188 wide, pad (12,22,12,0),
-   gap 18, no own fill — the panel white shows through. */
+/* Nav rail: cool-stone navigation column visually grounded against the canvas. */
 .nav {
   flex: none;
   display: flex;
   flex-direction: column;
-  gap: 18px;
-  width: 188px;
-  padding: 22px 12px 0;
+  gap: 14px;
+  width: 204px;
+  padding: 20px 10px 14px;
   box-sizing: border-box;
+  background: var(--dsw-alias-settings-nav-fill);
+  border-right: 0.5px solid var(--dsw-alias-border-l2);
 }
 
-/* Title row (figma 501:29959): 16/500 lh24, 12px side padding. */
+/* Title row: crisp 15/500 tracking aligned with section labels. */
 .navTitle {
-  padding: 0 12px;
-  font-size: 16px;
-  line-height: 24px;
+  padding: 0 10px;
+  font-size: 15px;
+  line-height: 22px;
   font-weight: 500;
+  letter-spacing: -0.01em;
   color: var(--dsw-alias-label-primary);
 }
 
-/* Cell stack (figma 501:29961): gap 4. */
+/* Cell stack: gap 2; 4px inset/outset keeps 2px+2px focus rings unclipped by the scrollport. */
 .navList {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
+  margin: -4px;
+  padding: 4px;
   overflow-y: auto;
 }
 
-/* Nav cell (figma .Setting-nav-cell 501:29962): 164x40, r12, pad
-   (12,9,16,9), gap 8; label 14/400 lh22; selected fill #EBEEF2. */
+/* Nav cell: crisp 34px row; active item lifts cleanly to match elevated cards. */
 .navCell {
   display: flex;
   align-items: center;
-  gap: 8px;
-  height: 40px;
-  padding: 9px 16px 9px 12px;
+  gap: 9px;
+  height: 34px;
+  padding: 0 12px 0 10px;
   box-sizing: border-box;
   border: none;
-  border-radius: var(--dsw-radius-md);
+  border-radius: var(--dsw-radius-sm);
   background: transparent;
   cursor: pointer;
   font-family: inherit;
-  font-size: 14px;
-  line-height: 22px;
+  font-size: 13px;
+  line-height: 20px;
   font-weight: 400;
-  color: var(--dsw-alias-label-primary);
+  color: var(--dsw-alias-label-secondary);
   text-align: left;
+  transition:
+    background-color 140ms ease-out,
+    color 140ms ease-out,
+    opacity 120ms ease-out,
+    transform 100ms ease-out;
 }
 
-.navCell:hover {
-  background: var(--dsw-specific-sidebar-nav-item-hover);
+@media (hover: hover) and (pointer: fine) {
+  .navCell:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
+  }
+}
+
+.navCell:active {
+  transform: scale(0.98);
+}
+
+.navCell:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
 }
 
 .navCell.active {
-  background: var(--dsw-specific-sidebar-nav-item-active);
+  background: var(--dsw-alias-settings-card-fill);
+  color: var(--dsw-alias-label-primary);
+  font-weight: 500;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06), 0 0 0 0.5px var(--dsw-alias-settings-card-stroke);
 }
 
 .navIcon {
   flex: none;
+  color: var(--dsw-alias-label-tertiary);
+  transition: color 140ms ease-out;
+}
+
+.navCell:hover .navIcon {
+  color: var(--dsw-alias-label-secondary);
+}
+
+.navCell.active .navIcon {
+  color: var(--dsw-alias-state-business-primary);
 }
 
 .navLabel {
@@ -176,23 +221,24 @@
   text-overflow: ellipsis;
 }
 
-/* Content column (figma Content 501:29980): header + options. */
+/* Content column: calm gallery paper canvas behind lifted settings cards. */
 .content {
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
+  background: var(--dsw-alias-settings-canvas-fill);
 }
 
-/* Header (figma .Header 501:29981): h54, pad (10,20,14,8), close right. */
+/* Header: compact chrome strip keeping content anchored high in the viewport. */
 .header {
   flex: none;
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
-  height: 54px;
-  padding: 20px 14px 8px 10px;
+  height: 44px;
+  padding: 12px 16px 4px 28px;
   box-sizing: border-box;
 }
 
@@ -218,17 +264,33 @@
   background: transparent;
   cursor: pointer;
   color: var(--dsw-alias-label-primary);
+  transition:
+    background-color 140ms ease-out,
+    color 140ms ease-out,
+    opacity 120ms ease-out,
+    transform 100ms ease-out;
 }
 
-.close:hover {
-  background: var(--dsw-alias-interactive-bg-hover);
+@media (hover: hover) and (pointer: fine) {
+  .close:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
 }
 
-/* Options area (figma Options 501:29983): pad (24,0,24,24), scrolls. */
+.close:active {
+  transform: scale(0.97);
+}
+
+.close:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+
+/* Options area: balanced padding inside the canvas column, scrolls independently. */
 .options {
   flex: 1;
   min-height: 0;
-  padding: 0 24px 24px;
+  padding: 2px 28px 40px;
   overflow-y: auto;
 }
 
@@ -246,3 +308,101 @@
    ui-web base.css's `body > :not(#root)` subtraction covers it wherever it
    overlaps a chrome row's drag — including above every column, which an in-root
    overlay could not promise once a chrome row declares drag itself. */
+
+/* Below 640px panel width (688px viewport with 24px horizontal margins), switch
+   from the two-column sidebar+content layout to a top horizontal-scroll nav bar. */
+@media (max-width: 688px) {
+  .panel {
+    position: relative;
+    flex-direction: column;
+    width: calc(100vw - 24px);
+    max-width: calc(100vw - 24px);
+    height: min(800px, calc(100vh - 24px));
+    height: min(800px, calc(100dvh - 24px));
+  }
+
+  .nav {
+    box-sizing: border-box;
+    width: 100%;
+    padding: 12px 12px 8px;
+    gap: 8px;
+    border-right: none;
+    border-bottom: 0.5px solid var(--dsw-alias-border-l3);
+  }
+
+  .navTitle {
+    padding: 0 40px 0 4px;
+  }
+
+  .navList {
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 0;
+    padding: 2px 0;
+    overflow: visible;
+  }
+
+  .navCell {
+    flex: 0 1 auto;
+    height: 30px;
+    padding: 4px 10px;
+    font-size: 13px;
+    white-space: nowrap;
+  }
+
+  .navLabel {
+    flex: none;
+    overflow: visible;
+  }
+
+  .content {
+    width: 100%;
+    min-height: 0;
+    flex: 1;
+  }
+
+  .header {
+    height: auto;
+    min-height: 0;
+    padding: 0;
+    align-items: center;
+  }
+
+  .header:has(.actions:not(:empty)) {
+    padding: 6px 14px 4px 16px;
+  }
+
+  .close {
+    position: absolute;
+    top: 8px;
+    right: 10px;
+    z-index: 2;
+  }
+
+  .options {
+    padding: 6px 16px 28px;
+    scrollbar-gutter: stable;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .navList {
+    scroll-behavior: auto;
+  }
+
+  .trigger,
+  .navCell,
+  .close {
+    transition:
+      background-color 120ms ease-out,
+      color 120ms ease-out,
+      opacity 120ms ease-out;
+  }
+
+  .trigger:active,
+  .navCell:active,
+  .close:active {
+    transform: none;
+  }
+}

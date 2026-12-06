@@ -4,10 +4,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { TabId } from '@deepseek-ai/dsh-client-ui-dockkit'
 import { DocumentPreviewRegistry } from '../src/client/document/registry.ts'
-import { ImageBody } from '../src/client/image/ImageBody.tsx'
+import { ImageBody, type ImageZoomPresentation } from '../src/client/image/ImageBody.tsx'
 import { apply, BINARY_IMAGE_EXTENSIONS, IMAGE_BODY_ID, IMAGE_EXTENSIONS, imageBodyDefinition } from '../src/client/image/index.ts'
 import { en, zh } from '../src/client/image/locales.ts'
-import type { ZoomInjected, ZoomStore } from '../src/client/zoom/store.ts'
+import { DEFAULT_ZOOM, createZoomStore, type ZoomInjected, type ZoomStore } from '../src/client/zoom/store.ts'
+import { ZoomViewport, zoomSurfaceClass } from '../src/client/zoom/ZoomViewport.tsx'
 
 let dispose: (() => Promise<void>) | undefined
 afterEach(async () => { await dispose?.(); dispose = undefined })
@@ -39,7 +40,7 @@ describe('image registration', () => {
       key: string
       locale: string
       store: ZoomStore
-      inject: (sessionId: SessionId, actions: ReturnType<ZoomStore['create']>['actions']) => ZoomInjected
+      inject: (sessionId: SessionId, actions: ReturnType<ZoomStore['create']>['actions']) => ZoomInjected & ImageZoomPresentation
     }
     const entries: Options[] = []
     const register = vi.fn((options: Options, body: unknown) => {
@@ -56,7 +57,9 @@ describe('image registration', () => {
         return () => { dictionaries.delete(name) }
       },
     } as never)
-    const fiber = ctx.plugin({ apply })
+    const createStore = vi.fn(createZoomStore)
+    const presentation = { ZoomViewport, zoomSurfaceClass, defaultZoom: DEFAULT_ZOOM }
+    const fiber = ctx.plugin({ apply: (scope: Context) => { apply(scope, createStore, presentation) } })
     dispose = async () => { await fiber.dispose() }
     await fiber.await()
     for (const extension of IMAGE_EXTENSIONS) {
@@ -68,9 +71,13 @@ describe('image registration', () => {
       name: 'sidebar.right.tab.document', key: IMAGE_BODY_ID, locale: 'sidebarImage',
     }), ImageBody)
     expect(entries[0]?.store).toBeDefined()
+    expect(createStore).toHaveBeenCalledOnce()
     expect(typeof entries[0]?.inject).toBe('function')
     const instance = entries[0]!.store.create()
     const face = entries[0]!.inject('image-session' as SessionId, instance.actions)
+    expect(face.ZoomViewport).toBe(ZoomViewport)
+    expect(face.zoomSurfaceClass).toBe(zoomSurfaceClass)
+    expect(face.defaultZoom).toBe(DEFAULT_ZOOM)
     const controller = new AbortController()
     face.retainTab('image-tab' as TabId, controller.signal)
     instance.actions.zoom('image-tab' as TabId, { kind: 'fixed', scale: 1.5 })

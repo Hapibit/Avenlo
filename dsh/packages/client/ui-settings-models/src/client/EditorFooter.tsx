@@ -31,6 +31,8 @@ export interface EditorFooterProps {
   submitBusyLabelKey: keyof typeof en
   /** Dismiss label; defaults to the settings editor copy. */
   cancelLabelKey?: keyof typeof en
+  /** Optional secondary action rendered on the leading side of the footer row. */
+  leadingAction?: ReactNode
   /** Dismiss the card without committing. */
   onCancel: () => void
   /** Run the card's commit. */
@@ -43,9 +45,9 @@ export interface EditorFooterProps {
  * @returns the cancel/commit row.
  */
 export function EditorFooter(props: EditorFooterProps): ReactNode {
-  const { t } = props
-  return (
-    <div className={styles['editorActions']}>
+  const { t, leadingAction } = props
+  const primaryActions = (
+    <>
       <button
         type="button"
         className={styles['secondaryButton']}
@@ -62,6 +64,15 @@ export function EditorFooter(props: EditorFooterProps): ReactNode {
       >
         {props.busy ? t(props.submitBusyLabelKey) : t(props.submitLabelKey)}
       </button>
+    </>
+  )
+  if (leadingAction === undefined) {
+    return <div className={styles['editorActions']}>{primaryActions}</div>
+  }
+  return (
+    <div className={`${styles['editorActions'] ?? ''} ${styles['editorActionsSplit'] ?? ''}`.trim()}>
+      {leadingAction}
+      <div className={styles['editorActionsGroup']}>{primaryActions}</div>
     </div>
   )
 }

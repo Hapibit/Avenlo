@@ -23,7 +23,7 @@ export interface OpenInAppActionInjected {
 export type OpenInAppActionProps =
   PropsLocale<typeof NS>
   & InjectFace<OpenInAppActionInjected>
-  & { absolutePath: string }
+  & { absolutePath: string; monochromeTriggerIcon?: boolean }
 
 /**
  * Adapt the installed directory catalog to the shared opening control.
@@ -45,7 +45,7 @@ export function OpenInAppAction(props: OpenInAppActionProps): React.JSX.Element 
   return (
     <OpenTargetButton
       key={absolutePath} kind="directory" applications={apps} defaultId={preferred.id} failed={false} t={t}
-      busy={operation.phase === 'busy'} shortcut={shortcut}
+      busy={operation.phase === 'busy'} shortcut={shortcut} monochromeTriggerIcon={props.monochromeTriggerIcon}
       execute={async (operation) => {
         const id = operation.kind === 'application' ? operation.id : preferred.id
         try {

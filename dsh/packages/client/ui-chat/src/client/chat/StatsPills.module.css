@@ -52,6 +52,21 @@ button.pill[aria-expanded='true'] {
 }
 
 .sep {
-  color: var(--dsw-alias-separator-primary);
+  color: var(--dsw-alias-label-caption);
   margin: 0 6px;
+}
+
+.secondary {
+  display: inline;
+}
+
+@media (max-width: 560px) {
+  .pill {
+    gap: 4px;
+    padding: 1px 5px;
+  }
+
+  .secondary {
+    display: none;
+  }
 }

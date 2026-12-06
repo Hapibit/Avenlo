@@ -1,0 +1,279 @@
+/* Material card view: a dropped note, file or link with semantic zoom tiers. */
+
+.node,
+.glyphShell {
+  position: relative;
+  box-sizing: border-box;
+  width: min(340px, calc(100cqw - 24px));
+  font-size: 16px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.node {
+  min-height: 92px;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-md);
+  background: var(--tdag-card);
+  color: var(--tdag-ink);
+  box-shadow: var(--tdag-shadow);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, transform 0.2s ease;
+}
+
+/* Notes wear subtle warn wash over the card. */
+.note {
+  width: min(260px, calc(100cqw - 24px));
+  max-height: 224px;
+  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary) 38%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 6%, var(--tdag-card));
+}
+
+.selected {
+  border-color: var(--tdag-accent);
+  outline: 2px solid var(--tdag-accent);
+  outline-offset: 0;
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--tdag-accent) 16%, transparent),
+    var(--tdag-shadow-hover);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .node:hover {
+    border-color: var(--dsw-alias-border-l4);
+    box-shadow: var(--tdag-shadow-hover);
+    transform: translateY(-1px);
+  }
+
+  .note:hover {
+    border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 60%, transparent);
+  }
+
+  .selected:hover {
+    border-color: var(--tdag-accent);
+  }
+}
+
+.noteBody,
+.row,
+.mapBody,
+.glyphShell {
+  cursor: grab;
+}
+
+.noteBody:active,
+.row:active,
+.mapBody:active,
+.glyphShell:active {
+  cursor: grabbing;
+}
+
+.noteBody {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 14px 18px;
+  overflow: hidden;
+}
+
+.titleRow {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.noteTitle {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--tdag-ink);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.noteIcon {
+  display: flex;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.noteContent {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  color: var(--tdag-ink);
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 88px;
+  padding: 14px 16px;
+}
+
+.kindIcon {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--tdag-wash);
+}
+
+.textCol {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.primary {
+  overflow: hidden;
+  color: var(--tdag-ink);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.secondary {
+  overflow: hidden;
+  color: var(--tdag-ink-faint);
+  font-size: 12px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.iconNote {
+  color: var(--dsw-alias-state-warn-primary);
+}
+
+.iconFile {
+  color: var(--tdag-ink-muted);
+}
+
+.iconLink {
+  color: var(--tdag-accent);
+}
+
+.mapNode {
+  border-radius: var(--dsw-radius-xl);
+  border-width: 1.5px;
+}
+
+.mapBody {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 66px;
+  padding: 16px 20px;
+  overflow: hidden;
+}
+
+.mapIcon {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+}
+
+.mapTitle {
+  display: -webkit-box;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  color: var(--tdag-ink-muted);
+  font-size: 18px;
+  line-height: 1.375;
+  overflow-wrap: anywhere;
+}
+
+.glyphShell {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 96px;
+}
+
+.seal {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 96px;
+  height: 96px;
+  border: 3px solid var(--tdag-card);
+  border-radius: var(--dsw-radius-xl);
+  color: var(--dsw-alias-label-primary-inverted);
+  box-shadow: var(--tdag-shadow-hover);
+}
+
+.sealNote {
+  background: var(--dsw-alias-state-warn-primary);
+}
+
+.sealFile {
+  background: var(--tdag-ink-muted);
+}
+
+.sealLink {
+  background: var(--tdag-accent);
+}
+
+.sealSelected {
+  outline: 3px solid var(--tdag-accent);
+  outline-offset: 3px;
+}
+
+.sourceHandle {
+  width: 8px;
+  height: 8px;
+  border: 2px solid var(--tdag-card);
+  border-radius: 50%;
+  corner-shape: round;
+  background: var(--tdag-accent);
+  opacity: 0;
+  transition: opacity 140ms ease;
+}
+
+:global(.react-flow__node):hover .sourceHandle,
+:global(.react-flow__node):focus-within .sourceHandle,
+:global(.react-flow__node.selected) .sourceHandle,
+.sourceHandle:global(.connectingfrom) {
+  opacity: 1;
+}
+
+.sourceHandle::after {
+  content: '';
+  position: absolute;
+  inset: -10px;
+  border-radius: 9999px;
+  corner-shape: round;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .node {
+    transition: none;
+  }
+
+  .node:hover {
+    transform: none;
+  }
+}

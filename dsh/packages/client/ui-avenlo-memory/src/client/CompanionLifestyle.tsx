@@ -1,0 +1,294 @@
+import { useEffect, useId, useRef, useState } from 'react'
+import type { CompanionAmbientNow, CompanionGenerationKind } from '@deepseek-ai/dsh-avenlo-companion/types'
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { MemoryEntryProps } from './MemoryEntry.tsx'
+import { HomeTabs } from './HomeCard.tsx'
+import { LifestylePanels } from './LifestylePanels.tsx'
+import { lifestyleAddress } from './resource.ts'
+import type {
+  CompanionBodyActionOutcome,
+  CompanionLifestyleTab,
+  CompanionLifestyleTabRequest,
+  CompanionRootSessionOption,
+} from './types.ts'
+import css from './LifestylePanels.module.css'
+
+/** 只接收入口已持有的官方资源钩子、本地化和宿主操作。 */
+export type CompanionLifestyleProps =
+  Pick<MemoryEntryProps, 'useResource' | 't' | 'companionActions' | 'actionSessionId'>
+  & {
+    active?: boolean
+    sessionOptions?: readonly CompanionRootSessionOption[]
+    refreshKey?: number | undefined
+    requestedTab?: CompanionLifestyleTabRequest | undefined
+  }
+
+function localDay(): string {
+  const now = new Date()
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
+}
+
+function nextDayOf(day: string): string {
+  const parts = /^(\d{4})-(\d{2})-(\d{2})$/u.exec(day)
+  if (!parts) return day
+  const d = new Date(Number(parts[1]), Number(parts[2]) - 1, Number(parts[3]) + 1)
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+}
+
+function formatNowSummary(
+  ambient: CompanionAmbientNow,
+  locationText: string | undefined,
+): string {
+  const activity = ambient.activity.trim()
+  const location = ambient.location.trim()
+  const seen = new Set<string>()
+  const parts: string[] = []
+  for (const raw of ambient.summary.split(/[·•●]/u)) {
+    const part = raw.trim()
+    if (part.length === 0) continue
+    if (part === activity || (location.length > 0 && part === location)) continue
+    if (seen.has(part)) continue
+    seen.add(part)
+    parts.push(part)
+  }
+  if (locationText !== undefined && locationText.trim().length > 0 && !seen.has(locationText.trim())) {
+    parts.push(locationText.trim())
+  }
+  return parts.length > 0 ? parts.join(' · ') : ambient.summary
+}
+
+/**
+ * 通过框架资源展示同一搭子的身体、生活和作息；切换或卸载时由资源钩子释放读取。
+ * @param props - 入口提供的资源、本地化及可取消宿主操作。
+ * @returns 本地页签和现有生活面板；生成请求进入选定的原会话。
+ */
+export function CompanionLifestyle({
+  useResource,
+  t,
+  companionActions,
+  actionSessionId,
+  active = true,
+  sessionOptions,
+  refreshKey = 0,
+  requestedTab,
+}: CompanionLifestyleProps) {
+  const [tab, setTab] = useState<CompanionLifestyleTab>(requestedTab?.tab ?? 'body')
+  const [day, setDay] = useState(localDay)
+  const [month, setMonth] = useState(() => day.slice(0, 7))
+  const [revision, setRevision] = useState(0)
+  const [ambient, setAmbient] = useState<CompanionAmbientNow | undefined>(undefined)
+  const [timelineOpen, setTimelineOpen] = useState(false)
+  const [lateBusy, setLateBusy] = useState(false)
+  const [lateNotice, setLateNotice] = useState<{ kind: 'done' | 'error'; text: string } | null>(null)
+  const mountedRef = useRef(true)
+  const lateControllerRef = useRef<AbortController | null>(null)
+  const tabId = useId()
+  useEffect(() => {
+    if (requestedTab !== undefined) setTab(requestedTab.tab)
+  }, [requestedTab?.token, requestedTab?.tab])
+  const resource = useResource<'avenlolifestyle'>(
+    active ? lifestyleAddress(day, month, revision + refreshKey) : '',
+  )
+  const ready = active && resource.status === 'live' && resource.value !== undefined
+  const error = resource.status === 'failed' ? resource.failure?.message || t('lifeActionFailed') : undefined
+  const generate = companionActions?.generate
+  const generateSilently = companionActions?.generateSilently
+  const hasGenerate = generateSilently !== undefined || (actionSessionId !== undefined && generate !== undefined)
+  const triggerGenerate = (kind: CompanionGenerationKind, targetDate: string, signal: AbortSignal): Promise<void> => {
+    if (generateSilently !== undefined) return generateSilently(kind, targetDate, signal)
+    if (actionSessionId !== undefined && generate !== undefined) return generate(actionSessionId, kind, targetDate, signal)
+    return Promise.reject(new Error(t('lifeChooseSession')))
+  }
+  const runLateGenerate = (kind: 'diary' | 'dayplan', targetDate: string): void => {
+    if (!hasGenerate || lateBusy) return
+    lateControllerRef.current?.abort()
+    const controller = new AbortController()
+    lateControllerRef.current = controller
+    setLateBusy(true)
+    setLateNotice(null)
+    void triggerGenerate(kind, targetDate, controller.signal).then(
+      () => {
+        if (lateControllerRef.current === controller) lateControllerRef.current = null
+        if (!mountedRef.current || controller.signal.aborted) return
+        setLateBusy(false)
+        setLateNotice({ kind: 'done', text: t('lifeQueued') })
+        setRevision(value => value + 1)
+      },
+      (cause: unknown) => {
+        if (lateControllerRef.current === controller) lateControllerRef.current = null
+        if (!mountedRef.current || controller.signal.aborted) return
+        setLateBusy(false)
+        setLateNotice({
+          kind: 'error',
+          text: cause instanceof Error && cause.message.trim().length > 0 ? cause.message : t('lifeActionFailed'),
+        })
+      },
+    )
+  }
+  const configureAutoSchedule = companionActions?.configureAutoSchedule
+  const availableSessions = sessionOptions ?? companionActions?.listRootSessions?.()
+  const watchAmbient = companionActions?.watchAmbient
+  const ambientOverview = companionActions?.ambientOverview
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      lateControllerRef.current?.abort()
+      lateControllerRef.current = null
+    }
+  }, [])
+  useEffect(() => {
+    if (!active) {
+      lateControllerRef.current?.abort()
+      lateControllerRef.current = null
+      setLateBusy(false)
+    }
+  }, [active])
+  useEffect(() => {
+    if (!active || (watchAmbient === undefined && ambientOverview === undefined)) {
+      setAmbient(undefined)
+      return
+    }
+    const controller = new AbortController()
+    void (async () => {
+      try {
+        if (watchAmbient !== undefined) {
+          for await (const frame of watchAmbient(controller.signal)) {
+            if (controller.signal.aborted) return
+            setAmbient(frame)
+          }
+        } else if (ambientOverview !== undefined) {
+          const frame = await ambientOverview(controller.signal)
+          if (!controller.signal.aborted) setAmbient(frame)
+        }
+      } catch {
+        // Optional ambient strip degrades silently when unavailable.
+      }
+    })()
+    return () => { controller.abort() }
+  }, [active, watchAmbient, ambientOverview])
+  useEffect(() => {
+    if (!active) return
+    const refreshDay = () => {
+      const today = localDay()
+      if (today === day) return
+      setDay(today)
+      setMonth(previous => previous === day.slice(0, 7) ? today.slice(0, 7) : previous)
+    }
+    refreshDay()
+    const visible = () => { if (document.visibilityState !== 'hidden') refreshDay() }
+    const midnight = new Date(); midnight.setHours(24, 0, 0, 20)
+    const timer = window.setTimeout(refreshDay, Math.max(1, midnight.getTime() - Date.now()))
+    window.addEventListener('focus', refreshDay); document.addEventListener('visibilitychange', visible)
+    return () => { window.clearTimeout(timer); window.removeEventListener('focus', refreshDay); document.removeEventListener('visibilitychange', visible) }
+  }, [day, active])
+
+  const life = resource.value?.life
+  const nowHour = new Date().getHours()
+  const missingTodayDiary = life !== undefined && life.settings.diaryEnabled && !life.diary.some(item => item.date === day)
+  const tomorrow = nextDayOf(day)
+  const missingTomorrowPlan = life !== undefined && life.settings.dayplanEnabled && life.tomorrow?.date !== tomorrow
+  const showLatePrompt = ready && nowHour >= 21 && (missingTodayDiary || missingTomorrowPlan)
+
+  return <>
+    {ambient !== undefined && <section className={css.nowStrip} aria-label={t('lifeNowTitle')}>
+      <div className={css.nowHeader}>
+        <strong>{t('lifeNowAt', { activity: ambient.activity })}</strong>
+        <div className={css.nowHeaderMeta}>
+          <span className={css.nowTimePill}>{ambient.start}–{ambient.end}</span>
+          {ambient.timeline.length > 0 && (
+            <button
+              type="button"
+              className={css.nowRhythmToggle}
+              aria-expanded={timelineOpen}
+              onClick={() => { setTimelineOpen(open => !open) }}
+            >
+              <span>{t(timelineOpen ? 'lifeNowRhythmHide' : 'lifeNowRhythmShow')}</span>
+              <span className={css.nowRhythmChevron} aria-hidden="true">{timelineOpen ? '▴' : '▾'}</span>
+            </button>
+          )}
+        </div>
+      </div>
+      <p className={css.nowSummary}>
+        {formatNowSummary(
+          ambient,
+          ambient.location ? t('lifeNowLocation', { location: ambient.location }) : undefined,
+        )}
+      </p>
+      {timelineOpen && ambient.timeline.length > 0 && <div className={css.nowTimeline}>
+        <div className={css.nowTimelineHeading}>{t('lifeNowRhythmHeading')}</div>
+        {ambient.timeline.map(item => (
+          <div
+            key={`${item.start}-${item.end}-${item.kind}-${item.title}`}
+            className={css.timelineRow}
+            data-active={item.active ? 'true' : 'false'}
+          >
+            <span className={css.timelineTime}>{item.start}–{item.end}</span>
+            <span className={css.timelineTitle}>{item.title}</span>
+            {item.active && <span className={css.nowBadge}>{t('lifeNowMarker')}</span>}
+          </div>
+        ))}
+      </div>}
+      {showLatePrompt && <div className={css.actions}>
+        {missingTodayDiary && <>
+          <span className={css.note}>{t('lifeLatePromptDiary')}</span>
+          <Button size="sm" variant="outline" disabled={!hasGenerate || lateBusy}
+            onClick={() => { runLateGenerate('diary', day) }}>
+            {t('lifeLateGenerateDiary')}
+          </Button>
+        </>}
+        {missingTomorrowPlan && <>
+          <span className={css.note}>{t('lifeLatePromptPlan')}</span>
+          <Button size="sm" variant="outline" disabled={!hasGenerate || lateBusy}
+            onClick={() => { runLateGenerate('dayplan', tomorrow) }}>
+            {t('lifeLateGeneratePlan')}
+          </Button>
+        </>}
+      </div>}
+      {lateNotice !== null && <p className={css.note} role={lateNotice.kind === 'error' ? 'alert' : 'status'}>{lateNotice.text}</p>}
+    </section>}
+    <div className={css.subtabs}>
+      <HomeTabs label={t('companionNavigation')} value={tab} onChange={setTab} items={[
+        { value: 'body', label: t('lifeBodyNow'), id: `${tabId}-body`, panelId: `${tabId}-body-panel` },
+        { value: 'life', label: t('lifeDiaryReview'), id: `${tabId}-life`, panelId: `${tabId}-life-panel` },
+        { value: 'schedule', label: t('lifeRoutine'), id: `${tabId}-schedule`, panelId: `${tabId}-schedule-panel` },
+      ]} />
+    </div>
+    <div role="tabpanel" id={`${tabId}-${tab}-panel`} aria-labelledby={`${tabId}-${tab}`}>
+      <LifestylePanels
+        active={active}
+        tab={tab}
+        life={resource.value?.life}
+        body={resource.value?.body}
+        currentDay={day}
+        loading={resource.status === 'loading' || resource.status === 'none'}
+        error={error}
+        t={t}
+        ready={ready}
+        canGenerate={hasGenerate}
+        {...actionSessionId === undefined ? {} : { actionSessionId }}
+        {...availableSessions === undefined ? {} : { sessionOptions: availableSessions }}
+        {...!hasGenerate ? {} : {
+          onGenerate: async (kind: CompanionGenerationKind, date: string, signal: AbortSignal) => {
+            await triggerGenerate(kind, date, signal)
+          },
+        }}
+        {...configureAutoSchedule === undefined ? {} : {
+          onConfigureAutoSchedule: (enabled: boolean, sessionId: string | null, signal: AbortSignal) =>
+            configureAutoSchedule(enabled, sessionId, signal).then(() => undefined),
+        }}
+        readDayPlan={(date, signal) => companionActions?.readDayPlan?.(date, signal) ?? Promise.reject(new Error(t('lifeActionFailed')))}
+        onLife={(command, signal) => companionActions?.applyLife?.(command, signal) ?? Promise.reject(new Error(t('lifeActionFailed')))}
+        {...companionActions?.removeLifeHistory === undefined ? {} : { removeLifeHistory: companionActions.removeLifeHistory }}
+        onBody={(patch, signal) => companionActions?.updateBody?.(patch, signal) ?? Promise.reject(new Error(t('lifeActionFailed')))}
+        onBodyAction={(action, signal): Promise<CompanionBodyActionOutcome | void> => (
+          companionActions?.actBody?.(action, day, signal) ?? Promise.reject(new Error(t('lifeActionFailed')))
+        )}
+        onMonthChange={setMonth}
+        onRefresh={() => { setRevision(value => value + 1) }}
+      />
+    </div>
+  </>
+}

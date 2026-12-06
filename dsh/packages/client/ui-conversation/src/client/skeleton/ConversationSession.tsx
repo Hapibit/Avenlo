@@ -10,7 +10,14 @@ import type {
 } from '../contract/slots.ts'
 import { resolveActiveView } from '../view-selection.ts'
 import { FIXED_VIEW_ID } from '../view-pins.ts'
+import {
+  toggleSessionAggregateCard,
+  useSessionAggregateCardOpen,
+  useSidebarRightOpen,
+  useViewportWide,
+} from '../session-aggregate-ui-store.ts'
 import { DefaultConversationViews } from './DefaultConversationViews.tsx'
+import { countRunningSubagents } from './SessionAggregateCard.tsx'
 import css from './ConversationRoot.module.css'
 
 /** Full props composed from the strict session body contract. */
@@ -22,10 +29,18 @@ export type ConversationSessionHeaderProps = ConversationSessionHeaderSlotProps
 type ViewsMoreMenuProps =
   Omit<ConversationViewActionsOwnerProps, 'onDismiss'>
   & Pick<ConversationSessionHeaderSlotProps, 'renderSlot'>
-  & { readonly label: string; readonly current: boolean }
+  & { readonly label: string; readonly current: boolean; readonly hasOverflow: boolean }
+
+function AddViewGlyph() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M8 3.25v9.5M3.25 8h9.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+    </svg>
+  )
+}
 
 /** The View tab row's More launcher; its menu rows come from `conversation.session.header.views.actions`. */
-function ViewsMoreMenu({ label, current, entries, onOpen, onPinnedChange, renderSlot }: ViewsMoreMenuProps) {
+function ViewsMoreMenu({ label, current, hasOverflow, entries, onOpen, onPinnedChange, renderSlot }: ViewsMoreMenuProps) {
   const [open, setOpen] = useState(false)
   const onDismiss = (): void => { setOpen(false) }
   return (
@@ -33,8 +48,9 @@ function ViewsMoreMenu({ label, current, entries, onOpen, onPinnedChange, render
       anchor={(
         <Tooltip label={label} portal>
           <Button size="sm" className={clsx(css.viewsMore, current && css.viewsMoreActive)} aria-label={label} aria-haspopup="menu" aria-expanded={open}
+            data-views-more-mode={hasOverflow ? 'overflow' : 'add'}
             onClick={() => { setOpen(value => !value) }}>
-            <IconEllipsisOutlineRegular size={13} />
+            {hasOverflow ? <IconEllipsisOutlineRegular size={13} /> : <AddViewGlyph />}
           </Button>
         </Tooltip>
       )}>
@@ -100,19 +116,57 @@ function equalBreadcrumbs(left: readonly Breadcrumb[], right: readonly Breadcrum
     })
 }
 
+function AggregateCardToggleGlyph() {
+  return (
+    <svg className={css.aggregateToggleIcon} width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+      <path
+        d="M10 3.25 3.25 6.75 10 10.25 16.75 6.75 10 3.25Z"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M3.25 10.25 10 13.75 16.75 10.25"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M3.25 13.5 10 17 16.75 13.5"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
+
 /**
  * Renders Session header chrome above the resident conversation scrollport.
  * @param props - Strict Session store, view ledger, navigation, render, and locale shares.
  * @returns Session navigation controls, with title and tabs after conversation starts.
  */
 export function ConversationSessionHeader({
-  sessionId, hideChrome, useSessions, useConversationViews, useStore,
+  sessionId, hideChrome, useSessions, useSessionStatus, useConversationViews, useStore,
   renderSlot, open, selectView, setPinned, t, useEntryPins, useEntryActions,
 }: ConversationSessionHeaderProps) {
   const tabs = useConversationViews(value => value)
   const selectedId = useStore(s => s.view)
   const active = resolveActiveView(tabs, selectedId)
   const ancestry = useSessions(s => deriveAncestry(s, sessionId), equalBreadcrumbs)
+  const projections = useSessions(s => s.projectionsBySession)
+  const summaries = useSessions(s => s.byId)
+  const statuses = useSessionStatus(value => value)
+  const wide = useViewportWide()
+  const sidebarRightOpen = useSidebarRightOpen(sessionId)
+  const aggregateOpen = useSessionAggregateCardOpen(sessionId, wide, sidebarRightOpen)
+  const runningSubagents = useMemo(
+    () => countRunningSubagents(sessionId, projections, summaries, statuses),
+    [sessionId, projections, summaries, statuses],
+  )
   const unpinned = useEntryPins(ids => ids)
   const hasEntryActions = useEntryActions(registered => registered)
   const showTabs = !hideChrome && tabs.length > 1
@@ -208,6 +262,28 @@ export function ConversationSessionHeader({
             <div className={css.headerUtilities}>
               {renderSlot('conversation.session.header.utilities', {})}
             </div>
+            <div className={css.headerAggregateControl}>
+              <Tooltip label={t(aggregateOpen ? 'aggregate.toggleClose' : 'aggregate.toggleOpen')} side="bottom" delayMs={500}>
+                <button
+                  type="button"
+                  className={clsx(css.aggregateToggle, aggregateOpen && css.aggregateToggleActive)}
+                  aria-label={t(aggregateOpen ? 'aggregate.toggleClose' : 'aggregate.toggleOpen')}
+                  aria-expanded={aggregateOpen}
+                  aria-pressed={aggregateOpen}
+                  data-session-aggregate-toggle=""
+                  data-active={aggregateOpen || undefined}
+                  onClick={() => { toggleSessionAggregateCard(sessionId, wide, sidebarRightOpen) }}
+                >
+                  <AggregateCardToggleGlyph />
+                  <span className={css.aggregateToggleLabel} aria-hidden="true">
+                    {t('aggregate.toggleLabel')}
+                  </span>
+                  {!aggregateOpen && runningSubagents > 0 && (
+                    <span className={css.aggregateLiveDot} data-aggregate-running-dot="" aria-hidden="true" />
+                  )}
+                </button>
+              </Tooltip>
+            </div>
           </>
         )}
         <div className={css.headerCorner} data-conversation-header-corner="">
@@ -236,6 +312,7 @@ export function ConversationSessionHeader({
             <ViewsMoreMenu
               label={t('session.moreViews')}
               current={currentInMore}
+              hasOverflow={moreTabs.length > 0}
               entries={moreTabs.map(viewTab => ({
                 id: viewTab.id, label: viewTab.label,
                 pinned: !unpinned.includes(viewTab.id), active: viewTab.id === active?.id,

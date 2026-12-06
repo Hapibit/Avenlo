@@ -1,65 +1,59 @@
 /**
  * ModelSelect: the composer's named model seat (`conversation.input.model`).
- * Two-level selection per figma 496:26454's MenuDropdown: the root menu is
- * the Model / Effort row pair (label + current value + a right chevron),
- * each drilling into its own list — the provider-grouped model list over
- * the shared directory, and the effort levels. The trigger (313:14108's
- * ToggleButton) shows both: model name + effort in the caption tone.
- * Model catalogs above four entries show search, which retains focus while
- * ↑/↓ cycle the highlighted result; Enter and Tab accept it. Smaller model
- * catalogs, root panes, and effort panes move focus between rows. Escape and Shift+Tab leave a drilled pane first and otherwise close
- * back to the trigger. A drilled pane focuses the current effort or model
- * search field. Provider headings paint their background only while pinned
- * by scrolling. Clearing a query restores the full list and search focus.
- * Selecting restores trigger focus without a ring until the trigger loses focus
- * or the menu reopens. Model names match a case-insensitive ordered subsequence
- * within each provider group, ranked by
- * prefix, alignment score, then catalog order. Returning to the root pane
- * hands focus back to the cell that opened it. Data and submission ride the
- * same per-session ModelDirectory as the /model popup; exact-model reasoning
- * metadata and the selected effort come from the Host rather than a
- * client-owned vocabulary. A rejected selection announces through the shared
- * transient Toast anchored to the composer card; the in-menu strip with
- * Retry remains the catalog-load surface. While the directory's pending
- * selection is unsettled, the trigger shows a spinner in place of its
- * chevron, and each row whose value that selection carries shows one in place
- * of its check mark.
+ *
+ * Avenlo redesign:
+ * - Trigger: clean rounded capsule chip showing model name + current effort
+ *   (no resting chevron; shows a spinner while a selection is pending).
+ * - Root popover (when the active model exposes reasoning efforts): a compact
+ *   272px floating card with the rose-berry active effort headline, a clickable
+ *   `Model · Provider ›` subtitle that drills into the provider-grouped model
+ *   switcher, and a tactile capsule reasoning slider supporting smooth pointer
+ *   dragging, spring-snap stops, tick pulses, and keyboard stepping.
+ * - Model switcher pane: back button to return to the slider (when applicable),
+ *   fuzzy search above four models, sticky provider headings, keyboard walking
+ *   (`↑`/`↓`, `Enter`, `Tab`, `Shift+Tab`, `Escape`), and pending spinners.
+ * - Models without reasoning efforts (or unselected sessions) open directly on
+ *   the provider-grouped model switcher to avoid an unnecessary extra click.
  */
 import { MenuGroup, MenuSurface, observeStickyMenuGroups } from '@deepseek-ai/dsh-client-ui-primitives'
 import {
   useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
-  type CSSProperties, type KeyboardEvent, type FocusEvent,
+  type CSSProperties, type FocusEvent, type KeyboardEvent, type PointerEvent,
 } from 'react'
 import { createPortal } from 'react-dom'
 import clsx from 'clsx'
 import type { ModelReasoningEffort, ModelSelection } from '@deepseek-ai/dsh-api-remotes/client'
 import {
-  IconCheckOutlineRegular, IconChevronDownOutlineRegular, IconChevronRightOutlineRegular, IconCloseFillRegular,
-  IconDataOutlineRegular, IconWarningOutlineRegular, Input, rankByName, StateDot, Toast,
+  IconCheckOutlineRegular, IconChevronLeftOutlineRegular, IconChevronRightOutlineRegular,
+  IconCloseFillRegular, IconDataOutlineRegular, IconWarningOutlineRegular,
+  Input, rankByName, StateDot, Toast,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ModelLabelOwner, ModelSelectInjected } from './slots.ts'
 import css from './ModelSelect.module.css'
 import { orderModelProviders } from './provider-order.ts'
 
-/** Which pane the dropdown shows: the two-row root or one drilled-in list. */
-type Pane = 'root' | 'model' | 'effort'
+/** Which pane the popover shows: the capsule effort slider or the model switcher. */
+type Pane = 'root' | 'model'
 
-/** One dynamic effort row; undefined means preserve the provider default. */
+/** One dynamic effort stop; undefined preserves the provider default. */
 interface EffortChoice {
   key: string
   effort: string | undefined
   label: string
 }
 
-/** Unplaced portal card: hidden but laid out at a fixed origin so offsetWidth/offsetHeight are real (Menu primitive's measure pass). */
+/** Unplaced portal card: hidden but laid out at a fixed origin so offsetWidth/offsetHeight are real. */
 const MEASURE_STYLE: CSSProperties = { visibility: 'hidden', left: 0, top: 0 }
+
+/** Half the 30px slider thumb diameter; aligns track ends and tick centers. */
+const SLIDER_PAD = 15
 
 /**
  * Render the composer model seat.
  * @param props - owner share (locked) + injected face (shared directory
  * store/verbs) + the standard locale seat.
- * @returns the trigger and, while open, the two-level menu.
+ * @returns the trigger and, while open, the effort slider / model switcher popover.
  */
 export function ModelSelect(
   { locked, available, directory, load, select, t, renderSlot }:
@@ -75,15 +69,27 @@ export function ModelSelect(
   const [query, setQuery] = useState('')
   const [highlightedIndex, setHighlightedIndex] = useState<number | null>(null)
   const [selectionFocus, setSelectionFocus] = useState(false)
+  const [dragRatio, setDragRatio] = useState<number | null>(null)
+  const [dragIndex, setDragIndex] = useState<number | null>(null)
+  const [snapping, setSnapping] = useState(false)
+  const [pulsedTick, setPulsedTick] = useState<number | null>(null)
+  const [returning, setReturning] = useState(false)
+  const [maxBurstSeq, setMaxBurstSeq] = useState(0)
   // The in-menu error strip serves catalog loads (its Retry re-runs the
   // load); a rejected SELECTION announces through the transient toast
   // instead, so the strip renders only while the latest failure-capable
   // action was a load.
   const lastActionRef = useRef<'load' | 'select'>('load')
+  const closeOnSelectRef = useRef(true)
+  const draggingRef = useRef(false)
+  const wasMaxRef = useRef(false)
+  const pulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [toast, setToast] = useState<{ seq: number; text: string } | null>(null)
   const toastSeq = useRef(0)
   const rootRef = useRef<HTMLDivElement | null>(null)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const sliderRef = useRef<HTMLDivElement | null>(null)
+  const modelTriggerRef = useRef<HTMLButtonElement | null>(null)
   const searchRef = useRef<HTMLInputElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
   const groupsRef = useRef<HTMLDivElement | null>(null)
@@ -146,17 +152,50 @@ export function ModelSelect(
         label: effort.name,
       })),
     ], [reasoning, t])
+  const hasEffortSlider = currentChoice !== undefined && reasoning !== undefined && effortChoices.length > 0
+  const activePane: Pane = pane === 'root' && hasEffortSlider ? 'root' : 'model'
   const { pending } = state
   const busy = pending !== null
+
+  const maxEffortIndex = Math.max(0, effortChoices.length - 1)
+  const committedEffortIndex = Math.max(0, effortChoices.findIndex(choice => choice.effort === effectiveEffort))
+  const pendingEffortIndex = useMemo(() => {
+    if (pending === null || state.current === null) return null
+    if (pending.provider !== state.current.provider || pending.model !== state.current.model) return null
+    const idx = effortChoices.findIndex(choice => choice.effort === pending.reasoningEffort)
+    return idx >= 0 ? idx : null
+  }, [pending, state.current, effortChoices])
+  const isEffortPending = pendingEffortIndex !== null
+  const liveEffortIndex = dragIndex ?? pendingEffortIndex ?? committedEffortIndex
+  const liveEffortChoice = effortChoices[liveEffortIndex]
+  const isAtMax = hasEffortSlider && maxEffortIndex > 0 && liveEffortIndex === maxEffortIndex
+  const sliderRatio = dragRatio ?? (maxEffortIndex === 0 ? 1 : liveEffortIndex / maxEffortIndex)
+  const displayEffortLabel = hasEffortSlider ? (liveEffortChoice?.label ?? effortLabel) : effortLabel
+
+  useEffect(() => {
+    if (!open || activePane !== 'root' || !isAtMax) {
+      wasMaxRef.current = false
+      return
+    }
+    if (!wasMaxRef.current) {
+      wasMaxRef.current = true
+      setMaxBurstSeq(seq => seq + 1)
+    }
+  }, [open, activePane, isAtMax])
 
   const reload = (): void => {
     lastActionRef.current = 'load'
     load()
   }
 
+  useEffect(() => () => {
+    if (pulseTimerRef.current !== null) clearTimeout(pulseTimerRef.current)
+  }, [])
+
   useEffect(() => {
     if (!open) return
     const closeOutside = (event: MouseEvent): void => {
+      if (draggingRef.current) return
       // The portaled card is outside the trigger subtree; check both.
       if (rootRef.current?.contains(event.target as Node) === true) return
       if (menuRef.current?.contains(event.target as Node) === true) return
@@ -173,45 +212,48 @@ export function ModelSelect(
     }
   }, [showSearch])
 
-  // Pane switches unmount the focused row; restore focus inside the menu so
-  // keyboard navigation remains available.
-  const paneFocus = useRef<'drill' | 'model' | 'effort' | null>(null)
+  // Pane switches unmount the focused control; restore focus inside the popover
+  // so keyboard navigation remains available.
+  const paneFocus = useRef<'slider' | 'drill' | 'model-trigger' | null>(null)
   const previousShowSearch = useRef(showSearch)
   useEffect(() => {
     const changedSearchMode = previousShowSearch.current !== showSearch
     previousShowSearch.current = showSearch
-    const intent = paneFocus.current ?? (changedSearchMode && pane === 'model' ? 'drill' : null)
+    const intent = paneFocus.current ?? (changedSearchMode && activePane === 'model' ? 'drill' : null)
     paneFocus.current = null
     if (!open || intent === null) return
-    if (intent === 'drill') {
-      if (pane === 'model' && showSearch) {
-        searchRef.current?.focus()
-        return
-      }
-      // The checked row is the value in use; a pane without one opens on its
-      // first row.
-      const checked = menuRef.current?.querySelector<HTMLElement>('[role="menuitemradio"][aria-checked="true"]:not([disabled])')
-      const target = checked ?? itemRefs.current.find(item => item !== null && !item.disabled)
-      // Rows a selection in flight disabled cannot take the keyboard; the
-      // trigger does, so the card's keys still reach the menu.
-      ;(target ?? triggerRef.current)?.focus()
+    if (intent === 'slider') {
+      sliderRef.current?.focus({ preventScroll: true })
       return
     }
-    const cell = itemRefs.current[intent === 'effort' ? 1 : 0]
-    ;(cell !== null && cell !== undefined && !cell.disabled ? cell : triggerRef.current)?.focus()
-  }, [open, pane, showSearch])
+    if (intent === 'model-trigger') {
+      ;(modelTriggerRef.current ?? sliderRef.current ?? triggerRef.current)?.focus({ preventScroll: true })
+      return
+    }
+    if (activePane === 'model' && showSearch) {
+      searchRef.current?.focus()
+      return
+    }
+    // The checked row is the value in use; a pane without one opens on its
+    // first row.
+    const checked = menuRef.current?.querySelector<HTMLElement>('[role="menuitemradio"][aria-checked="true"]:not([disabled])')
+    const target = checked ?? itemRefs.current.find(item => item !== null && !item.disabled)
+    // Rows a selection in flight disabled cannot take the keyboard; the
+    // trigger does, so the card's keys still reach the menu.
+    ;(target ?? triggerRef.current)?.focus()
+  }, [open, activePane, showSearch])
 
   useEffect(() => {
     const viewport = groupsRef.current
     if (viewport === null) return
     return observeStickyMenuGroups(viewport)
-  }, [available, open, pane, filteredGroups])
+  }, [available, open, activePane, filteredGroups])
 
   useLayoutEffect(() => {
-    if (open && pane === 'model' && activeModelIndex >= 0) {
+    if (open && activePane === 'model' && activeModelIndex >= 0) {
       itemRefs.current[activeModelIndex]?.scrollIntoView({ block: 'nearest' })
     }
-  }, [open, pane, activeModelIndex, visibleModels])
+  }, [open, activePane, activeModelIndex, visibleModels])
 
   // The portal needs viewport coordinates from the trigger and the menu's
   // measured size before paint. Slot content can resize without parent renders.
@@ -243,17 +285,43 @@ export function ModelSelect(
       window.removeEventListener('scroll', place, true)
       window.removeEventListener('resize', place)
     }
-  }, [available, open, pane, state, query])
+  }, [available, open, activePane, state, query])
 
   if (!available) return null
 
+  const pulseTick = (index: number): void => {
+    if (pulseTimerRef.current !== null) clearTimeout(pulseTimerRef.current)
+    setPulsedTick(index)
+    pulseTimerRef.current = setTimeout(() => {
+      setPulsedTick(null)
+      pulseTimerRef.current = null
+    }, 180)
+  }
+
+  const ratioAt = (clientX: number): number => {
+    const rect = sliderRef.current?.getBoundingClientRect()
+    if (rect === undefined) return sliderRatio
+    const usable = rect.width - SLIDER_PAD * 2
+    if (usable <= 0) return sliderRatio
+    return Math.max(0, Math.min(1, (clientX - rect.left - SLIDER_PAD) / usable))
+  }
+
   const show = (): void => {
     setSelectionFocus(false)
+    setReturning(false)
+    setSnapping(false)
+    setDragRatio(null)
+    setDragIndex(null)
     triggerRef.current?.focus()
     setQuery('')
     setHighlightedIndex(null)
-    if (currentChoice === undefined) paneFocus.current = 'drill'
-    setPane(currentChoice === undefined ? 'model' : 'root')
+    if (hasEffortSlider) {
+      paneFocus.current = 'slider'
+      setPane('root')
+    } else {
+      paneFocus.current = 'drill'
+      setPane('model')
+    }
     setOpen(true)
     reload()
   }
@@ -264,6 +332,10 @@ export function ModelSelect(
   }
 
   const close = (restoreFocus = false): void => {
+    draggingRef.current = false
+    setDragRatio(null)
+    setDragIndex(null)
+    setReturning(false)
     setOpen(false)
     setPane('root')
     if (restoreFocus) queueMicrotask(() => { triggerRef.current?.focus() })
@@ -274,16 +346,18 @@ export function ModelSelect(
     close(true)
   }
 
-  const drill = (next: Pane): void => {
+  const drillToModels = (): void => {
     setQuery('')
     setHighlightedIndex(null)
+    setReturning(false)
     paneFocus.current = 'drill'
-    setPane(next)
+    setPane('model')
   }
 
-  /** Leave a drilled pane for the root one, handing the keyboard back to its cell. */
-  const back = (from: Exclude<Pane, 'root'>): void => {
-    paneFocus.current = from
+  /** Leave the model switcher for the effort slider, returning focus to the model subtitle button. */
+  const backToEffort = (): void => {
+    setReturning(true)
+    paneFocus.current = 'model-trigger'
     setPane('root')
   }
 
@@ -304,13 +378,48 @@ export function ModelSelect(
     if (event.nativeEvent.isComposing) return
     if (event.key === 'Escape' && open) {
       event.preventDefault()
-      // Escape backs out of a drilled pane first, then closes.
-      if (pane !== 'root' && currentChoice !== undefined) back(pane)
+      // Escape backs out of the model switcher to the effort slider first, then closes.
+      if (activePane === 'model' && hasEffortSlider) backToEffort()
       else close(true)
       return
     }
     if (!open) return
-    if (pane === 'model' && showSearch && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+    if (activePane === 'root') {
+      if (event.key === 'Tab') {
+        const focused = document.activeElement
+        if (event.shiftKey) {
+          event.preventDefault()
+          if (focused === modelTriggerRef.current && sliderRef.current !== null) {
+            sliderRef.current.focus()
+          } else {
+            close(true)
+          }
+          return
+        }
+        if (focused === triggerRef.current) {
+          event.preventDefault()
+          ;(sliderRef.current ?? modelTriggerRef.current)?.focus()
+          return
+        }
+        if (focused === sliderRef.current && modelTriggerRef.current !== null) {
+          event.preventDefault()
+          modelTriggerRef.current.focus()
+          return
+        }
+        if (modelTriggerRef.current !== null && focused === modelTriggerRef.current) {
+          event.preventDefault()
+          modelTriggerRef.current.click()
+          return
+        }
+        return
+      }
+      if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && document.activeElement === triggerRef.current) {
+        event.preventDefault()
+        ;(event.key === 'ArrowDown' ? sliderRef.current : modelTriggerRef.current)?.focus()
+      }
+      return
+    }
+    if (showSearch && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
       event.preventDefault()
       if (!busy && visibleModels.length > 0) {
         const direction = event.key === 'ArrowDown' ? 1 : -1
@@ -319,7 +428,7 @@ export function ModelSelect(
       }
       return
     }
-    if (pane === 'model' && showSearch && event.target instanceof HTMLInputElement
+    if (showSearch && event.target instanceof HTMLInputElement
       && (event.key === 'Enter' || (event.key === 'Tab' && !event.shiftKey))) {
       if (event.key === 'Tab' && visibleModels.length === 0) return
       event.preventDefault()
@@ -333,14 +442,14 @@ export function ModelSelect(
     if (event.key === 'Tab') {
       if (event.shiftKey) {
         event.preventDefault()
-        if (pane !== 'root' && currentChoice !== undefined) back(pane)
+        if (hasEffortSlider) backToEffort()
         else close(true)
         return
       }
       // Settling activates the row the keyboard is on; with focus still on the
       // trigger, Tab enters the menu at the value in use instead. Any other
-      // control inside the card (a retry button) keeps the browser's traversal,
-      // so the keystroke stays unconsumed there.
+      // control inside the card (a retry or back button) keeps the browser's
+      // traversal, so the keystroke stays unconsumed there.
       const focused = document.activeElement
       const rows = itemRefs.current.filter((item): item is HTMLButtonElement => item !== null)
       if (focused instanceof HTMLButtonElement && rows.includes(focused)) {
@@ -350,7 +459,7 @@ export function ModelSelect(
       }
       if (focused !== triggerRef.current) return
       event.preventDefault()
-      if (pane === 'model' && showSearch) {
+      if (showSearch) {
         setHighlightedIndex(null)
         searchRef.current?.focus()
         return
@@ -366,6 +475,7 @@ export function ModelSelect(
   }
 
   const onBlur = (event: FocusEvent<HTMLDivElement>): void => {
+    if (draggingRef.current) return
     if (event.relatedTarget instanceof Node && (
       rootRef.current?.contains(event.relatedTarget) === true
       || menuRef.current?.contains(event.relatedTarget) === true
@@ -376,7 +486,7 @@ export function ModelSelect(
   const settleSelection = (result: Awaited<ReturnType<ModelSelectInjected['select']>>): void => {
     if (result === undefined) return
     if (result.ok) {
-      if (rootRef.current !== null) closeAfterSelection()
+      if (closeOnSelectRef.current && rootRef.current !== null) closeAfterSelection()
       return
     }
     const { error } = result
@@ -389,11 +499,14 @@ export function ModelSelect(
     })
   }
 
-  const submit = (selection: ModelSelection): void => {
+  const submit = (selection: ModelSelection, closeOnSuccess: boolean): void => {
     lastActionRef.current = 'select'
-    // Disabled option rows cannot retain focus while a selection is pending.
-    setSelectionFocus(true)
-    triggerRef.current?.focus()
+    closeOnSelectRef.current = closeOnSuccess
+    if (closeOnSuccess) {
+      // Disabled option rows cannot retain focus while a selection is pending.
+      setSelectionFocus(true)
+      triggerRef.current?.focus()
+    }
     void select(selection).then(settleSelection)
   }
 
@@ -402,21 +515,82 @@ export function ModelSelect(
       closeAfterSelection()
       return
     }
-    submit(selection)
+    submit(selection, true)
   }
 
   const chooseEffort = (effort: string | undefined): void => {
-    if (state.current === null) return
-    if (effectiveEffort === effort) {
-      closeAfterSelection()
-      return
-    }
+    if (state.current === null || effectiveEffort === effort) return
     const selection: ModelSelection = {
       provider: state.current.provider,
       model: state.current.model,
       ...effort === undefined ? {} : { reasoningEffort: effort },
     }
-    submit(selection)
+    submit(selection, false)
+  }
+
+  const onSliderPointerDown = (event: PointerEvent<HTMLDivElement>): void => {
+    if (busy || effortChoices.length === 0) return
+    event.preventDefault()
+    sliderRef.current?.focus({ preventScroll: true })
+    draggingRef.current = true
+    try { event.currentTarget.setPointerCapture(event.pointerId) } catch { /* synthetic events */ }
+    const nextRatio = maxEffortIndex === 0 ? 1 : ratioAt(event.clientX)
+    const nextIndex = Math.round(nextRatio * maxEffortIndex)
+    setSnapping(true)
+    setDragRatio(nextRatio)
+    setDragIndex(nextIndex)
+    if (nextIndex !== liveEffortIndex) pulseTick(nextIndex)
+  }
+
+  const onSliderPointerMove = (event: PointerEvent<HTMLDivElement>): void => {
+    if (!draggingRef.current) return
+    setSnapping(false)
+    const nextRatio = maxEffortIndex === 0 ? 1 : ratioAt(event.clientX)
+    const nextIndex = Math.round(nextRatio * maxEffortIndex)
+    setDragRatio(nextRatio)
+    setDragIndex((prev) => {
+      if (prev !== nextIndex) pulseTick(nextIndex)
+      return nextIndex
+    })
+  }
+
+  const finishSliderDrag = (event: PointerEvent<HTMLDivElement>): void => {
+    if (!draggingRef.current) return
+    draggingRef.current = false
+    const nextRatio = maxEffortIndex === 0 ? 1 : ratioAt(event.clientX)
+    const targetIndex = Math.round(nextRatio * maxEffortIndex)
+    setSnapping(true)
+    setDragRatio(null)
+    setDragIndex(null)
+    const target = effortChoices[targetIndex]
+    if (target !== undefined) chooseEffort(target.effort)
+  }
+
+  const onSliderKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
+    if (busy || effortChoices.length === 0) return
+    if (event.key === 'Enter') {
+      event.preventDefault()
+      event.stopPropagation()
+      closeAfterSelection()
+      return
+    }
+    const keyMap: Partial<Record<string, number>> = {
+      ArrowLeft: liveEffortIndex - 1,
+      ArrowDown: liveEffortIndex - 1,
+      ArrowRight: liveEffortIndex + 1,
+      ArrowUp: liveEffortIndex + 1,
+      Home: 0,
+      End: maxEffortIndex,
+    }
+    const mapped = keyMap[event.key]
+    if (mapped === undefined) return
+    event.preventDefault()
+    event.stopPropagation()
+    const nextIndex = Math.max(0, Math.min(maxEffortIndex, mapped))
+    setSnapping(true)
+    if (nextIndex !== liveEffortIndex) pulseTick(nextIndex)
+    const target = effortChoices[nextIndex]
+    if (target !== undefined) chooseEffort(target.effort)
   }
 
   const waiting = currentChoice === undefined && state.status === 'loading'
@@ -424,14 +598,14 @@ export function ModelSelect(
     ? t('trigger.loading')
     : currentChoice?.model.name
       ?? t('trigger.fallback')
-  const triggerLabel = effortLabel === undefined ? modelLabel : `${modelLabel} · ${effortLabel}`
+  const triggerLabel = displayEffortLabel === undefined ? modelLabel : `${modelLabel} · ${displayEffortLabel}`
   const triggerAria = waiting
     ? t('trigger.loading')
     : currentChoice === undefined
       ? t('trigger.selectAria')
-      : effortLabel === undefined
+      : displayEffortLabel === undefined
         ? t('trigger.aria', { model: modelLabel })
-        : t('trigger.ariaEffort', { model: modelLabel, effort: effortLabel })
+        : t('trigger.ariaEffort', { model: modelLabel, effort: displayEffortLabel })
   const renderModelLabel = (
     provider: ModelLabelOwner['provider'], model: ModelLabelOwner['model'],
     placement: ModelLabelOwner['placement'], selected: boolean,
@@ -449,6 +623,8 @@ export function ModelSelect(
     return (node: HTMLButtonElement | null) => { itemRefs.current[at] = node }
   }
 
+  const sliderStyle = { '--r': sliderRatio.toFixed(4) } as CSSProperties
+
   return (
     <div
       ref={rootRef}
@@ -463,7 +639,7 @@ export function ModelSelect(
       <button
         ref={triggerRef}
         type="button"
-        className={css.trigger}
+        className={clsx(css.trigger, open && css.triggerOpen)}
         aria-label={triggerAria}
         aria-haspopup="menu"
         aria-expanded={open}
@@ -485,10 +661,8 @@ export function ModelSelect(
         <span className={css.triggerLabel}>
           {currentChoice === undefined ? modelLabel : renderModelLabel(currentChoice.group.provider, currentChoice.model, 'trigger', true)}
         </span>
-        {effortLabel !== undefined && <span className={css.triggerEffort}>{effortLabel}</span>}
-        {busy
-          ? <StateDot state="ongoing" />
-          : <IconChevronDownOutlineRegular className={clsx(css.chevron, open && css.chevronOpen)} />}
+        {displayEffortLabel !== undefined && <span className={css.triggerEffort}>{displayEffortLabel}</span>}
+        {busy && <StateDot state="ongoing" />}
       </button>
 
       {/* Portaled to body (Menu primitive's portal mode) so the sidebar and
@@ -498,33 +672,167 @@ export function ModelSelect(
         <MenuSurface
           ref={menuRef}
           id={`${id}-menu`}
-          className={css.menu}
+          className={clsx(css.menu, activePane === 'root' ? css.menuSlider : css.menuModels)}
           style={menuPos ?? MEASURE_STYLE}
-          role={pane === 'model' ? 'group' : 'menu'}
+          role={activePane === 'model' ? 'group' : 'menu'}
           aria-label={t('menu.aria')}
           aria-busy={state.status === 'loading' || busy}
         >
-          {pane === 'root' && (
-            <>
-              <button ref={itemRef()} type="button" role="menuitem" className={css.cell} onClick={() => { drill('model') }}>
-                <span className={css.cellLabel}>{t('menu.model')}</span>
-                <span className={css.cellValue}>
-                  {currentChoice === undefined ? modelLabel : renderModelLabel(currentChoice.group.provider, currentChoice.model, 'menu', true)}
-                </span>
-                <IconChevronRightOutlineRegular className={css.cellChevron} />
-              </button>
-              {reasoning !== undefined && (
-                <button ref={itemRef()} type="button" role="menuitem" className={css.cell} onClick={() => { drill('effort') }}>
-                  <span className={css.cellLabel}>{t('menu.effort')}</span>
-                  <span className={css.cellValue}>{effortLabel}</span>
-                  <IconChevronRightOutlineRegular className={css.cellChevron} />
-                </button>
+          {activePane === 'root' && currentChoice !== undefined && (
+            <div className={clsx(css.effortMain, returning && css.effortMainBack)}>
+              {state.error !== null && lastActionRef.current === 'load' && (
+                <div className={css.error}>
+                  <span>{t('error.action', { message: state.error })}</span>
+                  <button type="button" className={css.retry} onClick={reload}>{t('retry')}</button>
+                </div>
               )}
-            </>
+              <div className={css.effortHead}>
+                <span className={css.effortEyebrow} aria-hidden="true">{t('menu.effort')}</span>
+                <span className={css.effortNowRow}>
+                  <span
+                    key={isAtMax ? `max-${maxBurstSeq}` : 'normal'}
+                    className={clsx(css.effortNow, isAtMax && css.effortNowMax)}
+                  >
+                    {displayEffortLabel}
+                  </span>
+                  {isEffortPending && <StateDot state="ongoing" />}
+                </span>
+                <button
+                  ref={modelTriggerRef}
+                  type="button"
+                  role="menuitem"
+                  className={css.effortModel}
+                  aria-haspopup="menu"
+                  aria-expanded={false}
+                  title={t('menu.switchModel')}
+                  onClick={drillToModels}
+                >
+                  <span className={css.effortModelName}>
+                    {renderModelLabel(currentChoice.group.provider, currentChoice.model, 'menu', true)}
+                  </span>
+                  <span className={css.effortModelSep} aria-hidden="true">·</span>
+                  <span className={css.effortModelGroup}>{currentChoice.group.provider.name}</span>
+                  <IconChevronRightOutlineRegular className={css.effortModelChevron} />
+                </button>
+              </div>
+              <div
+                ref={sliderRef}
+                role="slider"
+                tabIndex={0}
+                className={clsx(
+                  css.effortSlider,
+                  snapping && css.effortSliderSnapping,
+                  dragRatio !== null && css.effortSliderDragging,
+                  isAtMax && css.effortSliderMax,
+                  busy && css.effortSliderBusy,
+                )}
+                data-max-effort={isAtMax ? '' : undefined}
+                style={sliderStyle}
+                aria-label={t('menu.effort')}
+                aria-valuemin={0}
+                aria-valuemax={maxEffortIndex}
+                aria-valuenow={liveEffortIndex}
+                aria-valuetext={liveEffortChoice?.label ?? displayEffortLabel}
+                aria-disabled={busy || undefined}
+                onPointerDown={onSliderPointerDown}
+                onPointerMove={onSliderPointerMove}
+                onPointerUp={finishSliderDrag}
+                onPointerCancel={finishSliderDrag}
+                onKeyDown={onSliderKeyDown}
+              >
+                <div className={clsx(css.effortSliderInner, isAtMax && css.effortSliderRecoil)} key={isAtMax ? `recoil-${maxBurstSeq}` : 'rest'}>
+                  <div className={css.effortTrack}>
+                    <div className={clsx(css.effortFill, isAtMax && css.effortFillMax)} />
+                  </div>
+                  {effortChoices.map((choice, index) => {
+                    const pos = maxEffortIndex === 0 ? 1 : index / maxEffortIndex
+                    const tickStyle = {
+                      left: `calc(15px + (100% - 30px) * ${pos})`,
+                      '--tick-i': String(index),
+                    } as CSSProperties
+                    return (
+                      <i
+                        key={isAtMax ? `${choice.key}-max-${maxBurstSeq}` : choice.key}
+                        aria-hidden="true"
+                        className={clsx(
+                          css.effortTick,
+                          index <= liveEffortIndex && css.effortTickOn,
+                          pulsedTick === index && css.effortTickPulse,
+                          isAtMax && index < maxEffortIndex && css.effortTickWave,
+                        )}
+                        style={tickStyle}
+                      />
+                    )
+                  })}
+                  {isAtMax && maxBurstSeq > 0 && (
+                    <div key={`burst-${maxBurstSeq}`} className={css.maxBurst} aria-hidden="true">
+                      <span className={css.maxShockwave} />
+                      <span className={css.maxShockwaveOuter} />
+                      <span className={clsx(css.maxSpark, css.maxSpark1)} />
+                      <span className={clsx(css.maxSpark, css.maxSpark2)} />
+                      <span className={clsx(css.maxSpark, css.maxSpark3)} />
+                      <span className={clsx(css.maxSpark, css.maxSpark4)} />
+                      <span className={clsx(css.maxSpark, css.maxSpark5)} />
+                      <span className={clsx(css.maxSpark, css.maxSpark6)} />
+                    </div>
+                  )}
+                  <div className={clsx(css.effortThumb, dragRatio !== null && css.effortThumbActive, isAtMax && css.effortThumbMax)} />
+                </div>
+              </div>
+              <div className={css.effortTickLabels} aria-hidden="true">
+                {effortChoices.map((choice, index) => {
+                  const pos = maxEffortIndex === 0 ? 0.5 : index / maxEffortIndex
+                  const isEdgeStart = index === 0 && maxEffortIndex > 0
+                  const isEdgeEnd = index === maxEffortIndex && maxEffortIndex > 0
+                  const labelStyle: CSSProperties | undefined = isEdgeStart || isEdgeEnd
+                    ? undefined
+                    : maxEffortIndex === 0
+                      ? { left: '50%' }
+                      : { left: `calc(15px + (100% - 30px) * ${pos})` }
+                  return (
+                    <button
+                      key={choice.key}
+                      type="button"
+                      tabIndex={-1}
+                      disabled={busy}
+                      className={clsx(
+                        css.effortTickLabel,
+                        index === liveEffortIndex && css.effortTickLabelActive,
+                        isEdgeStart && css.effortTickLabelStart,
+                        isEdgeEnd && css.effortTickLabelEnd,
+                      )}
+                      style={labelStyle}
+                      onClick={() => {
+                        if (busy) return
+                        setSnapping(true)
+                        if (index !== liveEffortIndex) pulseTick(index)
+                        chooseEffort(choice.effort)
+                        sliderRef.current?.focus({ preventScroll: true })
+                      }}
+                    >
+                      {choice.label}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
           )}
 
-          {pane === 'model' && (
-            <>
+          {activePane === 'model' && (
+            <div className={clsx(css.modelPane, hasEffortSlider && css.modelPaneAnimated)}>
+              {hasEffortSlider && (
+                <div className={css.modelHead}>
+                  <button
+                    type="button"
+                    className={css.modelBack}
+                    aria-label={t('menu.backToEffort')}
+                    onClick={backToEffort}
+                  >
+                    <IconChevronLeftOutlineRegular size={14} />
+                  </button>
+                  <span>{t('menu.model')}</span>
+                </div>
+              )}
               {showSearch && <div className={css.searchRow}>
                 <Input
                   ref={searchRef}
@@ -623,42 +931,7 @@ export function ModelSelect(
               {state.status === 'ready' && filteredGroups.length === 0 && (
                 <div className={css.empty} role="status">{t(choices.length === 0 ? 'empty.models' : 'search.empty')}</div>
               )}
-            </>
-          )}
-
-          {pane === 'effort' && (
-            <>
-              {state.error !== null && lastActionRef.current === 'load' && (
-                <div className={css.error}>
-                  <span>{t('error.action', { message: state.error })}</span>
-                  <button type="button" className={css.retry} onClick={reload}>{t('action.reload')}</button>
-                </div>
-              )}
-              {effortChoices.length === 0
-                ? <div className={css.empty}>{t('empty.efforts')}</div>
-                : effortChoices.map(level => (
-                  <button
-                    ref={itemRef()}
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={effectiveEffort === level.effort}
-                    className={clsx(css.option, effectiveEffort === level.effort && css.selected)}
-                    key={level.key}
-                    disabled={busy}
-                    onClick={() => { chooseEffort(level.effort) }}
-                  >
-                    <span className={css.optionCopy}>
-                      <span className={css.modelName}>{level.label}</span>
-                    </span>
-                    <span className={css.check}>
-                      {pending !== null && pending.provider === state.current?.provider
-                        && pending.model === state.current.model && pending.reasoningEffort === level.effort
-                        ? <StateDot state="ongoing" />
-                        : effectiveEffort === level.effort ? <IconCheckOutlineRegular /> : null}
-                    </span>
-                  </button>
-                ))}
-            </>
+            </div>
           )}
         </MenuSurface>,
         document.body,

@@ -1,6 +1,6 @@
 /** Page-store join: directory × namespaces × credentials, with last-good rows on failure. */
 import { describe, expect, it } from 'vitest'
-import type { RpcResponse } from '@deepseek-ai/dsh-api-remotes/client'
+import type { RpcResponse, SettingsNamespaceView } from '@deepseek-ai/dsh-api-remotes/client'
 import { RemoteError } from '@deepseek-ai/dsh-client-test-runtime'
 import { SettingsDescribeMirror } from '@deepseek-ai/dsh-client-ui-settings/src/client/settings-mirror.ts'
 import { settingsSchema } from './settings-schema.client.ts'
@@ -105,8 +105,9 @@ const NAMESPACES = [
 
 function api(overrides: {
   accountAvailable?: boolean
+  bailianAvailable?: boolean
   providers?: () => Promise<RpcResponse<{ providers: typeof DIRECTORY }>>
-  describeSettings?: () => Promise<RemoteAnswer<{ writable: boolean; hasDocument: boolean; namespaces: typeof NAMESPACES }>>
+  describeSettings?: () => Promise<RemoteAnswer<{ writable: boolean; hasDocument: boolean; namespaces: SettingsNamespaceView[] }>>
   describeCredentials?: (refs: readonly string[]) => Promise<RemoteAnswer<Record<string, unknown>>>
 } = {}) {
   const seenRefs: string[][] = []
@@ -129,8 +130,10 @@ function api(overrides: {
       : remoteFail(response.result.error.message)
   }
   const face = {
-    session: { modelCatalog: async () => remoteOk({ groups: overrides.accountAvailable
-      ? [{ id: 'deepseek-account', models: [{ id: 'deepseek-flash' }] }] : [] }) },
+    session: { modelCatalog: async () => remoteOk({ groups: [
+      ...overrides.accountAvailable ? [{ id: 'deepseek-account', models: [{ id: 'deepseek-flash' }] }] : [],
+      ...overrides.bailianAvailable ? [{ id: 'aliyun-bailian', models: [{ id: 'qwen-plus' }] }] : [],
+    ] }) },
     llm: {
       listProviders: () => mapProviderBatch(rows => rows
         .filter(row => row.active)
@@ -162,6 +165,28 @@ function api(overrides: {
 }
 
 describe('ModelsSettingsStore', () => {
+  it.each([true, false])('uses the Bailian model catalog to reflect a usable voice credential: %s', async (bailianAvailable) => {
+    const route = 'aliyun-bailian'
+    const { ctx, mirror } = api({
+      bailianAvailable,
+      providers: () => Promise.resolve(ok({ providers: [
+        { provider: route, displayName: 'Alibaba Cloud Bailian', settingsNs: 'llm-pi-ai', settingsPath: ['providers', route], active: true },
+      ] })),
+      describeSettings: () => {
+        const profile = { apiKeyEnv: 'DASHSCOPE_API_KEY' }
+        const namespaces: SettingsNamespaceView[] = NAMESPACES.map(entry => entry.ns === 'llm-pi-ai'
+          ? { ...entry, value: { providers: { [route]: profile } } }
+          : entry)
+        return Promise.resolve(remoteOk({ writable: true, hasDocument: true, namespaces }))
+      },
+    })
+    const store = new ModelsSettingsStore(ctx, settingsSchema, mirror)
+    await store.load()
+    const row = store.store.getSnapshot().rows[0]!
+    expect(row.credential?.configured).toBe(false)
+    expect(providerUsable(row)).toBe(bailianAvailable)
+  })
+
   it('describes native variables without exposing secret values and respects the 64-reference limit', async () => {
     const providers = Array.from({ length: 65 }, (_, index) => ({
       provider: `fixture-${index}`, displayName: 'fixture', settingsNs: 'llm-pi-ai', settingsPath: ['providers', `fixture-${index}`], active: false,

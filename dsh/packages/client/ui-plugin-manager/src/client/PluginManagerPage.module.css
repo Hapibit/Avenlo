@@ -193,10 +193,10 @@
 
 /* Center the status label geometrically: beside larger titles the capsule's line-box offset shows. */
 .statusTag {
-  height: 18px;
+  height: 20px;
   padding: 0 7px;
-  font-size: 10px;
-  line-height: 1;
+  font-size: 12px;
+  line-height: 18px;
 }
 
 /* The package an install just enabled: a ring that fades while the list scrolls to it. */
@@ -472,9 +472,10 @@
 /* Retry, uninstall, and the switch at the end of the page's head. */
 .detailActions {
   display: flex;
-  flex: none;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 16px;
+  gap: 12px 16px;
 }
 
 .actions {
@@ -980,7 +981,7 @@ label.registryOption {
 }
 
 .wizardIcon[data-state='error'] {
-  color: var(--dsw-alias-state-warn-label);
+  color: var(--dsw-alias-state-error-primary);
 }
 
 .wizardTitle {
@@ -1096,13 +1097,14 @@ label.registryOption {
   padding: 0 6px;
   border-radius: var(--dsw-radius-sm);
   background: var(--dsw-alias-bg-layer-3);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 18px;
   color: var(--dsw-alias-label-secondary);
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .detailsChevron {
+  .detailsChevron,
+  .guideChevron {
     transition: none;
   }
 }
@@ -1255,6 +1257,7 @@ label.registryOption {
    block sits under the icon (figma detail handoff). */
 .detailHead {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -1299,7 +1302,7 @@ label.registryOption {
 }
 
 .detailName code {
-  font-family: var(--dsw-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-family: var(--ds-font-family-code);
 }
 
 /* The unknown-package note under the name block. */
@@ -1347,6 +1350,7 @@ label.registryOption {
 .sectionCount {
   font-size: 12px;
   line-height: 18px;
+  font-variant-numeric: tabular-nums;
   color: var(--dsw-alias-label-secondary);
 }
 
@@ -1386,7 +1390,7 @@ label.registryOption {
   border-radius: 4px;
   background: var(--dsw-alias-bg-module-platform);
   box-decoration-break: clone;
-  font-family: var(--dsw-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-family: var(--ds-font-family-code);
   font-size: 12px;
 }
 
@@ -1454,9 +1458,9 @@ label.registryOption {
 }
 
 .rowModule {
-  font-family: var(--dsw-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 11.5px;
-  line-height: 16px;
+  font-family: var(--ds-font-family-code);
+  font-size: 12px;
+  line-height: 18px;
   color: var(--dsw-alias-label-tertiary);
   overflow-wrap: anywhere;
 }

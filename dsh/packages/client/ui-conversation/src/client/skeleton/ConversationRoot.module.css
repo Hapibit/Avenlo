@@ -4,7 +4,15 @@
   flex-direction: column;
   height: 100%;
   min-width: 0;
-  background: var(--dsw-alias-bg-base);
+  background: var(--avenlo-bg-canvas-gradient, var(--dsw-alias-bg-base));
+}
+
+.mainArea {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
 }
 
 /* 76px with its rule: the height of the Sidebar's tab strip and header row
@@ -58,6 +66,7 @@
 :global([data-platform='darwin']) .headerLeading,
 :global([data-platform='darwin']) .headerActions,
 :global([data-platform='darwin']) .headerUtilities,
+:global([data-platform='darwin']) .headerAggregateControl,
 :global([data-platform='darwin']) .headerCorner {
   -webkit-app-region: no-drag;
 }
@@ -161,16 +170,169 @@ button.crumb:hover {
   gap: 8px;
 }
 
+/* Consolidate the noisy subagent count pill into the right-hand Aggregated Context Card. */
+.headerActions :has(> button[aria-haspopup='tree']) {
+  display: none;
+}
+
 .headerUtilities {
   display: flex;
-  flex: none;
+  flex: 0 1 auto;
   align-items: center;
-  gap: 8px;
-  margin-left: 20px;
+  gap: 3px;
+  min-width: 0;
+  max-width: 100%;
+  padding-block: 4px;
+  padding-inline: 2px;
+  margin-block: -4px;
+  margin-inline-start: 6px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scroll-padding-inline: 4px;
+  --dsh-scrollbar-width: 0px;
+  --dsh-scrollbar-thumb: transparent;
+  --dsh-scrollbar-thumb-hover: transparent;
+}
+
+.headerUtilities > * {
+  flex: 0 0 auto;
+}
+
+/* Keep consolidated Memory, Knowledge & Log Export hosts mounted (preserving live hooks,
+   status broadcasts, /export dialog, and portaled popovers) while hiding ONLY their duplicate
+   or unused header triggers. Practice guard, Schedule reminders, Open-in-App, Graph,
+   Observation, and escalation strips remain visible. */
+.headerUtilities > :global([data-slot='conversation.session.header.utilities']) :is(
+  [data-avenlo-memory-trigger],
+  [data-avenlo-knowledge-entry],
+  [data-session-log-more]
+) {
+  position: fixed;
+  top: 0;
+  left: -9999px;
+  width: 0;
+  height: 0;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .headerUtilities:empty {
   display: none;
+}
+
+.headerAggregateControl {
+  display: flex;
+  flex: none;
+  align-items: center;
+  margin-left: 3px;
+}
+
+.aggregateToggle {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  corner-shape: round;
+  background: transparent;
+  box-shadow: none;
+  color: rgb(104, 104, 110);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.aggregateToggleIcon {
+  flex: none;
+}
+
+.aggregateToggleLabel {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.aggregateToggle:hover {
+  background: rgb(240, 240, 242);
+  box-shadow: none;
+  color: rgb(13, 13, 13);
+}
+
+:global(body[data-ds-dark-theme]) .aggregateToggle {
+  background: transparent;
+  box-shadow: none;
+  color: rgba(224, 228, 238, 0.86);
+}
+
+:global(body[data-ds-dark-theme]) .aggregateToggle:hover {
+  background: rgba(255, 255, 255, 0.09);
+  box-shadow: none;
+  color: rgb(255, 255, 255);
+}
+
+.aggregateToggleActive {
+  color: rgb(24, 24, 27);
+  background: transparent;
+  box-shadow: none;
+}
+
+:global(body[data-ds-dark-theme]) .aggregateToggleActive {
+  color: rgb(255, 255, 255);
+  background: transparent;
+  box-shadow: none;
+}
+
+.aggregateToggleActive:hover {
+  background: rgb(240, 240, 242);
+  color: rgb(13, 13, 13);
+  box-shadow: none;
+}
+
+:global(body[data-ds-dark-theme]) .aggregateToggleActive:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: rgb(255, 255, 255);
+  box-shadow: none;
+}
+
+.aggregateToggle:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+
+.aggregateLiveDot {
+  position: absolute;
+  top: 2px;
+  right: 3px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  corner-shape: round;
+  background: #7da4f8;
+  box-shadow: 0 0 0 1.5px var(--dsw-alias-bg-base);
+}
+
+@container (max-width: 260px) {
+  .aggregateToggle {
+    width: 26px;
+    padding: 0;
+    gap: 0;
+  }
+
+  .aggregateToggleLabel {
+    display: none;
+  }
 }
 
 /* The far-right corner seat reaches 16px into the header's 28px right padding,
@@ -181,8 +343,8 @@ button.crumb:hover {
   display: flex;
   flex: none;
   align-items: center;
-  margin-left: 8px;
-  margin-right: -16px;
+  margin-left: 3px;
+  margin-right: -12px;
 }
 
 .headerCorner:empty {
@@ -195,7 +357,7 @@ button.crumb:hover {
   position: relative;
   z-index: 1;
   display: flex;
-  gap: 16px 20px;
+  gap: 16px 24px;
   width: 100%;
   min-width: 0;
   box-sizing: border-box;
@@ -208,7 +370,7 @@ button.crumb:hover {
 .viewTabs {
   display: flex;
   flex-wrap: wrap;
-  gap: 32px;
+  gap: 24px;
   min-width: 0;
   min-height: 25px;
 }
@@ -247,7 +409,7 @@ button.crumb:hover {
 }
 
 .tabActive::after {
-  background: var(--dsw-alias-state-business-primary);
+  background: var(--avenlo-gradient-primary, var(--dsw-alias-state-business-primary));
 }
 
 /* The More launcher centers its 22px box on the tab's 16px text line. */
@@ -261,6 +423,10 @@ button.crumb:hover {
   margin-top: -3px;
   padding: 0;
   color: var(--dsw-alias-label-secondary);
+}
+
+.viewsMore:hover {
+  color: var(--dsw-alias-label-primary);
 }
 
 .viewsMoreActive { color: var(--dsw-alias-state-business-primary); }
@@ -415,6 +581,7 @@ button.crumb:hover {
   display: flex;
   flex: 1;
   flex-direction: column;
+  min-width: 0;
   min-height: 0;
 
   /* Shared width axis for the transcript, dock cards, composer, and takeover
@@ -452,6 +619,13 @@ button.crumb:hover {
      gutter moves the input card sideways by the bar's width whenever the two
      differ ([decision](../../../../../../.agents/notes/archived/bug-fix/2026-08-04-composer-tab-gutter-reservation.md)). */
   scrollbar-gutter: stable;
+}
+
+/* Keep the scrollbar thumb transparent when not hovered so no vertical line floats at
+   the chat/context-rail boundary even while the composer holds focus; hover restores body's l1 pair. */
+.scrollBody:not(:hover) {
+  --dsh-scrollbar-thumb: transparent;
+  --dsh-scrollbar-thumb-hover: transparent;
 }
 
 /* The bar also stops 2px short of the scroller's ends, matching its 2px edge

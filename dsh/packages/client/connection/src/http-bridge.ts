@@ -5,7 +5,6 @@
 
 import type { IncomingMessage } from 'node:http'
 import type { PeerScope } from '@deepseek-ai/dsh-typert-protocol'
-import { Readable } from 'node:stream'
 import type { ConnectionFetchHandler } from './rpc.ts'
 
 /** Default carrier cap for all HTTP RPC bodies: sized for the default
@@ -13,6 +12,66 @@ import type { ConnectionFetchHandler } from './rpc.ts'
  * headroom (~267.7 MiB required), rounded up for slack. The bridge buffers
  * each body in memory, so this cap is also the per-request resident bound. */
 export const DEFAULT_MAX_REQUEST_BODY_BYTES = 300 * 1024 * 1024
+
+function incomingMessageToWebStream(req: IncomingMessage): ReadableStream<Uint8Array> {
+  let closed = false
+  let activeController: ReadableStreamDefaultController<Uint8Array> | undefined
+  const detach = (): void => {
+    req.off('data', onData)
+    req.off('end', onEnd)
+    req.off('error', onError)
+    req.off('close', onClose)
+  }
+  const onData = (chunk: Buffer | Uint8Array | string): void => {
+    if (closed || activeController === undefined) return
+    const raw = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
+    const bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+    if (bytes.byteLength > 0) activeController.enqueue(bytes)
+    if ((activeController.desiredSize ?? 0) <= 0) req.pause()
+  }
+  const onEnd = (): void => {
+    detach()
+    if (closed || activeController === undefined) return
+    closed = true
+    activeController.close()
+  }
+  const onError = (error: Error): void => {
+    detach()
+    if (closed || activeController === undefined) return
+    closed = true
+    activeController.error(error)
+  }
+  const onClose = (): void => {
+    detach()
+    if (closed || activeController === undefined) return
+    closed = true
+    if (req.readableEnded) activeController.close()
+    else activeController.error(new Error('Request stream closed prematurely'))
+  }
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      activeController = controller
+      req.pause()
+      if (req.readableEnded) {
+        closed = true
+        controller.close()
+        return
+      }
+      req.on('data', onData)
+      req.on('end', onEnd)
+      req.on('error', onError)
+      req.on('close', onClose)
+    },
+    pull() {
+      if (!closed && !req.destroyed && !req.readableEnded) req.resume()
+    },
+    cancel() {
+      closed = true
+      detach()
+      if (!req.destroyed) req.pause()
+    },
+  })
+}
 
 interface BridgeServerResponse {
   readonly destroyed: boolean
@@ -89,7 +148,7 @@ export async function bridge(
     request = new Request(url, {
       method,
       headers,
-      body: Readable.toWeb(req) as ReadableStream<Uint8Array>,
+      body: incomingMessageToWebStream(req),
       signal: abort.signal,
       duplex: 'half',
     } as RequestInit & { duplex: 'half' })

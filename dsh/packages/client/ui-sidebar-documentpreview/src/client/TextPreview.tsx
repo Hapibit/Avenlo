@@ -24,16 +24,13 @@ import { emptyFailureRecourse, failureLine } from './failure-line.ts'
 import { LoadingIndicator } from './LoadingIndicator.tsx'
 import { hostFileOf } from './rpc.ts'
 import type { TextStore } from './store.ts'
-import type { DocumentContent } from './document/contract.ts'
-import { binaryDocumentPath, matchingDocumentPreviews } from './document/registry.ts'
-import type { DocumentPreviewDefinition } from './document/registry.ts'
-import { unviewableBinaryPath } from './document/unviewable.ts'
-import { PLAIN_BODY_ID } from './text/index.ts'
-import { loadedPages, lastLineLoaded, scrollToLine } from './text/lines.ts'
+import type { DocumentContent, DocumentPreviewDefinition } from './contract/document.ts'
+import { binaryDocumentPath, matchingDocumentPreviews, PLAIN_BODY_ID, unviewableBinaryPath } from './contract/selection.ts'
+import { loadedPages, lastLineLoaded, scrollToLine } from './document-lines.ts'
 import css from './TextPreview.module.css'
 
-export { linesOf, loadedPages, lastLineLoaded, scrollToLine } from './text/lines.ts'
-export type { LoadedPage } from './text/lines.ts'
+export { linesOf, loadedPages, lastLineLoaded, scrollToLine } from './document-lines.ts'
+export type { LoadedPage } from './document-lines.ts'
 
 /** Private registration inputs; the framework binds the registry source to useDocumentPreviews. */
 export interface TextPreviewInjected extends TextInjected {

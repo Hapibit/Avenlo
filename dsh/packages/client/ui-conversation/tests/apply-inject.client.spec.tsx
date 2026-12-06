@@ -14,7 +14,7 @@ import {
 } from '@deepseek-ai/dsh-client-test-runtime'
 import type { SessionBehaviorOverrides } from '@deepseek-ai/dsh-client-test-runtime'
 import {
-  apply, inject, type ComposerBarInjected, type ConversationInjected,
+  apply, inject, type ComposerBarInjected, type ComposerVoiceControls, type ConversationInjected,
   type ConversationSessionHeaderInjected, type ConversationSessionInjected, type ViewTab,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
@@ -145,6 +145,54 @@ async function bench() {
 }
 
 describe('Conversation inject API', () => {
+  it('observes late-mounted voice controls and keeps hang-up bound to the originating Session', async () => {
+    const b = await bench()
+    onTestFinished(() => b.runtime.dispose())
+    const other = 'root-2' as SessionId
+    await b.runtime.sessions.add({ id: other, session: {} })
+    const otherReference = b.runtime.sessions.retain(other)
+    onTestFinished(() => { otherReference.release() })
+    const rootComposer = b.composerApi(ROOT)
+    const otherComposer = b.composerApi(other)
+    const rootChanged = vi.fn()
+    onTestFinished(rootComposer.hooks.voiceActive.subscribe(rootChanged))
+    expect(rootComposer.hooks.voiceActive.getSnapshot()).toBe(false)
+    expect(b.composerApi(undefined).hangUpVoice).toBeUndefined()
+
+    const active = createSnapshotStore<string | undefined>(ROOT)
+    const hangUp = vi.fn<(sessionId: string) => void>()
+    const unsubscribe = vi.fn()
+    const controls = {
+      isActive: id => active.getSnapshot() === id,
+      subscribe: (listener) => {
+        const remove = active.subscribe(listener)
+        return () => { remove(); unsubscribe() }
+      },
+      hangUp,
+    } satisfies ComposerVoiceControls
+    const voice = await b.runtime.mount({ apply(ctx) { ctx.provide('composerVoiceControls', controls) } })
+    await vi.waitFor(() => { expect(rootComposer.hooks.voiceActive.getSnapshot()).toBe(true) })
+    expect(rootChanged).toHaveBeenCalledOnce()
+    expect(otherComposer.hooks.voiceActive.getSnapshot()).toBe(false)
+    await otherComposer.hangUpVoice?.()
+    expect(hangUp).not.toHaveBeenCalled()
+    await rootComposer.hangUpVoice?.()
+    expect(hangUp).toHaveBeenCalledWith(ROOT)
+
+    active.set(other)
+    expect(rootChanged).toHaveBeenCalledTimes(2)
+    expect(rootComposer.hooks.voiceActive.getSnapshot()).toBe(false)
+    expect(otherComposer.hooks.voiceActive.getSnapshot()).toBe(true)
+    await rootComposer.hangUpVoice?.()
+    expect(hangUp).toHaveBeenCalledOnce()
+    await otherComposer.hangUpVoice?.()
+    expect(hangUp).toHaveBeenLastCalledWith(other)
+
+    await voice.dispose()
+    expect(unsubscribe).toHaveBeenCalledOnce()
+    expect(otherComposer.hooks.voiceActive.getSnapshot()).toBe(false)
+  })
+
   it('owns the File action, reads its mounted composer availability, and unregisters on disposal', async () => {
     const b = await bench()
     onTestFinished(() => b.runtime.dispose())

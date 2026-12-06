@@ -17,6 +17,7 @@ vi.mock('../src/client/pdf/pdf.tsx', () => ({ PdfBody: renderedPdf }))
 import { apply, PDF_BODY_ID } from '../src/client/pdf/index.ts'
 import { LazyPdfBody } from '../src/client/pdf/LazyPdfBody.tsx'
 import { en, zh } from '../src/client/pdf/locales.ts'
+import { ZoomViewport, zoomSurfaceClass } from '../src/client/zoom/ZoomViewport.tsx'
 
 afterEach(() => { cleanup(); renderedPdf.mockClear() })
 
@@ -51,7 +52,8 @@ describe('PDF registration', () => {
     ctx.provide('slots', {
       inject: (_name: string, callback: () => () => void) => callback(), register,
     } as never)
-    const fiber = ctx.plugin({ apply })
+    const zoom = { ZoomViewport, zoomSurfaceClass }
+    const fiber = ctx.plugin({ apply: (scope: Context) => { apply(scope, zoom) } })
     try {
       await fiber.await()
       expect(previews.candidates('REPORT.PDF')).toMatchObject([
@@ -62,6 +64,8 @@ describe('PDF registration', () => {
       expect(entries[0]).toMatchObject({ name: 'sidebar.right.tab.document', key: PDF_BODY_ID, locale: 'sidebarPdf' })
       const instance = entries[0]!.store.create()
       const face = entries[0]!.inject('s1' as SessionId, instance.actions)
+      expect(face.ZoomViewport).toBe(ZoomViewport)
+      expect(face.zoomSurfaceClass).toBe(zoomSurfaceClass)
       const controller = new AbortController()
       face.retainTab('one' as TabId, controller.signal)
       face.retainTab('one' as TabId, controller.signal)
