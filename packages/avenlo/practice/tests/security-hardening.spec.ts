@@ -108,7 +108,8 @@ describe('practice security hardening regressions', () => {
     for (const adsPath of [
       `${coreFile}::$DATA`,
       `${allowedFile}::$DATA`,
-      `\\\\?\\${coreFile}:hidden`,
+      ...(process.platform === 'win32' ? [`\\\\?\\${coreFile}:hidden`] : []),
+      '\\\\?\\C:\\workspace\\src\\core\\EngineCoreAlgorithm.ts:hidden',
       'src/core/EngineCoreAlgorithm.ts::$DATA',
       'src/core/helper.ts:stream',
     ]) {

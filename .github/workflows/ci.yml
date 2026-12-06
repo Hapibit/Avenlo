@@ -48,5 +48,6 @@ jobs:
       - name: Verify Avenlo invariants
         run: pnpm run verify-avenlo-invariants
 
+      # loader-composition.spec.ts boots the full dsh host (requires build:native-system + build:lib:host).
       - name: Run core Avenlo unit tests
-        run: pnpm exec vitest run apps/desktop/tests/bundled-ocr-mode.spec.ts packages/avenlo/memory packages/avenlo/knowledge packages/avenlo/practice packages/avenlo/graph
+        run: pnpm exec vitest run apps/desktop/tests/bundled-ocr-mode.spec.ts packages/avenlo/memory packages/avenlo/knowledge packages/avenlo/practice packages/avenlo/graph --exclude packages/avenlo/memory/tests/loader-composition.spec.ts
