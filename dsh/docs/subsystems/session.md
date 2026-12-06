@@ -654,6 +654,17 @@ declare class Session {
    */
   deriveMessages(): Message[];
   /**
+   * Project the current message surface with each message's owning event sequence. Replacements keep the
+   * sequence of the replacing event, and empty assistant nodes remain excluded.
+   * @returns A fresh array of immutable entries in surface order.
+   */
+  deriveSurfaceMessages(): Readonly<{ seq: SessionSeq; message: Message }>[];
+  /** 读取当前表面最后 64 个节点中至多 4 条未经替换的用户文字。
+   * 不派生其他来源的消息，也不读取助手或工具正文；来源标签不能证明真人身份。
+   * @returns 按时间排序的文字与读取时的 Session 修订。
+   */
+  recentUserText(): { seq: SessionLogOffset; contentGeneration: number; texts: string[] };
+  /**
    * Project one event with all committed message projections applied.
    * The original durable event remains unchanged.
    * @param event - the event to project.
@@ -666,6 +677,8 @@ declare class Session {
 ## Derived history: `deriveMessages()` and `deriveEventMessage()`
 
 `Session.deriveMessages()` projects the event log into the `Message[]` the model sees — cached (each surface node projected once, when first seen; a surface rewrite rebuilds) and frozen (a fresh array per call over shared, deep-frozen messages, so mutating logged history through a projection is unrepresentable). `deriveEventMessage(event)` is the per-node pure function the fold applies — public so external reconstructors project a log prefix with exactly the same rules and cannot disagree with the cache. The projection rules:
+
+`deriveSurfaceMessages()` returns the same projection with each message's owning `SessionSeq`. Request assembly uses the sequence to preserve the inherited part of a fork while selecting the latest runtime-context snapshot owned by the child. A surface replacement carries the replacing event's sequence.
 
 - `user/message` → a user message carrying exact `content`; an optional envelope remains log-only display metadata.
 - `assistant/message` → an assistant message with the provider and model that produced it plus optional adapter-private replay state. Its embedded compact stream is replay, usage, and UI evidence rather than a second message. An **empty-content** `assistant/message` is also skipped — a max-tokens step cut off with no content still records an `assistant/message` to hold its stream, usage, provider, and model, but a content-less assistant turn must not enter the provider transcript.
@@ -808,6 +821,10 @@ The backends that consume this contract are on [persistence.md](persistence.md).
 `SessionOpenWorkspacePathRequest` carries an absolute or workspace-resolved `path`; optional `action: "reveal"` selects file-manager navigation instead of default-application opening. `SessionOpenWorkspacePathValue` confirms that the Host accepted the native handoff. A Session-aware Client resolves relative paths against its current Session cwd when known; the controller hands the path to the opener unchanged and reports invalid requests, cancellation, and opener failures through the Session Remote error vocabulary.
 
 The optional `application` selects a registered file handler without changing the system default; `workspacePathApplications({ path })` returns current handlers, names, icons, and default selection after Host path verification.
+
+## Prompt admission across cancellation
+
+When `session.prompt()` is already resolving an Agent or admitting attachments while `session.cancel()` runs on the same Session, `SessionCommandController` detects the stop through per-Agent `stopRevisions`. Admission still finishes validation, returns `{ accepted: true }`, and queues the message through `agent.send(message, 'next-turn', true)` without staging Goal web authorization. An already-settled Agent starts a new turn immediately; an Agent still aborting its active turn latches the wake and runs the message as a fresh turn once cancellation settles.
 
 <!-- BEGIN GENERATED cordis-surface (gen-cordis-catalog.ts) — do not edit between markers -->
 
@@ -956,7 +973,7 @@ workspaceDesktop(): { name: string; available: boolean; fileManager: 'finder' | 
  * @param request - Session whose active Agent turn is cancelled.
  * @returns acknowledgement that cancellation was requested.
  */
-@Remote('cancel') cancel(request: SessionCancelRequest): SessionCancelValue
+@Remote('cancel') cancel(request: SessionCancelRequest): Promise<SessionCancelValue>
 
 /**
  * Read one cold-safe, message-aligned Session history page.

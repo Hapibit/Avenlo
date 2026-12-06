@@ -906,6 +906,79 @@ const SERVICE_ROLES: ServiceRole[] = [
     consumers: ['tool-cordis'],
     note: 'Registers host inspect providers, mirrors the client provider manifest, and routes client queries through the dynamic Cordis transport.',
   },
+  {
+    key: 'avenloPetUi',
+    pkg: 'avenlo-pet',
+    title: 'Avenlo pet UI remote',
+    mode: 'core',
+    consumers: [],
+    note: 'Host UI service for pet configuration, appearance, playback, personal todos, and original-Session actions; the package README owns the contract.',
+  },
+  {
+    key: 'avenloCompanion',
+    pkg: 'avenlo-companion',
+    title: 'Avenlo companion state service',
+    mode: 'core',
+    consumers: ['avenlo-pet', 'avenlo-voice'],
+    note: 'Host service for in-process companion snapshots, silence, and proactivity. Accepts verified Pet actions for the active root Session when simulated mood and body are enabled.',
+  },
+  {
+    key: 'avenloCompanionUi',
+    pkg: 'avenlo-companion',
+    title: 'Avenlo companion UI remote',
+    mode: 'core',
+    consumers: [],
+    note: 'Host UI service for persona, simulated mood and body, growth, lifestyle, and original-Session generation; the package README owns the contract.',
+  },
+  {
+    key: 'avenloKnowledgeUi',
+    pkg: 'avenlo-knowledge',
+    title: 'Avenlo knowledge UI remote',
+    mode: 'core',
+    consumers: [],
+    note: 'Host UI service for workspace-folder knowledge base status and manual incremental synchronization; the package README owns the contract.',
+  },
+  {
+    key: 'avenloMemoryUi',
+    pkg: 'avenlo-memory',
+    title: 'Avenlo memory UI remote',
+    mode: 'core',
+    consumers: [],
+    note: 'Host UI service for the human memory book, review, scope filters, ledger verification, and corrections; the package README owns the contract.',
+  },
+  {
+    key: 'avenloObservationBackend',
+    pkg: 'avenlo-observation',
+    title: 'Avenlo desktop observation backend',
+    mode: 'seam',
+    implementations: [],
+    consumers: ['avenlo-observation'],
+    note: 'Optional Host capability seam for read-only desktop window/screen inspection and Tier 2 input execution; defaults to the built-in local inspector when unmounted.',
+  },
+  {
+    key: 'avenloObservationUi',
+    pkg: 'avenlo-observation',
+    title: 'Avenlo observation UI remote',
+    mode: 'core',
+    consumers: [],
+    note: 'Host UI service for per-session computer observation and control privacy indicators and instant revocation; the package README owns the contract.',
+  },
+  {
+    key: 'avenloPracticeUi',
+    pkg: 'avenlo-practice',
+    title: 'Avenlo practice UI remote',
+    mode: 'core',
+    consumers: [],
+    note: 'Owner-only Host UI service that streams the open root Session practice boundary and confirms release of the visible version through the Practice controller.',
+  },
+  {
+    key: 'pluginState',
+    pkg: 'plugin-state',
+    title: 'Plugin state domains',
+    mode: 'core',
+    consumers: ['avenlo-companion', 'avenlo-graph', 'avenlo-observation', 'avenlo-pet', 'avenlo-practice', 'avenlo-voice'],
+    note: 'Fiber-owned domain handles over the shared plugin-state store; consumers receive only their own domain and cannot enumerate or read other domains.',
+  },
 ]
 
 function generatedHeader(title: string): string[] {
@@ -1090,7 +1163,7 @@ type CallSiteIndex = Map<ts.SignatureDeclaration | ts.JSDocSignature, ts.CallExp
  * must appear here — the prefilter drops non-members before any branch runs,
  * so a branch for an unlisted name is silently dead.
  */
-const EVENT_API_METHODS = new Set(['on', 'once', 'emit', 'parallel', 'serial', 'waterfall', 'dispatch'])
+const EVENT_API_METHODS = new Set(['on', 'once', 'emit', 'parallel', 'serial', 'waterfall', 'bail', 'dispatch'])
 
 /**
  * Collect event dispatch/listener relations from real cross-file receiver types.
@@ -1248,7 +1321,7 @@ export class EventRelationCollector {
             const eventNames = this.eventNamesFromCall(node, receiverKind)
             if (method === 'on' || method === 'once') {
               for (const event of eventNames) this.ensure(event).listeners.add(source.pkg)
-            } else if (method === 'emit' || method === 'parallel' || method === 'serial' || method === 'waterfall') {
+            } else if (method === 'emit' || method === 'parallel' || method === 'serial' || method === 'waterfall' || method === 'bail') {
               for (const event of eventNames) this.addDispatcher(event, source.pkg, method)
             }
           }

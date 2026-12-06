@@ -22,6 +22,14 @@
     "apps/desktop/src/ipc.ts",
     "apps/desktop/src/update-overlay.ts",
     "apps/desktop/tests/**/*.client.spec.tsx",
+    // Desktop Pet document/motion tests exercise the Client renderer.
+    "apps/desktop/tests/pet-affect.spec.ts",
+    "apps/desktop/tests/pet-behavior-brain.spec.ts",
+    "apps/desktop/tests/pet-living-rig.spec.ts",
+    "apps/desktop/tests/pet-document.spec.ts",
+    "apps/desktop/tests/pet-edge-peek.spec.ts",
+    "apps/desktop/tests/pet-motion.spec.ts",
+    "apps/desktop/tests/pet-speech-sfx.spec.ts",
     // Source-subpath test imports can arrive through workspace links whose
     // realpath semantics vary by host. Load package CSS declarations directly.
     "packages/client/*/src/css-modules.d.ts",
@@ -34,6 +42,19 @@
     "packages/*/*/tests/**/*.client.spec.tsx",
     "packages/*/*/tests/**/*.client.tsx",
     "packages/*/*/tests/**/*.client.ts",
+    // Voice tests importing the browser face by plain name; the host aggregate
+    // excludes them so its program never pulls src/client.
+    "packages/avenlo/voice/tests/client-aliyun.spec.ts",
+    "packages/avenlo/voice/tests/dial.spec.ts",
+    "packages/avenlo/voice/tests/event-source.spec.ts",
+    "packages/avenlo/voice/tests/levels.spec.ts",
+    "packages/avenlo/voice/tests/microphone.spec.ts",
+    "packages/avenlo/voice/tests/playback.spec.ts",
+    "packages/avenlo/voice/tests/readiness.spec.ts",
+    "packages/avenlo/voice/tests/stop-client.spec.ts",
+    "packages/avenlo/voice/tests/tts-locales.spec.ts",
+    // Node-only probe imported by tests/microphone.spec.ts (Cordis-free leaf).
+    "packages/avenlo/voice/src/microphone-host.ts",
     // Client package outside packages/client with a local CSS module face.
     "packages/extensions/ui-cordis/src/css-modules.d.ts",
     "packages/client/tsdown.client.ts",
@@ -120,6 +141,14 @@
     { "path": "./packages/client/ui-sidebar-files" },
     { "path": "./packages/client/ui-jobs" },
     { "path": "./packages/client/ui-schedule" },
+    { "path": "./packages/client/ui-avenlo-memory" },
+    { "path": "./packages/client/ui-avenlo-graph" },
+    { "path": "./packages/client/ui-avenlo-pet" },
+    { "path": "./packages/client/ui-avenlo-knowledge" },
+    { "path": "./packages/client/ui-avenlo-observation" },
+    { "path": "./packages/client/ui-avenlo-explain" },
+    { "path": "./packages/client/ui-avenlo-support" },
+    { "path": "./packages/avenlo/voice/tsconfig.client.json" },
     { "path": "./packages/client/ui-directory-picker-browse" },
     { "path": "./packages/client/ui-directory-picker-native" },
     { "path": "./packages/client/ui-goal" },

@@ -130,6 +130,10 @@ interface WorkflowRun {
 }
 ```
 
+## 并发与背压排队
+
+PTC 工作流引擎默认的 `maxConcurrentAgents: 0` 解析为 `min(8, max(1, availableParallelism() - 2))`，与 `dsh-subagent` 默认 `maxActiveSubagents = 8` 对齐。当 `ctx.subagents.startActivation()` 抛出错误码为 `ACTIVATION_LIMIT_REACHED` 的 `SubagentError`（例如 `maxActiveSubagents` 被调低到小于 `maxConcurrentAgents`，或同会话的其他子智能体占用了名额）时，宿主适配器会等待并重试，而不是将其失败为 `AGENT_START`：若当前工作流已有在途子任务，则等待其中任意一个结算；若当前工作流暂无在途子任务，则按最长 500 ms 的可中止短周期退避等待，并在运行取消时立即退出。
+
 ## 失败纪律：`WorkflowError.fatal`
 
 脚本内部的钩子误用：错误参数、未知或延迟的 `agent()` 选项、超出[结构化输出子集](../../packages/core/tools/README.zh.md)的 schema、超出上限、seam 启动失败、取消，都会抛出 `fatal: true` 的 `WorkflowError`。`parallel()`/`pipeline()` 组合器对 fatal 错误直接重新抛出，而非将该项映射为 `null`：一个拼写错误的选项必须明确报错并终止脚本，绝不能消融为看似普通子 agent 失败的结果。逐项的 `null` 保留给子运行失败（非 `completed` 的 stop reason）和阶段内的普通脚本错误。

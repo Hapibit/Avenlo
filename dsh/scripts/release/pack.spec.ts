@@ -11,7 +11,7 @@ import { officialClientBuildEnvironment, writeClientBuildRecord } from '../clien
 import { runGate, type Gate } from '../run-gates.ts'
 import { removeFixtureSafely } from '../test-fixture-cleanup.ts'
 import { releaseFamily, tarballName } from './families.ts'
-import { packedIdentity, PUBLISH_ORDER_FILE, readPublishOrder } from './tarball.ts'
+import { packedIdentity, packedManifest, PUBLISH_ORDER_FILE, readPublishOrder } from './tarball.ts'
 
 const require = createRequire(import.meta.url)
 const packScript = resolve(import.meta.dirname, 'pack.ts')
@@ -30,6 +30,12 @@ function fixture(): string {
   roots.push(root)
   write(join(root, 'package.json'), JSON.stringify({ name: '@deepseek-ai/pack-root', private: true, version: '1.2.3' }))
   write(join(root, 'pnpm-workspace.yaml'), 'packages:\n  - vendor/*\n  - native/*\n  - packages/*/*\n  - apps/*\n')
+  write(join(root, 'start-pack.mjs'), [
+    "import { pathToFileURL } from 'node:url'",
+    'process.chdir(process.env.DSH_PACK_FIXTURE)',
+    'process.argv[1] = process.env.DSH_PACK_SCRIPT',
+    'await import(pathToFileURL(process.argv[1]).href)',
+  ].join('\n'))
   return root
 }
 
@@ -57,10 +63,11 @@ function packGate(root: string, args: string[] = []): Gate {
   return {
     id: 'release-pack-fixture',
     label: 'release pack fixture',
-    displayCommand: 'pnpm exec node release pack fixture',
+    displayCommand: 'node release pack fixture',
     command: process.execPath,
-    args: [pnpmEntry, '--dir', root, 'exec', process.execPath, '--import', tsxHook, packScript, '--family', 'vendor', '--out', 'packed', ...args],
-    env: { npm_execpath: pnpmEntry, DSH_PACK_FIXTURE: root, DSH_CLIENT_COMMIT_HASH: commit },
+    // pnpm exec can run workspace prepare hooks before starting its command.
+    args: ['--import', tsxHook, join(root, 'start-pack.mjs'), '--family', 'vendor', '--out', 'packed', ...args],
+    env: { npm_execpath: pnpmEntry, DSH_PACK_SCRIPT: packScript, DSH_PACK_FIXTURE: root, DSH_CLIENT_COMMIT_HASH: commit },
   }
 }
 
@@ -114,6 +121,37 @@ afterEach(() => {
 })
 
 describe('release pack CLI', () => {
+  it.each(['1', '2'])('packs DSH without checkout aliases and keeps real exports (concurrency=%s)', async (concurrency) => {
+    const root = fixture()
+    const ordinary = '@deepseek-ai/dsh-ordinary'
+    const experimental = '@deepseek-ai/dsh-experimental-claude-code-mods'
+    const sourceMapping = { '.': './lib/index.js', './src/*': './src/*' }
+    const examplesMapping = { '.': './lib/index.js', './src/*': './lib/*.js', './examples/*': './examples/*' }
+    const publishMapping = { ...examplesMapping, './runtime': './lib/index.js' }
+    const vendorMapping = { '.': './lib/index.js', './src/*': './src/*' }
+    packageFixture(root, 'packages/util/ordinary', ordinary, { exports: sourceMapping })
+    packageFixture(root, 'packages/experimental/claude-code-mods', experimental, {
+      exports: examplesMapping, publishConfig: { exports: publishMapping },
+    })
+    packageFixture(root, 'vendor/probe', '@deepseek-ai/probe', { exports: vendorMapping })
+    write(join(root, 'packages/util/ordinary/src/probe.ts'), 'export {}\n')
+    write(join(root, 'packages/experimental/claude-code-mods/examples/probe.ts'), 'export {}\n')
+    write(join(root, 'apps/web/dist/index.html'), '<main></main>')
+    writeClientBuildRecord(root, officialClientBuildEnvironment(root, { DSH_CLIENT_COMMIT_HASH: commit }))
+
+    const result = await runPack(root, ['--family', 'dsh', '--concurrency', concurrency])
+    expect(result.status, result.stderr).toBe(0)
+    const packed = join(root, 'packed')
+    expect(packedManifest(join(packed, 'deepseek-ai-dsh-ordinary-1.2.3.tgz')).exports).toEqual({ '.': './lib/index.js' })
+    expect(packedManifest(join(packed, 'deepseek-ai-dsh-experimental-claude-code-mods-1.2.3.tgz')).exports)
+      .toEqual({ '.': './lib/index.js', './src/*': './lib/*.js', './runtime': './lib/index.js' })
+    expect(JSON.parse(readFileSync(join(root, 'packages/util/ordinary/package.json'), 'utf8'))).toMatchObject({ exports: sourceMapping })
+
+    const vendor = await runPack(root, ['--family', 'vendor', '--out', 'packed-vendor'])
+    expect(vendor.status, vendor.stderr).toBe(0)
+    expect(packedManifest(join(root, 'packed-vendor/deepseek-ai-probe-1.2.3.tgz')).exports).toEqual(vendorMapping)
+  }, 120_000)
+
   it.each([undefined, '1', '2'])('packs only public family members and records their publish order (concurrency=%s)', async (concurrency) => {
     const root = fixture()
     // Publication places zebra before alpha; pnpm's workspace dev edge points in the opposite direction.

@@ -548,6 +548,32 @@ abstract get(id: JobId, caller?: SessionId): JobView
 abstract read(id: JobId, caller?: SessionId): JobRead
 
 /**
+ * Stage one model read without advancing the cursor. A successful tool
+ * result must call {@link ackRead}; a failed, blocked, or cancelled delivery
+ * calls {@link releaseRead}. The default consumes immediately for
+ * registries that predate staged delivery.
+ * @param id - job to read.
+ * @param caller - reading session checked against the owner.
+ * @returns the chunks, result once, post-read projection, and ack token.
+ */
+stageRead(id: JobId, caller?: SessionId): JobReadStage
+
+/**
+ * Commit a staged read after its tool result was accepted. Implementations
+ * must make repeated acknowledgements harmless.
+ * @param token - token returned by {@link stageRead}.
+ * @param caller - reading session checked against the owner.
+ */
+ackRead(token: object, caller?: SessionId): void
+
+/**
+ * Discard a staged read without advancing the cursor, leaving it readable.
+ * @param token - token returned by {@link stageRead}.
+ * @param caller - reading session checked against the owner.
+ */
+releaseRead(token: object, caller?: SessionId): void
+
+/**
  * Read retained ring output without moving the model cursor. Resume with
  * a previous read's `next`; an offset inside a retained chunk returns the
  * whole chunk (its `at` may precede `from`). Throws for a negative or

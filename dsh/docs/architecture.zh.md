@@ -117,7 +117,7 @@ turn/end
 
 失败步骤会[记录缺失的工具结果](../packages/core/agent-loop/README.zh.md#understand-the-implementation)。
 
-详情见[时序图](agent-lifecycle.zh.md)、[工具流水线](tool-execution-pipeline.zh.md)和[取消与错误恢复](subsystems/core.zh.md#the-agent-handle)。
+详情见[时序图](agent-lifecycle.zh.md)、[工具流水线](tool-execution-pipeline.zh.md)、[取消与错误恢复](subsystems/core.zh.md#the-agent-handle)和[pre-step 拒绝与 `keepInbox` 取消](../packages/core/agent-loop/README.zh.md#understand-the-implementation)。
 
 ## 会话日志
 

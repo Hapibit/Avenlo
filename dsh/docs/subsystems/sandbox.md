@@ -197,11 +197,48 @@ The sandbox-policy service (`ctx.sandboxPolicy`). Owns the deployment default mo
 
 ```ts cordis-catalog
 /**
+ * Contribute an additional read-only requirement for raw processes. File tools keep their ordinary policy.
+ * @param restriction - Monotonic decision evaluated against the initiating Session.
+ * @param directTools - Existing structured tools callable without invoking a raw interpreter in the restricted scope.
+ * @returns An idempotent disposer that removes this contribution.
+ */
+restrictProcesses(restriction: ProcessReadOnlyRestriction, directTools: readonly string[] = []): () => void
+
+/**
+ * Check restrictions on a Session's raw process execution.
+ * @param session - The initiating Session, omitted only for trusted agentless callers.
+ * @returns True when a registered policy requires full read-only process enforcement.
+ */
+requiresReadOnlyProcess(session: Session | undefined): boolean
+
+/**
+ * Read the intersection of directly callable tools admitted by every matching process restriction.
+ * @param session - Session in the tool presentation scope.
+ * @returns Existing tool names that remain directly callable in PTC mode.
+ */
+directToolsUnderProcessRestriction(session: Session | undefined): readonly string[]
+
+/**
+ * Track pending and running raw execution until the owning executor settles it.
+ * @param owner - Session initiating the process; trusted agentless runs have no Session fence.
+ * @returns The executor's activity handle.
+ */
+trackProcess(owner: SessionId | undefined): RawProcessActivity
+
+/**
+ * Check for raw work without verified read-only enforcement, including an unfinished launch.
+ * @param owner - Session owning the execution.
+ * @returns Whether the Session still owns unverified or writable raw activity.
+ */
+hasUnrestrictedProcess(owner: SessionId): boolean
+
+/**
  * Resolve the complete policy for one capability call. An approved explicit
  * mode outranks the session's last `sandbox/mode` event, which outranks the
- * deployment default. A session cwd is its workspace-write boundary; the
- * configured root is the fallback for agentless calls and sessions without a
- * cwd.
+ * deployment default, while any matching {@link restrictProcesses} entry
+ * monotonically clamps the resolved mode to `'read-only'`. A session cwd is
+ * its workspace-write boundary; the configured root is the fallback for
+ * agentless calls and sessions without a cwd.
  * @param request - optional session and approved mode override.
  * @returns the fully resolved per-call mode and absolute workspace root.
  */
@@ -215,7 +252,7 @@ resolve(request: SandboxPolicyRequest = {}): SandboxExecutionPolicy
 overrideOf(session: Session): SandboxMode | undefined
 ```
 
-Types: [Session](session.md)
+Types: [Session](session.md) · [SessionId](core.md)
 
 Source: [`packages/sandbox/sandbox-policy/src/index.ts`](../../packages/sandbox/sandbox-policy/src/index.ts)
 <!-- END GENERATED cordis-surface -->

@@ -42,8 +42,8 @@
   en: 04e9982948d9560d
   zh: 221961cadebc6fb1
 /sessions/derived-history-derivemessages-and-deriveeventmessage:
-  en: 45d1a9ee6d610ac5
-  zh: 79c061252fde4ceb
+  en: fcd1825fa7deb061
+  zh: 1be782ad7af214fe
 /sessions/live-session-fork-api:
   en: c72c73ce4b4c697c
   zh: 8a34785a92df0ad5
@@ -68,3 +68,6 @@
 /sessions/remote-catalog-and-workspace-opening:
   en: dd27307e0d7c893c
   zh: b77d2a749b7b641c
+/sessions/prompt-admission-across-cancellation:
+  en: d5b349ea36e43800
+  zh: 601addedcfa63714

@@ -15,9 +15,11 @@ import { pnpmInvocation } from '../pnpm-invocation.ts'
 import { releaseFamily, tarballName, type ReleaseFamily, type ReleaseMember } from './families.ts'
 import { isEntry, runConcurrent } from './process.ts'
 import { PUBLISH_ORDER_FILE, packedManifest, tarballFiles } from './tarball.ts'
+import { projectDshPublicationManifest } from './dsh-publication.cjs'
 
 /** Where pack output lands when `--out` is omitted. */
 const DEFAULT_OUTPUT = 'dist/npm'
+const DSH_PACK_HOOK = `--config.pnpmfile=${resolve(import.meta.dirname, 'dsh-publication.cjs')}`
 
 /**
  * Check one member's expected tarball and its published files.
@@ -31,7 +33,15 @@ function validatePackedMember(family: ReleaseFamily, member: ReleaseMember, dest
   const tarball = join(destination, filename)
   if (!existsSync(tarball)) throw new Error(`${member.name} produced no tarball at ${tarball}`)
   family.validatePayload(member, tarballFiles(tarball))
-  family.validatePackedManifest(member, packedManifest(tarball))
+  const manifest = packedManifest(tarball)
+  family.validatePackedManifest(member, manifest)
+  if (family.id === 'dsh') {
+    const expected = projectDshPublicationManifest(member.manifest).exports
+    // Export condition order affects resolution, so compare the serialized tree.
+    if (JSON.stringify(manifest.exports) !== JSON.stringify(expected)) {
+      throw new Error(`${member.name}: packed exports do not match the DSH publication manifest`)
+    }
+  }
   return filename
 }
 
@@ -46,10 +56,11 @@ function validatePackedMember(family: ReleaseFamily, member: ReleaseMember, dest
 async function packMembers(
   family: ReleaseFamily, members: readonly ReleaseMember[], destination: string, concurrency: number,
 ): Promise<string[]> {
+  const hook = family.id === 'dsh' ? [DSH_PACK_HOOK] : []
   if (concurrency === 1) {
     const order: string[] = []
     for (const member of members) {
-      const invocation = pnpmInvocation(['--dir', member.directory, 'pack', '--pack-destination', destination])
+      const invocation = pnpmInvocation(['--dir', member.directory, 'pack', ...hook, '--pack-destination', destination])
       await runConcurrent(invocation.command, invocation.args)
       order.push(validatePackedMember(family, member, destination))
     }
@@ -58,6 +69,7 @@ async function packMembers(
   if (members.length === 0) return []
   const invocation = pnpmInvocation([
     'pack',
+    ...hook,
     '--recursive',
     `--workspace-concurrency=${String(concurrency)}`,
     ...members.map(member => `--filter=${member.name}`),

@@ -179,6 +179,109 @@ Goal service (`ctx.goals`) backed exclusively by the owning session log.
 
 ```ts cordis-catalog
 /**
+ * Open a one-shot in-process proof for an owner-authorized Web prompt invocation.
+ * This is not a Remote operation; other callers receive no admission capability.
+ * @param sessionId - session named by the validated Remote request.
+ * @param requestId - request identity named by that request.
+ * @returns A capability to stage its exact message, or undefined outside the permitted invocation.
+ */
+openWebPromptAdmission(sessionId: SessionId, requestId: string): GoalWebPromptAdmission | undefined
+
+/**
+ * Open a one-shot in-process proof for a non-browser local host human prompt.
+ * This is not a Remote operation and refuses Remote invocations and nested agent initiators.
+ * @param channel - trusted local host channel issuing the prompt.
+ * @param sessionId - target root session identity.
+ * @returns A capability to stage one exact prompt message, or undefined when unauthorized.
+ */
+openHostPromptAdmission(channel: GoalHostPromptChannel, sessionId: SessionId): GoalWebPromptAdmission | undefined
+
+/**
+ * Check one unchanged feedback message without granting human authority.
+ * @param agent - exact live recipient.
+ * @param message - inbox message being classified.
+ * @returns Whether the owning producer admitted this message in this process.
+ */
+isWorkFeedback(agent: Agent, message: UserMessage): boolean
+
+/**
+ * Preserve a producer-owned feedback proof only across an unadmitted restore.
+ * @param agent - exact live owner of the claimed message.
+ * @param message - unchanged message returned by the claim.
+ * @param restore - synchronous reinsertion into the owner's inbox.
+ */
+withWorkFeedbackRestore(agent: Agent, message: UserMessage, restore: () => void): void
+
+/**
+ * Preserve an unadmitted Web prompt only across the driver's synchronous restore.
+ * @param agent - exact live owner of the claimed message.
+ * @param message - unchanged message returned by the claim.
+ * @param restore - operation that reinserts that message into the owner's inbox.
+ */
+withWebPromptRestore(agent: Agent, message: UserMessage, restore: () => void): void
+
+/**
+ * Preserve an unadmitted direct human prompt only across a synchronous restore.
+ * @param agent - exact live owner of the claimed message.
+ * @param message - unchanged message returned by the claim.
+ * @param restore - operation that reinserts that message into the owner's inbox.
+ */
+withDirectPromptRestore(agent: Agent, message: UserMessage, restore: () => void): void
+
+/**
+ * Check whether one unchanged Web prompt was admitted in the currently open turn.
+ * @param agent - exact live root agent.
+ * @param messageId - identity of the prompt being checked.
+ * @param turnStartSeq - start of the current model turn.
+ * @param ref - exact goal revision, or null when no goal was current.
+ * @returns Whether this process retained a matching committed Web admission.
+ */
+hasWebPromptAdmission(agent: Agent, messageId: MessageId, turnStartSeq: SessionSeq, ref: GoalRef | null): boolean
+
+/**
+ * Check whether one unchanged direct human prompt was admitted in the currently open turn.
+ * @param agent - exact live root agent.
+ * @param messageId - identity of the prompt being checked.
+ * @param turnStartSeq - start of the current model turn.
+ * @param ref - exact goal revision, or null when no goal was current.
+ * @returns Whether this process retained a matching committed direct human admission.
+ */
+hasDirectPromptAdmission(agent: Agent, messageId: MessageId, turnStartSeq: SessionSeq, ref: GoalRef | null): boolean
+
+/**
+ * Find the latest direct human prompt admitted in the currently open turn.
+ * @param agent - exact live root agent.
+ * @param turnStartSeq - start of the current model turn.
+ * @param ref - exact goal revision, or null when no goal was current.
+ * @returns The admitted prompt message id, or undefined when none qualifies.
+ */
+findDirectPromptAdmission(agent: Agent, turnStartSeq: SessionSeq, ref: GoalRef | null): MessageId | undefined
+
+/**
+ * Retain one verified Web request across its own synchronous Goal mutation.
+ * Unrelated Goal changes or new input invalidate continuation authority.
+ * @param agent - exact live request owner.
+ * @param turnStartSeq - current model turn's start.
+ * @param ref - exact Goal state before this operation, or null before creation.
+ * @param mutate - one synchronous Goal operation returning its committed view.
+ * @returns The operation's confirmed view; failed revalidation never retains the proof.
+ * @throws GoalError when a concurrent Goal mutation makes the operation result stale.
+ */
+withWebPromptMutation(agent: Agent, turnStartSeq: SessionSeq, ref: GoalRef | null, mutate: () => GoalView): GoalView
+
+/**
+ * Retain one verified direct human prompt across its own synchronous Goal mutation.
+ * Unrelated Goal changes or new input invalidate continuation authority.
+ * @param agent - exact live request owner.
+ * @param turnStartSeq - current model turn's start.
+ * @param ref - exact Goal state before this operation, or null before creation.
+ * @param mutate - one synchronous Goal operation returning its committed view.
+ * @returns The operation's confirmed view; failed revalidation never retains the proof.
+ * @throws GoalError when a concurrent Goal mutation makes the operation result stale.
+ */
+withDirectPromptMutation(agent: Agent, turnStartSeq: SessionSeq, ref: GoalRef | null, mutate: () => GoalView): GoalView
+
+/**
  * Read the current goal for one exact live agent.
  * @param agent - owning live agent.
  * @returns a fresh view or `undefined` when no goal is current.
@@ -264,7 +367,7 @@ block(agent: Agent, ref: GoalRef, reason: GoalBlockReason): GoalView
 @Remote('create') remoteExportCreate(agent: Agent, request: CreateGoalRequest): CreateGoalResult
 ```
 
-Types: [Agent](core.zh.md)
+Types: [Agent](core.zh.md) · [MessageId](llm-streaming.zh.md) · [SessionId](core.zh.md) · [SessionSeq](session.zh.md) · [UserMessage](session.zh.md)
 
 Source: [`packages/goal/goal/src/index.ts`](../../packages/goal/goal/src/index.ts)
 
@@ -308,6 +411,103 @@ Goal mutation accepted by one live agent. The matching `goal/change` session eve
 ```
 
 Types: [Agent](core.zh.md) · [Scoped](scope.zh.md)
+
+Source: [`packages/goal/goal/src/domain.ts`](../../packages/goal/goal/src/domain.ts)
+
+<a id="goaldecision--serial"></a>
+
+#### `goal/decision` — serial
+
+Ask the live goal driver to decide the exact current continuation boundary.
+
+```ts cordis-catalog
+/**
+ * Ask the live goal driver to decide the exact current continuation boundary.
+ * @param payload.agent - exact live owner of the goal.
+ * @param payload.ref - goal identity and revision presented by the caller.
+ * @param payload.round - latest admitted goal round.
+ * @param payload.turnStartSeq - current model turn's committed start.
+ * @param payload.action - whether to continue, yield, or wait.
+ * @returns The driver's admission result, or undefined when no driver serves the agent.
+ * @mode serial
+ */
+'goal/decision'(this: import('@deepseek-ai/dsh-scope').Scoped<Agent>, payload: { agent: Agent ref: GoalRef round: number turnStartSeq: SessionSeq action: GoalDecisionAction }): GoalDecisionResult | undefined
+```
+
+Types: [Agent](core.zh.md) · [Scoped](scope.zh.md) · [SessionSeq](session.zh.md)
+
+Source: [`packages/goal/goal/src/domain.ts`](../../packages/goal/goal/src/domain.ts)
+
+<a id="goalmodel-resume--serial"></a>
+
+#### `goal/model-resume` — serial
+
+Resolve a model-origin resume while a driver-owned decision is pending.
+
+```ts cordis-catalog
+/**
+ * Resolve a model-origin resume while a driver-owned decision is pending.
+ * @param payload.agent - exact live owner of the goal.
+ * @param payload.ref - goal identity and revision presented by the caller.
+ * @param payload.turnStartSeq - current model turn's committed start.
+ * @param payload.signal - cancellation of the originating model tool call.
+ * @returns A resumed goal or a refusal; undefined means no driver is available.
+ * @mode serial
+ */
+'goal/model-resume'(this: import('@deepseek-ai/dsh-scope').Scoped<Agent>, payload: { agent: Agent ref: GoalRef turnStartSeq: SessionSeq signal: AbortSignal }): { readonly kind: 'resumed'; readonly goal: GoalView } | { readonly kind: 'rejected'; readonly reason: string } | undefined
+```
+
+Types: [Agent](core.zh.md) · [Scoped](scope.zh.md) · [SessionSeq](session.zh.md)
+
+Source: [`packages/goal/goal/src/domain.ts`](../../packages/goal/goal/src/domain.ts)
+
+<a id="goalround-authority--serial"></a>
+
+#### `goal/round-authority` — serial
+
+Complete or block a goal only while the exact driver round remains admitted.
+
+```ts cordis-catalog
+/**
+ * Complete or block a goal only while the exact driver round remains admitted.
+ * @param payload.agent - exact live owner of the goal.
+ * @param payload.ref - current goal identity and revision.
+ * @param payload.round - admitted positive round.
+ * @param payload.turnStartSeq - current model turn's committed start.
+ * @param payload.action - requested terminal transition.
+ * @param payload.blockedReason - concrete condition when blocking.
+ * @param payload.signal - cancellation of the originating model tool call.
+ * @returns The committed view or a refusal; undefined means no driver is available.
+ * @mode serial
+ */
+'goal/round-authority'(this: import('@deepseek-ai/dsh-scope').Scoped<Agent>, payload: { agent: Agent ref: GoalRef round: number turnStartSeq: SessionSeq action: 'complete' | 'blocked' blockedReason?: string signal: AbortSignal }): | { readonly accepted: true; readonly goal: GoalView } | { readonly accepted: false; readonly reason: string } | Promise<{ readonly accepted: true; readonly goal: GoalView } | { readonly accepted: false; readonly reason: string } | undefined> | undefined
+```
+
+Types: [Agent](core.zh.md) · [Scoped](scope.zh.md) · [SessionSeq](session.zh.md)
+
+Source: [`packages/goal/goal/src/domain.ts`](../../packages/goal/goal/src/domain.ts)
+
+<a id="goalverify-completion--serial"></a>
+
+#### `goal/verify-completion` — serial
+
+Verify whether an autonomous goal round's claimed completion passes objective checks before committing.
+
+```ts cordis-catalog
+/**
+ * Verify whether an autonomous goal round's claimed completion passes objective checks before committing.
+ * @param payload.agent - exact live owner of the goal.
+ * @param payload.ref - current goal identity and revision being completed.
+ * @param payload.round - admitted positive round requesting completion.
+ * @param payload.turnStartSeq - current model turn's committed start.
+ * @param payload.signal - combined cancellation signal across tool call and driver unload.
+ * @returns `{ passed: false, reason }` to reject completion, or `{ passed: true }` / `undefined` to continue remaining verifiers.
+ * @mode serial
+ */
+'goal/verify-completion'(this: import('@deepseek-ai/dsh-scope').Scoped<Agent>, payload: { agent: Agent ref: GoalRef round: number turnStartSeq: SessionSeq signal: AbortSignal }): | { readonly passed: true } | { readonly passed: false; readonly reason: string } | Promise<{ readonly passed: true } | { readonly passed: false; readonly reason: string } | undefined | void> | undefined | void
+```
+
+Types: [Agent](core.zh.md) · [Scoped](scope.zh.md) · [SessionSeq](session.zh.md)
 
 Source: [`packages/goal/goal/src/domain.ts`](../../packages/goal/goal/src/domain.ts)
 <!-- END GENERATED cordis-surface -->

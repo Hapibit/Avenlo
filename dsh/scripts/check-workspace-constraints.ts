@@ -245,6 +245,22 @@ const packageFileExtras: Readonly<Record<string, readonly string[]>> = {
   // The headless entry and its startup row share the JSON projection code
   // through a hashed tsdown chunk; both import it by relative path.
   '@deepseek-ai/dsh-headless': ['lib/json-stream-*.js'],
+  // System prompt bundles the teaching-policy Loader subpath independently.
+  '@deepseek-ai/dsh-system-prompt': ['lib/teaching-policy.js'],
+  // Avenlo packages declare third-party asset and adaptation notices alongside built entries.
+  '@deepseek-ai/dsh-avenlo-companion': ['THIRD_PARTY_NOTICES.md'],
+  '@deepseek-ai/dsh-avenlo-explain': ['THIRD_PARTY_NOTICES.md'],
+  '@deepseek-ai/dsh-avenlo-knowledge': [
+    'cordis.raglite.patch.yml', 'lib/ragflow.js', 'lib/raglite.js', 'lib/codfish.js', 'lib/index-worker.js', 'assets/local-pdf-ocr.mjs',
+    'THIRD_PARTY_NOTICES.md',
+  ],
+  '@deepseek-ai/dsh-avenlo-memory': ['THIRD_PARTY_NOTICES.md'],
+  '@deepseek-ai/dsh-avenlo-pet': ['assets/dsh-pet/**/*', 'THIRD_PARTY_NOTICES.md'],
+  '@deepseek-ai/dsh-avenlo-voice': ['THIRD_PARTY_NOTICES.md'],
+  '@deepseek-ai/dsh-client-ui-avenlo-explain': ['THIRD_PARTY_NOTICES.md'],
+  '@deepseek-ai/dsh-client-ui-avenlo-graph': ['THIRD_PARTY_NOTICES.md'],
+  '@deepseek-ai/dsh-client-ui-avenlo-memory': ['THIRD_PARTY_NOTICES.md'],
+  '@deepseek-ai/dsh-client-ui-avenlo-pet': ['lib/client/player.js', 'THIRD_PARTY_NOTICES.md'],
 }
 
 function sameStringList(actual: readonly string[] | undefined, expected: readonly string[]): boolean {

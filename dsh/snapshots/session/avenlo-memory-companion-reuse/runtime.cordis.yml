@@ -1,0 +1,39 @@
+# This scenario has no workspace-instruction or skill input. Keep the real
+# providers mounted while excluding ancestor/user/bundled filesystem discovery.
+- id: tool-bash
+  disabled: true
+
+- id: tool-pwsh
+  disabled: true
+
+- id: system-prompt
+  name: '@deepseek-ai/dsh-system-prompt'
+  config:
+    personaPrefix: |
+      You are a coding assistant powered by the {{model}} model.
+
+      Verify your work by running the code or tests. Keep answers brief and factual.
+
+- id: agent-instructions
+  name: '@deepseek-ai/dsh-agent-instructions'
+  config:
+    maxBytes: 0
+    instructionFileCandidates: []
+    localInstructionFileCandidates: []
+
+- id: skill-filesystem
+  name: '@deepseek-ai/dsh-skill-filesystem'
+  config:
+    includeDefaultRoots: false
+    customSkillDirs: []
+    watch: false
+
+- insert:
+    - id: avenlo-memory
+      name: '@deepseek-ai/dsh-avenlo-memory'
+    - id: avenlo-graph
+      name: '@deepseek-ai/dsh-avenlo-graph'
+    - id: avenlo-companion
+      name: '@deepseek-ai/dsh-avenlo-companion'
+    - id: avenlo-reuse-snapshot-fixture
+      name: './fixture.mjs'

@@ -66,6 +66,23 @@ export function topLevelHelpArgs(profiles: readonly string[]): string[][] {
   return [[], ['plugin'], ...[...profiles].sort().flatMap(profile => [[profile], ['--profile', profile]])]
 }
 
+/**
+ * Bound concurrent help processes for one generator invocation.
+ * @param env - Process environment selecting the worker budget and any inherited gate limit.
+ * @param available - Available CPU count; omit to use Node's current count.
+ * @returns Maximum number of help subprocesses in flight.
+ */
+export function cliHelpConcurrency(env: NodeJS.ProcessEnv = process.env, available?: number): number {
+  const budget = defaultParallelism(env, available)
+  const raw = env.DSH_GATE_CONCURRENCY
+  if (raw === undefined || raw === '') return budget
+  const limit = Number.parseInt(raw, 10)
+  if (!Number.isSafeInteger(limit) || limit < 1) {
+    throw new Error(`gen-cli-help: DSH_GATE_CONCURRENCY must be a positive integer, got ${JSON.stringify(raw)}`)
+  }
+  return Math.min(budget, limit)
+}
+
 /** Help reads started ahead of an in-order consumer. */
 export interface PrefetchedHelpReader {
   /**
@@ -177,9 +194,9 @@ export async function collectCliHelp(
 }
 
 async function collectHelp(): Promise<HelpPage[]> {
+  const concurrency = cliHelpConcurrency()
   const directory = mkdtempSync(join(tmpdir(), 'dsh-cli-help-'))
   const profiles = Object.keys(PROFILE_TEMPLATES)
-  // Concurrent profile boots share the repository worker budget.
   const reader = prefetchHelp(async (args, signal) => {
     // Each invocation boots against its own empty Harness and agents homes.
     const home = mkdtempSync(join(directory, 'invocation-'))
@@ -207,7 +224,7 @@ async function collectHelp(): Promise<HelpPage[]> {
     } finally {
       signal.removeEventListener('abort', abort)
     }
-  }, topLevelHelpArgs(profiles), defaultParallelism())
+  }, topLevelHelpArgs(profiles), concurrency)
   try {
     return await collectCliHelp(reader.readHelp, profiles)
   } finally {

@@ -61,4 +61,29 @@ set(agent: Agent, path: string, signal?: AbortSignal): Promise<string>
 Types: [Agent](core.md) · [Session](session.md)
 
 Source: [`packages/session/working-directory/src/index.ts`](../../packages/session/working-directory/src/index.ts)
+
+<a id="working-directory-events"></a>
+
+### `working-directory/*` events
+
+<a id="working-directoryauto-change-denied--bail"></a>
+
+#### `working-directory/auto-change-denied` — bail
+
+Let trusted host policies deny an automatic working-directory change. A listener returns a reason to deny; it cannot authorize a change.
+
+```ts cordis-catalog
+/**
+ * Let trusted host policies deny an automatic working-directory change.
+ * A listener returns a reason to deny; it cannot authorize a change.
+ * @param agent - exact Agent whose Session would be changed.
+ * @returns a refusal reason, or nothing when this policy has no objection.
+ * @mode bail
+ */
+'working-directory/auto-change-denied'(agent: Agent): string | undefined
+```
+
+Types: [Agent](core.md)
+
+Source: [`packages/session/working-directory/src/index.ts`](../../packages/session/working-directory/src/index.ts)
 <!-- END GENERATED cordis-surface -->

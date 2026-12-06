@@ -1,0 +1,18 @@
+# Isolate prompt assembly from local shell, instructions and skills.
+- id: tool-bash
+  disabled: true
+- id: tool-pwsh
+  disabled: true
+- id: agent-instructions
+  config:
+    maxBytes: 0
+    instructionFileCandidates: []
+    localInstructionFileCandidates: []
+- id: skill-filesystem
+  config:
+    includeDefaultRoots: false
+    customSkillDirs: []
+    watch: false
+- insert:
+    - id: teaching-task-policy-fixture
+      name: './fixture.mjs'

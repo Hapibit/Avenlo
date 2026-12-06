@@ -28,6 +28,12 @@ interface ToolDefinition extends ToolSchema {
   /** Mandatory canonical output declaration. */
   readonly output: ToolOutputDefinition
   /**
+   * Declares an operation for review by a planning policy. Omission is
+   * unclassified. `delegation` is only a candidate: its lifecycle owner must
+   * independently enforce the child's planning restrictions.
+   */
+  readonly planAccess?: ToolPlanAccess | ((args: unknown) => ToolPlanAccess | undefined)
+  /**
    * Run one accepted call and return only its canonical lossless-JSON value.
    * Async work must observe or forward `exec.signal` and settle only after its
    * owned work reaches quiescence. The registry preserves caller cancellation
@@ -331,9 +337,10 @@ A `ToolGuard` is scope-aware final pre-dispatch policy. Its return type delibera
  * returning `undefined` leaves it unchanged. Because guards have no allow
  * result, listener ordering cannot turn a denial back into permission.
  * @param execution - the identity-protected call after extensible pre-execute policy completed.
+ * @param definition - the resolved definition pinned for this call, if any.
  * @returns a final denial reason, or `undefined` to leave the call allowed.
  */
-type ToolGuard = (execution: Readonly<ToolExecution>) => string | undefined
+type ToolGuard = (execution: Readonly<ToolExecution>, definition: Readonly<ToolDefinition> | undefined) => string | undefined
 ```
 
 ```ts type-equiv
@@ -546,9 +553,24 @@ restrict(filter: ToolRestriction): () => void
  * denied. The exact effect disposer is returned for ordered ownership and
  * HMR cleanup.
  * @param guard - synchronous check; a returned string denies the execution.
+ * @param options - request checks immediately before the body and/or an output write.
  * @returns the exact disposer that unregisters the guard.
  */
-guard(guard: ToolGuard): () => void
+guard(guard: ToolGuard, options?: { readonly recheckAtDispatch?: boolean; readonly recheckBeforeOutput?: boolean }): () => void
+
+/**
+ * Restrict this registry-minted execution to read-only effects for its remaining lifetime.
+ * @param exec - the live registry-minted execution to restrict; a finished execution is rejected.
+ */
+markReadOnly(exec: ToolExecution): void
+
+/**
+ * Recheck opted-in Host policies before an output write; restriction is monotonic.
+ * @param exec - the live execution whose read-only status is rechecked.
+ * @returns Whether the execution is restricted or its Host output policy denies the write.
+ * A settled execution or an allowed write returns false.
+ */
+isReadOnly(exec: ToolExecution): boolean
 
 /**
  * Look up a tool as one scope sees it (scoped

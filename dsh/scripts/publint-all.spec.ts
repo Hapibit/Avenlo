@@ -24,7 +24,9 @@ afterEach(async () => {
 })
 
 function fixture(options: {
+  name?: string
   exportPath?: string
+  exports?: Record<string, string>
   indexSource?: string
   files?: Record<string, string>
 } = {}): string {
@@ -33,14 +35,14 @@ function fixture(options: {
   const packageDir = join(root, 'packages/core/probe')
   mkdirSync(join(packageDir, 'lib'), { recursive: true })
   writeFileSync(join(packageDir, 'package.json'), `${JSON.stringify({
-    name: '@deepseek-ai/dsh-probe',
+    name: options.name ?? '@deepseek-ai/dsh-probe',
     version: '0.0.1',
     type: 'module',
     license: 'MIT',
     engines: { node: '>=22.19' },
     sideEffects: false,
     files: ['lib'],
-    exports: { '.': { default: options.exportPath ?? './lib/index.js' } },
+    exports: { '.': { default: options.exportPath ?? './lib/index.js' }, ...options.exports },
   }, null, 2)}\n`)
   writeFileSync(join(packageDir, 'README.md'), '# Probe\n')
   writeFileSync(join(packageDir, 'lib/index.js'), options.indexSource ?? 'export const probe = true\n')
@@ -159,6 +161,28 @@ describe('publint package runner', () => {
     const result = await run(fixture({ exportPath: './lib/missing.js' }), signal)
     expect(result.exitCode).toBe(1)
     expect(result.stdout).toContain('missing.js')
+  })
+
+  it('projects only the exact checkout aliases off the DSH publication view', async ({ signal }) => {
+    const scripts = { './src/*': './src/*', './examples/*': './examples/*' }
+    const examples = await run(fixture({ name: '@deepseek-ai/dsh-experimental-claude-code-mods', exports: scripts,
+      files: { 'src/probe.ts': 'export {}', 'examples/probe.ts': 'export {}' } }), signal)
+    expect(examples.exitCode).toBe(0)
+    expect(examples.stdout).toContain('All good!')
+
+    const vendorLike = await run(fixture({ name: '@deepseek-ai/other', exports: scripts }), signal)
+    expect(vendorLike.stdout).toContain('pkg.exports["./src/*"]')
+    expect(vendorLike.stdout).toContain('pkg.exports["./examples/*"]')
+  })
+
+  it('keeps a broken public runtime target and unrelated wildcard visible alongside a checkout alias', async ({ signal }) => {
+    const result = await run(fixture({ exports: {
+      './src/*': './src/*', './examples/*': './examples/*', './runtime': './lib/missing.js',
+    } }), signal)
+    expect(result.exitCode).toBe(1)
+    expect(result.stdout).not.toContain('pkg.exports["./src/*"]')
+    expect(result.stdout).toContain('pkg.exports["./examples/*"]')
+    expect(result.stdout).toContain('pkg.exports["./runtime"]')
   })
 
   it('accepts published relative JavaScript and CSS targets', async ({ signal }) => {

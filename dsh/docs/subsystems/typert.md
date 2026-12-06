@@ -436,6 +436,21 @@ type TypertGatewayErrorCode =
 interface TypertGateway {
   /** Carrier adapter shared by WebSocket and in-process transports. */
   readonly wireStream: TypertGatewayWireStream
+
+  /**
+   * Check this Gateway's exact, currently executing, non-cancelled unary invocation.
+   * @param invocation - context object presented by a host consumer.
+   * @returns Whether this Gateway is executing that invocation now.
+   */
+  isActiveUnaryInvocation(invocation: RemoteInvocation): boolean
+
+  /**
+   * Check a live unary call admitted by this Host's authenticated browser HTTP route.
+   * Same-process plugins are trusted and are not sandboxed by this check.
+   * @param invocation - context object presented by a host consumer.
+   * @returns Whether the exact invocation retains its current browser HTTP admission.
+   */
+  isActiveBrowserInvocation(invocation: RemoteInvocation): boolean
   /**
    * Check for an active owner Client event stream, the only kind that can answer forwarded waterfalls.
    * @returns whether an owner stream is open and has not been cancelled.
@@ -677,6 +692,20 @@ registerRemoteEvents( source: TypertRemoteEventSource, host: RemoteEventHostInfo
  * @throws {@link TypertGatewayError} for dispatch, provider, or boundary failures; lookup-policy and business errors retain identity.
  */
 async invoke(request: InvokeRemoteRequest): Promise<unknown>
+
+/**
+ * Check exact unary invocation identity while its business method is running.
+ * @param invocation - the exact invocation record being verified.
+ * @returns whether verification is enabled, the invocation is registered active, and neither it nor its peer has aborted.
+ */
+isActiveUnaryInvocation(invocation: RemoteInvocation): boolean
+
+/**
+ * Check a live unary call admitted by this Host's browser HTTP route.
+ * @param invocation - the exact invocation record being verified.
+ * @returns whether the invocation is active, holds a live browser lease, and belongs to the current owner browser peer.
+ */
+isActiveBrowserInvocation(invocation: RemoteInvocation): boolean
 
 /**
  * Open one live stream Remote method without assuming a physical carrier.

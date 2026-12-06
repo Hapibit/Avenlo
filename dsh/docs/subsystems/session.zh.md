@@ -656,6 +656,17 @@ declare class Session {
    */
   deriveMessages(): Message[];
   /**
+   * Project the current message surface with each message's owning event sequence. Replacements keep the
+   * sequence of the replacing event, and empty assistant nodes remain excluded.
+   * @returns A fresh array of immutable entries in surface order.
+   */
+  deriveSurfaceMessages(): Readonly<{ seq: SessionSeq; message: Message }>[];
+  /** 读取当前表面最后 64 个节点中至多 4 条未经替换的用户文字。
+   * 不派生其他来源的消息，也不读取助手或工具正文；来源标签不能证明真人身份。
+   * @returns 按时间排序的文字与读取时的 Session 修订。
+   */
+  recentUserText(): { seq: SessionLogOffset; contentGeneration: number; texts: string[] };
+  /**
    * Project one event with all committed message projections applied.
    * The original durable event remains unchanged.
    * @param event - the event to project.
@@ -668,6 +679,8 @@ declare class Session {
 ## 派生历史：`deriveMessages()` 与 `deriveEventMessage()`
 
 `Session.deriveMessages()` 将事件日志投影为模型看到的 `Message[]`。它是缓存的（每个 surface 节点在首次出现时投影一次；surface 重写触发重建）且冻结的（每次调用返回一个新数组，引用共享的深冻结消息，因此通过投影修改已记录的历史在类型上不可表达）。`deriveEventMessage(event)` 是折叠所应用的逐节点纯函数，公开暴露以便外部重建器能以完全相同的规则投影日志前缀，不会与缓存产生分歧。投影规则：
+
+`deriveSurfaceMessages()` 返回同一份投影，并附上每条消息所属事件的 `SessionSeq`。组装请求时按该序号保留派生会话继承的前缀，并选取子会话自身最新的运行时上下文快照。替换后的节点使用执行替换的事件序号。
 
 - `user/message` → 一条携带确切 `content` 的 user 消息；可选 envelope 仅作为日志中的展示元数据保留。
 - `assistant/message` → 一条 assistant 消息，包含生成它的提供方和模型，以及可选的适配器私有回放状态。其嵌入式紧凑 stream 是回放、usage 与 UI 证据，而不是第二条 message。**内容为空的** `assistant/message` 也会跳过：因 max-tokens 而截断且无内容的步骤仍会记录一条 `assistant/message` 来保存 stream、usage、提供方和模型，但无内容的 assistant 轮次不得进入提供方 transcript（文本记录）。
@@ -812,6 +825,10 @@ interface PluginRecord {
 `SessionOpenWorkspacePathRequest` 携带绝对路径或已按 workspace 解析的 `path`。`SessionOpenWorkspacePathValue` 确认 Host 已接受原生交接。Session-aware Client 会在已知当前 Session cwd 时据此解析相对路径；controller 将路径原样交给打开器，并通过 Session Remote 错误词汇表报告无效请求、取消与打开器失败。 可选的 `action: "reveal"` 选择文件管理器导航；省略时使用默认应用打开。
 
 可选的 `application` 指定文件关联应用，不修改系统默认值；`workspacePathApplications({ path })` 在校验 Host 路径后返回当前关联应用、名称、图标和默认项。
+
+## 跨越取消的提示词准入
+
+当 `session.prompt()` 正在解析 Agent 或接纳附件期间，同一会话触发了 `session.cancel()`，`SessionCommandController` 会通过按 Agent 维护的 `stopRevisions` 识别这次停止。准入流程仍会完成校验并返回 `{ accepted: true }`，随后在不暂存 Goal 网页授权的情况下通过 `agent.send(message, 'next-turn', true)` 入队该消息。若 Agent 已停稳，则会立即开启新一轮；若 Agent 仍在中止当前轮次，则会锁存唤醒并在取消结算后作为新一轮执行该消息。
 
 <!-- BEGIN GENERATED cordis-surface (gen-cordis-catalog.ts) — do not edit between markers -->
 
@@ -960,7 +977,7 @@ workspaceDesktop(): { name: string; available: boolean; fileManager: 'finder' | 
  * @param request - Session whose active Agent turn is cancelled.
  * @returns acknowledgement that cancellation was requested.
  */
-@Remote('cancel') cancel(request: SessionCancelRequest): SessionCancelValue
+@Remote('cancel') cancel(request: SessionCancelRequest): Promise<SessionCancelValue>
 
 /**
  * Read one cold-safe, message-aligned Session history page.

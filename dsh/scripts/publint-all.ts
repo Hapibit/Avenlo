@@ -13,6 +13,7 @@ import { formatMessage } from 'publint/utils'
 import ts from 'typescript'
 import { defaultParallelism } from './parallelism.ts'
 import { isBrowserBundleFormatFalsePositive } from './publint-browser-format.ts'
+import { projectDshPublicationManifest } from './release/dsh-publication.cjs'
 
 const CONCURRENCY_ENV = 'DSH_PUBLINT_CONCURRENCY'
 const repositoryRoot = resolve(import.meta.dirname, '..')
@@ -28,7 +29,7 @@ interface PackageTarget {
   manifest: PackageManifest
 }
 
-interface PackageManifest {
+interface PackageManifest extends Record<string, unknown> {
   name?: string
   files?: unknown
 }
@@ -77,7 +78,8 @@ function publintConcurrency(total: number): number {
 
 function publicationFiles(target: PackageTarget): PackFile[] {
   const paths = new Set<string>()
-  addPath(resolve(target.directory, 'package.json'), paths)
+  const manifestPath = resolve(target.directory, 'package.json')
+  addPath(manifestPath, paths)
   const declared = Array.isArray(target.manifest.files)
     ? target.manifest.files.filter((value): value is string => typeof value === 'string')
     : []
@@ -100,7 +102,9 @@ function publicationFiles(target: PackageTarget): PackFile[] {
     .sort()
     .map(path => ({
       name: `package/${relative(target.directory, path).split(sep).join('/')}`,
-      data: readFileSync(path),
+      data: path === manifestPath
+        ? JSON.stringify(projectDshPublicationManifest(target.manifest))
+        : readFileSync(path),
     }))
 }
 
@@ -197,7 +201,7 @@ async function runPublint(target: PackageTarget): Promise<PublintResult> {
       status: 'failed',
       messages: [],
       closureViolations: [],
-      manifest: target.manifest as Record<string, unknown>,
+      manifest: target.manifest,
       failure: error instanceof Error ? error.message : String(error),
     }
   }

@@ -851,6 +851,8 @@ interface PreparedLlmCall {
    * @returns the chunk stream, including the `llm/stream` waterfall.
    */
   stream(options: GenerateOptions): AsyncIterable<StreamChunk>
+  /** Dispatch a transient text-only request when explicitly supported by the adapter. */
+  streamEphemeral?: (options: GenerateOptions) => AsyncIterable<StreamChunk>
 }
 ```
 

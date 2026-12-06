@@ -234,6 +234,14 @@ describe('client bundle purity gate', () => {
     expect(() => resolveId('@deepseek-ai/dsh-spill-policy/notice/internal')).toThrow(/purity/)
   })
 
+  it('inlines only the browser-safe Avenlo contracts and rejects the general Host exports', () => {
+    expect(resolveId('@deepseek-ai/dsh-avenlo-pet/todo-constraints')).toBeNull()
+    expect(resolveId('@deepseek-ai/dsh-avenlo-memory/confirmation-policy')).toBeNull()
+    expect(() => resolveId('@deepseek-ai/dsh-avenlo-pet/types')).toThrow(/purity/u)
+    expect(() => resolveId('@deepseek-ai/dsh-avenlo-memory')).toThrow(/purity/u)
+    expect(() => resolveId('@deepseek-ai/dsh-avenlo-memory/confirmation-policy/internal')).toThrow(/purity/u)
+  })
+
   it('lets exact generated Remote contributions inline without admitting their package implementation', () => {
     expect(resolveId('@deepseek-ai/dsh-goal/remote')).toBeNull()
     expect(() => resolveId('@deepseek-ai/dsh-goal')).toThrow(/purity/)

@@ -29,3 +29,10 @@ Thumbs.db
 /dist/
 /out/
 /build/
+
+# Local release binaries, local test evidence, and cloned upstream reference repos
+/.artifacts/
+/.artifacts-local/
+/release-1.0/
+/prototypes/
+/dsh-plugins/
