@@ -6,23 +6,24 @@
   box-sizing: border-box;
   position: relative;
   flex: 0 0 auto;
-  width: 36px;
-  height: 20px;
+  width: 38px;
+  height: 22px;
   padding: 2px;
   border: 0;
   border-radius: 999px;
   corner-shape: round;
-  background: var(--dsw-alias-border-l3);
+  background: var(--dsw-alias-switch-track-off, var(--dsw-alias-border-l4));
   cursor: pointer;
+  transition: background-color 160ms ease-out;
 }
 
 .switch[aria-checked='true'] {
-  background: var(--dsw-alias-brand-primary);
+  background: var(--dsw-alias-switch-track-on, var(--dsw-alias-brand-primary));
 }
 
 .switch:disabled {
   cursor: default;
-  opacity: 0.5;
+  opacity: 0.45;
 }
 
 .switch:focus-visible {
@@ -32,18 +33,27 @@
 
 .thumb {
   display: block;
-  width: 16px;
-  height: 16px;
+  width: 18px;
+  height: 18px;
   border-radius: 50%;
   corner-shape: round;
-  background: var(--dsw-alias-label-primary-foreground);
-  transition: transform 120ms ease;
+  background: var(--dsw-static-neutral-00);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.22);
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), background-color 140ms ease-out;
 }
 
 .switch[aria-checked='false'] .thumb {
-  background: var(--dsw-alias-switch-thumb);
+  background: var(--dsw-alias-switch-thumb-off, var(--dsw-static-neutral-00));
 }
 
 .switch[aria-checked='true'] .thumb {
+  background: var(--dsw-alias-switch-thumb-on, var(--dsw-static-neutral-00));
   transform: translateX(16px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .switch,
+  .thumb {
+    transition: none;
+  }
 }

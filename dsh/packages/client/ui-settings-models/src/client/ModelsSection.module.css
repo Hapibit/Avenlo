@@ -90,8 +90,8 @@
   padding: 1px 6px;
   border: 0.5px solid var(--dsw-alias-border-l3);
   border-radius: var(--dsw-radius-xs);
-  font-size: 11px;
-  line-height: 16px;
+  font-size: 12px;
+  line-height: 18px;
   color: var(--dsw-alias-label-secondary);
 }
 
@@ -229,12 +229,11 @@
   box-shadow: 0 0 0 2px var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
 }
 
-/* Editing surface: a filled module on the panel, matching the settings
-   selector fill rather than adding another outline inside the row. */
+/* Editing surface inside a provider card: separated by a hairline rule rather
+   than nesting another filled card box inside `.rowCard`. */
 .editor {
-  border-radius: var(--dsw-radius-lg);
-  background: var(--dsw-alias-bg-module-platform);
-  padding: 14px 16px;
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+  padding: 12px 0 2px;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -331,6 +330,20 @@
   gap: 8px;
 }
 
+.editorActionsSplit {
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.editorActionsGroup {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-inline-start: auto;
+}
+
 .addBlock {
   display: flex;
   flex-direction: column;
@@ -391,6 +404,7 @@
 /* Nested in a card that already carries the module chrome. */
 .addCard .editor,
 .setupCard .editor {
+  border-top: 0;
   background: none;
   padding: 0;
 }
@@ -757,6 +771,24 @@ select.input {
   overflow: hidden;
   clip: rect(0 0 0 0);
   white-space: nowrap;
+}
+
+@media (max-width: 560px) {
+  .modelRow {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .modelRow > .input {
+    grid-column: 1 / -1;
+  }
+
+  .modelRow > .iconButton:first-of-type {
+    justify-self: end;
+  }
+
+  .modelAdvanced {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

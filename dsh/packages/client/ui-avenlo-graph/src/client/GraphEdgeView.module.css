@@ -1,0 +1,194 @@
+/* React Flow resolves the path stroke through its own variables, so overriding
+   them here keeps the built-in selected rule without !important. */
+.edge {
+  --xy-edge-stroke: var(--tdag-accent);
+  --xy-edge-stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* Selected edges thicken and move to the stronger accent token. */
+.edgeSelected {
+  --xy-edge-stroke: var(--tdag-accent-strong);
+  --xy-edge-stroke-selected: var(--tdag-accent-strong);
+  --xy-edge-stroke-width: 2.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* UML dependency dash pattern; butt caps keep the 6/4 rhythm literal. */
+.edgeDashed {
+  stroke-dasharray: 6 4;
+  stroke-linecap: butt;
+}
+
+@keyframes avenloEdgeFlowDash {
+  from { stroke-dashoffset: 28; }
+  to { stroke-dashoffset: 0; }
+}
+
+.edgeFlow {
+  --xy-edge-stroke: var(--tdag-accent-strong);
+  --xy-edge-stroke-width: 2.5;
+  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--tdag-accent) 42%, transparent));
+  transition: stroke 0.18s ease, stroke-width 0.18s ease, opacity 0.18s ease;
+}
+
+.edgeFlowDim {
+  opacity: 0.24;
+  transition: opacity 0.18s ease;
+}
+
+/* Marker color sits on the <marker> element, so every shape follows it through
+   currentColor and selection only has to swap this one token. */
+.marker {
+  color: var(--tdag-accent);
+}
+
+.markerSelected {
+  color: var(--tdag-accent-strong);
+}
+
+/* Association: self-drawn 18x18 closed arrow. */
+.arrow {
+  fill: currentColor;
+  stroke: currentColor;
+  stroke-width: 1;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* Inheritance: card-backed triangle; its fill hides the line under it. */
+.hollowArrow {
+  fill: var(--tdag-card);
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+}
+
+/* Dependency: open V, stroke only. */
+.openArrow {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* Aggregation: card-backed diamond on the source (whole) end. */
+.hollowDiamond {
+  fill: var(--tdag-card);
+  stroke: currentColor;
+  stroke-width: 1.4;
+  stroke-linejoin: round;
+}
+
+/* Composition: the same diamond, filled with the marker color. */
+.solidDiamond {
+  fill: currentColor;
+  stroke: currentColor;
+  stroke-width: 1;
+  stroke-linejoin: round;
+}
+
+/* Edge labels sit at the bezier midpoint; only the delete button is clickable. */
+.label {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  pointer-events: none;
+}
+
+/* Midpoint label capsule: 24px frosted pill, crisp DSH hairline border, clickable for inline label edit. */
+.labelPill {
+  display: inline-block;
+  box-sizing: border-box;
+  max-width: 196px;
+  height: 22px;
+  padding: 0 9px;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  border-radius: 999px;
+  corner-shape: round;
+  background: color-mix(in srgb, var(--tdag-card) 94%, transparent);
+  color: var(--dsw-alias-label-secondary);
+  font-family: var(--dsw-font-family, inherit);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 21px;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  box-shadow: var(--tdag-shadow);
+  pointer-events: auto;
+  cursor: text;
+}
+
+.labelPill:hover {
+  border-color: var(--tdag-accent);
+  color: var(--tdag-ink);
+}
+
+.labelInput {
+  box-sizing: border-box;
+  min-width: 88px;
+  max-width: 210px;
+  height: 24px;
+  padding: 0 9px;
+  border: 1.5px solid var(--tdag-accent);
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--tdag-card);
+  color: var(--tdag-ink);
+  font-family: var(--dsw-font-family, inherit);
+  font-size: 12px;
+  font-weight: 500;
+  outline: none;
+  box-shadow: var(--dsw-elevation-panel);
+  pointer-events: auto;
+}
+
+/* 24x24 circular delete button, shown while the edge is selected. */
+.deleteButton {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--tdag-card);
+  color: var(--tdag-ink-faint);
+  box-shadow: var(--tdag-shadow);
+  pointer-events: auto;
+  cursor: pointer;
+  transition: color 0.16s ease, border-color 0.16s ease, background-color 0.16s ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .deleteButton:hover {
+    border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 45%, transparent);
+    background: var(--dsw-alias-interactive-bg-hover-danger);
+    color: var(--dsw-alias-state-error-primary);
+  }
+}
+
+.deleteButton:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .deleteButton,
+  .edgeFlowDim {
+    transition: none;
+  }
+  .edgeFlow {
+    animation: none;
+    stroke-dasharray: none;
+  }
+}

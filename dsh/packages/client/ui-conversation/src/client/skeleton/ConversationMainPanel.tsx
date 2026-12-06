@@ -1,6 +1,7 @@
 import type { ConversationSlotProps } from '../contract/slots.ts'
 import { conversationPhase } from '../contract/snapshot.ts'
 import { ConversationWidthControls } from './ConversationWidthControls.tsx'
+import { SessionAggregateCard } from './SessionAggregateCard.tsx'
 import css from './ConversationRoot.module.css'
 
 const CONTENT_SLOTS = { widthControls: ConversationWidthControls }
@@ -11,7 +12,7 @@ const CONTENT_SLOTS = { widthControls: ConversationWidthControls }
  * @returns the unchanged root, Header, content, and width-control subtree.
  */
 export function ConversationMainPanel(props: ConversationSlotProps) {
-  const { sessionId, useSession, useSessions, useConversation, renderSlot, renderFactorySlot } = props
+  const { sessionId, useSession, useSessions, useSessionStatus, useConversation, renderSlot, renderFactorySlot } = props
   const session = useSession(s => s)
   const conversation = useConversation(s => s)
   const shellPhase = session === undefined || conversation === undefined
@@ -45,13 +46,23 @@ export function ConversationMainPanel(props: ConversationSlotProps) {
   return (
     <div className={css.root} data-phase={phase}>
       {renderSlot('conversation.header', {})}
-      {renderFactorySlot('conversation.content', {
-        variant: 'main',
-        phase,
-        hero,
-      }, {
-        slots: CONTENT_SLOTS,
-      })}
+      <div className={css.mainArea}>
+        {renderFactorySlot('conversation.content', {
+          variant: 'main',
+          phase,
+          hero,
+        }, {
+          slots: CONTENT_SLOTS,
+        })}
+        {phase === 'active' && sessionId !== undefined && (
+          <SessionAggregateCard
+            sessionId={sessionId}
+            useConversation={useConversation}
+            useSessions={useSessions}
+            useSessionStatus={useSessionStatus}
+          />
+        )}
+      </div>
     </div>
   )
 }

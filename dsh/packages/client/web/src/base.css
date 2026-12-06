@@ -13,9 +13,16 @@ body {
     --dsw-font-family,
     -apple-system,
     BlinkMacSystemFont,
+    'Segoe UI Variable Text',
+    'Segoe UI Variable',
     'Segoe UI',
     'PingFang SC',
     'Hiragino Sans GB',
+    'HarmonyOS Sans SC',
+    'MiSans',
+    'Noto Sans SC',
+    'Source Han Sans SC',
+    'Microsoft YaHei UI',
     'Microsoft YaHei',
     'Helvetica Neue',
     Helvetica,
@@ -26,6 +33,8 @@ body {
      Firefox macOS equivalent; other engines ignore both lines. */
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  font-optical-sizing: auto;
+  text-rendering: optimizeLegibility;
   color: var(--dsw-alias-label-primary, #0f1115);
   background: var(--dsw-alias-bg-base, #fff);
   /* Supporting browsers insert CJK/Latin spacing in inherited prose. */

@@ -29,7 +29,7 @@ import { ImageBody } from '../src/client/image/ImageBody.tsx'
 import { IMAGE_BODY_ID } from '../src/client/image/index.ts'
 import { LazyPdfBody } from '../src/client/pdf/LazyPdfBody.tsx'
 import { LazyExcelBody } from '../src/client/excel/LazyExcelBody.tsx'
-import { PDF_BODY_ID } from '../src/client/pdf/index.ts'
+import { PDF_BODY_ID, type pdfBodyRegistration } from '../src/client/pdf/index.ts'
 import { CodeBody } from '../src/client/code/CodeBody.tsx'
 import { en, zh } from '../src/client/locales.ts'
 import type { textFace } from '../src/client/face.ts'
@@ -112,6 +112,36 @@ describe('ui-sidebar-documentpreview apply', () => {
     expect(tabs.get(TEXTPREVIEW_KIND)).toBeUndefined()
     expect(registered).toEqual([])
     expect(dictionaries.size).toBe(0)
+  })
+
+  it('retains independent Image, PDF, and Office PDF viewing records', async () => {
+    const { registered } = await boot()
+    const image = registered.find(entry => entry.component === ImageBody)
+    const pdf = registered.find(entry => entry.key === PDF_BODY_ID)
+    const officePdf = registered.find(entry => entry.name === 'sidebar.right.tab.document.office.pdf')
+    if (image === undefined || pdf === undefined || officePdf === undefined) throw new Error('missing preview registration')
+    type PdfPresentation = ReturnType<typeof pdfBodyRegistration>
+    const pdfStore = pdf.store as PdfPresentation['store']
+    const officePdfStore = officePdf.store as PdfPresentation['store']
+    expect(image.store).toBeDefined()
+    expect(image.store).not.toBe(pdfStore)
+    expect(image.store).not.toBe(officePdfStore)
+    expect(pdfStore).not.toBe(officePdfStore)
+    const ordinary = pdfStore.create()
+    const converted = officePdfStore.create()
+    const closed = new AbortController()
+    const open = new AbortController()
+    onTestFinished(() => { closed.abort(); open.abort() })
+    const ordinaryFace = (pdf.inject as PdfPresentation['inject'])(SESSION, ordinary.actions)
+    const convertedFace = (officePdf.inject as PdfPresentation['inject'])(SESSION, converted.actions)
+    ordinaryFace.retainTab(TAB_ID, closed.signal)
+    convertedFace.retainTab(TAB_ID, open.signal)
+    ordinary.actions.zoom(TAB_ID, { kind: 'fixed', scale: 2 })
+    converted.actions.zoom(TAB_ID, { kind: 'fixed', scale: 0.5 })
+    expect(ordinary.getSnapshot().byTab[TAB_ID]?.zoom).toEqual({ kind: 'fixed', scale: 2 })
+    closed.abort()
+    expect(ordinary.getSnapshot().byTab[TAB_ID]).toBeUndefined()
+    expect(converted.getSnapshot().byTab[TAB_ID]?.zoom).toEqual({ kind: 'fixed', scale: 0.5 })
   })
 
   it('keeps specialized previews first and offers Code for shared highlighting suffixes', async () => {

@@ -1,0 +1,104 @@
+/* ThoughtDAG sequence canvas: card surface, hairline headers, accent messages. */
+.root {
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--tdag-card);
+}
+
+/* The SVG keeps its computed viewBox and scales into the host container. */
+.canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* Participant header: card fill, 1px outline, 8px corners. */
+.participantBox {
+  fill: var(--tdag-card);
+  stroke: var(--tdag-line);
+  stroke-width: 1;
+}
+
+/* 2px accent edge drawn just inside the rounded top of the header. */
+.participantTop {
+  stroke: var(--tdag-accent);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+.participantLabel {
+  fill: var(--tdag-ink);
+  font-family: var(--dsw-font-family, inherit);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+/* Actor glyph beside a use-case participant name. */
+.actorIcon {
+  fill: var(--tdag-accent);
+}
+
+/* Vertical 5/5 dashed lifeline from the box bottom to the canvas floor. */
+.lifeline {
+  stroke: var(--tdag-line-strong);
+  stroke-width: 1;
+  stroke-dasharray: 5 5;
+}
+
+/* Calls and replies share the accent stroke; replies add 6/4 dashing. */
+.message,
+.messageDashed {
+  fill: none;
+  stroke: var(--tdag-accent);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.messageDashed {
+  stroke-dasharray: 6 4;
+}
+
+/* Filled triangle head for calls; its colour follows the message stroke. */
+.arrowHead {
+  fill: var(--tdag-accent);
+  stroke: var(--tdag-accent);
+  stroke-width: 1;
+  stroke-linejoin: round;
+}
+
+/* Open V head for replies: two accent strokes, deliberately unfilled. */
+.openArrowHead {
+  fill: none;
+  stroke: var(--tdag-accent);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* Activation bar: accent wash with a hairline edge, painted under the arrows. */
+.activation {
+  fill: color-mix(in srgb, var(--tdag-accent) 12%, var(--tdag-card));
+  stroke: color-mix(in srgb, var(--tdag-accent) 55%, var(--tdag-card));
+  stroke-width: 1;
+}
+
+/* Capsule behind each label keeps lifelines from cutting through the text;
+ * no border, so the message line stays the strongest mark on the row. */
+.messageCapsule {
+  fill: var(--tdag-card);
+}
+
+.messageLabel {
+  fill: var(--tdag-ink);
+  font-family: var(--dsw-font-family, inherit);
+  font-size: 13px;
+}
+
+/* Sequence number shares the label baseline but stays muted. */
+.messageNumber {
+  fill: var(--tdag-ink-muted);
+  font-variant-numeric: tabular-nums;
+}

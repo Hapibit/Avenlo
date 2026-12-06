@@ -2,10 +2,11 @@
 import { createSnapshotStore, type SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { DesktopBrowserBridge, DesktopBrowserLeaseId } from '../../types.ts'
 import type { ElectronWebviewPresentation, WebviewElement } from './ElectronWebviewPresentation.ts'
-import { emptyBrowserFrame, type BrowserFrame, type BrowserFrameState, type BrowserLoadError } from '../browser/BrowserFrame.ts'
-import type { BrowserPageOptions } from '../browser/BrowserPage.ts'
-import { browserAddressCheckpoint, currentBrowserTarget } from '../browser/BrowserPersistence.ts'
-import { parseBrowserAddress, type BrowserTarget } from '../browser/url.ts'
+import {
+  browserAddressCheckpoint, currentBrowserTarget, emptyBrowserFrame, parseBrowserAddress,
+  type BrowserFrame, type BrowserFrameState, type BrowserLoadError, type BrowserTarget,
+} from '../contract/navigation.ts'
+import type { BrowserPageOptions } from '../contract/page.ts'
 
 interface NavigationEvent extends Event { readonly isMainFrame: boolean }
 interface LoadFailureEvent extends NavigationEvent {

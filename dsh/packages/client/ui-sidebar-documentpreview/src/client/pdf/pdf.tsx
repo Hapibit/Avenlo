@@ -1,32 +1,19 @@
 /** PDF page presentation; binary content and tab information come from the document owner. */
-import { useCallback, useEffect, useRef, useState, type ComponentType, type CSSProperties, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale, PropsStore } from '@deepseek-ai/dsh-client-ui-slots'
-import type { TabId } from '@deepseek-ai/dsh-client-ui-dockkit'
-import type { DocumentPreviewProps } from '../document/contract.ts'
+import type { DocumentPreviewProps, RenderPdfOriginalPage } from '../contract/document.ts'
 import type { PdfStore, PdfView } from './store.ts'
 import { renderPdfPage, type PdfDocument } from './document.ts'
 import { openPdf } from './runtime.ts'
 import { PdfWorkerFailure } from './errors.ts'
 import { pdfTextRenderer } from './text.ts'
-import type { ZoomViewportProps } from '../zoom/ZoomViewport.tsx'
-import type { ZoomLabels, ZoomPreference } from '../zoom/types.ts'
+import type { ZoomInjected, ZoomLabels, ZoomPreference, ZoomPresentation } from '../contract/zoom.ts'
 import type {} from './locales.ts'
 import css from './PdfBody.module.css'
 
 /** A record's viewing preferences survive body unmounts and leave with the tab. */
-export interface PdfBodyInjected {
-  /**
-   * Retain viewing preferences until the tab record ends.
-   * @param tabId - owning tab.
-   * @param signal - tab-record lifetime, not body visibility.
-   */
-  readonly retainTab: (tabId: TabId, signal: AbortSignal) => void
-  /** Main-bundle viewport reused by the lazy PDF body. */
-  readonly ZoomViewport: ComponentType<ZoomViewportProps>
-  /** Main-bundle class implementing fit-width and fixed-size surfaces. */
-  readonly zoomSurfaceClass: string
-}
+export type PdfBodyInjected = ZoomInjected & ZoomPresentation
 
 /** Standard document props plus the PDF entry's locale, viewing store, and lifetime callback. */
 export type PdfBodyProps = DocumentPreviewProps & PropsLocale<'sidebarPdf'> & PropsStore<PdfStore> & PdfBodyInjected
@@ -37,6 +24,30 @@ type LoadState =
 
 const DEFAULT_PDF_VIEW: PdfView = { page: 1 }
 const FIT_WIDTH: ZoomPreference = { kind: 'fit-width' }
+
+/**
+ * Render the specified physical page of an authenticated PDF into a caller-owned canvas.
+ * @param data - Complete original PDF bytes.
+ * @param page - One-based physical page number. An out-of-range page throws.
+ * @param canvas - Canvas used exclusively by this call until it settles.
+ * @param signal - Preview lifetime.
+ * @returns Rendered page dimensions in CSS pixels after PDF resources are closed.
+ */
+export const renderPdfOriginalPage: RenderPdfOriginalPage = async (
+  data, page, canvas, signal,
+) => {
+  const lifetime = new AbortController()
+  const combined = AbortSignal.any([signal, lifetime.signal])
+  const session = openPdf(data, combined, (error) => { lifetime.abort(error) })
+  try {
+    const document = await session.document
+    if (!Number.isSafeInteger(page) || page < 1 || page > document.numPages) throw new RangeError('PDF page is unavailable')
+    const rendered = await renderPdfPage(document, page, canvas, combined, Math.max(2, globalThis.devicePixelRatio || 1))
+    return { ...rendered, numPages: document.numPages }
+  } finally {
+    await session.dispose()
+  }
+}
 /**
  * Present a PDF with tab-local viewing preferences and component-owned rendering resources.
  * @param props - complete bytes, framework-owned tab/store/locale seats, and main-bundle loading content.

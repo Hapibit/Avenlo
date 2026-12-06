@@ -43,6 +43,7 @@ export const en = {
   keyPlaceholderFallback: 'Leave blank to use env as auth ({hint})',
   keyPlaceholderSaved: 'Leave blank to use saved credentials',
   keyFallbackMissing: 'Env var not detected. Enter an API key, or configure {hint} in your env.',
+  keyFallbackBailian: 'Bailian credentials are available from Voice settings.',
   keyFallbackDetected: 'Env var detected. ({hint})',
   keyFallbackDetectedHidden: 'Env var detected.',
   keyFallbackUnchecked: 'Environment credential status has not been confirmed.',
@@ -127,7 +128,7 @@ export const en = {
   create: 'Create provider',
   creating: 'Creating\u2026',
   welcomeTitle: 'Preview Notice',
-  welcomeBody: 'DeepSeek Harness 0.2 is still in preview, and many areas need continued improvement and refinement. We welcome feedback and suggestions from all developers and users. The new desktop app now targets a broad range of users, while developer-related advanced features can be enabled in the settings. DeepSeek Harness’s product features and plugin APIs are expected to continue rapid iteration and evolution, and will gradually stabilize over time.\n\nWe look forward to exploring the limits of intelligence together with users and developers around the world, building on open-source, reusable, and composable infrastructure. We welcome everyone to bring their ideas to life with DeepSeek Harness and participate in the community to enrich the plugin ecosystem.',
+  welcomeBody: 'Avenlo is still in preview, and many areas need continued improvement and refinement. We welcome feedback and suggestions from all developers and users. The new desktop app now targets a broad range of users, while developer-related advanced features can be enabled in the settings. Avenlo’s product features and plugin APIs are expected to continue rapid iteration and evolution, and will gradually stabilize over time.\n\nWe look forward to exploring the limits of intelligence together with users and developers around the world, building on open-source, reusable, and composable infrastructure. We welcome everyone to bring their ideas to life with Avenlo and participate in the community to enrich the plugin ecosystem.',
   welcomeContinue: 'Continue',
   welcomeError: 'The acknowledgement could not be saved. Please try again.',
   onboardingTitle: 'Add an API key to get started',
@@ -135,6 +136,7 @@ export const en = {
   onboardingLater: 'Configure later',
   onboardingSave: 'Save and continue',
   onboardingSaving: 'Saving…',
+  onboardingOtherProvider: 'Use another model provider',
   keyRequired: 'Enter an API key to continue.',
 }
 
@@ -184,6 +186,7 @@ export const zh: { [Key in keyof typeof en]: string } = {
   keyPlaceholderFallback: '留空使用环境认证（{hint}）',
   keyPlaceholderSaved: '留空使用已保存凭据',
   keyFallbackMissing: '未检测到环境变量。请填写 API 密钥，或设置环境变量 {hint}。',
+  keyFallbackBailian: '可沿用语音通话设置中的百炼凭据。',
   keyFallbackDetected: '已检测到环境变量（{hint}）',
   keyFallbackDetectedHidden: '已检测到环境变量',
   keyFallbackUnchecked: '环境凭据状态尚未确认',
@@ -268,7 +271,7 @@ export const zh: { [Key in keyof typeof en]: string } = {
   create: '创建提供商',
   creating: '创建中\u2026',
   welcomeTitle: '预览版说明',
-  welcomeBody: 'DeepSeek Harness 目前的 0.2 版本仍处于预览阶段，还有许多地方需要持续改进和打磨，希望听取广大开发者和用户的反馈建议。现在，新的桌面端面向广泛用户，开发者相关的进阶功能可在配置中开启使用。预计 DeepSeek Harness 的产品功能以及插件 API 都会继续快速迭代、持续演化，并逐渐趋于稳定。\n\n我们期待与全球用户和开发者一起，在开源、可复用、可组合的基础设施之上，共同探索智能上限。欢迎大家用 DeepSeek Harness 将想法变成现实，与社区一起丰富插件生态。',
+  welcomeBody: 'Avenlo 目前仍处于预览阶段，还有许多地方需要持续改进和打磨，希望听取广大开发者和用户的反馈建议。现在，新的桌面端面向广泛用户，开发者相关的进阶功能可在配置中开启使用。预计 Avenlo 的产品功能以及插件 API 都会继续快速迭代、持续演化，并逐渐趋于稳定。\n\n我们期待与全球用户和开发者一起，在开源、可复用、可组合的基础设施之上，共同探索智能上限。欢迎大家用 Avenlo 将想法变成现实，与社区一起丰富插件生态。',
   welcomeContinue: '继续',
   welcomeError: '暂时无法保存确认状态，请重试。',
   onboardingTitle: '添加一个 API Key 开始使用',
@@ -276,5 +279,6 @@ export const zh: { [Key in keyof typeof en]: string } = {
   onboardingLater: '稍后配置',
   onboardingSave: '保存并继续',
   onboardingSaving: '保存中…',
+  onboardingOtherProvider: '配置其他模型提供商',
   keyRequired: '请输入 API 密钥后继续。',
 }

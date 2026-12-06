@@ -38,13 +38,16 @@ const CHILD_NAMES = Object.keys(CHILD_SPECS) as Array<keyof typeof CHILD_SPECS>
 
 /**
  * Section ids the web-app roster registers, in nav order: this package, then
- * ui-settings-models, ui-settings-plugins, and ui-agent-preset. A plugin
- * adding a section changes this list.
+ * ui-settings-models, ui-settings-plugins, ui-agent-preset, avenlo-voice,
+ * ui-avenlo-pet, ui-avenlo-observation, and ui-avenlo-memory. A plugin adding a section changes this list.
  */
-const PRODUCT_SECTIONS: readonly string[] = ['general', 'models', 'plugins', 'agent-presets']
-/** Onboarding steps the web-app roster registers, in coordinator order; both come from ui-settings-models. */
+// Avenlo: updated to reflect active web-app sections (ui-settings-account disabled; observation + memory enabled).
+const PRODUCT_SECTIONS: readonly string[] = [
+  'general', 'models', 'plugins', 'agent-presets', 'avenlo-voice', 'avenlo-pet', 'avenlo-observation', 'avenlo-memory',
+]
+/** Onboarding steps the web-app roster registers, in coordinator order; comes from ui-settings-models. */
+// Avenlo: welcome-notice was removed in API-key-only onboarding.
 const PRODUCT_ONBOARDING: readonly { id: string; order: number }[] = [
-  { id: 'welcome-notice', order: -100 },
   { id: 'deepseek-official', order: 0 },
 ]
 
@@ -89,8 +92,15 @@ describe('ui-settings-general shell', () => {
   it('projects the section ledger: product sections in order, defaults for bare rows, stable snapshots', async ({ start }) => {
     const c = await start()
     const { sections } = injectedOf(c).hooks
-    const product = sections.getSnapshot()
-    expect(product.map(row => row.id)).toEqual(PRODUCT_SECTIONS)
+    await vi.waitFor(() => {
+      const snapshot = sections.getSnapshot()
+      expect(snapshot.map(row => row.id)).toEqual(PRODUCT_SECTIONS)
+      const activeLocale = c.ctx.locale.getSnapshot().active
+      const observationLabel = activeLocale.startsWith('zh') ? '电脑控制' : 'Computer Control'
+      const memoryLabel = activeLocale.startsWith('zh') ? '长期记忆检索' : 'Long-term memory retrieval'
+      expect(snapshot.find(row => row.id === 'avenlo-observation')?.label).toBe(observationLabel)
+      expect(snapshot.find(row => row.id === 'avenlo-memory')?.label).toBe(memoryLabel)
+    })
     c.ctx.slots.register({ name: 'settings.section', id: 'z', order: 1_000, label: 'Z' } as never, () => null)
     // No order and no label: both projection defaults apply, and order 0 sorts among the product rows.
     c.ctx.slots.register({ name: 'settings.section', id: 'a' } as never, () => null)
@@ -109,19 +119,18 @@ describe('ui-settings-general shell', () => {
     off()
   })
 
-  it('shows Account first only while signed in and removes it on sign-out', async ({ start }) => {
+  // Avenlo: ui-settings-account is disabled in API-key-only mode, so the Account section never opens or mounts.
+  it('keeps Account absent while ui-settings-account is disabled', async ({ start }) => {
     const c = await start()
     const { sections } = injectedOf(c).hooks
-    await c.mock.streams.opened('account/watch', 1)
-    expect(sections.getSnapshot().map(row => row.id)).toEqual(PRODUCT_SECTIONS)
-    c.mock.streams.push('account/watch', { status: 'credential-stored', attempt: null })
     await vi.waitFor(() => {
-      expect(sections.getSnapshot().map(row => row.id)).toEqual(['account', ...PRODUCT_SECTIONS])
+      expect(sections.getSnapshot().map(row => row.id)).toEqual(PRODUCT_SECTIONS)
     })
+    expect(c.mock.log.streams('account/watch')).toHaveLength(0)
     c.mock.streams.push('account/watch', { status: 'credential-stored', attempt: null })
-    await vi.waitFor(() => { expect(sections.getSnapshot().filter(row => row.id === 'account')).toHaveLength(1) })
-    c.mock.streams.push('account/watch', { status: 'signed-out', attempt: null })
-    await vi.waitFor(() => { expect(sections.getSnapshot().map(row => row.id)).toEqual(PRODUCT_SECTIONS) })
+    await c.flush()
+    expect(sections.getSnapshot().map(row => row.id)).toEqual(PRODUCT_SECTIONS)
+    expect(sections.getSnapshot().some(row => row.id === 'account')).toBe(false)
   })
 
   it('projects the roster Connection control without copying its state; reconnect opens a new $events generation', async ({ start }) => {

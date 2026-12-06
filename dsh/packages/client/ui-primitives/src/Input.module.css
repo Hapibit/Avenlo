@@ -1,12 +1,20 @@
 .wrap {
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 32px;
-  padding: 0 8px;
-  border: 0.5px solid var(--dsw-alias-border-l4);
-  border-radius: var(--dsw-radius-md);
-  background: var(--dsw-alias-bg-layer-1);
+  height: 34px;
+  padding: 0 10px;
+  border: 0.5px solid var(--dsw-alias-settings-input-stroke, var(--dsw-alias-border-l4));
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-settings-input-fill, var(--dsw-alias-bg-layer-1));
+  transition: border-color 140ms ease-out, background-color 140ms ease-out;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .wrap:hover:not(:focus-within) {
+    border-color: var(--dsw-alias-border-l4);
+  }
 }
 
 .wrap:focus-within {
@@ -28,8 +36,8 @@
   border: none;
   outline: none;
   background: transparent;
-  font-size: 14px;
-  line-height: 22px;
+  font-size: 13px;
+  line-height: 20px;
   color: var(--dsw-alias-label-primary);
 }
 

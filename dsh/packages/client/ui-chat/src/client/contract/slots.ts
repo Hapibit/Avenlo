@@ -21,7 +21,6 @@ import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type { createChatStore } from '../stores.ts'
 import type { ChatPresentationPolicy } from '../presentation-policy.ts'
-import type { FlowMotionRows } from '../chat/flow-motion.ts'
 import type { ToolCallId } from './store.ts'
 import type { ChatConversationViewNode, ChatNode, ChatNodeKind } from './chat-nodes.ts'
 import type {
@@ -183,6 +182,19 @@ export type UseGroupAction = (hidden: boolean, reveal: () => void) => RefObject<
  * @param hidden - desired hidden state.
  */
 export type UseGroupHeaderAction = (ref: RefObject<HTMLElement | null>, hidden: boolean) => void
+
+/** Row-local operations supplied by the containing viewport. */
+export interface FlowMotionRows {
+  /**
+   * @param element - visible row.
+   * @param done - commits hidden state before idle callbacks run.
+   */
+  collapse(element: HTMLElement, done: () => void): void
+  /** @param element - newly visible row to grow to its natural size. */
+  reveal(element: HTMLElement): void
+  /** @param element - row whose active transition should be cancelled without hiding it. */
+  cancelMotion(element: HTMLElement): void
+}
 
 /** Viewport capability supplied once for each rendered Chat flow. */
 export interface ChatFlowHookContext {

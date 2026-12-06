@@ -1,0 +1,40 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/client/ui-avenlo-observation/README.md
+/:
+  en: f19f9d35cb6a87a8
+  zh: 63e68e1b235b11d3
+/deepseek-ai-dsh-client-ui-avenlo-observation:
+  en: fea29526231c10a1
+  zh: 632f4d36bc7d6a23
+/deepseek-ai-dsh-client-ui-avenlo-observation/summary:
+  en: d9a9024f7b0f4562
+  zh: 41778734c08ae283
+/deepseek-ai-dsh-client-ui-avenlo-observation/table-of-contents:
+  en: 78bf79e3f0e0202a
+  zh: 5d975d6826d3d0b4
+/deepseek-ai-dsh-client-ui-avenlo-observation/live-stream-and-instant-revocation:
+  en: 54a2f9000ff849ec
+  zh: 4d07a87a4d438b38
+/deepseek-ai-dsh-client-ui-avenlo-observation/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-client-ui-avenlo-observation/model-experience/privacy-revocation-effect:
+  en: 4b07564aa618f013
+  zh: a4c7bbd8fee084ef
+/deepseek-ai-dsh-client-ui-avenlo-observation/model-experience/privacy-revocation-effect/what-the-model-sees:
+  en: c42424689cc0fca7
+  zh: b4f67690adb2a285
+/deepseek-ai-dsh-client-ui-avenlo-observation/model-experience/privacy-revocation-effect/token-effect:
+  en: be2e69eccc111b1a
+  zh: 70135b9ccf4ed942
+/deepseek-ai-dsh-client-ui-avenlo-observation/model-experience/privacy-revocation-effect/kv-cache-effect:
+  en: bca387085f400551
+  zh: 6c5b0207449c1206
+/deepseek-ai-dsh-client-ui-avenlo-observation/known-limitations-and-deferred-work:
+  en: 9790b763f4cd1101
+  zh: 578e2c69de0b3d43
+/deepseek-ai-dsh-client-ui-avenlo-observation/known-limitations-and-deferred-work/dev-note:
+  en: e67f633dc6fe7773
+  zh: 3bb0c20c93f16f98

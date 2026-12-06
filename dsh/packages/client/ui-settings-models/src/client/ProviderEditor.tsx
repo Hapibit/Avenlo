@@ -82,6 +82,8 @@ export interface ProviderEditorProps {
   credential?: CredentialInfo
   /** Redacted checks for the profile's named reference or the provider's native variables. */
   credentialChecks?: Readonly<Record<string, CredentialInfo>>
+  /** The saved Bailian route has a usable model in the Host catalog. */
+  bailianAvailable?: boolean
   /** Section copy. */
   t: (key: keyof typeof en) => string
   /** Disable writes (read-only settings provider). */
@@ -98,6 +100,8 @@ export interface ProviderEditorProps {
   submitLabelKey?: keyof typeof en
   /** Override the in-flight commit action copy. */
   submitBusyLabelKey?: keyof typeof en
+  /** Optional secondary action rendered on the leading side of the footer row. */
+  leadingAction?: ReactNode
   /** Close the editor; `changed` reports whether an Apply committed. */
   onClose: (changed: boolean) => void
   /** Called on a credential form submission before the save starts. */
@@ -384,11 +388,16 @@ export function ProviderEditor(props: ProviderEditorProps): ReactNode {
     const detectedVisibleRef = detectedRef === undefined || !visibleRefs.includes(detectedRef) ? undefined : detectedRef
     const missingRefs = checkedRefs.length > 0 && checkedRefs.every(([, info]) => info?.configured === false)
     const savedCredential = detected?.[1]?.source === 'file'
+    const inheritedProfile = schema.getPath(namespace.base, settingsPath)
+    const bailianFallback = props.bailianAvailable === true && detectedRef === undefined
+      && (stringAt(draft, 'baseURL') ?? stringAt(inheritedProfile, 'baseURL') ?? props.defaultBaseURL) === baseURL
+      && (stringAt(draft, 'api') ?? stringAt(inheritedProfile, 'api')) === stringAt(fallback, 'api')
     const credentialHint = keyDraft.length > 0 || savedCredential || keyHint === undefined || props.credentialRequired === true
       ? undefined
-      : t(detectedRef === undefined ? missingRefs ? 'keyFallbackMissing' : 'keyFallbackUnchecked'
-        : detectedVisibleRef === undefined ? 'keyFallbackDetectedHidden' : 'keyFallbackDetected')
-        .replace('{hint}', () => detectedVisibleRef ?? keyHint)
+      : bailianFallback ? t('keyFallbackBailian')
+        : t(detectedRef === undefined ? missingRefs ? 'keyFallbackMissing' : 'keyFallbackUnchecked'
+          : detectedVisibleRef === undefined ? 'keyFallbackDetectedHidden' : 'keyFallbackDetected')
+          .replace('{hint}', () => detectedVisibleRef ?? keyHint)
     const keyHelp = visibleRefs.length === 0
       ? undefined
       : t('keyHelp').replace('{env}', () => visibleRefs.join(' / '))
@@ -401,7 +410,9 @@ export function ProviderEditor(props: ProviderEditorProps): ReactNode {
     const keylessNativeAuth = nativeAuth?.env.length === 0 && nativeAuth.oauth
     const keyPlaceholder = keyHint === undefined || props.credentialRequired === true
       ? t('keyPlaceholder')
-      : t(savedCredential ? 'keyPlaceholderSaved' : 'keyPlaceholderFallback').replace('{hint}', () => keyHint)
+      : t(savedCredential || bailianFallback ? 'keyPlaceholderSaved' : 'keyPlaceholderFallback').replace('{hint}', () => keyHint)
+    const credentialHintStyle = bailianFallback || detectedRef !== undefined
+      ? 'savedNotice' : missingRefs ? 'notice' : 'advancedHint'
     /** What both family editors take: the rows, whose layer owns them, and the two writes. */
     const catalogProps = {
       models,
@@ -434,7 +445,7 @@ export function ProviderEditor(props: ProviderEditorProps): ReactNode {
               disabled={disabled}
               onChange={(event) => { setKeyDraft(event.target.value) }}
             />
-            {credentialHint === undefined ? null : <p id={`${props.provider}-credential-hint`} className={styles[missingRefs ? 'notice' : detectedRef === undefined ? 'advancedHint' : 'savedNotice']}>{credentialHint}</p>}
+            {credentialHint === undefined ? null : <p id={`${props.provider}-credential-hint`} className={styles[credentialHintStyle]}>{credentialHint}</p>}
             {shownKeyFailure === undefined ? null : <p className={styles['error']}>{t(shownKeyFailure)}</p>}
           </div>}
         {props.credentialOnly === true ? null : <details className={styles['customized']}>
@@ -575,6 +586,7 @@ export function ProviderEditor(props: ProviderEditorProps): ReactNode {
         submitLabelKey={props.submitLabelKey ?? 'apply'}
         submitBusyLabelKey={props.submitBusyLabelKey ?? 'applying'}
         {...props.cancelLabelKey === undefined ? {} : { cancelLabelKey: props.cancelLabelKey }}
+        {...props.leadingAction === undefined ? {} : { leadingAction: props.leadingAction }}
         onCancel={() => { props.onClose(false) }}
         onSubmit={() => { props.onSubmitCredential?.(); void apply() }}
       />

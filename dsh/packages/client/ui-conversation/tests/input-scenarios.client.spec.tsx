@@ -34,7 +34,7 @@ import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts
 import type { DraftAttachmentId } from '../src/client/contract/input.ts'
 import { SessionInputShell } from '../src/client/input/facade.ts'
 import { $replaceDetectSpanWithText } from '../src/client/input/editor/span-map.ts'
-import { InputBar } from '../src/client/skeleton/InputBar.tsx'
+import { ComposerBar as InputBar } from '../src/client/apply.ts'
 import type { InputBarProps } from '../src/client/skeleton/InputBar.tsx'
 import { zh } from '../src/client/locales.ts'
 
@@ -201,6 +201,8 @@ async function scopedBench(register?: (inputTriggers: InputTriggerService) => vo
     renderSlot: (() => null) as InputBarProps['renderSlot'],
     stop: vi.fn(),
     useStopShortcut: bindSnapshotSelector(createSnapshotStore<readonly string[]>([])),
+    useVoiceActive: select => select(false),
+    hangUpVoice: undefined,
     t: makeTranslate(zh, commonZh),
     variant: 'composer',
   }

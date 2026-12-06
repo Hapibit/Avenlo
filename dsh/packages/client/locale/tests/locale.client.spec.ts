@@ -4,6 +4,8 @@ import { Context } from '@deepseek-ai/cordis'
 import { stubConfigForm, type StubConfigForm } from '@deepseek-ai/dsh-client-test-runtime'
 import type { LocaleSettings, LocaleSnapshot } from '@deepseek-ai/dsh-client-locale/client'
 import { FALLBACK_LOCALE, LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
+import { en as commonEn } from '../src/locales/en.ts'
+import { zh as commonZh } from '../src/locales/zh.ts'
 const make = (host?: StubConfigForm<LocaleSettings>): {
   ctx: Context
   svc: LocaleRuntime
@@ -394,5 +396,10 @@ describe('LocaleRuntime', () => {
       { id: 'zh', label: '中文', fallback: 'en' },
       { id: 'en', label: 'English' },
     ])
+  })
+
+  it('exposes Avenlo as the local-build brand label in both common dictionaries', () => {
+    expect(commonZh['brand.localBuild']).toBe('Avenlo')
+    expect(commonEn['brand.localBuild']).toBe('Avenlo')
   })
 })

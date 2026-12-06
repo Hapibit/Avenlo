@@ -4,12 +4,12 @@ import type { Context } from '@deepseek-ai/cordis'
 import { FileUploadRuntime } from './runtime.ts'
 import type { FileUploadService } from './contract.ts'
 
-export type { FileUploadProgress, FileUploadService } from './contract.ts'
+export type { FileUploadProgress, FileUploadRequest, FileUploadResponse, FileUploadService } from './contract.ts'
 export type { FileUploadReceiptId, FileUploadValue } from '../types.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
-    /** Session-addressed browser service for staged file uploads. */
+    /** Browser upload transport and Session-addressed attachment receipts. */
     fileUpload: FileUploadService
   }
 }

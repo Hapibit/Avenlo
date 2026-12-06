@@ -56,17 +56,22 @@
 }
 
 .sidebarCol {
+  grid-column: 1;
+  grid-row: 1;
   min-width: 0;
   overflow: hidden;
   background: var(--dsw-specific-sidebar-fill);
-  border-right: 0.5px solid var(--dsw-alias-border-l3);
 }
 
 .centerCol {
+  grid-column: 2;
+  grid-row: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  background: var(--dsw-alias-bg-base);
+  border-left: 0.5px solid var(--dsw-alias-border-l3);
 }
 
 /* macOS desktop: the frame goes transparent so window vibrancy reaches the
@@ -165,8 +170,21 @@
 
 /* The darwin closed sidebar has no rail: the centre reaches the window edge,
    where a separator would draw a seam against nothing. */
-:global([data-platform='darwin']) [data-sidebar-collapsed] .centerCol {
+:global([data-platform='darwin']) [data-sidebar-collapsed] .centerCol,
+:global([data-platform='darwin']) [data-sidebar-overlay] .centerCol {
   border-left: none;
+}
+
+/* Narrow overlay drawer covers centerCol cleanly on macOS without translucent
+   bleed-through and keeps centerCol's drag header from overriding drawer clicks. */
+:global([data-platform='darwin']) .sidebarColOverlay,
+:global([data-platform='darwin']) :global([data-ds-dark-theme]) .sidebarColOverlay {
+  background: var(--dsw-specific-sidebar-fill);
+  border: 0;
+}
+
+:global([data-platform='darwin']) .frame[data-sidebar-overlay] .centerCol :global([data-window-drag]) {
+  -webkit-app-region: no-drag;
 }
 
 /* Published while the shell.leading seat is mounted (same condition as the
@@ -265,6 +283,8 @@
  * where it is. The occupant draws its own left border.
  */
 .rightbarCol {
+  grid-column: 3;
+  grid-row: 1;
   position: relative;
   min-width: 0;
   overflow: visible;
@@ -272,10 +292,60 @@
 
 .bottomRow {
   grid-column: 1 / -1;
+  grid-row: 2;
   min-width: 0;
   min-height: 0;
   overflow: auto;
   background: var(--dsw-alias-bg-base);
+}
+
+.sidebarBackdrop {
+  position: absolute;
+  inset: var(--dsh-frame-chrome-top, 0px) 0 0;
+  z-index: 17;
+  background: var(--dsw-alias-bg-mask-1);
+  -webkit-app-region: no-drag;
+  animation: sidebarBackdropIn 180ms ease-out;
+}
+
+.sidebarColOverlay {
+  position: absolute;
+  top: var(--dsh-frame-chrome-top, 0px);
+  bottom: 0;
+  left: 0;
+  z-index: 18;
+  max-width: 100%;
+  border: 0;
+  box-shadow: var(--dsw-elevation-prominent);
+  animation: sidebarDrawerIn 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes sidebarBackdropIn {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes sidebarDrawerIn {
+  from {
+    transform: translateX(-100%);
+  }
+
+  to {
+    transform: translateX(0);
+  }
+}
+
+/* Strip drawer translation under reduced motion while preserving a short opacity fade. */
+@media (prefers-reduced-motion: reduce) {
+  .sidebarBackdrop,
+  .sidebarColOverlay {
+    animation: sidebarBackdropIn 120ms ease-out;
+  }
 }
 
 .overlayLayer {

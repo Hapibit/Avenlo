@@ -47,6 +47,7 @@ export function ExpandButton({ sessionId, useStore, actions, t, useShortcuts }: 
         onClick={() => { actions.setExpanded(sessionId, true) }}
       >
         <IconPanelLeftOutlineRegular className={css.icon} />
+        <span className={css.label} aria-hidden="true">{t('chrome.expandLabel')}</span>
       </Button>
     </Tooltip>
   )

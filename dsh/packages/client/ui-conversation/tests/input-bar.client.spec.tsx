@@ -32,7 +32,7 @@ import type {
   ComposerAttachment, ComposerAttachmentsOwnerProps, DraftFileUploads, InputActivityOwnerProps,
 } from '../src/client/contract/slots.ts'
 import type { DraftAttachmentId } from '../src/client/contract/input.ts'
-import { InputBar } from '../src/client/skeleton/InputBar.tsx'
+import { ComposerBar as InputBar } from '../src/client/apply.ts'
 import type { InputBarProps } from '../src/client/skeleton/InputBar.tsx'
 import { en, zh } from '../src/client/locales.ts'
 
@@ -109,6 +109,7 @@ interface BenchOptions {
   commandMenuOpen?: boolean
   busyEnter?: 'queue' | 'steer'
   toggleCommandMenu?: (selection: { start: number; end: number }) => void
+  voice?: { active: boolean; hangUp: () => void | Promise<void> }
 }
 
 /** One pending queue row (the runtime snapshot shape, as the dock tests build it). */
@@ -161,6 +162,8 @@ function bench(over?: BenchOptions) {
   const removeAttachment = vi.fn((id: DraftAttachmentId) => { shell.removeAttachment(id) })
   const menuLauncher = createSnapshotStore<string | null>(over?.commandMenuOpen === true ? 'command' : null)
   const busyEnter = createSnapshotStore<'queue' | 'steer'>(over?.busyEnter ?? 'queue')
+  const voice = over?.voice
+  const voiceActive = createSnapshotStore(voice?.active ?? false)
   const stopShortcut = createSnapshotStore<readonly string[]>(['Esc', 'Esc'])
   const slotCalls: { key: string; owner: unknown }[] = []
   const renderSlot = ((key: string, owner: object) => {
@@ -216,6 +219,8 @@ function bench(over?: BenchOptions) {
     useLexicon: bindSnapshotSelector(shell.lexicon),
     useMenuLauncher: bindSnapshotSelector(menuLauncher),
     stop,
+    useVoiceActive: bindSnapshotSelector(voiceActive),
+    hangUpVoice: voice === undefined ? undefined : async () => { await voice.hangUp() },
     // Mirrors the real lookup chain (conversation namespace, then common).
     t: over?.t ?? makeTranslate(zh, commonZh),
     renderSlot,
@@ -254,7 +259,7 @@ function bench(over?: BenchOptions) {
   const interruptButton = view.container.querySelector<HTMLButtonElement>('button[aria-label="停止生成"]')
   return {
     view, textarea, button, interruptButton, props, sink, shell, wiring: shell, session, stop, removeAttachment, slotCalls,
-    menuLauncher, busyEnter, stopShortcut,
+    menuLauncher, busyEnter, stopShortcut, voiceActive,
     steerQueue: over?.steerQueue,
     get placeholder() { return placeholderOf(view.container) },
     get inputDisabled() { return textarea.getAttribute('aria-disabled') === 'true' },
@@ -1019,6 +1024,62 @@ describe('running and lock semantics', () => {
     }
   })
 
+  it('hangs up the active call from the primary button while keeping the task Stop action available', () => {
+    const hangUp = vi.fn()
+    const { view, textarea, stop, sink } = bench({ running: true, voice: { active: true, hangUp } })
+    const callButton = view.getByRole('button', { name: '挂断语音通话' })
+    const stopButton = view.getByRole('button', { name: '停止生成' })
+    expect(callButton.className).not.toBe(stopButton.className)
+    expect(callButton.className).toMatch(/hangUp/)
+
+    fireEvent.keyDown(textarea, { key: 'Enter' })
+    expect(hangUp).not.toHaveBeenCalled()
+    expect(sink).not.toHaveBeenCalled()
+    fireEvent.click(callButton)
+    expect(hangUp).toHaveBeenCalledOnce()
+    expect(stop).not.toHaveBeenCalled()
+    fireEvent.click(stopButton)
+    expect(stop).toHaveBeenCalledOnce()
+  })
+
+  it('uses Send throughout native IME composition and keeps a draft after the call ends', async () => {
+    const hangUp = vi.fn()
+    const { view, textarea, voiceActive, shell, sink } = bench({ voice: { active: true, hangUp } })
+    expect(view.getByRole('button', { name: '挂断语音通话' })).toBeTruthy()
+
+    fireEvent.compositionStart(textarea)
+    const send = view.getByRole('button', { name: '发送消息' })
+    expect(send.hasAttribute('disabled')).toBe(true)
+    expect(view.queryByRole('button', { name: '挂断语音通话' })).toBeNull()
+    fireEvent.compositionEnd(textarea, { data: '' })
+    await act(async () => {})
+    expect(view.getByRole('button', { name: '挂断语音通话' })).toBeTruthy()
+
+    fireEvent.compositionStart(textarea)
+    fireEvent.compositionEnd(textarea, { data: '你好' })
+    writeDraft(shell, '你好')
+    await act(async () => {})
+    expect(view.getByRole('button', { name: '发送消息' }).hasAttribute('disabled')).toBe(false)
+    act(() => { voiceActive.set(false) })
+    expect(shell.snapshot.draft).toBe('你好')
+    fireEvent.click(view.getByRole('button', { name: '发送消息' }))
+    expect(sink).toHaveBeenCalledWith('你好', [], 'queue', expect.any(AbortSignal))
+    expect(hangUp).not.toHaveBeenCalled()
+  })
+
+  it('shows disabled Send for an attachment still uploading during a call', () => {
+    const hangUp = vi.fn()
+    const id = 'pending-attachment' as DraftAttachmentId
+    const file = new File(['payload'], 'notes.txt', { type: 'text/plain' })
+    const { view } = bench({ voice: { active: true, hangUp }, attachments: [{ id, kind: 'file', file }] })
+
+    expect(view.queryByRole('button', { name: '挂断语音通话' })).toBeNull()
+    const send = view.getByRole('button', { name: '发送消息' })
+    expect(send.hasAttribute('disabled')).toBe(true)
+    fireEvent.click(send)
+    expect(hangUp).not.toHaveBeenCalled()
+  })
+
   it('running switches the primary between Stop and Queue Send with the draft', async () => {
     const { textarea, button, stop, sink, shell } = bench({ running: true })
     expect(textarea.getAttribute('aria-disabled')).not.toBe('true')
@@ -1731,6 +1792,25 @@ describe('insertText (scoped event body)', () => {
 })
 
 describe('strips and variants', () => {
+  it.each([
+    { dictionary: zh, late: '停止期间新增 2 个工作，来源未确认。另有 1 个无归属工作未纳入。', unowned: '另有 3 个无归属工作未纳入。' },
+    { dictionary: en, late: '2 new activities appeared while stopping and could not be attributed. 1 unowned activity was not included.', unowned: '3 unowned activities were not included.' },
+  ])('shows localized partial-stop counts', ({ dictionary, late, unowned }) => {
+    const partiallyStopped = bench({
+      promptError: { op: 'stop', error: new RemoteError('session/stop-unconfirmed', 'late diagnostic', {
+        reason: 'late work', lateCount: 2, unattributedCount: 1,
+      }) },
+      t: makeTranslate(dictionary, commonZh),
+    })
+    expect(partiallyStopped.view.getByRole('alert').textContent).toBe(late)
+    partiallyStopped.view.unmount()
+    const unattributed = bench({
+      promptError: { op: 'stop', error: new RemoteError('session/stop-unattributed', 'unowned diagnostic', { count: 3 }) },
+      t: makeTranslate(dictionary, commonZh),
+    })
+    expect(unattributed.view.getByRole('alert').textContent).toBe(unowned)
+  })
+
   it.each([zh, en])('shows localized guidance when another writer owns the Session', (dictionary) => {
     const send = bench({
       promptError: {
@@ -1808,10 +1888,11 @@ describe('command launcher chrome and control seats', () => {
     expect(view.queryByLabelText(/^访问模式/)).toBeNull()
     // Every seat dispatched, nothing rendered (render passes may repeat; the
     // seat set is the contract).
+    // Avenlo: model pill precedes trailing input.right controls (mic icon sits beside send).
     expect([...new Set(slotCalls.map(c => c.key))]).toEqual([
       'conversation.input.overlay', 'conversation.input.attachments',
       'conversation.input.permission', 'conversation.input.plan', 'conversation.input.left',
-      'conversation.input.right', 'conversation.input.model', 'conversation.input.activity',
+      'conversation.input.model', 'conversation.input.right', 'conversation.input.activity',
       'conversation.composer.dock',
     ])
     expect(view.queryByLabelText('Plan mode')).toBeNull()

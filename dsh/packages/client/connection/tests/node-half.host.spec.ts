@@ -5,7 +5,7 @@ import { Readable } from 'node:stream'
 import { Context } from '@deepseek-ai/cordis'
 import { describe, expect, it, vi } from 'vitest'
 import type { AddressInfo } from 'node:net'
-import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import type { CredentialProvider } from '@deepseek-ai/dsh-credentials'
 import type { IndexInjection, WebServer, WebRoute, WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
@@ -15,6 +15,7 @@ import {
   apply,
   inject,
   type ClientRequest,
+  type BrowserHttpRpcTicket,
   type ConnectionConfig,
   type HostConnectionHandle,
   type PeerScope,
@@ -134,6 +135,163 @@ function browserCookie(connection: HostConnectionHandle, authority: string): str
   const setCookie = exchanged.state.headers?.['set-cookie']
   if (setCookie === undefined) throw new Error('browser token exchange did not set a cookie')
   return setCookie.split(';', 1)[0]!
+}
+
+interface CapturedBrowserTicket {
+  readonly ticket: BrowserHttpRpcTicket
+  readonly endpoint: string
+  readonly payload: unknown
+  readonly signal: AbortSignal
+  readonly peer: PeerScope
+}
+
+/** Exercise a browser HTTP ticket without persisting or logging the synthetic credentials. */
+async function withBrowserTicket(
+  run: (fixture: {
+    readonly connection: HostConnectionHandle
+    readonly captured: CapturedBrowserTicket
+    readonly otherPeer: PeerScope
+    readonly abort: AbortController
+    readonly release: () => void
+    readonly response: Promise<{ status: number; body: unknown }>
+    readonly disposeConnection: () => Promise<void>
+  }) => Promise<void>,
+): Promise<void> {
+  const gate = Promise.withResolvers<undefined>()
+  const abort = new AbortController()
+  const routeFailures: unknown[] = []
+  const routeTasks = new Set<Promise<void>>()
+  let host: Awaited<ReturnType<typeof mounted>> | undefined
+  let server: Server | undefined
+  let remove: (() => Promise<void>) | undefined
+  let otherPeer: PeerScope | undefined
+  let call: Promise<{ status: number; body: unknown }> | undefined
+  let captured: CapturedBrowserTicket | undefined
+  let missingTicket = false
+  let failed = false
+  let original: unknown
+  try {
+    const activeHost = await mounted()
+    host = activeHost
+    const connection = activeHost.connection
+    const comparisonPeer = connection.createPeer({ principal: { kind: 'owner' } })
+    otherPeer = comparisonPeer
+    remove = connection.rpc.intercept('/api', endpoint => endpoint === 'fixture/ticket',
+      async (endpoint, payload, signal, peer, ticket) => {
+        if (ticket === undefined) {
+          missingTicket = true
+          return { ok: false, error: { code: 'fixture/missing-ticket', message: 'missing ticket', details: {} } }
+        }
+        captured = { ticket, endpoint, payload, signal, peer }
+        await gate.promise
+        return { ok: true, value: 'accepted' }
+      })
+    const api = activeHost.routes.find(route => route.path === API_PATH)
+    if (api === undefined) throw new Error('fixture API route was not installed')
+    const activeServer = createServer((request, response) => {
+      const fail = (error: unknown): void => {
+        routeFailures.push(error)
+        try {
+          if (!response.headersSent && !response.destroyed) {
+            response.writeHead(500)
+            response.end('fixture route failed')
+          } else if (!response.writableEnded && !response.destroyed) response.destroy()
+        } catch (endingError) {
+          routeFailures.push(endingError)
+          try { response.destroy() } catch (destroyError) { routeFailures.push(destroyError) }
+        }
+      }
+      try {
+        const pathname = new URL(request.url ?? '/', 'http://fixture.invalid').pathname
+        if (pathname === '/') {
+          if (connection.authorizeIndex(request, response)) {
+            response.writeHead(200)
+            response.end('fixture')
+          }
+          return
+        }
+        const task = Promise.resolve(api.handler(request, response)).catch(fail)
+        routeTasks.add(task)
+        void task.then(() => { routeTasks.delete(task) }, (error: unknown) => { routeFailures.push(error); routeTasks.delete(task) })
+      } catch (error) {
+        fail(error)
+      }
+    })
+    server = activeServer
+    await new Promise<void>((resolve, reject) => {
+      activeServer.once('error', reject)
+      activeServer.listen(0, '127.0.0.1', () => { activeServer.off('error', reject); resolve() })
+    })
+    const origin = `http://127.0.0.1:${String((activeServer.address() as AddressInfo).port)}`
+    const target = connection.authenticatedUrl(`${origin}/`)
+    let exchanged: Response
+    try {
+      exchanged = await fetch(target, { redirect: 'manual', signal: AbortSignal.timeout(4000) })
+    } catch {
+      throw new Error('fixture authentication exchange failed')
+    }
+    const cookie = exchanged.headers.get('set-cookie')
+    await exchanged.body?.cancel()
+    if (exchanged.status !== 303 || cookie === null) throw new Error('fixture authentication exchange did not return a cookie')
+    call = fetch(`${origin}/api/fixture/ticket`, {
+      method: 'POST',
+      headers: { cookie: cookie.split(';', 1)[0]!, 'content-type': 'application/json' },
+      body: JSON.stringify({ type: 'client-request', rpcId: 'ticket-test', method: 'fixture/ticket',
+        payload: { args: { request: { id: 'ticket-test' } } } }),
+      signal: AbortSignal.any([abort.signal, AbortSignal.timeout(4000)]),
+    }).then(async (response) => {
+      const body: unknown = await response.json()
+      return { status: response.status, body }
+    })
+    void call.catch(() => {})
+    await vi.waitFor(() => { expect(captured !== undefined || missingTicket).toBe(true) })
+    if (missingTicket || captured === undefined) throw new Error('authenticated HTTP RPC did not receive a ticket')
+    await run({ connection, captured, otherPeer: comparisonPeer, abort, release: () => { gate.resolve(undefined) }, response: call,
+      disposeConnection: activeHost.dispose })
+  } catch (error) {
+    failed = true
+    original = error
+  } finally {
+    const cleanupFailures: unknown[] = []
+    const steps: (() => unknown)[] = [
+      () => { gate.resolve(undefined); abort.abort() },
+      async () => {
+        if (call === undefined) return
+        const [result] = await Promise.allSettled([call])
+        if (result?.status !== 'rejected') return
+        const error: unknown = result.reason
+        if (!(error instanceof Error && error.name === 'AbortError')) throw error
+      },
+      () => remove?.(),
+      () => otherPeer?.dispose(),
+      () => host?.dispose(),
+      () => host?.ctx.fiber.dispose(),
+      async () => {
+        if (server === undefined) return
+        const errors: unknown[] = []
+        if (server.listening) {
+          const activeServer = server
+          const closing = new Promise<void>((resolve, reject) => activeServer.close((error) => {
+            if (error === undefined || error === null) resolve()
+            else reject(error)
+          }))
+          try { activeServer.closeAllConnections() } catch (error) { errors.push(error) }
+          try { await closing } catch (error) { errors.push(error) }
+        }
+        const results = await Promise.allSettled([...routeTasks])
+        for (const result of results) if (result.status === 'rejected') errors.push(result.reason)
+        errors.push(...routeFailures)
+        if (errors.length > 0) throw new AggregateError(errors, 'fixture HTTP route or server cleanup failed')
+      },
+    ]
+    for (const step of steps) {
+      try { await step() } catch (error) { cleanupFailures.push(error) }
+    }
+    if (failed && cleanupFailures.length === 0) throw original
+    if (failed || cleanupFailures.length > 0) {
+      throw new AggregateError(failed ? [original, ...cleanupFailures] : cleanupFailures, 'test or fixture cleanup failed')
+    }
+  }
 }
 
 describe('connection node half', () => {
@@ -958,4 +1116,62 @@ describe('connection node half over a real HTTP server', () => {
       await dispose()
     }
   })
+})
+
+describe('browser HTTP RPC tickets', () => {
+  it.each(['copy', 'replay', 'endpoint', 'payload', 'signal', 'peer'] as const)(
+    'accepts only the original single-use ticket and dispatch values: %s', async (change) => {
+      await withBrowserTicket(async ({ connection, captured, otherPeer, release, response }) => {
+        if (connection.claimBrowserHttpRpc === undefined) throw new Error('missing browser ticket verifier')
+        const claim = (ticket: BrowserHttpRpcTicket, endpoint = captured.endpoint, payload = captured.payload,
+          signal = captured.signal, peer = captured.peer) =>
+          connection.claimBrowserHttpRpc!(ticket, endpoint, payload, signal, peer)
+        expect(otherPeer === captured.peer).toBe(false)
+        if (change === 'copy') {
+          const copied = { ...captured.ticket }
+          expect(claim(copied) === undefined).toBe(true)
+        }
+        let lease: ReturnType<typeof claim> = undefined
+        if (change === 'copy' || change === 'replay') {
+          lease = claim(captured.ticket)
+          expect(lease !== undefined).toBe(true)
+          if (lease === undefined) throw new Error('original browser ticket was not accepted')
+          expect(lease()).toBe(true)
+          expect(claim(captured.ticket) === undefined).toBe(true)
+        } else {
+          const endpoint = change === 'endpoint' ? `${captured.endpoint}-other` : captured.endpoint
+          const payload = change === 'payload' ? structuredClone(captured.payload) : captured.payload
+          const signal = change === 'signal' ? new AbortController().signal : captured.signal
+          const peer = change === 'peer' ? otherPeer : captured.peer
+          if (change === 'payload') expect(payload === captured.payload).toBe(false)
+          expect(claim(captured.ticket, endpoint, payload, signal, peer) === undefined).toBe(true)
+          expect(claim(captured.ticket) === undefined).toBe(true)
+        }
+        release()
+        await expect(response).resolves.toMatchObject({ status: 200, body: { result: { ok: true, value: 'accepted' } } })
+        if (lease !== undefined) expect(lease()).toBe(false)
+        expect(claim(captured.ticket) === undefined).toBe(true)
+      })
+    },
+  )
+
+  it.each(['request', 'peer', 'connection'] as const)(
+    'expires an active browser HTTP lease when the %s ends', async (ended) => {
+      await withBrowserTicket(async ({ connection, captured, abort, disposeConnection }) => {
+        if (connection.claimBrowserHttpRpc === undefined) throw new Error('missing browser ticket verifier')
+        const lease = connection.claimBrowserHttpRpc(captured.ticket, captured.endpoint, captured.payload, captured.signal, captured.peer)
+        if (lease === undefined) throw new Error('original browser ticket was not accepted')
+        expect(lease()).toBe(true)
+        if (ended === 'request') {
+          abort.abort()
+          await vi.waitFor(() => { expect(captured.signal.aborted).toBe(true) })
+        } else if (ended === 'peer') {
+          await captured.peer.dispose()
+        } else {
+          await disposeConnection()
+        }
+        expect(lease()).toBe(false)
+      })
+    },
+  )
 })

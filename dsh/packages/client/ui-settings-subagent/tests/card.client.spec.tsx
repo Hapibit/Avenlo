@@ -206,6 +206,7 @@ describe('SubagentCard', () => {
     expect(depthHelp.getAttribute('aria-expanded')).toBe('false')
     expect(screen.queryByText(en.subagentDepthHelp)).toBeNull()
     expect(screen.queryByText(en.subagentCapacityHelp)).toBeNull()
+    expect(screen.queryByText(en.subagentCapacityWorkflowQueue)).toBeNull()
 
     fireEvent.click(depthHelp)
     expect(depthHelp.getAttribute('aria-expanded')).toBe('true')
@@ -217,6 +218,7 @@ describe('SubagentCard', () => {
     expect(screen.getByText(en.subagentDepthOverride)).toBeTruthy()
     fireEvent.click(capacityHelp)
     expect(screen.getByText(en.subagentCapacityHelp)).toBeTruthy()
+    expect(screen.getByText(en.subagentCapacityWorkflowQueue)).toBeTruthy()
     fireEvent.click(depthHelp)
     expect(screen.queryByText(en.subagentDepthHelp)).toBeNull()
     expect(screen.getByLabelText(en.subagentMaxDepth)).toHaveProperty('value', '2')

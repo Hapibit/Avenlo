@@ -24,7 +24,7 @@
 }
 
 .tag[data-tone='neutral'] {
-  background: var(--dsw-alias-bg-module-platform);
+  background: var(--dsw-alias-settings-well-fill, var(--dsw-alias-bg-module-platform));
   color: var(--dsw-alias-label-secondary);
 }
 
@@ -38,7 +38,7 @@
  * tag shipped with — matching it is what makes this a pure consolidation. */
 .tag[data-tone='success'] {
   background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 10%, transparent);
-  color: var(--dsw-alias-state-success-primary);
+  color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 76%, var(--dsw-alias-label-primary));
 }
 
 .tag[data-tone='info'] {

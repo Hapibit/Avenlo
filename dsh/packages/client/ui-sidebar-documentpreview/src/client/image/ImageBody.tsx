@@ -2,12 +2,10 @@
 import { useCallback, useEffect, useMemo, useState, type CSSProperties, type ReactNode } from 'react'
 import type { PropsLocale, PropsStore } from '@deepseek-ai/dsh-client-ui-slots'
 import { pathPartsOf } from '@deepseek-ai/dsh-util-workspace-path'
-import type { DocumentPreviewProps } from '../document/contract.ts'
+import type { DocumentPreviewProps } from '../contract/document.ts'
 import { LoadingIndicator } from '../LoadingIndicator.tsx'
 import { hostFileOf } from '../rpc.ts'
-import { ZoomViewport, zoomSurfaceClass } from '../zoom/ZoomViewport.tsx'
-import { DEFAULT_ZOOM, type ZoomInjected, type ZoomStore } from '../zoom/store.ts'
-import type { ZoomLabels, ZoomPreference } from '../zoom/types.ts'
+import type { ZoomInjected, ZoomLabels, ZoomPreference, ZoomPresentation, ZoomStore } from '../contract/zoom.ts'
 import type {} from './locales.ts'
 import css from './ImageBody.module.css'
 
@@ -24,8 +22,14 @@ const IMAGE_MEDIA_TYPES = {
 
 type ImageMediaType = typeof IMAGE_MEDIA_TYPES[keyof typeof IMAGE_MEDIA_TYPES]
 
-/** Standard document props plus the image renderer's dictionary. */
-export type ImageBodyProps = DocumentPreviewProps & PropsLocale<'sidebarImage'> & PropsStore<ZoomStore> & ZoomInjected
+/** Main-bundle Zoom presentation and the image renderer's initial preference. */
+export interface ImageZoomPresentation extends ZoomPresentation {
+  readonly defaultZoom: ZoomPreference
+}
+
+/** Standard document props plus the image renderer's viewing state and presentation. */
+export type ImageBodyProps =
+  DocumentPreviewProps & PropsLocale<'sidebarImage'> & PropsStore<ZoomStore> & ZoomInjected & ImageZoomPresentation
 
 type ImageSource =
   | {
@@ -54,9 +58,9 @@ export function imageMediaType(path: string): ImageMediaType | undefined {
  * @returns a rounded image fitted or scaled at its intrinsic aspect ratio.
  */
 export function ImageBody(props: ImageBodyProps): ReactNode {
-  const { content, resourceAddress, t } = props
+  const { content, resourceAddress, t, defaultZoom, ZoomViewport, zoomSurfaceClass } = props
   const { tab } = props.useTabInfo()
-  const preference = props.useStore(state => state.byTab[tab.id] ?? DEFAULT_ZOOM)
+  const preference = props.useStore(state => state.byTab[tab.id] ?? defaultZoom)
   const path = useMemo(() => hostFileOf(resourceAddress).path, [resourceAddress])
   const mediaType = imageMediaType(path)
   const data = content.kind === 'bytes' ? content.data : undefined
@@ -95,11 +99,13 @@ export function ImageBody(props: ImageBodyProps): ReactNode {
   }
   return <LoadedImage key={source.url} url={source.url} name={name} preference={preference}
     onPreference={setPreference} labels={labels} signal={tab.signal}
-    scrollportRef={props.scrollportRef} t={t} />
+    scrollportRef={props.scrollportRef} t={t} ZoomViewport={ZoomViewport} zoomSurfaceClass={zoomSurfaceClass} />
 }
 
 /** SVG stays in the browser's static image mode because its bytes only reach an img Blob URL. */
-function LoadedImage({ url, name, preference, onPreference, labels, signal, scrollportRef, t }: {
+function LoadedImage({
+  url, name, preference, onPreference, labels, signal, scrollportRef, t, ZoomViewport, zoomSurfaceClass,
+}: ZoomPresentation & {
   readonly url: string
   readonly name: string
   readonly preference: ZoomPreference

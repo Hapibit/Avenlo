@@ -1,0 +1,46 @@
+/** Browser entry registering the computer observation privacy capsule and unified permission settings page. */
+import type { Context } from '@deepseek-ai/cordis'
+import observationRemote from '@deepseek-ai/dsh-avenlo-observation/remote'
+import practiceRemote from '@deepseek-ai/dsh-avenlo-practice/remote'
+import { mountObservationUi, mountPracticeUi } from './mount.ts'
+
+export { inject, mountObservationUi, mountPracticeUi } from './mount.ts'
+export { ObservationCapsule } from './ObservationCapsule.tsx'
+export type { ObservationCapsuleProps } from './ObservationCapsule.tsx'
+export {
+  OBSERVATION_SETTINGS_SECTION_ID,
+  OBSERVATION_SETTINGS_SECTION_ORDER,
+  ObservationSettingsPage,
+} from './ObservationSettingsPage.tsx'
+export type {
+  ObservationSettingsPageProps,
+  ObservationSettingsSectionOwnerProps,
+} from './ObservationSettingsPage.tsx'
+export { NS, en, zh } from './locales.ts'
+export type { ObservationUiKey } from './locales.ts'
+export { unwrapObservationRemote } from './remote.ts'
+export type {
+  ObservationCapsuleInjected,
+  ObservationRemoteNamespace,
+  ObservationSettingsInjected,
+} from './remote.ts'
+
+/**
+ * Mount the observation and practice header utilities and settings section for this Client plugin fiber.
+ * @param ctx - Client application context.
+ */
+export function apply(ctx: Context): void {
+  ctx.effect(async () => {
+    const disposeObservation = await mountObservationUi(ctx, observationRemote)
+    try {
+      const disposePractice = await mountPracticeUi(ctx, practiceRemote)
+      return async () => {
+        try { await disposePractice() }
+        finally { await disposeObservation() }
+      }
+    } catch (error) {
+      await disposeObservation()
+      throw error
+    }
+  }, 'Avenlo header utilities')
+}

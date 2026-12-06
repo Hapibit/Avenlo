@@ -1,5 +1,8 @@
 /** Canvas rendering with cancellation and page cleanup, shared by the PDF body and real-library smoke. */
 import type { PDFDocumentProxy, PDFPageProxy, PageViewport } from 'pdfjs-dist'
+import type { PdfPageSize } from '../contract/document.ts'
+
+export type { PdfPageSize } from '../contract/document.ts'
 
 /** The document operations used by one mounted PDF body. */
 export type PdfDocument = Pick<PDFDocumentProxy, 'numPages' | 'getPage'>
@@ -13,12 +16,6 @@ export interface PdfSession {
    * @returns cleanup completion without rejection.
    */
   dispose(): Promise<void>
-}
-
-/** Page geometry expressed in CSS pixels. */
-export interface PdfPageSize {
-  readonly width: number
-  readonly height: number
 }
 
 /** Optional DOM text rendering that shares the canvas page's cleanup barrier. */

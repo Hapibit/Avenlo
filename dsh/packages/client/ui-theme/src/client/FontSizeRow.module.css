@@ -136,3 +136,9 @@
 .expander[aria-expanded='true'] svg {
   transform: rotate(180deg);
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .expander svg {
+    transition: none;
+  }
+}

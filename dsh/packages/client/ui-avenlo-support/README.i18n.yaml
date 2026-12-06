@@ -1,0 +1,40 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/client/ui-avenlo-support/README.md
+/:
+  en: 95a3f348f6aee122
+  zh: 529deb974b97d129
+/deepseek-ai-dsh-client-ui-avenlo-support:
+  en: 315f08889c6fed1d
+  zh: 3a1ec27e041743fb
+/deepseek-ai-dsh-client-ui-avenlo-support/summary:
+  en: 705b73ea8ff177df
+  zh: 69adf219cd11f528
+/deepseek-ai-dsh-client-ui-avenlo-support/table-of-contents:
+  en: 47fbcdc452626064
+  zh: 1606f17c8831561c
+/deepseek-ai-dsh-client-ui-avenlo-support/sidebar-launcher-and-local-dialogs:
+  en: 4bfb31db50a6efc0
+  zh: 4d09c485dbddea06
+/deepseek-ai-dsh-client-ui-avenlo-support/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-client-ui-avenlo-support/model-experience/local-support-launcher:
+  en: 096a9f35c70cea51
+  zh: cbf657cafee34823
+/deepseek-ai-dsh-client-ui-avenlo-support/model-experience/local-support-launcher/what-the-model-sees:
+  en: 0b3bf6e3fb4fd1da
+  zh: 9f8c46ff6febf047
+/deepseek-ai-dsh-client-ui-avenlo-support/model-experience/local-support-launcher/token-effect:
+  en: e0e0317a438a19d5
+  zh: fb511cc914d5f7c7
+/deepseek-ai-dsh-client-ui-avenlo-support/model-experience/local-support-launcher/kv-cache-effect:
+  en: 0e03126f7671c793
+  zh: 53332a2a2a67c407
+/deepseek-ai-dsh-client-ui-avenlo-support/known-limitations-and-deferred-work:
+  en: 188b52105fc25aea
+  zh: e3ab8a8f361cea5c
+/deepseek-ai-dsh-client-ui-avenlo-support/known-limitations-and-deferred-work/dev-note:
+  en: e67f633dc6fe7773
+  zh: 3bb0c20c93f16f98

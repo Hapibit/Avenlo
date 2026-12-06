@@ -38,6 +38,7 @@
   flex-direction: column;
   gap: 20px;
   width: min(380px, 100%);
+  max-height: 100%;
   padding: 0 0 24px;
   overflow: hidden;
   border: 0;
@@ -63,12 +64,16 @@
 .content {
   display: flex;
   flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
   width: 100%;
+  overflow: hidden;
 }
 
 /* Header row (figma Title row): pad l24/t22/r14/b12, SPACE_BETWEEN —
  * title left, close button right. */
 .header {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -104,6 +109,7 @@
 
 /* Description and body share the 332px content column (24px side pads). */
 .description {
+  flex: none;
   margin: 0;
   padding: 0 24px;
   font-size: 14px;
@@ -115,12 +121,19 @@
 .body {
   display: flex;
   flex-direction: column;
+  flex: 1 1 auto;
   min-width: 0;
+  min-height: 0;
   margin-top: 20px;
-  padding: 0 24px;
+  padding: 0 24px 4px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
+  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
 }
 
 .footer {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: flex-end;

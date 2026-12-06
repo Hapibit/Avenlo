@@ -165,6 +165,40 @@ export function apply(ctx: ClientContext): void {
   ctx.effect(() => registerSidebarShortcuts(ctx.shortcuts, controller, t, () => {
     void ctx.shortcuts.closeWindow().catch((error: unknown) => { console.error('Window close failed', error) })
   }), 'ui-sidebar-right: shortcuts')
+  ctx.effect(() => {
+    if (typeof window === 'undefined') return () => {}
+    const onOpenRightbarFiles = (event: Event): void => {
+      const detail = (event as CustomEvent<{ readonly address?: unknown } | undefined>).detail
+      try {
+        if (typeof detail?.address === 'string' && detail.address.startsWith('dsh-resource://')) {
+          controller.openResource(detail.address)
+          return
+        }
+        if (tabs.get('files') !== undefined) controller.openTab('files')
+        else if (!controller.isExpanded()) controller.toggleExpanded()
+      } catch {
+        try {
+          if (tabs.get('files') !== undefined) controller.openTab('files')
+          else if (!controller.isExpanded()) controller.toggleExpanded()
+        } catch {
+          // No mounted session surface is available yet.
+        }
+      }
+    }
+    const onCloseRightbar = (): void => {
+      try {
+        if (controller.isExpanded()) controller.toggleExpanded()
+      } catch {
+        // No mounted session surface is available yet.
+      }
+    }
+    window.addEventListener('avenlo:open-rightbar-files', onOpenRightbarFiles)
+    window.addEventListener('avenlo:close-rightbar', onCloseRightbar)
+    return () => {
+      window.removeEventListener('avenlo:open-rightbar-files', onOpenRightbarFiles)
+      window.removeEventListener('avenlo:close-rightbar', onCloseRightbar)
+    }
+  }, 'ui-sidebar-right: aggregate card bridge')
   if (typeof document !== 'undefined') ctx.effect(() => observeSidebarFocus(document), 'ui-sidebar-right: focus')
 
   ctx.effect(() => {

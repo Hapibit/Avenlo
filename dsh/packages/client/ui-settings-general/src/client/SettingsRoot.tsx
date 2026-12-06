@@ -16,7 +16,7 @@ import clsx from 'clsx'
 import {
   ConnectionIndicator, Tooltip, useModalLayer,
   IconAgentPresetOutlineMedium, IconArchiveOutlineMedium, IconCloseOutlineRegular, IconDataOutlineMedium,
-  IconPersonalizationOutlineMedium, IconSettingsOutlineMedium, IconUserOutlineMedium,
+  IconMicrophoneOutlineMedium, IconPersonalizationOutlineMedium, IconSettingsOutlineMedium, IconUserOutlineMedium,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ConnectionIndicatorState } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { SettingsRootComponentProps, SettingsSectionRow } from './shell-contract.ts'
@@ -28,6 +28,97 @@ const RECOVERY_CONFIRMATION_MS = 2_000
 /** Minimum visible time for the connecting pill; shorter attempts read as flicker. */
 const CONNECTING_MIN_VISIBLE_MS = 800
 
+/** Clean paw-print glyph for the desktop-pet settings section. */
+function PetCompanionNavIcon() {
+  return (
+    <svg
+      width={16}
+      height={16}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={css.navIcon}
+      aria-hidden="true"
+    >
+      <circle cx="4.8" cy="11.5" r="1.75" />
+      <circle cx="9.1" cy="6.5" r="1.75" />
+      <circle cx="14.9" cy="6.5" r="1.75" />
+      <circle cx="19.2" cy="11.5" r="1.75" />
+      <path d="M8.6 14.6C9.5 13 10.7 12.2 12 12.2c1.3 0 2.5.8 3.4 2.4l1.1 1.8c.9 1.5-.2 3.4-2 3.4-1 0-1.6-.5-2.5-.5s-1.5.5-2.5.5c-1.8 0-2.9-1.9-2-3.4l1.1-1.8Z" />
+    </svg>
+  )
+}
+
+/** Clean sparkle-magnifier glyph for the long-term memory retrieval settings section. */
+function MemoryNavIcon() {
+  return (
+    <svg
+      width={16}
+      height={16}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={css.navIcon}
+      aria-hidden="true"
+    >
+      <circle cx="10.5" cy="10.5" r="7" />
+      <path d="M15.8 15.8L20.5 20.5" />
+      <path d="M10.5 7.2l.8 2.5 2.5.8-2.5.8-.8 2.5-.8-2.5-2.5-.8 2.5-.8.8-2.5Z" fill="currentColor" stroke="none" />
+    </svg>
+  )
+}
+
+/** Clean monitor-pointer glyph for the computer-control settings section. */
+function ObservationNavIcon() {
+  return (
+    <svg
+      width={16}
+      height={16}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={css.navIcon}
+      aria-hidden="true"
+    >
+      <rect x="2.5" y="3.5" width="19" height="13.5" rx="2.5" />
+      <path d="M8.5 20.5h7" />
+      <path d="M12 17v3.5" />
+      <path d="M9.5 7.5l5.5 2.4-2.4.9-.9 2.4-2.2-5.7Z" />
+    </svg>
+  )
+}
+
+/** Clean open-book glyph for the knowledge-base settings section. */
+function KnowledgeNavIcon() {
+  return (
+    <svg
+      width={16}
+      height={16}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={css.navIcon}
+      aria-hidden="true"
+    >
+      <path d="M12 6.5c-1.8-1.4-4.5-2-7.5-2-.8 0-1.5.7-1.5 1.5v11.5c0 .8.7 1.5 1.5 1.5 3 0 5.7.6 7.5 2" />
+      <path d="M12 6.5c1.8-1.4 4.5-2 7.5-2 .8 0 1.5.7 1.5 1.5v11.5c0 .8-.7 1.5-1.5 1.5-3 0-5.7.6-7.5 2" />
+      <path d="M12 6.5V21" />
+    </svg>
+  )
+}
+
 /** Nav glyph by section id; unknown ids fall back to the settings gear. */
 function navIcon(id: string) {
   if (id === 'account') return <IconUserOutlineMedium className={css.navIcon} size={16} />
@@ -35,6 +126,11 @@ function navIcon(id: string) {
   if (id === 'agent-presets') return <IconAgentPresetOutlineMedium className={css.navIcon} size={16} />
   if (id === 'plugins') return <IconPersonalizationOutlineMedium className={css.navIcon} size={16} />
   if (id === 'archived-sessions') return <IconArchiveOutlineMedium className={css.navIcon} size={16} />
+  if (id === 'avenlo-voice') return <IconMicrophoneOutlineMedium className={css.navIcon} size={16} />
+  if (id === 'avenlo-pet') return <PetCompanionNavIcon />
+  if (id === 'avenlo-memory') return <MemoryNavIcon />
+  if (id === 'avenlo-observation') return <ObservationNavIcon />
+  if (id === 'avenlo-knowledge') return <KnowledgeNavIcon />
   return <IconSettingsOutlineMedium className={css.navIcon} size={16} />
 }
 
@@ -96,7 +192,10 @@ function SettingsPanel({ rows, renderSlot, activeId, onSelect, onClose }: PanelP
             </button>
           </div>
           <div className={css.options}>
-            {active !== undefined && renderSlot('settings.section', { close: onClose }, { only: active })}
+            {active !== undefined && renderSlot('settings.section', {
+              close: onClose,
+              openSection: (id) => { if (rows.some(row => row.id === id)) onSelect(id) },
+            }, { only: active })}
           </div>
         </div>
       </div>

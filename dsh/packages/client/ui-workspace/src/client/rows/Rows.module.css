@@ -3,21 +3,24 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  border-radius: var(--dsw-radius-md);
+  border-radius: var(--dsw-radius-sm);
   padding: 0 8px;
   padding-inline-start: calc(8px + var(--dsh-workspace-indent, 0px));
   cursor: pointer;
   user-select: none;
-  color: var(--dsw-alias-label-primary);
+  color: var(--dsw-alias-label-secondary);
+  transition: background-color 120ms ease, color 120ms ease;
 }
 
 .projectRow:hover,
 .sessionRow:hover {
-  background: var(--dsw-alias-interactive-bg-hover);
+  background: var(--dsw-specific-sidebar-nav-item-hover);
+  color: var(--dsw-alias-label-primary);
 }
 
 .sessionRow.selected {
-  background: var(--dsw-alias-interactive-bg-hover);
+  background: var(--dsw-specific-sidebar-nav-item-active);
+  color: var(--dsw-alias-label-primary);
 }
 
 .searchResultRow {
@@ -97,7 +100,7 @@
 
 /* Compact one-line Workspace row after removing the session-count subtitle. */
 .projectRow {
-  height: 34px;
+  height: 30px;
   align-items: center;
   box-sizing: border-box;
 }
@@ -106,9 +109,9 @@
   height: 20px;
 }
 
-/* Session cell (figma): pad 8, a 16px status slot, then a 4px title gap. */
+/* Session cell: compact 29px Codex row rhythm. */
 .sessionRow {
-  height: 32px;
+  height: 29px;
   gap: 0;
 }
 
@@ -221,9 +224,15 @@
 
 .time {
   flex: none;
-  font-size: 10px;
+  font-size: 11.5px;
+  font-weight: 500;
   line-height: 16px;
-  color: var(--dsw-alias-label-tertiary);
+  color: var(--dsw-alias-label-secondary);
+}
+
+.sessionRow.selected .time {
+  color: var(--dsw-alias-label-primary);
+  font-weight: 500;
 }
 
 .pinIndicator {
@@ -386,25 +395,6 @@
 .hoverArchived svg {
   flex-shrink: 0;
   margin: 0 -4px;
-}
-
-.iconButton {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  height: 16px;
-  border: none;
-  border-radius: var(--dsw-radius-xs);
-  padding: 0;
-  background: transparent;
-  cursor: pointer;
-  color: var(--dsw-alias-label-tertiary);
-}
-
-.iconButton:hover {
-  color: var(--dsw-alias-label-primary);
 }
 
 /* Chevrons ride the caption grey (#ADB2B8); the folder glyph stays one step

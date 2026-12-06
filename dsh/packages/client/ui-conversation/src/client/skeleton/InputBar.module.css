@@ -19,6 +19,12 @@
   padding-top: 4px;
 }
 
+@media (max-width: 560px) {
+  .dock {
+    gap: 4px;
+  }
+}
+
 .hero .dock:empty {
   display: none;
 }
@@ -52,13 +58,14 @@
   gap: 12px;
   width: 100%;
   max-width: var(--dsh-composer-card-max-width);
+  container: composer-card / inline-size;
   padding-top: 8px;
   /* Input stroke: the light neutral (l2, one step above the menus' l1),
      drawn as the elevation hairline so it costs no layout; the shadow is the
      soft elevation tier. Fill: the input surface token (elevated in dark). */
   border: 0;
   --dsw-elevation-stroke-color: var(--dsw-alias-border-l2);
-  border-radius: var(--dsw-radius-panel);
+  border-radius: var(--dsw-radius-xl);
   background: var(--dsw-specific-input-major);
   box-shadow: var(--dsw-elevation-soft);
   /* The draft text follows the Settings font-size preference (the textarea,
@@ -74,6 +81,10 @@
      (see ui-theme styles/scrollbar.css for the rebinding contract). */
   --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
   --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
+}
+
+.card:focus-within {
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
 }
 
 /* No-workspace trigger state: an inset 1px dashed outline marks the card as a
@@ -217,7 +228,8 @@
    36px floor. */
 .placeholder {
   position: absolute;
-  inset: 4px 8px auto 14px;
+  inset: 4px 8px auto 12px;
+  padding-left: 2px;
   color: var(--dsw-alias-label-caption);
   white-space: nowrap;
   overflow: hidden;
@@ -254,11 +266,10 @@
 /* Toolbar: attach + Plan + Read-only on the left; model + send on the right
    (figma Input_Bottom chrome). */
 .row {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, max-content);
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  gap: 8px;
   /* 2px moved from the bottom pad to the top: the whole control row sits 2px
      lower in the card (it read too high against the textarea) while the
      controls' own centering stays untouched. */
@@ -276,6 +287,25 @@
   --dsh-composer-model-icon-display: block;
 }
 
+/* Measure single-line demand before wrapped groups shrink their flex bounding boxes. */
+.row[data-measuring-row] .tools,
+.row[data-measuring-row] .trailing {
+  flex-wrap: nowrap;
+}
+
+/* Avenlo: shrink the 1fr .tools grid item to its intrinsic content width during
+   measurement so empty track space never false-triggers data-model-compact. */
+.row[data-measuring-row] .tools {
+  justify-self: start;
+  width: max-content;
+}
+
+@container composer-card (max-width: 260px) {
+  .row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .tools,
 .modes,
 .trailing {
@@ -284,34 +314,47 @@
   min-width: 0;
 }
 
-/* figma 75:8208 drew 16 between + and the mode chips and 4 between Plan /
-   Read-only; both gaps settled on 12 so the pill chips read as separate
-   controls without drifting from the + control. */
+/* Additional left-slot controls wrap inside their column and keep Send anchored. */
 .tools {
-  gap: 12px;
+  flex-wrap: wrap;
+  max-width: 100%;
+  gap: 8px;
 }
 
 .modes {
-  gap: 12px;
+  flex-wrap: wrap;
+  max-width: 100%;
+  gap: 8px 12px;
 }
 
 .trailing {
-  flex: none;
-  /* Wrap keeps the left mode chips and the right controls apart when the card
-     runs out of row width: the trailing group (model + send) moves to its own
-     line instead of the left group shrinking until its chip overlaps the
-     model trigger (external:107). The auto margin re-anchors it right on the
-     wrapped line; on a single line space-between already pins it right. */
-  margin-left: auto;
-  gap: 12px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  justify-self: end;
+  max-width: 100%;
+  gap: 8px;
 }
 
 /* Compact spacing preserves room for the fixed-width controls in narrow cards. */
 @container (max-width: 560px) {
   .tools,
   .modes,
-  .trailing {
-    gap: 8px;
+  .trailing,
+  .standardControls {
+    gap: 6px 8px;
+  }
+}
+
+@container (max-width: 460px) {
+  .row {
+    gap: 6px;
+  }
+
+  .tools,
+  .modes,
+  .trailing,
+  .standardControls {
+    gap: 4px 6px;
   }
 }
 
@@ -325,13 +368,15 @@
   border: none;
   border-radius: 999px;
   corner-shape: round;
-  background: var(--dsw-specific-selector);
-  color: var(--dsw-alias-label-primary);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
   cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
 }
 
 .add:hover:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-hover-solid);
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
 }
 
 .add:disabled {
@@ -346,7 +391,8 @@
   height: 28px;
   padding: 0 20px 0 8px;
   border: none;
-  border-radius: var(--dsw-radius-sm);
+  border-radius: 999px;
+  corner-shape: round;
   outline: none;
   background-color: transparent;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%2381858C' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
@@ -366,42 +412,78 @@
   background-color: var(--dsw-alias-interactive-bg-hover);
 }
 
+.select:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+
 .select:disabled {
   opacity: 0.5;
   cursor: default;
 }
 
-/* Primary send (figma IconButton 34:10465): 34px circle, #3964FE light /
-   #679EFE dark — the info-fill pair (500→400), NOT button-primary (ink);
-   white glyph; empty text = 0.4 opacity. */
+/* Primary send (Stitch 30px circle): bright pastel sakura fill + crisp white arrow
+   when idle, glossy sakura-orchid gradient + white arrow when ready to send. */
 .primary {
   display: grid;
   place-items: center;
   flex: none;
-  width: 34px;
-  height: 34px;
+  width: 30px;
+  height: 30px;
+  padding: 0;
   border: none;
   border-radius: 999px;
   corner-shape: round;
-  background: var(--dsw-alias-button-info-fill);
-  /* Static white, not the foreground token: the arrow stays white on the blue
-     fill in both themes (design 34:10465). */
-  color: #fff;
+  background: linear-gradient(135deg, #f04b98 0%, #e63b8c 55%, #a155f7 100%);
+  color: var(--dsw-static-neutral-00, #ffffff);
   cursor: pointer;
-  transition: background-color 100ms ease;
-  /* Opts out of the row's 2px downward shift (.row top pad): the send circle
-     keeps its original seat while the smaller chips sit lower. Transform, not
-     margin, so flex centering math is untouched. */
-  transform: translateY(-2px);
+  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease, transform 140ms ease;
 }
 
 .primary:hover:not(:disabled) {
-  background: var(--dsw-alias-button-info-hover);
+  background: linear-gradient(135deg, #e23b89 0%, #d92d7f 55%, #9333ea 100%);
+  box-shadow: 0 3px 10px rgba(232, 39, 123, 0.22);
+}
+
+/* Call hang-up variant: uses danger red so a concurrent running task's blue
+   Stop circle and the active call's Hang Up circle read as distinct actions. */
+.hangUp {
+  background: var(--dsw-alias-state-error-primary);
+  color: var(--dsw-static-neutral-00, #fff);
+}
+
+.hangUp:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 86%, var(--dsw-static-neutral-1000, #000));
+  box-shadow: none;
 }
 
 .primary:disabled {
-  opacity: 0.4;
+  opacity: 0.5;
   cursor: default;
+}
+
+.primary:disabled:not(.hangUp) {
+  background: linear-gradient(135deg, #f8bfd8 0%, #f4b2cf 100%);
+  box-shadow: none;
+  color: var(--dsw-static-neutral-00, #ffffff);
+  opacity: 1;
+}
+
+:global(body[data-ds-dark-theme]) .primary:disabled:not(.hangUp) {
+  background: rgba(244, 114, 182, 0.28);
+  box-shadow: none;
+  color: rgba(255, 255, 255, 0.84);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cardWorkspaceTrigger::after,
+  .primary {
+    transition: none;
+  }
+
+  .pending {
+    animation: none;
+  }
 }
 
 .retry {

@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import type { ShortcutCatalogEntry, ShortcutCommandId } from '@deepseek-ai/dsh-client-shortcuts/client'
 import type { GlobalStandardProps } from '@deepseek-ai/dsh-client-ui-slots'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -528,4 +530,38 @@ it('passes current Settings key labels to the launcher and removes them when unb
 
   setShortcuts([{ ...row, keys: [], aria: undefined, binding: null, modified: true }])
   expect(launcher()).not.toHaveProperty('settingsShortcut')
+})
+
+describe('SettingsRoot narrow-screen stylesheet contract', () => {
+  it('switches the panel to a top wrapping pill navigation bar without horizontal clipping at <=688px viewport', () => {
+    const stylesheet = readFileSync(resolve(import.meta.dirname, '../src/client/SettingsRoot.module.css'), 'utf8')
+    const mediaStart = stylesheet.indexOf('@media (max-width: 688px)')
+    expect(mediaStart).toBeGreaterThan(-1)
+    const block = stylesheet.slice(mediaStart)
+    expect(block).toMatch(/\.panel\s*\{[^}]*flex-direction:\s*column;/)
+    expect(block).toMatch(/\.nav\s*\{[^}]*width:\s*100%;[^}]*border-bottom:\s*0\.5px solid var\(--dsw-alias-border-l3\);/)
+    expect(block).toMatch(/\.navList\s*\{[^}]*flex-direction:\s*row;[^}]*flex-wrap:\s*wrap;/)
+    expect(block).toMatch(/\.navCell\s*\{[^}]*white-space:\s*nowrap;/)
+    expect(block).toMatch(/\.content\s*\{[^}]*width:\s*100%;[^}]*min-height:\s*0;[^}]*flex:\s*1;/)
+  })
+
+  it('assigns distinct 16x16 nav icons to avenlo-memory and avenlo-observation instead of the gear fallback', () => {
+    mount({
+      onboardingActive: false,
+      rows: [
+        { id: 'general', order: 0, label: 'General' },
+        { id: 'avenlo-memory', order: 10, label: 'Memory' },
+        { id: 'avenlo-observation', order: 20, label: 'Observation' },
+      ],
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }))
+    const generalSvg = screen.getByRole('button', { name: 'General' }).querySelector('svg')?.innerHTML
+    const memorySvg = screen.getByRole('button', { name: 'Memory' }).querySelector('svg')?.innerHTML
+    const observationSvg = screen.getByRole('button', { name: 'Observation' }).querySelector('svg')?.innerHTML
+    expect(memorySvg).toBeTruthy()
+    expect(observationSvg).toBeTruthy()
+    expect(memorySvg).not.toBe(generalSvg)
+    expect(observationSvg).not.toBe(generalSvg)
+    expect(memorySvg).not.toBe(observationSvg)
+  })
 })

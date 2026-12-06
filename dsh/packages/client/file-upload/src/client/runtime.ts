@@ -9,21 +9,7 @@ import { FILE_UPLOAD_ROUTE } from '../protocol.ts'
 import type {
   ClientFileUploadHooks, EncodedFileUploadRequest, FileUploadFetch, FileUploadValue,
 } from '../types.ts'
-import type { FileUploadBody, FileUploadService } from './contract.ts'
-
-interface FileUploadRequest {
-  /** Document-relative app-owned upload route, query string included. */
-  readonly path: string
-  readonly body: FileUploadBody
-  readonly headers?: Readonly<Record<string, string>>
-  readonly signal?: AbortSignal
-  readonly onProgress?: (progress: { readonly loaded: number; readonly total?: number }) => void
-}
-
-interface FileUploadResponse {
-  readonly status: number
-  readonly body: string
-}
+import type { FileUploadBody, FileUploadRequest, FileUploadResponse, FileUploadService } from './contract.ts'
 
 interface FileUploadRemoteContext extends Context {
   readonly remote: {
@@ -176,6 +162,10 @@ export class FileUploadRuntime extends Service implements FileUploadService {
    * @returns the response status and text body.
    */
   post(request: FileUploadRequest): Promise<FileUploadResponse> {
+    const pathname = request.path.split('?', 1)[0] ?? ''
+    if (pathname.split('/').some(segment => !/^[\w.~-]+$/u.test(segment) || segment === '.' || segment === '..')) {
+      return Promise.reject(new TypeError('file upload requires a document-relative Host route'))
+    }
     return this.transport.post(request)
   }
 

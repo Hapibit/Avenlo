@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { useState } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
@@ -23,7 +25,7 @@ function Nested({ withSearch = true }: { withSearch?: boolean }) {
     </Modal>
   </>
 }
-const escape = (init = {}) => fireEvent.keyDown(document.activeElement ?? document, { key: 'Escape', code: 'Escape', ...init })
+const pressEscape = (init = {}) => fireEvent.keyDown(document.activeElement ?? document, { key: 'Escape', code: 'Escape', ...init })
 it('closes only the top modal through application commands and restores each opener', () => {
   render(<Nested />)
   const settings = screen.getByRole('button', { name: 'Settings' }); settings.focus(); fireEvent.click(settings)
@@ -69,24 +71,24 @@ it('closes one layer per Escape, honors local menus and IME, and restores the re
   const reference = screen.getByRole('button', { name: 'Reference' }); reference.focus(); fireEvent.click(reference)
   expect(document.activeElement).toBe(screen.getByRole('textbox'))
   fireEvent.compositionStart(screen.getByRole('textbox'))
-  escape()
+  pressEscape()
   fireEvent.compositionEnd(screen.getByRole('textbox'))
-  escape()
-  escape({ isComposing: true }); escape({ ctrlKey: true }); escape({ repeat: true })
+  pressEscape()
+  pressEscape({ isComposing: true }); pressEscape({ ctrlKey: true }); pressEscape({ repeat: true })
   expect(screen.getAllByRole('dialog')).toHaveLength(2)
   fireEvent.click(screen.getByRole('button', { name: 'Menu' }))
   fireEvent.compositionStart(document.activeElement!)
   fireEvent.compositionEnd(document.activeElement!)
-  escape()
+  pressEscape()
   expect(screen.getByRole('menu')).toBeTruthy()
   fireEvent.keyUp(document.activeElement!, { key: 'Escape' })
-  escape()
+  pressEscape()
   expect(screen.queryByRole('menu')).toBeNull()
   expect(screen.getAllByRole('dialog')).toHaveLength(2)
-  escape()
+  pressEscape()
   expect(screen.getAllByRole('dialog')).toHaveLength(1)
   expect(document.activeElement).toBe(reference)
-  escape()
+  pressEscape()
   expect(screen.queryByRole('dialog')).toBeNull()
   expect(document.activeElement).toBe(settings)
 })
@@ -119,7 +121,7 @@ it.each([
 
   expect(fireEvent.keyDown(dialog, { key: 'Tab', shiftKey })).toBe(false)
   expect(document.activeElement).toBe(screen.getByRole('button', { name: target }))
-  escape()
+  pressEscape()
   expect(screen.queryByRole('dialog', { name: 'Reference' })).toBeNull()
   expect(document.activeElement).toBe(reference)
 })
@@ -176,7 +178,18 @@ it('gives a new modal Escape ahead of an older menu', () => {
     </Modal>
     <Modal open title="Child" closeLabel="Close child" onClose={() => { childClosed = true }}><input data-modal-autofocus /></Modal>
   </>)
-  escape()
+  pressEscape()
   expect(menuClosed).toBe(false)
   expect(childClosed).toBe(true)
+})
+
+it('bounds dialog height to viewport and keeps modal body vertically scrollable', () => {
+  const source = readFileSync(resolve(process.cwd(), 'packages/client/ui-primitives/src/Modal.module.css'), 'utf8')
+  const dialogBlock = /\.dialog\s*\{([^}]*)\}/u.exec(source)?.[1] ?? ''
+  const contentBlock = /\.content\s*\{([^}]*)\}/u.exec(source)?.[1] ?? ''
+  const bodyBlock = /\.body\s*\{([^}]*)\}/u.exec(source)?.[1] ?? ''
+  expect(dialogBlock).toContain('max-height: 100%')
+  expect(contentBlock).toContain('min-height: 0')
+  expect(bodyBlock).toContain('overflow-y: auto')
+  expect(bodyBlock).toContain('min-height: 0')
 })

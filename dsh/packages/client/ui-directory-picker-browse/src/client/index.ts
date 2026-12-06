@@ -92,4 +92,7 @@ export function apply(ctx: ClientContext): void {
         name: 'sidebar.workspaces.directoryFlow', inject: injected,
       }, BrowseDirectoryFlow)
     }))
+  ctx.slots.inject('conversation.session.header.directoryFlow', () => ctx.slots.register({
+    name: 'conversation.session.header.directoryFlow', inject: injected,
+  }, BrowseDirectoryFlow))
 }

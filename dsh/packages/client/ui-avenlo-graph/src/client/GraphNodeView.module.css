@@ -1,0 +1,1169 @@
+/* Graph node surfaces: native DSH cool-neutral cards, crisp geometric shapes, and semantic certainty washes. */
+.node,
+.glyphShell {
+  position: relative;
+  box-sizing: border-box;
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.glyphShell {
+  width: 128px;
+}
+
+.node {
+  width: 316px;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-md);
+  background: var(--tdag-card);
+  color: var(--tdag-ink);
+  box-shadow: var(--tdag-shadow);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, transform 0.2s ease;
+}
+
+.selected {
+  border-color: var(--tdag-accent);
+  outline: 2px solid var(--tdag-accent);
+  outline-offset: 0;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--tdag-accent) 18%, transparent),
+    var(--tdag-shadow-hover);
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
+  cursor: grab;
+}
+
+.header:active,
+.dragging {
+  cursor: grabbing;
+}
+
+.headerLeft {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.statusDot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  corner-shape: round;
+  background: var(--dsw-alias-state-business-primary);
+}
+
+.statusDotVerified {
+  background: var(--dsw-alias-state-success-primary);
+}
+
+.statusDotWarn {
+  background: var(--dsw-alias-state-warn-primary);
+}
+
+.collapse {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--tdag-ink-faint);
+  cursor: pointer;
+  transition: background-color 0.16s ease, color 0.16s ease;
+}
+
+.collapse:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 1px;
+}
+
+.collapseActive {
+  color: var(--tdag-accent);
+  background: color-mix(in srgb, var(--tdag-accent) 10%, transparent);
+}
+
+.body {
+  padding: 10px 14px 12px;
+}
+
+.question,
+.description {
+  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
+  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
+}
+
+.question {
+  margin: 0 0 8px -4px;
+  padding: 4px 6px;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--tdag-ink);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  transition: background-color 0.16s ease;
+}
+
+.question:last-child {
+  margin-bottom: 0;
+}
+
+.description {
+  padding: 10px 12px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--tdag-surface);
+  color: var(--tdag-ink);
+  font-size: 13.5px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.collapsed {
+  padding: 12px 18px;
+}
+
+.collapsedQuestion {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+  color: var(--tdag-ink);
+  font-size: 15px;
+  font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.collapsedDescription {
+  display: -webkit-box;
+  margin-top: 4px;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  color: var(--tdag-ink-muted);
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+/* Map plaque tier */
+.mapNode {
+  border-radius: var(--dsw-radius-xl);
+  border-width: 1.5px;
+}
+
+.mapBody {
+  display: flex;
+  flex-direction: column;
+  padding: 16px 20px;
+  overflow: hidden;
+  cursor: grab;
+}
+
+.mapBody:active {
+  cursor: grabbing;
+}
+
+.mapTitle {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  color: var(--tdag-ink);
+  font-size: 19px;
+  font-weight: 600;
+  line-height: 1.375;
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+
+/* Glyph seal tier */
+.glyphFrame {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 128px;
+  cursor: grab;
+}
+
+.glyphFrame:active {
+  cursor: grabbing;
+}
+
+.seal {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 112px;
+  height: 112px;
+  border: 3px solid var(--tdag-card);
+  border-radius: var(--dsw-radius-xl);
+  background: var(--tdag-accent);
+  color: var(--dsw-alias-label-primary-inverted);
+  font-size: 68px;
+  font-weight: 700;
+  line-height: 1;
+  user-select: none;
+  box-shadow: var(--tdag-shadow-hover);
+}
+
+.sealSelected {
+  outline: 3px solid var(--tdag-accent);
+  outline-offset: 3px;
+}
+
+/* Connection handles: hidden at rest to avoid visual dot clutter; appear on hover, focus, selection, or active connect. */
+.targetHandle,
+.sourceHandle {
+  width: 8px;
+  height: 8px;
+  border: 2px solid var(--tdag-card);
+  border-radius: 50%;
+  corner-shape: round;
+  background: var(--tdag-accent);
+  opacity: 0;
+  transition: opacity 140ms ease;
+}
+
+:global(.react-flow__node):hover :is(.targetHandle, .sourceHandle),
+:global(.react-flow__node):focus-within :is(.targetHandle, .sourceHandle),
+:global(.react-flow__node.selected) :is(.targetHandle, .sourceHandle),
+.targetHandle:global(.connectingto),
+.targetHandle:global(.valid),
+.sourceHandle:global(.connectingfrom) {
+  opacity: 1;
+}
+
+.targetHandle::after,
+.sourceHandle::after {
+  content: '';
+  position: absolute;
+  inset: -10px;
+  border-radius: 9999px;
+  corner-shape: round;
+}
+
+/* ---------- Diagram shapes ---------- */
+
+.shapeNode {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid color-mix(in srgb, var(--tdag-accent) 42%, transparent);
+  background: var(--tdag-card);
+}
+
+.shapeNode.selected {
+  border-color: var(--tdag-accent);
+}
+
+.shapeBody {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 10px 14px;
+  text-align: center;
+  cursor: grab;
+}
+
+.shapeBody:active {
+  cursor: grabbing;
+}
+
+.shapeTitle {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.shapeDescription {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  color: var(--tdag-ink-muted);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.cardDescription {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  color: var(--tdag-ink-muted);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.headerDescription {
+  margin-top: 2px;
+}
+
+.componentDescription {
+  margin: 6px 0 2px;
+}
+
+.databaseDescription {
+  margin: 3px 0 4px;
+}
+
+.serverDescription {
+  max-width: 100%;
+  margin: 2px 0;
+  text-align: center;
+}
+
+.cloudDescription {
+  max-width: 100%;
+  text-align: center;
+}
+
+.shapeProcess {
+  width: 172px;
+  min-height: 62px;
+  border-radius: var(--dsw-radius-sm);
+}
+
+.shapeState {
+  width: 172px;
+  min-height: 58px;
+  border-radius: var(--dsw-radius-xl);
+}
+
+.shapeStartEnd {
+  width: 156px;
+  min-height: 42px;
+  border-radius: 999px;
+  corner-shape: round;
+}
+
+.shapeStartEnd .shapeBody {
+  padding: 8px 16px;
+}
+
+/* Decision diamond */
+.decisionNode {
+  position: relative;
+  box-sizing: border-box;
+  width: 184px;
+  min-height: 100px;
+  color: var(--tdag-ink);
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  transition: transform 0.2s ease, filter 0.2s ease;
+}
+
+.decisionDiamond,
+.decisionFill {
+  position: absolute;
+  inset: 0;
+  clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%);
+}
+
+.decisionDiamond {
+  background: color-mix(in srgb, var(--tdag-accent) 65%, transparent);
+  transition: background-color 0.2s ease;
+}
+
+.decisionFill {
+  inset: 1.5px;
+  background: var(--tdag-card);
+}
+
+.decisionBody {
+  position: relative;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 100px;
+  padding: 18px 24px;
+  cursor: grab;
+}
+
+.decisionBody:active {
+  cursor: grabbing;
+}
+
+.decisionLabel {
+  display: -webkit-box;
+  max-width: 136px;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  text-align: center;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.decisionSelected {
+  filter: drop-shadow(0 0 0.5px var(--tdag-accent))
+    drop-shadow(0 0 4px color-mix(in srgb, var(--tdag-accent) 42%, transparent));
+}
+
+.decisionSelected .decisionDiamond {
+  background: var(--tdag-accent);
+}
+
+.decisionSelected .decisionFill {
+  inset: 2.2px;
+}
+
+/* UML class */
+.shapeClass {
+  width: 216px;
+  border-radius: var(--dsw-radius-md);
+  overflow: hidden;
+}
+
+.memberBody {
+  display: flex;
+  flex-direction: column;
+  cursor: grab;
+}
+
+.memberBody:active {
+  cursor: grabbing;
+}
+
+.classHeader {
+  padding: 9px 12px;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
+  background: color-mix(in srgb, var(--tdag-accent) 7%, var(--tdag-card));
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.45;
+}
+
+.classSection {
+  padding: 6px 12px;
+}
+
+.classSection + .classSection {
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+}
+
+.memberLine {
+  font-family: var(--ds-font-family-code);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.memberEmpty {
+  color: var(--tdag-ink-muted);
+}
+
+/* ER entity */
+.shapeEntity {
+  width: 200px;
+  border-radius: var(--dsw-radius-md);
+  overflow: hidden;
+}
+
+.entityRow {
+  padding: 5px 12px;
+  font-family: var(--ds-font-family-code);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.entityRow + .entityRow {
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+}
+
+/* Use-case actor */
+.actorNode {
+  position: relative;
+  box-sizing: border-box;
+  width: 116px;
+  color: var(--tdag-ink);
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.actorBody {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+  cursor: grab;
+}
+
+.actorBody:active {
+  cursor: grabbing;
+}
+
+.actorFigure {
+  flex: none;
+  color: var(--tdag-accent);
+  transition: color 0.16s ease;
+}
+
+.actorSelected .actorFigure {
+  outline: 2px solid var(--tdag-accent);
+  outline-offset: 2px;
+  border-radius: var(--dsw-radius-md);
+}
+
+.actorLabel {
+  max-width: 100%;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+/* Use case ellipse */
+.shapeUsecase {
+  width: 176px;
+  min-height: 76px;
+  border-radius: 50%;
+  corner-shape: round;
+}
+
+.shapeUsecase .shapeBody {
+  padding: 10px 22px;
+}
+
+/* UML component */
+.shapeComponent {
+  width: 200px;
+}
+
+.componentBody {
+  display: flex;
+  flex-direction: column;
+  padding: 10px 14px 12px;
+  cursor: grab;
+}
+
+.componentBody:active {
+  cursor: grabbing;
+}
+
+.componentHeader {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding-bottom: 6px;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
+}
+
+.componentTitle {
+  flex: 1;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.componentIcon {
+  flex: none;
+  margin-top: 3px;
+  color: var(--tdag-accent);
+}
+
+.componentRow {
+  padding-top: 4px;
+  font-family: var(--ds-font-family-code);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--tdag-ink-muted);
+  overflow-wrap: anywhere;
+}
+
+/* Database cylinder: crisp closed SVG contour in both Light and Dark Mode */
+.databaseNode {
+  position: relative;
+  box-sizing: border-box;
+  width: 192px;
+  min-height: 112px;
+  border-radius: var(--dsw-radius-md);
+  color: var(--tdag-ink);
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.08));
+  transition: transform 0.2s ease, filter 0.2s ease;
+}
+
+.databaseSelected {
+  filter: drop-shadow(0 0 1px var(--tdag-accent))
+    drop-shadow(0 0 5px color-mix(in srgb, var(--tdag-accent) 35%, transparent));
+}
+
+.databaseOutline {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.databaseShape {
+  fill: var(--tdag-card);
+  stroke: var(--dsw-alias-border-l4);
+  stroke-width: 1.4;
+  vector-effect: non-scaling-stroke;
+  transition: stroke 0.2s ease;
+}
+
+.databaseTop {
+  fill: color-mix(in srgb, var(--tdag-accent) 9%, var(--tdag-card));
+  stroke: var(--tdag-accent);
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+  transition: stroke 0.2s ease;
+}
+
+.databaseSelected .databaseShape {
+  stroke: var(--tdag-accent);
+}
+
+.databaseBody {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 34px 20px 18px;
+  text-align: center;
+  cursor: grab;
+}
+
+.databaseBody:active {
+  cursor: grabbing;
+}
+
+.databaseTitle {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.databaseRow {
+  font-family: var(--ds-font-family-code);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--tdag-ink-muted);
+  overflow-wrap: anywhere;
+}
+
+/* Deployment server: clean rack-mount chassis with top bezel vents + status LEDs */
+.serverNode {
+  width: 176px;
+  min-height: 92px;
+  border-radius: var(--dsw-radius-sm);
+  overflow: hidden;
+}
+
+.serverBody {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  cursor: grab;
+}
+
+.serverBody:active {
+  cursor: grabbing;
+}
+
+.serverTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 22px;
+  padding: 0 12px;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
+  background: color-mix(in srgb, var(--tdag-accent) 8%, var(--tdag-card));
+}
+
+.serverVents {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.serverVent {
+  width: 8px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--dsw-alias-border-l4);
+}
+
+.serverLights {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.serverLight {
+  display: block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  corner-shape: round;
+  background: var(--dsw-alias-state-success-primary);
+}
+
+.serverLightSecondary {
+  background: var(--tdag-accent);
+}
+
+.serverFace {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 12px 14px 12px;
+}
+
+.serverTitle {
+  max-width: 100%;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+/* Deployment cloud */
+.cloudNode {
+  position: relative;
+  box-sizing: border-box;
+  width: 216px;
+  min-height: 116px;
+  color: var(--tdag-ink);
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  transition: transform 0.2s ease, filter 0.2s ease;
+}
+
+.cloudSelected {
+  filter: drop-shadow(0 0 1px var(--tdag-accent))
+    drop-shadow(0 0 5px color-mix(in srgb, var(--tdag-accent) 35%, transparent));
+}
+
+.cloudBody {
+  position: relative;
+  min-height: 116px;
+  cursor: grab;
+}
+
+.cloudBody:active {
+  cursor: grabbing;
+}
+
+.cloudOutline {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.08));
+  pointer-events: none;
+}
+
+.cloudShape {
+  fill: var(--tdag-card);
+  stroke: var(--tdag-accent);
+  stroke-width: 1.5;
+  transition: stroke 0.2s ease;
+}
+
+.cloudContent {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 30px 30px 22px;
+  text-align: center;
+}
+
+.cloudTitle {
+  max-width: 100%;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.deployRow {
+  max-width: 100%;
+  color: var(--tdag-ink-muted);
+  font-family: var(--ds-font-family-code);
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+/* Map-tier shape hints */
+.mapStartEnd {
+  width: 156px;
+  border-radius: 999px;
+  corner-shape: round;
+}
+
+.mapProcess {
+  width: 172px;
+  border-radius: var(--dsw-radius-sm);
+}
+
+.mapDecision {
+  width: 184px;
+  border-radius: var(--dsw-radius-lg);
+  border-color: color-mix(in srgb, var(--tdag-accent) 55%, transparent);
+}
+
+.mapState {
+  width: 172px;
+  border-radius: var(--dsw-radius-xl);
+}
+
+.mapClass {
+  width: 216px;
+}
+
+.mapEntity {
+  width: 200px;
+}
+
+.mapUsecase {
+  width: 176px;
+  border-radius: var(--dsw-radius-xl);
+}
+
+.mapActor {
+  width: 128px;
+}
+
+.mapComponent {
+  width: 200px;
+}
+
+.mapDatabase {
+  width: 172px;
+}
+
+.mapServer {
+  width: 176px;
+}
+
+.mapCloud {
+  width: 180px;
+}
+
+.mapHeading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.mapDiamond {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border: 1.5px solid var(--tdag-accent);
+  background: color-mix(in srgb, var(--tdag-accent) 12%, var(--tdag-card));
+  transform: rotate(45deg);
+}
+
+.mapBadge {
+  flex: none;
+  color: var(--tdag-accent);
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+/* Glyph-tier shape marks */
+.sealSymbol {
+  font-size: 48px;
+  font-weight: 600;
+}
+
+.sealDecision {
+  border-radius: 50%;
+  corner-shape: round;
+}
+
+.sealStartEnd {
+  width: 128px;
+  height: 96px;
+  border-radius: 999px;
+  corner-shape: round;
+}
+
+.sealUsecase {
+  border-radius: 50%;
+  corner-shape: round;
+}
+
+.sealServer {
+  border-radius: var(--dsw-radius-sm);
+}
+
+.sealCloud {
+  border-radius: 50%;
+  corner-shape: round;
+}
+
+.sealActor {
+  border-color: transparent;
+  background: transparent;
+  color: var(--tdag-accent);
+  box-shadow: none;
+}
+
+/* Sequence shape */
+.shapeSequence {
+  width: 560px;
+  overflow: hidden;
+}
+
+.sequenceBody {
+  height: 100%;
+  padding: 10px 12px;
+}
+
+.sequenceTitle {
+  padding: 2px 4px 6px;
+  color: var(--tdag-ink);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+/* Semantic certainty surface washes & source-citation badges */
+.nodeVerified {
+  background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 4%, var(--tdag-card));
+  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 26%, transparent);
+}
+
+.nodeInferred {
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 4%, var(--tdag-card));
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 28%, transparent);
+}
+
+.nodeUncertain {
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 5%, var(--tdag-card));
+  border-style: dashed;
+  border-width: 1px;
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 52%, transparent);
+}
+
+.metaStrip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.metaStripFloating {
+  margin-top: 0;
+  justify-content: flex-end;
+}
+
+.metaPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  corner-shape: round;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.certaintyVerified {
+  background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 12%, transparent);
+  color: var(--dsw-alias-state-success-primary);
+  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-success-primary) 30%, transparent);
+}
+
+.certaintyInferred {
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 12%, transparent);
+  color: var(--dsw-alias-state-warn-primary);
+  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary) 32%, transparent);
+}
+
+.certaintyUncertain {
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 12%, transparent);
+  color: var(--dsw-alias-state-warn-primary);
+  border: 1px dashed color-mix(in srgb, var(--dsw-alias-state-warn-primary) 46%, transparent);
+}
+
+.sourcePill {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent);
+  color: var(--dsw-alias-state-business-primary);
+  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-business-primary) 28%, transparent);
+}
+
+.subgraphPill {
+  border: 1px solid color-mix(in srgb, var(--tdag-accent) 40%, transparent);
+  background: color-mix(in srgb, var(--tdag-accent) 14%, var(--tdag-card));
+  color: var(--tdag-accent);
+  font-family: inherit;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.14s ease;
+}
+
+.subgraphPill:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 1px;
+}
+
+.subgraphPill:active {
+  transform: scale(0.97);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .node:hover {
+    border-color: var(--dsw-alias-border-l4);
+    box-shadow: var(--tdag-shadow-hover);
+    transform: translateY(-1px);
+  }
+
+  .selected:hover {
+    border-color: var(--tdag-accent);
+  }
+
+  .collapse:hover {
+    background: var(--tdag-wash);
+    color: var(--tdag-ink);
+  }
+
+  .question:hover {
+    background: var(--tdag-wash);
+  }
+
+  .shapeNode:hover {
+    border-color: color-mix(in srgb, var(--tdag-accent) 72%, transparent);
+  }
+
+  .shapeNode.selected:hover {
+    border-color: var(--tdag-accent);
+  }
+
+  .decisionNode:hover {
+    transform: translateY(-1px);
+  }
+
+  .decisionNode:hover .decisionDiamond {
+    background: var(--tdag-accent);
+  }
+
+  .actorNode:hover .actorFigure {
+    color: var(--tdag-accent-strong);
+  }
+
+  .databaseNode:hover {
+    transform: translateY(-1px);
+  }
+
+  .databaseNode:hover .databaseShape {
+    stroke: var(--tdag-accent);
+  }
+
+  .cloudNode:hover {
+    transform: translateY(-1px);
+  }
+
+  .cloudNode:hover .cloudShape {
+    stroke: var(--tdag-accent-strong);
+  }
+
+  .subgraphPill:hover {
+    background: color-mix(in srgb, var(--tdag-accent) 22%, var(--tdag-card));
+    border-color: var(--tdag-accent);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .node,
+  .collapse,
+  .question,
+  .subgraphPill {
+    transition: none;
+  }
+  .node:hover {
+    transform: none;
+  }
+  .decisionNode,
+  .decisionDiamond {
+    transition: none;
+  }
+  .decisionNode:hover {
+    transform: none;
+  }
+  .actorFigure {
+    transition: none;
+  }
+  .databaseNode,
+  .databaseShape,
+  .databaseTop {
+    transition: none;
+  }
+  .databaseNode:hover {
+    transform: none;
+  }
+  .cloudNode,
+  .cloudShape {
+    transition: none;
+  }
+  .cloudNode:hover {
+    transform: none;
+  }
+}

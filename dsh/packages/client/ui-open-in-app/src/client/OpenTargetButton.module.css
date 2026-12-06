@@ -1,5 +1,5 @@
-/* Sized to sit in the document header's 24px control row beside its round
-   icon buttons: a hairline pill with a 12px label and a narrow chevron half. */
+/* Sized to sit in the 26px header control row beside the Context and Panel
+   pills: a hairline split button with a crisp 12px label and narrow chevron. */
 
 .menuAnchor {
   display: inline-flex;
@@ -11,7 +11,7 @@
   display: inline-flex;
   align-items: stretch;
   box-sizing: border-box;
-  height: 24px;
+  height: 26px;
   overflow: hidden;
   border: 0.5px solid var(--dsw-alias-border-l4);
   border-radius: var(--dsw-radius-sm);
@@ -58,6 +58,66 @@
 
 .appIcon {
   object-fit: contain;
+}
+
+/* Harmonize colorful OS app icons inside compact header toolbars without losing recognition. */
+.split[data-size='compact'] {
+  background: color-mix(in srgb, var(--dsw-alias-bg-layer-1) 55%, transparent);
+}
+
+.split[data-open-target='directory'][data-size='compact'] {
+  height: 28px;
+  border: 0;
+  border-radius: 999px;
+  corner-shape: round;
+  background: transparent;
+  color: rgb(117, 117, 122);
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.split[data-open-target='directory'][data-size='compact']:hover,
+.split[data-open-target='directory'][data-size='compact'][data-open='true'] {
+  background: rgb(240, 240, 242);
+  color: var(--dsw-alias-label-primary);
+}
+
+:global(body[data-ds-dark-theme]) .split[data-open-target='directory'][data-size='compact'] {
+  color: rgba(220, 224, 234, 0.84);
+}
+
+:global(body[data-ds-dark-theme]) .split[data-open-target='directory'][data-size='compact']:hover,
+:global(body[data-ds-dark-theme]) .split[data-open-target='directory'][data-size='compact'][data-open='true'] {
+  background: rgba(255, 255, 255, 0.09);
+  color: var(--dsw-alias-label-primary);
+}
+
+.split[data-open-target='directory'][data-size='compact'] .main {
+  padding: 0 3px 0 7px;
+  color: inherit;
+}
+
+.split[data-open-target='directory'][data-size='compact'] .chevron {
+  padding: 0 6px 0 2px;
+  border-left: 0;
+  color: inherit;
+}
+
+.split[data-open-target='directory'][data-size='compact'] .main:hover:not(:disabled),
+.split[data-open-target='directory'][data-size='compact'] .chevron:hover:not(:disabled) {
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+}
+
+.compactLabel {
+  display: none;
+}
+
+.split[data-size='compact'] .appIcon {
+  filter: saturate(0.76) contrast(0.96);
+}
+
+:global(body[data-ds-dark-theme]) .split[data-size='compact'] .appIcon {
+  filter: saturate(0.68) brightness(0.92);
 }
 
 /* The unavailable preview emphasizes the same actions with a labeled button. */

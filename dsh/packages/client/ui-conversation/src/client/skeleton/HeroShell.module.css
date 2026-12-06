@@ -84,32 +84,25 @@
   justify-content: center;
 }
 
-/* The swim morph's curves poke slightly past the viewBox edges, so clipping
-   would slice the tail mid-wag. The hero mark stays in the same primary ink
-   as its headline. */
+/* The hero mark stays in the same primary ink as its headline; overflow stays
+   visible so hover lift/scale never clips at the SVG box edges. */
 .fish {
   display: block;
   overflow: visible;
-  transform-origin: 50% 60%;
+  transform-origin: 50% 50%;
   color: var(--dsw-alias-label-primary);
 }
 
-/* Hover swim: a slow continuous sway about the body center — the head
-   (left) lifts as the whale rises, then settles back with a small
-   counter-tilt, like treading water. Negative rotation = head up (the head
-   is the left half; origin 50% 60%). */
+/* Hover poise: a subtle symmetric lift and scale suited to the geometric
+   Avenlo 'A' mark, settling smoothly back to rest. */
 @keyframes hero-fish-swim {
   0%,
   100% {
-    transform: none;
+    transform: translateY(0) scale(1);
   }
 
-  35% {
-    transform: rotate(-4deg) translate(-0.4px, -0.9px);
-  }
-
-  70% {
-    transform: rotate(1.6deg) translate(0.3px, 0.2px);
+  50% {
+    transform: translateY(-2px) scale(1.03);
   }
 }
 
@@ -210,6 +203,11 @@
   font-weight: 400;
   line-height: 22px;
   color: var(--dsw-alias-label-primary);
+}
+
+.modalInput:focus-visible {
+  border-color: var(--dsw-alias-state-business-primary);
+  box-shadow: 0 0 0 var(--dsw-focus-ring-width, 2px) var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
 }
 
 .modalInput::placeholder {

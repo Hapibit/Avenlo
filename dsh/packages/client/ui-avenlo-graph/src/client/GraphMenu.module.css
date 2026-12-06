@@ -1,0 +1,102 @@
+/* Node context menu. MenuSurface owns the translucent menu material, the
+ * backdrop filter, and the compact radius; this sheet owns the fixed corner
+ * anchor, elevation, and rows (the same metrics as the shared menu items). */
+
+.menu {
+  position: fixed;
+  z-index: 1100;
+  box-sizing: border-box;
+  width: 216px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  padding: 4px;
+  overflow-y: auto;
+  border: 0;
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
+  box-shadow: var(--dsw-elevation-prominent);
+  color: var(--dsw-alias-label-primary);
+  font-size: 13px;
+  line-height: 20px;
+  /* Programmatic focus makes Escape work from the surface itself; the ring
+   * would otherwise outline the whole card before any row is focused. */
+  outline: none;
+}
+
+.heading {
+  padding: 6px 8px 4px;
+  overflow: hidden;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+  line-height: 18px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.separator {
+  height: 0.5px;
+  margin: 3px 2px;
+  background: var(--dsw-alias-border-l2);
+}
+
+.item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--dsw-radius-md);
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-primary);
+  text-align: left;
+  cursor: pointer;
+}
+
+/* Arrow/Tab focus keeps the hover fill instead of the browser ring, matching
+ * the shared menu cell. */
+.item:focus-visible {
+  background: var(--dsw-alias-interactive-bg-hover);
+  outline: none;
+}
+
+.itemIcon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  color: var(--dsw-alias-menu-icon);
+}
+
+.itemIcon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.danger {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.danger .itemIcon {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.danger:focus-visible {
+  background: var(--dsw-alias-interactive-bg-hover-danger);
+  outline: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .item:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+
+  .danger:hover {
+    background: var(--dsw-alias-interactive-bg-hover-danger);
+  }
+}

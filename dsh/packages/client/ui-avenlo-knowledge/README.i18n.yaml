@@ -1,0 +1,43 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/client/ui-avenlo-knowledge/README.md
+/:
+  en: bc4238dac7f064a8
+  zh: 1fe1678872e39734
+/deepseek-ai-dsh-client-ui-avenlo-knowledge:
+  en: 7f08a379a4152b95
+  zh: 1d1702469f4ebe7c
+/deepseek-ai-dsh-client-ui-avenlo-knowledge/summary:
+  en: acf6cbe950f035cb
+  zh: 4939fee8e94f981a
+/deepseek-ai-dsh-client-ui-avenlo-knowledge/table-of-contents:
+  en: e39f140d4ec5451d
+  zh: bdb4dd25025d9b30
+/deepseek-ai-dsh-client-ui-avenlo-knowledge/header-status-and-manual-sync:
+  en: b74aa960fb098d2a
+  zh: 8bb29dce14f86e38
+/deepseek-ai-dsh-client-ui-avenlo-knowledge/workspace-settings:
+  en: 66f537f464e366ac
+  zh: 4862bfc277518487
+/deepseek-ai-dsh-client-ui-avenlo-knowledge/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-client-ui-avenlo-knowledge/model-experience/pure-human-status-surface:
+  en: 396e42218ea23188
+  zh: dcf4561f587b59e9
+/deepseek-ai-dsh-client-ui-avenlo-knowledge/model-experience/pure-human-status-surface/what-the-model-sees:
+  en: 25e747197bafa1b8
+  zh: d62a2ef9e5ca14e0
+/deepseek-ai-dsh-client-ui-avenlo-knowledge/model-experience/pure-human-status-surface/token-effect:
+  en: 115e717ef219a69b
+  zh: 668acaca84ea6569
+/deepseek-ai-dsh-client-ui-avenlo-knowledge/model-experience/pure-human-status-surface/kv-cache-effect:
+  en: 8ff2320afb01bfe4
+  zh: 8fd2837c93b3a995
+/deepseek-ai-dsh-client-ui-avenlo-knowledge/known-limitations-and-deferred-work:
+  en: 061e7391c3fad49b
+  zh: 790692447f1680b8
+/deepseek-ai-dsh-client-ui-avenlo-knowledge/known-limitations-and-deferred-work/dev-note:
+  en: e67f633dc6fe7773
+  zh: 3bb0c20c93f16f98

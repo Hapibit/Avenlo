@@ -1,4 +1,4 @@
-/** Composer submission vocabulary shared by the input and settings domains. */
+/** Composer submission modes and their shared delivery policy. */
 
 import type { BusyEnterBehavior } from '../../submission-settings.ts'
 
@@ -9,6 +9,27 @@ export type InputSubmitMode = BusyEnterBehavior
 
 /** Keyboard gesture whose delivery mode the submission policy resolves. */
 export type ComposerSubmitGesture = 'enter' | 'accelerated'
+
+/**
+ * Resolve the delivery mode used by the editor and composer controls. Plain
+ * Enter and the Send button use the same gesture. AgentLoop handles delivery
+ * if the steer window closes before the request arrives.
+ * @param preferred - live busy-Enter preference.
+ * @param running - whether the addressed agent is busy.
+ * @param gesture - plain Enter or the Cmd/Ctrl-accelerated chord.
+ * @param steeringAvailable - whether the session transport supports steering.
+ * @returns Queue outside steer-capable busy state, the preferred mode for Enter, or its opposite for accelerated Enter.
+ */
+export function resolveSubmitMode(
+  preferred: BusyEnterBehavior,
+  running: boolean,
+  gesture: ComposerSubmitGesture,
+  steeringAvailable: boolean,
+): InputSubmitMode {
+  if (!running || !steeringAvailable) return 'queue'
+  if (gesture === 'enter') return preferred
+  return preferred === 'queue' ? 'steer' : 'queue'
+}
 
 /** Session facts captured when a message submission starts, before asynchronous command arbitration. */
 export interface MessageSubmissionState {

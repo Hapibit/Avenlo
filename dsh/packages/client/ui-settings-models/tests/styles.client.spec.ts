@@ -52,8 +52,9 @@ describe('ModelsSection theme styles', () => {
     expect((bare.match(/\}/g) ?? []).length).toBe((bare.match(/\{/g) ?? []).length)
   })
 
-  it('uses the shared settings card material around the nested editor', () => {
-    expect(block('.editor')).toContain('background: var(--dsw-alias-bg-module-platform)')
+  it('uses the shared settings card material and a hairline divider for the inline editor', () => {
+    expect(block('.editor')).toContain('border-top: 0.5px solid var(--dsw-alias-border-l2)')
+    expect(block('.editor')).not.toContain('background:')
     expect(block('.rowCard')).toContain('border: 0.5px solid var(--dsw-alias-settings-card-stroke)')
     expect(block('.rowCard')).toContain('background: var(--dsw-alias-settings-card-fill)')
   })

@@ -67,6 +67,8 @@ Initial reads and renderer preparation, including Office conversion, share a cen
 
 A leading YAML frontmatter block, opened by `---` on the first line and closed by `---` or `...`, renders above the Markdown body as a key/value list. String values show their resolved text, including folded and multiline strings; other scalars, lists, mappings, and aliases keep their authored YAML. Invalid YAML and non-mapping documents show the block verbatim, and a block without content shows nothing. An unterminated block remains Markdown. The YAML parser loads in the package-local `client.frontmatter-fields.js` chunk only when a document has frontmatter; the verbatim block stands in while it loads or if it fails to load. The source file is unchanged.
 
+`documentPreviews.renderPdfOriginalPage` accepts authorized PDF bytes, a one-based physical page and a canvas. It loads the same PDF.js chunk as the document tab and releases the document and Worker after rendering or cancellation.
+
 <a id="excel-preview"></a>
 ## Excel preview
 

@@ -12,6 +12,8 @@ export function analyticsMode(id: string): AnalyticsPreset | 'other' | undefined
     case 'ptc': return 'ptc'
     case 'minimal': return 'minimal'
     case 'standard': return 'standard'
+    // `AnalyticsPreset` currently covers only creator / ptc / minimal / standard.
+    case 'super-agent': return 'other'
     default: return 'other'
   }
 }

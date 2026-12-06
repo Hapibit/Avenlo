@@ -129,6 +129,14 @@ export type ConnectionAdmission =
   }
   | { readonly rejection: 401 | 403 | 409 }
 
+declare const browserHttpRpcTicketBrand: unique symbol
+
+/** Opaque, single-use proof for one authenticated browser HTTP RPC. */
+export type BrowserHttpRpcTicket = { readonly [browserHttpRpcTicketBrand]: true }
+
+/** Recheck the lifetime of an already claimed browser HTTP RPC. */
+export type BrowserHttpRpcLease = () => boolean
+
 /**
  * Handler invoked after Connection has decoded the transport envelope.
  * `peer` is the Peer the carrier admitted or the in-process caller supplied.
@@ -138,6 +146,7 @@ export type ConnectionRpcHandler = (
   payload: unknown,
   signal: AbortSignal,
   peer: PeerScope,
+  browserTicket?: BrowserHttpRpcTicket,
 ) => Promise<ConnectionRpcHandlerResult>
 
 /** Synchronous ownership test for one endpoint on a shared RPC channel. */
@@ -210,6 +219,24 @@ export interface HostConnectionHandle {
   readonly fetch: HostConnectionFetch
   /** The owner Peer every authenticated browser connection shares. */
   readonly browserPeer: PeerScope
+
+  /**
+   * Consume one browser HTTP RPC ticket for its exact dispatch values.
+   * Providers that do not admit authenticated browser HTTP RPC calls may omit this operation.
+   * @param ticket - opaque ticket delivered to the RPC handler.
+   * @param endpoint - decoded RPC endpoint.
+   * @param payload - exact decoded RPC payload.
+   * @param signal - the Fetch request's cancellation signal.
+   * @param peer - the Peer selected by HTTP authentication.
+   * @returns A lifetime check when the ticket was valid, otherwise undefined.
+   */
+  claimBrowserHttpRpc?(
+    ticket: BrowserHttpRpcTicket,
+    endpoint: string,
+    payload: unknown,
+    signal: AbortSignal,
+    peer: PeerScope,
+  ): BrowserHttpRpcLease | undefined
 
   /**
    * Whether this deployment accepts authorities beyond loopback: true only

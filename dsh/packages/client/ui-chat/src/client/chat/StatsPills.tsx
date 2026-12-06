@@ -147,8 +147,10 @@ function joined(first: string, second: string | null): ReactNode {
   return (
     <>
       {first}
-      <span className={css.sep} aria-hidden>·</span>
-      {second}
+      <span className={css.secondary}>
+        <span className={css.sep} aria-hidden>·</span>
+        {second}
+      </span>
     </>
   )
 }

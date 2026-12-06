@@ -1,0 +1,91 @@
+/** Plain authenticated owner callbacks; generated Remote imports stay at the browser entry. */
+import type { PetAsset, PetCustomAppearance, PetImportFile, PetPlacement, PetUpdate, PetView, PlaybackRecord } from '@deepseek-ai/dsh-avenlo-pet/types'
+import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
+
+/** 最近一次启动招呼的脱敏阶段，不携带台词或提供方错误。 */
+export type StartupGreetingStatus = 'selected' | 'displayed' | 'expired' | 'skipped' | 'synthesis' | 'audioReady' | 'playback' | 'completed' | 'cancelled' | 'synthesisFailed' | 'playbackFailed'
+
+/** Only human settings and command writes are exposed to the control page. */
+export interface PetPageActions {
+  configure(this: void, update: PetUpdate, expectedRevision: number, signal: AbortSignal): Promise<PetView>
+  importAppearance(
+    this: void, manifestJson: string, files: PetImportFile[], expectedRevision: number, signal: AbortSignal,
+  ): Promise<PetView>
+  play(this: void, name: string, appearanceRevision: number, signal: AbortSignal): Promise<PlaybackRecord>
+  stop(this: void, signal: AbortSignal): Promise<PlaybackRecord | null>
+}
+
+/** Settings list fields published by the owner for each pet. */
+export interface PetCollectionView {
+  revision: number
+  pets: { petId: string; name: string; placement: PetPlacement }[]
+}
+
+/** A pet identity and its view from one atomic owner frame. */
+export interface SelectedPetView { petId: string; view: PetView }
+/** Whether the collection is unavailable, loading, ready, or interrupted. */
+export type PetCollectionStatus = 'legacy' | 'loading' | 'ready' | 'failed'
+
+/** Transient carrier failure is registrant-private; all business data stays in the owner resource. */
+export interface PetPageInjected extends PetPageActions {
+  previewStartupGreeting(this: void, text: string, signal: AbortSignal, petId: string): Promise<void>
+  desktopAvailable: boolean
+  isWebCarrier?: boolean
+  listCustomAppearances?(this: void, signal: AbortSignal): Promise<PetCustomAppearance[]>
+  removeCustomAppearance?(this: void, id: string, version: string, signal: AbortSignal): Promise<void>
+  /** 为指定宠物准备内置动作，等待渲染器确认。 */
+  importBuiltinPetAppearance(this: void, petId: string, expectedRevision: number, signal: AbortSignal): Promise<PetView>
+  /** 读取指定宠物当前形象的动作素材，调用方负责取消。 */
+  previewAsset(this: void, petId: string, id: string, version: string, name: string, signal: AbortSignal): Promise<PetAsset>
+  selectPet(this: void, petId: string): void
+  retryCollection(this: void): void
+  addPet(this: void, templatePetId: string, name: string, expectedRevision: number, signal: AbortSignal): Promise<{ petId: string }>
+  removePet(this: void, petId: string, expectedRevision: number, signal: AbortSignal): Promise<void>
+  configurePet(this: void, petId: string, update: PetUpdate, expectedRevision: number, signal: AbortSignal): Promise<PetView>
+  importPetAppearance(
+    this: void, petId: string, manifestJson: string, files: PetImportFile[], expectedRevision: number, signal: AbortSignal,
+  ): Promise<PetView>
+  playPet(this: void, petId: string, name: string, appearanceRevision: number, signal: AbortSignal): Promise<PlaybackRecord>
+  stopPet(this: void, petId: string, signal: AbortSignal): Promise<PlaybackRecord | null>
+  setProactiveSettings?(
+    this: void,
+    request: {
+      readonly petId?: string | undefined
+      readonly enabled?: boolean | undefined
+      readonly vibePreset?: 'focus-silent' | 'quiet-companion' | 'normal-buddy' | 'chatty-clingy' | undefined
+      readonly ambientSightEnabled?: boolean | undefined
+      readonly voiceEnabled?: boolean | undefined
+      readonly voiceHotkey?: string | undefined
+      readonly desktopWatchEnabled?: boolean | undefined
+      readonly warehouseDir?: string | undefined
+      readonly edgePeekEnabled?: boolean | undefined
+      readonly windowSupervisorEnabled?: boolean | undefined
+    },
+    signal: AbortSignal,
+  ): Promise<{
+    readonly ok: boolean
+    readonly enabled?: boolean | undefined
+    readonly vibePreset?: 'focus-silent' | 'quiet-companion' | 'normal-buddy' | 'chatty-clingy' | undefined
+    readonly ambientSightEnabled?: boolean | undefined
+    readonly voiceEnabled?: boolean | undefined
+    readonly voiceHotkey?: string | undefined
+    readonly desktopWatchEnabled?: boolean | undefined
+    readonly warehouseDir?: string | undefined
+    readonly edgePeekEnabled?: boolean | undefined
+    readonly windowSupervisorEnabled?: boolean | undefined
+    readonly dailyTurnsUsed: number
+    readonly dailyTokensUsed: number
+    readonly dailyMaxTurns: number
+    readonly dailyMaxTokens: number
+  }>
+  /** Optional host-projected companion name for opt-in pet naming sync. */
+  companionName?: ObservableSnapshot<string | undefined>
+  hooks: {
+    startupGreetingStatus: ObservableSnapshot<Readonly<Record<string, StartupGreetingStatus>> >
+    desktopError: ObservableSnapshot<boolean>
+    petView: ObservableSnapshot<PetView | undefined>
+    petCollection: ObservableSnapshot<PetCollectionView | undefined>
+    collectionStatus: ObservableSnapshot<PetCollectionStatus>
+    selectedPet: ObservableSnapshot<SelectedPetView | undefined>
+  }
+}

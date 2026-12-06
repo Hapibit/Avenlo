@@ -124,4 +124,41 @@ describe('PlanChip', () => {
     view.unmount()
     expect(() => { reject(new Error('late')) }).not.toThrow()
   })
+
+  it('renders a disabled inherited-restriction chip for parent-owned plan mode and clears on parent exit', async () => {
+    const exitPlanMode = vi.fn(() => Promise.resolve<string | null>(null))
+    const { store } = setup(
+      { active: false, pending: false, effectiveActive: true, inheritedActive: true },
+      exitPlanMode,
+    )
+    const inheritedChip = screen.getByRole('button', { name: '继承自父会话的计划只读限制生效中' }) as HTMLButtonElement
+    expect(inheritedChip.textContent).toBe('计划')
+    expect(inheritedChip.disabled).toBe(true)
+    expect(inheritedChip.getAttribute('title')).toBe('当前继承自父会话的计划模式只读限制，请在父会话中关闭（/plan off）')
+
+    fireEvent.click(inheritedChip)
+    expect(exitPlanMode).not.toHaveBeenCalled()
+
+    store.set({ value: { active: false, pending: false, effectiveActive: false, inheritedActive: false } })
+    await waitFor(() => {
+      expect(screen.queryByRole('button')).toBeNull()
+    })
+  })
+
+  it('keeps exit enabled when child also selected its own plan mode while parent is planning', async () => {
+    const exitPlanMode = vi.fn(() => Promise.resolve<string | null>(null))
+    const { store } = setup(
+      { active: true, pending: false, effectiveActive: true, inheritedActive: true },
+      exitPlanMode,
+    )
+    const ownAndInherited = chip() as HTMLButtonElement
+    expect(ownAndInherited.disabled).toBe(false)
+    fireEvent.click(ownAndInherited)
+    expect(exitPlanMode).toHaveBeenCalledTimes(1)
+
+    // Child's own plan mode exited, but parent's inherited restriction still holds.
+    store.set({ value: { active: false, pending: false, effectiveActive: true, inheritedActive: true } })
+    const inheritedOnly = await screen.findByRole('button', { name: '继承自父会话的计划只读限制生效中' }) as HTMLButtonElement
+    expect(inheritedOnly.disabled).toBe(true)
+  })
 })

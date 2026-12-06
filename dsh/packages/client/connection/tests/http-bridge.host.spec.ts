@@ -215,4 +215,51 @@ describe('HTTP bridge abort', () => {
     expect(headers).toMatchObject({ connection: 'close' })
     expect(destroyed).toEqual([true])
   })
+
+  it('ignores trailing chunks without ERR_INVALID_STATE when a streaming body is cancelled mid-upload', async () => {
+    const destroyed: true[] = []
+    const request = new Readable({ read() {} }) as IncomingMessage
+    Object.assign(request, {
+      url: '/api/avenlo/knowledge/upload?workspaceId=w1&name=big.pdf',
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream' },
+      destroy: () => { destroyed.push(true) },
+    })
+    let status: number | undefined
+    let headers: unknown
+    const responseBytes: Uint8Array[] = []
+    const response: ServerResponse = Object.assign(new EventEmitter(), {
+      writableEnded: false,
+      writeHead(code: number, values?: unknown) { status = code; headers = values; return this },
+      write(chunk: Uint8Array) { responseBytes.push(chunk); return true },
+      end(this: { writableEnded: boolean }) { this.writableEnded = true; return this },
+    }) as never
+
+    let readerRef: ReadableStreamDefaultReader<Uint8Array> | undefined
+    const pending = bridge(request, response, {
+      requestBodyMode: () => 'streaming',
+      fetch: async (input) => {
+        if (input.body === null) throw new Error('missing body')
+        readerRef = input.body.getReader()
+        const first = await readerRef.read()
+        expect(first.value).toEqual(Uint8Array.of(1, 2))
+        await readerRef.cancel()
+        readerRef.releaseLock()
+        request.push(Buffer.from([3, 4]))
+        queueMicrotask(() => { request.push(Buffer.from([5, 6])) })
+        return Response.json({ ok: false, error: { code: 'knowledge/file-too-large' } })
+      },
+    }, PEER, 1)
+
+    request.push(Buffer.from([1, 2]))
+    await pending
+    await new Promise((resolve) => { setTimeout(resolve, 10) })
+    expect(status).toBe(200)
+    expect(headers).toMatchObject({ connection: 'close' })
+    expect(JSON.parse(Buffer.concat(responseBytes).toString())).toEqual({
+      ok: false,
+      error: { code: 'knowledge/file-too-large' },
+    })
+    expect(destroyed).toEqual([true])
+  })
 })

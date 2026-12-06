@@ -1,0 +1,43 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/client/ui-avenlo-explain/README.md
+/:
+  en: 0d4caa6ce93ea3e8
+  zh: 13e4cdb9dcd44d91
+/deepseek-ai-dsh-client-ui-avenlo-explain:
+  en: d7cbc66e4667cbba
+  zh: f5dd7576ac225268
+/deepseek-ai-dsh-client-ui-avenlo-explain/summary:
+  en: 6137958e6ea9b84c
+  zh: b2764c337c103523
+/deepseek-ai-dsh-client-ui-avenlo-explain/table-of-contents:
+  en: 6fe8747712fbd75c
+  zh: 66de856f0037a66e
+/deepseek-ai-dsh-client-ui-avenlo-explain/sandbox-isolation-and-composer-bridge:
+  en: c3e91f169a3626a0
+  zh: 6aa7cc543d325da2
+/deepseek-ai-dsh-client-ui-avenlo-explain/source-reuse:
+  en: 1274b795c4f5e256
+  zh: 5403a2f9d42fc69c
+/deepseek-ai-dsh-client-ui-avenlo-explain/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-client-ui-avenlo-explain/model-experience/interactive-follow-up-drafting:
+  en: 32844788efb0b5d2
+  zh: dc226e915f650ea1
+/deepseek-ai-dsh-client-ui-avenlo-explain/model-experience/interactive-follow-up-drafting/what-the-model-sees:
+  en: 927b33a81100e4cf
+  zh: 3f54aac959a42415
+/deepseek-ai-dsh-client-ui-avenlo-explain/model-experience/interactive-follow-up-drafting/token-effect:
+  en: 3789a7cf2d57d86e
+  zh: 5be32d0f6abcc303
+/deepseek-ai-dsh-client-ui-avenlo-explain/model-experience/interactive-follow-up-drafting/kv-cache-effect:
+  en: 40939f9e99c1d454
+  zh: 10bc93f2c385cb41
+/deepseek-ai-dsh-client-ui-avenlo-explain/known-limitations-and-deferred-work:
+  en: 986547df0659e917
+  zh: 9c6773edc063c09b
+/deepseek-ai-dsh-client-ui-avenlo-explain/known-limitations-and-deferred-work/dev-note:
+  en: e67f633dc6fe7773
+  zh: 3bb0c20c93f16f98

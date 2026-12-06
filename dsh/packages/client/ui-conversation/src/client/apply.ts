@@ -31,8 +31,14 @@ import { ConversationController, UnsupportedImageMediaTypeError, isImageMediaTyp
 import type { IConversation } from './service.ts'
 import { ComposerBlockRegistry } from './input/blocks.ts'
 import type { ComposerBlock } from './contract/composer-blocks.ts'
+import type { ComposerVoiceControls } from './contract/composer-voice-controls.ts'
 import { InputHub } from './input/hub.ts'
 import { ComposerSubmissionPolicy } from './input/submission-policy.ts'
+import { DraftEditor } from './input/editor/DraftEditor.tsx'
+import {
+  focusDraftEditor, installDraftFilePicker, installDraftKeymap, installDraftWheel,
+  keepDraftFocus, revealDraftSelection,
+} from './input/editor/view-binding.ts'
 import { queueDockEntry } from './queue/QueueDock.tsx'
 import { EnterBehaviorRow } from './settings/EnterBehaviorRow.tsx'
 import type { EnterBehaviorRowInjected } from './settings/EnterBehaviorRow.tsx'
@@ -41,13 +47,25 @@ import { ConversationContent } from './skeleton/ConversationContent.tsx'
 import { ConversationPanel } from './skeleton/ConversationPanel.tsx'
 import { ConversationHeader } from './skeleton/ConversationHeader.tsx'
 import { ConversationSession, ConversationSessionHeader } from './skeleton/ConversationSession.tsx'
-import { InputBar } from './skeleton/InputBar.tsx'
+import { createInputBar } from './skeleton/InputBar.tsx'
 import { todoDockEntry } from './skeleton/TodoPanel.tsx'
 import { installStopShortcut } from './stop-shortcut.ts'
 import { TRAJECTORY_VIEW_ID, resolveActiveView } from './view-selection.ts'
 import { createViewPins } from './view-pins.ts'
 import { en, NS, zh, type ConversationKey } from './locales.ts'
+import {
+  installKnowledgeStatusBridge,
+  SESSION_AGGREGATE_TARGET,
+  sessionAggregateDefinition,
+  sessionAggregateViewDefinition,
+} from './session-aggregate-definition.ts'
 import { CONVERSATION_SETTINGS_NAMESPACE, type ConversationSettings } from '../submission-settings.ts'
+
+/** Composer slot component assembled with the package's draft editor and DOM bindings. */
+export const ComposerBar = createInputBar({
+  DraftEditor, focusDraftEditor, installDraftFilePicker, installDraftKeymap, installDraftWheel,
+  keepDraftFocus, revealDraftSelection,
+})
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
@@ -89,6 +107,10 @@ const ABSENT_LEXICON = {
 }
 const ABSENT_MENU_LAUNCHER = {
   getSnapshot: (): string | null => null,
+  subscribe: () => () => {},
+}
+const INACTIVE_VOICE = {
+  getSnapshot: () => false,
   subscribe: () => () => {},
 }
 const EMPTY_FILE_UPLOADS: DraftFileUploads = {}
@@ -163,6 +185,9 @@ export function apply(ctx: Context, config: Config = Config({})): void {
   uiConversation.userText.register(sessionReferenceRule)
   uiConversation.userText.register(collapseWhitespaceRule)
   uiConversation.userText.register(trimWhitespaceRule)
+  uiConversation.events.register(sessionAggregateDefinition)
+  uiConversation.views.register(sessionAggregateViewDefinition)
+  ctx.effect(() => installKnowledgeStatusBridge(), 'ui-conversation: knowledge status bridge')
   slots.registerFactory({
     name: 'conversation.user.text',
     scope: 'session',
@@ -298,6 +323,23 @@ export function apply(ctx: Context, config: Config = Config({})): void {
     }, 'ui-conversation: fixed stop reference')
   })
 
+  let voiceControls: ComposerVoiceControls | undefined
+  const voiceRevision = createSnapshotStore(0)
+  const refreshVoice = () => { voiceRevision.set(voiceRevision.getSnapshot() + 1) }
+  ctx.inject(['composerVoiceControls'], (scope) => {
+    scope.effect(() => {
+      const controls = scope.composerVoiceControls
+      const unsubscribe = controls.subscribe(refreshVoice)
+      voiceControls = controls
+      refreshVoice()
+      return () => {
+        voiceControls = undefined
+        unsubscribe()
+        refreshVoice()
+      }
+    }, 'ui-conversation: composer voice controls')
+  })
+
   const inputHub = new InputHub(ctx, t)
   const composerBlocks = new ComposerBlockRegistry()
 
@@ -321,6 +363,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
       trackBinding(binding)
       const shell = inputHub.shellFor(binding)
       const conversation = uiConversation.binding(binding)
+      conversation.activate(SESSION_AGGREGATE_TARGET)
       restoreView(binding.sessionId)
       return {
         hooks: {
@@ -477,6 +520,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
           retryFileUpload: undefined,
           toggleCommandMenu: undefined,
           stop: undefined,
+          hangUpVoice: undefined,
           hooks: {
             stopShortcut,
             busyEnter: submissionPolicy.busyEnter,
@@ -484,6 +528,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
             notices: ABSENT_NOTICES,
             lexicon: ABSENT_LEXICON,
             menuLauncher: ABSENT_MENU_LAUNCHER,
+            voiceActive: INACTIVE_VOICE,
           },
         }
       }
@@ -553,6 +598,10 @@ export function apply(ctx: Context, config: Config = Config({})): void {
             })
           },
         stop: () => { stop(sessionId) },
+        hangUpVoice: async () => {
+          const controls = voiceControls
+          if (controls?.isActive(sessionId)) await controls.hangUp(sessionId)
+        },
         hooks: {
           stopShortcut,
           busyEnter: submissionPolicy.busyEnter,
@@ -560,10 +609,14 @@ export function apply(ctx: Context, config: Config = Config({})): void {
           notices: shell.notices,
           lexicon: shell.lexicon,
           menuLauncher: inputTriggers?.launcher ?? ABSENT_MENU_LAUNCHER,
+          voiceActive: {
+            getSnapshot: () => voiceControls?.isActive(sessionId) ?? false,
+            subscribe: listener => voiceRevision.subscribe(listener),
+          },
         },
       }
     },
-  }, InputBar)
+  }, ComposerBar)
 
   slots.inject('main', function* () {
     yield slots.register({

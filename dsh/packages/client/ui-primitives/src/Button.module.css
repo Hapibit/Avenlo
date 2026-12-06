@@ -4,68 +4,109 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
+  gap: 5px;
   border: none;
-  border-radius: var(--dsw-radius-md);
+  border-radius: var(--dsw-radius-sm);
   cursor: pointer;
-  font-size: 14px;
-  line-height: 22px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
   color: var(--dsw-alias-label-primary);
   background: transparent;
   padding: 0 14px;
+  transition:
+    background-color 140ms ease-out,
+    border-color 140ms ease-out,
+    box-shadow 140ms ease-out,
+    color 140ms ease-out,
+    transform 100ms ease-out;
+}
+
+.button:active:not(:disabled) {
+  transform: scale(0.98);
 }
 
 .button:disabled {
   cursor: not-allowed;
-  opacity: 0.4;
+  opacity: 0.54;
 }
 
 .md {
-  height: 36px;
+  height: 34px;
 }
 
 /* Compact controls retain their dimensions across filled and outlined variants. */
 .sm {
-  height: 28px;
+  height: 30px;
   font-size: 12px;
   line-height: 18px;
-  padding: 0 10px;
+  padding: 0 12px;
   border-radius: var(--dsw-radius-sm);
 }
 
 .primary {
-  background: var(--dsw-alias-button-primary-fill);
+  background: var(--avenlo-gradient-primary, var(--dsw-alias-button-primary-fill));
   color: var(--dsw-alias-label-primary-foreground);
 }
 
-.primary:hover:not(:disabled) {
-  background: var(--dsw-alias-button-primary-hover);
+.primary:disabled {
+  background: var(--dsw-alias-settings-well-fill, var(--dsw-alias-button-primary-dimmed));
+  color: var(--dsw-alias-label-tertiary);
+  opacity: 1;
 }
 
-.ghost:hover:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-hover);
+@media (hover: hover) and (pointer: fine) {
+  .primary:hover:not(:disabled) {
+    background: var(--avenlo-gradient-primary-hover, var(--dsw-alias-button-primary-hover));
+    box-shadow: 0 4px 12px rgba(232, 39, 123, 0.22);
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ghost:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
 }
 
 .ghost:active:not(:disabled) {
   background: var(--dsw-alias-interactive-bg-active);
 }
 
-/* Outlined actions use the same neutral stroke as settings links. */
+/* Outlined actions use the refined control stroke and inherit their host surface. */
 .outline {
-  border: 0.5px solid var(--dsw-alias-border-l3);
+  border: 0.5px solid var(--dsw-alias-settings-input-stroke, var(--dsw-alias-border-l3));
   background: transparent;
 }
 
-.outline:hover:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-hover);
+.outline:disabled {
+  color: var(--dsw-alias-label-tertiary);
+  opacity: 0.82;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .outline:hover:not(:disabled) {
+    border-color: var(--dsw-alias-border-l4);
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
 }
 
 .toolbar {
   background: var(--dsw-alias-button-tool-bar-fill);
 }
 
-.toolbar:hover:not(:disabled) {
-  background: var(--dsw-alias-button-tool-bar-hover);
+@media (hover: hover) and (pointer: fine) {
+  .toolbar:hover:not(:disabled) {
+    background: var(--dsw-alias-button-tool-bar-hover);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .button {
+    transition: none;
+  }
+  .button:active:not(:disabled) {
+    transform: none;
+  }
 }
 
 .icon {

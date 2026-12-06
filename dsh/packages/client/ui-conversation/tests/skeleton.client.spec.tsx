@@ -28,7 +28,7 @@ import { conversationPhase } from '../src/client/contract/snapshot.ts'
 import { HeroShell } from '../src/client/skeleton/EmptyHero.tsx'
 import type { HeroShellProps } from '../src/client/skeleton/EmptyHero.tsx'
 import './control-row-dom.ts'
-import { InputBar } from '../src/client/skeleton/InputBar.tsx'
+import { ComposerBar as InputBar } from '../src/client/apply.ts'
 import type { InputBarProps } from '../src/client/skeleton/InputBar.tsx'
 import type {
   ComposerBarOwnerProps, ConversationContentInputProps, ConversationContentProps,
@@ -310,6 +310,8 @@ function mount(
           toggleCommandMenu={vi.fn()}
           useBusyEnter={bindSnapshotSelector(createSnapshotStore<'queue' | 'steer'>('queue'))}
           useStopShortcut={bindSnapshotSelector(createSnapshotStore<readonly string[]>([]))}
+          useVoiceActive={select => select(false)}
+          hangUpVoice={undefined}
           useNotices={bindSnapshotSelector(wiring.notices)}
           useLexicon={bindSnapshotSelector(wiring.lexicon)}
           useMenuLauncher={bindSnapshotSelector(createSnapshotStore<string | null>(null))}
@@ -412,7 +414,8 @@ describe('Hero chrome', () => {
     const renderSlot = vi.fn<HeroShellProps['renderSlot']>(() => null)
     const view = render(<HeroShell t={makeTranslate(en, commonEn)} renderSlot={renderSlot} />)
     expect(view.getByText('Into the Unknown')).toBeTruthy()
-    expect(view.getByText('Preview')).toBeTruthy()
+    // Avenlo: Preview badge is intentionally removed on the blank-session hero.
+    expect(view.queryByText('Preview')).toBeNull()
     expect(renderSlot).toHaveBeenCalledOnce()
     expect(renderSlot.mock.calls[0]?.[0]).toBe('conversation.hero.brand.mark')
     const brandMarkOwner = renderSlot.mock.calls[0]?.[1]
@@ -422,6 +425,21 @@ describe('Hero chrome', () => {
     expect(brandMarkOwner.size).toBe(34)
     expect(brandMarkOwner.className).toBeTypeOf('string')
     expect(renderSlot.mock.calls[0]?.[2]?.fallback).toBeTruthy()
+  })
+
+  it('renders the Avenlo geometric fallback mark and animates on hover when motion is allowed', () => {
+    vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: true })))
+    const view = render(<HeroShell
+      t={makeTranslate(en, commonEn)}
+      renderSlot={((_key: string, _owner: unknown, opts?: { fallback?: ReactNode }) => opts?.fallback ?? null) as HeroShellProps['renderSlot']}
+    />)
+    const svg = view.container.querySelector('svg')!
+    expect(svg.getAttribute('width')).toBe('34')
+    expect(svg.querySelector('animate')).toBeNull()
+    fireEvent.mouseEnter(svg.parentElement!)
+    expect(svg.querySelector('animate')).not.toBeNull()
+    fireEvent.mouseLeave(svg.parentElement!)
+    expect(svg.querySelector('animate')).toBeNull()
   })
 })
 
@@ -576,7 +594,8 @@ describe('ConversationRoot resident composer', () => {
     expect(b.slotCalls).not.toContain('conversation.session.header.utilities')
     expect(b.slotCalls).not.toContain('conversation.session.header.actions')
     expect(b.view.getByText('探索未至之境')).toBeTruthy()
-    expect(b.view.getByText('预览版')).toBeTruthy()
+    // Avenlo: Preview badge is intentionally removed on the blank-session hero.
+    expect(b.view.queryByText('预览版')).toBeNull()
     expect(b.view.queryByTestId('view-chat')).toBeNull()
     // The same machine-backed textarea is live in the hero, and the
     // persistence mirror stays bound (ConversationSession mounts chrome-hidden
@@ -823,7 +842,9 @@ describe('ConversationRoot resident composer', () => {
     const b = mount(sessionSnapshotOf(), undefined, undefined, { viewTabs, entryActions: true })
     expect(within(b.view.getByRole('tablist')).getAllByRole('tab').map(tab => tab.textContent))
       .toEqual(viewTabs.map(tab => tab.label))
-    fireEvent.click(b.view.getByRole('button', { name: zh['session.moreViews'] }))
+    const more = b.view.getByRole('button', { name: zh['session.moreViews'] })
+    expect(more.getAttribute('data-views-more-mode')).toBe('add')
+    fireEvent.click(more)
     expect(b.actionsOwner().entries).toEqual([])
   })
 
@@ -842,6 +863,7 @@ describe('ConversationRoot resident composer', () => {
   it('hands the More menu the non-Chat Views with their pin state and this Session\'s selection', () => {
     const b = mount(sessionSnapshotOf(), undefined, undefined, { unpinnedViews: ['trajectory'], entryActions: true })
     const more = b.view.getByRole('button', { name: zh['session.moreViews'] })
+    expect(more.getAttribute('data-views-more-mode')).toBe('overflow')
     fireEvent.click(more)
     expect(more.getAttribute('aria-expanded')).toBe('true')
     expect(within(b.view.getByRole('menu')).getByRole('menuitem', { name: 'Header view action' })).toBeTruthy()

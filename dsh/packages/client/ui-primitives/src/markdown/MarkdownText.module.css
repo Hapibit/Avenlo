@@ -286,7 +286,6 @@
 
 .imageAlt {
   color: var(--dsw-alias-label-tertiary);
-  font-style: italic;
 }
 
 .image {
@@ -464,4 +463,30 @@
   color: var(--dsw-alias-label-secondary);
   font-size: 12px;
   line-height: 18px;
+}
+.mermaidFigure {
+  display: grid;
+  place-items: center;
+  margin: 0;
+  padding: 16px;
+  overflow: auto;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+}
+
+.mermaidImage {
+  display: block;
+  max-inline-size: 100%;
+  block-size: auto;
+}
+
+:global(body[data-ds-dark-theme]) .mermaidImage {
+  filter: invert(0.92) hue-rotate(180deg);
+}
+
+.mermaidNotice {
+  margin-block-end: 6px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
 }

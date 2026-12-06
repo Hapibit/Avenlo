@@ -28,6 +28,7 @@ vi.mock('../../../../apps/desktop/src/preload-mandatory-overlay.ts', () => ({ in
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); desktopIpc.invoke.mockReset(); desktopIpc.on.mockReset() })
 
 const HOLES = ['conversation.hero.workspace.directoryFlow', 'sidebar.workspaces.directoryFlow'] as const
+const HEADER_HOLE = 'conversation.session.header.directoryFlow'
 
 async function bench() {
   const ctx = new Context()
@@ -51,6 +52,19 @@ function owner(overrides: Partial<DirectoryFlowOwnerProps> = {}): DirectoryFlowO
 }
 
 describe('directory-picker-native client half', () => {
+  it('fills a Session header occurrence independently of the workspace flows and releases it on disposal', async () => {
+    const b = await bench()
+    const declareHeader = b.slots.register({
+      name: 'root', children: { [HEADER_HOLE]: { kind: 'single', scope: 'root' } },
+    } as never, () => null)
+    const fiber = b.ctx.plugin({ inject: [...inject], apply })
+    await fiber.await()
+    expect(b.slots.entries(HEADER_HOLE).map(entry => entry.component)).toEqual([NativeDirectoryFlow])
+    await fiber.dispose()
+    expect(b.slots.entries(HEADER_HOLE)).toHaveLength(0)
+    declareHeader()
+  })
+
   it('declares the services it drives', () => {
     expect(inject).toEqual(['slots', 'uiWorkspace'])
   })

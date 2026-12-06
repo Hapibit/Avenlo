@@ -1,0 +1,40 @@
+.summary {
+  margin-left: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: inherit;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.stateText {
+  flex-shrink: 0;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.widgetTitle {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.inspectBtn {
+  flex-shrink: 0;
+  border: 0;
+  padding: 0 4px;
+  background: transparent;
+  color: var(--dsw-alias-link);
+  font: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  cursor: pointer;
+}
+
+.inspectBtn:focus-visible {
+  outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+  border-radius: var(--dsw-radius-xs, 4px);
+}

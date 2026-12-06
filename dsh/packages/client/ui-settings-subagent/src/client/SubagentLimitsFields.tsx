@@ -46,7 +46,15 @@ export function SubagentLimitsFields(props: SubagentLimitsFieldsProps) {
         </div>
         <div className={css.limit}>
           <SettingsValueField id="plugin-config-subagent-capacity" label={t('subagentMaxActive')}
-            help={{ label: t('subagentCapacityHelpLabel'), content: <p>{t('subagentCapacityHelp')}</p> }} overriddenLabel={t('overridden')}
+            help={{
+              label: t('subagentCapacityHelpLabel'),
+              content: (
+                <>
+                  <p>{t('subagentCapacityHelp')}</p>
+                  <p>{t('subagentCapacityWorkflowQueue')}</p>
+                </>
+              ),
+            }} overriddenLabel={t('overridden')}
             resetLabel={t('reset')} invalidLabel={t('subagentCapacityInvalid')}
             numeric disabled={!state.writable || state.saving} {...state.maxActiveSubagents}
             onEdit={(text) => { props.edit('maxActiveSubagents', text) }} onReset={() => { props.resetField('maxActiveSubagents') }} />

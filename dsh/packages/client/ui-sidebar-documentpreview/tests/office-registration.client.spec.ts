@@ -12,6 +12,9 @@ import { officeFace } from '../src/client/office/face.ts'
 import { Config } from '../src/config.ts'
 import { OfficeBody, type OfficeBodyInjected } from '../src/client/office/OfficeBody.tsx'
 import type { OfficeStore } from '../src/client/office/store.ts'
+import { pdfBodyRegistration } from '../src/client/pdf/index.ts'
+import { LazyPdfBody } from '../src/client/pdf/LazyPdfBody.tsx'
+import { ZoomViewport, zoomSurfaceClass } from '../src/client/zoom/ZoomViewport.tsx'
 import type { TabId } from '@deepseek-ai/dsh-client-ui-dockkit'
 import { en, zh } from '../src/client/office/locales.ts'
 import { en as documentEn } from '../src/client/locales.ts'
@@ -74,7 +77,12 @@ async function harness(config: Partial<Config['office']> = {}, missing?: 'remote
     if (missing !== 'render') ctx.provide('remote.officeToPdf', { render, generation: rendererGeneration } as never)
   }
   const fiber = ctx.plugin({ apply: (scope: Context) => {
-    apply(scope, Config({ office: config }).office)
+    apply(scope, Config({ office: config }).office, (key) => {
+      const presentation = pdfBodyRegistration(scope, { ZoomViewport, zoomSurfaceClass })
+      scope.effect(() => scope.slots.inject('sidebar.right.tab.document.office.pdf', () => scope.slots.register({
+        name: 'sidebar.right.tab.document.office.pdf', key, locale: 'sidebarPdf', ...presentation,
+      }, LazyPdfBody)))
+    })
   } })
   await fiber.await()
   const entry = recorded.find(entry => entry.component === OfficeBody)!.options

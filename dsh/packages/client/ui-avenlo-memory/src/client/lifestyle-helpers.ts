@@ -1,0 +1,297 @@
+/** 搭子身体、生活与日程面板共享的类型、色板常量、日期计算及里程碑派生纯函数。 */
+import type {
+  BodyAction,
+  BodyOverview,
+  BodyUpdate,
+  DayPlan,
+  DayPlanItem,
+  LifeCommand,
+  LifeHistoryTarget,
+  LifeOverview,
+} from '@deepseek-ai/dsh-avenlo-companion/types'
+import type { LifeKey } from './lifestyle-locales.ts'
+import type {
+  CompanionBodyActionOutcome,
+  CompanionRelationshipMilestone,
+  CompanionRootSessionOption,
+} from './types.ts'
+
+/** 生活与身体子面板使用的本地化翻译函数。 */
+export type Translate = (key: LifeKey) => string
+
+/** 允许从面板触发的模拟内容生成动作类型。 */
+export type Generation = 'diary' | 'daily' | 'weekly' | 'monthly' | 'dayplan' | 'tomorrow' | 'schedule'
+
+/** 面板单飞可取消操作队列执行器。 */
+export type Run = (
+  operation: (signal: AbortSignal) => Promise<void>,
+  queued?: boolean,
+  done?: () => void,
+  quiet?: boolean,
+) => void
+
+/** 进度条组件支持的状态色调标识。 */
+export type MeterTone = 'blue' | 'pink' | 'amber' | 'green' | 'orange' | 'rose' | 'violet' | 'slate'
+
+/** 身体、生活、日程页共用的宿主快照及有取消语义的操作。 */
+export interface LifestylePanelsProps {
+  currentDay?: string | undefined
+  active?: boolean
+  actionSessionId?: string | undefined
+  sessionOptions?: readonly CompanionRootSessionOption[] | undefined
+  readDayPlan?: (date: string, signal: AbortSignal) => Promise<DayPlan | null>
+  tab: 'body' | 'life' | 'schedule'
+  life: LifeOverview | undefined
+  body: BodyOverview | undefined
+  milestones?: readonly CompanionRelationshipMilestone[] | undefined
+  loading: boolean
+  error?: string | undefined
+  t: Translate
+  ready: boolean
+  canGenerate: boolean
+  onLife: (command: LifeCommand, signal: AbortSignal) => Promise<void>
+  onConfigureAutoSchedule?: ((enabled: boolean, sessionId: string | null, signal: AbortSignal) => Promise<void>) | undefined
+  removeLifeHistory?: (target: LifeHistoryTarget, signal: AbortSignal) => Promise<void>
+  onBody: (patch: BodyUpdate, signal: AbortSignal) => Promise<void>
+  onBodyAction: (action: BodyAction, signal: AbortSignal) => Promise<CompanionBodyActionOutcome | void>
+  onGenerate?: (kind: Generation, date: string, signal: AbortSignal) => Promise<void>
+  onRefresh: () => void
+  onMonthChange?: ((month: string) => void) | undefined
+}
+
+/** 模拟生理周期各阶段对应的本地化键映射。 */
+export const phaseKeys = {
+  period: 'lifePhasePeriod',
+  follicular: 'lifePhaseFollicular',
+  ovulation: 'lifePhaseOvulation',
+  luteal: 'lifePhaseLuteal',
+  pms: 'lifePhasePms',
+} as const
+
+/** 复盘周期类型对应的本地化键映射。 */
+export const reviewKeys = {
+  daily: 'lifeDaily',
+  weekly: 'lifeWeekly',
+  monthly: 'lifeMonthly',
+} as const
+
+/** 身体衍生情绪维度键到中文界面标签键的映射。 */
+export const stateLabels: Record<string, LifeKey> = {
+  energy: 'lifeEnergy',
+  valence: 'lifeValence',
+  clinginess: 'lifeCloseness',
+  irritability: 'lifeIrritability',
+  loneliness: 'lifeLoneliness',
+  dominance: 'lifeDominance',
+}
+
+// home@1.3.4 BodyTab.vBar (1051–1064): keep the source's indicator palette.
+/** 生理递质与情绪衍生指标对应的进度条色板映射。 */
+export const metricTones: Record<string, MeterTone> = {
+  dopamine: 'blue',
+  oxytocin: 'pink',
+  cortisol: 'amber',
+  serotonin: 'green',
+  noradrenaline: 'orange',
+  energy: 'green',
+  valence: 'pink',
+  clinginess: 'pink',
+  irritability: 'rose',
+  loneliness: 'violet',
+  dominance: 'violet',
+  endorphin: 'green',
+  vasopressin: 'violet',
+  melatonin: 'violet',
+  adrenaline: 'orange',
+  acetylcholine: 'blue',
+  anger: 'rose',
+  resentment: 'amber',
+  fear: 'rose',
+  worry: 'amber',
+  dread: 'violet',
+  soothe: 'green',
+}
+
+/**
+ * 将饥饿、口渴、困倦等身体需求强度百分比映射为统一的语义进度条色调。
+ * @param percent - 0–100 的需求强度百分比。
+ * @returns `< 45` 返回平静 `'slate'`，`45..70` 返回中度提醒 `'amber'`，`> 70` 返回高需求警示 `'rose'`。
+ */
+export function physicalNeedTone(percent: number): MeterTone {
+  if (percent > 70) return 'rose'
+  if (percent >= 45) return 'amber'
+  return 'slate'
+}
+
+/**
+ * 将烦躁、孤独感等负向压力指标映射为克制的语义进度条色调。
+ * @param value - 0–100 的压力强度数值。
+ * @returns `< 40` 返回平静 `'slate'`，`40..70` 返回中度提醒 `'amber'`，`> 70` 返回高压警示 `'rose'`。
+ */
+export function stressTone(value: number): MeterTone {
+  if (value > 70) return 'rose'
+  if (value >= 40) return 'amber'
+  return 'slate'
+}
+
+// Host 目前只提供情绪名称；按含义着色，排序变化时保留同一外观。
+/**
+ * 按情绪标签语义映射展示 Tag 色调，避免受排序变动影响外观。
+ * @param label - 宿主返回的情绪文本标签。
+ * @returns 对应的语义 Tag 色调。
+ */
+export function emotionTone(label: string): 'info' | 'success' | 'warning' | 'neutral' {
+  switch (label.trim().toLowerCase()) {
+    case '平静':
+    case 'calm':
+    case 'peaceful':
+      return 'info'
+    case '安心':
+    case 'safe':
+    case 'reassured':
+      return 'success'
+    case '幸福':
+    case 'happy':
+    case 'happiness':
+    case '困倦':
+    case '疲惫':
+    case 'sleepy':
+    case 'tired':
+      return 'warning'
+    default:
+      return 'neutral'
+  }
+}
+
+const pad = (value: number) => String(value).padStart(2, '0')
+
+/**
+ * 格式化给定日期对象为本地公历 YYYY-MM-DD 字符串。
+ * @param date - 目标日期实例，默认当前时间。
+ * @returns 本地公历日期键。
+ */
+export function localDay(date = new Date()): string {
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+}
+
+/**
+ * 将 YYYY-MM-DD 日期字符串按指定天数偏移，超出支持历法范围返回空字符串。
+ * @param date - 起始 YYYY-MM-DD 日期。
+ * @param days - 偏移天数（可正可负）。
+ * @returns 偏移后的本地公历日期，越界时为空字符串。
+ */
+export function shiftDay(date: string, days: number): string {
+  const value = new Date(`${date}T12:00:00`)
+  value.setDate(value.getDate() + days)
+  return value.getFullYear() < 1 || value.getFullYear() > 9999 ? '' : localDay(value)
+}
+
+/**
+ * 将 YYYY-MM 月份字符串按指定月数偏移。
+ * @param month - 起始 YYYY-MM 月份。
+ * @param delta - 偏移月数（可正可负）。
+ * @returns 偏移后的 YYYY-MM 字符串。
+ */
+export function shiftMonth(month: string, delta: number): string {
+  const [year, number] = month.split('-').map(Number)
+  if (year === undefined || number === undefined) return month
+  const date = new Date(year, number - 1 + delta, 1)
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}`
+}
+
+/**
+ * 将复盘周期键（日、ISO 周或月）解析为供编辑框预填的 YYYY-MM-DD 日期。
+ * @param period - 复盘周期种类。
+ * @param key - 存储中的复盘周期键。
+ * @param fallback - 无法识别格式时的兜底日期。
+ * @returns 对应的 YYYY-MM-DD 日期。
+ */
+export function reviewDay(period: 'daily' | 'weekly' | 'monthly', key: string, fallback: string): string {
+  if (/^\d{4}-\d{2}-\d{2}$/u.test(key)) return key
+  if (period === 'monthly' && /^\d{4}-\d{2}$/u.test(key)) return `${key}-01`
+  const week = /^(\d{4})-W(\d{2})$/u.exec(key)
+  if (period === 'weekly' && week) {
+    const date = new Date(Date.UTC(Number(week[1]), 0, 4))
+    date.setUTCDate(date.getUTCDate() - ((date.getUTCDay() + 6) % 7) + (Number(week[2]) - 1) * 7)
+    return date.toISOString().slice(0, 10)
+  }
+  return fallback
+}
+
+/**
+ * 解析日程条目的 HH:MM 起止时间为一天内的分钟数，支持结束时间写为 24:00。
+ * @param time - 时间字符串。
+ * @param end - 是否按结束时间规则解析（允许 24:00）。
+ * @returns 有效分钟数，非法格式返回 `null`。
+ */
+export function planMinute(time: string, end: boolean): number | null {
+  const match = /^(\d{1,2}):(\d{2})$/u.exec(time.trim())
+  if (!match) return null
+  const hour = Number(match[1])
+  const minute = Number(match[2])
+  if (minute > 59 || hour > 24 || (hour === 24 && (!end || minute !== 0))) return null
+  return hour * 60 + minute
+}
+
+/**
+ * 校验单条手工日程活动项的时间顺序与非空活动名称。
+ * @param item - 待检验的日程条目。
+ * @returns 时间区间合法且活动名非空时为 `true`。
+ */
+export function validPlanItem(item: DayPlanItem): boolean {
+  const start = planMinute(item.start, false)
+  const end = planMinute(item.end, true)
+  return start !== null && end !== null && start < end && item.activity.trim().length > 0
+}
+
+/**
+ * 基于当前生活与身体只读快照派生关系里程碑列表。
+ * @param life - 生活概览快照。
+ * @param body - 可选身体概览快照。
+ * @param t - 本地化文案翻译函数。
+ * @returns 用于里程碑时间轴展示的只读里程碑数组。
+ */
+export function deriveLifeMilestones(
+  life: LifeOverview,
+  body: BodyOverview | undefined,
+  t: Translate,
+): readonly CompanionRelationshipMilestone[] {
+  const firstDiary = life.diary.length > 0 ? life.diary[life.diary.length - 1] : undefined
+  const keptPromises = life.promises.filter(item => item.status === 'done')
+  const firstKept = keptPromises[0]
+  const intimacy = body?.config.intimacy ?? 0
+  return [
+    {
+      id: 'milestone-first-meet',
+      title: t('lifeMilestoneFirstMeetTitle'),
+      detail: t('lifeMilestoneFirstMeetDetail'),
+      achieved: true,
+    },
+    {
+      id: 'milestone-first-diary',
+      title: t('lifeMilestoneFirstDiaryTitle'),
+      detail: t('lifeMilestoneFirstDiaryDetail'),
+      achieved: life.diary.length > 0,
+      ...(firstDiary !== undefined && firstDiary.createdAt > 0 ? { achievedAt: firstDiary.createdAt } : {}),
+    },
+    {
+      id: 'milestone-first-promise',
+      title: t('lifeMilestoneFirstPromiseTitle'),
+      detail: t('lifeMilestoneFirstPromiseDetail'),
+      achieved: keptPromises.length > 0,
+      ...(firstKept !== undefined && firstKept.doneAt > 0 ? { achievedAt: firstKept.doneAt } : {}),
+    },
+    {
+      id: 'milestone-warm-bond',
+      title: t('lifeMilestoneWarmBondTitle'),
+      detail: t('lifeMilestoneWarmBondDetail'),
+      achieved: intimacy >= 60 || life.diary.length >= 2,
+    },
+    {
+      id: 'milestone-long-companion',
+      title: t('lifeMilestoneLongCompanionTitle'),
+      detail: t('lifeMilestoneLongCompanionDetail'),
+      achieved: intimacy >= 180 || (life.diary.length >= 3 && life.reviews.length >= 1),
+    },
+  ]
+}

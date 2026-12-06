@@ -79,6 +79,8 @@ export function joinProviderDirectory(
 export interface ProviderRow {
   /** Account route has usable credentials for the configured inference origin. */
   accountAvailable?: boolean
+  /** The Host catalog exposes a usable Bailian model, including when it uses the voice credential. */
+  bailianAvailable?: boolean
   /** The directory entry (route id, display name, settings address, live state). */
   entry: ProviderDirectoryEntry
   /** Whether any layer configures this provider (its profile resolves). */
@@ -264,11 +266,14 @@ export class ModelsSettingsStore {
         credential: undefined,
       }
     })
-    if (rows.some(row => row.entry.provider === 'deepseek-account')) {
+    if (rows.some(row => row.entry.provider === 'deepseek-account' || row.entry.provider === 'aliyun-bailian')) {
       const catalog = await this.ctx.remote.session.modelCatalog()
+      const available = new Set(catalog.ok
+        ? catalog.value.groups.filter(group => group.models.length > 0).map(group => group.id)
+        : [])
       for (const row of rows) {
-        if (row.entry.provider === 'deepseek-account') row.accountAvailable = catalog.ok
-          && catalog.value.groups.some(group => group.id === 'deepseek-account' && group.models.length > 0)
+        if (row.entry.provider === 'deepseek-account') row.accountAvailable = available.has(row.entry.provider)
+        if (row.entry.provider === 'aliyun-bailian') row.bailianAvailable = available.has(row.entry.provider)
       }
     }
     const refs = [...new Set(rows.filter(row => row.entry.provider !== 'deepseek-account').flatMap(row =>
@@ -342,7 +347,7 @@ export function providerUsable(row: ProviderRow): boolean {
   if (!row.entry.active) return false
   if (row.entry.provider === 'deepseek-account') return row.accountAvailable === true
   if (row.apiKeyEnv === undefined) return true
-  return row.credential?.configured === true
+  return row.credential?.configured === true || row.bailianAvailable === true
 }
 
 /** First-run onboarding readiness derived only from the shared Models join. */

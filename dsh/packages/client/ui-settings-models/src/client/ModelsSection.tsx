@@ -134,6 +134,7 @@ function renderProviderEditor({ target, row, ...props }: ProviderEditorRenderPro
       {...target.nativeAuth === undefined ? {} : { nativeAuth: target.nativeAuth }}
       {...row.credential === undefined ? {} : { credential: row.credential }}
       {...row.credentialChecks === undefined ? {} : { credentialChecks: row.credentialChecks }}
+      {...row.bailianAvailable === true ? { bailianAvailable: true } : {}}
       {...props}
     />
   )
@@ -193,7 +194,7 @@ export function needsSetup(row: ProviderRow, anyUsable: boolean): boolean {
  */
 function keyConfiguredOf(row: ProviderRow): boolean {
   return row.apiKeyEnv !== undefined
-    ? row.credential?.configured === true
+    ? row.credential?.configured === true || row.bailianAvailable === true
     : row.derivedCredential?.configured === true
 }
 
@@ -456,7 +457,7 @@ function Loaded({ injected, renderSlot }: { injected: ModelsSectionFace; renderS
             )
           }
           const open = !addOpen && editing?.provider === row.entry.provider
-          const credentialConfigured = row.credential?.configured === true
+          const credentialConfigured = row.credential?.configured === true || row.bailianAvailable === true
           const credentialMissing = !credentialConfigured
             && row.apiKeyEnv !== undefined
             && row.credential?.configured === false

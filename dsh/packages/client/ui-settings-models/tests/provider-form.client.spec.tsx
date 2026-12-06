@@ -106,6 +106,7 @@ function scriptedFace(options: {
   baseProviders?: Record<string, JsonValue>
   /** Routes the adapter reports as hand-declared; the rest come back as shipped. */
   declaredRoutes?: readonly string[]
+  bailianAvailable?: boolean
   discover?: ReturnType<typeof vi.fn>
   mutate?: ReturnType<typeof vi.fn>
   set?: ReturnType<typeof vi.fn>
@@ -118,6 +119,11 @@ function scriptedFace(options: {
   const mutate = options.mutate ?? vi.fn(() => Promise.resolve(remoteOk(namespace)))
   const set = options.set ?? vi.fn(() => Promise.resolve(remoteOk(undefined)))
   const face = {
+    session: {
+      initializeDefaultModel: async () => remoteOk(undefined),
+      modelCatalog: async () => remoteOk({ groups: options.bailianAvailable
+        ? [{ id: 'aliyun-bailian', models: [{ id: 'qwen-plus' }] }] : [] }),
+    },
     llm: {
       listProviders: vi.fn(() => Promise.resolve(ok(
         Object.keys(providers).map(provider => ({ id: provider, name: provider })),
@@ -159,8 +165,9 @@ const contexts = new WeakMap<object, PageContext>()
 function ctxWith(face: object): PageContext {
   const existing = contexts.get(face)
   if (existing !== undefined) return existing
-  const ctx = Object.assign(new Context(), { remote: { ...face,
+  const ctx = Object.assign(new Context(), { remote: {
     session: { initializeDefaultModel: async () => ({ ok: true, value: undefined }) },
+    ...face,
   } })
   contexts.set(face, ctx)
   return ctx
@@ -232,6 +239,30 @@ function openEditor(provider: string): void {
   if (summary === null) throw new Error('no customized fold')
   fireEvent.click(summary)
 }
+
+it('shows the available Bailian voice credential for the configured endpoint', async () => {
+  const route = 'aliyun-bailian'
+  const profiles = { [route]: {
+    api: 'openai-completions',
+    apiKeyEnv: 'DASHSCOPE_API_KEY',
+    baseURL: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    models: [{ id: 'qwen-plus' }],
+  } }
+  await mountSection({
+    providers: profiles,
+    baseProviders: profiles,
+    userProviders: {},
+    declaredRoutes: [route],
+    bailianAvailable: true,
+  })
+
+  expect(screen.getByRole('img', { name: en.credentialConfigured })).toBeTruthy()
+  openEditor(route)
+  expect(screen.getByText('Bailian credentials are available from Voice settings.')).toBeTruthy()
+  fireEvent.change(screen.getByLabelText(en.baseUrl), { target: { value: 'https://custom.example/v1' } })
+  expect(screen.queryByText('Bailian credentials are available from Voice settings.')).toBeNull()
+  expect(screen.getByText('Env var not detected. Enter an API key, or configure DASHSCOPE_API_KEY in your env.')).toBeTruthy()
+})
 
 /** Open the add card from the section and switch it to the custom-API mode. */
 function openCustomMode(): void {
