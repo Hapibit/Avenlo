@@ -3,6 +3,7 @@ import { mountWorkingDirectoryFixture } from './working-directory-fixture.ts'
 
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SubagentRuntime from '../src/index.ts'
@@ -336,6 +337,108 @@ describe('external subagent activations', () => {
       expect(fixture.parent.inbox.nextTurn).toEqual([])
     }
   })
+
+  it('releases sandbox process activity when cleanup succeeds and keeps tracking fail-closed when external run.dispose() throws', async () => {
+    const okBackend = execution()
+    const failBackend = execution()
+    let call = 0
+    const fixture = await setup(async () => (++call === 1 ? okBackend.run : failBackend.run))
+    await fixture.ctx.plugin(SandboxPolicyService, { mode: 'workspace-write' })
+
+    const okActivation = await fixture.start()
+    expect(fixture.ctx.sandboxPolicy.hasUnrestrictedProcess(fixture.parent.session.id)).toBe(true)
+    okBackend.result.resolve(completed)
+    okBackend.cleanup.resolve(undefined)
+    await okActivation.dispose()
+    expect(fixture.ctx.sandboxPolicy.hasUnrestrictedProcess(fixture.parent.session.id)).toBe(false)
+
+    const failActivation = await fixture.start()
+    expect(fixture.ctx.sandboxPolicy.hasUnrestrictedProcess(fixture.parent.session.id)).toBe(true)
+    const disposalError = new Error('external dispose failed')
+    failBackend.result.resolve(completed)
+    await failBackend.cleaning.promise
+    const disposal = failActivation.dispose()
+    const rejection = expect(disposal).rejects.toThrow('external dispose failed')
+    failBackend.cleanup.reject(disposalError)
+    await rejection
+    expect(fixture.ctx.sandboxPolicy.hasUnrestrictedProcess(fixture.parent.session.id)).toBe(true)
+    await expect(failActivation.result).resolves.toEqual(completed)
+  })
+
+  it('releases sandbox process activity once a retried startExternal handle dispose succeeds without leaving stale records', async () => {
+    let attempts = 0
+    const dispose = vi.fn(async () => {
+      attempts += 1
+      if (attempts === 1) throw new Error('transient cleanup failure')
+    })
+    const run: SubagentRun = {
+      id: SessionId('retry-external-task'),
+      result: Promise.resolve(completed),
+      dispose,
+    }
+    const start = async () => run
+    const fixture = await setup(start)
+    await fixture.ctx.plugin(SandboxPolicyService, { mode: 'workspace-write' })
+    const provider = fixture.ctx.subagents.getProvider('external')!
+    const handle = await subagentManager(fixture.ctx)['host'].startExternal(
+      { name: 'external', provider, start },
+      {
+        parent: fixture.parent,
+        prompt: [{ type: 'text', text: 'Retry cleanup' }],
+        cwd: process.cwd(),
+        signal: fixture.controller.signal,
+      },
+      () => false,
+    )
+    expect(fixture.ctx.sandboxPolicy.hasUnrestrictedProcess(fixture.parent.session.id)).toBe(true)
+
+    await expect(handle.dispose()).rejects.toThrow('transient cleanup failure')
+    expect(fixture.ctx.sandboxPolicy.hasUnrestrictedProcess(fixture.parent.session.id)).toBe(true)
+
+    await handle.dispose()
+    expect(fixture.ctx.sandboxPolicy.hasUnrestrictedProcess(fixture.parent.session.id)).toBe(false)
+
+    // Repeated dispose after confirmed release stays idempotent.
+    await handle.dispose()
+    expect(fixture.ctx.sandboxPolicy.hasUnrestrictedProcess(fixture.parent.session.id)).toBe(false)
+    expect(dispose).toHaveBeenCalledTimes(3)
+  })
+
+  it('releases sandbox process activity when external provider.start() rejects', async () => {
+    const fixture = await setup(async () => { throw new Error('spawn failed') })
+    await fixture.ctx.plugin(SandboxPolicyService, { mode: 'workspace-write' })
+    await expect(fixture.start()).rejects.toThrow('spawn failed')
+    expect(fixture.ctx.sandboxPolicy.hasUnrestrictedProcess(fixture.parent.session.id)).toBe(false)
+  })
+
+  it.each(['resolved', 'rejected'] as const)(
+    'retains sandbox process activity fail-closed on natural %s settlement when external run.dispose() throws',
+    async (outcome) => {
+      const backend = execution()
+      const fixture = await setup(async () => backend.run)
+      await fixture.ctx.plugin(SandboxPolicyService, { mode: 'workspace-write' })
+      const warning = vi.spyOn(fixture.ctx.logger, 'warn').mockImplementation(() => {})
+      try {
+        const activation = await fixture.start()
+        expect(fixture.ctx.sandboxPolicy.hasUnrestrictedProcess(fixture.parent.session.id)).toBe(true)
+
+        const runError = new Error('external execution boom')
+        const disposeError = new Error('natural teardown dispose boom')
+        backend.cleanup.reject(disposeError)
+        if (outcome === 'resolved') {
+          backend.result.resolve(completed)
+          await expect(activation.result).resolves.toEqual(completed)
+        } else {
+          backend.result.reject(runError)
+          await expect(activation.result).rejects.toBe(runError)
+        }
+        expect(fixture.ctx.sandboxPolicy.hasUnrestrictedProcess(fixture.parent.session.id)).toBe(true)
+        await vi.waitFor(() => { expect(warning).toHaveBeenCalledWith(expect.stringContaining('natural teardown dispose boom')) })
+      } finally {
+        warning.mockRestore()
+      }
+    },
+  )
 })
 
 it('records external membership at creation without publishing settlement updates', async () => {

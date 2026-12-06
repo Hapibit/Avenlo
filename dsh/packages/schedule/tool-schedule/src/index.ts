@@ -490,6 +490,7 @@ function registerScheduleTools(ctx: Context): void {
 
   ctx.tools.register(defineTool({
     name: 'schedule_list',
+    planAccess: 'read',
     description: LIST_DESCRIPTION,
     parameters: {},
     output: { schema: LIST_OUTPUT_SCHEMA, render: renderValue },

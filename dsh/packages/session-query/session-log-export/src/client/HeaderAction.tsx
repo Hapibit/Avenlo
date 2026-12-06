@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { InjectFace } from '@deepseek-ai/dsh-client-ui-slots'
@@ -33,6 +33,28 @@ export function SessionLogDownloadHeaderAction(props: SessionLogDownloadHeaderPr
   const busy = entry?.status === 'downloading'
   const [open, setOpen] = useState(false)
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const matchesSession = (event: Event): boolean => {
+      const detail = (event as CustomEvent<{ readonly sessionId?: unknown } | undefined>).detail
+      return typeof detail?.sessionId !== 'string' || detail.sessionId === String(sessionId)
+    }
+    const onExport = (event: Event): void => {
+      if (!matchesSession(event) || busy) return
+      void request(sessionId)
+    }
+    const onFeedback = (event: Event): void => {
+      if (!matchesSession(event)) return
+      openFeedback(sessionId)
+    }
+    window.addEventListener('avenlo:trigger-session-export', onExport)
+    window.addEventListener('avenlo:trigger-session-feedback', onFeedback)
+    return () => {
+      window.removeEventListener('avenlo:trigger-session-export', onExport)
+      window.removeEventListener('avenlo:trigger-session-feedback', onFeedback)
+    }
+  }, [busy, openFeedback, request, sessionId])
+
   return (
     <>
       <Menu
@@ -53,6 +75,7 @@ export function SessionLogDownloadHeaderAction(props: SessionLogDownloadHeaderPr
           <Button
             size="sm"
             className={css.moreButton}
+            data-session-log-more=""
             aria-label={t('header.more')}
             aria-haspopup="menu"
             aria-expanded={open}

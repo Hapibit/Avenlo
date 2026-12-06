@@ -243,6 +243,22 @@ function matchLine(path: string, lineNumber: number, lineText: string): string {
 }
 
 describe('registration', () => {
+  it('keeps over-cap searches read-only without writing a spill', async () => {
+    const { ctx, subprocess, spill } = await setup({ config: { globMaxResults: 1, grepMaxMatches: 1 }, spill: true })
+    const lift = ctx.tools.guard((execution) => { ctx.tools.markReadOnly(execution) })
+    subprocess.handler = () => runResult('a.ts\nb.ts\n')
+    const glob = await call(ctx, 'glob', { pattern: '*' }, { agent: agent('/w') })
+    subprocess.handler = () => runResult(`${matchLine('a.ts', 1, 'one')}\n${matchLine('b.ts', 2, 'two')}\n`)
+    const grep = await call(ctx, 'grep', { pattern: 'o' }, { agent: agent('/w') })
+
+    expect(glob.isError).toBe(false)
+    expect(grep.isError).toBe(false)
+    expect(text(glob)).toContain('not saved')
+    expect(text(grep)).toContain('not saved')
+    expect(spill?.saves).toHaveLength(0)
+    lift()
+  })
+
   it('registers glob and grep unconditionally with their prompt sections', async () => {
     const { ctx, subprocess } = await setup()
     // Registration performs NO load-time probe: the packaged binary is always
@@ -285,6 +301,8 @@ describe('registration', () => {
     const { ctx } = await setup()
     expect(ctx.tools.get('glob')?.timeoutMs).toBe(30_000)
     expect(ctx.tools.get('grep')?.timeoutMs).toBe(30_000)
+    expect(ctx.tools.get('glob')?.isConcurrencySafe?.({ pattern: '**/*.ts' })).toBe(true)
+    expect(ctx.tools.get('grep')?.isConcurrencySafe?.({ pattern: 'foo' })).toBe(true)
   })
 
   it('describes the modification-time head when over-cap sampling is disabled', async () => {

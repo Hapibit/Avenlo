@@ -407,3 +407,198 @@ describe('config validation fails loud', () => {
     await expect(ctx2.plugin(RepeatToolGuard, { argumentsPreviewChars: 12.5 })).rejects.toThrow(/argumentsPreviewChars/)
   })
 })
+
+describe('2-step oscillation detection (A -> B -> A -> B)', () => {
+  it('reminds at the 4th and 6th alternating calls (complete cycles 2 and 3), not the 5th', async () => {
+    const ctx = await harness()
+    const adapter = new MockAdapter([
+      toolCallResponse('c1', 'probe', { q: 'a' }),
+      toolCallResponse('c2', 'other', { q: 'b' }),
+      toolCallResponse('c3', 'probe', { q: 'a' }),
+      toolCallResponse('c4', 'other', { q: 'b' }), // 4th call = 2 complete cycles -> remind
+      toolCallResponse('c5', 'probe', { q: 'a' }), // 5th call = odd -> no reminder
+      toolCallResponse('c6', 'other', { q: 'b' }), // 6th call = 3 complete cycles -> remind
+      textResponse('done'),
+    ])
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const agent = await ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    const found = reminders(agent)
+    expect(found).toHaveLength(2)
+    expect(found[0]!.text).toContain('oscillating back and forth')
+    expect(found[0]!.text).toContain('probe and other')
+    expect(found[0]!.source).toEqual({
+      kind: 'repeat-tool-reminder',
+      form: 'notice',
+      summary: 'probe ↔ other × 2',
+    })
+    expect(found[1]!.text).toContain('oscillating back and forth')
+    expect(found[1]!.source).toEqual({
+      kind: 'repeat-tool-reminder',
+      form: 'notice',
+      summary: 'probe ↔ other × 3',
+    })
+  })
+
+  it('detects 2-step oscillation across distinct arguments of the same tool', async () => {
+    const ctx = await harness()
+    const adapter = new MockAdapter([
+      toolCallResponse('c1', 'probe', { step: 1 }),
+      toolCallResponse('c2', 'probe', { step: 2 }),
+      toolCallResponse('c3', 'probe', { step: 1 }),
+      toolCallResponse('c4', 'probe', { step: 2 }), // 2 complete cycles
+      textResponse('done'),
+    ])
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const agent = await ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    const found = reminders(agent)
+    expect(found).toHaveLength(1)
+    expect(found[0]!.text).toContain('oscillating back and forth')
+    expect(found[0]!.source).toEqual({
+      kind: 'repeat-tool-reminder',
+      form: 'notice',
+      summary: 'probe ↔ probe × 2',
+    })
+  })
+
+  it('resets the oscillation window on a new user prompt', async () => {
+    const ctx = await harness()
+    const adapter = new MockAdapter([
+      toolCallResponse('c1', 'probe', { q: 'a' }),
+      toolCallResponse('c2', 'other', { q: 'b' }),
+      toolCallResponse('c3', 'probe', { q: 'a' }),
+      textResponse('turn one done'),
+      toolCallResponse('c4', 'other', { q: 'b' }), // would be 4th without reset
+      textResponse('turn two done'),
+    ])
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const agent = await ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'continue' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    expect(reminders(agent)).toHaveLength(0)
+  })
+})
+
+describe('same-tool consecutive error detection (result.isError === true)', () => {
+  async function harnessWithFlakyTool(config: Config = {}): Promise<Context> {
+    const ctx = await harness(config)
+    ctx.tools.register(defineContentToolFixture({
+      name: 'flaky',
+      description: 'fails unless ok=true',
+      parameters: {},
+      async execute(args: unknown) {
+        const record = args as { ok?: boolean }
+        if (record?.ok === true) return [{ type: 'text', text: 'recovered' }]
+        throw new Error('simulated failure')
+      },
+    }))
+    ctx.tools.register(defineContentToolFixture({
+      name: 'flaky_b',
+      description: 'always fails',
+      parameters: {},
+      async execute() {
+        throw new Error('simulated failure b')
+      },
+    }))
+    return ctx
+  }
+
+  it('reminds at configured thresholds when the same tool errors consecutively with tweaked arguments', async () => {
+    const ctx = await harnessWithFlakyTool()
+    const adapter = new MockAdapter([
+      toolCallResponse('c1', 'flaky', { attempt: 1 }),
+      toolCallResponse('c2', 'flaky', { attempt: 2 }),
+      toolCallResponse('c3', 'flaky', { attempt: 3 }), // 3rd consecutive error -> remind
+      toolCallResponse('c4', 'flaky', { attempt: 4 }),
+      toolCallResponse('c5', 'flaky', { attempt: 5 }), // 5th consecutive error -> remind
+      textResponse('done'),
+    ])
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const agent = await ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    const found = reminders(agent)
+    expect(found).toHaveLength(2)
+    expect(found[0]!.text).toContain('Consecutive tool errors detected')
+    expect(found[0]!.text).toContain('"flaky" has failed 3 times in a row')
+    expect(found[0]!.source).toEqual({
+      kind: 'repeat-tool-reminder',
+      form: 'notice',
+      summary: 'flaky errors × 3',
+    })
+    expect(found[1]!.text).toContain('"flaky" has failed 5 times in a row')
+    expect(found[1]!.source).toEqual({
+      kind: 'repeat-tool-reminder',
+      form: 'notice',
+      summary: 'flaky errors × 5',
+    })
+  })
+
+  it('resets the consecutive error counter after a successful call or switching tools', async () => {
+    const ctx = await harnessWithFlakyTool()
+    const adapter = new MockAdapter([
+      toolCallResponse('c1', 'flaky', { attempt: 1 }),
+      toolCallResponse('c2', 'flaky', { attempt: 2 }),
+      toolCallResponse('c3', 'flaky', { ok: true }), // success -> reset
+      toolCallResponse('c4', 'flaky', { attempt: 3 }),
+      toolCallResponse('c5', 'flaky', { attempt: 4 }),
+      toolCallResponse('c6', 'flaky_b', { attempt: 1 }), // different tool -> reset
+      toolCallResponse('c7', 'flaky', { attempt: 5 }),
+      toolCallResponse('c8', 'flaky', { attempt: 6 }),
+      textResponse('done'),
+    ])
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const agent = await ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    expect(reminders(agent)).toHaveLength(0)
+  })
+
+  it('resets the consecutive error counter on a new user prompt', async () => {
+    const ctx = await harnessWithFlakyTool()
+    const adapter = new MockAdapter([
+      toolCallResponse('c1', 'flaky', { attempt: 1 }),
+      toolCallResponse('c2', 'flaky', { attempt: 2 }),
+      textResponse('turn one done'),
+      toolCallResponse('c3', 'flaky', { attempt: 3 }), // would be 3rd without reset
+      textResponse('turn two done'),
+    ])
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const agent = await ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'retry' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    expect(reminders(agent)).toHaveLength(0)
+  })
+
+  it('does not stack with the exact consecutive-repeat reminder when identical failing calls hit a threshold', async () => {
+    const ctx = await harnessWithFlakyTool()
+    const adapter = new MockAdapter([
+      toolCallResponse('c1', 'flaky', { same: true }),
+      toolCallResponse('c2', 'flaky', { same: true }),
+      toolCallResponse('c3', 'flaky', { same: true }), // hits both exact-repeat(3) and error(3) -> exact-repeat only
+      textResponse('done'),
+    ])
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const agent = await ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    const found = reminders(agent)
+    expect(found).toHaveLength(1)
+    expect(found[0]!.text).toContain('repeating the exact same tool call')
+    expect(found[0]!.source).toEqual(guardSource('flaky', 3))
+  })
+})

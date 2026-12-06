@@ -41,6 +41,7 @@ interface Evaluation {
 /** One managed process; all mutable program state belongs to this process alone. */
 class Kernel {
   private readonly unregister: (() => void) | undefined
+  private readonly activity: ReturnType<Context['sandboxPolicy']['trackProcess']>
   private confined: ConfinedArgv | undefined
   private handle?: SubprocessHandle
   private channel?: JsonChannel
@@ -60,8 +61,9 @@ class Kernel {
 
   constructor(
     private readonly ctx: Context, private readonly config: ResolvedConfig,
-    readonly policy: SandboxExecutionPolicy, processes: PolicyProcesses,
+    readonly policy: SandboxExecutionPolicy, processes: PolicyProcesses, private readonly strictReadOnly: boolean,
   ) {
+    this.activity = ctx.sandboxPolicy.trackProcess(policy.sessionId)
     this.unregister = processes.register(policy, () => this.dispose())
   }
 
@@ -90,10 +92,17 @@ class Kernel {
       const failure: PtcRunFailure = spec.signal?.aborted
         ? { kind: 'abort', message: 'execution canceled; retained variables were cleared' }
         : { kind: 'worker-exit', message: `${this.exitMessage(this.exitOutcome)}; retained variables were cleared` }
-      try { await this.stop() } catch (error: unknown) {
-        return output.failure([], { kind: 'worker-exit', message: `managed process cleanup failed: ${messageOf(error)}` })
+      let drained: boolean
+      try { drained = await this.stop() } catch (error: unknown) {
+        return {
+          ...output.failure([], { kind: 'worker-exit', message: `managed process cleanup failed: ${messageOf(error)}` }),
+          cleanupFailures: 1,
+        }
       }
-      return output.failure([], failure)
+      return {
+        ...output.failure([], failure),
+        ...drained ? {} : { cleanupFailures: 1 },
+      }
     }
     this.stderr = ''
     const output = persistentOutput(this.config.maxOutputBytes)
@@ -124,9 +133,17 @@ class Kernel {
           : error ? output.failure(logs, error) : output.success(logs, value)
         const cleanup = discard || outcome.error?.kind === 'output-limit' || spec.stateOwner === undefined ? this.stop() : Promise.resolve(true)
         void cleanup.then((drained) => {
-          result.resolve(drained ? outcome : output.failure(logs, { kind: 'worker-exit', message: 'managed process exited but its output did not drain cleanly' }))
+          result.resolve(drained
+            ? outcome
+            : {
+              ...output.failure(logs, { kind: 'worker-exit', message: 'managed process exited but its output did not drain cleanly' }),
+              cleanupFailures: 1,
+            })
         }, (failure: unknown) => {
-          result.resolve(output.failure(logs, { kind: 'worker-exit', message: `managed process cleanup failed: ${messageOf(failure)}` }))
+          result.resolve({
+            ...output.failure(logs, { kind: 'worker-exit', message: `managed process cleanup failed: ${messageOf(failure)}` }),
+            cleanupFailures: 1,
+          })
         })
       },
     }
@@ -142,8 +159,12 @@ class Kernel {
   }
 
   async dispose(): Promise<void> {
+    await this.disposeAndCheck()
+  }
+
+  async disposeAndCheck(): Promise<boolean> {
     this.active?.finish({ kind: 'abort', message: 'PTC environment disposed; retained variables were cleared' }, undefined, true)
-    await this.stop()
+    return await this.stop()
   }
 
   private stop(): Promise<boolean> {
@@ -153,11 +174,13 @@ class Kernel {
     this.controller.abort()
     this.channel?.close()
     this.stopped = (async () => {
-      await this.starting?.catch(() => {})
+      try { await this.starting }
+      catch (error: unknown) { this.ctx.logger.debug('persistent PTC startup ended before cleanup (%s)', error instanceof Error ? error.name : typeof error) }
       const handle = this.handle
       return handle === undefined || await terminateProcess(handle, this.config.graceMs)
     })().then((drained) => {
       this.unregister?.()
+      if (drained) this.activity.release()
       this.cleanupPending = false
       if (!drained) this.ctx.logger.warn('persistent Node process exited but its output did not drain cleanly')
       return drained
@@ -188,6 +211,10 @@ class Kernel {
     const argv = [executable, `--max-old-space-size=${this.config.maxOldGenerationSizeMb}`, ...bootstrapArgs(this.ctx.fs, this.config.launch, this.config.maxMessageBytes, true)]
     const policy = this.policy
     this.confined = policy.mode === 'danger-full-access' ? undefined : await this.ctx.sandbox.confine(argv, { ...policy, mode: policy.mode }, this.controller.signal)
+    if (policy.mode === 'read-only' && this.confined?.enforcement === 'full') this.activity.proveReadOnly()
+    if (this.strictReadOnly && this.confined?.enforcement !== 'full') {
+      throw new SandboxUnavailableError('read-only', 'strict read-only program requires full file enforcement')
+    }
     // oxlint-disable-next-line typescript/no-unnecessary-condition -- Cancellation can close the kernel during confinement.
     if (this.closed) return
     const env: NodeJS.ProcessEnv = Object.fromEntries(Object.keys(process.env)
@@ -343,15 +370,21 @@ export class InMemoryExecution {
       const output = persistentOutput(this.config.maxOutputBytes)
       const outcome = output.failure([], { kind: 'exception', message: messageOf(error) })
       if (outcome.error?.kind === 'output-limit' && spec.stateOwner !== undefined) {
-        try { await this.release(spec.stateOwner) } catch (failure: unknown) {
-          return output.failure([], { kind: 'worker-exit', message: `managed process cleanup failed: ${messageOf(failure)}` })
+        try {
+          const drained = await this.releaseAndCheck(spec.stateOwner)
+          if (!drained) return { ...outcome, cleanupFailures: 1 }
+        } catch (failure: unknown) {
+          return {
+            ...output.failure([], { kind: 'worker-exit', message: `managed process cleanup failed: ${messageOf(failure)}` }),
+            cleanupFailures: 1,
+          }
         }
       }
       return outcome
     }
     if (!kernel || kernel.closed) {
       if (kernel) this.kernels.delete(kernel)
-      kernel = new Kernel(this.ctx, this.config, { ...spec.sandboxPolicy }, this.processes)
+      kernel = new Kernel(this.ctx, this.config, { ...spec.sandboxPolicy }, this.processes, spec.strictReadOnly === true)
       this.kernels.add(kernel)
       if (spec.stateOwner !== undefined) this.owners.set(spec.stateOwner, kernel)
     }
@@ -366,10 +399,15 @@ export class InMemoryExecution {
    * @returns Completion after the owned process and output streams stop.
    */
   async release(owner: object): Promise<void> {
+    await this.releaseAndCheck(owner)
+  }
+
+  private async releaseAndCheck(owner: object): Promise<boolean> {
     const kernel = this.owners.get(owner)
-    if (!kernel) return
-    await kernel.dispose()
+    if (!kernel) return true
+    const drained = await kernel.disposeAndCheck()
     if (this.owners.get(owner) === kernel) this.owners.delete(owner)
     this.kernels.delete(kernel)
+    return drained
   }
 }

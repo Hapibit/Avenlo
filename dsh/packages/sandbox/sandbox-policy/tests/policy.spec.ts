@@ -133,6 +133,35 @@ describe('SandboxPolicyService', () => {
     })
   })
 
+  it('clamps resolve() to read-only whenever restrictProcesses matches the session and restores after disposal', async () => {
+    const ctx = await mounted({ mode: 'workspace-write', workspaceRoot: '/fallback' })
+    const restricted = session('sess-restricted', '/projects/restricted')
+    const unrestricted = session('sess-unrestricted', '/projects/unrestricted')
+    setSandboxMode(restricted, 'danger-full-access')
+
+    const release = ctx.sandboxPolicy.restrictProcesses(candidate => candidate.id === restricted.id)
+    try {
+      expect(ctx.sandboxPolicy.requiresReadOnlyProcess(restricted)).toBe(true)
+      expect(ctx.sandboxPolicy.resolve({ session: restricted })).toEqual({
+        mode: 'read-only',
+        workspaceRoot: '/projects/restricted',
+        sessionId: 'sess-restricted',
+      })
+      expect(ctx.sandboxPolicy.resolve({ session: restricted, mode: 'danger-full-access' })).toEqual({
+        mode: 'read-only',
+        workspaceRoot: '/projects/restricted',
+        sessionId: 'sess-restricted',
+      })
+      expect(ctx.sandboxPolicy.overrideOf(restricted)).toBe('danger-full-access')
+      expect(ctx.sandboxPolicy.resolve({ session: unrestricted }).mode).toBe('workspace-write')
+    } finally {
+      release()
+    }
+
+    expect(ctx.sandboxPolicy.requiresReadOnlyProcess(restricted)).toBe(false)
+    expect(ctx.sandboxPolicy.resolve({ session: restricted }).mode).toBe('danger-full-access')
+  })
+
   it('uses the configured root when a session has no cwd', async () => {
     const ctx = await mounted({ workspaceRoot: '/fallback' })
     expect(ctx.sandboxPolicy.resolve({ session: session('sess-no-cwd') }).workspaceRoot).toBe('/fallback')

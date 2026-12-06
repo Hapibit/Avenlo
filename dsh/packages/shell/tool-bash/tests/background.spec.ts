@@ -369,6 +369,7 @@ describe('foreground commands as jobs', () => {
       cancel: () => {},
       runMaintenance: task => task(new AbortController().signal),
       whenIdle: () => Promise.resolve(),
+      tryGenerateEphemeral: async () => ({ kind: 'unavailable' as const }),
     }
     ctx.agents.register(owner)
     const result = await ctx.tools.execute({
@@ -485,6 +486,7 @@ describe('owned background output', () => {
       cancel: () => {},
       runMaintenance: task => task(new AbortController().signal),
       whenIdle: () => Promise.resolve(),
+      tryGenerateEphemeral: async () => ({ kind: 'unavailable' as const }),
     }
     ctx.agents.register(owner)
     await ctx.tools.execute({

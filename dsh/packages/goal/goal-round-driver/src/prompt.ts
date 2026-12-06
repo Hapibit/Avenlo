@@ -19,7 +19,10 @@ export function renderGoalRoundPrompt(goal: GoalView, round: number): ContentBlo
       + 'tool results, and durable session state as authoritative; inspect them instead of assuming '
       + 'earlier narration is still current. Make concrete progress and verify the result. Before '
       + 'claiming completion, gather evidence that the whole objective is achieved, read the current '
-      + 'goal, and mark it complete. If work remains, leave the goal active for the next round. Follow '
+      + 'goal, and mark it complete. If work remains, read the goal and use update_goal with the current '
+      + 'goal id, revision, and roundsStarted as decision_round: choose continue, yield, or wait. '
+      + 'Before waiting for the user, continue or delegate independently authorized work. Waiting stops '
+      + 'later goal rounds; it does not cancel work already running. Without a decision, later rounds stop. Follow '
       + 'the configured goal-tool policy before reporting a blocker.\n'
       + '</goal_round>',
   }]

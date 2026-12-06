@@ -70,7 +70,7 @@ const handle = await ctx.agents.create({
 
 每次 inbox 变更都会提交一条规范化的 `agent/inbox/spliced` 事件。投影注册表会同步折叠该事件，因此 `Session.append()` 返回时，实时投影已经反映该 splice。插入、编辑、移除、领取与取消都通过同一组标准 splice 坐标回放。普通删除携带 `outcome: 'canceled'` 并发出 `agent/inbox/discarded { message }`；领取使用不带 outcome 的纯删除，并发出 `agent/inbox/claimed`。每次插入都会发出 `agent/inbox/inserted { message }`。`MessageId` 在两个待处理列表之间保持唯一。需要被移除消息的消费方应使用 claimed 或 discarded 通知，而不依赖 splice 前的 `session/event` 投影视图。
 
-`Agent.tryGenerateEphemeral()` 仅在 loop 空闲且收件箱为空时接收调用方提供的临时文本。它通过当前 `agent/request` 选择模型，只调用明确支持临时流的适配器，不传递工具或 Session 身份，也不将提示或结果写入 Session。输出上限为 128 token 和 2,000 个文本字符；30 秒后向调用方返回不可用。底层路由和提供方依赖协作式取消；它们结束前不会启动下一次临时调用。新输入、维护、取消或销毁会中止该调用，前台工作无需等待。提示中包含的上下文由调用方负责授权和选择。
+`Agent.tryGenerateEphemeral()` 在 loop 空闲且收件箱为空时接收调用方提供的临时文本。它通过当前 `agent/request` 选择模型，并要求适配器支持临时流。请求省略工具和 Session 身份，提示和结果均不写入 Session。`maxOutputTokens` 可指定 1 至 2048 的整数作为单次请求的输出上限，原请求上限更低时取较低值。省略该参数时，初始上限为 128 token，推理耗尽预算时可在同一路由和模型上扩大预算至最多 2048 token 后重试。预算无效、输出截断且没有剩余尝试、回复超过 2,000 个文本字符或请求达到 30 秒时，返回 `unavailable`。新输入、维护、取消或销毁会发出取消信号并释放临时请求占用，前台无需等待提供方结束。调用方负责选择和授权提示中使用的上下文。
 
 ### 一个步骤做什么
 

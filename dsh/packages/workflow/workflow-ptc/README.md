@@ -39,14 +39,14 @@ With those dependencies available, mount the engine and its model-facing consume
 | Field | Default | Meaning |
 |---|---|---|
 | `provider` | `spawn` | Host-side subagent provider used by `agent()` calls. |
-| `maxConcurrentAgents` | `0` | Concurrent `agent()` ceiling; `0` resolves from available CPU parallelism. |
+| `maxConcurrentAgents` | `0` | Concurrent `agent()` ceiling; `0` resolves to `min(8, max(1, availableParallelism() - 2))` (aligned with `maxActiveSubagents = 8`). |
 | `maxTotalAgents` | `1000` | Total `agent()` calls one run may start. |
 | `maxItemsPerCall` | `4096` | Items accepted by one `parallel()` or `pipeline()` call. |
 | `syncTimeoutMs` | `5000` | VM timeout for the script's initial synchronous slice, in milliseconds. |
 
 An owning consumer may set `WorkflowStartRequest.subagentProvider` and lower `WorkflowStartRequest.maxTotalAgents` for one run. Script hooks cannot change either choice. Process heap, output, control and termination limits belong to the Node PTC provider; the engine adds no overall elapsed timer. The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-workflow-ptc) defines accepted engine fields.
 
-The Node PTC provider's `maxPendingCalls` also limits workflow concurrency: child startup, result waits and disposal use those slots. Progress batches use at most one additional slot. Leave headroom when setting `maxConcurrentAgents`.
+The Node PTC provider's `maxPendingCalls` also limits workflow concurrency: child startup, result waits and disposal use those slots. Progress batches use at most one additional slot. Leave headroom when setting `maxConcurrentAgents`. When `ctx.subagents.startActivation()` reaches `maxActiveSubagents` (`ACTIVATION_LIMIT_REACHED`), `startChild` queues under backpressure instead of failing with `AGENT_START`: it awaits any active child of the current workflow run to settle, or polls with bounded exponential backoff up to 500 ms when other subagents hold the slots, aborting when the run cancels.
 
 An `agent()` call without a model override uses the backend's configured default or the parent's route. For an explicit provider or model, the engine captures the calling Session's [model-selection policy](../../subagent/tool-subagent/README.md) from a selection-enabled tool visible in the current scope. It fills an omitted field from the backend's declared defaults or the parent's route, then rejects a missing or unapproved route and adapter preflight failures before starting a child. The captured policy stays with the workflow run when settings or the preset change.
 

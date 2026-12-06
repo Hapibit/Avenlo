@@ -2297,6 +2297,49 @@ describe('per-program execution controls', () => {
     return { ...state, agent, session, execute }
   }
 
+  it('exposes only explicitly selected native calls in a process-restricted PTC session', async () => {
+    const { ctx, session, agent } = await controlledSetup()
+    const direct = registerEcho(ctx)
+    const other = registerEcho(ctx, 'other')
+    const release = ctx.sandboxPolicy.restrictProcesses(candidate => candidate.id === session.id, ['echo'])
+    const executeDirect = (name: string) => ctx.tools.execute({
+      callId: ToolCallId('direct-preview'), name, arguments: { value: 'allowed' }, agent, signal: testToolSignal,
+    })
+    try {
+      expect((await ctx.systemPrompt.assemble({ scope: agent })).tools.map(tool => tool.name)).toEqual(['echo', RUN_CODE_NAME])
+      expect((await executeDirect('echo')).isError).toBe(false)
+      expect((await executeDirect('other')).isError).toBe(true)
+      expect(direct).toEqual([{ value: 'allowed' }])
+      expect(other).toEqual([])
+      release()
+      expect((await ctx.systemPrompt.assemble({ scope: agent })).tools.map(tool => tool.name)).toEqual([RUN_CODE_NAME])
+      expect((await executeDirect('echo')).isError).toBe(true)
+    } finally { release(); await ctx.fiber.dispose() }
+  })
+
+  it('forces a fresh read-only program without changing the Session or nested tool permissions', async () => {
+    const { ctx, runtime, session, execute } = await controlledSetup()
+    vi.spyOn(runtime, 'supportsStrictReadOnlyProcess', 'get').mockReturnValue(true)
+    const calls = registerEcho(ctx)
+    runtime.behavior = async (request) => {
+      const echo = request.bindings[0]?.functions.echo
+      if (echo === undefined) throw new Error('nested structured tool missing')
+      const result = await echo({ value: 'allowed' })
+      return { logs: [], value: typeof result === 'string' ? result : 'done' }
+    }
+    const release = ctx.sandboxPolicy.restrictProcesses(candidate => candidate.id === session.id)
+    try {
+      await expect(execute({ code: 'return await tools.echo({value:"allowed"})' })).resolves.toMatchObject({ isError: false })
+      expect(runtime.lastRequest).toMatchObject({ strictReadOnly: true, sandboxPolicy: { mode: 'read-only', sessionId: session.id } })
+      expect(runtime.lastRequest?.stateOwner).toBeUndefined()
+      expect(calls).toEqual([{ value: 'allowed' }])
+      expect(ctx.sandboxPolicy.overrideOf(session)).toBeUndefined()
+      const refused = await execute({ sandbox_permissions: 'workspace-write', justification: 'test only' })
+      expect(refused.isError).toBe(true)
+      expect(JSON.stringify(refused.content)).toContain('cannot escalate')
+    } finally { release(); await ctx.fiber.dispose() }
+  })
+
   it('executes an agentless confined program without a Session execution scope', async () => {
     const { ctx, runtime } = await controlledSetup()
     try {

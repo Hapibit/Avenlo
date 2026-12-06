@@ -33,8 +33,8 @@
   en: 76f3f791f53d1005
   zh: e5b262db24e6eb83
 /deepseek-ai-dsh-tool-pwsh/use-this-package/what-can-go-wrong:
-  en: c1a9cc1201ed3a89
-  zh: a43a659d350e9d4a
+  en: be2ff195e90b03d7
+  zh: 60ea3a05f32b4c1b
 /deepseek-ai-dsh-tool-pwsh/understand-the-implementation:
   en: 165313776a851b51
   zh: 828f48807036aff0
@@ -57,17 +57,17 @@
   en: cf78b9dd5596495f
   zh: bd44560f8c2435e8
 /deepseek-ai-dsh-tool-pwsh/model-experience/system-prompt/what-the-model-sees:
-  en: ed8a75117d71cc5d
-  zh: 7b9119a5246d096e
+  en: 74c3c8f5586b2ebb
+  zh: 13561c5fb2700c39
 /deepseek-ai-dsh-tool-pwsh/model-experience/system-prompt/what-the-model-sees/pwsh-guidance:
   en: de907562b460fc1b
   zh: 2a398555cc929dd3
 /deepseek-ai-dsh-tool-pwsh/model-experience/system-prompt/token-effect:
-  en: 4fea242a5deec6d2
-  zh: 8dcbe863eb960a4d
+  en: 6d00c71a07bf4d46
+  zh: b64663f17566199e
 /deepseek-ai-dsh-tool-pwsh/model-experience/system-prompt/kv-cache-effect:
-  en: 3959f5f66ff2f4be
-  zh: 66636c0d90becdb1
+  en: 86c8309479692c70
+  zh: 1735127ce1db3a2b
 /deepseek-ai-dsh-tool-pwsh/model-experience/tool-schemas:
   en: 3039bc5e7a796b21
   zh: 6b7a9eaf69c9ea53

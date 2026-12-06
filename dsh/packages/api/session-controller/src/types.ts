@@ -183,6 +183,8 @@ export interface SessionSummary {
   readonly sessionId: SessionId
   readonly updatedAt: number
   readonly running: boolean
+  /** Count of actively progressing owned background subagents when greater than zero. */
+  readonly activeSubagentCount?: number
   readonly blank: boolean
   readonly parentSessionId?: SessionId
   readonly origin?: 'subagent'
@@ -215,6 +217,12 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     'session/projections-unavailable': Record<string, never>
     'session/writer-held': { readonly sessionId: SessionId }
     'session/agent-busy': { readonly reason: string }
+    'session/stop-unconfirmed': {
+      readonly reason: string
+      readonly lateCount?: number
+      readonly unattributedCount?: number
+    }
+    'session/stop-unattributed': { readonly count: number }
     'session/invalid-time-zone': { readonly value: string }
     'session/workspace-attach-failed': { readonly sessionId: SessionId; readonly workspaceId: string }
     'agent-preset/conflict': {
@@ -383,11 +391,19 @@ export interface SessionUpdateQueueValue {
 /** Active-turn cancellation request. */
 export interface SessionCancelRequest {
   readonly sessionId: SessionId
+  /** Direct parent address when stopping a live managed child Session. */
+  readonly parentSessionId?: SessionId
 }
 
 /** Receipt after cancellation is admitted to the live Agent. */
 export interface SessionCancelValue {
   readonly accepted: true
+  /** All activity attributed to this stop settled; absent for older hosts. */
+  readonly ownedStopped?: boolean
+  /** Active unowned jobs are not included in the stop. */
+  readonly unattributedActiveJobs?: number
+  /** Newly registered jobs whose relation to the stopped work was not proven. */
+  readonly unconfirmedLateJobs?: number
 }
 
 /** Request to open one path prepared by a Session-aware caller on the Host desktop. */
@@ -583,6 +599,8 @@ export type SessionFollowFrame =
 /** Complete live control baseline emitted once per control stream generation. */
 export interface SessionControlBaseline {
   readonly projections: Readonly<Record<SessionId, SessionProjectionBaseline>>
+  /** Active owned background subagent counts (> 0) keyed by live Session id; omitted when none are active. */
+  readonly activeSubagentCounts?: Readonly<Record<SessionId, number>>
 }
 
 /** One finished projection value and its durable watermark. */
@@ -591,12 +609,23 @@ export interface SessionProjectionUpdate {
   readonly key: string
   readonly value: JsonValue
   readonly seq: number
+  /** Monotone intra-seq revision when runtime-derived state updates without a new Session event. */
+  readonly revision?: number
+}
+
+/** Live replacement of one Session's active owned background subagent count. */
+export interface SessionSubagentActivityUpdate {
+  /** Owning Session identity. */
+  readonly sessionId: SessionId
+  /** Current count of progressing owned subagents (`0` when all settled or parked). */
+  readonly activeSubagentCount: number
 }
 
 /** Host-wide live state stream. Each generation starts with exactly one baseline. */
 export type SessionControlFrame =
   | { readonly type: 'baseline'; readonly value: SessionControlBaseline }
   | ({ readonly type: 'projection' } & SessionProjectionUpdate)
+  | ({ readonly type: 'subagent-activity' } & SessionSubagentActivityUpdate)
 
 declare module '@deepseek-ai/cordis' {
   interface Events {

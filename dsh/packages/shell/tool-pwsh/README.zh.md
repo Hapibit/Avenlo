@@ -66,7 +66,7 @@ kind: "package-reference"
 
 ### 可能出什么问题
 
-没有 PowerShell 执行器的组合永远不会激活该工具，且注入的服务（`tools`、`shell`、`systemPrompt`、`shellEnv`）必须全部存在。没有任务运行时的后台调用会以 `background jobs unavailable: load @deepseek-ai/dsh-jobs and @deepseek-ai/dsh-tool-jobs` 失败；没有沙箱执行器时的 `sandbox_permissions` 会以 `sandbox_permissions is not available in this composition (no sandboxing executor to escalate)` 失败。
+没有 PowerShell 执行器的组合永远不会激活该工具，且注入的服务（`tools`、`shell`、`systemPrompt`、`shellEnv`）必须全部存在。没有任务运行时的后台调用会以 `background jobs unavailable: load @deepseek-ai/dsh-jobs and @deepseek-ai/dsh-tool-jobs` 失败；没有沙箱执行器时的 `sandbox_permissions` 会以 `sandbox_permissions is not available in this composition (no sandboxing executor to escalate)` 失败。注册切换或移除任务版失败时，只要所属插件仍然活动，就会尝试恢复前台注册。清理或恢复时观察到的错误会一并报告；注入和注册表恢复活动后，可以再次尝试后台模式。
 
 -----
 
@@ -126,21 +126,21 @@ kind: "package-reference"
 
 #### 模型看到什么
 
-该插件注册作用域内的每次请求都在 first-party 顺序 1010 处包含以下 pwsh 指引。按作用域实施的工具限制可以隐藏 schema，却不会移除这个独立注册的区段。
+在默认组装的提示词中，以下 pwsh 指引仅在本插件注册的 `pwsh` 工具对 agent 作用域可见时以第一方顺序值 1010 出现，包括 PTC 模式。其他实现以同名工具遮蔽它时不会收到本指引。
 
 ##### Pwsh 指引
 
 ```markdown
-Non-zero exits are reported as `[exit code: N]` markers; investigate failures before moving on. On Windows a killed process settles as `[exit code: 1]` without a signal marker; treat a bare exit 1 after an interruption as a termination, not a command failure.
+Non-zero exits are reported as `[exit code: N]` markers in native foreground results when no signal is present. Check signal, stop, timeout, and background status too. On Windows, a killed process in a native result settles as `[exit code: 1]` without a signal marker; treat a bare exit 1 after an interruption as a termination, not a command failure. In PTC, inspect kind: foreground results provide exitCode, signal, timedOut, and aborted, with stopped when applicable; inspect sandbox.denied and sandbox.runnerFailed when present; background or promoted results provide a jobId and are not final command results. Investigate failures before moving on.
 ```
 
 #### Token 影响
 
-插件激活期间，每次请求都会产生少量固定的输入 token 开销。
+区段出现时，每次请求会产生少量固定的输入 token 开销。
 
 #### KV Cache 影响
 
-只要注册作用域与提示词文本不变，前缀就保持稳定。插件激活或释放可能使从该提示词区段起的复用失效。
+只要能力可见性与提示词文本不变，前缀就保持稳定。插件激活、释放或作用域可见性变化可能使从该区段起的复用失效。
 
 ### 工具 schema
 

@@ -1,7 +1,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent, Inbox, InboxState } from '@deepseek-ai/dsh-agent'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import type { ContextFormed } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
+import type { ContextFormed, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { afterEach, describe, expect, it } from 'vitest'
 import { SessionControlController } from '../src/control.ts'
@@ -10,6 +10,8 @@ import {
   mountAgentLoopTestDependencies,
   mountAgentLoopTestHarness,
 } from '@deepseek-ai/dsh-agent-loop-testkit'
+import SubagentRuntime, { NO_START_CAPABILITIES } from '@deepseek-ai/dsh-subagent'
+import { ApiSessionList } from '../src/list.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -206,5 +208,217 @@ describe('Session control Inbox projection', () => {
       if (next.value.type === 'projection' && next.value.key === 'inbox') values.push(next.value.value as unknown as InboxState)
     }
     expect(values.map(value => value['next-turn'].map(item => item.id))).toEqual([[first.id], [first.id, second.id]])
+  })
+
+  it('pushes derived child plan updates with intra-seq revision without fabricating child seqs', async () => {
+    const { ctx, control, agent: root } = await harness()
+    const child = await ctx.agents.create({
+      sessionId: SessionId('child-derived-plan'),
+      parentAgent: root,
+      meta: { parentSession: root.id, origin: 'subagent', delegationDepth: 1 },
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+
+    // Register a minimal plan projection + runtime seam matching PlanModeController.
+    let parentPlanActive = false
+    const planListeners = new Set<() => void>()
+    ctx.sessionProjections.register({
+      key: 'plan',
+      stateVersion: 1,
+      stateSchema: { parse: (v: unknown) => v } as never,
+      init: () => ({ active: false, wanted: null, running: null, activeAtLastHeader: null }),
+      apply: state => state,
+      wire: {
+        viewSchema: { parse: (v: unknown) => v } as never,
+        view: state => ({ active: state.active, pending: false }),
+      },
+    })
+    ;(ctx as { provide(name: string, value: object): void }).provide('planMode', {
+      subscribe(listener: () => void) {
+        planListeners.add(listener)
+        return () => { planListeners.delete(listener) }
+      },
+      effectiveProjection(target: Agent, base?: { active: boolean; pending: boolean }) {
+        const ownActive = target === root ? parentPlanActive : (base?.active ?? false)
+        const inheritedActive = ctx.agents.isOwnedBy(target.id, root) && parentPlanActive
+        return {
+          active: ownActive,
+          pending: false,
+          effectiveActive: ownActive || inheritedActive,
+          inheritedActive,
+        }
+      },
+    })
+
+    const abort = new AbortController()
+    const iterator = control.control(abort.signal)[Symbol.asyncIterator]()
+    const baseline = await iterator.next()
+    expect(baseline.value).toMatchObject({
+      type: 'baseline',
+      value: {
+        projections: {
+          'child-derived-plan': {
+            asOfSeq: -1,
+            values: {
+              plan: { active: false, pending: false, effectiveActive: false, inheritedActive: false },
+            },
+          },
+        },
+      },
+    })
+
+    // Parent enters plan mode -> child log seq remains 0 (asOfSeq -1), revision increments to 1!
+    parentPlanActive = true
+    for (const listener of planListeners) listener()
+
+    const pushedOnFrames: SessionControlFrame[] = []
+    while (pushedOnFrames.length < 2) {
+      const next = await iterator.next()
+      if (next.done) break
+      if (next.value.type === 'projection' && next.value.key === 'plan') pushedOnFrames.push(next.value)
+    }
+    const childOnFrame = pushedOnFrames.find(
+      frame => frame.type === 'projection' && frame.sessionId === child.agent.id,
+    )
+    expect(childOnFrame).toEqual({
+      type: 'projection',
+      sessionId: child.agent.id,
+      key: 'plan',
+      seq: -1,
+      revision: 1,
+      value: { active: false, pending: false, effectiveActive: true, inheritedActive: true },
+    })
+    expect(child.agent.session.seq).toBe(0)
+
+    // Parent exits plan mode -> child receives revision 2 clearing effectiveActive/inheritedActive!
+    parentPlanActive = false
+    for (const listener of planListeners) listener()
+
+    const pushedOffFrames: SessionControlFrame[] = []
+    while (pushedOffFrames.length < 2) {
+      const next = await iterator.next()
+      if (next.done) break
+      if (next.value.type === 'projection' && next.value.key === 'plan') pushedOffFrames.push(next.value)
+    }
+    const childOffFrame = pushedOffFrames.find(
+      frame => frame.type === 'projection' && frame.sessionId === child.agent.id,
+    )
+    expect(childOffFrame).toEqual({
+      type: 'projection',
+      sessionId: child.agent.id,
+      key: 'plan',
+      seq: -1,
+      revision: 2,
+      value: { active: false, pending: false, effectiveActive: false, inheritedActive: false },
+    })
+
+    abort.abort()
+    await child.dispose()
+  })
+
+  it('streams activeSubagentCount frames and summary counts while root turn is idle', async () => {
+    const ctx = new Context()
+    ownedContexts.add(ctx)
+    const cwd = process.cwd()
+    await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
+    await ctx.plugin(SubagentRuntime)
+    const releaseStep = Promise.withResolvers<undefined>()
+    const enteredChild = Promise.withResolvers<Agent>()
+    class PauseAdapter extends LlmAdapter {
+      override resolveModel(provider: string, id: string): Promise<LlmResolvedModelInfo> {
+        return Promise.resolve({ provider, id, name: id })
+      }
+
+      override async *stream(): AsyncIterable<StreamChunk> {
+        await releaseStep.promise
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'done' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+    ctx.llm.registerAdapter(['mock'], new PauseAdapter())
+    ctx.subagents.registerProvider({
+      name: 'bg-local',
+      capabilities: NO_START_CAPABILITIES,
+      inheritsParentContext: false,
+      prepareContinuable: () => Promise.resolve({}),
+    })
+    const loop = await mountAgentLoopTestHarness(ctx)
+    const root = await loop.create(SessionId('idle-root'), { provider: 'mock', model: 'mock' }, { cwd })
+    ctx.on('agent/pre-step', ({ agent }, next) => {
+      if (agent !== root) enteredChild.resolve(agent)
+      return next()
+    })
+    const list = new ApiSessionList(ctx, 16)
+    const control = new SessionControlController(ctx)
+
+    const abort = new AbortController()
+    const iterator = control.control(abort.signal)[Symbol.asyncIterator]()
+    const initial = await iterator.next()
+    if (initial.done) throw new Error('Expected an initial control frame')
+    expect(initial.value).toMatchObject({ type: 'baseline' })
+    if (initial.value.type === 'baseline') {
+      expect(initial.value.value.activeSubagentCounts).toBeUndefined()
+    }
+    expect(list.summaryFor(root.session).activeSubagentCount).toBeUndefined()
+
+    const activation = await ctx.subagents.startActivation({
+      provider: 'bg-local',
+      label: 'bg-worker',
+      delivery: 'caller',
+      signal: new AbortController().signal,
+      request: { parent: root, prompt: [{ type: 'text', text: 'run in background' }] },
+    })
+    await enteredChild.promise
+    expect(root.status).toBe('idle')
+    expect(list.summaryFor(root.session)).toMatchObject({
+      sessionId: root.id,
+      running: false,
+      activeSubagentCount: 1,
+    })
+
+    let startActivityFrame: SessionControlFrame | undefined
+    while (startActivityFrame === undefined) {
+      const next = await iterator.next()
+      if (next.done) break
+      if (next.value.type === 'subagent-activity' && next.value.sessionId === root.id && next.value.activeSubagentCount === 1) {
+        startActivityFrame = next.value
+      }
+    }
+    expect(startActivityFrame).toEqual({
+      type: 'subagent-activity',
+      sessionId: root.id,
+      activeSubagentCount: 1,
+    })
+
+    // Reconnect baseline while background child is still active includes activeSubagentCounts.
+    const secondAbort = new AbortController()
+    const secondIter = control.control(secondAbort.signal)[Symbol.asyncIterator]()
+    const secondBaseline = await secondIter.next()
+    expect(secondBaseline.value).toMatchObject({
+      type: 'baseline',
+      value: { activeSubagentCounts: { [root.id]: 1 } },
+    })
+    secondAbort.abort()
+
+    releaseStep.resolve(undefined)
+    await activation.result
+
+    let endActivityFrame: SessionControlFrame | undefined
+    while (endActivityFrame === undefined) {
+      const next = await iterator.next()
+      if (next.done) break
+      if (next.value.type === 'subagent-activity' && next.value.sessionId === root.id && next.value.activeSubagentCount === 0) {
+        endActivityFrame = next.value
+      }
+    }
+    expect(endActivityFrame).toEqual({
+      type: 'subagent-activity',
+      sessionId: root.id,
+      activeSubagentCount: 0,
+    })
+    expect(list.summaryFor(root.session).activeSubagentCount).toBeUndefined()
+
+    abort.abort()
   })
 })

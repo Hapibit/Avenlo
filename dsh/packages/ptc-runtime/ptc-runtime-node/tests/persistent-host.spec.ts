@@ -603,4 +603,41 @@ it('preserves logs in a result-level failure when temporary process pipes do not
   const result = await h.start({ program: '1', bindings: [] })
   expect(result.logs).toEqual(['captured before cleanup'])
   expect(result.error).toEqual({ kind: 'worker-exit', message: 'managed process exited but its output did not drain cleanly' })
+  expect(result.cleanupFailures).toBe(1)
+})
+
+it('reports cleanupFailures: 1 in persistent mode on unconfirmed cancellation, overflow, and idle-exit cleanup', async () => {
+  // 1. Clean completion omits cleanupFailures.
+  const clean = await setup()
+  clean.onBoot(() => { clean.emit(frame({ type: 'done', value: encodePtcJsonWire(1) })) })
+  const ok = await clean.start()
+  expect(ok.error).toBeUndefined()
+  expect(ok.cleanupFailures).toBeUndefined()
+  expect('cleanupFailures' in ok).toBe(false)
+
+  // 2. Cancellation with waitForExit returning false keeps cleanupFailures: 1 even under tiny maxOutputBytes.
+  const cancelled = await setup({ maxOutputBytes: 4 })
+  const booted = Promise.withResolvers<undefined>()
+  cancelled.onBoot(() => { booted.resolve(undefined) })
+  cancelled.waitForExit.mockResolvedValue(false)
+  const controller = new AbortController()
+  const pending = cancelled.start({ ...request, signal: controller.signal })
+  await booted.promise
+  controller.abort('cancel persistent')
+  const cancelledResult = await pending
+  expect(cancelledResult.error?.kind).toBe('output-limit')
+  expect(cancelledResult.cleanupFailures).toBe(1)
+
+  // 3. Idle-exited process path (exitOutcome !== undefined) reports cleanupFailures: 1 when waitForExit returns false.
+  const idleExit = await setup()
+  idleExit.onBoot(() => { idleExit.emit(frame({ type: 'done' })) })
+  await idleExit.start()
+  idleExit.waitForExit.mockResolvedValue(false)
+  idleExit.stdout.end()
+  idleExit.stderr.end()
+  idleExit.direct.resolve({ exitCode: 9, signal: null })
+  await Promise.resolve()
+  const afterIdleExit = await idleExit.runtime.run(idleExit.runtime.resolve({ ...request, program: '2' }))
+  expect(afterIdleExit.error?.kind).toBe('worker-exit')
+  expect(afterIdleExit.cleanupFailures).toBe(1)
 })

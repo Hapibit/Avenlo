@@ -2,20 +2,19 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { GoalView } from '@deepseek-ai/dsh-goal'
+import type { GoalRef, GoalView } from '@deepseek-ai/dsh-goal'
 import { HarnessError } from '@deepseek-ai/dsh-llm'
-import type { SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
+import type { SessionSeq } from '@deepseek-ai/dsh-session'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-session-projection'
 
-/** The calling agent plus the immutable event cut and open-turn start seq used for authority checks. */
+/** The calling agent plus the open-turn start seq used for authority checks. */
 export interface GoalToolExecution {
   readonly agent: Agent
-  readonly events: readonly SessionEvent[]
   readonly openTurnStartSeq: SessionSeq
 }
 
-/** Hard authority granted to one state-changing call. */
+/** An admitted Web prompt or a goal round requiring the driver's terminal check. */
 export type GoalToolAuthority =
   | { readonly kind: 'direct-human' }
   | { readonly kind: 'goal-round'; readonly goal: GoalView }
@@ -25,25 +24,23 @@ function reject(message: string, code = 'GOAL_TOOL_AUTHORITY_REQUIRED'): never {
   throw new HarnessError(message, code)
 }
 
-/** Resolve the immutable event cut and open-turn boundary without copying the turn suffix. */
-function openTurnEvents(
+/** Resolve the current open-turn start seq from the incremental turn boundary projection. */
+function openTurnStartSeq(
   ctx: Context,
   agent: Agent,
-): Pick<GoalToolExecution, 'events' | 'openTurnStartSeq'> {
-  // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-  const events = agent.session.snapshotEvents()
+): SessionSeq {
   const boundary = ctx.sessionProjections.stateOf(agent.session, 'turnBoundary')
   if (boundary === undefined || boundary.openTurnStartSeq === null) {
     reject('goal tools require an open model turn', 'GOAL_TOOL_DRIVER_REQUIRED')
   }
-  return { events, openTurnStartSeq: boundary.openTurnStartSeq }
+  return boundary.openTurnStartSeq
 }
 
 /**
  * Resolve and authenticate the calling agent and its driver boundary.
  * @param ctx - Context carrying the live agent registry.
  * @param exec - Tool execution metadata supplied by the registry.
- * @returns The authenticated agent, immutable event cut, and open-turn boundary.
+ * @returns The authenticated agent and open-turn boundary.
  */
 export function goalToolExecution(ctx: Context, exec: ToolRunContext): GoalToolExecution {
   const agent = exec.agent
@@ -57,61 +54,39 @@ export function goalToolExecution(ctx: Context, exec: ToolRunContext): GoalToolE
       'GOAL_TOOL_DRIVER_REQUIRED',
     )
   }
-  return { agent, ...openTurnEvents(ctx, agent) }
-}
-
-/** Whether the captured open turn contains an event accepted by `predicate`. */
-function someOpenTurnEvent(
-  execution: GoalToolExecution,
-  predicate: (event: SessionEvent) => boolean,
-): boolean {
-  for (let seq = execution.openTurnStartSeq + 1; seq < execution.events.length; seq += 1) {
-    const event = execution.events[seq]
-    if (event !== undefined && predicate(event)) return true
-  }
-  return false
+  return { agent, openTurnStartSeq: openTurnStartSeq(ctx, agent) }
 }
 
 /**
- * Whether host-attested human input appears in the current root-agent turn.
- * An omitted `Agent.followup()` / `steer()` source resolves to `user`, so non-human
- * producers must supply their own source rather than inheriting this authority.
+ * Whether the current root-agent turn contains an exact admitted owner direct human prompt.
  */
-function hasDirectHumanInput(ctx: Context, execution: GoalToolExecution): boolean {
+function hasDirectHumanInput(ctx: Context, execution: GoalToolExecution, ref: GoalRef | null): boolean {
   if (!ctx.agents.roots().includes(execution.agent)) return false
-  return someOpenTurnEvent(execution, event =>
-    event.type === 'user/message' && event.data.source.kind === 'user')
-}
-
-/** Whether this turn is the current goal's exact admitted round. */
-function isMatchingGoalRound(execution: GoalToolExecution, goal: GoalView): boolean {
-  return someOpenTurnEvent(execution, event => event.type === 'user/message'
-    && event.data.source.kind === 'goal'
-    && event.data.source.goalId === goal.id
-    && event.data.source.revision === goal.revision
-    && event.data.source.round === goal.roundsStarted)
+  return ctx.goals.findDirectPromptAdmission(execution.agent, execution.openTurnStartSeq, ref) !== undefined
 }
 
 /**
- * Require authority originating in a human message accepted by a runtime root.
+ * Require an admitted owner direct human prompt for one exact Goal state.
  * @param ctx - Context carrying the live agent graph.
  * @param execution - Authenticated current tool execution.
+ * @param ref - exact current goal revision, or null before creation.
  */
-export function requireDirectHuman(ctx: Context, execution: GoalToolExecution): void {
-  if (hasDirectHumanInput(ctx, execution)) return
-  reject('this goal operation requires a direct human turn on a top-level agent')
+export function requireDirectHuman(ctx: Context, execution: GoalToolExecution, ref: GoalRef | null): void {
+  if (hasDirectHumanInput(ctx, execution, ref)) return
+  reject('this goal operation requires an admitted owner direct human prompt on a top-level agent')
 }
 
 /**
- * Resolve completion authority from either direct human input or the exact goal round.
+ * Resolve an admitted direct human prompt or a Goal candidate for the driver's terminal check.
  * @param ctx - Context carrying live agents and goal state.
  * @param execution - Authenticated current tool execution.
- * @returns The direct-human or exact-goal-round authority grant.
+ * @returns The direct human authority or Goal candidate.
  */
 export function completionAuthority(ctx: Context, execution: GoalToolExecution): GoalToolAuthority {
-  if (hasDirectHumanInput(ctx, execution)) return { kind: 'direct-human' }
   const goal = ctx.goals.get(execution.agent)
-  if (goal !== undefined && isMatchingGoalRound(execution, goal)) {
+  if (goal !== undefined) {
+    const ref = { id: goal.id, revision: goal.revision }
+    if (hasDirectHumanInput(ctx, execution, ref)) return { kind: 'direct-human' }
     return { kind: 'goal-round', goal }
   }
   return reject('complete and blocked require a direct human turn or the current goal round')

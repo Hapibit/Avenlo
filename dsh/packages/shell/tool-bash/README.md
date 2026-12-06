@@ -90,7 +90,7 @@ This section explains the design decisions behind the tool and points at the cod
 - **Model-facing consumer of the shell seam.** The tool is the Consumer role of the bash capability: it registers the `bash` schema, renders results, and resolves per-call policy, while the executor seam owns process mechanics.
 - **Request from named args only.** The tool never exposes `stdin`, `env`, or `stdoutMaxBytes`; it builds each request from command/workdir/timeout/signal fields plus the registry-collected `dshEnv`, so model-supplied keys cannot replace managed values.
 - **Non-zero exits are reported, not errored.** Only infrastructure failures (spawn errors, aborts) surface as tool errors; the model interprets exit codes and markers.
-- **Every command belongs to the job runtime when one is composed.** A call registers its process handle with `ctx.jobs` as it starts, whether the model asked for the background or the tool waits on it; ids, ownership, completion notices, and disposal are the runtime's, and this tool only maps bash exit and sandbox facts into job output. Without a registry the tool is foreground-only, and it swaps between the two registrations as the registry comes and goes.
+- **Every command belongs to the job runtime when one is composed.** A call registers its process handle with `ctx.jobs` as it starts, whether the model asked for the background or the tool waits on it; ids, ownership, completion notices, and disposal are the runtime's, and this tool only maps bash exit and sandbox facts into job output. Without a registry the tool is foreground-only, and it swaps between the two registrations as the registry comes and goes. If a registration transition or job-backed removal fails, the plugin attempts to restore the foreground registration while its owner is active. Errors observed during cleanup or restoration are reported together; background mode can be retried when the injection and registry are active again.
 
 ### Source map
 
@@ -134,21 +134,21 @@ Read these pages when the package-level contract is not enough. They move from t
 
 #### What the model sees
 
-Every request in this plugin's registration scope contains the bash guidance below at first-party order 1000. The policy owner contributes current sandbox state through its cache-safe runtime context rather than changing this section. Scoped tool restrictions can hide the schema without removing this independently registered section.
+In the default assembled prompt, the bash guidance below appears at first-party order 1000 only when this plugin's registered `bash` tool is visible to the agent's scope, including in PTC mode. A different implementation that shadows it by name does not receive this guidance. The policy owner contributes current sandbox state through its cache-safe runtime context rather than changing this section.
 
 ##### Bash guidance
 
 ```markdown
-Check the [exit code: N] marker on every bash result; investigate failures before moving on.
+Inspect each bash result. In native foreground results, a clean exit adds no exit marker; a nonzero exit without a signal is marked [exit code: N]. Check signal, stop, timeout, and background status too. In PTC, inspect kind: foreground results provide exitCode, signal, timedOut, and aborted, with stopped when applicable; inspect sandbox.denied and sandbox.runnerFailed when present; background or promoted results provide a jobId and are not final command results. Investigate failures before moving on.
 ```
 
 #### Token effect
 
-Small fixed input cost per request while the plugin is active, unchanged by sandbox mode or mode switches.
+Small fixed input cost per request when the section is present; sandbox mode does not change it.
 
 #### KV Cache effect
 
-Prefix-stable while the registration scope and prompt text are unchanged. Plugin activation or disposal may invalidate reuse from this prompt section; sandbox mode switches do not.
+Prefix-stable while capability visibility and prompt text are unchanged. Plugin activation, disposal, or scoped visibility changes may invalidate reuse from this section; sandbox mode does not change it.
 
 ### Tool schemas
 

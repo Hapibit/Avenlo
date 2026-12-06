@@ -26,7 +26,7 @@ import { z as zod } from 'zod'
 import z from '@deepseek-ai/schemastery'
 import type {} from '@deepseek-ai/dsh-agent'
 import type { SandboxExecutionPolicy, SandboxMode } from '@deepseek-ai/dsh-sandbox'
-import type { Session } from '@deepseek-ai/dsh-session'
+import type { Session, SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 
@@ -101,6 +101,17 @@ declare module '@deepseek-ai/dsh-session-projection/types' {
   }
 }
 
+/** Process admission and isolation evidence owned by the executor. */
+export interface RawProcessActivity {
+  /** Flag the current process as proven fully read-only before exposing its bindings. */
+  proveReadOnly(): void
+  /** Remove the activity after the executor has confirmed cleanup. */
+  release(): void
+}
+
+/** A temporary restriction on raw programs for one Session. */
+export type ProcessReadOnlyRestriction = (session: Session) => boolean
+
 /**
  * The sandbox-policy service (`ctx.sandboxPolicy`). Owns the deployment
  * default mode, fallback workspace root, and current request-time policy
@@ -122,6 +133,69 @@ export class SandboxPolicyService extends Service {
   readonly defaultMode: SandboxMode
   /** The absolute `workspace-write` fallback root for calls without a session cwd. */
   readonly workspaceRoot: string
+  private readonly processRestrictions = new Set<{
+    restrict: ProcessReadOnlyRestriction
+    directTools: ReadonlySet<string>
+  }>()
+  private readonly processActivity = new Set<{ owner: SessionId; readOnly: boolean }>()
+
+  /**
+   * Contribute an additional read-only requirement for raw processes. File tools keep their ordinary policy.
+   * @param restriction - Monotonic decision evaluated against the initiating Session.
+   * @param directTools - Existing structured tools callable without invoking a raw interpreter in the restricted scope.
+   * @returns An idempotent disposer that removes this contribution.
+   */
+  restrictProcesses(restriction: ProcessReadOnlyRestriction, directTools: readonly string[] = []): () => void {
+    const entry = { restrict: restriction, directTools: new Set(directTools) }
+    this.processRestrictions.add(entry)
+    return () => { this.processRestrictions.delete(entry) }
+  }
+
+  /**
+   * Check restrictions on a Session's raw process execution.
+   * @param session - The initiating Session, omitted only for trusted agentless callers.
+   * @returns True when a registered policy requires full read-only process enforcement.
+   */
+  requiresReadOnlyProcess(session: Session | undefined): boolean {
+    return session !== undefined && [...this.processRestrictions].some(entry => entry.restrict(session))
+  }
+
+  /**
+   * Read the intersection of directly callable tools admitted by every matching process restriction.
+   * @param session - Session in the tool presentation scope.
+   * @returns Existing tool names that remain directly callable in PTC mode.
+   */
+  directToolsUnderProcessRestriction(session: Session | undefined): readonly string[] {
+    if (session === undefined) return []
+    const [first, ...rest] = [...this.processRestrictions].filter(entry => entry.restrict(session))
+    if (first === undefined) return []
+    return [...first.directTools].filter(name => rest.every(entry => entry.directTools.has(name)))
+  }
+
+  /**
+   * Track pending and running raw execution until the owning executor settles it.
+   * @param owner - Session initiating the process; trusted agentless runs have no Session fence.
+   * @returns The executor's activity handle.
+   */
+  trackProcess(owner: SessionId | undefined): RawProcessActivity {
+    const activity = owner === undefined ? undefined : { owner, readOnly: false }
+    if (activity !== undefined) this.processActivity.add(activity)
+    return {
+      proveReadOnly: () => { if (activity !== undefined) activity.readOnly = true },
+      release: () => { if (activity !== undefined) this.processActivity.delete(activity) },
+    }
+  }
+
+  /**
+   * Check for raw work without verified read-only enforcement, including an unfinished launch.
+   * @param owner - Session owning the execution.
+   * @returns Whether the Session still owns unverified or writable raw activity.
+   */
+  hasUnrestrictedProcess(owner: SessionId): boolean {
+    for (const activity of this.processActivity) if (activity.owner === owner && !activity.readOnly) return true
+    return false
+  }
+
   constructor(ctx: Context, config: Config) {
     super(ctx, 'sandboxPolicy')
     // schemastery (static Config) already filled `mode`; the cast records that
@@ -155,16 +229,19 @@ export class SandboxPolicyService extends Service {
   /**
    * Resolve the complete policy for one capability call. An approved explicit
    * mode outranks the session's last `sandbox/mode` event, which outranks the
-   * deployment default. A session cwd is its workspace-write boundary; the
-   * configured root is the fallback for agentless calls and sessions without a
-   * cwd.
+   * deployment default, while any matching {@link restrictProcesses} entry
+   * monotonically clamps the resolved mode to `'read-only'`. A session cwd is
+   * its workspace-write boundary; the configured root is the fallback for
+   * agentless calls and sessions without a cwd.
    * @param request - optional session and approved mode override.
    * @returns the fully resolved per-call mode and absolute workspace root.
    */
   resolve(request: SandboxPolicyRequest = {}): SandboxExecutionPolicy {
     const { session } = request
+    const baseMode = request.mode ?? (session === undefined ? undefined : this.overrideOf(session)) ?? this.defaultMode
+    const mode: SandboxMode = this.requiresReadOnlyProcess(session) ? 'read-only' : baseMode
     return {
-      mode: request.mode ?? (session === undefined ? undefined : this.overrideOf(session)) ?? this.defaultMode,
+      mode,
       workspaceRoot: resolveWorkspaceRoot(session?.header.cwd ?? this.workspaceRoot),
       ...session === undefined ? {} : { sessionId: session.id },
     }

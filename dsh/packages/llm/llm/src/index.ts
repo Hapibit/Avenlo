@@ -189,12 +189,16 @@ export interface PreparedLlmCall {
    * @returns the chunk stream, including the `llm/stream` waterfall.
    */
   stream(options: GenerateOptions): AsyncIterable<StreamChunk>
+  /** Dispatch a transient text-only request when explicitly supported by the adapter. */
+  streamEphemeral?: (options: GenerateOptions) => AsyncIterable<StreamChunk>
 }
 
 /** One adapter-owned model-resolution generation bound to its eventual stream call. */
 export interface PreparedAdapterCall {
   /** Exact model metadata from the same adapter generation as {@link stream}. */
   readonly model: LlmResolvedModelInfo
+  /** Explicitly supported transient request, with no provider extension state changes. */
+  readonly streamEphemeral?: (options: GenerateOptions) => AsyncIterable<StreamChunk>
   /** Dispatch through that generation without re-reading dynamic connection facts. */
   stream(options: GenerateOptions): AsyncIterable<StreamChunk>
 }
@@ -981,6 +985,7 @@ export class LlmRuntime extends TypertRemoteService {
         ? { maxTokens: true }
         : {},
     })
+    const ephemeral = adapterCall.streamEphemeral?.bind(adapterCall)
     let dispatched = false
     return Object.freeze({
       config: resolvedConfig,
@@ -992,6 +997,16 @@ export class LlmRuntime extends TypertRemoteService {
         : { inputModalities: Object.freeze([...modelInfo.inputModalities]) },
       ...modelInfo.systemPromptUpdate === undefined ? {} : { systemPromptUpdate: modelInfo.systemPromptUpdate },
       ...modelInfo.toolUpdate === undefined ? {} : { toolUpdate: modelInfo.toolUpdate },
+      ...ephemeral === undefined ? {} : {
+        streamEphemeral: (options: GenerateOptions): AsyncIterable<StreamChunk> => {
+          if (dispatched || !callConfigEquals(options, resolvedConfig) || options.tools !== undefined
+            || options.sessionId !== undefined || options.toolHistory !== undefined) {
+            throw new LlmError('invalid ephemeral LLM call', 'INVALID_PREPARED_CALL')
+          }
+          dispatched = true
+          return ephemeral(options)
+        },
+      },
       stream: (options: GenerateOptions): AsyncIterable<StreamChunk> => {
         if (dispatched) {
           throw new LlmError('a prepared LLM call can only be dispatched once', 'INVALID_PREPARED_CALL')

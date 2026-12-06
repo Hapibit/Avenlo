@@ -14,7 +14,11 @@ import { randomUUID } from 'node:crypto'
 import AgentRegistry, { type Agent, type AgentHandle } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { MockAdapter, textResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
+import { MockAdapter, textResponse, toolCallResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
+import GoalService from '@deepseek-ai/dsh-goal'
+import * as goalDriver from '@deepseek-ai/dsh-goal-round-driver'
+import * as toolGoal from '@deepseek-ai/dsh-tool-goal'
+import type { PeerId, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 
 import SessionStore, { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
@@ -1315,5 +1319,187 @@ describe('HarnessSdkJsonRpcServer', () => {
 
     await expect(server.shutdown()).rejects.toBe(listenerFailure)
     expect(disposed.toSorted()).toEqual(Array.from({ length: subscription }, (_, index) => index + 1))
+  })
+
+  it('admits SDK prompts for direct goal creation while keeping hasWebPromptAdmission false', async () => {
+    const storageDir = await mkdtemp(join(tmpdir(), 'dsh-jsonrpc-goal-'))
+    const ctx = await makeHarness(storageDir)
+    await ctx.plugin(GoalService)
+    await ctx.plugin(goalDriver)
+    await ctx.plugin(toolGoal)
+
+    let step = 0
+    let observedDirect: boolean | undefined
+    let observedWeb: boolean | undefined
+    ctx.llm.registerAdapter(['mock'], new MockAdapter([
+      () => {
+        step += 1
+        const agent = ctx.agents.get(SessionId('sdk-goal'))!
+        const events = agent.session.snapshotEvents()
+        const turnStart = events.find(event => event.type === 'turn/start')
+        const userMessage = events.find(event => event.type === 'user/message')
+        if (turnStart !== undefined && userMessage?.type === 'user/message') {
+          observedDirect = ctx.goals.hasDirectPromptAdmission(agent, userMessage.data.id, turnStart.seq, null)
+          observedWeb = ctx.goals.hasWebPromptAdmission(agent, userMessage.data.id, turnStart.seq, null)
+        }
+        return toolCallResponse('sdk-create', 'create_goal', { objective: 'sdk goal' })
+      },
+      () => {
+        step += 1
+        const agent = ctx.agents.get(SessionId('sdk-goal'))!
+        const current = ctx.goals.get(agent)
+        if (current === undefined) throw new Error('expected created SDK goal')
+        return toolCallResponse('sdk-complete', 'update_goal', {
+          goal_id: current.id,
+          revision: current.revision,
+          action: 'complete',
+        })
+      },
+      () => {
+        step += 1
+        return textResponse('sdk goal done')
+      },
+    ]))
+
+    const server = new HarnessSdkJsonRpcServer(ctx, new FakeTransport())
+    try {
+      await server.initialize({ cwd: storageDir, provider: 'mock', model: 'mock' })
+      await server.handleRequest('session/prompt', {
+        sessionId: 'sdk-goal',
+        contentBlocks: [{ type: 'text', text: 'create sdk goal' }],
+      })
+      await server.wait({ sessionId: 'sdk-goal' })
+      expect(step).toBe(3)
+      expect(observedDirect).toBe(true)
+      expect(observedWeb).toBe(false)
+      const agent = ctx.agents.get(SessionId('sdk-goal'))!
+      expect(ctx.goals.get(agent)).toMatchObject({ objective: 'sdk goal', phase: 'complete' })
+      const events = agent.session.snapshotEvents()
+      for (const callId of ['sdk-create', 'sdk-complete']) {
+        const result = events.find(event => event.type === 'tool/result' && event.data.message.toolCallId === callId)
+        expect(result?.type === 'tool/result' && result.data.message.isError).toBe(false)
+      }
+    } finally {
+      await server.shutdown()
+      await ctx.fiber.dispose()
+      await rm(storageDir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects goal creation on unauthorized RPC, model-initiated, and aborted SDK prompts', async () => {
+    const storageDir = await mkdtemp(join(tmpdir(), 'dsh-jsonrpc-goal-reject-'))
+    const ctx = await makeHarness(storageDir)
+    await ctx.plugin(GoalService)
+    await ctx.plugin(goalDriver)
+    await ctx.plugin(toolGoal)
+
+    const observedAdmissions: boolean[] = []
+    const rejectedFlow = (sessionId: string, callId: string) => [
+      () => {
+        const agent = ctx.agents.get(SessionId(sessionId))!
+        const events = agent.session.snapshotEvents()
+        const turnStart = events.findLast(event => event.type === 'turn/start')
+        const userMessage = events.findLast(event => event.type === 'user/message')
+        if (turnStart !== undefined && userMessage?.type === 'user/message') {
+          observedAdmissions.push(ctx.goals.hasDirectPromptAdmission(agent, userMessage.data.id, turnStart.seq, null))
+        }
+        return toolCallResponse(callId, 'create_goal', { objective: `rejected-${callId}` })
+      },
+      () => textResponse(`rejected-${callId}`),
+    ]
+
+    ctx.llm.registerAdapter(['mock'], new MockAdapter([
+      ...rejectedFlow('sdk-rpc', 'sdk-rpc-create'),
+      ...rejectedFlow('sdk-initiator', 'sdk-init-create'),
+      textResponse('warmup done'),
+      ...rejectedFlow('sdk-abort', 'sdk-abort-create'),
+    ]))
+
+    const invocation: RemoteInvocation = {
+      request: { namespace: 'session', method: 'prompt', args: { request: { sessionId: 'sdk-rpc', requestId: 'req-1' } } },
+      service: 'sessionController',
+      peer: {
+        id: 'sdk-rpc-peer' as PeerId,
+        ctx,
+        principal: { kind: 'owner' },
+        interactions: 'answer',
+        signal: new AbortController().signal,
+        dispose: async () => {},
+      },
+      signal: new AbortController().signal,
+      uplink: <In>(): AsyncIterable<In> => ({
+        [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
+      }),
+    }
+    const rpcServer = new HarnessSdkJsonRpcServer(ctx.extend({ invocation }), new FakeTransport())
+    const server = new HarnessSdkJsonRpcServer(ctx, new FakeTransport())
+
+    try {
+      await rpcServer.initialize({ cwd: storageDir, provider: 'mock', model: 'mock' })
+      await rpcServer.prompt({ sessionId: 'sdk-rpc', contentBlocks: [{ type: 'text', text: 'rpc' }] })
+      await rpcServer.wait({ sessionId: 'sdk-rpc' })
+      const rpcAgent = ctx.agents.get(SessionId('sdk-rpc'))!
+      expect(ctx.goals.get(rpcAgent)).toBeUndefined()
+      const rpcResult = rpcAgent.session.snapshotEvents().find(
+        event => event.type === 'tool/result' && event.data.message.toolCallId === 'sdk-rpc-create',
+      )
+      expect(rpcResult?.type === 'tool/result' && rpcResult.data.message.isError).toBe(true)
+
+      await server.initialize({ cwd: storageDir, provider: 'mock', model: 'mock' })
+      const caller = await ctx.agentLoop.create(SessionId('sdk-caller'), { provider: 'mock', model: 'mock' })
+      await ctx.agents.withInitiator(caller, () =>
+        server.prompt({ sessionId: 'sdk-initiator', contentBlocks: [{ type: 'text', text: 'initiated' }] }))
+      await server.wait({ sessionId: 'sdk-initiator' })
+      const initAgent = ctx.agents.get(SessionId('sdk-initiator'))!
+      expect(ctx.goals.get(initAgent)).toBeUndefined()
+      const initResult = initAgent.session.snapshotEvents().find(
+        event => event.type === 'tool/result' && event.data.message.toolCallId === 'sdk-init-create',
+      )
+      expect(initResult?.type === 'tool/result' && initResult.data.message.isError).toBe(true)
+
+      await server.prompt({ sessionId: 'sdk-abort', contentBlocks: [{ type: 'text', text: 'warmup' }] })
+      await server.wait({ sessionId: 'sdk-abort' })
+      const abortAgent = ctx.agents.get(SessionId('sdk-abort'))!
+      const revokeCalls: Array<ReturnType<typeof vi.fn>> = []
+      const openSpy = vi.spyOn(ctx.goals, 'openHostPromptAdmission').mockImplementation((channel, targetSessionId) => {
+        openSpy.mockRestore()
+        const admission = ctx.goals.openHostPromptAdmission(channel, targetSessionId)
+        if (admission === undefined) return undefined
+        return {
+          stage: (agent, message) => {
+            const ticket = admission.stage(agent, message)
+            const revokeSpy = vi.fn(() => { ticket.revoke() })
+            revokeCalls.push(revokeSpy)
+            return {
+              commit: () => { ticket.commit() },
+              revoke: revokeSpy,
+            }
+          },
+        }
+      })
+      vi.spyOn(abortAgent, 'followup').mockImplementationOnce((message) => {
+        abortAgent.inject(message)
+        throw new Error('sdk enqueue failed')
+      })
+
+      await expect(server.prompt({ sessionId: 'sdk-abort', contentBlocks: [{ type: 'text', text: 'aborted' }] }))
+        .rejects.toThrow('sdk enqueue failed')
+      expect(revokeCalls).toHaveLength(1)
+      expect(revokeCalls[0]).toHaveBeenCalledOnce()
+
+      abortAgent.followup(createUserMessage({ content: [{ type: 'text', text: 'wake' }], source: { kind: 'user' } }))
+      await abortAgent.whenIdle()
+      expect(ctx.goals.get(abortAgent)).toBeUndefined()
+      const abortResult = abortAgent.session.snapshotEvents().find(
+        event => event.type === 'tool/result' && event.data.message.toolCallId === 'sdk-abort-create',
+      )
+      expect(abortResult?.type === 'tool/result' && abortResult.data.message.isError).toBe(true)
+      expect(observedAdmissions).toEqual([false, false, false])
+    } finally {
+      await rpcServer.shutdown()
+      await server.shutdown()
+      await ctx.fiber.dispose()
+      await rm(storageDir, { recursive: true, force: true })
+    }
   })
 })

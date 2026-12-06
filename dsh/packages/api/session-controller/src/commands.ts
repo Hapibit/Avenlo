@@ -75,6 +75,28 @@ function observeStopWait<T>(wait: Promise<T>): Promise<T> {
   return wait
 }
 
+/** Wait for a stop transaction to settle, or reject early when the prompt caller aborts. */
+async function awaitStopOrAbort(wait: Promise<unknown>, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted()
+  if (signal === undefined) {
+    await wait.catch(() => undefined)
+    return
+  }
+  let onAbort: (() => void) | undefined
+  try {
+    await Promise.race([
+      wait.catch(() => undefined),
+      new Promise<never>((_resolve, reject) => {
+        onAbort = () => { reject(signal.reason instanceof Error ? signal.reason : new Error('prompt was aborted')) }
+        signal.addEventListener('abort', onAbort, { once: true })
+      }),
+    ])
+  } finally {
+    if (onAbort !== undefined) signal.removeEventListener('abort', onAbort)
+  }
+  signal.throwIfAborted()
+}
+
 /**
  * Whether prompt content carries non-whitespace text or an attachment.
  * @param content - submitted or edited prompt parts.
@@ -371,23 +393,32 @@ export class SessionCommandController {
    * @param request - Session identity, prompt content, and delivery mode.
    * @param source - the `user-rpc` source recorded on the accepted message.
    * @param webAdmission - optional one-shot proof from the owning Web invocation.
+   * @param signal - optional caller cancellation signal for aborting admission before enqueue.
    * @returns acknowledgement that the Agent accepted the prompt.
    */
   async prompt(
     request: SessionPromptRequest,
     source: MessageSource,
     webAdmission?: GoalWebPromptAdmission,
+    signal?: AbortSignal,
   ): Promise<SessionPromptValue> {
+    const throwIfAborted = (): void => {
+      if (signal?.aborted) throw new RemoteError('gateway/cancelled', 'prompt was aborted', {})
+    }
+    throwIfAborted()
     const resolvingAgent = this.ctx.agents.get(request.sessionId)
     const revision = resolvingAgent === undefined ? 0 : this.stopRevisions.get(resolvingAgent) ?? 0
     const agent = await this.resolveAgent(request.sessionId)
+    throwIfAborted()
     if (this.hasPromptRequest(agent, request.requestId)) return { accepted: true }
     const hasImage = request.content.some(part => part.type === 'image')
     const admit = async (): Promise<SessionPromptValue> => {
       try {
+        throwIfAborted()
         if (hasImage) {
           const current = this.agents.selectionFor(agent).current
           const model = await this.ctx.llm.resolveModelInfo(current.provider, current.model)
+          throwIfAborted()
           if (model.inputModalities !== undefined && !model.inputModalities.includes('image')) {
             throw new RemoteError(
               'session/attachment-invalid',
@@ -401,10 +432,21 @@ export class SessionCommandController {
           receiptId => this.ctx.fileUploads.resolve(agent, receiptId),
         )
         const content = await this.ctx.attachments.admitPromptContent(admission.content)
+        throwIfAborted()
         // Two retries can both pass the early check while attachment admission
         // awaits. Recheck immediately before enqueue, without another await.
         if (this.hasPromptRequest(agent, request.requestId)) return { accepted: true }
         const message: UserMessage = createUserMessage({ content, source })
+        let stopped = (this.stopRevisions.get(agent) ?? 0) !== revision
+        let activeStop = this.stops.get(agent)
+        while (activeStop !== undefined) {
+          await awaitStopOrAbort(activeStop.promise, signal)
+          if (this.hasPromptRequest(agent, request.requestId)) return { accepted: true }
+          stopped = true
+          activeStop = this.stops.get(agent)
+        }
+        if ((this.stopRevisions.get(agent) ?? 0) !== revision) stopped = true
+        throwIfAborted()
         if (this.ctx.agents.get(agent.id) !== agent) {
           throw new RemoteError(
             'session/not-found',
@@ -413,11 +455,12 @@ export class SessionCommandController {
           )
         }
         using binding = this.ctx.fileUploads.bindPrompt(agent, admission.receiptIds, request.requestId)
-        const stopped = (this.stopRevisions.get(agent) ?? 0) !== revision
-        const ticket = stopped ? undefined : webAdmission?.stage(agent, message)
+        const ticket = webAdmission?.stage(agent, message)
         try {
-          if (stopped) agent.inbox.append('next-turn', message)
-          else if (request.mode === 'steer') agent.steer(message)
+          if (stopped) {
+            // Queue as a fresh turn after any in-flight cancellation settles so wakeAfterAbort cannot block whenIdle().
+            agent.send(message, 'next-turn', true)
+          } else if (request.mode === 'steer') agent.steer(message)
           else agent.followup(message)
           binding.commit()
           ticket?.commit()
@@ -426,6 +469,7 @@ export class SessionCommandController {
           throw error
         }
       } catch (error) {
+        if (signal?.aborted === true) throw new RemoteError('gateway/cancelled', 'prompt was aborted', {})
         if (remoteErrorOf(error) !== undefined) throw error
         if (error instanceof AttachmentError) {
           throw new RemoteError('session/attachment-invalid', error.message, { reason: error.code })
@@ -637,20 +681,17 @@ export class SessionCommandController {
         }
       }
       for (const job of listed) {
-        const active = job.status === 'running' || job.status === 'stopping'
-        if (job.owner !== owner.id || (!active && job.status !== 'failed') || captured.has(job.id)) continue
+        if (job.owner !== owner.id || (job.status !== 'running' && job.status !== 'stopping') || captured.has(job.id)) continue
         captured.add(job.id)
         late.delete(job.id)
-        const waitAbort = active ? new AbortController() : undefined
-        if (waitAbort !== undefined) {
-          try { jobs.suppressCompletionWake(job.id, owner.id) } catch (error) { failures.push(error) }
-          pendingKills.push({ id: job.id, owner: owner.id, waitAbort })
-        }
+        const waitAbort = new AbortController()
+        try { jobs.suppressCompletionWake(job.id, owner.id) } catch (error) { failures.push(error) }
+        pendingKills.push({ id: job.id, owner: owner.id, waitAbort })
         let wait: Promise<JobView>
         try {
           // The waiter must exist before kill so settlement cannot wake the
           // Session as an unobserved background result.
-          wait = jobs.wait(job.id, SESSION_STOP_TIMEOUT_MS, owner.id, waitAbort?.signal)
+          wait = jobs.wait(job.id, SESSION_STOP_TIMEOUT_MS, owner.id, waitAbort.signal)
         } catch (error) {
           failures.push(error)
           continue
@@ -693,11 +734,12 @@ export class SessionCommandController {
     let initialDescendantsCaptured = false
     let cancellingRoot = false
     let initialRootCancelPending = true
+    const isInitialRootCancelPending = (): boolean => initialRootCancelPending
     const captureRootIdle = (): Promise<void> => {
       let idle: Promise<void>
       try { idle = agent.whenIdle() } catch (error) {
         failures.push(error)
-        idle = Promise.reject(error)
+        idle = Promise.reject(error instanceof Error ? error : new Error(String(error)))
       }
       waits.push(observeStopWait(idle))
       return idle
@@ -776,12 +818,13 @@ export class SessionCommandController {
           captureJobs(child)
         })
         initialDescendantsCaptured = true
-        if (initialRootCancelPending) {
+        if (isInitialRootCancelPending()) {
           initialRootCancelPending = false
           cancelRoot()
         }
         while (killedCount < pendingKills.length) {
-          const job = pendingKills[killedCount++]!
+          const job = pendingKills[killedCount++]
+          if (job === undefined) continue
           try { jobs?.kill(job.id, job.owner, 'session stopped by user') } catch (error) {
             job.waitAbort.abort()
             failures.push(error)
@@ -793,10 +836,12 @@ export class SessionCommandController {
     try {
       captureAndCancel()
       const timeout = new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new RemoteError(
-          'session/stop-unconfirmed', 'The stop was requested, but the work did not settle before the timeout.',
-          { reason: 'Timed out waiting for Session work to stop' },
-        )), SESSION_STOP_TIMEOUT_MS)
+        timer = setTimeout(() => {
+          reject(new RemoteError(
+            'session/stop-unconfirmed', 'The stop was requested, but the work did not settle before the timeout.',
+            { reason: 'Timed out waiting for Session work to stop' },
+          ))
+        }, SESSION_STOP_TIMEOUT_MS)
       })
       const results: PromiseSettledResult<void>[] = []
       let joined = 0

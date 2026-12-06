@@ -88,10 +88,12 @@ interface TrackedJob {
   ring: OutputRing
   /** The model's consuming cursor; {@link JobRegistry.readAt} never moves it. */
   modelCursor: number
-  /** Whether the first post-settlement read already handed out `result`. */
+  /** Whether a read already handed out `result`. */
   resultDelivered: boolean
-  /** The one uncommitted delivery staged by {@link JobRegistry.stageRead}. */
-  pendingRead: PendingJobRead | undefined
+  /** Uncommitted deliveries staged by {@link JobRegistry.stageRead}, keyed by token. */
+  pendingReads: Map<object, PendingJobRead>
+  /** Disjoint committed slices ahead of {@link modelCursor} from out-of-order completions. */
+  ackedRanges: { from: number; next: number }[]
   /** Producer-shared progress line and commit binding. */
   state: ProducerState
   /** Terminal reason; a recorded kill reason is merged in at settlement. */
@@ -124,13 +126,27 @@ interface TrackedJob {
   spillPaths: (string | undefined)[]
 }
 
+/** One half-open byte range `[from, next)` in a job's output stream. */
+interface ByteRange {
+  readonly from: number
+  readonly next: number
+}
+
 /** One read staged for a tool result that has not been accepted yet. */
 interface PendingJobRead {
   readonly token: object
+  readonly job: TrackedJob
   readonly chunks: JobRead['chunks']
   readonly lossy: boolean
   readonly result: string | undefined
-  readonly next: number
+  readonly ranges: readonly ByteRange[]
+}
+
+/** First readable unclaimed output slice plus any evicted unclaimed gaps skipped to reach it. */
+interface UnclaimedJobSlice {
+  readonly ranges: readonly ByteRange[]
+  readonly chunks: JobRead['chunks']
+  readonly lossy: boolean
 }
 
 /** True for the three terminal {@link JobStatus} values. */
@@ -176,12 +192,17 @@ export class LocalJobRegistry extends JobRegistry {
   /** Schemastery-defaulted pull-source poll interval. */
   private readonly pumpPollMs: number
   private store = new Map<JobId, TrackedJob>()
-  private readonly pendingReads = new Map<object, TrackedJob>()
+  private readonly pendingReads = new Map<object, PendingJobRead>()
   private readonly suppressedWakes = new WeakSet<TrackedJob>()
   /** Terminal wait views retain their exact job only while the view is reachable. */
   private readonly stopWaitReceipts = new WeakMap<JobView, TrackedJob>()
   private readonly settlementDeliveries = new Map<JobEvent, { job: TrackedJob; delivered: boolean }>()
-  private readonly feedbackDeliveries = new Map<UserMessage, { agent: Agent; fromSeq: number; nextTurn: readonly UserMessage[]; nextStep: readonly UserMessage[] }>()
+  private readonly feedbackDeliveries = new Map<UserMessage, {
+    agent: Agent
+    fromSeq: number
+    nextTurn: readonly UserMessage[]
+    nextStep: readonly UserMessage[]
+  }>()
   /**
    * Controllers and scoped subscriptions layered by the scope that registered
    * them, in the tools-registry shape: a contribution files into its
@@ -321,7 +342,8 @@ export class LocalJobRegistry extends JobRegistry {
       ring,
       modelCursor: 0,
       resultDelivered: false,
-      pendingRead: undefined,
+      pendingReads: new Map(),
+      ackedRanges: [],
       state,
       detail: undefined,
       result: undefined,
@@ -388,26 +410,24 @@ export class LocalJobRegistry extends JobRegistry {
   }
 
   read(id: JobId, caller?: SessionId): JobRead {
-    const job = this.expect(id, caller)
-    if (job.pendingRead !== undefined) throw new Error(`jobs: job ${job.id} already has a staged read; acknowledge or release it first`)
-    return this.readJob(job)
+    return this.readJob(this.expect(id, caller))
   }
 
   override stageRead(id: JobId, caller?: SessionId): JobReadStage {
     const job = this.expect(id, caller)
-    if (job.pendingRead !== undefined) throw new Error(`jobs: job ${job.id} already has a staged read; acknowledge or release it first`)
-    const read = job.ring.readFrom(job.modelCursor)
-    const result = isTerminal(job.status) && !job.resultDelivered ? job.result : undefined
+    const slice = this.nextUnclaimedSlice(job)
+    const result = this.claimableResult(job)
     const token = {}
     const pending: PendingJobRead = {
       token,
-      chunks: read.chunks,
-      lossy: read.lossy,
+      job,
+      chunks: slice.chunks,
+      lossy: slice.lossy,
       result,
-      next: job.ring.total,
+      ranges: slice.ranges,
     }
-    job.pendingRead = pending
-    this.pendingReads.set(token, job)
+    job.pendingReads.set(token, pending)
+    this.pendingReads.set(token, pending)
     return {
       chunks: pending.chunks,
       lossy: pending.lossy,
@@ -418,30 +438,13 @@ export class LocalJobRegistry extends JobRegistry {
   }
 
   override ackRead(token: object, caller?: SessionId): void {
-    const job = this.pendingReads.get(token)
-    if (job === undefined) return
-    this.expect(job.id, caller)
-    const pending = job.pendingRead
-    if (pending?.token !== token) {
-      this.pendingReads.delete(token)
-      return
-    }
-    job.modelCursor = Math.max(job.modelCursor, pending.next)
-    if (pending.result !== undefined) job.resultDelivered = true
-    // Same rule as settlement: an acknowledgement consumes only the bytes its
-    // stage captured, so bytes that arrived later stay on top of the settled
-    // cap until the read that hands them to the model trims them.
-    if (isTerminal(job.status)) job.ring.trim(Math.max(this.settledRetainBytes, job.ring.total - job.modelCursor))
-    job.pendingRead = undefined
-    this.pendingReads.delete(token)
+    const pending = this.takePendingRead(token, caller)
+    if (pending === undefined) return
+    this.commitRead(pending.job, pending.ranges, pending.result !== undefined)
   }
 
   override releaseRead(token: object, caller?: SessionId): void {
-    const job = this.pendingReads.get(token)
-    if (job === undefined) return
-    this.expect(job.id, caller)
-    if (job.pendingRead?.token === token) job.pendingRead = undefined
-    this.pendingReads.delete(token)
+    this.takePendingRead(token, caller)
   }
 
   readAt(id: JobId, from: number, caller?: SessionId): JobOutputRead {
@@ -589,21 +592,116 @@ export class LocalJobRegistry extends JobRegistry {
   }
 
   /**
-   * Consume the ring from the model cursor; the result rides the first read
-   * after settlement. A terminal read is the point the settled stream drops
-   * to the settled cap: settlement kept every unconsumed byte for it.
+   * Consume the next unclaimed ring slice ahead of {@link TrackedJob.modelCursor};
+   * the terminal result rides one read after settlement only. Out-of-order
+   * completions hold {@link TrackedJob.modelCursor} behind any earlier unclaimed
+   * slice so its bytes stay retained until the contiguous prefix catches up.
    */
   private readJob(job: TrackedJob): JobRead {
-    const read = job.ring.readFrom(job.modelCursor)
-    job.modelCursor = job.ring.total
-    const result = isTerminal(job.status) && !job.resultDelivered ? job.result : undefined
-    if (result !== undefined) job.resultDelivered = true
-    if (isTerminal(job.status)) job.ring.trim(this.settledRetainBytes)
+    const slice = this.nextUnclaimedSlice(job)
+    const result = this.claimableResult(job)
+    this.commitRead(job, slice.ranges, result !== undefined)
     return {
-      chunks: read.chunks,
-      lossy: read.lossy,
+      chunks: slice.chunks,
+      lossy: slice.lossy,
       ...result !== undefined ? { result } : {},
       job: this.view(job),
+    }
+  }
+
+  /**
+   * Locate the first readable unclaimed byte slice at or above `modelCursor`,
+   * carrying any completely evicted unclaimed gaps skipped along the way so
+   * acknowledgement advances past them and reports the loss once.
+   */
+  private nextUnclaimedSlice(job: TrackedJob): UnclaimedJobSlice {
+    const occupied: ByteRange[] = [...job.ackedRanges]
+    for (const pending of job.pendingReads.values()) {
+      for (const range of pending.ranges) occupied.push(range)
+    }
+    occupied.sort((a, b) => a.from - b.from)
+
+    const earliest = job.ring.earliest
+    const total = job.ring.total
+    const claimed: ByteRange[] = []
+    let active: ByteRange | undefined
+    let cursor = job.modelCursor
+    for (const range of occupied) {
+      if (range.from > cursor) {
+        active = { from: cursor, next: range.from }
+        claimed.push(active)
+        if (active.next > earliest) break
+      }
+      cursor = Math.max(cursor, range.next)
+    }
+    if ((active === undefined || active.next <= earliest) && cursor < total) {
+      active = { from: cursor, next: total }
+      claimed.push(active)
+    }
+
+    if (active === undefined) {
+      return { ranges: [], chunks: [], lossy: false }
+    }
+    if (active.next <= earliest) {
+      return { ranges: claimed, chunks: [], lossy: true }
+    }
+    const read = job.ring.readFrom(active.from)
+    return {
+      ranges: claimed,
+      chunks: read.chunks.filter(chunk => chunk.at < active.next),
+      lossy: claimed.length > 1 || active.from < earliest,
+    }
+  }
+
+  /** Return the producer's terminal result only when no earlier read or active stage owns it. */
+  private claimableResult(job: TrackedJob): string | undefined {
+    if (!isTerminal(job.status) || job.resultDelivered || job.result === undefined) return undefined
+    for (const pending of job.pendingReads.values()) {
+      if (pending.result !== undefined) return undefined
+    }
+    return job.result
+  }
+
+  /** Validate caller access and detach one pending read token from both indexes. */
+  private takePendingRead(token: object, caller?: SessionId): PendingJobRead | undefined {
+    const pending = this.pendingReads.get(token)
+    if (pending === undefined) return undefined
+    this.expect(pending.job.id, caller)
+    pending.job.pendingReads.delete(token)
+    this.pendingReads.delete(token)
+    return pending
+  }
+
+  /**
+   * Merge committed ranges into {@link TrackedJob.ackedRanges}, advance
+   * {@link TrackedJob.modelCursor} along any contiguous prefix, and trim a
+   * settled ring down to the remaining unconsumed tail.
+   */
+  private commitRead(job: TrackedJob, ranges: readonly ByteRange[], deliveredResult: boolean): void {
+    if (deliveredResult) job.resultDelivered = true
+    if (ranges.length > 0) {
+      job.ackedRanges.push(...ranges)
+      job.ackedRanges.sort((a, b) => a.from - b.from)
+      const merged: { from: number; next: number }[] = []
+      for (const range of job.ackedRanges) {
+        if (range.from <= job.modelCursor) {
+          job.modelCursor = Math.max(job.modelCursor, range.next)
+          continue
+        }
+        const last = merged.at(-1)
+        if (last !== undefined && range.from <= last.next) {
+          last.next = Math.max(last.next, range.next)
+        } else {
+          merged.push({ from: range.from, next: range.next })
+        }
+      }
+      job.ackedRanges = merged
+    }
+    // Same rule as settlement: an acknowledgement consumes only the bytes its
+    // read captured, while out-of-order commits keep unconsumed front bytes
+    // retained on top of the settled cap until modelCursor catches up.
+    if (isTerminal(job.status)) {
+      job.ring.trim(Math.max(this.settledRetainBytes, job.ring.total - job.modelCursor))
     }
   }
 
@@ -793,10 +891,10 @@ export class LocalJobRegistry extends JobRegistry {
   /** Drop settled records and announce each removal, the one visible-set change no per-job record carries. */
   private drop(jobs: readonly TrackedJob[]): void {
     for (const job of jobs) {
-      if (job.pendingRead !== undefined) {
-        this.pendingReads.delete(job.pendingRead.token)
-        job.pendingRead = undefined
+      for (const token of job.pendingReads.keys()) {
+        this.pendingReads.delete(token)
       }
+      job.pendingReads.clear()
       this.store.delete(job.id)
       this.emit({ type: 'removed', job: this.view(job) }, job.owner)
     }

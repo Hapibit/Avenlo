@@ -19,6 +19,11 @@ declare module '@deepseek-ai/dsh-system-prompt' {
   interface AssembleContext {
     /** Agent for this assembly; absent on diagnostics. When present, `scope` must identify the same agent. */
     agent?: Agent
+    /**
+     * Unadmitted user-authored texts claimed for the current step before being appended to Session,
+     * ordered oldest-to-newest so dynamic runtime contexts can reflect the incoming turn immediately.
+     */
+    readonly pendingUserTexts?: readonly string[]
   }
 }
 
@@ -160,8 +165,36 @@ export type AssistantStreamFrame =
       | { readonly kind: 'abandoned' }
   }
 
+/** Options for {@link Agent.tryGenerateEphemeral}. */
+export interface EphemeralGenerationInput {
+  /** Caller-supplied transient user prompt text. */
+  prompt: string
+  /** Cancellation signal for this transient request. */
+  signal: AbortSignal
+  /** Integer output token cap from 1 to 2048. Supplying it limits generation to one request. */
+  maxOutputTokens?: number
+  /**
+   * Assemble the agent's read-only system prompt and refreshed runtime context
+   * for this transient call without mutating the Session or advancing
+   * runtime-context projection state (default `false`).
+   */
+  includeSystemContext?: boolean | undefined
+  /**
+   * Prefer the model's lowest supported reasoning effort (such as 'off', 'none', 'minimal', or 'low')
+   * instead of inheriting the session's active reasoning effort (default true).
+   * Set to false to preserve the session's configured effort.
+   */
+  preferLowReasoning?: boolean | undefined
+}
+
 declare module './types.ts' {
   interface Agent {
+    /**
+     * Generate a bounded transient reply without appending a Session event.
+     * @param input - transient prompt, cancellation signal, and optional budget and read-only context flags.
+     * @returns the trimmed text reply, or `{ kind: 'unavailable' }` when busy, cancelled, unsupported, or rejected.
+     */
+    tryGenerateEphemeral(input: EphemeralGenerationInput): Promise<{ kind: 'text'; text: string } | { kind: 'unavailable' }>
     /** The provider route and model this agent's requests use. */
     readonly options: AgentOptions
     /** The live session this agent drives; its log is the durable source of truth. */

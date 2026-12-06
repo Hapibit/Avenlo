@@ -49,7 +49,7 @@ goal 适合一个需要跨自动 Goal Round 持续的长期完成目标——例
 
 ### 会话投影
 
-`GoalService` 要求组合提供 `ctx.sessionProjections`（[`@deepseek-ai/dsh-session-projection`](../../session/session-projection/README.zh.md)），并在启动时注册 `goal` 投影单元；未组合投影注册表的组合无法激活 `ctx.goals`。该单元版本为 6，其宿主状态保留最新的有效当前 goal、所有曾使用的 goal id，以及第一次严格回放失败。客户端视图提供当前 goal；首次 create 前与 clear tombstone 后为 `null`。该键同时合并到 `SessionProjectionStateMap` 与 `SessionProjectionMap`；载体通过历史尾页和 `session/projection` 推送帧提供客户端值。
+`GoalService` 要求组合提供 `ctx.sessionProjections`（[`@deepseek-ai/dsh-session-projection`](../../session/session-projection/README.zh.md)），并在启动时注册 `goal` 投影单元；未组合投影注册表的组合无法激活 `ctx.goals`。该单元版本为 7，其宿主状态保留最新的有效当前 goal、所有曾使用的 goal id、最近一次 `goal/change` 序号与计数，以及第一次严格回放失败。客户端视图提供当前 goal；首次 create 前与 clear tombstone 后为 `null`。该键同时合并到 `SessionProjectionStateMap` 与 `SessionProjectionMap`；载体通过历史尾页和 `session/projection` 推送帧提供客户端值。
 
 ### 驱动生命周期
 
@@ -82,6 +82,10 @@ view.roundsStarted, view.maxGoalRounds // continuation progress
 view.activation                        // 'armed' | 'disarmed' — not persisted
 ```
 
+可信 Web 请求可在同一次同步 Goal 工具修改后保留授权。重绑定要求只有该次确切变更且输入顺序未变；宿主其他修改、清除重建、新输入与后续回合不能复用旧凭据。同步并发修改会返回版本过期错误，不向模型报告旧工具结果；已提交修改仍保留在日志中。
+
+工作反馈仅在真实 Subagent 或 Job producer 的同步发送窗口中接纳。Goal 绑定精确的活动 Agent 与冻结消息，拒绝重放和内容变更。反馈只保留已有工作授权，不能创建、编辑或恢复 Goal；producer 能力缺失时保守拒绝。
+
 -----
 
 <a id="understand-the-implementation"></a>
@@ -113,6 +117,8 @@ view.activation                        // 'armed' | 'disarmed' — not persisted
 ### 事件与归属
 
 `goal/changed` 在持久事件提交后触发，监听器失败会被隔离；载荷携带操作、精确 ref 与最新视图（clear tombstone 时省略）。`goal/activation-changed` 在不改变持久状态的情况下，转发携带精确当前 ref 的进程本地 `armed`／`disarmed` 边界；clear 后则不携带 goal。已准入的续行 Round 通过 `user/message` 事件上的 `GoalMessageSource { goalId, revision, round }` 归属，严格折叠会将其验证为当前 goal 的下一个已准入 Round。
+
+非 Remote 的 Web 接纳能力要求 Gateway 中经过浏览器 HTTP 路由认证且使用精确 owner `connection.browserPeer` 的活跃 `session/prompt` 调用。它为精确的活跃根 Agent、Session、请求和当前 Goal 状态（包括不存在 Goal）暂存不可变消息快照，在该调用仍活跃且成功入队后提交。无关 Goal 变更、消息丢弃或编辑、准入它的 turn 结束、Agent 释放、服务卸载与进程重启都会使证明失效。消息未准入前原样恢复时保留证明。来源标签本身不是证明，owner Peer 也不能证明操作者的现实身份或隔离同进程恶意插件。
 
 </details>
 

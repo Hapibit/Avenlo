@@ -859,5 +859,81 @@ describe('dsh-tool-workflow', () => {
       expect(ring).toContain('halfway')
       expect(jobs.read(jobId, parent.id).result).toContain('"ok": true')
     }, 15_000)
+
+    it.each(['unconfirmed-cleanup', 'runtime-reject', 'clean-stop'] as const)(
+      'propagates background workflow stop confirmation into jobs-local (%s)',
+      async (mode) => {
+        const ctx = new Context()
+        onTestFinished(async () => { await ctx.fiber.dispose() })
+        await ctx.plugin(SystemPrompt)
+        await ctx.plugin(ToolRuntime)
+        await ctx.plugin(AgentRegistry)
+        await ctx.plugin(LocalJobRegistry)
+        await ctx.plugin(ToolTasks)
+        await ctx.plugin(SessionProjectionRegistry)
+        provideWorkingDirectoryFixture(ctx)
+        await ctx.plugin(SubagentRuntime)
+        ctx.subagents.registerProvider({
+          name: 'spawn',
+          capabilities: { agentOptions: true, agentPreset: false, outputSchema: true, depthLimit: true },
+          inheritsParentContext: false,
+          start: () => Promise.reject(new Error('unexpected child start')),
+        })
+        const runtime = await mountWorkflowRuntime(ctx)
+        const entered = Promise.withResolvers<undefined>()
+        const outcome = Promise.withResolvers<Awaited<ReturnType<typeof runtime.run>>>()
+        vi.spyOn(runtime, 'run').mockImplementation(() => {
+          entered.resolve(undefined)
+          return outcome.promise
+        })
+        const release = vi.fn()
+        vi.spyOn(ctx.sandboxPolicy, 'trackProcess').mockReturnValue({ release, proveReadOnly: vi.fn() })
+        await ctx.plugin(PtcWorkflowEngine, {})
+        await ctx.plugin(toolWorkflow, {})
+        const session = Session.create(SessionId(`bg-stop-${mode}`))
+        const parent: Agent = {
+          id: session.id, options: {}, session, inbox: unsupportedInbox(), status: 'idle', ctx,
+          send: () => {}, followup: () => {}, steer: () => {}, inject: () => {}, cancel: () => {},
+          runMaintenance: task => task(new AbortController().signal), whenIdle: () => Promise.resolve(),
+          tryGenerateEphemeral: async () => ({ kind: 'unavailable' as const }),
+        }
+        await ctx.agents.register(parent)
+
+        const started = await execute(ctx, {
+          script: 'await new Promise(() => {})\nreturn null',
+          meta: { name: `bg-${mode}`, description: 'stop confirmation' },
+          run_in_background: true,
+        }, { agent: parent })
+        expect(started.isError).toBe(false)
+        if (started.isError) throw new Error('expected background acceptance')
+        const { jobId } = started.value as { jobId: JobId }
+
+        try {
+          await entered.promise
+          expect(ctx.jobs.kill(jobId, parent.id, 'session stop')).toBe('requested')
+          if (mode === 'unconfirmed-cleanup') {
+            outcome.resolve({ logs: [], error: { kind: 'abort', message: 'session stop' }, cleanupFailures: 1 })
+          } else if (mode === 'runtime-reject') {
+            outcome.reject(new Error('runtime process stop failed'))
+          } else {
+            outcome.resolve({ logs: [], error: { kind: 'abort', message: 'session stop' } })
+          }
+          const view = await ctx.jobs.wait(jobId, 5_000, parent.id)
+          expect(view.status).toBe('killed')
+          if (mode === 'clean-stop') {
+            expect(view.cleanupFailures).toBe(0)
+            expect(ctx.jobs.isProducerReportedForStop(view, jobId, parent.id)).toBe(true)
+            await vi.waitFor(() => { expect(release).toHaveBeenCalledOnce() })
+          } else {
+            expect(view.cleanupFailures).toBe(1)
+            expect(ctx.jobs.isProducerReportedForStop(view, jobId, parent.id)).toBe(false)
+            await new Promise(resolve => setImmediate(resolve))
+            expect(release).not.toHaveBeenCalled()
+          }
+        } finally {
+          outcome.resolve({ logs: [], error: { kind: 'abort', message: 'test cleanup' } })
+        }
+      },
+    )
   })
 })

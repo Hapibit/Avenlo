@@ -49,7 +49,7 @@ Load the package with a composition entry; the only deployment choice is the def
 
 ### Session projection
 
-`GoalService` requires `ctx.sessionProjections` ([`@deepseek-ai/dsh-session-projection`](../../session/session-projection/README.md)) and registers the `goal` projection unit at startup; a composition that omits the projection registry cannot activate `ctx.goals`. The unit's version 6 host state retains the latest valid current goal, every previously used goal id, and the first strict replay failure. Its client view exposes the current goal or `null` before the first create and after a clear tombstone. The key merges into both `SessionProjectionStateMap` and `SessionProjectionMap`; carriers serve the client value on the history tail page and the `session/projection` push frame.
+`GoalService` requires `ctx.sessionProjections` ([`@deepseek-ai/dsh-session-projection`](../../session/session-projection/README.md)) and registers the `goal` projection unit at startup; a composition that omits the projection registry cannot activate `ctx.goals`. The unit's version 7 host state retains the latest valid current goal, every previously used goal id, the latest `goal/change` sequence and count, and the first strict replay failure. Its client view exposes the current goal or `null` before the first create and after a clear tombstone. The key merges into both `SessionProjectionStateMap` and `SessionProjectionMap`; carriers serve the client value on the history tail page and the `session/projection` push frame.
 
 ### Drive the lifecycle
 
@@ -82,6 +82,10 @@ view.roundsStarted, view.maxGoalRounds // continuation progress
 view.activation                        // 'armed' | 'disarmed' — not persisted
 ```
 
+A verified Web request can retain its authority across one synchronous Goal tool mutation. Rebinding requires exactly that committed change and unchanged input ordering; host changes, clear/recreate cycles, new input, and later turns cannot reuse the earlier proof. A synchronous concurrent mutation returns a stale-revision error instead of reporting an obsolete tool result; committed mutations remain in the log.
+
+Work feedback is admitted only during the real Subagent or Job producer's synchronous delivery window. Goal binds the exact live Agent and frozen message and rejects replay and content changes. Feedback preserves existing work authorization; it cannot create, edit, or resume a Goal. An absent producer capability fails closed.
+
 -----
 
 <a id="understand-the-implementation"></a>
@@ -113,6 +117,8 @@ This section explains how the service realizes the behavior above; the observabl
 ### Events and attribution
 
 `goal/changed` fires after the durable event commits, with listener failures contained; the payload carries the operation, the exact ref, and the fresh view (absent for a clear tombstone). `goal/activation-changed` forwards a process-local `armed`/`disarmed` edge with the exact current ref, or no goal after a clear, without changing durable state. Admitted continuation rounds are attributed through `GoalMessageSource { goalId, revision, round }` on the `user/message` event, which the strict fold validates as the next admitted round of the current goal.
+
+The non-Remote Web admission capability requires an active Gateway `session/prompt` invocation admitted by the authenticated browser HTTP route for the exact owner `connection.browserPeer`. It stages an immutable message snapshot for the exact live root Agent, Session, request, and current Goal state, including an absent Goal; commit follows successful enqueue while that invocation remains active. An unrelated Goal change, message discard or edit, completion of its admitted turn, Agent disposal, service unload, and process restart invalidate the proof. An unchanged message restored before admission retains its proof. A source label alone is not proof, and an owner Peer does not establish the physical identity of its operator or isolate a malicious in-process plugin.
 
 </details>
 

@@ -14,10 +14,17 @@ import AgentRegistry, { agentEvents } from '@deepseek-ai/dsh-agent'
 import type { Agent, AgentStatus } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
-import SessionStore from '@deepseek-ai/dsh-session'
+import SessionStore, { SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Session } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
-import GoalService, { GoalId, applyGoalProjection, foldGoal, goalProjectionDefinition } from '@deepseek-ai/dsh-goal'
+import GoalService, {
+  GoalId,
+  applyGoalProjection,
+  applyGoalTurnProjection,
+  foldGoal,
+  goalProjectionDefinition,
+  goalTurnProjectionDefinition,
+} from '@deepseek-ai/dsh-goal'
 import type { GoalProjection, GoalProjectionState, GoalRef } from '@deepseek-ai/dsh-goal'
 import { unsupportedInbox } from '@deepseek-ai/dsh-agent-loop-testkit'
 
@@ -52,6 +59,7 @@ async function liveAgent(ctx: Context, session: Session): Promise<Agent> {
     cancel() {},
     runMaintenance: task => task(new AbortController().signal),
     whenIdle() { return Promise.resolve() },
+    tryGenerateEphemeral: async () => ({ kind: 'unavailable' as const }),
   }
   await ctx.agents.register(agent)
   return agent
@@ -163,10 +171,14 @@ describe('goal projection unit', () => {
     const state: GoalProjectionState = {
       current,
       seenGoalIds: [current.goal.id],
+      lastGoalChangeSeq: SessionSeq(0),
+      goalChangeCount: 1,
       failure: null,
     }
     expect(goalProjectionDefinition.stateSchema.parse(state)).toEqual(state)
     expect(goalProjectionDefinition.stateSchema.safeParse({ ...state, seenGoalIds: [] }).success).toBe(false)
+    expect(goalProjectionDefinition.stateSchema.safeParse({ ...state, lastGoalChangeSeq: null }).success).toBe(false)
+    expect(goalProjectionDefinition.stateSchema.safeParse({ ...state, lastGoalChangeSeq: null, goalChangeCount: 0 }).success).toBe(false)
     expect(goalProjectionDefinition.stateSchema.safeParse({
       ...state,
       current: { ...current, createdAt: 2, updatedAt: 1 },
@@ -258,5 +270,33 @@ describe('goal projection unit', () => {
     expect(bench.tailValues().goal).toBeNull()
     await fiber.dispose()
     expect('goal' in (bench.tailValues() ?? {})).toBe(false)
+  })
+
+  it('tracks lastGoalChangeSeq, goalChangeCount, and host-only goalTurn incrementally', () => {
+    const emptyTurn = goalTurnProjectionDefinition.init()
+    expect(goalTurnProjectionDefinition.stateSchema.parse(emptyTurn)).toEqual(emptyTurn)
+    const message = createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } })
+    const userOutsideTurn = { type: 'user/message', seq: SessionSeq(0), time: 1, data: message } as never
+    expect(applyGoalTurnProjection(emptyTurn, userOutsideTurn)).toBe(emptyTurn)
+
+    const turnStart = { type: 'turn/start', seq: SessionSeq(1), time: 2, data: { turn: 1 } } as never
+    const opened = applyGoalTurnProjection(emptyTurn, turnStart)
+    expect(opened).toEqual({ openTurns: [{ turn: 1, startSeq: SessionSeq(1), messages: [] }] })
+
+    const userInTurn = { type: 'user/message', seq: SessionSeq(2), time: 3, data: message } as never
+    const withMessage = applyGoalTurnProjection(opened, userInTurn)
+    expect(withMessage).toEqual({
+      openTurns: [{ turn: 1, startSeq: SessionSeq(1), messages: [{ seq: SessionSeq(2), message }] }],
+    })
+    expect(goalTurnProjectionDefinition.stateSchema.parse(withMessage)).toEqual(withMessage)
+
+    const unrelated = { type: 'step/start', seq: SessionSeq(3), time: 4, data: { turn: 1, step: 1 } } as never
+    expect(applyGoalTurnProjection(withMessage, unrelated)).toBe(withMessage)
+
+    const mismatchedEnd = { type: 'turn/end', seq: SessionSeq(4), time: 5, data: { turn: 99, reason: { kind: 'stop' } } } as never
+    expect(applyGoalTurnProjection(withMessage, mismatchedEnd)).toBe(withMessage)
+
+    const turnEnd = { type: 'turn/end', seq: SessionSeq(5), time: 6, data: { turn: 1, reason: { kind: 'stop' } } } as never
+    expect(applyGoalTurnProjection(withMessage, turnEnd)).toEqual({ openTurns: [] })
   })
 })

@@ -9,9 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-提供共享的 DeepSeek Messages 传输、请求配置和模型能力。组合 [API key](../llm-deepseek-api-key/README.zh.md) 或[账号](../llm-deepseek-account/README.zh.md)插件以提供鉴权、模型发现与 provider 注册。有效的设置更改在后续请求生效，进行中的请求保留原配置。本包可与 [pi-ai 适配器](../llm-pi-ai/README.zh.md)并用。
-
-`resolveAuth(connection)` 返回提供方持有的鉴权请求头，以及绑定本次请求凭据的可选失败回调。Messages 和 Files 直接使用这些请求头，不判断凭据类型。上传复用按端点和鉴权请求头的哈希隔离，不持久化原始凭据。
+提供共享的 DeepSeek Messages 传输、Files 上传支持、请求配置与模型能力，可与 [pi-ai 适配器](../llm-pi-ai/README.zh.md)并用。组合 [API key](../llm-deepseek-api-key/README.zh.md) 或[账号](../llm-deepseek-account/README.zh.md)插件以提供鉴权、模型发现与 provider 注册；`resolveAuth(connection)` 提供请求头而不持久化原始凭据，上传复用按端点与鉴权请求头哈希隔离。有效的设置更新在后续请求生效，进行中的请求保留原配置。普通调用触发已注册的请求扩展及其接受回调；预备的临时调用跳过请求扩展，但仍使用已配置鉴权并发送至远程端点。
 
 ## 目录
 

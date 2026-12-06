@@ -4,7 +4,7 @@ import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import BasicCompactionEngine from '@deepseek-ai/dsh-compaction-basic'
 import type { BasicCompactionConfig } from '@deepseek-ai/dsh-compaction-basic'
 import { selectCompactableRange } from '@deepseek-ai/dsh-compaction-basic/src/region.ts'
-import { frameSummary } from '@deepseek-ai/dsh-compaction-basic/src/summarizer.ts'
+import { frameSummary, selectCompactionInstruction } from '@deepseek-ai/dsh-compaction-basic/src/summarizer.ts'
 import type { SummarizationInput, SummaryResult } from '@deepseek-ai/dsh-compaction-basic/src/summarizer.ts'
 import { CompactionId, toolPairingBalancedAfter, toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
 import {
@@ -2317,5 +2317,132 @@ describe('route-priced image pressure', () => {
       .filter(node => result?.shadowedSeqs.includes(node.seq))
       .reduce((total, node) => total + node.heuristicTokens, 0)
     expect(summaryEvent?.data.shadowedTokenCount).toBe(shadowedHeuristic)
+  })
+
+  it('selects Chinese companion/study compaction template only for pure non-coding Chinese companion or study dialogues while keeping English engineering template for coding/tool sessions', () => {
+    const companionMessages: Message[] = [
+      createSystemMessage('你是一个温柔的虚拟伴侣搭子，来自 avenlo-companion，陪用户复习考研政治和聊日常心情。'),
+      createUserMessage({
+        content: [{ type: 'text', text: '今天复习线性代数特征值推导的时候有点卡壳，心情也有点低落，不过咱们之前约好这周日晚上一起复盘错题本的。' }],
+        source: { kind: 'test' },
+      }),
+    ]
+    const companionPrompt = selectCompactionInstruction(companionMessages)
+    expect(companionPrompt).toContain('## Primary Request and Intent')
+    expect(companionPrompt).toContain('## 情绪脉络与关系背景')
+    expect(companionPrompt).toContain('## 未兑现约定与共同经历')
+    expect(companionPrompt).toContain('使用自然简洁的中文总结')
+    expect(companionPrompt).not.toContain('Write concise English engineering prose.')
+
+    // Companion/memory read tool inside pure Chinese companion/study dialogue preserves Chinese template
+    const memoryToolMessages: Message[] = [
+      ...companionMessages,
+      createMessage({
+        role: 'assistant',
+        content: [{ type: 'tool-call', id: ToolCallId('tc-mem'), name: 'avenlo_memory_search', arguments: '{"query":"错题"}' }],
+        source: { kind: 'model', provider: MODEL, model: MODEL },
+      }),
+      createToolResultMessage({
+        callId: ToolCallId('tc-mem'),
+        content: [{ type: 'text', text: 'ok' }],
+        isError: false,
+      }),
+    ]
+    expect(selectCompactionInstruction(memoryToolMessages)).toContain('使用自然简洁的中文总结')
+
+    // Prior framed checkpoint scaffolding does not flip multi-round companion compaction back to English
+    const multiRoundMessages: Message[] = [
+      createUserMessage({
+        content: frameSummary([{ type: 'text', text: '## Primary Request and Intent\n- 上轮复习了线性代数特征值推导和错题复盘约定，今天继续巩固。' }]),
+        source: { kind: 'test' },
+      }),
+      createUserMessage({
+        content: [{ type: 'text', text: '刚才又顺了一遍推导，感觉开心多了，咱们接着复习下一题吧。' }],
+        source: { kind: 'test' },
+      }),
+    ]
+    expect(selectCompactionInstruction(multiRoundMessages)).toContain('使用自然简洁的中文总结')
+
+    // Static companion system prompt does NOT pollute a Chinese technical discussion without companion/study user signals
+    const chineseTechWithCompanionSys: Message[] = [
+      createSystemMessage('<companion_tutoring_guide>搭子陪伴指南</companion_tutoring_guide>'),
+      createUserMessage({
+        content: [{ type: 'text', text: '我们来讨论一下分布式事务里两阶段提交和最终一致性的权衡，以及高并发写入场景下锁粒度该怎么拆。' }],
+        source: { kind: 'test' },
+      }),
+    ]
+    expect(selectCompactionInstruction(chineseTechWithCompanionSys)).toContain('Write concise English engineering prose.')
+
+    const codingMessages: Message[] = [
+      createSystemMessage('你是一个搭子助手，同时帮用户写代码。'),
+      createUserMessage({
+        content: [{ type: 'text', text: '请帮我排查 packages/avenlo/memory/src/store.ts 里的 pnpm vitest 失败报错。' }],
+        source: { kind: 'test' },
+      }),
+    ]
+    const codingPrompt = selectCompactionInstruction(codingMessages)
+    expect(codingPrompt).toContain('Write concise English engineering prose.')
+
+    const codingToolMessages: Message[] = [
+      ...companionMessages,
+      createMessage({
+        role: 'assistant',
+        content: [{ type: 'tool-call', id: ToolCallId('tc-1'), name: 'run_command', arguments: '{}' }],
+        source: { kind: 'model', provider: MODEL, model: MODEL },
+      }),
+      createToolResultMessage({
+        callId: ToolCallId('tc-1'),
+        content: [{ type: 'text', text: 'ok' }],
+        isError: false,
+      }),
+    ]
+    expect(selectCompactionInstruction(codingToolMessages)).toContain('Write concise English engineering prose.')
+
+    // Prior Chinese companion checkpoint with all 7 headings + empty （无） bullets does NOT lock neutral Chinese tech chats in companion mode
+    const priorChineseCompanionCheckpoint = [
+      '## Primary Request and Intent',
+      '- 讨论分布式锁和一致性协议',
+      '## 情绪脉络与关系背景',
+      '- （无）',
+      '## 未兑现约定与共同经历',
+      '- （无）',
+      '## 学习进度与推导卡点',
+      '- （无）',
+      '## 待跟进事项',
+      '- （无）',
+      '## 当前进展',
+      '- 对比两阶段提交与 Raft 共识流程',
+      '## 下一步衔接',
+      '- 梳理节点宕机恢复时的日志截断边界',
+      '## 关键上下文',
+      '- 仅做架构概念讨论',
+    ].join('\n')
+    const neutralAfterChineseCheckpoint: Message[] = [
+      createUserMessage({
+        content: frameSummary([{ type: 'text', text: priorChineseCompanionCheckpoint }]),
+        source: { kind: 'test' },
+      }),
+      createUserMessage({
+        content: [{ type: 'text', text: '我们接着比较不同分区容错模型在网络抖动下的延迟表现和吞吐权衡。' }],
+        source: { kind: 'test' },
+      }),
+    ]
+    expect(selectCompactionInstruction(neutralAfterChineseCheckpoint)).toContain('Write concise English engineering prose.')
+
+    // Pure Chinese learning dialogue invoking avenlo_explain_widget remains in Chinese study compaction mode
+    const explainWidgetMessages: Message[] = [
+      ...companionMessages,
+      createMessage({
+        role: 'assistant',
+        content: [{ type: 'tool-call', id: ToolCallId('tc-widget'), name: 'avenlo_explain_widget', arguments: '{"topic":"特征值"}' }],
+        source: { kind: 'model', provider: MODEL, model: MODEL },
+      }),
+      createToolResultMessage({
+        callId: ToolCallId('tc-widget'),
+        content: [{ type: 'text', text: 'rendered' }],
+        isError: false,
+      }),
+    ]
+    expect(selectCompactionInstruction(explainWidgetMessages)).toContain('使用自然简洁的中文总结')
   })
 })

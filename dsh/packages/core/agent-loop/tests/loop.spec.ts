@@ -377,6 +377,61 @@ describe('agent loop', () => {
     expect(adapter.requests).toHaveLength(1)
   })
 
+  it('parks pre-stop input when cancelling maintenance with keepInbox and processes it on a later wake', async () => {
+    const adapter = new MockAdapter([textResponse('first'), textResponse('second')])
+    const ctx = await harness(adapter)
+    const agent = await ctx.agentLoop.create(SessionId('keep-maintenance-input'), {
+      provider: 'mock', model: 'mock',
+    })
+    const started = Promise.withResolvers<undefined>()
+    const maintenance = agent.runMaintenance(async (signal) => {
+      started.resolve(undefined)
+      await new Promise<void>((_resolve, reject) => {
+        signal.addEventListener('abort', () => { reject(new Error('maintenance aborted')) }, { once: true })
+      })
+    })
+    await started.promise
+    const queued = createUserMessage({ content: [{ type: 'text', text: 'queued before stop' }], source: { kind: 'user' } })
+    agent.followup(queued)
+    agent.cancel({ kind: 'user' }, { keepInbox: true })
+    await expect(maintenance).rejects.toThrow('maintenance aborted')
+    await agent.whenIdle()
+
+    expect(adapter.requests).toHaveLength(0)
+    expect(agent.inbox.nextTurn.map(message => message.id)).toEqual([queued.id])
+    const idle = waitForIdle(ctx, agent)
+    send(agent, 'wake after stop')
+    await idle
+    expect(userTexts(agent)).toEqual(['queued before stop', 'wake after stop'])
+    expect(adapter.requests).toHaveLength(2)
+  })
+
+  it('honors a new wake sent after keepInbox cancellation while maintenance is settling', async () => {
+    const adapter = new MockAdapter([textResponse('first'), textResponse('second')])
+    const ctx = await harness(adapter)
+    const agent = await ctx.agentLoop.create(SessionId('keep-maintenance-new-wake'), {
+      provider: 'mock', model: 'mock',
+    })
+    const started = Promise.withResolvers<undefined>()
+    const finish = Promise.withResolvers<undefined>()
+    const maintenance = agent.runMaintenance(async (signal) => {
+      started.resolve(undefined)
+      await new Promise<void>((resolve) =>{  signal.addEventListener('abort', () => { resolve() }, { once: true }) })
+      await finish.promise
+    })
+    await started.promise
+    send(agent, 'queued before stop')
+    agent.cancel({ kind: 'user' }, { keepInbox: true })
+    send(agent, 'new wake after stop')
+    finish.resolve(undefined)
+    await maintenance
+    await agent.whenIdle()
+
+    expect(userTexts(agent)).toEqual(['queued before stop', 'new wake after stop'])
+    expect(agent.inbox.nextTurn).toHaveLength(0)
+    expect(adapter.requests).toHaveLength(2)
+  })
+
   it('rejects a second maintenance task while one is active', async () => {
     const ctx = await harness(new MockAdapter([]))
     const agent = await ctx.agentLoop.create(SessionId('maintenance-busy'), {

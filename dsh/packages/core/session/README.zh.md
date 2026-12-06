@@ -47,6 +47,8 @@ session.append('user/message', { role: 'user', content: [{ type: 'text', text: '
 session.deriveMessages()         // the derived model history
 ```
 
+`session.recentUserText()` 最多检查当前 surface 的最后 64 个节点，按时间顺序返回至多四条非空、来源为 `source.kind=user` 的文字前缀，每条最多 400 个字符，并返回读取时的序号和 surface 内容代次。它跳过替换节点、带派生来源的事件、投影文字发生变化的节点和非文字内容，不派生助手、工具或其他来源的消息。该来源标签不能证明消息由真人撰写；调用方须自行核验授权，并在使用前核对返回的修订。
+
 表层事件（`system/message`、`developer/message`、`user/message`、`assistant/message`、`tool/result`）在类型化事件与追加输入中都必须带有 `surfaceOp`。替换操作仅接受 `{ op: 'replace', startSeq, endSeq }`，端点为包含边界的 `SessionSeq`，按当前 surface 顺序解释。assistant 消息会嵌入精确、紧凑的提供方流，并禁止 `sourceEventSeqs`。已知仅日志事件禁止这两个元数据字段，且从不产生消息。
 
 `developer/message` 存储工具添加名称，以及指向更早 `request/header` 的 `headerSeq` 引用。仅在存在添加块时必须携带该引用，每个名称必须在所引用的请求头中恰好对应一个完整模式。移除块仅记录工具名称，不携带请求头引用。重启、fork 和 surface 替换保留历史请求头；较早添加的定义不由当前注册表或最新请求头决定。`sourceEventSeqs` 继续描述派生来源及被替换节点。

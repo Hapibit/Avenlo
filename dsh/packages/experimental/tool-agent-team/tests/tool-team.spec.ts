@@ -142,6 +142,17 @@ async function waitNoAgent(ctx: Context, id: SessionId): Promise<void> {
 }
 
 describe('dsh-tool-team', () => {
+  it('declares read-only plan access for observation tools only', async () => {
+    const { ctx, lead } = await setup([])
+    const scope = scopeOf(lead.ctx)
+    for (const name of ['list_agents', 'wait_agent', 'team_task_list', 'team_task_get']) {
+      expect(ctx.tools.get(name, scope)?.planAccess).toBe('read')
+    }
+    for (const name of ['spawn_teammate', 'send_message', 'interrupt_agent', 'team_task_create', 'team_task_update']) {
+      expect(ctx.tools.get(name, scope)?.planAccess).toBeUndefined()
+    }
+  })
+
   it.each(['running', 'inactive', 'provisioning', 'failed'] as const)(
     'projects %s members consistently in creation, listing, and schemas', async (status) => {
       const { ctx, lead } = await setup([])

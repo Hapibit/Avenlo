@@ -2,10 +2,11 @@
 
 import { EventEmitter } from 'node:events'
 import { spawn, type ChildProcess } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
+import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
@@ -532,5 +533,97 @@ describe('web-app runtime glue', () => {
     errored.emit('error', new Error('spawn failed'))
     await errorAssertion
     expect(errored.listenerCount('close')).toBe(0)
+  })
+})
+
+describe('web-app bundle composition', () => {
+  it('mounts the moved Avenlo host plugins alongside pet and UI companions across presets', async () => {
+    const root = fileURLToPath(new URL('..', import.meta.url))
+    const manifest = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8')) as {
+      dependencies?: Record<string, string>
+      dsh?: { bundle?: { patch?: string | string[] } }
+    }
+    const patchList = Array.isArray(manifest.dsh?.bundle?.patch)
+      ? manifest.dsh.bundle.patch
+      : manifest.dsh?.bundle?.patch !== undefined
+        ? [manifest.dsh.bundle.patch]
+        : []
+    expect(patchList[0]).toBe('./cordis.patch.yml')
+
+    const hostRows = AppBoot.loadOverlayPatches('web-app-cordis', resolve(root, 'cordis.patch.yml'))
+      .flatMap(patch => patch.insert ?? [])
+    for (const [id, pkg, entry = pkg] of [
+      ['avenlo-memory', '@deepseek-ai/dsh-avenlo-memory'],
+      ['avenlo-graph', '@deepseek-ai/dsh-avenlo-graph'],
+      ['avenlo-companion', '@deepseek-ai/dsh-avenlo-companion'],
+      ['avenlo-voice', '@deepseek-ai/dsh-avenlo-voice'],
+      ['avenlo-pet', '@deepseek-ai/dsh-avenlo-pet'],
+      ['avenlo-observation', '@deepseek-ai/dsh-avenlo-observation'],
+      ['avenlo-explain', '@deepseek-ai/dsh-avenlo-explain'],
+      ['avenlo-practice', '@deepseek-ai/dsh-avenlo-practice'],
+    ] as const) {
+      const row = hostRows.find(candidate => candidate.id === id)
+      expect(row, `${id} must be inserted by web-app/cordis.patch.yml so all presets receive it`).toMatchObject({ id, name: entry })
+      expect(row?.disabled, `${id} must not be disabled in web-app`).not.toBe(true)
+      expect(manifest.dependencies, `${pkg} must be declared in web-app/package.json`).toHaveProperty(pkg)
+      for (const presetPatch of patchList.filter(file => file.startsWith('./presets/'))) {
+        const entries = AppBoot.loadOverlayPatches('web-app-preset', resolve(root, presetPatch))
+          .flatMap(patch => patch.insert ?? [])
+        expect(entries).not.toContainEqual(expect.objectContaining({ id }))
+      }
+    }
+    const knowledgeLayer = AppBoot.loadOverlayPatches('avenlo-knowledge', resolve(root, '../../avenlo/knowledge/cordis.patch.yml'))
+      .flatMap(patch => patch.insert ?? [])
+    expect(hostRows.filter(row => row.id === 'avenlo-knowledge' || row.id === 'ui-avenlo-knowledge')).toEqual([])
+    expect(knowledgeLayer).toMatchObject([
+      { id: 'avenlo-knowledge', name: '@deepseek-ai/dsh-avenlo-knowledge/raglite' },
+      { id: 'ui-avenlo-knowledge', name: '@deepseek-ai/dsh-client-ui-avenlo-knowledge' },
+    ])
+    expect(hostRows).not.toContainEqual(expect.objectContaining({ name: '@deepseek-ai/dsh-avenlo-knowledge' }))
+    expect(hostRows).not.toContainEqual(expect.objectContaining({ name: '@deepseek-ai/dsh-avenlo-knowledge/soren' }))
+
+    const composed = AppBoot.composeEntries(
+      patchList.map(file => AppBoot.loadOverlayPatches('web-app-bundle', resolve(root, file))),
+    )
+    for (const [id, pkg] of [
+      ['avenlo-memory', '@deepseek-ai/dsh-avenlo-memory'],
+      ['avenlo-graph', '@deepseek-ai/dsh-avenlo-graph'],
+      ['avenlo-companion', '@deepseek-ai/dsh-avenlo-companion'],
+      ['avenlo-voice', '@deepseek-ai/dsh-avenlo-voice'],
+      ['avenlo-pet', '@deepseek-ai/dsh-avenlo-pet'],
+      ['ui-avenlo-graph', '@deepseek-ai/dsh-client-ui-avenlo-graph'],
+      ['ui-avenlo-memory', '@deepseek-ai/dsh-client-ui-avenlo-memory'],
+      ['ui-avenlo-pet', '@deepseek-ai/dsh-client-ui-avenlo-pet'],
+    ] as const) {
+      const entry = composed.find(candidate => candidate.id === id)
+      expect(entry, `${id} must be active in composed dsh-web-app`).toMatchObject({ id, name: pkg })
+      expect(entry?.disabled, `${id} must not be disabled in composed dsh-web-app`).not.toBe(true)
+      expect(manifest.dependencies, `${pkg} must be declared in web-app/package.json`).toHaveProperty(pkg)
+    }
+    expect(composed.find(candidate => candidate.id === 'avenlo-pet')?.config).toEqual({ autoProvisionBuiltin: true })
+    expect(composed.find(candidate => candidate.id === 'preset-standard')?.config).toMatchObject({ id: 'standard', order: 1 })
+    expect(composed.find(candidate => candidate.id === 'preset-super-agent')?.config).toMatchObject({ id: 'super-agent', order: 5 })
+    const devEntry = composed.find(candidate => candidate.id === 'harness-dev-context')
+    expect(devEntry?.disabled).toEqual({ __jsExpr: "process.env.DSH_HARNESS_DEV_CONTEXT !== '1'" })
+    expect(devEntry).toBeDefined()
+    if (devEntry === undefined) return
+
+    for (const [envValue, expectedDisabled] of [['', true], ['1', false]] as const) {
+      vi.stubEnv('DSH_HARNESS_DEV_CONTEXT', envValue)
+      const probe = new Context()
+      let mounted = false
+      probe.baseUrl = 'file:///'
+      await probe.plugin(Loader).await()
+      probe.loader.builtins['harness-dev-test'] = () => { mounted = true }
+      try {
+        await probe.loader.root.update([{ ...devEntry, name: 'cordis:harness-dev-test' }])
+        await probe.loader.await()
+        expect(probe.loader.resolve('harness-dev-context').disabled).toBe(expectedDisabled)
+        expect(mounted).toBe(!expectedDisabled)
+      } finally {
+        await probe.fiber.dispose()
+        vi.unstubAllEnvs()
+      }
+    }
   })
 })

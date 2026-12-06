@@ -559,6 +559,136 @@ describe('the background surface follows the job registry', () => {
     expect(text(foreground)).toBe('plain\n')
   })
 
+  it.each(['foreground removal', 'job registration'] as const)('restores the foreground tool if %s fails', async (phase) => {
+    const ctx = await bare()
+    try {
+      await ctx.plugin(ToolBash)
+      let injected = false
+      ctx.on('tools/change', () => {
+        const properties = ctx.tools.get('bash')?.parameters.properties as Record<string, unknown> | undefined
+        const failedTransition = phase === 'foreground removal'
+          ? properties === undefined
+          : properties !== undefined && 'run_in_background' in properties
+        if (!injected && failedTransition) {
+          injected = true
+          throw new Error('synthetic job registration failure')
+        }
+      })
+      const registry = await ctx.plugin(LocalJobRegistry)
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(injected).toBe(true)
+      expect(ctx.tools.get('bash')).toBeDefined()
+      expect(backgroundAdvertised(ctx)).toBe(false)
+      const result = await call(ctx, 'bash', { command: 'echo recovered', description: 'verify recovery' })
+      expect(result.isError).toBe(false)
+      expect(text(result)).toBe('recovered\n')
+      await registry.dispose()
+      const replacement = await ctx.plugin(LocalJobRegistry)
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(backgroundAdvertised(ctx)).toBe(true)
+      await replacement.dispose()
+      expect(backgroundAdvertised(ctx)).toBe(false)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('restores the foreground tool if unregistering the job-backed tool fails during unload', async () => {
+    const ctx = await bare()
+    try {
+      await ctx.plugin(ToolBash)
+      const registry = await ctx.plugin(LocalJobRegistry)
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(backgroundAdvertised(ctx)).toBe(true)
+      let injected = false
+      ctx.on('tools/change', () => {
+        if (!injected && ctx.tools.get('bash') === undefined) {
+          injected = true
+          throw new Error('synthetic job unregistration failure')
+        }
+      })
+      await registry.dispose()
+      expect(injected).toBe(true)
+      expect(ctx.tools.get('bash')).toBeDefined()
+      expect(backgroundAdvertised(ctx)).toBe(false)
+      const result = await call(ctx, 'bash', { command: 'echo recovered', description: 'verify recovery' })
+      expect(text(result)).toBe('recovered\n')
+      const replacement = await ctx.plugin(LocalJobRegistry)
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(backgroundAdvertised(ctx)).toBe(true)
+      await replacement.dispose()
+      expect(backgroundAdvertised(ctx)).toBe(false)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('cleans up a job-backed registration if its injection fiber is disposed during registration', async () => {
+    const ctx = await bare()
+    try {
+      const fibers: Array<Context['fiber']> = []
+      ctx.on('internal/plugin', fiber => fibers.push(fiber))
+      const owner = await ctx.plugin(ToolBash)
+      const child = fibers.find(fiber => fiber.parent.fiber === owner && 'jobs' in fiber.inject)
+      if (!child) throw new Error('missing jobs injection fiber')
+      let injected = false
+      ctx.on('tools/change', () => {
+        const properties = ctx.tools.get('bash')?.parameters.properties as Record<string, unknown> | undefined
+        if (!injected && properties !== undefined && 'run_in_background' in properties) {
+          injected = true
+          void child.dispose()
+        }
+      })
+      const registry = await ctx.plugin(LocalJobRegistry)
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(injected).toBe(true)
+      expect(ctx.tools.get('bash')).toBeDefined()
+      expect(backgroundAdvertised(ctx)).toBe(false)
+      await registry.dispose()
+      expect(backgroundAdvertised(ctx)).toBe(false)
+      await owner.dispose()
+      expect(ctx.tools.get('bash')).toBeUndefined()
+      await ctx.plugin(ToolBash)
+      const replacement = await ctx.plugin(LocalJobRegistry)
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(backgroundAdvertised(ctx)).toBe(true)
+      await replacement.dispose()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('registers a foreground tool if the initially available job-backed registration fails', async () => {
+    const ctx = await bare()
+    try {
+      const registry = await ctx.plugin(LocalJobRegistry)
+      let injected = false
+      ctx.on('tools/change', () => {
+        const properties = ctx.tools.get('bash')?.parameters.properties as Record<string, unknown> | undefined
+        if (!injected && properties !== undefined && 'run_in_background' in properties) {
+          injected = true
+          throw new Error('synthetic initial job registration failure')
+        }
+      })
+      await ctx.plugin(ToolBash)
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(injected).toBe(true)
+      expect(ctx.tools.get('bash')).toBeDefined()
+      expect(backgroundAdvertised(ctx)).toBe(false)
+      const result = await call(ctx, 'bash', { command: 'echo recovered', description: 'verify recovery' })
+      expect(result.isError).toBe(false)
+      expect(text(result)).toBe('recovered\n')
+      await registry.dispose()
+      const replacement = await ctx.plugin(LocalJobRegistry)
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(backgroundAdvertised(ctx)).toBe(true)
+      await replacement.dispose()
+      expect(backgroundAdvertised(ctx)).toBe(false)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('disposing the tool plugin while a registry is present removes the tool without restoring anything', async () => {
     const ctx = await bare()
     await ctx.plugin(LocalJobRegistry)

@@ -44,6 +44,7 @@ async function agent(ctx: Context, cwd: string | undefined): Promise<Agent> {
     cancel() {},
     runMaintenance: task => task(new AbortController().signal),
     whenIdle: () => Promise.resolve(),
+    tryGenerateEphemeral: async () => ({ kind: 'unavailable' as const }),
   }
   await ctx.plugin(Object.assign((inner: Context) => { scope = createScope(inner, value) }, { inject: ['tools'] }))
   await ctx.agents.register(value)

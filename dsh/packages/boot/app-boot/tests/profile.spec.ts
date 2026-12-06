@@ -352,6 +352,7 @@ describe('loadProfile', () => {
       bundles: ['@deepseek-ai/dsh-sdk-minimal'],
     })
     loadProfile('t', 'web', anchor, home)
+    expect(readProfileManifest('t', resolveProfileDir('web', home)).version).toBe('1.0.0')
     expect(readProfileManifest('t', resolveProfileDir('web', home)).dsh?.profile?.bundles)
       .toEqual([...PROFILE_TEMPLATES.web?.bundles ?? []])
   })
@@ -384,6 +385,108 @@ describe('loadProfile', () => {
     expect(readProfileManifest('t', custom).dsh?.profile?.bundles).toEqual([
       '@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@deepseek-ai/dsh-headless', 'custom-bundle',
     ])
+  })
+
+  it('migrates the preserved Web knowledge settings once and honors a subsequent bundle disable', () => {
+    const base = '@deepseek-ai/dsh-base'
+    const web = '@deepseek-ai/dsh-web-app'
+    const knowledge = '@deepseek-ai/dsh-avenlo-knowledge'
+    const anchor = stageInstallation({
+      [base]: { patch: '[]\n' },
+      [web]: { patch: '[]\n' },
+      [knowledge]: { patch: JSON.stringify([{ insert: [
+        { id: 'avenlo-knowledge', name: `${knowledge}/ragflow` },
+        { id: 'ui-avenlo-knowledge', name: '@deepseek-ai/dsh-client-ui-avenlo-knowledge' },
+      ] }]) },
+      'user-bundle': { patch: '[]\n' },
+    })
+    const home = tmp()
+    const dir = resolveProfileDir('web', home)
+    initProfile(dir, [base, web, 'user-bundle'])
+    const settings = '- id: avenlo-knowledge\n  config: { embeddingMode: lexical }\n'
+      + '- insert: [{ id: user-tool, name: user-tool }]\n'
+    writeFileSync(join(dir, PROFILE_PATCH_FILENAME), settings)
+    const first = loadProfile('t', 'web', anchor, home)
+    expect(first.layers.map(layer => layer.packageName)).toEqual([base, web, 'user-bundle', knowledge])
+    expect(first.skippedBundles).toEqual([])
+    const composed = composeEntries([...first.layers.map(layer => layer.patches), first.patches])
+    expect(composed.map(entry => [entry.id, entry.name])).toEqual([
+      ['avenlo-knowledge', `${knowledge}/ragflow`],
+      ['ui-avenlo-knowledge', '@deepseek-ai/dsh-client-ui-avenlo-knowledge'],
+      ['user-tool', 'user-tool'],
+    ])
+    expect(readFileSync(first.patchPath, 'utf8')).toBe(settings)
+    const migrated = readProfileManifest('t', dir)
+    expect(migrated.version).toBe('1.0.0')
+    writeProfileManifest(dir, {
+      ...migrated, dsh: { ...migrated.dsh, profile: { bundles: [base, web, 'user-bundle'] } },
+    })
+    expect(loadProfile('t', 'web', anchor, home).layers.map(layer => layer.packageName)).toEqual([base, web, 'user-bundle'])
+  })
+
+  it.each(['web', 'desktop'] as const)(
+    'migrates an unversioned pre-Avenlo %s profile with empty patches once and honors a subsequent disable',
+    (profileName) => {
+      const base = '@deepseek-ai/dsh-base'
+      const web = '@deepseek-ai/dsh-web-app'
+      const knowledge = '@deepseek-ai/dsh-avenlo-knowledge'
+      const anchor = stageInstallation({
+        [base]: { patch: '[]\n' },
+        [web]: { patch: '[]\n' },
+        'extra-bundle': { patch: '[]\n' },
+        [knowledge]: { patch: JSON.stringify([{ insert: [
+          { id: 'avenlo-knowledge', name: `${knowledge}/raglite` },
+          { id: 'ui-avenlo-knowledge', name: '@deepseek-ai/dsh-client-ui-avenlo-knowledge' },
+        ] }]) },
+      })
+      const home = tmp()
+      const dir = resolveProfileDir(profileName, home)
+      initProfile(dir, [base, web, 'extra-bundle'])
+      const first = loadProfile('t', profileName, anchor, home)
+      expect(first.layers.map(layer => layer.packageName)).toEqual([base, web, 'extra-bundle', knowledge])
+      const migrated = readProfileManifest('t', dir)
+      expect(migrated.version).toBe('1.0.0')
+      writeProfileManifest(dir, {
+        ...migrated, dsh: { ...migrated.dsh, profile: { bundles: [base, web, 'extra-bundle'] } },
+      })
+      expect(loadProfile('t', profileName, anchor, home).layers.map(layer => layer.packageName))
+        .toEqual([base, web, 'extra-bundle'])
+    },
+  )
+
+  it.each([
+    { name: 'legacy Host disabled', patch: '- id: avenlo-knowledge\n  disabled: true\n' },
+    { name: 'legacy UI disabled', patch: '- id: ui-avenlo-knowledge\n  disabled: true\n' },
+    { name: 'legacy named Host disabled', patch: '- id: avenlo-knowledge\n  name: "@deepseek-ai/dsh-avenlo-knowledge/codfish"\n  disabled: true\n' },
+    { name: 'explicit local backend', patch: '- insert: [{ id: local-knowledge, name: "@deepseek-ai/dsh-avenlo-knowledge/codfish" }]\n' },
+    { name: 'RAGFlow settings on a disabled candidate', patch: '- id: avenlo-knowledge\n  config: { ragflow: { endpoint: "http://127.0.0.1:19380" } }\n' },
+  ])('preserves $name when reading the Web profile', ({ patch }) => {
+    const home = tmp()
+    const dir = resolveProfileDir('web', home)
+    const base = '@deepseek-ai/dsh-base'
+    const web = '@deepseek-ai/dsh-web-app'
+    const knowledge = '@deepseek-ai/dsh-avenlo-knowledge'
+    const anchor = stageInstallation({ [base]: { patch: '[]\n' }, [web]: { patch: '[]\n' }, [knowledge]: { patch: '[]\n' } })
+    initProfile(dir, [base, web])
+    writeFileSync(join(dir, PROFILE_PATCH_FILENAME), patch)
+    const profile = loadProfile('t', 'web', anchor, home)
+    expect(profile.layers.map(layer => layer.packageName)).toEqual([base, web])
+    expect(readFileSync(profile.patchPath, 'utf8')).toBe(patch)
+  })
+
+  it('preserves a user-versioned profile with legacy knowledge settings', () => {
+    const home = tmp()
+    const dir = resolveProfileDir('web', home)
+    const base = '@deepseek-ai/dsh-base'
+    const web = '@deepseek-ai/dsh-web-app'
+    const knowledge = '@deepseek-ai/dsh-avenlo-knowledge'
+    const anchor = stageInstallation({ [base]: { patch: '[]\n' }, [web]: { patch: '[]\n' }, [knowledge]: { patch: '[]\n' } })
+    initProfile(dir, [base, web])
+    const manifest = { ...readProfileManifest('t', dir), version: '7.0.0' }
+    writeProfileManifest(dir, manifest)
+    writeFileSync(join(dir, PROFILE_PATCH_FILENAME), '- id: avenlo-knowledge\n  config: { embeddingMode: lexical }\n')
+    expect(loadProfile('t', 'web', anchor, home).layers.map(layer => layer.packageName)).toEqual([base, web])
+    expect(readProfileManifest('t', dir)).toEqual(manifest)
   })
 
   it('removes a retired bundle from an application-owned profile and keeps the rest of the manifest', () => {

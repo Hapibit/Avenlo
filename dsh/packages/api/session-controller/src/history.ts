@@ -34,6 +34,7 @@ import type {
   SessionWireEvent,
 } from './types.ts'
 import { SessionAssistantStreamAccumulator } from './assistant-stream.ts'
+import { enrichLiveProjectionSnapshot } from './control.ts'
 
 const DEFAULT_MAX_MESSAGES = 50
 const MESSAGE_TYPES = new Set(['user/message', 'assistant/message'])
@@ -190,6 +191,7 @@ export class SessionHistoryController {
       // including larger revisions from a retired Agent; later revision
       // resets reach Client continuity validation.
       const assistantStreamOrdinalCut = assistantStreamOrdinal
+      const liveSession = this.ctx.get('sessions')?.get(target)
       yield {
         type: 'snapshot',
         header: wireHeader(source.header),
@@ -198,7 +200,11 @@ export class SessionHistoryController {
         hasMore: page.hasMore,
         projections: source.projections === undefined
           ? { asOfSeq: cursor, values: {} }
-          : projectionBlock(source.projections),
+          : projectionBlock(
+            liveSession === undefined
+              ? source.projections
+              : enrichLiveProjectionSnapshot(this.ctx, liveSession, source.projections),
+          ),
         ...assistantStream === undefined ? {} : { assistantStream },
       }
       if (address.kind === 'session' && source.source === 'prepared') {

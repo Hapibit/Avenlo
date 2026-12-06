@@ -33,10 +33,12 @@ import { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import type {} from '@deepseek-ai/dsh-attachment'
+import type {} from '@deepseek-ai/dsh-plan-mode'
+import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import { scopeTarget } from '@deepseek-ai/dsh-scope'
 import type { Scoped } from '@deepseek-ai/dsh-scope'
 import { assertObjectJsonSchema } from '@deepseek-ai/dsh-tools'
-import type { ContentBlock, MessageId, MessageSource } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, MessageId, MessageSource, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { canonicalClientTimeZone } from '@deepseek-ai/dsh-util-time'
@@ -52,8 +54,6 @@ import type {
   SubagentPromptRequestId,
 } from './control-types.ts'
 import type {
-  ContinuableCreateRequest,
-  ContinuableCreateSpec,
   SubagentCapabilities,
   SubagentActivation,
   SubagentActivationSpec,
@@ -65,6 +65,7 @@ import type {
   SubagentStartRequest,
 } from './types.ts'
 import { SubagentError } from './error.ts'
+import { isReadOnlyPlanningProvider } from './plan-provider.ts'
 import { assertSubagentMaxDepth } from './depth.ts'
 import { createActivationObserver, createLifecycleEmitter } from './lifecycle.ts'
 import type { ActivationObserver, LifecycleEmitter } from './lifecycle.ts'
@@ -110,6 +111,7 @@ export type {
 } from './descriptor.ts'
 export { STRUCTURED_OUTPUT_TOOL } from './structured.ts'
 export { SubagentError } from './error.ts'
+export { markReadOnlyPlanningProvider } from './plan-provider.ts'
 export { assertSubagentMaxDepth, delegationDepthOf } from './depth.ts'
 export {
   appendDelegatedPolicyOverrides,
@@ -211,11 +213,38 @@ export class SubagentRuntime extends TypertRemoteService {
     this.emitLifecycle = createLifecycleEmitter(this.ctx, parent => scopeTarget(this, parent))
     ctx.inject(['agents'], (childCtx: Context) => {
       const manager = new SubagentManager(childCtx, {
-        startExternal: (name, request) => {
-          const provider = this.expectProvider(name) as SubagentProvider & Required<Pick<SubagentProvider, 'start'>>
-          return provider.start(request)
+        startExternal: async (bound, request, planning) => {
+          this.assertBoundProvider(bound.name, bound.provider, 'start', bound.start)
+          planning()
+          this.assertProcessDelegation(request.parent, bound.provider, request.agentPreset !== undefined)
+          const policy = request.parent.ctx.get('sandboxPolicy') ?? this.ctx.get('sandboxPolicy')
+          const activity = policy?.trackProcess(request.parent.session.id)
+          let released = false
+          const release = (): void => {
+            if (released) return
+            released = true
+            activity?.release()
+          }
+          try {
+            const run = await bound.start.call(bound.provider, request)
+            return {
+              id: run.id,
+              result: run.result,
+              dispose: async () => {
+                await run.dispose()
+                release()
+              },
+            }
+          } catch (error) {
+            release()
+            throw error
+          }
         },
-        prepareContinuable: (name, request) => this.prepareContinuable(name, request),
+        prepareContinuable: async (bound, request, planning) => {
+          this.assertBoundProvider(bound.name, bound.provider, 'prepareContinuable', bound.prepareContinuable)
+          planning()
+          return bound.prepareContinuable.call(bound.provider, request)
+        },
         observeActivation: (provider, childId, parent) => this.observeActivation(provider, childId, parent),
       }, () => this.config.maxActiveSubagents.get())
       this.manager = manager
@@ -247,6 +276,14 @@ export class SubagentRuntime extends TypertRemoteService {
     return depth
   }
 
+  private assertProcessDelegation(parent: Agent, provider: SubagentProvider, presetOverride: boolean): void {
+    const policy = parent.ctx.get('sandboxPolicy') ?? this.ctx.get('sandboxPolicy')
+    if (policy?.requiresReadOnlyProcess(parent.session) !== true) return
+    if (this.providers.get(provider.name) !== provider || !isReadOnlyPlanningProvider(provider) || presetOverride) {
+      throw new SubagentError('Current process protection requires an approved in-process provider and inherited preset.', 'UNSUPPORTED_CAPABILITY')
+    }
+  }
+
   /**
    * Start a local child under its reserved identity.
    * @param spec - local task, reserved child id, and result recipient.
@@ -268,7 +305,9 @@ export class SubagentRuntime extends TypertRemoteService {
    */
   async startActivation(spec: SubagentActivationSpec): Promise<SubagentActivation> {
     const provider = this.expectProvider(spec.provider)
-    if (spec.childId !== undefined && provider.prepareContinuable === undefined) {
+    const prepareContinuable = this.providerMethod(provider, 'prepareContinuable')
+    const start = this.providerMethod(provider, 'start')
+    if (spec.childId !== undefined && prepareContinuable === undefined) {
       throw new SubagentError('reserved child ids require a local backend', 'UNSUPPORTED_CAPABILITY')
     }
     assertSubagentMaxDepth(spec.request.maxDepth)
@@ -277,10 +316,37 @@ export class SubagentRuntime extends TypertRemoteService {
     if (this.ctx.get('agents')?.get(spec.request.parent.id) !== spec.request.parent) {
       throw new SubagentError('subagent creation requires the exact live parent agent', 'UNAUTHORIZED')
     }
+    let restricted = false
+    const planningFence = (): boolean => {
+      this.assertProcessDelegation(spec.request.parent, provider, spec.request.agentPreset !== undefined)
+      const planning = manager.parentIsPlanning(spec.request.parent)
+      restricted ||= planning
+      if (!restricted) return false
+      if (!planning || this.providers.get(spec.provider) !== provider
+        || !isReadOnlyPlanningProvider(provider) || spec.request.agentPreset !== undefined) {
+        throw new SubagentError('planning requires a verified in-process provider and inherited preset', 'PLAN_RESTRICTED')
+      }
+      return true
+    }
+    planningFence()
     if (spec.request.outputSchema !== undefined) assertObjectJsonSchema(spec.request.outputSchema)
-    return provider.prepareContinuable === undefined
-      ? manager.startExternal(spec)
-      : manager.startLocal(spec)
+    if (prepareContinuable !== undefined) {
+      return manager.startLocal(spec, { name: spec.provider, provider, prepareContinuable }, planningFence)
+    }
+    if (start === undefined) {
+      throw new SubagentError(`no subagent provider registered for "${spec.provider}"`, 'NO_PROVIDER')
+    }
+    return manager.startExternal(spec, { name: spec.provider, provider, start }, planningFence)
+  }
+
+  /**
+   * Verify the exact current provider and its reviewed preparation function.
+   * @internal
+   * @param provider - the provider instance to verify against the registered read-only planning provider.
+   * @returns whether the provider is the exact registered instance and passes the read-only planning review.
+   */
+  supportsReadOnlyPlanning(provider: SubagentProvider): boolean {
+    return this.providers.get(provider.name) === provider && isReadOnlyPlanningProvider(provider)
   }
 
   /**
@@ -361,6 +427,40 @@ export class SubagentRuntime extends TypertRemoteService {
   }
 
   /**
+   * Query the manager's exact synchronous producer delivery.
+   * @param agent - live recipient.
+   * @param message - original message.
+   * @returns true only inside a real work delivery.
+   */
+  isDeliveringWorkFeedback(agent: Agent, message: UserMessage): boolean {
+    return this.manager?.isDeliveringWorkFeedback(agent, message) ?? false
+  }
+
+  /**
+   * Prove a live local child using its direct Activation and runtime owner.
+   * The parent itself may already be offline; its exact owner identity remains
+   * attached to the live child entry.
+   * @param childId - requested child Session.
+   * @param parentId - claimed direct parent Session.
+   * @returns the exact child Agent, or undefined when ownership cannot be established.
+   */
+  ownedChildForStop(childId: SessionId, parentId: SessionId): Agent | undefined {
+    return this.manager?.ownedChildForStop(childId, parentId)
+  }
+
+  /**
+   * Count actively progressing descendant subagents owned by `parent`, excluding
+   * idle parked continuable children. Returns `0` when `parent` is not live or no
+   * manager is active.
+   *
+   * @param parent - Exact live parent Agent whose background subagent activity is inspected.
+   * @returns Non-negative count of active owned subagents.
+   */
+  activeDescendantCount(parent: Agent): number {
+    return this.manager?.activeDescendantCount(parent) ?? 0
+  }
+
+  /**
    * Close subagent admission below exact live parent Agents, stop only their
    * visible descendant Activations synchronously, then await admitted scoped
    * materializations and release those forests child-first. The scoped cutoff
@@ -375,6 +475,20 @@ export class SubagentRuntime extends TypertRemoteService {
     // An absent activation manager cannot own materialized children.
     if (manager === undefined) return
     await manager.drainDescendants(parents)
+  }
+
+  /**
+   * Interrupt the exact parent's managed descendants while retaining their
+   * pending input. New admissions are rejected until the scoped stop settles.
+   * @param parent - exact live owner whose activity is being stopped.
+   * @param onAgent - optional host-owned stop for each resident local child.
+   * @param rootIdle - optional observation held until the root's active work ends.
+   * @returns once cancellation and already-admitted creation settle.
+   */
+  async stopDescendants(parent: Agent, onAgent?: (agent: Agent) => void, rootIdle?: Promise<void>): Promise<void> {
+    const manager = this.manager
+    if (manager === undefined) return
+    await manager.stopDescendants(parent, onAgent, rootIdle)
   }
 
   /**
@@ -582,17 +696,24 @@ export class SubagentRuntime extends TypertRemoteService {
     return [...this.providers.keys()]
   }
 
-  /**
-   * Resolve one provider's detached continuable-creation contribution. Method
-   * presence on the provider IS the capability, so a provider without it is
-   * rejected before the manager reserves any child resources.
-   */
-  private async prepareContinuable(
+  /** Read a provider dispatch method reference without detaching its invocation contract. */
+  private providerMethod<K extends 'start' | 'prepareContinuable'>(
+    provider: SubagentProvider,
+    key: K,
+  ): SubagentProvider[K] {
+    return provider[key]
+  }
+
+  /** Verify the validated provider instance and dispatch method still occupy the registry entry. */
+  private assertBoundProvider(
     name: string,
-    request: ContinuableCreateRequest,
-  ): Promise<ContinuableCreateSpec> {
-    const provider = this.expectProvider(name) as SubagentProvider & Required<Pick<SubagentProvider, 'prepareContinuable'>>
-    return provider.prepareContinuable(request)
+    provider: SubagentProvider,
+    methodKey: 'start' | 'prepareContinuable',
+    method: SubagentProvider['start'] | SubagentProvider['prepareContinuable'],
+  ): void {
+    if (this.providers.get(name) !== provider || this.providerMethod(provider, methodKey) !== method) {
+      throw new SubagentError(`no subagent provider registered for "${name}"`, 'NO_PROVIDER')
+    }
   }
 
   /** Look up a provider for dispatch or fail loud. */

@@ -110,6 +110,7 @@ export class SessionManager {
   private readonly addresses = new Map<SessionId, SubagentAddress>()
   private readonly projectionLoads = new Map<SessionId, ProjectionLoad>()
   private readonly projectionInflight = new Map<SessionId, ProjectionInflight>()
+  private readonly controlSubagentCounts = new Map<SessionId, number>()
 
 
   private listSnapshotCache: SessionListSnapshot
@@ -251,7 +252,10 @@ export class SessionManager {
       if (summary !== undefined) {
         session.handleBlank(this.effectiveBlank(summary))
         session.handleRunning(summary.running)
+        session.handleActiveSubagentCount(this.effectiveSubagentCount(sessionId, summary))
       } else {
+        const controlCount = this.controlSubagentCounts.get(sessionId)
+        if (controlCount !== undefined) session.handleActiveSubagentCount(controlCount)
         const address = this.addresses.get(sessionId)
         const child = address === undefined ? undefined : this.projectionStores.get(address.parentSessionId)?.values().subagentCatalog
           ?.find(entry => entry.id === sessionId)
@@ -448,6 +452,7 @@ export class SessionManager {
             if (session === undefined) continue
             session.handleBlank(this.effectiveBlank(s))
             session.handleRunning(s.running)
+            session.handleActiveSubagentCount(this.effectiveSubagentCount(s.sessionId, s))
           }
           // Land each row's projection block in the per-session value store
           // (cold titles surface without opening the session). A list block is
@@ -646,18 +651,51 @@ export class SessionManager {
       this.replaceControlBaseline(frame.value)
       return
     }
-    this.projectionStore(frame.sessionId).apply(frame.key, frame.value, SessionSeq(frame.seq))
+    if (frame.type === 'subagent-activity') {
+      const normalized = frame.activeSubagentCount > 0 ? Math.trunc(frame.activeSubagentCount) : 0
+      this.controlSubagentCounts.set(frame.sessionId, normalized)
+      this.sessions.get(frame.sessionId)?.handleActiveSubagentCount(normalized)
+      this.notifier.markDirty()
+      return
+    }
+    this.projectionStore(frame.sessionId).apply(
+      frame.key,
+      frame.value,
+      sessionSeqCursor(frame.seq),
+      frame.revision,
+    )
     this.notifier.markDirty()
   }
 
   private replaceControlBaseline(baseline: SessionControlBaseline): void {
-
+    this.controlSubagentCounts.clear()
+    if (baseline.activeSubagentCounts !== undefined) {
+      for (const [sessionId, count] of Object.entries(baseline.activeSubagentCounts)) {
+        const normalized = count > 0 ? Math.trunc(count) : 0
+        this.controlSubagentCounts.set(sessionId as SessionId, normalized)
+      }
+    }
     for (const [sessionId, block] of Object.entries(baseline.projections)) {
       const store = this.projectionStore(sessionId as SessionId)
       const asOfSeq = sessionSeqCursor(block.asOfSeq)
       store.seed({ ...block, asOfSeq })
+      if (!this.controlSubagentCounts.has(sessionId as SessionId)) {
+        this.controlSubagentCounts.set(sessionId as SessionId, 0)
+      }
+    }
+    for (const [sessionId, session] of this.sessions) {
+      const summary = this.summaries.find(item => item.sessionId === sessionId)
+      session.handleActiveSubagentCount(this.effectiveSubagentCount(sessionId, summary))
     }
     this.notifier.markDirty()
+  }
+
+  private effectiveSubagentCount(sessionId: SessionId, summary: SessionSummary | undefined): number {
+    if (this.controlSubagentCounts.has(sessionId)) {
+      return this.controlSubagentCounts.get(sessionId) ?? 0
+    }
+    const fromSummary = summary?.activeSubagentCount ?? 0
+    return fromSummary > 0 ? Math.trunc(fromSummary) : 0
   }
 
   /**
@@ -667,7 +705,9 @@ export class SessionManager {
   handleSessionAdded(summary: SessionSummary): void {
     this.mergeSummary(summary)
     if (!this.disposed && summary.running) this.engagedSessions.add(summary.sessionId)
-    this.sessions.get(summary.sessionId)?.handleBlank(this.effectiveBlank(summary))
+    const session = this.sessions.get(summary.sessionId)
+    session?.handleBlank(this.effectiveBlank(summary))
+    session?.handleActiveSubagentCount(this.effectiveSubagentCount(summary.sessionId, summary))
     if (summary.projections !== undefined) this.applyListBlock(summary.sessionId, summary.projections)
   }
 
@@ -707,6 +747,8 @@ export class SessionManager {
       : { kind: 'remove', sessionId })
     if (durableSubagent) this.sessions.get(sessionId)?.handleRunning(false)
     else this.sessions.get(sessionId)?.handleRemoved()
+    this.controlSubagentCounts.delete(sessionId)
+    this.sessions.get(sessionId)?.handleActiveSubagentCount(0)
     const catalog = this.projectionStores.get(sessionId)?.values().subagentCatalog
     if (!durableSubagent && (catalog === undefined || catalog.length === 0)) {
       this.projectionStores.delete(sessionId)
@@ -760,6 +802,8 @@ export class SessionManager {
    */
   handleConnected(): void {
     for (const store of this.projectionStores.values()) store.clear()
+    this.controlSubagentCounts.clear()
+    for (const session of this.sessions.values()) session.handleActiveSubagentCount(0)
     this.listMutations = null
     this.listInflight = null
     void this.refreshList()
@@ -782,8 +826,11 @@ export class SessionManager {
       const title = projectionStore?.get('title')
       const projectionValues = projectionStore?.values()
       const metadata = projectionValues?.sessionListMetadata
+      const activeSubagentCount = this.effectiveSubagentCount(summary.sessionId, summary)
+      const { activeSubagentCount: _summaryCount, ...restSummary } = summary
       return {
-        ...summary,
+        ...restSummary,
+        ...(activeSubagentCount > 0 ? { activeSubagentCount } : {}),
         // Cached list hints can precede a history opening or control update.
         blank: this.effectiveBlank(summary) && metadata?.blank !== false,
         updatedAt: Math.max(summary.updatedAt, metadata?.lastPromptAt ?? 0),
@@ -796,6 +843,7 @@ export class SessionManager {
       const prev = this.entryCache.get(entry.sessionId)
       if (
         prev !== undefined && prev.updatedAt === entry.updatedAt && prev.running === entry.running
+        && prev.activeSubagentCount === entry.activeSubagentCount
         && prev.blank === entry.blank
         && prev.parentSessionId === entry.parentSessionId && prev.cwd === entry.cwd
         && prev.origin === entry.origin && prev.title === entry.title && prev.depth === entry.depth
@@ -831,8 +879,15 @@ function applyMutation(summaries: readonly SessionSummary[], mutation: SessionLi
     case 'placeholder': {
       const existing = summaries.find(summary => summary.sessionId === mutation.summary.sessionId)
       if (existing === undefined) return [mutation.summary, ...summaries]
+      const { activeSubagentCount: _prevCount, ...existingBase } = existing
+      const nextSubagentCount = mutation.kind === 'upsert'
+        ? mutation.summary.activeSubagentCount
+        : existing.activeSubagentCount
       const filled: SessionSummary = {
-        ...existing,
+        ...existingBase,
+        ...(nextSubagentCount !== undefined && nextSubagentCount > 0
+          ? { activeSubagentCount: nextSubagentCount }
+          : {}),
         // Blank only lowers: a stale true (session-added racing the local
         // first send) never re-hides an already-surfaced session.
         blank: existing.blank && mutation.summary.blank,
@@ -850,6 +905,7 @@ function applyMutation(summaries: readonly SessionSummary[], mutation: SessionLi
       if (filled.cwd === existing.cwd && filled.parentSessionId === existing.parentSessionId
         && filled.origin === existing.origin && filled.blank === existing.blank
         && filled.agentAvailable === existing.agentAvailable && filled.running === existing.running
+        && filled.activeSubagentCount === existing.activeSubagentCount
         && filled.formatStatus === existing.formatStatus
       ) return [...summaries]
       return summaries.map(summary => summary.sessionId === mutation.summary.sessionId ? filled : summary)

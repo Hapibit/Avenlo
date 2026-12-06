@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-`dsh-tool-goal` 让模型读取持久 goal，并根据人类直接请求推断和创建长期 goal。创建、编辑、暂停或恢复要求该直接请求出现在顶层 agent（智能体）轮次中；完成或阻塞也可以在自主 Goal Round 中执行。更新必须使用先前读取到的精确 goal id 和 revision。`resume` 会重新启用 active-but-disarmed 或 blocked 的 goal，而持久的 paused goal 由用户通过 Web 或 `/goal resume` 恢复。自主阻塞要求同一条件持续达到可配置阈值，默认是连续三个 Round。
+`dsh-tool-goal` 让模型读取持久 goal，并根据人类直接请求推断用于跨轮自动续行的 goal。创建、编辑、暂停或恢复要求该直接请求出现在顶层 agent（智能体）轮次中；完成或阻塞也可以在自主 Goal Round 中执行。更新必须使用先前读取到的精确 goal id 和 revision。`resume` 会重新启用尚有剩余轮次的 active-but-disarmed 或 blocked goal，而持久的 paused goal 由用户通过 Web 或 `/goal resume` 恢复。自主阻塞要求同一条件持续达到可配置阈值，默认是连续三个 Round。
 
 ## 目录
 
@@ -35,9 +35,11 @@ kind: "package-reference"
 |---|---|
 | `get_goal()` | 读取当前 goal；没有当前 goal 时返回 `null` |
 | `create_goal(objective, max_goal_rounds?)` | 根据人类直接发起的顶层轮次创建一个 goal |
-| `update_goal(goal_id, revision, action, objective?, max_goal_rounds?, blocked_reason?)` | 对精确 goal revision 执行 `edit`、`pause`、`resume`、`complete` 或 `blocked` |
+| `update_goal(goal_id, revision, action, objective?, max_goal_rounds?, blocked_reason?, decision_round?)` | 修改精确 goal revision，或提交 `continue`、`yield`、`wait` 决议 |
 
 在 `update_goal` 之前调用 `get_goal`，并复制精确的 `goal_id` 与 `revision`；所有调用都互斥，因此模型排序的批次能观察到更早变更及其新 revision。替换值只属于 `edit`；`blocked_reason` 只有在 `blocked` 时才必填，并以稳定代码 `model-reported` 持久化。严格 schema 下的空字符串和零填充值视为省略，而有意义的值仍限定到各自 action。
+
+使用 `continue`、`yield` 或 `wait` 时，将 `decision_round` 设为当前 `roundsStarted`。驱动器把决议绑定到当前活跃 Agent 和 turn；新输入会使旧决议失效。`wait` 和 `yield` 停用后续 Goal Round，不取消已运行工作，也不会对尚未启动的工作做依赖级调度。
 
 ### 配置
 
@@ -52,7 +54,7 @@ kind: "package-reference"
 
 ### 权限规则
 
-工具只为活跃驱动器内、处于开放轮次中的精确活跃调用 agent 执行。`create`、`edit`、`pause` 和 `resume` 还要求运行时根 agent 的当前轮次中存在人类直接消息——subagent 或非人类生产方不能创建或编辑 goal。`resume` 会在 goal 服务执行前拒绝持久的 paused goal；该状态只属于面向用户的恢复路径。`complete` 和 `blocked` 还接受完全一致的当前 Goal Round：来源为 goal 的 Round 可以立即完成 goal，但 `blocked` 调用在达到配置的连续 Round 数量之前会被机械拒绝——模型判断同一条件是否确实持续，并必须在 `blocked_reason` 中说明。人类直接请求可以立即停止 goal。
+工具只为活跃驱动器内、处于开放轮次中的精确活跃调用 agent 执行。`create`、`edit`、`pause` 和 `resume` 要求当前 Goal 状态对应的已准入 owner Web 消息；单独的 `user` 来源标签不够。`resume` 会在 goal 服务执行前拒绝持久的 paused goal；该状态只属于面向用户的恢复路径，所有恢复路径都要求尚有剩余轮次。`complete` 和 `blocked` 还接受由驱动器核验并提交的当前 Goal Round：自主 `blocked` 调用在已准入 Goal Round 的总数达到配置值之前会被机械拒绝；模型判断同一条件是否在连续轮次中持续，并必须在 `blocked_reason` 中说明。
 
 成功报告 `complete` 或 `blocked` 的自主 Round 还会在该步骤后结束物理轮次，模型会收到一条结束指令，要求向用户写出最终消息。人类直接变更绝不会触发这种停止：assistant 可以确认变更，循环仍可接收并发的人类 steering（中途引导）。
 
@@ -68,9 +70,9 @@ kind: "package-reference"
 
 ### 设计
 
-- **执行时权限。** 每次调用都解析精确活跃 agent、其继承的 `AgentRegistry` initiator、running 状态与开放轮次；`create`、`edit`、`pause` 和 `resume` 还要求运行时根 agent 的当前轮次中存在已接受的 `{ kind: 'user' }` 消息或 steering 事件。持久的 paused goal 会让 `resume` 以 `GOAL_TOOL_RESUME_PAUSED` 失败；面向用户的命令或 Web 控件拥有该转换。持久 fork 谱系不会降低已恢复根 agent 的等级；活跃 subagent 所有权会降低。
-- **人类输入的宿主证明。** `Agent.followup()` 与 `steer()` 会在调用方省略 source 时分配 `{ kind: 'user' }`，因此插件、调度器与其他非人类生产方必须传入自己的 source，不能继承人类权限。
-- **带配置阈值的系统提示词指引。** 本包注册一个 `tool:goal` 系统提示词章节，其固定文本插入 `blockedAfterConsecutiveRounds`；同一数值就是执行时强制执行的硬下限。
+- **执行时权限。** 每次调用都解析精确活跃 agent、其继承的 `AgentRegistry` initiator、running 状态与开放轮次；`create`、`edit`、`pause` 和 `resume` 还要求当前根 agent 的精确已准入 owner Web 消息。持久的 paused goal 会让 `resume` 以 `GOAL_TOOL_RESUME_PAUSED` 失败；面向用户的命令或 Web 控件拥有该转换。持久 fork 谱系不会降低已恢复根 agent 的等级；活跃 subagent 所有权会降低。
+- **输入归属。** 进程内 Web 接纳证明绑定已认证浏览器 Gateway 调用、消息、轮次和当前 Goal 状态；经验证的同步工具修改可将同一请求推进到修改后的版本。单独的 `user` 来源标签不授予该权限。
+- **带配置阈值的系统提示词指引。** 本包注册一个 `tool:goal` 系统提示词章节，其固定文本插入 `blockedAfterConsecutiveRounds`；同一数值是执行时对自主 `blocked` 调用强制执行的硬下限。
 - **终局 Round 的结束上下文。** 成功的自主 `complete` 或 `blocked` 会延后一条 `<goal_complete>` 或 `<goal_blocked>` 结束指令，让模型在轮次结束前向用户做一次交代；人类直接变更绝不会延后该上下文。
 
 ### 源码地图
@@ -108,12 +110,12 @@ kind: "package-reference"
 
 #### 模型看到的内容
 
-固定 goal 策略允许以任意语言推断 goal 意图，解释会话 resume／fork 后如何重新启用续行，并限制完成／阻塞声明；创建范围和更新前读取 ref 由工具定义说明。持久 paused 的 resume 会在执行时以 `GOAL_TOOL_RESUME_PAUSED` 拒绝；面向用户的 goal 控件拥有该转换。配置的阈值会插入该指引。
+固定 goal 策略说明何时推断跨轮自动续行意图，在重新启用前检查当前状态和剩余轮次，解释 paused goal 的恢复，并区分自主阻塞与人类直接请求。持久 paused 的 resume 会在执行时以 `GOAL_TOOL_RESUME_PAUSED` 拒绝；面向用户的 goal 控件拥有该转换。配置的阈值会插入该指引。
 
 ##### Goal 策略
 
 ```markdown
-create_goal may infer goal intent from a direct human request in any language. After session resume or fork, an active goal is disarmed: when a human asks to continue or resume in any wording or language, use update_goal action resume to rearm it. Mark complete only when the objective is actually achieved. Mark blocked only after the same blocking condition persists for at least 3 consecutive goal rounds, and report that concrete condition in blocked_reason; difficulty, uncertainty, or useful remaining work is not blocked.
+create_goal may infer goal intent from a direct human request only when the request calls for automatic cross-round continuation; ordinary multi-step requests, investigation, or delegation do not need a goal. Resume or fork disarms an active goal; read get_goal first if available before continuing or acting on it, and never resume an unrelated goal or raise max_goal_rounds without explicit user approval. paused goals cannot be resumed with update_goal — direct the user to a goal resume control when rounds remain. Mark complete only when the objective is genuinely achieved; mark autonomous blocked only after the same condition persists for at least 3 consecutive goal rounds (threshold skipped on explicit human request). Before an automatic round ends with authorized work remaining, call get_goal and submit update_goal(continue|yield|wait, decision_round=roundsStarted); an undecided goal disarms automatically and held unverified input needs owner Web approval or the UI control.
 ```
 
 #### Token 影响
@@ -145,11 +147,11 @@ schema 的定义与可见性不变时，前缀保持稳定。调用和结果会�
 
 这些限制说明 goal 工具何时不合适或需要特别注意。它们是当前包约束，不是任务积压。
 
-- **语义意图仍由模型判断**——执行只能证明当前轮次包含一条人类直接发送的消息，无法证明请求是否足够重大而值得创建 goal。
-- **阻塞条件是否相同仍由模型判断**——运行时强制统计互不重复的已准入 Goal Round，而不判断障碍在语义上是否等价；独立评估器的实现暂缓。
+- **输入与意图限制**——需要直接输入的模型变更目前只接受 owner Web 消息；SDK、语音和桌宠输入尚未接入该证明。证明不能认证屏幕前的人，不能证明模型对请求的理解正确，也不隔离同进程恶意插件。
+- **阻塞条件是否相同仍由模型判断**——运行时对自主阻塞统计已准入 Round，而不判断同一障碍是否在连续轮次中出现；独立评估器的实现暂缓。
 - **不负责调度或直接面向人类呈现**——这些工具只变更状态；同会话驱动器与 `dsh-command-goal` 是同一领域的独立消费方。
 - **Goal Round 权限需要驱动器**——除非续行驱动器准入 goal 来源的用户轮次，否则自主 `complete`／`blocked` 路径不会启用；只挂载这个包不会创建这些轮次。
-- **提示词注册与过滤相互独立**——某个范围可能隐藏工具，却保留指引，除非部署将两项注册限定在同一范围。
+- **提示词注册与过滤相互独立**——某个范围可能隐藏 `get_goal`、`create_goal` 或 `update_goal` 中的任意工具，却保留指引。隐藏的工具不能调用，提示词不会恢复工具可见性。
 
 <a id="dev-note"></a>
 ### 开发备注

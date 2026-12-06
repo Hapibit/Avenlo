@@ -27,7 +27,9 @@ kind: "package-reference"
 
 在任何运行 agent 的地方挂载 `dsh-system-prompt`：它提供 `ctx.systemPrompt`，即每个提示词贡献所落入的注册表。贡献带作用域——通过 `agent.ctx` 注册只影响该 agent，并遮蔽同名全局项。
 
-独立入口 `@deepseek-ai/dsh-system-prompt/teaching-policy` 在顺序为 −500 的 `TEACHING_POLICY` 位置注册固定、原样文本规则。已注册的 `teaching:policy` 段会在 waterfall 和 complete 提示恢复后按原文恢复，排在部署人格之前；已启用的官方 identity 仍在其前面。complete 生效时，教学规则排在那一条普通段之前。教学规则属于 system section，不进入运行时状态，也不修改工具权限。
+独立入口 `@deepseek-ai/dsh-system-prompt/teaching-policy` 只在 −500 的 `TEACHING_POLICY` 位置注册固定教学规则，按当前请求调整帮助，默认先给思路、用户动手、按卡点示范，不要求练习模式或首次尝试。已注册的 `teaching:policy` 会在waterfall和complete提示恢复后按原文恢复，排在已启用的Harness身份之后、部署persona之前，或排在唯一complete提示之前。通用工作指令直接来自原有Profile的 `personaPrefix` 和预设的 `persona.prefix`，通过原有 `deployment:persona-prefix` 注册，不另加任务规则段。预设作用域前缀会遮蔽部署前缀，用户profile覆盖也可能替换随包默认值。教学段随所属fiber卸载，不进入运行时状态，也不改变工具权限。自然语言交接不会暂停Goal驱动器；提示存在性测试不能证明模型遵守规则或教学效果。
+
+用户明确保留具体文件或目录由自己完成时，教学规则要求模型在相关写入或委派前，调用可用的实践保护工具并确认启用成功。实践插件负责执行路径保护。[实践分工边界](../../avenlo/practice/README.zh.md)
 
 <a id="configure-the-prompt"></a>
 ### 配置提示词
@@ -82,6 +84,8 @@ ctx.systemPrompt.variable('response_language', () => 'English')
 ### 贡献工具 schema
 
 工具 schema 提供方在每次组装时求值，并贡献模型可见的 `ToolSchema` 集合；`ToolRuntime` 会自动注册自身，因此大多数工具在此无需手动接线。提供方返回限制后的可见集合，外加 `toolOrder` 使用的限制前名称全集。
+
+收集提供方之前，`assemble()` 会等待按作用域筛选的 Host 事件 `system-prompt/pre-assemble`。信号取消或监听器失败会使组装被拒绝。监听器必须处理预览，不能把预览当作已接纳的 Agent 步骤。
 
 ### 抑制运行时上下文
 

@@ -27,6 +27,20 @@ interface SubagentLifecycle {
   waitForChildren(parent: Agent): Promise<boolean>
 }
 
+/** Optional Goal host-prompt proof lookup without coupling dsh-acp to `@deepseek-ai/dsh-goal`. */
+interface AcpGoalLookup {
+  openHostPromptAdmission?(channel: 'acp', sessionId: SessionId): {
+    stage(agent: Agent, message: UserMessage): { commit(): void; revoke(): void }
+  } | undefined
+}
+
+function openAcpGoalAdmission(
+  ctx: { get(name: 'goals'): AcpGoalLookup | undefined },
+  sessionId: SessionId,
+) {
+  return ctx.get('goals')?.openHostPromptAdmission?.('acp', sessionId)
+}
+
 /** Inputs shared by fresh and resumed ACP session construction. */
 interface AcpSessionBuildOptions {
   cwd: string
@@ -250,6 +264,7 @@ export class AcpSession {
   ): Promise<PromptResponse> {
     this.assertActive()
     if (this.inflight !== undefined) throw invalidParams('a prompt is already in flight for this session')
+    const goalAdmission = openAcpGoalAdmission(this.ctx, this.agent.session.id)
     const completion = Promise.withResolvers<StopReason>()
     const admission = Promise.withResolvers<void>()
     const admissionController = new AbortController()
@@ -299,9 +314,12 @@ export class AcpSession {
         inflight.messageId = message.id
         inflight.messageQueued = true
         if (promptSelection !== undefined) this.pendingSelections.set(message.id, promptSelection)
+        const ticket = goalAdmission?.stage(this.agent, message)
         try {
           this.agent.followup(message)
+          ticket?.commit()
         } catch (error: unknown) {
+          ticket?.revoke()
           inflight.messageQueued = false
           this.pendingSelections.delete(message.id)
           throw error

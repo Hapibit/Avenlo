@@ -8,6 +8,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
+import { markReadOnlyPlanningProvider } from '@deepseek-ai/dsh-subagent'
 import type {
   ContinuableCreateSpec,
   SubagentCapabilities,
@@ -55,5 +56,5 @@ class SpawnInProcessProvider implements SubagentProvider {
 }
 
 export function apply(ctx: Context, config: Config): void {
-  ctx.subagents.registerProvider(new SpawnInProcessProvider(config.providerName))
+  ctx.subagents.registerProvider(markReadOnlyPlanningProvider(new SpawnInProcessProvider(config.providerName)))
 }

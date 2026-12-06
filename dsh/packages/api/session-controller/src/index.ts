@@ -17,13 +17,14 @@ import { Remote, RemoteError, TypertRemoteService, principalOf } from '@deepseek
 import { canonicalClientTimeZone } from '@deepseek-ai/dsh-util-time'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import type {} from '@deepseek-ai/dsh-api-remote-access'
+import type {} from '@deepseek-ai/dsh-goal'
 import {
   ApiSessionAgentController,
   inspectApiSession,
   type ApiSessionAgentResult,
 } from './agent.ts'
 import { SessionCommandController, hasPromptContent } from './commands.ts'
-import { SessionControlController } from './control.ts'
+import { enrichLiveProjectionSnapshot, SessionControlController } from './control.ts'
 import { SessionHistoryController } from './history.ts'
 import { SessionFileReferences } from './file-references.ts'
 import { ApiSessionList } from './list.ts'
@@ -482,7 +483,8 @@ export class SessionController extends TypertRemoteService {
       ...(clientTimeZone === undefined ? {} : { clientTimeZone }),
       ...(principal === undefined ? {} : { principal }),
     }
-    return this.commands.prompt(request, source)
+    const webAdmission = this.ctx.get('goals')?.openWebPromptAdmission(request.sessionId, request.requestId)
+    return this.commands.prompt(request, source, webAdmission, signal)
   }
 
   /**
@@ -511,7 +513,7 @@ export class SessionController extends TypertRemoteService {
    * @returns acknowledgement that cancellation was requested.
    */
   @Remote('cancel')
-  cancel(request: SessionCancelRequest): SessionCancelValue {
+  cancel(request: SessionCancelRequest): Promise<SessionCancelValue> {
     return this.commands.cancel(request)
   }
 
@@ -586,7 +588,11 @@ export class SessionController extends TypertRemoteService {
   ): Extract<SessionProjectionsValue, { readonly kind: 'sequenced' }> | undefined {
     const session = this.ctx.sessions.get(sessionId)
     if (session === undefined) return undefined
-    const snapshot = this.ctx.sessionProjections.snapshot(session)
+    const snapshot = enrichLiveProjectionSnapshot(
+      this.ctx,
+      session,
+      this.ctx.sessionProjections.snapshot(session),
+    )
     return { kind: 'sequenced', asOfSeq: snapshot.asOfSeq, values: snapshot.values as SessionProjectionValues }
   }
 
@@ -602,10 +608,21 @@ export class SessionController extends TypertRemoteService {
         case 'baseline': {
           const projections = Object.fromEntries(Object.entries(frame.value.projections)
             .filter(([sessionId]) => this.ctx.remoteAccess.allows({ kind: 'session', id: sessionId as SessionId })))
-          yield { type: 'baseline', value: { ...frame.value, projections } }
+          const allowedCounts = frame.value.activeSubagentCounts === undefined
+            ? []
+            : Object.entries(frame.value.activeSubagentCounts)
+              .filter(([sessionId]) => this.ctx.remoteAccess.allows({ kind: 'session', id: sessionId as SessionId }))
+          yield {
+            type: 'baseline',
+            value: {
+              projections,
+              ...(allowedCounts.length > 0 ? { activeSubagentCounts: Object.fromEntries(allowedCounts) } : {}),
+            },
+          }
           break
         }
         case 'projection':
+        case 'subagent-activity':
           if (this.ctx.remoteAccess.allows({ kind: 'session', id: frame.sessionId })) yield frame
           break
         /* v8 ignore next -- closed control-frame union. */

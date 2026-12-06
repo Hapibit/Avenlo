@@ -5,6 +5,7 @@
  */
 
 import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
+import type { ProactiveFoldConfig, ResolvedProactiveFoldConfig } from './agent-fold.ts'
 
 /** Policy fields shared by the default policy and exact model overrides. */
 export interface CompactionPolicyConfig {
@@ -42,6 +43,8 @@ export interface BasicCompactionConfig extends CompactionPolicyConfig {
   modelPolicies?: ModelCompactPolicyConfig[]
   /** Enable automatic step-boundary pressure and overflow-recovery listeners. Defaults to `true`. */
   auto?: boolean
+  /** Optional subtask-granularity proactive folding policy (`AgentFold`). */
+  proactiveFold?: ProactiveFoldConfig
 }
 
 /** Exactly one validated retention form. */
@@ -64,6 +67,7 @@ interface ResolvedPolicyFields {
 export type ResolvedConfig = ResolvedPolicyFields & ResolvedRetention & {
   readonly modelPolicies: readonly Readonly<ModelCompactPolicyConfig>[]
   readonly auto: boolean
+  readonly proactiveFold?: ResolvedProactiveFoldConfig
 }
 
 /** Fully merged policy for one routed conversation target, before capacity scaling. */

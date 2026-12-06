@@ -8,8 +8,11 @@
 import { randomUUID } from 'node:crypto'
 import { Context, Service, symbols } from '@deepseek-ai/cordis'
 import type {
+  BrowserHttpRpcLease,
+  BrowserHttpRpcTicket,
   ConnectionRpcAttachment,
   ConnectionRpcHandler,
+  HostConnectionHandle,
 } from '@deepseek-ai/dsh-client-connection'
 import type { RemoteAccessDecision } from '@deepseek-ai/dsh-api-remote-access'
 import { callResources, eventResources } from './access.ts'
@@ -225,6 +228,9 @@ export class TypertGatewayService extends Service implements TypertGateway {
   private remoteEvents: RegisteredRemoteEventSource | undefined
   private readonly remoteEventClients = new Map<RemoteEventClientId, RemoteEventClient>()
   private readonly pendingRemoteEvents = new Map<RemoteEventId, PendingRemoteEvent>()
+  private readonly activeUnaryInvocations = new WeakSet<RemoteInvocation>()
+  private readonly activeBrowserInvocations = new WeakMap<RemoteInvocation, BrowserHttpRpcLease>()
+  private invocationVerificationActive = true
 
   /**
    * Register the Gateway against the active Typert registry.
@@ -236,14 +242,16 @@ export class TypertGatewayService extends Service implements TypertGateway {
   constructor(ctx: Context, config: Config) {
     super(ctx, 'typertGateway')
     const resolved = config as ResolvedConfig
+    ctx.effect(() => () => { this.invocationVerificationActive = false }, 'gateway invocation verification')
     ctx.on('internal/service', () => {
       this.srcClaims = undefined
     })
     ctx.inject(['connection'], (connectionCtx) => {
-      connectionCtx.connection.rpc.intercept(
+      const connection = connectionCtx.connection
+      connection.rpc.intercept(
         '/api',
         endpoint => this.claimsEndpoint(endpoint),
-        (endpoint, payload, signal, peer) => this.dispatchRpc(endpoint, payload, signal, peer),
+        (endpoint, payload, signal, peer, ticket) => this.dispatchRpc(endpoint, payload, signal, peer, connection, ticket),
       )
     })
     ctx.inject(['connection', 'webServer'], (webCtx) => {
@@ -408,6 +416,27 @@ export class TypertGatewayService extends Service implements TypertGateway {
     return this.invokePrepared(await this.prepareInvocation(request, new AbortController()))
   }
 
+  /**
+   * Check exact unary invocation identity while its business method is running.
+   * @param invocation - the exact invocation record being verified.
+   * @returns whether verification is enabled, the invocation is registered active, and neither it nor its peer has aborted.
+   */
+  isActiveUnaryInvocation(invocation: RemoteInvocation): boolean {
+    return this.invocationVerificationActive && this.activeUnaryInvocations.has(invocation)
+      && !invocation.signal.aborted && !invocation.peer.signal.aborted
+  }
+
+  /**
+   * Check a live unary call admitted by this Host's browser HTTP route.
+   * @param invocation - the exact invocation record being verified.
+   * @returns whether the invocation is active, holds a live browser lease, and belongs to the current owner browser peer.
+   */
+  isActiveBrowserInvocation(invocation: RemoteInvocation): boolean {
+    const lease = this.activeBrowserInvocations.get(invocation)
+    return this.isActiveUnaryInvocation(invocation) && lease !== undefined && lease()
+      && invocation.peer === this.ctx.get('connection')?.browserPeer
+  }
+
   private async invokePrepared(prepared: PreparedInvocation): Promise<unknown> {
     if (prepared.descriptor.mode !== undefined) {
       throw new TypertGatewayError(
@@ -417,12 +446,14 @@ export class TypertGatewayService extends Service implements TypertGateway {
       )
     }
 
+    this.activeUnaryInvocations.add(prepared.invocation)
     try {
       return await Reflect.apply(prepared.method, prepared.receiver, prepared.args) as unknown
     } catch (error) {
       if (prepared.invocation.signal.aborted) throw remoteCancelled(prepared.endpoint, error)
       throw error
     } finally {
+      this.activeUnaryInvocations.delete(prepared.invocation)
       // A unary call's uplink is readable only while the method runs.
       await prepared.invocation.close()
     }
@@ -476,6 +507,8 @@ export class TypertGatewayService extends Service implements TypertGateway {
     payload: unknown,
     signal: AbortSignal,
     peer: PeerScope,
+    connection: HostConnectionHandle,
+    ticket?: BrowserHttpRpcTicket,
   ): Promise<ConnectionRpcResult> {
     if (endpoint === REMOTE_EVENT_RESULT_ENDPOINT) {
       try {
@@ -502,7 +535,7 @@ export class TypertGatewayService extends Service implements TypertGateway {
         return rpcFailure(error)
       }
     }
-    return this.invokeRpc(endpoint, payload, signal, peer)
+    return this.invokeRpc(endpoint, payload, signal, peer, connection, ticket)
   }
 
   private async openWireStream(
@@ -756,17 +789,27 @@ export class TypertGatewayService extends Service implements TypertGateway {
     payload: unknown,
     signal: AbortSignal,
     peer: PeerScope,
+    connection: HostConnectionHandle,
+    ticket?: BrowserHttpRpcTicket,
   ): Promise<ConnectionRpcResult> {
     try {
+      const lease = ticket === undefined ? undefined : connection.claimBrowserHttpRpc?.(ticket, endpoint, payload, signal, peer)
       const prepared = await this.prepareInvocation(
         remoteRequest(endpoint, payload, signal, peer),
         new AbortController(),
       )
-      const value = await this.invokePrepared(prepared)
-      // A void or explicitly absent business result carries no `value` field;
-      // JSON has no `undefined`, and the envelope's optional slot is the one
-      // representation of absence that both args and results already use.
-      return encodeRpcResult(value, prepared.descriptor.result)
+      if (lease !== undefined && lease() && prepared.invocation.peer === peer && prepared.invocation.signal === signal) {
+        this.activeBrowserInvocations.set(prepared.invocation, lease)
+      }
+      try {
+        const value = await this.invokePrepared(prepared)
+        // A void or explicitly absent business result carries no `value` field;
+        // JSON has no `undefined`, and the envelope's optional slot is the one
+        // representation of absence that both args and results already use.
+        return encodeRpcResult(value, prepared.descriptor.result)
+      } finally {
+        this.activeBrowserInvocations.delete(prepared.invocation)
+      }
     } catch (error) {
       return rpcFailure(error)
     }

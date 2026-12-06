@@ -98,6 +98,7 @@ export function apply(ctx: Context): void {
           + 'descendants lists the whole tree below you with each entry\'s parent session id and depth; entries deeper than 1 accept only interrupt_agent.',
       },
     },
+    planAccess: 'read',
     output: {
       schema: {
         type: 'array',

@@ -66,10 +66,11 @@ export async function runWorkflowGuest(host: WorkflowGuestHost): Promise<Workflo
   const execution = new WorkflowExecution(init.meta, init.body, init.args, init.limits, observer, children)
   const result = await execution.drive()
   await drain()
-  return progressError === undefined ? result : {
+  const settled = progressError === undefined ? result : {
+    ...result,
     value: null,
-    stopReason: 'error',
+    stopReason: 'error' as const,
     error: progressError,
-    agentsStarted: result.agentsStarted,
   }
+  return execution.finish(settled)
 }

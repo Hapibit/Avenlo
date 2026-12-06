@@ -39,14 +39,14 @@ kind: "package-reference"
 | 字段 | 默认值 | 含义 |
 |---|---|---|
 | `provider` | `spawn` | `agent()` 调用使用的宿主侧 subagent 提供方。 |
-| `maxConcurrentAgents` | `0` | 并发 `agent()` 上限；`0` 根据可用 CPU 并行度解析。 |
+| `maxConcurrentAgents` | `0` | 并发 `agent()` 上限；`0` 解析为 `min(8, max(1, availableParallelism() - 2))`（与默认 `maxActiveSubagents = 8` 对齐）。 |
 | `maxTotalAgents` | `1000` | 一次运行最多启动的 `agent()` 调用数。 |
 | `maxItemsPerCall` | `4096` | 一次 `parallel()` 或 `pipeline()` 调用接受的条目数。 |
 | `syncTimeoutMs` | `5000` | 脚本最初同步片段的 VM 超时时间，单位为毫秒。 |
 
 负责运行的消费方可以为一次运行设置 `WorkflowStartRequest.subagentProvider` 并降低 `WorkflowStartRequest.maxTotalAgents`。脚本钩子不能更改这两项选择。进程堆、输出、控制通信和终止限制由 Node PTC 提供方负责；引擎不增加整体经过时间定时器。生成的[配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-workflow-ptc)定义可接受的引擎字段。
 
-Node PTC 提供方的 `maxPendingCalls` 也限制工作流并发：子 agent 启动、结果等待与资源释放会占用这些名额。进度批次至多再占用一个名额。设置 `maxConcurrentAgents` 时应预留余量。
+Node PTC 提供方的 `maxPendingCalls` 也限制工作流并发：子 agent 启动、结果等待与资源释放会占用这些名额。进度批次至多再占用一个名额。设置 `maxConcurrentAgents` 时应预留余量。当 `ctx.subagents.startActivation()` 达到 `maxActiveSubagents` 上限（`ACTIVATION_LIMIT_REACHED`）时，`startChild` 会进入背压排队而非抛出致命 `AGENT_START`：若当前工作流已有在途子任务则等待其中任意一个结算，若名额被其他 subagent 占用则按最长 500 ms 的指数退避轮询，并在运行取消时立即中止等待。
 
 `agent()` 不覆盖模型时使用后端配置的默认值或继承父级路由。显式指定 provider 或 model 时，引擎从当前作用域内可见、启用模型选择的工具捕获调用 Session 的[模型选择策略](../../subagent/tool-subagent/README.zh.md)。省略的字段由后端声明的默认值或父级路由补齐；路由缺失、不在允许列表或适配器预检失败时，引擎会在启动子 agent 前拒绝。设置或 preset 变化后，该工作流运行仍使用已捕获的策略。
 

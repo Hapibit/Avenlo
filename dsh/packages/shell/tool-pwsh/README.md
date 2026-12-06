@@ -66,7 +66,7 @@ Under a sandboxing executor, denied commands report `[sandbox: file access denie
 
 ### What can go wrong
 
-A composition with no PowerShell executor never activates the tool, and the injected services (`tools`, `shell`, `systemPrompt`, `shellEnv`) must all exist. Background calls without the job runtime fail with `background jobs unavailable: load @deepseek-ai/dsh-jobs and @deepseek-ai/dsh-tool-jobs`, and `sandbox_permissions` without a sandboxing executor fails with `sandbox_permissions is not available in this composition (no sandboxing executor to escalate)`.
+A composition with no PowerShell executor never activates the tool, and the injected services (`tools`, `shell`, `systemPrompt`, `shellEnv`) must all exist. Background calls without the job runtime fail with `background jobs unavailable: load @deepseek-ai/dsh-jobs and @deepseek-ai/dsh-tool-jobs`, and `sandbox_permissions` without a sandboxing executor fails with `sandbox_permissions is not available in this composition (no sandboxing executor to escalate)`. If a registration transition or job-backed removal fails, the plugin attempts to restore the foreground registration while its owner is active. Errors observed during cleanup or restoration are reported together; background mode can be retried when the injection and registry are active again.
 
 -----
 
@@ -126,21 +126,21 @@ Read these pages when the package-level contract is not enough. They move from t
 
 #### What the model sees
 
-Every request in this plugin's registration scope contains the pwsh guidance below at first-party order 1010. Scoped tool restrictions can hide the schema without removing this independently registered section.
+In the default assembled prompt, the pwsh guidance below appears at first-party order 1010 only when this plugin's registered `pwsh` tool is visible to the agent's scope, including in PTC mode. A different implementation that shadows it by name does not receive this guidance.
 
 ##### Pwsh guidance
 
 ```markdown
-Non-zero exits are reported as `[exit code: N]` markers; investigate failures before moving on. On Windows a killed process settles as `[exit code: 1]` without a signal marker; treat a bare exit 1 after an interruption as a termination, not a command failure.
+Non-zero exits are reported as `[exit code: N]` markers in native foreground results when no signal is present. Check signal, stop, timeout, and background status too. On Windows, a killed process in a native result settles as `[exit code: 1]` without a signal marker; treat a bare exit 1 after an interruption as a termination, not a command failure. In PTC, inspect kind: foreground results provide exitCode, signal, timedOut, and aborted, with stopped when applicable; inspect sandbox.denied and sandbox.runnerFailed when present; background or promoted results provide a jobId and are not final command results. Investigate failures before moving on.
 ```
 
 #### Token effect
 
-Small fixed input cost per request while the plugin is active.
+Small fixed input cost per request when the section is present.
 
 #### KV Cache effect
 
-Prefix-stable while the registration scope and prompt text are unchanged. Plugin activation or disposal may invalidate reuse from this prompt section.
+Prefix-stable while capability visibility and prompt text are unchanged. Plugin activation, disposal, or scoped visibility changes may invalidate reuse from this section.
 
 ### Tool schemas
 

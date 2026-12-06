@@ -59,6 +59,7 @@ import type {
 import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { idleWatchdog, timeoutOf } from '@deepseek-ai/dsh-timeout'
 import type { ResolvedPiAiProviderProfile } from './config.ts'
+import { voiceBailianEndpoint } from './bailian.ts'
 import { requestImageTarget, toPiContext } from './context.ts'
 import { conversationUpdates, createModels, getSupportedThinkingLevels } from './models.ts'
 import { toStreamChunks } from './stream.ts'
@@ -140,6 +141,17 @@ function profileOptions(
     ...profile.websocketConnectTimeoutMs === undefined ? {} : { websocketConnectTimeoutMs: profile.websocketConnectTimeoutMs },
     // The agent recovery layer owns visible attempts; one adapter call is one SDK attempt.
     maxRetries: 0,
+  }
+}
+
+/** Never forward the voice credential or the request body after a redirect. */
+function bailianFetch(endpoint: string): typeof fetch {
+  return (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input)
+    if (url.href !== endpoint) {
+      return Promise.reject(new TypeError('llm-pi-ai: unexpected Bailian Chat Completions endpoint'))
+    }
+    return fetch(input, { ...init, redirect: 'error' })
   }
 }
 
@@ -346,6 +358,7 @@ export class PiAiAdapter extends LlmAdapter {
     return Promise.resolve({
       model: this.modelInfo(snapshot, provider, model),
       stream: options => this.streamWithSnapshot(options, snapshot),
+      streamEphemeral: options => this.streamWithSnapshot(options, snapshot, true),
     })
   }
 
@@ -356,7 +369,15 @@ export class PiAiAdapter extends LlmAdapter {
   private async * streamWithSnapshot(
     options: GenerateOptions,
     snapshot: PiAiSnapshot,
+    ephemeral = false,
   ): AsyncIterable<StreamChunk> {
+    if (ephemeral && (
+      options.tools !== undefined
+      || options.sessionId !== undefined
+      || options.toolHistory !== undefined
+    )) {
+      throw new LlmError('invalid ephemeral LLM call', 'INVALID_PREPARED_CALL')
+    }
     if (options.stop !== undefined) {
       throw new LlmError('llm-pi-ai does not support GenerateOptions.stop', 'UNSUPPORTED_OPTION')
     }
@@ -370,7 +391,7 @@ export class PiAiAdapter extends LlmAdapter {
     const updates = conversationUpdates(model)
     // pi-ai collapses Anthropic tool updates without an initially active declaration.
     const tools = options.tools ?? []
-    const needsPlaceholder = model.api === 'anthropic-messages' && updates.toolUpdate === 'in-history'
+    const needsPlaceholder = !ephemeral && model.api === 'anthropic-messages' && updates.toolUpdate === 'in-history'
       && tools.every(tool => tool.deferLoading === true)
       && options.messages.some(message => message.role === 'developer'
         && message.content.some(block => block.type === 'tool-addition' || block.type === 'tool-removal'))
@@ -382,6 +403,7 @@ export class PiAiAdapter extends LlmAdapter {
       options.reasoningEffort ?? profile.reasoning,
     )
     const apiKey = await this.config.resolveApiKey(options.provider, profile)
+    const bailianEndpoint = voiceBailianEndpoint(profile)
 
     const consumer = new AbortController()
     const upstream = options.signal === undefined
@@ -413,10 +435,16 @@ export class PiAiAdapter extends LlmAdapter {
             maxBytes: profile.requestImageMaxBytes,
           },
         }, onReplayDegrade)
+      const maxTokens = options.maxTokens === undefined
+        ? undefined
+        : Number.isInteger(model.maxTokens) && model.maxTokens > 0
+          ? Math.min(options.maxTokens, model.maxTokens)
+          : options.maxTokens
       const events = snapshot.models.streamSimple(model, context, {
         ...profileOptions(profile, reasoning, apiKey),
+        ...bailianEndpoint === undefined ? {} : { fetch: bailianFetch(bailianEndpoint) },
         ...options.temperature === undefined ? {} : { temperature: options.temperature },
-        ...options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens },
+        ...maxTokens === undefined ? {} : { maxTokens },
         ...options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) },
         signal: watchdog.signal,
         // Profile headers are deployment-owned; attribution names are

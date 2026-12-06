@@ -8,7 +8,7 @@ English | [中文](README.zh.md)
 
 Desktop analytics follows the [product collection policy](../../client/product-analytics/README.md), including its launch-time switch. Web usage is excluded.
 
-Prompt admission that spans an explicit stop retains its input in the next-turn inbox without waking the Session or staging Goal authorization. A prompt submitted after the stop uses normal admission.
+Prompt admission that spans an explicit stop queues its input in the next-turn inbox and wakes the Session (`agent.send(message, 'next-turn', true)`) to run as a new turn once the stop settles, without staging Goal web authorization. A prompt submitted after the stop uses normal admission.
 
 `cancel` stops only the target Session and the live descendants or jobs it can prove belong to that tree. Stopping a live direct child requires both `sessionId` and `parentSessionId`, verified through `ownedChildForStop`. Queued input is retained (`keepInbox`) without waking the Session or staging Goal web authorization for it. The result reports `ownedStopped` for whether all attributed work settled; active jobs it cannot attribute are reported through `unattributedActiveJobs`, and jobs registered during the stop that this call did not capture are reported through `unconfirmedLateJobs`. Work that cannot be confirmed, a 30-second timeout, or a producer that does not confirm settlement returns `session/stop-unconfirmed`, which must not be read as everything having stopped; a cold child now returns `session/stop-unconfirmed` instead of an accepted no-op.
 

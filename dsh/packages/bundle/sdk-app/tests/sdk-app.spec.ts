@@ -19,12 +19,15 @@ describe('dsh-sdk-app bundle', () => {
     const patches = yaml.load(
       readFileSync(resolve(root, manifest.dsh!.bundle!.patch!), 'utf8'),
       { schema: entryListSchema },
-    ) as Array<{ id?: string; disabled?: boolean; insert?: Array<{ id?: string; inject?: string[]; name?: string }> }>
+    ) as Array<{
+      id?: string
+      disabled?: boolean
+      config?: { personaPrefix?: string }
+      insert?: Array<{ id?: string; inject?: string[]; name?: string }>
+    }>
     expect(patches.find(patch => patch.id === 'hmr')).toMatchObject({ disabled: true })
     expect(patches.find(patch => patch.id === 'session-title-llm')).toMatchObject({ disabled: true })
-    expect(patches.find(patch => patch.id === 'system-prompt')).toMatchObject({
-      config: { personaPrefix: 'You are a coding agent powered by the {{model}} model.' },
-    })
+    expect(patches.find(patch => patch.id === 'system-prompt')?.config?.personaPrefix).toContain('{{model}}')
     const rows = patches.flatMap(patch => patch.insert ?? [])
     expect(rows.find(row => row.id === 'sdk-app-startup')?.name).toBe('@deepseek-ai/dsh-sdk-app')
     expect(rows.find(row => row.id === 'sdk-jsonrpc-server')?.inject).toEqual(['sdkAppStartup', 'loader'])

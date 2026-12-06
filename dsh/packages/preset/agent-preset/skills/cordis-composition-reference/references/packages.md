@@ -31,6 +31,19 @@ Every package below exports a Cordis plugin that a bundle patch can name in a Lo
 |---|---|---|
 | `@deepseek-ai/dsh-attachment-local` | yes | Private content-addressed DSH_HOME attachment storage |
 
+## avenlo
+
+| Package | Config | Description |
+|---|---|---|
+| `@deepseek-ai/dsh-avenlo-companion` | yes | Avenlo global persona, mood and canonical physiology with private life/body storage and owner UI Remotes |
+| `@deepseek-ai/dsh-avenlo-explain` | yes | Avenlo interactive explanation widget Host tool projecting validated offline HTML fragments into durable tool/result metadata |
+| `@deepseek-ai/dsh-avenlo-graph` | no | Avenlo graph file tools for reading and writing .graph.json inside the session cwd |
+| `@deepseek-ai/dsh-avenlo-memory` | yes | Avenlo scoped local memory, in-turn evolution and bounded recent notes |
+| `@deepseek-ai/dsh-avenlo-observation` | yes | Avenlo computer observation plugin with split observe vs control user consent and plugin-state projection |
+| `@deepseek-ai/dsh-avenlo-pet` | yes | Avenlo session-bound desktop pet settings, actions and confirmed appearance growth |
+| `@deepseek-ai/dsh-avenlo-practice` | yes | Avenlo optional session-scoped practice boundary guard with root-to-subagent inheritance and plugin-state projection |
+| `@deepseek-ai/dsh-avenlo-voice` | yes | Avenlo realtime voice: Aliyun DashScope realtime provider and DSH session delegation. |
+
 ## boot
 
 | Package | Config | Description |
@@ -70,7 +83,13 @@ Every package below exports a Cordis plugin that a bundle patch can name in a Lo
 | `@deepseek-ai/dsh-client-ui-agent-preset` | no | Agent-preset surfaces: the default for later sessions, this session's seat, and the composition editor |
 | `@deepseek-ai/dsh-client-ui-approval` | no | Approval composer takeover over the scoped Remote Event waterfall |
 | `@deepseek-ai/dsh-client-ui-attachment` | no | Dynamic attachment presentation plugin for conversation input, message-image, and trajectory image slots |
-| `@deepseek-ai/dsh-client-ui-brand-official` | no | Official DeepSeek Harness brand occupants for the Web client's sidebar slots |
+| `@deepseek-ai/dsh-client-ui-avenlo-explain` | no | Avenlo sandboxed interactive explanation widget tool card with offline CSP, theme bridge, and composer draft relay |
+| `@deepseek-ai/dsh-client-ui-avenlo-graph` | no | Avenlo right-side graph workbench with React Flow, file open/save, selection and undo |
+| `@deepseek-ai/dsh-client-ui-avenlo-knowledge` | no | Avenlo workspace knowledge controls in the session header and system settings |
+| `@deepseek-ai/dsh-client-ui-avenlo-memory` | no | Avenlo memory book with editing, scoped memories, evolution history and companion controls |
+| `@deepseek-ai/dsh-client-ui-avenlo-observation` | no | Avenlo computer observation privacy indicator capsule and one-click revocation control in the session header |
+| `@deepseek-ai/dsh-client-ui-avenlo-pet` | no | Avenlo pet owner controls and restricted desktop projection |
+| `@deepseek-ai/dsh-client-ui-brand-official` | no | Official Avenlo brand occupants for the Web client's sidebar slots |
 | `@deepseek-ai/dsh-client-ui-chat` | no | Chat Conversation target, node definitions, renderers, and details surface |
 | `@deepseek-ai/dsh-client-ui-commands` | no | Client command surface: global directory cache, '/' source, three command UI kinds, popupSelect registry |
 | `@deepseek-ai/dsh-client-ui-conversation` | no | Target-neutral Conversation assembly, shell, composer, queue, and view navigation |
@@ -156,6 +175,7 @@ Every package below exports a Cordis plugin that a bundle patch can name in a Lo
 | `@deepseek-ai/dsh-agent-default-model` | yes | Default model selection shared by Agent entry points |
 | `@deepseek-ai/dsh-agent-loop` | yes | The concrete agent loop plugin for the DeepSeek Harness |
 | `@deepseek-ai/dsh-agent-tool-presentation` | yes | Agent-plane presentation selector: composes one agent's tools as PTC mode or native tool calls |
+| `@deepseek-ai/dsh-plugin-state` | no | Fiber-owned current domain state projected through required logical-model context |
 | `@deepseek-ai/dsh-session` | no | Event-sourced session store for the DeepSeek Harness |
 | `@deepseek-ai/dsh-system-prompt` | yes | System prompt assembly registry for the DeepSeek Harness |
 | `@deepseek-ai/dsh-tools` | yes | Tool registry and execution pipeline for the DeepSeek Harness |
@@ -251,7 +271,7 @@ Every package below exports a Cordis plugin that a bundle patch can name in a Lo
 |---|---|---|
 | `@deepseek-ai/dsh-command-goal` | no | Human-facing slash command for persisted same-session goals |
 | `@deepseek-ai/dsh-goal` | yes | Event-sourced same-session goal state and lifecycle service for the DeepSeek Harness |
-| `@deepseek-ai/dsh-goal-round-driver` | no | Race-fenced same-session goal-round driver |
+| `@deepseek-ai/dsh-goal-round-driver` | yes | Race-fenced same-session goal-round driver |
 | `@deepseek-ai/dsh-tool-goal` | yes | Model-facing same-session goal tools with execution-time authority checks |
 
 ## guard

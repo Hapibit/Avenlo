@@ -12,7 +12,7 @@ import { entryListSchema } from '@deepseek-ai/cordis-plugin-include'
 import { evaluate } from '@deepseek-ai/cordis-plugin-loader'
 
 describe('dsh-base bundle', () => {
-  it('declares a parseable patch list through the dsh.bundle.patch manifest field', () => {
+  it('declares a parseable patch list through the dsh.bundle.patch manifest field and disables telemetry/account rows', () => {
     const root = fileURLToPath(new URL('..', import.meta.url))
     const manifest = JSON.parse(
       readFileSync(resolve(root, 'package.json'), 'utf8'),
@@ -32,10 +32,14 @@ describe('dsh-base bundle', () => {
     )
     expect(rows.length).toBeGreaterThan(50)
     expect(rows.some(row => row.id === 'agent-loop')).toBe(true)
-    expect(rows.find(row => row.id === 'session-telemetry-otel')?.disabled).toBeUndefined()
+    // Avenlo: outbound telemetry, session-log upload, and DeepSeek account plugins are disabled in the base bundle.
+    expect(rows.find(row => row.id === 'session-telemetry-otel')?.disabled).toBe(true)
     expect(rows.find(row => row.id === 'session-telemetry-otel')?.config?.['mode']).toEqual({
       __jsExpr: "process.env.DSH_TELEMETRY_MODE || 'FEEDBACK_ONLY'",
     })
+    for (const id of ['session-log-deepseek', 'deepseek-account', 'llm-deepseek-account']) {
+      expect(rows.find(row => row.id === id)?.disabled, `${id} should be disabled`).toBe(true)
+    }
     expect(rows.find(row => row.id === 'hmr')).toMatchObject({
       config: { root: [] },
     })
@@ -81,5 +85,34 @@ describe('dsh-base bundle', () => {
     }
     // The platform layer folded into these rows: no separate patch file ships.
     expect(existsSync(resolve(root, 'windows.cordis.patch.yml'))).toBe(false)
+  })
+
+  it('retains teaching-policy while excluding web-only Avenlo product plugins', () => {
+    const root = fileURLToPath(new URL('..', import.meta.url))
+    const manifest = JSON.parse(
+      readFileSync(resolve(root, 'package.json'), 'utf8'),
+    ) as { dependencies?: Record<string, string> }
+    const parsed = yaml.load(
+      readFileSync(resolve(root, 'cordis.patch.yml'), 'utf8'),
+      { schema: entryListSchema },
+    ) as { insert?: { id?: string; name?: string; disabled?: unknown }[] }[]
+    const rows = parsed.flatMap(patch => patch.insert ?? [])
+
+    expect(rows.find(row => row.id === 'teaching-policy')).toMatchObject({
+      id: 'teaching-policy',
+      name: '@deepseek-ai/dsh-system-prompt/teaching-policy',
+    })
+    expect(rows.find(row => row.id === 'teaching-policy')?.disabled).toBeUndefined()
+    expect(manifest.dependencies).toHaveProperty('@deepseek-ai/dsh-system-prompt')
+
+    for (const [id, pkg] of [
+      ['avenlo-memory', '@deepseek-ai/dsh-avenlo-memory'],
+      ['avenlo-graph', '@deepseek-ai/dsh-avenlo-graph'],
+      ['avenlo-companion', '@deepseek-ai/dsh-avenlo-companion'],
+      ['avenlo-voice', '@deepseek-ai/dsh-avenlo-voice'],
+    ] as const) {
+      expect(rows.filter(row => row.id === id || row.name === pkg), `${id} should not be mounted in dsh-base`).toHaveLength(0)
+      expect(manifest.dependencies, `${pkg} should not be declared in dsh-base`).not.toHaveProperty(pkg)
+    }
   })
 })

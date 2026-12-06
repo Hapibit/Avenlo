@@ -122,7 +122,9 @@ export class RuntimeContextProjection {
    */
   constructor(ctx: Context, session: Session) {
     const surface = new Set(session.surface.nodes)
+    const ownOnly = session.header.origin === 'subagent'
     for (const event of eventsNewestFirst(session)) {
+      if (ownOnly && event.seq < session.inheritedEventCount) break
       if (event.type !== 'user/message' || !isOwned(event.data)) continue
       this.retained ??= null
       if (surface.has(event.seq)) {

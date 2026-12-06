@@ -957,7 +957,7 @@ export class Session {
   }
 
   /** The derived-message cache: frozen projections, extended per unseen node. */
-  private derived: Message[] = []
+  private derived: Readonly<{ seq: SessionSeq; message: Message }>[] = []
   /** Surface position (nodes projected) the cache has reached. */
   private derivedNodes = 0
   /** {@link SurfaceManager.contentGeneration} the cache was built under. */
@@ -982,6 +982,19 @@ export class Session {
    * @returns a fresh array of the shared, frozen derived history.
    */
   deriveMessages(): Message[] {
+    return this.projectSurfaceMessages().map(entry => entry.message)
+  }
+
+  /**
+   * Project the current message surface with each message's owning event sequence. Replacements keep the
+   * sequence of the replacing event, and empty assistant nodes remain excluded.
+   * @returns A fresh array of immutable entries in surface order.
+   */
+  deriveSurfaceMessages(): Readonly<{ seq: SessionSeq; message: Message }>[] {
+    return [...this.projectSurfaceMessages()]
+  }
+
+  private projectSurfaceMessages(): readonly Readonly<{ seq: SessionSeq; message: Message }>[] {
     const surface = this.surface
     const nodes = surface.nodes
     const generation = surface.contentGeneration
@@ -998,10 +1011,44 @@ export class Session {
       // A surface node is one of the five message-producing types, but an
       // empty-content assistant/message (a max-tokens step that hosts only
       // usage) derives to null and must not enter the transcript.
-      if (msg) this.derived.push(msg)
+      if (msg) this.derived.push(Object.freeze({ seq, message: msg }))
     }
     this.derivedNodes = nodes.length
-    return [...this.derived]
+    return this.derived
+  }
+
+  /** 读取当前表面最后 64 个节点中至多 4 条未经替换的用户文字。
+   * 不派生其他来源的消息，也不读取助手或工具正文；来源标签不能证明真人身份。
+   * @returns 按时间排序的文字与读取时的 Session 修订。
+   */
+  recentUserText(): { seq: SessionLogOffset; contentGeneration: number; texts: string[] } {
+    const seq = this.seq, surface = this.surface, contentGeneration = surface.contentGeneration
+    const texts: string[] = []
+    const textPrefix = (message: Message): string | undefined => {
+      if (message.content.length > 64) return undefined
+      let value = ''
+      for (const block of message.content) {
+        if (block.type !== 'text') return undefined
+        value += block.text.slice(0, 400 - value.length)
+        if (value.length >= 400) break
+      }
+      return value
+    }
+    const nodes = surface.nodes
+    for (let index = nodes.length - 1, examined = 0; index >= 0 && examined < 64 && texts.length < 4; index--, examined++) {
+      const sequence = nodes[index]
+      if (sequence === undefined) continue
+      const event = this.log[sequence]
+      if (!event || event.type !== 'user/message' || event.data.source.kind !== 'user'
+        || event.surfaceOp !== 'append' || event.sourceEventSeqs !== undefined) continue
+      const projected = this.deriveEventMessage(event)
+      if (!projected || projected.role !== 'user' || projected.source.kind !== 'user') continue
+      const original = textPrefix(event.data), text = textPrefix(projected)
+      if (text === undefined || original !== text || !text.trim()) continue
+      texts.push(text)
+    }
+    texts.reverse()
+    return { seq, contentGeneration, texts }
   }
 
   /**

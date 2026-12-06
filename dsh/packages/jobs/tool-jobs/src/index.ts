@@ -8,6 +8,7 @@
  * @module @deepseek-ai/dsh-tool-jobs
  */
 
+import { isDeepStrictEqual } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { ContentBlock, UserMessage } from '@deepseek-ai/dsh-llm'
@@ -152,7 +153,20 @@ interface StagedRead {
   readonly session: AgentSession | undefined
   /** `exec.callId`, matched against the durable `tool/result` message's id. */
   readonly callId: string
+  /** Authoritative value returned by `job_output.execute` for this staged read. */
+  readonly expectedValue: { readonly text: string; readonly job: PublicJobSnapshot }
+  /** Canonical rendered text before output-limit truncation or post-execute hooks. */
+  readonly canonicalText: string
+  /** Exact final content expected to reach the model when policy leaves canonical delivery intact. */
+  expectedContent: ContentBlock[] | undefined
   timer: ReturnType<typeof setTimeout> | undefined
+}
+
+/** Canonical text projection shared by `job_output` rendering, finalization, and commit verification. */
+function renderJobOutputText(value: { readonly text: string; readonly job: PublicJobSnapshot }): string {
+  const body = value.text.length > 0 ? value.text : '(no new output)'
+  const separator = body.endsWith('\n') ? '' : '\n'
+  return `${body}${separator}${statusLine(value.job)}`
 }
 
 /** The consuming read as the model sees it: the delta, then the result once, then the status line. */
@@ -204,7 +218,7 @@ export function apply(ctx: Context, config: Config): void {
       staged.timer = undefined
     }
     const waiting = staged.session === undefined ? undefined : awaitingAppend.get(staged.session)
-    waiting?.delete(staged.callId)
+    if (waiting?.get(staged.callId) === staged) waiting.delete(staged.callId)
     unsettledReads.delete(staged)
     const caller = staged.exec.agent?.id
     try {
@@ -228,10 +242,22 @@ export function apply(ctx: Context, config: Config): void {
     const staged = stagedReads.get(exec)
     if (staged === undefined) return
     stagedReads.delete(exec)
-    if (result.isError || staged.session === undefined || exec.parent !== undefined) {
-      // A failed result is no delivery; a nested PTC call has no durable
-      // append and hands its value to the program right after this signal.
-      settleStagedRead(staged, !result.isError)
+    if (result.isError || !isDeepStrictEqual(result.value, staged.expectedValue)) {
+      settleStagedRead(staged, false)
+      return
+    }
+    if (exec.parent !== undefined) {
+      // A nested PTC call has no durable append and hands its canonical value
+      // to the program right after this signal.
+      settleStagedRead(staged, true)
+      return
+    }
+    if (staged.expectedContent === undefined || !isDeepStrictEqual(result.content, staged.expectedContent)) {
+      settleStagedRead(staged, false)
+      return
+    }
+    if (staged.session === undefined) {
+      settleStagedRead(staged, true)
       return
     }
     // The agent loop appends `tool/result` after the registry returns; that
@@ -241,15 +267,21 @@ export function apply(ctx: Context, config: Config): void {
       waiting = new Map()
       awaitingAppend.set(staged.session, waiting)
     }
+    const previous = waiting.get(staged.callId)
+    if (previous !== undefined) settleStagedRead(previous, false)
     waiting.set(staged.callId, staged)
     // A direct `ctx.tools.execute` caller (a mod hook, a test) never appends;
     // release then, so no bytes are consumed without a model-visible result.
     staged.timer = setTimeout(() => { settleStagedRead(staged, false) }, 0)
   })
   ctx.on('session/event', (session, event) => {
-    if (event.type !== 'tool/result') return
+    if (event.type !== 'tool/result' || event.surfaceOp !== 'append') return
     const staged = awaitingAppend.get(session)?.get(event.data.message.toolCallId)
-    if (staged !== undefined) settleStagedRead(staged, true)
+    if (staged === undefined) return
+    const accepted = event.data.message.isError === false
+      && staged.expectedContent !== undefined
+      && isDeepStrictEqual(event.data.message.content, staged.expectedContent)
+    settleStagedRead(staged, accepted)
   })
   ctx.effect(() => () => {
     // Unloading must not strand tokens that would block every later read.
@@ -263,21 +295,33 @@ export function apply(ctx: Context, config: Config): void {
   const finalizeJobContent: NonNullable<ToolDefinition['finalizeContent']> = (exec, result) => {
     const maxBytes = outputLimits.get(exec) ?? visibleOutputLimit(ctx, exec)
     outputLimits.delete(exec)
+    const staged = stagedReads.get(exec)
     let content: ReturnType<NonNullable<ToolDefinition['finalizeContent']>>
-    if (maxBytes === undefined) content = undefined
-    else if (exec.name === 'job_output' && !result.isError) {
+    if (maxBytes === undefined) {
+      content = undefined
+      if (staged !== undefined && !result.isError
+        && isDeepStrictEqual(result.value, staged.expectedValue)
+        && rawSingleText(result.content) === staged.canonicalText) {
+        staged.expectedContent = [{ type: 'text', text: staged.canonicalText }]
+      }
+    } else if (exec.name === 'job_output' && !result.isError) {
       // This definition owns and schema-validates the canonical value. Preserve
       // its output/status split only while policy left the default rendering intact.
-      const value = result.value as unknown as { text: string; job: PublicJobSnapshot }
+      const payload: unknown = result.value
+      const value = payload as { text: string; job: PublicJobSnapshot }
       const body = value.text.length > 0 ? value.text : '(no new output)'
       const text = body.endsWith('\n') ? body.slice(0, -1) : body
       const suffix = `\n${statusLine(value.job)}`
-      content = rawSingleText(result.content) === `${text}${suffix}`
+      const intact = rawSingleText(result.content) === `${text}${suffix}`
+      content = intact
         ? [{
-            type: 'text',
-            text: fitWithSuffix(text, suffix, maxBytes, '\n[output truncated]'),
-          }]
+          type: 'text',
+          text: fitWithSuffix(text, suffix, maxBytes, '\n[output truncated]'),
+        }]
         : boundSingleText(result.content, maxBytes)
+      if (staged !== undefined && intact && isDeepStrictEqual(result.value, staged.expectedValue)) {
+        staged.expectedContent = content
+      }
     } else content = boundSingleText(result.content, maxBytes)
     return content
   }
@@ -340,6 +384,7 @@ export function apply(ctx: Context, config: Config): void {
 
   ctx.tools.register(defineTool({
     name: 'job_output',
+    planAccess: 'read',
     description: 'Read a background job: output since the previous read for stream jobs, or the result of a finished final-output job.',
     // A timed-out wait returns job state rather than a TOOL_TIMEOUT error, so
     // this tool owns its deadline instead of using ToolDefinition.timeoutMs.
@@ -358,11 +403,7 @@ export function apply(ctx: Context, config: Config): void {
           job: { ...PUBLIC_JOB_SCHEMA, required: true },
         },
       },
-      render: (_args, value) => {
-        const body = value.text.length > 0 ? value.text : '(no new output)'
-        const separator = body.endsWith('\n') ? '' : '\n'
-        return [{ type: 'text', text: `${body}${separator}${statusLine(value.job)}` }]
-      },
+      render: (_args, value) => [{ type: 'text', text: renderJobOutputText(value) }],
     },
     async execute(args, exec) {
       const id = validateJobId(args.job_id)
@@ -375,22 +416,27 @@ export function apply(ctx: Context, config: Config): void {
         await jobs.wait(id, Math.min(args.timeout_ms ?? waitDefault, waitCap), exec.agent?.id, exec.signal)
       }
       const stage = jobs.stageRead(id, exec.agent?.id)
+      const expectedValue = readBody(stage)
       const staged: StagedRead = {
         token: stage.token,
         exec,
         session: exec.agent?.session,
         callId: exec.callId,
+        expectedValue,
+        canonicalText: renderJobOutputText(expectedValue),
+        expectedContent: undefined,
         timer: undefined,
       }
       stagedReads.set(exec, staged)
       unsettledReads.add(staged)
-      return readBody(stage)
+      return expectedValue
     },
     presentCall: args => presentJobCall(`Read output from background job ${args.job_id}`, 'read', args.job_id),
   }))
 
   ctx.tools.register(defineTool({
     name: 'job_list',
+    planAccess: 'read',
     description: 'List your background jobs (running and finished) with their ids, kinds, and statuses.',
     parameters: {},
     output: {

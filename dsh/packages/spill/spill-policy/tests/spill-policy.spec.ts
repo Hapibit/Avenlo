@@ -131,6 +131,24 @@ describe('disabled mode', () => {
   })
 })
 
+describe('read-only execution', () => {
+  it('bounds oversized output without saving, then retains normal spill behavior', async () => {
+    const { ctx, spill } = await setup({ maxInlineTokens: 80 })
+    ctx.tools.register(textTool('big', 'x'.repeat(4000)))
+    const lift = ctx.tools.guard((execution) => { ctx.tools.markReadOnly(execution) })
+    const restricted = await ctx.tools.execute(exec('big'))
+    expect(restricted.isError).toBe(false)
+    expect(textOf(restricted.content)).toContain('not saved')
+    expect(estimateContent(restricted.content)).toBeLessThanOrEqual(80)
+    expect(spill?.saves).toHaveLength(0)
+
+    lift()
+    const ordinary = await ctx.tools.execute(exec('big'))
+    expect(ordinary.isError).toBe(false)
+    expect(spill?.saves).toHaveLength(1)
+  })
+})
+
 describe('loader export shape', () => {
   it('has no default export and keeps name/inject/Config through unwrapExports', () => {
     expect('default' in SpillPolicy).toBe(false)

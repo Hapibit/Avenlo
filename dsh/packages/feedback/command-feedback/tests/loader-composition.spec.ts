@@ -45,6 +45,7 @@ async function agent(ctx: Context): Promise<Agent> {
     cancel() { status = 'idle' },
     runMaintenance: task => task(new AbortController().signal),
     whenIdle: () => Promise.resolve(),
+    tryGenerateEphemeral: async () => ({ kind: 'unavailable' as const }),
   }
   await ctx.agents.register(value)
   return value

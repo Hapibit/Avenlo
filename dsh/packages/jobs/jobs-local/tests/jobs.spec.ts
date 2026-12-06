@@ -171,7 +171,7 @@ function scriptedSource(reads: { text: string; lossy?: boolean }[], channel?: 's
 }
 
 function producerStopReceipt(ctx: Context, view: JobView, id: JobId, owner: SessionId): boolean {
-  expect(ctx.jobs.isProducerReportedForStop).toBeTypeOf('function')
+  expect(typeof ctx.jobs.isProducerReportedForStop).toBe('function')
   return ctx.jobs.isProducerReportedForStop(view, id, owner)
 }
 
@@ -208,8 +208,14 @@ describe('LocalJobRegistry producer stop receipts', () => {
       await waiting
       const stage = ctx.jobs.stageRead(id, owner.id)
       expect(stage.result).toBe('staged-result')
-      expect(() => ctx.jobs.stageRead(id, owner.id)).toThrow(/already has a staged read/)
-      expect(() => ctx.jobs.read(id, owner.id)).toThrow(/already has a staged read/)
+      const concurrentStage = ctx.jobs.stageRead(id, owner.id)
+      expect(concurrentStage.token).not.toBe(stage.token)
+      expect(concurrentStage.chunks).toEqual([])
+      expect(concurrentStage.result).toBeUndefined()
+      const concurrentRead = ctx.jobs.read(id, owner.id)
+      expect(concurrentRead.chunks).toEqual([])
+      expect(concurrentRead.result).toBeUndefined()
+      ctx.jobs.ackRead(concurrentStage.token, owner.id)
 
       ctx.jobs.releaseRead(stage.token, owner.id)
       const retry = ctx.jobs.stageRead(id, owner.id)
@@ -246,6 +252,276 @@ describe('LocalJobRegistry producer stop receipts', () => {
       expect(ctx.jobs.read(id)).toMatchObject({ chunks: [{ at: 0, text: 'abcdefgh' }], lossy: false })
       // The terminal read consumed the stream and now trims to the settled cap.
       expect(ctx.jobs.get(id).output).toEqual({ total: 8, earliest: 4 })
+    } finally {
+      work.settle({ status: 'completed' })
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('stages concurrent reads on one job as disjoint slices and delivers the terminal result once', async () => {
+    const ctx = await harness()
+    const owner = await liveAgent(ctx, 'concurrent-stage-slices')
+    const work = producer({ owner })
+    try {
+      const id = ctx.jobs.start(work.spec)
+      work.job().append('first-')
+      const first = ctx.jobs.stageRead(id, owner.id)
+      expect(first.chunks).toEqual([{ at: 0, text: 'first-' }])
+      expect(first.lossy).toBe(false)
+      expect(first.result).toBeUndefined()
+
+      work.job().append('second-')
+      work.settle({ status: 'completed', result: 'terminal-result' })
+      await tick()
+
+      const second = ctx.jobs.stageRead(id, owner.id)
+      expect(second.token).not.toBe(first.token)
+      expect(second.chunks).toEqual([{ at: 6, text: 'second-' }])
+      expect(second.lossy).toBe(false)
+      expect(second.result).toBe('terminal-result')
+
+      const third = ctx.jobs.stageRead(id, owner.id)
+      expect(third.token).not.toBe(first.token)
+      expect(third.token).not.toBe(second.token)
+      expect(third.chunks).toEqual([])
+      expect(third.lossy).toBe(false)
+      expect(third.result).toBeUndefined()
+
+      ctx.jobs.ackRead(first.token, owner.id)
+      ctx.jobs.ackRead(second.token, owner.id)
+      ctx.jobs.ackRead(third.token, owner.id)
+      const after = ctx.jobs.read(id, owner.id)
+      expect(after).toMatchObject({ chunks: [], lossy: false })
+      expect(after.result).toBeUndefined()
+    } finally {
+      work.settle({ status: 'completed' })
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('preserves unacked front bytes, released result, and ring retention across out-of-order ack and release', async () => {
+    const ctx = await harness({ retainBytes: 1024, settledRetainBytes: 4 })
+    const work1 = producer()
+    const work2 = producer()
+    try {
+      // Case A: token1 holds bytes + result, token2 acks out of order, token1 releases.
+      const id1 = ctx.jobs.start(work1.spec)
+      work1.job().append('abcdefgh')
+      work1.settle({ status: 'completed', result: 'released-result' })
+      await tick()
+
+      const t1 = ctx.jobs.stageRead(id1)
+      expect(t1.chunks).toEqual([{ at: 0, text: 'abcdefgh' }])
+      expect(t1.result).toBe('released-result')
+      const t2 = ctx.jobs.stageRead(id1)
+      expect(t2.chunks).toEqual([])
+      expect(t2.result).toBeUndefined()
+
+      ctx.jobs.ackRead(t2.token)
+      ctx.jobs.releaseRead(t1.token)
+      expect(ctx.jobs.get(id1).output).toEqual({ total: 8, earliest: 0 })
+      expect(ctx.jobs.read(id1)).toMatchObject({
+        chunks: [{ at: 0, text: 'abcdefgh' }],
+        lossy: false,
+        result: 'released-result',
+      })
+      expect(ctx.jobs.get(id1).output).toEqual({ total: 8, earliest: 4 })
+
+      // Case B: out-of-order acks of disjoint non-empty slices advance modelCursor only over the contiguous prefix.
+      const id2 = ctx.jobs.start(work2.spec)
+      work2.job().append('aaaa')
+      const s1 = ctx.jobs.stageRead(id2)
+      work2.job().append('bbbb')
+      const s2 = ctx.jobs.stageRead(id2)
+      work2.job().append('cccc')
+      const s3 = ctx.jobs.stageRead(id2)
+      work2.job().append('dddd')
+      work2.settle({ status: 'completed', result: 'tail-result' })
+      await tick()
+      const s4 = ctx.jobs.stageRead(id2)
+      expect(s4.result).toBe('tail-result')
+
+      ctx.jobs.ackRead(s2.token)
+      ctx.jobs.ackRead(s4.token)
+      ctx.jobs.releaseRead(s1.token)
+      expect(ctx.jobs.get(id2).output).toEqual({ total: 16, earliest: 0 })
+
+      const s5 = ctx.jobs.stageRead(id2)
+      expect(s5.chunks).toEqual([{ at: 0, text: 'aaaa' }])
+      expect(s5.result).toBeUndefined()
+      ctx.jobs.ackRead(s5.token)
+      // modelCursor merged [0, 4) + [4, 8) = 8, so [0, 8) trims while unacked [8, 12) stays retained.
+      expect(ctx.jobs.get(id2).output).toEqual({ total: 16, earliest: 8 })
+
+      ctx.jobs.releaseRead(s3.token)
+      const s6 = ctx.jobs.stageRead(id2)
+      expect(s6.chunks).toEqual([{ at: 8, text: 'cccc' }])
+      ctx.jobs.ackRead(s6.token)
+      expect(ctx.jobs.get(id2).output).toEqual({ total: 16, earliest: 12 })
+      const afterId2 = ctx.jobs.read(id2)
+      expect(afterId2).toMatchObject({ chunks: [], lossy: false })
+      expect(afterId2.result).toBeUndefined()
+
+      // Case C: merging adjacent acked ranges ahead of modelCursor keeps the contiguous tail intact.
+      const work3 = producer()
+      try {
+        const id3 = ctx.jobs.start(work3.spec)
+        work3.job().append('1111')
+        const c1 = ctx.jobs.stageRead(id3)
+        work3.job().append('2222')
+        const c2 = ctx.jobs.stageRead(id3)
+        work3.job().append('3333')
+        const c3 = ctx.jobs.stageRead(id3)
+        work3.job().append('4444')
+        work3.settle({ status: 'completed' })
+        await tick()
+        const c4 = ctx.jobs.stageRead(id3)
+
+        ctx.jobs.ackRead(c2.token)
+        ctx.jobs.ackRead(c4.token)
+        ctx.jobs.ackRead(c3.token)
+        expect(ctx.jobs.get(id3).output).toEqual({ total: 16, earliest: 0 })
+        ctx.jobs.releaseRead(c1.token)
+        expect(ctx.jobs.read(id3).chunks).toEqual([{ at: 0, text: '1111' }])
+        expect(ctx.jobs.get(id3).output).toEqual({ total: 16, earliest: 12 })
+      } finally {
+        work3.settle({ status: 'completed' })
+      }
+    } finally {
+      work1.settle({ status: 'completed' })
+      work2.settle({ status: 'completed' })
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('skips evicted unclaimed holes after out-of-order ack and returns active chunks as lossy', async () => {
+    const ctx = await harness({ retainBytes: 16 })
+    const work = producer()
+    try {
+      const id = ctx.jobs.start(work.spec)
+      work.job().append('aaaa')
+      const t1 = ctx.jobs.stageRead(id)
+      expect(t1.chunks).toEqual([{ at: 0, text: 'aaaa' }])
+
+      work.job().append('bbbb')
+      const t2 = ctx.jobs.stageRead(id)
+      expect(t2.chunks).toEqual([{ at: 4, text: 'bbbb' }])
+      ctx.jobs.ackRead(t2.token)
+
+      // Append enough output to evict both [0, 4) and [4, 8) past ring.earliest.
+      work.job().append('cccc')
+      work.job().append('dddd')
+      work.job().append('eeee')
+      work.job().append('ffff')
+      work.job().append('gggg')
+      expect(ctx.jobs.get(id).output).toEqual({ total: 28, earliest: 12 })
+
+      ctx.jobs.releaseRead(t1.token)
+
+      const t3 = ctx.jobs.stageRead(id)
+      expect(t3.lossy).toBe(true)
+      expect(t3.chunks).toEqual([
+        { at: 12, text: 'dddd' },
+        { at: 16, text: 'eeee' },
+        { at: 20, text: 'ffff' },
+        { at: 24, text: 'gggg' },
+      ])
+
+      // A concurrent read while t3 is staged sees neither the evicted hole nor duplicate active chunks.
+      const concurrent = ctx.jobs.stageRead(id)
+      expect(concurrent.chunks).toEqual([])
+      expect(concurrent.lossy).toBe(false)
+      ctx.jobs.ackRead(concurrent.token)
+
+      // Releasing t3 restores both the active chunks and lossy signal for the next reader.
+      ctx.jobs.releaseRead(t3.token)
+      const retry = ctx.jobs.stageRead(id)
+      expect(retry.lossy).toBe(true)
+      expect(retry.chunks).toEqual(t3.chunks)
+      ctx.jobs.ackRead(retry.token)
+
+      // Subsequent output reads cleanly without lossy once the cursor catches up.
+      work.job().append('hhhh')
+      const next = ctx.jobs.stageRead(id)
+      expect(next.lossy).toBe(false)
+      expect(next.chunks).toEqual([{ at: 28, text: 'hhhh' }])
+      ctx.jobs.ackRead(next.token)
+      expect(ctx.jobs.read(id)).toMatchObject({ chunks: [], lossy: false })
+    } finally {
+      work.settle({ status: 'completed' })
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('preserves in-flight slices across evicted gaps and reports lossy when only evicted gaps remain', async () => {
+    const ctx = await harness({ retainBytes: 8 })
+    const work1 = producer()
+    const work2 = producer()
+    try {
+      // Case A: an in-flight middle token is preserved when skipping an evicted head gap, and
+      // releasing it later when no unread active bytes remain reports lossy once and advances the cursor.
+      const id1 = ctx.jobs.start(work1.spec)
+      work1.job().append('aaaa')
+      const s1 = ctx.jobs.stageRead(id1)
+      work1.job().append('bbbb')
+      const s2 = ctx.jobs.stageRead(id1)
+      work1.job().append('cccc')
+      work1.job().append('dddd')
+      expect(ctx.jobs.get(id1).output).toEqual({ total: 16, earliest: 8 })
+
+      ctx.jobs.releaseRead(s1.token)
+      const s3 = ctx.jobs.stageRead(id1)
+      expect(s3.lossy).toBe(true)
+      expect(s3.chunks).toEqual([{ at: 8, text: 'cccc' }, { at: 12, text: 'dddd' }])
+      ctx.jobs.ackRead(s3.token)
+
+      ctx.jobs.releaseRead(s2.token)
+      const evictedOnly = ctx.jobs.stageRead(id1)
+      expect(evictedOnly.chunks).toEqual([])
+      expect(evictedOnly.lossy).toBe(true)
+      ctx.jobs.ackRead(evictedOnly.token)
+      expect(ctx.jobs.read(id1)).toMatchObject({ chunks: [], lossy: false })
+
+      // Case B: skipping an evicted head gap still flags lossy when the active slice starts exactly at earliest.
+      const id2 = ctx.jobs.start(work2.spec)
+      work2.job().append('1111')
+      const r1 = ctx.jobs.stageRead(id2)
+      work2.job().append('2222')
+      const r2 = ctx.jobs.stageRead(id2)
+      ctx.jobs.ackRead(r2.token)
+      work2.job().append('3333')
+      work2.job().append('4444')
+      expect(ctx.jobs.get(id2).output).toEqual({ total: 16, earliest: 8 })
+
+      ctx.jobs.releaseRead(r1.token)
+      const r3 = ctx.jobs.stageRead(id2)
+      expect(r3.lossy).toBe(true)
+      expect(r3.chunks).toEqual([{ at: 8, text: '3333' }, { at: 12, text: '4444' }])
+      ctx.jobs.ackRead(r3.token)
+      expect(ctx.jobs.read(id2)).toMatchObject({ chunks: [], lossy: false })
+    } finally {
+      work1.settle({ status: 'completed' })
+      work2.settle({ status: 'completed' })
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('cleans up all staged tokens when a settled job is dropped', async () => {
+    const ctx = await harness()
+    const owner = await liveAgent(ctx, 'drop-multi-tokens')
+    const work = producer({ owner })
+    try {
+      const id = ctx.jobs.start(work.spec)
+      work.job().append('one')
+      const first = ctx.jobs.stageRead(id, owner.id)
+      work.job().append('two')
+      work.settle({ status: 'completed', result: 'dropped-result' })
+      await tick()
+      const second = ctx.jobs.stageRead(id, owner.id)
+
+      ctx.jobs.remove(id, owner.id)
+      expect(() => { ctx.jobs.ackRead(first.token, owner.id) }).not.toThrow()
+      expect(() => { ctx.jobs.releaseRead(second.token, owner.id) }).not.toThrow()
     } finally {
       work.settle({ status: 'completed' })
       await ctx.fiber.dispose()
@@ -380,7 +656,7 @@ describe('LocalJobRegistry producer stop receipts', () => {
       const owner = await liveAgent(ctx, `reported-reuse-${firstOutcome}`)
       const first = producer({ owner })
       const second = producer({ owner })
-      const swapped = Promise.withResolvers<void>()
+      const swapped = Promise.withResolvers<undefined>()
       let secondId: JobId | undefined
       let consumed: string | undefined
       let replaced = false
@@ -396,7 +672,7 @@ describe('LocalJobRegistry producer stop receipts', () => {
             consumed = ctx.jobs.read(firstId, owner.id).result
             ctx.jobs.remove(firstId, owner.id)
             secondId = ctx.jobs.start(second.spec)
-            swapped.resolve()
+            swapped.resolve(undefined)
           } catch (error) {
             swapped.reject(error)
           }

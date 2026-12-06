@@ -473,7 +473,33 @@ describe('paging', () => {
 describe('prompt and cancel errors', () => {
   const CHILD = { parentSessionId: PARENT, childSessionId: SID, mode: 'continuable' } as const
 
-  it('routes an addressed child through non-activating history, continuation prompt, and interrupt only', async ({ mock, start }) => {
+  it('clears a prior stop error only after a confirmed stop and preserves send errors', async ({ mock, start }) => {
+    const session = await sessionBench(mock, start, SID)
+    mock.remote.session.cancel.mockResolvedValueOnce(err(new RemoteError('session/agent-busy', 'stop failed', { reason: 'r' })))
+    mock.remote.session.cancel.mockResolvedValue(ok({ accepted: true as const, ownedStopped: true }))
+    await session.cancel()
+    expect(session.getSnapshot().promptError).toMatchObject({ op: 'stop' })
+    await session.cancel()
+    expect(session.getSnapshot().promptError).toBeNull()
+
+    mock.remote.session.prompt.mockResolvedValue(err(new RemoteError('session/agent-busy', 'send failed', { reason: 'r' })))
+    await session.prompt([{ type: 'text', text: 'hello' }], 'queue')
+    expect(session.getSnapshot().promptError).toMatchObject({ op: 'send' })
+    await session.cancel()
+    expect(session.getSnapshot().promptError).toMatchObject({ op: 'send' })
+  })
+
+  it('shows that unowned active jobs were not included in a successful stop', async ({ mock, start }) => {
+    const session = await sessionBench(mock, start, SID)
+    mock.remote.session.cancel.mockResolvedValue(ok({ accepted: true as const, unattributedActiveJobs: 2 }))
+    const result = await session.cancel()
+    expect(result.ok).toBe(true)
+    expect(session.getSnapshot().promptError).toMatchObject({
+      op: 'stop', error: { code: 'session/stop-unattributed', details: { count: 2 } },
+    })
+  })
+
+  it('routes a child through history, continuation prompt, and parent-verified Session stop', async ({ mock, start }) => {
     const session = await sessionBench(mock, start, SID, { address: CHILD, parentAvailable: true })
     await session.open()
     const prompted = await session.prompt([{ type: 'text', text: '继续' }], 'queue')
@@ -482,7 +508,7 @@ describe('prompt and cancel errors', () => {
 
     expect(prompted).toEqual({ ok: true, value: { accepted: true } })
     expect(steered).toEqual({ ok: true, value: { accepted: true } })
-    expect(cancelled).toEqual({ ok: true, value: { accepted: true } })
+    expect(cancelled).toEqual({ ok: true, value: { accepted: true, ownedStopped: true } })
     expect(mock.log.requests(FOLLOW)).toEqual([
       { address: { kind: 'subagent', ...CHILD }, assistantStream: true, maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } },
     ])
@@ -504,11 +530,9 @@ describe('prompt and cancel errors', () => {
         clientTimeZone: TIME_ZONE,
       },
     ])
-    // Positional parameters cross the wire as positional args.
-    expect(mock.log.calls('subagents/interruptByParent').map(call => call.args)).toEqual([[SID, PARENT, 'continuable']])
+    expect(mock.log.calls('subagents/interruptByParent')).toEqual([])
     expect(mock.log.requests('session/prompt')).toEqual([])
-    expect(mock.log.requests('session/cancel')).toEqual([])
-    // A successful interrupt leaves no stop error behind.
+    expect(mock.log.requests('session/cancel')).toEqual([{ sessionId: SID, parentSessionId: PARENT }])
     expect(session.getSnapshot().promptError).toBeNull()
     expect(session.getSnapshot().subagent).toEqual({ address: CHILD, parentAvailable: true })
   })
@@ -548,14 +572,14 @@ describe('prompt and cancel errors', () => {
     expect(session.getSnapshot().promptError).toBeNull()
   })
 
-  it('lands an interrupt business failure in promptError with op=stop', async ({ mock, start }) => {
+  it('lands a child stop business failure in promptError with op=stop', async ({ mock, start }) => {
     const session = await sessionBench(mock, start, SID, { address: CHILD, parentAvailable: true })
-    mock.remote.subagents.interruptByParent.mockResolvedValue(err(new RemoteError('subagent/unauthorized', 'nope', { childSessionId: SID })))
+    mock.remote.session.cancel.mockResolvedValue(err(new RemoteError('session/stop-unconfirmed', 'nope', { reason: 'unverified' })))
     await session.open()
     const cancelled = await session.cancel()
-    expect(cancelled).toMatchObject({ ok: false, error: { code: 'subagent/unauthorized' } })
+    expect(cancelled).toMatchObject({ ok: false, error: { code: 'session/stop-unconfirmed' } })
     expect(session.getSnapshot().promptError).toMatchObject({
-      op: 'stop', error: { code: 'subagent/unauthorized' },
+      op: 'stop', error: { code: 'session/stop-unconfirmed' },
     })
   })
 
@@ -583,20 +607,24 @@ describe('prompt and cancel errors', () => {
     mock.remote.subagents.prompt.mockResolvedValue(err(new RemoteError(
       'subagent/not-resumable', 'subagent cannot be resumed', { childSessionId: SID },
     )))
+    mock.remote.session.cancel.mockResolvedValue(err(new RemoteError(
+      'session/stop-unconfirmed', 'child cannot be verified', { reason: 'no live child Agent' },
+    )))
     await session.open()
     const prompted = await session.prompt([{ type: 'text', text: '继续' }], 'queue')
     const cancelled = await session.cancel()
 
     // The Host reads the durable descriptor; the wire marker stays 'continuable'.
     expect(prompted).toMatchObject({ ok: false, error: { code: 'subagent/not-resumable' } })
-    expect(cancelled).toEqual({ ok: true, value: { accepted: true } })
+    expect(cancelled).toMatchObject({ ok: false, error: { code: 'session/stop-unconfirmed' } })
     expect(mock.log.requests('subagents/prompt')).toMatchObject([CHILD])
-    expect(mock.log.calls('subagents/interruptByParent').map(call => call.args)).toEqual([[SID, PARENT, 'continuable']])
+    expect(mock.log.requests('session/cancel')).toEqual([{ sessionId: SID, parentSessionId: PARENT }])
     expect(mock.log.requests(FOLLOW)).toEqual([
       { address: { kind: 'subagent', ...CHILD, mode: 'one-shot' }, assistantStream: true, maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } },
     ])
     expect(mock.log.requests(PAGE)).toEqual([])
-    expect(mock.log.requests('session/cancel')).toEqual([])
+    // The cancel above is the only one; page/follow reads must not send another.
+    expect(mock.log.requests('session/cancel')).toHaveLength(1)
   })
 
   it('delivers an image continuation to the Host without narrowing its upload parts', async ({ mock, start }) => {

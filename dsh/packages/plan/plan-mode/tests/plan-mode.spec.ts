@@ -4,8 +4,8 @@ import { provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-test
 import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { RUN_CODE_NAME, defineContentToolFixture } from '@deepseek-ai/dsh-tools'
-import { Session, SessionId, type SessionEvent, type UserMessage } from '@deepseek-ai/dsh-session'
-import AgentRegistry, { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
+import { Session, SessionId, SessionLogOffset, type SessionEvent, type UserMessage } from '@deepseek-ai/dsh-session'
+import AgentRegistry, { agentEvents, type Agent, type PreStepDecision } from '@deepseek-ai/dsh-agent'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import UserQuestionService, {
   UserQuestionError, type AskUserQuestionAnswer, type AskUserQuestionRequest,
@@ -40,11 +40,23 @@ function registerQuestionAnswerer(ctx: Context, answerer: QuestionAnswerer): () 
 async function agentWithSession(
   ctx: Context,
   id = 'agent-1',
-  { active, owner }: { active?: boolean; owner?: Agent } = {},
+  { active, owner, seedFrom, origin }: { active?: boolean; owner?: Agent; seedFrom?: Session; origin?: 'subagent' } = {},
 ): Promise<Agent & { session: Session }> {
   // A live store session when a store is mounted (the command executor logs
   // lifecycle events through it); bare otherwise (fold/tool-only benches).
-  const session = Session.create(SessionId(id))
+  const seed = seedFrom?.snapshotEvents()
+  const session = seedFrom === undefined ? Session.create(SessionId(id)) : Session.create(
+    SessionId(id),
+    seed,
+    {
+      ...seedFrom.header,
+      id: SessionId(id),
+      parentSession: seedFrom.id,
+      isSeeded: true,
+      ...(origin === undefined ? {} : { origin }),
+    },
+    SessionLogOffset(seed?.length ?? 0),
+  )
   const agent = {
     id: SessionId(id),
     session,
@@ -104,7 +116,7 @@ async function setup(config: PlanModeConfig = PLAN_CONFIG): Promise<Context> {
 /**
  * Dispatch pre-step processing and optionally its following step-start commit.
  */
-async function boundary(ctx: Context, agent: Agent & { session: Session }, type: 'pre-step' | 'step-start'): Promise<void> {
+async function boundary(ctx: Context, agent: Agent & { session: Session }, type: 'pre-step' | 'step-start'): Promise<PreStepDecision> {
   const events = agentEvents(ctx, agent)
   const message = createUserMessage({
     content: [{ type: 'text', text: 'boundary probe' }],
@@ -121,10 +133,11 @@ async function boundary(ctx: Context, agent: Agent & { session: Session }, type:
       agent.session.append('user/message', message, { surfaceOp: 'append' })
     }
   }
-  if (type === 'step-start') {
+  if (type === 'step-start' && decision.kind === 'enter') {
     const event = agent.session.append('step/start', { turn: 1, step: 1 })
     ctx.emit('session/event', agent.session, event)
   }
+  return decision
 }
 
 /** Open a turn so a selection queues for the boundary flush (the mid-turn shape). */
@@ -153,6 +166,7 @@ function registerNamedTools(ctx: Context, names: string[]): void {
     ctx.tools.register(defineContentToolFixture({
       name,
       description: `test tool ${name}`,
+      ...name === 'read' ? { planAccess: 'read' as const } : {},
       parameters: {},
       execute: () => Promise.resolve([{ type: 'text', text: `ran ${name}` }]),
     }))
@@ -409,7 +423,7 @@ describe('the boundary flush', () => {
   })
 
 
-  it('contains an append failure instead of blocking the prompt or the turn', async () => {
+  it('rejects admission after an append failure and retains the selection for retry', async () => {
     const ctx = await setup()
     const warn = vi.fn()
     ctx.logger.warn = warn as never
@@ -423,7 +437,7 @@ describe('the boundary flush', () => {
       if (type === 'plan/mode') throw new Error('backend gone')
       return (original as (...args: unknown[]) => unknown)(type, ...rest)
     }) as unknown) as typeof agent.session.append
-    await boundary(ctx, agent, 'step-start')
+    expect(await boundary(ctx, agent, 'step-start')).toEqual({ kind: 'reject' })
     expect(warn).toHaveBeenCalledOnce()
     // The failed flush re-parks the intent (cleared only after a landed
     // append), so the next healthy boundary converges the log with the
@@ -435,7 +449,7 @@ describe('the boundary flush', () => {
     expect(ctx.planMode.get(agent).pending).toBeUndefined()
   })
 
-  it('contains a pre-step append failure and keeps the intent pending', async () => {
+  it('rejects a pre-step append failure and keeps the intent pending', async () => {
     const ctx = await setup()
     const warn = vi.fn()
     ctx.logger.warn = warn as never
@@ -447,7 +461,7 @@ describe('the boundary flush', () => {
       if (type === 'plan/mode') throw new Error('backend gone')
       return (original as (...args: unknown[]) => unknown)(type, ...rest)
     }) as unknown) as typeof agent.session.append
-    await boundary(ctx, agent, 'pre-step')
+    expect(await boundary(ctx, agent, 'pre-step')).toEqual({ kind: 'reject' })
     expect(warn).toHaveBeenCalledOnce()
     expect(ctx.planMode.get(agent)).toEqual({ active: false, pending: true })
   })
@@ -506,7 +520,7 @@ describe('the soft layer', () => {
       .toEqual(['exit_plan_mode', 'read', 'added-later'])
   })
 
-  it('keeps run_code the only wire tool in plan mode under the registry PTC mode; the SDK gains the exit binding', async () => {
+  it('presents callable native tools while planning under the registry PTC mode', async () => {
     // Minimal scriptable runtime: the SDK section resolves ctx.ptcRuntime at
     // assembly time (the ptc.spec fake's shape).
     class FakeRuntime extends PtcRuntime {
@@ -525,14 +539,12 @@ describe('the soft layer', () => {
     registerNamedTools(ctx, ['read', 'write'])
     const agent = await agentWithSession(ctx, 'agent-1', { active: true })
     const assembly = await assembleFor(ctx, agent)
-    expect(assembly.tools.map(tool => tool.name)).toEqual(['run_code'])
-    // The SDK documents the full binding set plus the exit; plan mode never
-    // prunes capabilities and restrains through guidance alone.
+    expect(assembly.tools.map(tool => tool.name)).toEqual([EXIT_PLAN_MODE, 'read', 'write'])
     const sdk = assembly.sections.find(section => section.name === 'tools:sdk')?.text ?? ''
-    expectPlanPtcSdkBindings(sdk)
+    expect(sdk).toBe('')
   })
 
-  it('keeps the PTC mode SDK byte-identical across mode switches', async () => {
+  it('suspends the PTC SDK while planning and restores it after exit', async () => {
     class FakeRuntime extends PtcRuntime {
       resolve(request: import('@deepseek-ai/dsh-ptc-runtime').PtcRunRequest): import('@deepseek-ai/dsh-ptc-runtime').PtcRunSpec { return { ...request, cwd: request.cwd ?? process.cwd(), timeoutMs: request.timeoutMs ?? 120_000 } }
 
@@ -552,7 +564,9 @@ describe('the soft layer', () => {
     expectPlanPtcSdkBindings(defaultSdk)
     agent.session.append('plan/mode', { active: true })
     const planSdk = (await assembleFor(withPlanMode, agent)).sections.find(section => section.name === 'tools:sdk')?.text ?? ''
-    expect(planSdk).toBe(defaultSdk)
+    expect(planSdk).toBe('')
+    withPlanMode.planMode.set(agent, false)
+    expect((await assembleFor(withPlanMode, agent)).sections.find(section => section.name === 'tools:sdk')?.text).toBe(defaultSdk)
 
     // Loading the plan-mode plugin deliberately adds one stable binding compared
     // with a deployment that does not compose plan mode at all.
@@ -567,7 +581,50 @@ describe('the soft layer', () => {
   })
 })
 
-describe('no execution gating beyond the exit tool', () => {
+describe('execution restrictions', () => {
+  it('distinguishes an owned fork prefix, independent child selection and a resumed root fork', async () => {
+    const ctx = await setup()
+    await ctx.plugin(AgentRegistry)
+    const root = await agentWithSession(ctx, 'fork-owner', { active: true })
+    const child = await agentWithSession(ctx, 'owned-fork', { owner: root, seedFrom: root.session })
+    const detached = await agentWithSession(ctx, 'root-fork', { seedFrom: root.session })
+    expect(ctx.planMode.get(child)).toEqual({ active: false })
+    expect(ctx.planMode.isRestricted(child)).toBe(true)
+    expect(ctx.planMode.get(detached)).toEqual({ active: true })
+    ctx.planMode.set(root, false)
+    expect(ctx.planMode.isRestricted(child)).toBe(false)
+    expect(ctx.planMode.isRestricted(detached)).toBe(true)
+    ctx.planMode.set(child, true)
+    expect(ctx.planMode.get(child)).toEqual({ active: true })
+    expect(child.session.snapshotEvents().slice(child.session.inheritedEventCount)
+      .filter(event => event.type === 'plan/mode')).toHaveLength(1)
+    await ctx.fiber.dispose()
+  })
+
+  it('inherits only live ownership and preserves an independently selected child mode', async () => {
+    const ctx = await setup()
+    await ctx.plugin(AgentRegistry)
+    registerNamedTools(ctx, ['write'])
+    const root = await agentWithSession(ctx, 'owner-plan')
+    const child = await agentWithSession(ctx, 'owned-plan', { owner: root })
+    const other = await agentWithSession(ctx, 'unrelated-plan')
+    ctx.planMode.set(root, true)
+    expect(ctx.planMode.isRestricted(child)).toBe(true)
+    expect((await execute(ctx, 'write', child)).isError).toBe(true)
+    expect(ctx.planMode.isRestricted(other)).toBe(false)
+    ctx.planMode.set(root, false)
+    expect(ctx.planMode.isRestricted(child)).toBe(false)
+    expect((await execute(ctx, 'write', child)).isError).toBe(false)
+    ctx.planMode.set(child, true)
+    ctx.planMode.set(root, true)
+    ctx.planMode.set(root, false)
+    expect(ctx.planMode.isRestricted(child)).toBe(true)
+    ctx.planMode.set(child, false)
+    ctx.planMode.set(root, true)
+    expect(ctx.planMode.isRestricted(child)).toBe(true)
+    await ctx.fiber.dispose()
+  })
+
   it('passes agent-less and default-mode executions through', async () => {
     const ctx = await setup()
     registerNamedTools(ctx, ['write'])
@@ -578,13 +635,13 @@ describe('no execution gating beyond the exit tool', () => {
     expect(defaulted.isError).toBe(false)
   })
 
-  it('runs every call in plan mode untouched — guidance and enforcement are separate axes', async () => {
+  it('allows a declared read and denies unclassified effects in plan mode', async () => {
     const ctx = await setup()
     registerNamedTools(ctx, ['read', 'write', 'bash'])
     const agent = await agentWithSession(ctx, 'agent-1', { active: true })
     for (const name of ['read', 'write', 'bash']) {
       const result = await execute(ctx, name, agent)
-      expect(result.isError).toBe(false)
+      expect(result.isError).toBe(name !== 'read')
     }
   })
 })
@@ -906,7 +963,33 @@ describe('exit_plan_mode', () => {
     expect(asked[0]?.questions[0]?.options?.map(option => option.label)).toEqual(['Approve', 'Keep planning'])
   })
 
-  it('carries the exact plan through a PTC mode review and logs the nested dispatch', async () => {
+  it('does not apply approval after the user reselects planning during review', async () => {
+    const { ctx, agent } = await setupWithReview()
+    registerQuestionAnswerer(ctx, { ask: () => {
+      ctx.planMode.set(agent, true)
+      return Promise.resolve({ answers: [{ id: 'plan-review', selected: ['Approve'] }] })
+    } })
+    expect((await callExit(ctx, agent)).isError).toBe(true)
+    expect(ctx.planMode.get(agent)).toEqual({ active: true })
+    expect(ctx.planMode.isRestricted(agent)).toBe(true)
+    await ctx.fiber.dispose()
+  })
+
+  it('does not queue an exit when approval arrives after cancellation', async () => {
+    const { ctx, agent } = await setupWithReview()
+    const abort = new AbortController()
+    registerQuestionAnswerer(ctx, { ask: () => {
+      abort.abort()
+      return Promise.resolve({ answers: [{ id: 'plan-review', selected: ['Approve'] }] })
+    } })
+    const result = await ctx.tools.execute({ name: EXIT_PLAN_MODE, arguments: { plan: '# Plan\n\nImplement.' },
+      agent, callId: ToolCallId('late-approval'), signal: abort.signal })
+    expect(result.isError).toBe(true)
+    expect(ctx.planMode.get(agent)).toEqual({ active: true })
+    await ctx.fiber.dispose()
+  })
+
+  it('denies a PTC program during planning and carries the exact plan through native review', async () => {
     const plan = '# PTC mode plan\n\nUse the existing seam.'
     class ExitRuntime extends PtcRuntime {
       resolve(request: import('@deepseek-ai/dsh-ptc-runtime').PtcRunRequest): import('@deepseek-ai/dsh-ptc-runtime').PtcRunSpec { return { ...request, cwd: request.cwd ?? process.cwd(), timeoutMs: request.timeoutMs ?? 120_000 } }
@@ -945,17 +1028,15 @@ describe('exit_plan_mode', () => {
       agent,
     })
 
-    expect(result.isError).toBe(false)
+    expect(result.isError).toBe(true)
+    expect(asked).toHaveLength(0)
+    expect(agent.session.snapshotEvents().filter(event => event.type === 'tool/ptc-dispatch')).toHaveLength(0)
+    expect((await callExit(ctx, agent, plan)).isError).toBe(false)
     expect(asked).toHaveLength(1)
     expect(asked[0]?.questions[0]).toMatchObject({
       header: 'Plan review',
       question: 'Approve this plan and leave plan mode?',
       detail: plan,
-    })
-    expect(agent.session.snapshotEvents().find(event => event.type === 'tool/ptc-dispatch')?.data).toMatchObject({
-      name: EXIT_PLAN_MODE,
-      arguments: { plan },
-      isError: false,
     })
     expect(ctx.planMode.get(agent)).toEqual({ active: true, pending: false })
   })
@@ -968,12 +1049,12 @@ describe('exit_plan_mode', () => {
     // plan-shaped header. Pending state shapes only the proposed next
     // assembly; the accepted boundary then commits the matching durable fold.
     expect(foldPlanMode(agent.session.snapshotEvents())).toBe(true)
-    const assembly = await ctx.systemPrompt.assemble({ agent })
+    const assembly = await assembleFor(ctx, agent)
     expect(assembly.tools.some(tool => tool.name === EXIT_PLAN_MODE)).toBe(true)
     expect(assembly.sections.find(section => section.name === 'plan:policy')?.text).toBe('')
     await boundary(ctx, agent, 'step-start')
     expect(foldPlanMode(agent.session.snapshotEvents())).toBe(false)
-    const afterExit = await ctx.systemPrompt.assemble({ agent })
+    const afterExit = await assembleFor(ctx, agent)
     expect(afterExit.tools).toEqual(assembly.tools)
     expect(afterExit.sections.find(section => section.name === 'plan:policy')?.text).toBe('')
   })
@@ -1173,6 +1254,8 @@ describe('HMR disposal', () => {
     const agent = await agentWithSession(ctx, 'disposed-recovery')
     openTurn(agent.session)
     ctx.planMode.set(agent, true)
+    registerNamedTools(ctx, ['write'])
+    expect((await execute(ctx, 'write', agent)).isError).toBe(true)
     expect(ctx.get('planMode')).toBeInstanceOf(PlanModeController)
     expect(ctx.tools.get(EXIT_PLAN_MODE)).toBeDefined()
     expect((await ctx.systemPrompt.assemble()).sections.map(section => section.name)).toContain('plan:policy')
@@ -1181,7 +1264,117 @@ describe('HMR disposal', () => {
     expect(ctx.get('planMode')).toBeUndefined()
     expect(ctx.tools.get(EXIT_PLAN_MODE)).toBeUndefined()
     expect((await ctx.systemPrompt.assemble()).sections.map(section => section.name)).not.toContain('plan:policy')
+    expect((await execute(ctx, 'write', agent)).isError).toBe(false)
     await boundary(ctx, agent, 'step-start')
     expect(agent.session.snapshotEvents().some(event => event.type === 'plan/mode')).toBe(false)
+  })
+})
+
+describe('CR-ORCH-STOP effective child plan projection and fork exit', () => {
+  it('derives inheritedActive/effectiveActive on spawned child when parent toggles /plan without writing child events', async () => {
+    const ctx = await setup()
+    await ctx.plugin(AgentRegistry)
+    await ctx.plugin(CommandRuntime)
+    await new Promise(resolve => setImmediate(resolve))
+    const signal = new AbortController().signal
+
+    const root = await agentWithSession(ctx, 'spawn-parent')
+    const child = await agentWithSession(ctx, 'spawn-child', { owner: root })
+    const initialChildSeq = child.session.seq
+
+    let notifications = 0
+    const unsubscribe = ctx.planMode.subscribe(() => { notifications += 1 })
+
+    expect(ctx.planMode.effectiveProjection(child)).toEqual({
+      active: false,
+      pending: false,
+      effectiveActive: false,
+      inheritedActive: false,
+    })
+
+    // Parent enters /plan after child was spawned in default mode (fixes false-negative UI).
+    ctx.planMode.set(root, true)
+    expect(notifications).toBeGreaterThan(0)
+    expect(ctx.planMode.isRestricted(child)).toBe(true)
+    expect(ctx.planMode.effectiveProjection(child)).toEqual({
+      active: false,
+      pending: false,
+      effectiveActive: true,
+      inheritedActive: true,
+    })
+    expect(child.session.seq).toBe(initialChildSeq)
+
+    // Executing /plan off inside the child explains parent ownership instead of misreporting a queued exit.
+    const childOffWhileInherited = await ctx.commands.execute(child, '/plan off', [], signal)
+    expect(childOffWhileInherited?.result).toEqual({
+      kind: 'error',
+      text: 'Plan mode is inherited from an owning parent session; use /plan off in the parent session.',
+    })
+    expect(ctx.planMode.effectiveProjection(child)).toEqual({
+      active: false,
+      pending: false,
+      effectiveActive: true,
+      inheritedActive: true,
+    })
+
+    // Parent leaves /plan off -> child effectiveProjection immediately clears.
+    ctx.planMode.set(root, false)
+    expect(ctx.planMode.isRestricted(child)).toBe(false)
+    expect(ctx.planMode.effectiveProjection(child)).toEqual({
+      active: false,
+      pending: false,
+      effectiveActive: false,
+      inheritedActive: false,
+    })
+
+    unsubscribe()
+    await ctx.fiber.dispose()
+  })
+
+  it('prevents stuck PlanChip on subagent_fork after parent leaves /plan off', async () => {
+    const ctx = await setup()
+    await ctx.plugin(AgentRegistry)
+    await ctx.plugin(CommandRuntime)
+    await new Promise(resolve => setImmediate(resolve))
+    const signal = new AbortController().signal
+
+    const root = await agentWithSession(ctx, 'fork-plan-parent', { active: true })
+    const child = await agentWithSession(ctx, 'fork-plan-child', {
+      owner: root,
+      seedFrom: root.session,
+      origin: 'subagent',
+    })
+    const forkSession = child.session
+
+    // While parent is in Plan Mode, child is restricted by inheritance, NOT own active.
+    expect(ctx.planMode.effectiveProjection(child)).toEqual({
+      active: false,
+      pending: false,
+      effectiveActive: true,
+      inheritedActive: true,
+    })
+
+    // Parent exits /plan off -> child is neither restricted nor stuck active.
+    ctx.planMode.set(root, false)
+    expect(ctx.planMode.isRestricted(child)).toBe(false)
+    expect(ctx.planMode.effectiveProjection(child)).toEqual({
+      active: false,
+      pending: false,
+      effectiveActive: false,
+      inheritedActive: false,
+    })
+
+    // Running /plan off on the forked child reports already inactive rather than a stuck queued exit.
+    const offResult = await ctx.commands.execute(child, '/plan off', [], signal)
+    expect(offResult?.result).toEqual({
+      kind: 'success',
+      text: 'Plan mode is already inactive.',
+    })
+    expect(ctx.sessionProjections.snapshot(forkSession).values.plan).toEqual({
+      active: false,
+      pending: false,
+    })
+
+    await ctx.fiber.dispose()
   })
 })

@@ -39,6 +39,10 @@ function retainable(content: readonly ContentBlock[]): content is RetainableBloc
 }
 
 const GAP = { type: 'text', text: '\n\n[...]\n\n' } as const
+const READ_ONLY_NOTICE = { type: 'text', text: '[Output truncated; full result not saved in read-only mode.]' } as const
+
+/** The inline budget cannot even carry the required no-spill explanation. */
+class ReadOnlyBudgetError extends Error {}
 
 /**
  * Mount token retention for accepted tool results and PTC log copies.
@@ -96,6 +100,16 @@ export function apply(ctx: Context, config: Config): void {
       const images = content.filter((block): block is ImageBlock => block.type === 'image')
       const price = pricing(exec, images)
       if (content.reduce((total, block) => total + price(block), 0) <= maxTokens) return undefined
+      if (ctx.tools.isReadOnly(exec)) {
+        const noticeCost = price(READ_ONLY_NOTICE)
+        if (noticeCost > maxTokens) throw new ReadOnlyBudgetError('read-only output exceeds the inline budget; full result was not saved')
+        const footer = { type: 'text' as const, text: `\n\n${READ_ONLY_NOTICE.text}` }
+        const reserved = Math.max(noticeCost, price(footer)) + price(GAP)
+        const retained = retainContent(content, Math.max(0, maxTokens - reserved), price)
+        return retained.head.length + retained.tail.length === 0
+          ? [{ ...READ_ONLY_NOTICE }]
+          : [...retained.head, GAP, ...retained.tail, footer]
+      }
       const owner = (exec as SpillPolicyExec).agent?.session.header.id
       if (owner === undefined) throw new Error(`no session owner for ${toolName} ${label}`)
       const spillStore = ctx.get('spillStore')
@@ -125,6 +139,7 @@ export function apply(ctx: Context, config: Config): void {
       }
       return merged
     } catch (error: unknown) {
+      if (error instanceof ReadOnlyBudgetError) throw error
       ctx.logger.warn(`spill-policy: ${String(error)}; keeping the inline content`)
       return undefined
     }

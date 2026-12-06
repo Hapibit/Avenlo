@@ -101,7 +101,7 @@ kind: "package-reference"
 
 ### 随上下文变化的措辞
 
-工具描述源自 `provider.inheritsParentContext`：全新子 agent 得到「it does not see this conversation」措辞，fork 子 agent 得到「it does not see the current in-flight turn」措辞，因此模型既不会复述、也不会省略并不存在的上下文。
+工具描述源自 `provider.inheritsParentContext`。全新子 agent 需要自足的提示词，包含任务目标、必要事实、当前约束与纠正、任务边界，以及预期结果和证据。fork 子 agent 继承已完成的回合，不含当前进行中的回合；其提示词须显式包含本轮要求与纠正、任务边界，以及预期结果和证据。继承已完成回合不代表持续共享上下文。
 
 ### 源码地图
 
@@ -110,7 +110,7 @@ kind: "package-reference"
 | [`src/index.ts`](src/index.ts) | 工具注册、提供方生命周期镜像、activation 请求 |
 | [`src/preset-selection.ts`](src/preset-selection.ts) | 配置的 preset 校验、模型白名单与描述引导 |
 | [`src/model-selection.ts`](src/model-selection.ts) | 请求／配置合并与实时 LLM 路由预检 |
-| [`src/model-selection-settings.ts`](src/model-selection-settings.ts) | 为新 Session 读取的宿主所有 opt-in 设置 |
+| [`src/model-selection-settings.ts`](src/model-selection-settings.ts) | Host 自有启用设置与作用域内的 Session 策略捕获 |
 | [`src/model-selection-state.ts`](src/model-selection-state.ts) | 记录并继承已读取决定的 Session 事件 |
 | [`src/list-models.ts`](src/list-models.ts) | `list_subagent_models` 运行时发现工具 |
 
@@ -171,7 +171,7 @@ Session 携带策略的 settings 控制实例会公开子级 LLM 选择字段与
 ##### 工具指导 section
 
 ```markdown
-Start independent delegations with `subagent` or `subagent_fork` together in one assistant message and continue useful work while they run.
+Start independent delegations with `subagent` or `subagent_fork` only when the current task and applicable policies permit delegation and the work is suitable. Send independent tasks together in one assistant message, continue independent authorized work while they run, and verify returned evidence before using the results.
 ```
 
 #### Token 影响

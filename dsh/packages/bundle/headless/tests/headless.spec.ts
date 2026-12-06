@@ -1,7 +1,7 @@
 /** Direct one-shot Agent driving, exact Session adoption, machine-readable projection, and exit mapping. */
 
 import { Readable } from 'node:stream'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
@@ -13,12 +13,18 @@ import type {
   ResumeAgentOptions,
 } from '@deepseek-ai/dsh-agent'
 import AgentDefaultModelConfig from '@deepseek-ai/dsh-agent-default-model'
+import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { LlmAttemptId, ToolCallId, createAssistantMessage, createToolResultMessage, createUserMessage, type MessageId, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import SessionStore from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import type { Session, SessionId, UserMessage } from '@deepseek-ai/dsh-session'
 import { SessionQueryError } from '@deepseek-ai/dsh-session-query'
-import { createInboxStub, provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, mountAgentLoopTestDependencies, provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
+import GoalService from '@deepseek-ai/dsh-goal'
+import * as goalDriver from '@deepseek-ai/dsh-goal-round-driver'
+import * as toolGoal from '@deepseek-ai/dsh-tool-goal'
+import type { PeerId, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
+import { MockAdapter, textResponse, toolCallResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
 import { apply, Config } from '../src/index.ts'
 import SubagentRuntime from '@deepseek-ai/dsh-subagent'
 import { internals } from '../src/runner-internals.ts'
@@ -171,6 +177,7 @@ async function bench(script: Script, options: BenchOptions = {}): Promise<{
         do { await (activity = idle) } while (activity !== idle)
         options.afterIdle?.()
       },
+      tryGenerateEphemeral: async () => ({ kind: 'unavailable' as const }),
     }
     await createOptions.setup?.(ownerCtx, agent)
     await ctx.agents.register(agent)
@@ -1170,5 +1177,209 @@ describe('headless runner', () => {
     expect(new Config({})).toEqual({})
     expect(new Config({ task: 'x', sessionId: 'session-x', json: true }))
       .toEqual({ task: 'x', sessionId: 'session-x', json: true })
+  })
+
+  it('admits headless prompts for direct goal creation while keeping hasWebPromptAdmission false', async () => {
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx)
+    await ctx.plugin(GoalService)
+    await ctx.plugin(goalDriver)
+    await ctx.plugin(toolGoal)
+    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.plugin(AgentDefaultModelConfig, { provider: 'mock', model: 'mock' })
+
+    let targetAgent: Agent | undefined
+    const disposeCreated = ctx.on('agent/created', ({ agent }) => {
+      targetAgent = agent
+    })
+    let step = 0
+    let observedDirect: boolean | undefined
+    let observedWeb: boolean | undefined
+    ctx.llm.registerAdapter(['mock'], new MockAdapter([
+      () => {
+        step += 1
+        const events = targetAgent!.session.snapshotEvents()
+        const turnStart = events.find(event => event.type === 'turn/start')
+        const userMessage = events.find(event => event.type === 'user/message')
+        if (turnStart !== undefined && userMessage?.type === 'user/message') {
+          observedDirect = ctx.goals.hasDirectPromptAdmission(targetAgent!, userMessage.data.id, turnStart.seq, null)
+          observedWeb = ctx.goals.hasWebPromptAdmission(targetAgent!, userMessage.data.id, turnStart.seq, null)
+        }
+        return toolCallResponse('headless-create', 'create_goal', { objective: 'headless goal' })
+      },
+      () => {
+        step += 1
+        const current = ctx.goals.get(targetAgent!)
+        if (current === undefined) throw new Error('expected created headless goal')
+        return toolCallResponse('headless-complete', 'update_goal', {
+          goal_id: current.id,
+          revision: current.revision,
+          action: 'complete',
+        })
+      },
+      () => {
+        step += 1
+        return textResponse('headless goal done')
+      },
+    ]))
+
+    let out = ''
+    let err = ''
+    internals.stdout = { write: (chunk: string) => { out += chunk; return true } }
+    internals.stderr = { write: (chunk: string) => { err += chunk; return true } }
+    const exited = new Promise<number>((resolve) => {
+      ctx.provide('appExit', resolve)
+    })
+
+    try {
+      apply(ctx, { task: 'create a headless goal' })
+      expect(await exited).toBe(0)
+      expect(step).toBe(3)
+      expect(out).toBe('headless goal done\n')
+      expect(err).toBe('')
+      expect(observedDirect).toBe(true)
+      expect(observedWeb).toBe(false)
+      expect(ctx.goals.get(targetAgent!)).toMatchObject({ objective: 'headless goal', phase: 'complete' })
+      const events = targetAgent!.session.snapshotEvents()
+      for (const callId of [ToolCallId('headless-create'), ToolCallId('headless-complete')]) {
+        const result = events.find(event => event.type === 'tool/result' && event.data.message.toolCallId === callId)
+        expect(result?.type === 'tool/result' && result.data.message.isError).toBe(false)
+      }
+    } finally {
+      disposeCreated()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('rejects goal creation on unauthorized RPC, model-initiated, and aborted headless prompts', async () => {
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx)
+    await ctx.plugin(GoalService)
+    await ctx.plugin(goalDriver)
+    await ctx.plugin(toolGoal)
+    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.plugin(AgentDefaultModelConfig, { provider: 'mock', model: 'mock' })
+
+    let latestAgent: Agent | undefined
+    const observedAdmissions: boolean[] = []
+    const disposeCreated = ctx.on('agent/created', ({ agent }) => {
+      latestAgent = agent
+    })
+    let abortOnCreate = false
+    const revokeCalls: Array<ReturnType<typeof vi.fn>> = []
+    ctx.on('agent/created', ({ agent }) => {
+      if (!abortOnCreate) return
+      abortOnCreate = false
+      vi.spyOn(agent, 'followup').mockImplementationOnce((message) => {
+        agent.inject(message)
+        throw new Error('headless enqueue aborted')
+      })
+    })
+
+    const enqueueRejectedFlow = (callId: string) => [
+      () => {
+        const events = latestAgent!.session.snapshotEvents()
+        const turnStart = events.findLast(event => event.type === 'turn/start')
+        const userMessage = events.findLast(event => event.type === 'user/message')
+        if (turnStart !== undefined && userMessage?.type === 'user/message') {
+          observedAdmissions.push(ctx.goals.hasDirectPromptAdmission(latestAgent!, userMessage.data.id, turnStart.seq, null))
+        }
+        return toolCallResponse(callId, 'create_goal', { objective: `rejected-${callId}` })
+      },
+      () => textResponse(`rejected-${callId}`),
+    ]
+
+    ctx.llm.registerAdapter(['mock'], new MockAdapter([
+      ...enqueueRejectedFlow('rpc-call'),
+      ...enqueueRejectedFlow('initiator-call'),
+      ...enqueueRejectedFlow('aborted-call'),
+    ]))
+
+    let err = ''
+    internals.stdout = { write: () => true }
+    internals.stderr = { write: (chunk: string) => { err += chunk; return true } }
+    let onExit: (code: number) => void = () => {}
+    ctx.provide('appExit', (code: number) => { onExit(code) })
+    const nextExit = (): Promise<number> => new Promise<number>((resolve) => { onExit = resolve })
+
+    try {
+      const invocation: RemoteInvocation = {
+        request: { namespace: 'session', method: 'prompt', args: { request: { sessionId: 'headless-rpc', requestId: 'req-1' } } },
+        service: 'sessionController',
+        peer: {
+          id: 'rpc-peer' as PeerId,
+          ctx,
+          principal: { kind: 'owner' },
+          interactions: 'answer',
+          signal: new AbortController().signal,
+          dispose: async () => {},
+        },
+        signal: new AbortController().signal,
+        uplink: <In>(): AsyncIterable<In> => ({
+          [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
+        }),
+      }
+
+      const rpcExit = nextExit()
+      apply(ctx.extend({ invocation }), { task: 'rpc prompt' })
+      expect(await rpcExit).toBe(0)
+      const rpcAgent = latestAgent!
+      expect(ctx.goals.get(rpcAgent)).toBeUndefined()
+      const rpcResult = rpcAgent.session.snapshotEvents().find(
+        event => event.type === 'tool/result' && event.data.message.toolCallId === ToolCallId('rpc-call'),
+      )
+      expect(rpcResult?.type === 'tool/result' && rpcResult.data.message.isError).toBe(true)
+
+      const caller = await ctx.agentLoop.create(brandString<SessionId>('headless-caller'), { provider: 'mock', model: 'mock' })
+      const initExit = nextExit()
+      ctx.agents.withInitiator(caller, () => {
+        apply(ctx, { task: 'initiator prompt' })
+      })
+      expect(await initExit).toBe(0)
+      const initAgent = latestAgent!
+      expect(initAgent).not.toBe(caller)
+      expect(ctx.goals.get(initAgent)).toBeUndefined()
+      const initResult = initAgent.session.snapshotEvents().find(
+        event => event.type === 'tool/result' && event.data.message.toolCallId === ToolCallId('initiator-call'),
+      )
+      expect(initResult?.type === 'tool/result' && initResult.data.message.isError).toBe(true)
+
+      abortOnCreate = true
+      const openSpy = vi.spyOn(ctx.goals, 'openHostPromptAdmission').mockImplementation((channel, sessionId) => {
+        openSpy.mockRestore()
+        const admission = ctx.goals.openHostPromptAdmission(channel, sessionId)
+        if (admission === undefined) return undefined
+        return {
+          stage: (agent, message) => {
+            const ticket = admission.stage(agent, message)
+            const revokeSpy = vi.fn(() => { ticket.revoke() })
+            revokeCalls.push(revokeSpy)
+            return {
+              commit: () => { ticket.commit() },
+              revoke: revokeSpy,
+            }
+          },
+        }
+      })
+      const abortExit = nextExit()
+      apply(ctx, { task: 'aborted prompt' })
+      expect(await abortExit).toBe(1)
+      expect(err).toContain('headless enqueue aborted')
+      expect(revokeCalls).toHaveLength(1)
+      expect(revokeCalls[0]).toHaveBeenCalledOnce()
+
+      const abortedAgent = latestAgent!
+      abortedAgent.followup(createUserMessage({ content: [{ type: 'text', text: 'wake' }], source: { kind: 'user' } }))
+      await abortedAgent.whenIdle()
+      expect(ctx.goals.get(abortedAgent)).toBeUndefined()
+      const abortedResult = abortedAgent.session.snapshotEvents().find(
+        event => event.type === 'tool/result' && event.data.message.toolCallId === ToolCallId('aborted-call'),
+      )
+      expect(abortedResult?.type === 'tool/result' && abortedResult.data.message.isError).toBe(true)
+      expect(observedAdmissions).toEqual([false, false, false])
+    } finally {
+      disposeCreated()
+      await ctx.fiber.dispose()
+    }
   })
 })

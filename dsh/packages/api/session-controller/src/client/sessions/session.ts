@@ -124,6 +124,7 @@ export class Session implements SessionFace {
   private firstPromptPendingTurn = false
   /** New Session display state; unknown bare sessions begin conservatively blank. */
   private blankBit = true
+  private activeSubagentCount = 0
   private removed = false
   private promptError: PromptError | null = null
   private lastAgentError: string | null = null
@@ -340,21 +341,43 @@ export class Session implements SessionFace {
   /**
    * Stop the active turn while the Host preserves pending inbox work; failures
    * land in promptError (same error-strip display slot). A subagent address
-   * routes through `subagents.interruptByParent`, whose durable parent-address
-   * authority works without a live parent Agent.
+   * carries its direct parent so the Host can verify its live ownership.
    * @returns the cancel result.
    */
   async cancel(): Promise<RemoteResult<{ accepted: true }>> {
     const address = this.address
-    const result = address !== undefined
-      ? await this.remote.subagents.interruptByParent(
-        address.childSessionId,
-        address.parentSessionId,
-        'continuable',
-      )
-      : await this.remote.session.cancel({ sessionId: this.sessionId })
+    const result = await this.remote.session.cancel(address === undefined
+      ? { sessionId: this.sessionId }
+      : { sessionId: address.childSessionId, parentSessionId: address.parentSessionId })
     if (!result.ok) {
       this.promptError = { op: 'stop', error: result.error }
+      this.notifier.markDirty()
+    } else if ('unconfirmedLateJobs' in result.value
+      && typeof result.value.unconfirmedLateJobs === 'number'
+      && result.value.unconfirmedLateJobs > 0) {
+      const unattributed = 'unattributedActiveJobs' in result.value
+        && typeof result.value.unattributedActiveJobs === 'number' ? result.value.unattributedActiveJobs : 0
+      const reason = 'New work appeared while stopping and could not be attributed.'
+      this.promptError = { op: 'stop', error: new RemoteError('session/stop-unconfirmed', reason, {
+        reason, lateCount: result.value.unconfirmedLateJobs,
+        ...unattributed > 0 ? { unattributedCount: unattributed } : {},
+      }) }
+      this.notifier.markDirty()
+    } else if ('unattributedActiveJobs' in result.value
+      && typeof result.value.unattributedActiveJobs === 'number'
+      && result.value.unattributedActiveJobs > 0) {
+      const count = result.value.unattributedActiveJobs
+      this.promptError = {
+        op: 'stop',
+        error: new RemoteError('session/stop-unattributed', 'Unowned work was not included in this stop.', { count }),
+      }
+      this.notifier.markDirty()
+    } else if (!('ownedStopped' in result.value) || !result.value.ownedStopped) {
+      const reason = 'The stop request was accepted, but work has not been confirmed stopped.'
+      this.promptError = { op: 'stop', error: new RemoteError('session/stop-unconfirmed', reason, { reason }) }
+      this.notifier.markDirty()
+    } else if (this.promptError?.op === 'stop') {
+      this.promptError = null
       this.notifier.markDirty()
     }
     return result
@@ -532,6 +555,17 @@ export class Session implements SessionFace {
     if (running) this.firstPromptPendingTurn = false
     if (this.running === running) return
     this.running = running
+    this.notifier.markDirty()
+  }
+
+  /**
+   * Relay active owned background subagent count from the Host control/list stream.
+   * @param count - current non-negative active subagent count.
+   */
+  handleActiveSubagentCount(count: number): void {
+    const normalized = count > 0 ? Math.trunc(count) : 0
+    if (this.activeSubagentCount === normalized) return
+    this.activeSubagentCount = normalized
     this.notifier.markDirty()
   }
 
@@ -891,6 +925,7 @@ export class Session implements SessionFace {
       sessionId: this.sessionId,
       pendingSubmissions: this.pendingSubmissions,
       running: this.running,
+      ...(this.activeSubagentCount > 0 ? { activeSubagentCount: this.activeSubagentCount } : {}),
       subagent: this.address === undefined
         ? null
         : {

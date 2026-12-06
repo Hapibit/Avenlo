@@ -101,4 +101,22 @@ describe('remote proxies over a booted client', () => {
       .resolves.toEqual([{ type: 'a' }, { type: 'b' }])
     await expect(drain(remote.session!.control!({}) as AsyncIterable<unknown>)).rejects.toThrow('flap')
   })
+
+  it('supplies the default Companion expression through the streaming transport', async () => {
+    const { mock, remote } = await booted()
+    const endpoint = 'avenloCompanion/watchExpression'
+    expect(mock.modeOf(endpoint)).toBe('stream')
+    const controller = new AbortController()
+    const stream = remote.avenloCompanion!.watchExpression!(controller.signal) as AsyncIterable<unknown>
+    const iterator = stream[Symbol.asyncIterator]()
+    try {
+      await expect(iterator.next()).resolves.toEqual({
+        done: false, value: { silent: false, moodLabel: '平静' },
+      })
+      expect(mock.log.streams(endpoint)).toHaveLength(1)
+    } finally {
+      controller.abort()
+      await iterator.return?.()
+    }
+  })
 })

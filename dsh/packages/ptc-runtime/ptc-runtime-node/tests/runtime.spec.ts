@@ -39,6 +39,19 @@ function bindings(functions: Record<string, PtcBindingFunction>): PtcBindingName
 }
 
 describe('Node program process', () => {
+  it('refuses to launch a program requiring full read-only enforcement when the runner reports partial enforcement', async () => {
+    const { ctx, run, cwd } = await setup({}, 'read-only')
+    vi.spyOn(ctx.sandbox, 'confine').mockImplementation(async argv => ({ argv: [...argv], enforcement: 'partial', denialSignatures: [], runnerFailureRules: [] }))
+    const spawn = vi.spyOn(ctx.subprocess, 'spawn')
+    const result = await run({
+      program: 'return 7', bindings: [], strictReadOnly: true,
+      sandboxPolicy: { mode: 'read-only', workspaceRoot: cwd },
+    })
+    expect(result.error).toBeDefined()
+    expect(result.value).toBeUndefined()
+    expect(spawn).not.toHaveBeenCalled()
+  })
+
   it('runs erasable TypeScript in the resolved directory with an empty environment', async () => {
     const { run, cwd } = await setup()
     const result = await run({ program: 'const n: number = 6; console.log("ready"); return { n: n * 7, cwd: process.cwd(), env: { ...process.env } };', bindings: [] })

@@ -46,6 +46,7 @@ export async function externalTestParent(ctx: Context, cwd?: string): Promise<Ag
     cancel: (_cause, options) => { if (!options?.keepInbox) inbox.clear() },
     whenIdle: () => Promise.resolve(),
     runMaintenance: task => task(new AbortController().signal),
+    tryGenerateEphemeral: async () => ({ kind: 'unavailable' as const }),
   }
   ctx.agents.register(parent)
   return parent

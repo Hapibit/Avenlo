@@ -368,4 +368,63 @@ describe('manager frame routing', () => {
     expect(manager.get(sid('s1')).projections.get('title')).toBeUndefined()
     await manager.dispose()
   })
+
+  it('accepts intra-seq runtime revisions (including seq -1) and propagates subagent-activity frames', async ({ mock, remote }) => {
+    const store = new ProjectionValueStore()
+    store.apply('plan', { active: false, pending: false }, -1)
+    // Duplicate seq without revision drops.
+    store.apply('plan', { active: true, pending: false }, -1)
+    expect(store.get('plan')).toEqual({ active: false, pending: false })
+    // Strictly greater revision at the same seq (-1) wins.
+    store.apply('plan', { active: false, pending: false, effectiveActive: true, inheritedActive: true }, -1, 1)
+    expect(store.get('plan')).toEqual({ active: false, pending: false, effectiveActive: true, inheritedActive: true })
+    // Equal or lower revision at the same seq drops.
+    store.apply('plan', { active: true, pending: false }, -1, 1)
+    expect(store.get('plan')).toEqual({ active: false, pending: false, effectiveActive: true, inheritedActive: true })
+    // Higher durable seq supersedes and resets revision watermark.
+    store.apply('plan', { active: true, pending: false }, SessionSeq(0))
+    expect(store.get('plan')).toEqual({ active: true, pending: false })
+
+    const manager = makeManager(mock, remote)
+    remote.session.list.mockResolvedValue(ok({
+      items: [{ agentAvailable: true, sessionId: sid('s1'), updatedAt: 1, running: false, blank: false }],
+    }))
+    await manager.refreshList()
+    const session = manager.get(sid('s1'))
+    expect(session.getSnapshot().activeSubagentCount).toBeUndefined()
+    expect(manager.getListSnapshot().items[0]?.activeSubagentCount).toBeUndefined()
+
+    manager.handleControlFrame({
+      type: 'projection',
+      sessionId: sid('s1'),
+      key: 'plan',
+      seq: -1,
+      revision: 1,
+      value: { active: false, pending: false, effectiveActive: true, inheritedActive: true },
+    })
+    manager.handleControlFrame({
+      type: 'subagent-activity',
+      sessionId: sid('s1'),
+      activeSubagentCount: 2,
+    })
+    await Promise.resolve()
+    expect(session.projections.get('plan')).toEqual({
+      active: false,
+      pending: false,
+      effectiveActive: true,
+      inheritedActive: true,
+    })
+    expect(session.getSnapshot().activeSubagentCount).toBe(2)
+    expect(manager.getListSnapshot().items[0]?.activeSubagentCount).toBe(2)
+
+    manager.handleControlFrame({
+      type: 'subagent-activity',
+      sessionId: sid('s1'),
+      activeSubagentCount: 0,
+    })
+    await Promise.resolve()
+    expect(session.getSnapshot().activeSubagentCount).toBeUndefined()
+    expect(manager.getListSnapshot().items[0]?.activeSubagentCount).toBeUndefined()
+    await manager.dispose()
+  })
 })

@@ -1,6 +1,7 @@
 import { PassThrough } from 'node:stream'
 import { afterEach, expect, it, vi } from 'vitest'
-import { drainOutput } from '../src/output-stream.ts'
+import type { SubprocessHandle, SubprocessOutcome } from '@deepseek-ai/dsh-subprocess'
+import { drainOutput, terminateProcess } from '../src/output-stream.ts'
 
 afterEach(() => vi.useRealTimers())
 
@@ -32,4 +33,36 @@ it.each(['close', 'error'])('reports incomplete output on %s', async (event) => 
   stream.emit(event, new Error('pipe failed'))
   expect(await pending).toBe(false)
   stream.destroy()
+})
+
+it.each([
+  { exited: true, drain: true, expected: true },
+  { exited: false, drain: true, expected: false },
+  { exited: true, drain: false, expected: false },
+])('terminateProcess returns $expected when waitForExit=$exited and drained=$drain', async ({ exited, drain, expected }) => {
+  vi.useFakeTimers()
+  const stdout = new PassThrough()
+  const stderr = new PassThrough()
+  const done = Promise.withResolvers<SubprocessOutcome>()
+  const handle: SubprocessHandle = {
+    stdin: undefined,
+    stdout,
+    stderr,
+    control: undefined,
+    collected: {},
+    done: done.promise,
+    terminate: vi.fn(() => {
+      if (drain) {
+        stdout.end()
+        stderr.end()
+      }
+      done.resolve({ exitCode: 0, signal: null })
+    }),
+    waitForExit: vi.fn(async () => exited),
+  }
+  const pending = terminateProcess(handle, 50)
+  if (!drain) await vi.advanceTimersByTimeAsync(50)
+  expect(await pending).toBe(expected)
+  expect(stdout.destroyed).toBe(true)
+  expect(stderr.destroyed).toBe(true)
 })

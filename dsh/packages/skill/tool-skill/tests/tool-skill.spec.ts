@@ -82,6 +82,7 @@ function agentForCwd(cwd: string): Agent {
     cancel() {},
     runMaintenance: task => task(new AbortController().signal),
     whenIdle: () => Promise.resolve(),
+    tryGenerateEphemeral: async () => ({ kind: 'unavailable' as const }),
   }
 }
 
@@ -100,6 +101,7 @@ function sessionAgent(session: Session, id = 'tool-skill-agent'): Agent {
     cancel() {},
     runMaintenance: task => task(new AbortController().signal),
     whenIdle: () => Promise.resolve(),
+    tryGenerateEphemeral: async () => ({ kind: 'unavailable' as const }),
   }
   return agent
 }
@@ -213,6 +215,12 @@ describe('dsh-tool-skill', () => {
 
     toolSkill.apply(ctx)
     expect(ctx.tools.schemas().map(tool => tool.name)).toEqual(['skill'])
+  })
+
+  it('declares read-only plan access', async () => {
+    const home = await tempDir('tool-plan-access')
+    const ctx = await setup(home)
+    expect(ctx.tools.get('skill')?.planAccess).toBe('read')
   })
 
   it('forwards the step abort signal to skill discovery', async () => {

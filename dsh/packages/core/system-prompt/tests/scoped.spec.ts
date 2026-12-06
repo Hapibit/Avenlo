@@ -29,6 +29,51 @@ function scopeKeyOf(scope: Scope): ScopeKey {
   return scopeOf(scope.ctx)!
 }
 
+describe('scoped pre-assembly', () => {
+  it('settles only matching scoped listeners before collecting providers', async () => {
+    const ctx = await mount()
+    const first = await mintScope(ctx, 'first')
+    const second = await mintScope(ctx, 'second')
+    let value = 'before'
+    const listener = vi.fn(() => { value = 'after' })
+    first.ctx.on('system-prompt/pre-assemble', listener)
+    first.ctx.systemPrompt.variable('phase', () => value)
+
+    expect((await ctx.systemPrompt.assemble({ scope: scopeKeyOf(second) })).variables.phase).toBeUndefined()
+    expect((await ctx.systemPrompt.assemble()).variables.phase).toBeUndefined()
+    expect(listener).not.toHaveBeenCalled()
+    expect((await ctx.systemPrompt.assemble({ scope: scopeKeyOf(first) })).variables.phase).toBe('after')
+    expect(listener).toHaveBeenCalledOnce()
+    await ctx.fiber.dispose()
+  })
+
+  it('rejects listener failures and cancellation before collecting providers', async () => {
+    const ctx = await mount()
+    const first = await mintScope(ctx, 'first')
+    const entered = Promise.withResolvers<undefined>()
+    const release = Promise.withResolvers<undefined>()
+    const provider = vi.fn(() => 'not collected')
+    first.ctx.systemPrompt.variable('phase', provider)
+    const dispose = first.ctx.on('system-prompt/pre-assemble', async () => {
+      entered.resolve(undefined)
+      await release.promise
+    })
+    const controller = new AbortController()
+    const assembling = ctx.systemPrompt.assemble({ scope: scopeKeyOf(first), signal: controller.signal })
+    await entered.promise
+    controller.abort(new Error('cancelled assembly'))
+    release.resolve(undefined)
+    await expect(assembling).rejects.toThrow('cancelled assembly')
+    expect(provider).not.toHaveBeenCalled()
+    dispose()
+
+    first.ctx.on('system-prompt/pre-assemble', () => { throw new Error('pre-assembly failure') })
+    await expect(ctx.systemPrompt.assemble({ scope: scopeKeyOf(first) })).rejects.toThrow('pre-assembly failure')
+    expect(provider).not.toHaveBeenCalled()
+    await ctx.fiber.dispose()
+  })
+})
+
 describe('scoped sections', () => {
   it('a scoped persona shadows deployment:persona-prefix for that scope only (either order)', async () => {
     const ctx = await mount({ personaPrefix: 'You are the deployment.' })

@@ -39,8 +39,8 @@
   en: 165313776a851b51
   zh: 828f48807036aff0
 /deepseek-ai-dsh-tool-bash/understand-the-implementation/design-philosophy:
-  en: 9332353fda6ac7be
-  zh: 45c17e5e83478032
+  en: d550da9b09b77997
+  zh: 95ec53e9391ced49
 /deepseek-ai-dsh-tool-bash/understand-the-implementation/source-map:
   en: 0547d68864628d08
   zh: 5adb79f945b17a0d
@@ -60,17 +60,17 @@
   en: cf78b9dd5596495f
   zh: bd44560f8c2435e8
 /deepseek-ai-dsh-tool-bash/model-experience/system-prompt/what-the-model-sees:
-  en: f8173d0103e0c6b6
-  zh: ed8b92539ee74156
+  en: b8b3d0122cd3665b
+  zh: 6d655dc5d03d28d5
 /deepseek-ai-dsh-tool-bash/model-experience/system-prompt/what-the-model-sees/bash-guidance:
   en: 2d65d6ca9b82df1d
   zh: 016a14eee33eba62
 /deepseek-ai-dsh-tool-bash/model-experience/system-prompt/token-effect:
-  en: a38d59e3e6d8a1c9
-  zh: 96d60abecd38307b
+  en: e2d70425d9d41ab0
+  zh: 4c1b1d53f1e4cdc6
 /deepseek-ai-dsh-tool-bash/model-experience/system-prompt/kv-cache-effect:
-  en: 06f29b209347522f
-  zh: 4dd39a5a3b738c59
+  en: b8f722e68dc0fe31
+  zh: 8c5d20750cb58882
 /deepseek-ai-dsh-tool-bash/model-experience/tool-schemas:
   en: 3039bc5e7a796b21
   zh: 6b7a9eaf69c9ea53

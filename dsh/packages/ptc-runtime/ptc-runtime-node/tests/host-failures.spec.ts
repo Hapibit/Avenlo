@@ -553,5 +553,79 @@ it('preserves execution context for bindings delivered by an external control st
   h.emit(call(1))
   const result = await pending
   expect(result.value).toBe('binding context')
+  expect(result.cleanupFailures).toBeUndefined()
+  expect('cleanupFailures' in result).toBe(false)
   expect(h.ctx.sandboxPolicy.resolve({ session }).mode).toBe('danger-full-access')
+})
+
+describe('Node runtime cleanup failure reporting', () => {
+  it('omits cleanupFailures on clean abort and releases tracked process activity', async () => {
+    const h = await setup()
+    const release = vi.fn()
+    vi.spyOn(h.ctx.sandboxPolicy, 'trackProcess').mockReturnValue({ release, proveReadOnly: vi.fn() })
+    const booted = Promise.withResolvers<undefined>()
+    h.onBoot(() => { booted.resolve(undefined) })
+    const controller = new AbortController()
+    const pending = h.start({ ...request, signal: controller.signal })
+    await booted.promise
+    controller.abort('clean cancel')
+    const result = await pending
+    expect(result.error).toEqual({ kind: 'abort', message: 'clean cancel' })
+    expect(result.cleanupFailures).toBeUndefined()
+    expect('cleanupFailures' in result).toBe(false)
+    expect(release).toHaveBeenCalledOnce()
+  })
+
+  it.each(['waitForExit-false', 'drain-timeout', 'waitForExit-reject'] as const)(
+    'reports cleanupFailures: 1 and retains process activity when cancellation cleanup is unconfirmed (%s)',
+    async (mode) => {
+      const h = await setup({ graceMs: 5 })
+      const release = vi.fn()
+      vi.spyOn(h.ctx.sandboxPolicy, 'trackProcess').mockReturnValue({ release, proveReadOnly: vi.fn() })
+      const booted = Promise.withResolvers<undefined>()
+      const waitingExit = Promise.withResolvers<undefined>()
+      h.onBoot(() => { booted.resolve(undefined) })
+      if (mode === 'waitForExit-false') {
+        h.waitForExit.mockResolvedValue(false)
+      } else if (mode === 'waitForExit-reject') {
+        h.waitForExit.mockRejectedValue(new Error('exit check unavailable'))
+      } else {
+        h.terminate.mockImplementation(() => { h.direct.resolve({ exitCode: 0, signal: null }) })
+        h.waitForExit.mockImplementation(async () => { waitingExit.resolve(undefined); return true })
+      }
+      const controller = new AbortController()
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try {
+        const pending = h.start({ ...request, signal: controller.signal })
+        await booted.promise
+        controller.abort('stop requested')
+        if (mode === 'drain-timeout') {
+          await waitingExit.promise
+          await vi.advanceTimersByTimeAsync(5)
+        }
+        const result = await pending
+        expect(result.cleanupFailures).toBe(1)
+        expect(result.error?.kind).toBe(mode === 'waitForExit-reject' ? 'worker-exit' : 'abort')
+        expect(release).not.toHaveBeenCalled()
+      } finally {
+        vi.useRealTimers()
+      }
+    },
+  )
+
+  it.each(['waitForExit-false', 'waitForExit-reject'] as const)(
+    'preserves cleanupFailures: 1 alongside output-limit overflow (%s)',
+    async (mode) => {
+      const h = await setup({ maxOutputBytes: 128 })
+      const release = vi.fn()
+      vi.spyOn(h.ctx.sandboxPolicy, 'trackProcess').mockReturnValue({ release, proveReadOnly: vi.fn() })
+      if (mode === 'waitForExit-false') h.waitForExit.mockResolvedValue(false)
+      else h.waitForExit.mockRejectedValue(new Error('cleanup check failed'))
+      h.onBoot(() => { h.stdout.write('x'.repeat(1024)) })
+      const result = await h.start()
+      expect(result.error?.kind).toBe('output-limit')
+      expect(result.cleanupFailures).toBe(1)
+      expect(release).not.toHaveBeenCalled()
+    },
+  )
 })

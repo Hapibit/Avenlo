@@ -11,6 +11,7 @@ import type { ConfinedArgv, SandboxExecutionPolicy, SandboxMode } from '@deepsee
 import type { SubprocessHandle, SubprocessOutcome } from '@deepseek-ai/dsh-subprocess'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import type {} from '@deepseek-ai/dsh-fs'
+import type {} from '@deepseek-ai/dsh-plan-mode'
 import { replyToBinding, validateBindings } from './bindings.ts'
 import { JsonChannel } from './channel.ts'
 import { bootstrapArgs, resolveLaunch } from './launch.ts'
@@ -25,13 +26,6 @@ import { terminateProcess } from './output-stream.ts'
 import { STARTUP_ENVIRONMENT_NAMES } from './environment.ts'
 import { decodePtcJsonWire } from './json-wire.ts'
 import type { ProgramBootData } from './protocol.ts'
-
-declare module '@deepseek-ai/dsh-session/types' {
-  interface SessionEventMap {
-    /** Plan mode's log-only whole-value switch; the runtime observes it without owning the mode. */
-    'plan/mode': { active: boolean }
-  }
-}
 
 interface LiveRun {
   controller: AbortController
@@ -76,7 +70,7 @@ export class NodePtcRuntime extends PtcRuntime {
     // one cannot be attributed. Global delivery bypasses agent-scope filtering,
     // matching this package's sandbox-policy observer on the same feed.
     ctx.on('session/event', (session, event) => {
-      if (event.type !== 'plan/mode' || event.data.active !== true) return
+      if (event.type !== 'plan/mode' || !event.data.active) return
       for (const run of this.live) {
         if (run.sessionId === session.id) run.controller.abort(new Error('plan mode restricted execution'))
       }
@@ -88,6 +82,8 @@ export class NodePtcRuntime extends PtcRuntime {
       await Promise.all(active.map(run => run.finished))
     }, 'Node ptc-runtime cleanup')
   }
+
+  override get supportsStrictReadOnlyProcess(): boolean { return true }
 
   override get sandboxMode(): SandboxMode | undefined { return this.ctx.sandboxPolicy.defaultMode }
 
@@ -126,6 +122,9 @@ export class NodePtcRuntime extends PtcRuntime {
    */
   async run(spec: PtcRunSpec): Promise<PtcRunResult> {
     if (this.disposed) throw new Error('ptc-runtime-node: run after disposal')
+    if (spec.strictReadOnly === true && (spec.sandboxPolicy?.mode !== 'read-only' || spec.stateOwner !== undefined)) {
+      throw new Error('Node PTC strict read-only execution requires a fresh read-only process')
+    }
     const controller = new AbortController()
     const completion = Promise.withResolvers<void>()
     const unregister = spec.sandboxPolicy === undefined ? undefined : this.processes.register(spec.sandboxPolicy, async () => {
@@ -140,6 +139,13 @@ export class NodePtcRuntime extends PtcRuntime {
     this.live.add(live)
     try {
       await this.processes.wait(spec.sandboxPolicy?.sessionId)
+      const owner = spec.sandboxPolicy?.sessionId
+      const session = owner === undefined ? undefined : this.ctx.get('sessions')?.get(owner)
+      const nowRequiresReadOnly = typeof this.ctx.sandboxPolicy.requiresReadOnlyProcess === 'function'
+        && this.ctx.sandboxPolicy.requiresReadOnlyProcess(session)
+      if (nowRequiresReadOnly && spec.strictReadOnly !== true) {
+        throw new Error('Node PTC policy changed before dispatch. Run again under the current read-only restriction.')
+      }
       if (this.inMemory) {
         const signal = spec.signal === undefined ? controller.signal : AbortSignal.any([spec.signal, controller.signal])
         return await this.inMemory.run({ ...spec, signal })
@@ -161,6 +167,7 @@ export class NodePtcRuntime extends PtcRuntime {
     bindings: Map<string, PtcBindingNamespace>,
     controller: AbortController,
   ): Promise<PtcRunResult> {
+    const activity = this.ctx.sandboxPolicy.trackProcess(policy.sessionId)
     const replyBinding = AsyncLocalStorage.bind(replyToBinding)
     const output = new OutputLedger(this.config.maxOutputBytes)
     const logs: string[] = []
@@ -182,7 +189,11 @@ export class NodePtcRuntime extends PtcRuntime {
     const stop = (): Promise<boolean> => {
       if (stopping !== undefined) return stopping
       const cleanup = handle === undefined ? Promise.resolve(true) : terminateProcess(handle, this.config.graceMs)
-      stopping = cleanup.then((drained) => { unregister(); return drained }, (error: unknown) => {
+      stopping = cleanup.then((drained) => {
+        if (drained) activity.release()
+        unregister()
+        return drained
+      }, (error: unknown) => {
         stopping = undefined
         throw error
       })
@@ -195,17 +206,26 @@ export class NodePtcRuntime extends PtcRuntime {
       signal.removeEventListener('abort', onAbort)
       channel?.close()
       void (async () => {
+        let cleanupFailed = false
         try {
           const drained = await stop()
-          if (!drained && failure === undefined) {
-            failure = { kind: 'worker-exit', message: 'Node process output did not close cleanly' }
+          if (!drained) {
+            cleanupFailed = true
+            if (failure === undefined) {
+              failure = { kind: 'worker-exit', message: 'Node process output did not close cleanly' }
+            }
           }
         } catch (error: unknown) {
+          cleanupFailed = true
           failure = { kind: 'worker-exit', message: `managed process cleanup failed: ${messageOf(error)}` }
         }
         const outcome = outputOverflow ? overflowResult ?? output.limit(logs)
           : failure === undefined ? output.success(logs, value) : output.failure(logs, failure)
-        result.resolve({ ...outcome, sandbox: { ...sandbox } })
+        result.resolve({
+          ...outcome,
+          sandbox: { ...sandbox },
+          ...cleanupFailed ? { cleanupFailures: 1 } : {},
+        })
       })()
     }
     const onAbort = (): void => {
@@ -246,6 +266,11 @@ export class NodePtcRuntime extends PtcRuntime {
       // oxlint-disable-next-line typescript/no-unnecessary-condition -- Cancellation can settle during awaited confinement.
       if (settled) return await result.promise
       if (confined !== undefined) sandbox.enforcement = confined.enforcement
+      if (policy.mode === 'read-only' && confined?.enforcement === 'full') activity.proveReadOnly()
+      if (spec.strictReadOnly === true && confined?.enforcement !== 'full') {
+        finish({ kind: 'sandbox-unavailable', message: 'This program requires a runner that provides full read-only enforcement.' })
+        return await result.promise
+      }
       // Electron needs its Node-mode selector until bootstrap; the child then removes it with other ambient values.
       const env: NodeJS.ProcessEnv = Object.fromEntries(Object.keys(process.env)
         .filter(key => !STARTUP_ENVIRONMENT_NAMES.has(key.toUpperCase()) && key.toUpperCase() !== 'ELECTRON_RUN_AS_NODE')

@@ -17,6 +17,13 @@ declare module '@deepseek-ai/cordis' {
 
   interface Events {
     /**
+     * Settle scope-owned presentation changes before collecting providers.
+     * A failure rejects the assembly; the supplied signal is not retained.
+     * @param context - the caller's per-assembly context.
+     * @mode serial
+     */
+    'system-prompt/pre-assemble'(this: Scoped<SystemPrompt>, context: AssembleContext): Promise<void> | void
+    /**
      * Expert waterfall over the assembled sections, contexts, tools, and variables.
      * Scope-filtered dispatch (`@deepseek-ai/dsh-scope`): scoped listeners
      * receive only that scope's assemblies. The returned value is authoritative.
@@ -47,6 +54,12 @@ export interface AssembleContext {
   scope?: ScopeKey
   /** Explicit control signal for the turn that requested this assembly, when any. */
   signal?: AbortSignal
+  /**
+   * Read-only or ephemeral assembly hint. When `true`, listeners must not
+   * append Session events, enqueue inbox messages, or mutate agent presentation
+   * or step-admission state.
+   */
+  readonly readonly?: boolean
 }
 
 /** One contributed section of the system prompt (registry input). */
@@ -446,7 +459,7 @@ export class SystemPrompt extends Service {
     () => { this.ctx.emit('system-prompt/change') },
   )
   private readonly toolOrder: string[] | undefined
-  private readonly requiredContextSources = new WeakMap<PromptAssembly, ReadonlySet<string>>()
+  private readonly registeredContextSources = new WeakMap<PromptAssembly, ReadonlySet<string>>()
 
   constructor(ctx: Context, config: Config) {
     super(ctx, 'systemPrompt')
@@ -581,8 +594,8 @@ export class SystemPrompt extends Service {
    * suppression removes optional contexts, and missing required registrations
    * are restored in registry order. Sections, tools, and interpolation variables
    * retain the accepted assembly; their providers and waterfall do not rerun.
-   * Required registrations removed since assembly are discarded, rather than
-   * being retained as waterfall-only facts.
+   * Registered contexts (required and optional) removed since assembly are
+   * discarded rather than retained as waterfall-only facts.
    * @param assembly - accepted assembly for this scope and step.
    * @param context - the same scope and current plugin-defined assembly fields.
    * @returns the accepted assembly with current runtime-context provider text.
@@ -592,12 +605,12 @@ export class SystemPrompt extends Service {
     const suppressed = !this.layers.global.runtimeContextSuppressors.isEmpty()
       || this.layers.chainLayers(context.scope).some(layer => !layer.runtimeContextSuppressors.isEmpty())
     const required = new Map([...providers].filter(([, entry]) => entry.required === true))
-    const originalRequired = this.requiredContextSources.get(assembly)
+    const previouslyRegistered = this.registeredContextSources.get(assembly)
     const contexts: AssembledContext[] = []
     for (const accepted of assembly.contexts) {
       const provider = providers.get(accepted.name)
       required.delete(accepted.name)
-      if (provider === undefined && originalRequired?.has(accepted.name)) continue
+      if (provider === undefined && previouslyRegistered?.has(accepted.name)) continue
       if (suppressed && provider?.required !== true) continue
       contexts.push(provider === undefined ? accepted : resolveContext(provider, context))
     }
@@ -608,14 +621,18 @@ export class SystemPrompt extends Service {
       })
       contexts.splice(index < 0 ? contexts.length : index, 0, resolveContext(provider, context))
     }
-    return this.trackRequiredContexts({ ...assembly, contexts }, providers)
+    return this.trackRegisteredContexts({ ...assembly, contexts }, providers, previouslyRegistered)
   }
 
-  /** 保留注册来源而不保留状态副本，以便下一次刷新识别已卸载的 required provider。 */
-  private trackRequiredContexts(assembly: PromptAssembly, providers: ReadonlyMap<string, PromptContext>): PromptAssembly {
-    this.requiredContextSources.set(assembly, new Set([...providers]
-      .filter(([, provider]) => provider.required === true)
-      .map(([name]) => name)))
+  /** Record registered context names across refreshes so unloaded providers are dropped instead of kept as waterfall-only facts. */
+  private trackRegisteredContexts(
+    assembly: PromptAssembly,
+    providers: ReadonlyMap<string, PromptContext>,
+    previous?: ReadonlySet<string>,
+  ): PromptAssembly {
+    const names = new Set<string>(previous)
+    for (const name of providers.keys()) names.add(name)
+    this.registeredContextSources.set(assembly, names)
     return assembly
   }
 
@@ -631,6 +648,9 @@ export class SystemPrompt extends Service {
   // Keep configuration failures on the declared asynchronous error path.
   async assemble(context: AssembleContext = {}): Promise<PromptAssembly> {
     const scope = context.scope
+    context.signal?.throwIfAborted()
+    await this.ctx.serial(scopeTarget(this, scope), 'system-prompt/pre-assemble', context)
+    context.signal?.throwIfAborted()
     const scopeLayers = this.layers.chainLayers(scope)
     const runtimeContextSuppressed = !this.layers.global.runtimeContextSuppressors.isEmpty()
       || scopeLayers.some(layer => !layer.runtimeContextSuppressors.isEmpty())
@@ -698,17 +718,19 @@ export class SystemPrompt extends Service {
       scopeTarget(this, scope), 'system-prompt/assemble', assembly, context,
       () => Promise.resolve(assembly),
     )
-    if (completeSection === undefined && !runtimeContextSuppressed && teachingSection === undefined) return this.trackRequiredContexts(transformed, contextByName)
+    if (completeSection === undefined && !runtimeContextSuppressed && teachingSection === undefined) {
+      return this.trackRegisteredContexts(transformed, contextByName)
+    }
     const requiredContexts = new Set([...contextByName.values()].filter(entry => entry.required === true).map(entry => entry.name))
     const accepted = {
       ...transformed,
       sections: completeSection === undefined ? transformed.sections : [completeSection],
       contexts: runtimeContextSuppressed ? transformed.contexts.filter(entry => requiredContexts.has(entry.name)) : transformed.contexts,
     }
-    if (teachingSection === undefined) return this.trackRequiredContexts(accepted, contextByName)
+    if (teachingSection === undefined) return this.trackRegisteredContexts(accepted, contextByName)
     const ordinary = accepted.sections.filter(section => section.name !== TEACHING_POLICY_SECTION)
     const identity = completeSection === undefined ? ordinary.find(section => section.name === 'harness:identity') : undefined
-    return this.trackRequiredContexts({
+    return this.trackRegisteredContexts({
       ...accepted,
       sections: [
         ...identity === undefined ? [] : [identity],

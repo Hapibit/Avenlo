@@ -45,6 +45,7 @@ export function testAgent(ctx: Context, cwd: string, name = 'worktree-test'): Ag
     id, session, options: {}, status: 'idle', ctx: scope.ctx, inbox: unsupportedInbox(),
     send() {}, followup() {}, steer() {}, inject() {}, cancel() {},
     whenIdle: async () => {}, runMaintenance: task => task(new AbortController().signal),
+    tryGenerateEphemeral: async () => ({ kind: 'unavailable' as const }),
   }
   ctx.agents.register(agent)
   return agent

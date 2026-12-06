@@ -52,8 +52,10 @@ function sourceOf(gateway: GatewayProbe): TypertRemoteEventSource {
 }
 
 function emitRaw(ctx: Context, event: string, args: readonly unknown[]): void {
-  const emit = ctx.emit.bind(ctx) as (name: string, ...values: readonly unknown[]) => void
-  emit(event, ...args)
+  const rawEmit: unknown = Reflect.get(ctx, 'emit')
+  if (typeof rawEmit === 'function') {
+    Reflect.apply(rawEmit, ctx, [event, ...args])
+  }
 }
 
 function waterfallRaw(

@@ -21,7 +21,7 @@ import type {} from '@deepseek-ai/dsh-fs'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
-import type { Session, SessionEvent, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionId, SessionLogOffset, UserMessage } from '@deepseek-ai/dsh-session'
 import { SessionQueryError } from '@deepseek-ai/dsh-session-query'
 // Empty type imports carry the loader Context merge for the settlement await,
 // the cmdline Context merge for the appExit host value, and the sessionQuery
@@ -301,6 +301,17 @@ function fail(io: HeadlessIo, error: unknown, json: boolean): void {
   io.exit(1)
 }
 
+/** Optional Goal service lookup without adding a bundle dependency on `@deepseek-ai/dsh-goal`. */
+interface HeadlessGoalLookup {
+  openHostPromptAdmission?(channel: 'headless', sessionId: SessionId): {
+    stage(agent: Agent, message: UserMessage): { commit(): void; revoke(): void }
+  } | undefined
+}
+
+function lookupHeadlessGoals(ctx: { get(name: 'goals'): HeadlessGoalLookup | undefined }): HeadlessGoalLookup | undefined {
+  return ctx.get('goals')
+}
+
 /**
  * Run one task through one Agent and request process exit.
  * Live Agent failures require a later durable terminal before a recovered run can succeed.
@@ -342,6 +353,7 @@ async function run(ctx: Context, config: Config, io: HeadlessIo): Promise<void> 
     installModelSelection(agentCtx, selected)
   }
   const sessionId = brandString<SessionId>(config.sessionId ?? `session-${randomUUID()}`)
+  const hostAdmission = lookupHeadlessGoals(ctx)?.openHostPromptAdmission?.('headless', sessionId)
   const fs = ctx.get('fs')
   const cwd = fs === undefined ? process.cwd() : fs.processPath(await fs.resolve('.'))
   const agent = config.sessionId === undefined
@@ -372,10 +384,18 @@ async function run(ctx: Context, config: Config, io: HeadlessIo): Promise<void> 
   })
   try {
     try {
-      agent.followup(createUserMessage({
+      const message = createUserMessage({
         content: [{ type: 'text', text: task }],
         source: { kind: 'user' },
-      }))
+      })
+      const ticket = hostAdmission?.stage(agent, message)
+      try {
+        agent.followup(message)
+        ticket?.commit()
+      } catch (error: unknown) {
+        ticket?.revoke()
+        throw error
+      }
       const subagents = ctx.get('subagents')
       while (true) {
         await agent.whenIdle()

@@ -7,6 +7,8 @@ kind: "package-reference"
 
 [English](README.md) | 中文
 
+工作反馈仅在 manager 将真实子任务报告或结算同步交付至精确存活父级期间取得身份；已停止的子任务不能取得此身份。规划限制从实时运行时拥有者继承，不写入独立的子级 Plan 选择。
+
 ## 概述
 
 `dsh-subagent` 通过具名提供方委派工作，并收集受管理 activation 的结果。本地 spawn 和 fork 子级保留持久会话以接受后续消息；ACP、DSH SDK、Codex 与 Claude Code 执行一次。所有子级共享准入、取消、所有权与发现机制。使用时组合服务、提供方和委派工具。

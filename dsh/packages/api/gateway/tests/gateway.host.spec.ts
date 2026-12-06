@@ -1,9 +1,9 @@
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { Context, Service, symbols } from '@deepseek-ai/cordis'
 import { z } from 'zod'
-import { apply as applyConnection, inject as connectionInject } from '@deepseek-ai/dsh-client-connection'
+import { apply as applyConnection, inject as connectionInject, type HostConnectionService } from '@deepseek-ai/dsh-client-connection'
 import type {
   ConnectionRpcHandler,
   HostConnectionHandle,
@@ -16,6 +16,7 @@ import {
   RemoteError,
   RemoteScope,
   type InvocationDescriptor,
+  type RemoteInvocation,
   type TypertContext,
   type TypertLookup,
   type TypertLookupProvider,
@@ -24,7 +25,7 @@ import TypertRegistry, { type TypertContribution } from '@deepseek-ai/dsh-typert
 import TypertGatewayService, { TypertGatewayError } from '@deepseek-ai/dsh-api-gateway'
 import RemoteAccessService from '@deepseek-ai/dsh-api-remote-access'
 import { provideBrowserCredentials } from './browser-credentials.ts'
-import { ownerPeer } from './peer.ts'
+import { ownerPeer, peerFor } from './peer.ts'
 
 interface FixtureAgent {
   readonly id: string
@@ -110,6 +111,25 @@ class GoalService extends Service {
   }
 }
 
+class InvocationProbeService extends Service {
+  readonly typertRemote = bindTypertRemote(this, 'invocationProbe')
+  readonly captured = new Map<string, RemoteInvocation>()
+  readonly gates = new Map<string, PromiseWithResolvers<undefined>>()
+
+  constructor(ctx: Context) { super(ctx, 'invocationProbe') }
+
+  @Remote
+  async hold(request: { readonly id: string }): Promise<string> {
+    const invocation = this.ctx.invocation
+    const gate = this.gates.get(request.id)
+    if (invocation === undefined || gate === undefined) throw new Error('missing invocation fixture')
+    this.captured.set(request.id, invocation)
+    await gate.promise
+    if (request.id === 'failure') throw new Error('fixture failure')
+    return request.id
+  }
+}
+
 type FakeRpcResult = Awaited<ReturnType<ConnectionRpcHandler>>
 type FakeRpcHandler = (endpoint: string, payload: unknown, signal: AbortSignal) => Promise<FakeRpcResult>
 
@@ -151,8 +171,10 @@ class FakeConnectionService extends Service {
   }
 }
 
-function fakeHttpServer(routes: WebRoute[]): Pick<WebServer, 'register' | 'tapIndex' | 'port'> {
+function fakeHttpServer(routes: WebRoute[]): Pick<WebServer, 'register' | 'registerUpgrade' | 'tapIndex' | 'port' | 'host' | 'protocol'> {
   return {
+    host: '127.0.0.1',
+    protocol: 'http:',
     register(route) {
       if (routes.some(candidate => candidate.kind === route.kind && candidate.path === route.path)) {
         throw new Error(`duplicate route ${route.path}`)
@@ -160,25 +182,175 @@ function fakeHttpServer(routes: WebRoute[]): Pick<WebServer, 'register' | 'tapIn
       routes.push(route)
       return () => { routes.splice(routes.indexOf(route), 1) }
     },
+    registerUpgrade: () => () => {},
     tapIndex: () => () => {},
     port: 0,
   }
 }
 
-async function serveRoute(route: WebRoute): Promise<{ readonly origin: string; close(): Promise<void> }> {
+async function serveRoute(
+  route: WebRoute, connection?: HostConnectionHandle,
+): Promise<{ readonly origin: string; close(): Promise<void> }> {
+  const failures: unknown[] = []
+  const routeTasks = new Set<Promise<void>>()
   const server = createServer((request, response) => {
-    void route.handler(request, response)
+    const fail = (error: unknown): void => {
+      failures.push(error)
+      try {
+        if (!response.headersSent && !response.destroyed) {
+          response.writeHead(500)
+          response.end('fixture route failed')
+        } else if (!response.writableEnded && !response.destroyed) response.destroy()
+      } catch (endingError) {
+        failures.push(endingError)
+        try { response.destroy() } catch (destroyError) { failures.push(destroyError) }
+      }
+    }
+    try {
+      if (connection !== undefined) {
+        const pathname = new URL(request.url ?? '/', 'http://fixture.invalid').pathname
+        if (pathname === '/') {
+          if (connection.authorizeIndex(request, response)) {
+            response.writeHead(200)
+            response.end('fixture')
+          }
+          return
+        }
+        if (pathname === '/connect') {
+          (connection as HostConnectionService).authorizeConnect(request, response)
+          return
+        }
+      }
+      const task = Promise.resolve(route.handler(request, response)).catch(fail)
+      routeTasks.add(task)
+      void task.then(() => { routeTasks.delete(task) }, (error: unknown) => { failures.push(error); routeTasks.delete(task) })
+    } catch (error) {
+      fail(error)
+    }
   })
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => { server.off('error', reject); resolve() })
+  })
   const address = server.address() as AddressInfo
   return {
     origin: `http://127.0.0.1:${String(address.port)}`,
-    close: () => new Promise<void>((resolve, reject) => {
-      server.close((error) => {
-        if (error === undefined || error === null) resolve()
-        else reject(error)
+    async close() {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.close((error) => {
+            if (error === undefined || error === null) resolve()
+            else reject(error)
+          })
+          server.closeAllConnections()
+        })
+      } catch (error) {
+        failures.push(error)
+      }
+      const results = await Promise.allSettled([...routeTasks])
+      for (const result of results) if (result.status === 'rejected') failures.push(result.reason)
+      if (failures.length > 0) throw new AggregateError(failures, 'fixture HTTP route or server cleanup failed')
+    },
+  }
+}
+
+type FixtureCleanup = () => unknown
+
+/** Attempt every cleanup in order and retain each failure. */
+async function fixtureCleanupFailures(cleanups: readonly FixtureCleanup[]): Promise<unknown[]> {
+  const failures: unknown[] = []
+  for (const cleanup of cleanups) {
+    try { await cleanup() } catch (error) { failures.push(error) }
+  }
+  return failures
+}
+
+/** Preserve the test failure even if one or more cleanup steps also fail. */
+async function withFixtureCleanup(run: () => Promise<void>, cleanups: readonly FixtureCleanup[]): Promise<void> {
+  let failed = false
+  let original: unknown
+  try {
+    await run()
+  } catch (error) {
+    failed = true
+    original = error
+  } finally {
+    const failures = await fixtureCleanupFailures(cleanups)
+    if (failed && failures.length === 0) throw original
+    if (failed || failures.length > 0) {
+      throw new AggregateError(failed ? [original, ...failures] : failures, 'test or fixture cleanup failed')
+    }
+  }
+}
+
+/** Await pending calls; an explicitly requested abort may reject with AbortError. */
+async function drainFixtureCalls(calls: readonly Promise<unknown>[], allowAbort = false): Promise<void> {
+  const results = await Promise.allSettled(calls)
+  const failures = results.flatMap((result) => {
+    if (result.status !== 'rejected') return []
+    const error: unknown = result.reason
+    const cancelled = error instanceof Error && (error.name === 'AbortError'
+      || ('code' in error && error.code === 'gateway/cancelled'))
+    return allowAbort && cancelled ? [] : [error]
+  })
+  if (failures.length > 0) throw new AggregateError(failures, 'fixture calls failed')
+}
+
+/** Exchange a synthetic process token over HTTP; never include token or cookie in diagnostics. */
+async function httpCookie(connection: HostConnectionHandle, origin: string, kind: 'browser' | 'api'): Promise<string> {
+  const target = new URL(connection.authenticatedUrl(`${origin}${kind === 'browser' ? '/' : '/connect'}`))
+  if (kind === 'api') target.searchParams.set('interactions', 'none')
+  let response: Response
+  try {
+    response = await fetch(target, { redirect: 'manual', signal: AbortSignal.timeout(4000) })
+  } catch {
+    throw new Error('fixture authentication exchange failed')
+  }
+  const cookie = response.headers.get('set-cookie')
+  await response.body?.cancel()
+  if (response.status !== (kind === 'browser' ? 303 : 302) || cookie === null) {
+    throw new Error('fixture authentication exchange did not return a cookie')
+  }
+  return cookie.split(';', 1)[0]!
+}
+
+/** A real loopback carrier with Connection's in-memory authentication record. */
+async function authenticatedGateway() {
+  const ctx = new Context()
+  const routes: WebRoute[] = []
+  let server: Awaited<ReturnType<typeof serveRoute>> | undefined
+  try {
+    provideBrowserCredentials(ctx)
+    ctx.provide('webServer', fakeHttpServer(routes) as WebServer)
+    await ctx.plugin(TypertRegistry)
+    await ctx.plugin(RemoteAccessService)
+    const connectionFiber = await ctx.plugin({ inject: [...connectionInject], apply: applyConnection })
+    const gatewayFiber = await ctx.plugin(TypertGatewayService)
+    const probe = new InvocationProbeService(ctx)
+    const route = routes.find(item => item.path === '/api')
+    if (route === undefined) throw new Error('fixture API route was not installed')
+    const activeServer = await serveRoute(route, ctx.connection)
+    server = activeServer
+    const browserCookie = await httpCookie(ctx.connection, activeServer.origin, 'browser')
+    const body = (id: string): string => JSON.stringify({
+      type: 'client-request', rpcId: `rpc-${id}`, method: 'invocationProbe/hold',
+      payload: { args: { request: { id } } },
+    })
+    const post = async (id: string, cookie: string, signal?: AbortSignal): Promise<{ status: number; body: unknown }> => {
+      const response = await fetch(`${activeServer.origin}/api/invocationProbe/hold`, {
+        method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: body(id),
+        signal: signal === undefined ? AbortSignal.timeout(4000) : AbortSignal.any([signal, AbortSignal.timeout(4000)]),
       })
-    }),
+      return { status: response.status, body: response.status === 200 ? await response.json() : await response.text() }
+    }
+    return { ctx, probe, server: activeServer, browserCookie, body, post, connectionFiber, gatewayFiber }
+  } catch (error) {
+    const failures = await fixtureCleanupFailures([
+      ...server === undefined ? [] : [() => server!.close()],
+      () => ctx.fiber.dispose(),
+    ])
+    if (failures.length > 0) throw new AggregateError([error, ...failures], 'fixture setup and cleanup failed')
+    throw error
   }
 }
 
@@ -399,6 +571,59 @@ class InheritedMethodBase extends Service {
 class InheritedMethodService extends InheritedMethodBase {}
 
 describe('TypertGatewayService', () => {
+  it('recognizes only its own currently executing unary invocations', async () => {
+    const ctx = await setupGateway()
+    await ctx.plugin(FakeConnectionService)
+    const fiber = await ctx.plugin(InvocationProbeService)
+    const probe: unknown = ctx.get('invocationProbe')
+    if (!(probe instanceof InvocationProbeService)) throw new Error('invocation probe was not registered')
+    const gates = new Map(['success', 'failure', 'cancelled'].map(id => [id, Promise.withResolvers<undefined>()]))
+    for (const [id, gate] of gates) probe.gates.set(id, gate)
+    const abort = new AbortController()
+    const call = (id: string, signal?: AbortSignal) => ctx.typertGateway.invoke({
+      peer: id === 'success' ? ctx.connection.browserPeer : peerFor(ctx, { kind: 'owner' }), namespace: 'invocationProbe', method: 'hold', args: { request: { id } },
+      ...signal === undefined ? {} : { signal },
+    })
+    const success = call('success')
+    const failure = call('failure')
+    const cancelled = call('cancelled', abort.signal)
+    const failed = failure.then(() => undefined, (error: unknown) => error)
+    try {
+      await vi.waitFor(() => { expect(probe.captured.size).toBe(3) })
+      const first = probe.captured.get('success')
+      const second = probe.captured.get('failure')
+      const third = probe.captured.get('cancelled')
+      if (first === undefined || second === undefined || third === undefined) throw new Error('missing captured invocation')
+      expect(ctx.typertGateway.isActiveUnaryInvocation(first)).toBe(true)
+      expect(ctx.typertGateway.isActiveBrowserInvocation(first)).toBe(false)
+      expect(second.peer.principal).toEqual({ kind: 'owner' })
+      expect(second.peer).not.toBe(ctx.connection.browserPeer)
+      expect(ctx.typertGateway.isActiveBrowserInvocation(second)).toBe(false)
+      expect(ctx.typertGateway.isActiveBrowserInvocation({ ...first })).toBe(false)
+      expect(ctx.typertGateway.isActiveUnaryInvocation(second)).toBe(true)
+      expect(ctx.typertGateway.isActiveUnaryInvocation(third)).toBe(true)
+      expect(ctx.typertGateway.isActiveUnaryInvocation({ ...first })).toBe(false)
+      gates.get('success')?.resolve(undefined)
+      await expect(success).resolves.toBe('success')
+      expect(ctx.typertGateway.isActiveUnaryInvocation(first)).toBe(false)
+      expect(ctx.typertGateway.isActiveBrowserInvocation(first)).toBe(false)
+      expect(ctx.typertGateway.isActiveUnaryInvocation(second)).toBe(true)
+      gates.get('failure')?.resolve(undefined)
+      expect(await failed).toMatchObject({ message: 'fixture failure' })
+      expect(ctx.typertGateway.isActiveUnaryInvocation(second)).toBe(false)
+      abort.abort()
+      expect(ctx.typertGateway.isActiveUnaryInvocation(third)).toBe(false)
+      gates.get('cancelled')?.resolve(undefined)
+      await cancelled.catch(() => {})
+      expect(ctx.typertGateway.isActiveUnaryInvocation(third)).toBe(false)
+    } finally {
+      for (const gate of gates.values()) gate.resolve(undefined)
+      await Promise.allSettled([success, failure, cancelled])
+      await fiber.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('invokes a strict direct method with schema decoding and a live lookup', async () => {
     const { ctx, service } = await setup()
     const agent = { id: 'agent-1' }
@@ -1374,26 +1599,28 @@ describe('TypertGatewayService', () => {
   it('dispatches claimed invocations through /api and leaves unclaimed endpoints to its fallback', async () => {
     const ctx = new Context().extend({ fixtureScope: 'http-caller' })
     const routes: WebRoute[] = []
-    provideBrowserCredentials(ctx)
-    ctx.provide('webServer', fakeHttpServer(routes) as WebServer)
-    const connectionFiber = ctx.plugin({ inject: [...connectionInject], apply: applyConnection })
-    await connectionFiber
-    await ctx.plugin(TypertRegistry)
-    await ctx.plugin(RemoteAccessService)
-    const gatewayFiber = ctx.plugin(TypertGatewayService)
-    await gatewayFiber
-    const goalFiber = ctx.plugin(GoalService)
-    await goalFiber
-    const removeLookup = registerAgentLookup(ctx, { id: 'agent-1' })
-    const removeStrict = registerStrict(ctx, [createDescriptor()])
-    let strictActive = true
-    const apiRoute = routes.find(route => route.path === '/api')
-    if (apiRoute === undefined) throw new Error('fixture API route was not installed')
-    const server = await serveRoute(apiRoute)
-    const cookie = browserCookie(ctx.connection, server.origin)
-
-    try {
-      const response = await fetch(`${server.origin}/api/goals/create`, {
+    let server: Awaited<ReturnType<typeof serveRoute>> | undefined
+    let removeLookup: (() => Promise<void>) | undefined
+    let removeStrict: (() => Promise<void>) | undefined
+    let strictActive = false
+    await withFixtureCleanup(async () => {
+      provideBrowserCredentials(ctx)
+      ctx.provide('webServer', fakeHttpServer(routes) as WebServer)
+      await ctx.plugin({ inject: [...connectionInject], apply: applyConnection })
+      await ctx.plugin(TypertRegistry)
+      await ctx.plugin(RemoteAccessService)
+      await ctx.plugin(TypertGatewayService)
+      await ctx.plugin(GoalService)
+      removeLookup = registerAgentLookup(ctx, { id: 'agent-1' })
+      const unregisterStrict = registerStrict(ctx, [createDescriptor()])
+      removeStrict = unregisterStrict
+      strictActive = true
+      const apiRoute = routes.find(route => route.path === '/api')
+      if (apiRoute === undefined) throw new Error('fixture API route was not installed')
+      const activeServer = await serveRoute(apiRoute)
+      server = activeServer
+      const cookie = browserCookie(ctx.connection, activeServer.origin)
+      const response = await fetch(`${activeServer.origin}/api/goals/create`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', cookie },
         body: JSON.stringify({
@@ -1413,7 +1640,7 @@ describe('TypertGatewayService', () => {
         },
       })
 
-      const invalid = await fetch(`${server.origin}/api/goals/create`, {
+      const invalid = await fetch(`${activeServer.origin}/api/goals/create`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', cookie },
         body: JSON.stringify({
@@ -1435,9 +1662,9 @@ describe('TypertGatewayService', () => {
       })
       expect(JSON.stringify(invalidBody)).toContain('plain-object args field')
 
-      await removeStrict()
+      await unregisterStrict()
       strictActive = false
-      const withdrawn = await fetch(`${server.origin}/api/goals/create`, {
+      const withdrawn = await fetch(`${activeServer.origin}/api/goals/create`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', cookie },
         body: JSON.stringify({
@@ -1459,21 +1686,165 @@ describe('TypertGatewayService', () => {
       })
       expect(JSON.stringify(withdrawnBody)).toContain('strict definition was withdrawn')
 
-      const unclaimed = await fetch(`${server.origin}/api/legacy/list`, {
+      const unclaimed = await fetch(`${activeServer.origin}/api/legacy/list`, {
         method: 'POST',
         headers: { cookie },
       })
       expect(unclaimed.status).toBe(404)
-    } finally {
-      await server.close()
-      if (strictActive) await removeStrict()
-      await removeLookup()
-      await goalFiber.dispose()
-      await gatewayFiber.dispose()
-      await connectionFiber.dispose()
-    }
+    }, [
+      () => server?.close(),
+      () => { if (strictActive && removeStrict !== undefined) return removeStrict() },
+      () => removeLookup?.(),
+      () => ctx.fiber.dispose(),
+    ])
     expect(routes).toHaveLength(0)
   })
+})
+
+describe('authenticated browser HTTP admission', () => {
+  it.each(['direct', 'shared-fetch', 'api-http'] as const)(
+    'distinguishes a browser HTTP request from %s while both calls are active', async (otherKind) => {
+      const host = await authenticatedGateway()
+      const pending: Promise<unknown>[] = []
+      const browserGate = Promise.withResolvers<undefined>()
+      const otherGate = Promise.withResolvers<undefined>()
+      const abort = new AbortController()
+      await withFixtureCleanup(async () => {
+        host.probe.gates.set('browser-http', browserGate)
+        host.probe.gates.set('other', otherGate)
+        const unauthenticated = await fetch(`${host.server.origin}/api/invocationProbe/hold`, {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: host.body('unauthenticated'),
+          signal: AbortSignal.any([abort.signal, AbortSignal.timeout(4000)]),
+        })
+        expect(unauthenticated.status).toBe(401)
+        await unauthenticated.text()
+        expect(host.probe.captured.has('unauthenticated')).toBe(false)
+        const browserCall = host.post('browser-http', host.browserCookie, abort.signal)
+        void browserCall.catch(() => {})
+        pending.push(browserCall)
+        await vi.waitFor(() => { expect(host.probe.captured.has('browser-http')).toBe(true) })
+        const browser = host.probe.captured.get('browser-http')
+        if (browser === undefined) throw new Error('browser call did not reach the fixture')
+        let otherCall: Promise<unknown>
+        if (otherKind === 'direct') {
+          otherCall = host.ctx.typertGateway.invoke({ peer: host.ctx.connection.browserPeer, signal: browser.signal,
+            namespace: 'invocationProbe', method: 'hold', args: { request: { id: 'other' } } })
+        } else if (otherKind === 'shared-fetch') {
+          const request = new Request(`${host.server.origin}/api/invocationProbe/hold`, {
+            method: 'POST', headers: { 'content-type': 'application/json' }, body: host.body('other'), signal: browser.signal,
+          })
+          otherCall = host.ctx.connection.createSharedFetchHandler('/api').fetch(request, host.ctx.connection.browserPeer)
+            .then(async (response) => {
+              const body: unknown = await response.json()
+              return { status: response.status, body }
+            })
+        } else {
+          const cookie = await httpCookie(host.ctx.connection, host.server.origin, 'api')
+          otherCall = host.post('other', cookie, abort.signal)
+        }
+        void otherCall.catch(() => {})
+        pending.push(otherCall)
+        await vi.waitFor(() => { expect(host.probe.captured.has('other')).toBe(true) })
+        const other = host.probe.captured.get('other')
+        if (other === undefined) throw new Error('comparison call did not reach the fixture')
+        expect(browser.peer === host.ctx.connection.browserPeer).toBe(true)
+        expect(other.peer.principal).toEqual({ kind: 'owner' })
+        expect(other.peer === browser.peer).toBe(otherKind !== 'api-http')
+        expect(host.ctx.typertGateway.isActiveUnaryInvocation(browser)).toBe(true)
+        expect(host.ctx.typertGateway.isActiveBrowserInvocation(browser)).toBe(true)
+        expect(host.ctx.typertGateway.isActiveUnaryInvocation(other)).toBe(true)
+        expect(host.ctx.typertGateway.isActiveBrowserInvocation(other)).toBe(false)
+        expect(host.ctx.typertGateway.isActiveBrowserInvocation({ ...browser })).toBe(false)
+        browserGate.resolve(undefined)
+        otherGate.resolve(undefined)
+        await expect(browserCall).resolves.toMatchObject({ status: 200, body: { result: { ok: true, value: 'browser-http' } } })
+        if (otherKind === 'direct') await expect(otherCall).resolves.toBe('other')
+        else await expect(otherCall).resolves.toMatchObject({ status: 200, body: { result: { ok: true, value: 'other' } } })
+        expect(host.ctx.typertGateway.isActiveBrowserInvocation(browser)).toBe(false)
+      }, [
+        () => { browserGate.resolve(undefined); otherGate.resolve(undefined); abort.abort() },
+        () => drainFixtureCalls(pending, true),
+        () => host.server.close(),
+        () => host.ctx.fiber.dispose(),
+      ])
+    },
+  )
+
+  it('does not transfer browser HTTP admission when an exact route reenters public shared Fetch with the same Request', async () => {
+    const host = await authenticatedGateway()
+    const gate = Promise.withResolvers<undefined>()
+    const abort = new AbortController()
+    const pending: Promise<unknown>[] = []
+    let removed = false
+    let remove: (() => Promise<void>) | undefined
+    await withFixtureCleanup(async () => {
+      host.probe.gates.set('same-request', gate)
+      remove = host.ctx.connection.fetch.register({
+        path: '/api/invocationProbe/hold', methods: ['POST'], requestBody: 'buffered',
+        async fetch(request) {
+          if (remove === undefined) throw new Error('missing exact-route disposer')
+          await remove()
+          removed = true
+          return host.ctx.connection.createSharedFetchHandler('/api').fetch(request, host.ctx.connection.browserPeer)
+        },
+      })
+      const call = host.post('same-request', host.browserCookie, abort.signal)
+      void call.catch(() => {})
+      pending.push(call)
+      await vi.waitFor(() => { expect(host.probe.captured.has('same-request')).toBe(true) })
+      const invocation = host.probe.captured.get('same-request')
+      if (invocation === undefined) throw new Error('reentered call did not reach the fixture')
+      expect(removed).toBe(true)
+      expect(invocation.peer === host.ctx.connection.browserPeer).toBe(true)
+      expect(host.ctx.typertGateway.isActiveUnaryInvocation(invocation)).toBe(true)
+      expect(host.ctx.typertGateway.isActiveBrowserInvocation(invocation)).toBe(false)
+      gate.resolve(undefined)
+      await expect(call).resolves.toMatchObject({ status: 200, body: { result: { ok: true, value: 'same-request' } } })
+    }, [
+      () => { gate.resolve(undefined); abort.abort() },
+      () => drainFixtureCalls(pending, true),
+      () => { if (remove !== undefined && !removed) return remove() },
+      () => host.server.close(),
+      () => host.ctx.fiber.dispose(),
+    ])
+  })
+
+  it.each(['request', 'connection', 'gateway'] as const)(
+    'revokes live browser HTTP admission when the %s ends', async (ended) => {
+      const host = await authenticatedGateway()
+      const abort = new AbortController()
+      const gate = Promise.withResolvers<undefined>()
+      const pending: Promise<unknown>[] = []
+      await withFixtureCleanup(async () => {
+        const gateway = host.ctx.typertGateway
+        const peer = host.ctx.connection.browserPeer
+        host.probe.gates.set('held', gate)
+        const call = host.post('held', host.browserCookie, abort.signal)
+        void call.catch(() => {})
+        pending.push(call)
+        await vi.waitFor(() => { expect(host.probe.captured.has('held')).toBe(true) })
+        const invocation = host.probe.captured.get('held')
+        if (invocation === undefined) throw new Error('held request did not reach the fixture')
+        expect(gateway.isActiveBrowserInvocation(invocation)).toBe(true)
+        if (ended === 'request') {
+          abort.abort()
+          await vi.waitFor(() => { expect(invocation.signal.aborted).toBe(true) })
+        } else if (ended === 'connection') {
+          await host.connectionFiber.dispose()
+          expect(peer.signal.aborted).toBe(true)
+        } else {
+          await host.gatewayFiber.dispose()
+        }
+        expect(gateway.isActiveBrowserInvocation(invocation)).toBe(false)
+        if (ended === 'request') await expect(call).rejects.toMatchObject({ name: 'AbortError' })
+      }, [
+        () => { gate.resolve(undefined); abort.abort() },
+        () => drainFixtureCalls(pending, true),
+        () => host.server.close(),
+        () => host.ctx.fiber.dispose(),
+      ])
+    },
+  )
 })
 
 async function setup(): Promise<{

@@ -38,6 +38,8 @@ export interface SessionSummary {
   formatStatus?: SessionListEntry['formatStatus']
   /** Host running state for `ids` members; a display fallback for other rows. */
   running: boolean
+  /** Count of actively progressing owned background subagents when greater than zero. */
+  activeSubagentCount?: number
   /** Local ownership counts; Host metadata refreshes cannot overwrite them. */
   readonly retainedBy: SessionRetainInfo['retainedBy']
   /**
@@ -629,6 +631,9 @@ export class ClientSessions implements ISessions {
         id: entry.sessionId,
         displayTitle: displayTitleOf(entry.title, entry.cwd, entry.sessionId),
         running: entry.running,
+        ...(entry.activeSubagentCount !== undefined && entry.activeSubagentCount > 0
+          ? { activeSubagentCount: entry.activeSubagentCount }
+          : {}),
         retainedBy: this.retentionSnapshot(entry.sessionId).retainedBy,
         blank: entry.blank,
         updatedAt: entry.updatedAt,

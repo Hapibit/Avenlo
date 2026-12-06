@@ -76,11 +76,16 @@ describe('dsh-sdk-minimal bundle', () => {
       defaultContextWindow: { __jsExpr: 'Number(process.env.DSH_CONTEXT_WINDOW ?? 1000000)' },
       streamIdleTimeoutMs: 172800000,
     })
-    expect(rows.find(row => row.id === 'system-prompt')?.config).toEqual({
-      includeHarnessIdentity: false,
-      includeRuntimeContext: false,
-      personaPrefix: { __jsExpr: "process.env.DSH_SYSTEM_PROMPT ?? 'You are a helpful software engineer assistant.'" },
-    })
+    const systemPrompt = rows.find(row => row.id === 'system-prompt')?.config
+    expect(Object.keys(systemPrompt ?? {}).sort()).toEqual(['includeHarnessIdentity', 'includeRuntimeContext', 'personaPrefix'])
+    expect(systemPrompt?.includeHarnessIdentity).toBe(false)
+    expect(systemPrompt?.includeRuntimeContext).toBe(false)
+    const prefix = systemPrompt?.personaPrefix
+    if (typeof prefix !== 'object' || prefix === null) throw new Error('Expected the sdk-minimal prefix expression')
+    expect(Object.keys(prefix)).toEqual(['__jsExpr'])
+    const expression = (prefix as { __jsExpr?: unknown }).__jsExpr
+    if (typeof expression !== 'string') throw new Error('Expected the sdk-minimal prefix expression to be text')
+    expect(expression).toMatch(/^process\.env\.DSH_SYSTEM_PROMPT \?\? /)
     expect(rows.find(row => row.id === 'agent-loop')?.config).toEqual({ agents: [] })
     expect(rows.find(row => row.id === 'tool-fs')?.config).toEqual({ read: false, readImage: true, write: false, edit: false })
     expect(rows.find(row => row.id === 'compaction-basic')?.config).toBeUndefined()

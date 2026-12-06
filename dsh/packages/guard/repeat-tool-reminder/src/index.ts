@@ -19,7 +19,7 @@ declare module '@deepseek-ai/dsh-llm' {
 
 import type { MessageSource } from '@deepseek-ai/dsh-llm'
 import type { UserMessage } from '@deepseek-ai/dsh-session'
-import type { PostToolDecision, ToolExecution } from '@deepseek-ai/dsh-tools'
+import type { PostToolDecision, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 
 export const name = 'repeat-tool-reminder'
 
@@ -84,6 +84,24 @@ function detailedReminder(toolName: string, count: number, canonicalArguments: s
     + 'different action, different arguments, or finish the task if enough '
     + 'evidence has been gathered.'
 }
+
+/** Gentle reminder when an agent alternates between two identical calls (`A -> B -> A -> B`). */
+function oscillationReminder(toolA: string, toolB: string, cycles: number): string {
+  const pair = toolA === toolB ? toolA : `${toolA} and ${toolB}`
+  return `You are oscillating back and forth between two identical tool calls (${pair}, ${cycles} consecutive cycles). `
+    + 'Pause and reflect on why you are switching between these two calls without making progress: '
+    + 'inspect the previous results and try a different approach instead of continuing to alternate.'
+}
+
+/** Diagnostic reminder when the same tool returns errors consecutively (even with tweaked arguments). */
+function consecutiveErrorReminder(toolName: string, count: number): string {
+  return `Consecutive tool errors detected: "${toolName}" has failed ${count} times in a row. `
+    + 'Stop tweaking arguments and retrying the same tool. Inspect the error messages, '
+    + 'verify the tool parameters and preconditions, or switch to a different diagnostic approach.'
+}
+
+/** Sliding-window capacity for tracking recent calls used in 2-step oscillation detection. */
+const OSCILLATION_WINDOW_SIZE = 6
 
 /**
  * Deep key-sort of a parsed-JSON value so two argument objects that differ
@@ -155,10 +173,26 @@ function prependContext(ours: UserMessage, theirs: UserMessage[] | undefined): U
   return [ours, ...theirs ?? []]
 }
 
-/** One agent's consecutive-repeat chain: the last tracked call's identity key and its run length. */
-interface Chain {
+/** One entry in an agent's short sliding window for 2-step oscillation detection. */
+interface WindowEntry {
   key: string
-  count: number
+  toolName: string
+}
+
+/** Per-agent loop-detection state: exact-repeat chain, 2-step oscillation window, and consecutive-error counter. */
+interface AgentState {
+  /** Last tracked call's identity key for consecutive exact-repeat detection. */
+  lastKey: string
+  /** Run length of consecutive identical calls matching `lastKey`. */
+  repeatCount: number
+  /** Short sliding window of recent tracked calls (newest at the end). */
+  recentCalls: WindowEntry[]
+  /** Current run length of an `A -> B -> A -> B` alternating sequence (0 when not oscillating). */
+  oscillationRun: number
+  /** Tool name currently on a consecutive `isError === true` streak, if any. */
+  errorTool: string | undefined
+  /** Consecutive `isError === true` count for `errorTool`. */
+  errorCount: number
 }
 
 /**
@@ -177,48 +211,106 @@ export function apply(ctx: Context, config: Config): void {
     throw new Error(`repeat-tool-reminder: invalid argumentsPreviewChars ${argumentsPreviewChars} — must be an integer >= 1`)
   }
 
-  const chains = new WeakMap<Agent, Chain>()
+  const states = new WeakMap<Agent, AgentState>()
 
-  /** Whether a tool participates in the chain (untracked calls are transparent: they neither count nor reset). */
+  /** Whether a tool participates in the guard (untracked calls are transparent: they neither count nor reset). */
   function tracked(toolName: string): boolean {
     if (includePatterns.length > 0 && !includePatterns.some(pattern => pattern.test(toolName))) return false
     return !excludePatterns.some(pattern => pattern.test(toolName))
   }
 
   /**
-   * Advance the calling agent's chain for one attempt and return the reminder
-   * to deliver, if this attempt's run length hits a configured threshold.
+   * Advance the calling agent's detection state for one attempt and return at
+   * most one reminder to deliver:
+   * 1. Consecutive identical-call threshold (highest priority).
+   * 2. 2-step oscillation (`A -> B -> A -> B`, firing on complete cycles >= 2).
+   * 3. Same-tool consecutive error threshold (`result.isError === true`).
    * Counting happens here — in post-execute — because denied calls also flow
    * through this waterfall (`ToolRuntime.execute` routes a deny through the
    * same pipeline), and a model hammering a denied call is exactly the loop
    * worth breaking.
    */
-  function observe(exec: ToolExecution): UserMessage | undefined {
+  function observe(exec: ToolExecution, result: Readonly<ToolExecutionResult>): UserMessage | undefined {
     // A direct `ctx.tools.execute()` caller has no model to remind and no id
     // to key on; only agent-loop calls participate.
     if (!exec.agent) return undefined
     if (!tracked(exec.name)) return undefined
+
     const canonical = canonicalize(exec.arguments)
     const key = JSON.stringify([exec.name, canonical])
-    const chain = chains.get(exec.agent)
-    const count = chain !== undefined && chain.key === key ? chain.count + 1 : 1
-    chains.set(exec.agent, { key, count })
-    if (!thresholdSet.has(count)) return undefined
-    const text = count === thresholds[0]
-      ? GENTLE_REMINDER
-      : detailedReminder(exec.name, count, previewArguments(canonical, argumentsPreviewChars))
-    return createUserMessage({
-      content: [{ type: 'text', text }],
-      source: { ...REMINDER_SOURCE, form: 'notice', summary: `${exec.name} × ${count}` },
+    const prev = states.get(exec.agent)
+
+    // 1. Update exact consecutive-repeat count.
+    const repeatCount = prev !== undefined && prev.lastKey === key ? prev.repeatCount + 1 : 1
+
+    // 2. Update short sliding window & 2-step oscillation run (`A -> B -> A -> B`).
+    const recentCalls = prev ? prev.recentCalls : []
+    recentCalls.push({ key, toolName: exec.name })
+    if (recentCalls.length > OSCILLATION_WINDOW_SIZE) {
+      recentCalls.shift()
+    }
+    let oscillationRun = 0
+    const prevTwo = recentCalls.at(-3)
+    const prevOne = recentCalls.at(-2)
+    if (prevTwo !== undefined && prevOne !== undefined && key === prevTwo.key && key !== prevOne.key) {
+      oscillationRun = prev !== undefined && prev.oscillationRun >= 3 ? prev.oscillationRun + 1 : 3
+    }
+
+    // 3. Update same-tool consecutive error count.
+    let errorTool: string | undefined
+    let errorCount = 0
+    if (result.isError) {
+      errorTool = exec.name
+      errorCount = prev !== undefined && prev.errorTool === exec.name ? prev.errorCount + 1 : 1
+    }
+
+    states.set(exec.agent, {
+      lastKey: key,
+      repeatCount,
+      recentCalls,
+      oscillationRun,
+      errorTool,
+      errorCount,
     })
+
+    // Priority 1: existing exact consecutive-repeat reminder (never stacked with other reminders).
+    if (thresholdSet.has(repeatCount)) {
+      const text = repeatCount === thresholds[0]
+        ? GENTLE_REMINDER
+        : detailedReminder(exec.name, repeatCount, previewArguments(canonical, argumentsPreviewChars))
+      return createUserMessage({
+        content: [{ type: 'text', text }],
+        source: { ...REMINDER_SOURCE, form: 'notice', summary: `${exec.name} × ${repeatCount}` },
+      })
+    }
+
+    // Priority 2: 2-step oscillation reminder on complete cycles (4th, 6th, ... alternating call).
+    if (oscillationRun >= 4 && oscillationRun % 2 === 0 && prevOne !== undefined) {
+      const cycles = oscillationRun / 2
+      const prevToolName = prevOne.toolName
+      return createUserMessage({
+        content: [{ type: 'text', text: oscillationReminder(prevToolName, exec.name, cycles) }],
+        source: { ...REMINDER_SOURCE, form: 'notice', summary: `${prevToolName} ↔ ${exec.name} × ${cycles}` },
+      })
+    }
+
+    // Priority 3: same-tool consecutive error reminder when hitting configured thresholds.
+    if (result.isError && thresholdSet.has(errorCount)) {
+      return createUserMessage({
+        content: [{ type: 'text', text: consecutiveErrorReminder(exec.name, errorCount) }],
+        source: { ...REMINDER_SOURCE, form: 'notice', summary: `${exec.name} errors × ${errorCount}` },
+      })
+    }
+
+    return undefined
   }
 
   // Observe-and-enrich, never veto: count first (state advances regardless of
   // the downstream outcome), DELEGATE so a later listener can still block or
   // replace, then fold the reminder onto whatever came back — additionalContexts
   // rides both decision variants, so a blocked call still gets the nudge.
-  ctx.on('tools/post-execute', async (exec, _result, next): Promise<PostToolDecision> => {
-    const reminder = observe(exec)
+  ctx.on('tools/post-execute', async (exec, result, next): Promise<PostToolDecision> => {
+    const reminder = observe(exec, result)
     const downstream = await next()
     if (!reminder) return downstream
     if (downstream.kind === 'block') {
@@ -230,11 +322,11 @@ export function apply(ctx: Context, config: Config): void {
     }
   })
 
-  // A user interjection changes the context; repetition across it is not a
-  // loop. Pure reset hook: always delegates (attaching nothing, vetoing
-  // nothing).
+  // A user interjection changes the context; repetition, oscillation, and
+  // error streaks across it are not a loop. Pure reset hook: always delegates
+  // (attaching nothing, vetoing nothing).
   ctx.on('agent/pre-step', ({ agent, messages }, next): Promise<PreStepDecision> => {
-    if (messages.some(message => message.source.kind === 'user')) chains.delete(agent)
+    if (messages.some(message => message.source.kind === 'user')) states.delete(agent)
     return next()
   })
 }

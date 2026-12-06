@@ -12,7 +12,7 @@ import type { ScopeKey, ScopeLayer, Scoped } from '@deepseek-ai/dsh-scope'
 import type { ToolCallId, ContentBlock, ToolSchema } from '@deepseek-ai/dsh-llm'
 import { HarnessError } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { UserMessage } from '@deepseek-ai/dsh-session'
+import type { Session, UserMessage } from '@deepseek-ai/dsh-session'
 import { assertNever, deepFreeze, snapshotJsonValue, type JsonValue } from '@deepseek-ai/dsh-util-values'
 import type { PromptSection, ToolProviderResult } from '@deepseek-ai/dsh-system-prompt'
 import type { PtcRuntime } from '@deepseek-ai/dsh-ptc-runtime'
@@ -220,10 +220,19 @@ export interface ToolOutputDefinition {
   presentationMeta?(args: unknown, value: JsonValue): JsonValue
 }
 
+/** A tool operation a planning policy may consider for admission. */
+export type ToolPlanAccess = 'read' | 'interaction' | 'delegation'
+
 /** A registered tool: its schema plus the execution function. */
 export interface ToolDefinition extends ToolSchema {
   /** Mandatory canonical output declaration. */
   readonly output: ToolOutputDefinition
+  /**
+   * Declares an operation for review by a planning policy. Omission is
+   * unclassified. `delegation` is only a candidate: its lifecycle owner must
+   * independently enforce the child's planning restrictions.
+   */
+  readonly planAccess?: ToolPlanAccess | ((args: unknown) => ToolPlanAccess | undefined)
   /**
    * Run one accepted call and return only its canonical lossless-JSON value.
    * Async work must observe or forward `exec.signal` and settle only after its
@@ -297,6 +306,43 @@ export interface ToolDefinition extends ToolSchema {
    * for the same replay reason.
    */
   presentResult?(args: unknown, result: ToolResult): ToolResultView | undefined
+}
+
+// Admission compares the exact implementation identity. The body is invoked on its original tool later.
+function toolBody(definition: ToolDefinition): ToolDefinition['execute'] {
+  const execute: unknown = Reflect.get(definition, 'execute')
+  return execute as ToolDefinition['execute']
+}
+
+const planningDelegations = new WeakMap<ToolDefinition, {
+  execute: ToolDefinition['execute']
+  access: ToolDefinition['planAccess']
+  ready: () => boolean
+}>()
+
+/**
+ * Bind the exact reviewed delegation body and access classifier to its live provider check.
+ * @param definition - Tool definition whose delegation is reviewed.
+ * @param ready - Whether the approved provider is still mounted for this definition.
+ * @returns A disposer revoking this specific registration.
+ * @internal
+ */
+export function registerPlanningDelegation(definition: ToolDefinition, ready: () => boolean): () => void {
+  if (planningDelegations.has(definition)) throw new Error('planning delegation is already registered')
+  const entry = { execute: toolBody(definition), access: definition.planAccess, ready }
+  planningDelegations.set(definition, entry)
+  return () => { if (planningDelegations.get(definition) === entry) planningDelegations.delete(definition) }
+}
+
+/**
+ * Verify that a delegation definition still has its reviewed body, access classifier and live provider.
+ * @param definition - The exact definition selected for dispatch.
+ * @returns Whether the registered delegation is still eligible for read-only planning.
+ * @internal
+ */
+export function isPlanningDelegation(definition: ToolDefinition): boolean {
+  const entry = planningDelegations.get(definition)
+  return entry !== undefined && entry.execute === definition.execute && entry.access === definition.planAccess && entry.ready()
 }
 
 /** The completed outcome handed to {@link ToolDefinition.presentResult}. */
@@ -509,21 +555,157 @@ export interface ToolFailure {
  * distinguish it from a tool body's own error.
  */
 export class ToolNotFoundError extends HarnessError {
+  /** Similar visible tool names suggested for self-healing when `reachableFrom` is omitted. */
+  readonly suggestions: readonly string[]
+
   /**
    * @param toolName - the name the caller asked for.
    * @param reachableFrom - how the model reaches this tool instead, when the
    *   name IS visible and only the presentation denies calling it directly.
    *   Omitted for a name that is registered nowhere.
+   * @param suggestions - optional visible tool names similar to `toolName`,
+   *   appended only when `reachableFrom` is omitted.
    */
-  constructor(toolName: string, reachableFrom?: string) {
+  constructor(toolName: string, reachableFrom?: string, suggestions?: readonly string[]) {
+    const effectiveSuggestions = reachableFrom === undefined && suggestions !== undefined
+      ? suggestions.filter(name => name.length > 0)
+      : []
+    const suffix = effectiveSuggestions.length > 0
+      ? ` — did you mean: ${effectiveSuggestions.join(', ')}?`
+      : ''
     super(
       reachableFrom === undefined
-        ? `unknown tool "${toolName}"`
+        ? `unknown tool "${toolName}"${suffix}`
         : `unknown tool "${toolName}": ${reachableFrom}`,
       'UNKNOWN_TOOL',
     )
     this.name = 'ToolNotFoundError'
+    this.suggestions = effectiveSuggestions
   }
+}
+
+const TOOL_SUGGESTION_LIMIT = 3
+
+/** Split a tool name into lowercase word tokens across punctuation and camelCase boundaries. */
+function tokenizeToolName(name: string): string[] {
+  return name
+    .replaceAll(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replaceAll(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(token => token.length > 0)
+}
+
+/** Normalize a tool name for separator- and case-insensitive comparison. */
+function compactToolName(name: string): string {
+  return name.toLowerCase().replaceAll(/[^a-z0-9]+/g, '')
+}
+
+/** Optimal String Alignment (Damerau-Levenshtein) distance between two short strings. */
+function damerauLevenshtein(a: string, b: string): number {
+  const m = a.length
+  const n = b.length
+  if (m === 0) return n
+  if (n === 0) return m
+  const width = n + 1
+  const dp = new Int32Array((m + 1) * width)
+  for (let i = 0; i <= m; i++) dp[i * width] = i
+  for (let j = 0; j <= n; j++) dp[j] = j
+  for (let i = 1; i <= m; i++) {
+    const row = i * width
+    const prevRow = (i - 1) * width
+    const prev2Row = (i - 2) * width
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1
+      let best = Math.min(
+        (dp[prevRow + j] ?? 0) + 1,
+        (dp[row + j - 1] ?? 0) + 1,
+        (dp[prevRow + j - 1] ?? 0) + cost,
+      )
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        best = Math.min(best, (dp[prev2Row + j - 2] ?? 0) + 1)
+      }
+      dp[row + j] = best
+    }
+  }
+  return dp[m * width + n] ?? 0
+}
+
+/** Score similarity between an unknown tool name and one visible candidate, or 0 if unrelated. */
+function scoreToolNameSimilarity(
+  qCompact: string,
+  qTokens: readonly string[],
+  candidate: string,
+): number {
+  const cCompact = compactToolName(candidate)
+  if (cCompact.length === 0) return 0
+  if (qCompact === cCompact) return 1
+
+  const maxLen = Math.max(qCompact.length, cCompact.length)
+  const minLen = Math.min(qCompact.length, cCompact.length)
+  const dist = damerauLevenshtein(qCompact, cCompact)
+  const editSim = 1 - dist / maxLen
+  const isCloseEdit = maxLen <= 3
+    ? dist <= 1 && editSim >= 0.6
+    : dist <= Math.max(2, Math.floor(maxLen * 0.35)) && editSim >= 0.55
+
+  const isSubstring = minLen >= 3 && (cCompact.includes(qCompact) || qCompact.includes(cCompact))
+  const subSim = isSubstring ? 0.5 + 0.4 * (minLen / maxLen) : 0
+
+  const cTokens = tokenizeToolName(candidate)
+  let tokenOverlap = 0
+  if (qTokens.length > 0 && cTokens.length > 0) {
+    const used = new Set<number>()
+    for (const qt of qTokens) {
+      let bestIndex = -1
+      let bestWeight = 0
+      for (let i = 0; i < cTokens.length; i++) {
+        if (used.has(i)) continue
+        const ct = cTokens[i]
+        if (ct === undefined) continue
+        if (qt === ct) {
+          bestIndex = i
+          bestWeight = 1
+          break
+        }
+        if (qt.length >= 4 && ct.length >= 4 && damerauLevenshtein(qt, ct) <= 1 && bestWeight < 0.8) {
+          bestIndex = i
+          bestWeight = 0.8
+        }
+      }
+      if (bestIndex !== -1) {
+        used.add(bestIndex)
+        tokenOverlap += bestWeight
+      }
+    }
+  }
+  const tokenSim = qTokens.length + cTokens.length > 0
+    ? (2 * tokenOverlap) / (qTokens.length + cTokens.length)
+    : 0
+  const hasTokenOverlap = tokenOverlap >= 0.8 && tokenSim >= 0.4
+
+  if (!isCloseEdit && !isSubstring && !hasTokenOverlap) return 0
+  const prefixBonus = cCompact.startsWith(qCompact) || qCompact.startsWith(cCompact) ? 0.05 : 0
+  return Math.max(isCloseEdit ? editSim : 0, subSim, hasTokenOverlap ? tokenSim * 0.9 : 0) + prefixBonus
+}
+
+/** Rank up to `limit` visible candidate tool names similar to `query`, filtering unrelated names. */
+function suggestSimilarToolNames(
+  query: string,
+  candidates: Iterable<string>,
+  limit = TOOL_SUGGESTION_LIMIT,
+): string[] {
+  const qCompact = compactToolName(query)
+  if (qCompact.length === 0 || limit <= 0) return []
+  const qTokens = tokenizeToolName(query)
+  const scored: { name: string; score: number }[] = []
+  for (const candidate of candidates) {
+    if (candidate === query) continue
+    const score = scoreToolNameSimilarity(qCompact, qTokens, candidate)
+    if (score > 0) scored.push({ name: candidate, score })
+  }
+  scored.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name))
+  return scored.slice(0, limit).map(entry => entry.name)
 }
 
 /** Thrown when a tool body or post-policy value violates its declared output. */
@@ -727,15 +909,16 @@ interface ToolView {
  * returning `undefined` leaves it unchanged. Because guards have no allow
  * result, listener ordering cannot turn a denial back into permission.
  * @param execution - the identity-protected call after extensible pre-execute policy completed.
+ * @param definition - the resolved definition pinned for this call, if any.
  * @returns a final denial reason, or `undefined` to leave the call allowed.
  */
-export type ToolGuard = (execution: Readonly<ToolExecution>) => string | undefined
+export type ToolGuard = (execution: Readonly<ToolExecution>, definition: Readonly<ToolDefinition> | undefined) => string | undefined
 
 /** One scope's complete tool-registry contribution. */
 class ToolLayer implements ScopeLayer {
   readonly tools: NamedEntries<ToolDefinition>
   readonly restrictions = new AnonymousEntries<CompiledToolRestriction>()
-  readonly guards = new AnonymousEntries<ToolGuard>()
+  readonly guards = new AnonymousEntries<{ guard: ToolGuard; recheckAtDispatch: boolean; recheckBeforeOutput: boolean }>()
   /**
    * Presentation this scope's agent declared for itself, shadowing the
    * deployment default. One cell rather than an entry table: two answers to
@@ -765,9 +948,11 @@ class ToolLayer implements ScopeLayer {
   }
 
   /** First monotonic denial from this layer's live guard registrations. */
-  guardReason(exec: ToolExecution): string | undefined {
-    for (const guard of this.guards.values()) {
-      const reason = guard(exec)
+  guardReason(exec: ToolExecution, definition: ToolDefinition | undefined, stage: 'initial' | 'dispatch' | 'output' = 'initial'): string | undefined {
+    for (const entry of this.guards.values()) {
+      if (stage === 'dispatch' && !entry.recheckAtDispatch) continue
+      if (stage === 'output' && !entry.recheckBeforeOutput) continue
+      const reason = entry.guard(exec, definition)
       if (reason !== undefined) return reason
     }
     return undefined
@@ -827,6 +1012,16 @@ export class ToolRuntime extends Service {
   private concludingExecutions = new WeakSet<ToolExecution>()
   /** Original caller cancellation, kept outside the wrapper-mutable execution object. */
   private cancellationStates = new WeakMap<ToolRunContext, ToolCancellationState>()
+  /** Monotonic host-owned restriction for this exact execution. */
+  private readOnlyExecutions = new WeakSet<ToolExecution>()
+  /** Avoid recursive policy evaluation from a host guard. */
+  private readonly checkingReadOnlyOutput = new WeakSet<ToolExecution>()
+  /** Definition and execution body admitted by the ordered policy stage. */
+  private admittedDefinitions = new WeakMap<ToolRunContext, {
+    definition: ToolDefinition | undefined
+    execute: ToolDefinition['execute'] | undefined
+    planAccess: ToolDefinition['planAccess']
+  }>()
   /** Definition-owned final content transform snapshotted before policy begins. */
   private contentFinalizers = new WeakMap<ToolRunContext, ToolDefinition['finalizeContent']>()
   /** Execution-prepared content installed before post-execute policy. */
@@ -882,7 +1077,11 @@ export class ToolRuntime extends Service {
       order: this.ctx.systemPrompt.getSectionOrder('PTC_ONLY'),
       // The SAME predicate the executor denies by, so the prompt cannot state
       // a rule the registry does not enforce (see `collapses`).
-      text: context => this.modeFor(context.scope) === 'ptc' ? PTC_ONLY_INSTRUCTION : '',
+      text: (context) => {
+        if (this.modeFor(context.scope) !== 'ptc') return ''
+        if (this.directToolsUnderRestriction(context.scope).length === 0) return PTC_ONLY_INSTRUCTION
+        return 'Call the structured tools offered directly when possible. Raw programs require full read-only enforcement.'
+      },
     }
   }
 
@@ -954,8 +1153,12 @@ export class ToolRuntime extends Service {
         if (directories === undefined) throw new Error('dsh-tools: run_code with an Agent requires workingDirectory')
         return directories.ensure(exec.agent, exec.signal)
       },
-      requireRuntime: () => this.requirePtcRuntime(this.defaultMode),
+      requireRuntime: () => this.requirePtcRuntime('ptc'),
       peekApprover: () => this.ctx.get('approval'),
+      requiresReadOnlyProcess: (exec) => {
+        const policy = this.ctx.get('sandboxPolicy')
+        return typeof policy?.requiresReadOnlyProcess === 'function' && policy.requiresReadOnlyProcess(exec.agent?.session)
+      },
       resolveSandboxPolicy: (exec) => {
         const policy = this.ctx.get('sandboxPolicy')
         if (policy === undefined) throw new Error('dsh-tools: confined PTC runtime requires sandboxPolicy')
@@ -1012,6 +1215,13 @@ export class ToolRuntime extends Service {
     return dispose
   }
 
+  private directToolsUnderRestriction(scope?: ScopeKey): readonly string[] {
+    if (scope === undefined || !('session' in scope) || typeof scope.session !== 'object' || scope.session === null) return []
+    const policy = this.ctx.get('sandboxPolicy')
+    return typeof policy?.directToolsUnderProcessRestriction === 'function'
+      ? policy.directToolsUnderProcessRestriction(scope.session as Session) : []
+  }
+
   /**
    * Build one scope's wire schemas and names for prompt-order validation.
    * Restrictions do not make known tools invalid, but a mode collapse does.
@@ -1030,9 +1240,10 @@ export class ToolRuntime extends Service {
     // language with no SDK renderer.
     this.requirePtcRuntime(mode)
     const schemas = [...view.visible.values()].map(definition => this.schemaOf(definition, false))
+    const permitted = new Set([RUN_CODE_NAME, ...this.directToolsUnderRestriction(scope)])
     return {
-      schemas: schemas.filter(schema => schema.name === RUN_CODE_NAME),
-      knownNames: [RUN_CODE_NAME],
+      schemas: schemas.filter(schema => permitted.has(schema.name)),
+      knownNames: [RUN_CODE_NAME, ...[...view.knownNames].filter(name => name !== RUN_CODE_NAME && permitted.has(name))],
     }
   }
 
@@ -1139,26 +1350,62 @@ export class ToolRuntime extends Service {
    * denied. The exact effect disposer is returned for ordered ownership and
    * HMR cleanup.
    * @param guard - synchronous check; a returned string denies the execution.
+   * @param options - request checks immediately before the body and/or an output write.
    * @returns the exact disposer that unregisters the guard.
    */
-  guard(guard: ToolGuard): () => void {
+  guard(guard: ToolGuard, options?: { readonly recheckAtDispatch?: boolean; readonly recheckBeforeOutput?: boolean }): () => void {
     return this.layers.effect(
       this.ctx,
-      layer => layer.guards.append(guard),
+      layer => layer.guards.append({
+        guard, recheckAtDispatch: options?.recheckAtDispatch === true,
+        recheckBeforeOutput: options?.recheckBeforeOutput === true,
+      }),
       { label: 'tools.guard()', notify: false },
     )
   }
 
   /** First monotonic denial from the global then the scope chain's guard layers, farthest first. */
-  private guardReason(exec: ToolExecution): string | undefined {
-    const globalReason = this.layers.global.guardReason(exec)
+  private guardReason(exec: ToolExecution, definition: ToolDefinition | undefined, stage: 'initial' | 'dispatch' | 'output' = 'initial'): string | undefined {
+    const globalReason = this.layers.global.guardReason(exec, definition, stage)
     if (globalReason !== undefined) return globalReason
     if (exec.agent === undefined) return undefined
     for (const layer of this.layers.chainLayers(exec.agent)) {
-      const reason = layer.guardReason(exec)
+      const reason = layer.guardReason(exec, definition, stage)
       if (reason !== undefined) return reason
     }
     return undefined
+  }
+
+  /**
+   * Restrict this registry-minted execution to read-only effects for its remaining lifetime.
+   * @param exec - the live registry-minted execution to restrict; a finished execution is rejected.
+   */
+  markReadOnly(exec: ToolExecution): void {
+    if (!this.cancellationStates.has(exec as ToolRunContext)) throw new Error('read-only restriction requires a live tool execution')
+    this.readOnlyExecutions.add(exec)
+  }
+
+  /**
+   * Recheck opted-in Host policies before an output write; restriction is monotonic.
+   * @param exec - the live execution whose read-only status is rechecked.
+   * @returns Whether the execution is restricted or its Host output policy denies the write.
+   * A settled execution or an allowed write returns false.
+   */
+  isReadOnly(exec: ToolExecution): boolean {
+    if (this.readOnlyExecutions.has(exec)) return true
+    if (!this.cancellationStates.has(exec as ToolRunContext)) return false
+    if (this.checkingReadOnlyOutput.has(exec)) return true
+    this.checkingReadOnlyOutput.add(exec)
+    try {
+      const definition = this.resolveExecution(exec.name, exec.agent, exec.parent !== undefined)
+      if (this.guardReason(exec, definition, 'output') !== undefined) this.readOnlyExecutions.add(exec)
+    } catch (error) {
+      this.readOnlyExecutions.add(exec)
+      throw error
+    } finally {
+      this.checkingReadOnlyOutput.delete(exec)
+    }
+    return this.readOnlyExecutions.has(exec)
   }
 
   /**
@@ -1260,6 +1507,18 @@ export class ToolRuntime extends Service {
   }
 
   /**
+   * Compute fuzzy suggestions exclusively from tools currently visible and
+   * callable in `scope` so restricted or other-agent tools are never leaked.
+   */
+  private suggestVisibleTools(name: string, scope: ScopeKey | undefined, nested: boolean): string[] {
+    const visibleNames: string[] = []
+    for (const candidate of this.view(scope).visible.keys()) {
+      if (!this.collapses(candidate, scope, nested)) visibleNames.push(candidate)
+    }
+    return suggestSimilarToolNames(name, visibleNames)
+  }
+
+  /**
    * Project visible definitions onto the allowlisted model-facing schema fields,
    * excluding execution and presentation callbacks.
    * @param scope - the viewing scope (the agent); omitted = the global view.
@@ -1358,6 +1617,7 @@ export class ToolRuntime extends Service {
    */
   private collapses(name: string, scope: ScopeKey | undefined, nested: boolean): boolean {
     return !nested && this.modeFor(scope) === 'ptc' && name !== RUN_CODE_NAME
+      && !this.directToolsUnderRestriction(scope).includes(name)
   }
 
   /**
@@ -1524,7 +1784,10 @@ export class ToolRuntime extends Service {
       if (decision.kind === 'cancel') {
         return await next({ kind: 'post-result', exec, result: toolAbortedBeforeDispatchResult() })
       }
-      const denialReason = decision.kind === 'allow' ? this.guardReason(exec) : decision.reason
+      const definition = this.resolveExecution(exec.name, exec.agent, exec.parent !== undefined)
+      const execute = definition === undefined ? undefined : toolBody(definition)
+      const planAccess = definition?.planAccess
+      const denialReason = decision.kind === 'allow' ? this.guardReason(exec, definition) : decision.reason
       const denialInfo = decision.kind === 'deny' ? decision.info : undefined
       if (denialReason !== undefined) {
         return await next({
@@ -1539,6 +1802,13 @@ export class ToolRuntime extends Service {
       }
       if (this.callerCancelled(exec)) {
         return await next({ kind: 'post-result', exec, result: toolAbortedBeforeDispatchResult() })
+      }
+      if (this.readOnlyExecutions.has(exec)) {
+        if (definition !== this.resolveExecution(exec.name, exec.agent, exec.parent !== undefined)
+          || definition?.execute !== execute || definition?.planAccess !== planAccess) {
+          throw new Error(`tool "${exec.name}" changed while its execution was being authorized`)
+        }
+        this.admittedDefinitions.set(exec, { definition, execute, planAccess })
       }
       return await next({ kind: 'dispatch', exec })
     } catch (error: unknown) {
@@ -1584,7 +1854,26 @@ export class ToolRuntime extends Service {
     exec.signal = signal
     try {
       const tool = this.resolveExecution(exec.name, exec.agent, exec.parent !== undefined)
-      if (!tool) throw new ToolNotFoundError(exec.name)
+      if (!tool) {
+        throw new ToolNotFoundError(
+          exec.name,
+          undefined,
+          this.suggestVisibleTools(exec.name, exec.agent, exec.parent !== undefined),
+        )
+      }
+      const admitted = this.admittedDefinitions.get(exec)
+      if (admitted !== undefined && (admitted.definition !== tool
+        || admitted.execute !== tool.execute || admitted.planAccess !== tool.planAccess)) {
+        throw new Error(`tool "${exec.name}" changed after its execution was authorized`)
+      }
+      const execute = toolBody(tool)
+      const planAccess = tool.planAccess
+      const denial = this.guardReason(exec, tool, 'dispatch')
+      if (denial !== undefined) throw new Error(denial)
+      if (this.readOnlyExecutions.has(exec) && (tool !== this.resolveExecution(exec.name, exec.agent, exec.parent !== undefined)
+        || execute !== tool.execute || planAccess !== tool.planAccess)) {
+        throw new Error(`tool "${exec.name}" changed during its final execution check`)
+      }
       state.bodyInvoked = true
       const returned = await tool.execute(exec.arguments, exec)
       const result = this.createSuccessResult(exec, tool, returned)
@@ -1813,7 +2102,13 @@ export class ToolRuntime extends Service {
         throw new TypeError('tools/post-execute cannot replace the value of a failed result')
       }
       const tool = this.resolveExecution(exec.name, exec.agent, exec.parent !== undefined)
-      if (tool === undefined) throw new ToolNotFoundError(exec.name)
+      if (tool === undefined) {
+        throw new ToolNotFoundError(
+          exec.name,
+          undefined,
+          this.suggestVisibleTools(exec.name, exec.agent, exec.parent !== undefined),
+        )
+      }
       const replaced = this.createSuccessResult(exec, tool, decision.value)
       return this.markCanonical(exec, {
         ...replaced,
@@ -1882,7 +2177,13 @@ export class ToolRuntime extends Service {
       })
     }
     const tool = this.resolveExecution(exec.name, exec.agent, exec.parent !== undefined)
-    if (tool === undefined) throw new ToolNotFoundError(exec.name)
+    if (tool === undefined) {
+      throw new ToolNotFoundError(
+        exec.name,
+        undefined,
+        this.suggestVisibleTools(exec.name, exec.agent, exec.parent !== undefined),
+      )
+    }
     const normalized = this.createSuccessResult(exec, tool, result.value)
     return this.markCanonical(exec, {
       ...normalized,

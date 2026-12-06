@@ -37,6 +37,15 @@
     },
     {
       "path": "../../typert/protocol"
+    },
+    {
+      "path": "../../api/gateway/tsconfig.host.json"
+    },
+    {
+      "path": "../../subagent/subagent"
+    },
+    {
+      "path": "../../jobs/jobs"
     }
   ]
 }

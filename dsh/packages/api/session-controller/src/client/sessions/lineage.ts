@@ -19,6 +19,8 @@ export interface SessionListEntry {
   title?: string
   updatedAt: number
   running: boolean
+  /** Count of actively progressing owned background subagents when greater than zero. */
+  activeSubagentCount?: number
   /**
    * New Session presentation and reuse eligibility, reconciled with
    * `sessionListMetadata`; lists hide blank sessions (filtering stays with the consumer).

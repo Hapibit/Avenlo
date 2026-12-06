@@ -123,7 +123,7 @@ kind: "package-reference"
 ##### 工作流指导
 
 ```markdown
-Use the <toolName> tool ONLY when the user explicitly asks for a workflow or for large multi-agent orchestration: you write a JavaScript script (the tool description documents the exact format) that fans work out across many subagents with phases and structured results. For one or two delegations, prefer plain subagent calls. Preserve each expected input's identity and compare expected and returned outcomes before filtering or aggregation. In pipelines, check each stage: a failed agent() returns null that can pass to later stages. Retain that failure for its input unless recovery is verified. Return successful, failed, and missing items separately where known; treat null as unresolved when its meaning is uncertain and report failed or unresolved items. Avoid filter(Boolean), which can also discard valid falsy values. Do not claim complete coverage while items remain unresolved.
+Use the <toolName> tool ONLY when the user explicitly requests a workflow or large multi-agent orchestration (for one or two delegations, prefer plain subagent calls). Preserve input identities across stages, distinguish resolved from unresolved or null results before aggregating, and never claim complete coverage while items remain unresolved.
 ```
 
 #### Token 影响

@@ -12,12 +12,22 @@ import type {
   AgentOptions,
   AgentStatus,
   CancelOptions,
+  EphemeralGenerationInput,
   InboxTarget,
   PreStepDecision,
   RequestErrorAction,
 } from '@deepseek-ai/dsh-agent'
 import { agentEvents, assembleContextFor } from '@deepseek-ai/dsh-agent'
-import type { GenerateOptions, LlmCallConfig, Message, MessageId, PreparedLlmCall } from '@deepseek-ai/dsh-llm'
+import type {
+  ConfigureCall,
+  GenerateOptions,
+  LlmCallConfig,
+  LlmResolvedModelInfo,
+  Message,
+  MessageId,
+  PreparedLlmCall,
+  ReasoningEffortId,
+} from '@deepseek-ai/dsh-llm'
 import {
   LlmError,
   createAssistantMessage,
@@ -39,6 +49,38 @@ import { RuntimeContextProjection } from './runtime-context.ts'
 import { AssistantStreamAttempt } from './assistant-stream.ts'
 import { SystemPromptProjection } from './runtime-context.ts'
 import { executeToolCalls } from './tool-calls.ts'
+
+const EPHEMERAL_INITIAL_OUTPUT_TOKENS = 128
+const EPHEMERAL_MAX_OUTPUT_TOKENS = 2048
+const MAX_PENDING_USER_TEXT_CHARS = 400
+const LOW_REASONING_EFFORT_ORDER = ['off', 'none', 'minimal', 'low'] as const
+
+/** Pick the lowest selectable reasoning effort advertised by the target model. */
+function pickLowReasoningEffort(modelInfo: Readonly<LlmResolvedModelInfo>): ReasoningEffortId | undefined {
+  const efforts = modelInfo.reasoning?.efforts
+  if (efforts === undefined || efforts.length === 0) return undefined
+  for (const preferred of LOW_REASONING_EFFORT_ORDER) {
+    const match = efforts.find(effort => effort.id === preferred)
+    if (match !== undefined) return match.id
+  }
+  return efforts[0]?.id
+}
+
+function extractPendingUserTexts(messages: readonly UserMessage[]): readonly string[] {
+  const texts: string[] = []
+  for (const message of messages) {
+    if (message.source.kind !== 'user') continue
+    let value = ''
+    for (const block of message.content) {
+      if (block.type !== 'text') continue
+      value += block.text.slice(0, MAX_PENDING_USER_TEXT_CHARS - value.length)
+      if (value.length >= MAX_PENDING_USER_TEXT_CHARS) break
+    }
+    const trimmed = value.trim()
+    if (trimmed.length > 0) texts.push(trimmed)
+  }
+  return texts
+}
 
 type Phase =
   | { kind: 'idle'; lastTurn: number }
@@ -166,44 +208,108 @@ export class ReactLoopAgent implements Agent {
     }
   }
 
-  async tryGenerateEphemeral(input: { prompt: string; signal: AbortSignal }): Promise<{ kind: 'text'; text: string } | { kind: 'unavailable' }> {
+  async tryGenerateEphemeral(input: EphemeralGenerationInput): Promise<{ kind: 'text'; text: string } | { kind: 'unavailable' }> {
     if (this.phase.kind !== 'idle' || this.inbox.hasPending || this.ephemeralAbort || input.signal.aborted || !input.prompt.trim() || input.prompt.length > 8000) return { kind: 'unavailable' }
+    const { maxOutputTokens } = input
+    if (maxOutputTokens !== undefined && (
+      !Number.isInteger(maxOutputTokens) || maxOutputTokens < 1 || maxOutputTokens > EPHEMERAL_MAX_OUTPUT_TOKENS
+    )) return { kind: 'unavailable' }
+    const budgets = maxOutputTokens === undefined
+      ? [EPHEMERAL_INITIAL_OUTPUT_TOKENS, EPHEMERAL_MAX_OUTPUT_TOKENS]
+      : [maxOutputTokens]
     const lastTurn = this.phase.lastTurn
     const abort = new AbortController()
     this.ephemeralAbort = abort
-    const timeout = setTimeout(() => abort.abort(), 30_000)
+    const timeout = setTimeout(() => { abort.abort() }, 30_000)
+    const release = (): void => {
+      clearTimeout(timeout)
+      if (this.ephemeralAbort === abort) this.ephemeralAbort = undefined
+    }
     const signal = AbortSignal.any([abort.signal, input.signal])
+    const available = () => !signal.aborted && this.phase.kind === 'idle' && !this.inbox.hasPending
     const work = (async (): Promise<{ kind: 'text'; text: string } | { kind: 'unavailable' }> => {
       try {
-        const { config, preparedCall } = await this.prepareRequest(lastTurn, 0, signal, 128)
-        if (!preparedCall?.streamEphemeral || signal.aborted) return { kind: 'unavailable' }
-        let text = ''
-        let finished = false
-        for await (const chunk of preparedCall.streamEphemeral({ ...config, messages: [{ role: 'user', content: [{ type: 'text', text: input.prompt }] }], signal })) {
-          if (signal.aborted) return { kind: 'unavailable' }
-          if (chunk.type === 'block-start' && chunk.blockType !== 'text' && chunk.blockType !== 'reasoning') return { kind: 'unavailable' }
-          if (chunk.type === 'text-delta') text += chunk.text
-          if (text.length > 2000) return { kind: 'unavailable' }
-          if (chunk.type === 'finish') finished = chunk.reason.kind === 'stop'
+        const assembleContext = input.includeSystemContext === true
+          ? { ...assembleContextFor(this, signal), readonly: true }
+          : undefined
+        const assembly = assembleContext === undefined ? undefined : await this.loopCtx.systemPrompt.assemble(assembleContext)
+        if (!available()) return { kind: 'unavailable' }
+        let firstConfig: LlmCallConfig | undefined
+        // The default budget can expand after reasoning exhausts it. Both attempts share the original timeout.
+        for (const budget of budgets) {
+          const { config, preparedCall } = await this.prepareRequest(
+            lastTurn,
+            0,
+            signal,
+            budget,
+            input.preferLowReasoning !== false,
+          )
+          if (!preparedCall?.streamEphemeral || !available()) {
+            return { kind: 'unavailable' }
+          }
+          if (firstConfig === undefined) {
+            firstConfig = config
+          } else if (config.provider !== firstConfig.provider || config.model !== firstConfig.model
+            || (config.maxTokens ?? budget) <= (firstConfig.maxTokens ?? EPHEMERAL_INITIAL_OUTPUT_TOKENS)) {
+            return { kind: 'unavailable' }
+          }
+          let system: string | undefined
+          let userText = input.prompt
+          if (assembly !== undefined && assembleContext !== undefined) {
+            const currentContext = this.loopCtx.systemPrompt.refreshContext(assembly, assembleContext)
+            const renderedPrompt = renderPrompt(currentContext)
+            if (renderedPrompt.length > 0) system = renderedPrompt
+            const runtimeContext = joinContextSections(renderContextSections(currentContext))
+            if (runtimeContext.length > 0) userText = `${runtimeContext}\n\n${input.prompt}`
+          }
+          const messages: GenerateOptions['messages'] = [{ role: 'user', content: [{ type: 'text', text: userText }] }]
+          let text = ''
+          let sawReasoning = false
+          let finish: 'stop' | 'max-tokens' | undefined
+          for await (const chunk of preparedCall.streamEphemeral({
+            ...config,
+            ...(system === undefined ? {} : { system }),
+            messages,
+            signal,
+          })) {
+            if (!available()) return { kind: 'unavailable' }
+            if (chunk.type === 'block-start') {
+              if (chunk.blockType === 'reasoning') sawReasoning = true
+              else if (chunk.blockType !== 'text') return { kind: 'unavailable' }
+            }
+            if (chunk.type === 'text-delta') text += chunk.text
+            if (text.length > 2000) return { kind: 'unavailable' }
+            if (chunk.type === 'finish') {
+              const kind = chunk.reason.kind
+              finish = kind === 'stop' || kind === 'max-tokens' ? kind : undefined
+            }
+          }
+          const answer = text.trim()
+          if (!available()) return { kind: 'unavailable' }
+          if (finish === 'stop' && answer) return { kind: 'text', text: answer }
+          if (finish !== 'max-tokens' || !sawReasoning) break
         }
-        return finished && text.trim() && !signal.aborted ? { kind: 'text', text: text.trim() } : { kind: 'unavailable' }
-      } catch {
+        return { kind: 'unavailable' }
+      } catch (_error) {
+        // Transient generation degrades to unavailable without disturbing foreground Session state.
         return { kind: 'unavailable' }
       } finally {
-        clearTimeout(timeout)
-        if (this.ephemeralAbort === abort) this.ephemeralAbort = undefined
+        release()
       }
     })()
-    let onAbort: (() => void) | undefined
+    let onAbort!: () => void
     const canceled = new Promise<{ kind: 'unavailable' }>((resolve) => {
-      onAbort = () => resolve({ kind: 'unavailable' })
+      onAbort = () => {
+        release()
+        resolve({ kind: 'unavailable' })
+      }
       if (signal.aborted) onAbort()
       else signal.addEventListener('abort', onAbort, { once: true })
     })
     try {
       return await Promise.race([work, canceled])
     } finally {
-      if (onAbort) signal.removeEventListener('abort', onAbort)
+      signal.removeEventListener('abort', onAbort)
     }
   }
 
@@ -313,7 +419,8 @@ export class ReactLoopAgent implements Agent {
   async whenIdle(): Promise<void> {
     let activity: Promise<void>
     do {
-      await (activity = this.activityDone)
+      activity = this.activityDone
+      await activity
     } while (activity !== this.activityDone)
   }
 
@@ -399,7 +506,11 @@ export class ReactLoopAgent implements Agent {
     const signal = this.phase.abort.signal
     const wakesBeforeClaim = new Map(this.pendingWakes)
     const claimed = this.inbox.claim(target, position.turn)
-    const assembly = await this.loopCtx.systemPrompt.assemble(assembleContextFor(this, signal))
+    const pendingUserTexts = extractPendingUserTexts(claimed)
+    const assembly = await this.loopCtx.systemPrompt.assemble({
+      ...assembleContextFor(this, signal),
+      ...(pendingUserTexts.length > 0 ? { pendingUserTexts } : {}),
+    })
     signal.throwIfAborted()
     const decision = await this.dispatch.waterfall(
       'agent/pre-step', { messages: claimed, ...position, signal },
@@ -461,7 +572,7 @@ export class ReactLoopAgent implements Agent {
         // still owns the initial turn boundary, but it spends no model call.
         if (phase.step === 0 && decision.messages.length === 0) {
           turnEnds = { kind: 'completed' }
-          return false
+          break
         }
         signal.throwIfAborted()
         this.session.append('step/start', { turn, step })
@@ -544,7 +655,11 @@ export class ReactLoopAgent implements Agent {
     let firstAttempt = true
     while (true) {
       const { config, preparedCall } = await this.prepareRequest(turn, step, signal)
-      const currentContext = this.loopCtx.systemPrompt.refreshContext(assembly, assembleContextFor(this, signal))
+      const pendingUserTexts = firstAttempt ? extractPendingUserTexts(decision.messages) : []
+      const currentContext = this.loopCtx.systemPrompt.refreshContext(assembly, {
+        ...assembleContextFor(this, signal),
+        ...(pendingUserTexts.length > 0 ? { pendingUserTexts } : {}),
+      })
       const sections = renderContextSections(currentContext)
       const context = this.runtimeContext.project(joinContextSections(sections), sections)
       signal.throwIfAborted()
@@ -702,6 +817,7 @@ export class ReactLoopAgent implements Agent {
     step: number,
     signal: AbortSignal,
     maxOutputTokens?: number,
+    preferLowReasoning?: boolean,
   ): Promise<{ config: LlmCallConfig; preparedCall?: PreparedLlmCall }> {
     const { session } = this
 
@@ -732,14 +848,22 @@ export class ReactLoopAgent implements Agent {
       () => Promise.resolve(seedConfig),
     )
     signal.throwIfAborted()
-    if (maxOutputTokens !== undefined) proposedConfig = { ...proposedConfig, maxTokens: Math.min(proposedConfig.maxTokens ?? maxOutputTokens, maxOutputTokens) }
+    if (maxOutputTokens !== undefined) {
+      proposedConfig = { ...proposedConfig, maxTokens: Math.min(proposedConfig.maxTokens ?? maxOutputTokens, maxOutputTokens) }
+    }
     if (!proposedConfig.provider || !proposedConfig.model) {
       throw new Error(`agent "${this.id}" has no provider/model: set AgentOptions.provider and AgentOptions.model or supply both via the agent/request waterfall`)
     }
+    const configure: ConfigureCall | undefined = preferLowReasoning === true
+      ? (controls, modelInfo) => {
+        const lowEffort = pickLowReasoningEffort(modelInfo)
+        return lowEffort === undefined ? { ...controls } : { ...controls, reasoningEffort: lowEffort }
+      }
+      : undefined
     let config: LlmCallConfig
     let preparedCall: PreparedLlmCall | undefined
     try {
-      preparedCall = await this.loopCtx.llm.prepareCall(proposedConfig, signal)
+      preparedCall = await this.loopCtx.llm.prepareCall(proposedConfig, signal, configure)
       config = preparedCall.config
     } catch (error: unknown) {
       // Middleware may serve an unregistered route; terminal dispatch still requires an adapter.
@@ -823,16 +947,15 @@ export class ReactLoopAgent implements Agent {
 
     // canonicalHeader is shallow; append logs a detached snapshot, not these local values.
     deepFreeze(header)
-    // Only the newest runtime-context snapshot describes current state; earlier
-    // snapshots remain in the Session log but must not replay stale values.
-    const derivedMessages = session.deriveMessages()
-    const latestRuntimeContext = derivedMessages.findLastIndex(
-      message => message.source?.kind === 'runtime-context',
-    )
-    const boundaryMessages = latestRuntimeContext < 0
-      ? derivedMessages
-      : derivedMessages.filter((message, index) => message.source?.kind !== 'runtime-context'
-        || index === latestRuntimeContext)
+    // Delegated subagent forks omit inherited parent runtime-context snapshots so
+    // non-inheritable parent runtime facts do not re-enter the subagent request.
+    // Main sessions and user forks keep their snapshots append-only to preserve
+    // the conversation KV prefix cache across dynamic state changes.
+    const surfaceMessages = session.deriveSurfaceMessages()
+    const isSubagent = session.header.origin === 'subagent'
+    const boundaryMessages = surfaceMessages.filter(entry => entry.message.source.kind !== 'runtime-context'
+      || !isSubagent
+      || entry.seq >= session.inheritedEventCount).map(entry => entry.message)
     for (const message of boundaryMessages) {
       if (this.frozenMessages.has(message)) continue
       deepFreeze(message)
