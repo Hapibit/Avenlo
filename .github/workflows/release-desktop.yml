@@ -15,7 +15,12 @@ on:
         default: full
         required: true
       release_tag:
-        description: 'Optional GitHub Release tag (e.g. v1.0.0) to attach the built .exe and SHA256SUMS.txt'
+        description: 'Optional GitHub Release tag (e.g. v1.0.0) to attach the built .exe and SHA256SUMS'
+        type: string
+        default: ''
+        required: false
+      asset_name:
+        description: 'Optional clean .exe filename for Release upload (e.g. Avenlo-1.0-Setup.exe)'
         type: string
         default: ''
         required: false
@@ -24,7 +29,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.ocr_mode || 'full' }}
   cancel-in-progress: false
 
 env:
@@ -76,13 +81,18 @@ jobs:
           pnpm run package:desktop:win:x64:unsigned
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Stage installer and compute SHA256SUMS.txt
+      - name: Stage installer and compute SHA256SUMS
         env:
           INPUT_OCR_MODE: ${{ inputs.ocr_mode || 'full' }}
+          INPUT_ASSET_NAME: ${{ inputs.asset_name }}
         run: |
           $artifactDir = 'apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts'
           $stagingDir = 'release-staging'
           $ocrMode = if ($env:INPUT_OCR_MODE) { $env:INPUT_OCR_MODE } else { 'full' }
+          $assetName = if ($env:INPUT_ASSET_NAME) { $env:INPUT_ASSET_NAME.Trim() } else { '' }
+          if ($assetName -ne '' -and $assetName -notmatch '^[A-Za-z0-9._-]+\.exe$') {
+            throw "Invalid asset_name: '$assetName'"
+          }
 
           New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
           $installers = @(Get-ChildItem -Path $artifactDir -File -Filter '*.exe' | Sort-Object Name)
@@ -92,7 +102,9 @@ jobs:
 
           $checksumLines = @()
           foreach ($exe in $installers) {
-            $destName = if ($ocrMode -eq 'lite') {
+            $destName = if ($assetName -ne '' -and $installers.Count -eq 1) {
+              $assetName
+            } elseif ($ocrMode -eq 'lite') {
               "$($exe.BaseName)-lite$($exe.Extension)"
             } else {
               $exe.Name
@@ -103,7 +115,8 @@ jobs:
             $checksumLines += "$hash  $destName"
           }
 
-          $checksumPath = Join-Path (Resolve-Path $stagingDir).Path 'SHA256SUMS.txt'
+          $checksumFile = if ($ocrMode -eq 'lite') { 'SHA256SUMS-lite.txt' } else { 'SHA256SUMS.txt' }
+          $checksumPath = Join-Path (Resolve-Path $stagingDir).Path $checksumFile
           [IO.File]::WriteAllText(
             $checksumPath,
             ($checksumLines -join "`n") + "`n",
