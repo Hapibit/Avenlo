@@ -2,10 +2,12 @@
 import { useEffect, useRef } from 'react'
 import { Button, Checkbox, Input } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
-import type { PetProfile, PetView } from '@deepseek-ai/dsh-avenlo-pet/types'
+import type { PetOrganizeUserRules, PetProfile, PetView } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { NS, PetKey } from './locales.ts'
 import { usePetDraft } from './PetAppearanceSection.tsx'
+import { PetOrganizerRulesSection } from './PetOrganizerRulesSection.tsx'
 import { PetSelectMenu } from './PetSelectMenu.tsx'
+import type { PetPageInjected } from './types.ts'
 import css from './PetPage.module.css'
 
 /** Four-tier companion vibe preset supported by PetPage and `avenloPetUi.setProactiveSettings`. */
@@ -21,6 +23,7 @@ export interface PetProactiveSettingsSummary {
   readonly voiceHotkey?: string | undefined
   readonly desktopWatchEnabled?: boolean | undefined
   readonly warehouseDir?: string | undefined
+  readonly organizeRules?: PetOrganizeUserRules | undefined
   readonly edgePeekEnabled?: boolean | undefined
   readonly windowSupervisorEnabled?: boolean | undefined
   readonly dailyTurnsUsed: number
@@ -38,6 +41,7 @@ export interface ConfirmedProactiveSettingsPatch {
   readonly voiceHotkey?: string | undefined
   readonly desktopWatchEnabled?: boolean | undefined
   readonly warehouseDir?: string | undefined
+  readonly organizeRules?: PetOrganizeUserRules | undefined
   readonly edgePeekEnabled?: boolean | undefined
   readonly windowSupervisorEnabled?: boolean | undefined
 }
@@ -56,6 +60,7 @@ export interface PetProactiveProfileFields {
   desktopInteraction?: {
     desktopWatchEnabled?: boolean | undefined
     warehouseDir?: string | undefined
+    organizeRules?: PetOrganizeUserRules | undefined
     edgePeekEnabled?: boolean | undefined
     windowSupervisorEnabled?: boolean | undefined
   } | undefined
@@ -126,6 +131,7 @@ export interface PetProactiveSectionProps {
       readonly voiceHotkey?: string | undefined
       readonly desktopWatchEnabled?: boolean | undefined
       readonly warehouseDir?: string | undefined
+      readonly organizeRules?: PetOrganizeUserRules | undefined
       readonly edgePeekEnabled?: boolean | undefined
       readonly windowSupervisorEnabled?: boolean | undefined
       readonly dailyMaxTurns?: number | undefined
@@ -133,6 +139,7 @@ export interface PetProactiveSectionProps {
     },
     signal: AbortSignal,
   ) => Promise<PetProactiveSettingsSummary>) | undefined
+  readonly previewOrganizeFiles?: PetPageInjected['previewOrganizeFiles'] | undefined
 }
 
 export function applyConfirmedProactiveToProfile(
@@ -152,12 +159,14 @@ export function applyConfirmedProactiveToProfile(
   const existingDesktop = profile.desktopInteraction
   const hasDesktopPatch = patch.desktopWatchEnabled !== undefined
     || patch.warehouseDir !== undefined
+    || patch.organizeRules !== undefined
     || patch.edgePeekEnabled !== undefined
     || patch.windowSupervisorEnabled !== undefined
   const nextDesktopInteraction = {
     ...(existingDesktop ?? {}),
     ...(patch.desktopWatchEnabled === undefined ? {} : { desktopWatchEnabled: patch.desktopWatchEnabled }),
     ...(patch.warehouseDir === undefined ? {} : { warehouseDir: patch.warehouseDir }),
+    ...(patch.organizeRules === undefined ? {} : { organizeRules: patch.organizeRules }),
     ...(patch.edgePeekEnabled === undefined ? {} : { edgePeekEnabled: patch.edgePeekEnabled }),
     ...(patch.windowSupervisorEnabled === undefined ? {} : { windowSupervisorEnabled: patch.windowSupervisorEnabled }),
   }
@@ -208,6 +217,7 @@ export function PetProactiveSection({
   run,
   onProactiveSettingsConfirmed,
   setProactiveSettings,
+  previewOrganizeFiles,
 }: PetProactiveSectionProps): React.JSX.Element {
   const [minDraft, setMinDraft] = usePetDraft<string | null>(petId, null)
   const [maxDraft, setMaxDraft] = usePetDraft<string | null>(petId, null)
@@ -231,7 +241,7 @@ export function PetProactiveSection({
     }, 'whisperSaved', 'whisper')
   }
 
-  const saveProactivePreference = (
+  const saveProactivePreferenceAsync = (
     profile: PetProactiveProfileFields,
     rpcPatch: {
       readonly enabled?: boolean | undefined
@@ -241,65 +251,77 @@ export function PetProactiveSection({
       readonly voiceHotkey?: string | undefined
       readonly desktopWatchEnabled?: boolean | undefined
       readonly warehouseDir?: string | undefined
+      readonly organizeRules?: PetOrganizeUserRules | undefined
       readonly edgePeekEnabled?: boolean | undefined
       readonly windowSupervisorEnabled?: boolean | undefined
     },
     onSuccess?: () => void,
-  ): void => {
-    void run(async (signal) => {
-      if (setProactiveSettings !== undefined) {
-        const summary = await setProactiveSettings({ petId, ...rpcPatch }, signal)
-        if (!summary.ok) {
-          throw new Error('pet: proactive settings update rejected')
-        }
-        signal.throwIfAborted()
-        const confirmedPatch: ConfirmedProactiveSettingsPatch = {
-          ...(summary.enabled !== undefined
-            ? { enabled: summary.enabled }
-            : rpcPatch.enabled === undefined ? {} : { enabled: rpcPatch.enabled }),
-          ...(summary.vibePreset !== undefined
-            ? { vibePreset: summary.vibePreset }
-            : rpcPatch.vibePreset === undefined ? {} : { vibePreset: rpcPatch.vibePreset }),
-          ...(summary.ambientSightEnabled !== undefined
-            ? { ambientSightEnabled: summary.ambientSightEnabled }
-            : rpcPatch.ambientSightEnabled === undefined ? {} : { ambientSightEnabled: rpcPatch.ambientSightEnabled }),
-          ...(summary.voiceEnabled !== undefined
-            ? { voiceEnabled: summary.voiceEnabled }
-            : rpcPatch.voiceEnabled === undefined ? {} : { voiceEnabled: rpcPatch.voiceEnabled }),
-          ...(summary.voiceHotkey !== undefined
-            ? { voiceHotkey: summary.voiceHotkey }
-            : rpcPatch.voiceHotkey === undefined ? {} : { voiceHotkey: rpcPatch.voiceHotkey }),
-          ...(summary.desktopWatchEnabled !== undefined
-            ? { desktopWatchEnabled: summary.desktopWatchEnabled }
-            : rpcPatch.desktopWatchEnabled === undefined ? {} : { desktopWatchEnabled: rpcPatch.desktopWatchEnabled }),
-          ...(summary.warehouseDir !== undefined
-            ? { warehouseDir: summary.warehouseDir }
-            : rpcPatch.warehouseDir === undefined ? {} : { warehouseDir: rpcPatch.warehouseDir }),
-          ...(summary.edgePeekEnabled !== undefined
-            ? { edgePeekEnabled: summary.edgePeekEnabled }
-            : rpcPatch.edgePeekEnabled === undefined ? {} : { edgePeekEnabled: rpcPatch.edgePeekEnabled }),
-          ...(summary.windowSupervisorEnabled !== undefined
-            ? { windowSupervisorEnabled: summary.windowSupervisorEnabled }
-            : rpcPatch.windowSupervisorEnabled === undefined ? {} : { windowSupervisorEnabled: rpcPatch.windowSupervisorEnabled }),
-        }
-        onProactiveSettingsConfirmed?.(confirmedPatch)
-        if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent(PROACTIVE_SYNC_EVENT, { detail: { petId, source: 'pet-settings', ...confirmedPatch } }))
-        }
-        onSuccess?.()
-        return
+    successKey: PetKey = 'proactiveSaved',
+  ): Promise<boolean> => run(async (signal) => {
+    if (setProactiveSettings !== undefined) {
+      const summary = await setProactiveSettings({ petId, ...rpcPatch }, signal)
+      if (!summary.ok) {
+        throw new Error('pet: proactive settings update rejected')
       }
-      const profileUpdate: Partial<PetProfile> = profile as Partial<PetProfile>
-      const revision = await writeProfile(profileUpdate, data.revision, signal)
+      signal.throwIfAborted()
+      const confirmedPatch: ConfirmedProactiveSettingsPatch = {
+        ...(summary.enabled !== undefined
+          ? { enabled: summary.enabled }
+          : rpcPatch.enabled === undefined ? {} : { enabled: rpcPatch.enabled }),
+        ...(summary.vibePreset !== undefined
+          ? { vibePreset: summary.vibePreset }
+          : rpcPatch.vibePreset === undefined ? {} : { vibePreset: rpcPatch.vibePreset }),
+        ...(summary.ambientSightEnabled !== undefined
+          ? { ambientSightEnabled: summary.ambientSightEnabled }
+          : rpcPatch.ambientSightEnabled === undefined ? {} : { ambientSightEnabled: rpcPatch.ambientSightEnabled }),
+        ...(summary.voiceEnabled !== undefined
+          ? { voiceEnabled: summary.voiceEnabled }
+          : rpcPatch.voiceEnabled === undefined ? {} : { voiceEnabled: rpcPatch.voiceEnabled }),
+        ...(summary.voiceHotkey !== undefined
+          ? { voiceHotkey: summary.voiceHotkey }
+          : rpcPatch.voiceHotkey === undefined ? {} : { voiceHotkey: rpcPatch.voiceHotkey }),
+        ...(summary.desktopWatchEnabled !== undefined
+          ? { desktopWatchEnabled: summary.desktopWatchEnabled }
+          : rpcPatch.desktopWatchEnabled === undefined ? {} : { desktopWatchEnabled: rpcPatch.desktopWatchEnabled }),
+        ...(summary.warehouseDir !== undefined
+          ? { warehouseDir: summary.warehouseDir }
+          : rpcPatch.warehouseDir === undefined ? {} : { warehouseDir: rpcPatch.warehouseDir }),
+        ...(summary.organizeRules !== undefined
+          ? { organizeRules: summary.organizeRules }
+          : rpcPatch.organizeRules === undefined ? {} : { organizeRules: rpcPatch.organizeRules }),
+        ...(summary.edgePeekEnabled !== undefined
+          ? { edgePeekEnabled: summary.edgePeekEnabled }
+          : rpcPatch.edgePeekEnabled === undefined ? {} : { edgePeekEnabled: rpcPatch.edgePeekEnabled }),
+        ...(summary.windowSupervisorEnabled !== undefined
+          ? { windowSupervisorEnabled: summary.windowSupervisorEnabled }
+          : rpcPatch.windowSupervisorEnabled === undefined ? {} : { windowSupervisorEnabled: rpcPatch.windowSupervisorEnabled }),
+      }
+      onProactiveSettingsConfirmed?.(confirmedPatch)
       if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent(PROACTIVE_SYNC_EVENT, { detail: { petId, source: 'pet-settings', ...rpcPatch } }))
+        window.dispatchEvent(new CustomEvent(PROACTIVE_SYNC_EVENT, { detail: { petId, source: 'pet-settings', ...confirmedPatch } }))
       }
-      if (currentIntervalEdit !== null) setIntervalEdit(currentIntervalEdit)
       onSuccess?.()
-      if (profileBaseRevision !== data.revision) return
-      setProfileBaseRevision(revision)
-      if (profileEdit !== null) setProfileEdit({ ...profileEdit, ...profileUpdate })
-    }, 'proactiveSaved', 'proactive')
+      return
+    }
+    const profileUpdate: Partial<PetProfile> = profile as Partial<PetProfile>
+    const revision = await writeProfile(profileUpdate, data.revision, signal)
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(PROACTIVE_SYNC_EVENT, { detail: { petId, source: 'pet-settings', ...rpcPatch } }))
+    }
+    if (currentIntervalEdit !== null) setIntervalEdit(currentIntervalEdit)
+    onSuccess?.()
+    if (profileBaseRevision !== data.revision) return
+    setProfileBaseRevision(revision)
+    if (profileEdit !== null) setProfileEdit({ ...profileEdit, ...profileUpdate })
+  }, successKey, 'proactive')
+
+  const saveProactivePreference = (
+    profile: PetProactiveProfileFields,
+    rpcPatch: Parameters<typeof saveProactivePreferenceAsync>[1],
+    onSuccess?: () => void,
+    successKey?: PetKey,
+  ): void => {
+    void saveProactivePreferenceAsync(profile, rpcPatch, onSuccess, successKey)
   }
 
   const currentProactive = (data.profile as PetProfile & PetProactiveProfileFields).proactiveChat
@@ -523,6 +545,22 @@ export function PetProactiveSection({
           </div>
           <small className={css.hint}>{t('warehouseDirHint')}</small>
         </label>
+        <PetOrganizerRulesSection
+          petId={petId}
+          fieldId={fieldId}
+          ready={ready}
+          savedRules={currentDesktop?.organizeRules}
+          warehouseDir={warehouseDraft ?? savedWarehouseDir}
+          t={t}
+          failureDetail={feedbackScope === 'proactive' && failed ? failureDetail : null}
+          onSaveRules={rules => saveProactivePreferenceAsync({
+            desktopInteraction: {
+              ...currentDesktop,
+              organizeRules: rules,
+            },
+          }, { organizeRules: rules }, undefined, 'organizerRulesSaved')}
+          {...(previewOrganizeFiles === undefined ? {} : { previewOrganizeFiles })}
+        />
         <div className={css.settingMeta}>
           <Checkbox
             label={t('edgePeekEnabled')}

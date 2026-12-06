@@ -1,5 +1,15 @@
 /** Plain authenticated owner callbacks; generated Remote imports stay at the browser entry. */
-import type { PetAsset, PetCustomAppearance, PetImportFile, PetPlacement, PetUpdate, PetView, PlaybackRecord } from '@deepseek-ai/dsh-avenlo-pet/types'
+import type {
+  PetAsset,
+  PetCustomAppearance,
+  PetImportFile,
+  PetOrganizePreviewItem,
+  PetOrganizeUserRules,
+  PetPlacement,
+  PetUpdate,
+  PetView,
+  PlaybackRecord,
+} from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 
 /** 最近一次启动招呼的脱敏阶段，不携带台词或提供方错误。 */
@@ -58,6 +68,7 @@ export interface PetPageInjected extends PetPageActions {
       readonly voiceHotkey?: string | undefined
       readonly desktopWatchEnabled?: boolean | undefined
       readonly warehouseDir?: string | undefined
+      readonly organizeRules?: PetOrganizeUserRules | undefined
       readonly edgePeekEnabled?: boolean | undefined
       readonly windowSupervisorEnabled?: boolean | undefined
     },
@@ -71,6 +82,7 @@ export interface PetPageInjected extends PetPageActions {
     readonly voiceHotkey?: string | undefined
     readonly desktopWatchEnabled?: boolean | undefined
     readonly warehouseDir?: string | undefined
+    readonly organizeRules?: PetOrganizeUserRules | undefined
     readonly edgePeekEnabled?: boolean | undefined
     readonly windowSupervisorEnabled?: boolean | undefined
     readonly dailyTurnsUsed: number
@@ -78,6 +90,17 @@ export interface PetPageInjected extends PetPageActions {
     readonly dailyMaxTurns: number
     readonly dailyMaxTokens: number
   }>
+  /** Dry-run preview of file organizer moves and skips without creating folders or moving files. */
+  previewOrganizeFiles?(
+    this: void,
+    request: {
+      readonly petId?: string | undefined
+      readonly paths: readonly string[]
+      readonly warehouseDir?: string | undefined
+      readonly rules?: PetOrganizeUserRules | undefined
+    },
+    signal: AbortSignal,
+  ): Promise<readonly PetOrganizePreviewItem[]>
   /** Optional host-projected companion name for opt-in pet naming sync. */
   companionName?: ObservableSnapshot<string | undefined>
   hooks: {

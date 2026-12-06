@@ -76,6 +76,8 @@ export interface DesktopPetOptions {
   maxAssetBytes: number
   maxTotalAssetBytes: number
   onSetVoiceHotkey?(hotkey: string): void
+  /** Optional callback fired whenever aggregate desktop pet window visibility changes. */
+  onVisibilityChange?(): void
 }
 
 interface CachedPetAsset {
@@ -88,6 +90,10 @@ export interface DesktopPetBroker {
   dispose(): void
   serveAsset(request: Request): Response
   triggerGlobalVoiceToggle(): boolean
+  /** Return whether at least one live desktop pet window is currently visible. */
+  isVisible(): boolean
+  /** Toggle visibility across live desktop pet windows; returns `true` when at least one window was toggled. */
+  toggleVisibility(): boolean
 }
 
 interface ReadyWaiter { resolve(): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
@@ -132,6 +138,7 @@ interface Lease {
   lastPrimarySide?: 'left' | 'right' | 'center' | undefined
   home?: import('@deepseek-ai/dsh-avenlo-pet/desktop').PetDesktopHome
   onClosed: () => void
+  onVisibility: () => void
   onRendererFailure: () => void
   onOwnerClosed: () => void
 }
@@ -161,6 +168,22 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
   const installed: string[] = []
   let nativeReminder: { requestId: string; cancel(): void } | undefined
   const nativeReminderSeen = new Map<string, number>()
+  let lastReportedVisible = false
+  const liveLeases = (): Lease[] => [...leases.values()].filter(
+    lease => !lease.handle.window.isDestroyed() && !lease.owner.isDestroyed(),
+  )
+  const isVisible = (): boolean => !disposed && liveLeases().some(lease => lease.handle.window.isVisible())
+  const syncVisibilityChange = (): void => {
+    const next = isVisible()
+    if (next === lastReportedVisible) return
+    lastReportedVisible = next
+    if (disposed) return
+    try {
+      options.onVisibilityChange?.()
+    } catch (error: unknown) {
+      console.warn('pet: visibility change callback failed', error instanceof Error ? error.name : typeof error)
+    }
+  }
 
   const pushDisplays = (): void => {
     const displays = petDisplayLayout()
@@ -243,7 +266,11 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
     leases.delete(lease.petId)
     renderers.delete(lease.petContents)
     if (!lease.handle.window.isDestroyed()) {
-      try { lease.handle.window.removeListener('closed', lease.onClosed) } catch { /* Window already destroyed. */ }
+      try {
+        lease.handle.window.removeListener('closed', lease.onClosed)
+        lease.handle.window.removeListener('show', lease.onVisibility)
+        lease.handle.window.removeListener('hide', lease.onVisibility)
+      } catch { /* Window already destroyed. */ }
     }
     if (!lease.handle.window.isDestroyed() && !lease.petContents.isDestroyed()) {
       try {
@@ -278,6 +305,7 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
     lease.reminderPending.clear()
     lease.reminderSeen.clear()
     lease.handle.dispose()
+    syncVisibilityChange()
     try { notify(lease, { type: 'closed', generation: lease.generation }) }
     catch (error) { console.warn('pet: owner close notification failed', error instanceof Error ? error.name : typeof error) }
   }
@@ -545,6 +573,7 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
         }
         if (visible) current.handle.show()
         else current.handle.hide()
+        syncVisibilityChange()
         // A new projection may resume on the same live channel after discarding a candidate.
         if (sameGeneration && current.loaded && current.rendererReady) notify(current, { type: 'ready', generation: current.generation })
       } else {
@@ -591,24 +620,29 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
           commands: new Map(), todoRequests: new Map(), todoSeen: new Set(), reminderPending: new Map(), reminderSeen: new Set(),
           normalBounds: { ...requested, x: handle.getLayout().bounds.x, y: handle.getLayout().bounds.y },
           ...(home === undefined ? {} : { home }),
-          onClosed: () => { close(lease) }, onRendererFailure: () => { close(lease) },
+          onClosed: () => { close(lease) }, onVisibility: () => { syncVisibilityChange() },
+          onRendererFailure: () => { close(lease) },
           onOwnerClosed: () => { close(lease) },
         }
         leases.set(petId, lease)
         renderers.set(petContents, lease)
         if (leases.size > 1) for (const active of leases.values()) active.tagged = true
         handle.window.once('closed', lease.onClosed)
+        handle.window.on('show', lease.onVisibility)
+        handle.window.on('hide', lease.onVisibility)
         petContents.on('render-process-gone', lease.onRendererFailure)
         petContents.on('preload-error', lease.onRendererFailure)
         owner.once('closed', lease.onOwnerClosed)
         ownerContents.once('destroyed', lease.onOwnerClosed)
         ownerContents.once('render-process-gone', lease.onOwnerClosed)
+        syncVisibilityChange()
         void handle.ready.then(() => {
           if (leases.get(petId) !== lease) return
           lease.loaded = true
           send(lease, { type: 'init', generation: lease.generation, layout: lease.handle.getLayout(), ...rendererIdentity(lease) })
           pushDisplays()
           ready(lease)
+          syncVisibilityChange()
         }).catch(() => { close(lease) })
       }
       latestGenerations.set(petId, nextGeneration)
@@ -1404,12 +1438,23 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
 
   return {
     serveAsset,
+    isVisible,
+    toggleVisibility(): boolean {
+      if (disposed) return false
+      const active = liveLeases()
+      if (active.length === 0) return false
+      const hide = active.some(lease => lease.handle.window.isVisible())
+      let toggled = false
+      for (const lease of active) {
+        if (hide ? lease.handle.hide() : lease.handle.show()) toggled = true
+      }
+      syncVisibilityChange()
+      return toggled
+    },
     triggerGlobalVoiceToggle(): boolean {
       if (disposed) return false
-      const liveLeases = [...leases.values()].filter(
-        lease => !lease.handle.window.isDestroyed() && !lease.owner.isDestroyed(),
-      )
-      const target = liveLeases.find(lease => lease.handle.window.isVisible()) ?? liveLeases[0]
+      const active = liveLeases()
+      const target = active.find(lease => lease.handle.window.isVisible()) ?? active[0]
       if (target === undefined) return false
       notify(target, { type: 'global-voice-toggle', generation: target.generation })
       return true

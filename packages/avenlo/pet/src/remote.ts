@@ -27,13 +27,15 @@ import {
 import { executePetRichInput } from './remote-rich-input.ts'
 import { buildWhisperContextJson, fallbackStillEligible, generateFallbackStreamWhisper } from './remote-whisper.ts'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
+import { normalizeOrganizeUserRules } from './file-organizer-rules.ts'
 import { PetFileOrganizer } from './file-organizer.ts'
 import type { ProactiveEngine } from './proactive-engine.ts'
 import type { PetStore } from './store.ts'
 import type { TodoStore } from './todo-store.ts'
 import type { TodoReminderLeases } from './todo-reminder-lease.ts'
 import type {
-  TodoRecord, TodoPatch, ReminderLease, ReminderVersion, PetOrganizeBatchResult, PetOrganizedEntry,
+  NormalizedOrganizeUserRules, TodoRecord, TodoPatch, ReminderLease, ReminderVersion,
+  PetOrganizeBatchResult, PetOrganizePreviewItem, PetOrganizeUserRules, PetOrganizedEntry,
 } from './types.ts'
 import { PET_OWNER_SESSION, extractPetChatReplyText } from './store.ts'
 import { LEGACY_PET_ID, parsePetId } from './collection.ts'
@@ -1079,6 +1081,7 @@ export class PetUiRemote extends TypertRemoteService {
     voiceHotkey: string
     desktopWatchEnabled: boolean
     warehouseDir: string
+    organizeRules: NormalizedOrganizeUserRules
     edgePeekEnabled: boolean
     windowSupervisorEnabled: boolean
     dailyTurnsUsed: number
@@ -1111,6 +1114,7 @@ export class PetUiRemote extends TypertRemoteService {
       voiceHotkey: proactive.voiceHotkey,
       desktopWatchEnabled: desktop.desktopWatchEnabled,
       warehouseDir: desktop.warehouseDir,
+      organizeRules: desktop.organizeRules,
       edgePeekEnabled: desktop.edgePeekEnabled,
       windowSupervisorEnabled: desktop.windowSupervisorEnabled,
       ...usage,
@@ -1137,6 +1141,7 @@ export class PetUiRemote extends TypertRemoteService {
       dailyMaxTokens?: number
       desktopWatchEnabled?: boolean
       warehouseDir?: string
+      organizeRules?: PetOrganizeUserRules
       edgePeekEnabled?: boolean
       windowSupervisorEnabled?: boolean
     },
@@ -1150,6 +1155,7 @@ export class PetUiRemote extends TypertRemoteService {
     voiceHotkey: string
     desktopWatchEnabled: boolean
     warehouseDir: string
+    organizeRules: NormalizedOrganizeUserRules
     edgePeekEnabled: boolean
     windowSupervisorEnabled: boolean
     dailyTurnsUsed: number
@@ -1161,15 +1167,20 @@ export class PetUiRemote extends TypertRemoteService {
     if (request.vibePreset !== undefined && !isValidVibePreset(request.vibePreset)) {
       throw new Error('pet: invalid proactive vibe preset')
     }
+    const sanitizedOrganizeRules = request.organizeRules === undefined
+      ? undefined
+      : normalizeOrganizeUserRules(request.organizeRules)
     const desktopPatch = (
       request.desktopWatchEnabled !== undefined
       || request.warehouseDir !== undefined
+      || sanitizedOrganizeRules !== undefined
       || request.edgePeekEnabled !== undefined
       || request.windowSupervisorEnabled !== undefined
     )
       ? {
         ...(request.desktopWatchEnabled === undefined ? {} : { desktopWatchEnabled: request.desktopWatchEnabled }),
         ...(request.warehouseDir === undefined ? {} : { warehouseDir: request.warehouseDir }),
+        ...(sanitizedOrganizeRules === undefined ? {} : { organizeRules: sanitizedOrganizeRules }),
         ...(request.edgePeekEnabled === undefined ? {} : { edgePeekEnabled: request.edgePeekEnabled }),
         ...(request.windowSupervisorEnabled === undefined ? {} : { windowSupervisorEnabled: request.windowSupervisorEnabled }),
       }
@@ -1224,6 +1235,7 @@ export class PetUiRemote extends TypertRemoteService {
         voiceHotkey: resolved.voiceHotkey,
         desktopWatchEnabled: desktop.desktopWatchEnabled,
         warehouseDir: desktop.warehouseDir,
+        organizeRules: desktop.organizeRules,
         edgePeekEnabled: desktop.edgePeekEnabled,
         windowSupervisorEnabled: desktop.windowSupervisorEnabled,
         ...usage,
@@ -1238,6 +1250,7 @@ export class PetUiRemote extends TypertRemoteService {
       voiceHotkey: resolved.voiceHotkey,
       desktopWatchEnabled: desktop.desktopWatchEnabled,
       warehouseDir: desktop.warehouseDir,
+      organizeRules: desktop.organizeRules,
       edgePeekEnabled: desktop.edgePeekEnabled,
       windowSupervisorEnabled: desktop.windowSupervisorEnabled,
       dailyTurnsUsed: 0,
@@ -1324,24 +1337,56 @@ export class PetUiRemote extends TypertRemoteService {
   /**
    * Organize dropped or newly discovered local files into semantic folders with reversible `node:sqlite` ledger tracking.
    * Bypasses LLM sessions (`0` tokens) and never deletes original files.
-   * @param request - Target pet identifier, absolute local file paths, and optional custom warehouse folder.
+   * @param request - Target pet identifier, absolute local file paths, and optional custom warehouse folder or organizer rules override.
    * @param signal - Request cancellation signal.
    * @returns Batch organization result containing moved ledger entries and per-file failure reasons.
    */
   @Remote
   async organizeFiles(
-    request: { petId?: string; paths: readonly string[]; warehouseDir?: string },
+    request: { petId?: string; paths: readonly string[]; warehouseDir?: string; rules?: PetOrganizeUserRules },
     signal: AbortSignal,
   ): Promise<PetOrganizeBatchResult> {
     const combined = this.owner(signal)
     if (!Array.isArray(request.paths)) throw new Error('pet: organize paths must be an array')
     if (request.paths.length > 200) throw new Error('pet: organize paths exceed maximum batch size (200)')
     const petId = this.defaultPetId(request.petId)
-    const configuredWarehouse = request.warehouseDir
-      ?? desktopInteractionSettings(this.store.viewFor(petId).profile).warehouseDir
+    const desktop = desktopInteractionSettings(this.store.viewFor(petId).profile)
+    const configuredWarehouse = request.warehouseDir ?? desktop.warehouseDir
+    const effectiveRules = request.rules === undefined
+      ? desktop.organizeRules
+      : normalizeOrganizeUserRules(request.rules)
     return this.resolveOrganizer().organizeFiles(request.paths, {
       petId,
       ...(configuredWarehouse.trim().length > 0 ? { warehouseDir: configuredWarehouse } : {}),
+      rules: effectiveRules,
+      signal: combined,
+    })
+  }
+
+  /**
+   * Preview planned file organization moves and skips without creating folders, opening SQLite, or mutating disk.
+   * Uses the pet's saved warehouse folder and custom organizer rules unless overridden in `request`.
+   * @param request - Target pet identifier, candidate absolute local file paths (max 200), and optional warehouse/rule overrides.
+   * @param signal - Request cancellation signal.
+   * @returns Read-only list of discriminated dry-run preview outcomes (`move` or `skip`).
+   */
+  @Remote
+  async previewOrganizeFiles(
+    request: { petId?: string; paths: readonly string[]; warehouseDir?: string; rules?: PetOrganizeUserRules },
+    signal: AbortSignal,
+  ): Promise<readonly PetOrganizePreviewItem[]> {
+    const combined = this.owner(signal)
+    if (!Array.isArray(request.paths)) throw new Error('pet: organize paths must be an array')
+    if (request.paths.length > 200) throw new Error('pet: organize paths exceed maximum batch size (200)')
+    const petId = this.defaultPetId(request.petId)
+    const desktop = desktopInteractionSettings(this.store.viewFor(petId).profile)
+    const configuredWarehouse = request.warehouseDir ?? desktop.warehouseDir
+    const effectiveRules = request.rules === undefined
+      ? desktop.organizeRules
+      : normalizeOrganizeUserRules(request.rules)
+    return this.resolveOrganizer().previewOrganizeFiles(request.paths, {
+      ...(configuredWarehouse.trim().length > 0 ? { warehouseDir: configuredWarehouse } : {}),
+      rules: effectiveRules,
       signal: combined,
     })
   }

@@ -6,9 +6,10 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { GraphFlowHighlight } from './canvas-actions.ts'
 import { alignNodes, distributeNodes } from './arrange.ts'
 import {
-  isFrameNode, isMaterialNode, isSafeRelativeSourcePath, nextGraphId,
-  type AnyGraphNode, type GraphEdge, type GraphNode, type NodeShape,
+  fromGraph, isFrameNode, isMaterialNode, isSafeRelativeSourcePath, nextGraphId,
+  type AnyGraphNode, type GraphDocumentMeta, type GraphEdge, type GraphNode, type NodeShape,
 } from './graph.ts'
+import type { GraphExportDocument } from './graph-export.ts'
 import type { GraphKey } from './locales.ts'
 import type { SendTargetGroup } from './SendMenu.tsx'
 import type { GraphStatusNotice, PickedFileHandle } from './session-store.ts'
@@ -1169,4 +1170,96 @@ export function computeAutoLayoutGraph(
   }
 
   return { nodesChanged, edgesChanged, nextNodes, nextEdges }
+}
+
+const GRAPH_ERROR_STATUS_KEYS: ReadonlySet<GraphKey> = new Set([
+  'saveFailed',
+  'attachmentFailed',
+  'sendFailed',
+  'openFailed',
+  'invalid',
+  'saveFailedDownloaded',
+  'renameFailed',
+  'exportFailed',
+  'exportCopyFailed',
+  'exportGraphFailed',
+])
+
+const GRAPH_WARNING_STATUS_KEYS: ReadonlySet<GraphKey> = new Set([
+  'externalChange',
+  'externalConflict',
+  'workspaceTargetExists',
+])
+
+/**
+ * Determine whether a store status notice key should be styled as an error in the footer.
+ * @param key - Active localized status key, if any.
+ * @returns `true` when the key represents a failure notice.
+ */
+export function isGraphStatusError(key: GraphKey | undefined): boolean {
+  return key !== undefined && GRAPH_ERROR_STATUS_KEYS.has(key)
+}
+
+/**
+ * Determine whether a store status notice key should be styled as a warning in the footer.
+ * @param key - Active localized status key, if any.
+ * @returns `true` when the key represents a conflict or overwrite warning.
+ */
+export function isGraphStatusWarning(key: GraphKey | undefined): boolean {
+  return key !== undefined && GRAPH_WARNING_STATUS_KEYS.has(key)
+}
+
+/**
+ * Check whether a DOM event target is a native or content-editable text entry element.
+ * @param target - Event target or active element to test.
+ * @returns `true` when keyboard/paste shortcuts should yield to text editing.
+ */
+export function isEditableElementTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT') {
+    return true
+  }
+  if (target.isContentEditable) return true
+  return false
+}
+
+/**
+ * Serialize current React Flow nodes and edges into an offline {@link GraphExportDocument}
+ * enriched with measured box dimensions for crisp SVG/Markdown/Mermaid output.
+ * @param state - Current nodes, edges, and preserved document metadata.
+ * @param displayTitle - Friendly localized graph title for the exported header.
+ * @returns Exportable graph document with resolved node sizes.
+ */
+export function buildGraphExportDocument(
+  state: {
+    readonly nodes: readonly AnyGraphNode[]
+    readonly edges: readonly GraphEdge[]
+    readonly documentMeta: GraphDocumentMeta
+  },
+  displayTitle: string,
+): GraphExportDocument {
+  const serialized = fromGraph(state.nodes, state.edges, displayTitle, state.documentMeta)
+  const sizeById = new Map(
+    state.nodes.map(node => [
+      node.id,
+      {
+        width: node.measured?.width ?? node.width,
+        height: node.measured?.height ?? node.height,
+      },
+    ]),
+  )
+  return {
+    ...serialized,
+    name: displayTitle,
+    nodes: serialized.nodes.map((node) => {
+      const size = sizeById.get(node.id)
+      const width = node.width ?? size?.width
+      const height = node.height ?? size?.height
+      return {
+        ...node,
+        ...(width !== undefined && Number.isFinite(width) && width > 0 ? { width } : {}),
+        ...(height !== undefined && Number.isFinite(height) && height > 0 ? { height } : {}),
+      }
+    }),
+  }
 }

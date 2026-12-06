@@ -1,3 +1,22 @@
+/** 支持的实时语音底层服务提供方类型。 */
+export type VoiceProviderKind = 'aliyun' | 'openai-compatible'
+
+/** OpenAI 兼容语音模式默认 ASR 转写模型。 */
+export const DEFAULT_OPENAI_ASR_MODEL = 'whisper-1'
+/** OpenAI 兼容语音模式默认 TTS 合成模型。 */
+export const DEFAULT_OPENAI_TTS_MODEL = 'tts-1'
+/** OpenAI 兼容语音模式默认 TTS 音色。 */
+export const DEFAULT_OPENAI_TTS_VOICE = 'alloy'
+
+/**
+ * 判断给定值是否为受支持的语音服务提供方类型。
+ * @param value - 待校验的提供方标识。
+ * @returns 为 `'aliyun'` 或 `'openai-compatible'` 时返回 `true`。
+ */
+export function isVoiceProviderKind(value: unknown): value is VoiceProviderKind {
+  return value === 'aliyun' || value === 'openai-compatible'
+}
+
 export const LIVE_FAILURE_KINDS = [
   'auth',
   'quota',

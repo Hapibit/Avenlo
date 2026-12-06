@@ -17,6 +17,11 @@ import {
   resolveBuiltinWhaleTtsVoiceForPlayback,
 } from './builtin-whale.js'
 import { AliyunSessionVoiceProvider, type AliyunSessionVoiceProviderOptions } from './provider/aliyun-asr-tts.js'
+import {
+  OpenAiCompatibleSessionVoiceProvider,
+  synthesizeOpenAiCompatibleSpeech,
+  transcribeOpenAiCompatible,
+} from './provider/openai-compatible.js'
 import type { VoiceProvider } from './provider/types.js'
 import { AliyunVoiceProvider } from './aliyun/client.js'
 import { createAliyunAsr } from './aliyun/asr.js'
@@ -34,8 +39,10 @@ import {
 import { registerLiveVoiceRoutes } from './routes.js'
 import {
   DEFAULT_SPEECH_RATE,
+  openAiCompatibleConfigError,
   readStoredProviderConfig,
   resolveAliyunConfigFor,
+  resolveOpenAiCompatibleConfigFor,
   aliyunConfigError,
   resolveAliyunKeyState,
 } from './settings.js'
@@ -48,7 +55,7 @@ import {
   synthesizeEdgeWhaleSpeechStream,
 } from './edge-whale-tts.js'
 import { synthesizeWindowsLocalSpeech } from './local-sapi-tts.js'
-import { createReminderSpeech, scrubReminderSecrets } from './reminder-speech.js'
+import { cleanSpokenBroadcastText, createReminderSpeech, scrubReminderSecrets } from './reminder-speech.js'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -420,6 +427,56 @@ export function apply(ctx: Context, config: Config = {}): void {
       activeReminderAborts.add(reminderAbort)
       const combinedSignal = AbortSignal.any([signal, reminderAbort.signal])
       try {
+        const storedForProvider = await readStoredProviderConfig()
+        if (storedForProvider.provider === 'openai-compatible') {
+          combinedSignal.throwIfAborted()
+          if (isCompanionSilent(ctx)) throw new Error('Reminder speech suppressed while companion is silent')
+          const speechRate = storedForProvider.speechRate ?? DEFAULT_SPEECH_RATE
+          const cleanedSpeakText = cleanSpokenBroadcastText(speakText)
+          const edgeEnabled = isEdgeWhaleTtsEnabled()
+          const openaiConfig = await resolveOpenAiCompatibleConfigFor(ctx, process.env, storedForProvider)
+          const openaiIssue = openAiCompatibleConfigError(openaiConfig)
+          const fallbackOpenAi = async (failure: unknown): Promise<Buffer> => {
+            if (combinedSignal.aborted || isCompanionSilent(ctx)) throw failure
+            if (edgeEnabled) {
+              try {
+                ctx.logger.warn('[avenlo-voice] OpenAI-compatible TTS failed for broadcast; falling back to free Edge Whale Girl TTS')
+                return await synthesizeEdgeWhaleWithCache(speakText, speechRate, combinedSignal)
+              } catch (edgeError) {
+                if (isSignalAborted(combinedSignal) || isCompanionSilent(ctx)) throw edgeError
+                ctx.logger.warn('[avenlo-voice] free Edge Whale Girl TTS fallback failed; falling back to local Windows SAPI TTS')
+              }
+            }
+            if (canFallbackRuntimeErrorToLocalSapi(combinedSignal)) {
+              ctx.logger.warn('[avenlo-voice] OpenAI-compatible TTS failed for broadcast; falling back to local Windows SAPI TTS')
+              return await synthesizeLocalBroadcastWithCache(speakText, speechRate, combinedSignal)
+            }
+            throw failure
+          }
+          if (openaiIssue !== undefined) {
+            return await fallbackOpenAi(openaiIssue)
+          }
+          const openaiCacheInput: BroadcastCacheInput = {
+            baseUrl: openaiConfig.baseUrl,
+            region: 'openai-compatible',
+            workspaceId: openaiConfig.ttsModel,
+            voice: openaiConfig.ttsVoice,
+            apiKey: openaiConfig.apiKey ?? 'local-no-key',
+            speakText: cleanedSpeakText,
+            speechRate,
+          }
+          const cached = await broadcastCache.read(openaiCacheInput, combinedSignal)
+          if (cached !== undefined) return cached
+          try {
+            const pcm = await synthesizeOpenAiCompatibleSpeech(openaiConfig, cleanedSpeakText, combinedSignal)
+            if (!combinedSignal.aborted && !isCompanionSilent(ctx)) {
+              enqueueCacheWrite(openaiCacheInput, pcm)
+            }
+            return pcm
+          } catch (openaiError) {
+            return await fallbackOpenAi(openaiError)
+          }
+        }
         const plan = await readReminderPlan(combinedSignal)
         const speechRate = plan.stored.speechRate ?? DEFAULT_SPEECH_RATE
         const edgeEnabled = isEdgeWhaleTtsEnabled()
@@ -525,6 +582,66 @@ export function apply(ctx: Context, config: Config = {}): void {
       activeReminderAborts.add(reminderAbort)
       const combinedSignal = AbortSignal.any([signal, reminderAbort.signal])
       try {
+        const storedForProvider = await readStoredProviderConfig()
+        if (storedForProvider.provider === 'openai-compatible') {
+          combinedSignal.throwIfAborted()
+          if (isCompanionSilent(ctx)) throw new Error('Reminder speech suppressed while companion is silent')
+          const speechRate = storedForProvider.speechRate ?? DEFAULT_SPEECH_RATE
+          const cleanedSpeakText = cleanSpokenBroadcastText(speakText)
+          const edgeEnabled = isEdgeWhaleTtsEnabled()
+          const openaiConfig = await resolveOpenAiCompatibleConfigFor(ctx, process.env, storedForProvider)
+          const openaiIssue = openAiCompatibleConfigError(openaiConfig)
+          const streamFallbackOpenAi = async function* (failure: unknown): AsyncIterable<Buffer> {
+            if (combinedSignal.aborted || isCompanionSilent(ctx)) throw failure
+            if (edgeEnabled) {
+              const edgeState = { emitted: false }
+              try {
+                ctx.logger.warn('[avenlo-voice] OpenAI-compatible TTS stream failed; falling back to free Edge Whale Girl TTS')
+                yield* streamEdgeWhaleWithCache(speakText, speechRate, combinedSignal, edgeState)
+                return
+              } catch (edgeError) {
+                if (edgeState.emitted || isSignalAborted(combinedSignal) || isCompanionSilent(ctx)) throw edgeError
+                ctx.logger.warn('[avenlo-voice] free Edge Whale Girl TTS fallback stream failed; falling back to local Windows SAPI TTS')
+              }
+            }
+            if (canFallbackRuntimeErrorToLocalSapi(combinedSignal)) {
+              ctx.logger.warn('[avenlo-voice] OpenAI-compatible TTS stream failed; falling back to local Windows SAPI TTS')
+              const localPcm = await synthesizeLocalBroadcastWithCache(speakText, speechRate, combinedSignal)
+              yield* yieldBufferedPcm(localPcm, combinedSignal)
+              return
+            }
+            throw failure
+          }
+          if (openaiIssue !== undefined) {
+            yield* streamFallbackOpenAi(openaiIssue)
+            return
+          }
+          const openaiCacheInput: BroadcastCacheInput = {
+            baseUrl: openaiConfig.baseUrl,
+            region: 'openai-compatible',
+            workspaceId: openaiConfig.ttsModel,
+            voice: openaiConfig.ttsVoice,
+            apiKey: openaiConfig.apiKey ?? 'local-no-key',
+            speakText: cleanedSpeakText,
+            speechRate,
+          }
+          const cached = await broadcastCache.read(openaiCacheInput, combinedSignal)
+          if (cached !== undefined && cached.length > 0) {
+            yield* yieldBufferedPcm(cached, combinedSignal)
+            return
+          }
+          try {
+            const pcm = await synthesizeOpenAiCompatibleSpeech(openaiConfig, cleanedSpeakText, combinedSignal)
+            if (!combinedSignal.aborted && !isCompanionSilent(ctx)) {
+              enqueueCacheWrite(openaiCacheInput, pcm)
+            }
+            yield* yieldBufferedPcm(pcm, combinedSignal)
+            return
+          } catch (openaiError) {
+            yield* streamFallbackOpenAi(openaiError)
+            return
+          }
+        }
         const plan = await readReminderPlan(combinedSignal)
         const speechRate = plan.stored.speechRate ?? DEFAULT_SPEECH_RATE
         const edgeEnabled = isEdgeWhaleTtsEnabled()
@@ -690,6 +807,15 @@ export function apply(ctx: Context, config: Config = {}): void {
     },
   }
   const asrTts = new AliyunSessionVoiceProvider(sessionSpeech)
+  const openaiCompatible = new OpenAiCompatibleSessionVoiceProvider({
+    resolveConfig: async () => {
+      const stored = await readStoredProviderConfig()
+      const resolved = await resolveOpenAiCompatibleConfigFor(ctx, process.env, stored)
+      const issue = openAiCompatibleConfigError(resolved)
+      if (issue !== undefined) throw issue
+      return resolved
+    },
+  })
   const selectedAliyun = async (): Promise<VoiceProvider> =>
     ((await readStoredProviderConfig()).transportMode ?? DEFAULT_LIVE_TRANSPORT) === 'asr-tts' ? asrTts : omni
   const aliyun: VoiceProvider = {
@@ -730,6 +856,21 @@ export function apply(ctx: Context, config: Config = {}): void {
       ),
       prepareDial: async ({ voice: requestedVoice, signal }) => {
         const stored = await readStoredProviderConfig()
+        if (stored.provider === 'openai-compatible') {
+          const resolved = await resolveOpenAiCompatibleConfigFor(ctx, process.env, stored)
+          const issue = openAiCompatibleConfigError(resolved)
+          if (issue !== undefined) throw issue
+          return {
+            voice: resolved.ttsVoice,
+            sessionOwned: true,
+            provider: {
+              kind: 'openai-compatible',
+              sessionOwned: true,
+              status: () => openaiCompatible.status(),
+              start: (input, events) => openaiCompatible.startWithResolved(resolved, input, events),
+            },
+          }
+        }
         const transportMode = stored.transportMode ?? DEFAULT_LIVE_TRANSPORT
         const resolved = await resolveAliyunConfigFor(ctx, process.env, stored)
         const issue = aliyunConfigError(resolved, transportMode)
@@ -831,13 +972,50 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
     return new Error(String(error))
   }
+  const friendlyOpenAiAsrError = (error: unknown): Error => {
+    if (error instanceof LiveVoiceError) {
+      if (error.code === 'API_KEY_REQUIRED') {
+        return new Error('远端 OpenAI 兼容语音服务需要配置 API Key，请在「设置 → 语音通话」填写后重试~')
+      }
+      if (error.code === 'API_KEY_INVALID') {
+        return new Error('OpenAI 兼容语音服务 API Key 无效或无权限，请检查「设置 → 语音通话」中的密钥配置。')
+      }
+      if (error.code === 'INVALID_BASE_URL') {
+        return new Error('OpenAI 兼容语音服务地址无效，请填写 https:// 地址或本机 http://127.0.0.1 / localhost 地址。')
+      }
+      if (error.kind === 'quota' || error.status === 429 || error.upstreamStatus === 429) {
+        return new Error('OpenAI 兼容语音识别请求频率已达上限，请稍后再试~')
+      }
+      if (error.kind === 'network') {
+        return new Error('无法连接到 OpenAI 兼容语音识别服务，请确认本机服务已启动或网络正常后重试~')
+      }
+      return new Error('OpenAI 兼容语音识别服务暂时不可用，请稍后重试~')
+    }
+    if (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
+      return error
+    }
+    return new Error('OpenAI 兼容语音识别服务暂时不可用，请稍后重试~')
+  }
   ctx.provide('avenloVoiceAsr', {
     async transcribe(pcm16: Buffer, signal: AbortSignal): Promise<string> {
       signal.throwIfAborted()
       if (!Buffer.isBuffer(pcm16) || pcm16.length === 0 || pcm16.length % 2 !== 0 || pcm16.length > MAX_SINGLE_UTTERANCE_ASR_BYTES) {
         throw new Error('voice: invalid single-utterance PCM16 audio')
       }
-      const config = await resolveAliyunConfigFor(ctx)
+      const stored = await readStoredProviderConfig()
+      if (stored.provider === 'openai-compatible') {
+        const openaiConfig = await resolveOpenAiCompatibleConfigFor(ctx, process.env, stored)
+        const issue = openAiCompatibleConfigError(openaiConfig)
+        if (issue !== undefined) {
+          throw friendlyOpenAiAsrError(issue)
+        }
+        try {
+          return await transcribeOpenAiCompatible(openaiConfig, pcm16, signal)
+        } catch (error) {
+          throw friendlyOpenAiAsrError(error)
+        }
+      }
+      const config = await resolveAliyunConfigFor(ctx, process.env, stored)
       const issue = aliyunConfigError(config, 'asr-tts')
       if (issue !== undefined) {
         throw friendlyAsrError(issue)

@@ -30,7 +30,14 @@ import { clearDiskVoiceCaches } from './broadcast-cache.js'
 import { isCompanionMuted } from './companion-context.js'
 import type { LiveCallHandle, LiveCallRegistry, VoiceTransport } from './controller.js'
 import { liveFailureBody, liveFailureFromUnknown, LiveVoiceError, voiceConnectionError } from './failure.js'
-import { DEFAULT_LIVE_TRANSPORT, type LiveConnectionCode } from './kinds.js'
+import {
+  DEFAULT_LIVE_TRANSPORT,
+  DEFAULT_OPENAI_ASR_MODEL,
+  DEFAULT_OPENAI_TTS_MODEL,
+  DEFAULT_OPENAI_TTS_VOICE,
+  type LiveConnectionCode,
+  type VoiceProviderKind,
+} from './kinds.js'
 import { errorMessage, json, readJson, trustedRequest, writeSse } from './http.js'
 import {
   LEGACY_ACTION_HEADER,
@@ -52,14 +59,19 @@ import { describeHostMicrophone, openMicrophoneSettings } from './microphone-hos
 import {
   aliyunConfigError,
   DEFAULT_SPEECH_RATE,
+  deleteOpenAiCompatibleKey,
   mutateStoredProviderConfig,
   normalizeSpeechRate,
+  openAiCompatibleConfigError,
   parseBaseUrl,
+  parseOpenAiCompatibleBaseUrl,
   readStoredProviderConfig,
   resolveAliyunConfigFor,
   resolveAliyunKeyState,
   resolveConfiguredAliyunRegion,
+  resolveOpenAiCompatibleConfigFor,
   storeAliyunKey,
+  storeOpenAiCompatibleKey,
   type StoredProviderConfig,
 } from './settings.js'
 import { isLiveVoice } from './voices.js'
@@ -77,6 +89,20 @@ interface AliyunProviderState {
   error?: string
   errorCode?: LiveConnectionCode
   migrationWarning?: string
+}
+
+interface OpenAiCompatibleProviderState {
+  kind: 'openai-compatible'
+  ready: boolean
+  baseUrl: string
+  model: string
+  asrModel: string
+  ttsModel: string
+  voiceId: string
+  hasKey: boolean
+  voices: { value: string; label: string; description?: string }[]
+  error?: string
+  errorCode?: LiveConnectionCode
 }
 
 const MAX_VOICE_BASE64_LENGTH = 14 * 1024 * 1024
@@ -171,6 +197,24 @@ export function registerLiveVoiceRoutes(
         const rejection = voiceRequestRejection(webCtx, req)
         if (rejection !== undefined) {  json(res, rejection, { error: admissionError(rejection) }); return }
         const stored = await readStoredProviderConfig()
+        if (stored.provider === 'openai-compatible') {
+          const [microphone, openai] = await Promise.all([
+            describeHostMicrophone(),
+            openAiCompatibleProviderState(webCtx, stored),
+          ])
+          const effectiveVoice = openai.voiceId
+          json(res, 200, {
+            microphone,
+            provider: openai,
+            transport: 'aliyun-websocket',
+            ready: openai.ready,
+            silent: isCompanionMuted(webCtx),
+            voices: openai.voices,
+            voiceId: effectiveVoice,
+            defaultVoice: effectiveVoice,
+          })
+          return
+        }
         const [microphone, aliyun, resolvedConfig] = await Promise.all([
           describeHostMicrophone(),
           aliyunProviderState(webCtx, stored),
@@ -208,11 +252,12 @@ export function registerLiveVoiceRoutes(
           const rejection = voiceRequestRejection(webCtx, req)
           if (rejection !== undefined) {  json(res, rejection, { error: admissionError(rejection) }); return }
           const stored = await readStoredProviderConfig()
-          const [provider, resolvedConfig] = await Promise.all([
+          const [provider, resolvedConfig, openaiProvider] = await Promise.all([
             aliyunProviderState(webCtx, stored),
             resolveAliyunConfigFor(webCtx, process.env, stored),
+            openAiCompatibleProviderState(webCtx, stored),
           ])
-          json(res, 200, settingsBody(provider, stored, resolvedConfig))
+          json(res, 200, settingsBody(provider, stored, resolvedConfig, openaiProvider))
           return
         }
         if (req.method !== 'PUT') {  json(res, 405, { error: 'method not allowed' }); return }
@@ -256,10 +301,55 @@ export function registerLiveVoiceRoutes(
               else next.speechRate = rate
             }
             if (Object.hasOwn(fields, 'provider')) {
-              if (fields.provider !== 'aliyun') {
-                throw new SettingsRouteAbort(400, { error: 'provider must be aliyun' })
+              if (fields.provider !== 'aliyun' && fields.provider !== 'openai-compatible') {
+                throw new SettingsRouteAbort(400, { error: 'provider must be aliyun or openai-compatible' })
               }
-              next.provider = 'aliyun'
+              next.provider = fields.provider
+            }
+            if (Object.hasOwn(fields, 'openaiBaseUrl')) {
+              if (typeof fields.openaiBaseUrl !== 'string') {
+                throw new SettingsRouteAbort(400, { error: 'openaiBaseUrl must be a string' })
+              }
+              const trimmedUrl = fields.openaiBaseUrl.trim()
+              if (trimmedUrl.length === 0) {
+                delete next.openaiBaseUrl
+              } else {
+                const parsedUrl = parseOpenAiCompatibleBaseUrl(fields.openaiBaseUrl)
+                if (parsedUrl === undefined) {
+                  throw new SettingsRouteAbort(400, {
+                    error: 'OpenAI-compatible base URL must be https:// or a local http:// loopback address without credentials, query, or fragment.',
+                    code: 'INVALID_BASE_URL',
+                  })
+                }
+                next.openaiBaseUrl = parsedUrl
+              }
+            }
+            if (Object.hasOwn(fields, 'openaiAsrModel')) {
+              if (typeof fields.openaiAsrModel !== 'string' || /[\u0000-\u001f\u007f]/u.test(fields.openaiAsrModel)) {
+                throw new SettingsRouteAbort(400, { error: 'openaiAsrModel must be a valid string' })
+              }
+              const trimmed = fields.openaiAsrModel.trim()
+              if (trimmed.length === 0) delete next.openaiAsrModel
+              else if (trimmed.length > 128) throw new SettingsRouteAbort(400, { error: 'openaiAsrModel is too long' })
+              else next.openaiAsrModel = trimmed
+            }
+            if (Object.hasOwn(fields, 'openaiTtsModel')) {
+              if (typeof fields.openaiTtsModel !== 'string' || /[\u0000-\u001f\u007f]/u.test(fields.openaiTtsModel)) {
+                throw new SettingsRouteAbort(400, { error: 'openaiTtsModel must be a valid string' })
+              }
+              const trimmed = fields.openaiTtsModel.trim()
+              if (trimmed.length === 0) delete next.openaiTtsModel
+              else if (trimmed.length > 128) throw new SettingsRouteAbort(400, { error: 'openaiTtsModel is too long' })
+              else next.openaiTtsModel = trimmed
+            }
+            if (Object.hasOwn(fields, 'openaiTtsVoice')) {
+              if (typeof fields.openaiTtsVoice !== 'string' || /[\u0000-\u001f\u007f]/u.test(fields.openaiTtsVoice)) {
+                throw new SettingsRouteAbort(400, { error: 'openaiTtsVoice must be a valid string' })
+              }
+              const trimmed = fields.openaiTtsVoice.trim()
+              if (trimmed.length === 0) delete next.openaiTtsVoice
+              else if (trimmed.length > 128) throw new SettingsRouteAbort(400, { error: 'openaiTtsVoice is too long' })
+              else next.openaiTtsVoice = trimmed
             }
             const explicitWorkspace = Object.hasOwn(fields, 'workspaceId')
             const explicitRegion = Object.hasOwn(fields, 'region')
@@ -429,6 +519,32 @@ export function registerLiveVoiceRoutes(
                 throw new SettingsRouteAbort(502, { error: 'voice status unavailable', code: 'VOICE_UNAVAILABLE' })
               }
             }
+            let newOpenAiKey: string | undefined
+            let clearOpenAiKey = false
+            if (Object.hasOwn(fields, 'clearOpenaiApiKey')) {
+              if (typeof fields.clearOpenaiApiKey !== 'boolean') {
+                throw new SettingsRouteAbort(400, { error: 'clearOpenaiApiKey must be a boolean' })
+              }
+              clearOpenAiKey = fields.clearOpenaiApiKey
+            }
+            if (Object.hasOwn(fields, 'openaiApiKey') && fields.openaiApiKey !== undefined) {
+              if (fields.openaiApiKey === null) {
+                clearOpenAiKey = true
+              } else if (typeof fields.openaiApiKey !== 'string') {
+                throw new SettingsRouteAbort(400, { error: 'openaiApiKey must be a string' })
+              } else if (/[\u0000-\u001f\u007f]/u.test(fields.openaiApiKey)) {
+                throw new SettingsRouteAbort(400, { error: 'openaiApiKey contains invalid control characters' })
+              } else {
+                const key = fields.openaiApiKey.trim()
+                if (key.length > 8_192) {
+                  throw new SettingsRouteAbort(400, { error: 'openaiApiKey is too long' })
+                }
+                if (key.length > 0) {
+                  newOpenAiKey = key
+                  clearOpenAiKey = false
+                }
+              }
+            }
             if (newKey !== undefined) {
               let storedKey = false
               try { storedKey = await storeAliyunKey(webCtx, newKey) }
@@ -442,6 +558,32 @@ export function registerLiveVoiceRoutes(
               keyUpdated = true
               delete next.keyHint
             }
+            if (newOpenAiKey !== undefined) {
+              let storedOpenAiKey = false
+              try { storedOpenAiKey = await storeOpenAiCompatibleKey(webCtx, newOpenAiKey) }
+              catch {
+                console.error('[avenlo-voice] failed to store OpenAI-compatible API key')
+                throw new SettingsRouteAbort(503, { error: 'credential update outcome unknown', keyUpdateUnknown: true, settingsSaved: false })
+              }
+              if (!storedOpenAiKey) {
+                throw new SettingsRouteAbort(503, { error: 'credential service is unavailable' })
+              }
+              keyUpdated = true
+              if (newOpenAiKey.length >= 8) next.openaiKeyHint = newOpenAiKey.slice(-4)
+              else delete next.openaiKeyHint
+            } else if (clearOpenAiKey) {
+              let deletedOpenAiKey = false
+              try { deletedOpenAiKey = await deleteOpenAiCompatibleKey(webCtx) }
+              catch {
+                console.error('[avenlo-voice] failed to delete OpenAI-compatible API key')
+                throw new SettingsRouteAbort(503, { error: 'credential update outcome unknown', keyUpdateUnknown: true, settingsSaved: false })
+              }
+              if (!deletedOpenAiKey) {
+                throw new SettingsRouteAbort(503, { error: 'credential service is unavailable' })
+              }
+              keyUpdated = true
+              delete next.openaiKeyHint
+            }
             return next
           })
         } catch (error) {
@@ -452,12 +594,13 @@ export function registerLiveVoiceRoutes(
           console.error('[avenlo-voice] failed to write provider settings')
           json(res, 500, { error: 'failed to write provider settings', keyUpdated, settingsSaved: false }); return
         }
-        const [provider, resolvedConfig] = await Promise.all([
+        const [provider, resolvedConfig, openaiProvider] = await Promise.all([
           aliyunProviderState(webCtx, saved),
           resolveAliyunConfigFor(webCtx, process.env, saved),
+          openAiCompatibleProviderState(webCtx, saved),
         ])
         invalidateAliyunTtsVoiceCache()
-        json(res, 200, settingsBody(provider, saved, resolvedConfig))
+        json(res, 200, settingsBody(provider, saved, resolvedConfig, openaiProvider))
       },
     }), 'avenlo-voice settings')
 
@@ -939,12 +1082,18 @@ function settingsBody(
   provider: AliyunProviderState,
   stored: StoredProviderConfig,
   resolvedConfig?: Awaited<ReturnType<typeof resolveAliyunConfigFor>>,
+  openaiProvider?: OpenAiCompatibleProviderState,
 ): Record<string, unknown> {
   const whaleStatus = resolvedConfig !== undefined
     ? describeBuiltinWhaleTtsState(resolvedConfig, stored)
     : { bound: Boolean(stored.builtinWhale?.ttsVoiceId), state: provider.hasKey ? (stored.builtinWhale?.ttsVoiceId ? 'ready' : 'idle') : 'unconfigured' }
+  const activeProvider: VoiceProviderKind = stored.provider ?? 'aliyun'
+  const isOpenAi = activeProvider === 'openai-compatible'
+  const activeHasKey = isOpenAi ? (openaiProvider?.hasKey ?? false) : provider.hasKey
+  const activeReady = isOpenAi ? (openaiProvider?.ready ?? false) : provider.ready
+  const activeErrorCode = isOpenAi ? openaiProvider?.errorCode : provider.errorCode
   return {
-    provider: 'aliyun',
+    provider: activeProvider,
     transportMode: stored.transportMode ?? DEFAULT_LIVE_TRANSPORT,
     ttsModel: ALIYUN_TTS_VOICE_MODEL,
     ttsVoiceId: stored.ttsVoiceId ?? '',
@@ -961,12 +1110,49 @@ function settingsBody(
     customVoices: stored.customVoices ?? [],
     builtinWhaleTtsBound: whaleStatus.bound,
     builtinWhaleTtsState: whaleStatus.state,
-    hasKey: provider.hasKey,
-    ready: provider.ready,
-    ...(provider.errorCode === undefined ? {} : { errorCode: provider.errorCode }),
+    hasKey: activeHasKey,
+    ready: activeReady,
+    ...(activeErrorCode === undefined ? {} : { errorCode: activeErrorCode }),
+    aliyunHasKey: provider.hasKey,
+    aliyunReady: provider.ready,
+    ...(provider.errorCode === undefined ? {} : { aliyunErrorCode: provider.errorCode }),
+    openaiBaseUrl: stored.openaiBaseUrl ?? '',
+    openaiAsrModel: stored.openaiAsrModel ?? DEFAULT_OPENAI_ASR_MODEL,
+    openaiTtsModel: stored.openaiTtsModel ?? DEFAULT_OPENAI_TTS_MODEL,
+    openaiTtsVoice: stored.openaiTtsVoice ?? DEFAULT_OPENAI_TTS_VOICE,
+    openaiHasKey: openaiProvider?.hasKey ?? false,
+    openaiReady: openaiProvider?.ready ?? false,
+    ...(stored.openaiKeyHint === undefined ? {} : { openaiKeyHint: stored.openaiKeyHint }),
+    ...(openaiProvider?.errorCode === undefined ? {} : { openaiErrorCode: openaiProvider.errorCode }),
     voices: provider.voices,
     omniVoices: provider.voices,
     ...(provider.migrationWarning === undefined ? {} : { migrationWarning: provider.migrationWarning }),
+  }
+}
+
+async function openAiCompatibleProviderState(
+  ctx: Context,
+  stored: StoredProviderConfig,
+): Promise<OpenAiCompatibleProviderState> {
+  const config = await resolveOpenAiCompatibleConfigFor(ctx, process.env, stored)
+  const issue = openAiCompatibleConfigError(config)
+  const hasKey = Boolean(config.apiKey && config.apiKey.trim().length > 0)
+  return {
+    kind: 'openai-compatible',
+    ready: issue === undefined,
+    baseUrl: parseOpenAiCompatibleBaseUrl(config.baseUrl) ?? '',
+    model: config.asrModel,
+    asrModel: config.asrModel,
+    ttsModel: config.ttsModel,
+    voiceId: config.ttsVoice,
+    hasKey,
+    voices: [],
+    ...(issue === undefined
+      ? {}
+      : {
+        error: issue.message,
+        ...(issue.code === undefined ? {} : { errorCode: issue.code }),
+      }),
   }
 }
 

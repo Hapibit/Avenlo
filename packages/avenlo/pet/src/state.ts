@@ -1,5 +1,10 @@
 /** pet.json format1的唯一读取和验证；不包含人格、记忆或动作记录。 */
 import { SessionId } from '@deepseek-ai/dsh-session/types'
+import {
+  normalizeOrganizeUserRules,
+  type NormalizedOrganizeUserRules,
+  type PetOrganizeUserRules,
+} from './file-organizer-rules.ts'
 import type {
   PetDesktopInteractionConfig,
   PetGrowthStage,
@@ -113,11 +118,34 @@ export function automaticWhisperSettings(profile: PetProfile): NonNullable<PetPr
 }
 
 /**
- * 读取归一化后的桌宠高互动行为设置（新文件监听默认关闭、仓库路径默认空、屏边探头默认关闭、贴窗监工默认关闭）。
+ * 清洗并裁剪待持久化的文件收纳自定义规则；过滤非法字符、保留名与超限条目，全部为空时返回 `undefined`。
+ * @param raw - 来自磁盘或客户端请求的原始规则对象。
+ * @returns 安全有界的可持久化规则；无有效规则时返回 `undefined`。
+ */
+export function sanitizePersistedOrganizeRules(raw: unknown): PetOrganizeUserRules | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
+  const normalized = normalizeOrganizeUserRules(raw)
+  const hasExclude = normalized.excludePatterns.length > 0
+  const hasExt = Object.keys(normalized.extensionOverrides).length > 0
+  const hasKeyword = normalized.keywordOverrides.length > 0
+  if (!hasExclude && !hasExt && !hasKeyword) return undefined
+  return {
+    ...(hasExclude ? { excludePatterns: [...normalized.excludePatterns] } : {}),
+    ...(hasExt ? { extensionOverrides: { ...normalized.extensionOverrides } } : {}),
+    ...(hasKeyword ? { keywordOverrides: normalized.keywordOverrides.map(rule => ({ ...rule })) } : {}),
+  }
+}
+
+/**
+ * 读取归一化后的桌宠高互动行为设置（新文件监听默认关闭、仓库路径默认空、自定义规则已归一化、屏边探头默认关闭、贴窗监工默认关闭）。
  * @param profile - 桌宠个人设定对象。
  * @returns 补齐默认值的完整桌面互动配置。
  */
-export function desktopInteractionSettings(profile: PetProfile): Required<PetDesktopInteractionConfig> {
+export function desktopInteractionSettings(
+  profile: PetProfile,
+): Required<Omit<PetDesktopInteractionConfig, 'organizeRules'>> & {
+  readonly organizeRules: NormalizedOrganizeUserRules
+} {
   const raw = profile.desktopInteraction
   const warehouseDir = typeof raw?.warehouseDir === 'string' && !hasAsciiControl(raw.warehouseDir)
     ? raw.warehouseDir.trim().slice(0, 512)
@@ -125,6 +153,7 @@ export function desktopInteractionSettings(profile: PetProfile): Required<PetDes
   return {
     desktopWatchEnabled: raw?.desktopWatchEnabled === true,
     warehouseDir,
+    organizeRules: normalizeOrganizeUserRules(raw?.organizeRules),
     edgePeekEnabled: raw?.edgePeekEnabled === true,
     windowSupervisorEnabled: raw?.windowSupervisorEnabled === true,
   }
@@ -472,9 +501,11 @@ export function parseState(value: unknown, limits: PetLimits): PetState {
         }
         return cfg.warehouseDir.trim()
       })()
+      const organizeRules = cfg.organizeRules === undefined ? undefined : sanitizePersistedOrganizeRules(cfg.organizeRules)
       return {
         ...(desktopWatchEnabled === undefined ? {} : { desktopWatchEnabled }),
         ...(warehouseDir === undefined || warehouseDir.length === 0 ? {} : { warehouseDir }),
+        ...(organizeRules === undefined ? {} : { organizeRules }),
         ...(edgePeekEnabled === undefined ? {} : { edgePeekEnabled }),
         ...(windowSupervisorEnabled === undefined ? {} : { windowSupervisorEnabled }),
       }

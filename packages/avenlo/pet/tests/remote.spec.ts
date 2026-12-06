@@ -2,8 +2,8 @@ import type { PetState } from '../src/state.ts'
 import { Context } from '@deepseek-ai/cordis'
 import type { RemoteInvocation, PeerId } from '@deepseek-ai/dsh-typert-protocol'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -14,6 +14,7 @@ import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deep
 import type SessionController from '@deepseek-ai/dsh-api-session-controller'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { PetStore } from '../src/store.ts'
+import { PetFileOrganizer } from '../src/file-organizer.ts'
 import { PetUiRemote } from '../src/remote.ts'
 import { executePetRichInput } from '../src/remote-rich-input.ts'
 import { TodoStore } from '../src/todo-store.ts'
@@ -1531,4 +1532,185 @@ it('preserves max-tokens replies, drains blocked turns, skips synthetic cues, an
   expect(bareCtx.get('agents')).toBeUndefined()
   const bareReply = await bareOwner.sendEphemeralChat({ text: '在吗', requestId: 'eph-no-agents' }, signal)
   expect(bareReply).toEqual({ ok: true, reply: '无 agents 服务也能回话' })
+})
+
+it('persists sanitized organizeRules across reload and enforces owner guard + zero disk mutation on previewOrganizeFiles', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'avenlo-pet-org-remote-'))
+  cleanups.push(async () => {
+    await rm(root, { recursive: true, force: true })
+  })
+  const petPath = join(root, 'pet.json')
+  const sourceDir = join(root, 'desktop')
+  const warehouseDir = join(root, 'uncreated-warehouse')
+  const dbPath = join(root, 'uncreated-db', 'organizer.sqlite')
+  await mkdir(sourceDir, { recursive: true })
+
+  const psdFile = join(sourceDir, 'hero.psd')
+  const invoiceFile = join(sourceDir, '差旅报销发票.txt')
+  const shortcutFile = join(sourceDir, 'IDE.lnk')
+  const envFile = join(sourceDir, '.env')
+  await writeFile(psdFile, 'psd-bytes', 'utf8')
+  await writeFile(invoiceFile, '差旅报销单据 200 元', 'utf8')
+  await writeFile(shortcutFile, 'lnk-bytes', 'utf8')
+  await writeFile(envFile, 'SECRET=1', 'utf8')
+
+  const ctx = new Context()
+  cleanups.push(() => ctx.fiber.dispose())
+  const life = new AbortController()
+  const store = await PetStore.open(petPath)
+  const organizer = new PetFileOrganizer({ dbPath, defaultWarehouseDir: warehouseDir, openInExplorer: () => {} })
+  cleanups.push(async () => {
+    organizer.close()
+    life.abort(new Error('disposed'))
+    await store.close()
+  })
+  const todos = new TodoStore(join(root, 'todos.json'))
+  const bare = new PetUiRemote(ctx, store, life.signal, todos, undefined, undefined, organizer)
+  const signal = new AbortController().signal
+  const makeInvocation = (isOwner: boolean): RemoteInvocation => ({
+    request: { namespace: 'avenloPet', method: 'previewOrganizeFiles', args: {} },
+    service: 'avenloPetUi',
+    peer: {
+      id: brandString<PeerId>(isOwner ? 'pet-org-owner' : 'pet-org-guest'),
+      ctx,
+      principal: isOwner ? { kind: 'owner' } : { kind: 'pet-test-guest' },
+      interactions: 'none',
+      signal,
+      dispose: async () => {},
+    },
+    signal,
+    uplink: <In>(): AsyncIterable<In> => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }) }),
+  })
+  const owner = ctx.extend({ invocation: makeInvocation(true) }).avenloPetUi
+  const guest = ctx.extend({ invocation: makeInvocation(false) }).avenloPetUi
+
+  // 1. Owner authorization & input bounds on previewOrganizeFiles
+  await expect(guest.previewOrganizeFiles({ paths: [psdFile] }, signal)).rejects.toThrow(/owner|拥有者/)
+  await expect(bare.previewOrganizeFiles({ paths: [psdFile] }, signal)).rejects.toThrow(/owner|拥有者/)
+  await expect(
+    owner.previewOrganizeFiles({ paths: 'not-an-array' as unknown as readonly string[] }, signal),
+  ).rejects.toThrow(/array/)
+  const tooMany = Array.from({ length: 201 }, (_, idx) => join(sourceDir, `f-${String(idx)}.txt`))
+  await expect(owner.previewOrganizeFiles({ paths: tooMany }, signal)).rejects.toThrow(/200/)
+
+  // 2. Persist dirty organizeRules via setProactiveSettings -> sanitized cleanly and survives disk reload
+  const saved = await owner.setProactiveSettings({
+    warehouseDir,
+    organizeRules: {
+      excludePatterns: ['  *.lnk ', '*.LNK', 'bad\u0000pat', ...Array.from({ length: 70 }, (_, i) => `p-${String(i)}*`)],
+      extensionOverrides: {
+        PSD: ' 设计素材 ',
+        '.bad': '../escape',
+        '.res': 'CON',
+        constructor: '设计素材',
+      },
+      keywordOverrides: [
+        { keyword: ' 发票 ', category: ' 财务归档 ' },
+        { keyword: 'bad\nkw', category: '正常分类' },
+        { keyword: 'evil', category: 'AUX' },
+      ],
+    },
+  }, signal)
+
+  expect(saved.ok).toBe(true)
+  expect(saved.organizeRules.excludePatterns).toHaveLength(64)
+  expect(saved.organizeRules.excludePatterns[0]).toBe('*.lnk')
+  expect(saved.organizeRules.extensionOverrides).toEqual({ '.psd': '设计素材' })
+  expect(saved.organizeRules.keywordOverrides).toEqual([{ keyword: '发票', category: '财务归档' }])
+
+  // Unrelated desktop toggle preserves saved organizeRules
+  const toggled = await owner.setProactiveSettings({ desktopWatchEnabled: true }, signal)
+  expect(toggled.desktopWatchEnabled).toBe(true)
+  expect(toggled.organizeRules.extensionOverrides).toEqual({ '.psd': '设计素材' })
+  expect(owner.getProactiveSettings({}, signal).organizeRules.keywordOverrides).toEqual([
+    { keyword: '发票', category: '财务归档' },
+  ])
+
+  // Reload from pet.json cleanly without corruption
+  const reloaded = await PetStore.open(petPath)
+  try {
+    expect(reloaded.view().profile.desktopInteraction?.organizeRules).toEqual({
+      excludePatterns: saved.organizeRules.excludePatterns,
+      extensionOverrides: { '.psd': '设计素材' },
+      keywordOverrides: [{ keyword: '发票', category: '财务归档' }],
+    })
+  } finally {
+    await reloaded.close()
+  }
+
+  // 3. Dry-run preview applies saved warehouseDir + organizeRules with ZERO disk mutation
+  const preview = await owner.previewOrganizeFiles({ paths: [psdFile, invoiceFile, shortcutFile, envFile] }, signal)
+  expect(existsSync(warehouseDir)).toBe(false)
+  expect(existsSync(dbPath)).toBe(false)
+  expect(existsSync(psdFile)).toBe(true)
+  expect(existsSync(invoiceFile)).toBe(true)
+  expect(existsSync(shortcutFile)).toBe(true)
+  expect(existsSync(envFile)).toBe(true)
+
+  const bySource = new Map(preview.map(item => [item.sourcePath, item]))
+  expect(bySource.get(psdFile)).toEqual({
+    action: 'move',
+    sourcePath: psdFile,
+    targetCategory: '设计素材',
+    plannedDestPath: join(warehouseDir, '设计素材', 'hero.psd'),
+    reason: '匹配自定义扩展名规则（.psd），归入「设计素材」',
+    matchedCustomRule: true,
+  })
+  expect(bySource.get(invoiceFile)).toMatchObject({
+    action: 'move',
+    targetCategory: '财务归档',
+    plannedDestPath: join(warehouseDir, '财务归档', '差旅报销发票.txt'),
+    matchedCustomRule: true,
+  })
+  expect(bySource.get(shortcutFile)).toMatchObject({ action: 'skip', reason: 'excluded-by-rule' })
+  expect(bySource.get(envFile)).toMatchObject({ action: 'skip', reason: 'restricted' })
+
+  // 4. Per-request rules override works without mutating saved rules
+  const overriddenPreview = await owner.previewOrganizeFiles({
+    paths: [psdFile],
+    rules: { extensionOverrides: { '.psd': '临时覆盖目录' } },
+  }, signal)
+  expect(overriddenPreview).toHaveLength(1)
+  expect(overriddenPreview[0]).toMatchObject({
+    action: 'move',
+    targetCategory: '临时覆盖目录',
+    plannedDestPath: join(warehouseDir, '临时覆盖目录', 'hero.psd'),
+    matchedCustomRule: true,
+  })
+  expect(owner.getProactiveSettings({}, signal).organizeRules.extensionOverrides).toEqual({ '.psd': '设计素材' })
+
+  // 5. organizeFiles automatically uses persisted organizeRules
+  const organized = await owner.organizeFiles({ paths: [psdFile, shortcutFile] }, signal)
+  expect(organized.ok).toBe(true)
+  expect(organized.entries).toHaveLength(1)
+  expect(organized.entries[0]?.category).toBe('设计素材')
+  expect(organized.entries[0]?.targetPath).toBe(join(warehouseDir, '设计素材', 'hero.psd'))
+  expect(organized.failed).toHaveLength(1)
+  expect(existsSync(shortcutFile)).toBe(true)
+  expect(existsSync(psdFile)).toBe(false)
+
+  // 6. Clearing rules removes organizeRules cleanly and configure() sanitizes directly too
+  const cleared = await owner.setProactiveSettings({
+    organizeRules: { excludePatterns: [], extensionOverrides: {}, keywordOverrides: [] },
+  }, signal)
+  expect(cleared.organizeRules).toEqual({ excludePatterns: [], extensionOverrides: {}, keywordOverrides: [] })
+  expect(store.view().profile.desktopInteraction?.organizeRules).toBeUndefined()
+
+  const configured = await owner.configure({
+    profile: {
+      desktopInteraction: {
+        warehouseDir,
+        organizeRules: {
+          excludePatterns: ['temp-*', 'bad\u0007ctrl'],
+          extensionOverrides: { '.sketch': '视觉稿', '.bad': '../oops' },
+          keywordOverrides: [{ keyword: '合同', category: '法务文件' }],
+        },
+      },
+    },
+  }, store.view().revision, signal)
+  expect(configured.profile.desktopInteraction?.organizeRules).toEqual({
+    excludePatterns: ['temp-*'],
+    extensionOverrides: { '.sketch': '视觉稿' },
+    keywordOverrides: [{ keyword: '合同', category: '法务文件' }],
+  })
 })

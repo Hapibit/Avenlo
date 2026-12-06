@@ -12,6 +12,8 @@ import {
   type PetOrganizeUserRules,
 } from '../src/file-organizer-rules.ts'
 import { PetFileOrganizer, sniffLocalFile } from '../src/file-organizer.ts'
+import { defaults } from '../src/config.ts'
+import { desktopInteractionSettings, initialState, parseState, sanitizePersistedOrganizeRules } from '../src/state.ts'
 
 const cleanups: Array<() => Promise<void>> = []
 
@@ -313,5 +315,40 @@ describe('PetFileOrganizer dry-run preview, custom rules, whitelist & security i
     expect(existsSync(clientNote)).toBe(true)
     expect(await readFile(figFile, 'utf8')).toBe('hero-design-payload')
     expect(await readFile(clientNote, 'utf8')).toBe('客户Beta 本周进度同步')
+  })
+
+  it('sanitizes persisted organizeRules inside parseState while staying backwards-compatible when omitted', () => {
+    const legacy = initialState()
+    const parsedLegacy = parseState(legacy, defaults)
+    expect(parsedLegacy.profile.desktopInteraction).toBeUndefined()
+    expect(desktopInteractionSettings(parsedLegacy.profile).organizeRules).toEqual({
+      excludePatterns: [],
+      extensionOverrides: {},
+      keywordOverrides: [],
+    })
+
+    expect(sanitizePersistedOrganizeRules(null)).toBeUndefined()
+    expect(sanitizePersistedOrganizeRules({ excludePatterns: [], extensionOverrides: {}, keywordOverrides: [] })).toBeUndefined()
+
+    const withDirtyRules = {
+      ...legacy,
+      profile: {
+        ...legacy.profile,
+        desktopInteraction: {
+          desktopWatchEnabled: false,
+          organizeRules: {
+            excludePatterns: ['*.ini', 'bad\u0000entry'],
+            extensionOverrides: { '.psd': '设计素材', '.evil': '../escape' },
+            keywordOverrides: [{ keyword: '发票', category: '财务票据' }, { keyword: 'x', category: 'CON' }],
+          },
+        },
+      },
+    }
+    const parsed = parseState(withDirtyRules, defaults)
+    expect(parsed.profile.desktopInteraction?.organizeRules).toEqual({
+      excludePatterns: ['*.ini'],
+      extensionOverrides: { '.psd': '设计素材' },
+      keywordOverrides: [{ keyword: '发票', category: '财务票据' }],
+    })
   })
 })

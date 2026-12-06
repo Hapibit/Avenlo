@@ -212,7 +212,7 @@ it('validates and forwards home settings through the restricted behavior command
   }
 })
 
-function install(onSetVoiceHotkey?: (hotkey: string) => void) {
+function install(onSetVoiceHotkey?: (hotkey: string) => void, onVisibilityChange?: () => void) {
   // 测试只提供被 broker 使用的 BrowserWindow 方法，不启动 Electron。
   ipc.create.mockReturnValueOnce(primary)
   const primaryWindow = new BrowserWindow({ show: false })
@@ -221,7 +221,8 @@ function install(onSetVoiceHotkey?: (hotkey: string) => void) {
     readyTimeoutMs: 100,
     maxAssetBytes: 1024,
     maxTotalAssetBytes: 2048,
-    ...(onSetVoiceHotkey === undefined ? {} : { onSetVoiceHotkey }) })
+    ...(onSetVoiceHotkey === undefined ? {} : { onSetVoiceHotkey }),
+    ...(onVisibilityChange === undefined ? {} : { onVisibilityChange }) })
   dispose = () => { installed.dispose() }
   return installed
 }
@@ -2015,4 +2016,32 @@ it('validates and forwards walk-to, edge-peek, window-supervisor, notice imageNa
     type: 'drop-files',
     mode: 'organize',
   }))
+})
+
+it('reports and toggles live pet window visibility while notifying onVisibilityChange', async () => {
+  const onVisibilityChange = vi.fn()
+  const broker = install(undefined, onVisibilityChange)
+
+  expect(broker.isVisible()).toBe(false)
+  expect(broker.toggleVisibility()).toBe(false)
+  expect(onVisibilityChange).not.toHaveBeenCalled()
+
+  const win = await opened(1)
+  expect(broker.isVisible()).toBe(true)
+  expect(onVisibilityChange).toHaveBeenCalledOnce()
+
+  expect(broker.toggleVisibility()).toBe(true)
+  expect(win.hide).toHaveBeenCalledOnce()
+  expect(broker.isVisible()).toBe(false)
+  expect(onVisibilityChange).toHaveBeenCalledTimes(2)
+
+  expect(broker.toggleVisibility()).toBe(true)
+  expect(win.showInactive).toHaveBeenCalledTimes(2)
+  expect(broker.isVisible()).toBe(true)
+  expect(onVisibilityChange).toHaveBeenCalledTimes(3)
+
+  await invoke(PET_IPC.hide, primary)
+  expect(broker.isVisible()).toBe(false)
+  expect(broker.toggleVisibility()).toBe(false)
+  expect(onVisibilityChange).toHaveBeenCalledTimes(4)
 })

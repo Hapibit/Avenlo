@@ -3,7 +3,7 @@ import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore }
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import { Button, Checkbox, Input } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { PetPlacement, PetProfile, PetUpdate, PetView } from '@deepseek-ai/dsh-avenlo-pet/types'
+import type { PetOrganizeUserRules, PetPlacement, PetProfile, PetUpdate, PetView } from '@deepseek-ai/dsh-avenlo-pet/types'
 import { LEGACY_PET_ID } from './desktop-bridge.ts'
 import type { NS, PetKey } from './locales.ts'
 import {
@@ -50,6 +50,7 @@ export type PetPageProps = PropsRuntime<'settings.section'>
         readonly voiceHotkey?: string | undefined
         readonly desktopWatchEnabled?: boolean | undefined
         readonly warehouseDir?: string | undefined
+        readonly organizeRules?: PetOrganizeUserRules | undefined
         readonly edgePeekEnabled?: boolean | undefined
         readonly windowSupervisorEnabled?: boolean | undefined
         readonly dailyMaxTurns?: number | undefined
@@ -84,7 +85,7 @@ export function PetPage({
   useStartupGreetingStatus, previewStartupGreeting, desktopAvailable, isWebCarrier, companionName,
   configure, importAppearance, selectPet, retryCollection, addPet, removePet,
   configurePet, importPetAppearance, previewAsset, importBuiltinPetAppearance, listCustomAppearances, removeCustomAppearance,
-  setProactiveSettings,
+  setProactiveSettings, previewOrganizeFiles,
 }: PetPageProps): React.JSX.Element {
   const legacyView = usePetView(value => value)
   const collectionFrame = usePetCollection(value => value)
@@ -924,6 +925,7 @@ export function PetPage({
               profileEdit={profileEdit} setIntervalEdit={setIntervalEdit} setWhisperInterval={setWhisperInterval}
               setProfileBaseRevision={setProfileBaseRevision} setProfileEdit={setProfileEdit}
               writeProfile={writeProfile} run={run} setProactiveSettings={setProactiveSettings}
+              {...(previewOrganizeFiles === undefined ? {} : { previewOrganizeFiles })}
               onProactiveSettingsConfirmed={(patch) => {
                 const nextPatch = { ...(confirmedProactive?.patch ?? {}), ...patch }
                 setConfirmedProactive({

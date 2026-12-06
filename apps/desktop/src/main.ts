@@ -57,6 +57,7 @@ import { DesktopBrowserGuests } from './browser-guests.ts'
 import { installDesktopShortcuts } from './keyboard.ts'
 import { DesktopUpdateOverlays } from './update-overlay.ts'
 import { DesktopQuitConfirmation } from './quit-confirmation.ts'
+import { createDesktopLoginItemController } from './login-item.ts'
 import { DesktopTray } from './tray.ts'
 import { installDesktopPet } from './pet-desktop.ts'
 
@@ -678,6 +679,7 @@ async function main(): Promise<void> {
     maxAssetBytes: 32 * 1024 * 1024,
     maxTotalAssetBytes: 128 * 1024 * 1024,
     onSetVoiceHotkey: applyVoiceHotkey,
+    onVisibilityChange: () => { tray?.relabel() },
   })
   dismissPetForRecovery = () => { unregisterVoiceHotkey(); pet.dispose() }
   app.on('will-quit', () => { unregisterVoiceHotkey(); pet.dispose() })
@@ -1025,12 +1027,22 @@ async function main(): Promise<void> {
     tray?.relabel()
   }
   refreshApplicationMenu()
+  const loginItem = createDesktopLoginItemController({ app, platform: process.platform })
   const trayIconPath = development ? join(app.getAppPath(), 'resources', 'tray-windows.ico') : join(process.resourcesPath, 'tray.ico')
   if (process.platform === 'win32') {
     // The tray is the way back to a hidden window; without it, relaunching the application still focuses it.
     try {
-      tray = new DesktopTray({ iconPath: trayIconPath, locale: currentDesktopLocale,
-        open: () => { focusPrimaryWindow() }, quit: () => { app.quit() } })
+      tray = new DesktopTray({
+        iconPath: trayIconPath,
+        locale: currentDesktopLocale,
+        open: () => { focusPrimaryWindow() },
+        quit: () => { app.quit() },
+        togglePet: () => {
+          if (!pet.toggleVisibility()) focusPrimaryWindow()
+        },
+        isPetVisible: () => pet.isVisible(),
+        loginItem,
+      })
     } catch (error) { console.warn('desktop tray: unavailable', error) }
   }
   const quitConfirmation = new DesktopQuitConfirmation({

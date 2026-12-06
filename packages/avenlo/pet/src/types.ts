@@ -10,10 +10,21 @@ export type {
   PetMacroPosture,
   PetRigPoseFrame,
 } from './desktop.ts'
+export type {
+  NormalizedOrganizeUserRules,
+  OrganizeKeywordRule,
+  OrganizeUserRuleMatch,
+  PetOrganizePreviewItem,
+  PetOrganizePreviewMoveItem,
+  PetOrganizePreviewSkipItem,
+  PetOrganizeSkipReason,
+  PetOrganizeUserRules,
+} from './file-organizer-rules.ts'
 import type { Branded } from '@deepseek-ai/dsh-brand'
 import type { MessageId } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { PetBubbleAction, PetBubbleCapsule } from './desktop.ts'
+import type { PetOrganizeUserRules } from './file-organizer-rules.ts'
 import type { PetWorkView } from './work.ts'
 
 export { TODO_TEXT_MAX } from './todo-constraints.ts'
@@ -238,6 +249,8 @@ export interface PetDesktopInteractionConfig {
   desktopWatchEnabled?: boolean
   /** 文件收纳归档仓库根目录（为空时使用文档目录下的默认 `Avenlo大肥鱼仓库`）。 */
   warehouseDir?: string
+  /** 用户自定义文件收纳排除白名单、扩展名与关键词分类规则。 */
+  organizeRules?: PetOrganizeUserRules
   /** 是否启用屏幕左右边缘 ±45° 探头暗中观察（默认开启）。 */
   edgePeekEnabled?: boolean
   /** 是否启用窗口边缘“监工形态”贴附跟随（默认关闭）。 */

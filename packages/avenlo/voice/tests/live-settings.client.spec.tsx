@@ -958,3 +958,105 @@ it('supports WAI-ARIA roving tabIndex and arrow-key navigation in radiogroups wh
     expect(approvedRadio.getAttribute('aria-checked')).toBe('true')
   })
 })
+
+it('switches to OpenAI-compatible / local provider, renders its fields, submits PUT cleanly, and clears saved key', async () => {
+  const puts: Array<Record<string, unknown>> = []
+  let serverSettings: Record<string, unknown> = {
+    ...settings,
+    aliyunHasKey: true,
+    openaiBaseUrl: '',
+    openaiAsrModel: 'whisper-1',
+    openaiTtsModel: 'tts-1',
+    openaiTtsVoice: 'alloy',
+    openaiHasKey: false,
+  }
+
+  vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init?: RequestInit) => {
+    if (init?.method === 'PUT') {
+      const body = JSON.parse(typeof init.body === 'string' ? init.body : '{}') as Record<string, unknown>
+      puts.push(body)
+      if (body.clearOpenaiApiKey === true) {
+        serverSettings = {
+          ...serverSettings,
+          openaiHasKey: false,
+          openaiKeyHint: undefined,
+          hasKey: false,
+          ready: true,
+        }
+      } else {
+        const hasNewKey = typeof body.openaiApiKey === 'string' && body.openaiApiKey.length > 0
+        serverSettings = {
+          ...serverSettings,
+          provider: body.provider ?? serverSettings.provider,
+          ...(typeof body.openaiBaseUrl === 'string' ? { openaiBaseUrl: body.openaiBaseUrl } : {}),
+          ...(typeof body.openaiAsrModel === 'string' ? { openaiAsrModel: body.openaiAsrModel } : {}),
+          ...(typeof body.openaiTtsModel === 'string' ? { openaiTtsModel: body.openaiTtsModel } : {}),
+          ...(typeof body.openaiTtsVoice === 'string' ? { openaiTtsVoice: body.openaiTtsVoice } : {}),
+          openaiHasKey: hasNewKey ? true : serverSettings.openaiHasKey,
+          ...(hasNewKey ? { openaiKeyHint: '9999' } : {}),
+          hasKey: hasNewKey ? true : serverSettings.hasKey,
+          ready: true,
+        }
+      }
+      return new Response(JSON.stringify(serverSettings))
+    }
+    return new Response(JSON.stringify(serverSettings))
+  }))
+
+  render(<LiveVoiceSettings {...stubSettingsProps} />)
+  const connectionCard = await waitFor(() => {
+    const card = document.querySelector<HTMLElement>('[data-voice-card="connection"]')
+    if (!card) throw new Error('missing connection card')
+    within(card).getByRole('tab', { name: zh['settings.provider.openaiCompatible'] })
+    return card
+  })
+
+  // Aliyun fields are visible initially; switch to OpenAI-compatible / local voice.
+  expect(within(connectionCard).getByLabelText(zh['settings.tts.apiUrl'])).toBeTruthy()
+  fireEvent.click(within(connectionCard).getByRole('tab', { name: zh['settings.provider.openaiCompatible'] }))
+
+  const baseUrlInput = within(connectionCard).getByLabelText<HTMLInputElement>(zh['settings.openai.baseUrl'])
+  const keyInput = within(connectionCard).getByLabelText<HTMLInputElement>(zh['settings.openai.apiKey'])
+  const asrInput = within(connectionCard).getByLabelText<HTMLInputElement>(zh['settings.openai.asrModel'])
+  const ttsInput = within(connectionCard).getByLabelText<HTMLInputElement>(zh['settings.openai.ttsModel'])
+  const voiceInput = within(connectionCard).getByLabelText<HTMLInputElement>(zh['settings.openai.ttsVoice'])
+
+  expect(baseUrlInput.placeholder).toBe('http://127.0.0.1:8000/v1')
+  expect(keyInput.type).toBe('password')
+  expect(asrInput.value).toBe('whisper-1')
+  expect(ttsInput.value).toBe('tts-1')
+  expect(voiceInput.value).toBe('alloy')
+  expect(within(connectionCard).queryByLabelText(zh['settings.connection.workspace'])).toBeNull()
+
+  fireEvent.change(baseUrlInput, { target: { value: 'http://127.0.0.1:8000/v1' } })
+  expect(within(connectionCard).getByText(zh['settings.openai.localNoKey'])).toBeTruthy()
+
+  fireEvent.change(asrInput, { target: { value: 'whisper-large-v3' } })
+  fireEvent.change(ttsInput, { target: { value: 'kokoro' } })
+  fireEvent.change(voiceInput, { target: { value: 'af_heart' } })
+  fireEvent.change(keyInput, { target: { value: 'sk-openai-secret-9999' } })
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.connection.save'] }))
+
+  await waitFor(() => { expect(puts).toHaveLength(1) })
+  expect(puts[0]).toEqual({
+    provider: 'openai-compatible',
+    openaiBaseUrl: 'http://127.0.0.1:8000/v1',
+    openaiAsrModel: 'whisper-large-v3',
+    openaiTtsModel: 'kokoro',
+    openaiTtsVoice: 'af_heart',
+    openaiApiKey: 'sk-openai-secret-9999',
+  })
+  await waitFor(() => { expect(keyInput.value).toBe('') })
+  expect(document.body.textContent).not.toContain('sk-openai-secret-9999')
+  expect(within(connectionCard).getByText(zh['settings.provider.keyConfiguredHint'].replace('{hint}', '9999'))).toBeTruthy()
+
+  // Clear saved OpenAI key cleanly.
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.clearKey'] }))
+  await waitFor(() => { expect(puts).toHaveLength(2) })
+  expect(puts[1]).toEqual({ clearOpenaiApiKey: true })
+  expect(await within(connectionCard).findByText(zh['settings.openai.keyCleared'])).toBeTruthy()
+
+  // Switching back to Aliyun restores the Aliyun panel intact.
+  fireEvent.click(within(connectionCard).getByRole('tab', { name: zh['settings.provider.aliyunShort'] }))
+  expect(within(connectionCard).getByLabelText(zh['settings.connection.workspace'])).toBeTruthy()
+})

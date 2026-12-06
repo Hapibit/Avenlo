@@ -12,6 +12,7 @@ import {
   isValidVibePreset,
   normalizeVoiceHotkey,
   proactiveChatSettings,
+  sanitizePersistedOrganizeRules,
 } from './state.ts'
 import type {
   PetBubbleAction,
@@ -668,6 +669,9 @@ export function mergeProactiveProfile(
   }
   const desktopReq = request.desktopInteraction
   const baseDesktop = desktopInteractionSettings(currentProfile)
+  const persistedOrganizeRules = desktopReq?.organizeRules !== undefined
+    ? sanitizePersistedOrganizeRules(desktopReq.organizeRules)
+    : sanitizePersistedOrganizeRules(baseDesktop.organizeRules)
   const nextDesktopInteraction: PetDesktopInteractionConfig = {
     desktopWatchEnabled: typeof desktopReq?.desktopWatchEnabled === 'boolean'
       ? desktopReq.desktopWatchEnabled
@@ -675,6 +679,7 @@ export function mergeProactiveProfile(
     warehouseDir: typeof desktopReq?.warehouseDir === 'string'
       ? desktopReq.warehouseDir.trim()
       : baseDesktop.warehouseDir,
+    ...(persistedOrganizeRules === undefined ? {} : { organizeRules: persistedOrganizeRules }),
     edgePeekEnabled: typeof desktopReq?.edgePeekEnabled === 'boolean'
       ? desktopReq.edgePeekEnabled
       : baseDesktop.edgePeekEnabled,
