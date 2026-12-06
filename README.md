@@ -9,11 +9,52 @@
 对话、共编图谱、交互实验、私有知识库与可撤销记忆原生贯通——所有数据留在你的硬盘，所有边界由你掌控。
 
 [下载 Windows 安装包 (v1.0.0)](https://github.com/Hapibit/Avenlo/releases/tag/v1.0.0) ·
+[宣传视频](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Launch-Promo.mp4) ·
+[界面预览](#桌面界面预览) ·
 [核心功能](#核心功能) ·
 [从源码构建](#从源码构建) ·
 [架构文档](docs/subsystems/avenlo-services.zh.md)
 
+<br />
+
+<a href="https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Launch-Promo.mp4">
+  <img src="docs/assets/showcase/promo-cover.jpg" width="100%" alt="观看 Avenlo 1.0 官方宣传片 (01:08)" />
+</a>
+
+<sub>点击封面观看 / 下载 1080p 官方宣传片（01:08，含完整实机演示与配乐）</sub>
+
 </div>
+
+---
+
+## 桌面界面预览
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/showcase/explain-practice-light.png" alt="交互式图解与防代写实践保护（浅色）" />
+      <br />
+      <sub><b>交互式图解 &amp; 实践保护</b> · 对话内直接调参理解原理，核心代码留给你亲手写</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/showcase/graph-workbench-dark.png" alt="边聊边画的图工作台（深色）" />
+      <br />
+      <sub><b>边聊边画的图工作台</b> · 左侧对话、右侧实时共编架构与知识脉络</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/showcase/companion-light.png" alt="AI 搭子性格心情与生活节律（浅色）" />
+      <br />
+      <sub><b>有性格与作息的 AI 搭子</b> · 自由定制说话风格、相处氛围与日常节律</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/showcase/memory-control-dark.png" alt="透明可控的长期记忆（深色）" />
+      <br />
+      <sub><b>透明可控的长期记忆</b> · 敏感更新先确认再记住，随时更正或一键撤回</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -43,6 +84,7 @@
 
 - **发布页**：[Avenlo v1.0.0 Release](https://github.com/Hapibit/Avenlo/releases/tag/v1.0.0)
 - **安装包直链**：[`Avenlo-1.0-Setup.exe`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Setup.exe)（`430.7 MiB`，开箱即用，支持本地离线解析扫描件）
+- **官方宣传片**：[`Avenlo-1.0-Launch-Promo.mp4`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Launch-Promo.mp4)（1080p，01:08）
 - **SHA-256**：`7cb2a39ce41f918b9060dddcae2da1de70039da96274841e78af00a1fc95347e`
 
 > 开源安装包未签名，若触发 Windows SmartScreen 提示，核对 SHA-256 一致后选择「仍要运行」即可。打开应用后在左下角「设置」中填入 DeepSeek 或阿里云百炼 API Key 即可开始使用。
