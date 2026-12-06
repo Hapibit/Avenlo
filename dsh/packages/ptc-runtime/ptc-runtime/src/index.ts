@@ -139,6 +139,9 @@ export abstract class PtcRuntime extends Service {
   /** Deployment file-policy mode, or undefined for a provider without confinement support. */
   get sandboxMode(): SandboxMode | undefined { return undefined }
 
+  /** Whether the provider rejects strict read-only calls before launch unless full confinement is available. */
+  get supportsStrictReadOnlyProcess(): boolean { return false }
+
   /** Configured numeric elapsed-time defaults and cap, or undefined when per-call overrides are unsupported. */
   get timeout(): { defaultMs: number; maxMs: number } | undefined { return undefined }
 

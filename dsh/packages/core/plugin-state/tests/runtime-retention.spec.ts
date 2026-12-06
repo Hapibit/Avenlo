@@ -114,7 +114,7 @@ it('refreshes the plane in two attempts of the same step after real overflow com
     await h.send('earlier context '.repeat(1000))
     new BasicCompactionEngine(h.ctx, { auto: true, maxTokens: 64 })
     h.adapter.overflowNext = true
-    h.adapter.onSummary = () => h.handle.write({ current: 'second' })
+    h.adapter.onSummary = () => { h.handle.write({ current: 'second' }) }
     await h.send()
     expect(h.adapter.requests).toHaveLength(3)
     expect(h.adapter.summaries).toHaveLength(1)
@@ -128,7 +128,7 @@ it('refreshes the plane in two attempts of the same step after real overflow com
   } finally { await h.ctx.fiber.dispose() }
 })
 
-it('sends only the refreshed snapshot after a same-step retry', async () => {
+it('appends the refreshed snapshot while preserving the prior prefix after a same-step retry', async () => {
   const h = await harness()
   try {
     await h.send()
@@ -141,13 +141,16 @@ it('sends only the refreshed snapshot after a same-step retry', async () => {
     expect(h.adapter.requests).toHaveLength(3)
     expect(h.adapter.positions.slice(1)).toEqual([{ turn: 2, step: 1 }, { turn: 2, step: 1 }])
     expect(runtimeMessages(h.adapter.requests[1]!)).toHaveLength(1)
-    expect(runtimeMessages(h.adapter.requests[2]!)).toHaveLength(1)
-    expect(requestText(h.adapter.requests[2]!)).toContain('"current":"second"')
-    expect(requestText(h.adapter.requests[2]!)).not.toContain('"current":"first"')
+    expect(runtimeMessages(h.adapter.requests[2]!)).toHaveLength(2)
+    expect(h.adapter.requests[2]!.messages.slice(0, h.adapter.requests[1]!.messages.length)).toEqual(
+      h.adapter.requests[1]!.messages,
+    )
+    expect(runtimeText(h.adapter.requests[2]!)).toContain('"current":"second"')
+    expect(runtimeText(h.adapter.requests[2]!)).not.toContain('"current":"first"')
   } finally { await h.ctx.fiber.dispose() }
 })
 
-it('sends only the latest runtime-context snapshot after update and clear', async () => {
+it('appends updated and cleared runtime-context snapshots while preserving prior prefixes', async () => {
   const h = await harness()
   try {
     await h.send()
@@ -155,19 +158,24 @@ it('sends only the latest runtime-context snapshot after update and clear', asyn
     await h.send()
     h.handle.clear()
     await h.send()
-    for (const request of h.adapter.requests) expect(runtimeMessages(request)).toHaveLength(1)
+    const first = h.adapter.requests[0]!
     const updated = h.adapter.requests[1]!
-    expect(requestText(updated)).toContain('"current":"second"')
-    expect(requestText(updated)).not.toContain('"current":"first"')
     const request = h.adapter.requests[2]!
-    expect(requestText(request)).not.toContain('"current":"first"')
-    expect(requestText(request)).not.toContain('"current":"second"')
+    expect(runtimeMessages(first)).toHaveLength(1)
+    expect(runtimeMessages(updated)).toHaveLength(2)
+    expect(updated.messages.slice(0, first.messages.length)).toEqual(first.messages)
+    expect(runtimeText(updated)).toContain('"current":"second"')
+    expect(runtimeText(updated)).not.toContain('"current":"first"')
+    expect(runtimeMessages(request)).toHaveLength(3)
+    expect(request.messages.slice(0, updated.messages.length)).toEqual(updated.messages)
+    expect(runtimeText(request)).not.toContain('"current":"first"')
+    expect(runtimeText(request)).not.toContain('"current":"second"')
     expect(runtimeText(request)).toContain('none')
     expect(h.handle.read()).toBeUndefined()
   } finally { await h.ctx.fiber.dispose() }
 })
 
-it('keeps only the newest snapshot when several domains change independently', async () => {
+it('appends a new snapshot with all active domains when one changes while preserving prior prefixes', async () => {
   const h = await harness()
   try {
     let beta!: DomainHandle
@@ -179,12 +187,14 @@ it('keeps only the newest snapshot when several domains change independently', a
     h.handle.write({ current: 'second' })
     await h.send()
     await h.send()
-    const request = h.adapter.requests.at(-1)!
-    expect(runtimeMessages(request)).toHaveLength(1)
-    const body = requestText(request)
-    expect(body).toContain('"current":"second"')
-    expect(body).toContain('"global":"yes"')
-    expect(body).not.toContain('"current":"first"')
+    const [first, second, request] = h.adapter.requests
+    expect(second!.messages.slice(0, first!.messages.length)).toEqual(first!.messages)
+    expect(request!.messages.slice(0, second!.messages.length)).toEqual(second!.messages)
+    expect(runtimeMessages(request!)).toHaveLength(2)
+    const latest = runtimeText(request!)
+    expect(latest).toContain('"current":"second"')
+    expect(latest).toContain('"global":"yes"')
+    expect(latest).not.toContain('"current":"first"')
   } finally { await h.ctx.fiber.dispose() }
 })
 
@@ -198,31 +208,31 @@ it('does not filter user-authored text that matches the current snapshot', async
     expect(cleared).toContain('none')
     await h.send(cleared)
     const request = h.adapter.requests.at(-1)!
-    expect(runtimeMessages(request)).toHaveLength(1)
+    expect(runtimeMessages(request)).toHaveLength(2)
+    expect(runtimeText(request)).toBe(cleared)
     const matches = request.messages.filter(message => message.content.some(block => block.type === 'text' && block.text === cleared))
     expect(matches.map(message => message.source?.kind).sort()).toEqual(['runtime-context', 'user'])
   } finally { await h.ctx.fiber.dispose() }
 })
 
-it('preserves derived order and message identity apart from removed stale snapshots', async () => {
+it('preserves derived order, message identity, and prior request prefix across snapshot updates', async () => {
   const h = await harness()
   try {
     await h.send()
     h.handle.write({ current: 'second' })
     await h.send()
+    const prior = h.adapter.requests.at(-2)!
     const request = h.adapter.requests.at(-1)!
     const derived = h.adapter.derived.at(-1)!
     expect(derived.filter(message => message.source?.kind === 'runtime-context')).toHaveLength(2)
-    const latest = derived.findLastIndex(message => message.source?.kind === 'runtime-context')
-    const expected = derived.filter((message, index) => message.source?.kind !== 'runtime-context' || index === latest)
-    expect(expected[0]?.role).toBe('system')
-    expect(request.messages).toHaveLength(expected.length)
-    expect(request.messages.length).toBeLessThan(derived.length)
-    for (const [index, message] of expected.entries()) expect(request.messages[index]).toBe(message)
+    expect(derived[0]?.role).toBe('system')
+    expect(request.messages).toHaveLength(derived.length)
+    expect(request.messages.slice(0, prior.messages.length)).toEqual(prior.messages)
+    for (const [index, message] of derived.entries()) expect(request.messages[index]).toBe(message)
   } finally { await h.ctx.fiber.dispose() }
 })
 
-it('does not carry a parent session snapshot into a fork child request', async () => {
+it('does not project parent session domains or post-fork updates into a user-forked root snapshot', async () => {
   const h = await harness()
   const childId = SessionId('runtime-state-child')
   try {
@@ -242,22 +252,227 @@ it('does not carry a parent session snapshot into a fork child request', async (
       meta: { parentSession: h.agent.id, isSeeded: true },
       agentOptions: { provider: 'mock', model: 'mock' },
     })
+    h.handle.write({ current: 'post-fork-parent-update' })
     const child = h.ctx.agents.get(childId)!
     child.followup(createUserMessage({ content: [{ type: 'text', text: 'child' }], source: { kind: 'user' } }))
     await child.whenIdle()
     const request = h.adapter.requests.at(-1)!
+    // Inherited fork prefix retains the historical snapshot; the child emits one own current snapshot.
+    expect(runtimeMessages(request)).toHaveLength(2)
+    const ownSnapshot = runtimeText(request)
+    expect(ownSnapshot).toContain('"child":"own"')
+    expect(ownSnapshot).not.toContain('"current":"first"')
+    expect(ownSnapshot).not.toContain('"domain":"alpha"')
+    expect(requestText(request)).not.toContain('post-fork-parent-update')
+  } finally { await h.ctx.fiber.dispose() }
+})
+
+it('isolates default session domains from fresh/fork/grandchild subagents while projecting inheritToSubagents domains', async () => {
+  const h = await harness()
+  const spawnedId = SessionId('runtime-state-spawned')
+  const forkedId = SessionId('runtime-state-subagent-fork')
+  const grandchildId = SessionId('runtime-state-grandchild')
+  try {
+    let policy!: DomainHandle
+    let globalDomain!: DomainHandle
+    let spawnedOwn!: DomainHandle
+    await h.ctx.plugin({ inject: ['pluginState'], apply(owner: Context) {
+      policy = owner.pluginState.register('policy', {
+        scope: { kind: 'session', id: h.agent.id },
+        inheritToSubagents: true,
+      })
+      policy.write({ rule: 'protected-core' })
+      globalDomain = owner.pluginState.register('global-shared')
+      globalDomain.write({ persona: 'shared' })
+      spawnedOwn = owner.pluginState.register('child-local', {
+        scope: { kind: 'session', id: spawnedId },
+      })
+      spawnedOwn.write({ local: 'spawned-only' })
+    } })
+
+    await h.send()
+    const rootRuntime = runtimeText(h.adapter.requests.at(-1)!)
+    expect(rootRuntime).toContain('"domain":"alpha"')
+    expect(rootRuntime).toContain('"domain":"policy"')
+    expect(rootRuntime).toContain('"domain":"global-shared"')
+
+    const sendChild = async (childId: SessionId, label: string, expectedRuntimeCount = 1) => {
+      const child = h.ctx.agents.get(childId)!
+      child.followup(createUserMessage({ content: [{ type: 'text', text: label }], source: { kind: 'user' } }))
+      await child.whenIdle()
+      expect(child.session.snapshotEvents().findLast(event => event.type === 'turn/end')?.data.reason.kind).toBe('completed')
+      const request = h.adapter.requests.at(-1)!
+      expect(runtimeMessages(request)).toHaveLength(expectedRuntimeCount)
+      return { runtime: runtimeText(request), fullText: requestText(request) }
+    }
+
+    const spawned = await h.ctx.agents.create({
+      sessionId: spawnedId,
+      parentAgent: h.agent,
+      meta: { parentSession: h.agent.id, origin: 'subagent' },
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    const events = h.agent.session.snapshotEvents()
+    const boundary = events.at(-1)!.seq
+    await h.ctx.agents.create({
+      sessionId: forkedId,
+      parentAgent: h.agent,
+      seed: buildForkSeed(events, boundary),
+      inheritedEventCount: SessionLogOffset(boundary + 1),
+      meta: { parentSession: h.agent.id, isSeeded: true, origin: 'subagent' },
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    await h.ctx.agents.create({
+      sessionId: grandchildId,
+      parentAgent: spawned.agent,
+      meta: { parentSession: spawnedId, origin: 'subagent', delegationDepth: 2 },
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+
+    // Parent updates its default (non-inheritable) session domain after subagents are created.
+    h.handle.write({ current: 'parent-live-update' })
+
+    const spawnedResult = await sendChild(spawnedId, 'spawned', 1)
+    expect(spawnedResult.runtime).toContain('<current_plugin_state>')
+    expect(spawnedResult.runtime).toContain('"domain":"policy"')
+    expect(spawnedResult.runtime).toContain('"rule":"protected-core"')
+    expect(spawnedResult.runtime).toContain('"domain":"global-shared"')
+    expect(spawnedResult.runtime).toContain('"domain":"child-local"')
+    expect(spawnedResult.runtime).not.toContain('"domain":"alpha"')
+    expect(spawnedResult.fullText).not.toContain('parent-live-update')
+
+    // Delegated subagent fork drops inherited parent runtime-context snapshots so
+    // non-inheritable parent domains never re-enter the subagent's model request.
+    const forkedResult = await sendChild(forkedId, 'subagent-fork', 1)
+    expect(forkedResult.runtime).toContain('<current_plugin_state>')
+    expect(forkedResult.runtime).toContain('"domain":"policy"')
+    expect(forkedResult.runtime).toContain('"rule":"protected-core"')
+    expect(forkedResult.runtime).toContain('"domain":"global-shared"')
+    expect(forkedResult.runtime).not.toContain('"domain":"alpha"')
+    expect(forkedResult.runtime).not.toContain('"current":"first"')
+    expect(forkedResult.fullText).not.toContain('"domain":"alpha"')
+    expect(forkedResult.fullText).not.toContain('"current":"first"')
+    expect(forkedResult.fullText).not.toContain('parent-live-update')
+
+    const grandchildResult = await sendChild(grandchildId, 'grandchild', 1)
+    expect(grandchildResult.runtime).toContain('<current_plugin_state>')
+    expect(grandchildResult.runtime).toContain('"domain":"policy"')
+    expect(grandchildResult.runtime).toContain('"rule":"protected-core"')
+    expect(grandchildResult.runtime).toContain('"domain":"global-shared"')
+    expect(grandchildResult.runtime).not.toContain('"domain":"alpha"')
+    expect(grandchildResult.fullText).not.toContain('parent-live-update')
+    // Intermediate subagent's own non-inheritable domain does not leak to grandchild.
+    expect(grandchildResult.runtime).not.toContain('"domain":"child-local"')
+  } finally { await h.ctx.fiber.dispose() }
+})
+
+it('walks evicted intermediate subagent parents through session header lineage without looping', async () => {
+  const h = await harness()
+  const intermediateId = SessionId('runtime-state-evicted-parent')
+  const grandchildId = SessionId('runtime-state-cold-grandchild')
+  const loopAId = SessionId('runtime-state-loop-a')
+  const loopBId = SessionId('runtime-state-loop-b')
+  try {
+    await h.ctx.plugin({ inject: ['pluginState'], apply(owner: Context) {
+      owner.pluginState.register('policy', {
+        scope: { kind: 'session', id: h.agent.id },
+        inheritToSubagents: true,
+      }).write({ rule: 'inherited-policy' })
+    } })
+    h.ctx.sessions.create(intermediateId, { meta: { parentSession: h.agent.id, origin: 'subagent' } })
+    await h.ctx.agents.create({
+      sessionId: grandchildId,
+      meta: { parentSession: intermediateId, origin: 'subagent', delegationDepth: 2 },
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    const grandchild = h.ctx.agents.get(grandchildId)!
+    grandchild.followup(createUserMessage({ content: [{ type: 'text', text: 'cold-grandchild' }], source: { kind: 'user' } }))
+    await grandchild.whenIdle()
+    expect(grandchild.session.snapshotEvents().findLast(event => event.type === 'turn/end')?.data.reason.kind).toBe('completed')
+    const grandchildRequest = h.adapter.requests.at(-1)!
+    expect(runtimeMessages(grandchildRequest)).toHaveLength(1)
+    const grandchildRuntime = runtimeText(grandchildRequest)
+    expect(grandchildRuntime).toContain('<current_plugin_state>')
+    expect(grandchildRuntime).toContain('"domain":"policy"')
+    expect(grandchildRuntime).toContain('"rule":"inherited-policy"')
+    expect(grandchildRuntime).not.toContain('"domain":"alpha"')
+
+    h.ctx.sessions.create(loopBId, { meta: { parentSession: loopAId, origin: 'subagent' } })
+    await h.ctx.agents.create({
+      sessionId: loopAId,
+      meta: { parentSession: loopBId, origin: 'subagent' },
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    const loopA = h.ctx.agents.get(loopAId)!
+    loopA.followup(createUserMessage({ content: [{ type: 'text', text: 'cyclic' }], source: { kind: 'user' } }))
+    await loopA.whenIdle()
+    expect(loopA.session.snapshotEvents().findLast(event => event.type === 'turn/end')?.data.reason.kind).toBe('completed')
+    const loopRequest = h.adapter.requests.at(-1)!
+    expect(runtimeMessages(loopRequest)).toHaveLength(0)
+    expect(requestText(loopRequest)).not.toContain('"domain":"policy"')
+    expect(requestText(loopRequest)).not.toContain('"domain":"alpha"')
+  } finally { await h.ctx.fiber.dispose() }
+})
+
+it('does not leak original root session state to a subagent spawned from a user-forked root', async () => {
+  const h = await harness()
+  const forkRootId = SessionId('runtime-state-user-fork-root')
+  const forkChildId = SessionId('runtime-state-user-fork-child')
+  try {
+    await h.ctx.plugin({ inject: ['pluginState'], apply(owner: Context) {
+      owner.pluginState.register('root-policy', {
+        scope: { kind: 'session', id: h.agent.id },
+        inheritToSubagents: true,
+      }).write({ rule: 'original-root-only' })
+    } })
+    await h.send()
+    const events = h.agent.session.snapshotEvents()
+    const boundary = events.at(-1)!.seq
+    await h.ctx.agents.create({
+      sessionId: forkRootId,
+      seed: buildForkSeed(events, boundary),
+      inheritedEventCount: SessionLogOffset(boundary + 1),
+      meta: { parentSession: h.agent.id, isSeeded: true },
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    const forkRoot = h.ctx.agents.get(forkRootId)!
+    await h.ctx.plugin({ inject: ['pluginState'], apply(owner: Context) {
+      owner.pluginState.register('beta', {
+        scope: { kind: 'session', id: forkRootId },
+        inheritToSubagents: true,
+      }).write({ forked: 'own' })
+      owner.pluginState.register('fork-live', {
+        scope: { kind: 'session', id: forkRootId },
+      }).write({ transient: 'root-only' })
+    } })
+    await h.ctx.agents.create({
+      sessionId: forkChildId,
+      parentAgent: forkRoot,
+      meta: { parentSession: forkRootId, origin: 'subagent', delegationDepth: 1 },
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    const forkChild = h.ctx.agents.get(forkChildId)!
+    forkChild.followup(createUserMessage({ content: [{ type: 'text', text: 'fork-subagent' }], source: { kind: 'user' } }))
+    await forkChild.whenIdle()
+    expect(forkChild.session.snapshotEvents().findLast(event => event.type === 'turn/end')?.data.reason.kind).toBe('completed')
+    const request = h.adapter.requests.at(-1)!
     expect(runtimeMessages(request)).toHaveLength(1)
-    const body = requestText(request)
-    expect(body).toContain('"child":"own"')
-    expect(body).not.toContain('"current":"first"')
-    expect(body).not.toContain('"domain":"alpha"')
+    const runtime = runtimeText(request)
+    expect(runtime).toContain('"domain":"beta"')
+    expect(runtime).toContain('"forked":"own"')
+    expect(runtime).not.toContain('"domain":"fork-live"')
+    expect(runtime).not.toContain('"domain":"root-policy"')
+    expect(runtime).not.toContain('"domain":"alpha"')
+    expect(runtime).not.toContain('"current":"first"')
   } finally { await h.ctx.fiber.dispose() }
 })
 
 it('reprojects a shadowed required snapshot after pressure compaction and keeps teaching at system node zero', async () => {
   const h = await harness(true, 4096)
   try {
-    new BasicCompactionEngine(h.ctx, { auto: true, thresholdRatio: 0.5, headroomTokens: 0, retainTokens: 20, maxTokens: 64, compactionRetries: 0 })
+    new BasicCompactionEngine(h.ctx, {
+      auto: true, thresholdRatio: 0.5, headroomTokens: 0, retainTokens: 20, maxTokens: 64, compactionRetries: 0,
+    })
     await h.send('older history '.repeat(1800))
     const events = h.agent.session.snapshotEvents()
     const summary = events.find(event => event.type === 'compaction/summary')

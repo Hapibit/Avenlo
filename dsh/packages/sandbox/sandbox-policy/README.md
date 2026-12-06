@@ -69,6 +69,8 @@ This section explains policy resolution, the per-session store, and the model-vi
 
 ### Resolution precedence
 
+Temporary process restrictions apply to the initiating Session without changing its stored sandbox mode. Process owners register pending work, record verified full read-only enforcement, and release the activity after cleanup. A restriction may preserve named structured tools in PTC mode, intersected with any other matching restriction.
+
 `resolve({ session, mode })` returns one complete per-call policy: an approved explicit mode outranks the session's last `sandbox/mode` event, which outranks the deployment default. The session's immutable `cwd` supplies the workspace root; otherwise the configured fallback applies. Absolute execution-world spelling is preserved. Enforcing providers canonicalize the root on their own filesystem, so remote `symlink/..` paths are never resolved on the Harness host.
 
 ### The per-session store

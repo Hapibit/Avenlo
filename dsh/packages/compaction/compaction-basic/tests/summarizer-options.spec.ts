@@ -1,0 +1,173 @@
+import { describe, expect, it } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import LlmRuntime, { createUserMessage, LlmAdapter, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
+import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { summarizeWithLlm } from '@deepseek-ai/dsh-compaction-basic/src/summarizer.ts'
+
+class ConfigurableSummaryAdapter extends LlmAdapter {
+  readonly requests: GenerateOptions[] = []
+
+  constructor(private readonly modelInfo: Partial<Omit<LlmResolvedModelInfo, 'provider' | 'id' | 'name'>>) {
+    super()
+  }
+
+  override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+    return Promise.resolve({
+      provider,
+      id: model,
+      name: model,
+      ...this.modelInfo,
+    })
+  }
+
+  override async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    this.requests.push(options)
+    yield { type: 'block-start', index: 0, blockType: 'text' }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: 'compact summary' } }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+}
+
+function makeOwner(provider = 'mock', model = 'mock-model'): Agent {
+  const session = Session.create(SessionId('summarizer-options-session'))
+  return { session, options: { provider, model } } as Agent
+}
+
+describe('summarizeWithLlm model capability clamping and reasoning effort', () => {
+  it('clamps config.maxTokens to model defaultMaxTokens and picks the lowest reasoning effort', async () => {
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    const adapter = new ConfigurableSummaryAdapter({
+      defaultMaxTokens: 32768,
+      reasoning: {
+        efforts: [
+          { id: ReasoningEffortId('off'), name: 'Off' },
+          { id: ReasoningEffortId('low'), name: 'Low' },
+          { id: ReasoningEffortId('high'), name: 'High' },
+        ],
+        defaultEffort: ReasoningEffortId('high'),
+      },
+    })
+    ctx.llm.registerAdapter(['mock'], adapter)
+    try {
+      const result = await summarizeWithLlm(
+        ctx,
+        { summarizationProvider: '', summarizationModel: '', maxTokens: 65536 },
+        {
+          messages: [createUserMessage({
+            content: [{ type: 'text', text: 'earlier history' }],
+            source: { kind: 'user' },
+          })],
+        },
+        makeOwner(),
+      )
+
+      expect(adapter.requests).toHaveLength(1)
+      expect(adapter.requests[0]?.maxTokens).toBe(32768)
+      expect(adapter.requests[0]?.reasoningEffort).toBe('off')
+      expect(result.maxTokens).toBe(32768)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('keeps smaller config.maxTokens and falls back to the first declared reasoning effort', async () => {
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    const adapter = new ConfigurableSummaryAdapter({
+      defaultMaxTokens: 32768,
+      reasoning: {
+        efforts: [
+          { id: ReasoningEffortId('medium'), name: 'Medium' },
+          { id: ReasoningEffortId('high'), name: 'High' },
+        ],
+        defaultEffort: ReasoningEffortId('high'),
+      },
+    })
+    ctx.llm.registerAdapter(['mock'], adapter)
+    try {
+      const result = await summarizeWithLlm(
+        ctx,
+        { summarizationProvider: '', summarizationModel: '', maxTokens: 4096 },
+        {
+          messages: [createUserMessage({
+            content: [{ type: 'text', text: 'earlier history' }],
+            source: { kind: 'user' },
+          })],
+        },
+        makeOwner(),
+      )
+
+      expect(adapter.requests).toHaveLength(1)
+      expect(adapter.requests[0]?.maxTokens).toBe(4096)
+      expect(adapter.requests[0]?.reasoningEffort).toBe('medium')
+      expect(result.maxTokens).toBe(4096)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('falls back safely when resolveModelInfo throws or omits model limits and reasoning', async () => {
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    const adapter = new ConfigurableSummaryAdapter({})
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const originalResolve = ctx.llm.resolveModelInfo.bind(ctx.llm)
+    ctx.llm.resolveModelInfo = () => Promise.reject(new Error('lookup unsupported'))
+    try {
+      const result = await summarizeWithLlm(
+        ctx,
+        { summarizationProvider: '', summarizationModel: '', maxTokens: 16384 },
+        {
+          messages: [createUserMessage({
+            content: [{ type: 'text', text: 'earlier history' }],
+            source: { kind: 'user' },
+          })],
+        },
+        makeOwner(),
+      )
+
+      expect(adapter.requests).toHaveLength(1)
+      expect(adapter.requests[0]?.maxTokens).toBe(16384)
+      expect(adapter.requests[0]?.reasoningEffort).toBeUndefined()
+      expect(result.maxTokens).toBe(16384)
+    } finally {
+      ctx.llm.resolveModelInfo = originalResolve
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('rethrows when resolveModelInfo fails after the caller signal is already aborted', async () => {
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    const adapter = new ConfigurableSummaryAdapter({})
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const originalResolve = ctx.llm.resolveModelInfo.bind(ctx.llm)
+    const controller = new AbortController()
+    const abortReason = new Error('compaction aborted')
+    ctx.llm.resolveModelInfo = () => {
+      controller.abort(abortReason)
+      return Promise.reject(abortReason)
+    }
+    try {
+      await expect(summarizeWithLlm(
+        ctx,
+        { summarizationProvider: '', summarizationModel: '', maxTokens: 16384 },
+        {
+          messages: [createUserMessage({
+            content: [{ type: 'text', text: 'earlier history' }],
+            source: { kind: 'user' },
+          })],
+        },
+        makeOwner(),
+        controller.signal,
+      )).rejects.toThrow('compaction aborted')
+      expect(adapter.requests).toHaveLength(0)
+    } finally {
+      ctx.llm.resolveModelInfo = originalResolve
+      await ctx.fiber.dispose()
+    }
+  })
+})

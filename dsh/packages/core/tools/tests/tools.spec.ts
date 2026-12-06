@@ -741,6 +741,40 @@ describe('ToolRuntime', () => {
     expect(err.name).toBe('ToolNotFoundError')
     expect(err.code).toBe('UNKNOWN_TOOL')
     expect(err.message).toBe('unknown tool "ghost"')
+    expect(err.suggestions).toEqual([])
+
+    const withSuggestions = new ToolNotFoundError('read_fiel', undefined, ['read_file', 'write_file'])
+    expect(withSuggestions.code).toBe('UNKNOWN_TOOL')
+    expect(withSuggestions.message).toBe('unknown tool "read_fiel" — did you mean: read_file, write_file?')
+    expect(withSuggestions.suggestions).toEqual(['read_file', 'write_file'])
+
+    const reachable = new ToolNotFoundError('write', 'call via run_code', ['write_file'])
+    expect(reachable.message).toBe('unknown tool "write": call via run_code')
+    expect(reachable.suggestions).toEqual([])
+  })
+
+  it('suggests up to 3 similar visible tool names and omits unrelated names', async () => {
+    const ctx = await setup()
+    for (const name of ['read_file', 'write_file', 'list_files', 'delete_file', 'search_code']) {
+      ctx.tools.register({ ...echoTool, name })
+    }
+
+    const typo = await ctx.tools.execute({ signal: testToolSignal, callId: ToolCallId('typo'), name: 'read_fiel', arguments: {} })
+    expect(typo.isError).toBe(true)
+    expect(typo.error?.info).toEqual({ name: 'ToolNotFoundError', code: 'UNKNOWN_TOOL' })
+    expect(typo.error?.message).toMatch(/^unknown tool "read_fiel" — did you mean: read_file/)
+    const suggested = typo.error!.message.split(' — did you mean: ')[1]!.replace(/\?$/, '').split(', ')
+    expect(suggested.length).toBeLessThanOrEqual(3)
+    expect(suggested[0]).toBe('read_file')
+
+    const camel = await ctx.tools.execute({ signal: testToolSignal, callId: ToolCallId('camel'), name: 'readFile', arguments: {} })
+    expect(camel.error?.message).toMatch(/^unknown tool "readFile" — did you mean: read_file/)
+
+    const swapped = await ctx.tools.execute({ signal: testToolSignal, callId: ToolCallId('swap'), name: 'file_read', arguments: {} })
+    expect(swapped.error?.message).toContain('read_file')
+
+    const unrelated = await ctx.tools.execute({ signal: testToolSignal, callId: ToolCallId('none'), name: 'completely_unrelated_xyz', arguments: {} })
+    expect(unrelated.error?.message).toBe('unknown tool "completely_unrelated_xyz"')
   })
 
   it('lets a tools/pre-execute listener deny a call (permission pattern)', async () => {
@@ -2736,6 +2770,65 @@ describe('defineTool validation (the runtime-validation Agent Note, part 1)', ()
     expect(result.isError).toBe(true)
     expect(result.error).toEqual({
       message: 'invalid arguments: missing required property "path"',
+      info: { name: 'ToolArgsError', code: 'INVALID_ARGS' },
+    })
+  })
+
+  it('appends non-redundant enum and examples hints on validation failures', async () => {
+    const spec = {
+      mode: { type: 'string', enum: ['fast', 'accurate'], required: true },
+      path: { type: 'string', required: true, examples: ['/src/index.ts'] },
+      format: { type: 'string', enum: ['json', 'yaml'], examples: ['json'] },
+      config: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          retries: { type: 'integer', examples: [1, 3] },
+        },
+      },
+      tags: {
+        type: 'array',
+        items: { type: 'string', enum: ['alpha', 'beta'] },
+      },
+    } satisfies ParameterSchemaSpec
+
+    // Missing required fields with enum / examples include hints.
+    expect(validateArgs(spec, {})).toEqual([
+      'missing required property "mode" (allowed: ["fast","accurate"])',
+      'missing required property "path" (examples: ["/src/index.ts"])',
+    ])
+
+    // Wrong type on an enum field includes allowed values; wrong enum value does not duplicate them.
+    expect(validateArgs(spec, { mode: 123, path: '/ok', format: 'xml' })).toEqual([
+      '"mode" must be a string (allowed: ["fast","accurate"])',
+      '"format" must be one of ["json","yaml"] (examples: ["json"])',
+    ])
+
+    // Nested object properties and array items also receive hints.
+    expect(validateArgs(spec, { mode: 'fast', path: '/ok', config: { retries: 'two' }, tags: [42] })).toEqual([
+      '"config.retries" must be an integer (examples: [1,3])',
+      '"tags[0]" must be a string (allowed: ["alpha","beta"])',
+    ])
+
+    // End-to-end ToolArgsError surfaces the hints to the model.
+    const ctx = await setup()
+    ctx.tools.register(defineContentToolFixture({
+      name: 'runner',
+      description: 'runs in a mode',
+      parameters: spec,
+      async execute(args) {
+        return [{ type: 'text', text: `${args.mode}:${args.path}` }]
+      },
+    }))
+    const failed = await ctx.tools.execute({
+      signal: testToolSignal,
+      callId: ToolCallId('hinted'),
+      name: 'runner',
+      arguments: { mode: 1, path: 2 },
+    })
+    expect(failed.isError).toBe(true)
+    expect(failed.error).toEqual({
+      message: 'invalid arguments: "mode" must be a string (allowed: ["fast","accurate"]); "path" must be a string (examples: ["/src/index.ts"])',
       info: { name: 'ToolArgsError', code: 'INVALID_ARGS' },
     })
   })

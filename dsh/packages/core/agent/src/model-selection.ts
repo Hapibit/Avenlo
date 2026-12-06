@@ -36,6 +36,20 @@ export interface ModelSelectionRef {
   assembled: ModelSelection | undefined
 }
 
+const selectionsByContext = new WeakMap<Context, Set<{ selection: ModelSelectionRef }>>()
+
+/**
+ * Read the unassembled selection when exactly one owner is registered.
+ * @param agentCtx - the exact context passed to installModelSelection.
+ * @returns a detached selection, or undefined when absent or ambiguous.
+ */
+export function snapshotModelSelection(agentCtx: Context): ModelSelection | undefined {
+  const entries = selectionsByContext.get(agentCtx)
+  if (entries?.size !== 1) return undefined
+  const selection = entries.values().next().value?.selection.current
+  return selection === undefined ? undefined : { ...selection }
+}
+
 function sameRoute(left: ModelSelection, right: ModelSelection): boolean {
   return left.provider === right.provider && left.model === right.model
 }
@@ -79,6 +93,14 @@ function modelSwitchNotice(previous: ModelSelection, selected: ModelSelection) {
  * @returns Disposer for all scoped waterfall listeners.
  */
 export function installModelSelection(agentCtx: Context, selection: ModelSelectionRef): () => void {
+  let entries = selectionsByContext.get(agentCtx)
+  if (entries === undefined) {
+    entries = new Set()
+    selectionsByContext.set(agentCtx, entries)
+  }
+  const registration = { selection }
+  entries.add(registration)
+  const disposeSelection = agentCtx.effect(() => () => { entries.delete(registration) })
   const disposeAssembly = agentCtx.on('system-prompt/assemble', async (_assembly, _context, next) => {
     const selected = selection.current
     const assembled = await next()
@@ -125,6 +147,9 @@ export function installModelSelection(agentCtx: Context, selection: ModelSelecti
     { prepend: true },
   )
   return () => {
+    void Promise.resolve(disposeSelection()).catch((error: unknown) => {
+      agentCtx.logger.warn('Model selection cleanup failed: %s', error instanceof Error ? error.name : typeof error)
+    })
     disposeAssembly()
     disposeRequest()
     disposeNotice()

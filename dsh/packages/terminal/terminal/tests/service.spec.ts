@@ -37,6 +37,7 @@ function stubAgent(ctx: Context, rawId: string): Agent {
     cancel() {},
     runMaintenance: task => task(new AbortController().signal),
     whenIdle: () => Promise.resolve(),
+    tryGenerateEphemeral: async () => ({ kind: 'unavailable' as const }),
   }
   agentScopeDisposers.set(agent, async () => { await scopeFiber.dispose() })
   return agent

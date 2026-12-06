@@ -247,11 +247,21 @@ export function apply(ctx: Context, config: Config = {}): void {
     )
   }
 
+  const ownedTools = new WeakSet<ToolDefinition>()
+
   // Cross-call guidance belongs in the prompt rather than one-call schema prose.
   ctx.systemPrompt.section({
     name: 'tool:bash',
     order: ctx.systemPrompt.getSectionOrder('TOOL_BASH'),
-    text: 'Check the [exit code: N] marker on every bash result; investigate failures before moving on.',
+    text: ({ scope }) => {
+      const tool = ctx.tools.get('bash', scope)
+      return tool !== undefined && ownedTools.has(tool)
+        ? 'Inspect each bash result. In native foreground results, a clean exit adds no exit marker; a nonzero exit without a signal is marked [exit code: N]. '
+        + 'Check signal, stop, timeout, and background status too. '
+        + 'In PTC, inspect kind: foreground results provide exitCode, signal, timedOut, and aborted, with stopped when applicable; inspect sandbox.denied and sandbox.runnerFailed when present; '
+        + 'background or promoted results provide a jobId and are not final command results. Investigate failures before moving on.'
+        : ''
+    },
   })
 
   /**
@@ -365,7 +375,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       const stopped = attached.stopped()
       return { kind: 'foreground' as const, ...canonicalBashResult(result, spec.workdir), ...stopped !== undefined ? { stopped } : {} }
     }
-    return defineTool({
+    const definition = defineTool({
       name: 'bash',
       description: bashDescription(),
       parameters: {
@@ -532,6 +542,8 @@ export function apply(ctx: Context, config: Config = {}): void {
       presentCall: presentBashCall,
       presentResult: presentBashResult,
     })
+    ownedTools.add(definition)
+    return definition
   }
 
   // The background surface follows the registry. The foreground-only variant
@@ -545,12 +557,48 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
   let foregroundOnly = ctx.get('jobs') === undefined ? ctx.tools.register(bashTool(undefined)) : undefined
   ctx.inject(['jobs'], (jobCtx) => {
-    foregroundOnly?.()
-    foregroundOnly = undefined
-    const unregister = ctx.tools.register(bashTool(jobCtx.jobs))
-    jobCtx.effect(() => () => {
-      unregister()
-      if (ctx.fiber.state === FiberState.ACTIVE) foregroundOnly = ctx.tools.register(bashTool(undefined))
-    })
+    let unregister: (() => void) | undefined
+    try {
+      foregroundOnly?.()
+      foregroundOnly = undefined
+      unregister = ctx.tools.register(bashTool(jobCtx.jobs))
+      const unregisterJobTool = unregister
+      jobCtx.effect(() => () => {
+        let removalFailed = false
+        let removalError: unknown
+        try {
+          unregisterJobTool()
+        } catch (error) {
+          removalFailed = true
+          removalError = error
+        }
+        try {
+          if (ctx.fiber.uid !== null && ctx.fiber.state === FiberState.ACTIVE) {
+            foregroundOnly = ctx.tools.register(bashTool(undefined))
+          }
+        } catch (restoreError) {
+          if (removalFailed) throw new AggregateError([removalError, restoreError], 'bash: job removal and foreground restoration failed')
+          throw restoreError
+        }
+        if (removalFailed) throw removalError
+      })
+    } catch (error) {
+      const errors = [error]
+      try {
+        unregister?.()
+      } catch (cleanupError) {
+        errors.push(cleanupError)
+      }
+      foregroundOnly = undefined
+      if (ctx.fiber.uid !== null && (ctx.fiber.state === FiberState.ACTIVE || ctx.fiber.state === FiberState.LOADING)) {
+        try {
+          foregroundOnly = ctx.tools.register(bashTool(undefined))
+        } catch (restoreError) {
+          errors.push(restoreError)
+        }
+      }
+      if (errors.length > 1) throw new AggregateError(errors, 'bash: job registration cleanup or foreground restoration failed')
+      throw error
+    }
   })
 }

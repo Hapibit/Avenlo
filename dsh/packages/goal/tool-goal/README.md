@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-`dsh-tool-goal` lets a model read persisted goals and infer and create a long-running goal from a direct human request. Creating, editing, pausing, or resuming requires that direct request in a top-level agent turn; completing or blocking also works in an autonomous goal round. Updates require the exact goal id and revision returned by a prior read. `resume` rearms active-but-disarmed or blocked goals, while users resume durable paused goals through Web or `/goal resume`. Autonomous blocking requires the same condition for a configurable threshold of three consecutive rounds by default.
+`dsh-tool-goal` lets a model read persisted goals and infer a goal for automatic continuation across rounds from a direct human request. Creating, editing, pausing, or resuming requires that direct request in a top-level agent turn; completing or blocking also works in an autonomous goal round. Updates require the exact goal id and revision returned by a prior read. `resume` rearms active-but-disarmed or blocked goals with remaining round capacity, while users resume durable paused goals through Web or `/goal resume`. Autonomous blocking requires the same condition for a configurable threshold of three consecutive rounds by default.
 
 ## Table of Contents
 
@@ -35,9 +35,11 @@ All three tools return the same compact JSON — `{ goal: null }` when no goal i
 |---|---|
 | `get_goal()` | Reads the current goal, or `null` when none is current |
 | `create_goal(objective, max_goal_rounds?)` | Creates one goal from a direct top-level human turn |
-| `update_goal(goal_id, revision, action, objective?, max_goal_rounds?, blocked_reason?)` | `edit`, `pause`, `resume`, `complete`, or `blocked` on the exact goal revision |
+| `update_goal(goal_id, revision, action, objective?, max_goal_rounds?, blocked_reason?, decision_round?)` | Mutates the exact goal revision or submits a `continue`, `yield`, or `wait` decision |
 
 Call `get_goal` before `update_goal` and copy the exact `goal_id` and `revision`; all calls are exclusive, so a model-ordered batch observes earlier mutations and their new revisions. Replacements belong only to `edit`; `blocked_reason` is required only for `blocked` and is persisted with the stable code `model-reported`. Strict-schema empty-string and zero fillers count as omitted, while meaningful values remain limited to their action.
+
+For `continue`, `yield`, or `wait`, set `decision_round` to the current `roundsStarted`. The driver binds the decision to the current live agent and turn. New input invalidates an older decision. `wait` and `yield` disarm later goal rounds without cancelling work already running; they do not schedule unstarted work by dependency.
 
 ### Configure it
 
@@ -52,7 +54,7 @@ The value must be a positive safe integer. It supplies both the hard lower bound
 
 ### Authority rules
 
-The tools execute only for the exact live calling agent inside its active driver with an open turn. `create`, `edit`, `pause`, and `resume` additionally require a direct human message in a runtime-root agent's current turn — a subagent or a non-human producer cannot create or edit goals. `resume` rejects a durable paused goal before the goal service runs; that state belongs to the user-facing resume path. `complete` and `blocked` also accept the exact current goal round: a goal-sourced round may complete the goal immediately, but a blocked call is mechanically rejected until the configured number of consecutive rounds has passed — the model judges whether the same condition actually persisted and must describe it in `blocked_reason`. A direct human request may stop a goal immediately.
+The tools execute only for the exact live calling agent inside its active driver with an open turn. `create`, `edit`, `pause`, and `resume` require an admitted owner Web prompt for the current Goal state; a `user` source label alone is insufficient. `resume` rejects a durable paused goal before the goal service runs; that state belongs to the user-facing resume path, and all resume paths require remaining round capacity. `complete` and `blocked` also accept a current goal round verified and committed by the driver: an autonomous blocked call is mechanically rejected until the configured number of goal rounds has been admitted; the model judges whether the same condition persisted across consecutive rounds and must describe it in `blocked_reason`.
 
 An autonomous round that successfully reports `complete` or `blocked` also ends the physical turn after that step, and the model receives a closing instruction to write the final message to the user. Direct-human mutations never trigger that stop: the assistant may acknowledge the change and the loop keeps concurrent human steering available.
 
@@ -68,9 +70,9 @@ This section explains how the tools enforce authority and render output; the obs
 
 ### Design
 
-- **Authority at execution.** Every call resolves the exact live agent, its inherited `AgentRegistry` initiator, running status, and an open turn; `create`, `edit`, `pause`, and `resume` additionally require an accepted `{ kind: 'user' }` message or steering event in a runtime-root agent's current turn. A durable paused goal fails the `resume` action with `GOAL_TOOL_RESUME_PAUSED`; the user-facing command or Web control owns that transition. Durable fork lineage does not demote a resumed root; live subagent ownership does.
-- **Host attestation of human input.** `{ kind: 'user' }` is assigned by `Agent.followup()` and `steer()` when their caller omits a source, so plugins, schedulers, and other non-human producers must pass their own source rather than inheriting human authority.
-- **System-prompt guidance with the configured threshold.** The package registers one `tool:goal` system-prompt section whose fixed text interpolates `blockedAfterConsecutiveRounds`; the same value is the hard lower bound enforced at execution.
+- **Authority at execution.** Every call resolves the exact live agent, its inherited `AgentRegistry` initiator, running status, and an open turn; `create`, `edit`, `pause`, and `resume` additionally require the current root agent's exact admitted owner Web prompt. A durable paused goal fails the `resume` action with `GOAL_TOOL_RESUME_PAUSED`; the user-facing command or Web control owns that transition. Durable fork lineage does not demote a resumed root; live subagent ownership does.
+- **Input attribution.** The process-local Web admission binds the authenticated browser Gateway invocation, message, turn, and current Goal state; a verified synchronous tool mutation can advance that same request to its resulting revision. A `user` source label alone does not grant this authority.
+- **System-prompt guidance with the configured threshold.** The package registers one `tool:goal` system-prompt section whose fixed text interpolates `blockedAfterConsecutiveRounds`; the same value is the hard lower bound for autonomous blocked calls at execution.
 - **Wrap-up context for terminal rounds.** A successful autonomous `complete` or `blocked` defers a closing `<goal_complete>` or `<goal_blocked>` instruction so the model addresses the user once before the turn ends; direct-human mutations never defer this context.
 
 ### Source map
@@ -108,12 +110,12 @@ The tools are the model-facing half of the goal surface; read these pages for th
 
 #### What the model sees
 
-A fixed goal policy allows inferring goal intent in any language, explains rearming after resume/fork, and limits completion/blocking claims; creation scope and read-before-update refs live in the tool definitions. Durable paused resume is rejected at execution with `GOAL_TOOL_RESUME_PAUSED`; the user-facing goal control owns that transition. The configured threshold is interpolated into that guidance.
+A fixed goal policy describes when to infer intent for automatic continuation, checks current state and remaining rounds before rearming, explains paused-goal recovery, and distinguishes autonomous blocking from direct human requests. Durable paused resume is rejected at execution with `GOAL_TOOL_RESUME_PAUSED`; the user-facing goal control owns that transition. The configured threshold is interpolated into that guidance.
 
 ##### Goal policy
 
 ```markdown
-create_goal may infer goal intent from a direct human request in any language. After session resume or fork, an active goal is disarmed: when a human asks to continue or resume in any wording or language, use update_goal action resume to rearm it. Mark complete only when the objective is actually achieved. Mark blocked only after the same blocking condition persists for at least 3 consecutive goal rounds, and report that concrete condition in blocked_reason; difficulty, uncertainty, or useful remaining work is not blocked.
+create_goal may infer goal intent from a direct human request only when the request calls for automatic cross-round continuation; ordinary multi-step requests, investigation, or delegation do not need a goal. Resume or fork disarms an active goal; read get_goal first if available before continuing or acting on it, and never resume an unrelated goal or raise max_goal_rounds without explicit user approval. paused goals cannot be resumed with update_goal — direct the user to a goal resume control when rounds remain. Mark complete only when the objective is genuinely achieved; mark autonomous blocked only after the same condition persists for at least 3 consecutive goal rounds (threshold skipped on explicit human request). Before an automatic round ends with authorized work remaining, call get_goal and submit update_goal(continue|yield|wait, decision_round=roundsStarted); an undecided goal disarms automatically and held unverified input needs owner Web approval or the UI control.
 ```
 
 #### Token effect
@@ -145,11 +147,11 @@ Schemas are prefix-stable while their definitions and visibility are unchanged. 
 
 These limits define when the goal tools are a poor fit or need special care. They are current package constraints, not a task backlog.
 
-- **Semantic intent remains model judgment** — execution can prove that the current turn contains a direct human message, not whether the request is substantial enough to merit a goal.
-- **Same-condition blocking remains model judgment** — the runtime enforces distinct admitted-round count, not semantic equivalence of obstacles; an independent evaluator is deferred.
+- **Input and intent limits** — model-initiated mutations requiring direct input currently accept owner Web prompts only; SDK, voice, and pet inputs are not connected to this proof. The proof does not establish a physical person's identity or the model's interpretation of the request, and does not isolate malicious plugins in the same process.
+- **Same-condition blocking remains model judgment** — the runtime counts admitted rounds for autonomous blocking, not consecutive occurrences of the same obstacle; an independent evaluator is deferred.
 - **No scheduling or direct human rendering** — these tools mutate state only; the same-session driver and `dsh-command-goal` are independent consumers of the same domain.
 - **Goal-round authority requires a driver** — the autonomous `complete`/`blocked` path is dormant unless a continuation driver admits goal-sourced user turns; mounting this tool package alone does not create them.
-- **Prompt registration is independent of filtering** — a scope may hide the tools while retaining their guidance unless the deployment scopes both registrations together.
+- **Prompt registration is independent of filtering** — a scope may hide any of `get_goal`, `create_goal`, or `update_goal` while retaining their guidance. Hidden tools cannot be called; the prompt does not restore them.
 
 <a id="dev-note"></a>
 ### Dev Note

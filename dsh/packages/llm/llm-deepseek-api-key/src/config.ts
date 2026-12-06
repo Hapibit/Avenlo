@@ -14,6 +14,18 @@ import type {
 /** Origin of the official API, the only endpoint whose `/models` listing this route follows. */
 const OFFICIAL_ORIGIN = new URL(PUBLIC_BASE_URL).origin
 
+/** Map bare official OpenAI-style roots to the official Messages API base URL. */
+function normalizeOfficialBaseURL(raw: string): string {
+  let parsed: URL
+  try { parsed = new URL(raw) }
+  catch { return raw }
+  if (parsed.origin !== OFFICIAL_ORIGIN || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return raw
+  }
+  const path = parsed.pathname.replace(/\/+$/u, '')
+  return path === '' || path === '/v1' ? PUBLIC_BASE_URL : raw
+}
+
 /** Messages configuration with a per-request API-key reference. */
 export interface Config extends ProtocolConfig, ModelListingConfig {
   /** Credential reference resolved per request; defaults to DEEPSEEK_API_KEY. */
@@ -51,7 +63,10 @@ export function plainOptions(config: Config): Options {
 export function resolveAdapterOptions(config: Options, environment?: LaunchEnvironmentSnapshot): ResolvedDeepSeekOptions {
   const { modelsTimeoutMs: _timeout, modelsMaxAgeMs: _maxAge, apiKeyEnv, ...messages } = config
   const timing = resolveListingTiming(config, 'llm-deepseek-api-key')
-  const connection = resolveProtocolOptions(messages, environment)
+  const normalizedMessages = messages.baseURL === undefined
+    ? messages
+    : { ...messages, baseURL: normalizeOfficialBaseURL(messages.baseURL) }
+  const connection = resolveProtocolOptions(normalizedMessages, environment)
   const listed = new URL(connection.baseURL).origin === OFFICIAL_ORIGIN && isBuiltInCatalog(connection.models)
   return {
     ...connection,

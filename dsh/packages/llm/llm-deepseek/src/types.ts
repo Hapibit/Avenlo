@@ -129,5 +129,5 @@ export interface DeepSeekAdapterOptions<Connection extends DeepSeekConnectionOpt
 /** Adapter-level request defaults (from plugin config). */
 export interface RequestDefaults {
   thinking?: 'enabled' | 'disabled' | undefined
-  reasoningEffort?: 'off' | 'low' | 'high' | 'max' | undefined
+  reasoningEffort?: 'off' | 'low' | 'high' | 'xhigh' | 'max' | undefined
 }

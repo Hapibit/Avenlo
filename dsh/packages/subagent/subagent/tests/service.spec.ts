@@ -4,11 +4,13 @@ import { Context } from '@deepseek-ai/cordis'
 import { type Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import PlanModeController from '@deepseek-ai/dsh-plan-mode'
 
 import { HarnessError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import { carrierKeyOf } from '@deepseek-ai/dsh-scope'
 import SubagentRuntime, {
   foldSubagentDescriptor,
+  markReadOnlyPlanningProvider,
   snapshotSubagentDescriptor,
   SUBAGENT_DESCRIPTOR_VERSION,
   SubagentError,
@@ -104,6 +106,25 @@ async function start(subagents: SubagentRuntime, provider: string, request: Suba
 }
 
 describe('SubagentRuntime', () => {
+  it('rejects unmanaged external starts for protected parents and keeps unrelated roots available', async () => {
+    const { ctx, subagents } = await service()
+    const protectedId = SessionId('restricted-parent')
+    const trackProcess = vi.fn(() => ({ release: () => {} }))
+    ctx.provide('sandboxPolicy', {
+      requiresReadOnlyProcess: (session: Session) => session.id === protectedId,
+      trackProcess,
+    } as never)
+    const external = new StubProvider('external')
+    subagents.registerProvider(external)
+    await expect(start(subagents, 'external', baseRequest({ parent: fakeParent(protectedId) })))
+      .rejects.toThrow(/approved in-process/u)
+    expect(external.startCount).toBe(0)
+    const unrelated = await start(subagents, 'external', baseRequest({ parent: fakeParent('other-parent') }))
+    await unrelated.result
+    expect(external.startCount).toBe(1)
+    expect(trackProcess).toHaveBeenCalledExactlyOnceWith(SessionId('other-parent'))
+  })
+
   it('has no owned child work before the Agent service is mounted', async () => {
     const { subagents } = await service(false)
     await expect(subagents.waitForChildren(fakeParent())).resolves.toBe(false)
@@ -653,4 +674,187 @@ it('rejects a disposed parent before starting provider execution', async () => {
     request: { parent: handle.agent, prompt: [] },
   })).rejects.toMatchObject({ code: 'UNAUTHORIZED' })
   expect(provider.startCount).toBe(0)
+})
+
+describe('in-flight provider identity pinning', () => {
+  it.each([
+    { mode: 'external', planning: false, replace: true },
+    { mode: 'continuable', planning: false, replace: true },
+    { mode: 'continuable', planning: true, replace: true },
+    { mode: 'external', planning: false, replace: false },
+    { mode: 'continuable', planning: true, replace: false },
+  ] as const)(
+    'rejects $mode startup with NO_PROVIDER when the registered provider changes during workingDirectory.ensure (planning: $planning, replace: $replace)',
+    async ({ mode, planning, replace }) => {
+      const { ctx, subagents } = await service()
+      if (planning) await ctx.plugin(PlanModeController, { section: 'Plan without writes.' })
+      const parent = (await ctx.agents.create({ sessionId: SessionId(`pin-${mode}-${String(planning)}-${String(replace)}`) })).agent
+      if (planning) ctx.planMode.set(parent, true)
+
+      const oldStart = vi.fn(async () => ({
+        id: SessionId('old-external-child'),
+        result: Promise.resolve({ output: [], stopReason: 'completed' as const }),
+        async dispose() {},
+      }))
+      const newStart = vi.fn(async () => ({
+        id: SessionId('new-external-child'),
+        result: Promise.resolve({ output: [], stopReason: 'completed' as const }),
+        async dispose() {},
+      }))
+      const oldPrepare = vi.fn(async () => ({}))
+      const newPrepare = vi.fn(async () => ({}))
+
+      const makeProvider = (kind: 'old' | 'new'): SubagentProvider => {
+        if (mode === 'external') {
+          return {
+            name: 'swapped',
+            capabilities: NO_CAPS,
+            inheritsParentContext: false,
+            start: kind === 'old' ? oldStart : newStart,
+          }
+        }
+        const provider: SubagentProvider = {
+          name: 'swapped',
+          capabilities: NO_CAPS,
+          inheritsParentContext: false,
+          prepareContinuable: kind === 'old' ? oldPrepare : newPrepare,
+        }
+        return planning ? markReadOnlyPlanningProvider(provider) : provider
+      }
+
+      const unregisterOld = subagents.registerProvider(makeProvider('old'))
+      let unregisterNew: (() => void) | undefined
+
+      const enteredEnsure = Promise.withResolvers<undefined>()
+      const releaseEnsure = Promise.withResolvers<undefined>()
+      const originalEnsure = ctx.workingDirectory.ensure.bind(ctx.workingDirectory)
+      const ensureSpy = vi.spyOn(ctx.workingDirectory, 'ensure').mockImplementation(async (agent, signal) => {
+        enteredEnsure.resolve(undefined)
+        await releaseEnsure.promise
+        return originalEnsure(agent, signal)
+      })
+
+      try {
+        const starting = subagents.startActivation({
+          provider: 'swapped',
+          label: 'in-flight',
+          delivery: 'caller',
+          signal: new AbortController().signal,
+          request: { parent, prompt: [{ type: 'text', text: 'do work' }] },
+        })
+        await enteredEnsure.promise
+        unregisterOld()
+        if (replace) unregisterNew = subagents.registerProvider(makeProvider('new'))
+        releaseEnsure.resolve(undefined)
+
+        await expect(starting).rejects.toMatchObject({ name: 'SubagentError', code: 'NO_PROVIDER' })
+        expect(oldStart).not.toHaveBeenCalled()
+        expect(newStart).not.toHaveBeenCalled()
+        expect(oldPrepare).not.toHaveBeenCalled()
+        expect(newPrepare).not.toHaveBeenCalled()
+      } finally {
+        releaseEnsure.resolve(undefined)
+        ensureSpy.mockRestore()
+        unregisterNew?.()
+        unregisterOld()
+      }
+    },
+  )
+
+  it.each(['external', 'continuable'] as const)(
+    'rejects $0 startup with NO_PROVIDER if the provider method reference mutates during workingDirectory.ensure',
+    async (mode) => {
+      const { ctx, subagents } = await service()
+      const parent = (await ctx.agents.create({ sessionId: SessionId(`mutate-${mode}`) })).agent
+      const originalStart = vi.fn(async () => ({
+        id: SessionId('mutated-external'),
+        result: Promise.resolve({ output: [], stopReason: 'completed' as const }),
+        async dispose() {},
+      }))
+      const replacedStart = vi.fn(async () => ({
+        id: SessionId('replaced-external'),
+        result: Promise.resolve({ output: [], stopReason: 'completed' as const }),
+        async dispose() {},
+      }))
+      const originalPrepare = vi.fn(async () => ({}))
+      const replacedPrepare = vi.fn(async () => ({}))
+
+      const provider: {
+        readonly name: string
+        readonly capabilities: SubagentCapabilities
+        readonly inheritsParentContext: boolean
+        start?: NonNullable<SubagentProvider['start']>
+        prepareContinuable?: NonNullable<SubagentProvider['prepareContinuable']>
+      } = mode === 'external'
+        ? { name: 'mutated', capabilities: NO_CAPS, inheritsParentContext: false, start: originalStart }
+        : { name: 'mutated', capabilities: NO_CAPS, inheritsParentContext: false, prepareContinuable: originalPrepare }
+
+      const unregister = subagents.registerProvider(provider)
+      const enteredEnsure = Promise.withResolvers<undefined>()
+      const releaseEnsure = Promise.withResolvers<undefined>()
+      const originalEnsure = ctx.workingDirectory.ensure.bind(ctx.workingDirectory)
+      const ensureSpy = vi.spyOn(ctx.workingDirectory, 'ensure').mockImplementation(async (agent, signal) => {
+        enteredEnsure.resolve(undefined)
+        await releaseEnsure.promise
+        return originalEnsure(agent, signal)
+      })
+
+      try {
+        const starting = subagents.startActivation({
+          provider: 'mutated',
+          label: 'mutated-method',
+          delivery: 'caller',
+          signal: new AbortController().signal,
+          request: { parent, prompt: [{ type: 'text', text: 'do work' }] },
+        })
+        await enteredEnsure.promise
+        if (mode === 'external') provider.start = replacedStart
+        else provider.prepareContinuable = replacedPrepare
+        releaseEnsure.resolve(undefined)
+
+        await expect(starting).rejects.toMatchObject({ name: 'SubagentError', code: 'NO_PROVIDER' })
+        expect(originalStart).not.toHaveBeenCalled()
+        expect(replacedStart).not.toHaveBeenCalled()
+        expect(originalPrepare).not.toHaveBeenCalled()
+        expect(replacedPrepare).not.toHaveBeenCalled()
+      } finally {
+        releaseEnsure.resolve(undefined)
+        ensureSpy.mockRestore()
+        unregister()
+      }
+    },
+  )
+
+  it('rejects startup with NO_PROVIDER if a registered external provider loses its start method before dispatch', async () => {
+    const { ctx, subagents } = await service()
+    const parent = (await ctx.agents.create({ sessionId: SessionId('deleted-start-parent') })).agent
+    const provider: {
+      readonly name: string
+      readonly capabilities: SubagentCapabilities
+      readonly inheritsParentContext: boolean
+      start?: NonNullable<SubagentProvider['start']>
+    } = {
+      name: 'vanishing',
+      capabilities: NO_CAPS,
+      inheritsParentContext: false,
+      start: async () => ({
+        id: SessionId('unused'),
+        result: Promise.resolve({ output: [], stopReason: 'completed' as const }),
+        async dispose() {},
+      }),
+    }
+    const unregister = subagents.registerProvider(provider)
+    try {
+      delete provider.start
+      await expect(subagents.startActivation({
+        provider: 'vanishing',
+        label: 'vanishing-start',
+        delivery: 'caller',
+        signal: new AbortController().signal,
+        request: { parent, prompt: [{ type: 'text', text: 'do work' }] },
+      })).rejects.toMatchObject({ name: 'SubagentError', code: 'NO_PROVIDER' })
+    } finally {
+      unregister()
+    }
+  })
 })

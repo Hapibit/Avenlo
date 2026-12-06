@@ -2,9 +2,9 @@ import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry, { agentEvents } from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { createUserMessage, HarnessError } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, freezeMessage, HarnessError } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
-import SessionStore, { Session, SessionId, type UserMessage } from '@deepseek-ai/dsh-session'
+import SessionStore, { Session, SessionId, type SessionSeq, type UserMessage } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import GoalService, {
   GoalError,
@@ -12,14 +12,25 @@ import GoalService, {
   decodeGoalChange,
   foldGoal,
 } from '@deepseek-ai/dsh-goal'
-import type { GoalChangeMeta, GoalRef, GoalSnapshotChangeMeta } from '@deepseek-ai/dsh-goal'
+import type { GoalChangeMeta, GoalHostPromptChannel, GoalRef, GoalSnapshotChangeMeta } from '@deepseek-ai/dsh-goal'
 import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { remoteMethods } from '@deepseek-ai/dsh-typert-protocol'
+import type { PeerId, Principal, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     'test': { kind: 'test' } & ContextFormed
     'ordinary-user-message': { kind: 'ordinary-user-message' } & ContextFormed
+    'user-voice': { kind: 'user'; form: 'voice-final'; callToken: string; transcriptId: string }
+    'avenlo-voice': { kind: 'avenlo-voice' }
+    'spoof-rpc': { kind: 'user'; rpcId: string }
+    'spoof-principal': { kind: 'user'; principal: Principal }
+  }
+}
+
+declare module '@deepseek-ai/dsh-typert-protocol' {
+  interface PrincipalMap {
+    'goal-test-guest': { readonly kind: 'goal-test-guest' }
   }
 }
 
@@ -68,6 +79,7 @@ function stubAgentForSession(session: Session, suppliedCtx?: Context): StubAgent
     cancel() {},
     runMaintenance: task => task(new AbortController().signal),
     whenIdle() { return Promise.resolve() },
+    tryGenerateEphemeral: async () => ({ kind: 'unavailable' as const }),
   }
   const stub = {
     agent,
@@ -99,6 +111,458 @@ async function harness(config: { defaultMaxGoalRounds?: number } = {}) {
   await ctx.agents.register(stub.agent)
   return { ctx, ...stub }
 }
+
+const browserFixtureInvocations = new WeakMap<Context, RemoteInvocation>()
+
+const gatewayFixtureInvocations = new WeakMap<Context, WeakSet<RemoteInvocation>>()
+
+function webInvocation(ctx: Context, sessionId: string, requestId: string, principal: Principal, fixture = true): RemoteInvocation {
+  const invocation: RemoteInvocation = {
+    request: { namespace: 'session', method: 'prompt', args: { request: { sessionId, requestId, mode: 'queue' } } },
+    service: 'sessionController',
+    peer: {
+      id: 'goal-web-peer' as PeerId,
+      ctx,
+      principal,
+      interactions: 'answer',
+      signal: new AbortController().signal,
+      dispose: async () => {},
+    },
+    signal: new AbortController().signal,
+    uplink: <In>(): AsyncIterable<In> => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }) }),
+  }
+  if (fixture) {
+    let admitted = gatewayFixtureInvocations.get(ctx)
+    if (admitted === undefined) {
+      admitted = new WeakSet()
+      gatewayFixtureInvocations.set(ctx, admitted)
+      const active = admitted
+      ctx.provide('typertGateway', {
+        isActiveBrowserInvocation: (candidate: RemoteInvocation) => active.has(candidate) && browserFixtureInvocations.get(ctx) === candidate && candidate.peer.principal.kind === 'owner',
+      } as Context['typertGateway'])
+    }
+    admitted.add(invocation)
+    browserFixtureInvocations.set(ctx, invocation)
+  }
+  return invocation
+}
+
+describe('GoalService Web prompt admission', () => {
+  it('does not issue a ticket for a same-shaped invocation outside Gateway', async () => {
+    const { ctx, agent } = await harness()
+    const invocation = webInvocation(ctx, agent.id, 'forged-gateway', { kind: 'owner' }, false)
+    const forged = ctx.extend({ invocation })
+    expect(forged.get('goals')?.openWebPromptAdmission(agent.id, 'forged-gateway')).toBeUndefined()
+  })
+
+  it('does not issue a Web ticket for an active non-browser owner Peer', async () => {
+    const { ctx, agent } = await harness()
+    const api = webInvocation(ctx, agent.id, 'api-owner', { kind: 'owner' })
+    webInvocation(ctx, agent.id, 'browser-owner', { kind: 'owner' })
+    expect(ctx.extend({ invocation: api }).get('goals')?.openWebPromptAdmission(agent.id, 'api-owner')).toBeUndefined()
+  })
+
+  it('issues a one-shot admission only for the owner session/prompt invocation', async () => {
+    const { ctx, agent } = await harness()
+    expect(typeof ctx.goals.openWebPromptAdmission).toBe('function')
+    expect(ctx.goals.openWebPromptAdmission(agent.id, 'request-1')).toBeUndefined()
+    const guest = ctx.extend({ invocation: webInvocation(ctx, agent.id, 'request-1', { kind: 'goal-test-guest' }) })
+    expect(guest.get('goals')?.openWebPromptAdmission(agent.id, 'request-1')).toBeUndefined()
+    const owner = ctx.extend({ invocation: webInvocation(ctx, agent.id, 'request-1', { kind: 'owner' }) })
+    expect(owner.get('goals')?.openWebPromptAdmission(agent.id, 'other-request')).toBeUndefined()
+    expect(owner.get('goals')?.openWebPromptAdmission(agent.id, 'request-1')).toBeDefined()
+  })
+
+  it('requires a committed, admitted, unchanged message in its exact live turn', async () => {
+    const { ctx, agent, session } = await harness()
+    expect(typeof ctx.goals.openWebPromptAdmission).toBe('function')
+    Object.defineProperty(agent, 'status', { value: 'running', configurable: true })
+    const goal = ctx.goals.create(agent, { objective: 'continue the goal' })
+    const owner = ctx.extend({ invocation: webInvocation(ctx, agent.id, 'request-2', { kind: 'owner' }) })
+    const admission = owner.get('goals')?.openWebPromptAdmission(agent.id, 'request-2')
+    if (admission === undefined) throw new Error('expected owner admission')
+    const message = createUserMessage({ content: [{ type: 'text', text: 'continue the goal' }], source: { kind: 'user', rpcId: 'request-2' } })
+    const ticket = admission.stage(agent, message)
+    agentEvents(ctx, agent).emit('agent/inbox/inserted', { message })
+    const turn = session.append('turn/start', { turn: 1 })
+    agentEvents(ctx, agent).emit('agent/inbox/claimed', { message, turn: 1 })
+    session.append('user/message', message, { surfaceOp: 'append' })
+    expect(ctx.goals.hasWebPromptAdmission(agent, message.id, turn.seq, goal)).toBe(false)
+    ticket.commit()
+    expect(ctx.goals.hasWebPromptAdmission(agent, message.id, turn.seq, goal)).toBe(true)
+    const edited = freezeMessage<UserMessage>({ ...message, content: [{ type: 'text', text: 'edited request' }] })
+    agentEvents(ctx, agent).emit('agent/inbox/discarded', { message })
+    agentEvents(ctx, agent).emit('agent/inbox/inserted', { message: edited })
+    ticket.commit()
+    expect(ctx.goals.hasWebPromptAdmission(agent, message.id, turn.seq, goal)).toBe(false)
+  })
+
+  it('does not revive a ticket revoked before enqueue completed', async () => {
+    const { ctx, agent, session } = await harness()
+    expect(typeof ctx.goals.openWebPromptAdmission).toBe('function')
+    Object.defineProperty(agent, 'status', { value: 'running', configurable: true })
+    const goal = ctx.goals.create(agent, { objective: 'continue the goal' })
+    const owner = ctx.extend({ invocation: webInvocation(ctx, agent.id, 'request-3', { kind: 'owner' }) })
+    const admission = owner.get('goals')?.openWebPromptAdmission(agent.id, 'request-3')
+    if (admission === undefined) throw new Error('expected owner admission')
+    const message = createUserMessage({ content: [{ type: 'text', text: 'continue' }], source: { kind: 'user', rpcId: 'request-3' } })
+    const ticket = admission.stage(agent, message)
+    const turn = session.append('turn/start', { turn: 1 })
+    agentEvents(ctx, agent).emit('agent/inbox/claimed', { message, turn: 1 })
+    session.append('user/message', message, { surfaceOp: 'append' })
+    ticket.revoke()
+    ticket.commit()
+    expect(ctx.goals.hasWebPromptAdmission(agent, message.id, turn.seq, goal)).toBe(false)
+  })
+
+  it('does not apply an admitted prompt to a later goal revision', async () => {
+    const { ctx, agent, session } = await harness()
+    Object.defineProperty(agent, 'status', { value: 'running', configurable: true })
+    const goal = ctx.goals.create(agent, { objective: 'original goal' })
+    const owner = ctx.extend({ invocation: webInvocation(ctx, agent.id, 'request-4', { kind: 'owner' }) })
+    const admission = owner.get('goals')?.openWebPromptAdmission(agent.id, 'request-4')
+    if (admission === undefined) throw new Error('expected owner admission')
+    const message = createUserMessage({ content: [{ type: 'text', text: 'continue' }], source: { kind: 'user', rpcId: 'request-4' } })
+    const ticket = admission.stage(agent, message)
+    agentEvents(ctx, agent).emit('agent/inbox/inserted', { message })
+    const turn = session.append('turn/start', { turn: 1 })
+    agentEvents(ctx, agent).emit('agent/inbox/claimed', { message, turn: 1 })
+    session.append('user/message', message, { surfaceOp: 'append' })
+    ticket.commit()
+    const edited = ctx.goals.edit(agent, goal, { objective: 'changed goal' })
+
+    expect(ctx.goals.hasWebPromptAdmission(agent, message.id, turn.seq, edited)).toBe(false)
+  })
+
+  it('does not authorize a message mutated in place after staging', async () => {
+    const { ctx, agent, session } = await harness()
+    Object.defineProperty(agent, 'status', { value: 'running', configurable: true })
+    const goal = ctx.goals.create(agent, { objective: 'original goal' })
+    const owner = ctx.extend({ invocation: webInvocation(ctx, agent.id, 'request-5', { kind: 'owner' }) })
+    const admission = owner.get('goals')?.openWebPromptAdmission(agent.id, 'request-5')
+    if (admission === undefined) throw new Error('expected owner admission')
+    const message = structuredClone(createUserMessage({
+      content: [{ type: 'text', text: 'original request' }], source: { kind: 'user', rpcId: 'request-5' },
+    }))
+    const ticket = admission.stage(agent, message)
+    const block = message.content[0]
+    if (block?.type !== 'text') throw new Error('expected text input')
+    Object.assign(block, { text: 'changed request' })
+    agentEvents(ctx, agent).emit('agent/inbox/inserted', { message })
+    const turn = session.append('turn/start', { turn: 1 })
+    agentEvents(ctx, agent).emit('agent/inbox/claimed', { message, turn: 1 })
+    session.append('user/message', message, { surfaceOp: 'append' })
+    ticket.commit()
+
+    expect(ctx.goals.hasWebPromptAdmission(agent, message.id, turn.seq, goal)).toBe(false)
+  })
+
+  it('revokes current Web authority when a newer input is queued but not claimed', async () => {
+    const { ctx, agent, session } = await harness()
+    Object.defineProperty(agent, 'status', { value: 'running', configurable: true })
+    const invocation = webInvocation(ctx, agent.id, 'pending-race', { kind: 'owner' })
+    const admission = ctx.extend({ invocation }).get('goals')?.openWebPromptAdmission(agent.id, 'pending-race')
+    if (admission === undefined) throw new Error('expected Web admission')
+    const message = createUserMessage({ content: [{ type: 'text', text: 'create my goal' }], source: { kind: 'user', rpcId: 'pending-race' } })
+    const ticket = admission.stage(agent, message)
+    agentEvents(ctx, agent).emit('agent/inbox/inserted', { message })
+    ticket.commit()
+    const turn = session.append('turn/start', { turn: 1 })
+    agentEvents(ctx, agent).emit('agent/inbox/claimed', { message, turn: 1 })
+    session.append('user/message', message, { surfaceOp: 'append' })
+    expect(ctx.goals.hasWebPromptAdmission(agent, message.id, turn.seq, null)).toBe(true)
+    agentEvents(ctx, agent).emit('agent/inbox/inserted', { message: createUserMessage({
+      content: [{ type: 'text', text: 'a newer request' }], source: { kind: 'user' },
+    }) })
+    expect(ctx.goals.hasWebPromptAdmission(agent, message.id, turn.seq, null)).toBe(false)
+  })
+
+  it.each(['none', 'host-edit', 'new-input'] as const)('advances a verified same-request edit unless interrupted by %s', async (interrupt) => {
+    const { ctx, agent, session } = await harness()
+    Object.defineProperty(agent, 'status', { value: 'running', configurable: true })
+    const goal = ctx.goals.create(agent, { objective: 'original goal' })
+    const invocation = webInvocation(ctx, agent.id, 'same-request', { kind: 'owner' })
+    const admission = ctx.extend({ invocation }).get('goals')?.openWebPromptAdmission(agent.id, 'same-request')
+    if (admission === undefined) throw new Error('expected Web admission')
+    const message = createUserMessage({ content: [{ type: 'text', text: 'edit then continue' }], source: { kind: 'user', rpcId: 'same-request' } })
+    const ticket = admission.stage(agent, message)
+    agentEvents(ctx, agent).emit('agent/inbox/inserted', { message })
+    ticket.commit()
+    const turn = session.append('turn/start', { turn: 1 })
+    agentEvents(ctx, agent).emit('agent/inbox/claimed', { message, turn: 1 })
+    session.append('user/message', message, { surfaceOp: 'append' })
+    const executeMutation = () => ctx.goals.withWebPromptMutation(agent, turn.seq, goal, () => {
+      const changed = ctx.goals.edit(agent, goal, { objective: 'requested edit' })
+      if (interrupt === 'host-edit') ctx.goals.edit(agent, changed, { objective: 'unrelated host edit' })
+      if (interrupt === 'new-input') agentEvents(ctx, agent).emit('agent/inbox/inserted', {
+        message: createUserMessage({ content: [{ type: 'text', text: 'new request' }], source: { kind: 'user' } }),
+      })
+      return changed
+    })
+    if (interrupt === 'host-edit') {
+      expect(executeMutation).toThrow('Goal changed during the requested mutation')
+      expect(ctx.goals.get(agent)).toMatchObject({ objective: 'unrelated host edit' })
+      expect(ctx.goals.hasWebPromptAdmission(agent, message.id, turn.seq, ctx.goals.get(agent)!)).toBe(false)
+      return
+    }
+    const edited = executeMutation()
+    expect(ctx.goals.hasWebPromptAdmission(agent, message.id, turn.seq, edited)).toBe(interrupt === 'none')
+    expect(ctx.goals.hasWebPromptAdmission(agent, message.id, turn.seq, goal)).toBe(false)
+  })
+
+  it('admits a Web prompt while no Goal exists and invalidates it after create and clear', async () => {
+    const { ctx, agent, session } = await harness()
+    Object.defineProperty(agent, 'status', { value: 'running', configurable: true })
+    const owner = ctx.extend({ invocation: webInvocation(ctx, agent.id, 'request-no-goal', { kind: 'owner' }) })
+    const admission = owner.get('goals')?.openWebPromptAdmission(agent.id, 'request-no-goal')
+    if (admission === undefined) throw new Error('expected owner admission')
+    const message = createUserMessage({ content: [{ type: 'text', text: 'start a goal' }], source: { kind: 'user', rpcId: 'request-no-goal' } })
+    const ticket = admission.stage(agent, message)
+    agentEvents(ctx, agent).emit('agent/inbox/inserted', { message })
+    ticket.commit()
+    const turn = session.append('turn/start', { turn: 1 })
+    agentEvents(ctx, agent).emit('agent/inbox/claimed', { message, turn: 1 })
+    session.append('user/message', message, { surfaceOp: 'append' })
+
+    expect(ctx.goals.hasWebPromptAdmission(agent, message.id, turn.seq, null)).toBe(true)
+    const created = ctx.goals.create(agent, { objective: 'new goal' })
+    expect(ctx.goals.hasWebPromptAdmission(agent, message.id, turn.seq, created)).toBe(false)
+    ctx.goals.clear(agent, created)
+    expect(ctx.goals.hasWebPromptAdmission(agent, message.id, turn.seq, null)).toBe(false)
+  })
+
+  it('admits a Web prompt against the completed Goal that may be replaced', async () => {
+    const { ctx, agent, session } = await harness()
+    Object.defineProperty(agent, 'status', { value: 'running', configurable: true })
+    const created = ctx.goals.create(agent, { objective: 'completed goal' })
+    const completed = ctx.goals.complete(agent, created)
+    const owner = ctx.extend({ invocation: webInvocation(ctx, agent.id, 'request-complete', { kind: 'owner' }) })
+    const admission = owner.get('goals')?.openWebPromptAdmission(agent.id, 'request-complete')
+    if (admission === undefined) throw new Error('expected owner admission')
+    const message = createUserMessage({ content: [{ type: 'text', text: 'start another goal' }], source: { kind: 'user', rpcId: 'request-complete' } })
+    const ticket = admission.stage(agent, message)
+    agentEvents(ctx, agent).emit('agent/inbox/inserted', { message })
+    ticket.commit()
+    const turn = session.append('turn/start', { turn: 1 })
+    agentEvents(ctx, agent).emit('agent/inbox/claimed', { message, turn: 1 })
+    session.append('user/message', message, { surfaceOp: 'append' })
+
+    expect(ctx.goals.hasWebPromptAdmission(agent, message.id, turn.seq, completed)).toBe(true)
+    const replacement = ctx.goals.create(agent, { objective: 'replacement goal' })
+    expect(ctx.goals.hasWebPromptAdmission(agent, message.id, turn.seq, replacement)).toBe(false)
+  })
+
+  it.each(['before', 'after'] as const)(
+    'uses input insertion order when a competing claim arrived %s the Web prompt', async (position) => {
+      const { ctx, agent, session } = await harness()
+      Object.defineProperty(agent, 'status', { value: 'running', configurable: true })
+      const owner = ctx.extend({ invocation: webInvocation(ctx, agent.id, `request-order-${position}`, { kind: 'owner' }) })
+      const admission = owner.get('goals')?.openWebPromptAdmission(agent.id, `request-order-${position}`)
+      if (admission === undefined) throw new Error('expected owner admission')
+      const web = createUserMessage({ content: [{ type: 'text', text: 'user request' }], source: { kind: 'user', rpcId: `request-order-${position}` } })
+      const other = createUserMessage({ content: [{ type: 'text', text: 'plugin input' }], source: { kind: 'test' } })
+      const ticket = admission.stage(agent, web)
+      if (position === 'before') agentEvents(ctx, agent).emit('agent/inbox/inserted', { message: other })
+      agentEvents(ctx, agent).emit('agent/inbox/inserted', { message: web })
+      ticket.commit()
+      if (position === 'after') agentEvents(ctx, agent).emit('agent/inbox/inserted', { message: other })
+      const turn = session.append('turn/start', { turn: 1 })
+      // A next-step message is claimed before next-turn regardless of insertion order.
+      agentEvents(ctx, agent).emit('agent/inbox/claimed', { message: other, turn: 1 })
+      agentEvents(ctx, agent).emit('agent/inbox/claimed', { message: web, turn: 1 })
+      session.append('user/message', other, { surfaceOp: 'append' })
+      session.append('user/message', web, { surfaceOp: 'append' })
+
+      expect(ctx.goals.hasWebPromptAdmission(agent, web.id, turn.seq, null)).toBe(position === 'before')
+    },
+  )
+
+  it('retains an unchanged Web message through repeated rejected-step restores', async () => {
+    const { ctx, agent, session } = await harness()
+    Object.defineProperty(agent, 'status', { value: 'running', configurable: true })
+    const goal = ctx.goals.create(agent, { objective: 'continue the goal' })
+    const owner = ctx.extend({ invocation: webInvocation(ctx, agent.id, 'request-6', { kind: 'owner' }) })
+    const admission = owner.get('goals')?.openWebPromptAdmission(agent.id, 'request-6')
+    if (admission === undefined) throw new Error('expected owner admission')
+    const message = createUserMessage({ content: [{ type: 'text', text: 'continue' }], source: { kind: 'user', rpcId: 'request-6' } })
+    const ticket = admission.stage(agent, message)
+    agentEvents(ctx, agent).emit('agent/inbox/inserted', { message })
+    ticket.commit()
+    let previousTurn: SessionSeq | undefined
+    for (const turn of [1, 2]) {
+      const start = session.append('turn/start', { turn })
+      agentEvents(ctx, agent).emit('agent/inbox/claimed', { message, turn })
+      if (previousTurn !== undefined) {
+        expect(ctx.goals.hasWebPromptAdmission(agent, message.id, previousTurn, goal)).toBe(false)
+      }
+      ctx.goals.withWebPromptRestore(agent, message, () => {
+        agentEvents(ctx, agent).emit('agent/inbox/inserted', { message })
+      })
+      session.append('turn/end', { turn, reason: { kind: 'blocked' } })
+      previousTurn = start.seq
+    }
+    const turn = session.append('turn/start', { turn: 3 })
+    agentEvents(ctx, agent).emit('agent/inbox/claimed', { message, turn: 3 })
+    session.append('user/message', message, { surfaceOp: 'append' })
+
+    expect(ctx.goals.hasWebPromptAdmission(agent, message.id, turn.seq, goal)).toBe(true)
+  })
+
+  it('does not retain a Web proof when an already-admitted message is reinserted', async () => {
+    const { ctx, agent, session } = await harness()
+    Object.defineProperty(agent, 'status', { value: 'running', configurable: true })
+    const goal = ctx.goals.create(agent, { objective: 'continue the goal' })
+    const owner = ctx.extend({ invocation: webInvocation(ctx, agent.id, 'request-7', { kind: 'owner' }) })
+    const admission = owner.get('goals')?.openWebPromptAdmission(agent.id, 'request-7')
+    if (admission === undefined) throw new Error('expected owner admission')
+    const message = createUserMessage({ content: [{ type: 'text', text: 'continue' }], source: { kind: 'user', rpcId: 'request-7' } })
+    const ticket = admission.stage(agent, message)
+    agentEvents(ctx, agent).emit('agent/inbox/inserted', { message })
+    ticket.commit()
+    const turn = session.append('turn/start', { turn: 1 })
+    agentEvents(ctx, agent).emit('agent/inbox/claimed', { message, turn: 1 })
+    session.append('user/message', message, { surfaceOp: 'append' })
+    expect(ctx.goals.hasWebPromptAdmission(agent, message.id, turn.seq, goal)).toBe(true)
+
+    ctx.goals.withWebPromptRestore(agent, message, () => {
+      agentEvents(ctx, agent).emit('agent/inbox/inserted', { message })
+    })
+
+    expect(ctx.goals.hasWebPromptAdmission(agent, message.id, turn.seq, goal)).toBe(false)
+  })
+
+  it.each(['edit', 'withdraw'] as const)('revokes an internally restored message on a later queue %s', async (action) => {
+    const { ctx, agent, session } = await harness()
+    Object.defineProperty(agent, 'status', { value: 'running', configurable: true })
+    const goal = ctx.goals.create(agent, { objective: 'continue the goal' })
+    const requestId = `request-restored-${action}`
+    const owner = ctx.extend({ invocation: webInvocation(ctx, agent.id, requestId, { kind: 'owner' }) })
+    const admission = owner.get('goals')?.openWebPromptAdmission(agent.id, requestId)
+    if (admission === undefined) throw new Error('expected owner admission')
+    const message = createUserMessage({ content: [{ type: 'text', text: 'continue' }], source: { kind: 'user', rpcId: requestId } })
+    const ticket = admission.stage(agent, message)
+    agentEvents(ctx, agent).emit('agent/inbox/inserted', { message })
+    ticket.commit()
+    session.append('turn/start', { turn: 1 })
+    agentEvents(ctx, agent).emit('agent/inbox/claimed', { message, turn: 1 })
+    ctx.goals.withWebPromptRestore(agent, message, () => {
+      agentEvents(ctx, agent).emit('agent/inbox/inserted', { message })
+    })
+    agentEvents(ctx, agent).emit('agent/inbox/discarded', { message })
+    session.append('turn/end', { turn: 1, reason: { kind: 'blocked' } })
+    const replacement = action === 'edit'
+      ? freezeMessage<UserMessage>({ ...message, content: [{ type: 'text', text: 'edited request' }] })
+      : message
+    agentEvents(ctx, agent).emit('agent/inbox/inserted', { message: replacement })
+    const turn = session.append('turn/start', { turn: 2 })
+    agentEvents(ctx, agent).emit('agent/inbox/claimed', { message: replacement, turn: 2 })
+    session.append('user/message', replacement, { surfaceOp: 'append' })
+
+    expect(ctx.goals.hasWebPromptAdmission(agent, replacement.id, turn.seq, goal)).toBe(false)
+  })
+
+  it('rejects an unmarked reinsertion even when a claimed message is unchanged', async () => {
+    const { ctx, agent, session } = await harness()
+    Object.defineProperty(agent, 'status', { value: 'running', configurable: true })
+    const goal = ctx.goals.create(agent, { objective: 'continue the goal' })
+    const owner = ctx.extend({ invocation: webInvocation(ctx, agent.id, 'request-unmarked', { kind: 'owner' }) })
+    const admission = owner.get('goals')?.openWebPromptAdmission(agent.id, 'request-unmarked')
+    if (admission === undefined) throw new Error('expected owner admission')
+    const message = createUserMessage({ content: [{ type: 'text', text: 'continue' }], source: { kind: 'user', rpcId: 'request-unmarked' } })
+    const ticket = admission.stage(agent, message)
+    agentEvents(ctx, agent).emit('agent/inbox/inserted', { message })
+    ticket.commit()
+    session.append('turn/start', { turn: 1 })
+    agentEvents(ctx, agent).emit('agent/inbox/claimed', { message, turn: 1 })
+    agentEvents(ctx, agent).emit('agent/inbox/inserted', { message })
+    session.append('turn/end', { turn: 1, reason: { kind: 'blocked' } })
+    const turn = session.append('turn/start', { turn: 2 })
+    agentEvents(ctx, agent).emit('agent/inbox/claimed', { message, turn: 2 })
+    session.append('user/message', message, { surfaceOp: 'append' })
+
+    expect(ctx.goals.hasWebPromptAdmission(agent, message.id, turn.seq, goal)).toBe(false)
+  })
+
+  it('revokes a restore ticket if the reinsertion callback throws', async () => {
+    const { ctx, agent, session } = await harness()
+    Object.defineProperty(agent, 'status', { value: 'running', configurable: true })
+    const goal = ctx.goals.create(agent, { objective: 'continue the goal' })
+    const owner = ctx.extend({ invocation: webInvocation(ctx, agent.id, 'request-restore-error', { kind: 'owner' }) })
+    const admission = owner.get('goals')?.openWebPromptAdmission(agent.id, 'request-restore-error')
+    if (admission === undefined) throw new Error('expected owner admission')
+    const message = createUserMessage({ content: [{ type: 'text', text: 'continue' }], source: { kind: 'user', rpcId: 'request-restore-error' } })
+    const ticket = admission.stage(agent, message)
+    agentEvents(ctx, agent).emit('agent/inbox/inserted', { message })
+    ticket.commit()
+    session.append('turn/start', { turn: 1 })
+    agentEvents(ctx, agent).emit('agent/inbox/claimed', { message, turn: 1 })
+    expect(() =>{  ctx.goals.withWebPromptRestore(agent, message, () => {
+      agentEvents(ctx, agent).emit('agent/inbox/inserted', { message })
+      throw new Error('restore failed')
+    }) }).toThrow('restore failed')
+    session.append('turn/end', { turn: 1, reason: { kind: 'blocked' } })
+    const turn = session.append('turn/start', { turn: 2 })
+    agentEvents(ctx, agent).emit('agent/inbox/claimed', { message, turn: 2 })
+    session.append('user/message', message, { surfaceOp: 'append' })
+
+    expect(ctx.goals.hasWebPromptAdmission(agent, message.id, turn.seq, goal)).toBe(false)
+  })
+})
+
+describe('GoalService owned-work feedback', () => {
+  it.each(['subagent-settled', 'agent-message', 'tool-jobs'] as const)(
+    'binds one %s message to its actual owner and preserves only an internal restore', async (kind) => {
+      const { ctx, agent, session } = await harness()
+      Object.defineProperty(agent, 'status', { value: 'running', configurable: true })
+      const childId = SessionId('feedback-child')
+      const source = kind === 'tool-jobs'
+        ? { kind, form: 'notice', summary: 'job settled' }
+        : { kind, senderSessionId: childId, form: kind === 'agent-message' ? 'relay' : 'notice', summary: 'child progress' }
+      const message = createUserMessage({ content: [{ type: 'text', text: 'owned work result' }], source: source as never })
+      let delivering = true
+      const producer = {
+        isDeliveringWorkFeedback: (owner: Agent, candidate: UserMessage) => delivering && owner === agent && candidate === message,
+      }
+      if (kind === 'tool-jobs') ctx.provide('jobs', producer as Context['jobs'])
+      else ctx.provide('subagents', producer as Context['subagents'])
+      agentEvents(ctx, agent).emit('agent/inbox/inserted', { message })
+      delivering = false
+
+      expect(ctx.goals.isWorkFeedback(agent, message)).toBe(true)
+      session.append('turn/start', { turn: 1 })
+      agentEvents(ctx, agent).emit('agent/inbox/claimed', { message, turn: 1 })
+      ctx.goals.withWorkFeedbackRestore(agent, message, () => {
+        agentEvents(ctx, agent).emit('agent/inbox/inserted', { message })
+      })
+      session.append('turn/end', { turn: 1, reason: { kind: 'blocked' } })
+      expect(ctx.goals.isWorkFeedback(agent, message)).toBe(true)
+      const turn = session.append('turn/start', { turn: 2 })
+      agentEvents(ctx, agent).emit('agent/inbox/claimed', { message, turn: 2 })
+      session.append('user/message', message, { surfaceOp: 'append' })
+      expect(ctx.goals.isWorkFeedback(agent, message)).toBe(false)
+      expect(ctx.goals.hasWebPromptAdmission(agent, message.id, turn.seq, null)).toBe(false)
+    },
+  )
+
+  it('does not authenticate an unknown producer or an ordinary replay', async () => {
+    const { ctx, agent, session } = await harness()
+    Object.defineProperty(agent, 'status', { value: 'running', configurable: true })
+    const message = createUserMessage({
+      content: [{ type: 'text', text: 'job result' }], source: { kind: 'tool-jobs', form: 'notice', summary: 'settled' } as never,
+    })
+    agentEvents(ctx, agent).emit('agent/inbox/inserted', { message })
+    expect(ctx.goals.isWorkFeedback(agent, message)).toBe(false)
+    let delivering = true
+    ctx.provide('jobs', { isDeliveringWorkFeedback: (owner: Agent, candidate: UserMessage) => delivering && owner === agent && candidate === message } as Context['jobs'])
+    agentEvents(ctx, agent).emit('agent/inbox/inserted', { message })
+    delivering = false
+    expect(ctx.goals.isWorkFeedback(agent, message)).toBe(true)
+    session.append('turn/start', { turn: 1 })
+    agentEvents(ctx, agent).emit('agent/inbox/claimed', { message, turn: 1 })
+    agentEvents(ctx, agent).emit('agent/inbox/inserted', { message })
+    expect(ctx.goals.isWorkFeedback(agent, message)).toBe(false)
+  })
+})
 
 /** Append one admitted goal round as a balanced user-message turn. */
 function appendRound(session: Session, ref: GoalRef, round: number): void {
@@ -836,5 +1300,246 @@ describe('goal replay validation', () => {
       roundsStarted: 0,
       lastRef: { id: change.goal.id, revision: 2 },
     })
+  })
+})
+
+describe('GoalService host prompt admission', () => {
+  const hostChannels: readonly GoalHostPromptChannel[] = ['headless', 'acp', 'sdk', 'voice']
+
+  function createHostPromptMessage(channel: GoalHostPromptChannel, text = 'continue the goal'): UserMessage {
+    if (channel === 'voice') {
+      return createUserMessage({
+        content: [{ type: 'text', text }],
+        source: { kind: 'user', form: 'voice-final', callToken: 'call-token-1', transcriptId: 'transcript-1' },
+      })
+    }
+    return createUserMessage({
+      content: [{ type: 'text', text }],
+      source: { kind: 'user' },
+    })
+  }
+
+  it.each(hostChannels)(
+    'admits channel %s for direct prompt operations while keeping hasWebPromptAdmission false',
+    async (channel) => {
+      const { ctx, agent, session } = await harness()
+      Object.defineProperty(agent, 'status', { value: 'running', configurable: true })
+      const goal = ctx.goals.create(agent, { objective: 'initial objective' })
+
+      const admission = ctx.goals.openHostPromptAdmission(channel, agent.id)
+      if (admission === undefined) throw new Error(`expected ${channel} host admission`)
+
+      const message = createHostPromptMessage(channel)
+      const ticket = admission.stage(agent, message)
+      agentEvents(ctx, agent).emit('agent/inbox/inserted', { message })
+      const turn = session.append('turn/start', { turn: 1 })
+      agentEvents(ctx, agent).emit('agent/inbox/claimed', { message, turn: 1 })
+      session.append('user/message', message, { surfaceOp: 'append' })
+
+      expect(ctx.goals.hasDirectPromptAdmission(agent, message.id, turn.seq, goal)).toBe(false)
+      ticket.commit()
+      expect(ctx.goals.hasDirectPromptAdmission(agent, message.id, turn.seq, goal)).toBe(true)
+      expect(ctx.goals.hasWebPromptAdmission(agent, message.id, turn.seq, goal)).toBe(false)
+
+      const edited = ctx.goals.withDirectPromptMutation(agent, turn.seq, goal, () =>
+        ctx.goals.edit(agent, goal, { objective: 'revised via host channel' }),
+      )
+      expect(edited.revision).toBe(goal.revision + 1)
+      expect(ctx.goals.hasDirectPromptAdmission(agent, message.id, turn.seq, edited)).toBe(true)
+      expect(ctx.goals.hasWebPromptAdmission(agent, message.id, turn.seq, edited)).toBe(false)
+    },
+  )
+
+  it('preserves direct prompt proof across unadmitted restore only through withDirectPromptRestore', async () => {
+    const { ctx, agent, session } = await harness()
+    Object.defineProperty(agent, 'status', { value: 'running', configurable: true })
+    const goal = ctx.goals.create(agent, { objective: 'restore host prompt' })
+
+    const admission = ctx.goals.openHostPromptAdmission('headless', agent.id)
+    if (admission === undefined) throw new Error('expected headless host admission')
+    const message = createHostPromptMessage('headless')
+    const ticket = admission.stage(agent, message)
+    agentEvents(ctx, agent).emit('agent/inbox/inserted', { message })
+    ticket.commit()
+
+    const turn1 = session.append('turn/start', { turn: 1 })
+    agentEvents(ctx, agent).emit('agent/inbox/claimed', { message, turn: 1 })
+
+    ctx.goals.withDirectPromptRestore(agent, message, () => {
+      agentEvents(ctx, agent).emit('agent/inbox/inserted', { message })
+    })
+    session.append('turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } })
+
+    const turn2 = session.append('turn/start', { turn: 2 })
+    agentEvents(ctx, agent).emit('agent/inbox/claimed', { message, turn: 2 })
+    session.append('user/message', message, { surfaceOp: 'append' })
+    expect(ctx.goals.hasDirectPromptAdmission(agent, message.id, turn2.seq, goal)).toBe(true)
+    expect(ctx.goals.hasWebPromptAdmission(agent, message.id, turn2.seq, goal)).toBe(false)
+    expect(turn1.seq).toBeLessThan(turn2.seq)
+  })
+
+  it('rejects opening host admission under gateway invocation, agent initiator, or disposed service', async () => {
+    const { ctx, agent, session } = await harness()
+
+    const viaInvocation = ctx.extend({ invocation: webInvocation(ctx, agent.id, 'web-1', { kind: 'owner' }) })
+    expect(viaInvocation.get('goals')?.openHostPromptAdmission('headless', agent.id)).toBeUndefined()
+
+    const insideInitiator = ctx.agents.withInitiator(agent, () =>
+      ctx.goals.openHostPromptAdmission('sdk', agent.id),
+    )
+    expect(insideInitiator).toBeUndefined()
+
+    const extraCtx = new Context()
+    await extraCtx.plugin(SessionStore)
+    await extraCtx.plugin(SessionProjectionRegistry)
+    await extraCtx.plugin(AgentRegistry)
+    const goalFiber = await extraCtx.plugin(GoalService)
+    const extraStub = stubAgent(`goal-extra-${Math.random()}`, undefined, extraCtx)
+    await extraCtx.agents.register(extraStub.agent)
+    const disposedGoals = extraCtx.goals
+    const preDisposeAdmission = disposedGoals.openHostPromptAdmission('acp', extraStub.agent.id)
+    await goalFiber.dispose()
+    expect(disposedGoals.openHostPromptAdmission('acp', extraStub.agent.id)).toBeUndefined()
+    if (preDisposeAdmission !== undefined) {
+      const msg = createHostPromptMessage('acp')
+      const postTicket = preDisposeAdmission.stage(extraStub.agent, msg)
+      agentEvents(extraCtx, extraStub.agent).emit('agent/inbox/inserted', { message: msg })
+      const turn = extraStub.session.append('turn/start', { turn: 1 })
+      agentEvents(extraCtx, extraStub.agent).emit('agent/inbox/claimed', { message: msg, turn: 1 })
+      extraStub.session.append('user/message', msg, { surfaceOp: 'append' })
+      postTicket.commit()
+      expect(disposedGoals.hasDirectPromptAdmission(extraStub.agent, msg.id, turn.seq, null)).toBe(false)
+    }
+    const turnSeq = session.append('turn/start', { turn: 1 }).seq
+    expect(ctx.goals.hasDirectPromptAdmission(agent, createHostPromptMessage('acp').id, turnSeq, null)).toBe(false)
+    await extraCtx.fiber.dispose()
+  })
+
+  it('rejects forged voice and rpc/principal sources, subagents, uncommitted tickets, and post-stage mutation', async () => {
+    const { ctx, agent, session } = await harness()
+    Object.defineProperty(agent, 'status', { value: 'running', configurable: true })
+    const goal = ctx.goals.create(agent, { objective: 'guard host admissions' })
+
+    const sub = stubAgent(`goal-sub-${Math.random()}`, undefined, ctx)
+    const detachSub = ctx.agents.enter(sub.agent, agent)
+    Object.defineProperty(sub.agent, 'status', { value: 'running', configurable: true })
+
+    // Subagent cannot be admitted even for its own sessionId.
+    const subAdmission = ctx.goals.openHostPromptAdmission('headless', sub.agent.id)
+    if (subAdmission !== undefined) {
+      const subMsg = createHostPromptMessage('headless')
+      const subTicket = subAdmission.stage(sub.agent, subMsg)
+      agentEvents(ctx, sub.agent).emit('agent/inbox/inserted', { message: subMsg })
+      const subTurn = sub.session.append('turn/start', { turn: 1 })
+      agentEvents(ctx, sub.agent).emit('agent/inbox/claimed', { message: subMsg, turn: 1 })
+      sub.session.append('user/message', subMsg, { surfaceOp: 'append' })
+      subTicket.commit()
+      expect(ctx.goals.hasDirectPromptAdmission(sub.agent, subMsg.id, subTurn.seq, null)).toBe(false)
+    }
+    detachSub()
+
+    // Wrong channel / forged sources.
+    const invalidCases: Array<{ channel: GoalHostPromptChannel; message: UserMessage }> = [
+      { channel: 'voice', message: createUserMessage({ content: [{ type: 'text', text: 'x' }], source: { kind: 'avenlo-voice' } }) },
+      { channel: 'voice', message: createUserMessage({ content: [{ type: 'text', text: 'x' }], source: { kind: 'user' } }) },
+      {
+        channel: 'voice',
+        message: createUserMessage({
+          content: [{ type: 'text', text: 'x' }],
+          source: { kind: 'user', form: 'voice-final', callToken: '   ', transcriptId: 'tx-1' },
+        }),
+      },
+      {
+        channel: 'voice',
+        message: createUserMessage({
+          content: [{ type: 'text', text: 'x' }],
+          source: { kind: 'user', form: 'voice-final', callToken: 'call-1', transcriptId: '' },
+        }),
+      },
+      { channel: 'headless', message: createUserMessage({ content: [{ type: 'text', text: 'x' }], source: { kind: 'user', rpcId: 'spoof' } }) },
+      { channel: 'acp', message: createUserMessage({ content: [{ type: 'text', text: 'x' }], source: { kind: 'user', principal: { kind: 'owner' } } }) },
+      { channel: 'sdk', message: createUserMessage({ content: [{ type: 'text', text: 'x' }], source: { kind: 'test' } }) },
+    ]
+    const turn = session.append('turn/start', { turn: 1 })
+    for (const { channel, message } of invalidCases) {
+      const admission = ctx.goals.openHostPromptAdmission(channel, agent.id)
+      if (admission === undefined) throw new Error(`expected admission object for ${channel}`)
+      const ticket = admission.stage(agent, message)
+      agentEvents(ctx, agent).emit('agent/inbox/inserted', { message })
+      agentEvents(ctx, agent).emit('agent/inbox/claimed', { message, turn: 1 })
+      session.append('user/message', message, { surfaceOp: 'append' })
+      ticket.commit()
+      expect(ctx.goals.hasDirectPromptAdmission(agent, message.id, turn.seq, goal)).toBe(false)
+    }
+
+    // One-shot stage + microtask cleanup without commit + post-stage mutation guard.
+    const oneShot = ctx.goals.openHostPromptAdmission('sdk', agent.id)
+    if (oneShot === undefined) throw new Error('expected sdk admission')
+    const uncommitted = createHostPromptMessage('sdk', 'never committed')
+    oneShot.stage(agent, uncommitted)
+    agentEvents(ctx, agent).emit('agent/inbox/inserted', { message: uncommitted })
+    agentEvents(ctx, agent).emit('agent/inbox/claimed', { message: uncommitted, turn: 1 })
+    session.append('user/message', uncommitted, { surfaceOp: 'append' })
+
+    // Second stage call on same capability must return a no-op ticket.
+    const secondMessage = createHostPromptMessage('sdk', 'reused capability')
+    const secondTicket = oneShot.stage(agent, secondMessage)
+    agentEvents(ctx, agent).emit('agent/inbox/inserted', { message: secondMessage })
+    agentEvents(ctx, agent).emit('agent/inbox/claimed', { message: secondMessage, turn: 1 })
+    session.append('user/message', secondMessage, { surfaceOp: 'append' })
+    secondTicket.commit()
+    expect(ctx.goals.hasDirectPromptAdmission(agent, secondMessage.id, turn.seq, goal)).toBe(false)
+
+    await Promise.resolve()
+    expect(ctx.goals.hasDirectPromptAdmission(agent, uncommitted.id, turn.seq, goal)).toBe(false)
+
+    // Mutating message after stage must invalidate proof.
+    const mutAdmission = ctx.goals.openHostPromptAdmission('acp', agent.id)
+    if (mutAdmission === undefined) throw new Error('expected acp admission')
+    const mutable = structuredClone(createHostPromptMessage('acp', 'before tamper'))
+    const mutTicket = mutAdmission.stage(agent, mutable)
+    const block = mutable.content[0]
+    if (block?.type !== 'text') throw new Error('expected text block')
+    block.text = 'after tamper'
+    agentEvents(ctx, agent).emit('agent/inbox/inserted', { message: mutable })
+    agentEvents(ctx, agent).emit('agent/inbox/claimed', { message: mutable, turn: 1 })
+    session.append('user/message', mutable, { surfaceOp: 'append' })
+    mutTicket.commit()
+    expect(ctx.goals.hasDirectPromptAdmission(agent, mutable.id, turn.seq, goal)).toBe(false)
+  })
+
+  it('verifies prompt admission, restore, and mutation incrementally without calling session.snapshotEvents()', async () => {
+    const { ctx, agent, session } = await harness()
+    Object.defineProperty(agent, 'status', { value: 'running', configurable: true })
+    const created = ctx.goals.create(agent, { objective: 'incremental admission checks' })
+    const snapshotSpy = vi.spyOn(session, 'snapshotEvents')
+
+    const admission = ctx.goals.openHostPromptAdmission('headless', agent.id)
+    if (admission === undefined) throw new Error('expected headless admission')
+    const message = createHostPromptMessage('headless', 'edit and check incrementally')
+    const ticket = admission.stage(agent, message)
+    agentEvents(ctx, agent).emit('agent/inbox/inserted', { message })
+    ticket.commit()
+
+    session.append('turn/start', { turn: 1 })
+    agentEvents(ctx, agent).emit('agent/inbox/claimed', { message, turn: 1 })
+    ctx.goals.withDirectPromptRestore(agent, message, () => {
+      agentEvents(ctx, agent).emit('agent/inbox/inserted', { message })
+    })
+    session.append('turn/end', { turn: 1, reason: { kind: 'blocked' } })
+
+    const turn2 = session.append('turn/start', { turn: 2 })
+    agentEvents(ctx, agent).emit('agent/inbox/claimed', { message, turn: 2 })
+    session.append('user/message', message, { surfaceOp: 'append' })
+
+    expect(ctx.goals.hasDirectPromptAdmission(agent, message.id, turn2.seq, created)).toBe(true)
+    expect(ctx.goals.findDirectPromptAdmission(agent, turn2.seq, created)).toBe(message.id)
+
+    const edited = ctx.goals.withDirectPromptMutation(agent, turn2.seq, created, () =>
+      ctx.goals.edit(agent, created, { objective: 'edited without snapshotEvents' }),
+    )
+    expect(ctx.goals.hasDirectPromptAdmission(agent, message.id, turn2.seq, edited)).toBe(true)
+    expect(ctx.goals.findDirectPromptAdmission(agent, turn2.seq, edited)).toBe(message.id)
+    expect(snapshotSpy).not.toHaveBeenCalled()
   })
 })

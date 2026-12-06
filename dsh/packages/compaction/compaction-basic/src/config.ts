@@ -6,6 +6,7 @@
 
 import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
 import { deepFreeze } from '@deepseek-ai/dsh-util-values'
+import { DEFAULT_PROACTIVE_FOLD_CONFIG, type ResolvedProactiveFoldConfig } from './agent-fold.ts'
 import type {
   BasicCompactionConfig,
   CompactionPolicyConfig,
@@ -40,6 +41,16 @@ const BASIC_COMPACT_CONFIG_KEYS: ReadonlySet<string> = new Set([
   ...POLICY_CONFIG_KEYS,
   'modelPolicies',
   'auto',
+  'proactiveFold',
+])
+
+/** Validated key set for `proactiveFold`. */
+const PROACTIVE_FOLD_KEYS: ReadonlySet<string> = new Set([
+  'enabled',
+  'triggerRatio',
+  'minSpanTokens',
+  'minToolCalls',
+  'retainRecentSubtasks',
 ])
 
 /** Complete exact-target override key set. */
@@ -79,6 +90,7 @@ export function resolveConfig(config: BasicCompactionConfig = {}): ResolvedConfi
   const retention = resolveRetention(config, { retainRatio: DEFAULT_RETAIN_RATIO })
   validateRatioRetention(thresholdRatio, retention, 'BasicCompactionConfig')
   const modelPolicies = resolveModelPolicies(config.modelPolicies)
+  const proactiveFold = resolveProactiveFold(config.proactiveFold)
   for (const [index, policy] of modelPolicies.entries()) {
     if (policy.maxTokens === undefined && config.maxTokens === undefined
       && policy.headroomTokens !== undefined) {
@@ -106,6 +118,7 @@ export function resolveConfig(config: BasicCompactionConfig = {}): ResolvedConfi
     maxOverflowRetries: config.maxOverflowRetries ?? 1,
     modelPolicies,
     auto: config.auto ?? true,
+    ...proactiveFold === undefined ? {} : { proactiveFold },
   })
 }
 
@@ -237,6 +250,45 @@ function validateRatioRetention(
       `${name}: retainRatio (${retention.retainRatio}) must be less than `
       + `the resolved thresholdRatio (${thresholdRatio})`,
     )
+  }
+}
+
+/** Validate and materialize optional AgentFold proactive folding settings. */
+function resolveProactiveFold(configured: unknown): ResolvedProactiveFoldConfig | undefined {
+  if (configured === undefined) return undefined
+  const name = 'BasicCompactionConfig.proactiveFold'
+  if (!isUnknownRecord(configured)) {
+    throw new Error(`${name} must be an object`)
+  }
+  validateKeys(configured, PROACTIVE_FOLD_KEYS, name)
+  if (configured.enabled !== undefined && typeof configured.enabled !== 'boolean') {
+    throw new Error(`${name}.enabled must be a boolean`)
+  }
+  if (configured.triggerRatio !== undefined) {
+    if (typeof configured.triggerRatio !== 'number' || !Number.isFinite(configured.triggerRatio)
+      || configured.triggerRatio <= 0 || configured.triggerRatio >= 1) {
+      const display = typeof configured.triggerRatio === 'number'
+        ? String(configured.triggerRatio)
+        : typeof configured.triggerRatio
+      throw new Error(`${name}.triggerRatio (${display}) must be a number in (0, 1)`)
+    }
+  }
+  if (configured.minSpanTokens !== undefined) {
+    assertPositiveInteger(`${name}.minSpanTokens`, configured.minSpanTokens)
+  }
+  if (configured.minToolCalls !== undefined) {
+    assertNonNegativeInteger(`${name}.minToolCalls`, configured.minToolCalls)
+  }
+  if (configured.retainRecentSubtasks !== undefined) {
+    assertPositiveInteger(`${name}.retainRecentSubtasks`, configured.retainRecentSubtasks)
+  }
+  return {
+    enabled: configured.enabled ?? DEFAULT_PROACTIVE_FOLD_CONFIG.enabled,
+    triggerRatio: configured.triggerRatio ?? DEFAULT_PROACTIVE_FOLD_CONFIG.triggerRatio,
+    minSpanTokens: configured.minSpanTokens ?? DEFAULT_PROACTIVE_FOLD_CONFIG.minSpanTokens,
+    minToolCalls: configured.minToolCalls ?? DEFAULT_PROACTIVE_FOLD_CONFIG.minToolCalls,
+    retainRecentSubtasks: configured.retainRecentSubtasks
+      ?? DEFAULT_PROACTIVE_FOLD_CONFIG.retainRecentSubtasks,
   }
 }
 

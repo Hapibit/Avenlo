@@ -50,7 +50,11 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
   override async prepareCall(provider: string, model: string, signal?: AbortSignal): Promise<PreparedAdapterCall> {
     const connection = await this.connection(signal)
     this.dependencies.admit?.(connection, model)
-    return { model: modelInfo(connection, provider, model), stream: options => this.generate(options, connection) }
+    return {
+      model: modelInfo(connection, provider, model),
+      stream: options => this.generate(options, connection),
+      streamEphemeral: options => this.generate(options, connection, true),
+    }
   }
   stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     const connection = this.dependencies.options()
@@ -62,11 +66,11 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
     return this.dependencies.connect?.(signal) ?? Promise.resolve(this.dependencies.options())
   }
 
-  private async * generate(options: GenerateOptions, connection: C): AsyncGenerator<StreamChunk> {
+  private async * generate(options: GenerateOptions, connection: C, ephemeral = false): AsyncGenerator<StreamChunk> {
     const consumer = new AbortController()
     const signal = options.signal === undefined ? consumer.signal : AbortSignal.any([consumer.signal, options.signal])
     using watchdog = idleWatchdog(signal, connection.streamIdleTimeoutMs, 'MESSAGES_IDLE')
-    const iterator = this.request(options, connection, watchdog.signal, () => { watchdog.pulse() })
+    const iterator = this.request(options, connection, watchdog.signal, () => { watchdog.pulse() }, ephemeral)
     try {
       while (true) {
         const next = await watchdog.next(iterator)
@@ -89,7 +93,7 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
   }
 
   private async * request(
-    options: GenerateOptions, connection: C, signal: AbortSignal, activity: () => void,
+    options: GenerateOptions, connection: C, signal: AbortSignal, activity: () => void, ephemeral: boolean,
   ): AsyncGenerator<StreamChunk> {
     signal.throwIfAborted()
     const { messages, versions } = await prepareImages(
@@ -119,15 +123,23 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
         const body = serialize(options, connection, history, versions, this.imageAccess, (reason) => {
           this.dependencies.onReplayDegrade?.({ provider: options.provider, model: options.model, reason })
         }, fileIds)
-        const extensions = await prepareRequestExtensions(body as Readonly<Record<string, DeepSeekLlmApiJson>>, {
-          signal,
-          ...options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) },
-          ...options.purpose === undefined ? {} : { purpose: options.purpose },
-        }, this.dependencies.prepareExtensions, (fields, error) => {
-          this.dependencies.onExtensionsOmitted?.({ provider: options.provider, model: options.model, fields, error })
-        }, (error) => {
-          this.dependencies.onExtensionsUnaccepted?.({ provider: options.provider, model: options.model, error })
-        })
+        const extensions = ephemeral
+          ? { payload: JSON.stringify(body), accept: () => Promise.resolve() }
+          : await prepareRequestExtensions(
+            body as Readonly<Record<string, DeepSeekLlmApiJson>>,
+            {
+              signal,
+              ...options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) },
+              ...options.purpose === undefined ? {} : { purpose: options.purpose },
+            },
+            this.dependencies.prepareExtensions,
+            (fields, error) => {
+              this.dependencies.onExtensionsOmitted?.({ provider: options.provider, model: options.model, fields, error })
+            },
+            (error) => {
+              this.dependencies.onExtensionsUnaccepted?.({ provider: options.provider, model: options.model, error })
+            },
+          )
         signal.throwIfAborted()
         const betas = [
           ...fileIds !== undefined && fileIds.size > 0 ? [MESSAGES_FILES_BETA] : [],
@@ -166,7 +178,7 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
         return
       }
     } catch (error) {
-      if (auth.onRequestError !== undefined) {
+      if (!ephemeral && auth.onRequestError !== undefined) {
         let mapped: unknown
         try { mapped = await auth.onRequestError(error) }
         catch (_credentialUpdateFailed) { throw error }

@@ -51,12 +51,16 @@ interface ActivationBase {
   readonly result: PromiseWithResolvers<SubagentResult>
   /** Published synchronously before teardown; subsequent callers share this transaction. */
   closing: Promise<void> | undefined
+  /** Suppress the old settlement notice after an explicit parent-session stop. */
+  stoppedByParent: boolean
   /**
    * Exact live Agent ancestry observed when this Activation materialized.
    * Weak membership preserves host-scope identity across an intermediate
    * ancestor leaving the registry without retaining that ancestor's runtime.
    */
   readonly ancestry: WeakSet<Agent>
+  /** Exact live ownership observed when this activation was admitted. */
+  readonly ownerAncestry: WeakSet<Agent>
   /**
    * Session ids of the child Activations this one owns. Because one Session has
    * at most one live Activation, the id identifies the live child without

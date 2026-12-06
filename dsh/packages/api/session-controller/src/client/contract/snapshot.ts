@@ -71,6 +71,8 @@ export interface SessionSnapshot {
   /** Local prompt-submission echoes not yet observed as durable events or queue occurrences. */
   readonly pendingSubmissions: readonly PendingSubmission[]
   readonly running: boolean
+  /** Count of actively progressing owned background subagents when greater than zero. */
+  readonly activeSubagentCount?: number
   readonly subagent: {
     readonly address: SubagentAddress
     /** Absent until the direct-parent catalog resolves. */

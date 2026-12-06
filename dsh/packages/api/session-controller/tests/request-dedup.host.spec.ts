@@ -63,11 +63,11 @@ function userMessages(agent: Agent): SessionEvent[] {
 
 it('does not execute a second prompt with the same request id while the first is claimed', async () => {
   const { ctx, agent, controller, adapter } = await harness()
-  const entered = Promise.withResolvers<void>()
-  const release = Promise.withResolvers<void>()
+  const entered = Promise.withResolvers<undefined>()
+  const release = Promise.withResolvers<undefined>()
   ctx.on('agent/pre-step', async ({ agent: subject }, next) => {
     if (subject !== agent) return next()
-    entered.resolve()
+    entered.resolve(undefined)
     await release.promise
     return next()
   }, { prepend: true })
@@ -75,7 +75,7 @@ it('does not execute a second prompt with the same request id while the first is
   const first = prompt(controller, REQUEST)
   await entered.promise
   expect(await prompt(controller, REQUEST)).toEqual({ accepted: true })
-  release.resolve()
+  release.resolve(undefined)
   await first
   await agent.whenIdle()
 
@@ -85,11 +85,11 @@ it('does not execute a second prompt with the same request id while the first is
 
 it('executes two different request ids submitted in the claimed window', async () => {
   const { ctx, agent, controller, adapter } = await harness()
-  const entered = Promise.withResolvers<void>()
-  const release = Promise.withResolvers<void>()
+  const entered = Promise.withResolvers<undefined>()
+  const release = Promise.withResolvers<undefined>()
   ctx.on('agent/pre-step', async ({ agent: subject }, next) => {
     if (subject !== agent) return next()
-    entered.resolve()
+    entered.resolve(undefined)
     await release.promise
     return next()
   }, { prepend: true })
@@ -97,7 +97,7 @@ it('executes two different request ids submitted in the claimed window', async (
   const first = prompt(controller, REQUEST)
   await entered.promise
   expect(await prompt(controller, OTHER)).toEqual({ accepted: true })
-  release.resolve()
+  release.resolve(undefined)
   await first
   await agent.whenIdle()
 
@@ -126,14 +126,14 @@ it('accepts a retry after the claimed turn is rejected', async () => {
 
 it('accepts a retry after cancellation during the claimed window', async () => {
   const { ctx, agent, controller, adapter } = await harness()
-  const entered = Promise.withResolvers<void>()
-  const release = Promise.withResolvers<void>()
+  const entered = Promise.withResolvers<undefined>()
+  const release = Promise.withResolvers<undefined>()
   ctx.on('agent/pre-step', async ({ agent: subject, signal }, next) => {
     if (subject !== agent) return next()
-    entered.resolve()
+    entered.resolve(undefined)
     await Promise.race([
       release.promise,
-      new Promise<void>((resolve) => { signal.addEventListener('abort', () => resolve(), { once: true }) }),
+      new Promise<void>((resolve) => { signal.addEventListener('abort', () =>{  resolve() }, { once: true }) }),
     ])
     return next()
   }, { prepend: true })
@@ -141,7 +141,7 @@ it('accepts a retry after cancellation during the claimed window', async () => {
   const first = prompt(controller, REQUEST)
   await entered.promise
   await controller.cancel({ sessionId: SESSION })
-  release.resolve()
+  release.resolve(undefined)
   await first
   await agent.whenIdle()
   expect(userMessages(agent)).toHaveLength(0)
@@ -212,11 +212,11 @@ it('does not enqueue a concurrent twin that passed the early check', async () =>
 it('shares the claimed window across controller instances on one Host', async () => {
   const { ctx, agent, controller, adapter } = await harness()
   const second = new SessionCommandController(ctx, new ApiSessionAgentController(ctx), '/tmp')
-  const entered = Promise.withResolvers<void>()
-  const release = Promise.withResolvers<void>()
+  const entered = Promise.withResolvers<undefined>()
+  const release = Promise.withResolvers<undefined>()
   ctx.on('agent/pre-step', async ({ agent: subject }, next) => {
     if (subject !== agent) return next()
-    entered.resolve()
+    entered.resolve(undefined)
     await release.promise
     return next()
   }, { prepend: true })
@@ -224,7 +224,7 @@ it('shares the claimed window across controller instances on one Host', async ()
   const first = prompt(controller, REQUEST)
   await entered.promise
   expect(await commandPrompt(second, REQUEST)).toEqual({ accepted: true })
-  release.resolve()
+  release.resolve(undefined)
   await first
   await agent.whenIdle()
 
@@ -234,11 +234,11 @@ it('shares the claimed window across controller instances on one Host', async ()
 
 it('keeps a claim recorded before a second controller is constructed', async () => {
   const { ctx, agent, controller, adapter } = await harness()
-  const entered = Promise.withResolvers<void>()
-  const release = Promise.withResolvers<void>()
+  const entered = Promise.withResolvers<undefined>()
+  const release = Promise.withResolvers<undefined>()
   ctx.on('agent/pre-step', async ({ agent: subject }, next) => {
     if (subject !== agent) return next()
-    entered.resolve()
+    entered.resolve(undefined)
     await release.promise
     return next()
   }, { prepend: true })
@@ -247,7 +247,7 @@ it('keeps a claim recorded before a second controller is constructed', async () 
   await entered.promise
   const late = new SessionCommandController(ctx, new ApiSessionAgentController(ctx), '/tmp')
   expect(await commandPrompt(late, REQUEST)).toEqual({ accepted: true })
-  release.resolve()
+  release.resolve(undefined)
   await first
   await agent.whenIdle()
 

@@ -88,6 +88,8 @@ The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-a
 
 `ctx.tools.guard(guard)` registers a monotonic synchronous guard after the extensible `tools/pre-execute` waterfall: a returned reason denies the call, and no later listener can turn that denial back into permission. The pipeline's events give plugins more control — `tools/pre-execute` decides allow/deny/ask, `tools/execute` wraps dispatch for timeout or retry, `tools/post-execute` inspects or replaces the result, and `tools/result` observes the frozen final outcome.
 
+A trusted tool definition can declare `planAccess` as `read`, `interaction`, `delegation`, or a validated-argument classifier. Omission does not prove read-only behavior; the current plan policy admits only registered trusted in-process delegation verified by `isPlanningDelegation`/`isReadOnlyPlanningProvider`, and still denies arbitrary delegation. A guard can request `recheckAtDispatch`; a read-only execution pins the authorized definition and body, rejecting a replacement before dispatch. `markReadOnly` marks only a live registry-created execution, and `isReadOnly` lets trusted output policies avoid writes. These declarations do not confine untrusted same-process plugins.
+
 A tool’s `projectContent` installs execution-prepared content before post-execute policies. Policies may still replace or block it; `finalizeContent` remains the final content transform after those policies.
 
 ### Host presentation descriptors
@@ -128,6 +130,8 @@ Each typed invocation materializes and freezes parsed arguments, assigns an opaq
 ### PTC mode
 
 Under `ptc`, the registry exposes the reserved `run_code` transport plus a deterministic SDK generated in the loaded runtime's language. Each SDK binding captures a frozen ToolSchema and passes it through the scheduler to its execution context. Before policy, a started call records only pairing ids, name, and normalized arguments; its settle event preserves the rendered result, optional presentation metadata, and structured error. Metadata is projected from that call’s canonical value and frozen; it changes neither the program value nor model content. Description and parameters remain transient and never enter Session events or SDK output. Calls are scheduled through a per-run pool that reuses the native concurrency contract. Under `ptc` alone, a model-direct call naming any other visible tool resolves to `UNKNOWN_TOOL` before policy — the announced surface and the callable surface stay the same. Intermediate binding values are execution-local; only the outer `run_code` result has a hard size cap.
+
+A temporary process restriction may also preserve direct access to explicitly selected structured tools in PTC mode. Those calls and SDK bindings run through the same guards. A restricted program requires a fresh fully read-only process and cannot escalate its file authority.
 
 New sub-calls use `<parent>:ptc:<n>` ids. Consumers treat these ids as opaque and correlate events by exact equality; restored historical ids retain their original bytes. The [PTC mode decision](../../../.agents/notes/implemented/feature/2026-06-15-ptc.md) owns durable naming and restoration rules.
 

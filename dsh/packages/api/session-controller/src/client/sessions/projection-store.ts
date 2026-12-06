@@ -67,7 +67,7 @@ export interface ProjectionsBaseline {
  */
 type Row =
   | { kind: 'cached'; value: unknown }
-  | { kind: 'sequenced'; value: unknown; seq: SessionSeqCursor }
+  | { kind: 'sequenced'; value: unknown; seq: SessionSeqCursor; revision?: number }
 
 /** Per-key notification channel: the bare face plus its batching notifier. */
 interface Channel {
@@ -155,13 +155,23 @@ export class ProjectionValueStore {
    * @param key - projection key.
    * @param value - whole value computed by the host unit.
    * @param seq - the unit's watermark at emission.
+   * @param revision - optional intra-seq revision for live runtime-derived updates.
    */
-  apply(key: string, value: unknown, seq: SessionSeqCursor): void {
+  apply(key: string, value: unknown, seq: SessionSeqCursor, revision?: number): void {
     const row = this.rows.get(key)
-    // higher seq wins among sequenced rows; replays and stale frames drop. A
-    // cached row has no comparable seq and always yields.
-    if (row?.kind === 'sequenced' && seq <= row.seq) return
-    this.rows.set(key, { kind: 'sequenced', value, seq })
+    // higher seq wins among sequenced rows; within the same seq, a strictly
+    // higher runtime revision wins while ordinary replays and stale frames drop.
+    // A cached row has no comparable seq and always yields.
+    if (row?.kind === 'sequenced') {
+      if (seq < row.seq) return
+      if (seq === row.seq && (revision === undefined || revision <= (row.revision ?? 0))) return
+    }
+    this.rows.set(key, {
+      kind: 'sequenced',
+      value,
+      seq,
+      ...(revision === undefined ? {} : { revision }),
+    })
     this.changed(key)
   }
 

@@ -248,7 +248,10 @@ function jobOutcomeOf(result: WorkflowResult, name: string, maxChars: number): J
         status: 'completed',
         detail: `${result.agentsStarted} agent${result.agentsStarted === 1 ? '' : 's'}${stageFailureClause(result.stageFailures)}; ${describeAgentActivity(result.agentActivity)}; ${describeCleanup(result.cleanupFailures)}`,
         ...result.cleanupFailures === undefined ? {} : { cleanupFailures: result.cleanupFailures },
-        result: renderResult(name, result.agentsStarted, result.value as JsonValue, maxChars, result.agentActivity, result.cleanupFailures, result.stageFailures),
+        result: renderResult(
+          name, result.agentsStarted, result.value as JsonValue, maxChars,
+          result.agentActivity, result.cleanupFailures, result.stageFailures,
+        ),
       }
     case 'cancelled':
       return {
@@ -270,7 +273,10 @@ function jobOutcomeOf(result: WorkflowResult, name: string, maxChars: number): J
 }
 
 /** Render the run's outcome text: the meta name, agent count, and the JSON value (capped). */
-function renderResult(name: string, agentsStarted: number, value: JsonValue, maxChars: number, activity?: WorkflowAgentActivity, cleanupFailures?: number, stageFailures?: number): string {
+function renderResult(
+  name: string, agentsStarted: number, value: JsonValue, maxChars: number,
+  activity?: WorkflowAgentActivity, cleanupFailures?: number, stageFailures?: number,
+): string {
   // The engine returns JSON data (null for a valueless script), so stringify never yields undefined.
   const rendered = JSON.stringify(value, null, 2)
   const clipped = rendered.length > maxChars
@@ -366,7 +372,7 @@ export function apply(ctx: Context, config: Config): void {
   ctx.systemPrompt.section({
     name: `tool:${toolName}`,
     order: ctx.systemPrompt.getSectionOrder('TOOL_WORKFLOW'),
-    text: `Use the ${toolName} tool ONLY when the user explicitly asks for a workflow or for large multi-agent orchestration: you write a JavaScript script (the tool description documents the exact format) that fans work out across many subagents with phases and structured results. For one or two delegations, prefer plain subagent calls. Preserve each expected input's identity and compare expected and returned outcomes before filtering or aggregation. In pipelines, check each stage: a failed agent() returns null that can pass to later stages. Retain that failure for its input unless recovery is verified. Return successful, failed, and missing items separately where known; treat null as unresolved when its meaning is uncertain and report failed or unresolved items. Avoid filter(Boolean), which can also discard valid falsy values. Do not claim complete coverage while items remain unresolved.`,
+    text: `Use the ${toolName} tool ONLY when the user explicitly requests a workflow or large multi-agent orchestration (for one or two delegations, prefer plain subagent calls). Preserve input identities across stages, distinguish resolved from unresolved or null results before aggregating, and never claim complete coverage while items remain unresolved.`,
   })
   ctx.tools.register(defineTool({
     name: toolName,
@@ -453,7 +459,10 @@ export function apply(ctx: Context, config: Config): void {
         type: 'text',
         text: value.kind === 'background'
           ? `workflow "${args.meta.name}" started in the background as job ${value.jobId}. Check status and read its return value with job_output; stop it with job_kill.`
-          : renderResult(args.meta.name, value.agentsStarted, value.result, maxResultChars, value.agentActivity, value.cleanupFailures, value.stageFailures),
+          : renderResult(
+            args.meta.name, value.agentsStarted, value.result, maxResultChars,
+            value.agentActivity, value.cleanupFailures, value.stageFailures,
+          ),
       }],
     },
     async execute(args, exec) {
@@ -524,9 +533,7 @@ export function apply(ctx: Context, config: Config): void {
           // Keep member listeners alive through disposal: an engine may
           // synthesize cancelled member endings while reaching quiescence.
           await run.dispose()
-          if (recordsRun) {
-            /* v8 ignore next -- WorkflowRun.result never rejects by contract, so result is assigned before finally. */
-            if (result === undefined) throw new Error('workflow run settled without a result')
+          if (recordsRun && result !== undefined) {
             recorder.finish(run.id, result.stopReason)
           }
         } finally {

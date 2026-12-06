@@ -209,34 +209,37 @@ export function sampleAcrossTopLevel(paths: readonly string[], maxItems: number,
  * @param seen - how many paths the complete result holds; always more than the page.
  * @param spillRef - the saved complete-result reference, or `undefined` when unsaved.
  * @returns the model-facing text.
+ * @param readOnly Whether the operation must preserve the existing state.
  */
-export function formatGlobOutput(sample: GlobSample, seen: number, spillRef: SpillRef | undefined): string {
+export function formatGlobOutput(sample: GlobSample, seen: number, spillRef: SpillRef | undefined, readOnly = false): string {
   const basis = sample.total === seen
     ? '.'
     : `, sampled across ${sample.shown} of the ${sample.total} top-level entries this pattern matched instead of taken in modification-time order.`
       + (sample.shown < sample.total ? ' Narrow path to inspect a specific subtree.' : '')
-  return formatGlobPage(sample.items, seen, spillRef, basis)
+  return formatGlobPage(sample.items, seen, spillRef, basis, readOnly)
 }
 
 /** Format one bounded page and the recovery path for its complete sorted result. */
-function formatGlobPage(items: readonly string[], seen: number, spillRef: SpillRef | undefined, basis: string): string {
+function formatGlobPage(items: readonly string[], seen: number, spillRef: SpillRef | undefined, basis: string, readOnly = false): string {
   const body = items.join('\n')
   const recovery = spillRef !== undefined
     ? `Full sorted result stored at: ${spillRef.locator}. ${spillRef.retrievalHint}`
-    : 'The complete result could not be saved; narrow pattern or path to see more.'
+    : readOnly
+      ? 'The complete result was not saved in read-only mode; narrow pattern or path to see more.'
+      : 'The complete result could not be saved; narrow pattern or path to see more.'
   return `${body}\n\n(Showing ${items.length} of ${seen} paths${basis} ${recovery})`
 }
 
 /** Bound and format one canonical path list for the Native surface relative to its search root. */
-function renderGlobPaths(paths: string[], caps: GlobToolCaps, root: string, spillRef?: SpillRef): string {
+function renderGlobPaths(paths: string[], caps: GlobToolCaps, root: string, spillRef?: SpillRef, readOnly = false): string {
   if (paths.length === 0) return 'No files found'
   // A result that fits is shown whole, untouched: modification-time order is the
   // tool's contract, and over a complete result it is what answers age questions.
   if (paths.length <= caps.maxResults) return paths.join('\n')
   if (!caps.sampleOverCapGlobResults) {
-    return formatGlobPage(paths.slice(0, caps.maxResults), paths.length, spillRef, '.')
+    return formatGlobPage(paths.slice(0, caps.maxResults), paths.length, spillRef, '.', readOnly)
   }
-  return formatGlobOutput(sampleAcrossTopLevel(paths, caps.maxResults, root), paths.length, spillRef)
+  return formatGlobOutput(sampleAcrossTopLevel(paths, caps.maxResults, root), paths.length, spillRef, readOnly)
 }
 
 /**
@@ -305,6 +308,8 @@ export function applyGlobTool(ctx: Context, caps: GlobToolCaps): void {
   const overCapDescription = caps.sampleOverCapGlobResults ? 'is sampled across top-level entries' : 'keeps the first paths'
   const tool = defineTool({
     name: 'glob',
+    planAccess: 'read',
+    isConcurrencySafe: () => true,
     description: 'Find files, not directories, whose paths match a glob pattern, including hidden and ignored files. '
       + `Returns up to ${caps.maxResults} paths in modification-time order; a larger result ${overCapDescription} `
       + 'and reports where the complete list was saved.',
@@ -358,10 +363,11 @@ export function applyGlobTool(ctx: Context, caps: GlobToolCaps): void {
     if (value === undefined) return decision
     const paths = value.paths
     if (paths.length <= caps.maxResults) return decision
-    const spillRef = await trySaveFormattedResult(ctx, exec, 'glob-results.txt', paths.join('\n'))
+    const readOnly = ctx.tools.isReadOnly(exec)
+    const spillRef = readOnly ? undefined : await trySaveFormattedResult(ctx, exec, 'glob-results.txt', paths.join('\n'))
     return {
       kind: 'accept',
-      content: [{ type: 'text', text: renderGlobPaths(paths, caps, value.root, spillRef) }],
+      content: [{ type: 'text', text: renderGlobPaths(paths, caps, value.root, spillRef, readOnly) }],
       ...decision.additionalContexts !== undefined ? { additionalContexts: decision.additionalContexts } : {},
     }
   })

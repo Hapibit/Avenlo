@@ -21,6 +21,7 @@ import type { Message, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { TokenMeasurement, TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import { SessionSeq, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { CompactionFoldMode } from './agent-fold.ts'
 import { frameSummary } from './summarizer.ts'
 import type { SummarizationInput, SummaryResult } from './summarizer.ts'
 interface RegionDependencies {
@@ -61,6 +62,8 @@ interface CompactionTransactionOptions {
   readonly flush?: () => Promise<void>
   /** Manual command that initiated this transaction, when present. */
   readonly sourceCommandId?: CommandId
+  /** Optional AgentFold directive granularity forwarded to the summarizer. */
+  readonly foldMode?: CompactionFoldMode
 }
 
 interface CompactionEntryState {
@@ -219,7 +222,7 @@ export async function compactSurfaceRegion(
   let stage: TransactionFailure['stage'] = 'summary'
 
   try {
-    const prepared = prepareCompaction(dependencies, session, selection)
+    const prepared = prepareCompaction(dependencies, session, selection, options.foldMode)
     const summarized = await summarizeCompaction(
       dependencies,
       prepared,
@@ -362,6 +365,7 @@ function prepareCompaction(
   dependencies: RegionDependencies,
   session: Session,
   selection: SurfaceSelection,
+  foldMode?: CompactionFoldMode,
 ): PreparedCompaction {
   const measurement = dependencies.meter.measure(session)
   const selectedNodes = measurement.nodes.slice(selection.startIdx, selection.endIdx + 1)
@@ -379,7 +383,7 @@ function prepareCompaction(
     // route-priced `tokens` instead.
     shadowedTokenCount: selectedNodes.reduce((total, node) => total + node.heuristicTokens, 0),
     shadowedRouteTokenCount: selectedNodes.reduce((total, node) => total + node.tokens, 0),
-    input: buildSummarizationInput(session, selection.shadowedSeqs),
+    input: buildSummarizationInput(session, selection.shadowedSeqs, foldMode),
   }
 }
 
@@ -403,8 +407,12 @@ async function summarizeCompaction(
       if (signal?.aborted === true) throw error
       assertStable(dependencies, agent.session, prepared)
       if (!dependencies.recover(error, agent, prepared.shadowedSeqs, signal)) throw error
-      prepared = prepareCompaction(dependencies, agent.session,
-        validateSurfaceRegion(agent.session, prepared.start, prepared.end))
+      prepared = prepareCompaction(
+        dependencies,
+        agent.session,
+        validateSurfaceRegion(agent.session, prepared.start, prepared.end),
+        prepared.input.foldMode,
+      )
     }
   }
   const checkpointMessage = createUserMessage({
@@ -530,32 +538,36 @@ function completeCompaction(
 }
 
 /**
- * Whether a surface event is a loop-owned runtime-context snapshot. These
- * snapshots describe live state rather than conversation content: request
- * admission replays only the newest one, so summarizing an older snapshot
- * would let a checkpoint resurrect stale values into later requests. The
- * source kind is loop-owned module augmentation, so membership is read
- * structurally rather than imported from the loop package.
+ * Whether a surface event is a transient runtime-context snapshot or memory
+ * recall block. Main sessions retain historical `runtime-context` snapshots
+ * append-only in requests to preserve KV prefix-cache reuse (only delegated
+ * subagent forks omit inherited parent snapshots), but summarization input
+ * intentionally filters these transient blocks and memory recalls so stale
+ * values do not pollute `compact-checkpoint` — explicitly trading off
+ * prefix-cache reuse on the summarization call itself. The source kind is
+ * loop/plugin-owned module augmentation, so membership is read structurally
+ * rather than imported from those packages.
  * @param event - surface event under consideration.
- * @returns true for a runtime-context `user/message`.
+ * @returns true for a runtime-context or memory-recall `user/message`.
  */
 function isRuntimeContextEvent(event: SessionEvent): boolean {
   if (event.type !== 'user/message') return false
-  const source: { readonly kind: string } = event.data.source
+  const source: { readonly kind: string; readonly form?: unknown } = event.data.source
   return source.kind === 'runtime-context'
+    || (source.kind === 'avenlo-memory' && source.form === 'recall')
 }
 
 /**
- * Reconstruct the last routed request's cacheable prefix for the shadowed
- * region: the system prompt held by the `system/message` at surface node 0,
- * the header's tool schemas, then the region's own derived messages in surface
- * order. Loop-owned runtime-context snapshots are omitted from the replayed
- * messages because they mirror current state, not history; the loop keeps only
- * the newest snapshot in a model request, and a checkpoint must not carry an
- * older one forward. The summarizer appends only the compaction instruction
- * after this, so the call stays a genuine prefix of the conversation apart from
- * those omitted state snapshots. A surface without a system head, or whose
- * head projects to no message, contributes no leading system message.
+ * Reconstruct the last routed request's prefix for the shadowed region: the
+ * system prompt held by the `system/message` at surface node 0, the header's
+ * tool schemas, then the region's own derived messages in surface order.
+ * Although main sessions keep historical `runtime-context` snapshots
+ * append-only to reuse the conversation KV prefix cache, summarization input
+ * intentionally omits transient `runtime-context` snapshots and memory recalls
+ * so stale values do not pollute `compact-checkpoint`, accepting reduced
+ * prefix-cache reuse on the summarization call itself. The summarizer appends
+ * only the compaction instruction after this. A surface without a system head,
+ * or whose head projects to no message, contributes no leading system message.
  * @param session - session supplying the surface head, request header, and per-node projection.
  * @param shadowedSeqs - the surface-node seqs, in order, being compacted.
  * @returns the replayed conversation prefix to condense.
@@ -563,6 +575,7 @@ function isRuntimeContextEvent(event: SessionEvent): boolean {
 function buildSummarizationInput(
   session: Session,
   shadowedSeqs: readonly SessionSeq[],
+  foldMode?: CompactionFoldMode,
 ): SummarizationInput {
   const header = session.requestHeader()
   // shadowedSeqs are current surface seqs, so the surface has a node 0.
@@ -580,6 +593,7 @@ function buildSummarizationInput(
   return {
     ...header?.tools === undefined ? {} : { tools: header.tools },
     messages: system === null ? regionMessages : [system, ...regionMessages],
+    ...foldMode === undefined ? {} : { foldMode },
   }
 }
 

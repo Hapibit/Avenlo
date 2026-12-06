@@ -5,8 +5,9 @@ import z from '@deepseek-ai/schemastery'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { TeamTaskId } from '@deepseek-ai/dsh-experimental-agent-team'
 import type { TeamMemberView } from '@deepseek-ai/dsh-experimental-agent-team'
-import { defineTool } from '@deepseek-ai/dsh-tools'
-import type { InferValue, ValueSchemaSpec } from '@deepseek-ai/dsh-tools'
+import type { PromptAssembly } from '@deepseek-ai/dsh-system-prompt'
+import { defineTool, renderToolsSdk, renderToolsSdkPy, RUN_CODE_NAME } from '@deepseek-ai/dsh-tools'
+import type { InferValue, ToolDefinition, ValueSchemaSpec } from '@deepseek-ai/dsh-tools'
 
 /** Cordis plugin name. */
 export const name = 'tool-agent-team'
@@ -43,6 +44,68 @@ Use the target returned by spawn_teammate or list_agents for send_message${inter
 
 const ACTIVE_WAIT_STATUSES: ReadonlySet<TeamMemberView['status']> = new Set(['running', 'provisioning'])
 const NO_ACTIVE_PEER_MESSAGE = 'No other Team member is running or provisioning. wait_agent cannot make progress or wake inactive teammates. Re-list with list_agents and team_task_list, then use send_message to wake each required inactive teammate before waiting again.'
+const STANDALONE_SUBAGENT_TOOLS: ReadonlySet<string> = new Set([
+  'subagent',
+  'subagent_fork',
+  'list_subagent_models',
+])
+const STANDALONE_PROMPT_SECTIONS: ReadonlySet<string> = new Set([
+  'tool:subagent',
+  'tool:subagent_fork',
+])
+const STANDALONE_PROMPT_CONTEXTS: ReadonlySet<string> = new Set([
+  'tool:subagent:depth',
+  'tool:subagent_fork:depth',
+])
+const STANDALONE_DENIAL = 'Agent Teams is active in this session; standalone subagent tools are disabled. Use Team tools such as spawn_teammate instead.'
+
+function schemaPropertiesOf(schema: { readonly parameters?: unknown }): Record<string, unknown> | undefined {
+  const parameters = schema.parameters
+  if (typeof parameters !== 'object' || parameters === null || !('properties' in parameters)) return undefined
+  const properties = parameters.properties
+  return typeof properties === 'object' && properties !== null ? properties as Record<string, unknown> : undefined
+}
+
+function isMaskedStandaloneSchema(
+  schema: { readonly name: string; readonly parameters?: unknown },
+  interruptEnabled: boolean,
+): boolean {
+  if (STANDALONE_SUBAGENT_TOOLS.has(schema.name)) return true
+  const properties = schemaPropertiesOf(schema)
+  if (schema.name === 'interrupt_agent') {
+    return !interruptEnabled || (properties !== undefined && !('target' in properties))
+  }
+  if (schema.name === 'send_message') {
+    return properties !== undefined && !('target' in properties)
+  }
+  if (schema.name === 'list_agents') {
+    return properties !== undefined && 'scope' in properties
+  }
+  return false
+}
+
+function renderFilteredSdkSection(
+  section: PromptAssembly['sections'][number],
+  agent: Agent,
+  scoped: Agent['ctx'],
+  interruptEnabled: boolean,
+): PromptAssembly['sections'][number] {
+  if (section.name !== 'tools:sdk') return section
+  const visible = scoped.tools.schemas(agent)
+  if (!visible.some(schema => isMaskedStandaloneSchema(schema, interruptEnabled))) return section
+  const sdkSchemas: Parameters<typeof renderToolsSdk>[0] = []
+  for (const schema of visible) {
+    if (schema.name === RUN_CODE_NAME || isMaskedStandaloneSchema(schema, interruptEnabled)) continue
+    const definition = scoped.tools.get(schema.name, agent)
+    if (definition === undefined) continue
+    sdkSchemas.push({ ...schema, output: definition.output.schema })
+  }
+  if (section.text.includes('class Tools(Protocol):')) {
+    return { ...section, text: renderToolsSdkPy(sdkSchemas) }
+  }
+  const programFormat = section.text.includes('Only values emitted as program output') ? 'repl' : 'function-body'
+  return { ...section, text: renderToolsSdk(sdkSchemas, programFormat) }
+}
 
 /**
  * One model-facing roster row. The Lead pseudo-row omits the
@@ -168,7 +231,12 @@ function callingAgent(agent: Agent | undefined, toolName: string): Agent {
 function install(agent: Agent, ctx: Context, config: Required<Config>): () => void {
   const scoped = agent.ctx
   const disposers: Array<() => unknown> = []
+  const teamOwnedTools = new Set<ToolDefinition>()
   const register = (disposer: () => unknown): void => { disposers.push(disposer) }
+  const registerTool = (definition: ToolDefinition): void => {
+    teamOwnedTools.add(definition)
+    register(scoped.tools.register(definition))
+  }
   try {
     register(scoped.systemPrompt.section({
       name: 'team:policy',
@@ -189,7 +257,7 @@ To message another teammate, use send_message({ target: "<teammate name>", messa
       },
     }))
 
-    register(scoped.tools.register(defineTool({
+    registerTool(defineTool({
       name: 'spawn_teammate',
       description: 'Create one named, durable teammate. Only the Team Lead may call this tool.',
       parameters: {
@@ -216,9 +284,9 @@ To message another teammate, use send_message({ target: "<teammate name>", messa
         })
         return { member: modelMember(result.member) }
       },
-    })))
+    }))
 
-    register(scoped.tools.register(defineTool({
+    registerTool(defineTool({
       name: 'send_message',
       description: 'Send one message to another Team member. A running target receives it at the nearest step boundary; an inactive target starts or resumes a turn.',
       parameters: {
@@ -234,19 +302,20 @@ To message another teammate, use send_message({ target: "<teammate name>", messa
         })
         return { sent: true }
       },
-    })))
+    }))
 
-    register(scoped.tools.register(defineTool({
+    registerTool(defineTool({
       name: 'list_agents',
       description: 'List the Lead and every durable teammate with an addressable target and current availability. inactive means no turn is executing, not a task result. provisioning and failed describe member creation.',
       parameters: {},
+      planAccess: 'read',
       output: jsonOutput(MEMBER_LIST_VALUE_SCHEMA),
       execute(_args, exec) {
         return Promise.resolve(ctx.agentTeams.listMembers(callingAgent(exec.agent, 'list_agents')).map(modelMember))
       },
-    })))
+    }))
 
-    register(scoped.tools.register(defineTool({
+    registerTool(defineTool({
       name: 'wait_agent',
       description: 'Wait for the next teammate status, message, or shared-task change after this call starts. This never wakes inactive members and returns noProgress immediately when no other member is running or provisioning. Re-list after wakeup or timeout instead of polling.',
       parameters: {
@@ -255,6 +324,7 @@ To message another teammate, use send_message({ target: "<teammate name>", messa
           description: 'Wait duration in milliseconds, from 10000 through 3600000. Defaults to 30000.',
         },
       },
+      planAccess: 'read',
       output: jsonOutput(WAIT_VALUE_SCHEMA),
       async execute(args, exec) {
         const caller = callingAgent(exec.agent, 'wait_agent')
@@ -279,10 +349,10 @@ To message another teammate, use send_message({ target: "<teammate name>", messa
         }
         return await ctx.agentTeams.waitForChange(caller, timeoutMs, exec.signal)
       },
-    })))
+    }))
 
     if (config.interrupt) {
-      register(scoped.tools.register(defineTool({
+      registerTool(defineTool({
         name: 'interrupt_agent',
         description: 'Interrupt one teammate\'s current turn while preserving its pending inbox. Team Lead only.',
         parameters: {
@@ -292,10 +362,10 @@ To message another teammate, use send_message({ target: "<teammate name>", messa
         execute(args, exec) {
           return Promise.resolve(ctx.agentTeams.interrupt(callingAgent(exec.agent, 'interrupt_agent'), args.target))
         },
-      })))
+      }))
     }
 
-    register(scoped.tools.register(defineTool({
+    registerTool(defineTool({
       name: 'team_task_create',
       description: 'Create one unowned pending task on the shared Team task board.',
       parameters: {
@@ -317,9 +387,9 @@ To message another teammate, use send_message({ target: "<teammate name>", messa
           ...args.write_scopes === undefined ? {} : { writeScopes: args.write_scopes },
         })
       },
-    })))
+    }))
 
-    register(scoped.tools.register(defineTool({
+    registerTool(defineTool({
       name: 'team_task_list',
       description: 'List shared tasks, including readiness, owner, revision, blockers, and write-scope warnings.',
       parameters: {
@@ -333,6 +403,7 @@ To message another teammate, use send_message({ target: "<teammate name>", messa
         cursor: { type: 'integer', description: 'Zero-based result offset. Defaults to 0.' },
         limit: { type: 'integer', description: 'Number of rows, 1 through 100. Defaults to 50.' },
       },
+      planAccess: 'read',
       output: jsonOutput(TASK_LIST_VALUE_SCHEMA),
       execute(args, exec) {
         const status = args.status
@@ -349,14 +420,15 @@ To message another teammate, use send_message({ target: "<teammate name>", messa
           ...(cursor + limit < filtered.length ? { nextCursor: cursor + limit } : {}),
         })
       },
-    })))
+    }))
 
-    register(scoped.tools.register(defineTool({
+    registerTool(defineTool({
       name: 'team_task_get',
       description: 'Read the complete latest value of one shared task before changing or executing it.',
       parameters: {
         task_id: { type: 'string', required: true, description: 'Shared task id.' },
       },
+      planAccess: 'read',
       output: jsonOutput(TASK_VIEW_SCHEMA),
       async execute(args, exec) {
         return Promise.resolve(ctx.agentTeams.getTask(
@@ -364,9 +436,9 @@ To message another teammate, use send_message({ target: "<teammate name>", messa
           TeamTaskId(args.task_id),
         ))
       },
-    })))
+    }))
 
-    register(scoped.tools.register(defineTool({
+    registerTool(defineTool({
       name: 'team_task_update',
       description: 'Compare-and-set a shared task action using the latest revision from team_task_get or team_task_list.',
       parameters: {
@@ -397,7 +469,58 @@ To message another teammate, use send_message({ target: "<teammate name>", messa
           ...args.owner === undefined ? {} : { owner: args.owner },
         })
       },
-    })))
+    }))
+
+    const restrictedLegacy = new Set<string>()
+    const restrictCandidates = [
+      'subagent',
+      'subagent_fork',
+      'list_subagent_models',
+      ...config.interrupt ? [] : ['interrupt_agent'],
+    ]
+    let reconcilingRestrictions = false
+    const reconcileInheritedRestrictions = (): void => {
+      if (reconcilingRestrictions) return
+      reconcilingRestrictions = true
+      try {
+        const visibleNames = new Set(scoped.tools.schemas(agent).map(schema => schema.name))
+        for (const candidate of restrictCandidates) {
+          if (restrictedLegacy.has(candidate) || !visibleNames.has(candidate)) continue
+          try {
+            register(scoped.tools.restrict({ deny: [candidate] }))
+            restrictedLegacy.add(candidate)
+          } catch (error: unknown) {
+            if (error instanceof Error && error.message.includes('unknown global tool')) continue
+            throw error
+          }
+        }
+      } finally {
+        reconcilingRestrictions = false
+      }
+    }
+    register(scoped.on('tools/change', reconcileInheritedRestrictions))
+    reconcileInheritedRestrictions()
+
+    register(scoped.tools.guard((exec, definition) => {
+      if (exec.agent !== agent) return undefined
+      if (STANDALONE_SUBAGENT_TOOLS.has(exec.name)) return STANDALONE_DENIAL
+      if (exec.name === 'send_message' || exec.name === 'list_agents' || exec.name === 'interrupt_agent') {
+        if (definition !== undefined && !teamOwnedTools.has(definition)) return STANDALONE_DENIAL
+      }
+      return undefined
+    }))
+
+    register(scoped.on('system-prompt/assemble', async (_assembly, _context, next) => {
+      const assembled = await next()
+      return {
+        ...assembled,
+        tools: assembled.tools.filter(schema => !isMaskedStandaloneSchema(schema, config.interrupt)),
+        sections: assembled.sections
+          .filter(section => !STANDALONE_PROMPT_SECTIONS.has(section.name))
+          .map(section => renderFilteredSdkSection(section, agent, scoped, config.interrupt)),
+        contexts: assembled.contexts.filter(entry => !STANDALONE_PROMPT_CONTEXTS.has(entry.name)),
+      }
+    }))
   } catch (error: unknown) {
     for (const dispose of disposers.reverse()) void dispose()
     throw error

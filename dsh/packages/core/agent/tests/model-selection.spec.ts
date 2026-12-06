@@ -4,6 +4,7 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import {
   agentEvents,
   installModelSelection,
+  snapshotModelSelection,
   type Agent,
   type ModelSelection,
   type ModelSelectionRef,
@@ -72,6 +73,41 @@ async function preStep(
 }
 
 describe('installModelSelection()', () => {
+  it('reads the current selection without changing the assembled selection', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SystemPrompt)
+    const selection: ModelSelectionRef = {
+      current: { provider: 'new', model: 'new-model' },
+      assembled: { provider: 'old', model: 'old-model' },
+    }
+    const dispose = installModelSelection(ctx, selection)
+    const captured = snapshotModelSelection(ctx)
+    expect(captured).toEqual({ provider: 'new', model: 'new-model' })
+    if (captured !== undefined) captured.model = 'mutated-copy'
+    expect(selection.current?.model).toBe('new-model')
+    expect(selection.assembled).toEqual({ provider: 'old', model: 'old-model' })
+    selection.current = { provider: 'later', model: 'later-model' }
+    expect(snapshotModelSelection(ctx)).toEqual({ provider: 'later', model: 'later-model' })
+    dispose()
+    expect(snapshotModelSelection(ctx)).toBeUndefined()
+  })
+  it('rejects ambiguous selection owners until one unregisters', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SystemPrompt)
+    const first = installModelSelection(ctx, { current: { provider: 'a', model: 'a' }, assembled: undefined })
+    const second = installModelSelection(ctx, { current: { provider: 'b', model: 'b' }, assembled: undefined })
+    expect(snapshotModelSelection(ctx)).toBeUndefined()
+    second()
+    expect(snapshotModelSelection(ctx)).toEqual({ provider: 'a', model: 'a' })
+    first()
+  })
+  it('does not retain a selection after its context is disposed', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SystemPrompt)
+    installModelSelection(ctx, { current: { provider: 'p', model: 'm' }, assembled: undefined })
+    await ctx.fiber.dispose()
+    expect(snapshotModelSelection(ctx)).toBeUndefined()
+  })
   it('snapshots prompt variables and request routing together, then disposes its listeners', async () => {
     const ctx = new Context()
     await ctx.plugin(SystemPrompt)

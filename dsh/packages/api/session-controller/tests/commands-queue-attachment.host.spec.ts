@@ -80,17 +80,22 @@ async function commandHarness(
   const inbox = createInboxStub()
   const steer = vi.fn((message: UserMessage) => { inbox.append('next-step', message) })
   const cancel = vi.fn()
-  const agent = {
+  const agent: Agent = {
     id: session.id,
+    options: {},
     session,
     inbox,
     status: 'running',
     ctx,
+    send() {},
     steer,
     followup: vi.fn(),
+    inject() {},
     cancel,
     whenIdle: () => Promise.resolve(),
-  } as unknown as Agent
+    runMaintenance: task => task(new AbortController().signal),
+    tryGenerateEphemeral: async () => ({ kind: 'unavailable' as const }),
+  }
   await ctx.agents.register(agent)
   ctx.provide('workspaceRegistry', { get: () => undefined, list: () => [] } as never)
   ctx.provide('agentDefaultModel', {
@@ -147,19 +152,19 @@ describe('Session queue commands', () => {
     vi.useFakeTimers()
     try {
       const { ctx, controller, agent, cancel } = await commandHarness()
-      const idle = Promise.withResolvers<void>()
+      const idle = Promise.withResolvers<undefined>()
       vi.spyOn(agent, 'whenIdle').mockReturnValue(idle.promise)
       const stopDescendants = vi.fn((_agent: Agent, _onAgent: unknown, rootIdle?: Promise<void>) => rootIdle)
       ctx.provide('subagents', { stopDescendants } as never)
 
       let outcome: unknown
       const stopping = controller.cancel({ sessionId: agent.id }).then(
-        value => { outcome = value },
-        error => { outcome = error },
+        (value) => { outcome = value },
+        (error: unknown) => { outcome = error },
       )
       await vi.advanceTimersByTimeAsync(30_001)
       const timedOut = outcome
-      idle.resolve()
+      idle.resolve(undefined)
       await stopping
 
       expect(cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: true })
@@ -249,6 +254,77 @@ describe('Session queue commands', () => {
 
     await expect(Promise.resolve().then(() => controller.cancel({ sessionId: agent.id })))
       .rejects.toThrow('producer refused stop')
+    await ctx.fiber.dispose()
+  })
+
+  it('ignores pre-settled failed jobs when stopping subsequent active jobs', async () => {
+    const { ctx, controller, agent } = await commandHarness()
+    const settled = Promise.withResolvers<{ status: 'killed' }>()
+    const suppressCompletionWake = vi.fn()
+    const wait = vi.fn((id: string) => {
+      expect(id).toBe('active-job')
+      return settled.promise
+    })
+    const kill = vi.fn((id: string) => {
+      expect(id).toBe('active-job')
+      settled.resolve({ status: 'killed' })
+      return 'requested'
+    })
+    const isProducerReportedForStop = vi.fn((_view: unknown, id: string) => id === 'active-job')
+    ctx.provide('jobs', {
+      list: () => [
+        { id: 'settled-failed', owner: agent.id, status: 'failed' },
+        { id: 'active-job', owner: agent.id, status: 'running' },
+      ],
+      wait,
+      kill,
+      isProducerReportedForStop,
+      suppressCompletionWake,
+      events: { subscribe: () => () => {} },
+    } as never)
+
+    await expect(controller.cancel({ sessionId: agent.id })).resolves.toEqual({
+      accepted: true,
+      ownedStopped: true,
+    })
+    expect(suppressCompletionWake).toHaveBeenCalledExactlyOnceWith('active-job', agent.id)
+    expect(wait).toHaveBeenCalledTimes(1)
+    expect(kill).toHaveBeenCalledTimes(1)
+    expect(isProducerReportedForStop).toHaveBeenCalledTimes(1)
+    await ctx.fiber.dispose()
+  })
+
+  it('reports an unconfirmed running job once and allows a subsequent cancel to settle after it becomes failed', async () => {
+    const { ctx, controller, agent } = await commandHarness()
+    let status: 'running' | 'failed' = 'running'
+    const settled = Promise.withResolvers<{ id: string; owner: SessionId; status: 'failed' }>()
+    const wait = vi.fn(() => settled.promise)
+    const kill = vi.fn(() => {
+      status = 'failed'
+      settled.resolve({ id: 'flaky-job', owner: agent.id, status: 'failed' })
+      return 'requested'
+    })
+    ctx.provide('jobs', {
+      list: () => [{ id: 'flaky-job', owner: agent.id, status }],
+      wait,
+      kill,
+      isProducerReportedForStop: () => false,
+      suppressCompletionWake: vi.fn(),
+      events: { subscribe: () => () => {} },
+    } as never)
+
+    await expect(controller.cancel({ sessionId: agent.id }))
+      .rejects.toMatchObject({ code: 'session/stop-unconfirmed' })
+    expect(status).toBe('failed')
+    expect(wait).toHaveBeenCalledTimes(1)
+    expect(kill).toHaveBeenCalledTimes(1)
+
+    await expect(controller.cancel({ sessionId: agent.id })).resolves.toEqual({
+      accepted: true,
+      ownedStopped: true,
+    })
+    expect(wait).toHaveBeenCalledTimes(1)
+    expect(kill).toHaveBeenCalledTimes(1)
     await ctx.fiber.dispose()
   })
 

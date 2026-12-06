@@ -263,11 +263,21 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
   /* jscpd:ignore-end */
 
+  const ownedTools = new WeakSet<ToolDefinition>()
+
   ctx.systemPrompt.section({
     name: 'tool:pwsh',
     order: ctx.systemPrompt.getSectionOrder('TOOL_PWSH'),
-    text: 'Non-zero exits are reported as `[exit code: N]` markers; investigate failures before moving on. '
-      + 'On Windows a killed process settles as `[exit code: 1]` without a signal marker; treat a bare exit 1 after an interruption as a termination, not a command failure.',
+    text: ({ scope }) => {
+      const tool = ctx.tools.get('pwsh', scope)
+      return tool !== undefined && ownedTools.has(tool)
+        ? 'Non-zero exits are reported as `[exit code: N]` markers in native foreground results when no signal is present. '
+        + 'Check signal, stop, timeout, and background status too. '
+        + 'On Windows, a killed process in a native result settles as `[exit code: 1]` without a signal marker; treat a bare exit 1 after an interruption as a termination, not a command failure. '
+        + 'In PTC, inspect kind: foreground results provide exitCode, signal, timedOut, and aborted, with stopped when applicable; inspect sandbox.denied and sandbox.runnerFailed when present; '
+        + 'background or promoted results provide a jobId and are not final command results. Investigate failures before moving on.'
+        : ''
+    },
   })
 
   /**
@@ -383,7 +393,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       return { ...canonicalPwshResult(result, spec.workdir), ...stopped !== undefined ? { stopped } : {} }
     }
     /* jscpd:ignore-end */
-    return defineTool({
+    const definition = defineTool({
       name: 'pwsh',
       description: pwshDescription(escalationModes.length > 0),
       /* jscpd:ignore-start -- deliberate mirror of dsh-tool-bash's parameter surface (pwsh-tool-and-executor Agent Note). */
@@ -593,6 +603,8 @@ export function apply(ctx: Context, config: Config = {}): void {
       },
       /* jscpd:ignore-end */
     })
+    ownedTools.add(definition)
+    return definition
   }
 
   // The background surface follows the registry. The foreground-only variant
@@ -606,12 +618,48 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
   let foregroundOnly = ctx.get('jobs') === undefined ? ctx.tools.register(pwshTool(undefined)) : undefined
   ctx.inject(['jobs'], (jobCtx) => {
-    foregroundOnly?.()
-    foregroundOnly = undefined
-    const unregister = ctx.tools.register(pwshTool(jobCtx.jobs))
-    jobCtx.effect(() => () => {
-      unregister()
-      if (ctx.fiber.state === FiberState.ACTIVE) foregroundOnly = ctx.tools.register(pwshTool(undefined))
-    })
+    let unregister: (() => void) | undefined
+    try {
+      foregroundOnly?.()
+      foregroundOnly = undefined
+      unregister = ctx.tools.register(pwshTool(jobCtx.jobs))
+      const unregisterJobTool = unregister
+      jobCtx.effect(() => () => {
+        let removalFailed = false
+        let removalError: unknown
+        try {
+          unregisterJobTool()
+        } catch (error) {
+          removalFailed = true
+          removalError = error
+        }
+        try {
+          if (ctx.fiber.uid !== null && ctx.fiber.state === FiberState.ACTIVE) {
+            foregroundOnly = ctx.tools.register(pwshTool(undefined))
+          }
+        } catch (restoreError) {
+          if (removalFailed) throw new AggregateError([removalError, restoreError], 'pwsh: job removal and foreground restoration failed')
+          throw restoreError
+        }
+        if (removalFailed) throw removalError
+      })
+    } catch (error) {
+      const errors = [error]
+      try {
+        unregister?.()
+      } catch (cleanupError) {
+        errors.push(cleanupError)
+      }
+      foregroundOnly = undefined
+      if (ctx.fiber.uid !== null && (ctx.fiber.state === FiberState.ACTIVE || ctx.fiber.state === FiberState.LOADING)) {
+        try {
+          foregroundOnly = ctx.tools.register(pwshTool(undefined))
+        } catch (restoreError) {
+          errors.push(restoreError)
+        }
+      }
+      if (errors.length > 1) throw new AggregateError(errors, 'pwsh: job registration cleanup or foreground restoration failed')
+      throw error
+    }
   })
 }

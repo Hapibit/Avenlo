@@ -119,6 +119,7 @@ function sessionAgent(session: Session, id = 'agent'): Agent {
     cancel() {},
     runMaintenance: task => task(new AbortController().signal),
     whenIdle: () => Promise.resolve(),
+    tryGenerateEphemeral: async () => ({ kind: 'unavailable' as const }),
   }
   return agent
 }

@@ -88,6 +88,8 @@ ctx.tools.register(defineTool({
 
 `ctx.tools.guard(guard)` 在可扩展的 `tools/pre-execute` waterfall（瀑布式事件）之后注册单调同步守卫：返回的理由会拒绝调用，后续监听器无法把该拒绝重新变为允许。流水线事件给插件更多控制——`tools/pre-execute` 决定允许／拒绝／询问，`tools/execute` 为超时或重试包装分发，`tools/post-execute` 检查或替换结果，`tools/result` 观测冻结的最终结果。
 
+可信工具定义可将 `planAccess` 声明为 `read`、`interaction`、`delegation` 或基于已校验参数的分类函数。省略声明不能证明只读；当前计划策略只允许已注册并通过 `isPlanningDelegation`/`isReadOnlyPlanningProvider` 验证的受信 in-process 委托，任意委托仍被拒绝。守卫可要求 `recheckAtDispatch`；只读执行会固定已授权的定义与主体，分发前遇到替换即拒绝。`markReadOnly` 仅标记注册表创建且仍存活的执行，`isReadOnly` 让可信输出策略避免写入。这些声明不能隔离不可信的同进程插件。
+
 工具的 `projectContent` 在执行后策略之前安装执行期间准备的图文内容。策略仍可替换或阻止这些内容；`finalizeContent` 保留为策略之后的最终内容处理。
 
 ### Host 展示描述
@@ -128,6 +130,8 @@ ctx.tools.register(defineTool({
 ### PTC mode
 
 在 `ptc` 下，注册表公开保留的 `run_code` 传输以及按所加载运行时语言生成的确定性 SDK。每个 SDK 绑定捕获冻结的 ToolSchema，经由调度器传入该次执行上下文。已开始的调用在策略之前只记录配对 id、名称和规范化参数；其结算事件保留渲染结果、可选展示元数据与结构化错误；元数据由该次调用的规范值投影并冻结，不改变程序读取的值或模型内容。描述与参数 schema 仅临时存活，不进入 Session 事件或 SDK 输出。调用通过复用原生并发约定的每次运行独有池调度。在纯 `ptc` 下，模型直呼其他任何可见工具都会在策略之前解析为 `UNKNOWN_TOOL`——通告面与可调用面保持一致。中间绑定值只存在于执行局部；只有外层 `run_code` 结果有硬大小上限。
+
+临时进程限制可在 PTC 模式下保留明确列出的结构化工具作为直接入口。直接调用和 SDK 子调用经过同一组守卫。受限制的程序需要新建完整只读进程，不能在运行时扩大文件权限。
 
 新子调用使用 `<parent>:ptc:<n>` 标识。消费方将这些标识视为不透明值，并通过精确相等关联事件；恢复的历史标识保留原始字节。[PTC mode 决策](../../../.agents/notes/implemented/feature/2026-06-15-ptc.zh.md) 负责持久化命名与恢复规则。
 

@@ -60,6 +60,9 @@
       "path": "../../jobs/jobs"
     },
     {
+      "path": "../../goal/goal"
+    },
+    {
       "path": "../../fs/fs"
     },
     {

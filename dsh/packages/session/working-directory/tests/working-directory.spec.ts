@@ -11,6 +11,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { renderContextSnapshot, renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import * as WorkingDirectoryTool from '@deepseek-ai/dsh-tool-working-directory'
+import PlanModeController from '@deepseek-ai/dsh-plan-mode'
 
 async function fixture(config?: (root: string) => WorkingDirectoryConfig) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-working-directory-')))
@@ -37,6 +38,127 @@ async function fixture(config?: (root: string) => WorkingDirectoryConfig) {
 }
 
 describe('Session working directories', () => {
+  it('does not initialize a working directory while planning', async () => {
+    await using f = await fixture(root => ({ defaultDirectory: root }))
+    await f.ctx.plugin(PlanModeController, { section: 'Plan the work.' })
+
+    const noOrigin = await f.harness.create(SessionId('plan-without-origin'))
+    f.ctx.planMode.set(noOrigin, true)
+    await expect(f.ctx.systemPrompt.assemble({ agent: noOrigin, scope: noOrigin })).resolves.toBeDefined()
+    expect(noOrigin.session.snapshotEvents().filter(event => event.type === 'working-directory/change')).toEqual([])
+  })
+
+  it('does not automatically recover a missing working directory while planning', async () => {
+    await using f = await fixture(root => ({ defaultDirectory: root }))
+    await f.ctx.plugin(PlanModeController, { section: 'Plan the work.' })
+    const removed = join(f.root, 'removed-during-plan')
+    await mkdir(removed)
+    await f.ctx.workingDirectory.set(f.agent, removed)
+    f.harness.claim(f.agent, 'next-step', 1)
+    await rm(removed, { recursive: true })
+    f.ctx.planMode.set(f.agent, true)
+    const changes = f.agent.session.snapshotEvents().filter(event => event.type === 'working-directory/change')
+
+    await expect(f.ctx.systemPrompt.assemble({ agent: f.agent, scope: f.agent }))
+      .rejects.toThrow(/working directory.+plan/iu)
+    await expect(f.ctx.workingDirectory.ensure(f.agent)).rejects.toThrow(/working directory.+plan/iu)
+    expect(f.ctx.workingDirectory.get(f.agent.session)).toBe(removed)
+    expect(f.agent.session.snapshotEvents().filter(event => event.type === 'working-directory/change')).toEqual(changes)
+    expect(f.harness.claim(f.agent, 'next-step', 1)).toEqual([])
+
+    f.ctx.planMode.set(f.agent, false)
+    await expect(f.ctx.workingDirectory.ensure(f.agent)).resolves.toBe(f.root)
+    expect(f.harness.claim(f.agent, 'next-step', 1)).toHaveLength(1)
+  })
+
+  it('applies the planning recovery restriction only to the addressed Session', async () => {
+    await using f = await fixture(root => ({ defaultDirectory: root }))
+    await f.ctx.plugin(PlanModeController, { section: 'Plan the work.' })
+    const sibling = await f.harness.create(SessionId('directory-sibling'), {}, { cwd: f.root })
+    const plannedDir = join(f.root, 'planned')
+    const siblingDir = join(f.root, 'sibling')
+    await mkdir(plannedDir)
+    await mkdir(siblingDir)
+    await f.ctx.workingDirectory.set(f.agent, plannedDir)
+    await f.ctx.workingDirectory.set(sibling, siblingDir)
+    f.harness.claim(f.agent, 'next-step', 1)
+    f.harness.claim(sibling, 'next-step', 1)
+    await rm(plannedDir, { recursive: true })
+    await rm(siblingDir, { recursive: true })
+    f.ctx.planMode.set(f.agent, true)
+
+    const [planned, ordinary] = await Promise.allSettled([
+      f.ctx.workingDirectory.ensure(f.agent),
+      f.ctx.workingDirectory.ensure(sibling),
+    ])
+    expect(planned.status).toBe('rejected')
+    expect(ordinary).toEqual({ status: 'fulfilled', value: f.root })
+    expect(f.ctx.workingDirectory.get(f.agent.session)).toBe(plannedDir)
+    expect(f.ctx.workingDirectory.get(sibling.session)).toBe(f.root)
+    expect(f.harness.claim(f.agent, 'next-step', 1)).toEqual([])
+    expect(f.harness.claim(sibling, 'next-step', 1)).toHaveLength(1)
+  })
+
+  it('rechecks planning before committing in-flight and queued automatic recoveries', async () => {
+    await using f = await fixture(root => ({ defaultDirectory: root }))
+    await f.ctx.plugin(PlanModeController, { section: 'Plan the work.' })
+    const removed = join(f.root, 'raced')
+    await mkdir(removed)
+    await f.ctx.workingDirectory.set(f.agent, removed)
+    f.harness.claim(f.agent, 'next-step', 1)
+    await rm(removed, { recursive: true })
+    const changes = f.agent.session.snapshotEvents().filter(event => event.type === 'working-directory/change')
+    const entered = Promise.withResolvers<undefined>()
+    const release = Promise.withResolvers<undefined>()
+    const stat = f.ctx.fs.stat.bind(f.ctx.fs)
+    vi.spyOn(f.ctx.fs, 'stat').mockImplementationOnce(async (...args) => {
+      entered.resolve(undefined)
+      await release.promise
+      return stat(...args)
+    })
+    const first = f.ctx.workingDirectory.ensure(f.agent)
+    const second = f.ctx.workingDirectory.ensure(f.agent)
+    await entered.promise
+    f.ctx.planMode.set(f.agent, true)
+    release.resolve(undefined)
+
+    const outcomes = await Promise.allSettled([first, second])
+    expect(outcomes.map(result => result.status)).toEqual(['rejected', 'rejected'])
+    expect(f.ctx.workingDirectory.get(f.agent.session)).toBe(removed)
+    expect(f.agent.session.snapshotEvents().filter(event => event.type === 'working-directory/change')).toEqual(changes)
+    expect(f.harness.claim(f.agent, 'next-step', 1)).toEqual([])
+  })
+
+  it('does not recover a working directory after planning inspection is cancelled', async () => {
+    await using f = await fixture(root => ({ defaultDirectory: root }))
+    await f.ctx.plugin(PlanModeController, { section: 'Plan the work.' })
+    const removed = join(f.root, 'cancelled')
+    await mkdir(removed)
+    await f.ctx.workingDirectory.set(f.agent, removed)
+    f.harness.claim(f.agent, 'next-step', 1)
+    await rm(removed, { recursive: true })
+    f.ctx.planMode.set(f.agent, true)
+    const changes = f.agent.session.snapshotEvents().filter(event => event.type === 'working-directory/change')
+    const entered = Promise.withResolvers<undefined>()
+    const release = Promise.withResolvers<undefined>()
+    const stat = f.ctx.fs.stat.bind(f.ctx.fs)
+    vi.spyOn(f.ctx.fs, 'stat').mockImplementationOnce(async (...args) => {
+      entered.resolve(undefined)
+      await release.promise
+      return stat(...args)
+    })
+    const control = new AbortController()
+    const checking = f.ctx.workingDirectory.ensure(f.agent, control.signal)
+    const rejected = expect(checking).rejects.toThrow(/abort|cancelled/iu)
+    await entered.promise
+    control.abort(new Error('cancelled inspection'))
+    release.resolve(undefined)
+    await rejected
+    expect(f.ctx.workingDirectory.get(f.agent.session)).toBe(removed)
+    expect(f.agent.session.snapshotEvents().filter(event => event.type === 'working-directory/change')).toEqual(changes)
+    expect(f.harness.claim(f.agent, 'next-step', 1)).toEqual([])
+  })
+
   it('keeps origin metadata and other Sessions independent while logging the changed directory', async () => {
     await using f = await fixture()
     const child = join(f.root, 'child')
@@ -354,5 +476,29 @@ describe('Session working directories', () => {
     expect(await execute({}, false)).toMatchObject({ isError: true })
     await fiber.dispose()
     expect(f.ctx.tools.schemas().some(tool => tool.name === 'working_directory')).toBe(false)
+  })
+
+  it('allows reading working_directory({}) in plan mode while blocking directory changes via cd', async () => {
+    await using f = await fixture()
+    await f.ctx.plugin(PlanModeController, { section: 'Plan the work.' })
+    await mkdir(join(f.root, 'child'))
+    await f.ctx.plugin(WorkingDirectoryTool)
+    const execute = (arguments_: { cd?: string }) => f.ctx.tools.execute({
+      name: 'working_directory',
+      callId: ToolCallId('plan-directory-call'),
+      arguments: arguments_,
+      signal: new AbortController().signal,
+      agent: f.agent,
+    })
+
+    f.ctx.planMode.set(f.agent, true)
+    expect(await execute({})).toMatchObject({ value: { cwd: f.root }, isError: false })
+    const rejected = await execute({ cd: 'child' })
+    expect(rejected.isError).toBe(true)
+    expect(f.ctx.workingDirectory.get(f.agent.session)).toBe(f.root)
+    expect(f.agent.session.snapshotEvents().filter(event => event.type === 'working-directory/change')).toEqual([])
+
+    f.ctx.planMode.set(f.agent, false)
+    expect(await execute({ cd: 'child' })).toMatchObject({ value: { cwd: join(f.root, 'child') }, isError: false })
   })
 })

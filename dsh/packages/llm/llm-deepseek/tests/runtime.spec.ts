@@ -1813,10 +1813,12 @@ describe('plugin registration and config', () => {
         context: { contextWindow: 1_048_576 },
         defaultMaxTokens: 256_000,
         reasoning: {
+          // Avenlo: 5 reasoning tiers including xhigh (Extra High).
           efforts: [
             { id: ReasoningEffortId('off'), name: 'Off', description: 'Use for simple tasks that do not need reasoning.' },
             { id: ReasoningEffortId('low'), name: 'Low', description: 'Prefer for routine or latency-sensitive tasks.' },
             { id: ReasoningEffortId('high'), name: 'High', description: 'The default balance for most tasks.' },
+            { id: ReasoningEffortId('xhigh'), name: 'Extra High', description: 'Extended reasoning budget for complex tasks.' },
             { id: ReasoningEffortId('max'), name: 'Max', description: 'Reserve for the hardest quality-first tasks.' },
           ],
           defaultEffort: ReasoningEffortId('high'),
@@ -1838,7 +1840,7 @@ describe('plugin registration and config', () => {
     expect(info?.systemPromptUpdate).toBeUndefined()
   })
 
-  it.each(['off', 'low', 'max'] as const)('uses the configured %s reasoning default', async (effort) => {
+  it.each(['off', 'low', 'xhigh', 'max'] as const)('uses the configured %s reasoning default', async (effort) => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(LlmDeepSeek, {
@@ -1852,6 +1854,7 @@ describe('plugin registration and config', () => {
             { id: ReasoningEffortId('off'), name: 'Off', description: 'Use for simple tasks that do not need reasoning.' },
             { id: ReasoningEffortId('low'), name: 'Low', description: 'Prefer for routine or latency-sensitive tasks.' },
             { id: ReasoningEffortId('high'), name: 'High', description: 'The default balance for most tasks.' },
+            { id: ReasoningEffortId('xhigh'), name: 'Extra High', description: 'Extended reasoning budget for complex tasks.' },
             { id: ReasoningEffortId('max'), name: 'Max', description: 'Reserve for the hardest quality-first tasks.' },
           ],
           defaultEffort: ReasoningEffortId(effort),
@@ -2299,6 +2302,42 @@ describe('plugin registration and config', () => {
       { source: 'process', values: { DEEPSEEK_BASE_URL: 'https://stale.example' } },
     ])
     expect(resolveAdapterOptions({ baseURL: 'https://gateway.internal' }, shell).baseURL).toBe('https://gateway.internal')
+  })
+
+  it('normalizes bare official DEEPSEEK_BASE_URL roots to the Messages endpoint without rewriting explicit config or custom hosts', () => {
+    for (const raw of [
+      'https://api.deepseek.com',
+      'https://api.deepseek.com/',
+      'https://api.deepseek.com/v1',
+      'https://api.deepseek.com/v1/',
+    ]) {
+      const env = createLaunchEnvironmentSnapshot([
+        { source: 'process', values: { DEEPSEEK_BASE_URL: raw } },
+      ])
+      expect(resolveAdapterOptions({}, env).baseURL).toBe('https://api.deepseek.com/anthropic')
+    }
+    for (const raw of [
+      'https://api.deepseek.com/anthropic',
+      'https://api.deepseek.com/anthropic/v1',
+      'https://api.deepseek.com/custom',
+      'http://api.deepseek.com',
+      'https://user.example',
+      'http://127.0.0.1:8080',
+    ]) {
+      const env = createLaunchEnvironmentSnapshot([
+        { source: 'process', values: { DEEPSEEK_BASE_URL: raw } },
+      ])
+      expect(resolveAdapterOptions({}, env).baseURL).toBe(raw)
+    }
+    // Explicit baseURL in the shared protocol resolver stays untouched so account routing keeps its exact URL.
+    expect(resolveAdapterOptions({ baseURL: 'https://api.deepseek.com' }).baseURL).toBe('https://api.deepseek.com')
+    // Invalid, credential-bearing, query, or fragment env URLs still surface their original validation errors.
+    for (const invalid of ['not-a-url', 'https://user:pass@api.deepseek.com', 'https://api.deepseek.com?x=1', 'https://api.deepseek.com#frag']) {
+      const env = createLaunchEnvironmentSnapshot([
+        { source: 'process', values: { DEEPSEEK_BASE_URL: invalid } },
+      ])
+      expect(() => resolveAdapterOptions({}, env)).toThrow()
+    }
   })
   it('uses the public Messages base URL without an endpoint override', async () => {
     vi.stubEnv('DEEPSEEK_API_KEY', 'k')

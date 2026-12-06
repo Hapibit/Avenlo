@@ -28,6 +28,8 @@ import type { SubagentPromptRequestId } from '../src/control-types.ts'
 import * as activationResults from '../src/activation.ts'
 import { requireLocalActivation } from '../src/activation.ts'
 import { TestSessionQuery } from './test-session-query.ts'
+import { SessionCommandController } from '../../../api/session-controller/src/commands.ts'
+import PlanModeController from '@deepseek-ai/dsh-plan-mode'
 import { loadStoredSession } from './persistence-helpers.ts'
 import {
   managerState,
@@ -878,15 +880,50 @@ describe('continuable image Queue prompts', () => {
     const resolve = vi.spyOn(ctx.llm, 'resolveModelInfo')
       .mockResolvedValue({ inputModalities: ['text'] } as never)
 
+    const caller = new AbortController()
     await expect(queuePrompt(ctx, parent, started.childId, [
       { type: 'text' as const, text: 'see this' },
       imageBlock,
-    ]))
+    ], caller.signal))
       .rejects.toMatchObject({ code: 'MODEL_DOES_NOT_SUPPORT_IMAGES' })
 
-    expect(resolve).toHaveBeenCalledWith('mock', 'mock', testSignal)
+    expect(resolve).toHaveBeenCalledWith('mock', 'mock', expect.any(AbortSignal))
+    const delegated = resolve.mock.calls[0]![2]!
+    expect(delegated.aborted).toBe(false)
+    caller.abort(new Error('caller canceled'))
+    expect(delegated.aborted).toBe(true)
+    expect(delegated.reason).toBe(caller.signal.reason)
     const loaded = await loadStoredSession(ctx.sessionPersistence, started.childId)
     expect(hasUserText(loaded.events, 'see this')).toBe(false)
+    await drainManager(ctx)
+  })
+
+  it('cancels a pending image capability read from the caller without persisting the follow-up', async () => {
+    const { ctx, parent } = await setup([textResponse('child work')])
+    const started = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'parent' })
+    await waitNoActivation(ctx, started.childId)
+    const entered = Promise.withResolvers<undefined>()
+    vi.spyOn(ctx.llm, 'resolveModelInfo').mockImplementation((_provider, _model, signal) => {
+      entered.resolve(undefined)
+      return new Promise<Awaited<ReturnType<typeof ctx.llm.resolveModelInfo>>>((_resolve, reject) => {
+        if (signal === undefined) {  reject(new Error('missing caller cancellation')); return }
+        signal.addEventListener('abort', () => {
+          const reason: unknown = signal.reason
+          reject(reason instanceof Error ? reason : new Error('Subagent fixture cancelled', { cause: reason }))
+        }, { once: true })
+      })
+    })
+    const caller = new AbortController()
+    const reason = new Error('caller stopped pending image admission')
+    const delivery = queuePrompt(ctx, parent, started.childId, [
+      { type: 'text', text: 'must not enter history' }, imageBlock,
+    ], caller.signal)
+    const observed = delivery.catch((error: unknown) => error)
+    await entered.promise
+    caller.abort(reason)
+    expect(await observed).toBe(reason)
+    const loaded = await loadStoredSession(ctx.sessionPersistence, started.childId)
+    expect(hasUserText(loaded.events, 'must not enter history')).toBe(false)
     await drainManager(ctx)
   })
 
@@ -2325,6 +2362,34 @@ describe('continuable review regressions', () => {
     await expect(waiting).resolves.toBe(true)
   })
 
+  it('reports successful execution and cleanup uncertainty separately to the parent', async () => {
+    const release = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([
+      { chunks: textResponse('completed child work'), gate: release.promise },
+      { chunks: textResponse('parent acknowledges cleanup warning') },
+    ])
+    const { ctx, parent } = await setupWith(adapter)
+    const started = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'parent' })
+    const activation = managerState(ctx).resident.get(started.childId)!
+    const handle = requireLocalActivation(activation).handle
+    const realDispose = handle.dispose.bind(handle)
+    handle.dispose = async () => {
+      await realDispose()
+      throw new Error('private cleanup detail must not reach parent')
+    }
+    release.resolve(undefined)
+    await expect(started.result).resolves.toMatchObject({ stopReason: 'completed' })
+    await vi.waitFor(() => {
+      const notice = parent.session.snapshotEvents().find(event => event.type === 'user/message'
+        && event.data.source.kind === 'subagent-settled')
+      expect(notice).toBeDefined()
+      const rendered = JSON.stringify(notice)
+      expect(rendered).toContain('completed child work')
+      expect(rendered).toContain('Cleanup failed; resource release is unconfirmed.')
+      expect(rendered).not.toContain('private cleanup detail')
+    })
+  })
+
   it('reports handle-disposal failure on the terminal edge', async () => {
     const { ctx, parent } = await setup([textResponse('answer')])
     const ends: SubagentRunEndInfo[] = []
@@ -2799,6 +2864,84 @@ describe('continuable adjacent-Agent delivery', () => {
     await handle.dispose()
   })
 
+  it.each(['claim', 'discard-reinsert'] as const)('binds a real job notice to its first insertion under early listener %s', async (mode) => {
+    const { default: Jobs } = await import('@deepseek-ai/dsh-jobs-local')
+    const ToolJobs = await import('@deepseek-ai/dsh-tool-jobs')
+    const { ctx, parent } = await setup([textResponse('notice acknowledged'), textResponse('nested input acknowledged')])
+    await ctx.plugin(Jobs)
+    await ctx.plugin(ToolJobs)
+    let reentered = false
+    let noticeClaimed = false
+    const observed: { certified: boolean; claimed: boolean; appended: boolean }[] = []
+    ctx.on('agent/inbox/claimed', (payload) => {
+      if (payload.agent === parent && payload.message.source.kind === 'tool-jobs') noticeClaimed = true
+    })
+    ctx.on('agent/inbox/inserted', (payload) => {
+      if (payload.agent !== parent || payload.message.source.kind !== 'tool-jobs' || reentered) return
+      reentered = true
+      if (mode === 'claim') parent.followup(createUserMessage({ content: message('nested input'), source: { kind: 'user' } }))
+      else {
+        parent.inbox.remove(payload.message.id)
+        parent.inject(payload.message)
+      }
+    })
+    ctx.on('agent/inbox/inserted', (payload) => {
+      if (payload.agent !== parent || payload.message.source.kind !== 'tool-jobs') return
+      observed.push({
+        certified: ctx.jobs.isDeliveringWorkFeedback(parent, payload.message), claimed: noticeClaimed,
+        appended: parent.session.snapshotEvents().some(event => event.type === 'user/message' && event.data.id === payload.message.id),
+      })
+    })
+    const done = Promise.withResolvers<import('@deepseek-ai/dsh-jobs').JobOutcome>()
+    ctx.jobs.start({ kind: 'bash', label: 'real job', owner: parent.id, run: () => ({ cancel() {}, done: done.promise }) })
+    done.resolve({ status: 'completed' })
+    await vi.waitFor(() => { expect(observed.length).toBe(mode === 'claim' ? 1 : 2) })
+    expect(observed).toEqual(mode === 'claim'
+      ? [{ certified: true, claimed: true, appended: false }]
+      : [{ certified: false, claimed: false, appended: false }, { certified: false, claimed: false, appended: false }])
+    await parent.whenIdle()
+  })
+
+  it.each(['claim', 'discard-reinsert'] as const)('binds feedback to the first real insertion under early listener %s', async (mode) => {
+    const release = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([
+      { chunks: textResponse('child'), gate: release.promise },
+      { chunks: textResponse('parent acknowledges report') },
+      { chunks: textResponse('parent acknowledges settlement') },
+    ])
+    const { ctx, parent } = await setupWith(adapter)
+    const child = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'parent' })
+    await vi.waitFor(() => { expect(adapter.requests).toHaveLength(1) })
+    let reentered = false
+    let relayClaimed = false
+    const observed: { certified: boolean; claimed: boolean; appended: boolean }[] = []
+    ctx.on('agent/inbox/claimed', (payload) => {
+      if (payload.agent === parent && payload.message.source.kind === 'agent-message') relayClaimed = true
+    })
+    ctx.on('agent/inbox/inserted', (payload) => {
+      if (payload.agent !== parent || payload.message.source.kind !== 'agent-message' || reentered) return
+      reentered = true
+      if (mode === 'claim') parent.followup(createUserMessage({ content: message('nested input'), source: { kind: 'user' } }))
+      else {
+        parent.inbox.remove(payload.message.id)
+        parent.inject(payload.message)
+      }
+    })
+    ctx.on('agent/inbox/inserted', (payload) => {
+      if (payload.agent !== parent || payload.message.source.kind !== 'agent-message') return
+      observed.push({
+        certified: ctx.subagents.isDeliveringWorkFeedback(parent, payload.message), claimed: relayClaimed,
+        appended: parent.session.snapshotEvents().some(event => event.type === 'user/message' && event.data.id === payload.message.id),
+      })
+    })
+    await ctx.subagents.sendMessage(ctx.agents.get(child.childId)!, parent.id, message('real report'), { signal: testSignal })
+    expect(observed).toEqual(mode === 'claim'
+      ? [{ certified: true, claimed: true, appended: false }]
+      : [{ certified: false, claimed: false, appended: false }, { certified: false, claimed: false, appended: false }])
+    release.resolve(undefined)
+    await child.result
+  })
+
   it('steers an idle direct parent and preserves sender attribution', async () => {
     const releaseChild = Promise.withResolvers<undefined>()
     const adapter = new GatedAdapter([
@@ -2814,6 +2957,21 @@ describe('continuable adjacent-Agent delivery', () => {
     const child = ctx.agents.get(started.childId)
     expect(child).toBeDefined()
 
+    const insertedCertified: boolean[] = []
+    ctx.on('agent/inbox/inserted', (payload) => {
+      if (payload.agent !== parent) return
+      insertedCertified.push(ctx.subagents.isDeliveringWorkFeedback(parent, payload.message))
+      expect(ctx.subagents.isDeliveringWorkFeedback(parent, { ...payload.message })).toBe(false)
+    })
+    const originalSteer = parent.steer.bind(parent)
+    const certified: boolean[] = []
+    const deliveredMessages: import('@deepseek-ai/dsh-llm').UserMessage[] = []
+    vi.spyOn(parent, 'steer').mockImplementation((value) => {
+      certified.push(ctx.subagents.isDeliveringWorkFeedback(parent, value))
+      expect(ctx.subagents.isDeliveringWorkFeedback(parent, { ...value })).toBe(false)
+      deliveredMessages.push(value)
+      originalSteer(value)
+    })
     const messageId = await ctx.subagents.sendMessage(child!, parent.id, message('an explicit message'), {
       signal: testSignal,
     })
@@ -2834,6 +2992,9 @@ describe('continuable adjacent-Agent delivery', () => {
       { type: 'text', text: 'an explicit message' },
     ])
 
+    expect(certified).toEqual([true])
+    expect(insertedCertified).toEqual([true])
+    expect(ctx.subagents.isDeliveringWorkFeedback(parent, deliveredMessages[0]!)).toBe(false)
     releaseChild.resolve(undefined)
     await waitNoActivation(ctx, started.childId)
     await vi.waitFor(() => {
@@ -3134,7 +3295,7 @@ describe('continuable settlement delivery', () => {
     await waitNoActivation(ctx, started.childId)
     await vi.waitFor(() => { expect(settlementNotices(parent)).toHaveLength(1) })
     expect(settlementNotices(parent)[0]!.text).toBe(
-      `Background subagent ${started.childId} finished and will do no further work unless you send it more.\nIts closing message:\nthe answer`,
+      `Background subagent ${started.childId} finished and will do no further work unless you send it more.\nIts closing message:\nthe answer\nCleanup failed; resource release is unconfirmed.`,
     )
     await expect(started.result).resolves.toMatchObject({ stopReason: 'completed' })
     await expect(started.dispose()).rejects.toThrow('scope unwind failed')
@@ -3818,6 +3979,1298 @@ describe('continuable errors', () => {
 })
 
 describe('SubagentRuntime.interrupt', () => {
+  it.each((['spawn', 'fork'] as const).flatMap(provider =>
+    (['hold', 'approve', 'child-own', 'child-off'] as const).map(change => ({ provider, change })),
+  ))('inherits live planning for $provider under $change without a permanent child pin', async ({ provider, change }) => {
+    const gate = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([
+      { chunks: toolCallResponse('child-write', 'write', {}), gate: gate.promise },
+      { chunks: textResponse('finished') },
+    ])
+    const { ctx, parent } = await setupWith(adapter)
+    let writes = 0
+    try {
+      await ctx.plugin(PlanModeController, { section: 'Plan without writes.' })
+      ctx.tools.register(defineTool({
+        name: 'write', description: 'A write with an observable side effect.', parameters: {},
+        output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+        execute: () => { writes += 1; return Promise.resolve('written') },
+      }))
+      ctx.planMode.set(parent, true)
+      const child = await ctx.subagents.startActivation({ ...startSpec(parent, provider), delivery: 'caller' })
+      await vi.waitFor(() => { expect(adapter.requests).toHaveLength(1) })
+      const childAgent = ctx.agents.get(child.childId)
+      if (childAgent === undefined) throw new Error('child did not remain active')
+      expect(ctx.planMode.get(childAgent).active).toBe(false)
+      expect(ctx.planMode.isRestricted(childAgent)).toBe(true)
+      if (change === 'child-own') ctx.planMode.set(childAgent, true)
+      if (change === 'child-off') ctx.planMode.set(childAgent, false)
+      if (change === 'approve' || change === 'child-own') ctx.planMode.set(parent, false)
+      expect(ctx.planMode.isRestricted(childAgent)).toBe(change !== 'approve')
+      gate.resolve(undefined)
+      await child.result
+      expect(writes).toBe(change === 'approve' ? 1 : 0)
+    } finally {
+      gate.resolve(undefined)
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('rechecks a live child when its parent enters planning before dispatch', async () => {
+    const entered = Promise.withResolvers<undefined>()
+    const release = Promise.withResolvers<undefined>()
+    const { ctx, parent } = await setup([
+      toolCallResponse('child-write-after-parent-switch', 'write', {}), textResponse('finished'),
+    ])
+    let writes = 0
+    try {
+      await ctx.plugin(PlanModeController, { section: 'Plan without writes.' })
+      ctx.tools.register(defineTool({
+        name: 'write', description: 'A write with an observable side effect.', parameters: {},
+        output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+        execute: () => { writes += 1; return Promise.resolve('written') },
+      }))
+      ctx.on('tools/execute', async (exec, next) => {
+        if (exec.name === 'write') {
+          entered.resolve(undefined)
+          await release.promise
+        }
+        return next()
+      })
+      const child = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'caller' })
+      await entered.promise
+      ctx.planMode.set(parent, true)
+      release.resolve(undefined)
+      await child.result
+      expect(writes).toBe(0)
+    } finally {
+      release.resolve(undefined)
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('rejects an unproven local provider before calling it while the parent is planning', async () => {
+    const { ctx, parent } = await setup([textResponse('unexpected child')])
+    const prepare = vi.fn(() => Promise.resolve({}))
+    const unregister = ctx.subagents.registerProvider({
+      name: 'unproven-provider', capabilities: { agentOptions: true, agentPreset: true, outputSchema: true, depthLimit: true },
+      inheritsParentContext: false, prepareContinuable: prepare,
+    })
+    try {
+      await ctx.plugin(PlanModeController, { section: 'Plan without writes.' })
+      ctx.planMode.set(parent, true)
+      await expect(ctx.subagents.startActivation({ ...startSpec(parent, 'unproven-provider'), delivery: 'caller' }))
+        .rejects.toThrow(/plan/iu)
+      expect(prepare).not.toHaveBeenCalled()
+    } finally {
+      unregister()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('does not kill a new sibling-owned job registered by a child cancellation callback', async () => {
+    const firstDone = Promise.withResolvers<undefined>()
+    const secondDone = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([
+      { chunks: textResponse('first'), gate: firstDone.promise },
+      { chunks: textResponse('second'), gate: secondDone.promise },
+    ])
+    const { ctx, parent } = await setupWith(adapter)
+    try {
+      const first = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'parent' })
+      const second = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'parent' })
+      await vi.waitFor(() => { expect(adapter.requests).toHaveLength(2) })
+      const firstAgent = ctx.agents.get(first.childId)!
+      const entries: { id: string; owner: SessionId; status: string }[] = []
+      const kill = vi.fn()
+      let onEvent: ((event: unknown) => void) | undefined
+      ctx.provide('jobs', {
+        list: (owner: SessionId) => entries.filter(job => job.owner === owner),
+        wait: () => Promise.resolve({ status: 'killed' }),
+        kill,
+        events: { subscribe: (_filter: unknown, listener: (event: unknown) => void) => { onEvent = listener; return () => {} } },
+      } as never)
+      const cancel = firstAgent.cancel.bind(firstAgent)
+      vi.spyOn(firstAgent, 'cancel').mockImplementation((...args) => {
+        const late = { id: 'late-sibling-job', owner: second.childId, status: 'running' }
+        entries.push(late)
+        onEvent?.({ type: 'registered', job: late })
+        cancel(...args)
+      })
+      const commands = new SessionCommandController(ctx, {} as never, '/workspace')
+      const stopping = commands.cancel({ sessionId: parent.id })
+      firstDone.resolve(undefined)
+      secondDone.resolve(undefined)
+      await expect(stopping).resolves.toMatchObject({ accepted: true, ownedStopped: false, unconfirmedLateJobs: 1 })
+      expect(kill).not.toHaveBeenCalled()
+    } finally {
+      firstDone.resolve(undefined)
+      secondDone.resolve(undefined)
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('stops a child Session and its descendants without stopping a sibling Session', async () => {
+    const releaseChild = Promise.withResolvers<undefined>()
+    const releaseGrandchild = Promise.withResolvers<undefined>()
+    const releaseSibling = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([
+      { chunks: textResponse('child'), gate: releaseChild.promise },
+      { chunks: textResponse('grandchild'), gate: releaseGrandchild.promise },
+      { chunks: textResponse('sibling'), gate: releaseSibling.promise },
+    ])
+    const { ctx, parent } = await setupWith(adapter)
+    try {
+      const child = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'parent' })
+      await vi.waitFor(() => { expect(adapter.requests).toHaveLength(1) })
+      const childAgent = ctx.agents.get(child.childId)!
+      const grandchild = await ctx.subagents.startActivation({ ...startSpec(childAgent), delivery: 'parent' })
+      const sibling = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'parent' })
+      await vi.waitFor(() => { expect(adapter.requests).toHaveLength(3) })
+      const grandchildAgent = ctx.agents.get(grandchild.childId)!
+      const siblingAgent = ctx.agents.get(sibling.childId)!
+      const queued = createUserMessage({ content: message('human input remains queued'), source: { kind: 'user' } })
+      childAgent.followup(queued)
+      const commands = new SessionCommandController(ctx, {} as never, '/workspace')
+      const stopping = Promise.resolve().then(() => commands.cancel({
+        sessionId: child.childId, parentSessionId: parent.id,
+      }))
+      void stopping.catch(() => undefined)
+      await Promise.resolve()
+      releaseChild.resolve(undefined)
+      releaseGrandchild.resolve(undefined)
+      await expect(stopping).resolves.toMatchObject({ accepted: true, ownedStopped: true })
+      expect(childAgent.status).toBe('idle')
+      expect(grandchildAgent.status).toBe('idle')
+      expect(childAgent.inbox.nextTurn.map(item => item.id)).toContain(queued.id)
+      expect(siblingAgent.status).toBe('running')
+    } finally {
+      releaseChild.resolve(undefined)
+      releaseGrandchild.resolve(undefined)
+      releaseSibling.resolve(undefined)
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('refreshes a held stop after a captured child retires without misreporting or crossing owners', async () => {
+    const { default: Jobs } = await import('@deepseek-ai/dsh-jobs-local')
+    const releaseChild = Promise.withResolvers<undefined>()
+    const releaseSibling = Promise.withResolvers<undefined>()
+    const releaseRoot = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([
+      { chunks: textResponse('captured child'), gate: releaseChild.promise },
+      { chunks: textResponse('unrelated child'), gate: releaseSibling.promise },
+      { chunks: textResponse('later authorized child') },
+    ])
+    const { ctx, parent } = await setupWith(adapter)
+    await ctx.plugin(Jobs)
+    ctx.jobs.attachController('retired-child-stop-test')
+    const oldDone = Promise.withResolvers<import('@deepseek-ai/dsh-jobs').JobOutcome>()
+    const freshDone = Promise.withResolvers<import('@deepseek-ai/dsh-jobs').JobOutcome>()
+    const unrelatedDone = Promise.withResolvers<import('@deepseek-ai/dsh-jobs').JobOutcome>()
+    const oldCancel = vi.fn()
+    const freshCancel = vi.fn()
+    const unrelatedCancel = vi.fn()
+    const stopping: Promise<unknown>[] = []
+    let maintenance: Promise<void> | undefined
+    try {
+      const unrelated = await ctx.agents.create({
+        sessionId: SessionId('retired-child-unrelated-root'),
+        meta: { parentSession: parent.id },
+        agentOptions: { provider: 'mock', model: 'mock' },
+      })
+      const captured = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'caller' })
+      const capturedActivation = requireLocalActivation(managerState(ctx).resident.get(captured.childId)!)
+      const sibling = await ctx.subagents.startActivation({ ...startSpec(unrelated.agent), delivery: 'caller' })
+      await vi.waitFor(() => { expect(adapter.requests).toHaveLength(2) })
+      const siblingAgent = ctx.agents.get(sibling.childId)!
+      const siblingCancel = vi.spyOn(siblingAgent, 'cancel')
+      ctx.jobs.start({ kind: 'bash', label: 'captured old job', owner: parent.id,
+        run: () => ({ cancel: oldCancel, done: oldDone.promise }) })
+      const unrelatedJob = ctx.jobs.start({ kind: 'bash', label: 'unrelated job', owner: unrelated.agent.id,
+        run: () => ({ cancel: unrelatedCancel, done: unrelatedDone.promise }) })
+      maintenance = parent.runMaintenance(async () => { await releaseRoot.promise })
+      const commands = new SessionCommandController(ctx, {} as never, '/workspace')
+      const first = commands.cancel({ sessionId: parent.id })
+      stopping.push(first)
+      releaseChild.resolve(undefined)
+      await waitNoActivation(ctx, captured.childId)
+      expect(capturedActivation.closing).toBeDefined()
+      await capturedActivation.closing
+      expect(ctx.agents.get(captured.childId)).toBeUndefined()
+      expect(subagentManager(ctx)['stoppingScopes'].has(parent)).toBe(true)
+      ctx.jobs.start({ kind: 'bash', label: 'new explicitly stopped job', owner: parent.id,
+        run: () => ({ cancel: freshCancel, done: freshDone.promise }) })
+      expect(freshCancel).not.toHaveBeenCalled()
+      await expect(ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'caller' }))
+        .rejects.toMatchObject({ code: 'DRAINING' })
+      const second = commands.cancel({ sessionId: parent.id })
+      stopping.push(second)
+      const results = Promise.allSettled(stopping)
+      expect(second).toBe(first)
+      expect(oldCancel).toHaveBeenCalledTimes(1)
+      expect(freshCancel).toHaveBeenCalledTimes(1)
+      releaseRoot.resolve(undefined)
+      oldDone.resolve({ status: 'killed' })
+      freshDone.resolve({ status: 'killed' })
+      await maintenance
+      expect(await results).toEqual([
+        { status: 'fulfilled', value: { accepted: true, ownedStopped: true } },
+        { status: 'fulfilled', value: { accepted: true, ownedStopped: true } },
+      ])
+      expect(siblingCancel).not.toHaveBeenCalled()
+      expect(unrelatedCancel).not.toHaveBeenCalled()
+      expect(ctx.jobs.get(unrelatedJob, unrelated.agent.id).status).toBe('running')
+      const later = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'caller' })
+      await later.result
+    } finally {
+      releaseChild.resolve(undefined)
+      releaseSibling.resolve(undefined)
+      releaseRoot.resolve(undefined)
+      oldDone.resolve({ status: 'killed' })
+      freshDone.resolve({ status: 'killed' })
+      unrelatedDone.resolve({ status: 'completed' })
+      await maintenance
+      await Promise.allSettled(stopping)
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('refreshes a pending stop for new non-waking maintenance without re-killing an existing job', async () => {
+    const { default: Jobs } = await import('@deepseek-ai/dsh-jobs-local')
+    const { ctx, parent } = await setup([])
+    await ctx.plugin(Jobs)
+    ctx.jobs.attachController('stop-maintenance-test')
+    const jobDone = Promise.withResolvers<import('@deepseek-ai/dsh-jobs').JobOutcome>()
+    const cancelJob = vi.fn()
+    ctx.jobs.start({ kind: 'bash', label: 'old job', owner: parent.id,
+      run: () => ({ cancel: cancelJob, done: jobDone.promise }) })
+    const commands = new SessionCommandController(ctx, {} as never, '/workspace')
+    const first = commands.cancel({ sessionId: parent.id })
+    const release = Promise.withResolvers<undefined>()
+    let aborted = false
+    const maintenance = parent.runMaintenance(async (signal) => {
+      signal.addEventListener('abort', () => { aborted = true; release.resolve(undefined) }, { once: true })
+      await release.promise
+    })
+    const second = commands.cancel({ sessionId: parent.id })
+    const secondAbortedMaintenance = aborted
+    jobDone.resolve({ status: 'killed' })
+    release.resolve(undefined)
+    await maintenance
+    await expect(first).resolves.toMatchObject({ ownedStopped: true })
+    await expect(second).resolves.toMatchObject({ ownedStopped: true })
+    expect(secondAbortedMaintenance).toBe(true)
+    expect(cancelJob).toHaveBeenCalledTimes(1)
+  })
+
+  it('reports an unconfirmed rejected producer once and settles a later explicit stop', async () => {
+    const { default: Jobs } = await import('@deepseek-ai/dsh-jobs-local')
+    const { ctx, parent } = await setup([])
+    await ctx.plugin(Jobs)
+    ctx.jobs.attachController('repeated-rejected-producer-stop-test')
+    const rejectedDone = Promise.withResolvers<import('@deepseek-ai/dsh-jobs').JobOutcome>()
+    const reportedDone = Promise.withResolvers<import('@deepseek-ai/dsh-jobs').JobOutcome>()
+    const otherDone = Promise.withResolvers<import('@deepseek-ai/dsh-jobs').JobOutcome>()
+    const rejectedCancel = vi.fn()
+    const reportedCancel = vi.fn()
+    const otherCancel = vi.fn()
+    const stops: Promise<unknown>[] = []
+    try {
+      const reportedOwner = await ctx.agents.create({
+        sessionId: SessionId('repeat-stop-reported-session'),
+        agentOptions: { provider: 'mock', model: 'mock' },
+      })
+      const otherOwner = await ctx.agents.create({
+        sessionId: SessionId('repeat-stop-other-session'),
+        agentOptions: { provider: 'mock', model: 'mock' },
+      })
+      const rejectedId = ctx.jobs.start({
+        kind: 'bash', label: 'producer rejects during first stop', owner: parent.id,
+        run: () => ({ cancel: rejectedCancel, done: rejectedDone.promise }),
+      })
+      ctx.jobs.start({
+        kind: 'bash', label: 'producer reports failure during stop', owner: reportedOwner.agent.id,
+        run: () => ({ cancel: reportedCancel, done: reportedDone.promise }),
+      })
+      const otherId = ctx.jobs.start({
+        kind: 'bash', label: 'other Session remains active', owner: otherOwner.agent.id,
+        run: () => ({ cancel: otherCancel, done: otherDone.promise }),
+      })
+      const commands = new SessionCommandController(ctx, {} as never, '/workspace')
+      const first = commands.cancel({ sessionId: parent.id })
+      const reported = commands.cancel({ sessionId: reportedOwner.agent.id })
+      stops.push(first, reported)
+      const firstResults = Promise.allSettled([first, reported])
+      rejectedDone.reject(new Error('producer rejected during first stop'))
+      reportedDone.resolve({ status: 'failed', detail: 'producer reported failure after release' })
+      const [firstResult, reportedResult] = await firstResults
+      expect(firstResult).toMatchObject({ status: 'rejected', reason: { code: 'session/stop-unconfirmed' } })
+      expect(reportedResult).toEqual({ status: 'fulfilled', value: { accepted: true, ownedStopped: true } })
+      const failedView = await ctx.jobs.wait(rejectedId, 5_000, parent.id)
+      expect(failedView.status).toBe('failed')
+      expect(ctx.jobs.isProducerReportedForStop(failedView, rejectedId, parent.id)).toBe(false)
+
+      const second = commands.cancel({ sessionId: parent.id })
+      stops.push(second)
+      expect(second).not.toBe(first)
+      const [secondResult] = await Promise.allSettled([second])
+      expect(rejectedCancel).toHaveBeenCalledTimes(1)
+      expect(reportedCancel).toHaveBeenCalledTimes(1)
+      expect(otherCancel).not.toHaveBeenCalled()
+      expect(ctx.jobs.get(otherId, otherOwner.agent.id).status).toBe('running')
+      expect(secondResult).toEqual({ status: 'fulfilled', value: { accepted: true, ownedStopped: true } })
+    } finally {
+      rejectedDone.resolve({ status: 'completed' })
+      reportedDone.resolve({ status: 'completed' })
+      otherDone.resolve({ status: 'completed' })
+      await Promise.allSettled(stops)
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it.each(['success', 'failure'] as const)(
+    'captures a same-Session job from a synchronously reentrant stop: %s',
+    async (outcome) => {
+      const { default: Jobs } = await import('@deepseek-ai/dsh-jobs-local')
+      const { ctx, parent } = await setup([])
+      await ctx.plugin(Jobs)
+      ctx.jobs.attachController('reentrant-job-stop-test')
+      const releaseRoot = Promise.withResolvers<undefined>()
+      const firstDone = Promise.withResolvers<import('@deepseek-ai/dsh-jobs').JobOutcome>()
+      const nextDone = Promise.withResolvers<import('@deepseek-ai/dsh-jobs').JobOutcome>()
+      const otherDone = Promise.withResolvers<import('@deepseek-ai/dsh-jobs').JobOutcome>()
+      const nextCancel = vi.fn(() => {
+        if (outcome === 'failure') throw new Error('reentrant new job cancel failed')
+        nextDone.resolve({ status: 'killed' })
+      })
+      const otherCancel = vi.fn()
+      const commands = new SessionCommandController(ctx, {} as never, '/workspace')
+      const stops: Promise<unknown>[] = []
+      let second: Promise<unknown> | undefined
+      let maintenance: Promise<void> | undefined
+      try {
+        const otherOwner = await ctx.agents.create({
+          sessionId: SessionId('reentrant-stop-other-session'),
+          agentOptions: { provider: 'mock', model: 'mock' },
+        })
+        const otherId = ctx.jobs.start({
+          kind: 'bash', label: 'other Session remains active', owner: otherOwner.agent.id,
+          run: () => ({ cancel: otherCancel, done: otherDone.promise }),
+        })
+        const firstCancel = vi.fn(() => {
+          ctx.jobs.start({
+            kind: 'bash', label: 'job registered during cancel', owner: parent.id,
+            run: () => ({ cancel: nextCancel, done: nextDone.promise }),
+          })
+          second = commands.cancel({ sessionId: parent.id })
+          void second.catch(() => undefined)
+          firstDone.resolve({ status: 'killed' })
+        })
+        ctx.jobs.start({
+          kind: 'bash', label: 'first stopped job', owner: parent.id,
+          run: () => ({ cancel: firstCancel, done: firstDone.promise }),
+        })
+        maintenance = parent.runMaintenance(async () => { await releaseRoot.promise })
+        const first = commands.cancel({ sessionId: parent.id })
+        stops.push(first)
+        void first.catch(() => undefined)
+        expect(second).toBe(first)
+        stops.push(second!)
+        const results = Promise.allSettled(stops)
+        releaseRoot.resolve(undefined)
+        await maintenance
+        const observed = await results
+        expect(firstCancel).toHaveBeenCalledTimes(1)
+        expect(nextCancel).toHaveBeenCalledTimes(1)
+        expect(otherCancel).not.toHaveBeenCalled()
+        expect(ctx.jobs.get(otherId, otherOwner.agent.id).status).toBe('running')
+        if (outcome === 'success') {
+          expect(observed).toEqual([
+            { status: 'fulfilled', value: { accepted: true, ownedStopped: true } },
+            { status: 'fulfilled', value: { accepted: true, ownedStopped: true } },
+          ])
+        } else {
+          for (const result of observed) {
+            expect(result.status).toBe('rejected')
+            if (result.status === 'rejected') {
+              const reason: unknown = result.reason
+              expect(reason).toMatchObject({ code: 'session/stop-unconfirmed' })
+              if (!(reason instanceof Error)) throw new Error('Expected stop failure to be an Error')
+              expect(reason.message).toContain('reentrant new job cancel failed')
+            }
+          }
+        }
+      } finally {
+        releaseRoot.resolve(undefined)
+        firstDone.resolve({ status: 'completed' })
+        nextDone.resolve({ status: 'completed' })
+        otherDone.resolve({ status: 'completed' })
+        await maintenance
+        await Promise.allSettled(stops)
+        await ctx.fiber.dispose()
+      }
+    },
+  )
+
+  it('does not cancel maintenance started after a synchronously reentrant stop request', async () => {
+    const { default: Jobs } = await import('@deepseek-ai/dsh-jobs-local')
+    const { ctx, parent } = await setup([])
+    await ctx.plugin(Jobs)
+    ctx.jobs.attachController('reentrant-stop-later-maintenance-test')
+    const firstDone = Promise.withResolvers<import('@deepseek-ai/dsh-jobs').JobOutcome>()
+    const capturedDone = Promise.withResolvers<import('@deepseek-ai/dsh-jobs').JobOutcome>()
+    const releaseLater = Promise.withResolvers<undefined>()
+    const capturedCancel = vi.fn(() => { capturedDone.resolve({ status: 'killed' }) })
+    const commands = new SessionCommandController(ctx, {} as never, '/workspace')
+    const stops: Promise<unknown>[] = []
+    let second: Promise<unknown> | undefined
+    let laterWork: Promise<void> | undefined
+    let laterAborted = false
+    try {
+      ctx.jobs.start({
+        kind: 'bash', label: 'first stopped work', owner: parent.id,
+        run: () => ({
+          cancel() {
+            ctx.jobs.start({
+              kind: 'bash', label: 'work before second stop', owner: parent.id,
+              run: () => ({ cancel: capturedCancel, done: capturedDone.promise }),
+            })
+            second = commands.cancel({ sessionId: parent.id })
+            void second.catch(() => undefined)
+            laterWork = parent.runMaintenance(async (signal) => {
+              signal.addEventListener('abort', () => { laterAborted = true }, { once: true })
+              await releaseLater.promise
+            })
+            firstDone.resolve({ status: 'killed' })
+          },
+          done: firstDone.promise,
+        }),
+      })
+      const first = commands.cancel({ sessionId: parent.id })
+      stops.push(first)
+      void first.catch(() => undefined)
+      expect(second).toBe(first)
+      stops.push(second!)
+      const results = Promise.allSettled(stops)
+      expect(laterAborted).toBe(false)
+      releaseLater.resolve(undefined)
+      await laterWork
+      expect(await results).toEqual([
+        { status: 'fulfilled', value: { accepted: true, ownedStopped: true } },
+        { status: 'fulfilled', value: { accepted: true, ownedStopped: true } },
+      ])
+      expect(capturedCancel).toHaveBeenCalledTimes(1)
+      expect(laterAborted).toBe(false)
+    } finally {
+      firstDone.resolve({ status: 'completed' })
+      capturedDone.resolve({ status: 'completed' })
+      releaseLater.resolve(undefined)
+      await laterWork
+      await Promise.allSettled(stops)
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('does not cancel a job registered after a synchronously reentrant stop request', async () => {
+    const { default: Jobs } = await import('@deepseek-ai/dsh-jobs-local')
+    const { ctx, parent } = await setup([])
+    await ctx.plugin(Jobs)
+    ctx.jobs.attachController('reentrant-stop-later-work-test')
+    const releaseRoot = Promise.withResolvers<undefined>()
+    const firstDone = Promise.withResolvers<import('@deepseek-ai/dsh-jobs').JobOutcome>()
+    const capturedDone = Promise.withResolvers<import('@deepseek-ai/dsh-jobs').JobOutcome>()
+    const lateDone = Promise.withResolvers<import('@deepseek-ai/dsh-jobs').JobOutcome>()
+    const capturedCancel = vi.fn(() => { capturedDone.resolve({ status: 'killed' }) })
+    const lateCancel = vi.fn()
+    const commands = new SessionCommandController(ctx, {} as never, '/workspace')
+    const stops: Promise<unknown>[] = []
+    let lateId: ReturnType<typeof ctx.jobs.start> | undefined
+    let second: Promise<unknown> | undefined
+    let maintenance: Promise<void> | undefined
+    try {
+      const firstCancel = vi.fn(() => {
+        ctx.jobs.start({
+          kind: 'bash', label: 'work before second stop', owner: parent.id,
+          run: () => ({ cancel: capturedCancel, done: capturedDone.promise }),
+        })
+        second = commands.cancel({ sessionId: parent.id })
+        void second.catch(() => undefined)
+        lateId = ctx.jobs.start({
+          kind: 'bash', label: 'work after second stop', owner: parent.id,
+          run: () => ({ cancel: lateCancel, done: lateDone.promise }),
+        })
+        firstDone.resolve({ status: 'killed' })
+      })
+      ctx.jobs.start({
+        kind: 'bash', label: 'first stopped work', owner: parent.id,
+        run: () => ({ cancel: firstCancel, done: firstDone.promise }),
+      })
+      maintenance = parent.runMaintenance(async () => { await releaseRoot.promise })
+      const first = commands.cancel({ sessionId: parent.id })
+      stops.push(first)
+      void first.catch(() => undefined)
+      expect(second).toBe(first)
+      stops.push(second!)
+      const results = Promise.allSettled(stops)
+      releaseRoot.resolve(undefined)
+      await maintenance
+      const observed = await results
+      expect(firstCancel).toHaveBeenCalledTimes(1)
+      expect(capturedCancel).toHaveBeenCalledTimes(1)
+      expect(lateCancel).not.toHaveBeenCalled()
+      expect(lateId).toBeDefined()
+      expect(ctx.jobs.get(lateId!, parent.id).status).toBe('running')
+      expect(observed).toEqual([
+        { status: 'fulfilled', value: { accepted: true, ownedStopped: false, unconfirmedLateJobs: 1 } },
+        { status: 'fulfilled', value: { accepted: true, ownedStopped: false, unconfirmedLateJobs: 1 } },
+      ])
+    } finally {
+      releaseRoot.resolve(undefined)
+      firstDone.resolve({ status: 'completed' })
+      capturedDone.resolve({ status: 'completed' })
+      lateDone.resolve({ status: 'completed' })
+      await maintenance
+      await Promise.allSettled(stops)
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('ignores pre-settled failed jobs when stopping subsequent work on the same Session', async () => {
+    const { default: Jobs } = await import('@deepseek-ai/dsh-jobs-local')
+    const { ctx, parent } = await setup([])
+    await ctx.plugin(Jobs)
+    ctx.jobs.attachController('pre-settled-producer-stop-test')
+    const rejectedDone = Promise.withResolvers<import('@deepseek-ai/dsh-jobs').JobOutcome>()
+    const reportedDone = Promise.withResolvers<import('@deepseek-ai/dsh-jobs').JobOutcome>()
+    const freshDone = Promise.withResolvers<import('@deepseek-ai/dsh-jobs').JobOutcome>()
+    const otherDone = Promise.withResolvers<import('@deepseek-ai/dsh-jobs').JobOutcome>()
+    const rejectedCancel = vi.fn()
+    const freshCancel = vi.fn(() => { freshDone.resolve({ status: 'killed' }) })
+    const otherCancel = vi.fn()
+    const stops: Promise<unknown>[] = []
+    try {
+      const reportedOwner = await ctx.agents.create({
+        sessionId: SessionId('pre-settled-reported-session'),
+        agentOptions: { provider: 'mock', model: 'mock' },
+      })
+      const otherOwner = await ctx.agents.create({
+        sessionId: SessionId('pre-settled-other-session'),
+        agentOptions: { provider: 'mock', model: 'mock' },
+      })
+      const rejectedId = ctx.jobs.start({
+        kind: 'bash', label: 'producer rejects before stop', owner: parent.id,
+        run: () => ({ cancel: rejectedCancel, done: rejectedDone.promise }),
+      })
+      const reportedId = ctx.jobs.start({
+        kind: 'bash', label: 'producer reports failure before stop', owner: reportedOwner.agent.id,
+        run: () => ({ cancel() {}, done: reportedDone.promise }),
+      })
+      const otherId = ctx.jobs.start({
+        kind: 'bash', label: 'other Session remains active', owner: otherOwner.agent.id,
+        run: () => ({ cancel: otherCancel, done: otherDone.promise }),
+      })
+      const rejectedWait = ctx.jobs.wait(rejectedId, 5_000, parent.id)
+      const reportedWait = ctx.jobs.wait(reportedId, 5_000, reportedOwner.agent.id)
+      rejectedDone.reject(new Error('producer rejected before Session stop'))
+      reportedDone.resolve({ status: 'failed', detail: 'producer reported failure after release' })
+      const [rejectedView, reportedView] = await Promise.all([rejectedWait, reportedWait])
+      expect(rejectedView.status).toBe('failed')
+      expect(reportedView.status).toBe('failed')
+      expect(ctx.jobs.isProducerReportedForStop(rejectedView, rejectedId, parent.id)).toBe(false)
+      expect(ctx.jobs.isProducerReportedForStop(reportedView, reportedId, reportedOwner.agent.id)).toBe(true)
+
+      const freshId = ctx.jobs.start({
+        kind: 'bash', label: 'new job after historical failure', owner: parent.id,
+        run: () => ({ cancel: freshCancel, done: freshDone.promise }),
+      })
+      const commands = new SessionCommandController(ctx, {} as never, '/workspace')
+      stops.push(commands.cancel({ sessionId: parent.id }))
+      stops.push(commands.cancel({ sessionId: reportedOwner.agent.id }))
+      const [parentResult, confirmed] = await Promise.allSettled(stops)
+      expect(parentResult).toEqual({ status: 'fulfilled', value: { accepted: true, ownedStopped: true } })
+      expect(confirmed).toEqual({ status: 'fulfilled', value: { accepted: true, ownedStopped: true } })
+      expect(rejectedCancel).not.toHaveBeenCalled()
+      expect(freshCancel).toHaveBeenCalledTimes(1)
+      expect(ctx.jobs.get(freshId, parent.id).status).toBe('killed')
+      expect(otherCancel).not.toHaveBeenCalled()
+      expect(ctx.jobs.get(otherId, otherOwner.agent.id).status).toBe('running')
+    } finally {
+      rejectedDone.resolve({ status: 'completed' })
+      reportedDone.resolve({ status: 'completed' })
+      freshDone.resolve({ status: 'completed' })
+      otherDone.resolve({ status: 'completed' })
+      await Promise.allSettled(stops)
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('confirms a real Session stop when a producer reports failure after cleanup', async () => {
+    const { default: Jobs } = await import('@deepseek-ai/dsh-jobs-local')
+    const { ctx, parent } = await setup([])
+    await ctx.plugin(Jobs)
+    ctx.jobs.attachController('failed-producer-stop-test')
+    const releaseRoot = Promise.withResolvers<undefined>()
+    const rootDone = Promise.withResolvers<import('@deepseek-ai/dsh-jobs').JobOutcome>()
+    const otherDone = Promise.withResolvers<import('@deepseek-ai/dsh-jobs').JobOutcome>()
+    const rootCancel = vi.fn()
+    const otherCancel = vi.fn()
+    const queued = createUserMessage({ content: message('keep this user input'), source: { kind: 'user' } })
+    let maintenance: Promise<void> | undefined
+    let stopping: Promise<unknown> | undefined
+    try {
+      const other = await ctx.agents.create({
+        sessionId: SessionId('failed-producer-other-session'),
+        agentOptions: { provider: 'mock', model: 'mock' },
+      })
+      const id = ctx.jobs.start({
+        kind: 'bash', label: 'producer will report failure', owner: parent.id,
+        run: () => ({ cancel: rootCancel, done: rootDone.promise }),
+      })
+      const otherId = ctx.jobs.start({
+        kind: 'bash', label: 'unrelated active work', owner: other.agent.id,
+        run: () => ({ cancel: otherCancel, done: otherDone.promise }),
+      })
+      maintenance = parent.runMaintenance(async () => { await releaseRoot.promise })
+      parent.followup(queued)
+      const commands = new SessionCommandController(ctx, {} as never, '/workspace')
+      stopping = commands.cancel({ sessionId: parent.id })
+      rootDone.resolve({ status: 'failed', result: 'failed job result' })
+      releaseRoot.resolve(undefined)
+      await maintenance
+      await expect(stopping).resolves.toEqual({ accepted: true, ownedStopped: true })
+      expect(rootCancel).toHaveBeenCalledTimes(1)
+      expect(parent.inbox.nextTurn.map(item => item.id)).toContain(queued.id)
+      expect(ctx.jobs.read(id, parent.id).result).toBe('failed job result')
+      expect(otherCancel).not.toHaveBeenCalled()
+      expect(ctx.jobs.get(otherId, other.agent.id).status).toBe('running')
+    } finally {
+      releaseRoot.resolve(undefined)
+      rootDone.resolve({ status: 'completed' })
+      otherDone.resolve({ status: 'completed' })
+      await maintenance
+      if (stopping !== undefined) await Promise.allSettled([stopping])
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('does not confirm a terminal result from a provider without a producer receipt', async () => {
+    const { ctx, parent } = await setup([])
+    const job = { id: 'provider-without-receipt', owner: parent.id, status: 'running' }
+    const kill = vi.fn()
+    ctx.provide('jobs', {
+      list: (owner: SessionId) => owner === parent.id ? [job] : [],
+      wait: () => Promise.resolve({ ...job, status: 'completed' }),
+      kill,
+      suppressCompletionWake() {},
+      events: { subscribe: () => () => {} },
+    } as never)
+    try {
+      const commands = new SessionCommandController(ctx, {} as never, '/workspace')
+      await expect(commands.cancel({ sessionId: parent.id }))
+        .rejects.toMatchObject({ code: 'session/stop-unconfirmed' })
+      expect(kill).toHaveBeenCalledTimes(1)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it.each(['success', 'failure'] as const)(
+    'joins a last-microtask stop-scope refresh with %s settlement',
+    async (outcome) => {
+      const { ctx, parent } = await setup(outcome === 'failure' ? [textResponse('later child')] : [])
+      const firstIdle = Promise.withResolvers<undefined>()
+      const secondIdle = Promise.withResolvers<undefined>()
+      const refreshed = Promise.withResolvers<undefined>()
+      let second: Promise<void> | undefined
+      void secondIdle.promise.catch(() => undefined)
+      const first = ctx.subagents.stopDescendants(parent, undefined, firstIdle.promise)
+      void first.catch(() => undefined)
+      void firstIdle.promise.then(() => {
+        queueMicrotask(() => {
+          try {
+            second = ctx.subagents.stopDescendants(parent, undefined, secondIdle.promise)
+            void second.catch(() => undefined)
+            refreshed.resolve(undefined)
+          } catch (error) {
+            refreshed.reject(error)
+          }
+        })
+      })
+      try {
+        firstIdle.resolve(undefined)
+        await refreshed.promise
+        expect(second).toBeDefined()
+        const results = Promise.allSettled([first, second!])
+        let settled = false
+        void results.then(() => { settled = true })
+        await new Promise<void>(resolve => setImmediate(resolve))
+        expect(settled).toBe(false)
+        expect(subagentManager(ctx)['stoppingScopes'].has(parent)).toBe(true)
+
+        if (outcome === 'success') secondIdle.resolve(undefined)
+        else secondIdle.reject(new Error('second idle observation failed'))
+        const observed = await results
+        if (outcome === 'success') {
+          expect(observed).toEqual([
+            { status: 'fulfilled', value: undefined },
+            { status: 'fulfilled', value: undefined },
+          ])
+        } else {
+          const secondResult = observed[1]
+          expect(secondResult.status).toBe('rejected')
+          if (secondResult.status !== 'rejected' || !(secondResult.reason instanceof AggregateError)) {
+            throw new Error('the refreshed stop did not report its failed observation')
+          }
+          expect(secondResult.reason.errors).toEqual(expect.arrayContaining([
+            expect.objectContaining({ message: 'second idle observation failed' }),
+          ]))
+          expect(subagentManager(ctx)['stoppingScopes'].has(parent)).toBe(false)
+          const retry = ctx.subagents.stopDescendants(parent)
+          expect(retry).not.toBe(second)
+          await expect(retry).resolves.toBeUndefined()
+          const later = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'caller' })
+          await expect(later.result).resolves.toMatchObject({ stopReason: 'completed' })
+        }
+      } finally {
+        firstIdle.resolve(undefined)
+        secondIdle.resolve(undefined)
+        await Promise.allSettled([first, ...(second === undefined ? [] : [second])])
+        await ctx.fiber.dispose()
+      }
+    },
+  )
+
+  it.each(['success', 'failure'] as const)(
+    'waits for newly started work captured by a last-microtask Session stop: %s',
+    async (outcome) => {
+      const { default: Jobs } = await import('@deepseek-ai/dsh-jobs-local')
+      const { ctx, parent } = await setup([])
+      await ctx.plugin(Jobs)
+      ctx.jobs.attachController('last-microtask-stop-test')
+      const firstRelease = Promise.withResolvers<undefined>()
+      const secondRelease = Promise.withResolvers<undefined>()
+      const unrelatedRelease = Promise.withResolvers<undefined>()
+      const newJobDone = Promise.withResolvers<import('@deepseek-ai/dsh-jobs').JobOutcome>()
+      const unrelatedJobDone = Promise.withResolvers<import('@deepseek-ai/dsh-jobs').JobOutcome>()
+      const refreshed = Promise.withResolvers<undefined>()
+      const queued = createUserMessage({ content: message('new user input remains queued'), source: { kind: 'user' } })
+      const newJobCancel = vi.fn(() => {
+        if (outcome === 'failure') throw new Error('new stop job cancel failed')
+      })
+      const unrelatedJobCancel = vi.fn()
+      const stops: Promise<unknown>[] = []
+      let firstWork: Promise<void> | undefined
+      let secondWork: Promise<void> | undefined
+      let unrelatedWork: Promise<void> | undefined
+      let second: Promise<unknown> | undefined
+      let firstDescendants: Promise<void> | undefined
+      let newWorkAborted = false
+      let unrelatedAborted = false
+      const runtime = ctx.get('subagents')!
+      const stopDescendants = runtime.stopDescendants.bind(runtime)
+      const observeDescendants = vi.spyOn(runtime, 'stopDescendants').mockImplementation((...args) => {
+        const stopped = stopDescendants(...args)
+        firstDescendants ??= stopped
+        return stopped
+      })
+      try {
+        const unrelated = await ctx.agents.create({
+          sessionId: SessionId('last-microtask-unrelated'),
+          agentOptions: { provider: 'mock', model: 'mock' },
+        })
+        unrelatedWork = unrelated.agent.runMaintenance(async (signal) => {
+          signal.addEventListener('abort', () => { unrelatedAborted = true }, { once: true })
+          await unrelatedRelease.promise
+        })
+        const unrelatedJob = ctx.jobs.start({
+          kind: 'bash', label: 'unrelated job', owner: unrelated.agent.id,
+          run: () => ({ cancel: unrelatedJobCancel, done: unrelatedJobDone.promise }),
+        })
+        firstWork = parent.runMaintenance(async () => { await firstRelease.promise })
+        const commands = new SessionCommandController(ctx, {} as never, '/workspace')
+        const first = commands.cancel({ sessionId: parent.id })
+        stops.push(first)
+        void first.catch(() => undefined)
+        expect(firstDescendants).toBeDefined()
+        void firstDescendants!.then(() => {
+          queueMicrotask(() => {
+            try {
+              secondWork = parent.runMaintenance(async (signal) => {
+                signal.addEventListener('abort', () => { newWorkAborted = true }, { once: true })
+                await secondRelease.promise
+              })
+              parent.followup(queued)
+              ctx.jobs.start({
+                kind: 'bash', label: 'new stop job', owner: parent.id,
+                run: () => ({ cancel: newJobCancel, done: newJobDone.promise }),
+              })
+              second = commands.cancel({ sessionId: parent.id })
+              stops.push(second)
+              void second.catch(() => undefined)
+              refreshed.resolve(undefined)
+            } catch (error) {
+              refreshed.reject(error)
+            }
+          })
+        })
+        firstRelease.resolve(undefined)
+        await refreshed.promise
+        expect(second).toBeDefined()
+        expect(newWorkAborted).toBe(true)
+        expect(newJobCancel).toHaveBeenCalledTimes(1)
+        expect(parent.inbox.nextTurn.map(item => item.id)).toContain(queued.id)
+        const results = Promise.allSettled(stops)
+        let settled = false
+        void results.then(() => { settled = true })
+        await new Promise<void>(resolve => setImmediate(resolve))
+        expect(settled).toBe(false)
+        expect(unrelatedAborted).toBe(false)
+        expect(unrelatedJobCancel).not.toHaveBeenCalled()
+        expect(ctx.jobs.get(unrelatedJob, unrelated.agent.id).status).toBe('running')
+
+        secondRelease.resolve(undefined)
+        newJobDone.resolve({ status: outcome === 'success' ? 'killed' : 'completed' })
+        await secondWork
+        const observed = await results
+        if (outcome === 'success') {
+          expect(observed).toEqual([
+            { status: 'fulfilled', value: { accepted: true, ownedStopped: true } },
+            { status: 'fulfilled', value: { accepted: true, ownedStopped: true } },
+          ])
+        } else {
+          const secondResult = observed[1]!
+          expect(secondResult.status).toBe('rejected')
+          if (secondResult.status === 'rejected') {
+            const reason: unknown = secondResult.reason
+            expect(reason).toMatchObject({ code: 'session/stop-unconfirmed' })
+            if (!(reason instanceof Error)) throw new Error('Expected stop failure to be an Error')
+            expect(reason.message).toContain('new stop job cancel failed')
+          }
+        }
+        expect(parent.inbox.nextTurn.map(item => item.id)).toContain(queued.id)
+      } finally {
+        firstRelease.resolve(undefined)
+        secondRelease.resolve(undefined)
+        unrelatedRelease.resolve(undefined)
+        newJobDone.resolve({ status: 'completed' })
+        unrelatedJobDone.resolve({ status: 'completed' })
+        await Promise.allSettled([firstWork, secondWork, unrelatedWork].filter((work): work is Promise<void> => work !== undefined))
+        await Promise.allSettled(stops)
+        observeDescendants.mockRestore()
+        await ctx.fiber.dispose()
+      }
+    },
+  )
+
+  it('observes a refreshed idle rejection while an earlier stop wait remains pending', async () => {
+    const { ctx, parent } = await setup([])
+    const firstIdle = Promise.withResolvers<undefined>()
+    const secondIdle = Promise.withResolvers<undefined>()
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown): void => { unhandled.push(reason) }
+    process.on('unhandledRejection', onUnhandled)
+    const first = ctx.subagents.stopDescendants(parent, undefined, firstIdle.promise)
+    const second = ctx.subagents.stopDescendants(parent, undefined, secondIdle.promise)
+    const results = Promise.allSettled([first, second])
+    try {
+      secondIdle.reject(new Error('refreshed idle rejected'))
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(unhandled).toEqual([])
+      expect(subagentManager(ctx)['stoppingScopes'].has(parent)).toBe(true)
+      firstIdle.resolve(undefined)
+      for (const result of await results) {
+        expect(result.status).toBe('rejected')
+        if (result.status !== 'rejected' || !(result.reason instanceof AggregateError)) {
+          throw new Error('the stop did not report the failed idle observation')
+        }
+        expect(result.reason.errors).toEqual(expect.arrayContaining([
+          expect.objectContaining({ message: 'refreshed idle rejected' }),
+        ]))
+      }
+    } finally {
+      firstIdle.resolve(undefined)
+      secondIdle.resolve(undefined)
+      await results
+      process.off('unhandledRejection', onUnhandled)
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('observes a refreshed Job waiter rejection while an earlier stop wait remains pending', async () => {
+    const { default: Jobs } = await import('@deepseek-ai/dsh-jobs-local')
+    const { ctx, parent } = await setup([])
+    await ctx.plugin(Jobs)
+    ctx.jobs.attachController('refresh-wait-observer-test')
+    const release = Promise.withResolvers<undefined>()
+    const jobDone = Promise.withResolvers<import('@deepseek-ai/dsh-jobs').JobOutcome>()
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown): void => { unhandled.push(reason) }
+    process.on('unhandledRejection', onUnhandled)
+    const stops: Promise<unknown>[] = []
+    let work: Promise<void> | undefined
+    try {
+      work = parent.runMaintenance(async () => { await release.promise })
+      const commands = new SessionCommandController(ctx, {} as never, '/workspace')
+      const first = commands.cancel({ sessionId: parent.id })
+      stops.push(first)
+      void first.catch(() => undefined)
+      const cancelJob = vi.fn(() => { throw new Error('refreshed job cancel failed') })
+      ctx.jobs.start({
+        kind: 'bash', label: 'new job while stopping', owner: parent.id,
+        run: () => ({ cancel: cancelJob, done: jobDone.promise }),
+      })
+      const second = commands.cancel({ sessionId: parent.id })
+      stops.push(second)
+      const results = Promise.allSettled(stops)
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(unhandled).toEqual([])
+      expect(cancelJob).toHaveBeenCalledTimes(1)
+      release.resolve(undefined)
+      await work
+      for (const result of await results) {
+        expect(result.status).toBe('rejected')
+        if (result.status === 'rejected') {
+          const reason: unknown = result.reason
+          expect(reason).toMatchObject({ code: 'session/stop-unconfirmed' })
+          if (!(reason instanceof Error)) throw new Error('Expected stop failure to be an Error')
+          expect(reason.message).toContain('refreshed job cancel failed')
+        }
+      }
+    } finally {
+      release.resolve(undefined)
+      jobDone.resolve({ status: 'completed' })
+      await work
+      await Promise.allSettled(stops)
+      process.off('unhandledRejection', onUnhandled)
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it.each([
+    ['success', 'before'],
+    ['failure', 'before'],
+    ['success', 'after'],
+    ['failure', 'after'],
+  ] as const)(
+    'waits for a child\'s %s release started %s the repeated stop',
+    async (outcome, releaseTiming) => {
+      const releaseChild = Promise.withResolvers<undefined>()
+      const releaseRoot = Promise.withResolvers<undefined>()
+      const unregistered = Promise.withResolvers<undefined>()
+      const releaseDisposal = Promise.withResolvers<undefined>()
+      const adapter = new GatedAdapter([
+        { chunks: textResponse('child'), gate: releaseChild.promise },
+        ...(outcome === 'failure' ? [{ chunks: textResponse('later child') }] : []),
+      ])
+      const { ctx, parent } = await setupWith(adapter)
+      const stops: Promise<unknown>[] = []
+      let maintenance: Promise<void> | undefined
+      try {
+        const started = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'caller' })
+        await vi.waitFor(() => { expect(adapter.requests).toHaveLength(1) })
+        const activation = requireLocalActivation(managerState(ctx).resident.get(started.childId)!)
+        const dispose = activation.handle.dispose.bind(activation.handle)
+        activation.handle.dispose = async () => {
+          await dispose()
+          unregistered.resolve(undefined)
+          await releaseDisposal.promise
+          if (outcome === 'failure') throw new Error('controlled child release failure')
+        }
+        maintenance = parent.runMaintenance(async () => { await releaseRoot.promise })
+        const commands = new SessionCommandController(ctx, {} as never, '/workspace')
+        const first = commands.cancel({ sessionId: parent.id })
+        stops.push(first)
+        void first.catch(() => undefined)
+        if (releaseTiming === 'before') {
+          releaseChild.resolve(undefined)
+          await unregistered.promise
+          expect(ctx.agents.get(started.childId)).toBeUndefined()
+          expect(activation.closing).toBeDefined()
+        }
+        const scope = subagentManager(ctx)['stoppingScopes'].get(parent)!
+        const scopeResult = Promise.allSettled([scope.done])
+        const second = commands.cancel({ sessionId: parent.id })
+        stops.push(second)
+        const results = Promise.allSettled(stops)
+        let settled = false
+        void results.then(() => { settled = true })
+        if (releaseTiming === 'after') {
+          releaseChild.resolve(undefined)
+          await unregistered.promise
+          expect(ctx.agents.get(started.childId)).toBeUndefined()
+          expect(activation.closing).toBeDefined()
+        }
+        releaseRoot.resolve(undefined)
+        await maintenance
+        await new Promise<void>(resolve => setImmediate(resolve))
+        expect(settled).toBe(false)
+
+        releaseDisposal.resolve(undefined)
+        const observed = await results
+        if (outcome === 'success') {
+          expect(observed).toEqual([
+            { status: 'fulfilled', value: { accepted: true, ownedStopped: true } },
+            { status: 'fulfilled', value: { accepted: true, ownedStopped: true } },
+          ])
+        } else {
+          for (const result of observed) {
+            expect(result.status).toBe('rejected')
+            if (result.status === 'rejected') {
+              expect(result.reason).toMatchObject({ code: 'session/stop-unconfirmed' })
+            }
+          }
+          const [managed] = await scopeResult
+          expect(managed.status).toBe('rejected')
+          if (managed.status !== 'rejected' || !(managed.reason instanceof AggregateError)) {
+            throw new Error('child release failure did not reject the stop scope')
+          }
+          const releaseFailure: unknown = expect.stringContaining('controlled child release failure')
+          expect(managed.reason.errors).toEqual(expect.arrayContaining([expect.objectContaining({ message: releaseFailure })]))
+          expect(subagentManager(ctx)['stoppingScopes'].has(parent)).toBe(false)
+          const retry = ctx.subagents.stopDescendants(parent)
+          expect(retry).not.toBe(scope.done)
+          await expect(retry).resolves.toBeUndefined()
+          const later = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'caller' })
+          await expect(later.result).resolves.toMatchObject({ stopReason: 'completed' })
+        }
+      } finally {
+        releaseChild.resolve(undefined)
+        releaseRoot.resolve(undefined)
+        releaseDisposal.resolve(undefined)
+        await maintenance
+        await Promise.allSettled(stops)
+        await ctx.fiber.dispose()
+      }
+    },
+  )
+
+  it.each(['before', 'after'] as const)(
+    'does not stop a same-id replacement created %s the retired-child refresh',
+    async (replacementTiming) => {
+      const { default: Jobs } = await import('@deepseek-ai/dsh-jobs-local')
+      const releaseChild = Promise.withResolvers<undefined>()
+      const releaseRoot = Promise.withResolvers<undefined>()
+      const releaseReplacement = Promise.withResolvers<undefined>()
+      const replacementJobDone = Promise.withResolvers<import('@deepseek-ai/dsh-jobs').JobOutcome>()
+      const adapter = new GatedAdapter([{ chunks: textResponse('child'), gate: releaseChild.promise }])
+      const { ctx, parent } = await setupWith(adapter)
+      await ctx.plugin(Jobs)
+      ctx.jobs.attachController('replacement-stop-test')
+      const stops: Promise<unknown>[] = []
+      let maintenance: Promise<void> | undefined
+      let replacement: Awaited<ReturnType<typeof ctx.agents.resume>> | undefined
+      let replacementWork: Promise<void> | undefined
+      try {
+        const started = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'caller' })
+        await vi.waitFor(() => { expect(adapter.requests).toHaveLength(1) })
+        const child = ctx.agents.get(started.childId)!
+        const childCancel = vi.spyOn(child, 'cancel')
+        const activation = requireLocalActivation(managerState(ctx).resident.get(started.childId)!)
+        maintenance = parent.runMaintenance(async () => { await releaseRoot.promise })
+        const commands = new SessionCommandController(ctx, {} as never, '/workspace')
+        const first = commands.cancel({ sessionId: parent.id })
+        stops.push(first)
+        void first.catch(() => undefined)
+        releaseChild.resolve(undefined)
+        await waitNoActivation(ctx, started.childId)
+        expect(activation.closing).toBeDefined()
+        await activation.closing
+        childCancel.mockClear()
+
+        if (replacementTiming === 'after') {
+          stops.push(commands.cancel({ sessionId: parent.id }))
+        }
+        replacement = await ctx.agents.resume({
+          resumeSessionId: started.childId,
+          agentOptions: { provider: 'mock', model: 'mock' },
+        })
+        const newAgent = replacement.agent
+        const newAgentCancel = vi.spyOn(newAgent, 'cancel')
+        const newJobCancel = vi.fn()
+        let replacementAborted = false
+        replacementWork = newAgent.runMaintenance(async (signal) => {
+          signal.addEventListener('abort', () => { replacementAborted = true }, { once: true })
+          await releaseReplacement.promise
+        })
+        const newJob = ctx.jobs.start({
+          kind: 'bash', label: 'replacement work', owner: newAgent.id,
+          run: () => ({ cancel: newJobCancel, done: replacementJobDone.promise }),
+        })
+        if (replacementTiming === 'before') {
+          stops.push(commands.cancel({ sessionId: parent.id }))
+        }
+        const results = Promise.allSettled(stops)
+        expect(childCancel).not.toHaveBeenCalled()
+        expect(newAgentCancel).not.toHaveBeenCalled()
+        expect(newJobCancel).not.toHaveBeenCalled()
+        releaseRoot.resolve(undefined)
+        await maintenance
+        for (const result of await results) {
+          expect(result.status).toBe('rejected')
+          if (result.status === 'rejected') {
+            expect(result.reason).toMatchObject({ code: 'session/stop-unconfirmed' })
+          }
+        }
+        expect(ctx.agents.get(started.childId)).toBe(newAgent)
+        expect(replacementAborted).toBe(false)
+        expect(ctx.jobs.get(newJob, newAgent.id).status).toBe('running')
+      } finally {
+        releaseChild.resolve(undefined)
+        releaseRoot.resolve(undefined)
+        releaseReplacement.resolve(undefined)
+        replacementJobDone.resolve({ status: 'completed' })
+        await maintenance
+        await replacementWork
+        await replacement?.dispose()
+        await Promise.allSettled(stops)
+        await ctx.fiber.dispose()
+      }
+    },
+  )
+
+  it('keeps the stopped parent admission cutoff until its active work actually becomes idle', async () => {
+    const { ctx, parent } = await setup([textResponse('later child')])
+    const rootIdle = Promise.withResolvers<undefined>()
+    try {
+      const stopping = ctx.subagents.stopDescendants(parent, undefined, rootIdle.promise)
+      await Promise.resolve()
+      await expect(ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'caller' })).rejects.toThrow()
+      rootIdle.resolve(undefined)
+      await stopping
+      const later = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'caller' })
+      await later.result
+    } finally {
+      rootIdle.resolve(undefined)
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('releases stoppingScopes after a failed stopDescendants so retry and new admissions succeed', async () => {
+    const { ctx, parent } = await setup([textResponse('later child')])
+    const rootIdle = Promise.withResolvers<undefined>()
+    let first: Promise<void> | undefined
+    try {
+      first = ctx.subagents.stopDescendants(parent, undefined, rootIdle.promise)
+      expect(subagentManager(ctx)['stoppingScopes'].has(parent)).toBe(true)
+      await expect(ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'caller' }))
+        .rejects.toMatchObject({ code: 'DRAINING' })
+
+      rootIdle.reject(new Error('transient idle failure'))
+      const firstOutcome = await Promise.allSettled([first])
+      const rejected = firstOutcome[0]
+      expect(rejected.status).toBe('rejected')
+      if (rejected.status !== 'rejected' || !(rejected.reason instanceof AggregateError)) {
+        throw new Error('stopDescendants did not reject with AggregateError')
+      }
+      expect(rejected.reason.errors).toEqual(expect.arrayContaining([
+        expect.objectContaining({ message: 'transient idle failure' }),
+      ]))
+      expect(subagentManager(ctx)['stoppingScopes'].has(parent)).toBe(false)
+
+      const second = ctx.subagents.stopDescendants(parent)
+      expect(second).not.toBe(first)
+      await expect(second).resolves.toBeUndefined()
+
+      const later = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'caller' })
+      await expect(later.result).resolves.toMatchObject({ stopReason: 'completed' })
+    } finally {
+      rootIdle.resolve(undefined)
+      if (first !== undefined) await Promise.allSettled([first])
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('stops a parent forest without discarding child user input or closing later delegation', async () => {
+    const releaseChild = Promise.withResolvers<undefined>()
+    const releaseGrandchild = Promise.withResolvers<undefined>()
+    const releaseSibling = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([
+      { chunks: textResponse('child'), gate: releaseChild.promise },
+      { chunks: textResponse('sibling'), gate: releaseSibling.promise },
+      { chunks: textResponse('grandchild'), gate: releaseGrandchild.promise },
+      { chunks: textResponse('new child') },
+    ])
+    const { ctx, parent } = await setupWith(adapter)
+    try {
+      const siblingHandle = await ctx.agents.create({
+        sessionId: SessionId('stop-sibling'),
+        meta: { parentSession: parent.id },
+        agentOptions: { provider: 'mock', model: 'mock' },
+      })
+      const siblingParent = siblingHandle.agent
+      const started = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'parent' })
+      const sibling = await ctx.subagents.startActivation({ ...startSpec(siblingParent), delivery: 'parent' })
+      await vi.waitFor(() => { expect(adapter.requests).toHaveLength(2) })
+      const child = ctx.agents.get(started.childId)!
+      const siblingChild = ctx.agents.get(sibling.childId)!
+      const grandchild = await ctx.subagents.startActivation({ ...startSpec(child), delivery: 'parent' })
+      await vi.waitFor(() => { expect(adapter.requests).toHaveLength(3) })
+      const grandchildAgent = ctx.agents.get(grandchild.childId)!
+      const queuedChild = createUserMessage({ content: message('child user input'), source: { kind: 'user' } })
+      const queuedGrandchild = createUserMessage({ content: message('grandchild user input'), source: { kind: 'user' } })
+      child.followup(queuedChild)
+      grandchildAgent.followup(queuedGrandchild)
+
+      const stopping = (ctx.subagents as SubagentRuntime & {
+        stopDescendants(parent: Agent): Promise<void>
+      }).stopDescendants(parent)
+      releaseChild.resolve(undefined)
+      releaseGrandchild.resolve(undefined)
+      await stopping
+
+      expect(child.status).toBe('idle')
+      expect(grandchildAgent.status).toBe('idle')
+      expect(child.inbox.nextTurn.map(item => item.id)).toContain(queuedChild.id)
+      expect(grandchildAgent.inbox.nextTurn.map(item => item.id)).toContain(queuedGrandchild.id)
+      expect(ctx.agents.get(sibling.childId)).toBe(siblingChild)
+      expect(siblingChild.status).toBe('running')
+      const later = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'caller' })
+      await later.result
+    } finally {
+      releaseChild.resolve(undefined)
+      releaseGrandchild.resolve(undefined)
+      releaseSibling.resolve(undefined)
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('waits for a pre-materialization start to roll back before reopening the parent', async () => {
+    const entered = Promise.withResolvers<undefined>()
+    const release = Promise.withResolvers<undefined>()
+    const { ctx, parent } = await setup([textResponse('later child')])
+    const unregister = ctx.subagents.registerProvider({
+      name: 'delayed-stop-test',
+      capabilities: { agentOptions: true, agentPreset: true, outputSchema: true, depthLimit: true },
+      inheritsParentContext: false,
+      async prepareContinuable() {
+        entered.resolve(undefined)
+        await release.promise
+        return {}
+      },
+    })
+    try {
+      const starting = ctx.subagents.startActivation({ ...startSpec(parent, 'delayed-stop-test'), delivery: 'caller' })
+      void starting.catch(() => undefined)
+      await entered.promise
+      let settled = false
+      const stopping = (ctx.subagents as SubagentRuntime & {
+        stopDescendants(parent: Agent): Promise<void>
+      }).stopDescendants(parent).then(() => { settled = true })
+      await Promise.resolve()
+      expect(settled).toBe(false)
+      release.resolve(undefined)
+      await expect(starting).rejects.toThrow()
+      await stopping
+      const later = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'caller' })
+      await later.result
+    } finally {
+      release.resolve(undefined)
+      unregister()
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('aborts the current turn durably, parks accepted follow-ups, and settles after direct Agent followup', async () => {
     const releaseFirst = Promise.withResolvers<undefined>()
     const adapter = new GatedAdapter([

@@ -157,7 +157,10 @@ export interface WorkflowResultInfo {
   agentsStarted: number
   /** Observations at script settlement, or absent when unavailable. */
   agentActivity?: WorkflowAgentActivity
-  /** Ordinary stage failures converted to `null` before settlement; zero means none observed, absence means unavailable (see {@link WorkflowResult.stageFailures}). */
+  /**
+   * Ordinary stage failures converted to `null` before settlement.
+   * Zero means none observed. See {@link WorkflowResult.stageFailures} for an absent count.
+   */
   stageFailures?: number
   /** Host-observed cleanup failures, or absent when unavailable. */
   cleanupFailures?: number

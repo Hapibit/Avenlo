@@ -233,7 +233,7 @@ export class TokenMeter extends Service {
       // Contiguous session seqs index the durable log; existing Session history read, migration deferred.
       // oxlint-disable-next-line typescript/no-non-null-assertion, typescript/no-deprecated
       const event = session.eventAt(SessionSeq(state.consumedEvents))!
-      this._foldEvent(state, event)
+      this._foldEvent(state, event, session)
       state.consumedEvents = SessionLogOffset(state.consumedEvents + 1)
     }
     return state
@@ -244,7 +244,7 @@ export class TokenMeter extends Service {
    * mutating replay state, so a malformed event remains unread on every
    * retry instead of half-applying.
    */
-  private _foldEvent(state: ReplayState, event: SessionEvent): void {
+  private _foldEvent(state: ReplayState, event: SessionEvent, session: Session): void {
     let nextHeader = state.header
     let nextStepStart = state.stepStart
     let nextAnchor = state.anchor
@@ -286,7 +286,10 @@ export class TokenMeter extends Service {
     }
 
     const plan = isSurfaceEvent(event)
-      ? planSurfaceTokens(state.surface, event)
+      ? planSurfaceTokens(state.surface, event, {
+        origin: session.header.origin,
+        inheritedEventCount: session.inheritedEventCount,
+      })
       : undefined
 
     if (event.type === 'assistant/message') {

@@ -40,6 +40,14 @@ export const remoteDefaultResponses: RemoteTable = {
     // ui-settings-account bonus notice read and acknowledgement at signing in.
     'account/getUnnotifiedBonuses': ok(null),
     'account/ackBonusNotified': ok(true),
+    // Avenlo: ui-avenlo-pet reads companion mood/vitals snapshot on boot (`ok({})` keeps all fields safely optional).
+    'avenloCompanion/globalCurrent': ok({}),
+    // Avenlo: ui-avenlo-pet reads bodyOverview on boot.
+    'avenloCompanion/bodyOverview': ok({ simulated: true, state: [] }),
+    // Avenlo: ui-settings-models loads registered LLM providers during API-key-only boot onboarding.
+    'llm/listProviders': ok([]),
+    // Avenlo: ui-settings-models loads configurable LLM providers during API-key-only boot onboarding.
+    'llm/listConfigurableProviders': ok([]),
   },
   // Stream endpoints the roster opens later than boot; declared so a spec that forgets the script gets a stream miss.
   streams: [
@@ -55,5 +63,13 @@ export const remoteDefaultResponses: RemoteTable = {
     'workspace/follow': openStream([{ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } }]),
     // api-remote-access client `mountAccess`: the owner's access snapshot, then open.
     'remoteAccess/follow': openStream([{ type: 'baseline', owner: true }]),
+    // ui-avenlo-pet client `mountPetUi`: watches registered desktop pet entries at startup.
+    'avenloPet/watchPets': openStream([{ revision: 1, pets: [] }]),
+    // ui-avenlo-pet also watches the default Companion's initial expression state.
+    'avenloCompanion/watchExpression': openStream([{ silent: false, moodLabel: '平静' }]),
+    // Avenlo: ui-avenlo-pet watches companion ambient activity on boot.
+    'avenloCompanion/watchAmbient': openStream([{ simulated: true, activity: '', location: '', start: '', end: '', resting: 'awake', duePromises: [], timeline: [], summary: '' }]),
+    // Avenlo: ui-avenlo-memory and ui-avenlo-pet watch companion settings revisions on boot.
+    'avenloCompanion/watchSettingsChanges': openStream([]),
   },
 }

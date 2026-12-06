@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Plan mode asks an agent to explore and design before execution, then presents the finished plan for your approval. Enter it with `/plan`, optionally with a message or ordered image and file attachments; leave with `/plan off`, approve the review to continue, or return feedback for more planning. During planning, tools without a proven read-only declaration are denied unless their registered definition proves an allowed user interaction; arbitrary PTC programs and arbitrary or external delegation are also denied, while delegation through a registered trusted in-process provider without an independent preset may continue. Sandbox and approval policies remain independent. The active state survives session resume and forks.
+Plan mode has an agent explore and design before acting, then submit the finished plan for your approval. Enter with `/plan` (optionally with text or ordered image and file attachments); leave with `/plan off`, approve to continue, or return feedback to keep planning. While planning, tools without a proven read-only or allowed user-interaction declaration are denied, as are arbitrary PTC programs and arbitrary or external delegation; delegation via a registered trusted in-process provider without an independent preset may continue. Sandbox and approval policies apply independently, and active plan state survives session resume and forks.
 
 ## Table of Contents
 

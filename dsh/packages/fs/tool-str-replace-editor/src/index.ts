@@ -428,6 +428,7 @@ function registerStrReplaceEditor(ctx: Context, config: ResolvedConfig): void {
   const policy = new MutationPolicy(ctx)
   ctx.tools.register(defineTool({
     name: 'str_replace_editor',
+    planAccess: args => args.command === 'view' ? 'read' : undefined,
     description: config.description,
     parameters: {
       command: {

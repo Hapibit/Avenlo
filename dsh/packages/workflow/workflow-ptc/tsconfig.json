@@ -30,7 +30,13 @@
       "path": "../../core/session"
     },
     {
+      "path": "../../core/scope"
+    },
+    {
       "path": "../../subagent/subagent"
+    },
+    {
+      "path": "../../subagent/tool-subagent"
     },
     {
       "path": "../../core/tools"

@@ -38,10 +38,21 @@ async function projectedContext(): Promise<Context> {
   return ctx
 }
 
-/** Read the model-visible delegation paragraphs, excluding empty sections. */
+const DELEGATION_SECTIONS = new Set(['tool:subagent', 'tool:subagent_fork', 'tool:other_delegate'])
+
+/** Read the tested delegation sections, excluding empty text. */
 async function delegationGuidance(ctx: Context, agent?: Agent): Promise<string[]> {
   const assembly = await ctx.systemPrompt.assemble(agent === undefined ? undefined : assembleContextFor(agent))
-  return assembly.sections.map(section => section.text).filter(text => text.startsWith('Start independent delegations'))
+  return assembly.sections
+    .filter(section => DELEGATION_SECTIONS.has(section.name) && section.text.length > 0)
+    .map(section => section.text)
+}
+
+/** Build the independent expected text for an explicitly supplied tool list. */
+function expectedDelegationGuidance(names: string): string {
+  return `Start independent delegations with ${names} only when the current task and applicable policies permit delegation and the work is suitable.`
+    + ' Send independent tasks together in one assistant message, continue independent authorized work while they run, '
+    + 'and verify returned evidence before using the results.'
 }
 
 /**
@@ -379,23 +390,15 @@ describe('dsh-tool-subagent', () => {
     expect(await delegationGuidance(ctx)).toEqual([])
 
     const forkProvider = await mock.mountScriptedProvider(ctx, { name: 'fork', inheritsParentContext: true })
-    expect(await delegationGuidance(ctx)).toEqual([
-      'Start independent delegations with `subagent_fork` together in one assistant message and continue useful work while they run.',
-    ])
+    expect(await delegationGuidance(ctx)).toEqual([expectedDelegationGuidance('`subagent_fork`')])
     await mock.mountScriptedProvider(ctx, { name: 'spawn' })
-    expect(await delegationGuidance(ctx)).toEqual([
-      'Start independent delegations with `subagent` or `subagent_fork` together in one assistant message and continue useful work while they run.',
-    ])
+    expect(await delegationGuidance(ctx)).toEqual([expectedDelegationGuidance('`subagent` or `subagent_fork`')])
 
     await forkProvider.dispose()
-    expect(await delegationGuidance(ctx)).toEqual([
-      'Start independent delegations with `subagent` together in one assistant message and continue useful work while they run.',
-    ])
+    expect(await delegationGuidance(ctx)).toEqual([expectedDelegationGuidance('`subagent`')])
     await mock.mountScriptedProvider(ctx, { name: 'fork', inheritsParentContext: true })
     await spawnTool.dispose()
-    expect(await delegationGuidance(ctx)).toEqual([
-      'Start independent delegations with `subagent_fork` together in one assistant message and continue useful work while they run.',
-    ])
+    expect(await delegationGuidance(ctx)).toEqual([expectedDelegationGuidance('`subagent_fork`')])
     await forkTool.dispose()
     expect(await delegationGuidance(ctx)).toEqual([])
   })
@@ -407,21 +410,13 @@ describe('dsh-tool-subagent', () => {
     const parent = (await ctx.agents.create({ sessionId: SessionId('guidance-parent') })).agent
     const peer = (await ctx.agents.create({ sessionId: SessionId('guidance-peer') })).agent
     const showSpawn = parent.ctx.tools.restrict({ deny: ['subagent'] })
-    expect(await delegationGuidance(ctx, parent)).toEqual([
-      'Start independent delegations with `subagent_fork` together in one assistant message and continue useful work while they run.',
-    ])
-    expect(await delegationGuidance(ctx, peer)).toEqual([
-      'Start independent delegations with `subagent` or `subagent_fork` together in one assistant message and continue useful work while they run.',
-    ])
-    expect(await delegationGuidance(unrelated)).toEqual([
-      'Start independent delegations with `other_delegate` together in one assistant message and continue useful work while they run.',
-    ])
+    expect(await delegationGuidance(ctx, parent)).toEqual([expectedDelegationGuidance('`subagent_fork`')])
+    expect(await delegationGuidance(ctx, peer)).toEqual([expectedDelegationGuidance('`subagent` or `subagent_fork`')])
+    expect(await delegationGuidance(unrelated)).toEqual([expectedDelegationGuidance('`other_delegate`')])
     showSpawn()
 
     const scoped = await parent.ctx.plugin(tool, { provider: 'mock', toolName: 'subagent' })
-    expect(await delegationGuidance(ctx, parent)).toEqual([
-      'Start independent delegations with `subagent` or `subagent_fork` together in one assistant message and continue useful work while they run.',
-    ])
+    expect(await delegationGuidance(ctx, parent)).toEqual([expectedDelegationGuidance('`subagent` or `subagent_fork`')])
     await scoped.dispose()
     parent.ctx.tools.restrict({ deny: ['subagent', 'subagent_fork'] })
     expect(await delegationGuidance(ctx, parent)).toEqual([])
@@ -499,7 +494,9 @@ describe('dsh-tool-subagent', () => {
     const schema = ctx.tools.schemas().find(s => s.name === 'subagent')!
     expect(schema.description).toContain('works in its own context')
     const props = (schema.parameters as { properties: Record<string, { description: string }> }).properties
-    expect(props['prompt']!.description).toContain('include everything it needs')
+    expect(props['prompt']!.description).toBe(
+      'The complete, self-contained task for the subagent. It does not share this conversation\'s context, so include the task objective, necessary facts, current constraints and corrections, task boundaries, and expected results and evidence.',
+    )
   })
 
   it('derives inherited-context wording from a seeded-conversation provider', async () => {
@@ -512,7 +509,10 @@ describe('dsh-tool-subagent', () => {
     expect(schema.description).not.toContain('does not see this conversation')
     expect(schema.description).not.toContain('can prevent provider-side reuse of the inherited conversation prefix')
     const props = (schema.parameters as { properties: Record<string, { description: string }> }).properties
-    expect(props['prompt']!.description).toContain('completed turns')
+    expect(schema.description).toContain('completed turns so far (it does not see the current in-flight turn)')
+    expect(props['prompt']!.description).toBe(
+      'The task for the subagent. It already sees this conversation\'s completed turns, but not the current in-flight turn. Explicitly include this turn\'s requirements and corrections, task boundaries, and expected results and evidence; refer to completed turns for facts already available there.',
+    )
   })
 
   it('skips provider startup for an already-aborted signal', async () => {
@@ -719,7 +719,7 @@ describe('dsh-tool-subagent local activation', () => {
     expect(properties.run_in_background).toBeUndefined()
     const assembly = await ctx.systemPrompt.assemble(assembleContextFor(parent))
     const guidance = assembly.sections.find(section => section.name === 'tool:subagent')
-    expect(guidance?.text).toBe('Start independent delegations with `subagent` together in one assistant message and continue useful work while they run.')
+    expect(guidance?.text).toBe(expectedDelegationGuidance('`subagent`'))
 
     const started = await callSubagent(
       ctx,

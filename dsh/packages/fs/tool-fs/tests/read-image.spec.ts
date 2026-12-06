@@ -213,6 +213,7 @@ describe('read_image happy path', () => {
   it('commits the bytes durably and renders the envelope beside an image block', async () => {
     await writeFile(join(dir, 'red.png'), PNG_1X1)
     const ctx = await setup()
+    expect(ctx.tools.get('read_image')?.planAccess).toBe('read')
     const result = await readImage(ctx, { file_path: 'red.png' }, agentOn('vision-model'))
 
     expect(result.isError).toBe(false)

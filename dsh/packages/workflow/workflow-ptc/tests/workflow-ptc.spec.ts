@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import SubagentRuntime from '@deepseek-ai/dsh-subagent'
+import SubagentRuntime, { SubagentError } from '@deepseek-ai/dsh-subagent'
 import type { SubagentCapabilities, SubagentProvider, SubagentResult, SubagentRun, SubagentStartRequest } from '@deepseek-ai/dsh-subagent'
 import type { WorkflowMeta, WorkflowResult, WorkflowResultInfo, WorkflowRun, WorkflowRunInfo } from '@deepseek-ai/dsh-workflow'
 import * as ptcEngineModule from '../src/index.ts'
@@ -124,6 +124,7 @@ function text(reply: string): SubagentResult {
 interface SetupOptions {
   persistent?: boolean
   config?: Config
+  subagentConfig?: { maxActiveSubagents?: number; maxDepth?: number }
   reply?: (request: SubagentStartRequest, index: number) => SubagentResult
   manual?: boolean
   disposeDelayMs?: number
@@ -137,7 +138,7 @@ async function setup(options?: SetupOptions) {
   await ctx.plugin(SessionProjectionRegistry)
   await mountPtcRuntime(ctx, 'danger-full-access', options?.persistent ? 'persistent-in-memory' : 'per-call')
   provideWorkingDirectoryFixture(ctx)
-  await ctx.plugin(SubagentRuntime)
+  await ctx.plugin(SubagentRuntime, options?.subagentConfig)
   const provider = new StubProvider(
     'stub',
     options?.manual ? undefined : options?.reply ?? (() => text('stub reply')),
@@ -574,6 +575,107 @@ describe('dsh-workflow-ptc', { timeout: 120_000 }, () => {
       expect(result.value).toMatchObject({ code: 'AGENT_RESULT' })
       expect((result.value as { message: string }).message)
         .toContain('lossless JSON')
+    })
+
+    it('queues parallel agent() calls under maxActiveSubagents = 2 without failing with AGENT_START', async () => {
+      const { ctx, parent, provider } = await setup({ manual: true, subagentConfig: { maxActiveSubagents: 2 } })
+      let limitHits = 0
+      const originalStart = ctx.subagents.startActivation.bind(ctx.subagents)
+      vi.spyOn(ctx.subagents, 'startActivation').mockImplementation(async (spec) => {
+        try {
+          return await originalStart(spec)
+        } catch (error: unknown) {
+          if (error instanceof SubagentError && error.code === 'ACTIVATION_LIMIT_REACHED') limitHits += 1
+          throw error
+        }
+      })
+
+      const handle = ctx.workflowEngine.start({
+        ...scripted(`
+          return await parallel([
+            () => agent('c0'),
+            () => agent('c1'),
+            () => agent('c2'),
+            () => agent('c3'),
+            () => agent('c4'),
+          ])
+        `),
+        parent,
+      })
+
+      try {
+        await waitFor(() => {
+          expect(provider.runs).toHaveLength(2)
+          expect(limitHits).toBeGreaterThanOrEqual(3)
+        })
+        for (let index = 0; index < 5; index += 1) {
+          await waitFor(() => { expect(provider.runs.length).toBeGreaterThan(index) })
+          const prompt = (provider.runs[index]!.request.prompt[0] as { text: string }).text
+          provider.runs[index]!.settle(text(`reply-${prompt}`))
+          expect(provider.runs.filter(run => !run.disposed).length).toBeLessThanOrEqual(2)
+        }
+
+        const result = await handle.result
+        expect(result.stopReason, result.error).toBe('completed')
+        expect(result.agentsStarted).toBe(5)
+        expect(result.value).toEqual(['reply-c0', 'reply-c1', 'reply-c2', 'reply-c3', 'reply-c4'])
+        expect(provider.runs.every(run => run.disposed)).toBe(true)
+      } finally {
+        for (const run of provider.runs) run.settle(text('cleanup'))
+        await handle.dispose()
+      }
+    })
+
+    it('aborts backpressure waiting promptly when AbortSignal fires while slots are held', async () => {
+      const { ctx, parent, provider } = await setup({ manual: true, subagentConfig: { maxActiveSubagents: 2 } })
+      const externalAbort = new AbortController()
+      const cwd = ctx.workingDirectory.get(parent.session)
+      const external1 = await ctx.subagents.startActivation({
+        provider: 'stub',
+        label: 'external-slot-1',
+        delivery: 'caller',
+        signal: externalAbort.signal,
+        request: { cwd, prompt: [{ type: 'text', text: 'ext-1' }], parent },
+      })
+      const external2 = await ctx.subagents.startActivation({
+        provider: 'stub',
+        label: 'external-slot-2',
+        delivery: 'caller',
+        signal: externalAbort.signal,
+        request: { cwd, prompt: [{ type: 'text', text: 'ext-2' }], parent },
+      })
+      let limitHits = 0
+      const originalStart = ctx.subagents.startActivation.bind(ctx.subagents)
+      vi.spyOn(ctx.subagents, 'startActivation').mockImplementation(async (spec) => {
+        try {
+          return await originalStart(spec)
+        } catch (error: unknown) {
+          if (error instanceof SubagentError && error.code === 'ACTIVATION_LIMIT_REACHED') limitHits += 1
+          throw error
+        }
+      })
+
+      const workflowAbort = new AbortController()
+      const handle = ctx.workflowEngine.start({
+        ...scripted("return await parallel([() => agent('queued-1'), () => agent('queued-2')])"),
+        parent,
+        signal: workflowAbort.signal,
+      })
+
+      try {
+        await waitFor(() => { expect(limitHits).toBeGreaterThanOrEqual(2) })
+        workflowAbort.abort('cancelled while queued')
+        const result = await handle.result
+        expect(result.stopReason).toBe('cancelled')
+        expect(provider.runs).toHaveLength(2)
+      } finally {
+        externalAbort.abort()
+        provider.runs[0]?.settle(text('done'))
+        provider.runs[1]?.settle(text('done'))
+        await external1.dispose()
+        await external2.dispose()
+        await handle.dispose()
+      }
     })
 
     it('a child whose dispose() throws synchronously cannot wedge the script (the host acks anyway)', async () => {

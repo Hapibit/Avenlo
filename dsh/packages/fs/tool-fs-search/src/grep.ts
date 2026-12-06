@@ -211,8 +211,9 @@ export function formatGrepMatches(matches: GrepMatch[]): string {
  * @param retained - the retention outcome over every parsed match.
  * @param spillRef - the saved complete-result reference, or `undefined` when unsaved.
  * @returns the model-facing text.
+ * @param readOnly Whether the operation must preserve the existing state.
  */
-export function formatGrepOutput(retained: RetainedItems<GrepMatch>, spillRef: SpillRef | undefined): string {
+export function formatGrepOutput(retained: RetainedItems<GrepMatch>, spillRef: SpillRef | undefined, readOnly = false): string {
   const header = retained.truncated
     ? `Found ${retained.kept} of ${retained.seen} matches`
     : `Found ${retained.seen} ${matchNoun(retained.seen)}`
@@ -220,14 +221,16 @@ export function formatGrepOutput(retained: RetainedItems<GrepMatch>, spillRef: S
   if (!retained.truncated) return `${header}\n\n${body}`
   const recovery = spillRef !== undefined
     ? `Full grep result stored at: ${spillRef.locator}. ${spillRef.retrievalHint}`
-    : 'The complete result could not be saved; narrow pattern, path, or include to see more.'
+    : readOnly
+      ? 'The complete result was not saved in read-only mode; narrow pattern, path, or include to see more.'
+      : 'The complete result could not be saved; narrow pattern, path, or include to see more.'
   return `${header}\n\n${body}\n\n(${recovery})`
 }
 
 /** Format one already-retained match list for the Native surface. */
-function formatRetainedGrep(retained: RetainedItems<GrepMatch>, spillRef?: SpillRef): string {
+function formatRetainedGrep(retained: RetainedItems<GrepMatch>, spillRef?: SpillRef, readOnly = false): string {
   if (retained.seen === 0) return 'No matches found'
-  return formatGrepOutput(retained, spillRef)
+  return formatGrepOutput(retained, spillRef, readOnly)
 }
 
 /**
@@ -283,6 +286,8 @@ export function applyGrepTool(ctx: Context, caps: GrepToolCaps): void {
 
   const tool = defineTool({
     name: 'grep',
+    planAccess: 'read',
+    isConcurrencySafe: () => true,
     description: 'Search file contents with a ripgrep regular expression. Returns matching lines with line numbers, grouped by file. '
       + `Returns up to ${caps.maxMatches} matches; a larger result reports where the complete match list was saved.`,
     parameters: {
@@ -348,7 +353,8 @@ export function applyGrepTool(ctx: Context, caps: GrepToolCaps): void {
     // The spill artifact holds the COMPLETE result: preview each line, but keep
     // every match (no inline cap), so the recovery file is the full search.
     const previewedAll = matches.map(match => ({ ...match, line: previewLine(match.line, caps.maxLineBytes) }))
-    const spillRef = await trySaveFormattedResult(
+    const readOnly = ctx.tools.isReadOnly(exec)
+    const spillRef = readOnly ? undefined : await trySaveFormattedResult(
       ctx,
       exec,
       'grep-results.txt',
@@ -358,7 +364,7 @@ export function applyGrepTool(ctx: Context, caps: GrepToolCaps): void {
       kind: 'accept',
       content: [{
         type: 'text',
-        text: formatRetainedGrep(retainGrepMatches(matches, caps.maxMatches, caps.maxLineBytes), spillRef),
+        text: formatRetainedGrep(retainGrepMatches(matches, caps.maxMatches, caps.maxLineBytes), spillRef, readOnly),
       }],
       ...decision.additionalContexts !== undefined ? { additionalContexts: decision.additionalContexts } : {},
     }

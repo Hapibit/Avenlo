@@ -224,8 +224,8 @@ export class CordisCatalogProjector {
           entries.push({
             name: event.name,
             scope: event.name.split('/')[0] ?? event.name,
-            signature: event.text,
-            jsDoc: event.jsDoc ?? '',
+            signature: event.text.replaceAll('\r\n', '\n'),
+            jsDoc: (event.jsDoc ?? '').replaceAll('\r\n', '\n'),
             mode,
             doc: parsed.doc,
             source,
@@ -297,7 +297,11 @@ export class CordisCatalogProjector {
         if (parsed.deprecated) continue
         if (member.kind === 'property') {
           if (member.jsDoc === undefined) continue
-          methods.push({ kind: 'property', signature: member.text, jsDoc: member.jsDoc })
+          methods.push({
+            kind: 'property',
+            signature: member.text.replaceAll('\r\n', '\n'),
+            jsDoc: member.jsDoc.replaceAll('\r\n', '\n'),
+          })
           continue
         }
         if (member.kind !== 'method') continue
@@ -305,7 +309,11 @@ export class CordisCatalogProjector {
         if (this.face.face === 'host') {
           checkTypeLinks(where, signatureTypeNames(this.renderer, member.signature), this.policy, typeLinkViolations)
         }
-        methods.push({ kind: 'method', signature: member.text, jsDoc: member.jsDoc ?? '' })
+        methods.push({
+          kind: 'method',
+          signature: member.text.replaceAll('\r\n', '\n'),
+          jsDoc: (member.jsDoc ?? '').replaceAll('\r\n', '\n'),
+        })
         if (member.jsDoc === undefined) {
           violations.push(`${where} has no JSDoc.`)
           continue
@@ -344,11 +352,12 @@ export class CordisCatalogProjector {
         ambiguous.add(declaration.name)
         continue
       }
+      const normalizedText = declaration.text.replaceAll('\r\n', '\n')
       declarations.set(
         declaration.name,
-        declaration.text.length > maxDeclarationChars
-          ? `${declaration.text.slice(0, maxDeclarationChars)} /* …truncated — full shape in source */`
-          : declaration.text,
+        normalizedText.length > maxDeclarationChars
+          ? `${normalizedText.slice(0, maxDeclarationChars)} /* …truncated — full shape in source */`
+          : normalizedText,
       )
     }
     for (const name of ambiguous) declarations.delete(name)

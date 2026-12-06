@@ -187,3 +187,54 @@ it('retains required cwd in the first request after proactive compaction with op
     await rm(root, { recursive: true, force: true })
   }
 })
+
+it('omits avenlo-memory recall events from the summarizer input while still shadowing them', async () => {
+  const RECALLED_SENTINEL = 'avenlo-recalled-memory-sentinel-7c2e'
+  const ctx = new Context()
+  try {
+    await mountAgentLoopTestDependencies(ctx, {
+      systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false },
+    })
+    await ctx.plugin(TokenMeter)
+    const adapter = new TextOnlyAdapter()
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const compact = new BasicCompaction(ctx, { auto: false, maxTokens: 32 })
+    const harness = await mountAgentLoopTestHarness(ctx)
+    const agent = await harness.create(SessionId('compaction-memory-recall'), { provider: 'mock', model: 'mock' })
+
+    agent.followup(createUserMessage({
+      content: [{ type: 'text', text: `<recalled_memory>${RECALLED_SENTINEL}</recalled_memory>` }],
+      source: { kind: 'avenlo-memory', form: 'recall', sessionId: agent.session.id } as never,
+    }))
+    await agent.whenIdle()
+
+    for (const label of ['first', 'second', 'third']) {
+      agent.followup(createUserMessage({
+        content: [{ type: 'text', text: `${label} ordinary history ${'context '.repeat(40)}` }],
+        source: { kind: 'user' },
+      }))
+      await agent.whenIdle()
+    }
+
+    const recalled = agent.session.snapshotEvents()
+      .find(event => event.type === 'user/message' && event.data.source.kind === 'avenlo-memory')
+    expect(recalled).toBeDefined()
+
+    const result = await compact.compactNow(agent, new AbortController().signal)
+    expect(result).not.toBeNull()
+    if (recalled !== undefined) {
+      expect(result?.shadowedSeqs).toContain(recalled.seq)
+    }
+
+    expect(adapter.summaries).toHaveLength(1)
+    const summaryRequest = adapter.summaries[0]
+    expect(summaryRequest).toBeDefined()
+    if (summaryRequest !== undefined) {
+      expect(requestText(summaryRequest)).not.toContain(RECALLED_SENTINEL)
+      expect(requestText(summaryRequest)).toContain('first ordinary history')
+      expect(summaryRequest.messages.some(message => (message.source as { readonly kind?: string } | undefined)?.kind === 'avenlo-memory')).toBe(false)
+    }
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})

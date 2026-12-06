@@ -17,6 +17,13 @@ import type { CommandId } from '@deepseek-ai/dsh-commands/brand'
 // Type-only: makes the optional sibling service available to `ctx.get()`.
 import type {} from '@deepseek-ai/dsh-compaction-tool-result-pruner'
 import {
+  DEFAULT_PROACTIVE_FOLD_CONFIG,
+  selectProactiveFoldRange,
+  type CompactionFoldMode,
+  type ProactiveFoldConfig,
+  type ProactiveFoldSelection,
+} from './agent-fold.ts'
+import {
   resolveCompactSpec,
   resolveConfig,
   resolveTargetPolicy,
@@ -35,6 +42,19 @@ import type {
   ResolvedConfig,
 } from './types.ts'
 
+export {
+  DEFAULT_PROACTIVE_FOLD_CONFIG,
+  detectSubtaskSpans,
+  selectProactiveFoldRange,
+} from './agent-fold.ts'
+export type {
+  CompactionFoldMode,
+  ProactiveFoldConfig,
+  ProactiveFoldSelection,
+  ResolvedProactiveFoldConfig,
+  SelectProactiveFoldOptions,
+  SubtaskSpan,
+} from './agent-fold.ts'
 export type {
   BasicCompactionConfig,
   CompactionPolicyConfig,
@@ -102,6 +122,30 @@ const modelPolicy: z<ModelCompactPolicyConfig> = z.object({
   maxOverflowRetries: maxOverflowRetriesSchema,
 })
 
+const proactiveFoldSchema: z<ProactiveFoldConfig> = z.object({
+  enabled: z.boolean(),
+  triggerRatio: z.number(),
+  minSpanTokens: z.number().step(1).min(1),
+  minToolCalls: z.number().step(1).min(0),
+  retainRecentSubtasks: z.number().step(1).min(1),
+})
+
+/** Options for explicit subtask-granularity folding via {@link BasicCompactionEngine.foldCompletedSubtask}. */
+export interface FoldCompletedSubtaskOptions {
+  /** Override folding granularity (`'granular'` or `'deep'`); auto-selected when omitted. */
+  readonly mode?: CompactionFoldMode
+  /** Minimum route-priced tokens for a completed span to qualify. */
+  readonly minSpanTokens?: number
+  /** Minimum tool calls for single-span granular folding. */
+  readonly minToolCalls?: number
+  /** Number of most recent subtask spans kept verbatim (at least `1`). */
+  readonly retainRecentSubtasks?: number
+  /** Recent verbatim tail token budget (defaults to `0` so `retainRecentSubtasks` governs explicit folds). */
+  readonly retainTokens?: number
+  /** Optional initiating command id when running on an idle session. */
+  readonly sourceCommandId?: CommandId
+}
+
 /**
  * Dependency-light compaction backend using `ctx.tokenMeter` for pressure,
  * retention, cited source events, and summary-convergence pricing.
@@ -125,6 +169,7 @@ export class BasicCompactionEngine extends CompactionEngine {
     maxOverflowRetries: maxOverflowRetriesSchema,
     modelPolicies: z.array(modelPolicy),
     auto: z.boolean(),
+    proactiveFold: proactiveFoldSchema,
   })
 
   /** Resolved and validated compaction configuration. */
@@ -133,6 +178,7 @@ export class BasicCompactionEngine extends CompactionEngine {
   private readonly warnedPressureConfigTargets = new Set<string>()
   private readonly overflowRetries = new WeakMap<Agent, number>()
   private readonly overflowAgents = new WeakMap<Session, Agent>()
+  private readonly skippedProactiveSpans = new WeakMap<Session, Set<string>>()
 
   constructor(ctx: Context, config: BasicCompactionConfig = {}) {
     super(ctx)
@@ -316,7 +362,51 @@ export class BasicCompactionEngine extends CompactionEngine {
       info.context.contextWindow,
       reservedCompletionTokens(agent, info.defaultMaxTokens),
     )
-    if (measurement.totalTokens < spec.thresholdTokens) return null
+    if (measurement.totalTokens < spec.thresholdTokens) {
+      const proactive = this.config.proactiveFold
+      if (proactive === undefined || !proactive.enabled) return null
+      const proactiveThreshold = Math.floor(spec.thresholdTokens * proactive.triggerRatio)
+      if (measurement.totalTokens < proactiveThreshold) return null
+      // Run zero-cost tool-result pruning before paying an auxiliary LLM call for proactive AgentFold.
+      if (prune !== undefined) {
+        prune.pruneSession(agent.session)
+        measurement = meter.measure(agent.session)
+        if (measurement.totalTokens < proactiveThreshold) return null
+      }
+      const selection = selectProactiveFoldRange(agent.session, measurement, {
+        // AgentFold protects active recent context by subtask boundary (`retainRecentSubtasks`)
+        // so a short new user turn can immediately fold the heavy completed subtask before it.
+        retainTokens: 0,
+        minSpanTokens: proactive.minSpanTokens,
+        minToolCalls: proactive.minToolCalls,
+        retainRecentSubtasks: proactive.retainRecentSubtasks,
+      })
+      if (selection === null) return null
+      const skipKey = `${selection.start}:${selection.end}:${agent.session.surface.replaceGeneration}`
+      const skipped = this.skippedProactiveSpans.get(agent.session)
+      if (skipped?.has(skipKey) === true) return null
+      try {
+        const folded = await compactSurfaceRegion(
+          this.regionDependencies(),
+          agent.session,
+          selection.start,
+          selection.end,
+          agent,
+          { owner: 'current-turn', stability: 'whole-surface', foldMode: selection.mode },
+          signal,
+        )
+        this.skippedProactiveSpans.delete(agent.session)
+        return folded
+      } catch (proactiveError: unknown) {
+        if (signal.aborted) throw proactiveError
+        const bucket = skipped ?? new Set<string>()
+        bucket.add(skipKey)
+        this.skippedProactiveSpans.set(agent.session, bucket)
+        const reason = proactiveError instanceof Error ? proactiveError.message : String(proactiveError)
+        this.ctx.logger.warn(`proactive subtask fold skipped below threshold: ${reason}`)
+        return null
+      }
+    }
 
     // Once pressure qualifies, land the model-free pass before choosing a
     // summary range, then remeasure through the singleton replay fold.
@@ -432,6 +522,95 @@ export class BasicCompactionEngine extends CompactionEngine {
         { cause: error },
       )
     }
+  }
+
+  /**
+   * Proactively fold one completed heavy subtask span (`granular`) or consolidate earlier
+   * completed subtasks (`deep`) using AgentFold boundary selection, working both inside an
+   * open turn and on an idle session.
+   * @param agent - Target agent whose surface is inspected and folded.
+   * @param signal - Cancellation signal forwarded to summarization.
+   * @param options - Optional thresholds, mode override, and command id.
+   * @returns Committed compaction result, or `null` when no eligible completed subtask exists.
+   */
+  async foldCompletedSubtask(
+    agent: Agent,
+    signal: AbortSignal,
+    options: FoldCompletedSubtaskOptions = {},
+  ): Promise<CompactionResult | null> {
+    signal.throwIfAborted()
+    const base = this.config.proactiveFold ?? DEFAULT_PROACTIVE_FOLD_CONFIG
+    const selectFromCurrent = (): ProactiveFoldSelection | null => selectProactiveFoldRange(
+      agent.session,
+      this.ctx.tokenMeter.measure(agent.session),
+      {
+        retainTokens: options.retainTokens ?? 0,
+        minSpanTokens: options.minSpanTokens ?? base.minSpanTokens,
+        minToolCalls: options.minToolCalls ?? base.minToolCalls,
+        retainRecentSubtasks: options.retainRecentSubtasks ?? base.retainRecentSubtasks,
+        ...options.mode === undefined ? {} : { preferredMode: options.mode },
+      },
+    )
+
+    if (agent.status === 'idle') {
+      let running: Promise<CompactionResult | null>
+      try {
+        running = agent.runMaintenance(async (agentSignal) => {
+          const operationSignal = AbortSignal.any([agentSignal, signal])
+          try {
+            operationSignal.throwIfAborted()
+            const selection = selectFromCurrent()
+            if (selection === null) return null
+            return await compactSurfaceRegion(
+              this.regionDependencies(),
+              agent.session,
+              selection.start,
+              selection.end,
+              agent,
+              {
+                owner: null,
+                stability: 'selected-span',
+                foldMode: selection.mode,
+                ...options.sourceCommandId === undefined ? {} : { sourceCommandId: options.sourceCommandId },
+                flush: async () => {
+                  await this.ctx.sessions.flush(agent.session)
+                },
+              },
+              operationSignal,
+            )
+          } catch (error: unknown) {
+            if (agentSignal.aborted && operationSignal.reason === agentSignal.reason) {
+              throw new ManualCompactionError(
+                'cancelled',
+                'subtask compaction was cancelled',
+                { cause: error },
+              )
+            }
+            operationSignal.throwIfAborted()
+            throw error
+          }
+        })
+      } catch (error: unknown) {
+        throw new ManualCompactionError(
+          'busy',
+          'idle subtask folding requires an idle agent with no waking queued work',
+          { cause: error },
+        )
+      }
+      return await running
+    }
+
+    const selection = selectFromCurrent()
+    if (selection === null) return null
+    return compactSurfaceRegion(
+      this.regionDependencies(),
+      agent.session,
+      selection.start,
+      selection.end,
+      agent,
+      { owner: 'current-turn', stability: 'whole-surface', foldMode: selection.mode },
+      signal,
+    )
   }
 
   /** Bind the effective token meter and dynamically dispatched summarizer hook. */

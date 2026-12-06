@@ -22,7 +22,7 @@ export interface Config {
   /** Deployment thinking policy; `disabled` limits every conversation request to `off`. */
   thinking: Volatile<'enabled' | 'disabled' | undefined>
   /** Default thinking effort (default `high`); `off` disables thinking per request. */
-  reasoningEffort: Volatile<'off' | 'low' | 'high' | 'max' | undefined>
+  reasoningEffort: Volatile<'off' | 'low' | 'high' | 'xhigh' | 'max' | undefined>
   /** Default per-request output cap (default 256,000); a model's own cap and explicit request values win. */
   maxTokens: Volatile<number>
   /** Positive context capacity used when the selected model has no exact value (default 1,000,000). */
@@ -92,7 +92,7 @@ const catalogModel: z<DeepSeekCatalogModel> = z.object({
 export const deepSeekConfigFields = {
   baseURL: z.string().volatile(),
   thinking: z.union(['enabled', 'disabled']).volatile(),
-  reasoningEffort: z.union(['off', 'low', 'high', 'max']).volatile(),
+  reasoningEffort: z.union(['off', 'low', 'high', 'xhigh', 'max']).volatile(),
   maxTokens: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).default(DEFAULT_MAX_TOKENS).volatile(),
   defaultContextWindow: z.number().step(1).min(1).default(DEFAULT_CONTEXT_WINDOW).volatile(),
   models: z.array(catalogModel).default(DEFAULT_MODELS).volatile(),
@@ -115,8 +115,28 @@ export const Config = z.object(deepSeekConfigFields)
 /** Public API default; the internal endpoint comes from $DEEPSEEK_BASE_URL. */
 export const PUBLIC_BASE_URL = 'https://api.deepseek.com/anthropic'
 
+/** Origin of the public API whose OpenAI-style roots map to the Messages base URL. */
+const OFFICIAL_ORIGIN = new URL(PUBLIC_BASE_URL).origin
+
 /** Environment variable naming this provider's endpoint, honored only from trusted layers. */
 const BASE_URL_ENV = 'DEEPSEEK_BASE_URL'
+
+/**
+ * Rewrite bare OpenAI-style official DeepSeek endpoints (`https://api.deepseek.com`
+ * or `https://api.deepseek.com/v1`) to the official Messages API base URL.
+ * @param raw - raw candidate endpoint URL.
+ * @returns {@link PUBLIC_BASE_URL} for bare official roots, otherwise `raw` unchanged.
+ */
+export function normalizeOfficialBaseURL(raw: string): string {
+  let parsed: URL
+  try { parsed = new URL(raw) }
+  catch { return raw }
+  if (parsed.origin !== OFFICIAL_ORIGIN || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return raw
+  }
+  const path = parsed.pathname.replace(/\/+$/u, '')
+  return path === '' || path === '/v1' ? PUBLIC_BASE_URL : raw
+}
 
 /** Complete protocol settings captured for one request operation. */
 export type ResolvedDeepSeekOptions = DeepSeekConnectionOptions
@@ -308,7 +328,8 @@ export function resolveAdapterOptions(config: Options, environment?: LaunchEnvir
     || fileQuotaCleanupBatch > 1_000) {
     throw new Error('llm-deepseek: fileQuotaCleanupBatch must be an integer from 1 through 1000')
   }
-  const baseURL = config.baseURL ?? environment?.get(BASE_URL_ENV)?.value ?? PUBLIC_BASE_URL
+  const envBaseURL = environment?.get(BASE_URL_ENV)?.value
+  const baseURL = config.baseURL ?? (envBaseURL === undefined ? PUBLIC_BASE_URL : normalizeOfficialBaseURL(envBaseURL))
   const parsed = new URL(baseURL)
   if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash) {
     throw new Error('llm-deepseek: Messages baseURL must be an HTTP(S) root without credentials, query, or fragment')

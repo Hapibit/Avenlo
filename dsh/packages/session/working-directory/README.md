@@ -1,5 +1,5 @@
 ---
-description: "Change one Session’s working directory while existing processes retain theirs. The selected directory survives replay and appears in user context. A missing directory restores the original project when it remains available."
+description: "Change one Session’s working directory while existing processes retain theirs. The selected directory survives replay and appears in user context. A missing directory can restore the original project when permitted."
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Change one Session’s working directory while existing processes retain theirs. The selected directory survives replay and appears in user context. A missing directory restores the original project when it remains available.
+Change one Session’s working directory while existing processes retain theirs. The selected directory survives replay and appears in user context. A missing directory can restore the original project when permitted.
 
 ## Table of Contents
 
@@ -26,6 +26,8 @@ Change one Session’s working directory while existing processes retain theirs.
 ## Use this package
 
 Mount alongside `fs`, `sessionProjections`, and `systemPrompt`. `defaultDirectory` selects an absolute fallback for Sessions without an original directory; omission uses the launch directory. See the [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-working-directory).
+
+Trusted Host policies can deny automatic directory changes through `working-directory/auto-change-denied`. In plan mode an existing default may be used without recording it; an unavailable current directory fails with a reason instead of silently restoring another directory. An explicit user directory change remains available.
 
 ```yaml
 - name: '@deepseek-ai/dsh-working-directory'

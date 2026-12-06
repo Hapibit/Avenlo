@@ -47,6 +47,7 @@ async function agent(ctx: Context, cwd: string): Promise<Agent> {
     cancel() {},
     runMaintenance: task => task(new AbortController().signal),
     whenIdle: () => Promise.resolve(),
+    tryGenerateEphemeral: async () => ({ kind: 'unavailable' as const }),
   }
   await ctx.agents.register(value)
   return value
@@ -92,6 +93,27 @@ async function setup(
 }
 
 describe('tool-str-replace-editor', () => {
+  it('permits only validated view calls under a read-only host guard', async () => {
+    const { ctx, root, owner } = await setup()
+    const file = join(root, 'existing.txt')
+    const newFile = join(root, 'new.txt')
+    await writeFile(file, 'existing content')
+    ctx.tools.guard((execution, definition) => {
+      ctx.tools.markReadOnly(execution)
+      const access = typeof definition?.planAccess === 'function'
+        ? definition.planAccess(execution.arguments)
+        : definition?.planAccess
+      return access === 'read' ? undefined : 'read-only guard denied this operation'
+    })
+
+    expect((await call(ctx, owner, { command: 'view', path: file })).isError).toBe(false)
+    expect((await call(ctx, owner, { command: 'view', path: root })).isError).toBe(false)
+    expect((await call(ctx, owner, { command: 'create', path: newFile, file_text: 'should not exist' })).isError).toBe(true)
+    expect((await call(ctx, owner, { command: 'view', path: file, view_range: 'invalid' })).isError).toBe(true)
+    await expect(readFile(newFile, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(await readFile(file, 'utf8')).toBe('existing content')
+  })
+
   it('registers the standalone schema and configurable description', async () => {
     const { ctx, fiber } = await setup({ description: 'custom editor description' })
     const schema = ctx.tools.schemas()[0]

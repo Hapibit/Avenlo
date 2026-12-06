@@ -9,9 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Provide the shared DeepSeek Messages transport, request configuration, and model capabilities. Compose [API-key](../llm-deepseek-api-key/README.md) or [account](../llm-deepseek-account/README.md) plugins for authentication, model discovery, and provider registration. Valid settings changes affect subsequent calls while in-flight calls retain their configuration. This package can run beside the [pi-ai adapter](../llm-pi-ai/README.md).
-
-`resolveAuth(connection)` returns the provider-owned authentication headers and an optional failure callback bound to that request’s credential. Messages and Files send those headers without selecting a credential mode. Upload reuse is isolated by endpoint and a hash of the authentication headers; raw credentials are not persisted.
+Provide the shared DeepSeek Messages transport, Files upload support, request configuration, and model capabilities alongside [pi-ai](../llm-pi-ai/README.md). Compose [API-key](../llm-deepseek-api-key/README.md) or [account](../llm-deepseek-account/README.md) plugins for authentication, model discovery, and provider registration; `resolveAuth(connection)` supplies request headers without persisting raw credentials, and upload reuse is isolated by endpoint and credential hash. Valid setting updates apply to subsequent calls while in-flight calls retain their configuration. Regular calls invoke registered request extensions and acceptance callbacks; prepared ephemeral calls skip extensions while still using configured authentication and remote endpoints.
 
 ## Table of Contents
 

@@ -461,6 +461,13 @@ describe('tool-web registration', () => {
     expect(ctx.tools.schemas().map(s => s.name)).not.toContain('web_search')
   })
 
+  it('declares read-only plan access', async () => {
+    const { fiber, ctx } = await mountTools()
+    expect(ctx.tools.get('web_search')?.planAccess).toBe('read')
+    expect(ctx.tools.get('web_fetch')?.planAccess).toBe('read')
+    await fiber.dispose()
+  })
+
   it('registers only enabled tools', async () => {
     const { fiber, ctx } = await mountTools({ config: { search: true, fetch: false } })
     const names = ctx.tools.schemas().map(s => s.name)

@@ -6,6 +6,12 @@ import { Config, plainOptions, resolveAdapterOptions } from '@deepseek-ai/dsh-ll
 import type { ResolvedDeepSeekOptions as DeepSeekConnectionOptions } from '@deepseek-ai/dsh-llm-deepseek-api-key'
 import { assemble, chunks, MODEL, options, server } from './helpers.ts'
 
+declare module '@deepseek-ai/dsh-deepseek-llm-api-extensions' {
+  interface DeepSeekLlmApiExtensionMap {
+    prepared_fixture: { fixture: boolean }
+  }
+}
+
 const close: (() => Promise<void>)[] = []
 afterEach(async () => {
   while (close.length) await close.pop()!()
@@ -56,4 +62,48 @@ it('keeps the prepared credential reference and endpoint after configuration cha
   })
   expect(second.requests).toHaveLength(1)
   expect(second.requests[0]).toMatchObject({ path: '/anthropic/v1/messages', headers: { 'x-api-key': 'key-for-SECOND_KEY' } })
+})
+
+
+it('skips request extensions for a prepared ephemeral call', async () => {
+  const http = await endpoint()
+  const connection = resolveAdapterOptions({ baseURL: http.url })
+  let preparedExtensions = 0
+  let accepted = 0
+  const llm = new DeepSeekAdapter({
+    options: () => connection,
+    resolveAuth: () => Promise.resolve({ headers: {} }),
+    resolveUserId: () => '00000000-0000-4000-8000-000000000001' as AnonymousUserId,
+    prepareExtensions: () => {
+      preparedExtensions++
+      return Promise.resolve({ fields: { prepared_fixture: { fixture: true } }, accept: async () => { accepted++ } })
+    },
+  })
+  const prepared = await llm.prepareCall('deepseek-official', MODEL)
+  expect(prepared.streamEphemeral).toBeDefined()
+  await chunks(prepared.streamEphemeral!(options()))
+  expect(preparedExtensions).toBe(0)
+  expect(accepted).toBe(0)
+  expect(http.requests).toHaveLength(1)
+  await chunks(prepared.stream(options()))
+  expect(preparedExtensions).toBe(1)
+  expect(accepted).toBe(1)
+})
+
+
+it('does not update authentication state on an ephemeral 401 but retains normal handling', async () => {
+  const http = await endpoint((response) => { response.writeHead(401); response.end('Unauthorized') })
+  const connection = resolveAdapterOptions({ baseURL: http.url })
+  let rejected = 0
+  const llm = new DeepSeekAdapter({
+    options: () => connection,
+    resolveAuth: () => Promise.resolve({ headers: {}, onRequestError: async (error: unknown) => { rejected++; return error } }),
+    resolveUserId: () => '00000000-0000-4000-8000-000000000001' as AnonymousUserId,
+    prepareExtensions: () => Promise.resolve({ fields: {}, accept: () => Promise.resolve() }),
+  })
+  const prepared = await llm.prepareCall('deepseek-official', MODEL)
+  await expect(chunks(prepared.streamEphemeral!(options()))).rejects.toThrow()
+  expect(rejected).toBe(0)
+  await expect(chunks(prepared.stream(options()))).rejects.toThrow()
+  expect(rejected).toBe(1)
 })

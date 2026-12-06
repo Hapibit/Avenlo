@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-`dsh-goal-round-driver` automatically continues an active goal in the same session while the agent is idle, continuation is armed, and the configured round allowance remains. Each round gives the model another turn toward the objective; only goal rounds that reach model history consume the allowance, and exhaustion records a blocker. The driver has no configuration: the goal defines the round limit, and `dsh-tool-goal` defines when repeated blocking stops continuation. Mount it with `dsh-goal` and `dsh-tool-goal` for unattended multi-round progress; omit it when each step requires human steering.
+`dsh-goal-round-driver` continues an active goal in the same session while the agent is idle, continuation is armed, and the configured round allowance remains. Each admitted non-terminal round needs a current `continue` decision before another automatic round; without one, continuation is disarmed. Only rounds that reach model history consume the allowance; a request to continue at the limit records a blocker. The driver has no configuration: the goal defines the round limit, and `dsh-tool-goal` defines when repeated blocking stops continuation.
 
 ## Table of Contents
 
@@ -50,7 +50,7 @@ With an exact live agent idle, an active armed goal, and remaining capacity, the
 
 ### When continuation stops
 
-A round starts only at whole-agent idle and, when the subagent service is loaded, only after the agent's progressing descendants settle; completion, pause, and blocking suppress continuation; a host-initiated pause also aborts the turn already running, while a model-initiated pause inside its own turn finishes normally. An edit only invalidates an in-flight round through the revision fence, and the driver continues the new revision. The driver also stops on its own when a turn ends on max tokens, a durability write fails, the agent is cancelled, the plugin unloads, or the round cap is exhausted — at the cap it records a blocker with the stable code `round-limit`. Cancellation never auto-restarts a round: a goal whose round was under way is paused at the next idle point, and a cancellation unrelated to a goal attempt only disarms continuation. A round prompt still queued when the agent reaches idle is removed from the inbox, so later human input does not wait behind it; when the cancelled turn belonged to other work, continuation is disarmed rather than paused.
+A round starts only at whole-agent idle and, when the subagent service is loaded, only after the agent's progressing descendants settle. A current `continue` decision permits the next round; `wait`, `yield`, a missing decision, or newer input holds later rounds without cancelling already-running independent work. A host-initiated pause aborts the running turn; a model-initiated pause finishes its own turn. An edit invalidates an in-flight round through the revision fence and does not clear a pending decision. Max tokens, a failed durability write, cancellation, and plugin unload also stop automatic continuation. When a valid continuation reaches the round cap, the driver records blocker code `round-limit`. A queued round left at idle is removed; cancellation of a goal round pauses the goal, while cancellation of unrelated work disarms it.
 
 ### After resume, fork, or unload
 
@@ -69,7 +69,7 @@ This section explains how the driver schedules rounds without races; the observa
 ### Design
 
 - **Reservation, then admission.** At idle the driver reserves `roundsStarted + 1` for the current `{ goalId, revision }`, queues one `<goal_round>` prompt with a goal message source, and only an entered `user/message` increments `roundsStarted`. A reservation rejected as stale does not consume the round number.
-- **Race fences.** The `agent/pre-step` listener verifies the complete claimed record against the current goal both before and after downstream listeners, so a stale, cancelled, or competing prompt is rejected before its step enters. Human work that arrives before a reservation makes automatic work yield until the agent is idle again.
+- **Race fences.** The `agent/pre-step` listener verifies the message identity and complete claimed record against the current goal before and after downstream listeners. A decision binds the live Agent, goal revision, admitted round, and turn; newer input invalidates it. An admitted owner Web prompt can resolve its own pending boundary using the process-local admission proof.
 - **Durability checkpoint.** `goal/changed` creates a durability obligation: before queuing work the driver awaits `ctx.sessions.flush()` and rechecks the goal revision and competing input after the await. A flush failure arriving through `agent/error` disarms continuation before another round can start.
 - **Fail-closed teardown.** Teardown closes admission, disarms every live goal, cancels active work with the `parent` cause, and awaits the driver plus agent quiescence while its event fence remains installed.
 
@@ -127,6 +127,7 @@ These limits define when the driver is a poor fit or needs special care. They ar
 - **Accepted-queue unload race** — Cordis plugin unload is asynchronous. A goal prompt already accepted by the agent inbox can begin and consume its round before unload starts; teardown then cancels the request, disarms the goal, and awaits quiescence. No later round starts.
 - **Round cap, not resource budget** — token, currency, time, and provider quota policies remain independent. Their session events are not attributed to the goal message or mapped into goal blocker codes.
 - **No abnormal auto-retry** — transient provider and persistence failures require a later human-authorized resume rather than an implicit retry policy.
+- **Decision and input limits** — a missed model decision stops later automatic rounds. The hold is not dependency-level scheduling for unstarted work. Web admission identifies an owner-authorized client request, not a physical person; SDK, voice, and pet inputs do not yet provide this proof. Same-process malicious plugins are not isolated by it.
 
 <a id="dev-note"></a>
 ### Dev Note

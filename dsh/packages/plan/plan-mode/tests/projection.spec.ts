@@ -4,8 +4,7 @@ import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import SessionStore from '@deepseek-ai/dsh-session'
-import type { Session } from '@deepseek-ai/dsh-session'
+import SessionStore, { Session, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
@@ -161,5 +160,44 @@ describe('plan projection unit', () => {
       }
     }
     expect(cold.values().plan).toEqual({ active: false, pending: true })
+  })
+
+  it('ignores parent seed plan/mode on subagent forks while preserving user root forks', async () => {
+    const bench = await harness(true)
+    commitPlanMode(bench.session, true, 0)
+    const seed = bench.session.snapshotEvents()
+
+    const subagentFork = Session.create(
+      SessionId('subagent-fork-proj'),
+      seed,
+      {
+        ...bench.session.header,
+        id: SessionId('subagent-fork-proj'),
+        parentSession: bench.session.id,
+        isSeeded: true,
+        origin: 'subagent',
+      },
+      SessionLogOffset(seed.length),
+    )
+    expect(bench.ctx.sessionProjections.snapshot(subagentFork).values.plan).toEqual({
+      active: false,
+      pending: false,
+    })
+
+    const userRootFork = Session.create(
+      SessionId('user-root-fork-proj'),
+      seed,
+      {
+        ...bench.session.header,
+        id: SessionId('user-root-fork-proj'),
+        parentSession: bench.session.id,
+        isSeeded: true,
+      },
+      SessionLogOffset(seed.length),
+    )
+    expect(bench.ctx.sessionProjections.snapshot(userRootFork).values.plan).toEqual({
+      active: true,
+      pending: false,
+    })
   })
 })

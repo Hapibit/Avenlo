@@ -1,4 +1,5 @@
 /** Workflow child ownership and progress over the shared sandboxed PTC executor. */
+import { setTimeout as sleep } from 'node:timers/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentOptions } from '@deepseek-ai/dsh-agent'
 import type { LlmRuntime } from '@deepseek-ai/dsh-llm'
@@ -6,7 +7,7 @@ import type {} from '@deepseek-ai/dsh-working-directory'
 import type { PtcBindingFunction, PtcJsonValue, PtcRuntime } from '@deepseek-ai/dsh-ptc-runtime'
 import type { SandboxExecutionPolicy } from '@deepseek-ai/dsh-sandbox'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { parentAgentOptionsForDelegation } from '@deepseek-ai/dsh-subagent'
+import { parentAgentOptionsForDelegation, SubagentError } from '@deepseek-ai/dsh-subagent'
 import type SubagentRuntime from '@deepseek-ai/dsh-subagent'
 import type { SubagentActivation } from '@deepseek-ai/dsh-subagent'
 import type { CapturedSubagentModelSelection } from '@deepseek-ai/dsh-tool-subagent/model-selection-settings'
@@ -23,6 +24,7 @@ import type { ChildStartRequest, WorkerInit } from './types.ts'
 interface ChildRecord {
   readonly callId: number
   readonly run: SubagentActivation
+  readonly settled: Promise<void>
   disposal?: Promise<void>
 }
 
@@ -150,6 +152,7 @@ export class PtcWorkflowRun implements WorkflowRun {
   readonly result: Promise<WorkflowResult>
   private readonly controller = new AbortController()
   private readonly children = new Map<number, ChildRecord>()
+  private readonly activeChildren = new Set<Promise<void>>()
   private readonly pending = new Set<Promise<unknown>>()
   private readonly liveAgents = new Map<number, WorkflowAgentInfo>()
   private started = 0
@@ -236,6 +239,25 @@ export class PtcWorkflowRun implements WorkflowRun {
     return record
   }
 
+  private async waitForChildBackpressure(attempt: number): Promise<void> {
+    const signal = this.controller.signal
+    signal.throwIfAborted()
+    if (this.activeChildren.size > 0) {
+      const aborted = Promise.withResolvers<never>()
+      const onAbort = (): void => { aborted.reject(signal.reason) }
+      signal.addEventListener('abort', onAbort, { once: true })
+      try {
+        await Promise.race([...this.activeChildren, aborted.promise])
+      } finally {
+        signal.removeEventListener('abort', onAbort)
+      }
+      return
+    }
+    // No child of this run is active locally (slots held elsewhere): wait with bounded backoff.
+    const delayMs = Math.min(500, 50 * 2 ** Math.min(attempt, 4))
+    await sleep(delayMs, undefined, { signal })
+  }
+
   private async startChild(request: ChildStartRequest): Promise<PtcJsonValue> {
     this.requireActive()
     const callId = ++this.started
@@ -269,26 +291,41 @@ export class PtcWorkflowRun implements WorkflowRun {
         throw new Error('parent LLM route changed while resolving the child route; retry the delegation')
       }
     }
-    const run = await this.subagents.startActivation({
-      provider: this.provider,
-      label: `${this.meta.name} child ${callId}`,
-      delivery: 'caller',
-      signal: this.controller.signal,
-      request: {
-        cwd,
-        prompt: [{ type: 'text', text: request.prompt }],
-        parent: this.parent,
-        ...request.schema === undefined ? {} : { outputSchema: request.schema },
-        ...agentOptions === undefined ? {} : { agentOptions },
-      },
-    })
-    const record: ChildRecord = { callId, run }
+    let run: SubagentActivation
+    for (let attempt = 0; ; ) {
+      this.requireActive()
+      try {
+        run = await this.subagents.startActivation({
+          provider: this.provider,
+          label: `${this.meta.name} child ${callId}`,
+          delivery: 'caller',
+          signal: this.controller.signal,
+          request: {
+            cwd,
+            prompt: [{ type: 'text', text: request.prompt }],
+            parent: this.parent,
+            ...request.schema === undefined ? {} : { outputSchema: request.schema },
+            ...agentOptions === undefined ? {} : { agentOptions },
+          },
+        })
+        break
+      } catch (error: unknown) {
+        if (!(error instanceof SubagentError) || error.code !== 'ACTIVATION_LIMIT_REACHED') throw error
+        const hadActiveChild = this.activeChildren.size > 0
+        await this.waitForChildBackpressure(attempt)
+        attempt = hadActiveChild ? 0 : attempt + 1
+      }
+    }
+    const settled = run.result.then(() => undefined, () => undefined)
+    const record: ChildRecord = { callId, run, settled }
     this.children.set(callId, record)
     // A provider can publish after the signal fired while startup was pending.
     if (this.controller.signal.aborted) {
       await this.disposeChild(record)
       throw new Error('workflow child started after cancellation')
     }
+    this.activeChildren.add(settled)
+    void settled.finally(() => { this.activeChildren.delete(settled) })
     return { callId, childId: run.childId }
   }
 
@@ -315,6 +352,7 @@ export class PtcWorkflowRun implements WorkflowRun {
       this.cleanupFailures += 1
       this.ctx.logger.warn(`workflow-ptc: child dispose failed: ${renderThrown(error)}`)
     }).finally(() => {
+      this.activeChildren.delete(record.settled)
       this.children.delete(record.callId)
     })
     return record.disposal
@@ -352,20 +390,26 @@ export class PtcWorkflowRun implements WorkflowRun {
 
   private async drive(): Promise<WorkflowResult> {
     let result: WorkflowResult
+    let runtimeStarted = false
     try {
       const cwd = await this.cwd
       this.requireActive()
       if (this.runtime.sandboxMode === undefined && this.policy.mode !== 'danger-full-access') {
         throw new Error(`workflow runtime cannot enforce the ${this.policy.mode} file policy`)
       }
-      const outcome = await this.runtime.run(this.runtime.resolve({
+      const spec = this.runtime.resolve({
         program: this.runtime.programFormat === 'repl' ? `await (async () => {\n${PROGRAM}\n})()` : PROGRAM,
         bindings: [{ global: 'workflowHost', functions: this.bindings() }],
         cwd,
         ...this.runtime.sandboxMode === undefined ? {} : { sandboxPolicy: this.policy },
         timeoutMs: null,
         signal: this.controller.signal,
-      }))
+      })
+      runtimeStarted = true
+      const outcome = await this.runtime.run(spec)
+      runtimeStarted = false
+      const runtimeCleanupFailures = outcome.cleanupFailures ?? 0
+      if (runtimeCleanupFailures > 0) this.cleanupFailures += runtimeCleanupFailures
       this.terminal = true
       if (this.cancelReason !== undefined) {
         // A value that settled before cancellation was observed still carries
@@ -374,6 +418,7 @@ export class PtcWorkflowRun implements WorkflowRun {
       } else if (outcome.error !== undefined) result = { value: null, stopReason: 'error', error: `workflow execution failed (${outcome.error.kind}): ${outcome.error.message}`, agentsStarted: this.started }
       else result = workflowResult(outcome.value)
     } catch (error: unknown) {
+      if (runtimeStarted) this.cleanupFailures += 1
       this.terminal = true
       result = this.cancelReason === undefined
         ? { value: null, stopReason: 'error', error: renderThrown(error), agentsStarted: this.started }

@@ -90,7 +90,7 @@ kind: "package-reference"
 - **shell seam 的模型侧消费方。** 本工具是 bash 能力的消费方角色：它注册 `bash` schema、渲染结果并解析每次调用的策略，进程机制归执行器 seam 所有。
 - **请求只来自命名参数。** 工具从不暴露 `stdin`、`env` 或 `stdoutMaxBytes`；它只用命令／workdir／超时／信号字段加上注册表收集的 `dshEnv` 构建每个请求，因此模型提供的键无法替换受管值。
 - **非零退出只报告、不失败。** 只有基础设施故障（spawn 错误、中止）才会作为工具错误暴露；模型解读退出码与标记。
-- **组合了任务运行时，每条命令都归它。** 调用一启动就把进程句柄注册到 `ctx.jobs`，无论是模型要求后台还是工具在等待它；job id、所有权、完成通知与释放都是运行时的职责，本工具只把 bash 退出与沙箱事实映射为任务输出。没有注册表时工具只做前台，并随注册表的出现与消失在两种注册之间切换。
+- **组合了任务运行时，每条命令都归它。** 调用一启动就把进程句柄注册到 `ctx.jobs`，无论是模型要求后台还是工具在等待它；job id、所有权、完成通知与释放都是运行时的职责，本工具只把 bash 退出与沙箱事实映射为任务输出。没有注册表时工具只做前台，并随注册表的出现与消失在两种注册之间切换。注册切换或移除任务版失败时，只要所属插件仍然活动，就会尝试恢复前台注册。清理或恢复时观察到的错误会一并报告；注入和注册表恢复活动后，可以再次尝试后台模式。
 
 ### 源码地图
 
@@ -134,21 +134,21 @@ kind: "package-reference"
 
 #### 模型看到什么
 
-以下 bash 指引会以第一方顺序值 1000 出现在该插件注册作用域内的每次请求中。策略归属方通过其缓存安全的运行时上下文贡献当前沙箱状态，而不修改本区段。按作用域实施的工具限制可以隐藏 schema，却不会移除这个独立注册的区段。
+在默认组装的提示词中，以下 bash 指引仅在本插件注册的 `bash` 工具对 agent 作用域可见时以第一方顺序值 1000 出现，包括 PTC 模式。其他实现以同名工具遮蔽它时不会收到本指引。策略归属方通过其缓存安全的运行时上下文贡献当前沙箱状态，而不修改本区段。
 
 ##### Bash 指引
 
 ```markdown
-Check the [exit code: N] marker on every bash result; investigate failures before moving on.
+Inspect each bash result. In native foreground results, a clean exit adds no exit marker; a nonzero exit without a signal is marked [exit code: N]. Check signal, stop, timeout, and background status too. In PTC, inspect kind: foreground results provide exitCode, signal, timedOut, and aborted, with stopped when applicable; inspect sandbox.denied and sandbox.runnerFailed when present; background or promoted results provide a jobId and are not final command results. Investigate failures before moving on.
 ```
 
 #### Token 影响
 
-插件激活期间，每次请求都会产生少量固定的输入 token 开销，不随沙箱模式或模式切换而变。
+区段出现时，每次请求会产生少量固定的输入 token 开销；沙箱模式不改变该开销。
 
 #### KV Cache 影响
 
-只要注册作用域与提示词文本不变，前缀就保持稳定。插件激活或释放可能使从该提示词区段起的复用失效；沙箱模式切换不会。
+只要能力可见性与提示词文本不变，前缀就保持稳定。插件激活、释放或作用域可见性变化可能使从该区段起的复用失效；沙箱模式不改变本区段。
 
 ### 工具 schema
 

@@ -14,6 +14,27 @@ it('follows the official listing while the catalog is the built-in one', () => {
 })
 
 it.each([
+  'https://api.deepseek.com',
+  'https://api.deepseek.com/',
+  'https://api.deepseek.com/v1',
+  'https://api.deepseek.com/v1/',
+])('normalizes explicit official baseURL %s to the Messages endpoint and keeps the official listing', (baseURL) => {
+  const resolved = resolveAdapterOptions({ baseURL })
+  expect(resolved.baseURL).toBe('https://api.deepseek.com/anthropic')
+  expect(resolved.listing).toEqual(LISTING)
+})
+
+it.each([
+  'https://api.deepseek.com/anthropic',
+  'https://api.deepseek.com/anthropic/v1',
+  'https://api.deepseek.com/custom',
+  'https://gateway.example/v1',
+  'http://api.deepseek.com/v1',
+])('leaves non-bare or custom explicit baseURL %s untouched', (baseURL) => {
+  expect(resolveAdapterOptions({ baseURL }).baseURL).toBe(baseURL)
+})
+
+it.each([
   [{ models: [{ id: 'custom' }] }],
   [{ models: [] }],
   [{ baseURL: 'https://gateway.example/anthropic' }],

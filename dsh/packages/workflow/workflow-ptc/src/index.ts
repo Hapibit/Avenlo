@@ -35,7 +35,7 @@ export type {
 export interface Config {
   /** The `ctx.subagents` provider children run on (default `spawn`). */
   provider?: string
-  /** Concurrent `agent()` ceiling; `0` (the default) auto-resolves to `min(16, max(1, cores - 2))`. */
+  /** Concurrent `agent()` ceiling; `0` (the default) auto-resolves to `min(8, max(1, cores - 2))`. */
   maxConcurrentAgents?: number
   /** Total `agent()` calls one run may start — the runaway-loop backstop (default 1000). */
   maxTotalAgents?: number
@@ -134,6 +134,9 @@ class PtcWorkflowEngine extends WorkflowEngine {
    * @returns the live run (its `result` resolves when the script settles).
    */
   start(request: WorkflowStartRequest): WorkflowRun {
+    if (this.ctx.sandboxPolicy.requiresReadOnlyProcess(request.parent.session)) {
+      throw new Error('The current process protection does not allow workflow scripts. Use a managed in-process child instead.')
+    }
     const meta = validateMeta(request.meta)
     assertBodyParses(request.script, meta.name)
     const subagentProvider = resolveSubagentProvider(this.ctx, this.config.provider, request.subagentProvider)
@@ -142,7 +145,7 @@ class PtcWorkflowEngine extends WorkflowEngine {
     const info: WorkflowRunInfo = { id, meta }
     const limits: WorkerLimits = {
       maxConcurrentAgents: this.config.maxConcurrentAgents === 0
-        ? Math.min(16, Math.max(1, availableParallelism() - 2))
+        ? Math.min(8, Math.max(1, availableParallelism() - 2))
         : this.config.maxConcurrentAgents,
       maxTotalAgents,
       maxItemsPerCall: this.config.maxItemsPerCall,
@@ -180,10 +183,12 @@ class PtcWorkflowEngine extends WorkflowEngine {
       request.signal,
     )
 
+    const activity = runCtx.sandboxPolicy.trackProcess(request.parent.session.id)
     this.emitWorkflowEvent('workflow/start', info)
     // `workflow/end` fires as the (never-rejecting) result settles, with the
     // outcome DATA only — the value stays with the run's holder.
     void run.result.then((settled) => {
+      if (settled.cleanupFailures === 0) activity.release()
       this.emitWorkflowEvent('workflow/end', info, {
         stopReason: settled.stopReason,
         ...settled.error !== undefined ? { error: settled.error } : {},

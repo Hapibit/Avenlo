@@ -21,6 +21,7 @@ async function fixture() {
       steer: () => ({ outcome: Promise.resolve({ status: 'rejected' as const }) }),
       runMaintenance: task => task(new AbortController().signal),
       whenIdle: () => Promise.resolve(undefined),
+      tryGenerateEphemeral: async () => ({ kind: 'unavailable' as const }),
     }
     const unregister = ctx.agents.register(agent)
     await unregister

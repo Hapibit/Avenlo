@@ -10,7 +10,7 @@ import { resolve } from 'node:path'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import { admitEncodedImages, type EncodedImageAttachment, type ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
-import { createUserMessage, ReasoningEffortId, type ContentBlock, type LlmRuntime } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, ReasoningEffortId, type ContentBlock, type LlmRuntime, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { carrierKeyOf, type Scoped } from '@deepseek-ai/dsh-scope'
 import type { SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-working-directory'
@@ -73,6 +73,20 @@ export interface HarnessSdkJsonRpcServerOptions {
 function successStatus(reason: string, options: HarnessSdkJsonRpcServerOptions): 'ok' | 'error' {
   if (reason === 'completed') return 'ok'
   return reason === 'max-tokens' && options.maxTokensAsSuccess === true ? 'ok' : 'error'
+}
+
+/** Optional Goal service lookup without adding a hard dependency on `@deepseek-ai/dsh-goal`. */
+interface SdkGoalLookup {
+  openHostPromptAdmission?(channel: 'sdk', sessionId: SessionId): {
+    stage(agent: Agent, message: UserMessage): { commit(): void; revoke(): void }
+  } | undefined
+}
+
+function sdkHostPromptAdmission(
+  ctx: { get(name: 'goals'): SdkGoalLookup | undefined },
+  sessionId: SessionId,
+) {
+  return ctx.get('goals')?.openHostPromptAdmission?.('sdk', sessionId)
 }
 
 /**
@@ -195,6 +209,7 @@ export class HarnessSdkJsonRpcServer {
    */
   async prompt(params: SessionPromptParams): Promise<SessionPromptResult> {
     if (!this.initialized) throw new Error('SDK server is not initialized')
+    const hostAdmission = sdkHostPromptAdmission(this.ctx, brandString<SessionId>(params.sessionId))
     const rec = await this.getOrCreateSession(params.sessionId)
     // An agent-loop-only reload disposes the loop's agents while this record
     // survives; a retained agent accepts followup() silently, so validate the
@@ -208,7 +223,14 @@ export class HarnessSdkJsonRpcServer {
       content,
       source: { kind: 'user' },
     })
-    rec.handle.agent.followup(message)
+    const ticket = hostAdmission?.stage(rec.handle.agent, message)
+    try {
+      rec.handle.agent.followup(message)
+      ticket?.commit()
+    } catch (error: unknown) {
+      ticket?.revoke()
+      throw error
+    }
     return { messageId: message.id }
   }
 

@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { turnBoundaryProjectionDefinition } from '@deepseek-ai/dsh-agent-loop'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import PlanModeController from '@deepseek-ai/dsh-plan-mode'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ToolExecutionToken } from '@deepseek-ai/dsh-tools'
 import * as ToolSchedule from '../src/index.ts'
@@ -585,6 +588,38 @@ describe('Schedule model tools', () => {
     test.pool.failNextWrites = 1
     expect((await execute(test, 'schedule_update', { id: record.id, title: 'Renamed' })).value)
       .toEqual({ code: 'internal_error', message: 'The schedule operation failed.' })
+    expect(await test.service.list({ sessionId: test.agent.session.id })).toEqual([record])
+  })
+
+  it('allows schedule_list in plan mode while blocking schedule_create, schedule_update, and schedule_delete', async () => {
+    const test = await setup()
+    await test.ctx.plugin(SessionProjectionRegistry)
+    test.ctx.sessionProjections.register(turnBoundaryProjectionDefinition)
+    await test.ctx.plugin(PlanModeController, { section: 'Plan carefully.' })
+    await test.ctx.agents.register(test.agent)
+    const record = await test.service.create(test.agent.session.id, {
+      prompt: 'Keep', every_seconds: 300, title: 'Keep',
+    })
+
+    test.ctx.planMode.set(test.agent, true)
+
+    const listed = await execute(test, 'schedule_list', {})
+    expect(listed.isError).toBe(false)
+    expect(listed.value).toEqual([expect.objectContaining({ id: record.id, title: 'Keep' })])
+
+    const created = await execute(test, 'schedule_create', {
+      prompt: 'Blocked', title: 'Blocked', every_seconds: 300,
+    })
+    expect(created.isError).toBe(true)
+
+    const updated = await execute(test, 'schedule_update', {
+      id: record.id, title: 'Blocked rename',
+    })
+    expect(updated.isError).toBe(true)
+
+    const deleted = await execute(test, 'schedule_delete', { id: record.id })
+    expect(deleted.isError).toBe(true)
+
     expect(await test.service.list({ sessionId: test.agent.session.id })).toEqual([record])
   })
 

@@ -7,6 +7,8 @@ kind: "package-reference"
 
 English | [中文](README.zh.md)
 
+Work feedback is identified by the manager only while it synchronously delivers a real child report or settlement to the exact live parent. Stopped child work cannot supply this feedback identity. Planning is inherited from the live runtime owner without writing an independent child Plan selection.
+
 ## Summary
 
 Use `dsh-subagent` to delegate work through named providers and collect managed activation results. Local spawn and fork children retain durable sessions for later messages; ACP, DSH SDK, Codex, and Claude Code execute once. Every child shares admission, cancellation, ownership, and discovery. Compose the service with a provider and a delegation tool.

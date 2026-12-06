@@ -14,7 +14,7 @@ async function harness() {
 }
 
 async function register(root: Context, domain: string, options: DomainOptions = {}) {
-  expect(root.pluginState.register).toBeTypeOf('function')
+  expect(typeof root.pluginState.register).toBe('function')
   let handle!: DomainHandle
   let owner!: Context
   const fiber = await root.plugin({ inject: ['pluginState'], apply(ctx: Context) {
@@ -43,7 +43,7 @@ it('issues only domain-bound handles, denies competing owners and exposes no com
     expect(b.handle.read()).toEqual({ current: 'b' })
     expect(() => b.owner.pluginState.register('alpha')).toThrow('owned')
     await a.fiber.dispose()
-    expect(() => a.handle.write({ current: 'stale' })).toThrow('disposed')
+    expect(() => { a.handle.write({ current: 'stale' }) }).toThrow('disposed')
     const replacement = b.owner.pluginState.register('alpha')
     expect(replacement.read()).toBeUndefined()
   } finally { await ctx.fiber.dispose() }
@@ -54,7 +54,7 @@ it('supports handles registered inside the anonymous ctx.inject wrapper without 
   try {
     const ready = Promise.withResolvers<DomainHandle>()
     await ctx.plugin({ name: 'unrelated-parent', apply(parent: Context) {
-      parent.inject(['pluginState'], nested => {
+      parent.inject(['pluginState'], (nested) => {
         expect(nested.fiber.runtime?.name).not.toBe('alpha')
         ready.resolve(nested.pluginState.register('alpha'))
       })
@@ -74,8 +74,8 @@ it('rejects oversized or lossy writes atomically and freezes detached values', a
     value.nested.state = 'mutated'
     expect(handle.read()).toEqual({ nested: { state: 'ok' } })
     expect(Object.isFrozen(handle.read())).toBe(true)
-    expect(() => handle.write('界'.repeat(40))).toThrow('bytes')
-    expect(() => handle.write({ bad: undefined } as never)).toThrow('JSON')
+    expect(() => { handle.write('界'.repeat(40)) }).toThrow('bytes')
+    expect(() => { handle.write({ bad: undefined } as never) }).toThrow('JSON')
     expect(handle.read()).toEqual({ nested: { state: 'ok' } })
   } finally { await ctx.fiber.dispose() }
 })
@@ -105,6 +105,31 @@ it('projects matching current domains only through required runtime context for 
   } finally { await ctx.fiber.dispose() }
 })
 
+it('validates inheritToSubagents and rejects silent changes on duplicate registration', async () => {
+  const ctx = await harness()
+  try {
+    const id = SessionId('inherit-check')
+    const isolated = await register(ctx, 'live', { scope: { kind: 'session', id } })
+    const policy = await register(ctx, 'policy', { scope: { kind: 'session', id }, inheritToSubagents: true })
+
+    expect(isolated.owner.pluginState.register('live', { scope: { kind: 'session', id } })).toBe(isolated.handle)
+    expect(isolated.owner.pluginState.register('live', { scope: { kind: 'session', id }, inheritToSubagents: false })).toBe(isolated.handle)
+    expect(policy.owner.pluginState.register('policy', { scope: { kind: 'session', id }, inheritToSubagents: true })).toBe(policy.handle)
+
+    expect(() => isolated.owner.pluginState.register('live', { scope: { kind: 'session', id }, inheritToSubagents: true })).toThrow('inheritance')
+    expect(() => policy.owner.pluginState.register('policy', { scope: { kind: 'session', id } })).toThrow('inheritance')
+    expect(() => policy.owner.pluginState.register('policy', { scope: { kind: 'session', id }, inheritToSubagents: false })).toThrow('inheritance')
+
+    expect(() => ctx.pluginState.register('bad-global-true', { inheritToSubagents: true })).toThrow(TypeError)
+    expect(() => ctx.pluginState.register('bad-global-false', { inheritToSubagents: false })).toThrow(TypeError)
+    const invalidOptions: Record<string, unknown> = {
+      scope: { kind: 'session', id },
+      inheritToSubagents: 'yes',
+    }
+    expect(() => ctx.pluginState.register('bad-type', invalidOptions as never)).toThrow(TypeError)
+  } finally { await ctx.fiber.dispose() }
+})
+
 it('invalidates retained handles and unregisters its context when the kernel provider unloads', async () => {
   const ctx = new Context()
   try {
@@ -120,5 +145,47 @@ it('invalidates retained handles and unregisters its context when the kernel pro
     expect(() => retained.register('beta')).toThrow('disposed')
     expect(renderContextSnapshot(await ctx.systemPrompt.assemble(logicalContext(ctx, SessionId('one'))))).toBe('')
     expect(renderContextSnapshot(ctx.systemPrompt.refreshContext(accepted, target))).toBe('')
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('validates rootsOnly on global scope and hides rootsOnly global domains from subagents', async () => {
+  const ctx = await harness()
+  try {
+    const rootId = SessionId('ps-root')
+    const subId = SessionId('ps-child')
+    const sessions = {
+      get: (sid: SessionId) => (sid === subId
+        ? { header: { origin: 'subagent' as const, parentSession: rootId } }
+        : { header: { origin: 'user' as const } }),
+    }
+    Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['sessions', sessions])
+
+    expect(() => ctx.pluginState.register('bad-session-roots-only', {
+      scope: { kind: 'session', id: rootId },
+      rootsOnly: true,
+    })).toThrow(TypeError)
+    const invalidRootsType: Record<string, unknown> = { scope: { kind: 'global' }, rootsOnly: 'yes' }
+    expect(() => ctx.pluginState.register('bad-roots-type', invalidRootsType as never)).toThrow(TypeError)
+
+    const rootOnlyReg = await register(ctx, 'root-only-global', { scope: { kind: 'global' }, rootsOnly: true })
+    const sharedGlobal = await register(ctx, 'shared-global', { scope: { kind: 'global' } })
+    rootOnlyReg.handle.write({ private: true })
+    sharedGlobal.handle.write({ shared: true })
+
+    expect(rootOnlyReg.owner.pluginState.register('root-only-global', { scope: { kind: 'global' }, rootsOnly: true }))
+      .toBe(rootOnlyReg.handle)
+    expect(() => rootOnlyReg.owner.pluginState.register('root-only-global', { scope: { kind: 'global' } })).toThrow('rootsOnly')
+    expect(() => rootOnlyReg.owner.pluginState.register('root-only-global', { scope: { kind: 'global' }, rootsOnly: false })).toThrow('rootsOnly')
+
+    const rootSnap = renderContextSnapshot(await ctx.systemPrompt.assemble(logicalContext(ctx, rootId)))
+    expect(rootSnap).toContain('root-only-global')
+    expect(rootSnap).toContain('shared-global')
+
+    const subSnap = renderContextSnapshot(await ctx.systemPrompt.assemble(logicalContext(ctx, subId, {
+      origin: 'subagent',
+      parentSession: rootId,
+    })))
+    expect(subSnap).not.toContain('root-only-global')
+    expect(subSnap).toContain('shared-global')
   } finally { await ctx.fiber.dispose() }
 })

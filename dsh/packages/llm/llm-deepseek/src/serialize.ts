@@ -145,15 +145,17 @@ export function serialize(
   }
   if (pending.size > 0) throw new LlmError('DeepSeek Messages history ends with unresolved tools', 'INVALID_REQUEST')
   const effort = options.reasoningEffort ?? (connection.defaults.reasoningEffort ?? (connection.defaults.thinking === 'disabled' ? 'off' : 'high'))
-  if (!['off', 'low', 'high', 'max'].includes(effort) || (connection.defaults.thinking === 'disabled' && effort !== 'off')) {
+  // Avenlo: accept the 5-level `xhigh` tier and map it cleanly to DeepSeek's wire `max` effort.
+  if (!['off', 'low', 'high', 'xhigh', 'max'].includes(effort) || (connection.defaults.thinking === 'disabled' && effort !== 'off')) {
     throw new LlmError(`DeepSeek Messages does not support reasoning effort ${effort}`, 'UNSUPPORTED_REASONING_EFFORT')
   }
+  const wireEffort: 'low' | 'high' | 'max' = effort === 'xhigh' ? 'max' : (effort as 'low' | 'high' | 'max')
   const system = [options.system, historySystem].filter(Boolean).join('\n\n')
   return {
     model: options.model, stream: true, messages,
     max_tokens: options.maxTokens ?? model?.maxTokens ?? connection.maxTokens,
     thinking: { type: effort === 'off' ? 'disabled' : 'enabled' },
-    ...effort === 'off' ? {} : { output_config: { effort: effort as 'low' | 'high' | 'max' } },
+    ...effort === 'off' ? {} : { output_config: { effort: wireEffort } },
     ...system.length === 0 ? {} : { system },
     ...options.temperature === undefined ? {} : { temperature: options.temperature },
     ...options.stop === undefined ? {} : { stop_sequences: options.stop },

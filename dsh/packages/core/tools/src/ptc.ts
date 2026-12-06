@@ -298,6 +298,8 @@ export interface RunCodeBridgeOptions {
   resolveWorkingDirectory: (exec: ToolRunContext) => Promise<string | undefined>
   /** Reads the approval channel when a program requests a wider sandbox mode. */
   peekApprover: () => ApprovalService | undefined
+  /** Returns whether this Session permits only fully confined read-only raw programs. */
+  requiresReadOnlyProcess?: (exec: ToolRunContext) => boolean
   /** Resolves standing Session authority only for a runtime that enforces file policy. */
   resolveSandboxPolicy: (exec: ToolRunContext) => SandboxExecutionPolicy
   /** Resolves `ctx.ptcRuntime` or throws the loud misconfiguration error (shared with the registry's assembly-time checks). */
@@ -388,8 +390,15 @@ export function createRunCodeTool(registry: ToolRuntime, options: RunCodeBridgeO
         if (args.timeoutMs !== undefined && (!Number.isFinite(args.timeoutMs) || args.timeoutMs <= 0)) {
           throw new Error('invalid timeoutMs: expected a positive finite number')
         }
+        const strictReadOnly = options.requiresReadOnlyProcess?.(exec) === true
+        if (strictReadOnly && (!runtime.supportsStrictReadOnlyProcess || runtime.sandboxMode === undefined)) {
+          throw new Error('The current practice boundary requires a fully read-only program runner.')
+        }
+        if (strictReadOnly && args.sandbox_permissions !== undefined) {
+          throw new Error('This program cannot escalate while the practice boundary is active.')
+        }
         const standingPolicy = runtime.sandboxMode === undefined ? undefined : options.resolveSandboxPolicy(exec)
-        let policy = standingPolicy
+        let policy = strictReadOnly && standingPolicy !== undefined ? { ...standingPolicy, mode: 'read-only' as const } : standingPolicy
         if (args.sandbox_permissions !== undefined && args.justification !== undefined) {
           if (standingPolicy === undefined) throw new Error('sandbox_permissions is not available for this PTC runtime')
           const approvedMode = await approveEscalation({
@@ -714,7 +723,8 @@ export function createRunCodeTool(registry: ToolRuntime, options: RunCodeBridgeO
             }
             result = await runtime.run(runtime.resolve({
               program: args.code,
-              ...exec.agent === undefined || policy?.mode !== standingPolicy?.mode ? {} : { stateOwner: exec.agent },
+              ...strictReadOnly ? { strictReadOnly: true as const } : {},
+              ...strictReadOnly || exec.agent === undefined || policy?.mode !== standingPolicy?.mode ? {} : { stateOwner: exec.agent },
               bindings: [{
                 global: 'tools',
                 functions,

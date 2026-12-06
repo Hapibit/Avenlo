@@ -1,3 +1,4 @@
+import { availableParallelism } from 'node:os'
 import { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
 import { provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context } from '@deepseek-ai/cordis'
@@ -7,7 +8,7 @@ import type { PtcBindingFunction, PtcRunRequest, PtcRunResult, PtcRunSpec } from
 import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjections from '@deepseek-ai/dsh-session-projection'
 import SandboxPolicy from '@deepseek-ai/dsh-sandbox-policy'
-import SubagentRuntime from '@deepseek-ai/dsh-subagent'
+import SubagentRuntime, { SubagentError } from '@deepseek-ai/dsh-subagent'
 import type { SubagentActivation, SubagentResult } from '@deepseek-ai/dsh-subagent'
 import type { WorkflowResultInfo } from '@deepseek-ai/dsh-workflow'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
@@ -171,7 +172,11 @@ describe('workflow host callback validation', () => {
       expect(spec.timeoutMs).toBeNull()
       expect(spec.cwd).toBe(parent.session.header.cwd)
       expect(spec.sandboxPolicy).toEqual(confined ? ctx.sandboxPolicy.resolve({ session: parent.session }) : undefined)
-      expect(await bindings.begin!({})).toMatchObject({ body: 'return null', meta: { name: 'host-test' } })
+      expect(await bindings.begin!({})).toMatchObject({
+        body: 'return null',
+        meta: { name: 'host-test' },
+        limits: { maxConcurrentAgents: Math.min(8, Math.max(1, availableParallelism() - 2)) },
+      })
       return completed
     })
     runtime.policyMode = confined ? 'read-only' : undefined
@@ -180,6 +185,30 @@ describe('workflow host callback validation', () => {
       const result = await handle.result
       expect(result.stopReason, result.error).toBe(confined ? 'completed' : 'error')
       if (!confined) expect(result.error).toContain('cannot enforce the read-only file policy')
+    } finally { await handle.dispose() }
+  })
+
+  it('backs off without active workflow children on ACTIVATION_LIMIT_REACHED and recovers', async () => {
+    let attempts = 0
+    const { ctx, start } = await setup(async (bindings) => {
+      const child = await bindings.startChild!({ prompt: 'work' })
+      expect(child).toEqual({ callId: 1, childId: 'recovered-child' })
+      return completed
+    })
+    vi.spyOn(ctx.subagents, 'startActivation').mockImplementation(async () => {
+      attempts += 1
+      if (attempts < 3) throw new SubagentError('subagent limit reached', 'ACTIVATION_LIMIT_REACHED')
+      return {
+        childId: SessionId('recovered-child'),
+        result: Promise.resolve({ output: [], stopReason: 'completed' }),
+        dispose: () => Promise.resolve(),
+      }
+    })
+    const handle = start()
+    try {
+      const result = await handle.result
+      expect(result.stopReason, result.error).toBe('completed')
+      expect(attempts).toBe(3)
     } finally { await handle.dispose() }
   })
 })
@@ -452,6 +481,103 @@ describe('workflow runtime outcomes', () => {
     } finally {
       childResult.resolve({ output: [], stopReason: 'aborted' })
       await handle.dispose()
+    }
+  })
+
+  it.each(['unconfirmed-cleanup', 'runtime-reject'] as const)(
+    'reports runtime cleanup failure and retains process activity on cancelled settlement (%s)',
+    async (mode) => {
+      const entered = Promise.withResolvers<undefined>()
+      const pending = Promise.withResolvers<PtcRunResult>()
+      const { ctx, start } = await setup(() => {
+        entered.resolve(undefined)
+        return pending.promise
+      })
+      const release = vi.fn()
+      vi.spyOn(ctx.sandboxPolicy, 'trackProcess').mockReturnValue({ release, proveReadOnly: vi.fn() })
+      const ended: WorkflowResultInfo[] = []
+      ctx.on('workflow/end', (_info, result) => { ended.push(result) })
+      const handle = start()
+      try {
+        await entered.promise
+        handle.cancel('operator stop')
+        if (mode === 'unconfirmed-cleanup') {
+          pending.resolve({ logs: [], error: { kind: 'abort', message: 'operator stop' }, cleanupFailures: 1 })
+        } else {
+          pending.reject(new Error('runtime failed while stopping'))
+        }
+        const result = await handle.result
+        expect(result.stopReason).toBe('cancelled')
+        expect(result.cleanupFailures).toBe(1)
+        await vi.waitFor(() => { expect(ended).toHaveLength(1) })
+        expect(ended[0]?.cleanupFailures).toBe(1)
+        expect(release).not.toHaveBeenCalled()
+      } finally {
+        pending.resolve(completed)
+        await handle.dispose()
+      }
+    },
+  )
+
+  it('accumulates runtime cleanupFailures across completed, error, and child-cleanup failures and releases only when zero', async () => {
+    // 1. Clean cancellation releases activity and reports cleanupFailures: 0.
+    const cleanEntered = Promise.withResolvers<undefined>()
+    const cleanPending = Promise.withResolvers<PtcRunResult>()
+    const clean = await setup(() => {
+      cleanEntered.resolve(undefined)
+      return cleanPending.promise
+    })
+    const cleanRelease = vi.fn()
+    vi.spyOn(clean.ctx.sandboxPolicy, 'trackProcess').mockReturnValue({ release: cleanRelease, proveReadOnly: vi.fn() })
+    const cleanRun = clean.start()
+    try {
+      await cleanEntered.promise
+      cleanRun.cancel('clean stop')
+      cleanPending.resolve({ logs: [], error: { kind: 'abort', message: 'clean stop' } })
+      const cleanResult = await cleanRun.result
+      expect(cleanResult.stopReason).toBe('cancelled')
+      expect(cleanResult.cleanupFailures).toBe(0)
+      await vi.waitFor(() => { expect(cleanRelease).toHaveBeenCalledOnce() })
+    } finally {
+      cleanPending.resolve(completed)
+      await cleanRun.dispose()
+    }
+
+    // 2. Runtime cleanupFailures + child dispose failure accumulate to 2 and retain activity.
+    const combined = await setup(async (bindings) => {
+      await bindings.startChild!({ prompt: 'work' })
+      return { logs: [], error: { kind: 'worker-exit', message: 'pipe did not drain' }, cleanupFailures: 1 }
+    })
+    const combinedRelease = vi.fn()
+    vi.spyOn(combined.ctx.sandboxPolicy, 'trackProcess').mockReturnValue({ release: combinedRelease, proveReadOnly: vi.fn() })
+    vi.spyOn(combined.ctx.subagents, 'startActivation').mockResolvedValue({
+      childId: SessionId('cleanup-combined'),
+      result: Promise.resolve({ output: [], stopReason: 'completed' }),
+      dispose: () => Promise.reject(new Error('child dispose failed')),
+    })
+    const combinedRun = combined.start()
+    try {
+      const result = await combinedRun.result
+      expect(result.stopReason).toBe('error')
+      expect(result.cleanupFailures).toBe(2)
+      await new Promise(resolve => setImmediate(resolve))
+      expect(combinedRelease).not.toHaveBeenCalled()
+    } finally {
+      await combinedRun.dispose()
+    }
+
+    // 3. Malformed guest value after a clean runtime.run() does not fabricate a cleanup failure.
+    const malformed = await setup(() => Promise.resolve({ logs: [], value: null }))
+    const malformedRelease = vi.fn()
+    vi.spyOn(malformed.ctx.sandboxPolicy, 'trackProcess').mockReturnValue({ release: malformedRelease, proveReadOnly: vi.fn() })
+    const malformedRun = malformed.start()
+    try {
+      const result = await malformedRun.result
+      expect(result.stopReason).toBe('error')
+      expect(result.cleanupFailures).toBe(0)
+      await vi.waitFor(() => { expect(malformedRelease).toHaveBeenCalledOnce() })
+    } finally {
+      await malformedRun.dispose()
     }
   })
 })

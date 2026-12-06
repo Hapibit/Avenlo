@@ -1119,3 +1119,120 @@ it('resolves the exact pi-ai image budget for screenshot coordinates', () => {
     .toEqual({ width: 100, height: 100, maxBytes: 50_000 })
   expect(() => adapter.imageRequestTarget('missing', 'deepseek-flash', IMAGE_REF)).toThrow('does not own provider')
 })
+
+describe('ephemeral generation', () => {
+  it('exposes prepared streamEphemeral, bypasses llm/stream waterfall, retains snapshot, and omits tools and extension state', async () => {
+    const first = await mockServer([{ events: textEvents }])
+    const second = await mockServer([])
+    let providers: Record<string, LlmPiAi.PiAiProviderProfile> = {
+      deepseek: { apiKeyEnv: 'PI_TEST_KEY', baseURL: first.url },
+    }
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    let intercepted = false
+    ctx.on('llm/stream', (_options, next) => { intercepted = true; return next() })
+    ctx.llm.registerAdapter(['deepseek'], new PiAiAdapter({
+      profiles: () => resolveProfiles(providers),
+      resolveApiKey: () => Promise.resolve('test-key'),
+      auth: memoryAuth(),
+    }))
+
+    const prepared = await ctx.llm.prepareCall({ provider: 'deepseek', model: 'deepseek-flash', maxTokens: 128 })
+    expect(prepared.streamEphemeral).toBeDefined()
+    // Mutating provider profiles after preparation must not affect the prepared ephemeral dispatch.
+    providers = { deepseek: { apiKeyEnv: 'PI_TEST_KEY', baseURL: second.url } }
+
+    const chunks = []
+    for await (const chunk of prepared.streamEphemeral!({
+      ...prepared.config,
+      system: 'ephemeral system',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    })) {
+      chunks.push(chunk)
+    }
+
+    expect(intercepted).toBe(false)
+    expect(first.requests).toHaveLength(1)
+    expect(second.requests).toHaveLength(0)
+    expect(first.requests[0]).toMatchObject({ model: 'deepseek-flash', max_tokens: 128 })
+    expect(first.requests[0]).not.toHaveProperty('tools')
+    expect(first.requests[0]).not.toHaveProperty('dsh_session_log')
+    expect(first.requests[0]).not.toHaveProperty('dsh_plugin_packages')
+    expect(chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text).join('')).toBe('hello')
+    expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
+
+    // One-shot prepared call refuses reuse.
+    expect(() => prepared.streamEphemeral!({
+      ...prepared.config,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'again' }] }],
+    })).toThrow(/invalid ephemeral LLM call/)
+  })
+
+  it('rejects tools, toolHistory, and sessionId on ephemeral calls without network I/O', async () => {
+    const server = await mockServer([])
+    const adapter = adapterOf({ deepseek: { apiKeyEnv: 'PI_TEST_KEY', baseURL: server.url } })
+    const prepared = await adapter.prepareCall('deepseek', 'deepseek-flash')
+    expect(prepared.streamEphemeral).toBeDefined()
+
+    const drain = async (options: Parameters<NonNullable<typeof prepared.streamEphemeral>>[0]): Promise<void> => {
+      for await (const _chunk of prepared.streamEphemeral!(options)) { /* drain */ }
+    }
+
+    await expect(drain({
+      provider: 'deepseek',
+      model: 'deepseek-flash',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      tools: [{ name: 't', description: 'd', parameters: { type: 'object', properties: {} } }],
+    })).rejects.toMatchObject({ code: 'INVALID_PREPARED_CALL' })
+
+    await expect(drain({
+      provider: 'deepseek',
+      model: 'deepseek-flash',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      sessionId: 'session-1' as never,
+    })).rejects.toMatchObject({ code: 'INVALID_PREPARED_CALL' })
+
+    await expect(drain({
+      provider: 'deepseek',
+      model: 'deepseek-flash',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      toolHistory: { initial: [], updates: [] } as never,
+    })).rejects.toMatchObject({ code: 'INVALID_PREPARED_CALL' })
+
+    expect(server.requests).toEqual([])
+  })
+
+  it('honors AbortSignal cancellation on prepared streamEphemeral', async () => {
+    const server = await mockServer([{ holdOpen: true }])
+    const ctx = await harness(server.url)
+    const prepared = await ctx.llm.prepareCall({ provider: 'deepseek', model: 'deepseek-flash' })
+    const controller = new AbortController()
+    const chunks: unknown[] = []
+
+    const running = (async () => {
+      for await (const chunk of prepared.streamEphemeral!({
+        ...prepared.config,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'cancel me' }] }],
+        signal: controller.signal,
+      })) {
+        chunks.push(chunk)
+      }
+    })()
+
+    await server.requestReceived
+    controller.abort('caller cancelled ephemeral')
+    let caught: unknown
+    try {
+      await running
+    } catch (error: unknown) {
+      caught = error
+    }
+    const last = chunks.at(-1) as { type?: string; reason?: { kind?: string } } | undefined
+    expect(
+      (caught instanceof LlmError && caught.code === 'ABORTED')
+      || (caught === undefined && last?.type === 'finish' && last.reason?.kind === 'aborted'),
+    ).toBe(true)
+    await server.responseClosed
+    expect(server.closedResponses).toBe(1)
+  })
+})

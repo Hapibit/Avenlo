@@ -34,6 +34,7 @@ export function registerResourceTools(ctx: Context, request: RequestResource): (
       name: 'list_mcp_resources',
       description: 'List resources available from an MCP server.',
       parameters: listParameters,
+      planAccess: 'read',
       output,
       execute: (args, exec) => request(args.server, {
         method: 'resources/list', ...args.cursor === undefined ? {} : { cursor: args.cursor },
@@ -43,6 +44,7 @@ export function registerResourceTools(ctx: Context, request: RequestResource): (
       name: 'list_mcp_resource_templates',
       description: 'List parameterized resource URI templates from an MCP server.',
       parameters: listParameters,
+      planAccess: 'read',
       output,
       execute: (args, exec) => request(args.server, {
         method: 'resources/templates/list', ...args.cursor === undefined ? {} : { cursor: args.cursor },
@@ -55,6 +57,7 @@ export function registerResourceTools(ctx: Context, request: RequestResource): (
         server: listParameters.server,
         uri: { type: 'string', required: true, description: 'Resource URI to read.' },
       },
+      planAccess: 'read',
       output,
       execute: (args, exec) => request(args.server, { method: 'resources/read', uri: args.uri }, exec),
     }))

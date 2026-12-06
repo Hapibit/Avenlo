@@ -58,7 +58,7 @@ In Web and Desktop conversations, the [Team UI](../client-ui-agent-team/README.m
 <details>
 <summary>Implementation internals — click to expand</summary>
 
-The package's runtime content is [`cordis.patch.yml`](cordis.patch.yml). Applied after `dsh-base`, the patch disables `tool-subagent-control`, `tool-subagent-list-agents`, `tool-subagent`, and `tool-subagent-fork`, and inserts the Team service, tools, and UI with explicit providers and limits. The UI plugin has an inert Host entry; only the Web Client loader mounts its browser entry, so headless needs no Web server.
+The package's runtime content is [`cordis.patch.yml`](cordis.patch.yml). Applied after `dsh-base`, the patch disables top-level `tool-subagent-control`, `tool-subagent-list-agents`, `tool-subagent`, and `tool-subagent-fork`, and inserts the Team service, tools, and UI with explicit providers and limits. In [`@deepseek-ai/dsh-web-app`](../../bundle/web-app/README.md) presets (`standard`, `ptc`, `cordis`), those four rows in the preset `delegation` group also gate on `disabled: !!js "Boolean(ctx.get('agentTeams'))"`, and `agent-team` + `tool-agent-team` add runtime execution guards, inherited tool restrictions, and prompt-assembly filtering so preset activation order cannot leak standalone `subagent*` tools into Team member scopes. The UI plugin has an inert Host entry; only the Web Client loader mounts its browser entry, so headless needs no Web server.
 
 | File | Role |
 |---|---|
@@ -87,7 +87,7 @@ The package's runtime content is [`cordis.patch.yml`](cordis.patch.yml). Applied
 
 #### What the model sees
 
-The Team policy and schemas belong to [`@deepseek-ai/dsh-experimental-tool-agent-team`](../tool-agent-team/README.md). This bundle changes composition only: Team-scoped `list_agents`, `send_message`, and `interrupt_agent` replace the disabled global continuable-child controls. `spawn_teammate` is the direct delegation tool. Workflow’s `agent()` calls create fresh one-shot children; their prompts must contain the context needed for their tasks.
+The Team policy and schemas belong to [`@deepseek-ai/dsh-experimental-tool-agent-team`](../tool-agent-team/README.md). This bundle changes composition only: Team-scoped `list_agents`, `send_message`, and `interrupt_agent` replace the disabled continuable-child controls across both top-level `dsh-base` and Web preset `delegation` scopes, with runtime masking blocking standalone `subagent`, `subagent_fork`, and `list_subagent_models` regardless of preset activation order. `spawn_teammate` is the direct delegation tool, and `TeamRoster` tracks every Lead and teammate created through Team coordination. Workflow’s `agent()` calls create fresh one-shot children; their prompts must contain the context needed for their tasks.
 
 #### Token effect
 
@@ -104,7 +104,7 @@ The shared system prompt and tool schemas remain prefix-stable while the bundle 
 - **Opt-in only** — the package ships with the installation switched off; no shipped CLI, Web, SDK, ACP, or Python profile enables it.
 - **Workflow child tools** — the [Team tool visibility limitation](../tool-agent-team/README.md#known-limitations-and-deferred-work) also applies to workflow children.
 - **Shared checkout** — every teammate observes the same working directory; this bundle adds no worktree isolation or filesystem locking.
-- **Preset-scoped child controls** — Web presets can still mount continuable Subagent controls in their own scope; this top-level bundle does not replace those registrations.
+- **Web preset masking scope** — shipped Web presets (`standard`, `ptc`, `cordis`) gate their nested `delegation` subagent rows on `agentTeams` and are additionally shadowed/blocked at runtime by `agent-team` + `tool-agent-team`; third-party presets that register custom-named standalone subagent tools outside `subagent`, `subagent_fork`, `list_subagent_models`, `send_message`, `list_agents`, and `interrupt_agent` remain outside the built-in mask.
 - **Base profile required** — the patch depends on row ids and Subagent providers supplied by `dsh-base`; it is not a standalone profile.
 
 <a id="dev-note"></a>

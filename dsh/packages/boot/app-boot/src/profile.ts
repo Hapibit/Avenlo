@@ -22,7 +22,11 @@
  */
 
 import { createRequire } from 'node:module'
-import { existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import {
+  closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync,
+  realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
+} from 'node:fs'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import type { EntryOptions } from '@deepseek-ai/cordis-plugin-loader'
 import { applyEntryPatches, type PatchOptions } from '@deepseek-ai/cordis-plugin-include'
@@ -30,7 +34,7 @@ import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import type { DshBundleManifest, DshPackageManifest } from '@deepseek-ai/dsh-package-manifest'
 import { evaluatePluginCompatibility, pluginCompatibilityWarning } from './plugin-compatibility.ts'
 import { readProfileVersionExemptions } from './profile-compatibility.ts'
-import { loadOverlayPatches } from './index.ts'
+import { loadOptionalPatches, loadOverlayPatches } from './index.ts'
 import { realModuleDirectory } from './profile-resolution/legacy-links.ts'
 
 /** Directory under the Harness home holding every profile. */
@@ -38,6 +42,19 @@ export const PROFILES_DIR = 'profiles'
 
 /** The user patch layer inside a profile directory (hot-reloaded on long-lived surfaces). */
 export const PROFILE_PATCH_FILENAME = 'cordis.patch.yml'
+
+const AVENLO_KNOWLEDGE_BUNDLE = '@deepseek-ai/dsh-avenlo-knowledge'
+const AVENLO_REMOTE_BRIDGE_BUNDLE = '@agents-anywhere/dsh-bridge-next'
+const AVENLO_PROFILE_TEMPLATE_VERSION = '1.0.0'
+const AVENLO_WEB_DEFAULTS = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app']
+const AVENLO_KNOWLEDGE_HOST_ID = 'avenlo-knowledge'
+const AVENLO_KNOWLEDGE_UI_ID = 'ui-avenlo-knowledge'
+const AVENLO_KNOWLEDGE_UI = '@deepseek-ai/dsh-client-ui-avenlo-knowledge'
+const LEGACY_KNOWLEDGE_NAMES = [AVENLO_KNOWLEDGE_BUNDLE, `${AVENLO_KNOWLEDGE_BUNDLE}/codfish`, `${AVENLO_KNOWLEDGE_BUNDLE}/soren`]
+
+function avenloTemplateProfile(dir: string): boolean {
+  return basename(dirname(dir)) === PROFILES_DIR && (basename(dir) === 'web' || basename(dir) === 'desktop')
+}
 
 /** Installation-owned defaults used when a shipped profile is first opened. */
 export interface ProfileTemplate {
@@ -181,7 +198,7 @@ export const PROFILE_TEMPLATES: Record<string, ProfileTemplate> = {
     bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-acp-app'],
   },
   web: {
-    bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'],
+    bundles: [...AVENLO_WEB_DEFAULTS, AVENLO_KNOWLEDGE_BUNDLE, AVENLO_REMOTE_BRIDGE_BUNDLE],
   },
   headless: {
     bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-headless'],
@@ -269,6 +286,7 @@ export function initProfile(
     const manifest: ProfileManifest & { private: boolean } = {
       name: `dsh-profile-${basename(dir)}`,
       private: true,
+      ...(avenloTemplateProfile(dir) && bundles.includes(AVENLO_KNOWLEDGE_BUNDLE) ? { version: AVENLO_PROFILE_TEMPLATE_VERSION } : {}),
       dependencies: {},
       dsh: { profile: { bundles: [...bundles] } },
     }
@@ -724,6 +742,92 @@ export function resolveBundleDir(
   )
 }
 
+function knowledgeRegistration(entries: readonly EntryOptions[]): boolean {
+  return entries.some(entry => entry.id === AVENLO_KNOWLEDGE_HOST_ID || entry.id === AVENLO_KNOWLEDGE_UI_ID
+    || entry.name === AVENLO_KNOWLEDGE_BUNDLE || entry.name.startsWith(`${AVENLO_KNOWLEDGE_BUNDLE}/`)
+    || (entry.group && Array.isArray(entry.config) && knowledgeRegistration(entry.config as EntryOptions[])))
+}
+
+/** Save a template upgrade under the same manifest lock that plugin operations use. */
+function commitAvenloTemplateUpgrade(
+  binName: string, dir: string, previous: ProfileManifest, next: ProfileManifest, selectionUnchanged = () => true,
+): boolean {
+  const path = join(dir, 'package.json')
+  const lock = `${path}.lock`
+  let fd: number
+  try {
+    fd = openSync(lock, 'wx', 0o600)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false
+    throw error
+  }
+  const staged = `${path}.${randomUUID()}.tmp`
+  try {
+    writeFileSync(fd, `${process.pid}\n`)
+    if (JSON.stringify(readProfileManifest(binName, dir)) !== JSON.stringify(previous) || !selectionUnchanged()) return false
+    writeFileSync(staged, JSON.stringify(next, undefined, 2) + '\n', { flag: 'wx', mode: 0o600 })
+    renameSync(staged, path)
+    return true
+  } finally {
+    try { rmSync(staged, { force: true }) }
+    finally {
+      closeSync(fd)
+      unlinkSync(lock)
+    }
+  }
+}
+
+/** Upgrade unversioned pre-Avenlo web/desktop profiles once to enable the default workspace knowledge bundle unless opted out. */
+function migrateAvenloTemplate(
+  binName: string, dir: string, installAnchor: string, manifest: ProfileManifest, layers: readonly ProfileLayer[],
+): boolean {
+  const bundles = manifest.dsh?.profile?.bundles ?? []
+  if (!avenloTemplateProfile(dir) || manifest.name !== `dsh-profile-${basename(dir)}`
+    || manifest.private !== true || manifest.version !== undefined
+    || !AVENLO_WEB_DEFAULTS.every((bundle, index) => bundles[index] === bundle)
+    || packageDirFromAnchor(installAnchor, AVENLO_KNOWLEDGE_BUNDLE) === undefined) return false
+
+  if (bundles.includes(AVENLO_KNOWLEDGE_BUNDLE)) {
+    commitAvenloTemplateUpgrade(binName, dir, manifest, { ...manifest, version: AVENLO_PROFILE_TEMPLATE_VERSION })
+    return false
+  }
+  if (manifest.dependencies?.[AVENLO_KNOWLEDGE_BUNDLE] !== undefined) return false
+  const readSelection = () => [join(dir, PROFILE_PATCH_FILENAME), join(dirname(dirname(dir)), PROFILE_PATCH_FILENAME)]
+    .flatMap(path => loadOptionalPatches(binName, path) ?? [])
+  let patches: PatchOptions[]
+  try {
+    patches = readSelection()
+  } catch (_error) {
+    // Bundle-only diagnostics must still load even when the user patch is malformed.
+    return false
+  }
+  if (knowledgeRegistration(composeEntries([...layers.map(layer => layer.patches), patches]))) return false
+
+  let configuredRagflow = false
+  const disabled = new Map<string, boolean>()
+  for (const patch of patches) {
+    const { id, name } = patch
+    const config: unknown = patch.config
+    if (patch.insert || (id !== AVENLO_KNOWLEDGE_HOST_ID && id !== AVENLO_KNOWLEDGE_UI_ID)) continue
+    if (id === AVENLO_KNOWLEDGE_HOST_ID) {
+      if (name === `${AVENLO_KNOWLEDGE_BUNDLE}/ragflow`
+        || (config !== null && typeof config === 'object' && Object.hasOwn(config, 'ragflow'))) configuredRagflow = true
+      if (name !== undefined && !LEGACY_KNOWLEDGE_NAMES.includes(name)) continue
+    } else if (name !== undefined && name !== AVENLO_KNOWLEDGE_UI) {
+      continue
+    }
+    if (patch.disabled !== undefined) disabled.set(id, patch.disabled !== false)
+  }
+  const keptDisabled = [...disabled.values()].some(Boolean)
+  const activate = !configuredRagflow && !keptDisabled
+  const next = { ...(activate ? withBundles(manifest, [...bundles, AVENLO_KNOWLEDGE_BUNDLE]) : manifest),
+    version: AVENLO_PROFILE_TEMPLATE_VERSION }
+  return commitAvenloTemplateUpgrade(binName, dir, manifest, next, () => {
+    try { return JSON.stringify(readSelection()) === JSON.stringify(patches) }
+    catch (_error) { return false }
+  }) && activate
+}
+
 /**
  * Load an already initialized profile directory without resolving it through
  * the shared Harness home. This is used by application-owned profiles whose
@@ -748,7 +852,7 @@ export function loadProfileDirectory(
   const layers: ProfileLayer[] = []
   const skippedBundles: SkippedBundle[] = []
   const exemptions = bundles.length === 0 ? {} : readProfileVersionExemptions(dir)
-  for (const packageName of bundles) {
+  const addLayer = (packageName: string): void => {
     try {
       const packageDir = resolveBundleDir(binName, packageName, installAnchor, dir)
       const bundleManifest = readProfileManifest(binName, packageDir)
@@ -766,6 +870,8 @@ export function loadProfileDirectory(
       skippedBundles.push({ packageName, reason: String(error) })
     }
   }
+  for (const packageName of bundles) addLayer(packageName)
+  if (migrateAvenloTemplate(binName, dir, installAnchor, manifest, layers)) addLayer(AVENLO_KNOWLEDGE_BUNDLE)
   const patchPath = join(dir, PROFILE_PATCH_FILENAME)
   const patches = options.userLayer !== false && existsSync(patchPath)
     ? loadOverlayPatches(binName, patchPath)

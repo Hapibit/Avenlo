@@ -4,6 +4,7 @@ import { mountWorkingDirectoryFixture } from '../../subagent/tests/working-direc
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { assembleContextFor } from '@deepseek-ai/dsh-agent'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { Session, SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
@@ -186,6 +187,31 @@ describe('SubagentModelSelectionConfig', () => {
     expect(selectable(ctx, handle.agent)).toBe(true)
     await handle.dispose()
     await ctx.fiber.dispose()
+  })
+
+  it('removes the delegation tool when scoped authority registration fails', async () => {
+    const ctx = await boot()
+    await selectionConfigs.get(ctx)!.update({ enabled: true, allowedModels: ALLOWED_MODELS })
+    const preset = modelSelectionPresets.get(ctx)!
+    const registration = vi.spyOn(SubagentModelSelectionConfig.prototype, 'registerScopedSelection')
+      .mockImplementationOnce(() => { throw new Error('scope registration failed') })
+    let candidate: Agent | undefined
+    try {
+      await expect(ctx.agents.create({
+        sessionId: SessionId('failed-selection-authority'),
+        setup(agentCtx, agent) {
+          candidate = agent
+          bindScopeParent(scopeOf(agentCtx)!, scopeOf(preset.ctx)!)
+        },
+      })).rejects.toThrow('scope registration failed')
+      if (candidate === undefined) throw new Error('Agent setup did not run')
+      expect(ctx.tools.get('subagent', candidate)).toBeUndefined()
+      expect(ctx.tools.get('list_subagent_models', candidate)).toBeUndefined()
+      expect(ctx.subagentModelSelection.captureFor(candidate)).toBeUndefined()
+    } finally {
+      registration.mockRestore()
+      await ctx.fiber.dispose()
+    }
   })
 
   it('installs one tool when recording the Session policy triggers a registry refresh', async () => {

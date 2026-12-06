@@ -27,7 +27,9 @@ English | [中文](README.zh.md)
 
 Mount `dsh-system-prompt` wherever agents run: it provides `ctx.systemPrompt`, the registry every prompt contribution lands in. Contributions are scoped — registering through `agent.ctx` affects that agent alone and shadows a same-named global.
 
-The independent `@deepseek-ai/dsh-system-prompt/teaching-policy` entry registers fixed literal rules in `TEACHING_POLICY` at order −500. A registered `teaching:policy` section is restored from its original text after the waterfall and complete-prompt restoration. It precedes the deployment persona; the existing harness identity stays ahead of it when present. With a complete prompt, teaching precedes that sole ordinary section. Teaching is a system section, never runtime state, and does not change tool permissions.
+The independent `@deepseek-ai/dsh-system-prompt/teaching-policy` entry registers only fixed literal teaching rules at `TEACHING_POLICY` order −500. It adapts help to the current request, defaults to guidance, user practice and demonstrations at sticking points, and does not require a practice mode or first attempt. Registered `teaching:policy` text is restored after the waterfall and complete-prompt restoration; it follows an enabled Harness identity and precedes the deployment persona, or precedes the sole complete prompt. The original Profile `personaPrefix` and preset `persona.prefix` values supply operating instructions through `deployment:persona-prefix`; there is no separate task-policy section. Preset-scoped prefixes shadow the deployment prefix, and user profile patches may replace shipped defaults. Teaching unloads with its owning fiber, stays out of runtime state and does not change tool permissions. Conversational handoff does not pause the Goal driver; prompt-presence tests do not establish model compliance or learning outcomes.
+
+When the user reserves specific files or directories for their own work, the policy directs the model to activate available practice protection and confirm success before related writes or delegation. The practice plugin enforces the resulting boundary. [Practice boundaries](../../avenlo/practice/README.md)
 
 <a id="configure-the-prompt"></a>
 ### Configure the prompt
@@ -82,6 +84,8 @@ Custom persona templates must not depend on a built-in `{{cwd}}` variable: the l
 ### Contribute tool schemas
 
 Tool-schema providers are evaluated per assembly and contribute the model-visible `ToolSchema` set; `ToolRuntime` registers itself automatically, so most tools need no manual wiring here. A provider returns the post-restriction visible set plus the pre-restriction name universe used by `toolOrder`.
+
+Before collecting providers, `assemble()` awaits the scope-filtered `system-prompt/pre-assemble` Host event. A cancelled signal or listener failure rejects assembly. Listeners must account for previews and must not treat a preview as an accepted Agent step.
 
 ### Suppress runtime context
 

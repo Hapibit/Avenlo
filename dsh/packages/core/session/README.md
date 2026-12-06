@@ -47,6 +47,8 @@ session.append('user/message', { role: 'user', content: [{ type: 'text', text: '
 session.deriveMessages()         // the derived model history
 ```
 
+`session.recentUserText()` checks at most the last 64 surface nodes and returns up to four nonempty `source.kind=user` text prefixes of at most 400 characters, in chronological order, with the captured sequence and surface content generation. It skips replacements, derived-source events, changed projected text and non-text content, and does not derive assistant, tool or other-source messages. The source label does not prove that a person authored the message; callers must apply their own authorization and check the captured revisions before use.
+
 Surface events (`system/message`, `developer/message`, `user/message`, `assistant/message`, `tool/result`) require `surfaceOp` in both typed events and append input. A replacement uses exactly `{ op: 'replace', startSeq, endSeq }`, with inclusive `SessionSeq` endpoints in current surface order. An Assistant message embeds its exact compact provider stream and forbids `sourceEventSeqs`. Known log-only events forbid both metadata fields and never produce a message.
 
 `developer/message` stores tool-addition names and a `headerSeq` reference to an earlier `request/header`. The reference is required exactly when additions are present, and each name must identify exactly one complete schema in that header. Removals name the tool without a header reference. Historical headers remain available across restart, fork, and surface replacement; the current registry and latest header do not select an earlier addition's definition. `sourceEventSeqs` continues to describe derivation and replaced nodes.

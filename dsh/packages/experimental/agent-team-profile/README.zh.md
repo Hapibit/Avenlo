@@ -58,7 +58,7 @@ dsh plugin --profile web add @deepseek-ai/dsh-experimental-agent-team-profile
 <details>
 <summary>实现细节——点击展开</summary>
 
-本包的运行时内容是 [`cordis.patch.yml`](cordis.patch.yml)。在 `dsh-base` 之后应用时，patch 会禁用 `tool-subagent-control`、`tool-subagent-list-agents`、`tool-subagent` 和 `tool-subagent-fork`，并以显式 provider 和限制插入 Team 服务、工具和 UI 行。UI 插件的 Host 入口不执行逻辑；只有 Web 客户端加载器会挂载其浏览器入口，因此 headless 无需启动 Web 服务。
+本包的运行时内容是 [`cordis.patch.yml`](cordis.patch.yml)。在 `dsh-base` 之后应用时，patch 会禁用顶层 `tool-subagent-control`、`tool-subagent-list-agents`、`tool-subagent` 和 `tool-subagent-fork`，并以显式 provider 和限制插入 Team 服务、工具和 UI 行；在 [`@deepseek-ai/dsh-web-app`](../../bundle/web-app/README.zh.md) 的 `standard`、`ptc` 与 `cordis` preset 中，`delegation` 分组内的这四行同样通过 `disabled: !!js "Boolean(ctx.get('agentTeams'))"` 受 Team 服务状态门控，且 `agent-team` 与 `tool-agent-team` 会在运行时叠加工具执行守卫、继承工具限制与提示组装过滤，确保无论 preset 与 Team 插件以何种顺序激活都不会向 Team 成员作用域泄露裸 `subagent*` 工具。UI 插件的 Host 入口不执行逻辑；只有 Web 客户端加载器会挂载其浏览器入口，因此 headless 无需启动 Web 服务。
 
 | 文件 | 职责 |
 |---|---|
@@ -87,7 +87,7 @@ dsh plugin --profile web add @deepseek-ai/dsh-experimental-agent-team-profile
 
 #### 模型会看到什么
 
-Team 策略与 schema 由 [`@deepseek-ai/dsh-experimental-tool-agent-team`](../tool-agent-team/README.zh.md) 所有。本 bundle 只改变 composition：Team-scoped `list_agents`、`send_message` 与 `interrupt_agent` 会替代已禁用的全局 continuable-child control。`spawn_teammate` 是直接委派工具。Workflow 的 `agent()` 调用创建 fresh 一次性子代理；其提示词必须包含任务所需的上下文。
+Team 策略与 schema 由 [`@deepseek-ai/dsh-experimental-tool-agent-team`](../tool-agent-team/README.zh.md) 所有。本 bundle 只改变 composition：Team-scoped `list_agents`、`send_message` 与 `interrupt_agent` 会在顶层 `dsh-base` 与 Web preset 的 `delegation` 分组两个层面上替代已禁用的 continuable-child control，并在运行时遮蔽与拦截裸 `subagent`、`subagent_fork` 与 `list_subagent_models`（不受 preset 激活顺序影响）。`spawn_teammate` 是直接委派工具，`TeamRoster` 会持续列出通过 Team 协作创建的全部成员。Workflow 的 `agent()` 调用创建 fresh 一次性子代理；其提示词必须包含任务所需的上下文。
 
 #### Token 影响
 
@@ -104,7 +104,7 @@ Team 策略与 schema 由 [`@deepseek-ai/dsh-experimental-tool-agent-team`](../t
 - **仅显式启用**——本包随安装提供但默认关闭；随附 CLI、Web、SDK、ACP 与 Python profile 都不会启用它。
 - **Workflow 子代理工具**——[Team 工具可见性限制](../tool-agent-team/README.zh.md#known-limitations-and-deferred-work)也适用于 workflow 子代理。
 - **共享 checkout**——所有 teammate 都观察同一个工作目录；本 bundle 不提供 worktree 隔离或文件系统锁。
-- **预设内的子代理控件**——Web 预设仍可在预设作用域挂载 continuable Subagent 控件；顶层组合包不会替换这些注册。
+- **Web preset 遮蔽范围**——随附 Web preset（`standard`、`ptc`、`cordis`）已在嵌套 `delegation` 分组中按 `agentTeams` 门控裸 subagent 行，并由 `agent-team` 与 `tool-agent-team` 在运行时进一步遮蔽/拦截；若第三方 preset 使用上述名称（`subagent`、`subagent_fork`、`list_subagent_models`、`send_message`、`list_agents`、`interrupt_agent`）之外的自定义工具名注册独立子代理工具，则不在内置遮蔽清单内。
 - **需要 base profile**——本 patch 依赖 `dsh-base` 提供的配置行 id 与 Subagent 提供方；它不是独立 profile。
 
 <a id="dev-note"></a>

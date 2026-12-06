@@ -8,6 +8,16 @@ export type DomainScope = { readonly kind: 'global' } | { readonly kind: 'sessio
 export interface DomainOptions {
   readonly scope?: DomainScope
   readonly maxBytes?: number
+  /**
+   * 是否允许本会话域沿运行时所有权或 subagent 血缘投影给子代理；
+   * 仅对 `scope.kind === 'session'` 有效，默认 `false`。
+   */
+  readonly inheritToSubagents?: boolean
+  /**
+   * 是否仅向根会话 Agent 投影此全局域，屏蔽所有子代理；
+   * 仅对 `scope.kind === 'global'` 有效，默认 `false`。
+   */
+  readonly rootsOnly?: boolean
 }
 
 /** 只持有一个域的能力；不接收域名参数，也不提供全平面读取。 */
@@ -22,5 +32,11 @@ export interface DomainHandle {
 
 /** 插件公开服务只允许申请本 fiber 的域句柄。 */
 export interface PluginStateApi {
+  /**
+   * 将域和作用域绑定到调用方 fiber；重复注册本域返回原句柄。
+   * @param domain - 非空域标识，不作为插件名字或权限声明解释。
+   * @param options - 作用域及整个域条目的字节上限，默认全局、16 KiB。
+   * @returns 只能操作本域的冻结句柄；所有者卸载后句柄失效。
+   */
   register(domain: string, options?: DomainOptions): DomainHandle
 }

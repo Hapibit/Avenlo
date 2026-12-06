@@ -9,7 +9,8 @@
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { scopeChainOf, scopeOf } from '@deepseek-ai/dsh-scope'
-import { defineTool } from '@deepseek-ai/dsh-tools'
+import type { ScopeKey } from '@deepseek-ai/dsh-scope'
+import { defineTool, registerPlanningDelegation } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { Agent, AgentOptions } from '@deepseek-ai/dsh-agent'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
@@ -32,7 +33,7 @@ import {
 import type { DelegationModelRequest, ModelSelectionPolicy } from './model-selection.ts'
 import { registerListSubagentModels } from './list-models.ts'
 import { SubagentPresetSelection, type PresetSelectionConfig, type PresetSelectionRequest } from './preset-selection.ts'
-import type {} from './model-selection-settings.ts'
+import type { SubagentModelSelectionConfig } from './model-selection-settings.ts'
 import {
   recordSubagentModelSelection,
   subagentModelSelectionProjectionDefinition,
@@ -120,8 +121,9 @@ function providerWording(inheritsConversation: boolean): { description: string; 
         + 'a review, a continuation — without consuming this conversation\'s context for the work itself. '
         + 'You receive its result, not its intermediate steps.',
       promptDescription:
-        'The task for the subagent. It already sees this conversation\'s completed turns, so build on them '
-        + 'freely and state only what is new.',
+        'The task for the subagent. It already sees this conversation\'s completed turns, but not the current in-flight turn. '
+        + 'Explicitly include this turn\'s requirements and corrections, task boundaries, and expected results and evidence; '
+        + 'refer to completed turns for facts already available there.',
     }
   }
   return {
@@ -131,8 +133,9 @@ function providerWording(inheritsConversation: boolean): { description: string; 
       + 'implementation, an analysis — so it does not consume this conversation\'s context. The subagent '
       + 'returns its result, not its intermediate steps.',
     promptDescription:
-      'The complete, self-contained task for the subagent. It does not share this '
-      + 'conversation\'s context, so include everything it needs.',
+      'The complete, self-contained task for the subagent. It does not share this conversation\'s context, '
+      + 'so include the task objective, necessary facts, current constraints and corrections, task boundaries, '
+      + 'and expected results and evidence.',
   }
 }
 
@@ -190,7 +193,11 @@ export async function apply(ctx: Context, config: Config, session?: Session): Pr
   const initialProvider = ctx.subagents.getProvider(config.provider)
   if (initialProvider !== undefined) assertSubagentProviderConfiguration(initialProvider)
 
-  const install = (runtimeCtx: Context, modelSelectionPolicy: ModelSelectionPolicy | undefined): void => {
+  const install = (
+    runtimeCtx: Context,
+    modelSelectionPolicy: ModelSelectionPolicy | undefined,
+    scopeBinding?: { session: Session; scope: ScopeKey; settings: SubagentModelSelectionConfig },
+  ): void => {
     const modelSelectionEnabled = modelSelectionPolicy !== undefined
     if (modelSelectionPolicy !== undefined) registerListSubagentModels(runtimeCtx, modelSelectionPolicy)
     // Load order and HMR replacement can change provider availability while
@@ -211,6 +218,7 @@ export async function apply(ctx: Context, config: Config, session?: Session): Pr
             : '')
       const definition = defineTool({
         name: toolName,
+        planAccess: 'delegation',
         description: wording.description
           + ' This tool starts an independently managed subagent and immediately returns its id. The runtime notifies you when it finishes.'
           + (subagentProvider.prepareContinuable !== undefined
@@ -339,9 +347,26 @@ export async function apply(ctx: Context, config: Config, session?: Session): Pr
       })
       const disposeTool = runtimeCtx.effect(() => {
         const unregister = runtimeCtx.tools.register(definition)
-        delegationTools.add(definition)
+        let unregisterSelection: (() => void) | undefined
+        let unregisterPlanning: (() => void) | undefined
+        try {
+          unregisterPlanning = registerPlanningDelegation(definition, () =>
+            runtimeCtx.subagents.supportsReadOnlyPlanning(subagentProvider))
+          if (scopeBinding !== undefined && modelSelectionPolicy !== undefined) {
+            unregisterSelection = scopeBinding.settings.registerScopedSelection(
+              runtimeCtx, scopeBinding.session, scopeBinding.scope, definition, modelSelectionPolicy,
+            )
+          }
+          delegationTools.add(definition)
+        } catch (error: unknown) {
+          unregisterPlanning?.()
+          unregister()
+          throw error
+        }
         return () => {
           delegationTools.delete(definition)
+          unregisterPlanning()
+          unregisterSelection?.()
           unregister()
         }
       })
@@ -376,7 +401,9 @@ export async function apply(ctx: Context, config: Config, session?: Session): Pr
           .sort()
         if (visible[0] !== toolName) return ''
         const names = visible.map(name => `\`${name}\``).join(' or ')
-        return `Start independent delegations with ${names} together in one assistant message and continue useful work while they run.`
+        return `Start independent delegations with ${names} only when the current task and applicable policies permit delegation and the work is suitable.`
+          + ' Send independent tasks together in one assistant message, continue independent authorized work while they run, '
+          + 'and verify returned evidence before using the results.'
       },
     })
     runtimeCtx.systemPrompt.context({
@@ -441,7 +468,9 @@ export async function apply(ctx: Context, config: Config, session?: Session): Pr
   }
 
   if (session !== undefined) {
-    install(ctx, selectForSession(session))
+    install(ctx, selectForSession(session), settings === undefined || compositionScope === undefined
+      ? undefined
+      : { session, scope: compositionScope, settings })
     return
   }
 
@@ -451,6 +480,7 @@ export async function apply(ctx: Context, config: Config, session?: Session): Pr
   const agents = ctx.get('agents')
   /* v8 ignore next -- shipped preset compositions always include the Agent registry. */
   if (agents === undefined) throw new Error('tool-subagent: standing `modelSelectionSettings` requires the Agent registry')
+  const ownerScope = compositionScope
   const scopedInstalls = new WeakMap<Agent, ReturnType<Context['inject']>>()
   const installing = new WeakSet<Agent>()
   const belongsToComposition = (candidate: Agent): boolean =>
@@ -467,7 +497,9 @@ export async function apply(ctx: Context, config: Config, session?: Session): Pr
       const policy = selectForSession(candidate.session)
       fiber = candidate.ctx.inject(['tools', 'subagents', 'systemPrompt'], async (runtimeCtx) => {
         if (presets.configured) await presets.validate(ctx)
-        install(runtimeCtx, policy)
+        install(runtimeCtx, policy, settings === undefined
+          ? undefined
+          : { session: candidate.session, scope: ownerScope, settings })
       })
     } finally {
       installing.delete(candidate)

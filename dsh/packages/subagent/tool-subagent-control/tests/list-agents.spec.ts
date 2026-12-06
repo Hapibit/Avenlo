@@ -153,6 +153,7 @@ describe('dsh-tool-subagent-control/list-agents', () => {
     expect(parameters.required ?? []).toEqual([])
     expect(parameters.properties?.scope?.description).toContain('accept send_message in any status')
     expect(parameters.properties?.scope?.description).toContain('accept only interrupt_agent')
+    expect(ctx.tools.get('list_agents')?.planAccess).toBe('read')
   })
 
   it('renders the empty result as (no subagents)', async () => {

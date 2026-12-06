@@ -9,8 +9,8 @@
   en: 942b1a25c527fe81
   zh: f688d651470c7c5a
 /deepseek-ai-dsh-tool-goal/summary:
-  en: e949bc54b6e81b98
-  zh: 728896898f55353f
+  en: ebe3dee64a787040
+  zh: 7fc23448f6974d0d
 /deepseek-ai-dsh-tool-goal/table-of-contents:
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
@@ -18,20 +18,20 @@
   en: 0a5939086aa67be0
   zh: c97e18432e623631
 /deepseek-ai-dsh-tool-goal/use-this-package/tools:
-  en: 1f9ad059567a448a
-  zh: d3f70b470e9317c4
+  en: d6cbe437300d7e7a
+  zh: 7f1a7209afa7c77a
 /deepseek-ai-dsh-tool-goal/use-this-package/configure-it:
   en: e3f5e8d634a488b7
   zh: 04dcf916aa2114d2
 /deepseek-ai-dsh-tool-goal/use-this-package/authority-rules:
-  en: a00f0dac577c3e9e
-  zh: 5dedb3dfcce449bc
+  en: a10ea98668a3aa1b
+  zh: 550c817049d440a8
 /deepseek-ai-dsh-tool-goal/understand-the-implementation:
   en: 4e9fdb5a89f4baa3
   zh: 50d182467ae1f3a7
 /deepseek-ai-dsh-tool-goal/understand-the-implementation/design:
-  en: a30f36299c8107f7
-  zh: 65e6e1e19aeb5281
+  en: acbc5089d77af986
+  zh: af2901633b1ca6b0
 /deepseek-ai-dsh-tool-goal/understand-the-implementation/source-map:
   en: 4d5c648787409868
   zh: b4938bfe660f18aa
@@ -48,8 +48,8 @@
   en: cf78b9dd5596495f
   zh: bd44560f8c2435e8
 /deepseek-ai-dsh-tool-goal/model-experience/system-prompt/what-the-model-sees:
-  en: c4ddc481746664fc
-  zh: f86e0ba3bb0043be
+  en: b4c62c6cb1ff6465
+  zh: 3eb65f80c4f6d12e
 /deepseek-ai-dsh-tool-goal/model-experience/system-prompt/what-the-model-sees/goal-policy:
   en: 452e35a67b130e54
   zh: ad6030b6cb0eaabc
@@ -72,8 +72,8 @@
   en: c2d2e98ce08fb40e
   zh: 54d278190a1a9ed5
 /deepseek-ai-dsh-tool-goal/known-limitations-and-deferred-work:
-  en: c9b0f788467a5062
-  zh: 1a94e89fbb2e1e41
+  en: b47dab0178d5dec7
+  zh: 99ef250648c9f2a1
 /deepseek-ai-dsh-tool-goal/known-limitations-and-deferred-work/dev-note:
   en: 47101daa04549489
   zh: 1a3babd48193c068

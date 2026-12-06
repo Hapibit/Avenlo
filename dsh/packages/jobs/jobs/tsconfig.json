@@ -25,6 +25,12 @@
     },
     {
       "path": "../../workspace/workspace"
+    },
+    {
+      "path": "../../llm/llm"
+    },
+    {
+      "path": "../../util/output-retention"
     }
   ]
 }

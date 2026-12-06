@@ -1,7 +1,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
-import type { Agent, ModelSelectionRef } from '@deepseek-ai/dsh-agent'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import AttachmentStore, { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import type {
   FileAttachmentRef, ImageAttachmentRef, SaveFileAttachment, SaveFileStreamAttachment,
@@ -13,8 +13,9 @@ import CommandRuntime from '@deepseek-ai/dsh-commands'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import FileUploads from '@deepseek-ai/dsh-client-file-upload'
 import type { FileUploadReceiptId } from '@deepseek-ai/dsh-client-file-upload/types'
+import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
-import type { ApiSessionAgentController } from '../src/agent.ts'
+import { ApiSessionAgentController } from '../src/agent.ts'
 import { SessionCommandController } from '../src/commands.ts'
 import type { SessionRequestId } from '../src/types.ts'
 
@@ -25,6 +26,7 @@ async function uploadHarness(origin?: 'subagent'): Promise<{
   controller: SessionCommandController
   uploads: FileUploads
   agent: Agent
+  send: ReturnType<typeof vi.fn>
   followup: ReturnType<typeof vi.fn>
   saveFile: ReturnType<typeof vi.fn>
   saveFileStream: ReturnType<typeof vi.fn>
@@ -37,22 +39,33 @@ async function uploadHarness(origin?: 'subagent'): Promise<{
   await ctx.plugin(SessionStore)
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(CommandRuntime)
+  await ctx.plugin(TypertRegistry)
   const session = ctx.sessions.create(SESSION, {
     meta: { cwd: '/workspace', ...(origin === undefined ? {} : { origin }) },
   })
   const inbox = createInboxStub()
+  const send = vi.fn((message: UserMessage, target: 'next-step' | 'next-turn') => {
+    inbox.append(target, message)
+  })
   const followup = vi.fn()
-  const agent = {
+  let scopedContext = ctx
+  const agent: Agent = {
     id: session.id,
     session,
     inbox,
     status: 'idle',
-    ctx: undefined,
+    get ctx() { return scopedContext },
+    options: {},
+    send,
     steer: vi.fn(),
     followup,
     cancel: vi.fn(),
-  } as unknown as Agent
-  ;(agent as { ctx: Context }).ctx = createScope(ctx, agent).ctx
+    inject: vi.fn(),
+    whenIdle: () => Promise.resolve(),
+    runMaintenance: () => { throw new Error('upload fixture does not run agent maintenance') },
+    tryGenerateEphemeral: () => Promise.resolve({ kind: 'unavailable' }),
+  }
+  scopedContext = createScope(ctx, agent).ctx
   const disposeAgent = await ctx.agents.register(agent)
   const saveFile = vi.fn((input: SaveFileAttachment): Promise<FileAttachmentRef> => Promise.resolve({
     attachmentId: AttachmentId(`sha256:${'cd'.repeat(32)}`),
@@ -88,15 +101,13 @@ async function uploadHarness(origin?: 'subagent'): Promise<{
     listProviders: () => [{ id: 'fixture', name: 'Fixture' }],
     resolveModelInfo: () => Promise.resolve({ provider: 'fixture', id: 'fixture-model', name: 'Fixture' }),
   } as never)
-  const selection: ModelSelectionRef = {
+  const agents = new ApiSessionAgentController(ctx)
+  vi.spyOn(agents, 'resolveAgent').mockResolvedValue({ agent })
+  vi.spyOn(agents, 'selectionFor').mockReturnValue({
     current: { provider: 'fixture', model: 'fixture-model' },
     assembled: undefined,
-  }
-  const agents = {
-    resolveAgent: () => Promise.resolve({ agent }),
-    selectionFor: () => selection,
-    serializeImageAdmission: <Value>(_agent: Agent, operation: () => Promise<Value>) => operation(),
-  } as unknown as ApiSessionAgentController
+    consume: () => false,
+  })
   const uploads = new FileUploads(ctx)
   if (uploadRoute === undefined) throw new Error('file upload route was not registered')
   return {
@@ -104,6 +115,7 @@ async function uploadHarness(origin?: 'subagent'): Promise<{
     controller: new SessionCommandController(ctx, agents, '/workspace'),
     uploads,
     agent,
+    send,
     followup,
     saveFile,
     saveFileStream,
@@ -125,7 +137,173 @@ function promptRequest(content: Parameters<SessionCommandController['prompt']>[0
   }
 }
 
+it('stages and commits Goal webAdmission when waking a prompt as a fresh turn after stop settles', async () => {
+  const { ctx, controller, agent, send, followup } = await uploadHarness()
+  const entered = Promise.withResolvers<undefined>()
+  const release = Promise.withResolvers<undefined>()
+  const realAdmit = ctx.attachments.admitPromptContent.bind(ctx.attachments)
+  vi.spyOn(ctx.attachments, 'admitPromptContent').mockImplementationOnce(async (content) => {
+    entered.resolve(undefined)
+    await release.promise
+    return realAdmit(content)
+  })
+  const commit = vi.fn()
+  const revoke = vi.fn()
+  const stage = vi.fn(() => ({ commit, revoke }))
+  const pending = controller.prompt(promptRequest([{ type: 'text', text: 'before stop' }]), USER_SOURCE, { stage })
+  await entered.promise
+  await controller.cancel({ sessionId: agent.id })
+  release.resolve(undefined)
+  await pending
+  expect(send).toHaveBeenCalledWith(expect.objectContaining({ content: [{ type: 'text', text: 'before stop' }] }), 'next-turn', true)
+  expect(agent.inbox.nextTurn.map(message => message.content)).toEqual([[{ type: 'text', text: 'before stop' }]])
+  expect(followup).not.toHaveBeenCalled()
+  expect(stage).toHaveBeenCalledTimes(1)
+  expect(commit).toHaveBeenCalledTimes(1)
+  expect(revoke).not.toHaveBeenCalled()
+  const freshId = 'after-stop' as SessionRequestId
+  await controller.prompt({ ...promptRequest([{ type: 'text', text: 'after stop' }]), requestId: freshId },
+    { kind: 'user', rpcId: freshId }, { stage })
+  expect(followup).toHaveBeenCalledTimes(1)
+  expect(stage).toHaveBeenCalledTimes(2)
+  expect(commit).toHaveBeenCalledTimes(2)
+})
+
+it('awaits an in-flight stop before queueing a Web prompt as a fresh turn and preserves Goal webAdmission', async () => {
+  const { controller, agent, send, followup } = await uploadHarness()
+  const idle = Promise.withResolvers<undefined>()
+  vi.spyOn(agent, 'whenIdle').mockReturnValueOnce(idle.promise)
+  const stopping = controller.cancel({ sessionId: agent.id })
+
+  const commit = vi.fn()
+  const revoke = vi.fn()
+  const stage = vi.fn(() => ({ commit, revoke }))
+  const duringStopId = 'during-stop' as SessionRequestId
+  const prompting = controller.prompt(
+    { ...promptRequest([{ type: 'text', text: 'sent while stopping' }]), requestId: duringStopId, mode: 'steer' },
+    { kind: 'user', rpcId: duringStopId },
+    { stage },
+  )
+
+  await Promise.resolve()
+  expect(send).not.toHaveBeenCalled()
+  expect(stage).not.toHaveBeenCalled()
+
+  idle.resolve(undefined)
+  await stopping
+  await expect(prompting).resolves.toEqual({ accepted: true })
+  expect(send).toHaveBeenCalledWith(
+    expect.objectContaining({ content: [{ type: 'text', text: 'sent while stopping' }] }),
+    'next-turn',
+    true,
+  )
+  expect(followup).not.toHaveBeenCalled()
+  expect(stage).toHaveBeenCalledTimes(1)
+  expect(commit).toHaveBeenCalledTimes(1)
+  expect(revoke).not.toHaveBeenCalled()
+})
+
+it('does not enqueue or stage Goal webAdmission when the prompt signal aborts while waiting for stop settlement', async () => {
+  const { controller, agent, send, followup } = await uploadHarness()
+  const idle = Promise.withResolvers<undefined>()
+  vi.spyOn(agent, 'whenIdle').mockReturnValueOnce(idle.promise)
+  const stopping = controller.cancel({ sessionId: agent.id })
+
+  const abort = new AbortController()
+  const stage = vi.fn(() => ({ commit() {}, revoke() {} }))
+  const abortedId = 'aborted-during-stop' as SessionRequestId
+  const prompting = controller.prompt(
+    { ...promptRequest([{ type: 'text', text: 'cancelled prompt' }]), requestId: abortedId },
+    { kind: 'user', rpcId: abortedId },
+    { stage },
+    abort.signal,
+  )
+
+  await Promise.resolve()
+  abort.abort()
+  await expect(prompting).rejects.toMatchObject({ code: 'gateway/cancelled' })
+  idle.resolve(undefined)
+  await stopping
+  expect(send).not.toHaveBeenCalled()
+  expect(followup).not.toHaveBeenCalled()
+  expect(stage).not.toHaveBeenCalled()
+  expect(agent.inbox.nextTurn).toHaveLength(0)
+})
+
 describe('Session file uploads', () => {
+  it('commits a Web prompt ticket after enqueue and receipt binding in the same synchronous stack', async () => {
+    const { controller, uploads, agent, followup } = await uploadHarness()
+    const calls: string[] = []
+    const realBind = uploads.bindPrompt.bind(uploads)
+    vi.spyOn(uploads, 'bindPrompt').mockImplementation((...args) => {
+      const binding = realBind(...args)
+      return {
+        commit: () => { calls.push('binding'); binding.commit() },
+        [Symbol.dispose]: () => { binding[Symbol.dispose]() },
+      }
+    })
+    followup.mockImplementation((message: UserMessage) => { calls.push('enqueue'); agent.inbox.append('next-turn', message) })
+    const admission = {
+      stage(owner: Agent, message: UserMessage) {
+        expect(owner === agent).toBe(true)
+        expect(message.source).toEqual(USER_SOURCE)
+        calls.push('stage')
+        queueMicrotask(() => calls.push('microtask'))
+        return { commit: () => { calls.push('ticket') }, revoke: () => { calls.push('revoke') } }
+      },
+    }
+    await controller.prompt(promptRequest([{ type: 'text', text: 'continue' }]), USER_SOURCE, admission)
+    expect(calls).toEqual(['stage', 'enqueue', 'binding', 'ticket', 'microtask'])
+  })
+
+  it('revokes a Web prompt ticket when enqueue or receipt binding fails and does not mint one on retry', async () => {
+    const { controller, uploads, agent, followup } = await uploadHarness()
+    const commit = vi.fn()
+    const revoke = vi.fn()
+    const stage = vi.fn(() => ({ commit, revoke }))
+    const request = promptRequest([{ type: 'text', text: 'continue' }])
+    followup.mockImplementationOnce(() => { throw new Error('enqueue failed') })
+    await expect(controller.prompt(request, USER_SOURCE, { stage })).rejects.toMatchObject({ code: 'session/agent-busy' })
+    expect(revoke).toHaveBeenCalledTimes(1)
+    expect(commit).not.toHaveBeenCalled()
+
+    followup.mockImplementation((message: UserMessage) => { agent.inbox.append('next-turn', message) })
+    vi.spyOn(uploads, 'bindPrompt').mockImplementationOnce(() => ({
+      commit: () => { throw new Error('binding failed') },
+      [Symbol.dispose]: () => {},
+    }))
+    await expect(controller.prompt(request, USER_SOURCE, { stage })).rejects.toMatchObject({ code: 'session/agent-busy' })
+    expect(revoke).toHaveBeenCalledTimes(2)
+    expect(commit).not.toHaveBeenCalled()
+    await expect(controller.prompt(request, USER_SOURCE, { stage })).resolves.toEqual({ accepted: true })
+    expect(stage).toHaveBeenCalledTimes(2)
+    expect(agent.inbox.nextTurn).toHaveLength(1)
+  })
+
+  it('deduplicates concurrent prompt retries after asynchronous attachment admission', async () => {
+    const { ctx, controller, agent, followup } = await uploadHarness()
+    const entered = Promise.withResolvers<undefined>()
+    const release = Promise.withResolvers<undefined>()
+    const realAdmit = ctx.attachments.admitPromptContent.bind(ctx.attachments)
+    let admissions = 0
+    vi.spyOn(ctx.attachments, 'admitPromptContent').mockImplementation(async (content) => {
+      admissions += 1
+      if (admissions === 2) entered.resolve(undefined)
+      await release.promise
+      return realAdmit(content)
+    })
+    followup.mockImplementation((message: UserMessage) => { agent.inbox.append('next-turn', message) })
+    const stage = vi.fn(() => ({ commit() {}, revoke() {} }))
+    const request = promptRequest([{ type: 'text', text: 'once' }])
+    const first = controller.prompt(request, USER_SOURCE, { stage })
+    const second = controller.prompt(request, USER_SOURCE, { stage })
+    await entered.promise
+    release.resolve(undefined)
+    await expect(Promise.all([first, second])).resolves.toEqual([{ accepted: true }, { accepted: true }])
+    expect(followup).toHaveBeenCalledOnce()
+    expect(stage).toHaveBeenCalledOnce()
+  })
+
   it('registers an HTTP route bound to the upload service', async () => {
     const { uploadRoute } = await uploadHarness()
     await expect(uploadRoute(new Request('http://host/upload')))

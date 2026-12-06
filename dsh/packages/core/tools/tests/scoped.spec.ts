@@ -716,4 +716,29 @@ describe('scoped execution dispatch', () => {
       expect.stringContaining('async observer failure'),
     ]))
   })
+
+  it('never leaks invisible scoped or restricted tools in fuzzy ToolNotFoundError suggestions', async () => {
+    const ctx = await mount()
+    const secretOwner = await mintAgentScope(ctx, 'secret-owner')
+    const restricted = await mintAgentScope(ctx, 'restricted')
+    ctx.tools.register(tool('read_file'))
+    ctx.tools.register(tool('read_docs'))
+    secretOwner.scope.ctx.tools.register(tool('read_secret'))
+    restricted.scope.ctx.tools.restrict({ deny: ['read_file'] })
+
+    // A scope without access to `read_secret` must never see it suggested.
+    const otherLeakCheck = await run(ctx, 'read_secre', restricted.key)
+    expect(otherLeakCheck).not.toContain('read_secret')
+    expect(otherLeakCheck).not.toContain('read_file')
+    expect(otherLeakCheck).toContain('read_docs')
+
+    // The owner of `read_secret` does see its own visible tool suggested.
+    const ownerResult = await run(ctx, 'read_secre', secretOwner.key)
+    expect(ownerResult).toMatch(/^Error: unknown tool "read_secre" — did you mean: read_secret/)
+
+    // A restricted-away global tool is not suggested even for an exact-ish typo.
+    const deniedTypo = await run(ctx, 'read_fil', restricted.key)
+    expect(deniedTypo).not.toContain('read_file')
+    expect(deniedTypo).toContain('read_docs')
+  })
 })

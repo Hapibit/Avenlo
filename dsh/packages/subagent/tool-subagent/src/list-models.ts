@@ -102,6 +102,7 @@ export function registerListSubagentModels(ctx: Context, policy: ModelSelectionP
         description: 'Exact model id to inspect. Requires provider; omit to list that provider\'s advertised models.',
       },
     },
+    planAccess: 'read',
     output: {
       schema: { type: 'string' },
       render: (_args, result) => [{ type: 'text', text: result }],

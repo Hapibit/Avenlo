@@ -18,6 +18,17 @@ declare module '@deepseek-ai/cordis' {
   interface Context {
     workingDirectory: WorkingDirectoryService
   }
+
+  interface Events {
+    /**
+     * Let trusted host policies deny an automatic working-directory change.
+     * A listener returns a reason to deny; it cannot authorize a change.
+     * @param agent - exact Agent whose Session would be changed.
+     * @returns a refusal reason, or nothing when this policy has no objection.
+     * @mode bail
+     */
+    'working-directory/auto-change-denied'(agent: Agent): string | undefined
+  }
 }
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -95,7 +106,7 @@ export class WorkingDirectoryService extends Service {
       text: context => context.agent === undefined ? '' : this.contextText(context.agent.session),
     })
     ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
-      if (context.agent === undefined) return next()
+      if (context.agent === undefined || context.readonly === true) return next()
       await this.ensure(context.agent, context.signal)
       const assembly = await next()
       this.lifecycle.signal.throwIfAborted()
@@ -140,15 +151,35 @@ export class WorkingDirectoryService extends Service {
       agent.ctx.fiber.assertActive()
       if (info?.type === 'directory') {
         if (this.ctx.sessionProjections.stateOf(agent.session, 'workingDirectory') === null) {
-          agent.session.append('working-directory/change', { cwd: current })
+          // An existing directory can be used without persisting the default
+          // when a host policy prevents automatic Session changes.
+          if (this.autoChangeDenial(agent) === undefined) {
+            agent.session.append('working-directory/change', { cwd: current })
+          }
         }
         return current
       }
+      const initialDenial = this.autoChangeDenial(agent)
+      if (initialDenial !== undefined) {
+        throw new Error(`working directory ${JSON.stringify(current)} is unavailable; ${initialDenial}`)
+      }
       const original = agent.session.header.cwd ?? this.defaultDirectory
       const restored = await this.directory(original, original, control)
+      // A user can enter a restrictive mode while the filesystem lookup is
+      // pending. Check again in the same synchronous stack as the commit.
+      control.throwIfAborted()
+      agent.ctx.fiber.assertActive()
+      const finalDenial = this.autoChangeDenial(agent)
+      if (finalDenial !== undefined) {
+        throw new Error(`working directory ${JSON.stringify(current)} is unavailable; ${finalDenial}`)
+      }
       this.commit(agent, restored, true, control)
       return restored
     })
+  }
+
+  private autoChangeDenial(agent: Agent): string | undefined {
+    return this.ctx.bail(agent.ctx, 'working-directory/auto-change-denied', agent)
   }
 
   /**

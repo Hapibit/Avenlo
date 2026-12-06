@@ -101,7 +101,7 @@ The canonical tool result is `{ kind: 'activation', subagentId }`. It contains n
 
 ### Context-sensitive wording
 
-The tool's description derives from `provider.inheritsParentContext`: a fresh child gets "it does not see this conversation" wording, a forked child gets "it does not see the current in-flight turn" wording, so the model never restates or omits context that does not exist.
+The tool's description derives from `provider.inheritsParentContext`. A fresh child needs a self-contained prompt with the task objective, necessary facts, current constraints and corrections, task boundaries, and expected results and evidence. A forked child inherits completed turns, excluding the current in-flight turn; its prompt must explicitly include this turn's requirements and corrections, task boundaries, and expected results and evidence. Completed-turn inheritance does not provide ongoing context sharing.
 
 ### Source map
 
@@ -110,7 +110,7 @@ The tool's description derives from `provider.inheritsParentContext`: a fresh ch
 | [`src/index.ts`](src/index.ts) | Tool registration, provider lifecycle mirroring, activation requests |
 | [`src/preset-selection.ts`](src/preset-selection.ts) | Configured preset validation, model allowlist, and description guidance |
 | [`src/model-selection.ts`](src/model-selection.ts) | Request/config merge and live LLM route preflight |
-| [`src/model-selection-settings.ts`](src/model-selection-settings.ts) | Host-owned opt-in setting sampled for new Sessions |
+| [`src/model-selection-settings.ts`](src/model-selection-settings.ts) | Host-owned opt-in setting and scoped Session policy capture |
 | [`src/model-selection-state.ts`](src/model-selection-state.ts) | Session event that records and inherits the sampled decision |
 | [`src/list-models.ts`](src/list-models.ts) | `list_subagent_models` runtime discovery tool |
 
@@ -171,7 +171,7 @@ Visible delegation tools share one guidance paragraph, listing tools in name ord
 ##### Tool-guidance section
 
 ```markdown
-Start independent delegations with `subagent` or `subagent_fork` together in one assistant message and continue useful work while they run.
+Start independent delegations with `subagent` or `subagent_fork` only when the current task and applicable policies permit delegation and the work is suitable. Send independent tasks together in one assistant message, continue independent authorized work while they run, and verify returned evidence before using the results.
 ```
 
 #### Token effect

@@ -3,11 +3,8 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/core/agent-loop/README.md
 /:
-  en: cb3f91d54eee30e5
-  zh: cb3f91d54eee30e5
-/description-the-default-agent-driver-for-users-and-maintainers-choosing-configuring-or-debugging-how-agents-are-created-and-how-turns-and-steps-run-kind-package-reference:
-  en: c6ad06edd0b1789e
-  zh: 33fe7e759ae4bcc0
+  en: 5d57c28077cb670a
+  zh: 8113ea0248d66a17
 /deepseek-ai-dsh-agent-loop:
   en: b711ded29c7b9a17
   zh: cbccba927743f35f
@@ -15,23 +12,23 @@
   en: 9256331cd3baf930
   zh: 02b4c10cf3286eb3
 /deepseek-ai-dsh-agent-loop/table-of-contents:
-  en: eb6ed279e78f8b65
-  zh: 5583226de8ecca29
+  en: d152484eb41ac6b4
+  zh: 09388d293f9be9cb
 /deepseek-ai-dsh-agent-loop/use-this-package:
   en: 35a960c0100a6aa4
   zh: 438e133fb4c24a9e
 /deepseek-ai-dsh-agent-loop/use-this-package/configure-declarative-agents:
-  en: 56e8192c7d63dee7
-  zh: 9be9835ed831e159
+  en: 96295035babf4f90
+  zh: 8848f9497019ee63
 /deepseek-ai-dsh-agent-loop/use-this-package/create-or-resume-agents-programmatically:
-  en: afaef8d6ff336990
-  zh: 60ec79412e202ac9
+  en: 24084676ff44a53d
+  zh: 0188ecd50aa5d49d
 /deepseek-ai-dsh-agent-loop/use-this-package/what-a-step-does:
   en: b2c3d4e430ac70da
   zh: 183b9daa2074857b
 /deepseek-ai-dsh-agent-loop/understand-the-implementation:
-  en: 84375f4480320e23
-  zh: 689ddef614ebe1ae
+  en: ce7e776e9d516bdb
+  zh: 59d2751743db7795
 /deepseek-ai-dsh-agent-loop/understand-the-implementation/design-concept:
   en: 030202c112f89366
   zh: 621d53ed755cafa3
@@ -39,8 +36,8 @@
   en: b3b3f0ad930961c3
   zh: f281e27136e686bc
 /deepseek-ai-dsh-agent-loop/understand-the-implementation/source-map:
-  en: 1029bfc2ce1c0e5b
-  zh: 331c10b2805af0fc
+  en: 2a8b93869eb5a2f9
+  zh: ddab8e738d188a61
 /deepseek-ai-dsh-agent-loop/understand-the-implementation/creation-and-teardown:
   en: d079cf181ece9267
   zh: 047f76fecfc5497c
@@ -54,8 +51,8 @@
   en: eea56903c4ff82f5
   zh: c0d5abb5767780ed
 /deepseek-ai-dsh-agent-loop/further-exploration:
-  en: 4eaa13eac62ccc6b
-  zh: 4e5326b1f2a546d9
+  en: 7ac519f8e635acbc
+  zh: 975e514915dc6c9f
 /deepseek-ai-dsh-agent-loop/model-experience:
   en: 215e7ba838619b7b
   zh: a311da3843709f90
@@ -108,8 +105,8 @@
   en: 83531f2a13cc1f0e
   zh: 81a780d637dd8c5d
 /deepseek-ai-dsh-agent-loop/known-limitations-and-deferred-work:
-  en: 4d3e0f14fd5e0f19
-  zh: f4cd2b3d07e42dce
+  en: a57822fab5e6fdfd
+  zh: 39f97b0c5040f7c8
 /deepseek-ai-dsh-agent-loop/known-limitations-and-deferred-work/dev-note:
-  en: 34651d247c0d1bba
-  zh: b8b78bf26d28e4d6
+  en: e67f633dc6fe7773
+  zh: 3bb0c20c93f16f98

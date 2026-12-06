@@ -3,11 +3,13 @@ import { Context } from '@deepseek-ai/cordis'
 import { AssistantStreamAccumulator, createAssistantMessage, createUserMessage, createSystemMessage, ToolCallId, createMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, Message, TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
-import SessionStore, { Session, SessionId, SessionSeq, canonicalHeader } from '@deepseek-ai/dsh-session'
+import SessionStore, { Session, SessionId, SessionLogOffset, SessionSeq, canonicalHeader } from '@deepseek-ai/dsh-session'
 import type { EpochHeader, SessionEvent, SessionSeq as SessionSeqType } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { CompactionId } from '@deepseek-ai/dsh-compaction'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import type { TokenMeasurement, TokenMeterConfig } from '@deepseek-ai/dsh-token-meter'
+import { estimateTextTokens } from '@deepseek-ai/dsh-token-meter/estimate'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -638,5 +640,222 @@ describe('malformed replay and listener lifecycle', () => {
     activeMeter = ctx.tokenMeter
     expect(activeMeter.measure(session).logRevision).toBe(3)
     await secondFiber.dispose()
+  })
+
+  it('retains heuristicTokens for append-only main-session runtime-context snapshots to align with agent requests', () => {
+    const service = meter()
+    const session = Session.create(SessionId('runtime-context-main-append-only'))
+    const env = header('deepseek-v4-flash')
+
+    const userMsg = createUserMessage({
+      content: [{ type: 'text', text: 'hello' }],
+      source: { kind: 'user' },
+    })
+    session.append('user/message', userMsg, { surfaceOp: 'append' })
+
+    const rc1Msg = createUserMessage({
+      content: [{ type: 'text', text: 'runtime context snapshot one with initial state' }],
+      source: { kind: 'runtime-context' },
+    })
+    const rc1Seq = session.append('user/message', rc1Msg, { surfaceOp: 'append' }).seq
+    const rc1Tokens = service.estimateMessage(rc1Msg)
+
+    appendSuccessfulCall(session, env, {
+      turn: 1,
+      step: 1,
+      providerText: 'ok',
+      usage: { inputTokens: 200, outputTokens: 20 },
+    })
+    const anchored = service.measure(session)
+    expect(anchored.baseline.kind).toBe('usage')
+    expect(anchored.baseline.tokens).toBe(220)
+    expect(anchored.surfaceDeltaTokens).toBe(0)
+    expectSurfaceTotal(anchored)
+
+    const rc2Msg = createUserMessage({
+      content: [{ type: 'text', text: 'runtime context snapshot two with updated selection and extra details' }],
+      source: { kind: 'runtime-context' },
+    })
+    const rc2Seq = session.append('user/message', rc2Msg, { surfaceOp: 'append' }).seq
+    const rc2Tokens = service.estimateMessage(rc2Msg)
+
+    const rc3Msg = createUserMessage({
+      content: [{ type: 'text', text: 'runtime context snapshot three compact' }],
+      source: { kind: 'runtime-context' },
+    })
+    const rc3Seq = session.append('user/message', rc3Msg, { surfaceOp: 'append' }).seq
+    const rc3Tokens = service.estimateMessage(rc3Msg)
+
+    const afterAppends = service.measure(session)
+    expectSurfaceTotal(afterAppends)
+
+    const bySeq = new Map(afterAppends.nodes.map(node => [node.seq, node]))
+    expect(bySeq.get(rc1Seq)).toEqual({ seq: rc1Seq, tokens: rc1Tokens, heuristicTokens: rc1Tokens })
+    expect(bySeq.get(rc2Seq)).toEqual({ seq: rc2Seq, tokens: rc2Tokens, heuristicTokens: rc2Tokens })
+    expect(bySeq.get(rc3Seq)).toEqual({ seq: rc3Seq, tokens: rc3Tokens, heuristicTokens: rc3Tokens })
+
+    // Main sessions keep all historical runtime-context snapshots append-only for KV prefix cache reuse.
+    expect(afterAppends.surfaceTokens).toBe(anchored.surfaceTokens + rc2Tokens + rc3Tokens)
+    expect(afterAppends.surfaceDeltaTokens).toBe(rc2Tokens + rc3Tokens)
+    expect(afterAppends.totalTokens).toBe(220 + rc2Tokens + rc3Tokens)
+  })
+
+  it('prevents contextBreakdown.messageTokens leak when compacting multiple main-session runtime-context snapshots', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(TokenMeter)
+    try {
+      const session = ctx.sessions.create(SessionId('runtime-context-compaction-no-leak'))
+      const systemSeq = appendSystem(session, 'system prompt')
+      const u1Seq = session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: 'first turn question' }],
+        source: { kind: 'user' },
+      }), { surfaceOp: 'append' }).seq
+      const rc1Seq = session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: 'runtime context snapshot one with dynamic pet and companion status' }],
+        source: { kind: 'runtime-context' },
+      }), { surfaceOp: 'append' }).seq
+      const rc2Seq = session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: 'runtime context snapshot two with updated graph selection details' }],
+        source: { kind: 'runtime-context' },
+      }), { surfaceOp: 'append' }).seq
+      const rc3Seq = session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: 'runtime context snapshot three right before compaction' }],
+        source: { kind: 'runtime-context' },
+      }), { surfaceOp: 'append' }).seq
+      const tailUserMsg = createUserMessage({
+        content: [{ type: 'text', text: 'kept tail user turn' }],
+        source: { kind: 'user' },
+      })
+      session.append('user/message', tailUserMsg, { surfaceOp: 'append' })
+
+      const measured = ctx.tokenMeter.measure(session)
+      const startIdx = measured.nodes.findIndex(node => node.seq === u1Seq)
+      const endIdx = measured.nodes.findIndex(node => node.seq === rc3Seq)
+      const shadowed = measured.nodes.slice(startIdx, endIdx + 1)
+      expect(shadowed.map(node => node.seq)).toEqual([u1Seq, rc1Seq, rc2Seq, rc3Seq])
+
+      // Mirror compaction-basic/src/region.ts: shadowedTokenCount sums node.heuristicTokens across the span.
+      const shadowedTokenCount = shadowed.reduce((total, node) => total + node.heuristicTokens, 0)
+      session.append('compaction/summary', {
+        compactionId: CompactionId('rc-no-leak'),
+        summary: [{ type: 'text', text: 'compact summary' }],
+        shadowedRange: { start: u1Seq, end: rc3Seq },
+        shadowedSeqs: shadowed.map(node => node.seq),
+        shadowedTokenCount,
+        provider: 'mock',
+        model: 'mock',
+      })
+      const checkpointMsg = createUserMessage({
+        content: [{ type: 'text', text: 'compact summary' }],
+        source: { kind: 'user' },
+      })
+      session.append('user/message', checkpointMsg, {
+        surfaceOp: { op: 'replace', startSeq: u1Seq, endSeq: rc3Seq },
+        sourceEventSeqs: shadowed.map(node => node.seq),
+      })
+
+      const afterMeasure = ctx.tokenMeter.measure(session)
+      const breakdown = ctx.sessionProjections.snapshot(session).values.contextBreakdown
+      const expectedSystemTokens = ctx.tokenMeter.estimateMessage(createSystemMessage('system prompt'))
+      const expectedMessageTokens = ctx.tokenMeter.estimateMessage(checkpointMsg) + ctx.tokenMeter.estimateMessage(tailUserMsg)
+
+      expect(afterMeasure.nodes.map(node => node.seq)).toEqual([systemSeq, expect.any(Number), expect.any(Number)])
+      expect(afterMeasure.surfaceTokens).toBe(expectedSystemTokens + expectedMessageTokens)
+      expect(breakdown).toEqual({
+        systemTokens: expectedSystemTokens,
+        toolsTokens: 0,
+        messageTokens: expectedMessageTokens,
+      })
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('deducts inherited parent runtime-context snapshots in subagent forks while pricing subagent-owned snapshots', () => {
+    const service = meter()
+    const parent = Session.create(SessionId('runtime-context-parent'))
+    const parentUserMsg = createUserMessage({
+      content: [{ type: 'text', text: 'parent question' }],
+      source: { kind: 'user' },
+    })
+    const parentUserSeq = parent.append('user/message', parentUserMsg, { surfaceOp: 'append' }).seq
+    const inheritedRcMsg = createUserMessage({
+      content: [{ type: 'text', text: 'parent runtime context that must not enter subagent request' }],
+      source: { kind: 'runtime-context' },
+    })
+    const inheritedRcSeq = parent.append('user/message', inheritedRcMsg, { surfaceOp: 'append' }).seq
+
+    const seed = parent.snapshotEvents()
+    const inheritedEventCount = SessionLogOffset(seed.length)
+    const subagent = Session.create(
+      SessionId('runtime-context-subagent'),
+      seed,
+      {
+        version: parent.header.version,
+        id: SessionId('runtime-context-subagent'),
+        createdAt: parent.header.createdAt,
+        isSeeded: true,
+        origin: 'subagent',
+        delegationDepth: 1,
+        parentSession: parent.id,
+      },
+      inheritedEventCount,
+    )
+
+    const ownRcMsg = createUserMessage({
+      content: [{ type: 'text', text: 'subagent own runtime context snapshot' }],
+      source: { kind: 'runtime-context' },
+    })
+    const ownRcSeq = subagent.append('user/message', ownRcMsg, { surfaceOp: 'append' }).seq
+
+    const measured = service.measure(subagent)
+    expectSurfaceTotal(measured)
+
+    const parentUserTokens = service.estimateMessage(parentUserMsg)
+    const ownRcTokens = service.estimateMessage(ownRcMsg)
+    const bySeq = new Map(measured.nodes.map(node => [node.seq, node]))
+    expect(bySeq.get(parentUserSeq)).toEqual({ seq: parentUserSeq, tokens: parentUserTokens, heuristicTokens: parentUserTokens })
+    expect(bySeq.get(inheritedRcSeq)).toEqual({ seq: inheritedRcSeq, tokens: 0, heuristicTokens: 0 })
+    expect(bySeq.get(ownRcSeq)).toEqual({ seq: ownRcSeq, tokens: ownRcTokens, heuristicTokens: ownRcTokens })
+    expect(measured.surfaceTokens).toBe(parentUserTokens + ownRcTokens)
+  })
+})
+
+describe('CJK-aware text token estimation', () => {
+  it('keeps pure ASCII at ~4 chars per token and prices CJK/fullwidth at ~1 char per token', () => {
+    expect(estimateTextTokens('')).toBe(0)
+    expect(estimateTextTokens('abcd')).toBe(1)
+    expect(estimateTextTokens('abcde')).toBe(2)
+
+    const chinese4000 = '中'.repeat(4000)
+    expect(estimateTextTokens(chinese4000)).toBe(4000)
+
+    // Kana, CJK punctuation, CJK compatibility ideographs, and fullwidth forms each count as 4 quarter-tokens.
+    expect(estimateTextTokens('、あア')).toBe(3)
+    expect(estimateTextTokens('，。！？（）')).toBe(6)
+    expect(estimateTextTokens('\u3400\uF900\uFF01')).toBe(3)
+
+    // Non-CJK non-ASCII characters (e.g. accented Latin / Cyrillic) count as 2 quarter-tokens (~2 chars/token).
+    expect(estimateTextTokens('éé')).toBe(1)
+    expect(estimateTextTokens('ééé')).toBe(2)
+
+    // Mixed ASCII (4 chars -> 4 quarter-tokens = 1) + 4 CJK chars (16 quarter-tokens = 4) -> 5 tokens.
+    expect(estimateTextTokens('test测试一下')).toBe(5)
+
+    // Message estimation propagates CJK pricing through content and system-message paths.
+    const service = meter()
+    expect(service.estimateMessage(textMessage(chinese4000))).toBe(4000 + 4 + 4)
+    expect(service.estimateMessage(createSystemMessage('中文系统提示'))).toBe(6 + 4)
+    // Multi-block system messages accumulate quarter-tokens across blocks without extra rounding drift.
+    expect(service.estimateMessage({
+      ...createSystemMessage(''),
+      content: [
+        { type: 'text', text: 'ab' },
+        { type: 'text', text: 'cd' },
+        { type: 'text', text: '中文' },
+      ],
+    })).toBe(1 + 2 + 4)
   })
 })

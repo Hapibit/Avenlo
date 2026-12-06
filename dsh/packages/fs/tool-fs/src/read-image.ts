@@ -214,6 +214,7 @@ export function applyReadImageTool(ctx: Context): void {
     parameters: {
       file_path: { type: 'string', required: true, description: 'Path to the image file, resolved by the filesystem backend.' },
     },
+    planAccess: 'read',
     output: {
       schema: {
         type: 'object',

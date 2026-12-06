@@ -8,7 +8,7 @@ kind: "package-reference"
 
 桌面埋点遵循[产品采集策略](../../client/product-analytics/README.zh.md)及其启动时开关，不包含 Web 使用情况。
 
-跨越显式停止的输入准入会将输入保留在下一回合队列，不唤醒 Session，也不暂存 Goal 授权；停止后新提交的输入仍按正常流程准入。
+跨越显式停止的输入准入会将输入放入下一回合队列并唤醒 Session（`agent.send(message, 'next-turn', true)`），在停止结算后作为新一轮执行，同时不为其暂存 Goal 网页授权；停止后新提交的输入仍按正常流程准入。
 
 `cancel` 只停止目标 Session 及其可证明归属的 live 后代与 Job。停止存活直接子级时必须同时传 `sessionId` 和 `parentSessionId`，经 `ownedChildForStop` 验证。排队输入会保留（`keepInbox`），不唤醒 Session，也不为其登记 Goal 网页授权。返回值用 `ownedStopped` 报告归属工作是否全部停稳；无法归属的活跃 Job 由 `unattributedActiveJobs` 报告，停止期间新登记且未被本次捕获的 Job 由 `unconfirmedLateJobs` 报告。无法确认、超过 30 秒等待，或生产方未兑现停止时返回 `session/stop-unconfirmed`，不能当作全部已停止；冷子会话现在返回 `session/stop-unconfirmed`，而不再返回 accepted no-op。
 

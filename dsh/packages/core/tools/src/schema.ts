@@ -3,7 +3,7 @@
 import { HarnessError } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import type { ToolDefinition, ToolExecution, ToolExecutionResult, ToolRunContext, ToolResult } from './index.ts'
+import type { ToolDefinition, ToolExecution, ToolExecutionResult, ToolPlanAccess, ToolRunContext, ToolResult } from './index.ts'
 import { assertSupportedJsonSchema, isJsonSchemaRecord, isPlainJsonArray, JsonSchemaError, validateJsonSchemaValue } from './json-schema.ts'
 import type { JsonSchemaNode, JsonSchemaScalar, ObjectJsonSchema } from './json-schema.ts'
 import type { ToolCallView, ToolResultView } from './presentation.ts'
@@ -469,6 +469,111 @@ export class ToolArgsError extends HarnessError {
   }
 }
 
+const MAX_HINT_ENUM_ITEMS = 12
+const MAX_HINT_EXAMPLE_ITEMS = 3
+const MAX_HINT_JSON_LENGTH = 160
+
+/** Extract the schema field path from one `validateJsonSchemaValue` violation. */
+function extractViolationFieldPath(violation: string): string | undefined {
+  const missingPrefix = 'missing required property "'
+  if (violation.startsWith(missingPrefix) && violation.endsWith('"')) {
+    return violation.slice(missingPrefix.length, -1)
+  }
+  if (violation.startsWith('"')) {
+    const closingQuote = violation.indexOf('" must ', 1)
+    if (closingQuote > 1) {
+      const path = violation.slice(1, closingQuote)
+      return path === 'arguments' ? undefined : path
+    }
+  }
+  return undefined
+}
+
+/** Locate the declared schema node for a dot/bracket diagnostic path. */
+function resolveSchemaNodeByPath(root: JsonSchemaNode, fieldPath: string): JsonSchemaNode | undefined {
+  let current: JsonSchemaNode | undefined = root
+  let cursor = 0
+  while (cursor < fieldPath.length && current !== undefined) {
+    if (fieldPath[cursor] === '.') {
+      cursor++
+      continue
+    }
+    if (fieldPath[cursor] === '[') {
+      const close = fieldPath.indexOf(']', cursor + 1)
+      if (close === -1) return undefined
+      if (current.type !== 'array' || current.items === undefined) return undefined
+      current = current.items
+      cursor = close + 1
+      continue
+    }
+    if (current.type !== 'object' || current.properties === undefined) return undefined
+    const remaining = fieldPath.slice(cursor)
+    if (Object.hasOwn(current.properties, remaining)) {
+      return current.properties[remaining]
+    }
+    let nextDelim = fieldPath.length
+    const nextDot = fieldPath.indexOf('.', cursor)
+    const nextBracket = fieldPath.indexOf('[', cursor)
+    if (nextDot !== -1 && nextDot < nextDelim) nextDelim = nextDot
+    if (nextBracket !== -1 && nextBracket < nextDelim) nextDelim = nextBracket
+    const segment = fieldPath.slice(cursor, nextDelim)
+    if (!Object.hasOwn(current.properties, segment)) return undefined
+    current = current.properties[segment]
+    cursor = nextDelim
+  }
+  return current
+}
+
+/** Format a compact JSON hint value without letting large annotations flood errors. */
+function formatCompactJsonHint(value: JsonValue): string | undefined {
+  try {
+    const serialized = JSON.stringify(value)
+    if (serialized.length <= MAX_HINT_JSON_LENGTH) return serialized
+    return `${serialized.slice(0, MAX_HINT_JSON_LENGTH - 3)}...`
+  } catch {
+    return undefined
+  }
+}
+
+/** Append non-redundant `enum` / `examples` hints from the failing field's schema. */
+function enrichArgViolation(schema: ParameterJsonSchema, violation: string): string {
+  const fieldPath = extractViolationFieldPath(violation)
+  if (fieldPath === undefined) return violation
+  const node = resolveSchemaNodeByPath(schema, fieldPath)
+  if (node === undefined) return violation
+
+  const hints: string[] = []
+  if (
+    Object.hasOwn(node, 'enum')
+    && Array.isArray(node.enum)
+    && node.enum.length > 0
+    && !violation.includes('must be one of ')
+  ) {
+    const enumPreview = node.enum.length > MAX_HINT_ENUM_ITEMS
+      ? `${JSON.stringify(node.enum.slice(0, MAX_HINT_ENUM_ITEMS)).slice(0, -1)}, ...]`
+      : JSON.stringify(node.enum)
+    hints.push(`allowed: ${enumPreview}`)
+  }
+  if (Object.hasOwn(node, 'examples') && node.examples !== undefined) {
+    const rawExamples = node.examples
+    const preview = Array.isArray(rawExamples)
+      ? rawExamples.length > 0 ? rawExamples.slice(0, MAX_HINT_EXAMPLE_ITEMS) : undefined
+      : rawExamples
+    if (preview !== undefined) {
+      const formatted = formatCompactJsonHint(preview)
+      if (formatted !== undefined) hints.push(`examples: ${formatted}`)
+    }
+  }
+  return hints.length > 0 ? `${violation} (${hints.join('; ')})` : violation
+}
+
+/** Validate arguments against a compiled parameter schema and enrich violations with schema hints. */
+function validateCompiledArgs(schema: ParameterJsonSchema, args: unknown): string[] {
+  const violations = validateJsonSchemaValue(schema, args, '')
+  if (violations.length === 0) return violations
+  return violations.map(violation => enrichArgViolation(schema, violation))
+}
+
 /**
  * Validate model-generated arguments against an implicit parameter schema.
  * @param spec - declared parameter schema.
@@ -476,7 +581,7 @@ export class ToolArgsError extends HarnessError {
  * @returns Path-qualified violations; empty means valid.
  */
 export function validateArgs(spec: ParameterSchemaSpec, args: unknown): string[] {
-  return validateJsonSchemaValue(parameterSchemaSpecToJsonSchema(spec), args, '')
+  return validateCompiledArgs(parameterSchemaSpecToJsonSchema(spec), args)
 }
 
 /** Options for {@link defineTool}. */
@@ -498,6 +603,8 @@ export interface DefineToolOptions<S extends ParameterSchemaSpec, O extends Valu
   }
   /** Requests deferred loading of the tool definition; see {@link @deepseek-ai/dsh-llm#ToolSchema.deferLoading}. */
   readonly deferLoading?: true
+  /** Audited planning capability; omitted tools remain unclassified. */
+  readonly planAccess?: ToolPlanAccess | ((args: InferArgs<S>) => ToolPlanAccess | undefined)
   /** Optional positive cooperative timeout budget in milliseconds. */
   readonly timeoutMs?: number
   /**
@@ -576,7 +683,13 @@ export function defineTool<const S extends ParameterSchemaSpec, const O extends 
   }
   const parameters = parameterSchemaSpecToJsonSchema(options.parameters)
   const outputSchema = valueSchemaSpecToJsonSchema(options.output.schema)
-  const validate = (args: unknown): string[] => validateJsonSchemaValue(parameters, args, '')
+  const validate = (args: unknown): string[] => validateCompiledArgs(parameters, args)
+  const declaredPlanAccess = options.planAccess
+  const planAccess = typeof declaredPlanAccess === 'function'
+    ? (args: unknown): ToolPlanAccess | undefined => validate(args).length === 0
+      ? declaredPlanAccess(args as InferArgs<S>)
+      : undefined
+    : declaredPlanAccess
   const tool: ToolDefinition = {
     name: options.name,
     description: options.description,
@@ -593,6 +706,7 @@ export function defineTool<const S extends ParameterSchemaSpec, const O extends 
       } : {},
     },
     ...(options.deferLoading === true ? { deferLoading: options.deferLoading } : {}),
+    ...(planAccess === undefined ? {} : { planAccess }),
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     async execute(args: unknown, exec: ToolRunContext): Promise<JsonValue> {
       const violations = validate(args)

@@ -3,20 +3,20 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/session/working-directory/README.md
 /:
-  en: 06d920cc3955e86b
-  zh: 585026a33ed20a0f
+  en: 6c5632181ca0e622
+  zh: ec1a5f1097719f9f
 /deepseek-ai-dsh-working-directory:
   en: 95a830627ed07991
   zh: 91d15dd147bc21ab
 /deepseek-ai-dsh-working-directory/summary:
-  en: 594fc1c3e0a4e9e3
-  zh: 21b605d98f2ca5cb
+  en: 80105503b9241e05
+  zh: 620621293da18803
 /deepseek-ai-dsh-working-directory/table-of-contents:
   en: d152484eb41ac6b4
   zh: 87d7d2dbd7777429
 /deepseek-ai-dsh-working-directory/use-this-package:
-  en: 0cd615b8f987f950
-  zh: ccf4964df789011c
+  en: b70af4a69fe49640
+  zh: a2eededd5fdd03ff
 /deepseek-ai-dsh-working-directory/understand-the-implementation:
   en: f0458147d29631b1
   zh: 6a288670dd084ffb
