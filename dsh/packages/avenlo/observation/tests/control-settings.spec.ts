@@ -1,0 +1,755 @@
+import { EventEmitter } from 'node:events'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import PluginState from '@deepseek-ai/dsh-plugin-state'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { renderContextSnapshot } from '@deepseek-ai/dsh-system-prompt'
+import type { PeerId, Principal, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
+import UserQuestions from '@deepseek-ai/dsh-user-questions'
+import type { AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
+import * as observation from '../src/index.ts'
+import type {
+  DesktopPulseService,
+  ObservationBackend,
+  PersistentPowerShellChild,
+} from '../src/index.ts'
+import { ObservationConsentManager } from '../src/consent.ts'
+import { ObservationUiRemote } from '../src/remote.ts'
+import { ObservationSettingsStore } from '../src/settings-store.ts'
+import { ObservationStateRegistry } from '../src/state.ts'
+
+declare module '@deepseek-ai/dsh-typert-protocol' {
+  interface PrincipalMap {
+    'obs-settings-guest': { readonly kind: 'obs-settings-guest' }
+  }
+}
+
+class FakePowerShellProcess extends EventEmitter implements PersistentPowerShellChild {
+  readonly stdin = new PassThrough()
+  readonly stdout = new PassThrough()
+  readonly stderr = new PassThrough()
+  readonly receivedLines: string[] = []
+  killed = false
+  private buffer = ''
+  private readonly responder: (req: Record<string, unknown>, proc: FakePowerShellProcess) => void
+
+  constructor(responder: (req: Record<string, unknown>, proc: FakePowerShellProcess) => void) {
+    super()
+    this.responder = responder
+    this.stdin.setEncoding('utf8')
+    this.stdin.on('data', (chunk: string) => {
+      this.buffer += chunk
+      let idx = this.buffer.indexOf('\n')
+      while (idx >= 0) {
+        const line = this.buffer.slice(0, idx).trim()
+        this.buffer = this.buffer.slice(idx + 1)
+        if (line.length > 0) {
+          this.receivedLines.push(line)
+          const parsed = JSON.parse(line) as Record<string, unknown>
+          this.responder(parsed, this)
+        }
+        idx = this.buffer.indexOf('\n')
+      }
+    })
+  }
+
+  sendJsonLine(payload: Record<string, unknown>): void {
+    if (!this.killed) {
+      this.stdout.write(`${JSON.stringify(payload)}\n`)
+    }
+  }
+
+  kill(): boolean {
+    if (!this.killed) {
+      this.killed = true
+      this.emit('close', null, 'SIGTERM')
+    }
+    return true
+  }
+}
+
+function asPrincipal(ctx: Context, principal: Principal) {
+  const sig = new AbortController().signal
+  const invocation: RemoteInvocation = {
+    request: { namespace: 'avenloObservation', method: 'getSettings', args: {} },
+    service: 'avenloObservationUi',
+    peer: {
+      id: 'obs-settings-peer' as PeerId,
+      ctx,
+      principal,
+      interactions: 'none',
+      signal: sig,
+      dispose: async () => {},
+    },
+    signal: sig,
+    uplink: <In>(): AsyncIterable<In> => ({
+      [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
+    }),
+  }
+  return {
+    remote: ctx.extend({ invocation }).avenloObservationUi,
+    sig,
+  }
+}
+
+describe('ObservationSettingsStore, hot-toggled enableControl, and ObservationUiRemote settings', () => {
+  let tempHome = ''
+  let previousDshHome: string | undefined
+  const cleanups: Array<() => Promise<void>> = []
+
+  beforeEach(async () => {
+    previousDshHome = process.env.DSH_HOME
+    tempHome = await mkdtemp(join(tmpdir(), 'avenlo-obs-settings-'))
+    process.env.DSH_HOME = tempHome
+  })
+
+  afterEach(async () => {
+    for (const dispose of cleanups.splice(0).reverse()) {
+      await dispose()
+    }
+    if (previousDshHome === undefined) {
+      Reflect.deleteProperty(process.env, 'DSH_HOME')
+    } else {
+      process.env.DSH_HOME = previousDshHome
+    }
+    if (tempHome.length > 0) {
+      await rm(tempHome, { recursive: true, force: true })
+    }
+  })
+
+  it('persists settings atomically under $DSH_HOME/avenlo/observation/settings.json and fails closed on corrupt JSON', async () => {
+    expect(observation.resolveObservationSettingsPath({ env: { DSH_HOME: tempHome } })).toBe(
+      join(tempHome, 'avenlo', 'observation', 'settings.json'),
+    )
+    expect(observation.resolveObservationSettingsPath({ env: { DSH_HOME: '   ' } })).toBe(
+      join(homedir(), '.dsh', 'avenlo', 'observation', 'settings.json'),
+    )
+
+    const store = new observation.ObservationSettingsStore({ dshHome: tempHome })
+    const initial = await store.load({ enableControl: false, ambientEnabled: false })
+    expect(initial).toEqual({
+      format: 1,
+      enableControl: false,
+      ambientEnabled: false,
+    })
+    expect(store.hasPersistedSettings()).toBe(false)
+
+    // Concurrent updates serialize cleanly without losing sibling fields or leaving .tmp files behind.
+    const [afterCtrl, afterAmb] = await Promise.all([
+      store.update({ enableControl: true }),
+      store.update({ ambientEnabled: true }),
+    ])
+    expect(afterCtrl.enableControl).toBe(true)
+    expect(afterAmb).toEqual({
+      format: 1,
+      enableControl: true,
+      ambientEnabled: true,
+    })
+
+    const dirEntries = await readdir(join(tempHome, 'avenlo', 'observation'))
+    expect(dirEntries).toEqual(['settings.json'])
+
+    const rawSaved = await readFile(store.filePath(), 'utf8')
+    expect(JSON.parse(rawSaved)).toEqual({
+      format: 1,
+      enableControl: true,
+      ambientEnabled: true,
+    })
+
+    // Fresh store loads persisted settings accurately.
+    const reloaded = new observation.ObservationSettingsStore({ dshHome: tempHome })
+    expect(await reloaded.load()).toEqual({
+      format: 1,
+      enableControl: true,
+      ambientEnabled: true,
+    })
+    expect(reloaded.hasPersistedSettings()).toBe(true)
+
+    // Strict JSON validation: malformed text, wrong format version, or non-boolean fields fail closed to false.
+    const invalidPayloads = [
+      '{not-valid-json',
+      JSON.stringify({ format: 2, enableControl: true, ambientEnabled: true }),
+      JSON.stringify({ format: 1, enableControl: 'yes', ambientEnabled: true }),
+      JSON.stringify([1, 2, 3]),
+    ]
+    for (const bad of invalidPayloads) {
+      await writeFile(store.filePath(), bad, 'utf8')
+      const fallback = await reloaded.load({ enableControl: true, ambientEnabled: true })
+      expect(fallback).toEqual({
+        format: 1,
+        enableControl: false,
+        ambientEnabled: false,
+      })
+      expect(reloaded.hasPersistedSettings()).toBe(false)
+    }
+  })
+
+  it('hot-toggles performAction on win32 PersistentPowerShellHost without recreating backend while preserving elevation refusal', async () => {
+    let controlEnabled = false
+    let simulateElevatedTarget = false
+    const spawned: FakePowerShellProcess[] = []
+    const host = new observation.PersistentPowerShellHost({
+      spawnProcess: () => {
+        const proc = new FakePowerShellProcess((req, self) => {
+          const id = String(req.id)
+          if (req.op === 'act') {
+            if (simulateElevatedTarget) {
+              self.sendJsonLine({
+                id,
+                ok: false,
+                error: '目标窗口处于管理员提权模式（UIPI 阻止输入注入）',
+              })
+              return
+            }
+            self.sendJsonLine({
+              id,
+              ok: true,
+              receipt: { performed: 'click', x: 200, y: 120 },
+            })
+            return
+          }
+          if (req.op === 'windows') {
+            self.sendJsonLine({
+              id,
+              ok: true,
+              stdout: JSON.stringify([
+                { Id: 101, ProcessName: 'Code', MainWindowTitle: 'Code' },
+                { Id: 202, ProcessName: 'cmd', MainWindowTitle: 'AdminCmd' },
+              ]),
+            })
+            return
+          }
+          self.sendJsonLine({ id, ok: true, stdout: '[]' })
+        })
+        spawned.push(proc)
+        return proc
+      },
+    })
+
+    const backend = observation.createLocalObservationBackend({
+      platform: 'win32',
+      enableControl: () => controlEnabled,
+      persistentHost: host,
+    })
+    cleanups.push(async () => { backend.dispose?.() })
+
+    expect(typeof backend.performAction).toBe('function')
+    const sig = new AbortController().signal
+
+    // Initially false: immediately throws ACTION_DRIVER_UNAVAILABLE without spawning PowerShell.
+    await expect(
+      backend.performAction!({ kind: 'click', target: 'Code', x: 200, y: 120, button: 'left' }, sig),
+    ).rejects.toMatchObject({
+      code: 'ACTION_DRIVER_UNAVAILABLE',
+      message: observation.READ_ONLY_ACTION_ERROR_MESSAGE,
+    })
+    expect(spawned).toHaveLength(0)
+
+    // Hot-enable without recreating backend -> dispatches to persistent host!
+    controlEnabled = true
+    const receipt = await backend.performAction!(
+      { kind: 'click', target: 'Code', x: 200, y: 120, button: 'left' },
+      sig,
+    )
+    expect(receipt).toEqual({ performed: 'click', x: 200, y: 120 })
+    expect(spawned).toHaveLength(1)
+
+    // Missing/foreign window target is rejected before input dispatch.
+    await expect(
+      backend.performAction!({ kind: 'type_text', target: 'MissingWindow', text: 'secret' }, sig),
+    ).rejects.toMatchObject({
+      code: 'INVALID_TARGET',
+    })
+
+    // Elevated / UIPI target is still rejected when control is enabled.
+    simulateElevatedTarget = true
+    await expect(
+      backend.performAction!({ kind: 'click', target: 'AdminCmd', x: 50, y: 50, button: 'left' }, sig),
+    ).rejects.toMatchObject({
+      code: 'BACKEND_FAILED',
+    })
+    simulateElevatedTarget = false
+
+    // Hot-disable again -> immediately blocks without dispatching to PowerShell.
+    const linesBeforeDisable = spawned[0]!.receivedLines.length
+    controlEnabled = false
+    await expect(
+      backend.performAction!({ kind: 'press_key', target: 'Code', key: 'Enter' }, sig),
+    ).rejects.toMatchObject({
+      code: 'ACTION_DRIVER_UNAVAILABLE',
+      message: observation.READ_ONLY_ACTION_ERROR_MESSAGE,
+    })
+    expect(spawned[0]!.receivedLines).toHaveLength(linesBeforeDisable)
+  })
+
+  it('wires boot persistence, live tool hot-toggle, synchronous control revocation on disable, and revokeAllGlobal', async () => {
+    // 1. Pre-seed persisted settings (`enableControl: false, ambientEnabled: true`) before plugin boot.
+    const seedStore = new observation.ObservationSettingsStore({ dshHome: tempHome })
+    await seedStore.save({ enableControl: false, ambientEnabled: true })
+
+    const executedActions: observation.ObservationAction[] = []
+    const customBackend: ObservationBackend = {
+      async listWindows() {
+        return [{ id: 301, processName: 'Code', title: 'Avenlo - VS Code' }]
+      },
+      async inspectScreen(req) {
+        return {
+          target: req.target ?? 'Code',
+          windows: [{ id: 301, processName: 'Code', title: 'Avenlo - VS Code' }],
+          elementsSummary: 'VS Code editor',
+        }
+      },
+      async performAction(action) {
+        executedActions.push(action)
+        return { performed: action.kind }
+      },
+      async sampleWatchThumbnail({ includeFrame }) {
+        const luma = new Uint8Array(observation.WATCH_THUMB_BYTES).fill(42)
+        return includeFrame
+          ? { target: 'Code', luma64x36: luma, pngBytes: new Uint8Array([1, 2, 3, 4]), width: 640, height: 360 }
+          : { target: 'Code', luma64x36: luma }
+      },
+    }
+
+    const ctx = new Context()
+    cleanups.push(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx, {
+      systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false },
+    })
+    await ctx.plugin(PluginState)
+    await ctx.plugin(UserQuestions)
+    ctx.provide('avenloObservationBackend', customBackend)
+
+    const askedQuestions: AskUserQuestionItem[] = []
+    let nextChoice: string = observation.OBSERVE_ALLOW_SESSION_LABEL
+    ctx.on('user-questions/request', async (request) => {
+      for (const q of request.questions) askedQuestions.push(q)
+      return {
+        answers: request.questions.map(q => ({
+          id: q.id,
+          selected: [nextChoice],
+        })),
+      }
+    })
+
+    await ctx.plugin(observation)
+    const loop = await mountAgentLoopTestHarness(ctx)
+    const s1 = SessionId('ctrl-settings-s1')
+    const s2 = SessionId('ctrl-settings-s2')
+    const agent1 = await loop.create(s1, { provider: 'mock', model: 'mock' })
+    const agent2 = await loop.create(s2, { provider: 'mock', model: 'mock' })
+
+    const { remote: guestRemote, sig: guestSig } = asPrincipal(ctx, { kind: 'obs-settings-guest' })
+    await expect(guestRemote.getSettings(guestSig)).rejects.toThrow(/拥有者/)
+    await expect(guestRemote.setControlEnabled(true, guestSig)).rejects.toThrow(/拥有者/)
+    await expect(guestRemote.revokeAllGlobal(guestSig)).rejects.toThrow(/拥有者/)
+
+    const { remote, sig } = asPrincipal(ctx, { kind: 'owner' })
+    const bootView = await remote.getSettings(sig)
+    expect(bootView).toEqual({
+      enableControl: false,
+      ambientEnabled: true,
+      ambientCategory: 'other',
+      ambientPaused: false,
+      activeObserveSessions: 0,
+      activeControlSessions: 0,
+    })
+    expect(ctx.get('avenloDesktopPulse')?.isEnabled()).toBe(true)
+    // Because persisted settings had `enableControl: false`, `avenlo_observe_act` is NOT mounted on root agents.
+    expect(agent1.ctx.tools.get('avenlo_observe_act', agent1)).toBeUndefined()
+
+    // 2. Hot-enable Tier-2 control via Remote -> live root agents immediately gain `avenlo_observe_act` without restart,
+    //    and Tier-2 userQuestions consent remains strictly mandatory!
+    const enabledView = await remote.setControlEnabled(true, sig)
+    expect(enabledView.enableControl).toBe(true)
+    expect(agent1.ctx.tools.get('avenlo_observe_act', agent1)).toBeDefined()
+    expect(agent2.ctx.tools.get('avenlo_observe_act', agent2)).toBeDefined()
+
+    // Grant Tier-1 observe on both sessions + Tier-2 control on both sessions.
+    nextChoice = observation.OBSERVE_ALLOW_SESSION_LABEL
+    await ctx.tools.execute({
+      name: 'avenlo_observe_screen',
+      callId: ToolCallId('obs-s1'),
+      arguments: { target: 'Code', include_screenshot: false },
+      agent: agent1,
+      signal: sig,
+    })
+    await ctx.tools.execute({
+      name: 'avenlo_observe_windows',
+      callId: ToolCallId('obs-s2'),
+      arguments: {},
+      agent: agent2,
+      signal: sig,
+    })
+
+    // Populate a watch RAM keyframe on consented session s1 so revokeAllGlobal can verify zeroing.
+    const capturedFrames = await ctx.get('avenloDesktopPulse')!.captureWatchFrame({ sessionId: s1, target: 'Code' })
+    expect(capturedFrames).toHaveLength(1)
+    expect(ctx.get('avenloDesktopPulse')!.peekWatchFrames?.(s1, 'Code')).toHaveLength(1)
+
+    nextChoice = observation.CONTROL_ALLOW_SESSION_LABEL
+    const act1 = await ctx.tools.execute({
+      name: 'avenlo_observe_act',
+      callId: ToolCallId('act-s1'),
+      arguments: { target: 'Code', action: 'press_key', key: 'Enter' },
+      agent: agent1,
+      signal: sig,
+    })
+    const act2 = await ctx.tools.execute({
+      name: 'avenlo_observe_act',
+      callId: ToolCallId('act-s2'),
+      arguments: { target: 'screen', action: 'click', x: 80, y: 90 },
+      agent: agent2,
+      signal: sig,
+    })
+    expect(act1.isError).toBe(false)
+    expect(act2.isError).toBe(false)
+    expect(executedActions).toHaveLength(2)
+    expect(askedQuestions).toHaveLength(4)
+
+    const activeView = await remote.getSettings(sig)
+    expect(activeView).toMatchObject({
+      enableControl: true,
+      ambientEnabled: true,
+      activeObserveSessions: 2,
+      activeControlSessions: 2,
+    })
+
+    // Verify `watchSettings` stream pushes initial view + live update on revocation, and `normalizeWindowsSendKey` handles space cleanly.
+    expect(observation.normalizeWindowsSendKey(' ')).toBe(' ')
+    const streamAbort = new AbortController()
+    const streamFrames: unknown[] = []
+    const streamTask = (async () => {
+      for await (const frame of remote.watchSettings(streamAbort.signal)) {
+        streamFrames.push(frame)
+        if (streamFrames.length >= 2) streamAbort.abort()
+      }
+    })().catch(() => {})
+    await new Promise<void>((resolveDelay) => { setTimeout(resolveDelay, 20) })
+
+    // 3. Turning `setControlEnabled(false)` SYNCHRONOUSLY revokes all Tier-2 control grants across s1 & s2
+    //    (even before awaiting the returned Promise!), unregisters `avenlo_observe_act`, preserves Tier-1 observe,
+    //    and persists `enableControl: false`!
+    const ctrlSigS1 = remote.status(s1, sig).controlTargets
+    expect(ctrlSigS1).toEqual(['Code'])
+    const pendingDisable = remote.setControlEnabled(false, sig)
+    // Synchronous check BEFORE awaiting `pendingDisable`:
+    expect(remote.status(s1, sig).controlTargets).toEqual([])
+    expect(remote.status(s2, sig).controlTargets).toEqual([])
+    expect(remote.status(s1, sig).observeTargets).toEqual(['Code'])
+    expect(remote.status(s2, sig).observeTargets).toEqual(['screen'])
+    expect(agent1.ctx.tools.get('avenlo_observe_act', agent1)).toBeUndefined()
+
+    const disabledView = await pendingDisable
+    expect(disabledView).toMatchObject({
+      enableControl: false,
+      activeObserveSessions: 2,
+      activeControlSessions: 0,
+    })
+    await streamTask
+    expect(streamFrames.length).toBeGreaterThanOrEqual(2)
+    expect(streamFrames.at(-1)).toMatchObject({
+      enableControl: false,
+      activeControlSessions: 0,
+    })
+    expect((await seedStore.load()).enableControl).toBe(false)
+
+    // Re-enabling control after revocation requires fresh Tier-2 confirmation (prior session control grant is gone!).
+    await remote.setControlEnabled(true, sig)
+    nextChoice = observation.DENY_LABEL
+    const deniedAfterReenable = await ctx.tools.execute({
+      name: 'avenlo_observe_act',
+      callId: ToolCallId('act-s1-reprompt'),
+      arguments: { target: 'Code', action: 'press_key', key: 'Space' },
+      agent: agent1,
+      signal: sig,
+    })
+    expect(deniedAfterReenable.isError).toBe(true)
+    expect(askedQuestions).toHaveLength(5)
+
+    // 4. `setAmbientEnabled(false)` updates L0 pulse and persists `ambientEnabled: false` to settings.json.
+    await remote.setAmbientEnabled(false, sig)
+    expect(ctx.get('avenloDesktopPulse')?.isEnabled()).toBe(false)
+    expect(await seedStore.load()).toEqual({
+      format: 1,
+      enableControl: true,
+      ambientEnabled: false,
+    })
+    await remote.setAmbientEnabled(true, sig)
+    await ctx.get('avenloDesktopPulse')!.captureWatchFrame({ sessionId: s1, target: 'Code' })
+    expect(ctx.get('avenloDesktopPulse')!.peekWatchFrames?.(s1, 'Code')).toHaveLength(1)
+
+    // 5. `revokeAllGlobal` clears observe + control across all sessions, wipes pluginState, and zeroes watch frames!
+    nextChoice = observation.CONTROL_ALLOW_SESSION_LABEL
+    await ctx.tools.execute({
+      name: 'avenlo_observe_act',
+      callId: ToolCallId('act-s2-again'),
+      arguments: { target: 'screen', action: 'press_key', key: 'Tab' },
+      agent: agent2,
+      signal: sig,
+    })
+    expect((await remote.getSettings(sig)).activeControlSessions).toBe(1)
+
+    const afterPanic = await remote.revokeAllGlobal(sig)
+    expect(afterPanic).toMatchObject({
+      activeObserveSessions: 0,
+      activeControlSessions: 0,
+    })
+    expect(remote.status(s1, sig).active).toBe(false)
+    expect(remote.status(s2, sig).active).toBe(false)
+    expect(ctx.get('avenloDesktopPulse')!.peekWatchFrames?.(s1, 'Code')).toEqual([])
+    expect(renderContextSnapshot(await ctx.systemPrompt.assemble({ agent: agent1 }))).not.toContain('avenlo-observation')
+  })
+
+  it('keeps in-memory state unchanged if persistControlEnabled(true) or persistAmbientEnabled(true) fails, while revoking synchronously on false', async () => {
+    const ctx = new Context()
+    cleanups.push(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
+    const consent = new ObservationConsentManager(ctx)
+    const states = new ObservationStateRegistry(ctx)
+    let controlFlag = false
+    let ambientFlag = false
+    let persistShouldFail = true
+    const lifetime = new AbortController()
+    cleanups.push(async () => { lifetime.abort() })
+    const makePulseSnapshot = (enabled: boolean) => ({
+      enabled,
+      category: 'other' as const,
+      paused: !enabled,
+      idleMs: 0,
+      continuousCategoryMs: 0,
+      switchCount5m: 0,
+      ideTerminalPingPong5m: 0,
+      sampledAt: Date.now(),
+    })
+    new ObservationUiRemote(
+      ctx,
+      consent,
+      states,
+      lifetime.signal,
+      {
+        subscribe: () => () => {},
+        current: () => makePulseSnapshot(ambientFlag),
+        isEnabled: () => ambientFlag,
+        setEnabled: (enabled) => {
+          ambientFlag = enabled
+          return makePulseSnapshot(ambientFlag)
+        },
+        captureWatchFrame: async () => [],
+      },
+      {
+        isControlEnabled: () => controlFlag,
+        applyControlEnabledSync: (enabled) => { controlFlag = enabled },
+        persistControlEnabled: async () => {
+          if (persistShouldFail) throw new Error('settings write error')
+        },
+        persistAmbientEnabled: async () => {
+          if (persistShouldFail) throw new Error('ambient write error')
+        },
+      },
+    )
+    const { remote, sig } = asPrincipal(ctx, { kind: 'owner' })
+
+    // 1. Enabling when persist fails MUST reject BEFORE flipping controlFlag or ambientFlag!
+    await expect(remote.setControlEnabled(true, sig)).rejects.toThrow('settings write error')
+    expect(controlFlag).toBe(false)
+    expect((await remote.getSettings(sig)).enableControl).toBe(false)
+
+    await expect(remote.setAmbientEnabled(true, sig)).rejects.toThrow('ambient write error')
+    expect(ambientFlag).toBe(false)
+
+    // 2. Enabling succeeds when persist succeeds; turning OFF with failing persist STILL immediately revokes in-memory!
+    persistShouldFail = false
+    await expect(remote.setControlEnabled(true, sig)).resolves.toMatchObject({ enableControl: true })
+    expect(controlFlag).toBe(true)
+
+    persistShouldFail = true
+    await expect(remote.setControlEnabled(false, sig)).rejects.toThrow('settings write error')
+    expect(controlFlag).toBe(false)
+    expect((await remote.getSettings(sig)).enableControl).toBe(false)
+  })
+
+  it('isolates primary screen observe consent from screen:all, screen:<n>, and ungranted windows while preserving window grants', async () => {
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx)
+    await ctx.plugin(PluginState).await()
+    await ctx.plugin(UserQuestions).await()
+    const loop = await mountAgentLoopTestHarness(ctx)
+    ctx.on('user-questions/request', async request => ({
+      answers: request.questions.map(q => ({
+        id: q.id,
+        selected: [observation.OBSERVE_ALLOW_SESSION_LABEL],
+      })),
+    }))
+
+    const consent = new ObservationConsentManager(ctx)
+    const sig = new AbortController().signal
+    const sScreen = SessionId('consent-screen-only')
+    const sWindow = SessionId('consent-code-window')
+    try {
+      const agentScreen = await loop.create(sScreen, { provider: 'mock', model: 'mock' })
+      const agentWindow = await loop.create(sWindow, { provider: 'mock', model: 'mock' })
+
+      expect(observation.hasObserveConsentForTarget(consent, sScreen, undefined)).toBe(false)
+      await consent.authorize(agentScreen, 'observe', 'screen', sig)
+      expect(observation.hasObserveConsentForTarget(consent, sScreen, undefined)).toBe(true)
+      expect(observation.hasObserveConsentForTarget(consent, sScreen, 'screen')).toBe(true)
+      expect(observation.hasObserveConsentForTarget(consent, sScreen, 'screen:all')).toBe(false)
+      expect(observation.hasObserveConsentForTarget(consent, sScreen, 'screen:2')).toBe(false)
+      expect(observation.hasObserveConsentForTarget(consent, sScreen, 'SecretWindow')).toBe(false)
+
+      await consent.authorize(agentWindow, 'observe', 'Code', sig)
+      expect(observation.hasObserveConsentForTarget(consent, sWindow, 'Code')).toBe(true)
+      expect(observation.hasObserveConsentForTarget(consent, sWindow, 'screen')).toBe(false)
+      expect(observation.hasObserveConsentForTarget(consent, sWindow, 'SecretWindow')).toBe(false)
+    } finally {
+      consent.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('keeps ObservationSettingsStore cached state and loadedFromDisk untouched when disk write fails', async () => {
+    const base = await mkdtemp(join(tmpdir(), 'avenlo-obs-settings-store-'))
+    try {
+      const blocker = join(base, 'blocker-file')
+      await writeFile(blocker, 'not-a-directory', 'utf8')
+
+      // Case 1: unpersisted store fails initial atomic write -> cached & hasPersistedSettings stay default/false.
+      const freshStore = new ObservationSettingsStore({ filePath: join(blocker, 'settings.json') })
+      expect(freshStore.hasPersistedSettings()).toBe(false)
+      expect(freshStore.current()).toMatchObject({ enableControl: false, ambientEnabled: false })
+      await expect(freshStore.update({ enableControl: true, ambientEnabled: true })).rejects.toThrow()
+      expect(freshStore.hasPersistedSettings()).toBe(false)
+      expect(freshStore.current()).toMatchObject({ enableControl: false, ambientEnabled: false })
+
+      // Case 2: persisted store fails subsequent update -> cached retains last persisted values.
+      const validDir = join(base, 'valid-dir')
+      await mkdir(validDir, { recursive: true })
+      const persistedStore = new ObservationSettingsStore({ filePath: join(validDir, 'settings.json') })
+      await persistedStore.update({ enableControl: true, ambientEnabled: false })
+      expect(persistedStore.hasPersistedSettings()).toBe(true)
+      expect(persistedStore.current()).toMatchObject({ enableControl: true, ambientEnabled: false })
+
+      await rm(validDir, { recursive: true, force: true })
+      await writeFile(validDir, 'replaced-with-file', 'utf8')
+      await expect(persistedStore.update({ enableControl: false, ambientEnabled: true })).rejects.toThrow()
+      expect(persistedStore.hasPersistedSettings()).toBe(true)
+      expect(persistedStore.current()).toMatchObject({ enableControl: true, ambientEnabled: false })
+    } finally {
+      await rm(base, { recursive: true, force: true })
+    }
+  })
+
+  it('prevents an older in-flight setControlEnabled(true) or setAmbientEnabled(true) from re-enabling after a newer disable', async () => {
+    const ctx = new Context()
+    cleanups.push(() => ctx.fiber.dispose())
+    await ctx.plugin(PluginState)
+    const consent = new ObservationConsentManager(ctx)
+    const states = new ObservationStateRegistry(ctx)
+    const lifetime = new AbortController()
+    cleanups.push(async () => {
+      lifetime.abort()
+      consent.dispose()
+      await states.dispose()
+    })
+
+    let controlFlag = false
+    let ambientFlag = false
+    const persistedControlHistory: boolean[] = []
+    const persistedAmbientHistory: boolean[] = []
+    let releaseEnableControl!: () => void
+    let releaseEnableAmbient!: () => void
+    const pendingControlEnable = new Promise<void>((resolve) => { releaseEnableControl = resolve })
+    const pendingAmbientEnable = new Promise<void>((resolve) => { releaseEnableAmbient = resolve })
+
+    const ambientStub: DesktopPulseService = {
+      current: () => ({
+        enabled: ambientFlag,
+        category: ambientFlag ? 'coding' : 'blind',
+        paused: !ambientFlag,
+        idleMs: 0,
+        continuousCategoryMs: 0,
+        switchCount5m: 0,
+        ideTerminalPingPong5m: 0,
+        sampledAt: Date.now(),
+      }),
+      isEnabled: () => ambientFlag,
+      setEnabled: (enabled) => {
+        ambientFlag = enabled
+        return ambientStub.current()
+      },
+      subscribe: () => () => {},
+      peekWatchFrames: () => [],
+      captureWatchFrame: async () => [],
+    }
+
+    new ObservationUiRemote(
+      ctx,
+      consent,
+      states,
+      lifetime.signal,
+      ambientStub,
+      {
+        isControlEnabled: () => controlFlag,
+        applyControlEnabledSync: (enabled) => { controlFlag = enabled },
+        persistControlEnabled: async (enabled) => {
+          if (enabled) await pendingControlEnable
+          persistedControlHistory.push(enabled)
+        },
+        persistAmbientEnabled: async (enabled) => {
+          if (enabled) await pendingAmbientEnable
+          persistedAmbientHistory.push(enabled)
+        },
+      },
+    )
+    const { remote, sig } = asPrincipal(ctx, { kind: 'owner' })
+
+    // Concurrent enable -> disable for Tier-2 control: disable wins immediately & after stale enable settles.
+    const staleControlEnable = remote.setControlEnabled(true, sig)
+    const newerControlDisable = remote.setControlEnabled(false, sig)
+    expect(controlFlag).toBe(false)
+    releaseEnableControl()
+    await Promise.all([staleControlEnable, newerControlDisable])
+    expect(controlFlag).toBe(false)
+    expect((await remote.getSettings(sig)).enableControl).toBe(false)
+    expect(persistedControlHistory.at(-1)).toBe(false)
+
+    // Concurrent enable -> disable for L0 ambient sensing: disable wins immediately & after stale enable settles.
+    const staleAmbientEnable = remote.setAmbientEnabled(true, sig)
+    const newerAmbientDisable = remote.setAmbientEnabled(false, sig)
+    expect(ambientFlag).toBe(false)
+    releaseEnableAmbient()
+    await Promise.all([staleAmbientEnable, newerAmbientDisable])
+    expect(ambientFlag).toBe(false)
+    expect((await remote.getSettings(sig)).ambientEnabled).toBe(false)
+    expect(persistedAmbientHistory.at(-1)).toBe(false)
+
+    // Strongly typed ScreenInspectionRequest.maxDimension forwards cleanly to local backend.
+    const capturedCommands: Array<Record<string, unknown>> = []
+    const host = new observation.PersistentPowerShellHost({
+      spawnProcess: () => new FakePowerShellProcess((req, self) => {
+        capturedCommands.push(req)
+        const id = String(req.id)
+        if (req.op === 'windows') {
+          self.sendJsonLine({ id, ok: true, stdout: '[]' })
+          return
+        }
+        self.sendJsonLine({ id, ok: true, stdout: JSON.stringify({ ok: false, reason: 'no_desktop' }) })
+      }),
+    })
+    const backend = observation.createLocalObservationBackend({
+      platform: 'win32',
+      persistentHost: host,
+    })
+    cleanups.push(async () => { backend.dispose?.() })
+    await backend.inspectScreen({ target: 'screen', includeScreenshot: true, maxDimension: 960 }, sig)
+    const screenReq = capturedCommands.find(cmd => cmd.op === 'screen')
+    expect(screenReq?.maxDimension).toBe(960)
+  })
+})

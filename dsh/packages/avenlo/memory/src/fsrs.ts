@@ -1,0 +1,399 @@
+/**
+ * 学习域 FSRS-6 DSR（21 参数幂律遗忘曲线）人类掌握状态机、工程确定性槽位抽取与跨工作区可迁移性过滤。
+ * 遵循 2025–2026 顶刊/顶会共识：AI 侧知识本体零衰减，仅人类掌握态按 FSRS-6 反向紧迫度调度复习。
+ */
+import { isStudyMemoryText } from './confirmation-policy.ts'
+import type { MemoryFsrsState, MemoryKind, MemoryRecord } from './types.ts'
+
+/** FSRS-6 默认 21 参数（w0–w20，含 w20 个性化幂律衰减指数）。 */
+export const FSRS6_DEFAULT_WEIGHTS: readonly number[] = [
+  0.212, 1.2931, 2.3065, 8.2956,
+  6.4133, 0.8334, 3.0194, 0.001,
+  1.8722, 0.1666, 0.796, 1.4835,
+  0.0614, 0.2629, 1.6483, 0.6014,
+  1.8729, 0.5425, 0.0912, 0.0658,
+  0.1542,
+] as const
+
+/** 默认目标保持率阈值；人类可提取率跌破此值时复习紧迫度上升。 */
+export const FSRS_DEFAULT_TARGET_RETENTION = 0.85
+/** 晋升 verified_mastered 的最低跨间隔复测次数与稳定性门槛（天）。 */
+export const FSRS_MASTERY_MIN_VERIFIED_INTERVALS = 2
+export const FSRS_MASTERY_MIN_STABILITY_DAYS = 21
+const MIN_SPACED_INTERVAL_MS = 20 * 3_600_000
+
+const clamp = (value: number, min: number, max: number): number => Math.min(max, Math.max(min, value))
+
+/**
+ * 计算 FSRS-6 幂律可提取率 R(t, S) ∈ [0, 1]（t = S 时 R = 0.9）。
+ */
+export function computeFsrsRetrievability(
+  state: MemoryFsrsState,
+  nowMs = Date.now(),
+  decayExponent = FSRS6_DEFAULT_WEIGHTS[20] ?? 0.1542,
+): number {
+  const lastMs = Date.parse(state.lastReviewedAt)
+  if (!Number.isFinite(lastMs)) return 0.5
+  const elapsedDays = Math.max(0, (nowMs - lastMs) / 86_400_000)
+  const stability = Math.max(0.1, state.stabilityDays)
+  const decay = Math.max(0.05, decayExponent)
+  const factor = Math.pow(0.9, -1 / decay) - 1
+  return clamp(Math.pow(1 + factor * (elapsedDays / stability), -decay), 0, 1)
+}
+
+/**
+ * 计算学习域复习紧迫度（随 R(t) 下跌单调上升）；未达到期阈值前保持温和，跌破后显著抬升。
+ */
+export function computeStudyReviewUrgency(
+  state: MemoryFsrsState,
+  nowMs = Date.now(),
+  targetRetention = FSRS_DEFAULT_TARGET_RETENTION,
+): number {
+  const retrievability = computeFsrsRetrievability(state, nowMs)
+  const deficit = Math.max(0, targetRetention - retrievability)
+  const base = 1 - retrievability
+  return clamp(base + deficit * 1.5, 0, 2)
+}
+
+/**
+ * 按目标保持率（默认 0.85）与幂律衰减指数 w20 反解 FSRS-6 下次复习间隔（天）。
+ */
+function invertFsrsIntervalDays(
+  stabilityDays: number,
+  targetRetention = FSRS_DEFAULT_TARGET_RETENTION,
+  decayExponent = FSRS6_DEFAULT_WEIGHTS[20] ?? 0.1542,
+): number {
+  const decay = Math.max(0.05, decayExponent)
+  const factor = Math.pow(0.9, -1 / decay) - 1
+  const safeTarget = clamp(targetRetention, 0.5, 0.99)
+  const raw = (Math.max(0.1, stabilityDays) / factor) * (Math.pow(safeTarget, -1 / decay) - 1)
+  return clamp(Math.round(raw * 10) / 10, 0.5, 365)
+}
+
+/**
+ * 创建学习域新错题/薄弱点的初始 FSRS-6 状态（基于 w0–w5 初始化 D/S，首次复习至少 24 小时后验证，杜绝“当下懂了=已掌握”）。
+ */
+export function createInitialFsrsState(nowIso = new Date().toISOString(), weak = true): MemoryFsrsState {
+  const w = FSRS6_DEFAULT_WEIGHTS
+  const nowMs = Date.parse(nowIso)
+  const safeNowMs = Number.isFinite(nowMs) ? nowMs : Date.now()
+  const initialRating = weak ? 1 : 3
+  const w0 = w[0] ?? 0.212
+  const w2 = w[2] ?? 2.3065
+  const w4 = w[4] ?? 6.4133
+  const w5 = w[5] ?? 0.8334
+  const stabilityDays = Math.round(clamp(weak ? Math.max(1.0, w0) : Math.max(2.3, w2), 0.5, 30) * 100) / 100
+  const difficulty = Math.round(clamp(w4 - Math.exp(w5 * (initialRating - 1)) + 1, 1, 10) * 100) / 100
+  const intervalDays = invertFsrsIntervalDays(stabilityDays)
+  const nextReviewAt = new Date(safeNowMs + intervalDays * 86_400_000).toISOString()
+  return {
+    difficulty,
+    stabilityDays,
+    lastReviewedAt: new Date(safeNowMs).toISOString(),
+    nextReviewAt,
+    reps: 0,
+    lapses: weak ? 1 : 0,
+    verifiedIntervals: 0,
+  }
+}
+
+/**
+ * 按 4 档评分（1=Again 错/忘, 2=Hard 提示后对, 3=Good 独立做对, 4=Easy 迅速变式做对）推进完整 21 参数 FSRS-6 DSR 状态，
+ * 并按目标保持率 0.85 反解下次复习间隔。
+ * 仅当经历 >=2 次跨间隔（>=20h）独立成功复测且稳定性 >=21 天时才允许晋升 `mastered`。
+ */
+export function advanceFsrsState(
+  previous: MemoryFsrsState | undefined,
+  rating: 1 | 2 | 3 | 4,
+  nowIso = new Date().toISOString(),
+  targetRetention = FSRS_DEFAULT_TARGET_RETENTION,
+): { readonly fsrs: MemoryFsrsState; readonly promotedToMastered: boolean } {
+  if (rating !== 1 && rating !== 2 && rating !== 3 && rating !== 4) {
+    throw new Error('memory: FSRS rating 必须为 1–4 整数。')
+  }
+  const w = FSRS6_DEFAULT_WEIGHTS
+  const nowMs = Date.parse(nowIso)
+  const safeNowMs = Number.isFinite(nowMs) ? nowMs : Date.now()
+  const base = previous ?? createInitialFsrsState(new Date(safeNowMs).toISOString(), rating === 1)
+  const lastMs = Date.parse(base.lastReviewedAt)
+  const elapsedMs = Number.isFinite(lastMs) ? Math.max(0, safeNowMs - lastMs) : 0
+  const elapsedDays = elapsedMs / 86_400_000
+  const r = computeFsrsRetrievability(base, safeNowMs, w[20] ?? 0.1542)
+
+  // FSRS-6 难度均值回归更新（使用 w4, w5, w6, w7）
+  const d0Good = clamp((w[4] ?? 6.4133) - Math.exp((w[5] ?? 0.8334) * 2) + 1, 1, 10)
+  const deltaD = -(w[6] ?? 3.0194) * (rating - 3)
+  const dampedD = base.difficulty + deltaD * ((10 - base.difficulty) / 9)
+  const w7 = w[7] ?? 0.001
+  const nextD = clamp(w7 * d0Good + (1 - w7) * dampedD, 1, 10)
+
+  let nextS: number
+  let nextLapses = base.lapses
+  let nextVerified = base.verifiedIntervals
+
+  if (base.reps === 0 && (previous === undefined || elapsedDays < 1)) {
+    // 首次复测（含建卡时预置 reps=0 初始态且未跨日）：按 w0..w3 初始化稳定性，不重复叠加初始 weak lapses
+    const initS = w[rating - 1] ?? 1.0
+    nextS = clamp(Math.max(0.5, initS), 0.5, 3650)
+    if (rating === 1) {
+      nextLapses = Math.max(1, base.lapses)
+      nextVerified = 0
+    }
+  } else if (elapsedDays < 1 && base.reps > 0) {
+    // 同日短间隔复习（FSRS-6 使用 w17, w18, w19）；严格遵守 20h 跨间隔门槛
+    const shortTermFactor = Math.exp((w[17] ?? 0.5425) * (rating - 3 + (w[18] ?? 0.0912)))
+      * Math.pow(Math.max(0.1, base.stabilityDays), -(w[19] ?? 0.0658))
+    const boundedFactor = rating >= 3 ? Math.max(1, shortTermFactor) : shortTermFactor
+    nextS = clamp(base.stabilityDays * boundedFactor, 0.2, 3650)
+    if (rating === 1) {
+      nextLapses += 1
+      nextVerified = 0
+    } else if (rating >= 3 && elapsedMs >= MIN_SPACED_INTERVAL_MS) {
+      nextVerified += 1
+    }
+  } else if (rating === 1) {
+    // 遗忘后稳定性重置（FSRS-6 使用 w11, w12, w13, w14）
+    nextLapses = base.reps === 0 ? Math.max(1, base.lapses) : base.lapses + 1
+    nextVerified = 0
+    const sForget = (w[11] ?? 1.4835)
+      * Math.pow(nextD, -(w[12] ?? 0.0614))
+      * (Math.pow(base.stabilityDays + 1, w[13] ?? 0.2629) - 1)
+      * Math.exp((w[14] ?? 1.6483) * (1 - r))
+    nextS = clamp(Math.min(base.stabilityDays, Math.max(w[0] ?? 0.212, sForget)), 0.2, 3650)
+  } else {
+    // 跨日回忆成功稳定性增长（FSRS-6 使用 w8, w9, w10, w15, w16）
+    const hardPenalty = rating === 2 ? (w[15] ?? 0.6014) : 1
+    const easyBonus = rating === 4 ? (w[16] ?? 1.8729) : 1
+    const gain = Math.exp(w[8] ?? 1.8722)
+      * (11 - nextD)
+      * Math.pow(Math.max(0.1, base.stabilityDays), -(w[9] ?? 0.1666))
+      * (Math.exp((w[10] ?? 0.796) * (1 - r)) - 1)
+      * hardPenalty
+      * easyBonus
+    nextS = clamp(base.stabilityDays * (1 + Math.max(0.15, gain)), 0.5, 3650)
+    if (rating >= 3 && elapsedMs >= MIN_SPACED_INTERVAL_MS) {
+      nextVerified += 1
+    }
+  }
+
+  const intervalDays = invertFsrsIntervalDays(nextS, targetRetention, w[20] ?? 0.1542)
+  const fsrs: MemoryFsrsState = {
+    difficulty: Math.round(nextD * 100) / 100,
+    stabilityDays: Math.round(nextS * 100) / 100,
+    lastReviewedAt: new Date(safeNowMs).toISOString(),
+    nextReviewAt: new Date(safeNowMs + intervalDays * 86_400_000).toISOString(),
+    reps: base.reps + 1,
+    lapses: nextLapses,
+    verifiedIntervals: nextVerified,
+  }
+  const promotedToMastered = rating >= 3
+    && fsrs.verifiedIntervals >= FSRS_MASTERY_MIN_VERIFIED_INTERVALS
+    && fsrs.stabilityDays >= FSRS_MASTERY_MIN_STABILITY_DAYS
+  return { fsrs, promotedToMastered }
+}
+
+/**
+ * 0-Token 确定性工程互斥槽位键抽取（严格限定项目域，按子服务/前后端分层/运行时语言细分槽位，
+ * 杜绝跨服务端口、前后端框架、多语言版本或学习笔记之间静默误覆盖）。
+ */
+const SLOT_TROUBLESHOOTING_RE = /(?:踩坑|有个坑|的坑|大坑|深坑|排障|报错|异常|\bbug\b|失败|警告|问题排查|修复了|会导致|引发|崩溃|被占用|死锁|\boom\b|兼容性|锁库)/iu
+const SLOT_CLAUSE_NEGATION_RE = new RegExp([
+  String.raw`(?:禁止|严禁|切勿|切忌|勿用|禁用|停用|弃用|不能暴露|禁公网|`,
+  String.raw`(?:避免|不要|别|不能|不再|暂不|不建议|不推荐)(?:再|继续|直接|随便|轻易)?`,
+  String.raw`(?:使用|用|采用|改用|改为|选|监听|开放|暴露))`,
+].join(''), 'iu')
+
+function stripNegatedSlotClauses(norm: string): string {
+  const kept: string[] = []
+  for (const rawClause of norm.split(/[，,。；;！!？?\n]+/u)) {
+    const clause = rawClause.trim()
+    if (clause.length === 0) continue
+    if (!SLOT_CLAUSE_NEGATION_RE.test(clause)) {
+      kept.push(clause)
+      continue
+    }
+    // 仅在显式转折“而/而是/转而 + 改为/改用/换用/迁移到”时保留后半句正面选型，且后半句不得再含否定。
+    const pivot = /(?:转?而(?:是)?\s*((?:统一|正式)?(?:改用|改为|换用|换成|迁移到)[\s\S]+))$/iu.exec(clause)
+    if (pivot?.[1] !== undefined && !SLOT_CLAUSE_NEGATION_RE.test(pivot[1])) {
+      kept.push(pivot[1].trim())
+    }
+  }
+  return kept.join('，')
+}
+
+export function extractDeterministicSlotKey(text: string, domain?: string, kind?: string): string | undefined {
+  if (domain === 'daily' || domain === 'study') return undefined
+  if (kind === 'mistake' || kind === 'weak_concept' || kind === 'reference' || kind === 'pitfall' || kind === 'feedback') return undefined
+  const norm = text.normalize('NFKC').toLowerCase()
+  if (domain === undefined && (isStudyMemoryText(text) || /\b(?:http|https|ssh|ftp|smtp|dns)\b.*(?:端口|port)/iu.test(norm))) {
+    return undefined
+  }
+  // 排障/踩坑/报错文本无条件不抢占正面选型互斥槽位，即使句中夹带“从 X 迁移到 Y”。
+  if (SLOT_TROUBLESHOOTING_RE.test(norm)) return undefined
+  // 分句级剥离所有否定禁令子句，确保“不要再用 npm / 项目改用原生 SQL，不要再用 drizzle”绝不抢占正面选型槽位。
+  const positiveNorm = stripNegatedSlotClauses(norm)
+  if (positiveNorm.length === 0) return undefined
+  if (/(?:包管理器|package\s*manager|(?:统一|改|固定)?(?:使用|用)\s*(?:pnpm|npm|yarn|bun)(?![a-z0-9_-]))/iu.test(positiveNorm)) {
+    return 'project:pkg-manager'
+  }
+  const portRe = new RegExp([
+    String.raw`(?:端口|port)\s*(?:(?:统一|默认|固定){0,2}`,
+    String.raw`(?:是|为|用|改成|改为|监听|固定|运行在)|[:=])?\s*\d{2,5}`,
+    String.raw`|(?:127\.0\.0\.1|localhost):\d{2,5}`,
+  ].join(''), 'iu')
+  const portMatch = portRe.exec(positiveNorm)
+  if (portMatch !== null) {
+    // 优先根据紧邻端口声明前的上下文识别所属服务，避免“Vite 前端连接后端 API 端口 8080”误归前端。
+    const portContext = positiveNorm.slice(Math.max(0, portMatch.index - 24), portMatch.index + portMatch[0].length + 12)
+    if (/(?:postgres(?:ql)?|\bpg\b|mysql|mariadb|mongodb|数据库)/iu.test(portContext)) return 'project:port:database'
+    if (/(?:redis|memcached|缓存)/iu.test(portContext)) return 'project:port:redis'
+    if (/(?:后端|backend|\bapi\b|gateway|网关|服务端(?!口))/iu.test(portContext)) return 'project:port:backend'
+    if (/(?:前端|frontend|web\s*端|client|vite|next\.?js|nuxt|dev\s*server|预览)/iu.test(portContext)) return 'project:port:frontend'
+    if (/(?:postgres(?:ql)?|\bpg\b|mysql|mariadb|mongodb|数据库)/iu.test(positiveNorm)) return 'project:port:database'
+    if (/(?:redis|memcached|缓存)/iu.test(positiveNorm)) return 'project:port:redis'
+    if (/(?:前端|frontend|web\s*端|client|vite|next\.?js|nuxt|dev\s*server|预览)/iu.test(positiveNorm)) return 'project:port:frontend'
+    if (/(?:后端|backend|\bapi\b|server|gateway|网关|服务端(?!口))/iu.test(positiveNorm)) return 'project:port:backend'
+    if (/(?:默认(?:开发|服务)?端口|项目(?:默认)?端口|开发服务端口|本地开发端口)/iu.test(positiveNorm)) return 'project:port:default'
+    return undefined
+  }
+  const buildToolRe = new RegExp([
+    String.raw`(?:构建工具|打包工具|bundler|`,
+    String.raw`改用\s*(?:vite|webpack|tsdown|esbuild|turbopack|rspack|rollup)(?![a-z0-9_-])|`,
+    String.raw`用\s*(?:vite|webpack|tsdown|esbuild|turbopack|rspack|rollup)(?![a-z0-9_-])\s*(?:构建|打包))`,
+  ].join(''), 'iu')
+  if (buildToolRe.test(positiveNorm)) {
+    return 'project:build-tool'
+  }
+  const databaseRe = new RegExp([
+    String.raw`(?:数据库(?:选型|用|改为|改用|换用|是|为)|`,
+    String.raw`(?:使用|采用|改用|迁移到)\s*(?:postgres(?:ql)?|mysql|sqlite|mongodb|duckdb)(?![a-z0-9_-]))`,
+  ].join(''), 'iu')
+  if (databaseRe.test(positiveNorm)) {
+    return 'project:database'
+  }
+  const ormRe = new RegExp([
+    String.raw`(?:\borm\b\s*(?:框架|选型|统一用|使用|采用|改用|改为|固定用|是|为)|`,
+    String.raw`(?:使用|采用|改用|迁移到)\s*(?:drizzle|prisma|typeorm|sequelize|sqlalchemy|mybatis)(?![a-z0-9_-]))`,
+  ].join(''), 'iu')
+  if (ormRe.test(positiveNorm)) {
+    return 'project:orm'
+  }
+  const frontendRe = new RegExp([
+    String.raw`(?:前端框架|(?:使用|采用|改用|迁移到|固定用)\s*(?:next\.?js|nuxt|remix|sveltekit|astro)(?![a-z0-9_-])|`,
+    String.raw`从\s*(?:react|vue|angular|next\.?js|nuxt)(?![a-z0-9_-])\s*(?:换到|迁移到|改为|改用))`,
+  ].join(''), 'iu')
+  if (frontendRe.test(positiveNorm)) {
+    return 'project:framework:frontend'
+  }
+  const backendRe = new RegExp([
+    String.raw`(?:后端框架|服务框架|web\s*框架|`,
+    String.raw`(?:使用|采用|改用|迁移到|固定用)\s*(?:express|fastify|hono|nestjs|koa|spring\s*boot|fastapi|flask|django|gin)(?![a-z0-9_-])|`,
+    String.raw`从\s*(?:express|fastify|koa|flask|django|gin)(?![a-z0-9_-])\s*(?:换到|迁移到|改为|改用))`,
+  ].join(''), 'iu')
+  if (backendRe.test(positiveNorm)) {
+    return 'project:framework:backend'
+  }
+  if (/(?:e2e\s*(?:测试)?框架|端到端测试|(?:使用|采用|改用)\s*(?:playwright|cypress)(?![a-z0-9_-]))/iu.test(positiveNorm)) {
+    return 'project:test-runner:e2e'
+  }
+  if (/(?:测试框架|单测(?:框架|用|改用|统一用)|(?:使用|采用|改用)\s*(?:vitest|jest|pytest|junit)(?![a-z0-9_-]))/iu.test(positiveNorm)) {
+    return 'project:test-runner:unit'
+  }
+  if (/(?:(?:认证|鉴权)(?:方案|方式|统一用|使用|采用|改用|改为)|auth(?:entication)?\s*(?:uses?|switched|migrated))/iu.test(positiveNorm)) {
+    return 'project:auth-impl'
+  }
+  if (domain === 'project') {
+    // 严格要求左右连字符隔离与显式版本信号，避免“ts-node 10.9 / vite-node 2.0 / cluster node 1 / go 2 steps”误撞。
+    const rtRe = new RegExp([
+      String.raw`(?<![a-z0-9_-])(node(?:\.js)?|python|java|jdk|golang|go|rust)(?![a-z0-9_-])`,
+      String.raw`(?:\s*(?:版本|version)\s*(?:>=?|==|v)?\d+(?:\.\d+)?|\s*(?:>=?|==|v)\d+(?:\.\d+)?`,
+      String.raw`|\s+\d+\.\d+|\s+\d+\s*(?:版本|运行时|环境|runtime))`,
+    ].join(''), 'iu')
+    const rtMatch = rtRe.exec(positiveNorm)
+    if (rtMatch?.[1] !== undefined) {
+      const lang = rtMatch[1].startsWith('node')
+        ? 'node'
+        : rtMatch[1] === 'jdk'
+          ? 'java'
+          : rtMatch[1] === 'golang'
+            ? 'go'
+            : rtMatch[1]
+      return `project:runtime:${lang}`
+    }
+  }
+  return undefined
+}
+
+const PUBLIC_TECH_ENTITIES_PATTERN = String.raw`\b(?:sqlite|wal|fts5|postgres(?:ql)?|mysql|redis|pnpm|npm|yarn|bun|vite|webpack|tsdown|esbuild|next\.?js|react|vue|svelte|typescript|javascript|node(?:\.js)?|electron|rust|cargo|usize|python|pytest|fastapi|java|spring|mybatis|docker|kubernetes|git|worktree|powershell|bash|cors|oauth|jwt|tls|ssl|http|tcp|udp|vitest|jest|playwright|drizzle|prisma|hono|fastify|express|latex|fsrs)\b`
+const PUBLIC_TECH_ENTITIES_RE = new RegExp(PUBLIC_TECH_ENTITIES_PATTERN, 'giu')
+const PUBLIC_TECH_ENTITY_TEST_RE = new RegExp(PUBLIC_TECH_ENTITIES_PATTERN, 'iu')
+
+/**
+ * 0-Token 确定性提取卡片关联的规范实体键（供 HippoRAG 2 无损二分图 2-hop PPR 与 `card_entity_refs` 失效反链扫描）。
+ */
+export function extractEntityKeys(input: {
+  readonly text: string
+  readonly topic?: string
+  readonly globs?: readonly string[]
+  readonly tags?: readonly string[]
+  readonly slotKey?: string
+}): string[] {
+  const keys = new Set<string>()
+  const norm = input.text.normalize('NFKC')
+  if (input.slotKey) keys.add(`slot:${input.slotKey}`)
+  if (input.topic?.trim()) keys.add(`topic:${input.topic.trim().toLowerCase()}`)
+  for (const tag of input.tags ?? []) {
+    const clean = tag.trim().toLowerCase()
+    if (clean.length >= 2) keys.add(`tag:${clean}`)
+  }
+  for (const glob of input.globs ?? []) {
+    const clean = glob.trim().replaceAll('\\', '/').toLowerCase()
+    if (clean.length >= 2) keys.add(`glob:${clean}`)
+  }
+  for (const m of norm.match(PUBLIC_TECH_ENTITIES_RE) ?? []) {
+    keys.add(`tech:${m.toLowerCase()}`)
+  }
+  for (const portMatch of norm.matchAll(/(?:端口|port|:)\s*(\d{3,5})\b/giu)) {
+    const port = portMatch[1]
+    if (port !== undefined) keys.add(`port:${port}`)
+  }
+  for (const pathMatch of norm.matchAll(/\b(?:packages|src|apps)\/[a-z0-9_./-]{2,60}/giu)) {
+    const p = pathMatch[0]?.toLowerCase()
+    if (p) keys.add(`path:${p}`)
+  }
+  return [...keys].slice(0, 24)
+}
+
+/**
+ * 判定工作区记忆是否属于安全可跨项目迁移的通用技术经验（白名单公共技术词 + 工作区私有标识拒绝表）。
+ */
+export function classifyTransferability(input: {
+  readonly text: string
+  readonly kind?: MemoryKind
+  readonly workspaceLabel?: string
+  readonly confidentialWorkspace?: boolean
+}): 'portable' | 'workspace_bound' {
+  if (input.confidentialWorkspace) return 'workspace_bound'
+  if (input.kind !== 'pitfall' && input.kind !== 'template') return 'workspace_bound'
+  const norm = input.text.normalize('NFKC')
+  if (!PUBLIC_TECH_ENTITY_TEST_RE.test(norm)) return 'workspace_bound'
+  // 含具体本地端口、盘符路径、仓库内路径或专有内部域名一律绑定当前工作区，防 NDA 静默外泄。
+  if (/(?:[a-z]:\\|\/Users\/|\/home\/|127\.0\.0\.1:\d+|localhost:\d+|\bpackages\/|\bapps\/|\.internal\b|\.corp\b|\.local\b)/iu.test(norm)) {
+    return 'workspace_bound'
+  }
+  if (input.workspaceLabel !== undefined) {
+    const cleanWs = input.workspaceLabel.trim().toLowerCase()
+    if (cleanWs.length >= 3 && norm.toLowerCase().includes(cleanWs)) {
+      return 'workspace_bound'
+    }
+  }
+  return 'portable'
+}
+
+/** 判断一条记录是否属于学习域需 FSRS-6 复习追踪的薄弱/错题条目。 */
+export function isFsrsTrackedStudyRecord(record: Pick<MemoryRecord, 'domain' | 'kind' | 'mastery'>): boolean {
+  return record.domain === 'study'
+    && (record.kind === 'mistake' || record.kind === 'weak_concept')
+    && record.mastery !== 'mastered'
+    && record.mastery !== 'resolved'
+}

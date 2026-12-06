@@ -1,0 +1,43 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/avenlo/observation/README.md
+/:
+  en: d75a6417978e5517
+  zh: 7b94377e43f38662
+/deepseek-ai-dsh-avenlo-observation:
+  en: 000c12e2db74502f
+  zh: e0d8d740f1b3c83f
+/deepseek-ai-dsh-avenlo-observation/summary:
+  en: b1e130ebc88f026f
+  zh: 3eec73a1769777f2
+/deepseek-ai-dsh-avenlo-observation/table-of-contents:
+  en: e1837e03a568732b
+  zh: eb6f277e733556d9
+/deepseek-ai-dsh-avenlo-observation/consent-revocation-guards-and-pluginstate-ownership:
+  en: 6729da9eda4e9584
+  zh: 87297c22c68caa30
+/deepseek-ai-dsh-avenlo-observation/backend-seam-and-windows-png-capture:
+  en: 65b36b24bd87e360
+  zh: d33a31ace70b6daa
+/deepseek-ai-dsh-avenlo-observation/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-avenlo-observation/model-experience/observation-projection-and-tools:
+  en: 4476ee0e071fefd7
+  zh: 5c2b90164f13109e
+/deepseek-ai-dsh-avenlo-observation/model-experience/observation-projection-and-tools/what-the-model-sees:
+  en: e575e4ea6ea1ca22
+  zh: 63fef586584e5497
+/deepseek-ai-dsh-avenlo-observation/model-experience/observation-projection-and-tools/token-effect:
+  en: 32b762999efb70b0
+  zh: 98a4e2499bbb3f9c
+/deepseek-ai-dsh-avenlo-observation/model-experience/observation-projection-and-tools/kv-cache-effect:
+  en: 1827a10dc5a5d9d8
+  zh: d0937492416a6f75
+/deepseek-ai-dsh-avenlo-observation/known-limitations-and-deferred-work:
+  en: 2002f6c8674ced72
+  zh: 75250f000a81968f
+/deepseek-ai-dsh-avenlo-observation/known-limitations-and-deferred-work/dev-note:
+  en: e67f633dc6fe7773
+  zh: 3bb0c20c93f16f98

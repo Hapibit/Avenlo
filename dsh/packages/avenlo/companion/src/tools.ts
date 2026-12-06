@@ -1,23 +1,202 @@
 /** 人设、可编辑模拟成长与本 Session 状态均由逻辑工具指令改变。 */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { CompanionStore } from './store.ts'
 import type { CompanionStyle, GrowthId, GrowthUpdate } from './types.ts'
+import { CompanionHost } from './approval.ts'
+import { checkGrowthRetention, growthCandidate } from './growth-retention.ts'
+import { registerLifestyleTools } from './lifestyle-tools.ts'
+import { registerPersonalTodoTool } from './personal-todo-tool.ts'
+import type { CompanionGenerationBridge } from './generation.ts'
+import { emitCompanionUpdated } from './events.ts'
+import { inspectCompanionSession } from './session-evidence.ts'
+import { renderCompanionGetOutput } from './tool-render.ts'
+import type {} from '@deepseek-ai/dsh-llm'
+import type {} from '@deepseek-ai/dsh-user-questions'
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    /** Final ASR text issued by the live voice owner; internal handoffs use `avenlo-voice` (legacy `dsh-livevoice`). */
+    'user-voice': { kind: 'user'; form: 'voice-final'; callToken: string; transcriptId: string }
+  }
+}
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    /** Host 侧只读实时语音通话存在状态与本轮真 ASR 定稿核验服务。 */
+    avenloVoicePresence: {
+      hasActiveCall(sessionId?: string): boolean
+      activeCallCount(): number
+      verifiedAsrTextForMessage?(sessionId: string, messageId: string): string | undefined
+    }
+    /** Host 侧只读已核验桌宠输入来源服务（绑定 sessionId + messageId + requestId，纯内存零落盘）。 */
+    avenloPetPresence: {
+      verifiedPetTextForMessage?(sessionId: string, messageId: string): string | undefined
+      isVerifiedPetMessage?(sessionId: string, messageId: string, requestId?: string): boolean
+    }
+  }
+}
+
+interface OwnerSourceLike {
+  readonly kind: string
+  readonly [key: string]: unknown
+}
+
+function isVoiceFinalSource(source: OwnerSourceLike): boolean {
+  if (source.kind !== 'user' || !('form' in source) || source.form !== 'voice-final') return false
+  if (!('callToken' in source) || typeof source.callToken !== 'string' || source.callToken.length === 0) return false
+  if (!('transcriptId' in source) || typeof source.transcriptId !== 'string' || source.transcriptId.length === 0) return false
+  return Object.keys(source).every(key => ['kind', 'form', 'callToken', 'transcriptId'].includes(key))
+}
+
+function isHostTextSource(source: OwnerSourceLike): boolean {
+  if (!('rpcId' in source) || typeof source.rpcId !== 'string' || source.rpcId.length === 0) return false
+  if ('form' in source && source.form !== undefined) return false
+  return Object.keys(source).every(key => ['kind', 'rpcId', 'clientTimeZone'].includes(key))
+}
+
+function isOwnerUserSource(source: OwnerSourceLike): boolean {
+  if (source.kind !== 'user') return false
+  if ('principal' in source && source.principal !== undefined) return false
+  return isVoiceFinalSource(source) || isHostTextSource(source)
+}
 
 const output = {
   schema: { type: 'object', additionalProperties: false, properties: { result: { type: 'string', required: true } } },
   render: (_args: object, value: { result: string }) => [{ type: 'text' as const, text: value.result }],
 } as const
 
-/** 把调用时真实 Session/事件写入模拟附录来源，避免模型伪造身份。 */
-function origin(agent: Agent): string {
-  const seq = agent.session.snapshotEvents().findLast(event => event.type === 'user/message' && event.data.source.kind === 'user')?.seq
-  return `Session ${agent.session.id}; source ${seq ?? 'none'}; 逻辑工具指令，模拟特征而非真实经历`
+const companionGetOutput = {
+  schema: output.schema,
+  render: (_args: object, value: { result: string }) => [{ type: 'text' as const, text: renderCompanionGetOutput(value.result) }],
+} as const
+
+function verifiedPetTextForEvent(agent: Agent, event: SessionEvent): string | undefined {
+  if (event.type !== 'user/message') return undefined
+  const sourceKind: string = event.data.source.kind
+  if (sourceKind !== 'avenlo-pet') return undefined
+  if ('principal' in event.data.source && event.data.source.principal !== undefined) return undefined
+  const messageId = typeof event.data.id === 'string' && event.data.id.length > 0 ? String(event.data.id) : undefined
+  if (messageId === undefined) return undefined
+  const verified = agent.ctx.get('avenloPetPresence')?.verifiedPetTextForMessage?.(agent.session.id, messageId)?.trim()
+  return verified !== undefined && verified.length > 0 ? verified : undefined
 }
 
-/** 在登记句柄的同一 fiber 注册工具，不开放别域读取或私有模型链。 */
-export function registerCompanionTools(owner: Context, agent: Agent, store: CompanionStore, publish: () => void, lifetime: AbortSignal): void {
+function inputTextForEvent(agent: Agent, event: SessionEvent): string {
+  if (event.type !== 'user/message') return ''
+  const verifiedPet = verifiedPetTextForEvent(agent, event)
+  if (verifiedPet !== undefined) return verifiedPet
+  return event.data.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
+}
+
+/** 把调用时真实 Session/事件写入模拟附录来源，避免模型伪造身份。 */
+function origin(
+  agent: Agent, events: readonly SessionEvent[], signal: AbortSignal, action: 'add' | 'edit' | 'remove',
+  seq?: number, callId?: string, generation?: CompanionGenerationBridge,
+): { source: string; texts: string[]; sourceSeq: number; record?: ReturnType<CompanionGenerationBridge['authorizeGrowth']> } {
+  const isEligible = (event: (typeof events)[number]): boolean =>
+    event.type === 'user/message' && agent.session.isOwnSeq(event.seq) && (
+      event.data.source.kind === 'user'
+      || verifiedPetTextForEvent(agent, event) !== undefined
+      || (event.data.source.kind === 'avenlo-companion-generation' && event.data.source.purpose === 'growth-evolution')
+    )
+  const userInputs = events.filter(event =>
+    event.type === 'user/message'
+    && agent.session.isOwnSeq(event.seq)
+    && (event.data.source.kind === 'user' || verifiedPetTextForEvent(agent, event) !== undefined))
+  const call = events.findLast(event => event.type === 'tool/call' && event.data.callId === callId && agent.session.isOwnSeq(event.seq))
+  const start = call?.type === 'tool/call'
+    ? events.findLast(event =>
+      event.type === 'turn/start' && event.data.turn === call.data.turn && agent.session.isOwnSeq(event.seq) && event.seq < call.seq)
+    : undefined
+  const current = start === undefined || call === undefined
+    ? []
+    : events.filter(event => isEligible(event) && event.seq > start.seq && event.seq < call.seq)
+  let input: (typeof events)[number] | undefined
+  if (seq !== undefined) {
+    input = events.find(event => event.seq === seq && isEligible(event))
+  } else if (current.length === 1 && current[0]?.type === 'user/message' && current[0].data.source.kind === 'avenlo-companion-generation') {
+    input = current[0]
+  } else if (
+    userInputs.length === 1
+    && current.length <= 1
+    && (current.length === 0 || (
+      current[0]?.type === 'user/message'
+      && (current[0].data.source.kind === 'user' || verifiedPetTextForEvent(agent, current[0]) !== undefined)
+    ))
+  ) {
+    input = userInputs[0]
+  } else {
+    const refs = current.slice(-8).map(event => ({
+      seq: event.seq,
+      text: inputTextForEvent(agent, event).slice(0, 120),
+    }))
+    throw new Error(`companion: 请根据本回合原话明确指定 source_seq 后重试。source_refs=${JSON.stringify(refs)}`)
+  }
+  if (input?.type !== 'user/message') throw new Error('companion: source_seq 必须指向本会话用户输入。')
+  const verifiedPet = verifiedPetTextForEvent(agent, input)
+  if (input.data.source.kind === 'user' || verifiedPet !== undefined) {
+    if (input.data.source.kind === 'user' && !isOwnerUserSource(input.data.source)) {
+      throw new Error('companion: 无法确认用户入口来源，请从用户对话入口重试。')
+    }
+    if (start === undefined || call?.type !== 'tool/call' || input.seq <= start.seq || input.seq >= call.seq) {
+      throw new Error('companion: 成长来源不属于当前模型回合。')
+    }
+    const texts = userInputs
+      .filter(event => event.seq >= input.seq && event.seq < call.seq)
+      .map(event => inputTextForEvent(agent, event))
+    return { source: `Session ${agent.session.id}; source ${input.seq}; 逻辑工具指令，模拟特征而非真实经历`, texts, sourceSeq: input.seq }
+  }
+  if (input.data.source.kind === 'avenlo-companion-generation' && input.data.source.purpose === 'growth-evolution') {
+    if (start === undefined || call?.type !== 'tool/call' || input.seq <= start.seq || input.seq >= call.seq) {
+      throw new Error('companion: 成长来源不属于当前模型回合。')
+    }
+    if (generation === undefined) throw new Error('companion: 成长演化授权桥不可用。')
+    if (action !== 'add') throw new Error('companion: 设置页的演化请求仅允许追加成长特征。')
+    const record = generation.authorizeGrowth(agent, input.data.source.requestId, input.data.id, signal, call.data.turn)
+    const texts = events
+      .filter(event =>
+        event.type === 'user/message'
+        && agent.session.isOwnSeq(event.seq)
+        && event.seq > start.seq
+        && event.seq < call.seq
+        && (event.seq === input.seq || event.data.source.kind === 'user' || verifiedPetTextForEvent(agent, event) !== undefined))
+      .map(event => inputTextForEvent(agent, event))
+    return {
+      source: `Session ${agent.session.id}; source ${input.seq}; 成长演化请求 ${input.data.source.requestId}，模拟特征而非真实经历`,
+      texts,
+      sourceSeq: input.seq,
+      record,
+    }
+  }
+  throw new Error('companion: source_seq 必须指向本会话用户输入。')
+}
+
+/** 在登记句柄的同一 fiber 注册工具，不开放别域读取或私有模型链。
+ * @param owner - 登记工具并拥有卸载清理的 fiber 上下文。
+ * @param agent - 官方解析的确切 live 根 Agent，不能使用父会话身份代替。
+ * @param store - 当前 Host 已打开的唯一领域存储。
+ * @param publish - 提交成功后向自身状态域发布的回调。
+ * @param lifetime - 所属 Host 的卸载信号。
+ * @param generation - 界面与工具共同使用的单次生成授权桥。
+ * @param onUpdated - 可选的已提交领域更新广播回调（默认触发 `avenlo/companion-updated`）。
+ */
+export function registerCompanionTools(
+  owner: Context,
+  agent: Agent,
+  store: CompanionStore,
+  publish: () => void,
+  lifetime: AbortSignal,
+  generation?: CompanionGenerationBridge,
+  onUpdated: (kind: string) => void = (kind) => { emitCompanionUpdated(owner, kind) },
+): void {
+  const host = new CompanionHost(store, (request) => {
+    const questions = owner.get('userQuestions')
+    if (questions === undefined) throw new Error('NO_PROVIDER: 当前运行组合没有基础人设确认的用户问答提供方。')
+    return questions.ask(request)
+  })
   const control = (caller: Agent | undefined, signal: AbortSignal) => {
     if (caller !== agent || owner.get('agents')?.get(agent.id) !== agent) throw new Error('companion: calling Agent is not live')
     if (!owner.get('agents')?.roots().includes(agent)) throw new Error('companion: delegated tasks cannot change the global persona')
@@ -27,8 +206,16 @@ export function registerCompanionTools(owner: Context, agent: Agent, store: Comp
   }
   const definitions = [
     defineTool({
-      name: 'avenlo_companion_get', description: '读取当前产品人设和可编辑模拟附录，及本会话当前模拟状态；不读取记忆库。', parameters: {}, output,
-      async execute(_args, exec) { control(exec.agent, exec.signal); return { result: JSON.stringify({ persona: store.persona(), current: store.snapshot(agent.session.id) }) } },
+      name: 'avenlo_companion_get', description: '读取全局人设、可见模拟成长、已回落心情与已结算模拟生理，另附本会话表达姿态；不读取记忆库。', parameters: {}, output: companionGetOutput,
+      planAccess: 'read',
+      isConcurrencySafe: () => true,
+      timeoutMs: 10_000,
+      execute(_args, exec) {
+        return new Promise((resolve) => {
+          control(exec.agent, exec.signal)
+          resolve({ result: JSON.stringify({ persona: store.persona(), current: store.snapshot(agent.session.id) }) })
+        })
+      },
     }),
     defineTool({
       name: 'avenlo_companion_profile_set',
@@ -37,73 +224,129 @@ export function registerCompanionTools(owner: Context, agent: Agent, store: Comp
         name: { type: 'string', description: '用户为搭子选择的名字。' },
         description: { type: 'string', description: '用户选择的基础设定，最多 2048 UTF-8 字节。' },
         style_length: { type: 'string', enum: ['short', 'normal', 'long'] },
-        sass: { type: 'integer', description: '调皮程度 0–2；独立于主动性。' },
+        sass: { type: 'integer', description: '兼容调皮档位 0–2（温和 / 自然 / 俏皮活泼）；与 playfulness 同步映射，独立于主动程度。' },
+        playfulness: { type: 'integer', description: '调皮程度 0–100（温和到俏皮活泼）；独立于主动程度。' },
+        proactivity: { type: 'integer', description: '主动程度 0–100（安静免打扰到积极陪伴）；独立于调皮程度。' },
         cute: { type: 'integer', description: '可爱表达 0–2。' },
         action: { type: 'integer', description: '文字动作表达 0–2，不等同真实桌宠动画。' },
         swear_level: { type: 'string', enum: ['off', 'light', 'mid', 'custom'] },
+        swear_words: { type: 'array', items: { type: 'string' }, description: '用户选择的词表，最多 12 项，每项非空且最多 64 UTF-8 字节；空列表清除词表。' },
+        filler: { type: 'boolean', description: '是否使用语气词；省略保留当前值。' },
+        self_mock: { type: 'boolean', description: '是否使用自嘲表达；省略保留当前值。' },
         custom_style: { type: 'string', description: '用户选择的额外表达风格。' },
       }, output,
       async execute(args, exec) {
         const signal = control(exec.agent, exec.signal)
         const style: Partial<CompanionStyle> = {
-          ...args.style_length === undefined ? {} : { length: args.style_length as CompanionStyle['length'] },
+          ...args.style_length === undefined ? {} : { length: args.style_length },
           ...args.sass === undefined ? {} : { sass: args.sass },
+          ...args.playfulness === undefined ? {} : { playfulness: args.playfulness },
+          ...args.proactivity === undefined ? {} : { proactivity: args.proactivity },
           ...args.cute === undefined ? {} : { cute: args.cute },
           ...args.action === undefined ? {} : { action: args.action },
-          ...args.swear_level === undefined ? {} : { swearLevel: args.swear_level as CompanionStyle['swearLevel'] },
+          ...args.swear_level === undefined ? {} : { swearLevel: args.swear_level },
+          ...args.swear_words === undefined ? {} : { swearWords: args.swear_words },
+          ...args.filler === undefined ? {} : { filler: args.filler },
+          ...args.self_mock === undefined ? {} : { selfMock: args.self_mock },
           ...args.custom_style === undefined ? {} : { custom: args.custom_style },
         }
-        await store.updatePersona({
+        const decision = await host.updatePersona({
           ...args.name === undefined ? {} : { name: args.name },
           ...args.description === undefined ? {} : { description: args.description },
           ...Object.keys(style).length === 0 ? {} : { style },
-        }, signal)
-        publish()
-        return { result: JSON.stringify(store.persona()) }
+        }, { agent, signal })
+        if (decision.applied) {
+          publish()
+          onUpdated('persona')
+        }
+        return { result: JSON.stringify(decision.applied ? decision.persona : { cancelled: true, persona: decision.persona }) }
       },
     }),
     defineTool({
       name: 'avenlo_companion_growth',
-      description: '按用户允许管理有界模拟成长附录：启停、添加、编辑或撤销。不是事实记忆，不自动写日记或调用成长模型。',
+      description: '在本主回合内追加、编辑或撤销有界模拟成长。总开关只归用户入口；不是事实记忆，不写日记或调用额外模型。',
       parameters: {
-        action: { type: 'string', required: true, enum: ['enable', 'disable', 'add', 'edit', 'remove'] },
+        action: { type: 'string', required: true, enum: ['add', 'edit', 'remove'] },
         id: { type: 'string', description: '编辑或撤销时的条目身份。' },
         text: { type: 'string', description: '模拟特征正文，最多 240 UTF-8 字节。' },
         weight: { type: 'number', description: '显著程度 0–100。' },
         pinned: { type: 'boolean' }, enabled: { type: 'boolean' },
+        layer: { type: 'string', enum: ['evidence', 'pattern', 'trait'], description: '可选 PersonaTree 层级（evidence 原始证据 / pattern 行为情绪模式 / trait 稳定特质）。' },
+        stream: { type: 'string', enum: ['trait', 'subjective_insight'], description: '可选 DualMem 流分类（trait 常规成长 / subjective_insight 角色主观洞察）。' },
+        parent_id: { type: 'string', description: '可选 PersonaTree 上层父节点 ID。' },
+        evidence_memory_ids: { type: 'array', items: { type: 'string' }, description: '可选绑定的客观记忆 ID（最多 8 个），源记忆被遗忘或更正时自动降权。' },
+        evidence_status: { type: 'string', enum: ['grounded', 'needs_review', 'demoted'], description: '可选溯源状态（仅 edit 时用于复核后恢复 grounded 或显式降权）。' },
+        source_seq: { type: 'integer', description: '本会话本轮用户原话seq，仅唯一合格输入可省。' },
       }, output,
       async execute(args, exec) {
         const signal = control(exec.agent, exec.signal)
+        const evidence = await inspectCompanionSession(agent, signal,
+          events => origin(agent, events, signal, args.action, args.source_seq, exec.rootCallId, generation))
+        const source = evidence.source
+        if (args.action !== 'remove') {
+          const text = args.text ?? store.persona().growth.find(row => row.id === args.id)?.text ?? ''
+          checkGrowthRetention(evidence.texts, text)
+        }
         let result: object = {}
-        if (args.action === 'enable' || args.action === 'disable') await store.setGrowthEnabled(args.action === 'enable', signal)
-        else if (args.action === 'add') {
+        let committedGrowth = false
+        if (args.action === 'add') {
           if (args.text === undefined) throw new Error('companion: 添加模拟附录需要正文。')
-          result = await store.addGrowth({
-            text: args.text, source: origin(agent),
+          if (
+            evidence.record !== undefined
+            && (
+              args.weight !== undefined
+              || args.pinned !== undefined
+              || args.enabled !== undefined
+              || args.layer !== undefined
+              || args.stream !== undefined
+              || args.parent_id !== undefined
+              || args.evidence_memory_ids !== undefined
+              || args.evidence_status !== undefined
+            )
+          ) {
+            throw new Error('companion: 设置页演化仅提交成长正文。')
+          }
+          const text = evidence.record === undefined ? args.text : growthCandidate(args.text)
+          const saved = await store.addGrowth({
+            text, source,
             ...args.weight === undefined ? {} : { weight: args.weight },
             ...args.pinned === undefined ? {} : { pinned: args.pinned },
             ...args.enabled === undefined ? {} : { enabled: args.enabled },
-          }, signal)
+            ...args.layer === undefined ? {} : { layer: args.layer },
+            ...args.stream === undefined ? {} : { stream: args.stream },
+            ...args.parent_id === undefined ? {} : { parentId: args.parent_id as GrowthId },
+            ...args.evidence_memory_ids === undefined ? {} : { evidenceMemoryIds: args.evidence_memory_ids },
+          }, signal, evidence.record !== undefined)
+          evidence.record?.({ id: saved.id, source, sourceSeq: evidence.sourceSeq, revision: saved.revision, retained: saved.retained })
+          committedGrowth = saved.retained
+          result = saved
         } else {
           if (args.id === undefined || args.id.length === 0) throw new Error('companion: 编辑/撤销需要条目身份。')
           if (args.action === 'remove') await store.removeGrowth(args.id as GrowthId, signal)
           else {
             const change: GrowthUpdate = {
-              source: origin(agent),
+              source,
               ...args.text === undefined ? {} : { text: args.text },
               ...args.weight === undefined ? {} : { weight: args.weight },
               ...args.pinned === undefined ? {} : { pinned: args.pinned },
               ...args.enabled === undefined ? {} : { enabled: args.enabled },
+              ...args.layer === undefined ? {} : { layer: args.layer },
+              ...args.stream === undefined ? {} : { stream: args.stream },
+              ...args.parent_id === undefined ? {} : { parentId: args.parent_id.trim().length === 0 ? null : args.parent_id as GrowthId },
+              ...args.evidence_memory_ids === undefined ? {} : { evidenceMemoryIds: args.evidence_memory_ids },
+              ...args.evidence_status === undefined ? {} : { evidenceStatus: args.evidence_status },
             }
             await store.editGrowth(args.id as GrowthId, change, signal)
           }
+          committedGrowth = true
         }
         publish()
+        if (committedGrowth) onUpdated('growth')
         return { result: JSON.stringify({ ...result, growthEnabled: store.persona().growthEnabled, growth: store.persona().growth }) }
       },
     }),
     defineTool({
-      name: 'avenlo_companion_mood', description: '改变搭子本会话当前的模拟表达状态；不推断用户情绪，不写近期或长期记忆。',
+      name: 'avenlo_companion_mood', description: '由根会话改变搭子全局模拟心情，跨会话与重启保留并按时间回落；不推断用户情绪，不写事实记忆。',
       parameters: {
         label: { type: 'string', description: '当前模拟状态的简短描述。' },
         reason: { type: 'string', required: true, description: '此次表达变化的真实任务来源，不冒充用户事实。' },
@@ -120,9 +363,60 @@ export function registerCompanionTools(owner: Context, agent: Agent, store: Comp
           },
         }, signal)
         publish()
+        onUpdated('mood')
         return { result: JSON.stringify(store.snapshot(agent.session.id).mood) }
+      },
+    }),
+    defineTool({
+      name: 'avenlo_companion_vitals',
+      description: '显式改变搭子自己的模拟生理，跨会话和重启保留并按时间结算。只接受搭子自己的吃饭、喝水、睡过或熬夜事件及有界增量；用户说吃饭、喝茶、困了或健康陈述不代表搭子事件。不推断用户身体或健康事实，不写记忆，不改心情，不影响任务权限、回复完整性或响应时机。',
+      parameters: {
+        event: { type: 'string', required: true, enum: ['ate', 'drank', 'slept', 'stayed_up'] },
+        delta: { type: 'object', additionalProperties: false, properties: {
+          hunger: { type: 'number', description: '额外饥饿变化，-0.25至0.25；超界在执行前拒绝。' },
+          thirst: { type: 'number', description: '额外口渴变化，-0.25至0.25；超界在执行前拒绝。' },
+          sleepiness: { type: 'number', description: '额外困倦变化，-0.25至0.25；超界在执行前拒绝。' },
+        } },
+      }, output,
+      async execute(args, exec) {
+        const signal = control(exec.agent, exec.signal)
+        if (Object.keys(args).some(key => key !== 'event' && key !== 'delta')) throw new Error('companion: invalid vitals arguments')
+        await store.setVitals(agent.session.id, {
+          event: args.event,
+          ...args.delta === undefined ? {} : { delta: args.delta },
+        }, signal)
+        publish()
+        return { result: JSON.stringify(store.snapshot(agent.session.id).vitals) }
+      },
+    }),
+    defineTool({
+      name: 'avenlo_companion_posture', description: '只改变本根会话的临时表达姿态，例如严肃、简洁；不改全局人设或心情。',
+      parameters: { label: { type: 'string', required: true }, constraints: { type: 'array', items: { type: 'string' } } }, output,
+      async execute(args, exec) {
+        const signal = control(exec.agent, exec.signal)
+        await store.setPosture(agent.session.id, {
+          label: args.label,
+          ...args.constraints === undefined ? {} : { constraints: args.constraints },
+        }, signal)
+        publish()
+        return { result: JSON.stringify(store.snapshot(agent.session.id).posture) }
       },
     }),
   ]
   for (const definition of definitions) owner.tools.register(definition)
+  if (owner.get('agents')?.roots().includes(agent)) {
+    owner.effect(() => registerLifestyleTools(owner, agent, store, publish, lifetime, generation))
+    let todoMounted = false
+    const mountTodo = () => {
+      if (todoMounted || owner.fiber.uid === null || lifetime.aborted) return
+      const service: unknown = Reflect.apply(owner.get.bind(owner), undefined, ['avenloPetTodos'])
+      if (service === undefined) return
+      todoMounted = true
+      owner.effect(() => registerPersonalTodoTool(owner, agent, lifetime))
+    }
+    mountTodo()
+    owner.on('internal/service', (name) => {
+      if (name === 'avenloPetTodos') mountTodo()
+    })
+  }
 }

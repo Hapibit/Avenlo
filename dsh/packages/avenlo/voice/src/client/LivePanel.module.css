@@ -1,0 +1,245 @@
+.root {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Avenlo: minimalist circular microphone button at rest (28px, borderless, matching prototype),
+   expanding smoothly into a live status pill while a voice call is active. */
+.trigger {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  corner-shape: round;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease-out,
+    border-color 140ms ease-out,
+    color 140ms ease-out,
+    transform 100ms ease-out;
+}
+
+.triggerLabel {
+  display: inline;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .trigger:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
+  }
+}
+
+.trigger:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.trigger:focus-visible {
+  background: var(--dsw-alias-interactive-bg-hover);
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+
+.trigger[data-live] {
+  width: auto;
+  gap: 5px;
+  padding: 0 9px 0 6px;
+  border: 0.5px solid var(--dsw-alias-button-ghost-active-border);
+  background: var(--dsw-alias-button-ghost-active-fill);
+  color: var(--dsw-alias-state-business-primary);
+}
+
+.trigger[data-error] {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.trigger:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.inlineOrb {
+  display: block;
+  flex: none;
+}
+
+.announcedStatus {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.errorNoticeMessage {
+  min-width: 0;
+  max-width: 100%;
+  color: var(--dsw-alias-state-error-primary);
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.replyNoticeMessage {
+  min-width: 0;
+  max-width: min(24ch, 100%);
+  overflow: hidden;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 18px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.callAction {
+  display: inline-grid;
+  place-items: center;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 5px;
+  border: 0;
+  border-radius: 999px;
+  corner-shape: round;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.callAction[aria-pressed='true'] {
+  color: var(--dsw-alias-state-warn-label);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .callAction:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
+.callAction:focus-visible,
+.errorNoticeMessage:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+
+.microphoneDetails {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.microphoneDetails[open] {
+  flex-basis: 100%;
+}
+
+.microphoneDetails summary {
+  display: inline-grid;
+  place-items: center;
+  list-style: none;
+}
+
+.microphoneDetails summary::-webkit-details-marker {
+  display: none;
+}
+
+.meta {
+  display: block;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-border-l2) 70%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-label-secondary) 8%, transparent);
+  color: var(--dsw-alias-label-secondary);
+  cursor: default;
+}
+
+.error {
+  max-width: 100%;
+  color: var(--dsw-alias-state-error-primary);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.say {
+  box-sizing: border-box;
+  max-width: min(640px, 100%);
+  margin: 2px 0 6px;
+  padding-left: 10px;
+  border-left: 0.5px solid var(--dsw-alias-border-l3);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+  line-height: 20px;
+  white-space: pre-wrap;
+}
+
+.hear {
+  box-sizing: border-box;
+  width: fit-content;
+  max-width: min(525px, 82%);
+  margin-left: auto;
+  padding: 10px 16px;
+  border-radius: var(--dsw-radius-xl);
+  background: var(--dsw-specific-bubble);
+  color: var(--dsw-alias-label-primary);
+  font-size: 16px;
+  line-height: 24px;
+  white-space: pre-wrap;
+}
+
+.recovery {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.recoveryActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.recovery .meta {
+  white-space: normal;
+  height: auto;
+  padding: 2px 8px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .trigger {
+    transition: none;
+  }
+}

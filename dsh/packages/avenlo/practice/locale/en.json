@@ -1,0 +1,9 @@
+{
+  "meta": {
+    "title": "avenlo-practice",
+    "description": "Optional session-scoped practice division-of-work boundary guard with subagent inheritance and plugin-state projection."
+  },
+  "guard": {
+    "confirmQuestion": "This is your practice area — would you like me to modify it?"
+  }
+}

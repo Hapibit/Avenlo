@@ -1,0 +1,43 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/avenlo/practice/README.md
+/:
+  en: b5a1754f768e583e
+  zh: f5109957205da86c
+/deepseek-ai-dsh-avenlo-practice:
+  en: 3c9bb7c2bc33bd0d
+  zh: 44a64947cc9b8f35
+/deepseek-ai-dsh-avenlo-practice/summary:
+  en: 4d4296402198f0df
+  zh: 0621503b167d98fc
+/deepseek-ai-dsh-avenlo-practice/table-of-contents:
+  en: 739a5002fdf2399c
+  zh: c242cecc4eb7441a
+/deepseek-ai-dsh-avenlo-practice/boundary-modes-and-confirmation:
+  en: 4224ef4777cf70ce
+  zh: d0040b57d4c5470d
+/deepseek-ai-dsh-avenlo-practice/inherited-tool-guard-and-pluginstate:
+  en: bf95b1c0adc6090b
+  zh: 0109fb922ff00e05
+/deepseek-ai-dsh-avenlo-practice/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-avenlo-practice/model-experience/practice-boundary-projection-and-guard:
+  en: 5c61e8336b7633e1
+  zh: 88ca4102e0e07d49
+/deepseek-ai-dsh-avenlo-practice/model-experience/practice-boundary-projection-and-guard/what-the-model-sees:
+  en: f34c01d33f20a249
+  zh: 96e07c74c3a275d1
+/deepseek-ai-dsh-avenlo-practice/model-experience/practice-boundary-projection-and-guard/token-effect:
+  en: 628aa4ca65252ce0
+  zh: 82299a3596459252
+/deepseek-ai-dsh-avenlo-practice/model-experience/practice-boundary-projection-and-guard/kv-cache-effect:
+  en: 75fafe316e27ae6c
+  zh: 15f368c575730714
+/deepseek-ai-dsh-avenlo-practice/known-limitations-and-deferred-work:
+  en: 094b0e786c2c6a16
+  zh: 628b1df2d873dfbf
+/deepseek-ai-dsh-avenlo-practice/known-limitations-and-deferred-work/dev-note:
+  en: e67f633dc6fe7773
+  zh: 3bb0c20c93f16f98

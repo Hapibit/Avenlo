@@ -1,0 +1,187 @@
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, expect, it, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import PluginState from '@deepseek-ai/dsh-plugin-state'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import type { PeerId, Principal, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
+import UserQuestions from '@deepseek-ai/dsh-user-questions'
+import * as observation from '../src/index.ts'
+import type { ObservationBackend } from '../src/types.ts'
+
+const cleanups: (() => Promise<void>)[] = []
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
+  vi.unstubAllEnvs()
+})
+
+function ownerRemote(ctx: Context) {
+  const sig = new AbortController().signal
+  const principal: Principal = { kind: 'owner' }
+  const invocation: RemoteInvocation = {
+    request: { namespace: 'avenloObservation', method: 'status', args: {} },
+    service: 'avenloObservationUi',
+    peer: { id: 'obs-panic-peer' as PeerId, ctx, principal, interactions: 'none', signal: sig, dispose: async () => {} },
+    signal: sig,
+    uplink: <In>(): AsyncIterable<In> => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }) }),
+  }
+  return { remote: ctx.extend({ invocation }).avenloObservationUi, sig }
+}
+
+it('revokes all active observe and control grants across sessions when avenlo/panic-silent(true) fires', async () => {
+  const ctx = new Context()
+  cleanups.push(() => ctx.fiber.dispose())
+  await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+  await ctx.plugin(PluginState)
+  await ctx.plugin(UserQuestions)
+  ctx.on('user-questions/request', async request => ({
+    answers: request.questions.map((question) => {
+      const sessionOpt = question.options?.find(opt =>
+        opt.label === observation.OBSERVE_ALLOW_SESSION_LABEL
+        || opt.label === observation.CONTROL_ALLOW_SESSION_LABEL)
+      return {
+        id: question.id,
+        selected: [sessionOpt?.label ?? question.options?.[0]?.label ?? observation.DENY_LABEL],
+      }
+    }),
+  }))
+
+  const backend: ObservationBackend = {
+    async listWindows() {
+      return [{ id: 101, processName: 'Code', title: 'Avenlo - VS Code' }]
+    },
+    async inspectScreen(req) {
+      return {
+        target: req.target ?? 'screen',
+        windows: [{ id: 101, processName: 'Code', title: 'Avenlo - VS Code' }],
+      }
+    },
+    async performAction(action) {
+      return { kind: action.kind }
+    },
+  }
+  ctx.provide('avenloObservationBackend', backend)
+
+  await ctx.plugin(observation)
+  const loop = await mountAgentLoopTestHarness(ctx)
+  const s1 = SessionId('obs-panic-s1')
+  const s2 = SessionId('obs-panic-s2')
+  const agent1 = await loop.create(s1, { provider: 'mock', model: 'mock' })
+  const agent2 = await loop.create(s2, { provider: 'mock', model: 'mock' })
+
+  const callSig = new AbortController().signal
+  const obsRes = await ctx.tools.execute({
+    name: 'avenlo_observe_windows',
+    callId: ToolCallId('call-obs-1'),
+    arguments: {},
+    agent: agent1,
+    signal: callSig,
+  })
+  expect(obsRes.isError).toBe(false)
+
+  const ctrlRes = await ctx.tools.execute({
+    name: 'avenlo_observe_act',
+    callId: ToolCallId('call-ctrl-2'),
+    arguments: { target: 'screen', action: 'click', x: 100, y: 100 },
+    agent: agent2,
+    signal: callSig,
+  })
+  expect(ctrlRes.isError).toBe(false)
+
+  const { remote, sig } = ownerRemote(ctx)
+  expect(remote.status(s1, sig).active).toBe(true)
+  expect(remote.status(s2, sig).active).toBe(true)
+  expect(remote.status(s2, sig).controlTargets).toContain('screen')
+
+  // Emitting silent=false preserves active grants.
+  ctx.emit('avenlo/panic-silent', false)
+  expect(remote.status(s1, sig).active).toBe(true)
+  expect(remote.status(s2, sig).active).toBe(true)
+
+  // Emitting silent=true from a sibling plugin fiber immediately revokes all observe and control grants.
+  let emitPanic!: () => void
+  await ctx.plugin({
+    name: 'sibling-panic-source',
+    apply(subCtx) {
+      emitPanic = () => { subCtx.emit('avenlo/panic-silent', true) }
+    },
+  })
+  emitPanic()
+
+  expect(remote.status(s1, sig).active).toBe(false)
+  expect(remote.status(s1, sig).observeTargets).toEqual([])
+  expect(remote.status(s2, sig).active).toBe(false)
+  expect(remote.status(s2, sig).controlTargets).toEqual([])
+})
+
+it('pauses ambient sensing on avenlo/silent-changed(true) and recovers after panic-silent via avenlo/silent-changed(false)', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'avenlo-obs-silent-'))
+  cleanups.push(() => rm(home, { recursive: true, force: true }))
+  vi.stubEnv('DSH_HOME', home)
+  const ctx = new Context()
+  cleanups.push(() => ctx.fiber.dispose())
+  await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+  await ctx.plugin(PluginState)
+  await ctx.plugin(UserQuestions)
+
+  let senseCalls = 0
+  const backend: ObservationBackend = {
+    async listWindows() {
+      return [{ id: 201, processName: 'Code', title: 'Avenlo - VS Code', focused: true }]
+    },
+    async inspectScreen(req) {
+      return {
+        target: req.target ?? 'screen',
+        windows: [{ id: 201, processName: 'Code', title: 'Avenlo - VS Code', focused: true }],
+      }
+    },
+    async senseForeground() {
+      senseCalls += 1
+      return {
+        pid: 201,
+        processName: 'code.exe',
+        title: 'index.ts - VS Code',
+        displayAffinity: 0,
+        notificationState: 5,
+        idleMs: 120,
+      }
+    },
+  }
+  ctx.provide('avenloObservationBackend', backend)
+  await ctx.plugin(observation, { ambientEnabled: true, ambientIntervalMs: 60_000 })
+
+  const pulse = ctx.get('avenloDesktopPulse')
+  expect(pulse).toBeDefined()
+  await vi.waitFor(() => {
+    expect(pulse?.current().paused).toBe(false)
+    expect(pulse?.current().category).toBe('coding')
+  })
+  const callsAfterStart = senseCalls
+
+  // 1. Normal silent mode (avenlo/silent-changed(true)) immediately pauses ambient sensing.
+  ctx.emit('avenlo/silent-changed', true)
+  expect(pulse?.current().paused).toBe(true)
+  expect(pulse?.current().pauseReason).toBe('panic-silent')
+
+  // 2. Lifting normal silence re-polls senseForeground and restores active coding pulse.
+  ctx.emit('avenlo/silent-changed', false)
+  await vi.waitFor(() => {
+    expect(senseCalls).toBeGreaterThan(callsAfterStart)
+    expect(pulse?.current().paused).toBe(false)
+    expect(pulse?.current().category).toBe('coding')
+  })
+  const callsAfterNormalResume = senseCalls
+
+  // 3. Emergency panic-silent(true) followed by silent-changed(false) also recovers without Host restart.
+  ctx.emit('avenlo/panic-silent', true)
+  expect(pulse?.current().paused).toBe(true)
+  ctx.emit('avenlo/silent-changed', false)
+  await vi.waitFor(() => {
+    expect(senseCalls).toBeGreaterThan(callsAfterNormalResume)
+    expect(pulse?.current().paused).toBe(false)
+    expect(pulse?.current().category).toBe('coding')
+  })
+})

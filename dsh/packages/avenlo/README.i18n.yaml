@@ -3,11 +3,23 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/avenlo/README.md
 /:
-  en: 4563c894780ec4b2
-  zh: 480e48d63ee389f1
-/avenlo-product-packages:
-  en: 6babedb1679baa97
-  zh: d4d90228c52854d4
-/avenlo-product-packages/summary:
-  en: a4229c6ead348aa7
-  zh: 77119d23406e8b96
+  en: 4c1dc12f9b0b3044
+  zh: 0b305969b76fe852
+/avenlo-avenlo-product-packages:
+  en: a3c844a74b734a0d
+  zh: faaa4f42cdb4e14f
+/avenlo-avenlo-product-packages/summary:
+  en: b9e982030986cbcf
+  zh: e180a1e404e59c0e
+/avenlo-avenlo-product-packages/table-of-contents:
+  en: 1eb35b015a6c423f
+  zh: a8a3dceee2c9e943
+/avenlo-avenlo-product-packages/packages:
+  en: f91903ec7379690b
+  zh: 35d047538ff2448e
+/avenlo-avenlo-product-packages/related-documentation:
+  en: 26ffe4c34907ef86
+  zh: b9fb3c9367b27b91
+/avenlo-avenlo-product-packages/dev-note:
+  en: b75c8458928b72b9
+  zh: 003ba4e17b4b5269

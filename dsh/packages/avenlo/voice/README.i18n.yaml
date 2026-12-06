@@ -1,0 +1,70 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/avenlo/voice/README.md
+/:
+  en: 5e644aa70f4e4d19
+  zh: 5695241543d1394e
+/deepseek-ai-dsh-avenlo-voice:
+  en: 04a7b327568d008f
+  zh: efb554f2be86d380
+/deepseek-ai-dsh-avenlo-voice/summary:
+  en: 58c8c50ac3406942
+  zh: fc1219942ff964d9
+/deepseek-ai-dsh-avenlo-voice/table-of-contents:
+  en: d152484eb41ac6b4
+  zh: 09388d293f9be9cb
+/deepseek-ai-dsh-avenlo-voice/use-this-package:
+  en: ece648544e81f7ef
+  zh: 6f085679de5f75fc
+/deepseek-ai-dsh-avenlo-voice/use-this-package/install-into-a-profile:
+  en: 788e07dbef2f130a
+  zh: 949da1585281171a
+/deepseek-ai-dsh-avenlo-voice/use-this-package/what-you-get:
+  en: 4ed0d26e8bf84fbd
+  zh: 02c1fa1220486309
+/deepseek-ai-dsh-avenlo-voice/understand-the-implementation:
+  en: f5f59a73f3bd84a6
+  zh: 809b8e870a4d0a90
+/deepseek-ai-dsh-avenlo-voice/understand-the-implementation/design-concept:
+  en: 3a6c4214be9c7d4a
+  zh: 2e1c9ff8f28974f6
+/deepseek-ai-dsh-avenlo-voice/understand-the-implementation/source-map:
+  en: 5b99253223797212
+  zh: 038ac779eb94c02f
+/deepseek-ai-dsh-avenlo-voice/further-exploration:
+  en: 4fe3776c6275ed54
+  zh: d9ffa5b068fab74f
+/deepseek-ai-dsh-avenlo-voice/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-avenlo-voice/model-experience/bound-session-state-and-voice-inputs:
+  en: be0bdbba2ea39df4
+  zh: 5fae1ab9c036ef6f
+/deepseek-ai-dsh-avenlo-voice/model-experience/bound-session-state-and-voice-inputs/what-the-model-sees:
+  en: fe9102839796be5e
+  zh: ae5c89894083aaa1
+/deepseek-ai-dsh-avenlo-voice/model-experience/bound-session-state-and-voice-inputs/token-effect:
+  en: 8ef673b4e8374b5d
+  zh: 2623709a5c13f93e
+/deepseek-ai-dsh-avenlo-voice/model-experience/bound-session-state-and-voice-inputs/kv-cache-effect:
+  en: b57bc3c2c010b193
+  zh: d5f3365d4ac60fac
+/deepseek-ai-dsh-avenlo-voice/model-experience/external-aliyun-omni-realtime-session:
+  en: fadb77452d319d93
+  zh: 940c08375351d278
+/deepseek-ai-dsh-avenlo-voice/model-experience/external-aliyun-omni-realtime-session/what-the-model-sees:
+  en: ecd9a84210efa56b
+  zh: 0ffdfcd8e366bd68
+/deepseek-ai-dsh-avenlo-voice/model-experience/external-aliyun-omni-realtime-session/token-effect:
+  en: 16d43d19c832f9a0
+  zh: e33ce3de79cb5d12
+/deepseek-ai-dsh-avenlo-voice/model-experience/external-aliyun-omni-realtime-session/kv-cache-effect:
+  en: 9b2f4bb8e7e589d8
+  zh: 546e23bbc1dbcfb6
+/deepseek-ai-dsh-avenlo-voice/known-limitations-and-deferred-work:
+  en: 3ce2495768bfbbc4
+  zh: e414720a74407b7b
+/deepseek-ai-dsh-avenlo-voice/known-limitations-and-deferred-work/dev-note:
+  en: e67f633dc6fe7773
+  zh: 3bb0c20c93f16f98

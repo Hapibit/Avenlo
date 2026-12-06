@@ -1,0 +1,117 @@
+---
+description: "Avenlo session-bound desktop pet settings, actions, personal todos, whispers, and confirmed appearance growth."
+kind: "package-reference"
+---
+
+# @deepseek-ai/dsh-avenlo-pet
+
+English | [中文](README.zh.md)
+
+## Summary
+
+Reference for the Host-owned, root-Session-bound desktop pet. One PetStore owns settings, the admitted action catalog, pending appearance confirmation and bounded playback receipts. The Client and Electron adapters consume this owner; they do not maintain another persona, memory store or agent loop.
+
+## Table of Contents
+
+- [Settings and assets](#settings-and-assets)
+- [Appearance confirmation and growth](#appearance-confirmation-and-growth)
+- [Actions and lifecycle](#actions-and-lifecycle)
+- [Configuration](#configuration)
+- [Model Experience](#model-experience)
+- [Known Limitations and Deferred Work](#known-limitations-and-deferred-work)
+- [Dev Note](#dev-note)
+
+-----
+
+<a id="settings-and-assets"></a>
+## Settings and assets
+
+`profile.startupGreeting` retains the legacy `enabled` switch and optionally stores `mode` (`off`, `display`, `speak`) and up to 20 distinct `lines`, each limited to 240 UTF-8 bytes. Reading an explicit mode normalizes `enabled` to match it. Legacy enabled greetings without a mode follow `voiceBroadcast` for speech. Runtime greeting selection and browser-local rotation history do not increment the settings revision.
+
+`$DSH_HOME/avenlo/pet/pet.json` uses format 2: a collection revision and pet records with independent settings, confirmed appearance, growth stages and DIP placement. A format 1 file is backed up as `pet.json.format1.bak` before migration; a conflicting backup fails migration rather than being overwritten. Missing files initialize a disabled default pet. Unsupported or malformed files fail to open and are not replaced. Playback, renderer readiness and whisper requests are process-local, not saved in the collection.
+
+If the file watcher fails, PetStore attempts to reopen it with backoff and falls back to periodic refreshes if those attempts run out. Locked state reads retry temporary filesystem errors within a short limit. Corrupt state still yields a read error, and closing the store stops watcher recovery and background refreshes.
+
+Every settings mutation locks the file, rereads it, checks the displayed revision and atomically replaces it. Cancellation before the atomic writer starts prevents that commit; cancellation after commit does not roll it back. Two stores with the same old revision cannot both commit. Owner Remotes authenticate the owner; executable Session actions also resolve and verify the exact live root. Carrier readiness and an owner's stop request grant no model execution authority.
+
+Each profile stores the configured frame width separately from its actual desktop placement. Older records without a configured width use their saved placement width; users can restore the 462 px default in settings. The native carrier applies the percentage cap to the target display without changing the configured width.
+
+Owner-triggered balance queries identify the default model provider. `deepseek-account` uses the existing account service and sums recharge and bonus wallets by currency. `deepseek-official`, `opencode-go` and `commandcode` use their configured Host credential references and fixed provider endpoints; other providers return an unsupported result. Credentials never enter the Remote response.
+
+Imports accept a JSON appearance declaration and relative-path/base64 files. The Store places immutable versions beneath its controlled assets directory, verifies file digests and serves only admitted current or pending action names. It accepts local WebM/MOV actions with exactly one idle role; file existence and extension do not establish successful decoding. A version cannot be overwritten with different content. There is no arbitrary client filesystem root or URL playback.
+
+Importing an appearance folder preserves each clip path relative to the manifest directory. The library lets the owner reuse an installed version or confirm deletion of one unused custom version. The Host rechecks current appearances, stage mappings and live same-machine candidate markers under the collection writer lock. The built-in appearance is protected.
+
+<a id="appearance-confirmation-and-growth"></a>
+## Appearance confirmation and growth
+
+Changing appearance prepares an in-memory `pendingAppearance` and advances the Host renderer generation. The committed appearance remains the last good version. Only `confirmAppearance(requestId, true, ...)`, after actual renderer decoding, commits the selection and associated growth event. A continuously valid prepared lease retains its generation. Confirmation rechecks the pending object, generation and expected revision immediately before entering the atomic writer. Revocation before that point rejects without saving. Once the writer starts, its atomic rename is not rolled back; the same transaction blocks readiness and new actions until settlement. A revoked lease cannot be inherited after I/O: publishing the new selection requires another fresh generation, with readiness false. Saving a decoded selection does not establish physical activation; the Client must activate it and observe the matching renderer acknowledgement. Restart reopens the previous confirmed selection. Other persistent writes reject while confirmation is pending, except a standalone owner disable. An unbound, disabled carrier can confirm an initial candidate; readiness with a null Session grants no action permission.
+
+Provisioning the built-in standing appearance records it as stage 1 and leaves growth disabled. The same stage is recorded for an untouched built-in pet with both revisions still at zero. When an edited pet has no stages, the user can assign the current confirmed appearance to stage 1. The user chooses an appearance and creates stage 2.
+
+Only users configure stages, mappings and the growth switch. The root model can explicitly request one configured target stage through `avenlo_pet_grow`. It cannot invent XP, create stages or enable growth. Growth-event deduplication is bounded by `maxGrowthEvents`; the original Session remains the durable request history. Personality growth belongs to the companion owner and is independent of these appearance stages.
+
+<a id="actions-and-lifecycle"></a>
+## Actions and lifecycle
+
+Tools derive identity from the actual live root Agent and reject child or stale callers. A `pet_id` selects the target; omission is accepted only for the sole original pet. A new command is accepted only when that pet's appearance revision and renderer generation are ready; accepted replacement requests remain subject to the renderer's actual receipts.
+
+Owner input reuses an existing live root directly. For a cold existing Session, it uses the optional official `sessionController.resolveAgent` capability, then verifies the exact returned Session and live root identity. Resolver failures propagate unchanged; cancellation before admission prevents queuing input. The resolver owns activation; this package never starts another AgentLoop. The legacy stored binding is not used to select the shared conversation.
+
+Playback states are accepted, playing, ended, failed and cancelled. `requestCancel` only records intent; `rendererTerminalReported` distinguishes renderer terminal reports from local command supersession. A tool returns the actual receipt or current status after the configured wait budget. Accepted, timeout and a cancellation request never claim visible completion. The lower-level ledger preserves the source plugin's superseded-command rule for callers that have already authorized replacement, and keeps playing commands active. Deduplication lasts only for retained records; `maxPlaybackRecords` caps that memory.
+
+Explicit sleep and wake gestures and completed owner-requested `baifan` clips can update the companion's simulated state for the selected live root. The bridge drops gestures from a retired selection. Pet verifies the current renderer generation and action identity, and Companion applies its existing mood and body settings before writing. Startup, idle animation and model-requested feeding clips do not create these updates.
+
+The `avenlo-pet` state domain publishes a bounded path-free collection summary. Owner streams expose the collection and individual pet views; their durable revisions are not frame counters. Collection reads in these streams await external state reconciliation and propagate cancellation or synchronization failures. Unload stops the file watcher, aborts operations and waits for accepted writes before releasing runtime state. `sendInput` queues a followup to the selected original root with `avenlo-pet` source, not user authorship. Whisper requests use a short-lived per-pet identity. Hidden, removed, cancelled or expired requests cannot publish a candidate. Candidate generation does not prove that a native window displayed it.
+
+Whispers use the root Session's transient generation entry. Recent text is supplied only to that request and is not written to Session history; long-term memory is currently disabled to avoid using stale authorization from another Host. Input, cancellation or a Session change invalidates the candidate. Automatic whispers are disabled by default and require a model that supports transient generation: Client `desktop-bridge.ts` (`@deepseek-ai/dsh-client-ui-avenlo-pet`) owns the configurable random interval timer and checks window visibility, sleep state, non-silence and active Session selection; Host `pet/remote.ts` (`PetUiRemote.requestAutomaticWhisper`) enforces owner authorization, non-silence and live root verification, while `AutomaticWhisperLease` coordinates the same-machine file lease and single-flight commit, leaving no standalone whisper timer in this package.
+
+Personal todos are stored in `$DSH_HOME/avenlo/pet/todos.json` and shared by the pet and companion owner views. Invalid files or records are not overwritten. A due reminder is recorded after the desktop confirms display; speech uses the configured Aliyun TTS only while realtime calls are idle, with separate display and playback receipts. The companion tool can read this list; model-side writes remain disabled until a trusted human input path is proven.
+
+For a selected built-in picture, the Host accepts only a known picture name and supplies its fixed description to the same Session request. The requested name is part of retry identity; the renderer displays its matching local picture with the resulting text.
+
+Automatic whispers can skip generation output marked `[SKIP]`. The Host checks current companion silence and proactivity before generation and again at publication. Each live Session retains the last published line for each pet across Session switches. The Host supplies that line to generation and filters repeated or near-identical results before publishing.
+
+<a id="configuration"></a>
+## Configuration
+
+Config exposes `maxPets` (1–16), `maxSnapshotBytes` (512–16384), asset and appearance limits, growth and playback limits, `playbackKeepMs` and `actionWaitMs` (0–10000). Defaults and validated ranges are owned by [config.ts](src/config.ts). Long work descriptions may be shortened in a bounded view while preserving the actual work state. Growth is not timer-driven.
+
+-----
+
+<a id="model-experience"></a>
+## Model Experience
+
+### Current pet state
+
+#### What the model sees
+
+The required plugin-state provider projects a path-free collection summary. Tools registered in live root scopes select a pet explicitly when required and enforce the actual root identity. Their definitions are owned by [tools.ts](src/tools.ts).
+
+#### Token effect
+
+The complete state domain is capped by `maxSnapshotBytes`. Action results retain their actual receipt in the original tool history. Pet input adds a bounded, explicitly non-user followup to the same Session. Whispers make a separate transient model request without appending it to Session history.
+
+#### KV Cache effect
+
+State changes replace the package's current-context contribution and can invalidate that changing suffix. Tool results and pet followups append to Session history. Provider cache availability remains outside this package.
+
+## Known Limitations and Deferred Work
+
+<a id="known-limitations-and-deferred-work"></a>
+
+- Media decode success requires the real renderer handshake; Host file checks do not prove Windows input, physical stopping, audio or installed-package behavior. Immutable assets have no automatic garbage collection. Process-local receipt and input deduplication do not promise cross-restart exactly-once execution.
+
+Under the Store file lock, imports recover crash leftovers only in the reserved `.import-<UUID-v4>` directories directly beneath the controlled asset root. Recovery checks the full staging tree, rejects symlinks and unknown root entries, and removes ordinary staging files and empty directories without traversing published hash packages. It does not clean arbitrary user directories.
+
+Source adaptation and the retained MIT license are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+<a id="dev-note"></a>
+### Dev Note
+
+<details>
+<summary>Working context for maintainers — click to expand</summary>
+
+None.
+
+</details>

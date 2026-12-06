@@ -1,0 +1,328 @@
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve, sep } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import {
+  applyBodyStateAction,
+  builtinBodyState,
+  initialBodyState,
+  projectBodyState,
+  readBodyInteractionCounts,
+} from '../src/body-state.ts'
+import { HomeBodyStore } from '../src/body-store.ts'
+import { defaultLifeSettings, defaultSchedule } from '../src/life.ts'
+import type { DiaryEntry, LifeOverview, PromiseItem } from '../src/life.ts'
+import { computeRelationshipSummary } from '../src/relationship.ts'
+
+const canonical = { hunger: 0.35, thirst: 0.25, sleepiness: 0.20 }
+const roots: string[] = []
+const signal = () => new AbortController().signal
+
+async function makeTempDir(): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), 'avenlo-relationship-'))
+  roots.push(root)
+  return root
+}
+
+afterEach(async () => {
+  vi.restoreAllMocks()
+  for (const root of roots.splice(0)) {
+    if (!resolve(root).startsWith(resolve(tmpdir()) + sep + 'avenlo-relationship-')) {
+      throw new Error('unexpected cleanup path')
+    }
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+function createLifeFixture(overrides: Partial<LifeOverview> = {}): LifeOverview {
+  return {
+    settings: defaultLifeSettings(),
+    diary: [],
+    reviews: [],
+    promises: [],
+    schedule: defaultSchedule(),
+    today: null,
+    tomorrow: null,
+    history: [],
+    ...overrides,
+  }
+}
+
+function makeDiary(index: number, date: string, createdAt: number): DiaryEntry {
+  return {
+    id: `diary-${index}`,
+    date,
+    text: `第 ${index} 天的日常记录`,
+    moodLabel: '温暖',
+    source: 'owner-ui',
+    createdAt,
+  }
+}
+
+function makeDonePromise(index: number, createdAt: number, doneAt: number): PromiseItem {
+  return {
+    id: `promise-${index}`,
+    text: `一起完成约定 ${index}`,
+    dueAt: 0,
+    status: 'done',
+    source: 'owner-ui',
+    conversation: '',
+    createdAt,
+    doneAt,
+    remindedAt: 0,
+  }
+}
+
+describe('0-Token relationship growth evolution and milestones', () => {
+  it('starts untouched defaults at acquaintance with score 0, 1 companion day, and zero prematurely unlocked milestones', () => {
+    const start = new Date(2026, 10, 1, 10, 0, 0).getTime()
+    const state = builtinBodyState(start)
+    const body = projectBodyState(state, '2026-11', '2026-11-01', canonical, start)
+    const summary = computeRelationshipSummary({ body, life: createLifeFixture(), now: start })
+
+    expect(summary.stageId).toBe('acquaintance')
+    expect(summary.stageLabel).toBe('初识相伴')
+    expect(summary.nextStageLabel).toBe('渐生默契')
+    expect(summary.score).toBe(0)
+    expect(summary.progressPercent).toBe(0)
+    expect(summary.companionDays).toBe(1)
+    expect(summary.promisesKept).toBe(0)
+    expect(summary.toneHint.length).toBeGreaterThan(0)
+    expect(summary.milestones.length).toBeGreaterThanOrEqual(5)
+    expect(summary.milestones.every(item => !item.achieved)).toBe(true)
+  })
+
+  it('progresses deterministically across all 5 relationship stages and caps soulmate at 100% without nextStageLabel', () => {
+    const dayZero = new Date(2026, 9, 1, 9, 0, 0).getTime()
+    const baseState = initialBodyState(dayZero)
+
+    // Stage 1: acquaintance (score < 20)
+    baseState.config = { ...baseState.config, intimacy: 40, firstMetAt: dayZero, petCount: 2 }
+    const s1Now = new Date(2026, 9, 2, 12, 0, 0).getTime()
+    const s1 = computeRelationshipSummary({
+      body: projectBodyState(baseState, '2026-10', '2026-10-02', canonical, s1Now),
+      life: createLifeFixture(),
+      now: s1Now,
+    })
+    expect(s1.stageId).toBe('acquaintance')
+    expect(s1.stageLabel).toBe('初识相伴')
+    expect(s1.nextStageLabel).toBe('渐生默契')
+    expect(s1.score).toBeGreaterThan(0)
+    expect(s1.score).toBeLessThan(20)
+    expect(s1.progressPercent).toBeGreaterThan(0)
+    expect(s1.progressPercent).toBeLessThan(100)
+
+    // Stage 2: warming (20 <= score < 45)
+    baseState.config = { ...baseState.config, intimacy: 160, firstMetAt: dayZero, petCount: 3, sootheCount: 1 }
+    const s2Now = new Date(2026, 9, 6, 12, 0, 0).getTime()
+    const s2 = computeRelationshipSummary({
+      body: projectBodyState(baseState, '2026-10', '2026-10-06', canonical, s2Now),
+      life: createLifeFixture({
+        diary: [makeDiary(1, '2026-10-03', new Date(2026, 9, 3, 22, 0).getTime())],
+        promises: [makeDonePromise(1, dayZero, s2Now)],
+      }),
+      now: s2Now,
+    })
+    expect(s2.stageId).toBe('warming')
+    expect(s2.stageLabel).toBe('渐生默契')
+    expect(s2.nextStageLabel).toBe('并肩搭子')
+    expect(s2.score).toBeGreaterThanOrEqual(20)
+    expect(s2.score).toBeLessThan(45)
+
+    // Stage 3: partner (45 <= score < 70)
+    baseState.config = { ...baseState.config, intimacy: 240, firstMetAt: dayZero, petCount: 5, sootheCount: 2, treatCount: 3 }
+    const s3Now = new Date(2026, 9, 14, 12, 0, 0).getTime()
+    const s3 = computeRelationshipSummary({
+      body: projectBodyState(baseState, '2026-10', '2026-10-14', canonical, s3Now),
+      life: createLifeFixture({
+        diary: Array.from({ length: 4 }, (_, i) => makeDiary(i + 1, `2026-10-0${i + 2}`, dayZero + (i + 1) * 86_400_000)),
+        promises: [makeDonePromise(1, dayZero, s3Now), makeDonePromise(2, dayZero, s3Now)],
+      }),
+      now: s3Now,
+    })
+    expect(s3.stageId).toBe('partner')
+    expect(s3.stageLabel).toBe('并肩搭子')
+    expect(s3.nextStageLabel).toBe('心照不宣')
+    expect(s3.score).toBeGreaterThanOrEqual(45)
+    expect(s3.score).toBeLessThan(70)
+
+    // Stage 4: tacit (70 <= score < 90)
+    baseState.config = { ...baseState.config, intimacy: 330, firstMetAt: dayZero, petCount: 8, sootheCount: 4, treatCount: 4 }
+    const s4Now = new Date(2026, 9, 23, 12, 0, 0).getTime()
+    const s4 = computeRelationshipSummary({
+      body: projectBodyState(baseState, '2026-10', '2026-10-23', canonical, s4Now),
+      life: createLifeFixture({
+        diary: Array.from({ length: 8 }, (_, i) => makeDiary(i + 1, `2026-10-${String(i + 2).padStart(2, '0')}`, dayZero + (i + 1) * 86_400_000)),
+        promises: [
+          makeDonePromise(1, dayZero, s4Now),
+          makeDonePromise(2, dayZero, s4Now),
+          makeDonePromise(3, dayZero, s4Now),
+        ],
+      }),
+      now: s4Now,
+    })
+    expect(s4.stageId).toBe('tacit')
+    expect(s4.stageLabel).toBe('心照不宣')
+    expect(s4.nextStageLabel).toBe('灵魂老友')
+    expect(s4.toneHint).toContain('老搭子')
+    expect(s4.score).toBeGreaterThanOrEqual(70)
+    expect(s4.score).toBeLessThan(90)
+
+    // Stage 5: soulmate (score >= 90, bounded <= 100)
+    baseState.config = {
+      ...baseState.config,
+      intimacy: 400,
+      firstMetAt: dayZero,
+      petCount: 20,
+      sootheCount: 10,
+      treatCount: 15,
+      tailSlapCount: 2,
+    }
+    const s5Now = new Date(2026, 10, 15, 12, 0, 0).getTime()
+    const s5 = computeRelationshipSummary({
+      body: projectBodyState(baseState, '2026-11', '2026-11-15', canonical, s5Now),
+      life: createLifeFixture({
+        diary: Array.from({ length: 15 }, (_, i) => makeDiary(i + 1, `2026-10-${String(i + 2).padStart(2, '0')}`, dayZero + (i + 1) * 86_400_000)),
+        promises: Array.from({ length: 6 }, (_, i) => makeDonePromise(i + 1, dayZero, s5Now)),
+      }),
+      now: s5Now,
+    })
+    expect(s5.stageId).toBe('soulmate')
+    expect(s5.stageLabel).toBe('灵魂老友')
+    expect(s5.nextStageLabel).toBeUndefined()
+    expect(s5.score).toBe(100)
+    expect(s5.progressPercent).toBe(100)
+    expect(s5.companionDays).toBe(46)
+    expect(s5.promisesKept).toBe(6)
+    expect(s5.milestones.every(item => item.achieved)).toBe(true)
+  })
+
+  it('derives companionDays from earliest diary date when legacy body.json lacks firstMetAt and unlocks specific behavioral milestones', () => {
+    const legacyState = initialBodyState(0)
+    legacyState.config = { ...legacyState.config, intimacy: 50, sootheCount: 2, tailSlapCount: 1 }
+    const diaryCreatedAt = new Date(2026, 10, 5, 21, 30, 0).getTime()
+    const promiseDoneAt = new Date(2026, 10, 8, 18, 0, 0).getTime()
+    const now = new Date(2026, 10, 14, 10, 0, 0).getTime()
+
+    const summary = computeRelationshipSummary({
+      body: projectBodyState(legacyState, '2026-11', '2026-11-14', canonical, now),
+      life: createLifeFixture({
+        diary: [makeDiary(1, '2026-11-05', diaryCreatedAt)],
+        promises: [
+          makeDonePromise(1, diaryCreatedAt, promiseDoneAt),
+          {
+            id: 'pending-1',
+            text: '待完成约定',
+            dueAt: 0,
+            status: 'pending',
+            source: 'owner-ui',
+            conversation: '',
+            createdAt: diaryCreatedAt,
+            doneAt: 0,
+            remindedAt: 0,
+          },
+        ],
+      }),
+      now,
+    })
+
+    expect(summary.companionDays).toBe(10)
+    expect(summary.promisesKept).toBe(1)
+
+    const byId = new Map(summary.milestones.map(m => [m.id, m]))
+    expect(byId.get('first-meeting')).toMatchObject({ achieved: true, achievedAt: diaryCreatedAt })
+    expect(byId.get('first-diary')).toMatchObject({ achieved: true, achievedAt: diaryCreatedAt })
+    expect(byId.get('first-diary')?.detail).toContain('2026-11-05')
+    expect(byId.get('first-promise-kept')).toMatchObject({ achieved: true, achievedAt: promiseDoneAt })
+    expect(byId.get('soothe-reconcile')).toMatchObject({ achieved: true })
+    expect(byId.get('soothe-reconcile')?.detail).toContain('甩尾')
+    expect(byId.get('partner-bond')?.achieved).toBe(false)
+    expect(byId.get('soulmate-bond')?.achieved).toBe(false)
+  })
+
+  it('preserves 100% backward compatibility with legacy body.json and accumulates sootheCount + bounded intimacy on comfort', async () => {
+    const now = new Date(2026, 10, 13, 10, 0, 0).getTime()
+    vi.spyOn(Date, 'now').mockReturnValue(now)
+    const root = await makeTempDir()
+
+    // 1. Legacy body.json without optional counters loads cleanly with exact legacy config keys
+    const legacyJson = {
+      enabled: true,
+      cycleStart: '2026-11-02',
+      cycleDays: 28,
+      periodDays: 5,
+      jitter: 0,
+      intimacy: 399,
+      note: '旧版备注',
+      extraPrompt: '',
+      alwaysPrompt: '旧版常驻提示',
+      legacyExtraKey: 'keep-me',
+    }
+    await writeFile(join(root, 'body.json'), JSON.stringify(legacyJson))
+
+    const store = await HomeBodyStore.open(root)
+    const initialView = store.overview('2026-11', '2026-11-13', canonical, undefined, now)
+    expect(initialView.config).toEqual({
+      enabled: true,
+      cycleStart: '2026-11-02',
+      cycleDays: 28,
+      periodDays: 5,
+      jitter: 0,
+      intimacy: 399,
+      note: '旧版备注',
+      extraPrompt: '',
+      alwaysPrompt: '旧版常驻提示',
+    })
+    expect(readBodyInteractionCounts(initialView.config)).toEqual({
+      petCount: 0,
+      sootheCount: 0,
+      treatCount: 0,
+      tailSlapCount: 0,
+      firstMetAt: 0,
+    })
+
+    // 2. Comfort action increments sootheCount, stamps firstMetAt, and clamps intimacy at <= 400
+    await store.act('comfort', signal(), canonical)
+    const afterFirstComfort = store.overview('2026-11', '2026-11-13', canonical, undefined, now)
+    expect(afterFirstComfort.config.sootheCount).toBe(1)
+    expect(afterFirstComfort.config.intimacy).toBe(400)
+    expect(afterFirstComfort.config.firstMetAt).toBe(now)
+
+    await store.act('comfort', signal(), canonical)
+    const afterSecondComfort = store.overview('2026-11', '2026-11-13', canonical, undefined, now)
+    expect(afterSecondComfort.config.sootheCount).toBe(2)
+    expect(afterSecondComfort.config.intimacy).toBe(400)
+
+    // 3. Updating optional counters and reopening preserves both legacyExtraKey and counters
+    await store.update({ petCount: 4, treatCount: 3, tailSlapCount: 1 }, signal())
+    const persistedRaw = JSON.parse(await readFile(join(root, 'body.json'), 'utf8')) as Record<string, unknown>
+    expect(persistedRaw).toMatchObject({
+      legacyExtraKey: 'keep-me',
+      intimacy: 400,
+      sootheCount: 2,
+      petCount: 4,
+      treatCount: 3,
+      tailSlapCount: 1,
+      firstMetAt: now,
+    })
+    expect((await readdir(root)).sort()).toEqual(['body.json', 'physiology.json'])
+
+    const reopened = await HomeBodyStore.open(root)
+    expect(reopened.overview('2026-11', '2026-11-13', canonical, undefined, now)).toEqual(
+      store.overview('2026-11', '2026-11-13', canonical, undefined, now),
+    )
+
+    // 4. Rejects negative or non-integer interaction counters without mutating committed data
+    await expect(store.update({ petCount: -1 }, signal())).rejects.toThrow(/number/u)
+    await expect(store.update({ sootheCount: 1.5 }, signal())).rejects.toThrow(/number/u)
+
+    // 5. Pure applyBodyStateAction('comfort') also increments sootheCount and bounded intimacy without mutating input
+    const pureSource = initialBodyState(now)
+    const pureComforted = applyBodyStateAction(pureSource, 'comfort', canonical, now)
+    expect(pureSource.config.sootheCount).toBeUndefined()
+    expect(pureSource.config.intimacy).toBe(0)
+    expect(pureComforted.config.sootheCount).toBe(1)
+    expect(pureComforted.config.intimacy).toBe(2)
+    expect(pureComforted.config.firstMetAt).toBe(now)
+  })
+})

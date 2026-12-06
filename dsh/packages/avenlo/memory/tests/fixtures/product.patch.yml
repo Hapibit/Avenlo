@@ -26,5 +26,9 @@
   config:
     root: './.sessions'
 - insert:
+    - id: avenlo-memory
+      name: '../../src/index.ts'
+    - id: avenlo-companion
+      name: '../../../companion/src/index.ts'
     - id: avenlo-smoke-adapter
       name: './product-adapter.ts'

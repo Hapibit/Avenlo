@@ -1,0 +1,61 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/avenlo/graph/README.md
+/:
+  en: 3ca8e2b314e1fe5a
+  zh: 1386a9a5ac2b83e9
+/deepseek-ai-dsh-avenlo-graph:
+  en: 4a3cb5ee5cd81dfc
+  zh: 57abc74709bdc7be
+/deepseek-ai-dsh-avenlo-graph/summary:
+  en: 5ccdbe2d42c867e3
+  zh: 3bd7ccb6967d6c4b
+/deepseek-ai-dsh-avenlo-graph/table-of-contents:
+  en: d152484eb41ac6b4
+  zh: 09388d293f9be9cb
+/deepseek-ai-dsh-avenlo-graph/use-this-package:
+  en: bbe9ff325904e19f
+  zh: a0852ca27c96b913
+/deepseek-ai-dsh-avenlo-graph/use-this-package/when-to-choose-it:
+  en: 02a70d74cd33cd6e
+  zh: b5db403268c779ac
+/deepseek-ai-dsh-avenlo-graph/use-this-package/minimal-configuration:
+  en: af0e92d5ba97fe83
+  zh: 1c89301eb175e188
+/deepseek-ai-dsh-avenlo-graph/use-this-package/concurrency-selection-and-remote-api:
+  en: a63e8ff6f1e0541e
+  zh: 48c18c5844489643
+/deepseek-ai-dsh-avenlo-graph/understand-the-implementation:
+  en: 43a70d202e14517f
+  zh: 11cac29468fbb28d
+/deepseek-ai-dsh-avenlo-graph/understand-the-implementation/design-concept:
+  en: 517737b5154f586e
+  zh: e00aabb97c838248
+/deepseek-ai-dsh-avenlo-graph/understand-the-implementation/source-map:
+  en: 0e92f5e28640426d
+  zh: f1cebe5024d38a83
+/deepseek-ai-dsh-avenlo-graph/further-exploration:
+  en: e8dff4f64d260029
+  zh: 35a7d92509c31c49
+/deepseek-ai-dsh-avenlo-graph/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-avenlo-graph/model-experience/graph-tools-and-selection-projection:
+  en: 809af05933bab7ae
+  zh: 84120872198070e7
+/deepseek-ai-dsh-avenlo-graph/model-experience/graph-tools-and-selection-projection/what-the-model-sees:
+  en: af360a1c626cb326
+  zh: d0ecbe5f83912c94
+/deepseek-ai-dsh-avenlo-graph/model-experience/graph-tools-and-selection-projection/token-effect:
+  en: f4ff927fef8cb2ef
+  zh: 11fba9ed7674bb36
+/deepseek-ai-dsh-avenlo-graph/model-experience/graph-tools-and-selection-projection/kv-cache-effect:
+  en: f1e2dd4ae29bd4ee
+  zh: 0a7cc18cc5514b7e
+/deepseek-ai-dsh-avenlo-graph/known-limitations-and-deferred-work:
+  en: d2ab8f4f8b6ce05c
+  zh: 8ba0fa9e95881288
+/deepseek-ai-dsh-avenlo-graph/known-limitations-and-deferred-work/dev-note:
+  en: e67f633dc6fe7773
+  zh: 3bb0c20c93f16f98

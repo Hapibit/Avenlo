@@ -1,17 +1,50 @@
 ---
-description: "使用官方 Agent、上下文及工具接口的 Avenlo 私有 Host 产品包。"
+description: "avenlo 包组：基于官方 DSH 接口的 Avenlo 私有宿主产品服务、工具及语音/图共编集成。"
 kind: "package-group"
 ---
 
-# Avenlo product packages
+# avenlo/ — Avenlo 产品包
 
 [English](README.md) | 中文
 
-## Summary
+## 概述
 
-底层生命周期和当前状态接口见 [Core](../../docs/subsystems/core.zh.md)，提示投影见 [system-prompt](../../docs/subsystems/system-prompt.zh.md)。产品本地记录及操作规则由下面各包维护。本组不增加替代 Loop、远程 API 或共享 Core 服务。
+`avenlo/` 包组基于官方 DSH 接口提供 Avenlo 的搭子、记忆、桌面宠物、工作区知识库、电脑观察、交互式讲解、实践边界、图共编与实时语音能力。每个包各自维护本地持久化、模型工具与认证用户 Remote，不引入替代 agent loop（智能体循环）或共享 Core 服务。宿主接口见 [Core](../../docs/subsystems/core.zh.md) 与 [system-prompt](../../docs/subsystems/system-prompt.zh.md)，各包的具体配置与约定见下文对应 README。
 
-| Package | Owns |
+## 目录
+
+- [包](#packages)
+- [相关文档](#related-documentation)
+- [开发备注](#dev-note)
+
+-----
+
+<a id="packages"></a>
+## 包
+
+下方每个直属包各负责一项能力域；浏览器侧界面组件位于 [client 包](../client/README.zh.md)。
+
+| 包 | 职责 |
 |---|---|
-| [memory](memory/README.zh.md) | 有界近期事件、批准后的长期记录与失效链接 |
-| [companion](companion/README.zh.md) | 唯一人设、可编辑模拟特征及 Session 当前表达状态 |
+| [`companion`](companion/README.zh.md) | 全局人设、模拟心情/生理、生活任务与根会话表达姿态 |
+| [`explain`](explain/README.zh.md) | 交互式离线 HTML 讲解微件工具，结果持久写入 `tool/result` 元数据 |
+| [`graph`](graph/README.zh.md) | 工作区 `.graph.json` 图文件工具、原子写盘同步与根会话 `avenlo-graph-selection` 状态 |
+| [`knowledge`](knowledge/README.zh.md) | 工作区文件夹级多格式解析（PDF 文本层、OOXML、CSV/TSV、Markdown/代码）、BM25 检索与页码/行号引用，不写入 `pluginState` |
+| [`memory`](memory/README.zh.md) | 范围化记忆、回合内演化、有界近期要点与记忆簿操作 |
+| [`observation`](observation/README.zh.md) | 观察与控制两级权限拆分、只读窗口/屏幕采集与会话级 `avenlo-observation` 状态 |
+| [`pet`](pet/README.zh.md) | 绑定原会话的桌宠动作、用户控制的形态成长与已确认渲染状态；人格与记忆归原拥有者 |
+| [`practice`](practice/README.zh.md) | 可选会话级实践分工守卫，支持根会话到 subagent 权限继承与 `avenlo-practice` 状态投影 |
+| [`voice`](voice/README.zh.md) | 阿里云百炼实时语音组合包、绑定会话的委托与 ASR/TTS 交接及音色试听磁盘缓存 |
+
+<a id="related-documentation"></a>
+## 相关文档
+
+- [Avenlo 产品服务](../../docs/subsystems/avenlo-services.zh.md)——桌宠、搭子与记忆自动生成的宿主 UI Cordis Remote 接口。
+- [Core 子系统](../../docs/subsystems/core.zh.md)——底层 Agent、上下文与生命周期接口。
+- [系统提示词子系统](../../docs/subsystems/system-prompt.zh.md)——运行时上下文与系统提示词组装。
+- [工具子系统](../../docs/subsystems/tools.zh.md)——工具注册、Plan Mode 门控与单调工具守卫。
+
+<a id="dev-note"></a>
+## 开发备注
+
+无。

@@ -8,9 +8,14 @@
     { "path": "../../core/agent" },
     { "path": "../../core/plugin-state" },
     { "path": "../../core/session" },
+    { "path": "../../core/system-prompt" },
     { "path": "../../core/tools" },
+    { "path": "../../interaction/user-questions" },
+    { "path": "../../session-query/session-query" },
+    { "path": "../../typert/protocol" },
     { "path": "../../util/atomic-write" },
     { "path": "../../util/brand" },
+    { "path": "../../util/crypto" },
     { "path": "../../util/home-paths" }
   ]
 }

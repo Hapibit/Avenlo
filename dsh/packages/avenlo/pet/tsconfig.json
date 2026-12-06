@@ -1,0 +1,11 @@
+{
+  "extends": "../../../tsconfig.base.json",
+  "compilerOptions": { "rootDir": "src", "outDir": "lib/types" }, "include": ["src"],
+  "references": [
+    { "path": "../../../vendor/cordis" }, { "path": "../../../vendor/schemastery" },
+    { "path": "../../core/agent" }, { "path": "../../core/session" }, { "path": "../../core/plugin-state" },
+    { "path": "../../core/tools" }, { "path": "../../llm/llm" }, { "path": "../../typert/protocol" }, { "path": "../../api/session-controller/tsconfig.host.json" },
+    { "path": "../../util/atomic-write" }, { "path": "../../util/brand" }, { "path": "../../util/home-paths" },
+    { "path": "../../session-query/session-query" }
+  ]
+}

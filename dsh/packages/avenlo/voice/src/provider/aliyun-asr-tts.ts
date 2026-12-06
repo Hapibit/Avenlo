@@ -1,0 +1,592 @@
+import { LiveVoiceError } from '../failure.js'
+import { createAliyunAsr, isAliyunSocketCloseTimeoutError } from '../aliyun/asr.js'
+import { createAliyunTts } from '../aliyun/tts.js'
+import { ALIYUN_TTS_SYSTEM_VOICES, ALIYUN_TTS_VOICE_MODEL } from '../aliyun/voices.js'
+import type { VoiceProvider, VoiceProviderEvents, VoiceProviderSession, VoiceProviderStart, VoiceProviderStatus } from './types.js'
+
+/** 阿里云独立流式 ASR + CosyVoice TTS 会话提供方初始化参数。 */
+export interface AliyunSessionVoiceProviderOptions {
+  /** 解析百炼推理端点、API Key 与工作空间的回调。 */
+  resolveConfig: () => AsrTtsConfig | Promise<AsrTtsConfig>
+  /** 解析并核验目标 TTS 音色标识的回调。 */
+  resolveVoice: (config: AsrTtsConfig, signal?: AbortSignal) => string | Promise<string>
+  /** Optional Omni input transport. Only recognition and connection events are used. */
+  recognition?: VoiceProvider
+  /** 可选自定义 CosyVoice TTS 实例工厂，默认使用 {@link createAliyunTts}。 */
+  createTts?: typeof createAliyunTts
+}
+
+interface AsrTtsConfig {
+  baseUrl: string
+  apiKey: string
+  workspaceId?: string
+}
+
+interface ActiveTtsStream {
+  readonly generation: number
+  readonly responseId: string
+  tts: ReturnType<typeof createAliyunTts> | undefined
+  ready: boolean
+  finishing: boolean
+  finished: boolean
+  failure: Error | undefined
+  readonly waiters: { resolve(): void; reject(error: Error): void }[]
+}
+
+const ASR_RECONNECT_DELAYS_MS = [250, 1_000, 3_000] as const
+/** 16 kHz 单声道 PCM16 重连预缓冲上限（约 2.5 秒音频）。 */
+const ASR_RECONNECT_BUFFER_MAX_BYTES = 80_000
+
+function shortCallTag(callId: string): string {
+  const cleaned = callId.replace(/[^a-zA-Z0-9_-]/gu, '').slice(0, 12)
+  return cleaned.length > 0 ? cleaned : 'call'
+}
+
+/** 识别和合成都交给阿里云，回复内容只由所属 Session 提供，支持按句流式复用同一 TTS 任务。 */
+export class AliyunSessionVoiceProvider implements VoiceProvider {
+  readonly kind = 'aliyun' as const
+  readonly sessionOwned = true as const
+  constructor(private readonly options: AliyunSessionVoiceProviderOptions) {}
+
+  /**
+   * 查询当前阿里云流式 ASR/TTS 配置与音色就绪状态。
+   * @returns 提供方就绪状态与当前音色摘要。
+   */
+  async status(): Promise<VoiceProviderStatus> {
+    const config = await this.options.resolveConfig()
+    const voice = await this.options.resolveVoice(config)
+    return {
+      kind: this.kind,
+      ready: Boolean(config.apiKey && voice),
+      hasKey: Boolean(config.apiKey),
+      voices: [],
+      model: ALIYUN_TTS_VOICE_MODEL,
+      voiceId: voice,
+    }
+  }
+
+  /**
+   * 启动绑定指定主会话的流式 ASR + TTS 通话实例。
+   * @param input - 会话身份、音色与取消信号。
+   * @param events - 通话事件与音频帧回调集合。
+   * @returns 可预热、按句流式播报并可取消关闭的通话会话。
+   */
+  async start(input: VoiceProviderStart, events: VoiceProviderEvents): Promise<VoiceProviderSession> {
+    input.signal.throwIfAborted()
+    const config = await this.options.resolveConfig()
+    const voice = await this.options.resolveVoice(config, input.signal)
+    if (!config.apiKey || !voice) throw new Error('Aliyun ASR/TTS configuration is incomplete')
+    if (input.signal.aborted) throw new Error('Voice session aborted')
+    return this.startResolved(config, voice, input, events)
+  }
+
+  /**
+   * 使用拨号阶段已解析并校验的配置与音色启动流式 ASR + TTS 通话实例，避免重复读盘与查音色。
+   * @param resolved - 已解析的百炼推理配置与有效 TTS 音色标识。
+   * @param input - 会话身份、音色与取消信号。
+   * @param events - 通话事件与音频帧回调集合。
+   * @returns 可预热、按句流式播报并可取消关闭的通话会话。
+   */
+  async startWithResolved(
+    resolved: { readonly config: AsrTtsConfig; readonly voice: string },
+    input: VoiceProviderStart,
+    events: VoiceProviderEvents,
+  ): Promise<VoiceProviderSession> {
+    input.signal.throwIfAborted()
+    if (!resolved.config.apiKey || !resolved.voice) throw new Error('Aliyun ASR/TTS configuration is incomplete')
+    return this.startResolved(resolved.config, resolved.voice, input, events)
+  }
+
+  private async startResolved(
+    config: AsrTtsConfig,
+    voice: string,
+    input: VoiceProviderStart,
+    events: VoiceProviderEvents,
+  ): Promise<VoiceProviderSession> {
+    const recognition = await this.options.recognition?.start(input, {
+      onEvent(event) {
+        if (event.type === 'session.started' || event.type === 'session.updated'
+          || event.type === 'user.speech.started' || event.type === 'error') events.onEvent(event)
+      },
+      onClose(reason) { events.onClose(reason) },
+      onSpeechStopped(itemId) { events.onSpeechStopped?.(itemId) },
+      onSpeechProgress(itemId) { events.onSpeechProgress?.(itemId) },
+      onFinalTranscript(id, text) { events.onFinalTranscript?.(id, text) },
+    })
+    let closed = false
+    let closing = false
+    let generation = 0
+    let closePromise: Promise<void> | undefined
+    let rejectConnect: ((error: Error) => void) | undefined
+    let asr: ReturnType<typeof createAliyunAsr> | undefined
+    let retireCurrentAsrInstance: (() => void) | undefined
+    let asrConnected = false
+    let asrReconnecting = false
+    let asrReconnectAttempt = 0
+    let asrReconnectTimer: ReturnType<typeof setTimeout> | undefined
+    const retiringAsrCloses = new Set<Promise<void>>()
+    let activeSpeech: ActiveTtsStream | undefined
+    let preparingSpeech: { readonly responseId: string; readonly promise: Promise<ActiveTtsStream> } | undefined
+    let pendingTtsClose: Promise<void> | undefined
+    const finishedResponseIds = new Set<string>()
+    const reconnectAudioBuffer: Buffer[] = []
+    let reconnectAudioBytes = 0
+
+    const clearReconnectAudioBuffer = (): void => {
+      reconnectAudioBuffer.length = 0
+      reconnectAudioBytes = 0
+    }
+
+    const enqueueReconnectAudio = (pcm: Buffer): void => {
+      if (pcm.length === 0) return
+      const copy = Buffer.from(pcm)
+      if (copy.length >= ASR_RECONNECT_BUFFER_MAX_BYTES) {
+        clearReconnectAudioBuffer()
+        const evenLength = copy.length - (copy.length % 2)
+        const maxBytes = ASR_RECONNECT_BUFFER_MAX_BYTES - (ASR_RECONNECT_BUFFER_MAX_BYTES % 2)
+        const start = Math.max(0, evenLength - maxBytes)
+        const tail = copy.subarray(start, evenLength)
+        if (tail.length > 0) {
+          reconnectAudioBuffer.push(tail)
+          reconnectAudioBytes = tail.length
+        }
+        return
+      }
+      while (reconnectAudioBuffer.length > 0 && reconnectAudioBytes + copy.length > ASR_RECONNECT_BUFFER_MAX_BYTES) {
+        const dropped = reconnectAudioBuffer.shift()
+        if (dropped !== undefined) reconnectAudioBytes -= dropped.length
+      }
+      reconnectAudioBuffer.push(copy)
+      reconnectAudioBytes += copy.length
+    }
+
+    const rememberFinishedResponseId = (responseId: string): void => {
+      if (responseId.length === 0) return
+      finishedResponseIds.add(responseId)
+      while (finishedResponseIds.size > 512) {
+        const oldest = finishedResponseIds.values().next().value
+        if (oldest === undefined) break
+        finishedResponseIds.delete(oldest)
+      }
+    }
+
+    const isTerminated = (): boolean => closed || closing
+
+    const trackPendingTtsClose = (closingStream: Promise<void>): void => {
+      const prior = pendingTtsClose
+      const combined = prior === undefined
+        ? closingStream
+        : Promise.allSettled([prior, closingStream]).then(() => undefined)
+      const trackedClose = combined.then(
+        () => { if (pendingTtsClose === trackedClose) pendingTtsClose = undefined },
+        () => { if (pendingTtsClose === trackedClose) pendingTtsClose = undefined },
+      )
+      pendingTtsClose = trackedClose
+    }
+
+    const retireActiveAsr = (): void => {
+      retireCurrentAsrInstance?.()
+      retireCurrentAsrInstance = undefined
+      const prev = asr
+      asr = undefined
+      if (prev !== undefined) {
+        const pending = prev.close().catch(() => undefined)
+        retiringAsrCloses.add(pending)
+        void pending.finally(() => { retiringAsrCloses.delete(pending) })
+      }
+    }
+
+    const report = (error: Error): void => {
+      if (isTerminated()) return
+      const code = error instanceof LiveVoiceError ? error.code : undefined
+      events.onEvent({
+        type: 'error', message: code === undefined ? 'Aliyun voice provider failed' : error.message,
+        ...(code === undefined ? {} : { code }),
+      })
+    }
+
+    const cancelSpeech = async (): Promise<void> => {
+      generation++
+      preparingSpeech = undefined
+      const current = activeSpeech
+      activeSpeech = undefined
+      if (current !== undefined) {
+        const cancelled = new Error('Speech cancelled')
+        current.failure ??= cancelled
+        for (const waiter of current.waiters.splice(0)) waiter.reject(cancelled)
+        const closingStream = current.tts?.close() ?? Promise.resolve()
+        trackPendingTtsClose(closingStream)
+        try {
+          await closingStream
+        } catch (error) {
+          // An old TTS stream timing out (after forced terminate()) or failing close during an active call must never kill the call.
+          if (isAliyunSocketCloseTimeoutError(error) || !isTerminated()) {
+            console.warn(
+              '[avenlo-voice] old TTS stream close failed during cancellation',
+              error instanceof Error ? error.message : String(error),
+            )
+            return
+          }
+          throw error
+        }
+        return
+      }
+      if (pendingTtsClose !== undefined) await pendingTtsClose
+    }
+
+    const close = (): Promise<void> => {
+      if (closePromise) return closePromise
+      closing = true
+      closed = true
+      asrReconnecting = false
+      clearReconnectAudioBuffer()
+      clearTimeout(asrReconnectTimer)
+      asrReconnectTimer = undefined
+      retireCurrentAsrInstance?.()
+      retireCurrentAsrInstance = undefined
+      rejectConnect?.(new Error('Voice session closed'))
+      rejectConnect = undefined
+      input.signal.removeEventListener('abort', abort)
+      closePromise = (async () => {
+        const activeClose = recognition?.close() ?? asr?.close() ?? Promise.resolve()
+        asr = undefined
+        const results = await Promise.allSettled([cancelSpeech(), activeClose, ...retiringAsrCloses])
+        const failed = results.find(result => result.status === 'rejected')
+        if (failed?.status === 'rejected') throw failed.reason
+      })()
+      return closePromise
+    }
+
+    const abort = () => {
+      void close().catch(() => { console.warn('[avenlo-voice] ASR/TTS close remains unconfirmed') })
+    }
+    input.signal.addEventListener('abort', abort, { once: true })
+
+    const isCurrentSpeech = (stream: ActiveTtsStream): boolean =>
+      !isTerminated() && stream.generation === generation && activeSpeech === stream
+
+    const waitReady = (stream: ActiveTtsStream): Promise<void> => {
+      if (stream.failure !== undefined) return Promise.reject(stream.failure)
+      if (!isCurrentSpeech(stream)) {
+        return Promise.reject(new Error('Speech cancelled'))
+      }
+      if (stream.ready) return Promise.resolve()
+      return new Promise<void>((resolve, reject) => {
+        stream.waiters.push({ resolve, reject })
+      })
+    }
+
+    const holdsGeneration = (value: number): boolean => !isTerminated() && generation === value
+
+    const buildTts = this.options.createTts ?? createAliyunTts
+    const ensureStream = (responseId: string): Promise<ActiveTtsStream> => {
+      if (isTerminated()) return Promise.reject(new Error('Voice session is closed'))
+      if (finishedResponseIds.has(responseId)) {
+        return Promise.reject(new Error('Speech already finished'))
+      }
+      if (
+        activeSpeech !== undefined
+        && activeSpeech.responseId === responseId
+        && !activeSpeech.finishing
+        && !activeSpeech.finished
+      ) {
+        return Promise.resolve(activeSpeech)
+      }
+      if (preparingSpeech !== undefined && preparingSpeech.responseId === responseId) {
+        return preparingSpeech.promise
+      }
+      const inFlight = (async (): Promise<ActiveTtsStream> => {
+        if (activeSpeech !== undefined) {
+          const operation = generation + 1
+          await cancelSpeech()
+          if (!holdsGeneration(operation)) throw new Error('Speech cancelled')
+        } else {
+          const operation = ++generation
+          if (pendingTtsClose !== undefined) {
+            await pendingTtsClose
+            if (!holdsGeneration(operation)) throw new Error('Speech cancelled')
+          }
+        }
+        if (finishedResponseIds.has(responseId)) {
+          throw new Error('Speech already finished')
+        }
+        const current = generation
+        const entry: ActiveTtsStream = {
+          generation: current,
+          responseId,
+          tts: undefined,
+          ready: false,
+          finishing: false,
+          finished: false,
+          failure: undefined,
+          waiters: [],
+        }
+        activeSpeech = entry
+        let closeStarted = false
+        const closeEntryAsync = (): void => {
+          if (closeStarted || entry.tts === undefined) return
+          closeStarted = true
+          trackPendingTtsClose(entry.tts.close())
+        }
+        try {
+          entry.tts = buildTts({
+            baseUrl: config.baseUrl,
+            apiKey: config.apiKey,
+            ...(ALIYUN_TTS_SYSTEM_VOICES.some(item => item === voice) ? {} : { workspaceId: config.workspaceId }),
+            voice,
+            onReady: () => {
+              if (isTerminated() || current !== generation || activeSpeech !== entry) {
+                for (const waiter of entry.waiters.splice(0)) waiter.reject(new Error('Speech cancelled'))
+                return
+              }
+              entry.ready = true
+              for (const waiter of entry.waiters.splice(0)) waiter.resolve()
+            },
+            onAudio: (pcm) => {
+              if (!isTerminated() && current === generation && !entry.finished) {
+                events.onAudio?.(pcm, responseId)
+              }
+            },
+            onFinished: () => {
+              if (entry.finished) return
+              entry.finished = true
+              rememberFinishedResponseId(responseId)
+              for (const waiter of entry.waiters.splice(0)) waiter.reject(new Error('Speech finished before ready'))
+              if (!isTerminated() && current === generation) {
+                if (activeSpeech === entry) {
+                  activeSpeech = undefined
+                  closeEntryAsync()
+                }
+                events.onSpeechFinished?.(responseId)
+              }
+            },
+            onError: (error) => {
+              if (current === generation && !entry.finished) {
+                if (activeSpeech === entry) {
+                  activeSpeech = undefined
+                  closeEntryAsync()
+                }
+                entry.failure = error
+                for (const waiter of entry.waiters.splice(0)) waiter.reject(error)
+                report(error)
+              }
+            },
+          })
+          if ((entry.finished || entry.failure !== undefined) && activeSpeech !== entry) {
+            closeEntryAsync()
+          }
+        } catch (error) {
+          if (activeSpeech === entry) activeSpeech = undefined
+          const err = error instanceof Error ? error : new Error(String(error))
+          entry.failure = err
+          for (const waiter of entry.waiters.splice(0)) waiter.reject(err)
+          throw err
+        }
+        return entry
+      })()
+      const clearPreparing = () => {
+        if (preparingSpeech?.promise === inFlight) preparingSpeech = undefined
+      }
+      void inFlight.then(clearPreparing, clearPreparing)
+      preparingSpeech = { responseId, promise: inFlight }
+      return inFlight
+    }
+
+    const prepareSpeech = (responseId: string): Promise<void> => {
+      if (isTerminated() || responseId.length === 0 || finishedResponseIds.has(responseId)) return Promise.resolve()
+      if (
+        activeSpeech !== undefined
+        && activeSpeech.responseId === responseId
+        && !activeSpeech.finishing
+        && !activeSpeech.finished
+      ) {
+        return Promise.resolve()
+      }
+      return ensureStream(responseId).then(() => undefined, () => {
+        // Cancelled or superseded pre-warm streams clean up via cancelSpeech / onError.
+      })
+    }
+
+    const speakSegment = async (text: string, responseId: string, options?: { finish?: boolean }): Promise<void> => {
+      const stream = await ensureStream(responseId)
+      await waitReady(stream)
+      if (!isCurrentSpeech(stream)) throw new Error('Speech cancelled')
+      if (text.length > 0) stream.tts?.speak(text)
+      if (options?.finish === true && !stream.finishing) {
+        stream.finishing = true
+        stream.tts?.finish()
+      }
+    }
+
+    const finishSpeech = async (responseId: string): Promise<void> => {
+      const stream = activeSpeech
+      const canFinish = (candidate: ActiveTtsStream): boolean => !candidate.finishing && !candidate.finished
+      if (stream === undefined || stream.responseId !== responseId || !canFinish(stream)) return
+      await waitReady(stream)
+      if (!isCurrentSpeech(stream) || !canFinish(stream)) return
+      stream.finishing = true
+      stream.tts?.finish()
+    }
+
+    const handleAsrInterruption = (error: Error, closeReason: string): boolean => {
+      if (!asrConnected) {
+        const pending = rejectConnect
+        if (pending !== undefined) {
+          rejectConnect = undefined
+          pending(error)
+        }
+        return false
+      }
+      if (isTerminated()) return false
+      if (asrReconnectAttempt < ASR_RECONNECT_DELAYS_MS.length) {
+        retireActiveAsr()
+        asrReconnecting = true
+        const attempt = ++asrReconnectAttempt
+        const delayMs = ASR_RECONNECT_DELAYS_MS[attempt - 1] ?? 3_000
+        clearTimeout(asrReconnectTimer)
+        asrReconnectTimer = setTimeout(() => {
+          asrReconnectTimer = undefined
+          if (isTerminated()) return
+          try {
+            mountAsr()
+          } catch (mountError) {
+            handleAsrInterruption(
+              mountError instanceof Error ? mountError : new Error(String(mountError)),
+              closeReason,
+            )
+          }
+        }, delayMs)
+        return true
+      }
+      asrReconnecting = false
+      clearReconnectAudioBuffer()
+      retireActiveAsr()
+      if (closeReason === 'ASR failed') report(error)
+      if (!isTerminated()) events.onClose(closeReason)
+      return false
+    }
+
+    const mountAsr = (onInitialReady?: () => void): void => {
+      const slot: { retired: boolean; instance: ReturnType<typeof createAliyunAsr> | undefined } = {
+        retired: false,
+        instance: undefined,
+      }
+      const isCurrentInstance = (): boolean =>
+        !slot.retired && !isTerminated() && (slot.instance === undefined || asr === slot.instance)
+      const created = createAliyunAsr({
+        baseUrl: config.baseUrl,
+        apiKey: config.apiKey,
+        ...(config.workspaceId === undefined ? {} : { workspaceId: config.workspaceId }),
+        onReady: () => {
+          if (!isCurrentInstance()) return
+          if (!asrConnected) {
+            if (rejectConnect === undefined) return
+            asrConnected = true
+            rejectConnect = undefined
+            events.onEvent({ type: 'session.started', session: { id: input.realtimeSessionId } })
+            onInitialReady?.()
+            return
+          }
+          const attempt = asrReconnectAttempt
+          asrReconnecting = false
+          asrReconnectAttempt = 0
+          console.log(
+            `[avenlo-voice] trace call=${shortCallTag(input.realtimeSessionId)} mode=session `
+            + `stage=asr_reconnected attempt=${attempt} ts=${Date.now()}`,
+          )
+          const bufferedAudio = reconnectAudioBuffer.splice(0)
+          reconnectAudioBytes = 0
+          for (const [index, chunk] of bufferedAudio.entries()) {
+            if (!isCurrentInstance()) break
+            try {
+              created.appendPcm(chunk)
+            } catch (flushError) {
+              slot.retired = true
+              const retrying = handleAsrInterruption(
+                flushError instanceof Error ? flushError : new Error(String(flushError)),
+                'ASR failed',
+              )
+              if (retrying) {
+                for (const unsent of bufferedAudio.slice(index)) enqueueReconnectAudio(unsent)
+              }
+              break
+            }
+          }
+        },
+        onSpeechStart: (segmentId) => {
+          if (isCurrentInstance()) events.onEvent({ type: 'user.speech.started', itemId: segmentId })
+        },
+        onSpeechProgress: (segmentId) => {
+          if (isCurrentInstance()) events.onSpeechProgress?.(segmentId)
+        },
+        onFinal: (text, segmentId) => {
+          if (isCurrentInstance()) events.onFinalTranscript?.(segmentId, text)
+        },
+        onFinished: () => {
+          if (!isCurrentInstance()) return
+          slot.retired = true
+          handleAsrInterruption(new Error('Aliyun ASR finished unexpectedly'), 'ASR finished')
+        },
+        onError: (error) => {
+          if (!isCurrentInstance()) return
+          slot.retired = true
+          handleAsrInterruption(error, 'ASR failed')
+        },
+      })
+      slot.instance = created
+      if (!slot.retired && !isTerminated()) {
+        asr = created
+        retireCurrentAsrInstance = () => { slot.retired = true }
+      } else {
+        const pending = created.close().catch(() => undefined)
+        retiringAsrCloses.add(pending)
+        void pending.finally(() => { retiringAsrCloses.delete(pending) })
+      }
+    }
+
+    return {
+      kind: 'aliyun',
+      callId: input.realtimeSessionId,
+      transport: 'aliyun-websocket',
+      sessionOwned: true,
+      connect: () => recognition?.connect() ?? new Promise<void>((resolve, reject) => {
+        if (isTerminated() || asr !== undefined || asrConnected) {
+          reject(new Error('Voice session is closed or already connected'))
+          return
+        }
+        rejectConnect = reject
+        try {
+          mountAsr(resolve)
+        } catch (error) {
+          rejectConnect = undefined
+          reject(error instanceof Error ? error : new Error('ASR failed to connect'))
+        }
+      }),
+      send: async (message) => {
+        if (message.type === 'session.close') await close()
+      },
+      sendAudio: async (pcm) => {
+        if (isTerminated()) throw new Error('ASR is not connected')
+        if (recognition !== undefined) {
+          await recognition.sendAudio(pcm)
+          return
+        }
+        if (asrReconnecting) {
+          enqueueReconnectAudio(pcm)
+          return
+        }
+        if (asr !== undefined) {
+          asr.appendPcm(pcm)
+          return
+        }
+        throw new Error('ASR is not connected')
+      },
+      prepareSpeech,
+      speak: (text, responseId) => speakSegment(text, responseId, { finish: true }),
+      speakSegment,
+      finishSpeech,
+      cancelSpeech,
+      close,
+    }
+  }
+}

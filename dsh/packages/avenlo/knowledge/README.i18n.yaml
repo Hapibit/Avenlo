@@ -1,0 +1,46 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/avenlo/knowledge/README.md
+/:
+  en: 3653ff3c087a2540
+  zh: 1ea6fe8d01e0852d
+/deepseek-ai-dsh-avenlo-knowledge:
+  en: c4cfd7348b57fb4d
+  zh: 7a03fa74b27f6b03
+/deepseek-ai-dsh-avenlo-knowledge/summary:
+  en: 36dbd3fc685fcd3d
+  zh: bf5f026f78ffa0c3
+/deepseek-ai-dsh-avenlo-knowledge/table-of-contents:
+  en: 0c5c72f18fcd462a
+  zh: 9e2be6ef663b841b
+/deepseek-ai-dsh-avenlo-knowledge/workspace-scoping-caching-and-self-healing:
+  en: 23a8a391d5fc42da
+  zh: ba32740cf92e44d7
+/deepseek-ai-dsh-avenlo-knowledge/multi-format-and-pdf-extraction:
+  en: 7104f3a4fa61e229
+  zh: a7f52522b6804617
+/deepseek-ai-dsh-avenlo-knowledge/source-reuse:
+  en: b8fdfa76a46090b0
+  zh: f55bb17c60c46462
+/deepseek-ai-dsh-avenlo-knowledge/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-avenlo-knowledge/model-experience/on-demand-retrieval-and-citation-tools:
+  en: 84fd7c10b145e610
+  zh: 25872b03947af849
+/deepseek-ai-dsh-avenlo-knowledge/model-experience/on-demand-retrieval-and-citation-tools/what-the-model-sees:
+  en: 3eb82a824a8412e8
+  zh: a863db27522ae72d
+/deepseek-ai-dsh-avenlo-knowledge/model-experience/on-demand-retrieval-and-citation-tools/token-effect:
+  en: 7d4bc2fea1b57a3e
+  zh: 1f93b277b7c467b2
+/deepseek-ai-dsh-avenlo-knowledge/model-experience/on-demand-retrieval-and-citation-tools/kv-cache-effect:
+  en: d9dcbe5c879aa737
+  zh: 8697530038af8f03
+/deepseek-ai-dsh-avenlo-knowledge/known-limitations-and-deferred-work:
+  en: f203a5b36c296c36
+  zh: 0cef256ae671162b
+/deepseek-ai-dsh-avenlo-knowledge/known-limitations-and-deferred-work/dev-note:
+  en: 0b5a7de8095a761c
+  zh: 8607f43a8c04777e

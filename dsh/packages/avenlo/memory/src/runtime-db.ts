@@ -1,0 +1,1039 @@
+/**
+ * 可随时删除一键重建的 `node:sqlite` WAL 派生运行时内核（memory-index.sqlite）：
+ * - 缓存 `bm25.ts` 完整加权分词（绝不用丢失中文双字词与 `=>/::/∫` 的原生 FTS5）；
+ * - 二进制 `Float32Array` BLOB 复合主键向量缓存 `(card_id, model_fingerprint)` + 批量加载；
+ * - HippoRAG 2 无损原文–轻量实体二分图与有界 2-hop Personalized PageRank（PPR）；
+ * - 确定性唯一工程槽位表 `temporal_slots` + 双窗口循环震荡侦测 + `card_entity_refs` 失效反链；
+ * - 跨进程巩固租约 `consolidation_leases`（带单调 `fencing_token` 防慢 LLM 僵尸写）；
+ * - 子代理提案箱 `subagent_proposals` 与 Sleep-Time 模型别名索引 `model_index`。
+ *
+ * 所有 SQLite 操作采用短生命周期 `withDb`（`finally` 立即关闭连接），配合内存二分图邻接缓存，
+ * 既满足 Windows 下零残留文件锁（彻底避免目录清理 `EBUSY`），又保持跨进程 `WAL + busy_timeout=5000` 并发安全。
+ */
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { prepareBM25Tokens, type WeightedToken } from './bm25.ts'
+import { isProjectMemoryText, isStudyMemoryText } from './confirmation-policy.ts'
+import { extractDeterministicSlotKey, extractEntityKeys } from './fsrs.ts'
+import { scopeKeyOf } from './ops-log.ts'
+import type { MemoryId, MemoryIndexEntry, MemoryRecord, MemoryTrustTier } from './types.ts'
+import { VectorCache, type VectorCacheLike } from './vector-cache.ts'
+
+export interface SubagentProposalRecord {
+  readonly proposalId: string
+  readonly rootSessionId: string
+  readonly subagentSessionId: string
+  readonly workspaceId?: string
+  readonly baseCommitSeq: number
+  readonly trustTier: MemoryTrustTier
+  readonly tainted: boolean
+  readonly status: 'pending' | 'settled' | 'abstained' | 'rejected'
+  readonly payloadJson: string
+  readonly createdAt: string
+}
+
+export interface ConsolidationLeaseReceipt {
+  readonly scopeKey: string
+  readonly fencingToken: number
+  readonly ownerId: string
+  readonly expiresAtMs: number
+}
+
+const RUNTIME_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS card_tokens (
+  card_id TEXT PRIMARY KEY,
+  revision_hash TEXT NOT NULL,
+  tokens_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS node_vectors (
+  card_id TEXT NOT NULL,
+  revision_hash TEXT NOT NULL,
+  model_fingerprint TEXT NOT NULL,
+  dimensions INTEGER NOT NULL,
+  vector BLOB NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (card_id, model_fingerprint)
+);
+CREATE INDEX IF NOT EXISTS idx_node_vectors_fp ON node_vectors(model_fingerprint);
+CREATE TABLE IF NOT EXISTS entities (
+  eid TEXT PRIMARY KEY,
+  canonical_key TEXT NOT NULL,
+  scope_key TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS entity_aliases (
+  alias_norm TEXT NOT NULL,
+  eid TEXT NOT NULL,
+  origin TEXT NOT NULL,
+  PRIMARY KEY (alias_norm, eid)
+);
+CREATE TABLE IF NOT EXISTS card_entity_edges (
+  card_id TEXT NOT NULL,
+  eid TEXT NOT NULL,
+  weight REAL NOT NULL DEFAULT 1.0,
+  PRIMARY KEY (card_id, eid)
+);
+CREATE INDEX IF NOT EXISTS idx_card_entity_eid ON card_entity_edges(eid);
+CREATE TABLE IF NOT EXISTS temporal_slots (
+  scope_key TEXT NOT NULL,
+  slot_key TEXT NOT NULL,
+  active_card_id TEXT NOT NULL,
+  max_serial INTEGER NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (scope_key, slot_key)
+);
+CREATE TABLE IF NOT EXISTS slot_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  scope_key TEXT NOT NULL,
+  slot_key TEXT NOT NULL,
+  value_hash TEXT NOT NULL,
+  at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_slot_history_lookup ON slot_history(scope_key, slot_key, id DESC);
+CREATE TABLE IF NOT EXISTS card_entity_refs (
+  card_id TEXT NOT NULL,
+  scope_key TEXT NOT NULL,
+  entity_key TEXT NOT NULL,
+  PRIMARY KEY (card_id, scope_key, entity_key)
+);
+CREATE INDEX IF NOT EXISTS idx_card_entity_refs_lookup ON card_entity_refs(scope_key, entity_key);
+CREATE TABLE IF NOT EXISTS retrieval_stats (
+  card_id TEXT PRIMARY KEY,
+  retrieval_count INTEGER NOT NULL DEFAULT 0,
+  last_retrieved_at TEXT NOT NULL,
+  utility_score REAL NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS consolidation_leases (
+  scope_key TEXT PRIMARY KEY,
+  fencing_token INTEGER NOT NULL,
+  owner_pid INTEGER NOT NULL,
+  owner_id TEXT NOT NULL,
+  expires_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS subagent_proposals (
+  proposal_id TEXT PRIMARY KEY,
+  root_session_id TEXT NOT NULL,
+  subagent_session_id TEXT NOT NULL,
+  workspace_id TEXT,
+  base_commit_seq INTEGER NOT NULL,
+  trust_tier TEXT NOT NULL,
+  tainted INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'pending',
+  payload_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_subagent_proposals_root ON subagent_proposals(root_session_id, status);
+CREATE TABLE IF NOT EXISTS model_index (
+  card_id TEXT PRIMARY KEY,
+  revision_hash TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  aliases_json TEXT NOT NULL,
+  tags_json TEXT NOT NULL,
+  enriched_by TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+`
+
+function hashString(value: string): string {
+  return createHash('sha256').update(value, 'utf8').digest('hex')
+}
+
+function encodeFloat32(vector: readonly number[]): Uint8Array {
+  const arr = new Float32Array(vector)
+  return new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength)
+}
+
+function decodeFloat32(blob: unknown, expectedDims: number): number[] | undefined {
+  if (!(blob instanceof Uint8Array)) return undefined
+  if (expectedDims <= 0 || blob.byteLength !== expectedDims * 4) return undefined
+  const copy = new Uint8Array(blob.byteLength)
+  copy.set(blob)
+  const f32 = new Float32Array(copy.buffer)
+  const values = Array.from(f32)
+  if (!values.every(Number.isFinite) || !values.some(value => value !== 0)) return undefined
+  return values
+}
+
+function revisionHashOf(record: Pick<MemoryRecord, 'text' | 'domain' | 'kind' | 'topic' | 'tags' | 'globs' | 'mastery'>): string {
+  return createHash('sha256')
+    .update(JSON.stringify({
+      text: record.text,
+      domain: record.domain ?? null,
+      kind: record.kind ?? null,
+      topic: record.topic ?? null,
+      tags: record.tags ?? [],
+      globs: record.globs ?? [],
+      mastery: record.mastery ?? 'active',
+    }), 'utf8')
+    .digest('hex')
+    .slice(0, 24)
+}
+
+/**
+ * 内存有界 2-hop 二分图 Personalized PageRank（HippoRAG 2 无损原文节点 + 轻量实体节点）。
+ */
+export function runBipartitePPR(
+  seedCardWeights: ReadonlyMap<string, number>,
+  cardToEntities: ReadonlyMap<string, readonly string[]>,
+  entityToCards: ReadonlyMap<string, readonly string[]>,
+  options?: { readonly alpha?: number; readonly iterations?: number; readonly minScore?: number },
+): Map<string, number> {
+  const scores = new Map<string, number>()
+  if (seedCardWeights.size === 0) return scores
+  const alpha = options?.alpha ?? 0.55
+  const iterations = Math.max(1, Math.min(4, options?.iterations ?? 2))
+  const minScore = options?.minScore ?? 0.02
+
+  let totalSeed = 0
+  for (const weight of seedCardWeights.values()) totalSeed += Math.max(0, weight)
+  if (totalSeed <= 0) return scores
+
+  const normalizedSeeds = new Map<string, number>()
+  for (const [cardId, weight] of seedCardWeights.entries()) {
+    const w = Math.max(0, weight) / totalSeed
+    normalizedSeeds.set(cardId, w)
+    scores.set(cardId, w)
+  }
+
+  for (let step = 0; step < iterations; step += 1) {
+    const entityMass = new Map<string, number>()
+    for (const [cardId, mass] of scores.entries()) {
+      const ents = cardToEntities.get(cardId)
+      if (!ents || ents.length === 0) continue
+      const share = mass / ents.length
+      for (const eid of ents) {
+        entityMass.set(eid, (entityMass.get(eid) ?? 0) + share)
+      }
+    }
+    const nextScores = new Map<string, number>()
+    for (const [cardId, seedW] of normalizedSeeds.entries()) {
+      nextScores.set(cardId, alpha * seedW)
+    }
+    for (const [eid, eMass] of entityMass.entries()) {
+      const neighbors = entityToCards.get(eid)
+      if (!neighbors || neighbors.length === 0) continue
+      // 抑制超高频超级实体节点的发散噪声（反 GraphRAG-FI 噪声子图）
+      if (neighbors.length > 48) continue
+      const share = ((1 - alpha) * eMass) / neighbors.length
+      for (const cardId of neighbors) {
+        nextScores.set(cardId, (nextScores.get(cardId) ?? 0) + share)
+      }
+    }
+    scores.clear()
+    for (const [cardId, value] of nextScores.entries()) {
+      if (value >= minScore || normalizedSeeds.has(cardId)) {
+        scores.set(cardId, value)
+      }
+    }
+  }
+  return scores
+}
+
+/** 可删重建的 `node:sqlite` WAL 记忆运行时派生内核。 */
+export class MemoryRuntimeDb {
+  private readonly dbPath: string
+  private initializedSchema = false
+  private graphCache: { cardToEntities: Map<string, string[]>; entityToCards: Map<string, string[]> } | undefined
+
+  constructor(directory: string) {
+    this.dbPath = join(directory, 'memory-index.sqlite')
+  }
+
+  private withDb<T>(mode: 'readonly' | 'write-existing' | 'write-create', fn: (db: DatabaseSync) => T): T | undefined {
+    const exists = existsSync(this.dbPath)
+    if (mode !== 'write-create' && !exists) return undefined
+    if (!exists) this.initializedSchema = false
+    let db: DatabaseSync | undefined
+    try {
+      if (mode === 'readonly') {
+        db = new DatabaseSync(this.dbPath, { readOnly: true })
+        db.exec('PRAGMA busy_timeout = 5000')
+        return fn(db)
+      }
+      mkdirSync(dirname(this.dbPath), { recursive: true, mode: 0o700 })
+      db = new DatabaseSync(this.dbPath)
+      db.exec('PRAGMA foreign_keys = ON')
+      db.exec('PRAGMA busy_timeout = 5000')
+      if (!this.initializedSchema) {
+        try {
+          db.exec('PRAGMA journal_mode = WAL')
+        } catch {
+          // 网络盘等不支持 WAL 的环境自动回退回滚日志。
+        }
+        db.exec(RUNTIME_SCHEMA_SQL)
+        this.initializedSchema = true
+      }
+      return fn(db)
+    } catch {
+      return undefined
+    } finally {
+      try {
+        db?.close()
+      } catch { /* ignore */ }
+    }
+  }
+
+  private withReadOrRecover<T>(allowRecovery: boolean, fn: (db: DatabaseSync) => T): T | undefined {
+    const first = this.withDb('readonly', fn)
+    if (first !== undefined || !allowRecovery || !existsSync(this.dbPath)) return first
+    // 非只读写路径遇到异常退出的脏 WAL（缺 -shm / SQLITE_READONLY_RECOVERY）时，允许以既有库读写打开触发 SQLite WAL 自动恢复。
+    return this.withDb('write-existing', fn)
+  }
+
+  /** 检查底层 SQLite 派生库是否缺失或处于空表冷启动态（用于删库后自动一键重建）。 */
+  needsRebuild(): boolean {
+    if (!existsSync(this.dbPath)) return true
+    const count = this.withDb('readonly', (db) => {
+      const row = db.prepare('SELECT COUNT(*) AS cnt FROM card_tokens').get() as { cnt?: number } | undefined
+      return typeof row?.cnt === 'number' ? row.cnt : 0
+    })
+    return count === undefined || count === 0
+  }
+
+  /** 主动失效内存二分图邻接缓存（供跨进程水位线同步后强制重读）。 */
+  invalidateGraphCache(): void {
+    this.graphCache = undefined
+  }
+
+  /** 读取 SQLite 内核 `PRAGMA data_version`（只读零写盘）。 */
+  getDataVersion(): number {
+    return this.withDb('readonly', (db) => {
+      const row = db.prepare('PRAGMA data_version').get() as { data_version?: number } | undefined
+      return typeof row?.data_version === 'number' ? row.data_version : 0
+    }) ?? 0
+  }
+
+  /** 区分“库未建/无值（返回 0）”与“只读打开脏 WAL 失败（返回 undefined）”的跨进程水位线读取。 */
+  tryGetMetaCommitSeq(allowRecovery = false): number | undefined {
+    if (!existsSync(this.dbPath)) return 0
+    return this.withReadOrRecover(allowRecovery, (db) => {
+      const row = db.prepare("SELECT value FROM meta WHERE key = 'commit_seq'").get() as { value?: string } | undefined
+      const parsed = row?.value !== undefined ? Number.parseInt(row.value, 10) : 0
+      return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0
+    })
+  }
+
+  /** 读取跨进程持久化的单调水位线 `meta.commit_seq`（严格只读，零磁盘写入）。 */
+  getMetaCommitSeq(): number {
+    return this.tryGetMetaCommitSeq(false) ?? 0
+  }
+
+  /** 区分“库未建/空表（返回空串）”与“只读打开脏 WAL 失败（返回 undefined）”的模型别名版本指纹读取。 */
+  tryGetModelIndexRevision(allowRecovery = false): string | undefined {
+    if (!existsSync(this.dbPath)) return ''
+    return this.withReadOrRecover(allowRecovery, (db) => {
+      const row = db.prepare("SELECT COALESCE(MAX(updated_at), '') || ':' || COUNT(*) AS rev FROM model_index").get() as { rev?: string } | undefined
+      return typeof row?.rev === 'string' ? row.rev : ''
+    })
+  }
+
+  /** 读取 `model_index` 版本指纹（用于检测他进程异步更新双语别名后的只读同步，零写盘）。 */
+  getModelIndexRevision(): string {
+    return this.tryGetModelIndexRevision(false) ?? ''
+  }
+
+  /** 同步单批活跃/变更卡片的预分词、二分图实体边、反链与槽位索引。 */
+  syncRecords(records: readonly MemoryRecord[], commitSeq?: number): void {
+    if (records.length === 0) return
+    this.graphCache = undefined
+    this.withDb('write-create', (db) => {
+      try {
+        db.exec('BEGIN IMMEDIATE')
+        const upsertToken = db.prepare('INSERT OR REPLACE INTO card_tokens (card_id, revision_hash, tokens_json) VALUES (?, ?, ?)')
+        const delToken = db.prepare('DELETE FROM card_tokens WHERE card_id = ?')
+        const delEdges = db.prepare('DELETE FROM card_entity_edges WHERE card_id = ?')
+        const delRefs = db.prepare('DELETE FROM card_entity_refs WHERE card_id = ?')
+        const selectModelIndex = db.prepare('SELECT aliases_json, tags_json FROM model_index WHERE card_id = ?')
+        const upsertEntity = db.prepare('INSERT OR IGNORE INTO entities (eid, canonical_key, scope_key) VALUES (?, ?, ?)')
+        const upsertAlias = db.prepare('INSERT OR IGNORE INTO entity_aliases (alias_norm, eid, origin) VALUES (?, ?, ?)')
+        const upsertEdge = db.prepare('INSERT OR REPLACE INTO card_entity_edges (card_id, eid, weight) VALUES (?, ?, ?)')
+        const upsertRef = db.prepare('INSERT OR REPLACE INTO card_entity_refs (card_id, scope_key, entity_key) VALUES (?, ?, ?)')
+        const upsertSlot = db.prepare(`
+          INSERT INTO temporal_slots (scope_key, slot_key, active_card_id, max_serial, updated_at)
+          VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT(scope_key, slot_key) DO UPDATE SET
+            active_card_id = excluded.active_card_id,
+            max_serial = MAX(temporal_slots.max_serial, excluded.max_serial),
+            updated_at = excluded.updated_at
+        `)
+        const delSlotByCard = db.prepare('DELETE FROM temporal_slots WHERE active_card_id = ?')
+        const upsertMeta = db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)')
+
+        for (const row of records) {
+          delEdges.run(row.id)
+          delRefs.run(row.id)
+          if (row.status !== 'active') {
+            delToken.run(row.id)
+            delSlotByCard.run(row.id)
+            continue
+          }
+          const rev = revisionHashOf(row)
+          const modelRow = selectModelIndex.get(row.id) as { aliases_json?: string; tags_json?: string } | undefined
+          const extraAliases: string[] = modelRow?.aliases_json ? JSON.parse(modelRow.aliases_json) as string[] : []
+          const extraTags: string[] = modelRow?.tags_json ? JSON.parse(modelRow.tags_json) as string[] : []
+          const enrichedText = [row.text, row.topic ?? '', ...(row.tags ?? []), ...extraTags, ...extraAliases].filter(Boolean).join(' ')
+          const tokens = prepareBM25Tokens(enrichedText)
+          upsertToken.run(row.id, rev, JSON.stringify(tokens))
+
+          const scopeKey = scopeKeyOf(row.scope)
+          const rowCombined = `${row.text}\n${row.source.detail}`
+          const effDomain = row.domain ?? (row.scope.kind === 'workspace' ? 'project' : isStudyMemoryText(rowCombined) ? 'study' : isProjectMemoryText(rowCombined) ? 'project' : 'daily')
+          const slotKey = row.slotKey ?? extractDeterministicSlotKey(row.text, effDomain, row.kind)
+          if (slotKey !== undefined) {
+            upsertSlot.run(scopeKey, slotKey, row.id, row.serialNo ?? 0, row.lastUsedAt)
+          }
+          const entityKeys = extractEntityKeys({
+            text: row.text,
+            ...(row.topic === undefined ? {} : { topic: row.topic }),
+            ...(row.globs === undefined ? {} : { globs: row.globs }),
+            tags: [...(row.tags ?? []), ...extraTags],
+            ...(slotKey === undefined ? {} : { slotKey }),
+          })
+          for (const ek of entityKeys) {
+            const eid = `${scopeKey}|${ek}`
+            upsertEntity.run(eid, ek, scopeKey)
+            upsertAlias.run(ek.replace(/^[a-z]+:/u, ''), eid, 'deterministic')
+            upsertEdge.run(row.id, eid, ek.startsWith('slot:') || ek.startsWith('glob:') ? 1.4 : 1.0)
+            upsertRef.run(row.id, scopeKey, ek)
+          }
+          for (const alias of extraAliases) {
+            const clean = alias.trim().toLowerCase()
+            if (clean.length < 2) continue
+            const eid = `${scopeKey}|alias:${clean}`
+            upsertEntity.run(eid, `alias:${clean}`, scopeKey)
+            upsertAlias.run(clean, eid, 'llm')
+            upsertEdge.run(row.id, eid, 0.9)
+          }
+        }
+        if (commitSeq !== undefined) {
+          upsertMeta.run('commit_seq', String(commitSeq))
+        }
+        db.exec('COMMIT')
+      } catch {
+        try { db.exec('ROLLBACK') } catch { /* ignore */ }
+      }
+    })
+  }
+
+  /** 显式清除已失效/撤销卡片的全部派生边、分词与槽位（不依赖 ON DELETE CASCADE）。 */
+  purgeCards(ids: readonly MemoryId[]): void {
+    if (ids.length === 0) return
+    this.graphCache = undefined
+    this.withDb('write-existing', (db) => {
+      try {
+        db.exec('BEGIN IMMEDIATE')
+        const delToken = db.prepare('DELETE FROM card_tokens WHERE card_id = ?')
+        const delEdge = db.prepare('DELETE FROM card_entity_edges WHERE card_id = ?')
+        const delRef = db.prepare('DELETE FROM card_entity_refs WHERE card_id = ?')
+        const delSlot = db.prepare('DELETE FROM temporal_slots WHERE active_card_id = ?')
+        const delModel = db.prepare('DELETE FROM model_index WHERE card_id = ?')
+        const delStats = db.prepare('DELETE FROM retrieval_stats WHERE card_id = ?')
+        const delVec = db.prepare('DELETE FROM node_vectors WHERE card_id = ?')
+        for (const id of ids) {
+          delToken.run(id)
+          delEdge.run(id)
+          delRef.run(id)
+          delSlot.run(id)
+          delModel.run(id)
+          delStats.run(id)
+          delVec.run(id)
+        }
+        db.exec('COMMIT')
+      } catch {
+        try { db.exec('ROLLBACK') } catch { /* ignore */ }
+      }
+    })
+  }
+
+  /**
+   * 双窗口循环震荡侦测（15 分钟 >=3 次翻转，或近 30 天内近 6 次有效变更出现 V1->V2->V1 循环）。
+   * 返回 `true` 时冻结该槽位自动覆写权并转入 `drafts[]`，且绝不将已被冻结拒写的候选写入 `slot_history`。
+   */
+  recordSlotTransitionAndCheckOscillation(
+    scopeKey: string,
+    slotKey: string,
+    text: string,
+    previousText?: string,
+    nowMs = Date.now(),
+  ): boolean {
+    return this.withDb('write-create', (db) => {
+      const hashOf = (raw: string): string =>
+        createHash('sha256').update(raw.normalize('NFKC').trim().toLowerCase(), 'utf8').digest('hex').slice(0, 16)
+      const valueHash = hashOf(text)
+      try {
+        db.exec('BEGIN IMMEDIATE')
+        const recent = db.prepare(
+          'SELECT value_hash, at_ms FROM slot_history WHERE scope_key = ? AND slot_key = ? ORDER BY id DESC LIMIT 6',
+        ).all(scopeKey, slotKey) as { value_hash: string; at_ms: number }[]
+        let seededPrevious = false
+        if (recent.length === 0 && previousText !== undefined && previousText.trim().length > 0) {
+          const prevHash = hashOf(previousText)
+          db.prepare('INSERT INTO slot_history (scope_key, slot_key, value_hash, at_ms) VALUES (?, ?, ?, ?)').run(scopeKey, slotKey, prevHash, nowMs - 1)
+          recent.push({ value_hash: prevHash, at_ms: nowMs - 1 })
+          seededPrevious = true
+        }
+
+        const windowStart = nowMs - 15 * 60_000
+        const longWindowStart = nowMs - 30 * 86_400_000
+        const recentHashes = [valueHash, ...recent.map(r => r.value_hash)]
+        let shortWindowFlips = 0
+        for (let i = 0; i < recent.length; i += 1) {
+          const entry = recent[i]
+          if (entry === undefined || entry.at_ms < windowStart) break
+          if (entry.value_hash !== recentHashes[i]) shortWindowFlips += 1
+        }
+        const longWindowRecent = recent.filter(entry => entry.at_ms >= longWindowStart)
+        const isCycle = longWindowRecent.length >= 2
+          && longWindowRecent[0]?.value_hash !== valueHash
+          && longWindowRecent.slice(1).some(entry => entry.value_hash === valueHash)
+
+        if (shortWindowFlips >= 3 || isCycle) {
+          if (seededPrevious) db.exec('COMMIT')
+          else db.exec('ROLLBACK')
+          return true
+        }
+        db.prepare('INSERT INTO slot_history (scope_key, slot_key, value_hash, at_ms) VALUES (?, ?, ?, ?)').run(scopeKey, slotKey, valueHash, nowMs)
+        db.exec('COMMIT')
+        return false
+      } catch {
+        try { db.exec('ROLLBACK') } catch { /* ignore */ }
+        return false
+      }
+    }) ?? false
+  }
+
+  /** 槽位切换 `oldText -> newText` 时，反查同作用域内提及旧实体但未提新实体的其他活跃卡片 ID。 */
+  findStaleSuspectCardIds(scopeKey: string, oldRecord: MemoryRecord, newRecord: MemoryRecord): MemoryId[] {
+    const oldKeys = new Set(extractEntityKeys({ text: oldRecord.text, ...(oldRecord.globs ? { globs: oldRecord.globs } : {}) }))
+    const newKeys = new Set(extractEntityKeys({ text: newRecord.text, ...(newRecord.globs ? { globs: newRecord.globs } : {}) }))
+    const retiredKeys = [...oldKeys].filter(k => !newKeys.has(k) && (k.startsWith('tech:') || k.startsWith('port:')))
+    if (retiredKeys.length === 0) return []
+    return this.withDb('readonly', (db) => {
+      const suspects = new Set<MemoryId>()
+      const stmt = db.prepare('SELECT card_id FROM card_entity_refs WHERE scope_key = ? AND entity_key = ?')
+      for (const rk of retiredKeys) {
+        for (const row of stmt.all(scopeKey, rk) as { card_id: string }[]) {
+          if (row.card_id !== oldRecord.id && row.card_id !== newRecord.id) {
+            suspects.add(row.card_id as MemoryId)
+          }
+        }
+      }
+      return [...suspects]
+    }) ?? []
+  }
+
+  /** 在当前可见候选范围内执行有界 2-hop 二分图 PPR 扩展召回（零重复 SQLite 打开）。 */
+  expandWithBipartitePPR(
+    seedCardWeights: ReadonlyMap<string, number>,
+    visibleIds: ReadonlySet<string>,
+  ): Map<string, number> {
+    if (seedCardWeights.size === 0 || visibleIds.size === 0) return new Map()
+    if (this.graphCache === undefined) {
+      const loaded = this.withDb('readonly', (db) => {
+        const cardToEntities = new Map<string, string[]>()
+        const entityToCards = new Map<string, string[]>()
+        const rows = db.prepare('SELECT card_id, eid FROM card_entity_edges').all() as { card_id: string; eid: string }[]
+        for (const row of rows) {
+          let ents = cardToEntities.get(row.card_id)
+          if (ents === undefined) { ents = []; cardToEntities.set(row.card_id, ents) }
+          ents.push(row.eid)
+          let cards = entityToCards.get(row.eid)
+          if (cards === undefined) { cards = []; entityToCards.set(row.eid, cards) }
+          cards.push(row.card_id)
+        }
+        return { cardToEntities, entityToCards }
+      })
+      if (loaded === undefined) return new Map()
+      this.graphCache = loaded
+    }
+    const visibleCardToEntities = new Map<string, string[]>()
+    const visibleEntityToCards = new Map<string, string[]>()
+    for (const [cardId, ents] of this.graphCache.cardToEntities.entries()) {
+      if (!visibleIds.has(cardId)) continue
+      visibleCardToEntities.set(cardId, ents)
+      for (const eid of ents) {
+        let cards = visibleEntityToCards.get(eid)
+        if (cards === undefined) { cards = []; visibleEntityToCards.set(eid, cards) }
+        cards.push(cardId)
+      }
+    }
+    return runBipartitePPR(seedCardWeights, visibleCardToEntities, visibleEntityToCards)
+  }
+
+  /** 批量保存复合主键 `(card_id, model_fingerprint)` Float32 向量，并在同事务维护模型维度校验。 */
+  saveVectors(entries: readonly { id: string; revision: string; vector: readonly number[] }[], fingerprint: string): boolean {
+    if (entries.length === 0) return true
+    const first = entries[0]
+    if (first === undefined || first.vector.length === 0) return false
+    const dimensions = first.vector.length
+    if (entries.some(entry => entry.vector.length !== dimensions)) return false
+    const modelKey = hashString(fingerprint)
+    const dimMetaKey = `vector_dim:${modelKey}`
+    const now = new Date().toISOString()
+    return this.withDb('write-create', (db) => {
+      try {
+        db.exec('BEGIN IMMEDIATE')
+        db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(dimMetaKey, String(dimensions))
+        const stmt = db.prepare(`
+          INSERT OR REPLACE INTO node_vectors (card_id, revision_hash, model_fingerprint, dimensions, vector, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `)
+        for (const item of entries) {
+          stmt.run(item.id, hashString(item.revision), modelKey, dimensions, encodeFloat32(item.vector), now)
+        }
+        db.exec('COMMIT')
+        return true
+      } catch {
+        try { db.exec('ROLLBACK') } catch { /* ignore */ }
+        return false
+      }
+    }) ?? false
+  }
+
+  /** 批量加载指定模型指纹下匹配的向量（纯只读零写盘，兼容历史未哈希与新哈希指纹键）。 */
+  loadVectorsBatch(
+    candidates: readonly { id: string; revision: string }[],
+    fingerprint: string,
+  ): Map<string, number[]> {
+    const out = new Map<string, number[]>()
+    if (candidates.length === 0) return out
+    const modelKey = hashString(fingerprint)
+    const dimMetaKey = `vector_dim:${modelKey}`
+    this.withDb('readonly', (db) => {
+      const dimRow = db.prepare('SELECT value FROM meta WHERE key = ?').get(dimMetaKey) as { value?: string } | undefined
+      const expectedMetaDim = dimRow?.value !== undefined ? Number.parseInt(dimRow.value, 10) : undefined
+      const revRawById = new Map(candidates.map(c => [c.id, c.revision]))
+      const revHashById = new Map(candidates.map(c => [c.id, hashString(c.revision)]))
+      const CHUNK = 200
+      for (let i = 0; i < candidates.length; i += CHUNK) {
+        const slice = candidates.slice(i, i + CHUNK)
+        const placeholders = slice.map(() => '?').join(', ')
+        const rows = db.prepare(
+          `SELECT card_id, revision_hash, dimensions, vector FROM node_vectors WHERE model_fingerprint IN (?, ?) AND card_id IN (${placeholders})`,
+        ).all(modelKey, fingerprint, ...slice.map(c => c.id)) as {
+          card_id: string
+          revision_hash: string
+          dimensions: number
+          vector: Uint8Array
+        }[]
+        for (const row of rows) {
+          if (row.revision_hash !== revHashById.get(row.card_id) && row.revision_hash !== revRawById.get(row.card_id)) continue
+          if (expectedMetaDim !== undefined && Number.isInteger(expectedMetaDim) && row.dimensions !== expectedMetaDim) continue
+          const vec = decodeFloat32(row.vector, row.dimensions)
+          if (vec !== undefined) out.set(row.card_id, vec)
+        }
+      }
+    })
+    return out
+  }
+
+  /** 删除单条记忆在 `node_vectors` 中的派生向量（仅在派生库已存在时写入）。 */
+  deleteVector(cardId: string): void {
+    this.withDb('write-existing', (db) => {
+      db.prepare('DELETE FROM node_vectors WHERE card_id = ?').run(cardId)
+    })
+  }
+
+  /** 清空指定嵌入空间指纹下的全部派生向量（维度冲突或模型切换时调用）。 */
+  resetVectorModel(fingerprint: string): void {
+    const modelKey = hashString(fingerprint)
+    const dimMetaKey = `vector_dim:${modelKey}`
+    this.withDb('write-existing', (db) => {
+      try {
+        db.exec('BEGIN IMMEDIATE')
+        db.prepare('DELETE FROM node_vectors WHERE model_fingerprint IN (?, ?)').run(modelKey, fingerprint)
+        db.prepare('DELETE FROM meta WHERE key = ?').run(dimMetaKey)
+        db.exec('COMMIT')
+      } catch {
+        try { db.exec('ROLLBACK') } catch { /* ignore */ }
+      }
+    })
+  }
+
+  /** 写入/读取异步模型展开的语义别名、标签与摘要（DeepSeek-Only 零在线阻塞模型优先召回核心）。 */
+  saveModelIndexEntries(entries: readonly MemoryIndexEntry[]): void {
+    if (entries.length === 0) return
+    this.withDb('write-create', (db) => {
+      try {
+        db.exec('BEGIN IMMEDIATE')
+        const stmt = db.prepare(`
+          INSERT OR REPLACE INTO model_index (card_id, revision_hash, summary, aliases_json, tags_json, enriched_by, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `)
+        for (const entry of entries) {
+          stmt.run(
+            entry.id,
+            entry.revisionHash,
+            entry.summary ?? '',
+            JSON.stringify(entry.aliases),
+            JSON.stringify(entry.tags),
+            entry.enrichedBy,
+            entry.updatedAt,
+          )
+        }
+        db.exec('COMMIT')
+      } catch {
+        try { db.exec('ROLLBACK') } catch { /* ignore */ }
+      }
+    })
+  }
+
+  tryLoadModelIndexMap(allowRecovery = false): Map<string, { summary: string; aliases: string[]; tags: string[]; enrichedBy: 'heuristic' | 'llm'; revisionHash: string }> | undefined {
+    if (!existsSync(this.dbPath)) return new Map()
+    return this.withReadOrRecover(allowRecovery, (db) => {
+      const out = new Map<string, { summary: string; aliases: string[]; tags: string[]; enrichedBy: 'heuristic' | 'llm'; revisionHash: string }>()
+      const rows = db.prepare('SELECT card_id, revision_hash, summary, aliases_json, tags_json, enriched_by FROM model_index').all() as {
+        card_id: string
+        revision_hash: string
+        summary: string
+        aliases_json: string
+        tags_json: string
+        enriched_by: string
+      }[]
+      for (const row of rows) {
+        out.set(row.card_id, {
+          revisionHash: row.revision_hash,
+          summary: row.summary,
+          aliases: JSON.parse(row.aliases_json) as string[],
+          tags: JSON.parse(row.tags_json) as string[],
+          enrichedBy: row.enriched_by === 'llm' ? 'llm' : 'heuristic',
+        })
+      }
+      return out
+    })
+  }
+
+  loadModelIndexMap(): Map<string, { summary: string; aliases: string[]; tags: string[]; enrichedBy: 'heuristic' | 'llm'; revisionHash: string }> {
+    return this.tryLoadModelIndexMap(false) ?? new Map()
+  }
+
+  /** 读取缓存的预分词结果（供 bm25.ts 加速）。 */
+  loadCachedTokens(cardId: string, revisionHash: string): WeightedToken[] | undefined {
+    return this.withDb('readonly', (db) => {
+      const row = db.prepare('SELECT revision_hash, tokens_json FROM card_tokens WHERE card_id = ?').get(cardId) as { revision_hash: string; tokens_json: string } | undefined
+      if (row === undefined || row.revision_hash !== revisionHash) return undefined
+      return JSON.parse(row.tokens_json) as WeightedToken[]
+    })
+  }
+
+  /** 读取 `retrieval_stats` 派生使用统计（纯只读零写盘）。 */
+  loadRetrievalStats(
+    cardIds?: readonly MemoryId[],
+  ): Map<MemoryId, { readonly count: number; readonly lastRetrievedAt: string; readonly utilityScore: number }> {
+    const out = new Map<MemoryId, { readonly count: number; readonly lastRetrievedAt: string; readonly utilityScore: number }>()
+    this.withDb('readonly', (db) => {
+      if (cardIds === undefined) {
+        const rows = db.prepare('SELECT card_id, retrieval_count, last_retrieved_at, utility_score FROM retrieval_stats').all() as {
+          card_id: string
+          retrieval_count: number
+          last_retrieved_at: string
+          utility_score: number
+        }[]
+        for (const row of rows) {
+          out.set(row.card_id as MemoryId, {
+            count: typeof row.retrieval_count === 'number' && Number.isFinite(row.retrieval_count) ? Math.max(0, Math.trunc(row.retrieval_count)) : 0,
+            lastRetrievedAt: row.last_retrieved_at,
+            utilityScore: typeof row.utility_score === 'number' && Number.isFinite(row.utility_score) ? row.utility_score : 0,
+          })
+        }
+        return
+      }
+      if (cardIds.length === 0) return
+      const CHUNK = 200
+      for (let i = 0; i < cardIds.length; i += CHUNK) {
+        const slice = cardIds.slice(i, i + CHUNK)
+        const placeholders = slice.map(() => '?').join(', ')
+        const rows = db.prepare(
+          `SELECT card_id, retrieval_count, last_retrieved_at, utility_score FROM retrieval_stats WHERE card_id IN (${placeholders})`,
+        ).all(...slice) as {
+          card_id: string
+          retrieval_count: number
+          last_retrieved_at: string
+          utility_score: number
+        }[]
+        for (const row of rows) {
+          out.set(row.card_id as MemoryId, {
+            count: typeof row.retrieval_count === 'number' && Number.isFinite(row.retrieval_count) ? Math.max(0, Math.trunc(row.retrieval_count)) : 0,
+            lastRetrievedAt: row.last_retrieved_at,
+            utilityScore: typeof row.utility_score === 'number' && Number.isFinite(row.utility_score) ? row.utility_score : 0,
+          })
+        }
+      }
+    })
+    return out
+  }
+
+  /**
+   * 原子记录只读检索统计（解耦检索与 `memories.json` 整文件写锁），同时避免并发丢更新与历史计数重复叠加：
+   * 插入时以 `baseUseCount + 1` 起步；冲突时按 `MAX(existing, baseUseCount) + 1` 原子自增，返回更新后统计快照。
+   */
+  recordRetrievalStats(
+    items: readonly (MemoryId | { readonly id: MemoryId; readonly baseUseCount: number })[],
+    nowIso = new Date().toISOString(),
+  ): Map<MemoryId, { readonly count: number; readonly lastRetrievedAt: string }> {
+    const out = new Map<MemoryId, { readonly count: number; readonly lastRetrievedAt: string }>()
+    if (items.length === 0) return out
+    const normalized = items.map(entry =>
+      typeof entry === 'string'
+        ? { id: entry, baseUseCount: 0 }
+        : { id: entry.id, baseUseCount: Math.max(0, Math.trunc(entry.baseUseCount)) },
+    )
+    this.withDb('write-create', (db) => {
+      try {
+        db.exec('BEGIN IMMEDIATE')
+        const upsert = db.prepare(`
+          INSERT INTO retrieval_stats (card_id, retrieval_count, last_retrieved_at, utility_score)
+          VALUES (?, ?, ?, 0)
+          ON CONFLICT(card_id) DO UPDATE SET
+            retrieval_count = MAX(retrieval_stats.retrieval_count, excluded.retrieval_count - 1) + 1,
+            last_retrieved_at = CASE
+              WHEN excluded.last_retrieved_at > retrieval_stats.last_retrieved_at THEN excluded.last_retrieved_at
+              ELSE retrieval_stats.last_retrieved_at
+            END
+        `)
+        const readBack = db.prepare('SELECT retrieval_count, last_retrieved_at FROM retrieval_stats WHERE card_id = ?')
+        for (const item of normalized) {
+          upsert.run(item.id, item.baseUseCount + 1, nowIso)
+          const row = readBack.get(item.id) as { retrieval_count: number; last_retrieved_at: string } | undefined
+          if (row !== undefined) {
+            out.set(item.id, { count: row.retrieval_count, lastRetrievedAt: row.last_retrieved_at })
+          }
+        }
+        db.exec('COMMIT')
+      } catch {
+        try { db.exec('ROLLBACK') } catch { /* ignore */ }
+      }
+    })
+    return out
+  }
+
+  /** 调整单条或多条记忆在派生统计中的效用分（供 MemoHarness 反馈校准使用；不伪造最后检索时间）。 */
+  updateRetrievalUtility(cardIds: readonly MemoryId[], delta: number): void {
+    if (cardIds.length === 0 || !Number.isFinite(delta) || delta === 0) return
+    this.withDb('write-create', (db) => {
+      try {
+        db.exec('BEGIN IMMEDIATE')
+        const stmt = db.prepare(`
+          INSERT INTO retrieval_stats (card_id, retrieval_count, last_retrieved_at, utility_score)
+          VALUES (?, 0, '', ?)
+          ON CONFLICT(card_id) DO UPDATE SET
+            utility_score = MAX(-5.0, MIN(10.0, retrieval_stats.utility_score + excluded.utility_score))
+        `)
+        for (const id of cardIds) stmt.run(id, delta)
+        db.exec('COMMIT')
+      } catch {
+        try { db.exec('ROLLBACK') } catch { /* ignore */ }
+      }
+    })
+  }
+
+  /** 读取 `meta` 表任意键（纯只读零写盘）。 */
+  getMetaValue(key: string): string | undefined {
+    return this.withDb('readonly', (db) => {
+      const row = db.prepare('SELECT value FROM meta WHERE key = ?').get(key) as { value?: string } | undefined
+      return typeof row?.value === 'string' ? row.value : undefined
+    })
+  }
+
+  /** 写入 `meta` 表任意键（仅在允许落盘的非只读路径调用）。 */
+  setMetaValue(key: string, value: string): boolean {
+    return this.withDb('write-create', (db) => {
+      db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(key, value)
+      return true
+    }) ?? false
+  }
+
+  /**
+   * 申请跨进程工作区/全局级后台巩固单飞租约（带单调递增 `fencing_token` 防慢 LLM 僵尸写）。
+   */
+  acquireConsolidationLease(scopeKey: string, ownerId: string, ttlMs = 60_000, nowMs = Date.now()): ConsolidationLeaseReceipt | undefined {
+    return this.withDb('write-create', (db) => {
+      try {
+        db.exec('BEGIN IMMEDIATE')
+        const existing = db.prepare('SELECT fencing_token, owner_id, expires_at_ms FROM consolidation_leases WHERE scope_key = ?').get(scopeKey) as {
+          fencing_token: number
+          owner_id: string
+          expires_at_ms: number
+        } | undefined
+        if (existing !== undefined && existing.expires_at_ms > nowMs && existing.owner_id !== ownerId) {
+          db.exec('ROLLBACK')
+          return undefined
+        }
+        const nextToken = (existing?.fencing_token ?? 0) + 1
+        const expiresAtMs = nowMs + ttlMs
+        db.prepare(`
+          INSERT OR REPLACE INTO consolidation_leases (scope_key, fencing_token, owner_pid, owner_id, expires_at_ms)
+          VALUES (?, ?, ?, ?, ?)
+        `).run(scopeKey, nextToken, process.pid, ownerId, expiresAtMs)
+        db.exec('COMMIT')
+        return { scopeKey, fencingToken: nextToken, ownerId, expiresAtMs }
+      } catch {
+        try { db.exec('ROLLBACK') } catch { /* ignore */ }
+        return undefined
+      }
+    })
+  }
+
+  /** 校验当前租约 `fencing_token` 仍有效且未被他进程抢占（提交写锁内必查，允许脏 WAL 自动恢复）。 */
+  isConsolidationLeaseValid(receipt: ConsolidationLeaseReceipt, nowMs = Date.now()): boolean {
+    return this.withReadOrRecover(true, (db) => {
+      const row = db.prepare('SELECT fencing_token, owner_id, expires_at_ms FROM consolidation_leases WHERE scope_key = ?').get(receipt.scopeKey) as {
+        fencing_token: number
+        owner_id: string
+        expires_at_ms: number
+      } | undefined
+      return row !== undefined
+        && row.fencing_token === receipt.fencingToken
+        && row.owner_id === receipt.ownerId
+        && row.expires_at_ms > nowMs
+    }) ?? false
+  }
+
+  /** 释放已完成的巩固租约（仅释放匹配 fencing_token 的本方租约）。 */
+  releaseConsolidationLease(receipt: ConsolidationLeaseReceipt): void {
+    this.withDb('write-existing', (db) => {
+      db.prepare('DELETE FROM consolidation_leases WHERE scope_key = ? AND fencing_token = ? AND owner_id = ?')
+        .run(receipt.scopeKey, receipt.fencingToken, receipt.ownerId)
+    })
+  }
+
+  /** 子代理追加记忆提案至隔离提案箱 Outbox（严禁直写真源）；返回是否真正持久落盘。 */
+  enqueueSubagentProposal(record: Omit<SubagentProposalRecord, 'status'>): boolean {
+    return this.withDb('write-create', (db) => {
+      db.prepare(`
+        INSERT OR REPLACE INTO subagent_proposals
+        (proposal_id, root_session_id, subagent_session_id, workspace_id, base_commit_seq, trust_tier, tainted, status, payload_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+      `).run(
+        record.proposalId,
+        record.rootSessionId,
+        record.subagentSessionId,
+        record.workspaceId ?? null,
+        record.baseCommitSeq,
+        record.trustTier,
+        record.tainted ? 1 : 0,
+        record.payloadJson,
+        record.createdAt,
+      )
+      return true
+    }) === true
+  }
+
+  /** 列出主会话待结算的子代理提案（写路径前置读，允许脏 WAL 自动恢复）。 */
+  listPendingSubagentProposals(rootSessionId: string): SubagentProposalRecord[] {
+    return this.withReadOrRecover(true, (db) => {
+      const rows = db.prepare(
+        "SELECT proposal_id, root_session_id, subagent_session_id, workspace_id, base_commit_seq, trust_tier, tainted, status, payload_json, created_at FROM subagent_proposals WHERE root_session_id = ? AND status = 'pending' ORDER BY created_at ASC",
+      ).all(rootSessionId) as {
+        proposal_id: string
+        root_session_id: string
+        subagent_session_id: string
+        workspace_id: string | null
+        base_commit_seq: number
+        trust_tier: string
+        tainted: number
+        status: string
+        payload_json: string
+        created_at: string
+      }[]
+      return rows.map(row => ({
+        proposalId: row.proposal_id,
+        rootSessionId: row.root_session_id,
+        subagentSessionId: row.subagent_session_id,
+        ...(row.workspace_id === null ? {} : { workspaceId: row.workspace_id }),
+        baseCommitSeq: row.base_commit_seq,
+        trustTier: row.trust_tier as MemoryTrustTier,
+        tainted: row.tainted === 1,
+        status: row.status as SubagentProposalRecord['status'],
+        payloadJson: row.payload_json,
+        createdAt: row.created_at,
+      }))
+    }) ?? []
+  }
+
+  /** 标记子代理提案已结算/弃权/拒绝。 */
+  markSubagentProposalStatus(proposalId: string, status: SubagentProposalRecord['status']): void {
+    this.withDb('write-existing', (db) => {
+      db.prepare('UPDATE subagent_proposals SET status = ? WHERE proposal_id = ?').run(status, proposalId)
+    })
+  }
+
+  close(): void {
+    this.graphCache = undefined
+    this.initializedSchema = false
+  }
+}
+
+/**
+ * 创建基于 `memory-index.sqlite`（`node_vectors` Float32 BLOB）的统一派生向量缓存适配器，
+ * 彻底停止新建或写入独立 `memory-vectors.sqlite`；若磁盘上已有历史 `memory-vectors.sqlite`，
+ * 仅在未命中新表时只读兜底读取并在下次非只读写入时平滑迁入 `memory-index.sqlite`。
+ * @param runtimeDb - 同一记忆目录的 `MemoryRuntimeDb` 实例。
+ * @param legacyVectorPath - 可选旧版 `memory-vectors.sqlite` 路径，仅当已存在时只读兼容。
+ * @returns 符合 {@link VectorCacheLike} 契约的向量缓存适配器。
+ */
+export function createRuntimeVectorCache(runtimeDb: MemoryRuntimeDb, legacyVectorPath?: string): VectorCacheLike {
+  let closed = false
+  const withLegacyReader = <T>(fn: (reader: VectorCache) => T): T | undefined => {
+    if (closed || legacyVectorPath === undefined || !existsSync(legacyVectorPath)) return undefined
+    // Open and immediately close a strictly read-only handle per legacy fallback load so Plan-mode
+    // never mutates legacy SQLite files or creates -wal/-shm, and never conflicts with writers / Windows cleanup.
+    const reader = new VectorCache(legacyVectorPath, { readOnly: true })
+    try {
+      return fn(reader)
+    } finally {
+      reader.close()
+    }
+  }
+  const withLegacyWriter = (fn: (writer: VectorCache) => void): void => {
+    if (closed || legacyVectorPath === undefined || !existsSync(legacyVectorPath)) return
+    const writer = new VectorCache(legacyVectorPath)
+    try {
+      fn(writer)
+    } finally {
+      writer.close()
+    }
+  }
+  return {
+    load(keys, fingerprint) {
+      if (closed || keys.length === 0) return new Map()
+      const loaded = runtimeDb.loadVectorsBatch(keys, fingerprint)
+      if (loaded.size < keys.length) {
+        const missed = keys.filter(item => !loaded.has(item.id))
+        const legacyHits = withLegacyReader(reader => reader.load(missed, fingerprint))
+        if (legacyHits !== undefined) {
+          for (const [id, vec] of legacyHits.entries()) {
+            loaded.set(id, vec)
+          }
+        }
+      }
+      return loaded
+    },
+    saveEmbeddings(entries, fingerprint) {
+      if (closed) return false
+      return runtimeDb.saveVectors(entries, fingerprint)
+    },
+    saveEmbedding(id, revision, fingerprint, vector) {
+      if (closed) return false
+      return runtimeDb.saveVectors([{ id, revision, vector }], fingerprint)
+    },
+    deleteEmbedding(id) {
+      if (closed) return
+      runtimeDb.deleteVector(id)
+      withLegacyWriter((writer) => { writer.deleteEmbedding(id) })
+    },
+    resetModel(fingerprint) {
+      if (closed) return
+      runtimeDb.resetVectorModel(fingerprint)
+      withLegacyWriter((writer) => { writer.resetModel(fingerprint) })
+    },
+    close() {
+      closed = true
+    },
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Avenlo Workspace Knowledge Base",
+    "description": "Indexes uploaded originals per workspace with native SQLite FTS5/vectors, physical page citations, and optional Codfish or remote RAGFlow backends."
+  }
+}

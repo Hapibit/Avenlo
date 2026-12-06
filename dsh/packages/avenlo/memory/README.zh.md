@@ -1,5 +1,5 @@
 ---
-description: "Avenlo 的有界近期事件与经用户批准的本地长期记忆。"
+description: "Avenlo 的范围化记忆、回合内演化与有界近期要点。"
 kind: "package-reference"
 ---
 
@@ -7,45 +7,99 @@ kind: "package-reference"
 
 [English](README.md) | 中文
 
-## Summary
+## 概述
 
-一个 Host 插件通过 `dshHomePath` 拥有 `$DSH_HOME/avenlo/memory/memories.json` 和 `recent.json`。唯一同步 context 名为 `avenlo-memory:recent`，order 230，`required: true`、`interpolate: false`。复用既有 Session、Loop 和压缩实现，不使用 `agent/request` 预取、第二注入器、私有模型或消息格式变更。
+一个 Host 通过 dshHomePath 拥有 $DSH_HOME/avenlo/memory 下的 memories.json 与 recent.json。记忆默认直接生效；可选谨慎模式先留草稿。三类归属保持 user_fact、ai_background、shared_experience。知识库和搭子状态分别由原拥有者管理。
 
-## Ownership and writes
+## 目录
 
-长期文件拥有草稿、三类记忆（`user_fact`、`ai_background`、`shared_experience`）、批准记录、事实身份及持久取代/派生失效链接。草稿不可检索，也不会自动进入近窗。更正与派生失效在该文件一起提交；删除新值不会复活旧值。近期读取在返回引用条目前检查同一份有效性真源。
+- [所有权与写入](#ownership-and-writes)
+- [近期要点](#recent-events)
+- [来源复用](#source-reuse)
+- [模型体验](#model-experience)
+- [已知限制与延期工作](#known-limitations-and-deferred-work)
+- [开发备注](#dev-note)
 
-`avenlo_memory_draft`、`avenlo_memory_review`、`avenlo_memory_search`、`avenlo_memory_forget`、`avenlo_recent_note` 按 live Agent 登记并随卸载清理。执行检查确切的主 Agent，子任务不自动取得记忆库。来源绑定真实所属 Session 的任务输入。reported、observed、fictional 区分表述、观察和设定；批准只授权保留，不证明内容真实。
+-----
 
-Host 直接调用 `userQuestions.ask()` 展示精确草稿批次。一次回答可全批、全拒或批准部分，未选择项保留为草稿。无回答提供方、进入原子写阶段前取消、错误问题身份、冲突选项及自由文本自报同意均不能批准。模型参数不能提供批准结果。`MemoryHost.confirm(ids)`、`reject(ids)` 可无 Client 单测；复用已有提问 UI，不新增 Client 或远程 API。
+<a id="ownership-and-writes"></a>
+## 所有权与写入
 
-## Recent events
+全局用户管理通过同一Store的认证owner RPC进行，不需要Agent或选中Session。管理可读整库，记录仍保留模型使用范围。Host生成owner-ui来源，记录操作身份与用户直接输入，nature固定reported，不伪造Session或转录序号；近期要点仍要求真实会话来源。模型工具及MemoryView保持原限制，owner方法不成为模型工具。
 
-调用方提供短要点，不复制会话正文。条目保留源 Session/事件位置及明确的 session/shared 范围；对当前读取者去掉仍在正文的来源，另一获准主会话可读 shared 条目。`session/event` 记录精确 compaction `shadowedSeqs`，在真实表面替换后处理已准备要点，不另生成摘要。`turn/end` 只逐出与检查硬顶。
+用户写入先由Host保存精确快照，只提交一次性ID；敏感、范围、草稿等确认在管理页展示该预览，客户端owner/confirmed/source字段不能授权。锁内提交拒绝库内容变化、官方成员关系变化、到期、取消和重放；备份I/O后、首次业务原子写入前再验准入。无变化读取和未命中召回不写回、不升级旧库。
 
-`maxRecentItems` 默认 8，可下调至 1；`maxRecentBytes` 默认 2048 UTF-8 字节，可下调至 64。包含 XML 包装和元数据的完整 context 受限。逐出完整旧条目；单条过大时拒绝并保留原值。`writeRecent(writer, note)` 接受显式传入的仅写 `RecentWriter`，不查找隐藏单例，也不向其他包开放长期读取；后续产品组合需明确传入写能力。
+新代码读取记忆format1与2；旧库首次真实写入前，以memories.format1.backup.json保留原始字节，再写format2，兼容旧Session与新owner-ui来源及嵌套草稿/审计。仅打开或读取不改旧文件，备份冲突报错而非覆盖。旧reader拒读新版本，不支持降级。recent.json与官方Session格式版本不变，知识库不参与此迁移。
 
-## Model Experience
+remember/correct 对文字等价事实去重，取代明确目标或有限识别的同类事实，合并明确互补目标。取代使派生事实失效；忘记新值不会复活旧行。事实与演化审计在同一文件提交。撤销创建新版本并重映射受影响派生链；并发更改或已经忘记的结果拒绝陈旧撤销。
 
-### Recent context and retrieval
+有限匹配支持「我/用户」「喜欢/偏好」的完整等价、同对象偏好正反更正、称呼与明确当前住所；同一时间和行动的完整计划可列出全部任务来补充合并。不同时间、行动或范围不自动归并，不推断未表达的任务。默认写入与谨慎批准复用同一提交；每次提交都检查实际失效闭包之外的同槽现状，包括显式指定目标的写入，同批互斥草稿整批失败，不悄悄覆盖新现状。冲突按能否共同可见判断：global与任意较窄范围冲突，当前view内session/workspace也共同检查；不同会话的私有条目不互伤。自动选更正目标仍限同一scope。撤销复用这套冲突检查，无冲突仍通过新版本恢复。来源确认、手动编辑或范围变更均不能绕过谨慎模式。
 
-#### What the model sees
+称呼、个人偏好默认 global，项目事实与已核实经历采用官方 workspaceRegistry 的当前工作区。没有工作区或内容属于临时近况时，默认仅限会话；显式选择 workspace 时缺失成员身份会失败。SDK-minimal 不按 cwd 推定成员身份。检索和用户列表按当前范围过滤。expiresAt 严格使用 ISO UTC；到期后仅留历史。模型召回更新 lastUsedAt/useCount，用户查看不增加用量。
 
-对应 live 主 Agent 在官方 runtime-context 用户消息中收到 `<recent_memory>`；空窗口和诊断组装没有近期文本。长期内容只通过工具在批准后召回；companion 当前态由其独立包和既有 plugin-state provider 拥有。
+范围分类无需工作区身份。显式将项目内容提升为 global 时需要确认。到期读取按当前时间和当前版本的定向历史依赖判定，全部到期项仍按各自范围结算。合并来源保留外部依赖。撤销后恢复的独立分支不继承仅由被撤销版本引入的依赖。
 
-#### Token effect
+旧 format1 文件缺少范围/用量时按 global、无到期、零次数、lastUsedAt=createdAt 读取；缺少演化/谨慎字段时按空审计、谨慎关闭读取。非法字段上抛，不用空库覆盖。密钥、密码、口令、证件及银行卡等在草稿、长期或近期写入前拒绝；其他敏感内容先确认。
 
-近期完整文本最多 2048 字节，这是字节界限而非 token 预留。检索默认最多 5 条、可调到 20 条批准记录。本包不自动摘要、嵌入或额外调用模型；当前为关键词/全文子串检索，语义召回仍是后续产品工作。
+模型工具在分句匹配前检查已核验源全文与候选；Host在确认前、Store各写入口在提交前再次检查。明确标签检查覆盖括号说明、无冒号凭据值、标签后的保留动词、PIN/护照及分组卡号，普通技术话题仍可保存。源全文通过非持久的 verifiedSourceText 调用参数传递，不是模型参数或文件字段；直接用户输入未提取时以正文自身为源。不提供确认后保存凭据的路径。
 
-#### KV Cache effect
+敏感保留检查同时覆盖实际保存的正文与 source.detail，包括有界识别的“我有糖尿病”“我有高血压”等陈述；未保存的原话本身不额外触卡。卡片展示这两项、范围和显式或自动解析的演化引用；目标在确认前固定，等待中新出现的自动目标须重新操作。保留许可不能使谨慎草稿生效，也不自动紧接第二张批准卡；敏感共享要点复用原分享卡。草稿审批在出卡前按当前 view 校验更正、合并与派生引用，另一 Session 不能借全局草稿取得私有旧值。省略view时，审批和忘记仅允许global条目及引用；可信内部按ID读取的语义保留。
 
-不改系统提示头。每个 Loop attempt，包括 overflow 重试，既有 runtime-context 刷新读取已提交的内存近期快照。官方压缩可以收掉旧消息，下一请求会重新投影保留要点。
+Host 用 source_seq 绑定当前 Session 自有原生用户输入；仅一条合格输入或多轮对话本轮只有唯一合格输入时可省；同回合存在多条需消歧输入时，缺参错误返回最近最多8条会话来源（`source_refs`）供模型明确指定后重试，不静默猜测。直接授权还要求 owner 标记、当前工具所属回合及本地安全门禁校验：owner user-rpc 标记或带有 `voice-final` 的最终语音转写（及受控核验的 Omni ASR 原文）；内部语音交接仍为 `avenlo-voice`（只读兼容历史 `dsh-livevoice`），不具直接授权资格。运行时 context、继承或外会话序号拒绝。没有入口标记的 user 消息（包括 /plan）不能证明真人授权，须确认；SDK/ACP 同受此限。否定保存也不能写成草稿。基础人设、含糊删除和升为 global 继续走官方 userQuestions；模型自报 approved 无效。
 
-## Known Limitations and Deferred Work
+用户侧 avenloMemory Remote 通过[记忆簿](../../client/ui-avenlo-memory/README.zh.md)操作同一 Store：手动记下、更正、忘记、改范围、撤销演化、读取脱敏摘要与谨慎开关，并在对话内提供一键撤销芯片作为人类兜底；已核验的桌宠输入统一进入主 `Session`（通过 `avenloPetPresence` 核验 `avenlo-pet` 来源），历史隔离线索键 `avenlo-pet:<petId>` 仍独立存放且绝不占用主会话序号空间。可选草稿处理每条一道单选；跳过或仅文字保留草稿。
 
-- JSON 全量扫描本地记录；语义嵌入、完整记忆工作台和自动巩固不在本刀。
-- 写者锁与单文件原子替换保护读改写；底层工具不保证 fsync 断电持久性。跨进程写入会重读合并，但本 Host 的实时投影不是跨进程热同步协议。
-- 取消会阻止排队、等锁和进入原子写之前的操作；一旦调用原子工具，仍可能完成提交，成功后发布对应已提交视图。Stop 不撤销已经记录的批准，需要明确忘记操作使保留事实失效。
-- 信任已配置的问答提供方代表用户；不防御恶意 Host 代码、直接改文件或刻意配置的自动回答器。
-- 失效会排除之后的库读取和引用条目，不清除历史 Session、压缩摘要或已发到远端模型的数据。
-- UI、真实模型表现和安装包仍需单独验收。
+记住、更正、草稿和近期工具在守住密钥/证件、拒写手势、问句/假言、陌生注入词、未知技术实体/姓名编造与同主题极性反转等硬安全红线的前提下，允许云端模型进行合理的自然语义归纳、跨语种总结与自然更正；同时保留精确子句、否定词与 C++ 等技术标识的快速通道。「请记住，」「记住：」可用；「取消这次」「取消吧」等整行手势及后续输入会阻止保存；「刚才那条」只定位本 Session 自有输入形成的唯一最近事实，不能指向其他会话更新的全局条目。海马体 0-Token 环形线索缓冲（`cues.json`）在手动整理、压缩提示或睡前做梦时复用当前会话模型单飞提取，并保持未通过校验或失败线索不被误标记。
+
+只读演化投影附undone标记，在私有过滤与分页前按完整审计计算。标记不暴露隐藏的撤销记录，只表示已发生撤销，不保证其他撤销前提成立；持久format1审计不保存该字段。
+
+<a id="recent-events"></a>
+## 近期要点
+
+唯一近窗 context 为 avenlo-memory:recent，order230、required、interpolate:false，只给 live 根 Agent，完整 UTF-8 上限 4096 字节，按三段保底预算组合 `<recent_memory>`、`<core_memory>`（含置顶、工作区、用户事实及重要共同经历/AI 背景）与纯本地预召回 `<recalled_memory>`，单条超长按预算截断不整段归零。要点保留来源与记忆关联；共享要点先取得分享选择；不可信来源的会话内要点也须确认。事实失效与同源清理移除关联近期内容及旧版复制项；用户已接受同源保守清理，可能连带移除同一输入中的独立事件。来源仍在正文时去重；压缩只标记已有要点来源，不自动从正文生成摘要。实时语音投影 `avenloMemoryContext.renderForSession` 在 1200 字符上限内按 UTF-8 字节预算输出语音摘要与近期要点，不重复拼接 `<core_memory>`。
+
+复制只认规范化全文相等；显式 memoryIds 和同源关联仍保留。先有近窗、后形成长期事实时，同源或全文旧副本也随更正/取代失效，不影响不同来源的无关要点。忘记合并结果会追溯全部历史来源并清理旧近窗；撤销拆回的独立分支保持分离。近期引用对历史来源的覆盖用于关联/清理，新版本 ID 不能让已取代的旧正文重新生效。
+
+<a id="source-reuse"></a>
+## 来源复用
+
+固定版本的 slow-stack/mneme 源码提供 BM25 排序、向量序列化及 SQLite 元数据、混合排序与结构化回执。事实存储和权限仍由 Avenlo 管理。适配细节及 MIT 归属见[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+-----
+
+<a id="model-experience"></a>
+## 模型体验
+
+### 近期上下文与检索
+
+#### 模型看到什么
+
+根逻辑模型在官方 runtime-context 用户消息中看到 `<recent_memory>`。长期事实按范围和到期过滤后通过有界检索工具进入。子任务不能调用长期记忆工具；官方 fork 复制的历史仍可能含父会话已经写入的旧工具结果。
+
+#### Token 影响
+
+近窗按字节限长。检索默认5、最多20条现状。空白返回空结果，草稿、到期、失效和越范围的条目不进入召回。配置嵌入后支持混合召回，未配置或不可用时报告实际词法模式。移植的 Mneme SQLite 索引按记录修订和模型指纹跨重启复用向量，正文和授权仍由原 Store 管理。索引可删除重建。计划模式不写索引或使用量。检索和变更工具提供结构化回执，沿用原渲染文字。
+
+#### KV Cache 影响
+
+不重写系统头。官方 refresh 每次 attempt（含 overflow 重试）重投影保留要点，旧快照可被压缩覆盖；长期演化不另注册 context。
+
+## 已知限制与延期工作
+
+<a id="known-limitations-and-deferred-work"></a>
+
+- 有限规则无法理解任意改写；含糊或不支持的指令拒绝或询问。Host 与问答提供方是可信代码，不防恶意插件。
+- 锁与原子替换保护单文件。forget 先写长期失效（memories.json），再写近期清理（recent.json）；两文件之间失败会报告，不宣称跨文件事务成功，且重读时 bounded 会过滤失效引用。工具不保证 fsync 断电持久性或跨进程热更新。
+- 取消在原子提交前有效；提交后保留真实事实和审计，即使官方工具响应随后变为取消。停止不等于回滚。
+- 逻辑忘记排除未来检索和近期投影，不清除审计历史、原 Session 或已发送的远端上下文。
+- 真实模型、浏览器/设备交互和安装包另行验收。
+
+<a id="dev-note"></a>
+### 开发备注
+
+<details>
+<summary>维护者的工作上下文——点击展开</summary>
+
+无。
+
+</details>

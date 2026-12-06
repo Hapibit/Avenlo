@@ -1,0 +1,15 @@
+/** 搭子变更广播的安全派发辅助，确保外部监听异常不中断已提交主流程。 */
+import type { Context } from '@deepseek-ai/cordis'
+
+/**
+ * 安全向 Cordis 事件总线广播 `avenlo/companion-updated`。
+ * @param ctx - 当前插件或调用上下文。
+ * @param kind - 变更类别（如 `persona`、`mood`、`growth`、`vibe`、`vitals`、`learning`）。
+ */
+export function emitCompanionUpdated(ctx: Context, kind: string): void {
+  try {
+    ctx.emit('avenlo/companion-updated', { kind })
+  } catch (emitError) {
+    void emitError
+  }
+}

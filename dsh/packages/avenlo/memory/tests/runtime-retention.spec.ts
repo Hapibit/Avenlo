@@ -11,8 +11,10 @@ import type { GenerateOptions, LlmResolvedModelInfo, StreamChunk } from '@deepse
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { defineContentToolFixture } from '@deepseek-ai/dsh-tools'
+import UserQuestions from '@deepseek-ai/dsh-user-questions'
 import * as teaching from '@deepseek-ai/dsh-system-prompt/teaching-policy'
 import * as memory from '../src/index.ts'
+import { parseRecent } from '../src/durable.ts'
 
 const runtimeText = (request: GenerateOptions) => {
   const message = request.messages.findLast(item => item.role === 'user' && item.source?.kind === 'runtime-context')
@@ -29,6 +31,7 @@ class Adapter extends LlmAdapter {
   overflowNext = false
   onSummary: (() => Promise<void>) | undefined
   position: (() => unknown) | undefined
+  sourceSeq: (() => number | undefined) | undefined
   constructor(private readonly window = 1_000_000) { super() }
   override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
     return Promise.resolve({ provider, id: model, name: model, context: { contextWindow: this.window } })
@@ -48,7 +51,7 @@ class Adapter extends LlmAdapter {
           const text = this.note
           this.note = undefined
           yield { type: 'block-start', index, blockType: 'tool-call' }
-          yield { type: 'block-end', index: index++, block: { type: 'tool-call', id: ToolCallId(`recent-${this.requests.length}`), name: 'avenlo_recent_note', arguments: JSON.stringify({ text, sharing: 'shared', detail: '本轮已发生的协作短要点' }) } }
+          yield { type: 'block-end', index: index++, block: { type: 'tool-call', id: ToolCallId(`recent-${this.requests.length}`), name: 'avenlo_recent_note', arguments: JSON.stringify({ text, sharing: 'shared', detail: '本轮已发生的协作短要点', source_seq: this.sourceSeq?.() }) } }
         }
         if (this.work) {
           this.work = false
@@ -72,6 +75,8 @@ async function harness(window = 1_000_000) {
   await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
   await ctx.plugin(teaching)
   await ctx.plugin(TokenMeter)
+  await ctx.plugin(UserQuestions)
+  ctx.on('user-questions/request', async request => ({ answers: request.questions.map(question => ({ id: question.id, selected: ['分享到其他会话'] })) }))
   const provider = await ctx.plugin(memory)
   const writer = new Adapter()
   const reader = new Adapter(window)
@@ -81,6 +86,8 @@ async function harness(window = 1_000_000) {
   const loop = await mountAgentLoopTestHarness(ctx)
   const writerAgent = await loop.create(SessionId('recent-writer'), { provider: 'writer', model: 'mock' })
   const readerAgent = await loop.create(SessionId('recent-reader'), { provider: 'reader', model: 'mock' })
+  writer.sourceSeq = () => writerAgent.session.snapshotEvents().findLast(event => event.type === 'user/message' && event.data.source.kind === 'user')?.seq
+  reader.sourceSeq = () => readerAgent.session.snapshotEvents().findLast(event => event.type === 'user/message' && event.data.source.kind === 'user')?.seq
   reader.position = () => readerAgent.session.snapshotEvents().findLast(event => event.type === 'step/start')?.data
   const send = async (agent: Agent, text = '继续') => {
     agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
@@ -100,32 +107,28 @@ it('refreshes a cross-session short event between two attempts of the same step 
   const h = await harness()
   try {
     h.writer.note = 'first-recent-event'
-    await h.send(h.writerAgent, '记录首个协作要点')
+    await h.send(h.writerAgent, '记录首个协作要点。first-recent-event')
     await h.send(h.readerAgent, 'older context '.repeat(1000))
     expect(runtimeText(h.reader.requests[0]!)).toContain('first-recent-event')
     const json = /<recent_memory>\n([\s\S]*?)\n<\/recent_memory>/.exec(runtimeText(h.reader.requests[0]!))?.[1]
     expect(json).toBeDefined()
-    const notes = JSON.parse(json!)
-    expect(notes[0]).toMatchInlineSnapshot({ id: expect.any(String), at: expect.any(String) }, `
+    const notes: unknown = JSON.parse(json!)
+    if (!Array.isArray(notes)) throw new Error('expected recent note array')
+    const entries: unknown[] = notes
+    const [note] = entries
+    const stringValue: unknown = expect.any(String)
+    expect(note).toMatchInlineSnapshot({ at: stringValue }, `
       {
         "at": Any<String>,
-        "id": Any<String>,
-        "shadowedSeqs": [],
-        "sharing": "shared",
-        "source": {
-          "detail": "本轮已发生的协作短要点",
-          "nature": "reported",
-          "seqs": [
-            5,
-          ],
-          "sessionId": "recent-writer",
-        },
         "text": "first-recent-event",
       }
     `)
+    expect(json).not.toContain('sessionId')
+    expect(json).not.toContain('shadowedSeqs')
+    expect(json).not.toContain('"source"')
     new BasicCompactionEngine(h.ctx, { auto: true, maxTokens: 64 })
     h.reader.overflowNext = true
-    h.reader.onSummary = async () => { h.writer.note = 'second-recent-event'; await h.send(h.writerAgent, '记录新发生的协作要点') }
+    h.reader.onSummary = async () => { h.writer.note = 'second-recent-event'; await h.send(h.writerAgent, '记录新发生的协作要点。second-recent-event') }
     await h.send(h.readerAgent)
     expect(h.reader.summaries).toHaveLength(1)
     expect(h.reader.positions.slice(1)).toEqual([{ turn: 2, step: 1 }, { turn: 2, step: 1 }])
@@ -141,11 +144,13 @@ it('reprojects shadowed required recent context and releases prepared same-sessi
   const h = await harness(4096)
   try {
     h.writer.note = 'cross-session-short-event'
-    await h.send(h.writerAgent, '记录跨入口短要点')
+    await h.send(h.writerAgent, '记录跨入口短要点。cross-session-short-event')
     h.reader.note = 'reader-note-prepared-before-shadow'
     h.reader.work = true
-    new BasicCompactionEngine(h.ctx, { auto: true, thresholdRatio: 0.5, headroomTokens: 0, retainTokens: 20, maxTokens: 64, compactionRetries: 0 })
-    await h.send(h.readerAgent, 'older source history '.repeat(1800))
+    new BasicCompactionEngine(h.ctx, {
+      auto: true, thresholdRatio: 0.5, headroomTokens: 0, retainTokens: 20, maxTokens: 64, compactionRetries: 0,
+    })
+    await h.send(h.readerAgent, 'older source history '.repeat(1800) + '。reader-note-prepared-before-shadow')
     const events = h.readerAgent.session.snapshotEvents()
     const summary = events.find(event => event.type === 'compaction/summary')
     const snapshots = events.filter(event => event.type === 'user/message' && event.data.source.kind === 'runtime-context')
@@ -158,8 +163,9 @@ it('reprojects shadowed required recent context and releases prepared same-sessi
     expect(head?.type).toBe('system/message')
     expect(JSON.stringify(head)).toContain(teaching.TEACHING_POLICY_TEXT.split('\n')[1]!)
     await h.ctx.fiber.dispose()
-    const disk = JSON.parse(await readFile(join(h.root, 'avenlo', 'memory', 'recent.json'), 'utf8'))
-    expect(disk.notes.find((item: { text: string }) => item.text === 'reader-note-prepared-before-shadow').shadowedSeqs.length).toBeGreaterThan(0)
+    const disk = parseRecent(JSON.parse(await readFile(join(h.root, 'avenlo', 'memory', 'recent.json'), 'utf8')))
+    const note = disk.notes.find(item => item.text === 'reader-note-prepared-before-shadow')
+    expect(note?.shadowedSeqs.length).toBeGreaterThan(0)
   } finally { await h.cleanup() }
 })
 
@@ -172,4 +178,115 @@ it('removes the provider and agent-scoped tools on unload without changing core 
     await h.send(h.readerAgent)
     expect(runtimeText(h.reader.requests.at(-1)!)).not.toContain('<recent_memory>')
   } finally { await h.cleanup() }
+})
+
+it('caps fallback liveObservedEvents at 2000 fail-closed, skips buffering when sessionQuery is present, and avoids whole-DB clone on no-op settle', async () => {
+  const h = await harness()
+  try {
+    // 1. Over 2000 events without sessionQuery triggers fail-closed source check instead of unbounded buffering
+    const overflowHandle = await h.ctx.agents.create({
+      sessionId: SessionId('overflow-fallback-root'),
+      agentOptions: { provider: 'writer', model: 'mock' },
+    })
+    const rememberTool = overflowHandle.agent.ctx.tools.get('avenlo_memory_remember', overflowHandle.agent)
+    expect(rememberTool).toBeDefined()
+    for (let i = 0; i < memory.MAX_FALLBACK_OBSERVED_EVENTS + 5; i += 1) {
+      overflowHandle.agent.session.append(
+        'user/message',
+        createUserMessage({
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: `请记住我的偏好编号 ${i}` }],
+        }),
+        { surfaceOp: 'append' },
+      )
+    }
+    const overflowResult = await h.ctx.tools.execute({
+      name: 'avenlo_memory_remember',
+      callId: ToolCallId('overflow-rem-1'),
+      arguments: { category: 'user_fact', nature: 'reported', text: '偏好编号 1', detail: '测试封顶' },
+      agent: overflowHandle.agent,
+      signal: new AbortController().signal,
+    })
+    expect(overflowResult.isError).toBe(true)
+    const errText = overflowResult.content.map(c => (c.type === 'text' ? c.text : '')).join('\n')
+    expect(errText).toMatch(/来源记录不完整/)
+
+    // Disposing the session cleans up its mirrored state and pending compaction shadows
+    await overflowHandle.dispose()
+
+    // 2. Mounting sessionQuery bypasses liveObservedEvents and delegates directly to observeSession
+    let observeCalls = 0
+    h.ctx.provide('sessionQuery', {
+      observeSession: async (sessionId: SessionId) => {
+        observeCalls += 1
+        const liveSession = h.ctx.sessions.get(sessionId)
+        return {
+          source: 'live' as const,
+          events: liveSession?.snapshotEvents() ?? [],
+          inheritedEventCount: liveSession?.inheritedEventCount ?? 0,
+          [Symbol.dispose]() {},
+        }
+      },
+    } as never)
+    const queriedHandle = await h.ctx.agents.create({
+      sessionId: SessionId('queried-root'),
+      agentOptions: { provider: 'writer', model: 'mock' },
+    })
+    queriedHandle.agent.session.append('turn/start', { turn: 1 })
+    const msgSeq = queriedHandle.agent.session.append(
+      'user/message',
+      createUserMessage({
+        source: { kind: 'user', rpcId: 'queried-rpc-1' },
+        content: [{ type: 'text', text: '我平时喝乌龙茶' }],
+      }),
+      { surfaceOp: 'append' },
+    )
+    queriedHandle.agent.session.append('tool/call', {
+      turn: 1,
+      step: 1,
+      callId: ToolCallId('queried-rem-1'),
+      name: 'avenlo_memory_remember',
+      arguments: '{}',
+    })
+    const okResult = await h.ctx.tools.execute({
+      name: 'avenlo_memory_remember',
+      callId: ToolCallId('queried-rem-1'),
+      arguments: { category: 'user_fact', nature: 'reported', text: '我平时喝乌龙茶', detail: '用户原话', source_seq: msgSeq.seq },
+      agent: queriedHandle.agent,
+      signal: new AbortController().signal,
+    })
+    expect(okResult.isError).toBe(false)
+    expect(observeCalls).toBeGreaterThan(0)
+    await queriedHandle.dispose()
+
+    // 3. settleExpirations performs zero structuredClone calls when no active records are expired
+    const { MemoryStore } = await import('../src/store.ts')
+    const isolatedDir = await mkdtemp(join(tmpdir(), 'avenlo-memory-noclone-'))
+    try {
+      const store = await MemoryStore.open(isolatedDir)
+      try {
+        await store.remember(
+          {
+            category: 'user_fact',
+            text: '长期有效事实：使用 TypeScript strict 模式',
+            source: { sessionId: SessionId('s1'), seqs: [1], detail: '单测', nature: 'reported' },
+          },
+          { sessionId: SessionId('s1') },
+        )
+        const cloneSpy = vi.spyOn(globalThis, 'structuredClone')
+        try {
+          await store.settleExpirations({ sessionId: SessionId('s1') })
+          expect(cloneSpy).not.toHaveBeenCalled()
+        } finally {
+          cloneSpy.mockRestore()
+        }
+      } finally {
+        store.close()
+      }
+    } finally {
+      await rm(isolatedDir, { recursive: true, force: true })
+    }
+  } finally {
+    await h.cleanup()
+  }
 })

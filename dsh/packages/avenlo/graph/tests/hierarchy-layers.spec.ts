@@ -1,0 +1,483 @@
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import type { Agent, AgentRegistry } from '@deepseek-ai/dsh-agent'
+import type { DomainHandle, DomainOptions, PluginStateApi } from '@deepseek-ai/dsh-plugin-state'
+import SystemPrompt, { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import type { PeerId, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
+import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { parseGraphJson } from '../src/graph-file.ts'
+import * as avenloGraph from '../src/index.ts'
+import { applyGraphPatch } from '../src/patch.ts'
+import type {} from '../src/remote.ts'
+import { GraphSelectionRegistry, normalizeGraphSelection } from '../src/selection.ts'
+import { captureGraphWorkspace, hashBytes } from '../src/tools.ts'
+
+interface RegisteredTool {
+  readonly name: string
+  readonly description: string
+  execute(args: Record<string, unknown>, ctx?: { readonly signal?: AbortSignal }): Promise<unknown>
+}
+
+class FakePluginState implements PluginStateApi {
+  readonly values = new Map<string, JsonValue>()
+
+  register(domain: string, options: DomainOptions = {}): DomainHandle {
+    const scope = options.scope ?? { kind: 'global' }
+    const key = scope.kind === 'session' ? `${domain}:${scope.id}` : `${domain}:*`
+    return {
+      write: (value) => { this.values.set(key, value) },
+      read: () => this.values.get(key),
+      clear: () => { this.values.delete(key) },
+    }
+  }
+}
+
+function createHostFixture(cwd: string, rootId: SessionId) {
+  const ctx = new Context()
+  const pluginState = new FakePluginState()
+  const tools: RegisteredTool[] = []
+  const agent: Agent = {
+    id: rootId,
+    session: { id: rootId, header: { cwd } },
+    ctx: {
+      get: () => undefined,
+      tools: {
+        register: (def: RegisteredTool) => {
+          tools.push(def)
+          return () => {}
+        },
+      },
+    },
+  } as never
+  const agents: AgentRegistry = {
+    list: () => [agent],
+    roots: () => [agent],
+    get: (id: SessionId) => (id === rootId ? agent : undefined),
+    isOwnedBy: () => false,
+  } as never
+  let turnEvents: readonly object[] = []
+  ctx.provide('pluginState', pluginState)
+  ctx.provide('agents', agents)
+  ctx.provide('tools', {} as never)
+  ctx.provide('sessions', { get: (id: SessionId) => (id === rootId ? agent.session : undefined) } as never)
+  ctx.provide('sessionQuery', {
+    observeSession: () => Promise.resolve({
+      source: 'live',
+      events: turnEvents,
+      inheritedEventCount: 0,
+      [Symbol.dispose]() {},
+    }),
+  } as never)
+
+  const setTurnEvents = (next: readonly object[]): void => {
+    turnEvents = next
+  }
+
+  const ownerRemote = (signal: AbortSignal) => {
+    const invocation: RemoteInvocation = {
+      request: { namespace: 'avenloGraph', method: 'readGraph', args: {} },
+      service: 'avenloGraphUi',
+      peer: {
+        id: 'hierarchy-owner-peer' as PeerId,
+        ctx,
+        principal: { kind: 'owner' },
+        interactions: 'none',
+        signal,
+        dispose: async () => {},
+      },
+      signal,
+      uplink: <In>(): AsyncIterable<In> => ({
+        [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
+      }),
+    }
+    return ctx.extend({ invocation }).avenloGraphUi
+  }
+
+  return { ctx, pluginState, agent, tools, ownerRemote, setTurnEvents }
+}
+
+describe('Multi-layer hierarchical graph schema, remote RPCs, and atomic child writes', () => {
+  let cwd: string
+
+  beforeEach(async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'avenlo-hierarchy-graph-'))
+  })
+
+  afterEach(async () => {
+    await rm(cwd, { recursive: true, force: true })
+  })
+
+  it('parses, patches, and validates top-level parentNodeId with 100% backward compatibility', () => {
+    const legacy = parseGraphJson(JSON.stringify({
+      format: 'avenlo-graph',
+      version: 1,
+      name: 'Docker Overview',
+      nodes: [{ id: 'containerd', label: 'containerd', x: 10, y: 20 }],
+      edges: [],
+    }))
+    expect(legacy).not.toHaveProperty('parentNodeId')
+
+    const childRaw = JSON.stringify({
+      format: 'avenlo-graph',
+      version: 1,
+      name: 'Containerd Internals',
+      parentGraph: '.avenlo/graphs/docker.graph.json',
+      parentNodeId: 'containerd',
+      nodes: [{ id: 'shim', label: 'containerd-shim', x: 40, y: 60 }],
+      edges: [],
+    })
+    const parsed = parseGraphJson(childRaw)
+    expect(parsed.parentGraph).toBe('.avenlo/graphs/docker.graph.json')
+    expect(parsed).toMatchObject({ parentNodeId: 'containerd' })
+    expect(parsed.extra).toBeUndefined()
+
+    expect(() => parseGraphJson(JSON.stringify({
+      format: 'avenlo-graph',
+      version: 1,
+      parentNodeId: '   ',
+      nodes: [],
+      edges: [],
+    }))).toThrow(/parentNodeId/)
+
+    expect(() => parseGraphJson(JSON.stringify({
+      format: 'avenlo-graph',
+      version: 1,
+      parentNodeId: 42,
+      nodes: [],
+      edges: [],
+    }))).toThrow(/parentNodeId/)
+
+    const patched = applyGraphPatch(childRaw, [
+      { op: 'set_meta', parentNodeId: 'engine-core' },
+    ])
+    expect(patched.graph).toMatchObject({ parentNodeId: 'engine-core' })
+
+    const cleared = applyGraphPatch(patched.text, [
+      { op: 'set_meta', parentNodeId: null },
+    ])
+    expect(cleared.graph).not.toHaveProperty('parentNodeId')
+  })
+
+  it('normalizes parentGraph, parentNodeId, node childGraph, and write openInCanvas in selection registry', () => {
+    const registry = new GraphSelectionRegistry(new FakePluginState())
+    const sessionId = 'sel-hierarchy' as SessionId
+    registry.attach(sessionId)
+
+    const normalized = normalizeGraphSelection({
+      graph: {
+        name: 'Containerd 内部原理',
+        graphType: 'architecture',
+        dirty: false,
+        savedToFile: true,
+        filePath: '.avenlo/graphs/containerd.graph.json',
+        parentGraph: '.avenlo/graphs/docker.graph.json',
+        parentNodeId: 'n-containerd',
+        nodeCount: 2,
+        edgeCount: 1,
+      },
+      selection: {
+        nodes: [
+          {
+            id: 'n-shim',
+            label: 'Shim V2',
+            childGraph: '.avenlo/graphs/shim.graph.json',
+          },
+        ],
+        edges: [],
+        nodeCount: 1,
+        edgeCount: 0,
+        truncated: false,
+      },
+    })
+
+    expect(normalized.graph).toMatchObject({
+      parentGraph: '.avenlo/graphs/docker.graph.json',
+      parentNodeId: 'n-containerd',
+    })
+    expect(normalized.selection.nodes[0]).toMatchObject({
+      id: 'n-shim',
+      childGraph: '.avenlo/graphs/shim.graph.json',
+    })
+
+    const saved = registry.set(sessionId, normalized)
+    expect(saved).toEqual(normalized)
+    expect(registry.current(sessionId)).toEqual(normalized)
+
+    // Unsafe paths in parentGraph or childGraph are stripped rather than leaked
+    const stripped = normalizeGraphSelection({
+      graph: {
+        name: 'Unsafe',
+        dirty: false,
+        savedToFile: true,
+        filePath: 'ok.graph.json',
+        parentGraph: '../escape.graph.json',
+        parentNodeId: '  ',
+        nodeCount: 1,
+        edgeCount: 0,
+      },
+      selection: {
+        nodes: [{ id: 'n1', label: 'N1', childGraph: '../outside.graph.json' }],
+        edges: [],
+        nodeCount: 1,
+        edgeCount: 0,
+        truncated: false,
+      },
+    })
+    expect(stripped.graph).not.toHaveProperty('parentGraph')
+    expect(stripped.graph).not.toHaveProperty('parentNodeId')
+    expect(stripped.selection.nodes[0]).not.toHaveProperty('childGraph')
+
+    // Write events preserve boolean openInCanvas
+    expect(registry.recordWrite(sessionId, {
+      filePath: '.avenlo/graphs/shim.graph.json',
+      sha256: 'a'.repeat(64),
+      updatedAt: 123,
+      openInCanvas: true,
+    })).toBe(true)
+    expect(registry.latestWrite(sessionId)).toMatchObject({
+      filePath: '.avenlo/graphs/shim.graph.json',
+      openInCanvas: true,
+    })
+  })
+
+  it('includes parentGraph & parentNodeId in listGraphSummaries, reuses child in createChildGraph, and updates links on renameGraph', async () => {
+    const rootId = 'hierarchy-rpc-root' as SessionId
+    const fixture = createHostFixture(cwd, rootId)
+    await fixture.ctx.plugin(avenloGraph)
+    const signal = new AbortController().signal
+    const remote = fixture.ownerRemote(signal)
+
+    try {
+      await mkdir(join(cwd, '.avenlo/graphs'), { recursive: true })
+      const parentPath = '.avenlo/graphs/docker-overview.graph.json'
+      const parentInitial = JSON.stringify({
+        format: 'avenlo-graph',
+        version: 1,
+        name: 'Docker 架构总览',
+        graphType: 'architecture',
+        nodes: [
+          { id: 'n-daemon', label: 'dockerd', x: 100, y: 80 },
+          { id: 'n-containerd', label: 'containerd', x: 480, y: 80 },
+        ],
+        edges: [{ id: 'e1', source: 'n-daemon', target: 'n-containerd' }],
+      }, null, 2)
+      await writeFile(join(cwd, parentPath), parentInitial, 'utf8')
+
+      // 1. createChildGraph writes parentNodeId and links parent.nodes
+      const firstCreate = await remote.createChildGraph(rootId, parentPath, 'n-containerd', 'Containerd 内部原理', signal)
+      const parsedChild1 = JSON.parse(firstCreate.child.text) as Record<string, unknown>
+      expect(parsedChild1.parentGraph).toBe(parentPath)
+      expect(parsedChild1.parentNodeId).toBe('n-containerd')
+
+      // 2. Calling createChildGraph again on the same node idempotently reuses the existing child graph on disk
+      const filesBefore = await readdir(join(cwd, '.avenlo/graphs'))
+      const secondCreate = await remote.createChildGraph(rootId, parentPath, 'n-containerd', 'Containerd 内部原理', signal)
+      const filesAfter = await readdir(join(cwd, '.avenlo/graphs'))
+      expect(secondCreate.child.filePath).toBe(firstCreate.child.filePath)
+      expect(filesAfter).toEqual(filesBefore)
+
+      // 3. listGraphSummaries includes parentGraph and parentNodeId
+      const summaries = await remote.listGraphSummaries(rootId, signal)
+      const childSummary = summaries.find(item => item.filePath === firstCreate.child.filePath)
+      expect(childSummary).toMatchObject({
+        filePath: firstCreate.child.filePath,
+        name: 'Containerd 内部原理',
+        parentGraph: parentPath,
+        parentNodeId: 'n-containerd',
+      })
+
+      // 4. renameGraph on the parent updates child's parentGraph; renameGraph on the child updates parent's childGraph!
+      const workspace = await captureGraphWorkspace(cwd)
+      const renamedParentPath = '.avenlo/graphs/docker-top.graph.json'
+      const renamedParent = await remote.renameGraph(
+        rootId,
+        parentPath,
+        'Docker 顶层总览',
+        renamedParentPath,
+        firstCreate.parent.sha256,
+        workspace.id,
+        signal,
+      )
+      expect(renamedParent.filePath).toBe(renamedParentPath)
+      const childAfterParentRename = JSON.parse(await readFile(join(cwd, firstCreate.child.filePath), 'utf8')) as {
+        parentGraph?: string
+        parentNodeId?: string
+      }
+      expect(childAfterParentRename.parentGraph).toBe(renamedParentPath)
+      expect(childAfterParentRename.parentNodeId).toBe('n-containerd')
+
+      const renamedChildPath = '.avenlo/graphs/containerd-detail.graph.json'
+      await remote.renameGraph(
+        rootId,
+        firstCreate.child.filePath,
+        'Containerd 核心机制',
+        renamedChildPath,
+        undefined,
+        workspace.id,
+        signal,
+      )
+      const parentAfterChildRename = JSON.parse(await readFile(join(cwd, renamedParentPath), 'utf8')) as {
+        nodes: Array<{ id: string; childGraph?: string }>
+      }
+      const linkedNode = parentAfterChildRename.nodes.find(node => node.id === 'n-containerd')
+      expect(linkedNode?.childGraph).toBe(renamedChildPath)
+    } finally {
+      await fixture.ctx.fiber.dispose()
+    }
+  })
+
+  it('atomically creates a linked child subgraph via avenlo_graph_write(parent_path, parent_node_id) and permits bound parent edit tickets', async () => {
+    const rootId = 'hierarchy-tool-root' as SessionId
+    const fixture = createHostFixture(cwd, rootId)
+    await fixture.ctx.plugin(avenloGraph)
+    const signal = new AbortController().signal
+    const remote = fixture.ownerRemote(signal)
+
+    try {
+      const writeTool = fixture.tools.find(tool => tool.name === 'avenlo_graph_write')
+      const patchTool = fixture.tools.find(tool => tool.name === 'avenlo_graph_patch')
+      if (writeTool === undefined || patchTool === undefined) {
+        throw new Error('Missing expected graph tools')
+      }
+
+      const parentPath = '.avenlo/graphs/docker.graph.json'
+      await mkdir(join(cwd, '.avenlo/graphs'), { recursive: true })
+      const parentDoc = {
+        format: 'avenlo-graph',
+        version: 1,
+        name: 'Docker 顶层图',
+        graphType: 'architecture',
+        customTop: 'keep-me',
+        nodes: [
+          { id: 'cli', label: 'Docker CLI', x: 120, y: 95 },
+          { id: 'containerd', label: 'Containerd', x: 540, y: 215, customNode: 7 },
+        ],
+        edges: [{ id: 'e-main', source: 'cli', target: 'containerd' }],
+      }
+      const parentBytes = `${JSON.stringify(parentDoc, null, 2)}\n`
+      await writeFile(join(cwd, parentPath), parentBytes, 'utf8')
+      const workspace = await captureGraphWorkspace(cwd)
+      const initialParentSha = hashBytes(Buffer.from(parentBytes, 'utf8'))
+
+      // Mint a bound edit ticket for the parent graph to verify verifyPreparedEdit + advanceEditTicketHash
+      const ticket = await remote.prepareEdit(rootId, parentPath, workspace.id, initialParentSha, signal)
+      fixture.setTurnEvents([
+        { type: 'turn/start', data: { turn: 1 } },
+        {
+          type: 'user/message',
+          data: {
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: `请展开节点 [[avenlo-graph-edit:${ticket}]]` }],
+          },
+        },
+      ])
+
+      // Unrelated non-child write is still blocked by the prepared edit ticket
+      await expect(writeTool.execute({
+        path: '.avenlo/graphs/unrelated.graph.json',
+        json: JSON.stringify({ format: 'avenlo-graph', version: 1, nodes: [], edges: [] }),
+      })).rejects.toThrow(/原图/)
+
+      // Partial parent arguments are rejected clearly
+      await expect(writeTool.execute({
+        path: '.avenlo/graphs/bad-child.graph.json',
+        parent_path: parentPath,
+        json: JSON.stringify({ format: 'avenlo-graph', version: 1, nodes: [], edges: [] }),
+      })).rejects.toThrow(/parent_node_id/)
+
+      // Subscribe to write stream to verify parent + child write notifications and openInCanvas
+      const writeIter = remote.watchWrites(rootId, signal)[Symbol.asyncIterator]()
+      expect((await writeIter.next()).value).toBeNull()
+
+      const childPath = '.avenlo/graphs/docker-containerd.graph.json'
+      const childInput = {
+        format: 'avenlo-graph',
+        version: 1,
+        name: 'Containerd 内部架构',
+        graphType: 'architecture',
+        nodes: [
+          { id: 'f-runtime', kind: 'frame', label: '① 运行时层', color: 'sky' },
+          { id: 'grpc', label: 'gRPC API' },
+          { id: 'shim', label: 'Shim V2', parentId: 'f-runtime' },
+        ],
+        edges: [{ id: 'e-sub', source: 'grpc', target: 'shim' }],
+      }
+
+      await writeTool.execute({
+        path: childPath,
+        parent_path: parentPath,
+        parent_node_id: 'containerd',
+        open_in_canvas: true,
+        json: JSON.stringify(childInput),
+      })
+
+      // Child on disk has auto-populated parentGraph, parentNodeId, and non-overlapping auto-layout coordinates
+      const committedChildText = await readFile(join(cwd, childPath), 'utf8')
+      const committedChild = JSON.parse(committedChildText) as {
+        parentGraph?: string
+        parentNodeId?: string
+        nodes: Array<{ id: string; x: number; y: number }>
+      }
+      expect(committedChild.parentGraph).toBe(parentPath)
+      expect(committedChild.parentNodeId).toBe('containerd')
+      expect(committedChild.nodes.every(node => Number.isFinite(node.x) && Number.isFinite(node.y))).toBe(true)
+
+      // Parent on disk has childGraph updated WITHOUT disturbing user x/y coordinates or custom fields
+      const committedParentText = await readFile(join(cwd, parentPath), 'utf8')
+      const committedParent = JSON.parse(committedParentText) as {
+        customTop?: string
+        nodes: Array<{ id: string; x: number; y: number; childGraph?: string; customNode?: number }>
+      }
+      expect(committedParent.customTop).toBe('keep-me')
+      expect(committedParent.nodes).toEqual([
+        { id: 'cli', label: 'Docker CLI', x: 120, y: 95 },
+        { id: 'containerd', label: 'Containerd', x: 540, y: 215, customNode: 7, childGraph: childPath },
+      ])
+
+      // Because advanceEditTicketHash updated the parent ticket, a follow-up patch on the parent in the same turn succeeds!
+      const nextParentSha = hashBytes(Buffer.from(committedParentText, 'utf8'))
+      await patchTool.execute({
+        path: parentPath,
+        expected_hash: nextParentSha,
+        ops: [{ op: 'update_node', id: 'cli', patch: { description: 'REST 客户端' } }],
+      })
+
+      const frame1 = await writeIter.next()
+      const frame2 = await writeIter.next()
+      const observedEvents = [frame1.value, frame2.value]
+      expect(observedEvents).toEqual(expect.arrayContaining([
+        expect.objectContaining({ filePath: parentPath }),
+        expect.objectContaining({ filePath: childPath, openInCanvas: true }),
+      ]))
+      await writeIter.return?.()
+    } finally {
+      await fixture.ctx.fiber.dispose()
+    }
+  })
+
+  it('keeps editable-graphs system prompt strictly < 280 chars while guiding multi-layer subgraphs', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: false })
+    ctx.provide('pluginState', new FakePluginState())
+    await ctx.plugin(avenloGraph)
+    try {
+      const provide = ctx.systemPrompt.tools(() => ({
+        schemas: [{ name: 'avenlo_graph_write', description: '', parameters: {} }],
+      }))
+      const assembled = await ctx.systemPrompt.assemble({})
+      const section = assembled.sections.find(item => item.name === 'avenlo:editable-graphs')
+      expect(section).toBeDefined()
+      expect((section?.text ?? '').length).toBeLessThan(280)
+      const prompt = renderPrompt(assembled)
+      expect(prompt).toContain('parent_path')
+      expect(prompt).toContain('parent_node_id')
+      provide()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+})

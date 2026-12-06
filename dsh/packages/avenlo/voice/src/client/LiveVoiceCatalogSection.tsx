@@ -1,0 +1,606 @@
+import { useRef } from 'react'
+import type * as React from 'react'
+import { Button, IconTrashOutlineRegular, Input, Modal, SegmentedControl, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
+import { BUILTIN_WHALE_VOICE_ID, QWEN_OMNI_DEFAULT_VOICE, QWEN_OMNI_VOICES } from '../aliyun/voices-catalog.js'
+import {
+  formatMessage,
+  normalizeReviewStatus,
+  type CustomVoiceEntry,
+  type TransportMode,
+  type BuiltinWhaleTtsState,
+  type TtsReviewStatus,
+  type VoiceTranslateFn,
+} from './LiveSettingsConnectionSection.js'
+import type { LiveVoiceKey } from './locales.js'
+import css from './LiveSettings.module.css'
+
+/** Handpicked companion voices for Qwen3.8-Omni (paired with default 'Tina' = 6 clean cards). */
+const CURATED_OMNI_VOICE_IDS = ['Momo', 'Qiao', 'Serena', 'Raymond', 'Ryan'] as const
+
+const CURATED_OMNI_DESC_KEYS: Record<(typeof CURATED_OMNI_VOICE_IDS)[number], LiveVoiceKey> = {
+  Momo: 'settings.voice.desc.Momo',
+  Qiao: 'settings.voice.desc.Qiao',
+  Serena: 'settings.voice.desc.Serena',
+  Raymond: 'settings.voice.desc.Raymond',
+  Ryan: 'settings.voice.desc.Ryan',
+}
+
+function handleRadioGroupKeyDown(event: React.KeyboardEvent<HTMLDivElement>): void {
+  if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return
+  const isNext = event.key === 'ArrowRight' || event.key === 'ArrowDown'
+  const isPrev = event.key === 'ArrowLeft' || event.key === 'ArrowUp'
+  const isHome = event.key === 'Home'
+  const isEnd = event.key === 'End'
+  if (!isNext && !isPrev && !isHome && !isEnd) return
+  const target = event.target
+  if (!(target instanceof HTMLElement)) return
+  const currentRadio = target.closest<HTMLButtonElement>('[role="radio"]')
+  if (currentRadio === null || !event.currentTarget.contains(currentRadio)) return
+  const radios = Array.from(
+    event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]:not(:disabled)'),
+  )
+  if (radios.length === 0) return
+  const currentIndex = radios.indexOf(currentRadio)
+  const nextIndex = isHome
+    ? 0
+    : isEnd
+      ? radios.length - 1
+      : ((currentIndex === -1 ? 0 : currentIndex) + (isNext ? 1 : -1) + radios.length) % radios.length
+  const nextRadio = radios.at(nextIndex)
+  if (nextRadio === undefined) return
+  event.preventDefault()
+  nextRadio.focus()
+  if (nextRadio !== currentRadio) {
+    nextRadio.click()
+  }
+}
+
+function PresetVoiceCard(props: {
+  readonly selected: boolean
+  readonly tabIndex: number
+  readonly radioDisabled?: boolean
+  readonly name: string
+  readonly desc: string
+  readonly onSelect: () => void
+}) {
+  return (
+    /* biome-ignore lint/a11y/useSemanticElements: Styled card radio presents stacked voice title and description. */
+    <button
+      type="button"
+      role="radio"
+      aria-checked={props.selected}
+      tabIndex={props.tabIndex}
+      disabled={props.radioDisabled}
+      className={props.selected ? `${css.voiceCard} ${css.voiceCardActive}` : css.voiceCard}
+      data-selected={props.selected ? '' : undefined}
+      onClick={props.onSelect}
+    >
+      <span className={css.voiceCardBody}>
+        <span className={css.voiceCardName}>{props.name}</span>
+        <span className={css.voiceCardDesc}>{props.desc}</span>
+      </span>
+    </button>
+  )
+}
+
+function CustomVoiceCard(props: {
+  readonly t: VoiceTranslateFn
+  readonly voice: CustomVoiceEntry
+  readonly selected: boolean
+  readonly tabIndex: number
+  readonly radioDisabled: boolean
+  readonly desc: string
+  readonly deleteDisabled: boolean
+  readonly actions?: React.ReactNode
+  readonly onSelect: () => void
+  readonly onDelete: () => void
+  readonly onRenameChange: (name: string) => void
+  readonly onRenameCommit: () => void
+}) {
+  const composingRef = useRef(false)
+  return (
+    <div
+      className={props.selected ? `${css.customCard} ${css.customCardActive}` : css.customCard}
+      data-selected={props.selected ? '' : undefined}
+    >
+      <div className={css.customTopRow}>
+        {/* biome-ignore lint/a11y/useSemanticElements: Custom voice card radio embeds voice title and status description. */}
+        <button
+          type="button"
+          role="radio"
+          aria-checked={props.selected}
+          tabIndex={props.tabIndex}
+          disabled={props.radioDisabled}
+          className={css.customSelect}
+          onClick={props.onSelect}
+        >
+          <span className={css.voiceCardBody}>
+            <span className={css.voiceCardName}>{props.voice.name || props.voice.id}</span>
+            <span className={css.voiceCardDesc}>{props.desc}</span>
+          </span>
+        </button>
+        <div className={css.voiceCardActions}>
+          {props.actions}
+          <Tooltip portal label={props.t('settings.voice.deleteVoice')}>
+            <button
+              type="button"
+              className={css.voiceIconBtn}
+              aria-label={props.t('settings.voice.deleteVoice')}
+              disabled={props.deleteDisabled}
+              onClick={(event) => {
+                event.stopPropagation()
+                props.onDelete()
+              }}
+            >
+              <IconTrashOutlineRegular size={14} aria-hidden="true" />
+            </button>
+          </Tooltip>
+        </div>
+      </div>
+      <Input
+        aria-label={props.t('settings.voice.renameVoice')}
+        className={css.customRename}
+        maxLength={40}
+        value={props.voice.name}
+        onChange={(event) => { props.onRenameChange(event.target.value) }}
+        onCompositionStart={() => { composingRef.current = true }}
+        onCompositionEnd={() => { composingRef.current = false }}
+        onKeyDown={(event) => {
+          if (
+            event.nativeEvent.isComposing
+            || composingRef.current
+            || event.key === 'Process'
+            // oxlint-disable-next-line typescript/no-deprecated -- IME 229 covers engines without isComposing.
+            || event.keyCode === 229
+          ) {
+            return
+          }
+          if (event.key === 'Enter') {
+            event.preventDefault()
+            props.onRenameCommit()
+          }
+        }}
+        onBlur={props.onRenameCommit}
+      />
+    </div>
+  )
+}
+
+function CustomVoiceDeleteModal(props: {
+  readonly t: VoiceTranslateFn
+  readonly voice: CustomVoiceEntry | undefined
+  readonly deletingVoiceIds: ReadonlySet<string>
+  readonly onCancel: () => void
+  readonly onConfirm: (id: string) => void
+}) {
+  if (props.voice === undefined) return null
+  const targetVoice = props.voice
+  return (
+    <Modal
+      open
+      onClose={props.onCancel}
+      title={props.t('settings.voice.deleteVoice')}
+      closeLabel={props.t('settings.voice.cancelDelete')}
+      description={formatMessage(props.t, 'settings.voice.confirmDelete', {
+        name: targetVoice.name || targetVoice.id,
+      })}
+      footer={(
+        <>
+          <Button variant="outline" data-modal-autofocus onClick={props.onCancel}>
+            {props.t('settings.voice.cancelDelete')}
+          </Button>
+          <Button
+            variant="primary"
+            disabled={props.deletingVoiceIds.has(targetVoice.id)}
+            onClick={() => { props.onConfirm(targetVoice.id) }}
+          >
+            {props.t('settings.voice.deleteVoice')}
+          </Button>
+        </>
+      )}
+    />
+  )
+}
+
+/** `LiveOmniVoiceSection` 组件入参。 */
+export interface LiveOmniVoiceSectionProps {
+  readonly t: VoiceTranslateFn
+  readonly loading?: boolean
+  readonly transportMode?: TransportMode
+  readonly disabled?: boolean
+  readonly voiceId: string
+  readonly omniCustomVoices: readonly CustomVoiceEntry[]
+  readonly omniVoiceError: string
+  readonly omniVoiceToRemove: CustomVoiceEntry | undefined
+  readonly deletingVoiceIds: ReadonlySet<string>
+  readonly transportControl: React.ReactNode
+  readonly cloneDrawer: React.ReactNode
+  readonly onSelectVoice: (next: string) => void
+  readonly onRenameCustomVoice: (id: string, name: string) => void
+  readonly onSaveCustomVoiceRename: (id: string) => void
+  readonly onRequestRemoveCustomVoice: (voice: CustomVoiceEntry) => void
+  readonly onCancelRemoveCustomVoice: () => void
+  readonly onConfirmRemoveCustomVoice: (id: string) => void
+}
+
+/**
+ * 渲染实时对话（Qwen Omni）传输切换、精选与自定义音色卡片网格、删除弹窗与复刻抽屉容器。
+ * @param props - 音色列表状态、删除确认态及各类交互回调。
+ * @returns 实时对话音色卡片区域。
+ */
+export function LiveOmniVoiceSection(props: LiveOmniVoiceSectionProps) {
+  const locked = props.disabled === true
+  const isOmniInactive = props.transportMode === 'asr-tts'
+  const defaultVoice = QWEN_OMNI_VOICES.find(option => option.value === QWEN_OMNI_DEFAULT_VOICE)
+  const officialVoices = CURATED_OMNI_VOICE_IDS
+    .map(id => QWEN_OMNI_VOICES.find(option => option.value === id))
+    .filter((option): option is (typeof QWEN_OMNI_VOICES)[number] => option !== undefined)
+  const extraSelectedOmni = props.voiceId !== '' && props.voiceId !== BUILTIN_WHALE_VOICE_ID
+    && props.voiceId !== QWEN_OMNI_DEFAULT_VOICE
+    && !CURATED_OMNI_VOICE_IDS.some(id => id === props.voiceId)
+    ? QWEN_OMNI_VOICES.find(option => option.value === props.voiceId)
+    : undefined
+  const curatedOmniVoices = extraSelectedOmni === undefined ? officialVoices : [...officialVoices, extraSelectedOmni]
+  const whaleOmniSelected = props.voiceId === '' || props.voiceId === BUILTIN_WHALE_VOICE_ID
+  const hasSelectedOmni = whaleOmniSelected
+    || props.voiceId === QWEN_OMNI_DEFAULT_VOICE
+    || curatedOmniVoices.some(option => option.value === props.voiceId)
+    || props.omniCustomVoices.some(voice => voice.id === props.voiceId)
+
+  const defaultVoiceId = defaultVoice?.value ?? QWEN_OMNI_DEFAULT_VOICE
+
+  return (
+    <section className={css.section} data-voice-card="realtime" aria-busy={props.loading === true ? 'true' : undefined}>
+      <div className={css.sectionHead}>
+        <div className={css.sectionHeading}>
+          <div className={css.sectionTitle}>{props.t('settings.voice.cardTitle')}</div>
+        </div>
+        {props.loading !== true && isOmniInactive && (
+          <span className={css.badge} data-tone="neutral">
+            {props.t('settings.voice.omniOnlyBadge')}
+          </span>
+        )}
+      </div>
+
+      {props.loading === true ? (
+        <div className={css.skeletonBlock} aria-hidden="true" />
+      ) : (
+        <>
+          {props.transportControl}
+
+          {isOmniInactive && (
+            <p className={css.infoNote} role="status">
+              {props.t('settings.voice.omniInactiveInAsrTts')}
+            </p>
+          )}
+
+          <div
+            className={css.voiceGrid}
+            role="radiogroup"
+            aria-label={props.t('settings.voice.pick')}
+            data-inactive={isOmniInactive ? '' : undefined}
+            onKeyDown={handleRadioGroupKeyDown}
+          >
+            <PresetVoiceCard
+              selected={whaleOmniSelected}
+              tabIndex={whaleOmniSelected || !hasSelectedOmni ? 0 : -1}
+              radioDisabled={locked}
+              name={props.t('settings.whale.voiceName')}
+              desc={`${props.t('settings.voice.defaultTag')} · ${props.t('settings.whale.voiceDesc')}`}
+              onSelect={() => { props.onSelectVoice('') }}
+            />
+
+            <PresetVoiceCard
+              selected={props.voiceId === defaultVoiceId}
+              tabIndex={props.voiceId === defaultVoiceId ? 0 : -1}
+              radioDisabled={locked}
+              name={defaultVoice?.name ?? props.t('settings.provider.voiceDefaultName')}
+              desc={props.t('settings.voice.desc.Tina')}
+              onSelect={() => { props.onSelectVoice(defaultVoiceId) }}
+            />
+
+            {curatedOmniVoices.map((option) => {
+              const desc = Object.hasOwn(CURATED_OMNI_DESC_KEYS, option.value)
+                ? props.t(CURATED_OMNI_DESC_KEYS[option.value as keyof typeof CURATED_OMNI_DESC_KEYS])
+                : option.description.replaceAll("'", '')
+              const selected = props.voiceId === option.value
+              return (
+                <PresetVoiceCard
+                  key={option.value}
+                  selected={selected}
+                  tabIndex={selected ? 0 : -1}
+                  radioDisabled={locked}
+                  name={option.name}
+                  desc={desc}
+                  onSelect={() => { props.onSelectVoice(option.value) }}
+                />
+              )
+            })}
+
+            {props.omniCustomVoices.map((voice) => {
+              const selected = props.voiceId === voice.id
+              return (
+                <CustomVoiceCard
+                  key={voice.id}
+                  t={props.t}
+                  voice={voice}
+                  selected={selected}
+                  tabIndex={selected ? 0 : -1}
+                  radioDisabled={locked}
+                  desc={props.t('settings.voice.myVoiceTag')}
+                  deleteDisabled={locked || props.deletingVoiceIds.has(voice.id)}
+                  onSelect={() => { props.onSelectVoice(voice.id) }}
+                  onDelete={() => { props.onRequestRemoveCustomVoice(voice) }}
+                  onRenameChange={(name) => { props.onRenameCustomVoice(voice.id, name) }}
+                  onRenameCommit={() => { props.onSaveCustomVoiceRename(voice.id) }}
+                />
+              )
+            })}
+          </div>
+
+          {props.omniVoiceError.length > 0 && <div className={css.formError} role="alert">{props.omniVoiceError}</div>}
+          <CustomVoiceDeleteModal
+            t={props.t}
+            voice={props.omniVoiceToRemove}
+            deletingVoiceIds={props.deletingVoiceIds}
+            onCancel={props.onCancelRemoveCustomVoice}
+            onConfirm={props.onConfirmRemoveCustomVoice}
+          />
+
+          {props.cloneDrawer}
+        </>
+      )}
+    </section>
+  )
+}
+
+/** 可选播报语速档位（与服务端 0.75..1.5 校验区间一致）。 */
+const SPEECH_RATE_PRESETS = ['0.85', '1', '1.15', '1.3', '1.45'] as const
+type SpeechRateOption = (typeof SPEECH_RATE_PRESETS)[number]
+
+function nearestSpeechRateOption(rate: number | undefined): SpeechRateOption {
+  const target = typeof rate === 'number' && Number.isFinite(rate) ? rate : 1
+  let best: SpeechRateOption = '1'
+  let bestDiff = Math.abs(target - 1)
+  for (const candidate of SPEECH_RATE_PRESETS) {
+    const diff = Math.abs(target - Number(candidate))
+    if (diff < bestDiff) {
+      bestDiff = diff
+      best = candidate
+    }
+  }
+  return best
+}
+
+/** `LiveTtsVoiceSection` 组件入参。 */
+export interface LiveTtsVoiceSectionProps {
+  readonly t: VoiceTranslateFn
+  readonly loading?: boolean
+  readonly disabled?: boolean
+  readonly needsApiKey?: boolean
+  readonly builtinWhaleTtsBound?: boolean
+  readonly builtinWhaleTtsState?: BuiltinWhaleTtsState
+  readonly onJumpToConnection?: () => void
+  readonly defaultTtsVoice: string
+  readonly effectiveTtsVoice: string
+  readonly ttsVoiceId: string
+  readonly speechRate?: number
+  readonly clearingCache?: boolean
+  readonly ttsCustomVoices: readonly CustomVoiceEntry[]
+  readonly ttsStatuses: Readonly<Record<string, TtsReviewStatus>>
+  readonly refreshingVoiceId: string
+  readonly ttsVoiceToRemove: CustomVoiceEntry | undefined
+  readonly deletingVoiceIds: ReadonlySet<string>
+  readonly ttsNotice: string
+  readonly ttsError: string
+  readonly studioDrawer: React.ReactNode
+  readonly onSelectTtsVoice: (next: string) => void
+  readonly onSelectSpeechRate?: (next: number) => void
+  readonly onClearVoiceCache?: () => void
+  readonly onRefreshTtsVoice: (id: string) => void
+  readonly onRenameCustomVoice: (id: string, name: string) => void
+  readonly onSaveCustomVoiceRename: (id: string) => void
+  readonly onRequestRemoveTtsVoice: (voice: CustomVoiceEntry) => void
+  readonly onCancelRemoveTtsVoice: () => void
+  readonly onConfirmRemoveTtsVoice: (id: string) => void
+}
+
+/**
+ * 渲染 CosyVoice 播报预设与自定义音色卡片网格（含状态刷新、改名与删除）以及工坊抽屉容器。
+ * @param props - TTS 音色目录状态、刷新状态、提示信息与交互回调。
+ * @returns CosyVoice 音色卡片区域。
+ */
+export function LiveTtsVoiceSection(props: LiveTtsVoiceSectionProps) {
+  const locked = props.disabled === true
+  const classicVoice = { id: 'longanhuan', name: '龙安欢（经典）', desc: props.t('settings.tts.desc.anhuan') }
+  const usesClassicDefault = props.defaultTtsVoice === classicVoice.id
+  const whaleTtsSelected = props.ttsVoiceId === '' || props.ttsVoiceId === BUILTIN_WHALE_VOICE_ID
+  const whaleTtsDesc = props.needsApiKey === true || props.builtinWhaleTtsState === 'unconfigured'
+    ? props.t('settings.whale.voiceDescNoKey')
+    : props.builtinWhaleTtsState === 'deploying'
+      ? props.t('settings.whale.voiceDescDeploying')
+      : props.builtinWhaleTtsState === 'failed'
+        ? props.t('settings.whale.voiceDescFailed')
+        : props.builtinWhaleTtsState === 'ready' || props.builtinWhaleTtsBound === true
+          ? props.t('settings.whale.voiceDescBound')
+          : props.t('settings.whale.voiceDesc')
+  const ttsPresetCards: readonly {
+    id: string
+    name: string
+    desc: string
+    isDefault?: boolean
+  }[] = [
+    {
+      id: '',
+      name: props.t('settings.whale.voiceName'),
+      desc: whaleTtsDesc,
+      isDefault: true,
+    },
+    ...(usesClassicDefault
+      ? []
+      : [{ id: 'longanhuan_v3', name: '龙安欢 V3', desc: props.t('settings.tts.desc.default') }]),
+    { id: 'longhuhu_v3', name: '龙呼呼 V3', desc: props.t('settings.tts.desc.huhuV3') },
+    { id: 'longanyang', name: '龙安洋', desc: props.t('settings.tts.desc.anyang') },
+    classicVoice,
+  ]
+  const hasSelectedTts = whaleTtsSelected
+    || ttsPresetCards.some(preset => preset.id !== '' && props.effectiveTtsVoice === preset.id)
+    || props.ttsCustomVoices.some(voice => props.ttsVoiceId === voice.id)
+
+  const statusTextFor = (id: string, fallback?: string): string => {
+    const resolved = props.ttsStatuses[id] ?? (fallback !== undefined ? normalizeReviewStatus(fallback) : undefined)
+    if (resolved === 'OK') return props.t('settings.tts.ready')
+    if (resolved === 'DEPLOYING') return props.t('settings.tts.reviewPending')
+    if (resolved === 'UNDEPLOYED') return props.t('settings.tts.rejected')
+    return props.t('settings.tts.unchecked')
+  }
+
+  return (
+    <section className={css.section} data-voice-card="tts" aria-busy={props.loading === true ? 'true' : undefined}>
+      <div className={css.sectionHead}>
+        <div className={css.sectionHeading}>
+          <div className={css.sectionTitle}>{props.t('settings.tts.cardTitle')}</div>
+          <div className={css.sectionHint}>{props.t('settings.tts.cardHint')}</div>
+        </div>
+      </div>
+
+      {props.loading === true ? (
+        <div
+          className={css.skeletonBlock}
+          role="status"
+          aria-busy="true"
+          aria-label={props.t('settings.connection.loading')}
+          data-voice-loading=""
+        />
+      ) : (
+        <>
+          <div
+            className={css.voiceGrid}
+            role="radiogroup"
+            aria-label={props.t('settings.tts.voice')}
+            onKeyDown={handleRadioGroupKeyDown}
+          >
+            {ttsPresetCards.map((preset, index) => {
+              const selected = preset.id === ''
+                ? whaleTtsSelected
+                : (!whaleTtsSelected && props.effectiveTtsVoice === preset.id)
+              const requiresKey = preset.id !== '' && props.needsApiKey === true
+              const desc = preset.isDefault === true
+                ? `${props.t('settings.voice.defaultTag')} · ${preset.desc}`
+                : requiresKey
+                  ? `${preset.desc} · ${props.t('settings.tts.requiresBailianKey')}`
+                  : preset.desc
+              return (
+                <PresetVoiceCard
+                  key={preset.id || BUILTIN_WHALE_VOICE_ID}
+                  selected={selected}
+                  tabIndex={selected || (!hasSelectedTts && index === 0) ? 0 : -1}
+                  radioDisabled={locked || (requiresKey && !selected)}
+                  name={preset.name}
+                  desc={desc}
+                  onSelect={() => {
+                    if (requiresKey && !selected) return
+                    const retryWhale = preset.id === '' && selected && props.builtinWhaleTtsState === 'failed'
+                    if (!selected || retryWhale) props.onSelectTtsVoice(preset.id)
+                  }}
+                />
+              )
+            })}
+
+            {props.ttsCustomVoices.map((voice) => {
+              const status = props.ttsStatuses[voice.id] ?? (voice.status !== undefined ? normalizeReviewStatus(voice.status) : undefined)
+              const selected = props.ttsVoiceId === voice.id
+              const notReady = !selected && status !== 'OK'
+              return (
+                <CustomVoiceCard
+                  key={voice.id}
+                  t={props.t}
+                  voice={voice}
+                  selected={selected}
+                  tabIndex={selected ? 0 : -1}
+                  radioDisabled={locked || notReady}
+                  desc={statusTextFor(voice.id, voice.status)}
+                  deleteDisabled={locked || props.deletingVoiceIds.has(voice.id)}
+                  onSelect={() => { props.onSelectTtsVoice(voice.id) }}
+                  onDelete={() => { props.onRequestRemoveTtsVoice(voice) }}
+                  onRenameChange={(name) => { props.onRenameCustomVoice(voice.id, name) }}
+                  onRenameCommit={() => { props.onSaveCustomVoiceRename(voice.id) }}
+                  actions={notReady ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={locked || props.refreshingVoiceId !== ''}
+                      onClick={() => { props.onRefreshTtsVoice(voice.id) }}
+                    >
+                      {props.t(props.refreshingVoiceId === voice.id ? 'settings.tts.refreshing' : 'settings.tts.refresh')}
+                    </Button>
+                  ) : undefined}
+                />
+              )
+            })}
+          </div>
+
+          <div className={css.subDivider} />
+
+          <div className={css.subBlock} data-voice-speech-rate="">
+            <div className={css.fieldLabelRow}>
+              <span className={css.fieldLabel}>{props.t('settings.tts.speechRate')}</span>
+              {props.onClearVoiceCache !== undefined && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={locked || props.clearingCache === true}
+                  onClick={props.onClearVoiceCache}
+                >
+                  {props.t(props.clearingCache === true ? 'settings.tts.clearingCache' : 'settings.tts.clearCache')}
+                </Button>
+              )}
+            </div>
+            <SegmentedControl
+              id="live-tts-speech-rate"
+              className={css.speechRateControl}
+              label={props.t('settings.tts.speechRate')}
+              value={nearestSpeechRateOption(props.speechRate)}
+              onChange={(next) => {
+                props.onSelectSpeechRate?.(Number(next))
+              }}
+              options={[
+                { value: '0.85', label: '0.85×', disabled: locked },
+                { value: '1', label: '1.0×', disabled: locked },
+                { value: '1.15', label: '1.15×', disabled: locked },
+                { value: '1.3', label: '1.3×', disabled: locked },
+                { value: '1.45', label: '1.45×', disabled: locked },
+              ]}
+            />
+            <p className={css.fieldHint}>{props.t('settings.tts.speechRateHint')}</p>
+          </div>
+
+          {props.ttsNotice.length > 0 && (
+            <div className={css.ttsFeedback}>
+              <span className={css.statusText} role="status">{props.ttsNotice}</span>
+            </div>
+          )}
+          {props.ttsError.length > 0 && (
+            <div className={css.formErrorRow} role="alert">
+              <span>{props.ttsError}</span>
+              {props.needsApiKey === true && props.onJumpToConnection !== undefined && (
+                <button type="button" className={css.errorActionBtn} onClick={props.onJumpToConnection}>
+                  {props.t('settings.connection.goConfigure')}
+                </button>
+              )}
+            </div>
+          )}
+          <CustomVoiceDeleteModal
+            t={props.t}
+            voice={props.ttsVoiceToRemove}
+            deletingVoiceIds={props.deletingVoiceIds}
+            onCancel={props.onCancelRemoveTtsVoice}
+            onConfirm={props.onConfirmRemoveTtsVoice}
+          />
+
+          {props.studioDrawer}
+        </>
+      )}
+    </section>
+  )
+}
