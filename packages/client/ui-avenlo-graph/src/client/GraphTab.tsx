@@ -16,6 +16,12 @@ import { GraphCanvasActions, GraphFlowHighlightContext, type GraphFlowHighlight 
 import { SelectionToolbar, ZoomBar } from './GraphChrome.tsx'
 import type { EdgeRoutingMode } from './edge-path.ts'
 import { downloadGraphPng, downloadGraphSvg } from './export-image.ts'
+import {
+  buildGraphExportArtifact,
+  type GraphExportAction,
+  type GraphExportDocument,
+  type GraphExportSvgTheme,
+} from './graph-export.ts'
 import { EdgeRoutingContext, GraphEdgeView } from './GraphEdgeView.tsx'
 import { NodeMenu } from './GraphMenu.tsx'
 import { GraphNodeView } from './GraphNodeView.tsx'
@@ -758,8 +764,21 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
   const [hitIndex, setHitIndex] = useState(0)
   const [readerId, setReaderId] = useState<string | undefined>(undefined)
   const [shapeMenu, setShapeMenu] = useState<{ x: number; y: number } | undefined>(undefined)
+  const [exportMenu, setExportMenu] = useState<{ x: number; y: number } | undefined>(undefined)
   const [moreMenu, setMoreMenu] = useState<{ x: number; y: number } | undefined>(undefined)
+  const exportButtonRef = useRef<HTMLButtonElement>(null)
   const moreButtonRef = useRef<HTMLButtonElement>(null)
+  const exportStatusTimerRef = useRef<number | undefined>(undefined)
+  const canExport = nodes.length > 0
+  useEffect(() => {
+    if (!canExport) setExportMenu(undefined)
+  }, [canExport])
+  useEffect(() => () => {
+    if (exportStatusTimerRef.current !== undefined) {
+      window.clearTimeout(exportStatusTimerRef.current)
+      exportStatusTimerRef.current = undefined
+    }
+  }, [])
   const [narrowWorkbench, setNarrowWorkbench] = useState<boolean>(() => {
     const initialWidth = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1024
     return initialWidth <= NARROW_WORKBENCH_MAX_PX
@@ -844,6 +863,8 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
     || statusNotice?.key === 'saveFailedDownloaded'
     || statusNotice?.key === 'renameFailed'
     || statusNotice?.key === 'exportFailed'
+    || statusNotice?.key === 'exportCopyFailed'
+    || statusNotice?.key === 'exportGraphFailed'
   const statusIsWarning = statusNotice?.key === 'externalChange' || statusNotice?.key === 'externalConflict'
     || statusNotice?.key === 'workspaceTargetExists'
 
@@ -1575,6 +1596,86 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
     }
   }, [fitView, fitWhenSettled, getViewport, pushHistory, store])
 
+  const showBriefExportStatus = useCallback((key: GraphKey): void => {
+    if (exportStatusTimerRef.current !== undefined) {
+      window.clearTimeout(exportStatusTimerRef.current)
+    }
+    store.setStatus({ key })
+    if (typeof window !== 'undefined') {
+      exportStatusTimerRef.current = window.setTimeout(() => {
+        exportStatusTimerRef.current = undefined
+        if (store.getState().status?.key === key) {
+          store.setStatus(undefined)
+        }
+      }, 3000)
+    }
+  }, [store])
+
+  const buildExportDocument = useCallback((): GraphExportDocument => {
+    const currentState = store.getState()
+    const serialized = fromGraph(currentState.nodes, currentState.edges, displayTitle, currentState.documentMeta)
+    const sizeById = new Map(
+      currentState.nodes.map(node => [
+        node.id,
+        {
+          width: node.measured?.width ?? node.width,
+          height: node.measured?.height ?? node.height,
+        },
+      ]),
+    )
+    return {
+      ...serialized,
+      name: displayTitle,
+      nodes: serialized.nodes.map((node) => {
+        const size = sizeById.get(node.id)
+        const width = node.width ?? size?.width
+        const height = node.height ?? size?.height
+        return {
+          ...node,
+          ...(width !== undefined && Number.isFinite(width) && width > 0 ? { width } : {}),
+          ...(height !== undefined && Number.isFinite(height) && height > 0 ? { height } : {}),
+        }
+      }),
+    }
+  }, [displayTitle, store])
+
+  const triggerTextDownload = useCallback((content: string, mimeType: string, filename: string): void => {
+    const blob = new Blob([content], { type: mimeType })
+    const url = URL.createObjectURL(blob)
+    const anchor = document.createElement('a')
+    anchor.href = url
+    anchor.download = filename
+    anchor.click()
+    window.setTimeout(() => { URL.revokeObjectURL(url) }, 1000)
+  }, [])
+
+  const handleExportAction = useCallback(async (action: GraphExportAction): Promise<void> => {
+    const doc = buildExportDocument()
+    if (doc.nodes.length === 0) return
+    try {
+      if (action.kind === 'copy') {
+        const artifact = buildGraphExportArtifact(doc, action.format)
+        if (typeof navigator === 'undefined' || navigator.clipboard?.writeText === undefined) {
+          store.setStatus({ key: 'exportCopyFailed' })
+          return
+        }
+        await navigator.clipboard.writeText(artifact.content)
+        showBriefExportStatus(action.format === 'markdown' ? 'exportedMarkdownCopied' : 'exportedMermaidCopied')
+        return
+      }
+      const theme: GraphExportSvgTheme = typeof document !== 'undefined' && document.body.hasAttribute('data-ds-dark-theme')
+        ? 'dark'
+        : 'light'
+      const artifact = action.format === 'svg'
+        ? buildGraphExportArtifact(doc, 'svg', { theme })
+        : buildGraphExportArtifact(doc, 'markdown')
+      triggerTextDownload(artifact.content, artifact.mimeType, artifact.filename)
+      showBriefExportStatus(action.format === 'svg' ? 'exportedSvg' : 'exportedMarkdown')
+    } catch {
+      store.setStatus({ key: action.kind === 'copy' ? 'exportCopyFailed' : 'exportGraphFailed' })
+    }
+  }, [buildExportDocument, showBriefExportStatus, store, triggerTextDownload])
+
   const handleExportSvg = useCallback(() => {
     try {
       const currentState = store.getState()
@@ -1763,6 +1864,7 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
         || shapeMenu !== undefined
         || sendMenu !== undefined
         || templateMenu !== undefined
+        || exportMenu !== undefined
         || moreMenu !== undefined
         || graphMenu !== undefined
         || renameTarget !== undefined
@@ -2256,6 +2358,7 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
   }, [currentSessionTitle, displayTitle, graphKey, sessionId, store])
 
   const closeGraphMenu = useCallback(() => { setGraphMenu(undefined) }, [])
+  const closeExportMenu = useCallback(() => { setExportMenu(undefined) }, [])
   const closeMoreMenu = useCallback(() => { setMoreMenu(undefined) }, [])
   const closeSendMenu = useCallback(() => { setSendMenu(undefined) }, [])
   const closeEdgeMenu = useCallback(() => { setEdgeMenu(undefined) }, [])
@@ -2333,18 +2436,21 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
             displayTitle={displayTitle}
             dirty={dirty}
             graphMenuOpen={graphMenu !== undefined}
+            exportMenuOpen={exportMenu !== undefined}
             moreMenuOpen={moreMenu !== undefined}
             shapeMenuOpen={shapeMenu !== undefined}
             templateMenuOpen={templateMenu !== undefined}
             sendMenuOpen={sendMenu !== undefined}
             searchOpen={searchOpen}
             graphButtonRef={graphButtonRef}
+            exportButtonRef={exportButtonRef}
             moreButtonRef={moreButtonRef}
             searchButtonRef={searchButtonRef}
             immediateParent={immediateParent}
             linkedGraph={linkedGraph}
             linkedNodeId={linkedNode?.id}
             canCreateChildGraph={canCreateChildGraph}
+            canExport={canExport}
             canUndo={canUndo}
             canRedo={canRedo}
             onToggleGraphMenu={(x, y) => {
@@ -2372,6 +2478,9 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
             onFitView={() => { void fitView(FIT_VIEW_OPTIONS) }}
             onOpenSearch={() => { setSearchOpen(current => !current) }}
             onSave={() => { void save(false) }}
+            onToggleExportMenu={(x, y) => {
+              setExportMenu(current => (current !== undefined ? undefined : { x, y }))
+            }}
             onOpenSendMenu={(x, y) => {
               setSendMenu(current => (current !== undefined ? undefined : { x, y }))
             }}
@@ -2612,9 +2721,12 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
         conflictDetails={conflictDetails}
         conflictPreview={conflictPreview}
         graphMenu={graphMenu}
+        exportMenu={exportMenu}
         moreMenu={moreMenu}
         graphButtonRef={graphButtonRef}
+        exportButtonRef={exportButtonRef}
         moreButtonRef={moreButtonRef}
+        canExport={canExport}
         treeGraphSummaries={treeGraphSummaries}
         selectedCount={selectedCount}
         routingMode={routingMode}
@@ -2634,7 +2746,9 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
         onAcceptNonConflicting={() => { store.acceptNonConflictingChanges() }}
         onKeepLocal={handleKeepLocal}
         onCloseGraphMenu={closeGraphMenu}
+        onCloseExportMenu={closeExportMenu}
         onCloseMoreMenu={closeMoreMenu}
+        onRunExportAction={(action) => { void handleExportAction(action) }}
         onSwitchGraph={(filePath) => { void openLinkedGraph(filePath, 'switch') }}
         onOpenRenameDialog={openRenameDialog}
         onCreateBlankGraph={handleCreateBlankGraph}

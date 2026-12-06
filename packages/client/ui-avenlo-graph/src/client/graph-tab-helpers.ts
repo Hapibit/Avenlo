@@ -34,6 +34,10 @@ export const FIT_DELAY = 150
 export const MORE_MENU_WIDTH = 216
 /** Estimated height in pixels of the overflow "more" menu for viewport clamping. */
 export const MORE_MENU_HEIGHT = 490
+/** Estimated width in pixels of the offline export menu for viewport clamping. */
+export const EXPORT_MENU_WIDTH = 236
+/** Estimated height in pixels of the offline export menu for viewport clamping. */
+export const EXPORT_MENU_HEIGHT = 176
 /** Estimated width in pixels of the workspace graph switcher menu. */
 export const GRAPH_MENU_WIDTH = 288
 /** Estimated height in pixels of the workspace graph switcher menu. */

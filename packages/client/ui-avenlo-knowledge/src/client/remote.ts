@@ -10,6 +10,7 @@ import type {
   KnowledgeSearchResponse,
   KnowledgeStatus,
   KnowledgeSyncSummary,
+  LocalEmbeddingProbeOutcome,
   WorkspaceLibraryBinding,
 } from '@deepseek-ai/dsh-avenlo-knowledge/types'
 import type { SettingsFormActions } from '@deepseek-ai/dsh-client-ui-primitives'
@@ -108,6 +109,7 @@ export type KnowledgeSettingsInjected = {
   readonly workspaceFiles: Unwrapped<KnowledgeRemoteNamespace['workspaceFiles']>
   readonly uploadWorkspaceFile: UploadWorkspaceFile
   readonly removeWorkspaceOriginal?: Unwrapped<KnowledgeRemoteNamespace['removeWorkspaceOriginal']>
+  readonly discoverLocalEmbeddings?: (signal: AbortSignal) => Promise<readonly LocalEmbeddingProbeOutcome[]>
   readonly inspectLocalPdfOcr?: (
     runtimeDirectory: string,
     modelDirectory: string,

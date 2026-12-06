@@ -1,6 +1,12 @@
 /** The profile's embedding configuration and explicit workspace permission. */
+import { useEffect, useRef, useState } from 'react'
 import type * as React from 'react'
-import type { KnowledgeEmbeddingMode } from '@deepseek-ai/dsh-avenlo-knowledge/types'
+import type {
+  KnowledgeEmbeddingMode,
+  LocalEmbeddingCandidate,
+  LocalEmbeddingProbeOutcome,
+  LocalEmbeddingRuntimeKind,
+} from '@deepseek-ai/dsh-avenlo-knowledge/types'
 import {
   Button,
   SegmentedControl,
@@ -14,11 +20,22 @@ import type { InjectFace, PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import css from './KnowledgeSettingsPage.module.css'
 import { bailianEmbeddingModels } from './embedding-settings.ts'
 import { KnowledgeSelectMenu, type KnowledgeSelectOption } from './KnowledgeSelectMenu.tsx'
-import type { KnowledgeUiKey, NS } from './locales.ts'
+import { formatKnowledgeError, type KnowledgeUiKey, type NS } from './locales.ts'
 import type { KnowledgeSettingsInjected } from './remote.ts'
 
-type Props = Pick<InjectFace<KnowledgeSettingsInjected>, 'embedding' | 'useEmbeddingSettings'> & PropsLocale<typeof NS>
+/** Props for the knowledge embedding provider settings card. */
+export type KnowledgeEmbeddingSettingsProps =
+  Pick<InjectFace<KnowledgeSettingsInjected>, 'embedding' | 'useEmbeddingSettings' | 'discoverLocalEmbeddings'>
+  & PropsLocale<typeof NS>
   & { readonly workspace?: { readonly workspaceId: string; readonly title: string } }
+
+type LocalDiscoveryState =
+  | { readonly kind: 'idle' }
+  | { readonly kind: 'scanning' }
+  | { readonly kind: 'ready'; readonly candidates: readonly LocalEmbeddingCandidate[] }
+  | { readonly kind: 'no-embedding-model'; readonly runtimes: readonly LocalEmbeddingRuntimeKind[] }
+  | { readonly kind: 'unreachable' }
+  | { readonly kind: 'error'; readonly message: string }
 
 const EMBEDDING_DESC_KEYS: Readonly<Record<KnowledgeEmbeddingMode, KnowledgeUiKey>> = {
   lexical: 'embeddingModeLexicalDesc',
@@ -26,16 +43,98 @@ const EMBEDDING_DESC_KEYS: Readonly<Record<KnowledgeEmbeddingMode, KnowledgeUiKe
   bailian: 'embeddingModeBailianDesc',
 }
 
+const RUNTIME_NAME_KEYS: Readonly<Record<LocalEmbeddingRuntimeKind, KnowledgeUiKey>> = {
+  ollama: 'embeddingRuntimeOllama',
+  lmstudio: 'embeddingRuntimeLmStudio',
+  'openai-compatible': 'embeddingRuntimeOpenAiCompatible',
+}
+
+function summarizeLocalEmbeddingDiscovery(
+  outcomes: readonly LocalEmbeddingProbeOutcome[],
+): Exclude<LocalDiscoveryState, { readonly kind: 'idle' | 'scanning' | 'error' }> {
+  const candidates: LocalEmbeddingCandidate[] = []
+  const seenCandidates = new Set<string>()
+  const noModelRuntimes: LocalEmbeddingRuntimeKind[] = []
+  const seenRuntimes = new Set<LocalEmbeddingRuntimeKind>()
+
+  for (const outcome of outcomes) {
+    if (outcome.status === 'ready') {
+      for (const candidate of outcome.models) {
+        const key = JSON.stringify([candidate.endpoint, candidate.model])
+        if (seenCandidates.has(key)) continue
+        seenCandidates.add(key)
+        candidates.push(candidate)
+      }
+    } else if (outcome.status === 'reachable-no-embedding-model') {
+      if (!seenRuntimes.has(outcome.runtime)) {
+        seenRuntimes.add(outcome.runtime)
+        noModelRuntimes.push(outcome.runtime)
+      }
+    }
+  }
+
+  if (candidates.length > 0) {
+    return { kind: 'ready', candidates }
+  }
+  if (noModelRuntimes.length > 0) {
+    return { kind: 'no-embedding-model', runtimes: noModelRuntimes }
+  }
+  return { kind: 'unreachable' }
+}
+
 /**
  * Configure the knowledge retrieval provider and explicitly authorize the selected workspace for Bailian.
- * @param props - Staged embedding form actions, state hook, selected workspace, and locale translator.
+ * @param props - Staged embedding form actions, state hook, optional local discovery RPC, selected workspace, and locale translator.
  * @returns Settings card for lexical, local model, or Model Studio knowledge retrieval.
  */
-export function KnowledgeEmbeddingSettings({ embedding, useEmbeddingSettings, t, workspace }: Props): React.JSX.Element {
+export function KnowledgeEmbeddingSettings({
+  embedding,
+  useEmbeddingSettings,
+  discoverLocalEmbeddings,
+  t,
+  workspace,
+}: KnowledgeEmbeddingSettingsProps): React.JSX.Element {
   const state = useEmbeddingSettings(snapshot => snapshot)
   const disabled = !state.writable || state.saving
   const modeValue: KnowledgeEmbeddingMode =
     state.mode === 'local' || state.mode === 'bailian' ? state.mode : 'lexical'
+  const [discovery, setDiscovery] = useState<LocalDiscoveryState>({ kind: 'idle' })
+  const activeScan = useRef<AbortController | undefined>(undefined)
+
+  useEffect(() => () => {
+    activeScan.current?.abort()
+    activeScan.current = undefined
+  }, [])
+
+  useEffect(() => {
+    if (state.showLocal) return
+    if (activeScan.current !== undefined) {
+      activeScan.current.abort()
+      activeScan.current = undefined
+      setDiscovery({ kind: 'idle' })
+    }
+  }, [state.showLocal])
+
+  const runDiscovery = async (): Promise<void> => {
+    if (discoverLocalEmbeddings === undefined || activeScan.current !== undefined || disabled) return
+    const controller = new AbortController()
+    activeScan.current = controller
+    setDiscovery({ kind: 'scanning' })
+    try {
+      const outcomes = await discoverLocalEmbeddings(controller.signal)
+      if (!controller.signal.aborted) {
+        setDiscovery(summarizeLocalEmbeddingDiscovery(outcomes))
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        setDiscovery({ kind: 'error', message: formatKnowledgeError(error, t) })
+      }
+    } finally {
+      if (activeScan.current === controller) {
+        activeScan.current = undefined
+      }
+    }
+  }
 
   const modeOptions: readonly SegmentedControlOption<KnowledgeEmbeddingMode>[] = [
     { value: 'lexical', label: t('embeddingKeywordChoice') },
@@ -146,6 +245,66 @@ export function KnowledgeEmbeddingSettings({ embedding, useEmbeddingSettings, t,
 
             {state.showLocal && (
               <div className={css.localFields}>
+                {discoverLocalEmbeddings !== undefined && (
+                  <div className={css.discoveryBox}>
+                    <div className={css.discoveryHeader}>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={disabled || discovery.kind === 'scanning'}
+                        onClick={() => { void runDiscovery() }}
+                      >
+                        {t(discovery.kind === 'scanning' ? 'embeddingScanningLocal' : 'embeddingScanLocal')}
+                      </Button>
+                    </div>
+                    {discovery.kind === 'ready' && (
+                      <div className={css.discoveryResult}>
+                        <p role="status" className={css.hint}>{t('embeddingDiscoveryReadyHint')}</p>
+                        <div className={css.candidatePills} role="group" aria-label={t('embeddingDiscoveryCandidatesLabel')}>
+                          {discovery.candidates.map((candidate) => {
+                            const selected = state.endpoint.text.trim() === candidate.endpoint
+                              && state.model.text.trim() === candidate.model
+                            const candidateText = t('embeddingDiscoveryCandidateLabel', {
+                              runtime: t(RUNTIME_NAME_KEYS[candidate.runtime]),
+                              model: candidate.model,
+                            })
+                            return (
+                              <button
+                                key={`${candidate.runtime}:${candidate.endpoint}:${candidate.model}`}
+                                type="button"
+                                disabled={disabled}
+                                aria-pressed={selected}
+                                className={selected ? `${css.candidatePill} ${css.candidatePillSelected}` : css.candidatePill}
+                                title={candidate.endpoint}
+                                onClick={() => {
+                                  embedding.edit('endpoint', candidate.endpoint)
+                                  embedding.edit('model', candidate.model)
+                                }}
+                              >
+                                {candidateText}
+                              </button>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    )}
+                    {discovery.kind === 'no-embedding-model' && (
+                      <p role="status" className={css.callout}>
+                        {t('embeddingDiscoveryNoModel', {
+                          runtimes: discovery.runtimes
+                            .map(runtime => t(RUNTIME_NAME_KEYS[runtime]))
+                            .join(t('embeddingDiscoveryRuntimeSeparator')),
+                        })}
+                      </p>
+                    )}
+                    {discovery.kind === 'unreachable' && (
+                      <p role="status" className={css.hint}>{t('embeddingDiscoveryUnreachable')}</p>
+                    )}
+                    {discovery.kind === 'error' && (
+                      <p role="alert" className={css.error}>{discovery.message}</p>
+                    )}
+                  </div>
+                )}
                 <SettingsValueField
                   id="knowledge-embedding-endpoint"
                   label={t('embeddingEndpoint')}

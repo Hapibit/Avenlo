@@ -16,6 +16,8 @@ export const zh = {
   labModalLabel: '全屏交互实验台：{name}',
   showSource: '展开源码',
   hideSource: '收起源码',
+  exportStandaloneHtml: '导出独立交互页 (.html)',
+  copyWidgetSource: '复制图解源码',
   resetWidget: '重置微件',
   inspectCall: '查看调用轨迹',
   moreActions: '更多微件操作',
@@ -107,6 +109,10 @@ export const zh = {
   receiptRememberBreakthrough: '已填入记忆草稿，可修改后发送',
   receiptPractice: '已填入动手练习草稿，核心留给你写',
   receiptStyleReplay: '已填入按新风格重讲的草稿',
+  receiptExportHtml: '已导出独立交互页',
+  receiptExportFailed: '未能导出独立交互页',
+  receiptCopySource: '已复制图解源码',
+  receiptCopyFailed: '未能复制图解源码',
 } as const
 
 /** Keys owned by the `avenloExplain` locale namespace. */
@@ -125,6 +131,8 @@ export const en: Record<ExplainUiKey, string> = {
   labModalLabel: 'Fullscreen exploration lab: {name}',
   showSource: 'View source',
   hideSource: 'Hide source',
+  exportStandaloneHtml: 'Export standalone page (.html)',
+  copyWidgetSource: 'Copy widget source',
   resetWidget: 'Reset widget',
   inspectCall: 'Inspect trajectory',
   moreActions: 'More widget actions',
@@ -217,4 +225,8 @@ export const en: Record<ExplainUiKey, string> = {
   receiptRememberBreakthrough: 'Pre-filled memory draft—edit and send when ready',
   receiptPractice: 'Pre-filled hands-on practice draft',
   receiptStyleReplay: 'Pre-filled re-explain draft with new style',
+  receiptExportHtml: 'Exported standalone HTML page',
+  receiptExportFailed: 'Could not export standalone HTML page',
+  receiptCopySource: 'Copied widget source',
+  receiptCopyFailed: 'Could not copy widget source',
 }

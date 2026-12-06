@@ -1074,6 +1074,28 @@
 }
 
 /* Archetype preset cards at the top of CompanionSettings */
+.cardPortabilityActions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cardPortabilityActions > button {
+  box-sizing: border-box;
+  min-height: 28px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--dsw-radius-sm);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.hiddenFileInput {
+  display: none;
+}
+
 .archetypeBody {
   display: flex;
   flex-direction: column;

@@ -28,7 +28,8 @@ import { defaultScopeKind, needsSensitiveConfirmation } from '@deepseek-ai/dsh-a
 import { CompanionSettings, personaBaseOf, samePersonaIdentity, samePersonaStyle } from './CompanionSettings.tsx'
 import { CompanionLifeHero } from './CompanionLifeHero.tsx'
 import { CompanionPromises } from './CompanionPromises.tsx'
-import { formatFriendlyMemoryError, isImeComposing } from './ui-helpers.ts'
+import { formatFriendlyMemoryError, isImeComposing, downloadTextFile } from './ui-helpers.ts'
+import { buildMemoryBackupFilename, exportMemoriesToMarkdown, type MemoryExportLabels } from './memory-export.ts'
 import { PersonalTodos } from './PersonalTodos.tsx'
 import { CompanionLifestyle } from './CompanionLifestyle.tsx'
 import { HomeTabs } from './HomeCard.tsx'
@@ -284,6 +285,53 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
     resetListPages()
   }
   const ready = resource.status === 'live' && data !== undefined && !busy
+  const exportableRecords = useMemo(
+    () => (data === undefined ? [] : data.approved.filter(record => record.status === 'active')),
+    [data],
+  )
+  const exportMemoriesBackup = (): void => {
+    if (data === undefined || exportableRecords.length === 0) return
+    setActionFailed(null)
+    setFeedback(null)
+    try {
+      const labels: MemoryExportLabels = {
+        title: t('memoryBackupTitle'),
+        exportedAt: t('memoryBackupExportedAt'),
+        total: t('memoryBackupTotal'),
+        empty: t('memoryBackupEmpty'),
+        pinned: t('pinMemory'),
+        created: t('memoryBackupCreated'),
+        updated: t('memoryBackupUpdated'),
+        domains: {
+          project: t('memoryBackupDomainProject'),
+          study: t('memoryBackupDomainStudy'),
+          personal: t('memoryBackupDomainPersonal'),
+        },
+        categories: {
+          user_fact: t('user_fact'),
+          ai_background: t('ai_background'),
+          shared_experience: t('shared_experience'),
+        },
+        scopes: {
+          global: t('global'),
+          workspace: t('workspace'),
+          session: t('session'),
+        },
+      }
+      const markdown = exportMemoriesToMarkdown(exportableRecords, {
+        ...(data.preferences === undefined ? {} : { preferences: data.preferences }),
+        labels,
+      })
+      downloadTextFile(buildMemoryBackupFilename(), markdown, 'text/markdown;charset=utf-8')
+      setFeedback('memoryExported')
+    } catch (error) {
+      const failureKey: MemoryKey = 'memoryExportFailed'
+      setActionFailed({
+        title: failureKey,
+        detail: formatFriendlyMemoryError(error, t(failureKey)),
+      })
+    }
+  }
   const [externalPosition, setExternalPosition] = useState<CSSProperties | null>(null)
   const [memoryOnlyPopover, setMemoryOnlyPopover] = useState(false)
   const lastDismissedAt = useRef(0)
@@ -637,6 +685,16 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
                   <IconChevronDownOutlineRegular size={14} />
                 </button>} />
             </div>}
+            <Button
+              size="sm"
+              variant="outline"
+              className={css.reviewButton}
+              title={t('memoryExportHint')}
+              disabled={!ready || exportableRecords.length === 0}
+              onClick={exportMemoriesBackup}
+            >
+              {t('memoryExportAction')}
+            </Button>
           </div>
           <div className={css.filterRow}>
             <span className={css.filterLabel}>{t('filterCategory')}</span>

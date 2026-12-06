@@ -46,6 +46,7 @@ type SelectedProps = Omit<
   | 'useSettingsSession'
   | 'embedding'
   | 'useEmbeddingSettings'
+  | 'discoverLocalEmbeddings'
   | 'rerank'
   | 'useRerankSettings'
   | 'ocr'
@@ -53,7 +54,7 @@ type SelectedProps = Omit<
   | 'inspectLocalPdfOcr'
   | 'localPdfOcrStatus'
 >
-type EmbeddingProps = Pick<KnowledgeSettingsProps, 'embedding' | 'useEmbeddingSettings'>
+type EmbeddingProps = Pick<KnowledgeSettingsProps, 'embedding' | 'useEmbeddingSettings' | 'discoverLocalEmbeddings'>
 type RerankProps = Pick<KnowledgeSettingsProps, 'rerank' | 'useRerankSettings'>
 type OcrProps = Pick<KnowledgeSettingsProps, 'ocr' | 'useOcrSettings' | 'inspectLocalPdfOcr' | 'localPdfOcrStatus'>
 
@@ -104,6 +105,7 @@ export function KnowledgeSettings({
   useSettingsSession,
   embedding,
   useEmbeddingSettings,
+  discoverLocalEmbeddings,
   rerank,
   useRerankSettings,
   ocr,
@@ -226,6 +228,7 @@ export function KnowledgeSettings({
               <KnowledgeEmbeddingSettings
                 embedding={embedding}
                 useEmbeddingSettings={useEmbeddingSettings}
+                {...(discoverLocalEmbeddings === undefined ? {} : { discoverLocalEmbeddings })}
                 t={t}
                 {...(activeWorkspace === undefined ? {} : { workspace: activeWorkspace })}
               />
@@ -258,6 +261,7 @@ export function KnowledgeSettings({
           authorizedWorkspaceIds={authorizedWorkspaceIds}
           embedding={embedding}
           useEmbeddingSettings={useEmbeddingSettings}
+          {...(discoverLocalEmbeddings === undefined ? {} : { discoverLocalEmbeddings })}
           onRagflowActiveChange={setRagflowActive}
           {...rerankProps}
           {...ocrProps}
@@ -276,7 +280,12 @@ export function KnowledgeSettings({
               onActiveChange={setRagflowActive}
               onChanged={() => { setBackendRevision(value => value + 1) }}
             >
-              <KnowledgeEmbeddingSettings embedding={embedding} useEmbeddingSettings={useEmbeddingSettings} t={t} />
+              <KnowledgeEmbeddingSettings
+                embedding={embedding}
+                useEmbeddingSettings={useEmbeddingSettings}
+                {...(discoverLocalEmbeddings === undefined ? {} : { discoverLocalEmbeddings })}
+                t={t}
+              />
               {rerank !== undefined && useRerankSettings !== undefined && (
                 <KnowledgeRerankSettings rerank={rerank} useRerankSettings={useRerankSettings} t={t} />
               )}
@@ -385,6 +394,7 @@ function WorkspaceSelection({
   authorizedWorkspaceIds,
   embedding,
   useEmbeddingSettings,
+  discoverLocalEmbeddings,
   rerank,
   useRerankSettings,
   ocr,
@@ -451,8 +461,13 @@ function WorkspaceSelection({
         <RagflowSettings controls={actions.ragflow} workspaceId={workspace?.workspaceId} t={t}
           onActiveChange={onRagflowActiveChange}
           onChanged={() => { setBackendRevision(value => value + 1) }}>
-          <KnowledgeEmbeddingSettings embedding={embedding} useEmbeddingSettings={useEmbeddingSettings} t={t}
-            {...(workspace === undefined ? {} : { workspace })} />
+          <KnowledgeEmbeddingSettings
+            embedding={embedding}
+            useEmbeddingSettings={useEmbeddingSettings}
+            {...(discoverLocalEmbeddings === undefined ? {} : { discoverLocalEmbeddings })}
+            t={t}
+            {...(workspace === undefined ? {} : { workspace })}
+          />
           {rerank !== undefined && useRerankSettings !== undefined && (
             <KnowledgeRerankSettings
               rerank={rerank}

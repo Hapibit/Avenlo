@@ -5,8 +5,11 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type * as React from 'react'
 import { createPortal } from 'react-dom'
 import type { EdgeRoutingMode } from './edge-path.ts'
+import type { GraphExportAction } from './graph-export.ts'
 import {
   clampOverlayMenu,
+  EXPORT_MENU_HEIGHT,
+  EXPORT_MENU_WIDTH,
   friendlyGraphTitle,
   GRAPH_MENU_HEIGHT,
   GRAPH_MENU_WIDTH,
@@ -23,9 +26,9 @@ import {
 } from './graph-tab-helpers.ts'
 import type { GraphFile } from './graph.ts'
 import {
-  BackArrowIcon, CopyIcon, FitIcon, FolderOpenIcon, FrameIcon, ImportIcon, LayoutIcon, MoreIcon, PlusIcon,
-  RedoIcon, SaveAsIcon, SaveIcon, SearchIcon, SendIcon, ShapeIcon, SubgraphAddIcon, SubgraphOpenIcon,
-  TemplateIcon, TrashIcon, UndoIcon,
+  BackArrowIcon, CopyIcon, DownloadIcon, ExportIcon, FitIcon, FolderOpenIcon, FrameIcon, ImportIcon, LayoutIcon,
+  MoreIcon, PlusIcon, RedoIcon, SaveAsIcon, SaveIcon, SearchIcon, SendIcon, ShapeIcon, SubgraphAddIcon,
+  SubgraphOpenIcon, TemplateIcon, TrashIcon, UndoIcon,
 } from './icons.tsx'
 import type { GraphKey } from './locales.ts'
 import type { GraphMergeConflict } from './merge.ts'
@@ -40,18 +43,21 @@ export interface GraphToolbarProps {
   readonly displayTitle: string
   readonly dirty: boolean
   readonly graphMenuOpen: boolean
+  readonly exportMenuOpen: boolean
   readonly moreMenuOpen: boolean
   readonly shapeMenuOpen?: boolean | undefined
   readonly templateMenuOpen?: boolean | undefined
   readonly sendMenuOpen?: boolean | undefined
   readonly searchOpen?: boolean | undefined
   readonly graphButtonRef: React.RefObject<HTMLButtonElement>
+  readonly exportButtonRef: React.RefObject<HTMLButtonElement>
   readonly moreButtonRef: React.RefObject<HTMLButtonElement>
   readonly searchButtonRef?: React.RefObject<HTMLButtonElement> | undefined
   readonly immediateParent?: BreadcrumbStep | undefined
   readonly linkedGraph?: string | undefined
   readonly linkedNodeId?: string | undefined
   readonly canCreateChildGraph: boolean
+  readonly canExport: boolean
   readonly canUndo: boolean
   readonly canRedo: boolean
   readonly onToggleGraphMenu: (x: number, y: number) => void
@@ -71,6 +77,7 @@ export interface GraphToolbarProps {
   readonly onFitView: () => void
   readonly onOpenSearch: () => void
   readonly onSave: () => void
+  readonly onToggleExportMenu: (x: number, y: number) => void
   readonly onOpenSendMenu: (x: number, y: number) => void
   readonly onToggleMoreMenu: (x: number, y: number) => void
 }
@@ -82,12 +89,12 @@ export interface GraphToolbarProps {
  */
 export function GraphToolbar(props: GraphToolbarProps): React.JSX.Element {
   const {
-    t, selection, workspaceFilePath, displayTitle, dirty, graphMenuOpen, moreMenuOpen,
+    t, selection, workspaceFilePath, displayTitle, dirty, graphMenuOpen, exportMenuOpen, moreMenuOpen,
     shapeMenuOpen = false, templateMenuOpen = false, sendMenuOpen = false, searchOpen = false,
-    graphButtonRef, moreButtonRef, searchButtonRef, immediateParent, linkedGraph, linkedNodeId,
-    canCreateChildGraph, canUndo, canRedo, onToggleGraphMenu, onAddNode, onOpenShapeMenu, onOpenTemplateMenu,
+    graphButtonRef, exportButtonRef, moreButtonRef, searchButtonRef, immediateParent, linkedGraph, linkedNodeId,
+    canCreateChildGraph, canExport, canUndo, canRedo, onToggleGraphMenu, onAddNode, onOpenShapeMenu, onOpenTemplateMenu,
     onOpenLinkedGraph, onCreateChildGraph, onUndo, onRedo, onAutoLayout, onFitView, onOpenSearch, onSave,
-    onOpenSendMenu, onToggleMoreMenu,
+    onToggleExportMenu, onOpenSendMenu, onToggleMoreMenu,
   } = props
 
   const actionsRef = useRef<HTMLDivElement>(null)
@@ -270,6 +277,20 @@ export function GraphToolbar(props: GraphToolbarProps): React.JSX.Element {
           onClick={onSave}
         ><SaveIcon /></button>
         <button
+          ref={exportButtonRef}
+          type="button"
+          title={t('exportMenu')}
+          aria-label={t('exportMenu')}
+          aria-haspopup="menu"
+          aria-expanded={exportMenuOpen}
+          data-open={exportMenuOpen ? '' : undefined}
+          disabled={!canExport}
+          onClick={(event) => {
+            const rect = event.currentTarget.getBoundingClientRect()
+            onToggleExportMenu(rect.right - EXPORT_MENU_WIDTH, rect.bottom + 6)
+          }}
+        ><ExportIcon /></button>
+        <button
           type="button"
           title={t('sendToSession')}
           aria-label={t('sendToSession')}
@@ -373,9 +394,12 @@ export interface GraphToolbarOverlaysProps {
   readonly conflictDetails: readonly GraphMergeConflict[]
   readonly conflictPreview?: GraphFile | undefined
   readonly graphMenu?: { readonly x: number; readonly y: number } | undefined
+  readonly exportMenu?: { readonly x: number; readonly y: number } | undefined
   readonly moreMenu?: { readonly x: number; readonly y: number } | undefined
   readonly graphButtonRef: React.RefObject<HTMLButtonElement>
+  readonly exportButtonRef: React.RefObject<HTMLButtonElement>
   readonly moreButtonRef: React.RefObject<HTMLButtonElement>
+  readonly canExport: boolean
   readonly treeGraphSummaries: readonly GraphTreeEntry[]
   readonly selectedCount: number
   readonly routingMode: EdgeRoutingMode
@@ -390,7 +414,9 @@ export interface GraphToolbarOverlaysProps {
   readonly onAcceptNonConflicting: () => void
   readonly onKeepLocal: () => void
   readonly onCloseGraphMenu: () => void
+  readonly onCloseExportMenu: () => void
   readonly onCloseMoreMenu: () => void
+  readonly onRunExportAction: (action: GraphExportAction) => void
   readonly onSwitchGraph: (filePath: string) => void
   readonly onOpenRenameDialog: (item?: GraphSummaryItem) => void
   readonly onCreateBlankGraph: () => void
@@ -419,18 +445,42 @@ export function GraphToolbarOverlays(props: GraphToolbarOverlaysProps): React.JS
   const {
     t, fieldIdPrefix, selection, workspaceFilePath, workspacePathInput, workspaceSaving,
     pendingReplace, externalText, casConflict, conflictDetails, conflictPreview,
-    graphMenu, moreMenu, graphButtonRef, moreButtonRef, treeGraphSummaries,
+    graphMenu, exportMenu, moreMenu, graphButtonRef, exportButtonRef, moreButtonRef, canExport, treeGraphSummaries,
     selectedCount, routingMode, renameTarget, renaming,
     onWorkspacePathChange, onWorkspaceSaveSubmit, onWorkspaceSaveCancel,
     onConfirmPendingReplace, onCancelPendingReplace, onLoadExternal, onAcceptNonConflicting, onKeepLocal,
-    onCloseGraphMenu, onCloseMoreMenu, onSwitchGraph, onOpenRenameDialog, onCreateBlankGraph,
-    onOpenFile, onPromptWorkspaceSave, onSaveAs, onExportSvg, onExportPng, onImportClipboard,
+    onCloseGraphMenu, onCloseExportMenu, onCloseMoreMenu, onRunExportAction, onSwitchGraph, onOpenRenameDialog,
+    onCreateBlankGraph, onOpenFile, onPromptWorkspaceSave, onSaveAs, onExportSvg, onExportPng, onImportClipboard,
     onCopyForAi, onAddFrame, onAutoLayout, onToggleRoutingMode, onDuplicateSelected, onDeleteSelected,
     onChangeRenameTarget, onSubmitRename,
   } = props
 
   const graphMenuRef = useRef<HTMLDivElement>(null)
+  const exportMenuRef = useRef<HTMLDivElement>(null)
   const moreMenuRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (exportMenu === undefined) return
+    exportMenuRef.current?.focus({ preventScroll: true })
+    const onPointerDown = (event: MouseEvent): void => {
+      const target = event.target as Node | null
+      if (target !== null && (exportMenuRef.current?.contains(target) === true || exportButtonRef.current?.contains(target) === true)) return
+      onCloseExportMenu()
+    }
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape' || event.defaultPrevented || isImeComposing(event)) return
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      onCloseExportMenu()
+      exportButtonRef.current?.focus({ preventScroll: true })
+    }
+    window.addEventListener('mousedown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown, true)
+    }
+  }, [exportButtonRef, exportMenu, onCloseExportMenu])
 
   useEffect(() => {
     if (moreMenu === undefined) return
@@ -488,10 +538,17 @@ export function GraphToolbarOverlays(props: GraphToolbarOverlaysProps): React.JS
       conflictDetails.map(item => `${item.label} (${item.id})`).join('、'),
     )
     : undefined
+  const exportPosition = exportMenu === undefined
+    ? undefined
+    : clampOverlayMenu(exportMenu.x, exportMenu.y, EXPORT_MENU_WIDTH, EXPORT_MENU_HEIGHT)
   const morePosition = moreMenu === undefined ? undefined : clampOverlayMenu(moreMenu.x, moreMenu.y)
   const graphMenuPosition = graphMenu === undefined
     ? undefined
     : clampOverlayMenu(graphMenu.x, graphMenu.y, GRAPH_MENU_WIDTH, GRAPH_MENU_HEIGHT)
+  const runExportAction = (action: GraphExportAction) => () => {
+    onCloseExportMenu()
+    onRunExportAction(action)
+  }
   const runMoreAction = (action: () => void) => () => {
     onCloseMoreMenu()
     action()
@@ -676,6 +733,60 @@ export function GraphToolbarOverlays(props: GraphToolbarOverlaysProps): React.JS
           >
             <span className={css.moreItemIcon}><PlusIcon size={14} /></span>
             <span className={css.moreItemLabel}>{t('newGraph')}</span>
+          </button>
+        </MenuSurface>
+      ), document.body)}
+      {exportPosition !== undefined && createPortal((
+        <MenuSurface
+          ref={exportMenuRef}
+          compact
+          role="menu"
+          aria-label={t('exportMenu')}
+          className={`${css.moreMenu ?? ''} ${css.exportMenu ?? ''}`}
+          style={{ left: exportPosition.left, top: exportPosition.top }}
+          tabIndex={-1}
+          onKeyDown={(event) => { moveMenuFocus(exportMenuRef.current, event) }}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className={css.moreItem}
+            disabled={!canExport}
+            onClick={runExportAction({ kind: 'copy', format: 'markdown' })}
+          >
+            <span className={css.moreItemIcon}><CopyIcon size={14} /></span>
+            <span className={css.moreItemLabel}>{t('exportCopyMarkdown')}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className={css.moreItem}
+            disabled={!canExport}
+            onClick={runExportAction({ kind: 'download', format: 'markdown' })}
+          >
+            <span className={css.moreItemIcon}><DownloadIcon size={14} /></span>
+            <span className={css.moreItemLabel}>{t('exportDownloadMarkdown')}</span>
+          </button>
+          <div className={css.moreSeparator} aria-hidden="true" />
+          <button
+            type="button"
+            role="menuitem"
+            className={css.moreItem}
+            disabled={!canExport}
+            onClick={runExportAction({ kind: 'copy', format: 'mermaid' })}
+          >
+            <span className={css.moreItemIcon}><CopyIcon size={14} /></span>
+            <span className={css.moreItemLabel}>{t('exportCopyMermaid')}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className={css.moreItem}
+            disabled={!canExport}
+            onClick={runExportAction({ kind: 'download', format: 'svg' })}
+          >
+            <span className={css.moreItemIcon}><DownloadIcon size={14} /></span>
+            <span className={css.moreItemLabel}>{t('exportDownloadSvg')}</span>
           </button>
         </MenuSurface>
       ), document.body)}

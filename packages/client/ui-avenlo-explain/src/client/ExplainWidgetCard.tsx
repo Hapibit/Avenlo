@@ -33,6 +33,11 @@ import {
 import type { ExplainComposerTarget, ExplainRuntimeError, ExplainSendResult } from './bridge.ts'
 import type { ExplainChatCallStage } from './explain-definition.ts'
 import css from './ExplainWidgetCard.module.css'
+import {
+  canExportExplainWidgetHtml,
+  copyExplainWidgetSource,
+  downloadStandaloneExplainHtml,
+} from './export-standalone.ts'
 import { explainFramePool } from './frame-pool.ts'
 import type { ExplainFrameLruPool } from './frame-pool.ts'
 import {
@@ -70,6 +75,8 @@ export const EXPLAIN_DISTILL_GRAPH_EVENT = 'avenlo-explain:distill-graph'
 
 /** Browser event emitted when a pending distillation prompt is handled, dismissed, or superseded. */
 export const EXPLAIN_DISTILL_GRAPH_CLEAR_EVENT = 'avenlo-explain:distill-graph-clear'
+
+const TRANSIENT_RECEIPT_MS = 3500
 
 const TEACHING_STYLE_OPTIONS: readonly { readonly style: ExplainTeachingStyle; readonly key: ExplainUiKey }[] = [
   { style: 'balanced', key: 'teachingStyleBalanced' },
@@ -433,6 +440,14 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
   const lastStateAtRef = useRef(-Infinity)
   const pendingStateValRef = useRef<string | null>(null)
   const stateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const transientReceiptTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const clearTransientReceiptTimer = useCallback((): void => {
+    if (transientReceiptTimerRef.current !== null) {
+      clearTimeout(transientReceiptTimerRef.current)
+      transientReceiptTimerRef.current = null
+    }
+  }, [])
 
   const latestDraftRef = useRef<{ readonly draft: string; readonly phase?: string }>({ draft: '' })
   const latestActionsRef = useRef({ inputActions, resolveConversationTarget, onReaction })
@@ -556,11 +571,13 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
     setInlineAskError(null)
     setStyleReplayOffer(null)
     setTeachingStyleBusy(false)
+    clearTransientReceiptTimer()
     teachingStyleSeqRef.current += 1
     return () => {
+      clearTransientReceiptTimer()
       notifyDistillCleared(sessionId)
     }
-  }, [sessionId, callId, notifyDistillCleared])
+  }, [sessionId, callId, notifyDistillCleared, clearTransientReceiptTimer])
 
   const poolKey = `${String(sessionId)}:${callId}`
   const frameToken = `${callId}:${String(resetNonce)}`
@@ -613,8 +630,9 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
       clearTimeout(stateTimerRef.current)
       stateTimerRef.current = null
     }
+    clearTransientReceiptTimer()
     pool.release(poolKey)
-  }, [pool, poolKey])
+  }, [pool, poolKey, clearTransientReceiptTimer])
 
   useEffect(() => {
     void frameToken
@@ -1007,6 +1025,7 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
     setMeasuredHeight(null)
     setOverflowClipped(false)
     setLiveState('')
+    clearTransientReceiptTimer()
     setFooterReceipt(null)
     setStyleReplayOffer(null)
     setPendingSend(null)
@@ -1345,7 +1364,50 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
     }
   }
 
+  const hasExportableHtml = canExportExplainWidgetHtml(settledMeta.html)
+
+  const showTransientReceipt = (receiptKey: ExplainUiKey): void => {
+    clearTransientReceiptTimer()
+    setFooterReceipt(receiptKey)
+    transientReceiptTimerRef.current = setTimeout(() => {
+      transientReceiptTimerRef.current = null
+      setFooterReceipt(prev => (prev === receiptKey ? null : prev))
+    }, TRANSIENT_RECEIPT_MS)
+  }
+
+  const handleExportStandaloneHtml = (): void => {
+    if (!hasExportableHtml) return
+    const outcome = downloadStandaloneExplainHtml({
+      title: settledMeta.title,
+      html: settledMeta.html,
+      theme: latestThemeRef.current,
+    })
+    showTransientReceipt(outcome.status === 'downloaded' ? 'receiptExportHtml' : 'receiptExportFailed')
+  }
+
+  const handleCopyWidgetSource = async (): Promise<void> => {
+    if (!hasExportableHtml) return
+    const isStillCurrent = createCurrentCardGuard(sessionId, callId)
+    const outcome = await copyExplainWidgetSource(settledMeta.html)
+    if (!isStillCurrent()) return
+    showTransientReceipt(outcome.status === 'copied' ? 'receiptCopySource' : 'receiptCopyFailed')
+  }
+
   const devMenuItems: readonly MenuEntry[] = [
+    {
+      id: 'export-html',
+      label: t('exportStandaloneHtml'),
+      ...(hasExportableHtml ? {} : { disabled: true }),
+    },
+    {
+      id: 'copy-source',
+      label: t('copyWidgetSource'),
+      ...(hasExportableHtml ? {} : { disabled: true }),
+    },
+    {
+      type: 'separator',
+      id: 'export-sep',
+    },
     {
       id: 'source',
       label: showSource ? t('hideSource') : t('showSource'),
@@ -1752,10 +1814,19 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
             items={devMenuItems}
             onSelect={(id) => {
               setDevMenuOpen(false)
-              if (id === 'source') {
-                setShowSource(open => !open)
-              } else if (id === 'inspect') {
-                inspect?.()
+              switch (id) {
+                case 'export-html':
+                  handleExportStandaloneHtml()
+                  break
+                case 'copy-source':
+                  void handleCopyWidgetSource()
+                  break
+                case 'source':
+                  setShowSource(open => !open)
+                  break
+                case 'inspect':
+                  inspect?.()
+                  break
               }
             }}
             anchor={(

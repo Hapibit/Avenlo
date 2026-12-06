@@ -33,6 +33,20 @@ import type {
 } from './bridge.ts'
 import { EXPLAIN_CHAT_NODE_KIND, registerExplainConversationNode } from './explain-definition.ts'
 import type { ExplainChatCallStage, ExplainChatData } from './explain-definition.ts'
+import {
+  buildExplainExportFilename,
+  buildStandaloneExplainHtml,
+  canExportExplainWidgetHtml,
+  copyExplainWidgetSource,
+  DEFAULT_EXPLAIN_EXPORT_FILENAME,
+  downloadStandaloneExplainHtml,
+  MAX_EXPLAIN_EXPORT_STEM_CHARS,
+} from './export-standalone.ts'
+import type {
+  BuildStandaloneExplainHtmlOptions,
+  ExplainCopySourceOutcome,
+  ExplainExportOutcome,
+} from './export-standalone.ts'
 import { ExplainToolRow } from './ExplainToolRow.tsx'
 import type { ExplainToolRowProps } from './ExplainToolRow.tsx'
 import {
@@ -129,13 +143,19 @@ declare module '@deepseek-ai/dsh-api-session-controller/client' {
 
 export {
   applyPromptToSessionDraft,
+  buildExplainExportFilename,
   buildExplainFixPrompt,
   buildExplainFrameDoc,
   buildExplainShellDoc,
   buildExplainThemeTokens,
+  buildStandaloneExplainHtml,
+  canExportExplainWidgetHtml,
   clampFrameHeight,
+  copyExplainWidgetSource,
   createExplainThemeMessage,
+  DEFAULT_EXPLAIN_EXPORT_FILENAME,
   DEFAULT_FRAME_HEIGHT_PX,
+  downloadStandaloneExplainHtml,
   en,
   EXPLAIN_DISTILL_GRAPH_CLEAR_EVENT,
   EXPLAIN_DISTILL_GRAPH_EVENT,
@@ -163,6 +183,7 @@ export {
   MAX_EXPLAIN_ERROR_MESSAGE_CHARS,
   MAX_EXPLAIN_ERROR_REPORTS,
   MAX_EXPLAIN_ERROR_STACK_CHARS,
+  MAX_EXPLAIN_EXPORT_STEM_CHARS,
   MAX_EXPLAIN_PROMPT_CHARS,
   MAX_EXPLAIN_REACTION_DETAIL_CHARS,
   MAX_EXPLAIN_REACTION_TOPIC_CHARS,
@@ -185,11 +206,14 @@ export {
 export type {
   BuildExplainFrameDocOptions,
   BuildExplainShellDocOptions,
+  BuildStandaloneExplainHtmlOptions,
   ExplainCardInjected,
   ExplainChatCallStage,
   ExplainChatData,
   ExplainChatNodeCardProps,
   ExplainComposerTarget,
+  ExplainCopySourceOutcome,
+  ExplainExportOutcome,
   ExplainFramePoolEntry,
   ExplainFrameSyncPatch,
   ExplainFrameTouchOptions,

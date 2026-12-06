@@ -1,5 +1,12 @@
-import { readFile } from 'node:fs/promises'
-import { describe, expect, it, vi } from 'vitest'
+import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { HostConnectionService } from '@deepseek-ai/dsh-client-connection'
+import type { PeerId, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
+import type { Workspace, WorkspaceId } from '@deepseek-ai/dsh-workspace'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import {
   DEFAULT_LOCAL_EMBEDDING_DISCOVERY_TIMEOUT_MS,
   DEFAULT_LOCAL_EMBEDDING_TARGETS,
@@ -9,6 +16,7 @@ import {
 } from '../src/index.ts'
 import type { LocalEmbeddingDiscoveryFetch, LocalEmbeddingProbeTarget } from '../src/index.ts'
 import { resolveLocalEmbeddingConfig } from '../src/local-embedding.ts'
+import * as raglitePlugin from '../src/raglite.ts'
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
@@ -453,5 +461,106 @@ describe('local embedding loopback auto-discovery', () => {
     const sourceText = await readFile(new URL('../src/local-embedding-discovery.ts', import.meta.url), 'utf8')
     expect(sourceText).not.toContain('pluginState')
     expect(sourceText).not.toContain('dsh-plugin-state')
+  })
+
+  it('exposes Owner-only @Remote discoverLocalEmbeddings and rejects non-owner principals before probing', async () => {
+    const base = await realpath(await mkdtemp(join(tmpdir(), 'avenlo-embed-remote-')))
+    const ctx = new Context()
+    onTestFinished(async () => {
+      await ctx.fiber.dispose()
+      vi.restoreAllMocks()
+      vi.unstubAllEnvs()
+      await rm(base, { recursive: true, force: true })
+    })
+    vi.stubEnv('DSH_HOME', join(base, 'home'))
+    ctx.provide('workspaceRegistry', {
+      list: (): Workspace[] => [],
+      get: (_id: WorkspaceId) => undefined,
+    } as Context['workspaceRegistry'])
+    await ctx.plugin((scope) => {
+      new HostConnectionService(scope, [], {} as ConstructorParameters<typeof HostConnectionService>[2])
+    }).await()
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    await ctx.plugin(raglitePlugin, { embeddingMode: 'lexical' }).await()
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url === 'http://127.0.0.1:11434/api/tags') {
+        return jsonResponse({
+          models: [
+            { name: 'qwen3:8b' },
+            { name: 'nomic-embed-text:latest' },
+          ],
+        })
+      }
+      if (url === 'http://127.0.0.1:1234/v1/models') {
+        return jsonResponse({
+          object: 'list',
+          data: [{ id: 'llama-3.2-3b-instruct' }],
+        })
+      }
+      throw new Error(`Unexpected URL: ${url}`)
+    })
+
+    const makeInvocation = (principalKind: 'owner' | 'guest'): RemoteInvocation => {
+      const sig = new AbortController().signal
+      return {
+        request: { namespace: 'avenloKnowledge', method: 'discoverLocalEmbeddings', args: {} },
+        service: 'avenloKnowledgeUi',
+        peer: {
+          id: `embed-discovery-${principalKind}` as PeerId,
+          ctx,
+          principal: principalKind === 'owner' ? { kind: 'owner' } : ({ kind: 'guest' } as never),
+          interactions: 'none',
+          signal: sig,
+          dispose: async () => {},
+        },
+        signal: sig,
+        uplink: <In>(): AsyncIterable<In> => ({
+          [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
+        }),
+      }
+    }
+
+    const ownerUi = ctx.extend({ invocation: makeInvocation('owner') }).avenloKnowledgeUi
+    const guestUi = ctx.extend({ invocation: makeInvocation('guest') }).avenloKnowledgeUi
+
+    await expect(
+      guestUi.discoverLocalEmbeddings(AbortSignal.timeout(5_000)),
+    ).rejects.toThrow(/拥有者/u)
+    expect(fetchSpy).not.toHaveBeenCalled()
+
+    const aborted = new AbortController()
+    aborted.abort(new Error('cancelled-before-start'))
+    await expect(
+      ownerUi.discoverLocalEmbeddings(aborted.signal),
+    ).rejects.toThrow('cancelled-before-start')
+    expect(fetchSpy).not.toHaveBeenCalled()
+
+    const outcomes = await ownerUi.discoverLocalEmbeddings(AbortSignal.timeout(5_000))
+    expect(fetchSpy).toHaveBeenCalledTimes(2)
+    expect(outcomes).toEqual([
+      {
+        status: 'ready',
+        runtime: 'ollama',
+        baseUrl: 'http://127.0.0.1:11434',
+        endpoint: 'http://127.0.0.1:11434/v1/embeddings',
+        models: [
+          {
+            runtime: 'ollama',
+            endpoint: 'http://127.0.0.1:11434/v1/embeddings',
+            model: 'nomic-embed-text:latest',
+            displayName: 'nomic-embed-text:latest (Ollama)',
+          },
+        ],
+      },
+      {
+        status: 'reachable-no-embedding-model',
+        runtime: 'lmstudio',
+        baseUrl: 'http://127.0.0.1:1234',
+        endpoint: 'http://127.0.0.1:1234/v1/embeddings',
+        discoveredModels: ['llama-3.2-3b-instruct'],
+      },
+    ])
   })
 })

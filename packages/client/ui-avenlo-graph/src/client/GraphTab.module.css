@@ -588,6 +588,11 @@
   --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
 }
 
+.exportMenu {
+  width: max-content;
+  min-width: 224px;
+}
+
 .moreSeparator {
   height: 0.5px;
   margin: 3px 2px;

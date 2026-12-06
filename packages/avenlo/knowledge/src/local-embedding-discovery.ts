@@ -5,53 +5,20 @@
  */
 
 import { resolveLocalEmbeddingConfig } from './local-embedding.ts'
+import type {
+  LocalEmbeddingCandidate,
+  LocalEmbeddingProbeOutcome,
+  LocalEmbeddingRuntimeKind,
+} from './types.ts'
 
-/** Supported loopback local embedding runtime protocols. */
-export type LocalEmbeddingRuntimeKind = 'ollama' | 'lmstudio' | 'openai-compatible'
-
-/** Ready embedding endpoint and model candidate validated for local vector retrieval. */
-export interface LocalEmbeddingCandidate {
-  /** Local server protocol that exposed this model. */
-  readonly runtime: LocalEmbeddingRuntimeKind
-  /** Normalized loopback `/v1/embeddings` URL validated via `resolveLocalEmbeddingConfig`. */
-  readonly endpoint: string
-  /** Exact trimmed model identifier advertised by the local server. */
-  readonly model: string
-  /** Human-readable label combining the model identifier and runtime name. */
-  readonly displayName: string
-}
-
-/** Probe result for a reachable runtime that advertises at least one embedding model. */
-export interface LocalEmbeddingProbeReady {
-  readonly status: 'ready'
-  readonly runtime: LocalEmbeddingRuntimeKind
-  readonly baseUrl: string
-  readonly endpoint: string
-  readonly models: readonly LocalEmbeddingCandidate[]
-}
-
-/** Probe result for a reachable runtime whose advertised models include no recognized embedding model. */
-export interface LocalEmbeddingProbeNoEmbeddingModel {
-  readonly status: 'reachable-no-embedding-model'
-  readonly runtime: LocalEmbeddingRuntimeKind
-  readonly baseUrl: string
-  readonly endpoint: string
-  readonly discoveredModels: readonly string[]
-}
-
-/** Probe result for an unreachable, timed-out, HTTP-error, or protocol-incompatible target. */
-export interface LocalEmbeddingProbeUnreachable {
-  readonly status: 'unreachable'
-  readonly runtime: LocalEmbeddingRuntimeKind
-  readonly baseUrl: string
-  readonly reason: string
-}
-
-/** Discriminated outcome of probing one loopback local embedding runtime target. */
-export type LocalEmbeddingProbeOutcome =
-  | LocalEmbeddingProbeReady
-  | LocalEmbeddingProbeNoEmbeddingModel
-  | LocalEmbeddingProbeUnreachable
+export type {
+  LocalEmbeddingCandidate,
+  LocalEmbeddingProbeNoEmbeddingModel,
+  LocalEmbeddingProbeOutcome,
+  LocalEmbeddingProbeReady,
+  LocalEmbeddingProbeUnreachable,
+  LocalEmbeddingRuntimeKind,
+} from './types.ts'
 
 /** Loopback server target probed during local embedding auto-discovery. */
 export interface LocalEmbeddingProbeTarget {

@@ -48,6 +48,19 @@ const FAILURE_REASON_LABEL: Record<NonNullable<KnowledgeOcrInspectionResult['fai
   engine_init_failed: 'ocrFailureEngineInit',
 }
 
+type OcrRuntimeAvailability = 'custom' | 'bundled' | 'lite-unbundled' | 'unknown'
+
+function resolveOcrRuntimeAvailability(
+  configured: boolean,
+  ocrStatus: KnowledgeLocalPdfOcrStatus | null,
+): OcrRuntimeAvailability {
+  if (configured) return 'custom'
+  if (ocrStatus === null) return 'unknown'
+  if (ocrStatus.bundledAvailable) return 'bundled'
+  if (ocrStatus.source === 'none') return 'lite-unbundled'
+  return 'unknown'
+}
+
 /** Injected OCR form actions, state selector hook, optional diagnostic RPC, and localized translator. */
 export type KnowledgeOcrSettingsProps = PropsLocale<typeof NS> & {
   /** Staged form actions bound to `localPdfOcr`. */
@@ -113,7 +126,8 @@ export function KnowledgeOcrSettings({
 
   const runtimeTrimmed = state.runtimeDirectory.text.trim()
   const modelTrimmed = state.modelDirectory.text.trim()
-  const bundledReady = !state.configured && ocrStatus?.bundledAvailable === true
+  const availability = resolveOcrRuntimeAvailability(state.configured, ocrStatus)
+  const bundledReady = availability === 'bundled'
   const allowBundledDiagnose = bundledReady
     && runtimeTrimmed === ''
     && modelTrimmed === ''
@@ -289,6 +303,9 @@ export function KnowledgeOcrSettings({
             </>
           ) : (
             <>
+              {availability === 'lite-unbundled' && (
+                <p role="note" className={css.callout}>{t('ocrLiteUnbundledHint')}</p>
+              )}
               {fieldsNode}
               {diagnosticsNode}
               {state.incomplete && <p className={css.error} role="status">{t('ocrIncomplete')}</p>}
@@ -297,7 +314,9 @@ export function KnowledgeOcrSettings({
                   <Button variant="outline" size="sm" onClick={ocr.discard}>{t('ocrDiscard')}</Button>
                 </div>
               )}
-              <p className={css.callout}>{t(bundledReady ? 'ocrBundledHint' : 'ocrHelpHint')}</p>
+              <p className={availability === 'lite-unbundled' ? css.hint : css.callout}>
+                {t(bundledReady ? 'ocrBundledHint' : 'ocrHelpHint')}
+              </p>
             </>
           )}
         </div>

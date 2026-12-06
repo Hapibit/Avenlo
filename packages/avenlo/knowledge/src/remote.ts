@@ -14,6 +14,7 @@ import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typer
 import { realpathNormalize, WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import type { WorkspaceKnowledgeAccess, WorkspaceKnowledgeAccessManager } from './access.ts'
 import { emitKnowledgeRevisionChanged } from './events.ts'
+import { discoverLocalEmbeddingEndpoints } from './local-embedding-discovery.ts'
 import {
   inspectLocalPdfOcr as inspectLocalPdfOcrDirectories,
   resolveBundledLocalPdfOcrPaths,
@@ -29,6 +30,7 @@ import type {
   KnowledgeStatus,
   KnowledgeSyncSummary,
   KnowledgeUploadResult,
+  LocalEmbeddingProbeOutcome,
   RagflowConnectionState,
   RagflowRuntimeStatus,
   WorkspaceLibraryBinding,
@@ -512,6 +514,19 @@ export class KnowledgeUiRemote extends TypertRemoteService {
     const combined = this.control(signal)
     if (this.ragflow?.runtime !== undefined) return this.ragflow.runtime.stop(combined)
     return UNAVAILABLE_RAGFLOW_RUNTIME_STATUS
+  }
+
+  /**
+   * Probe loopback Ollama and LM Studio endpoints for ready local embedding models.
+   * @param signal - Request cancellation signal.
+   * @returns Per-target probe outcomes in default target order.
+   */
+  @Remote
+  async discoverLocalEmbeddings(signal: AbortSignal): Promise<readonly LocalEmbeddingProbeOutcome[]> {
+    const combined = this.control(signal)
+    const { outcomes } = await discoverLocalEmbeddingEndpoints({ signal: combined })
+    combined.throwIfAborted()
+    return outcomes
   }
 
   /**

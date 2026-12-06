@@ -251,6 +251,13 @@ function registerKnowledgeUi(innerCtx: Context): void {
       searchWorkspaceIndex,
       uploadWorkspaceFile,
       renderOriginal,
+      discoverLocalEmbeddings: (signal) => {
+        const discover = remoteApi.discoverLocalEmbeddings
+        if (typeof discover !== 'function') {
+          return Promise.resolve([])
+        }
+        return unwrapKnowledgeRemote(discover(signal))
+      },
       localPdfOcrStatus: (signal) => {
         const readStatus = remoteApi.localPdfOcrStatus
         if (typeof readStatus !== 'function') {

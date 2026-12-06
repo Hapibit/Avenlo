@@ -100,6 +100,28 @@ export function SubgraphAddIcon(props: IconProps): React.JSX.Element {
   )
 }
 
+/** Export menu trigger icon (upward tray arrow). */
+export function ExportIcon(props: IconProps): React.JSX.Element {
+  return (
+    <Svg {...props}>
+      <path d="M12 3v12" />
+      <path d="m7 8 5-5 5 5" />
+      <path d="M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4" />
+    </Svg>
+  )
+}
+
+/** File download action icon (downward tray arrow). */
+export function DownloadIcon(props: IconProps): React.JSX.Element {
+  return (
+    <Svg {...props}>
+      <path d="M12 3v12" />
+      <path d="m7 10 5 5 5-5" />
+      <path d="M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4" />
+    </Svg>
+  )
+}
+
 export function MoreIcon(props: IconProps): React.JSX.Element {
   return (
     <Svg {...props}>

@@ -12,8 +12,25 @@ import type { CompanionEditDrafts, CompanionHumanActions, CompanionPageView, Com
 import { CompanionSummary } from './CompanionSummary.tsx'
 import { HomeCard, HomeChoices, HomeField } from './HomeCard.tsx'
 import { zh, type NS, type MemoryKey } from './locales.ts'
+import {
+  COMPANION_CARD_MAX_BYTES,
+  buildCompanionCardFilename,
+  parseCompanionPersonaCard,
+  serializeCompanionPersonaCard,
+  type CompanionPersonaCardParseErrorReason,
+} from './companion-card.ts'
+import { downloadTextFile, readUploadedTextFile } from './ui-helpers.ts'
 import css from './MemoryEntry.module.css'
 import settings from './CompanionSettings.module.css'
+
+const CARD_ERROR_KEYS: Readonly<Record<CompanionPersonaCardParseErrorReason, MemoryKey>> = {
+  'too-large': 'personaCardErrorTooLarge',
+  'invalid-json': 'personaCardErrorInvalidJson',
+  'invalid-kind': 'personaCardErrorInvalidKind',
+  'unsupported-version': 'personaCardErrorUnsupportedVersion',
+  'invalid-identity': 'personaCardErrorInvalidIdentity',
+  'invalid-style': 'personaCardErrorInvalidStyle',
+}
 
 type Base = CompanionPersonaBase
 type Props = CompanionPageView & { t: PropsLocale<typeof NS>['t']
@@ -322,6 +339,7 @@ export function CompanionSettings({
         words: preset.style.swearWords.join('、'),
       },
     }))
+    setImportedCardName(null)
     setError(null)
     setFeedback(null)
     setConfirm(null)
@@ -338,6 +356,13 @@ export function CompanionSettings({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<{ title: string; detail: string } | null>(null)
   const [feedback, setFeedback] = useState<MemoryKey | null>(null)
+  const [importedCardName, setImportedCardName] = useState<string | null>(null)
+  const cardFileInputRef = useRef<HTMLInputElement | null>(null)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
   const [growthStatus, setGrowthStatus] = useState<
     ({ kind: 'done' } & GrowthEvolutionResult) | { kind: 'failed'; detail: string } | null
   >(null)
@@ -460,6 +485,7 @@ export function CompanionSettings({
       setPendingBase(personaBaseOf(outcome.value.persona))
       setDrafts(previous => ({ ...previous, identity: null, style: null }))
       setBaseline(personaBaseOf(outcome.value.persona))
+      setImportedCardName(null)
       setConfirm(null)
       setConfirmRestoreBaseline(false)
       setFeedback(draftsOpen ? 'baselineRestoredDraftsCleared' : 'baselineRestored')
@@ -510,6 +536,73 @@ export function CompanionSettings({
   }
   const playfulnessValue = normalizePlayfulness(style)
   const proactivityValue = normalizeProactivity(style)
+  const exportPersonaCard = () => {
+    setError(null)
+    setFeedback(null)
+    try {
+      const exportName = identity.name.trim() || committed.name
+      const exportStyle: CompanionStyle = {
+        ...style,
+        playfulness: playfulnessValue,
+        proactivity: proactivityValue,
+        sass: sassFromPlayfulness(playfulnessValue),
+        swearWords: parsedWords,
+      }
+      const json = serializeCompanionPersonaCard(
+        { name: exportName, description: identity.description },
+        exportStyle,
+      )
+      downloadTextFile(buildCompanionCardFilename(exportName), json, 'application/json;charset=utf-8')
+      setFeedback('personaCardExported')
+    } catch {
+      setError({ title: t('personaCardExportFailed'), detail: t('personaCardExportFailed') })
+    }
+  }
+  const importPersonaCardFile = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const input = event.currentTarget
+    const file = input.files?.[0]
+    input.value = ''
+    if (file === undefined) return
+    setError(null)
+    setFeedback(null)
+    setConfirm(null)
+    if (file.size > COMPANION_CARD_MAX_BYTES) {
+      setImportedCardName(null)
+      setError({ title: t('personaCardImportFailed'), detail: t('personaCardErrorTooLarge') })
+      return
+    }
+    let rawText: string
+    try {
+      rawText = await readUploadedTextFile(file)
+    } catch {
+      if (!mountedRef.current) return
+      setImportedCardName(null)
+      setError({ title: t('personaCardImportFailed'), detail: t('personaCardErrorReadFailed') })
+      return
+    }
+    if (!mountedRef.current) return
+    const parsed = parseCompanionPersonaCard(rawText)
+    if (!parsed.ok) {
+      setImportedCardName(null)
+      setError({ title: t('personaCardImportFailed'), detail: t(CARD_ERROR_KEYS[parsed.reason]) })
+      return
+    }
+    const { card } = parsed
+    setDrafts(previous => ({
+      ...previous,
+      identity: {
+        expected: previous.identity?.expected ?? committed,
+        value: { name: card.identity.name, description: card.identity.description },
+      },
+      style: {
+        expected: previous.style?.expected ?? committed,
+        value: structuredClone(card.style),
+        words: card.style.swearWords.join('、'),
+      },
+    }))
+    setImportedCardName(card.identity.name)
+  }
+  const showImportedCardNotice = importedCardName !== null && (identityDraft !== null || styleDraft !== null)
   const savedSilent: unknown = persona.silent
   const isSilent = typeof savedSilent === 'boolean' ? savedSilent : current.silent
   const setSilent = actions?.setSilent
@@ -538,7 +631,39 @@ export function CompanionSettings({
 
     <div className={settings.studioGrid} data-single={hasRightRail ? undefined : 'true'}>
       <div className={settings.studioMain}>
-        {actions?.savePersona !== undefined && <HomeCard title={t('archetypeSectionTitle')} className={settings.editorCard ?? ''}>
+        {actions?.savePersona !== undefined && <HomeCard
+          title={t('archetypeSectionTitle')}
+          className={settings.editorCard ?? ''}
+          extra={<div className={settings.cardPortabilityActions}>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={!available}
+              title={t('personaCardExportHint')}
+              onClick={exportPersonaCard}
+            >
+              {t('personaCardExport')}
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={!available}
+              title={t('personaCardImportHint')}
+              onClick={() => { cardFileInputRef.current?.click() }}
+            >
+              {t('personaCardImport')}
+            </Button>
+            <input
+              ref={cardFileInputRef}
+              className={settings.hiddenFileInput}
+              type="file"
+              accept=".json,application/json"
+              tabIndex={-1}
+              aria-label={t('personaCardImportInputAria')}
+              onChange={(event) => { void importPersonaCardFile(event) }}
+            />
+          </div>}
+        >
           <div className={settings.archetypeBody}>
             <p className={settings.cardHint}>{t('archetypeSectionHint')}</p>
             <div className={settings.archetypeGrid} role="group" aria-label={t('archetypeSectionTitle')}>
@@ -558,7 +683,11 @@ export function CompanionSettings({
                 </button>
               })}
             </div>
-            {matchedDraftArchetype !== undefined && (
+            {showImportedCardNotice ? (
+              <p className={settings.archetypeFeedback} role="status">
+                {t('personaCardImportedStatus', { name: importedCardName })}
+              </p>
+            ) : matchedDraftArchetype !== undefined && (
               <p className={settings.archetypeFeedback} role="status">
                 {t('archetypeAppliedStatus', { name: t(matchedDraftArchetype.labelKey) })}
               </p>
