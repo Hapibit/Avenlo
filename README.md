@@ -15,6 +15,8 @@
 [从源码构建](#从源码构建) ·
 [架构文档](docs/subsystems/avenlo-services.zh.md)
 
+简体中文 | [English](README.en.md)
+
 <br />
 
 <a href="https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Launch-Promo.mp4">

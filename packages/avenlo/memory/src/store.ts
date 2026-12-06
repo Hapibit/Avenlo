@@ -15,19 +15,35 @@ import { CueBuffer } from './cues.ts'
 import { factDependency, memoryValidity, historySources, forgetAffected } from './validity.ts'
 import { inferMemoryMetadata, isProjectMemoryText, isStudyMemoryText } from './confirmation-policy.ts'
 import { advanceFsrsState, classifyTransferability, computeStudyReviewUrgency, createInitialFsrsState, extractDeterministicSlotKey, isFsrsTrackedStudyRecord } from './fsrs.ts'
-import { appendMemoryOpAndHead, computeEffectClosureHash, computeVersionCausalClosure, readCommitHead, scopeKeyOf, type MemoryCommitHead, type MemoryOpEntry } from './ops-log.ts'
+import { appendMemoryOpAndHead, computeVersionCausalClosure, readCommitHead, scopeKeyOf, type MemoryCommitHead, type MemoryOpEntry } from './ops-log.ts'
 import { computeBodySha256, computeCardRelativePath, scanLocalCardEdits, syncMaterializedCards, type MemoryCardEditDiff, type MemoryCardScanReport, type WorkspaceAnchorIdentity } from './memory-cards.ts'
 import { createRuntimeVectorCache, MemoryRuntimeDb, type SubagentProposalRecord } from './runtime-db.ts'
 import { applyRetrievalFeedback, defaultMemoHarnessState, parseMemoHarnessState, type MemoHarnessState, type RetrievalFeedbackEvent } from './retrieval-harness.ts'
 import { sanitizeEvidenceRefs } from './subagent-bridge.ts'
 import { refuseDeniedWrite } from './authority.ts'
-import { audit, canonicalFact, contentRevision, defaultScope, includesPlan, isTemporaryMemory, literal as normalized, needsSensitiveConfirmation, refuseSecrets, sameFact, visible as inScope } from './evolution.ts'
+import { audit, canonicalFact, contentRevision, defaultScope, literal as normalized, needsSensitiveConfirmation, refuseSecrets, sameFact, visible as inScope } from './evolution.ts'
 import type { MemoryDocument, RecentDocument } from './durable.ts'
-import type { MemoryDraft, MemoryId, MemoryProposal, MemoryRecord, MemoryReview, MemoryDecision, ApprovalRecord, RecentNote, RecentNoteInput, MemoryLimits, MemoryRecallOutcome, RecentWriter, MemoryCategory, MemoryScope, MemoryView, MemoryWriteResult, MemoryRevertResult, MemoryEvolutionView, MemoryOwnerCommand, MemoryOwnerPlan, MemoryOwnerResult, MemoryOwnerFilter, MemoryOverview, MemorySource, MemorySessionSource, MemoryOwnerQuery, MemoryLedgerReport, MemoryCue, MemoryCueStatus, MemoryPetDigestItem, MemoryPetDigestOptions, MemoryDomain, MemoryKind, MemoryMastery, MemoryTrustTier, MemoryIndexEntry } from './types.ts'
-
-function isSessionSource(src: MemorySource): src is MemorySessionSource {
-  return src.kind === undefined || src.kind === 'session'
-}
+import type { MemoryDraft, MemoryId, MemoryProposal, MemoryRecord, MemoryReview, MemoryDecision, ApprovalRecord, RecentNote, RecentNoteInput, MemoryLimits, MemoryRecallOutcome, RecentWriter, MemoryCategory, MemoryScope, MemoryView, MemoryWriteResult, MemoryRevertResult, MemoryEvolutionView, MemoryOwnerCommand, MemoryOwnerPlan, MemoryOwnerResult, MemoryOwnerFilter, MemoryOverview, MemorySource, MemoryOwnerQuery, MemoryLedgerReport, MemoryCue, MemoryCueStatus, MemoryPetDigestItem, MemoryPetDigestOptions, MemoryDomain, MemoryKind, MemoryMastery, MemoryTrustTier, MemoryIndexEntry } from './types.ts'
+import {
+  applyEvolution,
+  boundedText,
+  closureRootsOf,
+  computeDraftEffectClosureHash,
+  computeEbbinghausScore,
+  conflictsWith,
+  effectiveRecordDomain,
+  hasExpiredActiveRecord,
+  invalidate,
+  isSessionSource,
+  ledgerIssues,
+  requireFound,
+  resolveEvolution,
+  sameObservedEvent,
+  uniqueIds,
+  validPreferenceUpdate,
+  validateReferences,
+} from './store-evolution.ts'
+export { computeEbbinghausScore } from './store-evolution.ts'
 
 const TRUST_RANK: Readonly<Record<MemoryTrustTier, number>> = {
   T0_OWNER: 3,
@@ -121,11 +137,6 @@ function sameSource(first: MemorySource, second: MemorySource): boolean {
   if (!isSessionSource(first) || !isSessionSource(second)) return false
   return first.sessionId === second.sessionId && first.seqs.some(seq => second.seqs.includes(seq))
 }
-function sameObservedEvent(first: MemorySource, second: MemorySource): boolean {
-  if (!isSessionSource(first) || !isSessionSource(second)) return false
-  if (first.nature !== 'observed' || second.nature !== 'observed' || first.sessionId !== second.sessionId) return false
-  return isDeepStrictEqual(first.seqs.slice(-3), second.seqs.slice(-3))
-}
 
 function stripUsage(document: MemoryDocument) {
   return {
@@ -160,32 +171,6 @@ function mergeUsage(next: MemoryDocument, current: MemoryDocument): MemoryDocume
   return next
 }
 
-function uniqueIds(input: MemoryId | readonly MemoryId[]): [MemoryId, ...MemoryId[]] {
-  const values = typeof input === 'string' ? [input] : [...input]
-  const [first, ...rest] = values
-  if (first === undefined || values.length > 64 || new Set(values).size !== values.length) throw new Error('memory: expected 1–64 distinct ids')
-  return [first, ...rest]
-}
-
-function requireFound<T>(value: T | undefined, message: string): T {
-  if (value === undefined) throw new Error(message)
-  return value
-}
-
-function effectiveRecordDomain(record: {
-  readonly domain?: MemoryDomain | undefined
-  readonly text: string
-  readonly scope?: MemoryScope | undefined
-  readonly source: Pick<MemoryProposal['source'], 'detail'>
-}): MemoryDomain {
-  if (record.domain !== undefined) return record.domain
-  if (record.scope?.kind === 'workspace') return 'project'
-  const combined = `${record.text}\n${record.source.detail}`
-  if (isStudyMemoryText(combined)) return 'study'
-  if (isProjectMemoryText(combined)) return 'project'
-  return 'daily'
-}
-
 function validSearchQuery(query: unknown): boolean {
   if (query === null || typeof query !== 'object') return false
   const { text, source, category, historyStatus, domain, mastery, filePath } = query as Record<string, unknown>
@@ -195,285 +180,6 @@ function validSearchQuery(query: unknown): boolean {
     && ['all', 'daily', 'project', 'study'].some(value => value === (domain ?? 'all'))
     && ['all', 'active', 'weak', 'reviewing', 'mastered', 'resolved'].some(value => value === (mastery ?? 'all'))
     && (filePath === undefined || (typeof filePath === 'string' && filePath.length <= 256))
-}
-
-function validPreferenceUpdate(update: unknown): boolean {
-  if (update === null || typeof update !== 'object') return false
-  const { pinned, importance } = update as Record<string, unknown>
-  return (pinned !== undefined || importance !== undefined)
-    && Object.keys(update).every(key => key === 'pinned' || key === 'importance')
-    && (pinned === undefined || typeof pinned === 'boolean')
-}
-function hasExpiredActiveRecord(document: MemoryDocument, now = Date.now()): boolean {
-  return document.records.some(
-    row => row.status === 'active' && row.expiresAt !== undefined && Date.parse(row.expiresAt) <= now,
-  )
-}
-
-function ebbinghausHalfLifeDays(record: MemoryRecord): number {
-  if (record.expiresAt !== undefined || isTemporaryMemory(record.text, record.expiresAt)) {
-    return 7
-  }
-  if (record.category === 'shared_experience') {
-    return 30
-  }
-  return 90
-}
-
-function isInvariantRecord(record: MemoryRecord): boolean {
-  return record.kind === 'feedback'
-    || record.domain === 'project'
-    || record.domain === 'study'
-    || record.kind === 'decision'
-    || record.kind === 'convention'
-    || record.kind === 'pitfall'
-    || record.kind === 'mistake'
-    || record.kind === 'weak_concept'
-    || record.kind === 'template'
-}
-
-/**
- * 计算 0-Token 艾宾浩斯时间衰减与使用频次强化系数；置顶条目及工程/学习/行为纠偏不变量豁免时钟衰减。
- * @param record - 待评分的长期记忆记录。
- * @param pinned - 是否被用户置顶。
- * @param now - 当前时间戳（毫秒）。
- * @returns 用于上下文重排的正数保持率权重。
- */
-export function computeEbbinghausScore(record: MemoryRecord, pinned: boolean, now = Date.now()): number {
-  const anchorMs = Date.parse(record.lastUsedAt || record.createdAt)
-  const deltaDays = Number.isFinite(anchorMs) ? Math.max(0, (now - anchorMs) / 86_400_000) : 0
-  const decay = (pinned || isInvariantRecord(record)) ? 1 : Math.exp(-deltaDays / ebbinghausHalfLifeDays(record))
-  const useFactor = 1 + 0.3 * Math.log1p(Math.max(0, record.useCount))
-  const experienceBoost = record.category === 'shared_experience' ? 1.2 : 1
-  return decay * useFactor * experienceBoost
-}
-function boundedText(text: string, bytes: number, field: string): void {
-  if (text.trim().length === 0 || Buffer.byteLength(text) > bytes) {
-    throw new Error(`memory: ${field} exceeds UTF-8 byte limit or is empty`)
-  }
-}
-function validateReferences(document: MemoryDocument, proposal: MemoryProposal): void {
-  const active = memoryValidity(document)
-  if (proposal.replaces !== undefined && !active(proposal.replaces)) throw new Error('memory: replacement is no longer active')
-  for (const id of proposal.derivedFrom ?? []) if (!active(id)) throw new Error('memory: derived source is no longer active')
-  if (proposal.replaces !== undefined) {
-    const root = requireFound(document.records.find(row => row.id === proposal.replaces), 'memory: replacement is no longer active').factId
-    const dependsOnOldFact = factDependency(document, root)
-    if ((proposal.derivedFrom ?? []).some(id => dependsOnOldFact(id))) throw new Error('memory: replacement cannot depend on the fact it would invalidate')
-  }
-}
-function closureRootsOf(draft: Pick<MemoryDraft, 'replaces' | 'merge' | 'conflictPeerIds'>): MemoryId[] {
-  const roots: MemoryId[] = []
-  if (draft.merge !== undefined) roots.push(...draft.merge)
-  if (draft.replaces !== undefined) roots.push(draft.replaces)
-  if (draft.conflictPeerIds !== undefined) roots.push(...draft.conflictPeerIds)
-  return [...new Set(roots)]
-}
-
-function computeDraftEffectClosureHash(
-  document: Pick<MemoryDocument, 'records'>,
-  proposal: Pick<MemoryProposal, 'category' | 'text' | 'replaces' | 'merge' | 'derivedFrom' | 'domain' | 'kind' | 'slotKey'>,
-  scope: MemoryScope,
-  directTargetIds?: readonly MemoryId[],
-): string {
-  const roots = directTargetIds !== undefined
-    ? uniqueIds(directTargetIds)
-    : proposal.merge !== undefined
-      ? uniqueIds(proposal.merge)
-      : proposal.replaces === undefined
-        ? []
-        : [proposal.replaces]
-  const closureIds = new Set<string>()
-  for (const rootId of roots) {
-    const target = document.records.find(row => row.id === rootId)
-    if (target === undefined) {
-      closureIds.add(`missing:${rootId}`)
-      continue
-    }
-    closureIds.add(`${target.status}:${target.id}`)
-    const depends = factDependency(document, target.factId)
-    for (const row of document.records) {
-      if (row.status === 'active' && depends(row.id)) {
-        closureIds.add(`active:${row.id}`)
-      }
-    }
-  }
-  return computeEffectClosureHash(proposal, scope, [...closureIds])
-}
-
-function invalidate(document: MemoryDocument, id: MemoryId, replacement?: MemoryId): void {
-  const target = document.records.find(row => row.id === id)
-  if (target === undefined) throw new Error('memory: unknown fact')
-  const affected = factDependency(document, target.factId)
-  for (const row of document.records) {
-    if (!affected(row.id)) continue
-    if (replacement !== undefined && row.factId === target.factId) {
-      if (row.status === 'active') { row.status = 'superseded'; row.supersededBy = replacement }
-    } else {
-      row.status = row.factId === target.factId ? 'deleted' : 'invalidated'
-      row.invalidatedBy = replacement ?? id
-    }
-  }
-}
-
-function duplicateIdIssues(ids: readonly string[], label: string, issues: string[]): void {
-  const counts = new Map<string, number>()
-  for (const id of ids) counts.set(id, (counts.get(id) ?? 0) + 1)
-  for (const [id, count] of counts) if (count > 1) issues.push(`${label} ID 重复：${id}（${count} 次）`)
-}
-
-// 只读核对记录之间的引用与状态语义；不补齐、修复或重排账本。
-function ledgerIssues(document: MemoryDocument): string[] {
-  const issues: string[] = []
-  duplicateIdIssues(document.records.map(row => row.id), '记录', issues)
-  duplicateIdIssues(document.drafts.map(row => row.id), '草稿', issues)
-  duplicateIdIssues(document.evolutions.map(row => row.id), '演化', issues)
-  const records = new Set(document.records.map(row => row.id))
-  const evolutions = new Set(document.evolutions.map(row => row.id))
-  for (const evolution of document.evolutions) {
-    for (const id of evolution.oldIds) if (!records.has(id)) issues.push(`演化 ${evolution.id} 的 oldIds 引用了不存在的记录：${id}`)
-    for (const id of evolution.newIds) if (!records.has(id)) issues.push(`演化 ${evolution.id} 的 newIds 引用了不存在的记录：${id}`)
-    for (const guard of evolution.guards) if (!records.has(guard.id)) issues.push(`演化 ${evolution.id} 的 guards 引用了不存在的记录：${guard.id}`)
-    if (evolution.undoOf !== undefined && !evolutions.has(evolution.undoOf)) issues.push(`演化 ${evolution.id} 的 undoOf 指向不存在的演化：${evolution.undoOf}`)
-  }
-  for (const row of document.records) {
-    if (row.status !== 'active') continue
-    if (row.supersededBy !== undefined) issues.push(`active 记录 ${row.id} 带有 supersededBy 标记：${row.supersededBy}`)
-    if (row.invalidatedBy !== undefined) issues.push(`active 记录 ${row.id} 带有 invalidatedBy 标记：${row.invalidatedBy}`)
-  }
-  return issues
-}
-
-// 先解析完整演化目标，再选择立即提交或保存草稿；批准不重新猜测用户没看到的目标。
-function resolveEvolution(
-  document: MemoryDocument, input: MemoryProposal, scope: MemoryScope, view?: MemoryView, owner = false,
-): MemoryProposal {
-  if (input.replaces !== undefined || input.merge !== undefined) return { ...input, scope }
-  const active = memoryValidity(document)
-  const inputDomain = effectiveRecordDomain({ domain: input.domain, text: input.text, scope, source: input.source })
-  const inputSlot = input.slotKey ?? extractDeterministicSlotKey(input.text, inputDomain, input.kind)
-  const targets = document.records.filter(row => active(row.id) && row.category === input.category && (owner || inScope(row.scope, view))
-    && isDeepStrictEqual(row.scope, scope) && row.expiresAt === input.expiresAt
-    && (
-      sameFact(input.text, row)
-      || includesPlan(input.text, row)
-      || (
-        inputSlot !== undefined
-        && (row.slotKey ?? extractDeterministicSlotKey(row.text, effectiveRecordDomain(row), row.kind)) === inputSlot
-      )
-    )).map(row => row.id)
-  return {
-    ...input,
-    scope,
-    ...(inputSlot === undefined ? {} : { slotKey: inputSlot }),
-    ...(targets.length > 1 ? { merge: targets } : targets[0] === undefined ? {} : { replaces: targets[0] }),
-  }
-}
-
-function conflictsWith(
-  record: MemoryRecord, input: Pick<MemoryProposal, 'text' | 'category' | 'source' | 'slotKey' | 'domain' | 'kind'>, scope: MemoryScope,
-  view?: MemoryView, overlap?: (first: MemoryScope, second: MemoryScope) => boolean,
-): boolean {
-  const inputDomain = effectiveRecordDomain({ domain: input.domain, text: input.text, scope, source: input.source })
-  const inputSlot = input.slotKey ?? extractDeterministicSlotKey(input.text, inputDomain, input.kind)
-  const recordSlot = record.slotKey ?? extractDeterministicSlotKey(record.text, effectiveRecordDomain(record), record.kind)
-  const slotMatch = inputSlot !== undefined && recordSlot !== undefined && inputSlot === recordSlot
-  if (record.category !== input.category || !(
-    canonicalFact(record.text) === canonicalFact(input.text)
-    || sameFact(input.text, record)
-    || includesPlan(input.text, record)
-    || slotMatch
-  )) return false
-  if (isSessionSource(record.source) && record.source.nature === 'observed'
-    && isSessionSource(input.source) && input.source.nature === 'observed'
-    && !sameObservedEvent(record.source, input.source)) return false
-  const coVisible = isDeepStrictEqual(record.scope, scope)
-    || record.scope.kind === 'global' || scope.kind === 'global'
-    || (view !== undefined && inScope(record.scope, view) && inScope(scope, view))
-    || (record.scope.kind !== scope.kind && overlap !== undefined && overlap(record.scope, scope))
-  return coVisible
-}
-
-// 默认写入与谨慎批准共用同一次失效、历史及审计提交；scope/目标在锁内重验。
-function applyEvolution(
-  document: MemoryDocument, draft: MemoryDraft, approvedBy: string, view?: MemoryView, owner = false,
-  overlap?: (first: MemoryScope, second: MemoryScope) => boolean,
-): MemoryRecord {
-  validateReferences(document, draft)
-  const scope = draft.scope ?? { kind: 'global' }
-  if (!owner && !inScope(scope, view)) throw new Error('memory: 提交时草稿不再属于当前可见范围。')
-  const targets = draft.merge === undefined ? draft.replaces === undefined ? [] : [draft.replaces] : uniqueIds(draft.merge)
-  if (draft.merge !== undefined && (targets.length < 2 || draft.replaces !== undefined)) throw new Error('memory: invalid merge targets')
-  const active = memoryValidity(document)
-  const dependencies = [...targets, ...draft.derivedFrom ?? []]
-  if (dependencies.some((id) => {
-    const row = document.records.find(row => row.id === id)
-    return row === undefined || !active(id) || (!owner && !inScope(row.scope, view))
-  })) throw new Error('memory: 演化目标已失效或当前不可见。')
-  for (const parentId of draft.derivedFrom ?? []) {
-    const parent = document.records.find(row => row.id === parentId)
-    if (parent !== undefined && scope.kind === 'workspace' && parent.scope.kind === 'session') {
-      throw new Error('memory: session 派生不能扩散到 workspace。')
-    }
-  }
-  const roots = targets.map(id => requireFound(document.records.find(row => row.id === id), 'memory: 演化目标已失效或当前不可见。').factId)
-  if ((draft.derivedFrom ?? []).some(id => roots.some(root => factDependency(document, root)(id)))) throw new Error('memory: replacement cannot depend on a merged fact')
-  const affected = roots.map(root => factDependency(document, root))
-  const before = structuredClone(document.records.filter(row => active(row.id) && affected.some(depends => depends(row.id))))
-  const invalidated = new Set(before.map(row => row.id))
-  const conflictingRows = document.records.filter(
-    row => active(row.id) && !invalidated.has(row.id) && conflictsWith(row, draft, scope, view, overlap),
-  )
-  if (conflictingRows.length > 0) {
-    const visibleConflicts = conflictingRows
-      .filter(row => owner || inScope(row.scope, view))
-      .slice(0, 5)
-      .map(row => ({
-        id: row.id,
-        scope: row.scope.kind,
-        text: row.text.slice(0, 120),
-      }))
-    const detail = visibleConflicts.length > 0
-      ? ` conflicts=${JSON.stringify(visibleConflicts)} 下一步建议：若用户持久改变该事实，请调用 avenlo_memory_correct 并传入 replaces 对应 id；若仅本轮临时状态，请勿覆盖长期记忆。`
-      : ''
-    throw new Error(`memory: 当前现状或本批结果存在冲突，请重新选择或创建草稿。${detail}`)
-  }
-  const nowIso = new Date(Date.now()).toISOString()
-  for (const target of targets) {
-    invalidate(document, target, draft.id)
-    const oldRow = document.records.find(row => row.id === target)
-    if (oldRow !== undefined && oldRow.validTo === undefined) oldRow.validTo = nowIso
-  }
-  const draftDomain = effectiveRecordDomain({ domain: draft.domain, text: draft.text, scope, source: draft.source })
-  const slotKey = draft.slotKey ?? extractDeterministicSlotKey(draft.text, draftDomain, draft.kind)
-  const transferability = draft.transferability ?? classifyTransferability({
-    text: draft.text,
-    ...(draft.kind === undefined ? {} : { kind: draft.kind }),
-  })
-  const needsInitialFsrs = draft.fsrs === undefined && isFsrsTrackedStudyRecord({
-    ...(draft.domain === undefined ? {} : { domain: draft.domain }),
-    ...(draft.kind === undefined ? {} : { kind: draft.kind }),
-    ...(draft.mastery === undefined ? {} : { mastery: draft.mastery }),
-  })
-  const record: MemoryRecord = {
-    ...structuredClone(draft),
-    scope,
-    lastUsedAt: nowIso,
-    useCount: 0,
-    factId: roots[0] ?? draft.id,
-    status: 'active',
-    approvedBy,
-    validFrom: draft.createdAt || nowIso,
-    bodySha256: computeBodySha256(draft.text),
-    ...(slotKey === undefined ? {} : { slotKey }),
-    transferability,
-    ...(needsInitialFsrs ? { fsrs: createInitialFsrsState(nowIso, draft.mastery === 'weak') } : {}),
-    ...(targets[0] === undefined ? {} : { replaces: targets[0], historyFrom: targets }),
-  }
-  record.bodyRef = computeCardRelativePath(record)
-  document.records.push(record)
-  if (before.length > 0) audit(document, targets.length > 1 ? 'merge' : 'replace', before, [record], `${targets.length > 1 ? '合并' : '更正'}为：${record.text}`)
-  return record
 }
 
 /** 进程内唯一拥有者使用的文件存储，不向 Cordis 暴露读写服务。 */

@@ -1,0 +1,155 @@
+name: Release Desktop (Windows x64)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      ocr_mode:
+        description: 'Bundled offline scanned-PDF OCR mode (full includes CPU OCR + models; lite omits bundled OCR)'
+        type: choice
+        options:
+          - full
+          - lite
+        default: full
+        required: true
+      release_tag:
+        description: 'Optional GitHub Release tag (e.g. v1.0.0) to attach the built .exe and SHA256SUMS.txt'
+        type: string
+        default: ''
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DSH_TELEMETRY_DISABLED: '1'
+
+jobs:
+  package-win-x64:
+    name: Package Windows x64 (${{ inputs.ocr_mode || 'full' }})
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Reads pinned pnpm@11.28.5 from package.json packageManager.
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Seed unsigned Windows packaging config
+        run: |
+          $envPath = 'apps/desktop/.env.windows'
+          if (-not (Test-Path $envPath)) {
+            @(
+              'DSH_DESKTOP_APP_ID=com.avenlo.desktop'
+              'DSH_DESKTOP_AUTO_UPDATE_ENV=production'
+              'DSH_DESKTOP_MANDATORY_UPDATE_PROD_ORIGIN=https://github.com'
+            ) | Set-Content -Path $envPath -Encoding utf8
+          }
+
+      - name: Build unsigned Windows x64 installer
+        env:
+          AVENLO_BUNDLED_OCR: ${{ inputs.ocr_mode == 'lite' && '0' || '1' }}
+          DSH_DESKTOP_SKIP_BUNDLED_OCR: ${{ inputs.ocr_mode == 'lite' && '1' || '0' }}
+        run: |
+          pnpm run package:desktop:win:x64:unsigned
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage installer and compute SHA256SUMS.txt
+        env:
+          INPUT_OCR_MODE: ${{ inputs.ocr_mode || 'full' }}
+        run: |
+          $artifactDir = 'apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts'
+          $stagingDir = 'release-staging'
+          $ocrMode = if ($env:INPUT_OCR_MODE) { $env:INPUT_OCR_MODE } else { 'full' }
+
+          New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
+          $installers = @(Get-ChildItem -Path $artifactDir -File -Filter '*.exe' | Sort-Object Name)
+          if ($installers.Count -eq 0) {
+            throw "No .exe installer found under $artifactDir"
+          }
+
+          $checksumLines = @()
+          foreach ($exe in $installers) {
+            $destName = if ($ocrMode -eq 'lite') {
+              "$($exe.BaseName)-lite$($exe.Extension)"
+            } else {
+              $exe.Name
+            }
+            $destPath = Join-Path $stagingDir $destName
+            Copy-Item -Path $exe.FullName -Destination $destPath -Force
+            $hash = (Get-FileHash -Path $destPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            $checksumLines += "$hash  $destName"
+          }
+
+          $checksumPath = Join-Path (Resolve-Path $stagingDir).Path 'SHA256SUMS.txt'
+          [IO.File]::WriteAllText(
+            $checksumPath,
+            ($checksumLines -join "`n") + "`n",
+            [Text.UTF8Encoding]::new($false)
+          )
+          Get-Content -Path $checksumPath
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: avenlo-win-x64-${{ inputs.ocr_mode || 'full' }}-${{ github.run_id }}
+          path: release-staging/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Attach installer and SHA256SUMS.txt to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          $targetTag = if ($env:EVENT_NAME -eq 'push') {
+            $env:REF_NAME
+          } else {
+            $env:INPUT_RELEASE_TAG.Trim()
+          }
+          if ($targetTag -notmatch '^[A-Za-z0-9._-]+$') {
+            throw "Invalid release tag: '$targetTag'"
+          }
+
+          $uploadFiles = @(Get-ChildItem -Path 'release-staging' -File | ForEach-Object { $_.FullName })
+          if ($uploadFiles.Count -eq 0) {
+            throw 'No staged files found to upload'
+          }
+
+          gh release view $targetTag *> $null
+          if ($LASTEXITCODE -ne 0) {
+            if ($env:EVENT_NAME -eq 'push') {
+              gh release create $targetTag --title "Avenlo $targetTag" --generate-notes
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } else {
+              throw "GitHub Release '$targetTag' does not exist; create it first or push a v* tag."
+            }
+          }
+
+          gh release upload $targetTag @uploadFiles --clobber
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

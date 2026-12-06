@@ -86,3 +86,22 @@ export { registerKnowledgeTools } from './tools.ts'
 export { KnowledgeUiRemote, UNAVAILABLE_RAGFLOW_RUNTIME_STATUS } from './remote.ts'
 export { emitKnowledgeRevisionChanged } from './events.ts'
 export type { KnowledgeRevisionChangedPayload } from './events.ts'
+export {
+  DEFAULT_LOCAL_EMBEDDING_DISCOVERY_TIMEOUT_MS,
+  DEFAULT_LOCAL_EMBEDDING_TARGETS,
+  discoverLocalEmbeddingEndpoints,
+  isLikelyEmbeddingModel,
+  rankEmbeddingModels,
+} from './local-embedding-discovery.ts'
+export type {
+  DiscoverLocalEmbeddingOptions,
+  LocalEmbeddingCandidate,
+  LocalEmbeddingDiscoveryFetch,
+  LocalEmbeddingDiscoveryResult,
+  LocalEmbeddingProbeNoEmbeddingModel,
+  LocalEmbeddingProbeOutcome,
+  LocalEmbeddingProbeReady,
+  LocalEmbeddingProbeTarget,
+  LocalEmbeddingProbeUnreachable,
+  LocalEmbeddingRuntimeKind,
+} from './local-embedding-discovery.ts'
