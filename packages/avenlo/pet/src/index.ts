@@ -81,8 +81,26 @@ export {
   PetFileOrganizer,
   classifySniffedFile,
   defaultPetWarehouseDir,
+  isRestrictedOrganizerPath,
   sniffLocalFile,
 } from './file-organizer.ts'
+export {
+  MAX_ORGANIZE_USER_RULES,
+  applyOrganizeUserRules,
+  matchesOrganizeExclusion,
+  normalizeOrganizeUserRules,
+  sanitizeCategoryName,
+} from './file-organizer-rules.ts'
+export type {
+  NormalizedOrganizeUserRules,
+  OrganizeKeywordRule,
+  OrganizeUserRuleMatch,
+  PetOrganizePreviewItem,
+  PetOrganizePreviewMoveItem,
+  PetOrganizePreviewSkipItem,
+  PetOrganizeSkipReason,
+  PetOrganizeUserRules,
+} from './file-organizer-rules.ts'
 export { PetUiRemote } from './remote.ts'
 export { extractPetChatReplyText } from './store.ts'
 export { applyMoodLabel, isValidVibePreset, proactiveChatSettings, setVibePreset } from './state.ts'

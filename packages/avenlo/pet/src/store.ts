@@ -11,7 +11,6 @@ import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import type { Session, SessionEvent, UserMessage } from '@deepseek-ai/dsh-session'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { PetAssets } from './assets.ts'
-import { stripToolCallMarkup } from './ephemeral-chat.ts'
 import { PlaybackStore } from './playback.ts'
 import { resolveLimits } from './config.ts'
 import {
@@ -19,11 +18,8 @@ import {
   automaticWhisperSettings,
   buildStartupGreeting,
   desktopInteractionSettings,
-  isValidVibePreset,
-  normalizeVoiceHotkey,
   object,
   parseState,
-  proactiveChatSettings,
   pruneSurfacedDigestIds,
   startupGreetingSettings,
   text,
@@ -36,12 +32,37 @@ import { backupFormat1, initialCollection, LEGACY_PET_ID, parseCollection, parse
 import type { PetCollectionRead, PetCollectionState } from './collection.ts'
 import type { ValidatedAppearance } from './appearance.ts'
 import type {
-  PetAsset, PetBubbleAction, PetBubbleCapsule, PetCatalog, PetChatReplyView, PetCollectionView, PetCommandId,
-  PetCustomAppearance, PetDesktopInteractionConfig, PetId, PetImportFile, PetLimits, PetProactiveChatConfig,
+  PetAsset, PetCatalog, PetChatReplyView, PetCollectionView, PetCommandId,
+  PetCustomAppearance, PetDesktopInteractionConfig, PetId, PetImportFile, PetLimits,
   PetUpdate, PetVibePreset, PetView, PetWhisperView, PlaybackOutcome, PlaybackRecord, PlaybackReport,
 } from './types.ts'
+import {
+  BLOCKED_CHAT_REPLY_TEXT,
+  assertPetCollectionBudget,
+  assertPetViewBudget,
+  assertPetWriteBudget,
+  buildCollectionSummary,
+  buildPetCatalog,
+  extractAssistantTextFromBlocks,
+  extractPetChatReplyText,
+  extractWhisperAssistantOutput,
+  fitPetWorkBudget,
+  hasAsciiControl,
+  isValidWhisperOutputText,
+  mergeProactiveProfile,
+  normalizeSilentNoticePayload,
+  projectPublicAppearance,
+  pushBoundedWhisperLine,
+  resolveChatTurnEndReplyText,
+  sliceRecentWhisperLines,
+  validateProactiveSettingsPatch,
+  type PetSilentNoticeOptions,
+  type ProactiveSettingsPatch,
+} from './store-text-helpers.ts'
 import { arbitrateWork, arbitrateWorkSessions, WORK_TERMINAL_KEEP_MS, type PetWorkEntry, type PetWorkState } from './work.ts'
 import { hasRecentWhisper, isRepeatedWhisper, parseWhisperOutput } from './whisper-output.ts'
+
+export { extractPetChatReplyText } from './store-text-helpers.ts'
 
 /** 以已验证的常驻形象登记阶段 1，保留独立的成长开关与形象修订。 */
 function initializeStandingStage(state: PetState, appearance: Pick<ValidatedAppearance, 'id' | 'version'>): PetState {
@@ -125,148 +146,6 @@ const stateReadRetryMs = [25, 50, 100] as const
 const transientReadErrors = new Set(['EACCES', 'EAGAIN', 'EBUSY', 'EMFILE', 'ENFILE', 'ENOENT', 'EPERM'])
 /** 本地点击/轮换动作不归属任何会话；工具动作仍携带调用它的真实根会话。 */
 export const PET_OWNER_SESSION = brandString<SessionId>('avenlo-pet-owner')
-
-// 拒绝 ASCII 控制字符，防止异常文件名或形态标识写入持久层。
-function hasAsciiControl(value: string): boolean {
-  for (const ch of value) {
-    const code = ch.codePointAt(0) ?? 0
-    if (code <= 0x1f || code === 0x7f) return true
-  }
-  return false
-}
-
-const SPOKEN_TAG_RE = /<spoken>([\s\S]*?)<\/spoken>/i
-const CODE_FENCE_RE = /```[\s\S]*?```/g
-
-function sanitizeReplyText(value: string, keepNewlines: boolean): string {
-  let out = ''
-  for (const ch of value) {
-    const code = ch.codePointAt(0) ?? 0
-    if (code === 0x0d) continue
-    if (keepNewlines && code === 0x0a) {
-      out += '\n'
-    } else if (code <= 0x1f || code === 0x7f) {
-      out += ' '
-    } else {
-      out += ch
-    }
-  }
-  return out
-}
-
-function truncateCodePoints(value: string, maxPoints: number): string {
-  const points = Array.from(value)
-  if (points.length <= maxPoints) return value
-  return `${points.slice(0, Math.max(1, maxPoints - 1)).join('').trimEnd()}…`
-}
-
-const SILENT_NOTICE_MAX_CHARS = 140
-const SILENT_NOTICE_MAX_BYTES = 512
-
-function fitSilentNoticeText(
-  value: string,
-  maxChars = SILENT_NOTICE_MAX_CHARS,
-  maxBytes = SILENT_NOTICE_MAX_BYTES,
-): string {
-  const points = Array.from(value)
-  if (points.length <= maxChars && Buffer.byteLength(value) <= maxBytes) return value
-  const capped = points.slice(0, Math.max(1, maxChars - 1))
-  while (capped.length > 0 && Buffer.byteLength(`${capped.join('').trimEnd()}…`) > maxBytes) {
-    capped.pop()
-  }
-  return capped.length === 0 ? '…' : `${capped.join('').trimEnd()}…`
-}
-
-/**
- * Extract a concise pet quick-chat reply (`<= 140` code points): prefers `<spoken>...</spoken>`
- * when present, otherwise strips code fences and markdown to take the first 1–2 plain sentences.
- * @param raw - Raw assistant reply text.
- * @returns Concise display-ready reply string, or `undefined` when empty or skipped.
- */
-export function extractPetChatReplyText(raw: string): string | undefined {
-  if (typeof raw !== 'string') return undefined
-  const cleanSource = stripToolCallMarkup(raw)
-  if (!cleanSource) return undefined
-  const spokenMatch = SPOKEN_TAG_RE.exec(cleanSource)
-  const spokenBody = spokenMatch?.[1]
-  if (spokenBody !== undefined) {
-    const cleaned = sanitizeReplyText(stripToolCallMarkup(spokenBody), false)
-      .replace(/<\/?spoken>/gi, ' ')
-      .replace(/\s+/g, ' ')
-      .trim()
-    if (cleaned && cleaned !== '[SKIP]') {
-      return truncateCodePoints(cleaned, 140)
-    }
-  }
-  const stripped = cleanSource
-    .replace(CODE_FENCE_RE, '\n')
-    .replace(/<\/?spoken>/gi, ' ')
-    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-    .replace(/^\s*(?:#{1,6}\s+|[-*+]\s+|\d+\.\s+|>\s*)/gm, '')
-    .replace(/[`*_~]+/g, '')
-  const lines = sanitizeReplyText(stripped, true)
-    .split(/\n+/)
-    .map(line => line.replace(/\s+/g, ' ').trim())
-    .filter(line => line.length > 0 && line !== '[SKIP]')
-  const sentences: string[] = []
-  for (const line of lines) {
-    const parts = line.match(/[^。！？!?；;]+[。！？!?；;]?/g) ?? [line]
-    for (const part of parts) {
-      const trimmed = part.trim()
-      if (trimmed.length > 0 && trimmed !== '[SKIP]') sentences.push(trimmed)
-    }
-  }
-  const first = sentences[0]
-  if (first === undefined) return undefined
-  let combined = truncateCodePoints(first, 140)
-  const second = sentences[1]
-  if (second !== undefined && Array.from(first).length <= 140) {
-    const joiner = /[。！？!?；;：:]$/.test(first) ? '' : '。'
-    const spacer = /^[A-Za-z0-9]/.test(second) ? ' ' : ''
-    const candidate = `${first}${joiner}${spacer}${second}`
-    if (Array.from(candidate).length <= 140) {
-      combined = candidate
-    }
-  }
-  return combined
-}
-
-function sanitizeBubbleActions(actions: readonly PetBubbleAction[] | undefined): PetBubbleAction[] | undefined {
-  if (actions === undefined) return undefined
-  if (!Array.isArray(actions) || actions.length > 3) return undefined
-  const entries = actions as readonly unknown[]
-  if (entries.length === 0) return []
-  const validated: PetBubbleAction[] = []
-  for (const rawItem of entries) {
-    if (typeof rawItem !== 'object' || rawItem === null) return undefined
-    const item = rawItem as Record<string, unknown>
-    const id = typeof item.id === 'string' ? item.id.trim() : ''
-    const label = typeof item.label === 'string' ? item.label.trim() : ''
-    if (!id || id.length > 64 || hasAsciiControl(id)) return undefined
-    if (!label || label.length > 32 || hasAsciiControl(label)) return undefined
-    const rawSession = item.sessionId
-    if (rawSession !== undefined && typeof rawSession !== 'string') return undefined
-    const sessionId = rawSession === undefined ? undefined : rawSession.trim()
-    if (sessionId !== undefined && (!sessionId || sessionId.length > 128 || hasAsciiControl(sessionId))) {
-      return undefined
-    }
-    const rawDraft = item.draft
-    if (rawDraft !== undefined && typeof rawDraft !== 'string') return undefined
-    const draft = rawDraft === undefined ? undefined : rawDraft.trim()
-    if (draft !== undefined && (!draft || draft.length > 512 || hasAsciiControl(draft))) {
-      return undefined
-    }
-    validated.push({
-      id,
-      label,
-      ...(item.primary === true ? { primary: true } : {}),
-      ...(sessionId === undefined ? {} : { sessionId }),
-      ...(draft === undefined ? {} : { draft }),
-    })
-  }
-  return validated
-}
 
 /** 一个 Host 对应一个 Store；上一有效形态只在实际解码确认后替换，并维护桌宠运行时状态、动作队列与持久化存储。 */
 export class PetStore {
@@ -642,20 +521,14 @@ export class PetStore {
     if (queued !== undefined && isDeepStrictEqual(queued, request.message)) request.agent.inbox.remove(request.message.id)
   }
   private rememberWhisper(line: string, session?: Session): void {
-    const pushBounded = (list: string[]): void => {
-      const idx = list.indexOf(line)
-      if (idx >= 0) list.splice(idx, 1)
-      list.unshift(line)
-      if (list.length > 6) list.length = 6
-    }
-    pushBounded(this.recentWhispers)
+    pushBoundedWhisperLine(this.recentWhispers, line)
     if (session !== undefined) {
       let scoped = this.recentWhispersBySession.get(session)
       if (scoped === undefined) {
         scoped = []
         this.recentWhispersBySession.set(session, scoped)
       }
-      pushBounded(scoped)
+      pushBoundedWhisperLine(scoped, line)
     }
   }
   /**
@@ -664,7 +537,7 @@ export class PetStore {
    * @returns Read-only slice of recent whisper lines.
    */
   recentWhisperLines(limit = 6): readonly string[] {
-    return this.recentWhispers.slice(0, Math.max(0, Math.min(6, limit)))
+    return sliceRecentWhisperLines(this.recentWhispers, limit)
   }
   /**
    * Read the most recent published whisper lines scoped to a single Session.
@@ -674,7 +547,7 @@ export class PetStore {
    */
   recentWhisperLinesFor(session: Session, limit = 6): readonly string[] {
     const scoped = this.recentWhispersBySession.get(session) ?? []
-    return scoped.slice(0, Math.max(0, Math.min(6, limit)))
+    return sliceRecentWhisperLines(scoped, limit)
   }
   private clearNotice(runtime: PetRuntime): void {
     if (runtime.notice?.timer !== undefined) clearTimeout(runtime.notice.timer)
@@ -901,48 +774,15 @@ export class PetStore {
     sessionId: SessionId | null,
     noticeText: string,
     ttlMs = 6_000,
-    options?: {
-      noticeId?: string
-      actions?: readonly PetBubbleAction[]
-      priority?: 'normal' | 'interactive'
-      actionHint?: import('./types.ts').PetNoticeActionHint
-      imageName?: string
-      capsule?: PetBubbleCapsule
-      walkTarget?: { readonly x: number; readonly y: number }
-    },
+    options?: PetSilentNoticeOptions,
   ): boolean {
     if (this.disposed || this.closing) return false
-    const trimmed = noticeText.trim()
-    if (!trimmed || hasAsciiControl(trimmed)) return false
-    const boundedText = fitSilentNoticeText(trimmed)
-    const noticeId = options?.noticeId === undefined ? undefined : options.noticeId.trim()
-    if (noticeId !== undefined && (!noticeId || noticeId.length > 128 || hasAsciiControl(noticeId))) return false
-    const actions = sanitizeBubbleActions(options?.actions)
-    if (options?.actions !== undefined && actions === undefined) return false
-    const priority = options?.priority ?? (actions !== undefined && actions.length > 0 ? 'interactive' : undefined)
-    const actionHint = options?.actionHint
-    const imageName = typeof options?.imageName === 'string' && Object.hasOwn(MEME_DESCRIPTIONS, options.imageName)
-      ? options.imageName
-      : undefined
-    const rawCapsule: { tone?: unknown; label?: unknown } | undefined = options?.capsule
-    const capsule: PetBubbleCapsule | undefined = rawCapsule !== undefined
-      && (rawCapsule.tone === 'green' || rawCapsule.tone === 'dark')
-      && typeof rawCapsule.label === 'string'
-      && rawCapsule.label.trim().length > 0
-      && !hasAsciiControl(rawCapsule.label)
-      ? { tone: rawCapsule.tone, label: rawCapsule.label.trim().slice(0, 80) }
-      : undefined
-    const rawWalkTarget = options?.walkTarget
-    const walkTarget = rawWalkTarget !== undefined
-      && Number.isFinite(rawWalkTarget.x)
-      && Number.isFinite(rawWalkTarget.y)
-      ? { x: Math.round(rawWalkTarget.x), y: Math.round(rawWalkTarget.y) }
-      : undefined
-    const boundedTtl = Number.isFinite(ttlMs) ? Math.min(60_000, Math.max(500, Math.trunc(ttlMs))) : 6_000
+    const payload = normalizeSilentNoticePayload(noticeText, ttlMs, options)
+    if (payload === undefined) return false
     const now = Date.now()
-    const expiresAt = now + boundedTtl
+    const expiresAt = now + payload.ttlMs
     const targetSession = sessionId ?? PET_OWNER_SESSION
-    const requestId = noticeId ?? `notice-${randomUUID()}`
+    const requestId = payload.noticeId ?? `notice-${randomUUID()}`
     let projected = false
     for (const [petId, runtime] of this.runtimes) {
       if (!runtime.state.enabled || !runtime.ready || runtime.writing || runtime.whisper !== undefined) continue
@@ -953,16 +793,16 @@ export class PetStore {
           sessionId: targetSession,
           requestId,
           generation: runtime.generation,
-          text: boundedText,
+          text: payload.text,
           expiresAt,
           silentNotice: true,
-          ...(noticeId === undefined ? {} : { noticeId }),
-          ...(actions === undefined || actions.length === 0 ? {} : { actions }),
-          ...(priority === undefined ? {} : { priority }),
-          ...(actionHint === undefined ? {} : { actionHint }),
-          ...(imageName === undefined ? {} : { imageName }),
-          ...(capsule === undefined ? {} : { capsule }),
-          ...(walkTarget === undefined ? {} : { walkTarget }),
+          ...(payload.noticeId === undefined ? {} : { noticeId: payload.noticeId }),
+          ...(payload.actions === undefined ? {} : { actions: payload.actions }),
+          ...(payload.priority === undefined ? {} : { priority: payload.priority }),
+          ...(payload.actionHint === undefined ? {} : { actionHint: payload.actionHint }),
+          ...(payload.imageName === undefined ? {} : { imageName: payload.imageName }),
+          ...(payload.capsule === undefined ? {} : { capsule: payload.capsule }),
+          ...(payload.walkTarget === undefined ? {} : { walkTarget: payload.walkTarget }),
         } satisfies PetWhisperView,
         expiresAt,
       }
@@ -970,7 +810,7 @@ export class PetStore {
         if (runtime.notice !== notice) return
         runtime.notice = undefined
         this.changedWhisper(runtime)
-      }, boundedTtl)
+      }, payload.ttlMs)
       timer.unref()
       notice.timer = timer
       runtime.notice = notice
@@ -980,9 +820,9 @@ export class PetStore {
           listener({
             petId,
             sessionId: targetSession,
-            text: boundedText,
+            text: payload.text,
             at: now,
-            ...(noticeId === undefined ? {} : { noticeId }),
+            ...(payload.noticeId === undefined ? {} : { noticeId: payload.noticeId }),
           })
         } catch {
           process.emitWarning('pet: silent notice observer callback failed')
@@ -1273,11 +1113,7 @@ export class PetStore {
     }
     if (event.type === 'assistant/message') {
       if (state.activeTurn === undefined || event.data.turn !== state.activeTurn.turn) return
-      const joined = event.data.message.content
-        .filter(block => block.type === 'text')
-        .map(block => block.text)
-        .join('\n')
-        .trim()
+      const joined = extractAssistantTextFromBlocks(event.data.message.content)
       if (joined.length > 0) {
         state.activeTurn.assistantText = joined
       }
@@ -1321,7 +1157,7 @@ export class PetStore {
         if (event.data.reason.kind === 'blocked') {
           const blockedIds = drainTrackedForSession()
           if (blockedIds.length > 0) {
-            emitReplyIds(blockedIds, event.data.turn, '本轮消息未通过前置检查，点开主窗可查看详情或重试。')
+            emitReplyIds(blockedIds, event.data.turn, BLOCKED_CHAT_REPLY_TEXT)
           }
         }
         return
@@ -1332,29 +1168,12 @@ export class PetStore {
           state.pendingRequestIds.length = 0
           const blockedIds = drainTrackedForSession()
           if (blockedIds.length > 0) {
-            emitReplyIds(blockedIds, event.data.turn, '本轮消息未通过前置检查，点开主窗可查看详情或重试。')
+            emitReplyIds(blockedIds, event.data.turn, BLOCKED_CHAT_REPLY_TEXT)
           }
         }
         return
       }
-      let concise: string | undefined
-      if (event.data.reason.kind === 'completed') {
-        concise = active.assistantText === undefined
-          ? undefined
-          : extractPetChatReplyText(active.assistantText)
-        concise ??= '已处理完成，可在主窗查看详情。'
-      } else if (event.data.reason.kind === 'max-tokens') {
-        concise = active.assistantText === undefined
-          ? undefined
-          : extractPetChatReplyText(active.assistantText)
-        concise ??= '回复过长未写完，点开主窗可查看详情或继续。'
-      } else if (event.data.reason.kind === 'aborted') {
-        concise = '本轮思考已中断，随时可以再告诉我。'
-      } else if (event.data.reason.kind === 'blocked') {
-        concise = '本轮消息未通过前置检查，点开主窗可查看详情或重试。'
-      } else {
-        concise = '刚才回复没有完成，点开主窗可查看详情或重试。'
-      }
+      const concise = resolveChatTurnEndReplyText(event.data.reason.kind, active.assistantText)
       emitReplyIds(active.requestIds, event.data.turn, concise)
     }
   }
@@ -1449,17 +1268,15 @@ export class PetStore {
         state.inputs++
         state.matches ||= isDeepStrictEqual(event.data, request.message)
       } else if (event.type === 'assistant/message' && event.data.turn === state.turn) {
-        const blocks = event.data.message.content
-        const textResponse = blocks.every(block => block.type === 'text' || block.type === 'reasoning')
         // Reasoning is recorded by the Session but never copied into a pet bubble.
-        const output = textResponse ? blocks.filter(block => block.type === 'text').map(block => block.text).join('') : undefined
-        if (output !== undefined && Buffer.byteLength(output) <= 256) state.output = output
+        const output = extractWhisperAssistantOutput(event.data.message.content)
+        if (output !== undefined) state.output = output
         else delete state.output
       }
       if (event.type !== 'turn/end' || request.turn !== event.data.turn || state.turn !== event.data.turn) continue
       const { inputs, matches, output } = state
-      const validText = output !== undefined && output.trim() !== '' && !hasAsciiControl(output) && Buffer.byteLength(output) <= 256
-      if (event.data.reason.kind === 'completed' && inputs === 1 && matches && validText && request.expiresAt > Date.now()
+      if (event.data.reason.kind === 'completed' && inputs === 1 && matches && isValidWhisperOutputText(output)
+        && request.expiresAt > Date.now()
         && runtime.generation === request.generation && runtime.ready && runtime.state.enabled && !runtime.writing) {
         if (request.timer !== undefined) { clearTimeout(request.timer); delete request.timer }
         request.result = { petId, requestId: request.requestId, sessionId: session.id, messageId: request.message.id,
@@ -1470,58 +1287,20 @@ export class PetStore {
       this.changedWhisper(runtime)
     }
   }
-  private budgetBytes(view: PetView): number {
-    // 为同一命令后续合法回执保留全部字段与最大JSON转义量，不能先受理再因终态超预算拒绝。
-    const value: PetView = {
-      ...view, renderer: { generation: Number.MAX_SAFE_INTEGER, ready: false }, command: view.command === null ? null : {
-        ...view.command, status: 'cancelled', createdAt: Number.MAX_SAFE_INTEGER, updatedAt: Number.MAX_SAFE_INTEGER,
-        endedAt: Number.MAX_SAFE_INTEGER, cancelRequestedAt: Number.MAX_SAFE_INTEGER,
-        reason: '\\'.repeat(256), cancelReason: 'renderer-invalidated', rendererTerminalReported: false,
-      },
-    }
-    return Buffer.byteLength(JSON.stringify({ domain: 'avenlo-pet', scope: { kind: 'global' }, value }))
-  }
   private assertBudget(view: PetView): void {
-    if (this.budgetBytes(view) > this.limits.maxSnapshotBytes) throw new Error('pet: own domain byte limit')
+    assertPetViewBudget(view, this.limits.maxSnapshotBytes)
   }
   private assertWriteBudget(view: PetView, workEnabled: boolean): void {
-    this.assertBudget(view)
-    if (workEnabled) this.assertBudget({ ...view, work: { state: 'thinking', task: '…' } })
+    assertPetWriteBudget(view, workEnabled, this.limits.maxSnapshotBytes)
   }
   private fitWorkBudget(view: PetView): PetView {
-    if (this.budgetBytes(view) <= this.limits.maxSnapshotBytes) return view
-    if (view.workSessions !== undefined && view.workSessions.length > 0) {
-      for (let count = view.workSessions.length - 1; count >= 1; count--) {
-        const candidate: PetView = { ...view, workSessions: view.workSessions.slice(0, count) }
-        if (this.budgetBytes(candidate) <= this.limits.maxSnapshotBytes) return candidate
-      }
-      const { workSessions: _omitted, ...withoutSessions } = view
-      if (this.budgetBytes(withoutSessions) <= this.limits.maxSnapshotBytes) return withoutSessions
-      view = withoutSessions
-    }
-    const task = view.work.task
-    if (task === null) throw new Error('pet: work view byte limit')
-    const points = Array.from(task)
-    let low = 0, high = points.length, best: PetView | undefined
-    while (low <= high) {
-      const length = Math.floor((low + high) / 2)
-      const candidate: PetView = { ...view, work: { ...view.work, task: `${points.slice(0, length).join('')}…` } }
-      if (this.budgetBytes(candidate) <= this.limits.maxSnapshotBytes) { best = candidate; low = length + 1 }
-      else high = length - 1
-    }
-    if (best === undefined) throw new Error('pet: work view byte limit')
-    return best
+    return fitPetWorkBudget(view, this.limits.maxSnapshotBytes)
   }
   private assertCollectionBudget(collection: PetCollectionState): void {
-    const value = this.collectionSummary(collection)
-    if (Buffer.byteLength(JSON.stringify({ domain: 'avenlo-pet', scope: { kind: 'global' }, value })) > this.limits.maxSnapshotBytes) throw new Error('pet: collection domain byte limit')
+    assertPetCollectionBudget(this.collectionSummary(collection), this.limits.maxSnapshotBytes)
   }
   private publicAppearance(appearance: ValidatedAppearance, revision: number, metadata = false): NonNullable<PetView['appearance']> {
-    return {
-      id: appearance.id, version: appearance.version, revision,
-      actions: appearance.actions.map(({ name, role, pool, category }) => ({ name, role,
-        ...(metadata ? { pool } : {}), ...(metadata && category !== undefined ? { category } : {}) })),
-    }
+    return projectPublicAppearance(appearance, revision, metadata)
   }
   /**
    * Read the view addressed by the legacy single-pet entry point.
@@ -1613,11 +1392,7 @@ export class PetStore {
     return this.locked(signal, () => this.collectionSummary(this.collection))
   }
   private collectionSummary(collection: PetCollectionState): PetCollectionView {
-    return { revision: collection.revision, pets: Object.entries(collection.pets).map(([id, pet]) => ({
-      petId: parsePetId(id), revision: pet.revision, name: pet.profile.name, enabled: pet.enabled,
-      appearance: pet.appearance === null ? null : { ...pet.appearance },
-      placement: { ...pet.placement }, growth: { enabled: pet.growth.enabled, currentStageId: pet.growth.currentStageId },
-    })) }
+    return buildCollectionSummary(collection)
   }
   /**
    * 按模板创建独立状态，引用同一已确认素材；旧成长事件与运行态不复制。
@@ -2093,46 +1868,12 @@ export class PetStore {
    * @returns Updated `PetView`.
    */
   async updateProactiveSettings(
-    request: {
-      petId?: PetId | string
-      enabled?: boolean
-      vibePreset?: PetVibePreset
-      ambientSightEnabled?: boolean
-      dailyMaxTurns?: number
-      dailyMaxTokens?: number
-      voiceEnabled?: boolean
-      voiceHotkey?: string
-      desktopInteraction?: Partial<PetDesktopInteractionConfig>
-    },
+    request: ProactiveSettingsPatch,
     signal: AbortSignal,
   ): Promise<PetView> {
     this.live()
     signal.throwIfAborted()
-    if (request.vibePreset !== undefined && !isValidVibePreset(request.vibePreset)) {
-      throw new Error('pet: invalid proactive vibe preset')
-    }
-    if (request.voiceEnabled !== undefined && typeof request.voiceEnabled !== 'boolean') {
-      throw new Error('pet: invalid proactive voiceEnabled')
-    }
-    const rawWarehouseDir = request.desktopInteraction?.warehouseDir
-    if (rawWarehouseDir !== undefined) {
-      if (typeof rawWarehouseDir !== 'string' || hasAsciiControl(rawWarehouseDir) || Buffer.byteLength(rawWarehouseDir) > 512) {
-        throw new Error('pet: invalid organizer warehouseDir')
-      }
-    }
-    const normalizedHotkey = request.voiceHotkey === undefined ? undefined : normalizeVoiceHotkey(request.voiceHotkey)
-    if (
-      request.dailyMaxTurns !== undefined
-      && (!Number.isSafeInteger(request.dailyMaxTurns) || request.dailyMaxTurns < 0 || request.dailyMaxTurns > 100)
-    ) {
-      throw new Error('pet: invalid proactive dailyMaxTurns')
-    }
-    if (
-      request.dailyMaxTokens !== undefined
-      && (!Number.isSafeInteger(request.dailyMaxTokens) || request.dailyMaxTokens < 0 || request.dailyMaxTokens > 100_000)
-    ) {
-      throw new Error('pet: invalid proactive dailyMaxTokens')
-    }
+    const normalizedHotkey = validateProactiveSettingsPatch(request)
     return this.locked(signal, async (collection) => {
       const targetId = request.petId !== undefined
         ? parsePetId(request.petId)
@@ -2148,52 +1889,7 @@ export class PetStore {
       if (current === undefined || runtime === undefined) throw new Error('pet: unknown or removed pet')
       if (runtime.pending) throw new Error('pet: pending appearance confirmation')
 
-      const baseProactive = proactiveChatSettings(current.profile)
-      const nextVibe = request.vibePreset ?? baseProactive.vibePreset
-      const nextEnabled = request.enabled !== undefined
-        ? request.enabled
-        : nextVibe === 'focus-silent'
-          ? false
-          : baseProactive.vibePreset === 'focus-silent' && request.vibePreset !== undefined
-            ? true
-            : baseProactive.enabled
-      const nextVoiceEnabled = nextVibe === 'focus-silent'
-        ? false
-        : request.voiceEnabled !== undefined
-          ? request.voiceEnabled
-          : baseProactive.vibePreset === 'focus-silent' && request.vibePreset !== undefined
-            ? true
-            : baseProactive.voiceEnabled
-      const nextProactive: PetProactiveChatConfig = {
-        enabled: nextEnabled,
-        vibePreset: nextVibe,
-        dailyMaxTurns: request.dailyMaxTurns ?? baseProactive.dailyMaxTurns,
-        dailyMaxTokens: request.dailyMaxTokens ?? baseProactive.dailyMaxTokens,
-        voiceEnabled: nextVoiceEnabled,
-        voiceHotkey: normalizedHotkey ?? baseProactive.voiceHotkey,
-      }
-      const desktopReq = request.desktopInteraction
-      const baseDesktop = desktopInteractionSettings(current.profile)
-      const nextDesktopInteraction: PetDesktopInteractionConfig = {
-        desktopWatchEnabled: typeof desktopReq?.desktopWatchEnabled === 'boolean'
-          ? desktopReq.desktopWatchEnabled
-          : baseDesktop.desktopWatchEnabled,
-        warehouseDir: typeof desktopReq?.warehouseDir === 'string'
-          ? desktopReq.warehouseDir.trim()
-          : baseDesktop.warehouseDir,
-        edgePeekEnabled: typeof desktopReq?.edgePeekEnabled === 'boolean'
-          ? desktopReq.edgePeekEnabled
-          : baseDesktop.edgePeekEnabled,
-        windowSupervisorEnabled: typeof desktopReq?.windowSupervisorEnabled === 'boolean'
-          ? desktopReq.windowSupervisorEnabled
-          : baseDesktop.windowSupervisorEnabled,
-      }
-      const nextProfile = {
-        ...current.profile,
-        proactiveChat: nextProactive,
-        ...(request.ambientSightEnabled === undefined ? {} : { ambientSightEnabled: request.ambientSightEnabled }),
-        ...(desktopReq === undefined ? {} : { desktopInteraction: nextDesktopInteraction }),
-      }
+      const nextProfile = mergeProactiveProfile(current.profile, request, normalizedHotkey)
       return this.prepare(targetId, runtime, current, updateState(current, { profile: nextProfile }), signal, 'appearance', collection)
     })
   }
@@ -2574,21 +2270,11 @@ export class PetStore {
     const current = runtime.appearance
     const selected = runtime.state.appearance
     if (current && selected && current.id === id && current.version === version) {
-      return { id, version, revision: selected.revision, actions: current.actions.map(
-        ({ name, role, pool, category, weight, noMirror, movement, sleepPhase }) => ({
-          name, role, pool, ...(category === undefined ? {} : { category }), ...(weight === undefined ? {} : { weight }),
-          ...(noMirror === undefined ? {} : { noMirror }), ...(movement === undefined ? {} : { movement }),
-          ...(sleepPhase === undefined ? {} : { sleepPhase }),
-        })), scheduler: structuredClone(current.scheduler) }
+      return buildPetCatalog(current, selected.revision)
     }
     const pending = runtime.pending
     if (pending && !pending.revoked && pending.appearance.id === id && pending.appearance.version === version) {
-      return { id, version, revision: pending.next.appearance.revision, actions: pending.appearance.actions.map(
-        ({ name, role, pool, category, weight, noMirror, movement, sleepPhase }) => ({
-          name, role, pool, ...(category === undefined ? {} : { category }), ...(weight === undefined ? {} : { weight }),
-          ...(noMirror === undefined ? {} : { noMirror }), ...(movement === undefined ? {} : { movement }),
-          ...(sleepPhase === undefined ? {} : { sleepPhase }),
-        })), scheduler: structuredClone(pending.appearance.scheduler) }
+      return buildPetCatalog(pending.appearance, pending.next.appearance.revision)
     }
     throw new Error('pet: catalog appearance not current or pending')
   }

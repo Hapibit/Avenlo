@@ -48,6 +48,9 @@ jobs:
       - name: Verify Avenlo invariants
         run: pnpm run verify-avenlo-invariants
 
+      - name: Verify client UI i18n
+        run: pnpm run verify-client-ui-i18n
+
       # loader-composition.spec.ts boots the full dsh host (requires build:native-system + build:lib:host).
       - name: Run core Avenlo unit tests
         shell: bash

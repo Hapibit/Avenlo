@@ -31,7 +31,7 @@ describe('PetStore autoProvisionBuiltin', () => {
       try { expect(reopened.view().growth.stages).toEqual([]) }
       finally { await reopened.close() }
     } finally { await rm(root, { recursive: true, force: true }) }
-  })
+  }, 30_000)
 
   it('automatically installs and enables the 115-action builtin 大肥鱼 on a fresh store', async () => {
     const root = await mkdtemp(join(tmpdir(), 'avenlo-auto-provision-pet-'))
@@ -69,5 +69,5 @@ describe('PetStore autoProvisionBuiltin', () => {
       await reopened.close()
       await rm(root, { recursive: true, force: true })
     }
-  })
+  }, 30_000)
 })

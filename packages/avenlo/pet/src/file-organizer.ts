@@ -14,6 +14,28 @@ import type {
   PetOrganizeBatchResult,
   PetOrganizedEntry,
 } from './types.ts'
+import {
+  applyOrganizeUserRules,
+  findMatchingOrganizeExclusion,
+  hasOrganizerControlChars,
+  normalizeOrganizeUserRules,
+  sanitizeCategoryName,
+  type NormalizedOrganizeUserRules,
+  type PetOrganizePreviewItem,
+  type PetOrganizeSkipReason,
+  type PetOrganizeUserRules,
+} from './file-organizer-rules.ts'
+
+export type {
+  NormalizedOrganizeUserRules,
+  OrganizeKeywordRule,
+  OrganizeUserRuleMatch,
+  PetOrganizePreviewItem,
+  PetOrganizePreviewMoveItem,
+  PetOrganizePreviewSkipItem,
+  PetOrganizeSkipReason,
+  PetOrganizeUserRules,
+} from './file-organizer-rules.ts'
 
 /** Default repository directory created under the user's Documents folder. */
 export const DEFAULT_PET_WAREHOUSE_DIR_NAME = 'Avenlo大肥鱼仓库'
@@ -105,40 +127,36 @@ export function defaultPetWarehouseDir(homeDirectory = homedir()): string {
   return join(homeDirectory, 'Documents', DEFAULT_PET_WAREHOUSE_DIR_NAME)
 }
 
+function classifyRestrictedPath(filePath: string): 'restricted' | 'transient' | undefined {
+  const normalized = normalize(filePath)
+  const base = basename(normalized)
+  const lower = base.toLowerCase()
+  if (SYSTEM_SKIP_BASENAMES.has(lower)) return 'restricted'
+  if (lower.startsWith('.')) {
+    if (SENSITIVE_FILE_BASENAME_RE.test(base) || lower.startsWith('.env')) return 'restricted'
+  }
+  if (SENSITIVE_FILE_BASENAME_RE.test(base)) return 'restricted'
+  const ext = extname(lower)
+  if (SENSITIVE_FILE_EXTS.has(ext)) return 'restricted'
+  const parts = normalized.split(sep).map(part => part.toLowerCase())
+  if (parts.some(part => SENSITIVE_DIR_SEGMENTS.has(part))) return 'restricted'
+  if (process.platform === 'win32') {
+    const winLower = normalized.toLowerCase()
+    if (/^[a-z]:\\(?:windows|program files(?: \(x86\))?|programdata)(?:\\|$)/.test(winLower)) {
+      return 'restricted'
+    }
+  }
+  if (lower.startsWith('~$') || TRANSIENT_FILE_EXTS.has(ext)) return 'transient'
+  return undefined
+}
+
 /**
  * Return whether `filePath` is a sensitive credential/key path or OS internal metadata file.
  * @param filePath - Local file path to evaluate.
  * @returns `true` if the organizer must refuse to inspect or move `filePath`.
  */
 export function isRestrictedOrganizerPath(filePath: string): boolean {
-  const normalized = normalize(filePath)
-  const base = basename(normalized)
-  const lower = base.toLowerCase()
-  if (SYSTEM_SKIP_BASENAMES.has(lower)) return true
-  if (lower.startsWith('~$')) return true
-  if (lower.startsWith('.')) {
-    if (SENSITIVE_FILE_BASENAME_RE.test(base) || lower.startsWith('.env')) return true
-  }
-  if (SENSITIVE_FILE_BASENAME_RE.test(base)) return true
-  const ext = extname(lower)
-  if (SENSITIVE_FILE_EXTS.has(ext) || TRANSIENT_FILE_EXTS.has(ext)) return true
-  const parts = normalized.split(sep).map(part => part.toLowerCase())
-  if (parts.some(part => SENSITIVE_DIR_SEGMENTS.has(part))) return true
-  if (process.platform === 'win32') {
-    const winLower = normalized.toLowerCase()
-    if (/^[a-z]:\\(?:windows|program files(?: \(x86\))?|programdata)(?:\\|$)/.test(winLower)) {
-      return true
-    }
-  }
-  return false
-}
-
-function hasControlChars(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i)
-    if (code <= 31 || code === 127) return true
-  }
-  return false
+  return classifyRestrictedPath(filePath) !== undefined
 }
 
 function cleanSnippetText(raw: string): string {
@@ -308,24 +326,58 @@ export function classifySniffedFile(
   return { category: pick('待分类'), reason: '未匹配明确分类，先放进「待分类」方便后续整理' }
 }
 
+function pathDedupKey(filePath: string): string {
+  const norm = normalize(filePath)
+  return process.platform === 'win32' ? norm.toLowerCase() : norm
+}
+
+function resolveOrganizeTarget(
+  sniff: PetFileSniffResult,
+  rules: NormalizedOrganizeUserRules,
+): { readonly category: string; readonly reason: string; readonly matchedCustomRule: boolean } {
+  const custom = applyOrganizeUserRules(sniff, rules)
+  if (custom !== undefined) {
+    return {
+      category: custom.category,
+      reason: custom.reason,
+      matchedCustomRule: true,
+    }
+  }
+  const builtIn = classifySniffedFile(sniff, PET_ORGANIZE_CATEGORIES)
+  return {
+    category: builtIn.category,
+    reason: builtIn.quip ?? builtIn.reason,
+    matchedCustomRule: false,
+  }
+}
+
 function splitNameAndExt(fileName: string): { readonly stem: string; readonly ext: string } {
   const ext = extname(fileName)
   const stem = ext ? fileName.slice(0, -ext.length) : fileName
   return { stem, ext }
 }
 
-async function resolveNonOverwritingDest(destDir: string, fileName: string): Promise<string> {
+async function resolveNonOverwritingDest(
+  destDir: string,
+  fileName: string,
+  reservedKeys?: Set<string>,
+): Promise<string> {
   const { stem, ext } = splitNameAndExt(fileName)
   for (let idx = 1; idx <= 999; idx += 1) {
     const candidateName = idx === 1 ? fileName : `${stem} (${idx})${ext}`
     const candidatePath = join(destDir, candidateName)
+    const key = pathDedupKey(candidatePath)
+    if (reservedKeys?.has(key) === true) continue
     try {
       await lstat(candidatePath)
     } catch {
+      reservedKeys?.add(key)
       return candidatePath
     }
   }
-  return join(destDir, `${stem}-${randomUUID().slice(0, 6)}${ext}`)
+  const fallbackPath = join(destDir, `${stem}-${randomUUID().slice(0, 6)}${ext}`)
+  reservedKeys?.add(pathDedupKey(fallbackPath))
+  return fallbackPath
 }
 
 async function safeMoveFile(srcPath: string, destDir: string, preferredName: string): Promise<string> {
@@ -399,23 +451,164 @@ function defaultOpenInExplorer(filePath: string): void {
   child.unref()
 }
 
-const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu
-
-function sanitizeCategoryName(category: string): string {
-  const trimmed = category.trim()
-  if (
-    trimmed.length === 0
-    || trimmed.length > 48
-    || hasControlChars(trimmed)
-    || /[<>:"/\\|?*]/u.test(trimmed)
-    || trimmed === '.'
-    || trimmed === '..'
-    || trimmed.endsWith('.')
-    || WINDOWS_RESERVED_NAME_RE.test(trimmed)
-  ) {
-    throw new Error('pet: invalid organize category name')
+type CandidateEvaluation =
+  | { readonly kind: 'duplicate' }
+  | {
+    readonly kind: 'skip'
+    readonly sourcePath: string
+    readonly reason: PetOrganizeSkipReason
+    readonly previewDetail: string
+    readonly batchFailureReason: string
   }
-  return trimmed
+  | {
+    readonly kind: 'ready'
+    readonly sourcePath: string
+    readonly destDir: string
+    readonly targetCategory: string
+    readonly reason: string
+    readonly matchedCustomRule: boolean
+    readonly latestStat: Awaited<ReturnType<typeof lstat>>
+  }
+
+async function evaluateOrganizeCandidate(
+  rawPath: string,
+  warehouseRoot: string,
+  normalizedRules: NormalizedOrganizeUserRules,
+  seenBatchPaths: Set<string>,
+): Promise<CandidateEvaluation> {
+  const candidate = typeof rawPath === 'string' ? rawPath.trim() : ''
+  if (!candidate || hasOrganizerControlChars(candidate) || !isAbsolute(candidate)) {
+    return {
+      kind: 'skip',
+      sourcePath: candidate || '(empty)',
+      reason: 'invalid-path',
+      previewDetail: '仅支持本地有效绝对路径文件',
+      batchFailureReason: '仅支持本地有效绝对路径文件',
+    }
+  }
+  const dedupKey = pathDedupKey(candidate)
+  if (seenBatchPaths.has(dedupKey)) return { kind: 'duplicate' }
+  seenBatchPaths.add(dedupKey)
+
+  // Security invariant: restricted & transient path checks ALWAYS precede exclusions and custom rules.
+  const restrictedKind = classifyRestrictedPath(candidate)
+  if (restrictedKind === 'restricted') {
+    return {
+      kind: 'skip',
+      sourcePath: candidate,
+      reason: 'restricted',
+      previewDetail: '安全策略拦截敏感凭据、密钥或系统文件',
+      batchFailureReason: '安全策略拦截敏感凭据、密钥或系统/临时文件',
+    }
+  }
+  if (restrictedKind === 'transient') {
+    return {
+      kind: 'skip',
+      sourcePath: candidate,
+      reason: 'transient',
+      previewDetail: '下载中或临时锁文件，跳过整理',
+      batchFailureReason: '安全策略拦截敏感凭据、密钥或系统/临时文件',
+    }
+  }
+
+  const matchedExclusion = findMatchingOrganizeExclusion(candidate, normalizedRules.excludePatterns)
+  if (matchedExclusion !== undefined) {
+    return {
+      kind: 'skip',
+      sourcePath: candidate,
+      reason: 'excluded-by-rule',
+      previewDetail: `已匹配排除白名单规则「${matchedExclusion}」`,
+      batchFailureReason: `已匹配排除白名单规则「${matchedExclusion}」，跳过整理`,
+    }
+  }
+
+  let initialStat: Awaited<ReturnType<typeof lstat>>
+  try {
+    initialStat = await lstat(candidate)
+  } catch {
+    return {
+      kind: 'skip',
+      sourcePath: candidate,
+      reason: 'missing',
+      previewDetail: '文件不存在或无法读取',
+      batchFailureReason: '文件不存在或无法读取',
+    }
+  }
+  if (!initialStat.isFile() || initialStat.isSymbolicLink()) {
+    return {
+      kind: 'skip',
+      sourcePath: candidate,
+      reason: 'not-a-file',
+      previewDetail: '仅支持普通本地文件，不直接移动文件夹或符号链接',
+      batchFailureReason: '仅支持普通本地文件，不直接移动文件夹或符号链接',
+    }
+  }
+  if (initialStat.size > MAX_ORGANIZE_FILE_BYTES) {
+    return {
+      kind: 'skip',
+      sourcePath: candidate,
+      reason: 'too-large',
+      previewDetail: '文件超过 512 MiB 整理上限',
+      batchFailureReason: '文件超过 512 MiB 整理上限',
+    }
+  }
+  const initialId = captureIdentity(initialStat)
+
+  let sniff: PetFileSniffResult
+  try {
+    sniff = await sniffLocalFile(candidate, initialId.size)
+  } catch {
+    return {
+      kind: 'skip',
+      sourcePath: candidate,
+      reason: 'missing',
+      previewDetail: '读取文件摘要失败',
+      batchFailureReason: '读取文件摘要失败',
+    }
+  }
+
+  const latestStat = await lstat(candidate).catch(() => undefined)
+  if (latestStat === undefined || !latestStat.isFile() || latestStat.isSymbolicLink()) {
+    return {
+      kind: 'skip',
+      sourcePath: candidate,
+      reason: 'transient',
+      previewDetail: '文件在识别过程中已消失或类型变更',
+      batchFailureReason: '文件在识别过程中已消失或类型变更',
+    }
+  }
+  if (!sameIdentity(initialId, captureIdentity(latestStat))) {
+    return {
+      kind: 'skip',
+      sourcePath: candidate,
+      reason: 'transient',
+      previewDetail: '文件仍在写入或已变更，已跳过本次移动',
+      batchFailureReason: '文件仍在写入或已变更，已跳过本次移动',
+    }
+  }
+
+  const target = resolveOrganizeTarget(sniff, normalizedRules)
+  const destDir = join(warehouseRoot, target.category)
+  if (sameDirectory(dirname(candidate), destDir)) {
+    const detail = `文件已在「${target.category}」目录中，无需重复归档`
+    return {
+      kind: 'skip',
+      sourcePath: candidate,
+      reason: 'already-in-warehouse',
+      previewDetail: detail,
+      batchFailureReason: detail,
+    }
+  }
+
+  return {
+    kind: 'ready',
+    sourcePath: candidate,
+    destDir,
+    targetCategory: target.category,
+    reason: target.reason,
+    matchedCustomRule: target.matchedCustomRule,
+    latestStat,
+  }
 }
 
 /** Configuration options for {@link PetFileOrganizer}. */
@@ -561,7 +754,7 @@ export class PetFileOrganizer {
    */
   resolveWarehouseRoot(overrideDir?: string): string {
     const trimmed = overrideDir?.trim()
-    if (trimmed && isAbsolute(trimmed) && !hasControlChars(trimmed) && !isRestrictedOrganizerPath(trimmed)) {
+    if (trimmed && isAbsolute(trimmed) && !hasOrganizerControlChars(trimmed) && !isRestrictedOrganizerPath(trimmed)) {
       return normalize(trimmed)
     }
     return normalize(this.fallbackWarehouseDir)
@@ -576,14 +769,75 @@ export class PetFileOrganizer {
   }
 
   /**
+   * Preview planned moves and skip reasons for candidate paths without creating folders,
+   * opening the SQLite ledger, or mutating any files on disk.
+   * @param rawPaths - Candidate absolute local file paths to evaluate.
+   * @param options - Optional custom warehouse root, user rules, and cancellation signal.
+   * @returns Read-only list of discriminated dry-run preview outcomes.
+   */
+  async previewOrganizeFiles(
+    rawPaths: readonly string[],
+    options: {
+      readonly warehouseDir?: string
+      readonly rules?: PetOrganizeUserRules
+      readonly signal?: AbortSignal
+    } = {},
+  ): Promise<readonly PetOrganizePreviewItem[]> {
+    return this.withLock(async () => {
+      options.signal?.throwIfAborted()
+      const warehouseRoot = this.resolveWarehouseRoot(options.warehouseDir)
+      const normalizedRules = normalizeOrganizeUserRules(options.rules)
+
+      const items: PetOrganizePreviewItem[] = []
+      const seenBatchPaths = new Set<string>()
+      const plannedDestKeys = new Set<string>()
+
+      for (const rawPath of rawPaths) {
+        options.signal?.throwIfAborted()
+        const evaluated = await evaluateOrganizeCandidate(rawPath, warehouseRoot, normalizedRules, seenBatchPaths)
+        if (evaluated.kind === 'duplicate') continue
+        if (evaluated.kind === 'skip') {
+          items.push({
+            action: 'skip',
+            sourcePath: evaluated.sourcePath,
+            reason: evaluated.reason,
+            detail: evaluated.previewDetail,
+          })
+          continue
+        }
+        const plannedDestPath = await resolveNonOverwritingDest(
+          evaluated.destDir,
+          basename(evaluated.sourcePath),
+          plannedDestKeys,
+        )
+        items.push({
+          action: 'move',
+          sourcePath: evaluated.sourcePath,
+          targetCategory: evaluated.targetCategory,
+          plannedDestPath,
+          reason: evaluated.reason,
+          matchedCustomRule: evaluated.matchedCustomRule,
+        })
+      }
+
+      return items
+    })
+  }
+
+  /**
    * Organize one or more regular local files into semantic folders without ever deleting originals.
    * @param rawPaths - Candidate absolute local file paths to move into the warehouse.
-   * @param options - Optional pet identifier, custom warehouse root, and cancellation signal.
+   * @param options - Optional pet identifier, custom warehouse root, user rules, and cancellation signal.
    * @returns Batch organization summary with moved entries and per-file failure reasons.
    */
   async organizeFiles(
     rawPaths: readonly string[],
-    options: { readonly petId?: string; readonly warehouseDir?: string; readonly signal?: AbortSignal } = {},
+    options: {
+      readonly petId?: string
+      readonly warehouseDir?: string
+      readonly signal?: AbortSignal
+      readonly rules?: PetOrganizeUserRules
+    } = {},
   ): Promise<PetOrganizeBatchResult> {
     return this.withLock(async () => {
       options.signal?.throwIfAborted()
@@ -593,6 +847,7 @@ export class PetFileOrganizer {
       const db = this.ensureDb()
       const warehouseRoot = this.resolveWarehouseRoot(options.warehouseDir)
       await mkdir(warehouseRoot, { recursive: true })
+      const normalizedRules = normalizeOrganizeUserRules(options.rules)
 
       const entries: PetOrganizedEntry[] = []
       const failed: Array<{ readonly path: string; readonly reason: string }> = []
@@ -601,68 +856,22 @@ export class PetFileOrganizer {
 
       for (const rawPath of rawPaths) {
         options.signal?.throwIfAborted()
-        const candidate = typeof rawPath === 'string' ? rawPath.trim() : ''
-        if (!candidate || hasControlChars(candidate) || !isAbsolute(candidate)) {
-          failed.push({ path: candidate || '(empty)', reason: '仅支持本地有效绝对路径文件' })
+        const evaluated = await evaluateOrganizeCandidate(rawPath, warehouseRoot, normalizedRules, seenBatchPaths)
+        if (evaluated.kind === 'duplicate') continue
+        if (evaluated.kind === 'skip') {
+          failed.push({ path: evaluated.sourcePath, reason: evaluated.batchFailureReason })
           continue
         }
-        const dedupKey = process.platform === 'win32' ? normalize(candidate).toLowerCase() : normalize(candidate)
-        if (seenBatchPaths.has(dedupKey)) continue
-        seenBatchPaths.add(dedupKey)
-        if (isRestrictedOrganizerPath(candidate)) {
-          failed.push({ path: candidate, reason: '安全策略拦截敏感凭据、密钥或系统/临时文件' })
-          continue
-        }
-        let initialStat: Awaited<ReturnType<typeof lstat>>
-        try {
-          initialStat = await lstat(candidate)
-        } catch {
-          failed.push({ path: candidate, reason: '文件不存在或无法读取' })
-          continue
-        }
-        if (!initialStat.isFile() || initialStat.isSymbolicLink()) {
-          failed.push({ path: candidate, reason: '仅支持普通本地文件，不直接移动文件夹或符号链接' })
-          continue
-        }
-        if (initialStat.size > MAX_ORGANIZE_FILE_BYTES) {
-          failed.push({ path: candidate, reason: '文件超过 512 MiB 整理上限' })
-          continue
-        }
-        const initialId = captureIdentity(initialStat)
-
-        let sniff: PetFileSniffResult
-        try {
-          sniff = await sniffLocalFile(candidate, initialId.size)
-        } catch {
-          failed.push({ path: candidate, reason: '读取文件摘要失败' })
-          continue
-        }
-
-        const latestStat = await lstat(candidate).catch(() => undefined)
-        if (latestStat === undefined || !latestStat.isFile() || latestStat.isSymbolicLink()) {
-          failed.push({ path: candidate, reason: '文件在识别过程中已消失或类型变更' })
-          continue
-        }
-        if (!sameIdentity(initialId, captureIdentity(latestStat))) {
-          failed.push({ path: candidate, reason: '文件仍在写入或已变更，已跳过本次移动' })
-          continue
-        }
-
-        const classified = classifySniffedFile(sniff, PET_ORGANIZE_CATEGORIES)
-        const destDir = join(warehouseRoot, classified.category)
-        if (sameDirectory(dirname(candidate), destDir)) {
-          failed.push({ path: candidate, reason: `文件已在「${classified.category}」目录中，无需重复归档` })
-          continue
-        }
+        const candidate = evaluated.sourcePath
         let destPath: string
         try {
-          destPath = await safeMoveFile(candidate, destDir, basename(candidate))
+          destPath = await safeMoveFile(candidate, evaluated.destDir, basename(candidate))
         } catch (err) {
           failed.push({ path: candidate, reason: err instanceof Error ? err.message : '移动文件失败' })
           continue
         }
 
-        const finalStat = await lstat(destPath).catch(() => latestStat)
+        const finalStat = await lstat(destPath).catch(() => evaluated.latestStat)
         const finalId = captureIdentity(finalStat)
         const now = Date.now()
         const entryId = `org-${randomUUID()}`
@@ -672,8 +881,8 @@ export class PetFileOrganizer {
           sourcePath: candidate,
           targetPath: destPath,
           fileName: basename(destPath),
-          category: classified.category,
-          reason: classified.quip ?? classified.reason,
+          category: evaluated.targetCategory,
+          reason: evaluated.reason,
           status: 'moved',
           createdAt: now,
           updatedAt: now,

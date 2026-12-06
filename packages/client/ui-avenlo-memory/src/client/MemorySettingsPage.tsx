@@ -397,7 +397,7 @@ export function MemorySettingsPage({
                       id="avenlo-memory-remote-apikey-env"
                       label={t('memoryRemoteApiKeyEnv')}
                       hint={t('memoryRemoteApiKeyEnvHint')}
-                      placeholder="SILICONFLOW_API_KEY"
+                      placeholder={t('memoryRemoteApiKeyEnvExample')}
                       overriddenLabel={t('memorySettingsOverridden')}
                       resetLabel={t('memorySettingsReset')}
                       invalidLabel={t('memoryRemoteApiKeyEnvInvalid')}
@@ -623,7 +623,7 @@ export function MemorySettingsPage({
               <span className={css.fileDesc}>{t('memoryFilePreferencesDesc')}</span>
             </li>
             <li className={css.fileItem}>
-              <code className={css.fileName}>files/cards/*.md</code>
+              <code className={css.fileName}>{t('memoryFileCardsName')}</code>
               <span className={css.fileDesc}>{t('memoryFileCardsDesc')}</span>
             </li>
             <li className={css.fileItem}>
@@ -639,7 +639,7 @@ export function MemorySettingsPage({
               <span className={css.fileDesc}>{t('memoryFileVectorsDesc')}</span>
             </li>
             <li className={css.fileItem}>
-              <code className={css.fileName}>../companion/persona.json</code>
+              <code className={css.fileName}>{t('memoryFilePersonaName')}</code>
               <span className={css.fileDesc}>{t('memoryFilePersonaDesc')}</span>
             </li>
           </ul>

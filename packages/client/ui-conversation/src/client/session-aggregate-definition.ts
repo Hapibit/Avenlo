@@ -15,6 +15,7 @@ import type {
   ConversationViewDefinition,
   ConversationViewNode,
 } from './contract/conversation.ts'
+import { en } from './locales.ts'
 
 /** View target and Definition kind for the per-Session context aggregate card. */
 export const SESSION_AGGREGATE_TARGET = 'session-aggregate'
@@ -367,9 +368,12 @@ function countApprovedReviewItems(content: unknown, meta: unknown): number {
 
 function formatKnowledgeCitationTitle(path: string, page?: number): string {
   const name = basenameOfPath(path)
-  return page !== undefined && Number.isInteger(page) && page > 0
-    ? `${name} · p.${page}`
-    : name
+  if (page === undefined || !Number.isInteger(page) || page <= 0) return name
+  const params: Readonly<Record<string, string>> = { name, page: String(page) }
+  return en['aggregate.sourcesKnowledgeCitationWithPage'].replace(
+    /\{(name|page)\}/g,
+    (_, token: string) => params[token] ?? '',
+  )
 }
 
 function collectKnowledgeCitations(

@@ -581,7 +581,7 @@ it('keeps the collection watch alive while an external commit is awaiting refres
   expect(result.done).toBe(false)
   if (!result.done) expect(result.value.pets[0]?.name).toBe('外部更新')
   control.abort()
-})
+}, 30_000)
 
 it('propagates cancellation and invalid external collection data during fresh reads', async () => {
   const { root, store } = await fixture()

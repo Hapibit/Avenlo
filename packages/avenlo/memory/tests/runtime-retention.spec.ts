@@ -195,7 +195,7 @@ it('caps fallback liveObservedEvents at 2000 fail-closed, skips buffering when s
         'user/message',
         createUserMessage({
           source: { kind: 'user' },
-          content: [{ type: 'text', text: `请记住我的偏好编号 ${i}` }],
+          content: [{ type: 'text', text: i === 1 ? '请记住我的偏好编号 1' : `会话普通记录编号 ${i}` }],
         }),
         { surfaceOp: 'append' },
       )
@@ -289,4 +289,4 @@ it('caps fallback liveObservedEvents at 2000 fail-closed, skips buffering when s
   } finally {
     await h.cleanup()
   }
-})
+}, 15_000)

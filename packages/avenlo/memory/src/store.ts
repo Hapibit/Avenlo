@@ -7,59 +7,87 @@ import type { MemoryPreference, MemoryPreferenceUpdate } from './types.ts'
 import { emptyPreferences, parsePreferences, preferenceScore, type MemoryPreferencesDocument } from './preferences.ts'
 import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { parseScope, memoryId, parseMemories, parseRecent, readDocument } from './durable.ts'
-import { createBM25Index, createBM25ScoredIndex, MIN_BM25_SCORE, prepareBM25Tokens, type WeightedToken } from './bm25.ts'
+import { parseMemories, parseRecent, memoryId, readDocument } from './durable.ts'
+import { createBM25ScoredIndex, prepareBM25Tokens, type WeightedToken } from './bm25.ts'
 import { embedTextsDetailed, type EmbeddingConfig, type ResolvedMemoryEmbedding } from './embedding.ts'
 import { SemanticIndex, type SemanticCandidate } from './semantic.ts'
 import { CueBuffer } from './cues.ts'
-import { factDependency, memoryValidity, historySources, forgetAffected } from './validity.ts'
-import { inferMemoryMetadata, isProjectMemoryText, isStudyMemoryText } from './confirmation-policy.ts'
-import { advanceFsrsState, classifyTransferability, computeStudyReviewUrgency, createInitialFsrsState, extractDeterministicSlotKey, isFsrsTrackedStudyRecord } from './fsrs.ts'
-import { appendMemoryOpAndHead, computeVersionCausalClosure, readCommitHead, scopeKeyOf, type MemoryCommitHead, type MemoryOpEntry } from './ops-log.ts'
-import { computeBodySha256, computeCardRelativePath, scanLocalCardEdits, syncMaterializedCards, type MemoryCardEditDiff, type MemoryCardScanReport, type WorkspaceAnchorIdentity } from './memory-cards.ts'
+import { memoryValidity, forgetAffected } from './validity.ts'
+import { appendMemoryOpAndHead, readCommitHead, scopeKeyOf, type MemoryCommitHead, type MemoryOpEntry } from './ops-log.ts'
+import { computeCardRelativePath, scanLocalCardEdits, syncMaterializedCards, type MemoryCardEditDiff, type MemoryCardScanReport, type WorkspaceAnchorIdentity } from './memory-cards.ts'
 import { createRuntimeVectorCache, MemoryRuntimeDb, type SubagentProposalRecord } from './runtime-db.ts'
 import { applyRetrievalFeedback, defaultMemoHarnessState, parseMemoHarnessState, type MemoHarnessState, type RetrievalFeedbackEvent } from './retrieval-harness.ts'
-import { sanitizeEvidenceRefs } from './subagent-bridge.ts'
-import { refuseDeniedWrite } from './authority.ts'
-import { audit, canonicalFact, contentRevision, defaultScope, literal as normalized, needsSensitiveConfirmation, refuseSecrets, sameFact, visible as inScope } from './evolution.ts'
+import { contentRevision, defaultScope, needsSensitiveConfirmation, refuseSecrets, visible as inScope } from './evolution.ts'
 import type { MemoryDocument, RecentDocument } from './durable.ts'
-import type { MemoryDraft, MemoryId, MemoryProposal, MemoryRecord, MemoryReview, MemoryDecision, ApprovalRecord, RecentNote, RecentNoteInput, MemoryLimits, MemoryRecallOutcome, RecentWriter, MemoryCategory, MemoryScope, MemoryView, MemoryWriteResult, MemoryRevertResult, MemoryEvolutionView, MemoryOwnerCommand, MemoryOwnerPlan, MemoryOwnerResult, MemoryOwnerFilter, MemoryOverview, MemorySource, MemoryOwnerQuery, MemoryLedgerReport, MemoryCue, MemoryCueStatus, MemoryPetDigestItem, MemoryPetDigestOptions, MemoryDomain, MemoryKind, MemoryMastery, MemoryTrustTier, MemoryIndexEntry } from './types.ts'
+import type { MemoryDraft, MemoryId, MemoryProposal, MemoryRecord, MemoryReview, MemoryDecision, ApprovalRecord, RecentNote, RecentNoteInput, MemoryLimits, MemoryRecallOutcome, RecentWriter, MemoryCategory, MemoryScope, MemoryView, MemoryWriteResult, MemoryRevertResult, MemoryEvolutionView, MemoryOwnerCommand, MemoryOwnerPlan, MemoryOwnerResult, MemoryOwnerFilter, MemoryOverview, MemoryOwnerQuery, MemoryLedgerReport, MemoryCue, MemoryCueStatus, MemoryPetDigestItem, MemoryPetDigestOptions, MemoryDomain, MemoryKind, MemoryMastery, MemoryIndexEntry } from './types.ts'
 import {
   applyEvolution,
   boundedText,
   closureRootsOf,
   computeDraftEffectClosureHash,
   computeEbbinghausScore,
-  conflictsWith,
-  effectiveRecordDomain,
   hasExpiredActiveRecord,
-  invalidate,
   isSessionSource,
   ledgerIssues,
   requireFound,
   resolveEvolution,
-  sameObservedEvent,
   uniqueIds,
   validPreferenceUpdate,
   validateReferences,
 } from './store-evolution.ts'
+import {
+  boundRecentNotes,
+  buildActiveCoreCandidates,
+  buildCoreSnippets,
+  buildPetDigestSnapshot,
+  buildStableContextCacheKey,
+  computeStableContextParts,
+  copies,
+  findActiveReplacementInRecords,
+  formatDueStudyContext,
+  formatRecentContextText,
+  rankAndFormatAsyncRecalledContext,
+  renderCoreContextFromRecords,
+  renderRecentContext,
+  renderRelevantContextFromHits,
+  renderStableWithFrozenCoreText,
+  renderTurnContextWithBudget,
+  renderVoiceSummaryFromRecords,
+  sameSource,
+  sanitizeRecallQuery,
+  selectDueStudyReviews,
+  validateRecentNote,
+} from './store-context.ts'
+import {
+  buildConsolidationContext,
+  buildEmbeddingOverviewFields,
+  buildOwnerOverview,
+  buildSessionOverview,
+  buildVisibleEvolutions,
+  computeMinExpiresAt,
+  findAffectedDerivedForDraft,
+  fuseCloudAndLexicalRecall,
+  rankCrossWorkspaceRecords,
+  rankLexicalAndPprSearch,
+  sortApprovedByPriority,
+  validateOverviewParams,
+} from './store-overview.ts'
+import {
+  applyCausalRollbackInDocument,
+  applyMoveOrPromoteInDocument,
+  applyRememberInDocument,
+  applyRevertWriteInDocument,
+  applyStudyReviewInDocument,
+  applyUndoInDocument,
+  mergeUsage,
+  newerIsoTimestamp,
+  planSubagentSettlement,
+  prepareOwnerCommandInDocument,
+  semanticRevision,
+  settleExpiredRecords,
+  stripUsage,
+} from './store-lifecycle.ts'
 export { computeEbbinghausScore } from './store-evolution.ts'
-
-const TRUST_RANK: Readonly<Record<MemoryTrustTier, number>> = {
-  T0_OWNER: 3,
-  T1_CONFIRMED: 2,
-  T2_CONSOLIDATED: 1,
-  T3_UNTRUSTED: 0,
-}
-
-function trustRankOf(record: Pick<MemoryProposal, 'trustTier' | 'source'>): number {
-  if (record.trustTier !== undefined) return TRUST_RANK[record.trustTier]
-  if (record.source.kind === 'owner-ui') return TRUST_RANK.T0_OWNER
-  if (record.source.kind === 'subagent-proposal') {
-    return record.source.taintedByExternal ? TRUST_RANK.T3_UNTRUSTED : TRUST_RANK.T2_CONSOLIDATED
-  }
-  return TRUST_RANK.T1_CONFIRMED
-}
 
 /** 产品近期上限；配置只能下调，包含输出包装和元数据。 */
 export const RECENT_HARD_BYTES = 4096
@@ -83,104 +111,6 @@ const FILE_LOCK_WAIT_MS = 15_000
 const lockOptions = (signal?: AbortSignal) => ({ ...(signal === undefined ? {} : { signal }), waitMs: FILE_LOCK_WAIT_MS })
 const emptyMemories = (): MemoryDocument => ({ format: 2, drafts: [], records: [], approvals: [], evolutions: [], cautious: false })
 const emptyRecent = (): RecentDocument => ({ format: 1, notes: [] })
-interface ProjectedRecentNote {
-  readonly at: string
-  readonly text: string
-}
-const projectRecentNote = (note: RecentNote): ProjectedRecentNote => ({ at: note.at.slice(0, 16), text: note.text })
-const contextText = (notes: readonly RecentNote[]): string => notes.length === 0 ? '' : `<recent_memory>\n${JSON.stringify(notes.map(projectRecentNote))}\n</recent_memory>`
-const MIN_TRUNCATED_BODY_BYTES = 48
-
-function appendBoundedContextEntry(
-  entries: { category: MemoryCategory; scope: MemoryScope['kind']; text: string }[],
-  row: MemoryRecord,
-  budget: number,
-  wrap: (items: readonly { category: MemoryCategory; scope: MemoryScope['kind']; text: string }[]) => string,
-): boolean {
-  const item = { category: row.category, scope: row.scope.kind, text: row.text }
-  if (Buffer.byteLength(wrap([...entries, item]), 'utf8') <= budget) {
-    entries.push(item)
-    return true
-  }
-  if (Buffer.byteLength(row.text, 'utf8') <= MIN_TRUNCATED_BODY_BYTES) return false
-  const cps = Array.from(new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(row.text), s => s.segment)
-  let minK = 1
-  while (minK < cps.length && Buffer.byteLength(cps.slice(0, minK).join(''), 'utf8') < MIN_TRUNCATED_BODY_BYTES) {
-    minK += 1
-  }
-  if (minK >= cps.length) return false
-  const minText = `${cps.slice(0, minK).join('')}…`
-  if (Buffer.byteLength(wrap([...entries, { ...item, text: minText }]), 'utf8') > budget) {
-    return false
-  }
-  let lo = minK
-  let hi = cps.length - 1
-  let best = minK
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1
-    const candidate = `${cps.slice(0, mid).join('')}…`
-    if (Buffer.byteLength(wrap([...entries, { ...item, text: candidate }]), 'utf8') <= budget) {
-      best = mid
-      lo = mid + 1
-    } else {
-      hi = mid - 1
-    }
-  }
-  entries.push({ ...item, text: `${cps.slice(0, best).join('')}…` })
-  return true
-}
-function copies(text: string, fact: string): boolean {
-  const note = normalized(text), known = normalized(fact)
-  return known.length > 0 && note === known
-}
-function sameSource(first: MemorySource, second: MemorySource): boolean {
-  if (!isSessionSource(first) || !isSessionSource(second)) return false
-  return first.sessionId === second.sessionId && first.seqs.some(seq => second.seqs.includes(seq))
-}
-
-function stripUsage(document: MemoryDocument) {
-  return {
-    ...document,
-    records: document.records.map(row => contentRevision(row)),
-  }
-}
-
-function semanticRevision(record: MemoryRecord): string {
-  return JSON.stringify(contentRevision(record), (_key, value: unknown) =>
-    typeof value === 'object' && value !== null && !Array.isArray(value)
-      ? Object.fromEntries(Object.entries(value).sort(([first], [second]) => first.localeCompare(second)))
-      : value)
-}
-
-function newerIsoTimestamp(first: string, second: string): string {
-  const firstTime = Date.parse(first)
-  const secondTime = Date.parse(second)
-  if (!Number.isFinite(firstTime)) return second
-  if (!Number.isFinite(secondTime)) return first
-  return secondTime > firstTime ? second : first
-}
-
-function mergeUsage(next: MemoryDocument, current: MemoryDocument): MemoryDocument {
-  const currentById = new Map(current.records.map(row => [row.id, row]))
-  for (const row of next.records) {
-    const disk = currentById.get(row.id)
-    if (disk === undefined) continue
-    row.useCount = Math.max(row.useCount, disk.useCount)
-    row.lastUsedAt = newerIsoTimestamp(row.lastUsedAt, disk.lastUsedAt)
-  }
-  return next
-}
-
-function validSearchQuery(query: unknown): boolean {
-  if (query === null || typeof query !== 'object') return false
-  const { text, source, category, historyStatus, domain, mastery, filePath } = query as Record<string, unknown>
-  return typeof text === 'string' && text.length <= 256 && ['all', 'conversation', 'manual'].some(value => value === source)
-    && ['all', 'user_fact', 'ai_background', 'shared_experience'].some(value => value === (category ?? 'all'))
-    && ['all', 'active', 'superseded', 'deleted', 'invalidated', 'expired', 'needs_reverify', 'stale_suspect'].some(value => value === (historyStatus ?? 'all'))
-    && ['all', 'daily', 'project', 'study'].some(value => value === (domain ?? 'all'))
-    && ['all', 'active', 'weak', 'reviewing', 'mastered', 'resolved'].some(value => value === (mastery ?? 'all'))
-    && (filePath === undefined || (typeof filePath === 'string' && filePath.length <= 256))
-}
 
 /** 进程内唯一拥有者使用的文件存储，不向 Cordis 暴露读写服务。 */
 export class MemoryStore {
@@ -303,28 +233,7 @@ export class MemoryStore {
   }
 
   private embeddingOverviewFields(): Pick<MemoryOverview, 'recallMode' | 'embeddingMode' | 'bailianAuthorized' | 'remoteAuthorized' | 'recallStrategy'> {
-    const current = this.resolveEmbeddingFn()
-    const recallStrategy = this.getRecallStrategyFn()
-    if (current.mode === 'lexical') {
-      return { recallMode: 'keyword', embeddingMode: 'lexical', recallStrategy }
-    }
-    if (current.mode === 'bailian') {
-      return {
-        recallMode: 'hybrid-configured',
-        embeddingMode: 'bailian',
-        bailianAuthorized: current.hasAnyAuthorizedScope,
-        recallStrategy,
-      }
-    }
-    if (current.mode === 'remote') {
-      return {
-        recallMode: 'hybrid-configured',
-        embeddingMode: 'remote',
-        remoteAuthorized: current.hasAnyAuthorizedScope,
-        recallStrategy,
-      }
-    }
-    return { recallMode: 'hybrid-configured', embeddingMode: 'local', recallStrategy }
+    return buildEmbeddingOverviewFields(this.resolveEmbeddingFn(), this.getRecallStrategyFn())
   }
 
   /** 注册运行时可热切换的召回策略读取器（不改变 MemoryStore.open 兼容签名）。 */
@@ -964,24 +873,6 @@ export class MemoryStore {
    */
   cautious(): boolean { return this.memories.cautious }
 
-  private settle(document: MemoryDocument, now = Date.now()): Set<MemoryId> {
-    const settled = new Set<MemoryId>()
-    if (!hasExpiredActiveRecord(document, now)) return settled
-    for (const row of document.records) {
-      if (row.status !== 'active' || row.expiresAt === undefined || Date.parse(row.expiresAt) > now) continue
-      const depends = factDependency(document, row.factId)
-      const affected = document.records.filter(record => record.status === 'active' && depends(record.id))
-      if (affected.length === 0) continue
-      const before = structuredClone([row, ...affected.filter(record => record.id !== row.id)])
-      for (const record of affected) {
-        record.status = record.factId === row.factId ? 'expired' : 'invalidated'
-        if (record.factId !== row.factId) record.invalidatedBy = row.id
-        settled.add(record.id)
-      }
-      audit(document, 'expire', before, [], `到期降为历史：${row.text}`)
-    }
-    return settled
-  }
   /** 读/检索路径结算文档内全部到期项，不扩大读取范围或启动后台任务。
    * @param view - Host 解析的当前会话/工作区身份；正式组合在提交时重新解析。
    * @param signal - 等待和原子提交开始前的取消信号；提交后不回滚。
@@ -995,7 +886,7 @@ export class MemoryStore {
       this.preferences = preferences
       signal?.throwIfAborted()
       this.resolve(view)
-      const settled = this.settle(next)
+      const settled = settleExpiredRecords(next)
       if (settled.size === 0) {
         this.memories = next
         return
@@ -1067,7 +958,17 @@ export class MemoryStore {
     if (input.expiresAt !== undefined && (!Number.isFinite(Date.parse(input.expiresAt)) || new Date(input.expiresAt).toISOString() !== input.expiresAt)) return Promise.reject(new Error('memory: expiresAt must be a strict ISO timestamp'))
     const { outcome, evolved, affectedIds } = await this.mutate((document) => {
       const evolutionsBefore = document.evolutions.length
-      const written = this.rememberIn(document, input, scope, view, options)
+      const written = applyRememberInDocument({
+        document,
+        input,
+        scope,
+        resolvedView: this.resolve(view),
+        options,
+        effectiveUseCountOf: row => this.effectiveUseCountOf(row),
+        effectiveLastUsedAtOf: row => this.effectiveLastUsedAtOf(row),
+        checkSlotOscillation: (scopeKey, slotKey, nextText, prevText) =>
+          this.runtimeDb.recordSlotTransitionAndCheckOscillation(scopeKey, slotKey, nextText, prevText),
+      })
       const addedEvos = document.evolutions.slice(evolutionsBefore)
       const changedIds = new Set<MemoryId>()
       for (const evo of addedEvos) {
@@ -1085,115 +986,6 @@ export class MemoryStore {
       }
     }
     return outcome
-  }
-
-  private rememberIn(document: MemoryDocument, input: MemoryProposal, scope: MemoryScope, view: MemoryView | undefined,
-    options: { confirmed?: boolean; approval?: string; expectedTargets?: readonly MemoryId[]; baseCommitSeq?: number },
-    owner = false, overlap?: (first: MemoryScope, second: MemoryScope) => boolean,
-  ): MemoryWriteResult {
-    if (view !== undefined) view = this.resolve(view)
-    if (!owner && !inScope(scope, view)) throw new Error('memory: 提交时 scope 已不属于当前可见工作区。')
-    this.settle(document)
-    const active = memoryValidity(document)
-    const candidates = document.records.filter(row =>
-      active(row.id) && (owner || inScope(row.scope, view)) && row.category === input.category)
-    const proposal = resolveEvolution(document, input, scope, view, owner)
-    const targets = proposal.merge !== undefined ? uniqueIds(proposal.merge) : proposal.replaces === undefined ? [] : [proposal.replaces]
-    if (options.expectedTargets !== undefined && !isDeepStrictEqual(targets, options.expectedTargets)) throw new Error('memory: 演化目标已变化，请重新确认。')
-    if (input.merge !== undefined && (targets.length < 2 || input.replaces !== undefined)) throw new Error('memory: merge 需要至少两个目标，不能同时 replaces。')
-    const old = targets.map((id) => {
-      const row = document.records.find(record => record.id === id)
-      if (row === undefined || !active(id) || (!owner && !inScope(row.scope, view))) throw new Error('memory: 目标不再有效或当前不可见。')
-      return row
-    })
-    if (scope.kind === 'global' && old.some(row => row.scope.kind !== 'global') && !options.confirmed) throw new Error('memory: scope 升为 global 必须取得用户确认。')
-    if (needsSensitiveConfirmation(input.text, input.source.detail) && !options.confirmed) throw new Error('memory: 敏感内容必须先取得用户确认。')
-    for (const id of input.derivedFrom ?? []) {
-      const parent = document.records.find(row => row.id === id)
-      if (parent === undefined || !active(id) || (!owner && !inScope(parent.scope, view))) throw new Error('memory: 派生目标不可见或无效。')
-      if (scope.kind === 'global' && parent.scope.kind !== 'global' && !options.confirmed) throw new Error('memory: 派生内容提升 scope 必须确认。')
-      if (scope.kind === 'workspace' && parent.scope.kind === 'session') throw new Error('memory: session 派生不能扩散到 workspace。')
-    }
-    if (isSessionSource(input.source) && input.source.nature === 'observed'
-        && document.records.some(row => (row.status === 'deleted' || row.status === 'invalidated')
-          && isSessionSource(row.source) && row.source.nature === 'observed'
-          && sameObservedEvent(row.source, input.source))) {
-      throw new Error('memory: 该经历已被用户忘记，不能从原会话事件重新创建。')
-    }
-    const duplicate = candidates.find(row => (targets.length === 0 || (targets.length === 1 && targets[0] === row.id))
-        && canonicalFact(row.text) === canonicalFact(input.text) && isDeepStrictEqual(row.scope, scope) && row.expiresAt === input.expiresAt
-        && (!(isSessionSource(input.source) && input.source.nature === 'observed' && isSessionSource(row.source) && row.source.nature === 'observed')
-          || sameObservedEvent(row.source, input.source)))
-    if (duplicate !== undefined) {
-      const nowIso = new Date(Date.now()).toISOString()
-      duplicate.lastUsedAt = newerIsoTimestamp(this.effectiveLastUsedAtOf(duplicate), nowIso)
-      duplicate.useCount = this.effectiveUseCountOf(duplicate) + 1
-      return { state: 'active', record: duplicate, duplicate: true }
-    }
-    // 锁内细粒度 OCC/CAS 并发冲突弃权（Abstain）与双窗口循环震荡熔断：
-    if (!owner && !options.confirmed && options.baseCommitSeq !== undefined) {
-      const baseCommitSeq = options.baseCommitSeq
-      const peerPool = old.length > 0
-        ? old
-        : document.records.filter(row => active(row.id) && conflictsWith(row, proposal, scope, view, overlap))
-      const concurrentPeers = peerPool.filter(row =>
-        row.serialNo !== undefined
-        && row.serialNo > baseCommitSeq
-        && (!isSessionSource(row.source) || !isSessionSource(input.source) || row.source.sessionId !== input.source.sessionId)
-        && trustRankOf(proposal) <= trustRankOf(row),
-      )
-      if (concurrentPeers.length > 0) {
-        if (document.drafts.length >= 256) throw new Error('memory: pending draft limit reached')
-        const peerIds = concurrentPeers.map(r => r.id)
-        const conflictDraft: MemoryDraft = {
-          ...structuredClone(proposal),
-          id: memoryId(randomUUID()),
-          createdAt: new Date(Date.now()).toISOString(),
-          draftReason: 'concurrent-conflict',
-          conflictPeerIds: peerIds,
-          effectClosureHash: computeDraftEffectClosureHash(document, proposal, scope, [...new Set([...targets, ...peerIds])]),
-        }
-        document.drafts.push(conflictDraft)
-        return { state: 'draft', draft: conflictDraft }
-      }
-    }
-    const proposalDomain = effectiveRecordDomain({ domain: proposal.domain, text: proposal.text, scope, source: proposal.source })
-    const resolvedSlot = proposal.slotKey ?? extractDeterministicSlotKey(proposal.text, proposalDomain, proposal.kind)
-    if (!owner && !options.confirmed && resolvedSlot !== undefined && old.length > 0) {
-      const oscillating = this.runtimeDb.recordSlotTransitionAndCheckOscillation(
-        scopeKeyOf(scope),
-        resolvedSlot,
-        proposal.text,
-        old[0]?.text,
-      )
-      if (oscillating) {
-        if (document.drafts.length >= 256) throw new Error('memory: pending draft limit reached')
-        const oscDraft: MemoryDraft = {
-          ...structuredClone(proposal),
-          id: memoryId(randomUUID()),
-          createdAt: new Date(Date.now()).toISOString(),
-          draftReason: 'oscillation-frozen',
-          conflictPeerIds: old.map(r => r.id),
-          effectClosureHash: computeDraftEffectClosureHash(document, proposal, scope, old.map(r => r.id)),
-        }
-        document.drafts.push(oscDraft)
-        return { state: 'draft', draft: oscDraft }
-      }
-    }
-    const draft: MemoryDraft = {
-      ...structuredClone(proposal),
-      id: memoryId(randomUUID()),
-      createdAt: new Date(Date.now()).toISOString(),
-      ...(targets.length > 0 ? { effectClosureHash: computeDraftEffectClosureHash(document, proposal, scope, targets) } : {}),
-    }
-    // 来源确认和编辑手势不能代替用户对谨慎草稿的逐项决定。
-    if (document.cautious) {
-      if (document.drafts.length >= 256) throw new Error('memory: pending draft limit reached')
-      document.drafts.push(draft)
-      return { state: 'draft', draft }
-    }
-    const record = applyEvolution(document, draft, options.approval ?? 'direct', view, owner, overlap)
-    return { state: 'active', record }
   }
 
   /** 显式更正必须指定目标，并复用直接写入的失效与来源链。
@@ -1238,7 +1030,7 @@ export class MemoryStore {
     const isValid = memoryValidity(this.memories)
     const built = {
       docRef: this.memories,
-      minExpiresAt: this.computeMinExpiresAt(this.memories, now),
+      minExpiresAt: computeMinExpiresAt(this.memories, now),
       byId,
       isValid,
     }
@@ -1297,18 +1089,6 @@ export class MemoryStore {
     return tokens
   }
 
-  private computeMinExpiresAt(document: MemoryDocument, now: number): number {
-    let minExpiresAt = Number.POSITIVE_INFINITY
-    for (const row of document.records) {
-      if (row.status !== 'active' || row.expiresAt === undefined) continue
-      const ts = Date.parse(row.expiresAt)
-      if (Number.isFinite(ts) && ts > now && ts < minExpiresAt) {
-        minExpiresAt = ts
-      }
-    }
-    return minExpiresAt
-  }
-
   private find(
     document: MemoryDocument,
     query: string,
@@ -1318,67 +1098,22 @@ export class MemoryStore {
     preferencesDoc: MemoryPreferencesDocument = this.preferences,
   ): MemoryRecord[] {
     const resolvedView = view === undefined ? undefined : this.resolve(view)
-    if (!Number.isInteger(limit) || limit < 1 || limit > 20) throw new Error('memory: search limit must be 1–20')
-    const terms = query.toLocaleLowerCase().trim().split(/\s+/u).filter(Boolean)
-    if (terms.length === 0) return []
     const active = memoryValidity(document)
     const effective = document.records
       .filter(item => active(item.id) && inScope(item.scope, resolvedView) && (category === undefined || item.category === category))
     const preferences = new Map(preferencesDoc.items.map(item => [item.factId, item]))
-    const scopeWeight = (item: MemoryRecord): number => {
-      let bonus = 0
-      if (resolvedView?.workspaceId !== undefined && item.scope.kind === 'workspace' && item.scope.workspaceId === resolvedView.workspaceId) {
-        bonus += 0.08
-      } else if (resolvedView !== undefined && item.scope.kind === 'session' && item.scope.sessionId === resolvedView.sessionId) {
-        bonus += 0.05
-      }
-      if (item.kind === 'feedback') bonus += 0.2
-      if (item.mastery === 'mastered' || item.mastery === 'resolved') bonus -= 0.4
-      return bonus
-    }
-    const usage = (item: MemoryRecord) => preferenceScore(preferences.get(item.factId)) * 0.45
-      + Math.min(0.25, Math.log1p(this.effectiveUseCountOf(item)) * 0.08)
-      + 0.15 / (1 + Math.max(0, Date.now() - Date.parse(this.effectiveLastUsedAtOf(item))) / 86_400_000)
-      + scopeWeight(item)
-    const matches = effective
-      .map(item => ({ item, score: terms.reduce((sum, term) => sum + (item.text.toLocaleLowerCase().includes(term) ? 1 : 0), 0) }))
-      .filter(row => row.score > 0)
-      .sort((a, b) => b.score - a.score || usage(b.item) - usage(a.item)
-        || b.item.createdAt.localeCompare(a.item.createdAt) || a.item.id.localeCompare(b.item.id))
-      .map(row => row.item)
-    if (matches.length >= limit) return matches.slice(0, limit).map(item => this.overlayUsage(item))
-    const matchedIds = new Set(matches.map(item => item.id))
-    const searchIds = this.getBM25Search(document, effective, preferences, preferencesDoc, resolvedView, category)
-
-    const effectiveById = new Map(effective.map(item => [item.id, item]))
-    const lexical = searchIds(query)
-      .filter(id => !matchedIds.has(id))
-      .flatMap((id) => {
-        const item = effectiveById.get(id)
-        return item === undefined ? [] : [item]
-      })
-      .map((item, rank) => ({ item, score: 1 / (rank + 1) + usage(item) }))
-      .sort((a, b) => b.score - a.score)
-      .map(row => row.item)
-    const combined = [...matches, ...lexical]
-    if (combined.length > 0 && combined.length < limit) {
-      const seedWeights = new Map<string, number>()
-      for (const [idx, item] of combined.slice(0, 5).entries()) {
-        seedWeights.set(item.id, 1 / (idx + 1))
-      }
-      const visibleSet = new Set<string>(effective.map(item => item.id))
-      const pprScores = this.runtimeDb.expandWithBipartitePPR(seedWeights, visibleSet)
-      const combinedIds = new Set(combined.map(item => item.id))
-      const expanded = [...pprScores.entries()]
-        .filter(([id, score]) => !combinedIds.has(id as MemoryId) && score >= 0.025)
-        .sort((a, b) => b[1] - a[1])
-        .flatMap(([id]) => {
-          const item = effectiveById.get(id as MemoryId)
-          return item === undefined ? [] : [item]
-        })
-      combined.push(...expanded)
-    }
-    return combined.slice(0, limit).map(item => this.overlayUsage(item))
+    return rankLexicalAndPprSearch({
+      effective,
+      preferences,
+      query,
+      limit,
+      ...(resolvedView === undefined ? {} : { resolvedView }),
+      effectiveUseCountOf: item => this.effectiveUseCountOf(item),
+      effectiveLastUsedAtOf: item => this.effectiveLastUsedAtOf(item),
+      overlayUsage: item => this.overlayUsage(item),
+      getSearchIds: () => this.getBM25Search(document, effective, preferences, preferencesDoc, resolvedView, category),
+      expandWithPpr: (seedWeights, visibleSet) => this.runtimeDb.expandWithBipartitePPR(seedWeights, visibleSet),
+    })
   }
 
   private getBM25Entry(
@@ -1424,7 +1159,7 @@ export class MemoryStore {
       contentGeneration: this.contentGeneration,
       prefsGeneration: this.prefsGeneration,
       activeCount: effective.length,
-      minExpiresAt: this.computeMinExpiresAt(document, now),
+      minExpiresAt: computeMinExpiresAt(document, now),
       searchFn,
       scoredSearchFn,
     }
@@ -1595,31 +1330,12 @@ export class MemoryStore {
           missing = semantic.missing
           complete = semantic.complete
         } else {
-          // 双变量严格单调融合：f(lex, vec) = max(0.985*lex, 0.984*vec) + 0.015*min(lex, vec)，
-          // 既保证任意通道排名提升严格增分（双通道 > 单通道），又保持非云端词法 Rank-0 > 云端 (lex=1, vec=0) > 云端单通道 > 非云端词法 Rank-1。
-          const pureVectorIds = semantic.vectorIds ?? semantic.ids
-          const lexScoreMap = new Map<MemoryId, number>()
-          lexicalHits.forEach((row, rank) => {
-            lexScoreMap.set(row.id, 1 / (60 + rank + 1))
+          selectedIds = fuseCloudAndLexicalRecall({
+            lexicalHitIds: lexicalHits.map(row => row.id),
+            pureVectorIds: semantic.vectorIds ?? semantic.ids,
+            cloudIdSet,
+            limit,
           })
-          const vecScoreMap = new Map<MemoryId, number>()
-          pureVectorIds.forEach((rawId, rank) => {
-            vecScoreMap.set(memoryId(rawId), 1 / (60 + rank + 1))
-          })
-          const rrfScores = new Map<MemoryId, number>()
-          const allIds = new Set<MemoryId>([...lexScoreMap.keys(), ...vecScoreMap.keys()])
-          for (const id of allIds) {
-            const lexScore = lexScoreMap.get(id) ?? 0
-            const vecScore = vecScoreMap.get(id) ?? 0
-            const score = !cloudIdSet.has(id)
-              ? lexScore
-              : Math.max(0.985 * lexScore, 0.984 * vecScore) + 0.015 * Math.min(lexScore, vecScore)
-            if (score > 0) rrfScores.set(id, score)
-          }
-          selectedIds = [...rrfScores.entries()]
-            .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-            .map(([id]) => id)
-            .slice(0, limit)
           mode = 'hybrid-partial'
           reason = undefined
           embedded = semantic.embedded
@@ -1681,7 +1397,7 @@ export class MemoryStore {
         }
         signal?.throwIfAborted()
         const currentView = this.resolve(view)
-        const settled = this.settle(document)
+        const settled = settleExpiredRecords(document)
         const matched = selectRecords(document, currentView, true)
         if (settled.size === 0 && matched.length === 0) {
           this.memories = document
@@ -1858,28 +1574,7 @@ export class MemoryStore {
    * @returns 过滤私有连带内容后的演化副本，附完整审计计算的已撤销状态。
    */
   evolutions(view: MemoryView): MemoryEvolutionView[] {
-    view = this.resolve(view)
-    const undone = new Set(this.memories.evolutions.flatMap(entry => entry.undoOf === undefined ? [] : [entry.undoOf]))
-    const visible = (row: MemoryRecord | undefined) => row !== undefined && inScope(row.scope, view)
-    const undoBlocked = this.undoBlockedByDependencies()
-    return structuredClone(this.memories.evolutions.filter(entry => entry.newIds.length > 0
-      ? entry.newIds.some(id => visible(this.memories.records.find(row => row.id === id))) : visible(entry.before[0]))
-      .map(entry => ({ ...entry, undone: undone.has(entry.id), undoBlocked: undoBlocked(entry),
-        before: entry.before.filter(visible), guards: entry.guards.filter(visible),
-        oldIds: entry.oldIds.filter(id => visible(this.memories.records.find(row => row.id === id))),
-        newIds: entry.newIds.filter(id => visible(this.memories.records.find(row => row.id === id))) })))
-  }
-
-  private undoBlockedByDependencies(): (entry: MemoryDocument['evolutions'][number]) => boolean {
-    const records = new Map(this.memories.records.map(record => [record.id, record]))
-    const active = memoryValidity(this.memories)
-    const activeByFact = new Map(this.memories.records.filter(record => active(record.id)).map(record => [record.factId, record.id]))
-    return entry => entry.newIds.some(id => !active(id)) || entry.guards.some((guard) => {
-      const current = records.get(guard.id)
-      const conflicting = activeByFact.get(guard.factId)
-      return current === undefined || !isDeepStrictEqual(contentRevision(current), contentRevision(guard))
-        || (conflicting !== undefined && !entry.newIds.includes(conflicting))
-    })
+    return buildVisibleEvolutions(this.memories, this.resolve(view))
   }
   /** 撤销生成新版本；并发更正、删除或已撤销时拒绝陈旧操作。
    * @param id - 待操作的稳定条目或演化身份，不接受列表序号。
@@ -1890,7 +1585,7 @@ export class MemoryStore {
   async undo(id: string, view: MemoryView, signal?: AbortSignal): Promise<MemoryRecord[]> {
     const { restored, affectedIds } = await this.mutate((document) => {
       const prevActive = new Set(document.records.filter(row => row.status === 'active').map(row => row.id))
-      const out = this.undoIn(document, id, view)
+      const out = applyUndoInDocument({ document, id, resolvedView: this.resolve(view) })
       const changed = document.records.filter(row => prevActive.has(row.id) && row.status !== 'active').map(row => row.id)
       return { restored: out, affectedIds: changed }
     }, signal)
@@ -1913,59 +1608,15 @@ export class MemoryStore {
       this.preferences = preferences
       signal?.throwIfAborted()
       const resolvedView = this.resolve(view)
-      const matchedEvo = document.evolutions.findLast(
-        evo => evo.kind !== 'undo'
-          && !document.evolutions.some(candidate => candidate.undoOf === evo.id)
-          && evo.newIds.includes(id),
-      )
-      let result: MemoryRevertResult
-      const invalidatedVectorIds = new Set<string>()
       const beforeRecent = structuredClone(recent)
-      if (matchedEvo !== undefined) {
-        const affectedSet = new Set<MemoryId>(matchedEvo.newIds)
-        const prevActiveIds = new Set(document.records.filter(row => row.status === 'active').map(row => row.id))
-        const restored = this.undoIn(document, matchedEvo.id, resolvedView)
-        for (const oldNewId of matchedEvo.newIds) invalidatedVectorIds.add(oldNewId)
-        for (const row of document.records) {
-          if (prevActiveIds.has(row.id) && row.status !== 'active') {
-            affectedSet.add(row.id)
-            invalidatedVectorIds.add(row.id)
-          }
-        }
-        recent.notes = this.bounded(recent.notes, document)
-        result = { kind: 'undo', restored: structuredClone(restored), affectedIds: [...affectedSet] }
-      } else {
-        const active = memoryValidity(document)
-        const target = document.records.find(row => row.id === id)
-        if (target === undefined || !active(id) || !inScope(target.scope, resolvedView)) {
-          throw new Error('memory: 待撤销条目已失效、不存在或当前不可见。')
-        }
-        const affectedSet = new Set<MemoryId>([id])
-        target.status = 'deleted'
-        target.invalidatedBy = id
-        invalidatedVectorIds.add(id)
-        const queue: MemoryId[] = [id]
-        for (let cursor = 0; cursor < queue.length; cursor += 1) {
-          const parentId = queue[cursor]
-          if (parentId === undefined) continue
-          for (const row of document.records) {
-            if (affectedSet.has(row.id) || row.status !== 'active') continue
-            if ((row.derivedFrom ?? []).includes(parentId)) {
-              row.status = 'invalidated'
-              row.invalidatedBy = id
-              affectedSet.add(row.id)
-              invalidatedVectorIds.add(row.id)
-              queue.push(row.id)
-            }
-          }
-        }
-        const softDeleted = document.records.filter(row => affectedSet.has(row.id))
-        recent.notes = this.bounded(recent.notes.filter(note =>
-          !(note.memoryIds ?? []).some(refId => affectedSet.has(refId))
-          && !softDeleted.some(row => sameSource(note.source, row.source) || copies(note.text, row.text)),
-        ), document)
-        result = { kind: 'forget', restored: [], affectedIds: [...affectedSet] }
-      }
+      const { result, invalidatedVectorIds, nextRecentNotes } = applyRevertWriteInDocument({
+        document,
+        recentNotes: recent.notes,
+        id,
+        resolvedView,
+        boundNotes: (notes, memories) => this.bounded(notes, memories),
+      })
+      recent.notes = nextRecentNotes
       signal?.throwIfAborted()
       await this.upgrade(document)
       signal?.throwIfAborted()
@@ -2034,55 +1685,6 @@ export class MemoryStore {
     }, lockOptions(signal)), lockOptions(signal)), signal)
   }
 
-  private undoIn(
-    document: MemoryDocument, id: string, view?: MemoryView, owner = false, source?: MemorySource,
-    overlap?: (first: MemoryScope, second: MemoryScope) => boolean,
-  ): MemoryRecord[] {
-    if (view !== undefined) view = this.resolve(view)
-    const entry = document.evolutions.find(entry => entry.id === id)
-    if (entry === undefined || document.evolutions.some(row => row.undoOf === id)) throw new Error('memory: evolution 不存在或已撤销。')
-    if (entry.kind === 'undo') throw new Error('memory: 请更正当前条目，不循环撤销撤销。')
-    const targets = entry.newIds.length > 0 ? entry.newIds.map(id => document.records.find(row => row.id === id)) : [entry.before[0]]
-    if (!targets.every(row => row !== undefined && (owner || inScope(row.scope, view)))) throw new Error('memory: 撤销目标当前不可见。')
-    for (const guard of entry.guards) {
-      const current = document.records.find(row => row.id === guard.id)
-      if (current === undefined || !isDeepStrictEqual(contentRevision(current), contentRevision(guard))) throw new Error('memory: 原条目已变化，不能撤销。')
-      if (document.records.some(row => row.factId === guard.factId && row.status === 'active' && !entry.newIds.includes(row.id))) throw new Error('memory: 事实已变化，不能撤销。')
-    }
-    const active = memoryValidity(document)
-    if (entry.before.some((old) => {
-      const clearsExpiry = entry.kind === 'expire' && entry.guards.find(row => row.id === old.id)?.status === 'expired'
-      if (!clearsExpiry && old.expiresAt !== undefined && Date.parse(old.expiresAt) <= Date.now()) return false
-      return document.records.some(row =>
-        !entry.newIds.includes(row.id) && active(row.id) && conflictsWith(row, old, old.scope, view, overlap))
-    })) throw new Error('memory: 当前已有冲突的同类事实，不能撤销；请更正当前条目。')
-    const current = entry.newIds.map((id) => {
-      const row = document.records.find(row => row.id === id)
-      if (row === undefined || !memoryValidity(document)(id) || !(owner || inScope(row.scope, view))) throw new Error('memory: 演化结果已变化，不能撤销。')
-      return row
-    })
-    const beforeUndo = structuredClone(current)
-    const ids = new Map(entry.before.map(row => [row.id, memoryId(randomUUID())]))
-    const firstBefore = entry.before[0]
-    if (firstBefore === undefined && current.length > 0) throw new Error('memory: 撤销缺少原条目。')
-    for (const row of current) invalidate(document, row.id, firstBefore === undefined ? undefined : ids.get(firstBefore.id))
-    const restored = entry.before.map((old) => {
-      const { supersededBy: _superseded, invalidatedBy: _invalidated, expiresAt: _expired, ...base } = old
-      const now = new Date(Date.now()).toISOString()
-      const restoredId = requireFound(ids.get(old.id), 'memory: 撤销缺少恢复身份。')
-      const row: MemoryRecord = { ...base, id: restoredId, createdAt: now, lastUsedAt: now, useCount: 0, status: 'active', approvedBy: 'user-undo',
-        replaces: current[0]?.id ?? old.id, historyFrom: [old.id],
-        ...(source === undefined ? {} : { source }),
-        ...(entry.kind === 'expire' && entry.guards.find(row => row.id === old.id)?.status === 'expired'
-          ? {} : old.expiresAt === undefined ? {} : { expiresAt: old.expiresAt }),
-        ...old.derivedFrom === undefined ? {} : { derivedFrom: old.derivedFrom.map(parent => ids.get(parent) ?? parent) } }
-      document.records.push(row)
-      return row
-    })
-    audit(document, 'undo', beforeUndo, restored, `撤销：${entry.summary}`, id)
-    return restored.filter(row => (owner || inScope(row.scope, view)))
-  }
-
   /** Host 批准界面所需草稿；不作为已记忆的检索结果。
    * @returns 未生效的草稿副本，不作为模型检索。
    */
@@ -2105,17 +1707,7 @@ export class MemoryStore {
    * @returns 排序并切片后的当前有效记录副本。
    */
   listApprovedByPriority(view?: MemoryView, limit = 50): MemoryRecord[] {
-    if (limit <= 0) return []
-    const prefs = new Map(this.preferences.items.map(item => [item.factId, item]))
-    return this.listApproved(view)
-      .sort((a, b) => {
-        const pinDiff = Number(prefs.get(b.factId)?.pinned === true) - Number(prefs.get(a.factId)?.pinned === true)
-        if (pinDiff !== 0) return pinDiff
-        const usedDiff = b.lastUsedAt.localeCompare(a.lastUsedAt)
-        if (usedDiff !== 0) return usedDiff
-        return b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id)
-      })
-      .slice(0, limit)
+    return sortApprovedByPriority(this.listApproved(view), this.preferences.items, limit)
   }
 
   /**
@@ -2131,49 +1723,15 @@ export class MemoryStore {
     const resolvedView = this.resolve(view)
     const effective = this.listApproved(resolvedView)
     if (effective.length === 0) return []
-    const nonEmptyQueries = cueTexts.map(text => text.trim()).filter(text => text.length > 0)
-    if (nonEmptyQueries.length === 0) {
-      return this.listApprovedByPriority(resolvedView, limit)
-    }
     const prefs = new Map(this.preferences.items.map(item => [item.factId, item]))
-    const effectiveById = new Map(effective.map(item => [item.id, item]))
     const searchIds = this.getBM25Search(this.memories, effective, prefs, this.preferences, resolvedView)
-    const similarBudget = Math.min(25, limit)
-    const hitCounts = new Map<MemoryId, number>()
-    const bestRank = new Map<MemoryId, number>()
-    for (const query of nonEmptyQueries) {
-      const ranked = searchIds(query).slice(0, 8)
-      for (let rank = 0; rank < ranked.length; rank += 1) {
-        const id = ranked[rank]
-        if (id === undefined || !effectiveById.has(id)) continue
-        hitCounts.set(id, (hitCounts.get(id) ?? 0) + 1)
-        const prevRank = bestRank.get(id)
-        if (prevRank === undefined || rank < prevRank) bestRank.set(id, rank)
-      }
-    }
-    const similar = [...hitCounts.keys()]
-      .sort((a, b) => {
-        const rankDiff = (bestRank.get(a) ?? Number.MAX_SAFE_INTEGER) - (bestRank.get(b) ?? Number.MAX_SAFE_INTEGER)
-        if (rankDiff !== 0) return rankDiff
-        const countDiff = (hitCounts.get(b) ?? 0) - (hitCounts.get(a) ?? 0)
-        if (countDiff !== 0) return countDiff
-        return a.localeCompare(b)
-      })
-      .slice(0, similarBudget)
-      .flatMap((id) => {
-        const item = effectiveById.get(id)
-        return item === undefined ? [] : [item]
-      })
-    const seen = new Set(similar.map(item => item.id))
-    const prioritized = this.listApprovedByPriority(resolvedView, limit)
-    const merged: MemoryRecord[] = [...similar]
-    for (const item of prioritized) {
-      if (merged.length >= limit) break
-      if (seen.has(item.id)) continue
-      seen.add(item.id)
-      merged.push(item)
-    }
-    return structuredClone(merged)
+    return buildConsolidationContext({
+      effective,
+      preferences: this.preferences.items,
+      cueTexts,
+      searchIds,
+      limit,
+    })
   }
   /** 本地审计记录；不注册模型读取工具。
    * @returns 用户问答处理过的原草稿和决定副本。
@@ -2186,25 +1744,7 @@ export class MemoryStore {
     view?: MemoryView,
   ): MemoryRecord[] {
     const resolvedView = view === undefined ? undefined : this.resolve(view)
-    const roots = closureRootsOf(draft)
-    if (roots.length === 0) return []
-    const rootSet = new Set<MemoryId>(roots)
-    const active = memoryValidity(this.memories)
-    const out: MemoryRecord[] = []
-    const seen = new Set<MemoryId>()
-    for (const rootId of roots) {
-      const target = this.memories.records.find(row => row.id === rootId)
-      if (target === undefined) continue
-      const depends = factDependency(this.memories, target.factId)
-      for (const row of this.memories.records) {
-        if (rootSet.has(row.id) || seen.has(row.id) || row.factId === target.factId) continue
-        if (!active(row.id) || !depends(row.id)) continue
-        if (!inScope(row.scope, resolvedView)) continue
-        seen.add(row.id)
-        out.push(structuredClone(row))
-      }
-    }
-    return out
+    return findAffectedDerivedForDraft(this.memories, draft, resolvedView)
   }
 
   /** 捕获用户将看到的精确草稿内容；只供受信 Host 问答链使用。
@@ -2402,81 +1942,20 @@ export class MemoryStore {
    * @returns 同一已提交快照的有界页面。
    */
   ownerOverview(filter: MemoryOwnerFilter, pendingPage: number, approvedPage: number, historyPage: number, evolutionPage: number, query: MemoryOwnerQuery = { text: '', source: 'all' }): MemoryOverview {
-    if (!['all', 'global', 'workspace', 'session'].includes(filter) || ![pendingPage, approvedPage, historyPage, evolutionPage].every(p => Number.isSafeInteger(p) && p >= 0)) throw new Error('memory: invalid owner page')
-    if (!validSearchQuery(query)) throw new Error('memory: invalid owner search')
-    const category = query.category ?? 'all'
-    const historyStatus = query.historyStatus ?? 'all'
-    const domain = query.domain ?? 'all'
-    const mastery = query.mastery ?? 'all'
-    const filePath = query.filePath?.trim().toLocaleLowerCase() ?? ''
-    const terms = query.text.trim().toLocaleLowerCase().split(/\s+/u).filter(Boolean)
-    const matchesQuery = (record: MemoryRecord) => {
-      const manual = record.source.kind === 'owner-ui'
-      if (query.source === 'manual' && !manual || query.source === 'conversation' && manual) return false
-      const content = `${record.text}\n${record.source.detail}`.toLocaleLowerCase()
-      return terms.every(term => content.includes(term))
-    }
-    const matchesCategory = (record: { category: MemoryCategory }) => category === 'all' || record.category === category
-    const matchesDomain = (record: Pick<MemoryProposal, 'domain' | 'text' | 'scope' | 'source'>) => domain === 'all' || effectiveRecordDomain(record) === domain
-    const matchesMastery = (record: Pick<MemoryProposal, 'mastery'>) => mastery === 'all' || (record.mastery ?? 'active') === mastery
-    const matchesFilePath = (record: Pick<MemoryProposal, 'bodyRef' | 'topic'>) =>
-      filePath === '' || (record.bodyRef ?? '').toLocaleLowerCase().includes(filePath) || (record.topic ?? '').toLocaleLowerCase().includes(filePath)
-    const matches = (scope: MemoryScope | undefined) => filter === 'all' || (scope?.kind ?? 'global') === filter
-    const active = memoryValidity(this.memories)
-    const pending = this.memories.drafts.filter(
-      r => matches(r.scope) && matchesCategory(r) && matchesDomain(r) && matchesMastery(r) && matchesFilePath(r),
-    )
-    const preferences = new Map(this.preferences.items.map(item => [item.factId, item]))
-    const approved = this.memories.records
-      .filter(
-        r => active(r.id)
-          && matches(r.scope)
-          && matchesCategory(r)
-          && matchesDomain(r)
-          && matchesMastery(r)
-          && matchesFilePath(r)
-          && matchesQuery(r),
-      )
-      .reverse()
-      .sort((first, second) => preferenceScore(preferences.get(second.factId)) - preferenceScore(preferences.get(first.factId)))
-    const history = this.memories.records
-      .filter(
-        r => !active(r.id)
-          && matches(r.scope)
-          && matchesCategory(r)
-          && matchesDomain(r)
-          && matchesMastery(r)
-          && matchesFilePath(r)
-          && (historyStatus === 'all' || r.status === historyStatus)
-          && matchesQuery(r),
-      )
-      .reverse()
-    const undone = new Set(this.memories.evolutions.flatMap(e => e.undoOf === undefined ? [] : [e.undoOf]))
-    const undoBlocked = this.undoBlockedByDependencies()
-    const evolutions = this.memories.evolutions.filter((e) => {
-      const records = [...e.before, ...e.guards]
-      if (!records.some(r => matches(r.scope))) return false
-      if (category !== 'all' && !records.some(matchesCategory)) return false
-      if (domain !== 'all' && !records.some(matchesDomain)) return false
-      if (mastery !== 'all' && !records.some(matchesMastery)) return false
-      if (filePath !== '' && !records.some(matchesFilePath)) return false
-      if (terms.length === 0 && query.source === 'all') return true
-      return records.some(matchesQuery) || terms.every(term => e.summary.toLocaleLowerCase().includes(term))
-    }).map(e => ({ ...e, undone: undone.has(e.id), undoBlocked: undoBlocked(e) })).reverse()
-    const pendingPages = Math.max(1, Math.ceil(pending.length / 8)), approvedPages = Math.max(1, Math.ceil(approved.length / 20))
-    const historyPages = Math.max(1, Math.ceil(history.length / 20)), evolutionPages = Math.max(1, Math.ceil(evolutions.length / 20))
-    pendingPage = Math.min(pendingPage, pendingPages - 1); approvedPage = Math.min(approvedPage, approvedPages - 1)
-    historyPage = Math.min(historyPage, historyPages - 1); evolutionPage = Math.min(evolutionPage, evolutionPages - 1)
-    const pageApproved = approved.slice(approvedPage * 20, approvedPage * 20 + 20).map(row => this.overlayUsage(row))
-    return structuredClone({ storageDir: this.directory,
-      pending: pending.slice(pendingPage * 8, pendingPage * 8 + 8),
-      approved: pageApproved, ...this.embeddingOverviewFields(),
-      preferences: this.preferences.items.filter(item => pageApproved.some(record => record.factId === item.factId)),
-      history: history.slice(historyPage * 20, historyPage * 20 + 20).map(row => this.overlayUsage(row)),
-      evolutions: evolutions.slice(evolutionPage * 20, evolutionPage * 20 + 20),
-      pendingTotal: pending.length, approvedTotal: approved.length, historyTotal: history.length, evolutionTotal: evolutions.length,
-      pendingPage, approvedPage, historyPage, evolutionPage, pendingPages, approvedPages, historyPages, evolutionPages,
-      recent: this.bounded(this.recent.notes), cautious: this.memories.cautious })
+    return buildOwnerOverview({
+      directory: this.directory,
+      memories: this.memories,
+      preferences: this.preferences.items,
+      recent: this.bounded(this.recent.notes),
+      embeddingFields: this.embeddingOverviewFields(),
+      overlayUsage: row => this.overlayUsage(row),
+      filter,
+      pendingPage,
+      approvedPage,
+      historyPage,
+      evolutionPage,
+      query,
+    })
   }
 
   /**
@@ -2547,87 +2026,23 @@ export class MemoryStore {
     command: MemoryOwnerCommand, signal: AbortSignal, scopeOverlap?: (first: MemoryScope, second: MemoryScope) => boolean,
   ): MemoryOwnerPlan {
     signal.throwIfAborted()
-    const allowed: Record<MemoryOwnerCommand['kind'], string[]> = { remember: ['kind', 'category', 'text', 'scope', 'expiresAt'], correct: ['kind', 'id', 'text', 'expiresAt'],
-      changeScope: ['kind', 'id', 'scope'], forget: ['kind', 'ids'], review: ['kind', 'approveIds', 'rejectIds'], undo: ['kind', 'id'], cautious: ['kind', 'enabled'] }
-    if (!(command.kind in allowed) || Object.keys(command).some(key => !allowed[command.kind].includes(key))) throw new Error('memory: invalid owner command fields')
-    const expected = structuredClone(this.memories), next = structuredClone(expected), id = randomUUID(), at = Date.now()
-    this.settle(next)
-    const relations: { first: MemoryScope; second: MemoryScope; overlaps: boolean }[] = []
-    const overlap = (first: MemoryScope, second: MemoryScope): boolean => {
-      if (scopeOverlap === undefined) throw new Error('memory: 无法核对工作区成员关系，请恢复官方工作区后重试。')
-      const overlaps = scopeOverlap(first, second)
-      relations.push({ first, second, overlaps }); return overlaps
-    }
-    const validateRelations = () => {
-      for (const relation of relations) if (scopeOverlap?.(relation.first, relation.second) !== relation.overlaps) throw new Error('memory: 工作区成员关系已变化，请重新预览。')
-    }
-    const source: MemorySource = { kind: 'owner-ui', operationId: id, detail: '用户在全局记忆管理直接编辑', nature: 'reported' }
-    const active = memoryValidity(next)
-    const get = (id: MemoryId) => { const r = next.records.find(r => r.id === id); if (!r || !active(id)) throw new Error('memory: 当前条目已失效。'); return r }
-    let result: MemoryOwnerResult = {}, after: MemoryProposal[] = [], requiresConfirmation = false
-    const before: MemoryRecord[] = []
-    if (command.kind === 'remember' || command.kind === 'correct' || command.kind === 'changeScope') {
-      const old = command.kind === 'remember' ? undefined : get(command.id)
-      if (old) before.push(structuredClone(old))
-      const scope = command.kind === 'correct' ? requireFound(old, 'memory: 当前条目已失效。').scope : command.scope ?? { kind: 'global' }
-      parseScope(scope)
-      const text = command.kind === 'changeScope' ? requireFound(old, 'memory: 当前条目已失效。').text : command.text
-      const category = old?.category ?? (command.kind === 'remember' ? command.category : 'user_fact')
-      if (!['user_fact', 'ai_background', 'shared_experience'].includes(category)) throw new Error('memory: invalid category')
-      const expiresAt = command.kind === 'changeScope'
-        ? requireFound(old, 'memory: 当前条目已失效。').expiresAt
-        : command.expiresAt === '' ? undefined : command.expiresAt
-      refuseSecrets(text); boundedText(text, 4096, 'memory text')
-      if (expiresAt !== undefined && (!Number.isFinite(Date.parse(expiresAt)) || new Date(expiresAt).toISOString() !== expiresAt)) throw new Error('memory: invalid ISO timestamp')
-      const sameOriginSessionDowngrade = old !== undefined
-        && scope.kind === 'session'
-        && old.scope.kind === 'global'
-        && isSessionSource(old.source)
-        && old.source.sessionId === scope.sessionId
-      requiresConfirmation = needsSensitiveConfirmation(text) || (old !== undefined && !isDeepStrictEqual(old.scope, scope)
-        && !sameOriginSessionDowngrade)
-      const input: MemoryProposal = { text, category, scope, source, ...(old === undefined ? {} : { replaces: old.id }),
-        ...(expiresAt === undefined ? {} : { expiresAt }) }
-      after = [structuredClone(resolveEvolution(next, input, scope, undefined, true))]
-      result = { write: this.rememberIn(next, input, scope, undefined, { confirmed: true, approval: 'owner-ui' }, true, overlap) }
-    } else if (command.kind === 'cautious') {
-      if (typeof command.enabled !== 'boolean') throw new Error('memory: invalid cautious setting')
-      next.cautious = command.enabled; result = { enabled: command.enabled }
-    } else if (command.kind === 'review') {
-      const chosen = [...command.approveIds, ...command.rejectIds]; uniqueIds(chosen)
-      const drafts = chosen.map((id) => { const draft = next.drafts.find(r => r.id === id); if (!draft) throw new Error('memory: draft changed'); return draft })
-      for (const draft of drafts) { refuseSecrets(draft.text); refuseSecrets(draft.source.detail) }
-      after = structuredClone(drafts)
-      for (const id of command.approveIds) {
-        const draft = requireFound(next.drafts.find(r => r.id === id), 'memory: draft changed')
-        applyEvolution(next, draft, 'owner-ui', undefined, true, overlap)
-      }
-      next.drafts = next.drafts.filter(r => !chosen.includes(r.id))
-      const decision = { approve: [...command.approveIds], reject: [...command.rejectIds] }
-      next.approvals.push({ ...decision, id, at: new Date(at).toISOString(), drafts: structuredClone(drafts) })
-      result = { decision }; requiresConfirmation = true
-    } else if (command.kind === 'undo') {
-      const restored = this.undoIn(next, command.id, undefined, true, source, overlap)
-      before.push(...structuredClone(expected.records.filter(r => !next.records.some(n => n.id === r.id && isDeepStrictEqual(n, r)))))
-      after = structuredClone(restored); result = { restored }; requiresConfirmation = true
-    } else {
-      const ids = uniqueIds(command.ids)
-      const affected = forgetAffected(next, ids)
-      before.push(...structuredClone(next.records.filter(r => affected.ids.has(r.id))))
-      for (const r of next.records) if (affected.ids.has(r.id)) { r.status = affected.roots.has(r.factId) ? 'deleted' : 'invalidated'; r.invalidatedBy = ids[0] }
-      result = { forgotten: ids }
-    }
-    if (result.write !== undefined) {
-      const written = result.write.record ?? result.write.draft
-      after = written === undefined ? [] : structuredClone([written])
-    }
-    const changed = expected.records.filter(r => !next.records.some(n => n.id === r.id && isDeepStrictEqual(n, r)))
-    for (const row of changed) if (!before.some(old => old.id === row.id)) before.push(structuredClone(row))
+    const expected = structuredClone(this.memories)
+    const id = randomUUID()
+    const at = Date.now()
+    const { next, result, before, after, requiresConfirmation, validateRelations } = prepareOwnerCommandInDocument({
+      expected,
+      command,
+      planId: id,
+      at,
+      ...(scopeOverlap === undefined ? {} : { scopeOverlap }),
+      effectiveUseCountOf: row => this.effectiveUseCountOf(row),
+      effectiveLastUsedAtOf: row => this.effectiveLastUsedAtOf(row),
+    })
     for (const [key, plan] of this.ownerPlans) if (at - plan.at >= 600_000) this.cancelOwner(key)
     if (this.ownerPlans.size >= 64) throw new Error('memory: too many pending owner plans')
-    const cancel = () =>{  this.cancelOwner(id) }
+    const cancel = () => { this.cancelOwner(id) }
     signal.addEventListener('abort', cancel, { once: true })
-    this.ownerPlans.set(id, { commandKind: command.kind, expected, next, result, at, signal, validateRelations, release: () =>{  signal.removeEventListener('abort', cancel) } })
+    this.ownerPlans.set(id, { commandKind: command.kind, expected, next, result, at, signal, validateRelations, release: () => { signal.removeEventListener('abort', cancel) } })
     return structuredClone({ id, requiresConfirmation, summary: command.kind, before, after, command })
   }
 
@@ -2782,118 +2197,22 @@ export class MemoryStore {
     query: MemoryOwnerQuery = { text: '', source: 'all' },
     signal?: AbortSignal,
   ): Promise<MemoryOverview> {
-    if (!['all', 'global', 'workspace', 'session'].includes(filter)
-      || ![pendingPage, approvedPage, historyPage, evolutionPage].every(p => Number.isSafeInteger(p) && p >= 0)) {
-      throw new Error('memory: 页码必须是非负整数且范围过滤有效。')
-    }
-    if (!validSearchQuery(query)) throw new Error('memory: invalid session search')
-    const category = query.category ?? 'all'
-    const historyStatus = query.historyStatus ?? 'all'
-    const domain = query.domain ?? 'all'
-    const mastery = query.mastery ?? 'all'
-    const filePath = query.filePath?.trim().toLocaleLowerCase() ?? ''
+    validateOverviewParams(filter, [pendingPage, approvedPage, historyPage, evolutionPage], query, 'session')
     await this.settleExpirations(view, signal)
-    view = this.resolve(view)
-    const terms = query.text.trim().toLocaleLowerCase().split(/\s+/u).filter(Boolean)
-    const matchesScope = (scope: MemoryScope | undefined) => {
-      const effectiveScope = scope ?? { kind: 'global' as const }
-      return inScope(effectiveScope, view) && (filter === 'all' || effectiveScope.kind === filter)
-    }
-    const matchesCategory = (record: { category: MemoryCategory }) => category === 'all' || record.category === category
-    const matchesDomain = (record: Pick<MemoryProposal, 'domain' | 'text' | 'scope' | 'source'>) => domain === 'all' || effectiveRecordDomain(record) === domain
-    const matchesMastery = (record: Pick<MemoryProposal, 'mastery'>) => mastery === 'all' || (record.mastery ?? 'active') === mastery
-    const matchesFilePath = (record: Pick<MemoryProposal, 'bodyRef' | 'topic'>) =>
-      filePath === '' || (record.bodyRef ?? '').toLocaleLowerCase().includes(filePath) || (record.topic ?? '').toLocaleLowerCase().includes(filePath)
-    const matchesQuery = (record: MemoryRecord) => {
-      const manual = record.source.kind === 'owner-ui'
-      if ((query.source === 'manual' && !manual) || (query.source === 'conversation' && manual)) return false
-      const content = `${record.text}\n${record.source.detail}`.toLocaleLowerCase()
-      return terms.every(term => content.includes(term))
-    }
-    const pending = this.memories.drafts.filter(
-      row => matchesScope(row.scope) && matchesCategory(row) && matchesDomain(row) && matchesMastery(row) && matchesFilePath(row),
-    )
-    const active = memoryValidity(this.memories)
-    const approved = this.memories.records
-      .filter(
-        row => active(row.id)
-          && matchesScope(row.scope)
-          && matchesCategory(row)
-          && matchesDomain(row)
-          && matchesMastery(row)
-          && matchesFilePath(row)
-          && matchesQuery(row),
-      )
-      .sort((first, second) => second.createdAt.localeCompare(first.createdAt) || first.id.localeCompare(second.id))
-    const history = this.memories.records
-      .filter(
-        row => inScope(row.scope, view)
-          && !active(row.id)
-          && matchesScope(row.scope)
-          && matchesCategory(row)
-          && matchesDomain(row)
-          && matchesMastery(row)
-          && matchesFilePath(row)
-          && (historyStatus === 'all' || row.status === historyStatus)
-          && matchesQuery(row),
-      )
-      .reverse()
-    const recordById = new Map(this.memories.records.map(row => [row.id, row]))
-    const undone = new Set(this.memories.evolutions.flatMap(entry => entry.undoOf === undefined ? [] : [entry.undoOf]))
-    const visibleRow = (row: MemoryRecord | undefined) => row !== undefined && inScope(row.scope, view)
-    const undoBlocked = this.undoBlockedByDependencies()
-    const evolutions = this.memories.evolutions
-      .filter(entry => entry.newIds.length > 0
-        ? entry.newIds.some(id => visibleRow(recordById.get(id)))
-        : visibleRow(entry.before[0]))
-      .map(entry => ({
-        ...entry,
-        undone: undone.has(entry.id),
-        undoBlocked: undoBlocked(entry),
-        before: entry.before.filter(visibleRow),
-        guards: entry.guards.filter(visibleRow),
-        oldIds: entry.oldIds.filter(id => visibleRow(recordById.get(id))),
-        newIds: entry.newIds.filter(id => visibleRow(recordById.get(id))),
-      }))
-      .reverse()
-      .filter((entry) => {
-        const rows = [...entry.before, ...entry.guards]
-        if (filter !== 'all' && !rows.some(r => matchesScope(r.scope))) return false
-        if (category !== 'all' && !rows.some(matchesCategory)) return false
-        if (domain !== 'all' && !rows.some(matchesDomain)) return false
-        if (mastery !== 'all' && !rows.some(matchesMastery)) return false
-        if (filePath !== '' && !rows.some(matchesFilePath)) return false
-        if (terms.length === 0 && query.source === 'all') return true
-        return rows.some(matchesQuery) || terms.every(term => entry.summary.toLocaleLowerCase().includes(term))
-      })
-    const pendingPages = Math.max(1, Math.ceil(pending.length / 8)), approvedPages = Math.max(1, Math.ceil(approved.length / 20))
-    const historyPages = Math.max(1, Math.ceil(history.length / 20)), evolutionPages = Math.max(1, Math.ceil(evolutions.length / 20))
-    pendingPage = Math.min(pendingPage, pendingPages - 1)
-    approvedPage = Math.min(approvedPage, approvedPages - 1)
-    historyPage = Math.min(historyPage, historyPages - 1)
-    evolutionPage = Math.min(evolutionPage, evolutionPages - 1)
-    const pageApproved = approved.slice(approvedPage * 20, (approvedPage + 1) * 20).map(row => this.overlayUsage(row))
-    return structuredClone({
-      pending: pending.slice(pendingPage * 8, (pendingPage + 1) * 8),
-      approved: pageApproved,
-      preferences: this.preferences.items.filter(item => pageApproved.some(record => record.factId === item.factId)),
-      ...this.embeddingOverviewFields(),
-      pendingTotal: pending.length,
-      approvedTotal: approved.length,
-      historyTotal: history.length,
-      evolutionTotal: evolutions.length,
+    const resolvedView = this.resolve(view)
+    return buildSessionOverview({
+      memories: this.memories,
+      preferences: this.preferences.items,
+      recent: this.recentNotes(resolvedView),
+      embeddingFields: this.embeddingOverviewFields(),
+      overlayUsage: row => this.overlayUsage(row),
+      resolvedView,
+      filter,
       pendingPage,
       approvedPage,
-      pendingPages,
-      approvedPages,
       historyPage,
-      historyPages,
       evolutionPage,
-      evolutionPages,
-      history: history.slice(historyPage * 20, (historyPage + 1) * 20).map(row => this.overlayUsage(row)),
-      evolutions: evolutions.slice(evolutionPage * 20, (evolutionPage + 1) * 20),
-      recent: this.recentNotes(view),
-      cautious: this.cautious(),
+      query,
     })
   }
 
@@ -2965,7 +2284,7 @@ export class MemoryStore {
     boundedText(input.source.detail, 1024, 'source detail')
     if (needsSensitiveConfirmation(input.text, input.source.detail) && !confirmed) throw new Error('memory: 敏感内容必须先取得用户确认。')
     const note: RecentNote = { ...structuredClone(input), id: randomUUID(), at: new Date().toISOString(), shadowedSeqs: [] }
-    if (Buffer.byteLength(contextText([note])) > this.maxBytes) return Promise.reject(new Error('memory: recent note exceeds complete context byte limit'))
+    if (Buffer.byteLength(formatRecentContextText([note])) > this.maxBytes) return Promise.reject(new Error('memory: recent note exceeds complete context byte limit'))
     return this.mutateRecent((document) => {
       this.validateRecent(input, view, verifiedSourceText)
       document.notes.push(note)
@@ -2980,48 +2299,12 @@ export class MemoryStore {
    * @param verifiedSourceText - 已核验的完整原话，不作为记忆字段保存。
    */
   validateRecent(input: RecentNoteInput, view?: MemoryView, verifiedSourceText?: string): void {
-    refuseSecrets(verifiedSourceText ?? input.text)
-    refuseSecrets(input.text); refuseSecrets(input.source.detail)
-    if (view !== undefined) {
-      view = this.resolve(view)
-      if ((input.memoryIds ?? []).some(id => this.get(id, view) === undefined)) throw new Error('memory: 近期引用已不在当前可见范围。')
-    }
-    const active = memoryValidity(this.memories)
-    const refs = input.memoryIds ?? []
-    if (refs.some(id => !active(id))) throw new Error('memory: recent note references an unapproved or invalid memory')
-    if (this.memories.drafts.some(draft => copies(input.text, draft.text))) throw new Error('memory: 未批准草稿不能改写为近期事实。')
-    if (this.memories.records.some(record => !active(record.id) && copies(input.text, record.text))
-      && !refs.some((id) => {
-        const row = this.memories.records.find(record => record.id === id)
-        return row !== undefined && copies(input.text, row.text)
-      })) {
-      throw new Error('memory: 历史正文不能借当前版本引用重新成为近期事实。')
-    }
-    const linkedVersions = new Set(refs.flatMap(id => historySources(this.memories, id)))
-    const linkedFacts = new Set(this.memories.records.filter(record => linkedVersions.has(record.id)).map(record => record.factId))
-    const required = this.memories.records.filter(record => sameSource(input.source, record.source) || copies(input.text, record.text))
-    const missing = [...new Set(required.filter(record => !linkedFacts.has(record.factId)).map(record => record.factId))]
-    if (missing.length > 0) throw new Error(`memory: 要点复述或关联已记忆来源，memory_ids 必须包含关联事实：${missing.join(', ')}`)
+    const resolvedView = view === undefined ? undefined : this.resolve(view)
+    validateRecentNote(this.memories, input, resolvedView, verifiedSourceText)
   }
 
   private bounded(notes: readonly RecentNote[], memories = this.memories): RecentNote[] {
-    const active = memoryValidity(memories)
-    const records = new Map(memories.records.map(row => [row.id, row]))
-    const next = notes.filter((note) => {
-      const refs = note.memoryIds ?? []
-      if (!refs.every(active)) return false
-      const linked = refs.map(id => requireFound(records.get(id), 'memory: 近期要点的有效引用缺失。'))
-      const covered = new Set(refs.flatMap(id => historySources(memories, id)).map(id =>
-        requireFound(records.get(id), 'memory: 近期要点的历史来源缺失。').factId))
-      // 先形成近窗、后转为长期事实的旧条目也受同源/全文失效约束。
-      return memories.records.every((row) => {
-        if (active(row.id)) return true
-        if (copies(note.text, row.text) && !linked.some(current => copies(note.text, current.text))) return false
-        return !sameSource(note.source, row.source) || covered.has(row.factId)
-      })
-    }).slice(-this.maxItems)
-    while (next.length > 0 && Buffer.byteLength(contextText(next)) > this.maxBytes) next.shift()
-    return next
+    return boundRecentNotes(notes, memories, this.maxItems, this.maxBytes)
   }
 
   /**
@@ -3032,42 +2315,7 @@ export class MemoryStore {
    * @returns 多行有界记忆列表；无有效条目时返回空字符串。
    */
   renderVoiceSummary(view: MemoryView, maxItems = 10, maxChars = 1000): string {
-    if (maxItems <= 0 || maxChars <= 0) return ''
-    const now = Date.now()
-    const prefs = new Map(this.preferences.items.map(item => [item.factId, item]))
-    const records = this.listApproved(view).filter(
-      row => (row.expiresAt === undefined || Date.parse(row.expiresAt) > now)
-        && row.source.nature !== 'fictional'
-        && row.mastery !== 'mastered'
-        && row.mastery !== 'resolved'
-        && row.domain !== 'project'
-        && row.domain !== 'study',
-    )
-    if (records.length === 0) return ''
-    records.sort((first, second) => {
-      const firstPref = prefs.get(first.factId)
-      const secondPref = prefs.get(second.factId)
-      const pinDiff = Number(secondPref?.pinned === true) - Number(firstPref?.pinned === true)
-      if (pinDiff !== 0) return pinDiff
-      const importanceDiff = (secondPref?.importance ?? 0) - (firstPref?.importance ?? 0)
-      if (importanceDiff !== 0) return importanceDiff
-      const feedbackDiff = Number(second.kind === 'feedback') - Number(first.kind === 'feedback')
-      if (feedbackDiff !== 0) return feedbackDiff
-      const usedDiff = second.lastUsedAt.localeCompare(first.lastUsedAt)
-      return usedDiff !== 0 ? usedDiff : second.createdAt.localeCompare(first.createdAt)
-    })
-    const lines: string[] = []
-    let total = 0
-    for (const row of records.slice(0, maxItems)) {
-      const snippet = row.text.replaceAll(/<\/?memory>/giu, '').replaceAll(/\s+/gu, ' ').trim().slice(0, 120)
-      if (!snippet) continue
-      const line = `- [${row.category}] ${snippet}`
-      const nextTotal = total + (lines.length > 0 ? 1 : 0) + line.length
-      if (nextTotal > maxChars) break
-      lines.push(line)
-      total = nextTotal
-    }
-    return lines.join('\n')
+    return renderVoiceSummaryFromRecords(this.listApproved(view), this.preferences.items, maxItems, maxChars)
   }
 
   /** 每次同步投影检查授权分享、本会话可见来源与长期失效关系。
@@ -3084,30 +2332,19 @@ export class MemoryStore {
     maxBytes?: number,
     options?: { readonly excludeDomains?: readonly MemoryDomain[] },
   ): string {
-    if (maxBytes !== undefined && maxBytes <= 0) return ''
-    const excludeSet = options?.excludeDomains && options.excludeDomains.length > 0
-      ? new Set<MemoryDomain>(options.excludeDomains)
-      : undefined
-    const filtered = this.bounded(this.recent.notes).filter((note) => {
-      if (note.sharing === 'session' && note.source.sessionId !== sessionId) return false
-      if (!(note.memoryIds ?? []).every((id) => {
-        const row = this.get(id)
-        if (row === undefined || !inScope(row.scope, view)) return false
-        if (excludeSet !== undefined && excludeSet.has(effectiveRecordDomain(row))) return false
-        return true
-      })) return false
-      if (excludeSet !== undefined) {
-        if (excludeSet.has('study') && isStudyMemoryText(note.text)) return false
-        if (excludeSet.has('project') && isProjectMemoryText(note.text)) return false
-      }
-      return note.source.sessionId !== sessionId || !note.source.seqs.some(seq => visible.has(seq))
+    const { byId, isValid } = this.getLiveIndex()
+    return renderRecentContext({
+      boundedNotes: this.bounded(this.recent.notes),
+      getActiveRecord: (id) => {
+        const row = byId.get(id)
+        return row !== undefined && isValid(id) ? row : undefined
+      },
+      sessionId,
+      visible,
+      view,
+      ...(maxBytes === undefined ? {} : { maxBytes }),
+      ...(options?.excludeDomains === undefined ? {} : { excludeDomains: options.excludeDomains }),
     })
-    if (maxBytes === undefined) return contextText(filtered)
-    const trimmed = [...filtered]
-    while (trimmed.length > 0 && Buffer.byteLength(contextText(trimmed), 'utf8') > maxBytes) {
-      trimmed.shift()
-    }
-    return contextText(trimmed)
   }
 
   /**
@@ -3134,101 +2371,14 @@ export class MemoryStore {
     view: MemoryView = { sessionId },
     maxBytes?: number,
   ): { readonly text: string; readonly ids: ReadonlySet<MemoryId> } {
-    const empty = { text: '', ids: new Set<MemoryId>() } as const
-    const defaultBudget = Math.min(this.maxBytes, 4096)
-    const budget = maxBytes === undefined ? defaultBudget : Math.min(maxBytes, defaultBudget)
-    if (budget <= 0) return empty
-    const now = Date.now()
-    const prefByFact = new Map<string, MemoryPreference>()
-    for (const pref of this.preferences.items) prefByFact.set(pref.factId, pref)
-
-    const outOfWindow = this.listApproved(view).filter((record) => {
-      if (record.expiresAt !== undefined && Date.parse(record.expiresAt) <= now) return false
-      if (record.mastery === 'mastered' || record.mastery === 'resolved') return false
-      const inCurrentWindow = isSessionSource(record.source)
-        && record.source.sessionId === sessionId
-        && record.source.seqs.some(seq => visible.has(seq))
-      return !inCurrentWindow
+    return renderCoreContextFromRecords({
+      approvedRecords: this.listApproved(view),
+      preferences: this.preferences.items,
+      maxBytesCap: this.maxBytes,
+      sessionId,
+      visible,
+      ...(maxBytes === undefined ? {} : { maxBytes }),
     })
-    if (outOfWindow.length === 0) return empty
-
-    // 稳态 <core_memory> 排序严禁依赖易变 useCount / lastUsedAt / Date.now()，保住前缀 KV-Cache 稳定与避免工具循环中途重复追加 4KB 块。
-    const byPriority = (a: MemoryRecord, b: MemoryRecord): number => {
-      const pa = prefByFact.get(a.factId), pb = prefByFact.get(b.factId)
-      const pinDiff = Number(pb?.pinned === true) - Number(pa?.pinned === true)
-      if (pinDiff !== 0) return pinDiff
-      const fbDiff = Number(b.kind === 'feedback') - Number(a.kind === 'feedback')
-      if (fbDiff !== 0) return fbDiff
-      const impDiff = (pb?.importance ?? 0) - (pa?.importance ?? 0)
-      if (impDiff !== 0) return impDiff
-      const wsDiff = Number(b.scope.kind === 'workspace') - Number(a.scope.kind === 'workspace')
-      if (wsDiff !== 0) return wsDiff
-      const createdDiff = b.createdAt.localeCompare(a.createdAt)
-      return createdDiff !== 0 ? createdDiff : a.id.localeCompare(b.id)
-    }
-
-    const picked = new Map<string, MemoryRecord>()
-    const pinnedRows = outOfWindow
-      .filter(row => prefByFact.get(row.factId)?.pinned === true)
-      .sort(byPriority)
-    for (const row of pinnedRows) picked.set(row.id, row)
-
-    const topFeedback = outOfWindow
-      .filter(row => row.kind === 'feedback' && !picked.has(row.id))
-      .sort(byPriority)
-      .slice(0, 4)
-    for (const row of topFeedback) picked.set(row.id, row)
-
-    const topWorkspace = outOfWindow
-      .filter(row => row.scope.kind === 'workspace' && !picked.has(row.id))
-      .sort(byPriority)
-      .slice(0, 6)
-    for (const row of topWorkspace) picked.set(row.id, row)
-
-    const topUserFacts = outOfWindow
-      .filter(row => row.category === 'user_fact' && !picked.has(row.id))
-      .sort(byPriority)
-      .slice(0, 5)
-    for (const row of topUserFacts) picked.set(row.id, row)
-
-    const topSharedExperiences = outOfWindow
-      .filter(row => row.category === 'shared_experience' && !picked.has(row.id))
-      .sort(byPriority)
-      .slice(0, 3)
-    for (const row of topSharedExperiences) picked.set(row.id, row)
-
-    const topAiBackgrounds = outOfWindow
-      .filter(row => row.category === 'ai_background' && !picked.has(row.id))
-      .sort(byPriority)
-      .slice(0, 2)
-    for (const row of topAiBackgrounds) picked.set(row.id, row)
-
-    if (picked.size === 0) return empty
-    const ordered = [...picked.values()].sort(byPriority)
-    const entries: { category: MemoryCategory; scope: MemoryScope['kind']; text: string }[] = []
-    const includedIds = new Set<MemoryId>()
-    const wrapCore = (items: readonly { category: MemoryCategory; scope: MemoryScope['kind']; text: string }[]) =>
-      `<core_memory>\n${JSON.stringify(items)}\n</core_memory>`
-    const perEntryCap = ordered.length > 1
-      ? Math.max(MIN_TRUNCATED_BODY_BYTES + 64, Math.floor(budget * 0.45))
-      : budget
-    for (let idx = 0; idx < ordered.length; idx += 1) {
-      const row = ordered[idx]
-      if (row === undefined) continue
-      const currentBytes = entries.length === 0 ? 0 : Buffer.byteLength(wrapCore(entries), 'utf8')
-      if (budget - currentBytes < MIN_TRUNCATED_BODY_BYTES + 48) break
-      const remainingItems = ordered.length - idx
-      const entryBudget = remainingItems > 1 && entries.length < 2
-        ? Math.min(budget, currentBytes + perEntryCap)
-        : budget
-      if (appendBoundedContextEntry(entries, row, entryBudget, wrapCore)) {
-        includedIds.add(row.id)
-      }
-    }
-    return {
-      text: entries.length === 0 ? '' : wrapCore(entries),
-      ids: includedIds,
-    }
   }
 
   /**
@@ -3240,50 +2390,10 @@ export class MemoryStore {
    * @param view - 当前工作区与会话可见视角。
    * @param excludeIds - 需跳过的已注入记忆 ID 集合。
    * @param maxBytes - 可选的最大 UTF-8 字节预算。
-   * @param limit - 最多返回的预召回条数，默认 3 条。
+   * @param limit - 最多返回的预召回条数，默认 5 条。
    * @param excludeTexts - 可选的近期已召回正文去重集合。
    * @returns 有界的 `<recalled_memory>` 上下文块；无高置信命中时返回空字符串。
    */
-  private sanitizeRecallQuery(rawQuery: string): string {
-    const collapsed = rawQuery
-      .replaceAll(/<\/?(?:core_memory|recent_memory|recalled_memory|companion_expression|system-reminder)[^>]*>/giu, ' ')
-      .replaceAll(/\s+/gu, ' ')
-      .trim()
-    if (collapsed.length <= 480) return collapsed
-    // 长粘贴（报错堆栈/数学题）采用头尾各 240 字采样，既保留题干/模块头又不丢失末尾核心问题。
-    return `${collapsed.slice(0, 240)} ${collapsed.slice(-240)}`
-  }
-
-  private pickDiverseRecords(
-    scored: readonly { record: MemoryRecord; score: number }[],
-    maxHits: number,
-  ): MemoryRecord[] {
-    const picked: MemoryRecord[] = []
-    const pickedTokenSets: ReadonlySet<string>[] = []
-    const tokenSetOf = (text: string): ReadonlySet<string> =>
-      new Set(prepareBM25Tokens(text).map(tok => tok.term))
-    for (const entry of scored) {
-      if (picked.length >= maxHits) break
-      const tokens = tokenSetOf(entry.record.text)
-      if (tokens.size > 0) {
-        let tooSimilar = false
-        for (const existing of pickedTokenSets) {
-          let overlap = 0
-          for (const t of tokens) if (existing.has(t)) overlap += 1
-          const jaccard = overlap / Math.max(1, tokens.size + existing.size - overlap)
-          if (jaccard >= 0.78) {
-            tooSimilar = true
-            break
-          }
-        }
-        if (tooSimilar) continue
-      }
-      picked.push(entry.record)
-      pickedTokenSets.push(tokens)
-    }
-    return picked
-  }
-
   renderRelevantContext(
     sessionId: SessionId,
     visible: ReadonlySet<number>,
@@ -3294,7 +2404,7 @@ export class MemoryStore {
     limit = 5,
     excludeTexts?: ReadonlySet<string>,
   ): string {
-    const cleaned = this.sanitizeRecallQuery(query)
+    const cleaned = sanitizeRecallQuery(query)
     if (cleaned.length < 2 || !Number.isInteger(limit) || limit <= 0) return ''
 
     const defaultBudget = Math.min(this.maxBytes, 2048)
@@ -3306,90 +2416,25 @@ export class MemoryStore {
     const effective = this.memories.records.filter(item => active(item.id) && inScope(item.scope, resolvedView))
     if (effective.length === 0) return ''
 
-    const now = Date.now()
     const preferences = new Map(this.preferences.items.map(item => [item.factId, item]))
     const { scoredSearchFn } = this.getBM25Entry(this.memories, effective, preferences, this.preferences, resolvedView)
-    const effectiveById = new Map(effective.map(item => [item.id, item]))
-    const maxHits = Math.min(limit, 5)
-    const candidateLimit = Math.min(24, Math.max(maxHits * 4, 16))
-    const isEligibleRecord = (record: MemoryRecord): boolean => {
-      if (excludeIds.has(record.id)) return false
-      if (record.mastery === 'mastered' || record.mastery === 'resolved') return false
-      if (excludeTexts !== undefined && excludeTexts.has(record.text.trim())) return false
-      if (record.expiresAt !== undefined && Date.parse(record.expiresAt) <= now) return false
-      const inCurrentWindow = isSessionSource(record.source)
-        && record.source.sessionId === sessionId
-        && record.source.seqs.some(seq => visible.has(seq))
-      return !inCurrentWindow
-    }
-    const scoreMultiplierOf = (record: MemoryRecord): number => {
-      const pinned = preferences.get(record.factId)?.pinned === true
-      const scopeMultiplier = record.scope.kind === 'workspace'
-        ? 1.08
-        : record.scope.kind === 'session'
-          ? 1.05
-          : record.kind === 'feedback'
-            ? 1.25
-            : 1.0
-      return scopeMultiplier * this.effectiveEbbinghausScore(record, pinned, now) * this.utilityMultiplierOf(record.id)
-    }
-    const scoredCandidates: { record: MemoryRecord; score: number }[] = []
-    let topEligibleLexicalScore = 0
     const { lexicalNoiseRatio, pprMinScore } = this.memoHarnessState.knobs
-    for (const hit of scoredSearchFn(cleaned)) {
-      const record = effectiveById.get(hit.id)
-      if (record === undefined || !isEligibleRecord(record)) continue
-      if (topEligibleLexicalScore === 0) {
-        topEligibleLexicalScore = hit.lexicalScore
-      } else if (hit.lexicalScore < Math.max(MIN_BM25_SCORE, topEligibleLexicalScore * lexicalNoiseRatio)) {
-        // MemGAS + MemoHarness 纯词法相关性分差剪枝（不受置顶/重要度 boost 扭曲）：过滤远低于最优词法命中的噪声尾巴。
-        continue
-      }
-      // Preserve real BM25 score margin (scaled to 0..0.5 matching PPR scale) instead of an arbitrary 1/(rank+2) cliff.
-      const lexicalWeight = 0.5 * (hit.lexicalScore / topEligibleLexicalScore)
-      scoredCandidates.push({
-        record,
-        score: lexicalWeight * scoreMultiplierOf(record),
-      })
-      if (scoredCandidates.length >= candidateLimit) break
-    }
-    if (scoredCandidates.length > 0 && scoredCandidates.length < maxHits) {
-      const seedWeights = new Map<string, number>()
-      for (const [idx, item] of scoredCandidates.slice(0, 5).entries()) {
-        seedWeights.set(item.record.id, 1 / (idx + 1))
-      }
-      const visibleSet = new Set<string>(effective.map(item => item.id))
-      const pprScores = this.runtimeDb.expandWithBipartitePPR(seedWeights, visibleSet)
-      const existingIds = new Set<MemoryId>(scoredCandidates.map(c => c.record.id))
-      for (const [rawId, pprScore] of [...pprScores.entries()].sort((a, b) => b[1] - a[1])) {
-        if (pprScore < pprMinScore) continue
-        const id = rawId as MemoryId
-        if (existingIds.has(id)) continue
-        const record = effectiveById.get(id)
-        if (record === undefined || !isEligibleRecord(record)) continue
-        existingIds.add(id)
-        scoredCandidates.push({
-          record,
-          score: Math.min(0.45, pprScore) * scoreMultiplierOf(record),
-        })
-        if (scoredCandidates.length >= candidateLimit) break
-      }
-    }
-    scoredCandidates.sort(
-      (a, b) => b.score - a.score
-        || b.record.createdAt.localeCompare(a.record.createdAt)
-        || a.record.id.localeCompare(b.record.id),
-    )
-    const picked = this.pickDiverseRecords(scoredCandidates, maxHits)
-    if (picked.length === 0) return ''
-
-    const entries: { category: MemoryCategory; scope: MemoryScope['kind']; text: string }[] = []
-    const wrapRecalled = (items: readonly { category: MemoryCategory; scope: MemoryScope['kind']; text: string }[]) =>
-      `<recalled_memory>\n${JSON.stringify(items)}\n</recalled_memory>`
-    for (const row of picked) {
-      appendBoundedContextEntry(entries, row, budget, wrapRecalled)
-    }
-    return entries.length === 0 ? '' : wrapRecalled(entries)
+    return renderRelevantContextFromHits({
+      sessionId,
+      visible,
+      effective,
+      preferences,
+      scoredHits: scoredSearchFn(cleaned),
+      expandWithPpr: (seedWeights, visibleSet) => this.runtimeDb.expandWithBipartitePPR(seedWeights, visibleSet),
+      effectiveEbbinghausScore: (record, pinned, nowMs) => this.effectiveEbbinghausScore(record, pinned, nowMs),
+      utilityMultiplierOf: id => this.utilityMultiplierOf(id),
+      lexicalNoiseRatio,
+      pprMinScore,
+      excludeIds,
+      ...(excludeTexts === undefined ? {} : { excludeTexts }),
+      budget,
+      limit,
+    })
   }
 
   private renderStableContextInternal(
@@ -3400,21 +2445,14 @@ export class MemoryStore {
   ): { readonly text: string; readonly coreIds: ReadonlySet<MemoryId> } {
     if (maxBytes <= 0) return { text: '', coreIds: new Set() }
     const resolvedView = this.resolve(view)
-    const referencedVisibleSeqs = new Set<number>()
-    for (const note of this.recent.notes) {
-      if (note.source.sessionId !== sessionId) continue
-      for (const seq of note.source.seqs) {
-        if (visible.has(seq)) referencedVisibleSeqs.add(seq)
-      }
-    }
-    for (const record of this.memories.records) {
-      if (!isSessionSource(record.source) || record.source.sessionId !== sessionId) continue
-      for (const seq of record.source.seqs) {
-        if (visible.has(seq)) referencedVisibleSeqs.add(seq)
-      }
-    }
-    const visibleKey = [...referencedVisibleSeqs].sort((a, b) => a - b).join(',')
-    const cacheKey = `${sessionId}\0${resolvedView.sessionId}\0${resolvedView.workspaceId ?? ''}\0${maxBytes}\0${visibleKey}`
+    const cacheKey = buildStableContextCacheKey({
+      notes: this.recent.notes,
+      records: this.memories.records,
+      sessionId,
+      resolvedView,
+      visible,
+      maxBytes,
+    })
     const now = Date.now()
     const cached = this.stableContextCache.get(cacheKey)
     if (
@@ -3428,16 +2466,11 @@ export class MemoryStore {
       this.stableContextCache.set(cacheKey, cached)
       return { text: cached.text, coreIds: cached.coreIds }
     }
-    // 为 <core_memory> 预留稳态保底配额，避免大量 <recent_memory> 饿死核心记忆；未使用空间再回补给近期要点。
-    const probeCore = this.renderCoreContextInternal(sessionId, visible, resolvedView, maxBytes)
-    const coreReserved = probeCore.text.length > 0
-      ? Math.min(Buffer.byteLength(probeCore.text, 'utf8'), Math.min(1800, Math.floor(maxBytes * 0.45)))
-      : 0
-    const recentBudget = Math.max(0, maxBytes - coreReserved - (coreReserved > 0 ? 1 : 0))
-    const recent = recentBudget > 0 ? this.renderRecent(sessionId, visible, resolvedView, recentBudget) : ''
-    const remAfterRecent = maxBytes - Buffer.byteLength(recent, 'utf8') - (recent.length > 0 ? 1 : 0)
-    const core = this.renderCoreContextInternal(sessionId, visible, resolvedView, remAfterRecent)
-    const text = [recent, core.text].filter(Boolean).join('\n')
+    const parts = computeStableContextParts({
+      maxBytes,
+      renderCore: budget => this.renderCoreContextInternal(sessionId, visible, resolvedView, budget),
+      renderRecent: budget => this.renderRecent(sessionId, visible, resolvedView, budget),
+    })
     while (this.stableContextCache.size >= 16) {
       const oldest = this.stableContextCache.keys().next().value
       if (oldest === undefined) break
@@ -3447,11 +2480,11 @@ export class MemoryStore {
       contentGeneration: this.contentGeneration,
       prefsGeneration: this.prefsGeneration,
       recentRef: this.recent,
-      minExpiresAt: this.computeMinExpiresAt(this.memories, now),
-      text,
-      coreIds: core.ids,
+      minExpiresAt: computeMinExpiresAt(this.memories, now),
+      text: parts.text,
+      coreIds: parts.coreIds,
     })
-    return { text, coreIds: core.ids }
+    return { text: parts.text, coreIds: parts.coreIds }
   }
 
   /**
@@ -3490,30 +2523,14 @@ export class MemoryStore {
       return { text: '', recentText: '', coreText: '', coreIds: new Set(), coreSnippets: new Map() }
     }
     const resolvedView = this.resolve(view)
-    const probeCore = this.renderCoreContextInternal(sessionId, visible, resolvedView, maxBytes)
-    const coreReserved = probeCore.text.length > 0
-      ? Math.min(Buffer.byteLength(probeCore.text, 'utf8'), Math.min(1800, Math.floor(maxBytes * 0.45)))
-      : 0
-    const recentBudget = Math.max(0, maxBytes - coreReserved - (coreReserved > 0 ? 1 : 0))
-    const recentText = recentBudget > 0 ? this.renderRecent(sessionId, visible, resolvedView, recentBudget) : ''
-    const remAfterRecent = maxBytes - Buffer.byteLength(recentText, 'utf8') - (recentText.length > 0 ? 1 : 0)
-    const core = this.renderCoreContextInternal(sessionId, visible, resolvedView, remAfterRecent)
-    const coreSnippets = new Map<MemoryId, string>()
-    if (core.ids.size > 0) {
-      const byId = new Map(this.memories.records.map(r => [r.id, r]))
-      for (const id of core.ids) {
-        const row = byId.get(id)
-        if (row !== undefined) {
-          coreSnippets.set(id, row.text.replaceAll(/<\/?[\w:-]+>/gu, ' ').replaceAll(/\s+/gu, ' ').trim().slice(0, 48))
-        }
-      }
-    }
+    const parts = computeStableContextParts({
+      maxBytes,
+      renderCore: budget => this.renderCoreContextInternal(sessionId, visible, resolvedView, budget),
+      renderRecent: budget => this.renderRecent(sessionId, visible, resolvedView, budget),
+    })
     return {
-      text: [recentText, core.text].filter(Boolean).join('\n'),
-      recentText,
-      coreText: core.text,
-      coreIds: core.ids,
-      coreSnippets,
+      ...parts,
+      coreSnippets: buildCoreSnippets(this.memories.records, parts.coreIds),
     }
   }
 
@@ -3530,16 +2547,12 @@ export class MemoryStore {
   ): string {
     if (maxBytes <= 0) return ''
     const resolvedView = this.resolve(view)
-    const frozenBytes = frozenCoreText.length > 0 ? Buffer.byteLength(frozenCoreText, 'utf8') : 0
-    if (frozenBytes === 0) {
-      return this.renderRecent(sessionId, visible, resolvedView, maxBytes)
-    }
-    if (frozenBytes > maxBytes) {
-      return this.renderStableContextInternal(sessionId, visible, resolvedView, maxBytes).text
-    }
-    const recentBudget = Math.max(0, maxBytes - frozenBytes - 1)
-    const recentText = recentBudget > 0 ? this.renderRecent(sessionId, visible, resolvedView, recentBudget) : ''
-    return [recentText, frozenCoreText].filter(Boolean).join('\n')
+    return renderStableWithFrozenCoreText({
+      frozenCoreText,
+      maxBytes,
+      renderRecent: budget => this.renderRecent(sessionId, visible, resolvedView, budget),
+      renderFallbackStable: budget => this.renderStableContextInternal(sessionId, visible, resolvedView, budget).text,
+    })
   }
 
   /**
@@ -3552,47 +2565,13 @@ export class MemoryStore {
   ): { readonly id: MemoryId; readonly snippet: string; readonly truncated: boolean } | undefined {
     const resolvedView = view === undefined ? undefined : this.resolve(view)
     const { byId, isValid } = this.getLiveIndex()
-    const successors = new Map<MemoryId, MemoryId[]>()
-    const addEdge = (from: MemoryId, to: MemoryId): void => {
-      const list = successors.get(from)
-      if (list === undefined) successors.set(from, [to])
-      else list.push(to)
-    }
-    for (const row of this.memories.records) {
-      if (row.supersededBy !== undefined) addEdge(row.id, row.supersededBy)
-      if (row.replaces !== undefined) addEdge(row.replaces, row.id)
-      if (row.historyFrom !== undefined) {
-        for (const prevId of row.historyFrom) addEdge(prevId, row.id)
-      }
-    }
-    const MAX_DELTA_REPLACEMENT_CHARS = 200
-    const visited = new Set<MemoryId>([oldId])
-    const queue: MemoryId[] = [oldId]
-    while (queue.length > 0) {
-      const current = queue.shift()
-      if (current === undefined) break
-      const nextIds = successors.get(current)
-      if (nextIds === undefined) continue
-      for (const nextId of nextIds) {
-        if (visited.has(nextId)) continue
-        visited.add(nextId)
-        const candidate = byId.get(nextId)
-        if (candidate === undefined) continue
-        if (isValid(candidate.id)) {
-          if (resolvedView === undefined || inScope(candidate.scope, resolvedView)) {
-            const cleaned = candidate.text.replaceAll(/<\/?[\w:-]+>/gu, ' ').replaceAll(/\s+/gu, ' ').trim()
-            if (cleaned.length > 0) {
-              const truncated = cleaned.length > MAX_DELTA_REPLACEMENT_CHARS
-              const snippet = truncated ? `${cleaned.slice(0, MAX_DELTA_REPLACEMENT_CHARS)}…` : cleaned
-              return { id: candidate.id, snippet, truncated }
-            }
-          }
-          continue
-        }
-        queue.push(nextId)
-      }
-    }
-    return undefined
+    return findActiveReplacementInRecords({
+      records: this.memories.records,
+      byId,
+      isValid,
+      oldId,
+      ...(resolvedView === undefined ? {} : { resolvedView }),
+    })
   }
 
   /**
@@ -3613,34 +2592,12 @@ export class MemoryStore {
     if (maxBytes <= 0) return []
     const resolvedView = this.resolve(view)
     // 与 renderStableContextSnapshot 采用完全一致的 <recent_memory> 剩余预算分配，防止首轮因预算口径差异误发 <memory_update>。
-    const probeCore = this.renderCoreContextInternal(sessionId, visible, resolvedView, maxBytes)
-    const coreReserved = probeCore.text.length > 0
-      ? Math.min(Buffer.byteLength(probeCore.text, 'utf8'), Math.min(1800, Math.floor(maxBytes * 0.45)))
-      : 0
-    const recentBudget = Math.max(0, maxBytes - coreReserved - (coreReserved > 0 ? 1 : 0))
-    const recentText = recentBudget > 0 ? this.renderRecent(sessionId, visible, resolvedView, recentBudget) : ''
-    const remAfterRecent = maxBytes - Buffer.byteLength(recentText, 'utf8') - (recentText.length > 0 ? 1 : 0)
-    const core = this.renderCoreContextInternal(sessionId, visible, resolvedView, remAfterRecent)
-    if (core.ids.size === 0) return []
-    const MAX_DELTA_UPDATE_CHARS = 200
-    const byId = new Map(this.memories.records.map(r => [r.id, r]))
-    const out: {
-      readonly id: MemoryId
-      readonly category: MemoryCategory
-      readonly scope: MemoryScope['kind']
-      readonly text: string
-      readonly truncated: boolean
-    }[] = []
-    for (const id of core.ids) {
-      const row = byId.get(id)
-      if (row === undefined) continue
-      const cleaned = row.text.replaceAll(/<\/?[\w:-]+>/gu, ' ').replaceAll(/\s+/gu, ' ').trim()
-      if (cleaned.length === 0) continue
-      const truncated = cleaned.length > MAX_DELTA_UPDATE_CHARS
-      const snippet = truncated ? `${cleaned.slice(0, MAX_DELTA_UPDATE_CHARS)}…` : cleaned
-      out.push({ id: row.id, category: row.category, scope: row.scope.kind, text: snippet, truncated })
-    }
-    return out
+    const { coreIds } = computeStableContextParts({
+      maxBytes,
+      renderCore: budget => this.renderCoreContextInternal(sessionId, visible, resolvedView, budget),
+      renderRecent: budget => this.renderRecent(sessionId, visible, resolvedView, budget),
+    })
+    return buildActiveCoreCandidates(this.memories.records, coreIds)
   }
 
   /**
@@ -3693,7 +2650,7 @@ export class MemoryStore {
     excludeTexts?: ReadonlySet<string>,
     overrideExcludeIds?: ReadonlySet<MemoryId>,
   ): Promise<string> {
-    const cleaned = this.sanitizeRecallQuery(query)
+    const cleaned = sanitizeRecallQuery(query)
     if (cleaned.length < 2 || !Number.isInteger(limit) || limit <= 0) return ''
     const coreIds = overrideExcludeIds ?? this.renderStableContextInternal(sessionId, visible, view, stableMaxBytes).coreIds
     if (this.resolveEmbeddingFn().mode === 'lexical') {
@@ -3711,47 +2668,17 @@ export class MemoryStore {
       if (outcome.mode === 'keyword' || outcome.records.length === 0) {
         return this.renderRelevantContext(sessionId, visible, cleaned, view, coreIds, maxBytes, limit, excludeTexts)
       }
-      const now = Date.now()
-      const preferences = new Map(this.preferences.items.map(item => [item.factId, item]))
-      const scoredCandidates: { record: MemoryRecord; score: number }[] = []
-      let rank = 0
-      for (const record of outcome.records) {
-        if (coreIds.has(record.id)) continue
-        if (record.mastery === 'mastered' || record.mastery === 'resolved') continue
-        if (excludeTexts !== undefined && excludeTexts.has(record.text.trim())) continue
-        if (record.expiresAt !== undefined && Date.parse(record.expiresAt) <= now) continue
-        const inCurrentWindow = isSessionSource(record.source)
-          && record.source.sessionId === sessionId
-          && record.source.seqs.some(seq => visible.has(seq))
-        if (inCurrentWindow) continue
-        const pinned = preferences.get(record.factId)?.pinned === true
-        const scopeMultiplier = record.scope.kind === 'workspace'
-          ? 1.08
-          : record.scope.kind === 'session'
-            ? 1.05
-            : record.kind === 'feedback'
-              ? 1.25
-              : 1.0
-        scoredCandidates.push({
-          record,
-          score: (1 / (rank + 2)) * scopeMultiplier * computeEbbinghausScore(record, pinned, now) * this.utilityMultiplierOf(record.id),
-        })
-        rank += 1
-      }
-      if (scoredCandidates.length === 0) return ''
-      scoredCandidates.sort(
-        (a, b) => b.score - a.score
-          || b.record.createdAt.localeCompare(a.record.createdAt)
-          || a.record.id.localeCompare(b.record.id),
-      )
-      const picked = this.pickDiverseRecords(scoredCandidates, maxHits)
-      const entries: { category: MemoryCategory; scope: MemoryScope['kind']; text: string }[] = []
-      const wrapRecalled = (items: readonly { category: MemoryCategory; scope: MemoryScope['kind']; text: string }[]) =>
-        `<recalled_memory>\n${JSON.stringify(items)}\n</recalled_memory>`
-      for (const row of picked) {
-        appendBoundedContextEntry(entries, row, budget, wrapRecalled)
-      }
-      return entries.length === 0 ? '' : wrapRecalled(entries)
+      return rankAndFormatAsyncRecalledContext({
+        records: outcome.records,
+        preferences: this.preferences.items,
+        sessionId,
+        visible,
+        coreIds,
+        ...(excludeTexts === undefined ? {} : { excludeTexts }),
+        utilityMultiplierOf: id => this.utilityMultiplierOf(id),
+        maxHits,
+        budget,
+      })
     } catch {
       signal?.throwIfAborted()
       return this.renderRelevantContext(sessionId, visible, cleaned, view, coreIds, maxBytes, limit, excludeTexts)
@@ -3774,34 +2701,14 @@ export class MemoryStore {
     query = '',
     maxBytes = this.maxBytes,
   ): string {
-    if (maxBytes <= 0) return ''
-    const hasQuery = query.trim().length >= 2
-    if (!hasQuery || maxBytes < 512) {
-      const stable = this.renderStableContextInternal(sessionId, visible, view, maxBytes)
-      const remAfterCore = maxBytes - Buffer.byteLength(stable.text, 'utf8') - (stable.text.length > 0 ? 1 : 0)
-      const recalled = hasQuery && remAfterCore > 0
-        ? this.renderRelevantContext(sessionId, visible, query, view, stable.coreIds, remAfterCore, 3)
-        : ''
-      return [stable.text, recalled].filter(Boolean).join('\n')
-    }
-
-    // 有用户检索意图的回合为 <core_memory> 与 <recalled_memory> 预留保底空间，防止 <recent_memory> 饿死召回段。
-    const reservedForRecalled = Math.min(1024, Math.floor(maxBytes * 0.25))
-    const reservedForCore = Math.min(1536, Math.floor(maxBytes * 0.35))
-    const recentSoftCap = Math.max(0, maxBytes - reservedForCore - reservedForRecalled - 2)
-    const recent = this.renderRecent(sessionId, visible, view, recentSoftCap)
-    const remAfterRecent = maxBytes - Buffer.byteLength(recent, 'utf8') - (recent.length > 0 ? 1 : 0)
-    const coreBudget = Math.max(0, remAfterRecent - reservedForRecalled - 1)
-    const core = this.renderCoreContextInternal(sessionId, visible, view, coreBudget)
-    const prefix = [recent, core.text].filter(Boolean).join('\n')
-    const remForRecalled = maxBytes - Buffer.byteLength(prefix, 'utf8') - (prefix.length > 0 ? 1 : 0)
-    const recalled = remForRecalled > 0
-      ? this.renderRelevantContext(sessionId, visible, query, view, core.ids, remForRecalled, 3)
-      : ''
-    if (recalled.length === 0) {
-      return this.renderStableContext(sessionId, visible, view, maxBytes)
-    }
-    return [recent, core.text, recalled].filter(Boolean).join('\n')
+    return renderTurnContextWithBudget({
+      query,
+      maxBytes,
+      renderStable: budget => this.renderStableContextInternal(sessionId, visible, view, budget),
+      renderRecent: budget => this.renderRecent(sessionId, visible, view, budget),
+      renderCore: budget => this.renderCoreContextInternal(sessionId, visible, view, budget),
+      renderRelevant: (excludeIds, budget, limit) => this.renderRelevantContext(sessionId, visible, query, view, excludeIds, budget, limit),
+    })
   }
 
   /** compaction 的实际表面替换完成后记录已有短要点来源，不生成摘要。
@@ -3967,109 +2874,14 @@ export class MemoryStore {
     readonly items: readonly MemoryPetDigestItem[]
     readonly nextStaleAt: number
   } {
-    const safeNow = Number.isFinite(now) ? now : Date.now()
-    const rawMax = options?.maxItems
-    const maxItems = rawMax !== undefined && Number.isFinite(rawMax)
-      ? Math.min(12, Math.max(1, Math.trunc(rawMax)))
-      : 3
-    const rawWindow = options?.windowDays
-    const windowDays = rawWindow !== undefined && Number.isFinite(rawWindow)
-      ? Math.min(30, Math.max(1, Math.trunc(rawWindow)))
-      : 7
-    const windowMs = windowDays * 86_400_000
-    let nextStaleAt = Number.POSITIVE_INFINITY
-    const trackStaleAt = (candidateAt: number) => {
-      if (Number.isFinite(candidateAt) && candidateAt > safeNow && candidateAt < nextStaleAt) {
-        nextStaleAt = candidateAt
-      }
-    }
-    const prefs = new Map(this.preferences.items.map(item => [item.factId, item]))
-    const isSafeText = (text: string, detail = ''): boolean => {
-      if (needsSensitiveConfirmation(text, detail)) return false
-      try {
-        refuseSecrets(text)
-        if (detail.length > 0) refuseSecrets(detail)
-        return true
-      } catch (blocked) {
-        // 桌宠摘要严禁透出任何疑似凭据或敏感个人隐私。
-        void blocked
-        return false
-      }
-    }
-
-    const candidates: { item: MemoryPetDigestItem; score: number }[] = []
-    for (const row of this.listApproved()) {
-      if (row.scope.kind !== 'global') continue
-      if (row.category === 'ai_background' || row.source.nature === 'fictional') continue
-      if (row.domain === 'project' || row.domain === 'study' || row.kind === 'feedback') continue
-      if (row.mastery === 'mastered' || row.mastery === 'resolved') continue
-      if (row.expiresAt !== undefined) {
-        const expMs = Date.parse(row.expiresAt)
-        if (expMs <= safeNow) continue
-        trackStaleAt(expMs)
-      }
-      const anchorStr = row.lastUsedAt || row.createdAt
-      const anchorMs = Date.parse(anchorStr)
-      if (!Number.isFinite(anchorMs) || safeNow - anchorMs > windowMs) continue
-      trackStaleAt(anchorMs + windowMs + 1)
-      if (!isSafeText(row.text, row.source.detail)) continue
-      const clean = row.text.replaceAll(/<\/?[\w:-]+>/gu, ' ').replaceAll(/\s+/gu, ' ').trim().slice(0, 60)
-      if (clean.length < 2) continue
-      const kind: MemoryPetDigestItem['kind'] = /约定|答应|下次|明天|周末|待续|一起|\b(?:promise|next time|tomorrow|weekend|continue)\b/iu.test(clean)
-        ? 'promise'
-        : row.category === 'shared_experience' || /探索|研究|排查|重构|架构|实验|学习/u.test(clean)
-          ? 'topic'
-          : 'habit'
-      const pinned = prefs.get(row.factId)?.pinned === true
-      candidates.push({
-        item: {
-          id: row.id,
-          kind,
-          category: row.category,
-          text: clean,
-          summary: clean,
-          updatedAt: anchorStr,
-        },
-        score: computeEbbinghausScore(row, pinned, safeNow) * (kind === 'promise' ? 1.25 : kind === 'topic' ? 1.15 : 1),
-      })
-    }
-
-    if (candidates.length < maxItems && this.cueBuffer !== undefined && !this.memories.cautious) {
-      const blockedRecords = this.memories.records.filter(row => row.status !== 'active' || row.scope.kind !== 'global')
-      const pendingDrafts = this.memories.drafts
-      for (const cue of this.cueBuffer.listUnconsolidated()) {
-        if (cue.kind !== 'promise' && cue.kind !== 'blocker') continue
-        if (cue.kind === 'blocker' && (isProjectMemoryText(cue.snippet) || isStudyMemoryText(cue.snippet))) continue
-        const cueMs = Date.parse(cue.at)
-        if (!Number.isFinite(cueMs) || safeNow - cueMs > windowMs) continue
-        trackStaleAt(cueMs + windowMs + 1)
-        if (/仅本会话/u.test(cue.snippet)) continue
-        if (cue.kind !== 'promise' && defaultScope(cue.snippet, { sessionId: cue.sessionId }).kind !== 'global') continue
-        if (!isSafeText(cue.snippet)) continue
-        if (blockedRecords.some(row => copies(cue.snippet, row.text))) continue
-        if (pendingDrafts.some(draft => copies(cue.snippet, draft.text))) continue
-        const clean = cue.snippet.replaceAll(/<\/?[\w:-]+>/gu, ' ').replaceAll(/\s+/gu, ' ').trim().slice(0, 60)
-        if (clean.length < 2) continue
-        if (candidates.some(existing => normalized(existing.item.text) === normalized(clean))) continue
-        candidates.push({
-          item: {
-            id: `cue:${cue.id}`,
-            kind: cue.kind === 'promise' ? 'promise' : 'topic',
-            category: 'cue',
-            text: clean,
-            summary: clean,
-            updatedAt: cue.at,
-          },
-          score: cue.salience,
-        })
-      }
-    }
-
-    const items = candidates
-      .sort((a, b) => b.score - a.score || b.item.updatedAt.localeCompare(a.item.updatedAt))
-      .slice(0, maxItems)
-      .map(entry => entry.item)
-    return { items, nextStaleAt }
+    return buildPetDigestSnapshot({
+      approvedRecords: this.listApproved(),
+      memories: this.memories,
+      preferences: this.preferences.items,
+      ...(this.cueBuffer === undefined ? {} : { unconsolidatedCues: this.cueBuffer.listUnconsolidated() }),
+      now,
+      ...(options === undefined ? {} : { options }),
+    })
   }
 
   /**
@@ -4275,99 +3087,13 @@ export class MemoryStore {
     readonly needsReverifyIds: readonly MemoryId[]
   }> {
     const outcome = await this.mutate((document) => {
-      const plan = computeVersionCausalClosure(document.records, targetTxIdOrRecordId)
-      if (plan === undefined) throw new Error('memory: 未找到可回滚的目标事务或版本记录。')
       const resolvedView = view === undefined ? undefined : this.resolve(view)
-      const nowIso = new Date().toISOString()
-      const contaminatedSet = new Set(plan.directContaminatedIds)
-      const reverifySet = new Set(plan.multiParentNeedsReverifyIds)
-      const beforeContaminated: MemoryRecord[] = []
-      for (const row of document.records) {
-        if (contaminatedSet.has(row.id)) {
-          if (resolvedView !== undefined && !inScope(row.scope, resolvedView)) {
-            throw new Error('memory: 目标事务包含当前不可见作用域的记录，拒绝越权回滚。')
-          }
-          beforeContaminated.push(structuredClone(row))
-          if (row.status === 'active') {
-            row.status = 'invalidated'
-            row.validTo = nowIso
-          }
-        } else if (reverifySet.has(row.id) && row.status === 'active') {
-          row.status = 'needs_reverify'
-        }
-      }
-      const restored: MemoryRecord[] = []
-      const restoredIdMap = new Map<MemoryId, MemoryId>()
-      const activeAfterInvalidation = memoryValidity(document)
-      for (const old of plan.restoreSourceRecords) {
-        if (resolvedView !== undefined && !inScope(old.scope, resolvedView)) continue
-        const hasActiveConflict = document.records.some(existing =>
-          activeAfterInvalidation(existing.id)
-          && (existing.factId === old.factId || conflictsWith(existing, old, old.scope, resolvedView)),
-        )
-        if (hasActiveConflict) continue
-        const { supersededBy: _s, invalidatedBy: _i, validTo: _vt, ...base } = old
-        const restoredRow: MemoryRecord = {
-          ...structuredClone(base),
-          id: memoryId(randomUUID()),
-          status: 'active',
-          createdAt: nowIso,
-          lastUsedAt: nowIso,
-          validFrom: old.validFrom ?? old.createdAt,
-          historyFrom: [old.id],
-          approvedBy: 'causal-rollback',
-        }
-        const anchorLabel = this.anchorLabelForScope(restoredRow.scope)
-        restoredRow.bodyRef = computeCardRelativePath(
-          restoredRow,
-          anchorLabel === undefined ? undefined : { workspaceAnchorLabel: anchorLabel },
-        )
-        document.records.push(restoredRow)
-        restored.push(restoredRow)
-        restoredIdMap.set(old.id, restoredRow.id)
-      }
-      if (restoredIdMap.size > 0) {
-        for (const row of document.records) {
-          if ((row.status === 'active' || row.status === 'needs_reverify') && row.derivedFrom !== undefined && row.derivedFrom.length > 0) {
-            let remapped = false
-            const nextDerived = row.derivedFrom.map((depId) => {
-              const replacement = restoredIdMap.get(depId)
-              if (replacement !== undefined) {
-                remapped = true
-                return replacement
-              }
-              return depId
-            })
-            if (remapped) row.derivedFrom = [...new Set(nextDerived)]
-          }
-        }
-      }
-      const seedMatch = (evo: MemoryDocument['evolutions'][number]): boolean =>
-        evo.newIds.some(id => id === targetTxIdOrRecordId || document.records.find(r => r.id === id)?.txId === plan.targetTxId)
-      const matchedEvo = document.evolutions.findLast(
-        evo => evo.kind !== 'undo'
-          && !document.evolutions.some(candidate => candidate.undoOf === evo.id)
-          && seedMatch(evo),
-      ) ?? document.evolutions.findLast(
-        evo => evo.kind !== 'undo'
-          && !document.evolutions.some(candidate => candidate.undoOf === evo.id)
-          && evo.newIds.some(id => contaminatedSet.has(id)),
-      )
-      if (beforeContaminated.length > 0 || restored.length > 0) {
-        audit(
-          document,
-          'undo',
-          beforeContaminated,
-          restored,
-          `版本级因果闭包回滚（失效 ${String(contaminatedSet.size)} 条，恢复 ${String(restored.length)} 条）`,
-          matchedEvo?.id,
-        )
-      }
-      return {
-        restored,
-        contaminatedIds: plan.directContaminatedIds,
-        needsReverifyIds: plan.multiParentNeedsReverifyIds,
-      }
+      return applyCausalRollbackInDocument({
+        document,
+        targetTxIdOrRecordId,
+        ...(resolvedView === undefined ? {} : { resolvedView }),
+        anchorLabelForScope: scope => this.anchorLabelForScope(scope),
+      })
     }, signal, undefined, 'COMPENSATE')
     this.purgeDerivedCards([...outcome.contaminatedIds])
     if (outcome.restored.length > 0) this.runtimeDb.syncRecords(outcome.restored, this.commitSeq)
@@ -4394,206 +3120,15 @@ export class MemoryStore {
     scopeOverlap?: (first: MemoryScope, second: MemoryScope) => boolean,
   ): Promise<MemoryRecord> {
     const updated = await this.mutate((document) => {
-      this.settle(document)
       const resolvedView = view === undefined ? undefined : this.resolve(view)
-      const old = document.records.find(row =>
-        row.id === id && (row.status === 'active' || row.status === 'stale_suspect' || row.status === 'needs_reverify'),
-      )
-      if (old === undefined || (resolvedView !== undefined && !inScope(old.scope, resolvedView))) {
-        throw new Error('memory: 目标条目不存在或当前不可见。')
-      }
-      if (old.expiresAt !== undefined && Date.parse(old.expiresAt) <= Date.now()) {
-        throw new Error('memory: 已过期条目不能迁移或复核恢复。')
-      }
-      const isReverifyOnly = (old.status === 'stale_suspect' || old.status === 'needs_reverify')
-        && update.domain === undefined
-        && update.kind === undefined
-        && update.topic === undefined
-        && update.mastery === undefined
-        && update.scope === undefined
-        && update.text === undefined
-      const nextText = update.text?.trim() || old.text
-      refuseSecrets(nextText)
-      boundedText(nextText, 4096, 'memory text')
-      const activeBefore = memoryValidity(document)
-      const nextScope = update.scope ?? old.scope
-      if (resolvedView !== undefined && !inScope(nextScope, resolvedView)) {
-        throw new Error('memory: 目标范围不属于当前可见会话/工作区。')
-      }
-      const sessionInWorkspace = (
-        sessionScope: Extract<MemoryScope, { kind: 'session' }>,
-        wsScope: Extract<MemoryScope, { kind: 'workspace' }>,
-      ): boolean => {
-        if (resolvedView !== undefined && sessionScope.sessionId === resolvedView.sessionId) {
-          return resolvedView.workspaceId === wsScope.workspaceId
-        }
-        if (scopeOverlap !== undefined) {
-          try {
-            return scopeOverlap(wsScope, sessionScope)
-          } catch {
-            return false
-          }
-        }
-        return false
-      }
-      const survivingDerivedFrom = old.derivedFrom?.filter(parentId => activeBefore(parentId))
-      for (const parentId of survivingDerivedFrom ?? []) {
-        const parent = document.records.find(r => r.id === parentId)
-        if (parent === undefined) continue
-        if (nextScope.kind === 'global' && parent.scope.kind !== 'global') {
-          throw new Error('memory: 依赖会话或工作区父记忆的条目不能直接升格为 global。')
-        }
-        if (nextScope.kind === 'workspace' && parent.scope.kind === 'session') {
-          throw new Error('memory: session 派生不能扩散到 workspace。')
-        }
-        if (
-          (nextScope.kind === 'workspace' && parent.scope.kind === 'workspace' && parent.scope.workspaceId !== nextScope.workspaceId)
-          || (nextScope.kind === 'session' && parent.scope.kind === 'session' && parent.scope.sessionId !== nextScope.sessionId)
-          || (nextScope.kind === 'session' && parent.scope.kind === 'workspace' && !sessionInWorkspace(nextScope, parent.scope))
-        ) {
-          throw new Error('memory: 该条目依赖其他工作区或会话的父记忆，不能跨范围迁移。')
-        }
-      }
-      // 校验下游活跃/待复核子项：禁止将父节点降级或跨工作区迁出，导致更广作用域的活跃子项变成越界依赖。
-      const liveChildStatuses = (status: MemoryRecord['status']): boolean =>
-        status === 'active' || status === 'stale_suspect' || status === 'needs_reverify'
-      const liveChildren = document.records.filter(
-        row => row.id !== old.id && liveChildStatuses(row.status) && row.derivedFrom?.includes(old.id) === true,
-      )
-      for (const child of liveChildren) {
-        const breaksContainment =
-          (child.scope.kind === 'global' && nextScope.kind !== 'global')
-          || (child.scope.kind === 'workspace' && nextScope.kind === 'session')
-          || (child.scope.kind === 'workspace' && nextScope.kind === 'workspace' && child.scope.workspaceId !== nextScope.workspaceId)
-          || (child.scope.kind === 'session' && nextScope.kind === 'session' && child.scope.sessionId !== nextScope.sessionId)
-          || (child.scope.kind === 'session' && nextScope.kind === 'workspace' && !sessionInWorkspace(child.scope, nextScope))
-        if (breaksContainment) {
-          throw new Error('memory: 该条目存在更广或不同作用域的活跃派生子项，不能降级或跨工作区迁移。')
-        }
-      }
-      const nowIso = new Date().toISOString()
-      const nextDomain = update.domain ?? old.domain
-      const domainChanged = update.domain !== undefined && update.domain !== old.domain
-      const nextKind = update.kind ?? (domainChanged ? undefined : old.kind)
-      const nextTopic = update.topic ?? old.topic
-      const nextMastery = update.mastery ?? (domainChanged ? undefined : old.mastery)
-      const resolvedOldDomain = effectiveRecordDomain(old)
-      const inferred = isReverifyOnly
-        ? {
-          domain: resolvedOldDomain,
-          kind: old.kind ?? (resolvedOldDomain === 'project' ? 'decision' : resolvedOldDomain === 'study' ? 'weak_concept' : 'profile'),
-          mastery: old.mastery ?? 'active',
-          facets: old.facets ?? [],
-          ...(old.topic === undefined ? {} : { topic: old.topic }),
-          ...(old.contextCondition === undefined ? {} : { contextCondition: old.contextCondition }),
-        }
-        : inferMemoryMetadata({
-          text: nextText,
-          category: old.category,
-          scopeKind: nextScope.kind,
-          detail: old.source.detail,
-          ...(nextDomain === undefined ? {} : { domain: nextDomain }),
-          ...(nextKind === undefined ? {} : { kind: nextKind }),
-          ...(nextTopic === undefined ? {} : { topic: nextTopic }),
-          ...(nextMastery === undefined ? {} : { mastery: nextMastery }),
-        })
-      const nextSlotKey = isReverifyOnly ? old.slotKey : extractDeterministicSlotKey(nextText, inferred.domain, inferred.kind)
-      const candidateForConflict: Pick<MemoryProposal, 'text' | 'category' | 'source' | 'slotKey' | 'domain' | 'kind'> = {
-        text: nextText,
-        category: old.category,
-        source: old.source,
-        domain: inferred.domain,
-        kind: inferred.kind,
-        ...(nextSlotKey === undefined ? {} : { slotKey: nextSlotKey }),
-      }
-      const conflictHit = document.records.find(row =>
-        row.id !== old.id
-        && row.factId !== old.factId
-        && activeBefore(row.id)
-        && conflictsWith(row, candidateForConflict, nextScope, resolvedView, scopeOverlap),
-      )
-      if (conflictHit !== undefined) {
-        throw new Error(`memory: 目标范围内已存在冲突的活跃记忆（${conflictHit.id}），请先合并或遗忘旧条目。`)
-      }
-      const droppedDeadParent = (old.derivedFrom?.length ?? 0) > (survivingDerivedFrom?.length ?? 0)
-      if (droppedDeadParent || old.status === 'needs_reverify' || old.status === 'stale_suspect') {
-        // 清理当前演化分支历史节点上残留的已失效/已过期父依赖，防止 validity.ts 沿 historyFrom 反向连坐新活跃节点。
-        const visited = new Set<MemoryId>()
-        const stack: MemoryId[] = [old.id]
-        while (stack.length > 0) {
-          const curId = stack.pop()
-          if (curId === undefined) break
-          if (visited.has(curId)) continue
-          visited.add(curId)
-          const cur = document.records.find(r => r.id === curId)
-          if (cur === undefined) continue
-          if (cur.derivedFrom !== undefined) {
-            const kept = cur.derivedFrom.filter(pid => activeBefore(pid))
-            if (kept.length > 0) cur.derivedFrom = kept
-            else delete cur.derivedFrom
-          }
-          if (cur.replaces !== undefined) stack.push(cur.replaces)
-          for (const histId of cur.historyFrom ?? []) stack.push(histId)
-        }
-      }
-      old.status = 'superseded'
-      old.validTo = nowIso
-      const nextId = memoryId(randomUUID())
-      old.supersededBy = nextId
-      const nextTransferability = isReverifyOnly
-        ? old.transferability
-        : classifyTransferability({ text: nextText, kind: inferred.kind })
-      const nextRow: MemoryRecord = {
-        ...structuredClone(old),
-        id: nextId,
-        text: nextText,
-        scope: nextScope,
-        domain: inferred.domain,
-        kind: inferred.kind,
-        mastery: inferred.mastery,
-        facets: inferred.facets,
-        ...(inferred.topic === undefined ? {} : { topic: inferred.topic }),
-        ...(inferred.contextCondition === undefined ? {} : { contextCondition: inferred.contextCondition }),
-        ...(nextSlotKey === undefined ? {} : { slotKey: nextSlotKey }),
-        ...(nextTransferability === undefined ? {} : { transferability: nextTransferability }),
-        status: 'active',
-        replaces: old.id,
-        historyFrom: [old.id],
-        lastUsedAt: nowIso,
-        validFrom: nowIso,
-        bodySha256: computeBodySha256(nextText),
-        approvedBy: 'owner-move',
-      }
-      if (inferred.contextCondition === undefined) delete nextRow.contextCondition
-      if (nextSlotKey === undefined) delete nextRow.slotKey
-      if (inferred.domain !== 'study') {
-        delete nextRow.fsrs
-      } else if (nextRow.fsrs === undefined && isFsrsTrackedStudyRecord(nextRow)) {
-        nextRow.fsrs = createInitialFsrsState(nowIso, nextRow.mastery === 'weak')
-      }
-      if (survivingDerivedFrom !== undefined && survivingDerivedFrom.length > 0) {
-        nextRow.derivedFrom = survivingDerivedFrom
-      } else {
-        delete nextRow.derivedFrom
-      }
-      delete nextRow.supersededBy
-      delete nextRow.validTo
-      const anchorLabel = this.anchorLabelForScope(nextScope)
-      nextRow.bodyRef = computeCardRelativePath(nextRow, anchorLabel === undefined ? undefined : { workspaceAnchorLabel: anchorLabel })
-      document.records.push(nextRow)
-      // 仅重映射活跃/待复核下游子项的 derivedFrom，严禁改写已归档历史行（保护 MemoryEvolution.guards 不被破坏）。
-      for (const row of liveChildren) {
-        if (row.derivedFrom === undefined) continue
-        row.derivedFrom = [...new Set(row.derivedFrom.map(parentId => (parentId === old.id ? nextId : parentId)))]
-      }
-      audit(
+      return applyMoveOrPromoteInDocument({
         document,
-        'replace',
-        [old],
-        [nextRow],
-        isReverifyOnly ? `复核确认有效：${nextRow.domain}/${nextRow.kind}` : `归属迁移：${nextRow.domain}/${nextRow.kind}`,
-      )
-      return nextRow
+        id,
+        update,
+        ...(resolvedView === undefined ? {} : { resolvedView }),
+        ...(scopeOverlap === undefined ? {} : { scopeOverlap }),
+        anchorLabelForScope: scope => this.anchorLabelForScope(scope),
+      })
     }, signal, undefined, 'MOVE')
     this.onMemoryChanged?.({ kind: 'correct', affectedIds: [id] })
     return updated
@@ -4609,29 +3144,18 @@ export class MemoryStore {
     view?: MemoryView,
     signal?: AbortSignal,
   ): Promise<{ readonly record: MemoryRecord; readonly promotedToMastered: boolean }> {
-    if (rating !== 1 && rating !== 2 && rating !== 3 && rating !== 4) {
+    const rawRating: number = rating
+    if (rawRating !== 1 && rawRating !== 2 && rawRating !== 3 && rawRating !== 4) {
       throw new Error('memory: rating 必须为 1(Again)、2(Hard)、3(Good) 或 4(Easy)。')
     }
     const out = await this.mutate((document) => {
       const resolvedView = view === undefined ? undefined : this.resolve(view)
-      const row = document.records.find(candidate => candidate.id === id && candidate.status === 'active')
-      if (row === undefined || (resolvedView !== undefined && !inScope(row.scope, resolvedView))) {
-        throw new Error('memory: 学习条目不存在或不可见。')
-      }
-      if (effectiveRecordDomain(row) !== 'study') {
-        throw new Error('memory: 仅学习域条目支持 FSRS 复测推进。')
-      }
-      const nowIso = new Date().toISOString()
-      const { fsrs, promotedToMastered } = advanceFsrsState(row.fsrs, rating, nowIso)
-      row.fsrs = fsrs
-      row.lastUsedAt = nowIso
-      const alreadyMastered = row.mastery === 'mastered'
-      row.mastery = rating === 1
-        ? 'weak'
-        : (promotedToMastered || (alreadyMastered && rating >= 3))
-          ? 'mastered'
-          : 'reviewing'
-      return { record: row, promotedToMastered: promotedToMastered || (alreadyMastered && rating >= 3) }
+      return applyStudyReviewInDocument({
+        document,
+        id,
+        rating,
+        ...(resolvedView === undefined ? {} : { resolvedView }),
+      })
     }, signal, undefined, 'REVIEW')
     this.onMemoryUpdated?.({ kind: 'remember' })
     return out
@@ -4639,33 +3163,12 @@ export class MemoryStore {
 
   /** 按 FSRS-6 反向紧迫度（1 - R(t)）列出已到期或濒临遗忘的学习域错题/薄弱点。 */
   listDueStudyReviews(view: MemoryView, limit = 5, nowMs = Date.now()): { readonly record: MemoryRecord; readonly urgency: number }[] {
-    const resolvedView = this.resolve(view)
-    const due: { record: MemoryRecord; urgency: number }[] = []
-    for (const row of this.listApproved(resolvedView)) {
-      if (!isFsrsTrackedStudyRecord(row)) continue
-      const fsrs = row.fsrs ?? createInitialFsrsState(row.createdAt, row.mastery === 'weak')
-      const dueMs = Date.parse(fsrs.nextReviewAt)
-      const urgency = computeStudyReviewUrgency(fsrs, nowMs)
-      if ((Number.isFinite(dueMs) && dueMs <= nowMs) || urgency >= 0.25) {
-        due.push({ record: row, urgency })
-      }
-    }
-    return due.sort((a, b) => b.urgency - a.urgency).slice(0, Math.max(1, Math.min(20, limit)))
+    return selectDueStudyReviews(this.listApproved(this.resolve(view)), limit, nowMs)
   }
 
   /** 渲染独立学习域到期复习槽 `<study_review_due>`（仅在学习语境或显式查询时使用，不打扰编码心流）。 */
   renderDueStudyContext(view: MemoryView, limit = 3, nowMs = Date.now()): string {
-    const items = this.listDueStudyReviews(view, limit, nowMs)
-    if (items.length === 0) return ''
-    const payload = items.map(({ record, urgency }) => ({
-      id: record.id,
-      topic: record.topic ?? '通用学习',
-      kind: record.kind ?? 'weak_concept',
-      mastery: record.mastery ?? 'weak',
-      urgency: Math.round(urgency * 100) / 100,
-      text: record.text.slice(0, 180),
-    }))
-    return `<study_review_due>\n${JSON.stringify(payload)}\n</study_review_due>`
+    return formatDueStudyContext(this.listDueStudyReviews(view, limit, nowMs))
   }
 
   /** 扫描本地 `files/cards/*.md` 的外部编辑器修改（覆盖全部作用域活跃卡，返回只读 Diff 预览与 >50% 删改熔断标志）。 */
@@ -4695,20 +3198,27 @@ export class MemoryStore {
         skipped += 1
         continue
       }
-      if (diff.kind === 'deleted') {
-        try {
-          await this.forget(diff.id, signal)
-          deleted += 1
-        } catch {
-          skipped += 1
+      switch (diff.kind) {
+        case 'deleted': {
+          try {
+            await this.forget(diff.id, signal)
+            deleted += 1
+          } catch {
+            skipped += 1
+          }
+          break
         }
-      } else if (diff.kind === 'modified' && diff.newText !== undefined) {
-        try {
-          refuseSecrets(diff.newText)
-          await this.moveOrPromote(diff.id, { text: diff.newText }, undefined, signal, scopeOverlap)
-          updated += 1
-        } catch {
-          skipped += 1
+        case 'modified': {
+          if (diff.newText !== undefined) {
+            try {
+              refuseSecrets(diff.newText)
+              await this.moveOrPromote(diff.id, { text: diff.newText }, undefined, signal, scopeOverlap)
+              updated += 1
+            } catch {
+              skipped += 1
+            }
+          }
+          break
         }
       }
     }
@@ -4756,185 +3266,52 @@ export class MemoryStore {
     const pending = this.runtimeDb.listPendingSubagentProposals(rootSessionId)
     if (pending.length === 0) return { committed: [], drafts: [], abstained: 0 }
 
-    interface ParsedItem {
-      readonly raw: SubagentProposalRecord
-      readonly text: string
-      readonly category: MemoryCategory
-      readonly domain: MemoryDomain
-      readonly kind: MemoryKind
-      readonly topic?: string
-      readonly evidenceRefs: readonly string[]
-      readonly slotKey?: string
-    }
-
-    const parsed: ParsedItem[] = []
-    for (const item of pending) {
-      try {
-        if (item.workspaceId !== undefined && resolvedView.workspaceId !== undefined && item.workspaceId !== resolvedView.workspaceId) {
-          this.runtimeDb.markSubagentProposalStatus(item.proposalId, 'rejected')
-          continue
-        }
-        const body = JSON.parse(item.payloadJson) as {
-          text?: string
-          category?: MemoryCategory
-          domain?: MemoryDomain
-          kind?: MemoryKind
-          topic?: string
-          evidenceRefs?: unknown
-        }
-        const text = typeof body.text === 'string' ? body.text.trim() : ''
-        if (text.length === 0 || Buffer.byteLength(text, 'utf8') > 4096) {
-          this.runtimeDb.markSubagentProposalStatus(item.proposalId, 'rejected')
-          continue
-        }
-        refuseSecrets(text)
-        refuseDeniedWrite(text)
-        const domain = body.domain ?? 'project'
-        const kind = body.kind ?? 'pitfall'
-        const cleanTopic = typeof body.topic === 'string' ? body.topic.replaceAll(/[\x00-\x1f\x7f]/gu, '').trim() : ''
-        const safeTopic = cleanTopic.length > 0 && Buffer.byteLength(cleanTopic, 'utf8') <= 128 ? cleanTopic : undefined
-        const extractedSlot = extractDeterministicSlotKey(text, domain, kind)
-        parsed.push({
-          raw: item,
-          text,
-          category: body.category ?? 'user_fact',
-          domain,
-          kind,
-          ...(safeTopic === undefined ? {} : { topic: safeTopic }),
-          evidenceRefs: sanitizeEvidenceRefs(body.evidenceRefs, 16),
-          ...(extractedSlot === undefined ? {} : { slotKey: extractedSlot }),
-        })
-      } catch {
-        this.runtimeDb.markSubagentProposalStatus(item.proposalId, 'rejected')
-      }
-    }
-
-    const kindAuthorityRank = (k: MemoryKind): number =>
-      k === 'feedback' ? 5 : k === 'convention' ? 4 : k === 'decision' ? 3 : k === 'pitfall' ? 2 : 1
-    const byCanonical = new Map<string, ParsedItem[]>()
-    for (const item of parsed) {
-      const key = canonicalFact(item.text)
-      const list = byCanonical.get(key) ?? []
-      list.push(item)
-      byCanonical.set(key, list)
-    }
-    const deduped: { item: ParsedItem; allProposals: ParsedItem[] }[] = []
-    for (const group of byCanonical.values()) {
-      const first = group[0]
-      if (first === undefined) continue
-      const highestAuthority = [...group].sort((a, b) => kindAuthorityRank(b.kind) - kindAuthorityRank(a.kind))[0] ?? first
-      deduped.push({
-        item: { ...first, kind: highestAuthority.kind },
-        allProposals: group,
-      })
-    }
-    const conflictingIndices = new Set<number>()
-    for (let i = 0; i < deduped.length; i += 1) {
-      const entryA = deduped[i]
-      if (entryA === undefined) continue
-      const a = entryA.item
-      const canonA = canonicalFact(a.text)
-      const siblingSlotA = a.slotKey ?? extractDeterministicSlotKey(a.text, a.domain)
-      for (let j = i + 1; j < deduped.length; j += 1) {
-        const entryB = deduped[j]
-        if (entryB === undefined) continue
-        const b = entryB.item
-        const canonB = canonicalFact(b.text)
-        if (canonA === canonB) continue
-        const siblingSlotB = b.slotKey ?? extractDeterministicSlotKey(b.text, b.domain)
-        const sameSlot = siblingSlotA !== undefined && siblingSlotA === siblingSlotB
-        const factCollision = sameFact(a.text, { text: b.text })
-        if (sameSlot || factCollision) {
-          conflictingIndices.add(i)
-          conflictingIndices.add(j)
-        }
-      }
+    const plan = planSubagentSettlement(pending, rootSessionId, resolvedView)
+    for (const rejectedId of plan.rejectedIds) {
+      this.runtimeDb.markSubagentProposalStatus(rejectedId, 'rejected')
     }
 
     const committed: MemoryRecord[] = []
     const drafts: MemoryDraft[] = []
     let abstained = 0
 
-    for (let idx = 0; idx < deduped.length; idx += 1) {
-      const current = deduped[idx]
-      if (current === undefined) continue
-      const { item, allProposals } = current
-      const anyTainted = allProposals.some(p => p.raw.tainted || p.raw.trustTier === 'T3_UNTRUSTED')
-      const mergedEvidence = sanitizeEvidenceRefs(allProposals.flatMap(p => p.evidenceRefs), 16)
-      const targetScope: MemoryScope = resolvedView.workspaceId !== undefined
-        ? { kind: 'workspace', workspaceId: resolvedView.workspaceId }
-        : { kind: 'session', sessionId: resolvedView.sessionId }
-      const isSiblingConflict = conflictingIndices.has(idx)
-      const isHighAuthorityKind = allProposals.some(p => p.kind === 'feedback' || p.kind === 'convention' || p.kind === 'decision')
-      const missingEvidence = mergedEvidence.length === 0
-      const requiresReview = anyTainted
-        || isSiblingConflict
-        || isHighAuthorityKind
-        || missingEvidence
-        || needsSensitiveConfirmation(item.text)
-
-      const proposal: MemoryProposal = {
-        category: item.category,
-        text: item.text,
-        scope: targetScope,
-        domain: item.domain,
-        kind: item.kind,
-        trustTier: anyTainted ? 'T3_UNTRUSTED' : 'T2_CONSOLIDATED',
-        ...(item.topic === undefined ? {} : { topic: item.topic }),
-        ...(item.slotKey === undefined ? {} : { slotKey: item.slotKey }),
-        source: {
-          kind: 'subagent-proposal',
-          rootSessionId,
-          subagentSessionId: item.raw.subagentSessionId as SessionId,
-          proposalId: item.raw.proposalId,
-          baseCommitSeq: item.raw.baseCommitSeq,
-          detail: `子代理提案（${String(allProposals.length)} 份来源）`,
-          nature: 'reported',
-          ...(mergedEvidence.length > 0 ? { evidenceRefs: mergedEvidence } : {}),
-          taintedByExternal: anyTainted,
-        },
-      }
+    for (const entry of plan.entries) {
       try {
-        if (requiresReview) {
-          const draftReason: MemoryDraft['draftReason'] = isSiblingConflict
-            ? 'concurrent-conflict'
-            : anyTainted
-              ? 'tool-derived'
-              : 'subagent-proposal'
-          const draft = await this.propose(proposal, signal, resolvedView, item.text, false, undefined, {
+        if (entry.requiresReview) {
+          const draft = await this.propose(entry.proposal, signal, resolvedView, entry.sourceText, false, undefined, {
             deferSensitiveConfirmation: true,
-            draftReason,
+            ...(entry.draftReason === undefined ? {} : { draftReason: entry.draftReason }),
           })
           drafts.push(draft)
-          if (isSiblingConflict) abstained += 1
-          for (const p of allProposals) {
-            this.runtimeDb.markSubagentProposalStatus(p.raw.proposalId, isSiblingConflict ? 'abstained' : 'settled')
+          if (entry.isSiblingConflict) abstained += 1
+          for (const proposalId of entry.proposalIds) {
+            this.runtimeDb.markSubagentProposalStatus(proposalId, entry.isSiblingConflict ? 'abstained' : 'settled')
           }
         } else {
-          const written = await this.remember(proposal, resolvedView, signal, {
+          const written = await this.remember(entry.proposal, resolvedView, signal, {
             approval: 'lead-gate',
-            verifiedSourceText: item.text,
-            baseCommitSeq: item.raw.baseCommitSeq,
+            verifiedSourceText: entry.sourceText,
+            baseCommitSeq: entry.baseCommitSeq,
           })
           if (written.state === 'active' && written.record !== undefined) committed.push(written.record)
           else if (written.draft !== undefined) drafts.push(written.draft)
-          for (const p of allProposals) {
-            this.runtimeDb.markSubagentProposalStatus(p.raw.proposalId, 'settled')
+          for (const proposalId of entry.proposalIds) {
+            this.runtimeDb.markSubagentProposalStatus(proposalId, 'settled')
           }
         }
       } catch (err) {
         if (signal?.aborted) throw err
         let effectiveMsg = err instanceof Error ? err.message : String(err)
-        if (!requiresReview && /(?:存在冲突|演化目标)/u.test(effectiveMsg)) {
+        if (!entry.requiresReview && /(?:存在冲突|演化目标)/u.test(effectiveMsg)) {
           try {
-            const conflictDraft = await this.propose(proposal, signal, resolvedView, item.text, false, undefined, {
+            const conflictDraft = await this.propose(entry.proposal, signal, resolvedView, entry.sourceText, false, undefined, {
               deferSensitiveConfirmation: true,
               draftReason: 'concurrent-conflict',
             })
             drafts.push(conflictDraft)
             abstained += 1
-            for (const p of allProposals) {
-              this.runtimeDb.markSubagentProposalStatus(p.raw.proposalId, 'abstained')
+            for (const proposalId of entry.proposalIds) {
+              this.runtimeDb.markSubagentProposalStatus(proposalId, 'abstained')
             }
             continue
           } catch (fallbackErr) {
@@ -4947,8 +3324,8 @@ export class MemoryStore {
           continue
         }
         // 单条确定性校验失败毒丸提案隔离标 rejected，绝不阻塞同批后续合法提案。
-        for (const p of allProposals) {
-          this.runtimeDb.markSubagentProposalStatus(p.raw.proposalId, 'rejected')
+        for (const proposalId of entry.proposalIds) {
+          this.runtimeDb.markSubagentProposalStatus(proposalId, 'rejected')
         }
       }
     }
@@ -4964,35 +3341,13 @@ export class MemoryStore {
     view: MemoryView,
     limit = 5,
   ): { readonly record: MemoryRecord; readonly sourceWorkspaceId: string }[] {
-    const resolvedView = this.resolve(view)
-    const trimmed = query.trim()
-    if (trimmed.length === 0) return []
-    const active = memoryValidity(this.memories)
-    const foreign = this.memories.records.filter(row =>
-      active(row.id)
-      && row.scope.kind === 'workspace'
-      && row.scope.workspaceId !== resolvedView.workspaceId
-      && row.mastery !== 'mastered'
-      && row.mastery !== 'resolved'
-      && row.trustTier !== 'T3_UNTRUSTED'
-      && !needsSensitiveConfirmation(row.text, row.source.detail),
-    )
-    if (foreign.length === 0) return []
-    const bm25 = createBM25Index(foreign.map(item => ({
-      id: item.id,
-      content: item.text,
-      boost: item.transferability === 'portable' ? 1.2 : 1.0,
-      tokens: this.tokensFor(item),
-    })))
-    const byId = new Map(foreign.map(item => [item.id, item]))
-    const out: { record: MemoryRecord; sourceWorkspaceId: string }[] = []
-    for (const hit of bm25(trimmed).slice(0, Math.max(1, Math.min(20, limit)))) {
-      const row = byId.get(hit.id)
-      if (row !== undefined && row.scope.kind === 'workspace') {
-        out.push({ record: structuredClone(row), sourceWorkspaceId: row.scope.workspaceId })
-      }
-    }
-    return out
+    return rankCrossWorkspaceRecords({
+      memories: this.memories,
+      query,
+      resolvedView: this.resolve(view),
+      tokensFor: item => this.tokensFor(item),
+      limit,
+    })
   }
 
   /** 等待本实例已排队的写操作；业务调用的原始错误仍由其调用方处理。 */
