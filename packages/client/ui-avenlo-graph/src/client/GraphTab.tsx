@@ -28,10 +28,16 @@ import {
 import { GraphToolbar } from './GraphToolbar.tsx'
 import { projectCollapsedFrames } from './frames.ts'
 import {
+  buildGraphTemplate,
+  GRAPH_TEMPLATES,
+  type GraphTemplateId,
+} from './graph-templates.ts'
+import {
   isFrameNode, isMaterialNode, linkedWorkspaceGraph, nextGraphId, parseGraph,
   type AnyGraphNode, type EdgeKind, type GraphEdge, type GraphFrameData, type GraphFrameNode,
   type GraphNodeData, type NodeShape,
 } from './graph.ts'
+import { TemplateIcon } from './icons.tsx'
 import {
   applySelectionArrangement,
   buildShapeNode,
@@ -95,6 +101,7 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
   const upload = useRef<HTMLInputElement>(null)
   const labelInput = useRef<HTMLInputElement>(null)
   const graphButtonRef = useRef<HTMLButtonElement>(null)
+  const layoutButtonRef = useRef<HTMLButtonElement>(null)
   const searchButtonRef = useRef<HTMLButtonElement>(null)
   const exportButtonRef = useRef<HTMLButtonElement>(null)
   const moreButtonRef = useRef<HTMLButtonElement>(null)
@@ -112,9 +119,12 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
   const [hitIndex, setHitIndex] = useState(0)
   const [readerId, setReaderId] = useState<string | undefined>(undefined)
   const [shapeMenu, setShapeMenu] = useState<{ x: number; y: number } | undefined>(undefined)
+  const [layoutMenu, setLayoutMenu] = useState<{ x: number; y: number } | undefined>(undefined)
+  const [layoutDirection, setLayoutDirection] = useState<'auto' | 'TB' | 'LR'>('auto')
   const [exportMenu, setExportMenu] = useState<{ x: number; y: number } | undefined>(undefined)
   const [moreMenu, setMoreMenu] = useState<{ x: number; y: number } | undefined>(undefined)
   const [templateMenu, setTemplateMenu] = useState<{ x: number; y: number } | undefined>(undefined)
+  const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const [edgeMenu, setEdgeMenu] = useState<{ x: number; y: number; edgeId: string } | undefined>(undefined)
   const [pendingReplace, setPendingReplace] = useState<{ run: () => void } | undefined>(undefined)
   const [sendMenu, setSendMenu] = useState<{ x: number; y: number } | undefined>(undefined)
@@ -552,6 +562,12 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
     guardReplace(() => { applyTemplate(id) })
   }, [applyTemplate, guardReplace])
 
+  const applyQuickTemplate = useCallback((templateId: GraphTemplateId) => {
+    const locale = t('title') === '图' ? 'zh' : 'en'
+    const built = buildGraphTemplate(templateId, locale)
+    store.replaceWithGraph(built.graph, built.title, { key: 'templateAppliedUndoHint' })
+  }, [store, t])
+
   const addShape = useCallback((shape: NodeShape) => {
     pushHistory()
     const rect = canvas.current?.getBoundingClientRect()
@@ -588,6 +604,7 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
   }, [focusHit, hitIndex, hits.length])
 
   const autoLayout = useCallback((direction: 'auto' | 'TB' | 'LR' = 'auto') => {
+    setLayoutDirection(direction)
     const currentState = store.getState()
     if (currentState.nodes.length === 0) return
     const { nodesChanged, edgesChanged, nextNodes, nextEdges } = computeAutoLayoutGraph(
@@ -630,6 +647,7 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
   const hasOpenOverlay = menu !== undefined
     || edgeMenu !== undefined
     || shapeMenu !== undefined
+    || layoutMenu !== undefined
     || sendMenu !== undefined
     || templateMenu !== undefined
     || exportMenu !== undefined
@@ -639,6 +657,7 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
     || readerId !== undefined
     || workspaceSavePath !== undefined
     || pendingReplace !== undefined
+    || shortcutsOpen
 
   const {
     inspectorCollapsed,
@@ -671,6 +690,7 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
     onCloseSearch: closeSearch,
     showGuide,
     onDismissGuide: dismissGuide,
+    onToggleShortcuts: () => { setShortcutsOpen(current => !current) },
   })
 
   const renameNode = useCallback((id: string) => {
@@ -792,10 +812,12 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
   const activeNotice = autoSaveSaving ? graphKey('autoSaveSaving') : status
 
   const closeGraphMenu = useCallback(() => { setGraphMenu(undefined) }, [setGraphMenu])
+  const closeLayoutMenu = useCallback(() => { setLayoutMenu(undefined) }, [])
   const closeExportMenu = useCallback(() => { setExportMenu(undefined) }, [])
   const closeMoreMenu = useCallback(() => { setMoreMenu(undefined) }, [])
   const closeSendMenu = useCallback(() => { setSendMenu(undefined) }, [])
   const closeEdgeMenu = useCallback(() => { setEdgeMenu(undefined) }, [])
+  const closeShortcuts = useCallback(() => { setShortcutsOpen(false) }, [])
 
   return (
     <section ref={shell} className={css.root} aria-label={graphKey('title')}>
@@ -846,9 +868,11 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
             moreMenuOpen={moreMenu !== undefined}
             shapeMenuOpen={shapeMenu !== undefined}
             templateMenuOpen={templateMenu !== undefined}
+            layoutMenuOpen={layoutMenu !== undefined}
             sendMenuOpen={sendMenu !== undefined}
             searchOpen={searchOpen}
             graphButtonRef={graphButtonRef}
+            layoutButtonRef={layoutButtonRef}
             exportButtonRef={exportButtonRef}
             moreButtonRef={moreButtonRef}
             searchButtonRef={searchButtonRef}
@@ -881,6 +905,9 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
             onUndo={undo}
             onRedo={redo}
             onAutoLayout={() => { autoLayout('auto') }}
+            onToggleLayoutMenu={(x, y) => {
+              setLayoutMenu(current => (current !== undefined ? undefined : { x, y }))
+            }}
             onFitView={() => { void fitView(FIT_VIEW_OPTIONS) }}
             onOpenSearch={() => { setSearchOpen(current => !current) }}
             onSave={() => { void save(false) }}
@@ -1023,7 +1050,34 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
           />
         )}
       </div>
-      {(nodes.length === 0 || (nodes.length === 1 && edges.length === 0 && nodes[0]?.id === 'start')) && (
+      {nodes.length === 0 ? (
+        <div
+          className={css.emptyStage}
+          role="region"
+          aria-label={graphKey('quickStartTemplatesTitle')}
+          data-avenlo-empty-templates=""
+        >
+          <p className={css.emptyLead}>{graphKey('empty')}</p>
+          <div className={css.emptyTemplateStrip}>
+            <span className={css.emptyTemplateHeading}>{graphKey('quickStartTemplatesTitle')}</span>
+            <div className={css.emptyTemplateGrid}>
+              {GRAPH_TEMPLATES.map(template => (
+                <button
+                  key={template.id}
+                  type="button"
+                  className={css.emptyTemplateBtn}
+                  title={graphKey(template.descriptionKey)}
+                  data-quick-template={template.id}
+                  onClick={() => { applyQuickTemplate(template.id) }}
+                >
+                  <span className={css.emptyTemplateIcon} aria-hidden="true"><TemplateIcon size={14} /></span>
+                  <span className={css.emptyTemplateTitle}>{graphKey(template.titleKey)}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      ) : (nodes.length === 1 && edges.length === 0 && nodes[0]?.id === 'start') && (
         <p className={css.empty}>{graphKey('empty')}</p>
       )}
       <GraphTabFloatingMenus
@@ -1044,9 +1098,12 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
           conflictDetails,
           conflictPreview,
           graphMenu,
+          layoutMenu,
+          layoutDirection,
           exportMenu,
           moreMenu,
           graphButtonRef,
+          layoutButtonRef,
           exportButtonRef,
           moreButtonRef,
           canExport,
@@ -1069,6 +1126,7 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
           onAcceptNonConflicting: () => { store.acceptNonConflictingChanges() },
           onKeepLocal: handleKeepLocal,
           onCloseGraphMenu: closeGraphMenu,
+          onCloseLayoutMenu: closeLayoutMenu,
           onCloseExportMenu: closeExportMenu,
           onCloseMoreMenu: closeMoreMenu,
           onRunExportAction: (action) => { void handleExportAction(action) },
@@ -1084,6 +1142,8 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
           onCopyForAi: () => { void copyForAi() },
           onAddFrame: addFrame,
           onAutoLayout: autoLayout,
+          onApplyQuickTemplate: applyQuickTemplate,
+          onOpenShortcuts: () => { setShortcutsOpen(true) },
           onToggleRoutingMode: () => { setRoutingMode(current => (current === 'orthogonal' ? 'smooth' : 'orthogonal')) },
           onDuplicateSelected: duplicateSelected,
           onDeleteSelected: deleteSelected,
@@ -1122,6 +1182,8 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
         onDuplicateNode={(nodeId) => { duplicateNodes(store.getState().nodes.filter(node => node.id === nodeId)) }}
         onDeleteNode={deleteNode}
         onCloseNodeMenu={() => { setMenu(undefined) }}
+        shortcutsOpen={shortcutsOpen}
+        onCloseShortcuts={closeShortcuts}
       />
       <footer className={css.footer}>
         <span

@@ -10,6 +10,16 @@ export { KnowledgeSettings } from './KnowledgeSettingsPage.tsx'
 export type { KnowledgeSettingsProps } from './KnowledgeSettingsPage.tsx'
 export { NS, en, zh } from './locales.ts'
 export type { KnowledgeUiKey } from './locales.ts'
+export {
+  extractSearchHighlightTokens,
+  formatRelevanceBadge,
+  formatSearchHitCitation,
+  MAX_HIGHLIGHT_TOKENS,
+  MAX_RECENT_SEARCH_QUERIES,
+  recordRecentSearchQuery,
+  tokenizeSearchHighlight,
+} from './search-highlight.ts'
+export type { SearchHighlightSegment } from './search-highlight.ts'
 export { unwrapKnowledgeRemote } from './remote.ts'
 export type { KnowledgeEntryInjected, KnowledgeRemoteNamespace, KnowledgeSettingsInjected } from './remote.ts'
 

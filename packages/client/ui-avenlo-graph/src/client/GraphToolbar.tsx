@@ -6,6 +6,7 @@ import type * as React from 'react'
 import { createPortal } from 'react-dom'
 import type { EdgeRoutingMode } from './edge-path.ts'
 import type { GraphExportAction } from './graph-export.ts'
+import { GRAPH_TEMPLATES, type GraphTemplateId } from './graph-templates.ts'
 import {
   clampOverlayMenu,
   EXPORT_MENU_HEIGHT,
@@ -15,6 +16,8 @@ import {
   GRAPH_MENU_WIDTH,
   isImeComposing,
   isLegacySessionSlug,
+  LAYOUT_MENU_HEIGHT,
+  LAYOUT_MENU_WIDTH,
   MORE_MENU_WIDTH,
   moveMenuFocus,
   resolveRenameTargetPath,
@@ -26,9 +29,10 @@ import {
 } from './graph-tab-helpers.ts'
 import type { GraphFile } from './graph.ts'
 import {
-  BackArrowIcon, CopyIcon, DownloadIcon, ExportIcon, FitIcon, FolderOpenIcon, FrameIcon, ImportIcon, LayoutIcon,
-  MoreIcon, PlusIcon, RedoIcon, SaveAsIcon, SaveIcon, SearchIcon, SendIcon, ShapeIcon, SubgraphAddIcon,
-  SubgraphOpenIcon, TemplateIcon, TrashIcon, UndoIcon,
+  BackArrowIcon, CheckIcon, ChevronDownIcon, CopyIcon, DownloadIcon, ExportIcon, FitIcon, FolderOpenIcon, FrameIcon,
+  ImportIcon, KeyboardIcon, LayoutHorizontalIcon, LayoutIcon, LayoutVerticalIcon, MoreIcon, PlusIcon, RedoIcon,
+  SaveAsIcon, SaveIcon, SearchIcon, SendIcon, ShapeIcon, SubgraphAddIcon, SubgraphOpenIcon, TemplateIcon, TrashIcon,
+  UndoIcon,
 } from './icons.tsx'
 import type { GraphKey } from './locales.ts'
 import type { GraphMergeConflict } from './merge.ts'
@@ -47,11 +51,13 @@ export interface GraphToolbarProps {
   readonly moreMenuOpen: boolean
   readonly shapeMenuOpen?: boolean | undefined
   readonly templateMenuOpen?: boolean | undefined
+  readonly layoutMenuOpen?: boolean | undefined
   readonly sendMenuOpen?: boolean | undefined
   readonly searchOpen?: boolean | undefined
   readonly graphButtonRef: React.RefObject<HTMLButtonElement>
   readonly exportButtonRef: React.RefObject<HTMLButtonElement>
   readonly moreButtonRef: React.RefObject<HTMLButtonElement>
+  readonly layoutButtonRef?: React.RefObject<HTMLButtonElement> | undefined
   readonly searchButtonRef?: React.RefObject<HTMLButtonElement> | undefined
   readonly immediateParent?: BreadcrumbStep | undefined
   readonly linkedGraph?: string | undefined
@@ -74,6 +80,7 @@ export interface GraphToolbarProps {
   readonly onUndo: () => void
   readonly onRedo: () => void
   readonly onAutoLayout: () => void
+  readonly onToggleLayoutMenu?: ((x: number, y: number) => void) | undefined
   readonly onFitView: () => void
   readonly onOpenSearch: () => void
   readonly onSave: () => void
@@ -90,10 +97,10 @@ export interface GraphToolbarProps {
 export function GraphToolbar(props: GraphToolbarProps): React.JSX.Element {
   const {
     t, selection, workspaceFilePath, displayTitle, dirty, graphMenuOpen, exportMenuOpen, moreMenuOpen,
-    shapeMenuOpen = false, templateMenuOpen = false, sendMenuOpen = false, searchOpen = false,
-    graphButtonRef, exportButtonRef, moreButtonRef, searchButtonRef, immediateParent, linkedGraph, linkedNodeId,
+    shapeMenuOpen = false, templateMenuOpen = false, layoutMenuOpen = false, sendMenuOpen = false, searchOpen = false,
+    graphButtonRef, exportButtonRef, moreButtonRef, layoutButtonRef, searchButtonRef, immediateParent, linkedGraph, linkedNodeId,
     canCreateChildGraph, canExport, canUndo, canRedo, onToggleGraphMenu, onAddNode, onOpenShapeMenu, onOpenTemplateMenu,
-    onOpenLinkedGraph, onCreateChildGraph, onUndo, onRedo, onAutoLayout, onFitView, onOpenSearch, onSave,
+    onOpenLinkedGraph, onCreateChildGraph, onUndo, onRedo, onAutoLayout, onToggleLayoutMenu, onFitView, onOpenSearch, onSave,
     onToggleExportMenu, onOpenSendMenu, onToggleMoreMenu,
   } = props
 
@@ -246,12 +253,30 @@ export function GraphToolbar(props: GraphToolbarProps): React.JSX.Element {
           disabled={!canRedo}
           onClick={onRedo}
         ><RedoIcon /></button>
-        <button
-          type="button"
-          title={t('autoLayout')}
-          aria-label={t('autoLayout')}
-          onClick={onAutoLayout}
-        ><LayoutIcon /></button>
+        <span className={css.layoutSplitGroup}>
+          <button
+            type="button"
+            title={t('autoLayout')}
+            aria-label={t('autoLayout')}
+            onClick={onAutoLayout}
+          ><LayoutIcon /></button>
+          {onToggleLayoutMenu !== undefined && (
+            <button
+              ref={layoutButtonRef}
+              type="button"
+              className={css.layoutSplitCaret}
+              title={t('layoutDirectionMenu')}
+              aria-label={t('layoutDirectionMenu')}
+              aria-haspopup="menu"
+              aria-expanded={layoutMenuOpen}
+              data-open={layoutMenuOpen ? '' : undefined}
+              onClick={(event) => {
+                const rect = event.currentTarget.getBoundingClientRect()
+                onToggleLayoutMenu(rect.right - LAYOUT_MENU_WIDTH, rect.bottom + 6)
+              }}
+            ><ChevronDownIcon size={11} /></button>
+          )}
+        </span>
         <button
           type="button"
           title={t('fit')}
@@ -394,9 +419,12 @@ export interface GraphToolbarOverlaysProps {
   readonly conflictDetails: readonly GraphMergeConflict[]
   readonly conflictPreview?: GraphFile | undefined
   readonly graphMenu?: { readonly x: number; readonly y: number } | undefined
+  readonly layoutMenu?: { readonly x: number; readonly y: number } | undefined
+  readonly layoutDirection?: 'auto' | 'TB' | 'LR' | undefined
   readonly exportMenu?: { readonly x: number; readonly y: number } | undefined
   readonly moreMenu?: { readonly x: number; readonly y: number } | undefined
   readonly graphButtonRef: React.RefObject<HTMLButtonElement>
+  readonly layoutButtonRef?: React.RefObject<HTMLButtonElement> | undefined
   readonly exportButtonRef: React.RefObject<HTMLButtonElement>
   readonly moreButtonRef: React.RefObject<HTMLButtonElement>
   readonly canExport: boolean
@@ -414,6 +442,7 @@ export interface GraphToolbarOverlaysProps {
   readonly onAcceptNonConflicting: () => void
   readonly onKeepLocal: () => void
   readonly onCloseGraphMenu: () => void
+  readonly onCloseLayoutMenu?: (() => void) | undefined
   readonly onCloseExportMenu: () => void
   readonly onCloseMoreMenu: () => void
   readonly onRunExportAction: (action: GraphExportAction) => void
@@ -429,6 +458,8 @@ export interface GraphToolbarOverlaysProps {
   readonly onCopyForAi: () => void
   readonly onAddFrame: () => void
   readonly onAutoLayout: (direction: 'auto' | 'TB' | 'LR') => void
+  readonly onApplyQuickTemplate?: ((id: GraphTemplateId) => void) | undefined
+  readonly onOpenShortcuts?: (() => void) | undefined
   readonly onToggleRoutingMode: () => void
   readonly onDuplicateSelected: () => void
   readonly onDeleteSelected: () => void
@@ -445,19 +476,46 @@ export function GraphToolbarOverlays(props: GraphToolbarOverlaysProps): React.JS
   const {
     t, fieldIdPrefix, selection, workspaceFilePath, workspacePathInput, workspaceSaving,
     pendingReplace, externalText, casConflict, conflictDetails, conflictPreview,
-    graphMenu, exportMenu, moreMenu, graphButtonRef, exportButtonRef, moreButtonRef, canExport, treeGraphSummaries,
+    graphMenu, layoutMenu, layoutDirection = 'auto', exportMenu, moreMenu,
+    graphButtonRef, layoutButtonRef, exportButtonRef, moreButtonRef, canExport, treeGraphSummaries,
     selectedCount, routingMode, renameTarget, renaming,
     onWorkspacePathChange, onWorkspaceSaveSubmit, onWorkspaceSaveCancel,
     onConfirmPendingReplace, onCancelPendingReplace, onLoadExternal, onAcceptNonConflicting, onKeepLocal,
-    onCloseGraphMenu, onCloseExportMenu, onCloseMoreMenu, onRunExportAction, onSwitchGraph, onOpenRenameDialog,
+    onCloseGraphMenu, onCloseLayoutMenu, onCloseExportMenu, onCloseMoreMenu, onRunExportAction, onSwitchGraph, onOpenRenameDialog,
     onCreateBlankGraph, onOpenFile, onPromptWorkspaceSave, onSaveAs, onExportSvg, onExportPng, onImportClipboard,
-    onCopyForAi, onAddFrame, onAutoLayout, onToggleRoutingMode, onDuplicateSelected, onDeleteSelected,
-    onChangeRenameTarget, onSubmitRename,
+    onCopyForAi, onAddFrame, onAutoLayout, onApplyQuickTemplate, onOpenShortcuts, onToggleRoutingMode,
+    onDuplicateSelected, onDeleteSelected, onChangeRenameTarget, onSubmitRename,
   } = props
 
   const graphMenuRef = useRef<HTMLDivElement>(null)
+  const layoutMenuRef = useRef<HTMLDivElement>(null)
   const exportMenuRef = useRef<HTMLDivElement>(null)
   const moreMenuRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (layoutMenu === undefined || onCloseLayoutMenu === undefined) return
+    layoutMenuRef.current?.focus({ preventScroll: true })
+    const onPointerDown = (event: MouseEvent): void => {
+      const target = event.target as Node | null
+      const insideMenu = target !== null && layoutMenuRef.current?.contains(target) === true
+      const insideTrigger = target !== null && layoutButtonRef?.current?.contains(target) === true
+      if (insideMenu || insideTrigger) return
+      onCloseLayoutMenu()
+    }
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape' || event.defaultPrevented || isImeComposing(event)) return
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      onCloseLayoutMenu()
+      layoutButtonRef?.current?.focus({ preventScroll: true })
+    }
+    window.addEventListener('mousedown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown, true)
+    }
+  }, [layoutButtonRef, layoutMenu, onCloseLayoutMenu])
 
   useEffect(() => {
     if (exportMenu === undefined) return
@@ -538,6 +596,9 @@ export function GraphToolbarOverlays(props: GraphToolbarOverlaysProps): React.JS
       conflictDetails.map(item => `${item.label} (${item.id})`).join('、'),
     )
     : undefined
+  const layoutPosition = layoutMenu === undefined
+    ? undefined
+    : clampOverlayMenu(layoutMenu.x, layoutMenu.y, LAYOUT_MENU_WIDTH, LAYOUT_MENU_HEIGHT)
   const exportPosition = exportMenu === undefined
     ? undefined
     : clampOverlayMenu(exportMenu.x, exportMenu.y, EXPORT_MENU_WIDTH, EXPORT_MENU_HEIGHT)
@@ -545,6 +606,10 @@ export function GraphToolbarOverlays(props: GraphToolbarOverlaysProps): React.JS
   const graphMenuPosition = graphMenu === undefined
     ? undefined
     : clampOverlayMenu(graphMenu.x, graphMenu.y, GRAPH_MENU_WIDTH, GRAPH_MENU_HEIGHT)
+  const runLayoutAction = (direction: 'auto' | 'TB' | 'LR') => () => {
+    onCloseLayoutMenu?.()
+    onAutoLayout(direction)
+  }
   const runExportAction = (action: GraphExportAction) => () => {
     onCloseExportMenu()
     onRunExportAction(action)
@@ -736,6 +801,55 @@ export function GraphToolbarOverlays(props: GraphToolbarOverlaysProps): React.JS
           </button>
         </MenuSurface>
       ), document.body)}
+      {layoutPosition !== undefined && createPortal((
+        <MenuSurface
+          ref={layoutMenuRef}
+          compact
+          role="menu"
+          aria-label={t('layoutDirectionMenu')}
+          className={`${css.moreMenu ?? ''} ${css.layoutMenu ?? ''}`}
+          style={{ left: layoutPosition.left, top: layoutPosition.top }}
+          tabIndex={-1}
+          onKeyDown={(event) => { moveMenuFocus(layoutMenuRef.current, event) }}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className={css.moreItem}
+            data-layout-direction="auto"
+            data-active={layoutDirection === 'auto' ? 'true' : undefined}
+            onClick={runLayoutAction('auto')}
+          >
+            <span className={css.moreItemIcon}><LayoutIcon size={14} /></span>
+            <span className={css.moreItemLabel}>{t('layoutAutoOption')}</span>
+            {layoutDirection === 'auto' && <span className={css.moreItemCheck} aria-hidden="true"><CheckIcon size={13} /></span>}
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className={css.moreItem}
+            data-layout-direction="TB"
+            data-active={layoutDirection === 'TB' ? 'true' : undefined}
+            onClick={runLayoutAction('TB')}
+          >
+            <span className={css.moreItemIcon}><LayoutVerticalIcon size={14} /></span>
+            <span className={css.moreItemLabel}>{t('layoutTbOption')}</span>
+            {layoutDirection === 'TB' && <span className={css.moreItemCheck} aria-hidden="true"><CheckIcon size={13} /></span>}
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className={css.moreItem}
+            data-layout-direction="LR"
+            data-active={layoutDirection === 'LR' ? 'true' : undefined}
+            onClick={runLayoutAction('LR')}
+          >
+            <span className={css.moreItemIcon}><LayoutHorizontalIcon size={14} /></span>
+            <span className={css.moreItemLabel}>{t('layoutLrOption')}</span>
+            {layoutDirection === 'LR' && <span className={css.moreItemCheck} aria-hidden="true"><CheckIcon size={13} /></span>}
+          </button>
+        </MenuSurface>
+      ), document.body)}
       {exportPosition !== undefined && createPortal((
         <MenuSurface
           ref={exportMenuRef}
@@ -876,13 +990,48 @@ export function GraphToolbarOverlays(props: GraphToolbarOverlaysProps): React.JS
             <span className={css.moreItemLabel}>{t('autoLayout')}</span>
           </button>
           <button type="button" role="menuitem" className={css.moreItem} onClick={runMoreAction(() => { onAutoLayout('TB') })}>
-            <span className={css.moreItemIcon}><LayoutIcon size={14} /></span>
+            <span className={css.moreItemIcon}><LayoutVerticalIcon size={14} /></span>
             <span className={css.moreItemLabel}>{t('layoutVertical')}</span>
           </button>
           <button type="button" role="menuitem" className={css.moreItem} onClick={runMoreAction(() => { onAutoLayout('LR') })}>
-            <span className={css.moreItemIcon}><LayoutIcon size={14} /></span>
+            <span className={css.moreItemIcon}><LayoutHorizontalIcon size={14} /></span>
             <span className={css.moreItemLabel}>{t('layoutHorizontal')}</span>
           </button>
+          {onApplyQuickTemplate !== undefined && (
+            <>
+              <div className={css.moreSeparator} aria-hidden="true" />
+              <div className={css.moreSectionHeading} role="presentation">{t('quickTemplatesMenuSection')}</div>
+              {GRAPH_TEMPLATES.map(template => (
+                <button
+                  key={template.id}
+                  type="button"
+                  role="menuitem"
+                  className={css.moreItem}
+                  title={t(template.descriptionKey)}
+                  data-quick-template={template.id}
+                  onClick={runMoreAction(() => { onApplyQuickTemplate(template.id) })}
+                >
+                  <span className={css.moreItemIcon}><TemplateIcon size={14} /></span>
+                  <span className={css.moreItemLabel}>{t(template.titleKey)}</span>
+                </button>
+              ))}
+            </>
+          )}
+          {onOpenShortcuts !== undefined && (
+            <>
+              <div className={css.moreSeparator} aria-hidden="true" />
+              <button
+                type="button"
+                role="menuitem"
+                className={css.moreItem}
+                onClick={runMoreAction(onOpenShortcuts)}
+              >
+                <span className={css.moreItemIcon}><KeyboardIcon size={14} /></span>
+                <span className={css.moreItemLabel}>{t('shortcutsMenuItem')}</span>
+                <kbd className={css.moreItemShortcut} aria-hidden="true">{t('shortcutHelpKey')}</kbd>
+              </button>
+            </>
+          )}
           <button
             type="button"
             role="menuitem"

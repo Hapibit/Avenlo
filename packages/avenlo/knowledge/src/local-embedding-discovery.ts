@@ -66,6 +66,7 @@ export const DEFAULT_LOCAL_EMBEDDING_TARGETS: readonly LocalEmbeddingProbeTarget
 const MAX_DISCOVERY_TIMEOUT_MS = 30_000
 const MAX_REASON_LENGTH = 200
 const LOOPBACK_HOSTS: readonly string[] = ['127.0.0.1', '[::1]', 'localhost']
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/u
 const VALID_RUNTIMES: readonly LocalEmbeddingRuntimeKind[] = ['ollama', 'lmstudio', 'openai-compatible']
 const INVALID_TARGET_ERROR = 'knowledge: 本地词向量探测地址必须是无凭据、查询参数和片段的本机环回 HTTP(S) 地址。'
 
@@ -152,13 +153,30 @@ function resolveTimeoutMs(timeoutMs: number | undefined): number {
   return Math.min(MAX_DISCOVERY_TIMEOUT_MS, Math.ceil(timeoutMs))
 }
 
+function hasCanonicalLoopbackAuthority(rawUrl: string): boolean {
+  const schemeSep = rawUrl.indexOf('://')
+  if (schemeSep < 0) return false
+  const rest = rawUrl.slice(schemeSep + 3)
+  const authorityEnd = rest.search(/[/?#]/u)
+  const authority = (authorityEnd < 0 ? rest : rest.slice(0, authorityEnd)).toLowerCase()
+  return /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/u.test(authority)
+}
+
 function resolveLoopbackTarget(target: LocalEmbeddingProbeTarget): ResolvedProbeTarget {
   if (!VALID_RUNTIMES.includes(target.runtime)) {
     throw new Error('knowledge: 不支持的本地词向量服务协议类型。')
   }
+  if (CONTROL_CHAR_PATTERN.test(target.baseUrl)) {
+    throw new Error(INVALID_TARGET_ERROR)
+  }
   const input = target.baseUrl.trim()
   const authority = /^https?:\/\/([^/\\\s?#]+)(?:\/|$)/iu.exec(input)?.[1]
-  if (authority === undefined || authority.includes('@') || /[?#\\\s]/u.test(input)) {
+  if (
+    authority === undefined
+    || authority.includes('@')
+    || /[?#\\\s]/u.test(input)
+    || !hasCanonicalLoopbackAuthority(input)
+  ) {
     throw new Error(INVALID_TARGET_ERROR)
   }
   const parsed = URL.parse(input)
@@ -264,13 +282,13 @@ async function probeTarget(
 ): Promise<LocalEmbeddingProbeOutcome> {
   callerSignal?.throwIfAborted()
   const timeoutController = new AbortController()
-  let timedOut = false
+  const probeState = { timedOut: false }
   let timer: ReturnType<typeof setTimeout> | undefined
   let onCallerAbort: (() => void) | undefined
 
   const abortRace = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
-      timedOut = true
+      probeState.timedOut = true
       const timeoutError = new Error(`Timed out after ${timeoutMs}ms`)
       timeoutController.abort(timeoutError)
       reject(timeoutError)
@@ -353,7 +371,7 @@ async function probeTarget(
     if (callerSignal?.aborted) {
       callerSignal.throwIfAborted()
     }
-    if (timedOut) {
+    if (probeState.timedOut) {
       return {
         status: 'unreachable',
         runtime: target.runtime,

@@ -122,12 +122,73 @@ export function DownloadIcon(props: IconProps): React.JSX.Element {
   )
 }
 
+/** Overflow menu trigger icon (three horizontal dots). */
 export function MoreIcon(props: IconProps): React.JSX.Element {
   return (
     <Svg {...props}>
       <circle cx="5" cy="12" r="1.25" fill="currentColor" />
       <circle cx="12" cy="12" r="1.25" fill="currentColor" />
       <circle cx="19" cy="12" r="1.25" fill="currentColor" />
+    </Svg>
+  )
+}
+
+/** Compact downward chevron icon for split toolbar triggers. */
+export function ChevronDownIcon(props: IconProps): React.JSX.Element {
+  return (
+    <Svg {...props}>
+      <path d="m6 9 6 6 6-6" />
+    </Svg>
+  )
+}
+
+/** Top-to-bottom layout direction icon. */
+export function LayoutVerticalIcon(props: IconProps): React.JSX.Element {
+  return (
+    <Svg {...props}>
+      <rect x="7" y="3" width="10" height="5" rx="1.5" />
+      <rect x="3" y="16" width="7" height="5" rx="1.5" />
+      <rect x="14" y="16" width="7" height="5" rx="1.5" />
+      <path d="M12 8v4" />
+      <path d="M6.5 16v-2a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2v2" />
+    </Svg>
+  )
+}
+
+/** Left-to-right layout direction icon. */
+export function LayoutHorizontalIcon(props: IconProps): React.JSX.Element {
+  return (
+    <Svg {...props}>
+      <rect x="3" y="7" width="5" height="10" rx="1.5" />
+      <rect x="16" y="3" width="5" height="7" rx="1.5" />
+      <rect x="16" y="14" width="5" height="7" rx="1.5" />
+      <path d="M8 12h4" />
+      <path d="M16 6.5h-2a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2" />
+    </Svg>
+  )
+}
+
+/** Checkmark indicator icon for active layout direction items. */
+export function CheckIcon(props: IconProps): React.JSX.Element {
+  return (
+    <Svg {...props}>
+      <path d="m5 12.5 4.5 4.5L19 7.5" />
+    </Svg>
+  )
+}
+
+/** Keyboard shortcuts cheatsheet icon. */
+export function KeyboardIcon(props: IconProps): React.JSX.Element {
+  return (
+    <Svg {...props}>
+      <rect x="2" y="5" width="20" height="14" rx="2" />
+      <path d="M6 9h.01" />
+      <path d="M10 9h.01" />
+      <path d="M14 9h.01" />
+      <path d="M18 9h.01" />
+      <path d="M6 13h.01" />
+      <path d="M18 13h.01" />
+      <path d="M8 15h8" />
     </Svg>
   )
 }

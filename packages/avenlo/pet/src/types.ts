@@ -281,6 +281,19 @@ export interface PetOrganizedEntry {
   readonly updatedAt: number
 }
 
+/** Status filter accepted when querying the desktop file organizer history ledger. */
+export type PetOrganizedEntryStatusFilter = 'moved' | 'undone' | 'all'
+
+/** Optional read-only filter parameters for listing organized ledger entries. */
+export interface PetListOrganizedEntriesRequest {
+  /** Maximum number of newest-first entries to return (clamped to `1..200`, default `50`). */
+  readonly limit?: number
+  /** Filter by active warehouse state (`moved`, including refiled entries), `undone`, or `all`. */
+  readonly status?: PetOrganizedEntryStatusFilter
+  /** Optional exact semantic category folder name filter. */
+  readonly category?: string
+}
+
 /** 批量收纳归档结果摘要。 */
 export interface PetOrganizeBatchResult {
   readonly ok: boolean

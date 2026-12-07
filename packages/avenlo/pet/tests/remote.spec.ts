@@ -1715,3 +1715,140 @@ it('persists sanitized organizeRules across reload and enforces owner guard + ze
     keywordOverrides: [{ keyword: '合同', category: '法务文件' }],
   })
 })
+
+it('enforces owner auth, zero-mutation empty reads, status/category filtering, and limit clamping on listOrganizedEntries', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'avenlo-pet-ledger-remote-'))
+  cleanups.push(async () => {
+    await rm(root, { recursive: true, force: true })
+  })
+  const petPath = join(root, 'pet.json')
+  const sourceDir = join(root, 'desktop')
+  const warehouseDir = join(root, 'warehouse')
+  const dbDir = join(root, 'uncreated-ledger-dir')
+  const dbPath = join(dbDir, 'organizer.sqlite')
+  await mkdir(sourceDir, { recursive: true })
+
+  const ctx = new Context()
+  cleanups.push(() => ctx.fiber.dispose())
+  const life = new AbortController()
+  const store = await PetStore.open(petPath)
+  const organizer = new PetFileOrganizer({ dbPath, defaultWarehouseDir: warehouseDir, openInExplorer: () => {} })
+  cleanups.push(async () => {
+    organizer.close()
+    life.abort(new Error('disposed'))
+    await store.close()
+  })
+  const todos = new TodoStore(join(root, 'todos.json'))
+  const bare = new PetUiRemote(ctx, store, life.signal, todos, undefined, undefined, organizer)
+  const signal = new AbortController().signal
+  const makeInvocation = (isOwner: boolean): RemoteInvocation => ({
+    request: { namespace: 'avenloPet', method: 'listOrganizedEntries', args: {} },
+    service: 'avenloPetUi',
+    peer: {
+      id: brandString<PeerId>(isOwner ? 'pet-ledger-owner' : 'pet-ledger-guest'),
+      ctx,
+      principal: isOwner ? { kind: 'owner' } : { kind: 'pet-test-guest' },
+      interactions: 'none',
+      signal,
+      dispose: async () => {},
+    },
+    signal,
+    uplink: <In>(): AsyncIterable<In> => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }) }),
+  })
+  const owner = ctx.extend({ invocation: makeInvocation(true) }).avenloPetUi
+  const guest = ctx.extend({ invocation: makeInvocation(false) }).avenloPetUi
+
+  // 1. Owner authorization guard rejects guest and bare unauthenticated calls
+  await expect(guest.listOrganizedEntries(undefined, signal)).rejects.toThrow(/owner|拥有者/)
+  await expect(bare.listOrganizedEntries({}, signal)).rejects.toThrow(/owner|拥有者/)
+
+  // 2. Reading before any file has been organized returns [] without creating DB file or directory
+  expect(await owner.listOrganizedEntries(undefined, signal)).toEqual([])
+  expect(existsSync(dbPath)).toBe(false)
+  expect(existsSync(dbDir)).toBe(false)
+
+  // 3. Populate ledger entries across categories and lifecycle states (moved, refiled, undone)
+  const invoiceFile = join(sourceDir, '差旅发票.txt')
+  const docFile = join(sourceDir, '项目笔记.md')
+  const photoFile = join(sourceDir, 'DSC_0001.png')
+  await writeFile(invoiceFile, '差旅报销发票 180 元', 'utf8')
+  await writeFile(docFile, '# 会议纪要\n普通文本', 'utf8')
+  await writeFile(photoFile, Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+
+  const resInvoice = await owner.organizeFiles({ paths: [invoiceFile] }, signal)
+  const resDoc = await owner.organizeFiles({ paths: [docFile] }, signal)
+  const resPhoto = await owner.organizeFiles({ paths: [photoFile] }, signal)
+  const invoiceEntry = resInvoice.entries[0]!
+  const docEntry = resDoc.entries[0]!
+  const photoEntry = resPhoto.entries[0]!
+
+  // Refile docEntry into 学习资料 (status becomes 'refiled'), and undo photoEntry (status becomes 'undone')
+  const refileResult = await owner.refileOrganizedEntry({ entryId: docEntry.entryId, category: '学习资料' }, signal)
+  expect(refileResult.ok).toBe(true)
+  expect(refileResult.entry?.status).toBe('refiled')
+
+  const undoResult = await owner.undoOrganizedEntry({ entryId: photoEntry.entryId }, signal)
+  expect(undoResult.ok).toBe(true)
+  expect(undoResult.entry?.status).toBe('undone')
+
+  // 4. Default & 'all' return newest-first
+  const allEntries = await owner.listOrganizedEntries(undefined, signal)
+  expect(allEntries).toHaveLength(3)
+  expect(allEntries[0]?.entryId).toBe(photoEntry.entryId)
+  expect(allEntries[1]?.entryId).toBe(docEntry.entryId)
+  expect(allEntries[2]?.entryId).toBe(invoiceEntry.entryId)
+  for (let i = 1; i < allEntries.length; i += 1) {
+    expect(allEntries[i - 1]!.updatedAt).toBeGreaterThanOrEqual(allEntries[i]!.updatedAt)
+  }
+
+  // 5. Status filtering: 'moved' includes active moved+refiled entries; 'undone' includes only undone entries
+  const movedEntries = await owner.listOrganizedEntries({ status: 'moved' }, signal)
+  expect(movedEntries.map(e => e.entryId)).toEqual([docEntry.entryId, invoiceEntry.entryId])
+
+  const undoneEntries = await owner.listOrganizedEntries({ status: 'undone' }, signal)
+  expect(undoneEntries.map(e => e.entryId)).toEqual([photoEntry.entryId])
+  expect(undoneEntries[0]?.status).toBe('undone')
+
+  // 6. Category filtering (standalone and combined with status)
+  const studyEntries = await owner.listOrganizedEntries({ category: '学习资料' }, signal)
+  expect(studyEntries.map(e => e.entryId)).toEqual([docEntry.entryId])
+  expect(await owner.listOrganizedEntries({ status: 'undone', category: '学习资料' }, signal)).toEqual([])
+  expect(await owner.listOrganizedEntries({ category: '不存在的分类' }, signal)).toEqual([])
+
+  // 7. Limit clamping: <=0 clamps to 1, fractional truncates, >200 clamps to 200, NaN defaults to 50
+  expect((await owner.listOrganizedEntries({ limit: 0 }, signal)).map(e => e.entryId)).toEqual([photoEntry.entryId])
+  expect((await owner.listOrganizedEntries({ limit: -99 }, signal)).map(e => e.entryId)).toEqual([photoEntry.entryId])
+  expect((await owner.listOrganizedEntries({ limit: 2.9 }, signal)).map(e => e.entryId)).toEqual([
+    photoEntry.entryId,
+    docEntry.entryId,
+  ])
+  expect(await owner.listOrganizedEntries({ limit: 500 }, signal)).toHaveLength(3)
+  expect(await owner.listOrganizedEntries({ limit: Number.NaN }, signal)).toHaveLength(3)
+
+  // Verify default limit (50) and strict upper bound clamping (200) with >200 ledger entries
+  const batchA: string[] = []
+  const batchB: string[] = []
+  for (let i = 0; i < 205; i += 1) {
+    const file = join(sourceDir, `bulk-${String(i).padStart(3, '0')}.txt`)
+    await writeFile(file, `plain note ${String(i)}`, 'utf8')
+    if (i < 105) batchA.push(file)
+    else batchB.push(file)
+  }
+  expect((await owner.organizeFiles({ paths: batchA }, signal)).entries).toHaveLength(105)
+  expect((await owner.organizeFiles({ paths: batchB }, signal)).entries).toHaveLength(100)
+  // Default limit is 50 when more than 50 entries exist
+  expect(await owner.listOrganizedEntries(undefined, signal)).toHaveLength(50)
+  // Requests above 200 clamp strictly to 200
+  expect(await owner.listOrganizedEntries({ limit: 250 }, signal)).toHaveLength(200)
+  expect(await owner.listOrganizedEntries({ limit: Number.POSITIVE_INFINITY }, signal)).toHaveLength(200)
+
+  // 8. Invalid status filter fails closed
+  const invalidStatusRequest: { status?: 'moved' | 'undone' | 'all' } = JSON.parse('{"status":"bogus"}')
+  await expect(owner.listOrganizedEntries(invalidStatusRequest, signal)).rejects.toThrow(/status/)
+
+  // 9. Cold read-only query from a fresh PetFileOrganizer instance reads existing DB without mutating it
+  const coldOrganizer = new PetFileOrganizer({ dbPath, defaultWarehouseDir: warehouseDir, openInExplorer: () => {} })
+  cleanups.push(async () => { coldOrganizer.close() })
+  expect(coldOrganizer.listEntries({ limit: 2 })).toHaveLength(2)
+  expect(coldOrganizer.listEntries({ status: 'undone' }).map(e => e.entryId)).toEqual([photoEntry.entryId])
+})

@@ -200,6 +200,15 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
     }
   }, [])
 
+  const showTransientReceipt = useCallback((receiptKey: ExplainUiKey): void => {
+    clearTransientReceiptTimer()
+    setFooterReceipt(receiptKey)
+    transientReceiptTimerRef.current = setTimeout(() => {
+      transientReceiptTimerRef.current = null
+      setFooterReceipt(prev => (prev === receiptKey ? null : prev))
+    }, TRANSIENT_RECEIPT_MS)
+  }, [clearTransientReceiptTimer])
+
   const latestDraftRef = useRef<{ readonly draft: string; readonly phase?: string }>({ draft: '' })
   const latestActionsRef = useRef({ inputActions, resolveConversationTarget, onReaction })
   latestActionsRef.current = { inputActions, resolveConversationTarget, onReaction }
@@ -477,14 +486,14 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
     setMeasuredHeight(null)
     setOverflowClipped(false)
     setLiveState('')
-    clearTransientReceiptTimer()
-    setFooterReceipt(null)
+    setRecentReaction(null)
     setStyleReplayOffer(null)
     setPendingSend(null)
     setSendBusy(false)
     setSendError(null)
     setInlineAskError(null)
     setResetNonce(n => n + 1)
+    showTransientReceipt('receiptResetWidget')
   }
 
   const handleRequestFix = (): void => {
@@ -800,15 +809,6 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
   }
 
   const hasExportableHtml = canExportExplainWidgetHtml(settledMeta.html)
-
-  const showTransientReceipt = (receiptKey: ExplainUiKey): void => {
-    clearTransientReceiptTimer()
-    setFooterReceipt(receiptKey)
-    transientReceiptTimerRef.current = setTimeout(() => {
-      transientReceiptTimerRef.current = null
-      setFooterReceipt(prev => (prev === receiptKey ? null : prev))
-    }, TRANSIENT_RECEIPT_MS)
-  }
 
   const handleExportStandaloneHtml = (): void => {
     if (!hasExportableHtml) return

@@ -10,7 +10,12 @@ import {
   isLiveConnectionCode,
   type VoiceProviderKind,
 } from '../kinds.js'
-import { LIVE_CACHE_CLEAR_ROUTE, LIVE_VOICES_PREVIEW_ROUTE, LIVE_VOICES_ROUTE } from '../ids.js'
+import {
+  LIVE_CACHE_CLEAR_ROUTE,
+  LIVE_LOCAL_DISCOVERY_ROUTE,
+  LIVE_VOICES_PREVIEW_ROUTE,
+  LIVE_VOICES_ROUTE,
+} from '../ids.js'
 import { resolveTtsVoiceInRegion } from '../aliyun/voices-catalog.js'
 import {
   ALIYUN_TTS_MODEL,
@@ -25,6 +30,7 @@ import {
   LiveTransportModeControl,
   normalizeReviewStatus,
   parseJsonRecord,
+  parseLocalVoiceCandidates,
   ProviderSettingsError,
   providerSettingsRequest,
   readTtsReviewCache,
@@ -37,9 +43,11 @@ import {
   type AliyunRegion,
   type CustomVoiceEntry,
   type LiveProviderSettings,
+  type LocalVoiceDiscoveryCandidate,
   type TransportMode,
   type TtsReviewStatus,
 } from './LiveSettingsConnectionSection.js'
+import { LiveMicrophoneTester } from './LiveMicrophoneTester.js'
 import { LiveOmniVoiceSection, LiveTtsVoiceSection } from './LiveVoiceCatalogSection.js'
 import {
   LiveOmniCloneDrawer,
@@ -53,6 +61,7 @@ export type LiveVoiceSettingsProps =
   & PropsLocale<'liveVoice'>
 
 const OPENAI_PREVIEW_CLIENT_TIMEOUT_MS = 18_000
+const LOCAL_VOICE_DISCOVERY_CLIENT_TIMEOUT_MS = 10_000
 
 /**
  * 语音通话与碎碎念播报统一设置页。
@@ -86,6 +95,10 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
   const [savingProvider, setSavingProvider] = useState(false)
   const [testingOpenaiPreview, setTestingOpenaiPreview] = useState(false)
   const [openaiPreviewBadge, setOpenaiPreviewBadge] = useState('')
+  const [scanningLocalVoice, setScanningLocalVoice] = useState(false)
+  const [localVoiceCandidates, setLocalVoiceCandidates] = useState<readonly LocalVoiceDiscoveryCandidate[]>([])
+  const [localVoiceScanDone, setLocalVoiceScanDone] = useState(false)
+  const [localVoiceScanError, setLocalVoiceScanError] = useState('')
 
   const providerRef = useRef<VoiceProviderKind>(provider)
   const regionRef = useRef<AliyunRegion>(region)
@@ -151,6 +164,8 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
   const openaiPreviewUrlRef = useRef<string | undefined>(undefined)
   const openaiPreviewAbortRef = useRef<AbortController | null>(null)
   const openaiPreviewSeqRef = useRef(0)
+  const localVoiceScanAbortRef = useRef<AbortController | null>(null)
+  const localVoiceScanSeqRef = useRef(0)
   const apiKeyInputRef = useRef<HTMLInputElement | null>(null)
   const [refreshingVoiceId, setRefreshingVoiceId] = useState('')
 
@@ -325,6 +340,8 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
       if (unmountAbortRef.current === abort) unmountAbortRef.current = null
       openaiPreviewAbortRef.current?.abort()
       openaiPreviewAbortRef.current = null
+      localVoiceScanAbortRef.current?.abort()
+      localVoiceScanAbortRef.current = null
       stopOpenaiPreviewPlayback()
       designAudioRef.current?.pause()
     }
@@ -656,10 +673,84 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
     }
   }
 
+  const onScanLocalVoice = async (): Promise<void> => {
+    const unmountSignal = unmountAbortRef.current?.signal
+    const seq = ++localVoiceScanSeqRef.current
+    localVoiceScanAbortRef.current?.abort()
+    const requestAbort = new AbortController()
+    localVoiceScanAbortRef.current = requestAbort
+    const isStale = (): boolean => Boolean(unmountSignal?.aborted)
+      || requestAbort.signal.aborted
+      || seq !== localVoiceScanSeqRef.current
+    setScanningLocalVoice(true)
+    setLocalVoiceScanError('')
+    try {
+      const response = await fetchWithTimeout(LIVE_LOCAL_DISCOVERY_ROUTE, {
+        method: 'GET',
+        cache: 'no-store',
+        signal: requestAbort.signal,
+      }, LOCAL_VOICE_DISCOVERY_CLIENT_TIMEOUT_MS, unmountSignal)
+      if (isStale()) return
+      const parsed = parseJsonRecord(await response.text())
+      if (isStale()) return
+      if (!response.ok) {
+        setLocalVoiceScanError(props.t('settings.openai.scanFailed'))
+        setLocalVoiceScanDone(true)
+        return
+      }
+      const candidates = parseLocalVoiceCandidates(parsed)
+      if (candidates === undefined) {
+        setLocalVoiceScanError(props.t('settings.openai.scanFailed'))
+        setLocalVoiceScanDone(true)
+        return
+      }
+      setLocalVoiceCandidates(candidates)
+      setLocalVoiceScanDone(true)
+    } catch (error) {
+      if (isStale()) return
+      setLocalVoiceScanError(
+        error instanceof SettingsTimeoutError
+          ? props.t('settings.connection.timeout')
+          : props.t('settings.openai.scanFailed'),
+      )
+      setLocalVoiceScanDone(true)
+    } finally {
+      if (localVoiceScanAbortRef.current === requestAbort) localVoiceScanAbortRef.current = null
+      if (!unmountSignal?.aborted && seq === localVoiceScanSeqRef.current) {
+        setScanningLocalVoice(false)
+      }
+    }
+  }
+
+  const onApplyLocalVoiceCandidate = (candidate: LocalVoiceDiscoveryCandidate): void => {
+    dirtyConnectionRef.current.openaiBaseUrl = true
+    openaiBaseUrlRef.current = candidate.baseUrl
+    setOpenaiBaseUrl(candidate.baseUrl)
+    const nextAsr = candidate.recommendedAsrModel ?? candidate.asrModels[0]
+    if (nextAsr !== undefined && nextAsr.length > 0) {
+      dirtyConnectionRef.current.openaiAsrModel = true
+      openaiAsrModelRef.current = nextAsr
+      setOpenaiAsrModel(nextAsr)
+    }
+    const nextTts = candidate.recommendedTtsModel ?? candidate.ttsModels[0]
+    if (nextTts !== undefined && nextTts.length > 0) {
+      dirtyConnectionRef.current.openaiTtsModel = true
+      openaiTtsModelRef.current = nextTts
+      setOpenaiTtsModel(nextTts)
+    }
+    setOpenaiPreviewBadge('')
+    setProviderError('')
+    setProviderNotice(formatMessage(props.t, 'settings.openai.scanApplied', { label: candidate.label }))
+  }
+
   const onProviderChange = (next: VoiceProviderKind): void => {
     openaiPreviewSeqRef.current += 1
     openaiPreviewAbortRef.current?.abort()
     openaiPreviewAbortRef.current = null
+    localVoiceScanSeqRef.current += 1
+    localVoiceScanAbortRef.current?.abort()
+    localVoiceScanAbortRef.current = null
+    setScanningLocalVoice(false)
     stopOpenaiPreviewPlayback()
     setTestingOpenaiPreview(false)
     setOpenaiPreviewBadge('')
@@ -1294,6 +1385,10 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
             savingProvider={savingProvider}
             testingOpenaiPreview={testingOpenaiPreview}
             openaiPreviewBadge={openaiPreviewBadge}
+            scanningLocalVoice={scanningLocalVoice}
+            localVoiceCandidates={localVoiceCandidates}
+            localVoiceScanDone={localVoiceScanDone}
+            localVoiceScanError={localVoiceScanError}
             onProviderChange={onProviderChange}
             onRegionChange={onRegionChange}
             onWorkspaceIdChange={onWorkspaceIdChange}
@@ -1304,10 +1399,14 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
             onOpenaiTtsModelChange={onOpenaiTtsModelChange}
             onOpenaiTtsVoiceChange={onOpenaiTtsVoiceChange}
             onOpenaiApiKeyChange={onOpenaiApiKeyChange}
+            onScanLocalVoice={() => { void onScanLocalVoice() }}
+            onApplyLocalVoiceCandidate={onApplyLocalVoiceCandidate}
             onClearOpenaiApiKey={() => { void onClearOpenaiApiKey() }}
             onTestOpenaiPreview={() => { void onTestOpenaiPreview() }}
             onSaveProvider={() => { void onSaveProvider() }}
           />
+
+          <LiveMicrophoneTester t={props.t} />
         </>
       )}
     </div>

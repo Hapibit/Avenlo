@@ -38,7 +38,7 @@ it('requires an authenticated peer for every voice HTTP route and the exact medi
       [ids.LIVE_STATUS_PATH, 'GET'], [ids.LIVE_SETTINGS_PATH, 'GET'], [ids.LIVE_SETTINGS_PATH, 'PUT'],
       [ids.LIVE_VOICES_PATH, 'POST'], [ids.LIVE_VOICES_PREVIEW_PATH, 'POST'], [ids.LIVE_CALLS_PATH, 'POST'],
       [ids.LIVE_EVENTS_PATH, 'GET'], [ids.LIVE_STOP_PATH, 'POST'], [ids.LIVE_CANCEL_PATH, 'POST'],
-      [ids.LIVE_MICROPHONE_SETTINGS_PATH, 'POST'],
+      [ids.LIVE_MICROPHONE_SETTINGS_PATH, 'POST'], [ids.LIVE_LOCAL_DISCOVERY_PATH, 'GET'],
     ] as const) {
       const exchange = createHttpExchange({ method, headers: { [ids.LIVE_ACTION_HEADER]: 'microphone-settings' } })
       await routes.get(path)?.(exchange.req, exchange.res)

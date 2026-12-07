@@ -1335,3 +1335,111 @@ it('does not kill the second preview playback when an earlier stale audio.play()
   expect(audio4.pause).toHaveBeenCalledOnce()
   expect(revokedUrls).toContain('blob:rapid-preview-4')
 })
+
+it('scans local loopback speech servers, fills Base URL / ASR / TTS models in 1 click, and mounts LiveMicrophoneTester', async () => {
+  const puts: Array<Record<string, unknown>> = []
+  let discoveryMode: 'found' | 'empty' | 'error' = 'found'
+  const discoveryUrls: string[] = []
+  const serverSettings: Record<string, unknown> = {
+    ...settings,
+    provider: 'openai-compatible',
+    openaiBaseUrl: '',
+    openaiAsrModel: 'whisper-1',
+    openaiTtsModel: 'tts-1',
+    openaiTtsVoice: 'alloy',
+    openaiHasKey: false,
+    ready: false,
+  }
+
+  vi.stubGlobal('fetch', vi.fn(async (url: unknown, init?: RequestInit) => {
+    const target = typeof url === 'string' ? url : ''
+    if (target.endsWith('/local-discovery')) {
+      discoveryUrls.push(target)
+      if (discoveryMode === 'error') {
+        return new Response(JSON.stringify({ error: 'failed' }), { status: 500 })
+      }
+      if (discoveryMode === 'empty') {
+        return new Response(JSON.stringify({ candidates: [], outcomes: [] }), { status: 200 })
+      }
+      return new Response(JSON.stringify({
+        candidates: [
+          {
+            baseUrl: 'http://127.0.0.1:8000/v1',
+            label: 'Speaches / Faster-Whisper',
+            asrModels: ['Systran/faster-whisper-large-v3'],
+            ttsModels: ['speaches-ai/Kokoro-82M-v1.0-ONNX'],
+            recommendedAsrModel: 'Systran/faster-whisper-large-v3',
+            recommendedTtsModel: 'speaches-ai/Kokoro-82M-v1.0-ONNX',
+          },
+          {
+            baseUrl: 'http://127.0.0.1:8880/v1',
+            label: 'Kokoro-FastAPI',
+            asrModels: [],
+            ttsModels: ['kokoro', 'tts-1'],
+            recommendedTtsModel: 'kokoro',
+          },
+        ],
+        outcomes: [],
+      }), { status: 200 })
+    }
+    if (init?.method === 'PUT') {
+      const body = JSON.parse(typeof init.body === 'string' ? init.body : '{}') as Record<string, unknown>
+      puts.push(body)
+      return new Response(JSON.stringify({ ...serverSettings, ...body, ready: true }))
+    }
+    return new Response(JSON.stringify(serverSettings))
+  }))
+
+  render(<LiveVoiceSettings {...stubSettingsProps} />)
+  const connectionCard = await waitFor(() => {
+    const card = document.querySelector<HTMLElement>('[data-voice-card="connection"]')
+    if (!card) throw new Error('missing connection card')
+    within(card).getByRole('button', { name: zh['settings.openai.scanLocal'] })
+    return card
+  })
+
+  // LiveMicrophoneTester is mounted cleanly inside LiveVoiceSettings.
+  const micCard = document.querySelector<HTMLElement>('[data-voice-card="microphone-tester"]')
+  expect(micCard).not.toBeNull()
+  if (micCard) {
+    expect(within(micCard).getByRole('button', { name: zh['settings.micTester.start'] })).toBeTruthy()
+    expect(within(micCard).getByRole('meter', { name: zh['settings.micTester.meterLabel'] })).toBeTruthy()
+  }
+
+  // Click "扫描本机语音服务" -> calls document-relative route and renders clickable candidate pills.
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.scanLocal'] }))
+  const speachesPill = await within(connectionCard).findByRole('button', {
+    name: zh['settings.openai.scanCandidateAria']
+      .replace('{label}', 'Speaches / Faster-Whisper')
+      .replace('{url}', 'http://127.0.0.1:8000/v1'),
+  })
+  expect(discoveryUrls).toEqual(['plugins/avenlo-voice/local-discovery'])
+
+  // Clicking the candidate pill fills Base URL, ASR Model, and TTS Model in 1 click.
+  fireEvent.click(speachesPill)
+  const baseUrlInput = within(connectionCard).getByLabelText<HTMLInputElement>(zh['settings.openai.baseUrl'])
+  const asrInput = within(connectionCard).getByLabelText<HTMLInputElement>(zh['settings.openai.asrModel'])
+  const ttsInput = within(connectionCard).getByLabelText<HTMLInputElement>(zh['settings.openai.ttsModel'])
+  expect(baseUrlInput.value).toBe('http://127.0.0.1:8000/v1')
+  expect(asrInput.value).toBe('Systran/faster-whisper-large-v3')
+  expect(ttsInput.value).toBe('speaches-ai/Kokoro-82M-v1.0-ONNX')
+
+  // Saving persists the auto-filled values.
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.connection.save'] }))
+  await waitFor(() => { expect(puts).toHaveLength(1) })
+  expect(puts[0]).toMatchObject({
+    provider: 'openai-compatible',
+    openaiBaseUrl: 'http://127.0.0.1:8000/v1',
+    openaiAsrModel: 'Systran/faster-whisper-large-v3',
+    openaiTtsModel: 'speaches-ai/Kokoro-82M-v1.0-ONNX',
+  })
+
+  // Empty scan shows helpful status hint; failed scan shows alert.
+  discoveryMode = 'empty'
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.scanLocal'] }))
+  expect(await within(connectionCard).findByText(zh['settings.openai.scanEmpty'])).toBeTruthy()
+
+  discoveryMode = 'error'
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.scanLocal'] }))
+  expect(await within(connectionCard).findByRole('alert')).toHaveProperty('textContent', zh['settings.openai.scanFailed'])
+})

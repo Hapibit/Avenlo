@@ -3,6 +3,7 @@ import type {
   PetAsset,
   PetCustomAppearance,
   PetImportFile,
+  PetOrganizedEntry,
   PetOrganizePreviewItem,
   PetOrganizeUserRules,
   PetPlacement,
@@ -11,6 +12,16 @@ import type {
   PlaybackRecord,
 } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
+
+/** Status filter accepted by the desktop file organizer history ledger query. */
+export type PetOrganizedEntryStatusFilter = 'moved' | 'undone' | 'all'
+
+/** Optional read-only filter parameters for listing organized ledger entries. */
+export interface PetListOrganizedEntriesRequest {
+  readonly limit?: number | undefined
+  readonly status?: PetOrganizedEntryStatusFilter | undefined
+  readonly category?: string | undefined
+}
 
 /** 最近一次启动招呼的脱敏阶段，不携带台词或提供方错误。 */
 export type StartupGreetingStatus = 'selected' | 'displayed' | 'expired' | 'skipped' | 'synthesis' | 'audioReady' | 'playback' | 'completed' | 'cancelled' | 'synthesisFailed' | 'playbackFailed'
@@ -101,6 +112,37 @@ export interface PetPageInjected extends PetPageActions {
     },
     signal: AbortSignal,
   ): Promise<readonly PetOrganizePreviewItem[]>
+  /** Read-only query of organized file ledger entries newest-first with optional filters. */
+  listOrganizedEntries?(
+    this: void,
+    request: PetListOrganizedEntriesRequest | undefined,
+    signal: AbortSignal,
+  ): Promise<readonly PetOrganizedEntry[]>
+  /** List built-in semantic archive categories for refiling organized entries. */
+  listOrganizeCategories?(this: void, signal: AbortSignal): Promise<readonly string[]>
+  /** Reveal an organized file's current location in OS Explorer / Finder. */
+  openOrganizedEntry?(
+    this: void,
+    request: { readonly entryId: string },
+    signal: AbortSignal,
+  ): Promise<{ readonly ok: boolean; readonly entry?: PetOrganizedEntry | undefined; readonly error?: string | undefined }>
+  /** Move an organized ledger entry into another semantic warehouse category folder. */
+  refileOrganizedEntry?(
+    this: void,
+    request: {
+      readonly petId?: string | undefined
+      readonly entryId: string
+      readonly category: string
+      readonly warehouseDir?: string | undefined
+    },
+    signal: AbortSignal,
+  ): Promise<{ readonly ok: boolean; readonly entry?: PetOrganizedEntry | undefined; readonly error?: string | undefined }>
+  /** Restore an organized file safely back to its original folder without overwriting. */
+  undoOrganizedEntry?(
+    this: void,
+    request: { readonly entryId: string },
+    signal: AbortSignal,
+  ): Promise<{ readonly ok: boolean; readonly entry?: PetOrganizedEntry | undefined; readonly error?: string | undefined }>
   /** Optional host-projected companion name for opt-in pet naming sync. */
   companionName?: ObservableSnapshot<string | undefined>
   hooks: {

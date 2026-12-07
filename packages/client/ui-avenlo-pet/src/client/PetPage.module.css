@@ -1044,7 +1044,205 @@ button.petTabActive {
   overflow-wrap: anywhere;
 }
 
+.organizerLedgerPanel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+}
+
+.organizerLedgerHeader {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 14px;
+}
+
+.organizerLedgerCount {
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11.5px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.organizerLedgerControls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+
+.organizerLedgerSearchWrap {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.organizerLedgerEmptyBox {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 12px 14px;
+  border: 0.5px dashed var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-settings-well-fill);
+}
+
+.organizerLedgerList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 360px;
+  overflow-y: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.organizerLedgerItem {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-settings-well-fill);
+  transition: border-color 140ms ease-out, background-color 140ms ease-out;
+}
+
+.organizerLedgerItem[data-ledger-status="undone"] {
+  opacity: 0.82;
+  background: var(--dsw-alias-settings-card-fill);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .organizerLedgerItem:hover {
+    border-color: var(--dsw-alias-settings-input-stroke);
+  }
+}
+
+.organizerLedgerItemHead {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.organizerLedgerFileName {
+  max-width: 100%;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 19px;
+  color: var(--dsw-alias-label-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.organizerBadgeRefiled {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+  color: var(--dsw-alias-state-success-primary);
+  background: color-mix(in srgb, var(--dsw-alias-state-success-tertiary) 75%, var(--dsw-alias-state-business-tertiary));
+}
+
+.organizerLedgerTime {
+  margin-left: auto;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11.5px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.organizerLedgerPaths {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+.organizerLedgerPathChip {
+  max-width: 100%;
+  padding: 1px 6px;
+  border-radius: var(--dsw-radius-xs);
+  background: var(--dsw-alias-settings-card-fill);
+  border: 0.5px solid var(--dsw-alias-border-l1);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--dsw-alias-label-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.organizerLedgerPathArrow {
+  flex: none;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11.5px;
+  user-select: none;
+}
+
+.organizerLedgerActions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.organizerLedgerRefileBar {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 0.5px solid var(--dsw-alias-settings-input-stroke);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-settings-card-fill);
+}
+
+.organizerLedgerRefileSelect {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.organizerLedgerRefileBtns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
 @container (max-width: 480px) {
+  .organizerLedgerHeader {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .organizerLedgerControls {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .organizerLedgerTime {
+    margin-left: 0;
+  }
+  .organizerLedgerRefileBar {
+    flex-direction: column;
+    align-items: stretch;
+  }
   .pageHeader {
     flex-direction: column;
     align-items: flex-start;
@@ -1081,6 +1279,7 @@ button.petTabActive {
   .petTabActive,
   .tabAdd,
   .menuSelectTrigger,
+  .organizerLedgerItem,
   .page input[type="file"]::file-selector-button {
     transition: opacity 120ms ease-out, background-color 120ms ease-out, border-color 120ms ease-out;
   }

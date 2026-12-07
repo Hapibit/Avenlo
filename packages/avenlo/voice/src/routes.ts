@@ -48,6 +48,7 @@ import {
   LIVE_CALLS_PATH,
   LIVE_CANCEL_PATH,
   LIVE_EVENTS_PATH,
+  LIVE_LOCAL_DISCOVERY_PATH,
   LIVE_MICROPHONE_SETTINGS_PATH,
   LIVE_SETTINGS_PATH,
   LIVE_STATUS_PATH,
@@ -55,6 +56,7 @@ import {
   LIVE_VOICES_PATH,
   LIVE_VOICES_PREVIEW_PATH,
 } from './ids.js'
+import { discoverLocalVoiceEndpoints } from './local-voice-discovery.js'
 import { describeHostMicrophone, openMicrophoneSettings } from './microphone-host.js'
 import {
   DEFAULT_OPENAI_PREVIEW_TEXT,
@@ -367,7 +369,10 @@ async function handleOpenAiCompatiblePreview(
 export function registerLiveVoiceRoutes(
   ctx: Context,
   registry: LiveCallRegistry,
-  options?: { readonly clearBroadcastCache?: () => void },
+  options?: {
+    readonly clearBroadcastCache?: () => void
+    readonly discoverLocalVoice?: typeof discoverLocalVoiceEndpoints
+  },
 ): void {
   ctx.inject(['webServer'], (webCtx) => {
     webCtx.effect(() => webCtx.webServer.register({
@@ -975,6 +980,37 @@ export function registerLiveVoiceRoutes(
         }
       },
     }), 'avenlo-voice voices preview')
+
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: LIVE_LOCAL_DISCOVERY_PATH,
+      handler: async (req, res) => {
+        if (req.method !== 'GET') { json(res, 405, { error: 'method not allowed' }); return }
+        const rejection = voiceRequestRejection(webCtx, req)
+        if (rejection !== undefined) { json(res, rejection, { error: admissionError(rejection) }); return }
+        const abortController = new AbortController()
+        const onClose = (): void => {
+          if (!res.writableEnded) abortController.abort(new Error('Local voice discovery request aborted'))
+        }
+        req.once('aborted', onClose)
+        res.once('close', onClose)
+        try {
+          const discover = options?.discoverLocalVoice ?? discoverLocalVoiceEndpoints
+          const result = await discover({ signal: abortController.signal })
+          if (res.writableEnded || abortController.signal.aborted) return
+          json(res, 200, {
+            candidates: result.candidates,
+            outcomes: result.outcomes,
+          })
+        } catch {
+          if (res.writableEnded || abortController.signal.aborted) return
+          json(res, 500, { error: 'local voice discovery failed' })
+        } finally {
+          req.off('aborted', onClose)
+          res.off('close', onClose)
+        }
+      },
+    }), 'avenlo-voice local discovery')
 
     webCtx.effect(() => webCtx.webServer.register({
       kind: 'exact',

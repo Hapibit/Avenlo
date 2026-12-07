@@ -86,6 +86,7 @@ export function PetPage({
   configure, importAppearance, selectPet, retryCollection, addPet, removePet,
   configurePet, importPetAppearance, previewAsset, importBuiltinPetAppearance, listCustomAppearances, removeCustomAppearance,
   setProactiveSettings, previewOrganizeFiles,
+  listOrganizedEntries, listOrganizeCategories, openOrganizedEntry, refileOrganizedEntry, undoOrganizedEntry,
 }: PetPageProps): React.JSX.Element {
   const legacyView = usePetView(value => value)
   const collectionFrame = usePetCollection(value => value)
@@ -926,6 +927,11 @@ export function PetPage({
               setProfileBaseRevision={setProfileBaseRevision} setProfileEdit={setProfileEdit}
               writeProfile={writeProfile} run={run} setProactiveSettings={setProactiveSettings}
               {...(previewOrganizeFiles === undefined ? {} : { previewOrganizeFiles })}
+              {...(listOrganizedEntries === undefined ? {} : { listOrganizedEntries })}
+              {...(listOrganizeCategories === undefined ? {} : { listOrganizeCategories })}
+              {...(openOrganizedEntry === undefined ? {} : { openOrganizedEntry })}
+              {...(refileOrganizedEntry === undefined ? {} : { refileOrganizedEntry })}
+              {...(undoOrganizedEntry === undefined ? {} : { undoOrganizedEntry })}
               onProactiveSettingsConfirmed={(patch) => {
                 const nextPatch = { ...(confirmedProactive?.patch ?? {}), ...patch }
                 setConfirmedProactive({

@@ -11,6 +11,7 @@ import { GraphEdgeInspector } from './GraphInspector.tsx'
 import { NodeMenu } from './GraphMenu.tsx'
 import { GraphReader, type ReaderMaterial } from './GraphReader.tsx'
 import { GraphSearch } from './GraphSearch.tsx'
+import { GraphShortcutsModal } from './GraphShortcutsModal.tsx'
 import { GraphBreadcrumb, GraphToolbarOverlays, type GraphToolbarOverlaysProps } from './GraphToolbar.tsx'
 import type { GraphKey } from './locales.ts'
 import type { GraphSelectionRemote } from './selection-remote.ts'
@@ -437,6 +438,8 @@ export interface GraphTabFloatingMenusProps {
   readonly onDuplicateNode: (nodeId: string) => void
   readonly onDeleteNode: (nodeId: string) => void
   readonly onCloseNodeMenu: () => void
+  readonly shortcutsOpen?: boolean | undefined
+  readonly onCloseShortcuts?: (() => void) | undefined
 }
 
 /**
@@ -482,6 +485,8 @@ export function GraphTabFloatingMenus({
   onDuplicateNode,
   onDeleteNode,
   onCloseNodeMenu,
+  shortcutsOpen = false,
+  onCloseShortcuts,
 }: GraphTabFloatingMenusProps): React.JSX.Element {
   return (
     <>
@@ -600,6 +605,13 @@ export function GraphTabFloatingMenus({
           onDuplicate={() => { onDuplicateNode(nodeMenu.nodeId) }}
           onDelete={() => { onDeleteNode(nodeMenu.nodeId) }}
           onClose={onCloseNodeMenu}
+        />
+      )}
+      {onCloseShortcuts !== undefined && (
+        <GraphShortcutsModal
+          open={shortcutsOpen}
+          t={t}
+          onClose={onCloseShortcuts}
         />
       )}
     </>

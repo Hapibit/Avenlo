@@ -4,13 +4,14 @@
  */
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync } from 'node:fs'
 import { copyFile, lstat, mkdir, open, rename, stat, unlink } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, normalize, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type {
   PetFileSniffResult,
+  PetListOrganizedEntriesRequest,
   PetOrganizeBatchResult,
   PetOrganizedEntry,
 } from './types.ts'
@@ -62,6 +63,15 @@ export const PET_ORGANIZE_CATEGORIES = [
 
 const MAX_SNIFF_BYTES = 8 * 1024
 const MAX_ORGANIZE_FILE_BYTES = 512 * 1024 * 1024
+const DEFAULT_ORGANIZED_ENTRIES_LIMIT = 50
+const MAX_ORGANIZED_ENTRIES_LIMIT = 200
+
+function clampOrganizedEntriesLimit(limit: number | undefined): number {
+  if (typeof limit !== 'number' || Number.isNaN(limit)) return DEFAULT_ORGANIZED_ENTRIES_LIMIT
+  if (limit === Number.POSITIVE_INFINITY) return MAX_ORGANIZED_ENTRIES_LIMIT
+  if (limit === Number.NEGATIVE_INFINITY) return 1
+  return Math.max(1, Math.min(MAX_ORGANIZED_ENTRIES_LIMIT, Math.trunc(limit)))
+}
 
 const SENSITIVE_FILE_BASENAME_RE = new RegExp(
   [
@@ -1035,6 +1045,65 @@ export class PetFileOrganizer {
     const safeLimit = Math.max(1, Math.min(50, Math.trunc(limit)))
     const rows = db.prepare('SELECT * FROM organized_entries ORDER BY updated_at DESC LIMIT ?').all(safeLimit).map(parseStoredRow)
     return rows.map(rowToEntry)
+  }
+
+  /**
+   * Query organized ledger entries newest-first with optional status, category, and limit filters
+   * without creating or mutating SQLite files or directories on disk.
+   * @param options - Optional limit (`1..200`, default `50`), status filter (`moved` | `undone` | `all`), and category filter.
+   * @returns Newest-first list of matching organized entries.
+   */
+  listEntries(options?: PetListOrganizedEntriesRequest): readonly PetOrganizedEntry[] {
+    const safeLimit = clampOrganizedEntriesLimit(options?.limit)
+    const rawStatus = options?.status ?? 'all'
+    if (rawStatus !== 'all' && rawStatus !== 'moved' && rawStatus !== 'undone') {
+      throw new Error('pet: invalid organize entry status filter')
+    }
+    const category = options?.category?.trim()
+    if (category !== undefined && category.length > 0 && hasOrganizerControlChars(category)) {
+      return []
+    }
+
+    let db: DatabaseSync
+    let temporaryReadOnly = false
+    if (this.db !== undefined) {
+      db = this.db
+    } else {
+      if (this.options.dbPath === ':memory:' || !existsSync(this.options.dbPath)) {
+        return []
+      }
+      db = new DatabaseSync(this.options.dbPath, { readOnly: true })
+      temporaryReadOnly = true
+    }
+
+    try {
+      if (temporaryReadOnly) {
+        const table = db.prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'organized_entries'",
+        ).get()
+        if (table === undefined) return []
+      }
+
+      const conditions: string[] = []
+      const params: Array<string | number> = []
+      if (rawStatus === 'moved') {
+        conditions.push("status IN ('moved', 'refiled')")
+      } else if (rawStatus === 'undone') {
+        conditions.push("status = 'undone'")
+      }
+      if (category !== undefined && category.length > 0) {
+        conditions.push('category = ?')
+        params.push(category)
+      }
+      const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : ''
+      params.push(safeLimit)
+      const sql = `SELECT * FROM organized_entries ${whereClause} ORDER BY updated_at DESC, created_at DESC, rowid DESC LIMIT ?`
+      return db.prepare(sql).all(...params).map(parseStoredRow).map(rowToEntry)
+    } finally {
+      if (temporaryReadOnly) {
+        try { db.close() } catch { /* already closed */ }
+      }
+    }
   }
 
   /** Close underlying SQLite database handle cleanly on plugin unload. */

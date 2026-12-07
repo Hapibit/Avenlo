@@ -32,9 +32,13 @@ export const FIT_VIEW_OPTIONS = { padding: FIT_PADDING, maxZoom: 0.85 } as const
 /** Delay in milliseconds before running initial viewport fit after graph updates. */
 export const FIT_DELAY = 150
 /** Estimated width in pixels of the overflow "more" menu for viewport clamping. */
-export const MORE_MENU_WIDTH = 216
+export const MORE_MENU_WIDTH = 228
 /** Estimated height in pixels of the overflow "more" menu for viewport clamping. */
-export const MORE_MENU_HEIGHT = 490
+export const MORE_MENU_HEIGHT = 640
+/** Estimated width in pixels of the layout-direction switcher menu for viewport clamping. */
+export const LAYOUT_MENU_WIDTH = 216
+/** Estimated height in pixels of the layout-direction switcher menu for viewport clamping. */
+export const LAYOUT_MENU_HEIGHT = 128
 /** Estimated width in pixels of the offline export menu for viewport clamping. */
 export const EXPORT_MENU_WIDTH = 236
 /** Estimated height in pixels of the offline export menu for viewport clamping. */
@@ -1220,6 +1224,11 @@ export function isEditableElementTarget(target: EventTarget | null): boolean {
     return true
   }
   if (target.isContentEditable) return true
+  const editableAttr = target.getAttribute('contenteditable')
+  if (editableAttr !== null && editableAttr.toLowerCase() !== 'false') return true
+  if (target.closest('[contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]') !== null) {
+    return true
+  }
   return false
 }
 

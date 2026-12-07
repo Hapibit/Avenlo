@@ -49,6 +49,7 @@ export interface UseGraphCanvasInteractionsParams {
   readonly onCloseSearch: () => void
   readonly showGuide: boolean
   readonly onDismissGuide: () => void
+  readonly onToggleShortcuts?: (() => void) | undefined
 }
 
 /** Responsive inspector collapse state and canvas pointer/drop handlers returned by {@link useGraphCanvasInteractions}. */
@@ -68,31 +69,35 @@ export interface GraphCanvasInteractionsController {
  * @param params - DOM element refs, graph store, remote bridge, and overlay/edit callbacks.
  * @returns Inspector collapse state and React Flow drag/drop handlers.
  */
-export function useGraphCanvasInteractions({
-  sessionId,
-  store,
-  selection,
-  shellRef,
-  canvasRef,
-  workspaceRef,
-  topBannersRef,
-  topBannerCount,
-  screenToFlowPosition,
-  rpcSignal,
-  pushHistory,
-  markDirty,
-  undo,
-  redo,
-  save,
-  deleteSelected,
-  importGraphText,
-  hasOpenOverlay,
-  searchOpen,
-  onOpenSearch,
-  onCloseSearch,
-  showGuide,
-  onDismissGuide,
-}: UseGraphCanvasInteractionsParams): GraphCanvasInteractionsController {
+export function useGraphCanvasInteractions(
+  params: UseGraphCanvasInteractionsParams,
+): GraphCanvasInteractionsController {
+  const {
+    sessionId,
+    store,
+    selection,
+    shellRef,
+    canvasRef,
+    workspaceRef,
+    topBannersRef,
+    topBannerCount,
+    screenToFlowPosition,
+    rpcSignal,
+    pushHistory,
+    markDirty,
+    undo,
+    redo,
+    save,
+    deleteSelected,
+    importGraphText,
+    hasOpenOverlay,
+    searchOpen,
+    onOpenSearch,
+    onCloseSearch,
+    showGuide,
+    onDismissGuide,
+    onToggleShortcuts,
+  } = params
   const frameDrag = useRef<{
     id: string
     origin: { x: number; y: number }
@@ -320,8 +325,14 @@ export function useGraphCanvasInteractions({
       void save(event.shiftKey)
       return
     }
-    if (isEditableElementTarget(target)) return
-    if (modifier && event.shiftKey && event.key.toLowerCase() === 'f') {
+    if (isEditableElementTarget(target) || isEditableElementTarget(focused)) return
+    if (!modifier && !event.altKey && (event.key === '?' || (event.key === '/' && event.shiftKey))) {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      onToggleShortcuts?.()
+      return
+    }
+    if (modifier && !event.altKey && event.key.toLowerCase() === 'f') {
       event.preventDefault()
       event.stopImmediatePropagation()
       onOpenSearch()

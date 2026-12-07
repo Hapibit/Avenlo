@@ -18,7 +18,8 @@ export const zh = {
   hideSource: '收起源码',
   exportStandaloneHtml: '导出独立交互页 (.html)',
   copyWidgetSource: '复制图解源码',
-  resetWidget: '重置微件',
+  resetWidget: '重置实验',
+  resetWidgetHint: '恢复默认参数并重新加载当前实验台',
   inspectCall: '查看调用轨迹',
   moreActions: '更多微件操作',
   iframeLabel: '交互式讲解：{name}',
@@ -113,6 +114,7 @@ export const zh = {
   receiptExportFailed: '未能导出独立交互页',
   receiptCopySource: '已复制图解源码',
   receiptCopyFailed: '未能复制图解源码',
+  receiptResetWidget: '已重置实验参数',
 } as const
 
 /** Keys owned by the `avenloExplain` locale namespace. */
@@ -133,7 +135,8 @@ export const en: Record<ExplainUiKey, string> = {
   hideSource: 'Hide source',
   exportStandaloneHtml: 'Export standalone page (.html)',
   copyWidgetSource: 'Copy widget source',
-  resetWidget: 'Reset widget',
+  resetWidget: 'Reset',
+  resetWidgetHint: 'Reset interactive lab to initial default parameters',
   inspectCall: 'Inspect trajectory',
   moreActions: 'More widget actions',
   iframeLabel: 'Interactive explanation: {name}',
@@ -229,4 +232,5 @@ export const en: Record<ExplainUiKey, string> = {
   receiptExportFailed: 'Could not export standalone HTML page',
   receiptCopySource: 'Copied widget source',
   receiptCopyFailed: 'Could not copy widget source',
+  receiptResetWidget: 'Experiment reset',
 }

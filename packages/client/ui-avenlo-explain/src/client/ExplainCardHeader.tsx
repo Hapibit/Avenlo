@@ -262,8 +262,14 @@ export function ExplainCardHeader({
         <button
           type="button"
           className={css.actionBtn}
+          title={t('resetWidgetHint')}
           onClick={onReset}
+          data-avenlo-explain-reset=""
         >
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+            <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+            <path d="M3 3v5h5" />
+          </svg>
           {t('resetWidget')}
         </button>
         <Menu
@@ -358,8 +364,14 @@ export function ExplainLabToolbar({
         <button
           type="button"
           className={css.actionBtn}
+          title={t('resetWidgetHint')}
           onClick={onReset}
+          data-avenlo-explain-reset=""
         >
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+            <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+            <path d="M3 3v5h5" />
+          </svg>
           {t('resetWidget')}
         </button>
         <button

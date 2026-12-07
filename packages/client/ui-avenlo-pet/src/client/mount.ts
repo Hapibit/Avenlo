@@ -36,7 +36,14 @@ import {
   type PetBridgeHandle, type PetBridgeOptions, type PetBridgeRemote,
   type PetExplainReactionInput, type PetVoiceControl, type PetVoiceCoordinator,
 } from './desktop-bridge.ts'
-import type { PetCollectionStatus, PetCollectionView, PetPageInjected, SelectedPetView, StartupGreetingStatus } from './types.ts'
+import type {
+  PetCollectionStatus,
+  PetCollectionView,
+  PetListOrganizedEntriesRequest,
+  PetPageInjected,
+  SelectedPetView,
+  StartupGreetingStatus,
+} from './types.ts'
 import { petRetryDelays, waitForPetRetry, watchPetWithRetry } from './watch-retry.ts'
 
 /** Client services consumed by this package. */
@@ -272,6 +279,10 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
       signal: AbortSignal,
     ): Promise<RemoteResult<{ ok: boolean; entry?: PetOrganizedEntry; error?: string }>>
     listOrganizeCategories?(signal: AbortSignal): Promise<RemoteResult<readonly string[]>>
+    listOrganizedEntries?(
+      request: PetListOrganizedEntriesRequest | undefined,
+      signal: AbortSignal,
+    ): Promise<RemoteResult<readonly PetOrganizedEntry[]>>
   } = owner
   const organizeFilesFn = typeof organizerOwner.organizeFiles === 'function'
     ? organizerOwner.organizeFiles.bind(organizerOwner)
@@ -290,6 +301,9 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
     : undefined
   const listOrganizeCategoriesFn = typeof organizerOwner.listOrganizeCategories === 'function'
     ? organizerOwner.listOrganizeCategories.bind(organizerOwner)
+    : undefined
+  const listOrganizedEntriesFn = typeof organizerOwner.listOrganizedEntries === 'function'
+    ? organizerOwner.listOrganizedEntries.bind(organizerOwner)
     : undefined
   const proactiveReader: {
     getProactiveSettings?(
@@ -1750,6 +1764,35 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
           ...(request.warehouseDir === undefined ? {} : { warehouseDir: request.warehouseDir }),
           ...(request.rules === undefined ? {} : { rules: request.rules }),
         }, signal)),
+      }),
+      ...(listOrganizedEntriesFn === undefined ? {} : {
+        listOrganizedEntries: (request, signal) => unwrap(listOrganizedEntriesFn(
+          request === undefined
+            ? undefined
+            : {
+              ...(request.limit === undefined ? {} : { limit: request.limit }),
+              ...(request.status === undefined ? {} : { status: request.status }),
+              ...(request.category === undefined ? {} : { category: request.category }),
+            },
+          signal,
+        )),
+      }),
+      ...(listOrganizeCategoriesFn === undefined ? {} : {
+        listOrganizeCategories: signal => unwrap(listOrganizeCategoriesFn(signal)),
+      }),
+      ...(openOrganizedEntryFn === undefined ? {} : {
+        openOrganizedEntry: (request, signal) => unwrap(openOrganizedEntryFn({ entryId: request.entryId }, signal)),
+      }),
+      ...(refileOrganizedEntryFn === undefined ? {} : {
+        refileOrganizedEntry: (request, signal) => unwrap(refileOrganizedEntryFn({
+          ...(request.petId === undefined ? {} : { petId: request.petId }),
+          entryId: request.entryId,
+          category: request.category,
+          ...(request.warehouseDir === undefined ? {} : { warehouseDir: request.warehouseDir }),
+        }, signal)),
+      }),
+      ...(undoOrganizedEntryFn === undefined ? {} : {
+        undoOrganizedEntry: (request, signal) => unwrap(undoOrganizedEntryFn({ entryId: request.entryId }, signal)),
       }),
       setProactiveSettings: async (request, signal) => {
         const result = await unwrap(proactiveReader.setProactiveSettings({

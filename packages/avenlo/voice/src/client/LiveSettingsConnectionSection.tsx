@@ -97,6 +97,65 @@ export interface VoiceSelectOption {
   disabled?: boolean
 }
 
+/** 从本机环回语音发现接口解析出的可点击候选服务条目。 */
+export interface LocalVoiceDiscoveryCandidate {
+  readonly baseUrl: string
+  readonly label: string
+  readonly asrModels: readonly string[]
+  readonly ttsModels: readonly string[]
+  readonly recommendedAsrModel?: string
+  readonly recommendedTtsModel?: string
+}
+
+function parseStringList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const items: string[] = []
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue
+    const trimmed = entry.trim()
+    if (trimmed.length > 0 && !items.includes(trimmed)) items.push(trimmed)
+  }
+  return items
+}
+
+/**
+ * 解析本机语音服务发现响应中的候选列表，过滤非法条目并保留推荐模型字段。
+ * @param raw - 服务端 `/local-discovery` 返回的 JSON 根对象。
+ * @returns 归一化后的候选本机语音服务数组；结构无效时返回 `undefined`。
+ */
+export function parseLocalVoiceCandidates(raw: Record<string, unknown> | undefined): LocalVoiceDiscoveryCandidate[] | undefined {
+  if (raw === undefined || !Array.isArray(raw.candidates)) return undefined
+  const seen = new Set<string>()
+  const result: LocalVoiceDiscoveryCandidate[] = []
+  for (const item of raw.candidates) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) continue
+    const candidate = item as Record<string, unknown>
+    const baseUrl = typeof candidate.baseUrl === 'string' ? candidate.baseUrl.trim() : ''
+    if (baseUrl.length === 0 || !isClientLoopbackUrl(baseUrl) || seen.has(baseUrl)) continue
+    seen.add(baseUrl)
+    const label = typeof candidate.label === 'string' && candidate.label.trim().length > 0
+      ? candidate.label.trim()
+      : baseUrl
+    const asrModels = parseStringList(candidate.asrModels)
+    const ttsModels = parseStringList(candidate.ttsModels)
+    const recommendedAsrModel = typeof candidate.recommendedAsrModel === 'string' && candidate.recommendedAsrModel.trim().length > 0
+      ? candidate.recommendedAsrModel.trim()
+      : asrModels[0]
+    const recommendedTtsModel = typeof candidate.recommendedTtsModel === 'string' && candidate.recommendedTtsModel.trim().length > 0
+      ? candidate.recommendedTtsModel.trim()
+      : ttsModels[0]
+    result.push({
+      baseUrl,
+      label,
+      asrModels,
+      ttsModels,
+      ...(recommendedAsrModel === undefined ? {} : { recommendedAsrModel }),
+      ...(recommendedTtsModel === undefined ? {} : { recommendedTtsModel }),
+    })
+  }
+  return result
+}
+
 /** 表示提供方设置保存或读取返回非 2xx 响应的错误。 */
 export class ProviderSettingsError extends Error {
   constructor(
@@ -505,6 +564,10 @@ export interface LiveSettingsConnectionSectionProps {
   readonly savingProvider: boolean
   readonly testingOpenaiPreview?: boolean
   readonly openaiPreviewBadge?: string
+  readonly scanningLocalVoice?: boolean
+  readonly localVoiceCandidates?: readonly LocalVoiceDiscoveryCandidate[]
+  readonly localVoiceScanDone?: boolean
+  readonly localVoiceScanError?: string
   readonly onProviderChange: (next: VoiceProviderKind) => void
   readonly onRegionChange: (next: string) => void
   readonly onWorkspaceIdChange: (next: string) => void
@@ -515,6 +578,8 @@ export interface LiveSettingsConnectionSectionProps {
   readonly onOpenaiTtsModelChange: (next: string) => void
   readonly onOpenaiTtsVoiceChange: (next: string) => void
   readonly onOpenaiApiKeyChange: (next: string) => void
+  readonly onScanLocalVoice?: () => void
+  readonly onApplyLocalVoiceCandidate?: (candidate: LocalVoiceDiscoveryCandidate) => void
   readonly onClearOpenaiApiKey?: () => void
   readonly onTestOpenaiPreview?: () => void
   readonly onSaveProvider: () => void
@@ -593,6 +658,66 @@ export function LiveSettingsConnectionSection(props: LiveSettingsConnectionSecti
 
           {isOpenAi ? (
             <>
+              {props.onScanLocalVoice !== undefined && (
+                <div className={css.localDiscoveryBox} data-voice-local-discovery="true">
+                  <div className={css.localDiscoveryHeader}>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={locked || props.scanningLocalVoice === true}
+                      onClick={props.onScanLocalVoice}
+                    >
+                      {props.t(props.scanningLocalVoice === true ? 'settings.openai.scanningLocal' : 'settings.openai.scanLocal')}
+                    </Button>
+                    <span className={css.fieldHint}>{props.t('settings.openai.scanHint')}</span>
+                  </div>
+                  {props.localVoiceScanError !== undefined && props.localVoiceScanError.length > 0 && (
+                    <div className={css.formError} role="alert">{props.localVoiceScanError}</div>
+                  )}
+                  {props.localVoiceCandidates !== undefined && props.localVoiceCandidates.length > 0 && (
+                    <div className={css.discoveryPillList}>
+                      {props.localVoiceCandidates.map((candidate) => {
+                        const asr = candidate.recommendedAsrModel ?? candidate.asrModels[0]
+                        const tts = candidate.recommendedTtsModel ?? candidate.ttsModels[0]
+                        const modelSummary = asr !== undefined && tts !== undefined
+                          ? formatMessage(props.t, 'settings.openai.scanCandidateModelsBoth', { asr, tts })
+                          : asr !== undefined
+                            ? formatMessage(props.t, 'settings.openai.scanCandidateModelsAsr', { asr })
+                            : tts !== undefined
+                              ? formatMessage(props.t, 'settings.openai.scanCandidateModelsTts', { tts })
+                              : ''
+                        const selected = props.openaiBaseUrl.trim() === candidate.baseUrl
+                        return (
+                          <button
+                            key={candidate.baseUrl}
+                            type="button"
+                            className={css.discoveryPill}
+                            data-selected={selected ? 'true' : undefined}
+                            disabled={locked}
+                            aria-label={formatMessage(props.t, 'settings.openai.scanCandidateAria', {
+                              label: candidate.label,
+                              url: candidate.baseUrl,
+                            })}
+                            onClick={() => { props.onApplyLocalVoiceCandidate?.(candidate) }}
+                          >
+                            <span className={css.discoveryPillTitle}>{candidate.label}</span>
+                            <span className={css.discoveryPillUrl}>{candidate.baseUrl}</span>
+                            {modelSummary.length > 0 && (
+                              <span className={css.discoveryPillMeta}>{modelSummary}</span>
+                            )}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )}
+                  {props.localVoiceScanDone === true
+                    && (props.localVoiceCandidates === undefined || props.localVoiceCandidates.length === 0)
+                    && !(props.localVoiceScanError !== undefined && props.localVoiceScanError.length > 0) && (
+                      <p className={css.fieldHint} role="status">{props.t('settings.openai.scanEmpty')}</p>
+                  )}
+                </div>
+              )}
+
               <div className={css.formGrid}>
                 <div className={css.field}>
                   <label htmlFor="live-openai-base-url" className={css.fieldLabel}>

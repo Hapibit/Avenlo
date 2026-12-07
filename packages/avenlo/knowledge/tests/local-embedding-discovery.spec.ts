@@ -262,7 +262,8 @@ describe('local embedding loopback auto-discovery', () => {
         // Simulate a hung server that only unblocks when aborted (or timed out).
         return new Promise<Response>((_resolve, reject) => {
           init?.signal?.addEventListener('abort', () => {
-            reject(init.signal?.reason ?? new Error('aborted'))
+            const reason: unknown = init.signal?.reason
+            reject(reason instanceof Error ? reason : new Error('aborted'))
           }, { once: true })
         })
       }
@@ -417,6 +418,17 @@ describe('local embedding loopback auto-discovery', () => {
       'http://169.254.169.254/latest/meta-data',
       'http://0.0.0.0:11434',
       'http://[::ffff:127.0.0.1]:11434',
+      'http://0x7f000001:11434',
+      'http://127.1:11434',
+      'http://127.0.1:11434',
+      'http://0177.0.0.1:11434',
+      'http://2130706433:11434',
+      'http://[0:0:0:0:0:0:0:1]:11434',
+      'http://[::0001]:11434',
+      'https://0x7f000001:11434',
+      'https://127.1:11434',
+      'http://localhost.:11434',
+      'http://127.0.0.1\r\n:11434',
       'file:///etc/passwd',
       'ftp://127.0.0.1:11434',
       'http://user:pass@127.0.0.1:11434',

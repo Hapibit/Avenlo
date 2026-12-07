@@ -5,6 +5,7 @@ import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
 import type { PetOrganizeUserRules, PetProfile, PetView } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { NS, PetKey } from './locales.ts'
 import { usePetDraft } from './PetAppearanceSection.tsx'
+import { PetOrganizerLedgerSection } from './PetOrganizerLedgerSection.tsx'
 import { PetOrganizerRulesSection } from './PetOrganizerRulesSection.tsx'
 import { PetSelectMenu } from './PetSelectMenu.tsx'
 import type { PetPageInjected } from './types.ts'
@@ -140,6 +141,11 @@ export interface PetProactiveSectionProps {
     signal: AbortSignal,
   ) => Promise<PetProactiveSettingsSummary>) | undefined
   readonly previewOrganizeFiles?: PetPageInjected['previewOrganizeFiles'] | undefined
+  readonly listOrganizedEntries?: PetPageInjected['listOrganizedEntries'] | undefined
+  readonly listOrganizeCategories?: PetPageInjected['listOrganizeCategories'] | undefined
+  readonly openOrganizedEntry?: PetPageInjected['openOrganizedEntry'] | undefined
+  readonly refileOrganizedEntry?: PetPageInjected['refileOrganizedEntry'] | undefined
+  readonly undoOrganizedEntry?: PetPageInjected['undoOrganizedEntry'] | undefined
 }
 
 export function applyConfirmedProactiveToProfile(
@@ -218,6 +224,11 @@ export function PetProactiveSection({
   onProactiveSettingsConfirmed,
   setProactiveSettings,
   previewOrganizeFiles,
+  listOrganizedEntries,
+  listOrganizeCategories,
+  openOrganizedEntry,
+  refileOrganizedEntry,
+  undoOrganizedEntry,
 }: PetProactiveSectionProps): React.JSX.Element {
   const [minDraft, setMinDraft] = usePetDraft<string | null>(petId, null)
   const [maxDraft, setMaxDraft] = usePetDraft<string | null>(petId, null)
@@ -560,6 +571,18 @@ export function PetProactiveSection({
             },
           }, { organizeRules: rules }, undefined, 'organizerRulesSaved')}
           {...(previewOrganizeFiles === undefined ? {} : { previewOrganizeFiles })}
+        />
+        <PetOrganizerLedgerSection
+          petId={petId}
+          fieldId={fieldId}
+          ready={ready}
+          warehouseDir={warehouseDraft ?? savedWarehouseDir}
+          t={t}
+          {...(listOrganizedEntries === undefined ? {} : { listOrganizedEntries })}
+          {...(listOrganizeCategories === undefined ? {} : { listOrganizeCategories })}
+          {...(openOrganizedEntry === undefined ? {} : { openOrganizedEntry })}
+          {...(refileOrganizedEntry === undefined ? {} : { refileOrganizedEntry })}
+          {...(undoOrganizedEntry === undefined ? {} : { undoOrganizedEntry })}
         />
         <div className={css.settingMeta}>
           <Checkbox

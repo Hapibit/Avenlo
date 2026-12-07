@@ -1472,6 +1472,26 @@ export class PetUiRemote extends TypertRemoteService {
     return this.resolveOrganizer().listCategories()
   }
 
+  /**
+   * Query organized file ledger entries newest-first with optional status, category, and limit filters
+   * without creating or mutating SQLite or disk state.
+   * @param request - Optional filter criteria (`limit` clamped to `1..200`, `status`, and `category`).
+   * @param signal - Request cancellation signal.
+   * @returns Read-only newest-first list of matching organized ledger entries.
+   */
+  @Remote
+  async listOrganizedEntries(
+    request: { limit?: number; status?: 'moved' | 'undone' | 'all'; category?: string } | undefined,
+    signal: AbortSignal,
+  ): Promise<readonly PetOrganizedEntry[]> {
+    const combined = this.owner(signal)
+    combined.throwIfAborted()
+    if (request !== undefined && (typeof request !== 'object' || request === null || Array.isArray(request))) {
+      throw new Error('pet: invalid listOrganizedEntries request')
+    }
+    return this.resolveOrganizer().listEntries(request)
+  }
+
   /** 以owner会话受理该宠动作请求，返回动作记录。
    * @param petId 目标宠物。
    * @param name 动作名称。
