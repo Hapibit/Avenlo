@@ -89,10 +89,20 @@ export function redactEmbeddingProbeSecrets(text: string, secret?: string): stri
   return `${sanitized.slice(0, MAX_ERROR_LENGTH - 1)}…`
 }
 
+function hasCanonicalLoopbackAuthority(rawUrl: string): boolean {
+  const schemeSep = rawUrl.indexOf('://')
+  if (schemeSep < 0) return false
+  const rest = rawUrl.slice(schemeSep + 3)
+  const authorityEnd = rest.search(/[/?#]/u)
+  const authority = (authorityEnd < 0 ? rest : rest.slice(0, authorityEnd)).toLowerCase()
+  return /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/u.test(authority)
+}
+
 /**
  * Strictly validate and normalize an embedding endpoint URL.
- * Allows `https://` for remote or loopback hosts and `http://` only for loopback hosts
- * (`localhost`, `127.0.0.1`, `[::1]`). Rejects credentials, query strings, fragments,
+ * Allows `https://` for remote or loopback hosts and `http://` only for canonical literal
+ * loopback authorities (`localhost`, `127.0.0.1`, `[::1]`). Rejects obfuscated loopback encodings
+ * (such as `0x7f000001`, `127.1`, or `0177.0.0.1`), credentials, query strings, fragments,
  * non-HTTP(S) schemes, backslashes, and control characters. Normalizes bare origins and
  * `/v1` base paths to `/v1/embeddings` while preserving explicit `/embeddings` paths.
  * @param rawEndpoint - User-supplied base URL or full embeddings endpoint URL.
@@ -127,7 +137,10 @@ export function normalizeEmbeddingProbeEndpoint(rawEndpoint: string): string {
   ) {
     throw new Error('接口地址格式无效，仅支持无凭据、无查询参数、无片段的 HTTP(S) 地址。')
   }
-  if (parsed.protocol === 'http:' && !LOOPBACK_HOSTS.has(parsed.hostname)) {
+  if (
+    parsed.protocol === 'http:'
+    && (!LOOPBACK_HOSTS.has(parsed.hostname) || !hasCanonicalLoopbackAuthority(input))
+  ) {
     throw new Error('仅允许对本机环回地址（localhost、127.0.0.1、[ ::1 ]）使用 HTTP，远端地址必须使用 HTTPS。')
   }
 

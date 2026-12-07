@@ -1209,3 +1209,129 @@ it('tests OpenAI-compatible connection with draft overrides, plays audio WAV, sh
   expect(createObjectURLSpy).toHaveBeenCalledTimes(3)
   expect(revokeObjectURLSpy).toHaveBeenCalledTimes(3)
 })
+
+it('does not kill the second preview playback when an earlier stale audio.play() settles late', async () => {
+  let previewCall = 0
+  const serverSettings: Record<string, unknown> = {
+    ...settings,
+    provider: 'openai-compatible',
+    openaiBaseUrl: 'http://127.0.0.1:8000/v1',
+    openaiAsrModel: 'whisper-1',
+    openaiTtsModel: 'kokoro',
+    openaiTtsVoice: 'af_heart',
+    openaiHasKey: false,
+    ready: true,
+  }
+
+  vi.stubGlobal('fetch', vi.fn(async (url: unknown, init?: RequestInit) => {
+    const target = typeof url === 'string' ? url : ''
+    if (target.endsWith('/voices/preview') && init?.method === 'POST') {
+      previewCall += 1
+      const latency = previewCall === 1 ? '140' : previewCall === 2 ? '88' : '72'
+      return new Response(new Uint8Array([0x52, 0x49, 0x46, 0x46]), {
+        status: 200,
+        headers: {
+          'content-type': 'audio/wav',
+          'x-avenlo-voice-latency-ms': latency,
+        },
+      })
+    }
+    return new Response(JSON.stringify(serverSettings))
+  }))
+
+  let objectUrlSeq = 0
+  const revokedUrls: string[] = []
+  vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:rapid-preview-${++objectUrlSeq}`)
+  vi.spyOn(URL, 'revokeObjectURL').mockImplementation((url: string) => {
+    revokedUrls.push(url)
+  })
+
+  const playResolvers: Array<{ resolve: () => void; reject: (err: Error) => void }> = []
+  const audioInstances: Array<{ src: string; play: ReturnType<typeof vi.fn>; pause: ReturnType<typeof vi.fn> }> = []
+  class DeferredPlayAudio {
+    src: string
+    play = vi.fn(() => {
+      const idx = audioInstances.indexOf(this)
+      if (idx === 0 || idx === 2) {
+        return new Promise<void>((resolve, reject) => {
+          playResolvers.push({ resolve, reject })
+        })
+      }
+      return Promise.resolve()
+    })
+    pause = vi.fn()
+    addEventListener = vi.fn()
+    constructor(src = '') {
+      this.src = src
+      audioInstances.push(this)
+    }
+  }
+  vi.stubGlobal('Audio', DeferredPlayAudio)
+
+  const view = render(<LiveVoiceSettings {...stubSettingsProps} />)
+  const connectionCard = await waitFor(() => {
+    const card = document.querySelector<HTMLElement>('[data-voice-card="connection"]')
+    if (!card) throw new Error('missing connection card')
+    within(card).getByRole('button', { name: zh['settings.openai.testPreview'] })
+    return card
+  })
+
+  // 1. Trigger preview #1 whose audio.play() remains pending.
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.testPreview'] }))
+  await waitFor(() => { expect(audioInstances).toHaveLength(1) })
+  expect(playResolvers).toHaveLength(1)
+  const audio1 = audioInstances[0]!
+
+  // 2. Rapidly re-trigger preview #2 while preview #1's audio.play() has not settled yet.
+  fireEvent.click(within(connectionCard).getByRole('tab', { name: zh['settings.provider.aliyunShort'] }))
+  fireEvent.click(within(connectionCard).getByRole('tab', { name: zh['settings.provider.openaiCompatible'] }))
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.testPreview'] }))
+
+  await waitFor(() => { expect(audioInstances).toHaveLength(2) })
+  const audio2 = audioInstances[1]!
+  expect(await within(connectionCard).findByText(zh['settings.openai.testPreviewOk'].replace('{ms}', '88'))).toBeTruthy()
+  expect(audio2.pause).not.toHaveBeenCalled()
+  expect(audio2.src).toBe('blob:rapid-preview-2')
+  expect(revokedUrls).not.toContain('blob:rapid-preview-2')
+
+  // 3. Stale preview #1's audio.play() resolves late -> must NOT pause audio2 or revoke preview #2's ObjectURL.
+  await act(async () => {
+    playResolvers[0]!.resolve()
+    await Promise.resolve()
+  })
+  expect(audio1.pause).toHaveBeenCalled()
+  expect(audio1.src).toBe('')
+  expect(audio2.pause).not.toHaveBeenCalled()
+  expect(audio2.src).toBe('blob:rapid-preview-2')
+  expect(revokedUrls).toContain('blob:rapid-preview-1')
+  expect(revokedUrls).not.toContain('blob:rapid-preview-2')
+  expect(within(connectionCard).getByText(zh['settings.openai.testPreviewOk'].replace('{ms}', '88'))).toBeTruthy()
+
+  // 4. Repeat with a stale audio.play() rejecting late while preview #4 is actively playing.
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.testPreview'] }))
+  await waitFor(() => { expect(audioInstances).toHaveLength(3) })
+  expect(playResolvers).toHaveLength(2)
+  const audio3 = audioInstances[2]!
+
+  fireEvent.click(within(connectionCard).getByRole('tab', { name: zh['settings.provider.aliyunShort'] }))
+  fireEvent.click(within(connectionCard).getByRole('tab', { name: zh['settings.provider.openaiCompatible'] }))
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.testPreview'] }))
+  await waitFor(() => { expect(audioInstances).toHaveLength(4) })
+  const audio4 = audioInstances[3]!
+  expect(await within(connectionCard).findByText(zh['settings.openai.testPreviewOk'].replace('{ms}', '72'))).toBeTruthy()
+
+  await act(async () => {
+    playResolvers[1]!.reject(new Error('NotAllowedError'))
+    await Promise.resolve()
+  })
+  expect(audio3.pause).toHaveBeenCalled()
+  expect(audio4.pause).not.toHaveBeenCalled()
+  expect(audio4.src).toBe('blob:rapid-preview-4')
+  expect(revokedUrls).not.toContain('blob:rapid-preview-4')
+  expect(within(connectionCard).getByText(zh['settings.openai.testPreviewOk'].replace('{ms}', '72'))).toBeTruthy()
+
+  // Unmounting still cleans up the active preview #4.
+  view.unmount()
+  expect(audio4.pause).toHaveBeenCalledOnce()
+  expect(revokedUrls).toContain('blob:rapid-preview-4')
+})

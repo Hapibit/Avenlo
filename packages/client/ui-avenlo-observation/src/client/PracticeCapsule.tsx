@@ -7,7 +7,7 @@ import { useAnchoredPosition, useDismissOnOutsidePointer } from '@deepseek-ai/ds
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type { HostObservable, InjectFace, PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { NS } from './locales.ts'
-import { previewPracticePathProtection } from './practice-path-preview.ts'
+import { isWindowsPracticeClient, previewPracticePathProtection } from './practice-path-preview.ts'
 import css from './PracticeCapsule.module.css'
 
 /** Root-bound owner actions supplied by the existing header utility registration. */
@@ -374,7 +374,12 @@ export function PracticeCapsule({
   const previewAllowGlobs = isActive
     ? (status.state.allowGlobs ?? [])
     : parseGlobs(allowPaths)
-  const pathPreview = previewPracticePathProtection(previewPath, previewProtectedGlobs, previewAllowGlobs)
+  const pathPreview = previewPracticePathProtection(
+    previewPath,
+    previewProtectedGlobs,
+    previewAllowGlobs,
+    { caseInsensitive: isWindowsPracticeClient() },
+  )
   const pathPreviewBox = (
     <div className={css.previewBox} data-practice-path-preview="">
       <label htmlFor={previewFieldId} className={css.field}>

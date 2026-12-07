@@ -24,6 +24,36 @@ export interface PracticePathMatchOptions {
   readonly caseInsensitive?: boolean
 }
 
+/** Minimal navigator surface inspected to detect whether the client runs on Windows. */
+export interface PracticeClientNavigator {
+  /** Legacy navigator platform string (for example `"Win32"`). */
+  readonly platform?: string | undefined
+  /** Browser user-agent string (for example `"Mozilla/5.0 (Windows NT 10.0; Win64; x64)"`). */
+  readonly userAgent?: string | undefined
+}
+
+/** Maximum number of expanded patterns allowed from single-level `{a,b}` brace groups. */
+export const MAX_PRACTICE_GLOB_BRACE_EXPANSIONS = 32
+
+/**
+ * Detect whether the active client runs on Windows so Practice Guard path previews match
+ * the backend's case-insensitive `win32` glob matching semantics.
+ * @param nav - Optional navigator-like object; omits or passes `undefined` to read `globalThis.navigator`, or `null` when unavailable.
+ * @returns `true` when `platform` or `userAgent` identifies Windows.
+ */
+export function isWindowsPracticeClient(
+  nav?: PracticeClientNavigator | null,
+): boolean {
+  const target = nav === undefined
+    ? (typeof navigator === 'undefined' ? undefined : navigator)
+    : nav
+  if (target === undefined || target === null) return false
+  const platform = typeof target.platform === 'string' ? target.platform.trim() : ''
+  if (/^win/iu.test(platform)) return true
+  const userAgent = typeof target.userAgent === 'string' ? target.userAgent : ''
+  return /\bwindows\b|\bwin(?:32|64|ce)\b/iu.test(userAgent)
+}
+
 type GlobToken =
   | { readonly kind: 'any-segment-prefix' }
   | { readonly kind: 'any-suffix' }
@@ -69,14 +99,68 @@ export function normalizePracticeRelativePath(raw: string): string {
   return normalized
 }
 
+function hasDotSegment(path: string): boolean {
+  const segments = path.split('/')
+  for (const segment of segments) {
+    if (segment === '.' || segment === '..') return true
+  }
+  return false
+}
+
 function normalizePracticeGlob(raw: string): string | undefined {
   const normalized = normalizePracticeRelativePath(raw)
   if (normalized.length === 0) return undefined
-  const segments = normalized.split('/')
-  for (const segment of segments) {
-    if (segment === '.' || segment === '..') return undefined
-  }
+  if (hasDotSegment(normalized)) return undefined
   return normalized
+}
+
+/**
+ * Expand single-level `{a,b}` brace alternations in a glob pattern into a bounded list of
+ * concrete glob patterns, matching backend `compileGlob` behavior without regex backtracking.
+ * Patterns without valid comma-separated single-level braces, or whose Cartesian expansion would
+ * exceed `maxExpansions`, remain unexpanded as a single literal pattern to guarantee bounded work.
+ * @param pattern - Normalized glob pattern.
+ * @param maxExpansions - Hard upper bound on expanded patterns (clamped to `1..MAX_PRACTICE_GLOB_BRACE_EXPANSIONS`).
+ * @returns Bounded list of expanded glob patterns.
+ */
+export function expandPracticeGlobBraces(
+  pattern: string,
+  maxExpansions: number = MAX_PRACTICE_GLOB_BRACE_EXPANSIONS,
+): readonly string[] {
+  const cap = Math.max(1, Math.min(MAX_PRACTICE_GLOB_BRACE_EXPANSIONS, Math.floor(maxExpansions)))
+  if (!pattern.includes('{')) return [pattern]
+
+  let variants: string[] = ['']
+  let index = 0
+  while (index < pattern.length) {
+    const ch = pattern.charAt(index)
+    if (ch === '{') {
+      const close = pattern.indexOf('}', index + 1)
+      if (close > index + 1) {
+        const inner = pattern.slice(index + 1, close)
+        if (!inner.includes('{') && inner.includes(',')) {
+          const alternatives = inner.split(',')
+          if (variants.length * alternatives.length > cap) {
+            return [pattern]
+          }
+          const next: string[] = []
+          for (const prefix of variants) {
+            for (const alt of alternatives) {
+              next.push(`${prefix}${alt}`)
+            }
+          }
+          variants = next
+          index = close + 1
+          continue
+        }
+      }
+    }
+    for (let i = 0; i < variants.length; i += 1) {
+      variants[i] = `${variants[i]}${ch}`
+    }
+    index += 1
+  }
+  return variants
 }
 
 function collapseRedundantDoubleStars(pattern: string): string {
@@ -150,25 +234,7 @@ function tokenizeGlob(pattern: string): readonly GlobToken[] {
   return tokens
 }
 
-/**
- * Match a workspace-relative path against a single glob supporting `**`, `*`, and `?`
- * without regular expressions or backtracking.
- * @param pattern - Raw glob rule (Windows `\` separators are normalized to `/`).
- * @param candidatePath - Raw candidate relative path (Windows `\` separators are normalized to `/`).
- * @param options - Optional matching flags such as `caseInsensitive`.
- * @returns `true` when the normalized candidate path matches the normalized glob pattern.
- */
-export function matchPracticeGlob(
-  pattern: string,
-  candidatePath: string,
-  options: PracticePathMatchOptions = {},
-): boolean {
-  const normalizedPattern = normalizePracticeGlob(pattern)
-  const normalizedPath = normalizePracticeRelativePath(candidatePath)
-  if (normalizedPattern === undefined || normalizedPath.length === 0) return false
-
-  const effectivePattern = options.caseInsensitive === true ? normalizedPattern.toLowerCase() : normalizedPattern
-  const effectivePath = options.caseInsensitive === true ? normalizedPath.toLowerCase() : normalizedPath
+function matchSinglePracticeGlob(effectivePattern: string, effectivePath: string): boolean {
   const tokens = tokenizeGlob(effectivePattern)
   const pathLength = effectivePath.length
 
@@ -242,6 +308,35 @@ export function matchPracticeGlob(
   }
 
   return dp[pathLength] === true
+}
+
+/**
+ * Match a workspace-relative path against a single glob supporting `**`, `*`, `?`, and bounded
+ * single-level `{a,b}` brace alternations without regular expressions or backtracking.
+ * @param pattern - Raw glob rule (Windows `\` separators are normalized to `/`).
+ * @param candidatePath - Raw candidate relative path (Windows `\` separators are normalized to `/`).
+ * @param options - Optional matching flags such as `caseInsensitive`.
+ * @returns `true` when the normalized candidate path matches the normalized glob pattern.
+ */
+export function matchPracticeGlob(
+  pattern: string,
+  candidatePath: string,
+  options: PracticePathMatchOptions = {},
+): boolean {
+  const normalizedPattern = normalizePracticeGlob(pattern)
+  const normalizedPath = normalizePracticeRelativePath(candidatePath)
+  if (normalizedPattern === undefined || normalizedPath.length === 0) return false
+
+  const effectivePath = options.caseInsensitive === true ? normalizedPath.toLowerCase() : normalizedPath
+  const expandedPatterns = expandPracticeGlobBraces(normalizedPattern)
+  for (const expanded of expandedPatterns) {
+    if (expanded.length === 0 || hasDotSegment(expanded)) continue
+    const effectivePattern = options.caseInsensitive === true ? expanded.toLowerCase() : expanded
+    if (matchSinglePracticeGlob(effectivePattern, effectivePath)) {
+      return true
+    }
+  }
+  return false
 }
 
 /**

@@ -69,8 +69,13 @@ jobs:
               packages/avenlo/knowledge/tests \
               packages/avenlo/practice/tests \
               packages/avenlo/graph/tests \
-              -type f \( -name '*.spec.ts' -o -name '*.test.ts' \) \
+              packages/avenlo/voice/tests \
+              packages/avenlo/observation/tests \
+              -type f \( -name '*.spec.ts' -o -name '*.spec.tsx' -o -name '*.test.ts' \) \
               ! -name 'loader-composition.spec.ts' \
               | sort
           )
-          pnpm exec vitest run apps/desktop/tests/bundled-ocr-mode.spec.ts "${test_files[@]}"
+          pnpm exec vitest run \
+            apps/desktop/tests/bundled-ocr-mode.spec.ts \
+            packages/avenlo/pet/tests/file-organizer-rules.spec.ts \
+            "${test_files[@]}"

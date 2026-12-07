@@ -33,6 +33,8 @@ describe('embedding connection probe', () => {
     expect(normalizeEmbeddingProbeEndpoint('http://127.0.0.1:11434')).toBe('http://127.0.0.1:11434/v1/embeddings')
     expect(normalizeEmbeddingProbeEndpoint('http://127.0.0.1:11434/')).toBe('http://127.0.0.1:11434/v1/embeddings')
     expect(normalizeEmbeddingProbeEndpoint('http://localhost:1234/v1')).toBe('http://localhost:1234/v1/embeddings')
+    expect(normalizeEmbeddingProbeEndpoint('HTTP://LOCALHOST:1234/v1')).toBe('http://localhost:1234/v1/embeddings')
+    expect(normalizeEmbeddingProbeEndpoint('http://[::1]/v1')).toBe('http://[::1]/v1/embeddings')
     expect(normalizeEmbeddingProbeEndpoint('http://[::1]:8080/v1/')).toBe('http://[::1]:8080/v1/embeddings')
     expect(normalizeEmbeddingProbeEndpoint('https://api.openai.com')).toBe('https://api.openai.com/v1/embeddings')
     expect(normalizeEmbeddingProbeEndpoint('https://api.openai.com/v1')).toBe('https://api.openai.com/v1/embeddings')
@@ -63,6 +65,16 @@ describe('embedding connection probe', () => {
       'http://169.254.169.254/latest/meta-data',
       'http://localhost.evil.example:11434/v1',
       'http://[::ffff:127.0.0.1]:11434/v1',
+      'http://0x7f000001',
+      'http://0x7f000001:11434/v1',
+      'http://127.1',
+      'http://127.1:11434/v1',
+      'http://0177.0.0.1',
+      'http://0177.0.0.1:11434/v1',
+      'http://2130706433:11434/v1',
+      'http://127.0.0.1.:11434/v1',
+      'http://[0:0:0:0:0:0:0:1]:8080/v1',
+      'http://[::0:1]:8080/v1',
       'https://user:pass@api.openai.com/v1/embeddings',
       'http://token@127.0.0.1:11434/v1/embeddings',
       'http://@localhost:11434/v1',
@@ -77,6 +89,7 @@ describe('embedding connection probe', () => {
     ]
 
     for (const endpoint of invalidEndpoints) {
+      expect(() => normalizeEmbeddingProbeEndpoint(endpoint), endpoint).toThrow()
       const result = await testEmbeddingConnection({ endpoint, model: 'bge-m3' }, { fetch: fetchSpy })
       expect(result.ok, endpoint).toBe(false)
       if (!result.ok) {

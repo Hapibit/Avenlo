@@ -252,7 +252,7 @@ export function validPlanItem(item: DayPlanItem): boolean {
  * @returns 用于里程碑时间轴展示的只读里程碑数组。
  */
 export function deriveLifeMilestones(
-  life: LifeOverview,
+  life: Pick<LifeOverview, 'diary' | 'reviews' | 'promises'>,
   body: BodyOverview | undefined,
   t: Translate,
 ): readonly CompanionRelationshipMilestone[] {

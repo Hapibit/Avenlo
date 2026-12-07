@@ -1,19 +1,27 @@
 // @vitest-environment jsdom
 import { useState } from 'react'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { CompanionSnapshot, CompanionStyle, GrowthId, PersonaRecord } from '@deepseek-ai/dsh-avenlo-companion/types'
-import type { MemoryId, MemoryRecord } from '@deepseek-ai/dsh-avenlo-memory/types'
+import type { CompanionSnapshot, CompanionStyle, GrowthId, LifeOverview, PersonaRecord } from '@deepseek-ai/dsh-avenlo-companion/types'
+import type { MemoryId, MemoryOwnerCommand, MemoryOwnerPlan, MemoryRecord } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import { CompanionPage } from '../src/client/CompanionPage.tsx'
 import { CompanionSettings } from '../src/client/CompanionSettings.tsx'
+import { LifePane } from '../src/client/LifePane.tsx'
 import { MemoryEntry, type MemoryEntryProps } from '../src/client/MemoryEntry.tsx'
 import {
   COMPANION_CARD_MAX_BYTES,
   parseCompanionPersonaCard,
   serializeCompanionPersonaCard,
 } from '../src/client/companion-card.ts'
+import { lifeZh, type LifeKey } from '../src/client/lifestyle-locales.ts'
 import { zh, type MemoryKey } from '../src/client/locales.ts'
-import type { CompanionEditDrafts, CompanionHumanActions, MemoryPageView } from '../src/client/types.ts'
+import {
+  MAX_MEMORY_BACKUP_BYTES,
+  exportMemoriesToJson,
+  parseMemoryBackupJson,
+} from '../src/client/memory-export.ts'
+import type { CompanionEditDrafts, CompanionHumanActions, CompanionRelationshipMilestone, MemoryPageView } from '../src/client/types.ts'
 
 afterEach(() => {
   vi.restoreAllMocks()
@@ -365,5 +373,397 @@ describe('MemoryEntry Markdown backup export button', () => {
     expect(markdown).toContain('保持纯领域模块与 UI 解耦')
     expect(markdown).toContain('动态规划先写状态定义与转移方程')
     expect(markdown).toContain('周末一起复盘学习进度')
+  })
+})
+
+describe('LifePane companion journal Markdown export UI', () => {
+  function makeLife(overrides: Partial<LifeOverview> = {}): LifeOverview {
+    return {
+      settings: {
+        moodEnabled: true,
+        diaryEnabled: true,
+        diaryHour: 22,
+        reviewEnabled: true,
+        reviewWeeklyDay: 0,
+        reviewMonthlyDay: 1,
+        promiseEnabled: true,
+        scheduleEnabled: true,
+        scheduleEvolveHours: 24,
+        dayplanEnabled: true,
+        dayplanHour: 22,
+      },
+      diary: [],
+      reviews: [],
+      promises: [],
+      schedule: { wakeHour: 8, sleepHour: 23, blocks: [], note: '', evolvedAt: 0, updatedAt: 0 },
+      today: null,
+      tomorrow: null,
+      history: [],
+      ...overrides,
+    }
+  }
+
+  function lifeT(key: LifeKey): string {
+    return lifeZh[key]
+  }
+
+  it('disables the Export Journal button when there are no diaries, reviews, promises, or achieved milestones', () => {
+    render(
+      <LifePane
+        life={makeLife()}
+        t={lifeT}
+        disabled={false}
+        canGenerate={false}
+        active={true}
+        run={vi.fn()}
+        onLife={vi.fn(async () => {})}
+        onConfigureAutoSchedule={undefined}
+        onGenerate={undefined}
+        removeLifeHistory={undefined}
+      />,
+    )
+    expect(screen.getByRole('button', { name: lifeZh.lifeExportJournal })).toHaveProperty('disabled', true)
+  })
+
+  it('downloads Markdown journal archive with diaries, reviews, promises, milestones and revokes Blob URL', async () => {
+    vi.useFakeTimers()
+    try {
+      const capturedBlobs: Blob[] = []
+      const createUrl = vi.spyOn(URL, 'createObjectURL').mockImplementation((obj: Blob | MediaSource) => {
+        capturedBlobs.push(obj as Blob)
+        return 'blob:companion-journal'
+      })
+      const revokeUrl = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+      let capturedDownload = ''
+      const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function onAnchorClick(this: HTMLAnchorElement) {
+        capturedDownload = this.download
+      })
+
+      const life = makeLife({
+        diary: [
+          { id: 'd-1', date: '2026-12-06', text: '雨夜一起重构了导出模块。', moodLabel: '安心', source: 'manual', createdAt: 10 },
+        ],
+        reviews: [
+          { kind: 'weekly', key: '2026-W49', text: '本周零回归推进。', createdAt: 20, meta: {} },
+        ],
+        promises: [
+          {
+            id: 'p-1',
+            text: '明天一起核验全部测试',
+            dueAt: Date.parse('2026-12-08T00:00:00.000Z'),
+            status: 'pending',
+            source: 'manual',
+            conversation: 's-1',
+            createdAt: 30,
+            doneAt: 0,
+            remindedAt: 0,
+          },
+        ],
+      })
+      const milestones: readonly CompanionRelationshipMilestone[] = [
+        { id: 'm-1', title: '初次相伴', detail: '开启日常陪伴记录。', achieved: true },
+        { id: 'm-2', title: '未解锁项', detail: '待达成。', achieved: false },
+      ]
+
+      render(
+        <LifePane
+          life={life}
+          milestones={milestones}
+          t={lifeT}
+          disabled={false}
+          canGenerate={false}
+          active={true}
+          run={vi.fn()}
+          onLife={vi.fn(async () => {})}
+          onConfigureAutoSchedule={undefined}
+          onGenerate={undefined}
+          removeLifeHistory={undefined}
+        />,
+      )
+
+      const button = screen.getByRole('button', { name: lifeZh.lifeExportJournal })
+      expect(button).toHaveProperty('disabled', false)
+
+      fireEvent.click(button)
+      expect(createUrl).toHaveBeenCalledTimes(1)
+      expect(clickSpy).toHaveBeenCalledTimes(1)
+      expect(capturedDownload).toMatch(/^avenlo-companion-journal-\d{4}-\d{2}-\d{2}\.md$/u)
+      expect(screen.getByRole('status').textContent).toContain(lifeZh.lifeExportJournalDone)
+
+      vi.advanceTimersByTime(1100)
+      expect(revokeUrl).toHaveBeenCalledWith('blob:companion-journal')
+
+      const blob = capturedBlobs[0]
+      expect(blob).toBeDefined()
+      if (blob === undefined) return
+      const markdown = await readCapturedBlobText(blob)
+      expect(markdown).toContain('雨夜一起重构了导出模块。')
+      expect(markdown).toContain('本周零回归推进。')
+      expect(markdown).toContain('明天一起核验全部测试')
+      expect(markdown).toContain('初次相伴')
+      expect(markdown).not.toContain('未解锁项')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('MemoryEntry structured JSON backup export & safe draft import UI', () => {
+  function sampleRecord(id: string, text: string, domain: MemoryRecord['domain'] = 'project'): MemoryRecord {
+    return {
+      id: id as MemoryId,
+      factId: `fact-${id}` as MemoryId,
+      domain,
+      category: 'user_fact',
+      text,
+      scope: { kind: 'global' },
+      source: { sessionId: 's-1' as SessionId, seqs: [1], detail: '手动添加', nature: 'reported' },
+      createdAt: '2026-12-01T00:00:00.000Z',
+      lastUsedAt: '2026-12-05T00:00:00.000Z',
+      useCount: 1,
+      status: 'active',
+      approvedBy: 'owner',
+    }
+  }
+
+  it('disables Export JSON when 0 active memories while keeping Import Backup enabled', () => {
+    const view = makeMemoryPageView([])
+    render(<MemoryEntry {...makeMemoryEntryProps(view)} />)
+    expect(screen.getByRole('button', { name: zh.memoryExportJsonAction })).toHaveProperty('disabled', true)
+    expect(screen.getByRole('button', { name: zh.memoryImportAction })).toHaveProperty('disabled', false)
+  })
+
+  it('downloads structured schema-v1 JSON backup and revokes Blob URL', async () => {
+    vi.useFakeTimers()
+    try {
+      const capturedBlobs: Blob[] = []
+      vi.spyOn(URL, 'createObjectURL').mockImplementation((obj: Blob | MediaSource) => {
+        capturedBlobs.push(obj as Blob)
+        return 'blob:memory-json-backup'
+      })
+      const revokeUrl = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+      let capturedDownload = ''
+      const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function onAnchorClick(this: HTMLAnchorElement) {
+        capturedDownload = this.download
+      })
+
+      const view = makeMemoryPageView([
+        sampleRecord('r-1', '始终保持 strict exactOptionalPropertyTypes', 'project'),
+        sampleRecord('r-2', '微积分换元注意上下限同步变换', 'study'),
+      ])
+      render(<MemoryEntry {...makeMemoryEntryProps(view)} />)
+
+      fireEvent.click(screen.getByRole('button', { name: zh.memoryExportJsonAction }))
+      expect(clickSpy).toHaveBeenCalledTimes(1)
+      expect(capturedDownload).toMatch(/^avenlo-memories-\d{4}-\d{2}-\d{2}\.json$/u)
+      expect(screen.getByRole('status').textContent).toContain(zh.memoryJsonExported)
+
+      vi.advanceTimersByTime(1100)
+      expect(revokeUrl).toHaveBeenCalledWith('blob:memory-json-backup')
+
+      const blob = capturedBlobs[0]
+      expect(blob).toBeDefined()
+      if (blob === undefined) return
+      const raw = await readCapturedBlobText(blob)
+      const parsed = parseMemoryBackupJson(raw)
+      expect(parsed.ok).toBe(true)
+      if (!parsed.ok) return
+      expect(parsed.items).toHaveLength(2)
+      expect(parsed.items[0]?.pinned).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('previews deduplicated imports in a modal, respects cancel, and submits confirmed items via remember callback', async () => {
+    const existing = sampleRecord('r-exist', '保持纯领域模块与 UI 解耦', 'project')
+    const view = makeMemoryPageView([existing])
+    const props = makeMemoryEntryProps(view)
+    const rememberSpy = vi.fn(async () => ({ state: 'active' as const }))
+    render(<MemoryEntry {...props} remember={rememberSpy} />)
+
+    const backupPayload = JSON.stringify({
+      schemaVersion: 1,
+      exportedAt: '2026-12-07T00:00:00.000Z',
+      items: [
+        { body: '保持纯领域模块与 UI 解耦', category: 'user_fact', domain: 'project', scopeKind: 'global', pinned: false },
+        { body: '新迁移的项目规范：使用相对客户端路由', category: 'user_fact', domain: 'project', scopeKind: 'workspace', pinned: true },
+        { body: '我的血糖最近偏高需要注意控制饮食', category: 'user_fact', domain: 'daily', scopeKind: 'global', pinned: false },
+        { body: '\u0000   ', category: 'user_fact' }, // invalid empty -> skipped
+      ],
+    })
+
+    const fileInput = screen.getByLabelText(zh.memoryImportInputAria) as HTMLInputElement
+    const file = new File([backupPayload], 'avenlo-memories-2026-12-07.json', { type: 'application/json' })
+
+    await act(async () => {
+      fireEvent.change(fileInput, { target: { files: [file] } })
+    })
+
+    // Preview modal opens; nothing submitted yet
+    const dialog = await screen.findByRole('dialog', { name: zh.memoryImportModalTitle })
+    expect(rememberSpy).not.toHaveBeenCalled()
+    expect(within(dialog).getByText(t('memoryImportSummaryCounts', { count: 2, duplicates: 1 }))).toBeTruthy()
+    expect(within(dialog).getByText(t('memoryImportSkippedInvalid', { count: 1 }))).toBeTruthy()
+    expect(within(dialog).getByText(t('memoryImportSensitiveNotice', { count: 1 }))).toBeTruthy()
+    expect(within(dialog).getByText(zh.memoryImportSensitiveTag)).toBeTruthy()
+
+    // Cancelling leaves memory store untouched
+    fireEvent.click(within(dialog).getByRole('button', { name: zh.cancelSettings }))
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: zh.memoryImportModalTitle })).toBeNull()
+    })
+    expect(rememberSpy).not.toHaveBeenCalled()
+
+    // Re-open and confirm import
+    await act(async () => {
+      fireEvent.change(fileInput, { target: { files: [file] } })
+    })
+    const reopenedDialog = await screen.findByRole('dialog', { name: zh.memoryImportModalTitle })
+    await act(async () => {
+      fireEvent.click(within(reopenedDialog).getByRole('button', { name: t('memoryImportConfirmAction', { count: 2 }) }))
+    })
+
+    await waitFor(() => {
+      expect(rememberSpy).toHaveBeenCalledTimes(2)
+    })
+    expect(rememberSpy).toHaveBeenNthCalledWith(
+      1,
+      '新迁移的项目规范：使用相对客户端路由',
+      'user_fact',
+      'workspace',
+      undefined,
+      expect.any(AbortSignal),
+    )
+    expect(rememberSpy).toHaveBeenNthCalledWith(
+      2,
+      '我的血糖最近偏高需要注意控制饮食',
+      'user_fact',
+      'global',
+      undefined,
+      expect.any(AbortSignal),
+    )
+    expect(screen.getByRole('status').textContent).toContain(t('memoryImportedCount', { count: 2 }))
+  })
+
+  it('never bypasses CompanionPage sensitive-content confirmation modal when importing sensitive memories', async () => {
+    const view = makeMemoryPageView([])
+    const preparedPlans: MemoryOwnerPlan[] = []
+    const prepareMemory = vi.fn(async (command: MemoryOwnerCommand): Promise<MemoryOwnerPlan> => {
+      const text = command.kind === 'remember' ? command.text : ''
+      const sensitive = text.includes('血糖')
+      const plan: MemoryOwnerPlan = {
+        id: `plan-${String(preparedPlans.length + 1)}`,
+        requiresConfirmation: sensitive,
+        summary: text,
+        before: [],
+        after: command.kind === 'remember'
+          ? [{
+            category: command.category,
+            text: command.text,
+            scope: { kind: 'global' },
+            source: { kind: 'owner-ui', operationId: 'op-1', detail: 'owner-ui', nature: 'reported' },
+          }]
+          : [],
+        command,
+      }
+      preparedPlans.push(plan)
+      return plan
+    })
+    const commitMemory = vi.fn(async () => ({ write: { state: 'active' as const } }))
+    const cancelMemory = vi.fn(async () => {})
+
+    render(
+      <CompanionPage
+        t={t as never}
+        useResource={(() => ({ status: 'live', value: view, failure: undefined })) as never}
+        useSessions={((selector: (state: { byId: Record<string, never> }) => unknown) => selector({ byId: {} })) as never}
+        useWorkspaces={((selector: (state: { items: readonly never[] }) => unknown) => selector({ items: [] })) as never}
+        prepareMemory={prepareMemory}
+        commitMemory={commitMemory}
+        cancelMemory={cancelMemory}
+      />,
+    )
+
+    const backupJson = exportMemoriesToJson([
+      sampleRecord('s-1', '我的血糖最近偏高需要复查', 'daily'),
+    ], { exportedAt: '2026-12-07T00:00:00.000Z' })
+
+    const fileInput = screen.getByLabelText(zh.memoryImportInputAria) as HTMLInputElement
+    await act(async () => {
+      fireEvent.change(fileInput, {
+        target: { files: [new File([backupJson], 'sensitive.json', { type: 'application/json' })] },
+      })
+    })
+
+    const previewDialog = await screen.findByRole('dialog', { name: zh.memoryImportModalTitle })
+    fireEvent.click(within(previewDialog).getByRole('button', { name: t('memoryImportConfirmAction', { count: 1 }) }))
+
+    // Owner confirmation modal MUST open before commitMemory is called
+    const confirmDialog = await screen.findByRole('dialog', { name: zh.ownerConfirmTitle })
+    expect(prepareMemory).toHaveBeenCalledTimes(1)
+    expect(commitMemory).not.toHaveBeenCalled()
+
+    // Explicit user confirmation commits the exact prepared plan
+    await act(async () => {
+      fireEvent.click(within(confirmDialog).getByRole('button', { name: zh.confirmMemoryChange }))
+    })
+    await waitFor(() => {
+      expect(commitMemory).toHaveBeenCalledTimes(1)
+    })
+    expect(commitMemory).toHaveBeenCalledWith('plan-1', expect.any(AbortSignal))
+    expect(cancelMemory).not.toHaveBeenCalled()
+  })
+
+  it('rejects oversized, malformed, and wrong-version backups and disables confirm when all entries are duplicates', async () => {
+    const existing = sampleRecord('r-dup', '已存在的有效记忆', 'project')
+    const view = makeMemoryPageView([existing])
+    const props = makeMemoryEntryProps(view)
+    const rememberSpy = vi.fn(async () => ({}))
+    render(<MemoryEntry {...props} remember={rememberSpy} />)
+
+    const fileInput = screen.getByLabelText(zh.memoryImportInputAria) as HTMLInputElement
+
+    // Malformed JSON
+    await act(async () => {
+      fireEvent.change(fileInput, {
+        target: { files: [new File(['{bad'], 'broken.json', { type: 'application/json' })] },
+      })
+    })
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain(zh.memoryImportErrorInvalidJson)
+    })
+
+    // Unsupported version
+    await act(async () => {
+      fireEvent.change(fileInput, {
+        target: { files: [new File([JSON.stringify({ schemaVersion: 2, items: [] })], 'v2.json', { type: 'application/json' })] },
+      })
+    })
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain(zh.memoryImportErrorUnsupportedVersion)
+    })
+
+    // Oversized (> 256 KB)
+    const oversizedFile = new File(['x'.repeat(MAX_MEMORY_BACKUP_BYTES + 64)], 'huge.json', { type: 'application/json' })
+    await act(async () => {
+      fireEvent.change(fileInput, { target: { files: [oversizedFile] } })
+    })
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain(zh.memoryImportErrorTooLarge)
+    })
+
+    // Duplicate-only backup -> preview modal opens with confirm disabled
+    const duplicateOnly = JSON.stringify({
+      schemaVersion: 1,
+      items: [{ body: '已存在的有效记忆', category: 'user_fact', domain: 'project', scopeKind: 'global', pinned: false }],
+    })
+    await act(async () => {
+      fireEvent.change(fileInput, { target: { files: [new File([duplicateOnly], 'dup.json', { type: 'application/json' })] } })
+    })
+    const dialog = await screen.findByRole('dialog', { name: zh.memoryImportModalTitle })
+    expect(within(dialog).getByText(zh.memoryImportNothingNew)).toBeTruthy()
+    expect(within(dialog).getByRole('button', { name: t('memoryImportConfirmAction', { count: 0 }) })).toHaveProperty('disabled', true)
+    expect(rememberSpy).not.toHaveBeenCalled()
   })
 })

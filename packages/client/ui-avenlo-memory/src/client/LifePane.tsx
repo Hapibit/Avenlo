@@ -14,6 +14,13 @@ import {
   type Translate,
 } from './lifestyle-helpers.ts'
 import { NumberField, TextArea, TextField } from './LifestyleFields.tsx'
+import {
+  buildCompanionJournalFilename,
+  exportCompanionJournalToMarkdown,
+  hasExportableCompanionJournal,
+  type CompanionJournalExportLabels,
+} from './companion-diary-export.ts'
+import { downloadTextFile } from './ui-helpers.ts'
 import type { CompanionRelationshipMilestone, CompanionRootSessionOption } from './types.ts'
 import css from './LifestylePanels.module.css'
 import heroCss from './CompanionLifeHero.module.css'
@@ -74,6 +81,7 @@ export function LifePane({
   const [promiseText, setPromiseText] = useState(''), [promiseDue, setPromiseDue] = useState('')
   const [remove, setRemove] = useState<{ id: string; text: string } | null>(null)
   const [removeHistory, setRemoveHistory] = useState<Parameters<NonNullable<LifestylePanelsProps['removeLifeHistory']>>[0] | null>(null)
+  const [exportNotice, setExportNotice] = useState<{ kind: 'done' | 'error'; text: string } | null>(null)
   const previousDay = useRef(currentDay ?? localDay())
   useEffect(() => {
     if (currentDay && previousDay.current !== currentDay) {
@@ -95,6 +103,42 @@ export function LifePane({
     : life.settings.autoScheduleEnabled === true
   const resolvedMilestones = milestones ?? deriveLifeMilestones(life, body, t)
   const achievedMilestoneCount = resolvedMilestones.filter(item => item.achieved).length
+  const hasExportableJournal = hasExportableCompanionJournal(life, milestones)
+  const exportJournal = (): void => {
+    if (!hasExportableJournal) return
+    setExportNotice(null)
+    try {
+      const labels: CompanionJournalExportLabels = {
+        title: t('lifeJournalTitle'),
+        exportedAt: t('lifeJournalExportedAt'),
+        empty: t('lifeJournalEmpty'),
+        diariesSection: t('lifeJournalDiariesSection'),
+        reviewsSection: t('lifeJournalReviewsSection'),
+        promisesSection: t('lifeJournalPromisesSection'),
+        milestonesSection: t('lifeJournalMilestonesSection'),
+        manual: t('lifeManual'),
+        due: t('lifeJournalDue'),
+        reviewPeriods: {
+          daily: t('lifeDaily'),
+          weekly: t('lifeWeekly'),
+          monthly: t('lifeMonthly'),
+        },
+        promiseStatuses: {
+          pending: t('lifePending'),
+          done: t('lifeDone'),
+          missed: t('lifeMissed'),
+        },
+      }
+      const markdown = exportCompanionJournalToMarkdown(life, {
+        milestones: resolvedMilestones,
+        labels,
+      })
+      downloadTextFile(buildCompanionJournalFilename(), markdown, 'text/markdown;charset=utf-8')
+      setExportNotice({ kind: 'done', text: t('lifeExportJournalDone') })
+    } catch {
+      setExportNotice({ kind: 'error', text: t('lifeExportJournalFailed') })
+    }
+  }
   const committedEnabled = committedAutoEnabled
   const rawCommittedSession = life.settings.autoScheduleSessionId
   const committedSessionId = typeof rawCommittedSession === 'string' && rawCommittedSession.trim().length > 0
@@ -129,7 +173,30 @@ export function LifePane({
     addCandidate(committedSessionId, t('lifeAutoScheduleBoundSession').replace('{id}', () => committedSessionId))
   }
   return <div className={css.pane}>
-    <HomeCard title={t('lifeDiaryReview')} extra={<Tag tone="info">{life.diary.length}</Tag>}>
+    <HomeCard
+      title={t('lifeDiaryReview')}
+      extra={<>
+        <Tag tone="info">{life.diary.length}</Tag>
+        <Button
+          size="sm"
+          variant="outline"
+          className={css.compactAction}
+          title={t('lifeExportJournalHint')}
+          disabled={!hasExportableJournal}
+          onClick={exportJournal}
+        >
+          {t('lifeExportJournal')}
+        </Button>
+      </>}
+    >
+      {exportNotice !== null && (
+        <p
+          className={exportNotice.kind === 'error' ? css.alertText : css.feedback}
+          role={exportNotice.kind === 'error' ? 'alert' : 'status'}
+        >
+          {exportNotice.text}
+        </p>
+      )}
       <div className={css.diaryToolbar}>
         <div className={css.diaryDate}><TextField label={t('lifeDate')} type="date" value={date} disabled={disabled} onChange={setDate} /></div>
         <div className={css.toolbarActions}>

@@ -21,13 +21,14 @@ import {
   extractDeterministicSlotKey,
   isFsrsTrackedStudyRecord,
 } from './fsrs.ts'
-import { computeBodySha256, computeCardRelativePath } from './memory-cards.ts'
+import { computeBodySha256, computeCardRelativePath, type MemoryCardEditDiff } from './memory-cards.ts'
 import { computeVersionCausalClosure, scopeKeyOf } from './ops-log.ts'
 import type { SubagentProposalRecord } from './runtime-db.ts'
 import { copies, sameSource } from './store-context.ts'
 import {
   applyEvolution,
   boundedText,
+  closureRootsOf,
   computeDraftEffectClosureHash,
   conflictsWith,
   effectiveRecordDomain,
@@ -38,20 +39,24 @@ import {
   resolveEvolution,
   sameObservedEvent,
   uniqueIds,
+  validateReferences,
 } from './store-evolution.ts'
 import { sanitizeEvidenceRefs } from './subagent-bridge.ts'
 import type {
   MemoryCategory,
+  MemoryDecision,
   MemoryDomain,
   MemoryDraft,
   MemoryId,
   MemoryKind,
   MemoryMastery,
   MemoryOwnerCommand,
+  MemoryOwnerPlan,
   MemoryOwnerResult,
   MemoryProposal,
   MemoryRecord,
   MemoryRevertResult,
+  MemoryReview,
   MemoryScope,
   MemorySource,
   MemoryTrustTier,
@@ -1186,4 +1191,454 @@ export function planSubagentSettlement(
     })
   }
   return { rejectedIds, entries }
+}
+
+/** Validate and append one pending draft into `document.drafts` inside a locked mutation. */
+export function applyProposeInDocument(params: {
+  readonly document: MemoryDocument
+  readonly input: MemoryProposal
+  readonly resolvedView?: MemoryView
+  readonly expectedTargets?: readonly MemoryId[]
+  readonly draftReason?: MemoryDraft['draftReason']
+}): MemoryDraft {
+  const { document, input, resolvedView, expectedTargets, draftReason } = params
+  if (resolvedView !== undefined) {
+    if (!inScope(input.scope ?? { kind: 'global' }, resolvedView)) {
+      throw new Error('memory: 草稿 scope 不属于当前可见范围。')
+    }
+  }
+  if (document.drafts.length >= 256) throw new Error('memory: pending draft limit reached')
+  const proposalScope = input.scope ?? { kind: 'global' as const }
+  const proposal = resolveEvolution(document, input, proposalScope, resolvedView)
+  const targets = proposal.merge ?? (proposal.replaces === undefined ? [] : [proposal.replaces])
+  if (expectedTargets !== undefined && !isDeepStrictEqual(targets, expectedTargets)) {
+    throw new Error('memory: 演化目标已变化，请重新确认。')
+  }
+  validateReferences(document, proposal)
+  for (const parentId of proposal.derivedFrom ?? []) {
+    const parent = document.records.find(row => row.id === parentId)
+    if (parent !== undefined && proposalScope.kind === 'workspace' && parent.scope.kind === 'session') {
+      throw new Error('memory: session 派生不能扩散到 workspace。')
+    }
+  }
+  if (resolvedView !== undefined) {
+    const proposalIds = [proposal.replaces, ...proposal.derivedFrom ?? [], ...proposal.merge ?? []]
+    const unavailable = proposalIds.some((id) => {
+      if (id === undefined) return false
+      const row = document.records.find(item => item.id === id)
+      return row === undefined || !inScope(row.scope, resolvedView)
+    })
+    if (unavailable) throw new Error('memory: 草稿目标不可见。')
+  }
+  const closureRoots = closureRootsOf(proposal)
+  const draft: MemoryDraft = {
+    ...structuredClone(proposal),
+    id: memoryId(randomUUID()),
+    createdAt: new Date().toISOString(),
+    ...(closureRoots.length > 0
+      ? { effectClosureHash: computeDraftEffectClosureHash(document, proposal, proposalScope, closureRoots) }
+      : {}),
+    ...(draftReason === undefined ? {} : { draftReason }),
+  }
+  document.drafts.push(draft)
+  return draft
+}
+
+/**
+ * Tracks Host-created {@link MemoryReview} snapshots, their captured views, and per-draft
+ * effect-closure hashes to prevent replay or post-review approval laundering.
+ */
+export class MemoryReviewRegistry {
+  private readonly reviews = new WeakMap<MemoryReview, readonly MemoryDraft[]>()
+  private readonly reviewViews = new WeakMap<MemoryReview, MemoryView>()
+  private readonly reviewClosureHashes = new WeakMap<MemoryReview, ReadonlyMap<MemoryId, string>>()
+
+  /** Capture and register a frozen snapshot of pending drafts visible in `resolvedView`. */
+  createReview(memories: MemoryDocument, input: MemoryId | readonly MemoryId[], resolvedView?: MemoryView): MemoryReview {
+    const ids = uniqueIds(input)
+    const drafts = ids.map((id) => {
+      const row = memories.drafts.find(item => item.id === id)
+      if (row === undefined) throw new Error('memory: unknown pending draft')
+      if (!inScope(row.scope ?? { kind: 'global' }, resolvedView)) throw new Error('memory: 草稿当前不可见。')
+      if ([row.replaces, ...row.merge ?? [], ...row.derivedFrom ?? []].some((refId) => {
+        if (refId === undefined) return false
+        const target = memories.records.find(record => record.id === refId)
+        return target === undefined || !inScope(target.scope, resolvedView)
+      })) throw new Error('memory: 草稿引用目标当前不可见，不能展示或审批。')
+      return structuredClone(row)
+    })
+    const review: MemoryReview = Object.freeze({ id: randomUUID(), drafts })
+    this.reviews.set(review, structuredClone(drafts))
+    const closureHashes = new Map<MemoryId, string>()
+    for (const draft of drafts) {
+      const roots = closureRootsOf(draft)
+      if (roots.length > 0) {
+        closureHashes.set(draft.id, computeDraftEffectClosureHash(memories, draft, draft.scope ?? { kind: 'global' }, roots))
+      }
+    }
+    this.reviewClosureHashes.set(review, closureHashes)
+    if (resolvedView !== undefined) this.reviewViews.set(review, structuredClone(resolvedView))
+    return review
+  }
+
+  /** Validate `review` and `decision` before entering the write lock. */
+  validateDecision(review: MemoryReview, decision: MemoryDecision): {
+    readonly expected: readonly MemoryDraft[]
+    readonly chosen: readonly MemoryId[]
+  } {
+    const expected = this.reviews.get(review)
+    if (expected === undefined || !isDeepStrictEqual(expected, review.drafts)) {
+      throw new Error('memory: invalid or consumed review')
+    }
+    const requested = new Set(review.drafts.map(item => item.id))
+    const chosen = [...decision.approve, ...decision.reject]
+    if (new Set(chosen).size !== chosen.length || chosen.some(id => !requested.has(id))) {
+      throw new Error('memory: decision does not match review')
+    }
+    return { expected, chosen }
+  }
+
+  /** Apply an approved/rejected review decision onto `document` inside a locked mutation. */
+  applyDecisionInDocument(params: {
+    readonly document: MemoryDocument
+    readonly review: MemoryReview
+    readonly decision: MemoryDecision
+    readonly expected: readonly MemoryDraft[]
+    readonly chosen: readonly MemoryId[]
+    readonly resolveView: (view: MemoryView) => MemoryView
+  }): {
+    readonly result: MemoryDecision
+    readonly approvedReplacement: boolean
+    readonly replacedIds: MemoryId[]
+  } {
+    const { document, review, decision, expected, chosen, resolveView } = params
+    const current = review.drafts.map(item => document.drafts.find(draft => draft.id === item.id))
+    if (current.some(item => item === undefined) || !isDeepStrictEqual(current, expected)) {
+      throw new Error('memory: reviewed draft changed or was already decided')
+    }
+    const at = new Date().toISOString()
+    const evolutionsBefore = document.evolutions.length
+    for (const id of decision.approve) {
+      const draft = requireFound(
+        document.drafts.find(item => item.id === id),
+        'memory: reviewed draft changed or was already decided',
+      )
+      validateReferences(document, draft)
+      const roots = closureRootsOf(draft)
+      if (roots.length > 0) {
+        const actualClosureHash = computeDraftEffectClosureHash(document, draft, draft.scope ?? { kind: 'global' }, roots)
+        const reviewedClosureHash = this.reviewClosureHashes.get(review)?.get(draft.id)
+        // 仅比对本次向用户展示并确认的 reviewedClosureHash：既拦截 createReview 之后的审批洗白，又允许预审前发生合法变动时通过重新审阅解锁。
+        if (reviewedClosureHash !== undefined && actualClosureHash !== reviewedClosureHash) {
+          throw new Error('memory: 审批影响闭包已变化（存在新增关联依赖或目标已失效），请重新审阅后再确认。')
+        }
+      }
+      const captured = this.reviewViews.get(review)
+      const view = captured === undefined ? undefined : resolveView(captured)
+      applyEvolution(document, draft, review.id, view)
+    }
+    const addedEvos = document.evolutions.slice(evolutionsBefore)
+    const approvedReplacement = addedEvos.length > 0
+    const replacedIds = [...new Set(addedEvos.flatMap(evo => evo.oldIds))]
+    document.drafts = document.drafts.filter(item => !chosen.includes(item.id))
+    document.approvals.push({
+      id: review.id,
+      at,
+      drafts: structuredClone(review.drafts),
+      approve: [...decision.approve],
+      reject: [...decision.reject],
+    })
+    return {
+      result: { approve: [...decision.approve], reject: [...decision.reject] },
+      approvedReplacement,
+      replacedIds,
+    }
+  }
+
+  /** Mark `review` consumed after commit completes. */
+  consume(review: MemoryReview): void {
+    this.reviews.delete(review)
+    this.reviewViews.delete(review)
+    this.reviewClosureHashes.delete(review)
+  }
+}
+
+/** Filter recent notes removing any entry referencing, sourced from, or copying `forgotten` records. */
+export function filterRecentNotesForForgotten(
+  notes: readonly RecentNote[],
+  affected: ReadonlySet<MemoryId>,
+  forgotten: readonly MemoryRecord[],
+  memories: MemoryDocument,
+  boundNotes: (items: readonly RecentNote[], memories: MemoryDocument) => RecentNote[],
+): RecentNote[] {
+  return boundNotes(
+    notes.filter(note =>
+      !(note.memoryIds ?? []).some(id => affected.has(id))
+      && !forgotten.some(record => sameSource(note.source, record.source) || copies(note.text, record.text)),
+    ),
+    memories,
+  )
+}
+
+/** Apply visibility checks, expected-snapshot checks, and forget/invalidation mutations onto `document`. */
+export function applyForgetInDocument(params: {
+  readonly document: MemoryDocument
+  readonly recentNotes: readonly RecentNote[]
+  readonly ids: readonly MemoryId[]
+  readonly expected?: readonly MemoryRecord[]
+  readonly resolvedView?: MemoryView
+  readonly boundNotes: (items: readonly RecentNote[], memories: MemoryDocument) => RecentNote[]
+}): {
+  readonly affected: Set<MemoryId>
+  readonly forgotten: MemoryRecord[]
+  readonly nextRecentNotes: RecentNote[]
+} {
+  const { document, recentNotes, ids, expected, resolvedView, boundNotes } = params
+  if (resolvedView !== undefined) {
+    if (ids.some((id) => {
+      const row = document.records.find(item => item.id === id)
+      return row === undefined || !inScope(row.scope, resolvedView)
+    })) {
+      throw new Error('memory: 忘记目标已不在当前可见范围。')
+    }
+  }
+  if (expected !== undefined && expected.some((record) => {
+    const row = document.records.find(candidate => candidate.id === record.id)
+    return row === undefined || !isDeepStrictEqual(contentRevision(row), contentRevision(record))
+  })) {
+    throw new Error('memory: 条目已变化，请重新确认忘记范围。')
+  }
+  const { ids: affected, roots } = forgetAffected(document, ids)
+  const invalidator = ids[0]
+  for (const record of document.records) {
+    if (!affected.has(record.id)) continue
+    record.status = roots.has(record.factId) ? 'deleted' : 'invalidated'
+    if (invalidator !== undefined) record.invalidatedBy = invalidator
+  }
+  const forgotten = document.records.filter(record => affected.has(record.id))
+  const nextRecentNotes = filterRecentNotesForForgotten(recentNotes, affected, forgotten, document, boundNotes)
+  return { affected, forgotten, nextRecentNotes }
+}
+
+/** Stored one-shot owner preview plan awaiting confirmation or cancellation. */
+export interface PendingOwnerPlan {
+  readonly commandKind: MemoryOwnerCommand['kind']
+  readonly expected: MemoryDocument
+  readonly next: MemoryDocument
+  readonly result: MemoryOwnerResult
+  readonly at: number
+  readonly signal: AbortSignal
+  readonly validateRelations: () => void
+  readonly release: () => void
+}
+
+/** Manages time-bounded (`<= 10m`), capacity-bounded (`<= 64`) pending owner plans with abort cleanup. */
+export class OwnerPlanRegistry {
+  private readonly plans = new Map<string, PendingOwnerPlan>()
+
+  /** Prepare, validate, and register a new one-shot {@link MemoryOwnerPlan}. */
+  prepare(params: {
+    readonly memories: MemoryDocument
+    readonly command: MemoryOwnerCommand
+    readonly signal: AbortSignal
+    readonly scopeOverlap?: (first: MemoryScope, second: MemoryScope) => boolean
+    readonly effectiveUseCountOf: (row: MemoryRecord) => number
+    readonly effectiveLastUsedAtOf: (row: MemoryRecord) => string
+  }): MemoryOwnerPlan {
+    const { memories, command, signal, scopeOverlap, effectiveUseCountOf, effectiveLastUsedAtOf } = params
+    signal.throwIfAborted()
+    const expected = structuredClone(memories)
+    const id = randomUUID()
+    const at = Date.now()
+    const { next, result, before, after, requiresConfirmation, validateRelations } = prepareOwnerCommandInDocument({
+      expected,
+      command,
+      planId: id,
+      at,
+      ...(scopeOverlap === undefined ? {} : { scopeOverlap }),
+      effectiveUseCountOf,
+      effectiveLastUsedAtOf,
+    })
+    for (const [key, plan] of this.plans) if (at - plan.at >= 600_000) this.cancel(key)
+    if (this.plans.size >= 64) throw new Error('memory: too many pending owner plans')
+    const cancel = () => { this.cancel(id) }
+    signal.addEventListener('abort', cancel, { once: true })
+    this.plans.set(id, {
+      commandKind: command.kind,
+      expected,
+      next,
+      result,
+      at,
+      signal,
+      validateRelations,
+      release: () => { signal.removeEventListener('abort', cancel) },
+    })
+    return structuredClone({ id, requiresConfirmation, summary: command.kind, before, after, command })
+  }
+
+  /** Discard a pending plan and detach its abort listener. */
+  cancel(id: string): void {
+    const plan = this.plans.get(id)
+    if (plan) {
+      plan.release()
+      this.plans.delete(id)
+    }
+  }
+
+  /** Look up and pre-validate a pending plan, returning combined signal and commit guards. */
+  beginCommit(id: string, signal: AbortSignal): {
+    readonly plan: PendingOwnerPlan
+    readonly combinedSignal: AbortSignal
+    readonly consume: () => void
+    readonly check: (document: MemoryDocument) => void
+  } {
+    const plan = this.plans.get(id)
+    signal.throwIfAborted()
+    if (!plan || Date.now() - plan.at >= 600_000) {
+      throw new Error('memory: invalid, cancelled or consumed owner plan')
+    }
+    const combinedSignal = AbortSignal.any([signal, plan.signal])
+    combinedSignal.throwIfAborted()
+    const validatePlan = (): void => {
+      if (this.plans.get(id) !== plan) throw new Error('memory: invalid, cancelled or consumed owner plan')
+      plan.validateRelations()
+      if (Date.now() - plan.at >= 600_000) throw new Error('memory: 预览已到期，请重新预览。')
+      if (plan.expected.records.some(r =>
+        r.status === 'active'
+        && r.expiresAt !== undefined
+        && Date.parse(r.expiresAt) > plan.at
+        && Date.parse(r.expiresAt) <= Date.now(),
+      )) {
+        throw new Error('memory: 内容已变化，请重新预览。')
+      }
+    }
+    const consume = (): void => {
+      validatePlan()
+      this.cancel(id)
+    }
+    const check = (document: MemoryDocument): void => {
+      validatePlan()
+      if (!isDeepStrictEqual(stripUsage(document), stripUsage(plan.expected))) {
+        throw new Error('memory: 内容已变化，请重新预览。')
+      }
+    }
+    return { plan, combinedSignal, consume, check }
+  }
+
+  /** Cancel every registered plan and detach all abort listeners on store close. */
+  clearAll(): void {
+    for (const id of [...this.plans.keys()]) this.cancel(id)
+  }
+}
+
+/** Execute preview-confirmed local markdown card edit diffs with >50% bulk-delete fuse and secret refusal. */
+export async function executeLocalCardEdits(params: {
+  readonly memories: MemoryDocument
+  readonly diffs: readonly MemoryCardEditDiff[]
+  readonly forget: (id: MemoryId) => Promise<void>
+  readonly updateText: (id: MemoryId, newText: string) => Promise<void>
+}): Promise<{ readonly updated: number; readonly deleted: number; readonly skipped: number }> {
+  const { memories, diffs, forget, updateText } = params
+  const active = memoryValidity(memories)
+  const totalActive = memories.records.filter(row => active(row.id)).length
+  const pendingDeletes = diffs.filter(d => d.kind === 'deleted' && d.blockedReason === undefined)
+  if (totalActive >= 4 && pendingDeletes.length / totalActive > 0.5) {
+    throw new Error('memory: 触发防误删熔断（批量删除超过 50%），已拒绝提交。')
+  }
+  let updated = 0
+  let deleted = 0
+  let skipped = 0
+  for (const diff of diffs) {
+    if (diff.blockedReason !== undefined) {
+      skipped += 1
+      continue
+    }
+    switch (diff.kind) {
+      case 'deleted': {
+        try {
+          await forget(diff.id)
+          deleted += 1
+        } catch {
+          skipped += 1
+        }
+        break
+      }
+      case 'modified': {
+        if (diff.newText !== undefined) {
+          try {
+            refuseSecrets(diff.newText)
+            await updateText(diff.id, diff.newText)
+            updated += 1
+          } catch {
+            skipped += 1
+          }
+        }
+        break
+      }
+    }
+  }
+  return { updated, deleted, skipped }
+}
+
+/** Execute a deterministic {@link SubagentSettlementPlan} with conflict fallback and poison-pill isolation. */
+export async function executeSubagentSettlementPlan(params: {
+  readonly plan: SubagentSettlementPlan
+  readonly signal?: AbortSignal
+  readonly proposeDraft: (entry: SubagentSettlementEntry, reasonOverride?: MemoryDraft['draftReason']) => Promise<MemoryDraft>
+  readonly commitDirect: (entry: SubagentSettlementEntry) => Promise<MemoryWriteResult>
+  readonly markStatus: (proposalId: string, status: 'settled' | 'abstained' | 'rejected') => void
+}): Promise<{ readonly committed: MemoryRecord[]; readonly drafts: MemoryDraft[]; readonly abstained: number }> {
+  const { plan, signal, proposeDraft, commitDirect, markStatus } = params
+  for (const rejectedId of plan.rejectedIds) {
+    markStatus(rejectedId, 'rejected')
+  }
+  const committed: MemoryRecord[] = []
+  const drafts: MemoryDraft[] = []
+  let abstained = 0
+
+  for (const entry of plan.entries) {
+    try {
+      if (entry.requiresReview) {
+        const draft = await proposeDraft(entry)
+        drafts.push(draft)
+        if (entry.isSiblingConflict) abstained += 1
+        for (const proposalId of entry.proposalIds) {
+          markStatus(proposalId, entry.isSiblingConflict ? 'abstained' : 'settled')
+        }
+      } else {
+        const written = await commitDirect(entry)
+        if (written.state === 'active' && written.record !== undefined) committed.push(written.record)
+        else if (written.draft !== undefined) drafts.push(written.draft)
+        for (const proposalId of entry.proposalIds) {
+          markStatus(proposalId, 'settled')
+        }
+      }
+    } catch (err) {
+      if (signal?.aborted) throw err
+      let effectiveMsg = err instanceof Error ? err.message : String(err)
+      if (!entry.requiresReview && /(?:存在冲突|演化目标)/u.test(effectiveMsg)) {
+        try {
+          const conflictDraft = await proposeDraft(entry, 'concurrent-conflict')
+          drafts.push(conflictDraft)
+          abstained += 1
+          for (const proposalId of entry.proposalIds) {
+            markStatus(proposalId, 'abstained')
+          }
+          continue
+        } catch (fallbackErr) {
+          if (signal?.aborted) throw fallbackErr
+          effectiveMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr)
+        }
+      }
+      if (/(?:pending draft limit reached|EBUSY|EAGAIN|lock|timeout|timed out)/iu.test(effectiveMsg)) {
+        // 瞬态容量或文件锁超时保留 pending 等待后续重试，不永久丢弃合法提案。
+        continue
+      }
+      // 单条确定性校验失败毒丸提案隔离标 rejected，绝不阻塞同批后续合法提案。
+      for (const proposalId of entry.proposalIds) {
+        markStatus(proposalId, 'rejected')
+      }
+    }
+  }
+  return { committed, drafts, abstained }
 }

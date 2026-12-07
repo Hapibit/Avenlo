@@ -5,7 +5,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type React from 'react'
 import { useDeferredValue, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
-import { Button, IconChevronDownOutlineRegular, IconRefreshOutlineRegular, Menu, Tag, useAnchoredPosition, useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, IconChevronDownOutlineRegular, IconRefreshOutlineRegular, Menu, Modal, Tag, useAnchoredPosition, useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { MemoryDraft, MemoryId, MemoryRecord } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { CompanionStyle, GrowthId } from '@deepseek-ai/dsh-avenlo-companion/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
@@ -28,8 +28,19 @@ import { defaultScopeKind, needsSensitiveConfirmation } from '@deepseek-ai/dsh-a
 import { CompanionSettings, personaBaseOf, samePersonaIdentity, samePersonaStyle } from './CompanionSettings.tsx'
 import { CompanionLifeHero } from './CompanionLifeHero.tsx'
 import { CompanionPromises } from './CompanionPromises.tsx'
-import { formatFriendlyMemoryError, isImeComposing, downloadTextFile } from './ui-helpers.ts'
-import { buildMemoryBackupFilename, exportMemoriesToMarkdown, type MemoryExportLabels } from './memory-export.ts'
+import { formatFriendlyMemoryError, isImeComposing, downloadTextFile, readUploadedTextFile } from './ui-helpers.ts'
+import {
+  MAX_MEMORY_BACKUP_BYTES,
+  buildMemoryBackupFilename,
+  buildMemoryJsonBackupFilename,
+  deduplicateImportedMemories,
+  exportMemoriesToJson,
+  exportMemoriesToMarkdown,
+  parseMemoryBackupJson,
+  type ImportedMemoryCandidate,
+  type MemoryBackupParseErrorCode,
+  type MemoryExportLabels,
+} from './memory-export.ts'
 import { PersonalTodos } from './PersonalTodos.tsx'
 import { CompanionLifestyle } from './CompanionLifestyle.tsx'
 import { HomeTabs } from './HomeCard.tsx'
@@ -153,6 +164,14 @@ const SCOPE_FILTER_LABELS: Record<MemoryOwnerFilter, MemoryKey> = {
 const HISTORY_STATUS_LABELS: Record<NonNullable<MemoryOwnerQuery['historyStatus']>, MemoryKey> = {
   all: 'filterAll', active: 'statusActive', superseded: 'statusSuperseded', deleted: 'statusDeleted', invalidated: 'statusInvalidated', expired: 'statusExpired', needs_reverify: 'statusNeedsReverify', stale_suspect: 'statusStaleSuspect',
 }
+const MEMORY_IMPORT_ERROR_KEYS: Readonly<Record<MemoryBackupParseErrorCode, MemoryKey>> = {
+  'too-large': 'memoryImportErrorTooLarge',
+  'invalid-json': 'memoryImportErrorInvalidJson',
+  'unsupported-version': 'memoryImportErrorUnsupportedVersion',
+  'invalid-items': 'memoryImportErrorInvalidItems',
+  'too-many-items': 'memoryImportErrorTooManyItems',
+}
+const MEMORY_IMPORT_PREVIEW_CAP = 20
 
 /** Distinguish an empty filtered result from an empty library and offer the shared reset. */
 function FilteredEmpty({ t, onClear }: { t: MemoryEntryProps['t']; onClear: () => void }) {
@@ -246,10 +265,26 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   const [escalationRevision, setEscalationRevision] = useState(0)
   const [ackingEscalations, setAckingEscalations] = useState<ReadonlySet<string>>(() => new Set())
   const escalationAckControllers = useRef<Set<AbortController>>(new Set())
-  useEffect(() => () => {
-    if (refreshTimer.current !== null) window.clearTimeout(refreshTimer.current)
-    for (const controller of escalationAckControllers.current) controller.abort()
-    escalationAckControllers.current.clear()
+  const memoryImportInputRef = useRef<HTMLInputElement | null>(null)
+  const mountedRef = useRef(true)
+  const [importPreview, setImportPreview] = useState<{
+    readonly filename: string
+    readonly unique: readonly ImportedMemoryCandidate[]
+    readonly duplicateCount: number
+    readonly skippedInvalidCount: number
+  } | null>(null)
+  const [importReceipt, setImportReceipt] = useState<{
+    readonly imported: number
+    readonly drafts: number
+  } | null>(null)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (refreshTimer.current !== null) window.clearTimeout(refreshTimer.current)
+      for (const controller of escalationAckControllers.current) controller.abort()
+      escalationAckControllers.current.clear()
+    }
   }, [])
   const triggerRefresh = (): void => {
     setRevision(value => value + 1)
@@ -293,6 +328,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
     if (data === undefined || exportableRecords.length === 0) return
     setActionFailed(null)
     setFeedback(null)
+    setImportReceipt(null)
     try {
       const labels: MemoryExportLabels = {
         title: t('memoryBackupTitle'),
@@ -332,11 +368,68 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
       })
     }
   }
+  const exportMemoriesJsonBackup = (): void => {
+    if (data === undefined || exportableRecords.length === 0) return
+    setActionFailed(null)
+    setFeedback(null)
+    setImportReceipt(null)
+    try {
+      const json = exportMemoriesToJson(exportableRecords, {
+        ...(data.preferences === undefined ? {} : { preferences: data.preferences }),
+      })
+      downloadTextFile(buildMemoryJsonBackupFilename(), json, 'application/json;charset=utf-8')
+      setFeedback('memoryJsonExported')
+    } catch (error) {
+      const failureKey: MemoryKey = 'memoryExportFailed'
+      setActionFailed({
+        title: failureKey,
+        detail: formatFriendlyMemoryError(error, t(failureKey)),
+      })
+    }
+  }
+  const handleImportMemoryFile = async (event: React.ChangeEvent<HTMLInputElement>): Promise<void> => {
+    const input = event.currentTarget
+    const file = input.files?.[0]
+    input.value = ''
+    if (file === undefined) return
+    const importFailureKey: MemoryKey = 'memoryImportFailed'
+    setActionFailed(null)
+    setFeedback(null)
+    setImportReceipt(null)
+    if (file.size > MAX_MEMORY_BACKUP_BYTES) {
+      setActionFailed({ title: importFailureKey, detail: t('memoryImportErrorTooLarge') })
+      return
+    }
+    let rawText: string
+    try {
+      rawText = await readUploadedTextFile(file)
+    } catch {
+      if (!mountedRef.current) return
+      setActionFailed({ title: importFailureKey, detail: t('memoryImportErrorReadFailed') })
+      return
+    }
+    if (!mountedRef.current) return
+    const parsed = parseMemoryBackupJson(rawText)
+    if (!parsed.ok) {
+      setActionFailed({
+        title: importFailureKey,
+        detail: t(MEMORY_IMPORT_ERROR_KEYS[parsed.errorCode]),
+      })
+      return
+    }
+    const { unique, duplicates } = deduplicateImportedMemories(parsed.items, exportableRecords)
+    setImportPreview({
+      filename: file.name,
+      unique,
+      duplicateCount: duplicates.length,
+      skippedInvalidCount: parsed.skippedCount,
+    })
+  }
   const [externalPosition, setExternalPosition] = useState<CSSProperties | null>(null)
   const [memoryOnlyPopover, setMemoryOnlyPopover] = useState(false)
   const lastDismissedAt = useRef(0)
   const position = useAnchoredPosition({ open: open && !page, anchorRef: triggerRef, panelRef, side: 'bottom', gap: 5, margin: 16 })
-  useDismissOnOutsidePointer(rootRef, open && !page, (next) => {
+  useDismissOnOutsidePointer(rootRef, open && !page && importPreview === null, (next) => {
     if (!next) {
       lastDismissedAt.current = Date.now()
       setExternalPosition(null)
@@ -497,7 +590,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
     writeCompanionDrafts(companionDrafts)
   }, [data, companionDrafts])
   useEffect(() => {
-    if (page || !open) return
+    if (page || !open || importPreview !== null) return
     const node = panelRef.current
     if (node === null) return
     const onEscape = (event: KeyboardEvent) => {
@@ -506,7 +599,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
     }
     node.addEventListener('keydown', onEscape)
     return () => { node.removeEventListener('keydown', onEscape) }
-  }, [open, page])
+  }, [open, page, importPreview])
 
   const edit = (record: MemoryRecord) => {
     setDrafts((current) => {
@@ -531,7 +624,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
     const controller = new AbortController()
     action.current = controller
     setBusy(true)
-    setActionFailed(null); setFeedback(null)
+    setActionFailed(null); setFeedback(null); setImportReceipt(null)
     if (question) setQuestionHidden(true)
     try {
       const result = await operation(controller.signal)
@@ -547,6 +640,59 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
       if (action.current === controller) action.current = null
     }
     return undefined
+  }
+  const confirmImportMemories = (): void => {
+    if (importPreview === null || importPreview.unique.length === 0 || !ready) return
+    const candidates = importPreview.unique
+    setImportPreview(null)
+    const needsQuestion = !owner && candidates.some(
+      item => needsSensitiveConfirmation(item.body)
+        || (item.scopeKind === 'global' && defaultScopeKind(item.body) !== 'global'),
+    )
+    void perform(async (signal) => {
+      const isAborted = (): boolean => signal.aborted
+      let imported = 0
+      let draftsSaved = 0
+      let cancelled = 0
+      let failed = 0
+      let firstError: unknown
+      for (const item of candidates) {
+        if (isAborted()) break
+        try {
+          const result = await remember(item.body, item.category, item.scopeKind, undefined, signal)
+          if (isAborted()) break
+          if (result.cancelled) {
+            cancelled += 1
+          } else if (result.state === 'draft') {
+            draftsSaved += 1
+          } else {
+            imported += 1
+          }
+        } catch (error) {
+          if (isAborted()) throw error
+          failed += 1
+          if (firstError === undefined) firstError = error
+        }
+      }
+      if (isAborted()) return { cancelled: true }
+      if (imported === 0 && draftsSaved === 0 && failed > 0) {
+        throw firstError
+      }
+      if (imported === 0 && draftsSaved === 0 && cancelled > 0) {
+        return { cancelled: true }
+      }
+      if (failed > 0) {
+        const partialFailureKey: MemoryKey = 'memoryImportPartialFailed'
+        setActionFailed({
+          title: partialFailureKey,
+          detail: formatFriendlyMemoryError(firstError, t('memoryImportFailed')),
+        })
+      }
+      setImportReceipt({ imported, drafts: draftsSaved })
+      return {
+        feedbackKey: draftsSaved > 0 && imported === 0 ? 'draftSaved' : 'memoryImported',
+      }
+    }, 'memoryImported', needsQuestion, 'memoryImportFailed')
   }
   const hidden: CSSProperties = { visibility: 'hidden', left: 0, top: 0 }
   const heading = page && (hasCompanion || data === undefined) ? t('companionNavigation') : t('title')
@@ -633,7 +779,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
         </header>
         <div className={css.homeNavBar}>
           <div className={css.homeNavInner}>
-            <HomeTabs className={css.studioTabs} label={t('title')} value={tab} onChange={(value) => { setTab(value); setFeedback(null); setActionFailed(null); setSourceMenuOpen(false) }} items={[
+            <HomeTabs className={css.studioTabs} label={t('title')} value={tab} onChange={(value) => { setTab(value); setFeedback(null); setImportReceipt(null); setActionFailed(null); setSourceMenuOpen(false) }} items={[
               { value: 'current', label: t('currentTab'), id: `${tabId}-current`, panelId: `${tabId}-current-panel` },
               { value: 'history', label: t('historyTab'), id: `${tabId}-history`, panelId: `${tabId}-history-panel` },
               ...hasCompanion ? [{ value: 'companion' as const, label: t('companionTab'), id: `${tabId}-companion`, panelId: `${tabId}-companion-panel` }] : [],
@@ -653,7 +799,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
             <Button size="sm" variant="outline" onClick={() => { setRequestedOpen(false); setMemoryOnlyPopover(false); triggerRef.current?.focus() }}>{t('close')}</Button>
           </div>
         </div>
-        <HomeTabs className={css.compactTabs} label={t('title')} value={tab} onChange={(value) => { setTab(value); setFeedback(null); setActionFailed(null); setSourceMenuOpen(false) }} items={[
+        <HomeTabs className={css.compactTabs} label={t('title')} value={tab} onChange={(value) => { setTab(value); setFeedback(null); setImportReceipt(null); setActionFailed(null); setSourceMenuOpen(false) }} items={[
           { value: 'current', label: t('currentTab'), id: `${tabId}-current`, panelId: `${tabId}-current-panel` },
           { value: 'history', label: t('historyTab'), id: `${tabId}-history`, panelId: `${tabId}-history-panel` },
           ...!memoryOnlyPopover && hasCompanion ? [{ value: 'companion' as const, label: t('companionTab'), id: `${tabId}-companion`, panelId: `${tabId}-companion-panel` }] : [],
@@ -695,6 +841,35 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
             >
               {t('memoryExportAction')}
             </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              className={css.reviewButton}
+              title={t('memoryExportJsonHint')}
+              disabled={!ready || exportableRecords.length === 0}
+              onClick={exportMemoriesJsonBackup}
+            >
+              {t('memoryExportJsonAction')}
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              className={css.reviewButton}
+              title={t('memoryImportHint')}
+              disabled={!ready}
+              onClick={() => { memoryImportInputRef.current?.click() }}
+            >
+              {t('memoryImportAction')}
+            </Button>
+            <input
+              ref={memoryImportInputRef}
+              className={css.hiddenFileInput}
+              type="file"
+              accept=".json,application/json"
+              tabIndex={-1}
+              aria-label={t('memoryImportInputAria')}
+              onChange={(event) => { void handleImportMemoryFile(event) }}
+            />
           </div>
           <div className={css.filterRow}>
             <span className={css.filterLabel}>{t('filterCategory')}</span>
@@ -724,7 +899,15 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
           </div>
         </div>}
 
-        {feedback && <p className={css.feedback} role="status">{t(feedback)}</p>}
+        {feedback && (
+          <p className={css.feedback} role="status">
+            {feedback === 'memoryImported' && importReceipt !== null
+              ? importReceipt.drafts > 0
+                ? t('memoryImportedSummary', { imported: importReceipt.imported, drafts: importReceipt.drafts })
+                : t('memoryImportedCount', { count: importReceipt.imported })
+              : t(feedback)}
+          </p>
+        )}
         {resource.status === 'failed' && <p className={css.alert} role="alert"><span>{t('failed')}</span> <button type="button" className={css.inlineActionButton} onClick={() => { setRevision(value => value + 1) }}>{t('retry')}</button></p>}
         {data?.memoryError !== undefined && (tab === 'current' || tab === 'history') && (
           <p className={css.alert} role="alert">
@@ -1173,6 +1356,75 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
         {page && owner && <div hidden={tab !== 'todo'} role="tabpanel" id={`${tabId}-todo-panel`} aria-labelledby={`${tabId}-todo`}><PersonalTodos active={tab === 'todo'} t={t} refreshKey={revision}
           {...props.todoActions === undefined ? {} : { actions: props.todoActions }} /><CompanionPromises active={tab === 'todo'} useResource={useResource} t={t} companionActions={companionActions} /></div>}
         {!owner && <p className={css.hint}>{t('hint')}</p>}
+        <Modal
+          open={importPreview !== null}
+          title={t('memoryImportModalTitle')}
+          closeLabel={t('close')}
+          description={importPreview === null ? '' : t('memoryImportModalDesc', { file: importPreview.filename })}
+          className={css.confirmModal ?? ''}
+          onClose={() => { if (!busy) setImportPreview(null) }}
+          footer={<>
+            <Button data-modal-autofocus disabled={busy} onClick={() => { setImportPreview(null) }}>
+              {t('cancelSettings')}
+            </Button>
+            <Button
+              variant="primary"
+              disabled={!ready || importPreview === null || importPreview.unique.length === 0}
+              onClick={confirmImportMemories}
+            >
+              {t('memoryImportConfirmAction', { count: importPreview?.unique.length ?? 0 })}
+            </Button>
+          </>}
+        >
+          {importPreview !== null && (() => {
+            const sensitiveCount = importPreview.unique.filter(item => needsSensitiveConfirmation(item.body)).length
+            const previewItems = importPreview.unique.slice(0, MEMORY_IMPORT_PREVIEW_CAP)
+            const hiddenCount = importPreview.unique.length - previewItems.length
+            return (
+              <div className={css.importPreviewBody}>
+                <p className={css.importSummaryLine}>
+                  {t('memoryImportSummaryCounts', {
+                    count: importPreview.unique.length,
+                    duplicates: importPreview.duplicateCount,
+                  })}
+                </p>
+                {importPreview.skippedInvalidCount > 0 && (
+                  <p className={css.importHintLine}>
+                    {t('memoryImportSkippedInvalid', { count: importPreview.skippedInvalidCount })}
+                  </p>
+                )}
+                {sensitiveCount > 0 && (
+                  <p className={css.alert} role="note">
+                    {t('memoryImportSensitiveNotice', { count: sensitiveCount })}
+                  </p>
+                )}
+                {importPreview.unique.length === 0 ? (
+                  <p className={css.muted}>{t('memoryImportNothingNew')}</p>
+                ) : (
+                  <>
+                    <ul className={`${css.list} ${css.importPreviewList}`} aria-label={t('memoryImportPreviewListLabel')}>
+                      {previewItems.map((item, idx) => (
+                        <li key={`${String(idx)}-${item.category}-${item.scopeKind}`} className={css.importPreviewItem}>
+                          <div className={css.importPreviewMeta}>
+                            <Tag>{t(item.category)}</Tag>
+                            <Tag>{t(item.scopeKind)}</Tag>
+                            {needsSensitiveConfirmation(item.body) && (
+                              <Tag tone="warning">{t('memoryImportSensitiveTag')}</Tag>
+                            )}
+                          </div>
+                          <p className={css.importPreviewText}>{item.body}</p>
+                        </li>
+                      ))}
+                    </ul>
+                    {hiddenCount > 0 && (
+                      <p className={css.importHintLine}>{t('memoryImportMoreItems', { count: hiddenCount })}</p>
+                    )}
+                  </>
+                )}
+              </div>
+            )
+          })()}
+        </Modal>
       </div>
     </>
   ) : null

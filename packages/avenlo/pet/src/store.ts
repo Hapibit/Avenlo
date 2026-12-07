@@ -1,34 +1,24 @@
 /** 唯一桌宠拥有者；format2集合与候选切形各有提交时刻。 */
 import { randomUUID } from 'node:crypto'
-import { readFileSync, watch, type FSWatcher } from 'node:fs'
-import { mkdir, readFile } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, join } from 'node:path'
-import { setTimeout as wait } from 'node:timers/promises'
-import { isDeepStrictEqual } from 'node:util'
+import { readFileSync } from 'node:fs'
+import { mkdir } from 'node:fs/promises'
+import { dirname, isAbsolute, join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { brandString } from '@deepseek-ai/dsh-brand'
 import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import type { Session, SessionEvent, UserMessage } from '@deepseek-ai/dsh-session'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { PetAssets } from './assets.ts'
-import { PlaybackStore } from './playback.ts'
 import { resolveLimits } from './config.ts'
 import {
-  applyMoodLabel as sanitizeMoodLabel,
   automaticWhisperSettings,
-  buildStartupGreeting,
-  desktopInteractionSettings,
-  object,
   parseState,
   pruneSurfacedDigestIds,
-  startupGreetingSettings,
   text,
   updateState,
 } from './state.ts'
 import { AutomaticWhisperLease } from './automatic-whisper-lease.ts'
-import { MEME_DESCRIPTIONS } from './meme-descriptions.ts'
 import type { PetState } from './state.ts'
-import { backupFormat1, initialCollection, LEGACY_PET_ID, parseCollection, parsePetId } from './collection.ts'
+import { LEGACY_PET_ID, parseCollection, parsePetId } from './collection.ts'
 import type { PetCollectionRead, PetCollectionState } from './collection.ts'
 import type { ValidatedAppearance } from './appearance.ts'
 import type {
@@ -37,151 +27,79 @@ import type {
   PetUpdate, PetVibePreset, PetView, PetWhisperView, PlaybackOutcome, PlaybackRecord, PlaybackReport,
 } from './types.ts'
 import {
-  BLOCKED_CHAT_REPLY_TEXT,
   assertPetCollectionBudget,
   assertPetViewBudget,
   assertPetWriteBudget,
   buildCollectionSummary,
-  buildPetCatalog,
-  extractAssistantTextFromBlocks,
-  extractPetChatReplyText,
-  extractWhisperAssistantOutput,
-  fitPetWorkBudget,
-  hasAsciiControl,
-  isValidWhisperOutputText,
   mergeProactiveProfile,
-  normalizeSilentNoticePayload,
   projectPublicAppearance,
-  pushBoundedWhisperLine,
-  resolveChatTurnEndReplyText,
-  sliceRecentWhisperLines,
   validateProactiveSettingsPatch,
   type PetSilentNoticeOptions,
   type ProactiveSettingsPatch,
 } from './store-text-helpers.ts'
-import { arbitrateWork, arbitrateWorkSessions, WORK_TERMINAL_KEEP_MS, type PetWorkEntry, type PetWorkState } from './work.ts'
-import { hasRecentWhisper, isRepeatedWhisper, parseWhisperOutput } from './whisper-output.ts'
+import {
+  PetChatStateTracker,
+  PetWhisperCoordinator,
+  type PetSilentNoticeEvent,
+} from './store-whisper-chat.ts'
+import {
+  PetFileWatcher,
+  PetWorkTracker,
+  applyExternalReconcile,
+  applyRuntimeMoodLabel,
+  applyStartupGreetingIfEligible,
+  assertImportAppearanceCandidateBudget,
+  buildGrowthTransitionState,
+  buildNextSurfacedDigestState,
+  claimRuntimeUserInteraction,
+  collectionReferencesAppearance,
+  createPetRuntime,
+  dispatchRuntimePlayback,
+  isRuntimeUserSleeping,
+  isTransientReadError,
+  loadOrInitializeCollectionOnDisk,
+  prepareExternalReconcile,
+  projectCachedCollectionView,
+  projectCachedDesktopInteraction,
+  projectCandidateView,
+  projectCatalogForRuntime,
+  projectRuntimeView,
+  readStateBytesWithRetry,
+  recordRuntimePetInteraction,
+  replacePending,
+  reportRuntimePlayback,
+  resolveCollectionTargetPetId,
+  resolveOptionalRuntimePetId,
+  stageAddedPetCollection,
+  stageRemovedPetCollection,
+  teardownRemovedRuntime,
+  type Pending,
+  type PetRuntime,
+} from './store-runtime-views.ts'
+import type { PetWorkState } from './work.ts'
 
 export { extractPetChatReplyText } from './store-text-helpers.ts'
-
-/** 以已验证的常驻形象登记阶段 1，保留独立的成长开关与形象修订。 */
-function initializeStandingStage(state: PetState, appearance: Pick<ValidatedAppearance, 'id' | 'version'>): PetState {
-  const stage = { id: 'stage-1', label: '阶段 1', appearanceId: appearance.id, appearanceVersion: appearance.version }
-  return { ...state, growth: { ...state.growth, stages: [stage], currentStageId: stage.id } }
-}
+export { PET_OWNER_SESSION } from './store-whisper-chat.ts'
 
 const PET_WRITER_WAIT_MS = 10_000
-
-function provisionBuiltin(state: PetState, appearance: ValidatedAppearance): PetState {
-  return initializeStandingStage(updateState(state, {
-    appearance: { id: appearance.id, version: appearance.version }, enabled: true,
-  }), appearance)
-}
-
-interface Pending {
-  requestId: string
-  expected: number
-  next: PetState & { appearance: NonNullable<PetState['appearance']> }
-  appearance: ValidatedAppearance
-  origin: 'growth' | 'appearance'
-  phase: 'prepared' | 'committing'
-  revoked: boolean
-  releaseAsset(): void
-}
-function replacePending(runtime: PetRuntime, next?: Pending): void {
-  const previous = runtime.pending
-  runtime.pending = next
-  previous?.releaseAsset()
-}
-
-interface WhisperRequest {
-  token: symbol
-  agent: Agent
-  session: Session
-  requestId: string
-  message: UserMessage
-  expiresAt: number
-  generation: number
-  turn?: number
-  lastEventSeq?: number
-  turnState?: { turn: number; inputs: number; matches: boolean; output?: string }
-  imageName?: string
-  result?: PetWhisperView
-  controller?: AbortController
-  timer?: ReturnType<typeof setTimeout>
-}
-interface ChatSessionState {
-  lastSeq?: number
-  pendingRequestIds: string[]
-  activeTurn?: {
-    turn: number
-    requestIds: string[]
-    assistantText?: string
-  } | undefined
-}
-
-interface PetRuntime {
-  state: PetState
-  appearance: ValidatedAppearance | null
-  pending: Pending | undefined
-  command: PlaybackRecord | null
-  generation: number
-  ready: boolean
-  moodLabel?: string | undefined
-  userSleeping?: boolean | undefined
-  lastInteractionAt?: number | undefined
-  lastInteractionKind?: string | undefined
-  userInteraction?: { generation: number; sleepOrdinal: number; gestureOrdinal: number; feedingPlayback?: string }
-  writing: boolean
-  whisper: WhisperRequest | undefined
-  notice?: { result: PetWhisperView; expiresAt: number; timer?: ReturnType<typeof setTimeout> | undefined } | undefined
-  lastWhisperBySession: WeakMap<Session, string>
-  playback: PlaybackStore
-  observers: Set<() => void>
-}
 const terminal = ['ended', 'failed', 'cancelled'] as const
-const watcherRetryMs = [100, 250, 500] as const
-const watcherPollMs = 5000
-const stateReadRetryMs = [25, 50, 100] as const
-const transientReadErrors = new Set(['EACCES', 'EAGAIN', 'EBUSY', 'EMFILE', 'ENFILE', 'ENOENT', 'EPERM'])
-/** 本地点击/轮换动作不归属任何会话；工具动作仍携带调用它的真实根会话。 */
-export const PET_OWNER_SESSION = brandString<SessionId>('avenlo-pet-owner')
 
 /** 一个 Host 对应一个 Store；上一有效形态只在实际解码确认后替换，并维护桌宠运行时状态、动作队列与持久化存储。 */
 export class PetStore {
   private readonly runtimes = new Map<PetId, PetRuntime>()
   private readonly startupGreetedPets = new Set<PetId>()
-  private readonly recentWhispers: string[] = []
-  private readonly recentWhispersBySession = new WeakMap<Session, string[]>()
   private readonly greetingCursorByPet = new Map<PetId, number>()
-  private readonly chatSessions = new Map<string, ChatSessionState>()
-  private readonly trackedChatInputs = new Map<string, { sessionId: SessionId; createdAt: number }>()
-  private readonly emittedChatReplies = new Set<string>()
-  private readonly chatReplyObservers = new Set<(reply: PetChatReplyView) => void>()
-  private readonly verifiedPetMessages = new Map<
-    string,
-    Map<string, { readonly requestId: string; readonly text: string; readonly at: number }>
-  >()
-  private readonly silentNoticeObservers = new Set<(notice: {
-    readonly petId: PetId
-    readonly sessionId: SessionId
-    readonly text: string
-    readonly at: number
-    readonly noticeId?: string
-  }) => void>()
+  private readonly whispers: PetWhisperCoordinator<PetRuntime>
+  private readonly chatState: PetChatStateTracker
+  private readonly workTracker: PetWorkTracker
+  private readonly fileWatcher: PetFileWatcher
   private disposed = false
   private closing = false
   private closeTask: Promise<void> | undefined
-  private readonly work = new Map<string, PetWorkEntry>()
-  private readonly workHasTodoTask = new Set<string>()
-  private workExpiryTimer: ReturnType<typeof setTimeout> | undefined
   private readonly observers = new Set<() => void>()
   private readonly operations = new Set<Promise<unknown>>()
   private readonly assets: PetAssets
   private readonly syncAbort = new AbortController()
-  private watcher: FSWatcher | undefined
-  private watcherTimer: ReturnType<typeof setTimeout> | undefined
-  private watcherRetries = 0
   private refreshTask: Promise<void> | undefined
   private refreshAgain = false
   private refreshFailure: Error | undefined
@@ -196,32 +114,39 @@ export class PetStore {
     this.limits = limits
     this.persistedBytes = Buffer.from(persistedBytes)
     this.assets = new PetAssets(join(dirname(path), 'assets'), limits)
+    const isActive = (): boolean => !this.disposed && !this.closing
+    const assertLive = (): void => { this.live() }
+    this.whispers = new PetWhisperCoordinator<PetRuntime>({
+      isActive,
+      assertLive,
+      getRuntime: petId => this.runtime(petId),
+      peekRuntime: petId => this.runtimes.get(petId),
+      entries: () => this.runtimes.entries(),
+      values: () => this.runtimes.values(),
+      onWhisperChanged: runtime => { this.changedWhisper(runtime) },
+      scheduleDeferredRemoval: (run) => {
+        const task = Promise.resolve().then(run)
+        this.operations.add(task)
+        void task.catch((error: unknown) => { process.emitWarning(`pet: queued whisper could not be removed: ${String(error)}`) })
+          .finally(() => { this.operations.delete(task) })
+      },
+    })
+    this.chatState = new PetChatStateTracker({ isActive, assertLive })
+    this.workTracker = new PetWorkTracker({
+      isActive,
+      assertLive,
+      onWorkChanged: () => { this.changedWork() },
+    })
+    this.fileWatcher = new PetFileWatcher(path, isActive, () => { this.requestRefresh() })
     for (const [key, state] of Object.entries(collection.pets)) {
       const id = parsePetId(key), appearance = appearances.get(id)
       if (appearance === undefined) throw new Error('pet: missing loaded appearance')
-      this.runtimes.set(id, this.createRuntime(state, appearance))
+      this.runtimes.set(id, createPetRuntime(state, appearance, this.limits))
     }
     this.assertCollectionBudget(collection)
     for (const runtime of this.runtimes.values()) this.assertBudget(this.runtimeView(runtime))
   }
-  private createRuntime(state: PetState, appearance: ValidatedAppearance | null): PetRuntime {
-    return { state, appearance, pending: undefined, command: null, generation: 1, ready: false, writing: false, whisper: undefined,
-      lastWhisperBySession: new WeakMap(),
-      playback: new PlaybackStore({ now: Date.now, keepMs: this.limits.playbackKeepMs, maxRecords: this.limits.maxPlaybackRecords }),
-      observers: new Set() }
-  }
-  private static async loadAppearances(collection: PetCollectionState, assets: PetAssets): Promise<Map<PetId, ValidatedAppearance | null>> {
-    const loaded = new Map<string, ValidatedAppearance>(), result = new Map<PetId, ValidatedAppearance | null>()
-    for (const [key, state] of Object.entries(collection.pets)) {
-      const id = parsePetId(key), selected = state.appearance
-      if (selected === null) { result.set(id, null); continue }
-      const cacheKey = JSON.stringify([selected.id, selected.version])
-      let appearance = loaded.get(cacheKey)
-      if (appearance === undefined) { appearance = await assets.load(selected.id, selected.version); loaded.set(cacheKey, appearance) }
-      result.set(id, appearance)
-    }
-    return result
-  }
+
   /**
    * Open the local pet collection while preserving existing durable settings.
    * @param path 产品拥有者的绝对pet.json路径。
@@ -235,118 +160,30 @@ export class PetStore {
     const assets = new PetAssets(join(dirname(path), 'assets'), limits)
     const provisionAbort = new AbortController()
     const opened = await withFileLock(path, async () => {
-      let raw: Buffer
-      try { raw = await readFile(path) } catch (error) {
-        if (!(typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT')) throw error
-        const initial = initialCollection()
-        let defaultAppearance: ValidatedAppearance | null = null
-        if (config.autoProvisionBuiltin === true) {
-          defaultAppearance = await assets.installBuiltin(provisionAbort.signal)
-          const seedPet = initial.state.pets[LEGACY_PET_ID]
-          if (seedPet !== undefined) {
-            initial.state.pets[LEGACY_PET_ID] = provisionBuiltin(seedPet, defaultAppearance)
-          }
-        }
-        const bytes = Buffer.from(JSON.stringify(initial.state) + '\n')
-        const store = new PetStore(path, initial.state, limits, new Map([[LEGACY_PET_ID, defaultAppearance]]), bytes)
-        await writeFileAtomic(path, bytes, { mode: 0o600, dirMode: 0o700 })
-        return store
-      }
-      const decoded: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw))
-      const input = object(decoded)
-      const migrated = input.format === 1
-      const collection = migrated
-        ? parseCollection({ format: 2, revision: 0, pets: { [LEGACY_PET_ID]: input } }, limits)
-        : parseCollection(decoded, limits)
-      const petKeys = Object.keys(collection.state.pets)
-      const seedPet = collection.state.pets[LEGACY_PET_ID]
-      const untouchedDefault = config.autoProvisionBuiltin === true
-        && collection.state.revision === 0
-        && petKeys.length === 1
-        && petKeys[0] === LEGACY_PET_ID
-        && seedPet?.revision === 0
-        && seedPet.growth.stages.length === 0
-      if (untouchedDefault && seedPet.appearance === null && !seedPet.enabled) {
-        const builtin = await assets.installBuiltin(provisionAbort.signal)
-        collection.state.pets[LEGACY_PET_ID] = provisionBuiltin(seedPet, builtin)
-        const provisionedBytes = Buffer.from(JSON.stringify(collection.state) + '\n')
-        const store = new PetStore(path, collection.state, limits, new Map([[LEGACY_PET_ID, builtin]]), provisionedBytes)
-        if (migrated) await backupFormat1(path, raw)
-        await writeFileAtomic(path, provisionedBytes, { mode: 0o600, dirMode: 0o700 })
-        return store
-      }
-      const appearances = await PetStore.loadAppearances(collection.state, assets)
-      const installed = appearances.get(LEGACY_PET_ID)
-      const addStage = untouchedDefault && installed?.id === 'dsh-pet-original' && installed.version === 'c253868-1'
-      const rawPets = { ...collection.rawPets }
-      if (addStage) {
-        const withStage = initializeStandingStage(seedPet, installed)
-        collection.state.pets[LEGACY_PET_ID] = withStage
-        rawPets[LEGACY_PET_ID] = { ...object(rawPets[LEGACY_PET_ID]), growth: withStage.growth }
-      }
-      const changed = migrated || addStage
-      const bytes = changed ? Buffer.from(JSON.stringify({ ...collection.state, pets: rawPets }) + '\n') : raw
-      const store = new PetStore(path, collection.state, limits, appearances, bytes)
-      if (migrated) await backupFormat1(path, raw)
-      if (changed) await writeFileAtomic(path, bytes, { mode: 0o600, dirMode: 0o700 })
+      const loaded = await loadOrInitializeCollectionOnDisk(
+        path,
+        config.autoProvisionBuiltin === true,
+        limits,
+        assets,
+        provisionAbort.signal,
+      )
+      const store = new PetStore(path, loaded.collection, limits, loaded.appearances, loaded.bytes)
+      await loaded.commitDisk()
       return store
     }, { waitMs: PET_WRITER_WAIT_MS })
     try {
-      opened.startWatcher()
+      opened.fileWatcher.start()
       await opened.refreshFromDisk(opened.syncAbort.signal)
       return opened
     } catch (error) { await opened.close(); throw error }
   }
+
   private live(): void { if (this.disposed || this.closing) throw new Error('pet store disposed or closing') }
   private notify(observers: ReadonlySet<() => void>): void {
     for (const observer of [...observers]) {
       try { observer() }
       catch (_error) { process.emitWarning('pet: observer callback failed') }
     }
-  }
-  private startWatcher(): void {
-    if (this.disposed || this.closing) return
-    const expected = basename(this.path)
-    const openedAt = performance.now()
-    try {
-      const watcher = watch(dirname(this.path), { persistent: false }, (_event, filename) => {
-        if (this.watcher !== watcher) return
-        if (filename !== null) {
-          const actual = process.platform === 'win32' ? filename.toLowerCase() : filename
-          const target = process.platform === 'win32' ? expected.toLowerCase() : expected
-          if (actual !== target && !(actual.startsWith(`${target}.`) && actual.endsWith('.tmp'))) return
-        }
-        this.requestRefresh()
-      })
-      this.watcher = watcher
-      watcher.on('error', () => {
-        if (this.watcher !== watcher) return
-        this.stopWatcher()
-        if (performance.now() - openedAt >= watcherPollMs) this.watcherRetries = 0
-        this.scheduleWatcherRecovery()
-      })
-    } catch {
-      this.scheduleWatcherRecovery()
-    }
-  }
-  private scheduleWatcherRecovery(): void {
-    if (this.disposed || this.closing) return
-    const delay = watcherRetryMs[this.watcherRetries]
-    if (delay !== undefined) this.watcherRetries++
-    this.watcherTimer = setTimeout(() => {
-      this.watcherTimer = undefined
-      this.requestRefresh()
-      if (delay !== undefined) this.startWatcher()
-      else this.scheduleWatcherRecovery()
-    }, delay ?? watcherPollMs)
-    this.watcherTimer.unref()
-  }
-  private stopWatcher(): void {
-    const watcher = this.watcher
-    this.watcher = undefined
-    watcher?.close()
-    clearTimeout(this.watcherTimer)
-    this.watcherTimer = undefined
   }
   private markRefreshFailure(error: unknown): void {
     const firstFailure = this.refreshFailure === undefined
@@ -382,9 +219,7 @@ export class PetStore {
   private needsPetRefresh(petId: PetId): boolean {
     this.live()
     const bytes = this.currentBytes()
-    if (bytes.equals(this.persistedBytes)) {
-      return false
-    }
+    if (bytes.equals(this.persistedBytes)) return false
     this.requestRefresh()
     let collection: PetCollectionRead
     try { collection = parseCollection(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)), this.limits) }
@@ -409,6 +244,7 @@ export class PetStore {
     if (runtime === undefined) throw new Error('pet: unknown or removed pet')
     return runtime
   }
+
   /**
    * Follow changes to the current pet collection.
    * @param listener 本Store变化通知。
@@ -477,7 +313,7 @@ export class PetStore {
   async readPetWhisper(petId: PetId, signal: AbortSignal): Promise<{ exists: false } | { exists: true; value: PetWhisperView | null }> {
     return this.locked(signal, () => {
       const runtime = this.runtimes.get(petId)
-      return runtime === undefined ? { exists: false } : { exists: true, value: this.runtimeWhisper(runtime) }
+      return runtime === undefined ? { exists: false } : { exists: true, value: this.whispers.runtimeWhisper(runtime) }
     })
   }
   /** 等待本Store拥有的持久操作收口；调用方先中止操作生命周期。 */
@@ -486,9 +322,9 @@ export class PetStore {
   async close(): Promise<void> {
     if (this.closeTask !== undefined) return this.closeTask
     this.closing = true
-    this.stopWatcher()
+    this.fileWatcher.stop()
     this.syncAbort.abort(new Error('pet store closing'))
-    for (const runtime of this.runtimes.values()) this.clearWhisper(runtime, 'deferred')
+    for (const runtime of this.runtimes.values()) this.whispers.clearWhisper(runtime, 'deferred')
     this.closeTask = (async () => { await this.idle(); this.dispose() })()
     return this.closeTask
   }
@@ -515,29 +351,14 @@ export class PetStore {
     this.notify(runtime.observers)
     this.notify(this.observers)
   }
-  private removeWhisperInput(request: WhisperRequest): void {
-    if (request.turn !== undefined) return
-    const queued = [...request.agent.inbox.nextTurn, ...request.agent.inbox.nextStep].find(message => message.id === request.message.id)
-    if (queued !== undefined && isDeepStrictEqual(queued, request.message)) request.agent.inbox.remove(request.message.id)
-  }
-  private rememberWhisper(line: string, session?: Session): void {
-    pushBoundedWhisperLine(this.recentWhispers, line)
-    if (session !== undefined) {
-      let scoped = this.recentWhispersBySession.get(session)
-      if (scoped === undefined) {
-        scoped = []
-        this.recentWhispersBySession.set(session, scoped)
-      }
-      pushBoundedWhisperLine(scoped, line)
-    }
-  }
+
   /**
    * Read the most recent published whisper lines across all pets (bounded to at most 6).
    * @param limit - Maximum number of entries to return.
    * @returns Read-only slice of recent whisper lines.
    */
   recentWhisperLines(limit = 6): readonly string[] {
-    return sliceRecentWhisperLines(this.recentWhispers, limit)
+    return this.whispers.recentWhisperLines(limit)
   }
   /**
    * Read the most recent published whisper lines scoped to a single Session.
@@ -546,39 +367,7 @@ export class PetStore {
    * @returns Read-only slice of recent whisper lines from that Session.
    */
   recentWhisperLinesFor(session: Session, limit = 6): readonly string[] {
-    const scoped = this.recentWhispersBySession.get(session) ?? []
-    return sliceRecentWhisperLines(scoped, limit)
-  }
-  private clearNotice(runtime: PetRuntime): void {
-    if (runtime.notice?.timer !== undefined) clearTimeout(runtime.notice.timer)
-    delete runtime.notice
-  }
-  private clearWhisper(runtime: PetRuntime, removal: 'now' | 'deferred' | 'none'): boolean {
-    if (removal === 'deferred') this.clearNotice(runtime)
-    const request = runtime.whisper
-    if (request === undefined) return false
-    runtime.whisper = undefined
-    request.controller?.abort()
-    if (request.timer !== undefined) clearTimeout(request.timer)
-    if (removal === 'now') this.removeWhisperInput(request)
-    else if (removal === 'deferred' && request.turn === undefined) {
-      // Session observers cannot append reentrantly; queued removal follows the current stack.
-      const task = Promise.resolve().then(() => { this.removeWhisperInput(request) })
-      this.operations.add(task)
-      void task.catch((error: unknown) => { process.emitWarning(`pet: queued whisper could not be removed: ${String(error)}`) })
-        .finally(() => { this.operations.delete(task) })
-    }
-    return true
-  }
-  private scheduleWhisperExpiry(runtime: PetRuntime, request: WhisperRequest): void {
-    const delay = Math.min(2_147_483_647, Math.max(0, request.expiresAt - Date.now()))
-    request.timer = setTimeout(() => {
-      if (runtime.whisper !== request) return
-      if (request.expiresAt > Date.now()) { this.scheduleWhisperExpiry(runtime, request); return }
-      this.clearWhisper(runtime, 'deferred')
-      this.changedWhisper(runtime)
-    }, delay)
-    request.timer.unref()
+    return this.whispers.recentWhisperLinesFor(session, limit)
   }
   /**
    * 为一个 live 根会话登记运行期请求；调用方在登记成功后向同一 Agent 入队。
@@ -594,48 +383,19 @@ export class PetStore {
   beginWhisperFor(
     petId: PetId, agent: Agent, requestId: string, message: UserMessage, expiresAt: number, signal: AbortSignal, imageName?: string,
   ): symbol {
-    signal.throwIfAborted()
-    if (imageName !== undefined && !Object.hasOwn(MEME_DESCRIPTIONS, imageName)) throw new Error('pet: unknown image')
-    const id = parsePetId(petId), runtime = this.runtime(id)
-    const agents = agent.ctx.get('agents')
-    if (agents?.get(agent.id) !== agent || !agents.roots().includes(agent) || agent.id !== agent.session.id) throw new Error('pet: live root session required')
-    text(requestId)
-    if (message.source.kind !== 'avenlo-pet-whisper' || message.source.petId !== id
-      || message.source.sessionId !== agent.session.id || message.source.requestId !== requestId) throw new Error('pet: whisper session or request identity mismatch')
-    if (!Number.isSafeInteger(expiresAt) || expiresAt <= Date.now()) throw new Error('pet: whisper request expired')
-    if (!runtime.state.enabled || !runtime.ready || runtime.pending || runtime.writing) throw new Error('pet: whisper renderer unavailable')
-    for (const other of this.runtimes.values()) {
-      const active = other.whisper
-      if (active !== undefined && active.expiresAt > Date.now() && active.requestId === requestId) throw new Error('pet: whisper request identity already in use')
-    }
-    if (runtime.whisper !== undefined && runtime.whisper.expiresAt > Date.now() && runtime.whisper.result === undefined) throw new Error('pet: whisper request pending')
-    this.clearWhisper(runtime, 'deferred')
-    const request: WhisperRequest = { token: Symbol('pet whisper lease'), agent, session: agent.session,
-      requestId, message: structuredClone(message), expiresAt, generation: runtime.generation,
-      ...(imageName === undefined ? {} : { imageName }) }
-    runtime.whisper = request
-    this.scheduleWhisperExpiry(runtime, request)
-    this.changedWhisper(runtime)
-    return request.token
+    return this.whispers.beginWhisperFor(petId, agent, requestId, message, expiresAt, signal, imageName)
   }
   /**
    * 同步复核尚未入队的精确请求；不通知观察者。
-   * @param petId 目标宠物。 @param agent 原根 Agent。 @param requestId 请求身份。 @param message 原始消息。 @param token 本次登记身份。
-   * @returns 请求仍可向该 Agent 入队。
+   * @param petId 目标宠物。
    * @param agent Live Agent associated with the current Session.
    * @param requestId Identifier connecting this request to its response or prepared candidate.
    * @param message Message to inspect or route to the owning surface.
    * @param token Token identifying the current owner or pending operation.
+   * @returns 请求仍可向该 Agent 入队。
    */
   isWhisperPendingFor(petId: PetId, agent: Agent, requestId: string, message: UserMessage, token: symbol): boolean {
-    const runtime = this.runtime(petId), request = runtime.whisper
-    if (request === undefined || request.token !== token || request.agent !== agent || request.session !== agent.session
-      || request.requestId !== requestId
-      || request.turn !== undefined || request.result !== undefined || request.expiresAt <= Date.now()
-      || request.generation !== runtime.generation || !runtime.state.enabled || !runtime.ready || runtime.pending || runtime.writing
-      || !isDeepStrictEqual(request.message, message)) return false
-    const agents = agent.ctx.get('agents')
-    return agents?.get(agent.id) === agent && agents.roots().includes(agent) && agent.id === agent.session.id
+    return this.whispers.isWhisperPendingFor(petId, agent, requestId, message, token)
   }
   /**
    * 在同机共享状态锁内校验开关并取得全局自动短句租约。
@@ -691,11 +451,7 @@ export class PetStore {
   attachTransientWhisper(
     petId: PetId, agent: Agent, requestId: string, message: UserMessage, token: symbol, controller: AbortController,
   ): boolean {
-    if (!this.isWhisperPendingFor(petId, agent, requestId, message, token)) return false
-    const request = this.runtime(petId).whisper
-    if (request === undefined) return false
-    request.controller = controller
-    return true
+    return this.whispers.attachTransientWhisper(petId, agent, requestId, message, token, controller)
   }
   /**
    * 仅向仍有效的目标宠物发布临时生成的文本。
@@ -711,25 +467,8 @@ export class PetStore {
   completeTransientWhisper(
     petId: PetId, agent: Agent, requestId: string, message: UserMessage, token: symbol, output: string, avoidRepeat = false,
   ): boolean {
-    if (this.disposed || this.closing || !this.runtimes.has(petId)) return false
-    if (!this.isWhisperPendingFor(petId, agent, requestId, message, token)) return false
-    const runtime = this.runtime(petId), request = runtime.whisper
-    const line = parseWhisperOutput(output)
-    if (request === undefined || request.controller?.signal.aborted || !line
-      || hasAsciiControl(line) || Buffer.byteLength(line) > 256) return false
-    const previous = this.previousWhisperText(petId, request.session)
-    if (avoidRepeat && ((previous !== undefined && isRepeatedWhisper(line, previous))
-      || hasRecentWhisper(line, this.recentWhispers))) return false
-    request.result = {
-      petId, sessionId: agent.session.id, requestId, generation: request.generation, text: line, expiresAt: request.expiresAt,
-      ...(request.imageName === undefined ? {} : { imageName: request.imageName }),
-    }
-    runtime.lastWhisperBySession.set(request.session, line)
-    this.rememberWhisper(line, request.session)
-    this.changedWhisper(runtime)
-    return true
+    return this.whispers.completeTransientWhisper(petId, agent, requestId, message, token, output, avoidRepeat)
   }
-
   /**
    * Supply the previous transient line to generation in the same Session.
    * @param petId - Identity of the pet generating the next line.
@@ -737,7 +476,7 @@ export class PetStore {
    * @returns The previous line when it belongs to that Session.
    */
   previousWhisperText(petId: PetId, session: Session): string | undefined {
-    return this.runtimes.get(petId)?.lastWhisperBySession.get(session)
+    return this.whispers.previousWhisperText(petId, session)
   }
   /**
    * 移除未完成的临时请求；宠物删除和关闭后迟到结果安全丢弃。
@@ -746,8 +485,7 @@ export class PetStore {
    * @param token Token identifying the current owner or pending operation.
    */
   failTransientWhisper(petId: PetId, requestId: string, token: symbol): void {
-    if (this.disposed || this.closing || !this.runtimes.has(petId)) return
-    this.cancelWhisperFor(petId, requestId, token)
+    this.whispers.failTransientWhisper(petId, requestId, token)
   }
   /**
    * Cancel the matching chatter request of the selected pet.
@@ -757,10 +495,7 @@ export class PetStore {
    * @returns 是否撤销该请求；不停止其他会话工作。
    */
   cancelWhisperFor(petId: PetId, requestId: string, token?: symbol): boolean {
-    const runtime = this.runtime(petId), request = runtime.whisper
-    if (request === undefined || request.requestId !== text(requestId) || (token !== undefined && request.token !== token)) return false
-    try { this.clearWhisper(runtime, 'now') } finally { this.changedWhisper(runtime) }
-    return true
+    return this.whispers.cancelWhisperFor(petId, requestId, token)
   }
   /**
    * Project a transient silent bubble onto enabled, ready pets without touching Session history or TTS.
@@ -771,157 +506,43 @@ export class PetStore {
    * @returns True when at least one ready pet accepted the transient silent notice.
    */
   pushSilentNotice(
-    sessionId: SessionId | null,
-    noticeText: string,
-    ttlMs = 6_000,
-    options?: PetSilentNoticeOptions,
+    sessionId: SessionId | null, noticeText: string, ttlMs = 6_000, options?: PetSilentNoticeOptions,
   ): boolean {
-    if (this.disposed || this.closing) return false
-    const payload = normalizeSilentNoticePayload(noticeText, ttlMs, options)
-    if (payload === undefined) return false
-    const now = Date.now()
-    const expiresAt = now + payload.ttlMs
-    const targetSession = sessionId ?? PET_OWNER_SESSION
-    const requestId = payload.noticeId ?? `notice-${randomUUID()}`
-    let projected = false
-    for (const [petId, runtime] of this.runtimes) {
-      if (!runtime.state.enabled || !runtime.ready || runtime.writing || runtime.whisper !== undefined) continue
-      this.clearNotice(runtime)
-      const notice: NonNullable<PetRuntime['notice']> = {
-        result: {
-          petId,
-          sessionId: targetSession,
-          requestId,
-          generation: runtime.generation,
-          text: payload.text,
-          expiresAt,
-          silentNotice: true,
-          ...(payload.noticeId === undefined ? {} : { noticeId: payload.noticeId }),
-          ...(payload.actions === undefined ? {} : { actions: payload.actions }),
-          ...(payload.priority === undefined ? {} : { priority: payload.priority }),
-          ...(payload.actionHint === undefined ? {} : { actionHint: payload.actionHint }),
-          ...(payload.imageName === undefined ? {} : { imageName: payload.imageName }),
-          ...(payload.capsule === undefined ? {} : { capsule: payload.capsule }),
-          ...(payload.walkTarget === undefined ? {} : { walkTarget: payload.walkTarget }),
-        } satisfies PetWhisperView,
-        expiresAt,
-      }
-      const timer = setTimeout(() => {
-        if (runtime.notice !== notice) return
-        runtime.notice = undefined
-        this.changedWhisper(runtime)
-      }, payload.ttlMs)
-      timer.unref()
-      notice.timer = timer
-      runtime.notice = notice
-      this.changedWhisper(runtime)
-      for (const listener of [...this.silentNoticeObservers]) {
-        try {
-          listener({
-            petId,
-            sessionId: targetSession,
-            text: payload.text,
-            at: now,
-            ...(payload.noticeId === undefined ? {} : { noticeId: payload.noticeId }),
-          })
-        } catch {
-          process.emitWarning('pet: silent notice observer callback failed')
-        }
-      }
-      projected = true
-    }
-    return projected
+    return this.whispers.pushSilentNotice(sessionId, noticeText, ttlMs, options)
   }
-
   /**
    * 订阅成功投递到就绪桌宠的静默主动气泡，用于将主动搭话同步记录到短期上下文历史。
    * @param listener - 成功投递到宠物时的回调。
    * @returns 取消订阅函数。
    */
-  subscribeSilentNotices(listener: (notice: {
-    readonly petId: PetId
-    readonly sessionId: SessionId
-    readonly text: string
-    readonly at: number
-    readonly noticeId?: string
-  }) => void): () => void {
-    this.live()
-    this.silentNoticeObservers.add(listener)
-    return () => { this.silentNoticeObservers.delete(listener) }
+  subscribeSilentNotices(listener: (notice: PetSilentNoticeEvent) => void): () => void {
+    return this.whispers.subscribeSilentNotices(listener)
   }
-
   /**
    * Clear any active silent notice bubbles across all pets immediately (e.g., on silence or panic mute).
    * @returns True when at least one active silent notice was cleared.
    */
   clearSilentNotices(): boolean {
-    if (this.disposed || this.closing) return false
-    let cleared = false
-    for (const runtime of this.runtimes.values()) {
-      if (runtime.notice === undefined) continue
-      this.clearNotice(runtime)
-      this.changedWhisper(runtime)
-      cleared = true
-    }
-    return cleared
+    return this.whispers.clearSilentNotices()
   }
-
   /**
    * Record an accepted `avenlo-pet` quick-chat input request so its turn reply can be echoed.
    * @param sessionId - Target root Session identifier.
    * @param requestId - Unique pet quick-chat request identifier.
    */
   trackChatInput(sessionId: SessionId, requestId: string): void {
-    if (this.disposed || this.closing) return
-    const trimmed = requestId.trim()
-    if (!trimmed || hasAsciiControl(trimmed)) return
-    this.trackedChatInputs.set(trimmed, { sessionId, createdAt: Date.now() })
-    while (this.trackedChatInputs.size > 128) {
-      const oldest = this.trackedChatInputs.keys().next()
-      if (oldest.done) break
-      this.trackedChatInputs.delete(oldest.value)
-    }
+    this.chatState.trackChatInput(sessionId, requestId)
   }
-
   /**
    * Record one Host-enqueued `avenlo-pet` message in memory for cross-plugin owner verification.
    * @param sessionId - Owning root Session identifier.
    * @param messageId - Enqueued user message identifier.
    * @param requestId - Originating pet request identifier.
-   * @param text - Verified non-empty message text.
+   * @param textValue - Verified non-empty message text.
    */
-  recordVerifiedPetMessage(sessionId: string, messageId: string, requestId: string, text: string): void {
-    if (this.disposed || this.closing) return
-    const sid = sessionId.trim()
-    const mid = messageId.trim()
-    const rid = requestId.trim()
-    const normalizedText = text.trim()
-    if (!sid || !mid || !rid || !normalizedText) return
-    const now = Date.now()
-    const ttlMs = 24 * 60 * 60_000
-    let perSession = this.verifiedPetMessages.get(sid)
-    if (perSession !== undefined) {
-      for (const [id, entry] of perSession) {
-        if (now - entry.at > ttlMs) perSession.delete(id)
-      }
-      this.verifiedPetMessages.delete(sid)
-    } else {
-      perSession = new Map()
-    }
-    perSession.set(mid, { requestId: rid, text: normalizedText, at: now })
-    while (perSession.size > 128) {
-      const oldest = perSession.keys().next()
-      if (oldest.done) break
-      perSession.delete(oldest.value)
-    }
-    this.verifiedPetMessages.set(sid, perSession)
-    while (this.verifiedPetMessages.size > 64) {
-      const oldest = this.verifiedPetMessages.keys().next()
-      if (oldest.done) break
-      this.verifiedPetMessages.delete(oldest.value)
-    }
+  recordVerifiedPetMessage(sessionId: string, messageId: string, requestId: string, textValue: string): void {
+    this.chatState.recordVerifiedPetMessage(sessionId, messageId, requestId, textValue)
   }
-
   /**
    * Look up verified non-empty text for a Host-enqueued `avenlo-pet` message within TTL.
    * @param sessionId - Owning root Session identifier.
@@ -929,18 +550,8 @@ export class PetStore {
    * @returns Verified message text if found within TTL, else `undefined`.
    */
   verifiedPetTextForMessage(sessionId: string, messageId: string): string | undefined {
-    if (this.disposed || this.closing) return undefined
-    const perSession = this.verifiedPetMessages.get(sessionId)
-    if (perSession === undefined) return undefined
-    const entry = perSession.get(messageId)
-    if (entry === undefined) return undefined
-    if (Date.now() - entry.at > 24 * 60 * 60_000) {
-      perSession.delete(messageId)
-      return undefined
-    }
-    return entry.text
+    return this.chatState.verifiedPetTextForMessage(sessionId, messageId)
   }
-
   /**
    * Verify whether `(sessionId, messageId)` matches a Host-enqueued `avenlo-pet` user message.
    * @param sessionId - Owning root Session identifier.
@@ -949,233 +560,46 @@ export class PetStore {
    * @returns `true` if the message is a valid unexpired Host-enqueued pet message.
    */
   isVerifiedPetMessage(sessionId: string, messageId: string, requestId?: string): boolean {
-    if (this.disposed || this.closing) return false
-    const perSession = this.verifiedPetMessages.get(sessionId)
-    if (perSession === undefined) return false
-    const entry = perSession.get(messageId)
-    if (entry === undefined) return false
-    if (Date.now() - entry.at > 24 * 60 * 60_000) {
-      perSession.delete(messageId)
-      return false
-    }
-    if (requestId !== undefined && entry.requestId !== requestId) return false
-    return true
+    return this.chatState.isVerifiedPetMessage(sessionId, messageId, requestId)
   }
-
   /**
    * Clear verified `avenlo-pet` records when its owning Session is disposed.
    * @param sessionId - Disposed root Session identifier.
    */
   clearVerifiedPetSession(sessionId: string): void {
-    this.verifiedPetMessages.delete(sessionId)
+    this.chatState.clearVerifiedPetSession(sessionId)
   }
-
   /**
    * Publish an ephemeral or custom concise chat reply into the active `watchChatReplies` stream.
    * @param input - Reply metadata including `requestId`, `text`, and optional `sessionId`/`turn`.
    * @returns `true` if a concise non-duplicate reply was broadcast to subscribers.
    */
   publishChatReply(input: { requestId: string; sessionId?: string; turn?: number; text: string }): boolean {
-    if (this.disposed || this.closing) return false
-    const requestId = input.requestId.trim()
-    if (!requestId || hasAsciiControl(requestId) || this.emittedChatReplies.has(requestId)) return false
-    const concise = extractPetChatReplyText(input.text)
-    if (concise === undefined) return false
-    this.emittedChatReplies.add(requestId)
-    while (this.emittedChatReplies.size > 128) {
-      const oldest = this.emittedChatReplies.values().next()
-      if (oldest.done) break
-      this.emittedChatReplies.delete(oldest.value)
-    }
-    const reply: PetChatReplyView = {
-      requestId,
-      sessionId: input.sessionId ?? '',
-      turn: input.turn ?? 0,
-      text: concise,
-      expiresAt: Date.now() + 15_000,
-    }
-    for (const listener of [...this.chatReplyObservers]) {
-      try { listener(reply) }
-      catch { process.emitWarning('pet: chat reply observer callback failed') }
-    }
-    return true
+    return this.chatState.publishChatReply(input)
   }
-
   /**
    * Subscribe to completed quick-chat replies originating from `source.kind === 'avenlo-pet'`.
    * @param listener - Callback invoked with each published quick-chat reply view.
    * @returns Unsubscribe disposer removing `listener`.
    */
   subscribeChatReplies(listener: (reply: PetChatReplyView) => void): () => void {
-    this.live()
-    this.chatReplyObservers.add(listener)
-    return () => { this.chatReplyObservers.delete(listener) }
+    return this.chatState.subscribeChatReplies(listener)
   }
-
   /**
    * Stream completed quick-chat replies (`source.kind === 'avenlo-pet'`) until `signal` aborts.
    * @param signal - Cancellation signal terminating the async iterable stream.
    * @returns Async iterable yielding unexpired quick-chat reply views.
    */
-  async *watchChatReplies(signal: AbortSignal): AsyncIterable<PetChatReplyView> {
-    signal.throwIfAborted()
-    this.live()
-    const queue: PetChatReplyView[] = []
-    let wake: (() => void) | undefined
-    const off = this.subscribeChatReplies((reply) => {
-      queue.push(reply)
-      const notify = wake
-      wake = undefined
-      notify?.()
-    })
-    try {
-      while (true) {
-        signal.throwIfAborted()
-        while (queue.length > 0) {
-          const next = queue.shift()
-          if (next !== undefined && next.expiresAt > Date.now()) {
-            yield next
-          }
-        }
-        await new Promise<void>((resolve, reject) => {
-          const cleanup = () => {
-            if (wake === onWake) wake = undefined
-            signal.removeEventListener('abort', onAbort)
-          }
-          const onWake = () => { cleanup(); resolve() }
-          const onAbort = () => {
-            cleanup()
-            const reason: unknown = signal.reason
-            reject(reason instanceof Error ? reason : new Error('pet: chat reply stream aborted', { cause: reason }))
-          }
-          wake = onWake
-          signal.addEventListener('abort', onAbort, { once: true })
-          if (signal.aborted) onAbort()
-          else if (queue.length > 0) onWake()
-        })
-      }
-    } finally {
-      off()
-    }
+  watchChatReplies(signal: AbortSignal): AsyncIterable<PetChatReplyView> {
+    return this.chatState.watchChatReplies(signal)
   }
-
   /**
    * Observe Session lifecycle events to extract concise replies for `avenlo-pet` quick-chat turns.
    * @param session - Source root Session emitting the event.
    * @param event - Committed Session event to inspect.
    */
   observeChatSessionEvent(session: Session, event: SessionEvent): void {
-    if (this.disposed || this.closing) return
-    if (typeof session.isOwnSeq === 'function' && typeof event.seq === 'number' && !session.isOwnSeq(event.seq)) {
-      return
-    }
-    const sessionId = session.id
-    if (typeof sessionId !== 'string' || sessionId.length === 0) return
-    let state = this.chatSessions.get(sessionId)
-    if (state === undefined) {
-      state = { pendingRequestIds: [] }
-      this.chatSessions.set(sessionId, state)
-      while (this.chatSessions.size > 64) {
-        const oldest = this.chatSessions.keys().next()
-        if (oldest.done) break
-        this.chatSessions.delete(oldest.value)
-      }
-    }
-    if (typeof event.seq === 'number') {
-      if (state.lastSeq !== undefined && event.seq <= state.lastSeq) return
-      state.lastSeq = event.seq
-    }
-    if (event.type === 'user/message') {
-      const source = event.data.source as { kind?: unknown; requestId?: unknown }
-      if (source.kind === 'runtime-context') return
-      if (source.kind === 'avenlo-pet' && typeof source.requestId === 'string' && source.requestId.trim().length > 0) {
-        const requestId = source.requestId.trim()
-        this.trackedChatInputs.delete(requestId)
-        if (state.activeTurn !== undefined) {
-          if (!state.activeTurn.requestIds.includes(requestId)) {
-            state.activeTurn.requestIds.push(requestId)
-          }
-        } else if (!state.pendingRequestIds.includes(requestId)) {
-          state.pendingRequestIds.push(requestId)
-          if (state.pendingRequestIds.length > 16) state.pendingRequestIds.shift()
-        }
-      } else if (state.activeTurn === undefined) {
-        state.pendingRequestIds.length = 0
-      }
-      return
-    }
-    if (event.type === 'turn/start') {
-      state.activeTurn = {
-        turn: event.data.turn,
-        requestIds: state.pendingRequestIds.splice(0),
-      }
-      return
-    }
-    if (event.type === 'assistant/message') {
-      if (state.activeTurn === undefined || event.data.turn !== state.activeTurn.turn) return
-      const joined = extractAssistantTextFromBlocks(event.data.message.content)
-      if (joined.length > 0) {
-        state.activeTurn.assistantText = joined
-      }
-      return
-    }
-    if (event.type === 'turn/end') {
-      const active = state.activeTurn
-      const emitReplyIds = (requestIds: readonly string[], turn: number, concise: string): void => {
-        const now = Date.now()
-        for (const requestId of requestIds) {
-          if (this.emittedChatReplies.has(requestId)) continue
-          this.emittedChatReplies.add(requestId)
-          this.trackedChatInputs.delete(requestId)
-          while (this.emittedChatReplies.size > 128) {
-            const oldest = this.emittedChatReplies.values().next()
-            if (oldest.done) break
-            this.emittedChatReplies.delete(oldest.value)
-          }
-          const reply: PetChatReplyView = {
-            requestId,
-            sessionId,
-            turn,
-            text: concise,
-            expiresAt: now + 15_000,
-          }
-          for (const listener of [...this.chatReplyObservers]) {
-            try { listener(reply) }
-            catch { process.emitWarning('pet: chat reply observer callback failed') }
-          }
-        }
-      }
-      const drainTrackedForSession = (): string[] => {
-        const ids: string[] = []
-        for (const [reqId, tracked] of this.trackedChatInputs) {
-          if (String(tracked.sessionId) === sessionId) ids.push(reqId)
-        }
-        return ids
-      }
-      if (active === undefined || active.turn !== event.data.turn) {
-        if (event.data.reason.kind !== 'completed') state.pendingRequestIds.length = 0
-        if (event.data.reason.kind === 'blocked') {
-          const blockedIds = drainTrackedForSession()
-          if (blockedIds.length > 0) {
-            emitReplyIds(blockedIds, event.data.turn, BLOCKED_CHAT_REPLY_TEXT)
-          }
-        }
-        return
-      }
-      state.activeTurn = undefined
-      if (active.requestIds.length === 0) {
-        if (event.data.reason.kind === 'blocked') {
-          state.pendingRequestIds.length = 0
-          const blockedIds = drainTrackedForSession()
-          if (blockedIds.length > 0) {
-            emitReplyIds(blockedIds, event.data.turn, BLOCKED_CHAT_REPLY_TEXT)
-          }
-        }
-        return
-      }
-      const concise = resolveChatTurnEndReplyText(event.data.reason.kind, active.assistantText)
-      emitReplyIds(active.requestIds, event.data.turn, concise)
-    }
+    this.chatState.observeChatSessionEvent(session, event)
   }
   /**
    * Generate or schedule transient chatter for the selected pet.
@@ -1183,20 +607,7 @@ export class PetStore {
    * @returns 尚未过期的定向短句，null 不表示显示失败。
    */
   whisperFor(petId: PetId): PetWhisperView | null {
-    return this.runtimeWhisper(this.runtime(petId))
-  }
-  private runtimeWhisper(runtime: PetRuntime): PetWhisperView | null {
-    const request = runtime.whisper
-    if (request?.result !== undefined && request.expiresAt > Date.now() && request.generation === runtime.generation
-      && runtime.ready && runtime.state.enabled && !runtime.writing) {
-      return { ...request.result }
-    }
-    const notice = runtime.notice
-    if (notice !== undefined && notice.expiresAt > Date.now() && notice.result.generation === runtime.generation
-      && runtime.ready && runtime.state.enabled && !runtime.writing && runtime.whisper === undefined) {
-      return { ...notice.result }
-    }
-    return null
+    return this.whispers.whisperFor(petId)
   }
   /**
    * Track attachment of an Agent to the pending chatter request.
@@ -1205,14 +616,7 @@ export class PetStore {
    * @param turn 消息所属轮次。
    */
   observeWhisperClaim(agent: Agent, message: UserMessage, turn: number): void {
-    if (this.disposed || this.closing) return
-    for (const runtime of this.runtimes.values()) {
-      const request = runtime.whisper
-      if (request === undefined || request.agent !== agent || request.message.id !== message.id || request.result !== undefined) continue
-      if (!isDeepStrictEqual(request.message, message) || request.expiresAt <= Date.now() || !Number.isSafeInteger(turn)) {
-        this.clearWhisper(runtime, 'none'); this.changedWhisper(runtime)
-      } else request.turn = turn
-    }
+    this.whispers.observeWhisperClaim(agent, message, turn)
   }
   /**
    * Discard pending chatter associated with a rejected handoff.
@@ -1220,23 +624,14 @@ export class PetStore {
    * @param message 被移除或替换的原消息。
    */
   observeWhisperDiscard(agent: Agent, message: UserMessage): void {
-    if (this.disposed || this.closing) return
-    for (const runtime of this.runtimes.values()) {
-      const request = runtime.whisper
-      if (request?.agent !== agent || request.message.id !== message.id || request.turn !== undefined) continue
-      this.clearWhisper(runtime, 'none'); this.changedWhisper(runtime)
-    }
+    this.whispers.observeWhisperDiscard(agent, message)
   }
   /**
    * Clear chatter state owned by the disposed Agent.
    * @param agent 已退出的确切 Agent；不会影响同 ID 的后续生命周期。
    */
   observeWhisperAgentDisposed(agent: Agent): void {
-    if (this.disposed || this.closing) return
-    for (const runtime of this.runtimes.values()) {
-      if (runtime.whisper?.agent !== agent) continue
-      this.clearWhisper(runtime, 'none'); this.changedWhisper(runtime)
-    }
+    this.whispers.observeWhisperAgentDisposed(agent)
   }
   /**
    * Advance the matching chatter request when a Session event arrives.
@@ -1244,64 +639,25 @@ export class PetStore {
    * @param event 已提交的会话事件。
    */
   observeWhisperSessionEvent(session: Session, event: SessionEvent): void {
-    if (this.disposed || this.closing || !session.isOwnSeq(event.seq)) return
-    for (const [petId, runtime] of this.runtimes) {
-      const request = runtime.whisper
-      if (request === undefined || request.session !== session) continue
-      if (event.type === 'turn/end' && event.data.reason.kind !== 'completed') {
-        if (event.data.reason.kind === 'aborted' || request.result === undefined) {
-          this.clearWhisper(runtime, 'none')
-          this.changedWhisper(runtime)
-        }
-        continue
-      }
-      if (request.result !== undefined) continue
-      if (request.lastEventSeq !== undefined && event.seq <= request.lastEventSeq) continue
-      request.lastEventSeq = event.seq
-      if (event.type === 'turn/start') {
-        request.turnState = { turn: event.data.turn, inputs: 0, matches: false }
-        continue
-      }
-      const state = request.turnState
-      if (state === undefined) continue
-      if (event.type === 'user/message' && (event.data.source.kind as string) !== 'runtime-context') {
-        state.inputs++
-        state.matches ||= isDeepStrictEqual(event.data, request.message)
-      } else if (event.type === 'assistant/message' && event.data.turn === state.turn) {
-        // Reasoning is recorded by the Session but never copied into a pet bubble.
-        const output = extractWhisperAssistantOutput(event.data.message.content)
-        if (output !== undefined) state.output = output
-        else delete state.output
-      }
-      if (event.type !== 'turn/end' || request.turn !== event.data.turn || state.turn !== event.data.turn) continue
-      const { inputs, matches, output } = state
-      if (event.data.reason.kind === 'completed' && inputs === 1 && matches && isValidWhisperOutputText(output)
-        && request.expiresAt > Date.now()
-        && runtime.generation === request.generation && runtime.ready && runtime.state.enabled && !runtime.writing) {
-        if (request.timer !== undefined) { clearTimeout(request.timer); delete request.timer }
-        request.result = { petId, requestId: request.requestId, sessionId: session.id, messageId: request.message.id,
-          turn: event.data.turn, generation: request.generation, text: output, expiresAt: request.expiresAt }
-        runtime.lastWhisperBySession.set(session, output)
-        this.rememberWhisper(output, session)
-      } else this.clearWhisper(runtime, 'none')
-      this.changedWhisper(runtime)
-    }
+    this.whispers.observeWhisperSessionEvent(session, event)
   }
+
   private assertBudget(view: PetView): void {
     assertPetViewBudget(view, this.limits.maxSnapshotBytes)
   }
   private assertWriteBudget(view: PetView, workEnabled: boolean): void {
     assertPetWriteBudget(view, workEnabled, this.limits.maxSnapshotBytes)
   }
-  private fitWorkBudget(view: PetView): PetView {
-    return fitPetWorkBudget(view, this.limits.maxSnapshotBytes)
-  }
   private assertCollectionBudget(collection: PetCollectionState): void {
-    assertPetCollectionBudget(this.collectionSummary(collection), this.limits.maxSnapshotBytes)
+    assertPetCollectionBudget(buildCollectionSummary(collection), this.limits.maxSnapshotBytes)
   }
-  private publicAppearance(appearance: ValidatedAppearance, revision: number, metadata = false): NonNullable<PetView['appearance']> {
-    return projectPublicAppearance(appearance, revision, metadata)
+  private runtimeView(runtime: PetRuntime): PetView {
+    return projectRuntimeView(runtime, this.workTracker.entries(), this.limits.maxSnapshotBytes)
   }
+  private candidateView(runtime: PetRuntime, next: PetState, appearance: ValidatedAppearance | null): PetView {
+    return projectCandidateView(runtime, next, appearance, this.workTracker.entries(), this.limits.maxSnapshotBytes)
+  }
+
   /**
    * Read the view addressed by the legacy single-pet entry point.
    * @returns 路径无关快照；revision仅代表持久提交，不是流帧号。
@@ -1313,34 +669,13 @@ export class PetStore {
    * @returns 仅该宠物的持久和运行态视图。
    */
   viewFor(petId: PetId): PetView { return this.runtimeView(this.runtime(petId)) }
-  private runtimeView(runtime: PetRuntime): PetView {
-    return this.fitWorkBudget(this.rawRuntimeView(runtime))
-  }
-  private rawRuntimeView(runtime: PetRuntime): PetView {
-    const { state, appearance, pending } = runtime
-    const now = Date.now()
-    const workSessions = state.profile.workEnabled ? arbitrateWorkSessions(this.work, now) : []
-    return { revision: state.revision, enabled: state.enabled, boundSessionId: state.boundSessionId,
-      profile: structuredClone(state.profile),
-      appearance: appearance && state.appearance
-        ? this.publicAppearance(appearance, state.appearance.revision, pending === undefined) : null,
-      growth: structuredClone(state.growth), placement: { ...state.placement },
-      renderer: { generation: runtime.generation, ready: runtime.ready },
-      command: runtime.command ? runtime.playback.get(runtime.command) ?? null : null,
-      work: state.profile.workEnabled ? arbitrateWork(this.work, now) : { state: 'idle', task: null },
-      ...(workSessions.length > 0 ? { workSessions } : {}),
-      pendingAppearance: pending && !pending.revoked ? {
-        requestId: pending.requestId,
-        ...this.publicAppearance(pending.appearance, pending.next.appearance.revision),
-      } : null }
-  }
   /**
    * Read a snapshot of the in-memory pet collection.
    * @returns 当前Store已提交的集合摘要；不包含素材路径或运行态。
    */
   collectionView(): PetCollectionView {
     this.requireFreshCollection()
-    return this.collectionSummary(this.collection)
+    return buildCollectionSummary(this.collection)
   }
   /**
    * Read a snapshot of the in-memory pet collection without synchronous disk reads.
@@ -1348,18 +683,7 @@ export class PetStore {
    */
   cachedCollectionView(): PetCollectionView {
     this.live()
-    return {
-      revision: this.collection.revision,
-      pets: [...this.runtimes.entries()].map(([petId, { state: pet }]) => ({
-        petId,
-        revision: pet.revision,
-        name: pet.profile.name,
-        enabled: pet.enabled,
-        appearance: pet.appearance === null ? null : { ...pet.appearance },
-        placement: { ...pet.placement },
-        growth: { enabled: pet.growth.enabled, currentStageId: pet.growth.currentStageId },
-      })),
-    }
+    return projectCachedCollectionView(this.collection.revision, this.runtimes)
   }
   /**
    * Read active pet's enabled state and desktop-interaction preferences from memory without disk reads.
@@ -1367,12 +691,7 @@ export class PetStore {
    */
   cachedDesktopInteraction(): { readonly enabled: boolean; readonly config: PetDesktopInteractionConfig } | undefined {
     this.live()
-    const target = this.runtimes.get(LEGACY_PET_ID) ?? this.runtimes.values().next().value
-    if (target === undefined) return undefined
-    return {
-      enabled: target.state.enabled,
-      config: desktopInteractionSettings(target.state.profile),
-    }
+    return projectCachedDesktopInteraction(this.runtimes)
   }
   /**
    * Reload the durable collection before returning its snapshot.
@@ -1384,70 +703,47 @@ export class PetStore {
     this.live()
     if (this.refreshFailure === undefined) {
       try {
-        if (readFileSync(this.path).equals(this.persistedBytes)) return this.collectionSummary(this.collection)
+        if (readFileSync(this.path).equals(this.persistedBytes)) return buildCollectionSummary(this.collection)
       } catch (error) {
-        if (!this.isTransientReadError(error)) throw error
+        if (!isTransientReadError(error)) throw error
       }
     }
-    return this.locked(signal, () => this.collectionSummary(this.collection))
-  }
-  private collectionSummary(collection: PetCollectionState): PetCollectionView {
-    return buildCollectionSummary(collection)
+    return this.locked(signal, () => buildCollectionSummary(this.collection))
   }
   /**
    * 按模板创建独立状态，引用同一已确认素材；旧成长事件与运行态不复制。
-   * @param templatePetId 模板实例。 @param name 新宠名称。 @param expectedCollectionRevision 已见集合修订。
-   * @param signal 提交前取消。 @returns 新身份与提交后的集合摘要。
+   * @param templatePetId 模板实例。
    * @param name Name of the requested resource or action.
    * @param expectedCollectionRevision Collection revision last read by the caller.
+   * @param signal 提交前取消。
    * @returns The new pet identity and confirmed collection snapshot.
    */
   async addPet(
     templatePetId: PetId, name: string, expectedCollectionRevision: number, signal: AbortSignal,
   ): Promise<{ petId: PetId; collection: PetCollectionView }> {
-    const templateId = parsePetId(templatePetId)
-    const validName = text(name, 64)
+    const templateId = parsePetId(templatePetId), validName = text(name, 64)
     return this.locked(signal, async (collection) => {
-      if (collection.state.revision !== expectedCollectionRevision) throw new Error('pet: collection revision conflict')
-      if (Object.keys(collection.state.pets).length >= this.limits.maxPets) throw new Error('pet: collection size limit')
-      const template = collection.state.pets[templateId]
-      if (template === undefined) throw new Error('pet: unknown template pet')
-      const clone = structuredClone(template)
-      clone.revision = 0
-      clone.profile.name = validName
-      clone.processedGrowthEvents = []
-      delete clone.surfacedDigestIds
-      clone.enabled = clone.enabled && clone.appearance !== null
-      const offset = (value: number): number => value <= 0x7fffffff - 24 ? value + 24 : value - 24
-      clone.placement = { ...clone.placement, x: offset(clone.placement.x), y: offset(clone.placement.y) }
-      const appearance = clone.appearance === null ? null : await this.assets.load(clone.appearance.id, clone.appearance.version)
-      const petId = parsePetId(`pet-${randomUUID()}`)
-      if (Object.hasOwn(collection.rawPets, petId)) throw new Error('pet: generated pet identity collision')
-      const root = { format: 2, revision: collection.state.revision + 1, pets: { ...collection.rawPets, [petId]: clone } }
-      const committed = parseCollection(root, this.limits)
-      const committedPet = committed.state.pets[petId]
-      if (committedPet === undefined) throw new Error('pet: committed pet missing')
-      const runtime = this.createRuntime(committedPet, appearance)
-      const serialized = JSON.stringify(root) + '\n'
+      const staged = await stageAddedPetCollection({
+        collection, templateId, validName, expectedCollectionRevision,
+        limits: this.limits, assets: this.assets, work: this.workTracker.entries(),
+      })
       try {
-        this.assertCollectionBudget(committed.state)
-        this.assertWriteBudget(this.runtimeView(runtime), clone.profile.workEnabled)
         signal.throwIfAborted(); this.live()
-        await writeFileAtomic(this.path, serialized, { mode: 0o600, dirMode: 0o700 })
-      } catch (error) { runtime.playback.dispose(); throw error }
-      this.persistedBytes = Buffer.from(serialized)
-      this.collection = committed.state
-      this.runtimes.set(petId, runtime)
+        await writeFileAtomic(this.path, staged.serialized, { mode: 0o600, dirMode: 0o700 })
+      } catch (error) { staged.runtime.playback.dispose(); throw error }
+      this.persistedBytes = Buffer.from(staged.serialized)
+      this.collection = staged.committed.state
+      this.runtimes.set(staged.petId, staged.runtime)
       this.changedCollection()
-      return { petId, collection: this.collectionSummary(this.collection) }
+      return { petId: staged.petId, collection: buildCollectionSummary(this.collection) }
     })
   }
   /**
    * 删除集合成员但保留共享素材；至少保留一只宠物。
-   * @param petId 待删除实例。 @param expectedCollectionRevision 已见集合修订。 @param signal 提交前取消。
-   * @returns 提交后的集合摘要。
+   * @param petId 待删除实例。
    * @param expectedCollectionRevision Collection revision last read by the caller.
    * @param signal Cancellation signal for the owning request or subscription.
+   * @returns 提交后的集合摘要。
    */
   async removePet(petId: PetId, expectedCollectionRevision: number, signal: AbortSignal): Promise<PetCollectionView> {
     this.live(); signal.throwIfAborted()
@@ -1455,98 +751,53 @@ export class PetStore {
     if (this.needsPetRefresh(id)) await this.refreshFromDisk(signal)
     const runtime = this.runtime(id)
     return this.locked(signal, async (collection) => {
-      if (collection.state.revision !== expectedCollectionRevision) throw new Error('pet: collection revision conflict')
-      if (!Object.hasOwn(collection.state.pets, id)) throw new Error('pet: unknown pet')
-      if (Object.keys(collection.state.pets).length <= 1) throw new Error('pet: cannot remove the last pet')
-      const pets = Object.fromEntries(Object.entries(collection.rawPets).filter(([key]) => key !== id))
-      const root = { format: 2, revision: collection.state.revision + 1, pets }
-      const committed = parseCollection(root, this.limits)
-      this.assertCollectionBudget(committed.state); signal.throwIfAborted(); this.live()
-      const serialized = JSON.stringify(root) + '\n'
+      const staged = stageRemovedPetCollection({ collection, petId: id, expectedCollectionRevision, limits: this.limits })
+      signal.throwIfAborted(); this.live()
       runtime.writing = true
       try {
-        await writeFileAtomic(this.path, serialized, { mode: 0o600, dirMode: 0o700 })
-        this.persistedBytes = Buffer.from(serialized)
-        this.collection = committed.state
-        if (runtime.command) runtime.playback.requestCancel(runtime.command, 'renderer-invalidated')
-        if (runtime.pending) runtime.pending.revoked = true
-        this.clearWhisper(runtime, 'deferred')
-        replacePending(runtime); runtime.ready = false; runtime.generation++
-        runtime.playback.dispose()
+        await writeFileAtomic(this.path, staged.serialized, { mode: 0o600, dirMode: 0o700 })
+        this.persistedBytes = Buffer.from(staged.serialized)
+        this.collection = staged.committed.state
+        teardownRemovedRuntime(runtime, (rt, removal) => { this.whispers.clearWhisper(rt, removal) })
         this.runtimes.delete(id)
         this.notify(runtime.observers)
         runtime.observers.clear()
         this.changedCollection()
-        return this.collectionSummary(this.collection)
+        return buildCollectionSummary(this.collection)
       } finally { runtime.writing = false }
     })
   }
   private async reconcile(collection: PetCollectionRead, bytes: Buffer, signal: AbortSignal): Promise<void> {
     if (bytes.equals(this.persistedBytes)) { this.refreshFailure = undefined; return }
-    if (collection.state.revision < this.collection.revision) throw new Error('pet: external collection revision rollback')
-    this.assertCollectionBudget(collection.state)
-    const changed: { id: PetId; runtime: PetRuntime; state: PetState; appearance: ValidatedAppearance | null; added: boolean }[] = []
-    const created: PetRuntime[] = []
-    const loaded = new Map<string, ValidatedAppearance>()
-    try {
-      for (const [key, state] of Object.entries(collection.state.pets)) {
-        const id = parsePetId(key), previous = this.runtimes.get(id)
-        if (previous && JSON.stringify(previous.state) === JSON.stringify(state)) continue
-        if (previous && state.revision <= previous.state.revision) throw new Error('pet: external pet revision conflict')
-        const selected = state.appearance
-        let appearance: ValidatedAppearance | null = null
-        if (selected !== null) {
-          if (previous?.appearance?.id === selected.id && previous.appearance.version === selected.version) appearance = previous.appearance
-          else {
-            const cacheKey = JSON.stringify([selected.id, selected.version])
-            appearance = loaded.get(cacheKey) ?? await this.assets.load(selected.id, selected.version)
-            loaded.set(cacheKey, appearance)
-          }
-        }
-        const runtime = previous ?? this.createRuntime(state, appearance)
-        if (!previous) created.push(runtime)
-        const projected = previous ? this.candidateView(runtime, state, appearance) : this.runtimeView(runtime)
-        this.assertBudget(projected)
-        changed.push({ id, runtime, state, appearance, added: previous === undefined })
-      }
-      signal.throwIfAborted(); this.live()
-    } catch (error) { for (const runtime of created) runtime.playback.dispose(); throw error }
-    const removed = [...this.runtimes.entries()].filter(([id]) => !Object.hasOwn(collection.state.pets, id))
+    const changed = await prepareExternalReconcile({
+      collection,
+      currentCollectionRevision: this.collection.revision,
+      runtimes: this.runtimes,
+      limits: this.limits,
+      assets: this.assets,
+      work: this.workTracker.entries(),
+      signal,
+      assertLive: () => { this.live() },
+    })
     this.collection = collection.state
     this.persistedBytes = Buffer.from(bytes)
     this.refreshFailure = undefined
-    for (const [id, runtime] of removed) {
-      if (runtime.command) runtime.playback.requestCancel(runtime.command, 'renderer-invalidated')
-      if (runtime.pending) runtime.pending.revoked = true
-      this.clearWhisper(runtime, 'deferred')
-      replacePending(runtime); runtime.ready = false; runtime.generation++
-      runtime.playback.dispose(); this.runtimes.delete(id)
-    }
-    for (const item of changed) {
-      const { id, runtime, state, appearance, added } = item
-      if (added) { this.runtimes.set(id, runtime); continue }
-      const previous = runtime.state
-      // A coalesced external revision may have hidden and re-shown this pet between snapshots.
-      if (runtime.whisper !== undefined && runtime.whisper.result === undefined) this.clearWhisper(runtime, 'deferred')
-      const oldAppearance = previous.appearance, nextAppearance = state.appearance
-      const invalidates = runtime.pending !== undefined || previous.enabled !== state.enabled
-        || previous.boundSessionId !== state.boundSessionId
-        || oldAppearance?.id !== nextAppearance?.id || oldAppearance?.version !== nextAppearance?.version
-        || oldAppearance?.revision !== nextAppearance?.revision
-      if (runtime.pending) runtime.pending.revoked = true
-      replacePending(runtime)
-      if (invalidates) this.invalidate(runtime)
-      runtime.state = state; runtime.appearance = appearance
-    }
-    for (const [, runtime] of removed) { this.notify(runtime.observers); runtime.observers.clear() }
-    for (const item of changed) if (!item.added) this.notify(item.runtime.observers)
+    const { removedRuntimes, updatedRuntimes } = applyExternalReconcile({
+      collection: collection.state,
+      runtimes: this.runtimes,
+      changed,
+      clearWhisper: (runtime, removal) => { this.whispers.clearWhisper(runtime, removal) },
+      invalidate: runtime => { this.invalidate(runtime) },
+    })
+    for (const runtime of removedRuntimes) { this.notify(runtime.observers); runtime.observers.clear() }
+    for (const runtime of updatedRuntimes) this.notify(runtime.observers)
     this.changedCollection()
   }
   private async locked<T>(signal: AbortSignal, operation: (collection: PetCollectionRead) => Promise<T> | T): Promise<T> {
     this.live(); signal.throwIfAborted()
     const pending = withFileLock(this.path, async () => {
       this.live(); signal.throwIfAborted()
-      const bytes = await this.readStateBytes(signal)
+      const bytes = await readStateBytesWithRetry(this.path, signal)
       const collection = parseCollection(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)), this.limits)
       await this.reconcile(collection, bytes, signal)
       return operation(collection)
@@ -1558,21 +809,6 @@ export class PetStore {
       if (signal.aborted && error instanceof Error && error.name === 'AbortError' && error.cause === signal.reason) throw signal.reason
       throw error
     } finally { this.operations.delete(pending) }
-  }
-  private isTransientReadError(error: unknown): boolean {
-    return error instanceof Error && 'code' in error && typeof error.code === 'string' && transientReadErrors.has(error.code)
-  }
-  private async readStateBytes(signal: AbortSignal): Promise<Buffer> {
-    let retries = 0
-    while (true) {
-      signal.throwIfAborted()
-      try { return await readFile(this.path, { signal }) }
-      catch (error) {
-        const delay = stateReadRetryMs[retries++]
-        if (delay === undefined || !this.isTransientReadError(error)) throw error
-        await wait(delay, undefined, { signal })
-      }
-    }
   }
   private async lockedFor<T>(
     petId: PetId, runtime: PetRuntime, signal: AbortSignal,
@@ -1589,17 +825,9 @@ export class PetStore {
   }
   private invalidate(runtime: PetRuntime): void {
     if (runtime.command) runtime.playback.requestCancel(runtime.command, 'renderer-invalidated')
-    this.clearWhisper(runtime, 'deferred')
+    this.whispers.clearWhisper(runtime, 'deferred')
     runtime.generation++
     runtime.ready = false
-  }
-  private candidateView(runtime: PetRuntime, next: PetState, appearance: ValidatedAppearance | null): PetView {
-    return this.fitWorkBudget({
-      ...this.rawRuntimeView(runtime), revision: next.revision, enabled: next.enabled, boundSessionId: next.boundSessionId,
-      profile: structuredClone(next.profile), placement: next.placement, growth: next.growth,
-      appearance: appearance && next.appearance ? this.publicAppearance(appearance, next.appearance.revision, true) : null,
-      pendingAppearance: null,
-    })
   }
   private async commit(
     petId: PetId, runtime: PetRuntime, next: PetState, appearance: ValidatedAppearance | null, signal: AbortSignal,
@@ -1642,7 +870,7 @@ export class PetStore {
     if (appearance === null || selection === null) throw new Error('pet: changed appearance selection required')
     const requestId = randomUUID()
     this.assertBudget({ ...this.runtimeView(runtime), pendingAppearance: {
-      requestId, ...this.publicAppearance(appearance, selection.revision),
+      requestId, ...projectPublicAppearance(appearance, selection.revision),
     } })
     const releaseAsset = await this.assets.holdCandidate(appearance.id, appearance.version)
     if (signal.aborted || this.disposed || this.closing) {
@@ -1655,28 +883,24 @@ export class PetStore {
     replacePending(runtime, pending)
     this.invalidate(runtime); this.changedPet(runtime); return this.runtimeView(runtime)
   }
-  private referencesAppearance(collection: PetCollectionState, id: string, version: string): boolean {
-    return Object.values(collection.pets).some(pet => pet.appearance?.id === id && pet.appearance.version === version
-      || pet.growth.stages.some(stage => stage.appearanceId === id && stage.appearanceVersion === version))
-  }
 
   /**
    * 读取自定义形象和当前占用状态，处理删除时还会重查引用。
-   * @param signal 取消信号。 @returns 用户可管理的素材身份及大小。
+   * @param signal 取消信号。
    * @returns The installed custom appearance versions and their current use.
    */
   async listCustomAppearances(signal: AbortSignal): Promise<PetCustomAppearance[]> {
     return this.locked(signal, async ({ state }) => {
       const installed = await this.assets.listCustom()
       return Promise.all(installed.map(async entry => ({
-        ...entry, used: this.referencesAppearance(state, entry.id, entry.version) || await this.assets.isHeld(entry.id, entry.version),
+        ...entry,
+        used: collectionReferencesAppearance(state, entry.id, entry.version) || await this.assets.isHeld(entry.id, entry.version),
       })))
     })
   }
-
   /**
    * 删除确实未被任何宠物、成长阶段或同机候选引用的指定自定义版本。
-   * @param id 形象身份。 @param version 形象版本。 @param signal 移出素材前可取消。
+   * @param id 形象身份。
    * @param version Version of the resource or to-do identified by this operation.
    * @param signal Cancellation signal for the owning request or subscription.
    */
@@ -1684,7 +908,7 @@ export class PetStore {
     id = text(id)
     version = text(version)
     await this.locked(signal, async ({ state }) => {
-      if (this.referencesAppearance(state, id, version) || await this.assets.isHeld(id, version)) {
+      if (collectionReferencesAppearance(state, id, version) || await this.assets.isHeld(id, version)) {
         throw new Error('pet: appearance in use')
       }
       const installed = await this.assets.listCustom()
@@ -1692,7 +916,6 @@ export class PetStore {
       await this.assets.removeCustom(id, version, signal)
     })
   }
-
   /**
    * Consume a live renderer gesture once, or a completed owner-requested feeding playback.
    * @param petId - Exact pet carrying the renderer state.
@@ -1705,44 +928,7 @@ export class PetStore {
     generation: number,
     token: { sleepOrdinal: number } | { gestureOrdinal: number } | { feedingPlayback: string },
   ): boolean {
-    const runtime = this.runtime(petId)
-    if (!runtime.ready || !runtime.state.enabled || runtime.generation !== generation || runtime.pending !== undefined) return false
-    const previous = runtime.userInteraction
-    const marker: NonNullable<PetRuntime['userInteraction']> = previous?.generation === generation
-      ? previous
-      : { generation, sleepOrdinal: 0, gestureOrdinal: 0 }
-    if ('sleepOrdinal' in token) {
-      if (!Number.isSafeInteger(token.sleepOrdinal) || token.sleepOrdinal <= marker.sleepOrdinal) return false
-      marker.sleepOrdinal = token.sleepOrdinal
-    } else if ('gestureOrdinal' in token) {
-      if (!Number.isSafeInteger(token.gestureOrdinal) || token.gestureOrdinal <= marker.gestureOrdinal) return false
-      marker.gestureOrdinal = token.gestureOrdinal
-    } else {
-      const command = runtime.command === null ? undefined : runtime.playback.get(runtime.command)
-      if (command?.status !== 'ended' || !command.rendererTerminalReported || command.sessionId !== PET_OWNER_SESSION
-        || command.rendererGeneration !== generation || command.playbackId !== token.feedingPlayback
-        || marker.feedingPlayback === token.feedingPlayback
-        || !runtime.appearance?.actions.some(action => action.name === command.name && action.pool === 'baifan')) return false
-      marker.feedingPlayback = token.feedingPlayback
-    }
-    runtime.userInteraction = marker
-    runtime.lastInteractionAt = Date.now()
-    if ('sleepOrdinal' in token) {
-      // Actual sleep/wake direction is tracked by `recordPetInteraction`.
-      runtime.lastInteractionKind = 'sleep-toggle'
-    } else if ('gestureOrdinal' in token) {
-      runtime.userSleeping = false
-      runtime.lastInteractionKind = 'gesture'
-    } else {
-      runtime.userSleeping = false
-      runtime.lastInteractionKind = 'feed'
-    }
-    return true
-  }
-
-  private resolveOptionalPetId(petId: PetId | string | undefined): PetId | undefined {
-    if (petId !== undefined) return parsePetId(petId)
-    return this.runtimes.has(LEGACY_PET_ID) ? LEGACY_PET_ID : [...this.runtimes.keys()][0]
+    return claimRuntimeUserInteraction(this.runtime(petId), generation, token)
   }
 
   /**
@@ -1753,13 +939,10 @@ export class PetStore {
    */
   readSurfacedDigestIds(petId?: PetId, nowMs = Date.now()): Record<string, number> {
     if (this.disposed || this.closing) return {}
-    const targetId = this.resolveOptionalPetId(petId)
-    if (targetId === undefined) return {}
-    const runtime = this.runtimes.get(targetId)
-    if (runtime === undefined) return {}
-    return pruneSurfacedDigestIds(runtime.state.surfacedDigestIds, nowMs) ?? {}
+    const targetId = resolveOptionalRuntimePetId(this.runtimes, petId)
+    const runtime = targetId === undefined ? undefined : this.runtimes.get(targetId)
+    return runtime === undefined ? {} : (pruneSurfacedDigestIds(runtime.state.surfacedDigestIds, nowMs) ?? {})
   }
-
   /**
    * Persist one newly surfaced global memory digest identifier with bounded pruning (`<= 64`, `<= 14d`).
    * @param id - Surfaced memory digest identifier.
@@ -1772,26 +955,15 @@ export class PetStore {
     if (!Number.isFinite(atMs) || atMs < 0) throw new Error('pet: invalid surfaced digest timestamp')
     await this.locked(this.syncAbort.signal, async (collection) => {
       if (this.disposed || this.closing) return
-      const targetId = petId !== undefined ? parsePetId(petId) : this.resolveOptionalPetId(undefined)
+      const targetId = resolveOptionalRuntimePetId(this.runtimes, petId)
       if (targetId === undefined) return
       const current = collection.state.pets[targetId]
       const runtime = this.runtimes.get(targetId)
       if (current === undefined || runtime === undefined || runtime.pending !== undefined || runtime.writing) return
-      const merged: Record<string, number> = { ...(current.surfacedDigestIds ?? {}) }
-      const existingAt = merged[cleanId]
-      if (existingAt !== undefined && existingAt >= atMs) return
-      merged[cleanId] = atMs
-      const pruned = pruneSurfacedDigestIds(merged, Math.max(Date.now(), atMs))
-      const next: PetState = {
-        ...structuredClone(current),
-        revision: current.revision + 1,
-        ...(pruned === undefined ? {} : { surfacedDigestIds: pruned }),
-      }
-      if (pruned === undefined) delete next.surfacedDigestIds
-      await this.commit(targetId, runtime, next, runtime.appearance, this.syncAbort.signal, collection)
+      const next = buildNextSurfacedDigestState(current, cleanId, atMs)
+      if (next !== undefined) await this.commit(targetId, runtime, next, runtime.appearance, this.syncAbort.signal, collection)
     })
   }
-
   /**
    * Apply or clear a transient companion mood label for the selected pet without mutating durable persona files.
    * @param petId - Target pet identifier (defaults to `LEGACY_PET_ID` or first pet).
@@ -1799,32 +971,16 @@ export class PetStore {
    * @returns Sanitized mood label stored in runtime memory, or `undefined` when cleared.
    */
   applyMoodLabel(petId: PetId | string | undefined, moodLabel: string | undefined): string | undefined {
-    if (this.disposed || this.closing) return undefined
-    const targetId = this.resolveOptionalPetId(petId)
-    if (targetId === undefined) return undefined
-    const runtime = this.runtimes.get(targetId)
-    if (runtime === undefined) return undefined
-    const next = sanitizeMoodLabel(moodLabel)
-    runtime.moodLabel = next
-    return next
+    return this.disposed || this.closing ? undefined : applyRuntimeMoodLabel(this.runtimes, petId, moodLabel)
   }
-
   /**
    * Check whether the user explicitly put the selected pet to sleep during the current session.
    * @param petId - Optional target pet identifier.
    * @returns `true` only when explicit user-initiated sleep is active.
    */
   isUserSleeping(petId?: PetId | string): boolean {
-    if (this.disposed || this.closing) return false
-    if (petId !== undefined) {
-      return this.runtimes.get(parsePetId(petId))?.userSleeping === true
-    }
-    for (const runtime of this.runtimes.values()) {
-      if (runtime.userSleeping === true) return true
-    }
-    return false
+    return !this.disposed && !this.closing && isRuntimeUserSleeping(this.runtimes, petId)
   }
-
   /**
    * Record a tactile gesture, hydration/feeding treat, or explicit sleep/wake transition in runtime memory.
    * @param petId - Optional target pet identifier.
@@ -1835,21 +991,8 @@ export class PetStore {
     petId: PetId | string | undefined,
     action: 'sleep' | 'wake' | 'feed' | 'drink' | 'petting' | 'poke' | 'tickle' | 'soothe',
   ): boolean {
-    if (this.disposed || this.closing) return false
-    const targetId = this.resolveOptionalPetId(petId)
-    if (targetId === undefined) return false
-    const runtime = this.runtimes.get(targetId)
-    if (runtime === undefined || !runtime.state.enabled) return false
-    runtime.lastInteractionAt = Date.now()
-    runtime.lastInteractionKind = action
-    if (action === 'sleep') {
-      runtime.userSleeping = true
-    } else {
-      runtime.userSleeping = false
-    }
-    return true
+    return !this.disposed && !this.closing && recordRuntimePetInteraction(this.runtimes, petId, action)
   }
-
   /**
    * Persist a new `PetVibePreset` on the selected pet's `pet.json` profile without touching `persona.json`.
    * @param petId - Optional target pet identifier.
@@ -1860,40 +1003,26 @@ export class PetStore {
   async setVibePreset(petId: PetId | string | undefined, vibePreset: PetVibePreset, signal: AbortSignal): Promise<PetView> {
     return this.updateProactiveSettings({ ...(petId === undefined ? {} : { petId }), vibePreset }, signal)
   }
-
   /**
    * Atomically update proactive chat & L0 ambient sight settings in `pet.json` under file lock without CAS races.
    * @param request - Partial proactive chat and ambient sight settings.
    * @param signal - Request cancellation signal.
    * @returns Updated `PetView`.
    */
-  async updateProactiveSettings(
-    request: ProactiveSettingsPatch,
-    signal: AbortSignal,
-  ): Promise<PetView> {
+  async updateProactiveSettings(request: ProactiveSettingsPatch, signal: AbortSignal): Promise<PetView> {
     this.live()
     signal.throwIfAborted()
     const normalizedHotkey = validateProactiveSettingsPatch(request)
     return this.locked(signal, async (collection) => {
-      const targetId = request.petId !== undefined
-        ? parsePetId(request.petId)
-        : (Object.hasOwn(collection.state.pets, LEGACY_PET_ID)
-          ? LEGACY_PET_ID
-          : (() => {
-            const firstKey = Object.keys(collection.state.pets)[0]
-            return firstKey === undefined ? undefined : parsePetId(firstKey)
-          })())
-      if (targetId === undefined) throw new Error('pet: unknown or removed pet')
-      const current = collection.state.pets[targetId]
-      const runtime = this.runtimes.get(targetId)
-      if (current === undefined || runtime === undefined) throw new Error('pet: unknown or removed pet')
+      const targetId = resolveCollectionTargetPetId(collection.state, request.petId)
+      const current = targetId === undefined ? undefined : collection.state.pets[targetId]
+      const runtime = targetId === undefined ? undefined : this.runtimes.get(targetId)
+      if (targetId === undefined || current === undefined || runtime === undefined) throw new Error('pet: unknown or removed pet')
       if (runtime.pending) throw new Error('pet: pending appearance confirmation')
-
       const nextProfile = mergeProactiveProfile(current.profile, request, normalizedHotkey)
       return this.prepare(targetId, runtime, current, updateState(current, { profile: nextProfile }), signal, 'appearance', collection)
     })
   }
-
   /**
    * Change settings through the legacy single-pet entry point.
    * @param update owner设定。
@@ -1945,6 +1074,29 @@ export class PetStore {
   async importAppearance(manifestJson: string, files: PetImportFile[], expectedRevision: number, signal: AbortSignal): Promise<PetView> {
     return this.importAppearanceFor(LEGACY_PET_ID, manifestJson, files, expectedRevision, signal)
   }
+  private async importAppearanceCandidate(
+    petId: PetId,
+    expectedRevision: number,
+    signal: AbortSignal,
+    loadPreview: () => Promise<ValidatedAppearance> | ValidatedAppearance,
+    installCandidate: () => Promise<ValidatedAppearance>,
+  ): Promise<PetView> {
+    this.live(); signal.throwIfAborted()
+    const id = parsePetId(petId)
+    if (this.needsPetRefresh(id)) await this.refreshFromDisk(signal)
+    const runtime = this.runtime(id)
+    return this.lockedFor(id, runtime, signal, async (current, collection) => {
+      if (runtime.pending) throw new Error('pet: pending appearance confirmation')
+      this.compare(current, expectedRevision)
+      const preview = await loadPreview()
+      assertImportAppearanceCandidateBudget({
+        current, runtime, preview, limits: this.limits, work: this.workTracker.entries(),
+      })
+      signal.throwIfAborted()
+      const candidate = await installCandidate()
+      return this.prepare(id, runtime, current, updateState(current, { appearance: { id: candidate.id, version: candidate.version } }), signal, 'appearance', collection)
+    })
+  }
   /**
    * Prepare a validated custom appearance candidate for the selected pet.
    * @param petId 宠物实例。
@@ -1957,31 +1109,11 @@ export class PetStore {
   async importAppearanceFor(
     petId: PetId, manifestJson: string, files: PetImportFile[], expectedRevision: number, signal: AbortSignal,
   ): Promise<PetView> {
-    this.live(); signal.throwIfAborted()
-    const id = parsePetId(petId)
-    if (this.needsPetRefresh(id)) await this.refreshFromDisk(signal)
-    const runtime = this.runtime(id)
-    return this.lockedFor(id, runtime, signal, async (current, collection) => {
-      if (runtime.pending) throw new Error('pet: pending appearance confirmation')
-      this.compare(current, expectedRevision)
-      const preview = this.assets.preview(manifestJson, files)
-      const projected = updateState(current, { appearance: { id: preview.id, version: preview.version } })
-      const changing = current.appearance === null || current.appearance.id !== preview.id || current.appearance.version !== preview.version
-      if (!changing && projected.appearance && current.appearance) projected.appearance.revision = current.appearance.revision
-      projected.revision = current.revision + 1
-      const validated = parseState(projected, this.limits)
-      this.assertWriteBudget(this.candidateView(runtime, validated, preview), validated.profile.workEnabled)
-      if (changing) {
-        const selection = validated.appearance
-        if (selection === null) throw new Error('pet: imported appearance selection required')
-        this.assertBudget({ ...this.runtimeView(runtime), pendingAppearance: {
-          requestId: '0'.repeat(36), ...this.publicAppearance(preview, selection.revision),
-        } })
-      }
-      signal.throwIfAborted()
-      const candidate = await this.assets.install(manifestJson, files, signal)
-      return this.prepare(id, runtime, current, updateState(current, { appearance: { id: candidate.id, version: candidate.version } }), signal, 'appearance', collection)
-    })
+    return this.importAppearanceCandidate(
+      petId, expectedRevision, signal,
+      () => this.assets.preview(manifestJson, files),
+      () => this.assets.install(manifestJson, files, signal),
+    )
   }
   /**
    * 用户主动选择随包提供的固定原版素材；仍需 renderer 确认后生效。
@@ -1991,31 +1123,11 @@ export class PetStore {
    * @returns The selected pet with its built-in appearance candidate prepared.
    */
   async importBuiltinPetAppearance(petId: PetId, expectedRevision: number, signal: AbortSignal): Promise<PetView> {
-    this.live(); signal.throwIfAborted()
-    const id = parsePetId(petId)
-    if (this.needsPetRefresh(id)) await this.refreshFromDisk(signal)
-    const runtime = this.runtime(id)
-    return this.lockedFor(id, runtime, signal, async (current, collection) => {
-      if (runtime.pending) throw new Error('pet: pending appearance confirmation')
-      this.compare(current, expectedRevision)
-      const preview = await this.assets.previewBuiltin()
-      const projected = updateState(current, { appearance: { id: preview.id, version: preview.version } })
-      const changing = current.appearance === null || current.appearance.id !== preview.id || current.appearance.version !== preview.version
-      if (!changing && projected.appearance && current.appearance) projected.appearance.revision = current.appearance.revision
-      projected.revision = current.revision + 1
-      const validated = parseState(projected, this.limits)
-      this.assertWriteBudget(this.candidateView(runtime, validated, preview), validated.profile.workEnabled)
-      if (changing) {
-        const selection = validated.appearance
-        if (selection === null) throw new Error('pet: imported appearance selection required')
-        this.assertBudget({ ...this.runtimeView(runtime), pendingAppearance: {
-          requestId: '0'.repeat(36), ...this.publicAppearance(preview, selection.revision),
-        } })
-      }
-      signal.throwIfAborted()
-      const candidate = await this.assets.installBuiltin(signal)
-      return this.prepare(id, runtime, current, updateState(current, { appearance: { id: candidate.id, version: candidate.version } }), signal, 'appearance', collection)
-    })
+    return this.importAppearanceCandidate(
+      petId, expectedRevision, signal,
+      () => this.assets.previewBuiltin(),
+      () => this.assets.installBuiltin(signal),
+    )
   }
   /**
    * Resolve a prepared appearance through the single-pet entry point.
@@ -2099,12 +1211,12 @@ export class PetStore {
   }
   /**
    * Apply a growth event through the single-pet entry point.
-   * @param session 真实根会话。 @param targetStageId 用户配置阶段。 @param eventId 去重身份。
-   * @param expectedRevision CAS修订。 @param signal 提交前取消。
-   * @returns 候选或已提交状态，重复事件不重复成长。
+   * @param session 真实根会话。
    * @param targetStageId Growth stage to apply to the selected pet.
    * @param eventId Idempotency key identifying this event.
+   * @param expectedRevision CAS修订。
    * @param signal Cancellation signal for the owning request or subscription.
+   * @returns 候选或已提交状态，重复事件不重复成长。
    */
   async grow(
     session: SessionId, targetStageId: string, eventId: string, expectedRevision: number, signal: AbortSignal,
@@ -2113,13 +1225,13 @@ export class PetStore {
   }
   /**
    * Prepare a growth stage transition for the selected pet.
-   * @param petId 宠物实例。 @param _session 原根会话。 @param targetStageId 已配置阶段。
-   * @param eventId 事件身份。 @param expectedRevision 单宠修订。 @param signal 提交前取消。
-   * @param requireSoleLegacy 为true时在写锁内要求唯一旧宠。 @returns 该宠候选或提交视图。
+   * @param petId 宠物实例。
    * @param _session Owning Session supplied by the Remote dispatcher.
    * @param targetStageId Growth stage to apply to the selected pet.
+   * @param eventId 事件身份。
    * @param expectedRevision State revision last read by the caller.
    * @param signal Cancellation signal for the owning request or subscription.
+   * @param requireSoleLegacy 为true时在写锁内要求唯一旧宠。
    * @returns The selected pet after preparing the requested growth transition.
    */
   async growFor(
@@ -2144,49 +1256,11 @@ export class PetStore {
     id: PetId, runtime: PetRuntime, current: PetState, collection: PetCollectionRead,
     targetStageId: string, eventId: string, expectedRevision: number, signal: AbortSignal,
   ): Promise<PetView> {
-    const previous = current.processedGrowthEvents.find(row => row.id === eventId)
-    if (previous) { if (previous.targetStageId !== targetStageId) throw new Error('pet: growth event identity mismatch'); return this.runtimeView(runtime) }
-    if (runtime.pending) throw new Error('pet: pending appearance confirmation')
-    this.compare(current, expectedRevision)
-    if (!current.growth.enabled) throw new Error('pet: growth disabled')
-    if (!current.growth.stages.some(row => row.id === targetStageId)) throw new Error('pet: unknown growth stage')
-    const next = updateState(current, { growth: { currentStageId: targetStageId } })
-    next.processedGrowthEvents.push({ id: eventId, targetStageId })
-    next.processedGrowthEvents = next.processedGrowthEvents.slice(-this.limits.maxGrowthEvents)
-    return this.prepare(id, runtime, current, next, signal, 'growth', collection)
-  }
-  private syncWorkExpiryTimer(): void {
-    if (this.workExpiryTimer !== undefined) {
-      clearTimeout(this.workExpiryTimer)
-      this.workExpiryTimer = undefined
-    }
-    if (this.disposed || this.closing) return
-    let earliestExpiry: number | undefined
-    for (const entry of this.work.values()) {
-      if (entry.state !== 'success' && entry.state !== 'error') continue
-      const expiresAt = entry.updatedAt + WORK_TERMINAL_KEEP_MS + 1
-      if (earliestExpiry === undefined || expiresAt < earliestExpiry) earliestExpiry = expiresAt
-    }
-    if (earliestExpiry === undefined) return
-    const delay = Math.min(2_147_483_647, Math.max(0, earliestExpiry - Date.now()))
-    const timer = setTimeout(() => {
-      if (this.workExpiryTimer !== timer) return
-      this.workExpiryTimer = undefined
-      if (this.disposed || this.closing) return
-      const now = Date.now()
-      let expired = false
-      for (const [sessionId, entry] of this.work) {
-        if ((entry.state === 'success' || entry.state === 'error') && now - entry.updatedAt > WORK_TERMINAL_KEEP_MS) {
-          this.work.delete(sessionId)
-          this.workHasTodoTask.delete(sessionId)
-          expired = true
-        }
-      }
-      this.syncWorkExpiryTimer()
-      if (expired) this.changedWork()
-    }, delay)
-    timer.unref()
-    this.workExpiryTimer = timer
+    const plan = buildGrowthTransitionState({
+      runtime, current, targetStageId, eventId, expectedRevision, maxGrowthEvents: this.limits.maxGrowthEvents,
+    })
+    if (plan.duplicate) return this.runtimeView(runtime)
+    return this.prepare(id, runtime, current, plan.next, signal, 'growth', collection)
   }
   /**
    * Update the desktop pet work-state display.
@@ -2196,32 +1270,7 @@ export class PetStore {
    * @param title 可选会话短标题（最多保留 24 个字符）。
    */
   setWork(sessionId: string, state: PetWorkState | null, task?: string | null, title?: string | null): void {
-    this.live()
-    if (state === null) {
-      this.work.delete(sessionId)
-      this.workHasTodoTask.delete(sessionId)
-    } else {
-      const prev = this.work.get(sessionId)
-      const rawTitle = typeof title === 'string' && title.trim().length > 0 ? title.trim() : prev?.title
-      const boundedTitle = rawTitle ? Array.from(rawTitle).slice(0, 24).join('') : undefined
-      let nextTask: string | null
-      if (state === 'thinking') {
-        this.workHasTodoTask.delete(sessionId)
-        nextTask = task ?? null
-      } else if (this.workHasTodoTask.has(sessionId)) {
-        nextTask = prev?.task ?? null
-      } else {
-        nextTask = task === undefined ? (prev?.task ?? null) : task
-      }
-      this.work.set(sessionId, {
-        state,
-        task: nextTask,
-        ...(boundedTitle === undefined ? {} : { title: boundedTitle }),
-        updatedAt: Date.now(),
-      })
-    }
-    this.syncWorkExpiryTimer()
-    this.changedWork()
+    this.workTracker.setWork(sessionId, state, task, title)
   }
   /**
    * Record the work task feeding desktop pet status arbitration.
@@ -2229,14 +1278,7 @@ export class PetStore {
    * @param task todo 当前项；没有活动条目时不制造幽灵条目。
    */
   setWorkTask(sessionId: string, task: string | null): void {
-    this.live()
-    const entry = this.work.get(sessionId)
-    if (entry === undefined) return
-    if (typeof task === 'string' && task.length > 0) this.workHasTodoTask.add(sessionId)
-    else this.workHasTodoTask.delete(sessionId)
-    entry.task = task; entry.updatedAt = Date.now()
-    this.syncWorkExpiryTimer()
-    this.changedWork()
+    this.workTracker.setWorkTask(sessionId, task)
   }
   /**
    * Clear any cached work-state arbitration entry when a root Session is disposed.
@@ -2244,12 +1286,7 @@ export class PetStore {
    * @returns 若存在旧条目并已清理则返回 `true`。
    */
   clearWork(sessionId: string): boolean {
-    if (this.disposed || this.closing) return false
-    if (!this.work.delete(sessionId)) return false
-    this.workHasTodoTask.delete(sessionId)
-    this.syncWorkExpiryTimer()
-    this.changedWork()
-    return true
+    return this.workTracker.clearWork(sessionId)
   }
   /**
    * Read the appearance action catalog through the single-pet entry point.
@@ -2266,17 +1303,7 @@ export class PetStore {
    * @returns 该宠已准入的动作目录。
    */
   catalogFor(petId: PetId, id: string, version: string): PetCatalog {
-    const runtime = this.runtime(petId)
-    const current = runtime.appearance
-    const selected = runtime.state.appearance
-    if (current && selected && current.id === id && current.version === version) {
-      return buildPetCatalog(current, selected.revision)
-    }
-    const pending = runtime.pending
-    if (pending && !pending.revoked && pending.appearance.id === id && pending.appearance.version === version) {
-      return buildPetCatalog(pending.appearance, pending.next.appearance.revision)
-    }
-    throw new Error('pet: catalog appearance not current or pending')
+    return projectCatalogForRuntime(this.runtime(petId), id, version)
   }
   /**
    * Record renderer readiness through the single-pet entry point.
@@ -2309,32 +1336,14 @@ export class PetStore {
     if (generation !== runtime.generation || runtime.pending) throw new Error('pet: stale renderer generation or pending appearance')
     if (!runtime.appearance) throw new Error('pet: no confirmed appearance')
     runtime.ready = true; this.changedPet(runtime)
-    const view = this.runtimeView(runtime)
-    if (runtime.state.enabled && startupGreetingSettings(runtime.state.profile).enabled
-      && greetingOptions?.silent !== true && !this.startupGreetedPets.has(id)) {
-      this.startupGreetedPets.add(id)
-      const now = greetingOptions?.now ?? new Date()
-      const nextCursor = this.greetingCursorByPet.get(id) ?? 0
-      if (greetingOptions?.random === undefined) this.greetingCursorByPet.set(id, nextCursor + 1)
-      const effectiveMood = greetingOptions?.moodLabel ?? runtime.moodLabel
-      const greetingText = buildStartupGreeting({
-        name: runtime.state.profile.name,
-        now,
-        ...(runtime.state.profile.startupGreeting?.lines === undefined ? {} : { lines: runtime.state.profile.startupGreeting.lines }),
-        ...(greetingOptions?.random === undefined ? { cursor: nextCursor } : { random: greetingOptions.random }),
-        ...(effectiveMood === undefined ? {} : { moodLabel: effectiveMood }),
-      })
-      return {
-        ...view,
-        startupGreeting: {
-          greetingId: randomUUID(),
-          generation: runtime.generation,
-          text: greetingText,
-          expiresAt: now.getTime() + 10_000,
-        },
-      }
-    }
-    return greetingOptions === undefined ? view : { ...view, startupGreeting: null }
+    return applyStartupGreetingIfEligible({
+      view: this.runtimeView(runtime),
+      petId: id,
+      runtime,
+      startupGreetedPets: this.startupGreetedPets,
+      greetingCursorByPet: this.greetingCursorByPet,
+      ...(greetingOptions === undefined ? {} : { greetingOptions }),
+    })
   }
   /**
    * Retire a renderer through the single-pet entry point.
@@ -2362,10 +1371,10 @@ export class PetStore {
   }
   /**
    * Request an action through the single-pet playback entry point.
-   * @param session 真实根会话。 @param name 当前动作。 @param appearanceRevision 当前修订。
-   * @param commandId 工具调用或owner请求身份。 @returns accepted受理记录，忙时拒绝而不抢占。
+   * @param session 真实根会话。
    * @param name Name of the requested resource or action.
    * @param appearanceRevision Revision of the requested or previously displayed appearance.
+   * @param commandId 工具调用或owner请求身份。
    * @returns The playback record accepted for the selected action.
    */
   play(session: SessionId, name: string, appearanceRevision: number, commandId: PetCommandId): PlaybackRecord {
@@ -2382,23 +1391,12 @@ export class PetStore {
    */
   playFor(petId: PetId, session: SessionId, name: string, appearanceRevision: number, commandId: PetCommandId): PlaybackRecord {
     const id = parsePetId(petId), runtime = this.runtime(id)
-    text(name); text(commandId)
-    if (runtime.writing) throw new Error('pet: commit in progress; retry')
-    if (!runtime.state.enabled || !runtime.ready || runtime.pending || !runtime.appearance || !runtime.state.appearance) throw new Error('pet: renderer not ready')
-    if (runtime.state.appearance.revision !== appearanceRevision) throw new Error('pet: appearance revision conflict')
-    if (!runtime.appearance.actions.some(row => row.name === name)) throw new Error('pet: unknown current action')
-    const now = Date.now()
-    const prospective: PlaybackRecord = {
-      playbackId: brandString<PlaybackRecord['playbackId']>(`pb-${'z'.repeat(11)}-${'z'.repeat(11)}`),
-      petId: id, sessionId: session, commandId, name, appearanceRevision,
-      rendererGeneration: runtime.generation, status: 'accepted', createdAt: now, updatedAt: now, rendererTerminalReported: false,
-    }
-    this.assertBudget({ ...this.runtimeView(runtime), command: prospective })
-    const record = runtime.playback.create({
-      petId: id, sessionId: session, commandId, name, appearanceRevision,
-      rendererGeneration: runtime.generation,
+    const record = dispatchRuntimePlayback({
+      runtime, petId: id, session, name, appearanceRevision, commandId,
+      work: this.workTracker.entries(), maxSnapshotBytes: this.limits.maxSnapshotBytes,
     })
-    runtime.command = record; this.changedPet(runtime); return record
+    this.changedPet(runtime)
+    return record
   }
   /**
    * Stop playback through the single-pet entry point.
@@ -2432,12 +1430,9 @@ export class PetStore {
    */
   reportFor(petId: PetId, receipt: PlaybackReport): PlaybackOutcome {
     const id = parsePetId(petId), runtime = this.runtime(id)
-    if (receipt.petId !== id) return 'identity-mismatch'
-    const active = runtime.command
-    if (!active || receipt.rendererGeneration !== runtime.generation || receipt.sessionId !== active.sessionId
-      || receipt.appearanceRevision !== active.appearanceRevision) return 'identity-mismatch'
-    if (typeof receipt.reason === 'string' && (Buffer.byteLength(receipt.reason) > 256 || hasAsciiControl(receipt.reason))) return 'invalid'
-    const result = runtime.playback.report(receipt); if (result === 'ok') this.changedPet(runtime); return result
+    const result = reportRuntimePlayback(runtime, id, receipt)
+    if (result === 'ok') this.changedPet(runtime)
+    return result
   }
   /**
    * Wait for the matching desktop action receipt.
@@ -2463,25 +1458,18 @@ export class PetStore {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
-    if (this.workExpiryTimer !== undefined) {
-      clearTimeout(this.workExpiryTimer)
-      this.workExpiryTimer = undefined
-    }
-    this.workHasTodoTask.clear()
-    this.stopWatcher()
+    this.workTracker.dispose()
+    this.fileWatcher.stop()
     this.syncAbort.abort(new Error('pet store disposed'))
     for (const runtime of this.runtimes.values()) {
-      this.clearWhisper(runtime, 'deferred')
+      this.whispers.clearWhisper(runtime, 'deferred')
       replacePending(runtime)
       runtime.playback.dispose()
       runtime.observers.clear()
     }
     this.runtimes.clear()
     this.observers.clear()
-    this.chatReplyObservers.clear()
-    this.silentNoticeObservers.clear()
-    this.chatSessions.clear()
-    this.trackedChatInputs.clear()
-    this.verifiedPetMessages.clear()
+    this.whispers.dispose()
+    this.chatState.dispose()
   }
 }

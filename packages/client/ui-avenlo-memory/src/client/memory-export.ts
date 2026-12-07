@@ -1,10 +1,10 @@
 /**
- * Pure Markdown backup serializer for Avenlo long-term memories.
- * Groups active/visible records by domain (`project`, `study`, `personal`) in clean UTF-8
- * Markdown suitable for local backup, Obsidian, or Notion import.
+ * Pure Markdown & structured JSON backup serializer and safe bounded import parser
+ * for Avenlo long-term memories.
  */
 import type {
   MemoryCategory,
+  MemoryDomain,
   MemoryId,
   MemoryPreference,
   MemoryRecord,
@@ -17,6 +17,93 @@ export type MemoryExportDomain = 'project' | 'study' | 'personal'
 
 /** Ordered domain sections emitted in the generated Markdown backup. */
 export const MEMORY_EXPORT_DOMAIN_ORDER: readonly MemoryExportDomain[] = ['project', 'study', 'personal']
+
+/** Current schema version for structured long-term memory JSON backups. */
+export const MEMORY_BACKUP_SCHEMA_VERSION = 1 as const
+
+/** Hard UTF-8 byte ceiling (256 KB) enforced before parsing an imported memory backup. */
+export const MAX_MEMORY_BACKUP_BYTES = 256 * 1024
+
+/** Hard upper bound on items accepted from a single imported memory backup file. */
+export const MAX_MEMORY_BACKUP_ITEMS = 200
+
+/** Maximum sanitized character length accepted for one imported memory body. */
+export const MAX_MEMORY_BACKUP_BODY_CHARS = 2000
+
+/** Maximum UTF-8 byte length accepted for one imported memory body (matches Host 4096-byte invariant). */
+export const MAX_MEMORY_BACKUP_BODY_BYTES = 4096
+
+const MAX_EXPORTED_AT_LENGTH = 64
+
+/** Single portable memory record stored inside a schema-v1 structured JSON backup. */
+export interface MemoryJsonBackupItem {
+  readonly body: string
+  readonly category: MemoryCategory
+  readonly domain: MemoryDomain
+  readonly scopeKind: MemoryScope['kind']
+  readonly pinned: boolean
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+/** Deterministic version 1 structured JSON backup envelope for long-term memories. */
+export interface MemoryJsonBackupV1 {
+  readonly schemaVersion: 1
+  readonly exportedAt: string
+  readonly items: readonly MemoryJsonBackupItem[]
+}
+
+/** Optional configuration for {@link exportMemoriesToJson}. */
+export interface MemoryJsonBackupOptions {
+  /** Optional preference records used to mark pinned memories by `factId`. */
+  readonly preferences?: readonly MemoryPreference[] | undefined
+  /** Optional explicit set or array of pinned `factId` values. */
+  readonly pinnedFactIds?: ReadonlySet<MemoryId> | readonly MemoryId[] | undefined
+  /** Include non-active records (`superseded`, `deleted`, `expired`, etc.) when true; defaults to false. */
+  readonly includeInactive?: boolean | undefined
+  /** Deterministic export timestamp for tests or snapshots; defaults to current UTC time. */
+  readonly exportedAt?: string | Date | undefined
+}
+
+/** Sanitized memory candidate extracted from an untrusted structured JSON backup file. */
+export interface ImportedMemoryCandidate {
+  readonly body: string
+  readonly category: MemoryCategory
+  readonly domain: MemoryDomain
+  readonly scopeKind: MemoryScope['kind']
+  readonly pinned: boolean
+  readonly createdAt?: string | undefined
+  readonly updatedAt?: string | undefined
+}
+
+/** Explicit error codes returned when validating an untrusted memory JSON backup payload. */
+export type MemoryBackupParseErrorCode =
+  | 'too-large'
+  | 'invalid-json'
+  | 'unsupported-version'
+  | 'invalid-items'
+  | 'too-many-items'
+
+/** Discriminated parse result returned by {@link parseMemoryBackupJson}. */
+export type MemoryBackupParseResult =
+  | {
+    readonly ok: true
+    readonly exportedAt?: string | undefined
+    readonly items: readonly ImportedMemoryCandidate[]
+    readonly skippedCount: number
+  }
+  | {
+    readonly ok: false
+    readonly errorCode: MemoryBackupParseErrorCode
+  }
+
+/** Partitioned result returned by {@link deduplicateImportedMemories}. */
+export interface MemoryImportDeduplicationResult {
+  /** Non-duplicate candidates eligible for user-confirmed import. */
+  readonly unique: readonly ImportedMemoryCandidate[]
+  /** Candidates skipped because an active memory or earlier entry in the batch already matches. */
+  readonly duplicates: readonly ImportedMemoryCandidate[]
+}
 
 /** Localized copy dictionary used to format Markdown headings and metadata tags. */
 export interface MemoryExportLabels {
@@ -103,6 +190,18 @@ export function buildMemoryBackupFilename(now?: Date | string): string {
   const dateMatch = /^(\d{4}-\d{2}-\d{2})/u.exec(iso)
   const suffix = dateMatch?.[1] ?? 'backup'
   return `avenlo-memories-${suffix}.md`
+}
+
+/**
+ * Build a Windows-safe structured JSON backup filename (`avenlo-memories-YYYY-MM-DD.json`).
+ * @param now - Optional timestamp override.
+ * @returns Sanitized `.json` backup filename without colons or invalid path characters.
+ */
+export function buildMemoryJsonBackupFilename(now?: Date | string): string {
+  const iso = resolveIsoTimestamp(now)
+  const dateMatch = /^(\d{4}-\d{2}-\d{2})/u.exec(iso)
+  const suffix = dateMatch?.[1] ?? 'backup'
+  return `avenlo-memories-${suffix}.json`
 }
 
 function resolveIsoTimestamp(input: Date | string | undefined): string {
@@ -245,4 +344,262 @@ export function exportMemoriesToMarkdown(
   }
 
   return `${lines.join('\n').replace(/\n+$/u, '')}\n`
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function utf8ByteLength(value: string): number {
+  return new TextEncoder().encode(value).byteLength
+}
+
+function containsControlChars(value: string): boolean {
+  for (const ch of value) {
+    const code = ch.codePointAt(0) ?? 0
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true
+  }
+  return false
+}
+
+function sanitizeImportedBody(raw: string): string {
+  const normalizedNewlines = raw.replace(/\r\n?/gu, '\n')
+  let result = ''
+  for (const ch of normalizedNewlines) {
+    const code = ch.codePointAt(0) ?? 0
+    if (ch === '\n') {
+      result += '\n'
+    } else if (ch === '\t') {
+      result += ' '
+    } else if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+      continue
+    } else {
+      result += ch
+    }
+  }
+  return result.trim()
+}
+
+function parseOptionalTimestamp(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (
+    trimmed.length === 0
+    || trimmed.length > MAX_EXPORTED_AT_LENGTH
+    || containsControlChars(trimmed)
+    || Number.isNaN(Date.parse(trimmed))
+  ) {
+    return undefined
+  }
+  return trimmed
+}
+
+function resolveCanonicalMemoryDomain(domain: MemoryDomain | undefined): MemoryDomain {
+  if (domain === 'project' || domain === 'study') return domain
+  return 'daily'
+}
+
+function parseMemoryCategory(value: unknown): MemoryCategory | undefined {
+  if (value === 'user_fact' || value === 'ai_background' || value === 'shared_experience') {
+    return value
+  }
+  return undefined
+}
+
+function parseMemoryDomain(value: unknown): MemoryDomain | undefined {
+  if (value === undefined) return 'daily'
+  if (value === 'daily' || value === 'project' || value === 'study') return value
+  if (value === 'personal') return 'daily'
+  return undefined
+}
+
+function parseMemoryScopeKind(value: unknown): MemoryScope['kind'] | undefined {
+  if (value === undefined) return 'global'
+  if (value === 'global' || value === 'workspace' || value === 'session') return value
+  return undefined
+}
+
+function normalizeMemoryDedupKey(text: string): string {
+  return text.normalize('NFKC').trim().replace(/\s+/gu, ' ').toLowerCase()
+}
+
+/**
+ * Export active long-term memory records into deterministic schema-v1 structured JSON
+ * suitable for cross-machine migration and safe draft import.
+ * Private session IDs and workspace IDs are excluded; only portable `scopeKind` is exported.
+ * @param records - Memory records to export (inactive statuses are filtered out by default).
+ * @param options - Optional pin metadata, inactive flag, and deterministic timestamp override.
+ * @returns Pretty-formatted UTF-8 JSON string representing {@link MemoryJsonBackupV1}.
+ */
+export function exportMemoriesToJson(
+  records: readonly MemoryRecord[],
+  options?: MemoryJsonBackupOptions,
+): string {
+  const exportedAt = resolveIsoTimestamp(options?.exportedAt)
+  const pinnedSet = buildPinnedSet(options)
+  const visible = options?.includeInactive === true
+    ? [...records]
+    : records.filter(record => record.status === 'active')
+
+  const items: MemoryJsonBackupItem[] = visible
+    .map((record): MemoryJsonBackupItem => ({
+      body: record.text,
+      category: record.category,
+      domain: resolveCanonicalMemoryDomain(record.domain),
+      scopeKind: record.scope.kind,
+      pinned: pinnedSet.has(record.factId),
+      createdAt: record.createdAt,
+      updatedAt: record.lastUsedAt || record.createdAt,
+    }))
+    .sort((left, right) =>
+      Number(right.pinned) - Number(left.pinned)
+      || left.createdAt.localeCompare(right.createdAt)
+      || left.body.localeCompare(right.body)
+      || left.category.localeCompare(right.category)
+      || left.domain.localeCompare(right.domain)
+      || left.scopeKind.localeCompare(right.scopeKind),
+    )
+
+  const payload: MemoryJsonBackupV1 = {
+    schemaVersion: MEMORY_BACKUP_SCHEMA_VERSION,
+    exportedAt,
+    items,
+  }
+  return `${JSON.stringify(payload, null, 2)}\n`
+}
+
+/**
+ * Strictly validate, bound, and sanitize an untrusted structured memory JSON backup string.
+ * Enforces UTF-8 byte ceiling ({@link MAX_MEMORY_BACKUP_BYTES}), schema version, item count cap
+ * ({@link MAX_MEMORY_BACKUP_ITEMS}), body length/byte limits, and enum validation while skipping
+ * malformed individual entries with an explicit `skippedCount`.
+ * @param rawText - Untrusted UTF-8 JSON text loaded from a user-selected backup file.
+ * @returns Discriminated union yielding either sanitized import candidates or an explicit error code.
+ */
+export function parseMemoryBackupJson(rawText: string): MemoryBackupParseResult {
+  if (typeof rawText !== 'string') {
+    return { ok: false, errorCode: 'invalid-json' }
+  }
+  if (utf8ByteLength(rawText) > MAX_MEMORY_BACKUP_BYTES) {
+    return { ok: false, errorCode: 'too-large' }
+  }
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawText)
+  } catch {
+    return { ok: false, errorCode: 'invalid-json' }
+  }
+
+  if (!isPlainRecord(parsed)) {
+    return { ok: false, errorCode: 'invalid-json' }
+  }
+
+  if (parsed.schemaVersion !== MEMORY_BACKUP_SCHEMA_VERSION) {
+    return { ok: false, errorCode: 'unsupported-version' }
+  }
+
+  let exportedAt: string | undefined
+  if (parsed.exportedAt !== undefined) {
+    const validExportedAt = parseOptionalTimestamp(parsed.exportedAt)
+    if (validExportedAt === undefined) {
+      return { ok: false, errorCode: 'invalid-json' }
+    }
+    exportedAt = validExportedAt
+  }
+
+  if (!Array.isArray(parsed.items)) {
+    return { ok: false, errorCode: 'invalid-items' }
+  }
+  if (parsed.items.length > MAX_MEMORY_BACKUP_ITEMS) {
+    return { ok: false, errorCode: 'too-many-items' }
+  }
+
+  const items: ImportedMemoryCandidate[] = []
+  let skippedCount = 0
+
+  for (const rawItem of parsed.items) {
+    if (!isPlainRecord(rawItem) || typeof rawItem.body !== 'string') {
+      skippedCount += 1
+      continue
+    }
+
+    const body = sanitizeImportedBody(rawItem.body)
+    if (
+      body.length === 0
+      || body.length > MAX_MEMORY_BACKUP_BODY_CHARS
+      || utf8ByteLength(body) > MAX_MEMORY_BACKUP_BODY_BYTES
+    ) {
+      skippedCount += 1
+      continue
+    }
+
+    const category = parseMemoryCategory(rawItem.category)
+    const domain = parseMemoryDomain(rawItem.domain)
+    const scopeKind = parseMemoryScopeKind(rawItem.scopeKind)
+    if (
+      category === undefined
+      || domain === undefined
+      || scopeKind === undefined
+      || (rawItem.pinned !== undefined && typeof rawItem.pinned !== 'boolean')
+    ) {
+      skippedCount += 1
+      continue
+    }
+
+    const createdAt = parseOptionalTimestamp(rawItem.createdAt)
+    const updatedAt = parseOptionalTimestamp(rawItem.updatedAt)
+
+    items.push({
+      body,
+      category,
+      domain,
+      scopeKind,
+      pinned: rawItem.pinned === true,
+      ...(createdAt === undefined ? {} : { createdAt }),
+      ...(updatedAt === undefined ? {} : { updatedAt }),
+    })
+  }
+
+  return {
+    ok: true,
+    ...(exportedAt === undefined ? {} : { exportedAt }),
+    items,
+    skippedCount,
+  }
+}
+
+/**
+ * Deduplicate parsed backup candidates against existing active memories and earlier candidates
+ * within the same import batch using NFKC + whitespace-normalized case-insensitive comparison.
+ * Inactive existing records (`deleted`, `superseded`, `expired`, etc.) do not block re-import.
+ * @param candidates - Sanitized candidates returned by {@link parseMemoryBackupJson}.
+ * @param existingRecords - Current memory records to compare against (only `active` entries match).
+ * @returns Partitioned `unique` entries to import and `duplicates` skipped.
+ */
+export function deduplicateImportedMemories(
+  candidates: readonly ImportedMemoryCandidate[],
+  existingRecords: readonly Pick<MemoryRecord, 'text' | 'status'>[],
+): MemoryImportDeduplicationResult {
+  const seen = new Set<string>()
+  for (const record of existingRecords) {
+    if (record.status === 'active') {
+      seen.add(normalizeMemoryDedupKey(record.text))
+    }
+  }
+
+  const unique: ImportedMemoryCandidate[] = []
+  const duplicates: ImportedMemoryCandidate[] = []
+
+  for (const candidate of candidates) {
+    const key = normalizeMemoryDedupKey(candidate.body)
+    if (seen.has(key)) {
+      duplicates.push(candidate)
+    } else {
+      seen.add(key)
+      unique.push(candidate)
+    }
+  }
+
+  return { unique, duplicates }
 }

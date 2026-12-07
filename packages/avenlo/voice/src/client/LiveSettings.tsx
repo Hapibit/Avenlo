@@ -595,27 +595,45 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
       const objectUrl = URL.createObjectURL(blob)
       openaiPreviewUrlRef.current = objectUrl
       let playbackBlocked = false
+      let audio: HTMLAudioElement | null = null
       if (typeof Audio === 'function') {
-        const audio = new Audio(objectUrl)
-        openaiPreviewAudioRef.current = audio
-        audio.addEventListener('ended', () => {
-          if (openaiPreviewAudioRef.current === audio) {
+        const previewAudio = new Audio(objectUrl)
+        audio = previewAudio
+        openaiPreviewAudioRef.current = previewAudio
+        previewAudio.addEventListener('ended', () => {
+          if (openaiPreviewAudioRef.current === previewAudio) {
             openaiPreviewAudioRef.current = null
-            revokeObjectUrlRef(openaiPreviewUrlRef)
+            if (openaiPreviewUrlRef.current === objectUrl) {
+              revokeObjectUrlRef(openaiPreviewUrlRef)
+            }
           }
         }, { once: true })
         try {
-          await audio.play()
+          await previewAudio.play()
         } catch {
           playbackBlocked = true
-          if (openaiPreviewAudioRef.current === audio) {
+          if (openaiPreviewAudioRef.current === previewAudio) {
             openaiPreviewAudioRef.current = null
-            revokeObjectUrlRef(openaiPreviewUrlRef)
+            if (openaiPreviewUrlRef.current === objectUrl) {
+              revokeObjectUrlRef(openaiPreviewUrlRef)
+            }
           }
         }
       }
       if (isStale()) {
-        stopOpenaiPreviewPlayback()
+        if (audio !== null && openaiPreviewAudioRef.current === audio) {
+          stopOpenaiPreviewPlayback()
+        } else {
+          if (audio !== null) {
+            audio.pause()
+            audio.src = ''
+          }
+          if (openaiPreviewUrlRef.current === objectUrl) {
+            revokeObjectUrlRef(openaiPreviewUrlRef)
+          } else {
+            URL.revokeObjectURL(objectUrl)
+          }
+        }
         return
       }
       setOpenaiPreviewBadge(formatMessage(

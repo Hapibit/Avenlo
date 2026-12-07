@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { CompanionStyle, PersonaRecord } from '@deepseek-ai/dsh-avenlo-companion/types'
+import type { CompanionStyle, LifeOverview, PersonaRecord } from '@deepseek-ai/dsh-avenlo-companion/types'
 import type { MemoryId, MemoryPreference, MemoryRecord } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
@@ -12,12 +12,27 @@ import {
   parseCompanionPersonaCard,
   serializeCompanionPersonaCard,
 } from '../src/client/companion-card.ts'
+import {
+  buildCompanionJournalFilename,
+  exportCompanionJournalToMarkdown,
+  hasExportableCompanionJournal,
+} from '../src/client/companion-diary-export.ts'
+import { lifeEn, lifeZh } from '../src/client/lifestyle-locales.ts'
 import { en, zh, type MemoryKey } from '../src/client/locales.ts'
 import {
+  MAX_MEMORY_BACKUP_BODY_CHARS,
+  MAX_MEMORY_BACKUP_BYTES,
+  MAX_MEMORY_BACKUP_ITEMS,
+  MEMORY_BACKUP_SCHEMA_VERSION,
   buildMemoryBackupFilename,
+  buildMemoryJsonBackupFilename,
+  deduplicateImportedMemories,
+  exportMemoriesToJson,
   exportMemoriesToMarkdown,
+  parseMemoryBackupJson,
   resolveMemoryExportDomain,
 } from '../src/client/memory-export.ts'
+import type { CompanionRelationshipMilestone } from '../src/client/types.ts'
 
 function baseStyle(overrides: Partial<CompanionStyle> = {}): CompanionStyle {
   return {
@@ -414,6 +429,365 @@ describe('memory-export Markdown backup', () => {
   })
 })
 
+describe('companion-diary-export Markdown journal', () => {
+  function makeLifeSlice(
+    overrides: Partial<Pick<LifeOverview, 'diary' | 'reviews' | 'promises'>> = {},
+  ): Pick<LifeOverview, 'diary' | 'reviews' | 'promises'> {
+    return {
+      diary: [],
+      reviews: [],
+      promises: [],
+      ...overrides,
+    }
+  }
+
+  it('exports diaries, reviews, promises, and achieved milestones chronologically in clean Markdown', () => {
+    const life = makeLifeSlice({
+      diary: [
+        {
+          id: 'd-2',
+          date: '2026-12-05',
+          text: '傍晚散步后整理了新想法。',
+          moodLabel: '平静',
+          source: 'auto',
+          createdAt: 200,
+        },
+        {
+          id: 'd-1',
+          date: '2026-12-01',
+          text: '第一天一起搭好环境。',
+          moodLabel: '开心',
+          source: 'manual',
+          createdAt: 100,
+        },
+        {
+          id: 'd-3',
+          date: '2026-12-05',
+          text: '睡前又补记了两句。',
+          moodLabel: '',
+          source: 'owner-ui',
+          createdAt: 300,
+        },
+      ],
+      reviews: [
+        { kind: 'monthly', key: '2026-12', text: '十二月整体节奏很稳。', createdAt: 30, meta: {} },
+        { kind: 'daily', key: '2026-12-01', text: '起步顺利。', createdAt: 10, meta: {} },
+        { kind: 'weekly', key: '2026-W49', text: '本周完成导出与备份设计。', createdAt: 20, meta: {} },
+      ],
+      promises: [
+        {
+          id: 'p-2',
+          text: '周末一起复盘学习笔记',
+          dueAt: Date.parse('2026-12-12T00:00:00.000Z'),
+          status: 'pending',
+          source: 'manual',
+          conversation: 's-1',
+          createdAt: 20,
+          doneAt: 0,
+          remindedAt: 0,
+        },
+        {
+          id: 'p-1',
+          text: '完成第一版迁移工具',
+          dueAt: 0,
+          status: 'done',
+          source: 'manual',
+          conversation: 's-1',
+          createdAt: 10,
+          doneAt: 15,
+          remindedAt: 0,
+        },
+        {
+          id: 'p-3',
+          text: '昨晚早点睡觉',
+          dueAt: Date.parse('2026-12-06T00:00:00.000Z'),
+          status: 'missed',
+          source: 'manual',
+          conversation: 's-1',
+          createdAt: 30,
+          doneAt: 0,
+          remindedAt: 0,
+        },
+      ],
+    })
+
+    const milestones: readonly CompanionRelationshipMilestone[] = [
+      {
+        id: 'm-1',
+        title: '第一篇生活日记',
+        detail: '留下第一篇日常记录。',
+        achieved: true,
+        achievedAt: Date.parse('2026-12-01T10:00:00.000Z'),
+      },
+      {
+        id: 'm-2',
+        title: '尚未解锁的里程碑',
+        detail: '不应出现在导出中。',
+        achieved: false,
+      },
+    ]
+
+    const md = exportCompanionJournalToMarkdown(life, {
+      companionName: '大肥鱼',
+      milestones,
+      exportedAt: '2026-12-07T08:00:00.000Z',
+      locale: 'zh',
+    })
+
+    expect(md).toContain(`# ${lifeZh.lifeJournalTitle} · 大肥鱼`)
+    expect(md).toContain(`- ${lifeZh.lifeJournalExportedAt}: 2026-12-07T08:00:00.000Z`)
+    expect(md).toContain(`## ${lifeZh.lifeJournalDiariesSection} (3)`)
+    expect(md).toContain(`### 2026-12-01 · 开心 · [${lifeZh.lifeManual}]`)
+    expect(md).toContain('### 2026-12-05 · 平静')
+    expect(md).toContain(`### 2026-12-05 · [${lifeZh.lifeManual}]`)
+    // Chronological order: 2026-12-01 -> 2026-12-05 (createdAt 200) -> 2026-12-05 (createdAt 300)
+    expect(md.indexOf('第一天一起搭好环境。')).toBeLessThan(md.indexOf('傍晚散步后整理了新想法。'))
+    expect(md.indexOf('傍晚散步后整理了新想法。')).toBeLessThan(md.indexOf('睡前又补记了两句。'))
+
+    expect(md).toContain(`## ${lifeZh.lifeJournalReviewsSection} (3)`)
+    expect(md).toContain(`### [${lifeZh.lifeDaily}] 2026-12-01`)
+    expect(md).toContain(`### [${lifeZh.lifeWeekly}] 2026-W49`)
+    expect(md).toContain(`### [${lifeZh.lifeMonthly}] 2026-12`)
+
+    expect(md).toContain(`## ${lifeZh.lifeJournalPromisesSection} (3)`)
+    expect(md).toContain(`- [x] **[${lifeZh.lifeDone}]** 完成第一版迁移工具`)
+    expect(md).toContain(`- [ ] **[${lifeZh.lifePending}]** 周末一起复盘学习笔记 · ${lifeZh.lifeJournalDue}: 2026-12-12`)
+    expect(md).toContain(`- [ ] **[${lifeZh.lifeMissed}]** 昨晚早点睡觉 · ${lifeZh.lifeJournalDue}: 2026-12-06`)
+
+    expect(md).toContain(`## ${lifeZh.lifeJournalMilestonesSection} (1)`)
+    expect(md).toContain('- **第一篇生活日记** (2026-12-01): 留下第一篇日常记录。')
+    expect(md).not.toContain('尚未解锁的里程碑')
+    expect(md.endsWith('\n')).toBe(true)
+  })
+
+  it('handles empty life snapshots, English locale, derived milestones, and Windows-safe journal filenames', () => {
+    const emptyLife = makeLifeSlice()
+    expect(hasExportableCompanionJournal(emptyLife)).toBe(false)
+    expect(hasExportableCompanionJournal(emptyLife, [
+      { id: 'm-pending', title: 'Pending', detail: 'Not yet', achieved: false },
+    ])).toBe(false)
+    expect(hasExportableCompanionJournal(emptyLife, [
+      { id: 'm-ok', title: 'Done', detail: 'Unlocked', achieved: true },
+    ])).toBe(true)
+
+    const emptyEn = exportCompanionJournalToMarkdown(emptyLife, {
+      exportedAt: '2026-12-07T00:00:00.000Z',
+      locale: 'en',
+    })
+    expect(emptyEn).toContain(`# ${lifeEn.lifeJournalTitle}`)
+    expect(emptyEn).toContain(lifeEn.lifeJournalEmpty)
+    expect(emptyEn).not.toContain(`## ${lifeEn.lifeJournalMilestonesSection}`)
+
+    // Non-empty life without explicit milestones auto-derives achieved milestones
+    const singleDiaryLife = makeLifeSlice({
+      diary: [{ id: 'd-1', date: '2026-12-07', text: 'A quiet winter evening.', moodLabel: 'Calm', source: 'auto', createdAt: 100 }],
+    })
+    expect(hasExportableCompanionJournal(singleDiaryLife)).toBe(true)
+    const derivedEn = exportCompanionJournalToMarkdown(singleDiaryLife, {
+      exportedAt: '2026-12-07T12:00:00.000Z',
+      locale: 'en',
+    })
+    expect(derivedEn).toContain(`## ${lifeEn.lifeJournalDiariesSection} (1)`)
+    expect(derivedEn).toContain(`## ${lifeEn.lifeJournalMilestonesSection}`)
+    expect(derivedEn).toContain(lifeEn.lifeMilestoneFirstDiaryTitle)
+
+    const filename = buildCompanionJournalFilename('2026-12-07T23:59:59.000Z')
+    expect(filename).toBe('avenlo-companion-journal-2026-12-07.md')
+    expect(filename).not.toMatch(/[<>:"/\\|?*]/u)
+  })
+})
+
+describe('memory-export structured JSON backup, parser & deduplication', () => {
+  it('exports active memories into deterministic schema-v1 JSON without leaking private IDs', () => {
+    const recA = makeMemoryRecord({
+      id: 'm-a' as MemoryId,
+      factId: 'f-a' as MemoryId,
+      domain: 'project',
+      category: 'user_fact',
+      scope: { kind: 'workspace', workspaceId: 'ws-secret-9' as WorkspaceId },
+      text: '项目构建前先运行严格类型检查',
+      createdAt: '2026-12-02T00:00:00.000Z',
+      lastUsedAt: '2026-12-05T00:00:00.000Z',
+    })
+    const recB = makeMemoryRecord({
+      id: 'm-b' as MemoryId,
+      factId: 'f-b' as MemoryId,
+      category: 'shared_experience',
+      scope: { kind: 'session', sessionId: 'sess-secret-7' as SessionId },
+      text: '一起调试完所有单测',
+      createdAt: '2026-12-01T00:00:00.000Z',
+      lastUsedAt: '2026-12-01T00:00:00.000Z',
+    })
+    const deleted = makeMemoryRecord({
+      id: 'm-del' as MemoryId,
+      factId: 'f-del' as MemoryId,
+      status: 'deleted',
+      text: 'DELETED_SHOULD_NOT_EXPORT',
+    })
+    const prefs: MemoryPreference[] = [
+      { factId: 'f-a' as MemoryId, pinned: true, importance: 90, updatedAt: '2026-12-05T00:00:00.000Z' },
+    ]
+
+    const json1 = exportMemoriesToJson([recB, deleted, recA], {
+      preferences: prefs,
+      exportedAt: '2026-12-07T00:00:00.000Z',
+    })
+    const json2 = exportMemoriesToJson([recA, recB, deleted], {
+      preferences: prefs,
+      exportedAt: '2026-12-07T00:00:00.000Z',
+    })
+
+    expect(json1).toBe(json2)
+    expect(json1.endsWith('\n')).toBe(true)
+    expect(json1).not.toContain('DELETED_SHOULD_NOT_EXPORT')
+    expect(json1).not.toContain('ws-secret-9')
+    expect(json1).not.toContain('sess-secret-7')
+
+    const parsed = parseMemoryBackupJson(json1)
+    expect(parsed).toEqual({
+      ok: true,
+      exportedAt: '2026-12-07T00:00:00.000Z',
+      skippedCount: 0,
+      items: [
+        {
+          body: '项目构建前先运行严格类型检查',
+          category: 'user_fact',
+          domain: 'project',
+          scopeKind: 'workspace',
+          pinned: true,
+          createdAt: '2026-12-02T00:00:00.000Z',
+          updatedAt: '2026-12-05T00:00:00.000Z',
+        },
+        {
+          body: '一起调试完所有单测',
+          category: 'shared_experience',
+          domain: 'daily',
+          scopeKind: 'session',
+          pinned: false,
+          createdAt: '2026-12-01T00:00:00.000Z',
+          updatedAt: '2026-12-01T00:00:00.000Z',
+        },
+      ],
+    })
+
+    const filename = buildMemoryJsonBackupFilename('2026-12-07T12:34:56.000Z')
+    expect(filename).toBe('avenlo-memories-2026-12-07.json')
+    expect(filename).not.toMatch(/[<>:"/\\|?*]/u)
+    expect(MEMORY_BACKUP_SCHEMA_VERSION).toBe(1)
+    expect(MAX_MEMORY_BACKUP_BYTES).toBe(256 * 1024)
+    expect(MAX_MEMORY_BACKUP_ITEMS).toBe(200)
+  })
+
+  it('sanitizes control chars, skips invalid or overlong items, and rejects malformed envelopes', () => {
+    const mixedPayload = JSON.stringify({
+      schemaVersion: 1,
+      exportedAt: '2026-12-07T00:00:00.000Z',
+      items: [
+        {
+          body: '  第一行\u0000\u0007\t清晰\r\n第二行\u001b  ',
+          category: 'user_fact',
+          domain: 'personal',
+          scopeKind: 'global',
+          pinned: true,
+        },
+        { body: '\u0000\u0007   ', category: 'user_fact' }, // empty after control-char strip -> skipped
+        { body: 'a'.repeat(MAX_MEMORY_BACKUP_BODY_CHARS + 1), category: 'user_fact' }, // over char limit -> skipped
+        { body: '中'.repeat(1400), category: 'user_fact' }, // 4200 UTF-8 bytes > 4096 -> skipped
+        { body: '非法分类', category: 'unknown_cat' }, // invalid category -> skipped
+        { body: '非法域', category: 'user_fact', domain: 'secret_domain' }, // invalid domain -> skipped
+        { body: '非法范围', category: 'user_fact', scopeKind: 'cluster' }, // invalid scopeKind -> skipped
+        { body: '非法置顶', category: 'user_fact', pinned: 'yes' }, // non-boolean pinned -> skipped
+        'not-an-object', // non-object -> skipped
+      ],
+    })
+
+    const parsed = parseMemoryBackupJson(mixedPayload)
+    expect(parsed).toEqual({
+      ok: true,
+      exportedAt: '2026-12-07T00:00:00.000Z',
+      skippedCount: 8,
+      items: [
+        {
+          body: '第一行 清晰\n第二行',
+          category: 'user_fact',
+          domain: 'daily',
+          scopeKind: 'global',
+          pinned: true,
+        },
+      ],
+    })
+
+    // Oversized payload (> 256 KB)
+    const oversized = JSON.stringify({
+      schemaVersion: 1,
+      items: [{ body: 'x'.repeat(MAX_MEMORY_BACKUP_BYTES), category: 'user_fact' }],
+    })
+    expect(parseMemoryBackupJson(oversized)).toEqual({ ok: false, errorCode: 'too-large' })
+
+    // Invalid JSON / root / timestamp
+    expect(parseMemoryBackupJson('{broken')).toEqual({ ok: false, errorCode: 'invalid-json' })
+    expect(parseMemoryBackupJson('[]')).toEqual({ ok: false, errorCode: 'invalid-json' })
+    expect(parseMemoryBackupJson(JSON.stringify({
+      schemaVersion: 1,
+      exportedAt: 'not-a-date',
+      items: [],
+    }))).toEqual({ ok: false, errorCode: 'invalid-json' })
+
+    // Unsupported version
+    expect(parseMemoryBackupJson(JSON.stringify({
+      schemaVersion: 99,
+      items: [],
+    }))).toEqual({ ok: false, errorCode: 'unsupported-version' })
+
+    // Missing or non-array items
+    expect(parseMemoryBackupJson(JSON.stringify({
+      schemaVersion: 1,
+      items: 'not-array',
+    }))).toEqual({ ok: false, errorCode: 'invalid-items' })
+
+    // Too many items (> 200)
+    const tooMany = JSON.stringify({
+      schemaVersion: 1,
+      items: Array.from({ length: MAX_MEMORY_BACKUP_ITEMS + 1 }, (_, i) => ({
+        body: `item-${String(i)}`,
+        category: 'user_fact',
+      })),
+    })
+    expect(parseMemoryBackupJson(tooMany)).toEqual({ ok: false, errorCode: 'too-many-items' })
+  })
+
+  it('deduplicates candidates against active existing memories and within-batch repeats while allowing deleted restoration', () => {
+    const existing: MemoryRecord[] = [
+      makeMemoryRecord({
+        id: 'm-1' as MemoryId,
+        text: 'Use   PNPM  workspaces',
+        status: 'active',
+      }),
+      makeMemoryRecord({
+        id: 'm-2' as MemoryId,
+        text: '曾经忘记的旧偏好',
+        status: 'deleted',
+      }),
+    ]
+
+    const result = deduplicateImportedMemories([
+      { body: 'use pnpm workspaces', category: 'user_fact', domain: 'project', scopeKind: 'global', pinned: false },
+      { body: '曾经忘记的旧偏好', category: 'user_fact', domain: 'daily', scopeKind: 'global', pinned: false },
+      { body: '新的一条学习记忆', category: 'user_fact', domain: 'study', scopeKind: 'global', pinned: true },
+      { body: '  新的一条学习记忆  ', category: 'user_fact', domain: 'study', scopeKind: 'global', pinned: false },
+    ], existing)
+
+    expect(result.unique.map(item => item.body)).toEqual([
+      '曾经忘记的旧偏好',
+      '新的一条学习记忆',
+    ])
+    expect(result.duplicates.map(item => item.body)).toEqual([
+      'use pnpm workspaces',
+      '  新的一条学习记忆  ',
+    ])
+  })
+})
+
 describe('portability locale symmetry', () => {
   it('defines every new portability key symmetrically in both zh and en', () => {
     const newKeys: readonly MemoryKey[] = [
@@ -446,11 +820,53 @@ describe('portability locale symmetry', () => {
       'memoryBackupDomainPersonal',
       'memoryBackupCreated',
       'memoryBackupUpdated',
+      'lifeExportJournal',
+      'lifeExportJournalHint',
+      'lifeExportJournalDone',
+      'lifeExportJournalFailed',
+      'lifeJournalTitle',
+      'lifeJournalExportedAt',
+      'lifeJournalEmpty',
+      'lifeJournalDiariesSection',
+      'lifeJournalReviewsSection',
+      'lifeJournalPromisesSection',
+      'lifeJournalMilestonesSection',
+      'lifeJournalDue',
+      'memoryExportJsonAction',
+      'memoryExportJsonHint',
+      'memoryJsonExported',
+      'memoryImportAction',
+      'memoryImportHint',
+      'memoryImportInputAria',
+      'memoryImportModalTitle',
+      'memoryImportModalDesc',
+      'memoryImportSummaryCounts',
+      'memoryImportSkippedInvalid',
+      'memoryImportSensitiveNotice',
+      'memoryImportSensitiveTag',
+      'memoryImportNothingNew',
+      'memoryImportPreviewListLabel',
+      'memoryImportMoreItems',
+      'memoryImportConfirmAction',
+      'memoryImported',
+      'memoryImportedCount',
+      'memoryImportedSummary',
+      'memoryImportFailed',
+      'memoryImportPartialFailed',
+      'memoryImportErrorTooLarge',
+      'memoryImportErrorInvalidJson',
+      'memoryImportErrorUnsupportedVersion',
+      'memoryImportErrorInvalidItems',
+      'memoryImportErrorTooManyItems',
+      'memoryImportErrorReadFailed',
     ]
 
     for (const key of newKeys) {
       expect(zh[key].trim().length).toBeGreaterThan(0)
       expect(en[key].trim().length).toBeGreaterThan(0)
+      const zhPlaceholders = [...zh[key].matchAll(/\{[a-zA-Z0-9_]+\}/gu)].map(m => m[0]).sort()
+      const enPlaceholders = [...en[key].matchAll(/\{[a-zA-Z0-9_]+\}/gu)].map(m => m[0]).sort()
+      expect(zhPlaceholders).toEqual(enPlaceholders)
     }
   })
 })

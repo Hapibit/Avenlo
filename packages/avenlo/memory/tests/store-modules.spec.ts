@@ -16,7 +16,12 @@ import {
   type ContextEntryItem,
 } from '../src/store-context.ts'
 import {
+  MemoryReviewRegistry,
+  OwnerPlanRegistry,
+  applyForgetInDocument,
+  applyProposeInDocument,
   applyStudyReviewInDocument,
+  executeLocalCardEdits,
   mergeUsage,
   newerIsoTimestamp,
   planSubagentSettlement,
@@ -25,6 +30,15 @@ import {
   trustRankOf,
 } from '../src/store-lifecycle.ts'
 import {
+  MemoryUsageTracker,
+  computeNextCommitSeq,
+} from '../src/store-usage.ts'
+import {
+  MAX_BM25_CACHE,
+  MemoryRecallEngine,
+  resolveStoreLimitsAndEmbedding,
+} from '../src/store-recall.ts'
+import {
   buildEmbeddingOverviewFields,
   computeMinExpiresAt,
   fuseCloudAndLexicalRecall,
@@ -32,6 +46,7 @@ import {
   sortApprovedByPriority,
   validateOverviewParams,
 } from '../src/store-overview.ts'
+import { emptyPreferences } from '../src/preferences.ts'
 import { prepareBM25Tokens } from '../src/bm25.ts'
 import type {
   MemoryId,
@@ -388,5 +403,119 @@ describe('store-lifecycle: usage merge, expiry, study review & subagent Lead-Gat
     const conflicts = plan.entries.filter(e => e.isSiblingConflict)
     expect(conflicts).toHaveLength(2)
     expect(conflicts.every(e => e.requiresReview && e.draftReason === 'concurrent-conflict')).toBe(true)
+  })
+
+  it('validates proposals, manages review & owner-plan registries with abort cleanup, and enforces bulk-delete fuse', async () => {
+    const rec = makeRecord({ id: mid('life-1'), factId: mid('f-life-1'), text: '用户偏好深色主题' })
+    const doc = makeDoc({ records: [rec] })
+
+    const draft = applyProposeInDocument({
+      document: doc,
+      input: {
+        category: 'user_fact',
+        text: '用户喜欢使用 Vim 快捷键',
+        scope: { kind: 'global' },
+        source: makeSessionSource(),
+      },
+      resolvedView: VIEW_A,
+    })
+    expect(doc.drafts).toHaveLength(1)
+
+    const reviewRegistry = new MemoryReviewRegistry()
+    const review = reviewRegistry.createReview(doc, draft.id, VIEW_A)
+    const validated = reviewRegistry.validateDecision(review, { approve: [draft.id], reject: [] })
+    const applied = reviewRegistry.applyDecisionInDocument({
+      document: doc,
+      review,
+      decision: { approve: [draft.id], reject: [] },
+      expected: validated.expected,
+      chosen: validated.chosen,
+      resolveView: v => v,
+    })
+    expect(applied.result.approve).toEqual([draft.id])
+    reviewRegistry.consume(review)
+    expect(() => reviewRegistry.validateDecision(review, { approve: [draft.id], reject: [] }))
+      .toThrow('memory: invalid or consumed review')
+
+    const ac = new AbortController()
+    const ownerRegistry = new OwnerPlanRegistry()
+    const plan = ownerRegistry.prepare({
+      memories: doc,
+      command: { kind: 'forget', ids: [rec.id] },
+      signal: ac.signal,
+      effectiveUseCountOf: r => r.useCount,
+      effectiveLastUsedAtOf: r => r.lastUsedAt,
+    })
+    ac.abort()
+    expect(() => ownerRegistry.beginCommit(plan.id, new AbortController().signal))
+      .toThrow('memory: invalid, cancelled or consumed owner plan')
+    ownerRegistry.clearAll()
+
+    const forgetOutcome = applyForgetInDocument({
+      document: doc,
+      recentNotes: [],
+      ids: [rec.id],
+      resolvedView: VIEW_A,
+      boundNotes: notes => [...notes],
+    })
+    expect(forgetOutcome.affected.has(rec.id)).toBe(true)
+
+    const fourRecords = [1, 2, 3, 4].map(i => makeRecord({ id: mid(`bulk-${String(i)}`), factId: mid(`fb-${String(i)}`) }))
+    await expect(executeLocalCardEdits({
+      memories: makeDoc({ records: fourRecords }),
+      diffs: fourRecords.slice(0, 3).map(r => ({ kind: 'deleted', id: r.id, cardPath: `${r.id}.md`, oldText: r.text })),
+      forget: async () => {},
+      updateText: async () => {},
+    })).rejects.toThrow('防误删熔断')
+  })
+})
+
+describe('store-usage & store-recall: derived usage, harness state & BM25 LRU engine', () => {
+  it('overlays monotonic usage, computes bounded utility multipliers, and advances commit sequence', () => {
+    const tracker = new MemoryUsageTracker()
+    const rec = makeRecord({ id: mid('usg-1'), serialNo: 7, useCount: 2 })
+    expect(tracker.effectiveUseCountOf(rec)).toBe(2)
+    expect(tracker.utilityMultiplierOf(rec.id)).toBe(1)
+    expect(tracker.effectiveEbbinghausScore(rec, false, BASE_NOW)).toBeGreaterThan(0)
+    expect(computeNextCommitSeq(3, makeDoc({ records: [rec] }))).toBe(8)
+    expect(tracker.getRetrievalHarnessState().knobs.lexicalNoiseRatio).toBeGreaterThan(0)
+    tracker.clear()
+  })
+
+  it('validates runtime embedding/recent limits and maintains bounded BM25 LRU view cache', () => {
+    expect(() => resolveStoreLimitsAndEmbedding({ maxRecentItems: 99 }, 8, 4096))
+      .toThrow('memory: invalid recent item limit')
+    expect(() => resolveStoreLimitsAndEmbedding({ maxRecentBytes: 16 }, 8, 4096))
+      .toThrow('memory: invalid recent byte limit')
+    const lexicalCfg = resolveStoreLimitsAndEmbedding({}, 8, 4096)
+    expect(lexicalCfg.resolveEmbeddingFn().mode).toBe('lexical')
+
+    const engine = new MemoryRecallEngine()
+    const rec = makeRecord({ id: mid('bm25-1'), text: 'TypeScript strict exactOptionalPropertyTypes guide' })
+    const doc = makeDoc({ records: [rec] })
+    const prefsDoc = emptyPreferences()
+    const prefsMap = new Map()
+
+    for (let i = 0; i < MAX_BM25_CACHE + 2; i += 1) {
+      const view: MemoryView = { sessionId: SessionId(`sess-lru-${String(i)}`), workspaceId: WORKSPACE_A }
+      const entry = engine.getBM25Entry({
+        document: doc,
+        effective: [rec],
+        preferences: prefsMap,
+        preferencesDoc: prefsDoc,
+        liveMemories: doc,
+        livePreferences: prefsDoc,
+        contentGeneration: 1,
+        prefsGeneration: 1,
+        resolvedView: view,
+      })
+      expect(entry.searchFn('exactOptionalPropertyTypes')).toEqual([rec.id])
+    }
+    expect(engine.bm25CacheKeys()).toHaveLength(MAX_BM25_CACHE)
+    expect(engine.bm25CacheKeys()[0]).toBe(`sess-lru-2|${WORKSPACE_A}|*`)
+
+    engine.onContentChanged(doc)
+    expect(engine.bm25CacheKeys()).toEqual([])
+    engine.clearAll()
   })
 })
