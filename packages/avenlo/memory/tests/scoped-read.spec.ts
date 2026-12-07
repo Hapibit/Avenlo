@@ -6,13 +6,14 @@ import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { MemoryStore } from '../src/store.ts'
+import { closeRuntimeDb } from '../src/runtime-db.ts'
 import { createScopedMemoryRead } from '../src/scoped-read.ts'
 
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
 async function fixture() {
   const directory = await mkdtemp(join(tmpdir(), 'avenlo-scoped-read-'))
-  cleanups.push(async () => { if (!resolve(directory).startsWith(resolve(tmpdir()) + sep + 'avenlo-scoped-read-')) throw new Error('unsafe cleanup'); await rm(directory, { recursive: true, force: true }) })
+  cleanups.push(async () => { closeRuntimeDb(directory); if (!resolve(directory).startsWith(resolve(tmpdir()) + sep + 'avenlo-scoped-read-')) throw new Error('unsafe cleanup'); await rm(directory, { recursive: true, force: true }) })
   const ctx = new Context(); cleanups.push(() => ctx.fiber.dispose())
   const first = { id: SessionId('first'), session: { id: SessionId('first') } } as Agent
   const second = { id: SessionId('second'), session: { id: SessionId('second') } } as Agent

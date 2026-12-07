@@ -4,6 +4,7 @@
  * and stable/recalled context caching extracted from {@link MemoryStore}.
  * Strictly acyclic: never imports `store.ts`.
  */
+import { isDeepStrictEqual } from 'node:util'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { createBM25ScoredIndex, prepareBM25Tokens, type WeightedToken } from './bm25.ts'
 import { memoryId, type MemoryDocument, type RecentDocument } from './durable.ts'
@@ -42,6 +43,115 @@ import { memoryValidity } from './validity.ts'
 
 /** 视图级加权 BM25 索引有界 LRU 缓存最大条目数。 */
 export const MAX_BM25_CACHE = 16
+
+/** 视图级 BM25 索引缓存的只读命中/重建/失效统计快照。 */
+export interface BM25CacheStats {
+  readonly entries: number
+  readonly hits: number
+  readonly builds: number
+  readonly invalidations: number
+}
+
+/** BM25 索引相关性比较使用的记录字段快照。 */
+export type BM25RecordFingerprint = Pick<
+  MemoryRecord,
+  | 'id'
+  | 'factId'
+  | 'text'
+  | 'topic'
+  | 'tags'
+  | 'status'
+  | 'category'
+  | 'domain'
+  | 'scope'
+  | 'expiresAt'
+  | 'derivedFrom'
+  | 'historyFrom'
+  | 'replaces'
+>
+
+/**
+ * 提取影响 BM25 词法索引、视图可见性与有效成员集合的记录字段指纹；
+ * 刻意排除纯使用频次/最近使用时间（`useCount` / `lastUsedAt`）与 FSRS 复测排程，避免检索记账触发全库重建。
+ * @param record - 待计算索引指纹的记忆记录。
+ * @returns 仅含 BM25 索引与可见性相关字段的结构快照。
+ */
+export function bm25RecordFingerprint(record: MemoryRecord): BM25RecordFingerprint {
+  return {
+    id: record.id,
+    factId: record.factId,
+    text: record.text,
+    ...(record.topic === undefined ? {} : { topic: record.topic }),
+    ...(record.tags === undefined ? {} : { tags: record.tags }),
+    status: record.status,
+    category: record.category,
+    ...(record.domain === undefined ? {} : { domain: record.domain }),
+    scope: record.scope,
+    ...(record.expiresAt === undefined ? {} : { expiresAt: record.expiresAt }),
+    ...(record.derivedFrom === undefined ? {} : { derivedFrom: record.derivedFrom }),
+    ...(record.historyFrom === undefined ? {} : { historyFrom: record.historyFrom }),
+    ...(record.replaces === undefined ? {} : { replaces: record.replaces }),
+  }
+}
+
+/**
+ * 判断两份记忆文档快照之间是否存在任何需要失效 BM25 索引缓存的记录变更
+ * （正文、主题、标签、状态、分类、业务域、作用域、有效期或派生/取代成员关系）。
+ * @param before - 变更前的记忆文档快照。
+ * @param after - 变更后的记忆文档快照。
+ * @returns 若任意记录的内容、可见性或成员集合发生变化则返回 `true`，纯 usage/草稿变更返回 `false`。
+ */
+export function hasBm25RelevantRecordChanges(
+  before: Pick<MemoryDocument, 'records'>,
+  after: Pick<MemoryDocument, 'records'>,
+): boolean {
+  if (before.records.length !== after.records.length) return true
+  for (let i = 0; i < before.records.length; i += 1) {
+    const prev = before.records[i]
+    const next = after.records[i]
+    if (prev === undefined || next === undefined) return true
+    if (
+      prev.id !== next.id
+      || prev.factId !== next.factId
+      || prev.text !== next.text
+      || prev.topic !== next.topic
+      || prev.status !== next.status
+      || prev.category !== next.category
+      || prev.domain !== next.domain
+      || prev.expiresAt !== next.expiresAt
+      || prev.replaces !== next.replaces
+      || !isDeepStrictEqual(prev.tags, next.tags)
+      || !isDeepStrictEqual(prev.scope, next.scope)
+      || !isDeepStrictEqual(prev.derivedFrom, next.derivedFrom)
+      || !isDeepStrictEqual(prev.historyFrom, next.historyFrom)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * 判断两份偏好文档之间是否存在影响 BM25 偏好加权（`factId`、`pinned`、`importance`）的实质变化。
+ * @param before - 变更前的偏好文档快照。
+ * @param after - 变更后的偏好文档快照。
+ * @returns 任一条目的置顶或重要度变化时返回 `true`。
+ */
+export function hasBm25RelevantPreferenceChanges(
+  before: MemoryPreferencesDocument,
+  after: MemoryPreferencesDocument,
+): boolean {
+  if (before.items.length !== after.items.length) return true
+  for (let i = 0; i < before.items.length; i += 1) {
+    const prev = before.items[i]
+    const next = after.items[i]
+    if (prev === undefined || next === undefined) return true
+    if (prev.factId !== next.factId || prev.pinned !== next.pinned || prev.importance !== next.importance) {
+      return true
+    }
+  }
+  return false
+}
 
 /** Cached scored & unweighted BM25 search entry keyed by `(sessionId, workspaceId, category)`. */
 export interface BM25CacheEntry {
@@ -216,6 +326,9 @@ export class MemoryRecallEngine {
   >()
   private readonly tokenCache = new Map<MemoryId, { readonly text: string; readonly tokens: readonly WeightedToken[] }>()
   private readonly bm25Cache = new Map<string, BM25CacheEntry>()
+  private bm25CacheHits = 0
+  private bm25CacheBuilds = 0
+  private bm25CacheInvalidations = 0
   private readonly stableContextCache = new Map<
     string,
     {
@@ -253,12 +366,24 @@ export class MemoryRecallEngine {
     return true
   }
 
+  private composedTextFor(item: MemoryRecord): string {
+    const modelExtra = this.modelIndexCache.get(item.id)
+    return [
+      item.text,
+      item.topic ?? '',
+      ...(item.tags ?? []),
+      ...(modelExtra?.tags ?? []),
+      ...(modelExtra?.aliases ?? []),
+    ].filter(Boolean).join(' ')
+  }
+
   /** Clear BM25 view cache and prune stale token entries after a committed store change. */
   onContentChanged(memories: MemoryDocument): void {
     this.bm25Cache.clear()
+    this.bm25CacheInvalidations += 1
     const activeTexts = new Map<MemoryId, string>()
     for (const row of memories.records) {
-      if (row.status === 'active') activeTexts.set(row.id, row.text)
+      if (row.status === 'active') activeTexts.set(row.id, this.composedTextFor(row))
     }
     for (const [id, entry] of this.tokenCache) {
       if (activeTexts.get(id) !== entry.text) this.tokenCache.delete(id)
@@ -268,6 +393,16 @@ export class MemoryRecallEngine {
   /** Return current BM25 cache keys in LRU order for read-only diagnostics and tests. */
   bm25CacheKeys(): readonly string[] {
     return [...this.bm25Cache.keys()]
+  }
+
+  /** Return read-only BM25 cache hit/build/invalidation counters for diagnostics and tests. */
+  getBM25CacheStats(): BM25CacheStats {
+    return {
+      entries: this.bm25Cache.size,
+      hits: this.bm25CacheHits,
+      builds: this.bm25CacheBuilds,
+      invalidations: this.bm25CacheInvalidations,
+    }
   }
 
   /** Build or reuse a validity index for `memories` valid until its next record expiry. */
@@ -293,14 +428,7 @@ export class MemoryRecallEngine {
 
   /** Tokenize one record's text, topic, tags, and model-index aliases with content-keyed caching. */
   tokensFor(item: MemoryRecord): readonly WeightedToken[] {
-    const modelExtra = this.modelIndexCache.get(item.id)
-    const composed = [
-      item.text,
-      item.topic ?? '',
-      ...(item.tags ?? []),
-      ...(modelExtra?.tags ?? []),
-      ...(modelExtra?.aliases ?? []),
-    ].filter(Boolean).join(' ')
+    const composed = this.composedTextFor(item)
     const cached = this.tokenCache.get(item.id)
     if (cached !== undefined && cached.text === composed) return cached.tokens
     const tokens = prepareBM25Tokens(composed)
@@ -348,10 +476,15 @@ export class MemoryRecallEngine {
       && cached.activeCount === effective.length
       && now < cached.minExpiresAt
     ) {
+      this.bm25CacheHits += 1
+      const refreshed: BM25CacheEntry = cached.docRef === document && cached.prefsRef === preferencesDoc
+        ? cached
+        : { ...cached, docRef: document, prefsRef: preferencesDoc }
       this.bm25Cache.delete(cacheKey)
-      this.bm25Cache.set(cacheKey, cached)
-      return cached
+      this.bm25Cache.set(cacheKey, refreshed)
+      return refreshed
     }
+    this.bm25CacheBuilds += 1
     const indexDocs = effective.map(item => ({
       id: item.id,
       content: item.text,
@@ -937,6 +1070,7 @@ export class MemoryRecallEngine {
     const nextRevision = runtimeDb.getModelIndexRevision()
     runtimeDb.invalidateGraphCache()
     this.bm25Cache.clear()
+    this.bm25CacheInvalidations += 1
     return nextRevision
   }
 

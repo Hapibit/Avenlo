@@ -10,6 +10,7 @@ import { MemoryHost } from '../src/approval.ts'
 import { createBM25Index } from '../src/bm25.ts'
 import { refuseSecrets } from '../src/evolution.ts'
 import { MemoryStore } from '../src/store.ts'
+import { closeRuntimeDb } from '../src/runtime-db.ts'
 import type { MemoryRecord } from '../src/types.ts'
 
 const cleanups: (() => Promise<void>)[] = []
@@ -21,6 +22,7 @@ afterEach(async () => {
 async function tempStore() {
   const dir = await mkdtemp(join(tmpdir(), 'avenlo-memory-w1a-'))
   cleanups.push(async () => {
+    closeRuntimeDb(dir)
     if (!resolve(dir).startsWith(resolve(tmpdir()) + sep + 'avenlo-memory-w1a-')) throw new Error('unexpected cleanup path')
     await rm(dir, { recursive: true, force: true })
   })
@@ -134,7 +136,7 @@ it('blocks inline-code quotes, multi-clause polarity swaps, and respects combine
   expect(matchesWrite('我不喜欢Java，我讨厌PHP', '不喜欢Java，讨厌PHP')).toBe(true)
 
   const dir = await mkdtemp(join(tmpdir(), 'avenlo-memory-budget-'))
-  cleanups.push(async () => { await rm(dir, { recursive: true, force: true }) })
+  cleanups.push(async () => { closeRuntimeDb(dir); await rm(dir, { recursive: true, force: true }) })
   const maxRecentBytes = 512
   const store = await MemoryStore.open(dir, { maxRecentBytes, maxRecentItems: 4 })
   const s1 = SessionId('budget-origin')

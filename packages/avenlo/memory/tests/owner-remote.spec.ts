@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { MemoryStore } from '../src/store.ts'
+import { closeRuntimeDb } from '../src/runtime-db.ts'
 import { MemoryHost } from '../src/approval.ts'
 import { BACKGROUND_REVIEW_TIMEOUT_MS, MAX_BACKGROUND_REVIEW_CHARS, MemoryUiRemote } from '../src/remote.ts'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
@@ -15,6 +16,7 @@ afterEach(async () => { for (const dispose of disposers.splice(0).reverse()) awa
 async function fixture() {
   const directory = await mkdtemp(join(tmpdir(), 'avenlo-owner-remote-'))
   disposers.push(async () => {
+    closeRuntimeDb(directory)
     if (!resolve(directory).startsWith(resolve(tmpdir()) + sep + 'avenlo-owner-remote-')) throw new Error('unexpected cleanup path')
     await rm(directory, { recursive: true, force: true })
   })

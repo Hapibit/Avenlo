@@ -183,7 +183,18 @@ export {
   scanLocalCardEdits,
   syncMaterializedCards,
 } from './memory-cards.ts'
-export { createRuntimeVectorCache, MemoryRuntimeDb, runBipartitePPR } from './runtime-db.ts'
+export {
+  closeAllRuntimeDbs,
+  closeRuntimeDb,
+  createRuntimeVectorCache,
+  DEFAULT_RUNTIME_DB_IDLE_CLOSE_MS,
+  getRuntimeDbPoolStats,
+  MAX_OPEN_RUNTIME_DB_HANDLES,
+  MemoryRuntimeDb,
+  runBipartitePPR,
+} from './runtime-db.ts'
+export type { RuntimeDbPoolStats } from './runtime-db.ts'
+export type { BM25CacheStats } from './store-recall.ts'
 export {
   isLiveNonSubagentRoot,
   isSubagentExternallyTainted,

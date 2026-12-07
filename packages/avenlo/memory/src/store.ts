@@ -14,7 +14,7 @@ import { CueBuffer } from './cues.ts'
 import { memoryValidity, forgetAffected } from './validity.ts'
 import { readCommitHead, scopeKeyOf, type MemoryOpEntry } from './ops-log.ts'
 import { scanLocalCardEdits, type MemoryCardEditDiff, type MemoryCardScanReport, type WorkspaceAnchorIdentity } from './memory-cards.ts'
-import { createRuntimeVectorCache, MemoryRuntimeDb, type SubagentProposalRecord } from './runtime-db.ts'
+import { closeRuntimeDb, createRuntimeVectorCache, MemoryRuntimeDb, type SubagentProposalRecord } from './runtime-db.ts'
 import type { MemoHarnessState, RetrievalFeedbackEvent } from './retrieval-harness.ts'
 import { defaultScope, needsSensitiveConfirmation, refuseSecrets, visible as inScope } from './evolution.ts'
 import type { MemoryDocument, RecentDocument } from './durable.ts'
@@ -85,10 +85,13 @@ import {
   upgradeLegacyMemoryDocument,
 } from './store-usage.ts'
 import {
+  hasBm25RelevantPreferenceChanges,
+  hasBm25RelevantRecordChanges,
   MemoryRecallEngine,
   resolveStoreLimitsAndEmbedding,
   selectMatchedRecordsByIds,
   selectRecallRecordsFromDocument,
+  type BM25CacheStats,
 } from './store-recall.ts'
 
 export { computeEbbinghausScore } from './store-evolution.ts'
@@ -129,6 +132,7 @@ export class MemoryStore {
   private readonly resolveEmbeddingFn: () => ResolvedMemoryEmbedding
   private revision = 0
   private contentGeneration = 0
+  private stableContextGeneration = 0
   private prefsGeneration = 0
   private readonly observers = new Set<() => void>()
 
@@ -140,7 +144,15 @@ export class MemoryStore {
   private changed(): void {
     this.recallEngine.onContentChanged(this.memories)
     this.contentGeneration += 1
+    this.stableContextGeneration += 1
     this.prefsGeneration += 1
+    this.notifyRevision()
+  }
+
+  private changedPreservingBm25(invalidateStableContext: boolean): void {
+    if (invalidateStableContext) {
+      this.stableContextGeneration += 1
+    }
     this.notifyRevision()
   }
 
@@ -162,6 +174,14 @@ export class MemoryStore {
    */
   bm25CacheKeys(): readonly string[] {
     return this.recallEngine.bm25CacheKeys()
+  }
+
+  /**
+   * 返回当前视图级 BM25 缓存的命中/重建/失效统计快照（仅用于只读诊断与性能验证）。
+   * @returns 当前 BM25 缓存统计。
+   */
+  getBM25CacheStats(): BM25CacheStats {
+    return this.recallEngine.getBM25CacheStats()
   }
 
   /** Watch committed same-Host changes without exposing the affected records.
@@ -308,6 +328,7 @@ export class MemoryStore {
     if (!this.usageTracker.hasDirtyUsage()) return 0
     return this.serialize(() => withFileLock(this.memoryFile, async () => {
       if (!this.usageTracker.hasDirtyUsage()) return 0
+      const prevMemories = this.memories
       const document = await readDocument(this.memoryFile, parseMemories, emptyMemories)
       signal?.throwIfAborted()
       const plan = this.usageTracker.prepareDirtyUsageFlush(document, this.runtimeDb)
@@ -316,6 +337,11 @@ export class MemoryStore {
         signal?.throwIfAborted()
         await writeFileAtomic(this.memoryFile, `${JSON.stringify(document, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
         this.memories = document
+        if (hasBm25RelevantRecordChanges(prevMemories, document)) {
+          this.changed()
+        } else if (!isDeepStrictEqual(stripUsage(prevMemories), stripUsage(document))) {
+          this.stableContextGeneration += 1
+        }
       }
       this.usageTracker.finishDirtyUsageFlush(plan)
       return plan.flushed
@@ -387,8 +413,11 @@ export class MemoryStore {
     opOverride?: MemoryOpEntry['op'],
   ): Promise<T> {
     return this.serialize(() => withFileLock(this.memoryFile, async () => {
+      const prevMemories = this.memories
+      const prevPreferences = this.preferences
       const next = await readDocument(this.memoryFile, parseMemories, emptyMemories)
-      this.preferences = await readDocument(this.preferencesFile, parsePreferences, emptyPreferences)
+      const nextPreferences = await readDocument(this.preferencesFile, parsePreferences, emptyPreferences)
+      this.preferences = nextPreferences
       signal?.throwIfAborted()
       const before = structuredClone(next)
       const result = change(next)
@@ -396,6 +425,9 @@ export class MemoryStore {
       if (isDeepStrictEqual(before, next)) {
         beforeCommit?.()
         this.memories = next
+        if (hasBm25RelevantRecordChanges(prevMemories, next) || hasBm25RelevantPreferenceChanges(prevPreferences, nextPreferences)) {
+          this.changed()
+        }
         return structuredClone(result)
       }
       await upgradeLegacyMemoryDocument(this.memoryFile, next)
@@ -454,13 +486,21 @@ export class MemoryStore {
           syncDb(delta.nextCommitSeq)
         }
       }
-      this.changed()
+      const bm25RecordsChanged = hasBm25RelevantRecordChanges(prevMemories, next)
+      const bm25PrefsChanged = hasBm25RelevantPreferenceChanges(prevPreferences, nextPreferences)
+      if (bm25RecordsChanged || bm25PrefsChanged) {
+        this.changed()
+      } else {
+        this.changedPreservingBm25(!isDeepStrictEqual(stripUsage(prevMemories), stripUsage(next)))
+      }
       return structuredClone(result)
     }, lockOptions(signal)), signal)
   }
 
   private mutateRecent<T>(change: (document: RecentDocument) => T, signal?: AbortSignal): Promise<T> {
     return this.serialize(() => withFileLock(this.memoryFile, () => withFileLock(this.recentFile, async () => {
+      const prevMemories = this.memories
+      const prevPreferences = this.preferences
       const memories = await readDocument(this.memoryFile, parseMemories, emptyMemories)
       const preferences = await readDocument(this.preferencesFile, parsePreferences, emptyPreferences)
       const next = await readDocument(this.recentFile, parseRecent, emptyRecent)
@@ -472,7 +512,11 @@ export class MemoryStore {
       signal?.throwIfAborted()
       await writeFileAtomic(this.recentFile, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
       this.recent = next
-      this.changed()
+      if (hasBm25RelevantRecordChanges(prevMemories, memories) || hasBm25RelevantPreferenceChanges(prevPreferences, preferences)) {
+        this.changed()
+      } else {
+        this.changedPreservingBm25(!isDeepStrictEqual(stripUsage(prevMemories), stripUsage(memories)))
+      }
       return structuredClone(result)
     }, lockOptions(signal)), lockOptions(signal)), signal)
   }
@@ -518,16 +562,29 @@ export class MemoryStore {
    */
   setCautious(enabled: boolean, signal?: AbortSignal): Promise<void> {
     return this.serialize(() => withFileLock(this.memoryFile, async () => {
+      const prevMemories = this.memories
+      const prevPreferences = this.preferences
       const next = await readDocument(this.memoryFile, parseMemories, emptyMemories)
-      this.preferences = await readDocument(this.preferencesFile, parsePreferences, emptyPreferences)
+      const nextPreferences = await readDocument(this.preferencesFile, parsePreferences, emptyPreferences)
+      this.preferences = nextPreferences
       signal?.throwIfAborted()
-      if (next.cautious === enabled) { this.memories = next; return }
+      if (next.cautious === enabled) {
+        this.memories = next
+        if (hasBm25RelevantRecordChanges(prevMemories, next) || hasBm25RelevantPreferenceChanges(prevPreferences, nextPreferences)) {
+          this.changed()
+        }
+        return
+      }
       next.cautious = enabled
       await upgradeLegacyMemoryDocument(this.memoryFile, next)
       signal?.throwIfAborted()
       await writeFileAtomic(this.memoryFile, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
       this.memories = next
-      this.changed()
+      if (hasBm25RelevantRecordChanges(prevMemories, next) || hasBm25RelevantPreferenceChanges(prevPreferences, nextPreferences)) {
+        this.changed()
+      } else {
+        this.changedPreservingBm25(false)
+      }
     }, lockOptions(signal)), signal)
   }
   /** 当前用户选择，不触发写入。
@@ -776,11 +833,15 @@ export class MemoryStore {
       updated = this.recordDerivedUsage(matched, new Date(Date.now()).toISOString())
     } else {
       updated = await this.serialize(() => withFileLock(this.memoryFile, async () => {
+        const prevMemories = this.memories
+        const prevPreferences = this.preferences
         const document = await readDocument(this.memoryFile, parseMemories, emptyMemories)
         const preferences = await readDocument(this.preferencesFile, parsePreferences, emptyPreferences)
-        if (!isDeepStrictEqual(this.preferences, preferences)) {
+        if (!isDeepStrictEqual(prevPreferences, preferences)) {
           this.preferences = preferences
-          this.prefsGeneration += 1
+          if (hasBm25RelevantPreferenceChanges(prevPreferences, preferences)) {
+            this.prefsGeneration += 1
+          }
         }
         signal?.throwIfAborted()
         const settled = settleExpiredRecords(document)
@@ -789,7 +850,8 @@ export class MemoryStore {
           ...(category === undefined ? {} : { category }), limit, updateUsageInPlace: true, usageTracker: this.usageTracker,
         })
         if (settled.size === 0 && matched.length === 0) { this.memories = document; return [] }
-        const contentChanged = settled.size > 0 || !isDeepStrictEqual(stripUsage(this.memories), stripUsage(document))
+        const bm25ContentChanged = settled.size > 0 || hasBm25RelevantRecordChanges(prevMemories, document)
+        const nonUsageChanged = settled.size > 0 || !isDeepStrictEqual(stripUsage(prevMemories), stripUsage(document))
         this.usageTracker.applyDerivedUsageInPlace(document)
         await upgradeLegacyMemoryDocument(this.memoryFile, document)
         signal?.throwIfAborted()
@@ -798,8 +860,8 @@ export class MemoryStore {
         for (const id of settled) this.semanticIndex.invalidate(id)
         if (settled.size > 0) await this.commitExpiredOpLogAndCards(document, settled)
         this.usageTracker.syncAfterMatchedUsageWrite(this.runtimeDb, matched)
-        if (contentChanged) this.changed()
-        else this.notifyRevision()
+        if (bm25ContentChanged) this.changed()
+        else this.changedPreservingBm25(nonUsageChanged)
         return matched.map(row => this.usageTracker.overlayUsage(row))
       }, lockOptions(signal)), signal)
     }
@@ -828,11 +890,15 @@ export class MemoryStore {
       return this.recordDerivedUsage(matched, new Date(Date.now()).toISOString())
     }
     return this.serialize(() => withFileLock(this.memoryFile, async () => {
+      const prevMemories = this.memories
+      const prevPreferences = this.preferences
       const document = await readDocument(this.memoryFile, parseMemories, emptyMemories)
       const preferences = await readDocument(this.preferencesFile, parsePreferences, emptyPreferences)
-      if (!isDeepStrictEqual(this.preferences, preferences)) {
+      if (!isDeepStrictEqual(prevPreferences, preferences)) {
         this.preferences = preferences
-        this.prefsGeneration += 1
+        if (hasBm25RelevantPreferenceChanges(prevPreferences, preferences)) {
+          this.prefsGeneration += 1
+        }
       }
       signal?.throwIfAborted()
       const now = new Date(Date.now()).toISOString()
@@ -840,13 +906,16 @@ export class MemoryStore {
         document, ids, currentView: this.resolve(view), updateUsageInPlace: true, nowIso: now, usageTracker: this.usageTracker,
       })
       if (matched.length === 0) { this.memories = document; return [] }
+      const bm25ContentChanged = hasBm25RelevantRecordChanges(prevMemories, document)
+      const nonUsageChanged = !isDeepStrictEqual(stripUsage(prevMemories), stripUsage(document))
       this.usageTracker.applyDerivedUsageInPlace(document)
       await upgradeLegacyMemoryDocument(this.memoryFile, document)
       signal?.throwIfAborted()
       await writeFileAtomic(this.memoryFile, `${JSON.stringify(document, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
       this.memories = document
       this.usageTracker.syncAfterMatchedUsageWrite(this.runtimeDb, matched, now)
-      this.notifyRevision()
+      if (bm25ContentChanged) this.changed()
+      else this.changedPreservingBm25(nonUsageChanged)
       return matched.map(row => this.usageTracker.overlayUsage(row))
     }, lockOptions(signal)), signal)
   }
@@ -1175,6 +1244,7 @@ export class MemoryStore {
       throw new Error('memory: invalid importance')
     }
     return this.serialize(() => withFileLock(this.memoryFile, () => withFileLock(this.preferencesFile, async () => {
+      const prevMemories = this.memories
       const memories = await readDocument(this.memoryFile, parseMemories, emptyMemories)
       const active = memoryValidity(memories), record = memories.records.find(item => item.id === id && active(item.id))
       if (record === undefined) throw new Error('memory: 事实已失效或不存在。')
@@ -1193,7 +1263,11 @@ export class MemoryStore {
       if (index < 0) document.items.push(next); else document.items[index] = next
       await writeFileAtomic(this.preferencesFile, `${JSON.stringify(document, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
       this.preferences = document; this.memories = memories
-      this.changed()
+      if (preferenceChanged || hasBm25RelevantRecordChanges(prevMemories, memories)) {
+        this.changed()
+      } else {
+        this.changedPreservingBm25(!isDeepStrictEqual(stripUsage(prevMemories), stripUsage(memories)))
+      }
       if (preferenceChanged) this.onMemoryUpdated?.({ kind: 'preference' })
       return structuredClone(next)
     }, lockOptions(signal)), lockOptions(signal)), signal)
@@ -1508,7 +1582,7 @@ export class MemoryStore {
     const resolvedView = this.resolve(view)
     return this.recallEngine.renderStableContextCached({
       memories: this.memories, recent: this.recent,
-      contentGeneration: this.contentGeneration, prefsGeneration: this.prefsGeneration,
+      contentGeneration: this.stableContextGeneration, prefsGeneration: this.prefsGeneration,
       sessionId, visible, resolvedView, maxBytes,
       renderCore: budget => this.renderCoreContextInternal(sessionId, visible, resolvedView, budget),
       renderRecent: budget => this.renderRecent(sessionId, visible, resolvedView, budget),
@@ -1846,7 +1920,10 @@ export class MemoryStore {
   /** 批量更新异步模型展开的双语别名/标签/摘要索引，立即同步 2-hop PPR 实体图边并刷新本地 BM25 词袋缓存。 */
   applyModelIndexEntries(entries: readonly MemoryIndexEntry[]): void {
     const nextRevision = this.recallEngine.applyModelIndexEntries(this.runtimeDb, this.memories, this.commitSeq, entries)
-    if (nextRevision !== undefined) this.lastModelIndexRevision = nextRevision
+    if (nextRevision !== undefined) {
+      this.lastModelIndexRevision = nextRevision
+      this.contentGeneration += 1
+    }
   }
 
   /**
@@ -1877,13 +1954,22 @@ export class MemoryStore {
         emptyMemories, emptyRecent,
       })
       if (!outcome.synced) return false
+      const prevMemories = this.memories
+      const prevPreferences = this.preferences
       if (outcome.memories !== undefined) this.memories = outcome.memories
       if (outcome.preferences !== undefined) this.preferences = outcome.preferences
       if (outcome.recent !== undefined) this.recent = outcome.recent
       this.commitSeq = outcome.commitSeq
       this.lastMetaCommitSeq = outcome.lastMetaCommitSeq
       this.lastModelIndexRevision = outcome.lastModelIndexRevision
-      this.changed()
+      const bm25NeedsInvalidation = outcome.modelIndexChanged
+        || (outcome.memories !== undefined && hasBm25RelevantRecordChanges(prevMemories, outcome.memories))
+        || (outcome.preferences !== undefined && hasBm25RelevantPreferenceChanges(prevPreferences, outcome.preferences))
+      if (bm25NeedsInvalidation) {
+        this.changed()
+      } else {
+        this.changedPreservingBm25(true)
+      }
       return true
     })
   }
@@ -2043,7 +2129,7 @@ export class MemoryStore {
     await Promise.allSettled([this.pending, this.cueBuffer?.idle() ?? Promise.resolve(), ...this.settleLocks.values()])
   }
 
-  /** 关闭底层常驻 SQLite 派生向量缓存与运行时内核连接，释放内存缓存。 */
+  /** 关闭底层常驻 SQLite 派生向量缓存与运行时内核连接，立即释放进程句柄池与内存缓存。 */
   close(): void {
     this.ownerPlanRegistry.clearAll()
     this.cueBuffer?.close()
@@ -2051,6 +2137,7 @@ export class MemoryStore {
     this.usageTracker.clear()
     this.semanticIndex.close()
     this.runtimeDb.close()
+    closeRuntimeDb(this.directory)
   }
 }
 

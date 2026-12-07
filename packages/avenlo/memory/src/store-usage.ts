@@ -540,6 +540,7 @@ export async function purgeMatchingCuesForRecords(
 /** Result returned by {@link loadStaleDiskSyncSnapshot} when external disk commits advanced. */
 export interface DiskSyncOutcome {
   readonly synced: boolean
+  readonly modelIndexChanged: boolean
   readonly memories?: MemoryDocument
   readonly preferences?: MemoryPreferencesDocument
   readonly recent?: RecentDocument
@@ -594,7 +595,7 @@ export async function loadStaleDiskSyncSnapshot(params: {
   const dbAdvanced = dbCommitSeq !== undefined && dbCommitSeq > lastMetaCommitSeq
   const modelIndexChanged = modelIndexRev !== undefined && modelIndexRev !== lastModelIndexRevision
   if (!headAdvanced && !dbAdvanced && !modelIndexChanged) {
-    return { synced: false, commitSeq, lastMetaCommitSeq, lastModelIndexRevision }
+    return { synced: false, modelIndexChanged: false, commitSeq, lastMetaCommitSeq, lastModelIndexRevision }
   }
 
   let nextMemories = currentMemories
@@ -607,7 +608,7 @@ export async function loadStaleDiskSyncSnapshot(params: {
     const freshRecent = await readDocument(recentFile, parseRecent, emptyRecent)
     const diskSeq = Math.max(head?.commitSeq ?? 0, dbCommitSeq ?? 0)
     if (diskSeq < commitSeq) {
-      return { synced: false, commitSeq, lastMetaCommitSeq, lastModelIndexRevision }
+      return { synced: false, modelIndexChanged: false, commitSeq, lastMetaCommitSeq, lastModelIndexRevision }
     }
     const prevById = new Map(currentMemories.records.map(r => [r.id, contentRevision(r)]))
     nextMemories = freshMemories
@@ -637,6 +638,7 @@ export async function loadStaleDiskSyncSnapshot(params: {
 
   return {
     synced: true,
+    modelIndexChanged,
     ...(nextMemories === currentMemories ? {} : { memories: nextMemories }),
     ...(nextPreferences === undefined ? {} : { preferences: nextPreferences }),
     ...(nextRecent === undefined ? {} : { recent: nextRecent }),

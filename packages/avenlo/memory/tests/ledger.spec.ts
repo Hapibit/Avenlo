@@ -6,6 +6,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { PeerId, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import { MemoryStore } from '../src/store.ts'
+import { closeRuntimeDb } from '../src/runtime-db.ts'
 import { MemoryHost } from '../src/approval.ts'
 import { MemoryUiRemote } from '../src/remote.ts'
 import type { MemoryDraft } from '../src/types.ts'
@@ -22,6 +23,7 @@ type LedgerJson = {
 async function fixture() {
   const directory = await mkdtemp(join(tmpdir(), 'avenlo-memory-ledger-'))
   disposers.push(async () => {
+    closeRuntimeDb(directory)
     if (!resolve(directory).startsWith(resolve(tmpdir()) + sep + 'avenlo-memory-ledger-')) throw new Error('unexpected cleanup path')
     await rm(directory, { recursive: true, force: true })
   })

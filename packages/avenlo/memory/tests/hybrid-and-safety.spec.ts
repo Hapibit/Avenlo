@@ -15,6 +15,7 @@ import * as memory from '../src/index.ts'
 import { createBM25Index } from '../src/bm25.ts'
 import { defaultScope, defaultScopeKind } from '../src/evolution.ts'
 import { MemoryStore } from '../src/store.ts'
+import { closeRuntimeDb } from '../src/runtime-db.ts'
 
 const writeTracker = vi.hoisted(() => ({
   writes: [] as string[],
@@ -48,6 +49,7 @@ afterEach(async () => {
 async function tempDir() {
   const dir = await mkdtemp(join(tmpdir(), 'avenlo-memory-hybrid-'))
   cleanup.push(async () => {
+    closeRuntimeDb(dir)
     if (!resolve(dir).startsWith(resolve(tmpdir()) + sep + 'avenlo-memory-hybrid-')) throw new Error('unexpected cleanup path')
     await rm(dir, { recursive: true, force: true })
   })

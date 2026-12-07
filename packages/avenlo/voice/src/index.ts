@@ -54,7 +54,7 @@ import {
   synthesizeEdgeWhaleSpeech,
   synthesizeEdgeWhaleSpeechStream,
 } from './edge-whale-tts.js'
-import { synthesizeWindowsLocalSpeech } from './local-sapi-tts.js'
+import { disposeWindowsLocalSpeechHost, synthesizeWindowsLocalSpeech } from './local-sapi-tts.js'
 import { cleanSpokenBroadcastText, createReminderSpeech, scrubReminderSecrets } from './reminder-speech.js'
 
 declare module '@deepseek-ai/cordis' {
@@ -1109,6 +1109,9 @@ export function apply(ctx: Context, config: Config = {}): void {
   ctx.on('session/disposed', (session) => {
     registry.clearVerifiedAsrForSession(session.id)
   }, { global: true })
+  ctx.effect(() => () => {
+    disposeWindowsLocalSpeechHost()
+  }, 'avenlo-voice: dispose local sapi host')
   ctx.effect(() => async () => {
     disposeBuiltinWhaleWarmupTimers()
     abortActiveReminders()

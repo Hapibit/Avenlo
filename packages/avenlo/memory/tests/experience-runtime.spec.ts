@@ -17,6 +17,7 @@ import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import { MemoryHost } from '../src/approval.ts'
 import { registerExperienceTools } from '../src/experience-tools.ts'
 import { MemoryStore } from '../src/store.ts'
+import { closeRuntimeDb } from '../src/runtime-db.ts'
 
 class Adapter extends LlmAdapter {
   override async * stream(_request: GenerateOptions): AsyncIterable<StreamChunk> {
@@ -58,6 +59,7 @@ function parsedList(result: ToolExecutionResult) {
 async function fixture() {
   const directory = await mkdtemp(join(tmpdir(), 'avenlo-experience-'))
   cleanup.push(async () => {
+    closeRuntimeDb(directory)
     if (!resolve(directory).startsWith(resolve(tmpdir()) + sep + 'avenlo-experience-')) throw new Error('unexpected cleanup path')
     await rm(directory, { recursive: true, force: true })
   })
@@ -68,6 +70,7 @@ async function fixture() {
   const loop = await mountAgentLoopTestHarness(ctx)
   const agent = await loop.create(SessionId('experience-owner'), { provider: 'mock', model: 'mock' })
   const store = await MemoryStore.open(directory)
+  cleanup.push(async () => { store.close() })
   let choice = '保存记忆'
   let onQuestion: ((request: AskUserQuestionRequest) => Promise<void>) | undefined
   const requests: AskUserQuestionRequest[] = []

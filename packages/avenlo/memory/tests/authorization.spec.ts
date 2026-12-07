@@ -6,11 +6,13 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import type { AskUserQuestionAnswer, AskUserQuestionRequest } from '@deepseek-ai/dsh-user-questions'
 import { MemoryHost } from '../src/approval.ts'
 import { MemoryStore } from '../src/store.ts'
+import { closeRuntimeDb } from '../src/runtime-db.ts'
 
 const directories: string[] = []
 const source = { sessionId: SessionId('authorization-source'), seqs: [1], detail: '用户原事件的合成说明', nature: 'reported' as const }
 afterEach(async () => {
   for (const directory of directories.splice(0)) {
+    closeRuntimeDb(directory)
     if (!resolve(directory).startsWith(resolve(tmpdir()) + sep + 'avenlo-authorization-')) throw new Error('unexpected cleanup path')
     await rm(directory, { recursive: true, force: true })
   }

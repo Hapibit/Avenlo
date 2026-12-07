@@ -7,13 +7,14 @@
  * - 跨进程巩固租约 `consolidation_leases`（带单调 `fencing_token` 防慢 LLM 僵尸写）；
  * - 子代理提案箱 `subagent_proposals` 与 Sleep-Time 模型别名索引 `model_index`。
  *
- * 所有 SQLite 操作采用短生命周期 `withDb`（`finally` 立即关闭连接），配合内存二分图邻接缓存，
- * 既满足 Windows 下零残留文件锁（彻底避免目录清理 `EBUSY`），又保持跨进程 `WAL + busy_timeout=5000` 并发安全。
+ * 所有 SQLite 操作复用按规范路径键控的有界持久句柄池（LRU 上限 8 + `unref` 空闲自动关闭 + `closeRuntimeDb` / `close()` 同步释放）
+ * 与每句柄预编译 `StatementSync` 缓存，同时通过 `statSync` 文件身份校验防外部删库/替换导致写脏句柄；
+ * 既彻底消除每次 `withDb` 重开连接与重编译 SQL 的开销，又满足 Windows 下零残留 `EBUSY` 文件锁与跨进程 `WAL + busy_timeout=5000` 并发安全。
  */
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync } from 'node:fs'
-import { dirname, join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import { existsSync, mkdirSync, statSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { prepareBM25Tokens, type WeightedToken } from './bm25.ts'
 import { isProjectMemoryText, isStudyMemoryText } from './confirmation-policy.ts'
 import { extractDeterministicSlotKey, extractEntityKeys } from './fsrs.ts'
@@ -234,51 +235,376 @@ export function runBipartitePPR(
   return scores
 }
 
+/** 持久 SQLite 运行时连接池允许同时保持打开的最大句柄数（超出按 LRU 淘汰并同步关闭）。 */
+export const MAX_OPEN_RUNTIME_DB_HANDLES = 8
+/** 单个池化运行时 SQLite 句柄的默认空闲自动关闭阈值（毫秒，`unref` 不阻塞进程退出）。 */
+export const DEFAULT_RUNTIME_DB_IDLE_CLOSE_MS = 15_000
+/** 单个打开句柄最多缓存的预编译 `StatementSync` 条目数（有界 LRU，避免动态 `IN (...)` 膨胀）。 */
+const MAX_CACHED_STATEMENTS_PER_HANDLE = 64
+
+/** `MemoryRuntimeDb` 持久句柄池与预编译语句缓存的只读运行统计快照。 */
+export interface RuntimeDbPoolStats {
+  readonly openHandles: number
+  readonly maxOpenHandles: number
+  readonly totalOpens: number
+  readonly handleHits: number
+  readonly handleMisses: number
+  readonly statementCacheHits: number
+  readonly statementCacheMisses: number
+  readonly cachedStatements: number
+  readonly explicitCloses: number
+  readonly lruEvictions: number
+  readonly idleEvictions: number
+  readonly identityEvictions: number
+}
+
+interface FileIdentity {
+  readonly dev: bigint
+  readonly ino: bigint
+  readonly birthtimeNs: bigint
+  readonly size: bigint
+  readonly mtimeNs: bigint
+}
+
+interface PooledRuntimeDbHandle {
+  readonly key: string
+  readonly filePath: string
+  readonly db: DatabaseSync
+  readonly readOnly: boolean
+  readonly statements: Map<string, StatementSync>
+  identity: FileIdentity
+  idleTimer: ReturnType<typeof setTimeout> | undefined
+  idleCloseMs: number
+}
+
+type HandleDisposeReason = 'explicit' | 'lru' | 'idle' | 'identity' | 'upgrade' | 'error'
+
+const runtimeDbHandlePool = new Map<string, PooledRuntimeDbHandle>()
+const runtimeDbPoolCounters = {
+  totalOpens: 0,
+  handleHits: 0,
+  handleMisses: 0,
+  statementCacheHits: 0,
+  statementCacheMisses: 0,
+  explicitCloses: 0,
+  lruEvictions: 0,
+  idleEvictions: 0,
+  identityEvictions: 0,
+}
+
+let exitHookRegistered = false
+
+function canonicalDbPoolKey(filePath: string): string {
+  const resolved = resolve(filePath)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+function readFileIdentity(filePath: string): FileIdentity | undefined {
+  try {
+    const st = statSync(filePath, { bigint: true })
+    if (!st.isFile()) return undefined
+    return {
+      dev: st.dev,
+      ino: st.ino,
+      birthtimeNs: st.birthtimeNs,
+      size: st.size,
+      mtimeNs: st.mtimeNs,
+    }
+  } catch {
+    return undefined
+  }
+}
+
+function fileIdentityEquals(a: FileIdentity, b: FileIdentity): boolean {
+  return a.dev === b.dev
+    && a.ino === b.ino
+    && a.birthtimeNs === b.birthtimeNs
+    && a.size === b.size
+    && a.mtimeNs === b.mtimeNs
+}
+
+function clearIdleTimer(handle: PooledRuntimeDbHandle): void {
+  if (handle.idleTimer !== undefined) {
+    clearTimeout(handle.idleTimer)
+    handle.idleTimer = undefined
+  }
+}
+
+function disposePooledHandle(handle: PooledRuntimeDbHandle, reason: HandleDisposeReason): void {
+  clearIdleTimer(handle)
+  if (runtimeDbHandlePool.get(handle.key) === handle) {
+    runtimeDbHandlePool.delete(handle.key)
+  }
+  handle.statements.clear()
+  try {
+    handle.db.close()
+  } catch {
+    /* Ignore SQLite close errors during pool teardown/eviction. */
+  }
+  if (reason === 'explicit') runtimeDbPoolCounters.explicitCloses += 1
+  else if (reason === 'lru') runtimeDbPoolCounters.lruEvictions += 1
+  else if (reason === 'idle') runtimeDbPoolCounters.idleEvictions += 1
+  else if (reason === 'identity') runtimeDbPoolCounters.identityEvictions += 1
+}
+
+function scheduleIdleClose(handle: PooledRuntimeDbHandle, idleCloseMs: number): void {
+  clearIdleTimer(handle)
+  const boundedMs = Math.max(10, Math.trunc(idleCloseMs))
+  handle.idleCloseMs = boundedMs
+  const timer = setTimeout(() => {
+    if (runtimeDbHandlePool.get(handle.key) === handle) {
+      disposePooledHandle(handle, 'idle')
+    }
+  }, boundedMs)
+  timer.unref()
+  handle.idleTimer = timer
+}
+
+function ensureExitCleanupHook(): void {
+  if (exitHookRegistered) return
+  exitHookRegistered = true
+  process.once('exit', () => {
+    closeAllRuntimeDbs()
+  })
+}
+
+function prepareCached(handle: PooledRuntimeDbHandle, sql: string): StatementSync {
+  const existing = handle.statements.get(sql)
+  if (existing !== undefined) {
+    handle.statements.delete(sql)
+    handle.statements.set(sql, existing)
+    runtimeDbPoolCounters.statementCacheHits += 1
+    return existing
+  }
+  const compiled = handle.db.prepare(sql)
+  runtimeDbPoolCounters.statementCacheMisses += 1
+  while (handle.statements.size >= MAX_CACHED_STATEMENTS_PER_HANDLE) {
+    const oldestSql = handle.statements.keys().next().value
+    if (oldestSql === undefined) break
+    handle.statements.delete(oldestSql)
+  }
+  handle.statements.set(sql, compiled)
+  return compiled
+}
+
+function evictPooledHandleIfMissing(filePath: string): boolean {
+  const key = canonicalDbPoolKey(filePath)
+  const existing = runtimeDbHandlePool.get(key)
+  const identity = readFileIdentity(filePath)
+  if (identity === undefined) {
+    if (existing !== undefined) {
+      disposePooledHandle(existing, 'identity')
+    }
+    return false
+  }
+  if (existing !== undefined && !fileIdentityEquals(existing.identity, identity)) {
+    disposePooledHandle(existing, 'identity')
+  }
+  return true
+}
+
+function openFreshPooledHandle(
+  key: string,
+  filePath: string,
+  mode: 'readonly' | 'write-existing' | 'write-create',
+  idleCloseMs: number,
+): PooledRuntimeDbHandle | undefined {
+  let db: DatabaseSync | undefined
+  try {
+    if (mode === 'readonly') {
+      db = new DatabaseSync(filePath, { readOnly: true })
+      db.exec('PRAGMA busy_timeout = 5000')
+      db.exec('PRAGMA temp_store = MEMORY')
+    } else {
+      if (mode === 'write-create') {
+        mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 })
+      }
+      db = new DatabaseSync(filePath)
+      db.exec('PRAGMA foreign_keys = ON')
+      db.exec('PRAGMA busy_timeout = 5000')
+      db.exec('PRAGMA temp_store = MEMORY')
+      try {
+        db.exec('PRAGMA journal_mode = WAL')
+      } catch {
+        // 网络盘等不支持 WAL 的环境自动回退回滚日志。
+      }
+      db.exec('PRAGMA synchronous = NORMAL')
+      db.exec(RUNTIME_SCHEMA_SQL)
+    }
+    const identity = readFileIdentity(filePath)
+    if (identity === undefined) {
+      try { db.close() } catch { /* ignore */ }
+      return undefined
+    }
+    while (runtimeDbHandlePool.size >= MAX_OPEN_RUNTIME_DB_HANDLES) {
+      const oldestKey = runtimeDbHandlePool.keys().next().value
+      if (oldestKey === undefined) break
+      const oldest = runtimeDbHandlePool.get(oldestKey)
+      if (oldest === undefined) {
+        runtimeDbHandlePool.delete(oldestKey)
+        continue
+      }
+      disposePooledHandle(oldest, 'lru')
+    }
+    ensureExitCleanupHook()
+    const handle: PooledRuntimeDbHandle = {
+      key,
+      filePath,
+      db,
+      readOnly: mode === 'readonly',
+      statements: new Map(),
+      identity,
+      idleTimer: undefined,
+      idleCloseMs,
+    }
+    runtimeDbPoolCounters.handleMisses += 1
+    runtimeDbPoolCounters.totalOpens += 1
+    runtimeDbHandlePool.set(key, handle)
+    scheduleIdleClose(handle, idleCloseMs)
+    return handle
+  } catch {
+    if (db !== undefined) {
+      try { db.close() } catch { /* ignore */ }
+    }
+    return undefined
+  }
+}
+
+function acquirePooledHandle(
+  filePath: string,
+  mode: 'readonly' | 'write-existing' | 'write-create',
+  idleCloseMs: number,
+): PooledRuntimeDbHandle | undefined {
+  const resolvedPath = resolve(filePath)
+  const key = canonicalDbPoolKey(resolvedPath)
+  const currentIdentity = readFileIdentity(resolvedPath)
+  const existing = runtimeDbHandlePool.get(key)
+  if (existing !== undefined) {
+    if (currentIdentity === undefined || !fileIdentityEquals(existing.identity, currentIdentity)) {
+      disposePooledHandle(existing, 'identity')
+    } else if (mode !== 'readonly' && existing.readOnly) {
+      disposePooledHandle(existing, 'upgrade')
+    } else {
+      runtimeDbHandlePool.delete(key)
+      runtimeDbHandlePool.set(key, existing)
+      runtimeDbPoolCounters.handleHits += 1
+      scheduleIdleClose(existing, idleCloseMs)
+      return existing
+    }
+  }
+  if (mode !== 'write-create' && currentIdentity === undefined) {
+    return undefined
+  }
+  return openFreshPooledHandle(key, resolvedPath, mode, idleCloseMs)
+}
+
+/**
+ * 同步关闭并移出指定路径对应的持久 SQLite 运行时句柄（支持传入 `memory-index.sqlite` 文件路径或其所属记忆目录），
+ * 立即释放 Windows 文件锁与预编译语句缓存。
+ * @param dbPathOrDirectory - `memory-index.sqlite` 路径或其所在的记忆目录路径。
+ * @returns 是否命中并关闭了一个已打开的池化句柄。
+ */
+export function closeRuntimeDb(dbPathOrDirectory: string): boolean {
+  const directKey = canonicalDbPoolKey(dbPathOrDirectory)
+  const directHandle = runtimeDbHandlePool.get(directKey)
+  if (directHandle !== undefined) {
+    disposePooledHandle(directHandle, 'explicit')
+    return true
+  }
+  const nestedKey = canonicalDbPoolKey(join(dbPathOrDirectory, 'memory-index.sqlite'))
+  if (nestedKey !== directKey) {
+    const nestedHandle = runtimeDbHandlePool.get(nestedKey)
+    if (nestedHandle !== undefined) {
+      disposePooledHandle(nestedHandle, 'explicit')
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * 同步关闭当前进程句柄池内全部打开的 SQLite 运行时句柄并清空预编译语句缓存。
+ * @returns 本次关闭的句柄数量。
+ */
+export function closeAllRuntimeDbs(): number {
+  const entries = [...runtimeDbHandlePool.values()]
+  for (const handle of entries) {
+    disposePooledHandle(handle, 'explicit')
+  }
+  return entries.length
+}
+
+/**
+ * 读取进程级 `MemoryRuntimeDb` 持久句柄池与预编译语句缓存的只读运行指标快照。
+ * @returns 当前打开句柄数、命中/未命中次数、淘汰统计与已缓存语句数。
+ */
+export function getRuntimeDbPoolStats(): RuntimeDbPoolStats {
+  let cachedStatements = 0
+  for (const handle of runtimeDbHandlePool.values()) {
+    cachedStatements += handle.statements.size
+  }
+  return {
+    openHandles: runtimeDbHandlePool.size,
+    maxOpenHandles: MAX_OPEN_RUNTIME_DB_HANDLES,
+    totalOpens: runtimeDbPoolCounters.totalOpens,
+    handleHits: runtimeDbPoolCounters.handleHits,
+    handleMisses: runtimeDbPoolCounters.handleMisses,
+    statementCacheHits: runtimeDbPoolCounters.statementCacheHits,
+    statementCacheMisses: runtimeDbPoolCounters.statementCacheMisses,
+    cachedStatements,
+    explicitCloses: runtimeDbPoolCounters.explicitCloses,
+    lruEvictions: runtimeDbPoolCounters.lruEvictions,
+    idleEvictions: runtimeDbPoolCounters.idleEvictions,
+    identityEvictions: runtimeDbPoolCounters.identityEvictions,
+  }
+}
+
 /** 可删重建的 `node:sqlite` WAL 记忆运行时派生内核。 */
 export class MemoryRuntimeDb {
   private readonly dbPath: string
-  private initializedSchema = false
+  private readonly idleCloseMs: number
   private graphCache: { cardToEntities: Map<string, string[]>; entityToCards: Map<string, string[]> } | undefined
 
-  constructor(directory: string) {
-    this.dbPath = join(directory, 'memory-index.sqlite')
+  constructor(directory: string, options?: { readonly idleCloseMs?: number }) {
+    this.dbPath = resolve(join(directory, 'memory-index.sqlite'))
+    const requestedIdleMs = options?.idleCloseMs
+    this.idleCloseMs = requestedIdleMs !== undefined && Number.isFinite(requestedIdleMs) && requestedIdleMs >= 10
+      ? Math.trunc(requestedIdleMs)
+      : DEFAULT_RUNTIME_DB_IDLE_CLOSE_MS
   }
 
-  private withDb<T>(mode: 'readonly' | 'write-existing' | 'write-create', fn: (db: DatabaseSync) => T): T | undefined {
-    const exists = existsSync(this.dbPath)
-    if (mode !== 'write-create' && !exists) return undefined
-    if (!exists) this.initializedSchema = false
-    let db: DatabaseSync | undefined
+  private withDb<T>(
+    mode: 'readonly' | 'write-existing' | 'write-create',
+    fn: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => T,
+  ): T | undefined {
+    let handle: PooledRuntimeDbHandle | undefined
     try {
-      if (mode === 'readonly') {
-        db = new DatabaseSync(this.dbPath, { readOnly: true })
-        db.exec('PRAGMA busy_timeout = 5000')
-        return fn(db)
-      }
-      mkdirSync(dirname(this.dbPath), { recursive: true, mode: 0o700 })
-      db = new DatabaseSync(this.dbPath)
-      db.exec('PRAGMA foreign_keys = ON')
-      db.exec('PRAGMA busy_timeout = 5000')
-      if (!this.initializedSchema) {
-        try {
-          db.exec('PRAGMA journal_mode = WAL')
-        } catch {
-          // 网络盘等不支持 WAL 的环境自动回退回滚日志。
+      handle = acquirePooledHandle(this.dbPath, mode, this.idleCloseMs)
+      if (handle === undefined) return undefined
+      const activeHandle = handle
+      const result = fn(activeHandle.db, sql => prepareCached(activeHandle, sql))
+      if (mode !== 'readonly') {
+        const updatedIdentity = readFileIdentity(activeHandle.filePath)
+        if (updatedIdentity !== undefined) {
+          activeHandle.identity = updatedIdentity
         }
-        db.exec(RUNTIME_SCHEMA_SQL)
-        this.initializedSchema = true
       }
-      return fn(db)
+      if (runtimeDbHandlePool.get(activeHandle.key) === activeHandle) {
+        scheduleIdleClose(activeHandle, this.idleCloseMs)
+      }
+      return result
     } catch {
+      if (handle !== undefined && runtimeDbHandlePool.get(handle.key) === handle) {
+        disposePooledHandle(handle, 'error')
+      }
       return undefined
-    } finally {
-      try {
-        db?.close()
-      } catch { /* ignore */ }
     }
   }
 
-  private withReadOrRecover<T>(allowRecovery: boolean, fn: (db: DatabaseSync) => T): T | undefined {
+  private withReadOrRecover<T>(
+    allowRecovery: boolean,
+    fn: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => T,
+  ): T | undefined {
     const first = this.withDb('readonly', fn)
     if (first !== undefined || !allowRecovery || !existsSync(this.dbPath)) return first
     // 非只读写路径遇到异常退出的脏 WAL（缺 -shm / SQLITE_READONLY_RECOVERY）时，允许以既有库读写打开触发 SQLite WAL 自动恢复。
@@ -287,9 +613,9 @@ export class MemoryRuntimeDb {
 
   /** 检查底层 SQLite 派生库是否缺失或处于空表冷启动态（用于删库后自动一键重建）。 */
   needsRebuild(): boolean {
-    if (!existsSync(this.dbPath)) return true
-    const count = this.withDb('readonly', (db) => {
-      const row = db.prepare('SELECT COUNT(*) AS cnt FROM card_tokens').get() as { cnt?: number } | undefined
+    if (!evictPooledHandleIfMissing(this.dbPath)) return true
+    const count = this.withDb('readonly', (_db, prepare) => {
+      const row = prepare('SELECT COUNT(*) AS cnt FROM card_tokens').get() as { cnt?: number } | undefined
       return typeof row?.cnt === 'number' ? row.cnt : 0
     })
     return count === undefined || count === 0
@@ -302,17 +628,17 @@ export class MemoryRuntimeDb {
 
   /** 读取 SQLite 内核 `PRAGMA data_version`（只读零写盘）。 */
   getDataVersion(): number {
-    return this.withDb('readonly', (db) => {
-      const row = db.prepare('PRAGMA data_version').get() as { data_version?: number } | undefined
+    return this.withDb('readonly', (_db, prepare) => {
+      const row = prepare('PRAGMA data_version').get() as { data_version?: number } | undefined
       return typeof row?.data_version === 'number' ? row.data_version : 0
     }) ?? 0
   }
 
   /** 区分“库未建/无值（返回 0）”与“只读打开脏 WAL 失败（返回 undefined）”的跨进程水位线读取。 */
   tryGetMetaCommitSeq(allowRecovery = false): number | undefined {
-    if (!existsSync(this.dbPath)) return 0
-    return this.withReadOrRecover(allowRecovery, (db) => {
-      const row = db.prepare("SELECT value FROM meta WHERE key = 'commit_seq'").get() as { value?: string } | undefined
+    if (!evictPooledHandleIfMissing(this.dbPath)) return 0
+    return this.withReadOrRecover(allowRecovery, (_db, prepare) => {
+      const row = prepare("SELECT value FROM meta WHERE key = 'commit_seq'").get() as { value?: string } | undefined
       const parsed = row?.value !== undefined ? Number.parseInt(row.value, 10) : 0
       return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0
     })
@@ -325,9 +651,9 @@ export class MemoryRuntimeDb {
 
   /** 区分“库未建/空表（返回空串）”与“只读打开脏 WAL 失败（返回 undefined）”的模型别名版本指纹读取。 */
   tryGetModelIndexRevision(allowRecovery = false): string | undefined {
-    if (!existsSync(this.dbPath)) return ''
-    return this.withReadOrRecover(allowRecovery, (db) => {
-      const row = db.prepare("SELECT COALESCE(MAX(updated_at), '') || ':' || COUNT(*) AS rev FROM model_index").get() as { rev?: string } | undefined
+    if (!evictPooledHandleIfMissing(this.dbPath)) return ''
+    return this.withReadOrRecover(allowRecovery, (_db, prepare) => {
+      const row = prepare("SELECT COALESCE(MAX(updated_at), '') || ':' || COUNT(*) AS rev FROM model_index").get() as { rev?: string } | undefined
       return typeof row?.rev === 'string' ? row.rev : ''
     })
   }
@@ -341,19 +667,19 @@ export class MemoryRuntimeDb {
   syncRecords(records: readonly MemoryRecord[], commitSeq?: number): void {
     if (records.length === 0) return
     this.graphCache = undefined
-    this.withDb('write-create', (db) => {
+    this.withDb('write-create', (db, prepare) => {
       try {
         db.exec('BEGIN IMMEDIATE')
-        const upsertToken = db.prepare('INSERT OR REPLACE INTO card_tokens (card_id, revision_hash, tokens_json) VALUES (?, ?, ?)')
-        const delToken = db.prepare('DELETE FROM card_tokens WHERE card_id = ?')
-        const delEdges = db.prepare('DELETE FROM card_entity_edges WHERE card_id = ?')
-        const delRefs = db.prepare('DELETE FROM card_entity_refs WHERE card_id = ?')
-        const selectModelIndex = db.prepare('SELECT aliases_json, tags_json FROM model_index WHERE card_id = ?')
-        const upsertEntity = db.prepare('INSERT OR IGNORE INTO entities (eid, canonical_key, scope_key) VALUES (?, ?, ?)')
-        const upsertAlias = db.prepare('INSERT OR IGNORE INTO entity_aliases (alias_norm, eid, origin) VALUES (?, ?, ?)')
-        const upsertEdge = db.prepare('INSERT OR REPLACE INTO card_entity_edges (card_id, eid, weight) VALUES (?, ?, ?)')
-        const upsertRef = db.prepare('INSERT OR REPLACE INTO card_entity_refs (card_id, scope_key, entity_key) VALUES (?, ?, ?)')
-        const upsertSlot = db.prepare(`
+        const upsertToken = prepare('INSERT OR REPLACE INTO card_tokens (card_id, revision_hash, tokens_json) VALUES (?, ?, ?)')
+        const delToken = prepare('DELETE FROM card_tokens WHERE card_id = ?')
+        const delEdges = prepare('DELETE FROM card_entity_edges WHERE card_id = ?')
+        const delRefs = prepare('DELETE FROM card_entity_refs WHERE card_id = ?')
+        const selectModelIndex = prepare('SELECT aliases_json, tags_json FROM model_index WHERE card_id = ?')
+        const upsertEntity = prepare('INSERT OR IGNORE INTO entities (eid, canonical_key, scope_key) VALUES (?, ?, ?)')
+        const upsertAlias = prepare('INSERT OR IGNORE INTO entity_aliases (alias_norm, eid, origin) VALUES (?, ?, ?)')
+        const upsertEdge = prepare('INSERT OR REPLACE INTO card_entity_edges (card_id, eid, weight) VALUES (?, ?, ?)')
+        const upsertRef = prepare('INSERT OR REPLACE INTO card_entity_refs (card_id, scope_key, entity_key) VALUES (?, ?, ?)')
+        const upsertSlot = prepare(`
           INSERT INTO temporal_slots (scope_key, slot_key, active_card_id, max_serial, updated_at)
           VALUES (?, ?, ?, ?, ?)
           ON CONFLICT(scope_key, slot_key) DO UPDATE SET
@@ -361,8 +687,8 @@ export class MemoryRuntimeDb {
             max_serial = MAX(temporal_slots.max_serial, excluded.max_serial),
             updated_at = excluded.updated_at
         `)
-        const delSlotByCard = db.prepare('DELETE FROM temporal_slots WHERE active_card_id = ?')
-        const upsertMeta = db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)')
+        const delSlotByCard = prepare('DELETE FROM temporal_slots WHERE active_card_id = ?')
+        const upsertMeta = prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)')
 
         for (const row of records) {
           delEdges.run(row.id)
@@ -424,16 +750,16 @@ export class MemoryRuntimeDb {
   purgeCards(ids: readonly MemoryId[]): void {
     if (ids.length === 0) return
     this.graphCache = undefined
-    this.withDb('write-existing', (db) => {
+    this.withDb('write-existing', (db, prepare) => {
       try {
         db.exec('BEGIN IMMEDIATE')
-        const delToken = db.prepare('DELETE FROM card_tokens WHERE card_id = ?')
-        const delEdge = db.prepare('DELETE FROM card_entity_edges WHERE card_id = ?')
-        const delRef = db.prepare('DELETE FROM card_entity_refs WHERE card_id = ?')
-        const delSlot = db.prepare('DELETE FROM temporal_slots WHERE active_card_id = ?')
-        const delModel = db.prepare('DELETE FROM model_index WHERE card_id = ?')
-        const delStats = db.prepare('DELETE FROM retrieval_stats WHERE card_id = ?')
-        const delVec = db.prepare('DELETE FROM node_vectors WHERE card_id = ?')
+        const delToken = prepare('DELETE FROM card_tokens WHERE card_id = ?')
+        const delEdge = prepare('DELETE FROM card_entity_edges WHERE card_id = ?')
+        const delRef = prepare('DELETE FROM card_entity_refs WHERE card_id = ?')
+        const delSlot = prepare('DELETE FROM temporal_slots WHERE active_card_id = ?')
+        const delModel = prepare('DELETE FROM model_index WHERE card_id = ?')
+        const delStats = prepare('DELETE FROM retrieval_stats WHERE card_id = ?')
+        const delVec = prepare('DELETE FROM node_vectors WHERE card_id = ?')
         for (const id of ids) {
           delToken.run(id)
           delEdge.run(id)
@@ -461,19 +787,20 @@ export class MemoryRuntimeDb {
     previousText?: string,
     nowMs = Date.now(),
   ): boolean {
-    return this.withDb('write-create', (db) => {
+    return this.withDb('write-create', (db, prepare) => {
       const hashOf = (raw: string): string =>
         createHash('sha256').update(raw.normalize('NFKC').trim().toLowerCase(), 'utf8').digest('hex').slice(0, 16)
       const valueHash = hashOf(text)
       try {
         db.exec('BEGIN IMMEDIATE')
-        const recent = db.prepare(
+        const recent = prepare(
           'SELECT value_hash, at_ms FROM slot_history WHERE scope_key = ? AND slot_key = ? ORDER BY id DESC LIMIT 6',
         ).all(scopeKey, slotKey) as { value_hash: string; at_ms: number }[]
+        const insertHistory = prepare('INSERT INTO slot_history (scope_key, slot_key, value_hash, at_ms) VALUES (?, ?, ?, ?)')
         let seededPrevious = false
         if (recent.length === 0 && previousText !== undefined && previousText.trim().length > 0) {
           const prevHash = hashOf(previousText)
-          db.prepare('INSERT INTO slot_history (scope_key, slot_key, value_hash, at_ms) VALUES (?, ?, ?, ?)').run(scopeKey, slotKey, prevHash, nowMs - 1)
+          insertHistory.run(scopeKey, slotKey, prevHash, nowMs - 1)
           recent.push({ value_hash: prevHash, at_ms: nowMs - 1 })
           seededPrevious = true
         }
@@ -497,7 +824,7 @@ export class MemoryRuntimeDb {
           else db.exec('ROLLBACK')
           return true
         }
-        db.prepare('INSERT INTO slot_history (scope_key, slot_key, value_hash, at_ms) VALUES (?, ?, ?, ?)').run(scopeKey, slotKey, valueHash, nowMs)
+        insertHistory.run(scopeKey, slotKey, valueHash, nowMs)
         db.exec('COMMIT')
         return false
       } catch {
@@ -513,9 +840,9 @@ export class MemoryRuntimeDb {
     const newKeys = new Set(extractEntityKeys({ text: newRecord.text, ...(newRecord.globs ? { globs: newRecord.globs } : {}) }))
     const retiredKeys = [...oldKeys].filter(k => !newKeys.has(k) && (k.startsWith('tech:') || k.startsWith('port:')))
     if (retiredKeys.length === 0) return []
-    return this.withDb('readonly', (db) => {
+    return this.withDb('readonly', (_db, prepare) => {
       const suspects = new Set<MemoryId>()
-      const stmt = db.prepare('SELECT card_id FROM card_entity_refs WHERE scope_key = ? AND entity_key = ?')
+      const stmt = prepare('SELECT card_id FROM card_entity_refs WHERE scope_key = ? AND entity_key = ?')
       for (const rk of retiredKeys) {
         for (const row of stmt.all(scopeKey, rk) as { card_id: string }[]) {
           if (row.card_id !== oldRecord.id && row.card_id !== newRecord.id) {
@@ -534,10 +861,10 @@ export class MemoryRuntimeDb {
   ): Map<string, number> {
     if (seedCardWeights.size === 0 || visibleIds.size === 0) return new Map()
     if (this.graphCache === undefined) {
-      const loaded = this.withDb('readonly', (db) => {
+      const loaded = this.withDb('readonly', (_db, prepare) => {
         const cardToEntities = new Map<string, string[]>()
         const entityToCards = new Map<string, string[]>()
-        const rows = db.prepare('SELECT card_id, eid FROM card_entity_edges').all() as { card_id: string; eid: string }[]
+        const rows = prepare('SELECT card_id, eid FROM card_entity_edges').all() as { card_id: string; eid: string }[]
         for (const row of rows) {
           let ents = cardToEntities.get(row.card_id)
           if (ents === undefined) { ents = []; cardToEntities.set(row.card_id, ents) }
@@ -575,11 +902,11 @@ export class MemoryRuntimeDb {
     const modelKey = hashString(fingerprint)
     const dimMetaKey = `vector_dim:${modelKey}`
     const now = new Date().toISOString()
-    return this.withDb('write-create', (db) => {
+    return this.withDb('write-create', (db, prepare) => {
       try {
         db.exec('BEGIN IMMEDIATE')
-        db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(dimMetaKey, String(dimensions))
-        const stmt = db.prepare(`
+        prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(dimMetaKey, String(dimensions))
+        const stmt = prepare(`
           INSERT OR REPLACE INTO node_vectors (card_id, revision_hash, model_fingerprint, dimensions, vector, updated_at)
           VALUES (?, ?, ?, ?, ?, ?)
         `)
@@ -604,8 +931,8 @@ export class MemoryRuntimeDb {
     if (candidates.length === 0) return out
     const modelKey = hashString(fingerprint)
     const dimMetaKey = `vector_dim:${modelKey}`
-    this.withDb('readonly', (db) => {
-      const dimRow = db.prepare('SELECT value FROM meta WHERE key = ?').get(dimMetaKey) as { value?: string } | undefined
+    this.withDb('readonly', (_db, prepare) => {
+      const dimRow = prepare('SELECT value FROM meta WHERE key = ?').get(dimMetaKey) as { value?: string } | undefined
       const expectedMetaDim = dimRow?.value !== undefined ? Number.parseInt(dimRow.value, 10) : undefined
       const revRawById = new Map(candidates.map(c => [c.id, c.revision]))
       const revHashById = new Map(candidates.map(c => [c.id, hashString(c.revision)]))
@@ -613,7 +940,7 @@ export class MemoryRuntimeDb {
       for (let i = 0; i < candidates.length; i += CHUNK) {
         const slice = candidates.slice(i, i + CHUNK)
         const placeholders = slice.map(() => '?').join(', ')
-        const rows = db.prepare(
+        const rows = prepare(
           `SELECT card_id, revision_hash, dimensions, vector FROM node_vectors WHERE model_fingerprint IN (?, ?) AND card_id IN (${placeholders})`,
         ).all(modelKey, fingerprint, ...slice.map(c => c.id)) as {
           card_id: string
@@ -634,8 +961,8 @@ export class MemoryRuntimeDb {
 
   /** 删除单条记忆在 `node_vectors` 中的派生向量（仅在派生库已存在时写入）。 */
   deleteVector(cardId: string): void {
-    this.withDb('write-existing', (db) => {
-      db.prepare('DELETE FROM node_vectors WHERE card_id = ?').run(cardId)
+    this.withDb('write-existing', (_db, prepare) => {
+      prepare('DELETE FROM node_vectors WHERE card_id = ?').run(cardId)
     })
   }
 
@@ -643,11 +970,11 @@ export class MemoryRuntimeDb {
   resetVectorModel(fingerprint: string): void {
     const modelKey = hashString(fingerprint)
     const dimMetaKey = `vector_dim:${modelKey}`
-    this.withDb('write-existing', (db) => {
+    this.withDb('write-existing', (db, prepare) => {
       try {
         db.exec('BEGIN IMMEDIATE')
-        db.prepare('DELETE FROM node_vectors WHERE model_fingerprint IN (?, ?)').run(modelKey, fingerprint)
-        db.prepare('DELETE FROM meta WHERE key = ?').run(dimMetaKey)
+        prepare('DELETE FROM node_vectors WHERE model_fingerprint IN (?, ?)').run(modelKey, fingerprint)
+        prepare('DELETE FROM meta WHERE key = ?').run(dimMetaKey)
         db.exec('COMMIT')
       } catch {
         try { db.exec('ROLLBACK') } catch { /* ignore */ }
@@ -658,10 +985,10 @@ export class MemoryRuntimeDb {
   /** 写入/读取异步模型展开的语义别名、标签与摘要（DeepSeek-Only 零在线阻塞模型优先召回核心）。 */
   saveModelIndexEntries(entries: readonly MemoryIndexEntry[]): void {
     if (entries.length === 0) return
-    this.withDb('write-create', (db) => {
+    this.withDb('write-create', (db, prepare) => {
       try {
         db.exec('BEGIN IMMEDIATE')
-        const stmt = db.prepare(`
+        const stmt = prepare(`
           INSERT OR REPLACE INTO model_index (card_id, revision_hash, summary, aliases_json, tags_json, enriched_by, updated_at)
           VALUES (?, ?, ?, ?, ?, ?, ?)
         `)
@@ -684,10 +1011,10 @@ export class MemoryRuntimeDb {
   }
 
   tryLoadModelIndexMap(allowRecovery = false): Map<string, { summary: string; aliases: string[]; tags: string[]; enrichedBy: 'heuristic' | 'llm'; revisionHash: string }> | undefined {
-    if (!existsSync(this.dbPath)) return new Map()
-    return this.withReadOrRecover(allowRecovery, (db) => {
+    if (!evictPooledHandleIfMissing(this.dbPath)) return new Map()
+    return this.withReadOrRecover(allowRecovery, (_db, prepare) => {
       const out = new Map<string, { summary: string; aliases: string[]; tags: string[]; enrichedBy: 'heuristic' | 'llm'; revisionHash: string }>()
-      const rows = db.prepare('SELECT card_id, revision_hash, summary, aliases_json, tags_json, enriched_by FROM model_index').all() as {
+      const rows = prepare('SELECT card_id, revision_hash, summary, aliases_json, tags_json, enriched_by FROM model_index').all() as {
         card_id: string
         revision_hash: string
         summary: string
@@ -714,8 +1041,8 @@ export class MemoryRuntimeDb {
 
   /** 读取缓存的预分词结果（供 bm25.ts 加速）。 */
   loadCachedTokens(cardId: string, revisionHash: string): WeightedToken[] | undefined {
-    return this.withDb('readonly', (db) => {
-      const row = db.prepare('SELECT revision_hash, tokens_json FROM card_tokens WHERE card_id = ?').get(cardId) as { revision_hash: string; tokens_json: string } | undefined
+    return this.withDb('readonly', (_db, prepare) => {
+      const row = prepare('SELECT revision_hash, tokens_json FROM card_tokens WHERE card_id = ?').get(cardId) as { revision_hash: string; tokens_json: string } | undefined
       if (row === undefined || row.revision_hash !== revisionHash) return undefined
       return JSON.parse(row.tokens_json) as WeightedToken[]
     })
@@ -726,9 +1053,9 @@ export class MemoryRuntimeDb {
     cardIds?: readonly MemoryId[],
   ): Map<MemoryId, { readonly count: number; readonly lastRetrievedAt: string; readonly utilityScore: number }> {
     const out = new Map<MemoryId, { readonly count: number; readonly lastRetrievedAt: string; readonly utilityScore: number }>()
-    this.withDb('readonly', (db) => {
+    this.withDb('readonly', (_db, prepare) => {
       if (cardIds === undefined) {
-        const rows = db.prepare('SELECT card_id, retrieval_count, last_retrieved_at, utility_score FROM retrieval_stats').all() as {
+        const rows = prepare('SELECT card_id, retrieval_count, last_retrieved_at, utility_score FROM retrieval_stats').all() as {
           card_id: string
           retrieval_count: number
           last_retrieved_at: string
@@ -748,7 +1075,7 @@ export class MemoryRuntimeDb {
       for (let i = 0; i < cardIds.length; i += CHUNK) {
         const slice = cardIds.slice(i, i + CHUNK)
         const placeholders = slice.map(() => '?').join(', ')
-        const rows = db.prepare(
+        const rows = prepare(
           `SELECT card_id, retrieval_count, last_retrieved_at, utility_score FROM retrieval_stats WHERE card_id IN (${placeholders})`,
         ).all(...slice) as {
           card_id: string
@@ -783,10 +1110,10 @@ export class MemoryRuntimeDb {
         ? { id: entry, baseUseCount: 0 }
         : { id: entry.id, baseUseCount: Math.max(0, Math.trunc(entry.baseUseCount)) },
     )
-    this.withDb('write-create', (db) => {
+    this.withDb('write-create', (db, prepare) => {
       try {
         db.exec('BEGIN IMMEDIATE')
-        const upsert = db.prepare(`
+        const upsert = prepare(`
           INSERT INTO retrieval_stats (card_id, retrieval_count, last_retrieved_at, utility_score)
           VALUES (?, ?, ?, 0)
           ON CONFLICT(card_id) DO UPDATE SET
@@ -796,7 +1123,7 @@ export class MemoryRuntimeDb {
               ELSE retrieval_stats.last_retrieved_at
             END
         `)
-        const readBack = db.prepare('SELECT retrieval_count, last_retrieved_at FROM retrieval_stats WHERE card_id = ?')
+        const readBack = prepare('SELECT retrieval_count, last_retrieved_at FROM retrieval_stats WHERE card_id = ?')
         for (const item of normalized) {
           upsert.run(item.id, item.baseUseCount + 1, nowIso)
           const row = readBack.get(item.id) as { retrieval_count: number; last_retrieved_at: string } | undefined
@@ -815,10 +1142,10 @@ export class MemoryRuntimeDb {
   /** 调整单条或多条记忆在派生统计中的效用分（供 MemoHarness 反馈校准使用；不伪造最后检索时间）。 */
   updateRetrievalUtility(cardIds: readonly MemoryId[], delta: number): void {
     if (cardIds.length === 0 || !Number.isFinite(delta) || delta === 0) return
-    this.withDb('write-create', (db) => {
+    this.withDb('write-create', (db, prepare) => {
       try {
         db.exec('BEGIN IMMEDIATE')
-        const stmt = db.prepare(`
+        const stmt = prepare(`
           INSERT INTO retrieval_stats (card_id, retrieval_count, last_retrieved_at, utility_score)
           VALUES (?, 0, '', ?)
           ON CONFLICT(card_id) DO UPDATE SET
@@ -834,16 +1161,16 @@ export class MemoryRuntimeDb {
 
   /** 读取 `meta` 表任意键（纯只读零写盘）。 */
   getMetaValue(key: string): string | undefined {
-    return this.withDb('readonly', (db) => {
-      const row = db.prepare('SELECT value FROM meta WHERE key = ?').get(key) as { value?: string } | undefined
+    return this.withDb('readonly', (_db, prepare) => {
+      const row = prepare('SELECT value FROM meta WHERE key = ?').get(key) as { value?: string } | undefined
       return typeof row?.value === 'string' ? row.value : undefined
     })
   }
 
   /** 写入 `meta` 表任意键（仅在允许落盘的非只读路径调用）。 */
   setMetaValue(key: string, value: string): boolean {
-    return this.withDb('write-create', (db) => {
-      db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(key, value)
+    return this.withDb('write-create', (_db, prepare) => {
+      prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(key, value)
       return true
     }) ?? false
   }
@@ -852,10 +1179,10 @@ export class MemoryRuntimeDb {
    * 申请跨进程工作区/全局级后台巩固单飞租约（带单调递增 `fencing_token` 防慢 LLM 僵尸写）。
    */
   acquireConsolidationLease(scopeKey: string, ownerId: string, ttlMs = 60_000, nowMs = Date.now()): ConsolidationLeaseReceipt | undefined {
-    return this.withDb('write-create', (db) => {
+    return this.withDb('write-create', (db, prepare) => {
       try {
         db.exec('BEGIN IMMEDIATE')
-        const existing = db.prepare('SELECT fencing_token, owner_id, expires_at_ms FROM consolidation_leases WHERE scope_key = ?').get(scopeKey) as {
+        const existing = prepare('SELECT fencing_token, owner_id, expires_at_ms FROM consolidation_leases WHERE scope_key = ?').get(scopeKey) as {
           fencing_token: number
           owner_id: string
           expires_at_ms: number
@@ -866,7 +1193,7 @@ export class MemoryRuntimeDb {
         }
         const nextToken = (existing?.fencing_token ?? 0) + 1
         const expiresAtMs = nowMs + ttlMs
-        db.prepare(`
+        prepare(`
           INSERT OR REPLACE INTO consolidation_leases (scope_key, fencing_token, owner_pid, owner_id, expires_at_ms)
           VALUES (?, ?, ?, ?, ?)
         `).run(scopeKey, nextToken, process.pid, ownerId, expiresAtMs)
@@ -881,8 +1208,8 @@ export class MemoryRuntimeDb {
 
   /** 校验当前租约 `fencing_token` 仍有效且未被他进程抢占（提交写锁内必查，允许脏 WAL 自动恢复）。 */
   isConsolidationLeaseValid(receipt: ConsolidationLeaseReceipt, nowMs = Date.now()): boolean {
-    return this.withReadOrRecover(true, (db) => {
-      const row = db.prepare('SELECT fencing_token, owner_id, expires_at_ms FROM consolidation_leases WHERE scope_key = ?').get(receipt.scopeKey) as {
+    return this.withReadOrRecover(true, (_db, prepare) => {
+      const row = prepare('SELECT fencing_token, owner_id, expires_at_ms FROM consolidation_leases WHERE scope_key = ?').get(receipt.scopeKey) as {
         fencing_token: number
         owner_id: string
         expires_at_ms: number
@@ -896,16 +1223,16 @@ export class MemoryRuntimeDb {
 
   /** 释放已完成的巩固租约（仅释放匹配 fencing_token 的本方租约）。 */
   releaseConsolidationLease(receipt: ConsolidationLeaseReceipt): void {
-    this.withDb('write-existing', (db) => {
-      db.prepare('DELETE FROM consolidation_leases WHERE scope_key = ? AND fencing_token = ? AND owner_id = ?')
+    this.withDb('write-existing', (_db, prepare) => {
+      prepare('DELETE FROM consolidation_leases WHERE scope_key = ? AND fencing_token = ? AND owner_id = ?')
         .run(receipt.scopeKey, receipt.fencingToken, receipt.ownerId)
     })
   }
 
   /** 子代理追加记忆提案至隔离提案箱 Outbox（严禁直写真源）；返回是否真正持久落盘。 */
   enqueueSubagentProposal(record: Omit<SubagentProposalRecord, 'status'>): boolean {
-    return this.withDb('write-create', (db) => {
-      db.prepare(`
+    return this.withDb('write-create', (_db, prepare) => {
+      prepare(`
         INSERT OR REPLACE INTO subagent_proposals
         (proposal_id, root_session_id, subagent_session_id, workspace_id, base_commit_seq, trust_tier, tainted, status, payload_json, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
@@ -926,8 +1253,8 @@ export class MemoryRuntimeDb {
 
   /** 列出主会话待结算的子代理提案（写路径前置读，允许脏 WAL 自动恢复）。 */
   listPendingSubagentProposals(rootSessionId: string): SubagentProposalRecord[] {
-    return this.withReadOrRecover(true, (db) => {
-      const rows = db.prepare(
+    return this.withReadOrRecover(true, (_db, prepare) => {
+      const rows = prepare(
         "SELECT proposal_id, root_session_id, subagent_session_id, workspace_id, base_commit_seq, trust_tier, tainted, status, payload_json, created_at FROM subagent_proposals WHERE root_session_id = ? AND status = 'pending' ORDER BY created_at ASC",
       ).all(rootSessionId) as {
         proposal_id: string
@@ -958,14 +1285,20 @@ export class MemoryRuntimeDb {
 
   /** 标记子代理提案已结算/弃权/拒绝。 */
   markSubagentProposalStatus(proposalId: string, status: SubagentProposalRecord['status']): void {
-    this.withDb('write-existing', (db) => {
-      db.prepare('UPDATE subagent_proposals SET status = ? WHERE proposal_id = ?').run(status, proposalId)
+    this.withDb('write-existing', (_db, prepare) => {
+      prepare('UPDATE subagent_proposals SET status = ? WHERE proposal_id = ?').run(status, proposalId)
     })
   }
 
+  /** 返回当前实例对应的派生 SQLite 绝对文件路径。 */
+  getDbPath(): string {
+    return this.dbPath
+  }
+
+  /** 同步关闭当前路径在进程连接池中的 SQLite 句柄并清空内存二分图缓存，确保 Windows 零残留文件锁。 */
   close(): void {
     this.graphCache = undefined
-    this.initializedSchema = false
+    closeRuntimeDb(this.dbPath)
   }
 }
 

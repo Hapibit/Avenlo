@@ -5,6 +5,7 @@ import { expect, it, vi } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import { MemoryStore } from '../src/store.ts'
+import { closeRuntimeDb } from '../src/runtime-db.ts'
 import { memoryId, parseMemories } from '../src/durable.ts'
 
 const backupGate = vi.hoisted(() => ({
@@ -32,6 +33,7 @@ async function fixture(hasRecord = false) {
   return { directory, store, original }
 }
 async function cleanup(directory: string) {
+  closeRuntimeDb(directory)
   if (!resolve(directory).startsWith(resolve(tmpdir()) + sep + 'avenlo-upgrade-commit-')) throw new Error('unexpected cleanup path')
   await rm(directory, { recursive: true, force: true })
 }

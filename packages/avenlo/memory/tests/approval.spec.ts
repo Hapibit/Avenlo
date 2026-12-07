@@ -6,12 +6,14 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import type { AskUserQuestionRequest } from '@deepseek-ai/dsh-user-questions'
 import { MemoryStore } from '../src/store.ts'
+import { closeRuntimeDb } from '../src/runtime-db.ts'
 import { MemoryHost } from '../src/approval.ts'
 import type { MemoryProposal, MemoryDraft, MemorySessionSource } from '../src/types.ts'
 
 const directories: string[] = []
 afterEach(async () => {
   for (const path of directories.splice(0)) {
+    closeRuntimeDb(path)
     if (!resolve(path).startsWith(resolve(tmpdir()) + sep + 'avenlo-approval-')) throw new Error('unexpected cleanup path')
     await rm(path, { recursive: true, force: true })
   }

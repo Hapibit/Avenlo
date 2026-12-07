@@ -4,6 +4,7 @@ import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { MemoryStore } from '../src/store.ts'
+import { closeRuntimeDb } from '../src/runtime-db.ts'
 import { parseRecent } from '../src/durable.ts'
 import type { MemoryCategory, MemoryId } from '../src/types.ts'
 
@@ -12,6 +13,7 @@ const source = { sessionId: SessionId('original-user'), seqs: [1], detail: '原�
 const eventSource = { ...source, seqs: [9], detail: '独立的部署事件' }
 afterEach(async () => {
   for (const directory of directories.splice(0)) {
+    closeRuntimeDb(directory)
     if (!resolve(directory).startsWith(resolve(tmpdir()) + sep + 'avenlo-retention-fix-')) throw new Error('unexpected cleanup path')
     await rm(directory, { recursive: true, force: true })
   }
