@@ -21,7 +21,7 @@ import { assertNever, type JsonValue } from '@deepseek-ai/dsh-util-values'
 import type { ServerContext } from './server-context.ts'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { createTransport } from './transport.ts'
-import { syncTools } from './tools.ts'
+import { disposeToolGeneration, syncTools } from './tools.ts'
 import type { ToolBridgeOptions, ToolDisposers } from './tools.ts'
 import type { Config } from './index.ts'
 
@@ -135,6 +135,8 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
     ...config.deferLoadingThreshold === undefined ? {} : { deferLoadingThreshold: config.deferLoadingThreshold },
     ...config.eagerTools === undefined ? {} : { eagerTools: config.eagerTools },
     ...config.maxResultChars === undefined ? {} : { maxResultChars: config.maxResultChars },
+    ...config.compactSchemas === undefined ? {} : { compactSchemas: config.compactSchemas },
+    ...config.readCacheTtlMs === undefined ? {} : { readCacheTtlMs: config.readCacheTtlMs },
   }
   // The initial sync uses 'throw' when failOnStartupError is configured, so
   // a registration conflict propagates to the startup-await path. Re-syncs
@@ -230,7 +232,7 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
       // Enqueue the give-up disposal so it cannot race an in-flight sync's
       // phase-2 swap (which checks isCurrent inside the queue).
       syncChain = syncChain.then(() => {
-        for (const dispose of disposers.values()) dispose()
+        disposeToolGeneration(disposers)
         disposers = new Map()
         serverInstructions = ''
       })
@@ -413,7 +415,7 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
       // sync before settling, so awaiting both leaves `disposers` final.
       await settling
       await syncChain
-      for (const dispose of disposers.values()) dispose()
+      disposeToolGeneration(disposers)
       disposers = new Map()
     },
   }

@@ -61,6 +61,7 @@ import { createDesktopLoginItemController } from './login-item.ts'
 import { DesktopTray } from './tray.ts'
 import { installDesktopPet } from './pet-desktop.ts'
 import { createStartupTimer, runConcurrentStartupChecks } from './startup-bootstrap.ts'
+import { DesktopMemoryHygieneController } from './memory-hygiene.ts'
 
 let pendingPrimaryFocus = false
 let focusPrimaryWindow = (): void => { pendingPrimaryFocus = true }
@@ -225,6 +226,7 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
       contextIsolation: true,
       sandbox: true,
       webSecurity: true,
+      backgroundThrottling: true,
       webviewTag: primary,
       ...(primary ? { autoplayPolicy: 'no-user-gesture-required' as const } : {}),
       devTools: true,
@@ -358,6 +360,7 @@ async function main(): Promise<void> {
   let startup: Promise<void> | undefined
   let workspaceRecovery: Promise<void> | undefined
   let mainWindow: BrowserWindow | undefined
+  let mainWindowMemoryHygiene: DesktopMemoryHygieneController | undefined
   let enteredWorkspace = false
   // NSIS passes --updated when it launches the application after installation.
   let raiseAfterUpdate = process.platform === 'win32' && process.argv.includes('--updated')
@@ -991,6 +994,8 @@ async function main(): Promise<void> {
   }
   powerMonitor.on('resume', automaticCheck)
   app.on('will-quit', () => {
+    mainWindowMemoryHygiene?.dispose()
+    mainWindowMemoryHygiene = undefined
     updateSchedule.dispose()
     powerMonitor.off('resume', automaticCheck)
     updates.dispose()
@@ -1143,8 +1148,38 @@ async function main(): Promise<void> {
     }
   }
   const createMainWindow = (): BrowserWindow => {
+    mainWindowMemoryHygiene?.dispose()
     const window = createWindow(appPreload, false, true)
     mainWindow = window
+    const memoryHygiene = new DesktopMemoryHygieneController({
+      setBackgroundThrottling: (allowed) => {
+        const contents: Partial<Pick<Electron.WebContents, 'setBackgroundThrottling'>> = window.webContents
+        if (!window.isDestroyed() && typeof contents.setBackgroundThrottling === 'function') {
+          contents.setBackgroundThrottling(allowed)
+        }
+      },
+      clearCodeCaches: async (options) => {
+        if (window.isDestroyed()) return
+        const contents: Partial<Pick<Electron.WebContents, 'session'>> = window.webContents
+        if (typeof contents.session?.clearCodeCaches === 'function') {
+          await contents.session.clearCodeCaches(options)
+        }
+      },
+      isVisible: () => {
+        const target: Partial<Pick<BrowserWindow, 'isVisible'>> = window
+        return !window.isDestroyed() && (typeof target.isVisible === 'function' ? target.isVisible() : true)
+      },
+      isMinimized: () => {
+        const target: Partial<Pick<BrowserWindow, 'isMinimized'>> = window
+        return !window.isDestroyed() && (typeof target.isMinimized === 'function' ? target.isMinimized() : false)
+      },
+      isDestroyed: () => window.isDestroyed(),
+    })
+    mainWindowMemoryHygiene = memoryHygiene
+    window.on('minimize', () => { if (!quitting) memoryHygiene.onHiddenOrMinimized() })
+    window.on('hide', () => { if (!quitting) memoryHygiene.onHiddenOrMinimized() })
+    window.on('restore', () => { memoryHygiene.onRestoredOrShown() })
+    window.on('show', () => { memoryHygiene.onRestoredOrShown() })
     browserGuests.bind(window, (guest, name) => shortcuts.attachGuest(window, guest, name))
     shortcuts.attach(window)
     window.on('focus', automaticCheck)
@@ -1165,7 +1200,11 @@ async function main(): Promise<void> {
       window.on('focus', () => { sessionEnding = false })
       window.on('show', () => { sessionEnding = false })
     }
-    window.on('closed', () => { if (mainWindow === window) mainWindow = undefined })
+    window.on('closed', () => {
+      memoryHygiene.dispose()
+      if (mainWindowMemoryHygiene === memoryHygiene) mainWindowMemoryHygiene = undefined
+      if (mainWindow === window) mainWindow = undefined
+    })
     window.webContents.on('console-message', (details) => {
       if (details.level !== 'error') return
       rendererConsole.push(`${details.sourceId}:${String(details.lineNumber)} ${details.message}`)
@@ -1259,6 +1298,8 @@ async function main(): Promise<void> {
     updateJournal?.action('quit-requested')
     quitConfirmation.dispose()
     tray?.dispose()
+    mainWindowMemoryHygiene?.dispose()
+    mainWindowMemoryHygiene = undefined
     if (mainWindow !== undefined && !mainWindow.isDestroyed()) mainWindow.hide()
     unregisterVoiceHotkey()
     pet.dispose()
@@ -1274,6 +1315,8 @@ async function main(): Promise<void> {
     if (shellInstallerOwnsQuit) {
       shuttingDown = true
       quitConfirmation.dispose()
+      mainWindowMemoryHygiene?.dispose()
+      mainWindowMemoryHygiene = undefined
       updateJournal?.action('quit-requested')
       unregisterVoiceHotkey()
       pet.dispose()

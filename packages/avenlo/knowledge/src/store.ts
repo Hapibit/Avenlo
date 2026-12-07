@@ -17,6 +17,7 @@ import type { detectKnowledgeFormat, DocumentSliceRequest, parseDocumentBytes, r
 import type {
   CommittedKnowledgeSnapshot, publishKnowledgeSnapshot, readCommittedSnapshot, SqliteKnowledgeHit,
 } from './codfish/index.ts'
+import { QueryEmbeddingCache } from './embedding-cache.ts'
 import { isKnowledgeVector } from './local-embedding.ts'
 import type { KnowledgeEmbeddingProvider } from './local-embedding.ts'
 import { BoundedWorkspaceStores, MAX_WORKSPACE_STORES } from './store-lru.ts'
@@ -465,6 +466,8 @@ export class WorkspaceKnowledgeStore {
   private readonly maxFileBytes: number
   private readonly chunkTargetChars: number
   private readonly maxIndexedFiles: number
+  private readonly queryEmbeddingCache = new QueryEmbeddingCache()
+  private lastQueryEmbeddingModelKey: string | undefined
 
   /**
    * @param workspaceRoot - Canonicalized absolute path of the workspace directory.
@@ -566,6 +569,8 @@ export class WorkspaceKnowledgeStore {
       for (const notify of this.statusListeners) notify()
       this.statusListeners.clear()
       this.cachedIndex = null
+      this.queryEmbeddingCache.clear()
+      this.lastQueryEmbeddingModelKey = undefined
       await this.mutationQueue
       await this.drainActiveOps()
       await this.backend.closeIndex?.(this.sqliteIndexPath)
@@ -1379,6 +1384,11 @@ export class WorkspaceKnowledgeStore {
     const generation = indexState.snapshot.generation
     let queryVector: readonly number[] | undefined
     const embedding = this.currentEmbedding()
+    const activeModelKey = embedding?.modelKey
+    if (activeModelKey !== this.lastQueryEmbeddingModelKey) {
+      this.queryEmbeddingCache.clear()
+      this.lastQueryEmbeddingModelKey = activeModelKey
+    }
     const cloud = embedding?.documentScope === 'knowledge-directory'
     const hasCloudSources = cloud && Object.entries(indexState.doc.files).some(([path, file]) =>
       file.status === 'indexed' && isKnowledgeOriginal(path)
@@ -1388,8 +1398,16 @@ export class WorkspaceKnowledgeStore {
     if (embedding !== undefined && embedding.modelKey === indexState.doc.embeddingModel && (!cloud || hasCloudSources)) {
       try {
         if (cloud) await options.validateWorkspace?.()
-        const [candidate] = await embedding.embed([query], signal)
-        if (isKnowledgeVector(candidate)) queryVector = candidate
+        const cached = await this.queryEmbeddingCache.getOrFetch(
+          embedding.modelKey,
+          query,
+          async (fetchSignal) => {
+            const [candidate] = await embedding.embed([query], fetchSignal)
+            return isKnowledgeVector(candidate) ? candidate : undefined
+          },
+          signal,
+        )
+        if (cached !== undefined) queryVector = cached
       } catch {
         signal?.throwIfAborted()
         bailianEmbeddingFailed ||= cloud

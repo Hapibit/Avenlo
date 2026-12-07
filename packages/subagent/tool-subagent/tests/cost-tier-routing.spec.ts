@@ -143,6 +143,7 @@ describe('dsh-tool-subagent cost-tier routing', () => {
     const omitted = await callSubagent(ctx, { description: 'inherit', prompt: 'p0' }, { agent: parent })
     expect(omitted.isError).toBe(false)
     expect(requests[0]?.agentOptions).toBeUndefined()
+    expect(requests[0]?.maxSteps).toBeUndefined()
 
     const light = await callSubagent(ctx, { description: 'search', prompt: 'p1', tier: 'light' }, { agent: parent })
     expect(light.isError).toBe(false)
@@ -152,6 +153,7 @@ describe('dsh-tool-subagent cost-tier routing', () => {
       reasoningEffort: 'low',
       maxTokens: DEFAULT_LIGHT_TIER_MAX_TOKENS,
     })
+    expect(requests[1]?.maxSteps).toBe(16)
 
     const standard = await callSubagent(ctx, { description: 'implement', prompt: 'p2', tier: 'standard' }, { agent: parent })
     expect(standard.isError).toBe(false)
@@ -161,6 +163,7 @@ describe('dsh-tool-subagent cost-tier routing', () => {
       reasoningEffort: 'medium',
       maxTokens: 16_384,
     })
+    expect(requests[2]?.maxSteps).toBe(32)
 
     const heavy = await callSubagent(ctx, { description: 'review', prompt: 'p3', tier: 'heavy' }, { agent: parent })
     expect(heavy.isError).toBe(false)
@@ -170,6 +173,7 @@ describe('dsh-tool-subagent cost-tier routing', () => {
       reasoningEffort: 'high',
       maxTokens: 16_384,
     })
+    expect(requests[3]?.maxSteps).toBe(64)
   })
 
   it('applies configured tierRoutes and lets explicit caller provider/model/effort take precedence', async () => {
@@ -433,5 +437,45 @@ describe('dsh-tool-subagent cost-tier routing', () => {
     }, { agent: parent })
     expect(result.isError).toBe(true)
     expect(text(result)).toContain('`llm` service is unavailable')
+  })
+
+  it('forwards explicit maxSteps and maxIdenticalToolRepeats config overrides and rejects invalid limits', async () => {
+    const requests: SubagentStartRequest[] = []
+    const ctx = await setup({
+      provider: 'mock',
+      costTierRouting: true,
+      maxSteps: 10,
+      maxIdenticalToolRepeats: 4,
+    }, { onStart: (request) => { requests.push(request) } })
+    ctx.llm.registerAdapter(['alpha'], new MockAdapter([], FULL_REASONING))
+    const parent = modelSelectionSetupAgent(ctx)
+    ;(parent as { options: Agent['options'] }).options = {
+      provider: 'alpha',
+      model: 'parent-model',
+      reasoningEffort: ReasoningEffortId('high'),
+    }
+
+    const explicit = await callSubagent(ctx, { description: 'bounded', prompt: 'p0' }, { agent: parent })
+    expect(explicit.isError).toBe(false)
+    expect(requests[0]?.maxSteps).toBe(10)
+    expect(requests[0]?.maxIdenticalToolRepeats).toBe(4)
+
+    // Explicit config.maxSteps overrides tier default (16 -> 10).
+    const tiered = await callSubagent(ctx, { description: 'bounded light', prompt: 'p1', tier: 'light' }, { agent: parent })
+    expect(tiered.isError).toBe(false)
+    expect(requests[1]?.maxSteps).toBe(10)
+    expect(requests[1]?.maxIdenticalToolRepeats).toBe(4)
+
+    const validationCtx = ownContext(new Context())
+    await validationCtx.plugin(SessionProjectionRegistry)
+    await validationCtx.plugin(SystemPrompt)
+    await validationCtx.plugin(ToolRuntime)
+    await mountWorkingDirectoryFixture(validationCtx)
+    await validationCtx.plugin(SubagentRuntime)
+
+    await expect(tool.apply(validationCtx, { provider: 'unused', maxSteps: 0 }))
+      .rejects.toThrow('subagent maxSteps must be a positive safe integer')
+    await expect(tool.apply(validationCtx, { provider: 'unused', maxIdenticalToolRepeats: -2 }))
+      .rejects.toThrow('subagent maxIdenticalToolRepeats must be a positive safe integer')
   })
 })

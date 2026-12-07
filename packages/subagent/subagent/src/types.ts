@@ -180,7 +180,22 @@ export interface SubagentStartRequest {
    * start otherwise.
    */
   readonly maxDepth?: number
+  /**
+   * Optional maximum number of agent steps permitted for a local child
+   * activation before the runtime guardrail halts the runaway turn. Omitted
+   * leaves step count unbounded unless a tier-routed caller sets a limit.
+   */
+  readonly maxSteps?: number
+  /**
+   * Optional maximum consecutive identical `(toolName, canonicalArgs)`
+   * invocations permitted for a local child activation before the loop
+   * circuit breaker halts the turn (defaults to `6`).
+   */
+  readonly maxIdenticalToolRepeats?: number
 }
+
+/** Optional per-activation execution knobs accepted when starting a subagent. */
+export type SubagentStartOptions = Omit<SubagentStartRequest, 'prompt' | 'parent' | 'signal'>
 
 /** Provider-facing request with an absolute directory selected before startup. */
 export interface ResolvedSubagentStartRequest extends SubagentStartRequest {

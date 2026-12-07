@@ -29,11 +29,50 @@ import {
   resolveMaxResultChars,
   type DeferLoadingMode,
 } from './tool-search.ts'
+import {
+  DEFAULT_READ_CACHE_TTL_MS,
+  resolveReadCacheTtlMs,
+} from './read-cache.ts'
 // Side-effect type import: declaration-merges `ctx.tools` onto Context.
 import type {} from '@deepseek-ai/dsh-tools'
 
-export { createMcpToolDefinition } from './tools.ts'
-export type { McpResult, McpToolDefinitionOptions, ToolBridgeOptions } from './tools.ts'
+export { createMcpToolDefinition, disposeToolGeneration } from './tools.ts'
+export type { McpResult, McpToolDefinitionOptions, McpToolSpilloverHandler, ToolBridgeOptions } from './tools.ts'
+export { compactToolInputSchema } from './schema-compact.ts'
+export {
+  DEFAULT_READ_RESULT_CONTEXT_LINES,
+  DEFAULT_READ_RESULT_LIMIT,
+  DEFAULT_READ_RESULT_LINE_LIMIT,
+  DEFAULT_RESULT_STORE_MAX_ENTRIES,
+  DEFAULT_RESULT_STORE_MAX_TOTAL_CHARS,
+  DEFAULT_RESULT_STORE_TTL_MS,
+  MAX_READ_RESULT_CONTEXT_LINES,
+  MAX_READ_RESULT_LIMIT,
+  MAX_READ_RESULT_LINE_LIMIT,
+  MAX_READ_RESULT_MATCHES,
+  McpResultStore,
+  READ_RESULT_RAW_NAME,
+  createMcpReadResultDefinition,
+} from './result-store.ts'
+export type {
+  McpResultReadOptions,
+  McpResultSaveMeta,
+  McpResultSaved,
+  McpResultSlice,
+  McpResultStoreOptions,
+} from './result-store.ts'
+export {
+  DEFAULT_READ_CACHE_MAX_ENTRIES,
+  DEFAULT_READ_CACHE_MAX_TOTAL_CHARS,
+  DEFAULT_READ_CACHE_TTL_MS,
+  McpReadCache,
+  canonicalReadCacheKey,
+  resolveReadCacheTtlMs,
+} from './read-cache.ts'
+export type {
+  McpReadCacheLoadOptions,
+  McpReadCacheOptions,
+} from './read-cache.ts'
 export {
   DEFAULT_DEFER_LOADING_MODE,
   DEFAULT_DEFER_LOADING_THRESHOLD,
@@ -53,6 +92,7 @@ export type {
   McpToolIndexEntry,
   McpToolSearchMatch,
   McpToolSearchOptions,
+  McpTruncationSpilloverHint,
   TruncatedTextResult,
 } from './tool-search.ts'
 export type { ReconnectConfig, ResolvedReconnectPolicy } from './connection.ts'
@@ -116,6 +156,10 @@ export interface StdioConfig {
   eagerTools?: readonly string[]
   /** Maximum model-facing text characters kept before deterministic head/tail truncation (integer >= 1, default 65536). */
   maxResultChars?: number
+  /** Strip non-semantic JSON Schema metadata noise before registering tool definitions (default `true`). */
+  compactSchemas?: boolean
+  /** Short-TTL memoization window in ms for `readOnlyHint: true` tools (`0` disables caching, default 15000). */
+  readCacheTtlMs?: number
 }
 
 /** Config for connecting to an MCP server over Streamable HTTP (SSE). */
@@ -152,6 +196,10 @@ export interface StreamableHttpConfig {
   eagerTools?: readonly string[]
   /** Maximum model-facing text characters kept before deterministic head/tail truncation (integer >= 1, default 65536). */
   maxResultChars?: number
+  /** Strip non-semantic JSON Schema metadata noise before registering tool definitions (default `true`). */
+  compactSchemas?: boolean
+  /** Short-TTL memoization window in ms for `readOnlyHint: true` tools (`0` disables caching, default 15000). */
+  readCacheTtlMs?: number
 }
 
 /** Configuration for one stdio or Streamable HTTP MCP server. */
@@ -186,6 +234,8 @@ export const Config = z.union([
     deferLoadingThreshold: z.number().step(1).min(1).default(DEFAULT_DEFER_LOADING_THRESHOLD),
     eagerTools: z.array(String).default([]),
     maxResultChars: z.number().step(1).min(1).default(DEFAULT_MAX_RESULT_CHARS),
+    compactSchemas: z.boolean().default(true),
+    readCacheTtlMs: z.number().step(1).min(0).default(DEFAULT_READ_CACHE_TTL_MS),
   }),
   z.object({
     transport: z.const('streamable-http'),
@@ -200,6 +250,8 @@ export const Config = z.union([
     deferLoadingThreshold: z.number().step(1).min(1).default(DEFAULT_DEFER_LOADING_THRESHOLD),
     eagerTools: z.array(String).default([]),
     maxResultChars: z.number().step(1).min(1).default(DEFAULT_MAX_RESULT_CHARS),
+    compactSchemas: z.boolean().default(true),
+    readCacheTtlMs: z.number().step(1).min(0).default(DEFAULT_READ_CACHE_TTL_MS),
   }),
 ]) as z<ConfigInput, Config>
 
@@ -221,6 +273,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   resolveDeferLoadingMode(config.deferLoading, `mcp-client(${config.serverName}): deferLoading`)
   resolveDeferLoadingThreshold(config.deferLoadingThreshold, `mcp-client(${config.serverName}): deferLoadingThreshold`)
   resolveMaxResultChars(config.maxResultChars, `mcp-client(${config.serverName}): maxResultChars`)
+  resolveReadCacheTtlMs(config.readCacheTtlMs, `mcp-client(${config.serverName}): readCacheTtlMs`)
 
   // Reserve the namespace next: a duplicate `serverName` fails THIS instance
   // at load with an actionable error and leaves the earlier instance intact.

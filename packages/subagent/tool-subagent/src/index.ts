@@ -19,6 +19,9 @@ import { SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Session } from '@deepseek-ai/dsh-session'
 import {
   assertSubagentMaxDepth,
+  assertSubagentMaxIdenticalToolRepeats,
+  assertSubagentMaxSteps,
+  defaultMaxStepsForTier,
   delegationDepthOf,
   parentAgentOptionsForDelegation,
   resolveTierAgentOptions,
@@ -95,6 +98,19 @@ export interface Config extends PresetSelectionConfig {
    * the current Host subagent depth setting (default `1`) at each delegation.
    */
   maxDepth?: number | 'provider-managed'
+  /**
+   * Optional maximum number of agent steps permitted for each delegated child
+   * activation before the local guardrail halts the turn. When omitted, a
+   * tier-routed delegation uses {@link defaultMaxStepsForTier}; untiered
+   * delegations remain unbounded.
+   */
+  maxSteps?: number
+  /**
+   * Optional maximum consecutive identical `(toolName, canonicalArgs)` tool
+   * invocations permitted before the local loop circuit breaker halts the turn
+   * (defaults to `6` in `@deepseek-ai/dsh-subagent`).
+   */
+  maxIdenticalToolRepeats?: number
 }
 
 const tierRouteSchema = (z.object({
@@ -129,6 +145,8 @@ export const Config: z<Config> = z.object({
   agentPreset: z.string().min(1),
   allowedAgentPresets: (z.array(z.string().min(1)).min(1) as z<string[] | undefined>).default(undefined),
   maxDepth: z.union([z.natural().max(Number.MAX_SAFE_INTEGER), z.const('provider-managed' as const)]),
+  maxSteps: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER),
+  maxIdenticalToolRepeats: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER),
 })
 
 /**
@@ -191,6 +209,8 @@ export async function apply(ctx: Context, config: Config, session?: Session): Pr
   // Direct apply() bypasses Schemastery's numeric constraints. A direct-apply
   // omission stays capless (the schema default only runs through the loader).
   if (config.maxDepth !== 'provider-managed') assertSubagentMaxDepth(config.maxDepth)
+  assertSubagentMaxSteps(config.maxSteps)
+  assertSubagentMaxIdenticalToolRepeats(config.maxIdenticalToolRepeats)
   assertValidTierRoutes(config.tierRoutes)
   const toolName = config.toolName ?? 'subagent'
 
@@ -424,6 +444,8 @@ export async function apply(ctx: Context, config: Config, session?: Session): Pr
           }
           exec.signal.throwIfAborted()
           const maxDepth = runtimeCtx.subagents.resolveMaxDepth(config.maxDepth)
+          const maxSteps = config.maxSteps ?? defaultMaxStepsForTier(tier)
+          const maxIdenticalToolRepeats = config.maxIdenticalToolRepeats
           const request = {
             ...args.cwd === undefined ? {} : { cwd: args.cwd },
             prompt: [{ type: 'text', text: args.prompt }] as ContentBlock[],
@@ -431,6 +453,8 @@ export async function apply(ctx: Context, config: Config, session?: Session): Pr
             ...agentPreset === undefined ? {} : { agentPreset },
             ...requestedChildAgentOptions !== undefined ? { agentOptions: requestedChildAgentOptions } : {},
             ...maxDepth !== undefined ? { maxDepth } : {},
+            ...maxSteps !== undefined ? { maxSteps } : {},
+            ...maxIdenticalToolRepeats !== undefined ? { maxIdenticalToolRepeats } : {},
           }
 
           const started = await runtimeCtx.subagents.startActivation({

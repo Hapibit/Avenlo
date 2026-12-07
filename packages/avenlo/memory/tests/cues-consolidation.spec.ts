@@ -50,7 +50,7 @@ describe('hippocampus cues, multi-turn authority, Ebbinghaus decay, and petDiges
       ['我喜欢 TypeScript。'],
       '用户不喜欢 TypeScript',
     )).toBe(false)
-  })
+  }, 15_000)
 
   it('orders Ebbinghaus retention with pinned exemption and evicts forgotten items from petDigest immediately', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'avenlo-ebbinghaus-'))

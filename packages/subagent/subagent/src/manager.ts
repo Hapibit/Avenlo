@@ -32,6 +32,13 @@ import { foldSubagentDescriptor, snapshotSubagentDescriptor } from './descriptor
 import type { SubagentDescriptorData } from './descriptor.ts'
 import { establishCatalogChild, establishExternalCatalogChild } from './catalog.ts'
 import { SubagentError } from './error.ts'
+import {
+  assertSubagentMaxIdenticalToolRepeats,
+  assertSubagentMaxSteps,
+  attachSubagentGuardrail,
+  type SubagentGuardOptions,
+  type SubagentGuardrailAttachment,
+} from './guardrails.ts'
 import { isAdjacentAgentSendMessageTool } from './internal.ts'
 import type { ActivationObserver } from './lifecycle.ts'
 import type {
@@ -132,6 +139,7 @@ type MaterializeInputs = MaterializeBase & (
     agentOptions: AgentOptions
     composition: ChildComposition
     outputSchema?: ObjectJsonSchema | undefined
+    guardrails?: SubagentGuardOptions | undefined
   }
   | { kind: 'external'; start: (signal: AbortSignal) => Promise<SubagentRun> }
 )
@@ -256,11 +264,13 @@ export class SubagentManager {
    * @param ctx - context providing Agents, Sessions, and teardown ownership.
    * @param host - provider dispatch and lifecycle observation owned by the service.
    * @param maxActiveSubagents - the current configured child capacity.
+   * @param guardDefaults - optional default step/loop guardrail limits for local activations.
    */
   constructor(
     private readonly ctx: Context,
     private readonly host: SubagentHost,
     private readonly maxActiveSubagents: () => number,
+    private readonly guardDefaults?: () => SubagentGuardOptions,
   ) {
     // Ordinary Cordis owner effects unwind in reverse registration order, which
     // cannot express the dynamic child graph. Register the private scope's
@@ -701,6 +711,15 @@ export class SubagentManager {
     this.assertAdmitting(parent)
     const persistence = spec.delivery === 'caller' ? this.ctx.get('sessionPersistence') : this.requirePersistence()
     assertSubagentMaxDepth(request.maxDepth)
+    assertSubagentMaxSteps(request.maxSteps)
+    assertSubagentMaxIdenticalToolRepeats(request.maxIdenticalToolRepeats)
+    const defaultGuard = this.guardDefaults?.()
+    const maxSteps = request.maxSteps ?? defaultGuard?.maxSteps
+    const maxIdenticalToolRepeats = request.maxIdenticalToolRepeats ?? defaultGuard?.maxIdenticalToolRepeats
+    const guardrails: SubagentGuardOptions = {
+      ...maxSteps === undefined ? {} : { maxSteps },
+      ...maxIdenticalToolRepeats === undefined ? {} : { maxIdenticalToolRepeats },
+    }
     this.assertChildIdAvailable(childId)
     const childDepth = resolveChildDepth(parent, request.maxDepth)
     // Snapshot before any await: invalid descriptor JSON rejects the call
@@ -771,6 +790,7 @@ export class SubagentManager {
           signal: spec.signal,
           delivery: spec.delivery,
           outputSchema: spec.request.outputSchema,
+          guardrails,
           planning,
           operation,
         })
@@ -1292,6 +1312,7 @@ export class SubagentManager {
     } else {
       const { create } = inputs
       let structured: StructuredAttachment | undefined
+      let guardrail: SubagentGuardrailAttachment | undefined
       const setup = async (childCtx: Context, child: Agent): Promise<void> => {
         const restricted = inputs.planning?.() === true || this.parentIsPlanning(parent)
         if (restricted && inputs.composition.agentPreset !== undefined) {
@@ -1323,6 +1344,7 @@ export class SubagentManager {
             && child.inbox.nextTurn.length === 0,
           )
         }
+        guardrail = attachSubagentGuardrail(childCtx, child, inputs.guardrails)
       }
       const handle = create === undefined
         ? await this.ownerCtx.agents.resume({
@@ -1343,7 +1365,7 @@ export class SubagentManager {
           setup,
         })
 
-      resource = { kind: 'local', handle, outputStart: handle.agent.session.seq, structured, failureAt: undefined, poke: Promise.withResolvers<void>() }
+      resource = { kind: 'local', handle, outputStart: handle.agent.session.seq, structured, guardrail, failureAt: undefined, poke: Promise.withResolvers<void>() }
     }
     const observer = this.host.observeActivation(provider, childId, parent)
 
@@ -1810,6 +1832,7 @@ export class SubagentManager {
       if (independentlySelected && typeof agentPreset !== 'string') {
         throw new SubagentError(`subagent "${childId}" has no agent preset projection for restoration`, 'NOT_RESUMABLE')
       }
+      const defaultGuard = this.guardDefaults?.()
       activation = await this.materialize({
         kind: 'local',
         childId,
@@ -1823,6 +1846,7 @@ export class SubagentManager {
             : {},
         },
         composition: { agentPreset: agentPreset ?? undefined, persona: descriptor.persona, toolFilter: descriptor.toolFilter },
+        ...defaultGuard === undefined ? {} : { guardrails: defaultGuard },
         signal: options.signal,
         operation,
       })

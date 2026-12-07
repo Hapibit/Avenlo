@@ -84,6 +84,16 @@ export interface TruncatedTextResult {
   omittedChars: number
 }
 
+/** Optional spillover handle metadata embedded into a truncation notice. */
+export interface McpTruncationSpilloverHint {
+  /** Short handle ID in the server's spillover store (e.g. `r1`). */
+  readonly resultId: string
+  /** Exact line count of the full stored payload. */
+  readonly totalLines: number
+  /** Public name of the companion read tool (e.g. `mcp__gh__read_result`). */
+  readonly readToolName: string
+}
+
 const BM25_K1 = 1.2
 const BM25_B = 0.75
 const WEIGHT_RAW_NAME = 3.0
@@ -536,7 +546,15 @@ function formatTruncationNotice(
   originalChars: number,
   maxResultChars: number,
   compact: boolean,
+  spillover?: McpTruncationSpilloverHint,
 ): string {
+  if (spillover !== undefined) {
+    const lineWord = spillover.totalLines === 1 ? 'line' : 'lines'
+    if (compact) {
+      return `\n[truncated ${originalChars} chars (${spillover.totalLines}L); result_id=${spillover.resultId} via ${spillover.readToolName}]\n`
+    }
+    return `\n[... truncated ${omittedChars} of ${originalChars} chars (${spillover.totalLines} ${lineWord}); maxResultChars=${maxResultChars}; result_id=${spillover.resultId} via ${spillover.readToolName} ...]\n`
+  }
   if (compact) return `\n[truncated ${originalChars} chars]\n`
   return `\n[... truncated ${omittedChars} of ${originalChars} chars; maxResultChars=${maxResultChars} ...]\n`
 }
@@ -545,20 +563,35 @@ function formatTruncationNotice(
 function computeTruncationPlan(
   originalChars: number,
   maxResultChars: number,
-): { headBudget: number; tailBudget: number; compact: boolean } {
+  spillover?: McpTruncationSpilloverHint,
+): { headBudget: number; tailBudget: number; compact: boolean; useSpillover: boolean } {
+  if (spillover !== undefined) {
+    const fullSpillLen = formatTruncationNotice(originalChars, originalChars, maxResultChars, false, spillover).length
+    if (maxResultChars >= fullSpillLen + 2) {
+      const bodyBudget = maxResultChars - fullSpillLen
+      const headBudget = Math.ceil(bodyBudget * HEAD_RATIO)
+      return { headBudget, tailBudget: bodyBudget - headBudget, compact: false, useSpillover: true }
+    }
+    const compactSpillLen = formatTruncationNotice(originalChars, originalChars, maxResultChars, true, spillover).length
+    if (maxResultChars >= compactSpillLen + 2) {
+      const bodyBudget = maxResultChars - compactSpillLen
+      const headBudget = Math.ceil(bodyBudget * HEAD_RATIO)
+      return { headBudget, tailBudget: bodyBudget - headBudget, compact: true, useSpillover: true }
+    }
+  }
   const fullNoticeMaxLen = formatTruncationNotice(originalChars, originalChars, maxResultChars, false).length
   if (maxResultChars >= fullNoticeMaxLen + 2) {
     const bodyBudget = maxResultChars - fullNoticeMaxLen
     const headBudget = Math.ceil(bodyBudget * HEAD_RATIO)
-    return { headBudget, tailBudget: bodyBudget - headBudget, compact: false }
+    return { headBudget, tailBudget: bodyBudget - headBudget, compact: false, useSpillover: false }
   }
   const compactNoticeLen = formatTruncationNotice(originalChars, originalChars, maxResultChars, true).length
   if (maxResultChars >= compactNoticeLen + 2) {
     const bodyBudget = maxResultChars - compactNoticeLen
     const headBudget = Math.ceil(bodyBudget * HEAD_RATIO)
-    return { headBudget, tailBudget: bodyBudget - headBudget, compact: true }
+    return { headBudget, tailBudget: bodyBudget - headBudget, compact: true, useSpillover: false }
   }
-  return { headBudget: 0, tailBudget: 0, compact: true }
+  return { headBudget: 0, tailBudget: 0, compact: true, useSpillover: false }
 }
 
 /** Slice a string prefix of at most `maxLen` UTF-16 code units without splitting a surrogate pair. */
@@ -583,26 +616,33 @@ function safeSliceTail(text: string, maxLen: number): string {
 
 /**
  * Deterministically head+tail truncate a text payload that exceeds `maxResultChars`,
- * inserting an explicit truncation notice with the exact original character count.
+ * inserting an explicit truncation notice with the exact original character count
+ * and optional spillover handle guidance.
  * @param text - Model-facing text output to guard.
  * @param maxResultChars - Positive integer character limit.
+ * @param spillover - Optional spillover handle metadata to embed in the truncation notice.
  * @returns The guarded string plus truncation diagnostics.
  */
-export function truncateMcpText(text: string, maxResultChars: number): TruncatedTextResult {
+export function truncateMcpText(
+  text: string,
+  maxResultChars: number,
+  spillover?: McpTruncationSpilloverHint,
+): TruncatedTextResult {
   const limit = resolveMaxResultChars(maxResultChars)
   const originalChars = text.length
   if (originalChars <= limit) {
     return { text, truncated: false, originalChars, omittedChars: 0 }
   }
-  const { headBudget, tailBudget, compact } = computeTruncationPlan(originalChars, limit)
+  const { headBudget, tailBudget, compact, useSpillover } = computeTruncationPlan(originalChars, limit, spillover)
+  const noticeSpillover = useSpillover ? spillover : undefined
   if (headBudget === 0 && tailBudget === 0) {
-    const notice = formatTruncationNotice(originalChars, originalChars, limit, true).trim().slice(0, limit)
+    const notice = formatTruncationNotice(originalChars, originalChars, limit, true, noticeSpillover).trim().slice(0, limit)
     return { text: notice, truncated: true, originalChars, omittedChars: originalChars }
   }
   const head = safeSliceHead(text, headBudget)
   const tail = safeSliceTail(text, tailBudget)
   const omittedChars = originalChars - head.length - tail.length
-  const notice = formatTruncationNotice(omittedChars, originalChars, limit, compact)
+  const notice = formatTruncationNotice(omittedChars, originalChars, limit, compact, noticeSpillover)
   return {
     text: `${head}${notice}${tail}`,
     truncated: true,
@@ -617,11 +657,13 @@ export function truncateMcpText(text: string, maxResultChars: number): Truncated
  * its original position.
  * @param blocks - Projected model-facing content blocks.
  * @param maxResultChars - Positive integer limit across all text blocks combined.
+ * @param spillover - Optional spillover handle metadata to embed in the truncation notice.
  * @returns The guarded content blocks, identical when already within budget.
  */
 export function truncateMcpContentBlocks(
   blocks: readonly ContentBlock[],
   maxResultChars: number,
+  spillover?: McpTruncationSpilloverHint,
 ): ContentBlock[] {
   const limit = resolveMaxResultChars(maxResultChars)
   let originalChars = 0
@@ -630,7 +672,8 @@ export function truncateMcpContentBlocks(
   }
   if (originalChars <= limit) return [...blocks]
 
-  const { headBudget, tailBudget, compact } = computeTruncationPlan(originalChars, limit)
+  const { headBudget, tailBudget, compact, useSpillover } = computeTruncationPlan(originalChars, limit, spillover)
+  const noticeSpillover = useSpillover ? spillover : undefined
   const headEnd = headBudget
   const tailStart = originalChars - tailBudget
 
@@ -666,7 +709,7 @@ export function truncateMcpContentBlocks(
   }
 
   const omittedChars = originalChars - keptChars
-  const rawNotice = formatTruncationNotice(omittedChars, originalChars, limit, compact)
+  const rawNotice = formatTruncationNotice(omittedChars, originalChars, limit, compact, noticeSpillover)
   const notice = headBudget === 0 && tailBudget === 0 ? rawNotice.trim().slice(0, limit) : rawNotice
 
   const output: ContentBlock[] = []

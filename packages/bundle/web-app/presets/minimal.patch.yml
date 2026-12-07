@@ -61,6 +61,7 @@
               - id: compaction-basic
                 name: '@deepseek-ai/dsh-compaction-basic'
                 config:
+                  preCompactRatio: 0.72
                   modelPolicies:
                     - provider: aliyun-bailian
                       model: qwen-plus

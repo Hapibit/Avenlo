@@ -1,0 +1,636 @@
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import BasicCompactionEngine, {
+  PreCompactionCache,
+  buildPreCompactionKey,
+  preCompactionKeysEqual,
+} from '@deepseek-ai/dsh-compaction-basic'
+import type { BasicCompactionConfig } from '@deepseek-ai/dsh-compaction-basic'
+import {
+  resolveCompactSpec,
+  resolveConfig,
+  resolveTargetPolicy,
+} from '@deepseek-ai/dsh-compaction-basic/src/config.ts'
+import { selectCompactableRange } from '@deepseek-ai/dsh-compaction-basic/src/region.ts'
+import type { SummarizationInput, SummaryResult } from '@deepseek-ai/dsh-compaction-basic/src/summarizer.ts'
+import LlmRuntime, {
+  LlmAdapter,
+  createMessage,
+  createSystemMessage,
+  createUserMessage,
+  type LlmResolvedModelInfo,
+  type StreamChunk,
+} from '@deepseek-ai/dsh-llm'
+import SessionStore, { Session, SessionId } from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import TokenMeter from '@deepseek-ai/dsh-token-meter'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+
+const SIGNAL = new AbortController().signal
+const PROVIDER = 'precompact-provider'
+const MODEL = 'precompact-model'
+const ALT_PROVIDER = 'alt-provider'
+const ALT_MODEL = 'alt-model'
+
+interface DeferredSummary {
+  readonly input: SummarizationInput
+  readonly signal: AbortSignal | undefined
+  readonly resolve: (value: SummaryResult) => void
+  readonly reject: (reason: unknown) => void
+}
+
+class WindowAdapter extends LlmAdapter {
+  constructor(private readonly contextWindow: number) {
+    super()
+  }
+
+  override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+    return Promise.resolve({
+      provider,
+      id: model,
+      name: model,
+      context: { contextWindow: this.contextWindow },
+    })
+  }
+
+  override async * stream(): AsyncIterable<StreamChunk> {
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+}
+
+class DeferredCompactionEngine extends BasicCompactionEngine {
+  readonly calls: DeferredSummary[] = []
+  autoResolve = false
+  nextSummaryText = 'pre-compacted summary'
+
+  protected override summarize(
+    input: SummarizationInput,
+    _agent: Agent,
+    signal?: AbortSignal,
+  ): Promise<SummaryResult> {
+    const summaryText = this.nextSummaryText
+    if (this.autoResolve) {
+      const entry: DeferredSummary = {
+        input,
+        signal,
+        resolve: () => {},
+        reject: () => {},
+      }
+      this.calls.push(entry)
+      return Promise.resolve({
+        summary: [{ type: 'text', text: summaryText }],
+        provider: PROVIDER,
+        model: MODEL,
+      })
+    }
+
+    return new Promise<SummaryResult>((resolve, reject) => {
+      this.calls.push({ input, signal, resolve, reject })
+    })
+  }
+}
+
+function makeSummary(text: string): SummaryResult {
+  return {
+    summary: [{ type: 'text', text }],
+    provider: PROVIDER,
+    model: MODEL,
+  }
+}
+
+function createRuntime(contextWindow = 10_000): { ctx: Context } {
+  const ctx = new Context()
+  onTestFinished(() => ctx.fiber.dispose())
+  void new LlmRuntime(ctx)
+  new SessionProjectionRegistry(ctx)
+  void new TokenMeter(ctx)
+  void new SessionStore(ctx)
+  const adapter = new WindowAdapter(contextWindow)
+  ctx.llm.registerAdapter([PROVIDER, ALT_PROVIDER], adapter)
+  return { ctx }
+}
+
+function mockAgent(session: Session, provider = PROVIDER, model = MODEL): Agent {
+  return {
+    session,
+    status: 'running',
+    options: { provider, model },
+  } as Agent
+}
+
+function appendTurn(
+  session: Session,
+  turn: number,
+  userChars: number,
+  assistantChars: number,
+  options: { readonly includeHeader?: boolean; readonly provider?: string; readonly model?: string } = {},
+): void {
+  const provider = options.provider ?? PROVIDER
+  const model = options.model ?? MODEL
+  session.append('turn/start', { turn })
+  if (turn === 1) {
+    session.append('system/message', {
+      turn,
+      step: 1,
+      message: createSystemMessage('System guidance for pre-compaction tests.'),
+    }, { surfaceOp: 'append' })
+  }
+  if (options.includeHeader === true || turn === 1) {
+    session.append('request/header', {
+      header: { config: { provider, model } },
+      reason: turn === 1 ? 'initial' : 'change',
+    })
+  }
+  session.append('user/message', createUserMessage({
+    content: [{ type: 'text', text: `U${String(turn)}:${'u'.repeat(userChars)}` }],
+    source: { kind: 'user' },
+  }), { surfaceOp: 'append' })
+  session.append('step/start', { turn, step: 1 })
+  session.append('assistant/message', {
+    turn,
+    step: 1,
+    stream: [],
+    message: createMessage({
+      role: 'assistant',
+      content: [{ type: 'text', text: `A${String(turn)}:${'a'.repeat(assistantChars)}` }],
+      source: { kind: 'model', provider, model },
+    }),
+  }, { surfaceOp: 'append' })
+  session.append('step/end', { turn, step: 1 })
+  session.append('turn/end', { turn, reason: { kind: 'completed' } })
+}
+
+/**
+ * Build a session in the `[preCompactTokens, thresholdTokens)` band for a
+ * `10_000`-token window (`thresholdRatio = 0.8` -> `8_000`, `preCompactRatio = 0.72` -> `5_760`,
+ * `retainTokens = 2_800`).
+ *
+ * - Turns 1..2 (~3_000 tokens) form the compactable prefix.
+ * - Turn 3 has a ~2_600-token user message and ~400-token assistant message, so
+ *   `keepFromIdx` lands on Turn 3's user message both before and after a moderate
+ *   Turn 4 (~2_200 tokens) pushes total pressure above `8_000`.
+ */
+function buildDualWatermarkSession(id: string): Session {
+  const session = Session.create(SessionId(id))
+  appendTurn(session, 1, 3_000, 3_000)
+  appendTurn(session, 2, 3_000, 3_000)
+  appendTurn(session, 3, 10_400, 1_600)
+  session.append('turn/start', { turn: 4 })
+  return session
+}
+
+/** Close the open turn 4 and append a new turn, leaving turn 5 open. */
+function pushOverThreshold(
+  session: Session,
+  userChars: number,
+  assistantChars: number,
+  options: { readonly includeHeader?: boolean; readonly provider?: string; readonly model?: string } = {},
+): void {
+  session.append('turn/end', { turn: 4, reason: { kind: 'completed' } })
+  appendTurn(session, 5, userChars, assistantChars, options)
+  session.append('turn/start', { turn: 6 })
+}
+
+async function flushMicrotasks(): Promise<void> {
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+}
+
+describe('preCompactRatio configuration and resolution', () => {
+  it('defaults to disabled when omitted without altering resolveConfig({}) shape', () => {
+    const defaults = resolveConfig({})
+    expect(defaults).not.toHaveProperty('preCompactRatio')
+
+    const policy = resolveTargetPolicy(defaults, { provider: PROVIDER, model: MODEL })
+    const spec = resolveCompactSpec(policy, 1_000_000, 0)
+    expect(spec.thresholdTokens).toBe(800_000)
+    expect(spec.preCompactTokens).toBe(0)
+  })
+
+  it('computes preCompactTokens = floor(thresholdTokens * preCompactRatio), supports overrides, and rejects invalid values', () => {
+    const enabled = resolveConfig({
+      headroomTokens: 0,
+      maxTokens: 2_048,
+      preCompactRatio: 0.72,
+      modelPolicies: [
+        {
+          provider: 'aliyun-bailian',
+          model: 'qwen-plus',
+          thresholdRatio: 0.2,
+          headroomTokens: 32_768,
+          retainTokens: 24_576,
+          maxTokens: 16_384,
+        },
+        {
+          provider: PROVIDER,
+          model: 'disabled-model',
+          preCompactRatio: false,
+        },
+      ],
+    })
+    expect(enabled.preCompactRatio).toBe(0.72)
+
+    const defaultSpec = resolveCompactSpec(
+      resolveTargetPolicy(enabled, { provider: PROVIDER, model: MODEL }),
+      10_000,
+      0,
+    )
+    expect(defaultSpec.thresholdTokens).toBe(8_000)
+    expect(defaultSpec.preCompactTokens).toBe(Math.floor(8_000 * 0.72))
+
+    // Works cleanly with low thresholdRatio (0.2) because preCompactRatio scales thresholdTokens.
+    const qwenSpec = resolveCompactSpec(
+      resolveTargetPolicy(enabled, { provider: 'aliyun-bailian', model: 'qwen-plus' }),
+      1_000_000,
+      0,
+    )
+    expect(qwenSpec.thresholdTokens).toBe(200_000)
+    expect(qwenSpec.preCompactTokens).toBe(Math.floor(200_000 * 0.72))
+
+    // Per-model `false` overrides top-level `0.72`.
+    const disabledSpec = resolveCompactSpec(
+      resolveTargetPolicy(enabled, { provider: PROVIDER, model: 'disabled-model' }),
+      10_000,
+      0,
+    )
+    expect(disabledSpec.preCompactTokens).toBe(0)
+
+    // Schemastery Config accepts number, false, and omission.
+    expect(BasicCompactionEngine.Config({ preCompactRatio: 0.72 }).preCompactRatio).toBe(0.72)
+    expect(BasicCompactionEngine.Config({ preCompactRatio: false }).preCompactRatio).toBe(false)
+    expect(BasicCompactionEngine.Config({}).preCompactRatio).toBeUndefined()
+
+    const invalid: Array<[BasicCompactionConfig, RegExp]> = [
+      [{ preCompactRatio: 0 }, /preCompactRatio \(0\) must be a number in \(0, 1\) or false/],
+      [{ preCompactRatio: -0.2 }, /preCompactRatio \(-0\.2\) must be a number in \(0, 1\) or false/],
+      [{ preCompactRatio: 1 }, /preCompactRatio \(1\) must be a number in \(0, 1\) or false/],
+      [{ preCompactRatio: 1.5 }, /preCompactRatio \(1\.5\) must be a number in \(0, 1\) or false/],
+      [{ preCompactRatio: Number.NaN }, /preCompactRatio \(NaN\) must be a number in \(0, 1\) or false/],
+      [{ preCompactRatio: Number.POSITIVE_INFINITY }, /preCompactRatio \(Infinity\) must be a number in \(0, 1\) or false/],
+      [{
+        modelPolicies: [{ provider: PROVIDER, model: MODEL, preCompactRatio: 1 }],
+      }, /modelPolicies\[0\]\.preCompactRatio \(1\) must be a number in \(0, 1\) or false/],
+    ]
+    for (const [cfg, pattern] of invalid) {
+      expect(() => resolveConfig(cfg)).toThrow(pattern)
+    }
+  })
+})
+
+describe('Dual-watermark zero-stall async pre-compaction', () => {
+  it('triggers asynchronously at preCompactRatio without blocking compactIfNeeded and avoids duplicate launches', async () => {
+    const { ctx } = createRuntime(10_000)
+    const session = buildDualWatermarkSession('precompact-non-blocking')
+    const tokens = ctx.tokenMeter.measure(session).totalTokens
+    expect(tokens).toBeGreaterThanOrEqual(5_760)
+    expect(tokens).toBeLessThan(8_000)
+
+    const engine = new DeferredCompactionEngine(ctx, {
+      auto: false,
+      headroomTokens: 0,
+      maxTokens: 2_048,
+      thresholdRatio: 0.8,
+      retainTokens: 2_800,
+      preCompactRatio: 0.72,
+    })
+
+    // Returns null immediately even though summarize() is still unresolved!
+    const preResult = await engine.compactIfNeeded(mockAgent(session), 'pressure', SIGNAL)
+    expect(preResult).toBeNull()
+    expect(engine.calls).toHaveLength(1)
+    expect(engine.calls[0]?.signal).toBeDefined()
+    expect(engine.calls[0]?.signal?.aborted).toBe(false)
+    // Pre-compaction must not mutate the durable session log or acquire compaction/start.
+    expect(session.snapshotEvents().some(event => event.type === 'compaction/start')).toBe(false)
+
+    // Calling again while still in-flight for the exact same span does not launch a second call.
+    expect(await engine.compactIfNeeded(mockAgent(session), 'pressure', SIGNAL)).toBeNull()
+    expect(engine.calls).toHaveLength(1)
+
+    // Calling again after ready for the exact same span still does not launch a second call.
+    engine.calls[0]!.resolve(makeSummary('ready background summary'))
+    await flushMicrotasks()
+    expect(await engine.compactIfNeeded(mockAgent(session), 'pressure', SIGNAL)).toBeNull()
+    expect(engine.calls).toHaveLength(1)
+  })
+
+  it('consumes a ready pre-computed summary at threshold with ZERO second LLM call', async () => {
+    const { ctx } = createRuntime(10_000)
+    const session = buildDualWatermarkSession('precompact-ready-consume')
+    const engine = new DeferredCompactionEngine(ctx, {
+      auto: false,
+      headroomTokens: 0,
+      maxTokens: 2_048,
+      thresholdRatio: 0.8,
+      retainTokens: 2_800,
+      preCompactRatio: 0.72,
+    })
+
+    // Step 1: trigger pre-compaction below threshold.
+    const preRange = selectCompactableRange(session, ctx.tokenMeter.measure(session), 2_800)
+    expect(preRange).not.toBeNull()
+    expect(await engine.compactIfNeeded(mockAgent(session), 'pressure', SIGNAL)).toBeNull()
+    expect(engine.calls).toHaveLength(1)
+
+    // Resolve background summary before threshold arrives.
+    engine.calls[0]!.resolve(makeSummary('instant cached checkpoint'))
+    await flushMicrotasks()
+
+    // Step 2: push total pressure >= 8_000 while keeping compactable range identical.
+    pushOverThreshold(session, 4_400, 4_400)
+    const afterMeasurement = ctx.tokenMeter.measure(session)
+    expect(afterMeasurement.totalTokens).toBeGreaterThanOrEqual(8_000)
+    expect(selectCompactableRange(session, afterMeasurement, 2_800)).toEqual(preRange)
+
+    const result = await engine.compactIfNeeded(mockAgent(session), 'pressure', SIGNAL)
+    expect(result).not.toBeNull()
+    expect(engine.calls).toHaveLength(1)
+    expect(result?.summary).toEqual([{ type: 'text', text: 'instant cached checkpoint' }])
+    expect(result?.shadowedRange).toEqual(preRange)
+
+    // Replay consistency is preserved.
+    const replayed = Session.create(session.id, session.snapshotEvents())
+    expect(replayed.deriveMessages()).toEqual(session.deriveMessages())
+
+    // Direct compactRegion() also consumes a ready pre-compaction entry with zero second LLM call.
+    const directSession = buildDualWatermarkSession('precompact-direct-region')
+    const directRange = selectCompactableRange(directSession, ctx.tokenMeter.measure(directSession), 2_800)
+    expect(directRange).not.toBeNull()
+    expect(await engine.compactIfNeeded(mockAgent(directSession), 'pressure', SIGNAL)).toBeNull()
+    expect(engine.calls).toHaveLength(2)
+    engine.calls[1]!.resolve(makeSummary('direct compactRegion cached summary'))
+    await flushMicrotasks()
+
+    const directResult = await engine.compactRegion(
+      directRange!.start,
+      directRange!.end,
+      mockAgent(directSession),
+      SIGNAL,
+    )
+    expect(engine.calls).toHaveLength(2)
+    expect(directResult.summary).toEqual([{ type: 'text', text: 'direct compactRegion cached summary' }])
+  })
+
+  it('cleanly awaits an in-flight pre-compaction if threshold arrives before it resolves, and honors caller abort', async () => {
+    // 1. In-flight hit: threshold arrives before background summarize resolves.
+    const { ctx } = createRuntime(10_000)
+    const session = buildDualWatermarkSession('precompact-inflight-consume')
+    const engine = new DeferredCompactionEngine(ctx, {
+      auto: false,
+      headroomTokens: 0,
+      maxTokens: 2_048,
+      thresholdRatio: 0.8,
+      retainTokens: 2_800,
+      preCompactRatio: 0.72,
+    })
+
+    expect(await engine.compactIfNeeded(mockAgent(session), 'pressure', SIGNAL)).toBeNull()
+    expect(engine.calls).toHaveLength(1)
+    const bgSignal = engine.calls[0]!.signal!
+    expect(bgSignal.aborted).toBe(false)
+
+    // Cross threshold while call #0 is STILL pending!
+    pushOverThreshold(session, 4_400, 4_400)
+    const pendingCompaction = engine.compactIfNeeded(mockAgent(session), 'pressure', SIGNAL)
+    await flushMicrotasks()
+
+    // No second summarize call was started and background work was not prematurely aborted.
+    expect(engine.calls).toHaveLength(1)
+    expect(bgSignal.aborted).toBe(false)
+
+    // Resolving the in-flight call immediately finishes compaction with zero extra LLM calls.
+    engine.calls[0]!.resolve(makeSummary('awaited inflight summary'))
+    const result = await pendingCompaction
+    expect(result).not.toBeNull()
+    expect(engine.calls).toHaveLength(1)
+    expect(result?.summary).toEqual([{ type: 'text', text: 'awaited inflight summary' }])
+
+    // 2. Caller abort while awaiting in-flight pre-compaction aborts background work and preserves exact reason.
+    const abortSession = buildDualWatermarkSession('precompact-inflight-abort')
+    expect(await engine.compactIfNeeded(mockAgent(abortSession), 'pressure', SIGNAL)).toBeNull()
+    expect(engine.calls).toHaveLength(2)
+    const abortBgSignal = engine.calls[1]!.signal!
+
+    pushOverThreshold(abortSession, 4_400, 4_400)
+    const callerAbort = new AbortController()
+    const abortReason = new Error('user cancelled turn')
+    const abortedCompaction = engine.compactIfNeeded(mockAgent(abortSession), 'pressure', callerAbort.signal)
+    await flushMicrotasks()
+    expect(abortBgSignal.aborted).toBe(false)
+
+    callerAbort.abort(abortReason)
+    await expect(abortedCompaction).rejects.toBe(abortReason)
+    expect(abortBgSignal.aborted).toBe(true)
+  })
+
+  it('invalidates and aborts stale pre-compaction on replaceGeneration bump, route change, and range drift', async () => {
+    const { ctx } = createRuntime(10_000)
+    const engine = new DeferredCompactionEngine(ctx, {
+      auto: false,
+      headroomTokens: 0,
+      maxTokens: 2_048,
+      thresholdRatio: 0.8,
+      retainTokens: 2_800,
+      preCompactRatio: 0.72,
+    })
+
+    // Case A: Surface replaceGeneration bumped before threshold.
+    const replacedSession = buildDualWatermarkSession('precompact-replace-gen')
+    expect(await engine.compactIfNeeded(mockAgent(replacedSession), 'pressure', SIGNAL)).toBeNull()
+    expect(engine.calls).toHaveLength(1)
+    const replaceBgSignal = engine.calls[0]!.signal!
+
+    // Mutate surface (replace Turn 1 user message -> bumps replaceGeneration).
+    const firstUserSeq = replacedSession.surface.nodes[1]!
+    replacedSession.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: `U1-replaced:${'u'.repeat(3_000)}` }],
+      source: { kind: 'user' },
+    }), {
+      surfaceOp: { op: 'replace', startSeq: firstUserSeq, endSeq: firstUserSeq },
+      sourceEventSeqs: [firstUserSeq],
+    })
+    expect(replacedSession.surface.replaceGeneration).toBe(1)
+
+    pushOverThreshold(replacedSession, 4_400, 4_400)
+    engine.autoResolve = true
+    engine.nextSummaryText = 'fresh summary after replace'
+    const replacedResult = await engine.compactIfNeeded(mockAgent(replacedSession), 'pressure', SIGNAL)
+    expect(replaceBgSignal.aborted).toBe(true)
+    expect(engine.calls).toHaveLength(2)
+    expect(replacedResult?.summary).toEqual([{ type: 'text', text: 'fresh summary after replace' }])
+
+    // Case B: Route change (new request/header with different provider/model).
+    engine.autoResolve = false
+    const routeSession = buildDualWatermarkSession('precompact-route-change')
+    expect(await engine.compactIfNeeded(mockAgent(routeSession), 'pressure', SIGNAL)).toBeNull()
+    expect(engine.calls).toHaveLength(3)
+    const routeBgSignal = engine.calls[2]!.signal!
+
+    pushOverThreshold(routeSession, 4_400, 4_400, {
+      includeHeader: true,
+      provider: ALT_PROVIDER,
+      model: ALT_MODEL,
+    })
+    engine.autoResolve = true
+    engine.nextSummaryText = 'fresh summary for new route'
+    const routeResult = await engine.compactIfNeeded(
+      mockAgent(routeSession, ALT_PROVIDER, ALT_MODEL),
+      'pressure',
+      SIGNAL,
+    )
+    expect(routeBgSignal.aborted).toBe(true)
+    expect(engine.calls).toHaveLength(4)
+    expect(routeResult?.summary).toEqual([{ type: 'text', text: 'fresh summary for new route' }])
+
+    // Case C: Range drift (large Turn 5 pushes retain window forward so [start, end] expands).
+    engine.autoResolve = false
+    const driftSession = buildDualWatermarkSession('precompact-range-drift')
+    const rangeBeforeDrift = selectCompactableRange(driftSession, ctx.tokenMeter.measure(driftSession), 2_800)
+    expect(await engine.compactIfNeeded(mockAgent(driftSession), 'pressure', SIGNAL)).toBeNull()
+    expect(engine.calls).toHaveLength(5)
+    const driftBgSignal = engine.calls[4]!.signal!
+
+    pushOverThreshold(driftSession, 7_000, 7_000)
+    const rangeAfterDrift = selectCompactableRange(driftSession, ctx.tokenMeter.measure(driftSession), 2_800)
+    expect(rangeAfterDrift).not.toEqual(rangeBeforeDrift)
+
+    engine.autoResolve = true
+    engine.nextSummaryText = 'fresh summary after drift'
+    const driftResult = await engine.compactIfNeeded(mockAgent(driftSession), 'pressure', SIGNAL)
+    expect(driftBgSignal.aborted).toBe(true)
+    expect(engine.calls).toHaveLength(6)
+    expect(driftResult?.summary).toEqual([{ type: 'text', text: 'fresh summary after drift' }])
+  })
+
+  it('never crashes on background failure and gracefully falls back to normal summarization', async () => {
+    const { ctx } = createRuntime(10_000)
+    const warnSpy = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
+    onTestFinished(() => { warnSpy.mockRestore() })
+
+    const engine = new DeferredCompactionEngine(ctx, {
+      auto: false,
+      headroomTokens: 0,
+      maxTokens: 2_048,
+      thresholdRatio: 0.8,
+      retainTokens: 2_800,
+      preCompactRatio: 0.72,
+    })
+
+    // Case 1: Background failure settles BEFORE threshold arrives.
+    const sessionA = buildDualWatermarkSession('precompact-fail-before')
+    expect(await engine.compactIfNeeded(mockAgent(sessionA), 'pressure', SIGNAL)).toBeNull()
+    expect(engine.calls).toHaveLength(1)
+
+    engine.calls[0]!.reject(new Error('transient upstream 503'))
+    await flushMicrotasks()
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('background pre-compaction failed: transient upstream 503'))
+
+    pushOverThreshold(sessionA, 4_400, 4_400)
+    engine.autoResolve = true
+    engine.nextSummaryText = 'fallback summary A'
+    const resultA = await engine.compactIfNeeded(mockAgent(sessionA), 'pressure', SIGNAL)
+    expect(engine.calls).toHaveLength(2)
+    expect(resultA?.summary).toEqual([{ type: 'text', text: 'fallback summary A' }])
+
+    // Case 2: Background failure settles WHILE threshold is awaiting the in-flight entry.
+    engine.autoResolve = false
+    const sessionB = buildDualWatermarkSession('precompact-fail-inflight')
+    expect(await engine.compactIfNeeded(mockAgent(sessionB), 'pressure', SIGNAL)).toBeNull()
+    expect(engine.calls).toHaveLength(3)
+
+    pushOverThreshold(sessionB, 4_400, 4_400)
+    const pendingB = engine.compactIfNeeded(mockAgent(sessionB), 'pressure', SIGNAL)
+    await flushMicrotasks()
+
+    engine.autoResolve = true
+    engine.nextSummaryText = 'fallback summary B'
+    engine.calls[2]!.reject(new Error('inflight timeout'))
+
+    const resultB = await pendingB
+    expect(engine.calls).toHaveLength(4)
+    expect(resultB?.summary).toEqual([{ type: 'text', text: 'fallback summary B' }])
+  })
+
+  it('aborts and cleans up entries on session disposal, superseded idle transition, and plugin teardown', async () => {
+    const { ctx } = createRuntime(10_000)
+    const engine = new DeferredCompactionEngine(ctx, {
+      auto: false,
+      headroomTokens: 0,
+      maxTokens: 2_048,
+      thresholdRatio: 0.8,
+      retainTokens: 2_800,
+      preCompactRatio: 0.72,
+    })
+
+    // 1. session/disposed aborts active background work immediately.
+    const disposedSession = buildDualWatermarkSession('precompact-session-dispose')
+    expect(await engine.compactIfNeeded(mockAgent(disposedSession), 'pressure', SIGNAL)).toBeNull()
+    const disposedBgSignal = engine.calls[0]!.signal!
+    expect(disposedBgSignal.aborted).toBe(false)
+    ctx.emit('session/disposed', disposedSession)
+    expect(disposedBgSignal.aborted).toBe(true)
+
+    // 2. agent/status === 'idle' keeps a valid entry, but aborts a superseded entry.
+    const idleSession = buildDualWatermarkSession('precompact-idle-lifecycle')
+    const idleAgent = mockAgent(idleSession)
+    expect(await engine.compactIfNeeded(idleAgent, 'pressure', SIGNAL)).toBeNull()
+    const idleBgSignal = engine.calls[1]!.signal!
+    ctx.emit('agent/status', { agent: idleAgent, status: 'idle' })
+    expect(idleBgSignal.aborted).toBe(false)
+
+    // Supersede by switching route, then emit idle -> aborted!
+    idleSession.append('request/header', {
+      header: { config: { provider: ALT_PROVIDER, model: ALT_MODEL } },
+      reason: 'change',
+    })
+    ctx.emit('agent/status', { agent: idleAgent, status: 'idle' })
+    expect(idleBgSignal.aborted).toBe(true)
+
+    // 3. Plugin fiber disposal aborts all remaining in-flight work.
+    const teardownSession = buildDualWatermarkSession('precompact-plugin-dispose')
+    expect(await engine.compactIfNeeded(mockAgent(teardownSession), 'pressure', SIGNAL)).toBeNull()
+    const teardownBgSignal = engine.calls[2]!.signal!
+    expect(teardownBgSignal.aborted).toBe(false)
+    await ctx.fiber.dispose()
+    expect(teardownBgSignal.aborted).toBe(true)
+  })
+
+  it('leaves pre-compaction completely inactive when preCompactRatio is omitted or false', async () => {
+    for (const ratio of [undefined, false] as const) {
+      const { ctx } = createRuntime(10_000)
+      const session = buildDualWatermarkSession(`precompact-off-${String(ratio)}`)
+      const engine = new DeferredCompactionEngine(ctx, {
+        auto: false,
+        headroomTokens: 0,
+        maxTokens: 2_048,
+        thresholdRatio: 0.8,
+        retainTokens: 2_800,
+        ...ratio === undefined ? {} : { preCompactRatio: ratio },
+      })
+      expect(await engine.compactIfNeeded(mockAgent(session), 'pressure', SIGNAL)).toBeNull()
+      expect(engine.calls).toHaveLength(0)
+    }
+  })
+
+  it('evicts idle ready entries via .unref() TTL timer and computes deterministic keys', async () => {
+    const cache = new PreCompactionCache({ ttlMs: 25 })
+    onTestFinished(() => { cache.dispose() })
+
+    const session = buildDualWatermarkSession('precompact-ttl')
+    const nodes = session.surface.nodes.slice(1, 5)
+    const key1 = buildPreCompactionKey(session, nodes[0]!, nodes.at(-1)!, nodes, `${PROVIDER}/${MODEL}`)
+    const key2 = buildPreCompactionKey(session, nodes[0]!, nodes.at(-1)!, nodes, `${PROVIDER}/${MODEL}`)
+    expect(preCompactionKeysEqual(key1, key2)).toBe(true)
+
+    expect(cache.start(session, key1, async () => makeSummary('ttl summary'))).toBe(true)
+    await flushMicrotasks()
+    expect(cache.hasMatching(session, key1)).toBe(true)
+    expect(cache.size).toBe(1)
+
+    await vi.waitFor(() => {
+      expect(cache.size).toBe(0)
+    }, { timeout: 500 })
+    expect(cache.hasMatching(session, key1)).toBe(false)
+  })
+})

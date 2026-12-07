@@ -5,6 +5,7 @@ import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import { z } from 'zod'
 import type { WorkspaceKnowledgeAccess } from '../access.ts'
 import { disposeKnowledgeWorker, runSqliteWorkerTask } from '../codfish/index.ts'
+import { QueryEmbeddingCache } from '../embedding-cache.ts'
 import { isKnowledgeVector, type KnowledgeEmbeddingProvider } from '../local-embedding.ts'
 import { detectKnowledgeFormat, parseDocumentBytes, readDocumentSlice } from '../parsers.ts'
 import type { DocumentSliceRequest, ParsedDocumentResult } from '../parsers.ts'
@@ -124,6 +125,8 @@ export function createNodeRagliteEngine(
   const dbPath = join(directory, 'raglite-sqlite-v1.sqlite')
   const currentEmbedding = typeof embedding === 'function' ? embedding : () => embedding
   const currentRerank = typeof rerank === 'function' ? rerank : () => rerank
+  const queryEmbeddingCache = new QueryEmbeddingCache()
+  let lastEmbeddingModelKey: string | undefined
   let closed = false
   const assertOpen = (): void => {
     if (closed) {
@@ -212,30 +215,40 @@ export function createNodeRagliteEngine(
     }
     if (query.trim().length === 0 || active.length === 0) return { hits: [], retrievalMode: 'lexical' }
     const provider = currentEmbedding()
+    const activeModelKey = provider?.modelKey
+    if (activeModelKey !== lastEmbeddingModelKey) {
+      queryEmbeddingCache.clear()
+      lastEmbeddingModelKey = activeModelKey
+    }
     let queryEmbedding: { readonly modelKey: string; readonly vector: readonly number[] } | undefined
     let bailianEmbeddingFailed = false
     if (provider !== undefined && active.some(item => documentAllowedForScope(provider.documentScope, item.path))) {
       try {
         const batchScope = ragliteSearchBatchScope.getStore()
-        let vector: readonly number[] | undefined
-        if (batchScope !== undefined) {
-          const cacheKey = `${provider.modelKey}\0${query}`
-          let pending = batchScope.embedCache.get(cacheKey)
-          if (pending === undefined) {
-            pending = provider.embed([query], signal).then(
-              ([embedded]) => (usableVector(embedded) ? embedded : undefined),
-              (error: unknown) => {
-                if (signal?.aborted) throw error
-                return undefined
-              },
-            )
-            batchScope.embedCache.set(cacheKey, pending)
-          }
-          vector = await pending
-        } else {
-          const [embedded] = await provider.embed([query], signal)
-          vector = usableVector(embedded) ? embedded : undefined
-        }
+        const vector = await queryEmbeddingCache.getOrFetch(
+          provider.modelKey,
+          query,
+          async (fetchSignal) => {
+            if (batchScope !== undefined) {
+              const cacheKey = `${provider.modelKey}\0${query}`
+              let pending = batchScope.embedCache.get(cacheKey)
+              if (pending === undefined) {
+                pending = provider.embed([query], fetchSignal).then(
+                  ([embedded]) => (usableVector(embedded) ? embedded : undefined),
+                  (error: unknown) => {
+                    if (fetchSignal.aborted) throw error
+                    return undefined
+                  },
+                )
+                batchScope.embedCache.set(cacheKey, pending)
+              }
+              return pending
+            }
+            const [embedded] = await provider.embed([query], fetchSignal)
+            return usableVector(embedded) ? embedded : undefined
+          },
+          signal,
+        )
         if (vector !== undefined) {
           queryEmbedding = { modelKey: provider.modelKey, vector }
         } else if (provider.documentScope === 'knowledge-directory') {
@@ -384,6 +397,8 @@ export function createNodeRagliteEngine(
     },
     async close() {
       closed = true
+      queryEmbeddingCache.clear()
+      lastEmbeddingModelKey = undefined
       await disposeKnowledgeWorker(dbPath)
     },
   }

@@ -114,6 +114,7 @@
               - id: compaction-basic
                 name: '@deepseek-ai/dsh-compaction-basic'
                 config:
+                  preCompactRatio: 0.72
                   modelPolicies:
                     - provider: aliyun-bailian
                       model: qwen-plus
@@ -166,6 +167,7 @@
                   provider: spawn
                   toolName: subagent
                   modelSelectionSettings: true
+                  costTierRouting: true
               - id: tool-subagent-fork
                 name: '@deepseek-ai/dsh-tool-subagent'
                 disabled: !!js "Boolean(ctx.get('agentTeams'))"

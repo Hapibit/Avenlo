@@ -38,6 +38,7 @@ const POLICY_CONFIG_KEYS = [
   'compactionRetries',
   'maxOverflowRetries',
   'progressiveMaskRatio',
+  'preCompactRatio',
 ] as const
 
 /** Complete public top-level configuration key set. */
@@ -92,6 +93,7 @@ export function resolveConfig(config: BasicCompactionConfig = {}): ResolvedConfi
   assertPositiveInteger('BasicCompactionConfig.maxTokens (explicit or from headroomTokens)', maxTokens)
   const thresholdRatio = config.thresholdRatio ?? DEFAULT_THRESHOLD_RATIO
   const progressiveMaskRatio = normalizeProgressiveMaskRatio(config.progressiveMaskRatio)
+  const preCompactRatio = config.preCompactRatio
   const retention = resolveRetention(config, { retainRatio: DEFAULT_RETAIN_RATIO })
   validateRatioRetention(thresholdRatio, retention, 'BasicCompactionConfig')
   validateProgressiveMaskRatio(thresholdRatio, progressiveMaskRatio, 'BasicCompactionConfig')
@@ -132,6 +134,7 @@ export function resolveConfig(config: BasicCompactionConfig = {}): ResolvedConfi
     compactionRetries: config.compactionRetries ?? 1,
     maxOverflowRetries: config.maxOverflowRetries ?? 1,
     ...progressiveMaskRatio === undefined ? {} : { progressiveMaskRatio },
+    ...preCompactRatio === undefined ? {} : { preCompactRatio },
     modelPolicies,
     auto: config.auto ?? true,
     ...proactiveFold === undefined ? {} : { proactiveFold },
@@ -157,6 +160,9 @@ export function resolveTargetPolicy(
   const progressiveMaskRatio = override?.progressiveMaskRatio !== undefined
     ? normalizeProgressiveMaskRatio(override.progressiveMaskRatio)
     : config.progressiveMaskRatio
+  const preCompactRatio = override?.preCompactRatio !== undefined
+    ? override.preCompactRatio
+    : config.preCompactRatio
   return deepFreeze({
     target: { provider: target.provider, model: target.model },
     thresholdRatio: override?.thresholdRatio ?? config.thresholdRatio,
@@ -168,6 +174,7 @@ export function resolveTargetPolicy(
     compactionRetries: override?.compactionRetries ?? config.compactionRetries,
     maxOverflowRetries: override?.maxOverflowRetries ?? config.maxOverflowRetries,
     ...progressiveMaskRatio === undefined ? {} : { progressiveMaskRatio },
+    ...preCompactRatio === undefined ? {} : { preCompactRatio },
   })
 }
 
@@ -237,6 +244,9 @@ export function resolveCompactSpec(
   const progressiveMaskTokens = effectiveProgressiveMaskRatio > 0 && thresholdTokens > 1
     ? Math.min(rawProgressiveMaskTokens, thresholdTokens - 1)
     : 0
+  const preCompactTokens = typeof policy.preCompactRatio === 'number' && thresholdTokens > 1
+    ? Math.min(Math.floor(thresholdTokens * policy.preCompactRatio), thresholdTokens - 1)
+    : 0
   const retainTokens = policy.retainTokens === undefined
     ? Math.floor(messageBudgetTokens * policy.retainRatio)
     : policy.retainTokens
@@ -253,6 +263,7 @@ export function resolveCompactSpec(
     thresholdRatio: policy.thresholdRatio,
     thresholdTokens,
     progressiveMaskTokens,
+    preCompactTokens,
     retainTokens,
     summarizationProvider: policy.summarizationProvider,
     summarizationModel: policy.summarizationModel,
@@ -260,6 +271,7 @@ export function resolveCompactSpec(
     compactionRetries: policy.compactionRetries,
     maxOverflowRetries: policy.maxOverflowRetries,
     ...policy.progressiveMaskRatio === undefined ? {} : { progressiveMaskRatio: policy.progressiveMaskRatio },
+    ...policy.preCompactRatio === undefined ? {} : { preCompactRatio: policy.preCompactRatio },
   })
 }
 
@@ -392,6 +404,7 @@ function validatePolicy(
   const compactionRetries = config.compactionRetries
   const maxOverflowRetries = config.maxOverflowRetries
   const progressiveMaskRatio = config.progressiveMaskRatio
+  const preCompactRatio = config.preCompactRatio
   if (thresholdRatio !== undefined) assertRatio(`${name}.thresholdRatio`, thresholdRatio)
   if (headroomTokens !== undefined) assertNonNegativeInteger(`${name}.headroomTokens`, headroomTokens)
   if (retainRatio !== undefined) assertRatio(`${name}.retainRatio`, retainRatio)
@@ -408,6 +421,9 @@ function validatePolicy(
   }
   if (progressiveMaskRatio !== undefined) {
     assertProgressiveMaskRatio(`${name}.progressiveMaskRatio`, progressiveMaskRatio)
+  }
+  if (preCompactRatio !== undefined) {
+    assertPreCompactRatio(`${name}.preCompactRatio`, preCompactRatio)
   }
 
   validateSummarizationPair(config, name)
@@ -475,5 +491,12 @@ function assertProgressiveMaskRatio(name: string, value: unknown): asserts value
   if (value === false) return
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value >= 1) {
     throw new Error(`${name} (${String(value)}) must be a number in [0, 1) or false`)
+  }
+}
+
+function assertPreCompactRatio(name: string, value: unknown): asserts value is number | false {
+  if (value === false) return
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value >= 1) {
+    throw new Error(`${name} (${String(value)}) must be a number in (0, 1) or false`)
   }
 }

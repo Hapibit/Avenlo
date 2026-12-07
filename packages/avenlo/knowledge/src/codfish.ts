@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { codfishBackend } from './codfish/backend.ts'
 import { mountWorkspaceKnowledge } from './host.ts'
 import type { Config } from './host.ts'
-import { createLocalPdfOcr } from './local-pdf-ocr.ts'
+import { createLocalPdfOcr, disposeLocalPdfOcrHost } from './local-pdf-ocr.ts'
 
 export { Config } from './host.ts'
 export { MAX_WORKSPACE_STORES } from './store-lru.ts'
@@ -15,5 +15,6 @@ export const name = 'avenlo-codfish-knowledge'
  * @param config - Indexing limits and embedding settings.
  */
 export async function apply(ctx: Context, config: Config = {}): Promise<void> {
+  ctx.effect(() => () => disposeLocalPdfOcrHost())
   await mountWorkspaceKnowledge(ctx, config, codfishBackend, createLocalPdfOcr)
 }

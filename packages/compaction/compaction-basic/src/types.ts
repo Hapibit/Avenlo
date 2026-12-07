@@ -33,6 +33,11 @@ export interface CompactionPolicyConfig {
    * Defaults to `0.55` whenever `thresholdRatio > 0.55`.
    */
   progressiveMaskRatio?: number | false
+  /**
+   * Fraction of `thresholdTokens` in `(0, 1)` where non-blocking background pre-compaction starts so the summary
+   * is ready before the hard pressure threshold is crossed; set `false` (or omit) to disable. Defaults to `false`.
+   */
+  preCompactRatio?: number | false
 }
 
 /** Exact provider/model override merged over the default compaction policy. */
@@ -69,6 +74,8 @@ interface ResolvedPolicyFields {
   readonly maxOverflowRetries: number
   /** Normalized progressive masking ratio (`0` when explicitly disabled; omitted to inherit default `0.55`). */
   readonly progressiveMaskRatio?: number
+  /** Configured background pre-compaction fraction of `thresholdTokens` (`false` when explicitly disabled; omitted when off). */
+  readonly preCompactRatio?: number | false
 }
 
 /** Validated immutable config whose target-specific defaults remain unresolved. */
@@ -90,5 +97,7 @@ export type ResolvedCompactSpec = Omit<ResolvedTargetPolicy, 'retainRatio' | 're
   readonly thresholdTokens: number
   /** Token threshold where 0-LLM progressive masking activates (`0` when disabled). */
   readonly progressiveMaskTokens: number
+  /** Token threshold where non-blocking background pre-compaction activates (`0` when disabled). */
+  readonly preCompactTokens: number
   readonly retainTokens: number
 }

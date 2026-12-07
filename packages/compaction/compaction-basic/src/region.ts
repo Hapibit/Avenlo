@@ -28,6 +28,13 @@ interface RegionDependencies {
   readonly meter: TokenMeter
   summarize(input: SummarizationInput, agent: Agent, signal?: AbortSignal): Promise<SummaryResult>
   recover(error: unknown, agent: Agent, sourceEventSeqs: readonly SessionSeq[], signal?: AbortSignal): boolean
+  consumePreCompaction?(
+    session: Session,
+    selection: { readonly start: SessionSeq; readonly end: SessionSeq; readonly shadowedSeqs: readonly SessionSeq[] },
+    agent: Agent,
+    foldMode: CompactionFoldMode | undefined,
+    signal?: AbortSignal,
+  ): Promise<SummaryResult | null>
 }
 
 /** One validated inclusive span of current surface positions. */
@@ -397,22 +404,37 @@ async function summarizeCompaction(
   assertStable: StabilityCheck,
   signal?: AbortSignal,
 ): Promise<SummarizedCompaction> {
-  let summaryResult: SummaryResult
-  for (;;) {
+  let summaryResult: SummaryResult | undefined
+  if (dependencies.consumePreCompaction !== undefined) {
     signal?.throwIfAborted()
-    try {
-      summaryResult = await dependencies.summarize(prepared.input, agent, signal)
-      break
-    } catch (error: unknown) {
-      if (signal?.aborted === true) throw error
-      assertStable(dependencies, agent.session, prepared)
-      if (!dependencies.recover(error, agent, prepared.shadowedSeqs, signal)) throw error
-      prepared = prepareCompaction(
-        dependencies,
-        agent.session,
-        validateSurfaceRegion(agent.session, prepared.start, prepared.end),
-        prepared.input.foldMode,
-      )
+    const cached = await dependencies.consumePreCompaction(
+      agent.session,
+      { start: prepared.start, end: prepared.end, shadowedSeqs: prepared.shadowedSeqs },
+      agent,
+      prepared.input.foldMode,
+      signal,
+    )
+    if (cached !== null) {
+      summaryResult = cached
+    }
+  }
+  if (summaryResult === undefined) {
+    for (;;) {
+      signal?.throwIfAborted()
+      try {
+        summaryResult = await dependencies.summarize(prepared.input, agent, signal)
+        break
+      } catch (error: unknown) {
+        if (signal?.aborted === true) throw error
+        assertStable(dependencies, agent.session, prepared)
+        if (!dependencies.recover(error, agent, prepared.shadowedSeqs, signal)) throw error
+        prepared = prepareCompaction(
+          dependencies,
+          agent.session,
+          validateSurfaceRegion(agent.session, prepared.start, prepared.end),
+          prepared.input.foldMode,
+        )
+      }
     }
   }
   const checkpointMessage = createUserMessage({
@@ -572,7 +594,7 @@ function isRuntimeContextEvent(event: SessionEvent): boolean {
  * @param shadowedSeqs - the surface-node seqs, in order, being compacted.
  * @returns the replayed conversation prefix to condense.
  */
-function buildSummarizationInput(
+export function buildSummarizationInput(
   session: Session,
   shadowedSeqs: readonly SessionSeq[],
   foldMode?: CompactionFoldMode,

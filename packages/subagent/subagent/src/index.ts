@@ -67,6 +67,7 @@ import type {
 import { SubagentError } from './error.ts'
 import { isReadOnlyPlanningProvider } from './plan-provider.ts'
 import { assertSubagentMaxDepth } from './depth.ts'
+import { assertSubagentMaxIdenticalToolRepeats, assertSubagentMaxSteps } from './guardrails.ts'
 import { createActivationObserver, createLifecycleEmitter } from './lifecycle.ts'
 import type { ActivationObserver, LifecycleEmitter } from './lifecycle.ts'
 import SubagentManager from './manager.ts'
@@ -93,6 +94,7 @@ export type {
   SubagentResult,
   SubagentRun,
   SubagentSendMessageOptions,
+  SubagentStartOptions,
   SubagentStartRequest,
   ResolvedSubagentStartRequest,
   SubagentStopReason,
@@ -120,6 +122,21 @@ export {
   SUBAGENT_COST_TIERS,
 } from './cost-tier.ts'
 export type { SubagentCostTier, SubagentTierRoute, SubagentTierRoutes } from './cost-tier.ts'
+export {
+  assertSubagentMaxIdenticalToolRepeats,
+  assertSubagentMaxSteps,
+  attachSubagentGuardrail,
+  canonicalToolCallKey,
+  DEFAULT_MAX_IDENTICAL_TOOL_REPEATS,
+  DEFAULT_MAX_STEPS_BY_TIER,
+  defaultMaxStepsForTier,
+  SubagentRunGuard,
+} from './guardrails.ts'
+export type {
+  SubagentGuardOptions,
+  SubagentGuardrailAttachment,
+  SubagentGuardTrip,
+} from './guardrails.ts'
 export {
   boundSubagentResultBlocks,
   boundSubagentResultText,
@@ -323,6 +340,8 @@ export class SubagentRuntime extends TypertRemoteService {
       throw new SubagentError('reserved child ids require a local backend', 'UNSUPPORTED_CAPABILITY')
     }
     assertSubagentMaxDepth(spec.request.maxDepth)
+    assertSubagentMaxSteps(spec.request.maxSteps)
+    assertSubagentMaxIdenticalToolRepeats(spec.request.maxIdenticalToolRepeats)
     this.assertCapabilities(provider, { ...spec.request, signal: spec.signal })
     const manager = this.requireManager()
     if (this.ctx.get('agents')?.get(spec.request.parent.id) !== spec.request.parent) {

@@ -232,7 +232,7 @@ function renderPage(mupdf, document, pageNumber) {
   }
 }
 
-async function recognize({ runtimeDirectory, modelDirectory, bytes, pages, maxPageChars, maxTextBytes }) {
+async function verifyAndLoadRuntime(runtimeDirectory) {
   const modulesDirectory = await realpath(join(runtimeDirectory, 'node_modules')).catch(() => {
     throw new ProvisioningError('provision the pinned packages in node_modules inside the configured runtime directory.')
   })
@@ -248,23 +248,59 @@ async function recognize({ runtimeDirectory, modelDirectory, bytes, pages, maxPa
     resolveLocal(ocvRequire, '@napi-rs/canvas', '1.0.6', modulesDirectory),
     resolveLocal(ocvRequire, '@techstark/opencv-js', '5.0.0-release.1', modulesDirectory),
   ])
-
   const mupdf = await import(pathToFileURL(mupdfEntry).href)
+  return { mupdf, paddleEntry }
+}
+
+async function createInitializedPaddleService(paddleEntry, modelDirectory) {
+  const [detection, recognition, charactersDictionary] = await Promise.all(MODELS.map(model => readModel(modelDirectory, model)))
+  const { PaddleOcrService } = await import(pathToFileURL(paddleEntry).href).catch(() => {
+    throw new ProvisioningError('verify the ONNX and canvas native bindings in the configured runtime directory.')
+  })
+  const service = new PaddleOcrService({
+    model: { detection, recognition, charactersDictionary },
+    session: { executionProviders: ['cpu'], interOpNumThreads: 1, intraOpNumThreads: 2 },
+  })
+  try {
+    await service.initialize()
+  } catch (error) {
+    await service.destroy().catch(() => {})
+    throw error
+  }
+  return service
+}
+
+async function recognizeDocumentWithService(mupdf, service, { bytes, pages, maxPageChars, maxTextBytes }) {
   const document = mupdf.Document.openDocument(bytes, 'application/pdf')
   try {
     const count = document.countPages()
     if (pages.some(page => page > count)) throw new Error('Requested page is outside the PDF.')
+    const results = []
+    let remaining = maxTextBytes
+    for (const page of pages) {
+      const image = renderPage(mupdf, document, page)
+      const recognized = await service.recognize(image, { noCache: true })
+      const text = recognized.text.trim()
+      if (text.length === 0 || text.length > maxPageChars) continue
+      const size = Buffer.byteLength(text)
+      if (size > remaining) continue
+      remaining -= size
+      results.push({ page, text })
+    }
+    return results
+  } finally {
+    document.destroy()
+  }
+}
 
-    const [detection, recognition, charactersDictionary] = await Promise.all(MODELS.map(model => readModel(modelDirectory, model)))
-    const { PaddleOcrService } = await import(pathToFileURL(paddleEntry).href).catch(() => {
-      throw new ProvisioningError('verify the ONNX and canvas native bindings in the configured runtime directory.')
-    })
-    const service = new PaddleOcrService({
-      model: { detection, recognition, charactersDictionary },
-      session: { executionProviders: ['cpu'], interOpNumThreads: 1, intraOpNumThreads: 2 },
-    })
+async function recognize({ runtimeDirectory, modelDirectory, bytes, pages, maxPageChars, maxTextBytes }) {
+  const { mupdf, paddleEntry } = await verifyAndLoadRuntime(runtimeDirectory)
+  const document = mupdf.Document.openDocument(bytes, 'application/pdf')
+  try {
+    const count = document.countPages()
+    if (pages.some(page => page > count)) throw new Error('Requested page is outside the PDF.')
+    const service = await createInitializedPaddleService(paddleEntry, modelDirectory)
     try {
-      await service.initialize()
       const results = []
       let remaining = maxTextBytes
       for (const page of pages) {
@@ -286,18 +322,118 @@ async function recognize({ runtimeDirectory, modelDirectory, bytes, pages, maxPa
   }
 }
 
-process.once('disconnect', () => { process.exit(1) })
-process.once('message', async (request) => {
-  try {
-    if (request && typeof request === 'object' && request.mode === 'diagnose') {
-      const report = await diagnose(request)
-      process.send(report, error => { process.exit(error ? 1 : 0) })
+function sendIpcMessage(payload) {
+  return new Promise((resolve) => {
+    if (typeof process.send !== 'function' || !process.connected) {
+      resolve(false)
       return
     }
-    const response = await recognize(request)
-    process.send(response, error => { process.exit(error ? 1 : 0) })
-  } catch (error) {
-    if (!(error instanceof ProvisioningError)) process.exit(1)
-    process.send({ failure: error.message }, sendError => { process.exit(sendError ? 1 : 0) })
+    try {
+      process.send(payload, (error) => { resolve(!error) })
+    } catch {
+      resolve(false)
+    }
+  })
+}
+
+if (process.argv.includes('--persistent')) {
+  let cachedEngine = null
+  let shuttingDown = false
+  let requestQueue = Promise.resolve()
+
+  const destroyCachedEngine = async () => {
+    const current = cachedEngine
+    cachedEngine = null
+    if (current !== null) {
+      await current.service.destroy().catch(() => {})
+    }
   }
-})
+
+  const ensurePersistentEngine = async (runtimeDirectory, modelDirectory) => {
+    if (
+      cachedEngine !== null
+      && cachedEngine.runtimeDirectory === runtimeDirectory
+      && cachedEngine.modelDirectory === modelDirectory
+    ) {
+      return cachedEngine
+    }
+    await destroyCachedEngine()
+    const { mupdf, paddleEntry } = await verifyAndLoadRuntime(runtimeDirectory)
+    if (shuttingDown) throw new Error('Worker is shutting down.')
+    const service = await createInitializedPaddleService(paddleEntry, modelDirectory)
+    if (shuttingDown) {
+      await service.destroy().catch(() => {})
+      throw new Error('Worker is shutting down.')
+    }
+    cachedEngine = { runtimeDirectory, modelDirectory, mupdf, service }
+    return cachedEngine
+  }
+
+  const shutdownPersistentWorker = async (exitCode) => {
+    if (shuttingDown) return
+    shuttingDown = true
+    await destroyCachedEngine()
+    process.exit(exitCode)
+  }
+
+  process.once('disconnect', () => {
+    requestQueue = requestQueue.then(
+      () => shutdownPersistentWorker(0),
+      () => shutdownPersistentWorker(0),
+    )
+  })
+
+  process.on('message', (request) => {
+    requestQueue = requestQueue.then(async () => {
+      if (shuttingDown || !request || typeof request !== 'object') return
+      if (request.op === 'shutdown') {
+        await shutdownPersistentWorker(0)
+        return
+      }
+      if (request.op !== 'recognize') return
+      const { id, runtimeDirectory, modelDirectory, bytes, pages, maxPageChars, maxTextBytes } = request
+      try {
+        const engine = await ensurePersistentEngine(runtimeDirectory, modelDirectory)
+        const results = await recognizeDocumentWithService(engine.mupdf, engine.service, {
+          bytes,
+          pages,
+          maxPageChars,
+          maxTextBytes,
+        })
+        if (!shuttingDown) {
+          await sendIpcMessage({ id, ok: true, pages: results })
+        }
+      } catch (error) {
+        if (!shuttingDown) {
+          const failure = error instanceof ProvisioningError
+            ? error.message
+            : (error instanceof Error && error.message === 'Requested page is outside the PDF.'
+                ? error.message
+                : 'PDF recognition failed.')
+          await sendIpcMessage({
+            id,
+            ok: false,
+            failure,
+            ...(cachedEngine === null ? { engineUninitialized: true } : {}),
+          })
+        }
+      }
+    })
+  })
+} else {
+  process.once('disconnect', () => { process.exit(1) })
+  process.once('message', async (request) => {
+    try {
+      if (request && typeof request === 'object' && (request.mode === 'diagnose' || request.kind === 'diagnose')) {
+        const report = await diagnose(request)
+        process.send(report, error => { process.exit(error ? 1 : 0) })
+        return
+      }
+      const response = await recognize(request)
+      process.send(response, error => { process.exit(error ? 1 : 0) })
+    } catch (error) {
+      if (!(error instanceof ProvisioningError)) process.exit(1)
+      process.send({ failure: error.message }, sendError => { process.exit(sendError ? 1 : 0) })
+    }
+  })
+}

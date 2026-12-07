@@ -41,13 +41,19 @@ it('manually fills missing vectors after local service recovery without resendin
     await writeFile(join(workspace, 'b.md'), 'gardening and seedlings')
     const store = new WorkspaceKnowledgeStore(workspace, computeWorkspaceHash(workspace), {},
       createLocalEmbeddingProvider({ endpoint, model: 'test-model' }))
-    await store.sync()
-    expect((await store.search(query)).hits).toEqual([])
-    healthy = true
-    inputs.length = 0
-    expect(await store.sync()).toMatchObject({ added: [], updated: [], removed: [] })
-    expect((await store.search(query)).hits.map(hit => hit.path)).toEqual(['b.md'])
-    expect(inputs).toEqual(['gardening and seedlings', query])
+    try {
+      await store.sync()
+      expect((await store.search(query)).hits).toEqual([])
+      expect(inputs).toContain(query)
+      healthy = true
+      inputs.length = 0
+      expect(await store.sync()).toMatchObject({ added: [], updated: [], removed: [] })
+      expect((await store.search(query)).hits.map(hit => hit.path)).toEqual(['b.md'])
+      // Unchanged sources are not resent and the repeated query hits the in-memory query embedding cache.
+      expect(inputs).toEqual(['gardening and seedlings'])
+    } finally {
+      await store.close()
+    }
   } finally {
     vi.unstubAllEnvs()
     await new Promise<void>((resolve, reject) => {

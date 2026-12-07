@@ -398,6 +398,7 @@
       config:
         provider: spawn
         toolName: subagent
+        costTierRouting: true
 
     # Fork omits model selection so provider/model stay equal to the parent and
     # the inherited history remains eligible for KV Cache reuse. Parent and child

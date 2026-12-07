@@ -31,6 +31,24 @@ export interface SemanticBatchMeta {
 /** 向量召回最低余弦相似度阈值；低于此阈值的条目的向量不参与 RRF 排序。 */
 export const MIN_COSINE_SIMILARITY = 0.25
 
+/** 语义查询向量 LRU 缓存默认容量上限。 */
+export const DEFAULT_SEMANTIC_QUERY_CACHE_MAX_ENTRIES = 128
+
+/** 语义查询向量 LRU 缓存默认过期时间（10 分钟）。 */
+export const DEFAULT_SEMANTIC_QUERY_CACHE_TTL_MS = 10 * 60_000
+
+const MAX_SEMANTIC_CACHED_QUERY_CHARS = 8_192
+
+/** 可选的 {@link SemanticIndex} 查询缓存配置，便于测试注入时钟与容量上限。 */
+export interface SemanticIndexOptions {
+  /** 查询向量 LRU 缓存最大条目数（默认 `128`）。 */
+  readonly queryCacheMaxEntries?: number
+  /** 查询向量缓存有效期（毫秒，默认 `600_000`）。 */
+  readonly queryCacheTtlMs?: number
+  /** 返回当前毫秒时间戳的时钟函数（默认 `Date.now`）。 */
+  readonly now?: () => number
+}
+
 interface RecallOptions {
   fingerprint: string
   embed?: (text: string, signal: AbortSignal) => Promise<number[]>
@@ -46,38 +64,79 @@ interface RecallOptions {
   includeVectorIds?: boolean
 }
 
-interface Entry { revision: string; fingerprint: string; vector: number[]; persisted: boolean }
-interface Pending { revision: string; valid: boolean }
-
-function validVector(vector: number[]): boolean {
-  if (!Array.isArray(vector) || vector.length === 0) return false
-  let nonzero = false
-  for (const value of vector) {
-    if (typeof value !== 'number' || !Number.isFinite(value)) return false
-    if (value !== 0) nonzero = true
-  }
-  return nonzero
+interface Entry {
+  revision: string
+  fingerprint: string
+  vector: Float32Array
+  persisted: boolean
+  rawVector?: readonly number[] | undefined
 }
 
-// 与原件相同的 dot/(norm(a)*norm(b))；先缩放以避免有限数平方溢出或下溢。
-function cosineVec(a: number[], b: number[]): number {
-  let scaleA = 0, scaleB = 0
-  for (const [index, value] of a.entries()) {
-    const other = b[index]
-    if (other === undefined) return NaN
-    scaleA = Math.max(scaleA, Math.abs(value))
-    scaleB = Math.max(scaleB, Math.abs(other))
+interface Pending { revision: string; valid: boolean }
+
+interface CachedQueryEntry {
+  readonly vector: Float32Array
+  readonly expiresAt: number
+}
+
+interface InFlightSemanticQuery {
+  readonly key: string
+  readonly generation: number
+  readonly controller: AbortController
+  promise: Promise<Float32Array | undefined>
+  waiters: number
+  settled: boolean
+}
+
+/**
+ * 以缩放安全的 L2 归一化将有限非零向量压缩为单位长度 `Float32Array`，
+ * 避免极端量级（如 `1e308` 或 `1e-308`）平方溢出或下溢，同时将常驻向量内存降至原来的 1/2–1/4。
+ * @param vector - 上游嵌入服务或持久化缓存返回的原始浮点向量。
+ * @returns 单位长度 `Float32Array`；若为空、稀疏、全零或包含非有限值则返回 `undefined`。
+ */
+export function normalizeUnitFloat32Vector(vector: readonly number[]): Float32Array | undefined {
+  if (!Array.isArray(vector) || vector.length === 0) return undefined
+  let scale = 0
+  for (let index = 0; index < vector.length; index += 1) {
+    if (!(index in vector)) return undefined
+    const value = vector[index]
+    if (typeof value !== 'number' || !Number.isFinite(value)) return undefined
+    const abs = Math.abs(value)
+    if (abs > scale) scale = abs
   }
-  let dot = 0, na = 0, nb = 0
-  for (const [index, value] of a.entries()) {
-    const other = b[index]
-    if (other === undefined) return NaN
-    const x = value / scaleA, y = other / scaleB
-    dot += x * y
-    na += x * x
-    nb += y * y
+  if (scale === 0 || !Number.isFinite(scale)) return undefined
+  let sumSq = 0
+  for (let index = 0; index < vector.length; index += 1) {
+    const scaled = vector[index]! / scale
+    sumSq += scaled * scaled
   }
-  return dot / (Math.sqrt(na) * Math.sqrt(nb))
+  const scaledNorm = Math.sqrt(sumSq)
+  if (scaledNorm === 0 || !Number.isFinite(scaledNorm)) return undefined
+  const unit = new Float32Array(vector.length)
+  let nonZero = false
+  for (let index = 0; index < vector.length; index += 1) {
+    const normalized = (vector[index]! / scale) / scaledNorm
+    if (!Number.isFinite(normalized)) return undefined
+    unit[index] = normalized
+    if (unit[index] !== 0) nonZero = true
+  }
+  return nonZero ? unit : undefined
+}
+
+/**
+ * 对两个已预归一化的单位长度 `Float32Array` 执行紧凑点积以计算余弦相似度。
+ * @param a - 预归一化查询向量。
+ * @param b - 预归一化候选向量。
+ * @returns 余弦相似度，维度不一致时返回 `NaN`。
+ */
+export function dotNormalizedFloat32Vectors(a: Float32Array, b: Float32Array): number {
+  const len = a.length
+  if (len !== b.length) return Number.NaN
+  let dot = 0
+  for (let index = 0; index < len; index += 1) {
+    dot += a[index]! * b[index]!
+  }
+  return dot
 }
 
 function isAbortError(error: unknown): boolean {
@@ -104,11 +163,137 @@ async function runAbortably<T>(work: (signal: AbortSignal) => Promise<T>, signal
 export class SemanticIndex {
   private readonly entries = new Map<string, Entry>()
   private readonly pending = new Map<string, Set<Pending>>()
+  private readonly queryCache = new Map<string, CachedQueryEntry>()
+  private readonly inFlightQueries = new Map<string, InFlightSemanticQuery>()
+  private readonly queryCacheMaxEntries: number
+  private readonly queryCacheTtlMs: number
+  private readonly now: () => number
   private fingerprint: string | undefined
   private dimension: number | undefined
   private generation = 0
 
-  constructor(private readonly cache?: VectorCacheLike) {}
+  constructor(private readonly cache?: VectorCacheLike, options: SemanticIndexOptions = {}) {
+    this.queryCacheMaxEntries = Math.max(1, Math.trunc(options.queryCacheMaxEntries ?? DEFAULT_SEMANTIC_QUERY_CACHE_MAX_ENTRIES))
+    this.queryCacheTtlMs = Math.max(1, Math.trunc(options.queryCacheTtlMs ?? DEFAULT_SEMANTIC_QUERY_CACHE_TTL_MS))
+    this.now = options.now ?? Date.now
+  }
+
+  private putQueryCache(key: string, vector: Float32Array): void {
+    if (this.queryCache.has(key)) {
+      this.queryCache.delete(key)
+    }
+    this.queryCache.set(key, { vector, expiresAt: this.now() + this.queryCacheTtlMs })
+    while (this.queryCache.size > this.queryCacheMaxEntries) {
+      const oldestKey = this.queryCache.keys().next().value
+      if (oldestKey === undefined) break
+      this.queryCache.delete(oldestKey)
+    }
+  }
+
+  private async resolveQueryVector(
+    fingerprint: string,
+    query: string,
+    generation: number,
+    fetchRaw: (abortSignal: AbortSignal) => Promise<number[]>,
+    signal: AbortSignal,
+  ): Promise<Float32Array | undefined> {
+    signal.throwIfAborted()
+    const normalizedQuery = query.trim()
+    if (normalizedQuery.length > MAX_SEMANTIC_CACHED_QUERY_CHARS) {
+      const raw = await runAbortably(fetchRaw, signal)
+      return normalizeUnitFloat32Vector(raw)
+    }
+
+    const cacheKey = `${fingerprint}\0${normalizedQuery}`
+    const cached = this.queryCache.get(cacheKey)
+    if (cached !== undefined) {
+      if (this.now() < cached.expiresAt) {
+        this.queryCache.delete(cacheKey)
+        this.queryCache.set(cacheKey, cached)
+        return cached.vector
+      }
+      this.queryCache.delete(cacheKey)
+    }
+
+    let flight = this.inFlightQueries.get(cacheKey)
+    if (flight === undefined || flight.generation !== generation) {
+      const controller = new AbortController()
+      const created: InFlightSemanticQuery = {
+        key: cacheKey,
+        generation,
+        controller,
+        promise: Promise.resolve(undefined),
+        waiters: 0,
+        settled: false,
+      }
+      const promise = (async (): Promise<Float32Array | undefined> => {
+        try {
+          const raw = await fetchRaw(controller.signal)
+          const unit = normalizeUnitFloat32Vector(raw)
+          if (
+            unit !== undefined
+            && !controller.signal.aborted
+            && this.generation === generation
+            && this.fingerprint === fingerprint
+            && (this.dimension === undefined || unit.length === this.dimension)
+          ) {
+            this.putQueryCache(cacheKey, unit)
+          }
+          return unit
+        } finally {
+          created.settled = true
+          if (this.inFlightQueries.get(cacheKey) === created) {
+            this.inFlightQueries.delete(cacheKey)
+          }
+        }
+      })()
+      void promise.catch(() => undefined)
+      created.promise = promise
+      flight = created
+      this.inFlightQueries.set(cacheKey, flight)
+    }
+
+    const activeFlight = flight
+    activeFlight.waiters += 1
+    return await new Promise<Float32Array | undefined>((resolve, reject) => {
+      let done = false
+      const releaseWaiter = (abortReason?: unknown): void => {
+        if (done) return
+        done = true
+        signal.removeEventListener('abort', onAbort)
+        activeFlight.waiters -= 1
+        if (activeFlight.waiters === 0 && !activeFlight.settled) {
+          if (this.inFlightQueries.get(activeFlight.key) === activeFlight) {
+            this.inFlightQueries.delete(activeFlight.key)
+          }
+          activeFlight.controller.abort(abortReason)
+        }
+      }
+      const onAbort = (): void => {
+        const reason: unknown = signal.reason
+        const rejection = reason instanceof Error ? reason : new DOMException('Memory embedding stopped', 'AbortError')
+        releaseWaiter(rejection)
+        reject(rejection)
+      }
+      if (signal.aborted) {
+        onAbort()
+        return
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      activeFlight.promise.then(
+        (unit) => {
+          if (done) return
+          releaseWaiter()
+          resolve(unit)
+        },
+        (error: unknown) => {
+          if (done) return
+          releaseWaiter()
+          reject(error instanceof Error ? error : new Error(String(error)))
+        },
+      )
+    })
+  }
 
   /**
    * 对已授权且当前有效的全部候选进行余弦排名，与调用方的词法结果按 Mneme RRF 融合。
@@ -196,13 +381,16 @@ export class SemanticIndex {
     if (cached !== undefined) for (const candidate of missing) {
       const vector = cached.get(candidate.id)
       if (vector === undefined || (this.dimension !== undefined && this.dimension !== vector.length)) continue
-      this.dimension = vector.length
-      this.entries.set(candidate.id, { revision: candidate.revision, fingerprint, vector, persisted: true })
+      const unit = normalizeUnitFloat32Vector(vector)
+      if (unit === undefined) continue
+      this.dimension = unit.length
+      this.entries.set(candidate.id, { revision: candidate.revision, fingerprint, vector: unit, persisted: true })
     }
 
     // 留一个配额给查询；只有 1 次配额时先推进一条候选，下次再查询。
     const candidateBudget = budget === 0 ? 0 : Math.max(1, budget - 1)
     let attempts = 0
+    let newCandidatesEmbedded = 0
     if (batchRunner !== undefined) {
       const unpersisted: { entry: Entry; id: string; revision: string; vector: readonly number[] }[] = []
       const unembedded: SemanticCandidate[] = []
@@ -219,7 +407,12 @@ export class SemanticIndex {
         const current = this.entries.get(candidate.id)
         if (current !== undefined) {
           if (!current.persisted && !options.readOnly && this.cache !== undefined) {
-            unpersisted.push({ entry: current, id: candidate.id, revision: candidate.revision, vector: current.vector })
+            unpersisted.push({
+              entry: current,
+              id: candidate.id,
+              revision: candidate.revision,
+              vector: current.rawVector ?? Array.from(current.vector),
+            })
           }
           continue
         }
@@ -233,7 +426,10 @@ export class SemanticIndex {
           fingerprint,
         )
         if (saved) {
-          for (const item of unpersisted) item.entry.persisted = true
+          for (const item of unpersisted) {
+            item.entry.persisted = true
+            item.entry.rawVector = undefined
+          }
         }
       }
 
@@ -275,26 +471,37 @@ export class SemanticIndex {
         }
         signal.throwIfAborted()
         if (!active() || vectors.length !== activeBatch.length) return keyword('index-incomplete')
-        const accepted: { id: string; revision: string; vector: number[] }[] = []
+        const accepted: { id: string; revision: string; rawVector: number[]; unit: Float32Array }[] = []
         for (const [idx, { candidate, pending }] of activeBatch.entries()) {
           const vector = vectors[idx]
-          if (vector === undefined || !validVector(vector)) return keyword('index-incomplete')
+          const unit = vector === undefined ? undefined : normalizeUnitFloat32Vector(vector)
+          if (vector === undefined || unit === undefined) return keyword('index-incomplete')
           if (!pending.valid || !isCurrent(candidate.id, candidate.revision)) continue
-          if (this.dimension !== undefined && this.dimension !== vector.length) {
+          if (this.dimension !== undefined && this.dimension !== unit.length) {
             this.clear()
             this.fingerprint = fingerprint
             if (!options.readOnly) this.cache?.resetModel(fingerprint)
             return keyword('index-incomplete')
           }
-          this.dimension = vector.length
-          accepted.push({ id: candidate.id, revision: candidate.revision, vector: [...vector] })
+          this.dimension = unit.length
+          accepted.push({ id: candidate.id, revision: candidate.revision, rawVector: [...vector], unit })
         }
         const persisted = !options.readOnly
           && accepted.length > 0
-          && (this.cache?.saveEmbeddings(accepted, fingerprint) ?? false)
+          && (this.cache?.saveEmbeddings(
+            accepted.map(({ id, revision, rawVector }) => ({ id, revision, vector: rawVector })),
+            fingerprint,
+          ) ?? false)
         for (const item of accepted) {
-          this.entries.set(item.id, { revision: item.revision, fingerprint, vector: item.vector, persisted })
+          this.entries.set(item.id, {
+            revision: item.revision,
+            fingerprint,
+            vector: item.unit,
+            persisted,
+            ...(!persisted && this.cache !== undefined ? { rawVector: item.rawVector } : {}),
+          })
         }
+        newCandidatesEmbedded += accepted.length
       }
     } else if (embed !== undefined) {
       for (const candidate of snapshot) {
@@ -310,7 +517,13 @@ export class SemanticIndex {
         const current = this.entries.get(candidate.id)
         if (current !== undefined) {
           if (!current.persisted && !options.readOnly && this.cache !== undefined) {
-            current.persisted = this.cache.saveEmbedding(candidate.id, candidate.revision, fingerprint, current.vector)
+            current.persisted = this.cache.saveEmbedding(
+              candidate.id,
+              candidate.revision,
+              fingerprint,
+              current.rawVector ?? Array.from(current.vector),
+            )
+            if (current.persisted) current.rawVector = undefined
           }
           continue
         }
@@ -334,16 +547,24 @@ export class SemanticIndex {
         signal.throwIfAborted()
         if (!active()) return keyword('index-incomplete')
         if (!pending.valid || !isCurrent(candidate.id, candidate.revision)) continue
-        if (!validVector(vector)) return keyword('index-incomplete')
-        if (this.dimension !== undefined && this.dimension !== vector.length) {
+        const unit = normalizeUnitFloat32Vector(vector)
+        if (unit === undefined) return keyword('index-incomplete')
+        if (this.dimension !== undefined && this.dimension !== unit.length) {
           this.clear()
           this.fingerprint = fingerprint
           if (!options.readOnly) this.cache?.resetModel(fingerprint)
           return keyword('index-incomplete')
         }
-        this.dimension = vector.length
+        this.dimension = unit.length
         const persisted = !options.readOnly && (this.cache?.saveEmbedding(candidate.id, candidate.revision, fingerprint, vector) ?? false)
-        this.entries.set(candidate.id, { revision: candidate.revision, fingerprint, vector: [...vector], persisted })
+        this.entries.set(candidate.id, {
+          revision: candidate.revision,
+          fingerprint,
+          vector: unit,
+          persisted,
+          ...(!persisted && this.cache !== undefined ? { rawVector: [...vector] } : {}),
+        })
+        newCandidatesEmbedded += 1
       }
     }
 
@@ -351,22 +572,25 @@ export class SemanticIndex {
     if (rows.length === 0) return keyword('no-candidates')
     if (coverage(rows).embedded === 0) return keyword('index-incomplete')
     if (budget > 0 && attempts >= budget) return keyword('embedding-budget-exhausted')
-    let queryVector: number[]
+    if (newCandidatesEmbedded > 0) {
+      // Newly embedded or revised candidates refresh steady-state query vectors while preserving in-flight coalescing.
+      this.queryCache.clear()
+    }
+    let queryUnit: Float32Array | undefined
     try {
-      if (batchRunner !== undefined) {
-        const queryBatch = await runAbortably(
-          abortSignal => batchRunner([query], abortSignal, { purpose: 'query' }),
-          signal,
-        )
-        const firstVec = queryBatch[0]
-        if (queryBatch.length !== 1 || firstVec === undefined) throw new Error('response-no-vector')
-        queryVector = firstVec
-      } else if (embed !== undefined) {
-        const embedQuery = embed
-        queryVector = await runAbortably(abortSignal => embedQuery(query, abortSignal), signal)
-      } else {
+      const fetchQuery = async (abortSignal: AbortSignal): Promise<number[]> => {
+        if (batchRunner !== undefined) {
+          const queryBatch = await batchRunner([query], abortSignal, { purpose: 'query' })
+          const firstVec = queryBatch[0]
+          if (queryBatch.length !== 1 || firstVec === undefined) throw new Error('response-no-vector')
+          return firstVec
+        }
+        if (embed !== undefined) {
+          return await embed(query, abortSignal)
+        }
         throw new Error('memory: recall requires an embedding provider')
       }
+      queryUnit = await this.resolveQueryVector(fingerprint, query, generation, fetchQuery, signal)
     } catch (error) {
       signal.throwIfAborted()
       if (isAbortError(error)) throw new DOMException('Embedding canceled', 'AbortError')
@@ -377,8 +601,8 @@ export class SemanticIndex {
     rows = visible()
     if (rows.length === 0) return keyword('no-candidates')
     if (coverage(rows).embedded === 0) return keyword('index-incomplete')
-    if (!validVector(queryVector)) return keyword('invalid-vector')
-    if (queryVector.length !== this.dimension) {
+    if (queryUnit === undefined) return keyword('invalid-vector')
+    if (queryUnit.length !== this.dimension) {
       this.clear()
       this.fingerprint = fingerprint
       if (!options.readOnly) this.cache?.resetModel(fingerprint)
@@ -387,7 +611,7 @@ export class SemanticIndex {
 
     const eligible = new Set(rows.map(candidate => candidate.id))
     const keywordRank = [...new Set(keywordIds.filter(id => eligible.has(id)))]
-    const vectorCandidates: { id: string; vector: number[] }[] = []
+    const vectorCandidates: { id: string; vector: Float32Array }[] = []
     for (const candidate of rows) {
       const entry = this.entries.get(candidate.id)
       if (
@@ -400,8 +624,9 @@ export class SemanticIndex {
       }
     }
     const threshold = options.minSimilarity ?? MIN_COSINE_SIMILARITY
+    const activeQueryUnit = queryUnit
     const vectorRank = vectorCandidates
-      .map(entry => ({ id: entry.id, score: cosineVec(queryVector, entry.vector) }))
+      .map(entry => ({ id: entry.id, score: dotNormalizedFloat32Vectors(activeQueryUnit, entry.vector) }))
       .filter(row => Number.isFinite(row.score) && row.score >= threshold)
       .sort((a, b) => b.score - a.score)
       .map(row => row.id)
@@ -469,8 +694,10 @@ export class SemanticIndex {
       for (const c of missingInMem) {
         const vec = cached.get(c.id)
         if (vec === undefined || (this.dimension !== undefined && this.dimension !== vec.length)) continue
-        this.dimension = vec.length
-        this.entries.set(c.id, { revision: c.revision, fingerprint, vector: vec, persisted: true })
+        const unit = normalizeUnitFloat32Vector(vec)
+        if (unit === undefined) continue
+        this.dimension = unit.length
+        this.entries.set(c.id, { revision: c.revision, fingerprint, vector: unit, persisted: true })
       }
     }
     const toEmbed = liveCandidates.filter((c) => {
@@ -498,23 +725,33 @@ export class SemanticIndex {
         break
       }
       if (!active() || vectors.length !== slice.length) break
-      const accepted: { id: string; revision: string; vector: number[] }[] = []
+      const accepted: { id: string; revision: string; rawVector: number[]; unit: Float32Array }[] = []
       for (const [idx, c] of slice.entries()) {
         const vec = vectors[idx]
-        if (vec === undefined || !validVector(vec) || !isCurrent(c.id, c.revision)) continue
-        if (this.dimension !== undefined && this.dimension !== vec.length) {
+        const unit = vec === undefined ? undefined : normalizeUnitFloat32Vector(vec)
+        if (vec === undefined || unit === undefined || !isCurrent(c.id, c.revision)) continue
+        if (this.dimension !== undefined && this.dimension !== unit.length) {
           this.clear()
           this.fingerprint = fingerprint
           this.cache?.resetModel(fingerprint)
           return warmed
         }
-        this.dimension = vec.length
-        accepted.push({ id: c.id, revision: c.revision, vector: [...vec] })
+        this.dimension = unit.length
+        accepted.push({ id: c.id, revision: c.revision, rawVector: [...vec], unit })
       }
       if (accepted.length > 0) {
-        const persisted = this.cache?.saveEmbeddings(accepted, fingerprint) ?? false
+        const persisted = this.cache?.saveEmbeddings(
+          accepted.map(({ id, revision, rawVector }) => ({ id, revision, vector: rawVector })),
+          fingerprint,
+        ) ?? false
         for (const item of accepted) {
-          this.entries.set(item.id, { revision: item.revision, fingerprint, vector: item.vector, persisted })
+          this.entries.set(item.id, {
+            revision: item.revision,
+            fingerprint,
+            vector: item.unit,
+            persisted,
+            ...(!persisted && this.cache !== undefined ? { rawVector: item.rawVector } : {}),
+          })
         }
         warmed += accepted.length
       }
@@ -540,6 +777,8 @@ export class SemanticIndex {
   clear(): void {
     this.generation++
     this.entries.clear()
+    this.queryCache.clear()
+    this.inFlightQueries.clear()
     for (const pending of this.pending.values()) for (const item of pending) item.valid = false
     this.pending.clear()
     this.fingerprint = undefined
