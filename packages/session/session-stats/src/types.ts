@@ -38,9 +38,33 @@ export interface SessionStatsProjection {
   decodeTokens: number
 }
 
+/**
+ * Whole-log harness efficiency and context-savings figures folded from the
+ * durable session log. Counts stay monotonic across paging and compaction,
+ * while tool deferral reflects the latest `request/header` snapshot.
+ */
+export interface SessionEfficiencyProjection {
+  /** Cumulative heuristic tokens shadowed by model-free tool-result pruning and deduplication (`compaction/prune`). */
+  prunedTokens: number
+  /** Number of model-free `compaction/prune` replacements landed in this session. */
+  prunedCount: number
+  /** Cumulative heuristic tokens shadowed by summary compactions (`compaction/summary`). */
+  compactedTokens: number
+  /** Number of summary compactions (`compaction/summary`) landed in this session. */
+  compactionCount: number
+  /** Cumulative input-image occurrences offloaded to durable placeholders (`image/offload`). */
+  offloadedImages: number
+  /** Deferred tools (`deferLoading: true`) advertised in the latest `request/header` snapshot. */
+  deferredTools: number
+  /** Total tools advertised in the latest `request/header` snapshot. */
+  totalTools: number
+}
+
 declare module '@deepseek-ai/dsh-session-projection/types' {
   interface SessionProjectionMap {
     /** Whole-log turn/step counts and wall times; see {@link SessionStatsProjection}. */
     sessionStats: SessionStatsProjection
+    /** Whole-log harness efficiency and savings counters; see {@link SessionEfficiencyProjection}. */
+    sessionEfficiency: SessionEfficiencyProjection
   }
 }

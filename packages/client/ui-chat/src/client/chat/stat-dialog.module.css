@@ -93,3 +93,106 @@
   color: var(--dsw-alias-label-tertiary);
   white-space: nowrap;
 }
+
+/* Inline KV-Cache hit meter directly inside <dd> (valid WHATWG <dl> model):
+   row-reverse keeps DOM text order ("Cache hit90%") while placing the native
+   <progress> bar cleanly left of the flush-right tabular percentage reading. */
+.details .cacheMeterValue {
+  display: flex;
+  flex-direction: row-reverse;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.details .cacheMeterValue[data-cache-tier='high'] {
+  color: var(--dsw-alias-state-success-primary);
+}
+
+.details .cacheMeterValue[data-cache-tier='warming'] {
+  color: var(--dsw-alias-state-warn-label);
+}
+
+.details .cacheMeterValue[data-cache-tier='cold'] {
+  color: var(--dsw-alias-label-secondary);
+}
+
+/* Native <progress> styling: appearance: none, border: 0 solid, overflow: clip,
+   and separate browser-prefixed fill pseudo-elements (never grouped). */
+.cacheBar {
+  --cache-bar-fill: var(--dsw-alias-label-caption);
+  appearance: none;
+  display: block;
+  flex: 0 1 88px;
+  inline-size: 88px;
+  min-inline-size: 48px;
+  block-size: 5px;
+  border: 0 solid;
+  border-radius: 999px;
+  overflow: clip;
+  background: color-mix(in srgb, var(--dsw-alias-label-primary) 10%, transparent);
+}
+
+.cacheBar[data-cache-tier='high'] {
+  --cache-bar-fill: var(--dsw-alias-state-success-primary);
+}
+
+.cacheBar[data-cache-tier='warming'] {
+  --cache-bar-fill: var(--dsw-alias-state-warn-primary);
+}
+
+.cacheBar[data-cache-tier='cold'] {
+  --cache-bar-fill: var(--dsw-alias-label-caption);
+}
+
+.cacheBar::-webkit-progress-bar {
+  background: transparent;
+}
+
+.cacheBar::-webkit-progress-value {
+  background: var(--cache-bar-fill);
+  border-radius: 999px;
+  transition: inline-size 0.3s ease-out;
+}
+
+.cacheBar::-moz-progress-bar {
+  background: var(--cache-bar-fill);
+  border-radius: 999px;
+  transition: inline-size 0.3s ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cacheBar::-webkit-progress-value {
+    transition: none;
+  }
+
+  .cacheBar::-moz-progress-bar {
+    transition: none;
+  }
+}
+
+.sectionRule {
+  margin: 14px 0 10px;
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+}
+
+.sectionHeading {
+  margin: 0 0 8px;
+  color: var(--dsw-alias-label-primary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+}
+
+/* Scoped inside .details so specificity (0,2,0) cleanly wins over .details dd (0,1,1). */
+.details .savingAccent {
+  color: var(--dsw-alias-state-success-primary);
+  font-weight: 500;
+}
+
+.subNote {
+  color: var(--dsw-alias-label-tertiary);
+  font-weight: 400;
+}

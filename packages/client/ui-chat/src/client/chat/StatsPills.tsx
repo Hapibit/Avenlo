@@ -17,6 +17,7 @@ import type { ChatSnapshot } from '../contract/snapshot.ts'
 import { formatTokensPerSecond } from './message-chrome.ts'
 import { assistantStepReading } from '../contract/turn-metrics.ts'
 import { formatCacheHitPercent, formatExactTokens, formatTokens } from './token-format.ts'
+import { computeSessionEfficiencySummary } from './efficiency-metrics.ts'
 import { MEASURE_STYLE, useStatDialog } from './stat-dialog.ts'
 import css from './StatsPills.module.css'
 import dialogCss from './stat-dialog.module.css'
@@ -284,9 +285,11 @@ export const ActivityPill = memo(function ActivityPill({ useChat, useProjection,
 export const UsagePill = memo(function UsagePill({ useProjection, usePerformanceUsage, t }: StatPillProps) {
   const mode = usePerformanceUsage(value => value)
   const usage = useProjection('tokenUsage')
+  const efficiency = useProjection('sessionEfficiency')
   // Gated on actual token activity: a session whose steps all settled without
   // billing (e.g. every request failed) shows no usage pill.
   if (usage === undefined || (billedInputTokens(usage) === 0 && usage.outputTokens === 0)) return null
+  const promptTokens = billedInputTokens(usage)
   const cacheHit = cacheHitPercent(usage)
   const cacheHitText = cacheHit !== null ? t('stats.cacheHit', { percent: cacheHit }) : null
   const icon = <IconDatabaseOutlineRegular />
@@ -294,8 +297,12 @@ export const UsagePill = memo(function UsagePill({ useProjection, usePerformance
     return cacheHitText === null ? null : <PlainPill stat="usage" icon={icon} label={cacheHitText} />
   }
   // Same aggregate as the Turn pill's totalTokens: every prompt-side billing bucket plus output.
-  const total = billedInputTokens(usage) + usage.outputTokens
+  const total = promptTokens + usage.outputTokens
   const totalText = t('message.turnUsage.count', { count: formatTokens(total, t) })
+  const summary = computeSessionEfficiencySummary(efficiency, usage.cacheReadTokens, promptTokens)
+  const compactTrimmed = summary.contextTrimmedTokens > 0
+    ? t('message.turnUsage.count', { count: formatTokens(summary.contextTrimmedTokens, t) })
+    : null
   return (
     <DialogPill
       stat="usage"
@@ -314,7 +321,16 @@ export const UsagePill = memo(function UsagePill({ useProjection, usePerformance
         {cacheHit !== null && (
           <>
             <dt>{t('message.turnUsage.cacheHit')}</dt>
-            <dd>{`${cacheHit}%`}</dd>
+            <dd className={dialogCss.cacheMeterValue} data-cache-meter data-cache-tier={summary.cacheTier}>
+              <span>{`${cacheHit}%`}</span>
+              <progress
+                className={dialogCss.cacheBar}
+                value={Math.max(0, Math.min(usage.cacheReadTokens, promptTokens))}
+                max={promptTokens}
+                aria-label={t('stats.dialog.cacheHitMeterLabel', { percent: cacheHit })}
+                data-cache-tier={summary.cacheTier}
+              />
+            </dd>
           </>
         )}
         <dt>{t('message.turnUsage.input')}</dt>
@@ -330,6 +346,52 @@ export const UsagePill = memo(function UsagePill({ useProjection, usePerformance
         <dt>{t('message.turnUsage.output')}</dt>
         <dd>{exactCount(usage.outputTokens, t)}</dd>
       </dl>
+      {summary.hasEfficiencyRows && (
+        <section data-session-stats-efficiency aria-label={t('stats.dialog.efficiencyTitle')}>
+          <div className={dialogCss.sectionRule} aria-hidden />
+          <p className={dialogCss.sectionHeading}>{t('stats.dialog.efficiencyTitle')}</p>
+          <dl className={dialogCss.details}>
+            {summary.estimatedInputSavedPercent !== null && (
+              <>
+                <dt>{t('stats.dialog.estInputSaved')}</dt>
+                <dd className={dialogCss.savingAccent}>
+                  {t('stats.dialog.estInputSavedValue', { percent: summary.estimatedInputSavedPercent })}
+                </dd>
+              </>
+            )}
+            {compactTrimmed !== null && (
+              <>
+                <dt>{t('stats.dialog.contextTrimmed')}</dt>
+                <dd>
+                  {compactTrimmed}
+                  {summary.contextTrimmedOps > 0 && (
+                    <span className={dialogCss.subNote}>
+                      {t('stats.dialog.contextTrimmedOps', { count: summary.contextTrimmedOps })}
+                    </span>
+                  )}
+                </dd>
+              </>
+            )}
+            {summary.offloadedImages > 0 && (
+              <>
+                <dt>{t('stats.dialog.imagesOffloaded')}</dt>
+                <dd>{t('stats.dialog.imagesOffloadedValue', { count: summary.offloadedImages })}</dd>
+              </>
+            )}
+            {summary.deferredTools > 0 && (
+              <>
+                <dt>{t('stats.dialog.deferredTools')}</dt>
+                <dd>
+                  {t('stats.dialog.deferredToolsValue', {
+                    deferred: summary.deferredTools,
+                    total: summary.totalTools,
+                  })}
+                </dd>
+              </>
+            )}
+          </dl>
+        </section>
+      )}
       {/* jscpd:ignore-end */}
     </DialogPill>
   )

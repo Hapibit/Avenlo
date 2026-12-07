@@ -5,6 +5,7 @@ import { IconDatabaseOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitive
 import type { TurnTokenUsage } from '../contract/chat-nodes.ts'
 import type { ChatViewSlotProps } from '../contract/slots.ts'
 import { formatCacheHitPercent, formatExactTokens, formatTokens } from './token-format.ts'
+import { resolveCacheHitTier } from './efficiency-metrics.ts'
 import { MEASURE_STYLE, useStatDialog } from './stat-dialog.ts'
 import css from './TurnUsagePanel.module.css'
 import dialogCss from './stat-dialog.module.css'
@@ -31,9 +32,13 @@ function formatExactCount(value: number, t: ChatViewSlotProps['t']): string {
 export function TurnUsagePanel({ usage, t }: TurnUsagePanelProps) {
   const { open, setOpen, rootRef, panelRef, pos } = useStatDialog()
 
+  const promptTokens = Math.max(0, usage.totalTokens - usage.outputTokens)
   const cacheHit = usage.cacheReadTokens === undefined
     ? null
-    : formatCacheHitPercent(usage.cacheReadTokens, usage.totalTokens - usage.outputTokens, 1)
+    : formatCacheHitPercent(usage.cacheReadTokens, promptTokens, 1)
+  const cacheTier = usage.cacheReadTokens === undefined
+    ? 'cold'
+    : resolveCacheHitTier(usage.cacheReadTokens, promptTokens)
   const total = formatCompactCount(usage.totalTokens, t)
   const routes = usage.routes?.map(route => `${route.provider}/${route.model}`).join(', ') ?? ''
 
@@ -72,10 +77,19 @@ export function TurnUsagePanel({ usage, t }: TurnUsagePanelProps) {
                 <dd className={dialogCss.route}>{routes}</dd>
               </>
             )}
-            {cacheHit !== null && (
+            {cacheHit !== null && usage.cacheReadTokens !== undefined && (
               <>
                 <dt>{t('message.turnUsage.cacheHit')}</dt>
-                <dd>{`${cacheHit}%`}</dd>
+                <dd className={dialogCss.cacheMeterValue} data-cache-meter data-cache-tier={cacheTier}>
+                  <span>{`${cacheHit}%`}</span>
+                  <progress
+                    className={dialogCss.cacheBar}
+                    value={Math.max(0, Math.min(usage.cacheReadTokens, promptTokens))}
+                    max={promptTokens}
+                    aria-label={t('stats.dialog.cacheHitMeterLabel', { percent: cacheHit })}
+                    data-cache-tier={cacheTier}
+                  />
+                </dd>
               </>
             )}
             <dt>{t('message.turnUsage.input')}</dt>
