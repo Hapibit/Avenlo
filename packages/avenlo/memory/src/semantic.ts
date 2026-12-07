@@ -153,6 +153,7 @@ async function runAbortably<T>(work: (signal: AbortSignal) => Promise<T>, signal
   signal.addEventListener('abort', onAbort, { once: true })
   try {
     const pending = (async () => { signal.throwIfAborted(); return work(signal) })()
+    void pending.catch(() => undefined)
     return await Promise.race([pending, cancelled.promise])
   } finally {
     signal.removeEventListener('abort', onAbort)
@@ -228,7 +229,7 @@ export class SemanticIndex {
       }
       const promise = (async (): Promise<Float32Array | undefined> => {
         try {
-          const raw = await fetchRaw(controller.signal)
+          const raw = await runAbortably(fetchRaw, controller.signal)
           const unit = normalizeUnitFloat32Vector(raw)
           if (
             unit !== undefined
@@ -266,7 +267,9 @@ export class SemanticIndex {
           if (this.inFlightQueries.get(activeFlight.key) === activeFlight) {
             this.inFlightQueries.delete(activeFlight.key)
           }
-          activeFlight.controller.abort(abortReason)
+          if (!activeFlight.controller.signal.aborted) {
+            activeFlight.controller.abort(abortReason)
+          }
         }
       }
       const onAbort = (): void => {
@@ -593,6 +596,7 @@ export class SemanticIndex {
       queryUnit = await this.resolveQueryVector(fingerprint, query, generation, fetchQuery, signal)
     } catch (error) {
       signal.throwIfAborted()
+      if (!active()) return keyword('index-incomplete')
       if (isAbortError(error)) throw new DOMException('Embedding canceled', 'AbortError')
       return keyword('embedding-failed')
     }
@@ -773,16 +777,22 @@ export class SemanticIndex {
     this.pending.delete(id)
   }
 
-  /** 丢弃全部派生向量并使所有正在等待的旧结果失效。 */
+  /** 丢弃全部派生向量、主动中止所有在途独立查询控制器并使旧结果失效。 */
   clear(): void {
     this.generation++
     this.entries.clear()
     this.queryCache.clear()
-    this.inFlightQueries.clear()
     for (const pending of this.pending.values()) for (const item of pending) item.valid = false
     this.pending.clear()
     this.fingerprint = undefined
     this.dimension = undefined
+    const clearReason = new DOMException('Semantic index cleared', 'AbortError')
+    for (const flight of [...this.inFlightQueries.values()]) {
+      if (!flight.settled && !flight.controller.signal.aborted) {
+        flight.controller.abort(clearReason)
+      }
+    }
+    this.inFlightQueries.clear()
   }
 
   /** 关闭底层常驻 SQLite 向量缓存连接并清空内存索引。 */

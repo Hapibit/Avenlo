@@ -8,8 +8,93 @@ import type { DeepSeekFileId } from './file-id.ts'
 import { readReplay } from './replay.ts'
 import type { WireBlock, WireInput, WireMessage, WireRequest } from './wire-types.ts'
 
+/** Maximum raw image byte length cached in the WeakMap base64 encoder (20 MiB). */
+const MAX_CACHED_BASE64_IMAGE_BYTES = 20 * 1024 * 1024
+
+/** GC-safe per-Uint8Array base64 encoding cache for immutable inline request image bytes. */
+const base64ImageCache = new WeakMap<Uint8Array, string>()
+
 function unsupported(type: string): never {
   throw new LlmError(`DeepSeek Messages cannot represent ${type}`, 'UNSUPPORTED_CONTENT')
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const proto: unknown = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+function canonicalizePlainObject(
+  value: Record<string, unknown>,
+  ancestors: WeakSet<object>,
+): Record<string, unknown> {
+  if (ancestors.has(value)) return value
+  ancestors.add(value)
+  try {
+    const keys = Object.keys(value).sort()
+    const sorted: Record<string, unknown> = {}
+    for (const key of keys) {
+      const canonical = canonicalizeWireValueInner(value[key], ancestors)
+      if (key === '__proto__') {
+        Object.defineProperty(sorted, key, {
+          value: canonical,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        })
+      } else {
+        sorted[key] = canonical
+      }
+    }
+    return sorted
+  } finally {
+    ancestors.delete(value)
+  }
+}
+
+function canonicalizeWireValueInner(value: unknown, ancestors: WeakSet<object>): unknown {
+  if (Array.isArray(value)) {
+    if (ancestors.has(value)) return value
+    ancestors.add(value)
+    try {
+      return value.map(item => canonicalizeWireValueInner(item, ancestors))
+    } finally {
+      ancestors.delete(value)
+    }
+  }
+  if (isPlainObject(value)) {
+    return canonicalizePlainObject(value, ancestors)
+  }
+  return value
+}
+
+/**
+ * Recursively canonicalize a wire JSON value by sorting plain object keys
+ * lexicographically while preserving arrays, primitives, non-plain objects,
+ * and cyclic references safely without mutating the input.
+ * @param value - Value to canonicalize for deterministic JSON serialization.
+ * @returns A canonicalized copy for plain objects and arrays, or the original value otherwise.
+ */
+export function canonicalizeWireValue(value: unknown): unknown {
+  return canonicalizeWireValueInner(value, new WeakSet())
+}
+
+/**
+ * Encode immutable inline image bytes to RFC 4648 base64, memoizing the result
+ * in a WeakMap keyed by the `Uint8Array` instance up to 20 MiB so repeated
+ * multi-turn serialization avoids re-encoding and re-allocating.
+ * @param data - Immutable encoded image bytes.
+ * @returns Base64-encoded image string.
+ */
+export function encodeImageBase64Cached(data: Uint8Array): string {
+  if (data.byteLength > MAX_CACHED_BASE64_IMAGE_BYTES) {
+    return Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('base64')
+  }
+  const cached = base64ImageCache.get(data)
+  if (cached !== undefined) return cached
+  const encoded = Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('base64')
+  base64ImageCache.set(data, encoded)
+  return encoded
 }
 
 /** Historical arguments that Messages cannot represent use empty input; durable content stays unchanged. */
@@ -18,8 +103,8 @@ function toolInput(raw: string): Record<string, unknown> {
   try { value = JSON.parse(raw) } catch (_invalidToolHistoryJson) {
     return {}
   }
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? value as Record<string, unknown>
+  return isPlainObject(value)
+    ? canonicalizePlainObject(value, new WeakSet())
     : {}
 }
 
@@ -73,7 +158,7 @@ export function serialize(
     return [
       { type: 'text', text: requestImageHandleText(block.attachment, version, access(block.attachment)) },
       fileId === undefined
-        ? { type: 'image', source: { type: 'base64', media_type: version.mediaType, data: Buffer.from(version.data).toString('base64') } }
+        ? { type: 'image', source: { type: 'base64', media_type: version.mediaType, data: encodeImageBase64Cached(version.data) } }
         : { type: 'image', source: { type: 'file', file_id: fileId } },
     ]
   })
@@ -163,7 +248,9 @@ export function serialize(
       tools: options.tools.map(tool => ({
         name: tool.name,
         description: tool.description,
-        input_schema: tool.parameters,
+        input_schema: isPlainObject(tool.parameters)
+          ? canonicalizePlainObject(tool.parameters, new WeakSet())
+          : tool.parameters,
         ...tool.deferLoading === true ? { defer_loading: true as const } : {},
       })),
     },

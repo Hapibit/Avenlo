@@ -4,11 +4,13 @@
  * @module @deepseek-ai/dsh-compaction-tool-result-pruner
  */
 
+import { createHash } from 'node:crypto'
 import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { freezeMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
-import type { Session, SessionEvent, SessionSeq, ToolResultMessage } from '@deepseek-ai/dsh-session'
+import { SessionSeq } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, ToolResultMessage } from '@deepseek-ai/dsh-session'
 // Type-only: the `compaction/*` SessionEventMap merges (the shadow-price event).
 import type {} from '@deepseek-ai/dsh-compaction'
 // Type-only: the `ctx.tokenMeter` Context merge for the declared injection.
@@ -19,9 +21,11 @@ import {
   PRUNE_MARKER,
   resolveAgedPruneOptions,
   resolveConfig,
+  resolveDuplicatePruneOptions,
 } from './config.ts'
 import type {
   AgedPruneOptions,
+  DuplicatePruneOptions,
   PrunedEntry,
   PruneResult,
   ResolvedConfig,
@@ -32,16 +36,20 @@ export {
   AGED_PRUNE_DEFAULTS,
   codePointLength,
   DEFAULTS,
+  DUPLICATE_PRUNE_DEFAULTS,
   PRUNE_MARKER,
   resolveAgedPruneOptions,
   resolveConfig,
+  resolveDuplicatePruneOptions,
 } from './config.ts'
 export type {
   AgedPruneOptions,
+  DuplicatePruneOptions,
   PrunedEntry,
   PruneResult,
   ResolvedAgedPruneOptions,
   ResolvedConfig,
+  ResolvedDuplicatePruneOptions,
   ToolResultPruneConfig,
 } from './types.ts'
 
@@ -54,6 +62,32 @@ declare module '@deepseek-ai/cordis' {
 interface SnapshotCandidate {
   readonly seq: SessionSeq
   readonly event: SessionEvent<'tool/result'>
+}
+
+interface DuplicateCandidate {
+  readonly surfaceIdx: number
+  readonly seq: SessionSeq
+  readonly event: SessionEvent<'tool/result'>
+  readonly original: ToolResultMessage
+  readonly toolName: string
+  readonly charsBefore: number
+}
+
+const DUPLICATE_NOTICE_PREFIX = '[Duplicate output of '
+const DUPLICATE_NOTICE_SUFFIX = ' chars) omitted — identical content appears verbatim later in this conversation]'
+
+function formatDuplicateNotice(toolName: string, charsBefore: number): string {
+  return `${DUPLICATE_NOTICE_PREFIX}${toolName} (${charsBefore}${DUPLICATE_NOTICE_SUFFIX}`
+}
+
+function isDuplicateOmissionNotice(text: string): boolean {
+  if (!text.startsWith(DUPLICATE_NOTICE_PREFIX) || !text.endsWith(DUPLICATE_NOTICE_SUFFIX)) {
+    return false
+  }
+  const inner = text.slice(DUPLICATE_NOTICE_PREFIX.length, text.length - DUPLICATE_NOTICE_SUFFIX.length)
+  const openParen = inner.lastIndexOf(' (')
+  if (openParen <= 0) return false
+  return /^[1-9]\d*$/.test(inner.slice(openParen + 2))
 }
 
 /** Explicit whitelist of user-authored / user-scheduled turn origins that open a user turn. */
@@ -204,6 +238,154 @@ export class ToolResultPruner extends Service {
     })
   }
 
+  /**
+   * Losslessly deduplicate identical text-only non-error tool results on the
+   * current surface. Whenever two or more eligible surface nodes come from the
+   * same tool and contain byte-identical concatenated text of at least
+   * `minDuplicateChars` Unicode code points, the latest occurrence is retained
+   * 100% verbatim while every older identical occurrence is replaced via the
+   * replay-safe `compaction/prune` shadow-price + `surfaceOp: replace` protocol
+   * whenever the omission notice strictly reduces character count.
+   * @param session - session whose current surface is inspected and rewritten.
+   * @param options - optional overrides for the minimum duplicate code-point threshold.
+   * @returns landed replacements in surface order and aggregate Unicode-code-point savings.
+   */
+  deduplicateRepeatedToolResults(
+    session: Session,
+    options: DuplicatePruneOptions = {},
+  ): PruneResult {
+    const resolved = resolveDuplicatePruneOptions(options)
+    const surfaceNodes = [...session.surface.nodes]
+    const toolNameByCallId = new Map<string, string>()
+    let scannedFullLog = false
+
+    const populateToolNamesFromLog = (): void => {
+      if (scannedFullLog) return
+      scannedFullLog = true
+      for (let rawSeq = 0; rawSeq < session.seq; rawSeq += 1) {
+        // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
+        const logEvent = session.eventAt(SessionSeq(rawSeq))
+        /* v8 ignore next -- seqs in [0, session.seq) are contiguous log entries. */
+        if (logEvent === undefined) continue
+        if (logEvent.type === 'tool/call') {
+          if (logEvent.data.name.length > 0 && !toolNameByCallId.has(logEvent.data.callId)) {
+            toolNameByCallId.set(logEvent.data.callId, logEvent.data.name)
+          }
+        } else if (logEvent.type === 'assistant/message') {
+          for (const block of logEvent.data.message.content) {
+            if (block.type === 'tool-call' && block.name.length > 0 && !toolNameByCallId.has(block.id)) {
+              toolNameByCallId.set(block.id, block.name)
+            }
+          }
+        }
+      }
+    }
+
+    const resolveToolName = (event: SessionEvent<'tool/result'>): string | undefined => {
+      const callId = event.data.message.source.callId
+      const fromSurface = toolNameByCallId.get(callId)
+      if (fromSurface !== undefined) return fromSurface
+      populateToolNamesFromLog()
+      return toolNameByCallId.get(callId)
+    }
+
+    const groups = new Map<string, DuplicateCandidate[]>()
+    for (let surfaceIdx = 0; surfaceIdx < surfaceNodes.length; surfaceIdx += 1) {
+      const seq = surfaceNodes[surfaceIdx]
+      /* v8 ignore next -- index bounded by surfaceNodes.length. */
+      if (seq === undefined) continue
+      // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
+      const event = session.eventAt(seq)
+      /* v8 ignore next -- surface seqs are validated contiguous log references. */
+      if (event === undefined) continue
+
+      if (event.type === 'assistant/message') {
+        for (const block of event.data.message.content) {
+          if (block.type === 'tool-call' && block.name.length > 0) {
+            toolNameByCallId.set(block.id, block.name)
+          }
+        }
+        continue
+      }
+      if (event.type !== 'tool/result') continue
+      if (event.data.message.isError === true) continue
+
+      const derived = session.deriveEventMessage(event)
+      /* v8 ignore next -- tool/result surface events derive tool-role messages. */
+      if (derived?.role !== 'tool') continue
+      if (derived.isError === true) continue
+      if (derived.content.length === 0 || !derived.content.every(block => block.type === 'text')) {
+        continue
+      }
+
+      let concatenated = ''
+      for (const block of derived.content) {
+        concatenated += block.text
+      }
+      if (isDuplicateOmissionNotice(concatenated)) continue
+
+      const charsBefore = this.measureContent(derived.content)
+      if (charsBefore < resolved.minDuplicateChars) continue
+
+      const toolName = resolveToolName(event)
+      if (toolName === undefined || toolName.length === 0) continue
+
+      const contentHash = createHash('sha256').update(concatenated, 'utf8').digest('hex')
+      const fingerprint = `${toolName}\u0000${contentHash}`
+      const candidate: DuplicateCandidate = {
+        surfaceIdx,
+        seq,
+        event,
+        original: derived,
+        toolName,
+        charsBefore,
+      }
+      const bucket = groups.get(fingerprint)
+      if (bucket === undefined) {
+        groups.set(fingerprint, [candidate])
+      } else {
+        bucket.push(candidate)
+      }
+    }
+
+    const olderDuplicates: DuplicateCandidate[] = []
+    for (const bucket of groups.values()) {
+      if (bucket.length < 2) continue
+      for (let i = 0; i < bucket.length - 1; i += 1) {
+        const entry = bucket[i]
+        /* v8 ignore next -- index bounded by bucket.length - 1. */
+        if (entry !== undefined) olderDuplicates.push(entry)
+      }
+    }
+
+    if (olderDuplicates.length === 0) {
+      return { pruned: [], charsRemoved: 0 }
+    }
+
+    olderDuplicates.sort((a, b) => a.surfaceIdx - b.surfaceIdx)
+
+    const pruned: PrunedEntry[] = []
+    let charsRemoved = 0
+    for (const candidate of olderDuplicates) {
+      const noticeText = formatDuplicateNotice(candidate.toolName, candidate.charsBefore)
+      const charsAfter = codePointLength(noticeText)
+      if (charsAfter >= candidate.charsBefore) continue
+      const entry = this._commitReplacement(
+        session,
+        candidate.seq,
+        candidate.event,
+        candidate.original,
+        [{ type: 'text', text: noticeText }],
+        candidate.charsBefore,
+        charsAfter,
+      )
+      pruned.push(entry)
+      charsRemoved += candidate.charsBefore - charsAfter
+    }
+
+    return { pruned, charsRemoved }
+  }
+
   /** Replace an over-budget text middle using explicit code-point budgets. */
   private _pruneContentWithBudget(
     blocks: readonly ContentBlock[],
@@ -263,35 +445,56 @@ export class ToolResultPruner extends Service {
       if (content === null) continue
       const charsBefore = this.measureContent(original.content)
       const charsAfter = this.measureContent(content)
-      const message = freezeMessage<ToolResultMessage>({
-        ...original,
+      pruned.push(this._commitReplacement(
+        session,
+        seq,
+        event,
+        original,
         content,
-      })
-      // Shadow-price protocol: the metering event and its replacement are
-      // appended synchronously adjacent, so pure consumers subtract the
-      // shadowed node's heuristic price without retaining per-node state.
-      session.append('compaction/prune', {
-        shadowedRange: { start: seq, end: seq },
-        shadowedSeqs: [seq],
-        shadowedTokenCount: this.ctx.tokenMeter.estimateMessage(original),
-      })
-      const replacement = session.append('tool/result', {
-        ...event.data,
-        message,
-      }, {
-        surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq },
-        sourceEventSeqs: [seq],
-      })
-      pruned.push({
-        originalSeq: seq,
-        replacementSeq: replacement.seq,
-        callId: event.data.message.source.callId,
         charsBefore,
         charsAfter,
-      })
+      ))
       charsRemoved += charsBefore - charsAfter
     }
     return { pruned, charsRemoved }
+  }
+
+  /** Commit one shadow-priced in-place `tool/result` surface replacement. */
+  private _commitReplacement(
+    session: Session,
+    seq: SessionSeq,
+    event: SessionEvent<'tool/result'>,
+    original: ToolResultMessage,
+    content: ContentBlock[],
+    charsBefore: number,
+    charsAfter: number,
+  ): PrunedEntry {
+    const message = freezeMessage<ToolResultMessage>({
+      ...original,
+      content,
+    })
+    // Shadow-price protocol: the metering event and its replacement are
+    // appended synchronously adjacent, so pure consumers subtract the
+    // shadowed node's heuristic price without retaining per-node state.
+    session.append('compaction/prune', {
+      shadowedRange: { start: seq, end: seq },
+      shadowedSeqs: [seq],
+      shadowedTokenCount: this.ctx.tokenMeter.estimateMessage(original),
+    })
+    const replacement = session.append('tool/result', {
+      ...event.data,
+      message,
+    }, {
+      surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq },
+      sourceEventSeqs: [seq],
+    })
+    return {
+      originalSeq: seq,
+      replacementSeq: replacement.seq,
+      callId: event.data.message.source.callId,
+      charsBefore,
+      charsAfter,
+    }
   }
 }
 

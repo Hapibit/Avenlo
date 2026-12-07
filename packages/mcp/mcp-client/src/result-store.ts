@@ -9,6 +9,7 @@
  * @module @deepseek-ai/dsh-mcp-client
  */
 
+import { createHash } from 'node:crypto'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 
 /** Raw tool name reserved for the synthetic per-server spillover reader tool. */
@@ -119,9 +120,18 @@ interface StoredResultEntry {
   readonly rawText: string
   readonly totalChars: number
   readonly totalLines: number
-  readonly createdAt: number
+  readonly contentHash: string
+  createdAt: number
   /** Lazily split line array populated only when line slicing or query search runs. */
   lines?: readonly string[]
+}
+
+/** Compute an unambiguous SHA-256 content digest for `(toolName, text)` deduplication. */
+function contentDigest(toolName: string, text: string): string {
+  return createHash('sha256')
+    .update(`${String(toolName.length)}:${toolName}\0`)
+    .update(text)
+    .digest('hex')
 }
 
 /** Whether a UTF-16 code unit is a leading (high) surrogate. */
@@ -223,6 +233,7 @@ export class McpResultStore {
   private readonly ttlMs: number
   private readonly now: () => number
   private readonly entries = new Map<string, StoredResultEntry>()
+  private readonly idByContentHash = new Map<string, string>()
   private currentTotalChars = 0
   private nextId = 1
 
@@ -263,7 +274,9 @@ export class McpResultStore {
 
   /**
    * Store a raw MCP text payload under a short deterministic handle ID (`r1`, `r2`, ...).
-   * Evicts expired and least-recently-used entries to stay within capacity and char budgets.
+   * Deduplicates identical live `(toolName, rawText)` payloads by SHA-256 content digest,
+   * refreshing LRU recency and TTL on hit; otherwise evicts expired and least-recently-used
+   * entries to stay within capacity and char budgets.
    * @param rawText - Full text output to retain.
    * @param meta - Originating tool metadata.
    * @returns Handle ID plus exact character and line counts.
@@ -271,6 +284,22 @@ export class McpResultStore {
   save(rawText: string, meta: McpResultSaveMeta): McpResultSaved {
     this.pruneExpired()
     const storedText = rawText.length <= this.maxTotalChars ? rawText : safePrefix(rawText, this.maxTotalChars)
+    const contentHash = contentDigest(meta.toolName, storedText)
+
+    const existingId = this.idByContentHash.get(contentHash)
+    if (existingId !== undefined) {
+      const existing = this.entries.get(existingId)
+      if (existing !== undefined && existing.toolName === meta.toolName && existing.rawText === storedText) {
+        existing.createdAt = this.now()
+        this.entries.delete(existingId)
+        this.entries.set(existingId, existing)
+        return { id: existing.id, totalChars: existing.totalChars, totalLines: existing.totalLines }
+      }
+      if (existing === undefined) {
+        this.idByContentHash.delete(contentHash)
+      }
+    }
+
     const entryChars = storedText.length
 
     while (
@@ -291,9 +320,11 @@ export class McpResultStore {
       rawText: storedText,
       totalChars: entryChars,
       totalLines,
+      contentHash,
       createdAt: this.now(),
     }
     this.entries.set(id, entry)
+    this.idByContentHash.set(contentHash, id)
     this.currentTotalChars += entryChars
     return { id, totalChars: entryChars, totalLines }
   }
@@ -323,6 +354,7 @@ export class McpResultStore {
   /** Remove every stored spillover result immediately. */
   clear(): void {
     this.entries.clear()
+    this.idByContentHash.clear()
     this.currentTotalChars = 0
   }
 
@@ -355,11 +387,14 @@ export class McpResultStore {
     return entry
   }
 
-  /** Delete one entry and update the tracked total character count. */
+  /** Delete one entry and update the tracked total character count and hash index. */
   private deleteEntry(id: string): void {
     const existing = this.entries.get(id)
     if (existing === undefined) return
     this.entries.delete(id)
+    if (this.idByContentHash.get(existing.contentHash) === id) {
+      this.idByContentHash.delete(existing.contentHash)
+    }
     this.currentTotalChars = Math.max(0, this.currentTotalChars - existing.totalChars)
   }
 

@@ -13,7 +13,7 @@ import type { SummaryResult } from './summarizer.ts'
 /** Default idle retention in milliseconds for ready background pre-compaction summaries. */
 export const DEFAULT_PRECOMPACT_TTL_MS = 300_000
 
-/** Deterministic cache key identifying one immutable surface span and routed model target. */
+/** Deterministic cache key identifying one immutable surface span, routed model target, and tool catalog. */
 export interface PreCompactionKey {
   /** Inclusive first surface-node seq in the pre-compacted span. */
   readonly start: SessionSeq
@@ -25,6 +25,8 @@ export interface PreCompactionKey {
   readonly targetKey: string
   /** Deterministic SHA-256 hex digest over exact seqs, message roles/block types, and lengths in `[start, end]`. */
   readonly rangeDigest: string
+  /** Deterministic SHA-256 hex digest over the latest `request/header` tool catalog, or `'no-tools'` when absent. */
+  readonly toolsDigest: string
 }
 
 /** Options configuring {@link PreCompactionCache}. */
@@ -105,6 +107,53 @@ function messageSignature(message: Message): string {
   return `${message.role}:${blocks}`
 }
 
+function isUnknownRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function stableJsonStringify(value: unknown): string {
+  if (value === undefined) return 'undefined'
+  if (Array.isArray(value)) {
+    const items: readonly unknown[] = value
+    return `[${items.map(item => (item === undefined ? 'null' : stableJsonStringify(item))).join(',')}]`
+  }
+  if (isUnknownRecord(value)) {
+    const keys = Object.keys(value).sort()
+    const entries: string[] = []
+    for (const key of keys) {
+      const entryValue = value[key]
+      if (entryValue === undefined) continue
+      entries.push(`${JSON.stringify(key)}:${stableJsonStringify(entryValue)}`)
+    }
+    return `{${entries.join(',')}}`
+  }
+  return JSON.stringify(value)
+}
+
+/**
+ * Compute a fast deterministic digest over the latest durable `request/header`
+ * tool catalog (`name`, `description`, `parameters`, and `deferLoading`), or
+ * `'no-tools'` when no tools are configured.
+ * @param session - session supplying `requestHeader()`.
+ * @returns `'no-tools'` or a deterministic SHA-256 hex digest of the active tools.
+ */
+export function computeToolsDigest(session: Session): string {
+  const tools = session.requestHeader()?.tools
+  if (tools === undefined || tools.length === 0) return 'no-tools'
+  const hash = createHash('sha256')
+  for (const tool of tools) {
+    hash.update(JSON.stringify(tool.name))
+    hash.update('\u0000')
+    hash.update(JSON.stringify(tool.description))
+    hash.update('\u0000')
+    hash.update(tool.deferLoading === true ? '1' : '0')
+    hash.update('\u0000')
+    hash.update(stableJsonStringify(tool.parameters))
+    hash.update('\n')
+  }
+  return hash.digest('hex')
+}
+
 /**
  * Compute a fast deterministic digest over the exact seqs, message roles, block
  * types, and content lengths in `[start, end]` (plus any leading system head).
@@ -143,8 +192,8 @@ export function computeRangeDigest(
 }
 
 /**
- * Build an immutable {@link PreCompactionKey} for one validated surface span and route.
- * @param session - session supplying `replaceGeneration` and surface messages.
+ * Build an immutable {@link PreCompactionKey} for one validated surface span, route, and tool catalog.
+ * @param session - session supplying `replaceGeneration`, surface messages, and latest `requestHeader()`.
  * @param start - inclusive first surface-node seq.
  * @param end - inclusive last surface-node seq.
  * @param shadowedSeqs - exact surface seqs in `[start, end]`.
@@ -164,6 +213,7 @@ export function buildPreCompactionKey(
     replaceGeneration: session.surface.replaceGeneration,
     targetKey,
     rangeDigest: computeRangeDigest(session, shadowedSeqs),
+    toolsDigest: computeToolsDigest(session),
   })
 }
 
@@ -179,6 +229,7 @@ export function preCompactionKeysEqual(a: PreCompactionKey, b: PreCompactionKey)
     && a.replaceGeneration === b.replaceGeneration
     && a.targetKey === b.targetKey
     && a.rangeDigest === b.rangeDigest
+    && a.toolsDigest === b.toolsDigest
 }
 
 /**
@@ -389,8 +440,8 @@ export class PreCompactionCache {
 
   /**
    * Abort and discard the cached entry for `session` only when the surface
-   * replacement generation, routed target, span presence, or span digest has
-   * drifted since the entry was keyed.
+   * replacement generation, routed target, tool catalog digest, span presence,
+   * or span digest has drifted since the entry was keyed.
    * @param session - target session.
    * @param currentTargetKey - optional current `provider/model` route identifier.
    * @returns true if a superseded entry was invalidated.
@@ -404,6 +455,10 @@ export class PreCompactionCache {
       return true
     }
     if (currentTargetKey !== undefined && currentTargetKey !== entry.key.targetKey) {
+      this.invalidateEntry(session, entry)
+      return true
+    }
+    if (computeToolsDigest(session) !== entry.key.toolsDigest) {
       this.invalidateEntry(session, entry)
       return true
     }

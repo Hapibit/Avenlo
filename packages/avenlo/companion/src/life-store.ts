@@ -1,8 +1,8 @@
 /** 原件生活文件的单实例拥有者；默认只读打开，显式初始化及写入在锁内原子提交。 */
-import { mkdir, readFile, readdir } from 'node:fs/promises'
+import { mkdir, readdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
+import { readTextStatCached, writeUtf8IfChanged } from './json-io-cache.ts'
 import { withCompanionFileLock } from './storage-locks.ts'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { builtinDayPlan, builtinLifeSource, builtinSchedule, calendarDate, defaultLifeSettings, defaultSchedule, initializationDay, nextCalendarDay, normalizeDayPlanItems, periodKey } from './life.ts'
@@ -246,12 +246,8 @@ function parseDayPlan(value: unknown, expectedDate: string): DayPlan {
   }
 }
 async function read<T>(path: string, parse: (value: unknown) => T): Promise<T | undefined> {
-  let text: string
-  try { text = await readFile(path, 'utf8') }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
-    throw error
-  }
+  const text = await readTextStatCached(path)
+  if (text === undefined) return undefined
   try {
     const data: unknown = JSON.parse(text)
     return parse(data)
@@ -287,12 +283,12 @@ async function initializeLife(directory: string, now: number): Promise<void> {
       await mkdir(dirname(path), { recursive: true, mode: 0o700 })
       await withCompanionFileLock(path, async () => {
         if (await read(path, parse) !== undefined) return
-        await writeFileAtomic(path, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+        await writeUtf8IfChanged(path, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
       })
     }
     await seed(join(directory, 'schedule.json'), parseSchedule, builtinSchedule(now))
     for (const date of [day, tomorrow]) await seed(join(directory, 'dayplan', `${date}.json`), value => parseDayPlan(value, date), builtinDayPlan(date, now))
-    await writeFileAtomic(marker, `${JSON.stringify(defaultLifeSettings(), null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+    await writeUtf8IfChanged(marker, `${JSON.stringify(defaultLifeSettings(), null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
   })
 }
 
@@ -422,7 +418,7 @@ export class HomeLifeStore {
       const result = update(previous)
       if (result.write) {
         signal.throwIfAborted()
-        await writeFileAtomic(path, `${JSON.stringify(result.value, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+        await writeUtf8IfChanged(path, `${JSON.stringify(result.value, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
       }
       publish(result.value)
     }, { signal })

@@ -446,10 +446,13 @@
         headChars: 4096
         tailChars: 1024
 
-    # When an image-capable route rejects a request as over its image budget,
-    # replace the oldest images with placeholders on the surface and retry.
+    # Proactively offload aged images beyond the retention cap while protecting
+    # recent user turns, and reactively offload on IMAGE_OFFLOAD_REQUIRED.
     - id: image-offload
       name: '@deepseek-ai/dsh-compaction-image-offload'
+      config:
+        maxRetainedImages: 6
+        protectRecentUserTurns: 2
 
     - id: tool-todo
       name: '@deepseek-ai/dsh-tool-todo'

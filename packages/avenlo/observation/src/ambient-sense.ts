@@ -29,6 +29,12 @@ export const WATCH_MAD_STATIC_THRESHOLD = 0.06
 export const WATCH_MAD_CAPTURE_THRESHOLD = 0.12
 /** Maximum buffered watch keyframes held in volatile RAM. */
 export const WATCH_RING_CAPACITY = 2
+/** Consecutive static watch ticks before adaptive backoff doubles the watch poll interval. */
+export const WATCH_BACKOFF_STATIC_TICKS = 5
+/** Consecutive static watch ticks before adaptive backoff quadruples the watch poll interval. */
+export const WATCH_BACKOFF_DEEP_STATIC_TICKS = 10
+/** Minimum upper bound (in milliseconds) for adaptive watch poll backoff. */
+export const WATCH_BACKOFF_CAP_FLOOR_MS = 10_000
 
 const ROLLING_WINDOW_MS = 5 * 60_000
 const AFK_IDLE_THRESHOLD_MS = 5 * 60_000
@@ -201,6 +207,41 @@ export function computeLumaMadScore(previous: Uint8Array, next: Uint8Array): num
 }
 
 /**
+ * Compute the adaptive watch-tick poll delay in milliseconds based on pause state and consecutive static ticks.
+ * - Returns `baseIntervalMs` immediately when active (`consecutiveStaticTicks === 0` and `!paused`).
+ * - Backs off smoothly (`2x` after `>= 5` static frames, `4x` after `>= 10` static frames) and throttles
+ *   while paused (`dnd` / `blind` / locked), capped at `Math.max(baseIntervalMs * 4, 10_000)` ms.
+ * @param baseIntervalMs - Base watch-diff poll interval in milliseconds (`<= 0` disables polling).
+ * @param consecutiveStaticTicks - Count of consecutive static / no-change watch ticks.
+ * @param paused - Whether ambient sensing is currently paused (`dnd`, `blind`, meeting, or locked).
+ * @returns Effective delay in milliseconds until the next watch tick (`0` when `baseIntervalMs <= 0`).
+ */
+export function computeAdaptiveWatchDelayMs(
+  baseIntervalMs: number,
+  consecutiveStaticTicks: number,
+  paused: boolean,
+): number {
+  if (!Number.isFinite(baseIntervalMs) || baseIntervalMs <= 0) {
+    return 0
+  }
+  const base = baseIntervalMs >= 1 ? Math.trunc(baseIntervalMs) : baseIntervalMs
+  const cap = Math.max(base * 4, WATCH_BACKOFF_CAP_FLOOR_MS)
+  if (paused) {
+    return cap
+  }
+  const staticTicks = Number.isFinite(consecutiveStaticTicks) && consecutiveStaticTicks > 0
+    ? Math.trunc(consecutiveStaticTicks)
+    : 0
+  if (staticTicks < WATCH_BACKOFF_STATIC_TICKS) {
+    return base
+  }
+  if (staticTicks < WATCH_BACKOFF_DEEP_STATIC_TICKS) {
+    return Math.min(base * 2, cap)
+  }
+  return Math.min(base * 4, cap)
+}
+
+/**
  * Classify a raw foreground sample into a coarse, privacy-safe category and immediately discard raw window titles.
  * @param sample - Ephemeral foreground process, title, affinity, notification state, and idle duration.
  * @returns Sanitized category, pause flag, optional pause reason, and safe process family tag.
@@ -317,10 +358,15 @@ export class AmbientSenseMonitor implements DesktopPulseService {
   private disposed = false
   private categoryStartedAt: number
   private lastActiveCategory: AmbientActivityCategory | undefined
+  private lastForegroundPid: number | undefined
+  private lastForegroundCategory: AmbientActivityCategory | undefined
+  private lastForegroundProcessTag: string | undefined
+  private consecutiveStaticWatchTicks = 0
+  private scheduledWatchDelayMs = 0
   private previousThumb: { readonly target: string; readonly luma: Uint8Array } | undefined
   private snapshot: DesktopPulseSnapshot
   private senseTimer: ReturnType<typeof setInterval> | undefined
-  private watchTimer: ReturnType<typeof setInterval> | undefined
+  private watchTimer: ReturnType<typeof setTimeout> | undefined
   private inFlightSense: AbortController | undefined
   private inFlightSenseTask: Promise<DesktopPulseSnapshot> | undefined
   private inFlightWatch: AbortController | undefined
@@ -380,15 +426,63 @@ export class AmbientSenseMonitor implements DesktopPulseService {
     }
   }
 
+  private clearWatchTimer(): void {
+    if (this.watchTimer !== undefined) {
+      clearTimeout(this.watchTimer)
+      this.watchTimer = undefined
+    }
+    this.scheduledWatchDelayMs = 0
+  }
+
+  private scheduleWatchTimer(): void {
+    this.clearWatchTimer()
+    if (this.disposed || !this.enabled || this.panicSilent || this.watchPollIntervalMs <= 0) {
+      return
+    }
+    const delayMs = computeAdaptiveWatchDelayMs(
+      this.watchPollIntervalMs,
+      this.consecutiveStaticWatchTicks,
+      this.snapshot.paused,
+    )
+    if (delayMs <= 0) return
+    this.scheduledWatchDelayMs = delayMs
+    this.watchTimer = setTimeout(() => {
+      this.watchTimer = undefined
+      this.scheduledWatchDelayMs = 0
+      void this.runScheduledWatchTick()
+    }, delayMs)
+    this.watchTimer.unref()
+  }
+
+  private async runScheduledWatchTick(): Promise<void> {
+    if (!this.isSenseReady()) return
+    try {
+      await this.sampleWatchOnce()
+    } finally {
+      if (this.isSenseReady() && this.watchTimer === undefined) {
+        this.scheduleWatchTimer()
+      }
+    }
+  }
+
+  private resetWatchBackoffAndSnapTimer(): void {
+    this.consecutiveStaticWatchTicks = 0
+    if (this.disposed || !this.enabled || this.panicSilent || this.watchPollIntervalMs <= 0) {
+      return
+    }
+    const baseDelay = computeAdaptiveWatchDelayMs(this.watchPollIntervalMs, 0, this.snapshot.paused)
+    if (this.watchTimer !== undefined && this.scheduledWatchDelayMs !== baseDelay) {
+      this.scheduleWatchTimer()
+    }
+  }
+
   private stopTimersAndInFlight(reason: string): void {
     if (this.senseTimer !== undefined) {
       clearInterval(this.senseTimer)
       this.senseTimer = undefined
     }
-    if (this.watchTimer !== undefined) {
-      clearInterval(this.watchTimer)
-      this.watchTimer = undefined
-    }
+    this.clearWatchTimer()
+    this.consecutiveStaticWatchTicks = 0
     const senseAbort = this.inFlightSense
     this.inFlightSense = undefined
     senseAbort?.abort(new Error(reason))
@@ -406,10 +500,7 @@ export class AmbientSenseMonitor implements DesktopPulseService {
       this.senseTimer.unref()
     }
     if (this.watchTimer === undefined && this.watchPollIntervalMs > 0) {
-      this.watchTimer = setInterval(() => {
-        void this.sampleWatchOnce()
-      }, this.watchPollIntervalMs)
-      this.watchTimer.unref()
+      this.scheduleWatchTimer()
     }
   }
 
@@ -457,6 +548,21 @@ export class AmbientSenseMonitor implements DesktopPulseService {
     return this.enabled
   }
 
+  /**
+   * Return the current effective adaptive watch-tick poll delay in milliseconds (`0` when watch polling is inactive).
+   * @returns Effective adaptive watch delay in milliseconds.
+   */
+  currentWatchDelayMs(): number {
+    if (this.disposed || !this.enabled || this.panicSilent || this.watchPollIntervalMs <= 0) {
+      return 0
+    }
+    return computeAdaptiveWatchDelayMs(
+      this.watchPollIntervalMs,
+      this.consecutiveStaticWatchTicks,
+      this.snapshot.paused,
+    )
+  }
+
   /** @inheritdoc */
   setEnabled(enabled: boolean): DesktopPulseSnapshot {
     if (this.disposed) return this.snapshot
@@ -467,6 +573,9 @@ export class AmbientSenseMonitor implements DesktopPulseService {
       this.stopTimersAndInFlight('ambient sense disabled')
       this.transitions.length = 0
       this.lastActiveCategory = undefined
+      this.lastForegroundPid = undefined
+      this.lastForegroundCategory = undefined
+      this.lastForegroundProcessTag = undefined
       this.clearWatchRamBuffer()
       return this.emitIfChanged(this.buildDisabledSnapshot(nowMs, 'disabled'))
     }
@@ -474,6 +583,10 @@ export class AmbientSenseMonitor implements DesktopPulseService {
       return this.emitIfChanged(this.buildDisabledSnapshot(nowMs, 'panic-silent'))
     }
     this.categoryStartedAt = nowMs
+    this.consecutiveStaticWatchTicks = 0
+    this.lastForegroundPid = undefined
+    this.lastForegroundCategory = undefined
+    this.lastForegroundProcessTag = undefined
     const standby: DesktopPulseSnapshot = {
       enabled: true,
       category: 'other',
@@ -503,12 +616,19 @@ export class AmbientSenseMonitor implements DesktopPulseService {
       this.stopTimersAndInFlight('panic-silent engaged')
       this.transitions.length = 0
       this.lastActiveCategory = undefined
+      this.lastForegroundPid = undefined
+      this.lastForegroundCategory = undefined
+      this.lastForegroundProcessTag = undefined
       this.clearWatchRamBuffer()
       this.emitIfChanged(this.buildDisabledSnapshot(nowMs, 'panic-silent'))
       return
     }
     if (this.enabled) {
       this.categoryStartedAt = nowMs
+      this.consecutiveStaticWatchTicks = 0
+      this.lastForegroundPid = undefined
+      this.lastForegroundCategory = undefined
+      this.lastForegroundProcessTag = undefined
       this.startTimers()
       void this.sampleOnce()
     }
@@ -534,9 +654,13 @@ export class AmbientSenseMonitor implements DesktopPulseService {
     if (this.panicSilent) {
       return this.emitIfChanged(this.buildDisabledSnapshot(nowMs, 'panic-silent'))
     }
+    const wasPaused = this.snapshot.paused
     const classified = classifyForegroundSample(sample)
     if (classified.paused) {
       this.clearWatchRamBuffer()
+      this.lastForegroundPid = undefined
+      this.lastForegroundCategory = undefined
+      this.lastForegroundProcessTag = undefined
       const pausedSnapshot: DesktopPulseSnapshot = {
         enabled: true,
         category: classified.category,
@@ -548,8 +672,23 @@ export class AmbientSenseMonitor implements DesktopPulseService {
         ideTerminalPingPong5m: 0,
         sampledAt: nowMs,
       }
-      return this.emitIfChanged(pausedSnapshot)
+      const emitted = this.emitIfChanged(pausedSnapshot)
+      if (this.watchTimer !== undefined) {
+        const pausedDelay = computeAdaptiveWatchDelayMs(this.watchPollIntervalMs, this.consecutiveStaticWatchTicks, true)
+        if (this.scheduledWatchDelayMs !== pausedDelay) {
+          this.scheduleWatchTimer()
+        }
+      }
+      return emitted
     }
+
+    const foregroundChanged =
+      this.lastForegroundPid !== sample.pid
+      || this.lastForegroundCategory !== classified.category
+      || this.lastForegroundProcessTag !== classified.processTag
+    this.lastForegroundPid = sample.pid
+    this.lastForegroundCategory = classified.category
+    this.lastForegroundProcessTag = classified.processTag
 
     const cutoff = nowMs - ROLLING_WINDOW_MS
     while (this.transitions.length > 0 && (this.transitions[0]?.at ?? 0) < cutoff) {
@@ -600,7 +739,11 @@ export class AmbientSenseMonitor implements DesktopPulseService {
       ideTerminalPingPong5m: pingPong,
       sampledAt: nowMs,
     }
-    return this.emitIfChanged(next)
+    const emitted = this.emitIfChanged(next)
+    if (wasPaused || foregroundChanged) {
+      this.resetWatchBackoffAndSnapTimer()
+    }
+    return emitted
   }
 
   private isSenseReady(): boolean {
@@ -679,10 +822,12 @@ export class AmbientSenseMonitor implements DesktopPulseService {
       if (this.watchFrames.length > 0 || this.previousThumb !== undefined) {
         this.clearWatchRamBuffer()
       }
+      this.consecutiveStaticWatchTicks += 1
       return false
     }
     const backend = this.resolveBackend()
     if (backend.sampleWatchThumbnail === undefined) {
+      this.consecutiveStaticWatchTicks += 1
       return false
     }
     const ctrl = new AbortController()
@@ -711,8 +856,10 @@ export class AmbientSenseMonitor implements DesktopPulseService {
         luma: new Uint8Array(thumbSample.luma64x36),
       }
       if (mad < WATCH_MAD_STATIC_THRESHOLD) {
+        this.consecutiveStaticWatchTicks += 1
         return false
       }
+      this.resetWatchBackoffAndSnapTimer()
       if (prev !== undefined && mad < WATCH_MAD_CAPTURE_THRESHOLD) {
         return false
       }
@@ -780,6 +927,7 @@ export class AmbientSenseMonitor implements DesktopPulseService {
     if (!this.hasObserveConsent(sid, options.target)) {
       return []
     }
+    this.resetWatchBackoffAndSnapTimer()
     const existing = this.peekWatchFrames(trimmed, options.target)
     if (existing.length > 0) {
       return existing

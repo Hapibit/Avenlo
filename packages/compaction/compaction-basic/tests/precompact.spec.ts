@@ -3,6 +3,7 @@ import { Context } from '@deepseek-ai/cordis'
 import BasicCompactionEngine, {
   PreCompactionCache,
   buildPreCompactionKey,
+  computeToolsDigest,
   preCompactionKeysEqual,
 } from '@deepseek-ai/dsh-compaction-basic'
 import type { BasicCompactionConfig } from '@deepseek-ai/dsh-compaction-basic'
@@ -20,6 +21,7 @@ import LlmRuntime, {
   createUserMessage,
   type LlmResolvedModelInfo,
   type StreamChunk,
+  type ToolSchema,
 } from '@deepseek-ai/dsh-llm'
 import SessionStore, { Session, SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
@@ -123,7 +125,12 @@ function appendTurn(
   turn: number,
   userChars: number,
   assistantChars: number,
-  options: { readonly includeHeader?: boolean; readonly provider?: string; readonly model?: string } = {},
+  options: {
+    readonly includeHeader?: boolean
+    readonly provider?: string
+    readonly model?: string
+    readonly tools?: ToolSchema[]
+  } = {},
 ): void {
   const provider = options.provider ?? PROVIDER
   const model = options.model ?? MODEL
@@ -137,7 +144,10 @@ function appendTurn(
   }
   if (options.includeHeader === true || turn === 1) {
     session.append('request/header', {
-      header: { config: { provider, model } },
+      header: {
+        config: { provider, model },
+        ...options.tools === undefined ? {} : { tools: options.tools },
+      },
       reason: turn === 1 ? 'initial' : 'change',
     })
   }
@@ -170,9 +180,9 @@ function appendTurn(
  *   `keepFromIdx` lands on Turn 3's user message both before and after a moderate
  *   Turn 4 (~2_200 tokens) pushes total pressure above `8_000`.
  */
-function buildDualWatermarkSession(id: string): Session {
+function buildDualWatermarkSession(id: string, initialTools?: ToolSchema[]): Session {
   const session = Session.create(SessionId(id))
-  appendTurn(session, 1, 3_000, 3_000)
+  appendTurn(session, 1, 3_000, 3_000, initialTools === undefined ? {} : { tools: initialTools })
   appendTurn(session, 2, 3_000, 3_000)
   appendTurn(session, 3, 10_400, 1_600)
   session.append('turn/start', { turn: 4 })
@@ -184,7 +194,12 @@ function pushOverThreshold(
   session: Session,
   userChars: number,
   assistantChars: number,
-  options: { readonly includeHeader?: boolean; readonly provider?: string; readonly model?: string } = {},
+  options: {
+    readonly includeHeader?: boolean
+    readonly provider?: string
+    readonly model?: string
+    readonly tools?: ToolSchema[]
+  } = {},
 ): void {
   session.append('turn/end', { turn: 4, reason: { kind: 'completed' } })
   appendTurn(session, 5, userChars, assistantChars, options)
@@ -632,5 +647,108 @@ describe('Dual-watermark zero-stall async pre-compaction', () => {
       expect(cache.size).toBe(0)
     }, { timeout: 500 })
     expect(cache.hasMatching(session, key1)).toBe(false)
+  })
+
+  it('invalidates and aborts cached pre-compaction when request/header tools change under the same provider/model and replaceGeneration', async () => {
+    const { ctx } = createRuntime(10_000)
+    const engine = new DeferredCompactionEngine(ctx, {
+      auto: false,
+      headroomTokens: 0,
+      maxTokens: 2_048,
+      thresholdRatio: 0.8,
+      retainTokens: 2_800,
+      preCompactRatio: 0.72,
+    })
+
+    const initialTools: ToolSchema[] = [
+      {
+        name: 'read_file',
+        description: 'Read a file from disk',
+        parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+      },
+    ]
+    const updatedTools: ToolSchema[] = [
+      ...initialTools,
+      {
+        name: 'write_file',
+        description: 'Write a file to disk',
+        parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } } },
+        deferLoading: true,
+      },
+    ]
+
+    // 1. Key digest sensitivity: no-tools vs tool catalog vs description/parameter/deferLoading changes.
+    const emptySession = Session.create(SessionId('tools-digest-empty'))
+    expect(computeToolsDigest(emptySession)).toBe('no-tools')
+
+    const session = buildDualWatermarkSession('precompact-tools-drift', initialTools)
+    const nodes = session.surface.nodes.slice(1, 5)
+    const keyBefore = buildPreCompactionKey(session, nodes[0]!, nodes.at(-1)!, nodes, `${PROVIDER}/${MODEL}`)
+    expect(keyBefore.toolsDigest).not.toBe('no-tools')
+
+    // Start background pre-compaction under initialTools.
+    expect(await engine.compactIfNeeded(mockAgent(session), 'pressure', SIGNAL)).toBeNull()
+    expect(engine.calls).toHaveLength(1)
+    expect(engine.calls[0]?.input.tools).toEqual(initialTools)
+    const staleBgSignal = engine.calls[0]!.signal!
+    expect(staleBgSignal.aborted).toBe(false)
+
+    // Update header.tools under the EXACT SAME provider/model and replaceGeneration (0).
+    const genBefore = session.surface.replaceGeneration
+    pushOverThreshold(session, 4_400, 4_400, {
+      includeHeader: true,
+      provider: PROVIDER,
+      model: MODEL,
+      tools: updatedTools,
+    })
+    expect(session.surface.replaceGeneration).toBe(genBefore)
+
+    const keyAfter = buildPreCompactionKey(session, nodes[0]!, nodes.at(-1)!, nodes, `${PROVIDER}/${MODEL}`)
+    expect(keyAfter.toolsDigest).not.toBe(keyBefore.toolsDigest)
+    expect(preCompactionKeysEqual(keyBefore, keyAfter)).toBe(false)
+
+    // Crossing threshold MUST invalidate & abort the stale entry and run summarize() with updatedTools!
+    engine.autoResolve = true
+    engine.nextSummaryText = 'fresh summary with updated tools'
+    const result = await engine.compactIfNeeded(mockAgent(session), 'pressure', SIGNAL)
+    expect(staleBgSignal.aborted).toBe(true)
+    expect(engine.calls).toHaveLength(2)
+    expect(engine.calls[1]?.input.tools).toEqual(updatedTools)
+    expect(result?.summary).toEqual([{ type: 'text', text: 'fresh summary with updated tools' }])
+
+    // 2. Live session/event (request/header) and agent/status === 'idle' both abort on tool-catalog drift (e.g. deferLoading toggle).
+    engine.autoResolve = false
+    const liveSession = buildDualWatermarkSession('precompact-tools-live-event', initialTools)
+    const liveAgent = mockAgent(liveSession)
+    expect(await engine.compactIfNeeded(liveAgent, 'pressure', SIGNAL)).toBeNull()
+    expect(engine.calls).toHaveLength(3)
+    const liveBgSignal = engine.calls[2]!.signal!
+    expect(liveBgSignal.aborted).toBe(false)
+
+    const deferToggledTools: ToolSchema[] = [{
+      ...initialTools[0]!,
+      deferLoading: true,
+    }]
+    const headerEvent = liveSession.append('request/header', {
+      header: { config: { provider: PROVIDER, model: MODEL }, tools: deferToggledTools },
+      reason: 'change',
+    })
+    ctx.emit('session/event', liveSession, headerEvent)
+    expect(liveBgSignal.aborted).toBe(true)
+
+    // 3. Idle transition also aborts when tools changed without a session/event listener firing.
+    const idleSession = buildDualWatermarkSession('precompact-tools-idle', initialTools)
+    const idleAgent = mockAgent(idleSession)
+    expect(await engine.compactIfNeeded(idleAgent, 'pressure', SIGNAL)).toBeNull()
+    expect(engine.calls).toHaveLength(4)
+    const idleBgSignal = engine.calls[3]!.signal!
+    expect(idleBgSignal.aborted).toBe(false)
+
+    idleSession.append('request/header', {
+      header: { config: { provider: PROVIDER, model: MODEL } },
+      reason: 'change',
+    })
+    ctx.emit('agent/status', { agent: idleAgent, status: 'idle' })
+    expect(idleBgSignal.aborted).toBe(true)
   })
 })

@@ -63,3 +63,15 @@ export interface ResolvedAgedPruneOptions {
   /** Maximum trailing Unicode code points retained for aged outputs. */
   readonly agedTailChars: number
 }
+
+/** Options for lossless deduplication of identical repeated tool results. */
+export interface DuplicatePruneOptions {
+  /** Minimum total Unicode code points required before an older duplicate is replaced. Defaults to `512`. */
+  readonly minDuplicateChars?: number
+}
+
+/** Validated, detached, deeply immutable options for duplicate tool-result deduplication. */
+export interface ResolvedDuplicatePruneOptions {
+  /** Minimum total Unicode code points required before an older duplicate is replaced. */
+  readonly minDuplicateChars: number
+}

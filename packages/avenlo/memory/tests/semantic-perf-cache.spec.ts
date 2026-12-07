@@ -369,4 +369,109 @@ describe('SemanticIndex Float32Array normalization and query embedding cache', (
     expect(step4).toMatchObject({ mode: 'hybrid', ids: ['a'] })
     expect(calls).toEqual(['doc-a', 'budget-q', 'budget-q'])
   })
+
+  it('actively aborts detached in-flight query AbortControllers on clear() and fingerprint switch with zero unhandled rejections', async () => {
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandled)
+
+    try {
+      const index = new SemanticIndex()
+      const candidates: SemanticCandidate[] = [{ id: 'a', revision: '1', text: 'doc-a' }]
+
+      await index.warm(candidates, {
+        fingerprint: 'fp-clear-1',
+        embedBatch: async texts => texts.map(() => [1, 0]),
+        signal: new AbortController().signal,
+        isCurrent: () => true,
+      })
+
+      // Case 1: Explicit clear() aborts an abort-aware in-flight detached query immediately.
+      let observedSignal1: AbortSignal | undefined
+      const started1 = deferred<undefined>()
+      const embedAbortAware = async (_texts: readonly string[], signal: AbortSignal): Promise<number[][]> => {
+        observedSignal1 = signal
+        started1.resolve(undefined)
+        return await new Promise<number[][]>((_resolve, reject) => {
+          signal.addEventListener('abort', () => {
+            const reason: unknown = signal.reason
+            reject(reason instanceof Error ? reason : new DOMException('aborted', 'AbortError'))
+          }, { once: true })
+        })
+      }
+
+      const call1 = index.recall(candidates, 'in-flight-clear-query', {
+        fingerprint: 'fp-clear-1',
+        embedBatch: embedAbortAware,
+        limit: 5,
+        keywordIds: ['a'],
+        signal: new AbortController().signal,
+        isCurrent: () => true,
+      })
+      await started1.promise
+      expect(observedSignal1?.aborted).toBe(false)
+
+      index.clear()
+      expect(observedSignal1?.aborted).toBe(true)
+      expect(observedSignal1?.reason).toBeInstanceOf(DOMException)
+      expect((observedSignal1?.reason as DOMException).name).toBe('AbortError')
+      expect((observedSignal1?.reason as DOMException).message).toContain('Semantic index cleared')
+
+      const res1 = await call1
+      expect(res1).toMatchObject({ mode: 'keyword', reason: 'index-incomplete', ids: ['a'] })
+
+      // Case 2: Fingerprint switch also aborts stubborn signal-ignoring in-flight queries and falls back cleanly.
+      await index.warm(candidates, {
+        fingerprint: 'fp-old',
+        embedBatch: async texts => texts.map(() => [1, 0]),
+        signal: new AbortController().signal,
+        isCurrent: () => true,
+      })
+
+      let observedOldSignal: AbortSignal | undefined
+      const startedOld = deferred<undefined>()
+      const stubbornGate = deferred<number[][]>()
+      const embedStubborn = async (_texts: readonly string[], signal: AbortSignal): Promise<number[][]> => {
+        observedOldSignal = signal
+        startedOld.resolve(undefined)
+        return stubbornGate.promise
+      }
+
+      const oldRecall = index.recall(candidates, 'abandoned-fingerprint-query', {
+        fingerprint: 'fp-old',
+        embedBatch: embedStubborn,
+        limit: 5,
+        keywordIds: ['a'],
+        signal: new AbortController().signal,
+        isCurrent: () => true,
+      })
+      await startedOld.promise
+      expect(observedOldSignal?.aborted).toBe(false)
+
+      const newRecall = await index.recall(candidates, 'fresh-fingerprint-query', {
+        fingerprint: 'fp-new',
+        embedBatch: async texts => texts.map(() => [1, 0]),
+        limit: 5,
+        keywordIds: ['a'],
+        signal: new AbortController().signal,
+        isCurrent: () => true,
+      })
+      expect(newRecall).toMatchObject({ mode: 'hybrid', ids: ['a'] })
+      expect(observedOldSignal?.aborted).toBe(true)
+      expect((observedOldSignal?.reason as DOMException).name).toBe('AbortError')
+
+      // Old recall resolves cleanly without waiting on stubbornGate.
+      const oldResult = await oldRecall
+      expect(oldResult).toMatchObject({ mode: 'keyword', reason: 'index-incomplete', ids: ['a'] })
+
+      // Rejecting the abandoned upstream promise later MUST NOT emit an unhandledRejection.
+      stubbornGate.reject(new Error('late upstream socket reset'))
+      await new Promise(resolve => setTimeout(resolve, 10))
+      expect(unhandled).toEqual([])
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+  })
 })

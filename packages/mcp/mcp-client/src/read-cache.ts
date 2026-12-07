@@ -15,6 +15,9 @@
  * @module @deepseek-ai/dsh-mcp-client
  */
 
+import { createHash } from 'node:crypto'
+import { types } from 'node:util'
+
 /** Default time-to-live for cached read-only MCP tool calls in milliseconds (15 seconds). */
 export const DEFAULT_READ_CACHE_TTL_MS = 15_000
 
@@ -109,25 +112,42 @@ function canonicalizeJson(value: unknown, ancestors: WeakSet<object>): string {
   if (typeof value === 'string') return JSON.stringify(value)
   if (typeof value === 'bigint') return JSON.stringify(value.toString())
   if (typeof value === 'symbol') return JSON.stringify(value.description ?? 'symbol')
+  if (value instanceof Date || types.isDate(value)) {
+    const iso = Number.isNaN(value.getTime()) ? 'Invalid Date' : value.toISOString()
+    return `{"$date":${JSON.stringify(iso)}}`
+  }
+  if (value instanceof RegExp || types.isRegExp(value)) {
+    return `{"$regexp":${JSON.stringify(value.toString())}}`
+  }
+  if (value instanceof Uint8Array || types.isUint8Array(value)) {
+    const digest = createHash('sha256').update(value).digest('hex')
+    return `{"$bytes":${JSON.stringify(digest)}}`
+  }
   if (Array.isArray(value)) {
     if (ancestors.has(value)) return '"[Circular]"'
     ancestors.add(value)
-    const parts = value.map(item => canonicalizeJson(item, ancestors))
-    ancestors.delete(value)
-    return `[${parts.join(',')}]`
+    try {
+      const parts = value.map(item => canonicalizeJson(item, ancestors))
+      return `[${parts.join(',')}]`
+    } finally {
+      ancestors.delete(value)
+    }
   }
   if (isPlainRecord(value)) {
     if (ancestors.has(value)) return '"[Circular]"'
     ancestors.add(value)
-    const keys = Object.keys(value).sort()
-    const parts: string[] = []
-    for (const key of keys) {
-      const entry = value[key]
-      if (entry === undefined) continue
-      parts.push(`${JSON.stringify(key)}:${canonicalizeJson(entry, ancestors)}`)
+    try {
+      const keys = Object.keys(value).sort()
+      const parts: string[] = []
+      for (const key of keys) {
+        const entry = value[key]
+        if (entry === undefined) continue
+        parts.push(`${JSON.stringify(key)}:${canonicalizeJson(entry, ancestors)}`)
+      }
+      return `{${parts.join(',')}}`
+    } finally {
+      ancestors.delete(value)
     }
-    ancestors.delete(value)
-    return `{${parts.join(',')}}`
   }
   return '"[Object]"'
 }

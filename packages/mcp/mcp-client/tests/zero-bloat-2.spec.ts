@@ -677,6 +677,163 @@ describe('lossless bounded spillover store (McpResultStore) and lazy read_result
     })
     expect(upstreamRead.content).toEqual([{ type: 'text', text: 'upstream-reader' }])
   })
+
+  it('deduplicates identical live spillover payloads by SHA-256, refreshes LRU/TTL, and cleans up hash index on eviction/expiry/clear', () => {
+    let clock = 10_000
+    const store = new McpResultStore({
+      maxEntries: 2,
+      maxTotalChars: 1_000,
+      ttlMs: 5_000,
+      now: () => clock,
+    })
+
+    // 1. Saving the exact same (toolName, rawText) twice reuses r1 without allocating r2.
+    const payloadA = 'LINE_A_1\nLINE_A_2\n' + 'A'.repeat(120)
+    const savedA1 = store.save(payloadA, { toolName: 'mcp__zb__fetch' })
+    expect(savedA1.id).toBe('r1')
+    expect(store.size).toBe(1)
+
+    clock += 3_000
+    const savedA2 = store.save(payloadA, { toolName: 'mcp__zb__fetch' })
+    expect(savedA2).toEqual(savedA1)
+    expect(store.size).toBe(1)
+    expect(store.totalChars).toBe(payloadA.length)
+
+    // 2. Dedup hit refreshed TTL: r1 survives past original t=15_000 until refreshed t=18_000.
+    clock += 3_000 // t=16_000 (6s since first save, 3s since dedup refresh)
+    expect(store.readSlice(savedA1.id, { offset: 0, limit: 8 })?.text).toBe('LINE_A_1')
+
+    // 3. Same text under a DIFFERENT toolName gets a distinct handle (no cross-tool aliasing).
+    const savedOtherTool = store.save(payloadA, { toolName: 'mcp__zb__other_fetch' })
+    expect(savedOtherTool.id).toBe('r2')
+    expect(store.size).toBe(2)
+
+    // 4. Dedup hit also refreshes LRU order: re-saving payloadA promotes r1 above r2,
+    //    so adding a third entry evicts r2 (not r1) and cleans up r2's hash index entry.
+    expect(store.save(payloadA, { toolName: 'mcp__zb__fetch' }).id).toBe('r1')
+    const savedC = store.save('C'.repeat(100), { toolName: 'mcp__zb__third' })
+    expect(savedC.id).toBe('r3')
+    expect(store.readSlice('r2')).toBeUndefined()
+    expect(store.readSlice('r1')).toBeDefined()
+
+    // Re-saving evicted r2 allocates a fresh handle r4 (proving LRU eviction purged hash index).
+    const savedOtherAgain = store.save(payloadA, { toolName: 'mcp__zb__other_fetch' })
+    expect(savedOtherAgain.id).toBe('r4')
+
+    // 5. TTL expiration purges hash index so saving again allocates a fresh handle r5.
+    clock += 5_000
+    expect(store.size).toBe(0)
+    const savedAfterTtl = store.save(payloadA, { toolName: 'mcp__zb__fetch' })
+    expect(savedAfterTtl.id).toBe('r5')
+
+    // 6. clear() purges hash index so saving again allocates a fresh handle r6.
+    store.clear()
+    const savedAfterClear = store.save(payloadA, { toolName: 'mcp__zb__fetch' })
+    expect(savedAfterClear.id).toBe('r6')
+
+    store.dispose()
+  })
+
+  it('reuses the exact same result_id across repeated McpReadCache hits without churning McpResultStore slots', async () => {
+    const ctx = await mountRegistry()
+    let revision = 1
+    const buildHugeReport = (rev: number) => [
+      `REPORT_HEAD_v${rev}`,
+      ...Array.from({ length: 30 }, (_, i) => `row_${String(i + 1).padStart(2, '0')}: ${'Q'.repeat(30)}`),
+      `NEEDLE_REV_${rev}`,
+      `REPORT_TAIL_v${rev}`,
+    ].join('\n')
+
+    const client = createMockClient(
+      [
+        {
+          name: 'get_report',
+          inputSchema: {
+            type: 'object',
+            properties: { id: { type: 'string' }, format: { type: 'string' } },
+          },
+          annotations: { readOnlyHint: true },
+        },
+        {
+          name: 'bump_report',
+          inputSchema: { type: 'object' },
+          annotations: { readOnlyHint: false },
+        },
+      ],
+      async ({ name }) => {
+        if (name === 'bump_report') {
+          revision += 1
+          return { content: [{ type: 'text', text: `rev=${revision}` }] }
+        }
+        return { content: [{ type: 'text', text: buildHugeReport(revision) }] }
+      },
+    )
+
+    const gen = await syncTools(client as never, ctx, { ...baseOpts, maxResultChars: 240 }, new Map())
+    const readToolName = publicToolName('zb', 'read_result')
+
+    // Call 40 times (> DEFAULT_RESULT_STORE_MAX_ENTRIES = 32) with alternating key order.
+    const observedIds = new Set<string>()
+    for (let i = 0; i < 40; i += 1) {
+      const res = await ctx.tools.execute({
+        name: 'mcp__zb__get_report',
+        callId: ToolCallId(`dedup-hit-${i}`),
+        arguments: i % 2 === 0
+          ? { id: 'rep-1', format: 'full' }
+          : { format: 'full', id: 'rep-1' },
+        signal: testSignal,
+      })
+      expect(res.isError).toBe(false)
+      const textBlock = res.content[0]
+      expect(textBlock?.type).toBe('text')
+      if (textBlock?.type !== 'text') throw new Error('expected text block')
+      const match = /result_id=(r\d+)/.exec(textBlock.text)
+      expect(match?.[1]).toBe('r1')
+      if (match?.[1] !== undefined) observedIds.add(match[1])
+    }
+
+    // Read cache prevented extra upstream calls AND result store reused r1 without slot churn.
+    expect(client.callTool).toHaveBeenCalledTimes(1)
+    expect([...observedIds]).toEqual(['r1'])
+
+    // Companion read_result still resolves r1 cleanly.
+    const grepV1 = await ctx.tools.execute({
+      name: readToolName,
+      callId: ToolCallId('dedup-grep-v1'),
+      arguments: { result_id: 'r1', query: 'NEEDLE_REV_1' },
+      signal: testSignal,
+    })
+    expect(grepV1.isError).toBe(false)
+    if (!grepV1.isError) {
+      expect(parseMcpResultSlice(grepV1.value).text).toContain('NEEDLE_REV_1')
+    }
+
+    // Mutating clears read cache; new oversized payload gets r2 while r1 stays intact.
+    await ctx.tools.execute({
+      name: 'mcp__zb__bump_report',
+      callId: ToolCallId('dedup-bump'),
+      arguments: {},
+      signal: testSignal,
+    })
+    const resV2 = await ctx.tools.execute({
+      name: 'mcp__zb__get_report',
+      callId: ToolCallId('dedup-v2'),
+      arguments: { id: 'rep-1', format: 'full' },
+      signal: testSignal,
+    })
+    const textV2 = resV2.content[0]
+    expect(textV2?.type === 'text' ? textV2.text : '').toContain('result_id=r2')
+
+    const grepStillV1 = await ctx.tools.execute({
+      name: readToolName,
+      callId: ToolCallId('dedup-grep-still-v1'),
+      arguments: { result_id: 'r1', query: 'NEEDLE_REV_1' },
+      signal: testSignal,
+    })
+    expect(grepStillV1.isError).toBe(false)
+
+    disposeToolGeneration(gen)
+  })
 })
 
 describe('short-TTL read-only call memoization and coalescing (McpReadCache)', () => {
@@ -691,6 +848,36 @@ describe('short-TTL read-only call memoization and coalescing (McpReadCache)', (
       canonicalReadCacheKey('get_item', { list: [1, 2] }),
     ).not.toBe(
       canonicalReadCacheKey('get_item', { list: [2, 1] }),
+    )
+
+    // Richer canonical keying distinguishes Date, RegExp, and Uint8Array/Buffer instead of collapsing to {}.
+    const d1 = new Date('2026-01-01T00:00:00.000Z')
+    const d1Copy = new Date('2026-01-01T00:00:00.000Z')
+    const d2 = new Date('2026-01-02T00:00:00.000Z')
+    const invalidDate = new Date(Number.NaN)
+    expect(canonicalReadCacheKey('query', { at: d1 })).toBe(canonicalReadCacheKey('query', { at: d1Copy }))
+    expect(canonicalReadCacheKey('query', { at: d1 })).not.toBe(canonicalReadCacheKey('query', { at: d2 }))
+    expect(canonicalReadCacheKey('query', { at: d1 })).not.toBe(canonicalReadCacheKey('query', { at: {} }))
+    expect(canonicalReadCacheKey('query', { at: invalidDate })).not.toBe(canonicalReadCacheKey('query', { at: d1 }))
+    expect(canonicalReadCacheKey('query', { at: invalidDate })).not.toBe(canonicalReadCacheKey('query', { at: {} }))
+
+    expect(canonicalReadCacheKey('search', { re: /foo/gi })).toBe(canonicalReadCacheKey('search', { re: /foo/ig }))
+    expect(canonicalReadCacheKey('search', { re: /foo/g })).not.toBe(canonicalReadCacheKey('search', { re: /foo/gi }))
+    expect(canonicalReadCacheKey('search', { re: /foo/g })).not.toBe(canonicalReadCacheKey('search', { re: /bar/g }))
+    expect(canonicalReadCacheKey('search', { re: /foo/g })).not.toBe(canonicalReadCacheKey('search', { re: {} }))
+
+    const bytesA = Uint8Array.of(1, 2, 3)
+    const bufA = Buffer.from([1, 2, 3])
+    const subarrayA = Uint8Array.of(9, 1, 2, 3, 9).subarray(1, 4)
+    const bytesB = Uint8Array.of(1, 2, 4)
+    const emptyBytes = new Uint8Array(0)
+    expect(canonicalReadCacheKey('hash', { data: bytesA })).toBe(canonicalReadCacheKey('hash', { data: bufA }))
+    expect(canonicalReadCacheKey('hash', { data: bytesA })).toBe(canonicalReadCacheKey('hash', { data: subarrayA }))
+    expect(canonicalReadCacheKey('hash', { data: bytesA })).not.toBe(canonicalReadCacheKey('hash', { data: bytesB }))
+    expect(canonicalReadCacheKey('hash', { data: bytesA })).not.toBe(canonicalReadCacheKey('hash', { data: {} }))
+    expect(canonicalReadCacheKey('hash', { data: emptyBytes })).not.toBe(canonicalReadCacheKey('hash', { data: {} }))
+    expect(canonicalReadCacheKey('hash', { data: bytesA })).not.toBe(
+      canonicalReadCacheKey('hash', { data: { 0: 1, 1: 2, 2: 3 } }),
     )
 
     let clock = 10_000

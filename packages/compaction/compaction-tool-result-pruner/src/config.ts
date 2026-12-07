@@ -3,8 +3,10 @@
 import { deepFreeze } from '@deepseek-ai/dsh-util-values'
 import type {
   AgedPruneOptions,
+  DuplicatePruneOptions,
   ResolvedAgedPruneOptions,
   ResolvedConfig,
+  ResolvedDuplicatePruneOptions,
   ToolResultPruneConfig,
 } from './types.ts'
 
@@ -26,6 +28,11 @@ export const AGED_PRUNE_DEFAULTS: ResolvedAgedPruneOptions = deepFreeze({
   agedTailChars: 512,
 })
 
+/** Default thresholds for lossless deduplication of identical repeated tool results. */
+export const DUPLICATE_PRUNE_DEFAULTS: ResolvedDuplicatePruneOptions = deepFreeze({
+  minDuplicateChars: 512,
+})
+
 const CONFIG_KEYS: ReadonlySet<string> = new Set([
   'thresholdChars',
   'headChars',
@@ -37,6 +44,10 @@ const AGED_OPTION_KEYS: ReadonlySet<string> = new Set([
   'agedThresholdChars',
   'agedHeadChars',
   'agedTailChars',
+])
+
+const DUPLICATE_OPTION_KEYS: ReadonlySet<string> = new Set([
+  'minDuplicateChars',
 ])
 
 /**
@@ -119,6 +130,30 @@ export function resolveAgedPruneOptions(options: AgedPruneOptions = {}): Resolve
       + `must be at most agedThresholdChars (${resolved.agedThresholdChars})`,
     )
   }
+  return deepFreeze(structuredClone(resolved))
+}
+
+/**
+ * Resolve and validate options for lossless deduplication of identical tool results.
+ * @param options - optional overrides for the minimum duplicate code-point threshold.
+ * @returns a detached deeply immutable duplicate-deduplication configuration.
+ */
+export function resolveDuplicatePruneOptions(
+  options: DuplicatePruneOptions = {},
+): ResolvedDuplicatePruneOptions {
+  for (const key of Object.keys(options)) {
+    if (!DUPLICATE_OPTION_KEYS.has(key)) {
+      throw new Error(
+        `DuplicatePruneOptions: unknown key "${key}" `
+        + '(allowed: minDuplicateChars)',
+      )
+    }
+  }
+
+  const resolved: ResolvedDuplicatePruneOptions = {
+    minDuplicateChars: options.minDuplicateChars ?? DUPLICATE_PRUNE_DEFAULTS.minDuplicateChars,
+  }
+  assertPositiveInteger('DuplicatePruneOptions', 'minDuplicateChars', resolved.minDuplicateChars)
   return deepFreeze(structuredClone(resolved))
 }
 

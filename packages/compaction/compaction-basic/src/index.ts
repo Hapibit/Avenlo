@@ -16,7 +16,7 @@ import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import type { CommandId } from '@deepseek-ai/dsh-commands/brand'
 import type { TokenMeasurement } from '@deepseek-ai/dsh-token-meter'
 // Type-only: makes the optional sibling service available to `ctx.get()`.
-import type {} from '@deepseek-ai/dsh-compaction-tool-result-pruner'
+import type { ToolResultPruner } from '@deepseek-ai/dsh-compaction-tool-result-pruner'
 import {
   DEFAULT_PROACTIVE_FOLD_CONFIG,
   selectProactiveFoldRange,
@@ -32,6 +32,7 @@ import {
 } from './config.ts'
 import {
   buildPreCompactionKey,
+  computeToolsDigest,
   PreCompactionCache,
 } from './precompact.ts'
 import {
@@ -57,6 +58,7 @@ export {
   PreCompactionCache,
   buildPreCompactionKey,
   computeRangeDigest,
+  computeToolsDigest,
   preCompactionKeysEqual,
 } from './precompact.ts'
 export type {
@@ -259,7 +261,7 @@ export class BasicCompactionEngine extends CompactionEngine {
       if (event.type === 'request/header') {
         const target = routedTarget(session)
         const nextTargetKey = target === undefined ? '' : `${target.provider}/${target.model}`
-        if (nextTargetKey !== key.targetKey) {
+        if (nextTargetKey !== key.targetKey || computeToolsDigest(session) !== key.toolsDigest) {
           this.preCompactionCache.invalidate(session)
         }
       }
@@ -419,8 +421,10 @@ export class BasicCompactionEngine extends CompactionEngine {
 
     if (trigger === 'context-overflow') {
       if (prune !== undefined) {
+        this._deduplicateToolResults(prune, agent.session, 'before context-overflow recovery')
         prune.pruneSession(agent.session)
         measurement = meter.measure(agent.session)
+        this.preCompactionCache.invalidateIfSuperseded(agent.session)
       }
       const range = selectCompactableRange(agent.session, measurement, 0)
       if (range === null) return null
@@ -443,33 +447,55 @@ export class BasicCompactionEngine extends CompactionEngine {
       reservedCompletionTokens(agent, info.defaultMaxTokens),
     )
     if (measurement.totalTokens < spec.thresholdTokens) {
-      // Pre-threshold 0-LLM progressive observation masking: compress aged oversized tool
+      // Pre-threshold 0-LLM progressive observation masking: first run lossless
+      // duplicate tool-result deduplication, then compress aged oversized tool
       // outputs outside recent user turns before full compaction pressure is reached.
       if (
         prune !== undefined
         && spec.progressiveMaskTokens > 0
         && measurement.totalTokens >= spec.progressiveMaskTokens
       ) {
-        const masked = prune.pruneAgedToolResults(agent.session)
-        if (masked.pruned.length > 0) {
-          this.ctx.logger.info(
-            `progressive masking: pruned ${masked.pruned.length} aged tool result(s) `
-            + `(-${masked.charsRemoved} chars) below full compaction threshold`,
-          )
+        if (this._deduplicateToolResults(
+          prune,
+          agent.session,
+          'below full compaction threshold',
+          targetKey,
+        )) {
           measurement = meter.measure(agent.session)
-          this.preCompactionCache.invalidateIfSuperseded(agent.session, targetKey)
+        }
+        if (measurement.totalTokens >= spec.progressiveMaskTokens) {
+          const masked = prune.pruneAgedToolResults(agent.session)
+          if (masked.pruned.length > 0) {
+            this.ctx.logger.info(
+              `progressive masking: pruned ${masked.pruned.length} aged tool result(s) `
+              + `(-${masked.charsRemoved} chars) below full compaction threshold`,
+            )
+            measurement = meter.measure(agent.session)
+            this.preCompactionCache.invalidateIfSuperseded(agent.session, targetKey)
+          }
         }
       }
       const proactive = this.config.proactiveFold
       if (proactive !== undefined && proactive.enabled) {
         const proactiveThreshold = Math.floor(spec.thresholdTokens * proactive.triggerRatio)
         let eligibleForProactive = measurement.totalTokens >= proactiveThreshold
-        // Run zero-cost tool-result pruning before paying an auxiliary LLM call for proactive AgentFold.
+        // Run zero-cost tool-result deduplication and pruning before paying an auxiliary LLM call for proactive AgentFold.
         if (eligibleForProactive && prune !== undefined) {
-          prune.pruneSession(agent.session)
-          measurement = meter.measure(agent.session)
-          this.preCompactionCache.invalidateIfSuperseded(agent.session, targetKey)
-          eligibleForProactive = measurement.totalTokens >= proactiveThreshold
+          if (this._deduplicateToolResults(
+            prune,
+            agent.session,
+            'before proactive subtask fold',
+            targetKey,
+          )) {
+            measurement = meter.measure(agent.session)
+            eligibleForProactive = measurement.totalTokens >= proactiveThreshold
+          }
+          if (eligibleForProactive) {
+            prune.pruneSession(agent.session)
+            measurement = meter.measure(agent.session)
+            this.preCompactionCache.invalidateIfSuperseded(agent.session, targetKey)
+            eligibleForProactive = measurement.totalTokens >= proactiveThreshold
+          }
         }
         if (eligibleForProactive) {
           const selection = selectProactiveFoldRange(agent.session, measurement, {
@@ -512,12 +538,18 @@ export class BasicCompactionEngine extends CompactionEngine {
       return null
     }
 
-    // Once pressure qualifies, land the model-free pass before choosing a
-    // summary range, then remeasure through the singleton replay fold.
+    // Once pressure qualifies, land the model-free deduplication and pruning
+    // passes before choosing a summary range, then remeasure through the
+    // singleton replay fold.
     if (prune !== undefined) {
-      prune.pruneSession(agent.session)
-      measurement = meter.measure(agent.session)
-      this.preCompactionCache.invalidateIfSuperseded(agent.session, targetKey)
+      if (this._deduplicateToolResults(prune, agent.session, 'before compaction', targetKey)) {
+        measurement = meter.measure(agent.session)
+      }
+      if (measurement.totalTokens >= spec.thresholdTokens) {
+        prune.pruneSession(agent.session)
+        measurement = meter.measure(agent.session)
+        this.preCompactionCache.invalidateIfSuperseded(agent.session, targetKey)
+      }
     }
     if (measurement.totalTokens < spec.thresholdTokens) return null
 
@@ -716,6 +748,23 @@ export class BasicCompactionEngine extends CompactionEngine {
       { owner: 'current-turn', stability: 'whole-surface', foldMode: selection.mode },
       signal,
     )
+  }
+
+  /** Run 0-LLM lossless duplicate tool-result deduplication and invalidate stale pre-compaction on shrink. */
+  private _deduplicateToolResults(
+    prune: ToolResultPruner,
+    session: Session,
+    phase: string,
+    targetKey?: string,
+  ): boolean {
+    const deduped = prune.deduplicateRepeatedToolResults(session)
+    if (deduped.pruned.length === 0) return false
+    this.ctx.logger.info(
+      `duplicate tool-result deduplication: replaced ${deduped.pruned.length} duplicate tool result(s) `
+      + `(-${deduped.charsRemoved} chars) ${phase}`,
+    )
+    this.preCompactionCache.invalidateIfSuperseded(session, targetKey)
+    return true
   }
 
   /**

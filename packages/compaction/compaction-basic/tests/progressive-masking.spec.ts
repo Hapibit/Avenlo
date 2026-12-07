@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import BasicCompactionEngine, {
   DEFAULT_PROGRESSIVE_MASK_RATIO,
@@ -82,6 +82,7 @@ function createRuntime(contextWindow: number, withPruner = true): {
   pruner: ToolResultPruner | undefined
 } {
   const ctx = new Context()
+  onTestFinished(() => ctx.fiber.dispose())
   void new LlmRuntime(ctx)
   new SessionProjectionRegistry(ctx)
   void new TokenMeter(ctx)
@@ -324,6 +325,74 @@ describe('BasicCompactionEngine pre-threshold 0-LLM progressive masking', () => 
     })
     expect(await noPrunerEngine.compactIfNeeded(mockAgent(noPrunerSession), 'pressure', SIGNAL)).toBeNull()
     expect(noPrunerSession.surface.replaceGeneration).toBe(0)
+  })
+
+  it('deduplicates identical repeated tool results with 0 LLM calls at progressive-mask and threshold pressure', async () => {
+    // 1. Pre-threshold band [55%, 80%): identical outputs across 4 turns -> lossless dedup alone
+    //    drops pressure below 55% and keeps the latest verbatim while avoiding lossy aged masking.
+    const { ctx, pruner } = createRuntime(6_500, true)
+    expect(pruner).toBeDefined()
+    const dedupSpy = vi.spyOn(pruner!, 'deduplicateRepeatedToolResults')
+    const agedSpy = vi.spyOn(pruner!, 'pruneAgedToolResults')
+    const infoSpy = vi.spyOn(ctx.logger, 'info').mockImplementation(() => {})
+    onTestFinished(() => { infoSpy.mockRestore() })
+
+    const session = Session.create(SessionId('progressive-dedup-first'))
+    const seq1 = appendTurnWithToolOutput(session, 1, 'd1', 4_000, 'Q')
+    const seq2 = appendTurnWithToolOutput(session, 2, 'd2', 4_000, 'Q')
+    const seq3 = appendTurnWithToolOutput(session, 3, 'd3', 4_000, 'Q')
+    const seq4 = appendTurnWithToolOutput(session, 4, 'd4', 4_000, 'Q')
+    session.append('turn/start', { turn: 5 })
+
+    const beforeTokens = ctx.tokenMeter.measure(session).totalTokens
+    expect(beforeTokens).toBeGreaterThanOrEqual(Math.floor(6_500 * 0.55))
+    expect(beforeTokens).toBeLessThan(Math.floor(6_500 * 0.8))
+
+    const engine = new SpyCompactionEngine(ctx, {
+      auto: false,
+      headroomTokens: 0,
+      maxTokens: 2048,
+      thresholdRatio: 0.8,
+      retainRatio: 0.16,
+    })
+
+    const result = await engine.compactIfNeeded(mockAgent(session), 'pressure', SIGNAL)
+    expect(result).toBeNull()
+    expect(engine.seenInputs).toHaveLength(0)
+    expect(dedupSpy).toHaveBeenCalledTimes(1)
+    expect(agedSpy).not.toHaveBeenCalled()
+    expect(infoSpy).toHaveBeenCalledWith(expect.stringContaining('duplicate tool-result deduplication: replaced 3 duplicate tool result(s)'))
+    expect(session.surface.nodes).not.toContain(seq1)
+    expect(session.surface.nodes).not.toContain(seq2)
+    expect(session.surface.nodes).not.toContain(seq3)
+    expect(session.surface.nodes).toContain(seq4)
+    expect(ctx.tokenMeter.measure(session).totalTokens).toBeLessThan(beforeTokens)
+
+    // 2. Above full threshold (>= 80%): lossless dedup runs before pruneSession and skips LLM summarization when sufficient.
+    const high = createRuntime(5_000, true)
+    const highDedupSpy = vi.spyOn(high.pruner!, 'deduplicateRepeatedToolResults')
+    const highPruneSpy = vi.spyOn(high.pruner!, 'pruneSession')
+    const highSession = Session.create(SessionId('threshold-dedup-clears'))
+    appendTurnWithToolOutput(highSession, 1, 'h1', 4_000, 'W')
+    appendTurnWithToolOutput(highSession, 2, 'h2', 4_000, 'W')
+    appendTurnWithToolOutput(highSession, 3, 'h3', 4_000, 'W')
+    const latestHigh = appendTurnWithToolOutput(highSession, 4, 'h4', 4_000, 'W')
+    highSession.append('turn/start', { turn: 5 })
+
+    expect(high.ctx.tokenMeter.measure(highSession).totalTokens).toBeGreaterThanOrEqual(Math.floor(5_000 * 0.8))
+    const highEngine = new SpyCompactionEngine(high.ctx, {
+      auto: false,
+      headroomTokens: 0,
+      maxTokens: 2048,
+      thresholdRatio: 0.8,
+      retainRatio: 0.16,
+    })
+    expect(await highEngine.compactIfNeeded(mockAgent(highSession), 'pressure', SIGNAL)).toBeNull()
+    expect(highDedupSpy).toHaveBeenCalledTimes(1)
+    expect(highPruneSpy).not.toHaveBeenCalled()
+    expect(highEngine.seenInputs).toHaveLength(0)
+    expect(highSession.surface.nodes).toContain(latestHigh)
+    expect(high.ctx.tokenMeter.measure(highSession).totalTokens).toBeLessThan(Math.floor(5_000 * 0.8))
   })
 })
 
