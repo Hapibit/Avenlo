@@ -86,9 +86,9 @@ Chat, co-edited graphs, interactive explainers, a private knowledge base, and re
 
 - **Release Page**: [Avenlo v1.0.0 Release](https://github.com/Hapibit/Avenlo/releases/tag/v1.0.0)
 - **Full Installer (Recommended)**: [`Avenlo-1.0-Setup.exe`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Setup.exe) (`431.6 MiB`, ready out of the box with offline support for reading scanned documents)
-  - SHA-256: `5bc202c1008e610e94e5f9f5a80208dce943e49bfea1cedb229aebec1d48a8e2`
+  - SHA-256: `0170e180337e838d5be40d85cd8ab9bd0cb50cf2f0f7771af9a847336a1d7885`
 - **Lite Installer**: [`Avenlo-1.0-Setup-Lite.exe`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Setup-Lite.exe) (`374.1 MiB`, omits offline scanned-PDF recognition for a smaller download)
-  - SHA-256: `fd187613bf1ec32dad5be83e3a627c3d7297381204a9d82b961350d0df0fed13`
+  - SHA-256: `2d29b3694d7b5fd48aed527c2c42546cace304d5cc506295ed34329122ea74cb`
 - **Official Launch Film**: [`Avenlo-1.0-Launch-Promo.mp4`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Launch-Promo.mp4) (720p · 7.91 MB, 01:08)
 
 > This open-source installer is currently unsigned. If Windows SmartScreen appears, verify that the SHA-256 checksum matches above and choose **Run anyway**. Once opened, click **Settings** in the bottom-left corner and add a DeepSeek or Alibaba Cloud Model Studio (Bailian) API key to get started.
