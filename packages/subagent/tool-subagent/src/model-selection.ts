@@ -3,6 +3,8 @@
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { LlmRuntime } from '@deepseek-ai/dsh-llm'
 import type { AgentOptions } from '@deepseek-ai/dsh-agent'
+import { SUBAGENT_COST_TIERS, isSubagentCostTier } from '@deepseek-ai/dsh-subagent'
+import type { SubagentCostTier, SubagentTierRoutes } from '@deepseek-ai/dsh-subagent'
 import z from '@deepseek-ai/schemastery'
 
 /** One exact child LLM route authorized by a user setting. */
@@ -127,22 +129,111 @@ export function requestedAgentOptions(
   }
 }
 
+/** Untrusted cost-tier selection from model/tool JSON. */
+export interface DelegationTierRequest {
+  /** Candidate cost tier supplied in tool arguments. */
+  readonly tier?: unknown
+}
+
+/**
+ * Validate and extract the optional model-facing `tier` argument at the tool JSON boundary.
+ * @param request - raw tool arguments containing optional `tier`.
+ * @param enabled - whether this tool instance permits cost-tier routing.
+ * @returns the validated cost tier, or `undefined` when omitted.
+ */
+export function resolveDelegationTier(
+  request: DelegationTierRequest,
+  enabled: boolean,
+): SubagentCostTier | undefined {
+  const value = request.tier
+  if (value === undefined) return undefined
+  if (!enabled) {
+    throw new Error('child cost-tier routing is disabled for this tool instance')
+  }
+  if (!isSubagentCostTier(value)) {
+    throw new Error(`child \`tier\` must be one of: ${SUBAGENT_COST_TIERS.join(', ')}`)
+  }
+  return value
+}
+
+/**
+ * Validate deployment-configured `tierRoutes` at plugin load / direct `apply()`.
+ * @param tierRoutes - optional per-tier route table from plugin config.
+ */
+export function assertValidTierRoutes(tierRoutes: SubagentTierRoutes | undefined): void {
+  if (tierRoutes === undefined) return
+  for (const tier of SUBAGENT_COST_TIERS) {
+    const route = tierRoutes[tier]
+    if (route === undefined) continue
+    if (route.provider !== undefined && route.provider.length === 0) {
+      throw new Error(`tool-subagent: tierRoutes.${tier}.provider must be non-empty`)
+    }
+    if (route.model !== undefined && route.model.length === 0) {
+      throw new Error(`tool-subagent: tierRoutes.${tier}.model must be non-empty`)
+    }
+    if (route.reasoningEffort !== undefined && route.reasoningEffort.length === 0) {
+      throw new Error(`tool-subagent: tierRoutes.${tier}.reasoningEffort must be non-empty`)
+    }
+    if (route.maxTokens !== undefined && (!Number.isSafeInteger(route.maxTokens) || route.maxTokens < 1)) {
+      throw new Error(`tool-subagent: tierRoutes.${tier}.maxTokens must be a positive safe integer`)
+    }
+  }
+}
+
+/**
+ * Build the baseline `AgentOptions` before applying a cost tier, merging static
+ * provider route defaults (when present) or parent options with configured tool defaults.
+ * @param parentOptions - inherited parent `AgentOptions`.
+ * @param providerRouteDefaults - optional static route defaults owned by the provider.
+ * @param configured - optional tool-instance default `AgentOptions`.
+ * @returns detached baseline `AgentOptions` for {@link resolveTierAgentOptions}.
+ */
+export function tierBaselineAgentOptions(
+  parentOptions: Readonly<AgentOptions>,
+  providerRouteDefaults: Readonly<{ provider: string; model: string }> | undefined,
+  configured: Readonly<AgentOptions> | undefined,
+): AgentOptions {
+  if (providerRouteDefaults !== undefined) {
+    return {
+      provider: configured?.provider ?? providerRouteDefaults.provider,
+      model: configured?.model ?? providerRouteDefaults.model,
+      ...configured?.reasoningEffort !== undefined ? { reasoningEffort: configured.reasoningEffort } : {},
+      ...configured?.maxTokens !== undefined ? { maxTokens: configured.maxTokens } : {},
+    }
+  }
+  const provider = configured?.provider ?? parentOptions.provider
+  const model = configured?.model ?? parentOptions.model
+  const routeChanged = provider !== parentOptions.provider || model !== parentOptions.model
+  const reasoningEffort = configured?.reasoningEffort !== undefined
+    ? configured.reasoningEffort
+    : (routeChanged ? undefined : parentOptions.reasoningEffort)
+  const maxTokens = configured?.maxTokens ?? parentOptions.maxTokens
+  return {
+    ...provider !== undefined ? { provider } : {},
+    ...model !== undefined ? { model } : {},
+    ...reasoningEffort !== undefined ? { reasoningEffort } : {},
+    ...maxTokens !== undefined ? { maxTokens } : {},
+  }
+}
+
 /**
  * Enforce a settings-owned route list at the operation that creates the child.
  * Pure inheritance remains outside this policy because no model-facing choice
- * occurred; any explicit route or effort field must resolve to an allowed route.
+ * occurred; any explicit route, effort, or tier selection must resolve to an allowed route.
  * @param policy - Selection authority captured for this Session.
  * @param parentOptions - Current parent values that supply missing child values.
- * @param requested - Effective child options after request/config merging.
+ * @param requested - Effective child options after request/config/tier merging.
  * @param request - Model-facing selection fields from the tool call.
+ * @param tierSelected - Whether the model selected a cost tier on this call.
  */
 export function assertAllowedModelSelection(
   policy: ModelSelectionPolicy | undefined,
   parentOptions: AgentOptions,
   requested: AgentOptions | undefined,
   request: DelegationModelRequest,
+  tierSelected = false,
 ): void {
-  if (policy === undefined || !hasDelegationModelRequest(request)) return
+  if (policy === undefined || (!hasDelegationModelRequest(request) && !tierSelected)) return
   const provider = requested?.provider ?? parentOptions.provider
   const model = requested?.model ?? parentOptions.model
   if (provider === undefined || model === undefined) {

@@ -25,6 +25,7 @@ import type {} from '@deepseek-ai/dsh-permission-presets'
 // keeps its model-facing rows on the host plane, where the child already sees
 // them through the tool registry's global layer.
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
+import { resolveTierAgentOptions, type SubagentCostTier, type SubagentTierRoutes } from './cost-tier.ts'
 import { delegationDepthOf } from './depth.ts'
 import { SubagentError } from './error.ts'
 
@@ -86,34 +87,39 @@ export function parentAgentOptionsForDelegation(parent: Agent): AgentOptions {
 
 /**
  * Resolve the child's `AgentOptions`: the parent's provider/model,
- * reasoning-effort, and maxTokens values unless the request overrides them,
- * stamped with the child's own delegation depth. Changing the route without
- * naming an effort clears the parent's route-owned effort so the selected
- * model resolves its own default.
+ * reasoning-effort, and maxTokens values (optionally routed through a task cost
+ * tier) unless the request overrides them, stamped with the child's own
+ * delegation depth. Changing the route without naming an effort clears the
+ * baseline route-owned effort so the selected model resolves its own default.
  * @param parent - the delegating parent whose route the child inherits.
  * @param requested - per-child overrides, if any.
  * @param childDepth - the resolved delegation depth to stamp.
+ * @param tier - optional task cost tier applied before explicit request overrides.
+ * @param tierRoutes - optional per-tier route overrides consulted when `tier` is set.
  * @returns the resolved options for `ctx.agents.create()`.
  */
 export function resolveChildAgentOptions(
   parent: Agent,
   requested: AgentOptions | undefined,
   childDepth: number,
+  tier?: SubagentCostTier,
+  tierRoutes?: SubagentTierRoutes,
 ): AgentOptions {
   const parentOptions = parentAgentOptionsForDelegation(parent)
-  const parentProvider = parentOptions.provider
-  const parentModel = parentOptions.model
-  const parentReasoningEffort = parentOptions.reasoningEffort
-  const parentMaxTokens = parentOptions.maxTokens
+  const baseline = resolveTierAgentOptions(parentOptions, tier, tierRoutes)
+  const baselineProvider = baseline.provider
+  const baselineModel = baseline.model
+  const baselineReasoningEffort = baseline.reasoningEffort
+  const baselineMaxTokens = baseline.maxTokens
   const resolved: AgentOptions = {
-    ...parentProvider !== undefined ? { provider: parentProvider } : {},
-    ...parentModel !== undefined ? { model: parentModel } : {},
-    ...parentReasoningEffort !== undefined ? { reasoningEffort: parentReasoningEffort } : {},
-    ...parentMaxTokens !== undefined ? { maxTokens: parentMaxTokens } : {},
+    ...baselineProvider !== undefined ? { provider: baselineProvider } : {},
+    ...baselineModel !== undefined ? { model: baselineModel } : {},
+    ...baselineReasoningEffort !== undefined ? { reasoningEffort: baselineReasoningEffort } : {},
+    ...baselineMaxTokens !== undefined ? { maxTokens: baselineMaxTokens } : {},
     ...requested,
     subagentDepth: childDepth,
   }
-  const routeChanged = resolved.provider !== parentProvider || resolved.model !== parentModel
+  const routeChanged = resolved.provider !== baselineProvider || resolved.model !== baselineModel
   if (routeChanged && requested?.reasoningEffort === undefined) delete resolved.reasoningEffort
   return resolved
 }

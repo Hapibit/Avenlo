@@ -23,13 +23,36 @@ import type { ToolDefinition, ToolExecution, ToolExecutionResult } from '@deepse
 import { assertSupportedJsonSchema } from '@deepseek-ai/dsh-tools'
 import type { JsonSchemaNode } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import {
+  McpToolSearchIndex,
+  SEARCH_TOOLS_RAW_NAME,
+  createMcpToolSearchDefinition,
+  resolveDeferLoadingMode,
+  resolveDeferLoadingThreshold,
+  resolveMaxResultChars,
+  shouldDeferServerTools,
+  truncateMcpContentBlocks,
+  truncateMcpText,
+  type DeferLoadingMode,
+  type McpToolIndexEntry,
+} from './tool-search.ts'
 
 /** Resolved options relevant to tool bridging. */
 export interface ToolBridgeOptions {
   /** Whether a registry conflict is contained or rejects this synchronization. */
   registrationFailure: 'contain' | 'throw'
+  /** Stable local namespace for this server's model-facing tool names. */
   serverName: string
+  /** Timeout per tool call in milliseconds. */
   toolCallTimeoutMs: number
+  /** Deferred tool loading mode: `'auto'`, `true`, or `false` (default `'auto'`). */
+  deferLoading?: DeferLoadingMode
+  /** Tool count threshold above which `'auto'` activates deferral (integer >= 1, default 8). */
+  deferLoadingThreshold?: number
+  /** Raw upstream MCP tool names kept eager even when deferred loading is active. */
+  eagerTools?: readonly string[]
+  /** Maximum model-facing text characters before deterministic head/tail truncation (default 65536). */
+  maxResultChars?: number
 }
 
 /** State for one sync generation: the current set of disposers keyed by public name. */
@@ -116,11 +139,28 @@ export async function syncTools(
   opts: ToolBridgeOptions,
   previous: ToolDisposers,
 ): Promise<ToolDisposers> {
+  const deferMode = resolveDeferLoadingMode(opts.deferLoading, `mcp-client(${opts.serverName}): deferLoading`)
+  const deferThreshold = resolveDeferLoadingThreshold(
+    opts.deferLoadingThreshold,
+    `mcp-client(${opts.serverName}): deferLoadingThreshold`,
+  )
+  const maxResultChars = resolveMaxResultChars(
+    opts.maxResultChars,
+    `mcp-client(${opts.serverName}): maxResultChars`,
+  )
+  const eagerTools = new Set(opts.eagerTools ?? [])
+
   // Phase 1: fetch and build the next generation without touching the registry.
   const definitions = new Map<string, ToolDefinition>()
   const response = client.getServerCapabilities()?.tools === undefined
     ? { tools: [] }
     : await client.listTools(undefined, { cacheMode: 'refresh' })
+  const deferActive = shouldDeferServerTools(response.tools.length, deferMode, deferThreshold)
+  const searchToolName = publicToolName(opts.serverName, SEARCH_TOOLS_RAW_NAME)
+  const indexEntries: McpToolIndexEntry[] = []
+  let deferredCount = 0
+  let hasUpstreamSearchTools = false
+
   for (const tool of response.tools) {
     const publicName = publicToolName(opts.serverName, tool.name)
     if (definitions.has(publicName)) {
@@ -128,18 +168,38 @@ export async function syncTools(
         `mcp-client(${opts.serverName}): server listed tool "${tool.name}" more than once — invalid tool list`,
       )
     }
+    if (tool.name === SEARCH_TOOLS_RAW_NAME || publicName === searchToolName) {
+      hasUpstreamSearchTools = true
+    }
+    const deferred = deferActive && !eagerTools.has(tool.name)
+    if (deferred) deferredCount += 1
+    const description = tool.description ?? ''
     definitions.set(publicName, createMcpToolDefinition(ctx, {
       name: publicName,
       rawName: tool.name,
-      description: tool.description ?? '',
+      description,
       inputSchema: tool.inputSchema,
       outputSchema: tool.outputSchema,
       taskRequired: tool.execution?.taskSupport === 'required',
+      ...deferred ? { deferLoading: true } : {},
+      maxResultChars,
       call: (args, execution) => client.callTool(
         { name: tool.name, arguments: args },
         { signal: execution.signal, timeout: opts.toolCallTimeoutMs, toolDefinition: tool },
       ),
     }))
+    indexEntries.push({
+      publicName,
+      rawName: tool.name,
+      description,
+      inputSchema: tool.inputSchema,
+      deferred,
+    })
+  }
+
+  if (deferredCount > 0 && !hasUpstreamSearchTools && !definitions.has(searchToolName)) {
+    const index = new McpToolSearchIndex(indexEntries)
+    definitions.set(searchToolName, createMcpToolSearchDefinition(opts.serverName, searchToolName, index))
   }
 
   // Phase 2: swap generations.
@@ -206,6 +266,10 @@ export interface McpToolDefinitionOptions {
   outputSchema?: unknown
   /** Whether the upstream tool requires the unsupported task execution extension. */
   taskRequired?: boolean
+  /** Request deferred loading of this tool definition on the model wire. */
+  deferLoading?: boolean
+  /** Optional maximum model-facing text characters before deterministic head/tail truncation. */
+  maxResultChars?: number
   /**
    * Obtain one raw MCP result from the provider.
    * @param args - model arguments admitted by the ToolRuntime.
@@ -227,13 +291,17 @@ export function createMcpToolDefinition(
   options: McpToolDefinitionOptions,
 ): ToolDefinition {
   const { name, rawName, description, inputSchema } = options
+  const maxResultChars = options.maxResultChars === undefined
+    ? undefined
+    : resolveMaxResultChars(options.maxResultChars, `createMcpToolDefinition(${name}): maxResultChars`)
   const projections = new WeakMap<ToolExecution, PreparedProjection>()
   return {
     name,
     description,
     parameters: inputSchema,
-    output: createOutput(rawName, supportedOutputSchema(options.outputSchema)),
-    execute: createExecutor(ctx, options, projections),
+    ...options.deferLoading === true ? { deferLoading: true as const } : {},
+    output: createOutput(rawName, supportedOutputSchema(options.outputSchema), maxResultChars),
+    execute: createExecutor(ctx, options, projections, maxResultChars),
     projectContent(exec: Readonly<ToolExecution>, result: Readonly<ToolExecutionResult>) {
       const projection = projections.get(exec)
       if (projection === undefined) return undefined
@@ -247,7 +315,11 @@ export function createMcpToolDefinition(
 }
 
 /** Build the canonical result schema and existing Native text projection. */
-function createOutput(rawName: string, structuredSchema: JsonSchemaNode | undefined): ToolDefinition['output'] {
+function createOutput(
+  rawName: string,
+  structuredSchema: JsonSchemaNode | undefined,
+  maxResultChars: number | undefined,
+): ToolDefinition['output'] {
   return {
     schema: {
       type: 'object',
@@ -260,7 +332,9 @@ function createOutput(rawName: string, structuredSchema: JsonSchemaNode | undefi
     },
     render(_args: unknown, value: JsonValue) {
       const result = value as McpResult
-      return [{ type: 'text', text: extractText(result.content, rawName) }]
+      const rawText = extractText(result.content, rawName)
+      const text = maxResultChars === undefined ? rawText : truncateMcpText(rawText, maxResultChars).text
+      return [{ type: 'text', text }]
     },
   }
 }
@@ -273,6 +347,7 @@ function createExecutor(
   ctx: Context,
   options: McpToolDefinitionOptions,
   projections: WeakMap<ToolExecution, PreparedProjection>,
+  maxResultChars: number | undefined,
 ): ToolDefinition['execute'] {
   const { rawName, taskRequired } = options
   return async (args: unknown, exec: ToolExecution) => {
@@ -292,10 +367,11 @@ function createExecutor(
 
     const content = result.content as unknown as JsonValue[]
     const text = extractText(content, rawName)
+    const boundedText = maxResultChars === undefined ? text : truncateMcpText(text, maxResultChars).text
 
     // MCP isError → throw so ToolRuntime produces an isError result for the model.
     if (result.isError === true) {
-      throw new Error(text)
+      throw new Error(boundedText)
     }
 
     const value: McpResult = {
@@ -305,8 +381,11 @@ function createExecutor(
         : {},
     }
     if (containsImage(content)) {
-      const fallback: ContentBlock[] = [{ type: 'text', text: extractText(content, rawName) }]
-      const projected = await prepareImageProjection(ctx, exec, content, rawName)
+      const fallback: ContentBlock[] = [{ type: 'text', text: boundedText }]
+      const rawProjected = await prepareImageProjection(ctx, exec, content, rawName)
+      const projected = maxResultChars === undefined
+        ? rawProjected
+        : truncateMcpContentBlocks(rawProjected, maxResultChars)
       projections.set(exec, { value, fallback, content: projected })
     }
     return value

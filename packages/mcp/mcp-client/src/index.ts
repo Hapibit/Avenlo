@@ -20,11 +20,41 @@ import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { DEFAULT_MAX_INSTRUCTION_BYTES, RECONNECT_DEFAULTS, resolveReconnectPolicy, startConnection } from './connection.ts'
 import type { ReconnectConfig } from './connection.ts'
 import { registerServerContext } from './server-context.ts'
+import {
+  DEFAULT_DEFER_LOADING_MODE,
+  DEFAULT_DEFER_LOADING_THRESHOLD,
+  DEFAULT_MAX_RESULT_CHARS,
+  resolveDeferLoadingMode,
+  resolveDeferLoadingThreshold,
+  resolveMaxResultChars,
+  type DeferLoadingMode,
+} from './tool-search.ts'
 // Side-effect type import: declaration-merges `ctx.tools` onto Context.
 import type {} from '@deepseek-ai/dsh-tools'
 
 export { createMcpToolDefinition } from './tools.ts'
-export type { McpResult, McpToolDefinitionOptions } from './tools.ts'
+export type { McpResult, McpToolDefinitionOptions, ToolBridgeOptions } from './tools.ts'
+export {
+  DEFAULT_DEFER_LOADING_MODE,
+  DEFAULT_DEFER_LOADING_THRESHOLD,
+  DEFAULT_MAX_RESULT_CHARS,
+  DEFAULT_SEARCH_TOP_K,
+  MAX_SEARCH_TOP_K,
+  McpToolSearchIndex,
+  SEARCH_TOOLS_RAW_NAME,
+  createMcpToolSearchDefinition,
+  summarizeInputSchemaParameters,
+  tokenizeToolText,
+  truncateMcpContentBlocks,
+  truncateMcpText,
+} from './tool-search.ts'
+export type {
+  DeferLoadingMode,
+  McpToolIndexEntry,
+  McpToolSearchMatch,
+  McpToolSearchOptions,
+  TruncatedTextResult,
+} from './tool-search.ts'
 export type { ReconnectConfig, ResolvedReconnectPolicy } from './connection.ts'
 
 /** Cordis plugin name used by loader diagnostics. */
@@ -74,6 +104,18 @@ export interface StdioConfig {
   maxInstructionBytes?: number
   /** Automatic reconnect policy after a lost connection; omission uses the defaults. */
   reconnect?: ReconnectConfig
+  /**
+   * Deferred tool loading mode: `'auto'` defers tools when the server exposes
+   * more than `deferLoadingThreshold` tools, `true` defers all server tools
+   * except `eagerTools`, and `false` disables deferral (default `'auto'`).
+   */
+  deferLoading?: DeferLoadingMode
+  /** Tool count threshold above which `deferLoading: 'auto'` activates deferral (integer >= 1, default 8). */
+  deferLoadingThreshold?: number
+  /** Raw upstream MCP tool names pinned eager even when deferred loading is active. */
+  eagerTools?: readonly string[]
+  /** Maximum model-facing text characters kept before deterministic head/tail truncation (integer >= 1, default 65536). */
+  maxResultChars?: number
 }
 
 /** Config for connecting to an MCP server over Streamable HTTP (SSE). */
@@ -98,6 +140,18 @@ export interface StreamableHttpConfig {
   maxInstructionBytes?: number
   /** Automatic reconnect policy after a lost connection; omission uses the defaults. */
   reconnect?: ReconnectConfig
+  /**
+   * Deferred tool loading mode: `'auto'` defers tools when the server exposes
+   * more than `deferLoadingThreshold` tools, `true` defers all server tools
+   * except `eagerTools`, and `false` disables deferral (default `'auto'`).
+   */
+  deferLoading?: DeferLoadingMode
+  /** Tool count threshold above which `deferLoading: 'auto'` activates deferral (integer >= 1, default 8). */
+  deferLoadingThreshold?: number
+  /** Raw upstream MCP tool names pinned eager even when deferred loading is active. */
+  eagerTools?: readonly string[]
+  /** Maximum model-facing text characters kept before deterministic head/tail truncation (integer >= 1, default 65536). */
+  maxResultChars?: number
 }
 
 /** Configuration for one stdio or Streamable HTTP MCP server. */
@@ -128,6 +182,10 @@ export const Config = z.union([
     failOnStartupError: z.boolean().default(false),
     maxInstructionBytes: z.number().step(1).min(1).default(DEFAULT_MAX_INSTRUCTION_BYTES),
     reconnect: Reconnect,
+    deferLoading: z.union([z.boolean(), z.const('auto')]).default(DEFAULT_DEFER_LOADING_MODE),
+    deferLoadingThreshold: z.number().step(1).min(1).default(DEFAULT_DEFER_LOADING_THRESHOLD),
+    eagerTools: z.array(String).default([]),
+    maxResultChars: z.number().step(1).min(1).default(DEFAULT_MAX_RESULT_CHARS),
   }),
   z.object({
     transport: z.const('streamable-http'),
@@ -138,6 +196,10 @@ export const Config = z.union([
     failOnStartupError: z.boolean().default(false),
     maxInstructionBytes: z.number().step(1).min(1).default(DEFAULT_MAX_INSTRUCTION_BYTES),
     reconnect: Reconnect,
+    deferLoading: z.union([z.boolean(), z.const('auto')]).default(DEFAULT_DEFER_LOADING_MODE),
+    deferLoadingThreshold: z.number().step(1).min(1).default(DEFAULT_DEFER_LOADING_THRESHOLD),
+    eagerTools: z.array(String).default([]),
+    maxResultChars: z.number().step(1).min(1).default(DEFAULT_MAX_RESULT_CHARS),
   }),
 ]) as z<ConfigInput, Config>
 
@@ -152,10 +214,13 @@ export const Config = z.union([
  * @returns startup readiness after connection and initial tool discovery settle.
  */
 export async function apply(ctx: Context, config: Config): Promise<void> {
-  // Fail loud at load: reconnect misconfiguration (including programmatic
-  // construction that bypassed Schemastery) rejects THIS instance before any
-  // effect registers.
+  // Fail loud at load: reconnect and bridge misconfiguration (including
+  // programmatic construction that bypassed Schemastery) rejects THIS instance
+  // before any effect registers.
   const reconnect = resolveReconnectPolicy(config.reconnect, `mcp-client(${config.serverName}): reconnect`)
+  resolveDeferLoadingMode(config.deferLoading, `mcp-client(${config.serverName}): deferLoading`)
+  resolveDeferLoadingThreshold(config.deferLoadingThreshold, `mcp-client(${config.serverName}): deferLoadingThreshold`)
+  resolveMaxResultChars(config.maxResultChars, `mcp-client(${config.serverName}): maxResultChars`)
 
   // Reserve the namespace next: a duplicate `serverName` fails THIS instance
   // at load with an actionable error and leaves the earlier instance intact.

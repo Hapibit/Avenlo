@@ -19,6 +19,15 @@ import {
   renderTutoringAffectGuide,
 } from './context.ts'
 import type { ExpressionContextOptions } from './context.ts'
+import {
+  COMPANION_PERSONA_STATIC_SECTION_NAME,
+  COMPANION_PERSONA_STATIC_SECTION_ORDER,
+  CompanionContextCache,
+  buildExpressionSemanticFingerprint,
+  buildTutoringSemanticFingerprint,
+  classifyMoodLevel,
+  renderCompanionPersonaStaticSection,
+} from './kv-cache-shield.ts'
 import { computeRelationshipSummary } from './relationship.ts'
 import { registerCompanionTools } from './tools.ts'
 import { CompanionUiRemote } from './remote.ts'
@@ -69,6 +78,14 @@ declare module '@deepseek-ai/cordis' {
       relationshipSummary(now?: number): CompanionRelationshipSummary
       /** 只读读取 10 分钟内未过期的桌宠互动情绪余韵。 */
       recentPetMoment(now?: number): CompanionRecentPetMoment | undefined
+      /** 只读读取搭子上下文 KV-Cache 前缀稳定性屏蔽层的命中与抖动抑制遥测。 */
+      contextCacheTelemetry(): {
+        readonly hits: number
+        readonly misses: number
+        readonly suppressedJitterRefreshes: number
+        readonly hitRate: number
+        readonly cachedSessions: number
+      }
     }
   }
   interface Events {
@@ -269,6 +286,33 @@ export type { LifeCommand, LifeOverview, BodyUpdate, BodyAction, BodyActionOutco
 export type Config = CompanionLimits
 export { CompanionUiRemote } from './remote.ts'
 export { AttentionGate } from './attention-gate.ts'
+export {
+  COMPANION_PERSONA_STATIC_SECTION_NAME,
+  COMPANION_PERSONA_STATIC_SECTION_ORDER,
+  CompanionContextCache,
+  DEFAULT_AMBIENT_BUCKET_MINUTES,
+  DEFAULT_AMBIENT_FREEZE_WINDOW_MS,
+  DEFAULT_MAX_CACHED_SESSIONS,
+  bucketClockMinutes,
+  buildExpressionSemanticFingerprint,
+  buildTutoringSemanticFingerprint,
+  canonicalJsonStringify,
+  canonicalizeDuePromises,
+  canonicalizeJsonValue,
+  canonicalizeStringSet,
+  classifyMoodLevel,
+  renderCompanionPersonaStaticSection,
+  stabilizeAmbientForPrompt,
+} from './kv-cache-shield.ts'
+export type {
+  CompanionContextCacheOptions,
+  CompanionContextCacheResult,
+  CompanionContextCacheTelemetry,
+  CompanionSemanticFingerprint,
+  ExpressionFingerprintInput,
+  StabilizedAmbientPromptView,
+  TutoringFingerprintInput,
+} from './kv-cache-shield.ts'
 export { buildPersonaTree, queryPersonaTree, reconcileGrowthWithMemoryChange } from './persona-tree.ts'
 export type {
   GrowthMemoryReconcileResult,
@@ -318,17 +362,28 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     publishTarget.current?.()
   })
   ctx.effect(() => async () => { await scheduler.dispose() })
+  const contextCache = new CompanionContextCache()
+  ctx.effect(() => () => { contextCache.clear() })
+  const isLiveCompanionRoot = (agent: Agent | undefined): agent is Agent => {
+    const agents = ctx.get('agents')
+    return agent !== undefined
+      && agents?.get(agent.id) === agent
+      && agents.roots().includes(agent)
+      && agent.session.header.origin !== 'subagent'
+  }
+  ctx.systemPrompt.section({
+    name: COMPANION_PERSONA_STATIC_SECTION_NAME,
+    order: COMPANION_PERSONA_STATIC_SECTION_ORDER,
+    interpolate: false,
+    text: (context) => {
+      if (!isLiveCompanionRoot(context.agent)) return ''
+      return renderCompanionPersonaStaticSection()
+    },
+  })
   ctx.systemPrompt.section({
     name: 'avenlo-companion:tutoring-affect-guide', order: 350, interpolate: false,
     text: (context) => {
-      const agent = context.agent
-      const agents = ctx.get('agents')
-      if (
-        agent === undefined
-        || agents?.get(agent.id) !== agent
-        || !agents.roots().includes(agent)
-        || agent.session.header.origin === 'subagent'
-      ) return ''
+      if (!isLiveCompanionRoot(context.agent)) return ''
       return renderTutoringAffectGuide()
     },
   })
@@ -336,32 +391,31 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     name: 'avenlo-companion:tutoring-affect', order: 238, required: true, interpolate: false,
     text: (context) => {
       const agent = context.agent
-      const agents = ctx.get('agents')
-      if (
-        agent === undefined
-        || agents?.get(agent.id) !== agent
-        || !agents.roots().includes(agent)
-        || agent.session.header.origin === 'subagent'
-      ) return ''
+      if (!isLiveCompanionRoot(agent)) return ''
       const now = Date.now()
-      return renderTutoringAffectDynamicContext(
-        store.getLearningTrail(agent.session.id, now),
-        store.getTeachingStyle(),
+      const sessionId = agent.session.id
+      const learningTrail = store.getLearningTrail(sessionId, now)
+      const teachingStyle = store.getTeachingStyle()
+      const revisions = store.contextRevisions(sessionId)
+      const fingerprint = buildTutoringSemanticFingerprint({
+        teachingStyle,
+        learningTrailRevision: revisions.learningTrail,
+        learningTrail,
         now,
-      )
+      })
+      return contextCache.getOrRenderTutoring(
+        sessionId,
+        fingerprint,
+        now,
+        () => renderTutoringAffectDynamicContext(learningTrail, teachingStyle, now),
+      ).text
     },
   })
   ctx.systemPrompt.context({
     name: 'avenlo-companion:expression', order: 239, required: true, interpolate: false,
     text: (context) => {
       const agent = context.agent
-      const agents = ctx.get('agents')
-      if (
-        agent === undefined
-        || agents?.get(agent.id) !== agent
-        || !agents.roots().includes(agent)
-        || agent.session.header.origin === 'subagent'
-      ) return ''
+      if (!isLiveCompanionRoot(agent)) return ''
       const now = Date.now()
       const sessionId = agent.session.id
       const day = initializationDay(now)
@@ -379,14 +433,46 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         ? { stageLabel: relSummary.stageLabel, toneHint: relSummary.toneHint }
         : undefined
       const subjectiveInsights = !snapshot.silent ? store.activeSubjectiveInsights(3) : []
-      return renderExpressionContext(snapshot, {
-        ambient: store.ambientNow(sessionId, now, { life, body }),
+      const ambient = store.ambientNow(sessionId, now, { life, body })
+      const revisions = store.contextRevisions(sessionId)
+      const committedMood = store.committedMoodSnapshot()
+      const moodLevel = classifyMoodLevel(
+        { label: snapshot.mood.label, current: committedMood.current },
+        snapshot.moodEnabled !== false,
+      )
+      const fingerprint = buildExpressionSemanticFingerprint({
+        personaRevision: revisions.persona,
+        moodRevision: revisions.mood,
+        lifeRevision: revisions.life,
+        moodLevel,
+        silent: snapshot.silent,
+        playfulness: snapshot.persona.style.playfulness,
+        proactivity: snapshot.proactivity,
         customSchedule,
+        ...(relationship === undefined
+          ? {}
+          : { relationship: { stageId: relSummary.stageId, ...relationship } }),
         ...(recentPetMoment === undefined ? {} : { recentPetMoment }),
+        ambient,
         ...(desktopPulse === undefined ? {} : { desktopPulse }),
-        ...(relationship === undefined ? {} : { relationship }),
         ...(subjectiveInsights.length > 0 ? { subjectiveInsights } : {}),
+        ambientBucketMinutes: contextCache.ambientBucketMinutes,
       })
+      return contextCache.getOrRenderExpression(
+        sessionId,
+        fingerprint,
+        now,
+        () => renderExpressionContext(snapshot, {
+          ambient,
+          customSchedule,
+          compactStaticProse: true,
+          ambientBucketMinutes: contextCache.ambientBucketMinutes,
+          ...(recentPetMoment === undefined ? {} : { recentPetMoment }),
+          ...(desktopPulse === undefined ? {} : { desktopPulse }),
+          ...(relationship === undefined ? {} : { relationship }),
+          ...(subjectiveInsights.length > 0 ? { subjectiveInsights } : {}),
+        }),
+      ).text
     },
   })
   ctx.systemPrompt.context({
@@ -557,6 +643,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     },
     personaTree: () => store.personaTree(),
     queryPersonaTree: (query: string, maxNodes?: number) => store.queryPersonaTree(query, maxNodes),
+    contextCacheTelemetry: () => contextCache.telemetry(),
   })
   publish(false)
   await scheduler.sync(lifetime.signal)
@@ -588,6 +675,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           postures.delete(agent)
           postureSerialized.delete(agent)
           installed.delete(agent)
+          contextCache.evictSession(agent.session.id)
           await store.detachSession(agent.session.id)
         })
         await store.attachSession(agent.session.id)
@@ -618,6 +706,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       await Promise.all(fibers.map(fiber => fiber.dispose()))
       postures.clear()
       postureSerialized.clear()
+      contextCache.clear()
       await store.idle()
     })
     for (const agent of scope.agents.list()) await install(agent)

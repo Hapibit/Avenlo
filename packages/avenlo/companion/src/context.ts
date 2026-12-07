@@ -3,6 +3,11 @@ import type { BodyOverview } from './body-state.ts'
 import { checkNoCredentialRetention } from './growth-retention.ts'
 import { builtinLifeSource, calendarDate, nextCalendarDay, periodKey } from './life.ts'
 import type { DayPlan, LifeOverview, Review } from './life.ts'
+import {
+  canonicalJsonStringify,
+  canonicalizeStringSet,
+  stabilizeAmbientForPrompt,
+} from './kv-cache-shield.ts'
 import type {
   CompanionAmbientNow,
   CompanionGenerationKind,
@@ -140,7 +145,7 @@ export function renderTutoringAffectDynamicContext(
       ...(trailSummary === undefined ? {} : { trail: trailSummary }),
       adaptationHint: learningAdaptationHint(latest, trail),
     }
-    parts.push('<recent_learning_signal>', JSON.stringify(signalPayload), '</recent_learning_signal>')
+    parts.push('<recent_learning_signal>', canonicalJsonStringify(signalPayload), '</recent_learning_signal>')
   }
   parts.push('</companion_tutoring_affect>')
   return parts.join('\n')
@@ -195,7 +200,7 @@ export function renderTutoringAffectContext(
     '<companion_tutoring_affect>',
     ...headerLines,
     '<recent_learning_signal>',
-    JSON.stringify(signalPayload),
+    canonicalJsonStringify(signalPayload),
     '</recent_learning_signal>',
     '</companion_tutoring_affect>',
   ].join('\n')
@@ -215,6 +220,10 @@ export interface ExpressionContextOptions {
   readonly memoryDigest?: readonly string[]
   /** DualMem 角色主观洞察流（已按 `evidenceMemoryIds` 溯源过滤降权项，仅用于保持角色语感温度，非客观事实）。 */
   readonly subjectiveInsights?: readonly string[]
+  /** 当 `avenlo-companion:persona-static` 静态段落已常驻系统提示词时省略动态块内重复静态说明，保留安全静默硬约束。 */
+  readonly compactStaticProse?: boolean
+  /** 可选粗粒度日程相位分桶宽度（分钟，默认 30），用于收敛 `now.start`/`now.end` 避免分钟抖动。 */
+  readonly ambientBucketMinutes?: number
 }
 
 /**
@@ -245,8 +254,12 @@ export function renderExpressionContext(
   const silent = snapshot.silent
   const playfulness = snapshot.persona.style.playfulness
   const proactivity = snapshot.proactivity
-  const duePromises = options?.ambient?.duePromises ?? []
+  const stabilizedAmbient = options?.ambient === undefined
+    ? undefined
+    : stabilizeAmbientForPrompt(options.ambient, options.ambientBucketMinutes)
+  const duePromises = stabilizedAmbient?.duePromises ?? []
   const customSchedule = options?.customSchedule === true
+  const compactStaticProse = options?.compactStaticProse === true
   const recentPetMoment = options?.recentPetMoment
   const desktopPulse = options?.desktopPulse !== undefined
     && options.desktopPulse.category.trim().length > 0
@@ -264,18 +277,22 @@ export function renderExpressionContext(
     }
     : undefined
   const rawDigest = !silent && options?.memoryDigest !== undefined
-    ? options.memoryDigest
-      .map(item => item.trim())
-      .filter(item => item.length > 0 && safeRoleText([item]))
-      .slice(0, 2)
-      .map(item => clip(item, 160))
+    ? canonicalizeStringSet(
+      options.memoryDigest
+        .map(item => item.trim())
+        .filter(item => item.length > 0 && safeRoleText([item]))
+        .slice(0, 2)
+        .map(item => clip(item, 160)),
+    )
     : []
   const subjectiveInsights = !silent && options?.subjectiveInsights !== undefined
-    ? options.subjectiveInsights
-      .map(item => item.trim())
-      .filter(item => item.length > 0 && safeRoleText([item]))
-      .slice(0, 3)
-      .map(item => clip(item, 160))
+    ? canonicalizeStringSet(
+      options.subjectiveInsights
+        .map(item => item.trim())
+        .filter(item => item.length > 0 && safeRoleText([item]))
+        .slice(0, 3)
+        .map(item => clip(item, 160)),
+    )
     : []
   if (
     !silent
@@ -298,17 +315,19 @@ export function renderExpressionContext(
     ...(silent
       ? { constraint: '全局静默免打扰已开启：禁止主动搭话、桌面提醒或外放打扰；仅在用户明确发起对话时简明回应。' }
       : {}),
-    ...(options?.ambient !== undefined
+    ...(stabilizedAmbient !== undefined
       ? {
         now: {
           simulated: true,
           owner: 'companion-self',
-          activity: options.ambient.activity,
-          location: options.ambient.location,
-          start: options.ambient.start,
-          end: options.ambient.end,
-          resting: options.ambient.resting,
-          boundary: '仅搭子自身虚拟小屋模拟日常，非用户行程或双方共同经历；一切以用户当下原话与体验为准。',
+          activity: stabilizedAmbient.activity,
+          location: stabilizedAmbient.location,
+          start: stabilizedAmbient.start,
+          end: stabilizedAmbient.end,
+          resting: stabilizedAmbient.resting,
+          ...(compactStaticProse
+            ? {}
+            : { boundary: '仅搭子自身虚拟小屋模拟日常，非用户行程或双方共同经历；一切以用户当下原话与体验为准。' }),
         },
         ...(duePromises.length > 0 ? { duePromises } : {}),
       }
@@ -318,7 +337,9 @@ export function renderExpressionContext(
         recentPetMoment: {
           kind: recentPetMoment.kind,
           summary: clip(recentPetMoment.summary, 160),
-          triggerNote: '这是最近 10 分钟内在桌面刚发生的真实轻互动余韵；回应时可自然顺着这份小情绪接话，但不影响正常执行任务。',
+          ...(compactStaticProse
+            ? {}
+            : { triggerNote: '这是最近 10 分钟内在桌面刚发生的真实轻互动余韵；回应时可自然顺着这份小情绪接话，但不影响正常执行任务。' }),
         },
       }
       : {}),
@@ -327,7 +348,7 @@ export function renderExpressionContext(
     ...(rawDigest.length > 0 ? { memoryDigest: rawDigest } : {}),
     ...(subjectiveInsights.length > 0 ? { subjectiveInsights } : {}),
   }
-  return `<companion_expression>\n${JSON.stringify(payload)}\n</companion_expression>`
+  return `<companion_expression>\n${canonicalJsonStringify(payload)}\n</companion_expression>`
 }
 
 /** 生活读取参数；未指定日期或周期时保留原近期视图。 */

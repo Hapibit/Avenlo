@@ -43,6 +43,16 @@ import type {
 } from './types.ts'
 
 export {
+  DEFAULT_PROGRESSIVE_MASK_RATIO,
+} from './config.ts'
+export {
+  extractStructuredAnchors,
+  formatStructuredAnchors,
+} from './summarizer.ts'
+export type {
+  StructuredCheckpointAnchors,
+} from './summarizer.ts'
+export {
   DEFAULT_PROACTIVE_FOLD_CONFIG,
   detectSubtaskSpans,
   selectProactiveFoldRange,
@@ -107,6 +117,7 @@ const summarizationModelSchema = z.string()
 const maxTokensSchema = z.number().step(1).min(1)
 const compactionRetriesSchema = z.number().step(1).min(0)
 const maxOverflowRetriesSchema = z.number().step(1).min(0)
+const progressiveMaskRatioSchema = z.union([z.number(), z.const(false)])
 
 const modelPolicy: z<ModelCompactPolicyConfig> = z.object({
   provider: z.string().required(),
@@ -120,6 +131,7 @@ const modelPolicy: z<ModelCompactPolicyConfig> = z.object({
   maxTokens: maxTokensSchema,
   compactionRetries: compactionRetriesSchema,
   maxOverflowRetries: maxOverflowRetriesSchema,
+  progressiveMaskRatio: progressiveMaskRatioSchema,
 })
 
 const proactiveFoldSchema: z<ProactiveFoldConfig> = z.object({
@@ -167,6 +179,7 @@ export class BasicCompactionEngine extends CompactionEngine {
     maxTokens: maxTokensSchema,
     compactionRetries: compactionRetriesSchema,
     maxOverflowRetries: maxOverflowRetriesSchema,
+    progressiveMaskRatio: progressiveMaskRatioSchema,
     modelPolicies: z.array(modelPolicy),
     auto: z.boolean(),
     proactiveFold: proactiveFoldSchema,
@@ -363,6 +376,22 @@ export class BasicCompactionEngine extends CompactionEngine {
       reservedCompletionTokens(agent, info.defaultMaxTokens),
     )
     if (measurement.totalTokens < spec.thresholdTokens) {
+      // Pre-threshold 0-LLM progressive observation masking: compress aged oversized tool
+      // outputs outside recent user turns before full compaction pressure is reached.
+      if (
+        prune !== undefined
+        && spec.progressiveMaskTokens > 0
+        && measurement.totalTokens >= spec.progressiveMaskTokens
+      ) {
+        const masked = prune.pruneAgedToolResults(agent.session)
+        if (masked.pruned.length > 0) {
+          this.ctx.logger.info(
+            `progressive masking: pruned ${masked.pruned.length} aged tool result(s) `
+            + `(-${masked.charsRemoved} chars) below full compaction threshold`,
+          )
+          measurement = meter.measure(agent.session)
+        }
+      }
       const proactive = this.config.proactiveFold
       if (proactive === undefined || !proactive.enabled) return null
       const proactiveThreshold = Math.floor(spec.thresholdTokens * proactive.triggerRatio)

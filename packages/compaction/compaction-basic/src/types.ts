@@ -27,6 +27,12 @@ export interface CompactionPolicyConfig {
   compactionRetries?: number
   /** Maximum retries after canonical context overflow; `0` disables recovery. Defaults to `1`. */
   maxOverflowRetries?: number
+  /**
+   * Pre-threshold context window fraction where 0-LLM progressive observation masking runs on aged tool outputs
+   * when `toolResultPruner` is composed. Must be strictly less than `thresholdRatio`; set `0` or `false` to disable.
+   * Defaults to `0.55` whenever `thresholdRatio > 0.55`.
+   */
+  progressiveMaskRatio?: number | false
 }
 
 /** Exact provider/model override merged over the default compaction policy. */
@@ -61,6 +67,8 @@ interface ResolvedPolicyFields {
   readonly maxTokens: number
   readonly compactionRetries: number
   readonly maxOverflowRetries: number
+  /** Normalized progressive masking ratio (`0` when explicitly disabled; omitted to inherit default `0.55`). */
+  readonly progressiveMaskRatio?: number
 }
 
 /** Validated immutable config whose target-specific defaults remain unresolved. */
@@ -80,5 +88,7 @@ export type ResolvedCompactSpec = Omit<ResolvedTargetPolicy, 'retainRatio' | 're
   /** Adapter-declared full window; token budgets below exclude reserved output tokens. */
   readonly contextWindow: number
   readonly thresholdTokens: number
+  /** Token threshold where 0-LLM progressive masking activates (`0` when disabled). */
+  readonly progressiveMaskTokens: number
   readonly retainTokens: number
 }

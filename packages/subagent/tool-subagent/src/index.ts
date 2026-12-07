@@ -13,7 +13,7 @@ import type { ScopeKey } from '@deepseek-ai/dsh-scope'
 import { defineTool, registerPlanningDelegation } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { Agent, AgentOptions } from '@deepseek-ai/dsh-agent'
-import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Session } from '@deepseek-ai/dsh-session'
@@ -21,16 +21,21 @@ import {
   assertSubagentMaxDepth,
   delegationDepthOf,
   parentAgentOptionsForDelegation,
+  resolveTierAgentOptions,
+  SUBAGENT_COST_TIERS,
 } from '@deepseek-ai/dsh-subagent'
-import type { SubagentProvider } from '@deepseek-ai/dsh-subagent'
+import type { SubagentProvider, SubagentTierRoute, SubagentTierRoutes } from '@deepseek-ai/dsh-subagent'
 import {
   assertAllowedModelSelection,
+  assertValidTierRoutes,
   hasConfiguredLlmSelection,
   hasDelegationModelRequest,
   preflightChildLlmRoute,
   requestedAgentOptions,
+  resolveDelegationTier,
+  tierBaselineAgentOptions,
 } from './model-selection.ts'
-import type { DelegationModelRequest, ModelSelectionPolicy } from './model-selection.ts'
+import type { DelegationModelRequest, DelegationTierRequest, ModelSelectionPolicy } from './model-selection.ts'
 import { registerListSubagentModels } from './list-models.ts'
 import { SubagentPresetSelection, type PresetSelectionConfig, type PresetSelectionRequest } from './preset-selection.ts'
 import type { SubagentModelSelectionConfig } from './model-selection-settings.ts'
@@ -66,6 +71,20 @@ export interface Config extends PresetSelectionConfig {
    */
   agentOptions?: AgentOptions
   /**
+   * Expose the optional `tier` (`light`, `standard`, `heavy`) parameter so the
+   * orchestrator can route read-only, standard, and complex subtasks to
+   * proportionate reasoning budgets or configured {@link tierRoutes}.
+   * Automatically enabled when {@link tierRoutes} is supplied; requires provider
+   * `agentOptions` support.
+   */
+  costTierRouting?: boolean
+  /**
+   * Optional per-tier (`light`, `standard`, `heavy`) child route and token-budget
+   * overrides. Supplying this enables the model-facing `tier` parameter and
+   * requires provider `agentOptions` support.
+   */
+  tierRoutes?: SubagentTierRoutes | undefined
+  /**
    * Maximum child depth: a non-negative safe integer (`0` forbids delegation),
    * or `'provider-managed'` to send no cap. A numeric cap
    * requires the provider's `depthLimit` capability (mount fails loud
@@ -77,6 +96,13 @@ export interface Config extends PresetSelectionConfig {
    */
   maxDepth?: number | 'provider-managed'
 }
+
+const tierRouteSchema = (z.object({
+  provider: z.string().min(1),
+  model: z.string().min(1),
+  reasoningEffort: z.string().min(1) as z<ReturnType<typeof ReasoningEffortId>>,
+  maxTokens: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER),
+}) as z<SubagentTierRoute | undefined>).default(undefined)
 
 export const Config: z<Config> = z.object({
   provider: z.string().required(),
@@ -94,6 +120,12 @@ export const Config: z<Config> = z.object({
     reasoningEffort: ReturnType<typeof ReasoningEffortId>
     maxTokens: number
   }),
+  costTierRouting: z.boolean().default(false),
+  tierRoutes: (z.object({
+    light: tierRouteSchema,
+    standard: tierRouteSchema,
+    heavy: tierRouteSchema,
+  }) as z<SubagentTierRoutes | undefined>).default(undefined),
   agentPreset: z.string().min(1),
   allowedAgentPresets: (z.array(z.string().min(1)).min(1) as z<string[] | undefined>).default(undefined),
   maxDepth: z.union([z.natural().max(Number.MAX_SAFE_INTEGER), z.const('provider-managed' as const)]),
@@ -159,9 +191,11 @@ export async function apply(ctx: Context, config: Config, session?: Session): Pr
   // Direct apply() bypasses Schemastery's numeric constraints. A direct-apply
   // omission stays capless (the schema default only runs through the loader).
   if (config.maxDepth !== 'provider-managed') assertSubagentMaxDepth(config.maxDepth)
+  assertValidTierRoutes(config.tierRoutes)
   const toolName = config.toolName ?? 'subagent'
 
   const modelSelectionCapable = config.modelSelectionSettings === true
+  const tierRoutingEnabled = config.costTierRouting === true || config.tierRoutes !== undefined
   ctx.sessionProjections.register(subagentModelSelectionProjectionDefinition)
 
   const assertSubagentProviderConfiguration = (subagentProvider: SubagentProvider): void => {
@@ -180,6 +214,11 @@ export async function apply(ctx: Context, config: Config, session?: Session): Pr
     if (modelSelectionCapable && !subagentProvider.capabilities.agentOptions) {
       throw new Error(
         `tool-subagent: provider "${subagentProvider.name}" does not support child model selection`,
+      )
+    }
+    if (tierRoutingEnabled && !subagentProvider.capabilities.agentOptions) {
+      throw new Error(
+        `tool-subagent: provider "${subagentProvider.name}" does not support child cost-tier routing`,
       )
     }
 
@@ -247,6 +286,16 @@ export async function apply(ctx: Context, config: Config, session?: Session): Pr
               description: presets.description,
             },
           },
+          ...tierRoutingEnabled ? {
+            tier: {
+              type: 'string' as const,
+              enum: [...SUBAGENT_COST_TIERS],
+              description:
+                'Optional task cost tier for the child agent. Use "light" for read-only search, extraction, or inventory; '
+                + '"standard" for scoped implementation; "heavy" for complex debugging or blind review. '
+                + 'Omit to inherit the default route.',
+            },
+          } : {},
           ...modelSelectionEnabled ? {
             provider: {
               type: 'string' as const,
@@ -289,37 +338,86 @@ export async function apply(ctx: Context, config: Config, session?: Session): Pr
           }
 
           const agentPreset = presets.resolve(args as PresetSelectionRequest)
+          const tier = resolveDelegationTier(args as DelegationTierRequest, tierRoutingEnabled)
           const modelRequest = args as DelegationModelRequest
           const parentOptions = parentAgentOptionsForDelegation(parent)
-          const requiresRoutePreflight = hasDelegationModelRequest(modelRequest)
-            || hasConfiguredLlmSelection(config.agentOptions)
-          const configuredChildAgentOptions = requiresRoutePreflight && providerRouteDefaults !== undefined
-            ? { ...providerRouteDefaults, ...config.agentOptions }
-            : config.agentOptions
-          const requestedChildAgentOptions = requestedAgentOptions(
-            parentOptions,
-            configuredChildAgentOptions,
-            modelRequest,
-            modelSelectionEnabled,
-          )
+          let requestedChildAgentOptions: AgentOptions | undefined
+          let synthesizedTierEffort = false
+          let tierBaselineEffort: AgentOptions['reasoningEffort']
+          if (tier === undefined) {
+            const hasExplicitOrConfiguredRoute = hasDelegationModelRequest(modelRequest)
+              || hasConfiguredLlmSelection(config.agentOptions)
+            const configuredChildAgentOptions = hasExplicitOrConfiguredRoute && providerRouteDefaults !== undefined
+              ? { ...providerRouteDefaults, ...config.agentOptions }
+              : config.agentOptions
+            requestedChildAgentOptions = requestedAgentOptions(
+              parentOptions,
+              configuredChildAgentOptions,
+              modelRequest,
+              modelSelectionEnabled,
+            )
+          } else {
+            const baseline = tierBaselineAgentOptions(parentOptions, providerRouteDefaults, config.agentOptions)
+            const tierResolved = resolveTierAgentOptions(baseline, tier, config.tierRoutes)
+            tierBaselineEffort = baseline.reasoningEffort
+            requestedChildAgentOptions = requestedAgentOptions(
+              parentOptions,
+              tierResolved,
+              modelRequest,
+              modelSelectionEnabled,
+            )
+            synthesizedTierEffort = modelRequest.reasoning_effort === undefined
+              && config.tierRoutes?.[tier]?.reasoningEffort === undefined
+              && requestedChildAgentOptions?.reasoningEffort !== undefined
+              && requestedChildAgentOptions.reasoningEffort === tierResolved.reasoningEffort
+              && tierResolved.reasoningEffort !== baseline.reasoningEffort
+          }
           assertAllowedModelSelection(
             modelSelectionPolicy,
             parentOptions,
             requestedChildAgentOptions,
             modelRequest,
+            tier !== undefined,
           )
+          const requiresRoutePreflight = hasDelegationModelRequest(modelRequest)
+            || hasConfiguredLlmSelection(requestedChildAgentOptions)
+            || (tier === undefined && hasConfiguredLlmSelection(config.agentOptions))
           if (requiresRoutePreflight) {
             const llm = runtimeCtx.get('llm')
             if (llm === undefined) {
               throw new Error('cannot resolve the selected child LLM route because the `llm` service is unavailable')
             }
-            await preflightChildLlmRoute(
-              llm,
-              parentOptions,
-              requestedChildAgentOptions,
-              exec.signal,
-              providerRouteDefaults === undefined,
-            )
+            try {
+              await preflightChildLlmRoute(
+                llm,
+                parentOptions,
+                requestedChildAgentOptions,
+                exec.signal,
+                providerRouteDefaults === undefined,
+              )
+            } catch (error: unknown) {
+              if (
+                synthesizedTierEffort
+                && requestedChildAgentOptions !== undefined
+                && error instanceof LlmError
+                && error.code === 'UNSUPPORTED_REASONING_EFFORT'
+              ) {
+                const { reasoningEffort: _unsupported, ...withoutSynthesized } = requestedChildAgentOptions
+                requestedChildAgentOptions = {
+                  ...withoutSynthesized,
+                  ...tierBaselineEffort !== undefined ? { reasoningEffort: tierBaselineEffort } : {},
+                }
+                await preflightChildLlmRoute(
+                  llm,
+                  parentOptions,
+                  requestedChildAgentOptions,
+                  exec.signal,
+                  providerRouteDefaults === undefined,
+                )
+              } else {
+                throw error
+              }
+            }
             if (runtimeCtx.subagents.getProvider(config.provider) !== subagentProvider) {
               throw new Error(`subagent provider "${config.provider}" changed while resolving the child LLM route; retry the delegation`)
             }

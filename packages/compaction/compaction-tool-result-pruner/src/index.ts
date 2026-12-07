@@ -13,18 +13,34 @@ import type { Session, SessionEvent, SessionSeq, ToolResultMessage } from '@deep
 import type {} from '@deepseek-ai/dsh-compaction'
 // Type-only: the `ctx.tokenMeter` Context merge for the declared injection.
 import type {} from '@deepseek-ai/dsh-token-meter'
-import { codePointLength, DEFAULTS, PRUNE_MARKER, resolveConfig } from './config.ts'
+import {
+  codePointLength,
+  DEFAULTS,
+  PRUNE_MARKER,
+  resolveAgedPruneOptions,
+  resolveConfig,
+} from './config.ts'
 import type {
+  AgedPruneOptions,
   PrunedEntry,
   PruneResult,
   ResolvedConfig,
   ToolResultPruneConfig,
 } from './types.ts'
 
-export { codePointLength, DEFAULTS, PRUNE_MARKER, resolveConfig } from './config.ts'
+export {
+  AGED_PRUNE_DEFAULTS,
+  codePointLength,
+  DEFAULTS,
+  PRUNE_MARKER,
+  resolveAgedPruneOptions,
+  resolveConfig,
+} from './config.ts'
 export type {
+  AgedPruneOptions,
   PrunedEntry,
   PruneResult,
+  ResolvedAgedPruneOptions,
   ResolvedConfig,
   ToolResultPruneConfig,
 } from './types.ts'
@@ -39,6 +55,15 @@ interface SnapshotCandidate {
   readonly seq: SessionSeq
   readonly event: SessionEvent<'tool/result'>
 }
+
+/** Explicit whitelist of user-authored / user-scheduled turn origins that open a user turn. */
+const USER_TURN_SOURCE_KINDS: ReadonlySet<string> = new Set([
+  'user',
+  'avenlo-pet',
+  'avenlo-voice',
+  'goal',
+  'schedule',
+])
 
 /** Deterministic head/middle/tail pruning for current tool-result surface nodes. */
 export class ToolResultPruner extends Service {
@@ -81,11 +106,114 @@ export class ToolResultPruner extends Service {
    * @returns pruned content, or `null` when the text is within budget.
    */
   pruneContent(blocks: readonly ContentBlock[]): ContentBlock[] | null {
-    const totalChars = this.measureContent(blocks)
-    if (totalChars <= this.config.thresholdChars) return null
+    return this._pruneContentWithBudget(blocks, this.config)
+  }
 
-    const removedStart = this.config.headChars
-    const removedEnd = totalChars - this.config.tailChars
+  /**
+   * Prune every over-budget tool result from one stable current-surface snapshot.
+   * Each replacement preserves the complete event data except for `content`,
+   * cites the shadowed node so replay can recover the replacement input, and is
+   * immediately preceded by a `compaction/prune` shadow-price event pricing the
+   * shadowed node through the injected token meter, so pure consumers can
+   * subtract it without per-node state.
+   * @param session - session whose current surface is rewritten.
+   * @returns landed replacements and aggregate Unicode-code-point savings.
+   * @throws when the session rejects a replacement; replacements committed
+   * earlier in the pass remain durable.
+   */
+  pruneSession(session: Session): PruneResult {
+    const candidates: SnapshotCandidate[] = []
+    for (const seq of [...session.surface.nodes]) {
+      // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
+      const event = session.eventAt(seq)
+      /* v8 ignore next -- surface seqs are validated contiguous log references. */
+      if (event?.type === 'tool/result') candidates.push({ seq, event })
+    }
+    return this._pruneCandidates(session, candidates, this.config)
+  }
+
+  /**
+   * Progressively mask oversized tool results older than the most recent
+   * `protectRecentUserTurns` user turns using tighter aged character budgets,
+   * while keeping recent working context 100% verbatim. Uses the exact same
+   * `compaction/prune` shadow-price and `surfaceOp: replace` protocol as
+   * {@link pruneSession}, preserving rich non-text blocks and Unicode code-point
+   * boundaries.
+   * @param session - session whose aged tool-result surface nodes are rewritten.
+   * @param options - optional overrides for recent-turn protection and aged budgets.
+   * @returns landed replacements and aggregate Unicode-code-point savings.
+   */
+  pruneAgedToolResults(session: Session, options: AgedPruneOptions = {}): PruneResult {
+    const aged = resolveAgedPruneOptions(options)
+    const surfaceNodes = [...session.surface.nodes]
+    const userTurnStartIndices: number[] = []
+    const fallbackTurnStartIndices: number[] = []
+    let lastFallbackTurn: number | undefined
+
+    for (let idx = 0; idx < surfaceNodes.length; idx += 1) {
+      const seq = surfaceNodes[idx]
+      /* v8 ignore next -- index bounded by surfaceNodes.length. */
+      if (seq === undefined) continue
+      // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
+      const event = session.eventAt(seq)
+      /* v8 ignore next -- surface seqs are validated contiguous log references. */
+      if (event === undefined) continue
+      if (event.type === 'user/message') {
+        const source: { readonly kind: string } = event.data.source
+        if (USER_TURN_SOURCE_KINDS.has(source.kind)) {
+          userTurnStartIndices.push(idx)
+        }
+      } else if (event.type === 'assistant/message' || event.type === 'tool/result') {
+        if (event.data.turn !== lastFallbackTurn) {
+          lastFallbackTurn = event.data.turn
+          fallbackTurnStartIndices.push(idx)
+        }
+      }
+    }
+
+    const turnStartIndices = userTurnStartIndices.length > 0
+      ? userTurnStartIndices
+      : fallbackTurnStartIndices
+
+    let protectedFromIdx: number
+    if (aged.protectRecentUserTurns === 0) {
+      protectedFromIdx = surfaceNodes.length
+    } else if (turnStartIndices.length < aged.protectRecentUserTurns) {
+      return { pruned: [], charsRemoved: 0 }
+    } else {
+      const boundaryIdx = turnStartIndices[turnStartIndices.length - aged.protectRecentUserTurns]
+      /* v8 ignore next -- length guard above guarantees an in-bounds index. */
+      if (boundaryIdx === undefined) return { pruned: [], charsRemoved: 0 }
+      protectedFromIdx = boundaryIdx
+    }
+
+    const candidates: SnapshotCandidate[] = []
+    for (let idx = 0; idx < protectedFromIdx; idx += 1) {
+      const seq = surfaceNodes[idx]
+      /* v8 ignore next -- index bounded by protectedFromIdx <= surfaceNodes.length. */
+      if (seq === undefined) continue
+      // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
+      const event = session.eventAt(seq)
+      if (event?.type === 'tool/result') candidates.push({ seq, event })
+    }
+
+    return this._pruneCandidates(session, candidates, {
+      thresholdChars: aged.agedThresholdChars,
+      headChars: aged.agedHeadChars,
+      tailChars: aged.agedTailChars,
+    })
+  }
+
+  /** Replace an over-budget text middle using explicit code-point budgets. */
+  private _pruneContentWithBudget(
+    blocks: readonly ContentBlock[],
+    budget: ResolvedConfig,
+  ): ContentBlock[] | null {
+    const totalChars = this.measureContent(blocks)
+    if (totalChars <= budget.thresholdChars) return null
+
+    const removedStart = budget.headChars
+    const removedEnd = totalChars - budget.tailChars
     const pruned: ContentBlock[] = []
     let consumed = 0
     let markerInserted = false
@@ -115,38 +243,23 @@ export class ToolResultPruner extends Service {
     if (!markerInserted) throw new Error('tool-result prune: failed to locate the removed text span')
     const charsAfter = this.measureContent(pruned)
     /* v8 ignore next -- config validation fixes the emitted head + marker + tail budget. */
-    if (charsAfter > this.config.thresholdChars || charsAfter >= totalChars) {
+    if (charsAfter > budget.thresholdChars || charsAfter >= totalChars) {
       throw new Error('tool-result prune: replacement must be smaller and within threshold')
     }
     return pruned
   }
 
-  /**
-   * Prune every over-budget tool result from one stable current-surface snapshot.
-   * Each replacement preserves the complete event data except for `content`,
-   * cites the shadowed node so replay can recover the replacement input, and is
-   * immediately preceded by a `compaction/prune` shadow-price event pricing the
-   * shadowed node through the injected token meter, so pure consumers can
-   * subtract it without per-node state.
-   * @param session - session whose current surface is rewritten.
-   * @returns landed replacements and aggregate Unicode-code-point savings.
-   * @throws when the session rejects a replacement; replacements committed
-   * earlier in the pass remain durable.
-   */
-  pruneSession(session: Session): PruneResult {
-    const candidates: SnapshotCandidate[] = []
-    for (const seq of [...session.surface.nodes]) {
-      // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-      const event = session.eventAt(seq)
-      /* v8 ignore next -- surface seqs are validated contiguous log references. */
-      if (event?.type === 'tool/result') candidates.push({ seq, event })
-    }
-
+  /** Commit shadow-priced in-place replacements for one candidate snapshot under a budget. */
+  private _pruneCandidates(
+    session: Session,
+    candidates: readonly SnapshotCandidate[],
+    budget: ResolvedConfig,
+  ): PruneResult {
     const pruned: PrunedEntry[] = []
     let charsRemoved = 0
     for (const { seq, event } of candidates) {
       const original = session.deriveEventMessage(event) as ToolResultMessage
-      const content = this.pruneContent(original.content)
+      const content = this._pruneContentWithBudget(original.content, budget)
       if (content === null) continue
       const charsBefore = this.measureContent(original.content)
       const charsAfter = this.measureContent(content)

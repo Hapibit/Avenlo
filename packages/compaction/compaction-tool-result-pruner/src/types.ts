@@ -39,3 +39,27 @@ export interface PruneResult {
   /** Total Unicode code points removed across replacements. */
   readonly charsRemoved: number
 }
+
+/** Options for age-aware progressive observation masking of older tool outputs. */
+export interface AgedPruneOptions {
+  /** Number of most recent user-initiated turns kept 100% verbatim. Defaults to `2`. */
+  readonly protectRecentUserTurns?: number
+  /** Mask aged tool outputs whose text exceeds this many Unicode code points. Defaults to `2048`. */
+  readonly agedThresholdChars?: number
+  /** Maximum leading Unicode code points retained for an aged tool output. Defaults to `768`. */
+  readonly agedHeadChars?: number
+  /** Maximum trailing Unicode code points retained for an aged tool output. Defaults to `512`. */
+  readonly agedTailChars?: number
+}
+
+/** Validated, detached, deeply immutable options for aged tool-result masking. */
+export interface ResolvedAgedPruneOptions {
+  /** Number of most recent user-initiated turns protected from masking. */
+  readonly protectRecentUserTurns: number
+  /** Aged tool-output text threshold in Unicode code points. */
+  readonly agedThresholdChars: number
+  /** Maximum leading Unicode code points retained for aged outputs. */
+  readonly agedHeadChars: number
+  /** Maximum trailing Unicode code points retained for aged outputs. */
+  readonly agedTailChars: number
+}

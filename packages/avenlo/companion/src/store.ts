@@ -113,7 +113,11 @@ export class CompanionStore {
   private disposed = false
   private readonly postures = new Map<SessionId, SessionPosture>()
   private readonly learningTrails = new Map<SessionId, CompanionLearningSignal[]>()
+  private readonly learningTrailRevisions = new Map<SessionId, number>()
   private readonly learningHighlights: CompanionLearningHighlight[]
+  private personaRevision = 0
+  private moodRevision = 0
+  private lifeRevision = 0
   private vibePreset: CompanionVibePreset | undefined
   private vibeProactivityOverride: number | undefined
   private defaultPosture: SessionPosture = { label: '自然' }
@@ -168,7 +172,7 @@ export class CompanionStore {
    */
   initializeLegacyDefaults(signal?: AbortSignal): Promise<void> {
     return this.serialize(async () => {
-      this.record = await initializeLegacyPersonaFile(
+      const next = await initializeLegacyPersonaFile(
         this.path,
         this.maxGrowth,
         (current) => { this.validate(current) },
@@ -178,6 +182,10 @@ export class CompanionStore {
         },
         signal,
       )
+      if (!isDeepStrictEqual(this.record, next)) {
+        this.personaRevision += 1
+      }
+      this.record = next
     }, signal)
   }
 
@@ -194,7 +202,10 @@ export class CompanionStore {
         validatePersonaRecord(next, this.maxGrowth)
         this.assertSnapshot(next, decayMood(this.mood, Date.now()), this.vitals, [createMood(0)])
       },
-      onCommitted: (next) => { this.record = next },
+      onCommitted: (next) => {
+        this.record = next
+        this.personaRevision += 1
+      },
       signal,
     }), signal)
   }
@@ -296,6 +307,7 @@ export class CompanionStore {
       }, signal)
       this.record = next
       this.vibeProactivityOverride = undefined
+      this.personaRevision += 1
       return baseline
     }, signal)
   }
@@ -314,7 +326,36 @@ export class CompanionStore {
     return this.serialize(() => {
       this.postures.delete(session)
       this.learningTrails.delete(session)
+      this.learningTrailRevisions.delete(session)
     })
+  }
+  /**
+   * 只读返回供 KV-Cache 前缀稳定性屏蔽层使用的单调状态修订号（零磁盘 I/O，不推进时钟）。
+   * @param session - 可选根会话标识，用于附加会话级学习轨迹修订号。
+   * @returns 包含人设、显式心情、生活编辑与可选会话学习轨迹版本号的只读对象。
+   */
+  contextRevisions(session?: SessionId): {
+    readonly persona: number
+    readonly mood: number
+    readonly life: number
+    readonly learningTrail: number
+  } {
+    return {
+      persona: this.personaRevision,
+      mood: this.moodRevision,
+      life: this.lifeRevision,
+      learningTrail: session === undefined ? 0 : (this.learningTrailRevisions.get(session) ?? 0),
+    }
+  }
+  /**
+   * 只读返回最近一次已提交的原始模拟心情标签与三维值（不含被动时间衰减），供稳定语义指纹判定使用。
+   * @returns 脱离内部引用的已提交心情标签与三维数值副本。
+   */
+  committedMoodSnapshot(): Pick<MoodState, 'label' | 'current'> {
+    return {
+      label: this.mood.label,
+      current: { ...this.mood.current },
+    }
   }
   /** 全局投影不含姿态；指定会话时另附该会话的只读姿态。
    * @param session - 真实根 Session 身份；省略快照参数时只返回全局域。
@@ -365,6 +406,7 @@ export class CompanionStore {
     })
     this.mood = mood
     this.eventNo = eventNo
+    this.moodRevision += 1
   }
   private nextEventNumber(persisted = 0): number {
     const next = Math.max(this.eventNo, persisted) + 1
@@ -399,6 +441,7 @@ export class CompanionStore {
     })
     this.vitals = vitals
     this.eventNo = eventNo
+    this.moodRevision += 1
     if (meal !== undefined && this.body.enabled()) {
       await this.body.meal(meal.beforeHunger, meal.current, meal.now, this.life.overview(currentDay(meal.now)).schedule)
     }
@@ -406,6 +449,7 @@ export class CompanionStore {
 
   private recordRecentMoment(kind: CompanionExtendedPetAction, at: number, summary: string): void {
     this.recentPetMoment = { kind, at, expiresAt: at + RECENT_PET_MOMENT_TTL_MS, summary }
+    this.moodRevision += 1
   }
 
   /**
@@ -492,10 +536,12 @@ export class CompanionStore {
       const refreshed: CompanionLearningSignal = { ...latest, at: safeNow, expiresAt: signal.expiresAt }
       existing[existing.length - 1] = refreshed
       this.learningTrails.set(session, existing)
+      this.learningTrailRevisions.set(session, (this.learningTrailRevisions.get(session) ?? 0) + 1)
       return { ...refreshed }
     }
     const nextTrail = [...existing, signal].slice(-MAX_LEARNING_TRAIL_ENTRIES)
     this.learningTrails.set(session, nextTrail)
+    this.learningTrailRevisions.set(session, (this.learningTrailRevisions.get(session) ?? 0) + 1)
     this.recordLearningHighlight(signal, session, { graphFilePath, sourceDoc })
     return { ...signal }
   }
@@ -763,6 +809,7 @@ export class CompanionStore {
       for (const sessionId of this.postures.keys()) {
         this.postures.set(sessionId, structuredClone(spec.posture))
       }
+      this.personaRevision += 1
     }, signal)
   }
   /** 用户一键控制全局静默免打扰开关，即时写入并约束所有表达入口。
@@ -876,7 +923,8 @@ export class CompanionStore {
           return { changedIds: [], demotedIds: [], flaggedIds: [] }
         }
       }
-      return mutatePersonaFile({
+      let mutated = false
+      const outcome = await mutatePersonaFile({
         path: this.path,
         skipWriteIfUnchanged: true,
         change: (next) => {
@@ -885,6 +933,7 @@ export class CompanionStore {
           })
           if (reconciled.changedIds.length > 0) {
             next.growth = reconciled.updated
+            mutated = true
           }
           return {
             changedIds: reconciled.changedIds,
@@ -896,9 +945,13 @@ export class CompanionStore {
           validatePersonaRecord(next, this.maxGrowth)
           this.assertSnapshot(next, decayMood(this.mood, Date.now()), this.vitals, [createMood(0)])
         },
-        onCommitted: (next) => { this.record = next },
+        onCommitted: (next) => {
+          this.record = next
+          if (mutated) this.personaRevision += 1
+        },
         signal: options?.signal,
       })
+      return outcome
     }, options?.signal)
   }
   /** 纯只读构建 PersonaTree 三层成长树与 DualMem 主观洞察流总览。 */
@@ -959,7 +1012,10 @@ export class CompanionStore {
    */
   removeLifeHistory(target: Parameters<HomeLifeStore['removeHistory']>[0], signal: AbortSignal): Promise<void> {
     const captured = structuredClone(target)
-    return this.serialize(() => this.life.removeHistory(captured, signal), signal)
+    return this.serialize(async () => {
+      await this.life.removeHistory(captured, signal)
+      this.lifeRevision += 1
+    }, signal)
   }
 
   /** 将规范饥渴困、周期和搭子的当前心情组合成模拟身体快照。
@@ -1093,9 +1149,10 @@ export class CompanionStore {
    * @param signal - 写入前的排队及文件锁取消信号。
    */
   applyLife(command: LifeCommand, source: Parameters<HomeLifeStore['apply']>[1], signal: AbortSignal): Promise<void> {
-    return this.serialize(() => {
+    return this.serialize(async () => {
       assertLifeCommandAllowed(command, source, () => this.life.overview(currentDay()).settings)
-      return this.life.apply(command, source, signal)
+      await this.life.apply(command, source, signal)
+      this.lifeRevision += 1
     }, signal)
   }
 
@@ -1104,9 +1161,10 @@ export class CompanionStore {
    * @param signal - 排队及文件锁等待期间的取消信号。
    */
   updateBody(update: BodyUpdate, signal: AbortSignal): Promise<void> {
-    return this.serialize(() => {
+    return this.serialize(async () => {
       checkNoCredentialRetention([update.note, update.extraPrompt, update.alwaysPrompt].filter((value): value is string => typeof value === 'string'))
-      return this.body.update(update, signal)
+      await this.body.update(update, signal)
+      this.lifeRevision += 1
     }, signal)
   }
 
@@ -1132,6 +1190,7 @@ export class CompanionStore {
       }
       if (action === 'reroll') {
         await this.body.act(action, signal, beforeSnapshot.vitals.current, life.schedule)
+        this.lifeRevision += 1
         return createRerollOutcome(beforeSnapshot.mood.label)
       }
       if (!['comfort', 'annoy', 'calm'].includes(action)) {
@@ -1228,6 +1287,7 @@ export class CompanionStore {
       const moodLabelAfter = this.mood.label
       const reactionLine = transition.reactionLineFor(moodLabelAfter)
       this.recordRecentMoment(transition.momentKind, afterNow, reactionLine)
+      this.lifeRevision += 1
 
       return {
         action,

@@ -114,6 +114,18 @@ export { SubagentError } from './error.ts'
 export { markReadOnlyPlanningProvider } from './plan-provider.ts'
 export { assertSubagentMaxDepth, delegationDepthOf } from './depth.ts'
 export {
+  DEFAULT_LIGHT_TIER_MAX_TOKENS,
+  isSubagentCostTier,
+  resolveTierAgentOptions,
+  SUBAGENT_COST_TIERS,
+} from './cost-tier.ts'
+export type { SubagentCostTier, SubagentTierRoute, SubagentTierRoutes } from './cost-tier.ts'
+export {
+  boundSubagentResultBlocks,
+  boundSubagentResultText,
+  DEFAULT_SUBAGENT_RESULT_MAX_CHARS,
+} from './parent-result.ts'
+export {
   appendDelegatedPolicyOverrides,
   applyChildComposition,
   captureDelegatedPolicyOverrides,
