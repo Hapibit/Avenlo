@@ -86,9 +86,9 @@
 
 - **发布页**：[Avenlo v1.0.0 Release](https://github.com/Hapibit/Avenlo/releases/tag/v1.0.0)
 - **完整版安装包（推荐）**：[`Avenlo-1.0-Setup.exe`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Setup.exe)（`431.6 MiB`，开箱即用，支持本地离线解析扫描件）
-  - SHA-256：`0170e180337e838d5be40d85cd8ab9bd0cb50cf2f0f7771af9a847336a1d7885`
+  - SHA-256：`b0ed03ba26a3bce1df8599a7ed2f85f198f36e244b566b1bd97b574178302b11`
 - **轻量版安装包**：[`Avenlo-1.0-Setup-Lite.exe`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Setup-Lite.exe)（`374.1 MiB`，不含离线扫描件识别，体积更轻）
-  - SHA-256：`2d29b3694d7b5fd48aed527c2c42546cace304d5cc506295ed34329122ea74cb`
+  - SHA-256：`49d5b616f6df2b5cb488ad9426aefdda9fd102cd25570c8bb4cdeb803cd505b9`
 - **官方宣传片**：[`Avenlo-1.0-Launch-Promo.mp4`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Launch-Promo.mp4)（720p · 7.91 MB，01:08）
 
 > 开源安装包未签名，若触发 Windows SmartScreen 提示，核对 SHA-256 一致后选择「仍要运行」即可。打开应用后在左下角「设置」中填入 DeepSeek 或阿里云百炼 API Key 即可开始使用。
