@@ -503,6 +503,8 @@ export interface LiveSettingsConnectionSectionProps {
   readonly providerError: string
   readonly providerNotice: string
   readonly savingProvider: boolean
+  readonly testingOpenaiPreview?: boolean
+  readonly openaiPreviewBadge?: string
   readonly onProviderChange: (next: VoiceProviderKind) => void
   readonly onRegionChange: (next: string) => void
   readonly onWorkspaceIdChange: (next: string) => void
@@ -514,6 +516,7 @@ export interface LiveSettingsConnectionSectionProps {
   readonly onOpenaiTtsVoiceChange: (next: string) => void
   readonly onOpenaiApiKeyChange: (next: string) => void
   readonly onClearOpenaiApiKey?: () => void
+  readonly onTestOpenaiPreview?: () => void
   readonly onSaveProvider: () => void
 }
 
@@ -756,15 +759,30 @@ export function LiveSettingsConnectionSection(props: LiveSettingsConnectionSecti
             >
               {props.t(props.savingProvider ? 'settings.connection.saving' : 'settings.connection.save')}
             </Button>
+            {isOpenAi && props.onTestOpenaiPreview !== undefined && (
+              <Button
+                variant="outline"
+                size="md"
+                disabled={locked || props.savingProvider || props.testingOpenaiPreview === true}
+                onClick={props.onTestOpenaiPreview}
+              >
+                {props.t(props.testingOpenaiPreview === true ? 'settings.openai.testingPreview' : 'settings.openai.testPreview')}
+              </Button>
+            )}
             {isOpenAi && props.openaiHasKey && props.onClearOpenaiApiKey !== undefined && (
               <Button
                 variant="outline"
                 size="md"
-                disabled={locked || props.savingProvider}
+                disabled={locked || props.savingProvider || props.testingOpenaiPreview === true}
                 onClick={props.onClearOpenaiApiKey}
               >
                 {props.t('settings.openai.clearKey')}
               </Button>
+            )}
+            {isOpenAi && props.openaiPreviewBadge !== undefined && props.openaiPreviewBadge.length > 0 && (
+              <span className={css.badge} data-tone="success" role="status">
+                {props.openaiPreviewBadge}
+              </span>
             )}
             {props.providerNotice.length > 0 && <span className={css.statusText} role="status">{props.providerNotice}</span>}
             {!isOpenAi && (

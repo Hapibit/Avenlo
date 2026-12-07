@@ -396,6 +396,57 @@
   margin-block-start: 6px;
 }
 
+.previewBox {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-block-start: 8px;
+  padding-block-start: 8px;
+  border-block-start: 0.5px solid var(--dsw-alias-border-l3);
+}
+
+.previewBox .field {
+  margin-block: 0;
+}
+
+.previewVerdict {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 4px 8px;
+  border-radius: var(--dsw-radius-sm);
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.previewVerdictDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  corner-shape: round;
+  flex: none;
+  background: currentColor;
+}
+
+.previewVerdict[data-verdict='protected'] {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 11%, transparent);
+  color: var(--dsw-alias-state-business-primary);
+  font-weight: 500;
+}
+
+.previewVerdict[data-verdict='allowed-override'] {
+  background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 12%, transparent);
+  color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 78%, var(--dsw-alias-label-primary));
+  font-weight: 500;
+}
+
+.previewVerdict[data-verdict='unprotected'] {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-secondary);
+}
+
 @media (hover: hover) and (pointer: fine) {
   .trigger:hover {
     background: var(--dsw-alias-interactive-bg-hover);

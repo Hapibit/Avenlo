@@ -47,6 +47,7 @@ type SelectedProps = Omit<
   | 'embedding'
   | 'useEmbeddingSettings'
   | 'discoverLocalEmbeddings'
+  | 'testEmbeddingConnection'
   | 'rerank'
   | 'useRerankSettings'
   | 'ocr'
@@ -54,7 +55,10 @@ type SelectedProps = Omit<
   | 'inspectLocalPdfOcr'
   | 'localPdfOcrStatus'
 >
-type EmbeddingProps = Pick<KnowledgeSettingsProps, 'embedding' | 'useEmbeddingSettings' | 'discoverLocalEmbeddings'>
+type EmbeddingProps = Pick<
+  KnowledgeSettingsProps,
+  'embedding' | 'useEmbeddingSettings' | 'discoverLocalEmbeddings' | 'testEmbeddingConnection'
+>
 type RerankProps = Pick<KnowledgeSettingsProps, 'rerank' | 'useRerankSettings'>
 type OcrProps = Pick<KnowledgeSettingsProps, 'ocr' | 'useOcrSettings' | 'inspectLocalPdfOcr' | 'localPdfOcrStatus'>
 
@@ -106,6 +110,7 @@ export function KnowledgeSettings({
   embedding,
   useEmbeddingSettings,
   discoverLocalEmbeddings,
+  testEmbeddingConnection,
   rerank,
   useRerankSettings,
   ocr,
@@ -229,6 +234,7 @@ export function KnowledgeSettings({
                 embedding={embedding}
                 useEmbeddingSettings={useEmbeddingSettings}
                 {...(discoverLocalEmbeddings === undefined ? {} : { discoverLocalEmbeddings })}
+                {...(testEmbeddingConnection === undefined ? {} : { testEmbeddingConnection })}
                 t={t}
                 {...(activeWorkspace === undefined ? {} : { workspace: activeWorkspace })}
               />
@@ -262,6 +268,7 @@ export function KnowledgeSettings({
           embedding={embedding}
           useEmbeddingSettings={useEmbeddingSettings}
           {...(discoverLocalEmbeddings === undefined ? {} : { discoverLocalEmbeddings })}
+          {...(testEmbeddingConnection === undefined ? {} : { testEmbeddingConnection })}
           onRagflowActiveChange={setRagflowActive}
           {...rerankProps}
           {...ocrProps}
@@ -284,6 +291,7 @@ export function KnowledgeSettings({
                 embedding={embedding}
                 useEmbeddingSettings={useEmbeddingSettings}
                 {...(discoverLocalEmbeddings === undefined ? {} : { discoverLocalEmbeddings })}
+                {...(testEmbeddingConnection === undefined ? {} : { testEmbeddingConnection })}
                 t={t}
               />
               {rerank !== undefined && useRerankSettings !== undefined && (
@@ -395,6 +403,7 @@ function WorkspaceSelection({
   embedding,
   useEmbeddingSettings,
   discoverLocalEmbeddings,
+  testEmbeddingConnection,
   rerank,
   useRerankSettings,
   ocr,
@@ -465,6 +474,7 @@ function WorkspaceSelection({
             embedding={embedding}
             useEmbeddingSettings={useEmbeddingSettings}
             {...(discoverLocalEmbeddings === undefined ? {} : { discoverLocalEmbeddings })}
+            {...(testEmbeddingConnection === undefined ? {} : { testEmbeddingConnection })}
             t={t}
             {...(workspace === undefined ? {} : { workspace })}
           />

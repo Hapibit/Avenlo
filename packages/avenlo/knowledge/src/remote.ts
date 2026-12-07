@@ -13,6 +13,11 @@ import type {} from '@deepseek-ai/dsh-client-connection'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { realpathNormalize, WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import type { WorkspaceKnowledgeAccess, WorkspaceKnowledgeAccessManager } from './access.ts'
+import { readBailianEmbeddingKey } from './bailian-embedding.ts'
+import {
+  normalizeEmbeddingProbeEndpoint,
+  testEmbeddingConnection as probeEmbeddingConnection,
+} from './embedding-probe.ts'
 import { emitKnowledgeRevisionChanged } from './events.ts'
 import { discoverLocalEmbeddingEndpoints } from './local-embedding-discovery.ts'
 import {
@@ -21,6 +26,8 @@ import {
 } from './local-pdf-ocr.ts'
 import { verifyRagliteSearch } from './raglite/citations.ts'
 import type {
+  EmbeddingProbeRequest,
+  EmbeddingProbeResult,
   KnowledgeFilePage,
   KnowledgeLibrarySummary,
   KnowledgeLocalPdfOcrStatus,
@@ -527,6 +534,69 @@ export class KnowledgeUiRemote extends TypertRemoteService {
     const { outcomes } = await discoverLocalEmbeddingEndpoints({ signal: combined })
     combined.throwIfAborted()
     return outcomes
+  }
+
+  /**
+   * Test connectivity and vector dimensions for a local loopback or remote HTTPS embedding endpoint.
+   * Automatically resolves stored Bailian credentials when testing an official DashScope HTTPS host without an explicit key.
+   * @param request - Target provider hint, endpoint URL, model identifier, and optional API key.
+   * @param signal - Request cancellation signal.
+   * @returns Discriminated probe result with dimensions and latency, or a secret-redacted error message.
+   */
+  @Remote
+  async testEmbeddingConnection(
+    request: EmbeddingProbeRequest,
+    signal: AbortSignal,
+  ): Promise<EmbeddingProbeResult> {
+    const combined = this.control(signal)
+    let normalizedEndpoint: string
+    try {
+      normalizedEndpoint = normalizeEmbeddingProbeEndpoint(request.endpoint)
+    } catch (error) {
+      return {
+        ok: false,
+        latencyMs: 0,
+        error: error instanceof Error ? error.message : String(error),
+      }
+    }
+
+    const explicitKey = request.apiKey?.trim()
+    let resolvedKey = explicitKey !== undefined && explicitKey.length > 0 ? explicitKey : undefined
+    const provider = request.provider?.trim().toLowerCase()
+    const parsedEndpoint = URL.parse(normalizedEndpoint)
+    const isOfficialBailianHttps = parsedEndpoint !== null
+      && parsedEndpoint.protocol === 'https:'
+      && (parsedEndpoint.hostname === 'dashscope.aliyuncs.com' || parsedEndpoint.hostname === 'dashscope-intl.aliyuncs.com')
+
+    if (resolvedKey === undefined && provider === 'bailian' && !isOfficialBailianHttps) {
+      return {
+        ok: false,
+        latencyMs: 0,
+        error: '百炼词向量仅支持官方 DashScope HTTPS 接口地址。',
+      }
+    }
+
+    if (resolvedKey === undefined && (provider === 'bailian' || (provider === undefined && isOfficialBailianHttps))) {
+      resolvedKey = await readBailianEmbeddingKey(this.ctx.get('credentials'), process.env)
+      combined.throwIfAborted()
+      if (resolvedKey === undefined && provider === 'bailian') {
+        return {
+          ok: false,
+          latencyMs: 0,
+          error: '请先在「模型」或「语音通话」设置中保存百炼 API 密钥。',
+        }
+      }
+    }
+
+    return probeEmbeddingConnection(
+      {
+        ...(request.provider === undefined ? {} : { provider: request.provider }),
+        endpoint: normalizedEndpoint,
+        model: request.model,
+        ...(resolvedKey === undefined ? {} : { apiKey: resolvedKey }),
+      },
+      { signal: combined },
+    )
   }
 
   /**

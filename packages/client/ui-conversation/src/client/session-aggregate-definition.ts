@@ -91,8 +91,7 @@ function isSessionAggregateSnapshot(value: unknown): value is SessionAggregateSn
 export function readSessionAggregateSnapshot(
   views: { readonly get: (target: never) => unknown },
 ): SessionAggregateSnapshot | undefined {
-  const reader = views as unknown as { readonly get: (target: string) => unknown }
-  const raw = reader.get(SESSION_AGGREGATE_TARGET)
+  const raw: unknown = Reflect.apply(views.get, views, [SESSION_AGGREGATE_TARGET])
   return isSessionAggregateSnapshot(raw) ? raw : undefined
 }
 

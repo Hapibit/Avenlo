@@ -7,389 +7,69 @@ import type {
 } from '@deepseek-ai/dsh-avenlo-graph/types'
 import { useEffect, useMemo, useSyncExternalStore } from 'react'
 import {
-  emptyGraph, fromGraph, isGraphType, isSafeRelativeSourcePath, parseGraph, toEdges, toNodes,
-  type AnyGraphNode, type GraphDocumentMeta, type GraphEdge, type GraphFile, type GraphNodeData, type GraphType,
+  fromGraph, parseGraph, toEdges, toNodes,
+  type AnyGraphNode, type GraphDocumentMeta, type GraphEdge, type GraphFile, type GraphType,
 } from './graph.ts'
-import type { GraphKey } from './locales.ts'
-import { mergeGraphThreeWay, stableGraphEqual, type GraphMergeConflict } from './merge.ts'
+import { stableGraphEqual } from './merge.ts'
 import { buildSelectionState, selectionStateKey } from './selection-state.ts'
 import { selectionResult, waitForRetry, type GraphSelectionRemote } from './selection-remote.ts'
+import {
+  basenameOfPath,
+  cloneHistoryEntry,
+  fileStorageKeyOf,
+  GRAPH_PERSIST_DEBOUNCE_MS,
+  GRAPH_STORAGE_PREFIX,
+  hydrateGraphSessionState,
+  listStoredWorkspaceGraphPaths,
+  MAX_MEMORY_HISTORY,
+  MAX_PERSISTED_HISTORY,
+  metaFromGraph,
+  migrateWorkspaceRenameStorage,
+  NO_WORKSPACE_FILE,
+  peekStoredWorkspaceGraphMeta,
+  persistGraphDraft,
+  readStoredWorkspaceViewport,
+  sameHistorySnapshot,
+  sameSelectedIds,
+  sameSelectionGraph,
+  WRITE_REPLAY_LIMIT,
+  WRITE_WATCH_RETRY_MS,
+  writeStoredWorkspaceViewport,
+  type GraphHistoryBinding,
+  type GraphHistoryEntry,
+  type GraphSessionState,
+  type GraphStatusNotice,
+  type PickedFileHandle,
+  type SaveToWorkspaceOptions,
+  type SaveToWorkspaceOutcome,
+  type WritableFile,
+  type WriteCursor,
+} from './session-store-helpers.ts'
+import {
+  applyHostWriteToSession,
+  computeExternalGraphTransition,
+  isDifferentWorkspaceTarget,
+  openLinkedWorkspaceGraphFile,
+  saveSessionToWorkspace,
+  type ExternalGraphOutcome,
+  type ExternalGraphSourceInfo,
+  type WorkspaceSyncHost,
+} from './session-store-workspace.ts'
 
-/** Writable stream returned by `FileSystemFileHandle.createWritable()`. */
-export interface WritableFile {
-  write(data: string): Promise<void>
-  close(): Promise<void>
+export {
+  GRAPH_PERSIST_DEBOUNCE_MS,
+  GRAPH_STORAGE_PREFIX,
+  MAX_MEMORY_HISTORY,
+  MAX_PERSISTED_HISTORY,
 }
-
-/** Minimal browser `FileSystemFileHandle` contract used by open/save/poll. */
-export interface PickedFileHandle {
-  readonly name: string
-  getFile(): Promise<File>
-  createWritable(): Promise<WritableFile>
-}
-
-type GraphHistoryBinding = Pick<GraphSessionState,
-'fileName' | 'fileHandle' | 'workspaceFilePath' | 'workspaceId' | 'lastWriteSha256' | 'baseGraph' | 'syncedText'>
-
-/** One undo/redo snapshot in memory. */
-export interface GraphHistoryEntry {
-  readonly nodes: AnyGraphNode[]
-  readonly edges: GraphEdge[]
-  readonly meta: GraphDocumentMeta
-  readonly binding?: GraphHistoryBinding
-}
-
-/** Locale-keyed status banner/footer descriptor stored without embedding raw UI copy. */
-export interface GraphStatusNotice {
-  readonly key: GraphKey
-  readonly params?: Readonly<Record<string, string>>
-}
-
-/** Options passed when persisting the session graph back to its bound workspace `.graph.json` file. */
-export interface SaveToWorkspaceOptions {
-  readonly remote?: GraphSelectionRemote
-  readonly filePath?: string
-  readonly signal?: AbortSignal
-}
-
-/** Result of persisting the session graph through Host `avenloGraph.writeGraph`. */
-export type SaveToWorkspaceOutcome =
-  | { readonly status: 'saved'; readonly payload: GraphWorkspaceFilePayload }
-  | { readonly status: 'conflict' }
-  | { readonly status: 'unavailable' }
-
-/** Complete per-Session workbench document state shared across all mounted graph surfaces. */
-export interface GraphSessionState {
-  readonly nodes: AnyGraphNode[]
-  readonly edges: GraphEdge[]
-  readonly fileName: string
-  readonly graphType: GraphType | undefined
-  readonly documentMeta: GraphDocumentMeta
-  readonly dirty: boolean
-  readonly history: readonly GraphHistoryEntry[]
-  readonly future: readonly GraphHistoryEntry[]
-  readonly fileHandle: PickedFileHandle | undefined
-  readonly baseGraph: GraphFile | undefined
-  readonly syncedText: string
-  readonly syncGeneration: number
-  readonly workspaceFilePath: string | undefined
-  readonly workspaceId: string | undefined
-  readonly lastWriteSha256: string | undefined
-  readonly externalText: string | undefined
-  readonly externalFileName: string | undefined
-  readonly externalWorkspaceFilePath: string | undefined
-  readonly externalWorkspaceId: string | undefined
-  readonly externalSha256: string | undefined
-  readonly externalFileHandle: PickedFileHandle | undefined
-  readonly conflictDetails: readonly GraphMergeConflict[]
-  readonly conflictPreview: GraphFile | undefined
-  readonly status: GraphStatusNotice | undefined
-}
-
-/** LocalStorage key prefix for persisted session graphs. */
-export const GRAPH_STORAGE_PREFIX = 'avenlo.graph.v1'
-/** Debounce interval (ms) coalescing rapid edits into one `localStorage` write. */
-export const GRAPH_PERSIST_DEBOUNCE_MS = 350
-/** Maximum undo steps retained in memory per session. */
-export const MAX_MEMORY_HISTORY = 50
-/** Maximum compact undo steps persisted in `:meta` across page reloads. */
-export const MAX_PERSISTED_HISTORY = 12
-const MAX_META_BYTES = 256 * 1024
-const WRITE_WATCH_RETRY_MS = [250, 500, 1000, 2000] as const
-const WRITE_READ_RETRY_MS = [100, 250] as const
-const WRITE_REPLAY_LIMIT = 64
-const NO_WORKSPACE_FILE = { workspaceFilePath: undefined, workspaceId: undefined, lastWriteSha256: undefined }
-
-interface WriteCursor { readonly streamId: string; readonly sequence: number }
-
-function writeCursorOf(value: unknown): WriteCursor | undefined {
-  if (value === null || typeof value !== 'object') return undefined
-  const streamId: unknown = Reflect.get(value, 'streamId')
-  const sequence: unknown = Reflect.get(value, 'sequence')
-  return typeof streamId === 'string' && streamId.length > 0 && typeof sequence === 'number'
-    && Number.isSafeInteger(sequence) && sequence > 0 ? { streamId, sequence } : undefined
-}
-
-function workspaceIdentity(value: unknown): string | undefined {
-  return typeof value === 'string' && /^[0-9a-f]{64}$/u.test(value) ? value : undefined
-}
-
-interface PersistedMetaRecord {
-  readonly name?: string
-  readonly graphType?: GraphType
-  readonly dirty: boolean
-  readonly workspaceFilePath?: string
-  readonly workspaceId?: string
-  readonly writeCursor?: WriteCursor
-  readonly baseGraph?: GraphFile
-  readonly history?: readonly GraphHistoryEntry[]
-}
-
-function clonePlainValue(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map(item => clonePlainValue(item))
-  }
-  if (typeof value === 'object' && value !== null) {
-    const copy: Record<string, unknown> = {}
-    for (const [key, item] of Object.entries(value)) {
-      copy[key] = clonePlainValue(item)
-    }
-    return copy
-  }
-  return value
-}
-
-function cloneRecord(record: Readonly<Record<string, unknown>>): Record<string, unknown> {
-  const copy: Record<string, unknown> = {}
-  for (const [key, item] of Object.entries(record)) {
-    copy[key] = clonePlainValue(item)
-  }
-  return copy
-}
-
-function cloneCarriedFields<T extends AnyGraphNode['data']['carried']>(carried: T): T {
-  if (carried === undefined) return carried
-  return {
-    ...(carried.name === undefined ? {} : { name: carried.name }),
-    ...(carried.graphType === undefined ? {} : { graphType: carried.graphType }),
-    ...(carried.parentGraph === undefined ? {} : { parentGraph: carried.parentGraph }),
-    ...(carried.parentNodeId === undefined ? {} : { parentNodeId: carried.parentNodeId }),
-    ...(carried.file === undefined ? {} : { file: cloneRecord(carried.file) }),
-    ...(carried.node === undefined ? {} : { node: cloneRecord(carried.node) }),
-  } as T
-}
-
-function clonePracticeTarget(
-  target: NonNullable<GraphNodeData['practiceTarget']>,
-): NonNullable<GraphNodeData['practiceTarget']> {
-  return {
-    ...target,
-    globs: [...target.globs],
-    ...(target.allowGlobs === undefined ? {} : { allowGlobs: [...target.allowGlobs] }),
-  }
-}
-
-function cloneNodeData<T extends AnyGraphNode['data']>(data: T): T {
-  const cloned = { ...data } as T & {
-    attributes?: string[]
-    methods?: string[]
-    participants?: string[]
-    messages?: string[]
-    sources?: { label: string }[]
-    practiceTarget?: NonNullable<GraphNodeData['practiceTarget']>
-    carried?: AnyGraphNode['data']['carried']
-  }
-  if (Array.isArray(cloned.attributes)) cloned.attributes = [...cloned.attributes]
-  if (Array.isArray(cloned.methods)) cloned.methods = [...cloned.methods]
-  if (Array.isArray(cloned.participants)) cloned.participants = [...cloned.participants]
-  if (Array.isArray(cloned.messages)) cloned.messages = [...cloned.messages]
-  if (Array.isArray(cloned.sources)) cloned.sources = cloned.sources.map(src => ({ ...src }))
-  if (cloned.practiceTarget !== undefined) cloned.practiceTarget = clonePracticeTarget(cloned.practiceTarget)
-  if (cloned.carried !== undefined) cloned.carried = cloneCarriedFields(cloned.carried)
-  return cloned
-}
-
-function cloneHistoryEntry(
-  nodes: readonly AnyGraphNode[],
-  edges: readonly GraphEdge[],
-  meta: GraphDocumentMeta,
-): GraphHistoryEntry {
-  return {
-    nodes: nodes.map(node => ({
-      id: node.id,
-      type: node.type,
-      position: { x: node.position.x, y: node.position.y },
-      data: cloneNodeData(node.data),
-      ...(node.style === undefined ? {} : { style: { ...node.style } }),
-      ...(node.width === undefined ? {} : { width: node.width }),
-      ...(node.height === undefined ? {} : { height: node.height }),
-      ...(node.zIndex === undefined ? {} : { zIndex: node.zIndex }),
-      ...(node.parentId === undefined ? {} : { parentId: node.parentId }),
-    } as AnyGraphNode)),
-    edges: edges.map(edge => ({
-      id: edge.id,
-      source: edge.source,
-      target: edge.target,
-      type: edge.type,
-      ...(edge.style === undefined ? {} : { style: { ...edge.style } }),
-      ...(edge.label === undefined ? {} : { label: edge.label }),
-      ...(edge.data === undefined ? {} : {
-        data: {
-          ...edge.data,
-          ...(edge.data.carried === undefined ? {} : { carried: cloneCarriedFields(edge.data.carried) }),
-        },
-      }),
-    })),
-    meta: {
-      ...meta,
-      ...(meta.extra === undefined ? {} : { extra: cloneRecord(meta.extra) }),
-    },
-  }
-}
-
-function sameSelectedIds<T extends { readonly id: string; readonly selected?: boolean | undefined }>(
-  prev: readonly T[],
-  next: readonly T[],
-): boolean {
-  let i = 0
-  let j = 0
-  while (true) {
-    while (i < prev.length && prev[i]?.selected !== true) i += 1
-    while (j < next.length && next[j]?.selected !== true) j += 1
-    if (i >= prev.length || j >= next.length) return i >= prev.length && j >= next.length
-    if (prev[i]?.id !== next[j]?.id) return false
-    i += 1
-    j += 1
-  }
-}
-
-function sameHistorySnapshot(left: GraphHistoryEntry, right: GraphHistoryEntry): boolean {
-  const { binding: leftBinding, ...leftGraph } = left
-  const { binding: rightBinding, ...rightGraph } = right
-  if (leftBinding !== undefined && rightBinding !== undefined
-    && (leftBinding.workspaceFilePath !== rightBinding.workspaceFilePath || leftBinding.workspaceId !== rightBinding.workspaceId
-      || leftBinding.fileName !== rightBinding.fileName || leftBinding.fileHandle !== rightBinding.fileHandle)) return false
-  return JSON.stringify(leftGraph) === JSON.stringify(rightGraph)
-}
-
-function metaFromGraph(graph: GraphFile): GraphDocumentMeta {
-  return {
-    ...(graph.name === undefined ? {} : { name: graph.name }),
-    ...(graph.graphType === undefined ? {} : { graphType: graph.graphType }),
-    ...(graph.parentGraph === undefined ? {} : { parentGraph: graph.parentGraph }),
-    ...(graph.parentNodeId === undefined ? {} : { parentNodeId: graph.parentNodeId }),
-    ...(graph.extra === undefined ? {} : { extra: graph.extra }),
-  }
-}
-
-function historyEntryFromGraphFile(graph: GraphFile): GraphHistoryEntry {
-  return {
-    nodes: toNodes(graph),
-    edges: toEdges(graph),
-    meta: metaFromGraph(graph),
-  }
-}
-
-function parseValidatedGraphObject(candidate: unknown): GraphFile | undefined {
-  if (candidate === null || typeof candidate !== 'object') return undefined
-  try {
-    return parseGraph(JSON.stringify(candidate)) ?? undefined
-  } catch {
-    return undefined
-  }
-}
-
-function readHistoryBinding(candidate: unknown): GraphHistoryBinding | undefined {
-  if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) return undefined
-  const fileName: unknown = Reflect.get(candidate, 'fileName')
-  if (typeof fileName !== 'string' || fileName.trim() === '' || fileName.length > 512) return undefined
-  const path: unknown = Reflect.get(candidate, 'workspaceFilePath')
-  const workspaceId = workspaceIdentity(Reflect.get(candidate, 'workspaceId'))
-  if (path !== undefined && (typeof path !== 'string' || path.length > 1024 || /(^[\\/]|[:\0]|(?:^|[\\/])\.\.(?:[\\/]|$))/u.test(path))) {
-    return undefined
-  }
-  const baseGraph = parseValidatedGraphObject(Reflect.get(candidate, 'baseGraph'))
-  // Cross-restart writes must acquire the current disk hash again.
-  return { fileName, fileHandle: undefined, workspaceFilePath: path, workspaceId, lastWriteSha256: undefined, baseGraph, syncedText: '' }
-}
-
-function readStoredGraph(storageKey: string): GraphFile | undefined {
-  try {
-    const raw = localStorage.getItem(storageKey)
-    if (raw === null) return undefined
-    return parseGraph(raw) ?? undefined
-  } catch {
-    return undefined
-  }
-}
-
-function readStoredMeta(metaKey: string): PersistedMetaRecord | undefined {
-  try {
-    const raw = localStorage.getItem(metaKey)
-    if (raw === null) return undefined
-    const parsed: unknown = JSON.parse(raw)
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
-    const name: unknown = Reflect.get(parsed, 'name')
-    const graphType: unknown = Reflect.get(parsed, 'graphType')
-    const dirty: unknown = Reflect.get(parsed, 'dirty')
-    const rawWorkspaceFilePath: unknown = Reflect.get(parsed, 'workspaceFilePath')
-    const workspaceFilePath = typeof rawWorkspaceFilePath === 'string' && rawWorkspaceFilePath.trim() !== '' ? rawWorkspaceFilePath : undefined
-    const workspaceId = workspaceIdentity(Reflect.get(parsed, 'workspaceId'))
-    const writeCursor = writeCursorOf(Reflect.get(parsed, 'writeCursor'))
-    const rawBase: unknown = Reflect.get(parsed, 'baseGraph')
-    const rawHistory: unknown = Reflect.get(parsed, 'history')
-    const historyBindings: unknown = Reflect.get(parsed, 'historyBindings')
-
-    const baseGraph = parseValidatedGraphObject(rawBase)
-    const history: GraphHistoryEntry[] = []
-    if (Array.isArray(rawHistory)) {
-      for (let index = Math.max(0, rawHistory.length - MAX_PERSISTED_HISTORY); index < rawHistory.length; index++) {
-        const graph = parseValidatedGraphObject(rawHistory[index])
-        if (graph === undefined) continue
-        let binding = Array.isArray(historyBindings) ? readHistoryBinding(historyBindings[index]) : undefined
-        // Compact bindings for the active workspace file share the top-level disk baseline.
-        if (binding !== undefined && binding.baseGraph === undefined && workspaceFilePath !== undefined
-          && binding.workspaceFilePath === workspaceFilePath && binding.workspaceId === workspaceId) {
-          binding = { ...binding, baseGraph }
-        }
-        history.push({ ...historyEntryFromGraphFile(graph), ...(binding === undefined ? {} : { binding }) })
-      }
-    }
-
-    return {
-      ...(typeof name === 'string' && name.trim() !== '' ? { name } : {}),
-      ...(isGraphType(graphType) ? { graphType } : {}),
-      dirty: dirty === true,
-      ...(workspaceFilePath === undefined ? {} : { workspaceFilePath }),
-      ...(workspaceId === undefined ? {} : { workspaceId }),
-      ...(writeCursor === undefined ? {} : { writeCursor }),
-      ...(baseGraph === undefined ? {} : { baseGraph }),
-      ...(history.length > 0 ? { history } : {}),
-    }
-  } catch {
-    return undefined
-  }
-}
-
-function preserveSelectionOnNodes(nextNodes: AnyGraphNode[], previousNodes: readonly AnyGraphNode[]): AnyGraphNode[] {
-  const selectedIds = new Set(previousNodes.filter(node => node.selected === true).map(node => node.id))
-  if (selectedIds.size === 0) return nextNodes
-  return nextNodes.map(node => selectedIds.has(node.id) ? { ...node, selected: true } : node)
-}
-
-function preserveSelectionOnEdges(nextEdges: GraphEdge[], previousEdges: readonly GraphEdge[]): GraphEdge[] {
-  const selectedIds = new Set(previousEdges.filter(edge => edge.selected === true).map(edge => edge.id))
-  if (selectedIds.size === 0) return nextEdges
-  return nextEdges.map(edge => selectedIds.has(edge.id) ? { ...edge, selected: true } : edge)
-}
-
-function basenameOfPath(filePath: string): string {
-  const normalized = filePath.replaceAll('\\', '/')
-  const slash = normalized.lastIndexOf('/')
-  return slash >= 0 ? normalized.slice(slash + 1) : normalized
-}
-
-function isErrnoCode(error: unknown, code: string): boolean {
-  if (error === null || typeof error !== 'object') return false
-  return Reflect.get(error, 'code') === code
-}
-
-function isMissingWorkspaceGraphError(error: unknown): boolean {
-  if (isErrnoCode(error, 'ENOENT')) return true
-  if (error instanceof Error) {
-    return error.message.includes('图文件不存在') || error.message.includes('ENOENT')
-  }
-  return false
-}
-
-function isHashMismatchError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false
-  return error.message.includes('expected_hash') || error.message.includes('目标文件已存在')
-}
-
-function sameSelectionGraph(left: GraphSelectionState['graph'], right: GraphSelectionState['graph']): boolean {
-  if (left.filePath !== right.filePath || left.workspaceId !== right.workspaceId) return false
-  return (left.filePath !== undefined && left.workspaceId !== undefined) || left.name === right.name
+export type {
+  GraphHistoryEntry,
+  GraphSessionState,
+  GraphStatusNotice,
+  PickedFileHandle,
+  SaveToWorkspaceOptions,
+  SaveToWorkspaceOutcome,
+  WritableFile,
 }
 
 /**
@@ -421,6 +101,7 @@ export class GraphSessionStore {
   private readonly fileSnapshots = new Map<string, GraphSessionState>()
   private writeCursor: WriteCursor | undefined
   private viewportReader: (() => { x: number; y: number; zoom: number } | undefined) | undefined
+  private readonly workspaceSyncHost: WorkspaceSyncHost
   /** Monotonic revision bumped when the canvas should fit newly loaded/templated content. */
   fitRevision = 0
   private documentEpoch = 0
@@ -445,58 +126,54 @@ export class GraphSessionStore {
     this.storageKey = `${GRAPH_STORAGE_PREFIX}:${sessionId}`
     this.metaKey = `${this.storageKey}:meta`
     this.state = this.hydrate(fallbackFileName)
+    this.workspaceSyncHost = {
+      sessionId: this.sessionId,
+      storageKey: this.storageKey,
+      getState: () => this.state,
+      setState: (next) => { this.state = next },
+      emit: (persist = true) => { this.emit(persist) },
+      flush: (force = false) => { this.flush(force) },
+      setStatus: (status) => { this.setStatus(status) },
+      saveCurrentFileSnapshot: () => { this.saveCurrentFileSnapshot() },
+      restoreWorkspaceFileSnapshot: (workspaceId, filePath, fallbackName) =>
+        this.restoreWorkspaceFileSnapshot(workspaceId, filePath, fallbackName),
+      loadSynchronizedText: (text, name, options) => this.loadSynchronizedText(text, name, options),
+      receiveExternalGraph: (incomingText, sourceInfo) => this.receiveExternalGraph(incomingText, sourceInfo),
+      commitSavedSnapshot: (payload, expected, allowRebind = false) =>
+        this.commitSavedSnapshot(payload, expected, allowRebind),
+      bumpDocumentRevisions: () => {
+        this.documentEpoch += 1
+        this.editRevision += 1
+        this.fitRevision += 1
+      },
+      getActiveRemote: () => this.activeRemote,
+      getLiveViewport: () => this.viewportReader?.(),
+      rememberWorkspaceViewport: (viewport) => { this.rememberWorkspaceViewport(viewport) },
+      getFileSnapshot: key => this.fileSnapshots.get(key),
+      setFileSnapshot: (key, snapshot) => { this.fileSnapshots.set(key, snapshot) },
+      persistDraft: (state, key) => { this.persistDraft(state, key) },
+      getWriteCursor: () => this.writeCursor,
+      hasAcceptedWrite: key => this.acceptedWrites.has(key),
+      rememberWrite: (key, cursor) => { this.rememberWrite(key, cursor) },
+      notifyWriteConsumers: (remote, event, cancelled) => {
+        for (const consumer of this.writeConsumers) {
+          if (consumer.remote === remote && !cancelled()) consumer.onWrite?.(event)
+        }
+      },
+    }
   }
 
   private hydrate(fallbackFileName: string, key = this.storageKey): GraphSessionState {
-    const stored = readStoredGraph(key)
-    const storedMeta = readStoredMeta(`${key}:meta`)
+    const hydrated = hydrateGraphSessionState(fallbackFileName, key, this.storageKey)
     if (key === this.storageKey) {
-      this.writeCursor = storedMeta?.writeCursor
-      this.hasFlushedToStorage = stored !== undefined || storedMeta !== undefined
+      this.writeCursor = hydrated.writeCursor
+      this.hasFlushedToStorage = hydrated.hasFlushedToStorage
     }
-    const initial = stored ?? emptyGraph()
-    const graphType = storedMeta?.graphType ?? initial.graphType
-    const documentMeta: GraphDocumentMeta = {
-      ...(initial.name === undefined ? {} : { name: initial.name }),
-      ...(graphType === undefined ? {} : { graphType }),
-      ...(initial.parentGraph === undefined ? {} : { parentGraph: initial.parentGraph }),
-      ...(initial.parentNodeId === undefined ? {} : { parentNodeId: initial.parentNodeId }),
-      ...(initial.extra === undefined ? {} : { extra: initial.extra }),
-    }
-    const dirty = storedMeta?.dirty === true
-    const baseGraph = storedMeta?.baseGraph ?? (dirty ? undefined : initial)
-    const restoredHistory = storedMeta?.history ?? []
-
-    return {
-      nodes: toNodes(initial),
-      edges: toEdges(initial),
-      fileName: storedMeta?.name ?? initial.name ?? fallbackFileName,
-      graphType,
-      documentMeta,
-      dirty,
-      history: restoredHistory,
-      future: [],
-      fileHandle: undefined,
-      baseGraph,
-      syncedText: baseGraph !== undefined && !dirty ? JSON.stringify(baseGraph, null, 2) : '',
-      syncGeneration: 0,
-      workspaceFilePath: storedMeta?.workspaceFilePath,
-      workspaceId: storedMeta?.workspaceId,
-      lastWriteSha256: undefined,
-      externalText: undefined,
-      externalFileName: undefined,
-      externalWorkspaceFilePath: undefined,
-      externalWorkspaceId: undefined,
-      externalSha256: undefined,
-      externalFileHandle: undefined,
-      conflictDetails: [],
-      conflictPreview: undefined,
-      status: stored === undefined ? undefined : { key: 'opened' },
-    }
+    return hydrated.state
   }
 
   private fileStorageKey(workspaceId: string, path: string): string {
-    return `${this.storageKey}:file:${workspaceId}:${path}`
+    return fileStorageKeyOf(this.storageKey, workspaceId, path)
   }
 
   private saveCurrentFileSnapshot(): void {
@@ -526,52 +203,21 @@ export class GraphSessionStore {
    * @returns Sorted safe relative graph file paths for the active workspace.
    */
   workspaceGraphPaths(): string[] {
-    const { workspaceId, workspaceFilePath } = this.state
-    if (workspaceId === undefined) return []
-    const paths = new Set<string>()
-    if (workspaceFilePath !== undefined) paths.add(workspaceFilePath)
-    const prefix = this.fileStorageKey(workspaceId, '')
-    try {
-      for (let index = 0; index < localStorage.length; index++) {
-        const key = localStorage.key(index)
-        if (key === null || !key.startsWith(prefix) || !/\.graph\.json$/iu.test(key)) continue
-        const path = key.slice(prefix.length)
-        if (isSafeRelativeSourcePath(path)) paths.add(path)
-      }
-    } catch {
-      // The current file remains selectable when browser storage is disabled.
-    }
-    return [...paths].sort()
+    return listStoredWorkspaceGraphPaths(this.storageKey, this.state.workspaceId, this.state.workspaceFilePath)
   }
 
   /** Recover the last manually positioned viewport of the active workspace file.
    * @returns Saved viewport coordinates and zoom factor, or `undefined` when unavailable.
    */
   workspaceViewport(): { x: number; y: number; zoom: number } | undefined {
-    const { workspaceId, workspaceFilePath } = this.state
-    if (workspaceId === undefined || workspaceFilePath === undefined) return undefined
-    try {
-      const saved: unknown = JSON.parse(localStorage.getItem(`${this.fileStorageKey(workspaceId, workspaceFilePath)}:view`) ?? 'null')
-      if (saved === null || typeof saved !== 'object' || !('x' in saved) || !('y' in saved) || !('zoom' in saved)) return undefined
-      const { x, y, zoom } = saved
-      if (typeof x === 'number' && Number.isFinite(x) && typeof y === 'number' && Number.isFinite(y)
-        && typeof zoom === 'number' && Number.isFinite(zoom) && zoom > 0) return { x, y, zoom }
-    } catch {
-      // An unavailable or corrupt viewport does not block opening its graph.
-    }
-    return undefined
+    return readStoredWorkspaceViewport(this.storageKey, this.state.workspaceId, this.state.workspaceFilePath)
   }
 
   /** Store a changed viewport independently of the diagram contents and undo history.
    * @param viewport - Current pan and zoom after a user gesture.
    */
   rememberWorkspaceViewport(viewport: { x: number; y: number; zoom: number }): void {
-    const { workspaceId, workspaceFilePath } = this.state
-    if (workspaceId === undefined || workspaceFilePath === undefined) return
-    try { localStorage.setItem(`${this.fileStorageKey(workspaceId, workspaceFilePath)}:view`, JSON.stringify(viewport)) }
-    catch {
-      // Position changes remain usable in the active canvas without storage.
-    }
+    writeStoredWorkspaceViewport(this.storageKey, this.state.workspaceId, this.state.workspaceFilePath, viewport)
   }
 
   /**
@@ -599,26 +245,7 @@ export class GraphSessionStore {
     readonly parentGraph?: string
     readonly parentNodeId?: string
   } | undefined {
-    const { workspaceId } = this.state
-    if (workspaceId === undefined || !isSafeRelativeSourcePath(path)) return undefined
-    if (path === this.state.workspaceFilePath) {
-      const name = this.state.documentMeta.name?.trim() || this.state.fileName
-      return {
-        ...(name !== '' ? { name } : {}),
-        ...(this.state.documentMeta.parentGraph === undefined ? {} : { parentGraph: this.state.documentMeta.parentGraph }),
-        ...(this.state.documentMeta.parentNodeId === undefined ? {} : { parentNodeId: this.state.documentMeta.parentNodeId }),
-      }
-    }
-    const key = this.fileStorageKey(workspaceId, path)
-    const graph = readStoredGraph(key)
-    const meta = readStoredMeta(`${key}:meta`)
-    if (graph === undefined && meta === undefined) return undefined
-    const name = meta?.name?.trim() || graph?.name?.trim()
-    return {
-      ...(name !== undefined && name !== '' ? { name } : {}),
-      ...(graph?.parentGraph === undefined ? {} : { parentGraph: graph.parentGraph }),
-      ...(graph?.parentNodeId === undefined ? {} : { parentNodeId: graph.parentNodeId }),
-    }
+    return peekStoredWorkspaceGraphMeta(this.storageKey, this.state, path)
   }
 
   /**
@@ -740,48 +367,7 @@ export class GraphSessionStore {
   }
 
   private persistDraft(state: GraphSessionState, key: string): void {
-    const currentFile = fromGraph(state.nodes, state.edges, state.fileName, state.documentMeta)
-    localStorage.setItem(key, JSON.stringify(currentFile))
-    let compactHistory = state.history
-      .slice(-MAX_PERSISTED_HISTORY)
-      .map(entry => ({
-        graph: fromGraph(entry.nodes, entry.edges, entry.binding?.fileName ?? state.fileName, entry.meta),
-        binding: entry.binding === undefined ? undefined : {
-          fileName: entry.binding.fileName,
-          workspaceFilePath: entry.binding.workspaceFilePath,
-          workspaceId: entry.binding.workspaceId,
-          ...(entry.binding.workspaceFilePath === state.workspaceFilePath && entry.binding.workspaceId === state.workspaceId
-            ? {} : { baseGraph: entry.binding.baseGraph }),
-        },
-      }))
-    let baseGraph = state.baseGraph
-    const encoder = new TextEncoder()
-
-    const buildMetaJson = (): string => JSON.stringify({
-      name: state.fileName,
-      ...(state.graphType === undefined ? {} : { graphType: state.graphType }),
-      dirty: state.dirty,
-      ...(state.workspaceFilePath === undefined ? {} : { workspaceFilePath: state.workspaceFilePath }),
-      ...(state.workspaceId === undefined ? {} : { workspaceId: state.workspaceId }),
-      ...(key !== this.storageKey || this.writeCursor === undefined ? {} : { writeCursor: this.writeCursor }),
-      ...(baseGraph === undefined ? {} : { baseGraph }),
-      ...(compactHistory.length > 0 ? {
-        history: compactHistory.map(entry => entry.graph),
-        historyBindings: compactHistory.map(entry => entry.binding),
-      } : {}),
-    })
-
-    let metaJson = buildMetaJson()
-    while (compactHistory.length > 0 && encoder.encode(metaJson).length > MAX_META_BYTES) {
-      compactHistory = compactHistory.slice(1)
-      metaJson = buildMetaJson()
-    }
-    if (baseGraph !== undefined && encoder.encode(metaJson).length > MAX_META_BYTES) {
-      baseGraph = undefined
-      metaJson = buildMetaJson()
-    }
-
-    localStorage.setItem(`${key}:meta`, metaJson)
+    persistGraphDraft(state, key, this.storageKey, this.writeCursor)
   }
 
   /**
@@ -1216,19 +802,7 @@ export class GraphSessionStore {
     const wsId = payload.workspaceId ?? this.state.workspaceId
     if (wsId !== undefined && oldPath !== payload.filePath) {
       this.fileSnapshots.delete(this.fileStorageKey(wsId, oldPath))
-      if (typeof localStorage !== 'undefined') {
-        try {
-          const oldViewKey = `${this.fileStorageKey(wsId, oldPath)}:view`
-          const nextViewKey = `${this.fileStorageKey(wsId, payload.filePath)}:view`
-          const savedView = localStorage.getItem(oldViewKey)
-          if (savedView !== null) localStorage.setItem(nextViewKey, savedView)
-          localStorage.removeItem(this.fileStorageKey(wsId, oldPath))
-          localStorage.removeItem(oldViewKey)
-          localStorage.removeItem(`${this.fileStorageKey(wsId, oldPath)}:meta`)
-        } catch {
-          // Storage unavailable; keep memory state authoritative.
-        }
-      }
+      migrateWorkspaceRenameStorage(this.storageKey, wsId, oldPath, payload.filePath)
     }
     this.state = {
       ...this.state,
@@ -1301,131 +875,7 @@ export class GraphSessionStore {
    * @param signal - Cancellation when the requesting surface closes or changes Session.
    */
   async openLinkedWorkspaceGraph(path: string, remote: Pick<GraphSelectionRemote, 'readGraph'>, signal: AbortSignal): Promise<void> {
-    if (!isSafeRelativeSourcePath(path) || !/\.graph\.json$/iu.test(path)) throw new Error('Invalid workspace subgraph reference')
-    signal.throwIfAborted()
-    const startingGeneration = this.state.syncGeneration
-    const file = await selectionResult(remote.readGraph(this.sessionId, path, signal))
-    signal.throwIfAborted()
-    if (this.state.syncGeneration !== startingGeneration) return
-    const parsed = parseGraph(file.text)
-    if (parsed === null) throw new Error('Invalid workspace subgraph file')
-    const preferredName = parsed.name?.trim() || basenameOfPath(file.filePath)
-    // Persist/clear any unbound dirty draft cleanly instead of 3-way merging it into an explicitly opened workspace file.
-    if (this.state.workspaceId === undefined && this.state.dirty) {
-      this.flush(true)
-      if (file.workspaceId !== undefined) {
-        const restored = this.restoreWorkspaceFileSnapshot(file.workspaceId, file.filePath, preferredName)
-        if (restored !== undefined) {
-          const localDraftName = restored.dirty ? restored.documentMeta.name?.trim() : undefined
-          const resolvedName = localDraftName !== undefined && localDraftName !== '' ? localDraftName : preferredName
-          this.state = { ...restored, fileName: resolvedName, syncGeneration: startingGeneration + 1 }
-          this.documentEpoch += 1
-          this.editRevision += 1
-          this.fitRevision += 1
-          const outcome = this.receiveExternalGraph(file.text, {
-            fileName: resolvedName,
-            workspaceFilePath: file.filePath,
-            workspaceId: file.workspaceId,
-            sha256: file.sha256,
-          })
-          if (outcome === 'noop') this.emit(true)
-          return
-        }
-      }
-      this.loadSynchronizedText(file.text, preferredName, {
-        workspaceFilePath: file.filePath,
-        ...(file.workspaceId === undefined ? {} : { workspaceId: file.workspaceId }),
-        sha256: file.sha256,
-        fileHandle: undefined,
-      })
-      return
-    }
-    if (file.workspaceId !== undefined && this.state.workspaceId !== undefined
-      && this.isDifferentWorkspaceFile(file.filePath, file.workspaceId)) {
-      this.saveCurrentFileSnapshot()
-      this.flush(true)
-      const saved = this.restoreWorkspaceFileSnapshot(file.workspaceId, file.filePath, preferredName)
-      if (saved === undefined) {
-        this.loadSynchronizedText(file.text, preferredName, { workspaceFilePath: file.filePath, workspaceId: file.workspaceId,
-          sha256: file.sha256, fileHandle: undefined })
-        return
-      }
-      const localDraftName = saved.dirty ? saved.documentMeta.name?.trim() : undefined
-      const resolvedName = localDraftName !== undefined && localDraftName !== '' ? localDraftName : preferredName
-      this.state = { ...saved, fileName: resolvedName, syncGeneration: startingGeneration + 1 }
-      this.documentEpoch += 1
-      this.editRevision += 1
-      this.fitRevision += 1
-      const outcome = this.receiveExternalGraph(file.text, {
-        fileName: resolvedName, workspaceFilePath: file.filePath, workspaceId: file.workspaceId, sha256: file.sha256,
-      })
-      if (outcome === 'noop') this.emit(true)
-      return
-    }
-    if (this.isDifferentWorkspaceFile(file.filePath, file.workspaceId)) {
-      this.documentEpoch += 1
-      this.editRevision += 1
-      this.fitRevision += 1
-    }
-    const result = this.receiveExternalGraph(file.text, {
-      fileName: preferredName, workspaceFilePath: file.filePath,
-      ...(file.workspaceId === undefined ? {} : { workspaceId: file.workspaceId }),
-      sha256: file.sha256, explicitOpen: true,
-    })
-    if (result === 'invalid') throw new Error('Invalid workspace subgraph file')
-  }
-
-  private async reconcileWorkspaceDisk(
-    remote: GraphSelectionRemote,
-    targetPath: string,
-    workspaceId: string,
-    signal?: AbortSignal,
-  ): Promise<{ readonly conflict: true } | { readonly conflict: false; readonly sha256: string | undefined }> {
-    const readGraph = (remote as Partial<GraphSelectionRemote>).readGraph
-    if (typeof readGraph !== 'function') {
-      return { conflict: false, sha256: undefined }
-    }
-    const generationAtStart = this.state.syncGeneration
-    let disk: GraphWorkspaceFilePayload
-    try {
-      disk = await selectionResult(readGraph.call(remote, this.sessionId, targetPath, signal))
-    } catch (error: unknown) {
-      if (signal?.aborted !== true && isMissingWorkspaceGraphError(error)) {
-        return { conflict: false, sha256: undefined }
-      }
-      throw error
-    }
-    if (this.state.syncGeneration !== generationAtStart) {
-      return { conflict: true }
-    }
-    if (disk.workspaceId !== workspaceId) {
-      this.setStatus({ key: 'workspaceRebind' })
-      return { conflict: true }
-    }
-    const parsedDisk = parseGraph(disk.text)
-    const matchesBaseWhenUnsynced = this.state.syncedText === ''
-      && this.state.baseGraph !== undefined
-      && parsedDisk !== null
-      && stableGraphEqual(this.state.baseGraph, parsedDisk)
-    if (disk.text === this.state.syncedText || matchesBaseWhenUnsynced) {
-      this.state = {
-        ...this.state,
-        workspaceFilePath: disk.filePath,
-        lastWriteSha256: disk.sha256,
-        ...(parsedDisk === null ? {} : { baseGraph: parsedDisk }),
-        syncedText: disk.text,
-      }
-      return { conflict: false, sha256: disk.sha256 }
-    }
-    const outcome = this.receiveExternalGraph(disk.text, {
-      fileName: basenameOfPath(disk.filePath),
-      workspaceFilePath: disk.filePath,
-      workspaceId,
-      sha256: disk.sha256,
-    })
-    if (outcome === 'conflict') return { conflict: true }
-    if (outcome === 'invalid') throw new Error(`Invalid workspace graph file: ${disk.filePath}`)
-    return { conflict: false, sha256: disk.sha256 }
+    return openLinkedWorkspaceGraphFile(this.workspaceSyncHost, path, remote, signal)
   }
 
   /**
@@ -1497,83 +947,7 @@ export class GraphSessionStore {
    * @returns Outcome classifying whether the write succeeded, stopped for conflict resolution, or was unavailable.
    */
   async saveToWorkspace(options?: SaveToWorkspaceOptions): Promise<SaveToWorkspaceOutcome> {
-    const remote = options?.remote ?? this.activeRemote
-    const targetPath = options?.filePath ?? this.state.workspaceFilePath
-    const writeGraph = (remote as Partial<GraphSelectionRemote> | undefined)?.writeGraph
-    if (remote === undefined || typeof writeGraph !== 'function' || targetPath === undefined || targetPath.trim() === '') {
-      return { status: 'unavailable' }
-    }
-    if (this.state.externalText !== undefined) {
-      this.setStatus({ key: this.state.conflictDetails.length > 0 ? 'externalConflict' : 'externalChange' })
-      return { status: 'conflict' }
-    }
-
-    const readGraph = (remote as Partial<GraphSelectionRemote>).readGraph
-    const sameBoundPath = targetPath === this.state.workspaceFilePath
-    const workspaceId = sameBoundPath ? this.state.workspaceId : undefined
-    if (sameBoundPath && workspaceId === undefined) {
-      this.setStatus({ key: 'workspaceRebind' })
-      return { status: 'conflict' }
-    }
-    let expectedHash = sameBoundPath ? this.state.lastWriteSha256 : undefined
-    let probed = false
-
-    try {
-      if (expectedHash === undefined && workspaceId !== undefined && typeof readGraph === 'function') {
-        probed = true
-        const reconciled = await this.reconcileWorkspaceDisk(remote, targetPath, workspaceId, options?.signal)
-        if (reconciled.conflict) return { status: 'conflict' }
-        expectedHash = reconciled.sha256
-      }
-
-      const writeOnce = async (hash: string | undefined) => {
-        const gen = this.state.syncGeneration
-        const nodes = this.state.nodes
-        const edges = this.state.edges
-        const fileName = this.state.fileName
-        const meta = this.state.documentMeta
-        const text = JSON.stringify(fromGraph(nodes, edges, fileName, meta), null, 2)
-        const payload = await selectionResult(writeGraph.call(remote, this.sessionId, targetPath, text, hash, workspaceId, options?.signal))
-        return { payload, gen, nodes, edges, fileName, meta }
-      }
-
-      let written: Awaited<ReturnType<typeof writeOnce>>
-      try {
-        written = await writeOnce(expectedHash)
-      } catch (error: unknown) {
-        if (
-          !probed
-          && options?.signal?.aborted !== true
-          && isHashMismatchError(error)
-          && workspaceId !== undefined
-          && typeof readGraph === 'function'
-        ) {
-          const reconciled = await this.reconcileWorkspaceDisk(remote, targetPath, workspaceId, options?.signal)
-          if (reconciled.conflict) return { status: 'conflict' }
-          written = await writeOnce(reconciled.sha256)
-        } else {
-          throw error
-        }
-      }
-
-      const { payload, gen, nodes, edges, fileName, meta } = written
-      this.commitSavedSnapshot(
-        payload,
-        { syncGeneration: gen, nodes, edges, fileName, documentMeta: meta },
-        options?.filePath !== undefined,
-      )
-      return { status: 'saved', payload }
-    } catch (error: unknown) {
-      if (!sameBoundPath && error instanceof Error && error.message.includes('目标文件已存在')) {
-        this.setStatus({ key: 'workspaceTargetExists' })
-        return { status: 'conflict' }
-      }
-      if (!(error instanceof DOMException && error.name === 'AbortError') && options?.signal?.aborted !== true) {
-        const changedWorkspace = error instanceof Error && error.message.includes('工作目录')
-        this.setStatus({ key: changedWorkspace ? 'workspaceRebind' : 'saveFailed' })
-      }
-      throw error
-    }
+    return saveSessionToWorkspace(this.workspaceSyncHost, options)
   }
 
   /**
@@ -1614,7 +988,7 @@ export class GraphSessionStore {
   }
 
   private isDifferentWorkspaceFile(incoming: string | undefined, workspaceId: string | undefined): boolean {
-    return incoming !== undefined && (this.state.workspaceFilePath !== incoming || this.state.workspaceId !== workspaceId)
+    return isDifferentWorkspaceTarget(this.state, incoming, workspaceId)
   }
 
   /** Accept and load the pending `externalText` while pushing the user's local state onto `history` for `Ctrl+Z`. */
@@ -1665,238 +1039,21 @@ export class GraphSessionStore {
    */
   receiveExternalGraph(
     incomingText: string,
-    sourceInfo?: {
-      readonly fileName?: string
-      readonly workspaceFilePath?: string
-      readonly workspaceId?: string
-      readonly explicitOpen?: boolean
-      readonly sha256?: string
-      readonly fileHandle?: PickedFileHandle
-      readonly acceptNonConflicting?: boolean
-    },
-  ): 'noop' | 'adopted' | 'merged' | 'conflict' | 'invalid' {
-    const differentWorkspaceFile = this.isDifferentWorkspaceFile(sourceInfo?.workspaceFilePath, sourceInfo?.workspaceId)
-    const localTarget = sourceInfo?.fileHandle !== undefined && sourceInfo.workspaceFilePath === undefined
-    const nextWorkspaceBinding = localTarget ? NO_WORKSPACE_FILE : {
-      workspaceFilePath: sourceInfo?.workspaceFilePath ?? this.state.workspaceFilePath,
-      workspaceId: sourceInfo?.workspaceFilePath === undefined ? this.state.workspaceId : sourceInfo.workspaceId,
-      lastWriteSha256: sourceInfo?.sha256 ?? this.state.lastWriteSha256,
-    }
-    const legacyBinding = this.state.workspaceFilePath !== undefined && this.state.workspaceId === undefined
-      && sourceInfo?.workspaceId !== undefined && sourceInfo.explicitOpen !== true
-    const hasPendingExternal = this.state.externalText !== undefined || this.state.conflictDetails.length > 0
-    if (sourceInfo?.sha256 !== undefined) {
-      if (sourceInfo.acceptNonConflicting !== true && hasPendingExternal
-        && sourceInfo.workspaceFilePath === this.state.externalWorkspaceFilePath
-        && sourceInfo.workspaceId === this.state.externalWorkspaceId
-        && sourceInfo.sha256 === this.state.externalSha256) {
-        return 'noop'
-      }
-      if (!differentWorkspaceFile && sourceInfo.sha256 === this.state.lastWriteSha256) {
-        if (!hasPendingExternal || sourceInfo.workspaceFilePath !== this.state.externalWorkspaceFilePath) {
-          return 'noop'
-        }
-        const parsedReverted = parseGraph(incomingText)
-        const currentForRevert = fromGraph(
-          this.state.nodes,
-          this.state.edges,
-          this.state.fileName,
-          this.state.documentMeta,
-        )
-        const revertedMatchesCanvas = parsedReverted !== null && stableGraphEqual(currentForRevert, parsedReverted)
-        this.state = {
-          ...this.state,
-          ...(sourceInfo.fileHandle === undefined ? {} : { fileHandle: sourceInfo.fileHandle }),
-          ...(sourceInfo.workspaceFilePath === undefined ? {} : { workspaceFilePath: sourceInfo.workspaceFilePath }),
-          ...(parsedReverted === null ? {} : {
-            baseGraph: parsedReverted,
-            syncedText: incomingText,
-            dirty: !revertedMatchesCanvas,
-          }),
-          syncGeneration: this.state.syncGeneration + 1,
-          externalText: undefined,
-          externalFileName: undefined,
-          externalWorkspaceFilePath: undefined,
-          externalWorkspaceId: undefined,
-          externalSha256: undefined,
-          externalFileHandle: undefined,
-          conflictDetails: [],
-          conflictPreview: undefined,
-          status: this.state.status?.key === 'externalConflict' || this.state.status?.key === 'externalChange'
-            ? undefined
-            : this.state.status,
-        }
-        this.emit(true)
-        return 'noop'
-      }
-    }
-    const incomingGraph = parseGraph(incomingText)
-    if (incomingGraph === null) {
-      return 'invalid'
-    }
-    const currentGraph = fromGraph(
-      this.state.nodes,
-      this.state.edges,
-      this.state.fileName,
-      this.state.documentMeta,
+    sourceInfo?: ExternalGraphSourceInfo,
+  ): ExternalGraphOutcome {
+    const transition = computeExternalGraphTransition(
+      this.state,
+      () => this.snapshot(),
+      incomingText,
+      sourceInfo,
     )
-    const matchesSyncedBaseline = !differentWorkspaceFile && (
-      (this.state.syncedText !== '' && incomingText === this.state.syncedText)
-      || (this.state.baseGraph !== undefined && stableGraphEqual(this.state.baseGraph, incomingGraph))
-    )
-    const matchesCurrentCanvas = !differentWorkspaceFile && stableGraphEqual(currentGraph, incomingGraph)
-    if (matchesSyncedBaseline || matchesCurrentCanvas) {
-      const nextDirty = !matchesCurrentCanvas
-      const metadataChanged = (sourceInfo?.fileHandle !== undefined && sourceInfo.fileHandle !== this.state.fileHandle)
-        || (sourceInfo?.workspaceFilePath !== undefined && sourceInfo.workspaceFilePath !== this.state.workspaceFilePath)
-        || (sourceInfo?.sha256 !== undefined && sourceInfo.sha256 !== this.state.lastWriteSha256)
-      const baselineChanged = incomingText !== this.state.syncedText || nextDirty !== this.state.dirty
-      if (!hasPendingExternal && !metadataChanged && !baselineChanged) {
-        return 'noop'
-      }
-      this.state = {
-        ...this.state,
-        ...(sourceInfo?.fileHandle === undefined ? {} : { fileHandle: sourceInfo.fileHandle }),
-        ...nextWorkspaceBinding,
-        baseGraph: incomingGraph,
-        syncedText: incomingText,
-        dirty: nextDirty,
-        syncGeneration: this.state.syncGeneration + 1,
-        externalText: undefined,
-        externalFileName: undefined,
-        externalWorkspaceFilePath: undefined,
-        externalWorkspaceId: undefined,
-        externalSha256: undefined,
-        externalFileHandle: undefined,
-        conflictDetails: [],
-        conflictPreview: undefined,
-        status: this.state.status?.key === 'externalConflict' || this.state.status?.key === 'externalChange'
-          ? undefined
-          : this.state.status,
-      }
-      this.emit(true)
-      return 'noop'
+    if (transition.nextState !== undefined) {
+      if (transition.bumpEditRevision === true) this.editRevision += 1
+      if (transition.bumpFitRevision === true) this.fitRevision += 1
+      this.state = transition.nextState
+      this.emit(transition.persist ?? false)
     }
-
-    const incomingFileName = sourceInfo?.fileName
-      ?? (sourceInfo?.workspaceFilePath !== undefined ? basenameOfPath(sourceInfo.workspaceFilePath) : undefined)
-      ?? incomingGraph.name
-
-    // Clean canvas (including untouched starter graph): adopt incoming directly.
-    if (!this.state.dirty && !legacyBinding) {
-      const keepUndo = this.state.syncedText !== '' || this.state.history.length > 0
-      const nextHistory = keepUndo
-        ? [...this.state.history, this.snapshot()].slice(-MAX_MEMORY_HISTORY)
-        : this.state.history
-      const meta = metaFromGraph(incomingGraph)
-      this.editRevision += 1
-      this.fitRevision += 1
-      this.state = {
-        ...this.state,
-        nodes: preserveSelectionOnNodes(toNodes(incomingGraph), this.state.nodes),
-        edges: preserveSelectionOnEdges(toEdges(incomingGraph), this.state.edges),
-        fileName: incomingFileName ?? this.state.fileName,
-        graphType: incomingGraph.graphType,
-        documentMeta: meta,
-        dirty: false,
-        history: nextHistory,
-        future: [],
-        ...(sourceInfo?.fileHandle !== undefined || differentWorkspaceFile ? { fileHandle: sourceInfo?.fileHandle } : {}),
-        baseGraph: incomingGraph,
-        syncedText: incomingText,
-        syncGeneration: this.state.syncGeneration + 1,
-        ...nextWorkspaceBinding,
-        externalText: undefined,
-        externalFileName: undefined,
-        externalWorkspaceFilePath: undefined,
-        externalWorkspaceId: undefined,
-        externalSha256: undefined,
-        externalFileHandle: undefined,
-        conflictDetails: [],
-        conflictPreview: undefined,
-        status: { key: 'autoMerged' },
-      }
-      this.emit(true)
-      return 'adopted'
-    }
-
-    const base = this.state.baseGraph
-    // A new workspace file has no disk ancestor. Keep all current local nodes, including edited starter nodes.
-    const firstWorkspaceBinding = this.state.workspaceFilePath === undefined && this.state.fileHandle === undefined
-      && sourceInfo?.workspaceFilePath !== undefined && base !== undefined
-      && (stableGraphEqual(base, emptyGraph()) || (base.name === undefined && base.nodes.length === 0 && base.edges.length === 0))
-    if (base !== undefined && (!differentWorkspaceFile || firstWorkspaceBinding)) {
-      const ancestor = firstWorkspaceBinding ? { format: base.format, version: base.version, nodes: [], edges: [] } : base
-      const local = firstWorkspaceBinding
-        ? fromGraph(this.state.nodes, this.state.edges, undefined, this.state.documentMeta)
-        : currentGraph
-      const result = mergeGraphThreeWay(ancestor, local, incomingGraph)
-      if (result.ok || sourceInfo?.acceptNonConflicting === true) {
-        const preMerge = this.snapshot()
-        const nextHistory = [...this.state.history, preMerge].slice(-MAX_MEMORY_HISTORY)
-        const mergedMeta = metaFromGraph(result.merged)
-        const stillDirty = !stableGraphEqual(result.merged, incomingGraph)
-        const previousIds = new Set(this.state.nodes.map(node => node.id))
-        if (result.merged.nodes.some(node => !previousIds.has(node.id))) this.fitRevision += 1
-        this.state = {
-          ...this.state,
-          nodes: preserveSelectionOnNodes(toNodes(result.merged), this.state.nodes),
-          edges: preserveSelectionOnEdges(toEdges(result.merged), this.state.edges),
-          fileName: incomingFileName ?? this.state.fileName,
-          graphType: result.merged.graphType,
-          documentMeta: mergedMeta,
-          dirty: stillDirty,
-          history: nextHistory,
-          future: [],
-          ...(sourceInfo?.fileHandle === undefined ? {} : { fileHandle: sourceInfo.fileHandle }),
-          baseGraph: incomingGraph,
-          syncedText: incomingText,
-          syncGeneration: this.state.syncGeneration + 1,
-          ...nextWorkspaceBinding,
-          externalText: undefined,
-          externalFileName: undefined,
-          externalWorkspaceFilePath: undefined,
-          externalWorkspaceId: undefined,
-          externalSha256: undefined,
-          externalFileHandle: undefined,
-          conflictDetails: [],
-          conflictPreview: undefined,
-          status: { key: result.ok ? 'autoMerged' : 'partiallyMerged' },
-        }
-        this.emit(true)
-        return 'merged'
-      }
-
-      this.state = {
-        ...this.state,
-        externalText: incomingText,
-        externalFileName: incomingFileName,
-        externalWorkspaceFilePath: sourceInfo?.workspaceFilePath,
-        externalWorkspaceId: sourceInfo?.workspaceId,
-        externalSha256: sourceInfo?.sha256,
-        externalFileHandle: sourceInfo?.fileHandle,
-        conflictDetails: result.conflicts,
-        conflictPreview: result.merged,
-        status: { key: 'externalConflict' },
-      }
-      this.emit(false)
-      return 'conflict'
-    }
-
-    this.state = {
-      ...this.state,
-      externalText: incomingText,
-      externalFileName: incomingFileName,
-      externalWorkspaceFilePath: sourceInfo?.workspaceFilePath,
-      externalWorkspaceId: sourceInfo?.workspaceId,
-      externalSha256: sourceInfo?.sha256,
-      externalFileHandle: sourceInfo?.fileHandle,
-      conflictDetails: [],
-      conflictPreview: undefined,
-      status: { key: 'externalChange' },
-    }
-    this.emit(false)
-    return 'conflict'
+    return transition.outcome
   }
 
   /**
@@ -2135,204 +1292,8 @@ export class GraphSessionStore {
     })()
   }
 
-  private persistBackgroundWorkspaceGraph(
-    workspaceId: string,
-    filePath: string,
-    text: string,
-    sha256: string,
-  ): void {
-    const incomingGraph = parseGraph(text)
-    if (incomingGraph === null) return
-    const displayName = incomingGraph.name?.trim() || basenameOfPath(filePath)
-    const bgKey = this.fileStorageKey(workspaceId, filePath)
-    const cached = this.fileSnapshots.get(bgKey)
-    const existingGraph = readStoredGraph(bgKey)
-    const existingMeta = readStoredMeta(`${bgKey}:meta`)
-    if ((cached?.dirty === true && cached.baseGraph !== undefined)
-      || (existingGraph !== undefined && existingMeta?.dirty === true)) {
-      const base = cached?.baseGraph ?? existingMeta?.baseGraph
-      const localGraph = cached !== undefined
-        ? fromGraph(cached.nodes, cached.edges, cached.fileName, cached.documentMeta)
-        : existingGraph
-      if (base !== undefined && localGraph !== undefined) {
-        const merged = mergeGraphThreeWay(base, localGraph, incomingGraph)
-        if (merged.ok) {
-          const baseSnapshot = cached ?? this.hydrate(displayName, bgKey)
-          const mergedName = merged.merged.name?.trim() || baseSnapshot.fileName
-          const nextSnapshot: GraphSessionState = {
-            ...baseSnapshot,
-            nodes: toNodes(merged.merged),
-            edges: toEdges(merged.merged),
-            fileName: mergedName,
-            graphType: merged.merged.graphType,
-            documentMeta: metaFromGraph(merged.merged),
-            dirty: !stableGraphEqual(merged.merged, incomingGraph),
-            baseGraph: incomingGraph,
-            syncedText: text,
-            workspaceFilePath: filePath,
-            workspaceId,
-            lastWriteSha256: sha256,
-          }
-          if (cached !== undefined) {
-            this.fileSnapshots.set(bgKey, nextSnapshot)
-          }
-          this.persistDraft(nextSnapshot, bgKey)
-        }
-      }
-      return
-    }
-    const baseSnapshot = cached ?? this.hydrate(displayName, bgKey)
-    const nextSnapshot: GraphSessionState = {
-      ...baseSnapshot,
-      nodes: toNodes(incomingGraph),
-      edges: toEdges(incomingGraph),
-      fileName: displayName,
-      graphType: incomingGraph.graphType,
-      documentMeta: metaFromGraph(incomingGraph),
-      dirty: false,
-      history: cached?.history ?? existingMeta?.history ?? [],
-      future: [],
-      baseGraph: incomingGraph,
-      syncedText: text,
-      workspaceFilePath: filePath,
-      workspaceId,
-      lastWriteSha256: sha256,
-    }
-    if (cached !== undefined) {
-      this.fileSnapshots.set(bgKey, nextSnapshot)
-    }
-    this.persistDraft(nextSnapshot, bgKey)
-  }
-
   private async applyHostWrite(remote: GraphSelectionRemote, event: GraphFileWriteEvent, signal: AbortSignal): Promise<void> {
-    const { filePath, sha256, updatedAt, workspaceId, openInCanvas } = event
-    const cursor = writeCursorOf(event)
-    if (cursor !== undefined && this.writeCursor?.streamId === cursor.streamId && this.writeCursor.sequence >= cursor.sequence) return
-    const key = cursor === undefined ? JSON.stringify([workspaceId, filePath, sha256, updatedAt]) : JSON.stringify(cursor)
-    if (this.acceptedWrites.has(key)) return
-
-    const targetsDifferentBoundFile = (
-      (this.state.workspaceFilePath !== undefined && filePath !== this.state.workspaceFilePath)
-      || (this.state.workspaceFilePath === undefined && this.state.fileHandle !== undefined)
-      || (this.state.workspaceFilePath === undefined && this.state.fileHandle === undefined && openInCanvas === false)
-    )
-
-    // Never pass an unrelated file write into receiveExternalGraph or hijack the user's active canvas!
-    if (targetsDifferentBoundFile && openInCanvas !== true) {
-      if (
-        workspaceId !== undefined
-        && (this.fileSnapshots.get(this.fileStorageKey(workspaceId, filePath))?.dirty === true
-          || readStoredMeta(`${this.fileStorageKey(workspaceId, filePath)}:meta`)?.dirty === true)
-      ) {
-        // Leave dirty archived draft intact so openLinkedWorkspaceGraph runs 3-way merge when next opened.
-        this.rememberWrite(key, cursor)
-        return
-      }
-      let bgRetries = 0
-      const isAborted = (): boolean => signal.aborted
-      while (!isAborted()) {
-        let payload: GraphWorkspaceFilePayload
-        try {
-          payload = await selectionResult(remote.readGraph(this.sessionId, filePath, signal))
-        } catch {
-          const delay = WRITE_READ_RETRY_MS[bgRetries++]
-          if (delay === undefined || !await waitForRetry(delay, signal)) return
-          continue
-        }
-        if (isAborted()) return
-        if (payload.filePath !== filePath || payload.sha256 !== sha256 || workspaceId !== payload.workspaceId) return
-        this.rememberWrite(key, cursor)
-        if (workspaceId !== undefined) {
-          this.persistBackgroundWorkspaceGraph(workspaceId, filePath, payload.text, sha256)
-        }
-        return
-      }
-      return
-    }
-
-    let retries = 0
-    const generation = this.state.syncGeneration
-    const cancelled = (): boolean => signal.aborted
-    while (!cancelled() && generation === this.state.syncGeneration) {
-      const { externalText, externalWorkspaceFilePath, externalWorkspaceId, externalSha256,
-        workspaceFilePath, lastWriteSha256 } = this.state
-      if ((externalWorkspaceFilePath === filePath && externalWorkspaceId === workspaceId && externalSha256 === sha256)
-        || ((externalText === undefined || externalWorkspaceFilePath !== filePath)
-          && workspaceFilePath === filePath && this.state.workspaceId === workspaceId && lastWriteSha256 === sha256)) {
-        this.rememberWrite(key, cursor)
-        return
-      }
-      let payload: GraphWorkspaceFilePayload
-      try { payload = await selectionResult(remote.readGraph(this.sessionId, filePath, signal)) }
-      catch {
-        const delay = WRITE_READ_RETRY_MS[retries++]
-        if (delay === undefined || !await waitForRetry(delay, signal)) return
-        continue
-      }
-      if (cancelled()) return
-      // The file may have changed again, or a user may have switched the canvas while this read was in flight.
-      if (generation !== this.state.syncGeneration || payload.filePath !== filePath || payload.sha256 !== sha256) return
-      if (workspaceId !== payload.workspaceId) return
-      this.rememberWrite(key, cursor)
-
-      if (targetsDifferentBoundFile && openInCanvas === true) {
-        const parsedIncoming = parseGraph(payload.text)
-        if (parsedIncoming === null) return
-        const liveViewport = this.viewportReader?.()
-        if (liveViewport !== undefined) {
-          this.rememberWorkspaceViewport(liveViewport)
-        }
-        this.saveCurrentFileSnapshot()
-        this.flush(true)
-        const displayName = parsedIncoming.name?.trim() || basenameOfPath(filePath)
-        if (workspaceId !== undefined) {
-          const saved = this.restoreWorkspaceFileSnapshot(workspaceId, filePath, displayName)
-          if (saved !== undefined) {
-            const localDraftName = saved.dirty ? saved.documentMeta.name?.trim() : undefined
-            const resolvedName = localDraftName !== undefined && localDraftName !== '' ? localDraftName : displayName
-            this.state = { ...saved, fileName: resolvedName, syncGeneration: this.state.syncGeneration + 1 }
-            this.documentEpoch += 1
-            this.editRevision += 1
-            this.fitRevision += 1
-            const switchedOutcome = this.receiveExternalGraph(payload.text, {
-              fileName: resolvedName,
-              workspaceFilePath: filePath,
-              workspaceId,
-              sha256,
-            })
-            if (switchedOutcome === 'noop') this.emit(true)
-          } else {
-            this.loadSynchronizedText(payload.text, displayName, {
-              workspaceFilePath: filePath,
-              workspaceId,
-              sha256,
-              fileHandle: undefined,
-            })
-          }
-        } else {
-          this.loadSynchronizedText(payload.text, displayName, {
-            workspaceFilePath: filePath,
-            sha256,
-            fileHandle: undefined,
-          })
-        }
-        for (const consumer of this.writeConsumers) {
-          if (consumer.remote === remote && !cancelled()) consumer.onWrite?.(event)
-        }
-        return
-      }
-
-      const outcome = this.receiveExternalGraph(payload.text, {
-        fileName: basenameOfPath(filePath), workspaceFilePath: filePath, sha256,
-        ...(workspaceId === undefined ? {} : { workspaceId }),
-      })
-      if (outcome === 'adopted' || outcome === 'merged' || outcome === 'conflict') {
-        for (const consumer of this.writeConsumers) {
-          if (consumer.remote === remote && !cancelled()) consumer.onWrite?.(event)
-        }
-      }
-      return
-    }
+    return applyHostWriteToSession(this.workspaceSyncHost, remote, event, signal)
   }
 
   private rememberWrite(key: string, cursor: WriteCursor | undefined): void {

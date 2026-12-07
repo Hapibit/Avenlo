@@ -4,9 +4,11 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as liveVoicePlugin from '../src/index.ts'
+import { LIVE_VOICES_PREVIEW_PATH } from '../src/ids.ts'
 import * as localSapi from '../src/local-sapi-tts.ts'
 import {
   decodeOpenAiSpeechAudio,
+  DEFAULT_OPENAI_PREVIEW_TEXT,
   encodePcm16ToWav,
   OpenAiCompatibleSessionVoiceProvider,
   synthesizeOpenAiCompatibleSpeech,
@@ -727,6 +729,283 @@ describe('OpenAI-compatible voice provider & settings', () => {
       await stopHandler(stop.req, stop.res)
       expect(stop.writeHead.mock.calls[0]?.[0]).toBe(200)
       expect(ctx.avenloVoicePresence.hasActiveCall('sess-oai')).toBe(false)
+    })
+  })
+
+  describe('POST /voices/preview for openai-compatible', () => {
+    it('synthesizes RIFF WAV preview with latency header for keyless loopback drafts and saved config', async () => {
+      const keys = new Map<string, string>([[String(ALIYUN_CREDENTIAL_KEY), 'sk-aliyun-only-secret']])
+      const { ctx, routes } = await mountRouteRegistry(createTestRegistry(), registerLiveVoiceRoutes)
+      cleanups.push(() => ctx.fiber.dispose())
+      const credService: string = 'credentials'
+      ctx.provide(credService, {
+        resolve: async () => undefined,
+        readRecord: async (key: string) => {
+          const val = keys.get(key)
+          return val === undefined ? undefined : { kind: 'api-key' as const, key: val }
+        },
+        modifyRecord: async (key: string, mutate: (cur: unknown) => Promise<{ kind: 'api-key'; key: string }>) => {
+          const next = await mutate(undefined)
+          keys.set(key, next.key)
+          return next
+        },
+        deleteRecord: async (key: string) => { keys.delete(key) },
+      })
+
+      const previewHandler = routes.get(LIVE_VOICES_PREVIEW_PATH)
+      if (!previewHandler) throw new Error('missing preview route')
+
+      const samplePcm = createTonePcm16(480)
+      const requests: Array<{ url: string; headers: Headers; body: Record<string, unknown>; redirect: RequestRedirect | undefined }> = []
+      const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        const headers = new Headers(init?.headers)
+        const parsedBody = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as Record<string, unknown>
+        requests.push({ url, headers, body: parsedBody, redirect: init?.redirect })
+        return new Response(new Uint8Array(samplePcm), {
+          status: 200,
+          headers: { 'content-type': 'audio/pcm' },
+        })
+      })
+      vi.stubGlobal('fetch', fetchMock)
+
+      // 1. Explicit draft override on keyless loopback URL while saved provider is still default (aliyun).
+      const draftExchange = createHttpExchange({
+        method: 'POST',
+        body: JSON.stringify({
+          provider: 'openai-compatible',
+          baseUrl: 'http://127.0.0.1:8000/v1/',
+          ttsModel: 'kokoro',
+          ttsVoice: 'af_heart',
+          speechRate: 1.25,
+        }),
+      })
+      await previewHandler(draftExchange.req, draftExchange.res)
+      expect(draftExchange.writeHead.mock.calls[0]?.[0]).toBe(200)
+      const draftHeaders = draftExchange.writeHead.mock.calls[0]?.[1] as Record<string, string>
+      expect(draftHeaders['content-type']).toBe('audio/wav')
+      expect(draftHeaders['cache-control']).toBe('no-store')
+      expect(draftHeaders['x-content-type-options']).toBe('nosniff')
+      expect(draftHeaders['x-avenlo-voice-latency-ms']).toMatch(/^\d+$/u)
+
+      const wav = draftExchange.bodyBuffer()
+      expect(wav.length).toBe(44 + samplePcm.length)
+      expect(wav.subarray(0, 4).toString('ascii')).toBe('RIFF')
+      expect(wav.subarray(8, 12).toString('ascii')).toBe('WAVE')
+      expect(wav.readUInt16LE(22)).toBe(1)
+      expect(wav.readUInt32LE(24)).toBe(24_000)
+      expect(wav.readUInt16LE(34)).toBe(16)
+      expect(wav.subarray(44).equals(samplePcm)).toBe(true)
+
+      expect(DEFAULT_OPENAI_PREVIEW_TEXT).toBe('你好，这是本机兼容语音测试。')
+      expect(requests).toHaveLength(1)
+      expect(requests[0]?.url).toBe('http://127.0.0.1:8000/v1/audio/speech')
+      expect(requests[0]?.headers.get('authorization')).toBeNull()
+      expect(requests[0]?.redirect).toBe('error')
+      expect(requests[0]?.body).toEqual({
+        model: 'kokoro',
+        input: DEFAULT_OPENAI_PREVIEW_TEXT.normalize('NFKC'),
+        voice: 'af_heart',
+        response_format: 'pcm',
+        speed: 1.25,
+      })
+
+      // 2. Saved provider = openai-compatible without explicit provider in body uses saved config + custom text.
+      await writeProviderConfig({
+        provider: 'openai-compatible',
+        openaiBaseUrl: 'http://localhost:8080/v1',
+        openaiTtsModel: 'tts-local',
+        openaiTtsVoice: 'nova',
+      })
+      const savedExchange = createHttpExchange({
+        method: 'POST',
+        body: JSON.stringify({ text: '自定义试听短句' }),
+      })
+      await previewHandler(savedExchange.req, savedExchange.res)
+      expect(savedExchange.writeHead.mock.calls[0]?.[0]).toBe(200)
+      expect(requests[1]?.url).toBe('http://localhost:8080/v1/audio/speech')
+      expect(requests[1]?.body).toMatchObject({
+        model: 'tts-local',
+        voice: 'nova',
+        input: '自定义试听短句',
+      })
+    })
+
+    it('rejects remote HTTPS without OpenAI key (isolated from Aliyun key) and accepts saved or draft keys', async () => {
+      const keys = new Map<string, string>([[String(ALIYUN_CREDENTIAL_KEY), 'sk-aliyun-secret-must-not-leak']])
+      const { ctx, routes } = await mountRouteRegistry(createTestRegistry(), registerLiveVoiceRoutes)
+      cleanups.push(() => ctx.fiber.dispose())
+      const credService: string = 'credentials'
+      ctx.provide(credService, {
+        resolve: async () => undefined,
+        readRecord: async (key: string) => {
+          const val = keys.get(key)
+          return val === undefined ? undefined : { kind: 'api-key' as const, key: val }
+        },
+        modifyRecord: async (key: string, mutate: (cur: unknown) => Promise<{ kind: 'api-key'; key: string }>) => {
+          const next = await mutate(undefined)
+          keys.set(key, next.key)
+          return next
+        },
+        deleteRecord: async (key: string) => { keys.delete(key) },
+      })
+
+      const previewHandler = routes.get(LIVE_VOICES_PREVIEW_PATH)
+      if (!previewHandler) throw new Error('missing preview route')
+
+      const authHeaders: Array<string | null> = []
+      const fetchMock = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+        authHeaders.push(new Headers(init?.headers).get('authorization'))
+        return new Response(new Uint8Array(createTonePcm16(240)), {
+          status: 200,
+          headers: { 'content-type': 'audio/pcm' },
+        })
+      })
+      vi.stubGlobal('fetch', fetchMock)
+
+      // Missing OpenAI key on remote HTTPS -> 400 API_KEY_REQUIRED without touching fetch or Aliyun key.
+      const missingKey = createHttpExchange({
+        method: 'POST',
+        body: JSON.stringify({
+          provider: 'openai-compatible',
+          baseUrl: 'https://api.example.com/v1',
+        }),
+      })
+      await previewHandler(missingKey.req, missingKey.res)
+      expect(missingKey.writeHead.mock.calls[0]?.[0]).toBe(400)
+      expect(JSON.parse(missingKey.bodyText())).toMatchObject({
+        error: 'API_KEY_REQUIRED',
+        code: 'API_KEY_REQUIRED',
+      })
+      expect(fetchMock).not.toHaveBeenCalled()
+
+      // Saved OPENAI_COMPATIBLE_CREDENTIAL_KEY is used when apiKey is omitted from draft body.
+      keys.set(String(OPENAI_COMPATIBLE_CREDENTIAL_KEY), 'sk-saved-openai-key')
+      const withSavedKey = createHttpExchange({
+        method: 'POST',
+        body: JSON.stringify({
+          provider: 'openai-compatible',
+          baseUrl: 'https://api.example.com/v1',
+        }),
+      })
+      await previewHandler(withSavedKey.req, withSavedKey.res)
+      expect(withSavedKey.writeHead.mock.calls[0]?.[0]).toBe(200)
+      expect(authHeaders[0]).toBe('Bearer sk-saved-openai-key')
+
+      // Explicit draft apiKey overrides saved key for testing before saving.
+      const withDraftKey = createHttpExchange({
+        method: 'POST',
+        body: JSON.stringify({
+          provider: 'openai-compatible',
+          baseUrl: 'https://api.example.com/v1',
+          apiKey: 'sk-draft-override-key',
+        }),
+      })
+      await previewHandler(withDraftKey.req, withDraftKey.res)
+      expect(withDraftKey.writeHead.mock.calls[0]?.[0]).toBe(200)
+      expect(authHeaders[1]).toBe('Bearer sk-draft-override-key')
+    })
+
+    it('rejects SSRF and malformed URLs before fetch and redacts upstream failures & secrets', async () => {
+      const { ctx, routes } = await mountRouteRegistry(createTestRegistry(), registerLiveVoiceRoutes)
+      cleanups.push(() => ctx.fiber.dispose())
+      const credService: string = 'credentials'
+      ctx.provide(credService, {
+        resolve: async () => undefined,
+        readRecord: async () => undefined,
+      })
+
+      const previewHandler = routes.get(LIVE_VOICES_PREVIEW_PATH)
+      if (!previewHandler) throw new Error('missing preview route')
+
+      const fetchMock = vi.fn<typeof fetch>()
+      vi.stubGlobal('fetch', fetchMock)
+
+      for (const unsafeUrl of [
+        '',
+        'http://evil.test/v1',
+        'http://169.254.169.254/latest/meta-data',
+        'http://127.0.0.1.evil.test/v1',
+        'https://user:pass@api.example.com/v1',
+        'https://api.example.com/v1?token=leak',
+        'https://api.example.com/v1#frag',
+        'file:///etc/passwd',
+      ]) {
+        const exchange = createHttpExchange({
+          method: 'POST',
+          body: JSON.stringify({
+            provider: 'openai-compatible',
+            baseUrl: unsafeUrl,
+          }),
+        })
+        await previewHandler(exchange.req, exchange.res)
+        expect(exchange.writeHead.mock.calls[0]?.[0]).toBe(400)
+        expect(JSON.parse(exchange.bodyText())).toMatchObject({
+          error: 'INVALID_BASE_URL',
+          code: 'INVALID_BASE_URL',
+        })
+      }
+      expect(fetchMock).not.toHaveBeenCalled()
+
+      // Upstream 500 with sensitive response body must return 502 and never echo secret or body.
+      const secretKey = 'sk-preview-secret-778899'
+      fetchMock.mockResolvedValueOnce(
+        new Response(`upstream crash with Bearer ${secretKey} and internal stack`, { status: 500 }),
+      )
+      const upstream500 = createHttpExchange({
+        method: 'POST',
+        body: JSON.stringify({
+          provider: 'openai-compatible',
+          baseUrl: 'https://api.example.com/v1',
+          apiKey: secretKey,
+        }),
+      })
+      await previewHandler(upstream500.req, upstream500.res)
+      expect(upstream500.writeHead.mock.calls[0]?.[0]).toBe(502)
+      expect(upstream500.bodyText()).not.toContain(secretKey)
+      expect(upstream500.bodyText()).not.toContain('internal stack')
+      expect(JSON.parse(upstream500.bodyText())).toMatchObject({
+        error: 'PREVIEW_FAILED',
+        upstreamStatus: 500,
+      })
+
+      // Upstream 401 maps to redacted 502 API_KEY_INVALID without echoing key.
+      fetchMock.mockResolvedValueOnce(
+        new Response(`Invalid api key: ${secretKey}`, { status: 401 }),
+      )
+      const upstream401 = createHttpExchange({
+        method: 'POST',
+        body: JSON.stringify({
+          provider: 'openai-compatible',
+          baseUrl: 'https://api.example.com/v1',
+          apiKey: secretKey,
+        }),
+      })
+      await previewHandler(upstream401.req, upstream401.res)
+      expect(upstream401.writeHead.mock.calls[0]?.[0]).toBe(502)
+      expect(upstream401.bodyText()).not.toContain(secretKey)
+      expect(JSON.parse(upstream401.bodyText())).toMatchObject({
+        error: 'API_KEY_INVALID',
+        code: 'API_KEY_INVALID',
+        upstreamStatus: 401,
+      })
+
+      // Network error carrying secret in Error message is fully redacted.
+      fetchMock.mockRejectedValueOnce(new Error(`ECONNREFUSED Bearer ${secretKey}`))
+      const networkErr = createHttpExchange({
+        method: 'POST',
+        body: JSON.stringify({
+          provider: 'openai-compatible',
+          baseUrl: 'http://127.0.0.1:8000/v1',
+          apiKey: secretKey,
+        }),
+      })
+      await previewHandler(networkErr.req, networkErr.res)
+      expect(networkErr.writeHead.mock.calls[0]?.[0]).toBe(502)
+      expect(networkErr.bodyText()).not.toContain(secretKey)
+      expect(JSON.parse(networkErr.bodyText())).toMatchObject({
+        error: 'PREVIEW_FAILED',
+      })
     })
   })
 })

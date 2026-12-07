@@ -248,14 +248,23 @@ function MicrophoneGlyph({ muted }: { muted: boolean }): React.JSX.Element {
 
 function errorLine(state: LiveClientState, t: LiveChipBaseProps['t']): string {
   const message = state.error ?? ''
+  const provider = state.provider ?? state.status?.provider?.kind
+  if (provider === 'openai-compatible') {
+    if (state.errorCode === 'INVALID_BASE_URL') return t('settings.openai.errorInvalidBaseUrl')
+    if (state.errorCode === 'API_KEY_REQUIRED') return t('settings.openai.errorApiKeyRequired')
+    if (state.errorCode === 'API_KEY_INVALID') return t('settings.openai.errorApiKeyInvalid')
+  }
   const connectionError = `connection.error.${state.errorCode ?? ''}`
   if (isLiveVoiceKey(connectionError)) return t(connectionError)
+  if (provider === 'openai-compatible' && state.errorKind === 'quota') {
+    return t('settings.openai.errorQuota')
+  }
   if (state.errorKind !== undefined) {
     const key = `error.friendly.${state.errorKind}`
     if (isLiveVoiceKey(key)) return t(key)
   }
   if (/api key|credential|auth|workspace/i.test(message)) return t('error.friendly.auth')
-  if (/quota|limit/i.test(message)) return t('error.friendly.quota')
+  if (/quota|limit/i.test(message)) return t(provider === 'openai-compatible' ? 'settings.openai.errorQuota' : 'error.friendly.quota')
   if (/network|fetch|econn|timeout|disconnect|socket/i.test(message)) return t('error.friendly.network')
   if (/microphone|audio|media/i.test(message)) return t('error.friendly.media')
   return t('error.friendly.unknown')

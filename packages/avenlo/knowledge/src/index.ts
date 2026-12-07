@@ -105,3 +105,18 @@ export type {
   LocalEmbeddingProbeUnreachable,
   LocalEmbeddingRuntimeKind,
 } from './local-embedding-discovery.ts'
+export {
+  DEFAULT_EMBEDDING_PROBE_TIMEOUT_MS,
+  MAX_EMBEDDING_PROBE_TIMEOUT_MS,
+  normalizeEmbeddingProbeEndpoint,
+  redactEmbeddingProbeSecrets,
+  testEmbeddingConnection,
+} from './embedding-probe.ts'
+export type {
+  EmbeddingProbeFailure,
+  EmbeddingProbeFetch,
+  EmbeddingProbeRequest,
+  EmbeddingProbeResult,
+  EmbeddingProbeSuccess,
+  TestEmbeddingConnectionOptions,
+} from './embedding-probe.ts'

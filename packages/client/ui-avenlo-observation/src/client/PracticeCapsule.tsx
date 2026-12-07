@@ -7,6 +7,7 @@ import { useAnchoredPosition, useDismissOnOutsidePointer } from '@deepseek-ai/ds
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type { HostObservable, InjectFace, PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { NS } from './locales.ts'
+import { previewPracticePathProtection } from './practice-path-preview.ts'
 import css from './PracticeCapsule.module.css'
 
 /** Root-bound owner actions supplied by the existing header utility registration. */
@@ -109,6 +110,8 @@ export function PracticeCapsule({
   const allowFieldId = useId()
   const protectedFieldId = useId()
   const allowGlobsFieldId = useId()
+  const previewFieldId = useId()
+  const previewResultId = useId()
   const detailsRef = useRef<HTMLDetailsElement>(null)
   const summaryRef = useRef<HTMLElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
@@ -120,6 +123,7 @@ export function PracticeCapsule({
   const [directoryFromPicker, setDirectoryFromPicker] = useState(false)
   const [picking, setPicking] = useState(false)
   const [allowPaths, setAllowPaths] = useState('')
+  const [previewPath, setPreviewPath] = useState('')
   const [inlineAllowPath, setInlineAllowPath] = useState('')
   const [allowing, setAllowing] = useState(false)
   const [allowFailure, setAllowFailure] = useState<string | null>(null)
@@ -195,6 +199,7 @@ export function PracticeCapsule({
     setDirectoryFromPicker(false)
     setPicking(false)
     setAllowPaths('')
+    setPreviewPath('')
     setEnabling(false)
     const offReset = subscribeReset(() => { refresh(true) })
     refresh(true)
@@ -363,6 +368,51 @@ export function PracticeCapsule({
   }
 
   const triggerLabel = t(isActive ? 'practiceActive' : 'practiceEnable')
+  const previewProtectedGlobs = isActive
+    ? status.state.protectedGlobs
+    : (directoryFromPicker ? [protectedPaths] : parseGlobs(protectedPaths))
+  const previewAllowGlobs = isActive
+    ? (status.state.allowGlobs ?? [])
+    : parseGlobs(allowPaths)
+  const pathPreview = previewPracticePathProtection(previewPath, previewProtectedGlobs, previewAllowGlobs)
+  const pathPreviewBox = (
+    <div className={css.previewBox} data-practice-path-preview="">
+      <label htmlFor={previewFieldId} className={css.field}>
+        <span>{t('practicePathPreviewLabel')}</span>
+        <input
+          id={previewFieldId}
+          className={css.input}
+          value={previewPath}
+          placeholder={t('practicePathPreviewPlaceholder')}
+          autoComplete="off"
+          autoCorrect="off"
+          autoCapitalize="none"
+          spellCheck={false}
+          aria-describedby={pathPreview.verdict === 'empty' ? undefined : previewResultId}
+          onChange={(event) => { setPreviewPath(event.currentTarget.value) }}
+        />
+      </label>
+      {pathPreview.verdict === 'empty' ? (
+        <p className={css.hint}>{t('practicePathPreviewHint')}</p>
+      ) : (
+        <p
+          id={previewResultId}
+          aria-live="polite"
+          className={css.previewVerdict}
+          data-verdict={pathPreview.verdict}
+        >
+          <span className={css.previewVerdictDot} aria-hidden="true" />
+          <span>
+            {pathPreview.verdict === 'protected'
+              ? t('practicePathPreviewProtected', { rule: pathPreview.matchedRule ?? '' })
+              : pathPreview.verdict === 'allowed-override'
+                ? t('practicePathPreviewAllowedOverride', { rule: pathPreview.matchedRule ?? '' })
+                : t('practicePathPreviewUnprotected')}
+          </span>
+        </p>
+      )}
+    </div>
+  )
   const panel = (
     <div
       ref={panelRef}
@@ -443,6 +493,7 @@ export function PracticeCapsule({
               </button>
             </div>
           )}
+          {pathPreviewBox}
         </>
       ) : (
         <>
@@ -528,6 +579,7 @@ export function PracticeCapsule({
                 }}
               />
             </label>
+            {pathPreviewBox}
             <div className={css.actions}>
               <button type="button" className={css.primary} disabled={picking || busy || !status.connected}
                 onClick={() => { void startProtection() }}>
@@ -539,6 +591,7 @@ export function PracticeCapsule({
                   setProtectedPaths('')
                   setDirectoryFromPicker(false)
                   setAllowPaths('')
+                  setPreviewPath('')
                   setEnableFailure(null)
                   closeCapsule()
                 }}>

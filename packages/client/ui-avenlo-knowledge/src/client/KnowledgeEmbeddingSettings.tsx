@@ -25,7 +25,10 @@ import type { KnowledgeSettingsInjected } from './remote.ts'
 
 /** Props for the knowledge embedding provider settings card. */
 export type KnowledgeEmbeddingSettingsProps =
-  Pick<InjectFace<KnowledgeSettingsInjected>, 'embedding' | 'useEmbeddingSettings' | 'discoverLocalEmbeddings'>
+  Pick<
+    InjectFace<KnowledgeSettingsInjected>,
+    'embedding' | 'useEmbeddingSettings' | 'discoverLocalEmbeddings' | 'testEmbeddingConnection'
+  >
   & PropsLocale<typeof NS>
   & { readonly workspace?: { readonly workspaceId: string; readonly title: string } }
 
@@ -36,6 +39,17 @@ type LocalDiscoveryState =
   | { readonly kind: 'no-embedding-model'; readonly runtimes: readonly LocalEmbeddingRuntimeKind[] }
   | { readonly kind: 'unreachable' }
   | { readonly kind: 'error'; readonly message: string }
+
+type EmbeddingProbeState =
+  | { readonly kind: 'idle' }
+  | { readonly kind: 'testing' }
+  | { readonly kind: 'ok'; readonly dimensions: number; readonly latencyMs: number }
+  | { readonly kind: 'error'; readonly message: string }
+
+const BAILIAN_PROBE_ENDPOINTS: Readonly<Record<string, string>> = {
+  beijing: 'https://dashscope.aliyuncs.com/compatible-mode/v1/embeddings',
+  singapore: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1/embeddings',
+}
 
 const EMBEDDING_DESC_KEYS: Readonly<Record<KnowledgeEmbeddingMode, KnowledgeUiKey>> = {
   lexical: 'embeddingModeLexicalDesc',
@@ -91,6 +105,7 @@ export function KnowledgeEmbeddingSettings({
   embedding,
   useEmbeddingSettings,
   discoverLocalEmbeddings,
+  testEmbeddingConnection,
   t,
   workspace,
 }: KnowledgeEmbeddingSettingsProps): React.JSX.Element {
@@ -99,11 +114,15 @@ export function KnowledgeEmbeddingSettings({
   const modeValue: KnowledgeEmbeddingMode =
     state.mode === 'local' || state.mode === 'bailian' ? state.mode : 'lexical'
   const [discovery, setDiscovery] = useState<LocalDiscoveryState>({ kind: 'idle' })
+  const [probe, setProbe] = useState<EmbeddingProbeState>({ kind: 'idle' })
   const activeScan = useRef<AbortController | undefined>(undefined)
+  const activeProbe = useRef<AbortController | undefined>(undefined)
 
   useEffect(() => () => {
     activeScan.current?.abort()
     activeScan.current = undefined
+    activeProbe.current?.abort()
+    activeProbe.current = undefined
   }, [])
 
   useEffect(() => {
@@ -114,6 +133,20 @@ export function KnowledgeEmbeddingSettings({
       setDiscovery({ kind: 'idle' })
     }
   }, [state.showLocal])
+
+  useEffect(() => {
+    if (activeProbe.current !== undefined) {
+      activeProbe.current.abort()
+      activeProbe.current = undefined
+    }
+    setProbe(current => (current.kind === 'idle' ? current : { kind: 'idle' }))
+  }, [modeValue, state.endpoint.text, state.model.text, state.region, state.bailianModel])
+
+  const localEndpoint = state.endpoint.text.trim()
+  const localModel = state.model.text.trim()
+  const canTestLocal = localEndpoint.length > 0 && localModel.length > 0 && !state.endpoint.invalid
+  const bailianEndpoint = BAILIAN_PROBE_ENDPOINTS[state.region]
+  const canTestBailian = bailianEndpoint !== undefined && state.bailianModel.trim().length > 0
 
   const runDiscovery = async (): Promise<void> => {
     if (discoverLocalEmbeddings === undefined || activeScan.current !== undefined || disabled) return
@@ -132,6 +165,41 @@ export function KnowledgeEmbeddingSettings({
     } finally {
       if (activeScan.current === controller) {
         activeScan.current = undefined
+      }
+    }
+  }
+
+  const runConnectionTest = async (): Promise<void> => {
+    if (testEmbeddingConnection === undefined || activeProbe.current !== undefined || disabled) return
+    let request: { readonly provider: string; readonly endpoint: string; readonly model: string } | undefined
+    if (state.showLocal) {
+      if (!canTestLocal) return
+      request = { provider: 'local', endpoint: localEndpoint, model: localModel }
+    } else if (modeValue === 'bailian' && bailianEndpoint !== undefined) {
+      const model = state.bailianModel.trim()
+      if (model.length === 0) return
+      request = { provider: 'bailian', endpoint: bailianEndpoint, model }
+    }
+    if (request === undefined) return
+    const controller = new AbortController()
+    activeProbe.current = controller
+    setProbe({ kind: 'testing' })
+    try {
+      const result = await testEmbeddingConnection(request, controller.signal)
+      if (!controller.signal.aborted) {
+        if (result.ok) {
+          setProbe({ kind: 'ok', dimensions: result.dimensions, latencyMs: result.latencyMs })
+        } else {
+          setProbe({ kind: 'error', message: t('embeddingTestFailed', { error: result.error }) })
+        }
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        setProbe({ kind: 'error', message: formatKnowledgeError(error, t) })
+      }
+    } finally {
+      if (activeProbe.current === controller) {
+        activeProbe.current = undefined
       }
     }
   }
@@ -217,6 +285,28 @@ export function KnowledgeEmbeddingSettings({
                     onChange={(next) => { embedding.edit('bailianModel', next) }}
                   />
                 </div>
+                {testEmbeddingConnection !== undefined && (
+                  <div className={css.discoveryBox}>
+                    <div className={css.discoveryHeader}>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={disabled || probe.kind === 'testing' || !canTestBailian}
+                        onClick={() => { void runConnectionTest() }}
+                      >
+                        {t(probe.kind === 'testing' ? 'embeddingTestingConnection' : 'embeddingTestConnection')}
+                      </Button>
+                    </div>
+                    {probe.kind === 'ok' && (
+                      <p role="status" className={css.probeSuccess}>
+                        {t('embeddingTestSuccess', { dimensions: probe.dimensions, latencyMs: probe.latencyMs })}
+                      </p>
+                    )}
+                    {probe.kind === 'error' && (
+                      <p role="alert" className={css.error}>{probe.message}</p>
+                    )}
+                  </div>
+                )}
                 <p id="knowledge-bailian-scope" className={css.callout}>{t('embeddingBailianScope')}</p>
                 {workspace === undefined ? (
                   <p className={css.hint}>{t('embeddingBailianSelectWorkspace')}</p>
@@ -245,18 +335,38 @@ export function KnowledgeEmbeddingSettings({
 
             {state.showLocal && (
               <div className={css.localFields}>
-                {discoverLocalEmbeddings !== undefined && (
+                {(discoverLocalEmbeddings !== undefined || testEmbeddingConnection !== undefined) && (
                   <div className={css.discoveryBox}>
                     <div className={css.discoveryHeader}>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        disabled={disabled || discovery.kind === 'scanning'}
-                        onClick={() => { void runDiscovery() }}
-                      >
-                        {t(discovery.kind === 'scanning' ? 'embeddingScanningLocal' : 'embeddingScanLocal')}
-                      </Button>
+                      {discoverLocalEmbeddings !== undefined && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={disabled || discovery.kind === 'scanning'}
+                          onClick={() => { void runDiscovery() }}
+                        >
+                          {t(discovery.kind === 'scanning' ? 'embeddingScanningLocal' : 'embeddingScanLocal')}
+                        </Button>
+                      )}
+                      {testEmbeddingConnection !== undefined && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={disabled || probe.kind === 'testing' || !canTestLocal}
+                          onClick={() => { void runConnectionTest() }}
+                        >
+                          {t(probe.kind === 'testing' ? 'embeddingTestingConnection' : 'embeddingTestConnection')}
+                        </Button>
+                      )}
                     </div>
+                    {probe.kind === 'ok' && (
+                      <p role="status" className={css.probeSuccess}>
+                        {t('embeddingTestSuccess', { dimensions: probe.dimensions, latencyMs: probe.latencyMs })}
+                      </p>
+                    )}
+                    {probe.kind === 'error' && (
+                      <p role="alert" className={css.error}>{probe.message}</p>
+                    )}
                     {discovery.kind === 'ready' && (
                       <div className={css.discoveryResult}>
                         <p role="status" className={css.hint}>{t('embeddingDiscoveryReadyHint')}</p>

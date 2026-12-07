@@ -258,6 +258,17 @@ function registerKnowledgeUi(innerCtx: Context): void {
         }
         return unwrapKnowledgeRemote(discover(signal))
       },
+      testEmbeddingConnection: (request, signal) => {
+        const probe = remoteApi.testEmbeddingConnection
+        if (typeof probe !== 'function') {
+          return Promise.resolve({
+            ok: false,
+            latencyMs: 0,
+            error: t('embeddingProbeUnsupported'),
+          })
+        }
+        return unwrapKnowledgeRemote(probe(request, signal))
+      },
       localPdfOcrStatus: (signal) => {
         const readStatus = remoteApi.localPdfOcrStatus
         if (typeof readStatus !== 'function') {

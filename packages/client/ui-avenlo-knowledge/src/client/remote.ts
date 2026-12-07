@@ -2,6 +2,8 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-avenlo-knowledge/remote'
 import type {
+  EmbeddingProbeRequest,
+  EmbeddingProbeResult,
   KnowledgeFilePage,
   KnowledgeLibrarySummary,
   KnowledgeLocalPdfOcrStatus,
@@ -110,6 +112,10 @@ export type KnowledgeSettingsInjected = {
   readonly uploadWorkspaceFile: UploadWorkspaceFile
   readonly removeWorkspaceOriginal?: Unwrapped<KnowledgeRemoteNamespace['removeWorkspaceOriginal']>
   readonly discoverLocalEmbeddings?: (signal: AbortSignal) => Promise<readonly LocalEmbeddingProbeOutcome[]>
+  readonly testEmbeddingConnection?: (
+    request: EmbeddingProbeRequest,
+    signal: AbortSignal,
+  ) => Promise<EmbeddingProbeResult>
   readonly inspectLocalPdfOcr?: (
     runtimeDirectory: string,
     modelDirectory: string,

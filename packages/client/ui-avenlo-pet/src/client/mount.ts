@@ -1309,13 +1309,18 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
                 const checkSignal = opts?.signal !== undefined
                   ? AbortSignal.any([opts.signal, checkAbort.signal])
                   : checkAbort.signal
-                const res = await fetch('/plugins/avenlo-voice/settings', {
+                const res = await fetch('plugins/avenlo-voice/settings', {
                   credentials: 'same-origin',
                   signal: checkSignal,
                 })
                 if (res.ok) {
                   const data: unknown = await res.json()
-                  if (typeof data === 'object' && data !== null && (data as { hasKey?: unknown }).hasKey === false) {
+                  if (
+                    typeof data === 'object'
+                    && data !== null
+                    && Reflect.get(data, 'ready') !== true
+                    && Reflect.get(data, 'hasKey') === false
+                  ) {
                     throw new Error(t('webPttNeedsBailianKey'))
                   }
                 }

@@ -18,6 +18,17 @@ export type {
 } from './ObservationSettingsPage.tsx'
 export { NS, en, zh } from './locales.ts'
 export type { ObservationUiKey } from './locales.ts'
+export {
+  evaluatePracticePathProtection,
+  matchPracticeGlob,
+  normalizePracticeRelativePath,
+  previewPracticePathProtection,
+} from './practice-path-preview.ts'
+export type {
+  PracticePathMatchOptions,
+  PracticePathPreviewResult,
+  PracticePathVerdict,
+} from './practice-path-preview.ts'
 export { unwrapObservationRemote } from './remote.ts'
 export type {
   ObservationCapsuleInjected,

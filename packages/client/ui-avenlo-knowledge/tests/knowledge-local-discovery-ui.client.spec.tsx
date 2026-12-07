@@ -1,7 +1,11 @@
 // @vitest-environment jsdom
 import assert from 'node:assert/strict'
 import knowledgeRemote from '@deepseek-ai/dsh-avenlo-knowledge/remote'
-import type { LocalEmbeddingProbeOutcome } from '@deepseek-ai/dsh-avenlo-knowledge/types'
+import type {
+  EmbeddingProbeRequest,
+  EmbeddingProbeResult,
+  LocalEmbeddingProbeOutcome,
+} from '@deepseek-ai/dsh-avenlo-knowledge/types'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { ConfigForm, ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
 import { act, useSyncExternalStore } from 'react'
@@ -76,6 +80,29 @@ function formatZh(key: string, params?: Readonly<Record<string, unknown>>): stri
   return text
 }
 
+function EmbeddingHarness({
+  form,
+  discoverLocalEmbeddings,
+  testEmbeddingConnection,
+}: {
+  readonly form: ReturnType<typeof createEmbeddingSettings>
+  readonly discoverLocalEmbeddings?: KnowledgeSettingsInjected['discoverLocalEmbeddings']
+  readonly testEmbeddingConnection?: KnowledgeSettingsInjected['testEmbeddingConnection']
+}) {
+  return (
+    <KnowledgeEmbeddingSettings
+      t={formatZh}
+      embedding={form.actions}
+      {...(discoverLocalEmbeddings === undefined ? {} : { discoverLocalEmbeddings })}
+      {...(testEmbeddingConnection === undefined ? {} : { testEmbeddingConnection })}
+      useEmbeddingSettings={selector => selector(useSyncExternalStore(
+        listener => form.store.subscribe(listener),
+        () => form.store.getSnapshot(),
+      ))}
+    />
+  )
+}
+
 describe('Windows Knowledge Base UX: local embedding discovery & Lite OCR guidance', () => {
   let container: HTMLDivElement
   let root: Root | undefined
@@ -108,6 +135,11 @@ describe('Windows Knowledge Base UX: local embedding discovery & Lite OCR guidan
       'embeddingRuntimeOllama',
       'embeddingRuntimeLmStudio',
       'embeddingRuntimeOpenAiCompatible',
+      'embeddingTestConnection',
+      'embeddingTestingConnection',
+      'embeddingTestSuccess',
+      'embeddingTestFailed',
+      'embeddingProbeUnsupported',
       'ocrLiteUnbundledHint',
     ]
     for (const key of requiredKeys) {
@@ -124,22 +156,9 @@ describe('Windows Knowledge Base UX: local embedding discovery & Lite OCR guidan
     )
 
     root = createRoot(container)
-    function Harness() {
-      return (
-        <KnowledgeEmbeddingSettings
-          t={formatZh}
-          embedding={form.actions}
-          discoverLocalEmbeddings={discoverLocalEmbeddings}
-          useEmbeddingSettings={selector => selector(useSyncExternalStore(
-            listener => form.store.subscribe(listener),
-            () => form.store.getSnapshot(),
-          ))}
-        />
-      )
-    }
 
     try {
-      await act(async () => { root?.render(<Harness />) })
+      await act(async () => { root?.render(<EmbeddingHarness form={form} discoverLocalEmbeddings={discoverLocalEmbeddings} />) })
       const scanButton = [...container.querySelectorAll('button')].find(btn => btn.textContent === zh.embeddingScanLocal)
       assert(scanButton)
       expect(scanButton.disabled).toBe(false)
@@ -243,22 +262,9 @@ describe('Windows Knowledge Base UX: local embedding discovery & Lite OCR guidan
       ])
 
     root = createRoot(container)
-    function Harness() {
-      return (
-        <KnowledgeEmbeddingSettings
-          t={formatZh}
-          embedding={form.actions}
-          discoverLocalEmbeddings={discoverLocalEmbeddings}
-          useEmbeddingSettings={selector => selector(useSyncExternalStore(
-            listener => form.store.subscribe(listener),
-            () => form.store.getSnapshot(),
-          ))}
-        />
-      )
-    }
 
     try {
-      await act(async () => { root?.render(<Harness />) })
+      await act(async () => { root?.render(<EmbeddingHarness form={form} discoverLocalEmbeddings={discoverLocalEmbeddings} />) })
       const scanButton = [...container.querySelectorAll('button')].find(btn => btn.textContent === zh.embeddingScanLocal)
       assert(scanButton)
 
@@ -304,22 +310,9 @@ describe('Windows Knowledge Base UX: local embedding discovery & Lite OCR guidan
     )
 
     root = createRoot(container)
-    function Harness() {
-      return (
-        <KnowledgeEmbeddingSettings
-          t={formatZh}
-          embedding={form.actions}
-          discoverLocalEmbeddings={discoverLocalEmbeddings}
-          useEmbeddingSettings={selector => selector(useSyncExternalStore(
-            listener => form.store.subscribe(listener),
-            () => form.store.getSnapshot(),
-          ))}
-        />
-      )
-    }
 
     try {
-      await act(async () => { root?.render(<Harness />) })
+      await act(async () => { root?.render(<EmbeddingHarness form={form} discoverLocalEmbeddings={discoverLocalEmbeddings} />) })
       const scanButton = [...container.querySelectorAll('button')].find(btn => btn.textContent === zh.embeddingScanLocal)
       assert(scanButton)
 
@@ -502,6 +495,15 @@ describe('Windows Knowledge Base UX: local embedding discovery & Lite OCR guidan
       const face = settingsInject() as KnowledgeSettingsInjected
       assert(face.discoverLocalEmbeddings)
       await expect(face.discoverLocalEmbeddings(new AbortController().signal)).resolves.toEqual([])
+      assert(face.testEmbeddingConnection)
+      await expect(face.testEmbeddingConnection(
+        { endpoint: 'http://127.0.0.1:11434', model: 'bge-m3' },
+        new AbortController().signal,
+      )).resolves.toEqual({
+        ok: false,
+        latencyMs: 0,
+        error: 'embeddingProbeUnsupported',
+      })
     } finally {
       await disposeLegacy()
     }
@@ -522,8 +524,19 @@ describe('Windows Knowledge Base UX: local embedding discovery & Lite OCR guidan
         ],
       },
     ]
+    const probeOk: EmbeddingProbeResult = {
+      ok: true,
+      dimensions: 1024,
+      latencyMs: 45,
+      endpoint: 'http://127.0.0.1:11434/v1/embeddings',
+      model: 'bge-m3:latest',
+    }
     const discoverRpc = vi.fn(async (_signal?: AbortSignal) => ({ ok: true as const, value: modernOutcomes }))
-    const modern = createFakeCtx({ discoverLocalEmbeddings: discoverRpc })
+    const probeRpc = vi.fn(async (_req: EmbeddingProbeRequest, _signal?: AbortSignal) => ({
+      ok: true as const,
+      value: probeOk,
+    }))
+    const modern = createFakeCtx({ discoverLocalEmbeddings: discoverRpc, testEmbeddingConnection: probeRpc })
     const disposeModern = await mountKnowledgeUi(modern.fakeCtx as never, knowledgeRemote)
     try {
       const settingsInject = modern.registeredInjects.get('avenlo-knowledge')
@@ -533,8 +546,101 @@ describe('Windows Knowledge Base UX: local embedding discovery & Lite OCR guidan
       const controller = new AbortController()
       await expect(face.discoverLocalEmbeddings(controller.signal)).resolves.toEqual(modernOutcomes)
       expect(discoverRpc).toHaveBeenCalledExactlyOnceWith(controller.signal)
+
+      assert(face.testEmbeddingConnection)
+      const probeReq: EmbeddingProbeRequest = {
+        provider: 'local',
+        endpoint: 'http://127.0.0.1:11434',
+        model: 'bge-m3:latest',
+      }
+      await expect(face.testEmbeddingConnection(probeReq, controller.signal)).resolves.toEqual(probeOk)
+      expect(probeRpc).toHaveBeenCalledExactlyOnceWith(probeReq, controller.signal)
     } finally {
       await disposeModern()
+    }
+  })
+
+  it('tests local and Bailian embedding connections live, renders dimensions/latency or error, and aborts on change/unmount', async () => {
+    const { form } = setupEmbedding()
+    let resolveProbe: ((result: EmbeddingProbeResult) => void) | undefined
+    const observedSignals: AbortSignal[] = []
+    const testEmbeddingConnection = vi.fn<(req: EmbeddingProbeRequest, signal: AbortSignal) => Promise<EmbeddingProbeResult>>(
+      (_req, signal) => {
+        observedSignals.push(signal)
+        return new Promise<EmbeddingProbeResult>((resolve) => {
+          resolveProbe = resolve
+        })
+      },
+    )
+
+    root = createRoot(container)
+
+    try {
+      await act(async () => { root?.render(<EmbeddingHarness form={form} testEmbeddingConnection={testEmbeddingConnection} />) })
+      const testBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent === zh.embeddingTestConnection)
+      assert(testBtn)
+      expect(testBtn.disabled).toBe(true)
+
+      await act(async () => {
+        form.actions.edit('endpoint', 'http://127.0.0.1:11434/v1/embeddings')
+        form.actions.edit('model', 'bge-m3')
+      })
+      expect(testBtn.disabled).toBe(false)
+
+      await act(async () => { testBtn.click() })
+      expect(testEmbeddingConnection).toHaveBeenCalledTimes(1)
+      expect(testEmbeddingConnection.mock.calls[0]?.[0]).toEqual({
+        provider: 'local',
+        endpoint: 'http://127.0.0.1:11434/v1/embeddings',
+        model: 'bge-m3',
+      })
+      expect(testBtn.textContent).toBe(zh.embeddingTestingConnection)
+      expect(testBtn.disabled).toBe(true)
+
+      await act(async () => {
+        resolveProbe?.({
+          ok: true,
+          dimensions: 1024,
+          latencyMs: 45,
+          endpoint: 'http://127.0.0.1:11434/v1/embeddings',
+          model: 'bge-m3',
+        })
+        await Promise.resolve()
+      })
+      expect(testBtn.textContent).toBe(zh.embeddingTestConnection)
+      expect(container.textContent).toContain('连接成功 · 1024 维 · 45 ms')
+
+      // Editing model clears stale probe success message.
+      await act(async () => { form.actions.edit('model', 'nomic-embed-text') })
+      expect(container.textContent).not.toContain('连接成功 · 1024 维 · 45 ms')
+
+      // Trigger failure result.
+      await act(async () => { testBtn.click() })
+      await act(async () => {
+        resolveProbe?.({ ok: false, latencyMs: 18, error: 'HTTP 404: model not found' })
+        await Promise.resolve()
+      })
+      expect(container.textContent).toContain(formatZh('embeddingTestFailed', { error: 'HTTP 404: model not found' }))
+
+      // Switch to Bailian mode and test connection against official regional endpoint.
+      await act(async () => { form.actions.edit('mode', 'bailian') })
+      const bailianBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent === zh.embeddingTestConnection)
+      assert(bailianBtn)
+      expect(bailianBtn.disabled).toBe(false)
+      await act(async () => { bailianBtn.click() })
+      expect(testEmbeddingConnection.mock.calls[2]?.[0]).toEqual({
+        provider: 'bailian',
+        endpoint: 'https://dashscope.aliyuncs.com/compatible-mode/v1/embeddings',
+        model: 'text-embedding-v4',
+      })
+      expect(observedSignals[2]?.aborted).toBe(false)
+
+      // Unmounting aborts the in-flight connection probe.
+      act(() => { root?.unmount() })
+      root = undefined
+      expect(observedSignals[2]?.aborted).toBe(true)
+    } finally {
+      form.dispose()
     }
   })
 })

@@ -591,3 +591,40 @@ export type LocalEmbeddingProbeOutcome =
   | LocalEmbeddingProbeReady
   | LocalEmbeddingProbeNoEmbeddingModel
   | LocalEmbeddingProbeUnreachable
+
+/** Request parameters for testing an OpenAI-compatible embedding endpoint connection. */
+export interface EmbeddingProbeRequest {
+  /** Optional provider hint (`'local'`, `'bailian'`, or custom) used to resolve stored keys when omitted. */
+  readonly provider?: string
+  /** Base URL or explicit embeddings endpoint URL to probe. */
+  readonly endpoint: string
+  /** Embedding model identifier sent in the probe payload. */
+  readonly model: string
+  /** Optional bearer API key overriding any stored provider credential. */
+  readonly apiKey?: string
+}
+
+/** Successful outcome returned by {@link testEmbeddingConnection}. */
+export interface EmbeddingProbeSuccess {
+  readonly ok: true
+  /** Length of the returned finite numeric vector `data[0].embedding`. */
+  readonly dimensions: number
+  /** End-to-end probe duration in rounded milliseconds. */
+  readonly latencyMs: number
+  /** Normalized embeddings endpoint URL that served the probe. */
+  readonly endpoint: string
+  /** Trimmed embedding model identifier sent in the probe. */
+  readonly model: string
+}
+
+/** Failure outcome returned by {@link testEmbeddingConnection}. */
+export interface EmbeddingProbeFailure {
+  readonly ok: false
+  /** Elapsed time in rounded milliseconds before failure or rejection. */
+  readonly latencyMs: number
+  /** Sanitized, secret-redacted diagnostic message. */
+  readonly error: string
+}
+
+/** Discriminated outcome of testing an embedding endpoint connection. */
+export type EmbeddingProbeResult = EmbeddingProbeSuccess | EmbeddingProbeFailure

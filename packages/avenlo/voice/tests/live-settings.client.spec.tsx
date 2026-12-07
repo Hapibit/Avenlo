@@ -1060,3 +1060,152 @@ it('switches to OpenAI-compatible / local provider, renders its fields, submits 
   fireEvent.click(within(connectionCard).getByRole('tab', { name: zh['settings.provider.aliyunShort'] }))
   expect(within(connectionCard).getByLabelText(zh['settings.connection.workspace'])).toBeTruthy()
 })
+
+it('tests OpenAI-compatible connection with draft overrides, plays audio WAV, shows latency badge, revokes ObjectURLs, and localizes errors', async () => {
+  const previewPosts: Array<Record<string, unknown>> = []
+  let previewMode: 'ok' | 'invalid-url' | 'api-key-required' | 'api-key-invalid' = 'ok'
+  let previewLatency = '128'
+  const serverSettings: Record<string, unknown> = {
+    ...settings,
+    provider: 'openai-compatible',
+    openaiBaseUrl: 'http://127.0.0.1:8000/v1',
+    openaiAsrModel: 'whisper-1',
+    openaiTtsModel: 'kokoro',
+    openaiTtsVoice: 'af_heart',
+    openaiHasKey: false,
+    ready: true,
+  }
+
+  vi.stubGlobal('fetch', vi.fn(async (url: unknown, init?: RequestInit) => {
+    const target = typeof url === 'string' ? url : ''
+    if (target.endsWith('/voices/preview') && init?.method === 'POST') {
+      const body = JSON.parse(typeof init.body === 'string' ? init.body : '{}') as Record<string, unknown>
+      previewPosts.push(body)
+      if (previewMode === 'invalid-url') {
+        return new Response(JSON.stringify({ error: 'INVALID_BASE_URL', code: 'INVALID_BASE_URL' }), {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (previewMode === 'api-key-required') {
+        return new Response(JSON.stringify({ error: 'API_KEY_REQUIRED', code: 'API_KEY_REQUIRED' }), {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (previewMode === 'api-key-invalid') {
+        return new Response(JSON.stringify({ error: 'API_KEY_INVALID', code: 'API_KEY_INVALID' }), {
+          status: 502,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(new Uint8Array([0x52, 0x49, 0x46, 0x46]), {
+        status: 200,
+        headers: {
+          'content-type': 'audio/wav',
+          'x-avenlo-voice-latency-ms': previewLatency,
+        },
+      })
+    }
+    return new Response(JSON.stringify(serverSettings))
+  }))
+
+  let objectUrlSeq = 0
+  const createdUrls: string[] = []
+  const revokedUrls: string[] = []
+  const createObjectURLSpy = vi.spyOn(URL, 'createObjectURL').mockImplementation(() => {
+    const next = `blob:voice-preview-${++objectUrlSeq}`
+    createdUrls.push(next)
+    return next
+  })
+  const revokeObjectURLSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation((url: string) => {
+    revokedUrls.push(url)
+  })
+  const audioInstances: Array<{ src: string; play: ReturnType<typeof vi.fn>; pause: ReturnType<typeof vi.fn> }> = []
+  class FakeAudio {
+    src: string
+    play = vi.fn(async () => {})
+    pause = vi.fn()
+    addEventListener = vi.fn()
+    constructor(src = '') {
+      this.src = src
+      audioInstances.push(this)
+    }
+  }
+  vi.stubGlobal('Audio', FakeAudio)
+
+  const view = render(<LiveVoiceSettings {...stubSettingsProps} />)
+  const connectionCard = await waitFor(() => {
+    const card = document.querySelector<HTMLElement>('[data-voice-card="connection"]')
+    if (!card) throw new Error('missing connection card')
+    within(card).getByRole('button', { name: zh['settings.openai.testPreview'] })
+    return card
+  })
+
+  // Edit draft fields (without saving) and click Test & Preview -> sends draft payload and plays WAV.
+  fireEvent.change(within(connectionCard).getByLabelText(zh['settings.openai.baseUrl']), {
+    target: { value: 'http://127.0.0.1:8880/v1' },
+  })
+  fireEvent.change(within(connectionCard).getByLabelText(zh['settings.openai.ttsModel']), {
+    target: { value: 'kokoro-v1' },
+  })
+  fireEvent.change(within(connectionCard).getByLabelText(zh['settings.openai.ttsVoice']), {
+    target: { value: 'zf_xiaobei' },
+  })
+
+  const testBtn = within(connectionCard).getByRole('button', { name: zh['settings.openai.testPreview'] })
+  fireEvent.click(testBtn)
+
+  await waitFor(() => { expect(previewPosts).toHaveLength(1) })
+  expect(previewPosts[0]).toEqual({
+    provider: 'openai-compatible',
+    baseUrl: 'http://127.0.0.1:8880/v1',
+    ttsModel: 'kokoro-v1',
+    ttsVoice: 'zf_xiaobei',
+  })
+  expect(await within(connectionCard).findByText(zh['settings.openai.testPreviewOk'].replace('{ms}', '128'))).toBeTruthy()
+  expect(createdUrls).toEqual(['blob:voice-preview-1'])
+  expect(audioInstances[0]?.src).toBe('blob:voice-preview-1')
+  expect(audioInstances[0]?.play).toHaveBeenCalledOnce()
+
+  // Typing a draft apiKey includes it in the preview POST and revokes the previous ObjectURL.
+  fireEvent.change(within(connectionCard).getByLabelText(zh['settings.openai.apiKey']), {
+    target: { value: 'sk-draft-test-key' },
+  })
+  previewLatency = '94'
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.testPreview'] }))
+  await waitFor(() => { expect(previewPosts).toHaveLength(2) })
+  expect(previewPosts[1]).toEqual({
+    provider: 'openai-compatible',
+    baseUrl: 'http://127.0.0.1:8880/v1',
+    ttsModel: 'kokoro-v1',
+    ttsVoice: 'zf_xiaobei',
+    apiKey: 'sk-draft-test-key',
+  })
+  expect(await within(connectionCard).findByText(zh['settings.openai.testPreviewOk'].replace('{ms}', '94'))).toBeTruthy()
+  expect(revokedUrls).toContain('blob:voice-preview-1')
+  expect(audioInstances[0]?.pause).toHaveBeenCalled()
+  expect(createdUrls).toEqual(['blob:voice-preview-1', 'blob:voice-preview-2'])
+
+  // Error responses display OpenAI-compatible copy rather than Aliyun Bailian copy.
+  previewMode = 'invalid-url'
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.testPreview'] }))
+  expect(await within(connectionCard).findByRole('alert')).toHaveProperty('textContent', zh['settings.openai.errorInvalidBaseUrl'])
+
+  previewMode = 'api-key-required'
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.testPreview'] }))
+  expect(await within(connectionCard).findByRole('alert')).toHaveProperty('textContent', zh['settings.openai.errorApiKeyRequired'])
+
+  previewMode = 'api-key-invalid'
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.testPreview'] }))
+  expect(await within(connectionCard).findByRole('alert')).toHaveProperty('textContent', zh['settings.openai.errorApiKeyInvalid'])
+
+  // Unmounting cleans up any active ObjectURL cleanly.
+  previewMode = 'ok'
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.testPreview'] }))
+  await waitFor(() => { expect(createdUrls).toHaveLength(3) })
+  view.unmount()
+  expect(revokedUrls).toContain('blob:voice-preview-3')
+  expect(createObjectURLSpy).toHaveBeenCalledTimes(3)
+  expect(revokeObjectURLSpy).toHaveBeenCalledTimes(3)
+})

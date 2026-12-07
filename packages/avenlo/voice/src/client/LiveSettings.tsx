@@ -10,7 +10,7 @@ import {
   isLiveConnectionCode,
   type VoiceProviderKind,
 } from '../kinds.js'
-import { LIVE_CACHE_CLEAR_ROUTE, LIVE_VOICES_ROUTE } from '../ids.js'
+import { LIVE_CACHE_CLEAR_ROUTE, LIVE_VOICES_PREVIEW_ROUTE, LIVE_VOICES_ROUTE } from '../ids.js'
 import { resolveTtsVoiceInRegion } from '../aliyun/voices-catalog.js'
 import {
   ALIYUN_TTS_MODEL,
@@ -28,6 +28,7 @@ import {
   ProviderSettingsError,
   providerSettingsRequest,
   readTtsReviewCache,
+  revokeObjectUrlRef,
   SETTINGS_HTTP_TIMEOUT_MS,
   SettingsTimeoutError,
   SINGAPORE_BASE_URL,
@@ -50,6 +51,8 @@ import css from './LiveSettings.module.css'
 export type LiveVoiceSettingsProps =
   PropsRuntime<'settings.section'>
   & PropsLocale<'liveVoice'>
+
+const OPENAI_PREVIEW_CLIENT_TIMEOUT_MS = 18_000
 
 /**
  * 语音通话与碎碎念播报统一设置页。
@@ -81,6 +84,8 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
   const [providerNotice, setProviderNotice] = useState('')
   const [providerError, setProviderError] = useState('')
   const [savingProvider, setSavingProvider] = useState(false)
+  const [testingOpenaiPreview, setTestingOpenaiPreview] = useState(false)
+  const [openaiPreviewBadge, setOpenaiPreviewBadge] = useState('')
 
   const providerRef = useRef<VoiceProviderKind>(provider)
   const regionRef = useRef<AliyunRegion>(region)
@@ -142,8 +147,22 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
   const [ttsError, setTtsError] = useState('')
 
   const designAudioRef = useRef<HTMLAudioElement | null>(null)
+  const openaiPreviewAudioRef = useRef<HTMLAudioElement | null>(null)
+  const openaiPreviewUrlRef = useRef<string | undefined>(undefined)
+  const openaiPreviewAbortRef = useRef<AbortController | null>(null)
+  const openaiPreviewSeqRef = useRef(0)
   const apiKeyInputRef = useRef<HTMLInputElement | null>(null)
   const [refreshingVoiceId, setRefreshingVoiceId] = useState('')
+
+  const stopOpenaiPreviewPlayback = (): void => {
+    const audio = openaiPreviewAudioRef.current
+    if (audio !== null) {
+      audio.pause()
+      audio.src = ''
+      openaiPreviewAudioRef.current = null
+    }
+    revokeObjectUrlRef(openaiPreviewUrlRef)
+  }
 
   const connectionMessage = (code: unknown, targetProvider?: VoiceProviderKind): string | undefined => {
     if (!isLiveConnectionCode(code)) return undefined
@@ -151,6 +170,7 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
     if (effectiveProvider === 'openai-compatible') {
       if (code === 'API_KEY_REQUIRED') return props.t('settings.openai.errorApiKeyRequired')
       if (code === 'INVALID_BASE_URL') return props.t('settings.openai.errorInvalidBaseUrl')
+      if (code === 'API_KEY_INVALID') return props.t('settings.openai.errorApiKeyInvalid')
     }
     return props.t(`connection.error.${code}`)
   }
@@ -303,6 +323,9 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
     return () => {
       abort.abort()
       if (unmountAbortRef.current === abort) unmountAbortRef.current = null
+      openaiPreviewAbortRef.current?.abort()
+      openaiPreviewAbortRef.current = null
+      stopOpenaiPreviewPlayback()
       designAudioRef.current?.pause()
     }
   }, [])
@@ -502,6 +525,7 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
         preserveDirtyConnectionDrafts: true,
       })
       setProviderNotice(props.t('settings.openai.keyCleared'))
+      setOpenaiPreviewBadge('')
     } catch (error) {
       if (signal?.aborted) return
       setProviderError(formatSettingsError(error, 'openai-compatible'))
@@ -510,7 +534,117 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
     }
   }
 
+  const onTestOpenaiPreview = async (): Promise<void> => {
+    if (providerSettingsRef.current === undefined) return
+    const unmountSignal = unmountAbortRef.current?.signal
+    const seq = ++openaiPreviewSeqRef.current
+    openaiPreviewAbortRef.current?.abort()
+    const requestAbort = new AbortController()
+    openaiPreviewAbortRef.current = requestAbort
+    const isStale = (): boolean => Boolean(unmountSignal?.aborted)
+      || requestAbort.signal.aborted
+      || seq !== openaiPreviewSeqRef.current
+    stopOpenaiPreviewPlayback()
+    setTestingOpenaiPreview(true)
+    setOpenaiPreviewBadge('')
+    setProviderNotice('')
+    setProviderError('')
+    const draftBaseUrl = openaiBaseUrlRef.current.trim()
+    const draftTtsModel = openaiTtsModelRef.current.trim() || DEFAULT_OPENAI_TTS_MODEL
+    const draftTtsVoice = openaiTtsVoiceRef.current.trim() || DEFAULT_OPENAI_TTS_VOICE
+    const draftApiKey = openaiApiKeyRef.current.trim()
+    const startedAt = performance.now()
+    try {
+      const response = await fetchWithTimeout(LIVE_VOICES_PREVIEW_ROUTE, {
+        method: 'POST',
+        cache: 'no-store',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'openai-compatible',
+          baseUrl: draftBaseUrl,
+          ttsModel: draftTtsModel,
+          ttsVoice: draftTtsVoice,
+          ...(draftApiKey.length > 0 ? { apiKey: draftApiKey } : {}),
+        }),
+        signal: requestAbort.signal,
+      }, OPENAI_PREVIEW_CLIENT_TIMEOUT_MS, unmountSignal)
+      if (isStale()) return
+      if (!response.ok) {
+        const parsed = parseJsonRecord(await response.text())
+        if (isStale()) return
+        const errorCode = typeof parsed?.code === 'string'
+          ? parsed.code
+          : typeof parsed?.error === 'string'
+            ? parsed.error
+            : undefined
+        if (errorCode === 'PREVIEW_TIMEOUT') {
+          setProviderError(props.t('settings.openai.testPreviewTimeout'))
+          return
+        }
+        setProviderError(connectionMessage(errorCode, 'openai-compatible') ?? props.t('settings.openai.testPreviewFailed'))
+        return
+      }
+      const latencyHeader = response.headers.get('x-avenlo-voice-latency-ms')
+      const parsedLatency = latencyHeader !== null && latencyHeader.trim().length > 0 ? Number(latencyHeader) : Number.NaN
+      const latencyMs = Number.isFinite(parsedLatency) && parsedLatency >= 0
+        ? Math.round(parsedLatency)
+        : Math.max(0, Math.round(performance.now() - startedAt))
+      const blob = await response.blob()
+      if (isStale()) return
+      revokeObjectUrlRef(openaiPreviewUrlRef)
+      const objectUrl = URL.createObjectURL(blob)
+      openaiPreviewUrlRef.current = objectUrl
+      let playbackBlocked = false
+      if (typeof Audio === 'function') {
+        const audio = new Audio(objectUrl)
+        openaiPreviewAudioRef.current = audio
+        audio.addEventListener('ended', () => {
+          if (openaiPreviewAudioRef.current === audio) {
+            openaiPreviewAudioRef.current = null
+            revokeObjectUrlRef(openaiPreviewUrlRef)
+          }
+        }, { once: true })
+        try {
+          await audio.play()
+        } catch {
+          playbackBlocked = true
+          if (openaiPreviewAudioRef.current === audio) {
+            openaiPreviewAudioRef.current = null
+            revokeObjectUrlRef(openaiPreviewUrlRef)
+          }
+        }
+      }
+      if (isStale()) {
+        stopOpenaiPreviewPlayback()
+        return
+      }
+      setOpenaiPreviewBadge(formatMessage(
+        props.t,
+        playbackBlocked ? 'settings.openai.testPreviewPlaybackBlocked' : 'settings.openai.testPreviewOk',
+        { ms: latencyMs },
+      ))
+    } catch (error) {
+      if (isStale()) return
+      setProviderError(
+        error instanceof SettingsTimeoutError
+          ? props.t('settings.openai.testPreviewTimeout')
+          : props.t('settings.openai.testPreviewFailed'),
+      )
+    } finally {
+      if (openaiPreviewAbortRef.current === requestAbort) openaiPreviewAbortRef.current = null
+      if (!unmountSignal?.aborted && seq === openaiPreviewSeqRef.current) {
+        setTestingOpenaiPreview(false)
+      }
+    }
+  }
+
   const onProviderChange = (next: VoiceProviderKind): void => {
+    openaiPreviewSeqRef.current += 1
+    openaiPreviewAbortRef.current?.abort()
+    openaiPreviewAbortRef.current = null
+    stopOpenaiPreviewPlayback()
+    setTestingOpenaiPreview(false)
+    setOpenaiPreviewBadge('')
     dirtyConnectionRef.current.provider = true
     providerRef.current = next
     setProvider(next)
@@ -522,6 +656,7 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
     dirtyConnectionRef.current.openaiBaseUrl = true
     openaiBaseUrlRef.current = value
     setOpenaiBaseUrl(value)
+    setOpenaiPreviewBadge('')
   }
 
   const onOpenaiAsrModelChange = (value: string): void => {
@@ -534,17 +669,20 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
     dirtyConnectionRef.current.openaiTtsModel = true
     openaiTtsModelRef.current = value
     setOpenaiTtsModel(value)
+    setOpenaiPreviewBadge('')
   }
 
   const onOpenaiTtsVoiceChange = (value: string): void => {
     dirtyConnectionRef.current.openaiTtsVoice = true
     openaiTtsVoiceRef.current = value
     setOpenaiTtsVoice(value)
+    setOpenaiPreviewBadge('')
   }
 
   const onOpenaiApiKeyChange = (value: string): void => {
     openaiApiKeyRef.current = value
     setOpenaiApiKey(value)
+    setOpenaiPreviewBadge('')
   }
 
   const onRegionChange = (next: string): void => {
@@ -1136,6 +1274,8 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
             providerError={providerError}
             providerNotice={providerNotice}
             savingProvider={savingProvider}
+            testingOpenaiPreview={testingOpenaiPreview}
+            openaiPreviewBadge={openaiPreviewBadge}
             onProviderChange={onProviderChange}
             onRegionChange={onRegionChange}
             onWorkspaceIdChange={onWorkspaceIdChange}
@@ -1147,6 +1287,7 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
             onOpenaiTtsVoiceChange={onOpenaiTtsVoiceChange}
             onOpenaiApiKeyChange={onOpenaiApiKeyChange}
             onClearOpenaiApiKey={() => { void onClearOpenaiApiKey() }}
+            onTestOpenaiPreview={() => { void onTestOpenaiPreview() }}
             onSaveProvider={() => { void onSaveProvider() }}
           />
         </>

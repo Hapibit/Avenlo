@@ -2711,14 +2711,14 @@ describe('createBrowserPetCarrier', () => {
       const wedgeMoves: Array<{ op: 'moveTo' | 'lineTo'; x: number; y: number }> = []
       const wedgeFill = vi.fn()
       const wedgeStroke = vi.fn()
-      const wedgeCtx = {
+      const wedgeCtx: Parameters<typeof stageFxMod.drawTaperedCrackWedge>[0] & { stroke: ReturnType<typeof vi.fn> } = {
         beginPath: vi.fn(),
         moveTo: (x: number, y: number) => { wedgeMoves.push({ op: 'moveTo', x, y }) },
         lineTo: (x: number, y: number) => { wedgeMoves.push({ op: 'lineTo', x, y }) },
         closePath: vi.fn(),
         fill: wedgeFill,
         stroke: wedgeStroke,
-      } as unknown as CanvasRenderingContext2D
+      }
 
       stageFxMod.drawTaperedCrackWedge(
         wedgeCtx,
@@ -2742,13 +2742,13 @@ describe('createBrowserPetCarrier', () => {
       const gradientStops: string[] = []
       const translates: Array<{ x: number; y: number }> = []
       const arcSpy = vi.fn()
-      let curFill: unknown = ''
-      let curStroke: unknown = ''
-      const renderCtx = {
+      let curFill: string | CanvasGradient | CanvasPattern = ''
+      let curStroke: string | CanvasGradient | CanvasPattern = ''
+      const renderCtx: Parameters<typeof stageFxMod.renderShatterWeb>[0] = {
         get fillStyle() { return curFill },
-        set fillStyle(val: unknown) { curFill = val },
+        set fillStyle(val: string | CanvasGradient | CanvasPattern) { curFill = val },
         get strokeStyle() { return curStroke },
-        set strokeStyle(val: unknown) { curStroke = val },
+        set strokeStyle(val: string | CanvasGradient | CanvasPattern) { curStroke = val },
         lineWidth: 1,
         lineJoin: 'miter',
         save: vi.fn(),
@@ -2768,7 +2768,7 @@ describe('createBrowserPetCarrier', () => {
         createRadialGradient: () => ({
           addColorStop: (_offset: number, color: string) => { gradientStops.push(color) },
         }),
-      } as unknown as CanvasRenderingContext2D
+      }
 
       stageFxMod.renderShatterWeb(renderCtx, web, 400, 1)
       expect(arcSpy).not.toHaveBeenCalled()

@@ -435,6 +435,13 @@
   color: var(--dsw-alias-state-error-primary);
 }
 
+.probeSuccess {
+  color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 78%, var(--dsw-alias-label-primary));
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.6;
+}
+
 .actions {
   display: flex;
   gap: 8px;

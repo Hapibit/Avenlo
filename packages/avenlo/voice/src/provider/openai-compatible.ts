@@ -35,6 +35,14 @@ const DEFAULT_MAX_TTS_AUDIO_BYTES = 2_400_000
 const DEFAULT_ASR_TIMEOUT_MS = 25_000
 /** 单次 TTS 请求默认超时（毫秒）。 */
 const DEFAULT_TTS_TIMEOUT_MS = 30_000
+/** OpenAI 兼容 / 本机语音试听默认短句。 */
+export const DEFAULT_OPENAI_PREVIEW_TEXT = '你好，这是本机兼容语音测试。'
+/** OpenAI 兼容 / 本机语音试听最大请求超时（毫秒）。 */
+export const OPENAI_PREVIEW_TIMEOUT_MS = 15_000
+/** OpenAI 兼容 / 本机语音试听文本字符上限。 */
+export const OPENAI_PREVIEW_MAX_TEXT_CHARS = 200
+/** OpenAI 兼容 / 本机语音试听输出 WAV 采样率（Hz）。 */
+export const OPENAI_PREVIEW_SAMPLE_RATE = TTS_OUTPUT_SAMPLE_RATE
 /** OpenAI 兼容文本合成最大字符数。 */
 const MAX_TTS_INPUT_CHARS = 2_000
 /** OpenAI `/audio/speech` 语速允许范围。 */
@@ -189,6 +197,14 @@ function resolveValidatedEndpoint(
     )
   }
   return { baseUrl, apiKey }
+}
+
+/** OpenAI 兼容 / 本机语音试听合成结果。 */
+export interface OpenAiCompatiblePreviewResult {
+  /** 24 kHz 单声道 16-bit RIFF/WAVE 完整音频字节。 */
+  readonly wav: Buffer
+  /** 服务端实测合成耗时（毫秒）。 */
+  readonly latencyMs: number
 }
 
 function positiveIntOr(value: number | undefined, fallback: number): number {
@@ -589,6 +605,40 @@ export async function synthesizeOpenAiCompatibleSpeech(
   } finally {
     clearTimeout(timer)
   }
+}
+
+/**
+ * 调用 OpenAI 兼容 / 本机 `/audio/speech` 合成短试听音频并封装为 24 kHz 单声道 RIFF/WAVE。
+ * 强制端点安全校验、15 秒以内有界超时及错误脱敏。
+ * @param config - 端点地址、可选密钥、TTS 模型/音色、语速与超时配置。
+ * @param text - 可选试听短句（留空时使用默认测试句，上限 200 字）。
+ * @param signal - 调用方取消信号。
+ * @returns 包含标准 WAV 字节与耗时（毫秒）的试听结果。
+ */
+export async function synthesizeOpenAiCompatiblePreview(
+  config: OpenAiCompatibleTtsConfig,
+  text: string | undefined,
+  signal: AbortSignal,
+): Promise<OpenAiCompatiblePreviewResult> {
+  const trimmed = text?.trim() ?? ''
+  const previewText = trimmed.length > 0 ? trimmed : DEFAULT_OPENAI_PREVIEW_TEXT
+  if (previewText.length > OPENAI_PREVIEW_MAX_TEXT_CHARS) {
+    throw new LiveVoiceError('signaling', 400, 'Preview text must be 200 characters or fewer.')
+  }
+  const requestedTimeout = positiveIntOr(config.timeoutMs, OPENAI_PREVIEW_TIMEOUT_MS)
+  const boundedTimeoutMs = Math.min(requestedTimeout, OPENAI_PREVIEW_TIMEOUT_MS)
+  const startedAt = performance.now()
+  const pcm = await synthesizeOpenAiCompatibleSpeech(
+    {
+      ...config,
+      timeoutMs: boundedTimeoutMs,
+    },
+    previewText,
+    signal,
+  )
+  const wav = encodePcm16ToWav(pcm, OPENAI_PREVIEW_SAMPLE_RATE)
+  const latencyMs = Math.max(0, Math.round(performance.now() - startedAt))
+  return { wav, latencyMs }
 }
 
 function pcm16Rms(chunk: Buffer): number {

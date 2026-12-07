@@ -1,6 +1,12 @@
 import { MicrophoneAccessError } from './microphone-error.js'
 import { DEFAULT_LIVE_VOICE, type LiveVoice, resolveLiveVoice } from '../voices.js'
-import { isLiveClientErrorCode, isLiveFailureKind, type LiveClientErrorCode, type LiveFailureKind } from '../kinds.js'
+import {
+  isLiveClientErrorCode,
+  isLiveFailureKind,
+  type LiveClientErrorCode,
+  type LiveFailureKind,
+  type VoiceProviderKind,
+} from '../kinds.js'
 import type { LiveUsageMetric, LiveUsageSource } from '../protocol.js'
 import {
   cancelLiveSpeech,
@@ -92,6 +98,7 @@ export interface LiveClientState {
   usageSource?: LiveUsageSource | undefined
   usageMetrics?: readonly LiveUsageMetric[] | undefined
   voice: LiveVoice
+  provider?: VoiceProviderKind | undefined
   status?: LiveStatus
   capture?: string | undefined
   receipts: readonly LiveTaskReceipt[]
@@ -368,6 +375,7 @@ export class LiveClientSession {
       )
       this.patch({
         status,
+        provider: status.provider?.kind,
         ...(status.silent === undefined ? {} : { silent: status.silent }),
         ...(!this.starting && this.state.phase === 'idle' ? { voice: effectiveVoice } : {}),
       })
@@ -687,9 +695,17 @@ export class LiveClientSession {
       if (gen !== this.startGen) return
       if (this.state.status?.ready !== true) {
         const status = this.state.status
+        const providerKind = status?.provider?.kind ?? this.state.provider
+        if (providerKind !== undefined && providerKind !== this.state.provider) {
+          this.patch({ provider: providerKind })
+        }
         throw new LiveCallError(
-          status?.provider?.error ?? (status ? 'Aliyun realtime voice is not configured.' : 'Live voice status is unavailable.'),
-          'auth',
+          status?.provider?.error ?? (status
+            ? (providerKind === 'openai-compatible'
+              ? 'OpenAI-compatible voice is not configured.'
+              : 'Aliyun realtime voice is not configured.')
+            : 'Live voice status is unavailable.'),
+          status?.provider?.errorCode === 'INVALID_BASE_URL' ? 'signaling' : 'auth',
           undefined,
           status?.provider?.errorCode,
         )

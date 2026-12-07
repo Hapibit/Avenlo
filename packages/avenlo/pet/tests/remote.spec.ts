@@ -1587,8 +1587,9 @@ it('persists sanitized organizeRules across reload and enforces owner guard + ze
   // 1. Owner authorization & input bounds on previewOrganizeFiles
   await expect(guest.previewOrganizeFiles({ paths: [psdFile] }, signal)).rejects.toThrow(/owner|拥有者/)
   await expect(bare.previewOrganizeFiles({ paths: [psdFile] }, signal)).rejects.toThrow(/owner|拥有者/)
+  const malformedPathsRequest: { paths: readonly string[] } = JSON.parse('{"paths":"not-an-array"}')
   await expect(
-    owner.previewOrganizeFiles({ paths: 'not-an-array' as unknown as readonly string[] }, signal),
+    owner.previewOrganizeFiles(malformedPathsRequest, signal),
   ).rejects.toThrow(/array/)
   const tooMany = Array.from({ length: 201 }, (_, idx) => join(sourceDir, `f-${String(idx)}.txt`))
   await expect(owner.previewOrganizeFiles({ paths: tooMany }, signal)).rejects.toThrow(/200/)
