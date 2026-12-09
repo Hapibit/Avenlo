@@ -388,7 +388,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-avenlo-companion`
 
 - `inject`: `pluginState` · `systemPrompt`
-- `source`: [`packages/avenlo/companion/src/index.ts:247`](../packages/avenlo/companion/src/index.ts)
+- `source`: [`packages/avenlo/companion/src/index.ts:284`](../packages/avenlo/companion/src/index.ts)
 
 ```ts config-catalog
 /** Companion部署可配置的状态和成长上限。 */
@@ -437,11 +437,11 @@ export interface ExplainLimits {
 ## `@deepseek-ai/dsh-avenlo-memory`
 
 - `inject`: `systemPrompt`
-- `source`: [`packages/avenlo/memory/src/index.ts:143`](../packages/avenlo/memory/src/index.ts)
+- `source`: [`packages/avenlo/memory/src/index.ts:285`](../packages/avenlo/memory/src/index.ts)
 
 ```ts config-catalog
 /**
- * Avenlo 记忆插件部署配置：支持下调近期投影硬顶，以及热切换的本地/百炼混合检索配置。
+ * Avenlo 记忆插件部署配置：支持下调近期投影硬顶，以及热切换的本地/百炼/通用远端混合检索与模型优先召回策略。
  */
 export interface Config extends MemoryLimits {
   /** 记忆检索模式（缺省默认 `'lexical'`；支持运行期热切换）。 */
@@ -450,6 +450,10 @@ export interface Config extends MemoryLimits {
   readonly localEmbedding?: ReturnType<typeof localEmbeddingSchema> | Partial<MemoryLocalEmbeddingSettings>
   /** 阿里云百炼云端嵌入配置及三域显式授权范围。 */
   readonly bailianEmbedding?: ReturnType<typeof bailianEmbeddingSchema> | Partial<MemoryBailianEmbeddingSettings>
+  /** 通用 OpenAI 兼容远端嵌入配置及三域显式授权范围。 */
+  readonly remoteEmbedding?: ReturnType<typeof remoteEmbeddingSchema> | Partial<MemoryRemoteEmbeddingSettings>
+  /** 模型优先召回策略（`model-first` / `embedding-only` / `lexical`；缺省 `'lexical'` 保持离线单测零外网）。 */
+  readonly recallStrategy?: ReturnType<typeof recallStrategySchema> | MemoryRecallStrategy
 }
 
 /** 完整 context 的条数/字节上限与可选混合检索配置。 */
@@ -495,6 +499,28 @@ export interface MemoryBailianEmbeddingSettings {
   readonly workspaceIds: readonly string[]
 }
 
+/** 通用 OpenAI 兼容远端嵌入配置（支持 SiliconFlow / OpenAI / 智谱 / Jina / 局域网服务等）。 */
+export interface MemoryRemoteEmbeddingSettings {
+  /** OpenAI 兼容 `/embeddings` 服务基础地址（需合法 HTTP/HTTPS，禁内嵌账号密码）。 */
+  readonly endpoint: string
+  /** 嵌入模型名称。 */
+  readonly model: string
+  /** 凭据环境变量名或密钥引用名（如 `SILICONFLOW_API_KEY` / `OPENAI_API_KEY`，可选）。 */
+  readonly apiKeyEnv?: string
+  /** 可选直接提供的 Bearer API Key（仅运行时内存使用，绝不写入记忆文档）。 */
+  readonly apiKey?: string
+  /** 可选正整数输出向量维度（1–8192）。 */
+  readonly dimensions?: number
+  /** 是否允许全局作用域（global）记忆参与该远端嵌入。 */
+  readonly authorizeGlobal: boolean
+  /** 是否允许会话私有作用域（session）记忆参与该远端嵌入。 */
+  readonly authorizeSession: boolean
+  /** 已显式授权参与该远端嵌入的工作区 ID 列表。 */
+  readonly workspaceIds: readonly string[]
+}
+
+export type MemoryRecallStrategy = typeof MEMORY_RECALL_STRATEGIES[number]
+
 /**
  * 可选的 OpenAI 兼容嵌入检索配置；未配置 baseUrl 与 model 时保持零外部请求词法检索。
  */
@@ -531,7 +557,7 @@ export type MemoryBailianModel = typeof MEMORY_BAILIAN_MODELS[number]
 ## `@deepseek-ai/dsh-avenlo-observation`
 
 - `inject`: `pluginState`
-- `source`: [`packages/avenlo/observation/src/index.ts:275`](../packages/avenlo/observation/src/index.ts)
+- `source`: [`packages/avenlo/observation/src/index.ts:289`](../packages/avenlo/observation/src/index.ts)
 
 ```ts config-catalog
 /** Validated deployment configuration for `@deepseek-ai/dsh-avenlo-observation`. */
@@ -606,7 +632,7 @@ export interface PetLimits {
 ## `@deepseek-ai/dsh-avenlo-practice`
 
 - `inject`: `tools`
-- `source`: [`packages/avenlo/practice/src/index.ts:198`](../packages/avenlo/practice/src/index.ts)
+- `source`: [`packages/avenlo/practice/src/index.ts:216`](../packages/avenlo/practice/src/index.ts)
 
 ```ts config-catalog
 /** Validated deployment configuration for `@deepseek-ai/dsh-avenlo-practice`. */
@@ -630,7 +656,7 @@ export interface PracticeLimits {
 ## `@deepseek-ai/dsh-avenlo-voice`
 
 - `inject`: `agents` · `commands` · `sessions`
-- `source`: [`packages/avenlo/voice/src/index.ts:139`](../packages/avenlo/voice/src/index.ts)
+- `source`: [`packages/avenlo/voice/src/index.ts:158`](../packages/avenlo/voice/src/index.ts)
 
 ```ts config-catalog
 /** 实时语音插件部署配置。 */
@@ -763,7 +789,7 @@ export interface Config {
 
 ## `@deepseek-ai/dsh-client-product-analytics`
 
-- `inject`: `deepseekAccount` · `productTelemetry`
+- `inject`: `productTelemetry`
 - `refs`: `Volatile` (`@deepseek-ai/cordis`)
 - `source`: [`packages/client/product-analytics/src/index.ts:15`](../packages/client/product-analytics/src/index.ts)
 
@@ -803,7 +829,7 @@ export interface Config {
 
 ## `@deepseek-ai/dsh-client-ui-plugin-manager`
 
-- `source`: [`packages/client/ui-plugin-manager/src/index.ts:15`](../packages/client/ui-plugin-manager/src/index.ts)
+- `source`: [`packages/client/ui-plugin-manager/src/index.ts:42`](../packages/client/ui-plugin-manager/src/index.ts)
 
 ```ts config-catalog
 /** Registry-probe deadline and process-local cache policy. */
@@ -956,7 +982,7 @@ export type ThemePreference = typeof THEME_PREFERENCES[number]
 ## `@deepseek-ai/dsh-compaction-basic`
 
 - `inject`: `llm` · `tokenMeter` · `sessions`
-- `source`: [`packages/compaction/compaction-basic/src/types.ts:40`](../packages/compaction/compaction-basic/src/types.ts)
+- `source`: [`packages/compaction/compaction-basic/src/types.ts:52`](../packages/compaction/compaction-basic/src/types.ts)
 
 ```ts config-catalog
 /** Basic compaction configuration with an optional exact-target policy table. */
@@ -965,6 +991,8 @@ export interface BasicCompactionConfig extends CompactionPolicyConfig {
   modelPolicies?: ModelCompactPolicyConfig[]
   /** Enable automatic step-boundary pressure and overflow-recovery listeners. Defaults to `true`. */
   auto?: boolean
+  /** Optional subtask-granularity proactive folding policy (`AgentFold`). */
+  proactiveFold?: ProactiveFoldConfig
 }
 
 /** Policy fields shared by the default policy and exact model overrides. */
@@ -987,6 +1015,17 @@ export interface CompactionPolicyConfig {
   compactionRetries?: number
   /** Maximum retries after canonical context overflow; `0` disables recovery. Defaults to `1`. */
   maxOverflowRetries?: number
+  /**
+   * Pre-threshold context window fraction where 0-LLM progressive observation masking runs on aged tool outputs
+   * when `toolResultPruner` is composed. Must be strictly less than `thresholdRatio`; set `0` or `false` to disable.
+   * Defaults to `0.55` whenever `thresholdRatio > 0.55`.
+   */
+  progressiveMaskRatio?: number | false
+  /**
+   * Fraction of `thresholdTokens` in `(0, 1)` where non-blocking background pre-compaction starts so the summary
+   * is ready before the hard pressure threshold is crossed; set `false` (or omit) to disable. Defaults to `false`.
+   */
+  preCompactRatio?: number | false
 }
 
 /** Exact provider/model override merged over the default compaction policy. */
@@ -996,8 +1035,48 @@ export interface ModelCompactPolicyConfig extends CompactionPolicyConfig {
   /** Exact routed model id to match within `provider`. */
   model: string
 }
+
+/** Opt-in subtask-granularity proactive folding policy (`AgentFold`). */
+export interface ProactiveFoldConfig {
+  /** Enable automatic proactive folding below the hard pressure threshold. Defaults to `false`. */
+  enabled?: boolean
+  /** Fraction of `thresholdTokens` where proactive subtask folding activates. Defaults to `0.55`. */
+  triggerRatio?: number
+  /** Minimum route-priced tokens in a completed subtask span to qualify for folding. Defaults to `1500`. */
+  minSpanTokens?: number
+  /** Minimum tool calls in a completed span for granular folding (unless tokens >= `2 * minSpanTokens`). Defaults to `2`. */
+  minToolCalls?: number
+  /** Number of most recent subtask spans kept verbatim outside proactive folding. Defaults to `1`. */
+  retainRecentSubtasks?: number
+}
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-compaction-basic -->
+
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-compaction-image-offload -->
+<a id="deepseek-aidsh-compaction-image-offload"></a>
+
+## `@deepseek-ai/dsh-compaction-image-offload`
+
+- `inject`: `agents` · `sessions`
+- `source`: [`packages/compaction/compaction-image-offload/src/image-offload.ts:11`](../packages/compaction/compaction-image-offload/src/image-offload.ts)
+
+```ts config-catalog
+/** Configuration for proactive aged-image offloading in `compaction-image-offload`. */
+export interface ImageOffloadConfig {
+  /**
+   * Maximum number of live input images retained across the session surface before
+   * proactive pre-step offloading activates (`integer >= 0`). When omitted (`undefined`),
+   * proactive pre-step offloading is disabled and only reactive error recovery runs.
+   */
+  readonly maxRetainedImages?: number
+  /**
+   * Number of most recent user-initiated turns whose images are protected from proactive
+   * offloading (`integer >= 0`). Defaults to `2` when `maxRetainedImages` is configured.
+   */
+  readonly protectRecentUserTurns?: number
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-compaction-image-offload -->
 
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-compaction-tool-result-pruner -->
 <a id="deepseek-aidsh-compaction-tool-result-pruner"></a>
@@ -2043,7 +2122,7 @@ export interface Config extends Omit<ProtocolConfig, 'models'>, ModelListingConf
 
 - `inject`: `llm`
 - `refs`: [`ModelListingConfig`](../packages/llm/llm-deepseek/src/index.ts) · [`ProtocolConfig`](../packages/llm/llm-deepseek/src/index.ts) · `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/llm/llm-deepseek-api-key/src/config.ts:18`](../packages/llm/llm-deepseek-api-key/src/config.ts)
+- `source`: [`packages/llm/llm-deepseek-api-key/src/config.ts:30`](../packages/llm/llm-deepseek-api-key/src/config.ts)
 
 ```ts config-catalog
 /** Messages configuration with a per-request API-key reference. */
@@ -2473,7 +2552,7 @@ export interface LspLocalServerConfig {
 ## `@deepseek-ai/dsh-mcp-client`
 
 - `inject`: `tools`
-- `source`: [`packages/mcp/mcp-client/src/index.ts:104`](../packages/mcp/mcp-client/src/index.ts)
+- `source`: [`packages/mcp/mcp-client/src/index.ts:223`](../packages/mcp/mcp-client/src/index.ts)
 
 ```ts config-catalog
 /** Configuration for one stdio or Streamable HTTP MCP server. */
@@ -2505,6 +2584,22 @@ export interface StdioConfig {
   maxInstructionBytes?: number
   /** Automatic reconnect policy after a lost connection; omission uses the defaults. */
   reconnect?: ReconnectConfig
+  /**
+   * Deferred tool loading mode: `'auto'` defers tools when the server exposes
+   * more than `deferLoadingThreshold` tools, `true` defers all server tools
+   * except `eagerTools`, and `false` disables deferral (default `'auto'`).
+   */
+  deferLoading?: DeferLoadingMode
+  /** Tool count threshold above which `deferLoading: 'auto'` activates deferral (integer >= 1, default 8). */
+  deferLoadingThreshold?: number
+  /** Raw upstream MCP tool names pinned eager even when deferred loading is active. */
+  eagerTools?: readonly string[]
+  /** Maximum model-facing text characters kept before deterministic head/tail truncation (integer >= 1, default 65536). */
+  maxResultChars?: number
+  /** Strip non-semantic JSON Schema metadata noise before registering tool definitions (default `true`). */
+  compactSchemas?: boolean
+  /** Short-TTL memoization window in ms for `readOnlyHint: true` tools (`0` disables caching, default 15000). */
+  readCacheTtlMs?: number
 }
 
 /** Config for connecting to an MCP server over Streamable HTTP (SSE). */
@@ -2529,6 +2624,22 @@ export interface StreamableHttpConfig {
   maxInstructionBytes?: number
   /** Automatic reconnect policy after a lost connection; omission uses the defaults. */
   reconnect?: ReconnectConfig
+  /**
+   * Deferred tool loading mode: `'auto'` defers tools when the server exposes
+   * more than `deferLoadingThreshold` tools, `true` defers all server tools
+   * except `eagerTools`, and `false` disables deferral (default `'auto'`).
+   */
+  deferLoading?: DeferLoadingMode
+  /** Tool count threshold above which `deferLoading: 'auto'` activates deferral (integer >= 1, default 8). */
+  deferLoadingThreshold?: number
+  /** Raw upstream MCP tool names pinned eager even when deferred loading is active. */
+  eagerTools?: readonly string[]
+  /** Maximum model-facing text characters kept before deterministic head/tail truncation (integer >= 1, default 65536). */
+  maxResultChars?: number
+  /** Strip non-semantic JSON Schema metadata noise before registering tool definitions (default `true`). */
+  compactSchemas?: boolean
+  /** Short-TTL memoization window in ms for `readOnlyHint: true` tools (`0` disables caching, default 15000). */
+  readCacheTtlMs?: number
 }
 
 /** Automatic reconnect policy for one MCP server connection. */
@@ -2542,6 +2653,14 @@ export interface ReconnectConfig {
   /** Consecutive failed attempts per outage before giving up for good (default 10). */
   maxAttempts?: number
 }
+
+/**
+ * Deferred loading policy for one MCP server:
+ * - `'auto'`: defer server tools only when tool count exceeds `deferLoadingThreshold`.
+ * - `true`: defer every upstream tool not listed in `eagerTools`.
+ * - `false`: keep every upstream tool eager.
+ */
+export type DeferLoadingMode = boolean | 'auto'
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-mcp-client -->
 
@@ -2914,6 +3033,28 @@ export interface Config {
    * always compares the FULL canonical string).
    */
   argumentsPreviewChars?: number
+  /**
+   * Consecutive error-count thresholds across *different* tools (`isError === true`)
+   * that trigger a cross-tool pivot reminder (default `[]` disabled; e.g. `[3, 5, 8]`).
+   */
+  crossToolErrorThresholds?: number[]
+  /**
+   * Per-turn edit-count thresholds on the same file path that trigger an edit-thrash
+   * pivot reminder (default `[4, 7]`; pass `[]` to disable).
+   */
+  fileEditThresholds?: number[]
+  /**
+   * When `true`, inspects the official `agent/turn-stopping` boundary and steers at most once
+   * per turn if mutating edits occurred without a subsequent passing verification check.
+   * Defaults to `false` for zero impact on callers that do not opt in.
+   */
+  preCompletionVerify?: boolean
+  /**
+   * When `true`, injects a coarse, cache-safe 1-line resource meter notice at most once per
+   * pressure tier (`>= 72%`, `>= 88%` of `contextWindow`) per compaction generation.
+   * Defaults to `false`.
+   */
+  contextPressureMeter?: boolean
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-repeat-tool-reminder -->
@@ -2987,7 +3128,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-schedule`
 
 - `inject`: `agents` · `sessions` · `storageDomain` · `sessionController` · `sessionPersistence`
-- `source`: [`packages/schedule/schedule/src/index.ts:72`](../packages/schedule/schedule/src/index.ts)
+- `source`: [`packages/schedule/schedule/src/index.ts:75`](../packages/schedule/schedule/src/index.ts)
 
 ```ts config-catalog
 /** Configuration for the Host Schedule domain. */
@@ -3609,7 +3750,7 @@ export type JournalMode = 'wal' | 'delete' | 'truncate' | 'persist'
 
 - `inject`: `workingDirectory`
 - `refs`: `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/subagent/subagent/src/index.ts:188`](../packages/subagent/subagent/src/index.ts)
+- `source`: [`packages/subagent/subagent/src/index.ts:217`](../packages/subagent/subagent/src/index.ts)
 
 ```ts config-catalog
 /** Host configuration for continuable subagent capacity. */
@@ -4332,8 +4473,8 @@ export interface Config {
 ## `@deepseek-ai/dsh-tool-subagent`
 
 - `inject`: `tools` · `subagents` · `systemPrompt` · `sessionProjections`
-- `refs`: [`AgentOptions`](subsystems/core.zh.md)
-- `source`: [`packages/subagent/tool-subagent/src/index.ts:51`](../packages/subagent/tool-subagent/src/index.ts)
+- `refs`: [`AgentOptions`](subsystems/core.zh.md) · [`SubagentTierRoutes`](../packages/subagent/subagent/src/index.ts)
+- `source`: [`packages/subagent/tool-subagent/src/index.ts:59`](../packages/subagent/tool-subagent/src/index.ts)
 
 ```ts config-catalog
 /** Config: which registered provider this tool delegates to, plus child defaults. */
@@ -4355,6 +4496,20 @@ export interface Config extends PresetSelectionConfig {
    */
   agentOptions?: AgentOptions
   /**
+   * Expose the optional `tier` (`light`, `standard`, `heavy`) parameter so the
+   * orchestrator can route read-only, standard, and complex subtasks to
+   * proportionate reasoning budgets or configured {@link tierRoutes}.
+   * Automatically enabled when {@link tierRoutes} is supplied; requires provider
+   * `agentOptions` support.
+   */
+  costTierRouting?: boolean
+  /**
+   * Optional per-tier (`light`, `standard`, `heavy`) child route and token-budget
+   * overrides. Supplying this enables the model-facing `tier` parameter and
+   * requires provider `agentOptions` support.
+   */
+  tierRoutes?: SubagentTierRoutes | undefined
+  /**
    * Maximum child depth: a non-negative safe integer (`0` forbids delegation),
    * or `'provider-managed'` to send no cap. A numeric cap
    * requires the provider's `depthLimit` capability (mount fails loud
@@ -4365,6 +4520,19 @@ export interface Config extends PresetSelectionConfig {
    * the current Host subagent depth setting (default `1`) at each delegation.
    */
   maxDepth?: number | 'provider-managed'
+  /**
+   * Optional maximum number of agent steps permitted for each delegated child
+   * activation before the local guardrail halts the turn. When omitted, a
+   * tier-routed delegation uses {@link defaultMaxStepsForTier}; untiered
+   * delegations remain unbounded.
+   */
+  maxSteps?: number
+  /**
+   * Optional maximum consecutive identical `(toolName, canonicalArgs)` tool
+   * invocations permitted before the local loop circuit breaker halts the turn
+   * (defaults to `6` in `@deepseek-ai/dsh-subagent`).
+   */
+  maxIdenticalToolRepeats?: number
 }
 
 /** Optional default and model-selectable preset ids for a spawn tool. */
@@ -4557,7 +4725,7 @@ export interface Config {
 
 ## `@deepseek-ai/dsh-user-approval`
 
-- `source`: [`packages/interaction/user-approval/src/index.ts:135`](../packages/interaction/user-approval/src/index.ts)
+- `source`: [`packages/interaction/user-approval/src/index.ts:304`](../packages/interaction/user-approval/src/index.ts)
 
 ```ts config-catalog
 /** Plugin config. All optional — `static Config` supplies the defaults. */
@@ -4895,6 +5063,7 @@ export interface Config {
 | `@deepseek-ai/dsh-client-ui-avenlo-memory` | — | [`packages/client/ui-avenlo-memory/src/index.ts`](../packages/client/ui-avenlo-memory/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-avenlo-observation` | — | [`packages/client/ui-avenlo-observation/src/index.ts`](../packages/client/ui-avenlo-observation/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-avenlo-pet` | — | [`packages/client/ui-avenlo-pet/src/index.ts`](../packages/client/ui-avenlo-pet/src/index.ts) |
+| `@deepseek-ai/dsh-client-ui-avenlo-support` | — | [`packages/client/ui-avenlo-support/src/index.ts`](../packages/client/ui-avenlo-support/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-brand-official` | — | [`packages/client/ui-brand-official/src/index.ts`](../packages/client/ui-brand-official/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-chat` | — | [`packages/client/ui-chat/src/index.ts`](../packages/client/ui-chat/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-commands` | — | [`packages/client/ui-commands/src/index.ts`](../packages/client/ui-commands/src/index.ts) |
@@ -4946,7 +5115,6 @@ export interface Config {
 | `@deepseek-ai/dsh-command-feedback` | `commands` | [`packages/feedback/command-feedback/src/index.ts`](../packages/feedback/command-feedback/src/index.ts) |
 | `@deepseek-ai/dsh-command-goal` | `commands` · `goals` | [`packages/goal/command-goal/src/index.ts`](../packages/goal/command-goal/src/index.ts) |
 | `@deepseek-ai/dsh-commands` | — | [`packages/interaction/commands/src/index.ts`](../packages/interaction/commands/src/index.ts) |
-| `@deepseek-ai/dsh-compaction-image-offload` | `agents` · `sessions` | [`packages/compaction/compaction-image-offload/src/index.ts`](../packages/compaction/compaction-image-offload/src/index.ts) |
 | `@deepseek-ai/dsh-computer-use` | — | [`packages/computer-use/computer-use/src/index.ts`](../packages/computer-use/computer-use/src/index.ts) |
 | `@deepseek-ai/dsh-config-editor` | `loader` · `profileContext` | [`packages/boot/config-editor/src/index.ts`](../packages/boot/config-editor/src/index.ts) |
 | `@deepseek-ai/dsh-cordis-client-runner` | — | [`packages/extensions/cordis-client-runner/src/index.ts`](../packages/extensions/cordis-client-runner/src/index.ts) |
@@ -4993,7 +5161,7 @@ export interface Config {
 
 ## Seam 包（不可直接加载）
 
-抽象服务类——部署时应改为加载具体的实现包（参见[能力 seam](../.agents/notes/implemented/architecture/2026-06-13-capability-seams.zh.md)）。
+抽象服务类——部署时应改为加载具体的实现包（参见[能力 seam](capability-seams.zh.md)）。
 
 <!-- BEGIN GENERATED config-catalog:seam -->
 | `package` | `class` | `inject` | `source` |

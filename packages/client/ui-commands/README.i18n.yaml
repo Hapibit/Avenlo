@@ -3,14 +3,14 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/client/ui-commands/README.md
 /:
-  en: e85ec1ccd1b80d98
-  zh: 1272b2ae6abeabdc
+  en: 6da2407f5b81624f
+  zh: e4ade50c10b7c8d8
 /deepseek-ai-dsh-client-ui-commands:
   en: 095001426d586338
   zh: 80dec4efefd726f7
 /deepseek-ai-dsh-client-ui-commands/summary:
-  en: 770b1f492ac735e7
-  zh: 5602493729149219
+  en: 8fec646abc3e42d0
+  zh: b455957df9d4f710
 /deepseek-ai-dsh-client-ui-commands/table-of-contents:
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
@@ -24,11 +24,14 @@
   en: e96156be95ea87e3
   zh: f5350db26483ec9f
 /deepseek-ai-dsh-client-ui-commands/use-this-package/attachment-carrying-submissions:
-  en: 4feecdbec0c3f39e
-  zh: 618944ecade8a3a2
+  en: fc9d43d593af4e10
+  zh: 816d55a1504bb0d5
+/deepseek-ai-dsh-client-ui-commands/use-this-package/global-command-palette-cmd-k-ctrl-k:
+  en: 0f797e2d5b2dbe2f
+  zh: ab4d4e772f2808b9
 /deepseek-ai-dsh-client-ui-commands/understand-the-implementation:
-  en: a44d56484412ac85
-  zh: 6d6012485211908c
+  en: e9fb3652d8c148ea
+  zh: 1183bf7ab720574a
 /deepseek-ai-dsh-client-ui-commands/further-exploration:
   en: 409c04f534d23de7
   zh: 165022d7a0a554eb

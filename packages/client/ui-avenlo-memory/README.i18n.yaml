@@ -3,20 +3,23 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/client/ui-avenlo-memory/README.md
 /:
-  en: fa8bed24b9c80fa4
-  zh: 6f60c7346e6a4d42
+  en: 69cd2e428d48794e
+  zh: e48bc8abd045c9ca
 /deepseek-ai-dsh-client-ui-avenlo-memory:
   en: 78f488c5dd914d45
   zh: 1266384c63a62dfc
 /deepseek-ai-dsh-client-ui-avenlo-memory/summary:
-  en: 43388a6d7cb3d64c
-  zh: 87fd9136fdbdbc67
+  en: a540e4a7c8f17707
+  zh: 99b5de0861d63802
 /deepseek-ai-dsh-client-ui-avenlo-memory/table-of-contents:
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
 /deepseek-ai-dsh-client-ui-avenlo-memory/use-this-package:
-  en: 88749f6fac0e8206
-  zh: de4d14417a2d92db
+  en: e4b2dd6369f899b6
+  zh: 76b03fb066bdd497
+/deepseek-ai-dsh-client-ui-avenlo-memory/use-this-package/health-audit-study-review-portability-and-controls:
+  en: 5b300e6f138fcf9c
+  zh: af9ca48fd881d399
 /deepseek-ai-dsh-client-ui-avenlo-memory/understand-the-implementation:
   en: c5dd3a0d84c85421
   zh: 8991a88c4e242443
@@ -39,8 +42,8 @@
   en: 8c8d703df987bf4a
   zh: b0d781988ef3ff2e
 /deepseek-ai-dsh-client-ui-avenlo-memory/known-limitations-and-deferred-work:
-  en: 6ea2f3e5e16337e6
-  zh: fc0b6d9ebf232056
+  en: a310439b167635f2
+  zh: e2e58b1c60f5c3fe
 /deepseek-ai-dsh-client-ui-avenlo-memory/known-limitations-and-deferred-work/dev-note:
   en: e67f633dc6fe7773
   zh: 3bb0c20c93f16f98

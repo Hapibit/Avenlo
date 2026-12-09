@@ -3,14 +3,14 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/client/ui-theme/README.md
 /:
-  en: e9c14ae3732deb3a
-  zh: fee230def9844d2d
+  en: 2616f118bc7a93b8
+  zh: 1f6f64216157050d
 /deepseek-ai-dsh-client-ui-theme:
   en: 06c7d7624947a72a
   zh: ac4ca82984564825
 /deepseek-ai-dsh-client-ui-theme/summary:
-  en: d9832b31c4cb3ca4
-  zh: f2ec42bb5ae66188
+  en: 9a697561b82626c2
+  zh: 106081518e5e2ae4
 /deepseek-ai-dsh-client-ui-theme/table-of-contents:
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
@@ -18,8 +18,8 @@
   en: 5a279269e31713c1
   zh: dcd5c31fbdfd63e2
 /deepseek-ai-dsh-client-ui-theme/use-this-package/appearance-and-font-size:
-  en: cbfc02f8b3b02e0d
-  zh: 5a8f4d9d688d113c
+  en: 3f96348e08f7cee3
+  zh: 55c60b8d269a0860
 /deepseek-ai-dsh-client-ui-theme/use-this-package/fonts:
   en: b45d5b48ca799c3a
   zh: af65514b3759204f
@@ -30,11 +30,11 @@
   en: 203523ddd7927c34
   zh: 31dd89da78f9ab4f
 /deepseek-ai-dsh-client-ui-theme/understand-the-implementation:
-  en: 3eb9b0e3365b2db3
-  zh: c73acc55dd897266
+  en: f6979b2b663f758b
+  zh: 583e51d31b8be696
 /deepseek-ai-dsh-client-ui-theme/understand-the-implementation/stylesheets:
-  en: 2da5b2af3a965090
-  zh: 883c91afc6bf105d
+  en: 0914dfff144914a8
+  zh: 2b3533ac9a38e04f
 /deepseek-ai-dsh-client-ui-theme/understand-the-implementation/scrollbar-rebinding:
   en: bf76e7c34a331595
   zh: 5accd0260ef7c61e
@@ -42,8 +42,8 @@
   en: b1f0b0bce5e53bae
   zh: 26ded298f85834ae
 /deepseek-ai-dsh-client-ui-theme/further-exploration:
-  en: 7d5b953aaeeaf591
-  zh: ff4bccb0f196f2b9
+  en: 318b561b987ce173
+  zh: 9515f0f11752053a
 /deepseek-ai-dsh-client-ui-theme/model-experience:
   en: 3120df665299c634
   zh: 1d9f365d091d0d2a

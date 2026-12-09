@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-`dsh-compaction-tool-result-pruner` keeps oversized tool output from filling the context window. Once a compaction trigger qualifies, it replaces over-budget text with a bounded head, a short "middle pruned" marker, and a bounded tail; below-pressure conversations remain unchanged. The complete original result remains in the session log for exact replay and inspection. Trimming makes no model call and may relieve enough token pressure to skip summarization. Character budgets only approximate token use; the token meter determines whether pressure was relieved.
+`dsh-compaction-tool-result-pruner` keeps oversized and redundant tool output from filling the context window without calling an LLM. It provides four replay-safe, shadow-priced passes: full over-budget head/tail trimming (`pruneSession`), age-aware progressive observation masking with tail-heavy error preservation (`pruneAgedToolResults`), lossless duplicate tool-result deduplication (`deduplicateRepeatedToolResults`), and stale file-read folding (`foldSupersededFileReads`, including `avenlo_graph_*` reads/mutations). `dsh-compaction-basic` runs the progressive masking passes below the hard compaction threshold once `progressiveMaskRatio` is reached, and runs full pruning before proactive folding, threshold compaction, or overflow recovery. The complete original result remains in the session log for exact replay and inspection. Character budgets only approximate token use; the token meter determines whether pressure was relieved.
 
 ## Table of Contents
 
@@ -41,7 +41,14 @@ With these rows, oversized tool results are trimmed automatically as part of con
 
 ### What gets trimmed
 
-Every tool result whose text exceeds the threshold is replaced by a trimmed version: the configured head, a short "middle pruned" marker, and the configured tail. Rich content such as images and structured blocks keeps its order and all logged image-offload selections. The replacement keeps the tool call, step, errors, and metadata — only the text content changes. If a replacement cannot be recorded, the run fails and the trims already applied stay in place.
+The service exposes four deterministic, 0-LLM passes over the current session surface (all using the same `compaction/prune` shadow-price + `surfaceOp: replace` protocol, preserving rich non-text blocks, tool call metadata, errors, and full originals in the append-only log):
+
+- **Full over-budget trimming (`pruneSession`)**: Every tool result whose text exceeds `thresholdChars` (`8192`) is replaced with its configured head (`4096`), `\n\n[... tool result middle pruned ...]\n\n`, and tail (`1024`).
+- **Age-aware progressive masking with error-preserving budgets (`pruneAgedToolResults`)**: Keeps the most recent `protectRecentUserTurns` (default `2`) user turns 100% verbatim while trimming older normal results with tighter aged budgets (`agedThresholdChars`: `2048`, `agedHeadChars`: `768`, `agedTailChars`: `512`). Older **error** results (`isError === true` or `event.data.error !== undefined`) automatically receive a **tail-heavy `errorBudget`** (when `agedThresholdChars >= 1024`, threshold at least `3072`, head at most `512`, and tail boosted to at least `max(agedTailChars × 3, 1536)` within the budget) so stack traces, compiler diagnostics, and assertion failures at the end of error outputs stay readable.
+- **Lossless duplicate deduplication (`deduplicateRepeatedToolResults`)**: When the same tool emits byte-identical text-only non-error outputs of at least `minDuplicateChars` (default `512`) code points across multiple surface nodes, retains the latest occurrence verbatim and replaces older duplicates with `[Duplicate output of <toolName> (<charsBefore> chars) omitted — identical content appears verbatim later in this conversation]`.
+- **Stale file-read folding (`foldSupersededFileReads`)**: Tracks canonicalized paths across file/graph read tools (`read`, `read_file`, `avenlo_graph_read`) and mutation tools (`edit`, `write`, `edit_file`, `write_file`, `str_replace_editor`, `avenlo_graph_write`, `avenlo_graph_patch`). Any read of at least `minStaleReadChars` (default `512`) code points is folded into a short `[Stale file read of <path> (<charsBefore> chars) omitted — ...]` notice when either (1) a newer intact verbatim read of the same path covers its full line interval (excluding pruned reads and partial `avenlo_graph_read` results with `summaryOnly`/`truncated: true` as covering witnesses), or (2) a newer successful mutation of that path occurred before the protected `protectRecentUserTurns` (default `1`) boundary.
+
+If a replacement cannot be recorded, the run fails and replacements already applied stay durable.
 
 ### Setting the size limits
 
@@ -57,7 +64,10 @@ Character counts are Unicode code points, so slicing never splits an emoji pair,
 
 ### When trimming runs
 
-Trimming only runs when a compaction trigger qualifies: `dsh-compaction-basic` invokes it after pressure or overflow is confirmed, before it selects what to condense. Below pressure nothing is trimmed, and trimming itself makes no model call.
+Trimming makes no model call and runs in two tiers when paired with `dsh-compaction-basic`:
+
+- **Pre-threshold progressive masking**: Once usage reaches `progressiveMaskRatio` (default `0.55`, or `0.14` in shipped Web presets) — still below the hard compaction threshold — `dsh-compaction-basic` runs `deduplicateRepeatedToolResults`, `foldSupersededFileReads`, and `pruneAgedToolResults` while keeping the newest user turns verbatim.
+- **Threshold, proactive-fold, and overflow recovery**: When proactive AgentFold, full pressure compaction, or provider-confirmed context-overflow recovery qualifies, `dsh-compaction-basic` runs `deduplicateRepeatedToolResults`, `foldSupersededFileReads`, and full `pruneSession` before selecting a span to summarize. If pruning alone brings usage below threshold, summarization is skipped.
 
 -----
 
@@ -85,9 +95,9 @@ Pruning measures `text` blocks by Unicode code point (non-text blocks cost zero)
 
 | File | Role |
 |---|---|
-| [`src/index.ts`](src/index.ts) | Plugin entry: `ToolResultPruner` service, `pruneSession` / `pruneContent` / `measureContent` |
-| [`src/config.ts`](src/config.ts) | `PRUNE_MARKER`, defaults, code-point counting, budget validation |
-| [`src/types.ts`](src/types.ts) | `ToolResultPruneConfig`, `ResolvedConfig`, `PrunedEntry`, `PruneResult` |
+| [`src/index.ts`](src/index.ts) | Plugin entry: `ToolResultPruner` service (`pruneSession`, `pruneAgedToolResults`, `deduplicateRepeatedToolResults`, `foldSupersededFileReads`, `pruneContent`, `measureContent`) |
+| [`src/config.ts`](src/config.ts) | `PRUNE_MARKER`, `DEFAULTS`, `AGED_PRUNE_DEFAULTS`, `DUPLICATE_PRUNE_DEFAULTS`, `STALE_READ_PRUNE_DEFAULTS`, code-point helpers, option validation |
+| [`src/types.ts`](src/types.ts) | `ToolResultPruneConfig`, aged/duplicate/stale-read option types, `PrunedEntry`, `PruneResult` |
 
 </details>
 
@@ -113,7 +123,7 @@ Read these pages when the package-level contract is not enough; they move from t
 
 #### What the model sees
 
-Once a compaction trigger qualifies, future requests see the retained head, `\n\n[... tool result middle pruned ...]\n\n`, and retained tail in place of the removed text. Rich blocks keep their order. The model does not see a second copy of the original.
+During pre-threshold progressive masking (`progressiveMaskRatio`) or once a compaction trigger qualifies, future requests see compact replacements in place of older redundant or oversized tool outputs: head + `\n\n[... tool result middle pruned ...]\n\n` + tail (with a tail-heavy `errorBudget` for aged error results), `[Duplicate output of <toolName> (<chars> chars) omitted — identical content appears verbatim later in this conversation]` for older identical results, or `[Stale file read of <path> (<chars> chars) omitted — ...]` for superseded or post-mutation reads. Rich blocks keep their order, recent turns protected by `protectRecentUserTurns` stay verbatim during aged masking, and the model never sees a second copy of the original.
 
 #### Token effect
 

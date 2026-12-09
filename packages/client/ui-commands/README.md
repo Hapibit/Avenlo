@@ -1,5 +1,5 @@
 ---
-description: "Client command API for the Web GUI: the / command source, three dispatch kinds, the per-session command directory, and popupSelect and action registration for business packages; for users and maintainers of slash commands."
+description: "Client command API and global Cmd+K/Ctrl+K CommandPalette for the Web GUI: the / command source, three dispatch kinds, per-session command directory, and popupSelect/action registration; for users and maintainers."
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Typing a `/` command opens a registered popup, a client action, a host command's input, or direct execution; a command line is never silently downgraded to a plain prompt. Business packages register popupSelect specs (`/model`, `/permission`) or actions through `ctx.commandUi`, or decorate existing host commands with either kind while preserving their catalog rows and argument claims. Space and Enter resolve the line against the session's directory: a host descriptor with `input` is `leadingInput`, a registered `CommandUiSpec` is `popupSelect` or `action`, and everything else is `execute`.
+Typing a `/` command opens a registered popup, a client action, a host command's input, or direct execution; a command line is never silently downgraded to a plain prompt. Business packages register popupSelect specs (`/model`, `/permission`) or actions through `ctx.commandUi`, or decorate existing host commands with either kind while preserving their catalog rows and argument claims. Space and Enter resolve the line against the session's directory: a host descriptor with `input` is `leadingInput`, a registered `CommandUiSpec` is `popupSelect` or `action`, and everything else is `execute`. The package also mounts the global `Cmd+K` / `Ctrl+K` `CommandPalette` into `shell.overlay` for fuzzy-searching quick actions, live navigation panels, workspaces, sessions, slash commands, and themes.
 
 ## Table of Contents
 
@@ -45,6 +45,12 @@ First-party command definitions carry stable `definitionId` values. The client s
 
 When the composer submits with images or generic files, only a host command declaring `input.attachments` proceeds. Every other command route throws the localized `attachmentsUnsupported` refusal, rendered as a transient toast while the draft and attachment cards stay in place. Handler errors preserve the same draft state for retry.
 
+### Global Command Palette (`Cmd+K` / `Ctrl+K`)
+
+[`src/client/CommandPalette.tsx`](src/client/CommandPalette.tsx) mounts into the `shell.overlay` slot (`id: 'command-palette'`, `order: 20`) with zero visual footprint while closed. Pressing `Cmd+K` (macOS) or `Ctrl+K` (Windows/Linux) toggles the modal; it yields `Mod+K` when focus or the event target sits inside `[data-mod-k-owner]` or `<input type="search">` so dedicated search inputs keep their shortcut.
+
+[`src/client/palette-model.ts`](src/client/palette-model.ts) builds live, service-backed entries (zero static placeholders) across six categories — `quick`, `navigation`, `workspaces`, `sessions` (up to 12 non-archived root sessions), `commands` (registered slash commands), and `theme` (`light` / `dark` / `system`) — including active `main` panels, the MCP servers tab (`pluginNavigation.openMcp()` / `plugins.tab` `'mcp-servers'`), and `settings.section` targets. Multi-token fuzzy ranking (`scorePaletteItem`) prioritizes exact matches, prefix hits, word-boundary matches, substrings, and single-word ordered subsequences; `↑`/`↓` walk results, `Enter` executes, and `Escape` closes.
+
 -----
 
 <a id="understand-the-implementation"></a>
@@ -60,6 +66,8 @@ Popup selection panels fill the composer overlay's width, matching the slash men
 Each command-directory fetch requires an existing retained Client Session and waits for its initial history open to succeed before sending `commands.list`. A temporary `commandCatalog` reference holds that Session until the fetch settles. An unretained Session or a failed open rejects without sending the RPC, so background catalog refreshes do not reopen closed Sessions. A reloaded draft that opens with a claimed command rebuilds the claim through the `matchClaim` hook, which awaits the same directory and answers only a `leadingInput` claim without invoking or executing anything.
 
 Popup selection uses the [standard menu inset and item radii](../../../docs/ui-radius.md#nested-hover).
+
+`src/client/index.ts` also registers `CommandPalette` into `shell.overlay` (`id: 'command-palette'`, `order: 20`, `shortcutModal="command-palette"`), wired to `createPaletteAdapter()` in `src/client/palette-model.ts` (`buildPaletteItems`, `groupPaletteItems`, `scorePaletteItem`). The adapter queries live Client services (`layout`, `workspaces`, `sessions`, `command`, `pluginNavigation`, `theme`, and active `main` / `settings.section` slots) on demand without caching stale items across session or panel changes.
 
 </details>
 

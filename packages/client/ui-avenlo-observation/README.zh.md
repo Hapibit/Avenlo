@@ -1,5 +1,5 @@
 ---
-description: "Avenlo 会话头部电脑观察隐私状态提示胶囊与一键停止撤权控件。"
+description: "Avenlo 会话头部电脑观察胶囊、统一观察与环境感知设置页及自主实践边界胶囊。"
 kind: "package-reference"
 ---
 
@@ -9,11 +9,13 @@ kind: "package-reference"
 
 ## 概述
 
-`@deepseek-ai/dsh-client-ui-avenlo-observation` 在 `conversation.session.header.utilities` 挂载实时电脑观察安全提示胶囊与一键「停止」撤权按钮。仅当当前会话存在活跃的 `observe` 或 `control` 授权时展示醒目状态，支持用户随时一键收回权限。
+`@deepseek-ai/dsh-client-ui-avenlo-observation` 在 `conversation.session.header.utilities` 挂载 `ObservationCapsule` 与 `PracticeCapsule`，并在 `settings.section`（`id: 'avenlo-observation'`，order `48`）注册 `ObservationSettingsPage`。当前会话存在活跃 `observe` 或 `control` 授权时，`ObservationCapsule` 展示分级警示并支持一键收回；`ObservationSettingsPage` 管理全局二级控制、L0 环境感知与全局一键撤权；`PracticeCapsule` 管理根会话的自主实践分工边界。
 
 ## 目录
 
 - [实时状态流与一键撤权](#live-stream-and-instant-revocation)
+- [观察与环境感知设置页](#observation-settings-page)
+- [自主实践边界胶囊](#practice-boundary-capsule)
 - [模型体验](#model-experience)
 - [已知限制与延期工作](#known-limitations-and-deferred-work)
 - [开发备注](#dev-note)
@@ -23,11 +25,19 @@ kind: "package-reference"
 <a id="live-stream-and-instant-revocation"></a>
 ## 实时状态流与一键撤权
 
-插件在挂载 `@deepseek-ai/dsh-avenlo-observation/remote` 后通过 `ctx.inject(['remote.avenloObservation'])` 访问 `remote.avenloObservation`。`ObservationCapsule` 订阅 `watch(sessionId)` 实时流，区分只读观察（`正在观察：<目标>`）与高危输入控制（`已开启控制授权：<目标>`）两级视觉警示；无活跃授权时自动隐藏。点击「停止」按钮立即调用 `revoke(sessionId)`，清空会话级授权、中断未决确认弹窗并清除该会话的 `avenlo-observation` `pluginState` 状态域。
+插件经 `mountObservationUi`（`src/client/mount.ts`）挂载 `@deepseek-ai/dsh-avenlo-observation/remote` 并通过 `ctx.inject(['remote.avenloObservation'])` 访问 `remote.avenloObservation`。`ObservationCapsule` 订阅 `watch(sessionId)` 实时流，区分只读观察（`正在观察：<目标>`）与高危输入控制（`已开启控制授权：<目标>`）两级视觉警示；无活跃授权时自动隐藏。点击「停止」按钮立即调用 `revoke(sessionId)`，清空会话级授权、中断未决确认弹窗并清除该会话的 `avenlo-observation` `pluginState` 状态域。
+
+<a id="observation-settings-page"></a>
+## 观察与环境感知设置页
+
+`ObservationSettingsPage`（`src/client/ObservationSettingsPage.tsx`）挂载于 `settings.section`（`OBSERVATION_SETTINGS_SECTION_ID = 'avenlo-observation'`，order `48`），消费 `getSettings`、`watchSettings`、`setControlEnabled`、`setAmbientEnabled` 与 `revokeAllGlobal`（并在 `connection/reset` 时自动刷新）。拥有者可热开关全局二级键鼠控制（`avenlo_observe_act`）、开关 L0 零 Token 前台节奏感知并查看当前脱敏场景标签（`coding`、`terminal`、`browser`、`video`、`docs`、`chat`、`meeting`、`game`、`idle`、`blind`、`dnd`、`other`）、查看活跃观察/控制会话计数，以及一键全局撤销全部会话授权。
+
+<a id="practice-boundary-capsule"></a>
+## 自主实践边界胶囊
+
+`mountPracticeUi`（`src/client/mount.ts`）挂载 `@deepseek-ai/dsh-avenlo-practice/remote` 并在 `conversation.session.header.utilities` 注册 `PracticeCapsule`（`src/client/PracticeCapsule.tsx`）。胶囊以有界重连退避订阅根会话的实时 `PracticeUiStatus` 流，支持通过组合的 `conversation.session.header.directoryFlow` 目录选择器或手工输入工作区相对 `protectedGlobs` 与 `allowGlobs`（附 `practice-path-preview.ts` 本地路径预览）、检视协作槽位（`inspectSlots` / `listProtectedSlots`）、放行单条路径（`grantAllowPath`）、查看或撤销当前回合移交租约（`revokeTurnLease`），以及发起确认解除（`clear` / `clearDirect`）。切换会话时自动取消上一会话订阅与在途请求。
 
 -----
-
-同一顶栏插槽显示自主实践保护。拥有者可用 DSH 文件夹选择器选定目录，或输入工作区相对路径，再确认开启保护。胶囊显示当前根会话已生效的保护路径。请求解除时使用现有确认卡。切换会话时取消上一会话的状态订阅和确认请求。
 
 <a id="model-experience"></a>
 ## 模型体验

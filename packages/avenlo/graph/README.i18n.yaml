@@ -3,14 +3,14 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/avenlo/graph/README.md
 /:
-  en: 3ca8e2b314e1fe5a
-  zh: 1386a9a5ac2b83e9
+  en: 3dddafb6f56d772f
+  zh: c41083d4c59d0dea
 /deepseek-ai-dsh-avenlo-graph:
   en: 4a3cb5ee5cd81dfc
   zh: 57abc74709bdc7be
 /deepseek-ai-dsh-avenlo-graph/summary:
-  en: 5ccdbe2d42c867e3
-  zh: 3bd7ccb6967d6c4b
+  en: 0a20135e7f1c5abb
+  zh: 6383ebbe9d2a0e2b
 /deepseek-ai-dsh-avenlo-graph/table-of-contents:
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
@@ -21,20 +21,20 @@
   en: 02a70d74cd33cd6e
   zh: b5db403268c779ac
 /deepseek-ai-dsh-avenlo-graph/use-this-package/minimal-configuration:
-  en: af0e92d5ba97fe83
-  zh: 1c89301eb175e188
+  en: b4053988729cf35d
+  zh: 3761f92ce002ada5
 /deepseek-ai-dsh-avenlo-graph/use-this-package/concurrency-selection-and-remote-api:
-  en: a63e8ff6f1e0541e
-  zh: 48c18c5844489643
+  en: b80fd27ae93632cd
+  zh: 284e56a2690d8b01
 /deepseek-ai-dsh-avenlo-graph/understand-the-implementation:
   en: 43a70d202e14517f
   zh: 11cac29468fbb28d
 /deepseek-ai-dsh-avenlo-graph/understand-the-implementation/design-concept:
-  en: 517737b5154f586e
-  zh: e00aabb97c838248
+  en: 27f1ef2630511770
+  zh: f7e5a245ddd7b6f5
 /deepseek-ai-dsh-avenlo-graph/understand-the-implementation/source-map:
-  en: 0e92f5e28640426d
-  zh: f1cebe5024d38a83
+  en: a4593d9f4073841c
+  zh: 58f1d0f1e00acb0e
 /deepseek-ai-dsh-avenlo-graph/further-exploration:
   en: e8dff4f64d260029
   zh: 35a7d92509c31c49
@@ -48,8 +48,8 @@
   en: af360a1c626cb326
   zh: d0ecbe5f83912c94
 /deepseek-ai-dsh-avenlo-graph/model-experience/graph-tools-and-selection-projection/token-effect:
-  en: f4ff927fef8cb2ef
-  zh: 11fba9ed7674bb36
+  en: 3a9be1d52359f224
+  zh: 343f5681ab85bcd4
 /deepseek-ai-dsh-avenlo-graph/model-experience/graph-tools-and-selection-projection/kv-cache-effect:
   en: f1e2dd4ae29bd4ee
   zh: 0a7cc18cc5514b7e

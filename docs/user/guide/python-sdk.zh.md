@@ -2,7 +2,7 @@
 
 [English](python-sdk.md) | 中文
 
-本教程安装已发布的 Python SDK，运行随附的独立极简 profile，并说明如何从自己的程序自定义同一个 `dsh` profile。
+本教程安装已发布的 Python SDK，运行随附的独立极简 profile，并说明如何从自己的程序自定义同一个 `dsh`（Avenlo 运行时 / DeepSeek Harness）profile。
 
 ## 前置条件
 
@@ -22,16 +22,16 @@
 ::: code-group
 
 ```sh [Linux/macOS]
-git clone https://github.com/deepseek-ai/deepseek-harness.git
-cd deepseek-harness
+git clone https://github.com/Hapibit/Avenlo.git
+cd Avenlo/dsh
 python -m venv .venv
 . .venv/bin/activate
 python -m pip install deepseek-harness-sdk
 ```
 
 ```powershell [Windows PowerShell]
-git clone https://github.com/deepseek-ai/deepseek-harness.git
-Set-Location deepseek-harness
+git clone https://github.com/Hapibit/Avenlo.git
+Set-Location Avenlo\dsh
 py -3.10 -m venv .venv
 .venv\Scripts\Activate.ps1
 python -m pip install deepseek-harness-sdk
@@ -71,10 +71,12 @@ $env:DEEPSEEK_API_KEY = "sk-your-key-here"
 <a id="windows-powershell-2"></a>
 </div>
 
+说明：本 Avenlo 仓库已裁减 `python/sdk/`，请在已安装 `deepseek-harness-sdk` 的外部环境中运行 `minimal.py`：
+
 ::: code-group
 
 ```sh [Linux/macOS]
-python python/sdk/examples/minimal.py \
+python minimal.py \
   --workspace /absolute/path/to/disposable-workspace \
   --dsh-home /absolute/path/to/example-dsh-home \
   --session-id example-001 \
@@ -82,7 +84,7 @@ python python/sdk/examples/minimal.py \
 ```
 
 ```powershell [Windows PowerShell]
-python python/sdk/examples/minimal.py `
+python minimal.py `
   --workspace C:\work\disposable-workspace `
   --dsh-home C:\work\example-dsh-home `
   --session-id example-001 `
@@ -174,7 +176,7 @@ dsh plugin --profile sdk-minimal add file:C:/work/my-plugin-bundle
 | 上下文压缩 | 自动执行；通过额外模型请求生成较早历史的摘要 |
 | 会话持久化 | `<dsh_home>/sessions` 下的未压缩 JSONL |
 
-该 profile 的唯一组合包会在空根之上插入完整配置树，且不包含 `dsh-base`，因此基础 profile 以后新增的工具不会隐式出现。它包含 SDK 协议、一个由环境配置的 DeepSeek 适配器、本地执行与持久化；文本文件工具、settings、托管凭据、OTel 遥测、Web 工具、subagent、本地指令发现均不存在。[DeepSeek 会话日志贡献器](../../../packages/session/session-log-deepseek/README.zh.md)默认随 DeepSeek 请求上传未接受的日志事件，每次请求最多 `maxBytes`（8 MiB）；在 profile patch 中设置 `session-log-deepseek.enabled: false` 可将其关闭。它固定使用 `danger-full-access`，因此按平台选择的持久 shell 可以修改运行时可见的任何路径；应使用一次性 checkout 或容器。
+该 profile 的唯一组合包会在空根之上插入完整配置树，且不包含 `dsh-base`，因此基础 profile 以后新增的工具不会隐式出现。它包含 SDK 协议、一个由环境配置的 DeepSeek 适配器、本地执行与持久化；文本文件工具、settings、托管凭据、OTel 遥测、Web 工具、subagent、本地指令发现均不存在。[DeepSeek 会话日志贡献器](../../../packages/session/session-log-deepseek/README.zh.md)在 `sdk-minimal` 中默认禁用（`packages/bundle/sdk-minimal/cordis.patch.yml` 中 `disabled: true`）；如需随 DeepSeek 请求上传未接受日志事件（每次请求最多 `maxBytes`，8 MiB），请在 profile patch 中显式启用。它固定使用 `danger-full-access`，因此按平台选择的持久 shell 可以修改运行时可见的任何路径；应使用一次性 checkout 或容器。
 
 图片读取需要支持图片输入的路由。自动压缩保留完整 Session 日志；模型与存储影响见[组合包参考](../../../packages/bundle/sdk-minimal/README.zh.md)。SDK 提示词文本不会执行 `/compact` 或其他斜杠命令。
 
@@ -182,4 +184,4 @@ dsh plugin --profile sdk-minimal add file:C:/work/my-plugin-bundle
 
 需要隔离 profile、插件、凭据、设置与会话时，应使用新的 home。独立工作应使用新的 session id；只有继续同一段持久对话和会话资源时，才同时复用 harness、home 与 id。
 
-[组合包参考](../../../packages/bundle/sdk-minimal/README.zh.md)定义确切配置树，[示例参考](../../../python/sdk/examples/README.zh.md)定义可运行程序。[Python SDK 参考](../../../python/sdk/README.zh.md)介绍生命周期、结果、通知与底层行为；[dsh CLI 参考](../../../apps/cli/reference/README.zh.md)介绍 profile 分层。
+[组合包参考](../../../packages/bundle/sdk-minimal/README.zh.md)定义确切配置树，[dsh CLI 参考](../../../apps/cli/reference/README.zh.md)则介绍 profile 分层，并配合 SDK 生命周期、结果、通知与底层行为使用。

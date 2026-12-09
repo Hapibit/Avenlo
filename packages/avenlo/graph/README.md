@@ -1,5 +1,5 @@
 ---
-description: "Avenlo graph file Host plugin providing workspace-confined .graph.json read/write tools, atomic write notifications, and root-Session selection projection."
+description: "Avenlo graph file Host plugin providing workspace/global .graph.json read/write/patch/material tools, isomorphic compound layout, and root-Session selection projection."
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-`@deepseek-ai/dsh-avenlo-graph` equips live Agents with workspace-confined `.graph.json` read and write tools (`avenlo_graph_read`, `avenlo_graph_write`) and maintains a per-root-Session `avenlo-graph-selection` state projection plus write-notification queue for the right-hand graph canvas. Optimistic concurrency uses file SHA-256 `expected_hash` checks inside a cross-process file lock before atomic replacement. Subagents share the owning root Session's write notifications without opening separate selection domains. The package exposes the owner-only `avenloGraph` Remote for browser graph co-editing and stores no separate server graph database.
+`@deepseek-ai/dsh-avenlo-graph` provides `.graph.json` read, full-write, incremental-patch, and node-material tools (`avenlo_graph_read`, `avenlo_graph_write`, `avenlo_graph_patch`, `avenlo_graph_read_material`), exports the zero-dependency `./compound-layout` DAG engine, and projects per-root-Session `avenlo-graph-selection` state plus canvas write notifications. Sessions without a workspace fall back to `$DSH_HOME/avenlo/graphs`. Writes check SHA-256 `expected_hash` inside a cross-process lock before atomic replacement; subagents share root notifications without separate selection domains, and `avenloGraph` exposes owner-only Remote I/O with no separate graph database.
 
 ## Table of Contents
 
@@ -40,15 +40,15 @@ This plugin declares no Cordis configuration keys; mount it after `pluginState` 
 - name: '@deepseek-ai/dsh-avenlo-graph'
 ```
 
-Every live Agent receives `avenlo_graph_read` (`planAccess: 'read'`) and `avenlo_graph_write`. Both tools use the Session's effective working directory after the user opens a workspace or selects a directory. They verify canonical containment via `realpath` and `lstat`, enforce a 2 MiB ceiling, and accept `.graph.json` or `.json` files validated by `parseGraphJson`.
+Every live Agent receives `avenlo_graph_read` (`planAccess: 'read'`), `avenlo_graph_read_material` (`planAccess: 'read'`, concurrency-safe, reading one node's material text, workspace attachment excerpts, and linked local source snippets), `avenlo_graph_write`, and `avenlo_graph_patch` (1–100 structured `add_node` / `update_node` / `remove_node` / `add_edge` / `update_edge` / `remove_edge` / `set_meta` operations via `src/patch.ts`, preserving unmodified nodes, coordinates, attachments, and extension fields while pruning dangling edges on `remove_node`). Tools resolve against the Session's explicit workspace directory, or fall back automatically to `defaultGlobalGraphDirectory` (`$DSH_HOME/avenlo/graphs`, or `~/.dsh/avenlo/graphs`) for pure-learning sessions without an open workspace (never falling back to Host deployment `workingDirectory.defaultDirectory`). They verify canonical containment via `realpath` and `lstat`, enforce a 2 MiB ceiling, and accept `.graph.json` or `.json` files validated by `parseGraphJson`. When a file exceeds 128 KiB (or `summary_only` is set), `avenlo_graph_read` returns a structural index with the exact full-file `hash` so models can make targeted edits via `avenlo_graph_patch` or inspect individual nodes via `avenlo_graph_read_material`.
 
-The editable-graph prompt guide appears when the model is offered `avenlo_graph_write`. The guide and tool descriptions direct explicit new-graph requests to `.avenlo/graphs/<name>.graph.json`. Requests to edit the current graph target the current Session's projected `graph.filePath`; selection controls the edit scope, and an empty selection keeps the same file target. Read the latest content and hash before editing, preserve unrelated nodes, edges, coordinates, and user changes, and resolve unsaved edits or a missing binding before writing. For tool writes, each omitted coordinate uses a fixed grid position based on node order. Explicit finite coordinates and other graph fields are preserved. Graph files on disk and writes from the owner UI still require both coordinates.
+The editable-graph prompt guide appears when the model is offered `avenlo_graph_write`. The guide and tool descriptions direct explicit new-graph requests to `.avenlo/graphs/<name>.graph.json`. Requests to edit the current graph target the current Session's projected `graph.filePath`; selection controls the edit scope, and an empty selection keeps the same file target. Read the latest content and hash before editing, preserve unrelated nodes, edges, coordinates, and user changes, and resolve unsaved edits or a missing binding before writing. For tool writes with omitted coordinates, `src/compound-layout.ts` (also published at `@deepseek-ai/dsh-avenlo-graph/compound-layout` as a zero-dependency, browser-safe isomorphic DAG layout engine exporting `layoutCompoundGraph` and `defaultNodeBox` with `LR`/`TB`/`auto` directions and `frame` grouping) computes non-overlapping positions. Explicit finite coordinates and other graph fields are preserved. Graph files on disk and writes from the owner UI still require both coordinates.
 
 ### Concurrency, selection, and Remote API
 
-`avenlo_graph_write` requires the exact `expected_hash` returned by `avenlo_graph_read` whenever the target already exists. Omit it to create a new file. Under `withFileLock`, the writer checks existence or compares the on-disk SHA-256 before `writeFileAtomic`. After a conflict, read the current file and merge the changes before attempting another write. Successful tool writes queue a `{ filePath, sha256, updatedAt }` event on the owning root Session when both Sessions share a working directory (up to 32 entries).
+`avenlo_graph_write` and `avenlo_graph_patch` require the exact `expected_hash` returned by `avenlo_graph_read` whenever the target already exists (`avenlo_graph_write` omits it only to create a new file; `avenlo_graph_patch` always requires it and returns the updated SHA-256 `hash`). Under `withFileLock`, the writer checks existence or compares the on-disk SHA-256 before `writeFileAtomic`. After a conflict, read the current file and merge the changes before attempting another write. Successful tool writes queue a `{ filePath, sha256, updatedAt }` event on the owning root Session when both Sessions share a working directory (up to 32 entries).
 
-The Host attaches the `avenlo-graph-selection` `pluginState` domain (12 KiB ceiling) exclusively to live root Agents (`ctx.agents.roots()`). The authenticated owner UI consumes `GraphUiRemote` (`ctx.avenloGraphUi`, namespace `avenloGraph`) via `update`, `clear`, `current`, `watch`, `watchWrites`, `readGraph`, and `writeGraph`; every Remote call verifies both `principal.kind === 'owner'` and a live root `sessionId`.
+The Host attaches the `avenlo-graph-selection` `pluginState` domain (12 KiB ceiling) exclusively to live root Agents (`ctx.agents.roots()`). The authenticated owner UI consumes `GraphUiRemote` (`ctx.avenloGraphUi`, namespace `avenloGraph`) via `update`, `clear`, `current`, `watch`, `watchWrites`, `readGraph`, `writeGraph`, `listGraphs`, `listGraphSummaries` (sorted metadata summaries with `filePath`, `name`, `graphType`, `parentGraph`, `parentNodeId`, `nodeCount`, `edgeCount`, and `updatedAt`), `createChildGraph` (atomically creates or idempotently reuses a linked child `.graph.json` under `.avenlo/graphs/` using deterministic sorted file locks and updates both `parentGraph`/`parentNodeId` and the parent node's `childGraph`), `storeAttachment`, `readAttachment`, and `prepareEdit`; every Remote call verifies both `principal.kind === 'owner'` and a live root `sessionId`.
 
 `storeAttachment` and `readAttachment` use the native attachment provider for original bytes up to 8 MiB. The provider's file alias is scoped to the canonical graph workspace. Reads verify the current workspace and the native provider checks the original digest and length. Attachment references are local to the Host that stored their content.
 
@@ -68,18 +68,20 @@ This section summarizes the runtime ownership and validation architecture; the c
 
 ### Design concept
 
-[`apply`](src/index.ts) registers `GraphUiRemote` on the plugin fiber, attaches `avenlo-graph-selection` domains only for live root Agents, and installs `avenlo_graph_read` and `avenlo_graph_write` on every live Agent. For a delegated write, `resolveRootSessionId` walks runtime ownership first, then follows a subagent header's parent Session to another live Agent when its runtime creator is unavailable. `GraphSelectionRegistry` holds the domain, selection revisions, and write queue for each root Session. Agent disposal or plugin unload clears the domain and queue.
+[`apply`](src/index.ts) registers `GraphUiRemote` on the plugin fiber, attaches `avenlo-graph-selection` domains only for live root Agents, and installs `avenlo_graph_read`, `avenlo_graph_write`, `avenlo_graph_patch`, and `avenlo_graph_read_material` on every live Agent. For a delegated write, `resolveRootSessionId` walks runtime ownership first, then follows a subagent header's parent Session to another live Agent when its runtime creator is unavailable. `GraphSelectionRegistry` holds the domain, selection revisions, and write queue for each root Session. Agent disposal or plugin unload clears the domain and queue.
 
 ### Source map
 
 | File | Role |
 |---|---|
-| [`src/index.ts`](src/index.ts) | Plugin entry (`avenlo-graph`): root-Session resolution, domain attach/detach, and tool registration |
-| [`src/tools.ts`](src/tools.ts) | `avenlo_graph_read`, `avenlo_graph_write`, canonical `realpath` boundary checks, and locked atomic writes |
+| [`src/index.ts`](src/index.ts) | Plugin entry (`avenlo-graph`): root-Session resolution, domain attach/detach, `defaultGlobalGraphDirectory` export, and tool registration |
+| [`src/tools.ts`](src/tools.ts) | `avenlo_graph_read`, `avenlo_graph_write`, `avenlo_graph_patch`, `avenlo_graph_read_material`, `defaultGlobalGraphDirectory`, canonical `realpath` boundary checks, and locked atomic writes |
+| [`src/patch.ts`](src/patch.ts) | Structured incremental patch engine (`MAX_GRAPH_PATCH_OPS = 100`) preserving unmodified nodes, coordinates, attachments, and extension fields |
+| [`src/compound-layout.ts`](src/compound-layout.ts) | Zero-dependency isomorphic compound DAG layout engine (`./compound-layout`) shared by Host tools and client workbenches |
 | [`src/graph-file.ts`](src/graph-file.ts) | Pure `parseGraphJson` schema validation (`format`, `version`, `graphType`, nodes, edges, `sources`, `certainty`) |
 | [`src/selection.ts`](src/selection.ts) | `GraphSelectionRegistry`, normalization, 12 KiB `pluginState` domain, and 32-entry write-event streams |
 | [`src/selection-types.ts`](src/selection-types.ts) | Shared pure JSON selection, graph-type, shape, edge-kind, and write-event type declarations |
-| [`src/remote.ts`](src/remote.ts) | Owner-only `GraphUiRemote` (`avenloGraph`) for selection sync, write streams, and workspace graph I/O |
+| [`src/remote.ts`](src/remote.ts) | Owner-only `GraphUiRemote` (`avenloGraph`) for selection sync, write streams, `listGraphSummaries`, `createChildGraph`, attachments, and workspace graph I/O |
 
 </details>
 
@@ -108,7 +110,7 @@ The `avenlo-graph-selection` snapshot in `<current_plugin_state>` includes graph
 
 #### Token effect
 
-`avenlo_graph_read` returns full validated JSON text up to 2 MiB and its SHA-256 `hash`. `avenlo_graph_write` returns the node and edge counts and the relative file path in a single line.
+`avenlo_graph_read` returns full validated JSON text up to 128 KiB (or a compact structural index above 128 KiB / with `summary_only`, max file size 2 MiB) plus its SHA-256 `hash`. `avenlo_graph_read_material` fetches bounded material and local source excerpts for a single `node_id`. `avenlo_graph_write` returns the node and edge counts and relative path in one line, and `avenlo_graph_patch` applies up to 100 targeted edits without rewriting the full JSON payload and returns the new `hash`.
 
 #### KV Cache effect
 

@@ -28,7 +28,7 @@ The microphone occupies `conversation.input.activity`, between the model selecto
 
 ## Design rationale
 
-The [voice input decision](../../.agents/notes/implemented/architecture/2026-09-16-experimental-voice-input.md) explains transient audio, explicit provider selection and lazy local preparation.
+Voice input keeps audio transient, requires explicit provider selection, and prepares local runtimes lazily.
 
 <!-- BEGIN GENERATED cordis-surface (gen-cordis-catalog.ts) — do not edit between markers -->
 

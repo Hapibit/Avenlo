@@ -259,7 +259,6 @@ Perform one natural-language browser action using the configured Stagehand model
 
 ```json
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "properties": {
     "pageId": {
@@ -286,7 +285,6 @@ Extract page data using the configured Stagehand model and an optional JSON Sche
 
 ```json
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "properties": {
     "pageId": {
@@ -355,7 +353,6 @@ Navigate a Stagehand browser tab to a URL.
 
 ```json
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "properties": {
     "pageId": {
@@ -382,7 +379,6 @@ Find browser actions matching an instruction using the configured Stagehand mode
 
 ```json
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "properties": {
     "pageId": {
@@ -409,7 +405,6 @@ Capture a Stagehand tab screenshot for visual inspection.
 
 ```json
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "properties": {
     "pageId": {
@@ -436,7 +431,6 @@ List, create, select, or close a Stagehand browser tab.
 
 ```json
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "oneOf": [
     {
       "type": "object",

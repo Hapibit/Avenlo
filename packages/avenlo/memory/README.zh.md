@@ -53,6 +53,15 @@ Host 用 source_seq 绑定当前 Session 自有原生用户输入；仅一条合
 
 只读演化投影附undone标记，在私有过滤与分页前按完整审计计算。标记不暴露隐藏的撤销记录，只表示已发生撤销，不保证其他撤销前提成立；持久format1审计不保存该字段。
 
+### 健康维护、FSRS 学习复习与多 Agent 桥接
+
+- **本地健康审计（`memory-health.ts`）**：`inspectMemoryHealth` 执行零 LLM 的确定性本地审计，输出 0–100 综合健康分与评级（`healthy`、`attention`、`rot_risk`）、重复聚类、同槽与双语正反极性冲突、待复核条目、抗腐化候选（低保持率与陈旧会话条目，豁免置顶/不变量/已掌握条目）、第三层主题目录，以及基于检索效用历史标记的低可靠性程序性条目 `flakyProcedures`。
+- **Auto-Dream 2.0 安全维护（`dream-hygiene.ts`）**：`runDreamHygieneStaging` 消费健康审计的重复聚类，在通过同作用域/同类别与凭据安全校验后，100% 幂等地暂存可人工审阅的合并草稿（默认上限 3 条，钳制在 1–5），绝不静默删除或覆写用户记忆，并汇总诊断性的 `flakyProceduralIds`。
+- **第三层主题索引（`avenlo_memory_index`）**：基于 `memory-index-dir.ts` 的只读并发安全工具（`planAccess: 'read'`），按 `domain`/`topic` 返回结构化主题桶、条数、关键词提示及高层健康计数，便于根 Agent 在调用 `avenlo_memory_search` 前先了解记忆覆盖面。
+- **FSRS-6 学习复习与练习桥接（`fsrs.ts`、`pedagogy-bridge.ts`、`avenlo_memory_study_review`）**：以 21 参数 FSRS-6 DSR 幂律遗忘模型追踪学习域（`domain: 'study'`、`kind: 'mistake' | 'weak_concept'`）条目，并提供确定性槽位/实体抽取与跨工作区可迁移性判定（`classifyTransferability`：`portable` / `workspace_bound`）。`avenlo_memory_study_review` 仅允许基于用户最新一轮真实作答（`source_seq`）提交 `1`（Again）至 `4`（Easy）评分，且至少经历 2 次跨间隔（`>= 20 h`）复测并达到 `stabilityDays >= 21` 才晋升 `mastered`。解耦的全局 Cordis 监听（`pedagogy-bridge.ts`）订阅只读 `'avenlo/pedagogy-transfer-check'` 事件，Fail-Closed 校验并拒绝篡改、含密钥、非根/虚拟会话及只读计划模式，仅幂等暂存可人工审阅的学习草稿（`draftReason: 'tool-derived'`），绝不未经确认静默改写 `memories.json` 活跃记录。
+- **双时态 PPR、二跳冲突闭包、程序性技能蒸馏与 MemRL Q 值重排（`validity.ts`、`experience.ts`、`store-recall.ts`、`runtime-db.ts`）**：`runBipartitePPR` 按 `validFrom`/`validTo` 有效时间窗裁剪过期边（`isRecordValidAtTime`），事实替代时沿二跳因果依赖传播将下游受影响记录标记为 `stale_suspect` 且不改写用户置顶条目。`distillProceduralSkill` 提炼结构化成功/失败程序性规则（含触发条件、步骤护栏与反模式），`rerankProceduralCandidatesWithQValue` 基于历史检索效用执行 MemRL 二阶段 Q 值重排。四项核心记忆工具（`avenlo_memory_search`、`avenlo_memory_remember`、`avenlo_memory_correct`、`avenlo_memory_index`）首轮常驻，其余辅助工具通过可选 `ctx.avenloToolDeferral` 延迟注册。
+- **子代理治理桥接（`subagent-bridge.ts`）**：采用对称根会话守卫 `isLiveNonSubagentRoot` 与双沿血缘上溯 `resolveRootSessionId`。委托子代理无法直改 `memories.json`、无法调用根会话长期记忆工具且不弹出审批卡；独立 `spawn`/队友子代理（`inheritedEventCount === 0`）在 `agent/pre-step` 获得最小权限只读 `<workspace_memory_readonly>` 快照（上限 2048 字节，仅含当前工作区非敏感约定/决策/踩坑/参考及非学习反馈，按 `projectedIds` 支持精准 `<memory_invalidation>`）与只追加提案箱工具 `avenlo_memory_propose`（拒绝凭据与拒写指令，接触外部非受信工具或中继时 Fail-Closed 标记 `taintedByExternal` 为 `T3_UNTRUSTED` 而非 `T2_CONSOLIDATED`，待同根兄弟子代理空闲后由根会话 Lead-Gate 结算仲裁）。
+
 <a id="recent-events"></a>
 ## 近期要点
 
@@ -74,15 +83,15 @@ Host 用 source_seq 绑定当前 Session 自有原生用户输入；仅一条合
 
 #### 模型看到什么
 
-根逻辑模型在官方 runtime-context 用户消息中看到 `<recent_memory>`。长期事实按范围和到期过滤后通过有界检索工具进入。子任务不能调用长期记忆工具；官方 fork 复制的历史仍可能含父会话已经写入的旧工具结果。
+根逻辑模型在官方 runtime-context 用户消息（`avenlo-memory:recent`）中看到 `<recent_memory>`。在 `agent/pre-step` 阶段，存活根 Agent 还会按需获得增量 `<memory_invalidation>` 与 `<memory_update>` 差量通知（保护前缀缓存而不改写前文 `<core_memory>`）、当轮预召回 `<recalled_memory>`，以及检测到复习意图时的 `<study_review_due>`（插在 `skill-invocation` 消息之前）。长期事实按范围和到期过滤后经 `avenlo_memory_index` 与有界 `avenlo_memory_search` 进入。委托子代理不能直接修改 `memories.json` 或调用根会话长期记忆工具；通过 `subagent-bridge.ts`，独立子代理在 `agent/pre-step` 接收最小权限只读 `<workspace_memory_readonly>` 快照（撤权时仅下发定向 `<memory_invalidation>`）并获得只追加提案工具 `avenlo_memory_propose` 交由主会话 Lead-Gate 结算，官方 fork 则沿用复制的父会话历史且不重复注入快照。
 
 #### Token 影响
 
-近窗按字节限长。检索默认5、最多20条现状。空白返回空结果，草稿、到期、失效和越范围的条目不进入召回。配置嵌入后支持混合召回，未配置或不可用时报告实际词法模式。移植的 Mneme SQLite 索引按记录修订和模型指纹跨重启复用向量，正文和授权仍由原 Store 管理。索引可删除重建。计划模式不写索引或使用量。检索和变更工具提供结构化回执，沿用原渲染文字。
+近窗按字节限长。检索默认5、最多20条现状。空白返回空结果，草稿、到期、失效和越范围的条目不进入召回。`Config` 支持热切换的 `embeddingMode`、本机环回 `localEmbedding`、`bailianEmbedding`、通用 OpenAI 兼容 `remoteEmbedding`（支持 `authorizeGlobal`、`authorizeSession`、`workspaceIds` 三域显式授权）与 `recallStrategy`（`'model-first' | 'embedding-only' | 'lexical'`，默认 `'lexical'`）；配置嵌入后支持混合召回，未配置或不可用时报告实际词法模式。`runtime-db.ts` 将移植的 Mneme SQLite 向量索引（按记录修订和模型指纹跨重启复用、可删除重建，不存正文与授权）与内存有界 2-hop 二分图 Personalized PageRank（`runBipartitePPR`，默认 `alpha = 0.55`，抑制邻接超过 48 的超级实体噪声）结合。`retrieval-harness.ts` 在可重建 SQLite `meta.memo_harness_state` 中持久化 MemoHarness 反馈自校准状态，按全局及 `project`、`study`、`daily` 三域独立调优有界阈值（`lexicalNoiseRatio`、`pprMinScore`、`recommendedLimit`、`listwiseTriggerCount`，单域累计满 3 次观测后经 `inferRecallQueryDomain` 与 `resolveHarnessKnobsForDomain` 独立生效），结合拉普拉斯平滑贝叶斯可靠度乘子（`[0.72, 1.38]`）与回合后采纳归因（`computeAdoptedMemoryIds`，核对回复文本与工具参数中的词法、中文二元组、主题和标签重叠）。计划模式不写索引、校准反馈或使用量。检索和变更工具提供结构化回执，沿用原渲染文字。
 
 #### KV Cache 影响
 
-不重写系统头。官方 refresh 每次 attempt（含 overflow 重试）重投影保留要点，旧快照可被压缩覆盖；长期演化不另注册 context。
+不重写系统头。官方 refresh 每次 attempt（含 overflow 重试）重投影保留要点，旧快照可被压缩覆盖；会话中途新增或撤销的核心记忆通过 `agent/pre-step` 追加增量 `<memory_update>` / `<memory_invalidation>`，不改写此前已缓存的 `<core_memory>`；长期演化不另注册 context。
 
 ## 已知限制与延期工作
 

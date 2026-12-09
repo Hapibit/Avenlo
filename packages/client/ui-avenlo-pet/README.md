@@ -1,5 +1,5 @@
 ---
-description: "Avenlo desktop pet settings page, browser floating carrier, and native Electron bridge for appearance imports, growth stages, actions, and Session input."
+description: "Avenlo desktop pet settings page, proactive/organizer/rules controls, browser floating carrier, todo reminder scheduler, and native Electron bridge."
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Manage desktop pet profiles, appearances, growth stage mappings, and window preferences in Settings, and project active pets through the native desktop bridge or the in-page browser carrier. The Host `avenloPet` owner holds pet instances, appearances, growth mappings, and window preferences, while this package keeps form drafts and transient connection state.
+Manage desktop pet profiles, appearances, growth stage mappings, proactive companion presets, file organizer rules/history ledger, and window preferences in Settings, and project active pets through the native desktop bridge or the in-page browser carrier. The Host `avenloPet` owner holds pet instances, appearances, growth mappings, and window preferences, while this package keeps form drafts, reminder scheduling, click-sound feedback, and transient connection state.
 
 ## Table of Contents
 
@@ -34,6 +34,13 @@ Settings edits keep their original revision until saved. If another change cause
 The manifest contains `id`, `version` and `actions`, whose entries contain `name`, `file` and `role` (`idle`, `action` or `speaking`). Include one idle action. File names must match the selected videos; the page uploads file contents, never a local filesystem root. The Host validates assets and budgets. Users are responsible for the rights to their selected media.
 
 Appearance imports and growth stage application prepare a hidden candidate. Native first-frame preparation precedes the Host commit; only a matching activation receipt then enables actions. Decode failure confirms failure to the Host without trying to discard a candidate already released by the native carrier. Save failure discards the prepared candidate and retains the last valid appearance. Action acceptance, actual playback and terminal receipts remain separate.
+
+### Proactive controls, file organizer UI, and client helpers
+
+- **`PetProactiveSection` (`src/client/PetProactiveSection.tsx`)**: Manages proactive chat toggles, the 4-tier vibe preset selector (`focus-silent`, `quiet-companion`, `normal-buddy`, `chatty-clingy`), L0 ambient sight, desktop watcher / edge-peek / window-supervisor switches, daily turn/token usage ledger, voice broadcast, automatic whisper intervals, and push-to-talk hotkey settings.
+- **`PetOrganizerLedgerSection` (`src/client/PetOrganizerLedgerSection.tsx`)**: Visual desktop file organizer history ledger supporting status (`all`, `moved`, `undone`) and search filtering plus per-entry reveal (`openOrganizedEntry`), refile (`refileOrganizedEntry`), and undo (`undoOrganizedEntry`).
+- **`PetOrganizerRulesSection` (`src/client/PetOrganizerRulesSection.tsx`)**: Custom organizer rules editor (exclusion patterns, extension overrides, keyword overrides up to 64 rules per collection with Windows-safe category validation) paired with a dry-run preview panel (`previewOrganizeFiles`, up to 200 candidate paths).
+- **Browser audio, reminder client, and balance formatting (`web-pet-voice-pack.ts`, `todo-reminder-client.ts`, `balance-display.ts`)**: `createWebPetVoicePackPlayer` plays a singleton inlined `click-duck.wav` (volume `0.5`, `100 ms` throttle) strictly on `'tap'` while leaving all other clip kinds silent so it never collides with live TTS speech. `todo-reminder-client.ts` (`createReminderTargets` and `TodoReminderClient` over `TodoReminderRunner`) tracks per-pet owner tokens, renderer generations, visibility, and sleep state to deliver due personal to-do reminders to awake pet windows or system notifications. `balance-display.ts` (`formatMoney`, `formatWallets`) formats wallet strings using string/BigInt arithmetic (zero floating-point drift) within a 256-character cap without cutting currency names or amounts.
 
 -----
 
@@ -85,7 +92,7 @@ Client form drafts and local carrier connection state leave model request prefix
 
 - Native window, transparency, focus, DPI, video, voice, model execution and installed resources require real-device verification; isolated fake tests do not establish those behaviors. The pet window itself has no microphone permission.
 
-Owner-resource, control-page, bridge and player tests use isolated inputs and fake native/video carriers. They do not prove actual Windows transparency, focus, DPI, decoding, audio, model execution or installed resources. Current run evidence and remaining acceptance work are indexed in the outer `EXECPLAN.md`.
+Owner-resource, control-page, bridge and player tests use isolated inputs and fake native/video carriers. They do not prove actual Windows transparency, focus, DPI, decoding, audio, model execution or installed resources; those require real-device desktop acceptance.
 
 <a id="dev-note"></a>
 ### Dev Note

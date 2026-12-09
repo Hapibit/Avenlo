@@ -3,8 +3,8 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/avenlo/pet/README.md
 /:
-  en: de0e4beaf936b1ed
-  zh: 90a22c0285ffe33e
+  en: 9a2cbf6289fabe90
+  zh: 2fc31d9e68b346bf
 /deepseek-ai-dsh-avenlo-pet:
   en: c9ad56b9c3fde5a7
   zh: bb222c4dd0d7859c
@@ -21,8 +21,11 @@
   en: 0a58a2783de19be2
   zh: 8b33197430b74bb7
 /deepseek-ai-dsh-avenlo-pet/actions-and-lifecycle:
-  en: 59dcd845066913eb
-  zh: e5b5958d75104c52
+  en: 6b529cda0ea60178
+  zh: 9e4b708d6e6852c0
+/deepseek-ai-dsh-avenlo-pet/actions-and-lifecycle/file-organizer-desktop-watcher-and-proactive-schedulers:
+  en: 20c7dc8f8e3233db
+  zh: 1e01ade307bb1755
 /deepseek-ai-dsh-avenlo-pet/configuration:
   en: 11b967fd9a351be5
   zh: b6a4767c056f6a12

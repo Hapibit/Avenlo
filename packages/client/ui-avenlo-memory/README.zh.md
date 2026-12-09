@@ -1,5 +1,5 @@
 ---
-description: "Avenlo 记忆簿：范围化编辑、演化历史与搭子设置。"
+description: "Avenlo 记忆簿与搭子工作台：涵盖记忆健康审计、FSRS 学习复习、个人待办、备份导入导出、首页仪表盘、全局紧急静默开关与检索设置。"
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-从左侧栏打开「搭子」可编辑人设和成长，也可直接管理记忆。会话头部「记忆簿」展示当前范围记录。搭子服务不可用时仍可使用记忆。支持搜索、筛选、更正、忘记与审阅谨慎草稿，历史页分别展示变更和演化。设置页成长使用所选主会话，反馈原成长工具保存的条目。记忆回顾返回建议。
+从左侧栏打开「搭子」即可进入首页仪表盘（`CompanionLifeHero`）、编辑人设与特质、管理个人待办（`PersonalTodos`）、查看记忆健康审计（`MemoryHealthPanel`）、发起 FSRS-6 学习复习（`StudyReviewModal`）、导入导出备份（`memory-export.ts`）或触发静默开关（`PanicSwitch`），均无需选定会话。会话头部「记忆簿」提供按范围搜索、更正、忘记、草稿审阅与历史记录，「设置 → 记忆」（`MemorySettingsPage`）管理检索模式与云端授权；搭子服务不可用时记忆仍独立可用。
 
 ## 目录
 
@@ -34,6 +34,16 @@ kind: "package-reference"
 主面板通过已认证owner RPC管理，不需要Agent。普通记忆直接保存，敏感或受控变更展示Host生成的精确预览，只提交一次性计划ID。保存人设展示新旧值，Store锁内重验原基础设定。成功、取消、失败分别反馈，不发送模型prompt或增加模型调用。会话快捷入口保留原Agent查找与官方问答路径。
 
 现状、历史、演化分别分页，每页最多20条，各自夹到自身页数；切换历史页不改变现状页。草稿每页8条，近期沿用 Host 界限。操作失败保留原显示并给出可重试错误；谨慎写入明确反馈已留草稿。成长与谨慎总开关只归用户入口，不暴露为模型工具。
+
+### 健康审计、学习复习、迁移备份与全局控制
+
+- **`CompanionLifeHero`**：搭子首屏实时仪表盘，展示身份与体征储备、4 档相处氛围预设（`focus-silent`、`quiet-companion`、`normal-buddy`、`chatty-clingy`）、与讲解卡片双向联动的 `teachingStyle` 教学风格切换（`COMPANION_TEACHING_STYLE_CHANGED_EVENT`）、可折叠成长详情、每日简报/思绪摘要与快捷身体互动。
+- **`MemoryHealthPanel`**：记忆健康与 Auto-Dream 2.0 面板，呈现 0–100 健康圆环与评级、指标账本、重复聚类及幂等合并草稿暂存（`onStageHygiene`）、同槽/极性冲突的保留新值处理、抗腐化候选、第三层主题筛选桶，以及低可靠度程序性记忆（`flakyProcedures`）的一键复核入口。
+- **`StudyReviewModal`**：FSRS-6 主动回忆自测弹窗，逐条展示待复习学习条目，先隐藏答案待主动揭晓后再记录 4 档评分（`1` Again、`2` Hard、`3` Good、`4` Easy）并提示掌握晋升。
+- **`PersonalTodos`**：与桌宠 Host（`avenloPetTodos`）共享同一数据源的个人待办面板（遵循 `TODO_TEXT_MAX` 长度限制），支持新建、到期时间与逾期标签、基于乐观锁版本的行内编辑、完成勾选及确认删除。
+- **迁移与导出（`memory-export.ts`、`companion-card.ts`、`companion-diary-export.ts`）**：纯前端长期记忆 Markdown 与 schema-v1 JSON 备份导入导出（`exportMemoriesToJson`、`parseMemoryBackupJson`、`deduplicateImportedMemories`，受 `256 KB` / `200` 条 / 单条 `4096` UTF-8 字节上限保护）、可分享搭子人设卡（`.avenlo-companion.json`，`64 KB` 上限，仅含身份与 `CompanionStyle`，严格排除私人记忆、心情、生理与日记），以及搭子日记/复盘/约定/里程碑 Markdown 手账导出（`exportCompanionJournalToMarkdown`）。
+- **`PanicSwitch`**：全局静默协调器（`createPanicController`）与底栏开关，联动搭子静默、挂断实时通话、全局撤销电脑观察授权与桌宠瞬态隐藏（`PANIC_TOGGLE_EVENT = 'avenlo:panic-toggle'`、`PANIC_HIDE_PET_EVENT = 'avenlo:panic-hide-pet'`，不改写 `pet.json` 持久开关），失败时展示可重试持久告警。
+- **`MemorySettingsPage`**：系统设置页（`settings.section`），配置长期记忆检索模式（`lexical`、`local`、`bailian`、`remote`）、`recallStrategy`（`model-first`、`embedding-only`、`lexical`）、分域云端授权、存储目录复制与按需向量预热（`warmVectors`）。
 
 -----
 
@@ -92,7 +102,7 @@ MemoryEntry 使用框架提供的 resource/locale hooks 和普通回调。更正
 <a id="known-limitations-and-deferred-work"></a>
 
 - 记忆的有限resource仍需重开或刷新；“她”页签订阅同一Host的提交，换月和卸载撤回流。跨进程热更新未提供，不擦除历史Session或已发送的远端上下文。
-- 语义检索、语音、图、观察及桌宠UI不属于本包。全局管理可保留原范围或确认升为global，选择另一个具体工作区/会话仍走上下文快捷入口。
+- 语音、图、观察及桌宠UI归属各自独立包（`MemorySettingsPage` 仅负责记忆检索模式与云端授权配置）。全局管理可保留原范围或确认升为global，选择另一个具体工作区/会话仍走上下文快捷入口。
 - 组件/resource/Host 测试不同于真实浏览器、设备和安装包验收。
 
 <a id="dev-note"></a>

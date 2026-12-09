@@ -3,11 +3,11 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write docs/user/guide/index.md
 /use-the-web-ui:
-  en: 0c95e166d018a6e9
-  zh: ffb65573f7af49e7
+  en: 4d3b57bcd3ee47c1
+  zh: 4d46a732d9188404
 /use-the-web-ui/configure-a-model:
-  en: 017967a6f7c60eeb
-  zh: 190c812bd8d8a338
+  en: 0cbcfd047a625382
+  zh: 94b20aa7147c875f
 /use-the-web-ui/choose-a-workspace:
   en: ed78cd0a583896ae
   zh: d713d7a4b5f34e42

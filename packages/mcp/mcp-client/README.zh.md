@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-`dsh-mcp-client` 让模型使用外部 MCP（Model Context Protocol）服务器的工具与资源。每台服务器配置一条记录；其工具使用 `mcp__github__create_issue` 这样的名称。默认不启用任何服务器。随附 profile 已提供[共享资源发现与读取](../mcp-resources/README.zh.md)。调用方作用域为空时，不添加 MCP 工具或提示词文本。服务器指令作为字面文本加入已记录的系统提示词；MCP 提示词模板不受支持。缓慢或崩溃的服务器可能延迟启动，或让调用失败直至恢复。
+`dsh-mcp-client` 让模型在控制提示词 token 开销的前提下使用外部 MCP（Model Context Protocol）服务器的工具与资源。每台服务器配置一条记录，工具使用如 `mcp__github__create_issue` 的名称。默认配置（`deferLoading: 'auto'`）下，工具数超过 8 个的服务器会把非固定工具延迟加载在本地 BM25 `search_tools`（`mcp__<serverName>__search_tools`）之后，并通过 `compactSchemas: true` 精简 JSON Schema、通过 `McpReadCache` 缓存短 TTL 的 `readOnlyHint: true` 只读调用、通过每世代 `McpResultStore` 与按需延迟注册的 `read_result` 工具承接超过 `maxResultChars` 的大输出。活跃连接会登记到根级 `McpRuntimeRegistry` 供界面检查与诊断。默认不启用任何服务器。随附 profile 已提供[共享资源发现与读取](../mcp-resources/README.zh.md)。服务器指令作为字面文本加入已记录的系统提示词；MCP 提示词模板不受支持。
 
 ## 目录
 
@@ -29,7 +29,7 @@ kind: "package-reference"
 
 ### 最小配置
 
-每台服务器添加一条配置项即可，无需其他内容。harness 启动后，服务器的工具会出现在模型的工具列表中。
+每台服务器添加一条配置项即可，无需其他内容。harness 启动后，工具数量不超过 `deferLoadingThreshold`（`8`）的服务器会立即暴露全部工具；更大的服务器默认（`deferLoading: 'auto'`）将工具标记为 `deferLoading: true` 并注册一个常驻的 `mcp__<serverName>__search_tools` BM25 搜索工具（`eagerTools` 中列出的原始工具名保持常驻）。
 
 ```yaml
 - id: mcp-github
@@ -65,6 +65,12 @@ kind: "package-reference"
 | `reconnect.initialDelayMs` | `500` | 首次重连延迟；每次连续失败尝试翻倍 |
 | `reconnect.maxDelayMs` | `30,000` | 退避上限；同时是重置尝试预算所需的正常运行时长 |
 | `reconnect.maxAttempts` | `10` | 每次中断内连续失败尝试次数上限，超出后放弃 |
+| `deferLoading` | `'auto'` | `'auto'` 在工具数超过 `deferLoadingThreshold` 时启用延迟加载；`true` 延迟除 `eagerTools` 外的全部工具；`false` 全部立即加载 |
+| `deferLoadingThreshold` | `8` | `deferLoading: 'auto'` 触发延迟加载的上游工具数阈值（整数 `>= 1`） |
+| `eagerTools` | `[]` | 即使启用延迟加载也保持立即暴露的上游原始工具名列表 |
+| `maxResultChars` | `65,536` | 执行确定性头尾截断并溢出存入 `McpResultStore` 前保留的最大模型可见文本字符数 |
+| `compactSchemas` | `true` | 通过 `compactToolInputSchema` 剔除非语义 JSON Schema 元数据噪声（`$schema`、`$id`、`$comment`、`examples`、空白 `description`、`deprecated: false` 及冗余属性 `title`） |
+| `readCacheTtlMs` | `15,000` | 通过 `McpReadCache` 对 `readOnlyHint: true` 工具进行短 TTL 缓存与在途请求合并的窗口（毫秒）；设为 `0` 禁用 |
 
 生成的[配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-mcp-client)是每个受支持字段的穷尽式真源。
 
@@ -80,7 +86,13 @@ kind: "package-reference"
 - SDK 负责发现分页及页数上限。发现失败会保留之前的工具；格式错误的游标链遵循 SDK 的处理行为。
 - 工具更新与已有工具名称冲突时，该更新会被整体拒绝——绝不会得到该服务器的部分工具集。
 
-### 调用工具与读取结果
+### 调用工具、延迟发现、结果溢出与只读缓存
+
+- **延迟加载与 BM25 `search_tools`（`src/tool-search.ts`）**：启用延迟加载（`deferLoading: true`，或 `'auto'` 且工具数超过 `deferLoadingThreshold`）时，非 `eagerTools` 的上游工具以 `deferLoading: true` 注册，并同步注册由 `McpToolSearchIndex` 驱动的常驻只读工具 `mcp__<serverName>__search_tools`（支持中英文分词、字段加权与精确名加权；若上游已提供 `search_tools` 则跳过）。命中结果返回工具名、描述与紧凑参数摘要，并自动将命中的延迟工具提升为活跃声明以便直接调用。
+- **Schema 精简（`src/schema-compact.ts`）**：默认启用（`compactSchemas: true`），`compactToolInputSchema` 剔除非语义元数据（`$schema`、`$id`、`$comment`、`examples`、空白 `description`、`deprecated: false` 与重复属性名的 `title`），同时完整保留 JSON Schema 结构与校验语义。
+- **结果截断与 `McpResultStore` + `read_result`（`src/result-store.ts`）**：当单次工具调用合并文本超过 `maxResultChars`（默认 `65,536`）时，桥接器将完整原始文本存入每世代有界 LRU `McpResultStore`（默认 32 条、400 万字符、15 分钟 TTL、SHA-256 内容去重），延迟注册 `mcp__<serverName>__read_result`，并在头尾截断提示中写入 `result_id` 与行数，供模型按字符／行分页或执行防 ReDoS 的大小写不敏感字面量 `query` 搜索。
+- **只读缓存（`src/read-cache.ts`）**：`readCacheTtlMs > 0`（默认 `15,000`）时，带 `readOnlyHint: true` 标注的工具共用 `McpReadCache`（规范化 JSON 键、有界 LRU、支持逐调用方 `AbortSignal` 隔离的在途请求合并、读写深拷贝、不缓存 `isError: true`）。同一服务器上的任意非只读调用都会立即清空缓存并推进失效 epoch，防止变更前的在途读取回写过期结果。
+- **运行时注册表（`src/registry.ts`）**：每个挂载的 `mcp-client` 实例都会在根级 `McpRuntimeRegistry`（`Symbol.for('dsh.mcp.registry')`）登记实时句柄，向 `ui-plugin-manager` 等管理面提供脱敏配置投影（`redactServerConfig`、`redactUrlCredentials`、`sanitizeMcpError`，绝不外泄环境变量或请求头值）、连接遥测与一键 `reconnect()`。
 
 模型调用 MCP 工具时，调用会以每次调用超时（默认 60 秒）发往远程服务器，并像其他工具调用一样可以取消。结果按块顺序以普通文本返回；资源链接以文本形式显示名称与 URI。如果服务器报告错误，调用会明确失败——模型不会看到虚假的成功。
 
@@ -114,10 +126,15 @@ kind: "package-reference"
 
 | 文件 | 职责 |
 |---|---|
-| [`src/index.ts`](src/index.ts) | 插件入口：`Config` schema、`serverName` 预留、激活等待 |
+| [`src/index.ts`](src/index.ts) | 插件入口：`Config` schema、`serverName` 预留、注册表登记、激活等待 |
 | [`src/connection.ts`](src/connection.ts) | 连接监督器：客户端世代、重连策略、尝试预算、dispose（资源释放） |
+| [`src/registry.ts`](src/registry.ts) | 根级 `McpRuntimeRegistry`、密钥脱敏（`redactServerConfig`、`redactUrlCredentials`）与 `sanitizeMcpError` |
 | [`src/server-context.ts`](src/server-context.ts) | 资源提供方注册与字面服务器指令 |
-| [`src/tools.ts`](src/tools.ts) | 工具桥接：发现、命名、注册交换、执行、图片投影 |
+| [`src/tools.ts`](src/tools.ts) | 工具桥接：发现、命名、延迟／常驻注册交换、执行、溢出与只读缓存接入、图片投影 |
+| [`src/tool-search.ts`](src/tool-search.ts) | 纯本地 BM25 `McpToolSearchIndex`、合成 `search_tools` 定义与确定性头尾截断 |
+| [`src/result-store.ts`](src/result-store.ts) | 每世代有界 LRU `McpResultStore` 与延迟注册的 `read_result` 配套工具定义 |
+| [`src/schema-compact.ts`](src/schema-compact.ts) | 符合规范的 JSON Schema 精简（`compactToolInputSchema`），剔除非语义元数据噪声 |
+| [`src/read-cache.ts`](src/read-cache.ts) | 短 TTL `McpReadCache`，支持在途合并、逐调用方 `AbortSignal` 隔离与 epoch 失效 |
 | [`src/transport.ts`](src/transport.ts) | 传输工厂：带清洗环境的 stdio spawn、Streamable HTTP |
 
 导出的 `createMcpToolDefinition(ctx, options)` 将上游工具 schema 和原始结果回调适配到相同的规范值、错误和持久化图像投影。每次回调都收到原样的 `ToolExecution`，包括其 Agent 和取消信号；SDK 的规范类型校验会在投影前检查返回结果。调用方负责注册、取消截止时间和提供方卸载。原生 Cua Driver 提供方使用此适配函数，无需打开 MCP 传输。
@@ -146,7 +163,6 @@ SDK 通过旧版通知或现代协议订阅接收工具列表变化。监督器�
 当包级约定不够用时阅读以下页面。它们从共享工具注册表逐步进入桥接的设计证据与可运行的示例配置。
 
 - [工具子系统参考](../../../docs/subsystems/tools.zh.md)——接收已桥接工具的 `ToolRuntime` 与 `ctx.tools.register()` 约定。
-- [历史MCP 客户端插件 Agent Note](../../../.agents/notes/archived/feature/2026-07-07-mcp-client-plugin.md)——命名不变式、发现与执行设计、备选方案与后果。
 - [规范工具输出约定 reference](../../core/tools/README.zh.md)——MCP 结果如何映射进规范工具输出约定。
 - [第三方记忆 MCP 指南](../../../docs/user/guide/mcp-memory.zh.md)——使用本包的三份记忆服务器 overlay。
 - [生成配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-mcp-client)——每个受支持配置字段及其源声明。
@@ -160,11 +176,11 @@ SDK 通过旧版通知或现代协议订阅接收工具列表变化。监督器�
 
 #### 模型看到什么
 
-发现成功后，SDK 接受的 MCP 工具以原生工具名称 `mcp__<serverName>__<rawName>`（或其确定性规范化形式）出现，携带服务器描述和输入 schema。重新同步会替换注册代；释放或重连预算耗尽会移除工具。未声明 tools 能力的服务器以空工具集连接。
+发现成功后，SDK 接受的 MCP 工具以确定性名称 `mcp__<serverName>__<rawName>` 注册（`compactSchemas: true` 时自动精简输入 schema）。未激活延迟加载时（`deferLoading: false`，或 `'auto'` 且工具数不超过 `deferLoadingThreshold`），所有工具直接出现在模型的工具列表中；激活延迟加载时，初始仅暴露 `eagerTools` 与合成的 `mcp__<serverName>__search_tools`，延迟工具在被 `search_tools` 命中并提升后才进入活跃工具声明。任一调用的文本超过 `maxResultChars` 时，模型看到带 `result_id` 的头尾截断结果及按需延迟注册的 `mcp__<serverName>__read_result`。重新同步会替换注册代并清理对应世代的溢出存储与缓存；释放或重连预算耗尽会移除工具。
 
 #### Token 影响
 
-工具注册期间，工具描述与输入 schema 会进入每次请求；重新同步会替换而非累积 schema，服务器限定名称也会为每个工具定义和调用增加 token。已配置客户端还会启用[共享资源工具与服务器名称提示词](../mcp-resources/README.zh.md#model-experience)。
+延迟加载避免在大型 MCP 服务器启动时一次性支付全量输入 schema token（仅 `eagerTools` 与 `search_tools` 进入初始请求，直到按需提升具体工具），`compactSchemas` 剔除已注册 schema 中的非语义元数据，`maxResultChars` 约束超大输出并允许通过 `read_result` 按需分页读取。已配置客户端还会启用[共享资源工具与服务器名称提示词](../mcp-resources/README.zh.md#model-experience)。
 
 #### KV Cache 影响
 

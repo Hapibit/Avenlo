@@ -1,5 +1,5 @@
 ---
-description: "Avenlo 会话头部和系统设置中的工作区知识库控制。"
+description: "Avenlo 工作区知识库前端控件：覆盖默认 RAGLite 多资料库、OCR/精排/嵌入设置、会话引文预览与可选 Codfish/RAGFlow。"
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-本插件在会话顶栏和系统设置连接工作区知识服务。默认 RAGFlow 页面管理服务地址、专属私有数据集、上传和解析进度，以及试检索。Codfish 兼容后端保留本机和百炼向量设置。[Host 设置](../../avenlo/knowledge/README.zh.md#workspace-scoping-caching-and-self-healing)
+本插件在会话顶栏、完成回答的引文栏和系统设置中连接工作区知识服务。默认的本地 **RAGLite** 设置界面支持独立命名资料库与工作区多库挂载、拖拽上传与版本更新/吊销、本地扫描 PDF OCR 诊断、可选交叉编码器精排、本地/百炼嵌入发现与连通性自检、试检索及已核实物理页 PDF 预览。可选 **Codfish** 保留全目录索引与本地/百炼词向量设置，可选纯远端 **RAGFlow** 管理外部服务地址、私有数据集、文档上传、解析进度和试检索。[Host 设置](../../avenlo/knowledge/README.zh.md#workspace-scoping-caching-and-self-healing)
 
 ## 目录
 
@@ -29,11 +29,16 @@ kind: "package-reference"
 <a id="workspace-settings"></a>
 ## 工作区设置
 
-在「设置 → 知识库」中，默认本地后端提供工作区状态查看、手动同步、试检索以及本机或百炼词向量配置。
+在「设置 → 知识库」（`KnowledgeSettingsPage`）中，默认 RAGLite 后端按功能拆分为以下模块：
 
-当显式挂载可选的 RAGFlow 连接器时，拥有者可填写外部 RAGFlow 服务地址与访问密钥并创建或绑定私有数据集（内置本机多容器 Docker 编排已移除）。
+- **`KnowledgeLibraryManager`**：管理独立命名的 RAGLite 资料库（新建、重命名、删除、切换），并为当前工作区绑定 0..N 个资料库及指定默认写入库。
+- **`KnowledgeUpload` 与 `KnowledgeFileActions`**：支持选文件与拖拽上传、逐文件状态回执、同名冲突覆写确认及可重试错误恢复；文件行的「更新版本」校验同名替换并核对观测到的 SHA-256 与 `revisionId`，经确认的「移除」会吊销原件及全部历史版本。
+- **`KnowledgeEmbeddingSettings`**：配置 `lexical`、`local`（支持经 `discoverLocalEmbeddings` 探测 Ollama、LM Studio 与 OpenAI 兼容服务）和 `bailian` 模式，提供工作区显式授权与实时 `testEmbeddingConnection` 连通性测试。
+- **`KnowledgeRerankSettings`**：配置可选交叉编码器精排（`off`、`local`、`bailian`）及按工作区隔离的百炼精排授权。
+- **`KnowledgeOcrSettings`**：配置自定义 `localPdfOcr` 运行时与 PP-OCRv5 模型目录，提供保存前环境诊断（`inspectOcr`）与桌面内置运行时可用性检测（`fetchOcrStatus`）。
+- **`KnowledgeIndexSearch` 与 `KnowledgeCitations`**：支持按路径前缀和文件格式（`pdf`、`docx`、`pptx`、`xlsx`、`csv`、`tsv`、`text`）筛选的试检索、检索/精排诊断、高亮摘要及已核实 PDF 页码按钮；`KnowledgeTurnCitations` 挂载于 `conversation.chat.turnTail`，在完成回答下方展示最多 20 条经 Host 核实的 PDF 引文，通过 `documentPreviews.renderPdfOriginalPage` 打开对应物理页并支持向输入框预填追问草稿。
 
-启用 RAGLite 后，PDF 条目的「更新版本」接收同名 PDF，并核对条目显示的版本标识和 SHA。「移除」经确认后撤销原件及其历史版本。试检索和原会话只为 Host 已回读核实的 PDF 来源显示页码按钮。预览通过鉴权的 Host 按工作区、路径、版本标识和 SHA 加载原件，并渲染引用所在的物理页。
+当显式挂载可选的纯远端 RAGFlow 连接器时，`RagflowSettings` 支持填写外部 RAGFlow 服务地址与访问密钥并创建或绑定私有数据集（内置本机多容器 Docker 编排已移除）。
 
 -----
 
@@ -48,7 +53,7 @@ kind: "package-reference"
 
 #### Token 影响
 
-查看状态和刷新文件列表通过拥有者专用的 Remote 完成。试检索可能调用 RAGFlow 服务配置的向量或重排模型。
+查看状态和刷新文件列表通过拥有者专用的 Remote 完成。试检索按当前启用后端的检索模式执行（默认 RAGLite 下的本地 FTS5/向量/精排或授权百炼嵌入与精排，或显式挂载时的外部 RAGFlow 服务）。
 
 #### KV Cache 影响
 
@@ -58,8 +63,8 @@ kind: "package-reference"
 
 <a id="known-limitations-and-deferred-work"></a>
 
-- PDF 页码取决于 RAGFlow 返回的位置。文档和片段 ID 的访问范围限定在绑定的工作区。
-- 自管服务需要由管理员先初始化并配置模型提供方，随后才能运行向量任务。
+- 默认 RAGLite 下的 PDF 引文按工作区/资料库、路径、SHA-256 与 `revisionId` 本地核验不可变原件；仅当显式挂载可选纯远端 RAGFlow 后端时，PDF 页码取决于外部 RAGFlow 返回的位置且需先由管理员初始化其模型提供方。
+- 纯图片扫描 PDF 页依赖随桌面包内置的 OCR 运行时，或通过 `KnowledgeOcrSettings` 核验有效的自定义 `localPdfOcr` 目录。
 
 <a id="dev-note"></a>
 ### 开发备注

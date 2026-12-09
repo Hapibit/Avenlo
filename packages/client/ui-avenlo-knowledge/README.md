@@ -1,5 +1,5 @@
 ---
-description: "Avenlo workspace knowledge controls in the Session header and system settings."
+description: "Avenlo workspace knowledge controls in the Session header, chat citations, and system settings for default RAGLite multi-library, OCR/rerank/embedding, and optional Codfish/RAGFlow."
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-The Session header and system settings connect to the workspace knowledge service. The default RAGFlow page manages the service URL, private dataset, document uploads, parsing status and trial retrieval. An explicitly selected Codfish backend retains local and Alibaba embedding settings. [Host settings](../../avenlo/knowledge/README.md#workspace-scoping-caching-and-self-healing)
+The Session header, completed-turn citation bar, and system settings connect to the workspace knowledge service. The default local **RAGLite** settings surface manages standalone named libraries and workspace multi-library bindings, drag-and-drop uploads with version update/revocation, local scanned PDF OCR diagnostics, optional cross-encoder reranking, local/Bailian embedding discovery and connection probing, trial search, and verified physical-page PDF preview. Optional **Codfish** retains full-directory indexing with local/Bailian embedding settings, while optional remote-only **RAGFlow** manages an external service URL, private dataset, uploads, parsing status, and trial retrieval. [Host settings](../../avenlo/knowledge/README.md#workspace-scoping-caching-and-self-healing)
 
 ## Table of Contents
 
@@ -29,11 +29,16 @@ The Session header uses the generated `remote.avenloKnowledge` contribution. It 
 <a id="workspace-settings"></a>
 ## Workspace settings
 
-In Settings → Knowledge Base, the default local backend exposes workspace status, manual synchronization, trial search, and local or Alibaba Bailian embedding configuration.
+In Settings → Knowledge Base (`KnowledgeSettingsPage`), the default RAGLite backend organizes controls into dedicated modules:
 
-When the optional RAGFlow connector is mounted, owners can enter an external RAGFlow URL and access key to create or bind a private dataset (built-in local Docker service orchestration has been removed).
+- **`KnowledgeLibraryManager`**: Manages standalone named RAGLite libraries (create, rename, delete, select) and binds 0..N libraries to the active workspace with a designated default target library.
+- **`KnowledgeUpload` & `KnowledgeFileActions`**: Handles explicit file selection and drag-and-drop uploads with per-file status feedback, name-conflict overwrite confirmation, and retryable error recovery; per-row **Update version** validates same-name replacements against observed SHA-256 and `revisionId`, while confirmed **Remove** revokes the original and all retained historical revisions.
+- **`KnowledgeEmbeddingSettings`**: Configures `lexical`, `local` (with `discoverLocalEmbeddings` across Ollama, LM Studio, and OpenAI-compatible runtimes), and `bailian` modes with explicit workspace authorization and live `testEmbeddingConnection` probing.
+- **`KnowledgeRerankSettings`**: Configures optional cross-encoder reranking (`off`, `local`, `bailian`) with isolated per-workspace Bailian rerank authorization.
+- **`KnowledgeOcrSettings`**: Configures custom `localPdfOcr` runtime and PP-OCRv5 model directories with pre-save diagnostics (`inspectOcr`) and bundled desktop runtime status detection (`fetchOcrStatus`).
+- **`KnowledgeIndexSearch` & `KnowledgeCitations`**: Runs trial retrieval with path-prefix and file-format filters (`pdf`, `docx`, `pptx`, `xlsx`, `csv`, `tsv`, `text`), retrieval/rerank diagnostics, highlighted excerpts, and verified PDF page buttons; `KnowledgeTurnCitations` mounts on `conversation.chat.turnTail` to render up to 20 Host-verified PDF citations below completed answers, opening exact physical pages via `documentPreviews.renderPdfOriginalPage` with optional composer follow-up draft prefill.
 
-With RAGLite active, the PDF row’s **Update version** action accepts a same-name PDF and checks the displayed revision ID and SHA. **Remove** asks for confirmation before revoking the original and every retained version. Trial search and the original Session show page buttons only for PDF sources the Host verified by reading the original. The preview loads the exact workspace, path, revision and SHA through the authenticated Host and renders the cited physical page.
+When the optional remote-only RAGFlow connector is mounted, `RagflowSettings` accepts an external RAGFlow URL and access key to create or bind a private dataset (built-in local Docker service orchestration has been removed).
 
 -----
 
@@ -48,7 +53,7 @@ Nothing: this client UI package registers no model tools, system-prompt sections
 
 #### Token effect
 
-Reading status and refreshing the document list use the owner-only Remote outside the Session model. Trial retrieval can use the embedding or reranking model configured on the RAGFlow service.
+Reading status and refreshing the document list use the owner-only Remote outside the Session model. Trial retrieval uses the active backend's configured retrieval mode (local FTS5/vector/rerank or authorized Bailian embedding/rerank under default RAGLite, or the external RAGFlow service when optionally mounted).
 
 #### KV Cache effect
 
@@ -58,8 +63,8 @@ None: viewing or refreshing workspace index status in the header never alters Se
 
 <a id="known-limitations-and-deferred-work"></a>
 
-- PDF page references depend on the positions returned by RAGFlow. Documents and chunk identities are scoped to the bound workspace.
-- The deployment operator initializes the RAGFlow service and configures its model provider before an embedding job can run.
+- Under default RAGLite, PDF citations verify immutable originals by workspace/library, path, SHA-256, and `revisionId`; when the optional remote-only RAGFlow backend is mounted, PDF page references depend on the positions returned by the external RAGFlow service and require its operator to initialize model providers before running embedding jobs.
+- Image-only scanned PDF pages rely on the bundled desktop OCR runtime or valid custom `localPdfOcr` directories verified through `KnowledgeOcrSettings`.
 
 <a id="dev-note"></a>
 ### Dev Note

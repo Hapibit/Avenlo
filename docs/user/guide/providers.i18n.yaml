@@ -3,11 +3,14 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write docs/user/guide/providers.md
 /configure-models:
-  en: b1631dcf25e805a1
-  zh: 8ded02e2ae87f00b
+  en: 47299996f8047c25
+  zh: f2db9b87a13074e8
 /configure-models/configure-deepseek:
   en: 44852da64a6a39ec
   zh: 4c280e428f0fec08
+/configure-models/preconfigured-aliyun-bailian:
+  en: 802e2b66f7d9bfee
+  zh: 9650aa503d37ea0e
 /configure-models/add-a-third-party-provider:
   en: f6fb44a85dc5e4dd
   zh: 2b86ea4492c32ed7
@@ -27,8 +30,8 @@
   en: 75350cb615da03a4
   zh: 6f8b3510085e4ac4
 /configure-models/advanced-configuration/deepseek-account-models:
-  en: fc09d02a89b211a7
-  zh: e0f23a8912a24178
+  en: 633f7d7335822456
+  zh: df0b1e3f91c537d0
 /configure-models/advanced-configuration/reasoning-effort:
   en: f2ffb493997dcc72
   zh: dee9238f072e53ad

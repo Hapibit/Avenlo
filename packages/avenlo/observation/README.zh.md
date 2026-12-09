@@ -1,5 +1,5 @@
 ---
-description: "Avenlo 电脑界面观察插件，支持只读观察与键鼠控制分级确认、win32 真实截图采集及会话级插件状态投影。"
+description: "Avenlo 电脑界面观察插件，支持观察/控制分级确认、L0 环境节奏感知、UI Automation 快照、常驻 Win32 PowerShell 宿主与 9 项设置/撤权 Remote。"
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-`@deepseek-ai/dsh-avenlo-observation` 为根会话逻辑模型提供只读桌面观察工具（`avenlo_observe_windows`、`avenlo_observe_screen`）、显式撤权清理工具（`avenlo_observe_clear`）、在后端提供 `performAction` 时挂载的独立审批桌面输入工具（`avenlo_observe_act`），以及面向会话头部安全胶囊的 `avenloObservation` Remote 服务（`status`、`watch`、`revoke`）。每个运行中的根 Session 在 `ctx.pluginState` 中注册独立的 `avenlo-observation` 会话域（硬上限 8192 UTF-8 字节）；委托子任务不注册任何 `avenlo_observe_*` 工具。
+`@deepseek-ai/dsh-avenlo-observation` 为根会话提供只读桌面观察工具（`avenlo_observe_windows`、`avenlo_observe_screen`）、撤权工具（`avenlo_observe_clear`）、独立审批的桌面控制工具（`avenlo_observe_act`，含 UIA 语义 `invoke_element` 与动作后校验）、L0 环境脉冲（`avenloDesktopPulse`）、持久化设置（`ObservationSettingsStore`）及 9 项拥有者专属 `avenloObservation` Remote。每个活跃根 Session 维护上限 8192 UTF-8 字节的 `avenlo-observation` 状态域；子任务不挂载这些工具，且全部 4 项工具均支持经可选 `ctx.avenloToolDeferral` 延迟加载。
 
 ## 目录
 
@@ -27,20 +27,24 @@ kind: "package-reference"
 权限按根 `SessionId` 与规范化目标经 `ctx.userQuestions` 分级管理。已有的 `screen` 只覆盖主屏幕。指定 `screen:all` 可观察 Windows 桌面的所有屏幕，指定 `screen:N` 可观察设备名为 `DISPLAYN` 的屏幕。这些范围需要分别授予只读权限。
 
 - 第一级（`observe`）覆盖只读窗口列表、界面摘要读取与可选 PNG 截图保存，用户可选择本会话只读观察、仅允许这一次或拒绝。
-- 第二级（`control`）覆盖 `click`、`type_text`、`press_key` 输入操作，必须弹出独立的风险确认提示，明确告知本次授权涉及键鼠输入控制。
+- 第二级（`control`）覆盖 `click`、`double_click`、`scroll`、`type_text`、`press_key`、`hotkey` 与 UIA 语义控件触发 `invoke_element`，必须弹出独立的风险确认提示，且严格限定在主屏幕（`screen`）或具体窗口目标内（`screen:all` 与 `screen:N` 仅限只读 `observe`）。
 - 拥有 `observe` 权限绝不自动授权 `control`。`performControlAction` 在发起确认前记录 `states.generation(sessionId)` 与 `consent.controlGeneration(sessionId)`，并在 `authorize` 返回后结合 `!signal.aborted` 再次校验，确保等待确认期间发生的撤权能够阻断输入执行。
 - 当会话轮次被中止（`turn/end` 且 `reason.kind === 'aborted'`）时，自动收回该会话的高危 `control` 临时授权，同时保留只读 `observe` 授权。
 
-每次成功的只读观察都会向所属会话的 `avenlo-observation` 状态域写入 `{ observedAt, target, windows?, activeWindow?, elementsSummary?, screenshotAttachmentId?, epistemicNote }`。调用 `avenlo_observe_clear`、点击前端「停止」触发 `ObservationUiRemote.revoke`、销毁 Agent 或卸载插件，都会清理投影状态并撤销全部授权。
+每次成功的只读观察都会向所属会话的 `avenlo-observation` 状态域写入 `{ observedAt, target, windows?, activeWindow?, elementsSummary?, screenshotAttachmentId?, epistemicNote }`。调用 `avenlo_observe_clear`、触发 `ObservationUiRemote.revoke` / `revokeAllGlobal` / `revokeAll`、销毁 Agent 或卸载插件，都会清理投影状态并撤销授权。
+
+全局二级控制与 L0 环境感知开关由 `ObservationSettingsStore`（`src/settings-store.ts`）以 `0o600` 临时文件 + 原子重命名（含 Windows 短暂重命名冲突退避重试）持久化至 `$DSH_HOME/avenlo/observation/settings.json`（`{ format: 1, enableControl, ambientEnabled }`）。仅限拥有者的 `avenloObservation` Remote（`src/remote.ts` 中的 `ObservationUiRemote`）完整提供 9 个 RPC：`status` 与 `watch`（单会话状态及实时流）、`getSettings` 与 `watchSettings`（全局设置与活跃观察/控制会话计数）、`setControlEnabled`（热开关 `avenlo_observe_act`，关闭时立即同步撤销全部会话的二级 `control` 授权）、`setAmbientEnabled`（开关 L0 环境感知并在关闭时清空看屏帧缓冲）、`revoke`（单会话撤权），以及 `revokeAllGlobal` / `revokeAll`（跨全部会话的全局一键撤权，同步清空所有 `pluginState` 域与内存关键帧）。
+
+`ctx.avenloDesktopPulse`（`src/ambient-sense.ts` 中的 `AmbientSenseMonitor`）提供隐私优先的 L0 零 Token 前台节奏感知（默认 20 秒轮询，绝不安装全局系统输入钩子、不落盘、不保留私密窗口原标题，内置密码库/会议/游戏/编码/终端分类，响应 `'avenlo/silent-changed'` 暂停并在 `'avenlo/panic-silent'` 下于 `<10 ms` 内急停），并在一级授权下维护 `64x36` 灰度 MAD 像素差分 2 帧易失内存环形缓冲（`WATCH_DIFF_POLL_MS = 2000`，静止 `< 6%`、捕获 `>= 12%`、支持自适应退避）。
 
 <a id="backend-seam-and-windows-png-capture"></a>
 ## 后端接口与 Windows PNG 截图
 
 宿主组合可通过提供 `ctx.avenloObservationBackend`（实现 `ObservationBackend`）接入自定义窗口读取、截图或键鼠驱动。未外部注册时，插件默认挂载 `createLocalObservationBackend`：
 
-- 在 `win32` 上，`listWindows` 以无配置文件、非交互方式运行只读 PowerShell 查询可见 `MainWindowTitle` 列表（`windowListLimit` 默认 30，`commandTimeoutMs` 默认 5000 ms）；非 `win32` 环境在无外部提供方时返回 `[]`。
-- 在 `win32` 上，只读后端按各屏幕的 DPI 和有符号桌面坐标采集。窗口截图使用 `PrintWindow`，并在 DWM 提供可见边界时裁去不可见边框。截图失败时仅返回匹配窗口的元数据和原因。PNG 宽高上限为 4096 px，采集子进程默认超时为 8000 ms，成功后可经 `ctx.attachments` 保存图像。
-- `performAction` 仅在已挂载支持输入控制的后端时委托执行，否则抛出结构化的 `ACTION_DRIVER_UNAVAILABLE` 错误。
+- 在 `win32` 上，`PersistentPowerShellHost`（`src/backend-win32-exec.ts`）维护常驻 NDJSON PowerShell 子进程（支持 `windows`、`screen`、`uia`、`act`、`sense`、`watch_thumb` 与 `focus_probe` 指令，空闲 `DEFAULT_PERSISTENT_IDLE_MS = 60000` 自动回收，单行 stdout 上限 16 MiB，具备逐请求超时与中止隔离），使 `listWindows`（`windowListLimit` 默认 30，`commandTimeoutMs` 默认 5000 ms）、按屏 DPI 感知与 `PrintWindow` + DWM 裁边 PNG 截图（宽高上限 4096 px，默认超时 8000 ms，经 `ctx.attachments` 落盘）、UI Automation 树读取以及动作后 `postActionDiff` 闭环校验（灰度 MAD 差分结合焦点控件探针）无需反复冷启动进程；非 `win32` 环境在无外部提供方时 `listWindows` 返回 `[]`。
+- `UiTreeSnapshot`（`src/types.ts`，`op: 'uia'`）限定在单个已授权窗口内采集有界 UI Automation 控件树（物理 `'screen'` 坐标下的 `UiElementNode[]`，具备深度、访问节点数、元素数与超时硬顶，输出 120 字符以内的 `automationId` 与白名单 `patterns`，名称/值经敏感凭据脱敏，密码框标记 `isPassword: true` 且绝不读取 `value`、并被 `invoke_element` 跳过）。
+- `performAction` 仅在全局 `enableControl` 与二级授权均生效时执行 Win32 坐标/UIA `invoke_element` 控制（并对返回回执中的敏感凭据字段脱敏）或委托外部后端，否则抛出结构化的 `ACTION_DRIVER_UNAVAILABLE` 错误。
 
 -----
 
@@ -65,7 +69,7 @@ kind: "package-reference"
 
 <a id="known-limitations-and-deferred-work"></a>
 
-- **Read-only default driver for input actions** — 默认本地后端支持窗口枚举与 `win32` 真实 PNG 截图采集，在未挂载外部 `avenloObservationBackend` 驱动时不注入鼠标或键盘事件。
+- **Platform and opt-in input control boundaries** — 内置输入控制（键鼠与 UIA `invoke_element`）在 `win32` 平台且全局开启 `enableControl` 与二级授权时可用；非 Windows 宿主在未挂载外部 `avenloObservationBackend` 驱动时保持只读。
 - **In-memory session grants** — 会话级授权仅保存在当前运行中根 Session 的宿主内存内，执行 `avenlo_observe_clear`、前端一键停止撤权、销毁 Agent 或重启宿主后均会清空（`control` 授权在轮次中止时也会自动收回）。
 - **Point-in-time snapshots** — 单次观察快照仅反映 `observedAt` 时刻的可见窗口或屏幕截图；桌面后续变化需重新调用 `avenlo_observe_windows` 或 `avenlo_observe_screen` 刷新。
 

@@ -12,11 +12,11 @@ Avenlo 产品包通过一份生成的 Cordis 参考暴露各自的 Host 服务�
 - [实践](../../packages/avenlo/practice/README.zh.md)
 - [实时语音](../../packages/avenlo/voice/README.zh.md)
 
-未在本页生成条目的同级 Host 包各自在 README 中维护约定：[图](../../packages/avenlo/graph/README.zh.md)与[交互式讲解](../../packages/avenlo/explain/README.zh.md)。
+未在本页生成条目的同级 Host 包各自在 README 中维护约定：[图](../../packages/avenlo/graph/README.zh.md)（提供 `avenlo_graph_read`、`avenlo_graph_write`、支持 1–100 步结构化增量补丁的 `avenlo_graph_patch`、只读节点资料读取工具 `avenlo_graph_read_material`，以及面向拥有者的 `ctx.avenloGraphUi` Remote）与[交互式讲解](../../packages/avenlo/explain/README.zh.md)。
 
 ## `KnowledgeFilePage`
 
-`workspaceFiles` 接受 1 到 100 的分页大小，从已登记工作区的已提交索引读取明细。`total` 统计已知路径，包括超限文件。`offset` 从零开始，`items` 按路径升序提供文件元数据。
+`workspaceFiles` 接受 1 到 100 的分页大小，从已登记工作区的已提交索引读取明细。`total` 统计已知路径，包括超限文件。`offset` 从零开始，`items` 在本地索引中按路径升序提供文件元数据，在 RAGFlow 数据集中则按服务端返回顺序提供。
 
 `undocumentedOversizedCount` 记录没有保留文件路径的旧扫描计数，可能与后来局部扫描发现的文件重叠。每条明细提供提取或超限状态，也可包含 PDF 中无法提取正文的页码。页码从 1 开始。
 
@@ -539,6 +539,22 @@ Exposes index inspection and synchronization to the owner through Session and wo
 @Remote async ragflowRuntimeStop(signal: AbortSignal): Promise<RagflowRuntimeStatus>
 
 /**
+ * Probe loopback Ollama and LM Studio endpoints for ready local embedding models.
+ * @param signal - Request cancellation signal.
+ * @returns Per-target probe outcomes in default target order.
+ */
+@Remote async discoverLocalEmbeddings(signal: AbortSignal): Promise<readonly LocalEmbeddingProbeOutcome[]>
+
+/**
+ * Test connectivity and vector dimensions for a local loopback or remote HTTPS embedding endpoint.
+ * Automatically resolves stored Bailian credentials when testing an official DashScope HTTPS host without an explicit key.
+ * @param request - Target provider hint, endpoint URL, model identifier, and optional API key.
+ * @param signal - Request cancellation signal.
+ * @returns Discriminated probe result with dimensions and latency, or a secret-redacted error message.
+ */
+@Remote async testEmbeddingConnection( request: EmbeddingProbeRequest, signal: AbortSignal, ): Promise<EmbeddingProbeResult>
+
+/**
  * Read the effective source (`custom`, `bundled`, or `none`) and built-in desktop availability
  * of local CPU PP-OCRv5 runtime and model directories.
  * @param signal - Request cancellation signal.
@@ -655,6 +671,16 @@ Exposes index inspection and synchronization to the owner through Session and wo
 async importLocalFileForSession( sessionId: string, filePath: string, name: string, signal: AbortSignal, ): Promise<KnowledgeUploadResult>
 
 /**
+ * Read a bounded knowledge-base passage for a Host sibling plugin (e.g. `avenlo_graph_read_material` resolving `kb` sources).
+ * Attempts direct `store.read` by path/page/line first, falling back to a bounded index search when exact path lookup misses.
+ * @param sessionId - Live or historical root Session identifier.
+ * @param request - Target knowledge source coordinates (`path`, `label`, `page`, `line`, `maxChars`).
+ * @param signal - Optional cancellation signal.
+ * @returns Structured excerpt result with `found: true` and bounded content, or `found: false` when unavailable.
+ */
+async readSourceForSession( sessionId: string, request: { readonly path?: string readonly label?: string readonly page?: number readonly line?: number readonly maxChars?: number }, signal?: AbortSignal, ): Promise<{ readonly found: boolean readonly path?: string readonly content?: string readonly page?: number readonly startLine?: number readonly endLine?: number readonly section?: string readonly libraryName?: string readonly truncated?: boolean readonly reason?: string }>
+
+/**
  * List all standalone RAGLite libraries, automatically adopting any legacy workspace directories.
  * @param signal - Request cancellation signal.
  * @returns Sorted independent library summaries with attachment metadata.
@@ -769,6 +795,14 @@ Source: [`packages/avenlo/knowledge/src/remote.ts`](../../packages/avenlo/knowle
  * @returns 存在未巩固线索时返回 true。
  */
 hasUnconsolidatedCues(sessionId?: string): boolean
+
+/**
+ * 零模型调用检查当前记忆库是否存在可由 Auto-Dream 自动暂存合并草稿的重复聚类。
+ * 即使对话期间未产生被动线索（例如全部通过工具显式保存），仍可按需触发睡前整理。
+ * @param sessionId - 可选目标会话标识。
+ * @returns 存在待整理重复聚类且尚未积满 `dream-hygiene` 草稿时返回 true。
+ */
+needsHygieneConsolidation?(sessionId?: string): boolean
 
 /**
  * 在睡前日记完成后按每日最多一次的门控顺带巩固记忆线索。
@@ -1124,6 +1158,14 @@ Source: [`packages/avenlo/memory/src/types.ts`](../../packages/avenlo/memory/src
 @Remote listDueStudyReviews( agent: Agent, limit: number | undefined, signal: AbortSignal, ): Promise<{ readonly record: MemoryRecord; readonly urgency: number }[]>
 
 /**
+ * Owner 全局视角列出所有已到期或濒临遗忘的学习复习条目。
+ * @param limit - 最多返回的复习条目数，默认 10。
+ * @param signal - 请求取消信号。
+ * @returns 按紧急度排序的到期学习条目列表。
+ */
+@Remote listOwnerDueStudyReviews( limit: number | undefined, signal: AbortSignal, ): Promise<{ readonly record: MemoryRecord; readonly urgency: number }[]>
+
+/**
  * 按事务 ID 或出错版本 ID 执行前向版本级因果闭包外科回滚。
  * @param agent - 当前选中的活跃根 Agent。
  * @param targetTxIdOrRecordId - 目标事务 ID 或被污染的记忆版本 ID。
@@ -1156,6 +1198,22 @@ Source: [`packages/avenlo/memory/src/types.ts`](../../packages/avenlo/memory/src
 @Remote commitLocalCardEdits( diffs: MemoryCardEditDiff[], signal: AbortSignal, ): Promise<{ readonly updated: number; readonly deleted: number; readonly skipped: number }>
 
 /**
+ * 读取当前根会话待确认的新整理记忆建议数量与脱敏预览。
+ * @param agent - 当前选中的活跃根 Agent。
+ * @param signal - 请求取消信号。
+ * @returns 待处理数量与前 6 条预览文本。
+ */
+@Remote listPendingSubagentProposals( agent: Agent, signal: AbortSignal, ): Promise<{ readonly count: number; readonly previews: readonly { readonly id: string; readonly text: string }[] }>
+
+/**
+ * 忽略当前根会话待处理的记忆建议，不再弹出确认条。
+ * @param agent - 当前选中的活跃根 Agent。
+ * @param signal - 请求取消信号。
+ * @returns 本次忽略的条目数量。
+ */
+@Remote dismissSubagentProposals( agent: Agent, signal: AbortSignal, ): Promise<{ readonly dismissed: number }>
+
+/**
  * 手动结算当前根会话待处理的子代理提案箱 Outbox。
  * @param agent - 当前选中的活跃根 Agent。
  * @param signal - 请求取消信号。
@@ -1178,6 +1236,36 @@ Source: [`packages/avenlo/memory/src/types.ts`](../../packages/avenlo/memory/src
  * @returns 预热条数与是否跳过的状态。
  */
 @Remote warmVectors(signal: AbortSignal): Promise<{ readonly warmed: number; readonly skipped: boolean }>
+
+/**
+ * 会话侧只读记忆健康与抗腐化审计（零模型调用，仅审计当前会话可见范围）。
+ * @param agent - 当前选中的活跃根 Agent。
+ * @param signal - 请求取消信号。
+ * @returns 当前会话可见范围的记忆健康审计报告。
+ */
+@Remote async inspectHealth(agent: Agent, signal: AbortSignal): Promise<MemoryHealthReport>
+
+/**
+ * Owner 全局视角只读记忆健康与抗腐化审计（零模型调用，覆盖全库范围）。
+ * @param signal - 请求取消信号。
+ * @returns 全库记忆健康审计报告。
+ */
+@Remote async inspectOwnerHealth(signal: AbortSignal): Promise<MemoryHealthReport>
+
+/**
+ * 会话侧执行 Auto-Dream 2.0 安全维护：为重复聚类幂等暂存人工可审阅合并草稿，绝不静默删改记忆。
+ * @param agent - 当前选中的活跃根 Agent。
+ * @param signal - 请求取消信号。
+ * @returns 实时健康报告、本次新暂存合并草稿与幂等跳过计数。
+ */
+@Remote async runDreamHygiene(agent: Agent, signal: AbortSignal): Promise<MemoryDreamHygieneResult>
+
+/**
+ * Owner 全局视角执行 Auto-Dream 2.0 安全维护：为全库重复聚类幂等暂存人工可审阅合并草稿。
+ * @param signal - 请求取消信号。
+ * @returns 实时健康报告、本次新暂存合并草稿与幂等跳过计数。
+ */
+@Remote async runOwnerDreamHygiene(signal: AbortSignal): Promise<MemoryDreamHygieneResult>
 ```
 
 Types: [Agent](core.zh.md)
@@ -1339,6 +1427,14 @@ Source: [`packages/avenlo/observation/src/remote.ts`](../../packages/avenlo/obse
  * @returns 当前待办快照。
  */
 @Remote async listTodos(signal: AbortSignal): Promise<TodoRecord[]>
+
+/**
+ * 跨源聚合「今日简报」待兑现条目（个人待办 + 搭子承诺 + 记忆约定），已完成待办自动过滤并按紧急度去重排序。
+ * @param request 可选会话身份与返回条数上限（1..10，默认 6）。
+ * @param signal 当前界面请求取消信号。
+ * @returns 去重后的今日待兑现条目列表，附带一键勾选所需的原始主键与版本号。
+ */
+@Remote async getDailyBriefing( request: { readonly sessionId?: string; readonly maxItems?: number } | undefined, signal: AbortSignal, ): Promise<readonly DailyBriefingItem[]>
 
 /**
  * 新建个人待办。
@@ -1660,7 +1756,7 @@ Source: [`packages/avenlo/observation/src/remote.ts`](../../packages/avenlo/obse
  * @param signal - Request cancellation signal.
  * @returns Persisted proactive settings and usage counters.
  */
-@Remote getProactiveSettings( request: { petId?: string }, signal: AbortSignal, ): { enabled: boolean vibePreset: PetVibePreset ambientSightEnabled: boolean voiceEnabled: boolean voiceHotkey: string desktopWatchEnabled: boolean warehouseDir: string edgePeekEnabled: boolean windowSupervisorEnabled: boolean dailyTurnsUsed: number dailyTokensUsed: number dailyMaxTurns: number dailyMaxTokens: number }
+@Remote getProactiveSettings( request: { petId?: string }, signal: AbortSignal, ): { enabled: boolean vibePreset: PetVibePreset ambientSightEnabled: boolean voiceEnabled: boolean voiceHotkey: string desktopWatchEnabled: boolean warehouseDir: string organizeRules: NormalizedOrganizeUserRules edgePeekEnabled: boolean windowSupervisorEnabled: boolean dailyTurnsUsed: number dailyTokensUsed: number dailyMaxTurns: number dailyMaxTokens: number }
 
 /**
  * Update proactive chat vibe preset, opt-in flag, optional ceilings, voice settings, and ambient sight toggle,
@@ -1669,7 +1765,7 @@ Source: [`packages/avenlo/observation/src/remote.ts`](../../packages/avenlo/obse
  * @param signal - Request cancellation signal.
  * @returns Updated proactive state and daily usage counters.
  */
-@Remote async setProactiveSettings( request: { petId?: string enabled?: boolean vibePreset?: PetVibePreset ambientSightEnabled?: boolean voiceEnabled?: boolean voiceHotkey?: string dailyMaxTurns?: number dailyMaxTokens?: number desktopWatchEnabled?: boolean warehouseDir?: string edgePeekEnabled?: boolean windowSupervisorEnabled?: boolean }, signal: AbortSignal, ): Promise<{ ok: boolean enabled: boolean vibePreset: PetVibePreset ambientSightEnabled: boolean voiceEnabled: boolean voiceHotkey: string desktopWatchEnabled: boolean warehouseDir: string edgePeekEnabled: boolean windowSupervisorEnabled: boolean dailyTurnsUsed: number dailyTokensUsed: number dailyMaxTurns: number dailyMaxTokens: number }>
+@Remote async setProactiveSettings( request: { petId?: string enabled?: boolean vibePreset?: PetVibePreset ambientSightEnabled?: boolean voiceEnabled?: boolean voiceHotkey?: string dailyMaxTurns?: number dailyMaxTokens?: number desktopWatchEnabled?: boolean warehouseDir?: string organizeRules?: PetOrganizeUserRules edgePeekEnabled?: boolean windowSupervisorEnabled?: boolean }, signal: AbortSignal, ): Promise<{ ok: boolean enabled: boolean vibePreset: PetVibePreset ambientSightEnabled: boolean voiceEnabled: boolean voiceHotkey: string desktopWatchEnabled: boolean warehouseDir: string organizeRules: NormalizedOrganizeUserRules edgePeekEnabled: boolean windowSupervisorEnabled: boolean dailyTurnsUsed: number dailyTokensUsed: number dailyMaxTurns: number dailyMaxTokens: number }>
 
 /**
  * Record user feedback on a desktop proactive bubble (such as explicit `dismissed`)
@@ -1692,11 +1788,20 @@ Source: [`packages/avenlo/observation/src/remote.ts`](../../packages/avenlo/obse
 /**
  * Organize dropped or newly discovered local files into semantic folders with reversible `node:sqlite` ledger tracking.
  * Bypasses LLM sessions (`0` tokens) and never deletes original files.
- * @param request - Target pet identifier, absolute local file paths, and optional custom warehouse folder.
+ * @param request - Target pet identifier, absolute local file paths, and optional custom warehouse folder or organizer rules override.
  * @param signal - Request cancellation signal.
  * @returns Batch organization result containing moved ledger entries and per-file failure reasons.
  */
-@Remote async organizeFiles( request: { petId?: string; paths: readonly string[]; warehouseDir?: string }, signal: AbortSignal, ): Promise<PetOrganizeBatchResult>
+@Remote async organizeFiles( request: { petId?: string; paths: readonly string[]; warehouseDir?: string; rules?: PetOrganizeUserRules }, signal: AbortSignal, ): Promise<PetOrganizeBatchResult>
+
+/**
+ * Preview planned file organization moves and skips without creating folders, opening SQLite, or mutating disk.
+ * Uses the pet's saved warehouse folder and custom organizer rules unless overridden in `request`.
+ * @param request - Target pet identifier, candidate absolute local file paths (max 200), and optional warehouse/rule overrides.
+ * @param signal - Request cancellation signal.
+ * @returns Read-only list of discriminated dry-run preview outcomes (`move` or `skip`).
+ */
+@Remote async previewOrganizeFiles( request: { petId?: string; paths: readonly string[]; warehouseDir?: string; rules?: PetOrganizeUserRules }, signal: AbortSignal, ): Promise<readonly PetOrganizePreviewItem[]>
 
 /**
  * Move an organized ledger entry to another category folder without losing the original source path.
@@ -1728,6 +1833,15 @@ Source: [`packages/avenlo/observation/src/remote.ts`](../../packages/avenlo/obse
  * @returns Read-only list of built-in category labels.
  */
 @Remote listOrganizeCategories(signal: AbortSignal): readonly string[]
+
+/**
+ * Query organized file ledger entries newest-first with optional status, category, and limit filters
+ * without creating or mutating SQLite or disk state.
+ * @param request - Optional filter criteria (`limit` clamped to `1..200`, `status`, and `category`).
+ * @param signal - Request cancellation signal.
+ * @returns Read-only newest-first list of matching organized ledger entries.
+ */
+@Remote async listOrganizedEntries( request: { limit?: number; status?: 'moved' | 'undone' | 'all'; category?: string } | undefined, signal: AbortSignal, ): Promise<readonly PetOrganizedEntry[]>
 
 /** 以owner会话受理该宠动作请求，返回动作记录。
  * @param petId 目标宠物。
@@ -1909,6 +2023,24 @@ Projects only the current root's protection data and routes release through exis
  * @returns Parsed slot summary for UI or diagnostics.
  */
 @Remote async inspectSlots(sessionId: string, filePath: string, signal: AbortSignal): Promise<SlotInspectionSummary>
+
+/**
+ * Immediately revoke any active temporary AI turn lease on the root Session while keeping
+ * the current `'protected-core'` boundary intact.
+ * @param sessionId - Exact live root Session selected by the owner.
+ * @param signal - Cancellation signal.
+ * @returns Updated practice protection status with `turnLease` cleared.
+ */
+@Remote async revokeTurnLease(sessionId: string, signal: AbortSignal): Promise<PracticeUiStatus>
+
+/**
+ * Scan protected workspace files for pending human collaboration slots (`TODO(human)` and
+ * `AVENLO:HUMAN-*`) within strict file-count and byte bounds.
+ * @param sessionId - Exact live root Session selected by the owner.
+ * @param signal - Cancellation signal.
+ * @returns Sorted list of protected files containing pending human slots or malformed markers.
+ */
+@Remote async listProtectedSlots(sessionId: string, signal: AbortSignal): Promise<SlotInspectionSummary[]>
 ```
 
 Source: [`packages/avenlo/practice/src/remote.ts`](../../packages/avenlo/practice/src/remote.ts)
@@ -2278,6 +2410,24 @@ Broadcast after a root Session's practice boundary (`protect`, `relax`, `grantAl
 ```
 
 Source: [`packages/avenlo/practice/src/mandate.ts`](../../packages/avenlo/practice/src/mandate.ts)
+
+<a id="avenlopractice-verified--emit"></a>
+
+#### `avenlo/practice-verified` — emit
+
+Broadcast structured verification results after a whitelisted test run settles under `'protected-core'` practice protection (on both pass and failure).
+
+```ts cordis-catalog
+/**
+ * Broadcast structured verification results after a whitelisted test run settles
+ * under `'protected-core'` practice protection (on both pass and failure).
+ * @param payload - Verified paths, slot completion snapshot, and pass/fail verdict.
+ * @mode emit
+ */
+'avenlo/practice-verified'(payload: PracticeVerifiedEvent): void
+```
+
+Source: [`packages/avenlo/practice/src/index.ts`](../../packages/avenlo/practice/src/index.ts)
 
 <a id="avenlosilent-changed--emit"></a>
 

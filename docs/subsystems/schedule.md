@@ -472,6 +472,15 @@ Shared management service; reads, deletion, and timing edits never activate a Se
 async create(sessionId: SessionId, request: ScheduleCreateRequest, signal?: AbortSignal): Promise<ScheduleRecord>
 
 /**
+ * Create a reminder from the Remote management interface, optionally creating
+ * a fresh Session in the chosen Workspace when no `sessionId` is supplied.
+ * @param request - Task title, prompt, timing selector, and target Session or Workspace.
+ * @param signal - Optional cancellation checked before persistence begins.
+ * @returns The newly created catalog entry or a structured input error.
+ */
+@Remote('create') async createTask(request: ScheduleRemoteCreateRequest, signal?: AbortSignal): Promise<ScheduleRemoteCreateResult>
+
+/**
  * Read the selected Session's active tasks without resuming its Agent.
  * @param request - Session whose task list is requested.
  * @returns Persisted reminders in storage order.
@@ -523,6 +532,31 @@ async create(sessionId: SessionId, request: ScheduleCreateRequest, signal?: Abor
  * Storage and lifecycle failures reject; cancellation after a write starts does not roll it back.
  */
 @Remote('update') async update(request: ScheduleUpdateRequest, signal?: AbortSignal): Promise<ScheduleUpdateResult>
+
+/**
+ * Pause an active task without deleting its rule or saved history.
+ * @param request - Task identity within its original Session binding.
+ * @param signal - Optional cancellation checked before persistence begins.
+ * @returns The paused task state or a non-mutating lookup/ended result.
+ */
+@Remote('pause') async pause(request: ScheduleStatusChangeRequest, signal?: AbortSignal): Promise<ScheduleStatusChangeResult>
+
+/**
+ * Resume a paused task, advancing a recurring schedule past elapsed targets when needed.
+ * @param request - Task identity within its original Session binding.
+ * @param signal - Optional cancellation checked before persistence begins.
+ * @returns The re-armed task state or a non-mutating refusal/lookup result.
+ */
+@Remote('resume') async resume(request: ScheduleStatusChangeRequest, signal?: AbortSignal): Promise<ScheduleStatusChangeResult>
+
+/**
+ * Deliver one immediate test run of a task into its bound Session without
+ * changing its active/paused status or next scheduled target.
+ * @param request - Task identity within its original Session binding.
+ * @param signal - Optional cancellation checked before delivery begins.
+ * @returns The persisted delivery receipt or a structured refusal/failure.
+ */
+@Remote('runNow') async runNow(request: ScheduleRunNowRequest, signal?: AbortSignal): Promise<ScheduleRunNowResult>
 ```
 
 Types: [SessionId](core.md)

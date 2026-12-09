@@ -34,6 +34,10 @@ kind: "package-reference"
 
 `CompanionPetAction` 涵盖确认完成的入睡、唤醒和喂食。Host 内部 `recordPetInteraction` 在写入前复核活动根会话，且心情与身体开关都需开启。入睡降低模拟困倦，喂食降低饥饿，唤醒更新心情和精力。
 
+宿主还提供双通道注意力门控 `avenloAttentionGate`（`src/attention-gate.ts`），隔离低优陪伴提醒 `ambient`（`src/index.ts` 配置最小间隔 12 分钟、日上限 8 次、同类 2 小时冷却并按 Pro-Memory 反馈在 `[0.65, 4.0]` 自校准缩放、有界 5 条 TTL 候选池，受静默、`panic-silent`、活跃通话和主动度门控）与高优结构化升级 `escalation`（单会话上限 16 条，独立于 ambient 预算，`panic-silent` 期间挂起并通过 `'avenlo/attention-escalation-changed'` 广播）。在根 Agent 上，`registerPersonalTodoTool`（`src/personal-todo-tool.ts`）注册 `avenlo_companion_todo`（支持 `list`/`add`/`update`/`remove`，其中 `list` 为 `planAccess: 'read'` 且并发安全，写操作执行 `expected_updated_at` 乐观锁），直接委托共享的 `avenloPetTodos` 服务而不另建存储。
+
+`setVibePreset`（`CompanionVibePreset`：`'focus-silent' | 'quiet-companion' | 'normal-buddy' | 'chatty-clingy'`，同时暴露于 `avenloCompanion` 与 `CompanionUiRemote`）按四档氛围预设调制运行期主动度覆盖与所有已附加根会话的瞬态姿态，仅在显式切入或离开 `focus-silent` 时同步 `persona.json` 的 `silent` 开关（传 `preserveSilent: true` 时保留原值），并广播 `'avenlo/silent-changed'` 与 `'avenlo/companion-updated'`。`teachingStyle`（`CompanionTeachingStyle`：`'balanced' | 'analogy-first' | 'hands-on-lab' | 'concise-direct'`）持久化在 `life-settings.json` 中，经 `avenloCompanion.teachingStyle()` 与 `setTeachingStyle()` 读写并驱动教学上下文自适应。
+
 用户生成请求经`enqueueGeneration`进入选定原根Session的官方`followup`队列，由原逻辑模型调用`avenlo_companion_life`或`avenlo_companion_body`。模型不取得owner写权限；跨来源替换必须有真实UI请求的一次性授权、精确claimed回合及目标锁内CAS。入队回执不代表保存，实际工具提交后才推送新资源帧。角色工具仅返回当前会话与owner-ui来源，凭据模式命中的旧资料报告排除数量；合法角色自述可以读写。人类直接修改和模型写入共用父队列，模型执行时重查开关；不接自动调度、私有生成模型或新Loop。
 
 life/body不加入`CompanionSnapshot`或plugin-state，保留原域16KiB上限与现有Session/Loop。沿用[dsh-dafeiyu-home MIT归属](THIRD_PARTY_NOTICES.md)，只适配原件字段、确定性逻辑与DSH接线，不搬QQ/NapCat、私有ChatEngine或旧SDK。
@@ -68,6 +72,8 @@ owner通过`readDayPlan`按日期读取同一Store的完整日程，提交`expec
 
 成长追加/编辑检查来源原话及后续取消；明确拒绝保留时不写入。凭据、口令和有限识别的用户事实不能伪装成模拟成长，删除仍可执行。不要求模拟表达特征与用户原话逐字相等，也不声称完备识别任意事实改写。
 
+`persona-tree.ts` 在成长记录之上构建 DualMem 主观洞察流（`stream: 'subjective_insight'`）与可溯源三层 PersonaTree（`evidence -> pattern -> trait`），单节点最多锚定 8 条客观 `avenlo-memory` ID（`buildPersonaTree`、`queryPersonaTree`、`reconcileGrowthWithMemoryChange`）。宿主监听 `'avenlo/memory-changed'`，当被引用的客观记忆被遗忘、更正、撤销或回滚时自动降权或标记依赖节点状态（`grounded`、`needs_review`、`demoted`）；同时 `quantizeCompanionSnapshotForPluginState` 从 `pluginState` 的 `growth` 中过滤 `subjective_insight`，避免与 `<companion_expression>` 重复投影。
+
 设置页发起的成长请求进入所选根会话，原主模型通过成长工具最多追加三条模拟特征。回执带请求、会话、回合、来源序号和仍保留的条目修订。选择全量演化时依次处理最多32个已打开的根会话，每个会话使用自己的记录与主模型，总共保留三次提议配额，逐个报告结果。
 
 心情是落盘的全局状态：标签、energy/warmth/calm、原因、事件时间与 lastSource。首次 lastSource 为 null；真实写入自增 Store eventNo，记录真实根 Session，不借用 Session seq。写入持锁读取盘上最新值、先回落再应用事件并提交。读取不推进 updatedAt。基线为(0.5,0.3,0.5)：dt=min(max(0,now-updatedAt),86400000)，各维 baseline+(stored-baseline)*2^(-dt/21600000)，夹到[0,1]。三维差均小于.02或到24h时标签回「平静」，原因明确为时间回落。每个 agent/request attempt（含同 step overflow 重试）在官方 refreshContext 前重新取样；取样后 prepareCall 可能还有异步等待。
@@ -98,7 +104,7 @@ maxSnapshotBytes 默认16384、可下调至512。人设/心情/生理按完整 g
 
 #### 模型看到什么
 
-既有`plugin-state:current` required runtime-context provider向逻辑Agent投影全局域，根会话另见自己的姿态。活跃的根会话生成任务通过`avenlo-companion:task`获得对应生活资料与当前身体说明，花括号原样保留。教学规则与身份沿用其已有section。
+既有 `plugin-state:current` required runtime-context provider 向存活根 Agent 投影量化后的全局 `avenlo-companion` 域（以及根会话自身的 `avenlo-companion-posture`）。此外，`src/index.ts` 为根 Agent 注册两段静态 `systemPrompt.section`（`COMPANION_PERSONA_STATIC_SECTION_NAME` = `'avenlo-companion:persona-static'`，order 235；以及 `'avenlo-companion:tutoring-affect-guide'`，order 350，均为 `interpolate: false`）与三项 required `systemPrompt.context`（`'avenlo-companion:tutoring-affect'`，order 238，投影 `teachingStyle` 与近期学习微轨迹；`'avenlo-companion:expression'`，order 239，投影心情、模拟日常、桌宠余韵、脱敏桌面脉冲、关系阶段与主观洞察；以及 `'avenlo-companion:task'`，order 240，投影已领取生成任务资料）。花括号原样保留。
 
 #### Token 影响
 
@@ -106,7 +112,7 @@ maxSnapshotBytes 默认16384、可下调至512。人设/心情/生理按完整 g
 
 #### KV Cache 影响
 
-只改变官方 runtime-context 投影，每个请求 attempt 重取心情和生理；系统头、Loop 和压缩不变。
+静态人设与教学边界文本置于低序 `systemPrompt.section` 以常驻系统前缀缓存。针对动态的 `avenlo-companion:expression` 与 `avenlo-companion:tutoring-affect`，`CompanionContextCache`（`kv-cache-shield.ts`）将紧急状态键（静默开关、人设/心情/生活修订号、`teachingStyle`）与受 30 分钟粗分桶及 20 分钟冻结冷却窗保护的环境漂移分离（可通过 `contextCacheTelemetry()` 观测）。在被动 `agent/request` 重采样（`changed = false`）时，`quantizeCompanionSnapshotForPluginState` 将连续心情与生理浮点量化到 `0.01`，且 `passiveFloatDriftOnly` 在离散结构（`zeroCompanionContinuousFloats`）未变化时跳过覆写 `pluginState`，阻断被动浮点衰减引发的 KV-Cache 击穿。
 
 ## 已知限制与延期工作
 

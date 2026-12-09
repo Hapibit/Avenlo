@@ -2,19 +2,20 @@
 
 English | [中文](compaction.zh.md)
 
-The compaction seam — a [capability seam](../../.agents/notes/implemented/architecture/2026-06-13-capability-seams.md) split like bash: Service Definition ([dsh-compaction](../../packages/compaction/compaction), `ctx.compaction`), Service Provider (a backend such as [dsh-compaction-basic](../../packages/compaction/compaction-basic)), and human Consumer ([dsh-command-compact](../../packages/compaction/command-compact)). Compaction is **one optional capability**, not part of the agent-loop spine — so its vocabulary lives here, not in [core.md](core.md). A tokenizer- or template-based backend is a sibling package implementing the same interface. Unlike bash, the interface necessarily depends on `dsh-session` and `dsh-llm`: its verbs act on an agent-owned `Session`, and its durable summary event uses the `ContentBlock` vocabulary (see the [compaction capability-seam reference](../../packages/compaction/compaction/README.md)).
+The compaction seam — a [capability seam](../capability-seams.md) split like bash: Service Definition ([dsh-compaction](../../packages/compaction/compaction), `ctx.compaction`), Service Provider (a backend such as [dsh-compaction-basic](../../packages/compaction/compaction-basic)), and human Consumer ([dsh-command-compact](../../packages/compaction/command-compact)). Compaction is **one optional capability**, not part of the agent-loop spine — so its vocabulary lives here, not in [core.md](core.md). A tokenizer- or template-based backend is a sibling package implementing the same interface. Unlike bash, the interface necessarily depends on `dsh-session` and `dsh-llm`: its verbs act on an agent-owned `Session`, and its durable summary event uses the `ContentBlock` vocabulary (see the [compaction capability-seam reference](../../packages/compaction/compaction/README.md)).
 
 Source: [`packages/compaction/compaction/src/types.ts`](../../packages/compaction/compaction/src/types.ts)
 
 ## The `compaction/*` session events
 
-Compaction extends [`SessionEventMap`](session.md) with three event types via declaration merging. All three are **log-only** — they record the lock, summary, selected range, shadowed event seqs, token count, and model call without joining the surface. `SurfaceEventType` is deliberately NOT extended (only message-producing events reach the model), so the summary itself rides on a separate `user/message` with `surfaceOp: { op: 'replace', startSeq, endSeq }` — the only surface mutation performed by summary compaction. The [historical Agent Note](../../.agents/notes/archived/feature/2026-06-18-compaction-capability-seam.md) records the rationale for reusing `user/message`.
+Compaction extends [`SessionEventMap`](session.md) with four event types via declaration merging. All four are **log-only** — they record the lock, summary, selected range, shadowed event seqs, token count, model call, and model-free prune shadow prices without joining the surface. `SurfaceEventType` is deliberately NOT extended (only message-producing events reach the model), so the summary itself rides on a separate `user/message` with `surfaceOp: { op: 'replace', startSeq, endSeq }` — the only surface mutation performed by summary compaction.
 
 | Event | Payload | Role |
 |---|---|---|
-| `compaction/start` | `{ turn }` | acquires the log-recorded lock; a number identifies the open automatic turn, while `null` identifies a standalone manual attempt |
-| `compaction/summary` | `{ summary, rawOutput?, llmStreamCall?, shadowedRange, shadowedSeqs, shadowedTokenCount, provider, model, maxTokens?, usage? }` | the safe summary projection, optional complete provider output and usage, an `llmStreamCall: true` marker when producing the result consumed exactly one call through this context's `ctx.llm.stream()` (which requires complete `rawOutput`), the shadowed surface-boundary pair (`start`/`end` seqs — a position span, not a numeric interval), the shadowed seqs in surface order, the estimated token count, and the summarize call's envelope (`provider`, `model`, plus its generation cap when one applied) — logged so the one-shot request is reconstructable from log + code (the reconstructability Agent Note); unmarked `rawOutput` does not identify the call path |
-| `compaction/end` | `{ turn, error? }` | releases the lock with the same numeric-or-null owner (`error` records an unsuccessful attempt) |
+| `compaction/start` | `{ compactionId, sourceCommandId?, turn }` | acquires the log-recorded lock; a number identifies the open automatic turn, while `null` identifies a standalone manual attempt |
+| `compaction/summary` | `{ compactionId, sourceCommandId?, summary, rawOutput?, llmStreamCall?, shadowedRange, shadowedSeqs, shadowedTokenCount, provider, model, maxTokens?, usage? }` | the safe summary projection, optional complete provider output and usage, an `llmStreamCall: true` marker when producing the result consumed exactly one call through this context's `ctx.llm.stream()` (which requires complete `rawOutput`), the shadowed surface-boundary pair (`start`/`end` seqs — a position span, not a numeric interval), the shadowed seqs in surface order, the estimated token count, and the summarize call's envelope (`provider`, `model`, plus its generation cap when one applied) — logged so the one-shot request is reconstructable from log + code; unmarked `rawOutput` does not identify the call path |
+| `compaction/end` | `{ compactionId, sourceCommandId?, turn, error? }` | releases the lock with the same numeric-or-null owner (`error` records an unsuccessful attempt) |
+| `compaction/prune` | `{ shadowedRange, shadowedSeqs, shadowedTokenCount }` | shadow-price metering event appended synchronously immediately before a model-free prune replacement (`surfaceOp: replace`), recording the replaced surface-position span (`start`/`end`), shadowed seqs in surface order, and heuristic token price so pure consumers can subtract it without retaining per-node prices (shared shadow-price protocol with `compaction/summary`) |
 
 The lock brackets the **whole** operation: `compaction/start` is appended first, then summarization, the `compaction/summary` record, and the `user/message` replacement all land, and only then `compaction/end`. Releasing the lock last turns a crash mid-operation into a detectable orphaned lock (a `compaction/start` with no matching `compaction/end`) rather than a `compaction/end` that falsely claims compaction finished.
 
@@ -98,13 +99,13 @@ type ManualCompactionErrorCode =
 
 `changed` and `summary` close and persist the failed attempt without a summary replacement; image omissions recorded during recovery remain effective. `commit` may follow partial mutation; `persistence` means the in-memory bracket closed but its flush failed. Cancellation remains separate and throws the exact abort reason after required cleanup.
 
-Pressure compaction runs at the `agent/pre-step` waterfall before request derivation. Once pressure or canonical overflow qualifies, compaction-basic invokes optional [`ctx.toolResultPruner`](../../packages/compaction/compaction-tool-result-pruner/README.md) before range selection, remeasures through `ctx.tokenMeter`, and can advance the surface without a summary. Failed-request recovery runs through `agent/request-error` after the failed step closes and returns a retry action only when the surface replacement generation advances, even if later summary work throws after pruning; cancellation still wins. Region boundaries preserve tool-call/result pairing but not whole turns, allowing early closed steps of one oversized turn to compact. `dsh-compaction-basic` owns thresholds, retained-tail policy, overflow caps, and failure handling.
+Pressure compaction runs at the `agent/pre-step` waterfall before request derivation. Below the hard pressure threshold, `dsh-compaction-basic` supports three tiered pre-threshold controls: 0-LLM progressive observation masking controlled by `progressiveMaskRatio` (defaults to `0.55` whenever `thresholdRatio > 0.55`; Web app presets configure `0.14`; runs lossless deduplication, stale-read folding, and aged tool-result masking through optional [`ctx.toolResultPruner`](../../packages/compaction/compaction-tool-result-pruner/README.md)), opt-in `AgentFold` subtask-granularity folding via `proactiveFold` (`enabled`, `triggerRatio` default `0.55`, `minSpanTokens` `1500`, `minToolCalls` `2`, `retainRecentSubtasks` `1`, choosing single-span `granular` condensation or multi-span `deep` consolidation after zero-cost pruning), and non-blocking background pre-compaction via `preCompactRatio` (fraction of `thresholdTokens`, default `false`, Web presets `0.72`, caching ready summaries in `PreCompactionCache` keyed by span, surface generation, target, and range/tools digests). Once hard pressure or canonical overflow qualifies, compaction-basic invokes optional `ctx.toolResultPruner` before range selection, remeasures through `ctx.tokenMeter`, and can advance the surface without a summary. Failed-request recovery runs through `agent/request-error` after the failed step closes and returns a retry action only when the surface replacement generation advances, even if later summary work throws after pruning; cancellation still wins. Region boundaries preserve tool-call/result pairing but not whole turns, allowing early closed steps of one oversized turn to compact. `dsh-compaction-basic` owns thresholds, retained-tail policy, overflow caps, and failure handling.
 
 The Service Definition exports `toolPairingBalancedBefore(session, seq)` and `toolPairingBalancedAfter(session, seq)` for the tool-call/result pairing checks before and after a seq. Both validate current surface membership and reject missing seqs and orphan results; the [package contract](../../packages/compaction/compaction/README.md#tool-pairing-boundaries) defines their cache behavior.
 
 ## Tool-result pruning outcomes
 
-The optional tool-result pruning service reports each durable content replacement and the aggregate Unicode-code-point reduction. Its public result types live in [`compaction-tool-result-pruner/src/types.ts`](../../packages/compaction/compaction-tool-result-pruner/src/types.ts).
+The optional tool-result pruning service reports each durable content replacement and the aggregate Unicode-code-point reduction. Every landed replacement uses the replay-safe `compaction/prune` shadow-price + `surfaceOp: replace` protocol. During aged observation masking (`pruneAgedToolResults`), tool results marked as errors (`isError === true` or `event.data.error !== undefined`) use a tail-heavy `errorBudget` (when `agedThresholdChars >= 1024`, threshold at least `3072`, head capped at `min(agedHeadChars, 512)`, and tail expanded up to `max(agedTailChars * 3, 1536)`) so trailing compiler diagnostics, assertion failures, and stack traces survive masking. During stale-read folding (`foldSupersededFileReads`), `avenlo_graph_read` is tracked alongside standard file reads (excluding partial `summaryOnly`/`truncated` reads as intact witnesses) and `avenlo_graph_write` / `avenlo_graph_patch` act as file mutations, losslessly folding superseded or post-mutation graph reads. Its public result types live in [`compaction-tool-result-pruner/src/types.ts`](../../packages/compaction/compaction-tool-result-pruner/src/types.ts).
 
 ```ts type-equiv
 /** Cited source event and size accounting for one landed surface replacement. */
@@ -245,6 +246,49 @@ pruneContent(blocks: readonly ContentBlock[]): ContentBlock[] | null
  * earlier in the pass remain durable.
  */
 pruneSession(session: Session): PruneResult
+
+/**
+ * Progressively mask oversized tool results older than the most recent
+ * `protectRecentUserTurns` user turns using tighter aged character budgets,
+ * while keeping recent working context 100% verbatim. Uses the exact same
+ * `compaction/prune` shadow-price and `surfaceOp: replace` protocol as
+ * {@link pruneSession}, preserving rich non-text blocks and Unicode code-point
+ * boundaries.
+ * @param session - session whose aged tool-result surface nodes are rewritten.
+ * @param options - optional overrides for recent-turn protection and aged budgets.
+ * @returns landed replacements and aggregate Unicode-code-point savings.
+ */
+pruneAgedToolResults(session: Session, options: AgedPruneOptions = {}): PruneResult
+
+/**
+ * Losslessly deduplicate identical text-only non-error tool results on the
+ * current surface. Whenever two or more eligible surface nodes come from the
+ * same tool and contain byte-identical concatenated text of at least
+ * `minDuplicateChars` Unicode code points, the latest occurrence is retained
+ * 100% verbatim while every older identical occurrence is replaced via the
+ * replay-safe `compaction/prune` shadow-price + `surfaceOp: replace` protocol
+ * whenever the omission notice strictly reduces character count.
+ * @param session - session whose current surface is inspected and rewritten.
+ * @param options - optional overrides for the minimum duplicate code-point threshold.
+ * @returns landed replacements in surface order and aggregate Unicode-code-point savings.
+ */
+deduplicateRepeatedToolResults( session: Session, options: DuplicatePruneOptions = {}, ): PruneResult
+
+/**
+ * Fold obsolete file reads on the current surface when either:
+ * 1. A newer intact verbatim read of the same canonical path covers the
+ *    earlier read's entire line interval; or
+ * 2. A newer successful file mutation (`edit`, `write`, `edit_file`,
+ *    `write_file`, `str_replace_editor`) of the same canonical path occurred
+ *    before the protected recent user turns boundary.
+ *
+ * Replacements use the replay-safe `compaction/prune` shadow-price +
+ * `surfaceOp: replace` protocol and only commit when strictly shrinking.
+ * @param session - session whose current surface is inspected and rewritten.
+ * @param options - optional overrides for minimum read size and recent-turn protection.
+ * @returns landed replacements in surface order and aggregate Unicode-code-point savings.
+ */
+foldSupersededFileReads( session: Session, options: StaleReadPruneOptions = {}, ): PruneResult
 ```
 
 Types: [ContentBlock](llm-streaming.md) · [Session](session.md)

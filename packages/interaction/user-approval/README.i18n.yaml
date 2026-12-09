@@ -3,14 +3,14 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/interaction/user-approval/README.md
 /:
-  en: 515e991a5671711d
-  zh: 194d48a8da9b51b0
+  en: 56423b422f9f0702
+  zh: 83a2223e0fb7157c
 /deepseek-ai-dsh-user-approval:
   en: 548c7fcc396775de
   zh: ad82c4872acbf83a
 /deepseek-ai-dsh-user-approval/summary:
-  en: 9b438f002e664c9e
-  zh: 1f1adf3db6a56ddc
+  en: ec8c0501e188a0e2
+  zh: 762e134c7f158f1a
 /deepseek-ai-dsh-user-approval/table-of-contents:
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
@@ -18,35 +18,35 @@
   en: dd034141bc1a7634
   zh: a44f1f90dac2a444
 /deepseek-ai-dsh-user-approval/use-this-package/composing-answerers:
-  en: 3618ddc3386e65f0
-  zh: d6c0ac91aae122bb
+  en: e2cd758288c74008
+  zh: 7c789e851b6763df
 /deepseek-ai-dsh-user-approval/use-this-package/setting-the-policy:
-  en: d4ef1901ac78b431
-  zh: 822b97f8bed1b2c9
+  en: a283895adc4a01d7
+  zh: f211272b0245424b
 /deepseek-ai-dsh-user-approval/use-this-package/requesting-a-decision:
-  en: dc465de82799bab0
-  zh: 51144cc77bb15689
+  en: abeed620fc9b2d9c
+  zh: 3607bea429e92067
 /deepseek-ai-dsh-user-approval/use-this-package/what-the-model-and-user-see:
-  en: 016bf3cd1891d3d7
-  zh: 33e7e5ffaf95f5e7
+  en: a30f5e32be7d5dba
+  zh: 318d2408bcefe35c
 /deepseek-ai-dsh-user-approval/understand-the-implementation:
   en: d07be7ba08baf010
   zh: 665e68e9188e5d60
 /deepseek-ai-dsh-user-approval/understand-the-implementation/source-map:
-  en: ac27642b3a91082f
-  zh: 769a56eaad4218f7
+  en: ac4a4a7030df76ab
+  zh: 742bbb4e158fd762
 /deepseek-ai-dsh-user-approval/understand-the-implementation/dispatch:
-  en: 38c3646e45d3dddd
-  zh: 3363dde8c786d6b2
+  en: c3e07863ed986f6e
+  zh: d3a38fff5ce3eb12
 /deepseek-ai-dsh-user-approval/understand-the-implementation/policy-and-the-runtime-context-snapshot:
-  en: a8df8823aa0b015d
-  zh: ed0906f11645e7fd
+  en: ac17e19908105552
+  zh: 793dd75af4b7528e
 /deepseek-ai-dsh-user-approval/understand-the-implementation/audit:
-  en: 145530678bac5912
-  zh: a464effa3a29fce0
+  en: 80564656649f5083
+  zh: 0a6733b2446a545c
 /deepseek-ai-dsh-user-approval/further-exploration:
-  en: 8d9c8f312bf17cea
-  zh: 539f3b3d1173277d
+  en: 4673eddfd989c1ea
+  zh: c380a86b881edd5e
 /deepseek-ai-dsh-user-approval/model-experience:
   en: 215e7ba838619b7b
   zh: a311da3843709f90
@@ -72,17 +72,17 @@
   en: 54c140b4a1b4a5bc
   zh: 8573891441963be4
 /deepseek-ai-dsh-user-approval/model-experience/tool-outcome/what-the-model-sees:
-  en: fd0c40c0a6b4c967
-  zh: c7e18063e11080e9
+  en: be73e3ac41dc9486
+  zh: 08356b7d1031ceea
 /deepseek-ai-dsh-user-approval/model-experience/tool-outcome/token-effect:
-  en: 972a63ca590fecde
-  zh: 217b63d98365dbdb
+  en: 19fde5dbe436b9f8
+  zh: 3b522d0bf99e3259
 /deepseek-ai-dsh-user-approval/model-experience/tool-outcome/kv-cache-effect:
   en: f5d5f97a153f7c70
   zh: 4db81881ebdcfcc4
 /deepseek-ai-dsh-user-approval/known-limitations-and-deferred-work:
-  en: c6928515ff91ee7e
-  zh: c23bd844b4907f12
+  en: acb41b54a6f5035f
+  zh: 179934a759ffd4fa
 /deepseek-ai-dsh-user-approval/known-limitations-and-deferred-work/dev-note:
   en: e67f633dc6fe7773
   zh: 3bb0c20c93f16f98

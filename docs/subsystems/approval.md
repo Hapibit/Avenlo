@@ -112,6 +112,12 @@ Approval service that applies session policy before answerers and logs every ask
 setPolicy(agent: Agent, policy: ApprovalPolicy): void
 
 /**
+ * Clear all in-memory session-scoped approval grants for one session.
+ * @param session - session whose temporary allowlist should be cleared.
+ */
+clearSessionGrants(session: Session): void
+
+/**
  * Ask the composed answerers to decide one readonly same-process request.
  * The service borrows the request, agent, session, and live signal directly.
  * The request requires an open turn because the audit pair must be enclosed
@@ -161,7 +167,7 @@ Ask composed answerers for one decision. Return an outcome to claim the request 
  * @param req - pending approval request.
  * @mode waterfall
  */
-'approval/request'( this: Scoped<Agent>, req: ApprovalRequestEvent, next: () => Promise<ApprovalOutcome>, ): Promise<ApprovalOutcome>
+'approval/request'( this: Scoped<Agent>, req: ApprovalRequestEvent, next: () => Promise<ApprovalResponse>, ): Promise<ApprovalResponse>
 ```
 
 Types: [Agent](core.md) · [Scoped](scope.md)

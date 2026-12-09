@@ -1,5 +1,5 @@
 ---
-description: "Web GUI 的客户端命令 API：/ 命令 source、三类派发、会话级命令目录，以及面向业务包的 popupSelect 与 action 注册；供斜杠命令的用户与维护者阅读。"
+description: "Web GUI 的客户端命令 API 与全局 Cmd+K/Ctrl+K 命令面板：/ 命令 source、三类派发、会话级命令目录，以及 popupSelect 与 action 注册；供用户与维护者阅读。"
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-键入 `/` 命令会打开已注册的弹窗、运行客户端动作、进入宿主命令的输入或直接执行，命令行不会被静默降级为普通提示词。业务包通过 `ctx.commandUi` 注册 popupSelect（`/model`、`/permission`）或 action，也可用这两种方式装饰既有宿主命令，同时保留其目录行与参数声明。空格与回车根据会话目录解析命令行：带 `input` 的宿主描述符是 `leadingInput`，注册了 `CommandUiSpec` 的是 `popupSelect` 或 `action`，其余是 `execute`。
+键入 `/` 命令会打开已注册的弹窗、运行客户端动作、进入宿主命令的输入或直接执行，命令行不会被静默降级为普通提示词。业务包通过 `ctx.commandUi` 注册 popupSelect（`/model`、`/permission`）或 action，也可用这两种方式装饰既有宿主命令，同时保留其目录行与参数声明。空格与回车根据会话目录解析命令行：带 `input` 的宿主描述符是 `leadingInput`，注册了 `CommandUiSpec` 的是 `popupSelect` 或 `action`，其余是 `execute`。本包还在 `shell.overlay` 注册了全局 `Cmd+K` / `Ctrl+K` 快速命令面板（`CommandPalette`），用于模糊检索快捷动作、导航面板、工作区、会话、斜杠命令与主题切换。
 
 ## 目录
 
@@ -45,6 +45,12 @@ popupSelect 规格可提供 `searchLabels()`，在每次打开时解析占位文
 
 composer 携带图片或通用文件提交时，只有声明了 `input.attachments` 的宿主命令继续。其余命令路径都会抛出本地化的 `attachmentsUnsupported` 拒绝，以瞬态 toast 呈现，草稿与附件卡保持原位。处理器出错时保留相同草稿状态供用户重试。
 
+### 全局命令面板（`Cmd+K` / `Ctrl+K`）
+
+[`src/client/CommandPalette.tsx`](src/client/CommandPalette.tsx) 注册到 `shell.overlay` slot（`id: 'command-palette'`，`order: 20`），关闭时保持零视觉占位。按 `Cmd+K`（macOS）或 `Ctrl+K`（Windows/Linux）开关面板；当焦点或事件目标位于 `[data-mod-k-owner]` 或 `<input type="search">` 内时主动让出 `Mod+K`，避免抢占专用搜索框快捷键。
+
+[`src/client/palette-model.ts`](src/client/palette-model.ts) 直接对接实时客户端服务（无静态占位数据），覆盖 6 类条目：`quick`（快捷动作）、`navigation`（导航面板）、`workspaces`（工作区）、`sessions`（最多 12 条未归档根会话）、`commands`（已注册斜杠命令）与 `theme`（`light` / `dark` / `system`），涵盖当前激活的 `main` 面板、MCP 服务器标签页（`pluginNavigation.openMcp()` / `plugins.tab` `'mcp-servers'`）及各 `settings.section` 分区。多词模糊打分（`scorePaletteItem`）按精确匹配 > 前缀 > 词边界 > 子串 > 单词有序子序列排序；支持 `↑`/`↓` 切换、`Enter` 执行与 `Escape` 关闭。
+
 -----
 
 <a id="understand-the-implementation"></a>
@@ -60,6 +66,8 @@ composer 携带图片或通用文件提交时，只有声明了 `input.attachmen
 每次命令目录拉取都要求客户端已持有该会话，并等待首次历史打开成功后才发送 `commands.list`。临时的 `commandCatalog` 引用持续持有会话，直到拉取结束。未被持有的会话或打开失败会直接拒绝，不发送 RPC，因此后台目录刷新不会重新打开已关闭的会话。刷新后以已认领命令开头的草稿经 `matchClaim` 钩子重建认领：它等待同一个目录就绪，只应答 `leadingInput` 认领，不调用也不执行任何东西。
 
 弹出选择面板使用[标准菜单的内缩与菜单项圆角](../../../docs/ui-radius.zh.md#nested-hover)。
+
+`src/client/index.ts` 同时将 `CommandPalette` 注册进 `shell.overlay`（`id: 'command-palette'`、`order: 20`、`shortcutModal="command-palette"`），由 `src/client/palette-model.ts` 中的 `createPaletteAdapter()`（`buildPaletteItems`、`groupPaletteItems`、`scorePaletteItem`）提供数据源。适配器按需读取实时客户端服务（`layout`、`workspaces`、`sessions`、`command`、`pluginNavigation`、`theme` 以及当前存活的 `main` / `settings.section` slot），避免跨会话或面板变化残留过期项。
 
 </details>
 

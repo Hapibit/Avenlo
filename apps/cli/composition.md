@@ -208,7 +208,7 @@ flowchart LR
 
 | Plugin id | Package / module |
 | --- | --- |
-| `tool-plugin-manager` | `@deepseek-ai/dsh-plugin-manager/tools` |
+| `tool-plugin-manager` (`disabled: true`) | `@deepseek-ai/dsh-plugin-manager/tools` |
 | `plugin-manager` | `@deepseek-ai/dsh-plugin-manager` |
 | `timer` | `@deepseek-ai/cordis-plugin-timer` |
 | `hmr` | `@deepseek-ai/dsh-hmr` |
@@ -217,7 +217,7 @@ flowchart LR
 | `session` | `@deepseek-ai/dsh-session` |
 | `plugin-state` | `@deepseek-ai/dsh-plugin-state` |
 | `teaching-policy` | `@deepseek-ai/dsh-system-prompt/teaching-policy` |
-| `session-log-deepseek` | `@deepseek-ai/dsh-session-log-deepseek` |
+| `session-log-deepseek` (`disabled: true`) | `@deepseek-ai/dsh-session-log-deepseek` |
 | `typert` | `@deepseek-ai/dsh-typert-registry` |
 | `typert-loader` | `@deepseek-ai/dsh-typert-loader` |
 | `typert-gateway` | `@deepseek-ai/dsh-api-gateway` |
@@ -233,7 +233,7 @@ flowchart LR
 | `config-editor` | `@deepseek-ai/dsh-config-editor` |
 | `settings` | `@deepseek-ai/dsh-settings` |
 | `authorization` | `@deepseek-ai/dsh-authorization` |
-| `deepseek-account` | `@deepseek-ai/dsh-deepseek-account-platform` |
+| `deepseek-account` (`disabled: true`) | `@deepseek-ai/dsh-deepseek-account-platform` |
 | `credentials` | `@deepseek-ai/dsh-credentials-local` |
 | `llm-pi-ai` | `@deepseek-ai/dsh-llm-pi-ai` |
 | `session-persistence-jsonl` | `@deepseek-ai/dsh-session-persistence-jsonl` |
@@ -247,7 +247,7 @@ flowchart LR
 | `storage-domain` | `@deepseek-ai/dsh-storage-domain` |
 | `session-projection-cache` | `@deepseek-ai/dsh-session-projection-cache` |
 | `otel` | `@deepseek-ai/dsh-otel` |
-| `session-telemetry-otel` | `@deepseek-ai/dsh-session-telemetry-otel` |
+| `session-telemetry-otel` (`disabled: true`) | `@deepseek-ai/dsh-session-telemetry-otel` |
 | `subprocess` | `@deepseek-ai/dsh-subprocess-local` |
 | `sandbox` | `@deepseek-ai/dsh-sandbox-local` |
 | `sandbox-policy` | `@deepseek-ai/dsh-sandbox-policy` |
@@ -305,7 +305,9 @@ flowchart LR
 | `agent-loop` | `@deepseek-ai/dsh-agent-loop` |
 | `fs-sandbox` | `@deepseek-ai/dsh-fs-sandbox` |
 | `llm-deepseek` | `@deepseek-ai/dsh-llm-deepseek-api-key` |
-| `llm-deepseek-account` | `@deepseek-ai/dsh-llm-deepseek-account` |
+| `llm-deepseek-account` (`disabled: true`) | `@deepseek-ai/dsh-llm-deepseek-account` |
+
+> Note: `tool-plugin-manager`, `session-log-deepseek`, `deepseek-account`, `session-telemetry-otel`, and `llm-deepseek-account` ship with `disabled: true` in `packages/bundle/base/cordis.patch.yml` (Avenlo API-key-only / no outbound telemetry default). In `packages/bundle/web-app/cordis.patch.yml`, `desktop-product-telemetry`, `product-analytics`, `ui-settings-account`, `account-controller`, `ui-settings-session-log`, and `ui-deepseek-model-label-1017` are likewise `disabled: true`.
 
 Source config: [`packages/bundle/base/cordis.patch.yml`](../../packages/bundle/base/cordis.patch.yml).
 

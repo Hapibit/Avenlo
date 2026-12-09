@@ -1,5 +1,5 @@
 ---
-description: "Avenlo memory book with scoped editing, evolution history and companion controls."
+description: "Avenlo memory book and companion workbench with health audit, FSRS study review, personal todos, backup portability, living dashboard, global panic switch, and retrieval settings."
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Open Companion from the left sidebar to edit persona and traits or manage memory without choosing a Session. Use the Session-header Memory book for scoped views. Memory keeps working independently of the companion service. Search, filter, correct, forget, and review cautious drafts. History separates record changes from evolutions. Settings growth uses the selected main Session and reports traits saved by its existing growth tool. The memory review action returns suggestions.
+Open Companion from the left sidebar to access the living dashboard (`CompanionLifeHero`), edit persona and traits, manage personal todos (`PersonalTodos`), inspect memory health (`MemoryHealthPanel`), run FSRS-6 study review (`StudyReviewModal`), export/import backups (`memory-export.ts`), or trigger the silence switch (`PanicSwitch`) without choosing a Session. Use the Session-header Memory book for scoped search, correction, forgetting, draft review, and history, and Settings → Memory (`MemorySettingsPage`) for retrieval modes and cloud consent; Memory works independently of the companion service.
 
 ## Table of Contents
 
@@ -34,6 +34,16 @@ Style trials use the root Session selected when the owner clicks. The `enqueueSt
 The main page uses authenticated owner RPC without an Agent. Ordinary memory writes save directly; sensitive or guarded operations display a Host-authored exact preview and submit only its one-use plan ID. Persona saving displays before/after values and checks the original base under the Store lock. Success, cancellation and failure remain distinct. No model prompt or extra model call is sent. Session shortcuts retain their original Agent lookup and official question path.
 
 Current facts, history and evolution have independent page numbers and bounds, with twenty rows per page. Navigating history never moves the current-fact page. Pending pages contain eight rows and recent notes retain the Host bound. A failed action retains the old displayed facts and reports an error for retry; cautious writes explicitly report a retained draft. The growth switch and cautious-mode switch belong only to this human entry, not model tools.
+
+### Health audit, study review, portability, and controls
+
+- **`CompanionLifeHero`**: First-screen living companion dashboard displaying compact identity, vitals reserves, the 4 vibe presets (`focus-silent`, `quiet-companion`, `normal-buddy`, `chatty-clingy`), a bidirectional `teachingStyle` switcher synchronized with explanation cards (`COMPANION_TEACHING_STYLE_CHANGED_EVENT`), collapsible growth details, daily briefing / mind digest, and quick body controls.
+- **`MemoryHealthPanel`**: Architectural memory health & Auto-Dream 2.0 surface rendering the 0–100 health ring and grade, KPI ledger, duplicate clusters with idempotent merge-draft staging (`onStageHygiene`), slot/polarity contradictions with keep-newer resolution, anti-rot candidates, Layer-3 topic filter buckets, and low-reliability procedural entries (`flakyProcedures`) with direct reverify actions.
+- **`StudyReviewModal`**: Active-recall self-test modal stepping through due FSRS-6 study items one by one with masked answers until revealed and recording 4-level recall ratings (`1` Again, `2` Hard, `3` Good, `4` Easy) with mastery promotion notices.
+- **`PersonalTodos`**: Shared personal to-do list backed by the desktop pet Host (`avenloPetTodos`, enforcing `TODO_TEXT_MAX`), supporting item creation, due-date chips with overdue indicators, optimistic-version inline editing, completion toggles, and confirmed deletion.
+- **Portability (`memory-export.ts`, `companion-card.ts`, `companion-diary-export.ts`)**: Pure client-side long-term memory Markdown and schema-v1 JSON export/import (`exportMemoriesToJson`, `parseMemoryBackupJson`, `deduplicateImportedMemories`, capped at `256 KB` / `200` items / `4096` UTF-8 bytes per body), shareable companion persona card export/import (`.avenlo-companion.json`, `64 KB` cap, strictly identity and `CompanionStyle` with private memories/mood/vitals/diaries excluded), and Markdown journal export (`exportCompanionJournalToMarkdown` for diaries, reviews, promises, and achieved milestones).
+- **`PanicSwitch`**: Global silence coordinator (`createPanicController`) and footer control synchronizing companion silence, live voice teardown, global computer observation revocation, and transient pet hiding (`PANIC_TOGGLE_EVENT = 'avenlo:panic-toggle'`, `PANIC_HIDE_PET_EVENT = 'avenlo:panic-hide-pet'`, without mutating durable `pet.json` toggles) with persistent retry alerts on failure.
+- **`MemorySettingsPage`**: System settings section (`settings.section`) configuring long-term memory retrieval modes (`lexical`, `local`, `bailian`, `remote`), `recallStrategy` (`model-first`, `embedding-only`, `lexical`), per-scope cloud authorization, storage directory display/copy, and on-demand vector warming (`warmVectors`).
 
 -----
 
@@ -92,7 +102,7 @@ Presentation and local edit drafts do not enter model requests. Subsequent Host 
 <a id="known-limitations-and-deferred-work"></a>
 
 - The finite memory resources still require reopening or Refresh. The “她” tab subscribes to commits from the same Host; month changes and unmount release its stream. Cross-process hot updates are not provided. Historical Session logs and already-sent remote contexts are not erased.
-- Semantic search, voice, graph, observation and pet UI are outside this package. Global management can retain an existing scope or confirm promoting it to global; choosing a different concrete workspace/Session remains the context shortcut.
+- Voice, graph, observation and pet UI belong to their own packages (`MemorySettingsPage` covers memory retrieval modes and cloud consent only). Global management can retain an existing scope or confirm promoting it to global; choosing a different concrete workspace/Session remains the context shortcut.
 - Component, resource and Host tests are distinct from real-browser, device and installer acceptance.
 
 <a id="dev-note"></a>

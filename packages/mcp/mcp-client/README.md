@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-`dsh-mcp-client` lets the model use tools and resources from external Model Context Protocol (MCP) servers. Configure one server per entry; its tools use names such as `mcp__github__create_issue`. No server is enabled by default. Shipped profiles already provide [shared resource discovery and reading](../mcp-resources/README.md). An empty caller scope adds no MCP tools or prompt text. Server instructions join the logged system prompt as literal text; MCP prompt templates are unsupported. Slow or crashed servers can delay startup or fail calls until recovery.
+`dsh-mcp-client` lets the model use tools and resources from external Model Context Protocol (MCP) servers while keeping prompt-token overhead bounded. Configure one server per entry; its tools use names such as `mcp__github__create_issue`. By default (`deferLoading: 'auto'`), servers exposing more than 8 tools defer non-eager tool schemas behind a local BM25 `search_tools` tool (`mcp__<serverName>__search_tools`), compact JSON Schemas (`compactSchemas: true`), memoize short-TTL `readOnlyHint: true` calls (`McpReadCache`), and spill oversized outputs over `maxResultChars` into a per-generation `McpResultStore` readable via a lazily registered `read_result` tool. Live connections register into the root-scoped `McpRuntimeRegistry` for UI inspection and diagnostics. No server is enabled by default. Shipped profiles already provide [shared resource discovery and reading](../mcp-resources/README.md). Server instructions join the logged system prompt as literal text; MCP prompt templates are unsupported.
 
 ## Table of Contents
 
@@ -29,7 +29,7 @@ Add `dsh-mcp-client` when the model should call tools from an external MCP serve
 
 ### Minimal configuration
 
-Add one entry per server; nothing else is required. After the harness starts, the server's tools appear in the model's tool list.
+Add one entry per server; nothing else is required. After the harness starts, servers with up to `deferLoadingThreshold` (`8`) tools register their tools eagerly; larger servers default (`deferLoading: 'auto'`) to registering their tools with `deferLoading: true` alongside an eager `mcp__<serverName>__search_tools` BM25 search tool (except upstream names pinned in `eagerTools`).
 
 ```yaml
 - id: mcp-github
@@ -65,6 +65,12 @@ Add one entry per server; nothing else is required. After the harness starts, th
 | `reconnect.initialDelayMs` | `500` | First reconnect delay; doubles per consecutive failed attempt |
 | `reconnect.maxDelayMs` | `30,000` | Backoff ceiling; also the uptime after which the attempt budget resets |
 | `reconnect.maxAttempts` | `10` | Consecutive failed attempts per outage before giving up |
+| `deferLoading` | `'auto'` | `'auto'` defers tools when tool count exceeds `deferLoadingThreshold`; `true` defers all except `eagerTools`; `false` keeps all tools eager |
+| `deferLoadingThreshold` | `8` | Upstream tool-count threshold above which `deferLoading: 'auto'` activates deferral (integer `>= 1`) |
+| `eagerTools` | `[]` | Raw upstream MCP tool names kept eager even when deferred loading is active |
+| `maxResultChars` | `65,536` | Maximum model-facing text characters kept before deterministic head/tail truncation and spillover into `McpResultStore` |
+| `compactSchemas` | `true` | Strip non-semantic JSON Schema metadata noise (`$schema`, `$id`, `$comment`, `examples`, blank `description`, `deprecated: false`, redundant property `title`s) via `compactToolInputSchema` |
+| `readCacheTtlMs` | `15,000` | Short-TTL memoization and in-flight coalescing window (ms) for `readOnlyHint: true` tools via `McpReadCache`; `0` disables |
 
 The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-mcp-client) is the exhaustive source for every accepted field.
 
@@ -80,7 +86,13 @@ The model sees each tool under a stable server-qualified name: `mcp__<serverName
 - The SDK owns discovery pagination and its page limit. A discovery failure preserves the previous tools; malformed cursor chains follow the SDK's behavior.
 - An update that conflicts with an already-registered tool name is rejected entirely — you never get a partial tool set from that server.
 
-### Calling tools and reading results
+### Calling tools, deferred discovery, spillover, and read caching
+
+- **Deferred loading and BM25 `search_tools` (`src/tool-search.ts`)**: When deferral is active (`deferLoading: true`, or `'auto'` with `> deferLoadingThreshold` tools), non-eager upstream tools register with `deferLoading: true` and the bridge registers an eager read-only `mcp__<serverName>__search_tools` tool backed by `McpToolSearchIndex` (English/Chinese BM25 lexical ranking with field weights and exact-name boost, skipping registration if the server already exposes `search_tools`). Searching returns matching names, descriptions, and compact parameter summaries and automatically promotes matched deferred tools into active tool declarations for direct calling.
+- **Schema compaction (`src/schema-compact.ts`)**: Enabled by default (`compactSchemas: true`), `compactToolInputSchema` strips non-semantic metadata (`$schema`, `$id`, `$comment`, `examples`, empty `description`, `deprecated: false`, and redundant property `title`s) while preserving 100% of JSON Schema structural and validation semantics.
+- **Result truncation and `McpResultStore` + `read_result` (`src/result-store.ts`)**: When a tool call's combined text exceeds `maxResultChars` (default `65,536`), the bridge saves the full raw payload in a per-generation bounded LRU `McpResultStore` (default 32 entries, 4M chars, 15-minute TTL, SHA-256 content dedup), lazily registers `mcp__<serverName>__read_result`, and embeds `result_id` + line count in the deterministic head/tail truncation notice so the model can paginate (`unit: 'chars' | 'lines'`) or run ReDoS-safe case-insensitive literal `query` searches with context lines.
+- **Read-only memoization (`src/read-cache.ts`)**: When `readCacheTtlMs > 0` (default `15,000`), calls to upstream tools annotated with `readOnlyHint: true` share `McpReadCache` (canonical JSON key, bounded LRU, in-flight request coalescing with per-caller `AbortSignal` isolation, cloned values, never caching `isError: true`). Any non-read-only tool call on that server immediately clears the cache and bumps its invalidation epoch so pre-mutation flights cannot write stale entries.
+- **Live runtime registry (`src/registry.ts`)**: Every mounted `mcp-client` instance registers a live handle on the root-scoped `McpRuntimeRegistry` (`Symbol.for('dsh.mcp.registry')`) exposing secret-free config projections (`redactServerConfig` / `redactUrlCredentials` / `sanitizeMcpError` — env/header values are never copied), connection telemetry, and one-click `reconnect()` for host management surfaces such as `ui-plugin-manager`.
 
 When the model calls an MCP tool, the call runs against the remote server with a per-call timeout (default 60 seconds) and can be cancelled like any other tool call. The result comes back as ordinary text in block order; resource links appear as text with their name and URI. If the server reports an error, the call fails visibly — the model does not see a fake success.
 
@@ -114,10 +126,15 @@ This section explains the design decisions behind the bridge and points at the c
 
 | File | Role |
 |---|---|
-| [`src/index.ts`](src/index.ts) | Plugin entry: `Config` schema, `serverName` reservation, activation await |
+| [`src/index.ts`](src/index.ts) | Plugin entry: `Config` schema, `serverName` reservation, registry registration, activation await |
 | [`src/connection.ts`](src/connection.ts) | Connection supervisor: client generations, reconnect policy, attempt budget, disposal |
+| [`src/registry.ts`](src/registry.ts) | Root-scoped `McpRuntimeRegistry`, secret redaction (`redactServerConfig`, `redactUrlCredentials`), and `sanitizeMcpError` |
 | [`src/server-context.ts`](src/server-context.ts) | Resource-provider registration and literal server instructions |
-| [`src/tools.ts`](src/tools.ts) | Tool bridge: discovery, naming, registration swap, execution, image projection |
+| [`src/tools.ts`](src/tools.ts) | Tool bridge: discovery, naming, deferred/eager registration swap, execution, spillover & read-cache wiring, image projection |
+| [`src/tool-search.ts`](src/tool-search.ts) | Pure local BM25 `McpToolSearchIndex`, synthetic `search_tools` definition, and deterministic head/tail truncation |
+| [`src/result-store.ts`](src/result-store.ts) | Per-generation bounded LRU `McpResultStore` and lazy `read_result` companion tool definition |
+| [`src/schema-compact.ts`](src/schema-compact.ts) | Spec-safe JSON Schema compaction (`compactToolInputSchema`) stripping non-semantic metadata noise |
+| [`src/read-cache.ts`](src/read-cache.ts) | Short-TTL `McpReadCache` with in-flight coalescing, per-caller `AbortSignal` isolation, and epoch invalidation |
 | [`src/transport.ts`](src/transport.ts) | Transport factory: stdio spawn with scrubbed env, Streamable HTTP |
 
 The exported `createMcpToolDefinition(ctx, options)` adapts an upstream tool schema and raw-result callback to the same canonical values, errors, and durable image projection. Each callback receives the exact `ToolExecution`, including its Agent and cancellation signal; SDK spec-type validation checks its result before projection. Callers own registration, cancellation deadlines, and provider teardown. The native Cua Driver provider uses this adapter without opening an MCP transport.
@@ -146,7 +163,6 @@ The child environment starts from the subprocess seam's `scrubbedParentEnv()` �
 Read these pages when the package-level contract is not enough. They move from the shared tool registry to the bridge's design evidence and worked example configurations.
 
 - [Tools subsystem reference](../../../docs/subsystems/tools.md) — the `ToolRuntime` and `ctx.tools.register()` contract that receives the bridged tools.
-- [historical MCP client plugin Agent Note](../../../.agents/notes/archived/feature/2026-07-07-mcp-client-plugin.md) — the naming invariants, discovery and execution design, alternatives, and consequences.
 - [Canonical tool output contract reference](../../core/tools/README.md) — how MCP results map into the canonical tool-output contract.
 - [Third-party memory MCP guide](../../../docs/user/guide/mcp-memory.md) — three memory-server overlays using this package.
 - [Generated configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-mcp-client) — every accepted config field and its source declaration.
@@ -160,11 +176,11 @@ Read these pages when the package-level contract is not enough. They move from t
 
 #### What the model sees
 
-After discovery succeeds, SDK-admitted MCP tools appear as native tools named `mcp__<serverName>__<rawName>` (or their deterministic normalized form), with the server description and input schema. A re-sync replaces the generation; disposal or an exhausted reconnect budget removes it. A server without the tools capability connects with an empty tool set.
+After discovery succeeds, SDK-admitted MCP tools register under deterministic names `mcp__<serverName>__<rawName>` (with compacted input schemas when `compactSchemas: true`). When deferred loading is inactive (`deferLoading: false`, or `'auto'` with at most `deferLoadingThreshold` tools), all discovered tools appear eagerly in the model's tool list. When deferred loading is active, only `eagerTools` and the synthetic `mcp__<serverName>__search_tools` tool appear eagerly; deferred tools remain hidden until matched and promoted via `search_tools`. If any call's text exceeds `maxResultChars`, the model receives a head/tail truncated payload with a `result_id` handle and a lazily registered `mcp__<serverName>__read_result` tool. A re-sync replaces the generation and disposes per-generation spillover/cache state; disposal or an exhausted reconnect budget removes it.
 
 #### Token effect
 
-The tool descriptions and input schemas enter every request while the tools are registered; re-syncs replace rather than accumulate schemas, and the server-qualified name adds tokens to every tool definition and call. A configured client also enables the [shared resource tools and server-name prompt](../mcp-resources/README.md#model-experience).
+Deferred loading avoids paying full input-schema tokens upfront for large MCP servers (only `eagerTools` + `search_tools` enter initial requests until specific tools are promoted), `compactSchemas` strips non-semantic JSON Schema metadata from registered schemas, and `maxResultChars` caps oversized text outputs while keeping full payloads retrievable via `read_result`. A configured client also enables the [shared resource tools and server-name prompt](../mcp-resources/README.md#model-experience).
 
 #### KV Cache effect
 

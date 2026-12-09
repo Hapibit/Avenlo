@@ -1,5 +1,5 @@
 ---
-description: "Channel-neutral one-shot approval seam for users and maintainers composing answerers, setting policy, or debugging fail-closed permission decisions."
+description: "Channel-neutral approval seam supporting one-shot grants, in-memory session-scoped grants, and rejection feedback, for users and maintainers composing answerers, setting policy, or debugging fail-closed permission decisions."
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Use this package to require a one-shot decision before a sensitive tool action proceeds. The `ask` policy sends each request to the deployment's human or machine answerers; `never` rejects it without prompting. Missing or failed answerers return `unavailable`, so the action fails closed, and an approval applies only to that request. Every request and outcome is recorded in the requesting session's audit log. The model sees the resulting tool outcome and current policy, but not the human permission UI or audit events.
+Use this package to require an explicit decision before a sensitive tool action proceeds. The `ask` policy sends each request to the deployment's human or machine answerers; `never` rejects it without prompting. Missing or failed answerers return `unavailable`, so the action fails closed. Answerers can grant one shot (`allowed-once`), grant matching requests in memory for the current session (`allowed-session`), or reject with optional user `feedback` forwarded to the model. Every request and outcome is recorded in the requesting session's audit log. The model sees the resulting tool outcome, current policy, and any injected rejection feedback, but not the human permission UI or audit events.
 
 ## Table of Contents
 
@@ -29,7 +29,7 @@ Compose this service when sensitive tool actions should pause for a human or mac
 
 ### Composing answerers
 
-Answerers are `approval/request` waterfall listeners: return an outcome to answer for an owned agent, or call `next()` to delegate. Agent-scoped listeners receive only that agent's requests, and a deployment composes one terminal answerer — sibling listener order is not a policy-priority mechanism. Without a terminal answerer, requests resolve `unavailable` and fail closed; the service itself never prompts a human.
+Answerers are `approval/request` waterfall listeners returning an `ApprovalResponse` (`ApprovalOutcome | 'allowed-session' | ApprovalDecisionPayload`) to answer for an owned agent, or calling `next()` to delegate. `ApprovalDecisionPayload` supports `{ outcome: 'allowed-once' }`, `{ outcome: 'allowed-session' }`, and `{ outcome: 'rejected', feedback?: string }`. Returning `'allowed-session'` (or `{ outcome: 'allowed-session' }`) resolves the call as `'allowed-once'` and caches the normalized tool/command scope key in the service's in-memory `sessionGrants` (`WeakMap<Session, Set<string>>`) so later matching requests in the same live session pass without prompting again (high-impact commands, destructive subcommands, and compound shell expressions stay exact-match; safe commands or subcommand CLIs generalize by prefix, preserving sandbox escalation mode). Agent-scoped listeners receive only that agent's requests, and a deployment composes one terminal answerer — sibling listener order is not a policy-priority mechanism. Without a terminal answerer, requests resolve `unavailable` and fail closed; the service itself never prompts a human.
 
 ### Setting the policy
 
@@ -45,15 +45,15 @@ The effective policy is the one set for the session, falling back to the configu
 |---|---|---|
 | `policy` | `ask` | Default for sessions without an `approval/policy` override |
 
-The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-user-approval) is the exhaustive source for every accepted field and its JSDoc. `setPolicy(agent, policy)` switches a live agent and queues a "changed by the user" message for its next model step; `setApprovalPolicy(session, policy)` is the direct durable write path used by session initialization.
+The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-user-approval) is the exhaustive source for every accepted field and its JSDoc. `setPolicy(agent, policy)` switches a live agent, clears its in-memory `sessionGrants` when switching to `never`, and queues a "changed by the user" message for its next model step; `clearSessionGrants(session)` explicitly clears one session's temporary in-memory allowlist without changing policy; `setApprovalPolicy(session, policy)` is the direct durable write path used by session initialization.
 
 ### Requesting a decision
 
-`request(req)` names the agent, tool, optional call id and reason, and an abort signal. Optional `displayReason` supplies localized presentation text without changing the logged reason. It requires an open turn: an idle or between-turn caller throws before auditing anything. Aborting withdraws the question — the request settles `cancelled` and a late answer is discarded. A failure that prevents either audit append from committing rejects instead of returning an unlogged decision.
+`request(req)` names the agent, tool, optional call id and reason, and an abort signal. Optional `displayReason` supplies localized presentation text without changing the logged reason. It requires an open turn: an idle or between-turn caller throws before auditing anything. Aborting withdraws the question — the request settles `cancelled` and a late answer is discarded. The recorded `approval/decided` audit event carries optional `scope: 'session'` for session-scoped grants or cache hits, and optional trimmed `feedback` when supplied on rejection. When a rejection carries non-empty `feedback`, `request()` injects a sourced user message (`source: { kind: 'user-approval' }`) forwarding the guidance to the model. A failure that prevents either audit append from committing rejects instead of returning an unlogged decision.
 
 ### What the model and user see
 
-The model sees only the asking consumer's eventual tool outcome — allowed, rejected, cancelled, or unavailable — plus the current policy in the runtime-context snapshot; the audit events and the human permission UI are not model context. A `never` switch is announced to the model by a sourced user message, and both policies contribute their complete current meaning to the snapshot.
+The model sees the asking consumer's eventual tool outcome — allowed, rejected, cancelled, or unavailable — plus the current policy in the runtime-context snapshot and any user-supplied rejection `feedback` injected as a sourced user message (`The user rejected tool "<toolName>" with the following guidance: <feedback>`); the audit events and the human permission UI are not model context. A `never` switch is announced to the model by a sourced user message, and both policies contribute their complete current meaning to the snapshot.
 
 -----
 
@@ -69,20 +69,20 @@ The observable behavior is covered in [Use this package](#use-this-package); thi
 
 | File | Role |
 |---|---|
-| [`src/index.ts`](src/index.ts) | `ApprovalService`: request dispatch, policy fold and write path, runtime-context contribution |
-| [`src/types.ts`](src/types.ts) | `ApprovalRequestId` brand and outcome types |
+| [`src/index.ts`](src/index.ts) | `ApprovalService`: request dispatch, in-memory `sessionGrants` / `clearSessionGrants()`, rejection feedback injection, policy fold and write path, runtime-context contribution |
+| [`src/types.ts`](src/types.ts) | `ApprovalRequestId` brand, `ApprovalOutcome`, `ApprovalDecisionPayload`, `ApprovalResponse`, and audit event payloads (`scope`, `feedback`) |
 
 ### Dispatch
 
-`decide()` races the answerer waterfall against the request signal and contains every answerer failure: a throwing listener fails the question closed to `unavailable`, and a rogue non-vocabulary return is normalized to `unavailable`. The `never` policy is enforced inside the service before waterfall dispatch, so a listener registered later with `prepend` cannot bypass the deterministic rejection. The request must be turn-enclosed because the turn is the durable log's commit/replay boundary — a bare event between turns is indistinguishable from a crash tail.
+`decide()` checks cancellation, the deterministic `never` policy, and the live session's in-memory `sessionGrants` before racing the answerer waterfall against the request signal. It contains every answerer failure: a throwing listener fails the question closed to `unavailable`, and a rogue non-vocabulary return is normalized to `unavailable` by `normalizeResponse()`. The `never` policy is enforced inside the service before waterfall dispatch and session-grant lookup, so a listener registered later with `prepend` cannot bypass the deterministic rejection. The request must be turn-enclosed because the turn is the durable log's commit/replay boundary — a bare event between turns is indistinguishable from a crash tail.
 
 ### Policy and the runtime-context snapshot
 
-The system-prompt contribution `approval:policy` states the complete current meaning of the effective policy — `ask` with its fail-closed consequence, or `never` with its non-escalation consequence — after retained history, so switching policy appends a new full snapshot instead of rewriting the stable request header. `setPolicy()` also injects a sourced user message announcing the change for the next step.
+The system-prompt contribution `approval:policy` states the complete current meaning of the effective policy — `ask` with its fail-closed consequence, or `never` with its non-escalation consequence — after retained history, so switching policy appends a new full snapshot instead of rewriting the stable request header. `setPolicy()` also injects a sourced user message announcing the change for the next step (and drops `sessionGrants` when switching to `never`).
 
 ### Audit
 
-`request()` appends `approval/asked` with the request identity and tool, then `approval/decided` with the closed outcome; the exact appended fields live in [`src/index.ts`](src/index.ts). Both are log-only.
+`request()` appends `approval/asked` with the request identity and tool, then `approval/decided` with the closed `outcome` plus optional `scope: 'session'` and `feedback`; the exact appended fields live in [`src/index.ts`](src/index.ts). Both are log-only. When `outcome === 'rejected'` and trimmed `feedback` is present, `request()` also calls `req.agent.inject(...)` with a `user-approval` message so the model receives the rejection guidance on the next step.
 
 </details>
 
@@ -94,7 +94,7 @@ The system-prompt contribution `approval:policy` states the complete current mea
 Read these pages when the package-level contract is not enough. They move from the approval vocabulary to the consumers and the design rationale.
 
 - [Approval subsystem reference](../../../docs/subsystems/approval.md) — the shared request/outcome vocabulary and the `ctx.approval` Cordis surface.
-- [Approval seam Agent Note](../../../.agents/notes/implemented/feature/2026-07-06-approval-seam.md) — design rationale for the seam.
+- Approval seam Agent Note — design rationale for the seam.
 - [Sandbox reference](../../shell/tool-bash/README.md) — how the sandboxed bash tool consumes approvals for escalated retries.
 - [Interaction group map](../README.md) — adjacent permission preset and question packages.
 
@@ -133,11 +133,11 @@ Append-only after retained history. An `ask`/`never` switch preserves the stable
 
 #### What the model sees
 
-`approval/asked` and `approval/decided` are log-only. The model sees only the asking consumer's eventual allowed, rejected, cancelled, or unavailable tool outcome; the human permission UI is not context.
+`approval/asked` and `approval/decided` are log-only. The model sees the asking consumer's eventual allowed, rejected, cancelled, or unavailable tool outcome, plus an injected `user-approval` user message whenever a rejection includes non-empty `feedback`; the human permission UI is not context.
 
 #### Token effect
 
-Zero duplicate audit tokens. A rejection may replace a normal tool result with a small retained error, while an allowance leaves the consumer's ordinary result.
+Zero duplicate audit tokens. A rejection may replace a normal tool result with a small retained error and, when user feedback is supplied, append one concise `user-approval` guidance message, while an allowance leaves the consumer's ordinary result.
 
 #### KV Cache effect
 
@@ -151,8 +151,8 @@ Append-only; newly visible content follows the reusable request prefix and does 
 These limits define when the seam is a poor fit or needs special composition care. They are current package constraints, not a general permission comparison.
 
 - **Requests are valid only inside an open turn** — an idle or between-turn caller throws before auditing; a durable out-of-turn approval workflow is deferred.
-- **Only one-shot grants exist** — the outcome vocabulary has `allowed-once` but no `allow-always`, remembered rule, revocation, or grant store; session policy is only `ask` / `never`.
-- **The request carries no tool arguments** — an answerer sees the tool name, reason, and optional call id; the ACP machine channel requires a call id and delegates requests without one.
+- **Session grants are ephemeral and in-memory only** — `'allowed-session'` caches normalized tool/command keys in a per-`Session` `WeakMap` (`sessionGrants`) that can be cleared with `clearSessionGrants(session)` or by switching policy to `'never'`; there is no durable `allow-always` rule store across restarts or reloads, and session policy remains `ask` / `never`.
+- **The request carries no tool arguments** — an answerer sees the tool name, reason, and optional call id (the service inspects the session's matching `tool/call` event internally via `callId` when deriving a session-grant scope key); the ACP machine channel requires a call id and delegates requests without one.
 - **No built-in answerer** — headless or incompletely composed deployments resolve `unavailable` and fail closed; the service itself never prompts a human.
 
 <a id="dev-note"></a>

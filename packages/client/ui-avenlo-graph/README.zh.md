@@ -44,9 +44,9 @@ kind: "package-reference"
 
 ### 编辑、检查器与持久化
 
-可通过会话头部工具按钮、输入框左侧入口按钮或左侧栏「图」面板入口打开工作台。双击画布空白处新建节点，从端口拖线连接边，拖入文件或粘贴 URL 与笔记生成材质卡片（可在 `GraphReader` 中阅读与编辑），并可折叠或展开区域框而不丢失成员归属。
+可通过会话头部工具按钮、输入框左侧入口按钮或左侧栏「图」面板入口打开工作台。双击画布空白处新建节点，从端口拖线连接边，拖入文件或粘贴 URL 与笔记生成材质卡片（可在 `GraphReader` 中阅读与编辑），并可折叠或展开区域框而不丢失成员归属。`GraphToolbar` 提供画布顶部悬浮工具栏，整合图切换菜单、层级面包屑、子图创建与跳转、形状/模板/排版/搜索/保存/导出/发送/更多菜单（含「保存到工作区并绑定」与「另存为」）、重命名弹窗和冲突恢复横幅；按 `?` 可打开 `GraphShortcutsModal` 快捷键速查弹窗。
 
-选中非区域框节点会打开右侧节点属性检查器（包含 `label`、`description`、`certainty`、`sources` 以及按形状展示的 `attributes`、`methods` 或时序 `participants` 与 `messages`）。检查器支持一键折叠，并在 `localStorage` 中分别记住宽屏（`> 540 px`）与窄屏（`<= 540 px`）下的折叠偏好。
+选中非区域框节点会打开右侧节点属性检查器（包含 `label`、`description`、`certainty`、`sources` 以及按形状展示的 `attributes`、`methods`、由 `SequenceEditor` 提供的支持中文输入法防误触的时序参与者标签与实/虚线消息卡编辑及单步撤销合并，或由 `GraphMathView` 渲染的 2D SVG 函数/分布图、数值导数/积分与可拖拽旋转 3D 曲面画布）。检查器支持一键折叠，并在 `localStorage` 中分别记住宽屏（`> 540 px`）与窄屏（`<= 540 px`）下的折叠偏好。
 
 画布变更按会话防抖（`350 ms`）持久化至 `localStorage`（`avenlo.graph.v1:<sessionId>` 与 `:meta`），内存中最多保留 `50` 步撤销/重做历史，跨页面刷新保留最多 `12` 步紧凑历史快照（`Ctrl/Cmd+Z`、`Ctrl/Cmd+Shift+Z`、`Ctrl/Cmd+Y`）。当已绑定的本地文件句柄（`2000 ms` 轮询）或 Host `watchWrites` 推送新的 `.graph.json` 修订时，节点与边级三路合并会自动无损合并无冲突修改并压入一步撤销历史，或在发生语义冲突时展示内联横幅供选择载入外部版本或保留本地编辑。
 
@@ -80,7 +80,12 @@ Host 图接口可用时，粘贴或拖入 PDF、DOC、DOCX 会把原件字节交
 |---|---|
 | [`src/index.ts`](src/index.ts) | 仅浏览器端插件的空 Host/Node 入口 |
 | [`src/client/index.ts`](src/client/index.ts) | 客户端插件入口：挂载 `avenloGraph` Remote 并注册 slot 与中英语典 |
-| [`src/client/GraphTab.tsx`](src/client/GraphTab.tsx) | React Flow 画布、工具栏、菜单、可折叠检查器、快捷键与追问/发送交互 |
+| [`src/client/GraphTab.tsx`](src/client/GraphTab.tsx) | React Flow 画布、可折叠检查器、快捷键与追问/发送编排 |
+| [`src/client/GraphToolbar.tsx`](src/client/GraphToolbar.tsx) | 顶部悬浮工具栏、层级面包屑、图切换/更多菜单、重命名弹窗与版本恢复横幅 |
+| [`src/client/GraphTabOverlays.tsx`](src/client/GraphTabOverlays.tsx) | 悬浮覆盖层宿主，组合 `GraphSendMenuHost`、`GraphWorkspaceLeadOverlays`、搜索、菜单与画布控件 |
+| [`src/client/GraphShortcutsModal.tsx`](src/client/GraphShortcutsModal.tsx) | 按 `?` 呼出的无障碍快捷键速查弹窗 |
+| [`src/client/GraphMathView.tsx`](src/client/GraphMathView.tsx) | 交互式数学绘图节点视图，支持 2D SVG 函数/分布曲线、微积分叠加与可旋转 3D 曲面画布 |
+| [`src/client/SequenceEditor.tsx`](src/client/SequenceEditor.tsx) | 时序图结构化检查器编辑组件，支持参与者标签与实/虚线消息卡 |
 | [`src/client/GraphPanel.tsx`](src/client/GraphPanel.tsx) | 跟随当前活动会话的主列包装视图 |
 | [`src/client/GraphSelectionChip.tsx`](src/client/GraphSelectionChip.tsx) | 输入框左侧只读选区提示条，展示同步计数并支持一键清除 |
 | [`src/client/session-store.ts`](src/client/session-store.ts) | 按会话共享的外部存储、防抖 `localStorage` 持久化、撤销/重做与 Host 同步 |
@@ -157,5 +162,3 @@ Host 图接口可用时，粘贴或拖入 PDF、DOC、DOCX 会把原件字节交
 无。
 
 </details>
-
-更多菜单提供「保存到工作区并绑定」，可编辑相对 `.graph.json` 路径。未绑定目标已存在时，工作台提示换文件名或显式打开已有文件。通过文件选择器「另存为」本地文件后，以该副本作为当前保存目标。

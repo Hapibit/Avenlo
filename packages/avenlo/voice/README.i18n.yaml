@@ -3,14 +3,14 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/avenlo/voice/README.md
 /:
-  en: 5e644aa70f4e4d19
-  zh: 5695241543d1394e
+  en: ad4788b7fde5c093
+  zh: b354f77a4f8769d4
 /deepseek-ai-dsh-avenlo-voice:
   en: 04a7b327568d008f
   zh: efb554f2be86d380
 /deepseek-ai-dsh-avenlo-voice/summary:
-  en: 58c8c50ac3406942
-  zh: fc1219942ff964d9
+  en: e4c12504a7bab610
+  zh: 3aae70e37070d43c
 /deepseek-ai-dsh-avenlo-voice/table-of-contents:
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
@@ -18,20 +18,20 @@
   en: ece648544e81f7ef
   zh: 6f085679de5f75fc
 /deepseek-ai-dsh-avenlo-voice/use-this-package/install-into-a-profile:
-  en: 788e07dbef2f130a
-  zh: 949da1585281171a
+  en: e8e8b3db52b83882
+  zh: a942e2397b89d252
 /deepseek-ai-dsh-avenlo-voice/use-this-package/what-you-get:
-  en: 4ed0d26e8bf84fbd
-  zh: 02c1fa1220486309
+  en: 15f57e77ab1754c9
+  zh: b531aa63fd88a364
 /deepseek-ai-dsh-avenlo-voice/understand-the-implementation:
   en: f5f59a73f3bd84a6
   zh: 809b8e870a4d0a90
 /deepseek-ai-dsh-avenlo-voice/understand-the-implementation/design-concept:
-  en: 3a6c4214be9c7d4a
-  zh: 2e1c9ff8f28974f6
+  en: 0f6a3d6c0f1404ee
+  zh: 9416d459d836e6ef
 /deepseek-ai-dsh-avenlo-voice/understand-the-implementation/source-map:
-  en: 5b99253223797212
-  zh: 038ac779eb94c02f
+  en: b2277a3c8038db71
+  zh: fb4f5aa314cbfea1
 /deepseek-ai-dsh-avenlo-voice/further-exploration:
   en: 4fe3776c6275ed54
   zh: d9ffa5b068fab74f
@@ -45,8 +45,8 @@
   en: fe9102839796be5e
   zh: ae5c89894083aaa1
 /deepseek-ai-dsh-avenlo-voice/model-experience/bound-session-state-and-voice-inputs/token-effect:
-  en: 8ef673b4e8374b5d
-  zh: 2623709a5c13f93e
+  en: 299275f870495f3c
+  zh: bfc14d480ef9aac2
 /deepseek-ai-dsh-avenlo-voice/model-experience/bound-session-state-and-voice-inputs/kv-cache-effect:
   en: b57bc3c2c010b193
   zh: d5f3365d4ac60fac
@@ -63,8 +63,8 @@
   en: 9b2f4bb8e7e589d8
   zh: 546e23bbc1dbcfb6
 /deepseek-ai-dsh-avenlo-voice/known-limitations-and-deferred-work:
-  en: 3ce2495768bfbbc4
-  zh: e414720a74407b7b
+  en: 1008e53a93063b14
+  zh: 41b50477f306fa32
 /deepseek-ai-dsh-avenlo-voice/known-limitations-and-deferred-work/dev-note:
   en: e67f633dc6fe7773
   zh: 3bb0c20c93f16f98

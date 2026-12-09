@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-`dsh-compaction-tool-result-pruner` 防止超大工具输出填满上下文窗口。压缩触发条件满足后，它会把超出预算的文本替换为长度受限的头部、简短的「middle pruned」标记与长度受限的尾部；未达到压力阈值的对话保持不变。完整原始结果仍保留在会话日志中，可供精确回放与检查。修剪不发起模型调用，并可能充分缓解 token 压力，使压缩跳过摘要。字符预算只能近似 token 用量；token meter 负责判定压力是否得到缓解。
+`dsh-compaction-tool-result-pruner` 在不调用 LLM 的前提下防止超大与冗余工具输出填满上下文窗口。它提供四类可安全回放、带影子价格的剪枝遍：全量超预算头尾修剪（`pruneSession`）、带尾部偏重错误保留的按轮龄渐进式遮蔽（`pruneAgedToolResults`）、无损重复工具结果去重（`deduplicateRepeatedToolResults`），以及过期文件读取折叠（`foldSupersededFileReads`，覆盖 `avenlo_graph_*` 读写工具）。`dsh-compaction-basic` 在低于硬压缩阈值但达到 `progressiveMaskRatio` 时即运行渐进式遮蔽，在主动折叠、硬阈值压缩或溢出恢复前运行完整剪枝。完整原始结果仍保留在会话日志中供精确回放与检查。字符预算只能近似 token 用量，压力是否缓解以 token meter 为准。
 
 ## 目录
 
@@ -41,7 +41,14 @@ kind: "package-reference"
 
 ### 什么会被修剪
 
-每个文本超过阈值的工具结果都会被替换为修剪版本：配置的头部、简短的「middle pruned」标记与配置的尾部。图片与结构化块等富内容保持原有顺序，并保留日志中的所有图片省略选择。替换保留工具调用、步骤、错误与元数据——只有文本内容发生变化。如果替换无法被记录，运行会失败，已应用的修剪仍会保留。
+服务在当前会话表层上提供四类确定性的零 LLM 遍（均采用同一套 `compaction/prune` 影子价格 + `surfaceOp: replace` 协议，保留富内容块顺序、工具调用元数据、错误标记，并在仅追加日志中保留完整原文）：
+
+- **全量超预算修剪（`pruneSession`）**：每个文本超过 `thresholdChars`（`8192`）的工具结果都会被替换为配置的头部（`4096`）、`\n\n[... tool result middle pruned ...]\n\n` 与尾部（`1024`）。
+- **按轮龄渐进式遮蔽与错误保留预算（`pruneAgedToolResults`）**：完整逐字保留最近 `protectRecentUserTurns`（默认 `2`）个用户轮次，同时对更早的常规结果应用更紧凑的旧结果预算（`agedThresholdChars`：`2048`、`agedHeadChars`：`768`、`agedTailChars`：`512`）。较早的**错误**输出（`isError === true` 或存在 `event.data.error`）自动使用**尾部偏重的 `errorBudget`**（当 `agedThresholdChars >= 1024` 时，阈值至少 `3072`、头部至多 `512`、尾部在预算内提升至至少 `max(agedTailChars × 3, 1536)`），从而保留错误输出末尾的堆栈、编译诊断与断言失败。
+- **无损重复输出去重（`deduplicateRepeatedToolResults`）**：当同一工具在多个表层节点输出字节完全相同的纯文本非错误结果且长度不少于 `minDuplicateChars`（默认 `512`）个码点时，逐字保留最新一次结果，并将更早的重复项替换为 `[Duplicate output of <toolName> (<charsBefore> chars) omitted — identical content appears verbatim later in this conversation]`。
+- **过期文件读取折叠（`foldSupersededFileReads`）**：跨文件／图谱读取工具（`read`、`read_file`、`avenlo_graph_read`）与写入变更工具（`edit`、`write`、`edit_file`、`write_file`、`str_replace_editor`、`avenlo_graph_write`、`avenlo_graph_patch`）跟踪规范化路径。长度不少于 `minStaleReadChars`（默认 `512`）个码点的旧读取在以下任一条件满足时会被折叠为简短的 `[Stale file read of <path> (<charsBefore> chars) omitted — ...]` 提示：（1）同一路径存在更新的完整逐字读取覆盖了其全部行区间（已剪枝读取及含 `summaryOnly`/`truncated: true` 的局部 `avenlo_graph_read` 不作为覆盖见证）；（2）同一路径在受保护的最近 `protectRecentUserTurns`（默认 `1`）个用户轮次边界之前发生了更新的成功修改。
+
+如果替换无法被记录，运行会失败，先前已提交的替换仍保持持久。
 
 ### 设置大小限制
 
@@ -57,7 +64,10 @@ kind: "package-reference"
 
 ### 修剪何时运行
 
-修剪只在压缩触发条件满足后运行：`dsh-compaction-basic` 在压力或溢出确认后、选择要压缩的内容之前调用它。低于压力时不会修剪任何内容，修剪本身也不发起模型调用。
+修剪本身不发起模型调用，与 `dsh-compaction-basic` 搭配时分两级触发：
+
+- **硬阈值前的渐进式遮蔽**：用量低于硬压缩阈值但达到 `progressiveMaskRatio`（默认 `0.55`，随附 Web preset 为 `0.14`）时，`dsh-compaction-basic` 运行 `deduplicateRepeatedToolResults`、`foldSupersededFileReads` 与 `pruneAgedToolResults`，同时逐字保留最近的用户轮次。
+- **硬阈值、主动折叠与溢出恢复**：当 AgentFold 主动折叠、硬压力阈值压缩或提供方确认的上下文溢出恢复触发时，`dsh-compaction-basic` 先依次运行 `deduplicateRepeatedToolResults`、`foldSupersededFileReads` 与完整 `pruneSession`，再决定是否仍需摘要。若修剪后用量回落到阈值以下，则跳过摘要。
 
 -----
 
@@ -85,9 +95,9 @@ kind: "package-reference"
 
 | 文件 | 职责 |
 |---|---|
-| [`src/index.ts`](src/index.ts) | 插件入口：`ToolResultPruner` 服务、`pruneSession` / `pruneContent` / `measureContent` |
-| [`src/config.ts`](src/config.ts) | `PRUNE_MARKER`、默认值、码点计数、预算验证 |
-| [`src/types.ts`](src/types.ts) | `ToolResultPruneConfig`、`ResolvedConfig`、`PrunedEntry`、`PruneResult` |
+| [`src/index.ts`](src/index.ts) | 插件入口：`ToolResultPruner` 服务（`pruneSession`、`pruneAgedToolResults`、`deduplicateRepeatedToolResults`、`foldSupersededFileReads`、`pruneContent`、`measureContent`） |
+| [`src/config.ts`](src/config.ts) | `PRUNE_MARKER`、`DEFAULTS`、`AGED_PRUNE_DEFAULTS`、`DUPLICATE_PRUNE_DEFAULTS`、`STALE_READ_PRUNE_DEFAULTS`、码点工具与选项校验 |
+| [`src/types.ts`](src/types.ts) | `ToolResultPruneConfig`、轮龄／去重／过期读选项类型、`PrunedEntry`、`PruneResult` |
 
 </details>
 
@@ -113,7 +123,7 @@ kind: "package-reference"
 
 #### 模型看到的内容
 
-一旦满足压缩触发条件，后续请求看到的将是保留的头部、`\n\n[... tool result middle pruned ...]\n\n` 和保留的尾部，而非被移除的文本。富内容块保持原有顺序。模型不会看到原文的第二份副本。
+在达到硬阈值前的渐进式遮蔽（`progressiveMaskRatio`）或压缩触发条件满足后，后续请求看到的将是针对较早冗余或超大工具输出的紧凑替换：头部 + `\n\n[... tool result middle pruned ...]\n\n` + 尾部（旧错误结果使用尾部偏重的 `errorBudget`）、针对较早重复输出的 `[Duplicate output of <toolName> (<chars> chars) omitted — identical content appears verbatim later in this conversation]`，或针对被更新读取覆盖／已被修改的旧读取的 `[Stale file read of <path> (<chars> chars) omitted — ...]`。富内容块保持原有顺序，按轮龄遮蔽期间受 `protectRecentUserTurns` 保护的近期轮次保持逐字完整，模型不会看到原文的第二份副本。
 
 #### Token 影响
 

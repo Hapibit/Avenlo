@@ -29,7 +29,7 @@ kind: "package-reference"
 
 ### 你会得到什么
 
-默认设置下你会获得四种行为：会话向模型上下文上限增长时自动压缩；提供方确认上下文溢出错误后的恢复（先压缩再重试该请求）；通过 `/compact` 命令按需压缩；以及——挂载修剪器时——压缩前对超大工具输出的修剪。
+默认设置下你会获得五种行为：挂载修剪器后在达到硬压缩阈值前执行的零 LLM 渐进式遮蔽（`deduplicateRepeatedToolResults`、`foldSupersededFileReads` 与 `pruneAgedToolResults`）；会话向模型上下文上限增长时的自动压缩（可选通过 `preCompactRatio` 启用非阻塞后台预压缩，以及通过 `proactiveFold` 启用 AgentFold 子任务主动折叠）；提供方确认上下文溢出错误后的恢复（先压缩再重试该请求）；通过 `/compact` 按需压缩或通过 `foldCompletedSubtask()` 显式折叠已完成子任务；以及压缩前对超大工具输出的完整修剪。
 
 ### 最小可用组合
 
@@ -72,7 +72,10 @@ kind: "package-reference"
 | `maxTokens` | `headroomTokens`（`65536`） | 正数摘要输出上限，包含提供方计入的推理 token。显式模型上限覆盖显式全局上限；否则跟随解析后的余量。 |
 | `compactionRetries` | `1` | 压力仍高于阈值时，在首次压缩后进行的额外尝试次数。 |
 | `maxOverflowRetries` | `1` | 已确认上下文窗口溢出后的最大重试次数；`0` 只禁用恢复。 |
-| `modelPolicies` | `[]` | 针对个别模型路由的精确 `{ provider, model, ...partialPolicy }` 覆盖。 |
+| `progressiveMaskRatio` | `0.55`（随附 Web preset 为 `0.14`） | 挂载 `toolResultPruner` 时在硬阈值之前触发零 LLM 渐进式遮蔽（`deduplicateRepeatedToolResults`、`foldSupersededFileReads`、`pruneAgedToolResults`）的窗口比例，必须低于 `thresholdRatio`；设为 `0` 或 `false` 禁用。 |
+| `preCompactRatio` | —（随附 Web preset 为 `0.72`） | 位于 `(0, 1)` 的 `thresholdTokens` 比例；达到时向 `PreCompactionCache` 启动非阻塞后台预压缩；设为 `false` 或省略则禁用。 |
+| `proactiveFold` | 默认关闭（`enabled: false`） | 可选的 AgentFold 子任务粒度主动折叠配置：`{ enabled?: false, triggerRatio?: 0.55, minSpanTokens?: 1500, minToolCalls?: 2, retainRecentSubtasks?: 1 }`。 |
+| `modelPolicies` | `[]` | 针对个别模型路由的精确 `{ provider, model, ...partialPolicy }` 覆盖（包含 `progressiveMaskRatio` 与 `preCompactRatio`）。 |
 | `auto` | `true` | 启用自动压缩与溢出恢复；设为 `false` 则仅手动执行。 |
 
 配置错误会快速失败：未知设置、重复的按模型覆盖、无效 token 数、两种保留形式同时出现，或保留比例不小于阈值比例，都会在加载时拒绝插件。模型首次使用时，`W − O − B` 必须为正，且解析出的保留预算必须低于触发阈值。余量为零时，必须在全局或对应模型策略中显式设置正数 `maxTokens`。小窗口部署必须配置适合其容量的余量；降低 `thresholdRatio` 可以提早压缩。
@@ -85,9 +88,13 @@ kind: "package-reference"
 
 挂载 `dsh-command-compact` 后，在聊天 UI 中输入 `/compact` 即可立即压缩，即使未达到压力阈值。命令会报告压缩了多少历史项以及估算节省的 token 数。当 agent 正在轮次中或压缩已在运行时，`/compact` 会报告压缩暂不可用；运行期间你发送的提示词会被接受，并在压缩结束后才开始。
 
-### 修剪超大工具输出
+### 渐进式遮蔽、后台预压缩与 AgentFold
 
-在本包之前挂载 `dsh-compaction-tool-result-pruner`，即可在压缩过程中修剪超大工具结果。修剪不发起模型调用，并可能完全省去摘要：当修剪后的对话在阈值之内时，压缩会跳过摘要。修剪只在压缩触发条件满足后运行——低于压力的对话绝不会被触碰。
+在本包之前挂载 `dsh-compaction-tool-result-pruner`，即可在不发起额外模型调用的前提下回收上下文：
+
+- **零 LLM 渐进式遮蔽（`progressiveMaskRatio`）**：在达到硬触发阈值 `thresholdTokens` 之前，一旦用量达到 `progressiveMaskTokens`（默认窗口比例 `0.55`，随附 Web preset 的按模型策略设为 `0.14`），`compactIfNeeded` 依次执行 `deduplicateRepeatedToolResults` → `foldSupersededFileReads` → `pruneAgedToolResults`，每步结束后重新计量。在主动折叠、达到硬阈值压缩及上下文溢出恢复前仍会运行完整 `pruneSession`；若修剪后用量回落到 `thresholdTokens` 以下，则直接跳过摘要。
+- **后台预压缩（`preCompactRatio` / `PreCompactionCache`）**：配置 `preCompactRatio`（如随附 Web preset 中的 `0.72`）且用量在低于 `thresholdTokens` 时越过 `floor(thresholdTokens × preCompactRatio)`，会启动不阻塞当前轮次的后台摘要。`PreCompactionCache`（`src/precompact.ts`，默认空闲 TTL 300 秒并调用 `.unref()` 定时器）以 `(start, end, replaceGeneration, targetKey, rangeDigest, toolsDigest)` 作为确定性键，在正式压缩触发时复用匹配的就绪或在途摘要，并在表层替换、路由或工具目录变化、会话／Agent 销毁或插件卸载时确定性地中止并失效。
+- **AgentFold 子任务折叠（`proactiveFold` / `foldCompletedSubtask`）**：`src/agent-fold.ts` 将非系统历史划分为工具调用成对平衡的用户子任务跨度，支持对单个高开销已完成子任务执行**细粒度（`granular`）**浓缩，或将较早的检查点与多个已完成子任务执行**深度（`deep`）**合并，同时逐字保留最近的 `retainRecentSubtasks` 个子任务。可通过 `proactiveFold: { enabled: true, ... }` 自动启用（发起辅助 LLM 调用前同样先跑零成本去重／过期读折叠／剪枝），也可在轮次内或空闲会话上直接调用 `foldCompletedSubtask(agent, signal, options)`。
 
 -----
 
@@ -132,10 +139,12 @@ kind: "package-reference"
 
 | 文件 | 职责 |
 |---|---|
-| [`src/index.ts`](src/index.ts) | 插件入口：`BasicCompactionEngine`、自动 listener、入口点分发 |
+| [`src/index.ts`](src/index.ts) | 插件入口：`BasicCompactionEngine`、自动 listener、渐进式遮蔽、`foldCompletedSubtask`、入口点分发 |
+| [`src/agent-fold.ts`](src/agent-fold.ts) | AgentFold 子任务跨度检测（`detectSubtaskSpans`）与细粒度／深度折叠选择（`selectProactiveFoldRange`） |
+| [`src/precompact.ts`](src/precompact.ts) | 双水位后台 `PreCompactionCache` 与确定性跨度／工具目录键控（`PreCompactionKey`） |
 | [`src/region.ts`](src/region.ts) | 保留选择与共享的先记录标记压缩事务 |
-| [`src/summarizer.ts`](src/summarizer.ts) | 默认 `ctx.llm.stream()` 摘要、检查点框定、安全摘要投影 |
-| [`src/config.ts`](src/config.ts) | 加载时验证与路由模型策略解析 |
+| [`src/summarizer.ts`](src/summarizer.ts) | 默认 `ctx.llm.stream()` 摘要、结构化锚点提取、检查点框定、安全摘要投影 |
+| [`src/config.ts`](src/config.ts) | 加载时验证（`progressiveMaskRatio`、`preCompactRatio`、`proactiveFold`）与路由模型策略解析 |
 | [`src/types.ts`](src/types.ts) | `BasicCompactionConfig` 与已解析策略词汇 |
 
 </details>

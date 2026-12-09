@@ -1,5 +1,5 @@
 ---
-description: "Avenlo 桌面宠物设置页、浏览器悬浮载体与原生 Electron 桥接，负责形象导入、成长阶段、动作调度与会话输入。"
+description: "Avenlo 桌面宠物设置页、主动关怀与文件整理控件、浏览器悬浮载体、待办提醒调度及原生 Electron 桥接。"
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-在设置中管理桌面宠物配置、形象、成长阶段映射与窗口偏好，并通过原生桌面桥接或页内浏览器载体投影活动桌宠。宠物实例、形象、成长映射与窗口偏好由 Host `avenloPet` 拥有；本包保留表单草稿与瞬时连接状态。
+在设置中管理桌面宠物配置、形象、成长阶段映射、主动关怀档位、文件整理规则与历史账本及窗口偏好，并通过原生桌面桥接或页内浏览器载体投影活动桌宠。宠物实例、形象、成长映射与窗口偏好由 Host `avenloPet` 拥有；本包保留表单草稿、提醒调度、点击音效反馈与瞬时连接状态。
 
 ## 目录
 
@@ -34,6 +34,13 @@ kind: "package-reference"
 清单包含 `id`、`version`、`actions`；动作包含 `name`、`file`、`role`（`idle`、`action`、`speaking`），必须有 idle。文件名与所选视频对应。页面上传选中文件内容，不传本地磁盘根；Host 校验素材与预算。用户需具备所选素材的使用权。
 
 导入或应用成长阶段先准备隐藏候选。原生首帧准备成功后，Host 才提交；还需匹配的激活回执才能执行动作。解码失败直接确认 Host 失败，不再次丢弃原生端已释放的候选；保存失败则丢弃已准备候选，保留原有效形态。动作受理、实际播放与终态回执分别显示，不混为完成。
+
+### 主动关怀、文件整理界面与客户端辅助模块
+
+- **`PetProactiveSection`（`src/client/PetProactiveSection.tsx`）**：管理主动搭话开关、4 档相处氛围预设（`focus-silent`、`quiet-companion`、`normal-buddy`、`chatty-clingy`）、L0 桌面伴视、桌面监听/贴边探头/窗口伴随开关、每日轮次与 Token 用量账本、语音播报、自动碎碎念间隔及按住说话快捷键。
+- **`PetOrganizerLedgerSection`（`src/client/PetOrganizerLedgerSection.tsx`）**：可视化桌面文件整理历史账本，支持按状态（`all`、`moved`、`undone`）与关键字筛选，并对单条记录执行定位打开（`openOrganizedEntry`）、重新归类（`refileOrganizedEntry`）与撤销还原（`undoOrganizedEntry`）。
+- **`PetOrganizerRulesSection`（`src/client/PetOrganizerRulesSection.tsx`）**：自定义整理规则编辑器（排除模式、扩展名覆写、关键词覆写，每类上限 64 条并做 Windows 安全分类名校验），配套支持最多 200 条路径的预演面板（`previewOrganizeFiles`）。
+- **网页音效、待办提醒客户端与余额格式化（`web-pet-voice-pack.ts`、`todo-reminder-client.ts`、`balance-display.ts`）**：`createWebPetVoicePackPlayer` 仅在 `'tap'` 时以单例内联 `click-duck.wav`（音量 `0.5`、`100 ms` 节流）播放点击音效，其余事件静默以避免与实时 TTS 语音冲突。`todo-reminder-client.ts`（`createReminderTargets` 及基于 `TodoReminderRunner` 的 `TodoReminderClient`）追踪每宠的拥有者令牌、渲染代次、可见性与睡眠态，将到期个人待办投递给清醒桌宠窗口或允许的系统通知。`balance-display.ts`（`formatMoney`、`formatWallets`）采用纯字符串与 `BigInt` 运算（无浮点精度漂移）在 256 字符内格式化各币种余额（含充值与赠金分项）且不截断币种或金额。
 
 -----
 
@@ -85,7 +92,7 @@ kind: "package-reference"
 
 - 原生窗口、透明、焦点、DPI、视频、语音、模型执行和安装资源均需真实设备验证，隔离替身测试不能证明这些行为。桌宠窗口本身没有麦克风权限。
 
-owner 资源、控制页、桥客户端与播放器测试使用隔离资料及原生/视频替身，不能证明 Windows 透明、焦点、DPI、实际解码、音频、模型执行或安装资源。当前执行证据及剩余验收由外层 `EXECPLAN.md` 索引。
+owner 资源、控制页、桥客户端与播放器测试使用隔离资料及原生/视频替身，不能证明 Windows 透明、焦点、DPI、实际解码、音频、模型执行或安装资源，这些能力需在真实桌面设备上另行验收。
 
 <a id="dev-note"></a>
 ### 开发备注

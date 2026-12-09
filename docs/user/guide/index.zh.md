@@ -2,11 +2,11 @@
 
 [English](index.md) | 中文
 
-请先按照[根目录 README](../../../README.zh.md#run) 中的说明启动 Web UI；命令会打印其访问地址。本指南从服务器已经运行的状态开始。`dsh` 进程会把启动时所在的目录作为默认文件系统位置；全新的 Web UI 则不会选中任何工作区，你需要添加一个工作区。
+请先按照[开发指南](../../development.zh.md#setup-tutorial)中的说明启动 Avenlo（`dsh`）Web UI；命令会打印其访问地址。本指南从服务器已经运行的状态开始。`dsh` 进程会把启动时所在的目录作为默认文件系统位置；全新的 Web UI 则不会选中任何工作区，你需要添加一个工作区。
 
 ## 配置模型
 
-打开**设置 → 模型**，输入 [DeepSeek API 密钥](https://platform.deepseek.com/)并保存。模型路由会立即可用，不需要重启服务器。
+打开**设置 → 模型**，输入 [DeepSeek API 密钥](https://platform.deepseek.com/)，或配置预置的阿里云百炼（`aliyun-bailian`，`DASHSCOPE_API_KEY`）提供商并保存。模型路由会立即可用，不需要重启服务器。
 
 [模型配置指南](./providers.zh.md)介绍其他提供方和自定义 OpenAI 兼容端点。
 

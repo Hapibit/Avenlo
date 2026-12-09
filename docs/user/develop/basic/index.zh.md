@@ -2,7 +2,7 @@
 
 [English](index.md) | 中文
 
-本教程会创建一个最小的 Harness 插件，并将其加载到 Web UI 中。请从已完成[从源码运行路径](../../../../README.zh.md#run-from-source)的仓库检出开始。
+本教程会创建一个最小的 Avenlo（`dsh`）插件，并将其加载到 Web UI 中。请从已完成[搭建教程](../../../development.zh.md#setup-tutorial)的仓库检出开始。
 
 ## 创建本地项目
 
@@ -45,12 +45,12 @@ export function apply(ctx: Context) {
 
 ## 注册到 cordis.yml
 
-在仓库根目录运行 `pwd`，然后创建 `scratch-plugin/cordis.yml`，作为插入本地插件的 Web 覆盖层。请将下文的 `/absolute/path/to/deepseek-harness` 替换为命令打印的路径：
+在 `dsh/` 工作区根目录运行 `pwd`，然后创建 `scratch-plugin/cordis.yml`，作为插入本地插件的 Web 覆盖层。请将下文的 `/absolute/path/to/Avenlo/dsh` 替换为命令打印的路径：
 
 ```yaml
 - insert:
     - id: hello
-      name: '/absolute/path/to/deepseek-harness/scratch-plugin/src/my-plugin.ts'
+      name: '/absolute/path/to/Avenlo/dsh/scratch-plugin/src/my-plugin.ts'
 ```
 
 插件路径必须是绝对路径。patch 文件只贡献配置，不会改变 loader 解析模块路径时使用的 profile 目录。

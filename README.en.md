@@ -63,22 +63,22 @@ Chat, co-edited graphs, interactive explainers, a private knowledge base, and re
 ## Core Features
 
 - **Interactive Explainers & Practice Guard**
-  When an algorithm or system gets hard to follow, Avenlo skips walls of text and builds a hands-on interactive experiment right inside chat so you can adjust parameters and see how it works. Turn on Practice Guard around your core directories, and Avenlo sticks to scaffolding and hints—leaving the key implementation for you to write yourself.
+  When an algorithm or system gets hard to follow, Avenlo builds an offline hands-on interactive experiment right inside chat so you can tweak parameters and see how it works. Turn on Practice Guard around your core directories to combine strict anti-ghostwriting slot locks with a live 4-tier diagnostic scaffolding ladder—guiding step by step without writing your core code.
 
 - **Live Graph Workbench**
   Open a canvas right beside your conversation to map out architectures, flowcharts, and knowledge structures as you talk. Click any node to keep exploring from there and untangle complex ideas together.
 
 - **Your Local Knowledge Base**
-  Drop in papers, scanned PDFs, Word, Excel, PowerPoint decks, notes, and source code to ask questions right away. Everything stays on your computer, and every answer points straight back to the exact source page.
+  Drop in papers, scanned PDFs, Word, Excel, PowerPoint decks, notes, and source code to ask questions right away. Supports native PDF table-of-contents inspection before deep page reads and deterministic numeric/clause citation verification, with every answer pointing straight back to the exact source page.
 
 - **Transparent Long-Term Memory & AI Companion**
-  Avenlo remembers your habits, project context, and easy-to-forget concepts so it grows more helpful over time. Every memory is visible, sensitive changes ask for confirmation before saving, and anything can be edited or rolled back in one click. You can also tailor your companion's personality, speaking style, and daily routine.
+  Remembers your habits, project context, and study weak spots with bi-temporal validity windows, 2-hop dependency staleness flags (`stale_suspect`) on fact updates, and structured recovery skill cards. Every memory is inspectable, sensitive changes ask before saving, and anything can be edited or undone in one click; companion personality, tone, and routine remain customizable.
 
 - **Screen Assistance & Live Voice**
-  Avenlo can understand what is on your screen, with strict separation between view-only assistance and taking action—and a one-click revoke control always pinned at the top. Press a shortcut to jump into live voice chat and move seamlessly between speech and text.
+  Supports Windows UI Automation semantic control invocation with post-action visual/focus verification, automatic password-control skipping, and secret redaction—with strict separation between view-only observation and primary-screen/window control plus a one-click revoke bar. Press a shortcut to jump into live voice chat seamlessly.
 
-- **Desktop Companion & One-Click Desk Tidy**
-  Pin a custom 2D companion to your desktop to keep you company and remind you of tasks. When your desktop gets cluttered, organize files into clean categories in one click—moving only, never deleting, with instant one-click restore.
+- **On-Demand Tool Loading & Desktop Companion**
+  Keeps 7 core memory and knowledge tools eager on Turn 1 while activating 33 specialized tools on demand via bilingual search (79.1% lower Turn-1 tool schema payload across the 40-tool catalog). Includes a customizable 2D desktop companion and one-click desk tidy—moving only, never deleting, with instant restore.
 
 ---
 
@@ -101,8 +101,8 @@ Requirements: Node `^22.19.0 || >=24.0.0`, `pnpm@11.28.5`.
 
 ```bash
 pnpm install --frozen-lockfile
-pnpm run verify-avenlo-invariants
-pnpm run build:lib && pnpm run build:web
+pnpm run control-avenlo -- doctor
+pnpm run build
 ```
 
 See the [Avenlo Service Catalog](docs/subsystems/avenlo-services.md) and [Development Guide](docs/development.md) for module contracts and technical architecture.

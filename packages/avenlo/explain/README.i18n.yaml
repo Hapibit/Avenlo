@@ -3,20 +3,20 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/avenlo/explain/README.md
 /:
-  en: 36636f95bc4acb47
-  zh: 60167d6c8c3f30d2
+  en: b1556b327dc47f0b
+  zh: 3a0249cd35f51607
 /deepseek-ai-dsh-avenlo-explain:
   en: 8e604d8996a3dc91
   zh: 02c7109f7587c02d
 /deepseek-ai-dsh-avenlo-explain/summary:
-  en: 4193094689b2fd30
-  zh: 35710b406799f7a1
+  en: f6b70b7baf173fbb
+  zh: 955778a33f92aed2
 /deepseek-ai-dsh-avenlo-explain/table-of-contents:
   en: 43111eeb3533210e
   zh: d53f42d287c8b141
 /deepseek-ai-dsh-avenlo-explain/validation-and-durability:
-  en: 3cde914be8399778
-  zh: c13114723d6a4de3
+  en: 1d979017bffbb8bd
+  zh: b49b90bf03229df7
 /deepseek-ai-dsh-avenlo-explain/source-reuse:
   en: fcf6d8e543065c76
   zh: 8c6537c1d5c4ba40
@@ -27,17 +27,17 @@
   en: 3eb5e67a54ab2f22
   zh: 96b06a53dac305a4
 /deepseek-ai-dsh-avenlo-explain/model-experience/inline-explanation-widget-tool/what-the-model-sees:
-  en: 27513e449f5d7931
-  zh: 8f6dd6fde720a806
+  en: e55e488083af806d
+  zh: 50c3c1005cd877b1
 /deepseek-ai-dsh-avenlo-explain/model-experience/inline-explanation-widget-tool/token-effect:
-  en: 0a6e8abf741513b2
-  zh: 3bfad964b868b8a6
+  en: e565db4876cca814
+  zh: e06d9f4a087db4cc
 /deepseek-ai-dsh-avenlo-explain/model-experience/inline-explanation-widget-tool/kv-cache-effect:
-  en: 869b06d4f0a8f652
-  zh: d8199d11933cd427
+  en: 69f1e35dde5212bb
+  zh: fe6bd41537534da7
 /deepseek-ai-dsh-avenlo-explain/known-limitations-and-deferred-work:
-  en: 80b025d5b5cff1e6
-  zh: 000d869d7a9905ec
+  en: d5d04140b4c67fd9
+  zh: 14288220dc957912
 /deepseek-ai-dsh-avenlo-explain/known-limitations-and-deferred-work/dev-note:
   en: e67f633dc6fe7773
   zh: 3bb0c20c93f16f98

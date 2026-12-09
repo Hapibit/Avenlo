@@ -3,20 +3,23 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/client/ui-avenlo-pet/README.md
 /:
-  en: c98d0583d03aa812
-  zh: ff6a468636ddd944
+  en: 5258c75d2f1bb5e0
+  zh: 2fc393f61e59d309
 /deepseek-ai-dsh-client-ui-avenlo-pet:
   en: aa91e89be965015d
   zh: 380021294dcccfc8
 /deepseek-ai-dsh-client-ui-avenlo-pet/summary:
-  en: 5717869c4463897f
-  zh: f5a0c934fedff8f0
+  en: 17aa878e3808e9ae
+  zh: fb49508276d90455
 /deepseek-ai-dsh-client-ui-avenlo-pet/table-of-contents:
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
 /deepseek-ai-dsh-client-ui-avenlo-pet/use-this-package:
-  en: 72ad66782905b858
-  zh: 56b6fe2c110c798c
+  en: 37d9bb2b2e3f9fe9
+  zh: cc849721b7443cb7
+/deepseek-ai-dsh-client-ui-avenlo-pet/use-this-package/proactive-controls-file-organizer-ui-and-client-helpers:
+  en: f9a728ffba97af3a
+  zh: b341f33069c26300
 /deepseek-ai-dsh-client-ui-avenlo-pet/understand-the-implementation:
   en: 945094539c9daff5
   zh: a0ec8725a485456b
@@ -39,8 +42,8 @@
   en: 978d875e280a3de1
   zh: e5126321007aa957
 /deepseek-ai-dsh-client-ui-avenlo-pet/known-limitations-and-deferred-work:
-  en: d7bf8d8944adbf1f
-  zh: a6c05d27072ed466
+  en: e1d2cb606c9711e5
+  zh: 3e59535fad8eedf7
 /deepseek-ai-dsh-client-ui-avenlo-pet/known-limitations-and-deferred-work/dev-note:
   en: e67f633dc6fe7773
   zh: 3bb0c20c93f16f98
