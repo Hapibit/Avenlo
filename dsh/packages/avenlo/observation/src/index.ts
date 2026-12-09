@@ -14,8 +14,12 @@ import type {} from '@deepseek-ai/dsh-user-questions'
 import {
   AmbientSenseMonitor,
   classifyForegroundSample,
+  computeAdaptiveWatchDelayMs,
   computeLumaMadScore,
   DEFAULT_AMBIENT_POLL_MS,
+  WATCH_BACKOFF_CAP_FLOOR_MS,
+  WATCH_BACKOFF_DEEP_STATIC_TICKS,
+  WATCH_BACKOFF_STATIC_TICKS,
   WATCH_DIFF_POLL_MS,
   WATCH_MAD_CAPTURE_THRESHOLD,
   WATCH_MAD_STATIC_THRESHOLD,
@@ -24,6 +28,7 @@ import {
 } from './ambient-sense.ts'
 import type { AmbientSenseMonitorOptions } from './ambient-sense.ts'
 import {
+  ALLOWED_UIA_PATTERNS,
   assertWindowScopedHotkeyAllowed,
   buildPersistentPowerShellBootstrapScript,
   buildPowerShellScreenshotQuery,
@@ -36,12 +41,14 @@ import {
   mapImageCoordsToScreen,
   MAX_SCREENSHOT_DIMENSION,
   MAX_SCREENSHOT_PNG_BYTES,
+  MAX_UI_IDENTIFIER_CODEPOINTS,
   MAX_UI_TREE_DEPTH,
   MAX_UI_TREE_ELEMENTS,
   MAX_UI_TREE_VISITED,
   normalizeHotkeyVirtualKeys,
   normalizeSinglePressKey,
   normalizeWindowsSendKey,
+  parsePowerShellFocusProbeJson,
   parsePowerShellScreenshotJson,
   parsePowerShellSenseJson,
   parsePowerShellUiTreeJson,
@@ -84,12 +91,15 @@ import {
   ObservationStateRegistry,
 } from './state.ts'
 import {
+  OBSERVATION_TOOL_KEYWORDS,
   ObservationController,
   parseObservationAction,
+  POST_ACTION_MAD_CHANGE_THRESHOLD,
   registerObservationTools,
 } from './tools.ts'
 import type {
   ObserveScreenResult,
+  OptionalObservationToolDeferralService,
   RawActionInput,
 } from './tools.ts'
 import {
@@ -114,7 +124,9 @@ import type {
   CoordinateSpace,
   DesktopPulseService,
   DesktopPulseSnapshot,
+  FocusedElementProbe,
   HotkeyVirtualKey,
+  InvokeElementPattern,
   LocalObservationBackendOptions,
   MouseButton,
   ObservationAction,
@@ -127,10 +139,13 @@ import type {
   ObservationSnapshot,
   ObservationUiStatus,
   ObservedWindow,
+  PostActionDiff,
+  PostActionVerificationSource,
   RawForegroundSenseSample,
   RawWatchThumbnailSample,
   ScreenInspectionRequest,
   ScreenInspectionResult,
+  UiAutomationPatternName,
   UiElementNode,
   UiTreeSnapshot,
   WatchBufferedFrame,
@@ -171,6 +186,7 @@ declare module '@deepseek-ai/cordis' {
 }
 
 export {
+  ALLOWED_UIA_PATTERNS,
   AmbientSenseMonitor,
   assertLiveRootAgent,
   assertWindowScopedHotkeyAllowed,
@@ -179,6 +195,7 @@ export {
   buildPowerShellUiTreeQuery,
   buildPowerShellWindowQuery,
   classifyForegroundSample,
+  computeAdaptiveWatchDelayMs,
   computeLumaMadScore,
   CONTROL_ALLOW_ONCE_LABEL,
   CONTROL_ALLOW_SESSION_LABEL,
@@ -194,6 +211,7 @@ export {
   mapImageCoordsToScreen,
   MAX_SCREENSHOT_DIMENSION,
   MAX_SCREENSHOT_PNG_BYTES,
+  MAX_UI_IDENTIFIER_CODEPOINTS,
   MAX_UI_TREE_DEPTH,
   MAX_UI_TREE_ELEMENTS,
   MAX_UI_TREE_VISITED,
@@ -204,6 +222,7 @@ export {
   OBSERVATION_MAX_BYTES,
   OBSERVATION_SETTINGS_FORMAT,
   OBSERVATION_STATE_DOMAIN,
+  OBSERVATION_TOOL_KEYWORDS,
   OBSERVE_ALLOW_ONCE_LABEL,
   OBSERVE_ALLOW_SESSION_LABEL,
   ObservationConsentManager,
@@ -214,12 +233,14 @@ export {
   ObservationUiRemote,
   parseObservationAction,
   parseObservationSettingsJson,
+  parsePowerShellFocusProbeJson,
   parsePowerShellScreenshotJson,
   parsePowerShellSenseJson,
   parsePowerShellUiTreeJson,
   parsePowerShellWatchThumbJson,
   parsePowerShellWindowsJson,
   PersistentPowerShellHost,
+  POST_ACTION_MAD_CHANGE_THRESHOLD,
   READ_ONLY_ACTION_ERROR_MESSAGE,
   registerObservationTools,
   resolveObservationSettingsPath,
@@ -227,6 +248,9 @@ export {
   toAbortedObservationError,
   UI_TREE_TIMEOUT_MS,
   UNTRUSTED_UI_WARNING,
+  WATCH_BACKOFF_CAP_FLOOR_MS,
+  WATCH_BACKOFF_DEEP_STATIC_TICKS,
+  WATCH_BACKOFF_STATIC_TICKS,
   WATCH_DIFF_POLL_MS,
   WATCH_MAD_CAPTURE_THRESHOLD,
   WATCH_MAD_STATIC_THRESHOLD,
@@ -243,7 +267,9 @@ export type {
   CoordinateSpace,
   DesktopPulseService,
   DesktopPulseSnapshot,
+  FocusedElementProbe,
   HotkeyVirtualKey,
+  InvokeElementPattern,
   LocalObservationBackendOptions,
   MouseButton,
   ObservationAction,
@@ -262,16 +288,20 @@ export type {
   ObservationUiStatus,
   ObservedWindow,
   ObserveScreenResult,
+  OptionalObservationToolDeferralService,
   ParsedPowerShellScreenshot,
   PersistentPowerShellChild,
   PersistentPowerShellCommand,
   PersistentPowerShellHostOptions,
   PersistentPowerShellResponse,
+  PostActionDiff,
+  PostActionVerificationSource,
   RawActionInput,
   RawForegroundSenseSample,
   RawWatchThumbnailSample,
   ScreenInspectionRequest,
   ScreenInspectionResult,
+  UiAutomationPatternName,
   UiElementNode,
   UiTreeSnapshot,
   WatchBufferedFrame,
@@ -399,6 +429,12 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         sampleWatchThumbnail: (request, signal) =>
           defaultBackend.sampleWatchThumbnail?.(request, signal) ?? Promise.resolve(null),
       }),
+    ...(defaultBackend.probeFocusedElement === undefined
+      ? {}
+      : {
+        probeFocusedElement: (request, signal) =>
+          defaultBackend.probeFocusedElement?.(request, signal) ?? Promise.resolve(null),
+      }),
     dispose: () => { defaultBackend.dispose?.() },
     get performAction() {
       return controlEnabled ? defaultPerform : undefined
@@ -423,6 +459,12 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         : {
           sampleWatchThumbnail: (request, signal) =>
             active.sampleWatchThumbnail?.(request, signal) ?? Promise.resolve(null),
+        }),
+      ...(active.probeFocusedElement === undefined
+        ? {}
+        : {
+          probeFocusedElement: (request, signal) =>
+            active.probeFocusedElement?.(request, signal) ?? Promise.resolve(null),
         }),
       ...(active.dispose === undefined ? {} : { dispose: () => { active.dispose?.() } }),
     }

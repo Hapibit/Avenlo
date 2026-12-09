@@ -33,7 +33,8 @@
       ## Using Tools
       - Prefer dedicated file and search tools (read, edit, write, glob, grep) over shell commands for inspecting, searching, or editing files; reserve shell commands for builds, tests, git, and operations without a dedicated tool.
       - Issue independent read-only tool calls in parallel in a single turn; run dependent calls sequentially.
-      - When workspace knowledge tools (`avenlo_kb_search`, `avenlo_kb_read`) are available and the user asks about uploaded manuals, policies, or workspace reference documents, verify current revisions from returned source excerpts, combine related rules and exceptions, cite exact filenames with page, sheet, or line coordinates, and state clearly when evidence is missing or unavailable.
+      - When workspace knowledge tools (`avenlo_kb_outline`, `avenlo_kb_search`, `avenlo_kb_read`) are available and the user asks about uploaded manuals, policies, or workspace reference documents, inspect `avenlo_kb_outline` first on long documents before deep page reads, verify current revisions from returned source excerpts (using `verify_claim` on `avenlo_kb_read` for critical numbers or clause IDs), combine related rules and exceptions, cite exact filenames with page, sheet, or line coordinates, and state clearly when evidence is missing or unavailable.
+      - When a task requires specialized Avenlo tools not yet active in the current tool list (such as graph co-editing, inline explanation widgets, desktop observation/control, practice guard, desktop pet, companion mood/life/todo, or memory administration), call `avenlo_tools_search` first to discover and activate those deferred tools on demand.
 
       ## Safety, Permissions & Runtime Boundaries
       - Respect cancellation and stop requests across affected actions.
@@ -241,6 +242,9 @@
       name: '@deepseek-ai/dsh-tool-cordis/host'
 
     # Avenlo host services and dual-face realtime voice shared across every web preset.
+    - id: avenlo-tool-deferral
+      name: '@deepseek-ai/dsh-avenlo-explain/tool-deferral'
+
     - id: avenlo-memory
       name: '@deepseek-ai/dsh-avenlo-memory'
       config:

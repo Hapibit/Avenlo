@@ -10,9 +10,15 @@ import { ALIYUN_TTS_SYSTEM_VOICES, aliyunCustomizationUrl } from './aliyun/voice
 import { ALIYUN_TTS_VOICE_MODEL } from './aliyun/voices.js'
 import { aliyunEndpointRegion, aliyunInferenceBaseUrl, requiresOmniWorkspace, resolveAliyunConfig, type AliyunConfig } from './aliyun/config.js'
 import { aliyunWorkspaceBaseUrl, type AliyunRegion } from './aliyun/protocol.js'
-import { voiceConnectionError, type LiveVoiceError } from './failure.js'
+import { voiceConnectionError, LiveVoiceError } from './failure.js'
 import { PLUGIN_ID } from './ids.js'
-import type { VoiceProviderKind } from './provider/types.js'
+import {
+  DEFAULT_OPENAI_ASR_MODEL,
+  DEFAULT_OPENAI_TTS_MODEL,
+  DEFAULT_OPENAI_TTS_VOICE,
+  isVoiceProviderKind,
+  type VoiceProviderKind,
+} from './kinds.js'
 
 export interface StoredCustomVoice {
   id: string
@@ -53,6 +59,32 @@ export interface StoredProviderConfig {
   targetModel?: string
   /** Last four characters of the stored key, kept only so the settings page can mask it. */
   keyHint?: string
+  /** OpenAI-compatible or local speech server base URL (e.g. `http://127.0.0.1:8000/v1`). */
+  openaiBaseUrl?: string
+  /** OpenAI-compatible ASR model identifier (default `whisper-1`). */
+  openaiAsrModel?: string
+  /** OpenAI-compatible TTS model identifier (default `tts-1`). */
+  openaiTtsModel?: string
+  /** OpenAI-compatible TTS voice identifier (default `alloy`). */
+  openaiTtsVoice?: string
+  /** Last four characters of the stored OpenAI-compatible key for masked display only. */
+  openaiKeyHint?: string
+}
+
+/** 解析后的 OpenAI 兼容 / 本机语音服务运行时配置。 */
+export interface OpenAiCompatibleConfig {
+  /** 规范化后的服务基础地址（无末尾斜杠）；未配置时为空字符串。 */
+  readonly baseUrl: string
+  /** 可选的 Bearer API Key（本机回环地址可省略，远端 HTTPS 地址必填）。 */
+  readonly apiKey?: string
+  /** OpenAI 兼容 ASR 模型名。 */
+  readonly asrModel: string
+  /** OpenAI 兼容 TTS 模型名。 */
+  readonly ttsModel: string
+  /** OpenAI 兼容 TTS 音色名。 */
+  readonly ttsVoice: string
+  /** 播报语速倍率（0.75..1.5，默认 `1`）。 */
+  readonly speechRate: number
 }
 
 export interface AliyunKeyState {
@@ -62,12 +94,18 @@ export interface AliyunKeyState {
 
 export const ALIYUN_CREDENTIAL_KEY = credentialKey(PLUGIN_ID, 'aliyun')
 export const LEGACY_ALIYUN_CREDENTIAL_KEY = credentialKey('dsh-livevoice', 'aliyun')
+/** OpenAI 兼容 / 本机语音提供方独立凭据键，与阿里云密钥完全隔离。 */
+export const OPENAI_COMPATIBLE_CREDENTIAL_KEY = credentialKey(PLUGIN_ID, 'openai-compatible')
 export const DEFAULT_SPEECH_RATE = 1
 export const MIN_SPEECH_RATE = 0.75
 export const MAX_SPEECH_RATE = 1.5
 const DASHSCOPE_CREDENTIAL_REF = brandString<CredentialRef>('DASHSCOPE_API_KEY')
 const PROVIDER_CONFIG_DIR = 'avenlo-voice'
 const PROVIDER_CONFIG_FILE = 'config.json'
+const MAX_OPENAI_BASE_URL_LENGTH = 2_048
+const MAX_OPENAI_MODEL_OR_VOICE_LENGTH = 128
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/u
+const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(['localhost', '127.0.0.1', '[::1]'])
 
 /**
  * 校验并归一化播报语速倍率（0.75..1.5，保留两位小数）。
@@ -93,6 +131,101 @@ export function parseBaseUrl(value: string): string | undefined {
     aliyunCustomizationUrl(trimmed)
     return trimmed
   } catch { return undefined }
+}
+
+function hasCanonicalLoopbackAuthority(raw: string): boolean {
+  const schemeSep = raw.indexOf('://')
+  if (schemeSep < 0) return false
+  const rest = raw.slice(schemeSep + 3)
+  const slashIdx = rest.indexOf('/')
+  const authority = (slashIdx < 0 ? rest : rest.slice(0, slashIdx)).toLowerCase()
+  if (authority.startsWith('[::1]')) {
+    return authority === '[::1]' || /^\[::1\]:\d+$/u.test(authority)
+  }
+  const host = authority.split(':')[0] ?? ''
+  return host === 'localhost' || host === '127.0.0.1'
+}
+
+/**
+ * 校验并规范化 OpenAI 兼容或本机语音服务基础地址。
+ * 远端地址仅允许 `https://`；`http://` 仅允许本机回环地址（`localhost`、`127.0.0.1`、`[::1]`）。
+ * 拒绝内嵌凭据、查询参数、片段标识、控制字符与非 http/https 协议，并剥离末尾多余斜杠。
+ * @param raw - 用户输入的 OpenAI 兼容服务地址。
+ * @returns 规范化后的无尾斜杠地址；不合法时返回 `undefined`。
+ */
+export function parseOpenAiCompatibleBaseUrl(raw: string): string | undefined {
+  if (typeof raw !== 'string' || CONTROL_CHAR_RE.test(raw)) return undefined
+  const trimmed = raw.trim()
+  if (
+    trimmed.length === 0
+    || trimmed.length > MAX_OPENAI_BASE_URL_LENGTH
+    || /\s/u.test(trimmed)
+    || trimmed.includes('?')
+    || trimmed.includes('#')
+    || /^https?:\/\/[^/?#]*@/iu.test(trimmed)
+  ) {
+    return undefined
+  }
+  let url: URL
+  try {
+    url = new URL(trimmed)
+  } catch {
+    return undefined
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return undefined
+  if (url.username !== '' || url.password !== '' || url.search !== '' || url.hash !== '') return undefined
+  const hostname = url.hostname.toLowerCase()
+  if (hostname.length === 0) return undefined
+  if (url.protocol === 'http:') {
+    if (!LOOPBACK_HOSTS.has(hostname) || !hasCanonicalLoopbackAuthority(trimmed)) return undefined
+  }
+  const normalizedPath = url.pathname.replace(/\/+$/u, '')
+  return `${url.origin}${normalizedPath}`
+}
+
+/**
+ * 判断合法的 OpenAI 兼容服务地址是否指向本机回环主机（`localhost`、`127.0.0.1` 或 `[::1]`）。
+ * @param raw - 待检测的基础地址。
+ * @returns 指向受信任本机回环地址时返回 `true`。
+ */
+export function isOpenAiCompatibleLoopbackUrl(raw: string): boolean {
+  const normalized = parseOpenAiCompatibleBaseUrl(raw)
+  if (normalized === undefined) return false
+  try {
+    const hostname = new URL(normalized).hostname.toLowerCase()
+    return LOOPBACK_HOSTS.has(hostname) && hasCanonicalLoopbackAuthority(normalized)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 在不发起网络请求的前提下校验 OpenAI 兼容语音服务配置的本地前置条件。
+ * 本机回环地址可不填 API Key；远端 `https://` 地址必须提供 API Key。
+ * @param config - 已解析的 OpenAI 兼容语音配置。
+ * @returns 缺失或非法配置对应的结构化语音异常；配置可用时返回 `undefined`。
+ */
+export function openAiCompatibleConfigError(config: OpenAiCompatibleConfig): LiveVoiceError | undefined {
+  const normalized = parseOpenAiCompatibleBaseUrl(config.baseUrl)
+  if (normalized === undefined) {
+    return new LiveVoiceError(
+      'signaling',
+      400,
+      'OpenAI-compatible voice base URL must be https:// or a local http:// loopback address.',
+      undefined,
+      'INVALID_BASE_URL',
+    )
+  }
+  if (!isOpenAiCompatibleLoopbackUrl(normalized) && !(config.apiKey !== undefined && config.apiKey.trim().length > 0)) {
+    return new LiveVoiceError(
+      'auth',
+      401,
+      'API key is required for remote OpenAI-compatible voice endpoints.',
+      undefined,
+      'API_KEY_REQUIRED',
+    )
+  }
+  return undefined
 }
 
 /**
@@ -148,7 +281,7 @@ export async function readStoredProviderConfig(): Promise<StoredProviderConfig> 
   const record = objectBody(raw)
   if (record === undefined) return {}
   const config: StoredProviderConfig = {}
-  if (record.provider === 'aliyun') {
+  if (isVoiceProviderKind(record.provider)) {
     config.provider = record.provider
   }
   if (record.transportMode === 'omni' || record.transportMode === 'asr-tts') config.transportMode = record.transportMode
@@ -207,6 +340,39 @@ export async function readStoredProviderConfig(): Promise<StoredProviderConfig> 
   }
   if (typeof record.keyHint === 'string' && record.keyHint.length > 0 && record.keyHint.length <= 8) {
     config.keyHint = record.keyHint
+  }
+  if (typeof record.openaiBaseUrl === 'string') {
+    const openaiBaseUrl = parseOpenAiCompatibleBaseUrl(record.openaiBaseUrl)
+    if (openaiBaseUrl !== undefined) config.openaiBaseUrl = openaiBaseUrl
+  }
+  if (
+    typeof record.openaiAsrModel === 'string'
+    && !CONTROL_CHAR_RE.test(record.openaiAsrModel)
+    && record.openaiAsrModel.trim().length > 0
+  ) {
+    config.openaiAsrModel = record.openaiAsrModel.trim().slice(0, MAX_OPENAI_MODEL_OR_VOICE_LENGTH)
+  }
+  if (
+    typeof record.openaiTtsModel === 'string'
+    && !CONTROL_CHAR_RE.test(record.openaiTtsModel)
+    && record.openaiTtsModel.trim().length > 0
+  ) {
+    config.openaiTtsModel = record.openaiTtsModel.trim().slice(0, MAX_OPENAI_MODEL_OR_VOICE_LENGTH)
+  }
+  if (
+    typeof record.openaiTtsVoice === 'string'
+    && !CONTROL_CHAR_RE.test(record.openaiTtsVoice)
+    && record.openaiTtsVoice.trim().length > 0
+  ) {
+    config.openaiTtsVoice = record.openaiTtsVoice.trim().slice(0, MAX_OPENAI_MODEL_OR_VOICE_LENGTH)
+  }
+  if (
+    typeof record.openaiKeyHint === 'string'
+    && !CONTROL_CHAR_RE.test(record.openaiKeyHint)
+    && record.openaiKeyHint.length > 0
+    && record.openaiKeyHint.length <= 8
+  ) {
+    config.openaiKeyHint = record.openaiKeyHint
   }
   const whaleRecord = objectBody(record.builtinWhale)
   if (whaleRecord !== undefined) {
@@ -494,6 +660,74 @@ export async function storeAliyunKey(ctx: Context, apiKey: string): Promise<bool
   return true
 }
 
+/**
+ * 读取 OpenAI 兼容 / 本机语音服务独立存储的 API Key。
+ * @param ctx - Host Cordis 上下文。
+ * @returns 已保存密钥字符串；未保存或凭据服务不可用时返回 `undefined`。
+ */
+export async function readOpenAiCompatibleKey(ctx: Context): Promise<string | undefined> {
+  const credentials = credentialProvider(ctx)
+  if (credentials === undefined || typeof credentials.readRecord !== 'function') return undefined
+  try {
+    return extractApiKey(await credentials.readRecord(OPENAI_COMPATIBLE_CREDENTIAL_KEY))
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 将 OpenAI 兼容 / 本机语音服务的 API Key 写入独立凭据键（绝不触碰阿里云凭据）。
+ * @param ctx - Host Cordis 上下文。
+ * @param apiKey - 待保存的非空密钥。
+ * @returns 成功写入时返回 `true`，凭据服务不可用时返回 `false`。
+ */
+export async function storeOpenAiCompatibleKey(ctx: Context, apiKey: string): Promise<boolean> {
+  const credentials = credentialProvider(ctx)
+  if (credentials === undefined || typeof credentials.modifyRecord !== 'function') return false
+  await credentials.modifyRecord(OPENAI_COMPATIBLE_CREDENTIAL_KEY, () => Promise.resolve({
+    kind: 'api-key' as const,
+    key: apiKey,
+  }))
+  return true
+}
+
+/**
+ * 删除 OpenAI 兼容 / 本机语音服务独立保存的 API Key。
+ * @param ctx - Host Cordis 上下文。
+ * @returns 成功删除时返回 `true`，凭据服务不支持删除时返回 `false`。
+ */
+export async function deleteOpenAiCompatibleKey(ctx: Context): Promise<boolean> {
+  const credentials = credentialProvider(ctx)
+  if (credentials === undefined || typeof credentials.deleteRecord !== 'function') return false
+  await credentials.deleteRecord(OPENAI_COMPATIBLE_CREDENTIAL_KEY)
+  return true
+}
+
+/**
+ * 解析当前生效的 OpenAI 兼容 / 本机语音服务运行时配置。
+ * @param ctx - Host Cordis 上下文。
+ * @param _env - 可选环境变量来源（保留与阿里云解析签名一致）。
+ * @param candidate - 可选未落盘的候选设置。
+ * @returns 完整的 OpenAI 兼容配置（不含敏感密钥时省略 `apiKey` 字段）。
+ */
+export async function resolveOpenAiCompatibleConfigFor(
+  ctx: Context,
+  _env: NodeJS.ProcessEnv = process.env,
+  candidate?: StoredProviderConfig,
+): Promise<OpenAiCompatibleConfig> {
+  const stored = candidate ?? await readStoredProviderConfig()
+  const storedKey = await readOpenAiCompatibleKey(ctx)
+  const trimmedKey = storedKey?.trim()
+  return {
+    baseUrl: stored.openaiBaseUrl ?? '',
+    ...(trimmedKey !== undefined && trimmedKey.length > 0 ? { apiKey: trimmedKey } : {}),
+    asrModel: stored.openaiAsrModel ?? DEFAULT_OPENAI_ASR_MODEL,
+    ttsModel: stored.openaiTtsModel ?? DEFAULT_OPENAI_TTS_MODEL,
+    ttsVoice: stored.openaiTtsVoice ?? DEFAULT_OPENAI_TTS_VOICE,
+    speechRate: stored.speechRate ?? DEFAULT_SPEECH_RATE,
+  }
+}
+
 /** Resolve the provider region from candidate settings and the environment default. */
 export function resolveConfiguredAliyunRegion(stored: StoredProviderConfig, fallback: AliyunRegion | undefined): AliyunRegion | undefined {
   return stored.region ?? aliyunEndpointRegion(stored.baseUrl ?? '') ?? fallback
@@ -535,9 +769,16 @@ export async function resolveAliyunConfigFor(
   }
 }
 
-export function selectLiveProviderKindFor(
+/**
+ * 读取当前持久化配置中选中的实时语音服务提供方类型（默认回退 `'aliyun'`）。
+ * @param _ctx - Host Cordis 上下文。
+ * @param _env - 环境变量来源。
+ * @returns 当前生效的 {@link VoiceProviderKind}。
+ */
+export async function selectLiveProviderKindFor(
   _ctx: Context,
   _env: NodeJS.ProcessEnv = process.env,
 ): Promise<VoiceProviderKind> {
-  return Promise.resolve('aliyun')
+  const stored = await readStoredProviderConfig()
+  return stored.provider === 'openai-compatible' ? 'openai-compatible' : 'aliyun'
 }

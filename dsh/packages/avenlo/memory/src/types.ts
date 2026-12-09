@@ -51,6 +51,19 @@ export interface MemoryFsrsState {
   readonly lapses: number
   readonly verifiedIntervals: number
 }
+/** ReasoningBank 风格的结构化程序性技能卡（成败蒸馏步骤与避坑提示，绝不含原始工具正文或凭据）。 */
+export interface ProceduralSkillSpec {
+  /** 技能适用的任务目标简述（有界非空文本）。 */
+  readonly goal: string
+  /** 可选适用条件或前置语境说明。 */
+  readonly applicability?: string
+  /** 可复用的确定性操作步骤序列（1–8 步，脱敏无凭据）。 */
+  readonly steps: readonly string[]
+  /** 可选失败教训与避坑提示列表（最多 6 条）。 */
+  readonly pitfallCues?: readonly string[]
+  /** 蒸馏来源结果形态：常规成功链路或失败后调整恢复链路。 */
+  readonly outcome: 'success' | 'failure_recovery'
+}
 /** 表述、实际观察和角色设定明确区分。 */
 export interface MemorySessionSource {
   kind?: 'session'
@@ -119,13 +132,15 @@ export interface MemoryProposal {
   bodySha256?: string
   /** 可选学习域 FSRS-6 DSR 人类掌握状态。 */
   fsrs?: MemoryFsrsState
+  /** 可选 ReasoningBank 程序性技能结构化步骤与避坑卡（steps <= 8，pitfallCues <= 6）。 */
+  proceduralSkill?: ProceduralSkillSpec
 }
 /** 尚未批准的候选项。 */
 export interface MemoryDraft extends MemoryProposal {
   id: MemoryId
   createdAt: string
-  /** 可选草稿分流原因（含并发冲突、子代理提案、闭包审批等）。 */
-  draftReason?: 'sensitive' | 'conflict' | 'scope-upgrade' | 'unverified-paraphrase' | 'cautious' | 'concurrent-conflict' | 'subagent-proposal' | 'oscillation-frozen' | 'tool-derived'
+  /** 可选草稿分流原因（含并发冲突、子代理提案、闭包审批与睡眠期抗腐化整理等）。 */
+  draftReason?: 'sensitive' | 'conflict' | 'scope-upgrade' | 'unverified-paraphrase' | 'cautious' | 'concurrent-conflict' | 'subagent-proposal' | 'oscillation-frozen' | 'tool-derived' | 'dream-hygiene'
   /** 可选审批影响闭包哈希（防 Approval Laundering）。 */
   effectClosureHash?: string
   /** 并发冲突或子代理矛盾时的并列对比条目身份。 */
@@ -195,6 +210,7 @@ export interface RecentNoteInput {
   text: string
   source: MemorySessionSource
   sharing: 'session' | 'shared'
+  workspaceId?: string
   memoryIds?: readonly MemoryId[]
 }
 /** 可有界保留的事件及压缩来源记录。 */
@@ -514,11 +530,151 @@ export interface MemoryCueStatus {
   lastDreamDay?: string
 }
 
+/** 记忆健康度综合评级（抗腐化诊断）。 */
+export type MemoryHealthGrade = 'healthy' | 'attention' | 'rot_risk'
+
+/** 第三层结构化主题目录中的单桶汇总（供 `<memory_index>`、工具浏览与健康面板共用）。 */
+export interface MemoryTopicBucketSummary {
+  /** 归类桶标识（例如 `project/auth`、`study/微积分`、`daily/profile`）。 */
+  readonly bucket: string
+  /** 所属业务域。 */
+  readonly domain: MemoryDomain
+  /** 该桶当前活跃记录总数。 */
+  readonly count: number
+  /** 已在 `<core_memory>` 中展开的记录数。 */
+  readonly coreCount: number
+  /** 简短代表性关键词提示（无敏感正文泄露）。 */
+  readonly hint: string
+}
+
+/** 重复或高度相似的活跃记忆聚类。 */
+export interface MemoryDuplicateCluster {
+  /** 稳定聚类键。 */
+  readonly key: string
+  /** 建议保留的规范主条目 ID（置顶、高信任与较新记录优先）。 */
+  readonly canonicalId: MemoryId
+  /** 聚类内全部参与记录 ID（包含 `canonicalId`）。 */
+  readonly memberIds: readonly MemoryId[]
+  /** 聚类内各条目的简短预览（用于人工审阅对比）。 */
+  readonly previews: readonly { readonly id: MemoryId; readonly text: string }[]
+  /** 聚类最高词面相似度（0–1）。 */
+  readonly similarity: number
+  /** 判定依据（`exact` 字面等价 / `slot` 同槽冗余 / `near-duplicate` 高相似重合）。 */
+  readonly reason: 'exact' | 'slot' | 'near-duplicate'
+  /** 建议合并后的安全非编造草稿预览正文。 */
+  readonly suggestedMergedText: string
+}
+
+/** 存在潜在语义冲突或同槽对立的活跃记忆对。 */
+export interface MemoryContradictionPair {
+  /** 稳定冲突对标识。 */
+  readonly key: string
+  /** 较旧条目 ID。 */
+  readonly olderId: MemoryId
+  /** 较新条目 ID。 */
+  readonly newerId: MemoryId
+  /** 较旧条目短摘。 */
+  readonly olderText: string
+  /** 较新条目短摘。 */
+  readonly newerText: string
+  /** 冲突判定原因（`slot-conflict` 同槽不同值 / `polarity-conflict` 同主题正反极性冲突）。 */
+  readonly reason: 'slot-conflict' | 'polarity-conflict'
+  /** 冲突关联槽位或主题提示。 */
+  readonly signal: string
+}
+
+/** 等待人类复核或处理的 `stale_suspect` / `needs_reverify` 异常状态条目。 */
+export interface MemoryAttentionItem {
+  readonly id: MemoryId
+  readonly status: 'stale_suspect' | 'needs_reverify'
+  readonly text: string
+  readonly domain: MemoryDomain
+  readonly createdAt: string
+}
+
+/** 长期零命中或艾宾浩斯保持率衰减严重的抗腐化候选项（仅只读建议，绝不自动删除）。 */
+export interface MemoryRotCandidate {
+  readonly id: MemoryId
+  readonly text: string
+  readonly domain: MemoryDomain
+  readonly scopeKind: MemoryScope['kind']
+  /** 当前艾宾浩斯保持率（0–1）。 */
+  readonly retention: number
+  /** 距最近一次使用或创建的天数。 */
+  readonly idleDays: number
+  readonly useCount: number
+  readonly reason: 'low-retention' | 'stale-session'
+}
+
+/** 多次被纠正或拒绝的低可靠性程序性经验/习惯项（只读提示，绝不静默删除）。 */
+export interface MemoryFlakyProcedureItem {
+  readonly id: MemoryId
+  readonly text: string
+  readonly domain: MemoryDomain
+  readonly utilityScore: number
+}
+
+/** 0-Token 确定性记忆健康与抗腐化审计报告。 */
+export interface MemoryHealthReport {
+  /** 报告生成时间（ISO UTC）。 */
+  readonly generatedAt: string
+  /** 综合健康分（0–100）。 */
+  readonly score: number
+  /** 综合评级。 */
+  readonly grade: MemoryHealthGrade
+  /** 关键数量汇总。 */
+  readonly summary: {
+    readonly activeCount: number
+    readonly coreCoveredCount: number
+    readonly indexedOverflowCount: number
+    readonly topicBucketCount: number
+    readonly duplicateClusterCount: number
+    readonly contradictionCount: number
+    readonly attentionCount: number
+    readonly rotCandidateCount: number
+    /** 可选：检出的低可靠性程序性经验/习惯数量（仅 > 0 时透出）。 */
+    readonly flakyProceduralCount?: number
+  }
+  /** 检测到的重复或近似重复活跃聚类（有界截断）。 */
+  readonly duplicates: readonly MemoryDuplicateCluster[]
+  /** 检测到的潜在冲突记忆对（有界截断）。 */
+  readonly contradictions: readonly MemoryContradictionPair[]
+  /** 等待复核的 `stale_suspect` 与 `needs_reverify` 条目。 */
+  readonly needsAttention: readonly MemoryAttentionItem[]
+  /** 衰减或闲置严重的只读建议候选项。 */
+  readonly rotCandidates: readonly MemoryRotCandidate[]
+  /** 可选：多次被纠正或忽略的低可靠性程序性经验/习惯（只读提示，仅 > 0 时透出）。 */
+  readonly flakyProcedures?: readonly MemoryFlakyProcedureItem[]
+  /** 第三层结构化主题目录汇总。 */
+  readonly topicBuckets: readonly MemoryTopicBucketSummary[]
+}
+
+/** Auto-Dream 2.0 睡眠期或手动安全维护执行结果（仅暂存可审阅草稿，绝不静默删除或覆写记忆）。 */
+export interface MemoryDreamHygieneResult {
+  /** 本次维护基于的实时健康审计报告。 */
+  readonly report: MemoryHealthReport
+  /** 本次新暂存进入人工审批队列的安全合并草稿。 */
+  readonly stagedDrafts: readonly { readonly id: MemoryId; readonly text: string; readonly mergeIds: readonly MemoryId[] }[]
+  /** 因已有等价待审草稿而幂等跳过的重复聚类数。 */
+  readonly skippedExisting: number
+  /** 可选：睡眠期巡检发现的低可靠性程序性经验/习惯 ID（多次被纠正或拒绝，仅只读提示，不静默删除）。 */
+  readonly flakyProceduralIds?: readonly MemoryId[]
+}
+
 /** 单次记忆巩固提交与转草稿的回执结果。 */
 export interface MemoryConsolidateResult {
   committed: { id: string; text: string; sourceRefs: string[] }[]
   drafts: { id: string; text: string; reason: string }[]
   skippedReason?: string
+  hygieneSummary?: {
+    readonly score: number
+    readonly stagedMergeDrafts: number
+    readonly duplicateClusters: number
+    readonly contradictions: number
+    readonly attentionItems: number
+    readonly flakyProceduralCount?: number
+    readonly flakyProceduralIds?: readonly MemoryId[]
+  }
 }
 
 /** 供桌宠主动引擎消费的近 7 日全局脱敏非敏感摘要项。 */
@@ -564,6 +720,13 @@ export interface MemoryConsolidateService {
    * @returns 存在未巩固线索时返回 true。
    */
   hasUnconsolidatedCues(sessionId?: string): boolean
+  /**
+   * 零模型调用检查当前记忆库是否存在可由 Auto-Dream 自动暂存合并草稿的重复聚类。
+   * 即使对话期间未产生被动线索（例如全部通过工具显式保存），仍可按需触发睡前整理。
+   * @param sessionId - 可选目标会话标识。
+   * @returns 存在待整理重复聚类且尚未积满 `dream-hygiene` 草稿时返回 true。
+   */
+  needsHygieneConsolidation?(sessionId?: string): boolean
   /**
    * 在睡前日记完成后按每日最多一次的门控顺带巩固记忆线索。
    * @param sessionId - 绑定的存活根会话标识。

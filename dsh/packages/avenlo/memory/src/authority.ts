@@ -517,10 +517,11 @@ const GENERIC_REPLACEMENT_STOP_UNITS = new Set([
  */
 export function isRelatedReplacementTarget(sourceText: string, proposed: string, oldRecord: MemoryRecord): boolean {
   if (sameFact(sourceText, oldRecord) || sameFact(proposed, oldRecord)) return true
-  const oldAnchors = new Set(extractTechnicalAnchors(oldRecord.text))
+  const oldMetaText = [oldRecord.text, oldRecord.topic ?? '', ...(oldRecord.tags ?? [])].join(' ')
+  const oldAnchors = new Set(extractTechnicalAnchors(oldMetaText))
   const candidateAnchors = [...extractTechnicalAnchors(sourceText), ...extractTechnicalAnchors(proposed)]
   if (candidateAnchors.some(anchor => oldAnchors.has(anchor))) return true
-  const oldUnits = new Set(contentUnits(oldRecord.text).filter(unit => !GENERIC_REPLACEMENT_STOP_UNITS.has(unit)))
+  const oldUnits = new Set(contentUnits(oldMetaText).filter(unit => !GENERIC_REPLACEMENT_STOP_UNITS.has(unit)))
   if (oldUnits.size === 0) return false
   const candidateUnits = new Set(
     [...contentUnits(sourceText), ...contentUnits(proposed)].filter(unit => !GENERIC_REPLACEMENT_STOP_UNITS.has(unit)),

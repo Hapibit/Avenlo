@@ -7,7 +7,7 @@
 import { createHash } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { throwIfWorkerAborted, WorkerTaskAbortedError } from '../codfish/search.ts'
 import { cosine, normalizeVector } from '../codfish/tokenize.ts'
 import type { KnowledgeChunk, KnowledgeFileFormat, KnowledgeSearchHit } from '../types.ts'
@@ -17,6 +17,8 @@ const RAGLITE_APP_ID = 0x4156524c
 export const RAGLITE_SCHEMA_VERSION = 2
 const MAX_VECTOR_CACHE_ENTRIES = 8
 const MAX_VECTOR_CACHE_BYTES = 32 * 1024 * 1024
+const MAX_PREPARED_STATEMENTS_PER_DB = 64
+const MAX_TRACKED_COUNTER_PATHS = 64
 const VECTOR_CANCEL_CHECK_INTERVAL = 512
 const MAX_FTS_QUERY_TOKENS = 64
 const MAX_RERANK_CANDIDATE_CHARS = 1_800
@@ -343,7 +345,9 @@ export function buildRagliteQueryPlan(query: string): RagliteQueryPlan {
   return { weights: bounded, highlightTerms: orderedHighlights }
 }
 
-function encodeFloat32Vector(values: readonly number[]): { bytes: Uint8Array; dimensions: number } | null {
+function encodeFloat32Vector(
+  values: readonly number[],
+): { readonly vector: Float32Array; readonly bytes: Uint8Array; readonly dimensions: number } | null {
   if (values.length === 0 || values.length > 4096) return null
   const array = Float32Array.from(values)
   if (!normalizeVector(array)) return null
@@ -351,7 +355,7 @@ function encodeFloat32Vector(values: readonly number[]): { bytes: Uint8Array; di
   for (const [index, item] of array.entries()) {
     buffer.writeFloatLE(item, index * Float32Array.BYTES_PER_ELEMENT)
   }
-  return { bytes: buffer, dimensions: array.length }
+  return { vector: array, bytes: buffer, dimensions: array.length }
 }
 
 function decodeFloat32Vector(blob: Uint8Array): Float32Array {
@@ -363,18 +367,183 @@ function decodeFloat32Vector(blob: Uint8Array): Float32Array {
   return vector
 }
 
-interface DenseVectorMatrixCacheEntry {
-  readonly chunkIds: string[]
-  readonly docIds: string[]
+const SQL_SELECT_DOC_CHUNK_HASH = 'SELECT chunk_hash FROM raglite_documents WHERE doc_id = ?'
+const SQL_DELETE_EMBEDDINGS_BY_DOC =
+  'DELETE FROM raglite_embeddings WHERE chunk_id IN (SELECT chunk_id FROM raglite_chunks WHERE doc_id = ?)'
+const SQL_DELETE_CHUNKS_BY_DOC = 'DELETE FROM raglite_chunks WHERE doc_id = ?'
+const SQL_UPDATE_DOC = 'UPDATE raglite_documents SET format = ?, chunk_hash = ? WHERE doc_id = ?'
+const SQL_INSERT_DOC =
+  'INSERT INTO raglite_documents (doc_id, path, sha256, format, chunk_hash) VALUES (?, ?, ?, ?, ?)'
+const SQL_INSERT_CHUNK = `
+  INSERT INTO raglite_chunks (
+    chunk_id, doc_id, chunk_index, section, table_header, body, page, start_line, end_line,
+    path_tokens, section_tokens, search_tokens
+  )
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`
+const SQL_INSERT_EMBEDDING = `
+  INSERT INTO raglite_embeddings (chunk_id, segment_index, model_key, dimensions, vector)
+  VALUES (?, ?, ?, ?, ?)
+`
+const SQL_SELECT_DOC_ID_BY_REV = 'SELECT doc_id FROM raglite_documents WHERE path = ? AND sha256 = ?'
+const SQL_DELETE_DOC = 'DELETE FROM raglite_documents WHERE doc_id = ?'
+const SQL_SELECT_NEIGHBOR_CHUNK = `
+  SELECT c.chunk_id, c.doc_id, c.chunk_index, d.path, d.sha256, d.format,
+    c.section, c.table_header, c.body, c.page, c.start_line, c.end_line
+  FROM raglite_chunks c
+  JOIN raglite_documents d ON d.doc_id = c.doc_id
+  WHERE c.doc_id = ? AND c.chunk_index = ?
+`
+const SQL_SELECT_ALL_EMBEDDINGS = `
+  SELECT e.chunk_id, c.doc_id, e.vector
+  FROM raglite_embeddings e
+  JOIN raglite_chunks c ON c.chunk_id = e.chunk_id
+  WHERE e.model_key = ? AND e.dimensions = ?
+`
+const SQL_HAS_ACTIVE_CHUNKS = `
+  SELECT 1 AS present FROM raglite_chunks
+  WHERE doc_id IN (SELECT value FROM json_each(?)) LIMIT 1
+`
+const SQL_COUNT_ACTIVE_CHUNKS = `
+  SELECT COUNT(*) AS total FROM raglite_chunks
+  WHERE doc_id IN (SELECT value FROM json_each(?))
+`
+const SQL_FTS_SEARCH = `
+  SELECT c.chunk_id, c.path_tokens, c.section_tokens, c.search_tokens
+  FROM raglite_chunks_fts
+  JOIN raglite_chunks c ON c.rowid = raglite_chunks_fts.rowid
+  WHERE raglite_chunks_fts MATCH ? AND c.doc_id IN (SELECT value FROM json_each(?))
+  ORDER BY bm25(raglite_chunks_fts, 3.0, 2.0, 1.0) ASC, c.chunk_id ASC
+  LIMIT ?
+`
+const SQL_COUNT_EMBEDDINGS =
+  'SELECT COUNT(*) AS count FROM raglite_embeddings WHERE model_key = ? AND dimensions = ?'
+const SQL_SCAN_ACTIVE_EMBEDDINGS = `
+  SELECT e.chunk_id, e.vector
+  FROM raglite_embeddings e
+  JOIN raglite_chunks c ON c.chunk_id = e.chunk_id
+  WHERE e.model_key = ? AND e.dimensions = ? AND c.doc_id IN (SELECT value FROM json_each(?))
+`
+const SQL_SELECT_CHUNKS_BY_IDS = `
+  SELECT c.chunk_id, c.doc_id, c.chunk_index, d.path, d.sha256, d.format,
+    c.section, c.table_header, c.body, c.page, c.start_line, c.end_line
+  FROM raglite_chunks c
+  JOIN raglite_documents d ON d.doc_id = c.doc_id
+  WHERE c.chunk_id IN (SELECT value FROM json_each(?))
+`
+
+interface OpenRagliteDatabase {
+  readonly db: DatabaseSync
+  readonly statements: Map<string, StatementSync>
+}
+
+interface DocVectorBlock {
+  readonly chunkIds: readonly string[]
   readonly vectors: Float32Array
-  readonly dimensions: number
   readonly count: number
   readonly bytes: number
 }
 
-const openDatabases = new Map<string, DatabaseSync>()
+interface DenseVectorMatrixCacheEntry {
+  readonly dbPath: string
+  readonly modelKey: string
+  readonly dimensions: number
+  readonly docs: Map<string, DocVectorBlock>
+  count: number
+  bytes: number
+}
+
+interface VectorCacheCounters {
+  fullLoads: number
+  cacheHits: number
+  incrementalUpdates: number
+  incrementalRemovals: number
+  fullInvalidations: number
+}
+
+/** Read-only snapshot of worker-local dense vector cache state and lifecycle telemetry. */
+export interface RagliteVectorCacheTelemetry {
+  /** Number of cached `(dbPath, modelKey, dimensions)` matrix entries currently retained. */
+  readonly entries: number
+  /** Total number of per-document vector blocks currently retained across matching entries. */
+  readonly docCount: number
+  /** Total number of dense segment vectors currently retained across matching entries. */
+  readonly vectorCount: number
+  /** Total `Float32Array` payload bytes currently retained across matching entries. */
+  readonly totalBytes: number
+  /** Number of full-table SQLite BLOB loads performed to populate cache entries. */
+  readonly fullLoads: number
+  /** Number of dense searches satisfied directly from the in-memory vector cache. */
+  readonly cacheHits: number
+  /** Number of incremental per-document vector block upserts applied without full invalidation. */
+  readonly incrementalUpdates: number
+  /** Number of incremental per-document vector block removals applied without full invalidation. */
+  readonly incrementalRemovals: number
+  /** Number of full vector cache invalidations triggered by model/dimension changes, resets, or closes. */
+  readonly fullInvalidations: number
+  /** Number of cached `StatementSync` handles currently retained on open SQLite connections. */
+  readonly preparedStatements: number
+}
+
+const openDatabases = new Map<string, OpenRagliteDatabase>()
+const databaseStatementCaches = new WeakMap<DatabaseSync, Map<string, StatementSync>>()
 const vectorMatrixCache = new Map<string, DenseVectorMatrixCacheEntry>()
+const vectorCacheCounters = new Map<string, VectorCacheCounters>()
 let vectorCacheTotalBytes = 0
+
+function prepareCached(db: DatabaseSync, sql: string): StatementSync {
+  const cache = databaseStatementCaches.get(db)
+  if (cache === undefined) {
+    return db.prepare(sql)
+  }
+  const existing = cache.get(sql)
+  if (existing !== undefined) {
+    cache.delete(sql)
+    cache.set(sql, existing)
+    return existing
+  }
+  const stmt = db.prepare(sql)
+  if (cache.size >= MAX_PREPARED_STATEMENTS_PER_DB) {
+    const oldestKey = cache.keys().next().value
+    if (oldestKey !== undefined) {
+      cache.delete(oldestKey)
+    }
+  }
+  cache.set(sql, stmt)
+  return stmt
+}
+
+function touchVectorCacheCounters(resolvedPath: string): VectorCacheCounters {
+  const existing = vectorCacheCounters.get(resolvedPath)
+  if (existing !== undefined) {
+    vectorCacheCounters.delete(resolvedPath)
+    vectorCacheCounters.set(resolvedPath, existing)
+    return existing
+  }
+  if (vectorCacheCounters.size >= MAX_TRACKED_COUNTER_PATHS) {
+    for (const candidatePath of vectorCacheCounters.keys()) {
+      if (!openDatabases.has(candidatePath)) {
+        vectorCacheCounters.delete(candidatePath)
+        break
+      }
+    }
+    if (vectorCacheCounters.size >= MAX_TRACKED_COUNTER_PATHS) {
+      const oldestPath = vectorCacheCounters.keys().next().value
+      if (oldestPath !== undefined) {
+        vectorCacheCounters.delete(oldestPath)
+      }
+    }
+  }
+  const created: VectorCacheCounters = {
+    fullLoads: 0,
+    cacheHits: 0,
+    incrementalUpdates: 0,
+    incrementalRemovals: 0,
+    fullInvalidations: 0,
+  }
+  vectorCacheCounters.set(resolvedPath, created)
+  return created
+}
 
 function vectorCacheKey(dbPath: string, modelKey: string, dimensions: number): string {
   return `${resolve(dbPath)}\0${modelKey}\0${dimensions}`
@@ -407,44 +576,243 @@ function setVectorCacheEntry(key: string, entry: DenseVectorMatrixCacheEntry): v
   vectorCacheTotalBytes += entry.bytes
 }
 
-function invalidateRagliteVectorCache(dbPath?: string): void {
+/**
+ * Clear retained dense vector matrix cache entries for a specific database path or all databases.
+ * @param dbPath - Optional database path restricting invalidation; omitted clears every cached database.
+ */
+export function invalidateRagliteVectorCache(dbPath?: string): void {
   if (dbPath === undefined) {
+    const affectedPaths = new Set<string>()
+    for (const entry of vectorMatrixCache.values()) {
+      affectedPaths.add(entry.dbPath)
+    }
     vectorMatrixCache.clear()
     vectorCacheTotalBytes = 0
+    for (const affected of affectedPaths) {
+      touchVectorCacheCounters(affected).fullInvalidations += 1
+    }
     return
   }
-  const prefix = `${resolve(dbPath)}\0`
+  const resolvedPath = resolve(dbPath)
+  let cleared = 0
   for (const [key, entry] of [...vectorMatrixCache.entries()]) {
-    if (!key.startsWith(prefix)) continue
+    if (entry.dbPath !== resolvedPath) continue
     vectorMatrixCache.delete(key)
     vectorCacheTotalBytes = Math.max(0, vectorCacheTotalBytes - entry.bytes)
+    cleared += 1
   }
+  if (cleared > 0) {
+    touchVectorCacheCounters(resolvedPath).fullInvalidations += 1
+  }
+}
+
+function removeDocFromVectorCache(dbPath: string, docId: string): void {
+  const resolvedPath = resolve(dbPath)
+  let removedAny = false
+  for (const [key, entry] of [...vectorMatrixCache.entries()]) {
+    if (entry.dbPath !== resolvedPath) continue
+    const block = entry.docs.get(docId)
+    if (block === undefined) continue
+    entry.docs.delete(docId)
+    entry.count = Math.max(0, entry.count - block.count)
+    entry.bytes = Math.max(0, entry.bytes - block.bytes)
+    vectorCacheTotalBytes = Math.max(0, vectorCacheTotalBytes - block.bytes)
+    if (entry.count <= 0 || entry.docs.size === 0) {
+      vectorMatrixCache.delete(key)
+    }
+    removedAny = true
+  }
+  if (removedAny) {
+    touchVectorCacheCounters(resolvedPath).incrementalRemovals += 1
+  }
+}
+
+interface CommittedEncodedSegment {
+  readonly chunkId: string
+  readonly vector: Float32Array
+  readonly dimensions: number
+  readonly validChunkIndex: boolean
+}
+
+function upsertDocInVectorCache(
+  dbPath: string,
+  docId: string,
+  modelKey: string,
+  segments: readonly CommittedEncodedSegment[],
+): void {
+  if (segments.length === 0) return
+  const resolvedPath = resolve(dbPath)
+  const dbEntries: Array<[string, DenseVectorMatrixCacheEntry]> = []
+  for (const pair of vectorMatrixCache.entries()) {
+    if (pair[1].dbPath === resolvedPath) {
+      dbEntries.push(pair)
+    }
+  }
+  if (dbEntries.length === 0) return
+
+  const firstSegment = segments[0]
+  if (firstSegment === undefined) return
+  const uniformDimensions = firstSegment.dimensions
+  for (const segment of segments) {
+    if (!segment.validChunkIndex || segment.dimensions !== uniformDimensions) {
+      invalidateRagliteVectorCache(resolvedPath)
+      return
+    }
+  }
+
+  for (const [, entry] of dbEntries) {
+    if (entry.modelKey !== modelKey || entry.dimensions !== uniformDimensions) {
+      invalidateRagliteVectorCache(resolvedPath)
+      return
+    }
+  }
+
+  const targetKey = vectorCacheKey(resolvedPath, modelKey, uniformDimensions)
+  const targetEntry = vectorMatrixCache.get(targetKey)
+  if (targetEntry === undefined) {
+    invalidateRagliteVectorCache(resolvedPath)
+    return
+  }
+
+  const chunkIds: string[] = []
+  const vectors = new Float32Array(segments.length * uniformDimensions)
+  for (let i = 0; i < segments.length; i++) {
+    const segment = segments[i]
+    if (segment === undefined) continue
+    chunkIds.push(segment.chunkId)
+    vectors.set(segment.vector, i * uniformDimensions)
+  }
+  const newBlock: DocVectorBlock = {
+    chunkIds,
+    vectors,
+    count: chunkIds.length,
+    bytes: vectors.byteLength,
+  }
+
+  const previousBlock = targetEntry.docs.get(docId)
+  const prevBytes = previousBlock?.bytes ?? 0
+  const prevCount = previousBlock?.count ?? 0
+  const nextEntryBytes = targetEntry.bytes - prevBytes + newBlock.bytes
+  const nextEntryCount = targetEntry.count - prevCount + newBlock.count
+
+  if (nextEntryBytes > MAX_VECTOR_CACHE_BYTES) {
+    vectorMatrixCache.delete(targetKey)
+    vectorCacheTotalBytes = Math.max(0, vectorCacheTotalBytes - targetEntry.bytes)
+    touchVectorCacheCounters(resolvedPath).fullInvalidations += 1
+    return
+  }
+
+  targetEntry.docs.set(docId, newBlock)
+  targetEntry.count = nextEntryCount
+  targetEntry.bytes = nextEntryBytes
+  vectorCacheTotalBytes = Math.max(0, vectorCacheTotalBytes - prevBytes + newBlock.bytes)
+
+  vectorMatrixCache.delete(targetKey)
+  vectorMatrixCache.set(targetKey, targetEntry)
+
+  for (const [oldestKey, oldestEntry] of [...vectorMatrixCache.entries()]) {
+    if (vectorCacheTotalBytes <= MAX_VECTOR_CACHE_BYTES || oldestKey === targetKey) break
+    vectorMatrixCache.delete(oldestKey)
+    vectorCacheTotalBytes = Math.max(0, vectorCacheTotalBytes - oldestEntry.bytes)
+  }
+
+  touchVectorCacheCounters(resolvedPath).incrementalUpdates += 1
 }
 
 /**
  * Snapshot worker-local dense vector matrix LRU cache counts and retained byte size.
  * @param dbPath - Optional database path restricting the reported totals.
- * @returns Cached entry count and total contiguous `Float32Array` byte usage.
+ * @returns Cached entry count and total retained `Float32Array` byte usage.
  */
 export function ragliteVectorCacheStats(dbPath?: string): { readonly entries: number; readonly totalBytes: number } {
   if (dbPath === undefined) {
     return { entries: vectorMatrixCache.size, totalBytes: vectorCacheTotalBytes }
   }
-  const prefix = `${resolve(dbPath)}\0`
+  const resolvedPath = resolve(dbPath)
   let entries = 0
   let totalBytes = 0
-  for (const [key, entry] of vectorMatrixCache.entries()) {
-    if (!key.startsWith(prefix)) continue
+  for (const entry of vectorMatrixCache.values()) {
+    if (entry.dbPath !== resolvedPath) continue
     entries += 1
     totalBytes += entry.bytes
   }
   return { entries, totalBytes }
 }
 
+/**
+ * Snapshot read-only dense vector cache occupancy, incremental update counters, and prepared statement counts.
+ * @param dbPath - Optional database path restricting the reported telemetry; omitted aggregates all databases.
+ * @returns Current cache occupancy and cumulative load/hit/patch/invalidation counters.
+ */
+export function getRagliteVectorCacheStats(dbPath?: string): RagliteVectorCacheTelemetry {
+  if (dbPath === undefined) {
+    let docCount = 0
+    let vectorCount = 0
+    for (const entry of vectorMatrixCache.values()) {
+      docCount += entry.docs.size
+      vectorCount += entry.count
+    }
+    let fullLoads = 0
+    let cacheHits = 0
+    let incrementalUpdates = 0
+    let incrementalRemovals = 0
+    let fullInvalidations = 0
+    for (const counters of vectorCacheCounters.values()) {
+      fullLoads += counters.fullLoads
+      cacheHits += counters.cacheHits
+      incrementalUpdates += counters.incrementalUpdates
+      incrementalRemovals += counters.incrementalRemovals
+      fullInvalidations += counters.fullInvalidations
+    }
+    let preparedStatements = 0
+    for (const handle of openDatabases.values()) {
+      preparedStatements += handle.statements.size
+    }
+    return {
+      entries: vectorMatrixCache.size,
+      docCount,
+      vectorCount,
+      totalBytes: vectorCacheTotalBytes,
+      fullLoads,
+      cacheHits,
+      incrementalUpdates,
+      incrementalRemovals,
+      fullInvalidations,
+      preparedStatements,
+    }
+  }
+  const resolvedPath = resolve(dbPath)
+  let entries = 0
+  let docCount = 0
+  let vectorCount = 0
+  let totalBytes = 0
+  for (const entry of vectorMatrixCache.values()) {
+    if (entry.dbPath !== resolvedPath) continue
+    entries += 1
+    docCount += entry.docs.size
+    vectorCount += entry.count
+    totalBytes += entry.bytes
+  }
+  const counters = vectorCacheCounters.get(resolvedPath)
+  const preparedStatements = openDatabases.get(resolvedPath)?.statements.size ?? 0
+  return {
+    entries,
+    docCount,
+    vectorCount,
+    totalBytes,
+    fullLoads: counters?.fullLoads ?? 0,
+    cacheHits: counters?.cacheHits ?? 0,
+    incrementalUpdates: counters?.incrementalUpdates ?? 0,
+    incrementalRemovals: counters?.incrementalRemovals ?? 0,
+    fullInvalidations: counters?.fullInvalidations ?? 0,
+    preparedStatements,
+  }
+}
+
 function openRagliteDb(dbPath: string): DatabaseSync {
   const key = resolve(dbPath)
   const existing = openDatabases.get(key)
-  if (existing !== undefined) return existing
+  if (existing !== undefined) return existing.db
   mkdirSync(dirname(key), { recursive: true, mode: 0o700 })
   const db = new DatabaseSync(key)
   try {
@@ -457,25 +825,33 @@ function openRagliteDb(dbPath: string): DatabaseSync {
     }
     throw error
   }
-  openDatabases.set(key, db)
+  const statements = new Map<string, StatementSync>()
+  openDatabases.set(key, { db, statements })
+  databaseStatementCaches.set(db, statements)
   return db
 }
 
-function discardRagliteDb(dbPath: string): void {
-  invalidateRagliteVectorCache(dbPath)
-  const key = resolve(dbPath)
-  const db = openDatabases.get(key)
-  if (db === undefined) return
-  openDatabases.delete(key)
+function disposeOpenRagliteHandle(handle: OpenRagliteDatabase): void {
+  handle.statements.clear()
+  databaseStatementCaches.delete(handle.db)
   try {
-    db.close()
+    handle.db.close()
   } catch {
     // Handle might already be closed or invalidated.
   }
 }
 
+function discardRagliteDb(dbPath: string): void {
+  invalidateRagliteVectorCache(dbPath)
+  const key = resolve(dbPath)
+  const handle = openDatabases.get(key)
+  if (handle === undefined) return
+  openDatabases.delete(key)
+  disposeOpenRagliteHandle(handle)
+}
+
 /**
- * Close and clear cached SQLite handles and vector matrices held by the RAGLite worker thread.
+ * Close and clear cached SQLite handles, prepared statements, and vector matrices held by the RAGLite worker thread.
  * @param dbPath - Optional specific database path to close; omitted closes all cached databases.
  */
 export function closeRagliteDatabases(dbPath?: string): void {
@@ -484,13 +860,9 @@ export function closeRagliteDatabases(dbPath?: string): void {
     return
   }
   invalidateRagliteVectorCache()
-  for (const [key, db] of [...openDatabases.entries()]) {
+  for (const [key, handle] of [...openDatabases.entries()]) {
     openDatabases.delete(key)
-    try {
-      db.close()
-    } catch {
-      // Ignore already-closed handles during worker shutdown.
-    }
+    disposeOpenRagliteHandle(handle)
   }
 }
 
@@ -735,30 +1107,23 @@ export function segmentRagliteText(text: string): string[] {
 export function executeRagliteReplace(request: RagliteReplaceWorkerRequest): { readonly committedVectors: boolean } {
   const { dbPath, source, vectorModel, segments } = request
   return withRagliteDb(dbPath, (db) => {
-    invalidateRagliteVectorCache(dbPath)
     const docId = sha256Text(`${source.path}\0${source.sha256}`)
     const chunkHash = sha256Text(JSON.stringify(source.chunks))
     db.exec('BEGIN IMMEDIATE')
     try {
-      const existing = db.prepare('SELECT chunk_hash FROM raglite_documents WHERE doc_id = ?').get(docId)
+      let embeddingsCleared = false
+      const existing = prepareCached(db, SQL_SELECT_DOC_CHUNK_HASH).get(docId)
       if (existing === undefined || existing.chunk_hash !== chunkHash) {
         if (existing !== undefined) {
-          db.prepare('DELETE FROM raglite_embeddings WHERE chunk_id IN (SELECT chunk_id FROM raglite_chunks WHERE doc_id = ?)').run(docId)
-          db.prepare('DELETE FROM raglite_chunks WHERE doc_id = ?').run(docId)
-          db.prepare('UPDATE raglite_documents SET format = ?, chunk_hash = ? WHERE doc_id = ?')
-            .run(source.format, chunkHash, docId)
+          prepareCached(db, SQL_DELETE_EMBEDDINGS_BY_DOC).run(docId)
+          embeddingsCleared = true
+          prepareCached(db, SQL_DELETE_CHUNKS_BY_DOC).run(docId)
+          prepareCached(db, SQL_UPDATE_DOC).run(source.format, chunkHash, docId)
         } else {
-          db.prepare('INSERT INTO raglite_documents (doc_id, path, sha256, format, chunk_hash) VALUES (?, ?, ?, ?, ?)')
-            .run(docId, source.path, source.sha256, source.format, chunkHash)
+          prepareCached(db, SQL_INSERT_DOC).run(docId, source.path, source.sha256, source.format, chunkHash)
         }
         const pathTokens = encodePathTokens(source.path)
-        const insertChunk = db.prepare(`
-          INSERT INTO raglite_chunks (
-            chunk_id, doc_id, chunk_index, section, table_header, body, page, start_line, end_line,
-            path_tokens, section_tokens, search_tokens
-          )
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `)
+        const insertChunk = prepareCached(db, SQL_INSERT_CHUNK)
         for (const [index, chunk] of source.chunks.entries()) {
           const chunkId = sha256Text(`${docId}-${index}`)
           const sectionTokens = encodeSectionTokens(chunk.section, chunk.tableHeader)
@@ -780,25 +1145,33 @@ export function executeRagliteReplace(request: RagliteReplaceWorkerRequest): { r
         }
       }
 
-      let committedVectors = false
+      const encodedSegments: CommittedEncodedSegment[] = []
       if (vectorModel !== undefined && segments !== undefined && segments.length > 0) {
-        db.prepare('DELETE FROM raglite_embeddings WHERE chunk_id IN (SELECT chunk_id FROM raglite_chunks WHERE doc_id = ?)').run(docId)
-        const insertVec = db.prepare(`
-          INSERT INTO raglite_embeddings (chunk_id, segment_index, model_key, dimensions, vector)
-          VALUES (?, ?, ?, ?, ?)
-        `)
-        let inserted = 0
+        prepareCached(db, SQL_DELETE_EMBEDDINGS_BY_DOC).run(docId)
+        embeddingsCleared = true
+        const insertVec = prepareCached(db, SQL_INSERT_EMBEDDING)
+        const chunkCount = source.chunks.length
         for (const seg of segments) {
           const encoded = encodeFloat32Vector(seg.vector)
           if (encoded === null) continue
-          insertVec.run(sha256Text(`${docId}-${seg.chunkIndex}`), seg.segmentIndex, vectorModel, encoded.dimensions, encoded.bytes)
-          inserted += 1
+          const chunkId = sha256Text(`${docId}-${seg.chunkIndex}`)
+          insertVec.run(chunkId, seg.segmentIndex, vectorModel, encoded.dimensions, encoded.bytes)
+          encodedSegments.push({
+            chunkId,
+            vector: encoded.vector,
+            dimensions: encoded.dimensions,
+            validChunkIndex: Number.isInteger(seg.chunkIndex) && seg.chunkIndex >= 0 && seg.chunkIndex < chunkCount,
+          })
         }
-        committedVectors = inserted > 0
       }
 
       db.exec('COMMIT')
-      invalidateRagliteVectorCache(dbPath)
+      const committedVectors = encodedSegments.length > 0
+      if (vectorModel !== undefined && committedVectors) {
+        upsertDocInVectorCache(dbPath, docId, vectorModel, encodedSegments)
+      } else if (embeddingsCleared) {
+        removeDocFromVectorCache(dbPath, docId)
+      }
       return { committedVectors }
     } catch (error) {
       try {
@@ -819,18 +1192,19 @@ export function executeRagliteReplace(request: RagliteReplaceWorkerRequest): { r
 export function executeRagliteRemove(request: RagliteRemoveWorkerRequest): null {
   const { dbPath, path, sha256 } = request
   return withRagliteDb(dbPath, (db) => {
-    invalidateRagliteVectorCache(dbPath)
     db.exec('BEGIN IMMEDIATE')
     try {
-      const row = db.prepare('SELECT doc_id FROM raglite_documents WHERE path = ? AND sha256 = ?').get(path, sha256)
-      if (row !== undefined && typeof row.doc_id === 'string') {
-        db.prepare('DELETE FROM raglite_embeddings WHERE chunk_id IN (SELECT chunk_id FROM raglite_chunks WHERE doc_id = ?)')
-          .run(row.doc_id)
-        db.prepare('DELETE FROM raglite_chunks WHERE doc_id = ?').run(row.doc_id)
-        db.prepare('DELETE FROM raglite_documents WHERE doc_id = ?').run(row.doc_id)
+      const row = prepareCached(db, SQL_SELECT_DOC_ID_BY_REV).get(path, sha256)
+      const removedDocId = row !== undefined && typeof row.doc_id === 'string' ? row.doc_id : undefined
+      if (removedDocId !== undefined) {
+        prepareCached(db, SQL_DELETE_EMBEDDINGS_BY_DOC).run(removedDocId)
+        prepareCached(db, SQL_DELETE_CHUNKS_BY_DOC).run(removedDocId)
+        prepareCached(db, SQL_DELETE_DOC).run(removedDocId)
       }
       db.exec('COMMIT')
-      invalidateRagliteVectorCache(dbPath)
+      if (removedDocId !== undefined) {
+        removeDocFromVectorCache(dbPath, removedDocId)
+      }
       return null
     } catch (error) {
       try {
@@ -970,13 +1344,7 @@ function collectSupportingNeighbors(
   const compound = COMPOUND_QUERY.test(query)
   const seen = new Set(excludedChunkIds)
   const supportingHits: KnowledgeSearchHit[] = []
-  const neighborStmt = db.prepare(`
-    SELECT c.chunk_id, c.doc_id, c.chunk_index, d.path, d.sha256, d.format,
-      c.section, c.table_header, c.body, c.page, c.start_line, c.end_line
-    FROM raglite_chunks c
-    JOIN raglite_documents d ON d.doc_id = c.doc_id
-    WHERE c.doc_id = ? AND c.chunk_index = ?
-  `)
+  const neighborStmt = prepareCached(db, SQL_SELECT_NEIGHBOR_CHUNK)
   for (const anchor of anchorRows.slice(0, 2)) {
     const offsets: number[] = []
     if (compound || FORWARD_REFERENCE.test(anchor.body)) offsets.push(1)
@@ -1005,50 +1373,105 @@ function loadOrReadDenseVectorMatrix(
   totalCount: number,
   cancelBuffer?: SharedArrayBuffer,
 ): DenseVectorMatrixCacheEntry {
-  const key = vectorCacheKey(dbPath, modelKey, dimensions)
+  const resolvedPath = resolve(dbPath)
+  const key = vectorCacheKey(resolvedPath, modelKey, dimensions)
   const cached = getVectorCacheEntry(key)
   if (cached !== undefined && cached.count === totalCount) {
+    touchVectorCacheCounters(resolvedPath).cacheHits += 1
     return cached
   }
-  const chunkIds: string[] = []
-  const docIds: string[] = []
-  const vectors = new Float32Array(totalCount * dimensions)
+  const pendingByDoc = new Map<string, { readonly chunkIds: string[]; readonly blobs: Uint8Array[] }>()
   const expectedBlobBytes = dimensions * Float32Array.BYTES_PER_ELEMENT
   let loaded = 0
-  const rows = db.prepare(`
-    SELECT e.chunk_id, c.doc_id, e.vector
-    FROM raglite_embeddings e
-    JOIN raglite_chunks c ON c.chunk_id = e.chunk_id
-    WHERE e.model_key = ? AND e.dimensions = ?
-  `).iterate(modelKey, dimensions)
+  const rows = prepareCached(db, SQL_SELECT_ALL_EMBEDDINGS).iterate(modelKey, dimensions)
   for (const row of rows) {
     if (loaded > 0 && loaded % VECTOR_CANCEL_CHECK_INTERVAL === 0) {
       throwIfWorkerAborted(cancelBuffer)
     }
     if (typeof row.chunk_id !== 'string' || typeof row.doc_id !== 'string' || !(row.vector instanceof Uint8Array)) continue
     if (row.vector.byteLength !== expectedBlobBytes || loaded >= totalCount) continue
-    const view = new DataView(row.vector.buffer, row.vector.byteOffset, row.vector.byteLength)
-    const offset = loaded * dimensions
-    for (let d = 0; d < dimensions; d++) {
-      vectors[offset + d] = view.getFloat32(d * Float32Array.BYTES_PER_ELEMENT, true)
+    let group = pendingByDoc.get(row.doc_id)
+    if (group === undefined) {
+      group = { chunkIds: [], blobs: [] }
+      pendingByDoc.set(row.doc_id, group)
     }
-    chunkIds.push(row.chunk_id)
-    docIds.push(row.doc_id)
+    group.chunkIds.push(row.chunk_id)
+    group.blobs.push(row.vector)
     loaded += 1
   }
-  const denseVectors = loaded === totalCount ? vectors : vectors.slice(0, loaded * dimensions)
+
+  const docs = new Map<string, DocVectorBlock>()
+  let totalBytes = 0
+  let decoded = 0
+  for (const [docId, group] of pendingByDoc.entries()) {
+    const docCount = group.blobs.length
+    const vectors = new Float32Array(docCount * dimensions)
+    for (let i = 0; i < docCount; i++) {
+      if (decoded > 0 && decoded % VECTOR_CANCEL_CHECK_INTERVAL === 0) {
+        throwIfWorkerAborted(cancelBuffer)
+      }
+      const blob = group.blobs[i]
+      if (blob === undefined) continue
+      const view = new DataView(blob.buffer, blob.byteOffset, blob.byteLength)
+      const offset = i * dimensions
+      for (let d = 0; d < dimensions; d++) {
+        vectors[offset + d] = view.getFloat32(d * Float32Array.BYTES_PER_ELEMENT, true)
+      }
+      decoded += 1
+    }
+    const block: DocVectorBlock = {
+      chunkIds: group.chunkIds,
+      vectors,
+      count: docCount,
+      bytes: vectors.byteLength,
+    }
+    docs.set(docId, block)
+    totalBytes += block.bytes
+  }
+
+  touchVectorCacheCounters(resolvedPath).fullLoads += 1
   const entry: DenseVectorMatrixCacheEntry = {
-    chunkIds,
-    docIds,
-    vectors: denseVectors,
+    dbPath: resolvedPath,
+    modelKey,
     dimensions,
+    docs,
     count: loaded,
-    bytes: denseVectors.byteLength,
+    bytes: totalBytes,
   }
   if (loaded > 0) {
     setVectorCacheEntry(key, entry)
   }
   return entry
+}
+
+function scoreDenseVectorBlock(
+  block: DocVectorBlock,
+  dimensions: number,
+  queryArray: Float32Array,
+  bestByChunk: Map<string, number>,
+  scannedStart: number,
+  cancelBuffer?: SharedArrayBuffer,
+): number {
+  let scanned = scannedStart
+  const { chunkIds, vectors, count } = block
+  for (let i = 0; i < count; i++) {
+    if (scanned > 0 && scanned % VECTOR_CANCEL_CHECK_INTERVAL === 0) {
+      throwIfWorkerAborted(cancelBuffer)
+    }
+    scanned += 1
+    const chunkId = chunkIds[i]
+    if (chunkId === undefined) continue
+    const offset = i * dimensions
+    let sim = 0
+    for (let d = 0; d < dimensions; d++) {
+      sim += (vectors[offset + d] ?? 0) * (queryArray[d] ?? 0)
+    }
+    if (sim > 0 && Number.isFinite(sim)) {
+      const prev = bestByChunk.get(chunkId) ?? 0
+      if (sim > prev) bestByChunk.set(chunkId, sim)
+    }
+  }
+  return scanned
 }
 
 interface FieldTokenStats {
@@ -1094,16 +1517,10 @@ export function executeRagliteSearch(request: RagliteSearchWorkerRequest): Ragli
       const activeDocIds = new Set(active.map(rev => sha256Text(`${rev.path}\0${rev.sha256}`)))
       if (activeDocIds.size === 0) return { hits: [], retrievalMode: 'lexical' }
       const docIdJson = JSON.stringify([...activeDocIds])
-      const hasAny = db.prepare(`
-        SELECT 1 AS present FROM raglite_chunks
-        WHERE doc_id IN (SELECT value FROM json_each(?)) LIMIT 1
-      `).get(docIdJson)
+      const hasAny = prepareCached(db, SQL_HAS_ACTIVE_CHUNKS).get(docIdJson)
       if (hasAny === undefined) return { hits: [], retrievalMode: 'lexical' }
 
-      const activeCountRow = db.prepare(`
-        SELECT COUNT(*) AS total FROM raglite_chunks
-        WHERE doc_id IN (SELECT value FROM json_each(?))
-      `).get(docIdJson)
+      const activeCountRow = prepareCached(db, SQL_COUNT_ACTIVE_CHUNKS).get(docIdJson)
       const activeTotal = typeof activeCountRow?.total === 'number' && activeCountRow.total > 0
         ? activeCountRow.total
         : 1
@@ -1115,14 +1532,7 @@ export function executeRagliteSearch(request: RagliteSearchWorkerRequest): Ragli
       if (queryPlan.weights.size > 0) {
         const matchExpr = [...queryPlan.weights.keys()].join(' OR ')
         const candidateLimit = 256
-        const ftsRows = db.prepare(`
-          SELECT c.chunk_id, c.path_tokens, c.section_tokens, c.search_tokens
-          FROM raglite_chunks_fts
-          JOIN raglite_chunks c ON c.rowid = raglite_chunks_fts.rowid
-          WHERE raglite_chunks_fts MATCH ? AND c.doc_id IN (SELECT value FROM json_each(?))
-          ORDER BY bm25(raglite_chunks_fts, 3.0, 2.0, 1.0) ASC, c.chunk_id ASC
-          LIMIT ?
-        `).all(matchExpr, docIdJson, candidateLimit)
+        const ftsRows = prepareCached(db, SQL_FTS_SEARCH).all(matchExpr, docIdJson, candidateLimit)
 
         interface Bm25fCandidate {
           readonly chunkId: string
@@ -1217,9 +1627,7 @@ export function executeRagliteSearch(request: RagliteSearchWorkerRequest): Ragli
         const queryArray = Float32Array.from(embedding.vector)
         const dimensions = queryArray.length
         if (dimensions > 0 && dimensions <= 4096 && normalizeVector(queryArray)) {
-          const countRow = db.prepare(
-            'SELECT COUNT(*) AS count FROM raglite_embeddings WHERE model_key = ? AND dimensions = ?',
-          ).get(embedding.modelKey, dimensions)
+          const countRow = prepareCached(db, SQL_COUNT_EMBEDDINGS).get(embedding.modelKey, dimensions)
           const totalVectors = typeof countRow?.count === 'number' ? countRow.count : 0
           throwIfWorkerAborted(cancelBuffer)
           if (totalVectors > 0) {
@@ -1233,31 +1641,21 @@ export function executeRagliteSearch(request: RagliteSearchWorkerRequest): Ragli
                 totalVectors,
                 cancelBuffer,
               )
-              for (let i = 0; i < entry.count; i++) {
-                if (i > 0 && i % VECTOR_CANCEL_CHECK_INTERVAL === 0) {
-                  throwIfWorkerAborted(cancelBuffer)
+              let scanned = 0
+              if (activeDocIds.size <= entry.docs.size) {
+                for (const docId of activeDocIds) {
+                  const block = entry.docs.get(docId)
+                  if (block === undefined) continue
+                  scanned = scoreDenseVectorBlock(block, dimensions, queryArray, bestByChunk, scanned, cancelBuffer)
                 }
-                const docId = entry.docIds[i]
-                if (docId === undefined || !activeDocIds.has(docId)) continue
-                const chunkId = entry.chunkIds[i]
-                if (chunkId === undefined) continue
-                const offset = i * dimensions
-                let sim = 0
-                for (let d = 0; d < dimensions; d++) {
-                  sim += (entry.vectors[offset + d] ?? 0) * (queryArray[d] ?? 0)
-                }
-                if (sim > 0 && Number.isFinite(sim)) {
-                  const prev = bestByChunk.get(chunkId) ?? 0
-                  if (sim > prev) bestByChunk.set(chunkId, sim)
+              } else {
+                for (const [docId, block] of entry.docs.entries()) {
+                  if (!activeDocIds.has(docId)) continue
+                  scanned = scoreDenseVectorBlock(block, dimensions, queryArray, bestByChunk, scanned, cancelBuffer)
                 }
               }
             } else {
-              const vecRows = db.prepare(`
-                SELECT e.chunk_id, e.vector
-                FROM raglite_embeddings e
-                JOIN raglite_chunks c ON c.chunk_id = e.chunk_id
-                WHERE e.model_key = ? AND e.dimensions = ? AND c.doc_id IN (SELECT value FROM json_each(?))
-              `).iterate(embedding.modelKey, dimensions, docIdJson)
+              const vecRows = prepareCached(db, SQL_SCAN_ACTIVE_EMBEDDINGS).iterate(embedding.modelKey, dimensions, docIdJson)
               let scanned = 0
               for (const row of vecRows) {
                 if (scanned > 0 && scanned % VECTOR_CANCEL_CHECK_INTERVAL === 0) {
@@ -1298,13 +1696,7 @@ export function executeRagliteSearch(request: RagliteSearchWorkerRequest): Ragli
       if (ranked.length === 0) return { hits: [], retrievalMode }
 
       const chunkIdJson = JSON.stringify(ranked.map(item => item.chunkId))
-      const detailRows = db.prepare(`
-        SELECT c.chunk_id, c.doc_id, c.chunk_index, d.path, d.sha256, d.format,
-          c.section, c.table_header, c.body, c.page, c.start_line, c.end_line
-        FROM raglite_chunks c
-        JOIN raglite_documents d ON d.doc_id = c.doc_id
-        WHERE c.chunk_id IN (SELECT value FROM json_each(?))
-      `).all(chunkIdJson)
+      const detailRows = prepareCached(db, SQL_SELECT_CHUNKS_BY_IDS).all(chunkIdJson)
 
       const locatedById = new Map<string, LocatedRow>()
       for (const raw of detailRows) {
@@ -1366,13 +1758,7 @@ export function executeRagliteNeighbors(request: RagliteNeighborsWorkerRequest):
     db.exec('BEGIN')
     try {
       const topIds = anchorChunkIds.slice(0, 2)
-      const detailRows = db.prepare(`
-        SELECT c.chunk_id, c.doc_id, c.chunk_index, d.path, d.sha256, d.format,
-          c.section, c.table_header, c.body, c.page, c.start_line, c.end_line
-        FROM raglite_chunks c
-        JOIN raglite_documents d ON d.doc_id = c.doc_id
-        WHERE c.chunk_id IN (SELECT value FROM json_each(?))
-      `).all(JSON.stringify(topIds))
+      const detailRows = prepareCached(db, SQL_SELECT_CHUNKS_BY_IDS).all(JSON.stringify(topIds))
 
       const locatedById = new Map<string, LocatedRow>()
       for (const raw of detailRows) {

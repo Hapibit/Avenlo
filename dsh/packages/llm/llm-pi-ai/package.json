@@ -1,6 +1,6 @@
 {
   "name": "@deepseek-ai/dsh-llm-pi-ai",
-  "description": "pi-ai-backed DeepSeek adapter for the DeepSeek Harness LLM seam (design-verification twin of dsh-llm-deepseek)",
+  "description": "pi-ai-backed multi-provider LLM adapter for the DeepSeek Harness LLM seam (catalog providers and custom OpenAI/Anthropic-compatible gateways)",
   "version": "0.2.1-rc.5",
   "publishConfig": {
     "access": "public"

@@ -1,6 +1,30 @@
 /** 单次文档读取的有效性判定，不跨文档保留状态或缓存。 */
 import type { MemoryDocument } from './durable.ts'
-import type { MemoryId } from './types.ts'
+import type { MemoryId, MemoryRecord } from './types.ts'
+
+/**
+ * 判断单条记忆记录在指定时刻 `nowMs` 是否处于双时态有效区间 `[validFrom, validTo)` 内。
+ * - `validTo !== undefined && Date.parse(validTo) <= nowMs` 视为已失效；
+ * - `validFrom !== undefined && Date.parse(validFrom) > nowMs` 视为尚未生效；
+ * - 缺省边界向后兼容 format1/2 旧记录。
+ * @param record - 含可选 `validFrom` / `validTo` 字段的记忆记录摘要。
+ * @param nowMs - 判定时刻（Unix 毫秒），默认当前系统时间。
+ * @returns 记录在 `nowMs` 有效时返回 `true`。
+ */
+export function isRecordValidAtTime(
+  record: Pick<MemoryRecord, 'validFrom' | 'validTo'>,
+  nowMs = Date.now(),
+): boolean {
+  if (record.validTo !== undefined) {
+    const validToMs = Date.parse(record.validTo)
+    if (Number.isFinite(validToMs) && validToMs <= nowMs) return false
+  }
+  if (record.validFrom !== undefined) {
+    const validFromMs = Date.parse(record.validFrom)
+    if (Number.isFinite(validFromMs) && validFromMs > nowMs) return false
+  }
+  return true
+}
 
 // 每次查询只读取一次来源字段；历史只沿当前版本选择的分支，不反走supersededBy。
 function factHistory(document: Pick<MemoryDocument, 'records'>) {

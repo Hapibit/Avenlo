@@ -54,10 +54,10 @@ const COMPACTION_INSTRUCTION = [
   '- [technologies, frameworks, patterns, and conventions in play]',
   '',
   '## Files and Code',
-  '- [exact path: why it matters, key changes or snippets]',
+  '- [exact path: modified/inspected status, why it matters, key changes or snippets]',
   '',
   '## Errors and Fixes',
-  '- [error: how it was resolved, plus any related user feedback]',
+  '- [error or failing check: open vs resolved status, how it was resolved, plus any related user feedback]',
   '',
   '## Pending Jobs',
   '- [explicitly requested work not yet completed]',
@@ -69,7 +69,7 @@ const COMPACTION_INSTRUCTION = [
   '- [the single next action, directly in line with the most recent request, or "(none)"]',
   '',
   '## Critical Context',
-  '- [decisions and their rationale, constraints, user preferences, open questions, data needed to continue]',
+  '- [active user constraints, decisions and their rationale, user preferences, open questions, data needed to continue]',
   '',
   'Rules:',
   '- Write concise English engineering prose. Preserve exact file paths, commands, error strings, identifiers, numeric values, function signatures, and syntax fragments.',
@@ -220,6 +220,326 @@ function stripCheckpointScaffolding(text: string): string {
 }
 
 /**
+ * Deterministically extracted structural anchors from a conversation span
+ * so compacted checkpoints preserve exact file paths, open errors, and user constraints.
+ */
+export interface StructuredCheckpointAnchors {
+  /** Deduplicated modified or inspected file paths observed in tool calls or text. */
+  readonly filePaths: readonly string[]
+  /** Deduplicated open error diagnostics or failing check outcomes observed in the span. */
+  readonly openErrors: readonly string[]
+  /** Deduplicated active user constraints, requirements, and explicit decisions. */
+  readonly constraintsAndDecisions: readonly string[]
+}
+
+const MAX_ANCHOR_FILES = 24
+const MAX_ANCHOR_ERRORS = 10
+const MAX_ANCHOR_CONSTRAINTS = 10
+const MAX_ANCHOR_ITEM_CHARS = 180
+
+const USER_ANCHOR_SOURCE_KINDS: ReadonlySet<string> = new Set([
+  'user',
+  'avenlo-pet',
+  'avenlo-voice',
+  'goal',
+  'schedule',
+  'test',
+])
+
+const TOOL_PATH_KEYS: ReadonlySet<string> = new Set([
+  'path',
+  'filePath',
+  'file_path',
+  'targetPath',
+  'target_path',
+  'sourcePath',
+  'source_path',
+  'destPath',
+  'dest_path',
+  'file',
+  'filename',
+  'TargetFile',
+  'AbsolutePath',
+  'Path',
+])
+
+const TOOL_PATH_CONTAINER_KEYS: ReadonlySet<string> = new Set([
+  'files',
+  'paths',
+  'edits',
+  'targets',
+])
+
+const TEXT_FILE_PATH_RE = new RegExp([
+  '(?:^|[\\s`\'\"(\\[,;:（【《「，。、；：\\u4e00-\\u9fff])',
+  String.raw`((?:\.\.?\/|\/|[A-Za-z]:\\)?(?:[\w@.-]+[\\/])+[\w.-]+\.[A-Za-z0-9]{1,10})`,
+  '(?=$|[\\s`\'")\\],;:!?(\\[{。，、；：）】》」\\u4e00-\\u9fff]|\\.(?!\\w))',
+].join(''), 'gu')
+const KNOWN_FILE_EXT_RE = new RegExp([
+  String.raw`\.(?:ts|tsx|js|jsx|mjs|cjs|json|yaml|yml|md|py|go|rs|java|sql`,
+  String.raw`|css|scss|html|vue|svelte|toml|sh|ps1|c|cpp|h|log|txt)$`,
+].join(''), 'iu')
+const KNOWN_BASENAME_RE = /^(?:Makefile|Dockerfile|package\.json|tsconfig(?:\.[a-z]+)?\.json|Cargo\.toml|go\.mod|pyproject\.toml)$/u
+const URL_SCHEME_PREFIX_RE = /^[a-z][a-z0-9+.-]*:\/\//iu
+const PRUNE_MARKER_LINE_RE = /^\[\.\.\.\s*tool result middle pruned\s*\.\.\.\]$/iu
+const ERROR_LINE_RE = new RegExp([
+  String.raw`^(?:FAIL|ERROR|ERR!|✗|×)\s+`,
+  String.raw`\b(?:AssertionError|TypeError|ReferenceError|SyntaxError|RangeError|UnhandledPromiseRejection)\s*:`,
+  String.raw`\berror TS\d+:`,
+  String.raw`\b(?:Command failed|exited with code [1-9]\d*|exit code [1-9]\d*|Process exited with code [1-9]\d*)\b`,
+  String.raw`\b[1-9]\d*\s+failed\b`,
+  String.raw`\b(?:ENOENT|EACCES|ECONNREFUSED|ERR_[A-Z0-9_]+)\b`,
+].join('|'), 'u')
+const PASSING_FILE_LINE_RE = /^(?:PASS|✓)\s+(\S+)/u
+const ALL_TESTS_PASSED_RE = /\b(?:0 failed|all tests passed)\b/iu
+const ZERO_TS_ERRORS_RE = /\b0 errors?\b/iu
+const CONSTRAINT_SIGNAL_RE = new RegExp([
+  String.raw`\b(?:must(?:\s+not)?|never|do not|don't|cannot|can't|only|strictly|require(?:d|s)?|constraint`,
+  String.raw`|non-negotiable|keep|preserve|avoid|forbidden|prohibit(?:ed)?|backwards?[- ]compatib\w*`,
+  String.raw`|decided|decision|instead of|make sure|ensure)\b`,
+  String.raw`|(?:必须|不要|不能|严禁|禁止|不可|只允许|仅修改|不得|约束|硬性|决定|改为|改用|保持兼容|向后兼容|确保|务必|不要改)`,
+].join(''), 'iu')
+const ASSISTANT_DECISION_LINE_RE = /^(?:Decision|Architecture decision|Constraint|决定|决策|约束)\s*[:：]\s*(.+)$/iu
+
+function truncateCodePoints(text: string, maxChars: number): string {
+  const points = Array.from(text)
+  if (points.length <= maxChars) return text
+  return `${points.slice(0, Math.max(0, maxChars - 1)).join('')}…`
+}
+
+function normalizeAnchorLine(raw: string): string {
+  return truncateCodePoints(raw.replaceAll(/\s+/gu, ' ').trim(), MAX_ANCHOR_ITEM_CHARS)
+}
+
+function isPlausibleFilePath(raw: string, requireSeparator: boolean): boolean {
+  const trimmed = raw.trim().replaceAll(/^['"`]+|['"`.,:;)\]}]+$/gu, '')
+  if (trimmed.length === 0 || trimmed.length > 240) return false
+  if (/\s/u.test(trimmed) || URL_SCHEME_PREFIX_RE.test(trimmed)) return false
+  if (trimmed === '.' || trimmed === '..' || trimmed === '/' || trimmed === '\\') return false
+  const hasSep = trimmed.includes('/') || trimmed.includes('\\')
+  if (requireSeparator) {
+    return hasSep && /\.[A-Za-z0-9]{1,10}$/u.test(trimmed)
+  }
+  return hasSep || KNOWN_FILE_EXT_RE.test(trimmed) || KNOWN_BASENAME_RE.test(trimmed)
+}
+
+function recordFilePath(paths: Set<string>, raw: string, requireSeparator: boolean): void {
+  if (paths.size >= MAX_ANCHOR_FILES) return
+  const cleaned = raw.trim().replaceAll(/^['"`]+|['"`.,:;)\]}]+$/gu, '')
+  if (!isPlausibleFilePath(cleaned, requireSeparator)) return
+  paths.add(cleaned)
+}
+
+function extractPathsFromJsonValue(value: unknown, paths: Set<string>, depth = 0): void {
+  if (depth > 3 || paths.size >= MAX_ANCHOR_FILES || value === null || value === undefined) return
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === 'string') {
+        recordFilePath(paths, item, false)
+      } else if (typeof item === 'object') {
+        extractPathsFromJsonValue(item, paths, depth + 1)
+      }
+    }
+    return
+  }
+  if (typeof value !== 'object') return
+  for (const [key, field] of Object.entries(value)) {
+    if (typeof field === 'string' && TOOL_PATH_KEYS.has(key)) {
+      recordFilePath(paths, field, false)
+    } else if (TOOL_PATH_CONTAINER_KEYS.has(key) && typeof field === 'object' && field !== null) {
+      extractPathsFromJsonValue(field, paths, depth + 1)
+    }
+  }
+}
+
+function extractPathsFromText(text: string, paths: Set<string>): void {
+  if (paths.size >= MAX_ANCHOR_FILES) return
+  TEXT_FILE_PATH_RE.lastIndex = 0
+  for (const match of text.matchAll(TEXT_FILE_PATH_RE)) {
+    const candidate = match[1]
+    if (candidate === undefined) continue
+    const matchIndex = match.index
+    const prefixStart = Math.max(0, matchIndex - 12)
+    const preceding = text.slice(prefixStart, matchIndex + (match[0].length - candidate.length))
+    if (preceding.includes('://')) continue
+    recordFilePath(paths, candidate, true)
+    if (paths.size >= MAX_ANCHOR_FILES) break
+  }
+}
+
+function pushBoundedUnique(list: string[], seen: Set<string>, item: string, maxItems: number): void {
+  const normalized = normalizeAnchorLine(item)
+  if (normalized.length === 0) return
+  const key = normalized.toLowerCase()
+  if (seen.has(key)) return
+  seen.add(key)
+  list.push(normalized)
+  if (list.length > maxItems) {
+    const dropped = list.shift()
+    if (dropped !== undefined) seen.delete(dropped.toLowerCase())
+  }
+}
+
+function messageSourceKind(message: Message): string | undefined {
+  if (!('source' in message)) return undefined
+  const source: { readonly kind: string } = message.source
+  return source.kind
+}
+
+/**
+ * Deterministically extract high-signal factual anchors (modified/inspected file paths,
+ * open errors / failing checks, and active user constraints & decisions) from a
+ * conversation span without making any LLM call.
+ * @param messages - Conversation messages in the span to condense.
+ * @returns Deduplicated, bounded structured anchors ready for checkpoint preservation.
+ */
+export function extractStructuredAnchors(messages: readonly Message[]): StructuredCheckpointAnchors {
+  const filePaths = new Set<string>()
+  const openErrors: string[] = []
+  const seenErrors = new Set<string>()
+  const constraints: string[] = []
+  const seenConstraints = new Set<string>()
+
+  const removeErrorsMatching = (predicate: (entry: string) => boolean): void => {
+    for (let i = openErrors.length - 1; i >= 0; i -= 1) {
+      const entry = openErrors[i]
+      if (entry !== undefined && predicate(entry)) {
+        openErrors.splice(i, 1)
+        seenErrors.delete(entry.toLowerCase())
+      }
+    }
+  }
+
+  for (const msg of messages) {
+    if (msg.role === 'system' || msg.role === 'developer') continue
+
+    const sourceKind = messageSourceKind(msg)
+    const isCheckpoint = sourceKind === 'compact-checkpoint'
+    const isUserAuthored = msg.role === 'user'
+      && (sourceKind === undefined || USER_ANCHOR_SOURCE_KINDS.has(sourceKind))
+
+    let combinedText = ''
+    for (const block of msg.content) {
+      if (block.type === 'tool-call') {
+        try {
+          const parsed: unknown = JSON.parse(block.arguments)
+          extractPathsFromJsonValue(parsed, filePaths)
+        } catch {
+          extractPathsFromText(block.arguments, filePaths)
+        }
+        continue
+      }
+      if (block.type === 'text') {
+        combinedText += `${block.text}\n`
+      }
+    }
+
+    const cleanedText = isCheckpoint ? stripCheckpointScaffolding(combinedText) : combinedText
+    extractPathsFromText(cleanedText, filePaths)
+
+    if (msg.role === 'tool') {
+      const lines = cleanedText
+        .split(/\r?\n/u)
+        .map(line => line.trim())
+        .filter(line => line.length > 0 && !PRUNE_MARKER_LINE_RE.test(line))
+      const matchedErrorLines = lines.filter(line => ERROR_LINE_RE.test(line))
+      if (msg.isError === true) {
+        if (matchedErrorLines.length > 0) {
+          for (const errLine of matchedErrorLines.slice(0, 3)) {
+            pushBoundedUnique(openErrors, seenErrors, errLine, MAX_ANCHOR_ERRORS)
+          }
+        } else if (lines[0] !== undefined) {
+          pushBoundedUnique(openErrors, seenErrors, lines[0], MAX_ANCHOR_ERRORS)
+        }
+      } else {
+        if (matchedErrorLines.length > 0) {
+          for (const errLine of matchedErrorLines.slice(0, 3)) {
+            pushBoundedUnique(openErrors, seenErrors, errLine, MAX_ANCHOR_ERRORS)
+          }
+        } else {
+          for (const line of lines) {
+            const passFile = PASSING_FILE_LINE_RE.exec(line)?.[1]
+            if (passFile !== undefined) {
+              removeErrorsMatching(entry => entry.includes(passFile) && /\bFAIL\b|failed|✗|×/iu.test(entry))
+            }
+          }
+          if (ALL_TESTS_PASSED_RE.test(cleanedText)) {
+            removeErrorsMatching(entry => /^(?:FAIL|✗|×)\s+/u.test(entry) || /\bfailed\b/iu.test(entry))
+          }
+          if (ZERO_TS_ERRORS_RE.test(cleanedText)) {
+            removeErrorsMatching(entry => /\berror TS\d+:/u.test(entry))
+          }
+        }
+      }
+      continue
+    }
+
+    const lines = cleanedText
+      .split(/\r?\n/u)
+      .map(line => line.trim())
+      .filter(line => line.length > 0)
+
+    for (const line of lines) {
+      if (ERROR_LINE_RE.test(line) && !isCheckpoint) {
+        pushBoundedUnique(openErrors, seenErrors, line, MAX_ANCHOR_ERRORS)
+      }
+      if (isUserAuthored) {
+        const cleanedLine = line.replace(/^(?:[-*•]\s+|\d+[.)]\s+)/u, '').trim()
+        if (cleanedLine.length >= 8 && CONSTRAINT_SIGNAL_RE.test(cleanedLine)) {
+          pushBoundedUnique(constraints, seenConstraints, cleanedLine, MAX_ANCHOR_CONSTRAINTS)
+        }
+      } else if (msg.role === 'assistant') {
+        const decision = ASSISTANT_DECISION_LINE_RE.exec(line)
+        if (decision?.[1] !== undefined && decision[1].trim().length >= 8) {
+          pushBoundedUnique(constraints, seenConstraints, line, MAX_ANCHOR_CONSTRAINTS)
+        }
+      }
+    }
+  }
+
+  return {
+    filePaths: [...filePaths],
+    openErrors,
+    constraintsAndDecisions: constraints,
+  }
+}
+
+/**
+ * Render non-empty structured checkpoint anchors as a compact factual checklist
+ * appended to the engineering compaction instruction.
+ * @param anchors - Deterministically extracted anchors from {@link extractStructuredAnchors}.
+ * @returns Formatted Markdown anchor block, or an empty string when no anchors exist.
+ */
+export function formatStructuredAnchors(anchors: StructuredCheckpointAnchors): string {
+  if (
+    anchors.filePaths.length === 0
+    && anchors.openErrors.length === 0
+    && anchors.constraintsAndDecisions.length === 0
+  ) {
+    return ''
+  }
+  const lines: string[] = [
+    'Extracted factual anchors from the span above (verify and retain every still-relevant item in the sections above; omit any item already resolved or superseded):',
+  ]
+  if (anchors.filePaths.length > 0) {
+    lines.push(`- Modified/inspected files: ${anchors.filePaths.join(', ')}`)
+  }
+  if (anchors.openErrors.length > 0) {
+    lines.push('- Open errors / failing checks:')
+    for (const err of anchors.openErrors) {
+      lines.push(`  - ${err}`)
+    }
+  }
+  if (anchors.constraintsAndDecisions.length > 0) {
+    lines.push('- Active user constraints & decisions:')
+    for (const item of anchors.constraintsAndDecisions) {
+      lines.push(`  - ${item}`)
+    }
+  }
+  return lines.join('\n')
+}
+
+/**
  * Select the compaction instruction template based on the shadowed conversation span.
  * Defaults to the English engineering template for all coding, engineering-tool, or English sessions;
  * switches to the Chinese companion/study template only for pure Chinese companion/study dialogue
@@ -241,11 +561,16 @@ export function selectCompactionInstruction(
   const engineeringPrompt = isGranular ? GRANULAR_COMPACTION_INSTRUCTION : COMPACTION_INSTRUCTION
   const companionPrompt = isGranular ? COMPANION_STUDY_GRANULAR_INSTRUCTION : COMPANION_STUDY_COMPACTION_INSTRUCTION
 
+  const withEngineeringAnchors = (): string => {
+    const anchorBlock = formatStructuredAnchors(extractStructuredAnchors(messages))
+    return anchorBlock.length === 0 ? engineeringPrompt : `${engineeringPrompt}\n\n${anchorBlock}`
+  }
+
   for (const msg of messages) {
     if (msg.role === 'system' || msg.role === 'developer') continue
     if (msg.role === 'tool') {
       if (!allowedToolCallIds.has(msg.toolCallId)) {
-        return engineeringPrompt
+        return withEngineeringAnchors()
       }
       continue
     }
@@ -253,7 +578,7 @@ export function selectCompactionInstruction(
     for (const block of msg.content) {
       if (block.type === 'tool-call') {
         if (!NON_CODING_COMPANION_TOOL_RE.test(block.name)) {
-          return engineeringPrompt
+          return withEngineeringAnchors()
         }
         allowedToolCallIds.add(block.id)
         continue
@@ -261,7 +586,7 @@ export function selectCompactionInstruction(
       if (block.type === 'text') messageText += `${block.text}\n`
     }
     const cleaned = stripCheckpointScaffolding(messageText)
-    if (CODING_SIGNAL_RE.test(cleaned)) return engineeringPrompt
+    if (CODING_SIGNAL_RE.test(cleaned)) return withEngineeringAnchors()
     if (!hasCompanionOrStudySignal && COMPANION_STUDY_SIGNAL_RE.test(cleaned)) {
       hasCompanionOrStudySignal = true
     }
@@ -274,7 +599,7 @@ export function selectCompactionInstruction(
   if (hasCompanionOrStudySignal && cjkChars >= 24 && cjkChars * 2 >= latinChars) {
     return companionPrompt
   }
-  return engineeringPrompt
+  return withEngineeringAnchors()
 }
 
 /** Framing that makes the replacement user message established context. */

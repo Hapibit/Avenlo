@@ -40,6 +40,24 @@ const pickLowReasoningEffort: ConfigureCall = (
   return first === undefined ? { ...controls } : { ...controls, reasoningEffort: first }
 }
 
+interface LlmStreamInput {
+  system: string
+  messages: readonly { role: 'user'; content: readonly { type: 'text'; text: string }[] }[]
+  signal: AbortSignal
+  [key: string]: unknown
+}
+
+type LlmStreamChunkLike =
+  | { readonly type: 'text-delta'; readonly text: string }
+  | { readonly type: 'block-end'; readonly block: { readonly type: string; readonly text?: string } }
+  | {
+    readonly type: 'finish'
+    readonly reason: {
+      readonly kind: string
+      readonly failure?: { readonly code?: unknown; readonly message?: unknown }
+    }
+  }
+
 interface LlmAvailabilityLike {
   readonly available?: unknown
   readonly hasAdapter?: (provider: string) => unknown
@@ -51,22 +69,8 @@ interface LlmAvailabilityLike {
     configure?: ConfigureCall,
   ) => Promise<{
     readonly config: Record<string, unknown>
-    stream(input: {
-      system: string
-      messages: readonly { role: 'user'; content: readonly { type: 'text'; text: string }[] }[]
-      signal: AbortSignal
-      [key: string]: unknown
-    }): AsyncIterable<
-      | { readonly type: 'text-delta'; readonly text: string }
-      | { readonly type: 'block-end'; readonly block: { readonly type: string; readonly text?: string } }
-      | {
-        readonly type: 'finish'
-        readonly reason: {
-          readonly kind: string
-          readonly failure?: { readonly code?: unknown; readonly message?: unknown }
-        }
-      }
-    >
+    stream(input: LlmStreamInput): AsyncIterable<LlmStreamChunkLike>
+    streamEphemeral?(input: LlmStreamInput): AsyncIterable<LlmStreamChunkLike>
   }>
 }
 
@@ -524,10 +528,24 @@ function matchesWriteOperation(command: LifeCommand, verb: string, instruction: 
   }
 }
 
+const MAX_DAILY_SCHEDULED_SILENT_CALLS = 24
+
+function localBudgetDay(now = Date.now()): string {
+  const d = new Date(now)
+  return `${String(d.getFullYear()).padStart(4, '0')}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
 /** 发放并核验用户点击对应的单次生成授权，不持有或启动另一个模型。 */
 export class CompanionGenerationBridge {
   private readonly pending = new Map<string, PendingTask>()
   private readonly trials = new Map<Agent, AbortController>()
+  private readonly silentJobs = new Set<{
+    readonly sessionId?: string
+    readonly scheduled: boolean
+    readonly startedIdle: boolean
+    readonly ctrl: AbortController
+  }>()
+  private dailySilentCalls: { day: string; count: number } = { day: '', count: 0 }
   private readonly listeners: (() => void)[] = []
   private readonly scheduledCommitListeners = new Set<(info: { sessionId: string; kind: 'diary' | 'dayplan' }) => void>()
   private disposed = false
@@ -557,6 +575,18 @@ export class CompanionGenerationBridge {
         this.trials.get(agent)?.abort()
       }, { global: true }))
       this.listeners.push(ctx.on('session/event', (session, event) => {
+        if (event.type === 'turn/start') {
+          for (const job of [...this.silentJobs]) {
+            if (job.startedIdle && (job.sessionId === session.id || (job.scheduled && job.sessionId === undefined))) {
+              job.ctrl.abort(
+                new CompanionGenerationFailure(
+                  'companion: 检测到用户发起新回合，已让出后台静默生成配额。',
+                  'PREEMPTED_BY_USER_TURN',
+                ),
+              )
+            }
+          }
+        }
         for (const [id, entry] of this.pending) {
           if (entry.session !== session || entry.discardedAt === undefined) continue
           // 官方 steer 将同一消息在相邻持久 splice 中重插；edit 的新正文不继承许可。
@@ -753,7 +783,33 @@ export class CompanionGenerationBridge {
     signal.throwIfAborted()
     if (this.disposed) throw new Error('companion: 角色生成桥已关闭。')
     calendarDate(date)
-    const combined = AbortSignal.any([signal, this.lifetime])
+    const agent = options.preferredAgent
+    const startedIdle = agent !== undefined
+      ? (this.isLiveRoot(agent) && agent.status === 'idle')
+      : (this.ctx.get('agents')?.roots().every(root => root.status === 'idle') ?? true)
+    if (options.scheduled === true) {
+      const budgetDay = localBudgetDay(Date.now())
+      if (this.dailySilentCalls.day !== budgetDay) {
+        this.dailySilentCalls = { day: budgetDay, count: 0 }
+      }
+      if (this.dailySilentCalls.count >= MAX_DAILY_SCHEDULED_SILENT_CALLS) {
+        throw new CompanionGenerationFailure(
+          'companion: 今日定时后台静默生成次数已达安全上限。',
+          'DAILY_BUDGET_EXCEEDED',
+        )
+      }
+      this.dailySilentCalls.count += 1
+    }
+    const silentCtrl = new AbortController()
+    const silentJob = {
+      ...(agent === undefined ? {} : { sessionId: agent.session.id }),
+      scheduled: options.scheduled === true,
+      startedIdle,
+      ctrl: silentCtrl,
+    }
+    this.silentJobs.add(silentJob)
+    const combined = AbortSignal.any([signal, this.lifetime, silentCtrl.signal])
+    try {
     const expected = snapshot(this.store, kind, date)
     const persona = this.store.persona()
     const current = this.store.snapshot()
@@ -805,7 +861,6 @@ export class CompanionGenerationBridge {
     ].filter(Boolean).join('\n\n')
 
     let parsed: Record<string, unknown> | undefined
-    const agent = options.preferredAgent
     if (agent !== undefined && this.isLiveRoot(agent) && agent.status === 'idle') {
       try {
         const ephemeral = await agent.tryGenerateEphemeral({
@@ -847,12 +902,16 @@ export class CompanionGenerationBridge {
         let deltaText = ''
         let endedText = ''
         let truncated = false
-        for await (const chunk of prepared.stream({
+        const streamRequest = {
           ...prepared.config,
           system: '请严格输出一个合法的 JSON 对象，不要包含任何工具调用或代码块以外的多余解释。',
-          messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+          messages: [{ role: 'user' as const, content: [{ type: 'text' as const, text: prompt }] }],
           signal: combined,
-        })) {
+        }
+        const chunkStream = prepared.streamEphemeral !== undefined
+          ? prepared.streamEphemeral(streamRequest)
+          : prepared.stream(streamRequest)
+        for await (const chunk of chunkStream) {
           combined.throwIfAborted()
           if (chunk.type === 'text-delta') {
             deltaText += chunk.text
@@ -901,6 +960,9 @@ export class CompanionGenerationBridge {
       }
     }
     return { ok: true, command }
+    } finally {
+      this.silentJobs.delete(silentJob)
+    }
   }
 
   /**
@@ -1046,7 +1108,8 @@ export class CompanionGenerationBridge {
       if (entry.agent === agent && entry.session === agent.session && entry.turn !== undefined) active.push([requestId, entry])
     }
     if (active.length === 0) return ''
-    const today = localDay(now), capturedAt = new Date(now).toISOString()
+    const today = localDay(now)
+    const capturedAt = new Date(Math.floor(now / 60_000) * 60_000).toISOString()
     const body = projectBodyForModel(this.store.bodyOverview(today.slice(0, 7), today), capturedAt)
     const views: TaskContextView[] = active.map(([requestId, entry]) => {
       const request: TaskContextRequest = {
@@ -1199,6 +1262,8 @@ export class CompanionGenerationBridge {
     for (const [id, entry] of this.pending) this.discard(id, entry)
     for (const request of this.trials.values()) request.abort()
     this.trials.clear()
+    for (const job of this.silentJobs) job.ctrl.abort()
+    this.silentJobs.clear()
     this.scheduledCommitListeners.clear()
     for (const remove of this.listeners.splice(0)) remove()
     this.lifetime.removeEventListener('abort', this.onAbort)

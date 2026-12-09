@@ -222,6 +222,8 @@ export function LiveTtsStudioDrawer(props: LiveTtsStudioDrawerProps) {
 
   const [recoveryId, setRecoveryId] = useState('')
   const [registeringVoice, setRegisteringVoice] = useState(false)
+  const [recoverNotice, setRecoverNotice] = useState('')
+  const [recoverError, setRecoverError] = useState('')
   const cloningTtsRef = useRef(false)
   const designingVoiceRef = useRef(false)
   const recoveringVoiceRef = useRef(false)
@@ -350,17 +352,17 @@ export function LiveTtsStudioDrawer(props: LiveTtsStudioDrawerProps) {
     recoveringVoiceRef.current = true
     const signal = props.getUnmountSignal()
     setRegisteringVoice(true)
-    setStudioNotice('')
-    setStudioError('')
+    setRecoverNotice('')
+    setRecoverError('')
     try {
       const result = await props.onRecoverVoiceId(trimmed)
       if (signal?.aborted) return
       if (!result.ok) {
-        setStudioError(result.errorMessage)
+        setRecoverError(result.errorMessage)
         return
       }
       setRecoveryId('')
-      setStudioNotice(props.t('settings.tts.registered'))
+      setRecoverNotice(props.t('settings.tts.registered'))
     } finally {
       recoveringVoiceRef.current = false
       if (!signal?.aborted) setRegisteringVoice(false)
@@ -482,6 +484,8 @@ export function LiveTtsStudioDrawer(props: LiveTtsStudioDrawerProps) {
                 </div>
               )}
 
+              {studioError.length > 0 && <div className={css.formError} role="alert">{studioError}</div>}
+
               <div className={css.actionRow}>
                 <Button
                   variant="primary"
@@ -543,6 +547,8 @@ export function LiveTtsStudioDrawer(props: LiveTtsStudioDrawerProps) {
                 label={props.t('settings.voice.consent')}
               />
 
+              {studioError.length > 0 && <div className={css.formError} role="alert">{studioError}</div>}
+
               <div className={css.actionRow}>
                 <Button
                   variant="primary"
@@ -557,8 +563,6 @@ export function LiveTtsStudioDrawer(props: LiveTtsStudioDrawerProps) {
               </div>
             </div>
           )}
-
-        {studioError.length > 0 && <div className={css.formError} role="alert">{studioError}</div>}
 
         <div className={css.subDivider} />
 
@@ -586,6 +590,8 @@ export function LiveTtsStudioDrawer(props: LiveTtsStudioDrawerProps) {
               {props.t('settings.tts.addVoice')}
             </Button>
           </div>
+          {recoverError.length > 0 && <div className={css.formError} role="alert">{recoverError}</div>}
+          {recoverNotice.length > 0 && <span className={css.statusText} role="status">{recoverNotice}</span>}
         </div>
       </div>
     </details>

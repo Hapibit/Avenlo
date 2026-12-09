@@ -211,7 +211,7 @@ describe('RAGLite BM25F 3-field FTS5, isomorphic tokenizer, and v1->v2 vector-pr
     expect(await store.status()).toMatchObject({ raglite: true })
     const engineRes = await engine.searchWithMode?.('报销凭证', active, 5)
     expect(engineRes?.retrievalMode).toBe('hybrid')
-    expect(embedSpy).toHaveBeenCalledExactlyOnceWith(['报销凭证'], undefined)
+    expect(embedSpy).toHaveBeenCalledExactlyOnceWith(['报销凭证'], expect.any(AbortSignal))
   })
 
   it('indexes basename stem without extension, splits camelCase/snake_case/c++/c#/.net, and filters Chinese stopwords', () => {

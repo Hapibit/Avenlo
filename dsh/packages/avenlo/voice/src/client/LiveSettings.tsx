@@ -2,8 +2,20 @@ import { useEffect, useRef, useState } from 'react'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
-import { DEFAULT_LIVE_TRANSPORT, isLiveConnectionCode } from '../kinds.js'
-import { LIVE_CACHE_CLEAR_ROUTE, LIVE_VOICES_ROUTE } from '../ids.js'
+import {
+  DEFAULT_LIVE_TRANSPORT,
+  DEFAULT_OPENAI_ASR_MODEL,
+  DEFAULT_OPENAI_TTS_MODEL,
+  DEFAULT_OPENAI_TTS_VOICE,
+  isLiveConnectionCode,
+  type VoiceProviderKind,
+} from '../kinds.js'
+import {
+  LIVE_CACHE_CLEAR_ROUTE,
+  LIVE_LOCAL_DISCOVERY_ROUTE,
+  LIVE_VOICES_PREVIEW_ROUTE,
+  LIVE_VOICES_ROUTE,
+} from '../ids.js'
 import { resolveTtsVoiceInRegion } from '../aliyun/voices-catalog.js'
 import {
   ALIYUN_TTS_MODEL,
@@ -18,9 +30,11 @@ import {
   LiveTransportModeControl,
   normalizeReviewStatus,
   parseJsonRecord,
+  parseLocalVoiceCandidates,
   ProviderSettingsError,
   providerSettingsRequest,
   readTtsReviewCache,
+  revokeObjectUrlRef,
   SETTINGS_HTTP_TIMEOUT_MS,
   SettingsTimeoutError,
   SINGAPORE_BASE_URL,
@@ -29,9 +43,11 @@ import {
   type AliyunRegion,
   type CustomVoiceEntry,
   type LiveProviderSettings,
+  type LocalVoiceDiscoveryCandidate,
   type TransportMode,
   type TtsReviewStatus,
 } from './LiveSettingsConnectionSection.js'
+import { LiveMicrophoneTester } from './LiveMicrophoneTester.js'
 import { LiveOmniVoiceSection, LiveTtsVoiceSection } from './LiveVoiceCatalogSection.js'
 import {
   LiveOmniCloneDrawer,
@@ -44,6 +60,9 @@ export type LiveVoiceSettingsProps =
   PropsRuntime<'settings.section'>
   & PropsLocale<'liveVoice'>
 
+const OPENAI_PREVIEW_CLIENT_TIMEOUT_MS = 18_000
+const LOCAL_VOICE_DISCOVERY_CLIENT_TIMEOUT_MS = 10_000
+
 /**
  * 语音通话与碎碎念播报统一设置页。
  * @param props - 设置槽位注入的本地化字典与运行时控制句柄。
@@ -53,6 +72,7 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
   const [providerSettings, setProviderSettings] = useState<LiveProviderSettings | undefined>()
   const [initialLoading, setInitialLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
+  const [provider, setProvider] = useState<VoiceProviderKind>('aliyun')
   const [region, setRegion] = useState<AliyunRegion>('beijing')
   const [transportMode, setTransportMode] = useState<TransportMode>(DEFAULT_LIVE_TRANSPORT)
   const [ttsVoiceId, setTtsVoiceId] = useState('')
@@ -64,30 +84,59 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
   const [baseUrl, setBaseUrl] = useState('')
   const [workspaceId, setWorkspaceId] = useState('')
   const [apiKey, setApiKey] = useState('')
+  const [openaiBaseUrl, setOpenaiBaseUrl] = useState('')
+  const [openaiAsrModel, setOpenaiAsrModel] = useState(DEFAULT_OPENAI_ASR_MODEL)
+  const [openaiTtsModel, setOpenaiTtsModel] = useState(DEFAULT_OPENAI_TTS_MODEL)
+  const [openaiTtsVoice, setOpenaiTtsVoice] = useState(DEFAULT_OPENAI_TTS_VOICE)
+  const [openaiApiKey, setOpenaiApiKey] = useState('')
   const [voiceName, setVoiceName] = useState('')
   const [providerNotice, setProviderNotice] = useState('')
   const [providerError, setProviderError] = useState('')
   const [savingProvider, setSavingProvider] = useState(false)
+  const [testingOpenaiPreview, setTestingOpenaiPreview] = useState(false)
+  const [openaiPreviewBadge, setOpenaiPreviewBadge] = useState('')
+  const [scanningLocalVoice, setScanningLocalVoice] = useState(false)
+  const [localVoiceCandidates, setLocalVoiceCandidates] = useState<readonly LocalVoiceDiscoveryCandidate[]>([])
+  const [localVoiceScanDone, setLocalVoiceScanDone] = useState(false)
+  const [localVoiceScanError, setLocalVoiceScanError] = useState('')
 
+  const providerRef = useRef<VoiceProviderKind>(provider)
   const regionRef = useRef<AliyunRegion>(region)
   const baseUrlRef = useRef(baseUrl)
   const workspaceIdRef = useRef(workspaceId)
   const apiKeyRef = useRef(apiKey)
+  const openaiBaseUrlRef = useRef(openaiBaseUrl)
+  const openaiAsrModelRef = useRef(openaiAsrModel)
+  const openaiTtsModelRef = useRef(openaiTtsModel)
+  const openaiTtsVoiceRef = useRef(openaiTtsVoice)
+  const openaiApiKeyRef = useRef(openaiApiKey)
   const voiceNameRef = useRef(voiceName)
+  providerRef.current = provider
   regionRef.current = region
   baseUrlRef.current = baseUrl
   workspaceIdRef.current = workspaceId
   apiKeyRef.current = apiKey
+  openaiBaseUrlRef.current = openaiBaseUrl
+  openaiAsrModelRef.current = openaiAsrModel
+  openaiTtsModelRef.current = openaiTtsModel
+  openaiTtsVoiceRef.current = openaiTtsVoice
+  openaiApiKeyRef.current = openaiApiKey
   voiceNameRef.current = voiceName
 
   const dirtyConnectionRef = useRef({
+    provider: false,
     region: false,
     workspaceId: false,
     baseUrl: false,
+    openaiBaseUrl: false,
+    openaiAsrModel: false,
+    openaiTtsModel: false,
+    openaiTtsVoice: false,
     voiceName: false,
   })
   const loadSeqRef = useRef(0)
 
+  const [omniVoiceNotice, setOmniVoiceNotice] = useState('')
   const [omniVoiceError, setOmniVoiceError] = useState('')
   const [omniVoiceToRemove, setOmniVoiceToRemove] = useState<CustomVoiceEntry>()
   const [ttsVoiceToRemove, setTtsVoiceToRemove] = useState<CustomVoiceEntry>()
@@ -112,15 +161,39 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
   const [ttsError, setTtsError] = useState('')
 
   const designAudioRef = useRef<HTMLAudioElement | null>(null)
+  const openaiPreviewAudioRef = useRef<HTMLAudioElement | null>(null)
+  const openaiPreviewUrlRef = useRef<string | undefined>(undefined)
+  const openaiPreviewAbortRef = useRef<AbortController | null>(null)
+  const openaiPreviewSeqRef = useRef(0)
+  const localVoiceScanAbortRef = useRef<AbortController | null>(null)
+  const localVoiceScanSeqRef = useRef(0)
   const apiKeyInputRef = useRef<HTMLInputElement | null>(null)
   const [refreshingVoiceId, setRefreshingVoiceId] = useState('')
 
-  const connectionMessage = (code: unknown): string | undefined =>
-    isLiveConnectionCode(code) ? props.t(`connection.error.${code}`) : undefined
+  const stopOpenaiPreviewPlayback = (): void => {
+    const audio = openaiPreviewAudioRef.current
+    if (audio !== null) {
+      audio.pause()
+      audio.src = ''
+      openaiPreviewAudioRef.current = null
+    }
+    revokeObjectUrlRef(openaiPreviewUrlRef)
+  }
 
-  const formatSettingsError = (error: unknown): string => {
+  const connectionMessage = (code: unknown, targetProvider?: VoiceProviderKind): string | undefined => {
+    if (!isLiveConnectionCode(code)) return undefined
+    const effectiveProvider = targetProvider ?? providerSettingsRef.current?.provider ?? providerRef.current
+    if (effectiveProvider === 'openai-compatible') {
+      if (code === 'API_KEY_REQUIRED') return props.t('settings.openai.errorApiKeyRequired')
+      if (code === 'INVALID_BASE_URL') return props.t('settings.openai.errorInvalidBaseUrl')
+      if (code === 'API_KEY_INVALID') return props.t('settings.openai.errorApiKeyInvalid')
+    }
+    return props.t(`connection.error.${code}`)
+  }
+
+  const formatSettingsError = (error: unknown, targetProvider?: VoiceProviderKind): string => {
     if (error instanceof ProviderSettingsError) {
-      const diagnostic = connectionMessage(error.code)
+      const diagnostic = connectionMessage(error.code, targetProvider)
       if (diagnostic !== undefined) return diagnostic
       if (error.message.length > 0) return error.message
       return formatMessage(props.t, 'settings.connection.requestFailed', { status: error.status })
@@ -154,6 +227,11 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
     const preserveDirty = options?.preserveDirtyConnectionDrafts === true
     providerSettingsRef.current = settings
     setProviderSettings(settings)
+    if (!preserveDirty || !dirtyConnectionRef.current.provider) {
+      providerRef.current = settings.provider
+      setProvider(settings.provider)
+      dirtyConnectionRef.current.provider = false
+    }
     if (!preserveDirty || !dirtyConnectionRef.current.region) {
       const nextRegion = inferRegion(settings)
       regionRef.current = nextRegion
@@ -191,6 +269,30 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
       setWorkspaceId(settings.workspaceId)
       dirtyConnectionRef.current.workspaceId = false
     }
+    if (!preserveDirty || !dirtyConnectionRef.current.openaiBaseUrl) {
+      const nextOpenaiUrl = settings.openaiBaseUrl ?? ''
+      openaiBaseUrlRef.current = nextOpenaiUrl
+      setOpenaiBaseUrl(nextOpenaiUrl)
+      dirtyConnectionRef.current.openaiBaseUrl = false
+    }
+    if (!preserveDirty || !dirtyConnectionRef.current.openaiAsrModel) {
+      const nextAsrModel = settings.openaiAsrModel ?? DEFAULT_OPENAI_ASR_MODEL
+      openaiAsrModelRef.current = nextAsrModel
+      setOpenaiAsrModel(nextAsrModel)
+      dirtyConnectionRef.current.openaiAsrModel = false
+    }
+    if (!preserveDirty || !dirtyConnectionRef.current.openaiTtsModel) {
+      const nextTtsModel = settings.openaiTtsModel ?? DEFAULT_OPENAI_TTS_MODEL
+      openaiTtsModelRef.current = nextTtsModel
+      setOpenaiTtsModel(nextTtsModel)
+      dirtyConnectionRef.current.openaiTtsModel = false
+    }
+    if (!preserveDirty || !dirtyConnectionRef.current.openaiTtsVoice) {
+      const nextTtsVoice = settings.openaiTtsVoice ?? DEFAULT_OPENAI_TTS_VOICE
+      openaiTtsVoiceRef.current = nextTtsVoice
+      setOpenaiTtsVoice(nextTtsVoice)
+      dirtyConnectionRef.current.openaiTtsVoice = false
+    }
   }
 
   const mountHandlersRef = useRef({ syncFromSettings, formatSettingsError, formatLoadError })
@@ -202,12 +304,24 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
     setLoadError('')
     void providerSettingsRequest(undefined, signal).then((settings) => {
       if (signal?.aborted || seq !== loadSeqRef.current) return
-      dirtyConnectionRef.current = { region: false, workspaceId: false, baseUrl: false, voiceName: false }
+      dirtyConnectionRef.current = {
+        provider: false,
+        region: false,
+        workspaceId: false,
+        baseUrl: false,
+        openaiBaseUrl: false,
+        openaiAsrModel: false,
+        openaiTtsModel: false,
+        openaiTtsVoice: false,
+        voiceName: false,
+      }
       mountHandlersRef.current.syncFromSettings(settings)
       voiceNameRef.current = ''
       apiKeyRef.current = ''
+      openaiApiKeyRef.current = ''
       setVoiceName('')
       setApiKey('')
+      setOpenaiApiKey('')
       setInitialLoading(false)
     }).catch((error: unknown) => {
       if (signal?.aborted || seq !== loadSeqRef.current) return
@@ -225,6 +339,11 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
     return () => {
       abort.abort()
       if (unmountAbortRef.current === abort) unmountAbortRef.current = null
+      openaiPreviewAbortRef.current?.abort()
+      openaiPreviewAbortRef.current = null
+      localVoiceScanAbortRef.current?.abort()
+      localVoiceScanAbortRef.current = null
+      stopOpenaiPreviewPlayback()
       designAudioRef.current?.pause()
     }
   }, [])
@@ -238,8 +357,10 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
       dirtyConnectionRef.current.voiceName = false
       voiceNameRef.current = ''
       apiKeyRef.current = ''
+      openaiApiKeyRef.current = ''
       setVoiceName('')
       setApiKey('')
+      setOpenaiApiKey('')
     }
   }
 
@@ -258,13 +379,51 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
   }
 
   const persist = async (input: {
+    readonly provider: VoiceProviderKind
     readonly region: AliyunRegion
     readonly workspaceId: string
     readonly transportMode: TransportMode
     readonly baseUrl: string
     readonly trimmedKey: string
+    readonly openaiBaseUrl: string
+    readonly openaiAsrModel: string
+    readonly openaiTtsModel: string
+    readonly openaiTtsVoice: string
+    readonly trimmedOpenaiKey: string
     readonly voiceName: string
   }): Promise<LiveProviderSettings> => {
+    if (input.provider === 'openai-compatible') {
+      const normalizedBaseUrl = input.openaiBaseUrl.trim()
+      const normalizedAsrModel = input.openaiAsrModel.trim() || DEFAULT_OPENAI_ASR_MODEL
+      const normalizedTtsModel = input.openaiTtsModel.trim() || DEFAULT_OPENAI_TTS_MODEL
+      const normalizedTtsVoice = input.openaiTtsVoice.trim() || DEFAULT_OPENAI_TTS_VOICE
+      const saved = await providerSettingsRequest({
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'openai-compatible',
+          openaiBaseUrl: normalizedBaseUrl,
+          openaiAsrModel: normalizedAsrModel,
+          openaiTtsModel: normalizedTtsModel,
+          openaiTtsVoice: normalizedTtsVoice,
+          ...(input.trimmedOpenaiKey.length > 0 ? { openaiApiKey: input.trimmedOpenaiKey } : {}),
+        }),
+      }, unmountAbortRef.current?.signal)
+      if (providerRef.current === input.provider) dirtyConnectionRef.current.provider = false
+      if (openaiBaseUrlRef.current === input.openaiBaseUrl) dirtyConnectionRef.current.openaiBaseUrl = false
+      if (openaiAsrModelRef.current === input.openaiAsrModel) dirtyConnectionRef.current.openaiAsrModel = false
+      if (openaiTtsModelRef.current === input.openaiTtsModel) dirtyConnectionRef.current.openaiTtsModel = false
+      if (openaiTtsVoiceRef.current === input.openaiTtsVoice) dirtyConnectionRef.current.openaiTtsVoice = false
+      if (openaiApiKeyRef.current.trim() === input.trimmedOpenaiKey) {
+        openaiApiKeyRef.current = ''
+        setOpenaiApiKey('')
+      }
+      syncFromSettings(saved, {
+        preservePendingVoiceDrafts: pendingVoiceOpsRef.current > 1,
+        preserveDirtyConnectionDrafts: true,
+      })
+      return saved
+    }
     const persistedVoices = providerSettingsRef.current?.customVoices
     const latestCustomVoices = persistedVoices === undefined
       ? customVoicesRef.current
@@ -289,6 +448,7 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
       ttsStatusesRef.current = {}
       writeTtsReviewCache(saved, {})
     }
+    if (providerRef.current === input.provider) dirtyConnectionRef.current.provider = false
     if (regionRef.current === input.region) dirtyConnectionRef.current.region = false
     if (workspaceIdRef.current === input.workspaceId) dirtyConnectionRef.current.workspaceId = false
     if (baseUrlRef.current === input.baseUrl) dirtyConnectionRef.current.baseUrl = false
@@ -312,11 +472,17 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
     if (providerSettingsRef.current === undefined) return
     const signal = unmountAbortRef.current?.signal
     const snapshot = {
+      provider,
       region,
       workspaceId,
       transportMode,
       baseUrl,
       trimmedKey: apiKey.trim(),
+      openaiBaseUrl,
+      openaiAsrModel,
+      openaiTtsModel,
+      openaiTtsVoice,
+      trimmedOpenaiKey: openaiApiKey.trim(),
       voiceName,
     }
     setSavingProvider(true)
@@ -329,22 +495,304 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
     } catch (error) {
       if (signal?.aborted) return
       if (error instanceof ProviderSettingsError && error.keyUpdated) {
-        apiKeyRef.current = ''
-        setApiKey('')
-        setProviderSettings((current) => {
-          const next = current === undefined ? current : { ...current, hasKey: true }
-          providerSettingsRef.current = next
-          return next
-        })
+        if (snapshot.provider === 'openai-compatible') {
+          openaiApiKeyRef.current = ''
+          setOpenaiApiKey('')
+          setProviderSettings((current) => {
+            const next = current === undefined ? current : { ...current, openaiHasKey: true }
+            providerSettingsRef.current = next
+            return next
+          })
+        } else {
+          apiKeyRef.current = ''
+          setApiKey('')
+          setProviderSettings((current) => {
+            const next = current === undefined ? current : { ...current, hasKey: true, aliyunHasKey: true }
+            providerSettingsRef.current = next
+            return next
+          })
+        }
         setProviderError(props.t('settings.tts.keyPartial'))
       } else if (error instanceof ProviderSettingsError && error.keyUpdateUnknown) {
         setProviderError(props.t('settings.tts.keyUnknown'))
       } else {
-        setProviderError(formatSettingsError(error))
+        setProviderError(formatSettingsError(error, snapshot.provider))
       }
     } finally {
       if (!signal?.aborted) setSavingProvider(false)
     }
+  }
+
+  const onClearOpenaiApiKey = async (): Promise<void> => {
+    if (providerSettingsRef.current === undefined) return
+    const signal = unmountAbortRef.current?.signal
+    setSavingProvider(true)
+    setProviderNotice('')
+    setProviderError('')
+    try {
+      const saved = await enqueueCustomVoiceOp(() => providerSettingsRequest({
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ clearOpenaiApiKey: true }),
+      }, signal))
+      if (signal?.aborted) return
+      openaiApiKeyRef.current = ''
+      setOpenaiApiKey('')
+      syncFromSettings(saved, {
+        preservePendingVoiceDrafts: pendingVoiceOpsRef.current > 1,
+        preserveDirtyConnectionDrafts: true,
+      })
+      setProviderNotice(props.t('settings.openai.keyCleared'))
+      setOpenaiPreviewBadge('')
+    } catch (error) {
+      if (signal?.aborted) return
+      setProviderError(formatSettingsError(error, 'openai-compatible'))
+    } finally {
+      if (!signal?.aborted) setSavingProvider(false)
+    }
+  }
+
+  const onTestOpenaiPreview = async (): Promise<void> => {
+    if (providerSettingsRef.current === undefined) return
+    const unmountSignal = unmountAbortRef.current?.signal
+    const seq = ++openaiPreviewSeqRef.current
+    openaiPreviewAbortRef.current?.abort()
+    const requestAbort = new AbortController()
+    openaiPreviewAbortRef.current = requestAbort
+    const isStale = (): boolean => Boolean(unmountSignal?.aborted)
+      || requestAbort.signal.aborted
+      || seq !== openaiPreviewSeqRef.current
+    stopOpenaiPreviewPlayback()
+    setTestingOpenaiPreview(true)
+    setOpenaiPreviewBadge('')
+    setProviderNotice('')
+    setProviderError('')
+    const draftBaseUrl = openaiBaseUrlRef.current.trim()
+    const draftTtsModel = openaiTtsModelRef.current.trim() || DEFAULT_OPENAI_TTS_MODEL
+    const draftTtsVoice = openaiTtsVoiceRef.current.trim() || DEFAULT_OPENAI_TTS_VOICE
+    const draftApiKey = openaiApiKeyRef.current.trim()
+    const startedAt = performance.now()
+    try {
+      const response = await fetchWithTimeout(LIVE_VOICES_PREVIEW_ROUTE, {
+        method: 'POST',
+        cache: 'no-store',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'openai-compatible',
+          baseUrl: draftBaseUrl,
+          ttsModel: draftTtsModel,
+          ttsVoice: draftTtsVoice,
+          ...(draftApiKey.length > 0 ? { apiKey: draftApiKey } : {}),
+        }),
+        signal: requestAbort.signal,
+      }, OPENAI_PREVIEW_CLIENT_TIMEOUT_MS, unmountSignal)
+      if (isStale()) return
+      if (!response.ok) {
+        const parsed = parseJsonRecord(await response.text())
+        if (isStale()) return
+        const errorCode = typeof parsed?.code === 'string'
+          ? parsed.code
+          : typeof parsed?.error === 'string'
+            ? parsed.error
+            : undefined
+        if (errorCode === 'PREVIEW_TIMEOUT') {
+          setProviderError(props.t('settings.openai.testPreviewTimeout'))
+          return
+        }
+        setProviderError(connectionMessage(errorCode, 'openai-compatible') ?? props.t('settings.openai.testPreviewFailed'))
+        return
+      }
+      const latencyHeader = response.headers.get('x-avenlo-voice-latency-ms')
+      const parsedLatency = latencyHeader !== null && latencyHeader.trim().length > 0 ? Number(latencyHeader) : Number.NaN
+      const latencyMs = Number.isFinite(parsedLatency) && parsedLatency >= 0
+        ? Math.round(parsedLatency)
+        : Math.max(0, Math.round(performance.now() - startedAt))
+      const blob = await response.blob()
+      if (isStale()) return
+      revokeObjectUrlRef(openaiPreviewUrlRef)
+      const objectUrl = URL.createObjectURL(blob)
+      openaiPreviewUrlRef.current = objectUrl
+      let playbackBlocked = false
+      let audio: HTMLAudioElement | null = null
+      if (typeof Audio === 'function') {
+        const previewAudio = new Audio(objectUrl)
+        audio = previewAudio
+        openaiPreviewAudioRef.current = previewAudio
+        previewAudio.addEventListener('ended', () => {
+          if (openaiPreviewAudioRef.current === previewAudio) {
+            openaiPreviewAudioRef.current = null
+            if (openaiPreviewUrlRef.current === objectUrl) {
+              revokeObjectUrlRef(openaiPreviewUrlRef)
+            }
+          }
+        }, { once: true })
+        try {
+          await previewAudio.play()
+        } catch {
+          playbackBlocked = true
+          if (openaiPreviewAudioRef.current === previewAudio) {
+            openaiPreviewAudioRef.current = null
+            if (openaiPreviewUrlRef.current === objectUrl) {
+              revokeObjectUrlRef(openaiPreviewUrlRef)
+            }
+          }
+        }
+      }
+      if (isStale()) {
+        if (audio !== null && openaiPreviewAudioRef.current === audio) {
+          stopOpenaiPreviewPlayback()
+        } else {
+          if (audio !== null) {
+            audio.pause()
+            audio.src = ''
+          }
+          if (openaiPreviewUrlRef.current === objectUrl) {
+            revokeObjectUrlRef(openaiPreviewUrlRef)
+          } else {
+            URL.revokeObjectURL(objectUrl)
+          }
+        }
+        return
+      }
+      setOpenaiPreviewBadge(formatMessage(
+        props.t,
+        playbackBlocked ? 'settings.openai.testPreviewPlaybackBlocked' : 'settings.openai.testPreviewOk',
+        { ms: latencyMs },
+      ))
+    } catch (error) {
+      if (isStale()) return
+      setProviderError(
+        error instanceof SettingsTimeoutError
+          ? props.t('settings.openai.testPreviewTimeout')
+          : props.t('settings.openai.testPreviewFailed'),
+      )
+    } finally {
+      if (openaiPreviewAbortRef.current === requestAbort) openaiPreviewAbortRef.current = null
+      if (!unmountSignal?.aborted && seq === openaiPreviewSeqRef.current) {
+        setTestingOpenaiPreview(false)
+      }
+    }
+  }
+
+  const onScanLocalVoice = async (): Promise<void> => {
+    const unmountSignal = unmountAbortRef.current?.signal
+    const seq = ++localVoiceScanSeqRef.current
+    localVoiceScanAbortRef.current?.abort()
+    const requestAbort = new AbortController()
+    localVoiceScanAbortRef.current = requestAbort
+    const isStale = (): boolean => Boolean(unmountSignal?.aborted)
+      || requestAbort.signal.aborted
+      || seq !== localVoiceScanSeqRef.current
+    setScanningLocalVoice(true)
+    setLocalVoiceScanError('')
+    try {
+      const response = await fetchWithTimeout(LIVE_LOCAL_DISCOVERY_ROUTE, {
+        method: 'GET',
+        cache: 'no-store',
+        signal: requestAbort.signal,
+      }, LOCAL_VOICE_DISCOVERY_CLIENT_TIMEOUT_MS, unmountSignal)
+      if (isStale()) return
+      const parsed = parseJsonRecord(await response.text())
+      if (isStale()) return
+      if (!response.ok) {
+        setLocalVoiceScanError(props.t('settings.openai.scanFailed'))
+        setLocalVoiceScanDone(true)
+        return
+      }
+      const candidates = parseLocalVoiceCandidates(parsed)
+      if (candidates === undefined) {
+        setLocalVoiceScanError(props.t('settings.openai.scanFailed'))
+        setLocalVoiceScanDone(true)
+        return
+      }
+      setLocalVoiceCandidates(candidates)
+      setLocalVoiceScanDone(true)
+    } catch (error) {
+      if (isStale()) return
+      setLocalVoiceScanError(
+        error instanceof SettingsTimeoutError
+          ? props.t('settings.connection.timeout')
+          : props.t('settings.openai.scanFailed'),
+      )
+      setLocalVoiceScanDone(true)
+    } finally {
+      if (localVoiceScanAbortRef.current === requestAbort) localVoiceScanAbortRef.current = null
+      if (!unmountSignal?.aborted && seq === localVoiceScanSeqRef.current) {
+        setScanningLocalVoice(false)
+      }
+    }
+  }
+
+  const onApplyLocalVoiceCandidate = (candidate: LocalVoiceDiscoveryCandidate): void => {
+    dirtyConnectionRef.current.openaiBaseUrl = true
+    openaiBaseUrlRef.current = candidate.baseUrl
+    setOpenaiBaseUrl(candidate.baseUrl)
+    const nextAsr = candidate.recommendedAsrModel ?? candidate.asrModels[0]
+    if (nextAsr !== undefined && nextAsr.length > 0) {
+      dirtyConnectionRef.current.openaiAsrModel = true
+      openaiAsrModelRef.current = nextAsr
+      setOpenaiAsrModel(nextAsr)
+    }
+    const nextTts = candidate.recommendedTtsModel ?? candidate.ttsModels[0]
+    if (nextTts !== undefined && nextTts.length > 0) {
+      dirtyConnectionRef.current.openaiTtsModel = true
+      openaiTtsModelRef.current = nextTts
+      setOpenaiTtsModel(nextTts)
+    }
+    setOpenaiPreviewBadge('')
+    setProviderError('')
+    setProviderNotice(formatMessage(props.t, 'settings.openai.scanApplied', { label: candidate.label }))
+  }
+
+  const onProviderChange = (next: VoiceProviderKind): void => {
+    openaiPreviewSeqRef.current += 1
+    openaiPreviewAbortRef.current?.abort()
+    openaiPreviewAbortRef.current = null
+    localVoiceScanSeqRef.current += 1
+    localVoiceScanAbortRef.current?.abort()
+    localVoiceScanAbortRef.current = null
+    setScanningLocalVoice(false)
+    stopOpenaiPreviewPlayback()
+    setTestingOpenaiPreview(false)
+    setOpenaiPreviewBadge('')
+    dirtyConnectionRef.current.provider = true
+    providerRef.current = next
+    setProvider(next)
+    setProviderError('')
+    setProviderNotice('')
+  }
+
+  const onOpenaiBaseUrlChange = (value: string): void => {
+    dirtyConnectionRef.current.openaiBaseUrl = true
+    openaiBaseUrlRef.current = value
+    setOpenaiBaseUrl(value)
+    setOpenaiPreviewBadge('')
+  }
+
+  const onOpenaiAsrModelChange = (value: string): void => {
+    dirtyConnectionRef.current.openaiAsrModel = true
+    openaiAsrModelRef.current = value
+    setOpenaiAsrModel(value)
+  }
+
+  const onOpenaiTtsModelChange = (value: string): void => {
+    dirtyConnectionRef.current.openaiTtsModel = true
+    openaiTtsModelRef.current = value
+    setOpenaiTtsModel(value)
+    setOpenaiPreviewBadge('')
+  }
+
+  const onOpenaiTtsVoiceChange = (value: string): void => {
+    dirtyConnectionRef.current.openaiTtsVoice = true
+    openaiTtsVoiceRef.current = value
+    setOpenaiTtsVoice(value)
+    setOpenaiPreviewBadge('')
+  }
+
+  const onOpenaiApiKeyChange = (value: string): void => {
+    openaiApiKeyRef.current = value
+    setOpenaiApiKey(value)
+    setOpenaiPreviewBadge('')
   }
 
   const onRegionChange = (next: string): void => {
@@ -399,8 +847,8 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
     const seq = ++transportModeSeqRef.current
     const fallback = currentSettings.transportMode ?? transportMode
     setTransportMode(next)
-    setProviderNotice('')
-    setProviderError('')
+    setOmniVoiceNotice('')
+    setOmniVoiceError('')
     try {
       const saved = await providerSettingsRequest({
         method: 'PUT',
@@ -410,11 +858,11 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
       if (signal?.aborted || seq !== transportModeSeqRef.current) return
       providerSettingsRef.current = saved
       setProviderSettings(saved)
-      setProviderNotice(props.t('settings.connection.saved'))
+      setOmniVoiceNotice(props.t('settings.connection.saved'))
     } catch (error) {
       if (signal?.aborted || seq !== transportModeSeqRef.current) return
       setTransportMode(fallback)
-      setProviderError(formatSettingsError(error))
+      setOmniVoiceError(formatSettingsError(error))
     }
   }
 
@@ -426,8 +874,8 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
     const fallback = currentSettings.voiceId
     voiceIdRef.current = next
     setVoiceId(next)
-    setProviderNotice('')
-    setProviderError('')
+    setOmniVoiceNotice('')
+    setOmniVoiceError('')
     try {
       const saved = await providerSettingsRequest({
         method: 'PUT',
@@ -437,12 +885,12 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
       if (signal?.aborted || seq !== voiceSelectSeqRef.current) return
       providerSettingsRef.current = saved
       setProviderSettings(saved)
-      setProviderNotice(props.t('settings.connection.saved'))
+      setOmniVoiceNotice(props.t('settings.connection.saved'))
     } catch (error) {
       if (signal?.aborted || seq !== voiceSelectSeqRef.current) return
       voiceIdRef.current = fallback
       setVoiceId(fallback)
-      setProviderError(formatSettingsError(error))
+      setOmniVoiceError(formatSettingsError(error))
     }
   }
 
@@ -691,6 +1139,7 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
         const clearsTtsSelection = removed !== undefined && ttsVoiceIdRef.current === removed
         setError('')
         if (kind === 'tts') setTtsNotice('')
+        else setOmniVoiceNotice('')
         const saved = await providerSettingsRequest({
           method: 'PUT',
           headers: { 'content-type': 'application/json' },
@@ -724,6 +1173,7 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
           }
         }
         if (kind === 'tts') setTtsNotice(props.t(removed === undefined ? 'settings.tts.customRenamed' : 'settings.tts.customDeleted'))
+        else setOmniVoiceNotice(props.t('settings.connection.saved'))
       } catch (error) {
         if (signal?.aborted) return
         if (removed === undefined && pendingVoiceOpsRef.current === 1) {
@@ -758,11 +1208,18 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
   const defaultTtsVoice = resolveTtsVoiceInRegion(savedTtsRegion)
   const effectiveTtsVoice = resolveTtsVoiceInRegion(savedTtsRegion, ttsVoiceId)
   const selectedCustom = omniCustomVoices.find(voice => voice.id === voiceId)
-  const keyState = providerSettings === undefined ? '' : providerSettings.hasKey
+  const activeIsOpenAi = providerSettings?.provider === 'openai-compatible'
+  const aliyunHasKey = providerSettings === undefined
+    ? false
+    : (providerSettings.aliyunHasKey ?? (activeIsOpenAi ? false : providerSettings.hasKey))
+  const keyState = providerSettings === undefined ? '' : aliyunHasKey
     ? props.t('settings.provider.keyConfigured') : props.t('settings.provider.keyMissing')
 
   const controlsDisabled = initialLoading || loadError.length > 0 || providerSettings === undefined
-  const needsApiKey = providerSettings !== undefined && !providerSettings.hasKey
+  const needsApiKey = providerSettings !== undefined && (activeIsOpenAi
+    ? providerSettings.errorCode === 'API_KEY_REQUIRED'
+    : !providerSettings.hasKey)
+  const aliyunNeedsApiKey = providerSettings !== undefined && !aliyunHasKey
   const onReloadSettings = (): void => {
     loadInitialSettingsRef.current(unmountAbortRef.current?.signal)
   }
@@ -824,109 +1281,140 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
             <div className={css.connectionNotice} role="status">{providerSettings.migrationWarning}</div>
           )}
 
-          <LiveTtsVoiceSection
-            t={props.t}
-            loading={initialLoading}
-            disabled={controlsDisabled}
-            needsApiKey={needsApiKey}
-            builtinWhaleTtsBound={providerSettings?.builtinWhaleTtsBound === true}
-            builtinWhaleTtsState={providerSettings?.builtinWhaleTtsState}
-            onJumpToConnection={focusApiKeyInput}
-            defaultTtsVoice={defaultTtsVoice}
-            effectiveTtsVoice={effectiveTtsVoice}
-            ttsVoiceId={ttsVoiceId}
-            speechRate={speechRate}
-            clearingCache={clearingCache}
-            ttsCustomVoices={ttsCustomVoices}
-            ttsStatuses={ttsStatuses}
-            refreshingVoiceId={refreshingVoiceId}
-            ttsVoiceToRemove={ttsVoiceToRemove}
-            deletingVoiceIds={deletingVoiceIds}
-            ttsNotice={ttsNotice}
-            ttsError={ttsError}
-            onSelectTtsVoice={(next) => { void onSelectTtsVoice(next) }}
-            onSelectSpeechRate={(next) => { void onSelectSpeechRate(next) }}
-            onClearVoiceCache={() => { void onClearVoiceCache() }}
-            onRefreshTtsVoice={(id) => { void onRefreshTtsVoice(id) }}
-            onRenameCustomVoice={renameCustomVoice}
-            onSaveCustomVoiceRename={(id) => { void saveCustomVoices('tts', { rename: id }) }}
-            onRequestRemoveTtsVoice={setTtsVoiceToRemove}
-            onCancelRemoveTtsVoice={() => { setTtsVoiceToRemove(undefined) }}
-            onConfirmRemoveTtsVoice={(id) => {
-              setTtsVoiceToRemove(undefined)
-              void saveCustomVoices('tts', { remove: id })
-            }}
-            studioDrawer={(
-              <LiveTtsStudioDrawer
+          {provider !== 'openai-compatible' && (
+            <>
+              <LiveTtsVoiceSection
                 t={props.t}
-                voiceName={voiceName}
-                designAudioRef={designAudioRef}
-                onVoiceNameChange={onVoiceNameChange}
-                getUnmountSignal={() => unmountAbortRef.current?.signal}
-                onSubmitEnrollment={submitVoiceEnrollment}
-                onRecoverVoiceId={onRecoverVoiceId}
+                loading={initialLoading}
+                disabled={controlsDisabled}
+                needsApiKey={aliyunNeedsApiKey}
+                builtinWhaleTtsBound={providerSettings?.builtinWhaleTtsBound === true}
+                builtinWhaleTtsState={providerSettings?.builtinWhaleTtsState}
+                onJumpToConnection={focusApiKeyInput}
+                defaultTtsVoice={defaultTtsVoice}
+                effectiveTtsVoice={effectiveTtsVoice}
+                ttsVoiceId={ttsVoiceId}
+                speechRate={speechRate}
+                clearingCache={clearingCache}
+                ttsCustomVoices={ttsCustomVoices}
+                ttsStatuses={ttsStatuses}
+                refreshingVoiceId={refreshingVoiceId}
+                ttsVoiceToRemove={ttsVoiceToRemove}
+                deletingVoiceIds={deletingVoiceIds}
+                ttsNotice={ttsNotice}
+                ttsError={ttsError}
+                onSelectTtsVoice={(next) => { void onSelectTtsVoice(next) }}
+                onSelectSpeechRate={(next) => { void onSelectSpeechRate(next) }}
+                onClearVoiceCache={() => { void onClearVoiceCache() }}
+                onRefreshTtsVoice={(id) => { void onRefreshTtsVoice(id) }}
+                onRenameCustomVoice={renameCustomVoice}
+                onSaveCustomVoiceRename={(id) => { void saveCustomVoices('tts', { rename: id }) }}
+                onRequestRemoveTtsVoice={setTtsVoiceToRemove}
+                onCancelRemoveTtsVoice={() => { setTtsVoiceToRemove(undefined) }}
+                onConfirmRemoveTtsVoice={(id) => {
+                  setTtsVoiceToRemove(undefined)
+                  void saveCustomVoices('tts', { remove: id })
+                }}
+                studioDrawer={(
+                  <LiveTtsStudioDrawer
+                    t={props.t}
+                    voiceName={voiceName}
+                    designAudioRef={designAudioRef}
+                    onVoiceNameChange={onVoiceNameChange}
+                    getUnmountSignal={() => unmountAbortRef.current?.signal}
+                    onSubmitEnrollment={submitVoiceEnrollment}
+                    onRecoverVoiceId={onRecoverVoiceId}
+                  />
+                )}
               />
-            )}
-          />
 
-          <LiveOmniVoiceSection
-            t={props.t}
-            loading={initialLoading}
-            transportMode={transportMode}
-            disabled={controlsDisabled}
-            voiceId={voiceId}
-            omniCustomVoices={omniCustomVoices}
-            omniVoiceError={omniVoiceError}
-            omniVoiceToRemove={omniVoiceToRemove}
-            deletingVoiceIds={deletingVoiceIds}
-            onSelectVoice={(next) => { void onSelectVoice(next) }}
-            onRenameCustomVoice={renameCustomVoice}
-            onSaveCustomVoiceRename={(id) => { void saveCustomVoices('omni', { rename: id }) }}
-            onRequestRemoveCustomVoice={setOmniVoiceToRemove}
-            onCancelRemoveCustomVoice={() => { setOmniVoiceToRemove(undefined) }}
-            onConfirmRemoveCustomVoice={(id) => {
-              setOmniVoiceToRemove(undefined)
-              void saveCustomVoices('omni', { remove: id })
-            }}
-            transportControl={(
-              <LiveTransportModeControl
+              <LiveOmniVoiceSection
                 t={props.t}
+                loading={initialLoading}
                 transportMode={transportMode}
                 disabled={controlsDisabled}
-                onSelectTransportMode={(next) => { void onSelectTransportMode(next) }}
+                voiceId={voiceId}
+                omniCustomVoices={omniCustomVoices}
+                omniVoiceNotice={omniVoiceNotice}
+                omniVoiceError={omniVoiceError}
+                omniVoiceToRemove={omniVoiceToRemove}
+                deletingVoiceIds={deletingVoiceIds}
+                onSelectVoice={(next) => { void onSelectVoice(next) }}
+                onRenameCustomVoice={renameCustomVoice}
+                onSaveCustomVoiceRename={(id) => { void saveCustomVoices('omni', { rename: id }) }}
+                onRequestRemoveCustomVoice={setOmniVoiceToRemove}
+                onCancelRemoveCustomVoice={() => { setOmniVoiceToRemove(undefined) }}
+                onConfirmRemoveCustomVoice={(id) => {
+                  setOmniVoiceToRemove(undefined)
+                  void saveCustomVoices('omni', { remove: id })
+                }}
+                transportControl={(
+                  <LiveTransportModeControl
+                    t={props.t}
+                    transportMode={transportMode}
+                    disabled={controlsDisabled}
+                    onSelectTransportMode={(next) => { void onSelectTransportMode(next) }}
+                  />
+                )}
+                cloneDrawer={(
+                  <LiveOmniCloneDrawer
+                    t={props.t}
+                    selectedCustom={selectedCustom}
+                    getUnmountSignal={() => unmountAbortRef.current?.signal}
+                    onSubmitEnrollment={submitVoiceEnrollment}
+                  />
+                )}
               />
-            )}
-            cloneDrawer={(
-              <LiveOmniCloneDrawer
-                t={props.t}
-                selectedCustom={selectedCustom}
-                getUnmountSignal={() => unmountAbortRef.current?.signal}
-                onSubmitEnrollment={submitVoiceEnrollment}
-              />
-            )}
-          />
+            </>
+          )}
 
           <LiveSettingsConnectionSection
             t={props.t}
+            provider={provider}
             apiKeyInputRef={apiKeyInputRef}
             loading={initialLoading}
             disabled={controlsDisabled}
             keyState={keyState}
-            hasKey={providerSettings?.hasKey === true}
+            hasKey={aliyunHasKey}
             {...(providerSettings?.keyHint === undefined ? {} : { keyHint: providerSettings.keyHint })}
             region={region}
             workspaceId={workspaceId}
             baseUrl={baseUrl}
             apiKey={apiKey}
+            openaiBaseUrl={openaiBaseUrl}
+            openaiAsrModel={openaiAsrModel}
+            openaiTtsModel={openaiTtsModel}
+            openaiTtsVoice={openaiTtsVoice}
+            openaiApiKey={openaiApiKey}
+            openaiHasKey={providerSettings?.openaiHasKey === true}
+            {...(providerSettings?.openaiKeyHint === undefined ? {} : { openaiKeyHint: providerSettings.openaiKeyHint })}
             providerError={providerError}
             providerNotice={providerNotice}
             savingProvider={savingProvider}
+            testingOpenaiPreview={testingOpenaiPreview}
+            openaiPreviewBadge={openaiPreviewBadge}
+            scanningLocalVoice={scanningLocalVoice}
+            localVoiceCandidates={localVoiceCandidates}
+            localVoiceScanDone={localVoiceScanDone}
+            localVoiceScanError={localVoiceScanError}
+            onProviderChange={onProviderChange}
             onRegionChange={onRegionChange}
             onWorkspaceIdChange={onWorkspaceIdChange}
             onBaseUrlChange={onBaseUrlChange}
             onApiKeyChange={onApiKeyChange}
+            onOpenaiBaseUrlChange={onOpenaiBaseUrlChange}
+            onOpenaiAsrModelChange={onOpenaiAsrModelChange}
+            onOpenaiTtsModelChange={onOpenaiTtsModelChange}
+            onOpenaiTtsVoiceChange={onOpenaiTtsVoiceChange}
+            onOpenaiApiKeyChange={onOpenaiApiKeyChange}
+            onScanLocalVoice={() => { void onScanLocalVoice() }}
+            onApplyLocalVoiceCandidate={onApplyLocalVoiceCandidate}
+            onClearOpenaiApiKey={() => { void onClearOpenaiApiKey() }}
+            onTestOpenaiPreview={() => { void onTestOpenaiPreview() }}
             onSaveProvider={() => { void onSaveProvider() }}
           />
+
+          <LiveMicrophoneTester t={props.t} />
         </>
       )}
     </div>

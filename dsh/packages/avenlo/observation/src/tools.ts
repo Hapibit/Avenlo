@@ -7,18 +7,21 @@ import type {} from '@deepseek-ai/dsh-computer-use'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import type { InferValue } from '@deepseek-ai/dsh-tools'
+import type { InferValue, ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { classifyForegroundSample, computeLumaMadScore } from './ambient-sense.ts'
 import {
   assertWindowScopedHotkeyAllowed,
   DEFAULT_STANDARD_SCREENSHOT_DIMENSION,
   filterTargetWindows,
   mapImageCoordsToScreen,
   MAX_SCREENSHOT_DIMENSION,
+  MAX_UI_IDENTIFIER_CODEPOINTS,
   normalizeHotkeyVirtualKeys,
   normalizeSinglePressKey,
   parsePowerShellUiTreeJson,
   summarizeTargetWindows,
 } from './backend.ts'
+import { sanitizeUiText } from './win32-ps-input.ts'
 import { assertLiveRootAgent, normalizeObservationTarget } from './consent.ts'
 import type { ObservationConsentManager } from './consent.ts'
 import type { ObservationStateRegistry } from './state.ts'
@@ -32,14 +35,71 @@ import {
 import type {
   CaptureGeometry,
   CoordinateSpace,
+  FocusedElementProbe,
+  InvokeElementPattern,
   MouseButton,
   ObservationAction,
   ObservationBackend,
   ObservationControlReceipt,
   ObservationSnapshot,
+  PostActionDiff,
+  PostActionVerificationSource,
   ScreenInspectionRequest,
   UiTreeSnapshot,
 } from './types.ts'
+
+/** Normalized `64x36` luma MAD threshold marking a visible UI change after a control action. */
+export const POST_ACTION_MAD_CHANGE_THRESHOLD = 0.015
+
+const POST_ACTION_PROBE_TIMEOUT_MS = 800
+
+/** Bilingual discovery keywords attached to each observation tool when `ctx.avenloToolDeferral` is mounted. */
+export const OBSERVATION_TOOL_KEYWORDS: Readonly<Record<string, readonly string[]>> = {
+  avenlo_observe_windows: ['看屏', '窗口', '桌面', 'window', 'windows', 'screen', 'list'],
+  avenlo_observe_screen: ['看屏', '截屏', '屏幕', '窗口', '控件树', 'screen', 'screenshot', 'window', 'uia'],
+  avenlo_observe_clear: ['看屏', '清空', '撤销授权', '观察', 'screen', 'window', 'clear', 'revoke'],
+  avenlo_observe_act: ['操控', '点击', '键鼠', '看屏', '窗口', 'click', 'uia', 'invoke', 'screen', 'window', 'control'],
+} as const
+
+/** Optional deferred tool registration contract satisfied by `ctx.avenloToolDeferral`. */
+export interface OptionalObservationToolDeferralService {
+  /**
+   * Register a root-agent tool either eagerly or in that agent's deferred BM25 catalog.
+   * @param agent - Owning Agent scope.
+   * @param definition - Complete tool definition.
+   * @param options - Optional domain category, keywords, and eager override.
+   * @returns Idempotent disposer removing the registration.
+   */
+  registerAgentTool(
+    agent: Agent,
+    definition: ToolDefinition,
+    options?: {
+      readonly category?: string
+      readonly keywords?: readonly string[]
+      readonly eager?: boolean
+    },
+  ): () => void
+}
+
+interface OptionalObservationServiceReader {
+  get(name: string, strict?: boolean): unknown
+}
+
+function peekObservationToolDeferral(ctx: Context): OptionalObservationToolDeferralService | undefined {
+  const reader: OptionalObservationServiceReader = ctx
+  const raw = reader.get('avenloToolDeferral')
+  if (typeof raw !== 'object' || raw === null) return undefined
+  const registerFn: unknown = Reflect.get(raw, 'registerAgentTool')
+  if (typeof registerFn !== 'function') return undefined
+  return {
+    registerAgentTool: (agent, definition, options) => {
+      const disposer: unknown = Reflect.apply(registerFn, raw, [agent, definition, options])
+      return typeof disposer === 'function'
+        ? () => { Reflect.apply(disposer, undefined, []) }
+        : () => {}
+    },
+  }
+}
 
 /** Screenshot resolution tier for `avenlo_observe_screen`. */
 export type ScreenshotDetail = 'standard' | 'high'
@@ -154,6 +214,50 @@ export interface RawActionInput {
   readonly keys?: readonly string[]
   readonly coordinate_space?: string
   readonly coordinateSpace?: string
+  readonly automation_id?: string
+  readonly automationId?: string
+  readonly name?: string
+  readonly control_type?: string
+  readonly controlType?: string
+  readonly pattern?: string
+}
+
+const VALID_INVOKE_PATTERNS = new Set<InvokeElementPattern>(['invoke', 'toggle', 'select', 'expand'])
+
+function parseInvokeSelectorField(fieldName: string, raw: string | undefined, maxCodepoints: number): string | undefined {
+  if (raw === undefined) return undefined
+  if (typeof raw !== 'string') {
+    throw new ObservationError('INVALID_ACTION', `observation: invoke_element 参数 ${fieldName} 必须是字符串`)
+  }
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) {
+    throw new ObservationError('INVALID_ACTION', `observation: invoke_element 参数 ${fieldName} 不能为空`)
+  }
+  if (/[\p{Cc}]/u.test(trimmed)) {
+    throw new ObservationError('INVALID_ACTION', `observation: invoke_element 参数 ${fieldName} 不能包含控制字符`)
+  }
+  if (Array.from(trimmed).length > maxCodepoints) {
+    throw new ObservationError(
+      'INVALID_ACTION',
+      `observation: invoke_element 参数 ${fieldName} 长度不能超过 ${String(maxCodepoints)} 个字符`,
+    )
+  }
+  return trimmed
+}
+
+function parseInvokePattern(raw: string | undefined): InvokeElementPattern | undefined {
+  if (raw === undefined) return undefined
+  if (typeof raw !== 'string') {
+    throw new ObservationError('INVALID_ACTION', 'observation: invoke_element 参数 pattern 必须是字符串')
+  }
+  const normalized = raw.trim().toLowerCase()
+  for (const allowed of VALID_INVOKE_PATTERNS) {
+    if (allowed === normalized) return allowed
+  }
+  throw new ObservationError(
+    'INVALID_ACTION',
+    `observation: invoke_element 不支持的 pattern "${raw}"（仅支持 invoke / toggle / select / expand）`,
+  )
 }
 
 function parseMouseButton(button: string | undefined): MouseButton {
@@ -294,6 +398,37 @@ export function parseObservationAction(raw: RawActionInput, targetLabel: string)
         keys: normalizedKeys,
       }
     }
+    case 'invoke_element': {
+      if (coordSpace === 'image') {
+        throw new ObservationError('INVALID_ACTION', 'observation: invoke_element 动作不支持 image 坐标系')
+      }
+      const automationId = parseInvokeSelectorField(
+        'automationId',
+        raw.automationId ?? raw.automation_id,
+        MAX_UI_IDENTIFIER_CODEPOINTS,
+      )
+      const name = parseInvokeSelectorField('name', raw.name, MAX_UI_IDENTIFIER_CODEPOINTS)
+      if (automationId === undefined && name === undefined) {
+        throw new ObservationError(
+          'INVALID_ACTION',
+          'observation: invoke_element 动作至少需要提供 automationId 或 name 之一',
+        )
+      }
+      const controlType = parseInvokeSelectorField(
+        'controlType',
+        raw.controlType ?? raw.control_type,
+        64,
+      )
+      const pattern = parseInvokePattern(raw.pattern)
+      return {
+        kind: 'invoke_element',
+        target: targetLabel,
+        ...(automationId === undefined ? {} : { automationId }),
+        ...(name === undefined ? {} : { name }),
+        ...(controlType === undefined ? {} : { controlType }),
+        ...(pattern === undefined ? {} : { pattern }),
+      }
+    }
     default:
       throw new ObservationError('INVALID_ACTION', `observation: 未知控制动作 "${raw.action}"`)
   }
@@ -396,7 +531,176 @@ function replaceActionCoordinates(
     case 'type_text':
     case 'press_key':
     case 'hotkey':
+    case 'invoke_element':
       return action
+  }
+}
+
+interface ActionVerificationBaseline {
+  readonly luma?: Uint8Array
+  readonly activeWindow?: string
+  readonly focusedElement?: string
+}
+
+async function runBoundedProbe<T>(
+  outerSignal: AbortSignal | undefined,
+  timeoutMs: number,
+  task: (probeSignal: AbortSignal) => Promise<T>,
+): Promise<T | undefined> {
+  if (outerSignal?.aborted) return undefined
+  const timeoutController = new AbortController()
+  const onOuterAbort = (): void => {
+    timeoutController.abort(outerSignal?.reason)
+  }
+  outerSignal?.addEventListener('abort', onOuterAbort, { once: true })
+  const timer = setTimeout(() => {
+    timeoutController.abort(new Error('post-action probe timed out'))
+  }, timeoutMs)
+  timer.unref()
+  try {
+    return await runWithAbortSignal(timeoutController.signal, () => task(timeoutController.signal))
+  } catch {
+    return undefined
+  } finally {
+    clearTimeout(timer)
+    outerSignal?.removeEventListener('abort', onOuterAbort)
+  }
+}
+
+async function probeUiaOrForegroundState(
+  backend: ObservationBackend,
+  targetLabel: string,
+  outerSignal: AbortSignal | undefined,
+): Promise<FocusedElementProbe | undefined> {
+  if (backend.probeFocusedElement !== undefined) {
+    const probed = await runBoundedProbe(
+      outerSignal,
+      POST_ACTION_PROBE_TIMEOUT_MS,
+      probeSignal => backend.probeFocusedElement?.({ target: targetLabel }, probeSignal) ?? Promise.resolve(null),
+    )
+    if (probed !== undefined && probed !== null) {
+      const activeWindow = probed.activeWindow === undefined ? undefined : sanitizeUiText(probed.activeWindow, 160)
+      const focusedElement = probed.focusedElement === undefined ? undefined : sanitizeUiText(probed.focusedElement, 160)
+      if ((activeWindow !== undefined && activeWindow.length > 0) || (focusedElement !== undefined && focusedElement.length > 0)) {
+        return {
+          ...(activeWindow !== undefined && activeWindow.length > 0 ? { activeWindow } : {}),
+          ...(focusedElement !== undefined && focusedElement.length > 0 ? { focusedElement } : {}),
+        }
+      }
+    }
+  }
+  if (backend.senseForeground !== undefined) {
+    const sample = await runBoundedProbe(
+      outerSignal,
+      POST_ACTION_PROBE_TIMEOUT_MS,
+      probeSignal => backend.senseForeground?.(probeSignal) ?? Promise.resolve(null),
+    )
+    if (sample !== undefined && sample !== null) {
+      const classified = classifyForegroundSample(sample)
+      if (!classified.paused) {
+        const proc = sanitizeUiText(sample.processName, 80)
+        const title = sanitizeUiText(sample.title, 120)
+        const label = proc.length > 0 && title.length > 0
+          ? `[${proc}] ${title}`
+          : (title.length > 0 ? title : proc)
+        if (label.length > 0) {
+          return { activeWindow: label }
+        }
+      }
+    }
+  }
+  return undefined
+}
+
+async function sampleActionBaseline(
+  backend: ObservationBackend,
+  targetLabel: string,
+  outerSignal: AbortSignal,
+): Promise<ActionVerificationBaseline> {
+  const canThumb = backend.sampleWatchThumbnail !== undefined
+  const canUia = backend.probeFocusedElement !== undefined || backend.senseForeground !== undefined
+  if (!canThumb && !canUia) return {}
+  const [thumb, uia] = await Promise.all([
+    canThumb
+      ? runBoundedProbe(
+        outerSignal,
+        POST_ACTION_PROBE_TIMEOUT_MS,
+        probeSignal => backend.sampleWatchThumbnail?.({ target: targetLabel, includeFrame: false }, probeSignal) ?? Promise.resolve(null),
+      )
+      : Promise.resolve(undefined),
+    canUia ? probeUiaOrForegroundState(backend, targetLabel, outerSignal) : Promise.resolve(undefined),
+  ])
+  const luma = thumb !== undefined && thumb !== null && thumb.luma64x36.byteLength > 0 ? thumb.luma64x36 : undefined
+  return {
+    ...(luma === undefined ? {} : { luma }),
+    ...(uia?.activeWindow === undefined ? {} : { activeWindow: uia.activeWindow }),
+    ...(uia?.focusedElement === undefined ? {} : { focusedElement: uia.focusedElement }),
+  }
+}
+
+async function resolvePostActionDiff(
+  backend: ObservationBackend,
+  targetLabel: string,
+  baseline: ActionVerificationBaseline,
+  outerSignal: AbortSignal,
+): Promise<PostActionDiff> {
+  try {
+    const canThumb = baseline.luma !== undefined && backend.sampleWatchThumbnail !== undefined
+    const canUia = backend.probeFocusedElement !== undefined || backend.senseForeground !== undefined
+    if ((!canThumb && !canUia) || outerSignal.aborted) {
+      return { changed: false, verificationSource: 'none' }
+    }
+    const [afterThumb, afterUia] = await Promise.all([
+      canThumb
+        ? runBoundedProbe(
+          outerSignal,
+          POST_ACTION_PROBE_TIMEOUT_MS,
+          probeSignal => backend.sampleWatchThumbnail?.({ target: targetLabel, includeFrame: false }, probeSignal) ?? Promise.resolve(null),
+        )
+        : Promise.resolve(undefined),
+      canUia ? probeUiaOrForegroundState(backend, targetLabel, outerSignal) : Promise.resolve(undefined),
+    ])
+
+    let visualDiffMad: number | undefined
+    if (
+      baseline.luma !== undefined
+      && afterThumb !== undefined
+      && afterThumb !== null
+      && afterThumb.luma64x36.byteLength === baseline.luma.byteLength
+      && afterThumb.luma64x36.byteLength > 0
+    ) {
+      visualDiffMad = Number(computeLumaMadScore(baseline.luma, afterThumb.luma64x36).toFixed(4))
+    }
+
+    const activeWindowAfter = afterUia?.activeWindow
+    const focusedElementAfter = afterUia?.focusedElement
+    const hasMad = visualDiffMad !== undefined
+    const hasUia = activeWindowAfter !== undefined || focusedElementAfter !== undefined
+
+    let verificationSource: PostActionVerificationSource
+    if (hasMad && hasUia) verificationSource = 'mad-and-uia'
+    else if (hasUia) verificationSource = 'uia'
+    else if (hasMad) verificationSource = 'mad'
+    else verificationSource = 'none'
+
+    const madChanged = visualDiffMad !== undefined && visualDiffMad >= POST_ACTION_MAD_CHANGE_THRESHOLD
+    const windowChanged = baseline.activeWindow !== undefined
+      && activeWindowAfter !== undefined
+      && baseline.activeWindow !== activeWindowAfter
+    const focusChanged = baseline.focusedElement !== undefined
+      && focusedElementAfter !== undefined
+      && baseline.focusedElement !== focusedElementAfter
+    const changed = verificationSource === 'none' ? false : (madChanged || windowChanged || focusChanged)
+
+    return {
+      changed,
+      ...(visualDiffMad === undefined ? {} : { visualDiffMad }),
+      ...(activeWindowAfter === undefined ? {} : { activeWindowAfter }),
+      ...(focusedElementAfter === undefined ? {} : { focusedElementAfter }),
+      verificationSource,
+    }
+  } catch {
+    return { changed: false, verificationSource: 'none' }
   }
 }
 
@@ -899,18 +1203,22 @@ export class ObservationController {
           'observation: 控制授权在执行前已被撤销，已拦截键鼠操作',
         )
       }
+      const baseline = await sampleActionBaseline(backend, target.label, combinedSignal)
+      assertNotAborted(combinedSignal)
       const backendReceipt = await runWithAbortSignal(combinedSignal, () => {
         if (backend.performAction === undefined) {
           throw new ObservationError('ACTION_DRIVER_UNAVAILABLE', READ_ONLY_ACTION_ERROR_MESSAGE)
         }
         return backend.performAction(dispatchedAction, combinedSignal)
       })
+      const postActionDiff = await resolvePostActionDiff(backend, target.label, baseline, combinedSignal)
       return {
         ...backendReceipt,
         performed: backendReceipt.performed ?? validated.kind,
         coordinateSpace,
         ...(inputCoords === undefined ? {} : { inputCoords }),
         ...(screenCoords === undefined ? {} : { screenCoords }),
+        postActionDiff,
       }
     } finally {
       releaseLease()
@@ -1018,6 +1326,7 @@ export function registerObservationTools(
     defineTool({
       name: 'avenlo_observe_clear',
       description: '撤销当前根会话已授予的界面观察与控制授权，并清空 avenlo-observation 插件状态域。',
+      timeoutMs: 10_000,
       parameters: {},
       output: JSON_TEXT_OUTPUT,
       execute(_args, exec) {
@@ -1030,14 +1339,14 @@ export function registerObservationTools(
         defineTool({
           name: 'avenlo_observe_act',
           description:
-            '请求独立的键鼠控制（control）授权后执行点击、双击、滚轮、Unicode 文本输入、单键或原子组合键操作。'
+            '请求独立的键鼠控制（control）授权后执行点击、双击、滚轮、Unicode 文本输入、单键、原子组合键或 UIA 语义直调（invoke_element）操作。'
             + '默认坐标系为物理屏幕 "screen"；若依据截图图像像素定位，必须显式传入 coordinate_space="image"。计划模式（Plan Mode）下不可用。',
           parameters: {
             action: {
               type: 'string',
               required: true,
-              enum: ['click', 'double_click', 'scroll', 'type_text', 'press_key', 'hotkey'],
-              description: '桌面控制动作类型。',
+              enum: ['click', 'double_click', 'scroll', 'type_text', 'press_key', 'hotkey', 'invoke_element'],
+              description: '桌面控制动作类型（invoke_element 通过 UIA AutomationId/name 与 Pattern 直接触发控件）。',
             },
             target: {
               type: 'string',
@@ -1082,6 +1391,31 @@ export function registerObservationTools(
               items: { type: 'string' },
               description: 'hotkey 动作按顺序按下并反向原子释放的 1–5 个按键数组（如 ["Ctrl", "Shift", "S"]）。',
             },
+            automation_id: {
+              type: 'string',
+              description: 'invoke_element 动作目标控件的 UIA AutomationId（<= 120 字符，与 name 至少提供一个）。',
+            },
+            automationId: {
+              type: 'string',
+              description: 'automation_id 的驼峰别名（<= 120 字符）。',
+            },
+            name: {
+              type: 'string',
+              description: 'invoke_element 动作目标控件的可访问名称（<= 120 字符，与 automation_id 至少提供一个）。',
+            },
+            control_type: {
+              type: 'string',
+              description: 'invoke_element 动作可选控件角色过滤（如 "button"、"checkbox"、"menuitem"）。',
+            },
+            controlType: {
+              type: 'string',
+              description: 'control_type 的驼峰别名。',
+            },
+            pattern: {
+              type: 'string',
+              enum: ['invoke', 'toggle', 'select', 'expand'],
+              description: 'invoke_element 动作显式指定的 UIA 交互 Pattern（invoke / toggle / select / expand）。',
+            },
           },
           output: JSON_TEXT_OUTPUT,
           async execute(args, exec) {
@@ -1103,6 +1437,12 @@ export function registerObservationTools(
                 ...(args.text === undefined ? {} : { text: args.text }),
                 ...(args.key === undefined ? {} : { key: args.key }),
                 ...(args.keys === undefined ? {} : { keys: args.keys }),
+                ...(args.automation_id === undefined ? {} : { automation_id: args.automation_id }),
+                ...(args.automationId === undefined ? {} : { automationId: args.automationId }),
+                ...(args.name === undefined ? {} : { name: args.name }),
+                ...(args.control_type === undefined ? {} : { control_type: args.control_type }),
+                ...(args.controlType === undefined ? {} : { controlType: args.controlType }),
+                ...(args.pattern === undefined ? {} : { pattern: args.pattern }),
               },
               signal,
             )
@@ -1113,7 +1453,15 @@ export function registerObservationTools(
       : []),
   ]
 
-  const disposers = definitions.map(definition => agent.ctx.tools.register(definition))
+  const deferral = peekObservationToolDeferral(agent.ctx)
+  const disposers = definitions.map(definition => (
+    deferral !== undefined
+      ? deferral.registerAgentTool(agent, definition, {
+        category: 'observation',
+        keywords: OBSERVATION_TOOL_KEYWORDS[definition.name] ?? ['看屏', '截屏', '窗口', '操控', 'screen', 'window', 'uia', 'click'],
+      })
+      : agent.ctx.tools.register(definition)
+  ))
   let disposed = false
   return () => {
     if (disposed) return

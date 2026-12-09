@@ -363,7 +363,7 @@ describe('RAGLite workspace originals and revisions', () => {
     }
   })
 
-  it('reuses the dense vector matrix LRU cache across active subsets and invalidates on replace, remove, and close', () => {
+  it('reuses the dense vector matrix LRU cache across active subsets, patches incrementally, and clears on model change or close', () => {
     const dbPath = join(temp, 'vector-cache', 'raglite-sqlite-v1.sqlite')
     const revA = { path: '.avenlo/knowledge/a.md', sha256: sha256(Buffer.from('doc-a')) }
     const revB = { path: '.avenlo/knowledge/b.md', sha256: sha256(Buffer.from('doc-b')) }
@@ -436,7 +436,7 @@ describe('RAGLite workspace originals and revisions', () => {
       }
       expect(ragliteVectorCacheStats(dbPath).entries).toBe(8)
 
-      // Replace revA with the same vector count but flipped direction: cache must invalidate and reflect [0, 1].
+      // Replace revA with model-9 while multiple models are cached: model conflict resets cache and reflects [0, 1].
       executeRagliteReplace({
         dbPath,
         source: { ...revA, format: 'text', chunks: [{ text: 'alpha clause' }] },
@@ -453,19 +453,24 @@ describe('RAGLite workspace originals and revisions', () => {
         embedding: { modelKey: 'model-9', vector: [0, 1] },
       })
       expect(afterReplace.hits.map(hit => hit.path)).toEqual([revA.path])
-      expect(ragliteVectorCacheStats(dbPath).entries).toBe(1)
+      expect(ragliteVectorCacheStats(dbPath)).toEqual({ entries: 1, totalBytes: 16 })
 
+      // Removing unrelated revB (model-1) keeps model-9 cached; removing revA shrinks model-9 in place to m-9 only.
       executeRagliteRemove({ dbPath, path: revB.path, sha256: revB.sha256 })
-      expect(ragliteVectorCacheStats(dbPath)).toEqual({ entries: 0, totalBytes: 0 })
+      expect(ragliteVectorCacheStats(dbPath)).toEqual({ entries: 1, totalBytes: 16 })
 
-      executeRagliteSearch({
+      executeRagliteRemove({ dbPath, path: revA.path, sha256: revA.sha256 })
+      expect(ragliteVectorCacheStats(dbPath)).toEqual({ entries: 1, totalBytes: 8 })
+
+      const afterRemove = executeRagliteSearch({
         dbPath,
         query: 'unmatched_lexical_probe',
         active: [revA],
         limit: 1,
         embedding: { modelKey: 'model-9', vector: [0, 1] },
       })
-      expect(ragliteVectorCacheStats(dbPath).entries).toBe(1)
+      expect(afterRemove.hits).toEqual([])
+      expect(ragliteVectorCacheStats(dbPath)).toEqual({ entries: 1, totalBytes: 8 })
 
       closeRagliteDatabases(dbPath)
       expect(ragliteVectorCacheStats(dbPath)).toEqual({ entries: 0, totalBytes: 0 })

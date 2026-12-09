@@ -5,15 +5,17 @@ import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import { z } from 'zod'
 import type { WorkspaceKnowledgeAccess } from '../access.ts'
 import { disposeKnowledgeWorker, runSqliteWorkerTask } from '../codfish/index.ts'
+import { QueryEmbeddingCache } from '../embedding-cache.ts'
 import { isKnowledgeVector, type KnowledgeEmbeddingProvider } from '../local-embedding.ts'
-import { detectKnowledgeFormat, parseDocumentBytes, readDocumentSlice } from '../parsers.ts'
+import { detectKnowledgeFormat, extractDocumentOutline, parseDocumentBytes, readDocumentSlice } from '../parsers.ts'
 import type { DocumentSliceRequest, ParsedDocumentResult } from '../parsers.ts'
 import { RERANK_TIMEOUT_MS, type KnowledgeRerankProvider } from '../rerank.ts'
 import { DEFAULT_MAX_FILE_BYTES } from '../store.ts'
 import type { KnowledgeSearchOptions, KnowledgeSyncOptions } from '../store.ts'
 import type {
-  KnowledgeFileDetail, KnowledgeFileFormat, KnowledgeFilePage, KnowledgePdfOcr, KnowledgeReadResult, KnowledgeSearchHit,
-  KnowledgeSearchResponse, KnowledgeStatus, KnowledgeSyncSummary, KnowledgeUploadReceipt,
+  KnowledgeFileDetail, KnowledgeFileFormat, KnowledgeFilePage, KnowledgeOutlineResult, KnowledgePdfOcr,
+  KnowledgeReadResult, KnowledgeSearchHit, KnowledgeSearchResponse, KnowledgeStatus, KnowledgeSyncSummary,
+  KnowledgeUploadReceipt,
 } from '../types.ts'
 import { assertKnowledgeUploadName, KNOWLEDGE_ORIGINAL_DIRECTORY, KnowledgeUploadError } from '../upload.ts'
 import type { WorkspaceKnowledgeUpload } from '../upload.ts'
@@ -124,6 +126,8 @@ export function createNodeRagliteEngine(
   const dbPath = join(directory, 'raglite-sqlite-v1.sqlite')
   const currentEmbedding = typeof embedding === 'function' ? embedding : () => embedding
   const currentRerank = typeof rerank === 'function' ? rerank : () => rerank
+  const queryEmbeddingCache = new QueryEmbeddingCache()
+  let lastEmbeddingModelKey: string | undefined
   let closed = false
   const assertOpen = (): void => {
     if (closed) {
@@ -212,30 +216,40 @@ export function createNodeRagliteEngine(
     }
     if (query.trim().length === 0 || active.length === 0) return { hits: [], retrievalMode: 'lexical' }
     const provider = currentEmbedding()
+    const activeModelKey = provider?.modelKey
+    if (activeModelKey !== lastEmbeddingModelKey) {
+      queryEmbeddingCache.clear()
+      lastEmbeddingModelKey = activeModelKey
+    }
     let queryEmbedding: { readonly modelKey: string; readonly vector: readonly number[] } | undefined
     let bailianEmbeddingFailed = false
     if (provider !== undefined && active.some(item => documentAllowedForScope(provider.documentScope, item.path))) {
       try {
         const batchScope = ragliteSearchBatchScope.getStore()
-        let vector: readonly number[] | undefined
-        if (batchScope !== undefined) {
-          const cacheKey = `${provider.modelKey}\0${query}`
-          let pending = batchScope.embedCache.get(cacheKey)
-          if (pending === undefined) {
-            pending = provider.embed([query], signal).then(
-              ([embedded]) => (usableVector(embedded) ? embedded : undefined),
-              (error: unknown) => {
-                if (signal?.aborted) throw error
-                return undefined
-              },
-            )
-            batchScope.embedCache.set(cacheKey, pending)
-          }
-          vector = await pending
-        } else {
-          const [embedded] = await provider.embed([query], signal)
-          vector = usableVector(embedded) ? embedded : undefined
-        }
+        const vector = await queryEmbeddingCache.getOrFetch(
+          provider.modelKey,
+          query,
+          async (fetchSignal) => {
+            if (batchScope !== undefined) {
+              const cacheKey = `${provider.modelKey}\0${query}`
+              let pending = batchScope.embedCache.get(cacheKey)
+              if (pending === undefined) {
+                pending = provider.embed([query], fetchSignal).then(
+                  ([embedded]) => (usableVector(embedded) ? embedded : undefined),
+                  (error: unknown) => {
+                    if (fetchSignal.aborted) throw error
+                    return undefined
+                  },
+                )
+                batchScope.embedCache.set(cacheKey, pending)
+              }
+              return pending
+            }
+            const [embedded] = await provider.embed([query], fetchSignal)
+            return usableVector(embedded) ? embedded : undefined
+          },
+          signal,
+        )
         if (vector !== undefined) {
           queryEmbedding = { modelKey: provider.modelKey, vector }
         } else if (provider.documentScope === 'knowledge-directory') {
@@ -384,6 +398,8 @@ export function createNodeRagliteEngine(
     },
     async close() {
       closed = true
+      queryEmbeddingCache.clear()
+      lastEmbeddingModelKey = undefined
       await disposeKnowledgeWorker(dbPath)
     },
   }
@@ -1122,6 +1138,43 @@ export class RagliteWorkspaceStore implements WorkspaceKnowledgeAccess {
       indexedSha256: sha256,
       revisionId: originalRevisionId(source.current),
       stale: false,
+    }
+  }
+
+  /**
+   * Extract a bounded structural outline from the current authorized original stored in this library.
+   * @param candidate - Logical `.avenlo/knowledge/` document path.
+   * @param _options - Optional library selector (ignored by single-library store).
+   * @param signal - Optional cancellation signal.
+   * @returns Bounded outline with owning library metadata when applicable.
+   */
+  async outline(
+    candidate: string,
+    _options?: { readonly libraryId?: string },
+    signal?: AbortSignal,
+  ): Promise<KnowledgeOutlineResult> {
+    this.assertOpen()
+    return this.trackRead(() => this.runOutline(candidate, signal))
+  }
+
+  private async runOutline(
+    candidate: string,
+    signal?: AbortSignal,
+  ): Promise<KnowledgeOutlineResult> {
+    const path = this.normalizeLogicalPath(candidate)
+    signal?.throwIfAborted()
+    const source = (await this.load()).files.find(file => file.path === path)
+    if (source === undefined || (source.status !== 'indexed' && source.status !== 'ocr_required')) {
+      throw new UnavailableOriginalError()
+    }
+    const bytes = await readStoredOriginal(this.directory, path, source.current, this.maxFileBytes, signal)
+    const extracted = await extractDocumentOutline(path, bytes, signal)
+    const latest = (await this.load()).files.find(file => file.path === path)
+    signal?.throwIfAborted()
+    if (latest === undefined || !isCurrent(latest, source)) throw new UnavailableOriginalError()
+    return {
+      ...(this.libraryMeta ?? {}),
+      ...extracted,
     }
   }
 

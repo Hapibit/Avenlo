@@ -84,6 +84,10 @@ export type PersistentPowerShellCommand =
     readonly targetPid?: number
     readonly window?: ObservedWindow
   }
+  | {
+    readonly op: 'focus_probe'
+    readonly target?: string
+  }
 
 /** Validated response envelope returned by {@link PersistentPowerShellHost.execute}. */
 export interface PersistentPowerShellResponse {
@@ -203,6 +207,12 @@ function serializeCommandPayload(id: string, command: PersistentPowerShellComman
         ...(command.monitorNumber === undefined ? {} : { monitorNumber: command.monitorNumber }),
         ...(command.targetPid === undefined ? {} : { targetPid: command.targetPid }),
         ...(command.window === undefined ? {} : { window: command.window }),
+      })
+    case 'focus_probe':
+      return JSON.stringify({
+        id,
+        op: 'focus_probe',
+        ...(command.target === undefined ? {} : { target: command.target }),
       })
   }
 }

@@ -31,6 +31,24 @@ export function ApprovalRequestId(id: string): ApprovalRequestId {
  */
 export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'
 
+/**
+ * Structured interactive decision returned by an approval answerer.
+ * - `'allowed-session'` grants this call and caches the matching tool/command
+ *   prefix in memory for the current session only.
+ * - `'rejected'` may attach optional user guidance forwarded to the model.
+ */
+export type ApprovalDecisionPayload =
+  | { readonly outcome: 'allowed-once' }
+  | { readonly outcome: 'allowed-session' }
+  | { readonly outcome: 'rejected'; readonly feedback?: string }
+
+/**
+ * Value returned by an `approval/request` waterfall answerer: a closed
+ * {@link ApprovalOutcome}, `'allowed-session'`, or a structured
+ * {@link ApprovalDecisionPayload}.
+ */
+export type ApprovalResponse = ApprovalOutcome | 'allowed-session' | ApprovalDecisionPayload
+
 declare module '@deepseek-ai/dsh-session/types' {
   interface SessionEventMap {
     /**
@@ -55,6 +73,10 @@ declare module '@deepseek-ai/dsh-session/types' {
     'approval/decided': {
       id: ApprovalRequestId
       outcome: ApprovalOutcome
+      /** Present when granted via the current session's in-memory allowlist. */
+      scope?: 'session'
+      /** Optional user guidance supplied alongside a rejection. */
+      feedback?: string
     }
   }
 }
@@ -87,7 +109,7 @@ declare module '@deepseek-ai/cordis' {
     'approval/request'(
       this: Scoped<Agent>,
       req: ApprovalRequestEvent,
-      next: () => Promise<ApprovalOutcome>,
-    ): Promise<ApprovalOutcome>
+      next: () => Promise<ApprovalResponse>,
+    ): Promise<ApprovalResponse>
   }
 }

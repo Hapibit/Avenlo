@@ -27,13 +27,16 @@ import {
 import { executePetRichInput } from './remote-rich-input.ts'
 import { buildWhisperContextJson, fallbackStillEligible, generateFallbackStreamWhisper } from './remote-whisper.ts'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
+import { normalizeOrganizeUserRules } from './file-organizer-rules.ts'
 import { PetFileOrganizer } from './file-organizer.ts'
 import type { ProactiveEngine } from './proactive-engine.ts'
+import { buildUnifiedProspectiveIntents } from './prospective-intents.ts'
 import type { PetStore } from './store.ts'
 import type { TodoStore } from './todo-store.ts'
 import type { TodoReminderLeases } from './todo-reminder-lease.ts'
 import type {
-  TodoRecord, TodoPatch, ReminderLease, ReminderVersion, PetOrganizeBatchResult, PetOrganizedEntry,
+  NormalizedOrganizeUserRules, TodoRecord, TodoPatch, ReminderLease, ReminderVersion,
+  PetOrganizeBatchResult, PetOrganizePreviewItem, PetOrganizeUserRules, PetOrganizedEntry,
 } from './types.ts'
 import { PET_OWNER_SESSION, extractPetChatReplyText } from './store.ts'
 import { LEGACY_PET_ID, parsePetId } from './collection.ts'
@@ -42,6 +45,7 @@ import { MEME_DESCRIPTIONS } from './meme-descriptions.ts'
 import { readWhisperRecent } from './whisper-recent.ts'
 import { desktopInteractionSettings, isValidVibePreset, proactiveChatSettings, text as validateText } from './state.ts'
 import type {
+  DailyBriefingItem,
   PetAsset, PetBalanceResult, PetCatalog, PetChatReplyView, PetCollectionView, PetCommandId,
   PetCustomAppearance, PetId, PetImportFile, PetPlaybackReceipt, PetUpdate, PetVibePreset, PetView,
   PetWhisperView, PlaybackOutcome, PlaybackRecord,
@@ -233,6 +237,152 @@ export class PetUiRemote extends TypertRemoteService {
    */
   @Remote
   async listTodos(signal: AbortSignal): Promise<TodoRecord[]> { return this.todos.list(this.owner(signal)) }
+  /**
+   * 跨源聚合「今日简报」待兑现条目（个人待办 + 搭子承诺 + 记忆约定），已完成待办自动过滤并按紧急度去重排序。
+   * @param request 可选会话身份与返回条数上限（1..10，默认 6）。
+   * @param signal 当前界面请求取消信号。
+   * @returns 去重后的今日待兑现条目列表，附带一键勾选所需的原始主键与版本号。
+   */
+  @Remote
+  async getDailyBriefing(
+    request: { readonly sessionId?: string; readonly maxItems?: number } | undefined,
+    signal: AbortSignal,
+  ): Promise<readonly DailyBriefingItem[]> {
+    const combined = this.owner(signal)
+    const nowMs = Date.now()
+    const maxItems = Math.max(1, Math.min(10, Math.trunc(request?.maxItems ?? 6)))
+    const allTodos = await this.todos.list(combined)
+    combined.throwIfAborted()
+    const openTodos = allTodos.filter(todo => !todo.done)
+    const todoById = new Map<string, TodoRecord>()
+    for (const todo of openTodos) {
+      todoById.set(todo.id, todo)
+    }
+
+    const companionPromises: (string | { readonly id?: string; readonly text: string; readonly targetDate?: string; readonly dueAt?: number })[] = []
+    const companionPromiseIds = new Set<string>()
+    const companionSvc = record(readOptionalService(this.ctx, 'avenloCompanion'))
+    if (companionSvc !== undefined && typeof companionSvc.ambientNow === 'function') {
+      try {
+        const cleanSession = typeof request?.sessionId === 'string' && request.sessionId.trim().length > 0
+          ? request.sessionId.trim()
+          : undefined
+        const ambientRaw = record(
+          cleanSession === undefined
+            ? companionSvc.ambientNow.call(companionSvc)
+            : companionSvc.ambientNow.call(companionSvc, cleanSession),
+        )
+        if (Array.isArray(ambientRaw?.duePromises)) {
+          for (const entry of ambientRaw.duePromises) {
+            if (typeof entry === 'string') {
+              const trimmed = entry.trim()
+              if (trimmed.length > 0) companionPromises.push(trimmed)
+              continue
+            }
+            const item = record(entry)
+            const text = typeof item?.text === 'string' ? item.text.trim() : ''
+            if (text.length === 0) continue
+            const id = typeof item?.id === 'string' && item.id.trim().length > 0 ? item.id.trim() : undefined
+            const targetDate = typeof item?.targetDate === 'string' && item.targetDate.trim().length > 0
+              ? item.targetDate.trim()
+              : undefined
+            const dueAt = typeof item?.dueAt === 'number' && Number.isFinite(item.dueAt) && item.dueAt > 0
+              ? item.dueAt
+              : undefined
+            if (id !== undefined) companionPromiseIds.add(id)
+            companionPromises.push({
+              ...(id === undefined ? {} : { id }),
+              text,
+              ...(targetDate === undefined ? {} : { targetDate }),
+              ...(dueAt === undefined ? {} : { dueAt }),
+            })
+          }
+        }
+      } catch (error) {
+        this.ctx.logger.warn('桌宠：读取搭子临期约定失败', error instanceof Error ? error.name : typeof error)
+      }
+    }
+
+    const memoryPromises: (string | { readonly id?: string; readonly text: string })[] = []
+    const memoryPromiseIds = new Set<string>()
+    const digestSvc = record(readOptionalService(this.ctx, 'avenloMemoryDigest'))
+    if (digestSvc !== undefined && typeof digestSvc.getPetDigest === 'function') {
+      try {
+        const rawDigest: unknown = digestSvc.getPetDigest.call(digestSvc, nowMs)
+        if (Array.isArray(rawDigest)) {
+          for (const entry of rawDigest) {
+            const item = record(entry)
+            if (item === undefined || item.kind !== 'promise') continue
+            const text = typeof item.summary === 'string' && item.summary.trim().length > 0
+              ? item.summary.trim()
+              : typeof item.text === 'string' && item.text.trim().length > 0
+                ? item.text.trim()
+                : ''
+            if (text.length === 0) continue
+            const id = typeof item.id === 'string' && item.id.trim().length > 0 ? item.id.trim() : undefined
+            if (id !== undefined) memoryPromiseIds.add(id)
+            memoryPromises.push(id === undefined ? { text } : { id, text })
+          }
+        } else {
+          const digestObj = record(rawDigest)
+          if (Array.isArray(digestObj?.items)) {
+            for (const entry of digestObj.items) {
+              const item = record(entry)
+              if (item === undefined || item.kind !== 'promise') continue
+              const text = typeof item.text === 'string' && item.text.trim().length > 0
+                ? item.text.trim()
+                : typeof item.summary === 'string' && item.summary.trim().length > 0
+                  ? item.summary.trim()
+                  : ''
+              if (text.length === 0) continue
+              const id = typeof item.id === 'string' && item.id.trim().length > 0 ? item.id.trim() : undefined
+              if (id !== undefined) memoryPromiseIds.add(id)
+              memoryPromises.push(id === undefined ? { text } : { id, text })
+            }
+          } else if (Array.isArray(digestObj?.promises)) {
+            for (const entry of digestObj.promises) {
+              if (typeof entry === 'string' && entry.trim().length > 0) {
+                memoryPromises.push(entry.trim())
+              }
+            }
+          }
+        }
+      } catch (error) {
+        this.ctx.logger.warn('桌宠：读取记忆约定摘要失败', error instanceof Error ? error.name : typeof error)
+      }
+    }
+
+    const unified = buildUnifiedProspectiveIntents({
+      petTodos: openTodos.map(todo => ({ id: todo.id, text: todo.text, dueAt: todo.dueAt })),
+      companionPromises,
+      memoryPromises,
+      nowMs,
+      maxItems,
+    })
+
+    return unified.map((item): DailyBriefingItem => {
+      if (item.source === 'pet-todo' && item.id.startsWith('todo:')) {
+        const rawId = item.id.slice(5)
+        const todo = todoById.get(rawId)
+        if (todo !== undefined) {
+          return { ...item, rawId: todo.id, updatedAt: todo.updatedAt }
+        }
+      }
+      if (item.source === 'companion-promise' && item.id.startsWith('promise:')) {
+        const rawId = item.id.slice(8)
+        if (companionPromiseIds.has(rawId)) {
+          return { ...item, rawId }
+        }
+      }
+      if (item.source === 'memory-promise' && item.id.startsWith('mem:')) {
+        const rawId = item.id.slice(4)
+        if (memoryPromiseIds.has(rawId)) {
+          return { ...item, rawId }
+        }
+      }
+      return item
+    })
+  }
   /**
    * 新建个人待办。
    * @param input 正文与可选到期时间。
@@ -1079,6 +1229,7 @@ export class PetUiRemote extends TypertRemoteService {
     voiceHotkey: string
     desktopWatchEnabled: boolean
     warehouseDir: string
+    organizeRules: NormalizedOrganizeUserRules
     edgePeekEnabled: boolean
     windowSupervisorEnabled: boolean
     dailyTurnsUsed: number
@@ -1111,6 +1262,7 @@ export class PetUiRemote extends TypertRemoteService {
       voiceHotkey: proactive.voiceHotkey,
       desktopWatchEnabled: desktop.desktopWatchEnabled,
       warehouseDir: desktop.warehouseDir,
+      organizeRules: desktop.organizeRules,
       edgePeekEnabled: desktop.edgePeekEnabled,
       windowSupervisorEnabled: desktop.windowSupervisorEnabled,
       ...usage,
@@ -1137,6 +1289,7 @@ export class PetUiRemote extends TypertRemoteService {
       dailyMaxTokens?: number
       desktopWatchEnabled?: boolean
       warehouseDir?: string
+      organizeRules?: PetOrganizeUserRules
       edgePeekEnabled?: boolean
       windowSupervisorEnabled?: boolean
     },
@@ -1150,6 +1303,7 @@ export class PetUiRemote extends TypertRemoteService {
     voiceHotkey: string
     desktopWatchEnabled: boolean
     warehouseDir: string
+    organizeRules: NormalizedOrganizeUserRules
     edgePeekEnabled: boolean
     windowSupervisorEnabled: boolean
     dailyTurnsUsed: number
@@ -1161,15 +1315,20 @@ export class PetUiRemote extends TypertRemoteService {
     if (request.vibePreset !== undefined && !isValidVibePreset(request.vibePreset)) {
       throw new Error('pet: invalid proactive vibe preset')
     }
+    const sanitizedOrganizeRules = request.organizeRules === undefined
+      ? undefined
+      : normalizeOrganizeUserRules(request.organizeRules)
     const desktopPatch = (
       request.desktopWatchEnabled !== undefined
       || request.warehouseDir !== undefined
+      || sanitizedOrganizeRules !== undefined
       || request.edgePeekEnabled !== undefined
       || request.windowSupervisorEnabled !== undefined
     )
       ? {
         ...(request.desktopWatchEnabled === undefined ? {} : { desktopWatchEnabled: request.desktopWatchEnabled }),
         ...(request.warehouseDir === undefined ? {} : { warehouseDir: request.warehouseDir }),
+        ...(sanitizedOrganizeRules === undefined ? {} : { organizeRules: sanitizedOrganizeRules }),
         ...(request.edgePeekEnabled === undefined ? {} : { edgePeekEnabled: request.edgePeekEnabled }),
         ...(request.windowSupervisorEnabled === undefined ? {} : { windowSupervisorEnabled: request.windowSupervisorEnabled }),
       }
@@ -1224,6 +1383,7 @@ export class PetUiRemote extends TypertRemoteService {
         voiceHotkey: resolved.voiceHotkey,
         desktopWatchEnabled: desktop.desktopWatchEnabled,
         warehouseDir: desktop.warehouseDir,
+        organizeRules: desktop.organizeRules,
         edgePeekEnabled: desktop.edgePeekEnabled,
         windowSupervisorEnabled: desktop.windowSupervisorEnabled,
         ...usage,
@@ -1238,6 +1398,7 @@ export class PetUiRemote extends TypertRemoteService {
       voiceHotkey: resolved.voiceHotkey,
       desktopWatchEnabled: desktop.desktopWatchEnabled,
       warehouseDir: desktop.warehouseDir,
+      organizeRules: desktop.organizeRules,
       edgePeekEnabled: desktop.edgePeekEnabled,
       windowSupervisorEnabled: desktop.windowSupervisorEnabled,
       dailyTurnsUsed: 0,
@@ -1324,24 +1485,56 @@ export class PetUiRemote extends TypertRemoteService {
   /**
    * Organize dropped or newly discovered local files into semantic folders with reversible `node:sqlite` ledger tracking.
    * Bypasses LLM sessions (`0` tokens) and never deletes original files.
-   * @param request - Target pet identifier, absolute local file paths, and optional custom warehouse folder.
+   * @param request - Target pet identifier, absolute local file paths, and optional custom warehouse folder or organizer rules override.
    * @param signal - Request cancellation signal.
    * @returns Batch organization result containing moved ledger entries and per-file failure reasons.
    */
   @Remote
   async organizeFiles(
-    request: { petId?: string; paths: readonly string[]; warehouseDir?: string },
+    request: { petId?: string; paths: readonly string[]; warehouseDir?: string; rules?: PetOrganizeUserRules },
     signal: AbortSignal,
   ): Promise<PetOrganizeBatchResult> {
     const combined = this.owner(signal)
     if (!Array.isArray(request.paths)) throw new Error('pet: organize paths must be an array')
     if (request.paths.length > 200) throw new Error('pet: organize paths exceed maximum batch size (200)')
     const petId = this.defaultPetId(request.petId)
-    const configuredWarehouse = request.warehouseDir
-      ?? desktopInteractionSettings(this.store.viewFor(petId).profile).warehouseDir
+    const desktop = desktopInteractionSettings(this.store.viewFor(petId).profile)
+    const configuredWarehouse = request.warehouseDir ?? desktop.warehouseDir
+    const effectiveRules = request.rules === undefined
+      ? desktop.organizeRules
+      : normalizeOrganizeUserRules(request.rules)
     return this.resolveOrganizer().organizeFiles(request.paths, {
       petId,
       ...(configuredWarehouse.trim().length > 0 ? { warehouseDir: configuredWarehouse } : {}),
+      rules: effectiveRules,
+      signal: combined,
+    })
+  }
+
+  /**
+   * Preview planned file organization moves and skips without creating folders, opening SQLite, or mutating disk.
+   * Uses the pet's saved warehouse folder and custom organizer rules unless overridden in `request`.
+   * @param request - Target pet identifier, candidate absolute local file paths (max 200), and optional warehouse/rule overrides.
+   * @param signal - Request cancellation signal.
+   * @returns Read-only list of discriminated dry-run preview outcomes (`move` or `skip`).
+   */
+  @Remote
+  async previewOrganizeFiles(
+    request: { petId?: string; paths: readonly string[]; warehouseDir?: string; rules?: PetOrganizeUserRules },
+    signal: AbortSignal,
+  ): Promise<readonly PetOrganizePreviewItem[]> {
+    const combined = this.owner(signal)
+    if (!Array.isArray(request.paths)) throw new Error('pet: organize paths must be an array')
+    if (request.paths.length > 200) throw new Error('pet: organize paths exceed maximum batch size (200)')
+    const petId = this.defaultPetId(request.petId)
+    const desktop = desktopInteractionSettings(this.store.viewFor(petId).profile)
+    const configuredWarehouse = request.warehouseDir ?? desktop.warehouseDir
+    const effectiveRules = request.rules === undefined
+      ? desktop.organizeRules
+      : normalizeOrganizeUserRules(request.rules)
+    return this.resolveOrganizer().previewOrganizeFiles(request.paths, {
+      ...(configuredWarehouse.trim().length > 0 ? { warehouseDir: configuredWarehouse } : {}),
+      rules: effectiveRules,
       signal: combined,
     })
   }
@@ -1425,6 +1618,26 @@ export class PetUiRemote extends TypertRemoteService {
   listOrganizeCategories(signal: AbortSignal): readonly string[] {
     this.owner(signal)
     return this.resolveOrganizer().listCategories()
+  }
+
+  /**
+   * Query organized file ledger entries newest-first with optional status, category, and limit filters
+   * without creating or mutating SQLite or disk state.
+   * @param request - Optional filter criteria (`limit` clamped to `1..200`, `status`, and `category`).
+   * @param signal - Request cancellation signal.
+   * @returns Read-only newest-first list of matching organized ledger entries.
+   */
+  @Remote
+  async listOrganizedEntries(
+    request: { limit?: number; status?: 'moved' | 'undone' | 'all'; category?: string } | undefined,
+    signal: AbortSignal,
+  ): Promise<readonly PetOrganizedEntry[]> {
+    const combined = this.owner(signal)
+    combined.throwIfAborted()
+    if (request !== undefined && (typeof request !== 'object' || request === null || Array.isArray(request))) {
+      throw new Error('pet: invalid listOrganizedEntries request')
+    }
+    return this.resolveOrganizer().listEntries(request)
   }
 
   /** 以owner会话受理该宠动作请求，返回动作记录。

@@ -1,7 +1,8 @@
+import type { VoiceProviderKind } from '../kinds.js'
 import type { LiveClientMessage, LiveServerEvent } from '../protocol.js'
 
 /** 支持的实时语音底层服务提供方类型。 */
-export type VoiceProviderKind = 'aliyun'
+export type { VoiceProviderKind }
 /** 实时语音会话底层传输通道类型。 */
 export type VoiceTransport = 'aliyun-websocket'
 

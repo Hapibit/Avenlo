@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import { MemoryStore } from '../src/store.ts'
+import { closeRuntimeDb } from '../src/runtime-db.ts'
 import { parseMemories } from '../src/durable.ts'
 import { defaultScope, needsSensitiveConfirmation } from '../src/evolution.ts'
 import type { MemoryId, MemoryProposal, MemoryRecord, MemoryView, MemorySessionSource } from '../src/types.ts'
@@ -13,6 +14,7 @@ const roots: string[] = []
 afterEach(async () => {
   vi.restoreAllMocks()
   for (const root of roots.splice(0)) {
+    closeRuntimeDb(root)
     if (!resolve(root).startsWith(resolve(tmpdir()) + sep + 'avenlo-evolution-')) throw new Error('unexpected cleanup path')
     await rm(root, { recursive: true, force: true })
   }

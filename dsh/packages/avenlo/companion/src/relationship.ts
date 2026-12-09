@@ -12,6 +12,8 @@ export interface RelationshipSummaryInput {
   readonly body: BodyOverview
   readonly life: LifeOverview
   readonly now?: number
+  /** 可选：跨会话长期记忆摘要条数，用于让高频深度协作的用户也能自然推进关系阶段。 */
+  readonly sharedMemoryCount?: number
 }
 
 interface StageSpec {
@@ -168,14 +170,18 @@ export function computeRelationshipSummary(input: RelationshipSummaryInput): Com
   const companionDays = resolveCompanionDays(counts.firstMetAt, diaries, todayIndex)
   const elapsedDays = Math.max(0, companionDays - 1)
 
+  const sharedMemoryCount = typeof input.sharedMemoryCount === 'number' && Number.isFinite(input.sharedMemoryCount)
+    ? Math.max(0, Math.trunc(input.sharedMemoryCount))
+    : 0
   const intimacyPoints = (intimacy / MAX_INTIMACY) * 45
   const daysPoints = Math.min(20, elapsedDays * (20 / 30))
   const diaryPoints = Math.min(15, diaryCount * 1.5)
   const promisePoints = Math.min(12, promisesKept * 3)
   const gentlePoints = Math.min(8, gentleCount * 0.5)
+  const memoryPoints = Math.min(8, sharedMemoryCount * 0.8)
 
   const score = clampBounded(
-    Math.round(intimacyPoints + daysPoints + diaryPoints + promisePoints + gentlePoints),
+    Math.round(intimacyPoints + daysPoints + diaryPoints + promisePoints + gentlePoints + memoryPoints),
     0,
     100,
   )
@@ -215,6 +221,7 @@ export function computeRelationshipSummary(input: RelationshipSummaryInput): Com
     || input.life.promises.length > 0
     || input.life.reviews.length > 0
     || companionDays >= 2
+    || sharedMemoryCount > 0
 
   const sootheAchieved = counts.sootheCount >= 1
   const sootheDetail = sootheAchieved

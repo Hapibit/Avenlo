@@ -3,7 +3,7 @@
   "version": "0.2.1-rc.5",
   "description": "Avenlo realtime voice: Aliyun DashScope realtime provider and DSH session delegation.",
   "keywords": [
-    "deepseek-harness",
+    "avenlo",
     "dsh",
     "avenlo-voice",
     "aliyun",
@@ -14,8 +14,8 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/deepseek-ai/deepseek-harness.git",
-    "directory": "packages/avenlo/voice"
+    "url": "git+https://github.com/Hapibit/Avenlo.git",
+    "directory": "dsh/packages/avenlo/voice"
   },
   "type": "module",
   "main": "lib/index.js",

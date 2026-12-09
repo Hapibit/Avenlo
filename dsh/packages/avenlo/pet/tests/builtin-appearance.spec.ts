@@ -6,6 +6,8 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import { PetStore } from '../src/store.ts'
 import type { PetId } from '../src/types.ts'
 
+// Installing, hashing, and removing the 115-action built-in asset pack can exceed
+// Vitest's 5s default under parallel `forks` disk I/O contention.
 it('prepares the complete built-in appearance only after an explicit CAS request and retains the old state on rejection', async () => {
   const root = await mkdtemp(join(tmpdir(), 'avenlo-built-in-pet-'))
   const path = join(root, 'pet.json')
@@ -27,4 +29,4 @@ it('prepares the complete built-in appearance only after an explicit CAS request
     await store.close()
     await rm(root, { recursive: true, force: true })
   }
-})
+}, 30_000)

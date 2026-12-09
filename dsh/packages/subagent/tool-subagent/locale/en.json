@@ -1,5 +1,6 @@
 {
   "meta": {
-    "title": "tool-subagent"
+    "title": "Subagent delegation tool",
+    "description": "Let the agent spawn an independent subagent to execute a task and return its result."
   }
 }

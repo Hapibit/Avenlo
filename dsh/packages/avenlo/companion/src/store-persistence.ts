@@ -7,6 +7,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { HomeBodyStore } from './body-store.ts'
 import { checkNoCredentialRetention, growthCandidateKey } from './growth-retention.ts'
+import { readTextStatCached, writeUtf8IfChanged } from './json-io-cache.ts'
 import {
   assertPersonaTreeAcyclic,
   isValidEvidenceStatus,
@@ -471,12 +472,8 @@ export function siblingStorePath(personaPath: string, filename: 'persona-baselin
  * @returns 已解析的人设与共学亮点，文件不存在时为 `undefined`。
  */
 export async function readPersonaDocument(path: string): Promise<PersistedPersonaDocument | undefined> {
-  let text: string
-  try { text = await readFile(path, 'utf8') }
-  catch (error) {
-    if (isEnoent(error)) return undefined
-    throw error
-  }
+  const text = await readTextStatCached(path)
+  if (text === undefined) return undefined
   const value: unknown = JSON.parse(text)
   return parsePersonaDocument(value)
 }
@@ -504,7 +501,7 @@ export async function writePersona(
   const payload = sanitized.length > 0
     ? { format: 1, persona, learningHighlights: sanitized }
     : { format: 1, persona }
-  await writeFileAtomic(path, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+  await writeUtf8IfChanged(path, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
 }
 
 /** 持锁原子更新 `persona.json` 中的共学亮点列表，保留现有人设字段不变。
@@ -540,12 +537,8 @@ function parseBaseline(value: unknown): PersonaBaseline {
  * @returns 校验通过的 {@link PersonaBaseline}，缺失时为 `undefined`。
  */
 export async function readBaseline(path: string): Promise<PersonaBaseline | undefined> {
-  let text: string
-  try { text = await readFile(path, 'utf8') }
-  catch (error) {
-    if (isEnoent(error)) return undefined
-    throw error
-  }
+  const text = await readTextStatCached(path)
+  if (text === undefined) return undefined
   return parseBaseline(JSON.parse(text))
 }
 
@@ -554,12 +547,8 @@ export async function readBaseline(path: string): Promise<PersonaBaseline | unde
  * @returns 校验通过的 {@link MoodState}，缺失时为 `undefined`。
  */
 export async function readMood(path: string): Promise<MoodState | undefined> {
-  let text: string
-  try { text = await readFile(path, 'utf8') }
-  catch (error) {
-    if (isEnoent(error)) return undefined
-    throw error
-  }
+  const text = await readTextStatCached(path)
+  if (text === undefined) return undefined
   const raw = object(JSON.parse(text))
   if (raw.format !== 1) throw new Error('companion: unsupported mood format')
   const mood = object(raw.mood), values = object(mood.current)
@@ -573,17 +562,21 @@ export async function readMood(path: string): Promise<MoodState | undefined> {
   return result
 }
 
+/** 原子写入 `mood.json`，字节未变化时跳过磁盘重写。
+ * @param path - `mood.json` 文件路径。
+ * @param mood - 待持久化的心情状态。
+ */
+export async function writeMood(path: string, mood: MoodState): Promise<void> {
+  await writeUtf8IfChanged(path, `${JSON.stringify({ format: 1, mood }, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+}
+
 /** 读取并校验 `vitals.json`，缺失时返回 `undefined`。
  * @param path - `vitals.json` 文件路径。
  * @returns 校验通过的 {@link VitalsState}，缺失时为 `undefined`。
  */
 export async function readVitals(path: string): Promise<VitalsState | undefined> {
-  let text: string
-  try { text = await readFile(path, 'utf8') }
-  catch (error) {
-    if (isEnoent(error)) return undefined
-    throw error
-  }
+  const text = await readTextStatCached(path)
+  if (text === undefined) return undefined
   const document = object(JSON.parse(text))
   if (document.format !== 1) throw new Error('companion: unsupported vitals format')
   const raw = document.vitals === undefined ? {} : object(document.vitals)
@@ -601,6 +594,14 @@ export async function readVitals(path: string): Promise<VitalsState | undefined>
   const lastSource = source === null ? null : { sessionId: SessionId(string(source.sessionId)), eventNo: number(source.eventNo) }
   if (lastSource !== null && (!Number.isSafeInteger(lastSource.eventNo) || lastSource.eventNo < 1)) throw new Error('companion: invalid vitals event number')
   return { current, updatedAt, lastSource }
+}
+
+/** 原子写入 `vitals.json`，字节未变化时跳过磁盘重写。
+ * @param path - `vitals.json` 文件路径。
+ * @param vitals - 待持久化的生理状态。
+ */
+export async function writeVitals(path: string, vitals: VitalsState): Promise<void> {
+  await writeUtf8IfChanged(path, `${JSON.stringify({ format: 1, vitals }, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
 }
 
 /** 创建目录并按统一初始化时刻打开生活、身体及人设/心情/生理持久化档案。
@@ -637,7 +638,7 @@ export async function openCompanionEnvironment(
     const existing = await readMood(moodPath)
     if (existing !== undefined) return existing
     const initial = createMood(initializeAt)
-    await writeFileAtomic(moodPath, `${JSON.stringify({ format: 1, mood: initial }, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+    await writeMood(moodPath, initial)
     return initial
   })
   const schedule = life.overview(currentDay(initializeAt)).schedule
@@ -654,14 +655,14 @@ export async function openCompanionEnvironment(
         const entrySchedule = life.overview(currentDay(existing.updatedAt)).schedule
         const aligned = createCircadianVitals(existing.updatedAt, entrySchedule)
         if (Math.abs(aligned.current.sleepiness - 0.20) >= 0.20) {
-          await writeFileAtomic(vitalsPath, `${JSON.stringify({ format: 1, vitals: aligned }, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+          await writeVitals(vitalsPath, aligned)
           return aligned
         }
       }
       return existing
     }
     const initial = createCircadianVitals(initializeAt, schedule)
-    await writeFileAtomic(vitalsPath, `${JSON.stringify({ format: 1, vitals: initial }, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+    await writeVitals(vitalsPath, initial)
     return initial
   })
   return { life, body, record, learningHighlights, mood, vitals }
@@ -704,7 +705,7 @@ export function initializeLegacyPersonaFile(
     if (backup === undefined) await writeFileAtomic(backupPath, original, { mode: 0o600, dirMode: 0o700 })
     signal?.throwIfAborted()
     const document = object(JSON.parse(original.toString('utf8')))
-    await writeFileAtomic(path, `${JSON.stringify({ ...document, persona: initial }, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+    await writeUtf8IfChanged(path, `${JSON.stringify({ ...document, persona: initial }, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
     return initial
   }, lockOption(signal))
 }
@@ -724,7 +725,7 @@ export function saveBaselineRecord(personaPath: string, signal?: AbortSignal): P
     checkBase(current)
     const baseline: PersonaBaseline = { name: current.name, description: current.description, style: structuredClone(current.style) }
     signal?.throwIfAborted()
-    await writeFileAtomic(baselinePath, `${JSON.stringify({ format: 1, baseline }, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+    await writeUtf8IfChanged(baselinePath, `${JSON.stringify({ format: 1, baseline }, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
   }, lockOption(signal))
 }
 
@@ -788,7 +789,7 @@ export function commitMoodRecord(input: {
     assertBudget(next)
     signal?.throwIfAborted()
     checkLive?.()
-    await writeFileAtomic(path, `${JSON.stringify({ format: 1, mood: next }, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+    await writeMood(path, next)
     return { mood: next, eventNo }
   }, lockOption(signal))
 }
@@ -837,7 +838,7 @@ export async function commitVitalsRecord(input: {
     assertBudget(stored, now)
     signal?.throwIfAborted()
     checkLive?.()
-    await writeFileAtomic(path, `${JSON.stringify({ format: 1, vitals: stored }, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+    await writeVitals(path, stored)
     if (change.event === 'ate') meal = { beforeHunger: settled.current.hunger, current: stored.current, now }
   }, lockOption(signal))
   return { vitals: stored, eventNo, meal }

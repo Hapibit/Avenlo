@@ -12,6 +12,9 @@ import { YIELD_ROW_BATCH, yieldToEventLoop, type NumberedLine } from './parsers-
 /** Maximum cumulative uncompressed XML byte budget allowed when inflating an Office (`.docx`/`.pptx`/`.xlsx`) archive. */
 export const MAX_OFFICE_UNCOMPRESSED_BYTES = 32 * 1024 * 1024
 
+/** Maximum XML element nesting depth allowed when walking OOXML parts. */
+export const MAX_OFFICE_XML_DEPTH = 64
+
 const MAX_ARCHIVE_INFLATED_BYTES = MAX_OFFICE_UNCOMPRESSED_BYTES
 
 const XML_REFERENCES = new Map([
@@ -65,9 +68,32 @@ function isOrderedNodeArray(value: unknown): value is readonly OrderedXmlNode[] 
   return Array.isArray(value)
 }
 
+function assertOfficeXmlDepth(roots: readonly OrderedXmlNode[], maxDepth: number): void {
+  const stack: Array<{ readonly nodes: readonly OrderedXmlNode[]; readonly depth: number }> = [
+    { nodes: roots, depth: 0 },
+  ]
+  while (stack.length > 0) {
+    const frame = stack.pop()
+    if (frame === undefined) continue
+    if (frame.depth > maxDepth) {
+      throw new Error(`Office XML 嵌套深度超出安全上限（上限 ${String(maxDepth)} 层）`)
+    }
+    for (const node of frame.nodes) {
+      for (const [key, value] of Object.entries(node)) {
+        if (key === ':@' || key === '#text') continue
+        if (isOrderedNodeArray(value)) {
+          stack.push({ nodes: value, depth: frame.depth + 1 })
+        }
+      }
+    }
+  }
+}
+
 function parseOrderedXml(xmlText: string): readonly OrderedXmlNode[] {
   const parsed: unknown = orderedXmlParser.parse(xmlText)
-  return isOrderedNodeArray(parsed) ? parsed : []
+  if (!isOrderedNodeArray(parsed)) return []
+  assertOfficeXmlDepth(parsed, MAX_OFFICE_XML_DEPTH)
+  return parsed
 }
 
 function nodeAttributes(node: OrderedXmlNode): Readonly<Record<string, string>> | undefined {
@@ -459,14 +485,18 @@ export async function extractDocxLines(bytes: Uint8Array, signal?: AbortSignal):
   const walkNodes = async (
     nodes: readonly OrderedXmlNode[],
     tableContext?: { header?: string },
+    depth: number = 0,
   ): Promise<void> => {
+    if (depth > MAX_OFFICE_XML_DEPTH) {
+      throw new Error(`Office XML 嵌套深度超出安全上限（上限 ${String(MAX_OFFICE_XML_DEPTH)} 层）`)
+    }
     for (const node of nodes) {
       signal?.throwIfAborted()
       for (const [key, value] of Object.entries(node)) {
         if (key === ':@' || key === '#text') continue
         const local = localTagName(key)
         if (local === 'tbl' && isOrderedNodeArray(value)) {
-          await walkNodes(value, {})
+          await walkNodes(value, {}, depth + 1)
         } else if (local === 'tr' && isOrderedNodeArray(value)) {
           const text = extractOfficeTableRow(value)
           if (text !== '') {
@@ -514,7 +544,7 @@ export async function extractDocxLines(bytes: Uint8Array, signal?: AbortSignal):
             signal?.throwIfAborted()
           }
         } else if (isOrderedNodeArray(value)) {
-          await walkNodes(value, tableContext)
+          await walkNodes(value, tableContext, depth + 1)
         }
       }
     }
@@ -1029,4 +1059,40 @@ export async function extractScopedXlsxLines(
     throw new Error(`knowledge: XLSX 工作表不存在（请求 "${requestedSheet}"）：${relativePath}${available.length === 0 ? '' : `；可用工作表：${available.join('、')}`}`)
   }
   return { lines: scoped, sheet: requestedSheet }
+}
+
+/**
+ * Extract ordered worksheet names from an `.xlsx` archive without inflating large worksheet cell XML bodies.
+ * @param bytes - Raw `.xlsx` ZIP archive bytes.
+ * @param signal - Optional cancellation signal interrupting archive inspection.
+ * @returns Ordered worksheet names matching workbook declaration order.
+ */
+export async function extractXlsxSheetNames(
+  bytes: Uint8Array,
+  signal?: AbortSignal,
+): Promise<readonly string[]> {
+  signal?.throwIfAborted()
+  const archive = unzipOfficeXmlArchive(
+    bytes,
+    name => name === 'xl/workbook.xml',
+    MAX_ARCHIVE_INFLATED_BYTES,
+    signal,
+  )
+  const workbookBytes = archive['xl/workbook.xml']
+  if (workbookBytes !== undefined) {
+    const declared = parseWorkbookSheets(strFromU8(workbookBytes))
+    if (declared.length > 0) {
+      return declared.map((sheet, idx) => sheet.name ?? `Sheet${idx + 1}`)
+    }
+  }
+  const lines = await extractXlsxLines(bytes, signal)
+  const seen = new Set<string>()
+  const sheets: string[] = []
+  for (const line of lines) {
+    if (line.section !== undefined && !seen.has(line.section)) {
+      seen.add(line.section)
+      sheets.push(line.section)
+    }
+  }
+  return sheets
 }

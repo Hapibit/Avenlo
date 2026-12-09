@@ -11,12 +11,13 @@ import { withFileLock } from '@deepseek-ai/dsh-atomic-write'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { buildSnippet } from './bm25.ts'
 import {
-  MAX_PDF_INDEX_PAGES, MAX_PDF_PAGE_CHARS, MAX_PDF_TEXT_BYTES, yieldToEventLoop,
+  extractDocumentOutline, MAX_PDF_INDEX_PAGES, MAX_PDF_PAGE_CHARS, MAX_PDF_TEXT_BYTES, yieldToEventLoop,
 } from './parsers.ts'
 import type { detectKnowledgeFormat, DocumentSliceRequest, parseDocumentBytes, readDocumentSlice } from './parsers.ts'
 import type {
   CommittedKnowledgeSnapshot, publishKnowledgeSnapshot, readCommittedSnapshot, SqliteKnowledgeHit,
 } from './codfish/index.ts'
+import { QueryEmbeddingCache } from './embedding-cache.ts'
 import { isKnowledgeVector } from './local-embedding.ts'
 import type { KnowledgeEmbeddingProvider } from './local-embedding.ts'
 import { BoundedWorkspaceStores, MAX_WORKSPACE_STORES } from './store-lru.ts'
@@ -31,6 +32,7 @@ import type {
   KnowledgeIndexedFile,
   KnowledgeIndexDocument,
   KnowledgeOcrPage,
+  KnowledgeOutlineResult,
   KnowledgeOversizedFiles,
   KnowledgePdfOcr,
   KnowledgeReadResult,
@@ -465,6 +467,8 @@ export class WorkspaceKnowledgeStore {
   private readonly maxFileBytes: number
   private readonly chunkTargetChars: number
   private readonly maxIndexedFiles: number
+  private readonly queryEmbeddingCache = new QueryEmbeddingCache()
+  private lastQueryEmbeddingModelKey: string | undefined
 
   /**
    * @param workspaceRoot - Canonicalized absolute path of the workspace directory.
@@ -566,6 +570,8 @@ export class WorkspaceKnowledgeStore {
       for (const notify of this.statusListeners) notify()
       this.statusListeners.clear()
       this.cachedIndex = null
+      this.queryEmbeddingCache.clear()
+      this.lastQueryEmbeddingModelKey = undefined
       await this.mutationQueue
       await this.drainActiveOps()
       await this.backend.closeIndex?.(this.sqliteIndexPath)
@@ -1379,6 +1385,11 @@ export class WorkspaceKnowledgeStore {
     const generation = indexState.snapshot.generation
     let queryVector: readonly number[] | undefined
     const embedding = this.currentEmbedding()
+    const activeModelKey = embedding?.modelKey
+    if (activeModelKey !== this.lastQueryEmbeddingModelKey) {
+      this.queryEmbeddingCache.clear()
+      this.lastQueryEmbeddingModelKey = activeModelKey
+    }
     const cloud = embedding?.documentScope === 'knowledge-directory'
     const hasCloudSources = cloud && Object.entries(indexState.doc.files).some(([path, file]) =>
       file.status === 'indexed' && isKnowledgeOriginal(path)
@@ -1388,8 +1399,16 @@ export class WorkspaceKnowledgeStore {
     if (embedding !== undefined && embedding.modelKey === indexState.doc.embeddingModel && (!cloud || hasCloudSources)) {
       try {
         if (cloud) await options.validateWorkspace?.()
-        const [candidate] = await embedding.embed([query], signal)
-        if (isKnowledgeVector(candidate)) queryVector = candidate
+        const cached = await this.queryEmbeddingCache.getOrFetch(
+          embedding.modelKey,
+          query,
+          async (fetchSignal) => {
+            const [candidate] = await embedding.embed([query], fetchSignal)
+            return isKnowledgeVector(candidate) ? candidate : undefined
+          },
+          signal,
+        )
+        if (cached !== undefined) queryVector = cached
       } catch {
         signal?.throwIfAborted()
         bailianEmbeddingFailed ||= cloud
@@ -1539,6 +1558,46 @@ export class WorkspaceKnowledgeStore {
       ...(extracted.endLine === undefined ? {} : { endLine: extracted.endLine }),
       content: extracted.content,
     }
+  }
+
+  /**
+   * Extract a bounded structural outline for a workspace file after enforcing workspace path and symlink boundaries.
+   * @param candidatePath - Workspace-relative file path supplied to `avenlo_kb_outline`.
+   * @param _options - Reserved optional selector for compatibility with multi-library backends.
+   * @param signal - Optional cancellation signal.
+   * @returns Bounded outline entries with page, line-range, or worksheet coordinates.
+   */
+  async outline(
+    candidatePath: string,
+    _options?: { readonly libraryId?: string },
+    signal?: AbortSignal,
+  ): Promise<KnowledgeOutlineResult> {
+    signal?.throwIfAborted()
+    const confined = resolveInsideWorkspace(this.workspaceRoot, candidatePath)
+    if (confined.relativePath.length === 0) {
+      throw new Error('knowledge: avenlo_kb_outline 需要指定具体文档路径，不能读取工作区根目录。')
+    }
+    await assertRealpathInsideWorkspace(this.workspaceRoot, confined.absolutePath)
+
+    let info: Stats
+    try {
+      info = await stat(confined.absolutePath)
+    } catch (error: unknown) {
+      if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') {
+        throw new Error(`knowledge: 工作区文档不存在：${confined.relativePath}`)
+      }
+      throw error
+    }
+    if (!info.isFile()) {
+      throw new Error(`knowledge: 目标路径不是普通文件：${confined.relativePath}`)
+    }
+    if (info.size > this.maxFileBytes) {
+      throw new Error(`knowledge: 文档超过大小上限（${this.maxFileBytes} 字节），拒绝读取目录：${confined.relativePath}`)
+    }
+
+    const bytes = await readFile(confined.absolutePath)
+    signal?.throwIfAborted()
+    return extractDocumentOutline(confined.relativePath, bytes, signal)
   }
 }
 

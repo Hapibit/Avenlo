@@ -1,9 +1,9 @@
 import type { DocumentSliceRequest } from './parsers.ts'
 import type { KnowledgeSearchOptions, KnowledgeSyncOptions } from './store.ts'
 import type {
-  KnowledgeFileFormat, KnowledgeFilePage, KnowledgeLibrarySummary, KnowledgeReadResult, KnowledgeSearchResponse,
-  KnowledgeStatus, KnowledgeSyncSummary, KnowledgeUploadReceipt, RagflowKnowledgeReadResult, RagflowSource,
-  WorkspaceLibraryBinding,
+  KnowledgeFileFormat, KnowledgeFilePage, KnowledgeLibrarySummary, KnowledgeOutlineResult, KnowledgeReadResult,
+  KnowledgeSearchResponse, KnowledgeStatus, KnowledgeSyncSummary, KnowledgeUploadReceipt, RagflowKnowledgeReadResult,
+  RagflowSource, WorkspaceLibraryBinding,
 } from './types.ts'
 import type { WorkspaceKnowledgeUpload } from './upload.ts'
 
@@ -31,6 +31,12 @@ export interface WorkspaceKnowledgeAccess {
     slice?: DocumentSliceRequest & { readonly expectedSha256?: string; readonly expectedRevisionId?: string; readonly libraryId?: string },
     signal?: AbortSignal,
   ): Promise<KnowledgeReadResult>
+  /** Extract a bounded structural outline (PDF TOC, Markdown headings, slides, or worksheets) for a document. */
+  outline?(
+    path: string,
+    options?: { readonly libraryId?: string },
+    signal?: AbortSignal,
+  ): Promise<KnowledgeOutlineResult>
   readCitation?(source: RagflowSource, signal: AbortSignal, validate: () => Promise<void>): Promise<RagflowKnowledgeReadResult>
   /** Release any background workers or listeners held for this workspace. */
   close?(): Promise<void> | void

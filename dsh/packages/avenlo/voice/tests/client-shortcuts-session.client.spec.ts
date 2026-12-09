@@ -282,20 +282,20 @@ describe('voice client shortcuts and session resolution', () => {
     await Promise.all([dialA, dialB])
   })
 
-  it('mutes with Space on the focused call chip without taking keys from the editor or action buttons', () => {
+  it('does not hijack Space on the hangup trigger to mute, preserving native button activation across controls', () => {
     mounted = mountClient()
     window.history.replaceState(null, '', '/sessions/call-a')
     const active = markActive(mounted.control, 'call-a')
     const mute = vi.spyOn(active.session, 'toggleMute').mockImplementation(() => {})
     document.body.innerHTML = '<div data-live-voice-chip><button data-live-voice-trigger="call-a"></button>'
-      + '<button data-action></button></div><textarea></textarea>'
-    for (const selector of ['[data-action]', 'textarea', '[data-live-voice-trigger]']) {
+      + '<button data-live-voice-mute="call-a"></button><button data-action></button></div><textarea></textarea>'
+    for (const selector of ['[data-action]', 'textarea', '[data-live-voice-trigger]', '[data-live-voice-mute]']) {
       const target = document.querySelector<HTMLElement>(selector)
       target?.focus()
       const event = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true })
       target?.dispatchEvent(event)
-      expect(event.defaultPrevented).toBe(selector === '[data-live-voice-trigger]')
+      expect(event.defaultPrevented).toBe(false)
     }
-    expect(mute).toHaveBeenCalledOnce()
+    expect(mute).not.toHaveBeenCalled()
   })
 })

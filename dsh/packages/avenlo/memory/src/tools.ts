@@ -1,15 +1,15 @@
 /** 模型工具只操作所属 Session 的真实来源；批准结果由 Host 问答接收。 */
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types'
 import { memoryId } from './durable.ts'
 import type { MemoryStore } from './store.ts'
 import type { MemoryHost } from './approval.ts'
-import type { MemoryDomain, MemoryId, MemoryKind, MemoryMastery, MemoryProposal, MemoryRecallStrategy, MemoryScope, MemorySource, MemoryWriteResult } from './types.ts'
+import type { MemoryDomain, MemoryId, MemoryMastery, MemoryProposal, MemoryRecallStrategy, MemoryScope, MemorySource, MemoryWriteResult } from './types.ts'
 import { MEMORY_DOMAINS, MEMORY_KINDS, MEMORY_MASTERIES } from './types.ts'
 import { rerankRecallCandidates } from './llm-index.ts'
 import { inferMemoryMetadata, PROMISE_DEFAULT_TTL_MS } from './confirmation-policy.ts'
-import { defaultScope, defaultScopeKind, isExplicitPromiseText, isTemporaryMemory, needsSensitiveConfirmation, refuseSecrets } from './evolution.ts'
+import { defaultScope, defaultScopeKind, isExplicitPromiseText, isTemporaryMemory, needsSensitiveConfirmation, refuseSecrets, sameFact, visible } from './evolution.ts'
 import { hasSameLanguageZeroOverlap, isKnowledgeBaseDuplicateText, isRelatedReplacementTarget, matchesWrite, matchesForget, matchesMerge, matchesReplacement, passesSemanticSafetyGate, refuseDeniedWrite } from './authority.ts'
 import { memoryView } from './workspace.ts'
 import { isLiveNonSubagentRoot } from './subagent-bridge.ts'
@@ -67,7 +67,59 @@ declare module '@deepseek-ai/cordis' {
        */
       isVerifiedPetMessage?(sessionId: string, messageId: string, requestId?: string): boolean
     }
+    /** 可选双路由工具延迟加载注册服务（存在时按核心 eager / 辅助 deferred 分流登记）。 */
+    avenloToolDeferral?: {
+      registerAgentTool(
+        agent: Agent,
+        definition: ToolDefinition,
+        options?: {
+          readonly category?: string
+          readonly keywords?: readonly string[]
+          readonly eager?: boolean
+        },
+      ): () => void
+    }
   }
+}
+
+/** 记忆根会话核心立即可见工具集合（当 `avenloToolDeferral` 存在时以 `eager: true` 注册）。 */
+const CORE_EAGER_MEMORY_TOOLS: ReadonlySet<string> = new Set([
+  'avenlo_memory_search',
+  'avenlo_memory_remember',
+  'avenlo_memory_correct',
+  'avenlo_memory_index',
+])
+
+const DEFERRED_MEMORY_TOOL_KEYWORDS: Readonly<Record<string, readonly string[]>> = {
+  avenlo_memory_draft: ['memory', 'draft', 'cautious', '草稿', '暂存'],
+  avenlo_memory_review: ['memory', 'review', 'approve', 'reject', 'draft', '审批', '批准', '草稿'],
+  avenlo_memory_forget: ['memory', 'forget', 'delete', 'remove', '遗忘', '忘记', '删除'],
+  avenlo_recent_note: ['memory', 'recent', 'note', 'summary', '近期', '要点', '笔记'],
+  avenlo_memory_study_review: ['memory', 'study', 'fsrs', 'review', '学习', '复习', '复测', '错题'],
+}
+
+/**
+ * 将单个记忆工具登记到当前根 Agent：当宿主存在 `avenloToolDeferral` 服务时走双路由延迟注册，
+ * 否则沿用原 `agent.ctx.tools.register(definition)` 以保证零回归兼容。
+ * @param agent - 登记时的确切 live 根 Agent。
+ * @param definition - 待登记的工具定义。
+ * @param options - 延迟加载路由选项（分类、关键词与是否立即可见）。
+ * @returns 幂等的工具注销函数。
+ */
+export function registerMemoryToolWithDeferral(
+  agent: Agent,
+  definition: ToolDefinition,
+  options: {
+    readonly category: string
+    readonly keywords?: readonly string[]
+    readonly eager?: boolean
+  },
+): () => void {
+  const deferral = agent.ctx.get('avenloToolDeferral')
+  if (deferral !== undefined) {
+    return deferral.registerAgentTool(agent, definition, options)
+  }
+  return agent.ctx.tools.register(definition)
 }
 
 const output = {
@@ -96,6 +148,20 @@ const searchOutput = {
       text: { type: 'string', required: true },
       useCount: { type: 'integer', required: true },
       lastUsedAt: { type: 'string', required: true },
+    } } },
+  } },
+} as const
+const indexOutput = {
+  ...output,
+  schema: { ...output.schema, properties: { ...output.schema.properties,
+    activeCount: { type: 'integer', required: true },
+    bucketCount: { type: 'integer', required: true },
+    buckets: { type: 'array', required: true, items: { type: 'object', additionalProperties: false, properties: {
+      bucket: { type: 'string', required: true },
+      domain: { type: 'string', enum: ['daily', 'project', 'study'], required: true },
+      count: { type: 'integer', required: true },
+      coreCount: { type: 'integer', required: true },
+      hint: { type: 'string', required: true },
     } } },
   } },
 } as const
@@ -262,6 +328,51 @@ export function registerMemoryTools(
   }
   const definitions = [
     defineTool({
+      name: 'avenlo_memory_index',
+      planAccess: 'read',
+      isConcurrencySafe: () => true,
+      timeoutMs: 10_000,
+      description: '零模型消耗浏览当前会话可见长期记忆的第三层结构化主题目录（按 domain/topic 聚合的桶列表、条数与关键词提示）及高层健康计数，便于在发起定向 avenlo_memory_search 检索前先了解长期记忆已覆盖的主题。',
+      parameters: {
+        domain: { type: 'string', enum: [...MEMORY_DOMAINS], description: '可选业务域过滤：daily / project / study。' },
+      },
+      output: indexOutput,
+      async execute(args, exec) {
+        const signal = control(exec.agent, exec.signal)
+        await store.syncIfStaleOnDisk({ readOnly: true }).catch(() => false)
+        signal.throwIfAborted()
+        const view = memoryView(agent.ctx, agent.session.id)
+        const report = store.inspectHealth(view)
+        const filtered = args.domain === undefined
+          ? report.topicBuckets
+          : report.topicBuckets.filter(bucket => bucket.domain === args.domain)
+        const buckets = filtered.map(({ bucket, domain, count, coreCount, hint }) => ({
+          bucket,
+          domain,
+          count,
+          coreCount,
+          hint,
+        }))
+        const activeCount = report.summary.activeCount
+        const bucketCount = buckets.length
+        return {
+          result: JSON.stringify({
+            activeCount,
+            bucketCount,
+            health: {
+              score: report.score,
+              grade: report.grade,
+              summary: report.summary,
+            },
+            buckets,
+          }),
+          activeCount,
+          bucketCount,
+          buckets,
+        }
+      },
+    }),
+    defineTool({
       name: 'avenlo_memory_search',
       planAccess: 'read',
       isConcurrencySafe: () => true,
@@ -273,13 +384,16 @@ export function registerMemoryTools(
         domain: { type: 'string', enum: [...MEMORY_DOMAINS], description: '可选业务域过滤：daily / project / study。' },
         topic: { type: 'string', description: '可选学科或模块主题过滤。' },
         cross_workspace: { type: 'boolean', description: '是否显式按需检索其他工作区非私密参考记忆（默认 false；返回项带非约束围栏，绝不自动覆盖当前工作区约定）。' },
-        limit: { type: 'integer', description: '最多返回数量，1–20，默认 5；执行器检查上限。' },
+        limit: { type: 'integer', description: '最多返回数量，1–20，默认 5。' },
       }, output: searchOutput,
       async execute(args, exec) {
         const signal = control(exec.agent, exec.signal)
         const readOnly = agent.ctx.tools.isReadOnly(exec)
         const view = memoryView(agent.ctx, agent.session.id)
         const requestedLimit = args.limit ?? 5
+        if (!Number.isInteger(requestedLimit) || requestedLimit < 1 || requestedLimit > 20) {
+          throw new Error('memory: limit 必须为 1 到 20 之间的整数。')
+        }
         const recallStrategy = recallOptions?.getRecallStrategy?.() ?? 'lexical'
         const hasSecondaryFilter = args.domain !== undefined
           || (typeof args.topic === 'string' && args.topic.trim().length > 0)
@@ -318,7 +432,11 @@ export function registerMemoryTools(
               ? { isScopeAuthorized: resolvedEmb.isScopeAuthorized }
               : {}),
             signal,
-          }).catch(() => ({ records: filteredRecords, rerankedBy: 'none' as const }))
+          }).catch((error: unknown) => {
+            signal.throwIfAborted()
+            void error
+            return { records: filteredRecords, rerankedBy: 'none' as const }
+          })
           filteredRecords = reranked.records
         }
         if (!readOnly && hasSecondaryFilter && filteredRecords.length > 0) {
@@ -329,7 +447,7 @@ export function registerMemoryTools(
           query: args.query,
           hitCount: filteredRecords.length,
           readOnly,
-          ...(args.domain === undefined ? {} : { domain: args.domain as MemoryDomain }),
+          ...(args.domain === undefined ? {} : { domain: args.domain }),
           recordIds: filteredRecords.map(r => r.id),
         })
         const crossWorkspaceReferences = args.cross_workspace === true
@@ -433,7 +551,15 @@ export function registerMemoryTools(
         const inferredKind = defaultScopeKind(evidence.text, args.expires_at)
         let scope: MemoryScope
         if (args.scope === undefined) {
-          scope = defaultScope(evidence.text, view, args.expires_at)
+          // 省略 scope 且命中同槽旧卡时默认继承旧卡作用域（避免无故从 session/workspace 静默升为 global 触发拦截）。
+          const matchedSlotCard = old ?? (
+            args.merge === undefined
+              ? store.listApproved(view).find(row => row.category === args.category && sameFact(args.text, row))
+              : undefined
+          )
+          scope = matchedSlotCard !== undefined && visible(matchedSlotCard.scope, view) && args.expires_at === undefined
+            ? matchedSlotCard.scope
+            : defaultScope(evidence.text, view, args.expires_at)
         } else if (args.scope === 'workspace') {
           if (view.workspaceId === undefined) throw new Error('memory: 官方工作区未就绪或当前会话未加入工作区。下一步建议：请将 scope 改为 session 或 global，或省略 scope 由系统自动判定后重试。')
           scope = { kind: 'workspace', workspaceId: view.workspaceId }
@@ -455,14 +581,14 @@ export function registerMemoryTools(
           category: args.category,
           scopeKind: scope.kind,
           detail: args.detail,
-          ...(args.domain === undefined ? {} : { domain: args.domain as MemoryDomain }),
-          ...(args.kind === undefined ? {} : { kind: args.kind as MemoryKind }),
+          ...(args.domain === undefined ? {} : { domain: args.domain }),
+          ...(args.kind === undefined ? {} : { kind: args.kind }),
           ...(args.topic === undefined ? {} : { topic: args.topic }),
         })
         // 防范 Foresight Bias：模型工具绝不允许直接将学习域记忆标为 `mastered` 跳过 FSRS-6 跨间隔复测。
         const safeMastery: MemoryMastery | undefined = args.mastery === undefined
           ? undefined
-          : (prelimMeta.domain === 'study' && args.mastery === 'mastered' ? 'reviewing' : args.mastery as MemoryMastery)
+          : (prelimMeta.domain === 'study' && args.mastery === 'mastered' ? 'reviewing' : args.mastery)
         const inferredMeta = safeMastery === undefined
           ? prelimMeta
           : { ...prelimMeta, mastery: safeMastery }
@@ -597,7 +723,10 @@ export function registerMemoryTools(
         if ((args.memory_ids ?? []).some(id => store.get(memoryId(id), view) === undefined)) throw new Error('memory: 要点引用无效或不可见。')
         const source = evidence.source
         const decision = await host.retainRecent({
-          text: args.text, source, sharing: args.sharing,
+          text: args.text,
+          source,
+          sharing: args.sharing,
+          ...(args.sharing === 'shared' && view.workspaceId !== undefined ? { workspaceId: view.workspaceId } : {}),
           ...args.memory_ids === undefined ? {} : { memoryIds: args.memory_ids.map(memoryId) },
         }, {
           agent,
@@ -647,6 +776,12 @@ export function registerMemoryTools(
       },
     }),
   ]
-  const disposers = definitions.map(definition => agent.ctx.tools.register(definition))
+  const disposers = definitions.map((definition) => {
+    if (CORE_EAGER_MEMORY_TOOLS.has(definition.name)) {
+      return registerMemoryToolWithDeferral(agent, definition, { eager: true, category: 'memory' })
+    }
+    const keywords = DEFERRED_MEMORY_TOOL_KEYWORDS[definition.name] ?? ['memory', definition.name]
+    return registerMemoryToolWithDeferral(agent, definition, { category: 'memory', keywords })
+  })
   return () => { for (const dispose of disposers) dispose() }
 }

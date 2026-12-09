@@ -13,6 +13,7 @@ import {
   type LiveClientErrorCode,
   type LiveConnectionCode,
   type LiveFailureKind,
+  type VoiceProviderKind,
 } from '../kinds.js'
 import type { LiveServerEvent } from '../protocol.js'
 import type { LiveVoice } from '../voices.js'
@@ -29,7 +30,7 @@ export interface LiveStatus {
   ready: boolean
   silent?: boolean
   provider?: {
-    kind: 'aliyun'
+    kind: VoiceProviderKind
     ready: boolean
     voiceId?: string
     error?: string

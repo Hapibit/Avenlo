@@ -3,7 +3,7 @@ import type { WorkspaceKnowledgeAccessManager } from './access.ts'
 import { disposeAllKnowledgeWorkers } from './codfish/index.ts'
 import { configuredKnowledgeServices, knowledgeConfig } from './host.ts'
 import type { Config as KnowledgeConfig } from './host.ts'
-import { createLocalPdfOcr } from './local-pdf-ocr.ts'
+import { createLocalPdfOcr, disposeLocalPdfOcrHost } from './local-pdf-ocr.ts'
 import { registerWorkspaceKnowledge } from './mount.ts'
 import { createRagliteLibraryManager, ragliteConsentScope } from './raglite/multi-access.ts'
 import { createNodeRagliteEngine, RagliteWorkspaceStore } from './raglite/store.ts'
@@ -78,6 +78,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     libraryBackend.clearWorkspaceViews()
     await stores.closeAll()
     await disposeAllKnowledgeWorkers()
+    await disposeLocalPdfOcrHost()
   })
   await registerWorkspaceKnowledge(ctx, manager, lifetime.signal, 'raglite', services.localPdfOcrStatus)
 }

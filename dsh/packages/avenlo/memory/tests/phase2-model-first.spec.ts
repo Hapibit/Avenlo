@@ -64,7 +64,8 @@ describe('Phase 2 model-first indexing, vector pre-warming & remote embedding', 
     const dir = await makeTempDir()
     let fetchCalls: string[][] = []
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
-      const body = JSON.parse(String(init?.body ?? '{}')) as { input: string[] }
+      const rawBody = typeof init?.body === 'string' ? init.body : '{}'
+      const body = JSON.parse(rawBody) as { input: string[] }
       fetchCalls.push(body.input)
       return new Response(JSON.stringify({
         data: body.input.map((text, index) => ({

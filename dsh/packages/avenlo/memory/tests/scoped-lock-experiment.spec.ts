@@ -5,6 +5,7 @@ import { expect, it } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { withFileLock } from '@deepseek-ai/dsh-atomic-write'
 import { MemoryStore } from '../src/store.ts'
+import { closeRuntimeDb } from '../src/runtime-db.ts'
 
 async function fixture() {
   const directory = await mkdtemp(join(tmpdir(), 'avenlo-lock-experiment-'))
@@ -13,6 +14,9 @@ async function fixture() {
   const draft = await owner.propose({ category: 'user_fact', text: '合成记忆', source, scope: { kind: 'global' } })
   await owner.completeReview(owner.createReview(draft.id), { approve: [draft.id], reject: [] })
   return { directory, owner, other, draft, cleanup: async () => {
+    owner.close()
+    other.close()
+    closeRuntimeDb(directory)
     if (!resolve(directory).startsWith(resolve(tmpdir()) + sep + 'avenlo-lock-experiment-')) throw new Error('unsafe cleanup')
     await rm(directory, { recursive: true, force: true })
   } }

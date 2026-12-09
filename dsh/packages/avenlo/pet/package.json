@@ -1,7 +1,7 @@
 {
   "name": "@deepseek-ai/dsh-avenlo-pet",
   "version": "0.2.1-rc.5",
-  "description": "Avenlo session-bound desktop pet settings, actions and confirmed appearance growth",
+  "description": "Avenlo session-bound desktop pet with reversible file organizer, desktop watcher, proactive/flow-break/inner-state schedulers, personal todos, whispers, and appearance growth",
   "type": "module",
   "license": "MIT",
   "publishConfig": {
@@ -9,8 +9,8 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/deepseek-ai/deepseek-harness.git",
-    "directory": "packages/avenlo/pet"
+    "url": "git+https://github.com/Hapibit/Avenlo.git",
+    "directory": "dsh/packages/avenlo/pet"
   },
   "main": "lib/index.js",
   "types": "lib/types/index.d.ts",

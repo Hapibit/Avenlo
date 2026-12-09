@@ -3,6 +3,7 @@ import { promisify } from 'node:util'
 
 const execute = promisify(execFile)
 export const MICROPHONE_SETTINGS = 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone'
+export const WINDOWS_MICROPHONE_SETTINGS = 'ms-settings:privacy-microphone'
 export type HostMicrophone = 'missing-audio-entitlement' | 'unknown'
 
 // Inspect only the App containing this Host; no arbitrary paths supplied by a client.
@@ -31,8 +32,15 @@ async function inspect(): Promise<HostMicrophone> {
   } catch { return 'unknown' }
 }
 export async function openMicrophoneSettings(): Promise<void> {
+  if (process.platform === 'win32') {
+    await execute('cmd.exe', ['/d', '/c', 'start', '', WINDOWS_MICROPHONE_SETTINGS], {
+      timeout: 5000,
+      windowsHide: true,
+    })
+    return
+  }
   if (process.platform !== 'darwin' || !enclosingMacApp(process.execPath)) {
-    throw new Error('Microphone settings require the macOS desktop Host')
+    throw new Error('Microphone settings require the macOS or Windows desktop Host')
   }
   await execute('/usr/bin/open', [MICROPHONE_SETTINGS], { timeout: 5000 })
 }

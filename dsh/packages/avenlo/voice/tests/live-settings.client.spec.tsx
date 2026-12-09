@@ -51,7 +51,11 @@ it('shows failed Omni renames and removes a cloned voice only after confirmation
   })
   vi.stubGlobal('fetch', fakeFetch)
   render(<LiveVoiceSettings {...stubSettingsProps} />)
-  const rename = await screen.findByRole('textbox', { name: zh['settings.voice.renameVoice'] })
+  // Custom voice card hides inline <Input> until the user clicks Rename.
+  const renameBtn = await screen.findByRole('button', { name: zh['settings.voice.renameAction'] })
+  expect(screen.queryByRole('textbox', { name: zh['settings.voice.renameVoice'] })).toBeNull()
+  fireEvent.click(renameBtn)
+  const rename = screen.getByRole('textbox', { name: zh['settings.voice.renameVoice'] })
   fireEvent.change(rename, { target: { value: 'Renamed' } })
   fireEvent.blur(rename)
   expect(await screen.findByText('Name write failed')).toBeTruthy()
@@ -60,8 +64,10 @@ it('shows failed Omni renames and removes a cloned voice only after confirmation
   fireEvent.click(remove)
   const dialog = await screen.findByRole('dialog')
   expect(writes).toHaveLength(1)
-  fireEvent.click(within(dialog).getByRole('button', { name: zh['settings.voice.deleteVoice'] }))
-  await waitFor(() => { expect(screen.queryByRole('textbox', { name: zh['settings.voice.renameVoice'] })).toBeNull() })
+  const confirmDeleteBtn = within(dialog).getByRole('button', { name: zh['settings.voice.deleteVoice'] })
+  expect(confirmDeleteBtn.hasAttribute('data-danger-confirm')).toBe(true)
+  fireEvent.click(confirmDeleteBtn)
+  await waitFor(() => { expect(screen.queryByRole('button', { name: zh['settings.voice.renameAction'] })).toBeNull() })
   expect(writes[1]).toEqual({ customVoices: [] })
 })
 
@@ -328,6 +334,8 @@ it('shows TTS save feedback outside the collapsed drawer and renames/deletes cus
   fireEvent.click(within(ttsCard).getByRole('radio', { name: /元气小鱼/u }))
   await waitFor(() => { expect(currentSettings.ttsVoiceId).toBe('cosyvoice-v3-flash-fish01-abc') })
 
+  expect(within(ttsCard).queryByLabelText(zh['settings.voice.renameVoice'])).toBeNull()
+  fireEvent.click(within(ttsCard).getByRole('button', { name: zh['settings.voice.renameAction'] }))
   const renameInput = within(ttsCard).getByLabelText<HTMLInputElement>(zh['settings.voice.renameVoice'])
   fireEvent.change(renameInput, { target: { value: '新小鱼' } })
   fireEvent.blur(renameInput)
@@ -424,6 +432,7 @@ it('serializes custom voice writes so blur rename never swallows delete, drops s
   // Blur rename immediately followed by clicking delete must serialize both PUTs without swallowing delete.
   const ttsCard = document.querySelector<HTMLElement>('[data-voice-card="tts"]')
   if (!ttsCard) throw new Error('missing ttsCard')
+  fireEvent.click(within(ttsCard).getByRole('button', { name: zh['settings.voice.renameAction'] }))
   const rename = within(ttsCard).getByLabelText<HTMLInputElement>(zh['settings.voice.renameVoice'])
   const delBtn = within(ttsCard).getByRole('button', { name: zh['settings.voice.deleteVoice'] })
   fireEvent.change(rename, { target: { value: '改名后' } })
@@ -440,7 +449,7 @@ it('serializes custom voice writes so blur rename never swallows delete, drops s
   })))
   await waitFor(() => { expect(putBodies).toHaveLength(2) })
   expect(putBodies[1]).toEqual({ customVoices: [] })
-  await waitFor(() => { expect(within(ttsCard).queryByLabelText(zh['settings.voice.renameVoice'])).toBeNull() })
+  await waitFor(() => { expect(within(ttsCard).queryByRole('button', { name: zh['settings.voice.renameAction'] })).toBeNull() })
 
   // Stale selection response must be ignored when a newer voice selection completes first.
   const realtimeCard = document.querySelector<HTMLElement>('[data-voice-card="realtime"]')
@@ -597,7 +606,7 @@ it('confirms TTS custom voice deletion, commits inline rename on Enter while res
   const ttsCard = await waitFor(() => {
     const card = document.querySelector<HTMLElement>('[data-voice-card="tts"]')
     if (!card) throw new Error('missing ttsCard')
-    within(card).getByLabelText(zh['settings.voice.renameVoice'])
+    within(card).getByRole('button', { name: zh['settings.voice.renameAction'] })
     return card
   })
 
@@ -605,6 +614,8 @@ it('confirms TTS custom voice deletion, commits inline rename on Enter while res
   expect(screen.getByText(zh['settings.provider.keyConfiguredHint'].replace('{hint}', '9876'))).toBeTruthy()
 
   // 2. IME-composing Enter is ignored; committed Enter sends rename PUT without blur.
+  expect(within(ttsCard).queryByLabelText(zh['settings.voice.renameVoice'])).toBeNull()
+  fireEvent.click(within(ttsCard).getByRole('button', { name: zh['settings.voice.renameAction'] }))
   const renameInput = within(ttsCard).getByLabelText<HTMLInputElement>(zh['settings.voice.renameVoice'])
   fireEvent.compositionStart(renameInput)
   fireEvent.change(renameInput, { target: { value: '小晴新名' } })
@@ -957,4 +968,516 @@ it('supports WAI-ARIA roving tabIndex and arrow-key navigation in radiogroups wh
     expect(document.activeElement).toBe(approvedRadio)
     expect(approvedRadio.getAttribute('aria-checked')).toBe('true')
   })
+})
+
+it('switches to OpenAI-compatible / local provider, renders its fields, submits PUT cleanly, and clears saved key', async () => {
+  const puts: Array<Record<string, unknown>> = []
+  let serverSettings: Record<string, unknown> = {
+    ...settings,
+    aliyunHasKey: true,
+    openaiBaseUrl: '',
+    openaiAsrModel: 'whisper-1',
+    openaiTtsModel: 'tts-1',
+    openaiTtsVoice: 'alloy',
+    openaiHasKey: false,
+  }
+
+  vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init?: RequestInit) => {
+    if (init?.method === 'PUT') {
+      const body = JSON.parse(typeof init.body === 'string' ? init.body : '{}') as Record<string, unknown>
+      puts.push(body)
+      if (body.clearOpenaiApiKey === true) {
+        serverSettings = {
+          ...serverSettings,
+          openaiHasKey: false,
+          openaiKeyHint: undefined,
+          hasKey: false,
+          ready: true,
+        }
+      } else {
+        const hasNewKey = typeof body.openaiApiKey === 'string' && body.openaiApiKey.length > 0
+        serverSettings = {
+          ...serverSettings,
+          provider: body.provider ?? serverSettings.provider,
+          ...(typeof body.openaiBaseUrl === 'string' ? { openaiBaseUrl: body.openaiBaseUrl } : {}),
+          ...(typeof body.openaiAsrModel === 'string' ? { openaiAsrModel: body.openaiAsrModel } : {}),
+          ...(typeof body.openaiTtsModel === 'string' ? { openaiTtsModel: body.openaiTtsModel } : {}),
+          ...(typeof body.openaiTtsVoice === 'string' ? { openaiTtsVoice: body.openaiTtsVoice } : {}),
+          openaiHasKey: hasNewKey ? true : serverSettings.openaiHasKey,
+          ...(hasNewKey ? { openaiKeyHint: '9999' } : {}),
+          hasKey: hasNewKey ? true : serverSettings.hasKey,
+          ready: true,
+        }
+      }
+      return new Response(JSON.stringify(serverSettings))
+    }
+    return new Response(JSON.stringify(serverSettings))
+  }))
+
+  render(<LiveVoiceSettings {...stubSettingsProps} />)
+  const connectionCard = await waitFor(() => {
+    const card = document.querySelector<HTMLElement>('[data-voice-card="connection"]')
+    if (!card) throw new Error('missing connection card')
+    within(card).getByRole('tab', { name: zh['settings.provider.openaiCompatible'] })
+    return card
+  })
+
+  // Aliyun fields and Bailian voice sections are visible initially; switch to OpenAI-compatible / local voice.
+  expect(within(connectionCard).getByLabelText(zh['settings.tts.apiUrl'])).toBeTruthy()
+  expect(document.querySelector('[data-voice-card="tts"]')).not.toBeNull()
+  expect(document.querySelector('[data-voice-card="realtime"]')).not.toBeNull()
+  fireEvent.click(within(connectionCard).getByRole('tab', { name: zh['settings.provider.openaiCompatible'] }))
+  expect(document.querySelector('[data-voice-card="tts"]')).toBeNull()
+  expect(document.querySelector('[data-voice-card="realtime"]')).toBeNull()
+
+  const baseUrlInput = within(connectionCard).getByLabelText<HTMLInputElement>(zh['settings.openai.baseUrl'])
+  const keyInput = within(connectionCard).getByLabelText<HTMLInputElement>(zh['settings.openai.apiKey'])
+  const asrInput = within(connectionCard).getByLabelText<HTMLInputElement>(zh['settings.openai.asrModel'])
+  const ttsInput = within(connectionCard).getByLabelText<HTMLInputElement>(zh['settings.openai.ttsModel'])
+  const voiceInput = within(connectionCard).getByLabelText<HTMLInputElement>(zh['settings.openai.ttsVoice'])
+
+  expect(baseUrlInput.placeholder).toBe('http://127.0.0.1:8000/v1')
+  expect(keyInput.type).toBe('password')
+  expect(asrInput.value).toBe('whisper-1')
+  expect(ttsInput.value).toBe('tts-1')
+  expect(voiceInput.value).toBe('alloy')
+  expect(within(connectionCard).queryByLabelText(zh['settings.connection.workspace'])).toBeNull()
+
+  fireEvent.change(baseUrlInput, { target: { value: 'http://127.0.0.1:8000/v1' } })
+  expect(within(connectionCard).getByText(zh['settings.openai.localNoKey'])).toBeTruthy()
+
+  fireEvent.change(asrInput, { target: { value: 'whisper-large-v3' } })
+  fireEvent.change(ttsInput, { target: { value: 'kokoro' } })
+  fireEvent.change(voiceInput, { target: { value: 'af_heart' } })
+  fireEvent.change(keyInput, { target: { value: 'sk-openai-secret-9999' } })
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.connection.save'] }))
+
+  await waitFor(() => { expect(puts).toHaveLength(1) })
+  expect(puts[0]).toEqual({
+    provider: 'openai-compatible',
+    openaiBaseUrl: 'http://127.0.0.1:8000/v1',
+    openaiAsrModel: 'whisper-large-v3',
+    openaiTtsModel: 'kokoro',
+    openaiTtsVoice: 'af_heart',
+    openaiApiKey: 'sk-openai-secret-9999',
+  })
+  await waitFor(() => { expect(keyInput.value).toBe('') })
+  expect(document.body.textContent).not.toContain('sk-openai-secret-9999')
+  expect(within(connectionCard).getByText(zh['settings.provider.keyConfiguredHint'].replace('{hint}', '9999'))).toBeTruthy()
+
+  // Clear saved OpenAI key cleanly.
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.clearKey'] }))
+  await waitFor(() => { expect(puts).toHaveLength(2) })
+  expect(puts[1]).toEqual({ clearOpenaiApiKey: true })
+  expect(await within(connectionCard).findByText(zh['settings.openai.keyCleared'])).toBeTruthy()
+
+  // Switching back to Aliyun restores the Aliyun panel and Bailian voice sections intact.
+  fireEvent.click(within(connectionCard).getByRole('tab', { name: zh['settings.provider.aliyunShort'] }))
+  expect(within(connectionCard).getByLabelText(zh['settings.connection.workspace'])).toBeTruthy()
+  expect(document.querySelector('[data-voice-card="tts"]')).not.toBeNull()
+  expect(document.querySelector('[data-voice-card="realtime"]')).not.toBeNull()
+})
+
+it('tests OpenAI-compatible connection with draft overrides, plays audio WAV, shows latency badge, revokes ObjectURLs, and localizes errors', async () => {
+  const previewPosts: Array<Record<string, unknown>> = []
+  let previewMode: 'ok' | 'invalid-url' | 'api-key-required' | 'api-key-invalid' = 'ok'
+  let previewLatency = '128'
+  const serverSettings: Record<string, unknown> = {
+    ...settings,
+    provider: 'openai-compatible',
+    openaiBaseUrl: 'http://127.0.0.1:8000/v1',
+    openaiAsrModel: 'whisper-1',
+    openaiTtsModel: 'kokoro',
+    openaiTtsVoice: 'af_heart',
+    openaiHasKey: false,
+    ready: true,
+  }
+
+  vi.stubGlobal('fetch', vi.fn(async (url: unknown, init?: RequestInit) => {
+    const target = typeof url === 'string' ? url : ''
+    if (target.endsWith('/voices/preview') && init?.method === 'POST') {
+      const body = JSON.parse(typeof init.body === 'string' ? init.body : '{}') as Record<string, unknown>
+      previewPosts.push(body)
+      if (previewMode === 'invalid-url') {
+        return new Response(JSON.stringify({ error: 'INVALID_BASE_URL', code: 'INVALID_BASE_URL' }), {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (previewMode === 'api-key-required') {
+        return new Response(JSON.stringify({ error: 'API_KEY_REQUIRED', code: 'API_KEY_REQUIRED' }), {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (previewMode === 'api-key-invalid') {
+        return new Response(JSON.stringify({ error: 'API_KEY_INVALID', code: 'API_KEY_INVALID' }), {
+          status: 502,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(new Uint8Array([0x52, 0x49, 0x46, 0x46]), {
+        status: 200,
+        headers: {
+          'content-type': 'audio/wav',
+          'x-avenlo-voice-latency-ms': previewLatency,
+        },
+      })
+    }
+    return new Response(JSON.stringify(serverSettings))
+  }))
+
+  let objectUrlSeq = 0
+  const createdUrls: string[] = []
+  const revokedUrls: string[] = []
+  const createObjectURLSpy = vi.spyOn(URL, 'createObjectURL').mockImplementation(() => {
+    const next = `blob:voice-preview-${++objectUrlSeq}`
+    createdUrls.push(next)
+    return next
+  })
+  const revokeObjectURLSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation((url: string) => {
+    revokedUrls.push(url)
+  })
+  const audioInstances: Array<{ src: string; play: ReturnType<typeof vi.fn>; pause: ReturnType<typeof vi.fn> }> = []
+  class FakeAudio {
+    src: string
+    play = vi.fn(async () => {})
+    pause = vi.fn()
+    addEventListener = vi.fn()
+    constructor(src = '') {
+      this.src = src
+      audioInstances.push(this)
+    }
+  }
+  vi.stubGlobal('Audio', FakeAudio)
+
+  const view = render(<LiveVoiceSettings {...stubSettingsProps} />)
+  const connectionCard = await waitFor(() => {
+    const card = document.querySelector<HTMLElement>('[data-voice-card="connection"]')
+    if (!card) throw new Error('missing connection card')
+    within(card).getByRole('button', { name: zh['settings.openai.testPreview'] })
+    return card
+  })
+
+  // Edit draft fields (without saving) and click Test & Preview -> sends draft payload and plays WAV.
+  fireEvent.change(within(connectionCard).getByLabelText(zh['settings.openai.baseUrl']), {
+    target: { value: 'http://127.0.0.1:8880/v1' },
+  })
+  fireEvent.change(within(connectionCard).getByLabelText(zh['settings.openai.ttsModel']), {
+    target: { value: 'kokoro-v1' },
+  })
+  fireEvent.change(within(connectionCard).getByLabelText(zh['settings.openai.ttsVoice']), {
+    target: { value: 'zf_xiaobei' },
+  })
+
+  const testBtn = within(connectionCard).getByRole('button', { name: zh['settings.openai.testPreview'] })
+  fireEvent.click(testBtn)
+
+  await waitFor(() => { expect(previewPosts).toHaveLength(1) })
+  expect(previewPosts[0]).toEqual({
+    provider: 'openai-compatible',
+    baseUrl: 'http://127.0.0.1:8880/v1',
+    ttsModel: 'kokoro-v1',
+    ttsVoice: 'zf_xiaobei',
+  })
+  expect(await within(connectionCard).findByText(zh['settings.openai.testPreviewOk'].replace('{ms}', '128'))).toBeTruthy()
+  expect(createdUrls).toEqual(['blob:voice-preview-1'])
+  expect(audioInstances[0]?.src).toBe('blob:voice-preview-1')
+  expect(audioInstances[0]?.play).toHaveBeenCalledOnce()
+
+  // Typing a draft apiKey includes it in the preview POST and revokes the previous ObjectURL.
+  fireEvent.change(within(connectionCard).getByLabelText(zh['settings.openai.apiKey']), {
+    target: { value: 'sk-draft-test-key' },
+  })
+  previewLatency = '94'
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.testPreview'] }))
+  await waitFor(() => { expect(previewPosts).toHaveLength(2) })
+  expect(previewPosts[1]).toEqual({
+    provider: 'openai-compatible',
+    baseUrl: 'http://127.0.0.1:8880/v1',
+    ttsModel: 'kokoro-v1',
+    ttsVoice: 'zf_xiaobei',
+    apiKey: 'sk-draft-test-key',
+  })
+  expect(await within(connectionCard).findByText(zh['settings.openai.testPreviewOk'].replace('{ms}', '94'))).toBeTruthy()
+  expect(revokedUrls).toContain('blob:voice-preview-1')
+  expect(audioInstances[0]?.pause).toHaveBeenCalled()
+  expect(createdUrls).toEqual(['blob:voice-preview-1', 'blob:voice-preview-2'])
+
+  // Error responses display OpenAI-compatible copy rather than Aliyun Bailian copy.
+  previewMode = 'invalid-url'
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.testPreview'] }))
+  expect(await within(connectionCard).findByRole('alert')).toHaveProperty('textContent', zh['settings.openai.errorInvalidBaseUrl'])
+
+  previewMode = 'api-key-required'
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.testPreview'] }))
+  expect(await within(connectionCard).findByRole('alert')).toHaveProperty('textContent', zh['settings.openai.errorApiKeyRequired'])
+
+  previewMode = 'api-key-invalid'
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.testPreview'] }))
+  expect(await within(connectionCard).findByRole('alert')).toHaveProperty('textContent', zh['settings.openai.errorApiKeyInvalid'])
+
+  // Unmounting cleans up any active ObjectURL cleanly.
+  previewMode = 'ok'
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.testPreview'] }))
+  await waitFor(() => { expect(createdUrls).toHaveLength(3) })
+  view.unmount()
+  expect(revokedUrls).toContain('blob:voice-preview-3')
+  expect(createObjectURLSpy).toHaveBeenCalledTimes(3)
+  expect(revokeObjectURLSpy).toHaveBeenCalledTimes(3)
+})
+
+it('does not kill the second preview playback when an earlier stale audio.play() settles late', async () => {
+  let previewCall = 0
+  const serverSettings: Record<string, unknown> = {
+    ...settings,
+    provider: 'openai-compatible',
+    openaiBaseUrl: 'http://127.0.0.1:8000/v1',
+    openaiAsrModel: 'whisper-1',
+    openaiTtsModel: 'kokoro',
+    openaiTtsVoice: 'af_heart',
+    openaiHasKey: false,
+    ready: true,
+  }
+
+  vi.stubGlobal('fetch', vi.fn(async (url: unknown, init?: RequestInit) => {
+    const target = typeof url === 'string' ? url : ''
+    if (target.endsWith('/voices/preview') && init?.method === 'POST') {
+      previewCall += 1
+      const latency = previewCall === 1 ? '140' : previewCall === 2 ? '88' : '72'
+      return new Response(new Uint8Array([0x52, 0x49, 0x46, 0x46]), {
+        status: 200,
+        headers: {
+          'content-type': 'audio/wav',
+          'x-avenlo-voice-latency-ms': latency,
+        },
+      })
+    }
+    return new Response(JSON.stringify(serverSettings))
+  }))
+
+  let objectUrlSeq = 0
+  const revokedUrls: string[] = []
+  vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:rapid-preview-${++objectUrlSeq}`)
+  vi.spyOn(URL, 'revokeObjectURL').mockImplementation((url: string) => {
+    revokedUrls.push(url)
+  })
+
+  const playResolvers: Array<{ resolve: () => void; reject: (err: Error) => void }> = []
+  const audioInstances: Array<{ src: string; play: ReturnType<typeof vi.fn>; pause: ReturnType<typeof vi.fn> }> = []
+  class DeferredPlayAudio {
+    src: string
+    play = vi.fn(() => {
+      const idx = audioInstances.indexOf(this)
+      if (idx === 0 || idx === 2) {
+        return new Promise<void>((resolve, reject) => {
+          playResolvers.push({ resolve, reject })
+        })
+      }
+      return Promise.resolve()
+    })
+    pause = vi.fn()
+    addEventListener = vi.fn()
+    constructor(src = '') {
+      this.src = src
+      audioInstances.push(this)
+    }
+  }
+  vi.stubGlobal('Audio', DeferredPlayAudio)
+
+  const view = render(<LiveVoiceSettings {...stubSettingsProps} />)
+  const connectionCard = await waitFor(() => {
+    const card = document.querySelector<HTMLElement>('[data-voice-card="connection"]')
+    if (!card) throw new Error('missing connection card')
+    within(card).getByRole('button', { name: zh['settings.openai.testPreview'] })
+    return card
+  })
+
+  // 1. Trigger preview #1 whose audio.play() remains pending.
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.testPreview'] }))
+  await waitFor(() => { expect(audioInstances).toHaveLength(1) })
+  expect(playResolvers).toHaveLength(1)
+  const audio1 = audioInstances[0]!
+
+  // 2. Rapidly re-trigger preview #2 while preview #1's audio.play() has not settled yet.
+  fireEvent.click(within(connectionCard).getByRole('tab', { name: zh['settings.provider.aliyunShort'] }))
+  fireEvent.click(within(connectionCard).getByRole('tab', { name: zh['settings.provider.openaiCompatible'] }))
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.testPreview'] }))
+
+  await waitFor(() => { expect(audioInstances).toHaveLength(2) })
+  const audio2 = audioInstances[1]!
+  expect(await within(connectionCard).findByText(zh['settings.openai.testPreviewOk'].replace('{ms}', '88'))).toBeTruthy()
+  expect(audio2.pause).not.toHaveBeenCalled()
+  expect(audio2.src).toBe('blob:rapid-preview-2')
+  expect(revokedUrls).not.toContain('blob:rapid-preview-2')
+
+  // 3. Stale preview #1's audio.play() resolves late -> must NOT pause audio2 or revoke preview #2's ObjectURL.
+  await act(async () => {
+    playResolvers[0]!.resolve()
+    await Promise.resolve()
+  })
+  expect(audio1.pause).toHaveBeenCalled()
+  expect(audio1.src).toBe('')
+  expect(audio2.pause).not.toHaveBeenCalled()
+  expect(audio2.src).toBe('blob:rapid-preview-2')
+  expect(revokedUrls).toContain('blob:rapid-preview-1')
+  expect(revokedUrls).not.toContain('blob:rapid-preview-2')
+  expect(within(connectionCard).getByText(zh['settings.openai.testPreviewOk'].replace('{ms}', '88'))).toBeTruthy()
+
+  // 4. Repeat with a stale audio.play() rejecting late while preview #4 is actively playing.
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.testPreview'] }))
+  await waitFor(() => { expect(audioInstances).toHaveLength(3) })
+  expect(playResolvers).toHaveLength(2)
+  const audio3 = audioInstances[2]!
+
+  fireEvent.click(within(connectionCard).getByRole('tab', { name: zh['settings.provider.aliyunShort'] }))
+  fireEvent.click(within(connectionCard).getByRole('tab', { name: zh['settings.provider.openaiCompatible'] }))
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.testPreview'] }))
+  await waitFor(() => { expect(audioInstances).toHaveLength(4) })
+  const audio4 = audioInstances[3]!
+  expect(await within(connectionCard).findByText(zh['settings.openai.testPreviewOk'].replace('{ms}', '72'))).toBeTruthy()
+
+  await act(async () => {
+    playResolvers[1]!.reject(new Error('NotAllowedError'))
+    await Promise.resolve()
+  })
+  expect(audio3.pause).toHaveBeenCalled()
+  expect(audio4.pause).not.toHaveBeenCalled()
+  expect(audio4.src).toBe('blob:rapid-preview-4')
+  expect(revokedUrls).not.toContain('blob:rapid-preview-4')
+  expect(within(connectionCard).getByText(zh['settings.openai.testPreviewOk'].replace('{ms}', '72'))).toBeTruthy()
+
+  // Unmounting still cleans up the active preview #4.
+  view.unmount()
+  expect(audio4.pause).toHaveBeenCalledOnce()
+  expect(revokedUrls).toContain('blob:rapid-preview-4')
+})
+
+it('scans local loopback speech servers, fills Base URL / ASR / TTS models in 1 click, and mounts LiveMicrophoneTester', async () => {
+  const puts: Array<Record<string, unknown>> = []
+  let discoveryMode: 'found' | 'empty' | 'error' = 'found'
+  const discoveryUrls: string[] = []
+  const serverSettings: Record<string, unknown> = {
+    ...settings,
+    provider: 'openai-compatible',
+    openaiBaseUrl: '',
+    openaiAsrModel: 'whisper-1',
+    openaiTtsModel: 'tts-1',
+    openaiTtsVoice: 'alloy',
+    openaiHasKey: false,
+    ready: false,
+  }
+
+  vi.stubGlobal('fetch', vi.fn(async (url: unknown, init?: RequestInit) => {
+    const target = typeof url === 'string' ? url : ''
+    if (target.endsWith('/local-discovery')) {
+      discoveryUrls.push(target)
+      if (discoveryMode === 'error') {
+        return new Response(JSON.stringify({ error: 'failed' }), { status: 500 })
+      }
+      if (discoveryMode === 'empty') {
+        return new Response(JSON.stringify({ candidates: [], outcomes: [] }), { status: 200 })
+      }
+      return new Response(JSON.stringify({
+        candidates: [
+          {
+            baseUrl: 'http://127.0.0.1:8000/v1',
+            label: 'Speaches / Faster-Whisper',
+            asrModels: ['Systran/faster-whisper-large-v3'],
+            ttsModels: ['speaches-ai/Kokoro-82M-v1.0-ONNX'],
+            recommendedAsrModel: 'Systran/faster-whisper-large-v3',
+            recommendedTtsModel: 'speaches-ai/Kokoro-82M-v1.0-ONNX',
+          },
+          {
+            baseUrl: 'http://127.0.0.1:8880/v1',
+            label: 'Kokoro-FastAPI',
+            asrModels: [],
+            ttsModels: ['kokoro', 'tts-1'],
+            recommendedTtsModel: 'kokoro',
+          },
+        ],
+        outcomes: [],
+      }), { status: 200 })
+    }
+    if (init?.method === 'PUT') {
+      const body = JSON.parse(typeof init.body === 'string' ? init.body : '{}') as Record<string, unknown>
+      puts.push(body)
+      return new Response(JSON.stringify({ ...serverSettings, ...body, ready: true }))
+    }
+    return new Response(JSON.stringify(serverSettings))
+  }))
+
+  render(<LiveVoiceSettings {...stubSettingsProps} />)
+  const connectionCard = await waitFor(() => {
+    const card = document.querySelector<HTMLElement>('[data-voice-card="connection"]')
+    if (!card) throw new Error('missing connection card')
+    within(card).getByRole('button', { name: zh['settings.openai.scanLocal'] })
+    return card
+  })
+
+  // LiveMicrophoneTester is mounted cleanly inside LiveVoiceSettings.
+  const micCard = document.querySelector<HTMLElement>('[data-voice-card="microphone-tester"]')
+  expect(micCard).not.toBeNull()
+  if (micCard) {
+    expect(within(micCard).getByRole('button', { name: zh['settings.micTester.start'] })).toBeTruthy()
+    expect(within(micCard).getByRole('meter', { name: zh['settings.micTester.meterLabel'] })).toBeTruthy()
+  }
+
+  // Click "扫描本机语音服务" -> calls document-relative route and renders clickable candidate pills.
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.scanLocal'] }))
+  const speachesPill = await within(connectionCard).findByRole('button', {
+    name: zh['settings.openai.scanCandidateAria']
+      .replace('{label}', 'Speaches / Faster-Whisper')
+      .replace('{url}', 'http://127.0.0.1:8000/v1'),
+  })
+  expect(discoveryUrls).toEqual(['plugins/avenlo-voice/local-discovery'])
+
+  // Clicking the candidate pill fills Base URL, ASR Model, and TTS Model in 1 click.
+  fireEvent.click(speachesPill)
+  const baseUrlInput = within(connectionCard).getByLabelText<HTMLInputElement>(zh['settings.openai.baseUrl'])
+  const asrInput = within(connectionCard).getByLabelText<HTMLInputElement>(zh['settings.openai.asrModel'])
+  const ttsInput = within(connectionCard).getByLabelText<HTMLInputElement>(zh['settings.openai.ttsModel'])
+  expect(baseUrlInput.value).toBe('http://127.0.0.1:8000/v1')
+  expect(asrInput.value).toBe('Systran/faster-whisper-large-v3')
+  expect(ttsInput.value).toBe('speaches-ai/Kokoro-82M-v1.0-ONNX')
+
+  // Saving persists the auto-filled values.
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.connection.save'] }))
+  await waitFor(() => { expect(puts).toHaveLength(1) })
+  expect(puts[0]).toMatchObject({
+    provider: 'openai-compatible',
+    openaiBaseUrl: 'http://127.0.0.1:8000/v1',
+    openaiAsrModel: 'Systran/faster-whisper-large-v3',
+    openaiTtsModel: 'speaches-ai/Kokoro-82M-v1.0-ONNX',
+  })
+
+  // Empty scan shows helpful status hint; failed scan shows alert.
+  discoveryMode = 'empty'
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.scanLocal'] }))
+  expect(await within(connectionCard).findByText(zh['settings.openai.scanEmpty'])).toBeTruthy()
+
+  discoveryMode = 'error'
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.scanLocal'] }))
+  expect(await within(connectionCard).findByRole('alert')).toHaveProperty('textContent', zh['settings.openai.scanFailed'])
+})
+
+it('renders Omni voice and transport errors inline inside the Omni card instead of burying them in connection settings', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init?: RequestInit) => {
+    if (init?.method === 'PUT') {
+      return new Response(JSON.stringify({ error: 'Omni voice save failed' }), { status: 500 })
+    }
+    return new Response(JSON.stringify(settings))
+  }))
+
+  render(<LiveVoiceSettings {...stubSettingsProps} />)
+  await screen.findByText('API Key 已配置。')
+
+  const realtimeCard = document.querySelector<HTMLElement>('[data-voice-card="realtime"]')
+  const connectionCard = document.querySelector<HTMLElement>('[data-voice-card="connection"]')
+  if (!realtimeCard || !connectionCard) throw new Error('missing realtime or connection card')
+
+  fireEvent.click(within(realtimeCard).getByRole('radio', { name: /茉兔/u }))
+  const alert = await within(realtimeCard).findByRole('alert')
+  expect(alert.textContent).toBe('Omni voice save failed')
+  expect(within(connectionCard).queryByRole('alert')).toBeNull()
 })

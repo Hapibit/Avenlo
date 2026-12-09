@@ -1,6 +1,6 @@
 {
   "name": "@deepseek-ai/dsh-avenlo-observation",
-  "description": "Avenlo computer observation plugin with split observe vs control user consent and plugin-state projection",
+  "description": "Avenlo computer observation plugin with split observe/control consent, L0 ambient pulse, UI Automation snapshots, persistent Win32 PowerShell host, and settings/revocation Remote",
   "version": "0.2.1-rc.5",
   "type": "module",
   "main": "lib/index.js",
@@ -30,8 +30,8 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/deepseek-ai/deepseek-harness.git",
-    "directory": "packages/avenlo/observation"
+    "url": "git+https://github.com/Hapibit/Avenlo.git",
+    "directory": "dsh/packages/avenlo/observation"
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "workspace:~",

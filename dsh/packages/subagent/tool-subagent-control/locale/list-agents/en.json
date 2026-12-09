@@ -1,5 +1,6 @@
 {
   "meta": {
-    "title": "tool-subagent-control/list-agents"
+    "title": "Subagent list tool",
+    "description": "View currently available subagents and their status."
   }
 }

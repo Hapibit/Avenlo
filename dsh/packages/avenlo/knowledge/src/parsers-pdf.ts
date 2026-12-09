@@ -6,7 +6,7 @@
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs'
-import type { KnowledgeOcrPage, KnowledgePdfOcr } from './types.ts'
+import type { KnowledgeOcrPage, KnowledgeOutlineEntry, KnowledgePdfOcr } from './types.ts'
 
 const require = createRequire(import.meta.url)
 const PDFJS_DIST_DIR = dirname(require.resolve('pdfjs-dist/package.json'))
@@ -30,6 +30,26 @@ const MAX_OCR_BATCH_PAGES = 100
 export const MAX_PDF_PAGE_CHARS = 1_000_000
 /** Shared UTF-8 budget for the native and recognized text of one PDF. */
 export const MAX_PDF_TEXT_BYTES = 4 * 1024 * 1024
+/** Maximum recursive nesting depth walked when extracting native PDF bookmarks. */
+export const MAX_PDF_OUTLINE_DEPTH = 6
+/** Maximum bookmark entries collected from one PDF outline tree. */
+export const MAX_PDF_OUTLINE_ENTRIES = 500
+const MAX_PDF_OUTLINE_TITLE_CHARS = 200
+const DEFAULT_VISUAL_DENSE_MIN_TEXT_CHARS = 60
+
+const VISUAL_CAPTION_PATTERN = new RegExp(
+  '(?:^|\\n)\\s*(?:Figure|Fig\\.?|Table|Chart|Diagram|Exhibit|Plate'
+  + '|图|表|附图|附表|流程图|架构图|示意图)\\s*[-.:：]?\\s*\\d+(?:[.-]\\d+)?',
+  'giu',
+)
+const MATH_SYMBOL_PATTERN = /[∑∏∫∮∂∇√∞≈≠≤≥±×÷∈∉⊂⊃∪∩∀∃⇒⇔→←↔αβγδεζηθλμνξπρστυφχψωΔΣΩ‖]/gu
+const MATH_EXPR_PATTERN = new RegExp(
+  '(?:\\\\(?:frac|sum|int|sqrt|alpha|beta|gamma|theta|lambda|sigma|partial|nabla|cdot|times|leq|geq|approx)\\b'
+  + '|\\b(?:Eq\\.|Equation)\\s*\\(?\\d+(?:\\.\\d+)?\\)?'
+  + '|(?:公式|式)\\s*[（(]?\\d+(?:\\.\\d+)?[）)]?)',
+  'giu',
+)
+const PROSE_SENTENCE_END_PATTERN = /[。！？!?；;.]$/u
 
 /** Options for {@link extractPdfPages}. */
 export interface ExtractPdfPagesOptions {
@@ -41,6 +61,14 @@ export interface ExtractPdfPagesOptions {
   readonly signal?: AbortSignal
 }
 
+/** Optional heuristic thresholds for {@link detectVisualDensePdfPage}. */
+export interface DetectVisualDensePdfPageOptions {
+  /** Pages with fewer non-whitespace characters than this threshold are flagged as sparse/visual-dense (defaults to `60`). */
+  readonly minTextChars?: number
+  /** When `true`, indicates the page text came from OCR recognition and should be treated as visual-sensitive. */
+  readonly ocr?: boolean
+}
+
 /** Result returned by {@link extractPdfPages}. */
 export interface ExtractedPdfPages {
   /** Total page count declared by the PDF document. */
@@ -49,6 +77,249 @@ export interface ExtractedPdfPages {
   readonly pages: readonly string[]
   /** 1-based page numbers among the inspected pages that yielded zero non-whitespace characters. */
   readonly blankPages: readonly number[]
+  /** Native PDF bookmark outline mapped to 1-based page numbers when full document extraction runs. */
+  readonly outline?: readonly KnowledgeOutlineEntry[]
+}
+
+interface RawPdfOutlineNode {
+  readonly title?: unknown
+  readonly dest?: unknown
+  readonly items?: unknown
+}
+
+function isRawPdfOutlineNode(value: unknown): value is RawPdfOutlineNode {
+  return typeof value === 'object' && value !== null
+}
+
+function isPdfRefProxy(value: unknown): value is { num: number; gen: number } {
+  if (typeof value !== 'object' || value === null || !('num' in value) || !('gen' in value)) {
+    return false
+  }
+  return typeof value.num === 'number'
+    && Number.isSafeInteger(value.num)
+    && typeof value.gen === 'number'
+    && Number.isSafeInteger(value.gen)
+}
+
+function createPdfInitParams(bytes: Uint8Array) {
+  return {
+    data: new Uint8Array(bytes),
+    useSystemFonts: true,
+    isEvalSupported: false,
+    disableFontFace: true,
+    cMapUrl: PDFJS_CMAP_URL,
+    cMapPacked: true,
+    standardFontDataUrl: PDFJS_STANDARD_FONT_URL,
+    verbosity: pdfjs.VerbosityLevel.ERRORS,
+  }
+}
+
+async function resolvePdfOutlineDestPage(
+  doc: pdfjs.PDFDocumentProxy,
+  dest: string | readonly unknown[] | null,
+  wait: <T>(value: Promise<T>) => Promise<T>,
+  namedCache: Map<string, number | undefined>,
+  refCache: Map<string, number | undefined>,
+  signal?: AbortSignal,
+): Promise<number | undefined> {
+  if (dest === null) return undefined
+  signal?.throwIfAborted()
+
+  let explicitDest: readonly unknown[] | null = null
+  if (typeof dest === 'string') {
+    if (namedCache.has(dest)) return namedCache.get(dest)
+    try {
+      explicitDest = await wait(doc.getDestination(dest))
+    } catch {
+      signal?.throwIfAborted()
+      namedCache.set(dest, undefined)
+      return undefined
+    }
+  } else if (Array.isArray(dest)) {
+    explicitDest = dest
+  }
+
+  if (!Array.isArray(explicitDest) || explicitDest.length === 0) {
+    if (typeof dest === 'string') namedCache.set(dest, undefined)
+    return undefined
+  }
+
+  const targetRef: unknown = explicitDest[0]
+  let pageNumber: number | undefined
+  if (typeof targetRef === 'number') {
+    if (Number.isSafeInteger(targetRef) && targetRef >= 0 && targetRef < doc.numPages) {
+      pageNumber = targetRef + 1
+    }
+  } else if (isPdfRefProxy(targetRef)) {
+    const cacheKey = `${targetRef.num}:${targetRef.gen}`
+    if (refCache.has(cacheKey)) {
+      pageNumber = refCache.get(cacheKey)
+    } else {
+      try {
+        const pageIndex = await wait(doc.getPageIndex(targetRef))
+        if (Number.isSafeInteger(pageIndex) && pageIndex >= 0 && pageIndex < doc.numPages) {
+          pageNumber = pageIndex + 1
+        }
+      } catch {
+        signal?.throwIfAborted()
+        pageNumber = undefined
+      }
+      refCache.set(cacheKey, pageNumber)
+    }
+  }
+
+  if (typeof dest === 'string') namedCache.set(dest, pageNumber)
+  return pageNumber
+}
+
+async function extractPdfOutlineFromDoc(
+  doc: pdfjs.PDFDocumentProxy,
+  wait: <T>(value: Promise<T>) => Promise<T>,
+  signal?: AbortSignal,
+): Promise<readonly KnowledgeOutlineEntry[]> {
+  try {
+    signal?.throwIfAborted()
+    const rawOutline: unknown = await wait(doc.getOutline())
+    if (!Array.isArray(rawOutline) || rawOutline.length === 0) return []
+
+    const entries: KnowledgeOutlineEntry[] = []
+    const visited = new WeakSet<object>()
+    const namedCache = new Map<string, number | undefined>()
+    const refCache = new Map<string, number | undefined>()
+
+    const walk = async (nodes: readonly unknown[], level: number): Promise<void> => {
+      if (level > MAX_PDF_OUTLINE_DEPTH || entries.length >= MAX_PDF_OUTLINE_ENTRIES) return
+      for (const rawNode of nodes) {
+        signal?.throwIfAborted()
+        if (entries.length >= MAX_PDF_OUTLINE_ENTRIES) break
+        if (!isRawPdfOutlineNode(rawNode) || visited.has(rawNode)) continue
+        visited.add(rawNode)
+
+        const title = typeof rawNode.title === 'string'
+          ? rawNode.title.replace(/\s+/gu, ' ').trim().slice(0, MAX_PDF_OUTLINE_TITLE_CHARS)
+          : ''
+        const dest = typeof rawNode.dest === 'string' || Array.isArray(rawNode.dest) ? rawNode.dest : null
+        if (title.length > 0) {
+          const page = await resolvePdfOutlineDestPage(doc, dest, wait, namedCache, refCache, signal)
+          entries.push({
+            title,
+            level,
+            ...(page === undefined ? {} : { page }),
+          })
+        }
+        if (
+          level < MAX_PDF_OUTLINE_DEPTH
+          && entries.length < MAX_PDF_OUTLINE_ENTRIES
+          && Array.isArray(rawNode.items)
+          && rawNode.items.length > 0
+        ) {
+          await walk(rawNode.items, level + 1)
+        }
+      }
+    }
+
+    await walk(rawOutline, 1)
+    return entries
+  } catch {
+    signal?.throwIfAborted()
+    return []
+  }
+}
+
+/**
+ * Heuristically detect whether an extracted PDF page is likely visual-dense (charts, figures, equations,
+ * dense numeric tables, multi-column fragments, or scanned/OCR pages) with zero external dependencies.
+ * @param pageText - Extracted plain text of a single PDF page.
+ * @param options - Optional minimum character threshold and OCR marker.
+ * @returns `true` when the page likely contains charts, formulas, dense tables, or scanned imagery.
+ */
+export function detectVisualDensePdfPage(
+  pageText: string,
+  options: DetectVisualDensePdfPageOptions = {},
+): boolean {
+  if (options.ocr === true) return true
+  const rawLimit = options.minTextChars
+  const minTextChars = rawLimit !== undefined && Number.isFinite(rawLimit) && rawLimit >= 0
+    ? rawLimit
+    : DEFAULT_VISUAL_DENSE_MIN_TEXT_CHARS
+  const trimmed = pageText.trim()
+  const nonWsChars = trimmed.replace(/\s+/gu, '').length
+  if (nonWsChars < minTextChars) return true
+
+  const captionMatches = trimmed.match(VISUAL_CAPTION_PATTERN)?.length ?? 0
+  if (captionMatches >= 2 || (captionMatches >= 1 && nonWsChars < 280)) return true
+
+  const mathSymbolCount = trimmed.match(MATH_SYMBOL_PATTERN)?.length ?? 0
+  const mathExprCount = trimmed.match(MATH_EXPR_PATTERN)?.length ?? 0
+  if (
+    mathSymbolCount >= 4
+    || mathExprCount >= 2
+    || (mathSymbolCount >= 3 && mathSymbolCount / nonWsChars >= 0.03)
+  ) {
+    return true
+  }
+
+  const lines = trimmed.split('\n').map(line => line.trim()).filter(line => line.length > 0)
+  let pipeTableRows = 0
+  let shortLines = 0
+  let proseLines = 0
+  for (const line of lines) {
+    const pipeCount = (line.match(/\|/gu) ?? []).length
+    if (pipeCount >= 2) pipeTableRows += 1
+    const compactLen = line.replace(/\s+/gu, '').length
+    if (compactLen <= 18) shortLines += 1
+    if (compactLen >= 20 && PROSE_SENTENCE_END_PATTERN.test(line)) proseLines += 1
+  }
+  if (pipeTableRows >= 3) return true
+
+  const numericSymbolCount = (trimmed.match(/[0-9%％.,+-]/gu) ?? []).length
+  if (numericSymbolCount / nonWsChars >= 0.35) return true
+
+  if (lines.length >= 12) {
+    const avgNonWsPerLine = nonWsChars / lines.length
+    if (shortLines / lines.length >= 0.75 && avgNonWsPerLine <= 18 && proseLines / lines.length < 0.2) {
+      return true
+    }
+  }
+
+  return false
+}
+
+/**
+ * Extract the native PDF bookmark outline tree mapped to 1-based page numbers without decoding page bodies.
+ * Bounded to 6 levels deep and 500 entries; silently returns `[]` when no outline exists or bookmark parsing fails.
+ * @param bytes - Complete PDF file bytes.
+ * @param signal - Optional cancellation signal.
+ * @returns Ordered native PDF outline entries.
+ */
+export async function extractPdfOutline(
+  bytes: Uint8Array,
+  signal?: AbortSignal,
+): Promise<readonly KnowledgeOutlineEntry[]> {
+  signal?.throwIfAborted()
+  const loadingTask = pdfjs.getDocument(createPdfInitParams(bytes))
+  const cancelled = signal === undefined ? undefined : Promise.withResolvers<never>()
+  cancelled?.promise.catch(() => {})
+  const onAbort = (): void => { cancelled?.reject(signal?.reason) }
+  signal?.addEventListener('abort', onAbort, { once: true })
+  const wait = <T>(value: Promise<T>): Promise<T> => cancelled === undefined ? value : Promise.race([value, cancelled.promise])
+  try {
+    const doc = await wait(loadingTask.promise)
+    return await extractPdfOutlineFromDoc(doc, wait, signal)
+  } catch (error: unknown) {
+    signal?.throwIfAborted()
+    if (error instanceof Error && error.name === 'PasswordException') {
+      throw new Error('PDF 已加密或需要密码，请解锁后重新读取或同步。', { cause: error })
+    }
+    return []
+  } finally {
+    signal?.removeEventListener('abort', onAbort)
+    try {
+      await loadingTask.destroy()
+    } catch {
+      // Ignore secondary pdfjs worker teardown errors so primary extraction/abort errors surface cleanly.
+    }
+  }
 }
 
 async function readSinglePdfPageText(doc: pdfjs.PDFDocumentProxy, pageNumber: number): Promise<string> {
@@ -86,17 +357,7 @@ export async function extractPdfPages(
 ): Promise<ExtractedPdfPages> {
   const { signal, targetPage } = options
   signal?.throwIfAborted()
-  const initParams = {
-    data: new Uint8Array(bytes),
-    useSystemFonts: true,
-    isEvalSupported: false,
-    disableFontFace: true,
-    cMapUrl: PDFJS_CMAP_URL,
-    cMapPacked: true,
-    standardFontDataUrl: PDFJS_STANDARD_FONT_URL,
-    verbosity: pdfjs.VerbosityLevel.ERRORS,
-  }
-  const loadingTask = pdfjs.getDocument(initParams)
+  const loadingTask = pdfjs.getDocument(createPdfInitParams(bytes))
   const cancelled = signal === undefined ? undefined : Promise.withResolvers<never>()
   cancelled?.promise.catch(() => {})
   const onAbort = (): void => { cancelled?.reject(signal?.reason) }
@@ -134,7 +395,8 @@ export async function extractPdfPages(
       }
       pages.push(normalized)
     }
-    return { numPages: doc.numPages, pages, blankPages }
+    const outline = await extractPdfOutlineFromDoc(doc, wait, signal)
+    return { numPages: doc.numPages, pages, blankPages, outline }
   } catch (error: unknown) {
     if (error instanceof Error && error.name === 'PasswordException') {
       throw new Error('PDF 已加密或需要密码，请解锁后重新读取或同步。', { cause: error })

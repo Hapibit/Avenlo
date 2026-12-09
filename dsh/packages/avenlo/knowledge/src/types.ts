@@ -88,6 +88,40 @@ export interface KnowledgeChunk {
   readonly text: string
 }
 
+/** Single hierarchical outline entry extracted from a document (PDF TOC, Markdown heading, slide title, or worksheet). */
+export interface KnowledgeOutlineEntry {
+  /** Heading, bookmark, slide title, or worksheet name. */
+  readonly title: string
+  /** 1-based structural nesting depth (`1` for top-level chapters, slides, or sheets). */
+  readonly level: number
+  /** 1-based page or slide number when applicable (PDF, PPTX). */
+  readonly page?: number
+  /** 1-based starting line or paragraph number when applicable (Markdown, DOCX). */
+  readonly startLine?: number
+  /** 1-based ending line or paragraph number (inclusive) when applicable. */
+  readonly endLine?: number
+  /** Exact worksheet name when applicable (XLSX). */
+  readonly sheet?: string
+}
+
+/** Bounded structural outline returned by `extractDocumentOutline` and `avenlo_kb_outline`. */
+export interface KnowledgeOutlineResult {
+  /** Owning independent library identifier when resolved from a RAGLite library. */
+  readonly libraryId?: string
+  /** Owning independent library display name when available. */
+  readonly libraryName?: string
+  /** Forward-slash document path relative to the workspace or library. */
+  readonly path: string
+  /** Detected document format family. */
+  readonly format: KnowledgeFileFormat
+  /** Ordered outline entries capped to the configured bound. */
+  readonly entries: readonly KnowledgeOutlineEntry[]
+  /** Present and `true` when additional entries were omitted due to the entry cap. */
+  readonly truncated?: boolean
+  /** Total number of outline entries discovered prior to truncation. */
+  readonly totalEntries: number
+}
+
 /** Durable per-file record stored in a workspace's `index.json`. */
 export interface KnowledgeFileEntry {
   /** Forward-slash path relative to the canonical workspace root. */
@@ -493,6 +527,8 @@ export interface KnowledgeReadResult {
   readonly startLine?: number
   /** Cited 1-based ending line/row/paragraph number when read by line range. */
   readonly endLine?: number
+  /** Optional lightweight caution attached when a PDF page is likely visual-dense, formula-heavy, or OCR-derived. */
+  readonly visualHint?: string
   /** Extracted text of the requested page or line slice. */
   readonly content: string
 }
@@ -544,3 +580,87 @@ export interface KnowledgeLocalPdfOcrStatus {
   /** True when a valid built-in PP-OCRv5 runtime directory pair exists via `AVENLO_BUNDLED_OCR_DIR`. */
   readonly bundledAvailable: boolean
 }
+
+/** Supported loopback local embedding runtime protocols. */
+export type LocalEmbeddingRuntimeKind = 'ollama' | 'lmstudio' | 'openai-compatible'
+
+/** Ready embedding endpoint and model candidate validated for local vector retrieval. */
+export interface LocalEmbeddingCandidate {
+  /** Local server protocol that exposed this model. */
+  readonly runtime: LocalEmbeddingRuntimeKind
+  /** Normalized loopback `/v1/embeddings` URL validated via `resolveLocalEmbeddingConfig`. */
+  readonly endpoint: string
+  /** Exact trimmed model identifier advertised by the local server. */
+  readonly model: string
+  /** Human-readable label combining the model identifier and runtime name. */
+  readonly displayName: string
+}
+
+/** Probe result for a reachable runtime that advertises at least one embedding model. */
+export interface LocalEmbeddingProbeReady {
+  readonly status: 'ready'
+  readonly runtime: LocalEmbeddingRuntimeKind
+  readonly baseUrl: string
+  readonly endpoint: string
+  readonly models: readonly LocalEmbeddingCandidate[]
+}
+
+/** Probe result for a reachable runtime whose advertised models include no recognized embedding model. */
+export interface LocalEmbeddingProbeNoEmbeddingModel {
+  readonly status: 'reachable-no-embedding-model'
+  readonly runtime: LocalEmbeddingRuntimeKind
+  readonly baseUrl: string
+  readonly endpoint: string
+  readonly discoveredModels: readonly string[]
+}
+
+/** Probe result for an unreachable, timed-out, HTTP-error, or protocol-incompatible target. */
+export interface LocalEmbeddingProbeUnreachable {
+  readonly status: 'unreachable'
+  readonly runtime: LocalEmbeddingRuntimeKind
+  readonly baseUrl: string
+  readonly reason: string
+}
+
+/** Discriminated outcome of probing one loopback local embedding runtime target. */
+export type LocalEmbeddingProbeOutcome =
+  | LocalEmbeddingProbeReady
+  | LocalEmbeddingProbeNoEmbeddingModel
+  | LocalEmbeddingProbeUnreachable
+
+/** Request parameters for testing an OpenAI-compatible embedding endpoint connection. */
+export interface EmbeddingProbeRequest {
+  /** Optional provider hint (`'local'`, `'bailian'`, or custom) used to resolve stored keys when omitted. */
+  readonly provider?: string
+  /** Base URL or explicit embeddings endpoint URL to probe. */
+  readonly endpoint: string
+  /** Embedding model identifier sent in the probe payload. */
+  readonly model: string
+  /** Optional bearer API key overriding any stored provider credential. */
+  readonly apiKey?: string
+}
+
+/** Successful outcome returned by {@link testEmbeddingConnection}. */
+export interface EmbeddingProbeSuccess {
+  readonly ok: true
+  /** Length of the returned finite numeric vector `data[0].embedding`. */
+  readonly dimensions: number
+  /** End-to-end probe duration in rounded milliseconds. */
+  readonly latencyMs: number
+  /** Normalized embeddings endpoint URL that served the probe. */
+  readonly endpoint: string
+  /** Trimmed embedding model identifier sent in the probe. */
+  readonly model: string
+}
+
+/** Failure outcome returned by {@link testEmbeddingConnection}. */
+export interface EmbeddingProbeFailure {
+  readonly ok: false
+  /** Elapsed time in rounded milliseconds before failure or rejection. */
+  readonly latencyMs: number
+  /** Sanitized, secret-redacted diagnostic message. */
+  readonly error: string
+}
+
+/** Discriminated outcome of testing an embedding endpoint connection. */
+export type EmbeddingProbeResult = EmbeddingProbeSuccess | EmbeddingProbeFailure

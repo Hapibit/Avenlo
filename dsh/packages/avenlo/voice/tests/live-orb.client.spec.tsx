@@ -5,7 +5,7 @@ import { FluidVoiceOrb, isDarkVoiceTheme, selectOrbPalette } from '../src/client
 import { LiveChip, type LiveChipBaseProps, type LiveChipSession } from '../src/client/LiveChip.tsx'
 import { MicrophoneRecovery } from '../src/client/MicrophoneRecovery.tsx'
 import { zh } from '../src/client/locales.ts'
-import type { LiveClientListener, LiveClientState } from '../src/client/session.ts'
+import { LiveClientSession, type LiveClientListener, type LiveClientState } from '../src/client/session.ts'
 
 function createFakeLiveSession(initial: Partial<LiveClientState>): {
   session: LiveChipSession
@@ -118,6 +118,31 @@ describe('inline voice call controls', () => {
     expect(screen.getByRole('button', { name: zh['action.unmute'] }).getAttribute('aria-pressed')).toBe('true')
     act(() => { patch({ mediaWarning: undefined }) })
     expect(screen.queryByRole('button', { name: zh['action.resumeAudio'] })).toBeNull()
+  })
+
+  it('exposes separate end-call and mute buttons with matching titles and no Space shortcut hijack on hangup', () => {
+    const { session, spies } = createFakeLiveSession({ phase: 'listening' })
+    render(<LiveChip {...makeLiveProps(session)} />)
+
+    const endBtn = screen.getByRole('button', { name: zh['chip.ariaActive'] })
+    const muteBtn = screen.getByRole('button', { name: zh['action.mute'] })
+
+    expect(endBtn).not.toBe(muteBtn)
+    expect(endBtn.getAttribute('title')).toBe(zh['chip.ariaActive'])
+    expect(muteBtn.getAttribute('title')).toBe(zh['action.mute'])
+    expect(endBtn.getAttribute('aria-keyshortcuts')).toBe('Escape')
+
+    const spaceOnEnd = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true })
+    endBtn.dispatchEvent(spaceOnEnd)
+    expect(spaceOnEnd.defaultPrevented).toBe(false)
+    expect(spies.toggleMute).not.toHaveBeenCalled()
+
+    fireEvent.click(muteBtn)
+    expect(spies.toggleMute).toHaveBeenCalledOnce()
+    expect(session.stop).not.toHaveBeenCalled()
+
+    fireEvent.click(endBtn)
+    expect(session.stop).toHaveBeenCalledOnce()
   })
 
   it('keeps retry and close beside the button when an idle call fails', () => {
@@ -498,6 +523,94 @@ describe('inline voice call controls', () => {
       } else {
         delete (navigator as { mediaDevices?: MediaDevices }).mediaDevices
       }
+    }
+  })
+
+  it('localizes LiveChip preflight errors using OpenAI-compatible copy when provider is openai-compatible and preserves Aliyun copy otherwise', async () => {
+    const { session, patch } = createFakeLiveSession({
+      provider: 'openai-compatible',
+      error: 'Invalid base URL',
+      errorKind: 'signaling',
+      errorCode: 'INVALID_BASE_URL',
+    })
+    render(<LiveChip {...makeLiveProps(session)} />)
+    expect(screen.getByRole('alert').textContent).toBe(zh['settings.openai.errorInvalidBaseUrl'])
+
+    act(() => {
+      patch({
+        provider: 'openai-compatible',
+        error: 'API key required',
+        errorKind: 'auth',
+        errorCode: 'API_KEY_REQUIRED',
+      })
+    })
+    expect(screen.getByRole('alert').textContent).toBe(zh['settings.openai.errorApiKeyRequired'])
+
+    act(() => {
+      patch({
+        provider: 'openai-compatible',
+        error: 'API key invalid',
+        errorKind: 'auth',
+        errorCode: 'API_KEY_INVALID',
+      })
+    })
+    expect(screen.getByRole('alert').textContent).toBe(zh['settings.openai.errorApiKeyInvalid'])
+
+    act(() => {
+      patch({
+        provider: 'aliyun',
+        error: 'Invalid base URL',
+        errorKind: 'signaling',
+        errorCode: 'INVALID_BASE_URL',
+      })
+    })
+    expect(screen.getByRole('alert').textContent).toBe(zh['connection.error.INVALID_BASE_URL'])
+
+    act(() => {
+      patch({
+        provider: 'aliyun',
+        error: 'API key required',
+        errorKind: 'auth',
+        errorCode: 'API_KEY_REQUIRED',
+      })
+    })
+    expect(screen.getByRole('alert').textContent).toBe(zh['connection.error.API_KEY_REQUIRED'])
+    cleanup()
+
+    // Also verify real LiveClientSession propagates status.provider.kind into LiveClientState on preflight failure.
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      ready: false,
+      provider: {
+        kind: 'openai-compatible',
+        ready: false,
+        error: 'OpenAI-compatible voice base URL must be https:// or a local http:// loopback address.',
+        errorCode: 'INVALID_BASE_URL',
+      },
+      voices: [],
+      defaultVoice: 'alloy',
+    }), { status: 200, headers: { 'content-type': 'application/json' } }))
+    vi.stubGlobal('fetch', fetchMock)
+    class FakeAudioContext {
+      state = 'running'
+      addEventListener = vi.fn()
+      removeEventListener = vi.fn()
+      resume = vi.fn(async () => {})
+      close = vi.fn(async () => {})
+    }
+    vi.stubGlobal('AudioContext', FakeAudioContext)
+
+    const liveSession = new LiveClientSession('session-openai-preflight')
+    try {
+      render(<LiveChip sessionId="session-openai-preflight" t={t} liveOf={() => liveSession} />)
+      await act(async () => {
+        await liveSession.start()
+      })
+      expect(liveSession.snapshot.provider).toBe('openai-compatible')
+      expect(liveSession.snapshot.errorCode).toBe('INVALID_BASE_URL')
+      expect(screen.getByRole('alert').textContent).toBe(zh['settings.openai.errorInvalidBaseUrl'])
+    } finally {
+      liveSession.dispose()
+      vi.unstubAllGlobals()
     }
   })
 })

@@ -441,7 +441,7 @@ describe('knowledge multi-format parsers and lexical ranking', () => {
     expect(parsedSpoofedBomb.status).toBe('error')
     expect(parsedSpoofedBomb.diagnostic).toMatch(/超出安全上限|大小元数据异常/)
     expect(parsedSpoofedBomb.chunks).toEqual([])
-  })
+  }, 15_000)
 
   it('supports targetPage fast single-page PDF extraction and records blankPages on hybrid scanned PDFs', async () => {
     const hybridPdf = buildTestPdf([

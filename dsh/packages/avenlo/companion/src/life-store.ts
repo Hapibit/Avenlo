@@ -1,8 +1,8 @@
 /** 原件生活文件的单实例拥有者；默认只读打开，显式初始化及写入在锁内原子提交。 */
-import { mkdir, readFile, readdir } from 'node:fs/promises'
+import { mkdir, readdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
+import { readTextStatCached, writeUtf8IfChanged } from './json-io-cache.ts'
 import { withCompanionFileLock } from './storage-locks.ts'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { builtinDayPlan, builtinLifeSource, builtinSchedule, calendarDate, defaultLifeSettings, defaultSchedule, initializationDay, nextCalendarDay, normalizeDayPlanItems, periodKey } from './life.ts'
@@ -88,7 +88,16 @@ function checkGenerationExpected(source: LifeSource, actual: GenerationExpected)
     throw new Error('companion life: target changed since generation was requested')
   }
 }
-const OPTIONAL_SETTING_KEYS = new Set(['autoScheduleEnabled', 'autoScheduleSessionId', 'teachingStyle'])
+const OPTIONAL_SETTING_KEYS = new Set([
+  'autoScheduleEnabled',
+  'autoScheduleSessionId',
+  'teachingStyle',
+  'proactiveEnabled',
+  'proactiveVoiceEnabled',
+  'proactiveVoiceHotkey',
+  'proactiveDailyMaxTurns',
+  'proactiveDailyMaxTokens',
+])
 
 function validSettings(settings: LifeSettings): void {
   for (const key of [
@@ -130,6 +139,43 @@ function validSettings(settings: LifeSettings): void {
     && teachingStyle !== 'concise-direct'
   ) {
     throw new Error('companion life: invalid teachingStyle')
+  }
+  const proactiveEnabled: unknown = settings.proactiveEnabled
+  if (proactiveEnabled !== undefined && typeof proactiveEnabled !== 'boolean') {
+    throw new Error('companion life: invalid proactiveEnabled')
+  }
+  const proactiveVoiceEnabled: unknown = settings.proactiveVoiceEnabled
+  if (proactiveVoiceEnabled !== undefined && typeof proactiveVoiceEnabled !== 'boolean') {
+    throw new Error('companion life: invalid proactiveVoiceEnabled')
+  }
+  const proactiveVoiceHotkey: unknown = settings.proactiveVoiceHotkey
+  if (
+    proactiveVoiceHotkey !== undefined
+    && (typeof proactiveVoiceHotkey !== 'string'
+      || Array.from(proactiveVoiceHotkey).length > 64
+      || /[\x00-\x1f\x7f]/u.test(proactiveVoiceHotkey))
+  ) {
+    throw new Error('companion life: invalid proactiveVoiceHotkey')
+  }
+  const proactiveDailyMaxTurns: unknown = settings.proactiveDailyMaxTurns
+  if (
+    proactiveDailyMaxTurns !== undefined
+    && (typeof proactiveDailyMaxTurns !== 'number'
+      || !Number.isInteger(proactiveDailyMaxTurns)
+      || proactiveDailyMaxTurns < 0
+      || proactiveDailyMaxTurns > 100)
+  ) {
+    throw new Error('companion life: invalid proactiveDailyMaxTurns')
+  }
+  const proactiveDailyMaxTokens: unknown = settings.proactiveDailyMaxTokens
+  if (
+    proactiveDailyMaxTokens !== undefined
+    && (typeof proactiveDailyMaxTokens !== 'number'
+      || !Number.isInteger(proactiveDailyMaxTokens)
+      || proactiveDailyMaxTokens < 0
+      || proactiveDailyMaxTokens > 500_000)
+  ) {
+    throw new Error('companion life: invalid proactiveDailyMaxTokens')
   }
 }
 function parseSettings(value: unknown): LifeSettings {
@@ -246,12 +292,8 @@ function parseDayPlan(value: unknown, expectedDate: string): DayPlan {
   }
 }
 async function read<T>(path: string, parse: (value: unknown) => T): Promise<T | undefined> {
-  let text: string
-  try { text = await readFile(path, 'utf8') }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
-    throw error
-  }
+  const text = await readTextStatCached(path)
+  if (text === undefined) return undefined
   try {
     const data: unknown = JSON.parse(text)
     return parse(data)
@@ -287,12 +329,12 @@ async function initializeLife(directory: string, now: number): Promise<void> {
       await mkdir(dirname(path), { recursive: true, mode: 0o700 })
       await withCompanionFileLock(path, async () => {
         if (await read(path, parse) !== undefined) return
-        await writeFileAtomic(path, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+        await writeUtf8IfChanged(path, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
       })
     }
     await seed(join(directory, 'schedule.json'), parseSchedule, builtinSchedule(now))
     for (const date of [day, tomorrow]) await seed(join(directory, 'dayplan', `${date}.json`), value => parseDayPlan(value, date), builtinDayPlan(date, now))
-    await writeFileAtomic(marker, `${JSON.stringify(defaultLifeSettings(), null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+    await writeUtf8IfChanged(marker, `${JSON.stringify(defaultLifeSettings(), null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
   })
 }
 
@@ -422,7 +464,7 @@ export class HomeLifeStore {
       const result = update(previous)
       if (result.write) {
         signal.throwIfAborted()
-        await writeFileAtomic(path, `${JSON.stringify(result.value, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+        await writeUtf8IfChanged(path, `${JSON.stringify(result.value, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
       }
       publish(result.value)
     }, { signal })

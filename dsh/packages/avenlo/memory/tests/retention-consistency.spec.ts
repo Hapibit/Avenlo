@@ -4,6 +4,7 @@ import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { MemoryStore } from '../src/store.ts'
+import { closeRuntimeDb } from '../src/runtime-db.ts'
 import { parseRecent } from '../src/durable.ts'
 import type { MemoryCategory, MemoryId } from '../src/types.ts'
 
@@ -12,6 +13,7 @@ const source = { sessionId: SessionId('original-user'), seqs: [1], detail: '原�
 const eventSource = { ...source, seqs: [9], detail: '独立的部署事件' }
 afterEach(async () => {
   for (const directory of directories.splice(0)) {
+    closeRuntimeDb(directory)
     if (!resolve(directory).startsWith(resolve(tmpdir()) + sep + 'avenlo-retention-fix-')) throw new Error('unexpected cleanup path')
     await rm(directory, { recursive: true, force: true })
   }
@@ -36,7 +38,7 @@ it('does not turn an empty model query into a complete approved-memory listing',
   expect(store.listApproved().map(record => record.id)).toEqual([fact.id])
 })
 
-it('rejects unlinked known facts and their provenance while permitting an independent event', async () => {
+it('rejects unlinked known facts and their source records while permitting an independent event', async () => {
   const { store } = await fixture()
   const fact = await approve(store, '用户偏好绿茶')
   await expect(store.appendRecent({ text: '用户偏好绿茶。', source: eventSource, sharing: 'session' })).rejects.toThrow(/memory_ids|关联/)
@@ -116,7 +118,7 @@ it('cleans old replacement roots without reviving the superseded value after for
   expect(reopened.renderRecent(source.sessionId, new Set())).toBe('')
 })
 
-it('forgets every merged provenance after another correction and reopening', async () => {
+it('forgets every merged source record after another correction and reopening', async () => {
   const { store, directory } = await fixture(), view = { sessionId: source.sessionId }
   const proposal = (text: string, seq: number) => ({ category: 'user_fact' as const, text, source: { ...source, seqs: [seq] }, scope: { kind: 'session' as const, sessionId: source.sessionId } })
   const first = (await store.remember(proposal('本周准备报告', 1), view)).record!

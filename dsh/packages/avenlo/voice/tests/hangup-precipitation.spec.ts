@@ -1,0 +1,169 @@
+import { describe, expect, it, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import { LiveCallRegistry } from '../src/controller.ts'
+import {
+  extractVoicePrecipitationPayload,
+  precipitateVoiceCallOnHangup,
+} from '../src/hangup-precipitation.ts'
+import { createFakeAliyunProvider, createTestAgent } from './test-doubles.ts'
+
+async function flushMicrotasks(): Promise<void> {
+  await new Promise<void>(resolve => setTimeout(resolve, 15))
+}
+
+describe('avenlo-voice post-hangup memory and oral commitment precipitation', () => {
+  it('extracts meaningful exchanges and oral commitments while filtering fillers and secrets', () => {
+    const payload = extractVoicePrecipitationPayload([
+      { role: 'user', text: '嗯嗯' },
+      { role: 'user', text: '我的 API key: sk-1234567890abcdefghijk 不要告诉别人' },
+      { role: 'user', text: '明天上午九点记得提醒我提交项目周报' },
+      { role: 'assistant', text: '好的，明天上午九点我准时提醒你提交周报。' },
+      { role: 'user', text: '我最近在把 Rust 异步运行时从 async-std 迁到 tokio' },
+      { role: 'assistant', text: '迁到 tokio 后生态和 tracing 集成会顺手很多。' },
+      { role: 'user', text: '明天上午九点记得提醒我提交项目周报！' },
+    ], { sessionId: 'sess-voice-1', callId: 'call-1', at: 1_765_000_000_000 })
+
+    expect(payload).toBeDefined()
+    expect(payload?.exchanges).toHaveLength(2)
+    expect(payload?.exchanges[0]).toEqual({
+      userText: '明天上午九点记得提醒我提交项目周报',
+      replyText: '好的，明天上午九点我准时提醒你提交周报。',
+      isCommitment: true,
+    })
+    expect(payload?.exchanges[1]).toEqual({
+      userText: '我最近在把 Rust 异步运行时从 async-std 迁到 tokio',
+      replyText: '迁到 tokio 后生态和 tracing 集成会顺手很多。',
+      isCommitment: false,
+    })
+    expect(payload?.commitments).toEqual(['明天上午九点记得提醒我提交项目周报'])
+  })
+
+  it('safely degrades when no memory or companion service is mounted', async () => {
+    const res = await precipitateVoiceCallOnHangup({
+      sessionId: 'sess-empty',
+      callId: 'call-empty',
+      spoken: [{ role: 'user', text: '今晚记得提醒我看一下部署日志' }],
+    })
+    expect(res).toEqual({
+      attempted: 1,
+      submittedToMemory: 0,
+      submittedToCompanion: 0,
+      skippedReason: 'no-target-service',
+    })
+
+    const fillerOnly = await precipitateVoiceCallOnHangup({
+      ctx: new Context(),
+      sessionId: 'sess-filler',
+      callId: 'call-filler',
+      spoken: [{ role: 'user', text: '好的' }],
+    })
+    expect(fillerOnly.skippedReason).toBe('no-meaningful-transcript')
+  })
+
+  it('submits spoken turns asynchronously on Omni call hangup, deduplicates close(), and never blocks or throws', async () => {
+    const ctx = new Context()
+    const recordedCues: unknown[] = []
+    let releaseSlowMemory!: () => void
+    const slowGate = new Promise<void>((resolve) => { releaseSlowMemory = resolve })
+
+    const recordEphemeralCue = vi.fn(async (payload: unknown) => {
+      recordedCues.push(payload)
+      if (recordedCues.length === 1) {
+        await slowGate
+        throw new Error('simulated transient memory error')
+      }
+      return undefined
+    })
+    const recordVoiceCommitment = vi.fn(async () => {
+      throw new Error('simulated companion failure')
+    })
+    ctx.provide('avenloMemoryConsolidate' as never, { recordEphemeralCue } as never)
+    ctx.provide('avenloCompanion' as never, { recordVoiceCommitment } as never)
+
+    const settled = vi.fn()
+    const { agent } = createTestAgent('sess-omni-hangup')
+    const { provider, getEvents } = createFakeAliyunProvider()
+    const registry = new LiveCallRegistry(() => agent, {
+      ctx,
+      aliyun: provider,
+      onCallTranscriptSettled: settled,
+    })
+
+    const handle = await registry.start({ sessionId: 'sess-omni-hangup' })
+    const events = getEvents()!
+    events.onEvent({ type: 'session.started', session: { id: 'fixture-call' } })
+    events.onEvent({
+      type: 'turn.done',
+      turn: { role: 'user', transcript: '明天下午记得提醒我给测试环境续期证书' },
+    })
+    events.onEvent({
+      type: 'turn.done',
+      turn: { role: 'user', transcript: '以后技术文档默认用中文写，代码标识符保留英文' },
+    })
+
+    // Hangup must resolve immediately even while memory cue persistence is still pending!
+    await handle.close()
+    // Second close must be idempotent and never trigger duplicate precipitation.
+    await handle.close()
+    await flushMicrotasks()
+    expect(recordEphemeralCue).toHaveBeenCalledTimes(1)
+
+    releaseSlowMemory()
+    await vi.waitFor(() => {
+      expect(recordEphemeralCue).toHaveBeenCalledTimes(2)
+      expect(recordVoiceCommitment).toHaveBeenCalledTimes(1)
+      expect(settled).toHaveBeenCalledTimes(1)
+    })
+
+    expect(recordedCues[0]).toMatchObject({
+      petId: 'voice',
+      sessionId: 'sess-omni-hangup',
+      userText: '明天下午记得提醒我给测试环境续期证书',
+    })
+    expect(recordedCues[1]).toMatchObject({
+      petId: 'voice',
+      sessionId: 'sess-omni-hangup',
+      userText: '以后技术文档默认用中文写，代码标识符保留英文',
+    })
+    await ctx.fiber.dispose()
+  })
+
+  it('precipitates sessionOwned (ASR-TTS) call transcripts cleanly on hangup and skips empty calls', async () => {
+    const ctx = new Context()
+    const recordEphemeralCue = vi.fn(async () => undefined)
+    ctx.provide('avenloMemoryConsolidate' as never, { recordEphemeralCue } as never)
+
+    const { agent } = createTestAgent('sess-owned-hangup')
+    const { provider, getEvents } = createFakeAliyunProvider({ sessionOwned: true })
+    const registry = new LiveCallRegistry(() => agent, {
+      ctx,
+      aliyun: provider,
+      turnSettleMs: 0,
+      turnContinuationMs: 0,
+    })
+
+    const handle = await registry.start({ sessionId: 'sess-owned-hangup' })
+    const events = getEvents()!
+    events.onEvent({ type: 'session.started', session: { id: 'fixture-call' } })
+    events.onFinalTranscript?.('owned-u-1', '周末我们约好一起重构记忆检索模块')
+    await flushMicrotasks()
+    await handle.close()
+
+    await vi.waitFor(() => {
+      expect(recordEphemeralCue).toHaveBeenCalledWith(expect.objectContaining({
+        petId: 'voice',
+        sessionId: 'sess-owned-hangup',
+        userText: '周末我们约好一起重构记忆检索模块',
+      }))
+    })
+
+    // A call with zero spoken transcripts safely skips without calling memory.
+    recordEphemeralCue.mockClear()
+    const emptyHandle = await registry.start({ sessionId: 'sess-owned-hangup' })
+    await emptyHandle.close()
+    await flushMicrotasks()
+    expect(recordEphemeralCue).not.toHaveBeenCalled()
+
+    await ctx.fiber.dispose()
+  })
+})

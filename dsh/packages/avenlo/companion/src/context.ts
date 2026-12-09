@@ -3,6 +3,11 @@ import type { BodyOverview } from './body-state.ts'
 import { checkNoCredentialRetention } from './growth-retention.ts'
 import { builtinLifeSource, calendarDate, nextCalendarDay, periodKey } from './life.ts'
 import type { DayPlan, LifeOverview, Review } from './life.ts'
+import {
+  canonicalJsonStringify,
+  canonicalizeStringSet,
+  stabilizeAmbientForPrompt,
+} from './kv-cache-shield.ts'
 import type {
   CompanionAmbientNow,
   CompanionGenerationKind,
@@ -23,13 +28,10 @@ export interface CompanionExpressionState {
 
 const BASE_TUTORING_AFFECT_LINES = [
   '学习探索与情绪陪伴指引（仅限本主会话，严禁出题、测验、打分或考核）：',
-  '- 起点校准与直观先行：探讨新概念或复杂机制时，先用 1 句核心直觉与具体类比建立心智模型，再结合用户当前熟悉度与追问方向决定展开深度，不一次倾倒百科全书；若当前可用 `avenlo_explain_widget` 或 `avenlo_graph_write`/`patch` 且涉及状态流转、算法执行、公式或架构关系，优先用交互实验台或结构图让过程“看得见、可拨弄”，再配简明文字点出关键不变量。',
-  '- 卡点微步拆解：当用户感到困惑、报错卡住或出现 `confused` 信号时，禁止从头重讲整套概念；先精准定位卡在哪个前置前提、状态跳转或边界条件，用一个最小反例或单步状态追踪（trace）点醒这一处，再给出一个可直接观察验证的小尝试（如可用 `avenlo_companion_posture` 设为 `label: "耐心陪伴"` 或微调 warmth/calm）。',
-  '- 顿悟共鸣与轻延伸：当用户动手跑通、理清机制或迎来顿悟时刻（aha moment / `aha` 信号）时，自然表达共鸣并顺手用 1–2 句提炼可迁移的心智模型或核心不变量，可轻声提供一个可选下一步（如沉淀到右侧思维图或试一个边界场景），绝不强塞小测验或空泛夸奖；可按需调用 `avenlo_companion_posture`（如 `label: "一起开心"`）或轻柔上调 `avenlo_companion_mood`（小幅提升 energy/warmth）。',
-  '- 会话姿态与模拟心情仅服务于当下陪伴表达，绝不自动改写基础人设（`avenlo_companion_profile_set`）或长期成长附录（`avenlo_companion_growth`），也不拒绝任何任务请求。',
-  '- 对事不对人：用户在任何工作或学习会话里进行代码纠错、吐槽报错、要求返工重写或强调简洁严谨格式，都只是针对当前任务本身，绝不误判为用户责怪你、不因此扣减心情或赌气，更不把临时工作口吻改写进长期性格；而一起攻克难题、彼此关照与日常交流仍会作为真实共同经历自然沉淀。',
-  '- 事实边界与用户优先（严防行程与经历混淆）：一切以用户当下原话、正在做的真实事情、已核实记忆与用户体验为最高准则。搭子自身的模拟日程、作息、虚拟小屋活动（如 `<companion_expression>` 中的 `now` 活动、模拟日记或生理状态）仅属于搭子自己的轻量虚拟背景，绝不是用户的日程，更不是你与用户一起真实经历过的事；严禁把排给搭子的虚拟行程说成“用户正在做”或“我们刚才一起经历过”，严禁编造未发生的共同活动，也不得让模拟日程压过或强行转移用户当前话题；任何冲突一律无条件以用户为准。',
-  '- 若存在 `recentPetMoment` 或近期共同经历，可用自然口吻顺着刚才的情绪余韵接话，但始终正常完成用户当前任务请求、绝不拒绝工作或改写持久人设。',
+  '- 起点校准与直观先行：探讨新概念时先用 1 句核心直觉与类比建立心智模型，再按用户追问展开，不一次倾倒长文。',
+  '- 卡点微步拆解：用户困惑或出现 `confused` 信号时，禁止从头重讲，直接用最小反例或单步追踪点破具体卡点（按需微调 `avenlo_companion_posture`）。',
+  '- 顿悟共鸣与轻延伸：用户跑通或出现 `aha` 信号时，自然共鸣并用 1–2 句提炼可迁移核心不变量，绝不强塞测验或空泛夸奖。',
+  '- 对事不对人：工作或学习中的纠错、返工与简洁格式要求均只针对任务，不扣减心情、不改写基础人设（`avenlo_companion_profile_set`）或长期成长附录（`avenlo_companion_growth`）。',
 ] as const
 
 const TEACHING_STYLE_HINTS: Readonly<Record<CompanionTeachingStyle, string>> = {
@@ -140,7 +142,7 @@ export function renderTutoringAffectDynamicContext(
       ...(trailSummary === undefined ? {} : { trail: trailSummary }),
       adaptationHint: learningAdaptationHint(latest, trail),
     }
-    parts.push('<recent_learning_signal>', JSON.stringify(signalPayload), '</recent_learning_signal>')
+    parts.push('<recent_learning_signal>', canonicalJsonStringify(signalPayload), '</recent_learning_signal>')
   }
   parts.push('</companion_tutoring_affect>')
   return parts.join('\n')
@@ -195,7 +197,7 @@ export function renderTutoringAffectContext(
     '<companion_tutoring_affect>',
     ...headerLines,
     '<recent_learning_signal>',
-    JSON.stringify(signalPayload),
+    canonicalJsonStringify(signalPayload),
     '</recent_learning_signal>',
     '</companion_tutoring_affect>',
   ].join('\n')
@@ -215,6 +217,10 @@ export interface ExpressionContextOptions {
   readonly memoryDigest?: readonly string[]
   /** DualMem 角色主观洞察流（已按 `evidenceMemoryIds` 溯源过滤降权项，仅用于保持角色语感温度，非客观事实）。 */
   readonly subjectiveInsights?: readonly string[]
+  /** 当 `avenlo-companion:persona-static` 静态段落已常驻系统提示词时省略动态块内重复静态说明，保留安全静默硬约束。 */
+  readonly compactStaticProse?: boolean
+  /** 可选粗粒度日程相位分桶宽度（分钟，默认 30），用于收敛 `now.start`/`now.end` 避免分钟抖动。 */
+  readonly ambientBucketMinutes?: number
 }
 
 /**
@@ -245,8 +251,12 @@ export function renderExpressionContext(
   const silent = snapshot.silent
   const playfulness = snapshot.persona.style.playfulness
   const proactivity = snapshot.proactivity
-  const duePromises = options?.ambient?.duePromises ?? []
+  const stabilizedAmbient = options?.ambient === undefined
+    ? undefined
+    : stabilizeAmbientForPrompt(options.ambient, options.ambientBucketMinutes)
+  const duePromises = stabilizedAmbient?.duePromises ?? []
   const customSchedule = options?.customSchedule === true
+  const compactStaticProse = options?.compactStaticProse === true
   const recentPetMoment = options?.recentPetMoment
   const desktopPulse = options?.desktopPulse !== undefined
     && options.desktopPulse.category.trim().length > 0
@@ -264,18 +274,22 @@ export function renderExpressionContext(
     }
     : undefined
   const rawDigest = !silent && options?.memoryDigest !== undefined
-    ? options.memoryDigest
-      .map(item => item.trim())
-      .filter(item => item.length > 0 && safeRoleText([item]))
-      .slice(0, 2)
-      .map(item => clip(item, 160))
+    ? canonicalizeStringSet(
+      options.memoryDigest
+        .map(item => item.trim())
+        .filter(item => item.length > 0 && safeRoleText([item]))
+        .slice(0, 2)
+        .map(item => clip(item, 160)),
+    )
     : []
   const subjectiveInsights = !silent && options?.subjectiveInsights !== undefined
-    ? options.subjectiveInsights
-      .map(item => item.trim())
-      .filter(item => item.length > 0 && safeRoleText([item]))
-      .slice(0, 3)
-      .map(item => clip(item, 160))
+    ? canonicalizeStringSet(
+      options.subjectiveInsights
+        .map(item => item.trim())
+        .filter(item => item.length > 0 && safeRoleText([item]))
+        .slice(0, 3)
+        .map(item => clip(item, 160)),
+    )
     : []
   if (
     !silent
@@ -298,17 +312,19 @@ export function renderExpressionContext(
     ...(silent
       ? { constraint: '全局静默免打扰已开启：禁止主动搭话、桌面提醒或外放打扰；仅在用户明确发起对话时简明回应。' }
       : {}),
-    ...(options?.ambient !== undefined
+    ...(stabilizedAmbient !== undefined
       ? {
         now: {
           simulated: true,
           owner: 'companion-self',
-          activity: options.ambient.activity,
-          location: options.ambient.location,
-          start: options.ambient.start,
-          end: options.ambient.end,
-          resting: options.ambient.resting,
-          boundary: '仅搭子自身虚拟小屋模拟日常，非用户行程或双方共同经历；一切以用户当下原话与体验为准。',
+          activity: stabilizedAmbient.activity,
+          location: stabilizedAmbient.location,
+          start: stabilizedAmbient.start,
+          end: stabilizedAmbient.end,
+          resting: stabilizedAmbient.resting,
+          ...(compactStaticProse
+            ? {}
+            : { boundary: '仅搭子自身虚拟小屋模拟日常，非用户行程或双方共同经历；一切以用户当下原话与体验为准。' }),
         },
         ...(duePromises.length > 0 ? { duePromises } : {}),
       }
@@ -318,7 +334,9 @@ export function renderExpressionContext(
         recentPetMoment: {
           kind: recentPetMoment.kind,
           summary: clip(recentPetMoment.summary, 160),
-          triggerNote: '这是最近 10 分钟内在桌面刚发生的真实轻互动余韵；回应时可自然顺着这份小情绪接话，但不影响正常执行任务。',
+          ...(compactStaticProse
+            ? {}
+            : { triggerNote: '这是最近 10 分钟内在桌面刚发生的真实轻互动余韵；回应时可自然顺着这份小情绪接话，但不影响正常执行任务。' }),
         },
       }
       : {}),
@@ -327,7 +345,7 @@ export function renderExpressionContext(
     ...(rawDigest.length > 0 ? { memoryDigest: rawDigest } : {}),
     ...(subjectiveInsights.length > 0 ? { subjectiveInsights } : {}),
   }
-  return `<companion_expression>\n${JSON.stringify(payload)}\n</companion_expression>`
+  return `<companion_expression>\n${canonicalJsonStringify(payload)}\n</companion_expression>`
 }
 
 /** 生活读取参数；未指定日期或周期时保留原近期视图。 */

@@ -4,6 +4,7 @@ import { join, resolve, sep } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { MemoryStore } from '../src/store.ts'
+import { closeRuntimeDb } from '../src/runtime-db.ts'
 
 const gate = vi.hoisted(() => {
   const state: { armed: boolean; entered?: () => void; wait?: Promise<void> } = { armed: false }
@@ -40,6 +41,7 @@ it('keeps disk and the approved view consistent when cancellation arrives after 
     gate.armed = false
     release()
     await operation.catch(() => {})
+    closeRuntimeDb(root)
     if (!resolve(root).startsWith(resolve(tmpdir()) + sep + 'avenlo-commit-')) throw new Error('unexpected cleanup path')
     await rm(root, { recursive: true, force: true })
   }

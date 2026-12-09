@@ -13,7 +13,7 @@ import { lstat, mkdir, readdir, readFile, rm, unlink, writeFile } from 'node:fs/
 import { dirname, join, relative, sep } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import type {} from '@deepseek-ai/dsh-agent'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import type {} from '@deepseek-ai/dsh-plugin-state'
 import type { Session, SessionId } from '@deepseek-ai/dsh-session'
@@ -55,8 +55,10 @@ import {
 } from './slots.ts'
 import type { FileSlotInspection, FileSlotRegion, ProtectedEditValidation } from './slots.ts'
 import {
+  buildPracticeBoundaryToolDefinition,
   fitPracticeSnapshot,
   isRawTestWorkdirAllowed,
+  PRACTICE_BOUNDARY_TOOL_KEYWORDS,
   PracticeBoundaryController,
   PracticeStateRegistry,
   reconstructCandidateContent,
@@ -69,7 +71,35 @@ import {
   resolvePracticeWorkspaceRoot,
   createPracticeToolGuard,
 } from './tools.ts'
-import type { OwningRootLineage, ProtectBoundaryInput } from './tools.ts'
+import type {
+  OptionalPracticeToolDeferralService,
+  OwningRootLineage,
+  ProtectBoundaryInput,
+} from './tools.ts'
+import {
+  buildTransferCheckEvent,
+  createInitialPedagogyState,
+  diagnoseLearnerBlocker,
+  PEDAGOGY_ANTI_GHOSTWRITING_RULE,
+  PEDAGOGY_CONSECUTIVE_FAILURE_THRESHOLD,
+  PEDAGOGY_HINT_TIER_KINDS,
+  resolveNextHintStep,
+} from './pedagogy.ts'
+import type {
+  DiagnoseLearnerBlockerInput,
+  LearnerBlockerDiagnosis,
+  LearnerBlockerKind,
+  PedagogyFsrsRating,
+  PedagogyFsrsRatingLabel,
+  PedagogyHintStepResolution,
+  PedagogyHintTier,
+  PedagogyHintTierKind,
+  PedagogyScaffoldState,
+  PedagogyTransferCheckContext,
+  PedagogyTransferCheckEvent,
+  PedagogyTransferCheckSlotSummary,
+  ResolveNextHintInput,
+} from './pedagogy.ts'
 import { PracticeUiRemote } from './remote.ts'
 import {
   createMandateToolGuard,
@@ -106,21 +136,49 @@ import type {
   PracticeLimits,
   PracticeMode,
   PracticePluginStateSnapshot,
+  PracticeScaffoldingProjection,
   PracticeUiStatus,
+  PracticeVerificationFailureReason,
+  PracticeVerifiedEvent,
+  PracticeVerifiedSlotSummary,
   SlotInspectionSummary,
 } from './types.ts'
+
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    /**
+     * Broadcast structured verification results after a whitelisted test run settles
+     * under `'protected-core'` practice protection (on both pass and failure).
+     * @param payload - Verified paths, slot completion snapshot, and pass/fail verdict.
+     * @mode emit
+     */
+    'avenlo/practice-verified'(payload: PracticeVerifiedEvent): void
+    /**
+     * Read-only pedagogical transfer-check and FSRS-6 review rating signal broadcast after
+     * `avenlo/practice-verified` settles under `'protected-core'`. Never writes directly
+     * into `memory` or `graph` stores.
+     * @param payload - Suggested FSRS-6 rating (`again`/`hard`/`good`/`easy`) and protected topic summary.
+     * @mode emit
+     */
+    'avenlo/pedagogy-transfer-check'(payload: PedagogyTransferCheckEvent): void
+  }
+}
 
 export { PracticeUiRemote } from './remote.ts'
 
 export {
+  buildPracticeBoundaryToolDefinition,
+  buildTransferCheckEvent,
   canonicalRealpathSync,
   compileGlob,
   CONFIRM_CLEAR_LABEL,
   CONFIRM_PROTECT_LABEL,
   CONFIRM_RELAX_LABEL,
+  createInitialPedagogyState,
   createMandateToolGuard,
   createPracticeToolGuard,
   detectTestWeakening,
+  diagnoseLearnerBlocker,
   evaluateOwnerTurnHandoffEvent,
   evaluatePathProtection,
   extractCommandTextFromArgs,
@@ -143,7 +201,11 @@ export {
   normalizeGlobList,
   normalizeGlobPattern,
   parseExplicitHandoffDirective,
+  PEDAGOGY_ANTI_GHOSTWRITING_RULE,
+  PEDAGOGY_CONSECUTIVE_FAILURE_THRESHOLD,
+  PEDAGOGY_HINT_TIER_KINDS,
   PRACTICE_BOUNDARY_TOOL,
+  PRACTICE_BOUNDARY_TOOL_KEYWORDS,
   PRACTICE_CORRUPT_NOTE,
   PRACTICE_GUIDANCE_NOTE,
   PRACTICE_MAX_BYTES,
@@ -156,6 +218,7 @@ export {
   TaskMandateRegistry,
   reconstructCandidateContent,
   registerPracticeBoundaryTool,
+  resolveNextHintStep,
   resolveOwningRootAgent,
   resolveOwningRootLineage,
   resolveOwningRootSessionId,
@@ -169,13 +232,26 @@ export {
 export type {
   AttentionGateEscalationRecord,
   CurrentTurnOwnerHandoff,
+  DiagnoseLearnerBlockerInput,
   ExplicitHandoffDirective,
   FileSlotInspection,
   FileSlotRegion,
+  LearnerBlockerDiagnosis,
+  LearnerBlockerKind,
   LoadedBoundaryRecord,
   OptionalAttentionGateService,
+  OptionalPracticeToolDeferralService,
   OwningRootLineage,
   PathProtectionVerdict,
+  PedagogyFsrsRating,
+  PedagogyFsrsRatingLabel,
+  PedagogyHintStepResolution,
+  PedagogyHintTier,
+  PedagogyHintTierKind,
+  PedagogyScaffoldState,
+  PedagogyTransferCheckContext,
+  PedagogyTransferCheckEvent,
+  PedagogyTransferCheckSlotSummary,
   PolicyRevisionDomain,
   PolicyRevisionVector,
   PracticeBlockedDetail,
@@ -185,9 +261,14 @@ export type {
   PracticeLimits,
   PracticeMode,
   PracticePluginStateSnapshot,
+  PracticeScaffoldingProjection,
   PracticeUiStatus,
+  PracticeVerificationFailureReason,
+  PracticeVerifiedEvent,
+  PracticeVerifiedSlotSummary,
   ProtectBoundaryInput,
   ProtectedEditValidation,
+  ResolveNextHintInput,
   SlotInspectionSummary,
   TaskMandate,
   TestWeakeningVerdict,
@@ -311,12 +392,21 @@ async function snapshotProtectedFiles(
   return { entries: result, truncated }
 }
 
+interface ProtectedVerificationResult {
+  readonly error?: string
+  readonly tamperedPaths: readonly string[]
+  readonly truncated: boolean
+}
+
+const MAX_VERIFIED_SLOT_FILES = 200
+const MAX_VERIFIED_SLOT_FILE_BYTES = 262_144
+
 async function verifyAndRestoreProtectedFiles(
   workspaceRoot: string,
   protectedGlobs: readonly string[],
   allowGlobs: readonly string[],
   before: ProtectedSnapshotResult,
-): Promise<string | undefined> {
+): Promise<ProtectedVerificationResult> {
   const after = await snapshotProtectedFiles(workspaceRoot, protectedGlobs, allowGlobs, false)
   const tampered: string[] = []
   let hasUnbufferedTamper = false
@@ -352,14 +442,191 @@ async function verifyAndRestoreProtectedFiles(
       }
     }
   }
-  if (tampered.length === 0 && !after.truncated) return undefined
+  if (tampered.length === 0 && !after.truncated) {
+    return { tamperedPaths: [], truncated: false }
+  }
   if (tampered.length === 0) {
-    return 'practice: 受保护文件数超过快照上限，已拒绝信任本次测试执行状态。'
+    return {
+      error: 'practice: 受保护文件数超过快照上限，已拒绝信任本次测试执行状态。',
+      tamperedPaths: [],
+      truncated: true,
+    }
   }
   if (hasUnbufferedTamper) {
-    return `practice: 测试命令执行期间检测到受保护核心文件被篡改（超大文件超出内存快照上限，已跳过自动覆盖：${tampered.join(', ')}）。`
+    return {
+      error: `practice: 测试命令执行期间检测到受保护核心文件被篡改（超大文件超出内存快照上限，已跳过自动覆盖：${tampered.join(', ')}）。`,
+      tamperedPaths: tampered,
+      truncated: after.truncated,
+    }
   }
-  return `practice: 测试命令执行期间检测到受保护核心文件被篡改并已自动还原（${tampered.join(', ')}）。`
+  return {
+    error: `practice: 测试命令执行期间检测到受保护核心文件被篡改并已自动还原（${tampered.join(', ')}）。`,
+    tamperedPaths: tampered,
+    truncated: after.truncated,
+  }
+}
+
+function collectVerifiedSlotSummaries(before: ProtectedSnapshotResult): {
+  readonly slots: readonly PracticeVerifiedSlotSummary[]
+  readonly remainingHumanSlotCount: number
+  readonly allHumanSlotsCompleted: boolean
+} {
+  const slots: PracticeVerifiedSlotSummary[] = []
+  let remainingHumanSlotCount = 0
+  let hasMalformed = false
+  const sortedPaths = [...before.entries.keys()].sort((a, b) => a.localeCompare(b))
+  for (const relPath of sortedPaths) {
+    if (slots.length >= MAX_VERIFIED_SLOT_FILES) break
+    const entry = before.entries.get(relPath)
+    if (entry === undefined || entry.bytes === undefined) continue
+    if (entry.bytes.byteLength > MAX_VERIFIED_SLOT_FILE_BYTES || entry.bytes.includes(0)) continue
+    const inspection = inspectFileSlots(entry.bytes.toString('utf8'))
+    const remainingHumanSlotIds = inspection.humanSlots.map(slot => slot.id)
+    remainingHumanSlotCount += remainingHumanSlotIds.length
+    if (inspection.malformed.length > 0) hasMalformed = true
+    slots.push({
+      filePath: relPath,
+      hasMarkers: inspection.hasMarkers,
+      remainingHumanSlotIds,
+      aiSlotIds: inspection.aiSlots.map(slot => slot.id),
+      malformed: inspection.malformed,
+    })
+  }
+  return {
+    slots,
+    remainingHumanSlotCount,
+    allHumanSlotsCompleted: remainingHumanSlotCount === 0 && !hasMalformed,
+  }
+}
+
+function isFailedTestToolResult(result: unknown): boolean {
+  if (!isPlainRecord(result)) return false
+  if (result.isError === true) return true
+  if (isPlainRecord(result.value)) {
+    const exitCode = result.value.exitCode
+    if (typeof exitCode === 'number' && Number.isFinite(exitCode) && exitCode !== 0) return true
+    if (result.value.ok === false || result.value.passed === false) return true
+  }
+  return false
+}
+
+interface SessionVerificationTracker {
+  consecutiveFailures: number
+  priorFailures: number
+  scaffoldState?: PedagogyScaffoldState
+}
+
+function extractToolErrorSignals(result: unknown, failureReason?: PracticeVerificationFailureReason): string[] {
+  const signals: string[] = []
+  if (failureReason !== undefined) signals.push(failureReason)
+  if (!isPlainRecord(result)) return signals
+  if (Array.isArray(result.content)) {
+    for (const block of result.content) {
+      if (!isPlainRecord(block) || typeof block.text !== 'string') continue
+      for (const rawLine of block.text.split(/\r?\n/u)) {
+        const trimmed = rawLine.trim()
+        if (trimmed.length > 0) {
+          signals.push(trimmed.slice(0, 200))
+          if (signals.length >= 4) return signals
+        }
+      }
+    }
+  }
+  return signals
+}
+
+const INITIAL_SCAFFOLD_STATE: PedagogyScaffoldState = {
+  currentTier: 1,
+  attemptsAtTier: 0,
+  totalAttempts: 0,
+  consecutiveFailures: 0,
+  consecutiveSuccesses: 0,
+  hintsIssued: 0,
+}
+
+function emitPracticeVerified(
+  ctx: Context,
+  payload: PracticeVerifiedEvent,
+  trackers: Map<SessionId, SessionVerificationTracker>,
+  controller: PracticeBoundaryController,
+  locale?: 'zh' | 'en',
+  errorSignals?: readonly string[],
+): void {
+  try {
+    if (typeof ctx.emit === 'function') {
+      ctx.emit('avenlo/practice-verified', payload)
+    }
+  } catch (error: unknown) {
+    const kind = error instanceof Error ? error.name : typeof error
+    ctx.logger.warn('Practice verification listener failed for %s (%s)', payload.sessionId, kind)
+  }
+
+  const tracker = trackers.get(payload.sessionId) ?? { consecutiveFailures: 0, priorFailures: 0 }
+  const currentScaffold = tracker.scaffoldState ?? INITIAL_SCAFFOLD_STATE
+  const priorHintsUsed = currentScaffold.hintsIssued
+  let transferEvent: PedagogyTransferCheckEvent
+  if (payload.passed) {
+    const priorFailures = tracker.priorFailures
+    tracker.consecutiveFailures = 0
+    if (payload.allHumanSlotsCompleted) {
+      tracker.priorFailures = 0
+    }
+    const step = resolveNextHintStep(currentScaffold, {
+      outcome: 'passed',
+      consecutiveFailures: 0,
+      remainingHumanSlotCount: payload.remainingHumanSlotCount,
+      protectedPaths: payload.protectedPaths,
+      ...(locale === undefined ? {} : { locale }),
+    })
+    tracker.scaffoldState = step.nextState
+    trackers.set(payload.sessionId, tracker)
+    controller.updateSessionScaffolding(payload.sessionId, {
+      tier: step.tier,
+      tierKind: step.tierKind,
+      blocker: step.diagnosis.blocker,
+      consecutiveFailures: step.nextState.consecutiveFailures,
+      diagnosticPrompt: step.diagnosis.diagnosticPrompt,
+    })
+    transferEvent = buildTransferCheckEvent(payload, {
+      priorFailures,
+      consecutiveFailures: 0,
+      ...(priorHintsUsed > 0 ? { hintsUsed: priorHintsUsed } : {}),
+    })
+  } else {
+    tracker.consecutiveFailures += 1
+    tracker.priorFailures += 1
+    const step = resolveNextHintStep(currentScaffold, {
+      outcome: 'failed',
+      consecutiveFailures: tracker.consecutiveFailures,
+      remainingHumanSlotCount: payload.remainingHumanSlotCount,
+      protectedPaths: payload.protectedPaths,
+      ...(errorSignals !== undefined && errorSignals.length > 0 ? { errorSignals } : {}),
+      ...(locale === undefined ? {} : { locale }),
+    })
+    tracker.scaffoldState = step.nextState
+    trackers.set(payload.sessionId, tracker)
+    controller.updateSessionScaffolding(payload.sessionId, {
+      tier: step.tier,
+      tierKind: step.tierKind,
+      blocker: step.diagnosis.blocker,
+      consecutiveFailures: step.nextState.consecutiveFailures,
+      diagnosticPrompt: step.diagnosis.diagnosticPrompt,
+    })
+    transferEvent = buildTransferCheckEvent(payload, {
+      priorFailures: Math.max(0, tracker.priorFailures - 1),
+      consecutiveFailures: tracker.consecutiveFailures,
+      ...(priorHintsUsed > 0 ? { hintsUsed: priorHintsUsed } : {}),
+    })
+  }
+
+  try {
+    if (typeof ctx.emit === 'function') {
+      ctx.emit('avenlo/pedagogy-transfer-check', transferEvent)
+    }
+  } catch (error: unknown) {
+    const kind = error instanceof Error ? error.name : typeof error
+    ctx.logger.warn('Pedagogy transfer-check listener failed for %s (%s)', payload.sessionId, kind)
+  }
 }
 
 interface OptionalJobViewLike {
@@ -458,7 +725,10 @@ export function apply(ctx: Context, config: Config = {}): void {
   const lifetime = new AbortController()
   const states = new PracticeStateRegistry(ctx, config.maxStateBytes ?? PRACTICE_MAX_BYTES)
   const store = new PracticeBoundaryStore(config.dshHome)
-  const controller = new PracticeBoundaryController(ctx, states, store)
+  const verificationTrackers = new Map<SessionId, SessionVerificationTracker>()
+  const controller = new PracticeBoundaryController(ctx, states, store, (sessionId) => {
+    verificationTrackers.delete(sessionId)
+  })
   const revisions = new PolicyRevisionTracker()
   const mandates = new TaskMandateRegistry(ctx, revisions)
   new PracticeUiRemote(ctx, controller, lifetime.signal)
@@ -515,12 +785,60 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (baseline.truncated) {
         throw new PracticeError('INVALID_BOUNDARY', 'practice: 受保护文件数超过快照上限，拒绝自动运行测试命令，请缩小保护范围。')
       }
+      const protectedPaths = [...baseline.entries.keys()].sort((a, b) => a.localeCompare(b))
+      const slotStats = collectVerifiedSlotSummaries(baseline)
+      const buildVerifiedEvent = (
+        passed: boolean,
+        tamperedPaths: readonly string[],
+        failureReason?: PracticeVerificationFailureReason,
+      ): PracticeVerifiedEvent => ({
+        sessionId: rootSessionId,
+        workspaceRoot,
+        command: commandText,
+        passed,
+        protectedGlobs: [...boundary.protectedGlobs],
+        protectedPaths,
+        tamperedPaths: [...tamperedPaths],
+        slots: slotStats.slots,
+        remainingHumanSlotCount: slotStats.remainingHumanSlotCount,
+        allHumanSlotsCompleted: slotStats.allHumanSlotsCompleted,
+        verifiedAt: new Date().toISOString(),
+        ...(failureReason === undefined ? {} : { failureReason }),
+      })
       const jobsService = peekJobsService(ctx)
       const beforeActiveJobs = new Set(listActiveJobIds(jobsService, caller.session.id))
       const release = controller.trackRawExecution(caller)
       let result: Awaited<ReturnType<typeof next>>
       try {
         result = await next()
+      } catch (execError: unknown) {
+        const rollback = await verifyAndRestoreProtectedFiles(
+          workspaceRoot,
+          boundary.protectedGlobs,
+          boundary.allowGlobs,
+          baseline,
+        )
+        const execErrorMsg = execError instanceof Error ? [execError.message.slice(0, 200)] : []
+        emitPracticeVerified(
+          ctx,
+          buildVerifiedEvent(
+            false,
+            rollback.tamperedPaths,
+            rollback.tamperedPaths.length > 0
+              ? 'tampered'
+              : rollback.truncated
+                ? 'snapshot-overflow'
+                : 'test-threw',
+          ),
+          verificationTrackers,
+          controller,
+          config.locale,
+          execErrorMsg,
+        )
+        if (rollback.error !== undefined) {
+          throw new PracticeError('INVALID_BOUNDARY', rollback.error, { cause: execError })
+        }
+        throw execError
       } finally {
         release()
       }
@@ -534,28 +852,59 @@ export function apply(ctx: Context, config: Config = {}): void {
         for (const jobId of jobsToKill) {
           killBackgroundJobBestEffort(jobsService, jobId, caller.session.id)
         }
-        const rollbackDetail = await verifyAndRestoreProtectedFiles(
+        const rollback = await verifyAndRestoreProtectedFiles(
           workspaceRoot,
           boundary.protectedGlobs,
           boundary.allowGlobs,
           baseline,
         )
+        emitPracticeVerified(
+          ctx,
+          buildVerifiedEvent(false, rollback.tamperedPaths, 'background-promoted'),
+          verificationTrackers,
+          controller,
+          config.locale,
+          ['background-promoted'],
+        )
         const jobList = [...jobsToKill].join(', ')
-        const suffix = rollbackDetail === undefined ? '' : `；${rollbackDetail}`
+        const suffix = rollback.error === undefined ? '' : `；${rollback.error}`
         throw new PracticeError(
           'INVALID_BOUNDARY',
           `practice: 测试命令超时晋升或转入后台执行（${promotedInfo?.kind ?? 'background'}${jobList.length > 0 ? `: ${jobList}` : ''}），已终止后台任务并按失败回滚${suffix}。`,
         )
       }
-      const tamperError = await verifyAndRestoreProtectedFiles(
+      const verification = await verifyAndRestoreProtectedFiles(
         workspaceRoot,
         boundary.protectedGlobs,
         boundary.allowGlobs,
         baseline,
       )
-      if (tamperError !== undefined) {
-        throw new PracticeError('INVALID_BOUNDARY', tamperError)
+      if (verification.error !== undefined) {
+        const failReason = verification.tamperedPaths.length > 0 ? 'tampered' : 'snapshot-overflow'
+        emitPracticeVerified(
+          ctx,
+          buildVerifiedEvent(
+            false,
+            verification.tamperedPaths,
+            failReason,
+          ),
+          verificationTrackers,
+          controller,
+          config.locale,
+          [failReason],
+        )
+        throw new PracticeError('INVALID_BOUNDARY', verification.error)
       }
+      const testFailed = isFailedTestToolResult(result)
+      const failReason = testFailed ? 'test-failed' : undefined
+      emitPracticeVerified(
+        ctx,
+        buildVerifiedEvent(!testFailed, [], failReason),
+        verificationTrackers,
+        controller,
+        config.locale,
+        testFailed ? extractToolErrorSignals(result, failReason) : undefined,
+      )
       return result
     }
     const release = controller.trackRawExecution(caller)
@@ -571,9 +920,16 @@ export function apply(ctx: Context, config: Config = {}): void {
     () => policyTools.guard(mandateGuard, { recheckAtDispatch: true, recheckBeforeOutput: true }),
     'dsh-avenlo-practice: subagent task mandate guard',
   )
+  let globalToolDisposer: (() => void) | undefined
+  if (ctx.get('agents') === undefined) {
+    globalToolDisposer = registerPracticeBoundaryTool(ctx, controller, lifetime.signal)
+  }
   ctx.effect(
-    () => registerPracticeBoundaryTool(ctx, controller, lifetime.signal),
-    'dsh-avenlo-practice: boundary tool',
+    () => () => {
+      globalToolDisposer?.()
+      globalToolDisposer = undefined
+    },
+    'dsh-avenlo-practice: fallback boundary tool',
   )
 
   for (const rootAgent of ctx.get('agents')?.roots() ?? []) {
@@ -594,19 +950,36 @@ export function apply(ctx: Context, config: Config = {}): void {
       mandates.delete(session.id)
       return
     }
+    verificationTrackers.delete(session.id)
     revisions.deleteSession(session.id)
     void controller.teardownSession(session.id)
   })
   ctx.inject(['agents'], (agentsCtx) => {
+    globalToolDisposer?.()
+    globalToolDisposer = undefined
+    const agentToolDisposers = new Map<Agent, () => void>()
+    const installAgentTool = (agent: Agent): void => {
+      if (lifetime.signal.aborted || agentToolDisposers.has(agent)) return
+      agentToolDisposers.set(agent, registerPracticeBoundaryTool(ctx, controller, lifetime.signal, agent))
+    }
+    const disposeAgentTool = (agent: Agent): void => {
+      const dispose = agentToolDisposers.get(agent)
+      if (dispose === undefined) return
+      agentToolDisposers.delete(agent)
+      dispose()
+    }
+
     for (const rootAgent of agentsCtx.agents.roots()) {
       restoreSession(rootAgent.session.id)
     }
     for (const existingAgent of agentsCtx.agents.list()) {
+      installAgentTool(existingAgent)
       if (existingAgent.session.header.origin === 'subagent') {
         mandates.issueForSubagent(existingAgent)
       }
     }
     agentsCtx.on('agent/created', ({ agent }) => {
+      installAgentTool(agent)
       if (agent.session.header.origin === 'subagent') {
         recordSubagentLineage(ctx, agent.session)
         mandates.issueForSubagent(agent)
@@ -615,18 +988,27 @@ export function apply(ctx: Context, config: Config = {}): void {
       restoreSession(agent.session.id)
     })
     agentsCtx.on('agent/disposed', ({ agent }) => {
+      disposeAgentTool(agent)
       if (agent.session.header.origin === 'subagent') {
         mandates.delete(agent.session.id)
         return
       }
       if (agentsCtx.get('sessions')?.get(agent.session.id) !== undefined) return
+      verificationTrackers.delete(agent.session.id)
       revisions.deleteSession(agent.session.id)
       void controller.teardownSession(agent.session.id)
     })
+    agentsCtx.effect(() => () => {
+      for (const dispose of agentToolDisposers.values()) {
+        dispose()
+      }
+      agentToolDisposers.clear()
+    }, 'dsh-avenlo-practice: agent boundary tools')
   })
 
   ctx.effect(() => async () => {
     lifetime.abort(new PracticeError('CONFIRMATION_REQUIRED', 'avenlo-practice disposed'))
+    verificationTrackers.clear()
     mandates.clear()
     revisions.dispose()
     controller.dispose()

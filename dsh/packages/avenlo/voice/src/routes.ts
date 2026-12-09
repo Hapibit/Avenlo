@@ -1,4 +1,4 @@
-import { STATUS_CODES, type IncomingMessage } from 'node:http'
+import { STATUS_CODES, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-connection'
@@ -30,7 +30,14 @@ import { clearDiskVoiceCaches } from './broadcast-cache.js'
 import { isCompanionMuted } from './companion-context.js'
 import type { LiveCallHandle, LiveCallRegistry, VoiceTransport } from './controller.js'
 import { liveFailureBody, liveFailureFromUnknown, LiveVoiceError, voiceConnectionError } from './failure.js'
-import { DEFAULT_LIVE_TRANSPORT, type LiveConnectionCode } from './kinds.js'
+import {
+  DEFAULT_LIVE_TRANSPORT,
+  DEFAULT_OPENAI_ASR_MODEL,
+  DEFAULT_OPENAI_TTS_MODEL,
+  DEFAULT_OPENAI_TTS_VOICE,
+  type LiveConnectionCode,
+  type VoiceProviderKind,
+} from './kinds.js'
 import { errorMessage, json, readJson, trustedRequest, writeSse } from './http.js'
 import {
   LEGACY_ACTION_HEADER,
@@ -41,6 +48,7 @@ import {
   LIVE_CALLS_PATH,
   LIVE_CANCEL_PATH,
   LIVE_EVENTS_PATH,
+  LIVE_LOCAL_DISCOVERY_PATH,
   LIVE_MICROPHONE_SETTINGS_PATH,
   LIVE_SETTINGS_PATH,
   LIVE_STATUS_PATH,
@@ -48,18 +56,31 @@ import {
   LIVE_VOICES_PATH,
   LIVE_VOICES_PREVIEW_PATH,
 } from './ids.js'
+import { discoverLocalVoiceEndpoints } from './local-voice-discovery.js'
 import { describeHostMicrophone, openMicrophoneSettings } from './microphone-host.js'
+import {
+  DEFAULT_OPENAI_PREVIEW_TEXT,
+  OPENAI_PREVIEW_MAX_TEXT_CHARS,
+  OPENAI_PREVIEW_TIMEOUT_MS,
+  synthesizeOpenAiCompatiblePreview,
+} from './provider/openai-compatible.js'
 import {
   aliyunConfigError,
   DEFAULT_SPEECH_RATE,
+  deleteOpenAiCompatibleKey,
+  isOpenAiCompatibleLoopbackUrl,
   mutateStoredProviderConfig,
   normalizeSpeechRate,
+  openAiCompatibleConfigError,
   parseBaseUrl,
+  parseOpenAiCompatibleBaseUrl,
   readStoredProviderConfig,
   resolveAliyunConfigFor,
   resolveAliyunKeyState,
   resolveConfiguredAliyunRegion,
+  resolveOpenAiCompatibleConfigFor,
   storeAliyunKey,
+  storeOpenAiCompatibleKey,
   type StoredProviderConfig,
 } from './settings.js'
 import { isLiveVoice } from './voices.js'
@@ -79,7 +100,23 @@ interface AliyunProviderState {
   migrationWarning?: string
 }
 
+interface OpenAiCompatibleProviderState {
+  kind: 'openai-compatible'
+  ready: boolean
+  baseUrl: string
+  model: string
+  asrModel: string
+  ttsModel: string
+  voiceId: string
+  hasKey: boolean
+  voices: { value: string; label: string; description?: string }[]
+  error?: string
+  errorCode?: LiveConnectionCode
+}
+
 const MAX_VOICE_BASE64_LENGTH = 14 * 1024 * 1024
+const OPENAI_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/u
+const MAX_OPENAI_MODEL_OR_VOICE_LENGTH = 128
 const VOICE_MIME_TYPES = new Set([
   'audio/wav',
   'audio/x-wav',
@@ -152,6 +189,178 @@ function admissionError(rejection: 401 | 403): string {
   return rejection === 401 ? 'authentication required' : 'forbidden'
 }
 
+async function handleOpenAiCompatiblePreview(
+  webCtx: Context,
+  res: ServerResponse,
+  fields: Record<string, unknown>,
+  stored: StoredProviderConfig,
+): Promise<void> {
+  const resolved = await resolveOpenAiCompatibleConfigFor(webCtx, process.env, stored)
+
+  let rawBaseUrl = resolved.baseUrl
+  if (Object.hasOwn(fields, 'baseUrl')) {
+    if (typeof fields.baseUrl !== 'string') {
+      json(res, 400, {
+        error: 'INVALID_BASE_URL',
+        code: 'INVALID_BASE_URL',
+        message: 'OpenAI-compatible voice base URL must be https:// or a local http:// loopback address.',
+        supported: true,
+      })
+      return
+    }
+    rawBaseUrl = fields.baseUrl
+  }
+  const baseUrl = parseOpenAiCompatibleBaseUrl(rawBaseUrl)
+  if (baseUrl === undefined) {
+    json(res, 400, {
+      error: 'INVALID_BASE_URL',
+      code: 'INVALID_BASE_URL',
+      message: 'OpenAI-compatible voice base URL must be https:// or a local http:// loopback address.',
+      supported: true,
+    })
+    return
+  }
+
+  let draftApiKey: string | undefined
+  if (Object.hasOwn(fields, 'apiKey')) {
+    if (typeof fields.apiKey !== 'string') {
+      json(res, 400, { error: 'INVALID_REQUEST', message: 'apiKey must be a string', supported: true })
+      return
+    }
+    const trimmedKey = fields.apiKey.trim()
+    if (trimmedKey.length > 0) draftApiKey = trimmedKey
+  }
+  const effectiveApiKey = draftApiKey ?? resolved.apiKey
+  if (!isOpenAiCompatibleLoopbackUrl(baseUrl) && !(effectiveApiKey !== undefined && effectiveApiKey.length > 0)) {
+    json(res, 400, {
+      error: 'API_KEY_REQUIRED',
+      code: 'API_KEY_REQUIRED',
+      message: 'API key is required for remote OpenAI-compatible voice endpoints.',
+      supported: true,
+    })
+    return
+  }
+
+  let ttsModel = resolved.ttsModel
+  if (Object.hasOwn(fields, 'ttsModel')) {
+    if (typeof fields.ttsModel !== 'string' || OPENAI_CONTROL_CHAR_RE.test(fields.ttsModel)) {
+      json(res, 400, { error: 'INVALID_REQUEST', message: 'ttsModel must be a valid string', supported: true })
+      return
+    }
+    const trimmed = fields.ttsModel.trim()
+    if (trimmed.length > MAX_OPENAI_MODEL_OR_VOICE_LENGTH) {
+      json(res, 400, { error: 'INVALID_REQUEST', message: 'ttsModel is too long', supported: true })
+      return
+    }
+    if (trimmed.length > 0) ttsModel = trimmed
+  }
+
+  let ttsVoice = resolved.ttsVoice
+  if (Object.hasOwn(fields, 'ttsVoice')) {
+    if (typeof fields.ttsVoice !== 'string' || OPENAI_CONTROL_CHAR_RE.test(fields.ttsVoice)) {
+      json(res, 400, { error: 'INVALID_REQUEST', message: 'ttsVoice must be a valid string', supported: true })
+      return
+    }
+    const trimmed = fields.ttsVoice.trim()
+    if (trimmed.length > MAX_OPENAI_MODEL_OR_VOICE_LENGTH) {
+      json(res, 400, { error: 'INVALID_REQUEST', message: 'ttsVoice is too long', supported: true })
+      return
+    }
+    if (trimmed.length > 0) ttsVoice = trimmed
+  }
+
+  let speechRate = resolved.speechRate
+  if (Object.hasOwn(fields, 'speechRate')) {
+    const normalizedRate = normalizeSpeechRate(fields.speechRate)
+    if (normalizedRate === undefined) {
+      json(res, 400, { error: 'INVALID_REQUEST', message: 'speechRate must be a number between 0.75 and 1.5', supported: true })
+      return
+    }
+    speechRate = normalizedRate
+  }
+
+  let previewText = DEFAULT_OPENAI_PREVIEW_TEXT
+  if (Object.hasOwn(fields, 'text')) {
+    if (typeof fields.text !== 'string' || OPENAI_CONTROL_CHAR_RE.test(fields.text)) {
+      json(res, 400, { error: 'INVALID_REQUEST', message: 'text must be a valid string', supported: true })
+      return
+    }
+    const trimmed = fields.text.trim()
+    if (trimmed.length > OPENAI_PREVIEW_MAX_TEXT_CHARS) {
+      json(res, 400, { error: 'INVALID_REQUEST', message: 'Preview text must be 200 characters or fewer.', supported: true })
+      return
+    }
+    if (trimmed.length > 0) previewText = trimmed
+  }
+
+  const abortController = new AbortController()
+  const onClose = (): void => {
+    if (!res.writableEnded) abortController.abort()
+  }
+  res.on('close', onClose)
+  try {
+    const { wav, latencyMs } = await synthesizeOpenAiCompatiblePreview(
+      {
+        baseUrl,
+        ...(effectiveApiKey === undefined ? {} : { apiKey: effectiveApiKey }),
+        ttsModel,
+        ttsVoice,
+        speechRate,
+        timeoutMs: OPENAI_PREVIEW_TIMEOUT_MS,
+      },
+      previewText,
+      abortController.signal,
+    )
+    if (res.writableEnded) return
+    res.writeHead(200, {
+      'content-type': 'audio/wav',
+      'content-length': String(wav.length),
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      'x-avenlo-voice-latency-ms': String(latencyMs),
+    })
+    res.end(wav)
+  } catch (error) {
+    if (res.writableEnded) return
+    if (error instanceof LiveVoiceError) {
+      if (error.code === 'INVALID_BASE_URL' || error.code === 'API_KEY_REQUIRED') {
+        json(res, 400, {
+          error: error.code,
+          code: error.code,
+          message: error.message,
+          supported: true,
+        })
+        return
+      }
+      if (error.status === 504) {
+        json(res, 504, {
+          error: 'PREVIEW_TIMEOUT',
+          message: 'OpenAI-compatible voice preview timed out.',
+          supported: true,
+        })
+        return
+      }
+      const errorCode = error.code ?? (error.kind === 'quota' ? 'PREVIEW_RATE_LIMITED' : 'PREVIEW_FAILED')
+      json(res, 502, {
+        error: errorCode,
+        ...(error.code === undefined ? {} : { code: error.code }),
+        message: error.message,
+        supported: true,
+        ...(error.upstreamStatus === undefined ? {} : { upstreamStatus: error.upstreamStatus }),
+      })
+      return
+    }
+    console.error('[avenlo-voice] openai-compatible voice preview failed')
+    json(res, 502, {
+      error: 'PREVIEW_FAILED',
+      message: 'OpenAI-compatible voice preview failed.',
+      supported: true,
+    })
+  } finally {
+    res.off('close', onClose)
+  }
+}
+
 /**
  * 在 DSH Host WebServer 上注册 `avenlo-voice` 控制面、SSE 事件流、PCM 音频升级和音色试听接口。
  * @param ctx - Host Cordis 上下文。
@@ -160,7 +369,10 @@ function admissionError(rejection: 401 | 403): string {
 export function registerLiveVoiceRoutes(
   ctx: Context,
   registry: LiveCallRegistry,
-  options?: { readonly clearBroadcastCache?: () => void },
+  options?: {
+    readonly clearBroadcastCache?: () => void
+    readonly discoverLocalVoice?: typeof discoverLocalVoiceEndpoints
+  },
 ): void {
   ctx.inject(['webServer'], (webCtx) => {
     webCtx.effect(() => webCtx.webServer.register({
@@ -171,6 +383,24 @@ export function registerLiveVoiceRoutes(
         const rejection = voiceRequestRejection(webCtx, req)
         if (rejection !== undefined) {  json(res, rejection, { error: admissionError(rejection) }); return }
         const stored = await readStoredProviderConfig()
+        if (stored.provider === 'openai-compatible') {
+          const [microphone, openai] = await Promise.all([
+            describeHostMicrophone(),
+            openAiCompatibleProviderState(webCtx, stored),
+          ])
+          const effectiveVoice = openai.voiceId
+          json(res, 200, {
+            microphone,
+            provider: openai,
+            transport: 'aliyun-websocket',
+            ready: openai.ready,
+            silent: isCompanionMuted(webCtx),
+            voices: openai.voices,
+            voiceId: effectiveVoice,
+            defaultVoice: effectiveVoice,
+          })
+          return
+        }
         const [microphone, aliyun, resolvedConfig] = await Promise.all([
           describeHostMicrophone(),
           aliyunProviderState(webCtx, stored),
@@ -208,11 +438,12 @@ export function registerLiveVoiceRoutes(
           const rejection = voiceRequestRejection(webCtx, req)
           if (rejection !== undefined) {  json(res, rejection, { error: admissionError(rejection) }); return }
           const stored = await readStoredProviderConfig()
-          const [provider, resolvedConfig] = await Promise.all([
+          const [provider, resolvedConfig, openaiProvider] = await Promise.all([
             aliyunProviderState(webCtx, stored),
             resolveAliyunConfigFor(webCtx, process.env, stored),
+            openAiCompatibleProviderState(webCtx, stored),
           ])
-          json(res, 200, settingsBody(provider, stored, resolvedConfig))
+          json(res, 200, settingsBody(provider, stored, resolvedConfig, openaiProvider))
           return
         }
         if (req.method !== 'PUT') {  json(res, 405, { error: 'method not allowed' }); return }
@@ -256,10 +487,55 @@ export function registerLiveVoiceRoutes(
               else next.speechRate = rate
             }
             if (Object.hasOwn(fields, 'provider')) {
-              if (fields.provider !== 'aliyun') {
-                throw new SettingsRouteAbort(400, { error: 'provider must be aliyun' })
+              if (fields.provider !== 'aliyun' && fields.provider !== 'openai-compatible') {
+                throw new SettingsRouteAbort(400, { error: 'provider must be aliyun or openai-compatible' })
               }
-              next.provider = 'aliyun'
+              next.provider = fields.provider
+            }
+            if (Object.hasOwn(fields, 'openaiBaseUrl')) {
+              if (typeof fields.openaiBaseUrl !== 'string') {
+                throw new SettingsRouteAbort(400, { error: 'openaiBaseUrl must be a string' })
+              }
+              const trimmedUrl = fields.openaiBaseUrl.trim()
+              if (trimmedUrl.length === 0) {
+                delete next.openaiBaseUrl
+              } else {
+                const parsedUrl = parseOpenAiCompatibleBaseUrl(fields.openaiBaseUrl)
+                if (parsedUrl === undefined) {
+                  throw new SettingsRouteAbort(400, {
+                    error: 'OpenAI-compatible base URL must be https:// or a local http:// loopback address without credentials, query, or fragment.',
+                    code: 'INVALID_BASE_URL',
+                  })
+                }
+                next.openaiBaseUrl = parsedUrl
+              }
+            }
+            if (Object.hasOwn(fields, 'openaiAsrModel')) {
+              if (typeof fields.openaiAsrModel !== 'string' || /[\u0000-\u001f\u007f]/u.test(fields.openaiAsrModel)) {
+                throw new SettingsRouteAbort(400, { error: 'openaiAsrModel must be a valid string' })
+              }
+              const trimmed = fields.openaiAsrModel.trim()
+              if (trimmed.length === 0) delete next.openaiAsrModel
+              else if (trimmed.length > 128) throw new SettingsRouteAbort(400, { error: 'openaiAsrModel is too long' })
+              else next.openaiAsrModel = trimmed
+            }
+            if (Object.hasOwn(fields, 'openaiTtsModel')) {
+              if (typeof fields.openaiTtsModel !== 'string' || /[\u0000-\u001f\u007f]/u.test(fields.openaiTtsModel)) {
+                throw new SettingsRouteAbort(400, { error: 'openaiTtsModel must be a valid string' })
+              }
+              const trimmed = fields.openaiTtsModel.trim()
+              if (trimmed.length === 0) delete next.openaiTtsModel
+              else if (trimmed.length > 128) throw new SettingsRouteAbort(400, { error: 'openaiTtsModel is too long' })
+              else next.openaiTtsModel = trimmed
+            }
+            if (Object.hasOwn(fields, 'openaiTtsVoice')) {
+              if (typeof fields.openaiTtsVoice !== 'string' || /[\u0000-\u001f\u007f]/u.test(fields.openaiTtsVoice)) {
+                throw new SettingsRouteAbort(400, { error: 'openaiTtsVoice must be a valid string' })
+              }
+              const trimmed = fields.openaiTtsVoice.trim()
+              if (trimmed.length === 0) delete next.openaiTtsVoice
+              else if (trimmed.length > 128) throw new SettingsRouteAbort(400, { error: 'openaiTtsVoice is too long' })
+              else next.openaiTtsVoice = trimmed
             }
             const explicitWorkspace = Object.hasOwn(fields, 'workspaceId')
             const explicitRegion = Object.hasOwn(fields, 'region')
@@ -429,6 +705,32 @@ export function registerLiveVoiceRoutes(
                 throw new SettingsRouteAbort(502, { error: 'voice status unavailable', code: 'VOICE_UNAVAILABLE' })
               }
             }
+            let newOpenAiKey: string | undefined
+            let clearOpenAiKey = false
+            if (Object.hasOwn(fields, 'clearOpenaiApiKey')) {
+              if (typeof fields.clearOpenaiApiKey !== 'boolean') {
+                throw new SettingsRouteAbort(400, { error: 'clearOpenaiApiKey must be a boolean' })
+              }
+              clearOpenAiKey = fields.clearOpenaiApiKey
+            }
+            if (Object.hasOwn(fields, 'openaiApiKey') && fields.openaiApiKey !== undefined) {
+              if (fields.openaiApiKey === null) {
+                clearOpenAiKey = true
+              } else if (typeof fields.openaiApiKey !== 'string') {
+                throw new SettingsRouteAbort(400, { error: 'openaiApiKey must be a string' })
+              } else if (/[\u0000-\u001f\u007f]/u.test(fields.openaiApiKey)) {
+                throw new SettingsRouteAbort(400, { error: 'openaiApiKey contains invalid control characters' })
+              } else {
+                const key = fields.openaiApiKey.trim()
+                if (key.length > 8_192) {
+                  throw new SettingsRouteAbort(400, { error: 'openaiApiKey is too long' })
+                }
+                if (key.length > 0) {
+                  newOpenAiKey = key
+                  clearOpenAiKey = false
+                }
+              }
+            }
             if (newKey !== undefined) {
               let storedKey = false
               try { storedKey = await storeAliyunKey(webCtx, newKey) }
@@ -442,6 +744,32 @@ export function registerLiveVoiceRoutes(
               keyUpdated = true
               delete next.keyHint
             }
+            if (newOpenAiKey !== undefined) {
+              let storedOpenAiKey = false
+              try { storedOpenAiKey = await storeOpenAiCompatibleKey(webCtx, newOpenAiKey) }
+              catch {
+                console.error('[avenlo-voice] failed to store OpenAI-compatible API key')
+                throw new SettingsRouteAbort(503, { error: 'credential update outcome unknown', keyUpdateUnknown: true, settingsSaved: false })
+              }
+              if (!storedOpenAiKey) {
+                throw new SettingsRouteAbort(503, { error: 'credential service is unavailable' })
+              }
+              keyUpdated = true
+              if (newOpenAiKey.length >= 8) next.openaiKeyHint = newOpenAiKey.slice(-4)
+              else delete next.openaiKeyHint
+            } else if (clearOpenAiKey) {
+              let deletedOpenAiKey = false
+              try { deletedOpenAiKey = await deleteOpenAiCompatibleKey(webCtx) }
+              catch {
+                console.error('[avenlo-voice] failed to delete OpenAI-compatible API key')
+                throw new SettingsRouteAbort(503, { error: 'credential update outcome unknown', keyUpdateUnknown: true, settingsSaved: false })
+              }
+              if (!deletedOpenAiKey) {
+                throw new SettingsRouteAbort(503, { error: 'credential service is unavailable' })
+              }
+              keyUpdated = true
+              delete next.openaiKeyHint
+            }
             return next
           })
         } catch (error) {
@@ -452,12 +780,13 @@ export function registerLiveVoiceRoutes(
           console.error('[avenlo-voice] failed to write provider settings')
           json(res, 500, { error: 'failed to write provider settings', keyUpdated, settingsSaved: false }); return
         }
-        const [provider, resolvedConfig] = await Promise.all([
+        const [provider, resolvedConfig, openaiProvider] = await Promise.all([
           aliyunProviderState(webCtx, saved),
           resolveAliyunConfigFor(webCtx, process.env, saved),
+          openAiCompatibleProviderState(webCtx, saved),
         ])
         invalidateAliyunTtsVoiceCache()
-        json(res, 200, settingsBody(provider, saved, resolvedConfig))
+        json(res, 200, settingsBody(provider, saved, resolvedConfig, openaiProvider))
       },
     }), 'avenlo-voice settings')
 
@@ -606,6 +935,17 @@ export function registerLiveVoiceRoutes(
         }
         const fields = objectBody(body)
         if (fields === undefined) {  json(res, 400, { error: 'json object required' }); return }
+        if (Object.hasOwn(fields, 'provider') && fields.provider !== 'aliyun' && fields.provider !== 'openai-compatible') {
+          json(res, 400, { error: 'INVALID_PROVIDER', message: 'provider must be aliyun or openai-compatible', supported: true }); return
+        }
+        const stored = await readStoredProviderConfig()
+        const effectiveProvider: VoiceProviderKind = fields.provider === 'openai-compatible' || fields.provider === 'aliyun'
+          ? fields.provider
+          : (stored.provider === 'openai-compatible' ? 'openai-compatible' : 'aliyun')
+        if (effectiveProvider === 'openai-compatible') {
+          await handleOpenAiCompatiblePreview(webCtx, res, fields, stored)
+          return
+        }
         let previewReq: ReturnType<typeof parseVoicePreviewInput>
         try {
           previewReq = parseVoicePreviewInput(fields.kind, fields.voiceId)
@@ -615,7 +955,6 @@ export function registerLiveVoiceRoutes(
           }
           json(res, 400, { error: 'INVALID_REQUEST', message: 'Invalid voice preview request' }); return
         }
-        const stored = await readStoredProviderConfig()
         if (!isAllowedPreviewVoice(previewReq.kind, previewReq.voiceId, stored)) {
           json(res, 400, { error: 'INVALID_VOICE_ID', message: 'Voice is not in the configured voice catalog' }); return
         }
@@ -641,6 +980,37 @@ export function registerLiveVoiceRoutes(
         }
       },
     }), 'avenlo-voice voices preview')
+
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: LIVE_LOCAL_DISCOVERY_PATH,
+      handler: async (req, res) => {
+        if (req.method !== 'GET') { json(res, 405, { error: 'method not allowed' }); return }
+        const rejection = voiceRequestRejection(webCtx, req)
+        if (rejection !== undefined) { json(res, rejection, { error: admissionError(rejection) }); return }
+        const abortController = new AbortController()
+        const onClose = (): void => {
+          if (!res.writableEnded) abortController.abort(new Error('Local voice discovery request aborted'))
+        }
+        req.once('aborted', onClose)
+        res.once('close', onClose)
+        try {
+          const discover = options?.discoverLocalVoice ?? discoverLocalVoiceEndpoints
+          const result = await discover({ signal: abortController.signal })
+          if (res.writableEnded || abortController.signal.aborted) return
+          json(res, 200, {
+            candidates: result.candidates,
+            outcomes: result.outcomes,
+          })
+        } catch {
+          if (res.writableEnded || abortController.signal.aborted) return
+          json(res, 500, { error: 'local voice discovery failed' })
+        } finally {
+          req.off('aborted', onClose)
+          res.off('close', onClose)
+        }
+      },
+    }), 'avenlo-voice local discovery')
 
     webCtx.effect(() => webCtx.webServer.register({
       kind: 'exact',
@@ -939,12 +1309,18 @@ function settingsBody(
   provider: AliyunProviderState,
   stored: StoredProviderConfig,
   resolvedConfig?: Awaited<ReturnType<typeof resolveAliyunConfigFor>>,
+  openaiProvider?: OpenAiCompatibleProviderState,
 ): Record<string, unknown> {
   const whaleStatus = resolvedConfig !== undefined
     ? describeBuiltinWhaleTtsState(resolvedConfig, stored)
     : { bound: Boolean(stored.builtinWhale?.ttsVoiceId), state: provider.hasKey ? (stored.builtinWhale?.ttsVoiceId ? 'ready' : 'idle') : 'unconfigured' }
+  const activeProvider: VoiceProviderKind = stored.provider ?? 'aliyun'
+  const isOpenAi = activeProvider === 'openai-compatible'
+  const activeHasKey = isOpenAi ? (openaiProvider?.hasKey ?? false) : provider.hasKey
+  const activeReady = isOpenAi ? (openaiProvider?.ready ?? false) : provider.ready
+  const activeErrorCode = isOpenAi ? openaiProvider?.errorCode : provider.errorCode
   return {
-    provider: 'aliyun',
+    provider: activeProvider,
     transportMode: stored.transportMode ?? DEFAULT_LIVE_TRANSPORT,
     ttsModel: ALIYUN_TTS_VOICE_MODEL,
     ttsVoiceId: stored.ttsVoiceId ?? '',
@@ -961,12 +1337,49 @@ function settingsBody(
     customVoices: stored.customVoices ?? [],
     builtinWhaleTtsBound: whaleStatus.bound,
     builtinWhaleTtsState: whaleStatus.state,
-    hasKey: provider.hasKey,
-    ready: provider.ready,
-    ...(provider.errorCode === undefined ? {} : { errorCode: provider.errorCode }),
+    hasKey: activeHasKey,
+    ready: activeReady,
+    ...(activeErrorCode === undefined ? {} : { errorCode: activeErrorCode }),
+    aliyunHasKey: provider.hasKey,
+    aliyunReady: provider.ready,
+    ...(provider.errorCode === undefined ? {} : { aliyunErrorCode: provider.errorCode }),
+    openaiBaseUrl: stored.openaiBaseUrl ?? '',
+    openaiAsrModel: stored.openaiAsrModel ?? DEFAULT_OPENAI_ASR_MODEL,
+    openaiTtsModel: stored.openaiTtsModel ?? DEFAULT_OPENAI_TTS_MODEL,
+    openaiTtsVoice: stored.openaiTtsVoice ?? DEFAULT_OPENAI_TTS_VOICE,
+    openaiHasKey: openaiProvider?.hasKey ?? false,
+    openaiReady: openaiProvider?.ready ?? false,
+    ...(stored.openaiKeyHint === undefined ? {} : { openaiKeyHint: stored.openaiKeyHint }),
+    ...(openaiProvider?.errorCode === undefined ? {} : { openaiErrorCode: openaiProvider.errorCode }),
     voices: provider.voices,
     omniVoices: provider.voices,
     ...(provider.migrationWarning === undefined ? {} : { migrationWarning: provider.migrationWarning }),
+  }
+}
+
+async function openAiCompatibleProviderState(
+  ctx: Context,
+  stored: StoredProviderConfig,
+): Promise<OpenAiCompatibleProviderState> {
+  const config = await resolveOpenAiCompatibleConfigFor(ctx, process.env, stored)
+  const issue = openAiCompatibleConfigError(config)
+  const hasKey = Boolean(config.apiKey && config.apiKey.trim().length > 0)
+  return {
+    kind: 'openai-compatible',
+    ready: issue === undefined,
+    baseUrl: parseOpenAiCompatibleBaseUrl(config.baseUrl) ?? '',
+    model: config.asrModel,
+    asrModel: config.asrModel,
+    ttsModel: config.ttsModel,
+    voiceId: config.ttsVoice,
+    hasKey,
+    voices: [],
+    ...(issue === undefined
+      ? {}
+      : {
+        error: issue.message,
+        ...(issue.code === undefined ? {} : { errorCode: issue.code }),
+      }),
   }
 }
 

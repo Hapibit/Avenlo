@@ -3,9 +3,26 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { LEGACY_PET_ID, parsePetId } from './collection.ts'
 import type { PetStore } from './store.ts'
 import type { PetCommandId, PetId } from './types.ts'
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    avenloToolDeferral?: {
+      registerAgentTool(
+        agent: Agent,
+        definition: ToolDefinition,
+        options?: {
+          readonly category?: string
+          readonly keywords?: readonly string[]
+          readonly eager?: boolean
+        },
+      ): () => void
+    }
+  }
+}
 
 const output = { schema: { type: 'object', additionalProperties: false, properties: { result: { type: 'string', required: true } } }, render: (_args: object, value: { result: string }) => [{ type: 'text' as const, text: value.result }] } as const
 /**
@@ -78,5 +95,15 @@ export function registerPetTools(owner: Context, agent: Agent, store: PetStore, 
         return { result: JSON.stringify({ petId, ...view }) }
       } }),
   ]
-  for (const definition of definitions) owner.tools.register(definition)
+  const deferral = owner.get('avenloToolDeferral')
+  for (const definition of definitions) {
+    if (deferral !== undefined) {
+      owner.effect(() => deferral.registerAgentTool(agent, definition, {
+        category: 'pet',
+        keywords: ['桌宠', '宠物', '形象', '动作', '成长', 'pet', 'avatar', 'action', 'grow'],
+      }))
+    } else {
+      owner.tools.register(definition)
+    }
+  }
 }

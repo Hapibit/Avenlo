@@ -1,7 +1,9 @@
 /** 从官方Session事件核实AI做过什么；不复制工具正文或放宽真人记忆授权。 */
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-tools'
+import { refuseSecrets } from './evolution.ts'
 import { isOwnerSource } from './sources.ts'
+import type { ProceduralSkillSpec } from './types.ts'
 
 /** 可供逻辑模型选择的有界事件身份；不是另一个事实存储。 */
 export interface ExperienceCandidate {
@@ -11,6 +13,10 @@ export interface ExperienceCandidate {
   text: string
   seqs: number[]
   sharedSeq?: number
+  /** 仅当同回合此前有非记忆工具报错随后通过本工具成功恢复时标注（不含任何参数或结果正文）。 */
+  readonly recoveredFromTools?: readonly string[]
+  /** 仅恢复链存在时附带的脱敏工具名步骤序列（`[...failedTools, recoveredTool]`）。 */
+  readonly stepSequence?: readonly string[]
 }
 
 function isVerifiedPetInput(
@@ -64,6 +70,7 @@ export function experienceCandidates(
     ))
     const turnCandidates: ExperienceCandidate[] = []
     const parentCallIdsWithPtc = new Set<string>()
+    const failedToolsInTurn: { readonly seq: number; readonly name: string }[] = []
     const ptcStarts = turnEvents.filter(event => event.type === 'tool/ptc-dispatch-start')
     for (const dispatchStart of ptcStarts) {
       if (dispatchStart.data.name.length > 128) continue
@@ -84,9 +91,11 @@ export function experienceCandidates(
         || dispatch.data.name !== dispatchStart.data.name
         || dispatch.data.parentCallId !== dispatchStart.data.parentCallId
         || dispatch.data.rootCallId !== dispatchStart.data.rootCallId
-        || dispatch.data.isError
-        || dispatch.data.error !== undefined
       ) continue
+      if (dispatch.data.isError || dispatch.data.error !== undefined) {
+        failedToolsInTurn.push({ seq: dispatch.seq, name: dispatchStart.data.name })
+        continue
+      }
       turnCandidates.push({
         id: `${dispatchStart.seq}:${dispatch.seq}:${end.seq}`,
         callId: dispatchStart.data.subCallId,
@@ -108,8 +117,11 @@ export function experienceCandidates(
       if (output?.type !== 'tool/result') continue
       const sourceKind: unknown = output.data.message.source.kind
       if (output.seq <= call.seq || output.data.turn !== call.data.turn || output.data.step !== call.data.step
-        || sourceKind !== 'tool' || output.data.message.source.callId !== call.data.callId
-        || output.data.message.isError === true || output.data.error !== undefined) continue
+        || sourceKind !== 'tool' || output.data.message.source.callId !== call.data.callId) continue
+      if (output.data.message.isError === true || output.data.error !== undefined) {
+        failedToolsInTurn.push({ seq: output.seq, name: call.data.name })
+        continue
+      }
       turnCandidates.push({
         id: `${call.seq}:${output.seq}:${end.seq}`,
         callId: call.data.callId,
@@ -119,6 +131,21 @@ export function experienceCandidates(
         ...(input === undefined ? {} : { sharedSeq: input.seq }),
       })
     }
+    if (failedToolsInTurn.length > 0 && turnCandidates.length > 0) {
+      failedToolsInTurn.sort((a, b) => a.seq - b.seq)
+      for (const candidate of turnCandidates) {
+        const startSeq = candidate.seqs[0] ?? 0
+        const preceding = [...new Set(
+          failedToolsInTurn.filter(item => item.seq < startSeq).map(item => item.name),
+        )].slice(-3)
+        if (preceding.length === 0) continue
+        Object.assign(candidate, {
+          recoveredFromTools: preceding,
+          stepSequence: [...preceding, candidate.toolName],
+          text: `我在该会话调用了工具 ${candidate.toolName}（此前 ${preceding.join(' / ')} 报错后调整策略恢复）；该工具报告执行成功。这只记录工具执行，不证明业务整体完成或用户掌握。`,
+        })
+      }
+    }
     turnCandidates.sort((a, b) => (b.seqs[0] ?? 0) - (a.seqs[0] ?? 0))
     for (const candidate of turnCandidates) {
       result.push(candidate)
@@ -126,4 +153,125 @@ export function experienceCandidates(
     }
   }
   return result
+}
+
+function sanitizeSkillText(raw: string | undefined, maxChars: number): string | undefined {
+  if (raw === undefined) return undefined
+  const collapsed = raw
+    .replaceAll(/<\/?[\w:-]+[^>]*>/gu, ' ')
+    .replaceAll(/\s+/gu, ' ')
+    .trim()
+  if (collapsed.length === 0) return undefined
+  const bounded = collapsed.length > maxChars ? `${collapsed.slice(0, maxChars - 1)}…` : collapsed
+  try {
+    refuseSecrets(bounded)
+  } catch {
+    return undefined
+  }
+  return bounded
+}
+
+function sanitizeSkillToolName(raw: string): string | undefined {
+  const clean = sanitizeSkillText(raw, 64)
+  if (clean === undefined) return undefined
+  if (clean.startsWith('avenlo_memory_') || clean === 'avenlo_recent_note') return undefined
+  return clean
+}
+
+/**
+ * 确定性蒸馏单条已完成工具链候选为 ReasoningBank 风格的 {@link ProceduralSkillSpec}：
+ * - 常规成功链输出 `outcome: 'success'` 与有界操作步骤；
+ * - 含 `recoveredFromTools` 的失败恢复链输出 `outcome: 'failure_recovery'`、恢复步骤与避坑提示；
+ * - 严格脱敏，绝不复制原始工具参数/返回正文或任何凭据。
+ * @param candidate - 来自 {@link experienceCandidates} 的核验工具链候选。
+ * @param options - 可选的任务目标与适用语境覆写（同样经凭据与长度过滤）。
+ * @returns 结构化程序性技能规格；工具名非法或含敏感凭据时返回 `undefined`。
+ */
+export function distillProceduralSkill(
+  candidate: ExperienceCandidate,
+  options?: { readonly goal?: string; readonly applicability?: string },
+): ProceduralSkillSpec | undefined {
+  const toolName = sanitizeSkillToolName(candidate.toolName)
+  if (toolName === undefined) return undefined
+
+  const recoveredTools: string[] = []
+  const seenRecovered = new Set<string>()
+  for (const rawFailed of candidate.recoveredFromTools ?? []) {
+    const clean = sanitizeSkillToolName(rawFailed)
+    if (clean === undefined || seenRecovered.has(clean)) continue
+    seenRecovered.add(clean)
+    recoveredTools.push(clean)
+    if (recoveredTools.length >= 5) break
+  }
+
+  const sequenceTools: string[] = []
+  const seenSeq = new Set<string>()
+  for (const rawStepTool of candidate.stepSequence ?? []) {
+    const clean = sanitizeSkillToolName(rawStepTool)
+    if (clean === undefined || seenSeq.has(clean)) continue
+    seenSeq.add(clean)
+    sequenceTools.push(clean)
+    if (sequenceTools.length >= 6) break
+  }
+
+  const outcome: ProceduralSkillSpec['outcome'] = recoveredTools.length > 0
+    ? 'failure_recovery'
+    : 'success'
+
+  const customGoal = sanitizeSkillText(options?.goal, 120)
+  const goal = customGoal ?? (
+    outcome === 'failure_recovery'
+      ? `在 ${recoveredTools.join(' / ')} 报错后改用 ${toolName} 恢复执行`
+      : `使用工具 ${toolName} 完成目标操作并核验结果`
+  )
+
+  const customApplicability = sanitizeSkillText(options?.applicability, 120)
+  const applicability = customApplicability ?? (
+    outcome === 'failure_recovery'
+      ? `当 ${recoveredTools.join(' / ')} 执行失败或受阻时优先采用该恢复链路`
+      : undefined
+  )
+
+  const steps: string[] = []
+  if (outcome === 'failure_recovery') {
+    steps.push(`先确认前置工具 ${recoveredTools.join(' / ')} 报错原因，避免原样重复失败调用`)
+    for (const seqTool of sequenceTools) {
+      if (seqTool === toolName || seenRecovered.has(seqTool)) continue
+      steps.push(`按恢复链路过渡调用工具 ${seqTool}`)
+      if (steps.length >= 6) break
+    }
+    steps.push(`调整策略并改用工具 ${toolName} 执行替代操作`)
+    steps.push(`核验工具 ${toolName} 返回执行成功状态后再继续后续任务`)
+  } else if (sequenceTools.length > 1) {
+    for (const seqTool of sequenceTools) {
+      steps.push(`调用工具 ${seqTool} 推进对应执行步骤`)
+      if (steps.length >= 7) break
+    }
+    steps.push(`核验工具 ${toolName} 返回执行成功状态（仍须确认最终业务目标）`)
+  } else {
+    steps.push(`确认当前上下文满足调用工具 ${toolName} 的前置条件`)
+    steps.push(`调用工具 ${toolName} 执行目标操作`)
+    steps.push(`核验工具 ${toolName} 返回执行成功状态（不跳过最终业务校验）`)
+  }
+
+  const pitfallCues: string[] = []
+  if (outcome === 'failure_recovery') {
+    for (const failedTool of recoveredTools) {
+      pitfallCues.push(
+        failedTool === toolName
+          ? `避免沿用先前报错的参数直接重复调用 ${failedTool}，须先修正前置条件后再重试`
+          : `避免直接盲目重试已报错的工具 ${failedTool}，应先调整策略再切至 ${toolName}`,
+      )
+      if (pitfallCues.length >= 5) break
+    }
+    pitfallCues.push(`工具 ${toolName} 返回成功仅代表该步通过，仍须独立核对整体结果`)
+  }
+
+  return {
+    goal,
+    ...(applicability === undefined ? {} : { applicability }),
+    steps: steps.slice(0, 8),
+    ...(pitfallCues.length === 0 ? {} : { pitfallCues: pitfallCues.slice(0, 6) }),
+    outcome,
+  }
 }

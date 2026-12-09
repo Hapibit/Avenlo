@@ -1,12 +1,23 @@
 /** Owner-only root Session status and user-confirmed practice release. */
-import { lstat, readFile, realpath, stat } from 'node:fs/promises'
-import { isAbsolute, relative, resolve, sep } from 'node:path'
+import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
+import { evaluatePathProtection } from './matcher.ts'
 import { inspectFileSlots } from './slots.ts'
 import { resolveOwningRootAgent, resolvePracticeWorkspaceRoot, type PracticeBoundaryController } from './tools.ts'
 import type { PracticeBoundaryState, PracticeUiStatus, SlotInspectionSummary } from './types.ts'
+
+const SLOT_SCAN_SKIP_DIRS = new Set([
+  '.git', 'node_modules', 'dist', '.next', '.vite', 'coverage',
+  'target', 'build', 'out', '.turbo', '.cache', '__pycache__',
+  '.venv', 'venv', '.pytest_cache', '.mypy_cache', '.gradle',
+  '.nuxt', '.svelte-kit', '.parcel-cache', '.tox',
+])
+const MAX_SLOT_SCAN_FILES = 200
+const MAX_SLOT_SCAN_RESULTS = 50
+const MAX_SLOT_SCAN_FILE_BYTES = 262_144
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -273,5 +284,102 @@ export class PracticeUiRemote extends TypertRemoteService {
       }
       throw error
     }
+  }
+
+  /**
+   * Immediately revoke any active temporary AI turn lease on the root Session while keeping
+   * the current `'protected-core'` boundary intact.
+   * @param sessionId - Exact live root Session selected by the owner.
+   * @param signal - Cancellation signal.
+   * @returns Updated practice protection status with `turnLease` cleared.
+   */
+  @Remote
+  async revokeTurnLease(sessionId: string, signal: AbortSignal): Promise<PracticeUiStatus> {
+    const combined = this.owner(signal)
+    const id = this.rootId(sessionId)
+    const agents = this.ctx.get('agents')
+    const agent = agents?.get(id)
+    if (agent === undefined || !agents?.roots().includes(agent)) {
+      throw new Error('Practice lease revocation requires a live root Session')
+    }
+    return publicStatus(await this.controller.revokeTurnLease(agent, combined), this.controller)
+  }
+
+  /**
+   * Scan protected workspace files for pending human collaboration slots (`TODO(human)` and
+   * `AVENLO:HUMAN-*`) within strict file-count and byte bounds.
+   * @param sessionId - Exact live root Session selected by the owner.
+   * @param signal - Cancellation signal.
+   * @returns Sorted list of protected files containing pending human slots or malformed markers.
+   */
+  @Remote
+  async listProtectedSlots(sessionId: string, signal: AbortSignal): Promise<SlotInspectionSummary[]> {
+    const combined = this.owner(signal)
+    const id = this.rootId(sessionId)
+    const state = this.controller.boundaryForSession(id)
+    if (state.mode !== 'protected-core') return []
+    const workspaceRoot = resolvePracticeWorkspaceRoot(this.ctx, id)
+    if (workspaceRoot === undefined) return []
+    let canonicalRoot: string
+    try {
+      canonicalRoot = await realpath(workspaceRoot)
+    } catch {
+      return []
+    }
+    const summaries: SlotInspectionSummary[] = []
+    const stack: string[] = [canonicalRoot]
+    let scannedFiles = 0
+    while (stack.length > 0 && scannedFiles < MAX_SLOT_SCAN_FILES && summaries.length < MAX_SLOT_SCAN_RESULTS) {
+      combined.throwIfAborted()
+      const dir = stack.pop()
+      if (dir === undefined) break
+      let entries
+      try {
+        entries = await readdir(dir, { withFileTypes: true })
+      } catch {
+        continue
+      }
+      entries.sort((a, b) => a.name.localeCompare(b.name))
+      for (const entry of entries) {
+        if (scannedFiles >= MAX_SLOT_SCAN_FILES || summaries.length >= MAX_SLOT_SCAN_RESULTS) break
+        combined.throwIfAborted()
+        const fullPath = join(dir, entry.name)
+        let stats
+        try {
+          stats = await lstat(fullPath)
+        } catch {
+          continue
+        }
+        if (stats.isSymbolicLink()) continue
+        if (stats.isDirectory()) {
+          if (!SLOT_SCAN_SKIP_DIRS.has(entry.name)) stack.push(fullPath)
+          continue
+        }
+        if (!stats.isFile() || stats.size > MAX_SLOT_SCAN_FILE_BYTES) continue
+        const relPosix = relative(canonicalRoot, fullPath).split(sep).join('/')
+        const verdict = evaluatePathProtection(relPosix, canonicalRoot, state.protectedGlobs, state.allowGlobs)
+        if (!verdict.protected) continue
+        scannedFiles += 1
+        let bytes: Buffer
+        try {
+          bytes = await readFile(fullPath)
+        } catch {
+          continue
+        }
+        if (bytes.includes(0)) continue
+        const inspection = inspectFileSlots(bytes.toString('utf8'))
+        if (inspection.humanSlots.length > 0 || inspection.malformed.length > 0) {
+          summaries.push({
+            filePath: relPosix,
+            hasMarkers: inspection.hasMarkers,
+            humanSlotIds: inspection.humanSlots.map(slot => slot.id),
+            aiSlotIds: inspection.aiSlots.map(slot => slot.id),
+            malformed: inspection.malformed,
+          })
+        }
+      }
+    }
+    summaries.sort((a, b) => a.filePath.localeCompare(b.filePath))
+    return summaries
   }
 }

@@ -9,6 +9,7 @@ import { finalAssistantOutput } from './assistant-output.ts'
 import { epochStopReason } from './lifecycle.ts'
 import type { ActivationObserver } from './lifecycle.ts'
 import { SubagentError } from './error.ts'
+import type { SubagentGuardrailAttachment } from './guardrails.ts'
 import type { StructuredAttachment } from './structured.ts'
 import type { SubagentResult, SubagentRun } from './types.ts'
 
@@ -84,6 +85,7 @@ export type ActivationResource =
     readonly handle: AgentHandle
     readonly outputStart: SessionLogOffset
     readonly structured: StructuredAttachment | undefined
+    readonly guardrail: SubagentGuardrailAttachment | undefined
     /** Latest live failure not superseded by a later committed turn ending. */
     failureAt: SessionLogOffset | undefined
     /** Renewed when local settlement must recheck input or owned children. */
@@ -155,14 +157,37 @@ export function captureLocalResult(activation: LocalActivation): SubagentResult 
   // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
   const events = activation.handle.agent.session.snapshotEvents(activation.outputStart)
   const output = finalAssistantOutput(events) ?? []
-  const stopReason = activation.failureAt === undefined ? epochStopReason(events) : 'error'
+  const guardTrip = activation.guardrail?.trip() ?? null
+  const stopReason = activation.failureAt !== undefined
+    ? 'error'
+    : guardTrip !== null
+      ? 'aborted'
+      : epochStopReason(events)
+  const diagnostic = guardTrip === null ? undefined : guardTrip.message
   const structured = activation.structured
   if (structured !== undefined) {
     const captured = structured.captured()
-    if (captured !== undefined) return { output, stopReason, structured: captured.value }
-    if (stopReason === 'completed') return { output, stopReason: 'error' }
+    if (captured !== undefined) {
+      return {
+        output,
+        stopReason,
+        structured: captured.value,
+        ...diagnostic === undefined ? {} : { diagnostic },
+      }
+    }
+    if (stopReason === 'completed') {
+      return {
+        output,
+        stopReason: 'error',
+        ...diagnostic === undefined ? {} : { diagnostic },
+      }
+    }
   }
-  return { output, stopReason }
+  return {
+    output,
+    stopReason,
+    ...diagnostic === undefined ? {} : { diagnostic },
+  }
 }
 
 /** Serialize each durable child's delivery, release, and disposal. */

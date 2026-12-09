@@ -117,6 +117,16 @@ function factSlot(text: string): string | undefined {
     || /^(?:目前|当前|现在)?(?:是一名|是个|是|做|担任)(?:全栈|后端|前端|算法|测试|运维|架构|产品|设计)?(?:工程师|开发者|程序员|架构师|产品经理|设计师|研究员|学生)$/u.test(value)) {
     return 'occupation'
   }
+  if (/^(?:项目|前端|后端|团队|仓库|工作区)?(?:统一|默认|主要|改|换)?(?:使用|用|改用|换用|切到)?(?:pnpm|npm|yarn|bun|uv|poetry|pip|cargo|maven|gradle)/iu.test(value)
+    || /(?:包管理器|依赖管理)(?:是|为|用|改用|换用|统一用)[:：]?[^,，。；;:：!?！？]+$/iu.test(value)) {
+    return 'package-manager'
+  }
+  if (/^(?:默认|平时|界面|外观)?(?:喜欢|偏好|使用|用|切到|改用)?(?:深色|浅色|暗黑|亮色|夜间|dark|light)(?:模式|主题|外观)?$/iu.test(value)) {
+    return 'ui-theme'
+  }
+  if (/^(?:默认|以后|回复|交流|回答)(?:请|都|尽量)?(?:用|使用)(?:中文|英文|简体中文|繁体中文|日语|chinese|english)/iu.test(value)) {
+    return 'reply-language'
+  }
   return undefined
 }
 function planParts(text: string): { key: string; items: string[] } | undefined {

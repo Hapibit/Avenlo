@@ -29,8 +29,8 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/deepseek-ai/deepseek-harness.git",
-    "directory": "packages/avenlo/companion"
+    "url": "git+https://github.com/Hapibit/Avenlo.git",
+    "directory": "dsh/packages/avenlo/companion"
   },
   "dependencies": {
     "@deepseek-ai/dsh-atomic-write": "workspace:*",

@@ -182,17 +182,55 @@ it.each(['standard', 'ptc', 'cordis', 'super-agent'] as const)('includes plannin
   expect(section).toContain('If the review channel is unavailable or aborted, stay in plan mode')
 })
 
-it('keeps compaction-basic modelPolicies aligned across every shipped preset', () => {
-  const compactionPolicies = (preset: Preset): unknown => {
+it('keeps compaction-basic modelPolicies and preCompactRatio aligned across every shipped preset', () => {
+  const compactionConfig = (preset: Preset): Record<string, unknown> => {
     const compaction = plugins(preset).find(row => row.id === 'compaction')
     if (!Array.isArray(compaction?.config)) throw new Error(`Missing compaction group in ${preset}`)
     const basic = compaction.config.find(row => row.id === 'compaction-basic')?.config
-    return Array.isArray(basic) ? undefined : basic?.modelPolicies
+    if (basic === undefined || Array.isArray(basic)) {
+      throw new Error(`Missing compaction-basic config in ${preset}`)
+    }
+    return basic
   }
-  const baseline = compactionPolicies('standard')
-  expect(Array.isArray(baseline)).toBe(true)
-  expect((baseline as readonly unknown[]).length).toBeGreaterThanOrEqual(4)
+  const baseline = compactionConfig('standard')
+  expect(baseline['preCompactRatio']).toBe(0.72)
+  expect(Array.isArray(baseline['modelPolicies'])).toBe(true)
+  expect((baseline['modelPolicies'] as readonly unknown[]).length).toBeGreaterThanOrEqual(4)
   for (const preset of presets) {
-    expect(compactionPolicies(preset)).toEqual(baseline)
+    const cfg = compactionConfig(preset)
+    expect(cfg['preCompactRatio']).toBe(baseline['preCompactRatio'])
+    expect(cfg['modelPolicies']).toEqual(baseline['modelPolicies'])
   }
+})
+
+it('enables costTierRouting on spawn tool-subagent while keeping tool-subagent-fork unrouted for KV reuse', () => {
+  for (const preset of ['standard', 'ptc', 'cordis', 'super-agent'] as const) {
+    const delegation = plugins(preset).find(row => row.id === 'delegation')
+    if (!Array.isArray(delegation?.config)) throw new Error(`Missing delegation group in ${preset}`)
+    const spawnRow = delegation.config.find(row => row.id === 'tool-subagent')
+    const forkRow = delegation.config.find(row => row.id === 'tool-subagent-fork')
+    expect(spawnRow?.config, `${preset} tool-subagent config`).toMatchObject({
+      provider: 'spawn',
+      costTierRouting: true,
+    })
+    expect(forkRow?.config, `${preset} tool-subagent-fork config`).toMatchObject({
+      provider: 'fork',
+    })
+    expect(Array.isArray(forkRow?.config) ? undefined : forkRow?.config?.['costTierRouting']).toBeUndefined()
+  }
+
+  const baseRows: Row[] = loadOverlayPatches(
+    'base-bundle',
+    fileURLToPath(new URL('../../base/cordis.patch.yml', import.meta.url)),
+  ).flatMap(patch => patch.insert ?? [])
+  const baseSpawn = baseRows.find(row => row.id === 'tool-subagent')
+  const baseFork = baseRows.find(row => row.id === 'tool-subagent-fork')
+  expect(baseSpawn?.config).toMatchObject({
+    provider: 'spawn',
+    costTierRouting: true,
+  })
+  expect(baseFork?.config).toMatchObject({
+    provider: 'fork',
+  })
+  expect(Array.isArray(baseFork?.config) ? undefined : baseFork?.config?.['costTierRouting']).toBeUndefined()
 })

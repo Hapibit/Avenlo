@@ -10,6 +10,7 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import { sessionEfficiencyProjectionDefinition } from './efficiency-projection.ts'
 import { sessionStatsProjectionDefinition } from './projection.ts'
 
 export type * from './types.ts'
@@ -20,10 +21,11 @@ export const name = 'session-stats'
 export const inject = ['sessionProjections']
 
 /**
- * Register the `sessionStats` unit; the registration is an effect on this
- * plugin's fiber, so unloading removes the key.
+ * Register the `sessionStats` and `sessionEfficiency` units; registrations are
+ * effects on this plugin's fiber, so unloading removes both keys cleanly.
  * @param ctx - registrant context carrying the projection registry.
  */
 export function apply(ctx: Context): void {
   ctx.sessionProjections.register(sessionStatsProjectionDefinition)
+  ctx.sessionProjections.register(sessionEfficiencyProjectionDefinition)
 }

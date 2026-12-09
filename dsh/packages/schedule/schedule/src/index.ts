@@ -6,19 +6,22 @@ import { TypertRemoteService, Remote } from '@deepseek-ai/dsh-typert-protocol'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 import { delegationDepthOf } from '@deepseek-ai/dsh-subagent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionActivity } from '@deepseek-ai/dsh-workspace'
 import { ScheduleRuntime } from './runtime.ts'
 import { scheduleDomain } from './storage.ts'
-import { deliveryHistoryPage } from './delivery-history.ts'
+import { appendDelivery, deliveryHistoryPage } from './delivery-history.ts'
 import { resolveScheduleUpdate } from './update.ts'
 import {
   foldScheduleEvents, ScheduleInputError, ScheduleLogError, ScheduleId, createAfterScheduleRecord, createAtScheduleRecord,
   createEveryScheduleRecord, createDailyScheduleRecord, createWeeklyScheduleRecord, createCronScheduleRecord,
-  scheduleTitle,
+  isRecurringScheduleRecord, renderReminderFraming, renderRecurringReminderBatchFraming, resolveRecurringOccurrence, scheduleTitle,
 } from './domain.ts'
 import type {
   DeliveryRetentionBounds, ScheduleCatalogEntry, ScheduleCreateRequest, ScheduleDeleteRequest, ScheduleDeleteResult,
   ScheduleDeliveryHistoryRequest, ScheduleDeliveryHistoryResult, ScheduleListRequest, ScheduleRecord,
+  ScheduleRemoteCreateRequest, ScheduleRemoteCreateResult, ScheduleRunNowRequest, ScheduleRunNowResult,
+  ScheduleStatusChangeRequest, ScheduleStatusChangeResult,
   ScheduleUpdateRequest, ScheduleUpdateResult, SubagentSessionError,
 } from './types.ts'
 
@@ -263,6 +266,41 @@ export class ScheduleService extends TypertRemoteService {
   }
 
   /**
+   * Create a reminder from the Remote management interface, optionally creating
+   * a fresh Session in the chosen Workspace when no `sessionId` is supplied.
+   * @param request - Task title, prompt, timing selector, and target Session or Workspace.
+   * @param signal - Optional cancellation checked before persistence begins.
+   * @returns The newly created catalog entry or a structured input error.
+   */
+  @Remote('create')
+  async createTask(request: ScheduleRemoteCreateRequest, signal?: AbortSignal): Promise<ScheduleRemoteCreateResult> {
+    try {
+      signal?.throwIfAborted()
+      let targetSessionId = request.sessionId
+      if (targetSessionId === undefined) {
+        const createdSession = await this.ctx.sessionController.create(
+          request.workspaceId !== undefined
+            ? { workspaceId: request.workspaceId }
+            : request.cwd !== undefined
+              ? { cwd: request.cwd }
+              : {},
+        )
+        targetSessionId = createdSession.sessionId
+      }
+      const record = await this.create(targetSessionId, request, signal)
+      return {
+        created: true,
+        entry: { ...record, sessionId: targetSessionId, status: 'active' },
+      }
+    } catch (error: unknown) {
+      if (error instanceof ScheduleInputError) {
+        return { created: false, code: error.code, message: error.message }
+      }
+      throw error
+    }
+  }
+
+  /**
    * Read the selected Session's active tasks without resuming its Agent.
    * @param request - Session whose task list is requested.
    * @returns Persisted reminders in storage order.
@@ -287,6 +325,7 @@ export class ScheduleService extends TypertRemoteService {
     return [...domain.table('tasks').entries()]
       .map(([, task]) => ({
         ...task.record, sessionId: task.sessionId, status: task.status,
+        ...(task.paused === true ? { paused: true } : {}),
         ...(task.lastDelivery === undefined ? {} : { lastDelivery: task.lastDelivery }),
       }))
       .sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt) || a.id.localeCompare(b.id))
@@ -370,6 +409,137 @@ export class ScheduleService extends TypertRemoteService {
       this.emitChanged()
       this.runtime?.requestDrive()
       return result
+    })
+  }
+
+  /**
+   * Pause an active task without deleting its rule or saved history.
+   * @param request - Task identity within its original Session binding.
+   * @param signal - Optional cancellation checked before persistence begins.
+   * @returns The paused task state or a non-mutating lookup/ended result.
+   */
+  @Remote('pause')
+  async pause(request: ScheduleStatusChangeRequest, signal?: AbortSignal): Promise<ScheduleStatusChangeResult> {
+    return this.serialize<ScheduleStatusChangeResult>(async () => {
+      const tasks = (await this.getDomain()).table('tasks')
+      signal?.throwIfAborted()
+      const current = tasks.get(request.id)
+      if (current === undefined || current.sessionId !== request.sessionId) {
+        return { id: request.id, updated: false, code: 'schedule_not_found' }
+      }
+      if (current.status === 'inactive') {
+        if (current.paused === true) {
+          return { id: request.id, updated: true, status: 'inactive', paused: true, record: current.record }
+        }
+        return { id: request.id, updated: false, code: 'schedule_ended' }
+      }
+      await tasks.put(request.id, { ...current, status: 'inactive', paused: true })
+      this.emitChanged()
+      this.runtime?.requestDrive()
+      return { id: request.id, updated: true, status: 'inactive', paused: true, record: current.record }
+    })
+  }
+
+  /**
+   * Resume a paused task, advancing a recurring schedule past elapsed targets when needed.
+   * @param request - Task identity within its original Session binding.
+   * @param signal - Optional cancellation checked before persistence begins.
+   * @returns The re-armed task state or a non-mutating refusal/lookup result.
+   */
+  @Remote('resume')
+  async resume(request: ScheduleStatusChangeRequest, signal?: AbortSignal): Promise<ScheduleStatusChangeResult> {
+    return this.serialize<ScheduleStatusChangeResult>(async () => {
+      const refusal = this.reminderTargetRefusal(request.sessionId)
+      if (refusal !== undefined) {
+        return { id: request.id, updated: false, code: 'subagent_session', message: refusal.message }
+      }
+      const tasks = (await this.getDomain()).table('tasks')
+      signal?.throwIfAborted()
+      const current = tasks.get(request.id)
+      if (current === undefined || current.sessionId !== request.sessionId) {
+        return { id: request.id, updated: false, code: 'schedule_not_found' }
+      }
+      if (current.status === 'active') {
+        return { id: request.id, updated: true, status: 'active', paused: false, record: current.record }
+      }
+      if (current.paused !== true) {
+        return { id: request.id, updated: false, code: 'schedule_ended' }
+      }
+      const now = Date.now()
+      let nextRecord = current.record
+      if (Date.parse(current.record.scheduledAt) <= now) {
+        if (!isRecurringScheduleRecord(current.record)) {
+          return {
+            id: request.id,
+            updated: false,
+            code: 'not_future',
+            message: 'The scheduled time has already passed.',
+          }
+        }
+        const occurrence = resolveRecurringOccurrence(current.record, now)
+        if (occurrence.nextScheduledAt === undefined) {
+          return { id: request.id, updated: false, code: 'schedule_ended' }
+        }
+        nextRecord = { ...current.record, scheduledAt: occurrence.nextScheduledAt }
+      }
+      const { paused: _paused, ...rest } = current
+      await tasks.put(request.id, { ...rest, record: nextRecord, status: 'active' })
+      this.emitChanged()
+      this.runtime?.requestDrive()
+      return { id: request.id, updated: true, status: 'active', paused: false, record: nextRecord }
+    })
+  }
+
+  /**
+   * Deliver one immediate test run of a task into its bound Session without
+   * changing its active/paused status or next scheduled target.
+   * @param request - Task identity within its original Session binding.
+   * @param signal - Optional cancellation checked before delivery begins.
+   * @returns The persisted delivery receipt or a structured refusal/failure.
+   */
+  @Remote('runNow')
+  async runNow(request: ScheduleRunNowRequest, signal?: AbortSignal): Promise<ScheduleRunNowResult> {
+    return this.serialize<ScheduleRunNowResult>(async () => {
+      const refusal = this.reminderTargetRefusal(request.sessionId)
+      if (refusal !== undefined) {
+        return { id: request.id, ran: false, code: 'subagent_session', message: refusal.message }
+      }
+      const tasks = (await this.getDomain()).table('tasks')
+      signal?.throwIfAborted()
+      const current = tasks.get(request.id)
+      if (current === undefined || current.sessionId !== request.sessionId) {
+        return { id: request.id, ran: false, code: 'schedule_not_found' }
+      }
+      const resolved = await this.ctx.sessionController.resolveAgent(current.sessionId)
+      if ('error' in resolved) {
+        return { id: request.id, ran: false, code: 'session_unavailable', message: resolved.error.message }
+      }
+      const scheduledAt = new Date(Date.now()).toISOString()
+      const text = isRecurringScheduleRecord(current.record)
+        ? renderRecurringReminderBatchFraming([{ record: current.record, occurrenceAt: scheduledAt }])
+        : renderReminderFraming(current.record)
+      const message = createUserMessage({
+        content: [{ type: 'text', text }],
+        source: { kind: 'schedule' },
+      })
+      resolved.agent.followup(message)
+      const flushed = await this.ctx.sessions.flush(resolved.agent.session)
+      if (!flushed) {
+        return {
+          id: request.id,
+          ran: false,
+          code: 'delivery_failed',
+          message: 'Session persistence did not acknowledge the reminder.',
+        }
+      }
+      const deliveredAt = new Date(Date.now()).toISOString()
+      const receipt = { scheduledAt, deliveredAt, messageId: message.id }
+      await tasks.put(request.id, {
+        ...current,
+        ...appendDelivery(current, receipt, this.retention),
+      })
+      this.emitChanged()
+      return { id: request.id, ran: true, delivery: receipt }
     })
   }
 

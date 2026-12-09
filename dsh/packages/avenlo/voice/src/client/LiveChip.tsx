@@ -132,7 +132,8 @@ export function LiveChip({ sessionId, liveOf, t }: LiveChipBaseProps): React.JSX
           data-error={error === undefined ? undefined : ''}
           aria-pressed={active}
           aria-label={label}
-          aria-keyshortcuts={active ? 'Space Escape' : undefined}
+          title={label}
+          aria-keyshortcuts={active ? 'Escape' : undefined}
           onClick={() => { void (active ? live.stop() : startCall(live)) }}
         >
           {active ? <CallOrb phase={state.phase} energy={state.phase === 'speaking' ? state.outputLevel : state.inputLevel} /> : <IdleGlyph />}
@@ -154,7 +155,9 @@ export function LiveChip({ sessionId, liveOf, t }: LiveChipBaseProps): React.JSX
           <button
             type="button"
             className={css.callAction}
+            data-live-voice-mute={sessionId}
             aria-label={muteLabel}
+            title={muteLabel}
             aria-pressed={state.muted}
             onClick={() => { live.toggleMute() }}
           >
@@ -168,6 +171,7 @@ export function LiveChip({ sessionId, liveOf, t }: LiveChipBaseProps): React.JSX
             type="button"
             className={css.callAction}
             aria-label={t('action.interrupt')}
+            title={t('action.interrupt')}
             onClick={() => { live.interrupt() }}
           >
             <svg viewBox="0 0 20 20" width="16" height="16" fill="currentColor" aria-hidden="true">
@@ -248,14 +252,23 @@ function MicrophoneGlyph({ muted }: { muted: boolean }): React.JSX.Element {
 
 function errorLine(state: LiveClientState, t: LiveChipBaseProps['t']): string {
   const message = state.error ?? ''
+  const provider = state.provider ?? state.status?.provider?.kind
+  if (provider === 'openai-compatible') {
+    if (state.errorCode === 'INVALID_BASE_URL') return t('settings.openai.errorInvalidBaseUrl')
+    if (state.errorCode === 'API_KEY_REQUIRED') return t('settings.openai.errorApiKeyRequired')
+    if (state.errorCode === 'API_KEY_INVALID') return t('settings.openai.errorApiKeyInvalid')
+  }
   const connectionError = `connection.error.${state.errorCode ?? ''}`
   if (isLiveVoiceKey(connectionError)) return t(connectionError)
+  if (provider === 'openai-compatible' && state.errorKind === 'quota') {
+    return t('settings.openai.errorQuota')
+  }
   if (state.errorKind !== undefined) {
     const key = `error.friendly.${state.errorKind}`
     if (isLiveVoiceKey(key)) return t(key)
   }
   if (/api key|credential|auth|workspace/i.test(message)) return t('error.friendly.auth')
-  if (/quota|limit/i.test(message)) return t('error.friendly.quota')
+  if (/quota|limit/i.test(message)) return t(provider === 'openai-compatible' ? 'settings.openai.errorQuota' : 'error.friendly.quota')
   if (/network|fetch|econn|timeout|disconnect|socket/i.test(message)) return t('error.friendly.network')
   if (/microphone|audio|media/i.test(message)) return t('error.friendly.media')
   return t('error.friendly.unknown')

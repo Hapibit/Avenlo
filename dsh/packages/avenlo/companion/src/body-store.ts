@@ -1,7 +1,7 @@
 /** 大肥鱼身体设置和独立模拟递质由现有 CompanionStore 内部持有。 */
-import { mkdir, readFile, rm } from 'node:fs/promises'
+import { mkdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
+import { invalidateCompanionIoCachePath, readTextStatCached, writeUtf8IfChanged } from './json-io-cache.ts'
 import { withCompanionFileLock } from './storage-locks.ts'
 import { cycleDay } from './body.ts'
 import {
@@ -106,12 +106,7 @@ function readPhysiology(raw: Record<string, unknown>, defaults: BodyPhysiology):
   return result
 }
 async function readRawFileOrUndefined(path: string): Promise<string | undefined> {
-  try {
-    return await readFile(path, 'utf8')
-  } catch (error) {
-    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') return undefined
-    throw error
-  }
+  return readTextStatCached(path)
 }
 async function readJson(path: string): Promise<Record<string, unknown> | undefined> {
   const content = await readRawFileOrUndefined(path)
@@ -122,8 +117,9 @@ async function restoreFileRaw(path: string, raw: string | undefined): Promise<vo
   await withCompanionFileLock(path, async () => {
     if (raw === undefined) {
       await rm(path, { force: true })
+      invalidateCompanionIoCachePath(path)
     } else {
-      await writeFileAtomic(path, raw, { mode: 0o600, dirMode: 0o700 })
+      await writeUtf8IfChanged(path, raw, { mode: 0o600, dirMode: 0o700 })
     }
   })
 }
@@ -132,7 +128,7 @@ function localDate(now: number): string {
   return `${value.getFullYear()}-${part(value.getMonth() + 1)}-${part(value.getDate())}`
 }
 async function write(path: string, value: Record<string, unknown>): Promise<void> {
-  await writeFileAtomic(path, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+  await writeUtf8IfChanged(path, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
 }
 
 /** `HomeBodyStore.act` 的可选执行控制参数。 */

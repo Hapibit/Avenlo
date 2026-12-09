@@ -14,8 +14,9 @@ import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import type { CommandId } from '@deepseek-ai/dsh-commands/brand'
+import type { TokenMeasurement } from '@deepseek-ai/dsh-token-meter'
 // Type-only: makes the optional sibling service available to `ctx.get()`.
-import type {} from '@deepseek-ai/dsh-compaction-tool-result-pruner'
+import type { ToolResultPruner } from '@deepseek-ai/dsh-compaction-tool-result-pruner'
 import {
   DEFAULT_PROACTIVE_FOLD_CONFIG,
   selectProactiveFoldRange,
@@ -30,7 +31,13 @@ import {
   TargetPressureConfigError,
 } from './config.ts'
 import {
+  buildPreCompactionKey,
+  computeToolsDigest,
+  PreCompactionCache,
+} from './precompact.ts'
+import {
   assertNoActiveCompaction,
+  buildSummarizationInput,
   compactSurfaceRegion,
   selectCompactableRange,
 } from './region.ts'
@@ -39,9 +46,32 @@ import type { SummarizationInput, SummaryResult } from './summarizer.ts'
 import type {
   BasicCompactionConfig,
   ModelCompactPolicyConfig,
+  ResolvedCompactSpec,
   ResolvedConfig,
 } from './types.ts'
 
+export {
+  DEFAULT_PROGRESSIVE_MASK_RATIO,
+} from './config.ts'
+export {
+  DEFAULT_PRECOMPACT_TTL_MS,
+  PreCompactionCache,
+  buildPreCompactionKey,
+  computeRangeDigest,
+  computeToolsDigest,
+  preCompactionKeysEqual,
+} from './precompact.ts'
+export type {
+  PreCompactionCacheOptions,
+  PreCompactionKey,
+} from './precompact.ts'
+export {
+  extractStructuredAnchors,
+  formatStructuredAnchors,
+} from './summarizer.ts'
+export type {
+  StructuredCheckpointAnchors,
+} from './summarizer.ts'
 export {
   DEFAULT_PROACTIVE_FOLD_CONFIG,
   detectSubtaskSpans,
@@ -98,6 +128,12 @@ function conversationTarget(
   return { provider: agent.options.provider, model: agent.options.model }
 }
 
+/** Resolve the canonical `provider/model` route key for pre-compaction matching. */
+function resolveTargetKey(agent: Agent): string {
+  const target = conversationTarget(agent)
+  return target === undefined ? '' : `${target.provider}/${target.model}`
+}
+
 const thresholdRatioSchema = z.number()
 const headroomTokensSchema = z.number().step(1).min(0)
 const retainRatioSchema = z.number()
@@ -107,6 +143,8 @@ const summarizationModelSchema = z.string()
 const maxTokensSchema = z.number().step(1).min(1)
 const compactionRetriesSchema = z.number().step(1).min(0)
 const maxOverflowRetriesSchema = z.number().step(1).min(0)
+const progressiveMaskRatioSchema = z.union([z.number(), z.const(false)])
+const preCompactRatioSchema = z.union([z.number(), z.const(false)])
 
 const modelPolicy: z<ModelCompactPolicyConfig> = z.object({
   provider: z.string().required(),
@@ -120,6 +158,8 @@ const modelPolicy: z<ModelCompactPolicyConfig> = z.object({
   maxTokens: maxTokensSchema,
   compactionRetries: compactionRetriesSchema,
   maxOverflowRetries: maxOverflowRetriesSchema,
+  progressiveMaskRatio: progressiveMaskRatioSchema,
+  preCompactRatio: preCompactRatioSchema,
 })
 
 const proactiveFoldSchema: z<ProactiveFoldConfig> = z.object({
@@ -167,6 +207,8 @@ export class BasicCompactionEngine extends CompactionEngine {
     maxTokens: maxTokensSchema,
     compactionRetries: compactionRetriesSchema,
     maxOverflowRetries: maxOverflowRetriesSchema,
+    progressiveMaskRatio: progressiveMaskRatioSchema,
+    preCompactRatio: preCompactRatioSchema,
     modelPolicies: z.array(modelPolicy),
     auto: z.boolean(),
     proactiveFold: proactiveFoldSchema,
@@ -179,11 +221,51 @@ export class BasicCompactionEngine extends CompactionEngine {
   private readonly overflowRetries = new WeakMap<Agent, number>()
   private readonly overflowAgents = new WeakMap<Session, Agent>()
   private readonly skippedProactiveSpans = new WeakMap<Session, Set<string>>()
+  private readonly preCompactionCache = new PreCompactionCache()
 
   constructor(ctx: Context, config: BasicCompactionConfig = {}) {
     super(ctx)
     this.config = resolveConfig(config)
+    this._registerPreCompactionLifecycle()
     if (this.config.auto) this._registerAutomaticCompaction()
+  }
+
+  /**
+   * Wire deterministic abort and invalidation of background pre-compaction work
+   * on plugin teardown, session/agent disposal, surface replacements, route
+   * changes, and superseded idle transitions.
+   */
+  private _registerPreCompactionLifecycle(): void {
+    const { ctx } = this
+    ctx.effect(() => () => {
+      this.preCompactionCache.dispose()
+    }, 'compaction-basic: pre-compaction cache')
+    ctx.on('session/disposed', (session) => {
+      this.preCompactionCache.invalidate(session)
+    })
+    ctx.on('agent/disposed', ({ agent }) => {
+      this.preCompactionCache.invalidate(agent.session)
+    })
+    ctx.on('agent/status', ({ agent, status }) => {
+      if (status === 'idle') {
+        this.preCompactionCache.invalidateIfSuperseded(agent.session, resolveTargetKey(agent))
+      }
+    })
+    ctx.on('session/event', (session, event) => {
+      const key = this.preCompactionCache.peekKey(session)
+      if (key === undefined) return
+      if (session.surface.replaceGeneration !== key.replaceGeneration) {
+        this.preCompactionCache.invalidate(session)
+        return
+      }
+      if (event.type === 'request/header') {
+        const target = routedTarget(session)
+        const nextTargetKey = target === undefined ? '' : `${target.provider}/${target.model}`
+        if (nextTargetKey !== key.targetKey || computeToolsDigest(session) !== key.toolsDigest) {
+          this.preCompactionCache.invalidate(session)
+        }
+      }
+    })
   }
 
   /**
@@ -281,6 +363,29 @@ export class BasicCompactionEngine extends CompactionEngine {
   }
 
   /**
+   * Synchronously resolve the active compaction threshold budget (`thresholdTokens`) for `agent`
+   * using its routed model policy and cached `requestContext().contextWindow` without issuing LLM calls.
+   * Returns `undefined` when route or context capacity is unavailable or invalid.
+   * @param agent - Agent whose active compaction budget is queried.
+   * @returns Active compaction threshold token count, or `undefined` when unavailable.
+   */
+  resolveActivePressureBudgetTokens(agent: Agent): number | undefined {
+    const contextWindow = agent.session.requestContext()?.contextWindow
+    if (contextWindow === undefined || !Number.isInteger(contextWindow) || contextWindow <= 0) {
+      return undefined
+    }
+    const target = conversationTarget(agent)
+    if (target === undefined) return undefined
+    try {
+      const policy = resolveTargetPolicy(this.config, target)
+      const spec = resolveCompactSpec(policy, contextWindow, reservedCompletionTokens(agent, undefined))
+      return spec.thresholdTokens > 0 ? spec.thresholdTokens : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
    * Summarize the replayed conversation region through a direct one-shot
    * `ctx.llm.stream()` call whose prefix reuses the conversation's own system
    * prompt, tools, and messages so the provider's KV cache is not invalidated.
@@ -339,8 +444,11 @@ export class BasicCompactionEngine extends CompactionEngine {
 
     if (trigger === 'context-overflow') {
       if (prune !== undefined) {
+        this._deduplicateToolResults(prune, agent.session, 'before context-overflow recovery')
+        this._foldSupersededFileReads(prune, agent.session, 'before context-overflow recovery')
         prune.pruneSession(agent.session)
         measurement = meter.measure(agent.session)
+        this.preCompactionCache.invalidateIfSuperseded(agent.session)
       }
       const range = selectCompactableRange(agent.session, measurement, 0)
       if (range === null) return null
@@ -363,56 +471,140 @@ export class BasicCompactionEngine extends CompactionEngine {
       reservedCompletionTokens(agent, info.defaultMaxTokens),
     )
     if (measurement.totalTokens < spec.thresholdTokens) {
-      const proactive = this.config.proactiveFold
-      if (proactive === undefined || !proactive.enabled) return null
-      const proactiveThreshold = Math.floor(spec.thresholdTokens * proactive.triggerRatio)
-      if (measurement.totalTokens < proactiveThreshold) return null
-      // Run zero-cost tool-result pruning before paying an auxiliary LLM call for proactive AgentFold.
-      if (prune !== undefined) {
-        prune.pruneSession(agent.session)
-        measurement = meter.measure(agent.session)
-        if (measurement.totalTokens < proactiveThreshold) return null
-      }
-      const selection = selectProactiveFoldRange(agent.session, measurement, {
-        // AgentFold protects active recent context by subtask boundary (`retainRecentSubtasks`)
-        // so a short new user turn can immediately fold the heavy completed subtask before it.
-        retainTokens: 0,
-        minSpanTokens: proactive.minSpanTokens,
-        minToolCalls: proactive.minToolCalls,
-        retainRecentSubtasks: proactive.retainRecentSubtasks,
-      })
-      if (selection === null) return null
-      const skipKey = `${selection.start}:${selection.end}:${agent.session.surface.replaceGeneration}`
-      const skipped = this.skippedProactiveSpans.get(agent.session)
-      if (skipped?.has(skipKey) === true) return null
-      try {
-        const folded = await compactSurfaceRegion(
-          this.regionDependencies(),
+      // Pre-threshold 0-LLM progressive observation masking: first run lossless
+      // duplicate tool-result deduplication and stale file-read folding, then
+      // compress aged oversized tool outputs outside recent user turns before
+      // full compaction pressure is reached.
+      if (
+        prune !== undefined
+        && spec.progressiveMaskTokens > 0
+        && measurement.totalTokens >= spec.progressiveMaskTokens
+      ) {
+        if (this._deduplicateToolResults(
+          prune,
           agent.session,
-          selection.start,
-          selection.end,
-          agent,
-          { owner: 'current-turn', stability: 'whole-surface', foldMode: selection.mode },
-          signal,
-        )
-        this.skippedProactiveSpans.delete(agent.session)
-        return folded
-      } catch (proactiveError: unknown) {
-        if (signal.aborted) throw proactiveError
-        const bucket = skipped ?? new Set<string>()
-        bucket.add(skipKey)
-        this.skippedProactiveSpans.set(agent.session, bucket)
-        const reason = proactiveError instanceof Error ? proactiveError.message : String(proactiveError)
-        this.ctx.logger.warn(`proactive subtask fold skipped below threshold: ${reason}`)
-        return null
+          'below full compaction threshold',
+          targetKey,
+        )) {
+          measurement = meter.measure(agent.session)
+        }
+        if (
+          measurement.totalTokens >= spec.progressiveMaskTokens
+          && this._foldSupersededFileReads(
+            prune,
+            agent.session,
+            'below full compaction threshold',
+            targetKey,
+          )
+        ) {
+          measurement = meter.measure(agent.session)
+        }
+        if (measurement.totalTokens >= spec.progressiveMaskTokens) {
+          const masked = prune.pruneAgedToolResults(agent.session)
+          if (masked.pruned.length > 0) {
+            this.ctx.logger.info(
+              `progressive masking: pruned ${masked.pruned.length} aged tool result(s) `
+              + `(-${masked.charsRemoved} chars) below full compaction threshold`,
+            )
+            measurement = meter.measure(agent.session)
+            this.preCompactionCache.invalidateIfSuperseded(agent.session, targetKey)
+          }
+        }
       }
+      const proactive = this.config.proactiveFold
+      if (proactive !== undefined && proactive.enabled) {
+        const proactiveThreshold = Math.floor(spec.thresholdTokens * proactive.triggerRatio)
+        let eligibleForProactive = measurement.totalTokens >= proactiveThreshold
+        // Run zero-cost tool-result deduplication, stale file-read folding, and
+        // pruning before paying an auxiliary LLM call for proactive AgentFold.
+        if (eligibleForProactive && prune !== undefined) {
+          if (this._deduplicateToolResults(
+            prune,
+            agent.session,
+            'before proactive subtask fold',
+            targetKey,
+          )) {
+            measurement = meter.measure(agent.session)
+            eligibleForProactive = measurement.totalTokens >= proactiveThreshold
+          }
+          if (
+            eligibleForProactive
+            && this._foldSupersededFileReads(
+              prune,
+              agent.session,
+              'before proactive subtask fold',
+              targetKey,
+            )
+          ) {
+            measurement = meter.measure(agent.session)
+            eligibleForProactive = measurement.totalTokens >= proactiveThreshold
+          }
+          if (eligibleForProactive) {
+            prune.pruneSession(agent.session)
+            measurement = meter.measure(agent.session)
+            this.preCompactionCache.invalidateIfSuperseded(agent.session, targetKey)
+            eligibleForProactive = measurement.totalTokens >= proactiveThreshold
+          }
+        }
+        if (eligibleForProactive) {
+          const selection = selectProactiveFoldRange(agent.session, measurement, {
+            // AgentFold protects active recent context by subtask boundary (`retainRecentSubtasks`)
+            // so a short new user turn can immediately fold the heavy completed subtask before it.
+            retainTokens: 0,
+            minSpanTokens: proactive.minSpanTokens,
+            minToolCalls: proactive.minToolCalls,
+            retainRecentSubtasks: proactive.retainRecentSubtasks,
+          })
+          if (selection !== null) {
+            const skipKey = `${selection.start}:${selection.end}:${agent.session.surface.replaceGeneration}`
+            const skipped = this.skippedProactiveSpans.get(agent.session)
+            if (skipped?.has(skipKey) !== true) {
+              try {
+                const folded = await compactSurfaceRegion(
+                  this.regionDependencies(),
+                  agent.session,
+                  selection.start,
+                  selection.end,
+                  agent,
+                  { owner: 'current-turn', stability: 'whole-surface', foldMode: selection.mode },
+                  signal,
+                )
+                this.skippedProactiveSpans.delete(agent.session)
+                return folded
+              } catch (proactiveError: unknown) {
+                if (signal.aborted) throw proactiveError
+                const bucket = skipped ?? new Set<string>()
+                bucket.add(skipKey)
+                this.skippedProactiveSpans.set(agent.session, bucket)
+                const reason = proactiveError instanceof Error ? proactiveError.message : String(proactiveError)
+                this.ctx.logger.warn(`proactive subtask fold skipped below threshold: ${reason}`)
+              }
+            }
+          }
+        }
+      }
+      this._maybeStartPreCompaction(agent, measurement, spec, targetKey, signal)
+      return null
     }
 
-    // Once pressure qualifies, land the model-free pass before choosing a
-    // summary range, then remeasure through the singleton replay fold.
+    // Once pressure qualifies, land the model-free deduplication, stale
+    // file-read folding, and pruning passes before choosing a summary range,
+    // then remeasure through the singleton replay fold.
     if (prune !== undefined) {
-      prune.pruneSession(agent.session)
-      measurement = meter.measure(agent.session)
+      if (this._deduplicateToolResults(prune, agent.session, 'before compaction', targetKey)) {
+        measurement = meter.measure(agent.session)
+      }
+      if (
+        measurement.totalTokens >= spec.thresholdTokens
+        && this._foldSupersededFileReads(prune, agent.session, 'before compaction', targetKey)
+      ) {
+        measurement = meter.measure(agent.session)
+      }
+      if (measurement.totalTokens >= spec.thresholdTokens) {
+        prune.pruneSession(agent.session)
+        measurement = meter.measure(agent.session)
+        this.preCompactionCache.invalidateIfSuperseded(agent.session, targetKey)
+      }
     }
     if (measurement.totalTokens < spec.thresholdTokens) return null
 
@@ -613,6 +805,80 @@ export class BasicCompactionEngine extends CompactionEngine {
     )
   }
 
+  /** Run 0-LLM lossless duplicate tool-result deduplication and invalidate stale pre-compaction on shrink. */
+  private _deduplicateToolResults(
+    prune: ToolResultPruner,
+    session: Session,
+    phase: string,
+    targetKey?: string,
+  ): boolean {
+    const deduped = prune.deduplicateRepeatedToolResults(session)
+    if (deduped.pruned.length === 0) return false
+    this.ctx.logger.info(
+      `duplicate tool-result deduplication: replaced ${deduped.pruned.length} duplicate tool result(s) `
+      + `(-${deduped.charsRemoved} chars) ${phase}`,
+    )
+    this.preCompactionCache.invalidateIfSuperseded(session, targetKey)
+    return true
+  }
+
+  /** Run 0-LLM stale file-read folding and invalidate stale pre-compaction on shrink. */
+  private _foldSupersededFileReads(
+    prune: ToolResultPruner,
+    session: Session,
+    phase: string,
+    targetKey?: string,
+  ): boolean {
+    const folded = prune.foldSupersededFileReads(session)
+    if (folded.pruned.length === 0) return false
+    this.ctx.logger.info(
+      `stale file-read folding: replaced ${folded.pruned.length} stale read(s) `
+      + `(-${folded.charsRemoved} chars) ${phase}`,
+    )
+    this.preCompactionCache.invalidateIfSuperseded(session, targetKey)
+    return true
+  }
+
+  /**
+   * Launch non-blocking background pre-compaction when pressure crosses
+   * `spec.preCompactTokens` below `spec.thresholdTokens`, without awaiting its
+   * completion so the active turn experiences zero stall.
+   */
+  private _maybeStartPreCompaction(
+    agent: Agent,
+    measurement: TokenMeasurement,
+    spec: ResolvedCompactSpec,
+    targetKey: string,
+    signal: AbortSignal,
+  ): void {
+    this.preCompactionCache.invalidateIfSuperseded(agent.session, targetKey)
+    if (signal.aborted || spec.preCompactTokens <= 0 || measurement.totalTokens < spec.preCompactTokens) {
+      return
+    }
+    const range = selectCompactableRange(agent.session, measurement, spec.retainTokens)
+    if (range === null) return
+
+    const nodes = agent.session.surface.nodes
+    const startIdx = nodes.indexOf(range.start)
+    const endIdx = nodes.indexOf(range.end)
+    if (startIdx === -1 || endIdx === -1 || startIdx > endIdx) return
+    const shadowedSeqs = nodes.slice(startIdx, endIdx + 1)
+
+    const key = buildPreCompactionKey(agent.session, range.start, range.end, shadowedSeqs, targetKey)
+    if (this.preCompactionCache.hasMatching(agent.session, key)) return
+
+    const input = buildSummarizationInput(agent.session, shadowedSeqs)
+    this.preCompactionCache.start(
+      agent.session,
+      key,
+      bgSignal => this.summarize(input, agent, bgSignal),
+      (error) => {
+        const reason = error instanceof Error ? error.message : String(error)
+        this.ctx.logger.warn(`background pre-compaction failed: ${reason}`)
+      },
+    )
+  }
+
   /** Bind the effective token meter and dynamically dispatched summarizer hook. */
   private regionDependencies(): Parameters<typeof compactSurfaceRegion>[0] {
     return {
@@ -624,6 +890,20 @@ export class BasicCompactionEngine extends CompactionEngine {
         error,
         ...signal === undefined ? {} : { signal },
       }, () => false),
+      consumePreCompaction: (session, selection, owner, foldMode, abort) => {
+        if (foldMode === 'granular') {
+          this.preCompactionCache.invalidate(session)
+          return Promise.resolve(null)
+        }
+        const key = buildPreCompactionKey(
+          session,
+          selection.start,
+          selection.end,
+          selection.shadowedSeqs,
+          resolveTargetKey(owner),
+        )
+        return this.preCompactionCache.consume(session, key, abort)
+      },
     }
   }
 }

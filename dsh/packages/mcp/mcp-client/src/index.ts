@@ -19,12 +19,99 @@ import { scopeOf } from '@deepseek-ai/dsh-scope'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { DEFAULT_MAX_INSTRUCTION_BYTES, RECONNECT_DEFAULTS, resolveReconnectPolicy, startConnection } from './connection.ts'
 import type { ReconnectConfig } from './connection.ts'
+import { getMcpRegistry, redactServerConfig } from './registry.ts'
 import { registerServerContext } from './server-context.ts'
+import {
+  DEFAULT_DEFER_LOADING_MODE,
+  DEFAULT_DEFER_LOADING_THRESHOLD,
+  DEFAULT_MAX_RESULT_CHARS,
+  resolveDeferLoadingMode,
+  resolveDeferLoadingThreshold,
+  resolveMaxResultChars,
+  type DeferLoadingMode,
+} from './tool-search.ts'
+import {
+  DEFAULT_READ_CACHE_TTL_MS,
+  resolveReadCacheTtlMs,
+} from './read-cache.ts'
 // Side-effect type import: declaration-merges `ctx.tools` onto Context.
 import type {} from '@deepseek-ai/dsh-tools'
 
-export { createMcpToolDefinition } from './tools.ts'
-export type { McpResult, McpToolDefinitionOptions } from './tools.ts'
+export { createMcpToolDefinition, disposeToolGeneration } from './tools.ts'
+export type { McpResult, McpToolDefinitionOptions, McpToolSpilloverHandler, McpToolSummary, ToolBridgeOptions } from './tools.ts'
+export {
+  MCP_REGISTRY_SYMBOL,
+  McpRuntimeRegistry,
+  getMcpRegistry,
+  redactServerConfig,
+  redactUrlCredentials,
+  sanitizeMcpError,
+} from './registry.ts'
+export type {
+  McpConnectionStatus,
+  McpLiveServerHandle,
+  McpLiveState,
+  McpReconnectDiagnostics,
+  McpRedactedConfig,
+  McpServerSnapshot,
+} from './registry.ts'
+export { compactToolInputSchema } from './schema-compact.ts'
+export {
+  DEFAULT_READ_RESULT_CONTEXT_LINES,
+  DEFAULT_READ_RESULT_LIMIT,
+  DEFAULT_READ_RESULT_LINE_LIMIT,
+  DEFAULT_RESULT_STORE_MAX_ENTRIES,
+  DEFAULT_RESULT_STORE_MAX_TOTAL_CHARS,
+  DEFAULT_RESULT_STORE_TTL_MS,
+  MAX_READ_RESULT_CONTEXT_LINES,
+  MAX_READ_RESULT_LIMIT,
+  MAX_READ_RESULT_LINE_LIMIT,
+  MAX_READ_RESULT_MATCHES,
+  McpResultStore,
+  READ_RESULT_RAW_NAME,
+  createMcpReadResultDefinition,
+} from './result-store.ts'
+export type {
+  McpResultReadOptions,
+  McpResultSaveMeta,
+  McpResultSaved,
+  McpResultSlice,
+  McpResultStoreOptions,
+} from './result-store.ts'
+export {
+  DEFAULT_READ_CACHE_MAX_ENTRIES,
+  DEFAULT_READ_CACHE_MAX_TOTAL_CHARS,
+  DEFAULT_READ_CACHE_TTL_MS,
+  McpReadCache,
+  canonicalReadCacheKey,
+  resolveReadCacheTtlMs,
+} from './read-cache.ts'
+export type {
+  McpReadCacheLoadOptions,
+  McpReadCacheOptions,
+} from './read-cache.ts'
+export {
+  DEFAULT_DEFER_LOADING_MODE,
+  DEFAULT_DEFER_LOADING_THRESHOLD,
+  DEFAULT_MAX_RESULT_CHARS,
+  DEFAULT_SEARCH_TOP_K,
+  MAX_SEARCH_TOP_K,
+  McpToolSearchIndex,
+  SEARCH_TOOLS_RAW_NAME,
+  createMcpToolSearchDefinition,
+  summarizeInputSchemaParameters,
+  tokenizeToolText,
+  truncateMcpContentBlocks,
+  truncateMcpText,
+} from './tool-search.ts'
+export type {
+  DeferLoadingMode,
+  McpToolIndexEntry,
+  McpToolSearchMatch,
+  McpToolSearchOptions,
+  McpTruncationSpilloverHint,
+  TruncatedTextResult,
+} from './tool-search.ts'
 export type { ReconnectConfig, ResolvedReconnectPolicy } from './connection.ts'
 
 /** Cordis plugin name used by loader diagnostics. */
@@ -74,6 +161,22 @@ export interface StdioConfig {
   maxInstructionBytes?: number
   /** Automatic reconnect policy after a lost connection; omission uses the defaults. */
   reconnect?: ReconnectConfig
+  /**
+   * Deferred tool loading mode: `'auto'` defers tools when the server exposes
+   * more than `deferLoadingThreshold` tools, `true` defers all server tools
+   * except `eagerTools`, and `false` disables deferral (default `'auto'`).
+   */
+  deferLoading?: DeferLoadingMode
+  /** Tool count threshold above which `deferLoading: 'auto'` activates deferral (integer >= 1, default 8). */
+  deferLoadingThreshold?: number
+  /** Raw upstream MCP tool names pinned eager even when deferred loading is active. */
+  eagerTools?: readonly string[]
+  /** Maximum model-facing text characters kept before deterministic head/tail truncation (integer >= 1, default 65536). */
+  maxResultChars?: number
+  /** Strip non-semantic JSON Schema metadata noise before registering tool definitions (default `true`). */
+  compactSchemas?: boolean
+  /** Short-TTL memoization window in ms for `readOnlyHint: true` tools (`0` disables caching, default 15000). */
+  readCacheTtlMs?: number
 }
 
 /** Config for connecting to an MCP server over Streamable HTTP (SSE). */
@@ -98,6 +201,22 @@ export interface StreamableHttpConfig {
   maxInstructionBytes?: number
   /** Automatic reconnect policy after a lost connection; omission uses the defaults. */
   reconnect?: ReconnectConfig
+  /**
+   * Deferred tool loading mode: `'auto'` defers tools when the server exposes
+   * more than `deferLoadingThreshold` tools, `true` defers all server tools
+   * except `eagerTools`, and `false` disables deferral (default `'auto'`).
+   */
+  deferLoading?: DeferLoadingMode
+  /** Tool count threshold above which `deferLoading: 'auto'` activates deferral (integer >= 1, default 8). */
+  deferLoadingThreshold?: number
+  /** Raw upstream MCP tool names pinned eager even when deferred loading is active. */
+  eagerTools?: readonly string[]
+  /** Maximum model-facing text characters kept before deterministic head/tail truncation (integer >= 1, default 65536). */
+  maxResultChars?: number
+  /** Strip non-semantic JSON Schema metadata noise before registering tool definitions (default `true`). */
+  compactSchemas?: boolean
+  /** Short-TTL memoization window in ms for `readOnlyHint: true` tools (`0` disables caching, default 15000). */
+  readCacheTtlMs?: number
 }
 
 /** Configuration for one stdio or Streamable HTTP MCP server. */
@@ -128,6 +247,12 @@ export const Config = z.union([
     failOnStartupError: z.boolean().default(false),
     maxInstructionBytes: z.number().step(1).min(1).default(DEFAULT_MAX_INSTRUCTION_BYTES),
     reconnect: Reconnect,
+    deferLoading: z.union([z.boolean(), z.const('auto')]).default(DEFAULT_DEFER_LOADING_MODE),
+    deferLoadingThreshold: z.number().step(1).min(1).default(DEFAULT_DEFER_LOADING_THRESHOLD),
+    eagerTools: z.array(String).default([]),
+    maxResultChars: z.number().step(1).min(1).default(DEFAULT_MAX_RESULT_CHARS),
+    compactSchemas: z.boolean().default(true),
+    readCacheTtlMs: z.number().step(1).min(0).default(DEFAULT_READ_CACHE_TTL_MS),
   }),
   z.object({
     transport: z.const('streamable-http'),
@@ -138,6 +263,12 @@ export const Config = z.union([
     failOnStartupError: z.boolean().default(false),
     maxInstructionBytes: z.number().step(1).min(1).default(DEFAULT_MAX_INSTRUCTION_BYTES),
     reconnect: Reconnect,
+    deferLoading: z.union([z.boolean(), z.const('auto')]).default(DEFAULT_DEFER_LOADING_MODE),
+    deferLoadingThreshold: z.number().step(1).min(1).default(DEFAULT_DEFER_LOADING_THRESHOLD),
+    eagerTools: z.array(String).default([]),
+    maxResultChars: z.number().step(1).min(1).default(DEFAULT_MAX_RESULT_CHARS),
+    compactSchemas: z.boolean().default(true),
+    readCacheTtlMs: z.number().step(1).min(0).default(DEFAULT_READ_CACHE_TTL_MS),
   }),
 ]) as z<ConfigInput, Config>
 
@@ -152,10 +283,14 @@ export const Config = z.union([
  * @returns startup readiness after connection and initial tool discovery settle.
  */
 export async function apply(ctx: Context, config: Config): Promise<void> {
-  // Fail loud at load: reconnect misconfiguration (including programmatic
-  // construction that bypassed Schemastery) rejects THIS instance before any
-  // effect registers.
+  // Fail loud at load: reconnect and bridge misconfiguration (including
+  // programmatic construction that bypassed Schemastery) rejects THIS instance
+  // before any effect registers.
   const reconnect = resolveReconnectPolicy(config.reconnect, `mcp-client(${config.serverName}): reconnect`)
+  resolveDeferLoadingMode(config.deferLoading, `mcp-client(${config.serverName}): deferLoading`)
+  resolveDeferLoadingThreshold(config.deferLoadingThreshold, `mcp-client(${config.serverName}): deferLoadingThreshold`)
+  resolveMaxResultChars(config.maxResultChars, `mcp-client(${config.serverName}): maxResultChars`)
+  resolveReadCacheTtlMs(config.readCacheTtlMs, `mcp-client(${config.serverName}): readCacheTtlMs`)
 
   // Reserve the namespace next: a duplicate `serverName` fails THIS instance
   // at load with an actionable error and leaves the earlier instance intact.
@@ -178,7 +313,21 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // The supervisor owns the client/transport generations, the reconnect
   // loop, and the live tool registrations; disposal stops reconnection,
   // quiesces in-flight work, and unregisters the current generation.
-  const connection = startConnection(ctx, config, reconnect)
+  const registry = getMcpRegistry(ctx)
+  const connection = startConnection(ctx, config, reconnect, {
+    onStateChange: () => { registry.notify() },
+  })
+  const rawEntry: unknown = Reflect.get(ctx.fiber, 'entry')
+  const entryId = typeof rawEntry === 'object' && rawEntry !== null && typeof Reflect.get(rawEntry, 'id') === 'string'
+    ? Reflect.get(rawEntry, 'id') as string
+    : `mcp-server-${config.serverName}`
+  const redactedConfig = redactServerConfig(config)
+  ctx.effect(() => registry.register({
+    id: entryId,
+    config: redactedConfig,
+    inspect: () => connection.inspect(),
+    reconnectNow: () => connection.reconnectNow(),
+  }), 'mcp-client.registry')
   registerServerContext(ctx, config.serverName, connection)
   let stopping: Promise<void> | undefined
   const dispose = (): Promise<void> => stopping ??= connection.dispose()

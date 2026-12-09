@@ -8,6 +8,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { boundContextSummary, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import { boundSubagentResultBlocks, DEFAULT_SUBAGENT_RESULT_MAX_CHARS } from './parent-result.ts'
 import type { SubagentResult } from './types.ts'
 
 /** Durable attribution for one model-authored message between Agents. */
@@ -133,20 +134,21 @@ function settlementSummary(childId: SessionId, stopReason: SubagentResult['stopR
  * @param childId - durable child session id named in the notice.
  * @param terminal - recorded terminal state for the settled Activation.
  * @param continuable - whether the child can accept another task.
+ * @param maxResultChars - character ceiling applied to closing text delivered
+ *   to the parent; defaults to {@link DEFAULT_SUBAGENT_RESULT_MAX_CHARS}.
  * @returns the durable user-message representation delivered to the parent.
  */
 export function createSettlementMessage(
   childId: SessionId,
   terminal: SubagentResult,
   continuable = true,
+  maxResultChars: number = DEFAULT_SUBAGENT_RESULT_MAX_CHARS,
 ): ReturnType<typeof createUserMessage> {
   const summary = settlementSummary(childId, terminal.stopReason, continuable)
   // Parent providers receive this notice as a user message and may reject
-  // nontext assistant blocks. Keep this conversion local so SDK/UI consumers
-  // retain the complete child output.
-  const closingText = terminal.output.flatMap(block =>
-    block.type === 'text' && block.text.length > 0 ? [block] : [],
-  )
+  // nontext assistant blocks. Keep this conversion and context-budget bound
+  // local so SDK/UI consumers retain the complete child output.
+  const closingText = boundSubagentResultBlocks(terminal.output, maxResultChars)
   return createUserMessage({
     content: [
       { type: 'text' as const, text: summary },

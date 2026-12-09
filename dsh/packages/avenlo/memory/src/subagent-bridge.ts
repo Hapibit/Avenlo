@@ -12,7 +12,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { refuseDeniedWrite } from './authority.ts'
 import { needsSensitiveConfirmation, refuseSecrets } from './evolution.ts'
 import type { MemoryStore } from './store.ts'
-import { MEMORY_DOMAINS, MEMORY_KINDS, type MemoryCategory, type MemoryDomain, type MemoryId, type MemoryKind, type MemoryView } from './types.ts'
+import { MEMORY_DOMAINS, MEMORY_KINDS, type MemoryId, type MemoryView } from './types.ts'
 import { memoryView } from './workspace.ts'
 
 /** 识别可能引入外部非受信数据或产生外发副作用的工具名（支持多段/双下划线 MCP，带词边界防误杀本地构建/校验工具）。 */
@@ -51,12 +51,19 @@ export function sanitizeEvidenceRefs(raw: unknown, maxItems = 8): string[] {
   return out
 }
 
+function readSessionHeader(agent: Agent): Agent['session']['header'] | undefined {
+  const session: unknown = Reflect.get(agent, 'session')
+  if (typeof session !== 'object' || session === null) return undefined
+  const header: unknown = Reflect.get(session, 'header')
+  return typeof header === 'object' && header !== null ? header as Agent['session']['header'] : undefined
+}
+
 /** 对称根会话守卫：同时要求处于活体 `roots()` 且 `session.header?.origin !== 'subagent'`。 */
 export function isLiveNonSubagentRoot(agents: AgentRegistry | undefined, agent: Agent | undefined): boolean {
   if (agents === undefined || agent === undefined) return false
   return agents.get(agent.id) === agent
     && agents.roots().includes(agent)
-    && agent.session?.header?.origin !== 'subagent'
+    && readSessionHeader(agent)?.origin !== 'subagent'
 }
 
 /**
@@ -71,9 +78,9 @@ export function resolveRootSessionId(agents: AgentRegistry | undefined, agent: A
   const visited = new Set<Agent>()
   while (current !== undefined && !visited.has(current)) {
     visited.add(current)
-    if (roots.includes(current) && current.session?.header?.origin !== 'subagent') return current.session.id
+    const header = readSessionHeader(current)
+    if (roots.includes(current) && header?.origin !== 'subagent') return current.session.id
     const currentId: Agent['id'] = current.id
-    const header: Agent['session']['header'] | undefined = current.session?.header
     current = all.find(candidate => agents.isOwnedBy(currentId, candidate))
       ?? (header?.origin === 'subagent' && header.parentSession !== undefined ? agents.get(header.parentSession) : undefined)
   }
@@ -134,9 +141,11 @@ export function isSubagentExternallyTainted(
   if (seen.has(agent.session.id)) return false
   seen.add(agent.session.id)
   if (taintedSessions?.has(agent.session.id) === true) return true
-  const parentSession = agent.session?.header?.origin === 'subagent' ? agent.session.header.parentSession : undefined
+  const header = readSessionHeader(agent)
+  const parentSession = header?.origin === 'subagent' ? header.parentSession : undefined
   if (parentSession !== undefined && taintedSessions?.has(parentSession) === true) return true
   try {
+    // oxlint-disable-next-line typescript/no-deprecated -- Existing subagent taint scan over full session history; migration deferred.
     for (const ev of agent.session.snapshotEvents()) {
       if (
         (ev.type === 'tool/call' || ev.type === 'tool/ptc-dispatch-start' || ev.type === 'tool/ptc-dispatch')
@@ -267,7 +276,7 @@ export function registerSubagentMemoryProposeTool(
       evidence_refs: { type: 'array', items: { type: 'string' }, description: '可选代码文件路径或命令证据指针（最多 8 项）。' },
     },
     output: proposeOutput,
-    async execute(args, exec) {
+    execute(args, exec) {
       if (exec.agent !== agent) throw new Error('memory: 调用方不是登记时的子代理实例。')
       if (agent.ctx.tools.isReadOnly(exec)) throw new Error('memory: 只读规划模式禁止写入子代理记忆提案箱。')
       lifetime.throwIfAborted()
@@ -298,9 +307,9 @@ export function registerSubagentMemoryProposeTool(
         tainted,
         payloadJson: JSON.stringify({
           text: trimmedText,
-          category: (args.category ?? 'user_fact') as MemoryCategory,
-          domain: (args.domain ?? 'project') as MemoryDomain,
-          kind: (args.kind ?? 'pitfall') as MemoryKind,
+          category: args.category ?? 'user_fact',
+          domain: args.domain ?? 'project',
+          kind: args.kind ?? 'pitfall',
           ...(trimmedTopic !== undefined && trimmedTopic.length > 0 ? { topic: trimmedTopic } : {}),
           ...(evidenceRefs.length > 0 ? { evidenceRefs } : {}),
         }),
@@ -310,7 +319,7 @@ export function registerSubagentMemoryProposeTool(
         throw new Error('memory: 子代理记忆提案持久化写入失败，请稍后重试。')
       }
       const payload = { proposal_id: proposalId, trust_tier: trustTier, queued: true }
-      return { ...payload, result: JSON.stringify(payload) }
+      return Promise.resolve({ ...payload, result: JSON.stringify(payload) })
     },
   })
   return agent.ctx.tools.register(tool)

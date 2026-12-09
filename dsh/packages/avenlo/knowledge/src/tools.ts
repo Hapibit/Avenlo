@@ -1,26 +1,127 @@
 /**
- * Model-facing workspace knowledge base tools (`avenlo_kb_status`, `avenlo_kb_sync`, `avenlo_kb_search`, `avenlo_kb_read`).
+ * Model-facing workspace knowledge base tools
+ * (`avenlo_kb_status`, `avenlo_kb_sync`, `avenlo_kb_search`, `avenlo_kb_read`, `avenlo_kb_outline`).
  * @module @deepseek-ai/dsh-avenlo-knowledge/src/tools
  */
 
-import { lstat } from 'node:fs/promises'
+import { lstat, readFile, stat } from 'node:fs/promises'
 import type { Agent, AgentRegistry } from '@deepseek-ai/dsh-agent'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { WorkspaceKnowledgeAccess, WorkspaceKnowledgeAccessManager } from './access.ts'
-import { pdfCitation, verifyRagliteSearch } from './raglite/citations.ts'
-import type { KnowledgePdfCitation, KnowledgeReadResult, KnowledgeSearchHit, KnowledgeSearchResponse, RagflowKnowledgeReadResult } from './types.ts'
-import { resolveAgentWorkspaceRoot, resolveOptionalAgentWorkspaceRoot } from './workspace.ts'
+import { detectVisualDensePdfPage, extractDocumentOutline } from './parsers.ts'
+import { pdfCitation, verifyCitationSpans, verifyRagliteSearch, type CitationSpanCheckResult } from './raglite/citations.ts'
+import type {
+  KnowledgeOutlineResult,
+  KnowledgePdfCitation,
+  KnowledgeReadResult,
+  KnowledgeSearchHit,
+  KnowledgeSearchResponse,
+  RagflowKnowledgeReadResult,
+} from './types.ts'
+import {
+  assertRealpathInsideWorkspace,
+  resolveAgentWorkspaceRoot,
+  resolveInsideWorkspace,
+  resolveOptionalAgentWorkspaceRoot,
+} from './workspace.ts'
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    /** Optional Avenlo deferred-tool discovery and dynamic activation hub. */
+    avenloToolDeferral?: {
+      registerAgentTool(
+        agent: Agent,
+        definition: ToolDefinition,
+        options?: {
+          readonly category?: string
+          readonly keywords?: readonly string[]
+          readonly eager?: boolean
+        },
+      ): () => void
+    }
+  }
+}
 
 const MAX_TOOL_BYTES = 32 * 1024
 const MAX_DIAGNOSTIC_ROWS = 20
 const MAX_EVIDENCE_CHARS = 4000
+const MAX_OUTLINE_FALLBACK_BYTES = 100 * 1024 * 1024
+const MAX_OUTLINE_FILE_SCAN = 2000
+const VISUAL_DENSE_PDF_HINT = '该页可能含图表/公式或为扫描页，请结合原文坐标谨慎核对细节'
+const DEFERRED_KB_ADMIN_KEYWORDS = ['知识库', '同步', '状态', 'kb', 'sync', 'status'] as const
+
+const TRIMMABLE_RESULT_ARRAY_KEYS = [
+  'hits', 'supportingHits', 'documents', 'entries', 'files',
+  'ocrRequiredFiles', 'errorFiles', 'added', 'updated', 'removed', 'ocrRequired', 'errors',
+] as const
 
 function modelResult(value: object): { result: string } {
   const result = JSON.stringify(value)
+  if (Buffer.byteLength(result, 'utf8') <= MAX_TOOL_BYTES) {
+    return { result }
+  }
+  const record = { ...(value as Record<string, unknown>) }
+  let changed = false
+  for (let pass = 0; pass < 8; pass += 1) {
+    let largestKey: string | undefined
+    let largestLen = 0
+    for (const key of TRIMMABLE_RESULT_ARRAY_KEYS) {
+      const candidate = record[key]
+      if (Array.isArray(candidate) && candidate.length > largestLen) {
+        largestLen = candidate.length
+        largestKey = key
+      }
+    }
+    if (largestKey === undefined || largestLen <= 1) break
+    const arr = record[largestKey] as unknown[]
+    const nextLen = Math.max(1, Math.floor(arr.length / 2))
+    record[largestKey] = arr.slice(0, nextLen)
+    changed = true
+    const candidateJson = JSON.stringify({
+      ...record,
+      truncated: true,
+      diagnostic: '结果较长，已按工具预算保留靠前条目；可缩小 path_prefix、library_id 或分页参数查看其余部分。',
+    })
+    if (Buffer.byteLength(candidateJson, 'utf8') <= MAX_TOOL_BYTES) {
+      return { result: candidateJson }
+    }
+  }
+  if (typeof record['content'] === 'string' && record['content'].length > 512) {
+    const rawContent = record['content']
+    const baseOffset = typeof record['nextOffsetChars'] === 'number' && Number.isSafeInteger(record['nextOffsetChars'])
+      ? Math.max(0, record['nextOffsetChars'] - rawContent.length)
+      : 0
+    for (let limit = Math.min(rawContent.length - 256, 2000); limit >= 256; limit = Math.floor(limit / 2)) {
+      let end = limit
+      if (end < rawContent.length && /[\uDC00-\uDFFF]/u.test(rawContent.charAt(end))) end -= 1
+      const candidateJson = JSON.stringify({
+        ...record,
+        content: rawContent.slice(0, end),
+        nextOffsetChars: baseOffset + end,
+        truncated: true,
+        diagnostic: '正文超出单次工具预算，已截断并返回 nextOffsetChars 供续读。',
+      })
+      if (Buffer.byteLength(candidateJson, 'utf8') <= MAX_TOOL_BYTES) {
+        return { result: candidateJson }
+      }
+    }
+  }
+  if (changed) {
+    for (const key of TRIMMABLE_RESULT_ARRAY_KEYS) {
+      if (Array.isArray(record[key])) record[key] = []
+    }
+    const emptyTrimmed = JSON.stringify({
+      ...record,
+      truncated: true,
+      diagnostic: '结果超过工具预算，已清空明细列表，请缩小查询范围。',
+    })
+    if (Buffer.byteLength(emptyTrimmed, 'utf8') <= MAX_TOOL_BYTES) {
+      return { result: emptyTrimmed }
+    }
+  }
   return {
-    result: Buffer.byteLength(result, 'utf8') <= MAX_TOOL_BYTES
-      ? result
-      : JSON.stringify({ truncated: true, diagnostic: '结果超过工具预算，请缩小查询范围。' }),
+    result: JSON.stringify({ truncated: true, diagnostic: '结果超过工具预算，请缩小查询范围。' }),
   }
 }
 
@@ -30,6 +131,7 @@ interface ModelSearchResult extends KnowledgeSearchResponse {
       & { readonly nextOffsetChars?: number }
   })[]
   readonly sourceVerificationFailed?: true
+  readonly queryTokenGrounding?: CitationSpanCheckResult
 }
 
 interface KnowledgeReadArguments {
@@ -44,6 +146,125 @@ interface KnowledgeReadArguments {
   readonly sheet?: string
   readonly start_line?: number
   readonly end_line?: number
+  readonly verify_claim?: string
+}
+
+const MAX_VERIFY_CLAIM_CHARS = 1000
+
+function computeQueryTokenGrounding(
+  query: string,
+  hits: ModelSearchResult['hits'],
+  supportingHits?: readonly (KnowledgeSearchHit & {
+    readonly verifiedSource?: { readonly content: string }
+  })[],
+): CitationSpanCheckResult | undefined {
+  const evidenceTexts: string[] = []
+  for (const hit of hits) {
+    if (hit.verifiedSource !== undefined && hit.verifiedSource.content.length > 0) {
+      evidenceTexts.push(hit.verifiedSource.content)
+    }
+    if (hit.snippet.length > 0) evidenceTexts.push(hit.snippet)
+  }
+  for (const support of supportingHits ?? []) {
+    if (support.verifiedSource !== undefined && support.verifiedSource.content.length > 0) {
+      evidenceTexts.push(support.verifiedSource.content)
+    }
+    if (support.snippet.length > 0) evidenceTexts.push(support.snippet)
+  }
+  if (evidenceTexts.length === 0) return undefined
+  const check = verifyCitationSpans(query, evidenceTexts)
+  return check.matchedTokens.length + check.unsupportedTokens.length > 0 ? check : undefined
+}
+
+function resolveOptionalClaimCheck(
+  rawClaim: string | undefined,
+  evidenceText: string,
+): CitationSpanCheckResult | undefined {
+  if (rawClaim === undefined) return undefined
+  const claim = rawClaim.trim()
+  if (claim.length === 0) return undefined
+  if (claim.length > MAX_VERIFY_CLAIM_CHARS) {
+    throw new Error(`knowledge: verify_claim 不能超过 ${String(MAX_VERIFY_CLAIM_CHARS)} 个字符。`)
+  }
+  if (evidenceText.trim().length === 0) return undefined
+  return verifyCitationSpans(claim, [evidenceText])
+}
+
+interface KnowledgeOutlineArguments {
+  readonly path: string
+  readonly library_id?: string
+}
+
+async function resolveFallbackOutline(
+  store: WorkspaceKnowledgeAccess,
+  raglite: boolean,
+  workspaceRoot: string | undefined,
+  rawPath: string,
+  libraryId: string | undefined,
+  signal: AbortSignal,
+): Promise<KnowledgeOutlineResult> {
+  if (store.outline !== undefined) {
+    return store.outline(rawPath, raglite && libraryId !== undefined ? { libraryId } : undefined, signal)
+  }
+  if (store.readCitation !== undefined) {
+    throw new Error('knowledge: 当前远程 RAGFlow 后端暂不支持提取文档原生目录，请改用 avenlo_kb_search 检索章节。')
+  }
+  if (raglite && store.original !== undefined) {
+    const normalized = rawPath.replace(/\\/gu, '/').replace(/^\.\//u, '')
+    if (normalized.includes('\0') || normalized.startsWith('/') || normalized.split('/').includes('..')) {
+      throw new Error(`knowledge: 路径超出知识库目录边界：${rawPath}`)
+    }
+    let offset = 0
+    while (offset < MAX_OUTLINE_FILE_SCAN) {
+      signal.throwIfAborted()
+      const page = await store.files(offset, 200, signal)
+      const matched = page.items.find(item =>
+        item.path === normalized
+        && (libraryId === undefined || item.libraryId === libraryId),
+      )
+      if (matched !== undefined) {
+        if (matched.sha256 === undefined) {
+          throw new Error(`knowledge: 资料尚未就绪或缺少校验摘要，无法提取目录：${matched.path}`)
+        }
+        const { bytes } = await store.original(matched.path, matched.sha256, signal, matched.revisionId, matched.libraryId)
+        const outline = await extractDocumentOutline(matched.path, bytes, signal)
+        return {
+          ...(matched.libraryId === undefined ? {} : { libraryId: matched.libraryId }),
+          ...(matched.libraryName === undefined ? {} : { libraryName: matched.libraryName }),
+          ...outline,
+        }
+      }
+      if (page.items.length === 0 || offset + page.items.length >= page.total) break
+      offset += page.items.length
+    }
+    throw new Error(`knowledge: 工作区或资料库中未找到该文档：${rawPath}`)
+  }
+  if (workspaceRoot !== undefined) {
+    const confined = resolveInsideWorkspace(workspaceRoot, rawPath)
+    if (confined.relativePath.length === 0) {
+      throw new Error('knowledge: avenlo_kb_outline 需要指定具体文档路径，不能读取工作区根目录。')
+    }
+    await assertRealpathInsideWorkspace(workspaceRoot, confined.absolutePath)
+    let info
+    try {
+      info = await stat(confined.absolutePath)
+    } catch (error: unknown) {
+      if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') {
+        throw new Error(`knowledge: 工作区文档不存在：${confined.relativePath}`)
+      }
+      throw error
+    }
+    if (!info.isFile()) {
+      throw new Error(`knowledge: 目标路径不是普通文件：${confined.relativePath}`)
+    }
+    if (info.size > MAX_OUTLINE_FALLBACK_BYTES) {
+      throw new Error(`knowledge: 文档超过大小上限（${MAX_OUTLINE_FALLBACK_BYTES} 字节），拒绝读取目录：${confined.relativePath}`)
+    }
+    const bytes = await readFile(confined.absolutePath)
+    signal.throwIfAborted()
+    return extractDocumentOutline(confined.relativePath, bytes, signal)
+  }
+  throw new Error('knowledge: 当前资料后端暂不支持提取文档目录。')
 }
 
 function modelSearchResult(value: ModelSearchResult) {
@@ -162,6 +383,7 @@ export function registerKnowledgeTools(
     requireRoot = false,
   ): Promise<{
     readonly store: WorkspaceKnowledgeAccess
+    readonly workspaceRoot?: string
     readonly workspaceId?: string
     readonly signal: AbortSignal
     readonly validate: () => Promise<void>
@@ -196,7 +418,7 @@ export function registerKnowledgeTools(
             throw new Error('knowledge: 当前会话的工作区目录已变化，请重试。')
           }
         }
-        return { store, workspaceId: workspace.workspaceId, signal: combined, validate }
+        return { store, workspaceRoot: workspace.workspaceRoot, workspaceId: workspace.workspaceId, signal: combined, validate }
       }
       const store = manager.forGlobal()
       const validate = async () => {
@@ -223,7 +445,7 @@ export function registerKnowledgeTools(
         throw new Error('knowledge: 当前会话的工作区目录已变化，请重试。')
       }
     }
-    return { store, ...(workspaceId === undefined ? {} : { workspaceId }), signal: combined, validate }
+    return { store, workspaceRoot, ...(workspaceId === undefined ? {} : { workspaceId }), signal: combined, validate }
   }
 
   const definitions = [
@@ -338,7 +560,12 @@ export function registerKnowledgeTools(
         })
         await validate()
         if (raglite) {
-          return modelSearchResult(await verifyRagliteSearch(store, workspaceId ?? '', response, signal, validate, true))
+          const verified = await verifyRagliteSearch(store, workspaceId ?? '', response, signal, validate, true)
+          const queryTokenGrounding = computeQueryTokenGrounding(query, verified.hits, verified.supportingHits)
+          return modelSearchResult({
+            ...verified,
+            ...(queryTokenGrounding === undefined ? {} : { queryTokenGrounding }),
+          })
         }
         const [top, ...otherHits] = response.hits
         if (top === undefined) return modelResult(response)
@@ -358,9 +585,12 @@ export function registerKnowledgeTools(
               hits: otherHits.filter(hit => hit.source?.documentId !== top.source?.documentId),
             })
           }
+          const enrichedHits = [{ ...top, verifiedSource: { ...source, ...evidencePage(source.content, 0) } }, ...otherHits]
+          const queryTokenGrounding = computeQueryTokenGrounding(query, enrichedHits, response.supportingHits)
           return modelSearchResult({
             ...response,
-            hits: [{ ...top, verifiedSource: { ...source, ...evidencePage(source.content, 0) } }, ...otherHits],
+            hits: enrichedHits,
+            ...(queryTokenGrounding === undefined ? {} : { queryTokenGrounding }),
           })
         }
         if (top.sha256 === undefined || store.read === undefined) {
@@ -389,7 +619,13 @@ export function registerKnowledgeTools(
           })
         }
         const verifiedSource = { ...source, ...evidencePage(source.content, 0), stale: false as const }
-        return modelSearchResult({ ...response, hits: [{ ...top, verifiedSource }, ...otherHits] })
+        const enrichedHits = [{ ...top, verifiedSource }, ...otherHits]
+        const queryTokenGrounding = computeQueryTokenGrounding(query, enrichedHits, response.supportingHits)
+        return modelSearchResult({
+          ...response,
+          hits: enrichedHits,
+          ...(queryTokenGrounding === undefined ? {} : { queryTokenGrounding }),
+        })
       },
     }),
     defineTool({
@@ -423,6 +659,10 @@ export function registerKnowledgeTools(
           type: 'integer',
           description: '可选。续读同一资料范围时传入前一次返回的 nextOffsetChars。',
         },
+        verify_claim: {
+          type: 'string',
+          description: '可选（最多 1000 字符）。核对拟回答断言中的数值、日期、百分比或条款编号是否被本次回读原文支撑。',
+        },
       },
       output: raglite ? citedOutput : jsonTextOutput,
       planAccess: 'read',
@@ -440,7 +680,14 @@ export function registerKnowledgeTools(
           const source = await store.readCitation({ provider: 'ragflow', documentId: document_id, chunkId: chunk_id }, signal, validate)
           await validate()
           if (source.path !== args.path) throw new Error('knowledge: 文件名与出处不一致，请重新检索。')
-          return modelResult({ ...source, ...evidencePage(source.content, offset) })
+          const shouldAddVisualHint = source.format === 'pdf' && detectVisualDensePdfPage(source.content)
+          const citationVerification = resolveOptionalClaimCheck(args.verify_claim, source.content)
+          return modelResult({
+            ...source,
+            ...evidencePage(source.content, offset),
+            ...(shouldAddVisualHint ? { visualHint: VISUAL_DENSE_PDF_HINT } : {}),
+            ...(citationVerification === undefined ? {} : { citationVerification }),
+          })
         }
         if (store.read === undefined) throw new Error('knowledge: 当前资料不可回读。')
         if (args.expected_sha256 !== undefined && !/^[a-f0-9]{64}$/u.test(args.expected_sha256)) {
@@ -463,17 +710,67 @@ export function registerKnowledgeTools(
           signal,
         )
         await validate()
+        const shouldAddVisualHint = readResult.format === 'pdf'
+          && !(readResult.stale && readResult.content.length === 0)
+          && (readResult.ocr === true || detectVisualDensePdfPage(readResult.content))
+        const citationVerification = resolveOptionalClaimCheck(args.verify_claim, readResult.content)
         const result = modelResult({
           ...readResult,
           ...evidencePage(readResult.content, readResult.stale && args.expected_sha256 !== undefined ? 0 : offset),
+          ...(shouldAddVisualHint ? { visualHint: VISUAL_DENSE_PDF_HINT } : {}),
+          ...(citationVerification === undefined ? {} : { citationVerification }),
         })
         const citation = raglite ? pdfCitation(workspaceId ?? '', readResult, args.expected_sha256 ?? readResult.indexedSha256) : undefined
         return citation === undefined ? result : { ...result, avenloKnowledgeCitations: [citation] }
       },
     }),
+    defineTool({
+      name: 'avenlo_kb_outline',
+      description: '读取指定知识库文档的章节目录树（PDF 原生书签页码、Markdown 标题行号区间、PPTX 幻灯片标题、XLSX 工作表列表或 DOCX 标题层级），便于先定位目标章节再精准跳页调用 avenlo_kb_read 核对正文。',
+      parameters: {
+        path: {
+          type: 'string',
+          required: true,
+          description: raglite
+            ? '已入库文档相对路径（如 .avenlo/knowledge/manual.pdf）。'
+            : '工作区内的文档相对路径。',
+        },
+        ...(raglite ? {
+          library_id: {
+            type: 'string' as const,
+            description: '可选。多库存在同名文件时传入目标资料库 ID。',
+          },
+        } : {}),
+      },
+      output: jsonTextOutput,
+      planAccess: 'read',
+      isConcurrencySafe: () => true,
+      timeoutMs: 30_000,
+      async execute(args: KnowledgeOutlineArguments, exec) {
+        const trimmedPath = args.path.trim()
+        if (trimmedPath.length === 0) throw new Error('knowledge: 文档路径不能为空。')
+        const { store, workspaceRoot, signal, validate } = await resolveCall(exec.agent, exec.signal)
+        const outline = await resolveFallbackOutline(store, raglite, workspaceRoot, trimmedPath, args.library_id, signal)
+        await validate()
+        return modelResult(outline)
+      },
+    }),
   ]
 
-  const disposers = definitions.map(definition => agent.ctx.tools.register(definition))
+  const deferral = agent.ctx.get('avenloToolDeferral')
+  const eagerToolNames = new Set(['avenlo_kb_search', 'avenlo_kb_read', 'avenlo_kb_outline'])
+  const disposers = definitions.map((definition) => {
+    if (deferral === undefined) {
+      return agent.ctx.tools.register(definition)
+    }
+    if (eagerToolNames.has(definition.name)) {
+      return deferral.registerAgentTool(agent, definition, { eager: true, category: 'knowledge' })
+    }
+    return deferral.registerAgentTool(agent, definition, {
+      category: 'knowledge',
+      keywords: DEFERRED_KB_ADMIN_KEYWORDS,
+    })
+  })
   let disposed = false
   return () => {
     if (disposed) return

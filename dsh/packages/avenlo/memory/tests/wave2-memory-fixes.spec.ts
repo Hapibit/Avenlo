@@ -1099,6 +1099,7 @@ describe('wave3 cross-module audit fixes in memory', () => {
   it('cascades revertWrite across multi-hop derivedFrom descendants and isolates post-commit cue purge from caller abort', async () => {
     const dir = await tempDir('avenlo-wave3-revert-')
     const store = await MemoryStore.open(dir)
+    cleanups.push(() => { store.close() })
     const sessionId = SessionId('root-revert')
     const view = { sessionId }
     const baseSource = { sessionId, seqs: [1], detail: '多跳派生测试', nature: 'reported' as const }

@@ -3,6 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { CompanionStore } from './store.ts'
 import type { CompanionStyle, GrowthId, GrowthUpdate } from './types.ts'
 import { CompanionHost } from './approval.ts'
@@ -35,6 +36,18 @@ declare module '@deepseek-ai/cordis' {
     avenloPetPresence: {
       verifiedPetTextForMessage?(sessionId: string, messageId: string): string | undefined
       isVerifiedPetMessage?(sessionId: string, messageId: string, requestId?: string): boolean
+    }
+    /** Optional Avenlo deferred-tool discovery and dynamic activation hub. */
+    avenloToolDeferral?: {
+      registerAgentTool(
+        agent: Agent,
+        definition: ToolDefinition,
+        options?: {
+          readonly category?: string
+          readonly keywords?: readonly string[]
+          readonly eager?: boolean
+        },
+      ): () => void
     }
   }
 }
@@ -300,7 +313,6 @@ export function registerCompanionTools(
               || args.layer !== undefined
               || args.stream !== undefined
               || args.parent_id !== undefined
-              || args.evidence_memory_ids !== undefined
               || args.evidence_status !== undefined
             )
           ) {
@@ -403,7 +415,17 @@ export function registerCompanionTools(
       },
     }),
   ]
-  for (const definition of definitions) owner.tools.register(definition)
+  const deferral = owner.get('avenloToolDeferral')
+  for (const definition of definitions) {
+    if (deferral !== undefined) {
+      owner.effect(() => deferral.registerAgentTool(agent, definition, {
+        category: 'companion',
+        keywords: ['搭子', '人设', '心情', '生理', '姿态', '成长', 'companion', 'persona', 'mood', 'vitals', 'posture'],
+      }))
+    } else {
+      owner.tools.register(definition)
+    }
+  }
   if (owner.get('agents')?.roots().includes(agent)) {
     owner.effect(() => registerLifestyleTools(owner, agent, store, publish, lifetime, generation))
     let todoMounted = false

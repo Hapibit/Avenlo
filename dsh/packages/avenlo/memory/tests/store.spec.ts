@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { afterEach, expect, it } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { MemoryStore, writeRecent } from '../src/store.ts'
+import { closeRuntimeDb } from '../src/runtime-db.ts'
 import { parseMemories } from '../src/durable.ts'
 
 const directories: string[] = []
@@ -20,6 +21,7 @@ async function approve(store: MemoryStore, text: string, category: 'user_fact' |
 }
 afterEach(async () => {
   for (const path of directories.splice(0)) {
+    closeRuntimeDb(path)
     if (!resolve(path).startsWith(resolve(tmpdir()) + sep + 'avenlo-memory-')) throw new Error('unexpected cleanup path')
     await rm(path, { recursive: true, force: true })
   }

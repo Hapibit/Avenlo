@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { withFileLock } from '@deepseek-ai/dsh-atomic-write'
 import { MemoryStore } from '../src/store.ts'
+import { closeRuntimeDb } from '../src/runtime-db.ts'
 import { parseMemories } from '../src/durable.ts'
 
 const dirs: string[] = []
@@ -16,6 +17,7 @@ async function fixture() {
 }
 afterEach(async () => {
   for (const directory of dirs.splice(0)) {
+    closeRuntimeDb(directory)
     if (!resolve(directory).startsWith(resolve(tmpdir()) + sep + 'avenlo-owner-')) throw new Error('unexpected cleanup path')
     await rm(directory, { recursive: true, force: true })
   }

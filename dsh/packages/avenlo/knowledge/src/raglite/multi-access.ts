@@ -13,6 +13,7 @@ import type {
   KnowledgeFileDetail,
   KnowledgeFileFormat,
   KnowledgeFilePage,
+  KnowledgeOutlineResult,
   KnowledgeReadResult,
   KnowledgeSearchHit,
   KnowledgeSearchResponse,
@@ -599,6 +600,29 @@ class RagliteWorkspaceCompositeAccess implements WorkspaceKnowledgeAccess {
       throw new UnavailableOriginalError()
     })
   }
+
+  async outline(
+    path: string,
+    options?: { readonly libraryId?: string },
+    signal?: AbortSignal,
+  ): Promise<KnowledgeOutlineResult> {
+    return this.runWithConsent(async () => {
+      const { attached } = await this.resolveAttached(signal)
+      if (options?.libraryId !== undefined) {
+        const target = attached.find(item => item.id === options.libraryId)
+        if (target === undefined) throw new UnavailableOriginalError()
+        return this.resolveStore(target).outline(path, options, signal)
+      }
+      for (const record of attached) {
+        try {
+          return await this.resolveStore(record).outline(path, options, signal)
+        } catch (error) {
+          if (!(error instanceof UnavailableOriginalError)) throw error
+        }
+      }
+      throw new UnavailableOriginalError()
+    })
+  }
 }
 
 class RagliteScopedStoreAdapter implements WorkspaceKnowledgeAccess {
@@ -638,6 +662,13 @@ class RagliteScopedStoreAdapter implements WorkspaceKnowledgeAccess {
     signal?: AbortSignal,
   ) {
     return this.run(() => this.store.read(path, slice, signal))
+  }
+  outline(
+    path: string,
+    options?: { readonly libraryId?: string },
+    signal?: AbortSignal,
+  ) {
+    return this.run(() => this.store.outline(path, options, signal))
   }
 }
 

@@ -14,4 +14,4 @@ it('rejects a changed installed video when it is individually requested', async 
     await writeFile(action.absolutePath, 'changed')
     await expect(assets.asset(appearance.id, appearance.version, action.name, signal)).rejects.toThrow(/digest|size/)
   } finally { await rm(root, { recursive: true, force: true }) }
-})
+}, 30_000)

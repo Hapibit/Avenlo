@@ -113,6 +113,7 @@ export function createHttpExchange(options: {
     writeHead,
     end,
     bodyText: () => Buffer.concat(chunks).toString('utf8'),
+    bodyBuffer: () => Buffer.concat(chunks),
   }
 }
 

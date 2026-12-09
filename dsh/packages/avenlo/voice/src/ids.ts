@@ -16,6 +16,7 @@ export const LIVE_SETTINGS_PATH = `${LIVE_HTTP_PREFIX}/settings`
 export const LIVE_VOICES_PATH = `${LIVE_HTTP_PREFIX}/voices`
 export const LIVE_VOICES_PREVIEW_PATH = `${LIVE_HTTP_PREFIX}/voices/preview`
 export const LIVE_CACHE_CLEAR_PATH = `${LIVE_HTTP_PREFIX}/cache/clear`
+export const LIVE_LOCAL_DISCOVERY_PATH = `${LIVE_HTTP_PREFIX}/local-discovery`
 
 // Browser routes resolve beneath the served document's mount. Host registration keeps the absolute path keys.
 export const LIVE_STATUS_ROUTE = LIVE_STATUS_PATH.slice(1)
@@ -29,6 +30,7 @@ export const LIVE_SETTINGS_ROUTE = LIVE_SETTINGS_PATH.slice(1)
 export const LIVE_VOICES_ROUTE = LIVE_VOICES_PATH.slice(1)
 export const LIVE_VOICES_PREVIEW_ROUTE = LIVE_VOICES_PREVIEW_PATH.slice(1)
 export const LIVE_CACHE_CLEAR_ROUTE = LIVE_CACHE_CLEAR_PATH.slice(1)
+export const LIVE_LOCAL_DISCOVERY_ROUTE = LIVE_LOCAL_DISCOVERY_PATH.slice(1)
 
 export const LIVE_ACTION_HEADER = 'x-avenlo-voice-action'
 export const LEGACY_ACTION_HEADER = 'x-dsh-livevoice-action'

@@ -291,7 +291,7 @@ export async function readMemoryBailianKey(
         const directKey = record.key?.trim()
         if (directKey) return directKey
         const envMap = record.env
-        if (typeof envMap === 'object' && envMap !== null && !Array.isArray(envMap)) {
+        if (envMap !== undefined && !Array.isArray(envMap)) {
           const dashVal = typeof envMap['DASHSCOPE_API_KEY'] === 'string' ? envMap['DASHSCOPE_API_KEY'].trim() : ''
           if (dashVal) return dashVal
           for (const candidate of Object.values(envMap)) {

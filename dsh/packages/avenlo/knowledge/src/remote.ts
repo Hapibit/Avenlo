@@ -13,13 +13,21 @@ import type {} from '@deepseek-ai/dsh-client-connection'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { realpathNormalize, WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import type { WorkspaceKnowledgeAccess, WorkspaceKnowledgeAccessManager } from './access.ts'
+import { readBailianEmbeddingKey } from './bailian-embedding.ts'
+import {
+  normalizeEmbeddingProbeEndpoint,
+  testEmbeddingConnection as probeEmbeddingConnection,
+} from './embedding-probe.ts'
 import { emitKnowledgeRevisionChanged } from './events.ts'
+import { discoverLocalEmbeddingEndpoints } from './local-embedding-discovery.ts'
 import {
   inspectLocalPdfOcr as inspectLocalPdfOcrDirectories,
   resolveBundledLocalPdfOcrPaths,
 } from './local-pdf-ocr.ts'
 import { verifyRagliteSearch } from './raglite/citations.ts'
 import type {
+  EmbeddingProbeRequest,
+  EmbeddingProbeResult,
   KnowledgeFilePage,
   KnowledgeLibrarySummary,
   KnowledgeLocalPdfOcrStatus,
@@ -29,6 +37,7 @@ import type {
   KnowledgeStatus,
   KnowledgeSyncSummary,
   KnowledgeUploadResult,
+  LocalEmbeddingProbeOutcome,
   RagflowConnectionState,
   RagflowRuntimeStatus,
   WorkspaceLibraryBinding,
@@ -515,6 +524,82 @@ export class KnowledgeUiRemote extends TypertRemoteService {
   }
 
   /**
+   * Probe loopback Ollama and LM Studio endpoints for ready local embedding models.
+   * @param signal - Request cancellation signal.
+   * @returns Per-target probe outcomes in default target order.
+   */
+  @Remote
+  async discoverLocalEmbeddings(signal: AbortSignal): Promise<readonly LocalEmbeddingProbeOutcome[]> {
+    const combined = this.control(signal)
+    const { outcomes } = await discoverLocalEmbeddingEndpoints({ signal: combined })
+    combined.throwIfAborted()
+    return outcomes
+  }
+
+  /**
+   * Test connectivity and vector dimensions for a local loopback or remote HTTPS embedding endpoint.
+   * Automatically resolves stored Bailian credentials when testing an official DashScope HTTPS host without an explicit key.
+   * @param request - Target provider hint, endpoint URL, model identifier, and optional API key.
+   * @param signal - Request cancellation signal.
+   * @returns Discriminated probe result with dimensions and latency, or a secret-redacted error message.
+   */
+  @Remote
+  async testEmbeddingConnection(
+    request: EmbeddingProbeRequest,
+    signal: AbortSignal,
+  ): Promise<EmbeddingProbeResult> {
+    const combined = this.control(signal)
+    let normalizedEndpoint: string
+    try {
+      normalizedEndpoint = normalizeEmbeddingProbeEndpoint(request.endpoint)
+    } catch (error) {
+      return {
+        ok: false,
+        latencyMs: 0,
+        error: error instanceof Error ? error.message : String(error),
+      }
+    }
+
+    const explicitKey = request.apiKey?.trim()
+    let resolvedKey = explicitKey !== undefined && explicitKey.length > 0 ? explicitKey : undefined
+    const provider = request.provider?.trim().toLowerCase()
+    const parsedEndpoint = URL.parse(normalizedEndpoint)
+    const isOfficialBailianHttps = parsedEndpoint !== null
+      && parsedEndpoint.protocol === 'https:'
+      && (parsedEndpoint.hostname === 'dashscope.aliyuncs.com' || parsedEndpoint.hostname === 'dashscope-intl.aliyuncs.com')
+
+    if (resolvedKey === undefined && provider === 'bailian' && !isOfficialBailianHttps) {
+      return {
+        ok: false,
+        latencyMs: 0,
+        error: '百炼词向量仅支持官方 DashScope HTTPS 接口地址。',
+      }
+    }
+
+    if (resolvedKey === undefined && (provider === 'bailian' || (provider === undefined && isOfficialBailianHttps))) {
+      resolvedKey = await readBailianEmbeddingKey(this.ctx.get('credentials'), process.env)
+      combined.throwIfAborted()
+      if (resolvedKey === undefined && provider === 'bailian') {
+        return {
+          ok: false,
+          latencyMs: 0,
+          error: '请先在「模型」或「语音通话」设置中保存百炼 API 密钥。',
+        }
+      }
+    }
+
+    return probeEmbeddingConnection(
+      {
+        ...(request.provider === undefined ? {} : { provider: request.provider }),
+        endpoint: normalizedEndpoint,
+        model: request.model,
+        ...(resolvedKey === undefined ? {} : { apiKey: resolvedKey }),
+      },
+      { signal: combined },
+    )
+  }
+
+  /**
    * Read the effective source (`custom`, `bundled`, or `none`) and built-in desktop availability
    * of local CPU PP-OCRv5 runtime and model directories.
    * @param signal - Request cancellation signal.
@@ -900,6 +985,117 @@ export class KnowledgeUiRemote extends TypertRemoteService {
           details: {},
         },
       }
+    }
+  }
+
+  /**
+   * Read a bounded knowledge-base passage for a Host sibling plugin (e.g. `avenlo_graph_read_material` resolving `kb` sources).
+   * Attempts direct `store.read` by path/page/line first, falling back to a bounded index search when exact path lookup misses.
+   * @param sessionId - Live or historical root Session identifier.
+   * @param request - Target knowledge source coordinates (`path`, `label`, `page`, `line`, `maxChars`).
+   * @param signal - Optional cancellation signal.
+   * @returns Structured excerpt result with `found: true` and bounded content, or `found: false` when unavailable.
+   */
+  async readSourceForSession(
+    sessionId: string,
+    request: {
+      readonly path?: string
+      readonly label?: string
+      readonly page?: number
+      readonly line?: number
+      readonly maxChars?: number
+    },
+    signal?: AbortSignal,
+  ): Promise<{
+    readonly found: boolean
+    readonly path?: string
+    readonly content?: string
+    readonly page?: number
+    readonly startLine?: number
+    readonly endLine?: number
+    readonly section?: string
+    readonly libraryName?: string
+    readonly truncated?: boolean
+    readonly reason?: string
+  }> {
+    const combined = signal === undefined ? this.lifetime : AbortSignal.any([this.lifetime, signal])
+    combined.throwIfAborted()
+    const target = await this.resolveSessionTarget(sessionId, combined)
+    const store = target.store
+    if (store === null) {
+      return { found: false, reason: 'no-knowledge-store' }
+    }
+    const maxChars = Math.max(256, Math.min(32_000, Math.trunc(request.maxChars ?? 16_000)))
+    const cleanPath = typeof request.path === 'string' ? request.path.trim() : ''
+    const cleanLabel = typeof request.label === 'string' ? request.label.trim() : ''
+    const clipContent = (raw: string): { readonly content: string; readonly truncated: boolean } => {
+      if (raw.length <= maxChars) return { content: raw, truncated: false }
+      return { content: raw.slice(0, maxChars), truncated: true }
+    }
+
+    if (cleanPath !== '' && typeof store.read === 'function') {
+      const slice = {
+        ...(typeof request.page === 'number' && Number.isFinite(request.page) && request.page >= 1
+          ? { page: Math.trunc(request.page) }
+          : {}),
+        ...(typeof request.line === 'number' && Number.isFinite(request.line) && request.line >= 1
+          ? { startLine: Math.max(1, Math.trunc(request.line) - 10), endLine: Math.trunc(request.line) + 30 }
+          : {}),
+      }
+      try {
+        const readResult = await store.read(cleanPath, slice, combined)
+        const clipped = clipContent(readResult.content)
+        return {
+          found: true,
+          path: readResult.path,
+          content: clipped.content,
+          ...(readResult.page === undefined ? {} : { page: readResult.page }),
+          ...(readResult.startLine === undefined ? {} : { startLine: readResult.startLine }),
+          ...(readResult.endLine === undefined ? {} : { endLine: readResult.endLine }),
+          ...(readResult.libraryName === undefined ? {} : { libraryName: readResult.libraryName }),
+          ...(clipped.truncated ? { truncated: true } : {}),
+        }
+      } catch {
+        // Fall through to indexed search when direct path lookup does not match exact stored key.
+      }
+    }
+
+    const queryText = (cleanLabel !== '' ? cleanLabel : cleanPath).slice(0, 256).trim()
+    if (queryText === '') {
+      return { found: false, reason: 'empty-source' }
+    }
+    try {
+      const searchRes = await store.search(queryText, {
+        topK: 5,
+        ...(cleanPath !== '' ? { pathPrefix: cleanPath } : {}),
+        signal: combined,
+      })
+      const hits = searchRes.hits.length > 0
+        ? searchRes.hits
+        : (cleanPath !== ''
+          ? (await store.search(queryText, { topK: 5, signal: combined })).hits
+          : [])
+      const best = hits.find(hit => (
+        (cleanPath === '' || hit.path === cleanPath || hit.path.endsWith(`/${cleanPath}`))
+        && (request.page === undefined || hit.page === request.page)
+      )) ?? hits[0]
+      if (best === undefined) {
+        return { found: false, reason: 'not-found' }
+      }
+      const clipped = clipContent(best.snippet)
+      return {
+        found: true,
+        path: best.path,
+        content: clipped.content,
+        ...(best.page === undefined ? {} : { page: best.page }),
+        ...(best.startLine === undefined ? {} : { startLine: best.startLine }),
+        ...(best.endLine === undefined ? {} : { endLine: best.endLine }),
+        ...(best.section === undefined ? {} : { section: best.section }),
+        ...(best.libraryName === undefined ? {} : { libraryName: best.libraryName }),
+        ...(clipped.truncated ? { truncated: true } : {}),
+      }
+    } catch {
+      return { found: false, reason: 'search-failed' }
     }
   }
 

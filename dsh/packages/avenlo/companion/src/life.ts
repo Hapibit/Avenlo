@@ -14,6 +14,12 @@ export type LifeSettings = {
   autoScheduleEnabled?: boolean
   autoScheduleSessionId?: string | null
   teachingStyle?: import('./types.ts').CompanionTeachingStyle
+  /** 无桌宠载体时兜底持久化的主动交流与语音开关配置。 */
+  proactiveEnabled?: boolean
+  proactiveVoiceEnabled?: boolean
+  proactiveVoiceHotkey?: string
+  proactiveDailyMaxTurns?: number
+  proactiveDailyMaxTokens?: number
 }
 
 /** 可编辑的角色日记，不是用户事实。 */

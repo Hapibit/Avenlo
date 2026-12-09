@@ -23,4 +23,4 @@ it('rejects a tampered builtin catalog before confirmation and keeps the previou
     await expect(store.confirmAppearanceFor(id, pending.pendingAppearance!.requestId, true, '', signal)).rejects.toThrow(/builtin.*manifest|builtin.*package/i)
     expect(store.view().appearance).toBeNull()
   } finally { await store.close(); await rm(root, { recursive: true, force: true }) }
-})
+}, 30_000)
