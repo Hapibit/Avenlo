@@ -20,10 +20,10 @@ Chat, co-edited graphs, interactive explainers, a private knowledge base, and re
 <br />
 
 <a href="https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Launch-Promo.mp4">
-  <img src="docs/assets/showcase/promo-cover.jpg" width="100%" alt="Watch the Avenlo 1.0 Official Launch Film (01:02)" />
+  <img src="docs/assets/showcase/promo-cover.jpg" width="100%" alt="Watch the Avenlo 1.0 Official Launch Film (00:59)" />
 </a>
 
-<sub>Click the cover to watch or download the new official launch film (01:02, live desktop showcase with original 124 BPM score)</sub>
+<sub>Click the cover to watch or download the new official launch film (00:59 · cinematic hardware shots, live Windows desktop demos, narration & studio score)</sub>
 
 </div>
 
@@ -51,9 +51,9 @@ Chat, co-edited graphs, interactive explainers, a private knowledge base, and re
       <sub><b>AI Companion with Personality &amp; Rhythm</b> · Customize tone, atmosphere, and daily schedule freely</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/assets/showcase/memory-control-dark.png" alt="Transparent and controllable long-term memory (Dark)" />
+      <img src="docs/assets/showcase/memory-control-dark.png" alt="Bi-temporal long-term memory and health console (Dark)" />
       <br />
-      <sub><b>Transparent, Controllable Memory</b> · Sensitive updates ask before saving; edit or undo anything in one click</sub>
+      <sub><b>Bi-Temporal Long-Term Memory</b> · Tracks how your thinking evolves over time; review sensitive updates before saving, or undo in one click</sub>
     </td>
   </tr>
 </table>
@@ -71,8 +71,8 @@ Chat, co-edited graphs, interactive explainers, a private knowledge base, and re
 - **Your Local Knowledge Base**
   Drop in papers, scanned PDFs, Word, Excel, PowerPoint decks, notes, and source code to ask questions right away. Supports native PDF table-of-contents inspection before deep page reads and deterministic numeric/clause citation verification, with every answer pointing straight back to the exact source page.
 
-- **Transparent Long-Term Memory & AI Companion**
-  Remembers your habits, project context, and study weak spots with bi-temporal validity windows, 2-hop dependency staleness flags (`stale_suspect`) on fact updates, and structured recovery skill cards. Every memory is inspectable, sensitive changes ask before saving, and anything can be edited or undone in one click; companion personality, tone, and routine remain customizable.
+- **Bi-Temporal Long-Term Memory & AI Companion**
+  Remembers your habits, project context, and study weak spots with bi-temporal validity windows, 2-hop dependency staleness flags (`stale_suspect`) on fact updates, and structured recovery skill cards. Every memory timeline stays clear, sensitive changes ask before saving, and anything can be edited or undone in one click; companion personality, tone, and routine remain customizable.
 
 - **Screen Assistance & Live Voice**
   Supports Windows UI Automation semantic control invocation with post-action visual/focus verification, automatic password-control skipping, and secret redaction—with strict separation between view-only observation and primary-screen/window control plus a one-click revoke bar. Press a shortcut to jump into live voice chat seamlessly.
@@ -89,7 +89,8 @@ Chat, co-edited graphs, interactive explainers, a private knowledge base, and re
   - SHA-256: `02540ffd46fd05c46a608ce8173adefdc5efe8958b88042beb6dc0e8636176e9`
 - **Lite Installer**: [`Avenlo-1.0.0-win-x64-lite.msi`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0.0-win-x64-lite.msi) (`370.4 MiB`, omits offline scanned-PDF recognition for a smaller download)
   - SHA-256: `3dc65fd18b328d66cebcf443561a84651f9f82cd45e48b6d3c7708c5708beffa`
-- **Official Launch Film**: [`Avenlo-1.0-Launch-Promo.mp4`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Launch-Promo.mp4) (720p · 7.71 MB, 01:02)
+- **Official Launch Film**: [`Avenlo-1.0-Launch-Promo.mp4`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Launch-Promo.mp4) (`720p · 8.31 MB · 00:59`, cinematic hardware shots & live desktop demos)
+  - SHA-256: `8937cbc2292a38c0c102ddca9160d548d4304575f1877d3327326f002bdadeda`
 
 > This open-source installer is currently unsigned. If Windows SmartScreen appears, verify that the SHA-256 checksum matches above and choose **Run anyway**. Once opened, click **Settings** in the bottom-left corner and add a DeepSeek or Alibaba Cloud Model Studio (Bailian) API key to get started.
 

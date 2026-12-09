@@ -20,10 +20,10 @@
 <br />
 
 <a href="https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Launch-Promo.mp4">
-  <img src="docs/assets/showcase/promo-cover.jpg" width="100%" alt="观看 Avenlo 1.0 官方宣传片 (01:02)" />
+  <img src="docs/assets/showcase/promo-cover.jpg" width="100%" alt="观看 Avenlo 1.0 官方宣传片 (00:59)" />
 </a>
 
-<sub>点击封面观看 / 下载全新官方宣传片（01:02，完整实机演示与 124 BPM 原创节奏配乐）</sub>
+<sub>点击封面观看 / 下载全新电影级官方宣传片（00:59 · AI 实拍运镜 × Windows 旗舰实机动态交互 × 中文旁白与商用配乐）</sub>
 
 </div>
 
@@ -51,9 +51,9 @@
       <sub><b>有性格与作息的 AI 搭子</b> · 自由定制说话风格、相处氛围与日常节律</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/assets/showcase/memory-control-dark.png" alt="透明可控的长期记忆（深色）" />
+      <img src="docs/assets/showcase/memory-control-dark.png" alt="双时态长期记忆与健康控制台（深色）" />
       <br />
-      <sub><b>透明可控的长期记忆</b> · 敏感更新先确认再记住，随时更正或一键撤回</sub>
+      <sub><b>双时态长期记忆</b> · 洞悉每一次思想演进，敏感更新先审阅确认，随时更正或一键撤回</sub>
     </td>
   </tr>
 </table>
@@ -71,8 +71,8 @@
 - **你的本地知识库**
   论文、扫描版 PDF、Word / Excel / PPT、笔记和代码拖进来就能直接问答；支持提取 PDF 原生目录先定位章节再跳页精读，内置数值与条款引文核验，每条回答都能准确回到原页出处。
 
-- **透明可控的长期记忆与 AI 搭子**
-  记住你的习惯、项目脉络和容易遗忘的知识点；支持双时态有效时间窗、事实更新后的 2 跳依赖冲突标疑（`stale_suspect`）与结构化排错技能卡沉淀，每一条记忆都清晰可见，敏感更新先确认再保存，随时一键修改或撤回。搭子的性格、说话风格和日常作息也能自由定制。
+- **双时态长期记忆与 AI 搭子**
+  记住你的习惯、项目脉络和容易遗忘的知识点；支持双时态有效时间窗、事实更新后的 2 跳依赖冲突标疑（`stale_suspect`）与结构化排错技能卡沉淀，每一段脉络清清楚楚，敏感更新先确认再保存，随时一键修改或撤回。搭子的性格、说话风格和日常作息也能自由定制。
 
 - **看屏协助 & 实时语音**
   Windows 下支持 UI Automation 语义控件触发与动作后视觉/焦点双校验，自动跳过密码控件并对回执脱敏；「只看不动」和「帮你操作」严格分级授权，顶部一键即可收回权限；按快捷键就能直接语音开聊，和文字对话无缝衔接。
@@ -89,7 +89,8 @@
   - SHA-256：`02540ffd46fd05c46a608ce8173adefdc5efe8958b88042beb6dc0e8636176e9`
 - **轻量版安装包**：[`Avenlo-1.0.0-win-x64-lite.msi`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0.0-win-x64-lite.msi)（`370.4 MiB`，不含离线扫描件识别，体积更轻）
   - SHA-256：`3dc65fd18b328d66cebcf443561a84651f9f82cd45e48b6d3c7708c5708beffa`
-- **官方宣传片**：[`Avenlo-1.0-Launch-Promo.mp4`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Launch-Promo.mp4)（720p · 7.71 MB，01:02）
+- **官方宣传片**：[`Avenlo-1.0-Launch-Promo.mp4`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Launch-Promo.mp4)（`720p · 8.31 MB · 00:59`，电影级实拍运镜 × 实机动态交互）
+  - SHA-256：`8937cbc2292a38c0c102ddca9160d548d4304575f1877d3327326f002bdadeda`
 
 > 开源安装包未签名，若触发 Windows SmartScreen 提示，核对 SHA-256 一致后选择「仍要运行」即可。打开应用后在左下角「设置」中填入 DeepSeek 或阿里云百炼 API Key 即可开始使用。
 
