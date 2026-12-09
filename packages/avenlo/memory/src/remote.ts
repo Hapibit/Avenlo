@@ -9,7 +9,7 @@ import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import type { MemoryStore } from './store.ts'
 import type { MemoryHost } from './approval.ts'
-import type { MemoryCardEditDiff, MemoryCardScanReport, MemoryDecision, MemoryDomain, MemoryDraft, MemoryId, MemoryKind, MemoryMastery, MemoryOverview, MemoryRecallStrategy, MemoryScope, MemoryView, MemoryCategory, MemoryWriteResult, MemoryRevertResult, MemoryProposal, MemoryRecord, MemoryOwnerFilter, MemoryOwnerCommand, MemoryOwnerPlan, MemoryOwnerResult, MemoryOwnerQuery, MemoryLedgerReport, MemoryConsolidateTrigger, MemoryConsolidateResult, MemoryPetDigestItem } from './types.ts'
+import type { MemoryCardEditDiff, MemoryCardScanReport, MemoryDecision, MemoryDomain, MemoryDraft, MemoryDreamHygieneResult, MemoryHealthReport, MemoryId, MemoryKind, MemoryMastery, MemoryOverview, MemoryRecallStrategy, MemoryScope, MemoryView, MemoryCategory, MemoryWriteResult, MemoryRevertResult, MemoryProposal, MemoryRecord, MemoryOwnerFilter, MemoryOwnerCommand, MemoryOwnerPlan, MemoryOwnerResult, MemoryOwnerQuery, MemoryLedgerReport, MemoryConsolidateTrigger, MemoryConsolidateResult, MemoryPetDigestItem } from './types.ts'
 import { enrichMemoryCardsWithModel } from './llm-index.ts'
 import { memoryView } from './workspace.ts'
 import { isLiveNonSubagentRoot } from './subagent-bridge.ts'
@@ -243,21 +243,21 @@ const MEMORY_REVIEW_INSTRUCTION = '请检查下面这些当前会话可见的长
   '只提出候选建议，不要编造用户事实，也不要要求删除用户没有明确要求删除的内容。' +
   '每条不超过 60 字，最多 5 条，按“- 建议：…”输出；没有需要整理的条目就输出“- 无”。'
 
-const CONSOLIDATE_INSTRUCTION = [
-  '你是海马体记忆巩固提取器。请根据下面给出的当前会话真实用户原话片段，提取 2 到 5 条值得长期或阶段性记住的候选记忆（若不足 2 条可输出实际条数，没有则输出 []）。',
+export const CONSOLIDATE_INSTRUCTION = [
+  '你是海马体记忆巩固提取器。请根据下面给出的当前会话真实用户原话片段，宁缺毋滥，提取 0 到 5 条值得长期或阶段性记住的候选记忆（没有高价值长期信息则直接输出 []）。',
   '严格要求：',
-  '1. 只输出合法 JSON 数组，不要输出解释文字。每项格式：{"category":"user_fact"|"shared_experience","text":"简洁陈述句（<=80字）","seqs":[整数序号],"scope":"global"|"workspace"|"session","replaces":"可选旧记忆ID"}。',
+  '1. 只输出合法 JSON 数组，不要输出解释文字。每项格式：{"category":"user_fact"|"shared_experience","text":"简洁陈述句（<=80字）","seqs":[整数序号],"scope":"global"|"workspace"|"session","topic":"可选简短主题标签","replaces":"可选旧记忆ID","merge":["可选至少两个待合并旧记忆ID"]}。',
   '2. 一切以用户真实原话为准：严禁编造原话未出现的技术名词或专有实体，严禁反转否定极性（如“不吃/讨厌”绝不可写成肯定），严禁将搭子自身的模拟日程、虚拟小屋活动、模拟日记、一次性操作指令、普通问答、角色扮演台词或任何密钥/密码/证件号提取为用户事实或共同经历。',
-  '3. 冲突覆盖优先以用户最新表述为准：若候选是对下方已有长期记忆的更正、偏好反转或状态更新，必须填写真实 replaces ID 替换旧记忆，避免新旧冲突并存；每条 seqs 必须引用下方真实出现的 [seq=N] 序号。',
+  '3. 冲突覆盖与冗余合并优先以用户最新表述为准：若候选是对下方已有长期记忆的更正、偏好反转或状态更新，必须填写真实 replaces ID 替换旧记忆；若下方存在两条及以上高度重叠的碎片旧记忆可归并为一条更精炼的陈述，可填写 merge 数组（至少 2 个真实旧记忆 ID，且不可与 replaces 同时使用），避免新旧冲突或冗余碎片并存；每条 seqs 必须引用下方真实出现的 [seq=N] 序号。',
 ].join('\n')
 
-const PET_CONSOLIDATE_INSTRUCTION = [
-  '你是海马体记忆巩固提取器。请根据下面给出的桌宠自由聊（avenlo-pet）真实用户原话片段，提取值得跨会话长期记住的候选记忆（没有则输出 []）。',
+export const PET_CONSOLIDATE_INSTRUCTION = [
+  '你是海马体记忆巩固提取器。请根据下面给出的桌宠自由聊（avenlo-pet）真实用户原话片段，宁缺毋滥，提取 0 到 5 条值得长期或阶段性记住的候选记忆（没有高价值长期信息则直接输出 []）。',
   '严格要求：',
-  '1. 只输出合法 JSON 数组，不要输出解释文字。每项格式：{"category":"user_fact"|"shared_experience","text":"简洁陈述句（<=80字）","seqs":[整数序号],"scope":"global","replaces":"可选旧记忆ID"}。',
+  '1. 只输出合法 JSON 数组，不要输出解释文字。每项格式：{"category":"user_fact"|"shared_experience","text":"简洁陈述句（<=80字）","seqs":[整数序号],"scope":"global","topic":"可选简短主题标签","replaces":"可选旧记忆ID","merge":["可选至少两个待合并旧记忆ID"]}。',
   '2. 桌宠自由聊不属于任何主会话或工作区，严禁输出 "scope":"session" 或 "scope":"workspace"（必须统一使用 "scope":"global"），一次性临时琐事请直接忽略不要提取。',
   '3. 一切以用户真实原话为准：严禁编造原话未出现的技术名词或专有实体，严禁反转否定极性（如“不吃/讨厌”绝不可写成肯定），严禁将搭子自身的模拟日程、虚拟小屋活动、模拟日记、一次性操作指令、普通问答、角色扮演台词或任何密钥/密码/证件号提取为用户事实或共同经历。',
-  '4. 冲突覆盖优先以用户最新表述为准：若候选是对下方已有长期记忆的更正、偏好反转或状态更新，必须填写真实 replaces ID 替换旧记忆，避免新旧冲突并存；每条 seqs 必须引用下方真实出现的 [seq=N] 序号。',
+  '4. 冲突覆盖与冗余合并优先以用户最新表述为准：若候选是对下方已有长期记忆的更正、偏好反转或状态更新，必须填写真实 replaces ID 替换旧记忆；若下方存在两条及以上高度重叠的碎片旧记忆可归并为一条更精炼的陈述，可填写 merge 数组（至少 2 个真实旧记忆 ID，且不可与 replaces 同时使用），避免新旧冲突或冗余碎片并存；每条 seqs 必须引用下方真实出现的 [seq=N] 序号。',
 ].join('\n')
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -272,15 +272,31 @@ function localDayString(now = Date.now()): string {
   return `${y}-${m}-${d}`
 }
 
-interface ExtractedConsolidationCandidate {
+function toHygieneSummary(hygiene: MemoryDreamHygieneResult): NonNullable<MemoryConsolidateResult['hygieneSummary']> {
+  const flakyIds = hygiene.flakyProceduralIds
+  return {
+    score: hygiene.report.score,
+    stagedMergeDrafts: hygiene.stagedDrafts.length,
+    duplicateClusters: hygiene.report.summary.duplicateClusterCount,
+    contradictions: hygiene.report.summary.contradictionCount,
+    attentionItems: hygiene.report.summary.attentionCount,
+    ...(flakyIds !== undefined && flakyIds.length > 0
+      ? { flakyProceduralCount: flakyIds.length, flakyProceduralIds: flakyIds }
+      : {}),
+  }
+}
+
+export interface ExtractedConsolidationCandidate {
   readonly category: 'user_fact' | 'shared_experience'
   readonly text: string
   readonly seqs: readonly number[]
   readonly scope?: 'global' | 'workspace' | 'session'
+  readonly topic?: string
   readonly replaces?: string
+  readonly merge?: readonly string[]
 }
 
-function parseConsolidatedCandidates(rawText: string): {
+export function parseConsolidatedCandidates(rawText: string): {
   readonly ok: boolean
   readonly candidates: ExtractedConsolidationCandidate[]
 } {
@@ -311,13 +327,31 @@ function parseConsolidatedCandidates(rawText: string): {
     if (category === undefined || text.length < 2 || Buffer.byteLength(text, 'utf8') > 1024 || seqs.length === 0) continue
     const rawScope = raw['scope']
     const scope = rawScope === 'global' || rawScope === 'workspace' || rawScope === 'session' ? rawScope : undefined
+    const cleanedTopic = typeof raw['topic'] === 'string'
+      ? raw['topic'].replaceAll(/[\x00-\x1f\x7f]/gu, '').replaceAll(/\s+/gu, ' ').trim()
+      : ''
+    const topic = cleanedTopic.length > 0 && cleanedTopic.length <= 48 ? cleanedTopic : undefined
     const replaces = typeof raw['replaces'] === 'string' && raw['replaces'].trim().length > 0 ? raw['replaces'].trim() : undefined
+    let merge: readonly string[] | undefined
+    if (replaces === undefined && Array.isArray(raw['merge'])) {
+      const distinctMerge = [...new Set(
+        raw['merge']
+          .filter((item): item is string => typeof item === 'string')
+          .map(item => item.trim())
+          .filter(item => item.length > 0),
+      )]
+      if (distinctMerge.length >= 2) {
+        merge = distinctMerge
+      }
+    }
     items.push({
       category,
       text,
       seqs,
       ...(scope === undefined ? {} : { scope }),
+      ...(topic === undefined ? {} : { topic }),
       ...(replaces === undefined ? {} : { replaces }),
+      ...(merge === undefined ? {} : { merge }),
     })
   }
   return { ok: true, candidates: items }
@@ -406,13 +440,13 @@ export async function consolidateCues(options: {
     return { committed: [], drafts: [], skippedReason: 'missing-root-session' }
   }
   const targetSessionId = isPetSession ? SessionId(trimmedSessionId) : agent.session.id
+  const unconsolidated = store.listUnconsolidatedCues(targetSessionId)
   if (trigger === 'manual') {
     clearParseFailureBackoff(targetSessionId)
-  } else if (isParseFailureBackedOff(targetSessionId, Date.now())) {
+  } else if (unconsolidated.length > 0 && isParseFailureBackedOff(targetSessionId, Date.now())) {
     return { committed: [], drafts: [], skippedReason: 'parse-failed-backoff' }
   }
-  const unconsolidated = store.listUnconsolidatedCues(targetSessionId)
-  if (unconsolidated.length === 0) {
+  if (unconsolidated.length === 0 && trigger !== 'dream') {
     return { committed: [], drafts: [], skippedReason: 'no-unconsolidated-cues' }
   }
   if (agent.status !== 'idle' || agent.inbox.nextTurn.length + agent.inbox.nextStep.length > 0) {
@@ -432,9 +466,44 @@ export async function consolidateCues(options: {
   if (lease === undefined) {
     return { committed: [], drafts: [], skippedReason: 'in-flight' }
   }
+  const assertLeaseValid = () => {
+    if (!store.getRuntimeDb().isConsolidationLeaseValid(lease)) {
+      throw new Error('memory: consolidation lease expired')
+    }
+  }
   inFlightConsolidations.add(targetSessionId)
   const baseCommitSeq = store.getCommitSeq()
   try {
+    if (unconsolidated.length === 0 && trigger === 'dream') {
+      await store.syncIfStaleOnDisk({ readOnly: true }).catch(() => false)
+      let hygiene: MemoryDreamHygieneResult
+      try {
+        hygiene = await store.runDreamHygiene({ view: prelimView, signal, maxDrafts: 3, beforeCommit: assertLeaseValid })
+      } catch (hygieneError) {
+        signal.throwIfAborted()
+        if (hygieneError instanceof Error && hygieneError.message.includes('consolidation lease expired')) {
+          return { committed: [], drafts: [], skippedReason: 'in-flight' }
+        }
+        throw hygieneError
+      }
+      if (!store.getRuntimeDb().isConsolidationLeaseValid(lease)) {
+        return { committed: [], drafts: [], skippedReason: 'in-flight' }
+      }
+      const hygieneSummary = toHygieneSummary(hygiene)
+      if (hygiene.stagedDrafts.length === 0) {
+        return { committed: [], drafts: [], skippedReason: 'no-unconsolidated-cues', hygieneSummary }
+      }
+      await store.markCuesConsolidated(
+        [],
+        { sessionId: targetSessionId, ...(dreamDay === undefined ? {} : { dreamDay }) },
+        signal,
+      )
+      return {
+        committed: [],
+        drafts: hygiene.stagedDrafts.map(d => ({ id: d.id, text: d.text, reason: 'dream-hygiene' })),
+        hygieneSummary,
+      }
+    }
     const sourceTextBySeq = new Map<number, string>()
     const orderedUserEvents: { seq: number; text: string }[] = []
     const toolDerivedSeqs = new Set<number>()
@@ -527,7 +596,7 @@ export async function consolidateCues(options: {
     const buildPrompt = (existingSubset: readonly string[], cueSubset: readonly { seq: number; text: string }[]) => [
       instruction,
       '',
-      '当前可见已有长期记忆（供去重与 replaces 参考）：',
+      '当前可见已有长期记忆（供去重、replaces 与 merge 参考）：',
       existingSubset.join('\n') || '（空）',
       '',
       sourceHeading,
@@ -585,11 +654,6 @@ export async function consolidateCues(options: {
     const vetoedDeniedSeqs = new Set<number>()
     const failedCandidateSeqs = new Set<number>()
     let leaseExpired = false
-    const assertLeaseValid = () => {
-      if (!store.getRuntimeDb().isConsolidationLeaseValid(lease)) {
-        throw new Error('memory: consolidation lease expired')
-      }
-    }
     const baseDetailLabel = trigger === 'dream'
       ? '睡前海马体记忆巩固'
       : trigger === 'compaction'
@@ -677,6 +741,22 @@ export async function consolidateCues(options: {
             invalidReplaces = true
           }
         }
+        let explicitMerge: readonly MemoryId[] | undefined
+        let invalidMerge = false
+        if (explicitReplaces === undefined && !invalidReplaces && candidate.merge !== undefined) {
+          const validMergeIds: MemoryId[] = []
+          for (const rawId of candidate.merge) {
+            const candidateId = memoryId(rawId)
+            if (store.get(candidateId, view) !== undefined) {
+              validMergeIds.push(candidateId)
+            }
+          }
+          if (validMergeIds.length >= 2) {
+            explicitMerge = validMergeIds
+          } else {
+            invalidMerge = true
+          }
+        }
 
         const isPromise = isExplicitPromiseText(candidate.text) || isExplicitPromiseText(combinedSource)
         const defaultPromiseExpiry = isPromise && (targetScope.kind === 'global' || targetScope.kind === 'workspace')
@@ -692,17 +772,28 @@ export async function consolidateCues(options: {
           || passesSemanticSafetyGate([...userOnlyTexts, ...laterDenials], candidate.text)
         )
         const toolDerivedCandidate = hasToolSeq && !supportedByUserOnly
+        let safeCandidateTopic: string | undefined
+        if (candidate.topic !== undefined) {
+          try {
+            refuseSecrets(candidate.topic)
+            safeCandidateTopic = candidate.topic
+          } catch {
+            safeCandidateTopic = undefined
+          }
+        }
         const inferredMeta = inferMemoryMetadata({
           text: candidate.text,
           category: candidate.category,
           scopeKind: targetScope.kind,
           detail: detailLabel,
+          ...(safeCandidateTopic === undefined ? {} : { topic: safeCandidateTopic }),
         })
         // 工具协作线索（含混拼无关用户 seq 洗白）严禁伪造行为纠偏 feedback 或直接写入 global 作用域；非 shared_experience 强制入草稿。
         if (toolDerivedCandidate && (inferredMeta.kind === 'feedback' || targetScope.kind === 'global')) {
           continue
         }
         const toolOnlyRequiresDraft = toolDerivedCandidate && candidate.category !== 'shared_experience'
+        const resolvedTopic = safeCandidateTopic ?? inferredMeta.topic
 
         const proposal: MemoryProposal = {
           category: candidate.category,
@@ -719,14 +810,15 @@ export async function consolidateCues(options: {
           mastery: inferredMeta.mastery,
           facets: inferredMeta.facets,
           trustTier: toolOnlyRequiresDraft ? 'T3_UNTRUSTED' : 'T2_CONSOLIDATED',
-          ...(inferredMeta.topic === undefined ? {} : { topic: inferredMeta.topic }),
+          ...(resolvedTopic === undefined ? {} : { topic: resolvedTopic }),
           ...(inferredMeta.contextCondition === undefined ? {} : { contextCondition: inferredMeta.contextCondition }),
           ...(defaultPromiseExpiry === undefined ? {} : { expiresAt: defaultPromiseExpiry }),
           ...(explicitReplaces === undefined ? {} : { replaces: explicitReplaces }),
+          ...(explicitMerge === undefined ? {} : { merge: explicitMerge }),
         }
         const prepared = store.prepareWrite(proposal, view)
         const sensitive = needsSensitiveConfirmation(prepared.text, prepared.source.detail)
-        const conflict = prepared.replaces !== undefined || prepared.merge !== undefined || invalidReplaces
+        const conflict = prepared.replaces !== undefined || prepared.merge !== undefined || invalidReplaces || invalidMerge
         const globalUpgrade = targetScope.kind === 'global'
           && (inferredKind !== 'global' || (isPetSession && candidate.scope !== undefined && candidate.scope !== 'global'))
         const workspaceUpgrade = targetScope.kind === 'workspace' && inferredKind === 'session'
@@ -831,6 +923,22 @@ export async function consolidateCues(options: {
         signal,
       )
     }
+    let hygieneSummary: MemoryConsolidateResult['hygieneSummary']
+    if (trigger === 'dream' && !signal.aborted && store.getRuntimeDb().isConsolidationLeaseValid(lease)) {
+      try {
+        const hygiene = await store.runDreamHygiene({ view, signal, maxDrafts: 2, beforeCommit: assertLeaseValid })
+        for (const staged of hygiene.stagedDrafts) {
+          drafts.push({ id: staged.id, text: staged.text, reason: 'dream-hygiene' })
+        }
+        hygieneSummary = toHygieneSummary(hygiene)
+      } catch (hygieneError) {
+        signal.throwIfAborted()
+        if (hygieneError instanceof Error && hygieneError.message.includes('consolidation lease expired')) {
+          return { committed, drafts, skippedReason: 'in-flight' }
+        }
+        throw hygieneError
+      }
+    }
     if (committed.length > 0 && !signal.aborted) {
       if (options.recallStrategy === 'model-first') {
         void enrichMemoryCardsWithModel({ ctx, agent, store, view, signal, maxBatch: 8 }).catch(() => {})
@@ -839,7 +947,7 @@ export async function consolidateCues(options: {
         void store.warmVectorsAsync(signal, 32).catch(() => {})
       }
     }
-    return { committed, drafts }
+    return { committed, drafts, ...(hygieneSummary === undefined ? {} : { hygieneSummary }) }
   } finally {
     inFlightConsolidations.delete(targetSessionId)
     store.getRuntimeDb().releaseConsolidationLease(lease)
@@ -1508,6 +1616,21 @@ export class MemoryUiRemote extends TypertRemoteService {
   }
 
   /**
+   * Owner 全局视角列出所有已到期或濒临遗忘的学习复习条目。
+   * @param limit - 最多返回的复习条目数，默认 10。
+   * @param signal - 请求取消信号。
+   * @returns 按紧急度排序的到期学习条目列表。
+   */
+  @Remote
+  listOwnerDueStudyReviews(
+    limit: number | undefined,
+    signal: AbortSignal,
+  ): Promise<{ readonly record: MemoryRecord; readonly urgency: number }[]> {
+    this.ownerControl(signal)
+    return Promise.resolve(this.store.listDueStudyReviews(undefined, limit ?? 10))
+  }
+
+  /**
    * 按事务 ID 或出错版本 ID 执行前向版本级因果闭包外科回滚。
    * @param agent - 当前选中的活跃根 Agent。
    * @param targetTxIdOrRecordId - 目标事务 ID 或被污染的记忆版本 ID。
@@ -1571,6 +1694,50 @@ export class MemoryUiRemote extends TypertRemoteService {
   ): Promise<{ readonly updated: number; readonly deleted: number; readonly skipped: number }> {
     const combined = this.ownerControl(signal)
     return this.store.commitLocalCardEdits(diffs, combined, (first, second) => this.ownerOverlap(first, second))
+  }
+
+  /**
+   * 读取当前根会话待确认的新整理记忆建议数量与脱敏预览。
+   * @param agent - 当前选中的活跃根 Agent。
+   * @param signal - 请求取消信号。
+   * @returns 待处理数量与前 6 条预览文本。
+   */
+  @Remote
+  listPendingSubagentProposals(
+    agent: Agent,
+    signal: AbortSignal,
+  ): Promise<{ readonly count: number; readonly previews: readonly { readonly id: string; readonly text: string }[] }> {
+    this.control(agent, signal)
+    const pending = this.store.listPendingSubagentProposals(agent.session.id)
+    const previews: { readonly id: string; readonly text: string }[] = []
+    for (const row of pending.slice(0, 6)) {
+      let text = ''
+      try {
+        const parsed: unknown = JSON.parse(row.payloadJson)
+        if (isPlainRecord(parsed) && typeof parsed['text'] === 'string') {
+          text = parsed['text'].replaceAll(/[\x00-\x1f\x7f]/gu, ' ').replaceAll(/\s+/gu, ' ').trim().slice(0, 120)
+        }
+      } catch {
+        text = ''
+      }
+      previews.push({ id: row.proposalId, text })
+    }
+    return Promise.resolve({ count: pending.length, previews })
+  }
+
+  /**
+   * 忽略当前根会话待处理的记忆建议，不再弹出确认条。
+   * @param agent - 当前选中的活跃根 Agent。
+   * @param signal - 请求取消信号。
+   * @returns 本次忽略的条目数量。
+   */
+  @Remote
+  dismissSubagentProposals(
+    agent: Agent,
+    signal: AbortSignal,
+  ): Promise<{ readonly dismissed: number }> {
+    this.control(agent, signal)
+    return Promise.resolve({ dismissed: this.store.dismissSubagentProposals(agent.session.id) })
   }
 
   /**
@@ -1648,6 +1815,60 @@ export class MemoryUiRemote extends TypertRemoteService {
   warmVectors(signal: AbortSignal): Promise<{ readonly warmed: number; readonly skipped: boolean }> {
     const combined = this.ownerControl(signal)
     return this.store.warmVectorsAsync(combined, 32)
+  }
+
+  /**
+   * 会话侧只读记忆健康与抗腐化审计（零模型调用，仅审计当前会话可见范围）。
+   * @param agent - 当前选中的活跃根 Agent。
+   * @param signal - 请求取消信号。
+   * @returns 当前会话可见范围的记忆健康审计报告。
+   */
+  @Remote
+  async inspectHealth(agent: Agent, signal: AbortSignal): Promise<MemoryHealthReport> {
+    const { combined, view } = this.control(agent, signal)
+    await this.store.syncIfStaleOnDisk({ readOnly: true }).catch(() => false)
+    combined.throwIfAborted()
+    return this.store.inspectHealth(view)
+  }
+
+  /**
+   * Owner 全局视角只读记忆健康与抗腐化审计（零模型调用，覆盖全库范围）。
+   * @param signal - 请求取消信号。
+   * @returns 全库记忆健康审计报告。
+   */
+  @Remote
+  async inspectOwnerHealth(signal: AbortSignal): Promise<MemoryHealthReport> {
+    const combined = this.ownerControl(signal)
+    await this.store.syncIfStaleOnDisk({ readOnly: true }).catch(() => false)
+    combined.throwIfAborted()
+    return this.store.inspectHealth()
+  }
+
+  /**
+   * 会话侧执行 Auto-Dream 2.0 安全维护：为重复聚类幂等暂存人工可审阅合并草稿，绝不静默删改记忆。
+   * @param agent - 当前选中的活跃根 Agent。
+   * @param signal - 请求取消信号。
+   * @returns 实时健康报告、本次新暂存合并草稿与幂等跳过计数。
+   */
+  @Remote
+  async runDreamHygiene(agent: Agent, signal: AbortSignal): Promise<MemoryDreamHygieneResult> {
+    const { combined, view } = this.control(agent, signal)
+    await this.store.syncIfStaleOnDisk().catch(() => false)
+    combined.throwIfAborted()
+    return this.store.runDreamHygiene({ view, signal: combined })
+  }
+
+  /**
+   * Owner 全局视角执行 Auto-Dream 2.0 安全维护：为全库重复聚类幂等暂存人工可审阅合并草稿。
+   * @param signal - 请求取消信号。
+   * @returns 实时健康报告、本次新暂存合并草稿与幂等跳过计数。
+   */
+  @Remote
+  async runOwnerDreamHygiene(signal: AbortSignal): Promise<MemoryDreamHygieneResult> {
+    const combined = this.ownerControl(signal)
+    await this.store.syncIfStaleOnDisk().catch(() => false)
+    combined.throwIfAborted()
+    return this.store.runDreamHygiene({ signal: combined })
   }
 }
 

@@ -75,10 +75,12 @@ async function runBoundedEphemeralText(
   maxOutputTokens: number,
   timeoutMs: number,
   signal: AbortSignal,
+  allowDuringActiveTurn = false,
 ): Promise<string | undefined> {
   if (signal.aborted) return undefined
   const timeout = AbortSignal.timeout(timeoutMs)
   const combined = AbortSignal.any([signal, timeout])
+  const isAborted = (s: AbortSignal): boolean => s.aborted
   try {
     if (typeof agent.tryGenerateEphemeral === 'function') {
       const res = await agent.tryGenerateEphemeral({
@@ -93,18 +95,20 @@ async function runBoundedEphemeralText(
       }
     }
   } catch {
-    if (signal.aborted) throw signal.reason
+    if (isAborted(signal)) throw signal.reason
   }
   const llm = ctx.get('llm')
-  const provider = agent.options?.provider
-  const model = agent.options?.model
+  const provider = agent.options.provider
+  const model = agent.options.model
   const agentStatus = (agent as { readonly status?: string }).status
+  // 后台离线索引必须让路活跃对话（仅 idle 运行）；但工具内联精排运行在当前回合的 `exec.signal` 下，
+  // 此时 `agent.status === 'running'` 是常态，允许执行有界短超时直连流。
   if (
     llm === undefined
     || provider === undefined
     || model === undefined
-    || combined.aborted
-    || (agentStatus !== undefined && agentStatus !== 'idle')
+    || isAborted(combined)
+    || (!allowDuringActiveTurn && agentStatus !== undefined && agentStatus !== 'idle')
   ) {
     return undefined
   }
@@ -131,7 +135,7 @@ async function runBoundedEphemeralText(
       })
     let text = ''
     for await (const chunk of stream) {
-      if (combined.aborted) break
+      if (isAborted(combined)) break
       if (chunk.type === 'text-delta') {
         text += chunk.text
         if (text.length > 3072) break
@@ -216,8 +220,9 @@ export async function enrichMemoryCardsWithModel(options: {
     }
   }
 
+  const signalAborted = (): boolean => signal.aborted
   const raw = await runBoundedEphemeralText(ctx, agent, prompt, 768, 15_000, signal)
-  if (signal.aborted) return { enriched: 0 }
+  if (signalAborted()) return { enriched: 0 }
   if (raw === undefined) {
     recordFailures(new Set())
     return { enriched: 0 }
@@ -265,7 +270,7 @@ export async function enrichMemoryCardsWithModel(options: {
       updatedAt: nowIso,
     })
   }
-  if (signal.aborted) return { enriched: 0 }
+  if (signalAborted()) return { enriched: 0 }
   if (entries.length > 0) {
     store.applyModelIndexEntries(entries)
   }
@@ -303,9 +308,10 @@ export async function rerankRecallCandidates(options: {
     && isScopeAuthorized !== undefined
     && pool.every(row => isScopeAuthorized(row.scope))
   ) {
+    const isAborted = (): boolean => signal.aborted
     try {
       const apiKey = await readBailianKey()
-      if (apiKey && !signal.aborted) {
+      if (apiKey && !isAborted()) {
         const timeout = AbortSignal.timeout(2_500)
         const response = await fetch(BAILIAN_RERANK_URL, {
           method: 'POST',
@@ -329,7 +335,7 @@ export async function rerankRecallCandidates(options: {
         })
         if (response.ok) {
           const body = await response.json() as { output?: { results?: { index?: number; relevance_score?: number }[] } }
-          const results = body?.output?.results
+          const results = body.output?.results
           if (Array.isArray(results) && results.length > 0) {
             const ordered: MemoryRecord[] = []
             const seen = new Set<number>()
@@ -354,7 +360,7 @@ export async function rerankRecallCandidates(options: {
         }
       }
     } catch {
-      if (signal.aborted) throw signal.reason
+      if (isAborted()) throw signal.reason
     }
   }
 
@@ -369,7 +375,7 @@ export async function rerankRecallCandidates(options: {
       '只输出编号组成的合法 JSON 数组（例如 [3, 1, 5]），不要输出任何解释或编造编号。',
       ...compactList,
     ].join('\n')
-    const raw = await runBoundedEphemeralText(ctx, agent, prompt, 120, 2_500, signal)
+    const raw = await runBoundedEphemeralText(ctx, agent, prompt, 120, 2_500, signal, true)
     if (raw !== undefined) {
       const parsed = extractJsonArray(raw)
       if (parsed !== undefined && parsed.length > 0) {

@@ -135,6 +135,32 @@ export type {
 export const name = 'avenlo-pet'
 /** 本包只依赖官方状态、Agent和工具服务。 */
 export const inject = ['pluginState', 'agents', 'tools']
+
+const DESKTOP_PULSE_WORK_KEY = 'avenlo-desktop-pulse'
+const DESKTOP_PULSE_IDLE_CUTOFF_MS = 3 * 60_000
+
+/**
+ * 将 L0 桌面节奏感知状态平滑映射为桌宠陪工姿态；空闲、暂停、隐私盲区或未启用时返回 `null`。
+ * @param pulse - 最新 L0 桌面节奏快照。
+ * @returns 目标陪工状态与精简中文提示文案；无需陪工时返回 `null`。
+ */
+export function deriveDesktopPulseWorkPosture(
+  pulse: Pick<ProactivePulseView, 'enabled' | 'paused' | 'category' | 'idleMs'>,
+): { readonly state: 'working' | 'thinking'; readonly task: string } | null {
+  if (!pulse.enabled || pulse.paused || pulse.idleMs >= DESKTOP_PULSE_IDLE_CUTOFF_MS) return null
+  switch (pulse.category) {
+    case 'coding':
+      return { state: 'working', task: '陪你写代码' }
+    case 'terminal':
+      return { state: 'working', task: '陪你敲终端' }
+    case 'docs':
+      return { state: 'working', task: '陪你看文档' }
+    case 'video':
+      return { state: 'thinking', task: '陪你看视频' }
+    default:
+      return null
+  }
+}
 function readCompanionProactivity(ctx: Context): number | undefined {
   const raw: unknown = ctx.get('avenloCompanion')
   if (typeof raw !== 'object' || raw === null || !('proactivity' in raw) || typeof raw.proactivity !== 'function') {
@@ -781,6 +807,29 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         pushNotice: (sessionId, text, ttlMs, options) => store.pushSilentNotice(sessionId, text, ttlMs, options),
         clearNotices: () => { store.clearSilentNotices() },
       })
+      let lastDesktopPulseSnapshot: ProactivePulseView | undefined
+      let appliedDesktopPulseKey: string | null = null
+      const clearDesktopPulsePosture = () => {
+        if (appliedDesktopPulseKey === null) return
+        appliedDesktopPulseKey = null
+        store.clearWork(DESKTOP_PULSE_WORK_KEY)
+      }
+      const syncDesktopPulsePosture = (pulse: ProactivePulseView | undefined = lastDesktopPulseSnapshot) => {
+        if (lifetime.signal.aborted) return
+        if (panicSilent || readCompanionPosture(ctx).silent || !allRootsIdle()) {
+          clearDesktopPulsePosture()
+          return
+        }
+        const next = pulse === undefined ? null : deriveDesktopPulseWorkPosture(pulse)
+        if (next === null) {
+          clearDesktopPulsePosture()
+          return
+        }
+        const nextKey = `${next.state}:${next.task}`
+        if (appliedDesktopPulseKey === nextKey) return
+        appliedDesktopPulseKey = nextKey
+        store.setWork(DESKTOP_PULSE_WORK_KEY, next.state, next.task)
+      }
       void ctx.inject(['avenloDesktopPulse'], (pulseCtx) => {
         const rawService: unknown = pulseCtx.get('avenloDesktopPulse')
         if (typeof rawService !== 'object' || rawService === null) return
@@ -789,17 +838,28 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           subscribe?(listener: (snap: unknown) => void): (() => void) | void
         }
         // Authoritative L0 enabled state lives in observation's persisted settings-store; never override it from pet.json on startup.
+        const initialPulse = readDesktopPulseSnapshot(ctx)
+        if (initialPulse !== undefined) {
+          lastDesktopPulseSnapshot = initialPulse
+          syncDesktopPulsePosture(initialPulse)
+        }
         if (typeof pulseObj.subscribe === 'function') {
           const unsubscribe = pulseObj.subscribe((rawSnap: unknown) => {
             if (lifetime.signal.aborted) return
             const pulse = readDesktopPulseSnapshot(ctx) ?? (asRecord(rawSnap) as ProactivePulseView | undefined)
             if (pulse === undefined || typeof pulse.enabled !== 'boolean') return
+            lastDesktopPulseSnapshot = pulse
             const rootSid = resolvePrimaryRootAgent()?.session.id ?? null
             flowBreak.observeDesktopPulse(pulse, rootSid)
             proactiveEngine.onDesktopPulse(pulse)
+            syncDesktopPulsePosture(pulse)
           })
           if (typeof unsubscribe === 'function') {
-            pulseCtx.effect(() => () => { unsubscribe() })
+            pulseCtx.effect(() => () => {
+              unsubscribe()
+              lastDesktopPulseSnapshot = undefined
+              clearDesktopPulsePosture()
+            })
           }
         }
       })
@@ -849,14 +909,24 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       }, { global: true })
       const offPanic = ctx.on('avenlo/panic-silent', (silent) => {
         panicSilent = silent
-        if (silent) flowBreak.abortPending()
+        if (silent) {
+          flowBreak.abortPending()
+          clearDesktopPulsePosture()
+        } else {
+          syncDesktopPulsePosture()
+        }
         innerStateNotices.onPanicSilent(silent)
         proactiveEngine.onPanicSilent(silent)
         syncDesktopWatcher()
       }, { global: true })
       const offSilent = ctx.on('avenlo/silent-changed', (silent) => {
-        if (silent) flowBreak.abortPending()
-        else panicSilent = false
+        if (silent) {
+          flowBreak.abortPending()
+          clearDesktopPulsePosture()
+        } else {
+          panicSilent = false
+          syncDesktopPulsePosture()
+        }
         innerStateNotices.onSilentChanged(silent)
         proactiveEngine.onSilentChanged(silent)
         syncDesktopWatcher()
@@ -875,6 +945,9 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         store.observeChatSessionEvent(session as Session, event as SessionEvent)
         flowBreak.observe(brandString<SessionId>(id), event)
         const eventType = (event as { type?: unknown } | null)?.type
+        if (eventType === 'turn/start') {
+          proactiveEngine.onTurnStart()
+        }
         if (eventType === 'user/message') {
           const msgSource = asRecord(asRecord((event as { data?: unknown } | null)?.data)?.source)
           const sourceKind = msgSource?.kind
@@ -891,9 +964,13 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         }
         const state = petWorkTransition(event)
         if (state === undefined) return
+        if (state !== null && state !== 'success') {
+          clearDesktopPulsePosture()
+        }
         store.setWork(id, state, workTaskFromEvent(event), rawTitle)
       }, { global: true })
       return () => {
+        clearDesktopPulsePosture()
         desktopWatcher.dispose()
         off()
         offLife()

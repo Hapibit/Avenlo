@@ -4,6 +4,7 @@ import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { refuseDeniedWrite } from './authority.ts'
 import { inferMemoryMetadata } from './confirmation-policy.ts'
+import { hasEquivalentPendingMergeDraft } from './dream-hygiene.ts'
 import { memoryId, parseScope, type MemoryDocument } from './durable.ts'
 import {
   audit,
@@ -1207,9 +1208,18 @@ export function applyProposeInDocument(params: {
       throw new Error('memory: 草稿 scope 不属于当前可见范围。')
     }
   }
-  if (document.drafts.length >= 256) throw new Error('memory: pending draft limit reached')
   const proposalScope = input.scope ?? { kind: 'global' as const }
   const proposal = resolveEvolution(document, input, proposalScope, resolvedView)
+  if (draftReason === 'dream-hygiene' && proposal.merge !== undefined && proposal.merge.length >= 2) {
+    const mergeIds = proposal.merge
+    const existingEquivalent = document.drafts.find(existing =>
+      hasEquivalentPendingMergeDraft([existing], mergeIds),
+    )
+    if (existingEquivalent !== undefined) {
+      return existingEquivalent
+    }
+  }
+  if (document.drafts.length >= 256) throw new Error('memory: pending draft limit reached')
   const targets = proposal.merge ?? (proposal.replaces === undefined ? [] : [proposal.replaces])
   if (expectedTargets !== undefined && !isDeepStrictEqual(targets, expectedTargets)) {
     throw new Error('memory: 演化目标已变化，请重新确认。')

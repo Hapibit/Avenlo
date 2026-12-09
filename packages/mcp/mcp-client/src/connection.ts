@@ -22,7 +22,8 @@ import type { ServerContext } from './server-context.ts'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { createTransport } from './transport.ts'
 import { disposeToolGeneration, syncTools } from './tools.ts'
-import type { ToolBridgeOptions, ToolDisposers } from './tools.ts'
+import type { McpToolSummary, ToolBridgeOptions, ToolDisposers } from './tools.ts'
+import { sanitizeMcpError, type McpLiveState, type McpReconnectDiagnostics } from './registry.ts'
 import type { Config } from './index.ts'
 
 /** Automatic reconnect policy for one MCP server connection. */
@@ -107,12 +108,25 @@ export interface ConnectionHandle extends ServerContext {
    * whether a failed startup is fatal via `failOnStartupError`.
    */
   ready: Promise<ConnectionOutcome>
+  /** Read a secret-free point-in-time snapshot of connection status, tools, and latency. */
+  inspect(): McpLiveState
+  /**
+   * Cancel any backoff timer, reset the outage budget, reconnect cleanly, and
+   * re-sync tools; returns the measured diagnostic outcome.
+   */
+  reconnectNow(): Promise<McpReconnectDiagnostics>
   /**
    * Stop reconnection, close the negotiating transport or live client, wait
    * for the in-flight attempt and queued tool syncs to quiesce, then
    * unregister every tool this server still owns.
    */
   dispose(): Promise<void>
+}
+
+/** Optional runtime hooks attached to one supervised connection. */
+export interface StartConnectionOptions {
+  /** Called whenever status, error, latency, or synchronized tools change. */
+  readonly onStateChange?: () => void
 }
 
 /**
@@ -122,28 +136,18 @@ export interface ConnectionHandle extends ServerContext {
  * @param ctx - Cordis context providing the `tools` registry and logger.
  * @param config - Resolved plugin config selecting the transport and server identity.
  * @param policy - Resolved reconnect policy from {@link resolveReconnectPolicy}.
+ * @param hooks - Optional state-change observer hooks.
  * @returns Handle with a `ready` promise for startup-await and a `dispose` for teardown.
  */
-export function startConnection(ctx: Context, config: Config, policy: ResolvedReconnectPolicy): ConnectionHandle {
+export function startConnection(
+  ctx: Context,
+  config: Config,
+  policy: ResolvedReconnectPolicy,
+  hooks: StartConnectionOptions = {},
+): ConnectionHandle {
   const label = `mcp-client(${config.serverName})`
   const incompleteDisposalMessage = `${label}: transport closure could not be confirmed during disposal — server shutdown may be incomplete`
-  const opts: ToolBridgeOptions = {
-    registrationFailure: 'contain',
-    serverName: config.serverName,
-    toolCallTimeoutMs: config.toolCallTimeoutMs,
-    ...config.deferLoading === undefined ? {} : { deferLoading: config.deferLoading },
-    ...config.deferLoadingThreshold === undefined ? {} : { deferLoadingThreshold: config.deferLoadingThreshold },
-    ...config.eagerTools === undefined ? {} : { eagerTools: config.eagerTools },
-    ...config.maxResultChars === undefined ? {} : { maxResultChars: config.maxResultChars },
-    ...config.compactSchemas === undefined ? {} : { compactSchemas: config.compactSchemas },
-    ...config.readCacheTtlMs === undefined ? {} : { readCacheTtlMs: config.readCacheTtlMs },
-  }
-  // The initial sync uses 'throw' when failOnStartupError is configured, so
-  // a registration conflict propagates to the startup-await path. Re-syncs
-  // and reconnect syncs always contain conflicts.
-  const startupOpts: ToolBridgeOptions = config.failOnStartupError
-    ? { ...opts, registrationFailure: 'throw' }
-    : opts
+  const notifyState = (): void => { hooks.onStateChange?.() }
 
   let disposed = false
   const maxInstructionBytes = config.maxInstructionBytes ?? DEFAULT_MAX_INSTRUCTION_BYTES
@@ -161,6 +165,34 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
   let connectedAt: number | undefined
   /** The real error from the first connection attempt, for startup-await diagnostics. */
   let firstAttemptError: unknown
+  /** Live diagnostic status, tool catalog, latency, and sanitized error. */
+  let liveStatus: McpLiveState['status'] = 'connecting'
+  let liveTools: readonly McpToolSummary[] = []
+  let lastError: string | null = null
+  let lastLatencyMs: number | null = null
+  let manualReconnect: Promise<McpReconnectDiagnostics> | undefined
+
+  const opts: ToolBridgeOptions = {
+    registrationFailure: 'contain',
+    serverName: config.serverName,
+    toolCallTimeoutMs: config.toolCallTimeoutMs,
+    ...config.deferLoading === undefined ? {} : { deferLoading: config.deferLoading },
+    ...config.deferLoadingThreshold === undefined ? {} : { deferLoadingThreshold: config.deferLoadingThreshold },
+    ...config.eagerTools === undefined ? {} : { eagerTools: config.eagerTools },
+    ...config.maxResultChars === undefined ? {} : { maxResultChars: config.maxResultChars },
+    ...config.compactSchemas === undefined ? {} : { compactSchemas: config.compactSchemas },
+    ...config.readCacheTtlMs === undefined ? {} : { readCacheTtlMs: config.readCacheTtlMs },
+    onSynced: (tools) => {
+      liveTools = tools
+      notifyState()
+    },
+  }
+  // The initial sync uses 'throw' when failOnStartupError is configured, so
+  // a registration conflict propagates to the startup-await path. Re-syncs
+  // and reconnect syncs always contain conflicts.
+  const startupOpts: ToolBridgeOptions = config.failOnStartupError
+    ? { ...opts, registrationFailure: 'throw' }
+    : opts
 
   /** A generation may act only while it is the current one on a live plugin. */
   const isCurrent = (generation: Client): boolean => !disposed && client === generation
@@ -187,6 +219,9 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
     if (!isCurrent(generation)) return
     client = undefined
     closeClient = undefined
+    liveStatus = 'error'
+    lastError ??= `${label}: connection closed`
+    notifyState()
     scheduleReconnect()
   }
 
@@ -196,6 +231,8 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
     if (!quiesced) {
       client = undefined
       closeClient = undefined
+      liveStatus = 'error'
+      notifyState()
       ctx.logger.error(`${label}: failed generation could not confirm transport closure — reconnect stopped to avoid overlapping server processes; reload the plugin or restart the Host to retry`)
       return
     }
@@ -234,7 +271,9 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
       syncChain = syncChain.then(() => {
         disposeToolGeneration(disposers)
         disposers = new Map()
+        liveTools = []
         serverInstructions = ''
+        notifyState()
       })
       ctx.logger.error(`${label}: giving up after ${policy.maxAttempts} consecutive failed reconnect attempts — tools unregistered; reload the plugin or restart the Host to reconnect`)
       return
@@ -261,6 +300,9 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
    * @param startup - Whether this is the plugin's activation attempt.
    */
   async function connectGeneration(startup: boolean): Promise<void> {
+    const attemptStartedAt = Date.now()
+    liveStatus = 'connecting'
+    notifyState()
     const generation = new Client(
       { name: 'dsh-mcp-client', version: '0.0.1' },
       {
@@ -329,6 +371,10 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
       await enqueueSync(generation, startup ? startupOpts : opts)
     } catch (error) {
       if (firstAttemptError === undefined) firstAttemptError = error
+      lastLatencyMs = Math.max(0, Date.now() - attemptStartedAt)
+      lastError = sanitizeMcpError(error)
+      liveStatus = 'error'
+      notifyState()
       // Disposal clears current ownership before it closes the generation, so
       // only a live supervisor reports an attempt failure.
       if (isCurrent(generation)) ctx.logger.warn(`${label}: connection attempt failed: ${String(error)}`)
@@ -345,6 +391,10 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
     if (!isCurrent(generation)) return
     serverInstructions = instructions
     connectedAt = Date.now()
+    lastLatencyMs = Math.max(0, connectedAt - attemptStartedAt)
+    lastError = null
+    liveStatus = 'connected'
+    notifyState()
     if (failedAttempts > 0) ctx.logger.info(`${label}: reconnected and re-synced tools (attempt ${failedAttempts}/${policy.maxAttempts})`)
   }
 
@@ -366,8 +416,78 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
     return { error: firstAttemptError ?? new Error(`${label}: initial connection failed`) }
   })
 
+  const inspect = (): McpLiveState => ({
+    status: liveStatus,
+    tools: [...liveTools],
+    toolCount: liveTools.length,
+    lastError,
+    connectedAt: connectedAt ?? null,
+    lastLatencyMs,
+    failedAttempts,
+  })
+
+  const runReconnect = async (): Promise<McpReconnectDiagnostics> => {
+    const startedAt = Date.now()
+    if (disposed) {
+      return {
+        ok: false,
+        status: 'error',
+        latencyMs: 0,
+        toolCount: 0,
+        tools: [],
+        error: `${label}: server is disposed`,
+      }
+    }
+    if (reconnectTimer !== undefined) {
+      clearTimeout(reconnectTimer)
+      reconnectTimer = undefined
+    }
+    failedAttempts = 0
+    const prevClose = closeClient
+    client = undefined
+    closeClient = undefined
+    connectedAt = undefined
+    liveStatus = 'connecting'
+    lastError = null
+    notifyState()
+    if (prevClose !== undefined) {
+      await prevClose()
+    }
+    await settling
+    await syncChain
+    if (disposed) {
+      return {
+        ok: false,
+        status: 'error',
+        latencyMs: Math.max(0, Date.now() - startedAt),
+        toolCount: 0,
+        tools: [],
+        error: `${label}: server is disposed`,
+      }
+    }
+    settling = connectGeneration(false)
+    await settling
+    await syncChain
+    const finalState = inspect()
+    const latencyMs = finalState.lastLatencyMs ?? Math.max(0, Date.now() - startedAt)
+    const ok = finalState.status === 'connected'
+    return {
+      ok,
+      status: finalState.status,
+      latencyMs,
+      toolCount: finalState.toolCount,
+      tools: finalState.tools,
+      ...(ok || finalState.lastError === null ? {} : { error: finalState.lastError }),
+    }
+  }
+
   return {
     ready,
+    inspect,
+    reconnectNow(): Promise<McpReconnectDiagnostics> {
+      manualReconnect ??= runReconnect().finally(() => { manualReconnect = undefined })
+      return manualReconnect
+    },
     instructions: () => serverInstructions,
     resources: {
       async request(request, exec): Promise<JsonValue> {
@@ -417,6 +537,8 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
       await syncChain
       disposeToolGeneration(disposers)
       disposers = new Map()
+      liveTools = []
+      notifyState()
     },
   }
 }

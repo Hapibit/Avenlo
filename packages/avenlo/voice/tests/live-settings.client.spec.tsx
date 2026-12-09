@@ -51,7 +51,11 @@ it('shows failed Omni renames and removes a cloned voice only after confirmation
   })
   vi.stubGlobal('fetch', fakeFetch)
   render(<LiveVoiceSettings {...stubSettingsProps} />)
-  const rename = await screen.findByRole('textbox', { name: zh['settings.voice.renameVoice'] })
+  // Custom voice card hides inline <Input> until the user clicks Rename.
+  const renameBtn = await screen.findByRole('button', { name: zh['settings.voice.renameAction'] })
+  expect(screen.queryByRole('textbox', { name: zh['settings.voice.renameVoice'] })).toBeNull()
+  fireEvent.click(renameBtn)
+  const rename = screen.getByRole('textbox', { name: zh['settings.voice.renameVoice'] })
   fireEvent.change(rename, { target: { value: 'Renamed' } })
   fireEvent.blur(rename)
   expect(await screen.findByText('Name write failed')).toBeTruthy()
@@ -60,8 +64,10 @@ it('shows failed Omni renames and removes a cloned voice only after confirmation
   fireEvent.click(remove)
   const dialog = await screen.findByRole('dialog')
   expect(writes).toHaveLength(1)
-  fireEvent.click(within(dialog).getByRole('button', { name: zh['settings.voice.deleteVoice'] }))
-  await waitFor(() => { expect(screen.queryByRole('textbox', { name: zh['settings.voice.renameVoice'] })).toBeNull() })
+  const confirmDeleteBtn = within(dialog).getByRole('button', { name: zh['settings.voice.deleteVoice'] })
+  expect(confirmDeleteBtn.hasAttribute('data-danger-confirm')).toBe(true)
+  fireEvent.click(confirmDeleteBtn)
+  await waitFor(() => { expect(screen.queryByRole('button', { name: zh['settings.voice.renameAction'] })).toBeNull() })
   expect(writes[1]).toEqual({ customVoices: [] })
 })
 
@@ -328,6 +334,8 @@ it('shows TTS save feedback outside the collapsed drawer and renames/deletes cus
   fireEvent.click(within(ttsCard).getByRole('radio', { name: /元气小鱼/u }))
   await waitFor(() => { expect(currentSettings.ttsVoiceId).toBe('cosyvoice-v3-flash-fish01-abc') })
 
+  expect(within(ttsCard).queryByLabelText(zh['settings.voice.renameVoice'])).toBeNull()
+  fireEvent.click(within(ttsCard).getByRole('button', { name: zh['settings.voice.renameAction'] }))
   const renameInput = within(ttsCard).getByLabelText<HTMLInputElement>(zh['settings.voice.renameVoice'])
   fireEvent.change(renameInput, { target: { value: '新小鱼' } })
   fireEvent.blur(renameInput)
@@ -424,6 +432,7 @@ it('serializes custom voice writes so blur rename never swallows delete, drops s
   // Blur rename immediately followed by clicking delete must serialize both PUTs without swallowing delete.
   const ttsCard = document.querySelector<HTMLElement>('[data-voice-card="tts"]')
   if (!ttsCard) throw new Error('missing ttsCard')
+  fireEvent.click(within(ttsCard).getByRole('button', { name: zh['settings.voice.renameAction'] }))
   const rename = within(ttsCard).getByLabelText<HTMLInputElement>(zh['settings.voice.renameVoice'])
   const delBtn = within(ttsCard).getByRole('button', { name: zh['settings.voice.deleteVoice'] })
   fireEvent.change(rename, { target: { value: '改名后' } })
@@ -440,7 +449,7 @@ it('serializes custom voice writes so blur rename never swallows delete, drops s
   })))
   await waitFor(() => { expect(putBodies).toHaveLength(2) })
   expect(putBodies[1]).toEqual({ customVoices: [] })
-  await waitFor(() => { expect(within(ttsCard).queryByLabelText(zh['settings.voice.renameVoice'])).toBeNull() })
+  await waitFor(() => { expect(within(ttsCard).queryByRole('button', { name: zh['settings.voice.renameAction'] })).toBeNull() })
 
   // Stale selection response must be ignored when a newer voice selection completes first.
   const realtimeCard = document.querySelector<HTMLElement>('[data-voice-card="realtime"]')
@@ -597,7 +606,7 @@ it('confirms TTS custom voice deletion, commits inline rename on Enter while res
   const ttsCard = await waitFor(() => {
     const card = document.querySelector<HTMLElement>('[data-voice-card="tts"]')
     if (!card) throw new Error('missing ttsCard')
-    within(card).getByLabelText(zh['settings.voice.renameVoice'])
+    within(card).getByRole('button', { name: zh['settings.voice.renameAction'] })
     return card
   })
 
@@ -605,6 +614,8 @@ it('confirms TTS custom voice deletion, commits inline rename on Enter while res
   expect(screen.getByText(zh['settings.provider.keyConfiguredHint'].replace('{hint}', '9876'))).toBeTruthy()
 
   // 2. IME-composing Enter is ignored; committed Enter sends rename PUT without blur.
+  expect(within(ttsCard).queryByLabelText(zh['settings.voice.renameVoice'])).toBeNull()
+  fireEvent.click(within(ttsCard).getByRole('button', { name: zh['settings.voice.renameAction'] }))
   const renameInput = within(ttsCard).getByLabelText<HTMLInputElement>(zh['settings.voice.renameVoice'])
   fireEvent.compositionStart(renameInput)
   fireEvent.change(renameInput, { target: { value: '小晴新名' } })
@@ -1011,9 +1022,13 @@ it('switches to OpenAI-compatible / local provider, renders its fields, submits 
     return card
   })
 
-  // Aliyun fields are visible initially; switch to OpenAI-compatible / local voice.
+  // Aliyun fields and Bailian voice sections are visible initially; switch to OpenAI-compatible / local voice.
   expect(within(connectionCard).getByLabelText(zh['settings.tts.apiUrl'])).toBeTruthy()
+  expect(document.querySelector('[data-voice-card="tts"]')).not.toBeNull()
+  expect(document.querySelector('[data-voice-card="realtime"]')).not.toBeNull()
   fireEvent.click(within(connectionCard).getByRole('tab', { name: zh['settings.provider.openaiCompatible'] }))
+  expect(document.querySelector('[data-voice-card="tts"]')).toBeNull()
+  expect(document.querySelector('[data-voice-card="realtime"]')).toBeNull()
 
   const baseUrlInput = within(connectionCard).getByLabelText<HTMLInputElement>(zh['settings.openai.baseUrl'])
   const keyInput = within(connectionCard).getByLabelText<HTMLInputElement>(zh['settings.openai.apiKey'])
@@ -1056,9 +1071,11 @@ it('switches to OpenAI-compatible / local provider, renders its fields, submits 
   expect(puts[1]).toEqual({ clearOpenaiApiKey: true })
   expect(await within(connectionCard).findByText(zh['settings.openai.keyCleared'])).toBeTruthy()
 
-  // Switching back to Aliyun restores the Aliyun panel intact.
+  // Switching back to Aliyun restores the Aliyun panel and Bailian voice sections intact.
   fireEvent.click(within(connectionCard).getByRole('tab', { name: zh['settings.provider.aliyunShort'] }))
   expect(within(connectionCard).getByLabelText(zh['settings.connection.workspace'])).toBeTruthy()
+  expect(document.querySelector('[data-voice-card="tts"]')).not.toBeNull()
+  expect(document.querySelector('[data-voice-card="realtime"]')).not.toBeNull()
 })
 
 it('tests OpenAI-compatible connection with draft overrides, plays audio WAV, shows latency badge, revokes ObjectURLs, and localizes errors', async () => {
@@ -1442,4 +1459,25 @@ it('scans local loopback speech servers, fills Base URL / ASR / TTS models in 1 
   discoveryMode = 'error'
   fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.scanLocal'] }))
   expect(await within(connectionCard).findByRole('alert')).toHaveProperty('textContent', zh['settings.openai.scanFailed'])
+})
+
+it('renders Omni voice and transport errors inline inside the Omni card instead of burying them in connection settings', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init?: RequestInit) => {
+    if (init?.method === 'PUT') {
+      return new Response(JSON.stringify({ error: 'Omni voice save failed' }), { status: 500 })
+    }
+    return new Response(JSON.stringify(settings))
+  }))
+
+  render(<LiveVoiceSettings {...stubSettingsProps} />)
+  await screen.findByText('API Key 已配置。')
+
+  const realtimeCard = document.querySelector<HTMLElement>('[data-voice-card="realtime"]')
+  const connectionCard = document.querySelector<HTMLElement>('[data-voice-card="connection"]')
+  if (!realtimeCard || !connectionCard) throw new Error('missing realtime or connection card')
+
+  fireEvent.click(within(realtimeCard).getByRole('radio', { name: /茉兔/u }))
+  const alert = await within(realtimeCard).findByRole('alert')
+  expect(alert.textContent).toBe('Omni voice save failed')
+  expect(within(connectionCard).queryByRole('alert')).toBeNull()
 })

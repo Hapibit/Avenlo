@@ -2,10 +2,16 @@ import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { parseGraphJson } from '../src/graph-file.ts'
-import { cwdOfAgent, registerGraphTools, resolveCanonicalInside, writeGraphAtomically } from '../src/tools.ts'
+import {
+  cwdOfAgent,
+  defaultGlobalGraphDirectory,
+  registerGraphTools,
+  resolveCanonicalInside,
+  writeGraphAtomically,
+} from '../src/tools.ts'
 
 const emptyDoc = JSON.stringify({ format: 'avenlo-graph', version: 1, nodes: [], edges: [] })
 
@@ -28,7 +34,7 @@ function fakeAgent(
   const tools: RegisteredTool[] = []
   const state = { disposed: 0 }
   const agent = {
-    session: { header: { cwd } },
+    session: { id: 'sess-graph-test', header: { cwd } },
     ctx: {
       get: (name: string) => name === 'workingDirectory' ? effective : services?.[name],
       tools: {
@@ -80,13 +86,39 @@ describe('avenlo graph tools', () => {
     expect(fake.disposed).toBe(4)
   })
 
-  it('uses the committed working directory after a change and requires a project before file access', () => {
-    const configuredFallback = { get: () => cwd, defaultDirectory: cwd }
-    expect(() => cwdOfAgent(fakeAgent().agent)).toThrow(/打开.*文件夹/u)
-    expect(() => cwdOfAgent(fakeAgent(undefined, configuredFallback).agent)).toThrow(/打开.*文件夹/u)
-    const changed = { get: () => outside, defaultDirectory: cwd }
-    expect(cwdOfAgent(fakeAgent(cwd, changed).agent)).toBe(outside)
-    expect(cwdOfAgent(fakeAgent(undefined, changed).agent)).toBe(outside)
+  it('uses the committed working directory after a change and falls back to the dedicated global graph directory when no workspace is open', async () => {
+    const tempHome = await mkdtemp(join(tmpdir(), 'avenlo-global-home-'))
+    vi.stubEnv('DSH_HOME', tempHome)
+    try {
+      const expectedGlobal = defaultGlobalGraphDirectory()
+      expect(expectedGlobal).toBe(join(tempHome, 'avenlo', 'graphs'))
+      const configuredFallback = { get: () => cwd, defaultDirectory: cwd }
+      expect(cwdOfAgent(fakeAgent().agent)).toBe(expectedGlobal)
+      expect(cwdOfAgent(fakeAgent(undefined, configuredFallback).agent)).toBe(expectedGlobal)
+      const changed = { get: () => outside, defaultDirectory: cwd }
+      expect(cwdOfAgent(fakeAgent(cwd, changed).agent)).toBe(outside)
+      expect(cwdOfAgent(fakeAgent(undefined, changed).agent)).toBe(outside)
+
+      // Pure-learning session without workspace can write and read graphs inside default global dir
+      const fake = fakeAgent(undefined)
+      registerGraphTools(fake.agent)
+      const write = fake.tools.find(tool => tool.name === 'avenlo_graph_write')!
+      const read = fake.tools.find(tool => tool.name === 'avenlo_graph_read')!
+      const doc = JSON.stringify({
+        format: 'avenlo-graph',
+        version: 1,
+        name: '微积分全局笔记图',
+        nodes: [{ id: 'n1', label: '牛顿-莱布尼茨公式', x: 0, y: 0 }],
+        edges: [],
+      })
+      await write.execute({ path: 'calculus.graph.json', json: doc })
+      const loaded = await read.execute({ path: 'calculus.graph.json' }) as { result: string; hash: string }
+      expect(loaded.result).toContain('牛顿-莱布尼茨公式')
+      expect((await stat(join(expectedGlobal, 'calculus.graph.json'))).isFile()).toBe(true)
+    } finally {
+      vi.unstubAllEnvs()
+      await rm(tempHome, { recursive: true, force: true })
+    }
   })
 
   it('refuses a model write if the live working directory changes before the filesystem commit', async () => {
@@ -468,5 +500,70 @@ describe('avenlo graph tools', () => {
       expect(await readFile(targetPath, 'utf8')).toBe(initial)
       await expect(stat(join(cwd, 'blocked.graph.json'))).rejects.toMatchObject({ code: 'ENOENT' })
     }
+  })
+
+  it('penetrates kb sources in avenlo_graph_read_material when knowledge service is registered and degrades cleanly otherwise', async () => {
+    const graphDoc = JSON.stringify({
+      format: 'avenlo-graph',
+      version: 1,
+      nodes: [
+        {
+          id: 'n-kb',
+          label: '拥塞避免',
+          x: 0,
+          y: 0,
+          sources: [
+            { kind: 'kb', label: 'RFC 5681 节选', path: 'docs/tcp.pdf', page: 7 },
+            { kind: 'kb', label: '不存在的资料', path: 'docs/missing.md' },
+          ],
+        },
+      ],
+      edges: [],
+    })
+    await writeFile(join(cwd, 'kb-linked.graph.json'), graphDoc, 'utf8')
+
+    // 1. Registered avenloKnowledgeUi resolves kb source excerpts cleanly
+    const readSourceForSession = vi.fn(async (_sessionId: string, req: { path?: string; page?: number }) => {
+      if (req.path === 'docs/tcp.pdf') {
+        return {
+          found: true,
+          path: 'docs/tcp.pdf',
+          page: 7,
+          libraryName: '计算机网络教材',
+          content: '每经过一个 RTT，拥塞窗口 cwnd 线性增加约 1 个 MSS。',
+        }
+      }
+      return { found: false, reason: 'not-found' }
+    })
+    const withKb = fakeAgent(cwd, undefined, { avenloKnowledgeUi: { readSourceForSession } })
+    registerGraphTools(withKb.agent)
+    const readMaterialWithKb = withKb.tools.find(tool => tool.name === 'avenlo_graph_read_material')!
+    const rawWithKb = await readMaterialWithKb.execute({ path: 'kb-linked.graph.json', node_id: 'n-kb' }) as { result: string }
+    const parsedWithKb = JSON.parse(rawWithKb.result) as { sources: Array<Record<string, unknown>> }
+
+    expect(readSourceForSession).toHaveBeenCalledTimes(2)
+    expect(parsedWithKb.sources[0]).toMatchObject({
+      kind: 'kb',
+      label: 'RFC 5681 节选',
+      path: 'docs/tcp.pdf',
+      page: 7,
+      libraryName: '计算机网络教材',
+      content: '每经过一个 RTT，拥塞窗口 cwnd 线性增加约 1 个 MSS。',
+    })
+    expect(parsedWithKb.sources[1]).toMatchObject({
+      kind: 'kb',
+      label: '不存在的资料',
+      path: 'docs/missing.md',
+      missing: true,
+      reason: 'not-found',
+    })
+
+    // 2. Without knowledge service registered, degrades safely with available: false
+    const withoutKb = fakeAgent(cwd)
+    registerGraphTools(withoutKb.agent)
+    const readMaterialNoKb = withoutKb.tools.find(tool => tool.name === 'avenlo_graph_read_material')!
+    const rawNoKb = await readMaterialNoKb.execute({ path: 'kb-linked.graph.json', node_id: 'n-kb' }) as { result: string }
+    const parsedNoKb = JSON.parse(rawNoKb.result) as { sources: Array<Record<string, unknown>> }
+    expect(parsedNoKb.sources[0]).toMatchObject({ kind: 'kb', path: 'docs/tcp.pdf', available: false })
   })
 })

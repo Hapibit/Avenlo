@@ -15,8 +15,10 @@ import { appendMemoryOpAndHead, readCommitHead, scopeKeyOf, type MemoryCommitHea
 import { emptyPreferences, parsePreferences, type MemoryPreferencesDocument } from './preferences.ts'
 import {
   applyRetrievalFeedback,
+  computeBayesianReliabilityMultiplier,
   defaultMemoHarnessState,
   parseMemoHarnessState,
+  resolveHarnessKnobsForDomain,
   type MemoHarnessKnobs,
   type MemoHarnessState,
   type RetrievalFeedbackEvent,
@@ -26,7 +28,7 @@ import type { SemanticIndex } from './semantic.ts'
 import { copies } from './store-context.ts'
 import { computeEbbinghausScore, isSessionSource } from './store-evolution.ts'
 import { newerIsoTimestamp } from './store-lifecycle.ts'
-import type { MemoryId, MemoryRecord, MemoryScope, RecentNote } from './types.ts'
+import type { MemoryDomain, MemoryFlakyProcedureItem, MemoryId, MemoryRecord, MemoryScope, RecentNote } from './types.ts'
 import { memoryValidity } from './validity.ts'
 
 /** In-memory derived retrieval usage & feedback utility snapshot for one memory record. */
@@ -96,12 +98,14 @@ export class MemoryUsageTracker {
     return stat === undefined ? record.lastUsedAt : newerIsoTimestamp(record.lastUsedAt, stat.lastRetrievedAt)
   }
 
-  /** Compute the bounded MemoHarness utility multiplier (`[0.80, 1.40]`) for one memory record. */
+  /** Compute the Laplace-smoothed Bayesian reliability multiplier (`[0.72, 1.38]`, neutral `1.0`) for one memory record. */
   utilityMultiplierOf(id: MemoryId): number {
     const score = this.retrievalStatsCache.get(id)?.utilityScore ?? 0
     if (score === 0 || !Number.isFinite(score)) return 1
-    // Gentle bounded utility calibration from MemoHarness feedback: [-5, 10] -> [0.80, 1.40].
-    return 1 + Math.max(-5, Math.min(10, score)) * 0.04
+    const clamped = Math.max(-5, Math.min(10, score))
+    return clamped > 0
+      ? computeBayesianReliabilityMultiplier({ helpful: clamped * 2, noise: 0, corrections: 0 })
+      : computeBayesianReliabilityMultiplier({ helpful: 0, noise: Math.abs(clamped) * 2, corrections: 0 })
   }
 
   /** Compute the effective Ebbinghaus retention score overlaying cached retrieval stats. */
@@ -296,19 +300,26 @@ export class MemoryUsageTracker {
           ? -0.5
           : event.kind === 'correction_after_recall'
             ? -0.3
-            : 0
+            : event.kind === 'hit_unadopted'
+              ? -0.1
+              : 0
       if (delta !== 0) {
-        runtimeDb.updateRetrievalUtility(event.recordIds, delta)
-        for (const id of event.recordIds) {
-          const prev = this.retrievalStatsCache.get(id)
-          if (prev !== undefined) {
-            prev.utilityScore = Math.max(-5, Math.min(10, prev.utilityScore + delta))
-          } else {
-            this.retrievalStatsCache.set(id, {
-              count: 0,
-              lastRetrievedAt: '',
-              utilityScore: Math.max(-5, Math.min(10, delta)),
-            })
+        const targetIds = event.kind === 'hit_unadopted'
+          ? event.recordIds.filter(id => (this.retrievalStatsCache.get(id)?.utilityScore ?? 0) > 0)
+          : event.recordIds
+        if (targetIds.length > 0) {
+          runtimeDb.updateRetrievalUtility(targetIds, delta)
+          for (const id of targetIds) {
+            const prev = this.retrievalStatsCache.get(id)
+            if (prev !== undefined) {
+              prev.utilityScore = Math.max(-5, Math.min(10, prev.utilityScore + delta))
+            } else {
+              this.retrievalStatsCache.set(id, {
+                count: 0,
+                lastRetrievedAt: '',
+                utilityScore: Math.max(-5, Math.min(10, delta)),
+              })
+            }
           }
         }
       }
@@ -321,9 +332,45 @@ export class MemoryUsageTracker {
     return structuredClone(this.memoHarnessState)
   }
 
-  /** Read the current MemoHarness recall threshold knobs. */
-  getHarnessKnobs(): MemoHarnessKnobs {
-    return this.memoHarnessState.knobs
+  /** Read the current MemoHarness recall threshold knobs (per-domain when calibrated, else global). */
+  getHarnessKnobs(domain?: MemoryDomain): MemoHarnessKnobs {
+    return resolveHarnessKnobsForDomain(this.memoHarnessState, domain)
+  }
+
+  /**
+   * List active procedural/pitfall/experience memories whose cumulative utility score
+   * dropped below `threshold` due to repeated dismissals or corrections (for Auto-Dream & Health audit).
+   */
+  listLowReliabilityProceduralItems(records: readonly MemoryRecord[], threshold = -1.5): MemoryFlakyProcedureItem[] {
+    const PROCEDURAL_KINDS = new Set(['experience', 'pitfall', 'template', 'convention', 'feedback'])
+    const flaky: MemoryFlakyProcedureItem[] = []
+    for (const row of records) {
+      if (row.status !== 'active') continue
+      const isProcedural = row.category === 'shared_experience'
+        || (row.kind !== undefined && PROCEDURAL_KINDS.has(row.kind))
+      if (!isProcedural) continue
+      const score = this.retrievalStatsCache.get(row.id)?.utilityScore ?? 0
+      if (score <= threshold) {
+        const cleanText = row.text.trim().replace(/\s+/gu, ' ')
+        const domain: MemoryDomain = row.domain ?? (row.category === 'shared_experience' ? 'project' : 'daily')
+        flaky.push({
+          id: row.id,
+          text: cleanText.length > 140 ? `${cleanText.slice(0, 139)}…` : cleanText,
+          domain,
+          utilityScore: Math.round(score * 100) / 100,
+        })
+      }
+    }
+    flaky.sort((a, b) => a.utilityScore - b.utilityScore || a.id.localeCompare(b.id))
+    return flaky.slice(0, 12)
+  }
+
+  /**
+   * List active procedural/pitfall/experience memory IDs whose cumulative utility score
+   * dropped below `threshold` due to repeated dismissals or corrections (for Auto-Dream audit).
+   */
+  listLowReliabilityProceduralIds(records: readonly MemoryRecord[], threshold = -1.5): MemoryId[] {
+    return this.listLowReliabilityProceduralItems(records, threshold).map(item => item.id)
   }
 
   /** Reconcile cached stats and MemoHarness state after syncing newer disk commits. */
@@ -424,6 +471,13 @@ export function prepareMutationCommitDelta(params: {
   const { before, next, currentCommitSeq, diskHead, runtimeDb, usageTracker, anchorLabelForScope } = params
   const beforeById = new Map(before.records.map(row => [row.id, contentRevision(row)]))
   const changedRecords: MemoryRecord[] = []
+  const changedIdSet = new Set<MemoryId>()
+  const markChanged = (row: MemoryRecord): void => {
+    if (!changedIdSet.has(row.id)) {
+      changedIdSet.add(row.id)
+      changedRecords.push(row)
+    }
+  }
   const newActiveRecords: MemoryRecord[] = []
   const replacedOldIds: MemoryId[] = []
   const derivedIds: MemoryId[] = []
@@ -439,6 +493,9 @@ export function prepareMutationCommitDelta(params: {
         row.serialNo = nextCommitSeq
         row.txId = txId
         if (row.status === 'active') {
+          if (row.validFrom === undefined) {
+            row.validFrom = row.createdAt
+          }
           const anchorLabel = anchorLabelForScope(row.scope)
           if (anchorLabel !== undefined || useTwoLevelBucket) {
             row.bodyRef = computeCardRelativePath(row, {
@@ -452,24 +509,40 @@ export function prepareMutationCommitDelta(params: {
         else if (row.historyFrom !== undefined && row.historyFrom.length > 0) replacedOldIds.push(...row.historyFrom)
         for (const dep of row.derivedFrom ?? []) derivedIds.push(dep)
       }
-      changedRecords.push(row)
+      markChanged(row)
     }
   }
 
-  // 槽位切换时通过 `card_entity_refs` 确定性反链将同作用域提及旧实体但未提新实体的旧坑标为 `stale_suspect`
+  // 槽位/事实取代时补齐旧记录 `validTo`（ISO UTC），并通过 2-hop 因果闭包将同作用域受影响活跃卡标为 `stale_suspect`
+  const recordById = new Map(next.records.map(row => [row.id, row]))
+  const fallbackNowIso = new Date(Date.now()).toISOString()
   for (const created of newActiveRecords) {
-    if (created.status === 'active' && created.replaces !== undefined && created.slotKey !== undefined) {
-      const oldReplaced = next.records.find(r => r.id === created.replaces)
-      if (oldReplaced !== undefined) {
-        const suspects = runtimeDb.findStaleSuspectCardIds(scopeKeyOf(created.scope), oldReplaced, created)
-        for (const suspectId of suspects) {
-          const suspectRow = next.records.find(
-            r => r.id === suspectId && r.status === 'active' && (r.kind === 'pitfall' || r.kind === 'convention'),
-          )
-          if (suspectRow !== undefined) {
-            suspectRow.status = 'stale_suspect'
-            changedRecords.push(suspectRow)
-          }
+    if (created.status !== 'active') continue
+    const replacedTargets = new Set<MemoryId>()
+    if (created.replaces !== undefined) replacedTargets.add(created.replaces)
+    for (const prevId of created.historyFrom ?? []) replacedTargets.add(prevId)
+    for (const oldId of replacedTargets) {
+      const oldReplaced = recordById.get(oldId)
+      if (oldReplaced === undefined) continue
+      if (oldReplaced.status !== 'active' && oldReplaced.validTo === undefined) {
+        oldReplaced.validTo = created.createdAt || fallbackNowIso
+        markChanged(oldReplaced)
+      }
+      const suspects = runtimeDb.findTwoHopStaleSuspectCardIds(
+        scopeKeyOf(created.scope),
+        oldReplaced,
+        created,
+        next.records,
+      )
+      for (const suspectId of suspects) {
+        const suspectRow = recordById.get(suspectId)
+        if (
+          suspectRow !== undefined
+          && suspectRow.status === 'active'
+          && (suspectRow.kind === 'pitfall' || suspectRow.kind === 'convention' || suspectRow.kind === 'experience')
+        ) {
+          suspectRow.status = 'stale_suspect'
+          markChanged(suspectRow)
         }
       }
     }

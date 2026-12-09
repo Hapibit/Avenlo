@@ -3,8 +3,10 @@ import type { ScreenScope } from './screen-target.ts'
 import { ObservationError } from './types.ts'
 import type {
   CaptureGeometry,
+  FocusedElementProbe,
   HotkeyVirtualKey,
   ObservedWindow,
+  UiAutomationPatternName,
   UiElementNode,
   UiTreeSnapshot,
 } from './types.ts'
@@ -18,6 +20,45 @@ export const MAX_UI_TREE_VISITED = 400
 export const MAX_UI_TREE_DEPTH = 6
 /** Hard STA thread join timeout in milliseconds isolating UI Automation hangs. */
 export const UI_TREE_TIMEOUT_MS = 2500
+/** Maximum Unicode code points retained for UI Automation identifiers (`automationId`, `name`). */
+export const MAX_UI_IDENTIFIER_CODEPOINTS = 120
+/** Whitelisted UI Automation control pattern names surfaced on {@link UiElementNode.patterns}. */
+export const ALLOWED_UIA_PATTERNS: readonly UiAutomationPatternName[] = [
+  'Invoke',
+  'Toggle',
+  'SelectionItem',
+  'ExpandCollapse',
+  'Value',
+] as const
+
+const UIA_PATTERN_CANONICAL = new Map<string, UiAutomationPatternName>([
+  ['invoke', 'Invoke'],
+  ['invokepattern', 'Invoke'],
+  ['toggle', 'Toggle'],
+  ['togglepattern', 'Toggle'],
+  ['selectionitem', 'SelectionItem'],
+  ['selectionitempattern', 'SelectionItem'],
+  ['expandcollapse', 'ExpandCollapse'],
+  ['expandcollapsepattern', 'ExpandCollapse'],
+  ['value', 'Value'],
+  ['valuepattern', 'Value'],
+])
+
+function sanitizeUiPatterns(raw: unknown): readonly string[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined
+  const seen = new Set<UiAutomationPatternName>()
+  const out: UiAutomationPatternName[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    const key = sanitizeUiText(item, 48).replace(/[^a-z]/giu, '').toLowerCase()
+    const canonical = UIA_PATTERN_CANONICAL.get(key)
+    if (canonical !== undefined && !seen.has(canonical)) {
+      seen.add(canonical)
+      out.push(canonical)
+    }
+  }
+  return out.length > 0 ? out : undefined
+}
 
 /**
  * Narrow an unknown value to a non-null, non-array plain object record.
@@ -431,7 +472,8 @@ const SECRET_KV_RE = new RegExp(
   'giu',
 )
 
-function scrubUiSecretValue(value: string): string {
+/** Scrub obvious bearer tokens, API keys, and inline secret assignments from UIA text or action receipts. */
+export function scrubUiSecretValue(value: string): string {
   return value
     .replace(SECRET_KV_RE, '[REDACTED]')
     .replace(SECRET_BEARER_RE, '[REDACTED]')
@@ -489,7 +531,9 @@ export function parsePowerShellUiTreeJson(raw: string): UiTreeSnapshot {
       omittedReason: 'invalid_uia_payload',
     }
   }
-  const windowTitle = sanitizeUiText(parsed.windowTitle, 160)
+  const windowTitle = typeof parsed.windowTitle === 'string'
+    ? sanitizeUiText(scrubUiSecretValue(parsed.windowTitle), 160)
+    : ''
   const processName = sanitizeUiText(parsed.processName, 80)
   const pid = typeof parsed.pid === 'number' && Number.isSafeInteger(parsed.pid) && parsed.pid >= 0
     ? parsed.pid
@@ -557,11 +601,21 @@ export function parsePowerShellUiTreeJson(raw: string): UiTreeSnapshot {
     const isPassword = candidate.isPassword === true
     const id = sanitizeUiText(candidate.id, 32) || `e${String(elements.length + 1)}`
     const role = sanitizeUiText(candidate.role, 64).toLowerCase() || 'control'
-    const name = sanitizeUiText(candidate.name, 120)
+    const name = typeof candidate.name === 'string'
+      ? sanitizeUiText(scrubUiSecretValue(candidate.name), MAX_UI_IDENTIFIER_CODEPOINTS)
+      : ''
     const enabled = candidate.enabled !== false
+    let automationId: string | undefined
+    if (typeof candidate.automationId === 'string') {
+      const sanitizedAutoId = sanitizeUiText(scrubUiSecretValue(candidate.automationId), MAX_UI_IDENTIFIER_CODEPOINTS)
+      if (sanitizedAutoId.length > 0) {
+        automationId = sanitizedAutoId
+      }
+    }
+    const patterns = sanitizeUiPatterns(candidate.patterns)
     let scrubbedValue: string | undefined
     if (!isPassword && typeof candidate.value === 'string') {
-      const sanitizedVal = sanitizeUiText(scrubUiSecretValue(candidate.value), 120)
+      const sanitizedVal = sanitizeUiText(scrubUiSecretValue(candidate.value), MAX_UI_IDENTIFIER_CODEPOINTS)
       if (sanitizedVal.length > 0) {
         scrubbedValue = sanitizedVal
       }
@@ -570,6 +624,8 @@ export function parsePowerShellUiTreeJson(raw: string): UiTreeSnapshot {
       id,
       role,
       name,
+      ...(automationId === undefined ? {} : { automationId }),
+      ...(patterns === undefined ? {} : { patterns }),
       ...(scrubbedValue === undefined ? {} : { value: scrubbedValue }),
       bounds: { x: rx, y: ry, w: rw, h: rh },
       center: { x: cx, y: cy },
@@ -588,6 +644,37 @@ export function parsePowerShellUiTreeJson(raw: string): UiTreeSnapshot {
     elapsedMs,
     elements,
     ...(omittedReason.length === 0 ? {} : { omittedReason }),
+  }
+}
+
+/**
+ * Parse and sanitize lightweight foreground window + UIA focused element JSON emitted by `op: 'focus_probe'`.
+ * Never retains raw secrets or password field contents.
+ * @param raw - Raw UTF-8 JSON stdout returned by the focus probe helper.
+ * @returns Sanitized {@link FocusedElementProbe}, or `null` when unavailable or invalid.
+ */
+export function parsePowerShellFocusProbeJson(raw: string): FocusedElementProbe | null {
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch {
+    return null
+  }
+  if (!isPlainObject(parsed) || parsed.ok === false) return null
+  const activeWindow = typeof parsed.activeWindow === 'string'
+    ? sanitizeUiText(scrubUiSecretValue(parsed.activeWindow), 160)
+    : ''
+  const focusedElement = typeof parsed.focusedElement === 'string'
+    ? sanitizeUiText(scrubUiSecretValue(parsed.focusedElement), 160)
+    : ''
+  if (activeWindow.length === 0 && focusedElement.length === 0) {
+    return null
+  }
+  return {
+    ...(activeWindow.length === 0 ? {} : { activeWindow }),
+    ...(focusedElement.length === 0 ? {} : { focusedElement }),
   }
 }
 

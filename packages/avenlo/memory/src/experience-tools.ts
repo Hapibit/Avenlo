@@ -4,8 +4,9 @@ import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { MemoryHost } from './approval.ts'
 import { refuseDeniedWrite } from './authority.ts'
-import { experienceCandidates } from './experience.ts'
+import { distillProceduralSkill, experienceCandidates } from './experience.ts'
 import type { MemoryStore } from './store.ts'
+import { registerMemoryToolWithDeferral } from './tools.ts'
 import type { MemoryScope } from './types.ts'
 import { isLiveNonSubagentRoot } from './subagent-bridge.ts'
 import { memoryView } from './workspace.ts'
@@ -42,7 +43,7 @@ export function registerExperienceTools(
     combined.throwIfAborted()
     return combined
   }
-  return agent.ctx.tools.register(defineTool({
+  const definition = defineTool({
     name: 'avenlo_memory_experience',
     planAccess: args => args.action === 'list' ? 'read' : undefined,
     isConcurrencySafe: args => args.action === 'list',
@@ -134,8 +135,19 @@ export function registerExperienceTools(
       const seqs = shared && candidate.sharedSeq !== undefined ? [candidate.sharedSeq, ...candidate.seqs] : candidate.seqs
       const source = { sessionId: agent.session.id, seqs, nature: 'observed' as const,
         detail: shared ? '当前会话已完成回合中的真人输入、工具调用、结果和回合结束事件。' : '当前会话已完成回合中的工具调用、结果和回合结束事件。' }
-      return { result: JSON.stringify(await host.write({ category, text, scope, source }, view,
-        { agent, signal, view, verifiedSourceText: text }, args.scope === 'global')) }
+      const proceduralSkill = distillProceduralSkill(candidate)
+      return { result: JSON.stringify(await host.write({
+        category,
+        text,
+        scope,
+        source,
+        kind: 'experience',
+        ...(proceduralSkill === undefined ? {} : { proceduralSkill }),
+      }, view, { agent, signal, view, verifiedSourceText: text }, args.scope === 'global')) }
     },
-  }))
+  })
+  return registerMemoryToolWithDeferral(agent, definition, {
+    category: 'memory',
+    keywords: ['memory', 'experience', 'tool', 'skill', '经历', '经验', '工具链'],
+  })
 }

@@ -1,6 +1,6 @@
 /** 图工作台选区与写盘同步的官方 Remote；Host 拥有真源，客户端只提交摘要并按根会话订阅。 */
 import { randomUUID } from 'node:crypto'
-import { lstat, mkdir, readdir, readFile, realpath, unlink } from 'node:fs/promises'
+import { lstat, mkdir, readdir, readFile, unlink } from 'node:fs/promises'
 import { dirname, join, relative, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentRegistry } from '@deepseek-ai/dsh-agent'
@@ -371,7 +371,7 @@ export class GraphUiRemote extends TypertRemoteService {
     const combined = this.control(signal)
     const rootAgent = this.requireLiveRootAgent(sessionId)
     const directory = cwdOfAgent(rootAgent)
-    const canonicalRoot = await realpath(directory)
+    const canonicalRoot = (await captureGraphWorkspace(directory)).directory
     const discovered: string[] = []
     const queue: Array<{ readonly abs: string; readonly rel: string; readonly depth: number }> = [
       { abs: canonicalRoot, rel: '', depth: 0 },

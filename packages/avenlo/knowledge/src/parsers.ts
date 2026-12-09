@@ -9,19 +9,24 @@ import {
   extractPptxSlides,
   extractScopedXlsxLines,
   extractXlsxLines,
+  extractXlsxSheetNames,
   MAX_OFFICE_UNCOMPRESSED_BYTES,
   readPptxSlice,
 } from './parsers-office.ts'
 import {
+  detectVisualDensePdfPage,
+  extractPdfOutline,
   extractPdfPages,
   MAX_PDF_INDEX_PAGES,
+  MAX_PDF_OUTLINE_DEPTH,
+  MAX_PDF_OUTLINE_ENTRIES,
   MAX_PDF_PAGE_CHARS,
   MAX_PDF_TEXT_BYTES,
   PDF_OCR_REQUIRED_DIAGNOSTIC,
   readPdfSlice,
   recognizeBlankPdfPages,
 } from './parsers-pdf.ts'
-import type { ExtractedPdfPages, ExtractPdfPagesOptions } from './parsers-pdf.ts'
+import type { DetectVisualDensePdfPageOptions, ExtractedPdfPages, ExtractPdfPagesOptions } from './parsers-pdf.ts'
 import {
   annotateMarkdownLines,
   decodeUtf8,
@@ -31,27 +36,45 @@ import {
   yieldToEventLoop,
 } from './parsers-tabular.ts'
 import type { NumberedLine } from './parsers-tabular.ts'
-import type { KnowledgeChunk, KnowledgeFileFormat, KnowledgeFileStatus, KnowledgeOcrPage, KnowledgePdfOcr } from './types.ts'
+import type {
+  KnowledgeChunk,
+  KnowledgeFileFormat,
+  KnowledgeFileStatus,
+  KnowledgeOcrPage,
+  KnowledgeOutlineEntry,
+  KnowledgeOutlineResult,
+  KnowledgePdfOcr,
+} from './types.ts'
 
 export {
+  detectVisualDensePdfPage,
   extractCsvLines,
   extractDocxLines,
+  extractPdfOutline,
   extractPdfPages,
   extractPlainTextLines,
   extractPptxSlides,
   extractXlsxLines,
+  extractXlsxSheetNames,
   MAX_OFFICE_UNCOMPRESSED_BYTES,
   MAX_PDF_INDEX_PAGES,
+  MAX_PDF_OUTLINE_DEPTH,
+  MAX_PDF_OUTLINE_ENTRIES,
   MAX_PDF_PAGE_CHARS,
   MAX_PDF_TEXT_BYTES,
   PDF_OCR_REQUIRED_DIAGNOSTIC,
   recognizeBlankPdfPages,
   yieldToEventLoop,
 }
-export type { ExtractedPdfPages, ExtractPdfPagesOptions, NumberedLine }
+export type { DetectVisualDensePdfPageOptions, ExtractedPdfPages, ExtractPdfPagesOptions, NumberedLine }
 
 const DEFAULT_CHUNK_TARGET_CHARS = 1_000
 const OVERLAP_RATIO = 0.15
+/** Maximum outline entries returned by {@link extractDocumentOutline}. */
+export const MAX_DOCUMENT_OUTLINE_ENTRIES = 200
+const MAX_PDF_SECTION_CHARS = 200
+const OUTLINE_MD_FENCE_PATTERN = /^ {0,3}(`{3,}|~{3,})(.*)$/u
+const OUTLINE_MD_ATX_HEADING_PATTERN = /^ {0,3}(#{1,6})(?:[ \t]+|$)(.*)$/u
 
 /** Structured extraction result returned by {@link parseDocumentBytes}. */
 export interface ParsedDocumentResult {
@@ -385,6 +408,244 @@ function chunkPageText(pageText: string, pageNumber: number, targetChars: number
 }
 
 /**
+ * Map a native PDF outline tree to 1-based page-range section breadcrumbs so downstream chunking
+ * populates `KnowledgeChunk.section` and unlocks BM25F section-field boosting.
+ * @param outline - Native PDF outline entries extracted via `doc.getOutline()`.
+ * @param numPages - Total page count of the PDF document.
+ * @returns Map from 1-based page number to active section breadcrumb string.
+ */
+export function buildPdfPageSectionMap(
+  outline: readonly KnowledgeOutlineEntry[] | undefined,
+  numPages: number,
+): ReadonlyMap<number, string> {
+  const result = new Map<number, string>()
+  if (outline === undefined || outline.length === 0 || !Number.isSafeInteger(numPages) || numPages <= 0) {
+    return result
+  }
+
+  const stack: Array<{ readonly level: number; readonly title: string }> = []
+  const pageAnchors = new Map<number, string[]>()
+
+  for (const entry of outline) {
+    const title = entry.title.trim()
+    if (title.length === 0) continue
+    const level = Math.max(1, Math.min(MAX_PDF_OUTLINE_DEPTH, Math.trunc(entry.level)))
+    while ((stack.at(-1)?.level ?? 0) >= level) stack.pop()
+    stack.push({ level, title })
+
+    if (entry.page !== undefined && Number.isSafeInteger(entry.page) && entry.page >= 1 && entry.page <= numPages) {
+      const breadcrumb = stack.map(item => item.title).join(' > ').slice(0, MAX_PDF_SECTION_CHARS)
+      const list = pageAnchors.get(entry.page)
+      if (list === undefined) {
+        pageAnchors.set(entry.page, [breadcrumb])
+      } else {
+        list.push(breadcrumb)
+      }
+    }
+  }
+
+  const sortedPages = [...pageAnchors.keys()].sort((a, b) => a - b)
+  for (let i = 0; i < sortedPages.length; i += 1) {
+    const startPage = sortedPages[i]
+    if (startPage === undefined) continue
+    const nextPage = sortedPages[i + 1]
+    const endPage = nextPage !== undefined ? nextPage - 1 : numPages
+    const rawSections = pageAnchors.get(startPage) ?? []
+
+    const keptOnStartPage: string[] = []
+    for (let j = 0; j < rawSections.length; j += 1) {
+      const candidate = rawSections[j]
+      if (candidate === undefined || keptOnStartPage.includes(candidate)) continue
+      const supersededByChild = rawSections.slice(j + 1).some(later => later.startsWith(`${candidate} > `))
+      if (!supersededByChild) keptOnStartPage.push(candidate)
+    }
+
+    const startPageSection = keptOnStartPage.join(' | ').slice(0, MAX_PDF_SECTION_CHARS)
+    const carrySection = (keptOnStartPage.at(-1) ?? rawSections.at(-1) ?? '').slice(0, MAX_PDF_SECTION_CHARS)
+    if (startPageSection.length > 0) {
+      result.set(startPage, startPageSection)
+    }
+    if (carrySection.length > 0) {
+      for (let page = startPage + 1; page <= endPage; page += 1) {
+        result.set(page, carrySection)
+      }
+    }
+  }
+
+  return result
+}
+
+function stripOutlineTrailingAtxHashes(rawTitle: string): string {
+  const trimmed = rawTitle.trimEnd()
+  let end = trimmed.length
+  while (end > 0 && trimmed.charAt(end - 1) === '#') end -= 1
+  if (end === 0) return ''
+  const sep = trimmed.charAt(end - 1)
+  if (sep === ' ' || sep === '\t') return trimmed.slice(0, end).trim()
+  return trimmed.trim()
+}
+
+function extractMarkdownOutline(lines: readonly NumberedLine[]): readonly KnowledgeOutlineEntry[] {
+  const rawHeadings: Array<{ readonly title: string; readonly level: number; readonly startLine: number }> = []
+  let activeFence: { readonly char: string; readonly len: number } | undefined
+
+  for (const line of lines) {
+    const fenceMatch = OUTLINE_MD_FENCE_PATTERN.exec(line.text)
+    if (fenceMatch?.[1] !== undefined) {
+      const marker = fenceMatch[1]
+      const rest = fenceMatch[2] ?? ''
+      if (activeFence === undefined) {
+        activeFence = { char: marker.charAt(0), len: marker.length }
+        continue
+      }
+      if (marker.charAt(0) === activeFence.char && marker.length >= activeFence.len && rest.trim() === '') {
+        activeFence = undefined
+        continue
+      }
+    }
+    if (activeFence !== undefined) continue
+
+    const headingMatch = OUTLINE_MD_ATX_HEADING_PATTERN.exec(line.text)
+    if (headingMatch?.[1] !== undefined) {
+      const level = headingMatch[1].length
+      const title = stripOutlineTrailingAtxHashes(headingMatch[2] ?? '').slice(0, 120)
+      if (title.length > 0) {
+        rawHeadings.push({ title, level, startLine: line.lineNumber })
+      }
+    }
+  }
+
+  const lastLine = lines.at(-1)?.lineNumber ?? 1
+  return rawHeadings.map((heading, idx) => {
+    let endLine = lastLine
+    for (let nextIdx = idx + 1; nextIdx < rawHeadings.length; nextIdx += 1) {
+      const next = rawHeadings[nextIdx]
+      if (next !== undefined && next.level <= heading.level) {
+        endLine = Math.max(heading.startLine, next.startLine - 1)
+        break
+      }
+    }
+    return {
+      title: heading.title,
+      level: heading.level,
+      startLine: heading.startLine,
+      endLine,
+    }
+  })
+}
+
+function extractDocxOutline(lines: readonly NumberedLine[]): readonly KnowledgeOutlineEntry[] {
+  const rawHeadings: Array<{ readonly title: string; readonly level: number; readonly startLine: number }> = []
+  let lastSection: string | undefined
+
+  for (const line of lines) {
+    if (line.section === undefined || line.section === lastSection) continue
+    lastSection = line.section
+    const segments = line.section.split(' > ').map(seg => seg.trim()).filter(Boolean)
+    const title = segments.at(-1)
+    if (title !== undefined && title.length > 0) {
+      rawHeadings.push({
+        title: title.slice(0, 120),
+        level: Math.max(1, Math.min(6, segments.length)),
+        startLine: line.lineNumber,
+      })
+    }
+  }
+
+  const lastLine = lines.at(-1)?.lineNumber ?? 1
+  return rawHeadings.map((heading, idx) => {
+    let endLine = lastLine
+    for (let nextIdx = idx + 1; nextIdx < rawHeadings.length; nextIdx += 1) {
+      const next = rawHeadings[nextIdx]
+      if (next !== undefined && next.level <= heading.level) {
+        endLine = Math.max(heading.startLine, next.startLine - 1)
+        break
+      }
+    }
+    return {
+      title: heading.title,
+      level: heading.level,
+      startLine: heading.startLine,
+      endLine,
+    }
+  })
+}
+
+/**
+ * Extract a unified, bounded structural outline (max 200 entries) from raw document bytes.
+ * Supports native PDF TOC bookmarks, Markdown `#` heading trees, PPTX slide titles, XLSX worksheet lists, and DOCX headings.
+ * @param relativePath - Workspace- or library-relative path used for format detection and result labeling.
+ * @param bytes - Complete raw document bytes.
+ * @param signal - Optional cancellation signal.
+ * @returns Structured outline with capped entries and total count.
+ */
+export async function extractDocumentOutline(
+  relativePath: string,
+  bytes: Uint8Array,
+  signal?: AbortSignal,
+): Promise<KnowledgeOutlineResult> {
+  signal?.throwIfAborted()
+  const format = detectKnowledgeFormat(relativePath)
+  if (format === undefined) {
+    throw new Error(`knowledge: 不支持提取该后缀文档的目录：${relativePath}`)
+  }
+
+  let allEntries: readonly KnowledgeOutlineEntry[]
+  switch (format) {
+    case 'pdf':
+      allEntries = await extractPdfOutline(bytes, signal)
+      break
+    case 'text': {
+      const isMarkdown = /\.(?:md|markdown|mdx)$/iu.test(relativePath)
+      allEntries = isMarkdown ? extractMarkdownOutline(extractPlainTextLines(bytes)) : []
+      break
+    }
+    case 'pptx': {
+      const slides = await extractPptxSlides(bytes, signal)
+      allEntries = slides.map((slide) => {
+        const firstLine = slide.text.split('\n')[0]?.trim()
+        const title = firstLine !== undefined && firstLine.length > 0 ? firstLine.slice(0, 120) : `Slide ${slide.slideNumber}`
+        return {
+          title,
+          level: 1,
+          page: slide.slideNumber,
+        }
+      })
+      break
+    }
+    case 'xlsx': {
+      const sheets = await extractXlsxSheetNames(bytes, signal)
+      allEntries = sheets.map(sheet => ({
+        title: sheet,
+        level: 1,
+        sheet,
+      }))
+      break
+    }
+    case 'docx': {
+      const lines = await extractDocxLines(bytes, signal)
+      allEntries = extractDocxOutline(lines)
+      break
+    }
+    case 'csv':
+    case 'tsv':
+      allEntries = []
+      break
+  }
+
+  const totalEntries = allEntries.length
+  const truncated = totalEntries > MAX_DOCUMENT_OUTLINE_ENTRIES
+  const entries = truncated ? allEntries.slice(0, MAX_DOCUMENT_OUTLINE_ENTRIES) : allEntries
+  return {
+    path: relativePath,
+    format,
+    entries,
+    ...(truncated ? { truncated: true } : {}),
+    totalEntries,
+  }
+}
+
+/**
  * Extract structured text chunks with page, section, or line-range citations from raw file bytes.
  * PDFs with neither native text nor accepted OCR text return `status: 'ocr_required'` with no chunks.
  * @param relativePath - Workspace-relative file path used for extension detection.
@@ -413,7 +674,9 @@ export async function parseDocumentBytes(
   try {
     switch (format) {
       case 'pdf': {
-        const { numPages, pages, blankPages } = await extractPdfPages(bytes, options.signal === undefined ? {} : { signal: options.signal })
+        const pdfOpts = options.signal === undefined ? {} : { signal: options.signal }
+        const { numPages, pages, blankPages, outline } = await extractPdfPages(bytes, pdfOpts)
+        const pageSections = buildPdfPageSectionMap(outline, numPages)
         const provider = options.pdfOcr
         const ocr = provider !== undefined && blankPages.length > 0
           ? await recognizeBlankPdfPages(provider, bytes, blankPages, pages, options.signal)
@@ -423,7 +686,7 @@ export async function parseDocumentBytes(
         const chunks: KnowledgeChunk[] = []
         pages.forEach((pageText, idx) => {
           const page = idx + 1
-          chunks.push(...chunkPageText(recognized.get(page) ?? pageText, page, targetChars))
+          chunks.push(...chunkPageText(recognized.get(page) ?? pageText, page, targetChars, pageSections.get(page)))
         })
         const needsOcr = numPages > 0 && chunks.length === 0
         const diagnostic = ocr?.diagnostic ?? (needsOcr ? PDF_OCR_REQUIRED_DIAGNOSTIC : undefined)

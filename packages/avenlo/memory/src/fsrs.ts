@@ -108,7 +108,7 @@ export function advanceFsrsState(
   nowIso = new Date().toISOString(),
   targetRetention = FSRS_DEFAULT_TARGET_RETENTION,
 ): { readonly fsrs: MemoryFsrsState; readonly promotedToMastered: boolean } {
-  if (rating !== 1 && rating !== 2 && rating !== 3 && rating !== 4) {
+  if (!Number.isInteger(rating) || rating < 1 || rating > 4) {
     throw new Error('memory: FSRS rating 必须为 1–4 整数。')
   }
   const w = FSRS6_DEFAULT_WEIGHTS
@@ -358,7 +358,7 @@ export function extractEntityKeys(input: {
     if (port !== undefined) keys.add(`port:${port}`)
   }
   for (const pathMatch of norm.matchAll(/\b(?:packages|src|apps)\/[a-z0-9_./-]{2,60}/giu)) {
-    const p = pathMatch[0]?.toLowerCase()
+    const p = pathMatch[0].toLowerCase()
     if (p) keys.add(`path:${p}`)
   }
   return [...keys].slice(0, 24)

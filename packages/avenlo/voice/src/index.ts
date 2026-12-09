@@ -25,7 +25,7 @@ import {
 import type { VoiceProvider } from './provider/types.js'
 import { AliyunVoiceProvider } from './aliyun/client.js'
 import { createAliyunAsr } from './aliyun/asr.js'
-import { executeLiveCommand } from './command.js'
+import { executeLiveCommand, LIVE_COMMAND_DESCRIPTION } from './command.js'
 import { isCompanionSilent, renderCompanionContext, renderMemoryContext, renderRecentConversationContext } from './companion-context.js'
 import { LiveCallRegistry } from './controller.js'
 import { BOOT_MARKER, PLUGIN_NAME } from './ids.js'
@@ -199,16 +199,14 @@ export function apply(ctx: Context, config: Config = {}): void {
       const assembly = await next()
       if (isSubagentAssembleContext(context)) return assembly
       if (assembly.sections.some(section => section.name === VOICE_SPOKEN_SECTION_NAME)) return assembly
+      const section = {
+        name: VOICE_SPOKEN_SECTION_NAME,
+        interpolate: false,
+        text: VOICE_SPOKEN_SYSTEM_SECTION,
+      }
       return {
         ...assembly,
-        sections: [
-          ...assembly.sections,
-          {
-            name: VOICE_SPOKEN_SECTION_NAME,
-            interpolate: false,
-            text: VOICE_SPOKEN_SYSTEM_SECTION,
-          },
-        ],
+        sections: [...assembly.sections, section],
       }
     })
   })
@@ -1124,8 +1122,8 @@ export function apply(ctx: Context, config: Config = {}): void {
   })
   ctx.effect(() => ctx.commands.register({
     name: 'live',
-    description: 'start or inspect realtime voice in this session',
-    input: { hint: '[help]' },
+    description: LIVE_COMMAND_DESCRIPTION,
+    input: { hint: '[帮助]' },
     handler: executeLiveCommand,
   }), 'avenlo-voice: /live')
   ctx.logger.debug(BOOT_MARKER)

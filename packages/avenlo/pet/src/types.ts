@@ -25,7 +25,14 @@ import type { MessageId } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { PetBubbleAction, PetBubbleCapsule } from './desktop.ts'
 import type { PetOrganizeUserRules } from './file-organizer-rules.ts'
+import type { ProspectiveIntentItem } from './prospective-intents.ts'
 import type { PetWorkView } from './work.ts'
+
+/** 搭子首页「今日简报」聚合条目：保留跨源去重前瞻元数据及一键完成所需原始主键。 */
+export interface DailyBriefingItem extends ProspectiveIntentItem {
+  readonly rawId?: string
+  readonly updatedAt?: number
+}
 
 export { TODO_TEXT_MAX } from './todo-constraints.ts'
 

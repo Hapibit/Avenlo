@@ -8,7 +8,7 @@ import type { MessageId } from '@deepseek-ai/dsh-llm/brand'
 import type { Branded } from '@deepseek-ai/dsh-brand'
 import type {} from '@deepseek-ai/dsh-session/types'
 // Type-only: the Workspace registry's archive-admission family map this plugin merges `schedule` into.
-import type {} from '@deepseek-ai/dsh-workspace/types'
+import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 
 /** Stable globally unique reminder identity. */
 export type ScheduleId = Branded<'ScheduleId'>
@@ -215,6 +215,8 @@ export type ScheduleCatalogEntry = ScheduleRecord & {
   readonly sessionId: SessionId
   /** Inactive reminders remain visible but never schedule another delivery. */
   readonly status: 'active' | 'inactive'
+  /** True when the task was manually paused and can be resumed. */
+  readonly paused?: boolean
   /** Most recent durably acknowledged inbox delivery, when available. */
   readonly lastDelivery?: ScheduleDeliveryReceipt
 }
@@ -385,6 +387,57 @@ export interface ScheduleCreateRequest {
   /** Five-field cron expression evaluated in an explicit IANA zone. */
   cron?: CronInput
 }
+
+/** Reminder creation request accepted over the Remote management channel. */
+export interface ScheduleRemoteCreateRequest extends ScheduleCreateRequest {
+  /** Existing Session to bind to; when omitted, a new Session is created. */
+  readonly sessionId?: SessionId
+  /** Workspace joined by the newly created Session when `sessionId` is omitted. */
+  readonly workspaceId?: WorkspaceId
+  /** Directory owned by the newly created Session when neither `sessionId` nor `workspaceId` is supplied. */
+  readonly cwd?: string
+}
+
+/** Result of creating one durable reminder over the Remote management channel. */
+export type ScheduleRemoteCreateResult =
+  | { readonly created: true; readonly entry: ScheduleCatalogEntry }
+  | { readonly created: false; readonly code: ScheduleToolError['code']; readonly message: string }
+
+/** Pause or resume request identifying one task within its original Session binding. */
+export interface ScheduleStatusChangeRequest extends ScheduleDeleteRequest {}
+
+/** Outcome of pausing or resuming one task. */
+export type ScheduleStatusChangeResult =
+  | {
+    readonly id: ScheduleId
+    readonly updated: true
+    readonly status: 'active' | 'inactive'
+    readonly paused: boolean
+    readonly record: ScheduleRecord
+  }
+  | {
+    readonly id: ScheduleId
+    readonly updated: false
+    readonly code: 'schedule_not_found' | 'schedule_ended' | 'not_future' | 'subagent_session'
+    readonly message?: string
+  }
+
+/** Immediate test-run request identifying one task within its original Session binding. */
+export interface ScheduleRunNowRequest extends ScheduleDeleteRequest {}
+
+/** Outcome of delivering one immediate test run without altering the task's schedule cadence. */
+export type ScheduleRunNowResult =
+  | {
+    readonly id: ScheduleId
+    readonly ran: true
+    readonly delivery: ScheduleDeliveryReceipt
+  }
+  | {
+    readonly id: ScheduleId
+    readonly ran: false
+    readonly code: 'schedule_not_found' | 'subagent_session' | 'session_unavailable' | 'delivery_failed'
+    readonly message?: string
+  }
 
 /** Session-scoped task list, without Agent activation. */
 export interface ScheduleListRequest {

@@ -17,6 +17,7 @@ import type {
 import type { Context as PiContext, ImageContent, Message as PiMessage, SystemMessage, TextContent, Tool as PiTool } from '@earendil-works/pi-ai'
 import { toPiAssistant } from './replay.ts'
 import { requestImageDimensions } from '@deepseek-ai/dsh-attachment'
+import { canonicalizePlainObject, encodeImageBase64Cached, isPlainObject } from './canonical.ts'
 import { DEFAULT_REQUEST_IMAGE_MAX_BYTES, DEFAULT_REQUEST_IMAGE_PIXEL_BUDGET } from './config.ts'
 
 /** Join the text blocks of a harness message. */
@@ -83,7 +84,7 @@ function userContent(
         })
         content.push({
           type: 'image',
-          data: Buffer.from(version.data).toString('base64'),
+          data: encodeImageBase64Cached(version.data),
           mimeType: version.mediaType,
         })
         break
@@ -129,7 +130,11 @@ async function prepareRequestImages(
 
 /** Convert a projected declaration without its harness-owned activation marker. */
 function piTool(tool: NonNullable<GenerateOptions['tools']>[number]): PiTool {
-  return { name: tool.name, description: tool.description, parameters: tool.parameters }
+  return {
+    name: tool.name,
+    description: tool.description,
+    parameters: isPlainObject(tool.parameters) ? canonicalizePlainObject(tool.parameters) : tool.parameters,
+  }
 }
 
 function toolsOf(options: GenerateOptions): PiTool[] | undefined {

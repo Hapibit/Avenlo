@@ -90,8 +90,16 @@ function commandFromModel(input: ModelCommand): Exclude<LifeCommand, { kind: 'se
     schedule: ['kind', 'wakeHour', 'sleepHour', 'note', 'blocks'],
     dayplan: ['kind', 'date', 'title', 'mood', 'items', 'dayType', 'hint'],
   }
-  if (!Object.hasOwn(allowed, input.kind) || Object.keys(input).some(key => !allowed[input.kind].includes(key))) {
-    throw new Error('companion life: invalid command fields')
+  if (!Object.hasOwn(allowed, input.kind)) {
+    throw new Error(
+      `companion life: invalid command fields (unsupported kind "${String(input.kind)}"; allowed kinds: ${Object.keys(allowed).join(', ')})`,
+    )
+  }
+  const unexpected = Object.keys(input).filter(key => !allowed[input.kind].includes(key))
+  if (unexpected.length > 0) {
+    throw new Error(
+      `companion life: invalid command fields (unexpected for kind "${input.kind}": ${unexpected.join(', ')}; allowed: ${allowed[input.kind].join(', ')})`,
+    )
   }
   switch (input.kind) {
     case 'diary': return { kind: input.kind, date: required(input.date, 'date'), text: required(input.text, 'text'), ...input.moodLabel === undefined ? {} : { moodLabel: input.moodLabel } }
@@ -283,8 +291,15 @@ export function registerLifestyleTools(
       }
     },
   })
-  const removeLife = owner.tools.register(life)
+  const deferral = owner.get('avenloToolDeferral')
+  const registerOne = (definition: typeof life | typeof body): () => void => deferral !== undefined
+    ? deferral.registerAgentTool(agent, definition, {
+      category: 'companion',
+      keywords: ['搭子', '生活', '日记', '复盘', '承诺', '作息', '日程', '身体', 'companion', 'life', 'body', 'schedule'],
+    })
+    : owner.tools.register(definition)
+  const removeLife = registerOne(life)
   let removeBody: () => void
-  try { removeBody = owner.tools.register(body) } catch (error) { removeLife(); throw error }
+  try { removeBody = registerOne(body) } catch (error) { removeLife(); throw error }
   return () => { removeBody(); removeLife() }
 }

@@ -18,16 +18,20 @@ export {
 } from './win32-ps-capture.ts'
 export type { ParsedPowerShellScreenshot } from './win32-ps-capture.ts'
 export {
+  ALLOWED_UIA_PATTERNS,
   assertWindowScopedHotkeyAllowed,
   buildPowerShellUiTreeQuery,
   isPlainObject,
   mapImageCoordsToScreen,
+  MAX_UI_IDENTIFIER_CODEPOINTS,
   MAX_UI_TREE_DEPTH,
   MAX_UI_TREE_ELEMENTS,
   MAX_UI_TREE_VISITED,
   normalizeHotkeyVirtualKeys,
   normalizeSinglePressKey,
   normalizeWindowsSendKey,
+  parsePowerShellFocusProbeJson,
   parsePowerShellUiTreeJson,
+  scrubUiSecretValue,
   UI_TREE_TIMEOUT_MS,
 } from './win32-ps-input.ts'

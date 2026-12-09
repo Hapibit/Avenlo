@@ -136,6 +136,7 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
   })
   const loadSeqRef = useRef(0)
 
+  const [omniVoiceNotice, setOmniVoiceNotice] = useState('')
   const [omniVoiceError, setOmniVoiceError] = useState('')
   const [omniVoiceToRemove, setOmniVoiceToRemove] = useState<CustomVoiceEntry>()
   const [ttsVoiceToRemove, setTtsVoiceToRemove] = useState<CustomVoiceEntry>()
@@ -846,8 +847,8 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
     const seq = ++transportModeSeqRef.current
     const fallback = currentSettings.transportMode ?? transportMode
     setTransportMode(next)
-    setProviderNotice('')
-    setProviderError('')
+    setOmniVoiceNotice('')
+    setOmniVoiceError('')
     try {
       const saved = await providerSettingsRequest({
         method: 'PUT',
@@ -857,11 +858,11 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
       if (signal?.aborted || seq !== transportModeSeqRef.current) return
       providerSettingsRef.current = saved
       setProviderSettings(saved)
-      setProviderNotice(props.t('settings.connection.saved'))
+      setOmniVoiceNotice(props.t('settings.connection.saved'))
     } catch (error) {
       if (signal?.aborted || seq !== transportModeSeqRef.current) return
       setTransportMode(fallback)
-      setProviderError(formatSettingsError(error))
+      setOmniVoiceError(formatSettingsError(error))
     }
   }
 
@@ -873,8 +874,8 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
     const fallback = currentSettings.voiceId
     voiceIdRef.current = next
     setVoiceId(next)
-    setProviderNotice('')
-    setProviderError('')
+    setOmniVoiceNotice('')
+    setOmniVoiceError('')
     try {
       const saved = await providerSettingsRequest({
         method: 'PUT',
@@ -884,12 +885,12 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
       if (signal?.aborted || seq !== voiceSelectSeqRef.current) return
       providerSettingsRef.current = saved
       setProviderSettings(saved)
-      setProviderNotice(props.t('settings.connection.saved'))
+      setOmniVoiceNotice(props.t('settings.connection.saved'))
     } catch (error) {
       if (signal?.aborted || seq !== voiceSelectSeqRef.current) return
       voiceIdRef.current = fallback
       setVoiceId(fallback)
-      setProviderError(formatSettingsError(error))
+      setOmniVoiceError(formatSettingsError(error))
     }
   }
 
@@ -1138,6 +1139,7 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
         const clearsTtsSelection = removed !== undefined && ttsVoiceIdRef.current === removed
         setError('')
         if (kind === 'tts') setTtsNotice('')
+        else setOmniVoiceNotice('')
         const saved = await providerSettingsRequest({
           method: 'PUT',
           headers: { 'content-type': 'application/json' },
@@ -1171,6 +1173,7 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
           }
         }
         if (kind === 'tts') setTtsNotice(props.t(removed === undefined ? 'settings.tts.customRenamed' : 'settings.tts.customDeleted'))
+        else setOmniVoiceNotice(props.t('settings.connection.saved'))
       } catch (error) {
         if (signal?.aborted) return
         if (removed === undefined && pendingVoiceOpsRef.current === 1) {
@@ -1278,87 +1281,92 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
             <div className={css.connectionNotice} role="status">{providerSettings.migrationWarning}</div>
           )}
 
-          <LiveTtsVoiceSection
-            t={props.t}
-            loading={initialLoading}
-            disabled={controlsDisabled}
-            needsApiKey={aliyunNeedsApiKey}
-            builtinWhaleTtsBound={providerSettings?.builtinWhaleTtsBound === true}
-            builtinWhaleTtsState={providerSettings?.builtinWhaleTtsState}
-            onJumpToConnection={focusApiKeyInput}
-            defaultTtsVoice={defaultTtsVoice}
-            effectiveTtsVoice={effectiveTtsVoice}
-            ttsVoiceId={ttsVoiceId}
-            speechRate={speechRate}
-            clearingCache={clearingCache}
-            ttsCustomVoices={ttsCustomVoices}
-            ttsStatuses={ttsStatuses}
-            refreshingVoiceId={refreshingVoiceId}
-            ttsVoiceToRemove={ttsVoiceToRemove}
-            deletingVoiceIds={deletingVoiceIds}
-            ttsNotice={ttsNotice}
-            ttsError={ttsError}
-            onSelectTtsVoice={(next) => { void onSelectTtsVoice(next) }}
-            onSelectSpeechRate={(next) => { void onSelectSpeechRate(next) }}
-            onClearVoiceCache={() => { void onClearVoiceCache() }}
-            onRefreshTtsVoice={(id) => { void onRefreshTtsVoice(id) }}
-            onRenameCustomVoice={renameCustomVoice}
-            onSaveCustomVoiceRename={(id) => { void saveCustomVoices('tts', { rename: id }) }}
-            onRequestRemoveTtsVoice={setTtsVoiceToRemove}
-            onCancelRemoveTtsVoice={() => { setTtsVoiceToRemove(undefined) }}
-            onConfirmRemoveTtsVoice={(id) => {
-              setTtsVoiceToRemove(undefined)
-              void saveCustomVoices('tts', { remove: id })
-            }}
-            studioDrawer={(
-              <LiveTtsStudioDrawer
+          {provider !== 'openai-compatible' && (
+            <>
+              <LiveTtsVoiceSection
                 t={props.t}
-                voiceName={voiceName}
-                designAudioRef={designAudioRef}
-                onVoiceNameChange={onVoiceNameChange}
-                getUnmountSignal={() => unmountAbortRef.current?.signal}
-                onSubmitEnrollment={submitVoiceEnrollment}
-                onRecoverVoiceId={onRecoverVoiceId}
+                loading={initialLoading}
+                disabled={controlsDisabled}
+                needsApiKey={aliyunNeedsApiKey}
+                builtinWhaleTtsBound={providerSettings?.builtinWhaleTtsBound === true}
+                builtinWhaleTtsState={providerSettings?.builtinWhaleTtsState}
+                onJumpToConnection={focusApiKeyInput}
+                defaultTtsVoice={defaultTtsVoice}
+                effectiveTtsVoice={effectiveTtsVoice}
+                ttsVoiceId={ttsVoiceId}
+                speechRate={speechRate}
+                clearingCache={clearingCache}
+                ttsCustomVoices={ttsCustomVoices}
+                ttsStatuses={ttsStatuses}
+                refreshingVoiceId={refreshingVoiceId}
+                ttsVoiceToRemove={ttsVoiceToRemove}
+                deletingVoiceIds={deletingVoiceIds}
+                ttsNotice={ttsNotice}
+                ttsError={ttsError}
+                onSelectTtsVoice={(next) => { void onSelectTtsVoice(next) }}
+                onSelectSpeechRate={(next) => { void onSelectSpeechRate(next) }}
+                onClearVoiceCache={() => { void onClearVoiceCache() }}
+                onRefreshTtsVoice={(id) => { void onRefreshTtsVoice(id) }}
+                onRenameCustomVoice={renameCustomVoice}
+                onSaveCustomVoiceRename={(id) => { void saveCustomVoices('tts', { rename: id }) }}
+                onRequestRemoveTtsVoice={setTtsVoiceToRemove}
+                onCancelRemoveTtsVoice={() => { setTtsVoiceToRemove(undefined) }}
+                onConfirmRemoveTtsVoice={(id) => {
+                  setTtsVoiceToRemove(undefined)
+                  void saveCustomVoices('tts', { remove: id })
+                }}
+                studioDrawer={(
+                  <LiveTtsStudioDrawer
+                    t={props.t}
+                    voiceName={voiceName}
+                    designAudioRef={designAudioRef}
+                    onVoiceNameChange={onVoiceNameChange}
+                    getUnmountSignal={() => unmountAbortRef.current?.signal}
+                    onSubmitEnrollment={submitVoiceEnrollment}
+                    onRecoverVoiceId={onRecoverVoiceId}
+                  />
+                )}
               />
-            )}
-          />
 
-          <LiveOmniVoiceSection
-            t={props.t}
-            loading={initialLoading}
-            transportMode={transportMode}
-            disabled={controlsDisabled}
-            voiceId={voiceId}
-            omniCustomVoices={omniCustomVoices}
-            omniVoiceError={omniVoiceError}
-            omniVoiceToRemove={omniVoiceToRemove}
-            deletingVoiceIds={deletingVoiceIds}
-            onSelectVoice={(next) => { void onSelectVoice(next) }}
-            onRenameCustomVoice={renameCustomVoice}
-            onSaveCustomVoiceRename={(id) => { void saveCustomVoices('omni', { rename: id }) }}
-            onRequestRemoveCustomVoice={setOmniVoiceToRemove}
-            onCancelRemoveCustomVoice={() => { setOmniVoiceToRemove(undefined) }}
-            onConfirmRemoveCustomVoice={(id) => {
-              setOmniVoiceToRemove(undefined)
-              void saveCustomVoices('omni', { remove: id })
-            }}
-            transportControl={(
-              <LiveTransportModeControl
+              <LiveOmniVoiceSection
                 t={props.t}
+                loading={initialLoading}
                 transportMode={transportMode}
                 disabled={controlsDisabled}
-                onSelectTransportMode={(next) => { void onSelectTransportMode(next) }}
+                voiceId={voiceId}
+                omniCustomVoices={omniCustomVoices}
+                omniVoiceNotice={omniVoiceNotice}
+                omniVoiceError={omniVoiceError}
+                omniVoiceToRemove={omniVoiceToRemove}
+                deletingVoiceIds={deletingVoiceIds}
+                onSelectVoice={(next) => { void onSelectVoice(next) }}
+                onRenameCustomVoice={renameCustomVoice}
+                onSaveCustomVoiceRename={(id) => { void saveCustomVoices('omni', { rename: id }) }}
+                onRequestRemoveCustomVoice={setOmniVoiceToRemove}
+                onCancelRemoveCustomVoice={() => { setOmniVoiceToRemove(undefined) }}
+                onConfirmRemoveCustomVoice={(id) => {
+                  setOmniVoiceToRemove(undefined)
+                  void saveCustomVoices('omni', { remove: id })
+                }}
+                transportControl={(
+                  <LiveTransportModeControl
+                    t={props.t}
+                    transportMode={transportMode}
+                    disabled={controlsDisabled}
+                    onSelectTransportMode={(next) => { void onSelectTransportMode(next) }}
+                  />
+                )}
+                cloneDrawer={(
+                  <LiveOmniCloneDrawer
+                    t={props.t}
+                    selectedCustom={selectedCustom}
+                    getUnmountSignal={() => unmountAbortRef.current?.signal}
+                    onSubmitEnrollment={submitVoiceEnrollment}
+                  />
+                )}
               />
-            )}
-            cloneDrawer={(
-              <LiveOmniCloneDrawer
-                t={props.t}
-                selectedCustom={selectedCustom}
-                getUnmountSignal={() => unmountAbortRef.current?.signal}
-                onSubmitEnrollment={submitVoiceEnrollment}
-              />
-            )}
-          />
+            </>
+          )}
 
           <LiveSettingsConnectionSection
             t={props.t}

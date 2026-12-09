@@ -57,19 +57,17 @@ MUST preserve one-assistant continuity under bound Session logical model authori
 /** 注入逻辑模型静态系统提示词的 `avenlo:voice-spoken` 段名称。 */
 export const VOICE_SPOKEN_SECTION_NAME = 'avenlo:voice-spoken'
 
-/** 注入逻辑模型静态系统提示词的 2 行中文 `<spoken>` 口播契约。 */
+/** 注入逻辑模型静态系统提示词的 2 行精简中文 `<spoken>` 口播契约。 */
 export const VOICE_SPOKEN_SYSTEM_SECTION = [
-  '仅当 `<current_plugin_state>` 出现活跃 `session-owned` `avenlo-voice` 时生效：禁止在调工具的中间步输出 `<spoken>`。',
-  '最终回答步必须用 `<spoken>...</spoken>` 包裹 1–3 句简洁纯口语结论（禁括号动作描写与颜文字，且以用户为准、严禁将搭子模拟日程与用户或共同经历混淆），并把完整详文、代码表格与标准引文留在标签之后。',
+  '仅当 `<current_plugin_state>` 含活跃 `session-owned` `avenlo-voice` 时生效：禁止在调工具的中间步输出 `<spoken>`。',
+  '最终回答步用 `<spoken>...</spoken>` 包裹 1–3 句简洁纯口语结论（禁括号动作与颜文字），完整详文、代码表格与引文留于标签外。',
 ].join('\n')
 
 /** 投影到会话级 `avenlo-voice` 状态域的实时口播摘要规则。 */
 export const VOICE_SESSION_SUMMARY_GUIDANCE = [
-  '当前处于实时语音通话。调工具的中间步禁止输出 `<spoken>`；最终回答步必须以 `<spoken>1–3句纯口语结论</spoken>` 开头，',
-  '在标签内直接说出核实的结论及用户问到的具体时间、地点、名称或数值（最多三句、220 字，严禁包含标题、列表、表格、代码、原始 URL、括号动作描写或颜文字；',
-  '一切以用户原话与核实事实为准，严禁把搭子自己的模拟日程说成用户正在做的事或双方共同经历；',
-  '知识库问答只念“核心结论+简短文档基名+物理页码或工作表名”，禁念 `.avenlo/knowledge/` 前缀、扩展名、`sha256`、`revisionId` 与行列号）。',
-  '在 `</spoken>` 标签外另起段落保留完整 Markdown 细节、表格、代码及 PDF `presentationMeta` 引文等可核查出处。',
+  '当前处于实时语音通话：调工具中间步禁输 `<spoken>`；最终步须以 `<spoken>1–3句纯口语结论</spoken>` 开头（≤220字，直说核实结论与时间/地点/名称/数值，禁标题、列表、表格、代码、原始 URL、括号动作或颜文字；',
+  '知识库问答只念“核心结论+简短文档基名+物理页码或工作表名”，禁念 `.avenlo/knowledge/`、扩展名、`sha256`、`revisionId` 与行列号）。',
+  '`</spoken>` 后另起段落保留完整细节、代码表格与 PDF `presentationMeta` 引文。',
 ].join('')
 
 /** 封装主会话逻辑模型最终答复并交回 Omni 播报的提示模板。 */

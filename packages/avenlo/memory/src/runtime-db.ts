@@ -17,10 +17,55 @@ import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { prepareBM25Tokens, type WeightedToken } from './bm25.ts'
 import { isProjectMemoryText, isStudyMemoryText } from './confirmation-policy.ts'
+import { memoryId } from './durable.ts'
 import { extractDeterministicSlotKey, extractEntityKeys } from './fsrs.ts'
 import { scopeKeyOf } from './ops-log.ts'
 import type { MemoryId, MemoryIndexEntry, MemoryRecord, MemoryTrustTier } from './types.ts'
+import { isRecordValidAtTime } from './validity.ts'
 import { VectorCache, type VectorCacheLike } from './vector-cache.ts'
+export { isRecordValidAtTime } from './validity.ts'
+
+/** 单次 2-hop 冲突传播标疑卡片最大返回上限，防止误伤雪崩。 */
+export const MAX_STALE_SUSPECT_CLOSURE = 32
+/** 2-hop 冲突传播与二分图扩展允许穿过的单实体最大邻接度（过滤超高频超级实体节点）。 */
+const MAX_STALE_PROPAGATION_ENTITY_DEGREE = 48
+
+/** `expandWithBipartitePPR` 可选双时态过滤选项：在游走前剪除未生效或已失效节点及其边。 */
+export interface BipartitePprTemporalFilter {
+  /** 可选记录级时态有效判定谓词；返回 `false` 的节点及其边将在游走前被剪除。 */
+  readonly isRecordValidAt?: (cardId: string) => boolean
+  /** 可选时态有效卡片 ID 集合；不在集合内的节点及其边将在游走前被剪除。 */
+  readonly validIds?: ReadonlySet<string>
+  /** 可选记录双时态映射，结合 `nowMs` 自动剪除 `validFrom > nowMs` 或 `validTo <= nowMs` 的节点。 */
+  readonly recordsById?: ReadonlyMap<string, Pick<MemoryRecord, 'validFrom' | 'validTo'>>
+  /** 可选双时态判定时刻（Unix 毫秒），默认 `Date.now()`。 */
+  readonly nowMs?: number
+}
+
+function readStringColumn(row: unknown, key: string): string | undefined {
+  if (typeof row !== 'object' || row === null) return undefined
+  const value: unknown = Reflect.get(row, key)
+  return typeof value === 'string' ? value : undefined
+}
+
+function isTechOrPortEntityKey(key: string): boolean {
+  return key.startsWith('tech:') || key.startsWith('port:')
+}
+
+function entityKeysForRecord(
+  row: Pick<MemoryRecord, 'text' | 'topic' | 'tags' | 'globs'>,
+): string[] {
+  return extractEntityKeys({
+    text: row.text,
+    ...(row.topic === undefined ? {} : { topic: row.topic }),
+    ...(row.tags === undefined ? {} : { tags: row.tags }),
+    ...(row.globs === undefined ? {} : { globs: row.globs }),
+  })
+}
+
+function isStaleSuspectTargetKind(kind: MemoryRecord['kind']): boolean {
+  return kind === 'pitfall' || kind === 'convention' || kind === 'experience'
+}
 
 export interface SubagentProposalRecord {
   readonly proposalId: string
@@ -834,19 +879,230 @@ export class MemoryRuntimeDb {
     }) ?? false
   }
 
-  /** 槽位切换 `oldText -> newText` 时，反查同作用域内提及旧实体但未提新实体的其他活跃卡片 ID。 */
-  findStaleSuspectCardIds(scopeKey: string, oldRecord: MemoryRecord, newRecord: MemoryRecord): MemoryId[] {
-    const oldKeys = new Set(extractEntityKeys({ text: oldRecord.text, ...(oldRecord.globs ? { globs: oldRecord.globs } : {}) }))
-    const newKeys = new Set(extractEntityKeys({ text: newRecord.text, ...(newRecord.globs ? { globs: newRecord.globs } : {}) }))
-    const retiredKeys = [...oldKeys].filter(k => !newKeys.has(k) && (k.startsWith('tech:') || k.startsWith('port:')))
+  /**
+   * 槽位或事实替换 `oldRecord -> newRecord` 时，执行有界 2-hop 因果闭包冲突传播扫描：
+   * 1. 1-hop 通过同作用域 `card_entity_refs` 定位直接提及退役实体（`tech:`/`port:`）的活跃卡；
+   * 2. 沿记录 `derivedFrom` 血缘及 2-hop 同作用域共享非超级实体（邻接 `<= 48`）追踪依赖的
+   *    `pitfall`/`convention`/`experience` 活跃卡；
+   * 3. 排除明确提及新实体的卡，去重并限制上限 `<= 32` 防误伤雪崩。
+   * @param scopeKey - 目标作用域规范键。
+   * @param oldRecord - 被取代的旧事实记录。
+   * @param newRecord - 新生效的替代事实记录。
+   * @param records - 当前文档记录快照（提供 `status`、`kind`、`derivedFrom` 与双时态边界）。
+   * @param options - 可选返回上限、最大实体邻接度与双时态判定时刻。
+   * @returns 去重且有界（`<= 32`）的受影响活跃卡片 ID 列表。
+   */
+  findTwoHopStaleSuspectCardIds(
+    scopeKey: string,
+    oldRecord: MemoryRecord,
+    newRecord: MemoryRecord,
+    records: readonly MemoryRecord[],
+    options?: {
+      readonly maxResults?: number
+      readonly maxEntityDegree?: number
+      readonly nowMs?: number
+    },
+  ): MemoryId[] {
+    const maxResults = Math.min(
+      MAX_STALE_SUSPECT_CLOSURE,
+      Math.max(1, Math.trunc(options?.maxResults ?? MAX_STALE_SUSPECT_CLOSURE)),
+    )
+    const maxEntityDegree = Math.min(
+      MAX_STALE_PROPAGATION_ENTITY_DEGREE,
+      Math.max(1, Math.trunc(options?.maxEntityDegree ?? MAX_STALE_PROPAGATION_ENTITY_DEGREE)),
+    )
+    const nowMs = options?.nowMs ?? Date.now()
+    const oldKeys = new Set(entityKeysForRecord(oldRecord))
+    const newKeys = new Set(entityKeysForRecord(newRecord))
+    const retiredKeys = [...oldKeys].filter(k => !newKeys.has(k) && isTechOrPortEntityKey(k))
     if (retiredKeys.length === 0) return []
+    const addedKeys = new Set([...newKeys].filter(k => !oldKeys.has(k) && isTechOrPortEntityKey(k)))
+
+    const activeById = new Map<string, MemoryRecord>()
+    const derivedChildren = new Map<string, MemoryRecord[]>()
+    for (const row of records) {
+      if (row.id === oldRecord.id || row.id === newRecord.id) continue
+      if (row.status !== 'active') continue
+      if (scopeKeyOf(row.scope) !== scopeKey) continue
+      if (!isRecordValidAtTime(row, nowMs)) continue
+      activeById.set(row.id, row)
+      for (const parentId of row.derivedFrom ?? []) {
+        const list = derivedChildren.get(parentId)
+        if (list === undefined) derivedChildren.set(parentId, [row])
+        else list.push(row)
+      }
+    }
+
+    const entityToCardIds = new Map<string, Set<string>>()
+    const cardToEntityKeys = new Map<string, Set<string>>()
+    const addEntityRef = (cardId: string, entityKey: string): void => {
+      let cards = entityToCardIds.get(entityKey)
+      if (cards === undefined) {
+        cards = new Set<string>()
+        entityToCardIds.set(entityKey, cards)
+      }
+      cards.add(cardId)
+      let keys = cardToEntityKeys.get(cardId)
+      if (keys === undefined) {
+        keys = new Set<string>()
+        cardToEntityKeys.set(cardId, keys)
+      }
+      keys.add(entityKey)
+    }
+
+    this.withDb('readonly', (_db, prepare) => {
+      const rows = prepare('SELECT card_id, entity_key FROM card_entity_refs WHERE scope_key = ?').all(scopeKey)
+      for (const row of rows) {
+        const cardId = readStringColumn(row, 'card_id')
+        const entityKey = readStringColumn(row, 'entity_key')
+        if (cardId !== undefined && entityKey !== undefined) {
+          addEntityRef(cardId, entityKey)
+        }
+      }
+    })
+
+    for (const row of activeById.values()) {
+      if (!cardToEntityKeys.has(row.id)) {
+        for (const ek of entityKeysForRecord(row)) {
+          addEntityRef(row.id, ek)
+        }
+      }
+    }
+
+    const mentionsNewEntityCache = new Map<string, boolean>()
+    const mentionsNewEntity = (cardId: string): boolean => {
+      if (addedKeys.size === 0) return false
+      const cached = mentionsNewEntityCache.get(cardId)
+      if (cached !== undefined) return cached
+      let matched = false
+      const indexedKeys = cardToEntityKeys.get(cardId)
+      if (indexedKeys !== undefined) {
+        for (const ek of indexedKeys) {
+          if (addedKeys.has(ek)) {
+            matched = true
+            break
+          }
+        }
+      }
+      if (!matched) {
+        const row = activeById.get(cardId)
+        if (row !== undefined) {
+          for (const ek of entityKeysForRecord(row)) {
+            if (addedKeys.has(ek)) {
+              matched = true
+              break
+            }
+          }
+        }
+      }
+      mentionsNewEntityCache.set(cardId, matched)
+      return matched
+    }
+
+    const suspects: MemoryId[] = []
+    const suspectSet = new Set<MemoryId>()
+    const hop1Seeds: MemoryId[] = []
+    const tryAdd = (row: MemoryRecord | undefined, isHop1: boolean): boolean => {
+      if (row === undefined) return false
+      if (suspectSet.has(row.id) || suspects.length >= maxResults) return false
+      if (!isStaleSuspectTargetKind(row.kind)) return false
+      if (mentionsNewEntity(row.id)) return false
+      suspectSet.add(row.id)
+      suspects.push(row.id)
+      if (isHop1) hop1Seeds.push(row.id)
+      return true
+    }
+
+    // 1-hop: 直接提及退役实体的同作用域活跃卡片
+    for (const rk of retiredKeys) {
+      const cardIds = entityToCardIds.get(rk)
+      if (cardIds === undefined) continue
+      for (const cid of cardIds) {
+        if (suspects.length >= maxResults) break
+        tryAdd(activeById.get(cid), true)
+      }
+    }
+
+    // 2-hop (血缘): 沿 derivedFrom 因果边从旧记录及 1-hop 标疑卡向下追踪最多 2 跳
+    const derivedQueue: { readonly id: string; readonly depth: number }[] = [
+      { id: oldRecord.id, depth: 0 },
+      ...hop1Seeds.map(id => ({ id, depth: 0 })),
+    ]
+    const visitedDerived = new Set<string>([oldRecord.id, ...hop1Seeds])
+    while (derivedQueue.length > 0 && suspects.length < maxResults) {
+      const current = derivedQueue.shift()
+      if (current === undefined || current.depth >= 2) continue
+      for (const child of derivedChildren.get(current.id) ?? []) {
+        if (suspects.length >= maxResults) break
+        if (visitedDerived.has(child.id)) continue
+        visitedDerived.add(child.id)
+        if (mentionsNewEntity(child.id)) continue
+        tryAdd(child, false)
+        derivedQueue.push({ id: child.id, depth: current.depth + 1 })
+      }
+    }
+
+    // 2-hop (同作用域共享非超级实体): 邻接度 <= 48 的非超级实体扩展至关联活跃卡片
+    const retiredKeySet = new Set(retiredKeys)
+    for (const seedId of hop1Seeds) {
+      if (suspects.length >= maxResults) break
+      const seedEntities = cardToEntityKeys.get(seedId)
+      if (seedEntities === undefined) continue
+      for (const ek of seedEntities) {
+        if (suspects.length >= maxResults) break
+        if (retiredKeySet.has(ek) || addedKeys.has(ek) || ek.startsWith('slot:')) continue
+        const neighbors = entityToCardIds.get(ek)
+        if (neighbors === undefined || neighbors.size === 0 || neighbors.size > maxEntityDegree) continue
+        for (const neighborId of neighbors) {
+          if (suspects.length >= maxResults) break
+          if (neighborId === seedId) continue
+          tryAdd(activeById.get(neighborId), false)
+        }
+      }
+    }
+
+    return suspects
+  }
+
+  /**
+   * 槽位切换 `oldText -> newText` 时，反查同作用域内提及旧实体但未提新实体的其他活跃卡片 ID；
+   * 传入 `records` 时自动启用完整 2-hop 因果闭包（`derivedFrom` + 同作用域非超级实体邻接），结果有界 `<= 32`。
+   * @param scopeKey - 目标作用域规范键。
+   * @param oldRecord - 被取代的旧事实记录。
+   * @param newRecord - 新生效的替代事实记录。
+   * @param records - 可选文档记录列表；提供时启用 2-hop 因果闭包。
+   * @returns 去重且有界（`<= 32`）的受影响卡片 ID 列表。
+   */
+  findStaleSuspectCardIds(
+    scopeKey: string,
+    oldRecord: MemoryRecord,
+    newRecord: MemoryRecord,
+    records?: readonly MemoryRecord[],
+  ): MemoryId[] {
+    if (records !== undefined) {
+      return this.findTwoHopStaleSuspectCardIds(scopeKey, oldRecord, newRecord, records)
+    }
+    const oldKeys = new Set(entityKeysForRecord(oldRecord))
+    const newKeys = new Set(entityKeysForRecord(newRecord))
+    const retiredKeys = [...oldKeys].filter(k => !newKeys.has(k) && isTechOrPortEntityKey(k))
+    if (retiredKeys.length === 0) return []
+    const addedKeys = [...newKeys].filter(k => !oldKeys.has(k) && isTechOrPortEntityKey(k))
     return this.withDb('readonly', (_db, prepare) => {
-      const suspects = new Set<MemoryId>()
       const stmt = prepare('SELECT card_id FROM card_entity_refs WHERE scope_key = ? AND entity_key = ?')
+      const exempted = new Set<string>()
+      for (const nk of addedKeys) {
+        for (const row of stmt.all(scopeKey, nk)) {
+          const cid = readStringColumn(row, 'card_id')
+          if (cid !== undefined) exempted.add(cid)
+        }
+      }
+      const suspects = new Set<MemoryId>()
       for (const rk of retiredKeys) {
-        for (const row of stmt.all(scopeKey, rk) as { card_id: string }[]) {
-          if (row.card_id !== oldRecord.id && row.card_id !== newRecord.id) {
-            suspects.add(row.card_id as MemoryId)
+        for (const row of stmt.all(scopeKey, rk)) {
+          if (suspects.size >= MAX_STALE_SUSPECT_CLOSURE) break
+          const cid = readStringColumn(row, 'card_id')
+          if (cid !== undefined && cid !== oldRecord.id && cid !== newRecord.id && !exempted.has(cid)) {
+            suspects.add(memoryId(cid))
           }
         }
       }
@@ -854,34 +1110,66 @@ export class MemoryRuntimeDb {
     }) ?? []
   }
 
-  /** 在当前可见候选范围内执行有界 2-hop 二分图 PPR 扩展召回（零重复 SQLite 打开）。 */
+  /**
+   * 在当前可见候选范围内执行双时态过滤后的有界 2-hop 二分图 PPR 扩展召回（零重复 SQLite 打开）。
+   * 传入 `temporalFilter` 时，游走前剪除未生效（`validFrom > nowMs`）或已失效（`validTo <= nowMs`）节点及其边，
+   * 防止失效历史事实在 1-hop 或 2-hop 桥接中污染扩展结果。
+   * @param seedCardWeights - 初排种子卡片权重映射。
+   * @param visibleIds - 当前会话/工作区可见卡片 ID 集合。
+   * @param temporalFilter - 可选记录级双时态有效谓词或结构化时态过滤配置。
+   * @returns 节点到 PPR 扩展分数的映射。
+   */
   expandWithBipartitePPR(
     seedCardWeights: ReadonlyMap<string, number>,
     visibleIds: ReadonlySet<string>,
+    temporalFilter?: ((cardId: string) => boolean) | BipartitePprTemporalFilter,
   ): Map<string, number> {
     if (seedCardWeights.size === 0 || visibleIds.size === 0) return new Map()
     if (this.graphCache === undefined) {
       const loaded = this.withDb('readonly', (_db, prepare) => {
         const cardToEntities = new Map<string, string[]>()
         const entityToCards = new Map<string, string[]>()
-        const rows = prepare('SELECT card_id, eid FROM card_entity_edges').all() as { card_id: string; eid: string }[]
+        const rows = prepare('SELECT card_id, eid FROM card_entity_edges').all()
         for (const row of rows) {
-          let ents = cardToEntities.get(row.card_id)
-          if (ents === undefined) { ents = []; cardToEntities.set(row.card_id, ents) }
-          ents.push(row.eid)
-          let cards = entityToCards.get(row.eid)
-          if (cards === undefined) { cards = []; entityToCards.set(row.eid, cards) }
-          cards.push(row.card_id)
+          const cardId = readStringColumn(row, 'card_id')
+          const eid = readStringColumn(row, 'eid')
+          if (cardId === undefined || eid === undefined) continue
+          let ents = cardToEntities.get(cardId)
+          if (ents === undefined) { ents = []; cardToEntities.set(cardId, ents) }
+          ents.push(eid)
+          let cards = entityToCards.get(eid)
+          if (cards === undefined) { cards = []; entityToCards.set(eid, cards) }
+          cards.push(cardId)
         }
         return { cardToEntities, entityToCards }
       })
       if (loaded === undefined) return new Map()
       this.graphCache = loaded
     }
+    const nowMs = typeof temporalFilter === 'object' ? (temporalFilter.nowMs ?? Date.now()) : Date.now()
+    const isValidCard = (cardId: string): boolean => {
+      if (!visibleIds.has(cardId)) return false
+      if (temporalFilter === undefined) return true
+      if (typeof temporalFilter === 'function') return temporalFilter(cardId)
+      if (temporalFilter.validIds !== undefined && !temporalFilter.validIds.has(cardId)) return false
+      if (temporalFilter.isRecordValidAt !== undefined && !temporalFilter.isRecordValidAt(cardId)) return false
+      if (temporalFilter.recordsById !== undefined) {
+        const rec = temporalFilter.recordsById.get(cardId)
+        if (rec !== undefined && !isRecordValidAtTime(rec, nowMs)) return false
+      }
+      return true
+    }
+    const filteredSeedWeights = new Map<string, number>()
+    for (const [cardId, weight] of seedCardWeights.entries()) {
+      if (isValidCard(cardId)) {
+        filteredSeedWeights.set(cardId, weight)
+      }
+    }
+    if (filteredSeedWeights.size === 0) return new Map()
     const visibleCardToEntities = new Map<string, string[]>()
     const visibleEntityToCards = new Map<string, string[]>()
     for (const [cardId, ents] of this.graphCache.cardToEntities.entries()) {
-      if (!visibleIds.has(cardId)) continue
+      if (!isValidCard(cardId)) continue
       visibleCardToEntities.set(cardId, ents)
       for (const eid of ents) {
         let cards = visibleEntityToCards.get(eid)
@@ -889,7 +1177,7 @@ export class MemoryRuntimeDb {
         cards.push(cardId)
       }
     }
-    return runBipartitePPR(seedCardWeights, visibleCardToEntities, visibleEntityToCards)
+    return runBipartitePPR(filteredSeedWeights, visibleCardToEntities, visibleEntityToCards)
   }
 
   /** 批量保存复合主键 `(card_id, model_fingerprint)` Float32 向量，并在同事务维护模型维度校验。 */
@@ -1036,7 +1324,8 @@ export class MemoryRuntimeDb {
   }
 
   loadModelIndexMap(): Map<string, { summary: string; aliases: string[]; tags: string[]; enrichedBy: 'heuristic' | 'llm'; revisionHash: string }> {
-    return this.tryLoadModelIndexMap(false) ?? new Map()
+    return this.tryLoadModelIndexMap(false)
+      ?? new Map<string, { summary: string; aliases: string[]; tags: string[]; enrichedBy: 'heuristic' | 'llm'; revisionHash: string }>()
   }
 
   /** 读取缓存的预分词结果（供 bm25.ts 加速）。 */

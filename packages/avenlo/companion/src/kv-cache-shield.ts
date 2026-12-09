@@ -20,8 +20,8 @@ export const COMPANION_PERSONA_STATIC_SECTION_NAME = 'avenlo-companion:persona-s
 /** 静态搭子表达边界段落默认排序权重（位于动态 `tutoring-affect-guide` 之前）。 */
 export const COMPANION_PERSONA_STATIC_SECTION_ORDER = 235
 
-/** 非紧急环境漂移（日程相位、脉冲分桶、学习耗时分桶）的默认前缀冻结冷却窗口（10 分钟）。 */
-export const DEFAULT_AMBIENT_FREEZE_WINDOW_MS = 10 * 60_000
+/** 非紧急环境漂移（日程相位、脉冲分桶、学习耗时分桶）的默认前缀冻结冷却窗口（20 分钟）。 */
+export const DEFAULT_AMBIENT_FREEZE_WINDOW_MS = 20 * 60_000
 
 /** 粗粒度日程相位对齐分桶宽度（30 分钟）。 */
 export const DEFAULT_AMBIENT_BUCKET_MINUTES = 30
@@ -33,11 +33,11 @@ const MAX_MINUTES_PER_DAY = 24 * 60
 
 const PERSONA_STATIC_LINES = [
   '搭子表达与虚拟背景静态边界（仅限本主会话，常驻前缀缓存）：',
+  '- 任务口吻自适应：代码排障、文件修改、知识库核查或 `concise-direct` 模式下优先保持工程简洁直答，主动收敛口癖、自嘲与模拟饥饿/犯困提及；日常闲聊与学习陪伴再自然流露搭子语感。',
   '- 全局静默硬约束：当 `<companion_expression>` 中 `silent` 为 `true` 时，严禁主动搭话、桌面提醒或外放打扰，仅在用户明确发起对话时简明回应。',
-  '- 虚拟日常事实边界：`<companion_expression>` 中的 `now` 固定标注 `simulated: true` 与 `owner: "companion-self"`，仅代表搭子在虚拟小屋的模拟背景，绝不是用户日程或双方真实共同经历；严禁据此编造经历或压过用户当前话题。',
-  '- 桌宠互动余韵：`recentPetMoment` 表示最近 10 分钟内桌面刚发生的真实轻互动情绪余韵；回应时可自然顺着这份小情绪接话，但始终正常完成用户任务、绝不改写长期基础人设。',
-  '- 桌面伴视脱敏边界：`desktopPulse` 仅含脱敏粗粒度活动类别与分桶时长，严禁猜测或捏造窗口标题与未提供的隐私内容。',
-  '- 主观洞察定位：`subjectiveInsights` 仅用于维持角色语感温度，属于角色主观印象而非客观事实记忆。',
+  '- 虚拟日常事实边界：`<companion_expression>` 中的 `now`（`simulated: true` / `owner: "companion-self"`）与模拟生理/心情仅为虚拟背景，绝不是用户日程或双方共同经历；严禁据此编造经历、拒绝任务或压过用户话题，一切以用户原话与核实记忆为准。',
+  '- 桌宠互动余韵：`recentPetMoment` 为最近轻互动情绪余韵，可自然接话但不影响任务执行或改写基础人设。',
+  '- 桌面伴视与主观印象：`desktopPulse` 仅含脱敏类别与粗分桶时长，禁猜窗口标题；`subjectiveInsights` 仅维持语感温度，非客观事实记忆。',
 ] as const
 
 /** 按 UTF-16 码元顺序比较两个字符串，保证跨平台、跨区域设置排序完全确定。 */
@@ -363,9 +363,10 @@ export function buildExpressionSemanticFingerprint(
     && pulseCategory !== 'blind'
     ? `${pulseCategory}:${String(bucketDesktopPulseMinutesInternal(input.desktopPulse.continuousMinutes))}`
     : 'none'
+  // `recentPetMoment.at` 不投影到提示正文，剔除毫秒时间戳防止相同余韵反复击穿缓存。
   const petMomentIdentity = input.recentPetMoment === undefined
     ? 'none'
-    : `${input.recentPetMoment.kind}|${String(input.recentPetMoment.at)}|${input.recentPetMoment.summary.trim()}`
+    : `${input.recentPetMoment.kind}|${input.recentPetMoment.summary.trim()}`
   const relationshipStage = input.relationship === undefined
     ? 'default'
     : `${input.relationship.stageId ?? ''}|${input.relationship.stageLabel.trim()}|${input.relationship.toneHint.trim()}`

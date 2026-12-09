@@ -24,6 +24,7 @@ import {
 import { registerExperienceTools } from './experience-tools.ts'
 import { registerMemoryTools } from './tools.ts'
 import { isPetEphemeralSession } from './cues.ts'
+import { computeAdoptedMemoryIds, inferRecallQueryDomain } from './retrieval-harness.ts'
 import { isStudyMemoryText } from './confirmation-policy.ts'
 import { needsSensitiveConfirmation } from './evolution.ts'
 import { resolveWorkspaceAnchors } from './memory-cards.ts'
@@ -32,6 +33,11 @@ import { enrichMemoryCardsWithModel, type ModelIndexRetryState } from './llm-ind
 import { memoryView } from './workspace.ts'
 import { createScopedMemoryRead } from './scoped-read.ts'
 import type { ScopedMemoryRead } from './scoped-read.ts'
+import {
+  computePedagogySuppressionKey,
+  parsePedagogyTransferCheckPayload,
+  type PedagogyTransferCheckInput,
+} from './pedagogy-bridge.ts'
 import {
   CODE_EXEC_EXFIL_TOOL_RE,
   EXTERNAL_TAINT_TOOL_RE,
@@ -59,6 +65,26 @@ import {
   type MemoryRecallStrategy,
   type MemoryRemoteEmbeddingSettings,
 } from './types.ts'
+
+interface OptionalPlanModeService {
+  isRestricted?(agent: Agent): boolean
+}
+
+interface OptionalAgentPresetsLookup {
+  serviceFor?(agent: Agent, name: 'planMode'): OptionalPlanModeService | undefined
+}
+
+function isAgentInReadOnlyPlanMode(ctx: Context, agent: Agent): boolean {
+  const presets = (
+    (agent.ctx as { get(name: string): unknown }).get('agentPresets')
+    ?? (ctx as { get(name: string): unknown }).get('agentPresets')
+  ) as OptionalAgentPresetsLookup | undefined
+  const fromPreset = typeof presets?.serviceFor === 'function' ? presets.serviceFor(agent, 'planMode') : undefined
+  const fromAgent = (agent.ctx as { get(name: string): unknown }).get('planMode') as OptionalPlanModeService | undefined
+  const fromCtx = (ctx as { get(name: string): unknown }).get('planMode') as OptionalPlanModeService | undefined
+  const plan = fromPreset ?? fromAgent ?? fromCtx
+  return typeof plan?.isRestricted === 'function' ? plan.isRestricted(agent) : false
+}
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -97,10 +123,19 @@ declare module '@deepseek-ai/cordis' {
      * @mode emit
      */
     'loader/volatile-update'(paths: readonly (readonly string[])[]): void
+    /**
+     * Read-only pedagogy transfer-check signal emitted by `avenlo-practice` when `'protected-core'`
+     * verification settles; consumed fail-closed to stage reviewable study drafts without mutating
+     * active memories directly.
+     * @param payload - Read-only transfer-check settlement event.
+     * @mode emit
+     */
+    'avenlo/pedagogy-transfer-check'(payload: PedagogyTransferCheckInput): void
   }
 }
 
 export type {
+  MemoryAttentionItem,
   MemoryBailianEmbeddingSettings,
   MemoryBailianModel,
   MemoryBailianRegion,
@@ -108,12 +143,18 @@ export type {
   MemoryConsolidateResult,
   MemoryConsolidateService,
   MemoryConsolidateTrigger,
+  MemoryContradictionPair,
   MemoryCue,
   MemoryCueKind,
   MemoryCueStatus,
   MemoryDigestService,
+  MemoryDreamHygieneResult,
+  MemoryDuplicateCluster,
   MemoryEmbeddingConfig,
   MemoryEmbeddingMode,
+  MemoryFlakyProcedureItem,
+  MemoryHealthGrade,
+  MemoryHealthReport,
   MemoryId,
   MemoryLimits,
   MemoryLocalEmbeddingSettings,
@@ -123,7 +164,10 @@ export type {
   MemoryRecallStrategy,
   MemoryRemoteEmbeddingSettings,
   MemoryRevertResult,
+  MemoryRotCandidate,
   MemorySource,
+  MemoryTopicBucketSummary,
+  ProceduralSkillSpec,
   RecentNoteInput,
   RecentWriter,
 } from './types.ts'
@@ -189,12 +233,22 @@ export {
   createRuntimeVectorCache,
   DEFAULT_RUNTIME_DB_IDLE_CLOSE_MS,
   getRuntimeDbPoolStats,
+  isRecordValidAtTime,
   MAX_OPEN_RUNTIME_DB_HANDLES,
+  MAX_STALE_SUSPECT_CLOSURE,
   MemoryRuntimeDb,
   runBipartitePPR,
 } from './runtime-db.ts'
-export type { RuntimeDbPoolStats } from './runtime-db.ts'
+export type { BipartitePprTemporalFilter, RuntimeDbPoolStats } from './runtime-db.ts'
+export {
+  computeMemRlProceduralMultiplier,
+  isProceduralSkillCandidate,
+  rerankProceduralCandidatesWithQValue,
+} from './store-recall.ts'
 export type { BM25CacheStats } from './store-recall.ts'
+export { distillProceduralSkill } from './experience.ts'
+export type { ExperienceCandidate } from './experience.ts'
+export { registerMemoryToolWithDeferral } from './tools.ts'
 export {
   isLiveNonSubagentRoot,
   isSubagentExternallyTainted,
@@ -202,6 +256,27 @@ export {
   renderSubagentWorkspaceSnapshot,
   resolveRootSessionId,
 } from './subagent-bridge.ts'
+export {
+  buildMemoryTopicDirectory,
+  MAX_INDEX_BUCKETS,
+  MIN_INDEX_BUDGET_BYTES,
+  MIN_OVERFLOW_FOR_INDEX,
+  renderMemoryIndexBlock,
+} from './memory-index-dir.ts'
+export { buildSafeMergeProposalText, inspectMemoryHealth } from './memory-health.ts'
+export type { InspectMemoryHealthParams } from './memory-health.ts'
+export {
+  hasEquivalentPendingMergeDraft,
+  MAX_DREAM_HYGIENE_DRAFTS_PER_RUN,
+  runDreamHygieneStaging,
+} from './dream-hygiene.ts'
+export type { DreamHygieneDraftSink, RunDreamHygieneStagingParams } from './dream-hygiene.ts'
+export {
+  computeAdoptedMemoryIds,
+  computeBayesianReliabilityMultiplier,
+  inferRecallQueryDomain,
+  resolveHarnessKnobsForDomain,
+} from './retrieval-harness.ts'
 
 const embeddingModeSchema = z.union([...MEMORY_EMBEDDING_MODES]).volatile()
 const localEmbeddingSchema = z.object({
@@ -322,9 +397,9 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   }
   const readBailianKey = () => readMemoryBailianKey(ctx.get('credentials'), process.env, readLaunchEnv)
   const getRecallStrategy = (): MemoryRecallStrategy => {
-    const raw = config.recallStrategy
-    const value = typeof raw === 'object' && raw !== null && 'get' in raw && typeof raw.get === 'function'
-      ? raw.get()
+    const raw: unknown = config.recallStrategy
+    const value: unknown = typeof raw === 'object' && raw !== null && 'get' in raw && typeof raw.get === 'function'
+      ? Reflect.apply(raw.get, raw, [])
       : raw
     return value === 'model-first' || value === 'embedding-only' || value === 'lexical' ? value : 'lexical'
   }
@@ -369,7 +444,9 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     maxRecentBytes: number
     frozenCoreText: string
     baselineCommitted: boolean
+    hasUntrackedHistoryRecall: boolean
     readonly deliveredCoreIds: Set<MemoryId>
+    readonly deliveredRecalledIds: Set<MemoryId>
     readonly truncatedCoreIds: Set<MemoryId>
     readonly deliveredSnippets: Map<MemoryId, string>
     readonly invalidatedKinds: Map<MemoryId, 'forget' | 'correct' | 'undo' | 'revert'>
@@ -482,47 +559,45 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     },
     (detail) => {
       if (!lifetime.signal.aborted) {
-        if (detail.kind === 'forget' || detail.kind === 'correct' || detail.kind === 'undo' || detail.kind === 'revert') {
-          const affectedSet = new Set<MemoryId>(detail.affectedIds ?? [])
-          for (const proj of subagentProjections.values()) {
-            for (const id of proj.projectedIds) {
-              if (affectedSet.has(id) || store.get(id) === undefined) {
-                proj.projectedIds.delete(id)
-                proj.invalidatedIds.add(id)
-                if (detail.kind === 'forget') proj.revokedByForget.add(id)
+        const affectedSet = new Set<MemoryId>(detail.affectedIds ?? [])
+        for (const proj of subagentProjections.values()) {
+          for (const id of proj.projectedIds) {
+            if (affectedSet.has(id) || store.get(id) === undefined) {
+              proj.projectedIds.delete(id)
+              proj.invalidatedIds.add(id)
+              if (detail.kind === 'forget') proj.revokedByForget.add(id)
+            }
+          }
+        }
+        for (const rootProj of rootCoreProjections.values()) {
+          for (const id of rootProj.deliveredCoreIds) {
+            if (affectedSet.has(id) || store.get(id) === undefined) {
+              const isUndoRestore = (detail.kind === 'undo' || detail.kind === 'revert')
+                && store.findActiveReplacement(id) !== undefined
+              if (affectedSet.has(id) || isUndoRestore || !rootProj.invalidatedKinds.has(id)) {
+                rootProj.invalidatedKinds.set(id, detail.kind)
               }
             }
           }
-          for (const rootProj of rootCoreProjections.values()) {
-            for (const id of rootProj.deliveredCoreIds) {
-              if (affectedSet.has(id) || store.get(id) === undefined) {
-                const isUndoRestore = (detail.kind === 'undo' || detail.kind === 'revert')
-                  && store.findActiveReplacement(id) !== undefined
-                if (affectedSet.has(id) || isUndoRestore || !rootProj.invalidatedKinds.has(id)) {
-                  rootProj.invalidatedKinds.set(id, detail.kind)
-                }
+        }
+        if (affectedSet.size > 0 && (detail.kind === 'correct' || detail.kind === 'forget')) {
+          const matchedRecalled = new Set<MemoryId>()
+          for (const hitSet of recentSearchHitsBySession.values()) {
+            for (const id of affectedSet) {
+              if (hitSet.has(id)) {
+                matchedRecalled.add(id)
+                hitSet.delete(id)
               }
             }
           }
-          if (affectedSet.size > 0 && (detail.kind === 'correct' || detail.kind === 'forget')) {
-            const matchedRecalled: MemoryId[] = []
-            for (const hitSet of recentSearchHitsBySession.values()) {
-              for (const id of affectedSet) {
-                if (hitSet.has(id)) {
-                  matchedRecalled.push(id)
-                  hitSet.delete(id)
-                }
-              }
-            }
-            for (const helpfulSet of turnHelpfulCandidates.values()) {
-              for (const id of affectedSet) helpfulSet.delete(id)
-            }
-            if (matchedRecalled.length > 0) {
-              store.recordRetrievalFeedback({
-                kind: detail.kind === 'forget' ? 'noise_dismissed' : 'correction_after_recall',
-                recordIds: matchedRecalled,
-              })
-            }
+          for (const helpfulSet of turnHelpfulCandidates.values()) {
+            for (const id of affectedSet) helpfulSet.delete(id)
+          }
+          if (matchedRecalled.size > 0) {
+            store.recordRetrievalFeedback({
+              kind: detail.kind === 'forget' ? 'noise_dismissed' : 'correction_after_recall',
+              recordIds: [...matchedRecalled],
+            })
           }
         }
         refreshDigest()
@@ -549,6 +624,9 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   )
   store.setRecallStrategyResolver(getRecallStrategy)
   syncRegisteredWorkspaceAnchors()
+  // 启动后异步增量补热既有活跃记忆的向量与 model-first 别名索引，消除冷启动检索退化。
+  scheduleVectorWarmup()
+  scheduleModelIndexWarmup()
   ctx.on('internal/config', function (this: Fiber, _raw, next) {
     const raw: unknown = next()
     if (this !== ctx.fiber) return raw
@@ -661,6 +739,16 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   })
   ctx.provide('avenloMemoryConsolidate', {
     hasUnconsolidatedCues: (sessionId?: string) => store.getCueStatus(sessionId).count > 0,
+    needsHygieneConsolidation: (sessionId?: string) => {
+      if (lifetime.signal.aborted) return false
+      const view = sessionId !== undefined && sessionId.trim().length > 0 && !sessionId.startsWith('avenlo-pet:')
+        ? memoryView(ctx, sessionId as SessionId)
+        : undefined
+      const pendingHygieneDrafts = store.drafts().filter(draft => draft.draftReason === 'dream-hygiene').length
+      if (pendingHygieneDrafts >= 3) return false
+      const health = store.inspectHealth(view)
+      return health.duplicates.length > 0
+    },
     consolidateDream: async (sessionId: string, dayOrSignal?: string | AbortSignal, signal?: AbortSignal) => {
       const dreamDay = typeof dayOrSignal === 'string' ? dayOrSignal : undefined
       const callerSignal = typeof dayOrSignal === 'object' ? dayOrSignal : signal
@@ -685,6 +773,19 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     listPendingPetSessionIds: () => store.listPendingPetSessionIds(),
   })
   new MemoryUiRemote(ctx, store, host, lifetime.signal, observe, getRecallStrategy)
+  const hasPriorHistoryRecallOnSurface = (session: Agent['session']): boolean => {
+    const surfaceMessages = session.deriveSurfaceMessages()
+    for (const entry of surfaceMessages) {
+      const kind: string = entry.message.source.kind
+      if (kind === name && entry.message.content.some(block => block.type === 'text' && block.text.includes('<recalled_memory>'))) {
+        return true
+      }
+      if (entry.message.role === 'tool' && entry.message.content.some(block => block.type === 'text' && block.text.includes('"records":'))) {
+        return true
+      }
+    }
+    return false
+  }
   const hasCommittedCoreOnSurface = (session: Agent['session'], coreText: string): boolean => {
     if (coreText.length === 0) return true
     const surfaceMessages = session.deriveSurfaceMessages()
@@ -718,13 +819,25 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       ) {
         pendingRootDeltaCommits.delete(agent.session.id)
         const snap = store.renderStableContextSnapshot(agent.session.id, visibleSeqs, view, maxRecentBytes)
+        const prevDeliveredRecalled = new Set<MemoryId>(existing?.deliveredRecalledIds ?? [])
+        if (existing !== undefined && existing.baselineCommitted) {
+          for (const id of existing.deliveredCoreIds) prevDeliveredRecalled.add(id)
+        }
+        const hasUntrackedHistoryRecall = existing === undefined
+          ? hasPriorHistoryRecallOnSurface(agent.session)
+          : (
+            existing.hasUntrackedHistoryRecall
+            || (existing.replaceGeneration !== replaceGeneration && hasPriorHistoryRecallOnSurface(agent.session))
+          )
         rootCoreProjections.set(agent.session.id, {
           replaceGeneration,
           workspaceId: workspaceKey,
           maxRecentBytes,
           frozenCoreText: snap.coreText,
           baselineCommitted: hasCommittedCoreOnSurface(agent.session, snap.coreText),
+          hasUntrackedHistoryRecall,
           deliveredCoreIds: new Set(snap.coreIds),
+          deliveredRecalledIds: prevDeliveredRecalled,
           truncatedCoreIds: new Set(),
           deliveredSnippets: new Map(snap.coreSnippets),
           invalidatedKinds: new Map(),
@@ -1010,13 +1123,14 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         : latestUserText
       const combinedSignal = AbortSignal.any([signal, lifetime.signal])
       const recentRecalled = await extractRecentlyRecalledTexts(agent, messages, combinedSignal)
-      const recallLimit = store.getRetrievalHarnessState().knobs.recommendedLimit
+      const recallDomain = inferRecallQueryDomain(recallQuery)
+      const recallLimit = store.getHarnessKnobs(recallDomain).recommendedLimit
       const nonTruncatedDelivered = new Set<MemoryId>()
       for (const id of effectiveDeliveredIds) {
         if (!effectiveTruncatedIds.has(id)) nonTruncatedDelivered.add(id)
       }
       const excludedIds = nonTruncatedDelivered.size === 0 ? undefined : nonTruncatedDelivered
-      recalled = await store.renderRecalledContextAsync(
+      const recalledOutcome = await store.renderRecalledContextAsyncDetailed(
         agent.session.id,
         visibleSeqs,
         recallQuery,
@@ -1028,10 +1142,29 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         recentRecalled.size === 0 ? undefined : recentRecalled,
         excludedIds,
       )
+      recalled = recalledOutcome.text
       if (recalled.length === 0) {
         lastZeroHitPreRecall.set(agent.session.id, { query: latestUserText, at: Date.now() })
       } else {
         lastZeroHitPreRecall.delete(agent.session.id)
+        if (recalledOutcome.ids.length > 0) {
+          if (rootProj !== undefined) {
+            for (const id of recalledOutcome.ids) rootProj.deliveredRecalledIds.add(id)
+          }
+          const hitSet = recentSearchHitsBySession.get(agent.session.id) ?? new Set<MemoryId>()
+          for (const id of recalledOutcome.ids) hitSet.add(id)
+          while (hitSet.size > 32) {
+            const oldest = hitSet.values().next()
+            if (oldest.done) break
+            hitSet.delete(oldest.value)
+          }
+          recentSearchHitsBySession.set(agent.session.id, hitSet)
+          if (!isAgentInReadOnlyPlanMode(ctx, agent)) {
+            const helpfulSet = turnHelpfulCandidates.get(agent.session.id) ?? new Set<MemoryId>()
+            for (const id of recalledOutcome.ids) helpfulSet.add(id)
+            turnHelpfulCandidates.set(agent.session.id, helpfulSet)
+          }
+        }
       }
       studyDue = (isStudyMemoryText(latestUserText) || /复习|复测|抽查|学习进度|薄弱|错题|测验|背诵/u.test(latestUserText))
         ? store.renderDueStudyContext(view, 3)
@@ -1076,6 +1209,62 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       candidate => candidate.session.id === sessionId && isLiveNonSubagentRoot(agents, candidate),
     )
   }
+  const stagedPedagogyDraftKeysBySession = new Map<SessionId, Set<string>>()
+  const pedagogyAbortBySession = new Map<SessionId, AbortController>()
+  ctx.on('avenlo/pedagogy-transfer-check', (rawPayload) => {
+    if (lifetime.signal.aborted) return
+    const parsed = parsePedagogyTransferCheckPayload(rawPayload)
+    if (parsed === undefined) return
+    const liveRoot = findLiveRootForSession(parsed.sessionId)
+    if (liveRoot === undefined) return
+    if (isAgentInReadOnlyPlanMode(ctx, liveRoot)) return
+    if (taintedSessions.has(parsed.sessionId)) return
+    let view: ReturnType<typeof memoryView>
+    try {
+      view = memoryView(ctx, parsed.sessionId)
+    } catch {
+      return
+    }
+    const suppressionKey = computePedagogySuppressionKey(parsed, view)
+    const sessionKeys = stagedPedagogyDraftKeysBySession.get(parsed.sessionId) ?? new Set<string>()
+    if (sessionKeys.has(suppressionKey)) return
+    sessionKeys.add(suppressionKey)
+    stagedPedagogyDraftKeysBySession.set(parsed.sessionId, sessionKeys)
+
+    let sessionAbort = pedagogyAbortBySession.get(parsed.sessionId)
+    if (sessionAbort === undefined || sessionAbort.signal.aborted) {
+      sessionAbort = new AbortController()
+      pedagogyAbortBySession.set(parsed.sessionId, sessionAbort)
+    }
+    const guardAbort = sessionAbort
+    const combinedSignal = AbortSignal.any([lifetime.signal, guardAbort.signal])
+    const guardErrorPrefix = 'memory: pedagogy staging aborted'
+    void store.stagePedagogyTransferDraft(
+      parsed,
+      view,
+      combinedSignal,
+      () => {
+        if (lifetime.signal.aborted || guardAbort.signal.aborted) {
+          throw new Error(`${guardErrorPrefix} (session closed)`)
+        }
+        const liveRootNow = findLiveRootForSession(parsed.sessionId)
+        if (liveRootNow === undefined || isAgentInReadOnlyPlanMode(ctx, liveRootNow) || taintedSessions.has(parsed.sessionId)) {
+          throw new Error(`${guardErrorPrefix} (live guard)`)
+        }
+      },
+    ).then((staged) => {
+      if (staged === undefined) {
+        sessionKeys.delete(suppressionKey)
+        return
+      }
+      if (!lifetime.signal.aborted) refreshDigest()
+    }, (error: unknown) => {
+      sessionKeys.delete(suppressionKey)
+      const isExpectedAbort = combinedSignal.aborted
+        || (error instanceof Error && error.message.startsWith(guardErrorPrefix))
+      if (!isExpectedAbort && !lifetime.signal.aborted) report(error)
+    })
+  }, { global: true })
   const hasRunningSiblingSubagents = (rootSessionId: SessionId, excludeAgent?: Agent): boolean => {
     const agents = ctx.get('agents')
     for (const [candidate, candidateProj] of subagentProjections.entries()) {
@@ -1145,14 +1334,14 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       return
     }
     if (
-      liveRoot.status !== 'idle'
-      || liveRoot.inbox.nextTurn.length + liveRoot.inbox.nextStep.length > 0
+      liveRoot.inbox.nextTurn.length + liveRoot.inbox.nextStep.length > 0
       || isCompanionSilent()
       || ctx.get('avenloVoicePresence')?.hasActiveCall() === true
     ) {
       retryOrDrop()
       return
     }
+    const isLifetimeAborted = (): boolean => lifetime.signal.aborted
     try {
       const result = await consolidateCues({
         ctx,
@@ -1170,7 +1359,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       clearCompactionConsolidation(sessionId)
     } catch (error) {
       clearCompactionConsolidation(sessionId)
-      if (!lifetime.signal.aborted) report(error)
+      if (!isLifetimeAborted()) report(error)
     }
   }
   ctx.on('session/created', (session) => {
@@ -1191,6 +1380,12 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     recentSearchHitsBySession.delete(session.id)
     turnHelpfulCandidates.delete(session.id)
     taintedSessions.delete(session.id)
+    stagedPedagogyDraftKeysBySession.delete(session.id)
+    const pedagogyAbort = pedagogyAbortBySession.get(session.id)
+    if (pedagogyAbort !== undefined) {
+      pedagogyAbort.abort(new Error('session disposed'))
+      pedagogyAbortBySession.delete(session.id)
+    }
     clearCompactionConsolidation(session.id)
   }, { global: true })
   ctx.on('session/event', (session, event) => {
@@ -1344,12 +1539,61 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         const helpfulIds = turnHelpfulCandidates.get(session.id)
         turnHelpfulCandidates.delete(session.id)
         if (helpfulIds !== undefined && helpfulIds.size > 0 && event.data.reason.kind === 'completed') {
-          store.recordRetrievalFeedback({
-            kind: 'hit_helpful',
-            recordIds: [...helpfulIds].slice(0, 5),
-          })
+          const candidateIds = [...helpfulIds].slice(0, 8)
+          // oxlint-disable-next-line typescript/no-deprecated -- Existing turn adoption scan; migration deferred.
+          const eventsSnap = liveRoot.session.snapshotEvents()
+          const turnNum = event.data.turn
+          const assistantParts: string[] = []
+          const toolArgParts: string[] = []
+          for (const ev of eventsSnap) {
+            if (ev.type === 'assistant/message' && ev.data.turn === turnNum) {
+              for (const blk of ev.data.message.content) {
+                if (blk.type === 'text' && blk.text.trim().length > 0) assistantParts.push(blk.text)
+                else if (blk.type === 'tool-call' && blk.arguments.length > 0) toolArgParts.push(blk.arguments)
+              }
+            } else if (ev.type === 'tool/call' && ev.data.turn === turnNum && ev.data.arguments.length > 0) {
+              toolArgParts.push(ev.data.arguments)
+            }
+          }
+          const assistantJoined = assistantParts.join('\n').trim()
+          const isSubstantiveTurn = assistantJoined.length >= 24 || toolArgParts.length > 0
+          const candidateRecords = candidateIds
+            .map(id => store.get(id))
+            .filter((row): row is NonNullable<typeof row> => row !== undefined)
+          if (candidateRecords.length > 0) {
+            const readOnly = isAgentInReadOnlyPlanMode(ctx, liveRoot)
+            const singleDomain = candidateRecords.every(r => r.domain !== undefined && r.domain === candidateRecords[0]?.domain)
+              ? candidateRecords[0]?.domain
+              : undefined
+            if (!isSubstantiveTurn) {
+              store.recordRetrievalFeedback({
+                kind: 'hit_helpful',
+                ...(singleDomain === undefined ? {} : { domain: singleDomain }),
+                recordIds: candidateRecords.map(r => r.id).slice(0, 5),
+              }, { readOnly })
+            } else {
+              const { adoptedIds, unadoptedIds } = computeAdoptedMemoryIds(assistantJoined, toolArgParts, candidateRecords)
+              if (adoptedIds.length > 0) {
+                store.recordRetrievalFeedback({
+                  kind: 'hit_helpful',
+                  ...(singleDomain === undefined ? {} : { domain: singleDomain }),
+                  recordIds: adoptedIds.slice(0, 5),
+                }, { readOnly })
+              }
+              if (unadoptedIds.length > 0) {
+                store.recordRetrievalFeedback({
+                  kind: 'hit_unadopted',
+                  ...(singleDomain === undefined ? {} : { domain: singleDomain }),
+                  recordIds: unadoptedIds.slice(0, 5),
+                }, { readOnly })
+              }
+            }
+          }
         }
         void store.pruneRecent().catch(report)
+        // 回合结束回到空闲后自动续跑此前被 turn/start 抢占的后台索引与向量补热。
+        scheduleVectorWarmup()
+        scheduleModelIndexWarmup()
         if (pendingCompactionConsolidations.has(session.id)) {
           pendingCompactionConsolidations.set(session.id, { attempts: 0 })
           scheduleCompactionConsolidation(session.id)
@@ -1401,6 +1645,12 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           getRecallStrategy,
           readBailianKey,
           onSearchExecuted: ({ sessionId, hitCount, readOnly, domain, recordIds }) => {
+            if (recordIds.length > 0) {
+              const proj = rootCoreProjections.get(sessionId)
+              if (proj !== undefined) {
+                for (const id of recordIds) proj.deliveredRecalledIds.add(id)
+              }
+            }
             if (readOnly) return
             if (hitCount > 0) {
               const hitSet = recentSearchHitsBySession.get(sessionId) ?? new Set<MemoryId>()
@@ -1443,11 +1693,15 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         )
         const seededProjectedIds = new Set<MemoryId>()
         let inheritedPrivacy = false
-        if ((agent.session?.inheritedEventCount ?? 0) > 0) {
+        if (agent.session.inheritedEventCount > 0) {
           try {
             const rootView = memoryView(ctx, rootSessionId)
             const rootApproved = store.listApproved(rootView)
-            for (const row of rootApproved) {
+            const rootProj = rootCoreProjections.get(rootSessionId)
+            const relevantRows = rootProj?.baselineCommitted === true && !rootProj.hasUntrackedHistoryRecall
+              ? rootApproved.filter(row => rootProj.deliveredCoreIds.has(row.id) || rootProj.deliveredRecalledIds.has(row.id))
+              : rootApproved
+            for (const row of relevantRows) {
               seededProjectedIds.add(row.id)
               if ((row.domain ?? 'daily') === 'daily' || needsSensitiveConfirmation(row.text, row.source.detail)) {
                 inheritedPrivacy = true
@@ -1501,6 +1755,11 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     recentSearchHitsBySession.clear()
     turnHelpfulCandidates.clear()
     trustedRelayMsgIds.clear()
+    stagedPedagogyDraftKeysBySession.clear()
+    for (const ctrl of pedagogyAbortBySession.values()) {
+      ctrl.abort(new Error('memory plugin disposed'))
+    }
+    pedagogyAbortBySession.clear()
     await store.flushDirtyUsageStats().catch(() => {})
     await store.idle()
     store.close()

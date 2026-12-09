@@ -18,6 +18,7 @@ import type {
   MemorySessionSource,
   MemorySource,
   MemoryTrustTier,
+  ProceduralSkillSpec,
   RecentNote,
 } from './types.ts'
 import {
@@ -172,9 +173,37 @@ function boundedStringList(value: unknown, maxItems: number, maxItemBytes: numbe
   }
   return out
 }
+/**
+ * 严格校验并规范化程序性技能卡（steps 1–8 条，pitfallCues 最多 6 条，outcome 严格枚举）。
+ * @param value - 来自提案或持久 JSON 的待校验技能对象。
+ * @returns 校验通过的有界 {@link ProceduralSkillSpec} 副本。
+ */
+export function parseProceduralSkillSpec(value: unknown): ProceduralSkillSpec {
+  const raw = object(value)
+  const goal = boundedString(raw.goal, 256).trim()
+  if (goal.length === 0) throw new Error('memory: invalid proceduralSkill.goal')
+  const applicability = raw.applicability === undefined ? undefined : boundedString(raw.applicability, 256).trim()
+  if (raw.applicability !== undefined && applicability === '') {
+    throw new Error('memory: invalid proceduralSkill.applicability')
+  }
+  const steps = boundedStringList(raw.steps, 8, 256)
+  if (steps.length === 0) throw new Error('memory: proceduralSkill.steps must contain 1–8 items')
+  const pitfallCues = raw.pitfallCues === undefined ? undefined : boundedStringList(raw.pitfallCues, 6, 256)
+  const outcome = raw.outcome
+  if (outcome !== 'success' && outcome !== 'failure_recovery') {
+    throw new Error('memory: invalid proceduralSkill.outcome')
+  }
+  return {
+    goal,
+    ...(applicability === undefined ? {} : { applicability }),
+    steps,
+    ...(pitfallCues === undefined || pitfallCues.length === 0 ? {} : { pitfallCues }),
+    outcome,
+  }
+}
 const VALID_DRAFT_REASONS = new Set([
   'sensitive', 'conflict', 'scope-upgrade', 'unverified-paraphrase', 'cautious',
-  'concurrent-conflict', 'subagent-proposal', 'oscillation-frozen', 'tool-derived',
+  'concurrent-conflict', 'subagent-proposal', 'oscillation-frozen', 'tool-derived', 'dream-hygiene',
 ])
 function draft(value: unknown): MemoryDraft {
   const raw = object(value)
@@ -204,6 +233,7 @@ function draft(value: unknown): MemoryDraft {
     ...raw.bodyRef === undefined ? {} : { bodyRef: boundedString(raw.bodyRef, 256) },
     ...raw.bodySha256 === undefined ? {} : { bodySha256: boundedString(raw.bodySha256, 64) },
     ...raw.fsrs === undefined ? {} : { fsrs: fsrsState(raw.fsrs) },
+    ...raw.proceduralSkill === undefined ? {} : { proceduralSkill: parseProceduralSkillSpec(raw.proceduralSkill) },
     ...draftReason === undefined ? {} : { draftReason },
     ...raw.effectClosureHash === undefined ? {} : { effectClosureHash: boundedString(raw.effectClosureHash, 64) },
     ...raw.conflictPeerIds === undefined ? {} : { conflictPeerIds: ids(raw.conflictPeerIds) },
@@ -258,6 +288,7 @@ function note(value: unknown): RecentNote {
   return {
     id: string(raw.id), at: string(raw.at), text: boundedString(raw.text, 4096), source: sessionSource(raw.source), sharing,
     shadowedSeqs: sequences(raw.shadowedSeqs),
+    ...raw.workspaceId === undefined ? {} : { workspaceId: string(raw.workspaceId) },
     ...raw.memoryIds === undefined ? {} : { memoryIds: ids(raw.memoryIds) },
   }
 }

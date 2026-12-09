@@ -132,7 +132,8 @@ export function LiveChip({ sessionId, liveOf, t }: LiveChipBaseProps): React.JSX
           data-error={error === undefined ? undefined : ''}
           aria-pressed={active}
           aria-label={label}
-          aria-keyshortcuts={active ? 'Space Escape' : undefined}
+          title={label}
+          aria-keyshortcuts={active ? 'Escape' : undefined}
           onClick={() => { void (active ? live.stop() : startCall(live)) }}
         >
           {active ? <CallOrb phase={state.phase} energy={state.phase === 'speaking' ? state.outputLevel : state.inputLevel} /> : <IdleGlyph />}
@@ -154,7 +155,9 @@ export function LiveChip({ sessionId, liveOf, t }: LiveChipBaseProps): React.JSX
           <button
             type="button"
             className={css.callAction}
+            data-live-voice-mute={sessionId}
             aria-label={muteLabel}
+            title={muteLabel}
             aria-pressed={state.muted}
             onClick={() => { live.toggleMute() }}
           >
@@ -168,6 +171,7 @@ export function LiveChip({ sessionId, liveOf, t }: LiveChipBaseProps): React.JSX
             type="button"
             className={css.callAction}
             aria-label={t('action.interrupt')}
+            title={t('action.interrupt')}
             onClick={() => { live.interrupt() }}
           >
             <svg viewBox="0 0 20 20" width="16" height="16" fill="currentColor" aria-hidden="true">

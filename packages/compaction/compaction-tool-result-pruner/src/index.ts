@@ -22,6 +22,8 @@ import {
   resolveAgedPruneOptions,
   resolveConfig,
   resolveDuplicatePruneOptions,
+  resolveStaleReadPruneOptions,
+  utf16IndexForCodePointOffset,
 } from './config.ts'
 import type {
   AgedPruneOptions,
@@ -29,6 +31,7 @@ import type {
   PrunedEntry,
   PruneResult,
   ResolvedConfig,
+  StaleReadPruneOptions,
   ToolResultPruneConfig,
 } from './types.ts'
 
@@ -41,6 +44,9 @@ export {
   resolveAgedPruneOptions,
   resolveConfig,
   resolveDuplicatePruneOptions,
+  resolveStaleReadPruneOptions,
+  STALE_READ_PRUNE_DEFAULTS,
+  utf16IndexForCodePointOffset,
 } from './config.ts'
 export type {
   AgedPruneOptions,
@@ -50,6 +56,8 @@ export type {
   ResolvedAgedPruneOptions,
   ResolvedConfig,
   ResolvedDuplicatePruneOptions,
+  ResolvedStaleReadPruneOptions,
+  StaleReadPruneOptions,
   ToolResultPruneConfig,
 } from './types.ts'
 
@@ -73,8 +81,58 @@ interface DuplicateCandidate {
   readonly charsBefore: number
 }
 
+interface ResolvedToolCall {
+  name: string
+  args: Record<string, unknown>
+  hasNonEmptyArgs: boolean
+}
+
+interface LineRange {
+  readonly start: number
+  readonly end: number
+}
+
+interface StaleReadEntry {
+  readonly surfaceIdx: number
+  readonly seq: SessionSeq
+  readonly event: SessionEvent<'tool/result'>
+  readonly original: ToolResultMessage
+  readonly displayPath: string
+  readonly normalizedPath: string
+  readonly charsBefore: number
+  readonly range: LineRange | undefined
+  readonly isIntactWitness: boolean
+}
+
+interface StaleReadReplacement {
+  readonly read: StaleReadEntry
+  readonly noticeText: string
+}
+
 const DUPLICATE_NOTICE_PREFIX = '[Duplicate output of '
 const DUPLICATE_NOTICE_SUFFIX = ' chars) omitted — identical content appears verbatim later in this conversation]'
+
+const STALE_READ_NOTICE_PREFIX = '[Stale file read of '
+const STALE_READ_SUPERSEDED_SUFFIX = ' chars) omitted — superseded by a newer covering read later in this conversation]'
+const STALE_READ_MODIFIED_SUFFIX = ' chars) omitted — file was modified later in this conversation]'
+
+const FILE_READ_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'read',
+  'read_file',
+  'avenlo_graph_read',
+])
+
+const PARTIAL_GRAPH_READ_RE = /"(?:summaryOnly|truncated)"\s*:\s*true/u
+
+const FILE_MUTATION_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'edit',
+  'write',
+  'edit_file',
+  'write_file',
+  'str_replace_editor',
+  'avenlo_graph_write',
+  'avenlo_graph_patch',
+])
 
 function formatDuplicateNotice(toolName: string, charsBefore: number): string {
   return `${DUPLICATE_NOTICE_PREFIX}${toolName} (${charsBefore}${DUPLICATE_NOTICE_SUFFIX}`
@@ -88,6 +146,263 @@ function isDuplicateOmissionNotice(text: string): boolean {
   const openParen = inner.lastIndexOf(' (')
   if (openParen <= 0) return false
   return /^[1-9]\d*$/.test(inner.slice(openParen + 2))
+}
+
+function formatStaleReadNotice(
+  displayPath: string,
+  charsBefore: number,
+  reason: 'superseded' | 'modified',
+): string {
+  const suffix = reason === 'superseded'
+    ? STALE_READ_SUPERSEDED_SUFFIX
+    : STALE_READ_MODIFIED_SUFFIX
+  return `${STALE_READ_NOTICE_PREFIX}${displayPath} (${charsBefore}${suffix}`
+}
+
+/**
+ * Determine whether `text` is an omission notice previously emitted by
+ * {@link ToolResultPruner.foldSupersededFileReads}.
+ * @param text - tool-result text to inspect.
+ * @returns `true` when `text` matches a stale-read omission notice.
+ */
+export function isStaleReadOmissionNotice(text: string): boolean {
+  if (!text.startsWith(STALE_READ_NOTICE_PREFIX)) return false
+  let suffixLength = 0
+  if (text.endsWith(STALE_READ_SUPERSEDED_SUFFIX)) {
+    suffixLength = STALE_READ_SUPERSEDED_SUFFIX.length
+  } else if (text.endsWith(STALE_READ_MODIFIED_SUFFIX)) {
+    suffixLength = STALE_READ_MODIFIED_SUFFIX.length
+  } else {
+    return false
+  }
+  const inner = text.slice(STALE_READ_NOTICE_PREFIX.length, text.length - suffixLength)
+  const openParen = inner.lastIndexOf(' (')
+  if (openParen <= 0) return false
+  return /^[1-9]\d*$/.test(inner.slice(openParen + 2))
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function trimNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+function parsePositiveInt(value: unknown): number | undefined {
+  if (typeof value === 'number') {
+    return Number.isInteger(value) && value >= 1 ? value : undefined
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (/^[1-9]\d*$/.test(trimmed)) {
+      const parsed = Number(trimmed)
+      return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : undefined
+    }
+  }
+  return undefined
+}
+
+function parseToolArguments(raw: string): Record<string, unknown> {
+  const trimmed = raw.trim()
+  if (trimmed.length === 0 || trimmed === '{}') return {}
+  try {
+    const parsed: unknown = JSON.parse(trimmed)
+    return isPlainRecord(parsed) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function recordToolCall(
+  map: Map<string, ResolvedToolCall>,
+  callId: string,
+  name: string,
+  rawArgs: string,
+): void {
+  const parsedArgs = parseToolArguments(rawArgs)
+  const hasNonEmptyArgs = Object.keys(parsedArgs).length > 0
+  const existing = map.get(callId)
+  if (existing === undefined) {
+    if (name.length > 0 || hasNonEmptyArgs) {
+      map.set(callId, { name, args: parsedArgs, hasNonEmptyArgs })
+    }
+    return
+  }
+  if (existing.name.length === 0 && name.length > 0) {
+    existing.name = name
+  }
+  if (!existing.hasNonEmptyArgs && hasNonEmptyArgs) {
+    existing.args = parsedArgs
+    existing.hasNonEmptyArgs = true
+  }
+}
+
+function normalizeFilePath(rawPath: string): string {
+  let normalized = rawPath.trim()
+  if (normalized.length === 0) return ''
+  normalized = normalized.replace(/\\/g, '/')
+  if (normalized.startsWith('//') && !normalized.startsWith('///')) {
+    normalized = `//${normalized.slice(2).replace(/\/{2,}/g, '/')}`
+  } else {
+    normalized = normalized.replace(/\/{2,}/g, '/')
+  }
+  while (normalized.startsWith('./') && normalized.length > 2) {
+    normalized = normalized.slice(2)
+  }
+  while (normalized.includes('/./')) {
+    normalized = normalized.replace(/\/\.\//g, '/')
+  }
+  if (/^[A-Z]:\//.test(normalized)) {
+    normalized = normalized.charAt(0).toLowerCase() + normalized.slice(1)
+  }
+  if (
+    normalized.length > 1
+    && normalized.endsWith('/')
+    && normalized !== '//'
+    && !/^[a-z]:\/$/.test(normalized)
+  ) {
+    normalized = normalized.slice(0, -1)
+  }
+  return normalized
+}
+
+function extractFilePath(
+  meta: unknown,
+  text: string,
+  args: Record<string, unknown>,
+): { readonly displayPath: string; readonly normalizedPath: string } | undefined {
+  const metaPath = isPlainRecord(meta) ? trimNonEmptyString(meta['path']) : undefined
+  const tagMatch = /^\s*<path>([^<\r\n]+)<\/path>/.exec(text)
+  const tagPath = tagMatch === null ? undefined : trimNonEmptyString(tagMatch[1])
+  const argPath = trimNonEmptyString(args['file_path'])
+    ?? trimNonEmptyString(args['path'])
+    ?? trimNonEmptyString(args['filePath'])
+
+  const rawPath = metaPath ?? tagPath ?? argPath
+  if (rawPath === undefined) return undefined
+  const normalizedPath = normalizeFilePath(rawPath)
+  if (normalizedPath.length === 0) return undefined
+  return { displayPath: rawPath, normalizedPath }
+}
+
+function hasTruncationFooter(text: string): boolean {
+  let trimmed = text.trimEnd()
+  if (trimmed.endsWith('</content>')) {
+    trimmed = trimmed.slice(0, -'</content>'.length).trimEnd()
+  }
+  if (trimmed.length === 0) return false
+  const tailWindow = trimmed.length > 512 ? trimmed.slice(trimmed.length - 512) : trimmed
+  const lines = tailWindow.split(/\r?\n/).filter(line => line.trim().length > 0)
+  const footerSample = lines.slice(-2).join('\n')
+  return /\boutput capped\b|\btruncated\b/i.test(footerSample)
+}
+
+function extractReadLineRange(
+  meta: unknown,
+  text: string,
+  args: Record<string, unknown>,
+): LineRange | undefined {
+  // Priority A: structured tool-fs read meta (`offset`, `totalLines`, `lines`).
+  if (isPlainRecord(meta)) {
+    const offset = meta['offset']
+    const totalLines = meta['totalLines']
+    const lines = meta['lines']
+    if (
+      typeof offset === 'number'
+      && Number.isInteger(offset)
+      && offset >= 1
+      && typeof totalLines === 'number'
+      && Number.isInteger(totalLines)
+      && totalLines >= 0
+      && Array.isArray(lines)
+    ) {
+      let valid = true
+      let firstLine: number | undefined
+      let lastLine: number | undefined
+      let previous = offset - 1
+      for (const item of lines) {
+        if (!isPlainRecord(item)) {
+          valid = false
+          break
+        }
+        const lineNumber = item['number']
+        if (
+          typeof lineNumber !== 'number'
+          || !Number.isInteger(lineNumber)
+          || lineNumber < 1
+          || lineNumber <= previous
+          || lineNumber > totalLines
+        ) {
+          valid = false
+          break
+        }
+        if (firstLine === undefined) firstLine = lineNumber
+        lastLine = lineNumber
+        previous = lineNumber
+      }
+      if (valid) {
+        if (firstLine !== undefined && lastLine !== undefined) {
+          return { start: firstLine, end: lastLine }
+        }
+        return undefined
+      }
+    }
+  }
+
+  // Priority B: tool-fs read-render footer in concatenated text.
+  const cappedMatch = /(?:^|\r?\n)\(Output capped\. Showing lines (\d+)-(\d+)\.[^\r\n]*\)\s*(?:<\/content>\s*)?$/.exec(text)
+  if (cappedMatch !== null) {
+    const start = parsePositiveInt(cappedMatch[1])
+    const end = parsePositiveInt(cappedMatch[2])
+    if (start !== undefined && end !== undefined && end >= start) {
+      return { start, end }
+    }
+    return undefined
+  }
+
+  const showingMatch = /(?:^|\r?\n)\(Showing lines (\d+)-(\d+) of (\d+)\.[^\r\n]*\)\s*(?:<\/content>\s*)?$/.exec(text)
+  if (showingMatch !== null) {
+    const start = parsePositiveInt(showingMatch[1])
+    const end = parsePositiveInt(showingMatch[2])
+    if (start !== undefined && end !== undefined && end >= start) {
+      return { start, end }
+    }
+    return undefined
+  }
+
+  const eofMatch = /(?:^|\r?\n)\(End of file - total (\d+) lines\)\s*(?:<\/content>\s*)?$/.exec(text)
+  if (eofMatch !== null) {
+    const total = parsePositiveInt(eofMatch[1])
+    if (total === undefined) return undefined
+    const start = parsePositiveInt(args['offset']) ?? 1
+    return start <= total ? { start, end: total } : undefined
+  }
+
+  // Priority C: fallback when neither structured meta nor read-render footer is present.
+  if (text.includes(PRUNE_MARKER) || hasTruncationFooter(text)) {
+    return undefined
+  }
+  const rawStart = args['offset'] ?? args['start_line'] ?? args['startLine']
+  const start = rawStart === undefined ? 1 : parsePositiveInt(rawStart)
+  if (start === undefined) return undefined
+
+  const rawEnd = args['end_line'] ?? args['endLine']
+  if (rawEnd !== undefined) {
+    const explicitEnd = parsePositiveInt(rawEnd)
+    if (explicitEnd === undefined || explicitEnd < start) return undefined
+    return { start, end: explicitEnd }
+  }
+
+  const rawLimit = args['limit']
+  if (rawLimit !== undefined) {
+    const explicitLimit = parsePositiveInt(rawLimit)
+    if (explicitLimit === undefined) return undefined
+    return { start, end: start + explicitLimit - 1 }
+  }
+  return { start, end: Number.POSITIVE_INFINITY }
 }
 
 /** Explicit whitelist of user-authored / user-scheduled turn origins that open a user turn. */
@@ -180,62 +495,70 @@ export class ToolResultPruner extends Service {
   pruneAgedToolResults(session: Session, options: AgedPruneOptions = {}): PruneResult {
     const aged = resolveAgedPruneOptions(options)
     const surfaceNodes = [...session.surface.nodes]
-    const userTurnStartIndices: number[] = []
-    const fallbackTurnStartIndices: number[] = []
-    let lastFallbackTurn: number | undefined
-
-    for (let idx = 0; idx < surfaceNodes.length; idx += 1) {
-      const seq = surfaceNodes[idx]
-      /* v8 ignore next -- index bounded by surfaceNodes.length. */
-      if (seq === undefined) continue
-      // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-      const event = session.eventAt(seq)
-      /* v8 ignore next -- surface seqs are validated contiguous log references. */
-      if (event === undefined) continue
-      if (event.type === 'user/message') {
-        const source: { readonly kind: string } = event.data.source
-        if (USER_TURN_SOURCE_KINDS.has(source.kind)) {
-          userTurnStartIndices.push(idx)
-        }
-      } else if (event.type === 'assistant/message' || event.type === 'tool/result') {
-        if (event.data.turn !== lastFallbackTurn) {
-          lastFallbackTurn = event.data.turn
-          fallbackTurnStartIndices.push(idx)
-        }
-      }
-    }
-
-    const turnStartIndices = userTurnStartIndices.length > 0
-      ? userTurnStartIndices
-      : fallbackTurnStartIndices
-
-    let protectedFromIdx: number
-    if (aged.protectRecentUserTurns === 0) {
-      protectedFromIdx = surfaceNodes.length
-    } else if (turnStartIndices.length < aged.protectRecentUserTurns) {
+    const protectedFromIdx = this._computeProtectedTurnBoundary(
+      session,
+      surfaceNodes,
+      aged.protectRecentUserTurns,
+    )
+    if (protectedFromIdx === 0) {
       return { pruned: [], charsRemoved: 0 }
-    } else {
-      const boundaryIdx = turnStartIndices[turnStartIndices.length - aged.protectRecentUserTurns]
-      /* v8 ignore next -- length guard above guarantees an in-bounds index. */
-      if (boundaryIdx === undefined) return { pruned: [], charsRemoved: 0 }
-      protectedFromIdx = boundaryIdx
     }
 
-    const candidates: SnapshotCandidate[] = []
+    const normalCandidates: SnapshotCandidate[] = []
+    const errorCandidates: SnapshotCandidate[] = []
     for (let idx = 0; idx < protectedFromIdx; idx += 1) {
       const seq = surfaceNodes[idx]
       /* v8 ignore next -- index bounded by protectedFromIdx <= surfaceNodes.length. */
       if (seq === undefined) continue
       // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
       const event = session.eventAt(seq)
-      if (event?.type === 'tool/result') candidates.push({ seq, event })
+      if (event?.type !== 'tool/result') continue
+      if (event.data.message.isError === true || event.data.error !== undefined) {
+        errorCandidates.push({ seq, event })
+      } else {
+        normalCandidates.push({ seq, event })
+      }
     }
 
-    return this._pruneCandidates(session, candidates, {
+    const normalBudget: ResolvedConfig = {
       thresholdChars: aged.agedThresholdChars,
       headChars: aged.agedHeadChars,
       tailChars: aged.agedTailChars,
-    })
+    }
+    if (errorCandidates.length === 0) {
+      return this._pruneCandidates(session, normalCandidates, normalBudget)
+    }
+
+    // Error-preserving observation masking (JetBrains "The Complexity Trap" mitigation):
+    // compiler diagnostics, assertion failures, and stack traces concentrate at the tail
+    // of error tool outputs, so aged errors receive a tail-heavy preservation budget.
+    const markerChars = codePointLength(PRUNE_MARKER)
+    const errorBudget: ResolvedConfig = aged.agedThresholdChars >= 1024
+      ? {
+        thresholdChars: Math.max(aged.agedThresholdChars, 3072),
+        headChars: Math.min(aged.agedHeadChars, 512),
+        tailChars: Math.min(
+          Math.max(aged.agedThresholdChars, 3072) - Math.min(aged.agedHeadChars, 512) - markerChars,
+          Math.max(aged.agedTailChars * 3, 1536),
+        ),
+      }
+      : {
+        thresholdChars: aged.agedThresholdChars,
+        headChars: Math.min(aged.agedHeadChars, aged.agedTailChars),
+        tailChars: Math.max(aged.agedHeadChars, aged.agedTailChars),
+      }
+
+    const normalSeqs = new Set(normalCandidates.map(c => c.seq))
+    const mergedCandidates = [...normalCandidates, ...errorCandidates].sort((a, b) => a.seq - b.seq)
+    const pruned: PrunedEntry[] = []
+    let charsRemoved = 0
+    for (const candidate of mergedCandidates) {
+      const budget = normalSeqs.has(candidate.seq) ? normalBudget : errorBudget
+      const step = this._pruneCandidates(session, [candidate], budget)
+      for (const entry of step.pruned) pruned.push(entry)
+      charsRemoved += step.charsRemoved
+    }
+    return { pruned, charsRemoved }
   }
 
   /**
@@ -322,7 +645,7 @@ export class ToolResultPruner extends Service {
       for (const block of derived.content) {
         concatenated += block.text
       }
-      if (isDuplicateOmissionNotice(concatenated)) continue
+      if (isDuplicateOmissionNotice(concatenated) || isStaleReadOmissionNotice(concatenated)) continue
 
       const charsBefore = this.measureContent(derived.content)
       if (charsBefore < resolved.minDuplicateChars) continue
@@ -386,6 +709,274 @@ export class ToolResultPruner extends Service {
     return { pruned, charsRemoved }
   }
 
+  /**
+   * Fold obsolete file reads on the current surface when either:
+   * 1. A newer intact verbatim read of the same canonical path covers the
+   *    earlier read's entire line interval; or
+   * 2. A newer successful file mutation (`edit`, `write`, `edit_file`,
+   *    `write_file`, `str_replace_editor`) of the same canonical path occurred
+   *    before the protected recent user turns boundary.
+   *
+   * Replacements use the replay-safe `compaction/prune` shadow-price +
+   * `surfaceOp: replace` protocol and only commit when strictly shrinking.
+   * @param session - session whose current surface is inspected and rewritten.
+   * @param options - optional overrides for minimum read size and recent-turn protection.
+   * @returns landed replacements in surface order and aggregate Unicode-code-point savings.
+   */
+  foldSupersededFileReads(
+    session: Session,
+    options: StaleReadPruneOptions = {},
+  ): PruneResult {
+    const resolved = resolveStaleReadPruneOptions(options)
+    const surfaceNodes = [...session.surface.nodes]
+    const protectedFromIdx = this._computeProtectedTurnBoundary(
+      session,
+      surfaceNodes,
+      resolved.protectRecentUserTurns,
+    )
+
+    const toolCallsByCallId = new Map<string, ResolvedToolCall>()
+    let scannedFullLog = false
+
+    const populateToolCallsFromLog = (): void => {
+      if (scannedFullLog) return
+      scannedFullLog = true
+      for (let rawSeq = 0; rawSeq < session.seq; rawSeq += 1) {
+        // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
+        const logEvent = session.eventAt(SessionSeq(rawSeq))
+        /* v8 ignore next -- seqs in [0, session.seq) are contiguous log entries. */
+        if (logEvent === undefined) continue
+        if (logEvent.type === 'tool/call') {
+          recordToolCall(
+            toolCallsByCallId,
+            logEvent.data.callId,
+            logEvent.data.name,
+            logEvent.data.arguments,
+          )
+        } else if (logEvent.type === 'assistant/message') {
+          for (const block of logEvent.data.message.content) {
+            if (block.type === 'tool-call') {
+              recordToolCall(toolCallsByCallId, block.id, block.name, block.arguments)
+            }
+          }
+        }
+      }
+    }
+
+    const resolveToolCall = (callId: string): ResolvedToolCall | undefined => {
+      const existing = toolCallsByCallId.get(callId)
+      if (
+        existing === undefined
+        || existing.name.length === 0
+        || (
+          !existing.hasNonEmptyArgs
+          && (FILE_READ_TOOL_NAMES.has(existing.name) || FILE_MUTATION_TOOL_NAMES.has(existing.name))
+        )
+      ) {
+        populateToolCallsFromLog()
+      }
+      return toolCallsByCallId.get(callId)
+    }
+
+    const readsByPath = new Map<string, StaleReadEntry[]>()
+    const latestProtectedMutationIdxByPath = new Map<string, number>()
+
+    for (let surfaceIdx = 0; surfaceIdx < surfaceNodes.length; surfaceIdx += 1) {
+      const seq = surfaceNodes[surfaceIdx]
+      /* v8 ignore next -- index bounded by surfaceNodes.length. */
+      if (seq === undefined) continue
+      // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
+      const event = session.eventAt(seq)
+      /* v8 ignore next -- surface seqs are validated contiguous log references. */
+      if (event === undefined) continue
+
+      if (event.type === 'assistant/message') {
+        for (const block of event.data.message.content) {
+          if (block.type === 'tool-call') {
+            recordToolCall(toolCallsByCallId, block.id, block.name, block.arguments)
+          }
+        }
+        continue
+      }
+      if (event.type !== 'tool/result') continue
+      if (event.data.message.isError === true) continue
+
+      const derived = session.deriveEventMessage(event)
+      /* v8 ignore next -- tool/result surface events derive tool-role messages. */
+      if (derived?.role !== 'tool') continue
+      if (derived.isError === true) continue
+      if (derived.content.length === 0 || !derived.content.every(block => block.type === 'text')) {
+        continue
+      }
+
+      const toolCall = resolveToolCall(event.data.message.source.callId)
+      if (toolCall === undefined || toolCall.name.length === 0) continue
+
+      const isRead = FILE_READ_TOOL_NAMES.has(toolCall.name)
+      const isMutation = !isRead && FILE_MUTATION_TOOL_NAMES.has(toolCall.name)
+      if (!isRead && !isMutation) continue
+
+      let concatenated = ''
+      for (const block of derived.content) {
+        concatenated += block.text
+      }
+      if (isRead && (isDuplicateOmissionNotice(concatenated) || isStaleReadOmissionNotice(concatenated))) {
+        continue
+      }
+
+      const pathInfo = extractFilePath(event.data.meta, concatenated, toolCall.args)
+      if (pathInfo === undefined) continue
+
+      if (isMutation) {
+        if (surfaceIdx < protectedFromIdx) {
+          latestProtectedMutationIdxByPath.set(pathInfo.normalizedPath, surfaceIdx)
+        }
+        continue
+      }
+
+      const isPartialGraphSummary = toolCall.name === 'avenlo_graph_read' && PARTIAL_GRAPH_READ_RE.test(concatenated)
+      const isIntactWitness = !concatenated.includes(PRUNE_MARKER) && !isPartialGraphSummary
+      const range = extractReadLineRange(event.data.meta, concatenated, toolCall.args)
+      const charsBefore = this.measureContent(derived.content)
+      const entry: StaleReadEntry = {
+        surfaceIdx,
+        seq,
+        event,
+        original: derived,
+        displayPath: pathInfo.displayPath,
+        normalizedPath: pathInfo.normalizedPath,
+        charsBefore,
+        range,
+        isIntactWitness,
+      }
+      const bucket = readsByPath.get(pathInfo.normalizedPath)
+      if (bucket === undefined) {
+        readsByPath.set(pathInfo.normalizedPath, [entry])
+      } else {
+        bucket.push(entry)
+      }
+    }
+
+    const replacements: StaleReadReplacement[] = []
+    for (const [normalizedPath, reads] of readsByPath.entries()) {
+      const latestEligibleMutationIdx = latestProtectedMutationIdxByPath.get(normalizedPath)
+      for (let i = 0; i < reads.length; i += 1) {
+        const read = reads[i]
+        /* v8 ignore next -- index bounded by reads.length. */
+        if (read === undefined) continue
+        if (read.charsBefore < resolved.minStaleReadChars) continue
+
+        let supersededByCoveringRead = false
+        if (read.range !== undefined) {
+          for (let j = i + 1; j < reads.length; j += 1) {
+            const later = reads[j]
+            /* v8 ignore next -- index bounded by reads.length. */
+            if (later === undefined) continue
+            if (
+              later.isIntactWitness
+              && later.range !== undefined
+              && later.range.start <= read.range.start
+              && later.range.end >= read.range.end
+            ) {
+              supersededByCoveringRead = true
+              break
+            }
+          }
+        }
+
+        if (supersededByCoveringRead) {
+          replacements.push({
+            read,
+            noticeText: formatStaleReadNotice(read.displayPath, read.charsBefore, 'superseded'),
+          })
+          continue
+        }
+
+        if (latestEligibleMutationIdx !== undefined && latestEligibleMutationIdx > read.surfaceIdx) {
+          replacements.push({
+            read,
+            noticeText: formatStaleReadNotice(read.displayPath, read.charsBefore, 'modified'),
+          })
+        }
+      }
+    }
+
+    if (replacements.length === 0) {
+      return { pruned: [], charsRemoved: 0 }
+    }
+
+    replacements.sort((a, b) => a.read.surfaceIdx - b.read.surfaceIdx)
+
+    const pruned: PrunedEntry[] = []
+    let charsRemoved = 0
+    for (const { read, noticeText } of replacements) {
+      const charsAfter = codePointLength(noticeText)
+      if (charsAfter >= read.charsBefore) continue
+      const entry = this._commitReplacement(
+        session,
+        read.seq,
+        read.event,
+        read.original,
+        [{ type: 'text', text: noticeText }],
+        read.charsBefore,
+        charsAfter,
+      )
+      pruned.push(entry)
+      charsRemoved += read.charsBefore - charsAfter
+    }
+
+    return { pruned, charsRemoved }
+  }
+
+  /**
+   * Compute the exclusive upper surface index before the protected recent user
+   * turns boundary (matching user-originated turns, falling back to distinct
+   * `data.turn` boundaries when no user messages appear on the surface).
+   */
+  private _computeProtectedTurnBoundary(
+    session: Session,
+    surfaceNodes: readonly SessionSeq[],
+    protectRecentUserTurns: number,
+  ): number {
+    if (protectRecentUserTurns === 0) return surfaceNodes.length
+
+    const userTurnStartIndices: number[] = []
+    const fallbackTurnStartIndices: number[] = []
+    let lastFallbackTurn: number | undefined
+
+    for (let idx = 0; idx < surfaceNodes.length; idx += 1) {
+      const seq = surfaceNodes[idx]
+      /* v8 ignore next -- index bounded by surfaceNodes.length. */
+      if (seq === undefined) continue
+      // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
+      const event = session.eventAt(seq)
+      /* v8 ignore next -- surface seqs are validated contiguous log references. */
+      if (event === undefined) continue
+      if (event.type === 'user/message') {
+        const source: { readonly kind: string } = event.data.source
+        if (USER_TURN_SOURCE_KINDS.has(source.kind)) {
+          userTurnStartIndices.push(idx)
+        }
+      } else if (event.type === 'assistant/message' || event.type === 'tool/result') {
+        if (event.data.turn !== lastFallbackTurn) {
+          lastFallbackTurn = event.data.turn
+          fallbackTurnStartIndices.push(idx)
+        }
+      }
+    }
+
+    const turnStartIndices = userTurnStartIndices.length > 0
+      ? userTurnStartIndices
+      : fallbackTurnStartIndices
+
+    if (turnStartIndices.length < protectRecentUserTurns) {
+      return 0
+    }
+    const boundaryIdx = turnStartIndices[turnStartIndices.length - protectRecentUserTurns]
+    /* v8 ignore next -- length guard above guarantees an in-bounds index. */
+    return boundaryIdx ?? 0
+  }
+
   /** Replace an over-budget text middle using explicit code-point budgets. */
   private _pruneContentWithBudget(
     blocks: readonly ContentBlock[],
@@ -406,17 +997,25 @@ export class ToolResultPruner extends Service {
         continue
       }
 
-      const points = Array.from(block.text)
+      const blockLen = codePointLength(block.text)
       const blockStart = consumed
-      const blockEnd = blockStart + points.length
-      const headEnd = Math.min(points.length, Math.max(0, removedStart - blockStart))
-      const tailStart = Math.min(points.length, Math.max(0, removedEnd - blockStart))
+      const blockEnd = blockStart + blockLen
+      const headEnd = Math.min(blockLen, Math.max(0, removedStart - blockStart))
+      const tailStart = Math.min(blockLen, Math.max(0, removedEnd - blockStart))
       const intersectsRemoved = blockStart < removedEnd && blockEnd > removedStart
       const marker = intersectsRemoved && !markerInserted ? PRUNE_MARKER : ''
       if (marker.length > 0) markerInserted = true
-      const text = points.slice(0, headEnd).join('')
-        + marker
-        + points.slice(tailStart).join('')
+      const headText = headEnd === 0
+        ? ''
+        : headEnd === blockLen
+          ? block.text
+          : block.text.slice(0, utf16IndexForCodePointOffset(block.text, headEnd))
+      const tailText = tailStart === blockLen
+        ? ''
+        : tailStart === 0
+          ? block.text
+          : block.text.slice(utf16IndexForCodePointOffset(block.text, tailStart))
+      const text = headText + marker + tailText
       if (text.length > 0) pruned.push({ ...block, text })
       consumed = blockEnd
     }

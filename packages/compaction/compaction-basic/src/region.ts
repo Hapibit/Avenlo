@@ -592,6 +592,7 @@ function isRuntimeContextEvent(event: SessionEvent): boolean {
  * or whose head projects to no message, contributes no leading system message.
  * @param session - session supplying the surface head, request header, and per-node projection.
  * @param shadowedSeqs - the surface-node seqs, in order, being compacted.
+ * @param foldMode - optional granularity mode (`'granular'` or `'deep'`) for subtask folding.
  * @returns the replayed conversation prefix to condense.
  */
 export function buildSummarizationInput(

@@ -100,17 +100,6 @@ export function apply(ctx: ClientContext): void {
         void sessionOf(sessionId).toggle()
         return
       }
-      if (event.key === ' ' && !event.altKey && !event.ctrlKey && !event.metaKey && !hasOpenModal()) {
-        const trigger = event.target instanceof HTMLElement
-          && event.target.closest<HTMLElement>('[data-live-voice-trigger]')
-        const sessionId = trigger ? trigger.dataset.liveVoiceTrigger : undefined
-        const live = sessionId === undefined ? undefined : owner.get(sessionId)
-        if (live !== undefined && live.snapshot.phase !== 'idle') {
-          event.preventDefault()
-          if (!event.repeat) live.toggleMute()
-        }
-        return
-      }
       if (event.key !== 'Escape' || isTypingTarget(event.target) || hasOpenModal()) return
       const selectedId = currentSessionId(owner, ctx)
       const preferred = selectedId !== undefined ? owner.get(selectedId) : undefined

@@ -557,4 +557,60 @@ describe('Structured compaction checkpoint anchor preservation', () => {
       constraintsAndDecisions: [],
     })
   })
+
+  it('unlocks 0-LLM progressive masking at 14% and exposes active 20% compaction budget for shipped Web flagship policies', () => {
+    const webFlagshipCfg = resolveConfig({
+      preCompactRatio: 0.72,
+      modelPolicies: [
+        {
+          provider: 'aliyun-bailian',
+          model: 'qwen-plus',
+          thresholdRatio: 0.2,
+          progressiveMaskRatio: 0.14,
+          headroomTokens: 32768,
+          retainTokens: 24576,
+          maxTokens: 16384,
+        },
+      ],
+    })
+    const qwenPolicy = resolveTargetPolicy(webFlagshipCfg, { provider: 'aliyun-bailian', model: 'qwen-plus' })
+    const spec = resolveCompactSpec(qwenPolicy, 1_000_000, 0)
+    expect(spec.thresholdTokens).toBe(200_000)
+    expect(spec.progressiveMaskTokens).toBe(140_000)
+    expect(spec.progressiveMaskTokens).toBeLessThan(spec.thresholdTokens)
+
+    const { ctx } = createRuntime(1_000_000, true)
+    const engine = new SpyCompactionEngine(ctx, {
+      auto: false,
+      modelPolicies: [
+        {
+          provider: 'aliyun-bailian',
+          model: 'qwen-plus',
+          thresholdRatio: 0.2,
+          progressiveMaskRatio: 0.14,
+          headroomTokens: 32768,
+          retainTokens: 24576,
+          maxTokens: 16384,
+        },
+      ],
+    })
+    const session = Session.create(SessionId('web-qwen-budget'))
+    session.append('request/header', {
+      header: {
+        config: { provider: 'aliyun-bailian', model: 'qwen-plus' },
+      },
+      reason: 'initial',
+    })
+    session.append('request/context', {
+      provider: 'aliyun-bailian',
+      model: 'qwen-plus',
+      contextWindow: 1_000_000,
+    })
+    const agent = {
+      session,
+      status: 'running',
+      options: { provider: 'aliyun-bailian', model: 'qwen-plus' },
+    } as Agent
+    expect(engine.resolveActivePressureBudgetTokens(agent)).toBe(200_000)
+  })
 })

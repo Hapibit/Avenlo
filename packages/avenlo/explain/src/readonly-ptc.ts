@@ -35,6 +35,7 @@ export const READONLY_PTC_EXCLUDED_TOOLS: ReadonlySet<string> = new Set([
   'avenlo_observe_windows',
   'avenlo_observe_screen',
   'avenlo_explain_widget',
+  'avenlo_tools_search',
 ])
 
 /** Minimal structural JSON value type matching `@deepseek-ai/dsh-ptc-runtime`. */
@@ -526,7 +527,13 @@ export function registerReadonlyPtcTool(
     },
   })
 
-  const disposeTool = agent.ctx.tools.register(definition)
+  const deferral = agent.ctx.get('avenloToolDeferral')
+  const disposeTool = deferral !== undefined
+    ? deferral.registerAgentTool(agent, definition, {
+      category: 'explain',
+      keywords: ['只读脚本', '批量检索', '聚合', 'ptc', 'readonly', 'script', 'batch'],
+    })
+    : agent.ctx.tools.register(definition)
   let disposed = false
   return () => {
     if (disposed) return

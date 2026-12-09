@@ -233,7 +233,8 @@ function createOverviewMatchers(query: MemoryOwnerQuery): OverviewMatchers {
   const matchesQuery = (record: MemoryRecord): boolean => {
     const manual = record.source.kind === 'owner-ui'
     if ((query.source === 'manual' && !manual) || (query.source === 'conversation' && manual)) return false
-    const content = `${record.text}\n${record.source.detail}`.toLocaleLowerCase()
+    const tagText = record.tags === undefined || record.tags.length === 0 ? '' : record.tags.join(' ')
+    const content = `${record.text}\n${record.source.detail}\n${record.topic ?? ''}\n${tagText}`.toLocaleLowerCase()
     return terms.every(term => content.includes(term))
   }
   const matchesCategory = (record: { category: MemoryCategory }): boolean =>

@@ -1,4 +1,4 @@
-import { useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type * as React from 'react'
 import { Button, IconTrashOutlineRegular, Input, Modal, SegmentedControl, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
 import { BUILTIN_WHALE_VOICE_ID, QWEN_OMNI_DEFAULT_VOICE, QWEN_OMNI_VOICES } from '../aliyun/voices-catalog.js'
@@ -98,6 +98,25 @@ function CustomVoiceCard(props: {
   readonly onRenameCommit: () => void
 }) {
   const composingRef = useRef(false)
+  const [editing, setEditing] = useState(false)
+  const editingRef = useRef(false)
+  const initialNameRef = useRef(props.voice.name)
+  const inputRef = useRef<HTMLInputElement | null>(null)
+
+  useEffect(() => {
+    if (editing) {
+      inputRef.current?.focus()
+      inputRef.current?.select()
+    }
+  }, [editing])
+
+  const commitRename = (): void => {
+    if (!editingRef.current) return
+    editingRef.current = false
+    setEditing(false)
+    props.onRenameCommit()
+  }
+
   return (
     <div
       className={props.selected ? `${css.customCard} ${css.customCardActive}` : css.customCard}
@@ -121,6 +140,39 @@ function CustomVoiceCard(props: {
         </button>
         <div className={css.voiceCardActions}>
           {props.actions}
+          <Tooltip portal label={props.t('settings.voice.renameAction')}>
+            <button
+              type="button"
+              className={css.voiceIconBtn}
+              aria-label={props.t('settings.voice.renameAction')}
+              aria-pressed={editing}
+              disabled={props.deleteDisabled}
+              onClick={(event) => {
+                event.stopPropagation()
+                if (editingRef.current) {
+                  commitRename()
+                } else {
+                  initialNameRef.current = props.voice.name
+                  editingRef.current = true
+                  setEditing(true)
+                }
+              }}
+            >
+              <svg
+                viewBox="0 0 16 16"
+                width="13"
+                height="13"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.4"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M11.4 2.6a1.4 1.4 0 0 1 2 2L5.6 12.4l-2.8.8.8-2.8 7.8-7.8Z" />
+              </svg>
+            </button>
+          </Tooltip>
           <Tooltip portal label={props.t('settings.voice.deleteVoice')}>
             <button
               type="button"
@@ -137,31 +189,39 @@ function CustomVoiceCard(props: {
           </Tooltip>
         </div>
       </div>
-      <Input
-        aria-label={props.t('settings.voice.renameVoice')}
-        className={css.customRename}
-        maxLength={40}
-        value={props.voice.name}
-        onChange={(event) => { props.onRenameChange(event.target.value) }}
-        onCompositionStart={() => { composingRef.current = true }}
-        onCompositionEnd={() => { composingRef.current = false }}
-        onKeyDown={(event) => {
-          if (
-            event.nativeEvent.isComposing
-            || composingRef.current
-            || event.key === 'Process'
-            // oxlint-disable-next-line typescript/no-deprecated -- IME 229 covers engines without isComposing.
-            || event.keyCode === 229
-          ) {
-            return
-          }
-          if (event.key === 'Enter') {
-            event.preventDefault()
-            props.onRenameCommit()
-          }
-        }}
-        onBlur={props.onRenameCommit}
-      />
+      {editing && (
+        <Input
+          ref={inputRef}
+          aria-label={props.t('settings.voice.renameVoice')}
+          className={css.customRename}
+          maxLength={40}
+          value={props.voice.name}
+          onChange={(event) => { props.onRenameChange(event.target.value) }}
+          onCompositionStart={() => { composingRef.current = true }}
+          onCompositionEnd={() => { composingRef.current = false }}
+          onKeyDown={(event) => {
+            if (
+              event.nativeEvent.isComposing
+              || composingRef.current
+              || event.key === 'Process'
+              // oxlint-disable-next-line typescript/no-deprecated -- IME 229 covers engines without isComposing.
+              || event.keyCode === 229
+            ) {
+              return
+            }
+            if (event.key === 'Enter') {
+              event.preventDefault()
+              commitRename()
+            } else if (event.key === 'Escape') {
+              event.preventDefault()
+              editingRef.current = false
+              setEditing(false)
+              props.onRenameChange(initialNameRef.current)
+            }
+          }}
+          onBlur={commitRename}
+        />
+      )}
     </div>
   )
 }
@@ -190,7 +250,9 @@ function CustomVoiceDeleteModal(props: {
             {props.t('settings.voice.cancelDelete')}
           </Button>
           <Button
-            variant="primary"
+            variant="outline"
+            className={css.dangerBtn}
+            data-danger-confirm=""
             disabled={props.deletingVoiceIds.has(targetVoice.id)}
             onClick={() => { props.onConfirm(targetVoice.id) }}
           >
@@ -210,6 +272,7 @@ export interface LiveOmniVoiceSectionProps {
   readonly disabled?: boolean
   readonly voiceId: string
   readonly omniCustomVoices: readonly CustomVoiceEntry[]
+  readonly omniVoiceNotice?: string
   readonly omniVoiceError: string
   readonly omniVoiceToRemove: CustomVoiceEntry | undefined
   readonly deletingVoiceIds: ReadonlySet<string>
@@ -338,6 +401,11 @@ export function LiveOmniVoiceSection(props: LiveOmniVoiceSectionProps) {
             })}
           </div>
 
+          {props.omniVoiceNotice !== undefined && props.omniVoiceNotice.length > 0 && (
+            <div className={css.ttsFeedback}>
+              <span className={css.statusText} role="status">{props.omniVoiceNotice}</span>
+            </div>
+          )}
           {props.omniVoiceError.length > 0 && <div className={css.formError} role="alert">{props.omniVoiceError}</div>}
           <CustomVoiceDeleteModal
             t={props.t}
@@ -412,7 +480,7 @@ export interface LiveTtsVoiceSectionProps {
  */
 export function LiveTtsVoiceSection(props: LiveTtsVoiceSectionProps) {
   const locked = props.disabled === true
-  const classicVoice = { id: 'longanhuan', name: '龙安欢（经典）', desc: props.t('settings.tts.desc.anhuan') }
+  const classicVoice = { id: 'longanhuan', name: props.t('settings.tts.name.anhuanClassic'), desc: props.t('settings.tts.desc.anhuan') }
   const usesClassicDefault = props.defaultTtsVoice === classicVoice.id
   const whaleTtsSelected = props.ttsVoiceId === '' || props.ttsVoiceId === BUILTIN_WHALE_VOICE_ID
   const whaleTtsDesc = props.needsApiKey === true || props.builtinWhaleTtsState === 'unconfigured'
@@ -438,9 +506,9 @@ export function LiveTtsVoiceSection(props: LiveTtsVoiceSectionProps) {
     },
     ...(usesClassicDefault
       ? []
-      : [{ id: 'longanhuan_v3', name: '龙安欢 V3', desc: props.t('settings.tts.desc.default') }]),
-    { id: 'longhuhu_v3', name: '龙呼呼 V3', desc: props.t('settings.tts.desc.huhuV3') },
-    { id: 'longanyang', name: '龙安洋', desc: props.t('settings.tts.desc.anyang') },
+      : [{ id: 'longanhuan_v3', name: props.t('settings.tts.name.anhuanV3'), desc: props.t('settings.tts.desc.default') }]),
+    { id: 'longhuhu_v3', name: props.t('settings.tts.name.huhuV3'), desc: props.t('settings.tts.desc.huhuV3') },
+    { id: 'longanyang', name: props.t('settings.tts.name.anyang'), desc: props.t('settings.tts.desc.anyang') },
     classicVoice,
   ]
   const hasSelectedTts = whaleTtsSelected

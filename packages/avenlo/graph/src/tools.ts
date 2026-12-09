@@ -1,12 +1,30 @@
 /** 模型工具：读写当前会话工作目录内的 Avenlo 图文件（AI 画图）。 */
 import { createHash } from 'node:crypto'
 import { lstat, mkdir, open, readFile, realpath, stat } from 'node:fs/promises'
-import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { homedir } from 'node:os'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { FileAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-working-directory'
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    avenloToolDeferral?: {
+      registerAgentTool(
+        agent: Agent,
+        definition: ToolDefinition,
+        options?: {
+          readonly category?: string
+          readonly keywords?: readonly string[]
+          readonly eager?: boolean
+        },
+      ): () => void
+    }
+  }
+}
 import { isSafeRelativeSourcePath, parseGraphJson, prepareGraphToolWrite, resolveInside } from './graph-file.ts'
 import { applyGraphPatch } from './patch.ts'
 import type { PreparedGraphEdit } from './remote.ts'
@@ -90,15 +108,59 @@ function assertGraphWriteAllowedBySandbox(agent: Agent): void {
   }
 }
 
+interface KnowledgeSourceReaderLike {
+  readSourceForSession?(
+    sessionId: string,
+    request: {
+      readonly path?: string
+      readonly label?: string
+      readonly page?: number
+      readonly line?: number
+      readonly maxChars?: number
+    },
+    signal?: AbortSignal,
+  ): Promise<{
+    readonly found: boolean
+    readonly path?: string
+    readonly content?: string
+    readonly page?: number
+    readonly startLine?: number
+    readonly endLine?: number
+    readonly section?: string
+    readonly libraryName?: string
+    readonly truncated?: boolean
+    readonly reason?: string
+  }>
+}
+
+function isKnowledgeSourceReaderLike(value: unknown): value is KnowledgeSourceReaderLike {
+  return typeof value === 'object' && value !== null && 'readSourceForSession' in value
+    && typeof Reflect.get(value, 'readSourceForSession') === 'function'
+}
+
 /**
- * Require an explicit directory before accessing the workspace.
+ * Resolve the dedicated global Avenlo graph directory (`$DSH_HOME/avenlo/graphs`, or `~/.dsh/avenlo/graphs`),
+ * used automatically when a pure-learning session has no explicit workspace folder open.
+ * @param env - Optional environment map (defaults to `process.env`).
+ * @returns Absolute path to the global graph storage directory.
+ */
+export function defaultGlobalGraphDirectory(env: Readonly<Record<string, string | undefined>> = process.env): string {
+  const rawHome = env.DSH_HOME?.trim()
+  const base = rawHome !== undefined && rawHome.length > 0 ? resolve(rawHome) : join(homedir(), '.dsh')
+  return join(base, 'avenlo', 'graphs')
+}
+
+/**
+ * Resolve the active graph storage directory for an Agent: prefers the explicit workspace working directory,
+ * and falls back to the dedicated global graph directory (`$DSH_HOME/avenlo/graphs`) when no workspace is open.
+ * Never falls back to the Host's deployment `workingDirectory.defaultDirectory`.
  * @param agent - Agent whose Session owns the graph.
- * @returns The required workspace working directory.
+ * @returns An absolute directory for reading and writing `.graph.json` files.
  */
 export function cwdOfAgent(agent: Agent): string {
   const cwd = graphWorkingDirectory(agent)
-  if (cwd === undefined) throw new Error('会话没有可用的工作目录，请打开一个工作区文件夹后再生成或读取图。')
-  return cwd
+  if (cwd !== undefined) return cwd
+  return defaultGlobalGraphDirectory()
 }
 
 function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
@@ -184,6 +246,9 @@ export interface GraphWorkspace {
  * @returns A frozen target scope and its opaque identity.
  */
 export async function captureGraphWorkspace(cwd: string): Promise<GraphWorkspace> {
+  if (resolve(cwd) === resolve(defaultGlobalGraphDirectory())) {
+    await mkdir(cwd, { recursive: true })
+  }
   const directory = await realpath(cwd)
   return { directory, id: hashBytes(Buffer.from(directory)) }
 }
@@ -559,6 +624,72 @@ async function readNodeMaterialPayload(
   for (const item of boundedSources) {
     if (!isPlainJsonRecord(item)) continue
     signal?.throwIfAborted()
+    if (item.kind === 'kb') {
+      const reader: OptionalServiceReader = agent.ctx
+      const kbService = reader.get('avenloKnowledgeUi')
+      const baseMeta: Record<string, unknown> = {
+        kind: 'kb',
+        label: item.label,
+        ...(typeof item.path === 'string' ? { path: item.path } : {}),
+        ...(typeof item.page === 'number' ? { page: item.page } : {}),
+        ...(typeof item.line === 'number' ? { line: item.line } : {}),
+      }
+      if (!isKnowledgeSourceReaderLike(kbService)) {
+        sourceExcerpts.push({ ...baseMeta, available: false })
+        continue
+      }
+      if (remainingBytes <= 0) {
+        sourceExcerpts.push({ ...baseMeta, truncated: true })
+        continue
+      }
+      const kbBudget = Math.min(MAX_SOURCE_EXCERPT_BYTES, remainingBytes)
+      const kbSessionId = agent.session.header.origin === 'subagent' && agent.session.header.parentSession !== undefined
+        ? String(agent.session.header.parentSession)
+        : String(agent.session.id)
+      try {
+        const kbResult = await kbService.readSourceForSession!(
+          kbSessionId,
+          {
+            ...(typeof item.path === 'string' ? { path: item.path } : {}),
+            ...(typeof item.label === 'string' ? { label: item.label } : {}),
+            ...(typeof item.page === 'number' ? { page: item.page } : {}),
+            ...(typeof item.line === 'number' ? { line: item.line } : {}),
+            maxChars: kbBudget,
+          },
+          signal,
+        )
+        await assertLiveWorkspace(scope, currentCwd)
+        if (!kbResult.found || kbResult.content === undefined) {
+          sourceExcerpts.push({
+            ...baseMeta,
+            missing: true,
+            ...(kbResult.reason === undefined ? {} : { reason: kbResult.reason }),
+          })
+          continue
+        }
+        const rawBytes = Buffer.byteLength(kbResult.content, 'utf8')
+        const clipped = rawBytes > kbBudget
+          ? Buffer.from(kbResult.content, 'utf8').subarray(0, kbBudget).toString('utf8')
+          : kbResult.content
+        remainingBytes = Math.max(0, remainingBytes - Buffer.byteLength(clipped, 'utf8'))
+        sourceExcerpts.push({
+          ...baseMeta,
+          ...(kbResult.path === undefined ? {} : { path: kbResult.path }),
+          ...(kbResult.page === undefined ? {} : { page: kbResult.page }),
+          ...(kbResult.startLine === undefined ? {} : { startLine: kbResult.startLine }),
+          ...(kbResult.endLine === undefined ? {} : { endLine: kbResult.endLine }),
+          ...(kbResult.section === undefined ? {} : { section: kbResult.section }),
+          ...(kbResult.libraryName === undefined ? {} : { libraryName: kbResult.libraryName }),
+          content: clipped,
+          ...(kbResult.truncated === true || rawBytes > kbBudget ? { truncated: true } : {}),
+        })
+      } catch (error: unknown) {
+        if (signal?.aborted === true) throw error
+        await assertLiveWorkspace(scope, currentCwd)
+        sourceExcerpts.push({ ...baseMeta, available: false })
+      }
+      continue
+    }
     if (item.kind !== 'file' || typeof item.path !== 'string') {
       sourceExcerpts.push({
         kind: item.kind,
@@ -897,12 +1028,62 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
     })
     return committed
   }
+  const MAX_GRAPH_READ_INLINE_BYTES = 128 * 1024
+  const summarizeLargeGraph = (rawText: string, byteLength: number): string => {
+    try {
+      const parsed: unknown = JSON.parse(rawText)
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        return rawText.slice(0, MAX_GRAPH_READ_INLINE_BYTES)
+      }
+      const doc = parsed as Record<string, unknown>
+      const rawNodes = Array.isArray(doc['nodes']) ? doc['nodes'] : []
+      const rawEdges = Array.isArray(doc['edges']) ? doc['edges'] : []
+      const nodes = rawNodes.slice(0, 200).map((item) => {
+        if (typeof item !== 'object' || item === null) return item
+        const n = item as Record<string, unknown>
+        return {
+          id: n['id'],
+          label: n['label'],
+          ...(n['kind'] === undefined ? {} : { kind: n['kind'] }),
+          ...(n['parentId'] === undefined ? {} : { parentId: n['parentId'] }),
+          ...(n['childGraph'] === undefined ? {} : { childGraph: n['childGraph'] }),
+        }
+      })
+      const edges = rawEdges.slice(0, 300).map((item) => {
+        if (typeof item !== 'object' || item === null) return item
+        const e = item as Record<string, unknown>
+        return {
+          id: e['id'],
+          source: e['source'],
+          target: e['target'],
+          ...(e['label'] === undefined ? {} : { label: e['label'] }),
+        }
+      })
+      return JSON.stringify({
+        summaryOnly: true,
+        truncated: byteLength > MAX_GRAPH_READ_INLINE_BYTES || rawNodes.length > nodes.length || rawEdges.length > edges.length,
+        originalBytes: byteLength,
+        format: doc['format'],
+        version: doc['version'],
+        ...(doc['name'] === undefined ? {} : { name: doc['name'] }),
+        ...(doc['graphType'] === undefined ? {} : { graphType: doc['graphType'] }),
+        totalNodes: rawNodes.length,
+        totalEdges: rawEdges.length,
+        nodes,
+        edges,
+        hint: '图文件较大，已返回结构索引（含准确全文件 hash）；请使用 avenlo_graph_patch 增量修改，或用 avenlo_graph_read_material 按 node_id 读取节点详情。',
+      })
+    } catch {
+      return rawText.slice(0, MAX_GRAPH_READ_INLINE_BYTES)
+    }
+  }
   const definitions = [
     defineTool({
       name: 'avenlo_graph_read',
-      description: '读取当前会话工作目录内已通过校验的 .graph.json / .json 图文件原文，返回文件字节的 SHA-256 hash（供 avenlo_graph_write 或 avenlo_graph_patch 作 expected_hash）。文件大小上限 2 MiB。',
+      description: '读取当前会话工作目录内已通过校验的 .graph.json / .json 图文件原文，返回文件字节的 SHA-256 hash（供 avenlo_graph_write 或 avenlo_graph_patch 作 expected_hash）。文件超过 128 KiB 或指定 summary_only 时返回结构索引以免撑爆上下文；文件大小上限 2 MiB。',
       parameters: {
         path: { type: 'string', required: true, description: '图文件路径，相对会话工作目录或该目录内的绝对路径。' },
+        summary_only: { type: 'boolean', description: '可选。设为 true 时仅返回节点/连线结构索引与精确 hash，节省上下文。' },
       }, output: readOutput,
       planAccess: 'read',
       isConcurrencySafe: () => true,
@@ -920,7 +1101,11 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
         })
         if (edit !== undefined && loaded.sha256 !== edit.sha256) throw new Error('graph: 原图版本已变化，请重新发起修改。')
         recordObservedHash(loaded.filePath, loaded.sha256, loaded.workspaceId)
-        return { result: loaded.text, hash: loaded.sha256 }
+        const byteLength = Buffer.byteLength(loaded.text, 'utf8')
+        const resultText = args.summary_only === true || byteLength > MAX_GRAPH_READ_INLINE_BYTES
+          ? summarizeLargeGraph(loaded.text, byteLength)
+          : loaded.text
+        return { result: resultText, hash: loaded.sha256 }
       },
     }),
     defineTool({
@@ -962,6 +1147,7 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
           description: '可选。写子图时是否切画布：展开节点传 true，后台预建保留总图传 false。',
         },
       }, output: writeOutput,
+      timeoutMs: 30_000,
       async execute(args, execCtx: { readonly signal?: AbortSignal } = {}) {
         const hasParentPath = args.parent_path !== undefined
         const hasParentNodeId = args.parent_node_id !== undefined
@@ -1039,6 +1225,7 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
         },
       },
       output: readOutput,
+      timeoutMs: 30_000,
       async execute(args, execCtx: { readonly signal?: AbortSignal } = {}) {
         assertGraphWriteAllowedBySandbox(agent)
         assertGraphFileExtension(args.path)
@@ -1094,6 +1281,12 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
       },
     }),
   ]
-  const disposers = definitions.map(definition => agent.ctx.tools.register(definition))
+  const deferral = agent.ctx.get('avenloToolDeferral')
+  const disposers = definitions.map(definition => deferral !== undefined
+    ? deferral.registerAgentTool(agent, definition, {
+      category: 'graph',
+      keywords: ['画图', '图工作台', '架构图', '流程图', '知识图谱', '节点', '补丁', 'graph', 'diagram', 'canvas', 'patch'],
+    })
+    : agent.ctx.tools.register(definition))
   return () => { for (const dispose of disposers) dispose() }
 }

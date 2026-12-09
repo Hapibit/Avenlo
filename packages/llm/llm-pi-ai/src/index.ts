@@ -77,6 +77,7 @@ import { providerDefaultsOf } from './provider-data.ts'
 
 export { PiAiAdapter } from './adapter.ts'
 export type { PiAiAdapterOptions } from './adapter.ts'
+export { canonicalizePiValue, encodeImageBase64Cached } from './canonical.ts'
 export { Config } from './config.ts'
 export type {
   Options,

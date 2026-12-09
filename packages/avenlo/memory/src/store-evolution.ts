@@ -168,7 +168,7 @@ export function boundedText(text: string, bytes: number, field: string): void {
 }
 
 /**
- * 校验提案中的 replaces 与 derivedFrom 引用均指向当前有效记录且不形成自依赖。
+ * 校验提案中的 replaces、merge 与 derivedFrom 引用均指向当前有效记录且不形成自依赖。
  * @param document - 当前记忆文档快照。
  * @param proposal - 待校验的记忆提案。
  */
@@ -180,6 +180,19 @@ export function validateReferences(document: MemoryDocument, proposal: MemoryPro
     const root = requireFound(document.records.find(row => row.id === proposal.replaces), 'memory: replacement is no longer active').factId
     const dependsOnOldFact = factDependency(document, root)
     if ((proposal.derivedFrom ?? []).some(id => dependsOnOldFact(id))) throw new Error('memory: replacement cannot depend on the fact it would invalidate')
+  }
+  if (proposal.merge !== undefined) {
+    if (proposal.replaces !== undefined) throw new Error('memory: invalid merge targets')
+    const mergeIds = uniqueIds(proposal.merge)
+    if (mergeIds.length < 2) throw new Error('memory: invalid merge targets')
+    for (const id of mergeIds) {
+      if (!active(id)) throw new Error('memory: merge target is no longer active')
+      const root = requireFound(document.records.find(row => row.id === id), 'memory: merge target is no longer active').factId
+      const dependsOnOldFact = factDependency(document, root)
+      if ((proposal.derivedFrom ?? []).some(depId => dependsOnOldFact(depId))) {
+        throw new Error('memory: merge cannot depend on a fact it would invalidate')
+      }
+    }
   }
 }
 

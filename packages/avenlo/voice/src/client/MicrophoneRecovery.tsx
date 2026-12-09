@@ -1,19 +1,23 @@
 import { useEffect, useRef, useState } from 'react'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
 import { LIVE_ACTION_HEADER, LIVE_MICROPHONE_SETTINGS_ROUTE } from '../ids.js'
-import type { LiveVoiceKey } from './locales.js'
+import { zh, type LiveVoiceKey } from './locales.js'
 import { captureMicrophone } from './microphone.js'
 import css from './LivePanel.module.css'
 
 /**
  * 仅请求本地麦克风权限并验证音轨可用后立即释放，不连接远端模型。
  * @param signal - 可选的取消信号。
+ * @param noLiveTrackMessage - 无可用音轨时的本地化提示文案。
  */
-export async function testMicrophone(signal?: AbortSignal): Promise<void> {
+export async function testMicrophone(
+  signal?: AbortSignal,
+  noLiveTrackMessage: string = zh['recovery.noLiveTrack'],
+): Promise<void> {
   const stream = await captureMicrophone(signal)
   try {
     if (!stream.getAudioTracks().some(track => track.readyState === 'live' && !track.muted)) {
-      throw new Error('已获准，但麦克风没有提供可用音轨。请检查输入设备。')
+      throw new Error(noLiveTrackMessage)
     }
   } finally {
     stream.getTracks().forEach((track) => { track.stop() })
@@ -117,7 +121,7 @@ export function MicrophoneRecovery(props: { hostIssue?: string; t: (key: LiveVoi
             setBusy(true)
             void (async () => {
               try {
-                await testMicrophone(abort.signal)
+                await testMicrophone(abort.signal, props.t('recovery.noLiveTrack'))
                 if (abort.signal.aborted || unmountSignal?.aborted) return
                 setNotice(props.t('recovery.testReady'))
               } catch (error) {

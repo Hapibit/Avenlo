@@ -291,8 +291,28 @@ export class McpToolSearchIndex {
   private readonly avgDocLength: number
   /** Total number of tools indexed. */
   readonly size: number
-  /** Number of indexed tools marked `deferred: true`. */
-  readonly deferredCount: number
+  private _deferredCount: number
+
+  /** Number of indexed tools still marked `deferred: true`. */
+  get deferredCount(): number {
+    return this._deferredCount
+  }
+
+  /**
+   * Mark a previously deferred tool as active after `search_tools` promotes it on the live registry.
+   * @param publicName - Model-facing public tool name (`mcp__<server>__<rawName>`).
+   * @returns `true` if the tool transitioned from deferred to active.
+   */
+  markActivated(publicName: string): boolean {
+    for (const doc of this.docs) {
+      if (doc.entry.publicName === publicName && doc.entry.deferred) {
+        doc.entry.deferred = false
+        this._deferredCount = Math.max(0, this._deferredCount - 1)
+        return true
+      }
+    }
+    return false
+  }
 
   /**
    * Build a BM25 index from one generation's registered tool entries.
@@ -332,7 +352,7 @@ export class McpToolSearchIndex {
     this.docs = docs
     this.docFreq = docFreq
     this.size = docs.length
-    this.deferredCount = deferredCount
+    this._deferredCount = deferredCount
     this.avgDocLength = docs.length > 0 && totalDocLength > 0 ? totalDocLength / docs.length : 1
   }
 
@@ -433,6 +453,7 @@ interface SearchToolsOutput {
   query: string
   totalIndexed: number
   totalDeferred: number
+  activated?: string[]
   matches: {
     name: string
     rawName: string
@@ -457,6 +478,9 @@ function renderSearchToolsOutput(value: SearchToolsOutput): string {
     lines.push(`- ${match.name} [raw: ${match.rawName}]: ${desc}`)
     lines.push(`  params: ${params}`)
   }
+  if (value.activated !== undefined && value.activated.length > 0) {
+    lines.push(`Activated for direct calling: ${value.activated.join(', ')}`)
+  }
   return lines.join('\n')
 }
 
@@ -467,12 +491,14 @@ function renderSearchToolsOutput(value: SearchToolsOutput): string {
  * @param serverName - Stable local MCP server namespace.
  * @param searchToolName - Pre-computed public name (`publicToolName(serverName, 'search_tools')`).
  * @param index - Pre-built BM25 index for this server generation.
+ * @param onActivate - Optional callback promoting matched deferred tools into active tool declarations.
  * @returns An eager, read-only, concurrency-safe {@link ToolDefinition}.
  */
 export function createMcpToolSearchDefinition(
   serverName: string,
   searchToolName: string,
   index: McpToolSearchIndex,
+  onActivate?: (matchedPublicNames: readonly string[]) => readonly string[],
 ): ToolDefinition {
   return defineTool({
     name: searchToolName,
@@ -499,6 +525,7 @@ export function createMcpToolSearchDefinition(
           query: { type: 'string', required: true },
           totalIndexed: { type: 'integer', required: true },
           totalDeferred: { type: 'integer', required: true },
+          activated: { type: 'array', items: { type: 'string' } },
           matches: {
             type: 'array',
             required: true,
@@ -522,17 +549,23 @@ export function createMcpToolSearchDefinition(
     execute: (args) => {
       const searchOptions = args.limit === undefined ? undefined : { limit: args.limit }
       const matches = index.search(args.query, searchOptions)
+      const deferredHits = matches.filter(match => match.deferred).map(match => match.publicName)
+      const activated = deferredHits.length > 0 && onActivate !== undefined
+        ? [...onActivate(deferredHits)]
+        : []
+      const activatedSet = new Set(activated)
       return Promise.resolve({
         serverName,
         query: args.query,
         totalIndexed: index.size,
         totalDeferred: index.deferredCount,
+        ...(activated.length > 0 ? { activated } : {}),
         matches: matches.map(match => ({
           name: match.publicName,
           rawName: match.rawName,
           description: match.description,
           parameters: match.parameters,
-          deferred: match.deferred,
+          deferred: activatedSet.has(match.publicName) ? false : match.deferred,
           score: match.score,
         })),
       })

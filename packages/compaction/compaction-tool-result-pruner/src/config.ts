@@ -7,6 +7,8 @@ import type {
   ResolvedAgedPruneOptions,
   ResolvedConfig,
   ResolvedDuplicatePruneOptions,
+  ResolvedStaleReadPruneOptions,
+  StaleReadPruneOptions,
   ToolResultPruneConfig,
 } from './types.ts'
 
@@ -33,6 +35,12 @@ export const DUPLICATE_PRUNE_DEFAULTS: ResolvedDuplicatePruneOptions = deepFreez
   minDuplicateChars: 512,
 })
 
+/** Default thresholds for folding superseded or post-mutation stale file reads. */
+export const STALE_READ_PRUNE_DEFAULTS: ResolvedStaleReadPruneOptions = deepFreeze({
+  minStaleReadChars: 512,
+  protectRecentUserTurns: 1,
+})
+
 const CONFIG_KEYS: ReadonlySet<string> = new Set([
   'thresholdChars',
   'headChars',
@@ -50,13 +58,60 @@ const DUPLICATE_OPTION_KEYS: ReadonlySet<string> = new Set([
   'minDuplicateChars',
 ])
 
+const STALE_READ_OPTION_KEYS: ReadonlySet<string> = new Set([
+  'minStaleReadChars',
+  'protectRecentUserTurns',
+])
+
 /**
- * Count Unicode code points without splitting surrogate pairs.
+ * Count Unicode code points without splitting surrogate pairs or allocating
+ * intermediate arrays. Semantics match `Array.from(text).length` for BMP,
+ * astral surrogate pairs, and lone surrogates.
  * @param text - text to measure.
  * @returns the Unicode code-point count.
  */
 export function codePointLength(text: string): number {
-  return Array.from(text).length
+  let count = 0
+  const len = text.length
+  for (let i = 0; i < len; i += 1) {
+    const code = text.charCodeAt(i)
+    if (code >= 0xD800 && code <= 0xDBFF && i + 1 < len) {
+      const next = text.charCodeAt(i + 1)
+      if (next >= 0xDC00 && next <= 0xDFFF) {
+        i += 1
+      }
+    }
+    count += 1
+  }
+  return count
+}
+
+/**
+ * Map a Unicode code-point offset to its exact UTF-16 code-unit index without
+ * allocating intermediate arrays or splitting surrogate pairs.
+ * @param text - text to scan.
+ * @param targetCodePoints - non-negative code-point offset from the start of `text`.
+ * @returns UTF-16 code-unit index corresponding to `targetCodePoints` (clamped to `[0, text.length]`).
+ */
+export function utf16IndexForCodePointOffset(text: string, targetCodePoints: number): number {
+  if (targetCodePoints <= 0) return 0
+  let utf16 = 0
+  let cp = 0
+  const len = text.length
+  while (utf16 < len && cp < targetCodePoints) {
+    const code = text.charCodeAt(utf16)
+    if (code >= 0xD800 && code <= 0xDBFF && utf16 + 1 < len) {
+      const next = text.charCodeAt(utf16 + 1)
+      if (next >= 0xDC00 && next <= 0xDFFF) {
+        utf16 += 2
+        cp += 1
+        continue
+      }
+    }
+    utf16 += 1
+    cp += 1
+  }
+  return utf16
 }
 
 /**
@@ -154,6 +209,32 @@ export function resolveDuplicatePruneOptions(
     minDuplicateChars: options.minDuplicateChars ?? DUPLICATE_PRUNE_DEFAULTS.minDuplicateChars,
   }
   assertPositiveInteger('DuplicatePruneOptions', 'minDuplicateChars', resolved.minDuplicateChars)
+  return deepFreeze(structuredClone(resolved))
+}
+
+/**
+ * Resolve and validate options for folding superseded or post-mutation stale file reads.
+ * @param options - optional overrides for minimum read size and recent-turn mutation protection.
+ * @returns a detached deeply immutable stale-read folding configuration.
+ */
+export function resolveStaleReadPruneOptions(
+  options: StaleReadPruneOptions = {},
+): ResolvedStaleReadPruneOptions {
+  for (const key of Object.keys(options)) {
+    if (!STALE_READ_OPTION_KEYS.has(key)) {
+      throw new Error(
+        `StaleReadPruneOptions: unknown key "${key}" `
+        + '(allowed: minStaleReadChars, protectRecentUserTurns)',
+      )
+    }
+  }
+
+  const resolved: ResolvedStaleReadPruneOptions = {
+    minStaleReadChars: options.minStaleReadChars ?? STALE_READ_PRUNE_DEFAULTS.minStaleReadChars,
+    protectRecentUserTurns: options.protectRecentUserTurns ?? STALE_READ_PRUNE_DEFAULTS.protectRecentUserTurns,
+  }
+  assertPositiveInteger('StaleReadPruneOptions', 'minStaleReadChars', resolved.minStaleReadChars)
+  assertNonNegativeInteger('StaleReadPruneOptions', 'protectRecentUserTurns', resolved.protectRecentUserTurns)
   return deepFreeze(structuredClone(resolved))
 }
 

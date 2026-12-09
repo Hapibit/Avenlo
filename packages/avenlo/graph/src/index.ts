@@ -9,14 +9,15 @@ import { GraphUiRemote } from './remote.ts'
 import { GraphSelectionRegistry } from './selection.ts'
 import {
   captureGraphWorkspace,
+  cwdOfAgent,
+  defaultGlobalGraphDirectory,
   GRAPH_PATCH_TOOL,
   GRAPH_READ_MATERIAL_TOOL,
   GRAPH_WRITE_TOOL,
-  graphWorkingDirectory,
   registerGraphTools,
 } from './tools.ts'
 
-export { GRAPH_PATCH_TOOL, GRAPH_READ_MATERIAL_TOOL, GRAPH_WRITE_TOOL }
+export { defaultGlobalGraphDirectory, GRAPH_PATCH_TOOL, GRAPH_READ_MATERIAL_TOOL, GRAPH_WRITE_TOOL }
 export { applyGraphPatch, MAX_GRAPH_PATCH_OPS, type GraphPatchOp, type GraphPatchResult } from './patch.ts'
 export type { GraphRenamePayload, GraphSummaryItem } from './selection-types.ts'
 
@@ -59,14 +60,21 @@ export async function apply(ctx: Context): Promise<void> {
     scope.on('system-prompt/assemble', async (_assembly, _context, next) => {
       const assembly = await next()
       if (!assembly.tools.some(tool => tool.name === GRAPH_WRITE_TOOL)) return assembly
-      return { ...assembly, sections: [...assembly.sections, {
-        name: 'avenlo:editable-graphs', interpolate: false,
+      if (assembly.sections.some(section => section.name === 'avenlo:editable-graphs')) return assembly
+      const section = {
+        name: 'avenlo:editable-graphs',
+        interpolate: false,
         text: [
           '画图用 avenlo_graph_write/patch，禁Mermaid/SVG；复杂系统先画顶层总图(frame省x/y)，节点子图传parent_path+parent_node_id。',
           '改图取 avenlo-graph-selection.graph.filePath(选区只决定修改范围，没有选中项仍修改同一文件；dirty: true 先处理)，',
           '先 avenlo_graph_read 取 expected_hash；新建 .avenlo/graphs/<name>.graph.json 设name。',
         ].join(''),
-      }] }
+      }
+      const nextSections = [...assembly.sections]
+      const insertAt = nextSections.findIndex(item => item.name === 'avenlo:voice-spoken')
+      if (insertAt === -1) nextSections.push(section)
+      else nextSections.splice(insertAt, 0, section)
+      return { ...assembly, sections: nextSections }
     })
   })
   await ctx.inject(['agents', 'tools'], (scope) => {
@@ -91,14 +99,14 @@ export async function apply(ctx: Context): Promise<void> {
         onWrite: async (event) => {
           const rootSessionId = resolveRootSessionId(scope.agents, agent)
           const root = rootSessionId === undefined ? undefined : scope.agents.get(rootSessionId)
-          const rootDirectory = root === undefined ? undefined : graphWorkingDirectory(root)
-          const writeDirectory = graphWorkingDirectory(agent)
-          if (root === undefined || rootDirectory === undefined || writeDirectory === undefined) return
+          const rootDirectory = root === undefined ? undefined : cwdOfAgent(root)
+          const writeDirectory = cwdOfAgent(agent)
+          if (root === undefined || rootDirectory === undefined) return
           const authorized = await Promise.all([captureGraphWorkspace(rootDirectory), captureGraphWorkspace(writeDirectory)])
             .then(workspaces => workspaces.every(workspace => workspace.id === event.workspaceId), () => false)
           if (authorized && resolveRootSessionId(scope.agents, agent) === rootSessionId
             && scope.agents.get(root.session.id) === root
-            && graphWorkingDirectory(root) === rootDirectory && graphWorkingDirectory(agent) === writeDirectory) {
+            && cwdOfAgent(root) === rootDirectory && cwdOfAgent(agent) === writeDirectory) {
             if (event.previousSha256 !== undefined) {
               remote.advanceEditTicketHash(root.session, event.filePath, event.previousSha256, event.sha256)
             }

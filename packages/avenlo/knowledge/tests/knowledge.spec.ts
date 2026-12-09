@@ -18,7 +18,6 @@ import * as knowledgePlugin from '../src/index.ts'
 import { computeWorkspaceHash } from '../src/index.ts'
 import * as codfishPlugin from '../src/codfish.ts'
 import { activeKnowledgeWorkerCount, disposeAllKnowledgeWorkers, publishKnowledgeSnapshot } from '../src/codfish/index.ts'
-import * as startupPlugin from '../src/startup.ts'
 import { resolveLocalEmbeddingConfig } from '../src/local-embedding.ts'
 import { WorkspaceKnowledgeStore } from '../src/store.ts'
 import type { KnowledgeReadResult, KnowledgeSearchHit } from '../src/types.ts'
@@ -787,7 +786,7 @@ describe('avenlo workspace knowledge base plugin, store, and tools', () => {
 
   it('keeps the legacy oversized count separate from known rows until a complete scan', async () => {
     expect(knowledgePlugin.name).toBe('avenlo-codfish-knowledge')
-    expect(startupPlugin.name).toBe(codfishPlugin.name)
+    expect(codfishPlugin.name).toBe('avenlo-codfish-knowledge')
     const canonical = await knowledgePlugin.canonicalWorkspaceRoot(workspaceA)
     const hash = computeWorkspaceHash(canonical)
     const store = new knowledgePlugin.WorkspaceKnowledgeStore(canonical, hash, { maxFileBytes: 1024 })

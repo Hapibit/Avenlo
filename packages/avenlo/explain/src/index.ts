@@ -39,6 +39,23 @@ import type {
 import { prepareExplainWidgetMeta } from './sanitize.ts'
 import { registerExplainTools } from './tools.ts'
 import {
+  AVENLO_TOOLS_SEARCH_NAME,
+  AvenloToolDeferralConfigSchema,
+  DEFAULT_EAGER_AVENLO_TOOLS,
+  default as AvenloToolDeferralService,
+  measureToolDeferralSavings,
+  searchDeferredTools,
+  tokenizeToolSearchText,
+} from './tool-deferral.ts'
+import type {
+  AvenloToolDeferralConfig,
+  AvenloToolDeferralContract,
+  DeferredToolRegisterOptions,
+  DeferredToolSearchHit,
+  IndexedDeferredTool,
+  ToolDeferralSavingsReport,
+} from './tool-deferral.ts'
+import {
   DEFAULT_MAX_WIDGET_BYTES,
   EXPLAIN_META_KIND,
   EXPLAIN_TOOL_NAME,
@@ -48,6 +65,10 @@ import {
 import type { ExplainLimits, ExplainWidgetInput, ExplainWidgetMeta } from './types.ts'
 
 export {
+  AVENLO_TOOLS_SEARCH_NAME,
+  AvenloToolDeferralConfigSchema,
+  AvenloToolDeferralService,
+  DEFAULT_EAGER_AVENLO_TOOLS,
   DEFAULT_MAX_WIDGET_BYTES,
   EXPLAIN_META_KIND,
   EXPLAIN_TOOL_NAME,
@@ -60,16 +81,24 @@ export {
   READONLY_PTC_TIMEOUT_MS,
   READONLY_PTC_TOOL_NAME,
   collectReadonlyTools,
+  measureToolDeferralSavings,
   peekPtcRuntime,
   prepareExplainWidgetMeta,
   registerExplainTools,
   registerReadonlyPtcTool,
+  searchDeferredTools,
+  tokenizeToolSearchText,
   truncateUtf8Bytes,
 }
 export type {
+  AvenloToolDeferralConfig,
+  AvenloToolDeferralContract,
+  DeferredToolRegisterOptions,
+  DeferredToolSearchHit,
   ExplainLimits,
   ExplainWidgetInput,
   ExplainWidgetMeta,
+  IndexedDeferredTool,
   ReadonlyPtcBindingFunction,
   ReadonlyPtcBindingNamespace,
   ReadonlyPtcJsonValue,
@@ -82,6 +111,7 @@ export type {
   ReadonlyPtcRuntimeLike,
   ReadonlyPtcSandboxPolicy,
   ReadonlyPtcToolOutput,
+  ToolDeferralSavingsReport,
   Utf8TruncationResult,
 }
 
@@ -97,11 +127,8 @@ export const Config: z<Config> = z.object({
 export const name = 'avenlo-explain'
 
 const INLINE_EXPLANATIONS_GUIDE = [
-  '讲解原理、算法、架构或公式时优先调用 avenlo_explain_widget 构建自包含（无外链/CDN）自由交互探索实验台（带默认参数、滑块/步进器）；禁止强行插入测验，仅在已获准记忆内构造类比并严禁臆测背景。',
-  '容器自适应且禁止越界（禁写 height: 100vh; overflow-y: auto 内部滚动陷阱），'
-  + '配色遵循 --avenlo-explain-{fg,bg,surface,muted,border,primary,primary-fg} 与 [data-ds-dark-theme]，'
-  + '禁止在微件底部重复手写通用反馈或追问按钮。',
-  '交互回传使用 window.avenloExplain.{setState,fillPrompt,sendPrompt,reportReaction}（explored/aha/confused）与 window.avenloMath；其余画布规范见工具 schema。',
+  '当讲解涉及多变量交互、状态流转、算法推演或公式直觉（且非极简直答场景）时，调用 avenlo_explain_widget 构建自包含（无外链/CDN）自由交互探索实验台（带默认参数、滑块/步进器）；禁止强行插入测验，仅在已获准记忆内构造类比并严禁臆测背景。',
+  '容器自适应且禁写 height: 100vh; overflow-y: auto 内部滚动陷阱，配色遵循 --avenlo-explain-{fg,bg,surface,muted,border,primary,primary-fg} 与 [data-ds-dark-theme]，禁止在微件底部重复手写通用反馈或追问按钮；回传走 window.avenloExplain.{setState,fillPrompt,sendPrompt,reportReaction}（explored/aha/confused）与 window.avenloMath。',
 ].join('\n')
 
 /**
@@ -121,16 +148,21 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     scope.on('system-prompt/assemble', async (_assembly, _context, next) => {
       const assembly = await next()
       if (!assembly.tools.some(tool => tool.name === EXPLAIN_TOOL_NAME)) return assembly
+      if (assembly.sections.some(section => section.name === 'avenlo:inline-explanations')) return assembly
+      const section = {
+        name: 'avenlo:inline-explanations',
+        interpolate: false,
+        text: INLINE_EXPLANATIONS_GUIDE,
+      }
+      const nextSections = [...assembly.sections]
+      const insertAt = nextSections.findIndex(
+        item => item.name === 'avenlo:editable-graphs' || item.name === 'avenlo:voice-spoken',
+      )
+      if (insertAt === -1) nextSections.push(section)
+      else nextSections.splice(insertAt, 0, section)
       return {
         ...assembly,
-        sections: [
-          ...assembly.sections,
-          {
-            name: 'avenlo:inline-explanations',
-            interpolate: false,
-            text: INLINE_EXPLANATIONS_GUIDE,
-          },
-        ],
+        sections: nextSections,
       }
     })
   })

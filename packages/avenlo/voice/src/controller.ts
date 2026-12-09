@@ -33,6 +33,10 @@ import type { SessionId, Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { AliyunVoiceProvider } from './aliyun/client.js'
 import { presentFinalTranscript, presentRecognizedTranscript } from './conversation.js'
 import { LiveDelegations } from './live-delegations.js'
+import {
+  precipitateVoiceCallOnHangup,
+  type VoiceHangupPrecipitationPayload,
+} from './hangup-precipitation.js'
 import { briefLiveDelegation, renderWorkerHandoff, type TranscriptLine } from './handoff.js'
 import { PLUGIN_ID } from './ids.js'
 import type { LiveConnectionCode } from './kinds.js'
@@ -150,6 +154,8 @@ export interface LiveCallProviderOptions {
   readonly turnSettleMs?: number
   /** Safety timer while a continuation awaits another final transcript. */
   readonly turnContinuationMs?: number
+  /** Optional non-blocking observer invoked asynchronously after hangup when meaningful speech was recorded. */
+  readonly onCallTranscriptSettled?: (payload: VoiceHangupPrecipitationPayload) => void | Promise<void>
 }
 
 const VERIFIED_ASR_MAX_SESSIONS = 64
@@ -251,6 +257,7 @@ export class LiveCallRegistry {
   private readonly pluginState: PluginStateApi | (() => PluginStateApi | undefined) | undefined
   private readonly turnSettleMs: number
   private readonly turnContinuationMs: number
+  private readonly onCallTranscriptSettled: ((payload: VoiceHangupPrecipitationPayload) => void | Promise<void>) | undefined
 
   constructor(
     private readonly resolveAgent: (sessionId: string) => Agent | undefined,
@@ -264,6 +271,7 @@ export class LiveCallRegistry {
     this.pluginState = providers.pluginState
     this.turnSettleMs = providers.turnSettleMs ?? 0
     this.turnContinuationMs = Math.max(this.turnSettleMs, providers.turnContinuationMs ?? 3_000)
+    this.onCallTranscriptSettled = providers.onCallTranscriptSettled
   }
 
   /**
@@ -368,6 +376,7 @@ export class LiveCallRegistry {
         onDiscardVerifiedAsr: (sid, messageId) => {
           this.deleteVerifiedAsrMessage(sid, messageId)
         },
+        onCallTranscriptSettled: this.onCallTranscriptSettled,
       })
       eventBridge.attach(session)
       this.calls.set(callToken, session)
@@ -627,6 +636,7 @@ class LiveCallSession {
   private lastReplyTextOnly = false
   private lastUsage: { source: LiveUsageSource; metrics: readonly LiveUsageMetric[] } | undefined
   private spoken: TranscriptLine[] = []
+  private precipitatedOnClose = false
   private readonly receiptLog = new LiveTaskReceiptLog()
   private readonly seenDelegationIds = new Set<string>()
   private readonly dispatchedAsrIds = new Set<string>()
@@ -659,6 +669,7 @@ class LiveCallSession {
   private readonly playback: SpokenPlaybackCoordinator
   private readonly onVerifiedAsr: ((sessionId: string, messageId: string, rawAsrText: string) => void) | undefined
   private readonly onDiscardVerifiedAsr: ((sessionId: string, messageId: string) => void) | undefined
+  private readonly onCallTranscriptSettled: ((payload: VoiceHangupPrecipitationPayload) => void | Promise<void>) | undefined
   private downgradedReasoningBaseline: DowngradedReasoningBaseline | undefined
   private userChangedModelSelectionDuringCall = false
 
@@ -680,6 +691,7 @@ class LiveCallSession {
     turnContinuationMs: number
     onVerifiedAsr?: (sessionId: string, messageId: string, rawAsrText: string) => void
     onDiscardVerifiedAsr?: (sessionId: string, messageId: string) => void
+    onCallTranscriptSettled?: (payload: VoiceHangupPrecipitationPayload) => void | Promise<void>
   }) {
     this.callToken = options.callToken
     this.callId = options.callId
@@ -696,6 +708,7 @@ class LiveCallSession {
     this.turnContinuationMs = options.turnContinuationMs
     this.onVerifiedAsr = options.onVerifiedAsr
     this.onDiscardVerifiedAsr = options.onDiscardVerifiedAsr
+    this.onCallTranscriptSettled = options.onCallTranscriptSettled
     this.silence = new CompanionSilenceTracker(this.hostCtx, this.sessionId)
     this.instructionRefresher = new InstructionRefreshCoordinator({
       initialInstructions: options.initialInstructions,
@@ -946,6 +959,7 @@ class LiveCallSession {
     if (this.closeAttempt !== undefined) return this.closeAttempt
     if (!this.closing) {
       this.closing = true
+      this.scheduleHangupPrecipitation()
       this.playback.close()
       this.sessionTurnsWithTools.clear()
       this.spokenLogicalResults.clear()
@@ -1437,6 +1451,7 @@ class LiveCallSession {
   }
 
   private recordOmniTranscript(content: string): void {
+    this.recordSpoken('user', content)
     try {
       presentRecognizedTranscript(this.agent.session, content)
     } catch (error: unknown) {
@@ -1495,6 +1510,7 @@ class LiveCallSession {
     const transcript: LiveTranscript = { role: 'user', text: content, turn: ++this.ownedUserTurn, final: true }
     this.lastTranscript = transcript
     this.lastReplyTextOnly = false
+    this.recordSpoken('user', content)
     this.emit({ type: 'transcript', transcript })
     this.playback.revokeOmniGrant()
     this.playback.discardOwnedStreamState()
@@ -1634,6 +1650,7 @@ class LiveCallSession {
       }
       const transcript: LiveTranscript = { role: 'assistant', text: finalText, turn: ++this.ownedAssistantTurn, final: true }
       this.lastTranscript = transcript
+      this.recordSpoken('assistant', finalText)
       this.emit({ type: 'transcript', transcript })
       if (this.syncSilentState()) {
         this.settleOwnedIdlePhase()
@@ -1699,7 +1716,7 @@ class LiveCallSession {
       }
       if (!update.present) continue
       if (update.present.role === 'assistant' && !this.playback.hasValidOmniGrant()) continue
-      this.spoken.push({ role: update.present.role, text: update.present.text })
+      this.recordSpoken(update.present.role, update.present.text)
       try {
         presentFinalTranscript(this.agent.session, {
           role: update.present.role,
@@ -1710,6 +1727,37 @@ class LiveCallSession {
         // Conversation present must not take down the live call.
       }
     }
+  }
+
+  private recordSpoken(role: 'user' | 'assistant', rawText: string): void {
+    const text = rawText.trim()
+    if (text.length === 0) return
+    const last = this.spoken[this.spoken.length - 1]
+    if (last?.role === role && last.text === text) return
+    this.spoken.push({ role, text })
+    if (this.spoken.length > 64) {
+      this.spoken.splice(0, this.spoken.length - 64)
+    }
+  }
+
+  private scheduleHangupPrecipitation(): void {
+    if (this.precipitatedOnClose) return
+    this.precipitatedOnClose = true
+    if (this.spoken.length === 0) return
+    const snapshot = this.spoken.slice()
+    const hostCtx = this.hostCtx
+    const sessionId = this.sessionId
+    const callId = this.callId
+    const onSettled = this.onCallTranscriptSettled
+    queueMicrotask(() => {
+      void precipitateVoiceCallOnHangup({
+        ctx: hostCtx,
+        sessionId,
+        callId,
+        spoken: snapshot,
+        ...(onSettled === undefined ? {} : { onSettled }),
+      }).catch(() => undefined)
+    })
   }
 
   private queueSend(message: LiveClientMessage): void {

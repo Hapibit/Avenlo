@@ -464,11 +464,15 @@
     - id: tool-goal
       name: '@deepseek-ai/dsh-tool-goal'
 
-    # Consecutive-repeat reminders on the tool chain.
+    # Consecutive-repeat, edit-thrashing, pre-completion verification, and context meter guard.
     - id: repeat-tool-reminder
       name: '@deepseek-ai/dsh-repeat-tool-reminder'
       config:
         thresholds: [3, 5, 8]
+        crossToolErrorThresholds: [3, 5, 8]
+        fileEditThresholds: [4, 7]
+        preCompletionVerify: true
+        contextPressureMeter: true
         argumentsPreviewChars: 500
 
     # The shared base enables the stable model-facing web_search and web_fetch

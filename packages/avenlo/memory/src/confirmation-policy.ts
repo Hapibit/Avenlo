@@ -163,16 +163,15 @@ export function inferMemoryMetadata(input: {
   const isStudy = input.domain === 'study' || isStudyMemoryText(combined)
   const isProject = input.domain === 'project' || input.scopeKind === 'workspace' || isProjectMemoryText(combined)
 
+  // 仅学习域口头自述“已掌握”降为 `reviewing` 待延迟复测；非学习域（如排障/避坑“已解决/已修复”）保持 `active`，
+  // 防止刚写入的宝贵排障结论因标为 `resolved` 而立刻在核心记忆、召回与目录中全链路隐身。
   const selfClaimedMastery = /(?:已掌握|已经掌握|彻底懂了|彻底掌握|不再出错|\bmastered\b)/iu.test(input.text)
-  const selfClaimedResolved = /(?:已解决|已修复|已完成|\bresolved\b)/iu.test(input.text)
   const explicitMastery: MemoryMastery = input.mastery ?? (
     isStudy && selfClaimedMastery
       ? 'reviewing'
-      : selfClaimedResolved || (!isStudy && selfClaimedMastery)
-        ? 'resolved'
-        : /(?:薄弱|不太熟|不熟悉|没学过|没接触过|零基础|总是错|容易错|老是错|卡住|卡壳|混淆)/u.test(input.text)
-          ? 'weak'
-          : 'active'
+      : /(?:薄弱|不太熟|不熟悉|没学过|没接触过|零基础|总是错|容易错|老是错|卡住|卡壳|混淆)/u.test(input.text)
+        ? 'weak'
+        : 'active'
   )
 
   let studyTopic: string | undefined

@@ -582,12 +582,16 @@ export async function generateFallbackEphemeralChat(
       let finishedStop = false
       let hitMaxTokens = false
       let streamErrorDetail = ''
-      for await (const chunk of prepared.stream({
+      const streamRequest = {
         ...prepared.config,
         system,
         messages,
         signal,
-      })) {
+      }
+      const chunkStream = prepared.streamEphemeral !== undefined
+        ? prepared.streamEphemeral(streamRequest)
+        : prepared.stream(streamRequest)
+      for await (const chunk of chunkStream) {
         signal.throwIfAborted()
         if (chunk.type === 'text-delta') deltaText += chunk.text
         else if (chunk.type === 'block-end' && chunk.block.type === 'text') endedText += chunk.block.text

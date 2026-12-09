@@ -96,26 +96,27 @@ interface InFlightSemanticQuery {
  */
 export function normalizeUnitFloat32Vector(vector: readonly number[]): Float32Array | undefined {
   if (!Array.isArray(vector) || vector.length === 0) return undefined
+  const nums: readonly number[] = vector
   let scale = 0
-  for (let index = 0; index < vector.length; index += 1) {
-    if (!(index in vector)) return undefined
-    const value = vector[index]
+  for (let index = 0; index < nums.length; index += 1) {
+    if (!(index in nums)) return undefined
+    const value = nums[index]
     if (typeof value !== 'number' || !Number.isFinite(value)) return undefined
     const abs = Math.abs(value)
     if (abs > scale) scale = abs
   }
   if (scale === 0 || !Number.isFinite(scale)) return undefined
   let sumSq = 0
-  for (let index = 0; index < vector.length; index += 1) {
-    const scaled = vector[index]! / scale
+  for (let index = 0; index < nums.length; index += 1) {
+    const scaled = (nums[index] ?? 0) / scale
     sumSq += scaled * scaled
   }
   const scaledNorm = Math.sqrt(sumSq)
   if (scaledNorm === 0 || !Number.isFinite(scaledNorm)) return undefined
-  const unit = new Float32Array(vector.length)
+  const unit = new Float32Array(nums.length)
   let nonZero = false
-  for (let index = 0; index < vector.length; index += 1) {
-    const normalized = (vector[index]! / scale) / scaledNorm
+  for (let index = 0; index < nums.length; index += 1) {
+    const normalized = ((nums[index] ?? 0) / scale) / scaledNorm
     if (!Number.isFinite(normalized)) return undefined
     unit[index] = normalized
     if (unit[index] !== 0) nonZero = true
@@ -134,7 +135,7 @@ export function dotNormalizedFloat32Vectors(a: Float32Array, b: Float32Array): n
   if (len !== b.length) return Number.NaN
   let dot = 0
   for (let index = 0; index < len; index += 1) {
-    dot += a[index]! * b[index]!
+    dot += (a[index] ?? 0) * (b[index] ?? 0)
   }
   return dot
 }

@@ -56,6 +56,20 @@ export interface PracticeBoundaryState {
   readonly note?: string
 }
 
+/** Compact live 4-tier diagnostic scaffolding state projected into `avenlo-practice` `pluginState`. */
+export interface PracticeScaffoldingProjection {
+  /** Active scaffolding tier (`1..4`). */
+  readonly tier: 1 | 2 | 3 | 4
+  /** Semantic stage label matching `tier`. */
+  readonly tierKind: 'conceptual_question' | 'targeted_clue' | 'structural_outline' | 'worked_micro_example'
+  /** Most recently diagnosed learner blocker class. */
+  readonly blocker: 'misconception' | 'recall_gap' | 'syntax_friction' | 'overwhelmed'
+  /** Current streak of consecutive failed verification runs. */
+  readonly consecutiveFailures: number
+  /** Concise diagnostic check question bounded for `pluginState`. */
+  readonly diagnosticPrompt: string
+}
+
 /** Bounded JSON payload written to `avenlo-practice` `pluginState` while `mode === 'protected-core'`. */
 export interface PracticePluginStateSnapshot {
   /** Active mode discriminator. */
@@ -74,6 +88,8 @@ export interface PracticePluginStateSnapshot {
   readonly turnLease?: { readonly active: boolean; readonly expiresAt: number }
   /** Optional short summary of the agreed division of work. */
   readonly note?: string
+  /** Live 4-tier diagnostic scaffolding state updated from practice verification outcomes. */
+  readonly scaffolding?: PracticeScaffoldingProjection
   /** Concise behavioral reminder for the logical model. */
   readonly guidance: string
 }
@@ -99,6 +115,59 @@ export interface SlotInspectionSummary {
   readonly humanSlotIds: readonly string[]
   readonly aiSlotIds: readonly string[]
   readonly malformed: readonly string[]
+}
+
+/** Per-file human/AI slot completion summary collected during practice test verification. */
+export interface PracticeVerifiedSlotSummary {
+  /** Workspace-relative POSIX path of the inspected protected file. */
+  readonly filePath: string
+  /** Whether any `AVENLO:HUMAN-*`, `AVENLO:AI-*`, or `TODO(human)` markers were present. */
+  readonly hasMarkers: boolean
+  /** Remaining uncompleted human slot identifiers in this file. */
+  readonly remainingHumanSlotIds: readonly string[]
+  /** AI-owned slot identifiers present in this file. */
+  readonly aiSlotIds: readonly string[]
+  /** Malformed slot marker diagnostics, if any. */
+  readonly malformed: readonly string[]
+}
+
+/** Machine-readable failure reason attached to `avenlo/practice-verified` when `passed` is `false`. */
+export type PracticeVerificationFailureReason =
+  | 'test-failed'
+  | 'test-threw'
+  | 'background-promoted'
+  | 'tampered'
+  | 'snapshot-overflow'
+
+/**
+ * Structured event payload emitted on `avenlo/practice-verified` whenever a whitelisted
+ * test command completes or fails under `'protected-core'` practice protection.
+ */
+export interface PracticeVerifiedEvent {
+  /** Owning root Session identifier. */
+  readonly sessionId: SessionId
+  /** Workspace root path where the test verification ran. */
+  readonly workspaceRoot: string
+  /** Whitelisted test command executed. */
+  readonly command: string
+  /** `true` only when the test succeeded without error, background promotion, or protected-file tampering. */
+  readonly passed: boolean
+  /** Active protected glob rules at verification time. */
+  readonly protectedGlobs: readonly string[]
+  /** Workspace-relative paths of all snapshotted protected files covered by this verification. */
+  readonly protectedPaths: readonly string[]
+  /** Protected file paths that were tampered with and rolled back (empty when untampered). */
+  readonly tamperedPaths: readonly string[]
+  /** Bounded per-file slot completion inspection across protected files. */
+  readonly slots: readonly PracticeVerifiedSlotSummary[]
+  /** Total count of remaining uncompleted human slots across inspected protected files. */
+  readonly remainingHumanSlotCount: number
+  /** `true` when inspected protected files have zero remaining human slots and zero malformed markers. */
+  readonly allHumanSlotsCompleted: boolean
+  /** ISO-8601 UTC timestamp when verification settled. */
+  readonly verifiedAt: string
+  /** Failure category when `passed` is `false`. */
+  readonly failureReason?: PracticeVerificationFailureReason
 }
 
 /** Structured diagnostic marker embedded into blocked tool guard messages for UI parsing. */

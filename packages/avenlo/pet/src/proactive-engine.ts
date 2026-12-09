@@ -844,6 +844,14 @@ export class ProactiveEngine {
   }
 
   /**
+   * Immediately abort any in-flight Tier B background generation when the user starts a live turn,
+   * preventing proactive whispers from competing with interactive chat latency or RPM quota.
+   */
+  onTurnStart(): void {
+    this.abortTierB()
+  }
+
+  /**
    * Immediately abort in-flight Tier B calls and clear bubbles within `<10ms` on `avenlo/panic-silent`.
    * @param silent - Whether emergency silence is engaged.
    */
@@ -1385,9 +1393,20 @@ export class ProactiveEngine {
       ...(recentOpener ? { recentOpener } : {}),
     })
 
+    let llmAttempts = 0
+    const chargeTierBTokens = (outputText = ''): void => {
+      if (llmAttempts <= 0) return
+      const promptCost = estimateTokens(promptByMoment) * llmAttempts
+      const spent = promptCost + estimateTokens(outputText)
+      this.tierBTokensToday = settings.dailyMaxTokens > 0
+        ? Math.min(settings.dailyMaxTokens, this.tierBTokensToday + spent)
+        : (this.tierBTokensToday + spent)
+      llmAttempts = 0
+    }
     try {
       let rawText: string | undefined
       if (agent !== undefined) {
+        llmAttempts += 1
         const ephemeral = await agent.tryGenerateEphemeral({
           prompt: promptByMoment,
           includeSystemContext: false,
@@ -1398,26 +1417,31 @@ export class ProactiveEngine {
         if (ephemeral.kind === 'text') {
           rawText = ephemeral.text
         } else if (this.ctx !== undefined && !isSignalAborted(ctrl.signal) && isAgentIdle(agent)) {
-          rawText = await this.generateFallbackTierB(agent, promptByMoment, ctrl.signal)
+          const fallback = await this.generateFallbackTierB(agent, promptByMoment, ctrl.signal)
+          llmAttempts += fallback.attempts
+          rawText = fallback.text
         }
       } else if (this.ctx !== undefined && !isSignalAborted(ctrl.signal) && this.allRootsIdle()) {
-        rawText = await this.generateFallbackTierB(undefined, promptByMoment, ctrl.signal)
+        const fallback = await this.generateFallbackTierB(undefined, promptByMoment, ctrl.signal)
+        llmAttempts += fallback.attempts
+        rawText = fallback.text
       }
-      if (isSignalAborted(ctrl.signal) || !this.canContinueTick(agent)) return 'aborted'
+      if (isSignalAborted(ctrl.signal) || !this.canContinueTick(agent)) {
+        chargeTierBTokens()
+        return 'aborted'
+      }
       const completedAt = Math.max(nowMs, this.now())
       this.refreshDay(completedAt)
       const completedDay = localDayKey(completedAt)
       if (rawText === undefined) {
+        chargeTierBTokens()
         this.lastAnyEmitAt = completedAt
         this.kindLastAt.set(moment, completedAt)
         return 'skipped'
       }
 
       const trimmed = rawText.trim()
-      const tokensSpent = estimateTokens(promptByMoment) + estimateTokens(trimmed)
-      this.tierBTokensToday = settings.dailyMaxTokens > 0
-        ? Math.min(settings.dailyMaxTokens, this.tierBTokensToday + tokensSpent)
-        : (this.tierBTokensToday + tokensSpent)
+      chargeTierBTokens(trimmed)
 
       const recordSkipOrEmpty = (): void => {
         this.tierBTurnsToday += 1
@@ -1494,6 +1518,7 @@ export class ProactiveEngine {
       this.onSyncPetAction?.()
       return 'emitted'
     } catch {
+      chargeTierBTokens()
       if (isSignalAborted(ctrl.signal) || !this.canContinueTick(agent)) {
         return 'aborted'
       }
@@ -1512,9 +1537,9 @@ export class ProactiveEngine {
     agent: Agent | undefined,
     prompt: string,
     signal: AbortSignal,
-  ): Promise<string | undefined> {
+  ): Promise<{ readonly text: string | undefined; readonly attempts: number }> {
     const llm = this.ctx?.get('llm')
-    if (llm === undefined) return undefined
+    if (llm === undefined) return { text: undefined, attempts: 0 }
     const headerConfig = agent?.session.requestHeader()?.config
     const defaultSel = readOptionalDefaultModel(this.ctx)
     const provider = headerConfig?.provider
@@ -1523,14 +1548,16 @@ export class ProactiveEngine {
     const model = headerConfig?.model
       ?? (agent?.options.model?.trim() ? agent.options.model : undefined)
       ?? defaultSel?.model
-    if (!provider || !model) return undefined
+    if (!provider || !model) return { text: undefined, attempts: 0 }
     const stillIdle = (): boolean => (agent !== undefined ? isAgentIdle(agent) : this.allRootsIdle())
     const budgets = [TIER_B_MAX_TOKENS, TIER_B_RETRY_TOKENS] as const
+    let attempts = 0
     for (const [attempt, budget] of budgets.entries()) {
       const prepared = await llm.prepareCall({ provider, model, maxTokens: budget }, signal, pickLowReasoningEffort)
       if (signal.aborted || !stillIdle()) {
-        return undefined
+        return { text: undefined, attempts }
       }
+      attempts += 1
       let deltaText = ''
       let endedText = ''
       let finishedStop = false
@@ -1545,7 +1572,7 @@ export class ProactiveEngine {
         ? prepared.streamEphemeral(request)
         : prepared.stream(request)
       for await (const chunk of chunkStream) {
-        if (isSignalAborted(signal) || !stillIdle()) return undefined
+        if (isSignalAborted(signal) || !stillIdle()) return { text: undefined, attempts }
         if (chunk.type === 'text-delta') deltaText += chunk.text
         else if (chunk.type === 'block-end' && chunk.block.type === 'text') endedText += chunk.block.text
         else if (chunk.type === 'finish') {
@@ -1555,9 +1582,9 @@ export class ProactiveEngine {
       }
       const text = (deltaText.trim().length > 0 ? deltaText : endedText).trim()
       if (hitMaxTokens && text.length === 0 && attempt + 1 < budgets.length) continue
-      return finishedStop && text.length > 0 ? text : undefined
+      return { text: finishedStop && text.length > 0 ? text : undefined, attempts }
     }
-    return undefined
+    return { text: undefined, attempts }
   }
 
   /** Stop periodic timers and abort any in-flight Tier B request cleanly. */

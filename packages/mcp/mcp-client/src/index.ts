@@ -19,6 +19,7 @@ import { scopeOf } from '@deepseek-ai/dsh-scope'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { DEFAULT_MAX_INSTRUCTION_BYTES, RECONNECT_DEFAULTS, resolveReconnectPolicy, startConnection } from './connection.ts'
 import type { ReconnectConfig } from './connection.ts'
+import { getMcpRegistry, redactServerConfig } from './registry.ts'
 import { registerServerContext } from './server-context.ts'
 import {
   DEFAULT_DEFER_LOADING_MODE,
@@ -37,7 +38,23 @@ import {
 import type {} from '@deepseek-ai/dsh-tools'
 
 export { createMcpToolDefinition, disposeToolGeneration } from './tools.ts'
-export type { McpResult, McpToolDefinitionOptions, McpToolSpilloverHandler, ToolBridgeOptions } from './tools.ts'
+export type { McpResult, McpToolDefinitionOptions, McpToolSpilloverHandler, McpToolSummary, ToolBridgeOptions } from './tools.ts'
+export {
+  MCP_REGISTRY_SYMBOL,
+  McpRuntimeRegistry,
+  getMcpRegistry,
+  redactServerConfig,
+  redactUrlCredentials,
+  sanitizeMcpError,
+} from './registry.ts'
+export type {
+  McpConnectionStatus,
+  McpLiveServerHandle,
+  McpLiveState,
+  McpReconnectDiagnostics,
+  McpRedactedConfig,
+  McpServerSnapshot,
+} from './registry.ts'
 export { compactToolInputSchema } from './schema-compact.ts'
 export {
   DEFAULT_READ_RESULT_CONTEXT_LINES,
@@ -296,7 +313,21 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // The supervisor owns the client/transport generations, the reconnect
   // loop, and the live tool registrations; disposal stops reconnection,
   // quiesces in-flight work, and unregisters the current generation.
-  const connection = startConnection(ctx, config, reconnect)
+  const registry = getMcpRegistry(ctx)
+  const connection = startConnection(ctx, config, reconnect, {
+    onStateChange: () => { registry.notify() },
+  })
+  const rawEntry: unknown = Reflect.get(ctx.fiber, 'entry')
+  const entryId = typeof rawEntry === 'object' && rawEntry !== null && typeof Reflect.get(rawEntry, 'id') === 'string'
+    ? Reflect.get(rawEntry, 'id') as string
+    : `mcp-server-${config.serverName}`
+  const redactedConfig = redactServerConfig(config)
+  ctx.effect(() => registry.register({
+    id: entryId,
+    config: redactedConfig,
+    inspect: () => connection.inspect(),
+    reconnectNow: () => connection.reconnectNow(),
+  }), 'mcp-client.registry')
   registerServerContext(ctx, config.serverName, connection)
   let stopping: Promise<void> | undefined
   const dispose = (): Promise<void> => stopping ??= connection.dispose()

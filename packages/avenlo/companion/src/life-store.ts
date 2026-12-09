@@ -88,7 +88,16 @@ function checkGenerationExpected(source: LifeSource, actual: GenerationExpected)
     throw new Error('companion life: target changed since generation was requested')
   }
 }
-const OPTIONAL_SETTING_KEYS = new Set(['autoScheduleEnabled', 'autoScheduleSessionId', 'teachingStyle'])
+const OPTIONAL_SETTING_KEYS = new Set([
+  'autoScheduleEnabled',
+  'autoScheduleSessionId',
+  'teachingStyle',
+  'proactiveEnabled',
+  'proactiveVoiceEnabled',
+  'proactiveVoiceHotkey',
+  'proactiveDailyMaxTurns',
+  'proactiveDailyMaxTokens',
+])
 
 function validSettings(settings: LifeSettings): void {
   for (const key of [
@@ -130,6 +139,43 @@ function validSettings(settings: LifeSettings): void {
     && teachingStyle !== 'concise-direct'
   ) {
     throw new Error('companion life: invalid teachingStyle')
+  }
+  const proactiveEnabled: unknown = settings.proactiveEnabled
+  if (proactiveEnabled !== undefined && typeof proactiveEnabled !== 'boolean') {
+    throw new Error('companion life: invalid proactiveEnabled')
+  }
+  const proactiveVoiceEnabled: unknown = settings.proactiveVoiceEnabled
+  if (proactiveVoiceEnabled !== undefined && typeof proactiveVoiceEnabled !== 'boolean') {
+    throw new Error('companion life: invalid proactiveVoiceEnabled')
+  }
+  const proactiveVoiceHotkey: unknown = settings.proactiveVoiceHotkey
+  if (
+    proactiveVoiceHotkey !== undefined
+    && (typeof proactiveVoiceHotkey !== 'string'
+      || Array.from(proactiveVoiceHotkey).length > 64
+      || /[\x00-\x1f\x7f]/u.test(proactiveVoiceHotkey))
+  ) {
+    throw new Error('companion life: invalid proactiveVoiceHotkey')
+  }
+  const proactiveDailyMaxTurns: unknown = settings.proactiveDailyMaxTurns
+  if (
+    proactiveDailyMaxTurns !== undefined
+    && (typeof proactiveDailyMaxTurns !== 'number'
+      || !Number.isInteger(proactiveDailyMaxTurns)
+      || proactiveDailyMaxTurns < 0
+      || proactiveDailyMaxTurns > 100)
+  ) {
+    throw new Error('companion life: invalid proactiveDailyMaxTurns')
+  }
+  const proactiveDailyMaxTokens: unknown = settings.proactiveDailyMaxTokens
+  if (
+    proactiveDailyMaxTokens !== undefined
+    && (typeof proactiveDailyMaxTokens !== 'number'
+      || !Number.isInteger(proactiveDailyMaxTokens)
+      || proactiveDailyMaxTokens < 0
+      || proactiveDailyMaxTokens > 500_000)
+  ) {
+    throw new Error('companion life: invalid proactiveDailyMaxTokens')
   }
 }
 function parseSettings(value: unknown): LifeSettings {

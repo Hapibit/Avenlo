@@ -401,6 +401,11 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         parameters: [{ name: 'agent', description: 'the live agent whose policy is changing.' }, { name: 'policy', description: 'the new effective policy.' }],
       },
       {
+        signature: 'clearSessionGrants(session: Session): void',
+        description: 'Clear all in-memory session-scoped approval grants for one session.',
+        parameters: [{ name: 'session', description: 'session whose temporary allowlist should be cleared.' }],
+      },
+      {
         signature: 'async request(req: ApprovalRequest): Promise<ApprovalOutcome>',
         description: 'Ask the composed answerers to decide one readonly same-process request. The service borrows the request, agent, session, and live signal directly. The request requires an open turn because the audit pair must be enclosed by the durable log\'s commit/replay boundary; an idle ask rejects before appending anything. The answerer phase always produces an outcome: an aborted signal yields `\'cancelled\'`, a missing or throwing answerer yields `\'unavailable\'` (fail closed), and a rogue non-vocabulary return value is normalized to `\'unavailable\'`. A failure that prevents either audit append from committing still rejects because returning an unlogged decision would violate the pair. Session contains post-commit observer failures, so an authoritative append cannot reject the request or suppress its matching audit event.',
         parameters: [{ name: 'req', description: 'the pending decision (agent, tool identity, reason, signal).' }],
@@ -954,6 +959,18 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'Current runtime status summary.',
       },
       {
+        signature: '@Remote async discoverLocalEmbeddings(signal: AbortSignal): Promise<readonly LocalEmbeddingProbeOutcome[]>',
+        description: 'Probe loopback Ollama and LM Studio endpoints for ready local embedding models.',
+        parameters: [{ name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Per-target probe outcomes in default target order.',
+      },
+      {
+        signature: '@Remote async testEmbeddingConnection( request: EmbeddingProbeRequest, signal: AbortSignal, ): Promise<EmbeddingProbeResult>',
+        description: 'Test connectivity and vector dimensions for a local loopback or remote HTTPS embedding endpoint. Automatically resolves stored Bailian credentials when testing an official DashScope HTTPS host without an explicit key.',
+        parameters: [{ name: 'request', description: 'Target provider hint, endpoint URL, model identifier, and optional API key.' }, { name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Discriminated probe result with dimensions and latency, or a secret-redacted error message.',
+      },
+      {
         signature: '@Remote localPdfOcrStatus(signal: AbortSignal): Promise<KnowledgeLocalPdfOcrStatus>',
         description: 'Read the effective source (`custom`, `bundled`, or `none`) and built-in desktop availability of local CPU PP-OCRv5 runtime and model directories.',
         parameters: [{ name: 'signal', description: 'Request cancellation signal.' }],
@@ -1031,6 +1048,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'Upload result preserving structured `KnowledgeUploadError` details.',
       },
       {
+        signature: 'async readSourceForSession( sessionId: string, request: { readonly path?: string readonly label?: string readonly page?: number readonly line?: number readonly maxChars?: number }, signal?: AbortSignal, ): Promise<{ readonly found: boolean readonly path?: string readonly content?: string readonly page?: number readonly startLine?: number readonly endLine?: number readonly section?: string readonly libraryName?: string readonly truncated?: boolean readonly reason?: string }>',
+        description: 'Read a bounded knowledge-base passage for a Host sibling plugin (e.g. `avenlo_graph_read_material` resolving `kb` sources). Attempts direct `store.read` by path/page/line first, falling back to a bounded index search when exact path lookup misses.',
+        parameters: [{ name: 'sessionId', description: 'Live or historical root Session identifier.' }, { name: 'request', description: 'Target knowledge source coordinates (`path`, `label`, `page`, `line`, `maxChars`).' }, { name: 'signal', description: 'Optional cancellation signal.' }],
+        returns: 'Structured excerpt result with `found: true` and bounded content, or `found: false` when unavailable.',
+      },
+      {
         signature: '@Remote async listLibraries(signal: AbortSignal): Promise<readonly KnowledgeLibrarySummary[]>',
         description: 'List all standalone RAGLite libraries, automatically adopting any legacy workspace directories.',
         parameters: [{ name: 'signal', description: 'Request cancellation signal.' }],
@@ -1106,6 +1129,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: '检查当前是否存在未巩固线索。',
         parameters: [{ name: 'sessionId', description: '可选目标会话标识。' }],
         returns: '存在未巩固线索时返回 true。',
+      },
+      {
+        signature: 'needsHygieneConsolidation?(sessionId?: string): boolean',
+        description: '零模型调用检查当前记忆库是否存在可由 Auto-Dream 自动暂存合并草稿的重复聚类。 即使对话期间未产生被动线索（例如全部通过工具显式保存），仍可按需触发睡前整理。',
+        parameters: [{ name: 'sessionId', description: '可选目标会话标识。' }],
+        returns: '存在待整理重复聚类且尚未积满 `dream-hygiene` 草稿时返回 true。',
       },
       {
         signature: 'consolidateDream( sessionId: string, dayOrSignal?: string | AbortSignal, signal?: AbortSignal, ): Promise<MemoryConsolidateResult>',
@@ -1348,6 +1377,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: '按紧急度排序的到期学习条目列表。',
       },
       {
+        signature: '@Remote listOwnerDueStudyReviews( limit: number | undefined, signal: AbortSignal, ): Promise<{ readonly record: MemoryRecord; readonly urgency: number }[]>',
+        description: 'Owner 全局视角列出所有已到期或濒临遗忘的学习复习条目。',
+        parameters: [{ name: 'limit', description: '最多返回的复习条目数，默认 10。' }, { name: 'signal', description: '请求取消信号。' }],
+        returns: '按紧急度排序的到期学习条目列表。',
+      },
+      {
         signature: '@Remote rollbackCausalClosure( agent: Agent, targetTxIdOrRecordId: string, signal: AbortSignal, ): Promise<{ readonly restored: MemoryRecord[] readonly contaminatedIds: readonly MemoryId[] readonly needsReverifyIds: readonly MemoryId[] }>',
         description: '按事务 ID 或出错版本 ID 执行前向版本级因果闭包外科回滚。',
         parameters: [{ name: 'agent', description: '当前选中的活跃根 Agent。' }, { name: 'targetTxIdOrRecordId', description: '目标事务 ID 或被污染的记忆版本 ID。' }, { name: 'signal', description: '请求取消信号。' }],
@@ -1372,6 +1407,18 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: '实际更新、删除与跳过条数统计。',
       },
       {
+        signature: '@Remote listPendingSubagentProposals( agent: Agent, signal: AbortSignal, ): Promise<{ readonly count: number; readonly previews: readonly { readonly id: string; readonly text: string }[] }>',
+        description: '读取当前根会话待确认的新整理记忆建议数量与脱敏预览。',
+        parameters: [{ name: 'agent', description: '当前选中的活跃根 Agent。' }, { name: 'signal', description: '请求取消信号。' }],
+        returns: '待处理数量与前 6 条预览文本。',
+      },
+      {
+        signature: '@Remote dismissSubagentProposals( agent: Agent, signal: AbortSignal, ): Promise<{ readonly dismissed: number }>',
+        description: '忽略当前根会话待处理的记忆建议，不再弹出确认条。',
+        parameters: [{ name: 'agent', description: '当前选中的活跃根 Agent。' }, { name: 'signal', description: '请求取消信号。' }],
+        returns: '本次忽略的条目数量。',
+      },
+      {
         signature: '@Remote settleSubagentProposals( agent: Agent, signal: AbortSignal, ): Promise<{ readonly committed: MemoryRecord[]; readonly drafts: MemoryDraft[]; readonly abstained: number }>',
         description: '手动结算当前根会话待处理的子代理提案箱 Outbox。',
         parameters: [{ name: 'agent', description: '当前选中的活跃根 Agent。' }, { name: 'signal', description: '请求取消信号。' }],
@@ -1388,6 +1435,30 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: '手动触发后台向量索引预热（供设置页一键预热或配置变更后执行）。',
         parameters: [{ name: 'signal', description: '请求取消信号。' }],
         returns: '预热条数与是否跳过的状态。',
+      },
+      {
+        signature: '@Remote async inspectHealth(agent: Agent, signal: AbortSignal): Promise<MemoryHealthReport>',
+        description: '会话侧只读记忆健康与抗腐化审计（零模型调用，仅审计当前会话可见范围）。',
+        parameters: [{ name: 'agent', description: '当前选中的活跃根 Agent。' }, { name: 'signal', description: '请求取消信号。' }],
+        returns: '当前会话可见范围的记忆健康审计报告。',
+      },
+      {
+        signature: '@Remote async inspectOwnerHealth(signal: AbortSignal): Promise<MemoryHealthReport>',
+        description: 'Owner 全局视角只读记忆健康与抗腐化审计（零模型调用，覆盖全库范围）。',
+        parameters: [{ name: 'signal', description: '请求取消信号。' }],
+        returns: '全库记忆健康审计报告。',
+      },
+      {
+        signature: '@Remote async runDreamHygiene(agent: Agent, signal: AbortSignal): Promise<MemoryDreamHygieneResult>',
+        description: '会话侧执行 Auto-Dream 2.0 安全维护：为重复聚类幂等暂存人工可审阅合并草稿，绝不静默删改记忆。',
+        parameters: [{ name: 'agent', description: '当前选中的活跃根 Agent。' }, { name: 'signal', description: '请求取消信号。' }],
+        returns: '实时健康报告、本次新暂存合并草稿与幂等跳过计数。',
+      },
+      {
+        signature: '@Remote async runOwnerDreamHygiene(signal: AbortSignal): Promise<MemoryDreamHygieneResult>',
+        description: 'Owner 全局视角执行 Auto-Dream 2.0 安全维护：为全库重复聚类幂等暂存人工可审阅合并草稿。',
+        parameters: [{ name: 'signal', description: '请求取消信号。' }],
+        returns: '实时健康报告、本次新暂存合并草稿与幂等跳过计数。',
       },
     ],
   },
@@ -1510,6 +1581,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: '读取拥有者的个人待办。',
         parameters: [{ name: 'signal', description: '当前界面请求取消信号。' }],
         returns: '当前待办快照。',
+      },
+      {
+        signature: '@Remote async getDailyBriefing( request: { readonly sessionId?: string; readonly maxItems?: number } | undefined, signal: AbortSignal, ): Promise<readonly DailyBriefingItem[]>',
+        description: '跨源聚合「今日简报」待兑现条目（个人待办 + 搭子承诺 + 记忆约定），已完成待办自动过滤并按紧急度去重排序。',
+        parameters: [{ name: 'request', description: '可选会话身份与返回条数上限（1..10，默认 6）。' }, { name: 'signal', description: '当前界面请求取消信号。' }],
+        returns: '去重后的今日待兑现条目列表，附带一键勾选所需的原始主键与版本号。',
       },
       {
         signature: '@Remote async addTodo(input: { text: string; dueAt: number | null }, signal: AbortSignal): Promise<TodoRecord>',
@@ -1733,13 +1810,13 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'Whether the feeding or hydration treat was accepted.',
       },
       {
-        signature: '@Remote getProactiveSettings( request: { petId?: string }, signal: AbortSignal, ): { enabled: boolean vibePreset: PetVibePreset ambientSightEnabled: boolean voiceEnabled: boolean voiceHotkey: string desktopWatchEnabled: boolean warehouseDir: string edgePeekEnabled: boolean windowSupervisorEnabled: boolean dailyTurnsUsed: number dailyTokensUsed: number dailyMaxTurns: number dailyMaxTokens: number }',
+        signature: '@Remote getProactiveSettings( request: { petId?: string }, signal: AbortSignal, ): { enabled: boolean vibePreset: PetVibePreset ambientSightEnabled: boolean voiceEnabled: boolean voiceHotkey: string desktopWatchEnabled: boolean warehouseDir: string organizeRules: NormalizedOrganizeUserRules edgePeekEnabled: boolean windowSupervisorEnabled: boolean dailyTurnsUsed: number dailyTokensUsed: number dailyMaxTurns: number dailyMaxTokens: number }',
         description: 'Read the authoritative persisted proactive chat preset, opt-in state, ambient sight flag, and daily usage.',
         parameters: [{ name: 'request', description: 'Optional `{ petId }` selector (defaults to legacy or first available pet).' }, { name: 'signal', description: 'Request cancellation signal.' }],
         returns: 'Persisted proactive settings and usage counters.',
       },
       {
-        signature: '@Remote async setProactiveSettings( request: { petId?: string enabled?: boolean vibePreset?: PetVibePreset ambientSightEnabled?: boolean voiceEnabled?: boolean voiceHotkey?: string dailyMaxTurns?: number dailyMaxTokens?: number desktopWatchEnabled?: boolean warehouseDir?: string edgePeekEnabled?: boolean windowSupervisorEnabled?: boolean }, signal: AbortSignal, ): Promise<{ ok: boolean enabled: boolean vibePreset: PetVibePreset ambientSightEnabled: boolean voiceEnabled: boolean voiceHotkey: string desktopWatchEnabled: boolean warehouseDir: string edgePeekEnabled: boolean windowSupervisorEnabled: boolean dailyTurnsUsed: number dailyTokensUsed: number dailyMaxTurns: number dailyMaxTokens: number }>',
+        signature: '@Remote async setProactiveSettings( request: { petId?: string enabled?: boolean vibePreset?: PetVibePreset ambientSightEnabled?: boolean voiceEnabled?: boolean voiceHotkey?: string dailyMaxTurns?: number dailyMaxTokens?: number desktopWatchEnabled?: boolean warehouseDir?: string organizeRules?: PetOrganizeUserRules edgePeekEnabled?: boolean windowSupervisorEnabled?: boolean }, signal: AbortSignal, ): Promise<{ ok: boolean enabled: boolean vibePreset: PetVibePreset ambientSightEnabled: boolean voiceEnabled: boolean voiceHotkey: string desktopWatchEnabled: boolean warehouseDir: string organizeRules: NormalizedOrganizeUserRules edgePeekEnabled: boolean windowSupervisorEnabled: boolean dailyTurnsUsed: number dailyTokensUsed: number dailyMaxTurns: number dailyMaxTokens: number }>',
         description: 'Update proactive chat vibe preset, opt-in flag, optional ceilings, voice settings, and ambient sight toggle, returning the full committed proactive state.',
         parameters: [{ name: 'request', description: 'Desired proactive chat settings patch.' }, { name: 'signal', description: 'Request cancellation signal.' }],
         returns: 'Updated proactive state and daily usage counters.',
@@ -1757,10 +1834,16 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'Delivery status receipt `{ ok, mode, error? }`.',
       },
       {
-        signature: '@Remote async organizeFiles( request: { petId?: string; paths: readonly string[]; warehouseDir?: string }, signal: AbortSignal, ): Promise<PetOrganizeBatchResult>',
+        signature: '@Remote async organizeFiles( request: { petId?: string; paths: readonly string[]; warehouseDir?: string; rules?: PetOrganizeUserRules }, signal: AbortSignal, ): Promise<PetOrganizeBatchResult>',
         description: 'Organize dropped or newly discovered local files into semantic folders with reversible `node:sqlite` ledger tracking. Bypasses LLM sessions (`0` tokens) and never deletes original files.',
-        parameters: [{ name: 'request', description: 'Target pet identifier, absolute local file paths, and optional custom warehouse folder.' }, { name: 'signal', description: 'Request cancellation signal.' }],
+        parameters: [{ name: 'request', description: 'Target pet identifier, absolute local file paths, and optional custom warehouse folder or organizer rules override.' }, { name: 'signal', description: 'Request cancellation signal.' }],
         returns: 'Batch organization result containing moved ledger entries and per-file failure reasons.',
+      },
+      {
+        signature: '@Remote async previewOrganizeFiles( request: { petId?: string; paths: readonly string[]; warehouseDir?: string; rules?: PetOrganizeUserRules }, signal: AbortSignal, ): Promise<readonly PetOrganizePreviewItem[]>',
+        description: 'Preview planned file organization moves and skips without creating folders, opening SQLite, or mutating disk. Uses the pet\'s saved warehouse folder and custom organizer rules unless overridden in `request`.',
+        parameters: [{ name: 'request', description: 'Target pet identifier, candidate absolute local file paths (max 200), and optional warehouse/rule overrides.' }, { name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Read-only list of discriminated dry-run preview outcomes (`move` or `skip`).',
       },
       {
         signature: '@Remote async refileOrganizedEntry( request: { petId?: string; entryId: string; category: string; warehouseDir?: string }, signal: AbortSignal, ): Promise<{ ok: boolean; entry?: PetOrganizedEntry; error?: string }>',
@@ -1785,6 +1868,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Return all built-in warehouse organization category names.',
         parameters: [{ name: 'signal', description: 'Request cancellation signal.' }],
         returns: 'Read-only list of built-in category labels.',
+      },
+      {
+        signature: '@Remote async listOrganizedEntries( request: { limit?: number; status?: \'moved\' | \'undone\' | \'all\'; category?: string } | undefined, signal: AbortSignal, ): Promise<readonly PetOrganizedEntry[]>',
+        description: 'Query organized file ledger entries newest-first with optional status, category, and limit filters without creating or mutating SQLite or disk state.',
+        parameters: [{ name: 'request', description: 'Optional filter criteria (`limit` clamped to `1..200`, `status`, and `category`).' }, { name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Read-only newest-first list of matching organized ledger entries.',
       },
       {
         signature: '@Remote playPet(petId: string, name: string, appearanceRevision: number, signal: AbortSignal): Promise<PlaybackRecord>',
@@ -1912,6 +2001,18 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Inspect collaboration slots (`AVENLO:HUMAN-*`, `AVENLO:AI-*`, `TODO(human)`) in one workspace file.',
         parameters: [{ name: 'sessionId', description: 'Exact live root Session selected by the owner.' }, { name: 'filePath', description: 'Relative path inside the Session workspace.' }, { name: 'signal', description: 'Cancellation signal.' }],
         returns: 'Parsed slot summary for UI or diagnostics.',
+      },
+      {
+        signature: '@Remote async revokeTurnLease(sessionId: string, signal: AbortSignal): Promise<PracticeUiStatus>',
+        description: 'Immediately revoke any active temporary AI turn lease on the root Session while keeping the current `\'protected-core\'` boundary intact.',
+        parameters: [{ name: 'sessionId', description: 'Exact live root Session selected by the owner.' }, { name: 'signal', description: 'Cancellation signal.' }],
+        returns: 'Updated practice protection status with `turnLease` cleared.',
+      },
+      {
+        signature: '@Remote async listProtectedSlots(sessionId: string, signal: AbortSignal): Promise<SlotInspectionSummary[]>',
+        description: 'Scan protected workspace files for pending human collaboration slots (`TODO(human)` and `AVENLO:HUMAN-*`) within strict file-count and byte bounds.',
+        parameters: [{ name: 'sessionId', description: 'Exact live root Session selected by the owner.' }, { name: 'signal', description: 'Cancellation signal.' }],
+        returns: 'Sorted list of protected files containing pending human slots or malformed markers.',
       },
     ],
   },
@@ -3322,6 +3423,36 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
     description: 'Compares public registry responses on the Host; the Client owns the initial selection.',
     methods: [
       {
+        signature: '@Remote async mcpListServers(): Promise<McpServerListResult>',
+        description: 'List configured and live MCP tool servers without exposing secret values.',
+        parameters: [],
+        returns: 'writability flag, target patch path, and redacted server snapshots.',
+      },
+      {
+        signature: '@Remote async mcpAddServer(input: McpServerCreateInput): Promise<McpServerMutationResult>',
+        description: 'Add a new managed MCP server (`stdio` or `streamable-http`) into the profile patch.',
+        parameters: [{ name: 'input', description: 'server configuration payload.' }],
+        returns: 'mutation outcome with redacted server view on success.',
+      },
+      {
+        signature: '@Remote async mcpSetServerEnabled(serverName: string, enabled: boolean): Promise<McpServerMutationResult>',
+        description: 'Enable or disable one managed MCP server entry.',
+        parameters: [{ name: 'serverName', description: 'unique server namespace.' }, { name: 'enabled', description: 'desired active state.' }],
+        returns: 'mutation outcome with updated redacted server snapshot.',
+      },
+      {
+        signature: '@Remote async mcpRemoveServer(serverName: string): Promise<McpServerMutationResult>',
+        description: 'Remove one managed MCP server entry from configuration.',
+        parameters: [{ name: 'serverName', description: 'unique server namespace.' }],
+        returns: 'mutation outcome.',
+      },
+      {
+        signature: '@Remote async mcpReconnectServer(serverName: string): Promise<McpServerDiagnosticResult>',
+        description: 'Run a one-click reconnect and tool-discovery diagnostic for one MCP server.',
+        parameters: [{ name: 'serverName', description: 'unique server namespace.' }],
+        returns: 'measured latency, resulting status, discovered tools, and sanitized error.',
+      },
+      {
         signature: '@Remote async fastest(): Promise<string | null>',
         description: 'Race npm and npmmirror HTTPS ping responses through the Host\'s fetch proxy. Concurrent readers share a probe; a winner cancels and awaits the other request.',
         parameters: [],
@@ -3571,6 +3702,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'The durably stored schedule. Cancellation does not roll back an in-flight write.',
       },
       {
+        signature: '@Remote(\'create\') async createTask(request: ScheduleRemoteCreateRequest, signal?: AbortSignal): Promise<ScheduleRemoteCreateResult>',
+        description: 'Create a reminder from the Remote management interface, optionally creating a fresh Session in the chosen Workspace when no `sessionId` is supplied.',
+        parameters: [{ name: 'request', description: 'Task title, prompt, timing selector, and target Session or Workspace.' }, { name: 'signal', description: 'Optional cancellation checked before persistence begins.' }],
+        returns: 'The newly created catalog entry or a structured input error.',
+      },
+      {
         signature: '@Remote(\'list\') async list(request: ScheduleListRequest): Promise<ScheduleRecord[]>',
         description: 'Read the selected Session\'s active tasks without resuming its Agent.',
         parameters: [{ name: 'request', description: 'Session whose task list is requested.' }],
@@ -3600,6 +3737,24 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Update the name, instruction, and timing of an active task within the original Session binding without activating the Session or changing saved deliveries.\n\nEach supplied field replaces its stored value; an omitted field keeps it. A name or instruction change alone does not reset the committed target. A Session a delegated child owns returns the non-mutating `subagent_session` result, so an edit cannot re-arm a task bound to a Session delivery can never reach, and the Web editor can explain the refusal through the ordinary result it already renders.',
         parameters: [{ name: 'request', description: 'Task binding, complete observed record, and any combination of timing, name, and instruction.' }, { name: 'signal', description: 'Cancellation checked after domain readiness and FIFO waits, before persistence begins.' }],
         returns: 'The committed record, unchanged record for a no-op, or a non-mutating input/lookup/conflict/refusal result. Storage and lifecycle failures reject; cancellation after a write starts does not roll it back.',
+      },
+      {
+        signature: '@Remote(\'pause\') async pause(request: ScheduleStatusChangeRequest, signal?: AbortSignal): Promise<ScheduleStatusChangeResult>',
+        description: 'Pause an active task without deleting its rule or saved history.',
+        parameters: [{ name: 'request', description: 'Task identity within its original Session binding.' }, { name: 'signal', description: 'Optional cancellation checked before persistence begins.' }],
+        returns: 'The paused task state or a non-mutating lookup/ended result.',
+      },
+      {
+        signature: '@Remote(\'resume\') async resume(request: ScheduleStatusChangeRequest, signal?: AbortSignal): Promise<ScheduleStatusChangeResult>',
+        description: 'Resume a paused task, advancing a recurring schedule past elapsed targets when needed.',
+        parameters: [{ name: 'request', description: 'Task identity within its original Session binding.' }, { name: 'signal', description: 'Optional cancellation checked before persistence begins.' }],
+        returns: 'The re-armed task state or a non-mutating refusal/lookup result.',
+      },
+      {
+        signature: '@Remote(\'runNow\') async runNow(request: ScheduleRunNowRequest, signal?: AbortSignal): Promise<ScheduleRunNowResult>',
+        description: 'Deliver one immediate test run of a task into its bound Session without changing its active/paused status or next scheduled target.',
+        parameters: [{ name: 'request', description: 'Task identity within its original Session binding.' }, { name: 'signal', description: 'Optional cancellation checked before delivery begins.' }],
+        returns: 'The persisted delivery receipt or a structured refusal/failure.',
       },
     ],
   },
@@ -5001,6 +5156,24 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'landed replacements and aggregate Unicode-code-point savings.',
         throws: ['when the session rejects a replacement; replacements committed earlier in the pass remain durable.'],
       },
+      {
+        signature: 'pruneAgedToolResults(session: Session, options: AgedPruneOptions = {}): PruneResult',
+        description: 'Progressively mask oversized tool results older than the most recent `protectRecentUserTurns` user turns using tighter aged character budgets, while keeping recent working context 100% verbatim. Uses the exact same `compaction/prune` shadow-price and `surfaceOp: replace` protocol as pruneSession, preserving rich non-text blocks and Unicode code-point boundaries.',
+        parameters: [{ name: 'session', description: 'session whose aged tool-result surface nodes are rewritten.' }, { name: 'options', description: 'optional overrides for recent-turn protection and aged budgets.' }],
+        returns: 'landed replacements and aggregate Unicode-code-point savings.',
+      },
+      {
+        signature: 'deduplicateRepeatedToolResults( session: Session, options: DuplicatePruneOptions = {}, ): PruneResult',
+        description: 'Losslessly deduplicate identical text-only non-error tool results on the current surface. Whenever two or more eligible surface nodes come from the same tool and contain byte-identical concatenated text of at least `minDuplicateChars` Unicode code points, the latest occurrence is retained 100% verbatim while every older identical occurrence is replaced via the replay-safe `compaction/prune` shadow-price + `surfaceOp: replace` protocol whenever the omission notice strictly reduces character count.',
+        parameters: [{ name: 'session', description: 'session whose current surface is inspected and rewritten.' }, { name: 'options', description: 'optional overrides for the minimum duplicate code-point threshold.' }],
+        returns: 'landed replacements in surface order and aggregate Unicode-code-point savings.',
+      },
+      {
+        signature: 'foldSupersededFileReads( session: Session, options: StaleReadPruneOptions = {}, ): PruneResult',
+        description: 'Fold obsolete file reads on the current surface when either: 1. A newer intact verbatim read of the same canonical path covers the earlier read\'s entire line interval; or 2. A newer successful file mutation (`edit`, `write`, `edit_file`, `write_file`, `str_replace_editor`) of the same canonical path occurred before the protected recent user turns boundary.\n\nReplacements use the replay-safe `compaction/prune` shadow-price + `surfaceOp: replace` protocol and only commit when strictly shrinking.',
+        parameters: [{ name: 'session', description: 'session whose current surface is inspected and rewritten.' }, { name: 'options', description: 'optional overrides for minimum read size and recent-turn protection.' }],
+        returns: 'landed replacements in surface order and aggregate Unicode-code-point savings.',
+      },
     ],
   },
   {
@@ -5775,7 +5948,7 @@ export const EVENT_API: readonly EventApiEntry[] = [
   {
     name: 'approval/request',
     mode: 'waterfall',
-    signature: '\'approval/request\'( this: Scoped<Agent>, req: ApprovalRequestEvent, next: () => Promise<ApprovalOutcome>, ): Promise<ApprovalOutcome>',
+    signature: '\'approval/request\'( this: Scoped<Agent>, req: ApprovalRequestEvent, next: () => Promise<ApprovalResponse>, ): Promise<ApprovalResponse>',
     summary: 'Ask composed answerers for one decision.',
     description: 'Ask composed answerers for one decision. Return an outcome to claim the request or call `next()` to delegate. Scope-filtered dispatch (`@deepseek-ai/dsh-scope`): agent-scoped listeners receive only that agent.',
     parameters: [{ name: 'req', description: 'pending approval request.' }],
@@ -5955,6 +6128,14 @@ export const EVENT_API: readonly EventApiEntry[] = [
     summary: 'Broadcast after a root Session\'s practice boundary (`protect`, `relax`, `grantAllowPath`, or `clear`) commits.',
     description: 'Broadcast after a root Session\'s practice boundary (`protect`, `relax`, `grantAllowPath`, or `clear`) commits.',
     parameters: [{ name: 'payload', description: 'Read-only root Session identity whose practice boundary changed.' }],
+  },
+  {
+    name: 'avenlo/practice-verified',
+    mode: 'emit',
+    signature: '\'avenlo/practice-verified\'(payload: PracticeVerifiedEvent): void',
+    summary: 'Broadcast structured verification results after a whitelisted test run settles under `\'protected-core\'` practice protection (on both pass and failure).',
+    description: 'Broadcast structured verification results after a whitelisted test run settles under `\'protected-core\'` practice protection (on both pass and failure).',
+    parameters: [{ name: 'payload', description: 'Verified paths, slot completion snapshot, and pass/fail verdict.' }],
   },
   {
     name: 'avenlo/silent-changed',
@@ -6589,6 +6770,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface AfterScheduleRecord {\n    readonly id: ScheduleId;\n    readonly kind: \'after\';\n    readonly title: string;\n    readonly prompt: string;\n    readonly afterSeconds: number;\n    readonly scheduledAt: string;\n}',
   },
   {
+    name: 'AgedPruneOptions',
+    declaration: 'export interface AgedPruneOptions {\n    readonly protectRecentUserTurns?: number;\n    readonly agedThresholdChars?: number;\n    readonly agedHeadChars?: number;\n    readonly agedTailChars?: number;\n}',
+  },
+  {
     name: 'Agent',
     declaration: 'export interface Agent {\n    readonly id: SessionId;\n}',
   },
@@ -6705,6 +6890,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type ApiSessionAgentResult = {\n    readonly agent: Agent;\n} | {\n    readonly error: ApiSessionAgentError;\n};',
   },
   {
+    name: 'ApprovalDecisionPayload',
+    declaration: 'export type ApprovalDecisionPayload = {\n    readonly outcome: \'allowed-once\';\n} | {\n    readonly outcome: \'allowed-session\';\n} | {\n    readonly outcome: \'rejected\';\n    readonly feedback?: string;\n};',
+  },
+  {
     name: 'ApprovalOutcome',
     declaration: 'export type ApprovalOutcome = \'allowed-once\' | \'rejected\' | \'cancelled\' | \'unavailable\';',
   },
@@ -6719,6 +6908,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'ApprovalRequestEvent',
     declaration: 'export interface ApprovalRequestEvent {\n    readonly agent: Agent;\n    readonly toolName: string;\n    readonly callId?: ToolCallId;\n    readonly reason?: string;\n    readonly displayReason?: {\n        readonly en: string;\n        readonly [locale: string]: string;\n    };\n    readonly signal?: AbortSignal;\n}',
+  },
+  {
+    name: 'ApprovalResponse',
+    declaration: 'export type ApprovalResponse = ApprovalOutcome | \'allowed-session\' | ApprovalDecisionPayload;',
   },
   {
     name: 'ArchiveSessionOptions',
@@ -7297,6 +7490,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type CyclePhase = \'period\' | \'follicular\' | \'ovulation\' | \'luteal\' | \'pms\';',
   },
   {
+    name: 'DailyBriefingItem',
+    declaration: 'export interface DailyBriefingItem extends ProspectiveIntentItem {\n    readonly rawId?: string;\n    readonly updatedAt?: number;\n}',
+  },
+  {
     name: 'DailyInput',
     declaration: 'export interface DailyInput {\n    readonly time: string;\n    readonly time_zone: string;\n}',
   },
@@ -7449,6 +7646,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type DshEnvironmentKey = `${typeof DSH_ENV_PREFIX}${string}`;',
   },
   {
+    name: 'DuplicatePruneOptions',
+    declaration: 'export interface DuplicatePruneOptions {\n    readonly minDuplicateChars?: number;\n}',
+  },
+  {
     name: 'DynamicCordisPackage',
     declaration: 'export interface DynamicCordisPackage {\n    pluginId: CordisDynamicPluginId;\n    packageId: CordisDynamicPackageId;\n    pluginRunId: CordisDynamicPluginRunId;\n    name: string;\n}',
   },
@@ -7467,6 +7668,22 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'EditGoalRequest',
     declaration: 'export interface EditGoalRequest {\n    readonly objective?: string;\n    readonly maxGoalRounds?: number;\n}',
+  },
+  {
+    name: 'EmbeddingProbeFailure',
+    declaration: 'export interface EmbeddingProbeFailure {\n    readonly ok: false;\n    readonly latencyMs: number;\n    readonly error: string;\n}',
+  },
+  {
+    name: 'EmbeddingProbeRequest',
+    declaration: 'export interface EmbeddingProbeRequest {\n    readonly provider?: string;\n    readonly endpoint: string;\n    readonly model: string;\n    readonly apiKey?: string;\n}',
+  },
+  {
+    name: 'EmbeddingProbeResult',
+    declaration: 'export type EmbeddingProbeResult = EmbeddingProbeSuccess | EmbeddingProbeFailure;',
+  },
+  {
+    name: 'EmbeddingProbeSuccess',
+    declaration: 'export interface EmbeddingProbeSuccess {\n    readonly ok: true;\n    readonly dimensions: number;\n    readonly latencyMs: number;\n    readonly endpoint: string;\n    readonly model: string;\n}',
   },
   {
     name: 'EncodedFileAttachment',
@@ -8094,7 +8311,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'LifeSettings',
-    declaration: 'export type LifeSettings = {\n    moodEnabled: boolean;\n    diaryEnabled: boolean;\n    diaryHour: number;\n    reviewEnabled: boolean;\n    reviewWeeklyDay: number;\n    reviewMonthlyDay: number;\n    promiseEnabled: boolean;\n    scheduleEnabled: boolean;\n    scheduleEvolveHours: number;\n    dayplanEnabled: boolean;\n    dayplanHour: number;\n    autoScheduleEnabled?: boolean;\n    autoScheduleSessionId?: string | null;\n    teachingStyle?: import(\'./types.ts\').CompanionTeachingStyle;\n};',
+    declaration: 'export type LifeSettings = {\n    moodEnabled: boolean;\n    diaryEnabled: boolean;\n    diaryHour: number;\n    reviewEnabled: boolean;\n    reviewWeeklyDay: number;\n    reviewMonthlyDay: number;\n    promiseEnabled: boolean;\n    scheduleEnabled: boolean;\n    scheduleEvolveHours: number;\n    dayplanEnabled: boolean;\n    dayplanHour: number;\n    autoScheduleEnabled?: boolean;\n    autoScheduleSessionId?: string | null;\n    teachingStyle?: import(\'./types.ts\').CompanionTeachingStyle;\n    proactiveEnabled?: boolean;\n    proactiveVoiceEnabled?: boolean;\n    proactiveVoiceHotkey?: string;\n    proactiveDailyMaxTurns?: number;\n    proactiveDailyMaxTokens?: number;\n};',
   },
   {
     name: 'ListEscalationsOptions',
@@ -8179,6 +8396,30 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'LocalAtInput',
     declaration: 'export interface LocalAtInput {\n    readonly date: string;\n    readonly time: string;\n    readonly time_zone: string;\n}',
+  },
+  {
+    name: 'LocalEmbeddingCandidate',
+    declaration: 'export interface LocalEmbeddingCandidate {\n    readonly runtime: LocalEmbeddingRuntimeKind;\n    readonly endpoint: string;\n    readonly model: string;\n    readonly displayName: string;\n}',
+  },
+  {
+    name: 'LocalEmbeddingProbeNoEmbeddingModel',
+    declaration: 'export interface LocalEmbeddingProbeNoEmbeddingModel {\n    readonly status: \'reachable-no-embedding-model\';\n    readonly runtime: LocalEmbeddingRuntimeKind;\n    readonly baseUrl: string;\n    readonly endpoint: string;\n    readonly discoveredModels: readonly string[];\n}',
+  },
+  {
+    name: 'LocalEmbeddingProbeOutcome',
+    declaration: 'export type LocalEmbeddingProbeOutcome = LocalEmbeddingProbeReady | LocalEmbeddingProbeNoEmbeddingModel | LocalEmbeddingProbeUnreachable;',
+  },
+  {
+    name: 'LocalEmbeddingProbeReady',
+    declaration: 'export interface LocalEmbeddingProbeReady {\n    readonly status: \'ready\';\n    readonly runtime: LocalEmbeddingRuntimeKind;\n    readonly baseUrl: string;\n    readonly endpoint: string;\n    readonly models: readonly LocalEmbeddingCandidate[];\n}',
+  },
+  {
+    name: 'LocalEmbeddingProbeUnreachable',
+    declaration: 'export interface LocalEmbeddingProbeUnreachable {\n    readonly status: \'unreachable\';\n    readonly runtime: LocalEmbeddingRuntimeKind;\n    readonly baseUrl: string;\n    readonly reason: string;\n}',
+  },
+  {
+    name: 'LocalEmbeddingRuntimeKind',
+    declaration: 'export type LocalEmbeddingRuntimeKind = \'ollama\' | \'lmstudio\' | \'openai-compatible\';',
   },
   {
     name: 'LocalizedText',
@@ -8325,6 +8566,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type McpResourceRequest = {\n    method: \'resources/list\' | \'resources/templates/list\';\n    cursor?: string;\n} | {\n    method: \'resources/read\';\n    uri: string;\n};',
   },
   {
+    name: 'MemoryAttentionItem',
+    declaration: 'export interface MemoryAttentionItem {\n    readonly id: MemoryId;\n    readonly status: \'stale_suspect\' | \'needs_reverify\';\n    readonly text: string;\n    readonly domain: MemoryDomain;\n    readonly createdAt: string;\n}',
+  },
+  {
     name: 'MemoryCardEditDiff',
     declaration: 'export interface MemoryCardEditDiff {\n    readonly id: MemoryId;\n    readonly cardPath: string;\n    readonly kind: \'modified\' | \'deleted\';\n    readonly oldText: string;\n    readonly newText?: string;\n    readonly blockedReason?: string;\n}',
   },
@@ -8338,11 +8583,15 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'MemoryConsolidateResult',
-    declaration: 'export interface MemoryConsolidateResult {\n    committed: {\n        id: string;\n        text: string;\n        sourceRefs: string[];\n    }[];\n    drafts: {\n        id: string;\n        text: string;\n        reason: string;\n    }[];\n    skippedReason?: string;\n}',
+    declaration: 'export interface MemoryConsolidateResult {\n    committed: {\n        id: string;\n        text: string;\n        sourceRefs: string[];\n    }[];\n    drafts: {\n        id: string;\n        text: string;\n        reason: string;\n    }[];\n    skippedReason?: string;\n    hygieneSummary?: {\n        readonly score: number;\n        readonly stagedMergeDrafts: number;\n        readonly duplicateClusters: number;\n        readonly contradictions: number;\n        readonly attentionItems: number;\n        readonly flakyProceduralCount?: number;\n        readonly flakyProceduralIds?: readonly MemoryId[];\n    };\n}',
   },
   {
     name: 'MemoryContextCondition',
     declaration: 'export type MemoryContextCondition = typeof MEMORY_CONTEXT_CONDITIONS[number];',
+  },
+  {
+    name: 'MemoryContradictionPair',
+    declaration: 'export interface MemoryContradictionPair {\n    readonly key: string;\n    readonly olderId: MemoryId;\n    readonly newerId: MemoryId;\n    readonly olderText: string;\n    readonly newerText: string;\n    readonly reason: \'slot-conflict\' | \'polarity-conflict\';\n    readonly signal: string;\n}',
   },
   {
     name: 'MemoryCue',
@@ -8362,7 +8611,15 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'MemoryDraft',
-    declaration: 'export interface MemoryDraft extends MemoryProposal {\n    id: MemoryId;\n    createdAt: string;\n    draftReason?: \'sensitive\' | \'conflict\' | \'scope-upgrade\' | \'unverified-paraphrase\' | \'cautious\' | \'concurrent-conflict\' | \'subagent-proposal\' | \'oscillation-frozen\' | \'tool-derived\';\n    effectClosureHash?: string;\n    conflictPeerIds?: readonly MemoryId[];\n}',
+    declaration: 'export interface MemoryDraft extends MemoryProposal {\n    id: MemoryId;\n    createdAt: string;\n    draftReason?: \'sensitive\' | \'conflict\' | \'scope-upgrade\' | \'unverified-paraphrase\' | \'cautious\' | \'concurrent-conflict\' | \'subagent-proposal\' | \'oscillation-frozen\' | \'tool-derived\' | \'dream-hygiene\';\n    effectClosureHash?: string;\n    conflictPeerIds?: readonly MemoryId[];\n}',
+  },
+  {
+    name: 'MemoryDreamHygieneResult',
+    declaration: 'export interface MemoryDreamHygieneResult {\n    readonly report: MemoryHealthReport;\n    readonly stagedDrafts: readonly {\n        readonly id: MemoryId;\n        readonly text: string;\n        readonly mergeIds: readonly MemoryId[];\n    }[];\n    readonly skippedExisting: number;\n    readonly flakyProceduralIds?: readonly MemoryId[];\n}',
+  },
+  {
+    name: 'MemoryDuplicateCluster',
+    declaration: 'export interface MemoryDuplicateCluster {\n    readonly key: string;\n    readonly canonicalId: MemoryId;\n    readonly memberIds: readonly MemoryId[];\n    readonly previews: readonly {\n        readonly id: MemoryId;\n        readonly text: string;\n    }[];\n    readonly similarity: number;\n    readonly reason: \'exact\' | \'slot\' | \'near-duplicate\';\n    readonly suggestedMergedText: string;\n}',
   },
   {
     name: 'MemoryEvolution',
@@ -8373,8 +8630,20 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface MemoryEvolutionView extends MemoryEvolution {\n    undone: boolean;\n    undoBlocked?: boolean;\n}',
   },
   {
+    name: 'MemoryFlakyProcedureItem',
+    declaration: 'export interface MemoryFlakyProcedureItem {\n    readonly id: MemoryId;\n    readonly text: string;\n    readonly domain: MemoryDomain;\n    readonly utilityScore: number;\n}',
+  },
+  {
     name: 'MemoryFsrsState',
     declaration: 'export interface MemoryFsrsState {\n    readonly difficulty: number;\n    readonly stabilityDays: number;\n    readonly lastReviewedAt: string;\n    readonly nextReviewAt: string;\n    readonly reps: number;\n    readonly lapses: number;\n    readonly verifiedIntervals: number;\n}',
+  },
+  {
+    name: 'MemoryHealthGrade',
+    declaration: 'export type MemoryHealthGrade = \'healthy\' | \'attention\' | \'rot_risk\';',
+  },
+  {
+    name: 'MemoryHealthReport',
+    declaration: 'export interface MemoryHealthReport {\n    readonly generatedAt: string;\n    readonly score: number;\n    readonly grade: MemoryHealthGrade;\n    readonly summary: {\n        readonly activeCount: number;\n        readonly coreCoveredCount: number;\n        readonly indexedOverflowCount: number;\n        readonly topicBucketCount: number;\n        readonly duplicateClusterCount: number;\n        readonly contradictionCount: number;\n        readonly attentionCount: number;\n        readonly rotCandidateCount: number;\n        readonly flakyProceduralCount?: number;\n    };\n    readonly duplicates: readonly MemoryDuplicateCluster[];\n    readonly contradictions: readonly MemoryContradictionPair[];\n    readonly needsAttention: readonly MemoryAttentionItem[];\n    readonly rotCandidates: readonly MemoryRotCandidate[];\n    readonly flakyProcedures?: readonly MemoryFlakyProcedureItem[];\n    readonly topicBuckets: readonly MemoryTopicBucketSummary[];\n}',
   },
   {
     name: 'MemoryId',
@@ -8449,6 +8718,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface MemoryRevertResult {\n    readonly kind: \'undo\' | \'forget\';\n    readonly restored: MemoryRecord[];\n    readonly affectedIds: MemoryId[];\n}',
   },
   {
+    name: 'MemoryRotCandidate',
+    declaration: 'export interface MemoryRotCandidate {\n    readonly id: MemoryId;\n    readonly text: string;\n    readonly domain: MemoryDomain;\n    readonly scopeKind: MemoryScope[\'kind\'];\n    readonly retention: number;\n    readonly idleDays: number;\n    readonly useCount: number;\n    readonly reason: \'low-retention\' | \'stale-session\';\n}',
+  },
+  {
     name: 'MemoryScope',
     declaration: 'export type MemoryScope = {\n    kind: \'global\';\n} | {\n    kind: \'workspace\';\n    workspaceId: WorkspaceId;\n} | {\n    kind: \'session\';\n    sessionId: SessionId;\n};',
   },
@@ -8463,6 +8736,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'MemorySubagentProposalSource',
     declaration: 'export interface MemorySubagentProposalSource {\n    kind: \'subagent-proposal\';\n    rootSessionId: SessionId;\n    subagentSessionId: SessionId;\n    proposalId: string;\n    baseCommitSeq: number;\n    detail: string;\n    nature: \'reported\' | \'observed\';\n    evidenceRefs?: readonly string[];\n    taintedByExternal?: boolean;\n}',
+  },
+  {
+    name: 'MemoryTopicBucketSummary',
+    declaration: 'export interface MemoryTopicBucketSummary {\n    readonly bucket: string;\n    readonly domain: MemoryDomain;\n    readonly count: number;\n    readonly coreCount: number;\n    readonly hint: string;\n}',
   },
   {
     name: 'MemoryTrustTier',
@@ -8649,6 +8926,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface NativeFileApplication {\n    readonly id: string;\n    readonly name: string;\n    readonly default: boolean;\n    readonly icon: string | null;\n}',
   },
   {
+    name: 'NormalizedOrganizeUserRules',
+    declaration: 'export interface NormalizedOrganizeUserRules {\n    readonly excludePatterns: readonly string[];\n    readonly extensionOverrides: Readonly<Record<string, string>>;\n    readonly keywordOverrides: readonly OrganizeKeywordRule[];\n}',
+  },
+  {
     name: 'NotFutureError',
     declaration: 'export interface NotFutureError {\n    readonly code: \'not_future\';\n    readonly message: string;\n}',
   },
@@ -8715,6 +8996,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'OptionalSessionSeq',
     declaration: 'export type OptionalSessionSeq = SessionSeq | null;',
+  },
+  {
+    name: 'OrganizeKeywordRule',
+    declaration: 'export interface OrganizeKeywordRule {\n    readonly keyword: string;\n    readonly category: string;\n}',
   },
   {
     name: 'OTelEventRecord',
@@ -8818,7 +9103,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'PetDesktopInteractionConfig',
-    declaration: 'export interface PetDesktopInteractionConfig {\n    desktopWatchEnabled?: boolean;\n    warehouseDir?: string;\n    edgePeekEnabled?: boolean;\n    windowSupervisorEnabled?: boolean;\n}',
+    declaration: 'export interface PetDesktopInteractionConfig {\n    desktopWatchEnabled?: boolean;\n    warehouseDir?: string;\n    organizeRules?: PetOrganizeUserRules;\n    edgePeekEnabled?: boolean;\n    windowSupervisorEnabled?: boolean;\n}',
   },
   {
     name: 'PetFrequency',
@@ -8851,6 +9136,26 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'PetOrganizedEntry',
     declaration: 'export interface PetOrganizedEntry {\n    readonly entryId: string;\n    readonly petId: string;\n    readonly sourcePath: string;\n    readonly targetPath: string;\n    readonly fileName: string;\n    readonly category: string;\n    readonly reason: string;\n    readonly status: \'moved\' | \'refiled\' | \'undone\';\n    readonly createdAt: number;\n    readonly updatedAt: number;\n}',
+  },
+  {
+    name: 'PetOrganizePreviewItem',
+    declaration: 'export type PetOrganizePreviewItem = PetOrganizePreviewMoveItem | PetOrganizePreviewSkipItem;',
+  },
+  {
+    name: 'PetOrganizePreviewMoveItem',
+    declaration: 'export interface PetOrganizePreviewMoveItem {\n    readonly action: \'move\';\n    readonly sourcePath: string;\n    readonly targetCategory: string;\n    readonly plannedDestPath: string;\n    readonly reason: string;\n    readonly matchedCustomRule: boolean;\n}',
+  },
+  {
+    name: 'PetOrganizePreviewSkipItem',
+    declaration: 'export interface PetOrganizePreviewSkipItem {\n    readonly action: \'skip\';\n    readonly sourcePath: string;\n    readonly reason: PetOrganizeSkipReason;\n    readonly detail: string;\n}',
+  },
+  {
+    name: 'PetOrganizeSkipReason',
+    declaration: 'export type PetOrganizeSkipReason = \'restricted\' | \'excluded-by-rule\' | \'missing\' | \'not-a-file\' | \'too-large\' | \'already-in-warehouse\' | \'transient\' | \'invalid-path\';',
+  },
+  {
+    name: 'PetOrganizeUserRules',
+    declaration: 'export interface PetOrganizeUserRules {\n    readonly excludePatterns?: readonly string[];\n    readonly extensionOverrides?: Readonly<Record<string, string>>;\n    readonly keywordOverrides?: readonly OrganizeKeywordRule[];\n}',
   },
   {
     name: 'PetPhysics',
@@ -9013,6 +9318,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface PracticeUiStatus {\n    active: boolean;\n    protectedGlobs: string[];\n    allowGlobs?: string[];\n    truncatedProtectedCount?: number;\n    turnLease?: {\n        active: boolean;\n        expiresAt: number;\n    };\n    updatedAt: string | null;\n}',
   },
   {
+    name: 'PracticeVerificationFailureReason',
+    declaration: 'export type PracticeVerificationFailureReason = \'test-failed\' | \'test-threw\' | \'background-promoted\' | \'tampered\' | \'snapshot-overflow\';',
+  },
+  {
+    name: 'PracticeVerifiedEvent',
+    declaration: 'export interface PracticeVerifiedEvent {\n    readonly sessionId: SessionId;\n    readonly workspaceRoot: string;\n    readonly command: string;\n    readonly passed: boolean;\n    readonly protectedGlobs: readonly string[];\n    readonly protectedPaths: readonly string[];\n    readonly tamperedPaths: readonly string[];\n    readonly slots: readonly PracticeVerifiedSlotSummary[];\n    readonly remainingHumanSlotCount: number;\n    readonly allHumanSlotsCompleted: boolean;\n    readonly verifiedAt: string;\n    readonly failureReason?: PracticeVerificationFailureReason;\n}',
+  },
+  {
+    name: 'PracticeVerifiedSlotSummary',
+    declaration: 'export interface PracticeVerifiedSlotSummary {\n    readonly filePath: string;\n    readonly hasMarkers: boolean;\n    readonly remainingHumanSlotIds: readonly string[];\n    readonly aiSlotIds: readonly string[];\n    readonly malformed: readonly string[];\n}',
+  },
+  {
     name: 'PreparedAdapterCall',
     declaration: 'export interface PreparedAdapterCall {\n    readonly model: LlmResolvedModelInfo;\n    readonly streamEphemeral?: (options: GenerateOptions) => AsyncIterable<StreamChunk>;\n    stream(options: GenerateOptions): AsyncIterable<StreamChunk>;\n}',
   },
@@ -9153,6 +9470,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type PromptSubmitResult = {\n    text: string;\n    context?: readonly string[];\n    drop?: undefined;\n} | {\n    drop: string;\n    text?: undefined;\n    context?: undefined;\n};',
   },
   {
+    name: 'ProspectiveIntentItem',
+    declaration: 'export interface ProspectiveIntentItem {\n    readonly id: string;\n    readonly source: ProspectiveIntentSource;\n    readonly text: string;\n    readonly dueAt?: number;\n    readonly targetDate?: string;\n    readonly triggerCue: ProspectiveTriggerCue;\n    readonly priority: number;\n}',
+  },
+  {
+    name: 'ProspectiveIntentSource',
+    declaration: 'export type ProspectiveIntentSource = \'companion-promise\' | \'pet-todo\' | \'memory-promise\';',
+  },
+  {
+    name: 'ProspectiveTriggerCue',
+    declaration: 'export type ProspectiveTriggerCue = \'overdue\' | \'due-soon\' | \'time-window\' | \'return-greeting\' | \'idle-gentle\';',
+  },
+  {
     name: 'ProviderRequestId',
     declaration: 'export type ProviderRequestId = Branded<\'ProviderRequestId\'>;',
   },
@@ -9262,7 +9591,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'RecentNoteInput',
-    declaration: 'export interface RecentNoteInput {\n    text: string;\n    source: MemorySessionSource;\n    sharing: \'session\' | \'shared\';\n    memoryIds?: readonly MemoryId[];\n}',
+    declaration: 'export interface RecentNoteInput {\n    text: string;\n    source: MemorySessionSource;\n    sharing: \'session\' | \'shared\';\n    workspaceId?: string;\n    memoryIds?: readonly MemoryId[];\n}',
   },
   {
     name: 'RecurringScheduleRecord',
@@ -9494,7 +9823,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'ScheduleCatalogEntry',
-    declaration: 'export type ScheduleCatalogEntry = ScheduleRecord & {\n    readonly sessionId: SessionId;\n    readonly status: \'active\' | \'inactive\';\n    readonly lastDelivery?: ScheduleDeliveryReceipt;\n};',
+    declaration: 'export type ScheduleCatalogEntry = ScheduleRecord & {\n    readonly sessionId: SessionId;\n    readonly status: \'active\' | \'inactive\';\n    readonly paused?: boolean;\n    readonly lastDelivery?: ScheduleDeliveryReceipt;\n};',
   },
   {
     name: 'ScheduleCreateRequest',
@@ -9543,6 +9872,30 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'ScheduleRecord',
     declaration: 'export type ScheduleRecord = OneShotScheduleRecord | RecurringScheduleRecord;',
+  },
+  {
+    name: 'ScheduleRemoteCreateRequest',
+    declaration: 'export interface ScheduleRemoteCreateRequest extends ScheduleCreateRequest {\n    readonly sessionId?: SessionId;\n    readonly workspaceId?: WorkspaceId;\n    readonly cwd?: string;\n}',
+  },
+  {
+    name: 'ScheduleRemoteCreateResult',
+    declaration: 'export type ScheduleRemoteCreateResult = {\n    readonly created: true;\n    readonly entry: ScheduleCatalogEntry;\n} | {\n    readonly created: false;\n    readonly code: ScheduleToolError[\'code\'];\n    readonly message: string;\n};',
+  },
+  {
+    name: 'ScheduleRunNowRequest',
+    declaration: 'export interface ScheduleRunNowRequest extends ScheduleDeleteRequest {\n}',
+  },
+  {
+    name: 'ScheduleRunNowResult',
+    declaration: 'export type ScheduleRunNowResult = {\n    readonly id: ScheduleId;\n    readonly ran: true;\n    readonly delivery: ScheduleDeliveryReceipt;\n} | {\n    readonly id: ScheduleId;\n    readonly ran: false;\n    readonly code: \'schedule_not_found\' | \'subagent_session\' | \'session_unavailable\' | \'delivery_failed\';\n    readonly message?: string;\n};',
+  },
+  {
+    name: 'ScheduleStatusChangeRequest',
+    declaration: 'export interface ScheduleStatusChangeRequest extends ScheduleDeleteRequest {\n}',
+  },
+  {
+    name: 'ScheduleStatusChangeResult',
+    declaration: 'export type ScheduleStatusChangeResult = {\n    readonly id: ScheduleId;\n    readonly updated: true;\n    readonly status: \'active\' | \'inactive\';\n    readonly paused: boolean;\n    readonly record: ScheduleRecord;\n} | {\n    readonly id: ScheduleId;\n    readonly updated: false;\n    readonly code: \'schedule_not_found\' | \'schedule_ended\' | \'not_future\' | \'subagent_session\';\n    readonly message?: string;\n};',
   },
   {
     name: 'ScheduleTimingChange',
@@ -10445,6 +10798,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type SshStreamEndpoint = z.infer<typeof streamEndpointSchema>;',
   },
   {
+    name: 'StaleReadPruneOptions',
+    declaration: 'export interface StaleReadPruneOptions {\n    readonly minStaleReadChars?: number;\n    readonly protectRecentUserTurns?: number;\n}',
+  },
+  {
     name: 'StorageBackend',
     declaration: 'export interface StorageBackend {\n    readonly kv?: KvFacet;\n    close(): Promise<void>;\n}',
   },
@@ -10546,7 +10903,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SubagentStartRequest',
-    declaration: 'export interface SubagentStartRequest {\n    readonly cwd?: string;\n    readonly agentPreset?: string;\n    readonly label?: string;\n    readonly prompt: ContentBlock[];\n    readonly parent: Agent;\n    readonly signal: AbortSignal;\n    readonly agentOptions?: AgentOptions;\n    readonly outputSchema?: ObjectJsonSchema;\n    readonly maxDepth?: number;\n}',
+    declaration: 'export interface SubagentStartRequest {\n    readonly cwd?: string;\n    readonly agentPreset?: string;\n    readonly label?: string;\n    readonly prompt: ContentBlock[];\n    readonly parent: Agent;\n    readonly signal: AbortSignal;\n    readonly agentOptions?: AgentOptions;\n    readonly outputSchema?: ObjectJsonSchema;\n    readonly maxDepth?: number;\n    readonly maxSteps?: number;\n    readonly maxIdenticalToolRepeats?: number;\n}',
   },
   {
     name: 'SubagentStopReason',

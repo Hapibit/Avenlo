@@ -75,3 +75,19 @@ export interface ResolvedDuplicatePruneOptions {
   /** Minimum total Unicode code points required before an older duplicate is replaced. */
   readonly minDuplicateChars: number
 }
+
+/** Options for folding stale file reads superseded by newer covering reads or older mutations. */
+export interface StaleReadPruneOptions {
+  /** Minimum total Unicode code points required before a stale file read is folded. Defaults to `512`. */
+  readonly minStaleReadChars?: number
+  /** Number of most recent user-initiated turns whose mutations are protected from folding older reads. Defaults to `1`. */
+  readonly protectRecentUserTurns?: number
+}
+
+/** Validated, detached, deeply immutable options for stale file-read folding. */
+export interface ResolvedStaleReadPruneOptions {
+  /** Minimum total Unicode code points required before a stale file read is folded. */
+  readonly minStaleReadChars: number
+  /** Number of most recent user-initiated turns protected from mutation-triggered folding. */
+  readonly protectRecentUserTurns: number
+}

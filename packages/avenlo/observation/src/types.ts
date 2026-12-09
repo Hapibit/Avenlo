@@ -117,6 +117,37 @@ export interface ObservationSnapshot {
 /** Coordinate space for pointer input and UI bounds (`'screen'` desktop pixels or `'image'` PNG pixels). */
 export type CoordinateSpace = 'screen' | 'image'
 
+/** Whitelisted UI Automation control pattern identifiers surfaced in {@link UiElementNode.patterns}. */
+export type UiAutomationPatternName = 'Invoke' | 'Toggle' | 'SelectionItem' | 'ExpandCollapse' | 'Value'
+
+/** Supported UI Automation semantic invocation patterns for `invoke_element` control actions. */
+export type InvokeElementPattern = 'invoke' | 'toggle' | 'select' | 'expand'
+
+/** Signal source(s) backing a lightweight post-action verification receipt. */
+export type PostActionVerificationSource = 'mad-and-uia' | 'uia' | 'mad' | 'none'
+
+/** Lightweight post-action visual/UIA diff summary attached to {@link ObservationControlReceipt}. */
+export interface PostActionDiff {
+  /** `true` when visual MAD crossed threshold or active window / focused element changed after dispatch. */
+  readonly changed: boolean
+  /** Normalized `64x36` luma Mean Absolute Difference `[0..1]` when before/after thumbnails were sampled. */
+  readonly visualDiffMad?: number
+  /** Sanitized active window label observed after the action settled. */
+  readonly activeWindowAfter?: string
+  /** Sanitized focused UI Automation element descriptor observed after the action settled. */
+  readonly focusedElementAfter?: string
+  /** Verification source(s) that succeeded without degrading. */
+  readonly verificationSource: PostActionVerificationSource
+}
+
+/** Sanitized foreground window and UI Automation focus probe returned by `probeFocusedElement`. */
+export interface FocusedElementProbe {
+  /** Sanitized active foreground window descriptor. */
+  readonly activeWindow?: string
+  /** Sanitized focused UI Automation element label (never password values). */
+  readonly focusedElement?: string
+}
+
 /** Sanitized desktop UI Automation element descriptor within a consented window. */
 export interface UiElementNode {
   /** Compact element identifier within the snapshot (for example `'e1'`). */
@@ -125,6 +156,10 @@ export interface UiElementNode {
   readonly role: string
   /** Sanitized accessible name truncated to at most 120 characters with control characters removed. */
   readonly name: string
+  /** Sanitized UI Automation `AutomationId` truncated to at most 120 characters, when exposed. */
+  readonly automationId?: string
+  /** Whitelisted UI Automation control patterns supported by this element (e.g. `'Invoke'`, `'Toggle'`). */
+  readonly patterns?: readonly string[]
   /** Sanitized value text truncated to at most 120 characters; always omitted when `isPassword` is `true`. */
   readonly value?: string
   /** Screen-space bounding rectangle in physical desktop pixels. */
@@ -276,11 +311,19 @@ export type ObservationAction =
     readonly target: string
     readonly keys: readonly string[]
   }
+  | {
+    readonly kind: 'invoke_element'
+    readonly target?: string
+    readonly automationId?: string
+    readonly name?: string
+    readonly controlType?: string
+    readonly pattern?: InvokeElementPattern
+  }
 
 /** JSON-serializable scalar values returned by an action-capable backend. */
 export type ObservationActionScalar = string | number | boolean | null
 
-/** Receipt returned by `performControlAction` including resolved coordinate mapping. */
+/** Receipt returned by `performControlAction` including resolved coordinate mapping and optional post-action diff. */
 export interface ObservationControlReceipt {
   /** Action kind or backend-reported completion marker. */
   readonly performed: ObservationActionScalar
@@ -290,8 +333,14 @@ export interface ObservationControlReceipt {
   readonly inputCoords?: { readonly x: number; readonly y: number }
   /** Final physical desktop coordinates dispatched to the OS driver when the action carries `(x, y)`. */
   readonly screenCoords?: { readonly x: number; readonly y: number }
+  /** Optional lightweight post-action visual/UIA self-verification receipt. */
+  readonly postActionDiff?: PostActionDiff
   /** Additional scalar receipt fields reported by the underlying backend driver. */
-  readonly [key: string]: ObservationActionScalar | { readonly x: number; readonly y: number } | undefined
+  readonly [key: string]:
+    | ObservationActionScalar
+    | { readonly x: number; readonly y: number }
+    | PostActionDiff
+    | undefined
 }
 
 /** Pluggable host capability seam for read-only desktop inspection and optional input execution. */
@@ -337,6 +386,17 @@ export interface ObservationBackend {
     request: { readonly target?: string; readonly includeFrame?: boolean },
     signal: AbortSignal,
   ): Promise<RawWatchThumbnailSample | null>
+  /**
+   * Probe the active window and focused UI Automation element without reading password values
+   * (used for lightweight post-action self-verification).
+   * @param request - Optional consented target filter.
+   * @param signal - Cancellation signal bounding the probe.
+   * @returns Sanitized active window and focused element descriptor, or `null` when unsupported.
+   */
+  probeFocusedElement?(
+    request: { readonly target?: string },
+    signal: AbortSignal,
+  ): Promise<FocusedElementProbe | null>
   /**
    * Release any persistent helper subprocesses or idle timers owned by the backend.
    */

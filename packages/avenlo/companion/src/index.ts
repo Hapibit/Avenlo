@@ -174,6 +174,19 @@ function readSanitizedDesktopPulse(ctx: Context): ExpressionContextOptions['desk
   }
 }
 
+function readSharedMemoryCount(ctx: Context, now: number): number {
+  const reader: OptionalServiceLookup = ctx
+  const service = reader.get('avenloMemoryDigest')
+  if (!isPlainObject(service) || typeof service['getPetDigest'] !== 'function') return 0
+  try {
+    const items: unknown = Reflect.apply(service['getPetDigest'], service, [now, { maxItems: 12 }])
+    return Array.isArray(items) ? items.length : 0
+  } catch (memoryErr) {
+    void memoryErr
+    return 0
+  }
+}
+
 function hasActiveVoiceCall(ctx: Context): boolean {
   const reader: OptionalServiceLookup = ctx
   const service = reader.get('avenloVoicePresence')
@@ -203,30 +216,14 @@ function zeroCompanionContinuousFloats(payload: CompanionPluginStatePayload): un
   return { ...payload, ...nextMood, ...nextVitals }
 }
 
-function maxCompanionContinuousFloatDelta(
-  previous: CompanionPluginStatePayload,
-  current: CompanionPluginStatePayload,
-): number {
-  let maxDelta = 0
-  if ('mood' in previous && 'mood' in current) {
-    for (const key of ['energy', 'warmth', 'calm'] as const) {
-      maxDelta = Math.max(maxDelta, Math.abs(previous.mood.current[key] - current.mood.current[key]))
-    }
-  }
-  if (previous.vitals !== undefined && current.vitals !== undefined) {
-    for (const key of ['hunger', 'thirst', 'sleepiness'] as const) {
-      maxDelta = Math.max(maxDelta, Math.abs(previous.vitals.current[key] - current.vitals.current[key]))
-    }
-  }
-  return maxDelta
-}
-
 /**
- * 将投射至 `pluginState` 的模拟心情与生理数值量化到 `0.01` 步长，不改动原始 Store 精确快照。
+ * 将投射至 `pluginState` 的模拟心情与生理数值量化到 `0.01` 步长，并过滤已由 `<companion_expression>` 独立投影的
+ * `subjective_insight` 避免双写，不改动原始 Store 精确快照。
  * @param snapshot - `CompanionStore.snapshot()` 返回的已结算全局快照。
  * @returns 字段顺序保持不变、连续浮点已按 `0.01` 分桶的新快照副本。
  */
 export function quantizeCompanionSnapshotForPluginState(snapshot: CompanionSnapshot): CompanionSnapshot {
+  const dedupedGrowth = snapshot.growth.filter(item => item.stream !== 'subjective_insight')
   const quantizedMood: CompanionSnapshot['mood'] = {
     ...snapshot.mood,
     current: {
@@ -236,10 +233,11 @@ export function quantizeCompanionSnapshotForPluginState(snapshot: CompanionSnaps
     },
   }
   if (snapshot.vitals === undefined) {
-    return { ...snapshot, mood: quantizedMood }
+    return { ...snapshot, growth: dedupedGrowth, mood: quantizedMood }
   }
   return {
     ...snapshot,
+    growth: dedupedGrowth,
     mood: quantizedMood,
     vitals: {
       ...snapshot.vitals,
@@ -499,11 +497,12 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     }
     const nextJson = JSON.stringify(payload)
     const structureJson = JSON.stringify(zeroCompanionContinuousFloats(payload))
-    const minorPassiveDriftOnly = !changed
+    // 被动采样（agent/request 触发，changed=false）时，只要离散结构（心情标签、体感阈值提示、成长条目等）未变，
+    // 绝不因浮点衰减漂移覆写 pluginState，彻底阻断 <runtime-context> 整包雪崩重放击穿 KV-Cache。
+    const passiveFloatDriftOnly = !changed
       && lastPublishedPayload !== undefined
       && structureJson === lastPublishedStructureJson
-      && maxCompanionContinuousFloatDelta(lastPublishedPayload, payload) < 0.02
-    if (nextJson !== lastPluginStateJson && !minorPassiveDriftOnly) {
+    if (nextJson !== lastPluginStateJson && !passiveFloatDriftOnly) {
       lastPluginStateJson = nextJson
       lastPublishedPayload = payload
       lastPublishedStructureJson = structureJson
@@ -575,7 +574,14 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     silent: () => store.silent(),
     proactivity: () => store.proactivity(),
     ambientNow: (sessionId?: string, now?: number) => store.ambientNow(sessionId, now),
-    relationshipSummary: (now?: number) => store.relationshipSummary(now),
+    relationshipSummary: (now?: number) => {
+      const safeNow = now ?? Date.now()
+      const day = initializationDay(safeNow)
+      const body = store.bodyOverview(day.slice(0, 7), day, safeNow)
+      const life = store.lifeOverview(day)
+      const sharedMemoryCount = readSharedMemoryCount(ctx, safeNow)
+      return computeRelationshipSummary({ body, life, now: safeNow, sharedMemoryCount })
+    },
     recentPetMoment: (now?: number) => store.getRecentPetMoment(now),
     anger: (now?: number) => store.currentAnger(now),
     bodyOverview: (month: string, day: string, now?: number) => store.bodyOverview(month, day, now),

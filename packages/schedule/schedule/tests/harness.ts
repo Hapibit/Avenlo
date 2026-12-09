@@ -87,7 +87,8 @@ export async function harness(options: {
     return async () => { await facility.closeAll(); unmount() }
   })
   const resolve = vi.fn<Context['sessionController']['resolveAgent']>(async () => { throw new Error('missing Session') })
-  ctx.provide('sessionController', { resolveAgent: resolve } as never)
+  const createSession = vi.fn<Context['sessionController']['create']>(async () => ({ sessionId: SessionId('created-session') }))
+  ctx.provide('sessionController', { resolveAgent: resolve, create: createSession } as never)
   const flush = vi.fn(async () => {})
   ctx.on('session/flush', flush)
   // This fixture supplies flush behavior above; Schedule does not invoke persistence methods directly.
@@ -101,7 +102,7 @@ export async function harness(options: {
   } else {
     fiber = await ctx.plugin(ScheduleService, options.config)
   }
-  return { ctx, service: ctx.schedule, pool, resolve, flush, fiber }
+  return { ctx, service: ctx.schedule, pool, resolve, createSession, flush, fiber }
 }
 
 /**

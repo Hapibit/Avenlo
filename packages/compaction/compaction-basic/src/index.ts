@@ -363,6 +363,29 @@ export class BasicCompactionEngine extends CompactionEngine {
   }
 
   /**
+   * Synchronously resolve the active compaction threshold budget (`thresholdTokens`) for `agent`
+   * using its routed model policy and cached `requestContext().contextWindow` without issuing LLM calls.
+   * Returns `undefined` when route or context capacity is unavailable or invalid.
+   * @param agent - Agent whose active compaction budget is queried.
+   * @returns Active compaction threshold token count, or `undefined` when unavailable.
+   */
+  resolveActivePressureBudgetTokens(agent: Agent): number | undefined {
+    const contextWindow = agent.session.requestContext()?.contextWindow
+    if (contextWindow === undefined || !Number.isInteger(contextWindow) || contextWindow <= 0) {
+      return undefined
+    }
+    const target = conversationTarget(agent)
+    if (target === undefined) return undefined
+    try {
+      const policy = resolveTargetPolicy(this.config, target)
+      const spec = resolveCompactSpec(policy, contextWindow, reservedCompletionTokens(agent, undefined))
+      return spec.thresholdTokens > 0 ? spec.thresholdTokens : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
    * Summarize the replayed conversation region through a direct one-shot
    * `ctx.llm.stream()` call whose prefix reuses the conversation's own system
    * prompt, tools, and messages so the provider's KV cache is not invalidated.
@@ -422,6 +445,7 @@ export class BasicCompactionEngine extends CompactionEngine {
     if (trigger === 'context-overflow') {
       if (prune !== undefined) {
         this._deduplicateToolResults(prune, agent.session, 'before context-overflow recovery')
+        this._foldSupersededFileReads(prune, agent.session, 'before context-overflow recovery')
         prune.pruneSession(agent.session)
         measurement = meter.measure(agent.session)
         this.preCompactionCache.invalidateIfSuperseded(agent.session)
@@ -448,8 +472,9 @@ export class BasicCompactionEngine extends CompactionEngine {
     )
     if (measurement.totalTokens < spec.thresholdTokens) {
       // Pre-threshold 0-LLM progressive observation masking: first run lossless
-      // duplicate tool-result deduplication, then compress aged oversized tool
-      // outputs outside recent user turns before full compaction pressure is reached.
+      // duplicate tool-result deduplication and stale file-read folding, then
+      // compress aged oversized tool outputs outside recent user turns before
+      // full compaction pressure is reached.
       if (
         prune !== undefined
         && spec.progressiveMaskTokens > 0
@@ -461,6 +486,17 @@ export class BasicCompactionEngine extends CompactionEngine {
           'below full compaction threshold',
           targetKey,
         )) {
+          measurement = meter.measure(agent.session)
+        }
+        if (
+          measurement.totalTokens >= spec.progressiveMaskTokens
+          && this._foldSupersededFileReads(
+            prune,
+            agent.session,
+            'below full compaction threshold',
+            targetKey,
+          )
+        ) {
           measurement = meter.measure(agent.session)
         }
         if (measurement.totalTokens >= spec.progressiveMaskTokens) {
@@ -479,7 +515,8 @@ export class BasicCompactionEngine extends CompactionEngine {
       if (proactive !== undefined && proactive.enabled) {
         const proactiveThreshold = Math.floor(spec.thresholdTokens * proactive.triggerRatio)
         let eligibleForProactive = measurement.totalTokens >= proactiveThreshold
-        // Run zero-cost tool-result deduplication and pruning before paying an auxiliary LLM call for proactive AgentFold.
+        // Run zero-cost tool-result deduplication, stale file-read folding, and
+        // pruning before paying an auxiliary LLM call for proactive AgentFold.
         if (eligibleForProactive && prune !== undefined) {
           if (this._deduplicateToolResults(
             prune,
@@ -487,6 +524,18 @@ export class BasicCompactionEngine extends CompactionEngine {
             'before proactive subtask fold',
             targetKey,
           )) {
+            measurement = meter.measure(agent.session)
+            eligibleForProactive = measurement.totalTokens >= proactiveThreshold
+          }
+          if (
+            eligibleForProactive
+            && this._foldSupersededFileReads(
+              prune,
+              agent.session,
+              'before proactive subtask fold',
+              targetKey,
+            )
+          ) {
             measurement = meter.measure(agent.session)
             eligibleForProactive = measurement.totalTokens >= proactiveThreshold
           }
@@ -538,11 +587,17 @@ export class BasicCompactionEngine extends CompactionEngine {
       return null
     }
 
-    // Once pressure qualifies, land the model-free deduplication and pruning
-    // passes before choosing a summary range, then remeasure through the
-    // singleton replay fold.
+    // Once pressure qualifies, land the model-free deduplication, stale
+    // file-read folding, and pruning passes before choosing a summary range,
+    // then remeasure through the singleton replay fold.
     if (prune !== undefined) {
       if (this._deduplicateToolResults(prune, agent.session, 'before compaction', targetKey)) {
+        measurement = meter.measure(agent.session)
+      }
+      if (
+        measurement.totalTokens >= spec.thresholdTokens
+        && this._foldSupersededFileReads(prune, agent.session, 'before compaction', targetKey)
+      ) {
         measurement = meter.measure(agent.session)
       }
       if (measurement.totalTokens >= spec.thresholdTokens) {
@@ -762,6 +817,23 @@ export class BasicCompactionEngine extends CompactionEngine {
     this.ctx.logger.info(
       `duplicate tool-result deduplication: replaced ${deduped.pruned.length} duplicate tool result(s) `
       + `(-${deduped.charsRemoved} chars) ${phase}`,
+    )
+    this.preCompactionCache.invalidateIfSuperseded(session, targetKey)
+    return true
+  }
+
+  /** Run 0-LLM stale file-read folding and invalidate stale pre-compaction on shrink. */
+  private _foldSupersededFileReads(
+    prune: ToolResultPruner,
+    session: Session,
+    phase: string,
+    targetKey?: string,
+  ): boolean {
+    const folded = prune.foldSupersededFileReads(session)
+    if (folded.pruned.length === 0) return false
+    this.ctx.logger.info(
+      `stale file-read folding: replaced ${folded.pruned.length} stale read(s) `
+      + `(-${folded.charsRemoved} chars) ${phase}`,
     )
     this.preCompactionCache.invalidateIfSuperseded(session, targetKey)
     return true

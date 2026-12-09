@@ -1,6 +1,6 @@
 /**
  * 同步原子物化的明文原子 Markdown 卡片层（files/cards/*.md + 只读 INDEX.md）、
- * 受控 CAS 外部编辑差异对账（禁止覆写 trustTier/provenance 头，带 >50% 误删熔断），
+ * 受控 CAS 外部编辑差异对账（禁止覆写 trustTier 与不可变 Frontmatter 头，带 >50% 误删熔断），
  * 以及零 `git` CLI 依赖的纯 Node.js 工作区 4 级多锚定解析。
  */
 import { createHash, randomBytes } from 'node:crypto'

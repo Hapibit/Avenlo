@@ -241,7 +241,7 @@ it('advances evolvedAt on model schedule changes and only updatedAt on human sav
   expect(await readJSON(join(directory, 'schedule.json'))).toMatchObject({ source: 'root-bob', evolvedAt: 1_700_000_002_000, updatedAt: 1_700_000_002_000 })
 })
 
-it('does not let a model silently overwrite legacy plans with unknown provenance', async () => {
+it('does not let a model silently overwrite legacy plans with unknown source', async () => {
   const { directory } = await fixture(); await mkdir(join(directory, 'dayplan'), { recursive: true })
   const planPath = join(directory, 'dayplan', '2026-11-13.json')
   await writeFile(planPath, JSON.stringify({ date: '2026-11-13', dayType: '', hint: '', generatedAt: '', changes: [], title: 'legacy', mood: '', items: [item('00:00', '24:00')] }))

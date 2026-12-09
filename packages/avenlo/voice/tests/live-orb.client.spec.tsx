@@ -120,6 +120,31 @@ describe('inline voice call controls', () => {
     expect(screen.queryByRole('button', { name: zh['action.resumeAudio'] })).toBeNull()
   })
 
+  it('exposes separate end-call and mute buttons with matching titles and no Space shortcut hijack on hangup', () => {
+    const { session, spies } = createFakeLiveSession({ phase: 'listening' })
+    render(<LiveChip {...makeLiveProps(session)} />)
+
+    const endBtn = screen.getByRole('button', { name: zh['chip.ariaActive'] })
+    const muteBtn = screen.getByRole('button', { name: zh['action.mute'] })
+
+    expect(endBtn).not.toBe(muteBtn)
+    expect(endBtn.getAttribute('title')).toBe(zh['chip.ariaActive'])
+    expect(muteBtn.getAttribute('title')).toBe(zh['action.mute'])
+    expect(endBtn.getAttribute('aria-keyshortcuts')).toBe('Escape')
+
+    const spaceOnEnd = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true })
+    endBtn.dispatchEvent(spaceOnEnd)
+    expect(spaceOnEnd.defaultPrevented).toBe(false)
+    expect(spies.toggleMute).not.toHaveBeenCalled()
+
+    fireEvent.click(muteBtn)
+    expect(spies.toggleMute).toHaveBeenCalledOnce()
+    expect(session.stop).not.toHaveBeenCalled()
+
+    fireEvent.click(endBtn)
+    expect(session.stop).toHaveBeenCalledOnce()
+  })
+
   it('keeps retry and close beside the button when an idle call fails', () => {
     const { session, spies } = createFakeLiveSession({
       error: 'API key missing',

@@ -6,6 +6,7 @@ import {
   type DocumentSliceRequest,
   type ParseDocumentOptions,
   type ParsedDocumentResult,
+  buildPdfPageSectionMap,
   detectKnowledgeFormat as detectNativeFormat,
   extractCsvLines,
   extractDocxLines,
@@ -43,7 +44,8 @@ function decodeLineText(bytes: Uint8Array): string {
 
 async function parsePdf(bytes: Uint8Array, limit: number, options: ParseDocumentOptions): Promise<ParsedDocumentResult> {
   const { signal, pdfOcr } = options
-  const { numPages, pages, blankPages } = await extractPdfPages(bytes, signal === undefined ? {} : { signal })
+  const { numPages, pages, blankPages, outline } = await extractPdfPages(bytes, signal === undefined ? {} : { signal })
+  const pageSections = buildPdfPageSectionMap(outline, numPages)
   const ocr = pdfOcr !== undefined && blankPages.length > 0
     ? await recognizeBlankPdfPages(pdfOcr, bytes, blankPages, pages, signal)
     : undefined
@@ -52,7 +54,7 @@ async function parsePdf(bytes: Uint8Array, limit: number, options: ParseDocument
   const chunks: KnowledgeChunk[] = []
   for (const [index, nativeText] of pages.entries()) {
     const page = index + 1
-    chunks.push(...await chunkSourcePage(recognized.get(page) ?? nativeText, page, limit, undefined, signal))
+    chunks.push(...await chunkSourcePage(recognized.get(page) ?? nativeText, page, limit, pageSections.get(page), signal))
     if (page % YIELD_EVERY_PAGES === 0) {
       await yieldToEventLoop()
       signal?.throwIfAborted()

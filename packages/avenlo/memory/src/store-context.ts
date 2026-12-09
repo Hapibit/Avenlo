@@ -11,6 +11,7 @@ import {
   visible as inScope,
 } from './evolution.ts'
 import { computeStudyReviewUrgency, createInitialFsrsState, isFsrsTrackedStudyRecord } from './fsrs.ts'
+import { MIN_INDEX_BUDGET_BYTES, renderMemoryIndexBlock } from './memory-index-dir.ts'
 import {
   computeEbbinghausScore,
   effectiveRecordDomain,
@@ -32,7 +33,7 @@ import type {
   RecentNote,
   RecentNoteInput,
 } from './types.ts'
-import { historySources, memoryValidity } from './validity.ts'
+import { historySources, isRecordValidAtTime, memoryValidity } from './validity.ts'
 
 /** 截断上下文正文时保留的最小 UTF-8 字节数下限。 */
 export const MIN_TRUNCATED_BODY_BYTES = 48
@@ -53,6 +54,10 @@ export interface ContextEntryItem {
   readonly scope: MemoryScope['kind']
   /** 已按字节预算裁剪的正文文本。 */
   readonly text: string
+  /** 可选紧凑程序性技能步骤提示（仅 `<recalled_memory>` 增量召回输出，绝不写入 `<core_memory>`）。 */
+  readonly steps?: readonly string[]
+  /** 可选紧凑程序性避坑提示（仅 `<recalled_memory>` 增量召回输出，绝不写入 `<core_memory>`）。 */
+  readonly pitfalls?: readonly string[]
 }
 
 /** `<core_memory>` 渲染结果及其包含的记忆 ID 集合。 */
@@ -61,6 +66,14 @@ export interface CoreContextResult {
   readonly text: string
   /** 实际纳入渲染结果的记忆 ID 集合。 */
   readonly ids: ReadonlySet<MemoryId>
+}
+
+/** `<recalled_memory>` 渲染结果及其实际纳入的记忆 ID 列表。 */
+export interface RecalledContextResult {
+  /** 渲染完成的 `<recalled_memory>` 文本块；无合格命中时为空字符串。 */
+  readonly text: string
+  /** 实际纳入渲染结果的记忆 ID 列表（按展示顺序）。 */
+  readonly ids: readonly MemoryId[]
 }
 
 /** 稳定态上下文快照的拆分布局结果。 */
@@ -156,12 +169,30 @@ export function formatRecentContextText(notes: readonly RecentNote[]): string {
   return notes.length === 0 ? '' : `<recent_memory>\n${JSON.stringify(notes.map(projectRecentNote))}\n</recent_memory>`
 }
 
+function compactProceduralHintsOf(
+  row: MemoryRecord,
+): { readonly steps?: readonly string[]; readonly pitfalls?: readonly string[] } {
+  const skill = row.proceduralSkill
+  if (skill === undefined) return {}
+  const clampHint = (text: string): string => {
+    const clean = text.replaceAll(/<\/?[\w:-]+[^>]*>/gu, ' ').replaceAll(/\s+/gu, ' ').trim()
+    return clean.length > 80 ? `${clean.slice(0, 79)}…` : clean
+  }
+  const steps = skill.steps.slice(0, 4).map(clampHint).filter(Boolean)
+  const pitfalls = (skill.pitfallCues ?? []).slice(0, 3).map(clampHint).filter(Boolean)
+  return {
+    ...(steps.length > 0 ? { steps } : {}),
+    ...(pitfalls.length > 0 ? { pitfalls } : {}),
+  }
+}
+
 /**
  * 在不超过 UTF-8 字节预算的前提下向条目列表追加单条记录；超限时按字素簇二分截断。
  * @param entries - 可变的已选上下文项数组。
  * @param row - 待追加的记忆记录。
  * @param budget - 允许的最大 UTF-8 字节上限。
  * @param wrap - 将条目数组包装为最终上下文字符串的回调。
+ * @param options - 可选格式化选项；仅 `<recalled_memory>` 启用紧凑程序性步骤/避坑提示，绝不影响 `<core_memory>`。
  * @returns 成功追加（完整或截断）时返回 true，预算不足时返回 false。
  */
 export function appendBoundedContextEntry(
@@ -169,8 +200,29 @@ export function appendBoundedContextEntry(
   row: MemoryRecord,
   budget: number,
   wrap: (items: readonly ContextEntryItem[]) => string,
+  options?: { readonly includeProceduralHints?: boolean },
 ): boolean {
-  const item: ContextEntryItem = { category: row.category, scope: row.scope.kind, text: row.text }
+  const baseItem: ContextEntryItem = { category: row.category, scope: row.scope.kind, text: row.text }
+  if (options?.includeProceduralHints === true && row.proceduralSkill !== undefined) {
+    const hints = compactProceduralHintsOf(row)
+    const fullItem: ContextEntryItem = {
+      ...baseItem,
+      ...(hints.steps === undefined ? {} : { steps: hints.steps }),
+      ...(hints.pitfalls === undefined ? {} : { pitfalls: hints.pitfalls }),
+    }
+    if (Buffer.byteLength(wrap([...entries, fullItem]), 'utf8') <= budget) {
+      entries.push(fullItem)
+      return true
+    }
+    if (hints.steps !== undefined && hints.pitfalls !== undefined) {
+      const stepsOnly: ContextEntryItem = { ...baseItem, steps: hints.steps }
+      if (Buffer.byteLength(wrap([...entries, stepsOnly]), 'utf8') <= budget) {
+        entries.push(stepsOnly)
+        return true
+      }
+    }
+  }
+  const item: ContextEntryItem = baseItem
   if (Buffer.byteLength(wrap([...entries, item]), 'utf8') <= budget) {
     entries.push(item)
     return true
@@ -352,6 +404,7 @@ export function renderRecentContext(params: {
     : undefined
   const filtered = boundedNotes.filter((note) => {
     if (note.sharing === 'session' && note.source.sessionId !== sessionId) return false
+    if (note.workspaceId !== undefined && note.workspaceId !== view.workspaceId) return false
     if (!(note.memoryIds ?? []).every((id) => {
       const row = getActiveRecord(id)
       if (row === undefined || !inScope(row.scope, view)) return false
@@ -385,8 +438,9 @@ export function renderCoreContextFromRecords(params: {
   readonly visible: ReadonlySet<number>
   readonly maxBytes?: number | undefined
   readonly now?: number | undefined
+  readonly contextHint?: 'coding' | 'study' | 'daily' | undefined
 }): CoreContextResult {
-  const { approvedRecords, preferences, maxBytesCap, sessionId, visible, maxBytes, now = Date.now() } = params
+  const { approvedRecords, preferences, maxBytesCap, sessionId, visible, maxBytes, now = Date.now(), contextHint } = params
   const empty: CoreContextResult = { text: '', ids: new Set<MemoryId>() }
   const defaultBudget = Math.min(maxBytesCap, 4096)
   const budget = maxBytes === undefined ? defaultBudget : Math.min(maxBytes, defaultBudget)
@@ -421,66 +475,99 @@ export function renderCoreContextFromRecords(params: {
     return createdDiff !== 0 ? createdDiff : a.id.localeCompare(b.id)
   }
 
+  // 置顶记忆优先占前 5 个席位，保证非置顶的工作区约定与行为纠偏不被大量置顶挤出；若总预算仍有余量再补回其余置顶条目。
+  const isPinnedRow = (row: MemoryRecord): boolean => prefByFact.get(row.factId)?.pinned === true
   const picked = new Map<string, MemoryRecord>()
-  const pinnedRows = outOfWindow
-    .filter(row => prefByFact.get(row.factId)?.pinned === true)
-    .sort(byPriority)
-  for (const row of pinnedRows) picked.set(row.id, row)
+  const allPinnedRows = outOfWindow.filter(isPinnedRow).sort(byPriority)
+  const pinnedPrimary = allPinnedRows.slice(0, 5)
+  const pinnedOverflow = allPinnedRows.slice(5)
+  for (const row of pinnedPrimary) picked.set(row.id, row)
 
-  const topFeedback = outOfWindow
+  const feedbackMatchesContext = (row: MemoryRecord): boolean => {
+    const cond = row.contextCondition
+    if (cond === undefined || cond === 'always' || contextHint === undefined) return true
+    return cond === contextHint
+  }
+  const nonPinnedPool = outOfWindow.filter(row => !isPinnedRow(row) && (row.kind !== 'feedback' || feedbackMatchesContext(row)))
+  const topFeedback = nonPinnedPool
     .filter(row => row.kind === 'feedback' && !picked.has(row.id))
     .sort(byPriority)
     .slice(0, 4)
   for (const row of topFeedback) picked.set(row.id, row)
 
-  const topWorkspace = outOfWindow
+  const topWorkspace = nonPinnedPool
     .filter(row => row.scope.kind === 'workspace' && !picked.has(row.id))
     .sort(byPriority)
     .slice(0, 6)
   for (const row of topWorkspace) picked.set(row.id, row)
 
-  const topUserFacts = outOfWindow
+  const topUserFacts = nonPinnedPool
     .filter(row => row.category === 'user_fact' && !picked.has(row.id))
     .sort(byPriority)
     .slice(0, 5)
   for (const row of topUserFacts) picked.set(row.id, row)
 
-  const topSharedExperiences = outOfWindow
+  const topSharedExperiences = nonPinnedPool
     .filter(row => row.category === 'shared_experience' && !picked.has(row.id))
     .sort(byPriority)
     .slice(0, 3)
   for (const row of topSharedExperiences) picked.set(row.id, row)
 
-  const topAiBackgrounds = outOfWindow
+  const topAiBackgrounds = nonPinnedPool
     .filter(row => row.category === 'ai_background' && !picked.has(row.id))
     .sort(byPriority)
     .slice(0, 2)
   for (const row of topAiBackgrounds) picked.set(row.id, row)
 
-  if (picked.size === 0) return empty
-  const ordered = [...picked.values()].sort(byPriority)
+  const nonPinnedPickedCount = picked.size - pinnedPrimary.length
+  const orderedCore = [...picked.values()].sort(byPriority)
+  const ordered = [...orderedCore, ...pinnedOverflow]
+  if (ordered.length === 0) return empty
   const entries: ContextEntryItem[] = []
   const includedIds = new Set<MemoryId>()
   const wrapCore = (items: readonly ContextEntryItem[]) =>
     `<core_memory>\n${JSON.stringify(items)}\n</core_memory>`
+  // 仅当存在 >= 2 条潜在溢出记录可供 <memory_index> 展示且预算充足时，保底预留目录配额。
+  const hasRealIndexOverflow = outOfWindow.length >= ordered.length + 2 || (nonPinnedPickedCount > 0 && outOfWindow.length > 10)
+  const reservedIndexBytes = budget >= 1024 && hasRealIndexOverflow
+    ? Math.min(300, Math.max(MIN_INDEX_BUDGET_BYTES + 80, Math.floor(budget * 0.14)))
+    : 0
+  const coreBudget = Math.max(256, budget - reservedIndexBytes)
+  const pinnedByteCap = Math.min(1536, Math.floor(coreBudget * 0.45))
   const perEntryCap = ordered.length > 1
-    ? Math.max(MIN_TRUNCATED_BODY_BYTES + 64, Math.floor(budget * 0.45))
-    : budget
+    ? Math.max(MIN_TRUNCATED_BODY_BYTES + 64, Math.floor(coreBudget * 0.42))
+    : coreBudget
+  let pinnedCountIncluded = 0
   for (let idx = 0; idx < ordered.length; idx += 1) {
     const row = ordered[idx]
     if (row === undefined) continue
+    const isPinned = isPinnedRow(row)
     const currentBytes = entries.length === 0 ? 0 : Buffer.byteLength(wrapCore(entries), 'utf8')
-    if (budget - currentBytes < MIN_TRUNCATED_BODY_BYTES + 48) break
+    if (isPinned && nonPinnedPickedCount > 0 && idx < orderedCore.length && pinnedCountIncluded > 0 && currentBytes >= pinnedByteCap) {
+      continue
+    }
+    if (coreBudget - currentBytes < MIN_TRUNCATED_BODY_BYTES + 48) break
     const remainingItems = ordered.length - idx
     const entryBudget = remainingItems > 1 && entries.length < 2
-      ? Math.min(budget, currentBytes + perEntryCap)
-      : budget
+      ? Math.min(coreBudget, currentBytes + perEntryCap)
+      : coreBudget
     if (appendBoundedContextEntry(entries, row, entryBudget, wrapCore)) {
       includedIds.add(row.id)
+      if (isPinned) pinnedCountIncluded += 1
     }
   }
+  if (entries.length === 0) return empty
+  const coreXml = wrapCore(entries)
+  const remBytes = budget - Buffer.byteLength(coreXml, 'utf8') - 1
+  const indexXml = remBytes >= MIN_INDEX_BUDGET_BYTES
+    ? renderMemoryIndexBlock({
+      approvedRecords: outOfWindow,
+      coreIds: includedIds,
+      maxBytes: Math.min(remBytes, 768),
+    })
+    : ''
   return {
-    text: entries.length === 0 ? '' : wrapCore(entries),
+    text: indexXml.length > 0 ? `${coreXml}\n${indexXml}` : coreXml,
     ids: includedIds,
   }
 }
@@ -742,11 +829,12 @@ function recallScopeMultiplier(record: MemoryRecord): number {
 }
 
 /**
- * 对词法 BM25 命中做分差剪枝、可选 2-hop 二分图 PPR 扩展、多样性筛选并按字节预算打包为 `<recalled_memory>`。
+ * 对词法 BM25 命中做分差剪枝、可选 2-hop 二分图 PPR 扩展、多样性筛选并按字节预算打包为 `<recalled_memory>`，
+ * 同时返回实际纳入渲染结果的记忆 ID 列表。
  * @param params - 预召回评分、扩展与打包所需上下文。
- * @returns 有界的 `<recalled_memory>` 文本块；无合格命中时返回空字符串。
+ * @returns 包含 `<recalled_memory>` 文本块及纳入 ID 列表的结构化结果。
  */
-export function renderRelevantContextFromHits(params: {
+export function renderRelevantContextDetailedFromHits(params: {
   readonly sessionId: SessionId
   readonly visible: ReadonlySet<number>
   readonly effective: readonly MemoryRecord[]
@@ -762,7 +850,7 @@ export function renderRelevantContextFromHits(params: {
   readonly budget: number
   readonly limit: number
   readonly now?: number | undefined
-}): string {
+}): RecalledContextResult {
   const {
     sessionId,
     visible,
@@ -788,6 +876,7 @@ export function renderRelevantContextFromHits(params: {
     if (record.mastery === 'mastered' || record.mastery === 'resolved') return false
     if (excludeTexts !== undefined && excludeTexts.has(record.text.trim())) return false
     if (record.expiresAt !== undefined && Date.parse(record.expiresAt) <= now) return false
+    if (!isRecordValidAtTime(record, now)) return false
     const inCurrentWindow = isSessionSource(record.source)
       && record.source.sessionId === sessionId
       && record.source.seqs.some(seq => visible.has(seq))
@@ -799,6 +888,7 @@ export function renderRelevantContextFromHits(params: {
   }
   const scoredCandidates: ScoredMemoryRecord[] = []
   let topEligibleLexicalScore = 0
+  let strongLexicalHits = 0
   for (const hit of scoredHits) {
     const record = effectiveById.get(hit.id)
     if (record === undefined || !isEligibleRecord(record)) continue
@@ -808,6 +898,9 @@ export function renderRelevantContextFromHits(params: {
       // MemGAS + MemoHarness 纯词法相关性分差剪枝（不受置顶/重要度 boost 扭曲）：过滤远低于最优词法命中的噪声尾巴。
       continue
     }
+    if (hit.lexicalScore >= topEligibleLexicalScore * 0.65) {
+      strongLexicalHits += 1
+    }
     // Preserve real BM25 score margin (scaled to 0..0.5 matching PPR scale) instead of an arbitrary 1/(rank+2) cliff.
     const lexicalWeight = 0.5 * (hit.lexicalScore / topEligibleLexicalScore)
     scoredCandidates.push({
@@ -816,7 +909,11 @@ export function renderRelevantContextFromHits(params: {
     })
     if (scoredCandidates.length >= candidateLimit) break
   }
-  if (scoredCandidates.length > 0 && scoredCandidates.length < maxHits) {
+  if (
+    scoredCandidates.length > 0
+    && scoredCandidates.length < candidateLimit
+    && (scoredCandidates.length < maxHits || strongLexicalHits < maxHits)
+  ) {
     const seedWeights = new Map<string, number>()
     for (const [idx, item] of scoredCandidates.slice(0, 5).entries()) {
       seedWeights.set(item.record.id, 1 / (idx + 1))
@@ -844,21 +941,38 @@ export function renderRelevantContextFromHits(params: {
       || a.record.id.localeCompare(b.record.id),
   )
   const picked = pickDiverseRecords(scoredCandidates, maxHits)
-  if (picked.length === 0) return ''
+  if (picked.length === 0) return { text: '', ids: [] }
 
   const entries: ContextEntryItem[] = []
+  const includedIds: MemoryId[] = []
   for (const row of picked) {
-    appendBoundedContextEntry(entries, row, budget, wrapRecalledContext)
+    if (appendBoundedContextEntry(entries, row, budget, wrapRecalledContext, { includeProceduralHints: true })) {
+      includedIds.push(row.id)
+    }
   }
-  return entries.length === 0 ? '' : wrapRecalledContext(entries)
+  return entries.length === 0
+    ? { text: '', ids: [] }
+    : { text: wrapRecalledContext(entries), ids: includedIds }
 }
 
 /**
- * 对异步混合召回结果执行窗口去重、保持率与效用重排、多样性筛选及字节预算打包。
- * @param params - 混合召回候选记录、偏好、排除集与预算配置。
+ * 对词法 BM25 命中做分差剪枝、可选 2-hop 二分图 PPR 扩展、多样性筛选并按字节预算打包为 `<recalled_memory>`。
+ * @param params - 预召回评分、扩展与打包所需上下文。
  * @returns 有界的 `<recalled_memory>` 文本块；无合格命中时返回空字符串。
  */
-export function rankAndFormatAsyncRecalledContext(params: {
+export function renderRelevantContextFromHits(
+  params: Parameters<typeof renderRelevantContextDetailedFromHits>[0],
+): string {
+  return renderRelevantContextDetailedFromHits(params).text
+}
+
+/**
+ * 对异步混合召回结果执行窗口去重、保持率与效用重排、多样性筛选及字节预算打包，
+ * 同时返回实际纳入渲染结果的记忆 ID 列表。
+ * @param params - 混合召回候选记录、偏好、排除集与预算配置。
+ * @returns 包含 `<recalled_memory>` 文本块及纳入 ID 列表的结构化结果。
+ */
+export function rankAndFormatAsyncRecalledContextDetailed(params: {
   readonly records: readonly MemoryRecord[]
   readonly preferences: readonly MemoryPreference[]
   readonly sessionId: SessionId
@@ -866,10 +980,11 @@ export function rankAndFormatAsyncRecalledContext(params: {
   readonly coreIds: ReadonlySet<MemoryId>
   readonly excludeTexts?: ReadonlySet<string> | undefined
   readonly utilityMultiplierOf: (id: MemoryId) => number
+  readonly relativeNoiseRatio?: number | undefined
   readonly maxHits: number
   readonly budget: number
   readonly now?: number | undefined
-}): string {
+}): RecalledContextResult {
   const {
     records,
     preferences,
@@ -878,6 +993,7 @@ export function rankAndFormatAsyncRecalledContext(params: {
     coreIds,
     excludeTexts,
     utilityMultiplierOf,
+    relativeNoiseRatio = 0.2,
     maxHits,
     budget,
     now = Date.now(),
@@ -890,6 +1006,7 @@ export function rankAndFormatAsyncRecalledContext(params: {
     if (record.mastery === 'mastered' || record.mastery === 'resolved') continue
     if (excludeTexts !== undefined && excludeTexts.has(record.text.trim())) continue
     if (record.expiresAt !== undefined && Date.parse(record.expiresAt) <= now) continue
+    if (!isRecordValidAtTime(record, now)) continue
     const inCurrentWindow = isSessionSource(record.source)
       && record.source.sessionId === sessionId
       && record.source.seqs.some(seq => visible.has(seq))
@@ -905,18 +1022,42 @@ export function rankAndFormatAsyncRecalledContext(params: {
     })
     rank += 1
   }
-  if (scoredCandidates.length === 0) return ''
+  if (scoredCandidates.length === 0) return { text: '', ids: [] }
   scoredCandidates.sort(
     (a, b) => b.score - a.score
       || b.record.createdAt.localeCompare(a.record.createdAt)
       || a.record.id.localeCompare(b.record.id),
   )
-  const picked = pickDiverseRecords(scoredCandidates, maxHits)
+  // 对异步召回尾部低分噪声执行相对置信剪枝，避免与当前话题无关的长尾旧记忆污染回合上下文。
+  const topScore = scoredCandidates[0]?.score ?? 0
+  const boundedNoiseRatio = Number.isFinite(relativeNoiseRatio)
+    ? Math.max(0.12, Math.min(0.45, relativeNoiseRatio))
+    : 0.2
+  const qualityCandidates = topScore > 0
+    ? scoredCandidates.filter((item, idx) => idx === 0 || item.score >= Math.min(0.05, topScore * boundedNoiseRatio))
+    : scoredCandidates
+  const picked = pickDiverseRecords(qualityCandidates, maxHits)
   const entries: ContextEntryItem[] = []
+  const includedIds: MemoryId[] = []
   for (const row of picked) {
-    appendBoundedContextEntry(entries, row, budget, wrapRecalledContext)
+    if (appendBoundedContextEntry(entries, row, budget, wrapRecalledContext, { includeProceduralHints: true })) {
+      includedIds.push(row.id)
+    }
   }
-  return entries.length === 0 ? '' : wrapRecalledContext(entries)
+  return entries.length === 0
+    ? { text: '', ids: [] }
+    : { text: wrapRecalledContext(entries), ids: includedIds }
+}
+
+/**
+ * 对异步混合召回结果执行窗口去重、保持率与效用重排、多样性筛选及字节预算打包。
+ * @param params - 混合召回候选记录、偏好、排除集与预算配置。
+ * @returns 有界的 `<recalled_memory>` 文本块；无合格命中时返回空字符串。
+ */
+export function rankAndFormatAsyncRecalledContext(
+  params: Parameters<typeof rankAndFormatAsyncRecalledContextDetailed>[0],
+): string {
+  return rankAndFormatAsyncRecalledContextDetailed(params).text
 }
 
 /**

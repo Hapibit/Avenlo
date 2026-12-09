@@ -13,7 +13,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session, SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import type { ToolGuard } from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition, ToolGuard } from '@deepseek-ai/dsh-tools'
 import type { AskUserQuestionAnswer } from '@deepseek-ai/dsh-user-questions'
 import type {} from './mandate.ts'
 import {
@@ -71,6 +71,7 @@ import type {
   PracticeBlockedDetail,
   PracticeBoundaryAction,
   PracticeBoundaryState,
+  PracticeScaffoldingProjection,
 } from './types.ts'
 
 export {
@@ -224,6 +225,7 @@ export class PracticeBoundaryController {
   private readonly pendingVoiceDelegations = new Map<SessionId, { readonly seq: SessionSeq; readonly messageId: string }>()
   private readonly turnHandoffLocks = new Map<SessionId, { readonly seq: number; readonly target: string }>()
   private readonly recentProtectedTargets = new Map<SessionId, string>()
+  private readonly scaffoldingBySession = new Map<SessionId, PracticeScaffoldingProjection>()
   private readonly queues = new Map<SessionId, Promise<void>>()
   private readonly disposedSessions = new Set<SessionId>()
   private readonly sessionEpochs = new Map<SessionId, number>()
@@ -337,9 +339,50 @@ export class PracticeBoundaryController {
       ...(current.updatedAt === undefined ? {} : { updatedAt: current.updatedAt }),
       ...(normalizedTargets === undefined ? {} : { targetPaths: normalizedTargets }),
     })
-    await this.states.syncProtected(current, lease)
+    await this.states.syncProtected(current, lease, this.scaffoldingBySession.get(sessionId))
     this.notifyBoundary(sessionId)
     return lease
+  }
+
+  /**
+   * Immediately revoke any active turn-scoped collaborative lease or pending turn handoff
+   * on a live root Session while preserving its `'protected-core'` boundary.
+   * @param caller - Live root Agent.
+   * @param signal - Optional cancellation signal from the caller.
+   * @returns Current boundary state after lease revocation.
+   */
+  async revokeTurnLease(
+    caller: Agent | undefined,
+    signal?: AbortSignal,
+  ): Promise<PracticeBoundaryState> {
+    const root = assertDirectLiveRootAgent(this.ctx, caller)
+    const sessionId = root.session.id
+    if (this.disposedAgents.has(root) || this.disposedSessions.has(sessionId)) {
+      throw new PracticeError('CALLER_NOT_LIVE', 'practice: 调用方所属会话已卸载')
+    }
+    const startEpoch = this.sessionEpochs.get(sessionId) ?? 0
+    const hadSession = this.ctx.get('sessions')?.get(sessionId) !== undefined
+    const combined = signal === undefined ? this.lifetime.signal : AbortSignal.any([this.lifetime.signal, signal])
+    combined.throwIfAborted()
+
+    return this.runSerially(sessionId, async () => {
+      combined.throwIfAborted()
+      if (this.isRootSessionGone(root, startEpoch, hadSession)) {
+        this.boundaries.delete(sessionId)
+        throw new PracticeError('CALLER_NOT_LIVE', 'practice: 调用方不是当前存活的会话 Agent')
+      }
+      assertDirectLiveRootAgent(this.ctx, root)
+      this.turnLeases.delete(sessionId)
+      this.turnHandoffs.delete(sessionId)
+      this.pendingVoiceDelegations.delete(sessionId)
+      this.turnHandoffLocks.delete(sessionId)
+      const current = this.boundaryForSession(sessionId)
+      if (current.mode === 'protected-core') {
+        await this.states.syncProtected(current, undefined, this.scaffoldingBySession.get(sessionId))
+      }
+      this.notifyBoundary(sessionId)
+      return current
+    })
   }
 
   /**
@@ -508,6 +551,7 @@ export class PracticeBoundaryController {
     private readonly ctx: Context,
     private readonly states: PracticeStateRegistry,
     private readonly store: PracticeBoundaryStore = new PracticeBoundaryStore(),
+    private readonly onBoundaryCleared?: (sessionId: SessionId) => void,
   ) {}
 
   /**
@@ -528,7 +572,9 @@ export class PracticeBoundaryController {
     if (loaded.state.mode === 'protected-core'
       && (this.ctx.get('agents')?.get(rootSessionId) !== undefined
         || this.ctx.get('sessions')?.get(rootSessionId) !== undefined)) {
-      void this.states.syncProtected(loaded.state, this.activeTurnLease(rootSessionId)).catch((error: unknown) => {
+      const lease = this.activeTurnLease(rootSessionId)
+      const scaffolding = this.scaffoldingBySession.get(rootSessionId)
+      void this.states.syncProtected(loaded.state, lease, scaffolding).catch((error: unknown) => {
         if (!this.lifetime.signal.aborted) {
           const kind = error instanceof Error ? error.name : typeof error
           this.ctx.logger.warn('Practice boundary projection failed for %s (%s)', rootSessionId, kind)
@@ -555,7 +601,7 @@ export class PracticeBoundaryController {
       const cached = this.boundaries.get(sessionId)
       const state = cached ?? this.store.loadSync(sessionId).state
       if (state.mode === 'protected-core') {
-        await this.states.syncProtected(state, this.activeTurnLease(sessionId))
+        await this.states.syncProtected(state, this.activeTurnLease(sessionId), this.scaffoldingBySession.get(sessionId))
         if (invalidated() || this.disposedSessions.has(sessionId)) {
           this.boundaries.delete(sessionId)
           await this.states.detach(sessionId)
@@ -659,7 +705,7 @@ export class PracticeBoundaryController {
           this.boundaries.delete(sessionId)
           this.lifetime.signal.throwIfAborted()
         }
-        await this.states.syncProtected(next, this.activeTurnLease(sessionId))
+        await this.states.syncProtected(next, this.activeTurnLease(sessionId), this.scaffoldingBySession.get(sessionId))
         if (this.isRootSessionGone(root, startEpoch, hadSession)) {
           await this.purgeDisposedSessionArtifact(sessionId)
           await this.states.detach(sessionId)
@@ -761,7 +807,7 @@ export class PracticeBoundaryController {
         await this.purgeDisposedSessionArtifact(sessionId)
         throw new PracticeError('CALLER_NOT_LIVE', 'practice: 会话在放行路径持久化期间已卸载，已清理磁盘残留')
       }
-      await this.states.syncProtected(next, this.activeTurnLease(sessionId))
+      await this.states.syncProtected(next, this.activeTurnLease(sessionId), this.scaffoldingBySession.get(sessionId))
       if (this.isRootSessionGone(root, startEpoch, hadSession)) {
         await this.purgeDisposedSessionArtifact(sessionId)
         await this.states.detach(sessionId)
@@ -827,6 +873,7 @@ export class PracticeBoundaryController {
       }
       if (this.lifetime.signal.aborted) {
         this.boundaries.delete(sessionId)
+        this.scaffoldingBySession.delete(sessionId)
         this.states.clear(sessionId)
         this.lifetime.signal.throwIfAborted()
       }
@@ -836,6 +883,8 @@ export class PracticeBoundaryController {
       this.turnHandoffLocks.delete(sessionId)
       this.recentProtectedTargets.delete(sessionId)
       this.boundaries.set(sessionId, freeState)
+      this.scaffoldingBySession.delete(sessionId)
+      this.onBoundaryCleared?.(sessionId)
       this.states.clear(sessionId)
       this.notifyBoundary(sessionId)
       this.emitBoundaryChanged(sessionId)
@@ -862,6 +911,7 @@ export class PracticeBoundaryController {
     this.pendingVoiceDelegations.delete(sessionId)
     this.turnHandoffLocks.delete(sessionId)
     this.recentProtectedTargets.delete(sessionId)
+    this.scaffoldingBySession.delete(sessionId)
     this.boundaries.delete(sessionId)
     this.notifyBoundary(sessionId)
     await this.runSerially(sessionId, async () => {
@@ -883,10 +933,63 @@ export class PracticeBoundaryController {
     this.pendingVoiceDelegations.clear()
     this.turnHandoffLocks.clear()
     this.recentProtectedTargets.clear()
+    this.scaffoldingBySession.clear()
     this.boundaryListeners.clear()
     this.queues.clear()
     this.disposedSessions.clear()
     this.sessionEpochs.clear()
+  }
+
+  /**
+   * Update the live 4-tier diagnostic scaffolding projection for an active `'protected-core'` root
+   * Session inside the per-session serialized queue and refresh its bounded `avenlo-practice`
+   * `pluginState` snapshot.
+   * @param sessionId - Root Session identity.
+   * @param scaffolding - Compact scaffolding step projection, or `undefined` to clear.
+   */
+  updateSessionScaffolding(
+    sessionId: SessionId,
+    scaffolding: PracticeScaffoldingProjection | undefined,
+  ): void {
+    if (this.lifetime.signal.aborted || this.disposedSessions.has(sessionId)) return
+    const startEpoch = this.sessionEpochs.get(sessionId) ?? 0
+    void this.runSerially(sessionId, async () => {
+      if (
+        this.lifetime.signal.aborted
+        || this.disposedSessions.has(sessionId)
+        || (this.sessionEpochs.get(sessionId) ?? 0) !== startEpoch
+      ) {
+        return
+      }
+      const current = this.boundaries.get(sessionId)
+      if (current === undefined || current.mode !== 'protected-core') {
+        this.scaffoldingBySession.delete(sessionId)
+        return
+      }
+      if (scaffolding === undefined) {
+        this.scaffoldingBySession.delete(sessionId)
+      } else {
+        this.scaffoldingBySession.set(sessionId, scaffolding)
+      }
+      await this.states.syncProtected(current, this.activeTurnLease(sessionId), scaffolding)
+      if (
+        this.isAbortedOrDisposed(sessionId)
+        || (this.sessionEpochs.get(sessionId) ?? 0) !== startEpoch
+        || this.boundaries.get(sessionId)?.mode !== 'protected-core'
+      ) {
+        this.scaffoldingBySession.delete(sessionId)
+        this.states.clear(sessionId)
+      }
+    }).catch((error: unknown) => {
+      if (!this.lifetime.signal.aborted) {
+        const kind = error instanceof Error ? error.name : typeof error
+        this.ctx.logger.warn('Practice scaffolding projection failed for %s (%s)', sessionId, kind)
+      }
+    })
+  }
+
+  private isAbortedOrDisposed(sessionId: SessionId): boolean {
+    return this.lifetime.signal.aborted || this.disposedSessions.has(sessionId)
   }
 
   private isRootSessionGone(root: Agent, startEpoch: number, hadSession: boolean): boolean {
@@ -900,6 +1003,7 @@ export class PracticeBoundaryController {
 
   private async purgeDisposedSessionArtifact(sessionId: SessionId): Promise<void> {
     this.boundaries.delete(sessionId)
+    this.scaffoldingBySession.delete(sessionId)
     this.states.clear(sessionId)
     try {
       await unlink(this.store.filePathFor(sessionId))
@@ -1267,19 +1371,66 @@ interface BoundaryToolArgs {
   readonly note?: string
 }
 
+/** Bilingual search keywords used when `avenlo_practice_boundary` registers via `ctx.avenloToolDeferral`. */
+export const PRACTICE_BOUNDARY_TOOL_KEYWORDS: readonly string[] = [
+  '实践保护',
+  '防代写',
+  'practice',
+  'protect',
+  'boundary',
+] as const
+
+/** Optional deferred tool registration contract satisfied by `ctx.avenloToolDeferral`. */
+export interface OptionalPracticeToolDeferralService {
+  /**
+   * Register a tool on `agent` either eagerly or in that agent's deferred discovery catalog.
+   * @param agent - Owning Agent scope.
+   * @param definition - Complete tool definition.
+   * @param options - Optional domain category, keywords, and eager override.
+   * @returns Idempotent disposer removing the registration.
+   */
+  registerAgentTool(
+    agent: Agent,
+    definition: ToolDefinition,
+    options?: {
+      readonly category?: string
+      readonly keywords?: readonly string[]
+      readonly eager?: boolean
+    },
+  ): () => void
+}
+
+interface OptionalDeferralServiceReader {
+  get(name: string, strict?: boolean): unknown
+}
+
+function peekPracticeToolDeferral(ctx: Context): OptionalPracticeToolDeferralService | undefined {
+  const reader: OptionalDeferralServiceReader = ctx
+  const raw = reader.get('avenloToolDeferral')
+  if (typeof raw !== 'object' || raw === null) return undefined
+  const registerFn: unknown = Reflect.get(raw, 'registerAgentTool')
+  if (typeof registerFn !== 'function') return undefined
+  return {
+    registerAgentTool: (agent, definition, options) => {
+      const disposer: unknown = Reflect.apply(registerFn, raw, [agent, definition, options])
+      return typeof disposer === 'function'
+        ? () => { Reflect.apply(disposer, undefined, []) }
+        : () => {}
+    },
+  }
+}
+
 /**
- * Register the `avenlo_practice_boundary` model-facing tool on `ctx.tools`.
- * @param ctx - Host context providing `tools`.
+ * Construct the model-facing `avenlo_practice_boundary` {@link ToolDefinition}.
  * @param controller - Practice boundary controller.
  * @param lifetime - Plugin lifetime signal.
- * @returns Disposer removing the tool registration.
+ * @returns Complete tool definition for `avenlo_practice_boundary`.
  */
-export function registerPracticeBoundaryTool(
-  ctx: Context,
+export function buildPracticeBoundaryToolDefinition(
   controller: PracticeBoundaryController,
   lifetime: AbortSignal,
-): () => void {
-  return ctx.tools.register(defineTool({
+): ToolDefinition {
+  return defineTool({
     name: PRACTICE_BOUNDARY_TOOL,
     description: '管理当前根会话的实践分工。用户确认后才将具体路径留给自己编写，其他路径继续按原权限协作。用户委托编辑受保护文件时，可保留原保护并确认新增所需的 allowGlobs。主 Agent 与子任务遵循同一分工。',
     planAccess: (args: unknown) => (isStatusInvocation(args) ? 'read' : 'interaction'),
@@ -1367,5 +1518,43 @@ export function registerPracticeBoundaryTool(
         }
       }
     },
-  }))
+  })
+}
+
+/**
+ * Register the `avenlo_practice_boundary` model-facing tool.
+ * When `agent` is supplied and optional `ctx.avenloToolDeferral` is mounted, registers as a deferred tool
+ * discoverable under `PRACTICE_BOUNDARY_TOOL_KEYWORDS`; otherwise falls back to `agent.ctx.tools.register`
+ * (or host-level `ctx.tools.register` when `agent` is omitted).
+ * @param ctx - Host context providing `tools` and optional `avenloToolDeferral`.
+ * @param controller - Practice boundary controller.
+ * @param lifetime - Plugin lifetime signal.
+ * @param agent - Optional owning Agent scope for per-agent or deferred registration.
+ * @returns Idempotent disposer removing the tool registration.
+ */
+export function registerPracticeBoundaryTool(
+  ctx: Context,
+  controller: PracticeBoundaryController,
+  lifetime: AbortSignal,
+  agent?: Agent,
+): () => void {
+  const definition = buildPracticeBoundaryToolDefinition(controller, lifetime)
+  let disposeInner: () => void
+  if (agent !== undefined) {
+    const deferral = peekPracticeToolDeferral(agent.ctx) ?? peekPracticeToolDeferral(ctx)
+    disposeInner = deferral !== undefined
+      ? deferral.registerAgentTool(agent, definition, {
+        category: 'practice',
+        keywords: PRACTICE_BOUNDARY_TOOL_KEYWORDS,
+      })
+      : agent.ctx.tools.register(definition)
+  } else {
+    disposeInner = ctx.tools.register(definition)
+  }
+  let disposed = false
+  return () => {
+    if (disposed) return
+    disposed = true
+    disposeInner()
+  }
 }

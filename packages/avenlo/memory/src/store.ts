@@ -6,8 +6,8 @@ import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import type { MemoryPreference, MemoryPreferenceUpdate } from './types.ts'
 import { emptyPreferences, parsePreferences, type MemoryPreferencesDocument } from './preferences.ts'
 import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
-import type { SessionId } from '@deepseek-ai/dsh-session'
-import { parseMemories, parseRecent, readDocument } from './durable.ts'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { parseMemories, parseProceduralSkillSpec, parseRecent, readDocument } from './durable.ts'
 import type { ResolvedMemoryEmbedding } from './embedding.ts'
 import { SemanticIndex } from './semantic.ts'
 import { CueBuffer } from './cues.ts'
@@ -15,10 +15,17 @@ import { memoryValidity, forgetAffected } from './validity.ts'
 import { readCommitHead, scopeKeyOf, type MemoryOpEntry } from './ops-log.ts'
 import { scanLocalCardEdits, type MemoryCardEditDiff, type MemoryCardScanReport, type WorkspaceAnchorIdentity } from './memory-cards.ts'
 import { closeRuntimeDb, createRuntimeVectorCache, MemoryRuntimeDb, type SubagentProposalRecord } from './runtime-db.ts'
-import type { MemoHarnessState, RetrievalFeedbackEvent } from './retrieval-harness.ts'
+import type { MemoHarnessKnobs, MemoHarnessState, RetrievalFeedbackEvent } from './retrieval-harness.ts'
+import { buildMemoryTopicDirectory } from './memory-index-dir.ts'
+import { inspectMemoryHealth } from './memory-health.ts'
+import { runDreamHygieneStaging } from './dream-hygiene.ts'
+import {
+  buildPedagogyTransferProposal,
+  type ParsedPedagogyTransferCheck,
+} from './pedagogy-bridge.ts'
 import { defaultScope, needsSensitiveConfirmation, refuseSecrets, visible as inScope } from './evolution.ts'
 import type { MemoryDocument, RecentDocument } from './durable.ts'
-import type { MemoryDraft, MemoryId, MemoryProposal, MemoryRecord, MemoryReview, MemoryDecision, ApprovalRecord, RecentNote, RecentNoteInput, MemoryLimits, MemoryRecallOutcome, RecentWriter, MemoryCategory, MemoryScope, MemoryView, MemoryWriteResult, MemoryRevertResult, MemoryEvolutionView, MemoryOwnerCommand, MemoryOwnerPlan, MemoryOwnerResult, MemoryOwnerFilter, MemoryOverview, MemoryOwnerQuery, MemoryLedgerReport, MemoryCue, MemoryCueStatus, MemoryPetDigestItem, MemoryPetDigestOptions, MemoryDomain, MemoryKind, MemoryMastery, MemoryIndexEntry, MemoryRecallStrategy } from './types.ts'
+import type { MemoryDraft, MemoryId, MemoryProposal, MemoryRecord, MemoryReview, MemoryDecision, ApprovalRecord, RecentNote, RecentNoteInput, MemoryLimits, MemoryRecallOutcome, RecentWriter, MemoryCategory, MemoryScope, MemoryView, MemoryWriteResult, MemoryRevertResult, MemoryEvolutionView, MemoryOwnerCommand, MemoryOwnerPlan, MemoryOwnerResult, MemoryOwnerFilter, MemoryOverview, MemoryOwnerQuery, MemoryLedgerReport, MemoryCue, MemoryCueStatus, MemoryPetDigestItem, MemoryPetDigestOptions, MemoryDomain, MemoryKind, MemoryMastery, MemoryIndexEntry, MemoryRecallStrategy, MemoryTopicBucketSummary, MemoryHealthReport, MemoryDreamHygieneResult } from './types.ts'
 import {
   boundedText,
   hasExpiredActiveRecord,
@@ -108,7 +115,23 @@ const lockOptions = (signal?: AbortSignal) => ({ ...(signal === undefined ? {} :
 const emptyMemories = (): MemoryDocument => ({ format: 2, drafts: [], records: [], approvals: [], evolutions: [], cautious: false })
 const emptyRecent = (): RecentDocument => ({ format: 1, notes: [] })
 
+function validateProposalProceduralSkill(skill: MemoryProposal['proceduralSkill']): void {
+  if (skill === undefined) return
+  const parsed = parseProceduralSkillSpec(skill)
+  refuseSecrets(parsed.goal)
+  if (parsed.applicability !== undefined) refuseSecrets(parsed.applicability)
+  for (const step of parsed.steps) refuseSecrets(step)
+  for (const cue of parsed.pitfallCues ?? []) refuseSecrets(cue)
+}
+
 /** 进程内唯一拥有者使用的文件存储，不向 Cordis 暴露读写服务。 */
+function isRecentNoteVisibleInView(note: RecentNote, view: MemoryView): boolean {
+  if (note.source.sessionId === view.sessionId) return true
+  if (note.sharing !== 'shared') return false
+  if (note.workspaceId !== undefined && note.workspaceId !== view.workspaceId) return false
+  return true
+}
+
 export class MemoryStore {
   private pending: Promise<void> = Promise.resolve()
   private readonly ownerPlanRegistry = new OwnerPlanRegistry()
@@ -361,6 +384,11 @@ export class MemoryStore {
     return this.usageTracker.getRetrievalHarnessState()
   }
 
+  /** 按可选领域读取当前 MemoHarness 生效的检索阈值旋钮（满 3 次分域信号自动切分域参数，否则回退全局）。 */
+  getHarnessKnobs(domain?: MemoryDomain): MemoHarnessKnobs {
+    return this.usageTracker.getHarnessKnobs(domain)
+  }
+
   private purgeDerivedCards(ids: readonly MemoryId[]): void {
     if (ids.length === 0) return
     this.runtimeDb.purgeCards(ids)
@@ -540,6 +568,7 @@ export class MemoryStore {
     refuseSecrets(input.text); refuseSecrets(input.source.detail)
     boundedText(input.text, 4096, 'memory text')
     boundedText(input.source.detail, 1024, 'source detail')
+    validateProposalProceduralSkill(input.proceduralSkill)
     if (
       needsSensitiveConfirmation(input.text, input.source.detail)
       && !confirmed
@@ -547,13 +576,51 @@ export class MemoryStore {
     ) {
       throw new Error('memory: 敏感内容必须先取得用户确认。')
     }
-    return this.mutate((document) => applyProposeInDocument({
+    return this.mutate(document => applyProposeInDocument({
       document,
       input,
       ...(view === undefined ? {} : { resolvedView: this.resolve(view) }),
       ...(expectedTargets === undefined ? {} : { expectedTargets }),
       ...(options?.draftReason === undefined ? {} : { draftReason: options.draftReason }),
     }), signal, options?.beforeCommit)
+  }
+
+  /**
+   * Atomically stage one idempotent, reviewable study draft from a validated
+   * `'avenlo/pedagogy-transfer-check'` event against the fresh locked on-disk document.
+   * Validates persisted schema invariants with `parseMemories` before atomic commit.
+   */
+  async stagePedagogyTransferDraft(
+    payload: ParsedPedagogyTransferCheck,
+    view: MemoryView,
+    signal?: AbortSignal,
+    beforeCommit?: () => void,
+  ): Promise<MemoryDraft | undefined> {
+    return this.mutate((document) => {
+      const resolvedView = this.resolve(view)
+      const active = memoryValidity(document)
+      const activeInView = document.records.filter(row => active(row.id) && inScope(row.scope, resolvedView))
+      const planned = buildPedagogyTransferProposal({
+        payload,
+        view: resolvedView,
+        existingDrafts: document.drafts,
+        existingActiveRecords: activeInView,
+      })
+      if (planned === undefined) return undefined
+      refuseSecrets(planned.proposal.text)
+      refuseSecrets(planned.proposal.source.detail)
+      boundedText(planned.proposal.text, 4096, 'memory text')
+      boundedText(planned.proposal.source.detail, 1024, 'source detail')
+      const staged = applyProposeInDocument({
+        document,
+        input: planned.proposal,
+        resolvedView,
+        draftReason: planned.draftReason,
+      })
+      // Enforce full persisted schema & UTF-8 byte constraints before atomic write.
+      parseMemories(document)
+      return staged
+    }, signal, beforeCommit)
   }
 
   /** 用户入口独占谨慎模式开关；模型工具不暴露此操作。
@@ -650,9 +717,13 @@ export class MemoryStore {
     refuseSecrets(options.verifiedSourceText ?? input.text)
     refuseSecrets(input.text); refuseSecrets(input.source.detail)
     boundedText(input.text, 4096, 'memory text'); boundedText(input.source.detail, 1024, 'source detail')
+    validateProposalProceduralSkill(input.proceduralSkill)
     const scope = input.scope ?? defaultScope(input.text, view, input.expiresAt)
     if (!inScope(scope, view)) return Promise.reject(new Error('memory: scope 不属于当前可见会话/工作区。'))
-    if (input.expiresAt !== undefined && (!Number.isFinite(Date.parse(input.expiresAt)) || new Date(input.expiresAt).toISOString() !== input.expiresAt)) {
+    if (
+      input.expiresAt !== undefined
+      && (!Number.isFinite(Date.parse(input.expiresAt)) || new Date(input.expiresAt).toISOString() !== input.expiresAt)
+    ) {
       return Promise.reject(new Error('memory: expiresAt must be a strict ISO timestamp'))
     }
     const { outcome, evolved, affectedIds } = await this.mutate((document) => {
@@ -946,7 +1017,7 @@ export class MemoryStore {
   recentNotes(view: MemoryView): RecentNote[] {
     view = this.resolve(view)
     return structuredClone(this.bounded(this.recent.notes).filter(note =>
-      (note.sharing === 'shared' || note.source.sessionId === view.sessionId)
+      isRecentNoteVisibleInView(note, view)
       && (note.memoryIds ?? []).every((id) => { const row = this.get(id); return row !== undefined && inScope(row.scope, view) }),
     ))
   }
@@ -1113,7 +1184,7 @@ export class MemoryStore {
    */
   async completeReview(review: MemoryReview, decision: MemoryDecision, signal?: AbortSignal): Promise<MemoryDecision> {
     const { expected, chosen } = this.reviewRegistry.validateDecision(review, decision)
-    const { result, approvedReplacement, replacedIds } = await this.mutate((document) =>
+    const { result, approvedReplacement, replacedIds } = await this.mutate(document =>
       this.reviewRegistry.applyDecisionInDocument({
         document, review, decision, expected, chosen, resolveView: v => this.resolve(v),
       }), signal)
@@ -1224,7 +1295,13 @@ export class MemoryStore {
     }
     signal?.throwIfAborted()
     const issues = ledgerIssues(document)
-    return { ok: issues.length === 0, records: document.records.length, drafts: document.drafts.length, evolutions: document.evolutions.length, issues }
+    return {
+      ok: issues.length === 0,
+      records: document.records.length,
+      drafts: document.drafts.length,
+      evolutions: document.evolutions.length,
+      issues,
+    }
   }
 
   /**
@@ -1417,7 +1494,7 @@ export class MemoryStore {
       const index = document.notes.findIndex(note => note.id === id)
       const target = index < 0 ? undefined : document.notes[index]
       if (target === undefined) return false
-      if (resolved !== undefined && target.sharing !== 'shared' && target.source.sessionId !== resolved.sessionId) {
+      if (resolved !== undefined && !isRecentNoteVisibleInView(target, resolved)) {
         throw new Error('memory: 近期要点不可见，无法删除。')
       }
       document.notes.splice(index, 1)
@@ -1438,7 +1515,7 @@ export class MemoryStore {
       const resolved = view === undefined ? undefined : this.resolve(view)
       const target = document.notes.find(note => note.id === id)
       if (target === undefined) throw new Error('memory: 近期要点不存在或已被清理。')
-      if (resolved !== undefined && target.sharing !== 'shared' && target.source.sessionId !== resolved.sessionId) {
+      if (resolved !== undefined && !isRecentNoteVisibleInView(target, resolved)) {
         throw new Error('memory: 近期要点不可见，无法修改共享范围。')
       }
       target.sharing = 'session'
@@ -1597,7 +1674,12 @@ export class MemoryStore {
    * @param maxBytes - 可选的总 UTF-8 字节预算，默认使用 `this.maxBytes`。
    * @returns 稳定态上下文块，无内容时返回空字符串。
    */
-  renderStableContext(sessionId: SessionId, visible: ReadonlySet<number>, view: MemoryView = { sessionId }, maxBytes = this.maxBytes): string {
+  renderStableContext(
+    sessionId: SessionId,
+    visible: ReadonlySet<number>,
+    view: MemoryView = { sessionId },
+    maxBytes = this.maxBytes,
+  ): string {
     return this.renderStableContextInternal(sessionId, visible, view, maxBytes).text
   }
 
@@ -1607,8 +1689,11 @@ export class MemoryStore {
   renderStableContextSnapshot(
     sessionId: SessionId, visible: ReadonlySet<number>, view: MemoryView = { sessionId }, maxBytes = this.maxBytes,
   ): {
-    readonly text: string; readonly recentText: string; readonly coreText: string
-    readonly coreIds: ReadonlySet<MemoryId>; readonly coreSnippets: ReadonlyMap<MemoryId, string>
+    readonly text: string
+    readonly recentText: string
+    readonly coreText: string
+    readonly coreIds: ReadonlySet<MemoryId>
+    readonly coreSnippets: ReadonlyMap<MemoryId, string>
   } {
     if (maxBytes <= 0) return { text: '', recentText: '', coreText: '', coreIds: new Set(), coreSnippets: new Map() }
     const resolvedView = this.resolve(view)
@@ -1641,7 +1726,10 @@ export class MemoryStore {
    * 查找被 `correct` / `moveOrPromote` 等演化链路替代后的当前有效最新条目 ID 与正文摘要
    *（支持 `B -> B2 -> B3` 链式更正，供根会话 `<memory_invalidation>` 持续反映实时最新值）。
    */
-  findActiveReplacement(oldId: MemoryId, view?: MemoryView): { readonly id: MemoryId; readonly snippet: string; readonly truncated: boolean } | undefined {
+  findActiveReplacement(
+    oldId: MemoryId,
+    view?: MemoryView,
+  ): { readonly id: MemoryId; readonly snippet: string; readonly truncated: boolean } | undefined {
     const resolvedView = view === undefined ? undefined : this.resolve(view)
     const { byId, isValid } = this.recallEngine.getLiveIndex(this.memories)
     return findActiveReplacementInRecords({
@@ -1688,6 +1776,163 @@ export class MemoryStore {
   }
 
   /**
+   * 构建当前视图下活跃长期记忆的第三层确定性主题目录（供工具浏览与健康面板共用）。
+   * @param view - 可选当前会话/工作区视图；省略时仅汇总 global 活跃记忆。
+   * @param coreIds - 可选已在 `<core_memory>` 中展开的记忆 ID 集合。
+   * @returns 按确定性顺序排列的主题桶汇总列表。
+   */
+  listTopicDirectory(view?: MemoryView, coreIds?: ReadonlySet<MemoryId>): readonly MemoryTopicBucketSummary[] {
+    return buildMemoryTopicDirectory({
+      approvedRecords: this.listApproved(view),
+      ...(coreIds === undefined ? {} : { coreIds }),
+    })
+  }
+
+  /**
+   * 执行 0-Token 确定性记忆健康与抗腐化审计，返回重复聚类、潜在冲突、待复核项、衰减候选项与第三层主题目录。
+   * 全程只读无副作用；传入 `view` 时仅审计当前可见范围，省略时审计全库（owner 视角）。
+   * @param view - 可选当前会话/工作区视图。
+   * @param nowMs - 可选基准时间戳（毫秒），默认取系统当前时间。
+   * @returns 结构化的记忆健康审计报告。
+   */
+  inspectHealth(view?: MemoryView, nowMs = Date.now()): MemoryHealthReport {
+    const resolvedView = view === undefined ? undefined : this.resolve(view)
+    const liveIndex = this.recallEngine.getLiveIndex(this.memories)
+    const rawScopedRecords = resolvedView === undefined
+      ? this.memories.records
+      : this.memories.records.filter(r => inScope(r.scope, resolvedView))
+    const scopedRecords = rawScopedRecords.map(r => (liveIndex.isValid(r.id) ? this.usageTracker.overlayUsage(r) : r))
+    const activeRecords = scopedRecords.filter(r => liveIndex.isValid(r.id))
+    const { ids: coreIds } = renderCoreContextFromRecords({
+      approvedRecords: activeRecords,
+      preferences: this.preferences.items,
+      maxBytesCap: this.maxBytes,
+      sessionId: resolvedView?.sessionId ?? SessionId('owner-health-audit'),
+      visible: new Set<number>(),
+      now: nowMs,
+    })
+    const topicBuckets = buildMemoryTopicDirectory({
+      approvedRecords: activeRecords,
+      coreIds,
+    })
+    const baseReport = inspectMemoryHealth({
+      records: scopedRecords,
+      preferences: this.preferences.items,
+      isValid: liveIndex.isValid,
+      coreIds,
+      topicBuckets,
+      nowMs,
+    })
+    const flakyProcedures = this.usageTracker.listLowReliabilityProceduralItems(activeRecords)
+    if (flakyProcedures.length === 0) return baseReport
+    return {
+      ...baseReport,
+      summary: {
+        ...baseReport.summary,
+        flakyProceduralCount: flakyProcedures.length,
+      },
+      flakyProcedures,
+    }
+  }
+
+  /**
+   * 执行 Auto-Dream 2.0 睡眠期/手动安全维护：基于实时健康审计的重复聚类，100% 幂等地暂存人工可审阅合并草稿，
+   * 绝不静默删除或覆写任何已有用户记忆。
+   * @param options - 可选视图范围、取消信号与单次草稿上限。
+   * @returns 健康报告、本次新暂存合并草稿回执与幂等跳过计数。
+   */
+  async runDreamHygiene(options?: {
+    readonly view?: MemoryView
+    readonly signal?: AbortSignal
+    readonly maxDrafts?: number
+    readonly beforeCommit?: () => void
+  }): Promise<MemoryDreamHygieneResult> {
+    const resolvedView = options?.view === undefined ? undefined : this.resolve(options.view)
+    const effectiveSignal = options?.signal ?? new AbortController().signal
+    await this.syncIfStaleOnDisk({ readOnly: true }).catch(() => false)
+    return runDreamHygieneStaging({
+      sink: {
+        inspectHealth: () => this.inspectHealth(resolvedView),
+        listPendingDrafts: () => (
+          resolvedView === undefined
+            ? this.memories.drafts
+            : this.memories.drafts.filter(d => d.scope === undefined || inScope(d.scope, resolvedView))
+        ),
+        getRecord: id => this.get(id, resolvedView),
+        listLowReliabilityProceduralIds: () => {
+          const visibleRecords = resolvedView === undefined
+            ? this.memories.records
+            : this.listApproved(resolvedView)
+          return this.usageTracker.listLowReliabilityProceduralIds(visibleRecords)
+        },
+        stageMergeDraft: async (proposal, signal) => {
+          refuseSecrets(proposal.text)
+          refuseSecrets(proposal.source.detail)
+          boundedText(proposal.text, 4096, 'memory text')
+          boundedText(proposal.source.detail, 1024, 'source detail')
+          return this.mutate((document) => {
+            const beforeCount = document.drafts.length
+            const staged = applyProposeInDocument({
+              document,
+              input: proposal,
+              ...(resolvedView === undefined ? {} : { resolvedView }),
+              draftReason: 'dream-hygiene',
+            })
+            return document.drafts.length > beforeCount ? staged : undefined
+          }, signal, options?.beforeCommit)
+        },
+      },
+      signal: effectiveSignal,
+      ...(options?.maxDrafts === undefined ? {} : { maxDrafts: options.maxDrafts }),
+      ...(resolvedView === undefined ? {} : { sessionId: resolvedView.sessionId }),
+    })
+  }
+
+  /**
+   * 异步渲染单轮 `<recalled_memory>` 并返回实际纳入的记忆 ID 列表（供 MemoHarness 在线反馈闭环校准）。
+   * @param sessionId - 当前会话标识。
+   * @param visible - 当前表面消息仍在展示中的序号集合。
+   * @param query - 当前轮最新真实用户输入。
+   * @param view - 当前工作区与会话可见视角。
+   * @param maxBytes - 可选的 `<recalled_memory>` 最大 UTF-8 字节预算。
+   * @param limit - 最多返回的预召回条数，默认 3 条。
+   * @param stableMaxBytes - 用于计算 `<core_memory>` 排除集合的稳定态字节预算。
+   * @param signal - 取消信号。
+   * @param excludeTexts - 可选的近期已召回正文去重集合。
+   * @param overrideExcludeIds - 可选覆盖的已注入核心记忆 ID 排除集合。
+   * @returns 有界的 `<recalled_memory>` 文本块与实际命中的记忆 ID 列表。
+   */
+  async renderRecalledContextAsyncDetailed(
+    sessionId: SessionId, visible: ReadonlySet<number>, query: string, view: MemoryView = { sessionId },
+    maxBytes?: number, limit = 3, stableMaxBytes = this.maxBytes, signal?: AbortSignal,
+    excludeTexts?: ReadonlySet<string>, overrideExcludeIds?: ReadonlySet<MemoryId>,
+  ): Promise<{ readonly text: string; readonly ids: readonly MemoryId[] }> {
+    const coreIds = overrideExcludeIds ?? this.renderStableContextInternal(sessionId, visible, view, stableMaxBytes).coreIds
+    return this.recallEngine.renderRecalledContextAsyncDetailed({
+      sessionId, visible, query, view,
+      ...(maxBytes === undefined ? {} : { maxBytes }),
+      maxBytesCap: this.maxBytes, limit,
+      ...(signal === undefined ? {} : { signal }),
+      ...(excludeTexts === undefined ? {} : { excludeTexts }),
+      coreIds,
+      embeddingMode: this.resolveEmbeddingFn().mode,
+      preferences: this.preferences.items,
+      usageTracker: this.usageTracker,
+      renderLexicalFallback: (cleaned, excluded) =>
+        this.recallEngine.renderRelevantContextDetailed({
+          memories: this.memories, preferencesDoc: this.preferences,
+          contentGeneration: this.contentGeneration, prefsGeneration: this.prefsGeneration,
+          maxBytesCap: this.maxBytes, sessionId, visible, query: cleaned, resolvedView: this.resolve(view),
+          excludeIds: excluded, ...(maxBytes === undefined ? {} : { maxBytes }), limit,
+          ...(excludeTexts === undefined ? {} : { excludeTexts }),
+          usageTracker: this.usageTracker, runtimeDb: this.runtimeDb,
+        }),
+      recallReadOnly: (cleaned, candidateLimit, combinedSignal) =>
+        this.recallDetailed(cleaned, view, undefined, candidateLimit, combinedSignal, { readOnly: true }),
+    })
+  }
+
+  /**
    * 异步渲染单轮 `<recalled_memory>`；当已配置词向量路由时优先复用只读混合语义召回（受短超时保护），未配置或超时时平滑降级为纯本地 BM25。
    * @param sessionId - 当前会话标识。
    * @param visible - 当前表面消息仍在展示中的序号集合。
@@ -1705,22 +1950,10 @@ export class MemoryStore {
     maxBytes?: number, limit = 3, stableMaxBytes = this.maxBytes, signal?: AbortSignal,
     excludeTexts?: ReadonlySet<string>, overrideExcludeIds?: ReadonlySet<MemoryId>,
   ): Promise<string> {
-    const coreIds = overrideExcludeIds ?? this.renderStableContextInternal(sessionId, visible, view, stableMaxBytes).coreIds
-    return this.recallEngine.renderRecalledContextAsync({
-      sessionId, visible, query, view,
-      ...(maxBytes === undefined ? {} : { maxBytes }),
-      maxBytesCap: this.maxBytes, limit,
-      ...(signal === undefined ? {} : { signal }),
-      ...(excludeTexts === undefined ? {} : { excludeTexts }),
-      coreIds,
-      embeddingMode: this.resolveEmbeddingFn().mode,
-      preferences: this.preferences.items,
-      usageTracker: this.usageTracker,
-      renderLexicalFallback: (cleaned, excluded) =>
-        this.renderRelevantContext(sessionId, visible, cleaned, view, excluded, maxBytes, limit, excludeTexts),
-      recallReadOnly: (cleaned, candidateLimit, combinedSignal) =>
-        this.recallDetailed(cleaned, view, undefined, candidateLimit, combinedSignal, { readOnly: true }),
-    })
+    const detailed = await this.renderRecalledContextAsyncDetailed(
+      sessionId, visible, query, view, maxBytes, limit, stableMaxBytes, signal, excludeTexts, overrideExcludeIds,
+    )
+    return detailed.text
   }
 
   /**
@@ -1800,8 +2033,15 @@ export class MemoryStore {
    * @param signal - 可选取消信号。
    * @returns 入环线索副本或 undefined。
    */
-  recordToolCue(sessionId: SessionId, seq: number, toolName: string, rawArgs: unknown, signal?: AbortSignal): Promise<MemoryCue | undefined> {
-    return this.cueBuffer === undefined ? Promise.resolve(undefined) : this.cueBuffer.recordToolCollaboration(sessionId, seq, toolName, rawArgs, signal)
+  recordToolCue(
+    sessionId: SessionId,
+    seq: number,
+    toolName: string,
+    rawArgs: unknown,
+    signal?: AbortSignal,
+  ): Promise<MemoryCue | undefined> {
+    if (this.cueBuffer === undefined) return Promise.resolve(undefined)
+    return this.cueBuffer.recordToolCollaboration(sessionId, seq, toolName, rawArgs, signal)
   }
 
   /**
@@ -1865,7 +2105,11 @@ export class MemoryStore {
    * @param options - 可选会话清理与做梦日期。
    * @param signal - 可选取消信号。
    */
-  markCuesConsolidated(cueIds: readonly string[], options?: { sessionId?: string; dreamDay?: string }, signal?: AbortSignal): Promise<void> {
+  markCuesConsolidated(
+    cueIds: readonly string[],
+    options?: { sessionId?: string; dreamDay?: string },
+    signal?: AbortSignal,
+  ): Promise<void> {
     return this.cueBuffer === undefined ? Promise.resolve() : this.cueBuffer.markConsolidated(cueIds, options, signal)
   }
 
@@ -1980,9 +2224,15 @@ export class MemoryStore {
    * 100% 保留之后全部无关正常记忆。
    */
   async rollbackCausalClosure(
-    targetTxIdOrRecordId: string, view?: MemoryView, signal?: AbortSignal,
-  ): Promise<{ readonly restored: MemoryRecord[]; readonly contaminatedIds: readonly MemoryId[]; readonly needsReverifyIds: readonly MemoryId[] }> {
-    const outcome = await this.mutate((document) => applyCausalRollbackInDocument({
+    targetTxIdOrRecordId: string,
+    view?: MemoryView,
+    signal?: AbortSignal,
+  ): Promise<{
+    readonly restored: MemoryRecord[]
+    readonly contaminatedIds: readonly MemoryId[]
+    readonly needsReverifyIds: readonly MemoryId[]
+  }> {
+    const outcome = await this.mutate(document => applyCausalRollbackInDocument({
       document, targetTxIdOrRecordId,
       ...(view === undefined ? {} : { resolvedView: this.resolve(view) }),
       anchorLabelForScope: scope => this.anchorLabelForScope(scope),
@@ -2000,12 +2250,16 @@ export class MemoryStore {
   async moveOrPromote(
     id: MemoryId,
     update: {
-      readonly domain?: MemoryDomain; readonly kind?: MemoryKind; readonly topic?: string
-      readonly mastery?: MemoryMastery; readonly scope?: MemoryScope; readonly text?: string
+      readonly domain?: MemoryDomain
+      readonly kind?: MemoryKind
+      readonly topic?: string
+      readonly mastery?: MemoryMastery
+      readonly scope?: MemoryScope
+      readonly text?: string
     },
     view?: MemoryView, signal?: AbortSignal, scopeOverlap?: (first: MemoryScope, second: MemoryScope) => boolean,
   ): Promise<MemoryRecord> {
-    const updated = await this.mutate((document) => applyMoveOrPromoteInDocument({
+    const updated = await this.mutate(document => applyMoveOrPromoteInDocument({
       document, id, update,
       ...(view === undefined ? {} : { resolvedView: this.resolve(view) }),
       ...(scopeOverlap === undefined ? {} : { scopeOverlap }),
@@ -2026,7 +2280,7 @@ export class MemoryStore {
     if (rawRating !== 1 && rawRating !== 2 && rawRating !== 3 && rawRating !== 4) {
       throw new Error('memory: rating 必须为 1(Again)、2(Hard)、3(Good) 或 4(Easy)。')
     }
-    const out = await this.mutate((document) => applyStudyReviewInDocument({
+    const out = await this.mutate(document => applyStudyReviewInDocument({
       document, id, rating,
       ...(view === undefined ? {} : { resolvedView: this.resolve(view) }),
     }), signal, undefined, 'REVIEW')
@@ -2034,9 +2288,16 @@ export class MemoryStore {
     return out
   }
 
-  /** 按 FSRS-6 反向紧迫度（1 - R(t)）列出已到期或濒临遗忘的学习域错题/薄弱点。 */
-  listDueStudyReviews(view: MemoryView, limit = 5, nowMs = Date.now()): { readonly record: MemoryRecord; readonly urgency: number }[] {
-    return selectDueStudyReviews(this.listApproved(this.resolve(view)), limit, nowMs)
+  /** 按 FSRS-6 反向紧迫度（1 - R(t)）列出已到期或濒临遗忘的学习域错题/薄弱点；省略视图时覆盖全库活跃学习条目。 */
+  listDueStudyReviews(view?: MemoryView, limit = 5, nowMs = Date.now()): { readonly record: MemoryRecord; readonly urgency: number }[] {
+    if (view !== undefined) {
+      return selectDueStudyReviews(this.listApproved(this.resolve(view)), limit, nowMs)
+    }
+    const active = memoryValidity(this.memories)
+    const allActive = this.memories.records
+      .filter(record => active(record.id))
+      .map(record => this.usageTracker.overlayUsage(record))
+    return selectDueStudyReviews(allActive, limit, nowMs)
   }
 
   /** 渲染独立学习域到期复习槽 `<study_review_due>`（仅在学习语境或显式查询时使用，不打扰编码心流）。 */
@@ -2069,6 +2330,16 @@ export class MemoryStore {
   /** 列出主会话待结算的子代理提案。 */
   listPendingSubagentProposals(rootSessionId: string): SubagentProposalRecord[] {
     return this.runtimeDb.listPendingSubagentProposals(rootSessionId)
+  }
+
+  /** 忽略当前根会话全部待处理提案（标记为 rejected，不再打扰用户）。 */
+  dismissSubagentProposals(rootSessionId: string): number {
+    const pending = this.runtimeDb.listPendingSubagentProposals(rootSessionId)
+    for (const row of pending) {
+      this.runtimeDb.markSubagentProposalStatus(row.proposalId, 'rejected')
+    }
+    if (pending.length > 0) this.notifyRevision()
+    return pending.length
   }
 
   /**
@@ -2117,7 +2388,11 @@ export class MemoryStore {
    * 显式按需跨工作区只读检索（默认绝不在 `pre-step` 自动混搜，严防负迁移）：
    * 仅穿透其他工作区的非私密活跃条目，返回时附带来源工作区标识。
    */
-  recallCrossWorkspace(query: string, view: MemoryView, limit = 5): { readonly record: MemoryRecord; readonly sourceWorkspaceId: string }[] {
+  recallCrossWorkspace(
+    query: string,
+    view: MemoryView,
+    limit = 5,
+  ): { readonly record: MemoryRecord; readonly sourceWorkspaceId: string }[] {
     return rankCrossWorkspaceRecords({
       memories: this.memories, query, resolvedView: this.resolve(view),
       tokensFor: item => this.recallEngine.tokensFor(item), limit,

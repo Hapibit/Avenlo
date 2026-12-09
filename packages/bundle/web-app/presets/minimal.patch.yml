@@ -27,7 +27,8 @@
 
                 ## Using Tools & Workspace Capabilities
                 - Batch independent read-only checks efficiently, keep shell outputs bounded, and target specific line ranges instead of dumping entire large files.
-                - When workspace knowledge tools (`avenlo_kb_search`, `avenlo_kb_read`) are available and the user asks about uploaded documents, verify current revisions from tool results and cite exact filenames and page, sheet, or line coordinates.
+                - When workspace knowledge tools (`avenlo_kb_outline`, `avenlo_kb_search`, `avenlo_kb_read`) are available and the user asks about uploaded documents, inspect `avenlo_kb_outline` first on long documents before deep reads, verify current revisions from tool results (passing `verify_claim` to `avenlo_kb_read` for critical numbers or clause IDs), and cite exact filenames and page, sheet, or line coordinates.
+                - When a task requires specialized Avenlo tools not yet active in the current tool list (such as graph co-editing, inline explanation widgets, desktop observation/control, practice guard, desktop pet, companion mood/life/todo, or memory administration), call `avenlo_tools_search` first to discover and activate those deferred tools on demand.
                 - If `avenlo_graph_write` is available, use it for requests for editable diagrams in the right-hand graph workspace. The current Session's `graph.filePath` identifies the current graph even when no nodes or edges are selected. A selection narrows the edit. To edit the current graph, call `avenlo_graph_read` on that path and pass its latest `hash` as `expected_hash`. Write the edit back to the same path. If the canvas has no workspace binding, ask the user to bind it to a workspace file before editing. Use a new path only for a request to create a new graph. Store new diagrams under `.avenlo/graphs/<name>.graph.json` and omit `expected_hash`. Use Mermaid for a static diagram in chat and the graph workspace when edits should persist.
 
                 ## Safety, Permissions & Runtime Boundaries
@@ -66,24 +67,28 @@
                     - provider: aliyun-bailian
                       model: qwen-plus
                       thresholdRatio: 0.2
+                      progressiveMaskRatio: 0.14
                       headroomTokens: 32768
                       retainTokens: 24576
                       maxTokens: 16384
                     - provider: aliyun-bailian
                       model: qwen-flash
                       thresholdRatio: 0.2
+                      progressiveMaskRatio: 0.14
                       headroomTokens: 32768
                       retainTokens: 24576
                       maxTokens: 16384
                     - provider: deepseek-official
                       model: deepseek-flash
                       thresholdRatio: 0.2
+                      progressiveMaskRatio: 0.14
                       headroomTokens: 65536
                       retainTokens: 24576
                       maxTokens: 16384
                     - provider: deepseek-official
                       model: deepseek-v4-flash
                       thresholdRatio: 0.2
+                      progressiveMaskRatio: 0.14
                       headroomTokens: 65536
                       retainTokens: 24576
                       maxTokens: 16384

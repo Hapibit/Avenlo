@@ -1019,7 +1019,17 @@ export class CompanionLifeScheduler {
     if (typeof memoryConsolidate['hasUnconsolidatedCues'] === 'function') {
       try {
         const hasCues: unknown = Reflect.apply(memoryConsolidate['hasUnconsolidatedCues'], memoryConsolidate, [targetSessionId])
-        if (hasCues === false) return
+        if (hasCues === false) {
+          let needsHygiene = false
+          if (typeof memoryConsolidate['needsHygieneConsolidation'] === 'function') {
+            try {
+              needsHygiene = Reflect.apply(memoryConsolidate['needsHygieneConsolidation'], memoryConsolidate, [targetSessionId]) === true
+            } catch (hygieneProbeError) {
+              void hygieneProbeError
+            }
+          }
+          if (!needsHygiene) return
+        }
       } catch (probeError) {
         // 可选预检接口签名不兼容时交由 consolidateDream 自身守卫处理。
         void probeError

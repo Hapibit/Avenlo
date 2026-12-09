@@ -11,15 +11,18 @@ import { memoryId, type MemoryDocument, type RecentDocument } from './durable.ts
 import { embedTextsDetailed, type EmbeddingConfig, type ResolvedMemoryEmbedding } from './embedding.ts'
 import { visible as inScope } from './evolution.ts'
 import { preferenceScore, type MemoryPreferencesDocument } from './preferences.ts'
+import { inferRecallQueryDomain } from './retrieval-harness.ts'
 import type { MemoryRuntimeDb } from './runtime-db.ts'
 import type { SemanticCandidate, SemanticIndex } from './semantic.ts'
 import {
   buildStableContextCacheKey,
   computeStableContextParts,
-  rankAndFormatAsyncRecalledContext,
-  renderRelevantContextFromHits,
+  rankAndFormatAsyncRecalledContextDetailed,
+  renderRelevantContextDetailedFromHits,
   sanitizeRecallQuery,
+  type RecalledContextResult,
 } from './store-context.ts'
+export type { RecalledContextResult } from './store-context.ts'
 import { newerIsoTimestamp, semanticRevision } from './store-lifecycle.ts'
 import {
   computeMinExpiresAt,
@@ -37,9 +40,69 @@ import type {
   MemoryRecord,
   MemoryScope,
   MemoryView,
-  RecentNote,
 } from './types.ts'
-import { memoryValidity } from './validity.ts'
+import { isRecordValidAtTime, memoryValidity } from './validity.ts'
+
+/**
+ * 判断候选记录是否属于程序性技能/经验/避坑条目（启用 MemRL 两阶段 Q-value 重排）。
+ * @param record - 待判定的记忆记录摘要。
+ * @returns 为 `experience`、`pitfall` 或携带 `proceduralSkill` 时返回 `true`。
+ */
+export function isProceduralSkillCandidate(
+  record: Pick<MemoryRecord, 'kind' | 'proceduralSkill'>,
+): boolean {
+  return record.kind === 'experience'
+    || record.kind === 'pitfall'
+    || record.proceduralSkill !== undefined
+}
+
+/**
+ * 计算程序性候选的 MemRL 第二阶段效用乘子：中性先验 `1.0` 保持 `1.0`（零冷启动回归），
+ * 正/负历史效用按有界平方映射放大高成功率与低可靠性技能区分度（`[0.50, 1.90]`）。
+ * @param baseUtilityMultiplier - 来自 `MemoryUsageTracker.utilityMultiplierOf` 的贝叶斯效用乘子。
+ * @returns 应用于程序性候选的有界第二阶段乘子。
+ */
+export function computeMemRlProceduralMultiplier(baseUtilityMultiplier: number): number {
+  if (!Number.isFinite(baseUtilityMultiplier) || baseUtilityMultiplier === 1) return 1
+  const bounded = Math.max(0.72, Math.min(1.38, baseUtilityMultiplier))
+  return Math.round(Math.max(0.5, Math.min(1.9, bounded * bounded)) * 10_000) / 10_000
+}
+
+/**
+ * MemRL 两阶段 Q-value 重排：在第一阶段语义/BM25/PPR 初排候选上，仅对程序性候选
+ * （`kind === 'experience' || kind === 'pitfall'` 或含 `proceduralSkill`）融合学习到的
+ * 效用值 `utilityMultiplierOf(id)`；所有程序性候选均处于中性先验（`1.0`）时严格保持第一阶段原序。
+ * @param candidates - 第一阶段按相关性降序排好的候选列表（可选附带原始初排得分）。
+ * @param utilityMultiplierOf - 读取单条记忆贝叶斯效用乘子的回调。
+ * @returns 经第二阶段 Q-value 重排后的记忆记录列表。
+ */
+export function rerankProceduralCandidatesWithQValue(
+  candidates: readonly { readonly record: MemoryRecord; readonly baseScore?: number }[],
+  utilityMultiplierOf: (id: MemoryId) => number,
+): MemoryRecord[] {
+  if (candidates.length <= 1) return candidates.map(item => item.record)
+  let hasNonNeutralProcedural = false
+  const multipliers = candidates.map(({ record }) => {
+    if (!isProceduralSkillCandidate(record)) return 1
+    const baseUtility = utilityMultiplierOf(record.id)
+    if (baseUtility !== 1) hasNonNeutralProcedural = true
+    return computeMemRlProceduralMultiplier(baseUtility)
+  })
+  if (!hasNonNeutralProcedural) return candidates.map(item => item.record)
+  const scored = candidates.map((item, idx) => {
+    const stage1 = item.baseScore !== undefined && Number.isFinite(item.baseScore) && item.baseScore > 0
+      ? item.baseScore
+      : 1 / (1 + 0.12 * idx)
+    const qMult = multipliers[idx] ?? 1
+    return {
+      record: item.record,
+      idx,
+      score: stage1 * qMult,
+    }
+  })
+  scored.sort((a, b) => b.score - a.score || a.idx - b.idx)
+  return scored.map(item => item.record)
+}
 
 /** 视图级加权 BM25 索引有界 LRU 缓存最大条目数。 */
 export const MAX_BM25_CACHE = 16
@@ -119,11 +182,14 @@ export function hasBm25RelevantRecordChanges(
       || prev.category !== next.category
       || prev.domain !== next.domain
       || prev.expiresAt !== next.expiresAt
+      || prev.validFrom !== next.validFrom
+      || prev.validTo !== next.validTo
       || prev.replaces !== next.replaces
       || !isDeepStrictEqual(prev.tags, next.tags)
       || !isDeepStrictEqual(prev.scope, next.scope)
       || !isDeepStrictEqual(prev.derivedFrom, next.derivedFrom)
       || !isDeepStrictEqual(prev.historyFrom, next.historyFrom)
+      || !isDeepStrictEqual(prev.proceduralSkill, next.proceduralSkill)
     ) {
       return true
     }
@@ -371,6 +437,7 @@ export class MemoryRecallEngine {
     return [
       item.text,
       item.topic ?? '',
+      item.proceduralSkill?.goal ?? '',
       ...(item.tags ?? []),
       ...(modelExtra?.tags ?? []),
       ...(modelExtra?.aliases ?? []),
@@ -545,16 +612,25 @@ export class MemoryRecallEngine {
       usageTracker,
       runtimeDb,
     } = params
+    if (!Number.isInteger(limit) || limit < 1 || limit > 20) {
+      throw new Error('memory: search limit must be 1–20')
+    }
+    const nowMs = Date.now()
     const active = memoryValidity(document)
     const effective = document.records.filter(
-      item => active(item.id) && inScope(item.scope, resolvedView) && (category === undefined || item.category === category),
+      item => active(item.id)
+        && isRecordValidAtTime(item, nowMs)
+        && inScope(item.scope, resolvedView)
+        && (category === undefined || item.category === category),
     )
+    const effectiveById = new Map<string, MemoryRecord>(effective.map(item => [item.id, item]))
     const preferences = new Map(preferencesDoc.items.map(item => [item.factId, item]))
-    return rankLexicalAndPprSearch({
+    const stage1PoolLimit = Math.min(20, Math.max(limit * 2, limit))
+    const stage1 = rankLexicalAndPprSearch({
       effective,
       preferences,
       query,
-      limit,
+      limit: stage1PoolLimit,
       ...(resolvedView === undefined ? {} : { resolvedView }),
       effectiveUseCountOf: item => usageTracker.effectiveUseCountOf(item),
       effectiveLastUsedAtOf: item => usageTracker.effectiveLastUsedAtOf(item),
@@ -571,8 +647,19 @@ export class MemoryRecallEngine {
         ...(resolvedView === undefined ? {} : { resolvedView }),
         ...(category === undefined ? {} : { category }),
       }).searchFn,
-      expandWithPpr: (seedWeights, visibleSet) => runtimeDb.expandWithBipartitePPR(seedWeights, visibleSet),
+      expandWithPpr: (seedWeights, visibleSet) => runtimeDb.expandWithBipartitePPR(
+        seedWeights,
+        visibleSet,
+        cardId => {
+          const rec = effectiveById.get(cardId)
+          return rec !== undefined && isRecordValidAtTime(rec, nowMs)
+        },
+      ),
     })
+    return rerankProceduralCandidatesWithQValue(
+      stage1.map(record => ({ record })),
+      id => usageTracker.utilityMultiplierOf(id),
+    ).slice(0, limit)
   }
 
   /**
@@ -618,10 +705,15 @@ export class MemoryRecallEngine {
       getLiveRecord,
     } = params
 
+    const nowMs = Date.now()
     const activeAtRead = memoryValidity(snapshotDoc)
     const visibleCandidates = snapshotDoc.records.filter(
-      item => activeAtRead(item.id) && inScope(item.scope, resolvedView) && (category === undefined || item.category === category),
+      item => activeAtRead(item.id)
+        && isRecordValidAtTime(item, nowMs)
+        && inScope(item.scope, resolvedView)
+        && (category === undefined || item.category === category),
     )
+    const visibleById = new Map<MemoryId, MemoryRecord>(visibleCandidates.map(item => [item.id, item]))
     const recencyOrdered = visibleCandidates
       .map((item, idx) => ({ item, idx }))
       .sort((a, b) => {
@@ -761,18 +853,29 @@ export class MemoryRecallEngine {
       }
     }
 
+    const stage2Input = selectedIds.flatMap((id) => {
+      const rec = visibleById.get(id)
+      return rec === undefined ? [] : [{ record: rec }]
+    })
+    const rerankedSelectedIds = stage2Input.length > 1
+      ? rerankProceduralCandidatesWithQValue(
+        stage2Input,
+        id => usageTracker.utilityMultiplierOf(id),
+      ).slice(0, limit).map(rec => rec.id)
+      : selectedIds
+
     return {
       mode,
       ...(reason === undefined ? {} : { reason }),
-      selectedIds,
+      selectedIds: rerankedSelectedIds,
       embedded,
       missing,
       complete,
     }
   }
 
-  /** Render low-latency local BM25 + PPR `<recalled_memory>` context for one user turn. */
-  renderRelevantContext(params: {
+  /** Render low-latency local BM25 + PPR `<recalled_memory>` context and included IDs for one user turn. */
+  renderRelevantContextDetailed(params: {
     readonly memories: MemoryDocument
     readonly preferencesDoc: MemoryPreferencesDocument
     readonly contentGeneration: number
@@ -788,7 +891,7 @@ export class MemoryRecallEngine {
     readonly excludeTexts?: ReadonlySet<string>
     readonly usageTracker: MemoryUsageTracker
     readonly runtimeDb: MemoryRuntimeDb
-  }): string {
+  }): RecalledContextResult {
     const {
       memories,
       preferencesDoc,
@@ -806,16 +909,21 @@ export class MemoryRecallEngine {
       usageTracker,
       runtimeDb,
     } = params
+    const empty: RecalledContextResult = { text: '', ids: [] }
     const cleaned = sanitizeRecallQuery(query)
-    if (cleaned.length < 2 || !Number.isInteger(limit) || limit <= 0) return ''
+    if (cleaned.length < 2 || !Number.isInteger(limit) || limit <= 0) return empty
 
     const defaultBudget = Math.min(maxBytesCap, 2048)
     const budget = maxBytes === undefined ? defaultBudget : Math.min(maxBytes, defaultBudget)
-    if (budget <= 0) return ''
+    if (budget <= 0) return empty
 
+    const nowMs = Date.now()
     const active = memoryValidity(memories)
-    const effective = memories.records.filter(item => active(item.id) && inScope(item.scope, resolvedView))
-    if (effective.length === 0) return ''
+    const effective = memories.records.filter(
+      item => active(item.id) && isRecordValidAtTime(item, nowMs) && inScope(item.scope, resolvedView),
+    )
+    if (effective.length === 0) return empty
+    const effectiveById = new Map<string, MemoryRecord>(effective.map(item => [item.id, item]))
 
     const preferences = new Map(preferencesDoc.items.map(item => [item.factId, item]))
     const { scoredSearchFn } = this.getBM25Entry({
@@ -829,23 +937,43 @@ export class MemoryRecallEngine {
       prefsGeneration,
       resolvedView,
     })
-    const { lexicalNoiseRatio, pprMinScore } = usageTracker.getHarnessKnobs()
-    return renderRelevantContextFromHits({
+    const queryDomain = inferRecallQueryDomain(cleaned)
+    const { lexicalNoiseRatio, pprMinScore } = usageTracker.getHarnessKnobs(queryDomain)
+    return renderRelevantContextDetailedFromHits({
       sessionId,
       visible,
       effective,
       preferences,
       scoredHits: scoredSearchFn(cleaned),
-      expandWithPpr: (seedWeights, visibleSet) => runtimeDb.expandWithBipartitePPR(seedWeights, visibleSet),
-      effectiveEbbinghausScore: (record, pinned, nowMs) => usageTracker.effectiveEbbinghausScore(record, pinned, nowMs),
-      utilityMultiplierOf: id => usageTracker.utilityMultiplierOf(id),
+      expandWithPpr: (seedWeights, visibleSet) => runtimeDb.expandWithBipartitePPR(
+        seedWeights,
+        visibleSet,
+        cardId => {
+          const rec = effectiveById.get(cardId)
+          return rec !== undefined && isRecordValidAtTime(rec, nowMs)
+        },
+      ),
+      effectiveEbbinghausScore: (record, pinned, nowMsArg) => usageTracker.effectiveEbbinghausScore(record, pinned, nowMsArg),
+      utilityMultiplierOf: (id) => {
+        const base = usageTracker.utilityMultiplierOf(id)
+        const rec = effectiveById.get(id)
+        return rec !== undefined && isProceduralSkillCandidate(rec)
+          ? computeMemRlProceduralMultiplier(base)
+          : base
+      },
       lexicalNoiseRatio,
       pprMinScore,
       excludeIds,
       ...(excludeTexts === undefined ? {} : { excludeTexts }),
       budget,
       limit,
+      now: nowMs,
     })
+  }
+
+  /** Render low-latency local BM25 + PPR `<recalled_memory>` context for one user turn. */
+  renderRelevantContext(params: Parameters<MemoryRecallEngine['renderRelevantContextDetailed']>[0]): string {
+    return this.renderRelevantContextDetailed(params).text
   }
 
   /** Compute or serve cached stable `<recent_memory>` + `<core_memory>` context parts. */
@@ -875,7 +1003,7 @@ export class MemoryRecallEngine {
     } = params
     if (maxBytes <= 0) return { text: '', coreIds: new Set() }
     const cacheKey = buildStableContextCacheKey({
-      notes: recent.notes as readonly RecentNote[],
+      notes: recent.notes,
       records: memories.records,
       sessionId,
       resolvedView,
@@ -913,6 +1041,89 @@ export class MemoryRecallEngine {
   }
 
   /**
+   * Asynchronously render per-turn `<recalled_memory>` and included record IDs using read-only
+   * hybrid semantic recall under a 1.5s timeout budget, falling back cleanly to local BM25.
+   */
+  async renderRecalledContextAsyncDetailed(params: {
+    readonly sessionId: SessionId
+    readonly visible: ReadonlySet<number>
+    readonly query: string
+    readonly view: MemoryView
+    readonly maxBytes?: number
+    readonly maxBytesCap: number
+    readonly limit: number
+    readonly signal?: AbortSignal
+    readonly excludeTexts?: ReadonlySet<string>
+    readonly coreIds: ReadonlySet<MemoryId>
+    readonly embeddingMode: ResolvedMemoryEmbedding['mode']
+    readonly preferences: readonly MemoryPreference[]
+    readonly usageTracker: MemoryUsageTracker
+    readonly renderLexicalFallback: (cleaned: string, coreIds: ReadonlySet<MemoryId>) => RecalledContextResult
+    readonly recallReadOnly: (cleaned: string, candidateLimit: number, combinedSignal: AbortSignal) => Promise<MemoryRecallOutcome>
+  }): Promise<RecalledContextResult> {
+    const {
+      sessionId,
+      visible,
+      query,
+      maxBytes,
+      maxBytesCap,
+      limit,
+      signal,
+      excludeTexts,
+      coreIds,
+      embeddingMode,
+      preferences,
+      usageTracker,
+      renderLexicalFallback,
+      recallReadOnly,
+    } = params
+    const empty: RecalledContextResult = { text: '', ids: [] }
+    const cleaned = sanitizeRecallQuery(query)
+    if (cleaned.length < 2 || !Number.isInteger(limit) || limit <= 0) return empty
+    if (embeddingMode === 'lexical') {
+      return renderLexicalFallback(cleaned, coreIds)
+    }
+    const defaultBudget = Math.min(maxBytesCap, 2048)
+    const budget = maxBytes === undefined ? defaultBudget : Math.min(maxBytes, defaultBudget)
+    if (budget <= 0) return empty
+    const queryDomain = inferRecallQueryDomain(cleaned)
+    const domainKnobs = usageTracker.getHarnessKnobs(queryDomain)
+    const maxHits = Math.min(limit, domainKnobs.recommendedLimit, 5)
+    const relativeNoiseRatio = Math.max(0.12, Math.min(0.45, domainKnobs.lexicalNoiseRatio * 0.66))
+    const candidateLimit = Math.min(20, Math.max(maxHits * 4, 16))
+    const timeoutSignal = AbortSignal.timeout(1500)
+    const combinedSignal = signal === undefined ? timeoutSignal : AbortSignal.any([signal, timeoutSignal])
+    try {
+      const outcome = await recallReadOnly(cleaned, candidateLimit, combinedSignal)
+      if (outcome.mode === 'keyword' || outcome.records.length === 0) {
+        return renderLexicalFallback(cleaned, coreIds)
+      }
+      const recordById = new Map<MemoryId, MemoryRecord>(outcome.records.map(r => [r.id, r]))
+      return rankAndFormatAsyncRecalledContextDetailed({
+        records: outcome.records,
+        preferences,
+        sessionId,
+        visible,
+        coreIds,
+        ...(excludeTexts === undefined ? {} : { excludeTexts }),
+        utilityMultiplierOf: (id) => {
+          const base = usageTracker.utilityMultiplierOf(id)
+          const rec = recordById.get(id)
+          return rec !== undefined && isProceduralSkillCandidate(rec)
+            ? computeMemRlProceduralMultiplier(base)
+            : base
+        },
+        relativeNoiseRatio,
+        maxHits,
+        budget,
+      })
+    } catch {
+      signal?.throwIfAborted()
+      return renderLexicalFallback(cleaned, coreIds)
+    }
+  }
+
+  /**
    * Asynchronously render per-turn `<recalled_memory>` using read-only hybrid semantic recall
    * under a 1.5s timeout budget, falling back cleanly to local BM25.
    */
@@ -934,53 +1145,23 @@ export class MemoryRecallEngine {
     readonly recallReadOnly: (cleaned: string, candidateLimit: number, combinedSignal: AbortSignal) => Promise<MemoryRecallOutcome>
   }): Promise<string> {
     const {
-      sessionId,
-      visible,
-      query,
       maxBytes,
-      maxBytesCap,
-      limit,
       signal,
       excludeTexts,
-      coreIds,
-      embeddingMode,
-      preferences,
-      usageTracker,
       renderLexicalFallback,
-      recallReadOnly,
+      ...rest
     } = params
-    const cleaned = sanitizeRecallQuery(query)
-    if (cleaned.length < 2 || !Number.isInteger(limit) || limit <= 0) return ''
-    if (embeddingMode === 'lexical') {
-      return renderLexicalFallback(cleaned, coreIds)
-    }
-    const defaultBudget = Math.min(maxBytesCap, 2048)
-    const budget = maxBytes === undefined ? defaultBudget : Math.min(maxBytes, defaultBudget)
-    if (budget <= 0) return ''
-    const maxHits = Math.min(limit, 5)
-    const candidateLimit = Math.min(20, Math.max(maxHits * 4, 16))
-    const timeoutSignal = AbortSignal.timeout(1500)
-    const combinedSignal = signal === undefined ? timeoutSignal : AbortSignal.any([signal, timeoutSignal])
-    try {
-      const outcome = await recallReadOnly(cleaned, candidateLimit, combinedSignal)
-      if (outcome.mode === 'keyword' || outcome.records.length === 0) {
-        return renderLexicalFallback(cleaned, coreIds)
-      }
-      return rankAndFormatAsyncRecalledContext({
-        records: outcome.records,
-        preferences,
-        sessionId,
-        visible,
-        coreIds,
-        ...(excludeTexts === undefined ? {} : { excludeTexts }),
-        utilityMultiplierOf: id => usageTracker.utilityMultiplierOf(id),
-        maxHits,
-        budget,
-      })
-    } catch {
-      signal?.throwIfAborted()
-      return renderLexicalFallback(cleaned, coreIds)
-    }
+    const result = await this.renderRecalledContextAsyncDetailed({
+      ...rest,
+      ...(maxBytes === undefined ? {} : { maxBytes }),
+      ...(signal === undefined ? {} : { signal }),
+      ...(excludeTexts === undefined ? {} : { excludeTexts }),
+      renderLexicalFallback: (cleaned, coreIds) => ({
+        text: renderLexicalFallback(cleaned, coreIds),
+        ids: [],
+      }),
+    })
+    return result.text
   }
 
   /** Incrementally warm vector embeddings for active, authorized, unmastered records. */
@@ -1005,7 +1186,11 @@ export class MemoryRecallEngine {
         && (row.expiresAt === undefined || Date.parse(row.expiresAt) > now)
         && (resolved.mode === 'local' || resolved.isScopeAuthorized(row.scope)),
       )
-      .sort((a, b) => usageTracker.effectiveLastUsedAtOf(b).localeCompare(usageTracker.effectiveLastUsedAtOf(a)) || b.createdAt.localeCompare(a.createdAt))
+      .sort(
+        (a, b) =>
+          usageTracker.effectiveLastUsedAtOf(b).localeCompare(usageTracker.effectiveLastUsedAtOf(a))
+          || b.createdAt.localeCompare(a.createdAt),
+      )
     if (eligible.length === 0) return { warmed: 0, skipped: true }
 
     const candidates: SemanticCandidate[] = eligible.map(item => ({

@@ -22,6 +22,8 @@ export type {
   KnowledgeOcrCheckItem,
   KnowledgeOcrInspectionResult,
   KnowledgeOcrPage,
+  KnowledgeOutlineEntry,
+  KnowledgeOutlineResult,
   KnowledgeOversizedFiles,
   KnowledgePdfCitation,
   KnowledgePdfOcr,
@@ -53,13 +55,21 @@ export {
 export { WorkspaceKnowledgeManager, WorkspaceKnowledgeStore } from './codfish/backend.ts'
 export type { KnowledgeSearchOptions, KnowledgeSyncOptions } from './store.ts'
 export {
+  MAX_DOCUMENT_OUTLINE_ENTRIES,
   MAX_OFFICE_UNCOMPRESSED_BYTES,
+  MAX_PDF_OUTLINE_DEPTH,
+  MAX_PDF_OUTLINE_ENTRIES,
   PDF_OCR_REQUIRED_DIAGNOSTIC,
+  buildPdfPageSectionMap,
+  detectVisualDensePdfPage,
+  extractDocumentOutline,
+  extractPdfOutline,
   extractPdfPages,
   yieldToEventLoop,
 } from './parsers.ts'
 export { detectKnowledgeFormat, parseDocumentBytes, readDocumentSlice } from './codfish/import.ts'
 export type {
+  DetectVisualDensePdfPageOptions,
   DocumentSliceOutput,
   DocumentSliceRequest,
   ExtractPdfPagesOptions,
@@ -67,6 +77,8 @@ export type {
   ParseDocumentOptions,
   ParsedDocumentResult,
 } from './parsers.ts'
+export { verifyCitationSpans } from './raglite/citations.ts'
+export type { CitationSpanCheckResult } from './raglite/citations.ts'
 export {
   prepareKnowledgeChunk,
   rankKnowledgeChunks,

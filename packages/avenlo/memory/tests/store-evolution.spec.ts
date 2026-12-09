@@ -270,9 +270,9 @@ describe('store-evolution: ledger integrity & validation helpers', () => {
   })
 
   it('validates boundedText, validPreferenceUpdate, validateReferences, closure hash, and shared pure helpers', () => {
-    expect(() => boundedText('   ', 32, 'memory text')).toThrow('memory: memory text exceeds UTF-8 byte limit or is empty')
-    expect(() => boundedText('你好世界', 6, 'memory text')).toThrow('memory: memory text exceeds UTF-8 byte limit or is empty')
-    expect(() => boundedText('你好', 6, 'memory text')).not.toThrow()
+    expect(() => { boundedText('   ', 32, 'memory text') }).toThrow('memory: memory text exceeds UTF-8 byte limit or is empty')
+    expect(() => { boundedText('你好世界', 6, 'memory text') }).toThrow('memory: memory text exceeds UTF-8 byte limit or is empty')
+    expect(() => { boundedText('你好', 6, 'memory text') }).not.toThrow()
 
     expect(validPreferenceUpdate({ pinned: true })).toBe(true)
     expect(validPreferenceUpdate({ importance: 0.8 })).toBe(true)
@@ -285,7 +285,7 @@ describe('store-evolution: ledger integrity & validation helpers', () => {
     expect(() => uniqueIds([])).toThrow('memory: expected 1–64 distinct ids')
     expect(() => uniqueIds([mid('a'), mid('a')])).toThrow('memory: expected 1–64 distinct ids')
     expect(requireFound('ok', 'missing')).toBe('ok')
-    expect(() => requireFound(undefined, 'missing')).toThrow('missing')
+    expect(() => { requireFound(undefined, 'missing') }).toThrow('missing')
 
     const observedA = makeSessionSource({ nature: 'observed', seqs: [1, 2, 3, 4] })
     const observedSameTail = makeSessionSource({ nature: 'observed', seqs: [9, 2, 3, 4] })
@@ -317,7 +317,7 @@ describe('store-evolution: ledger integrity & validation helpers', () => {
       replaces: parent.id,
       derivedFrom: [child.id],
     }
-    expect(() => validateReferences(doc, selfDepProposal)).toThrow(
+    expect(() => { validateReferences(doc, selfDepProposal) }).toThrow(
       'memory: replacement cannot depend on the fact it would invalidate',
     )
 
@@ -577,6 +577,6 @@ describe('store-evolution: deterministic evolution engine', () => {
     expect(derived.status).toBe('invalidated')
     expect(derived.invalidatedBy).toBe(root.id)
 
-    expect(() => invalidate(doc, mid('r-nonexistent'))).toThrow('memory: unknown fact')
+    expect(() => { invalidate(doc, mid('r-nonexistent')) }).toThrow('memory: unknown fact')
   })
 })

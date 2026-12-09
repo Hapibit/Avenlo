@@ -107,7 +107,13 @@ export function registerExplainTools(
     },
   })
 
-  const disposeTool = agent.ctx.tools.register(definition)
+  const deferral = agent.ctx.get('avenloToolDeferral')
+  const disposeTool = deferral !== undefined
+    ? deferral.registerAgentTool(agent, definition, {
+      category: 'explain',
+      keywords: ['交互图解', '可视化', '实验台', '微件', 'explain', 'widget', 'interactive', 'diagram'],
+    })
+    : agent.ctx.tools.register(definition)
   let disposed = false
   return () => {
     if (disposed) return

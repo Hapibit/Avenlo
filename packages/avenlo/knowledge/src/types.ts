@@ -88,6 +88,40 @@ export interface KnowledgeChunk {
   readonly text: string
 }
 
+/** Single hierarchical outline entry extracted from a document (PDF TOC, Markdown heading, slide title, or worksheet). */
+export interface KnowledgeOutlineEntry {
+  /** Heading, bookmark, slide title, or worksheet name. */
+  readonly title: string
+  /** 1-based structural nesting depth (`1` for top-level chapters, slides, or sheets). */
+  readonly level: number
+  /** 1-based page or slide number when applicable (PDF, PPTX). */
+  readonly page?: number
+  /** 1-based starting line or paragraph number when applicable (Markdown, DOCX). */
+  readonly startLine?: number
+  /** 1-based ending line or paragraph number (inclusive) when applicable. */
+  readonly endLine?: number
+  /** Exact worksheet name when applicable (XLSX). */
+  readonly sheet?: string
+}
+
+/** Bounded structural outline returned by `extractDocumentOutline` and `avenlo_kb_outline`. */
+export interface KnowledgeOutlineResult {
+  /** Owning independent library identifier when resolved from a RAGLite library. */
+  readonly libraryId?: string
+  /** Owning independent library display name when available. */
+  readonly libraryName?: string
+  /** Forward-slash document path relative to the workspace or library. */
+  readonly path: string
+  /** Detected document format family. */
+  readonly format: KnowledgeFileFormat
+  /** Ordered outline entries capped to the configured bound. */
+  readonly entries: readonly KnowledgeOutlineEntry[]
+  /** Present and `true` when additional entries were omitted due to the entry cap. */
+  readonly truncated?: boolean
+  /** Total number of outline entries discovered prior to truncation. */
+  readonly totalEntries: number
+}
+
 /** Durable per-file record stored in a workspace's `index.json`. */
 export interface KnowledgeFileEntry {
   /** Forward-slash path relative to the canonical workspace root. */
@@ -493,6 +527,8 @@ export interface KnowledgeReadResult {
   readonly startLine?: number
   /** Cited 1-based ending line/row/paragraph number when read by line range. */
   readonly endLine?: number
+  /** Optional lightweight caution attached when a PDF page is likely visual-dense, formula-heavy, or OCR-derived. */
+  readonly visualHint?: string
   /** Extracted text of the requested page or line slice. */
   readonly content: string
 }

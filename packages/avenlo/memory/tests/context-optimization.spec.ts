@@ -247,7 +247,7 @@ it('injects <recalled_memory> from recent user message during a live AgentLoop t
   expect(recallText).toContain('花生和芒果')
 })
 
-it('keeps runtime-context prefix stable across multi-turn topic shifts without polluting cues or user provenance', async () => {
+it('keeps runtime-context prefix stable across multi-turn topic shifts without polluting cues or user source attribution', async () => {
   const root = await mkdtemp(join(tmpdir(), 'avenlo-memory-kv-stable-'))
   cleanups.push(async () => {
     if (!resolve(root).startsWith(resolve(tmpdir()) + sep + 'avenlo-memory-kv-stable-')) {

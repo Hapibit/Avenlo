@@ -518,3 +518,158 @@ describe('approval policy (the approval/policy fold)', () => {
     expect(await contextFor()).toBeUndefined()
   })
 })
+
+describe('session-scoped allowlist and rejection guidance', () => {
+  function toolSessionAgent(id: string): {
+    agent: Agent
+    session: Session
+    inject: ReturnType<typeof vi.fn<Agent['inject']>>
+  } {
+    const session = Session.create(SessionId(id))
+    session.append('turn/start', { turn: 1 })
+    const inject = vi.fn<Agent['inject']>()
+    const agent: Agent = { id, session, inject } as never
+    return { agent, session, inject }
+  }
+
+  function recordToolCall(session: Session, callId: string, name: string, args: Record<string, unknown>): ToolCallId {
+    const id = ToolCallId(callId)
+    session.append('tool/call', {
+      turn: 1,
+      step: 1,
+      callId: id,
+      name,
+      arguments: JSON.stringify(args),
+    })
+    return id
+  }
+
+  it('caches matching command prefixes in memory for the current session only', async () => {
+    const ctx = await mounted()
+    const { agent: agentA, session: sessionA } = toolSessionAgent('sess-cache-a')
+    const { agent: agentB, session: sessionB } = toolSessionAgent('sess-cache-b')
+    const asked = vi.fn(() => Promise.resolve<'allowed-session'>('allowed-session'))
+    ctx.on('approval/request', asked)
+
+    const call1 = recordToolCall(sessionA, 'c1', 'bash', { command: 'git status' })
+    const call2 = recordToolCall(sessionA, 'c2', 'bash', { command: 'git status --short' })
+    const callDifferentSubcmd = recordToolCall(sessionA, 'c3', 'bash', { command: 'git diff' })
+    const callCompound = recordToolCall(sessionA, 'c4', 'bash', { command: 'git status && rm -rf /tmp/x' })
+    const callOtherSession = recordToolCall(sessionB, 'c5', 'bash', { command: 'git status' })
+
+    await expect(ctx.approval.request({ agent: agentA, toolName: 'bash', callId: call1 })).resolves.toBe('allowed-once')
+    await expect(ctx.approval.request({ agent: agentA, toolName: 'bash', callId: call2 })).resolves.toBe('allowed-once')
+    expect(asked).toHaveBeenCalledTimes(1)
+
+    await expect(ctx.approval.request({ agent: agentA, toolName: 'bash', callId: callDifferentSubcmd })).resolves.toBe('allowed-once')
+    expect(asked).toHaveBeenCalledTimes(2)
+
+    await expect(ctx.approval.request({ agent: agentA, toolName: 'bash', callId: callCompound })).resolves.toBe('allowed-once')
+    expect(asked).toHaveBeenCalledTimes(3)
+
+    // Different session must prompt independently.
+    await expect(ctx.approval.request({ agent: agentB, toolName: 'bash', callId: callOtherSession })).resolves.toBe('allowed-once')
+    expect(asked).toHaveBeenCalledTimes(4)
+
+    const decided = sessionA.snapshotEvents().filter(event => event.type === 'approval/decided')
+    expect(decided[1]?.data).toMatchObject({ outcome: 'allowed-once', scope: 'session' })
+  })
+
+  it('never generalizes destructive commands or wider sandbox escalations', async () => {
+    const ctx = await mounted()
+    const { agent, session } = toolSessionAgent('sess-safety-bound')
+    const asked = vi.fn(() => Promise.resolve<'allowed-session'>('allowed-session'))
+    ctx.on('approval/request', asked)
+
+    const rmOne = recordToolCall(session, 'rm1', 'bash', { command: 'rm temp.log' })
+    const rmOther = recordToolCall(session, 'rm2', 'bash', { command: 'rm -rf src' })
+    await ctx.approval.request({ agent, toolName: 'bash', callId: rmOne })
+    await ctx.approval.request({ agent, toolName: 'bash', callId: rmOther })
+    expect(asked).toHaveBeenCalledTimes(2)
+
+    const escWrite = recordToolCall(session, 'e1', 'bash', { command: 'pnpm test' })
+    const escDanger = recordToolCall(session, 'e2', 'bash', { command: 'pnpm test' })
+    await ctx.approval.request({
+      agent,
+      toolName: 'bash',
+      callId: escWrite,
+      reason: 'escalate sandbox to workspace-write: run tests',
+    })
+    await ctx.approval.request({
+      agent,
+      toolName: 'bash',
+      callId: escDanger,
+      reason: 'escalate sandbox to danger-full-access: run tests',
+    })
+    expect(asked).toHaveBeenCalledTimes(4)
+  })
+
+  it('keeps never policy unbypassable even after a session grant was cached', async () => {
+    const ctx = await mounted()
+    const { agent, session } = toolSessionAgent('sess-never-override')
+    const asked = vi.fn(() => Promise.resolve<'allowed-session'>('allowed-session'))
+    ctx.on('approval/request', asked)
+
+    await expect(ctx.approval.request({ agent, toolName: 'read_file' })).resolves.toBe('allowed-once')
+    await expect(ctx.approval.request({ agent, toolName: 'read_file' })).resolves.toBe('allowed-once')
+    expect(asked).toHaveBeenCalledTimes(1)
+
+    ctx.approval.setPolicy(agent, 'never')
+    await expect(ctx.approval.request({ agent, toolName: 'read_file' })).resolves.toBe('rejected')
+
+    ctx.approval.setPolicy(agent, 'ask')
+    // Grants were cleared on switch to never, so switching back re-prompts.
+    await expect(ctx.approval.request({ agent, toolName: 'read_file' })).resolves.toBe('allowed-once')
+    expect(asked).toHaveBeenCalledTimes(2)
+
+    ctx.approval.clearSessionGrants(session)
+    await expect(ctx.approval.request({ agent, toolName: 'read_file' })).resolves.toBe('allowed-once')
+    expect(asked).toHaveBeenCalledTimes(3)
+  })
+
+  it('forwards rejection guidance to the model and audits it without altering the outcome', async () => {
+    const ctx = await mounted()
+    const { agent, session, inject } = toolSessionAgent('sess-reject-guidance')
+    ctx.on('approval/request', () => Promise.resolve({
+      outcome: 'rejected' as const,
+      feedback: '  Please use git status instead of modifying files  ',
+    }))
+
+    await expect(ctx.approval.request({ agent, toolName: 'bash' })).resolves.toBe('rejected')
+
+    expect(inject).toHaveBeenCalledOnce()
+    expect(inject.mock.calls[0]?.[0]).toMatchObject({
+      content: [{
+        type: 'text',
+        text: 'The user rejected tool "bash" with the following guidance: Please use git status instead of modifying files',
+      }],
+      source: { kind: 'user-approval' },
+    })
+    const decided = session.snapshotEvents().find(event => event.type === 'approval/decided')
+    expect(decided?.data).toMatchObject({
+      outcome: 'rejected',
+      feedback: 'Please use git status instead of modifying files',
+    })
+  })
+
+  it('does not cache grants or inject feedback when an aborted request resolves late', async () => {
+    const ctx = await mounted()
+    const { agent, inject } = toolSessionAgent('sess-late-abort')
+    let settle: ((value: unknown) => void) | undefined
+    ctx.on('approval/request', () => new Promise((resolve) => { settle = resolve }) as never)
+    const controller = new AbortController()
+
+    const pending = ctx.approval.request({ agent, toolName: 'read_file', signal: controller.signal })
+    controller.abort()
+    await expect(pending).resolves.toBe('cancelled')
+
+    settle?.({ outcome: 'allowed-session' })
+    await Promise.resolve()
+
+    const secondAsk = vi.fn(() => Promise.resolve<'rejected'>('rejected'))
+    ctx.on('approval/request', secondAsk, { prepend: true })
+    await expect(ctx.approval.request({ agent, toolName: 'read_file' })).resolves.toBe('rejected')
+    expect(secondAsk).toHaveBeenCalledOnce()
+    expect(inject).not.toHaveBeenCalled()
+  })
+})

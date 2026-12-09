@@ -1,6 +1,6 @@
 {
   "name": "@deepseek-ai/dsh-session-stats",
-  "description": "Whole-log conversation counts and wall times projection (sessionStats) for the DeepSeek Harness",
+  "description": "Whole-log conversation counts, wall times, and context-efficiency projections (sessionStats, sessionEfficiency) for the DeepSeek Harness",
   "version": "0.2.1-rc.5",
   "publishConfig": {
     "access": "public"

@@ -988,6 +988,117 @@ export class KnowledgeUiRemote extends TypertRemoteService {
     }
   }
 
+  /**
+   * Read a bounded knowledge-base passage for a Host sibling plugin (e.g. `avenlo_graph_read_material` resolving `kb` sources).
+   * Attempts direct `store.read` by path/page/line first, falling back to a bounded index search when exact path lookup misses.
+   * @param sessionId - Live or historical root Session identifier.
+   * @param request - Target knowledge source coordinates (`path`, `label`, `page`, `line`, `maxChars`).
+   * @param signal - Optional cancellation signal.
+   * @returns Structured excerpt result with `found: true` and bounded content, or `found: false` when unavailable.
+   */
+  async readSourceForSession(
+    sessionId: string,
+    request: {
+      readonly path?: string
+      readonly label?: string
+      readonly page?: number
+      readonly line?: number
+      readonly maxChars?: number
+    },
+    signal?: AbortSignal,
+  ): Promise<{
+    readonly found: boolean
+    readonly path?: string
+    readonly content?: string
+    readonly page?: number
+    readonly startLine?: number
+    readonly endLine?: number
+    readonly section?: string
+    readonly libraryName?: string
+    readonly truncated?: boolean
+    readonly reason?: string
+  }> {
+    const combined = signal === undefined ? this.lifetime : AbortSignal.any([this.lifetime, signal])
+    combined.throwIfAborted()
+    const target = await this.resolveSessionTarget(sessionId, combined)
+    const store = target.store
+    if (store === null) {
+      return { found: false, reason: 'no-knowledge-store' }
+    }
+    const maxChars = Math.max(256, Math.min(32_000, Math.trunc(request.maxChars ?? 16_000)))
+    const cleanPath = typeof request.path === 'string' ? request.path.trim() : ''
+    const cleanLabel = typeof request.label === 'string' ? request.label.trim() : ''
+    const clipContent = (raw: string): { readonly content: string; readonly truncated: boolean } => {
+      if (raw.length <= maxChars) return { content: raw, truncated: false }
+      return { content: raw.slice(0, maxChars), truncated: true }
+    }
+
+    if (cleanPath !== '' && typeof store.read === 'function') {
+      const slice = {
+        ...(typeof request.page === 'number' && Number.isFinite(request.page) && request.page >= 1
+          ? { page: Math.trunc(request.page) }
+          : {}),
+        ...(typeof request.line === 'number' && Number.isFinite(request.line) && request.line >= 1
+          ? { startLine: Math.max(1, Math.trunc(request.line) - 10), endLine: Math.trunc(request.line) + 30 }
+          : {}),
+      }
+      try {
+        const readResult = await store.read(cleanPath, slice, combined)
+        const clipped = clipContent(readResult.content)
+        return {
+          found: true,
+          path: readResult.path,
+          content: clipped.content,
+          ...(readResult.page === undefined ? {} : { page: readResult.page }),
+          ...(readResult.startLine === undefined ? {} : { startLine: readResult.startLine }),
+          ...(readResult.endLine === undefined ? {} : { endLine: readResult.endLine }),
+          ...(readResult.libraryName === undefined ? {} : { libraryName: readResult.libraryName }),
+          ...(clipped.truncated ? { truncated: true } : {}),
+        }
+      } catch {
+        // Fall through to indexed search when direct path lookup does not match exact stored key.
+      }
+    }
+
+    const queryText = (cleanLabel !== '' ? cleanLabel : cleanPath).slice(0, 256).trim()
+    if (queryText === '') {
+      return { found: false, reason: 'empty-source' }
+    }
+    try {
+      const searchRes = await store.search(queryText, {
+        topK: 5,
+        ...(cleanPath !== '' ? { pathPrefix: cleanPath } : {}),
+        signal: combined,
+      })
+      const hits = searchRes.hits.length > 0
+        ? searchRes.hits
+        : (cleanPath !== ''
+          ? (await store.search(queryText, { topK: 5, signal: combined })).hits
+          : [])
+      const best = hits.find(hit => (
+        (cleanPath === '' || hit.path === cleanPath || hit.path.endsWith(`/${cleanPath}`))
+        && (request.page === undefined || hit.page === request.page)
+      )) ?? hits[0]
+      if (best === undefined) {
+        return { found: false, reason: 'not-found' }
+      }
+      const clipped = clipContent(best.snippet)
+      return {
+        found: true,
+        path: best.path,
+        content: clipped.content,
+        ...(best.page === undefined ? {} : { page: best.page }),
+        ...(best.startLine === undefined ? {} : { startLine: best.startLine }),
+        ...(best.endLine === undefined ? {} : { endLine: best.endLine }),
+        ...(best.section === undefined ? {} : { section: best.section }),
+        ...(best.libraryName === undefined ? {} : { libraryName: best.libraryName }),
+        ...(clipped.truncated ? { truncated: true } : {}),
+      }
+    } catch {
+      return { found: false, reason: 'search-failed' }
+    }
+  }
+
   private requireLibraries() {
     const libraries = this.manager.libraries
     if (libraries === undefined) {

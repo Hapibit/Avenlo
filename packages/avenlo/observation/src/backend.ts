@@ -12,6 +12,7 @@ import type {
   PersistentPowerShellResponse,
 } from './backend-win32-exec.ts'
 import {
+  ALLOWED_UIA_PATTERNS,
   assertWindowScopedHotkeyAllowed,
   buildPersistentPowerShellBootstrapScript,
   buildPowerShellScreenshotQuery,
@@ -23,17 +24,20 @@ import {
   mapImageCoordsToScreen,
   MAX_SCREENSHOT_DIMENSION,
   MAX_SCREENSHOT_PNG_BYTES,
+  MAX_UI_IDENTIFIER_CODEPOINTS,
   MAX_UI_TREE_DEPTH,
   MAX_UI_TREE_ELEMENTS,
   MAX_UI_TREE_VISITED,
   normalizeHotkeyVirtualKeys,
   normalizeSinglePressKey,
   normalizeWindowsSendKey,
+  parsePowerShellFocusProbeJson,
   parsePowerShellScreenshotJson,
   parsePowerShellSenseJson,
   parsePowerShellUiTreeJson,
   parsePowerShellWatchThumbJson,
   parsePowerShellWindowsJson,
+  scrubUiSecretValue,
   UI_TREE_TIMEOUT_MS,
 } from './backend-win32-scripts.ts'
 import type { ParsedPowerShellScreenshot } from './backend-win32-scripts.ts'
@@ -46,6 +50,7 @@ import {
 } from './screen-target.ts'
 import { ObservationError, READ_ONLY_ACTION_ERROR_MESSAGE, toAbortedObservationError } from './types.ts'
 import type {
+  FocusedElementProbe,
   LocalObservationBackendOptions,
   ObservationAction,
   ObservationActionScalar,
@@ -59,6 +64,7 @@ import type {
 } from './types.ts'
 
 export {
+  ALLOWED_UIA_PATTERNS,
   assertWindowScopedHotkeyAllowed,
   buildPersistentPowerShellBootstrapScript,
   buildPowerShellScreenshotQuery,
@@ -70,12 +76,14 @@ export {
   mapImageCoordsToScreen,
   MAX_SCREENSHOT_DIMENSION,
   MAX_SCREENSHOT_PNG_BYTES,
+  MAX_UI_IDENTIFIER_CODEPOINTS,
   MAX_UI_TREE_DEPTH,
   MAX_UI_TREE_ELEMENTS,
   MAX_UI_TREE_VISITED,
   normalizeHotkeyVirtualKeys,
   normalizeSinglePressKey,
   normalizeWindowsSendKey,
+  parsePowerShellFocusProbeJson,
   parsePowerShellScreenshotJson,
   parsePowerShellSenseJson,
   parsePowerShellUiTreeJson,
@@ -94,6 +102,16 @@ export type {
 
 const DEFAULT_TIMEOUT_MS = 5000
 const ASCII_WORD_CHAR = /^[A-Za-z0-9]$/u
+
+function scrubActionReceipt(
+  receipt: Readonly<Record<string, ObservationActionScalar>>,
+): Readonly<Record<string, ObservationActionScalar>> {
+  const sanitized: Record<string, ObservationActionScalar> = {}
+  for (const [key, value] of Object.entries(receipt)) {
+    sanitized[key] = typeof value === 'string' ? scrubUiSecretValue(value) : value
+  }
+  return sanitized
+}
 
 function isAsciiWordChar(ch: string | undefined): boolean {
   return ch !== undefined && ASCII_WORD_CHAR.test(ch)
@@ -449,6 +467,29 @@ export function createLocalObservationBackend(
     return parsePowerShellWatchThumbJson(response.stdout ?? '', resolvedTarget)
   }
 
+  const probeFocusedElement = async (
+    request: { readonly target?: string },
+    signal: AbortSignal,
+  ): Promise<FocusedElementProbe | null> => {
+    if (signal.aborted) throw toAbortedObservationError(signal.reason)
+    if (delegate?.probeFocusedElement !== undefined) {
+      return delegate.probeFocusedElement(request, signal)
+    }
+    if (platform !== 'win32' || persistentHost === undefined) {
+      return null
+    }
+    const response = await persistentHost.execute(
+      {
+        op: 'focus_probe',
+        ...(request.target === undefined ? {} : { target: request.target }),
+      },
+      Math.min(commandTimeoutMs, 1500),
+      signal,
+    )
+    assertSignalNotAborted(signal)
+    return parsePowerShellFocusProbeJson(response.stdout ?? '')
+  }
+
   const dispose = (): void => {
     persistentHost?.dispose()
     delegate?.dispose?.()
@@ -459,6 +500,7 @@ export function createLocalObservationBackend(
     inspectScreen,
     senseForeground,
     sampleWatchThumbnail,
+    probeFocusedElement,
     dispose,
   }
   const hasDynamicControl = typeof options.enableControl === 'function'
@@ -499,8 +541,11 @@ export function createLocalObservationBackend(
         if (!isControlEnabled()) {
           throw new ObservationError('ACTION_DRIVER_UNAVAILABLE', READ_ONLY_ACTION_ERROR_MESSAGE)
         }
-        const rawTarget = collapseTargetWhitespace(action.target)
+        const rawTarget = collapseTargetWhitespace(action.target ?? 'screen')
         const screen = parseScreenScope(rawTarget)
+        if (screen !== undefined && screen.kind !== 'primary') {
+          throw new ObservationError('INVALID_ACTION', 'observation: 全部屏幕和编号屏幕仅支持只读观察')
+        }
         let targetWindow: ObservedWindow | undefined
         if (screen === undefined) {
           const resolvedTarget = parseWindowTargetSelector(rawTarget).label
@@ -523,7 +568,7 @@ export function createLocalObservationBackend(
         if (!isControlEnabled()) {
           throw new ObservationError('ACTION_DRIVER_UNAVAILABLE', READ_ONLY_ACTION_ERROR_MESSAGE)
         }
-        return response.receipt ?? { performed: action.kind }
+        return scrubActionReceipt(response.receipt ?? { performed: action.kind })
       },
     }
   }

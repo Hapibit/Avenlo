@@ -23,6 +23,7 @@ import {
 import type {
   PracticeBoundaryState,
   PracticePluginStateSnapshot,
+  PracticeScaffoldingProjection,
 } from './types.ts'
 
 type DomainJsonValue = Parameters<DomainHandle['write']>[0]
@@ -68,6 +69,15 @@ function snapshotToJson(snapshot: PracticePluginStateSnapshot): DomainJsonValue 
       ? {}
       : { turnLease: { active: snapshot.turnLease.active, expiresAt: snapshot.turnLease.expiresAt } }),
     ...(snapshot.note === undefined ? {} : { note: snapshot.note }),
+    ...(snapshot.scaffolding === undefined ? {} : {
+      scaffolding: {
+        tier: snapshot.scaffolding.tier,
+        tierKind: snapshot.scaffolding.tierKind,
+        blocker: snapshot.scaffolding.blocker,
+        consecutiveFailures: snapshot.scaffolding.consecutiveFailures,
+        diagnosticPrompt: snapshot.scaffolding.diagnosticPrompt,
+      },
+    }),
     guidance: snapshot.guidance,
   }
 }
@@ -97,6 +107,7 @@ export function fitPracticeSnapshot(
   state: PracticeBoundaryState,
   maxBytes: number = PRACTICE_MAX_BYTES,
   turnLease?: { readonly active: boolean; readonly expiresAt: number },
+  scaffolding?: PracticeScaffoldingProjection,
 ): PracticePluginStateSnapshot {
   const budget = Math.min(PRACTICE_MAX_BYTES, Math.max(512, Math.trunc(maxBytes)))
   const updatedAt = state.updatedAt ?? new Date().toISOString()
@@ -107,6 +118,12 @@ export function fitPracticeSnapshot(
   let note = state.note === undefined || state.note.trim() === ''
     ? undefined
     : truncateCodepoints(state.note.trim(), MAX_NOTE_CODEPOINTS)
+  let boundedScaffolding: PracticeScaffoldingProjection | undefined = scaffolding === undefined
+    ? undefined
+    : {
+      ...scaffolding,
+      diagnosticPrompt: truncateCodepoints(scaffolding.diagnosticPrompt.trim(), 160),
+    }
 
   const build = (): PracticePluginStateSnapshot => ({
     mode: 'protected-core',
@@ -117,6 +134,7 @@ export function fitPracticeSnapshot(
     ...(truncatedProtectedCount > 0 ? { truncatedProtectedCount } : {}),
     ...(turnLease?.active === true ? { turnLease } : {}),
     ...(note === undefined ? {} : { note }),
+    ...(boundedScaffolding === undefined ? {} : { scaffolding: boundedScaffolding }),
     guidance: PRACTICE_GUIDANCE_NOTE,
   })
 
@@ -124,6 +142,10 @@ export function fitPracticeSnapshot(
   while (measureEnvelopeBytes(sessionId, candidate) > budget && note !== undefined) {
     const chars = Array.from(note)
     note = chars.length <= 24 ? undefined : truncateCodepoints(note, Math.floor(chars.length * 0.6))
+    candidate = build()
+  }
+  if (measureEnvelopeBytes(sessionId, candidate) > budget && boundedScaffolding !== undefined) {
+    boundedScaffolding = undefined
     candidate = build()
   }
   while (measureEnvelopeBytes(sessionId, candidate) > budget && allowGlobs.length > 0) {
@@ -208,8 +230,9 @@ export class PracticeStateRegistry {
   async syncProtected(
     state: PracticeBoundaryState,
     turnLease?: { readonly active: boolean; readonly expiresAt: number },
+    scaffolding?: PracticeScaffoldingProjection,
   ): Promise<PracticePluginStateSnapshot> {
-    const snapshot = fitPracticeSnapshot(state.sessionId, state, this.maxBytes, turnLease)
+    const snapshot = fitPracticeSnapshot(state.sessionId, state, this.maxBytes, turnLease, scaffolding)
     await this.attach(state.sessionId)
     const entry = this.entries.get(state.sessionId)
     entry?.handle.write(snapshotToJson(snapshot))
