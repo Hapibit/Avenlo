@@ -45,7 +45,7 @@ describe('Markdown source discovery', () => {
       ])
   })
 
-  it('checks package instructions and nested docs while excluding frozen notes', () => {
+  it('checks package instructions and nested docs while excluding unpatterned .agents/notes paths', () => {
     const root = layout({
       'packages/AGENTS.md': '[missing](missing.md)\n',
       'packages/core/README.md': '[missing](missing.md)\n',
@@ -58,6 +58,61 @@ describe('Markdown source discovery', () => {
       join('packages', 'AGENTS.md'),
       join('packages', 'core', 'README.md'),
       join('packages', 'core', 'probe', 'README.md'),
+    ])
+  })
+
+  it('catches broken links in root design/notice docs, apps, benchmarks, and tooling AGENTS', () => {
+    const root = layout({
+      'DESIGN.md': '[missing](missing.md)\n',
+      'THIRD_PARTY_NOTICES.md': '[missing](missing.md)\n',
+      'apps/desktop/README.md': '[missing](missing.md)\n',
+      'benchmarks/AGENTS.md': '[missing](missing.md)\n',
+      'benchmarks/mini/README.md': '[missing](missing.md)\n',
+      '.github/AGENTS.md': '[missing](missing.md)\n',
+      'scripts/AGENTS.md': '[missing](missing.md)\n',
+    })
+    const sources = markdownLinkSourcePaths(root)
+    const violations = sources.flatMap(file => findViolations(join(root, file), markdownLinkCache(), root))
+    expect(violations.map(({ file }) => file).sort()).toEqual([
+      join('.github', 'AGENTS.md'),
+      'DESIGN.md',
+      'THIRD_PARTY_NOTICES.md',
+      join('apps', 'desktop', 'README.md'),
+      join('benchmarks', 'AGENTS.md'),
+      join('benchmarks', 'mini', 'README.md'),
+      join('scripts', 'AGENTS.md'),
+    ])
+  })
+
+  it('exempts removed upstream .agents/notes links only inside packages/core when .agents/notes is absent', () => {
+    const root = layout({
+      'packages/core/session/README.md': [
+        '[hist](../../../.agents/notes/implemented/x.md)',
+        '[broken](missing.md)',
+        '[sibling-dir](../../../.agents/notes-extra/x.md)',
+        '[dotdot](../../../.agents/notes/../secret.md)',
+        '[encoded-dotdot](../../../.agents/notes/%2e%2e/secret.md)',
+      ].join(' ') + '\n',
+      'packages/core-extra/README.md': '[sibling-pkg](../../.agents/notes/implemented/x.md)\n',
+      'docs/guide.md': '[stale](../.agents/notes/implemented/x.md)\n',
+    })
+    expect(violationsIn(root, 'packages/core/session/README.md')).toEqual([
+      { url: 'missing.md', reason: 'target' },
+      { url: '../../../.agents/notes-extra/x.md', reason: 'target' },
+      { url: '../../../.agents/notes/../secret.md', reason: 'target' },
+      { url: '../../../.agents/notes/%2e%2e/secret.md', reason: 'target' },
+    ])
+    expect(violationsIn(root, 'packages/core-extra/README.md')).toEqual([
+      { url: '../../.agents/notes/implemented/x.md', reason: 'target' },
+    ])
+    expect(violationsIn(root, 'docs/guide.md')).toEqual([{ url: '../.agents/notes/implemented/x.md', reason: 'target' }])
+
+    const rootWithNotes = layout({
+      '.agents/notes/keep.md': '# Keep\n',
+      'packages/core/session/README.md': '[hist](../../../.agents/notes/implemented/x.md)\n',
+    })
+    expect(violationsIn(rootWithNotes, 'packages/core/session/README.md')).toEqual([
+      { url: '../../../.agents/notes/implemented/x.md', reason: 'target' },
     ])
   })
 })

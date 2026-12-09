@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { expect, it } from 'vitest'
 import * as locators from './snapshot-spill-locators.ts'
-import * as commands from '../snapshots/session/session-query-spill/resolve-spill-command.mjs'
+import * as commands from './fixtures/resolve-spill-command.mjs'
 
 it.skipIf(process.platform === 'win32')('resolves the exact spill verifier, retains real failures, and restores the shell', async () => {
   const root = await mkdtemp(join(tmpdir(), "query-spill-'quoted-"))

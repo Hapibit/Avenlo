@@ -55,6 +55,10 @@ const publicationSourceAllowlist: Readonly<Record<string, readonly string[]>> = 
 }
 /** Public source home recorded in maintained package manifests. */
 const publishedRepositoryUrl = 'git+https://github.com/deepseek-ai/deepseek-harness.git'
+/** Public source home recorded in Avenlo-owned package manifests. */
+const avenloRepositoryUrl = 'git+https://github.com/Hapibit/Avenlo.git'
+/** Workspace directories owned by Avenlo rather than upstream DeepSeek Harness. */
+const avenloPackageDirectory = /^(?:packages\/avenlo\/[^/]+|packages\/client\/ui-avenlo-[^/]+)$/
 /** Packages that participate in the experimental policy. */
 const experimentalPackageDirectory = /^packages\/experimental\/[^/]+$/
 /** Private reference tool run from the repository; it publishes no files. */
@@ -486,10 +490,13 @@ export function checkWorkspaceManifest({ dir, manifest }: WorkspaceManifest): st
     if (manifest.publishConfig?.access !== 'public') {
       errors.push(`${label}: release member must set publishConfig.access to "public"`)
     }
+    const expectedRepository = avenloPackageDirectory.test(dir)
+      ? { url: avenloRepositoryUrl, directory: `dsh/${dir}` }
+      : { url: publishedRepositoryUrl, directory: dir }
     if (manifest.repository?.type !== 'git'
-      || manifest.repository.url !== publishedRepositoryUrl
-      || manifest.repository.directory !== dir) {
-      errors.push(`${label}: release member repository must use ${publishedRepositoryUrl} with directory ${dir}`)
+      || manifest.repository.url !== expectedRepository.url
+      || manifest.repository.directory !== expectedRepository.directory) {
+      errors.push(`${label}: release member repository must use ${expectedRepository.url} with directory ${expectedRepository.directory}`)
     }
   } else if (!experimentalPackageDirectory.test(dir) && manifest.private !== true) {
     errors.push(`${label}: package.json must set "private": true`)
@@ -600,8 +607,7 @@ const runtimeDependencySections = ['dependencies', 'optionalDependencies', 'peer
 
 /**
  * Prevent an official runtime from requiring an experimental package. The dsh installation's `dependencies`
- * may hold the bundles the launcher's `OPTIONAL_BUNDLES` names: shipped switched off, they are not a requirement
- * ([rationale](../.agents/notes/implemented/process/2026-09-15-shipped-optional-bundles.md)).
+ * may hold the bundles the launcher's `OPTIONAL_BUNDLES` names: shipped switched off, they are not a requirement.
  * @param manifests - release, private experimental, and deployment-root manifests.
  * @param optionalBundles - the bundles the installation ships switched off; the launcher's list by default.
  * @returns One error for each forbidden runtime dependency.

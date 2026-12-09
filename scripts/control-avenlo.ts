@@ -1,0 +1,1064 @@
+/**
+ * Unified deterministic control-plane CLI for Avenlo verification, overhead audits, diff safety,
+ * and safe ephemeral cache cleanup (Poteto Build-the-Lever pattern).
+ *
+ * Subcommands:
+ *   doctor     Run environment, AST invariants, 24-task offline eval, and repo gates
+ *   eval       Run the 24-task offline trace harness (optionally writing score.json + trace.jsonl)
+ *   overhead   Measure Turn-1 tool schema bytes/tokens (eager vs deferred)
+ *   gates      Run curated repository verification gates (avenlo | docs | full)
+ *   diff-audit Audit git working tree for protected-zone edits, whitespace issues, and banned markers
+ *   cleanup    Inspect or clean ephemeral `.dsh-build/avenlo-eval` outputs (dry-run by default)
+ *
+ * @module scripts/control-avenlo
+ */
+
+import { spawnSync } from 'node:child_process'
+import { existsSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { basename, join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import {
+  measureToolDeferralSavings,
+  type ToolDeferralSavingsReport,
+} from '../packages/avenlo/explain/src/tool-deferral.ts'
+import {
+  buildRepresentativeAvenloCatalog,
+  runAvenloOfflineEval,
+  type AvenloOfflineEvalReport,
+} from './eval-avenlo-harness.ts'
+import {
+  findUnknownCastViolations,
+  findWorkaroundCommentViolations,
+  scanRepository,
+  type AvenloInvariantViolation,
+} from './verify-avenlo-invariants.ts'
+
+const DEFAULT_DSH_ROOT = resolve(import.meta.dirname, '..')
+
+/** Supported top-level subcommands for `control-avenlo.ts`. */
+export type ControlSubcommand =
+  | 'doctor'
+  | 'eval'
+  | 'overhead'
+  | 'gates'
+  | 'diff-audit'
+  | 'cleanup'
+
+/** Supported gate bundle scopes for `gates --scope`. */
+export type GateScope = 'avenlo' | 'docs' | 'full'
+
+/** Parsed CLI invocation request or usage error. */
+export type ParsedControlRequest =
+  | {
+    readonly kind: 'help'
+    readonly subcommand?: ControlSubcommand
+  }
+  | {
+    readonly kind: 'error'
+    readonly message: string
+    readonly nextCommand: string
+  }
+  | {
+    readonly kind: 'command'
+    readonly subcommand: ControlSubcommand
+    readonly json: boolean
+    readonly quick: boolean
+    readonly apply: boolean
+    readonly scope: GateScope
+    readonly outDir?: string
+  }
+
+/** Result of one executable verification check. */
+export interface ControlCheckOutcome {
+  readonly id: string
+  readonly label: string
+  readonly passed: boolean
+  readonly durationMs: number
+  readonly detail: string
+  readonly nextCommand?: string
+}
+
+/** Structured report for `doctor`. */
+export interface DoctorReport {
+  readonly command: 'doctor'
+  readonly ok: boolean
+  readonly quick: boolean
+  readonly dshRoot: string
+  readonly nodeVersion: string
+  readonly passedCount: number
+  readonly totalCount: number
+  readonly checks: readonly ControlCheckOutcome[]
+  readonly nextCommands: readonly string[]
+}
+
+/** Structured report for `overhead`. */
+export interface OverheadReport {
+  readonly command: 'overhead'
+  readonly ok: boolean
+  readonly minSavedPercent: number
+  readonly savings: ToolDeferralSavingsReport
+  readonly nextCommand?: string
+}
+
+/** Structured report for `gates`. */
+export interface GatesReport {
+  readonly command: 'gates'
+  readonly ok: boolean
+  readonly scope: GateScope
+  readonly passedCount: number
+  readonly totalCount: number
+  readonly gates: readonly ControlCheckOutcome[]
+  readonly nextCommands: readonly string[]
+}
+
+/** One issue surfaced by `diff-audit`. */
+export interface DiffAuditIssue {
+  readonly category: 'protected-zone' | 'git-diff-check' | 'git-status-error' | 'banned-comment' | 'unknown-cast'
+  readonly file: string
+  readonly detail: string
+  readonly nextCommand: string
+}
+
+/** Structured report for `diff-audit`. */
+export interface DiffAuditReport {
+  readonly command: 'diff-audit'
+  readonly ok: boolean
+  readonly dshRoot: string
+  readonly gitRoot: string
+  readonly changedFiles: readonly string[]
+  readonly issues: readonly DiffAuditIssue[]
+  readonly nextCommands: readonly string[]
+}
+
+/** One ephemeral artifact entry discovered by `cleanup`. */
+export interface CleanupTargetEntry {
+  readonly relativePath: string
+  readonly exists: boolean
+  readonly bytes: number
+  readonly fileCount: number
+  readonly deleted: boolean
+}
+
+/** Structured report for `cleanup`. */
+export interface CleanupReport {
+  readonly command: 'cleanup'
+  readonly ok: boolean
+  readonly dryRun: boolean
+  readonly dshRoot: string
+  readonly targets: readonly CleanupTargetEntry[]
+  readonly totalBytes: number
+  readonly nextCommand?: string
+}
+
+const VALID_SUBCOMMANDS = new Set<string>([
+  'doctor',
+  'eval',
+  'overhead',
+  'gates',
+  'diff-audit',
+  'cleanup',
+])
+
+const VALID_SCOPES = new Set<string>(['avenlo', 'docs', 'full'])
+
+/** Repository path prefixes that Avenlo work must never modify or add to. */
+export const PROTECTED_STRICT_PREFIXES = [
+  'packages/core/',
+] as const
+
+/** Repository path prefixes whose existing tracked assets must never be modified or deleted. */
+export const PROTECTED_PRESERVE_PREFIXES = [
+  'docs/assets/showcase/',
+] as const
+
+/** Exact repository paths that Avenlo work must never modify. */
+export const PROTECTED_EXACT_PATHS = new Set<string>([
+  'pnpm-lock.yaml',
+  'pnpm-workspace.yaml',
+])
+
+/** One parsed entry from `git status --porcelain=v1`. */
+export interface ChangedFileEntry {
+  readonly status: string
+  readonly path: string
+}
+
+/** Ephemeral build/eval paths that `cleanup --apply` is allowed to remove. */
+export const SAFE_CLEANUP_TARGETS = [
+  '.dsh-build/avenlo-eval',
+] as const
+
+interface RepoScriptGateSpec {
+  readonly id: string
+  readonly label: string
+  readonly script: string
+  readonly args?: readonly string[]
+  readonly npmScript: string
+  readonly scopes: readonly GateScope[]
+}
+
+const REPO_GATES: readonly RepoScriptGateSpec[] = [
+  {
+    id: 'verify-avenlo-invariants',
+    label: 'Avenlo AST & wiring invariants',
+    script: 'scripts/verify-avenlo-invariants.ts',
+    npmScript: 'verify-avenlo-invariants',
+    scopes: ['avenlo', 'full'],
+  },
+  {
+    id: 'verify-cordis-config',
+    label: 'Cordis bundle & patch config',
+    script: 'scripts/verify-cordis-config.ts',
+    npmScript: 'verify-cordis-config',
+    scopes: ['avenlo', 'full'],
+  },
+  {
+    id: 'verify-no-unknown-casts',
+    label: 'No new `as unknown as` assertions',
+    script: 'scripts/verify-no-unknown-casts.ts',
+    npmScript: 'verify-no-unknown-casts',
+    scopes: ['avenlo', 'full'],
+  },
+  {
+    id: 'verify-concrete-terms',
+    label: 'Concrete terms check',
+    script: 'scripts/verify-concrete-terms.ts',
+    npmScript: 'verify-concrete-terms',
+    scopes: ['avenlo', 'docs', 'full'],
+  },
+  {
+    id: 'verify-md-links',
+    label: 'Markdown relative links',
+    script: 'scripts/verify-md-links.ts',
+    npmScript: 'verify-md-links',
+    scopes: ['docs', 'full'],
+  },
+  {
+    id: 'verify-md-wrap',
+    label: 'Markdown single-line paragraphs',
+    script: 'scripts/verify-md-wrap.ts',
+    npmScript: 'verify-md-wrap',
+    scopes: ['docs', 'full'],
+  },
+  {
+    id: 'verify-doc-budgets',
+    label: 'Standing doc wordcount ceilings',
+    script: 'scripts/verify-doc-budgets.ts',
+    npmScript: 'verify-doc-budgets',
+    scopes: ['docs', 'full'],
+  },
+  {
+    id: 'verify-skill-invocation-metadata',
+    label: 'Skill invocation metadata alignment',
+    script: 'scripts/verify-skill-invocation-metadata.ts',
+    npmScript: 'verify-skill-invocation-metadata',
+    scopes: ['docs', 'full'],
+  },
+  {
+    id: 'verify-package-readme-model-experience',
+    label: 'Package README model-experience sections',
+    script: 'scripts/verify-package-readme-model-experience.ts',
+    npmScript: 'verify-package-readme-model-experience',
+    scopes: ['docs', 'full'],
+  },
+  {
+    id: 'verify-package-readme-limitations',
+    label: 'Package README limitations sections',
+    script: 'scripts/verify-package-readme-limitations.ts',
+    npmScript: 'verify-package-readme-limitations',
+    scopes: ['docs', 'full'],
+  },
+]
+
+function isControlSubcommand(value: string): value is ControlSubcommand {
+  return VALID_SUBCOMMANDS.has(value)
+}
+
+function isGateScope(value: string): value is GateScope {
+  return VALID_SCOPES.has(value)
+}
+
+function normalizePosix(filePath: string): string {
+  return filePath.replaceAll('\\', '/')
+}
+
+/**
+ * Render top-level or subcommand-specific `--help` text.
+ */
+export function renderHelp(subcommand?: ControlSubcommand): string {
+  if (subcommand === undefined) {
+    return [
+      'Avenlo Deterministic Control CLI (`scripts/control-avenlo.ts`)',
+      '',
+      'Usage:',
+      '  pnpm run control-avenlo -- <subcommand> [options]',
+      '  pnpm exec tsx scripts/control-avenlo.ts <subcommand> [options]',
+      '',
+      'Subcommands:',
+      '  doctor       Run health checks: Node runtime, Avenlo invariants, 24-task eval, and repo gates',
+      '  eval         Run the 24-task offline trace harness (optional --out <dir>)',
+      '  overhead     Measure Turn-1 tool schema bytes/tokens (eager vs deferred)',
+      '  gates        Run curated repository verification gates (--scope avenlo|docs|full)',
+      '  diff-audit   Inspect working tree for protected-zone edits, whitespace issues, and banned markers',
+      '  cleanup      Inspect or remove ephemeral `.dsh-build/avenlo-eval` outputs (dry-run by default)',
+      '',
+      'Global Options:',
+      '  --json       Emit single-document machine-readable JSON to stdout',
+      '  -h, --help   Show top-level or subcommand help',
+      '',
+      'Exit Codes:',
+      '  0  All checks passed',
+      '  1  One or more checks failed (inspect nextCommand in output)',
+      '  2  Invalid CLI arguments or unknown subcommand',
+      '',
+      'Examples:',
+      '  pnpm run control-avenlo -- doctor --quick --json',
+      '  pnpm run control-avenlo -- eval --out .dsh-build/avenlo-eval --json',
+      '  pnpm run control-avenlo -- gates --scope docs --json',
+      '  pnpm run control-avenlo -- diff-audit --json',
+      '  pnpm run control-avenlo -- cleanup --json',
+      '  pnpm run control-avenlo -- cleanup --apply --json',
+    ].join('\n')
+  }
+
+  switch (subcommand) {
+    case 'doctor':
+      return [
+        'Usage: pnpm run control-avenlo -- doctor [--quick] [--json]',
+        '',
+        'Checks Node version (>=22.19), Avenlo AST/wiring invariants, 24-task offline eval,',
+        'Turn-1 schema overhead (>=65% savings), and repository verification gates.',
+        '',
+        'Options:',
+        '  --quick   Skip slower full-corpus Markdown/doc gates; keep invariants + 24-task eval + diff-audit',
+        '  --json    Output structured JSON report',
+      ].join('\n')
+    case 'eval':
+      return [
+        'Usage: pnpm run control-avenlo -- eval [--out <dir>] [--json]',
+        '',
+        'Runs the 24-task deterministic offline trace regression harness across all 6 Avenlo domains.',
+        '',
+        'Options:',
+        '  --out <dir>  Persist Meta-Harness `score.json` and `trace.jsonl` into <dir>',
+        '  --json       Output structured JSON report',
+      ].join('\n')
+    case 'overhead':
+      return [
+        'Usage: pnpm run control-avenlo -- overhead [--json]',
+        '',
+        'Measures Turn-1 tool schema bytes and estimated tokens comparing eager vs deferred catalogs.',
+        'Fails with exit code 1 if Turn-1 byte savings fall below 65%.',
+      ].join('\n')
+    case 'gates':
+      return [
+        'Usage: pnpm run control-avenlo -- gates [--scope avenlo|docs|full] [--json]',
+        '',
+        'Runs deterministic repository verification scripts and returns actionable remediation commands.',
+        '',
+        'Options:',
+        '  --scope <name>  Select gate group: avenlo (default), docs, or full',
+        '  --json          Output structured JSON report',
+      ].join('\n')
+    case 'diff-audit':
+      return [
+        'Usage: pnpm run control-avenlo -- diff-audit [--json]',
+        '',
+        'Audits git working tree changes for:',
+        '  1. Protected-zone modifications (`packages/core/*`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `docs/assets/showcase/*`)',
+        '  2. Whitespace and conflict markers (`git diff --check`)',
+        '  3. Banned workaround comments or `as unknown as` casts in modified Avenlo source files',
+      ].join('\n')
+    case 'cleanup':
+      return [
+        'Usage: pnpm run control-avenlo -- cleanup [--apply] [--json]',
+        '',
+        'Scans allowlisted ephemeral eval/cache directories (`.dsh-build/avenlo-eval`).',
+        'Defaults to dry-run mode; pass `--apply` to delete discovered ephemeral files.',
+        '',
+        'Options:',
+        '  --apply   Actually remove allowlisted ephemeral targets (default: dry-run)',
+        '  --json    Output structured JSON report',
+      ].join('\n')
+  }
+}
+
+/**
+ * Parse raw argv tokens (excluding node executable and script path) into a validated request.
+ */
+export function parseControlArgs(argv: readonly string[]): ParsedControlRequest {
+  const args = argv.filter(token => token !== '--')
+  if (args.length === 0) {
+    return { kind: 'help' }
+  }
+  const first = args[0] ?? ''
+  if (first === '-h' || first === '--help' || first === 'help') {
+    const maybeSub = args[1]
+    if (maybeSub !== undefined && isControlSubcommand(maybeSub)) {
+      return { kind: 'help', subcommand: maybeSub }
+    }
+    return { kind: 'help' }
+  }
+  if (!isControlSubcommand(first)) {
+    return {
+      kind: 'error',
+      message: `Unknown subcommand "${first}". Valid subcommands: doctor, eval, overhead, gates, diff-audit, cleanup.`,
+      nextCommand: 'pnpm run control-avenlo -- --help',
+    }
+  }
+
+  let json = false
+  let quick = false
+  let apply = false
+  let scope: GateScope = 'avenlo'
+  let outDir: string | undefined
+
+  for (let i = 1; i < args.length; i += 1) {
+    const flag = args[i] ?? ''
+    if (flag === '-h' || flag === '--help') {
+      return { kind: 'help', subcommand: first }
+    }
+    if (flag === '--json') {
+      json = true
+      continue
+    }
+    if (flag === '--quick' && first === 'doctor') {
+      quick = true
+      continue
+    }
+    if (flag === '--apply' && first === 'cleanup') {
+      apply = true
+      continue
+    }
+    if (flag === '--dry-run' && first === 'cleanup') {
+      apply = false
+      continue
+    }
+    if (flag === '--scope' && first === 'gates') {
+      const value = args[i + 1]
+      if (value === undefined || !isGateScope(value)) {
+        return {
+          kind: 'error',
+          message: `Invalid --scope value "${value ?? '<missing>'}". Expected one of: avenlo, docs, full.`,
+          nextCommand: 'pnpm run control-avenlo -- gates --scope avenlo --json',
+        }
+      }
+      scope = value
+      i += 1
+      continue
+    }
+    if (flag === '--out' && first === 'eval') {
+      const value = args[i + 1]
+      if (value === undefined || value.startsWith('-')) {
+        return {
+          kind: 'error',
+          message: 'Flag --out requires a destination directory path.',
+          nextCommand: 'pnpm run control-avenlo -- eval --out .dsh-build/avenlo-eval --json',
+        }
+      }
+      outDir = value
+      i += 1
+      continue
+    }
+    return {
+      kind: 'error',
+      message: `Unsupported option "${flag}" for subcommand "${first}".`,
+      nextCommand: `pnpm run control-avenlo -- ${first} --help`,
+    }
+  }
+
+  return {
+    kind: 'command',
+    subcommand: first,
+    json,
+    quick,
+    apply,
+    scope,
+    ...(outDir === undefined ? {} : { outDir }),
+  }
+}
+
+function runTsxScriptGate(dshRoot: string, spec: RepoScriptGateSpec): ControlCheckOutcome {
+  const started = performance.now()
+  const tsxCli = resolve(dshRoot, 'node_modules/tsx/dist/cli.mjs')
+  const scriptPath = resolve(dshRoot, spec.script)
+  if (!existsSync(tsxCli)) {
+    return {
+      id: spec.id,
+      label: spec.label,
+      passed: false,
+      durationMs: Number((performance.now() - started).toFixed(1)),
+      detail: `Missing tsx runtime at ${tsxCli}`,
+      nextCommand: 'pnpm install --frozen-lockfile',
+    }
+  }
+  const proc = spawnSync(
+    process.execPath,
+    [tsxCli, scriptPath, ...(spec.args ?? [])],
+    { cwd: dshRoot, encoding: 'utf8', windowsHide: true, timeout: 120_000 },
+  )
+  const durationMs = Number((performance.now() - started).toFixed(1))
+  const combined = `${proc.stdout || ''}\n${proc.stderr || ''}`.trim()
+  const firstLine = combined.split(/\r?\n/).find(line => line.trim().length > 0) ?? ''
+  if (proc.status === 0) {
+    return {
+      id: spec.id,
+      label: spec.label,
+      passed: true,
+      durationMs,
+      detail: firstLine || 'PASS',
+    }
+  }
+  return {
+    id: spec.id,
+    label: spec.label,
+    passed: false,
+    durationMs,
+    detail: firstLine || (proc.error ? proc.error.message : `exit ${String(proc.status ?? -1)}`),
+    nextCommand: `pnpm run ${spec.npmScript}`,
+  }
+}
+
+/**
+ * Run curated repository verification gates (`avenlo`, `docs`, or `full`).
+ */
+export function runGatesCommand(
+  scope: GateScope,
+  dshRoot: string = DEFAULT_DSH_ROOT,
+): GatesReport {
+  const selected = REPO_GATES.filter(spec => spec.scopes.includes(scope))
+  const gates = selected.map(spec => runTsxScriptGate(dshRoot, spec))
+  const passedCount = gates.filter(g => g.passed).length
+  const nextCommands = gates.flatMap(g => g.passed || g.nextCommand === undefined ? [] : [g.nextCommand])
+  return {
+    command: 'gates',
+    ok: passedCount === gates.length,
+    scope,
+    passedCount,
+    totalCount: gates.length,
+    gates,
+    nextCommands,
+  }
+}
+
+/**
+ * Measure live Turn-1 tool schema overhead using the representative Avenlo 40-tool catalog.
+ */
+export function runOverheadCommand(minSavedPercent: number = 65): OverheadReport {
+  const savings = measureToolDeferralSavings(buildRepresentativeAvenloCatalog())
+  const ok = savings.savedPercent >= minSavedPercent
+  return {
+    command: 'overhead',
+    ok,
+    minSavedPercent,
+    savings,
+    ...(ok ? {} : { nextCommand: 'pnpm exec vitest run packages/avenlo/explain/tests/tool-deferral.spec.ts' }),
+  }
+}
+
+function isProtectedChange(relPosix: string, status: string): boolean {
+  if (PROTECTED_EXACT_PATHS.has(relPosix)) return true
+  if (PROTECTED_STRICT_PREFIXES.some(prefix => relPosix.startsWith(prefix))) return true
+  if (PROTECTED_PRESERVE_PREFIXES.some(prefix => relPosix.startsWith(prefix))) {
+    return status !== '??'
+  }
+  return false
+}
+
+function isAvenloSourceFile(relPosix: string): boolean {
+  return /^packages\/avenlo\/[^/]+\/src\/.+\.ts$/.test(relPosix)
+    || /^packages\/client\/ui-avenlo-[^/]+\/src\/.+\.tsx?$/.test(relPosix)
+}
+
+/**
+ * Pure audit helper inspecting changed repository-relative entries and optional file texts.
+ */
+export function auditChangedFiles(
+  changedEntries: readonly (string | ChangedFileEntry)[],
+  readSource: (relPosix: string) => string | undefined,
+): DiffAuditIssue[] {
+  const issues: DiffAuditIssue[] = []
+  for (const rawEntry of changedEntries) {
+    const rawFile = typeof rawEntry === 'string' ? rawEntry : rawEntry.path
+    const status = typeof rawEntry === 'string' ? ' M' : rawEntry.status
+    const file = normalizePosix(rawFile)
+    if (isProtectedChange(file, status)) {
+      issues.push({
+        category: 'protected-zone',
+        file,
+        detail: `Protected path "${file}" was modified (${status.trim()}) in working tree.`,
+        nextCommand: `git checkout -- "${file}"`,
+      })
+      continue
+    }
+    if (!isAvenloSourceFile(file)) continue
+    const content = readSource(file)
+    if (content === undefined) continue
+    if (findWorkaroundCommentViolations(file, content).length > 0) {
+      issues.push({
+        category: 'banned-comment',
+        file,
+        detail: `Modified Avenlo source "${file}" contains a WORKAROUND/HACK/TEMPORARY marker comment.`,
+        nextCommand: 'pnpm run verify-avenlo-invariants',
+      })
+    }
+    if (findUnknownCastViolations(file, content).length > 0) {
+      issues.push({
+        category: 'unknown-cast',
+        file,
+        detail: `Modified Avenlo source "${file}" introduces an \`as unknown as\` type assertion.`,
+        nextCommand: 'pnpm run verify-no-unknown-casts',
+      })
+    }
+  }
+  return issues
+}
+
+export function resolveAuditGitRoot(dshRoot: string): { readonly gitRoot: string; readonly dshPrefix: string } {
+  const parent = resolve(dshRoot, '..')
+  if (basename(dshRoot).toLowerCase() === 'dsh' && existsSync(resolve(parent, '.git'))) {
+    const tracked = spawnSync('git', ['ls-files', '--error-unmatch', 'dsh/package.json'], {
+      cwd: parent,
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 15_000,
+    })
+    if (tracked.status === 0) {
+      return { gitRoot: parent, dshPrefix: 'dsh/' }
+    }
+  }
+  return { gitRoot: dshRoot, dshPrefix: '' }
+}
+
+/**
+ * Audit the live git working tree (preferring the owning outer Avenlo repo only when it tracks
+ * `dsh/package.json`) for protected-zone edits, whitespace errors, and banned markers in changed
+ * Avenlo source files. Fails closed if `git status` exits non-zero.
+ */
+export function runDiffAuditCommand(dshRoot: string = DEFAULT_DSH_ROOT): DiffAuditReport {
+  const issues: DiffAuditIssue[] = []
+  const { gitRoot, dshPrefix } = resolveAuditGitRoot(dshRoot)
+  const statusProc = spawnSync('git', ['status', '--porcelain=v1', '-uall'], {
+    cwd: gitRoot,
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 30_000,
+  })
+  const changedEntries: ChangedFileEntry[] = []
+  if (statusProc.status !== 0) {
+    const firstNonEmpty = `${statusProc.stdout || ''}\n${statusProc.stderr || ''}`
+      .split(/\r?\n/)
+      .map(line => line.trim())
+      .find(line => line.length > 0)
+    const msg = firstNonEmpty
+      ?? (statusProc.error ? statusProc.error.message : `git status failed with exit ${String(statusProc.status ?? -1)}`)
+    issues.push({
+      category: 'git-status-error',
+      file: '.',
+      detail: msg,
+      nextCommand: 'git status --short',
+    })
+  } else {
+    for (const rawLine of (statusProc.stdout || '').split(/\r?\n/)) {
+      if (rawLine.length < 4) continue
+      const status = rawLine.slice(0, 2)
+      const pathPart = rawLine.slice(3).trim()
+      const finalPath = normalizePosix(
+        pathPart.includes(' -> ') ? (pathPart.split(' -> ').at(-1) ?? pathPart) : pathPart,
+      )
+      if (finalPath.length === 0) continue
+      if (dshPrefix.length > 0) {
+        if (!finalPath.startsWith(dshPrefix)) continue
+        changedEntries.push({ status, path: finalPath.slice(dshPrefix.length) })
+      } else {
+        changedEntries.push({ status, path: finalPath })
+      }
+    }
+  }
+
+  const diffCheckArgs = dshPrefix.length > 0 ? ['diff', '--check', '--', 'dsh'] : ['diff', '--check']
+  const diffCheckProc = spawnSync('git', diffCheckArgs, {
+    cwd: gitRoot,
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 30_000,
+  })
+  if (diffCheckProc.status !== 0) {
+    const firstNonEmpty = `${diffCheckProc.stdout || ''}\n${diffCheckProc.stderr || ''}`
+      .split(/\r?\n/)
+      .map(line => line.trim())
+      .find(line => line.length > 0)
+    const msg = firstNonEmpty
+      ?? (diffCheckProc.error ? diffCheckProc.error.message : 'git diff --check reported whitespace or conflict marker errors')
+    issues.push({
+      category: 'git-diff-check',
+      file: '.',
+      detail: msg,
+      nextCommand: dshPrefix.length > 0 ? 'git diff --check -- dsh' : 'git diff --check',
+    })
+  }
+
+  const fileIssues = auditChangedFiles(changedEntries, (relPosix) => {
+    const abs = resolve(dshRoot, relPosix)
+    if (!existsSync(abs)) return undefined
+    try {
+      return readFileSync(abs, 'utf8')
+    } catch {
+      return undefined
+    }
+  })
+  issues.push(...fileIssues)
+
+  const nextCommands = [...new Set(issues.map(issue => issue.nextCommand))]
+  return {
+    command: 'diff-audit',
+    ok: issues.length === 0,
+    dshRoot,
+    gitRoot,
+    changedFiles: changedEntries.map(e => e.path),
+    issues,
+    nextCommands,
+  }
+}
+
+function measureDirectoryStats(absPath: string): { readonly bytes: number; readonly fileCount: number } {
+  if (!existsSync(absPath)) return { bytes: 0, fileCount: 0 }
+  const st = statSync(absPath)
+  if (!st.isDirectory()) return { bytes: st.size, fileCount: 1 }
+  let bytes = 0
+  let fileCount = 0
+  for (const entry of readdirSync(absPath, { withFileTypes: true })) {
+    const child = join(absPath, entry.name)
+    if (entry.isDirectory()) {
+      const sub = measureDirectoryStats(child)
+      bytes += sub.bytes
+      fileCount += sub.fileCount
+    } else if (entry.isFile()) {
+      bytes += statSync(child).size
+      fileCount += 1
+    }
+  }
+  return { bytes, fileCount }
+}
+
+/**
+ * Inspect or delete allowlisted ephemeral eval/cache directories.
+ * Defaults to `dryRun: true` (Poteto CLI Law 2: destructive commands require explicit `--apply`).
+ */
+export function runCleanupCommand(
+  options: { readonly apply?: boolean; readonly dshRoot?: string } = {},
+): CleanupReport {
+  const dshRoot = options.dshRoot ?? DEFAULT_DSH_ROOT
+  const dryRun = options.apply !== true
+  const targets: CleanupTargetEntry[] = []
+  let totalBytes = 0
+
+  for (const rel of SAFE_CLEANUP_TARGETS) {
+    const abs = resolve(dshRoot, rel)
+    const exists = existsSync(abs)
+    const stats = exists ? measureDirectoryStats(abs) : { bytes: 0, fileCount: 0 }
+    totalBytes += stats.bytes
+    let deleted = false
+    if (exists && !dryRun) {
+      rmSync(abs, { recursive: true, force: true })
+      deleted = true
+    }
+    targets.push({
+      relativePath: rel,
+      exists,
+      bytes: stats.bytes,
+      fileCount: stats.fileCount,
+      deleted,
+    })
+  }
+
+  const hasExisting = targets.some(t => t.exists)
+  return {
+    command: 'cleanup',
+    ok: true,
+    dryRun,
+    dshRoot,
+    targets,
+    totalBytes,
+    ...(dryRun && hasExisting
+      ? { nextCommand: 'pnpm run control-avenlo -- cleanup --apply --json' }
+      : {}),
+  }
+}
+
+function checkNodeRuntimeVersion(version: string): { readonly ok: boolean; readonly detail: string } {
+  const match = /^v?(\d+)\.(\d+)/.exec(version)
+  if (match === null) return { ok: false, detail: `Unrecognized Node version "${version}"` }
+  const major = Number(match[1])
+  const minor = Number(match[2])
+  const ok = major >= 24 || (major === 22 && minor >= 19)
+  return {
+    ok,
+    detail: ok ? `Node ${version} satisfies ^22.19.0 || >=24.0.0` : `Node ${version} is below ^22.19.0 || >=24.0.0`,
+  }
+}
+
+function summarizeInvariantViolations(violations: readonly AvenloInvariantViolation[]): string {
+  const first = violations[0]
+  if (first === undefined) return '0 violations'
+  return `${String(violations.length)} violation(s); first: ${first.file}:${String(first.line)} [${first.rule}] ${first.what}`
+}
+
+/**
+ * Run unified Avenlo health check (`doctor`).
+ */
+export async function runDoctorCommand(
+  options: { readonly quick?: boolean; readonly dshRoot?: string } = {},
+): Promise<DoctorReport> {
+  const dshRoot = options.dshRoot ?? DEFAULT_DSH_ROOT
+  const quick = options.quick === true
+  const checks: ControlCheckOutcome[] = []
+
+  // 1. Node runtime check
+  const nodeStart = performance.now()
+  const nodeCheck = checkNodeRuntimeVersion(process.version)
+  checks.push({
+    id: 'node-runtime',
+    label: 'Node.js runtime version',
+    passed: nodeCheck.ok,
+    durationMs: Number((performance.now() - nodeStart).toFixed(1)),
+    detail: nodeCheck.detail,
+    ...(nodeCheck.ok ? {} : { nextCommand: 'nvm use 22.19.0' }),
+  })
+
+  // 2. Direct in-process Avenlo AST & bundle invariants
+  const invStart = performance.now()
+  try {
+    const inv = scanRepository(dshRoot)
+    const ok = inv.violations.length === 0
+    checks.push({
+      id: 'avenlo-invariants',
+      label: 'Avenlo AST & wiring invariants',
+      passed: ok,
+      durationMs: Number((performance.now() - invStart).toFixed(1)),
+      detail: ok
+        ? `${String(inv.checkedFiles)} source files, ${String(inv.remoteClasses)} @Remote classes / ${String(inv.remoteMethods)} methods`
+        : summarizeInvariantViolations(inv.violations),
+      ...(ok ? {} : { nextCommand: 'pnpm run verify-avenlo-invariants' }),
+    })
+  } catch (error: unknown) {
+    checks.push({
+      id: 'avenlo-invariants',
+      label: 'Avenlo AST & wiring invariants',
+      passed: false,
+      durationMs: Number((performance.now() - invStart).toFixed(1)),
+      detail: error instanceof Error ? error.message : String(error),
+      nextCommand: 'pnpm run verify-avenlo-invariants',
+    })
+  }
+
+  // 3. 24-task offline trace eval + Turn-1 schema savings
+  const evalStart = performance.now()
+  try {
+    const evalReport: AvenloOfflineEvalReport = await runAvenloOfflineEval()
+    const ok = evalReport.failedTasks === 0 && evalReport.overheadSavings.savedPercent >= 65
+    checks.push({
+      id: 'offline-eval-24',
+      label: '24-task offline trace harness & Turn-1 schema deferral',
+      passed: ok,
+      durationMs: Number((performance.now() - evalStart).toFixed(1)),
+      detail: `${String(evalReport.passedTasks)}/${String(evalReport.totalTasks)} passed (${String(evalReport.passRatePercent)}%), Turn-1 saved ${String(evalReport.overheadSavings.savedPercent)}%`,
+      ...(ok ? {} : { nextCommand: 'pnpm run control-avenlo -- eval --json' }),
+    })
+  } catch (error: unknown) {
+    checks.push({
+      id: 'offline-eval-24',
+      label: '24-task offline trace harness & Turn-1 schema deferral',
+      passed: false,
+      durationMs: Number((performance.now() - evalStart).toFixed(1)),
+      detail: error instanceof Error ? error.message : String(error),
+      nextCommand: 'pnpm run control-avenlo -- eval --json',
+    })
+  }
+
+  // 4. Working tree diff-audit
+  const diffStart = performance.now()
+  const diffAudit = runDiffAuditCommand(dshRoot)
+  checks.push({
+    id: 'diff-audit',
+    label: 'Protected-zone & working-tree diff audit',
+    passed: diffAudit.ok,
+    durationMs: Number((performance.now() - diffStart).toFixed(1)),
+    detail: diffAudit.ok
+      ? `${String(diffAudit.changedFiles.length)} changed path(s) audited, 0 issues`
+      : `${String(diffAudit.issues.length)} issue(s); first: ${diffAudit.issues[0]?.detail ?? ''}`,
+    ...(diffAudit.ok ? {} : { nextCommand: 'pnpm run control-avenlo -- diff-audit --json' }),
+  })
+
+  // 5. Full repository verification gates (skipped in --quick mode)
+  if (!quick) {
+    const fullGates = runGatesCommand('full', dshRoot)
+    for (const gate of fullGates.gates) {
+      if (gate.id === 'verify-avenlo-invariants') continue
+      checks.push(gate)
+    }
+  }
+
+  const passedCount = checks.filter(c => c.passed).length
+  const nextCommands = [...new Set(
+    checks.flatMap(c => c.passed || c.nextCommand === undefined ? [] : [c.nextCommand]),
+  )]
+
+  return {
+    command: 'doctor',
+    ok: passedCount === checks.length,
+    quick,
+    dshRoot,
+    nodeVersion: process.version,
+    passedCount,
+    totalCount: checks.length,
+    checks,
+    nextCommands,
+  }
+}
+
+function renderHumanSummary(
+  report: DoctorReport | AvenloOfflineEvalReport | OverheadReport | GatesReport | DiffAuditReport | CleanupReport,
+): string {
+  if ('totalTasks' in report) {
+    const lines = [
+      `control-avenlo eval: ${String(report.passedTasks)}/${String(report.totalTasks)} passed (${String(report.passRatePercent)}%) in ${String(report.totalDurationMs)}ms`,
+      `  Turn-1 schema tax: ${String(report.overheadSavings.fullSchemaBytes)} B (~${String(report.overheadSavings.estimatedFullTokens)} tok) -> ${String(report.overheadSavings.deferredTurn1SchemaBytes)} B (~${String(report.overheadSavings.estimatedDeferredTurn1Tokens)} tok), saved ${String(report.overheadSavings.savedPercent)}%`,
+    ]
+    for (const [domain, stats] of Object.entries(report.byDomain)) {
+      lines.push(`  [${domain}] ${String(stats.passed)}/${String(stats.total)}`)
+    }
+    for (const failed of report.tasks.filter(t => !t.passed)) {
+      lines.push(`  FAIL ${failed.id}: ${failed.title} -> ${failed.error ?? 'unknown error'}`)
+    }
+    return lines.join('\n')
+  }
+
+  switch (report.command) {
+    case 'doctor': {
+      const lines = [
+        `control-avenlo doctor (${report.quick ? 'quick' : 'full'}): ${report.ok ? 'PASS' : 'FAIL'} (${String(report.passedCount)}/${String(report.totalCount)})`,
+      ]
+      for (const c of report.checks) {
+        lines.push(`  [${c.passed ? 'PASS' : 'FAIL'}] ${c.id} (${String(c.durationMs)}ms): ${c.detail}`)
+        if (!c.passed && c.nextCommand !== undefined) {
+          lines.push(`         next: ${c.nextCommand}`)
+        }
+      }
+      return lines.join('\n')
+    }
+    case 'overhead': {
+      const s = report.savings
+      const lines = [
+        `control-avenlo overhead: ${report.ok ? 'PASS' : 'FAIL'} (saved ${String(s.savedPercent)}%, floor ${String(report.minSavedPercent)}%)`,
+        `  Catalog: ${String(s.totalTools)} tools (${String(s.eagerTools)} eager, ${String(s.deferredTools)} deferred)`,
+        `  Bytes: ${String(s.fullSchemaBytes)} B -> ${String(s.deferredTurn1SchemaBytes)} B`,
+        `  Est. tokens: ~${String(s.estimatedFullTokens)} -> ~${String(s.estimatedDeferredTurn1Tokens)}`,
+      ]
+      if (report.nextCommand !== undefined) lines.push(`  next: ${report.nextCommand}`)
+      return lines.join('\n')
+    }
+    case 'gates': {
+      const lines = [
+        `control-avenlo gates (${report.scope}): ${report.ok ? 'PASS' : 'FAIL'} (${String(report.passedCount)}/${String(report.totalCount)})`,
+      ]
+      for (const g of report.gates) {
+        lines.push(`  [${g.passed ? 'PASS' : 'FAIL'}] ${g.id} (${String(g.durationMs)}ms): ${g.detail}`)
+        if (!g.passed && g.nextCommand !== undefined) {
+          lines.push(`         next: ${g.nextCommand}`)
+        }
+      }
+      return lines.join('\n')
+    }
+    case 'diff-audit': {
+      const lines = [
+        `control-avenlo diff-audit: ${report.ok ? 'PASS' : 'FAIL'} (${String(report.changedFiles.length)} changed path(s), ${String(report.issues.length)} issue(s))`,
+      ]
+      for (const issue of report.issues) {
+        lines.push(`  [${issue.category}] ${issue.file}: ${issue.detail}`)
+        lines.push(`         next: ${issue.nextCommand}`)
+      }
+      return lines.join('\n')
+    }
+    case 'cleanup': {
+      const lines = [
+        `control-avenlo cleanup (${report.dryRun ? 'dry-run' : 'applied'}): ${String(report.totalBytes)} B across ${String(report.targets.length)} target(s)`,
+      ]
+      for (const t of report.targets) {
+        const status = !t.exists ? 'absent' : t.deleted ? 'deleted' : 'would-delete'
+        lines.push(`  [${status}] ${t.relativePath} (${String(t.fileCount)} files, ${String(t.bytes)} B)`)
+      }
+      if (report.nextCommand !== undefined) lines.push(`  next: ${report.nextCommand}`)
+      return lines.join('\n')
+    }
+  }
+}
+
+/**
+ * Execute CLI entrypoint and return POSIX exit code.
+ */
+export async function runControlCli(
+  argv: readonly string[],
+  dshRoot: string = DEFAULT_DSH_ROOT,
+): Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string }> {
+  const parsed = parseControlArgs(argv)
+  if (parsed.kind === 'help') {
+    return { exitCode: 0, stdout: `${renderHelp(parsed.subcommand)}\n`, stderr: '' }
+  }
+  if (parsed.kind === 'error') {
+    const wantsJson = argv.includes('--json')
+    const body = wantsJson
+      ? `${JSON.stringify({ ok: false, error: parsed.message, nextCommand: parsed.nextCommand }, null, 2)}\n`
+      : `control-avenlo: ${parsed.message}\nNext command: ${parsed.nextCommand}\n`
+    return { exitCode: 2, stdout: wantsJson ? body : '', stderr: wantsJson ? '' : body }
+  }
+
+  switch (parsed.subcommand) {
+    case 'doctor': {
+      const report = await runDoctorCommand({ quick: parsed.quick, dshRoot })
+      const out = parsed.json ? `${JSON.stringify(report, null, 2)}\n` : `${renderHumanSummary(report)}\n`
+      return { exitCode: report.ok ? 0 : 1, stdout: out, stderr: '' }
+    }
+    case 'eval': {
+      const outDir = parsed.outDir === undefined ? undefined : resolve(dshRoot, parsed.outDir)
+      const report = await runAvenloOfflineEval(outDir === undefined ? {} : { outDir })
+      const out = parsed.json ? `${JSON.stringify(report, null, 2)}\n` : `${renderHumanSummary(report)}\n`
+      return { exitCode: report.failedTasks === 0 ? 0 : 1, stdout: out, stderr: '' }
+    }
+    case 'overhead': {
+      const report = runOverheadCommand()
+      const out = parsed.json ? `${JSON.stringify(report, null, 2)}\n` : `${renderHumanSummary(report)}\n`
+      return { exitCode: report.ok ? 0 : 1, stdout: out, stderr: '' }
+    }
+    case 'gates': {
+      const report = runGatesCommand(parsed.scope, dshRoot)
+      const out = parsed.json ? `${JSON.stringify(report, null, 2)}\n` : `${renderHumanSummary(report)}\n`
+      return { exitCode: report.ok ? 0 : 1, stdout: out, stderr: '' }
+    }
+    case 'diff-audit': {
+      const report = runDiffAuditCommand(dshRoot)
+      const out = parsed.json ? `${JSON.stringify(report, null, 2)}\n` : `${renderHumanSummary(report)}\n`
+      return { exitCode: report.ok ? 0 : 1, stdout: out, stderr: '' }
+    }
+    case 'cleanup': {
+      const report = runCleanupCommand({ apply: parsed.apply, dshRoot })
+      const out = parsed.json ? `${JSON.stringify(report, null, 2)}\n` : `${renderHumanSummary(report)}\n`
+      return { exitCode: report.ok ? 0 : 1, stdout: out, stderr: '' }
+    }
+  }
+}
+
+async function main(): Promise<void> {
+  const result = await runControlCli(process.argv.slice(2))
+  if (result.stdout.length > 0) process.stdout.write(result.stdout)
+  if (result.stderr.length > 0) process.stderr.write(result.stderr)
+  process.exitCode = result.exitCode
+}
+
+const invokedPath = process.argv[1]
+if (invokedPath !== undefined && import.meta.url === pathToFileURL(resolve(invokedPath)).href) {
+  main().catch((error: unknown) => {
+    process.stderr.write(`control-avenlo: fatal error: ${error instanceof Error ? error.message : String(error)}\n`)
+    process.exitCode = 1
+  })
+}

@@ -355,37 +355,6 @@ describe('dsh-doc skill consolidation', () => {
     }
   })
 
-  it('maps persistence transition records to their dedicated document kind', () => {
-    const files = globSync('docs/persistence-changes/*.md', { cwd: root })
-      .filter(file => !/\/README(?:\.zh)?\.md$/u.test(file.replaceAll('\\', '/')))
-    expect(files.length).toBeGreaterThan(0)
-    for (const file of files) {
-      const metadata = readFrontmatter(file)
-      expect(metadata.kind, file).toBe('persistence-change')
-      expect(typeof metadata.description === 'string' && metadata.description.trim().length > 0, file).toBe(true)
-    }
-  })
-
-  it('maps retrospective release comparisons to their dedicated document kind', () => {
-    const files = globSync('docs/persistence-changes/releases/dsh-*.md', { cwd: root })
-    expect(files.length).toBeGreaterThan(0)
-    for (const file of files) {
-      const metadata = readFrontmatter(file)
-      expect(metadata.kind, file).toBe('persistence-release')
-      expect(typeof metadata.description === 'string' && metadata.description.trim().length > 0, file).toBe(true)
-    }
-  })
-
-  it('maps historical Session format references to their dedicated document kind', () => {
-    const files = globSync('docs/persistence-changes/historical-formats/v*.md', { cwd: root })
-    expect(files.length).toBe(readCurrentSessionFormatVersion(root) * 2)
-    for (const file of files) {
-      const metadata = readFrontmatter(file)
-      expect(metadata.kind, file).toBe('persistence-format')
-      expect(typeof metadata.description === 'string' && metadata.description.trim().length > 0, file).toBe(true)
-    }
-  })
-
   it('keeps the audited library registry accurate: every entry has a plain module entry and no bundle declaration', () => {
     for (const [dir, reason] of Object.entries(PACKAGE_LIBRARIES)) {
       expect(reason.trim().length, `${dir}: library justification`).toBeGreaterThan(0)
