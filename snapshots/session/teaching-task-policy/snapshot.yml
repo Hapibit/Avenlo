@@ -1,8 +1,0 @@
-version: 1
-scenario: teaching-task-policy
-profile: headless
-composition: teaching-task-policy
-recording: authored
-header:
-  class: teaching-task-policy
-  pin: true
