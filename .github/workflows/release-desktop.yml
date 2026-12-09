@@ -86,6 +86,7 @@ jobs:
           AVENLO_BUNDLED_OCR: ${{ inputs.ocr_mode == 'lite' && '0' || '1' }}
           DSH_DESKTOP_SKIP_BUNDLED_OCR: ${{ inputs.ocr_mode == 'lite' && '1' || '0' }}
           DSH_DESKTOP_WIN_TARGET: ${{ inputs.win_format || 'msi' }}
+          DSH_DESKTOP_BUILD_ROOT: C:\b
         run: |
           pnpm run package:desktop:win:x64:unsigned
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -95,8 +96,9 @@ jobs:
           INPUT_OCR_MODE: ${{ inputs.ocr_mode || 'full' }}
           INPUT_WIN_FORMAT: ${{ inputs.win_format || 'msi' }}
           INPUT_ASSET_NAME: ${{ inputs.asset_name }}
+          DSH_DESKTOP_BUILD_ROOT: C:\b
         run: |
-          $artifactDir = 'apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts'
+          $artifactDir = Join-Path $env:DSH_DESKTOP_BUILD_ROOT 'targets\win-x64\unsigned-artifacts'
           $stagingDir = 'release-staging'
           $ocrMode = if ($env:INPUT_OCR_MODE) { $env:INPUT_OCR_MODE } else { 'full' }
           $winFormat = if ($env:INPUT_WIN_FORMAT) { $env:INPUT_WIN_FORMAT } else { 'msi' }

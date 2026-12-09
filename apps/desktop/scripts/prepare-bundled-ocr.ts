@@ -163,7 +163,7 @@ function ensureCachedRuntime(cacheRuntimeDir: string): void {
     }
   }
 
-  rmSync(cacheRuntimeDir, { recursive: true, force: true })
+  rmSync(cacheRuntimeDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 })
   mkdirSync(cacheRuntimeDir, { recursive: true })
 
   const manifest = {
@@ -371,7 +371,7 @@ export async function prepareBundledOcr(options: PrepareBundledOcrOptions): Prom
   const modelsDest = join(ocrRoot, 'models')
 
   try {
-    rmSync(ocrRoot, { recursive: true, force: true })
+    rmSync(ocrRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 })
     mkdirSync(runtimeDest, { recursive: true })
     mkdirSync(modelsDest, { recursive: true })
 
@@ -390,7 +390,7 @@ export async function prepareBundledOcr(options: PrepareBundledOcrOptions): Prom
     await windowsRuntimeCode(ocrRoot)
     await diagnosePreparedOcr(runtimeDest, modelsDest)
   } catch (error) {
-    rmSync(ocrRoot, { recursive: true, force: true })
+    rmSync(ocrRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 })
     throw error
   }
 }
