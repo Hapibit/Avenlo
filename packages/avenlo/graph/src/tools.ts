@@ -1282,7 +1282,7 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
     }),
   ]
   const deferral = agent.ctx.get('avenloToolDeferral')
-  const disposers = definitions.map(definition => deferral !== undefined
+  const disposers = definitions.map(definition => typeof deferral?.registerAgentTool === 'function'
     ? deferral.registerAgentTool(agent, definition, {
       category: 'graph',
       keywords: ['画图', '图工作台', '架构图', '流程图', '知识图谱', '节点', '补丁', 'graph', 'diagram', 'canvas', 'patch'],

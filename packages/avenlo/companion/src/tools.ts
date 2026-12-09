@@ -417,7 +417,7 @@ export function registerCompanionTools(
   ]
   const deferral = owner.get('avenloToolDeferral')
   for (const definition of definitions) {
-    if (deferral !== undefined) {
+    if (typeof deferral?.registerAgentTool === 'function') {
       owner.effect(() => deferral.registerAgentTool(agent, definition, {
         category: 'companion',
         keywords: ['搭子', '人设', '心情', '生理', '姿态', '成长', 'companion', 'persona', 'mood', 'vitals', 'posture'],

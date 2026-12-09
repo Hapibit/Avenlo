@@ -292,7 +292,7 @@ export function registerLifestyleTools(
     },
   })
   const deferral = owner.get('avenloToolDeferral')
-  const registerOne = (definition: typeof life | typeof body): () => void => deferral !== undefined
+  const registerOne = (definition: typeof life | typeof body): () => void => typeof deferral?.registerAgentTool === 'function'
     ? deferral.registerAgentTool(agent, definition, {
       category: 'companion',
       keywords: ['搭子', '生活', '日记', '复盘', '承诺', '作息', '日程', '身体', 'companion', 'life', 'body', 'schedule'],

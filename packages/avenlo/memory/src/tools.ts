@@ -116,7 +116,7 @@ export function registerMemoryToolWithDeferral(
   },
 ): () => void {
   const deferral = agent.ctx.get('avenloToolDeferral')
-  if (deferral !== undefined) {
+  if (typeof deferral?.registerAgentTool === 'function') {
     return deferral.registerAgentTool(agent, definition, options)
   }
   return agent.ctx.tools.register(definition)

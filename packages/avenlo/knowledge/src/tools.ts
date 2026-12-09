@@ -760,7 +760,7 @@ export function registerKnowledgeTools(
   const deferral = agent.ctx.get('avenloToolDeferral')
   const eagerToolNames = new Set(['avenlo_kb_search', 'avenlo_kb_read', 'avenlo_kb_outline'])
   const disposers = definitions.map((definition) => {
-    if (deferral === undefined) {
+    if (typeof deferral?.registerAgentTool !== 'function') {
       return agent.ctx.tools.register(definition)
     }
     if (eagerToolNames.has(definition.name)) {

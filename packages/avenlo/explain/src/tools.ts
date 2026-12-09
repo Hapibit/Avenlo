@@ -108,7 +108,7 @@ export function registerExplainTools(
   })
 
   const deferral = agent.ctx.get('avenloToolDeferral')
-  const disposeTool = deferral !== undefined
+  const disposeTool = typeof deferral?.registerAgentTool === 'function'
     ? deferral.registerAgentTool(agent, definition, {
       category: 'explain',
       keywords: ['交互图解', '可视化', '实验台', '微件', 'explain', 'widget', 'interactive', 'diagram'],

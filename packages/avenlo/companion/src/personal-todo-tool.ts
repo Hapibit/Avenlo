@@ -91,7 +91,7 @@ export function registerPersonalTodoTool(owner: Context, agent: Agent, lifetime:
     },
   })
   const deferral = owner.get('avenloToolDeferral')
-  return deferral !== undefined
+  return typeof deferral?.registerAgentTool === 'function'
     ? deferral.registerAgentTool(agent, tool, {
       category: 'companion',
       keywords: ['待办', '任务', '清单', 'todo', 'task', 'reminder'],

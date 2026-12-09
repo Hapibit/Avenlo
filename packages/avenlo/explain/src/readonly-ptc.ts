@@ -528,7 +528,7 @@ export function registerReadonlyPtcTool(
   })
 
   const deferral = agent.ctx.get('avenloToolDeferral')
-  const disposeTool = deferral !== undefined
+  const disposeTool = typeof deferral?.registerAgentTool === 'function'
     ? deferral.registerAgentTool(agent, definition, {
       category: 'explain',
       keywords: ['只读脚本', '批量检索', '聚合', 'ptc', 'readonly', 'script', 'batch'],
