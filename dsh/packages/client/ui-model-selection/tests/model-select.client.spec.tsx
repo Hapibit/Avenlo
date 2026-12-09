@@ -264,12 +264,12 @@ describe('ModelSelect reasoning effort', () => {
     />)
 
     fireEvent.click(screen.getByRole('button', {
-      name: '选择模型，当前 Model，推理等级 Default',
+      name: '选择模型，当前 Model，推理等级 默认',
     }))
     const slider = screen.getByRole('slider', { name: '推理等级' })
     expect(slider.getAttribute('aria-valuemax')).toBe('1')
     expect(slider.getAttribute('aria-valuenow')).toBe('0')
-    expect(slider.getAttribute('aria-valuetext')).toBe('Default')
+    expect(slider.getAttribute('aria-valuetext')).toBe('默认')
     fireEvent.keyDown(slider, { key: 'ArrowRight' })
     await waitFor(() => {
       expect(select).toHaveBeenCalledWith({
@@ -488,6 +488,62 @@ describe('ModelSelect reasoning effort', () => {
     } finally {
       Object.defineProperty(HTMLElement.prototype, 'offsetWidth', offsetWidth)
       Object.defineProperty(HTMLElement.prototype, 'offsetHeight', offsetHeight)
+    }
+  })
+
+  it('anchors below the trigger in hero phase when space permits and flips above when constrained', () => {
+    const offsetWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetWidth')!
+    const offsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight')!
+    const innerHeight = Object.getOwnPropertyDescriptor(window, 'innerHeight')
+    Object.defineProperty(HTMLElement.prototype, 'offsetWidth', { configurable: true, get: () => 268 })
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', { configurable: true, get: () => 156 })
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 900 })
+    try {
+      const { unmount } = render(
+        <div data-content-phase="hero">
+          <ModelSelect renderSlot={renderLabel}
+            locked={false}
+            available
+            directory={createSnapshotStore(state())}
+            load={vi.fn()}
+            select={vi.fn().mockResolvedValue({ ok: true, value: undefined })}
+            t={t}
+          />
+        </div>,
+      )
+      const trigger = screen.getByRole('button', { name: /选择模型/ })
+      vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue({
+        left: 700, right: 860, top: 490, bottom: 518, width: 160, height: 28, x: 700, y: 490, toJSON: () => ({}),
+      })
+      fireEvent.click(trigger)
+      const menu = screen.getByRole('menu')
+      expect(menu.style.top).toBe('526px')
+      unmount()
+
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: 620 })
+      render(
+        <div data-content-phase="hero">
+          <ModelSelect renderSlot={renderLabel}
+            locked={false}
+            available
+            directory={createSnapshotStore(state())}
+            load={vi.fn()}
+            select={vi.fn().mockResolvedValue({ ok: true, value: undefined })}
+            t={t}
+          />
+        </div>,
+      )
+      const tightTrigger = screen.getByRole('button', { name: /选择模型/ })
+      vi.spyOn(tightTrigger, 'getBoundingClientRect').mockReturnValue({
+        left: 700, right: 860, top: 490, bottom: 518, width: 160, height: 28, x: 700, y: 490, toJSON: () => ({}),
+      })
+      fireEvent.click(tightTrigger)
+      const flippedMenu = screen.getByRole('menu')
+      expect(flippedMenu.style.top).toBe('326px')
+    } finally {
+      Object.defineProperty(HTMLElement.prototype, 'offsetWidth', offsetWidth)
+      Object.defineProperty(HTMLElement.prototype, 'offsetHeight', offsetHeight)
+      if (innerHeight !== undefined) Object.defineProperty(window, 'innerHeight', innerHeight)
     }
   })
 

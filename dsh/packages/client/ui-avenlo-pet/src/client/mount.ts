@@ -6,7 +6,7 @@ import type { TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
 import type { PetChatAffectMood, PetDesktopApi, PetFeedingTreat, PetGestureKind } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import type {
   PetChatReplyView, PetCompanionState, PetCustomAppearance, PetOrganizeBatchResult,
-  PetOrganizedEntry, PetVibePreset, PetView,
+  PetOrganizePreviewItem, PetOrganizeUserRules, PetOrganizedEntry, PetVibePreset, PetView,
 } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-api-remotes/client'
@@ -36,7 +36,14 @@ import {
   type PetBridgeHandle, type PetBridgeOptions, type PetBridgeRemote,
   type PetExplainReactionInput, type PetVoiceControl, type PetVoiceCoordinator,
 } from './desktop-bridge.ts'
-import type { PetCollectionStatus, PetCollectionView, PetPageInjected, SelectedPetView, StartupGreetingStatus } from './types.ts'
+import type {
+  PetCollectionStatus,
+  PetCollectionView,
+  PetListOrganizedEntriesRequest,
+  PetPageInjected,
+  SelectedPetView,
+  StartupGreetingStatus,
+} from './types.ts'
 import { petRetryDelays, waitForPetRetry, watchPetWithRetry } from './watch-retry.ts'
 
 /** Client services consumed by this package. */
@@ -73,6 +80,22 @@ async function unwrap<T>(result: Promise<RemoteResult<T>>): Promise<T> {
   const frame = await result
   if (!frame.ok) throw frame.error
   return frame.value
+}
+
+function isOrganizeUserRules(value: unknown): value is PetOrganizeUserRules {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const excludePatterns: unknown = Reflect.get(value, 'excludePatterns')
+  const extensionOverrides: unknown = Reflect.get(value, 'extensionOverrides')
+  const keywordOverrides: unknown = Reflect.get(value, 'keywordOverrides')
+  if (excludePatterns !== undefined && !Array.isArray(excludePatterns)) return false
+  if (
+    extensionOverrides !== undefined
+    && (typeof extensionOverrides !== 'object' || extensionOverrides === null || Array.isArray(extensionOverrides))
+  ) {
+    return false
+  }
+  if (keywordOverrides !== undefined && !Array.isArray(keywordOverrides)) return false
+  return true
 }
 
 async function waitForSpeech<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -236,9 +259,13 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
     : undefined
   const organizerOwner: {
     organizeFiles?(
-      request: { petId?: string; paths: readonly string[]; warehouseDir?: string },
+      request: { petId?: string; paths: readonly string[]; warehouseDir?: string; rules?: PetOrganizeUserRules },
       signal: AbortSignal,
     ): Promise<RemoteResult<PetOrganizeBatchResult>>
+    previewOrganizeFiles?(
+      request: { petId?: string; paths: readonly string[]; warehouseDir?: string; rules?: PetOrganizeUserRules },
+      signal: AbortSignal,
+    ): Promise<RemoteResult<readonly PetOrganizePreviewItem[]>>
     refileOrganizedEntry?(
       request: { petId?: string; entryId: string; category: string; warehouseDir?: string },
       signal: AbortSignal,
@@ -252,9 +279,16 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
       signal: AbortSignal,
     ): Promise<RemoteResult<{ ok: boolean; entry?: PetOrganizedEntry; error?: string }>>
     listOrganizeCategories?(signal: AbortSignal): Promise<RemoteResult<readonly string[]>>
+    listOrganizedEntries?(
+      request: PetListOrganizedEntriesRequest | undefined,
+      signal: AbortSignal,
+    ): Promise<RemoteResult<readonly PetOrganizedEntry[]>>
   } = owner
   const organizeFilesFn = typeof organizerOwner.organizeFiles === 'function'
     ? organizerOwner.organizeFiles.bind(organizerOwner)
+    : undefined
+  const previewOrganizeFilesFn = typeof organizerOwner.previewOrganizeFiles === 'function'
+    ? organizerOwner.previewOrganizeFiles.bind(organizerOwner)
     : undefined
   const refileOrganizedEntryFn = typeof organizerOwner.refileOrganizedEntry === 'function'
     ? organizerOwner.refileOrganizedEntry.bind(organizerOwner)
@@ -268,6 +302,9 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
   const listOrganizeCategoriesFn = typeof organizerOwner.listOrganizeCategories === 'function'
     ? organizerOwner.listOrganizeCategories.bind(organizerOwner)
     : undefined
+  const listOrganizedEntriesFn = typeof organizerOwner.listOrganizedEntries === 'function'
+    ? organizerOwner.listOrganizedEntries.bind(organizerOwner)
+    : undefined
   const proactiveReader: {
     getProactiveSettings?(
       request: { petId?: string },
@@ -275,8 +312,43 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
     ): Promise<RemoteResult<{
       desktopWatchEnabled?: boolean
       warehouseDir?: string
+      organizeRules?: PetOrganizeUserRules
       edgePeekEnabled?: boolean
       windowSupervisorEnabled?: boolean
+    }>>
+    setProactiveSettings(
+      request: {
+        petId?: string
+        enabled?: boolean
+        vibePreset?: PetVibePreset
+        ambientSightEnabled?: boolean
+        voiceEnabled?: boolean
+        voiceHotkey?: string
+        dailyMaxTurns?: number
+        dailyMaxTokens?: number
+        desktopWatchEnabled?: boolean
+        warehouseDir?: string
+        organizeRules?: PetOrganizeUserRules
+        edgePeekEnabled?: boolean
+        windowSupervisorEnabled?: boolean
+      },
+      signal: AbortSignal,
+    ): Promise<RemoteResult<{
+      ok: boolean
+      enabled: boolean
+      vibePreset: PetVibePreset
+      ambientSightEnabled: boolean
+      voiceEnabled: boolean
+      voiceHotkey: string
+      desktopWatchEnabled: boolean
+      warehouseDir: string
+      organizeRules?: PetOrganizeUserRules
+      edgePeekEnabled: boolean
+      windowSupervisorEnabled: boolean
+      dailyTurnsUsed: number
+      dailyTokensUsed: number
+      dailyMaxTurns: number
+      dailyMaxTokens: number
     }>>
   } = owner
   const getProactiveSettingsFn = typeof proactiveReader.getProactiveSettings === 'function'
@@ -1251,13 +1323,18 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
                 const checkSignal = opts?.signal !== undefined
                   ? AbortSignal.any([opts.signal, checkAbort.signal])
                   : checkAbort.signal
-                const res = await fetch('/plugins/avenlo-voice/settings', {
+                const res = await fetch('plugins/avenlo-voice/settings', {
                   credentials: 'same-origin',
                   signal: checkSignal,
                 })
                 if (res.ok) {
                   const data: unknown = await res.json()
-                  if (typeof data === 'object' && data !== null && (data as { hasKey?: unknown }).hasKey === false) {
+                  if (
+                    typeof data === 'object'
+                    && data !== null
+                    && Reflect.get(data, 'ready') !== true
+                    && Reflect.get(data, 'hasKey') === false
+                  ) {
                     throw new Error(t('webPttNeedsBailianKey'))
                   }
                 }
@@ -1680,8 +1757,45 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
         expected, signal)),
       playPet: (id, name, revision, signal) => unwrap(owner.playPet(id, name, revision, signal)),
       stopPet: (id, signal) => unwrap(owner.stopPet(id, signal)),
+      ...(previewOrganizeFilesFn === undefined ? {} : {
+        previewOrganizeFiles: (request, signal) => unwrap(previewOrganizeFilesFn({
+          ...(request.petId === undefined ? {} : { petId: request.petId }),
+          paths: request.paths,
+          ...(request.warehouseDir === undefined ? {} : { warehouseDir: request.warehouseDir }),
+          ...(request.rules === undefined ? {} : { rules: request.rules }),
+        }, signal)),
+      }),
+      ...(listOrganizedEntriesFn === undefined ? {} : {
+        listOrganizedEntries: (request, signal) => unwrap(listOrganizedEntriesFn(
+          request === undefined
+            ? undefined
+            : {
+              ...(request.limit === undefined ? {} : { limit: request.limit }),
+              ...(request.status === undefined ? {} : { status: request.status }),
+              ...(request.category === undefined ? {} : { category: request.category }),
+            },
+          signal,
+        )),
+      }),
+      ...(listOrganizeCategoriesFn === undefined ? {} : {
+        listOrganizeCategories: signal => unwrap(listOrganizeCategoriesFn(signal)),
+      }),
+      ...(openOrganizedEntryFn === undefined ? {} : {
+        openOrganizedEntry: (request, signal) => unwrap(openOrganizedEntryFn({ entryId: request.entryId }, signal)),
+      }),
+      ...(refileOrganizedEntryFn === undefined ? {} : {
+        refileOrganizedEntry: (request, signal) => unwrap(refileOrganizedEntryFn({
+          ...(request.petId === undefined ? {} : { petId: request.petId }),
+          entryId: request.entryId,
+          category: request.category,
+          ...(request.warehouseDir === undefined ? {} : { warehouseDir: request.warehouseDir }),
+        }, signal)),
+      }),
+      ...(undoOrganizedEntryFn === undefined ? {} : {
+        undoOrganizedEntry: (request, signal) => unwrap(undoOrganizedEntryFn({ entryId: request.entryId }, signal)),
+      }),
       setProactiveSettings: async (request, signal) => {
-        const result = await unwrap(owner.setProactiveSettings({
+        const result = await unwrap(proactiveReader.setProactiveSettings({
           ...(request.petId === undefined ? {} : { petId: request.petId }),
           ...(request.enabled === undefined ? {} : { enabled: request.enabled }),
           ...(request.vibePreset === undefined ? {} : { vibePreset: request.vibePreset }),
@@ -1690,6 +1804,7 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
           ...(request.voiceHotkey === undefined ? {} : { voiceHotkey: request.voiceHotkey }),
           ...(request.desktopWatchEnabled === undefined ? {} : { desktopWatchEnabled: request.desktopWatchEnabled }),
           ...(request.warehouseDir === undefined ? {} : { warehouseDir: request.warehouseDir }),
+          ...(request.organizeRules === undefined ? {} : { organizeRules: request.organizeRules }),
           ...(request.edgePeekEnabled === undefined ? {} : { edgePeekEnabled: request.edgePeekEnabled }),
           ...(request.windowSupervisorEnabled === undefined ? {} : { windowSupervisorEnabled: request.windowSupervisorEnabled }),
         }, signal))
@@ -1702,6 +1817,7 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
           voiceHotkey?: unknown
           desktopWatchEnabled?: unknown
           warehouseDir?: unknown
+          organizeRules?: unknown
           edgePeekEnabled?: unknown
           windowSupervisorEnabled?: unknown
           dailyMaxTurns?: unknown
@@ -1769,6 +1885,9 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
           const nextWarehouseDir = typeof resultRecord.warehouseDir === 'string'
             ? resultRecord.warehouseDir
             : request.warehouseDir ?? prevDesktop?.warehouseDir
+          const nextOrganizeRules = isOrganizeUserRules(resultRecord.organizeRules)
+            ? resultRecord.organizeRules
+            : request.organizeRules ?? prevDesktop?.organizeRules
           const nextEdgePeek = typeof resultRecord.edgePeekEnabled === 'boolean'
             ? resultRecord.edgePeekEnabled
             : request.edgePeekEnabled ?? prevDesktop?.edgePeekEnabled
@@ -1778,6 +1897,7 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
           const hasDesktop = prevDesktop !== undefined
             || nextDesktopWatch !== undefined
             || nextWarehouseDir !== undefined
+            || nextOrganizeRules !== undefined
             || nextEdgePeek !== undefined
             || nextWindowSupervisor !== undefined
           return {
@@ -1790,6 +1910,7 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
                   ...(prevDesktop ?? {}),
                   ...(nextDesktopWatch === undefined ? {} : { desktopWatchEnabled: nextDesktopWatch }),
                   ...(nextWarehouseDir === undefined ? {} : { warehouseDir: nextWarehouseDir }),
+                  ...(nextOrganizeRules === undefined ? {} : { organizeRules: nextOrganizeRules }),
                   ...(nextEdgePeek === undefined ? {} : { edgePeekEnabled: nextEdgePeek }),
                   ...(nextWindowSupervisor === undefined ? {} : { windowSupervisorEnabled: nextWindowSupervisor }),
                 },

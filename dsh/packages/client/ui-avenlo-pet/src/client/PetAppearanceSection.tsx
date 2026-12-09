@@ -618,6 +618,13 @@ export function PetAppearanceSummaryCard({
           variant="outline"
           size="sm"
           disabled={!ready || !desktopAvailable || (data.appearance === null && data.pendingAppearance === null)}
+          title={
+            !desktopAvailable
+              ? t('disabledHintDesktopOnly')
+              : (data.appearance === null && data.pendingAppearance === null)
+                ? t('disabledHintNeedsAppearance')
+                : undefined
+          }
           onClick={onToggleEnabled}
         >
           {t(data.enabled ? 'hide' : 'show')}
@@ -632,7 +639,7 @@ export function PetAppearanceSummaryCard({
             ? t('noAppearance')
             : data.appearance.id === 'dsh-pet-original'
               ? t('builtin')
-              : `${data.appearance.id} · ${data.appearance.version}`}
+              : t('customAppearanceVersion', { version: data.appearance.version })}
         </dd>
       </div>
       <div className={css.summaryItem}>
@@ -674,7 +681,7 @@ export function PetAvatarPreview({
           muted
           loop
           playsInline
-          aria-label={t('currentAppearance')}
+          aria-label={data.profile.name.trim() || t('currentAppearance')}
           onError={() => { setPreviewFailed(previewKey) }}
         />
         : <span className={css.avatarPlaceholder} aria-hidden="true">{Array.from((data.profile.name.trim() || t('title')).trim())[0] ?? ''}</span>}
@@ -682,7 +689,6 @@ export function PetAvatarPreview({
     {data.appearance !== null && previewFailed === previewKey && (
       <small className={css.avatarMeta}>{t('previewUnavailable')}</small>
     )}
-    <span className={css.avatarName}>{data.profile.name}</span>
     {data.appearance === null && <small className={css.avatarMeta}>{t('noAppearance')}</small>}
   </div>
 }
@@ -713,6 +719,7 @@ export function PetBuiltinBox({
         size="sm"
         variant="outline"
         disabled={!ready || !desktopAvailable || data.pendingAppearance !== null}
+        title={!desktopAvailable ? t('disabledHintDesktopOnly') : undefined}
         onClick={controller.importBuiltin}
       >
         {t('useBuiltinActions')}
@@ -813,6 +820,7 @@ export function PetAppearanceSection({
               size="sm"
               variant="outline"
               disabled={!ready || !desktopAvailable || data.pendingAppearance !== null}
+              title={!desktopAvailable ? t('disabledHintDesktopOnly') : undefined}
               aria-label={`${t('applyStage')} ${stage.label}`}
               onClick={() => { void update({ growth: { currentStageId: stage.id } }, 'prepared', 'growth') }}
             >
@@ -826,6 +834,13 @@ export function PetAppearanceSection({
                 || data.pendingAppearance !== null
                 || data.appearance === null
                 || (stage.appearanceId === data.appearance.id && stage.appearanceVersion === data.appearance.version)
+              }
+              title={
+                data.appearance === null
+                  ? t('disabledHintNeedsAppearance')
+                  : (stage.appearanceId === data.appearance.id && stage.appearanceVersion === data.appearance.version)
+                    ? t('disabledHintAlreadyBound')
+                    : undefined
               }
               aria-label={`${t('useCurrentStageAppearance')} ${stage.label}`}
               onClick={() => { setBindingStage({ id: stage.id, revision: data.revision }) }}
@@ -889,7 +904,9 @@ export function PetAppearanceSection({
             <div className={css.toolbar}>
               <Button
                 size="sm"
-                variant="primary"
+                variant="outline"
+                className={css.dangerButton}
+                data-danger-confirm=""
                 disabled={!ready}
                 aria-label={`${t('confirmDeleteStage')} ${stage.label}`}
                 onClick={() => { void removeStage(stage.id) }}
@@ -926,6 +943,13 @@ export function PetAppearanceSection({
             variant={editingStageId === null ? 'outline' : 'primary'}
             type="submit"
             disabled={!ready || !stageLabel.trim() || (editingStageId === null && data.appearance === null)}
+            title={
+              !stageLabel.trim()
+                ? t('disabledHintEnterStageName')
+                : (editingStageId === null && data.appearance === null)
+                  ? t('disabledHintNeedsAppearance')
+                  : undefined
+            }
           >
             {t(editingStageId === null ? 'addStage' : 'saveStage')}
           </Button>
@@ -1018,6 +1042,13 @@ export function PetAppearanceSection({
           size="sm"
           variant="primary"
           disabled={!ready || !desktopAvailable || manifest === null || videos.length === 0}
+          title={
+            !desktopAvailable
+              ? t('disabledHintDesktopOnly')
+              : (manifest === null || videos.length === 0)
+                ? t('disabledHintSelectFilesToImport')
+                : undefined
+          }
           onClick={importSelected}
         >
           {t('import')}
@@ -1048,6 +1079,13 @@ export function PetAppearanceSection({
           size="sm"
           variant="outline"
           disabled={!ready || !desktopAvailable || !appearanceId.trim() || !appearanceVersion.trim()}
+          title={
+            !desktopAvailable
+              ? t('disabledHintDesktopOnly')
+              : (!appearanceId.trim() || !appearanceVersion.trim())
+                ? t('disabledHintEnterAppearanceInfo')
+                : undefined
+          }
           onClick={() => {
             void update({ appearance: { id: appearanceId.trim(), version: appearanceVersion.trim() } }, 'prepared')
           }}
@@ -1070,21 +1108,38 @@ export function PetAppearanceSection({
                 {entry.used && <Tag>{t('customAppearanceUsed')}</Tag>}
               </div>
               <div className={css.toolbar}>
-                <Button size="sm" variant="outline" disabled={!ready || !desktopAvailable || data.pendingAppearance !== null}
-                  onClick={() => { void update({ appearance: { id: entry.id, version: entry.version } }, 'prepared') }}>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={!ready || !desktopAvailable || data.pendingAppearance !== null}
+                  title={!desktopAvailable ? t('disabledHintDesktopOnly') : undefined}
+                  onClick={() => { void update({ appearance: { id: entry.id, version: entry.version } }, 'prepared') }}
+                >
                   {t('useCustomAppearance')}
                 </Button>
-                <Button size="sm" variant="outline" disabled={!ready || entry.used}
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={!ready || entry.used}
+                  title={entry.used ? t('disabledHintInUseCannotDelete') : undefined}
                   aria-label={t('removeCustomAppearanceNamed', { id: entry.id, version: entry.version })}
-                  onClick={() => { setRemoveAppearance(entry) }}>
+                  onClick={() => { setRemoveAppearance(entry) }}
+                >
                   {t('removeCustomAppearance')}
                 </Button>
               </div>
               {removeAppearance?.id === entry.id && removeAppearance.version === entry.version && <div className={css.stageConfirm}>
                 <p className={css.hint}>{t('removeCustomAppearanceHint')}</p>
                 <div className={css.toolbar}>
-                  <Button size="sm" variant="primary" disabled={!ready || entry.used}
-                    onClick={() => { confirmAppearanceRemoval(entry) }}>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className={css.dangerButton}
+                    data-danger-confirm=""
+                    disabled={!ready || entry.used}
+                    title={entry.used ? t('disabledHintInUseCannotDelete') : undefined}
+                    onClick={() => { confirmAppearanceRemoval(entry) }}
+                  >
                     {t('confirmRemoveCustomAppearance')}
                   </Button>
                   <Button size="sm" variant="outline" onClick={() => { setRemoveAppearance(null) }}>{t('cancel')}</Button>

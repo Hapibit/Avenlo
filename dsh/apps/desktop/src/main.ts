@@ -57,8 +57,11 @@ import { DesktopBrowserGuests } from './browser-guests.ts'
 import { installDesktopShortcuts } from './keyboard.ts'
 import { DesktopUpdateOverlays } from './update-overlay.ts'
 import { DesktopQuitConfirmation } from './quit-confirmation.ts'
+import { createDesktopLoginItemController } from './login-item.ts'
 import { DesktopTray } from './tray.ts'
 import { installDesktopPet } from './pet-desktop.ts'
+import { createStartupTimer, runConcurrentStartupChecks } from './startup-bootstrap.ts'
+import { DesktopMemoryHygieneController } from './memory-hygiene.ts'
 
 let pendingPrimaryFocus = false
 let focusPrimaryWindow = (): void => { pendingPrimaryFocus = true }
@@ -223,6 +226,7 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
       contextIsolation: true,
       sandbox: true,
       webSecurity: true,
+      backgroundThrottling: true,
       webviewTag: primary,
       ...(primary ? { autoplayPolicy: 'no-user-gesture-required' as const } : {}),
       devTools: true,
@@ -324,6 +328,10 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
 }
 
 async function main(): Promise<void> {
+  const startupTimer = createStartupTimer()
+  // Start reading the application manifest immediately so disk I/O overlaps with startup setup.
+  const manifestRead = startupTimer.measure('manifest', () => readFile(join(app.getAppPath(), 'package.json'), 'utf8'))
+  void manifestRead.catch(() => undefined)
   const desktopSettings = readDesktopSettings(app.getPath('userData'))
   void pruneCrashReports(app.getPath('logs'))
   const journalDirectory = process.env.DSH_DESKTOP_UPDATE_JOURNAL_DIR
@@ -352,6 +360,7 @@ async function main(): Promise<void> {
   let startup: Promise<void> | undefined
   let workspaceRecovery: Promise<void> | undefined
   let mainWindow: BrowserWindow | undefined
+  let mainWindowMemoryHygiene: DesktopMemoryHygieneController | undefined
   let enteredWorkspace = false
   // NSIS passes --updated when it launches the application after installation.
   let raiseAfterUpdate = process.platform === 'win32' && process.argv.includes('--updated')
@@ -413,6 +422,8 @@ async function main(): Promise<void> {
   const browserGuests = new DesktopBrowserGuests(() => hostUrl)
   let injections: readonly unknown[] = []
   let welcomeBackend: DesktopWelcomeBackend | undefined
+  let pendingLocalePreference: Promise<string | null> | undefined
+  let reportedStartupTiming = false
   let reportedLaunch = false
   let analyticsEnabled = false
   const track = async <K extends keyof ProductEventMap>(eventName: K, attributes: ProductEventMap[K]): Promise<void> => {
@@ -451,18 +462,39 @@ async function main(): Promise<void> {
       hostInspectPort, { ...hostEnvironment, DSH_CLIENT_VERSION: desktopClientVersion() }, onFailure,
       primaryRuntime,
       resources, (next) => { platformView.setSession(next) })
+    const checksAbort = new AbortController()
     return {
       start: async () => {
-        const ready = await host.start()
-        hostCookie = await authenticateWebHost(ready.url)
-        hostUrl = ready.url
+        pendingLocalePreference = undefined
+        const ready = await startupTimer.measure('host', () => host.start())
         if (ready.injections === undefined) throw new Error('Desktop Host did not provide boot injections')
+        const shouldPrefetchLocale = !enteredWorkspace && !quitting && !recovery.active
+        const checks = await runConcurrentStartupChecks({
+          authenticate: () => authenticateWebHost(ready.url),
+          connectWelcome: () => connectDesktopWelcome(
+            ready.url,
+            (input, init) => net.fetch(input, init),
+            async () => (await session.defaultSession.cookies.get({ url: ready.url })).map(cookie => `${cookie.name}=${cookie.value}`).join('; '),
+          ),
+          checkAnalyticsEnabled: connected => connected.analyticsEnabled(),
+          ...(shouldPrefetchLocale ? {
+            readLocalePreference: (connected: DesktopWelcomeBackend) => connected.readLocalePreference(),
+            awaitLocalePreference: false,
+          } : {}),
+          signal: checksAbort.signal,
+          timer: startupTimer,
+        })
+        hostCookie = checks.hostCookie
+        hostUrl = ready.url
         injections = ready.injections
-        welcomeBackend = await connectDesktopWelcome(ready.url, (input, init) => net.fetch(input, init), async () => (await session.defaultSession.cookies.get({ url: ready.url })).map(cookie => `${cookie.name}=${cookie.value}`).join('; '))
-        analyticsEnabled = await welcomeBackend.analyticsEnabled().catch(() => false)
+        welcomeBackend = checks.welcome
+        analyticsEnabled = checks.analyticsEnabled
+        pendingLocalePreference = checks.localePreferencePromise
         if (!reportedLaunch) { reportedLaunch = true; void track('desktop_app_launch', {}) }
       },
       stop: async () => {
+        checksAbort.abort()
+        pendingLocalePreference = undefined
         analyticsEnabled = false
         try { await host.stop(requireCleanStop) }
         catch (error) {
@@ -548,7 +580,7 @@ async function main(): Promise<void> {
     return startup
   }
 
-  const manifest: unknown = JSON.parse(await readFile(join(app.getAppPath(), 'package.json'), 'utf8'))
+  const manifest: unknown = JSON.parse(await manifestRead)
   const updateChannel = desktopUpdateChannel(manifest)
   const updates = new DesktopUpdateCoordinator(
     publishUpdate,
@@ -678,6 +710,7 @@ async function main(): Promise<void> {
     maxAssetBytes: 32 * 1024 * 1024,
     maxTotalAssetBytes: 128 * 1024 * 1024,
     onSetVoiceHotkey: applyVoiceHotkey,
+    onVisibilityChange: () => { tray?.relabel() },
   })
   dismissPetForRecovery = () => { unregisterVoiceHotkey(); pet.dispose() }
   app.on('will-quit', () => { unregisterVoiceHotkey(); pet.dispose() })
@@ -961,6 +994,8 @@ async function main(): Promise<void> {
   }
   powerMonitor.on('resume', automaticCheck)
   app.on('will-quit', () => {
+    mainWindowMemoryHygiene?.dispose()
+    mainWindowMemoryHygiene = undefined
     updateSchedule.dispose()
     powerMonitor.off('resume', automaticCheck)
     updates.dispose()
@@ -1025,12 +1060,22 @@ async function main(): Promise<void> {
     tray?.relabel()
   }
   refreshApplicationMenu()
+  const loginItem = createDesktopLoginItemController({ app, platform: process.platform })
   const trayIconPath = development ? join(app.getAppPath(), 'resources', 'tray-windows.ico') : join(process.resourcesPath, 'tray.ico')
   if (process.platform === 'win32') {
     // The tray is the way back to a hidden window; without it, relaunching the application still focuses it.
     try {
-      tray = new DesktopTray({ iconPath: trayIconPath, locale: currentDesktopLocale,
-        open: () => { focusPrimaryWindow() }, quit: () => { app.quit() } })
+      tray = new DesktopTray({
+        iconPath: trayIconPath,
+        locale: currentDesktopLocale,
+        open: () => { focusPrimaryWindow() },
+        quit: () => { app.quit() },
+        togglePet: () => {
+          if (!pet.toggleVisibility()) focusPrimaryWindow()
+        },
+        isPetVisible: () => pet.isVisible(),
+        loginItem,
+      })
     } catch (error) { console.warn('desktop tray: unavailable', error) }
   }
   const quitConfirmation = new DesktopQuitConfirmation({
@@ -1103,8 +1148,38 @@ async function main(): Promise<void> {
     }
   }
   const createMainWindow = (): BrowserWindow => {
+    mainWindowMemoryHygiene?.dispose()
     const window = createWindow(appPreload, false, true)
     mainWindow = window
+    const memoryHygiene = new DesktopMemoryHygieneController({
+      setBackgroundThrottling: (allowed) => {
+        const contents: Partial<Pick<Electron.WebContents, 'setBackgroundThrottling'>> = window.webContents
+        if (!window.isDestroyed() && typeof contents.setBackgroundThrottling === 'function') {
+          contents.setBackgroundThrottling(allowed)
+        }
+      },
+      clearCodeCaches: async (options) => {
+        if (window.isDestroyed()) return
+        const contents: Partial<Pick<Electron.WebContents, 'session'>> = window.webContents
+        if (typeof contents.session?.clearCodeCaches === 'function') {
+          await contents.session.clearCodeCaches(options)
+        }
+      },
+      isVisible: () => {
+        const target: Partial<Pick<BrowserWindow, 'isVisible'>> = window
+        return !window.isDestroyed() && (typeof target.isVisible === 'function' ? target.isVisible() : true)
+      },
+      isMinimized: () => {
+        const target: Partial<Pick<BrowserWindow, 'isMinimized'>> = window
+        return !window.isDestroyed() && (typeof target.isMinimized === 'function' ? target.isMinimized() : false)
+      },
+      isDestroyed: () => window.isDestroyed(),
+    })
+    mainWindowMemoryHygiene = memoryHygiene
+    window.on('minimize', () => { if (!quitting) memoryHygiene.onHiddenOrMinimized() })
+    window.on('hide', () => { if (!quitting) memoryHygiene.onHiddenOrMinimized() })
+    window.on('restore', () => { memoryHygiene.onRestoredOrShown() })
+    window.on('show', () => { memoryHygiene.onRestoredOrShown() })
     browserGuests.bind(window, (guest, name) => shortcuts.attachGuest(window, guest, name))
     shortcuts.attach(window)
     window.on('focus', automaticCheck)
@@ -1125,7 +1200,11 @@ async function main(): Promise<void> {
       window.on('focus', () => { sessionEnding = false })
       window.on('show', () => { sessionEnding = false })
     }
-    window.on('closed', () => { if (mainWindow === window) mainWindow = undefined })
+    window.on('closed', () => {
+      memoryHygiene.dispose()
+      if (mainWindowMemoryHygiene === memoryHygiene) mainWindowMemoryHygiene = undefined
+      if (mainWindow === window) mainWindow = undefined
+    })
     window.webContents.on('console-message', (details) => {
       if (details.level !== 'error') return
       rendererConsole.push(`${details.sourceId}:${String(details.lineNumber)} ${details.message}`)
@@ -1166,12 +1245,23 @@ async function main(): Promise<void> {
   }
   const openInitialWindow = async (): Promise<void> => {
     if (quitting || recovery.active) return
-    const localePreference = (await welcomeBackend?.readLocalePreference()) ?? null
+    const prefetchedLocale = pendingLocalePreference
+    pendingLocalePreference = undefined
+    const activeWelcome = welcomeBackend
+    const localePreference = (await (prefetchedLocale ?? (
+      activeWelcome === undefined
+        ? undefined
+        : startupTimer.measure('locale', () => activeWelcome.readLocalePreference())
+    ))) ?? null
     if (isQuitting() || backend.state.phase !== 'ready') return
     locale = resolveDesktopStartupLocale(localePreference, systemLanguages)
     windowsLanguage = locale.id
     refreshApplicationMenu()
     await enterWorkspace()
+    if (!reportedStartupTiming && enteredWorkspace && !isQuitting()) {
+      reportedStartupTiming = true
+      console.debug(startupTimer.format())
+    }
   }
   focusPrimaryWindow = () => {
     if (quitting) return
@@ -1208,6 +1298,8 @@ async function main(): Promise<void> {
     updateJournal?.action('quit-requested')
     quitConfirmation.dispose()
     tray?.dispose()
+    mainWindowMemoryHygiene?.dispose()
+    mainWindowMemoryHygiene = undefined
     if (mainWindow !== undefined && !mainWindow.isDestroyed()) mainWindow.hide()
     unregisterVoiceHotkey()
     pet.dispose()
@@ -1223,6 +1315,8 @@ async function main(): Promise<void> {
     if (shellInstallerOwnsQuit) {
       shuttingDown = true
       quitConfirmation.dispose()
+      mainWindowMemoryHygiene?.dispose()
+      mainWindowMemoryHygiene = undefined
       updateJournal?.action('quit-requested')
       unregisterVoiceHotkey()
       pet.dispose()

@@ -90,14 +90,24 @@ export function FeedbackDialog({
         onClose={dismiss}
         className={css.dialog as string}
         footer={(
-          <Button
-            variant="primary"
-            className={css.submit}
-            disabled={state.submitting}
-            onClick={() => { void submit() }}
-          >
-            {state.submitting ? t('submitting') : t('submit')}
-          </Button>
+          <>
+            <Button
+              variant="outline"
+              className={css.cancel}
+              disabled={state.submitting}
+              onClick={dismiss}
+            >
+              {t('cancel')}
+            </Button>
+            <Button
+              variant="primary"
+              className={css.submit}
+              disabled={state.submitting}
+              onClick={() => { void submit() }}
+            >
+              {state.submitting ? t('submitting') : t('submit')}
+            </Button>
+          </>
         )}
       >
         <div className={css.categories} role="group" aria-label={t('dialog.categories')}>

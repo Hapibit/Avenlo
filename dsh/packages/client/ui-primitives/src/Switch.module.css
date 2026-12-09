@@ -14,11 +14,30 @@
   corner-shape: round;
   background: var(--dsw-alias-switch-track-off, var(--dsw-alias-border-l4));
   cursor: pointer;
-  transition: background-color 160ms ease-out;
+  transition:
+    background-color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    box-shadow var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    opacity var(--dsw-duration-fast, 150ms) ease-out;
 }
 
 .switch[aria-checked='true'] {
-  background: var(--dsw-alias-switch-track-on, var(--dsw-alias-brand-primary));
+  background: var(--avenlo-gradient-primary, var(--dsw-alias-switch-track-on, var(--dsw-alias-brand-primary)));
+  box-shadow:
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.18),
+    0 2px 8px -2px rgba(124, 92, 250, 0.38);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .switch:hover:not(:disabled):not([aria-checked='true']) {
+    background: color-mix(in srgb, var(--dsw-alias-switch-track-off, var(--dsw-alias-border-l4)) 86%, var(--dsw-alias-label-primary));
+  }
+
+  .switch[aria-checked='true']:hover:not(:disabled) {
+    background: var(--avenlo-gradient-primary-hover, var(--avenlo-gradient-primary, var(--dsw-alias-switch-track-on, var(--dsw-alias-brand-primary))));
+    box-shadow:
+      inset 0 0 0 0.5px rgba(255, 255, 255, 0.24),
+      0 3px 10px -2px rgba(148, 95, 250, 0.46);
+  }
 }
 
 .switch:disabled {
@@ -38,8 +57,11 @@
   border-radius: 50%;
   corner-shape: round;
   background: var(--dsw-static-neutral-00);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.22);
-  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), background-color 140ms ease-out;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.22), 0 0.5px 1px rgba(15, 23, 42, 0.12);
+  transition:
+    transform var(--dsw-duration-base, 210ms) var(--dsw-ease-spring, cubic-bezier(0.34, 1.38, 0.64, 1)),
+    box-shadow var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    background-color var(--dsw-duration-fast, 150ms) ease-out;
 }
 
 .switch[aria-checked='false'] .thumb {
@@ -48,12 +70,31 @@
 
 .switch[aria-checked='true'] .thumb {
   background: var(--dsw-alias-switch-thumb-on, var(--dsw-static-neutral-00));
+  box-shadow:
+    0 1px 3px rgba(15, 23, 42, 0.24),
+    0 0 8px rgba(255, 255, 255, 0.48);
   transform: translateX(16px);
 }
 
+.switch:active:not(:disabled) .thumb {
+  transform: scale(0.92);
+}
+
+.switch[aria-checked='true']:active:not(:disabled) .thumb {
+  transform: translateX(16px) scale(0.92);
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .switch,
+  .switch {
+    transition: background-color 120ms ease-out, opacity 120ms ease-out;
+  }
   .thumb {
-    transition: none;
+    transition: background-color 120ms ease-out;
+  }
+  .switch:active:not(:disabled) .thumb {
+    transform: none;
+  }
+  .switch[aria-checked='true']:active:not(:disabled) .thumb {
+    transform: translateX(16px);
   }
 }

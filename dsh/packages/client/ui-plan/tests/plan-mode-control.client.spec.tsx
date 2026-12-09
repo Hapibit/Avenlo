@@ -24,27 +24,53 @@ function setup(
   plan: PlanProjection | undefined,
   exitPlanMode = vi.fn(() => Promise.resolve<string | null>(null)),
   locked = false,
+  enterPlanMode = vi.fn(() => Promise.resolve<string | null>(null)),
 ) {
   const store = createSnapshotStore<{ value: PlanProjection | undefined }>({ value: plan })
   const useProjection = (_key: string, selector?: (v: unknown) => unknown) =>
     bindSnapshotSelector(store)(s => (selector ?? (v => v))(s.value))
-  const props = { useProjection, locked, exitPlanMode, t } as unknown as PlanChipProps
+  const props: PlanChipProps = { useProjection, locked, enterPlanMode, exitPlanMode, t } as never
   const view = render(<PlanChip {...props} />)
-  return { store, exitPlanMode, view }
+  return { store, enterPlanMode, exitPlanMode, view }
 }
 
 const chip = () => screen.getByRole('button', { name: '计划模式已开启，按下关闭' })
+const offChip = () => screen.getByRole('button', { name: '计划模式未开启，按下开启' })
 
 describe('PlanChip', () => {
-  it('renders nothing for an absent capability or a default-mode target', () => {
+  it('renders nothing for an absent capability and shows an inactive toggle when default-mode is active', () => {
     const absent = setup(undefined)
     expect(absent.view.container.innerHTML).toBe('')
     cleanup()
     const inactive = setup({ active: false, pending: false })
-    expect(inactive.view.container.innerHTML).toBe('')
+    expect(offChip().textContent).toBe('计划')
+    expect(offChip().getAttribute('aria-pressed')).toBe('false')
+    expect(offChip().getAttribute('data-plan-active')).toBe('false')
     cleanup()
     const leaving = setup({ active: true, pending: true })
-    expect(leaving.view.container.innerHTML).toBe('')
+    expect(offChip().getAttribute('aria-pressed')).toBe('false')
+    expect(inactive.enterPlanMode).not.toHaveBeenCalled()
+    expect(leaving.exitPlanMode).not.toHaveBeenCalled()
+  })
+
+  it('executes /plan when clicking the inactive toggle and surfaces enter failures', async () => {
+    const enterPlanMode = vi.fn()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce('enter blocked')
+    const { store } = setup({ active: false, pending: false }, vi.fn(), false, enterPlanMode)
+    fireEvent.click(offChip())
+    expect(enterPlanMode).toHaveBeenCalledTimes(1)
+    store.set({ value: { active: false, pending: true } })
+    await waitFor(() => {
+      expect(chip().getAttribute('aria-pressed')).toBe('true')
+    })
+
+    store.set({ value: { active: false, pending: false } })
+    await waitFor(() => {
+      expect(offChip().getAttribute('aria-pressed')).toBe('false')
+    })
+    fireEvent.click(offChip())
+    expect((await screen.findByText('进入计划模式失败')).getAttribute('title')).toBe('enter blocked')
   })
 
   it('renders the Plan status for active and pending-entry targets', () => {
@@ -141,7 +167,8 @@ describe('PlanChip', () => {
 
     store.set({ value: { active: false, pending: false, effectiveActive: false, inheritedActive: false } })
     await waitFor(() => {
-      expect(screen.queryByRole('button')).toBeNull()
+      expect(offChip().getAttribute('aria-pressed')).toBe('false')
+      expect((offChip() as HTMLButtonElement).disabled).toBe(false)
     })
   })
 

@@ -47,10 +47,10 @@ function TodoRow({ item, t, busy, editing, confirmingDelete, onToggle, onEdit, o
         </span>
       )}
       <div className={css.rowActions}>
-        <Button size="sm" variant="outline" className={css.compactAction} disabled={busy} onClick={onEdit}>{t('todoEdit')}</Button>
+        <Button size="sm" variant="ghost" className={css.compactAction} disabled={busy} onClick={onEdit}>{t('todoEdit')}</Button>
         {confirmingDelete ? <>
           <Button size="sm" variant="ghost" className={`${css.compactAction} ${css.dangerAction}`} disabled={busy} onClick={onConfirmRemove}>{t('confirmRemove')}</Button>
-          <Button size="sm" variant="outline" className={css.compactAction} disabled={busy} onClick={onCancelRemove}>{t('cancelSettings')}</Button>
+          <Button size="sm" variant="ghost" className={css.compactAction} disabled={busy} onClick={onCancelRemove}>{t('cancelSettings')}</Button>
         </> : <Button size="sm" variant="ghost" className={`${css.compactAction} ${css.dangerAction}`} disabled={busy} onClick={onRequestRemove}>{t('todoDelete')}</Button>}
       </div>
     </div>
@@ -62,6 +62,7 @@ export function PersonalTodos({ active, t, actions, refreshKey }: Props) {
   const [items, setItems] = useState<readonly PersonalTodo[]>([])
   const [state, setState] = useState<'loading' | 'ready' | 'unavailable' | 'error'>('loading')
   const [text, setText] = useState(''), [due, setDue] = useState(''), [editing, setEditing] = useState<string | null>(null)
+  const [duePickerOpen, setDuePickerOpen] = useState(false)
   const [editingVersion, setEditingVersion] = useState<number | null>(null)
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
   const [busy, setBusy] = useState(false), [revision, setRevision] = useState(0)
@@ -119,7 +120,7 @@ export function PersonalTodos({ active, t, actions, refreshKey }: Props) {
     try {
       await task(controller.signal)
       if (!controller.signal.aborted) {
-        if (reset) { setText(''); setDue(''); setEditing(null); setEditingVersion(null) }
+        if (reset) { setText(''); setDue(''); setDuePickerOpen(false); setEditing(null); setEditingVersion(null) }
       }
     } catch (error) {
       if (!controller.signal.aborted) setWriteError(formatFriendlyMemoryError(error, t('todoFailure')))
@@ -153,8 +154,9 @@ export function PersonalTodos({ active, t, actions, refreshKey }: Props) {
   const tooLong = Array.from(clean).length > TODO_TEXT_MAX
   const dueAt = due ? new Date(due).getTime() : null
   const invalid = clean === '' || tooLong || (dueAt !== null && !Number.isFinite(dueAt)) || (editing !== null && editingVersion === null)
+  const showDueInput = duePickerOpen || due !== '' || editing !== null
   return <section className={css.card} aria-label={t('todoTab')}>
-    <header className={css.header}><h2>{t('todoTab')}</h2></header>
+    <h2 className={css.srOnly}>{t('todoTab')}</h2>
     {(state === 'error' || writeError !== null) && <div className={css.alert} role="alert">
       <div><strong>{t('todoFailure')}</strong><p>{writeError ?? t('todoConflictHint')}</p></div>
       <div className={css.composerActions}>
@@ -172,19 +174,57 @@ export function PersonalTodos({ active, t, actions, refreshKey }: Props) {
         void perform(signal => actions.update(editing, { text: clean, dueAt }, editingVersion, signal), true)
       }
     }}>
-      <label className={css.field}><span>{t('todoText')}</span><input className={css.input} value={text} aria-invalid={tooLong || undefined}
-        onCompositionStart={() => { composingRef.current = true }}
-        onCompositionEnd={() => { composingRef.current = false }}
-        onKeyDown={(event) => {
-          if (event.key === 'Enter' && isImeComposing(event)) {
-            event.preventDefault()
-          }
-        }}
-        onChange={(event) => { setText(event.currentTarget.value) }} required /></label>
-      <label className={`${css.field} ${css.dueField}`}><span>{t('todoDue')}</span><input className={`${css.input} ${css.dateInput}`} type="datetime-local" value={due} onChange={(event) => { setDue(event.currentTarget.value) }} /></label>
+      <label className={css.field}>
+        <span className={css.srOnly}>{t('todoText')}</span>
+        <input
+          className={css.quickInput}
+          placeholder={t('todoQuickPlaceholder')}
+          value={text}
+          aria-invalid={tooLong || undefined}
+          onCompositionStart={() => { composingRef.current = true }}
+          onCompositionEnd={() => { composingRef.current = false }}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' && isImeComposing(event)) {
+              event.preventDefault()
+            }
+          }}
+          onChange={(event) => { setText(event.currentTarget.value) }}
+          required
+        />
+      </label>
+      {showDueInput ? (
+        <label className={`${css.field} ${css.dueField}`}>
+          <span className={css.srOnly}>{t('todoDue')}</span>
+          <input
+            className={`${css.input} ${css.dateInput}`}
+            type="datetime-local"
+            title={t('todoDue')}
+            value={due}
+            onChange={(event) => { setDue(event.currentTarget.value) }}
+          />
+        </label>
+      ) : (
+        <button
+          type="button"
+          className={css.dueTrigger}
+          disabled={busy || state !== 'ready'}
+          onClick={() => { setDuePickerOpen(true) }}
+        >
+          {t('todoDue')}
+        </button>
+      )}
       <div className={css.composerActions}>
-        <Button type="submit" variant="primary" disabled={invalid || busy || state !== 'ready'}>{t(editing === null ? 'todoAdd' : 'todoSave')}</Button>
-        {editing !== null && <Button type="button" variant="outline" disabled={busy} onClick={() => { setEditing(null); setEditingVersion(null); setText(''); setDue(''); setWriteError(null) }}>{t('cancel')}</Button>}
+        <Button
+          type="submit"
+          size="sm"
+          variant="outline"
+          className={css.submitBtn}
+          disabled={invalid || busy || state !== 'ready'}
+          title={clean === '' ? t('todoInputRequiredHint') : tooLong ? t('todoTooLong').replace('{count}', String(TODO_TEXT_MAX)) : undefined}
+        >
+          {t(editing === null ? 'todoAdd' : 'todoSave')}
+        </Button>
+        {editing !== null && <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => { setEditing(null); setEditingVersion(null); setText(''); setDue(''); setDuePickerOpen(false); setWriteError(null) }}>{t('cancel')}</Button>}
       </div>
     </form>
     {tooLong && <p className={css.status} role="alert">{t('todoTooLong').replace('{count}', String(TODO_TEXT_MAX))}</p>}

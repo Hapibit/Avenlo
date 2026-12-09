@@ -321,6 +321,10 @@ function panelProps(
     'detail.aria': 'Approval details',
     escalation: `Tool ${pending.toolName} asks`,
     reject: 'Reject',
+    rejectWithFeedback: 'Reject with guidance',
+    'rejectFeedback.placeholder': 'Optional guidance',
+    'rejectFeedback.aria': 'Rejection guidance',
+    allowSession: 'Allow similar in session',
     allowOnce: 'Allow once',
   }
   return {
@@ -494,6 +498,42 @@ describe('ApprovalPanel', () => {
     expect(document.querySelector('[data-approval-key]')?.getAttribute('aria-busy')).toBe('false')
     pending.abort(new Error('test cleanup'))
     await pending.result.catch(() => {})
+  })
+
+  it('submits allowed-session when choosing always allow similar in session', async () => {
+    const pending = new PendingApproval(id('s1'), { toolName: 'bash' })
+    render(<ApprovalPanel {...panelProps(pending)} />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Allow similar in session' }))
+    await expect(pending.result).resolves.toBe('allowed-session')
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Allow similar in session' }).disabled).toBe(true)
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Allow once' }).disabled).toBe(true)
+  })
+
+  it('submits structured rejection guidance via button click or Enter in the feedback input', async () => {
+    const first = new PendingApproval(id('s1'), { toolName: 'bash' })
+    render(<ApprovalPanel {...panelProps(first)} />)
+
+    const feedbackInput = screen.getByRole('textbox', { name: 'Rejection guidance' })
+    fireEvent.change(feedbackInput, { target: { value: 'Use read-only inspection first' } })
+    const rejectBtn = screen.getByRole('button', { name: 'Reject with guidance' })
+    fireEvent.click(rejectBtn)
+    await expect(first.result).resolves.toEqual({
+      outcome: 'rejected',
+      feedback: 'Use read-only inspection first',
+    })
+
+    cleanup()
+    const second = new PendingApproval(id('s1'), { toolName: 'bash' })
+    render(<ApprovalPanel {...panelProps(second)} />)
+    const secondInput = screen.getByRole('textbox', { name: 'Rejection guidance' })
+    secondInput.focus()
+    fireEvent.change(secondInput, { target: { value: 'Only inspect package.json' } })
+    fireEvent.keyDown(secondInput, { key: 'Enter', code: 'Enter' })
+    await expect(second.result).resolves.toEqual({
+      outcome: 'rejected',
+      feedback: 'Only inspect package.json',
+    })
   })
 })
 

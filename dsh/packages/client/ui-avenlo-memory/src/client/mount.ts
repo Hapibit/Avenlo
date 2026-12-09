@@ -11,7 +11,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-resources/client'
-import type { MemoryId } from '@deepseek-ai/dsh-avenlo-memory/types'
+import type { MemoryDreamHygieneResult, MemoryHealthReport, MemoryId, MemoryRecord } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type {
   CompanionAmbientNow,
   CompanionAmbientPromiseItem,
@@ -35,6 +35,9 @@ import type { MemoryDigestCueInfo } from './MemoryDigestCard.tsx'
 import { NS, en, zh } from './locales.ts'
 import type {
   CompanionAttentionEscalation,
+  CompanionDailyBriefingCue,
+  CompanionDailyBriefingItem,
+  CompanionDailyBriefingSource,
   CompanionExtendedPetAction,
   CompanionHumanActions,
   CompanionLearningHighlight,
@@ -47,8 +50,10 @@ import type {
   CompanionRootSessionOption,
   CompanionTeachingStyle,
   MemoryChangeSubscription,
+  MemoryDueStudyReviewItem,
   MemoryEntryInjected,
   MemoryOwnerInjected,
+  MemoryPendingSuggestionsSummary,
   MemorySettingsInjected,
   PersonalTodo,
   PersonalTodoActions,
@@ -98,6 +103,37 @@ function getOptionalMethod(
   return typeof candidate === 'function'
     ? (candidate as (...args: readonly unknown[]) => unknown)
     : undefined
+}
+
+function emptyMemoryHealthReport(): MemoryHealthReport {
+  return {
+    generatedAt: new Date(0).toISOString(),
+    score: 100,
+    grade: 'healthy',
+    summary: {
+      activeCount: 0,
+      coreCoveredCount: 0,
+      indexedOverflowCount: 0,
+      topicBucketCount: 0,
+      duplicateClusterCount: 0,
+      contradictionCount: 0,
+      attentionCount: 0,
+      rotCandidateCount: 0,
+    },
+    duplicates: [],
+    contradictions: [],
+    needsAttention: [],
+    rotCandidates: [],
+    topicBuckets: [],
+  }
+}
+
+function emptyDreamHygieneResult(): MemoryDreamHygieneResult {
+  return {
+    report: emptyMemoryHealthReport(),
+    stagedDrafts: [],
+    skippedExisting: 0,
+  }
 }
 
 /**
@@ -247,11 +283,26 @@ function registerUi(ctx: Context): void {
         (await readCueStatusFromRemote(ctx.remote.avenloMemory, sessionId, signal, liveExpression))
         ?? { count: 0, shouldPrompt: false },
       getPetDigest: (signal, sessionId) => readPetDigestFromRemote(ctx, ctx.remote.avenloMemory, sessionId, signal),
+      getDailyBriefing: (signal, sessionId) => readDailyBriefingFromRemotes(ctx, sessionId, signal),
       subscribeChanges,
       listEscalations: (sessionId, signal) => listEscalationsFromCompanion(ctx, sessionId, signal),
       acknowledgeEscalation: (id, signal) => acknowledgeEscalationOnCompanion(ctx, id, signal),
       requestReview: async (sessionId, signal) => replyValue(await ctx.remote.avenloMemory.requestReview(sessionId, signal)),
       verifyLedger: async signal => replyValue(await ctx.remote.avenloMemory.verifyLedger(signal)),
+      inspectHealth: async (signal) => {
+        const fn = getOptionalMethod(ctx.remote.avenloMemory, 'inspectOwnerHealth')
+        if (fn === undefined) return emptyMemoryHealthReport()
+        return replyValue(await (
+          fn.call(ctx.remote.avenloMemory, signal) as ReturnType<typeof ctx.remote.avenloMemory.inspectOwnerHealth>
+        ))
+      },
+      runDreamHygiene: async (signal) => {
+        const fn = getOptionalMethod(ctx.remote.avenloMemory, 'runOwnerDreamHygiene')
+        if (fn === undefined) return emptyDreamHygieneResult()
+        return replyValue(await (
+          fn.call(ctx.remote.avenloMemory, signal) as ReturnType<typeof ctx.remote.avenloMemory.runOwnerDreamHygiene>
+        ))
+      },
       promoteToGlobal: async (id, signal) => {
         const fn = getOptionalMethod(ctx.remote.avenloMemory, 'moveOrPromoteOwner')
         if (fn === undefined) return {}
@@ -267,6 +318,8 @@ function registerUi(ctx: Context): void {
         replyValue(callResult)
         return {}
       },
+      listDueStudyReviews: (signal, limit = 10) =>
+        readDueStudyReviewsFromRemote(ctx.remote.avenloMemory, undefined, limit, signal),
       recordStudyReview: async (id, rating, signal) => {
         const fn = getOptionalMethod(ctx.remote.avenloMemory, 'recordOwnerStudyReview')
         if (fn === undefined) return {}
@@ -276,6 +329,12 @@ function registerUi(ctx: Context): void {
         const res = replyValue(callResult)
         return { promotedToMastered: res.promotedToMastered }
       },
+      listPendingSuggestions: (sessionId, signal) =>
+        readPendingSuggestionsFromRemote(ctx.remote.avenloMemory, sessionId, signal),
+      settlePendingSuggestions: (sessionId, signal) =>
+        settlePendingSuggestionsOnRemote(ctx.remote.avenloMemory, sessionId, signal),
+      dismissPendingSuggestions: (sessionId, signal) =>
+        dismissPendingSuggestionsOnRemote(ctx.remote.avenloMemory, sessionId, signal),
       rollbackCausalClosure: async (targetId, signal) => {
         const fn = getOptionalMethod(ctx.remote.avenloMemory, 'rollbackOwnerCausalClosure')
         if (fn === undefined) return {}
@@ -692,10 +751,11 @@ function createCapsuleRuntime(
     subscribeLiveExpression: listener => liveExpression.subscribe(listener),
     async readCapsuleStatus(targetSessionId, signal) {
       const effectiveSession = targetSessionId ?? sessionId
-      const [cueStatus, pendingDraftsCount, proactive] = await Promise.all([
+      const [cueStatus, pendingDraftsCount, proactive, dueReviews] = await Promise.all([
         readCueStatusFromRemote(memoryRemote, effectiveSession, signal),
         readPendingDraftCountFromRemote(memoryRemote, effectiveSession, signal),
         readProactiveBudgetFromRemotes(ctx, effectiveSession, signal),
+        readDueStudyReviewsFromRemote(memoryRemote, effectiveSession, 10, signal),
       ])
       liveExpression.update({ pendingCount: (cueStatus?.count ?? 0) + pendingDraftsCount })
       let teachingStyle: CompanionTeachingStyle | undefined
@@ -714,9 +774,21 @@ function createCapsuleRuntime(
       return {
         ...(cueStatus === undefined ? {} : { cueStatus }),
         pendingDraftsCount,
+        dueStudyReviewCount: dueReviews.length,
         proactive,
         ...(teachingStyle === undefined ? {} : { teachingStyle }),
       }
+    },
+    listDueStudyReviews: (targetSessionId, signal) =>
+      readDueStudyReviewsFromRemote(memoryRemote, targetSessionId ?? sessionId, 10, signal),
+    recordStudyReview: async (targetSessionId, id, rating, signal) => {
+      const fn = getOptionalMethod(memoryRemote, 'recordStudyReview')
+      if (fn === undefined) return {}
+      const result = await (
+        fn.call(memoryRemote, targetSessionId ?? sessionId, id, rating, signal) as ReturnType<typeof memoryRemote.recordStudyReview>
+      )
+      if (!result.ok) throw result.error
+      return { promotedToMastered: result.value.promotedToMastered }
     },
     setVibePreset: (preset, signal) => setVibePresetOnCompanion(ctx, preset, signal, liveExpression),
     async setTeachingStyle(style, signal) {
@@ -881,6 +953,8 @@ function entryActions(ctx: Context, sessionId: SessionId, liveExpression?: LiveE
       if (!result.ok) throw result.error
       return {}
     },
+    listDueStudyReviews: (signal, limit = 10) =>
+      readDueStudyReviewsFromRemote(ctx.remote.avenloMemory, sessionId, limit, signal),
     recordStudyReview: async (id, rating, signal) => {
       const fn = getOptionalMethod(ctx.remote.avenloMemory, 'recordStudyReview')
       if (fn === undefined) return {}
@@ -890,6 +964,12 @@ function entryActions(ctx: Context, sessionId: SessionId, liveExpression?: LiveE
       if (!result.ok) throw result.error
       return { promotedToMastered: result.value.promotedToMastered }
     },
+    listPendingSuggestions: (targetSessionId, signal) =>
+      readPendingSuggestionsFromRemote(ctx.remote.avenloMemory, targetSessionId, signal),
+    settlePendingSuggestions: (targetSessionId, signal) =>
+      settlePendingSuggestionsOnRemote(ctx.remote.avenloMemory, targetSessionId, signal),
+    dismissPendingSuggestions: (targetSessionId, signal) =>
+      dismissPendingSuggestionsOnRemote(ctx.remote.avenloMemory, targetSessionId, signal),
     rollbackCausalClosure: async (targetId, signal) => {
       const fn = getOptionalMethod(ctx.remote.avenloMemory, 'rollbackCausalClosure')
       if (fn === undefined) return {}
@@ -898,6 +978,20 @@ function entryActions(ctx: Context, sessionId: SessionId, liveExpression?: LiveE
       )
       if (!result.ok) throw result.error
       return {}
+    },
+    inspectHealth: async (signal) => {
+      const fn = getOptionalMethod(ctx.remote.avenloMemory, 'inspectHealth')
+      if (fn === undefined) return emptyMemoryHealthReport()
+      return replyValue(await (
+        fn.call(ctx.remote.avenloMemory, sessionId, signal) as ReturnType<typeof ctx.remote.avenloMemory.inspectHealth>
+      ))
+    },
+    runDreamHygiene: async (signal) => {
+      const fn = getOptionalMethod(ctx.remote.avenloMemory, 'runDreamHygiene')
+      if (fn === undefined) return emptyDreamHygieneResult()
+      return replyValue(await (
+        fn.call(ctx.remote.avenloMemory, sessionId, signal) as ReturnType<typeof ctx.remote.avenloMemory.runDreamHygiene>
+      ))
     },
     setCautious: async (enabled, signal) => {
       const result = await ctx.remote.avenloMemory.setCautious(sessionId, enabled, signal)
@@ -1136,13 +1230,110 @@ async function readPetDigestFromRemote(
   throw new Error('avenloMemory: getPetDigest is unavailable on this transport')
 }
 
-async function readProactiveBudgetFromRemotes(
+const PROACTIVE_FALLBACK_STORAGE_KEY = 'avenlo.companion.proactive-budget.v1'
+
+function localCalendarDay(): string {
+  const now = new Date()
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
+}
+
+function readLocalProactiveFallback(): Partial<CompanionProactiveBudget> {
+  if (typeof window === 'undefined') return {}
+  try {
+    const raw = window.localStorage.getItem(PROACTIVE_FALLBACK_STORAGE_KEY)
+    if (raw === null || raw.trim() === '') return {}
+    return parseProactiveReply(JSON.parse(raw))
+  } catch {
+    return {}
+  }
+}
+
+function writeLocalProactiveFallback(patch: CompanionProactiveBudgetPatch): Partial<CompanionProactiveBudget> {
+  const merged: Partial<CompanionProactiveBudget> = {
+    ...readLocalProactiveFallback(),
+    ...(patch.enabled === undefined ? {} : { enabled: patch.enabled }),
+    ...(patch.vibePreset === undefined ? {} : { vibePreset: patch.vibePreset }),
+    ...(patch.ambientSightEnabled === undefined ? {} : { ambientSightEnabled: patch.ambientSightEnabled }),
+    ...(patch.voiceEnabled === undefined ? {} : { voiceEnabled: patch.voiceEnabled }),
+    ...(patch.voiceHotkey === undefined ? {} : { voiceHotkey: patch.voiceHotkey }),
+    ...(patch.dailyMaxTurns === undefined ? {} : { dailyMaxTurns: patch.dailyMaxTurns }),
+    ...(patch.dailyMaxTokens === undefined ? {} : { dailyMaxTokens: patch.dailyMaxTokens }),
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(PROACTIVE_FALLBACK_STORAGE_KEY, JSON.stringify(merged))
+    } catch {
+      // Blocked storage degrades silently; companion-side persistence still carries settings.
+    }
+  }
+  return merged
+}
+
+async function readProactiveFromCompanionFallback(
   ctx: Context,
-  _sessionId: string | undefined,
+  sessionId: string | undefined,
+  signal: AbortSignal,
+): Promise<Partial<CompanionProactiveBudget>> {
+  const local = readLocalProactiveFallback()
+  const companion = optionalCompanion(ctx)
+  if (companion === undefined) return local
+  let lifePart: Partial<CompanionProactiveBudget> = {}
+  const lifeOverviewFn = getOptionalMethod(companion, 'lifeOverview')
+  if (lifeOverviewFn !== undefined) {
+    try {
+      const raw = unwrapDynamicReply(await Promise.resolve(lifeOverviewFn.call(companion, localCalendarDay(), signal)))
+      const settings = isObjectRecord(raw) && isObjectRecord(raw.settings) ? raw.settings : undefined
+      if (settings !== undefined) {
+        lifePart = {
+          ...(typeof settings.proactiveEnabled === 'boolean' ? { enabled: settings.proactiveEnabled } : {}),
+          ...(typeof settings.proactiveVoiceEnabled === 'boolean' ? { voiceEnabled: settings.proactiveVoiceEnabled } : {}),
+          ...(typeof settings.proactiveVoiceHotkey === 'string' ? { voiceHotkey: settings.proactiveVoiceHotkey } : {}),
+          ...(typeof settings.proactiveDailyMaxTurns === 'number' && Number.isFinite(settings.proactiveDailyMaxTurns)
+            ? { dailyMaxTurns: settings.proactiveDailyMaxTurns }
+            : {}),
+          ...(typeof settings.proactiveDailyMaxTokens === 'number' && Number.isFinite(settings.proactiveDailyMaxTokens)
+            ? { dailyMaxTokens: settings.proactiveDailyMaxTokens }
+            : {}),
+        }
+      }
+    } catch {
+      // Older companion hosts without lifeOverview or proactive keys safely fall back to local mirror.
+    }
+  }
+  let heroVibe: CompanionVibePreset | undefined
+  const heroFn = getOptionalMethod(companion, 'getLifeHeroSnapshot')
+  if (heroFn !== undefined) {
+    try {
+      const rawHero = unwrapDynamicReply(await Promise.resolve(heroFn.call(companion, sessionId, signal)))
+      if (isObjectRecord(rawHero) && isVibePreset(rawHero.vibePreset)) {
+        heroVibe = rawHero.vibePreset
+      }
+    } catch {
+      // Ignore optional hero vibe hydration errors.
+    }
+  }
+  return {
+    ...local,
+    ...lifePart,
+    ...(heroVibe === undefined ? {} : { vibePreset: heroVibe }),
+  }
+}
+
+/**
+ * Read the companion proactive-budget settings from remote pet/companion services with local fallback.
+ * @param ctx - Client Cordis context holding optional remote service proxies.
+ * @param sessionId - Optional active session id used for fallback queries.
+ * @param signal - Abort signal cancelling in-flight remote calls.
+ * @returns Partial proactive-budget snapshot parsed from remote or fallback state.
+ */
+export async function readProactiveBudgetFromRemotes(
+  ctx: Context,
+  sessionId: string | undefined,
   signal: AbortSignal,
 ): Promise<Partial<CompanionProactiveBudget>> {
   const pet = optionalService(ctx, 'remote.avenloPet')
-  if (pet === undefined) return {}
+  if (pet === undefined) return readProactiveFromCompanionFallback(ctx, sessionId, signal)
   const getProactive = getOptionalMethod(pet, 'getProactiveSettings') ?? getOptionalMethod(pet, 'getProactiveBudget')
   if (getProactive !== undefined) {
     try {
@@ -1183,7 +1374,15 @@ async function setVibePresetOnCompanion(
   liveExpression?.update({ silent: preset === 'focus-silent' })
 }
 
-async function writeProactiveBudgetToRemotes(
+/**
+ * Persist a companion proactive-budget patch to remote pet/companion services and sync local fallback.
+ * @param ctx - Client Cordis context holding optional remote service proxies.
+ * @param patch - Partial proactive-budget update requested by the user.
+ * @param signal - Abort signal cancelling in-flight remote calls.
+ * @param liveExpression - Optional live-expression tracker updated when silent vibe changes.
+ * @returns Resulting partial proactive-budget snapshot after persistence.
+ */
+export async function writeProactiveBudgetToRemotes(
   ctx: Context,
   patch: CompanionProactiveBudgetPatch,
   signal: AbortSignal,
@@ -1198,15 +1397,284 @@ async function writeProactiveBudgetToRemotes(
     if (patch.vibePreset !== undefined) {
       liveExpression?.update({ silent: patch.vibePreset === 'focus-silent' })
     }
-    return parseProactiveReply(raw)
-  }
-  if (patch.enabled !== undefined || patch.voiceEnabled !== undefined || patch.voiceHotkey !== undefined) {
-    throw new Error('桌宠服务尚未就绪，请稍后再试。')
+    const parsed = parseProactiveReply(raw)
+    writeLocalProactiveFallback(patch)
+    return parsed
   }
   if (patch.vibePreset !== undefined) {
     await setVibePresetOnCompanion(ctx, patch.vibePreset, signal, liveExpression)
   }
-  return {}
+  const lifeSettingsPatch: Record<string, unknown> = {}
+  if (patch.enabled !== undefined) lifeSettingsPatch.proactiveEnabled = patch.enabled
+  if (patch.voiceEnabled !== undefined) lifeSettingsPatch.proactiveVoiceEnabled = patch.voiceEnabled
+  if (patch.voiceHotkey !== undefined) lifeSettingsPatch.proactiveVoiceHotkey = patch.voiceHotkey
+  if (patch.dailyMaxTurns !== undefined) lifeSettingsPatch.proactiveDailyMaxTurns = patch.dailyMaxTurns
+  if (patch.dailyMaxTokens !== undefined) lifeSettingsPatch.proactiveDailyMaxTokens = patch.dailyMaxTokens
+  if (Object.keys(lifeSettingsPatch).length > 0) {
+    const companion = optionalCompanion(ctx)
+    const applyLifeFn = companion === undefined ? undefined : getOptionalMethod(companion, 'applyLife')
+    if (applyLifeFn !== undefined && companion !== undefined) {
+      try {
+        unwrapDynamicReply(await Promise.resolve(applyLifeFn.call(companion, {
+          kind: 'settings',
+          settings: lifeSettingsPatch,
+        }, signal)))
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
+        if (!message.includes('unknown setting')) {
+          throw err
+        }
+      }
+    }
+  }
+  return writeLocalProactiveFallback(patch)
+}
+
+function isBriefingSource(value: unknown): value is CompanionDailyBriefingSource {
+  return value === 'pet-todo' || value === 'companion-promise' || value === 'memory-promise'
+}
+
+function isBriefingCue(value: unknown): value is CompanionDailyBriefingCue {
+  return value === 'overdue'
+    || value === 'due-soon'
+    || value === 'time-window'
+    || value === 'return-greeting'
+    || value === 'idle-gentle'
+}
+
+function parseDailyBriefingItems(raw: unknown): readonly CompanionDailyBriefingItem[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter(isObjectRecord)
+    .flatMap((entry): readonly CompanionDailyBriefingItem[] => {
+      const id = typeof entry.id === 'string' ? entry.id.trim() : ''
+      const text = typeof entry.text === 'string' ? entry.text.trim() : ''
+      if (id.length === 0 || text.length === 0 || !isBriefingSource(entry.source)) return []
+      const triggerCue: CompanionDailyBriefingCue = isBriefingCue(entry.triggerCue) ? entry.triggerCue : 'idle-gentle'
+      const priority = typeof entry.priority === 'number' && Number.isFinite(entry.priority) ? entry.priority : 30
+      const dueAt = typeof entry.dueAt === 'number' && Number.isFinite(entry.dueAt) && entry.dueAt > 0
+        ? entry.dueAt
+        : undefined
+      const targetDate = typeof entry.targetDate === 'string' && entry.targetDate.trim().length > 0
+        ? entry.targetDate.trim()
+        : undefined
+      const rawId = typeof entry.rawId === 'string' && entry.rawId.trim().length > 0 ? entry.rawId.trim() : undefined
+      const updatedAt = typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt)
+        ? entry.updatedAt
+        : undefined
+      return [{
+        id,
+        source: entry.source,
+        text,
+        ...(dueAt === undefined ? {} : { dueAt }),
+        ...(targetDate === undefined ? {} : { targetDate }),
+        triggerCue,
+        priority,
+        ...(rawId === undefined ? {} : { rawId }),
+        ...(updatedAt === undefined ? {} : { updatedAt }),
+      }]
+    })
+}
+
+function normalizeBriefingKey(text: string): string {
+  return text.normalize('NFKC').toLocaleLowerCase().replaceAll(/[\p{P}\p{S}\s]+/gu, '')
+}
+
+async function readDailyBriefingFromRemotes(
+  ctx: Context,
+  sessionId: string | undefined,
+  signal: AbortSignal,
+): Promise<readonly CompanionDailyBriefingItem[]> {
+  const pet = optionalService(ctx, 'remote.avenloPet')
+  const remoteBriefing = pet === undefined ? undefined : getOptionalMethod(pet, 'getDailyBriefing')
+  if (remoteBriefing !== undefined && pet !== undefined) {
+    try {
+      const raw = unwrapDynamicReply(
+        await Promise.resolve(remoteBriefing.call(pet, { ...(sessionId ? { sessionId } : {}), maxItems: 6 }, signal)),
+      )
+      return parseDailyBriefingItems(raw)
+    } catch {
+      // Fall back to client-side aggregation across companion/memory/todos when pet remote is unavailable.
+    }
+  }
+
+  const out: CompanionDailyBriefingItem[] = []
+  const seen = new Set<string>()
+  const nowMs = Date.now()
+  const today = localCalendarDay()
+  const pushUnique = (item: CompanionDailyBriefingItem): void => {
+    const key = normalizeBriefingKey(item.text)
+    if (!key || seen.has(key) || out.length >= 6) return
+    seen.add(key)
+    out.push(item)
+  }
+
+  const todos = personalTodoActions(ctx)
+  if (todos.available()) {
+    try {
+      const list = await todos.list(signal)
+      for (const todo of list) {
+        if (todo.done) continue
+        const dueAt = todo.dueAt !== null && todo.dueAt > 0 ? todo.dueAt : undefined
+        const triggerCue: CompanionDailyBriefingCue = dueAt === undefined
+          ? 'idle-gentle'
+          : dueAt <= nowMs
+            ? 'overdue'
+            : dueAt - nowMs <= 2 * 60 * 60_000
+              ? 'due-soon'
+              : 'time-window'
+        const priority = triggerCue === 'overdue' ? 103 : triggerCue === 'due-soon' ? 88 : triggerCue === 'time-window' ? 68 : 33
+        pushUnique({
+          id: `todo:${todo.id}`,
+          source: 'pet-todo',
+          text: todo.text,
+          ...(dueAt === undefined ? {} : { dueAt }),
+          triggerCue,
+          priority,
+          rawId: todo.id,
+          updatedAt: todo.updatedAt,
+        })
+      }
+    } catch {
+      // Ignore optional todo fallback failures.
+    }
+  }
+
+  const companion = optionalCompanion(ctx)
+  const readHero = companion === undefined ? undefined : getOptionalMethod(companion, 'getLifeHeroSnapshot')
+  if (readHero !== undefined && companion !== undefined) {
+    try {
+      const rawHero = unwrapDynamicReply(await Promise.resolve(readHero.call(companion, sessionId, signal)))
+      if (isObjectRecord(rawHero)) {
+        const hero = parseLifeHeroSnapshot(rawHero)
+        for (const promise of hero.ambientNow.duePromises) {
+          const triggerCue: CompanionDailyBriefingCue = promise.targetDate && promise.targetDate < today
+            ? 'overdue'
+            : promise.targetDate === today
+              ? 'time-window'
+              : 'idle-gentle'
+          const priority = triggerCue === 'overdue' ? 92 : triggerCue === 'time-window' ? 72 : 42
+          pushUnique({
+            id: `promise:${promise.id}`,
+            source: 'companion-promise',
+            text: promise.text,
+            ...(promise.targetDate ? { targetDate: promise.targetDate } : {}),
+            triggerCue,
+            priority,
+            rawId: promise.id,
+          })
+        }
+      }
+    } catch {
+      // Ignore optional companion hero fallback failures.
+    }
+  }
+
+  try {
+    const digestItems = await readPetDigestFromRemote(ctx, ctx.remote.avenloMemory, sessionId, signal)
+    for (const item of digestItems) {
+      if (item.kind !== 'promise') continue
+      pushUnique({
+        id: `mem:${item.id}`,
+        source: 'memory-promise',
+        text: item.summary || item.text,
+        triggerCue: 'return-greeting',
+        priority: 31,
+        rawId: item.id,
+      })
+    }
+  } catch {
+    // Ignore optional memory digest fallback failures.
+  }
+
+  return out.sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id))
+}
+
+function isMemoryRecordLike(value: unknown): value is MemoryRecord {
+  return isObjectRecord(value) && typeof value.id === 'string' && typeof value.text === 'string'
+}
+
+function parseDueStudyReviewItems(raw: unknown): readonly MemoryDueStudyReviewItem[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter(isObjectRecord)
+    .flatMap((entry): readonly MemoryDueStudyReviewItem[] => {
+      if (!isMemoryRecordLike(entry.record)) return []
+      const urgency = typeof entry.urgency === 'number' && Number.isFinite(entry.urgency) ? entry.urgency : 0.5
+      return [{ record: entry.record, urgency }]
+    })
+}
+
+async function readDueStudyReviewsFromRemote(
+  memoryRemote: object,
+  sessionId: SessionId | undefined,
+  limit: number,
+  signal: AbortSignal,
+): Promise<readonly MemoryDueStudyReviewItem[]> {
+  try {
+    if (sessionId === undefined) {
+      const ownerFn = getOptionalMethod(memoryRemote, 'listOwnerDueStudyReviews')
+      if (ownerFn === undefined) return []
+      const raw = unwrapDynamicReply(await Promise.resolve(ownerFn.call(memoryRemote, limit, signal)))
+      return parseDueStudyReviewItems(raw)
+    }
+    const fn = getOptionalMethod(memoryRemote, 'listDueStudyReviews')
+    if (fn === undefined) return []
+    const raw = unwrapDynamicReply(await Promise.resolve(fn.call(memoryRemote, sessionId, limit, signal)))
+    return parseDueStudyReviewItems(raw)
+  } catch {
+    return []
+  }
+}
+
+async function readPendingSuggestionsFromRemote(
+  memoryRemote: object,
+  sessionId: SessionId,
+  signal: AbortSignal,
+): Promise<MemoryPendingSuggestionsSummary> {
+  const fn = getOptionalMethod(memoryRemote, 'listPendingSubagentProposals')
+  if (fn === undefined) return { count: 0, previews: [] }
+  try {
+    const raw = unwrapDynamicReply(await Promise.resolve(fn.call(memoryRemote, sessionId, signal)))
+    if (!isObjectRecord(raw) || typeof raw.count !== 'number') return { count: 0, previews: [] }
+    const previews = Array.isArray(raw.previews)
+      ? raw.previews
+        .filter(isObjectRecord)
+        .filter(item => typeof item.id === 'string' && typeof item.text === 'string')
+        .map(item => ({ id: String(item.id), text: String(item.text) }))
+      : []
+    return { count: Math.max(0, Math.floor(raw.count)), previews }
+  } catch {
+    return { count: 0, previews: [] }
+  }
+}
+
+async function settlePendingSuggestionsOnRemote(
+  memoryRemote: object,
+  sessionId: SessionId,
+  signal: AbortSignal,
+): Promise<{ readonly committed: number; readonly drafts: number; readonly abstained: number }> {
+  const fn = getOptionalMethod(memoryRemote, 'settleSubagentProposals')
+  if (fn === undefined) return { committed: 0, drafts: 0, abstained: 0 }
+  const raw = unwrapDynamicReply(await Promise.resolve(fn.call(memoryRemote, sessionId, signal)))
+  if (!isObjectRecord(raw)) return { committed: 0, drafts: 0, abstained: 0 }
+  return {
+    committed: Array.isArray(raw.committed) ? raw.committed.length : 0,
+    drafts: Array.isArray(raw.drafts) ? raw.drafts.length : 0,
+    abstained: typeof raw.abstained === 'number' && Number.isFinite(raw.abstained) ? raw.abstained : 0,
+  }
+}
+
+async function dismissPendingSuggestionsOnRemote(
+  memoryRemote: object,
+  sessionId: SessionId,
+  signal: AbortSignal,
+): Promise<{ readonly dismissed: number }> {
+  const fn = getOptionalMethod(memoryRemote, 'dismissSubagentProposals')
+  if (fn === undefined) return { dismissed: 0 }
+  const raw = unwrapDynamicReply(await Promise.resolve(fn.call(memoryRemote, sessionId, signal)))
+  if (!isObjectRecord(raw) || typeof raw.dismissed !== 'number') return { dismissed: 0 }
+  return { dismissed: Math.max(0, Math.floor(raw.dismissed)) }
 }
 
 async function runConsolidateNowOnRemote(
@@ -1426,7 +1894,7 @@ function parseLifeHeroSnapshot(raw: Record<string, unknown>): CompanionLifeHeroS
     ambientNow: parseAmbientSnapshot(raw.ambientNow),
     ...(recentPetMoment === undefined ? {} : { recentPetMoment }),
     relationship: parseRelationshipSnapshot(raw.relationship),
-    autoScheduleEnabled: raw.autoScheduleEnabled !== false,
+    autoScheduleEnabled: raw.autoScheduleEnabled === true,
     diaryHour: typeof raw.diaryHour === 'number' && Number.isFinite(raw.diaryHour) ? raw.diaryHour : 23,
     vibePreset: isVibePreset(raw.vibePreset) ? raw.vibePreset : 'normal-buddy',
     teachingStyle,
@@ -1571,6 +2039,7 @@ function humanCompanionActions(ctx: Context, liveExpression?: LiveExpressionTrac
       (await readCueStatusFromRemote(ctx.remote.avenloMemory, sessionId, signal, liveExpression))
       ?? { count: 0, shouldPrompt: false },
     getPetDigest: (signal, sessionId) => readPetDigestFromRemote(ctx, ctx.remote.avenloMemory, sessionId, signal),
+    getDailyBriefing: (signal, sessionId) => readDailyBriefingFromRemotes(ctx, sessionId, signal),
     listRootSessions: () => readAvailableRootSessions(ctx),
     removeLifeHistory: async (target, signal) => { replyValue(await companion().removeLifeHistory(target, signal)) },
     updateBody: async (update, signal) => { replyValue(await companion().updateBody(update, signal)) },

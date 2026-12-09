@@ -17,6 +17,9 @@ import {
 import { formatConsolidationSkippedReason, type MemoryDigestCueInfo } from './MemoryDigestCard.tsx'
 import type { MemoryKey, NS } from './locales.ts'
 import type {
+  CompanionDailyBriefingCue,
+  CompanionDailyBriefingItem,
+  CompanionDailyBriefingSource,
   CompanionHumanActions,
   CompanionLearningHighlight,
   CompanionLifeHeroSnapshot,
@@ -25,7 +28,9 @@ import type {
   CompanionRootSessionOption,
   CompanionTeachingStyle,
   MemoryChangeSubscription,
+  PersonalTodoActions,
 } from './types.ts'
+import { vitalReservePercent } from './lifestyle-helpers.ts'
 import { formatFriendlyMemoryError } from './ui-helpers.ts'
 import css from './CompanionLifeHero.module.css'
 
@@ -123,6 +128,20 @@ const DIGEST_KIND_KEYS: Readonly<Record<CompanionPetDigestItem['kind'], MemoryKe
   promise: 'heroDigestPromise',
 }
 
+const BRIEFING_SOURCE_KEYS: Readonly<Record<CompanionDailyBriefingSource, MemoryKey>> = {
+  'pet-todo': 'briefingSourceTodo',
+  'companion-promise': 'briefingSourcePromise',
+  'memory-promise': 'briefingSourceMemory',
+}
+
+const BRIEFING_CUE_KEYS: Readonly<Record<CompanionDailyBriefingCue, MemoryKey>> = {
+  overdue: 'briefingCueOverdue',
+  'due-soon': 'briefingCueDueSoon',
+  'time-window': 'briefingCueToday',
+  'return-greeting': 'briefingCueGentle',
+  'idle-gentle': 'briefingCueGentle',
+}
+
 const DEFAULT_HERO_BUDGET: CompanionProactiveBudget = {
   enabled: true,
   vibePreset: 'normal-buddy',
@@ -131,12 +150,6 @@ const DEFAULT_HERO_BUDGET: CompanionProactiveBudget = {
   voiceHotkey: DEFAULT_VOICE_HOTKEY,
   dailyMaxTurns: 3,
   dailyMaxTokens: 1500,
-}
-
-function clampUnit(raw: number): number {
-  if (!Number.isFinite(raw)) return 0
-  const scaled = raw > 1 ? raw / 100 : raw
-  return Math.max(0, Math.min(1, scaled))
 }
 
 function clampPercent(raw: number): number {
@@ -211,15 +224,21 @@ export interface CompanionLifeHeroProps {
   readonly approvedMemories?: readonly MemoryRecord[] | undefined
   readonly recentNotes?: readonly RecentNote[] | undefined
   readonly petDigest?: readonly CompanionPetDigestItem[] | undefined
+  readonly dailyBriefing?: readonly CompanionDailyBriefingItem[] | undefined
   readonly cueStatus?: MemoryDigestCueInfo | undefined
   readonly initialSnapshot?: CompanionLifeHeroSnapshot | undefined
   readonly sessionId?: SessionId | undefined
   readonly sessionOptions?: readonly CompanionRootSessionOption[] | undefined
   readonly actions?: Partial<CompanionHumanActions> | undefined
+  readonly todoActions?: PersonalTodoActions | undefined
+  readonly dueStudyReviewCount?: number | undefined
+  readonly onOpenStudyReview?: (() => void) | undefined
   readonly subscribeChanges?: MemoryChangeSubscription | undefined
   readonly refreshToken?: number | undefined
   readonly onDataMutated?: (() => void) | undefined
   readonly onOpenLifestyle?: (() => void) | undefined
+  readonly onOpenTodos?: (() => void) | undefined
+  readonly onOpenMemory?: (() => void) | undefined
 }
 
 /**
@@ -236,15 +255,21 @@ export function CompanionLifeHero({
   approvedMemories = [],
   recentNotes = [],
   petDigest,
+  dailyBriefing,
   cueStatus: externalCueStatus,
   initialSnapshot,
   sessionId,
   sessionOptions,
   actions,
+  todoActions,
+  dueStudyReviewCount = 0,
+  onOpenStudyReview,
   subscribeChanges,
   refreshToken = 0,
   onDataMutated,
   onOpenLifestyle,
+  onOpenTodos,
+  onOpenMemory,
 }: CompanionLifeHeroProps): React.JSX.Element {
   const controlId = useId()
   const [snapshot, setSnapshot] = useState<CompanionLifeHeroSnapshot | null>(initialSnapshot ?? null)
@@ -256,14 +281,17 @@ export function CompanionLifeHero({
         ? { vibePreset: 'focus-silent' as const }
         : {}),
   }))
+  const hasAutoScheduler = actions?.configureAutoSchedule !== undefined
   const [autoScheduleOn, setAutoScheduleOn] = useState<boolean>(
-    initialSnapshot?.autoScheduleEnabled ?? true,
+    initialSnapshot?.autoScheduleEnabled === true,
   )
   const [teachingStyle, setTeachingStyle] = useState<CompanionTeachingStyle>(
     initialSnapshot?.teachingStyle ?? 'balanced',
   )
   const [cueState, setCueState] = useState<MemoryDigestCueInfo | undefined>(externalCueStatus)
   const [remoteDigest, setRemoteDigest] = useState<readonly CompanionPetDigestItem[] | null>(null)
+  const [remoteBriefing, setRemoteBriefing] = useState<readonly CompanionDailyBriefingItem[] | null>(null)
+  const [completedBriefingIds, setCompletedBriefingIds] = useState<readonly string[]>([])
   const [busy, setBusy] = useState(false)
   const [consolidating, setConsolidating] = useState(false)
   const [quickTaskBusyKind, setQuickTaskBusyKind] = useState<'diary' | 'dayplan' | null>(null)
@@ -440,6 +468,21 @@ export function CompanionLifeHero({
         })
     }
 
+    if (actions?.getDailyBriefing !== undefined) {
+      const readBriefing = actions.getDailyBriefing
+      void readBriefing(sig, activeSessionId)
+        .then((items) => {
+          if (!sig.aborted && mountedRef.current) {
+            setRemoteBriefing(items)
+            setCompletedBriefingIds(prev => prev.filter(id => items.some(entry => entry.id === id)))
+          }
+        })
+        .catch((err: unknown) => {
+          // Optional daily briefing degrades gracefully when pet/companion remotes are absent.
+          void err
+        })
+    }
+
     return () => {
       fetchController.abort()
     }
@@ -575,23 +618,17 @@ export function CompanionLifeHero({
   }
 
   const toggleAutoDream = (): void => {
+    const configure = actions?.configureAutoSchedule
+    if (!hasAutoScheduler || configure === undefined) return
     const nextEnabled = !autoScheduleOn
     void runHeroOp(async (signal) => {
-      if (actions?.configureAutoSchedule !== undefined) {
-        const saved = await actions.configureAutoSchedule(
-          nextEnabled,
-          nextEnabled ? (activeSessionId ?? null) : null,
-          signal,
-        )
-        if (!mountedRef.current || signal.aborted) return
-        setAutoScheduleOn(saved.autoScheduleEnabled)
-      } else if (actions?.applyLife !== undefined) {
-        await actions.applyLife({ kind: 'settings', settings: { autoScheduleEnabled: nextEnabled } }, signal)
-        if (!mountedRef.current || signal.aborted) return
-        setAutoScheduleOn(nextEnabled)
-      } else {
-        setAutoScheduleOn(nextEnabled)
-      }
+      const saved = await configure(
+        nextEnabled,
+        nextEnabled ? (activeSessionId ?? null) : null,
+        signal,
+      )
+      if (!mountedRef.current || signal.aborted) return
+      setAutoScheduleOn(saved.autoScheduleEnabled)
       onDataMutated?.()
     })
   }
@@ -694,6 +731,54 @@ export function CompanionLifeHero({
     })
   }
 
+  const visibleBriefingItems = useMemo<readonly CompanionDailyBriefingItem[]>(() => {
+    const source = dailyBriefing ?? remoteBriefing ?? []
+    return source
+      .filter(item => !completedBriefingIds.includes(item.id))
+      .slice(0, 4)
+  }, [dailyBriefing, remoteBriefing, completedBriefingIds])
+
+  const canCompleteBriefingItem = (item: CompanionDailyBriefingItem): boolean => {
+    if (item.source === 'pet-todo') {
+      return todoActions !== undefined && item.rawId !== undefined && item.updatedAt !== undefined
+    }
+    if (item.source === 'companion-promise') {
+      return actions?.applyLife !== undefined && item.rawId !== undefined
+    }
+    return false
+  }
+
+  const completeBriefingItem = (item: CompanionDailyBriefingItem): void => {
+    if (!canCompleteBriefingItem(item) || completedBriefingIds.includes(item.id)) return
+    void runHeroOp(async (signal) => {
+      if (item.source === 'pet-todo' && todoActions !== undefined && item.rawId !== undefined && item.updatedAt !== undefined) {
+        await todoActions.update(item.rawId, { done: true }, item.updatedAt, signal)
+      } else if (item.source === 'companion-promise' && actions?.applyLife !== undefined && item.rawId !== undefined) {
+        await actions.applyLife({ kind: 'promise-status', id: item.rawId, status: 'done' }, signal)
+      } else {
+        return
+      }
+      if (!mountedRef.current || signal.aborted) return
+      setCompletedBriefingIds(prev => (prev.includes(item.id) ? prev : [...prev, item.id]))
+      setDoneNotice(t('briefingCompletedToast'))
+      onDataMutated?.()
+    })
+  }
+
+  const jumpForBriefingItem = (item: CompanionDailyBriefingItem): { readonly label: string; readonly onClick: () => void } | undefined => {
+    if (item.source === 'pet-todo' && onOpenTodos !== undefined) {
+      return { label: t('briefingOpenTodos'), onClick: onOpenTodos }
+    }
+    if (item.source === 'companion-promise') {
+      if (onOpenLifestyle !== undefined) return { label: t('briefingOpenLifestyle'), onClick: onOpenLifestyle }
+      if (onOpenTodos !== undefined) return { label: t('briefingOpenTodos'), onClick: onOpenTodos }
+    }
+    if (item.source === 'memory-promise' && onOpenMemory !== undefined) {
+      return { label: t('briefingOpenMemory'), onClick: onOpenMemory }
+    }
+    return undefined
+  }
+
   const companionNameVal = (snapshot?.name ?? persona?.name ?? '').trim() || t('capsuleCompanionDefault')
   const isFocusSilent = budget.vibePreset === 'focus-silent'
   const effectiveSilent = Boolean(snapshot?.silent ?? current?.silent ?? persona?.silent) || isFocusSilent
@@ -733,9 +818,9 @@ export function CompanionLifeHero({
   }, [milestones])
 
   const rawVitals = snapshot?.vitals ?? current?.vitals?.current
-  const satietyPct = Math.round((1 - clampUnit(rawVitals?.hunger ?? 0.25)) * 100)
-  const hydrationPct = Math.round((1 - clampUnit(rawVitals?.thirst ?? 0.2)) * 100)
-  const energyPct = Math.round((1 - clampUnit(rawVitals?.sleepiness ?? 0.2)) * 100)
+  const satietyPct = vitalReservePercent(rawVitals?.hunger ?? 0.25)
+  const hydrationPct = vitalReservePercent(rawVitals?.thirst ?? 0.2)
+  const energyPct = vitalReservePercent(rawVitals?.sleepiness ?? 0.2)
 
   const ambientNow = snapshot?.ambientNow
   const cleanAmbientSummary = stripSimulatedPrefix(ambientNow?.summary ?? '')
@@ -789,6 +874,7 @@ export function CompanionLifeHero({
 
   const cueCount = cueState?.count ?? 0
   const diaryHour = snapshot?.diaryHour ?? 23
+  const effectiveAutoScheduleOn = hasAutoScheduler && autoScheduleOn
   const canConsolidate = !busy && activeSessionId !== undefined && actions?.consolidateNow !== undefined
   const displayVibePreset: CompanionVibePreset = effectiveSilent ? 'focus-silent' : budget.vibePreset
   const proactiveChecked = !effectiveSilent && budget.enabled
@@ -946,6 +1032,86 @@ export function CompanionLifeHero({
           })}
         </div>
       </header>
+
+      {(visibleBriefingItems.length > 0 || (dueStudyReviewCount > 0 && onOpenStudyReview !== undefined)) && (
+        <div className={css.briefingCluster}>
+          {visibleBriefingItems.length > 0 && (
+            <section className={css.briefingCard} aria-label={t('briefingTitle')} data-avenlo-daily-briefing="">
+              <div className={css.briefingHeader}>
+                <div className={css.briefingTitleGroup}>
+                  <span className={css.briefingHeading}>{t('briefingTitle')}</span>
+                  <span className={css.briefingCountBadge}>
+                    {t('briefingCount', { count: visibleBriefingItems.length })}
+                  </span>
+                </div>
+                {onOpenTodos !== undefined && (
+                  <button type="button" className={css.heroInlineLinkBtn} onClick={onOpenTodos}>
+                    {t('briefingOpenTodos')}
+                  </button>
+                )}
+              </div>
+              <ul className={css.briefingList}>
+                {visibleBriefingItems.map((item) => {
+                  const completable = canCompleteBriefingItem(item)
+                  const jumpTarget = jumpForBriefingItem(item)
+                  const urgent = item.triggerCue === 'overdue' || item.triggerCue === 'due-soon'
+                  return (
+                    <li key={item.id} className={css.briefingRow} data-source={item.source} data-cue={item.triggerCue}>
+                      {completable ? (
+                        <button
+                          type="button"
+                          className={css.briefingCheckBtn}
+                          aria-label={t('briefingCompleteAria', { text: item.text })}
+                          title={t('briefingCompleteAction')}
+                          disabled={busy}
+                          onClick={() => { completeBriefingItem(item) }}
+                        >
+                          <span className={css.briefingCheckRing} aria-hidden="true" />
+                        </button>
+                      ) : (
+                        <span className={css.briefingBullet} aria-hidden="true" />
+                      )}
+                      <span className={css.briefingSourceTag}>{t(BRIEFING_SOURCE_KEYS[item.source])}</span>
+                      <span className={css.briefingText}>{item.text}</span>
+                      <span className={css.briefingCuePill} data-urgent={urgent ? 'true' : undefined}>
+                        {t(BRIEFING_CUE_KEYS[item.triggerCue])}
+                      </span>
+                      {jumpTarget !== undefined && (
+                        <button
+                          type="button"
+                          className={css.briefingJumpBtn}
+                          aria-label={t('briefingJumpAria', { text: item.text })}
+                          onClick={jumpTarget.onClick}
+                        >
+                          {jumpTarget.label}
+                        </button>
+                      )}
+                    </li>
+                  )
+                })}
+              </ul>
+            </section>
+          )}
+          {dueStudyReviewCount > 0 && onOpenStudyReview !== undefined && (
+            <div className={css.studyReviewStrip} data-avenlo-hero-study-review="">
+              <div className={css.studyReviewCopy}>
+                <span className={css.studyReviewTitle}>
+                  {t('studyReviewEntryBtn', { count: dueStudyReviewCount })}
+                </span>
+                <span className={css.studyReviewHint}>{t('studyReviewEntryHint')}</span>
+              </div>
+              <button
+                type="button"
+                className={css.studyReviewActionBtn}
+                disabled={busy}
+                onClick={onOpenStudyReview}
+              >
+                {t('studyReviewStartBtn')}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       {visibleRhythm.length > 0 && (
         <div className={css.rhythmStrip} data-avenlo-rhythm-strip="">
@@ -1259,17 +1425,24 @@ export function CompanionLifeHero({
         <div className={css.settingRowToggle}>
           <div className={css.settingCopy}>
             <span id={`${controlId}-autodream`} className={css.settingName}>
-              {t('heroAutoDreamToggle')}
+              {t(hasAutoScheduler ? 'heroAutoDreamToggle' : 'heroAutoDreamUnavailableTitle')}
             </span>
-            <small className={css.settingSub}>{t('heroAutoDreamHint', { hour: diaryHour })}</small>
+            <small className={css.settingSub}>
+              {!hasAutoScheduler
+                ? t('heroAutoDreamUnavailableHint')
+                : effectiveAutoScheduleOn
+                  ? t('heroAutoDreamHint', { hour: diaryHour })
+                  : t('heroAutoDreamOffHint')}
+            </small>
           </div>
           <button
             type="button"
             role="switch"
             className={css.switchControl}
-            aria-checked={autoScheduleOn}
+            aria-checked={effectiveAutoScheduleOn}
             aria-labelledby={`${controlId}-autodream`}
-            disabled={busy}
+            disabled={busy || !hasAutoScheduler}
+            title={!hasAutoScheduler ? t('heroAutoDreamUnavailableHint') : undefined}
             onClick={toggleAutoDream}
           >
             <span className={css.switchThumb} aria-hidden="true" />

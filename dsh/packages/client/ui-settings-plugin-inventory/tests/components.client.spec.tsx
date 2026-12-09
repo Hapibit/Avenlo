@@ -661,3 +661,48 @@ it('shows current-page sync errors and retries without re-reading Host inventory
   act(() => { sync.set({ syncing: false, failures: [] }) })
   expect(screen.queryByRole('alert')).toBeNull()
 })
+
+it('distinguishes tool-subagent-fork from tool-subagent when both point to the same module', async () => {
+  const snapshot: Snapshot = {
+    entries: [],
+    agentPresets: [{
+      id: 'standard',
+      isDefault: true,
+      rows: [
+        {
+          entryId: 'tool-subagent',
+          moduleName: '@deepseek-ai/dsh-tool-subagent',
+          enabled: true,
+          fiberPhase: null,
+          meta: {
+            title: { en: 'Subagent delegation tool', zh: '子智能体委派工具' },
+            description: {
+              en: 'Let the agent launch an independent subagent and return its result.',
+              zh: '让智能体启动独立子智能体执行任务，并获取运行结果。',
+            },
+          },
+        },
+        {
+          entryId: 'tool-subagent-fork',
+          moduleName: '@deepseek-ai/dsh-tool-subagent',
+          enabled: true,
+          fiberPhase: null,
+          meta: {
+            title: { en: 'Subagent delegation tool', zh: '子智能体委派工具' },
+            description: {
+              en: 'Let the agent launch an independent subagent and return its result.',
+              zh: '让智能体启动独立子智能体执行任务，并获取运行结果。',
+            },
+          },
+        },
+      ],
+    }],
+  }
+  const { locale, pageProps } = localizedProps(vi.fn(async () => snapshot))
+  locale.setLocale('zh')
+  render(<PluginInventorySettingsTab {...pageProps} />)
+  await screen.findByRole('searchbox', { name: zh.search })
+  expect(screen.getByRole('button', { name: '子智能体委派工具, tool-subagent, 已启用' })).toBeTruthy()
+  expect(screen.getByRole('button', { name: `${zh['entry.toolSubagentFork.title']}, tool-subagent-fork, 已启用` })).toBeTruthy()
+  expect(screen.getByText(zh['entry.toolSubagentFork.description'])).toBeTruthy()
+})

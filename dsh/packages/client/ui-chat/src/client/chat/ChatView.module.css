@@ -183,12 +183,50 @@
 .runningIcon {
   position: relative;
   display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex: none;
   width: calc(14px + var(--dsh-content-font-delta, 0px));
   height: calc(14px + var(--dsh-content-font-delta, 0px));
   /* The fixed footprint contains the animation's layout and paint. */
   contain: strict;
   overflow: hidden;
+}
+
+.runningPulseRing {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  border: 0.5px solid currentColor;
+  border-radius: 50%;
+  corner-shape: round;
+  opacity: 0.45;
+  animation: avenlo-running-pulse 1.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.runningPulseMark {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+@keyframes avenlo-running-pulse {
+  0%, 100% {
+    transform: scale(0.75);
+    opacity: 0.65;
+  }
+
+  50% {
+    transform: scale(1.25);
+    opacity: 0.15;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .runningPulseRing {
+    animation: none;
+    opacity: 0.4;
+  }
 }
 
 .runningWhaleAnimated {

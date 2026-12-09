@@ -4,7 +4,13 @@
   flex-direction: column;
   height: 100%;
   min-width: 0;
-  background: var(--avenlo-bg-canvas-gradient, var(--dsw-alias-bg-base));
+  background: var(--dsw-alias-bg-base);
+}
+
+/* Single-family cool top aurora curtain ONLY on the empty "探索未至之境" hero;
+   active conversations stay 100% pure snow-white / midnight-sapphire for sharp reading contrast. */
+.root:has([data-content-phase='hero']) {
+  background: var(--avenlo-bg-hero-aurora, var(--dsw-alias-bg-base));
 }
 
 .mainArea {
@@ -388,6 +394,13 @@ button.crumb:hover {
   font-weight: 500;
   color: var(--dsw-alias-label-tertiary);
   cursor: pointer;
+  transition: color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .tab:hover {
+    color: var(--dsw-alias-label-primary);
+  }
 }
 
 .tab::after {
@@ -398,7 +411,13 @@ button.crumb:hover {
   left: 0;
   height: 2px;
   border-radius: 2px;
-  background: transparent;
+  background: var(--avenlo-gradient-primary, var(--dsw-alias-state-business-primary));
+  transform: scaleX(0);
+  transform-origin: center;
+  opacity: 0;
+  transition:
+    transform var(--dsw-duration-base, 210ms) var(--dsw-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    opacity var(--dsw-duration-fast, 150ms) ease-out;
 }
 
 /* Selected tab is blue, not ink: brand-primary resolves to neutral black in
@@ -409,7 +428,8 @@ button.crumb:hover {
 }
 
 .tabActive::after {
-  background: var(--avenlo-gradient-primary, var(--dsw-alias-state-business-primary));
+  transform: scaleX(1);
+  opacity: 1;
 }
 
 /* The More launcher centers its 22px box on the tab's 16px text line. */

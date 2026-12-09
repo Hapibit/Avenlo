@@ -37,6 +37,21 @@ export const EXPLAIN_REACTION_WIRE_KIND = 'avenlo-explain:reaction'
 /** PostMessage wire kind emitted by `window.avenloExplain.setState` or automatic DOM state capture. */
 export const EXPLAIN_STATE_WIRE_KIND = 'avenlo-explain:state'
 
+/** PostMessage wire kind pushed from host to restore a preserved state snapshot into the widget iframe. */
+export const EXPLAIN_RESTORE_STATE_WIRE_KIND = 'avenlo-explain:restore'
+
+/** Maximum number of parameter entries preserved in an {@link ExplainStateSnapshot}. */
+export const MAX_EXPLAIN_SNAPSHOT_PARAM_KEYS = 16
+
+/** Maximum number of interactive DOM control values preserved in an {@link ExplainStateSnapshot}. */
+export const MAX_EXPLAIN_SNAPSHOT_CONTROL_KEYS = 32
+
+/** Maximum UTF-16 code units preserved per DOM control key in an {@link ExplainStateSnapshot}. */
+export const MAX_EXPLAIN_SNAPSHOT_CONTROL_KEY_CHARS = 80
+
+/** Maximum UTF-16 code units preserved per DOM control string value in an {@link ExplainStateSnapshot}. */
+export const MAX_EXPLAIN_SNAPSHOT_CONTROL_VAL_CHARS = 200
+
 /** PostMessage wire kind pushed from host to force a fresh height measurement after fullscreen exit or wake. */
 export const EXPLAIN_MEASURE_WIRE_KIND = 'avenlo-explain:measure'
 
@@ -111,6 +126,32 @@ export interface ExplainThemeMessage {
   readonly tokens: Readonly<Record<string, string>>
   /** Active host color scheme. */
   readonly colorScheme: 'light' | 'dark'
+}
+
+/** Sanitized parameter payload recorded inside an {@link ExplainStateSnapshot}. */
+export type ExplainStateSnapshotParams = string | Readonly<Record<string, string | number | boolean>>
+
+/** Sanitized interactive DOM control values captured inside an {@link ExplainStateSnapshot}. */
+export type ExplainStateControlsSnapshot = Readonly<Record<string, string | boolean>>
+
+/** Structured widget state snapshot preserved across LRU sleep/wake cycles and standalone HTML exports. */
+export interface ExplainStateSnapshot {
+  /** Sanitized single-line summary string (`<= 500` chars). */
+  readonly summary: string
+  /** Optional sanitized step label or index passed to `window.avenloExplain.setState`. */
+  readonly step?: string | number
+  /** Optional sanitized parameter text or key/value map passed to `window.avenloExplain.setState`. */
+  readonly params?: ExplainStateSnapshotParams
+  /** Optional captured interactive DOM control values (`input` / `select` / `textarea`) for automatic restore. */
+  readonly controls?: ExplainStateControlsSnapshot
+}
+
+/** PostMessage wire payload pushed from host to widget iframe to restore a preserved state snapshot. */
+export interface ExplainRestoreMessage {
+  /** Fixed discriminator matching {@link EXPLAIN_RESTORE_STATE_WIRE_KIND}. */
+  readonly type: typeof EXPLAIN_RESTORE_STATE_WIRE_KIND
+  /** Sanitized state snapshot to apply inside the sandboxed frame. */
+  readonly snapshot: ExplainStateSnapshot
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -287,6 +328,18 @@ export function createExplainThemeMessage(theme: ExplainResolvedTheme): ExplainT
 }
 
 /**
+ * Create an {@link ExplainRestoreMessage} payload for re-injecting a preserved state snapshot into a woken iframe.
+ * @param snapshot - Sanitized state snapshot captured prior to sleep eviction.
+ * @returns PostMessage payload matching the `avenlo-explain:restore` contract.
+ */
+export function createExplainRestoreMessage(snapshot: ExplainStateSnapshot): ExplainRestoreMessage {
+  return {
+    type: EXPLAIN_RESTORE_STATE_WIRE_KIND,
+    snapshot,
+  }
+}
+
+/**
  * Assemble the complete `srcDoc` HTML document for an explanation widget iframe, injecting:
  * 1. Strict offline inline CSP (`EXPLAIN_OFFLINE_CSP`),
  * 2. Bridged light/dark CSS custom properties (`--avenlo-explain-*`),
@@ -311,6 +364,7 @@ export function buildExplainFrameDoc(options: BuildExplainFrameDocOptions): stri
   const errorKindLiteral = JSON.stringify(EXPLAIN_ERROR_WIRE_KIND)
   const reactionKindLiteral = JSON.stringify(EXPLAIN_REACTION_WIRE_KIND)
   const stateKindLiteral = JSON.stringify(EXPLAIN_STATE_WIRE_KIND)
+  const restoreKindLiteral = JSON.stringify(EXPLAIN_RESTORE_STATE_WIRE_KIND)
   const measureKindLiteral = JSON.stringify(EXPLAIN_MEASURE_WIRE_KIND)
   const expandKindLiteral = JSON.stringify(EXPLAIN_EXPAND_WIRE_KIND)
   const escapeKindLiteral = JSON.stringify(EXPLAIN_ESCAPE_WIRE_KIND)
@@ -323,7 +377,12 @@ export function buildExplainFrameDoc(options: BuildExplainFrameDocOptions): stri
     `  var ERROR_KIND = ${errorKindLiteral};`,
     `  var REACTION_KIND = ${reactionKindLiteral};`,
     `  var STATE_KIND = ${stateKindLiteral};`,
+    `  var RESTORE_KIND = ${restoreKindLiteral};`,
     `  var MAX_STATE_CHARS = ${String(MAX_EXPLAIN_STATE_SUMMARY_CHARS)};`,
+    `  var MAX_PARAM_KEYS = ${String(MAX_EXPLAIN_SNAPSHOT_PARAM_KEYS)};`,
+    `  var MAX_CONTROL_KEYS = ${String(MAX_EXPLAIN_SNAPSHOT_CONTROL_KEYS)};`,
+    `  var MAX_CONTROL_KEY_CHARS = ${String(MAX_EXPLAIN_SNAPSHOT_CONTROL_KEY_CHARS)};`,
+    `  var MAX_CONTROL_VAL_CHARS = ${String(MAX_EXPLAIN_SNAPSHOT_CONTROL_VAL_CHARS)};`,
     `  var STATE_THROTTLE_MS = ${String(EXPLAIN_STATE_THROTTLE_MS)};`,
     '  var userActivation = typeof navigator !== "undefined" && navigator.userActivation',
     '    && typeof navigator.userActivation.isActive === "boolean" ? navigator.userActivation : null;',
@@ -387,17 +446,117 @@ export function buildExplainFrameDoc(options: BuildExplainFrameDocOptions): stri
     '    postRuntimeError("unhandledrejection", rawMsg, undefined, undefined, rawStack);',
     '  });',
     '  var hasExplicitState = false;',
+    '  var restoringDom = false;',
     '  var lastStateSentAt = -Infinity;',
     '  var lastPostedState = "";',
+    '  var lastPostedSnapshotJson = "";',
+    '  var latestSnapshot = null;',
+    '  var pendingRestoreSnapshot = null;',
     '  var pendingState = null;',
+    '  var pendingSnapshot = null;',
     '  var stateTimer = null;',
-    '  function emitStateNow(summaryText) {',
-    '    if (summaryText === lastPostedState) return;',
+    '  function cloneSnapshot(snap) {',
+    '    if (!snap || typeof snap !== "object") return null;',
+    '    var out = { summary: snap.summary };',
+    '    if (snap.step !== undefined) out.step = snap.step;',
+    '    if (typeof snap.params === "string") {',
+    '      out.params = snap.params;',
+    '    } else if (snap.params && typeof snap.params === "object" && !Array.isArray(snap.params)) {',
+    '      var cp = {};',
+    '      var pk = Object.keys(snap.params);',
+    '      for (var i = 0; i < pk.length; i++) cp[pk[i]] = snap.params[pk[i]];',
+    '      out.params = cp;',
+    '    }',
+    '    if (snap.controls && typeof snap.controls === "object" && !Array.isArray(snap.controls)) {',
+    '      var cc = {};',
+    '      var ck = Object.keys(snap.controls);',
+    '      for (var j = 0; j < ck.length; j++) cc[ck[j]] = snap.controls[ck[j]];',
+    '      out.controls = cc;',
+    '    }',
+    '    return out;',
+    '  }',
+    '  function getControlKey(el, index) {',
+    '    var tag = (el.tagName || "").toLowerCase();',
+    '    var type = tag === "input" ? String(el.type || "text").toLowerCase() : tag;',
+    '    if (el.id) return ("id:" + cleanSingleLine(String(el.id))).slice(0, MAX_CONTROL_KEY_CHARS);',
+    '    if (type === "radio" && el.name) {',
+    '      return ("radio:" + cleanSingleLine(String(el.name)) + ":" + cleanSingleLine(String(el.value || ""))).slice(0, MAX_CONTROL_KEY_CHARS);',
+    '    }',
+    '    if (el.name) return ("name:" + cleanSingleLine(String(el.name))).slice(0, MAX_CONTROL_KEY_CHARS);',
+    '    return "idx:" + String(index);',
+    '  }',
+    '  function collectDomControlSnapshot() {',
+    '    var root = document.body || document.documentElement;',
+    '    if (!root || typeof root.querySelectorAll !== "function") return undefined;',
+    '    var controls = root.querySelectorAll("input, select, textarea");',
+    '    var out = {};',
+    '    var count = 0;',
+    '    for (var ci = 0; ci < controls.length && count < MAX_CONTROL_KEYS; ci++) {',
+    '      var el = controls[ci];',
+    '      var tag = (el.tagName || "").toLowerCase();',
+    '      var type = tag === "input" ? String(el.type || "text").toLowerCase() : tag;',
+    '      if (type === "hidden" || type === "button" || type === "submit" || type === "reset" || type === "file" || type === "password") continue;',
+    '      var key = getControlKey(el, ci);',
+    '      if (!key) continue;',
+    '      if (type === "checkbox" || type === "radio") {',
+    '        out[key] = Boolean(el.checked);',
+    '        count += 1;',
+    '      } else {',
+    '        out[key] = String(el.value === undefined || el.value === null ? "" : el.value).slice(0, MAX_CONTROL_VAL_CHARS);',
+    '        count += 1;',
+    '      }',
+    '    }',
+    '    return count > 0 ? out : undefined;',
+    '  }',
+    '  function applyDomControlSnapshot(controlsMap) {',
+    '    if (!controlsMap || typeof controlsMap !== "object" || Array.isArray(controlsMap)) return false;',
+    '    var root = document.body || document.documentElement;',
+    '    if (!root || typeof root.querySelectorAll !== "function") return false;',
+    '    var controls = root.querySelectorAll("input, select, textarea");',
+    '    var applied = false;',
+    '    restoringDom = true;',
+    '    try {',
+    '      for (var ci = 0; ci < controls.length; ci++) {',
+    '        var el = controls[ci];',
+    '        var tag = (el.tagName || "").toLowerCase();',
+    '        var type = tag === "input" ? String(el.type || "text").toLowerCase() : tag;',
+    '        if (type === "hidden" || type === "button" || type === "submit" || type === "reset" || type === "file" || type === "password") continue;',
+    '        var key = getControlKey(el, ci);',
+    '        if (!Object.prototype.hasOwnProperty.call(controlsMap, key)) continue;',
+    '        var saved = controlsMap[key];',
+    '        if (type === "checkbox" || type === "radio") {',
+    '          if (typeof saved === "boolean" && Boolean(el.checked) !== saved) {',
+    '            el.checked = saved;',
+    '            if (typeof el.dispatchEvent === "function" && typeof Event === "function") {',
+    '              el.dispatchEvent(new Event("change", { bubbles: true }));',
+    '            }',
+    '            applied = true;',
+    '          }',
+    '        } else if (typeof saved === "string" && String(el.value || "") !== saved) {',
+    '          el.value = saved;',
+    '          if (typeof el.dispatchEvent === "function" && typeof Event === "function") {',
+    '            el.dispatchEvent(new Event("input", { bubbles: true }));',
+    '            el.dispatchEvent(new Event("change", { bubbles: true }));',
+    '          }',
+    '          applied = true;',
+    '        }',
+    '      }',
+    '    } finally {',
+    '      restoringDom = false;',
+    '    }',
+    '    return applied;',
+    '  }',
+    '  function emitStateNow(summaryText, snapshotObj) {',
+    '    var snapJson = snapshotObj ? JSON.stringify(snapshotObj) : "";',
+    '    if (summaryText === lastPostedState && snapJson === lastPostedSnapshotJson) return;',
     '    lastStateSentAt = Date.now();',
     '    lastPostedState = summaryText;',
-    '    parent.postMessage({ type: STATE_KIND, token: TOKEN, summary: summaryText }, "*");',
+    '    lastPostedSnapshotJson = snapJson;',
+    '    var msg = { type: STATE_KIND, token: TOKEN, summary: summaryText };',
+    '    if (snapshotObj) msg.snapshot = cloneSnapshot(snapshotObj);',
+    '    parent.postMessage(msg, "*");',
     '  }',
-    '  function scheduleStatePost(summaryText) {',
+    '  function scheduleStatePost(summaryText, snapshotObj) {',
     '    var now = Date.now();',
     '    var elapsed = now - lastStateSentAt;',
     '    if (elapsed >= STATE_THROTTLE_MS) {',
@@ -406,28 +565,34 @@ export function buildExplainFrameDoc(options: BuildExplainFrameDocOptions): stri
     '        stateTimer = null;',
     '      }',
     '      pendingState = null;',
-    '      emitStateNow(summaryText);',
+    '      pendingSnapshot = null;',
+    '      emitStateNow(summaryText, snapshotObj);',
     '      return;',
     '    }',
     '    pendingState = summaryText;',
+    '    pendingSnapshot = snapshotObj || null;',
     '    if (stateTimer === null && typeof setTimeout === "function") {',
     '      stateTimer = setTimeout(function () {',
     '        stateTimer = null;',
     '        var nextVal = pendingState;',
+    '        var nextSnap = pendingSnapshot;',
     '        pendingState = null;',
-    '        if (nextVal !== null) emitStateNow(nextVal);',
+    '        pendingSnapshot = null;',
+    '        if (nextVal !== null) emitStateNow(nextVal, nextSnap);',
     '      }, Math.max(0, STATE_THROTTLE_MS - elapsed));',
     '    }',
     '  }',
-    '  function formatStateInput(payload) {',
+    '  function buildNormalizedSnapshot(payload, includeControls) {',
     '    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;',
     '    var parts = [];',
+    '    var cleanStep = undefined;',
     '    if (payload.step !== undefined) {',
     '      if (typeof payload.step === "string") {',
-    '        var sStep = cleanSingleLine(payload.step);',
-    '        if (sStep.length > 0) parts.push(sStep);',
+    '        var sStep = cleanSingleLine(payload.step).slice(0, 120);',
+    '        if (sStep.length > 0) { parts.push(sStep); cleanStep = sStep; }',
     '      } else if (typeof payload.step === "number" && isFinite(payload.step)) {',
     '        parts.push("#" + String(payload.step));',
+    '        cleanStep = payload.step;',
     '      } else {',
     '        return null;',
     '      }',
@@ -437,35 +602,101 @@ export function buildExplainFrameDoc(options: BuildExplainFrameDocOptions): stri
     '      var sSum = cleanSingleLine(payload.summary);',
     '      if (sSum.length > 0) parts.push(sSum);',
     '    }',
+    '    var cleanParams = undefined;',
     '    if (payload.params !== undefined) {',
     '      if (typeof payload.params === "string") {',
-    '        var sPar = cleanSingleLine(payload.params);',
-    '        if (sPar.length > 0) parts.push(sPar);',
+    '        var sPar = cleanSingleLine(payload.params).slice(0, 240);',
+    '        if (sPar.length > 0) { parts.push(sPar); cleanParams = sPar; }',
     '      } else if (payload.params && typeof payload.params === "object" && !Array.isArray(payload.params)) {',
     '        var pKeys = Object.keys(payload.params);',
     '        var kv = [];',
-    '        for (var i = 0; i < pKeys.length && kv.length < 8; i++) {',
+    '        var map = {};',
+    '        var mapCount = 0;',
+    '        for (var i = 0; i < pKeys.length && mapCount < MAX_PARAM_KEYS; i++) {',
     '          var k = pKeys[i];',
     '          var v = payload.params[k];',
     '          if (typeof v === "string" || typeof v === "boolean" || (typeof v === "number" && isFinite(v))) {',
-    '            var ck = cleanSingleLine(k);',
-    '            var cv = cleanSingleLine(String(v));',
-    '            if (ck.length > 0 && cv.length > 0) kv.push(ck + "=" + cv);',
+    '            var ck = cleanSingleLine(k).slice(0, 64);',
+    '            var cv = typeof v === "string" ? cleanSingleLine(v).slice(0, 120) : v;',
+    '            var cvText = cleanSingleLine(String(v));',
+    '            if (ck.length > 0 && cvText.length > 0) {',
+    '              map[ck] = cv;',
+    '              mapCount += 1;',
+    '              if (kv.length < 8) kv.push(ck + "=" + cvText);',
+    '            }',
     '          }',
     '        }',
     '        if (kv.length > 0) parts.push(kv.join(", "));',
+    '        if (mapCount > 0) cleanParams = map;',
     '      } else {',
     '        return null;',
     '      }',
     '    }',
+    '    var cleanControls = undefined;',
+    '    if (payload.controls && typeof payload.controls === "object" && !Array.isArray(payload.controls)) {',
+    '      var cKeys = Object.keys(payload.controls);',
+    '      var cMap = {};',
+    '      var cCount = 0;',
+    '      for (var ci = 0; ci < cKeys.length && cCount < MAX_CONTROL_KEYS; ci++) {',
+    '        var cKey = cleanSingleLine(cKeys[ci]).slice(0, MAX_CONTROL_KEY_CHARS);',
+    '        var cVal = payload.controls[cKeys[ci]];',
+    '        if (cKey.length > 0 && (typeof cVal === "boolean" || typeof cVal === "string")) {',
+    '          cMap[cKey] = typeof cVal === "string" ? cVal.slice(0, MAX_CONTROL_VAL_CHARS) : cVal;',
+    '          cCount += 1;',
+    '        }',
+    '      }',
+    '      if (cCount > 0) cleanControls = cMap;',
+    '    } else if (includeControls) {',
+    '      cleanControls = collectDomControlSnapshot();',
+    '    }',
     '    var joined = parts.join(" · ").slice(0, MAX_STATE_CHARS).trim();',
-    '    return joined.length > 0 ? joined : null;',
+    '    if (joined.length === 0 && cleanControls === undefined) return null;',
+    '    var snap = { summary: joined };',
+    '    if (cleanStep !== undefined) snap.step = cleanStep;',
+    '    if (cleanParams !== undefined) snap.params = cleanParams;',
+    '    if (cleanControls !== undefined) snap.controls = cleanControls;',
+    '    return snap;',
     '  }',
     '  function setState(payload) {',
-    '    var formatted = formatStateInput(payload);',
-    '    if (formatted === null) return false;',
+    '    var snap = buildNormalizedSnapshot(payload, true);',
+    '    if (snap === null || snap.summary.length === 0) return false;',
     '    hasExplicitState = true;',
-    '    scheduleStatePost(formatted);',
+    '    latestSnapshot = snap;',
+    '    scheduleStatePost(snap.summary, snap);',
+    '    return true;',
+    '  }',
+    '  function getSnapshot() {',
+    '    return cloneSnapshot(latestSnapshot);',
+    '  }',
+    '  var pendingRestoreBound = false;',
+    '  function flushPendingRestore() {',
+    '    if (pendingRestoreSnapshot === null) return;',
+    '    var snap = pendingRestoreSnapshot;',
+    '    pendingRestoreSnapshot = null;',
+    '    if (snap.controls) applyDomControlSnapshot(snap.controls);',
+    '  }',
+    '  function restoreSnapshot(rawSnapshot) {',
+    '    var snap = buildNormalizedSnapshot(rawSnapshot, false);',
+    '    if (snap === null) return false;',
+    '    latestSnapshot = snap;',
+    '    if (snap.summary.length > 0) {',
+    '      lastPostedState = snap.summary;',
+    '    }',
+    '    lastPostedSnapshotJson = JSON.stringify(snap);',
+    '    if (typeof document !== "undefined" && document.readyState === "loading") {',
+    '      pendingRestoreSnapshot = snap;',
+    '      if (!pendingRestoreBound && typeof window.addEventListener === "function") {',
+    '        pendingRestoreBound = true;',
+    '        window.addEventListener("DOMContentLoaded", flushPendingRestore);',
+    '        window.addEventListener("load", flushPendingRestore);',
+    '      }',
+    '    } else {',
+    '      pendingRestoreSnapshot = null;',
+    '      if (snap.controls) applyDomControlSnapshot(snap.controls);',
+    '    }',
+    '    if (typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {',
+    '      window.dispatchEvent(new CustomEvent(RESTORE_KIND, { detail: cloneSnapshot(snap) }));',
+    '    }',
     '    return true;',
     '  }',
     '  function collectDomFallbackState() {',
@@ -514,9 +745,23 @@ export function buildExplainFrameDoc(options: BuildExplainFrameDocOptions): stri
     '    return pieces.join(" · ").slice(0, MAX_STATE_CHARS).trim();',
     '  }',
     '  function onDomStateEvent() {',
-    '    if (hasExplicitState) return;',
+    '    if (restoringDom) return;',
+    '    var controls = collectDomControlSnapshot();',
+    '    if (hasExplicitState) {',
+    '      if (latestSnapshot && controls) {',
+    '        var updated = cloneSnapshot(latestSnapshot);',
+    '        updated.controls = controls;',
+    '        latestSnapshot = updated;',
+    '        if (updated.summary.length > 0) scheduleStatePost(updated.summary, updated);',
+    '      }',
+    '      return;',
+    '    }',
     '    var autoText = collectDomFallbackState();',
-    '    if (autoText.length > 0) scheduleStatePost(autoText);',
+    '    if (autoText.length > 0) {',
+    '      var fallbackSnap = controls ? { summary: autoText, controls: controls } : { summary: autoText };',
+    '      latestSnapshot = fallbackSnap;',
+    '      scheduleStatePost(autoText, fallbackSnap);',
+    '    }',
     '  }',
     '  var domEventTarget = typeof document.addEventListener === "function"',
     '    ? document',
@@ -589,8 +834,12 @@ export function buildExplainFrameDoc(options: BuildExplainFrameDocOptions): stri
     '  window.addEventListener("message", function (event) {',
     '    if (event.source !== window.parent) return;',
     '    var data = event.data;',
-    '    if (!data || typeof data !== "object" || data.type !== THEME_KIND) return;',
-    '    applyHostTheme(data);',
+    '    if (!data || typeof data !== "object") return;',
+    '    if (data.type === THEME_KIND) {',
+    '      applyHostTheme(data);',
+    '    } else if (data.type === RESTORE_KIND) {',
+    '      restoreSnapshot(data.snapshot);',
+    '    }',
     '  });',
     '  Object.defineProperty(window, "avenloExplain", {',
     '    configurable: false,',
@@ -600,7 +849,9 @@ export function buildExplainFrameDoc(options: BuildExplainFrameDocOptions): stri
     '      fillPrompt: function (text) { return relayPrompt("fill", text); },',
     '      sendPrompt: function (text) { return relayPrompt("send", text); },',
     '      reportReaction: function (payload) { return reportReaction(payload); },',
-    '      setState: function (payload) { return setState(payload); }',
+    '      setState: function (payload) { return setState(payload); },',
+    '      getSnapshot: function () { return getSnapshot(); },',
+    '      restoreSnapshot: function (snapshot) { return restoreSnapshot(snapshot); }',
     '    })',
     '  });',
     '  if (document.currentScript && document.currentScript.parentNode) {',
@@ -785,6 +1036,7 @@ export function buildExplainShellDoc(options: BuildExplainShellDocOptions): stri
   const errorKindLiteral = JSON.stringify(EXPLAIN_ERROR_WIRE_KIND)
   const reactionKindLiteral = JSON.stringify(EXPLAIN_REACTION_WIRE_KIND)
   const stateKindLiteral = JSON.stringify(EXPLAIN_STATE_WIRE_KIND)
+  const restoreKindLiteral = JSON.stringify(EXPLAIN_RESTORE_STATE_WIRE_KIND)
   const measureKindLiteral = JSON.stringify(EXPLAIN_MEASURE_WIRE_KIND)
   const expandKindLiteral = JSON.stringify(EXPLAIN_EXPAND_WIRE_KIND)
   const escapeKindLiteral = JSON.stringify(EXPLAIN_ESCAPE_WIRE_KIND)
@@ -798,6 +1050,7 @@ export function buildExplainShellDoc(options: BuildExplainShellDocOptions): stri
     `  var ERROR_KIND = ${errorKindLiteral};`,
     `  var REACTION_KIND = ${reactionKindLiteral};`,
     `  var STATE_KIND = ${stateKindLiteral};`,
+    `  var RESTORE_KIND = ${restoreKindLiteral};`,
     `  var MEASURE_KIND = ${measureKindLiteral};`,
     `  var EXPAND_KIND = ${expandKindLiteral};`,
     `  var ESCAPE_KIND = ${escapeKindLiteral};`,
@@ -805,6 +1058,7 @@ export function buildExplainShellDoc(options: BuildExplainShellDocOptions): stri
     '  var inner = document.getElementById("avenlo-explain-inner");',
     '  var latestTheme = null;',
     '  var latestExpanded = false;',
+    '  var latestRestore = null;',
     '  window.addEventListener("keydown", function (event) {',
     '    if (!event || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;',
     '    if (event.key === "Escape") {',
@@ -837,6 +1091,9 @@ export function buildExplainShellDoc(options: BuildExplainShellDocOptions): stri
     '        if (win) win.postMessage(data, "*");',
     '      } else if (data.type === MEASURE_KIND) {',
     '        if (win) win.postMessage(data, "*");',
+    '      } else if (data.type === RESTORE_KIND) {',
+    '        latestRestore = data;',
+    '        if (win) win.postMessage(data, "*");',
     '      }',
     '    }',
     '  });',
@@ -847,6 +1104,9 @@ export function buildExplainShellDoc(options: BuildExplainShellDocOptions): stri
     '      }',
     '      if (latestExpanded && inner.contentWindow) {',
     '        inner.contentWindow.postMessage({ type: EXPAND_KIND, expanded: true }, "*");',
+    '      }',
+    '      if (latestRestore && inner.contentWindow) {',
+    '        inner.contentWindow.postMessage(latestRestore, "*");',
     '      }',
     '    });',
     '  }',

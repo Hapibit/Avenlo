@@ -32,6 +32,35 @@
   color: var(--dsw-alias-state-error-primary);
 }
 
+.saved {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.5;
+  color: var(--dsw-alias-state-success-primary);
+  animation: savedNoticeIn 160ms ease-out;
+}
+
+.savedIcon {
+  flex: none;
+}
+
+@keyframes savedNoticeIn {
+  from {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
 .save {
   appearance: none;
   box-sizing: border-box;
@@ -85,5 +114,8 @@
   }
   .save:active:not(:disabled) {
     transform: none;
+  }
+  .saved {
+    animation: none;
   }
 }

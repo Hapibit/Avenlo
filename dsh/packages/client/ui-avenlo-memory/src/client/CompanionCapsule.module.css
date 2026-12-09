@@ -11,7 +11,7 @@
   align-items: center;
   gap: 5px;
   height: 26px;
-  max-width: 136px;
+  max-width: 196px;
   padding: 0 9px;
   border: 0.5px solid var(--dsw-alias-border-l2);
   border-radius: 999px;
@@ -88,7 +88,7 @@
 }
 
 .moodLabel {
-  max-width: 82px;
+  max-width: 132px;
   overflow: hidden;
   text-overflow: ellipsis;
   color: var(--dsw-alias-label-primary);
@@ -517,6 +517,34 @@
 .errorDismissBtn:focus-visible {
   outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: 2px;
+}
+
+.studyReviewPillBtn {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 0 10px;
+  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-business-primary) 38%, var(--dsw-alias-border-l3));
+  border-radius: 999px;
+  corner-shape: round;
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 10%, transparent);
+  color: var(--dsw-alias-state-business-primary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out;
+}
+
+.studyReviewPillBtn:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+
+.studyReviewPillBtn:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 @media (hover: hover) and (pointer: fine) {

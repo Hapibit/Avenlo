@@ -35,6 +35,18 @@ import { PopupSelectController } from './popup.ts'
 import { builtinRowFace, sectionRows } from './presentation.ts'
 import { claimToken } from './resolution.ts'
 import type { TokenSegment } from './popup.ts'
+import type { ComponentType } from 'react'
+import type { IconProps } from '@deepseek-ai/dsh-client-ui-primitives'
+
+/** One slash command projected for the global Command Palette. */
+export interface PaletteSlashCommand {
+  readonly name: string
+  readonly label: string
+  readonly description?: string
+  readonly icon?: ComponentType<IconProps>
+  readonly needsInput: boolean
+  readonly claimText?: string
+}
 
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
   interface SessionReferenceSourceMap {
@@ -77,11 +89,13 @@ export class CommandUiRuntime extends Service implements CommandUiContract {
   static inject = ['inputTriggers', 'sessions', 'remote', 'remote.commands']
 
   private readonly directory: CommandDirectory
+  /** Live mutable state in one holder (service methods run behind the caller-ctx tracker). */
   private readonly live: LiveState = {
     contributions: new Map(),
     decorations: new Map(),
     popups: new WeakMapWithValues(),
   }
+  private readonly catalogListeners = new Set<() => void>()
   /** `command`-namespace translator (composer refusal notices). */
   private readonly t: TranslateNS<'command'>
 
@@ -143,7 +157,11 @@ export class CommandUiRuntime extends Service implements CommandUiContract {
         throw new Error(`ui-commands: duplicate contribution for /${contribution.name}`)
       }
       contributions.set(contribution.name, contribution)
-      return () => { contributions.delete(contribution.name) }
+      this.notifyCatalogListeners()
+      return () => {
+        contributions.delete(contribution.name)
+        this.notifyCatalogListeners()
+      }
     }, 'command.register()')
     return () => { void dispose() }
   }
@@ -214,6 +232,103 @@ export class CommandUiRuntime extends Service implements CommandUiContract {
       popups.delete(binding)
     }, 'command: session popup')
     return controller
+  }
+
+  /**
+   * Subscribe to command catalog or client-contribution updates for palette views.
+   * @param listener - invoked when host command snapshots or contributions change.
+   * @returns disposer removing both subscriptions.
+   */
+  subscribePalette(listener: () => void): () => void {
+    this.catalogListeners.add(listener)
+    const offDir = this.directory.subscribe(listener)
+    return () => {
+      this.catalogListeners.delete(listener)
+      offDir()
+    }
+  }
+
+  /**
+   * List currently available slash commands for the active session and prewarm
+   * its host catalog when cold.
+   * @param sessionId - active main session identity, when one is open.
+   * @returns merged host and client slash commands in usage-first order.
+   */
+  paletteCommands(sessionId: SessionId | undefined): readonly PaletteSlashCommand[] {
+    if (sessionId === undefined) return []
+    const session: ClientSessionContext = { sessionId }
+    this.directory.warm(sessionId)
+    const hostList = this.directory.snapshot(sessionId)
+    const rows: PaletteSlashCommand[] = []
+    const seen = new Set<string>()
+    for (const c of hostList) {
+      seen.add(c.name)
+      const face = builtinRowFace(c, this.t)
+      const decoration = this.live.decorations.get(c.name)
+      const decorated = decoration !== undefined && decoration.available(session)
+      const needsInput = !decorated && c.input !== undefined
+      rows.push({
+        name: c.name,
+        label: face?.label ?? `/${c.name}`,
+        ...(face?.description !== undefined
+          ? { description: face.description }
+          : c.description !== '' ? { description: c.description } : {}),
+        ...(typeof face?.icon === 'function' ? { icon: face.icon } : {}),
+        needsInput,
+        ...(needsInput ? { claimText: `/${claimToken(c, this.t)} ` } : {}),
+      })
+    }
+    for (const contribution of this.live.contributions.values()) {
+      if (!contribution.available(session) || seen.has(contribution.name)) continue
+      seen.add(contribution.name)
+      rows.push({
+        name: contribution.name,
+        label: contribution.label?.() ?? `/${contribution.name}`,
+        ...(contribution.description === undefined ? {} : { description: contribution.description() }),
+        ...(contribution.icon === undefined ? {} : { icon: contribution.icon }),
+        needsInput: false,
+      })
+    }
+    return rows
+  }
+
+  /**
+   * Execute or fill one slash command selected from the global Command Palette.
+   * @param sessionId - target active session identity.
+   * @param name - command name without the leading slash.
+   * @returns true when the command was dispatched or inserted into the composer.
+   */
+  invokeFromPalette(sessionId: SessionId | undefined, name: string): boolean {
+    if (sessionId === undefined) return false
+    const session: ClientSessionContext = { sessionId }
+    const token = `/${name}`
+    const contribution = this.live.contributions.get(name)
+    if (contribution !== undefined && contribution.available(session)) {
+      this.invoke(name, contribution.ui, session, { via: 'enter', token })
+      return true
+    }
+    const desc = this.directory.resolve(sessionId, name)
+    if (desc === undefined) return false
+    const decoration = this.live.decorations.get(desc.name)
+    if (decoration !== undefined && decoration.available(session)) {
+      this.invoke(desc.name, decoration.ui, session, { via: 'enter', token })
+      return true
+    }
+    if (desc.input !== undefined) {
+      const actx = this.scopeFor(sessionId)
+      const conversation = actx?.get('conversation')
+      if (actx === undefined || conversation === undefined) return false
+      const input = conversation.input.for(actx)
+      input.setDraft(`/${claimToken(desc, this.t)} `)
+      input.focus()
+      return true
+    }
+    this.runDetached(desc, session, `/${desc.name}`)
+    return true
+  }
+
+  private notifyCatalogListeners(): void {
+    for (const listener of [...this.catalogListeners]) listener()
   }
 
   /**

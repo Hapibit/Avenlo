@@ -466,6 +466,31 @@ export function buildShatterWebState(
   }
 }
 
+/** Minimal 2D canvas path context required to draw tapered shatter crack wedges. */
+export interface ShatterCrackCanvasContext {
+  beginPath(): void
+  moveTo(x: number, y: number): void
+  lineTo(x: number, y: number): void
+  closePath(): void
+  fill(): void
+}
+
+/** Minimal 2D canvas rendering context required to draw the shatter web effect. */
+export interface ShatterRenderCanvasContext extends ShatterCrackCanvasContext {
+  fillStyle: string | CanvasGradient | CanvasPattern
+  strokeStyle: string | CanvasGradient | CanvasPattern
+  lineWidth: number
+  lineJoin: CanvasLineJoin
+  save(): void
+  restore(): void
+  translate(x: number, y: number): void
+  rotate(angle: number): void
+  arc(x: number, y: number, radius: number, startAngle: number, endAngle: number): void
+  stroke(): void
+  createLinearGradient?(x0: number, y0: number, x1: number, y1: number): CanvasGradient
+  createRadialGradient?(x0: number, y0: number, r0: number, x1: number, y1: number, r1: number): CanvasGradient
+}
+
 /**
  * 将锯齿折线转换为从起始宽度平滑收窄至字面 0px 锐针尖端的闭合楔形多边形并填充绘制。
  * @param ctx 2D 渲染上下文。
@@ -477,7 +502,7 @@ export function buildShatterWebState(
  * @param mode `'to-tip'` 从起点渐细至 0px 尖端；`'both-ends'` 两端均收至 0px 锐尖。
  */
 export function drawTaperedCrackWedge(
-  ctx: CanvasRenderingContext2D,
+  ctx: ShatterCrackCanvasContext,
   pts: readonly Point2D[],
   cx: number,
   cy: number,
@@ -652,7 +677,7 @@ export function drawTaperedCrackWedge(
   ctx.fill()
 }
 
-function traceClosedPolygon(ctx: CanvasRenderingContext2D, verts: readonly Point2D[]): boolean {
+function traceClosedPolygon(ctx: ShatterCrackCanvasContext, verts: readonly Point2D[]): boolean {
   const first = verts[0]
   if (first === undefined || verts.length < 3) return false
   ctx.beginPath()
@@ -673,7 +698,7 @@ function traceClosedPolygon(ctx: CanvasRenderingContext2D, verts: readonly Point
  * @param webAlpha 整体不透明度（含自然淡出与哄好消散系数）。
  */
 export function renderShatterWeb(
-  ctx: CanvasRenderingContext2D,
+  ctx: ShatterRenderCanvasContext,
   state: ShatterWebState,
   elapsed: number,
   webAlpha: number,
@@ -835,13 +860,13 @@ export function renderShatterWeb(
 
 type AudioContextCtor = typeof AudioContext
 
+function isAudioContextCtor(value: unknown): value is AudioContextCtor {
+  return typeof value === 'function'
+}
+
 function resolveAudioContextCtor(view: Window): AudioContextCtor | undefined {
-  const win = view as unknown as {
-    readonly AudioContext?: AudioContextCtor
-    readonly webkitAudioContext?: AudioContextCtor
-  }
-  const candidate = win.AudioContext ?? win.webkitAudioContext
-  return typeof candidate === 'function' ? candidate : undefined
+  const candidate: unknown = Reflect.get(view, 'AudioContext') ?? Reflect.get(view, 'webkitAudioContext')
+  return isAudioContextCtor(candidate) ? candidate : undefined
 }
 
 /**

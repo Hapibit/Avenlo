@@ -20,10 +20,10 @@
   max-width: min(calc(var(--dsh-chat-content-width, 748px) * 0.702), 82%);
 }
 .bubble {
-  /* Avenlo: luminous berry-lavender pill bubble aligned with mist-white & deep-sea palettes. */
+  /* Avenlo: crisp mist-slate pill bubble harmonized with Porcelain Light & Obsidian Dark palettes. */
   max-width: 100%;
   background: var(--avenlo-gradient-bubble, var(--dsw-specific-bubble));
-  border: 0.5px solid rgba(232, 39, 123, 0.15);
+  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-business-primary) 18%, transparent);
   border-radius: var(--dsw-radius-xl);
   padding: 9px 16px;
   font-size: var(--dsh-content-font-size, 14px);
@@ -36,7 +36,7 @@
 }
 
 :global(body[data-ds-dark-theme]) .bubble {
-  border-color: rgba(247, 37, 133, 0.26);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 30%, transparent);
 }
 
 .referenceSummary {
@@ -299,9 +299,48 @@
   color: var(--dsw-alias-label-secondary);
 }
 
+.turnErrorMeta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .turnErrorCode {
   color: var(--dsw-alias-label-tertiary);
   font: var(--dsw-font-markdown-code-block-small);
+}
+
+.turnErrorRetry {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: var(--dsh-content-font-size-secondary, 13px);
+  line-height: 18px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.turnErrorRetry:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+  border-color: var(--dsw-alias-border-l3);
+}
+
+.turnErrorRetry:focus-visible {
+  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+
+.turnErrorRetry:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .maxTokensTitle {

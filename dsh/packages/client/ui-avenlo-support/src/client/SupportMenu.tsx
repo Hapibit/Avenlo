@@ -107,18 +107,22 @@ export function SupportMenu({
     setActiveModal(null)
   }
 
-  const openApiKeyOnboarding = (): void => {
+  const openModelSettings = (): void => {
     feedbackSession.current += 1
     setCopying(false)
     setMenuOpen(false)
     setActiveModal(null)
     trigger.current?.focus()
-    openOnboarding('deepseek-official')
+    openOnboarding('models')
   }
 
+  const hasFeedbackBody = feedbackDraft.trim().length > 0
+  const diagnosticsOnly = !hasFeedbackBody && includeDiagnostics
+
   const copyFeedback = async (): Promise<void> => {
-    if (copying) return
+    if (copying || (!hasFeedbackBody && !includeDiagnostics)) return
     const session = feedbackSession.current
+    const isDiagnosticsOnly = !hasFeedbackBody && includeDiagnostics
     const payload = buildFeedbackPayload(feedbackDraft, includeDiagnostics, t)
     setCopying(true)
     try {
@@ -131,7 +135,7 @@ export function SupportMenu({
       setCopying(false)
       setFeedbackDraft('')
       setActiveModal(null)
-      showToast(t('feedbackCopied'), 'success')
+      showToast(isDiagnosticsOnly ? t('feedbackDiagnosticsCopied') : t('feedbackCopied'), 'success')
     } catch {
       if (feedbackSession.current !== session) return
       setCopying(false)
@@ -232,7 +236,7 @@ export function SupportMenu({
               variant="outline"
               size="sm"
               className={css.inlineAction}
-              onClick={openApiKeyOnboarding}
+              onClick={openModelSettings}
             >
               {t('apiKey')}
             </Button>
@@ -264,10 +268,10 @@ export function SupportMenu({
             <Button variant="outline" onClick={closeModal}>{t('cancel')}</Button>
             <Button
               variant="primary"
-              disabled={copying || (!includeDiagnostics && feedbackDraft.trim() === '')}
+              disabled={copying || (!includeDiagnostics && !hasFeedbackBody)}
               onClick={() => { void copyFeedback() }}
             >
-              {t('feedbackCopy')}
+              {diagnosticsOnly ? t('feedbackCopyDiagnosticsOnly') : t('feedbackCopy')}
             </Button>
           </>
         )}

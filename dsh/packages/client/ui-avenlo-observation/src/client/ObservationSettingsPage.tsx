@@ -1,12 +1,34 @@
 /** Unified system settings section for computer control and live session permission revocation. */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type * as React from 'react'
-import type { ObservationSettingsView } from '@deepseek-ai/dsh-avenlo-observation/types'
+import type { AmbientActivityCategory, ObservationSettingsView } from '@deepseek-ai/dsh-avenlo-observation/types'
 import { Button, StateDot, Switch, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { InjectFace, PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
-import type { NS } from './locales.ts'
+import type { NS, ObservationUiKey } from './locales.ts'
 import css from './ObservationSettingsPage.module.css'
 import type { ObservationSettingsInjected } from './remote.ts'
+
+const AMBIENT_SCENE_KEYS: Readonly<Record<AmbientActivityCategory, ObservationUiKey>> = {
+  coding: 'settingsAmbientSceneCoding',
+  terminal: 'settingsAmbientSceneTerminal',
+  browser: 'settingsAmbientSceneBrowser',
+  video: 'settingsAmbientSceneVideo',
+  docs: 'settingsAmbientSceneDocs',
+  chat: 'settingsAmbientSceneChat',
+  meeting: 'settingsAmbientSceneMeeting',
+  game: 'settingsAmbientSceneGame',
+  idle: 'settingsAmbientSceneIdle',
+  blind: 'settingsAmbientSceneBlind',
+  dnd: 'settingsAmbientSceneDnd',
+  other: 'settingsAmbientSceneOther',
+}
+
+function parseAmbientCategory(raw: string | undefined): AmbientActivityCategory | undefined {
+  if (raw === undefined) return undefined
+  return Object.prototype.hasOwnProperty.call(AMBIENT_SCENE_KEYS, raw)
+    ? (raw as AmbientActivityCategory)
+    : undefined
+}
 
 /** Settings panel id registered under `settings.section`. */
 export const OBSERVATION_SETTINGS_SECTION_ID = 'avenlo-observation'
@@ -39,13 +61,14 @@ export function ObservationSettingsPage({
   getSettings,
   watchSettings,
   setControlEnabled,
+  setAmbientEnabled,
   revokeAllGlobal,
   subscribeReset,
 }: ObservationSettingsPageProps): React.JSX.Element {
   const [settings, setSettings] = useState<ObservationSettingsView | null>(null)
   const [loading, setLoading] = useState(true)
   const [loadFailed, setLoadFailed] = useState(false)
-  const [pendingOp, setPendingOp] = useState<'control' | 'revoke' | null>(null)
+  const [pendingOp, setPendingOp] = useState<'control' | 'ambient' | 'revoke' | null>(null)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const [revokeDone, setRevokeDone] = useState(false)
   const lifetimeRef = useRef<AbortController | null>(null)
@@ -113,6 +136,51 @@ export function ObservationSettingsPage({
       if (lifetimeRef.current === controller) {
         settingsGenerationRef.current += 1
         setSettings(updated)
+      }
+    } catch {
+      if (lifetimeRef.current === controller) {
+        setErrorMessage(t('settingsUpdateFailed'))
+        const requestGen = settingsGenerationRef.current
+        try {
+          const authoritative = await getSettings(controller.signal)
+          if (
+            lifetimeRef.current === controller
+            && requestGen === settingsGenerationRef.current
+          ) {
+            settingsGenerationRef.current += 1
+            setSettings(authoritative)
+          }
+        } catch {
+          // Retain the failure alert even when refreshing authoritative settings fails.
+        }
+      }
+    } finally {
+      if (lifetimeRef.current === controller) {
+        setPendingOp(null)
+      }
+    }
+  }
+
+  const handleToggleAmbient = async (nextEnabled: boolean): Promise<void> => {
+    const controller = lifetimeRef.current
+    if (setAmbientEnabled === undefined || pendingOp !== null || controller === null || controller.signal.aborted) return
+    setPendingOp('ambient')
+    setErrorMessage(null)
+    setRevokeDone(false)
+    try {
+      const updatedStatus = await setAmbientEnabled(nextEnabled, controller.signal)
+      if (lifetimeRef.current === controller) {
+        settingsGenerationRef.current += 1
+        setSettings((current) => {
+          if (current === null) return current
+          const nextCategory = parseAmbientCategory(updatedStatus.ambientCategory) ?? current.ambientCategory
+          return {
+            ...current,
+            ambientEnabled: updatedStatus.ambientEnabled ?? nextEnabled,
+            ambientCategory: nextCategory,
+            ambientPaused: updatedStatus.ambientPaused ?? !nextEnabled,
+          }
+        })
       }
     } catch {
       if (lifetimeRef.current === controller) {
@@ -229,6 +297,46 @@ export function ObservationSettingsPage({
                 <li>{t('settingsControlGuard3')}</li>
               </ul>
             </details>
+          </div>
+
+          <div className={css.settingRow} data-avenlo-settings-card="ambient">
+            <div className={css.rowHeader}>
+              <div className={css.rowMain}>
+                <div className={css.titleGroup}>
+                  <h3>{t('settingsAmbientTitle')}</h3>
+                  <Tag tone={!settings.ambientEnabled ? 'neutral' : settings.ambientPaused ? 'warning' : 'success'}>
+                    <span className={css.badgeInner}>
+                      <StateDot state={!settings.ambientEnabled ? 'idle' : settings.ambientPaused ? 'warning' : 'done'} />
+                      <span>
+                        {!settings.ambientEnabled
+                          ? t('settingsAmbientBadgeOff')
+                          : settings.ambientPaused
+                            ? t('settingsAmbientBadgePaused')
+                            : t('settingsAmbientBadgeOn')}
+                      </span>
+                    </span>
+                  </Tag>
+                </div>
+                <p className={css.description}>{t('settingsAmbientDesc')}</p>
+                {settings.ambientEnabled && (
+                  <p className={css.ambientStatusLine} data-avenlo-ambient-status="">
+                    {settings.ambientPaused
+                      ? t('settingsAmbientPausedHint')
+                      : t('settingsAmbientCurrentScene', {
+                          scene: t(AMBIENT_SCENE_KEYS[settings.ambientCategory] ?? 'settingsAmbientSceneOther'),
+                        })}
+                  </p>
+                )}
+              </div>
+              <div className={css.rowAction}>
+                <Switch
+                  checked={settings.ambientEnabled}
+                  label={t('settingsAmbientSwitchLabel')}
+                  disabled={loading || pendingOp !== null || setAmbientEnabled === undefined}
+                  onChange={(next) => { void handleToggleAmbient(next) }}
+                />
+              </div>
+            </div>
           </div>
 
           <div className={css.settingRowInline} data-avenlo-settings-card="overview">

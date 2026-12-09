@@ -64,6 +64,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 5px;
   min-height: 28px;
   padding: 0 9px;
   border-radius: var(--dsw-radius-sm);
@@ -102,6 +103,12 @@
 .iconActionBtn[aria-expanded='true'] {
   background: var(--dsw-alias-interactive-bg-hover);
   color: var(--dsw-alias-label-primary);
+}
+
+.actionBtnConfirm {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 42%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 9%, transparent);
+  color: var(--dsw-alias-state-error-primary);
 }
 
 .actionBtn:focus-visible,

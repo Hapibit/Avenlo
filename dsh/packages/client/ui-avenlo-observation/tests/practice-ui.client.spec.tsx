@@ -57,7 +57,12 @@ it('shows the authoritative notice and aborts the outgoing confirmation when the
     expect(host.contains(firstDialog)).toBe(false)
     expect(firstDialog.getAttribute('aria-label')).toBe(zh.practiceActive)
     expect(firstDialog.textContent).toContain('src/core/**')
-    await act(async () => { firstDialog.querySelector<HTMLButtonElement>('button')?.click() })
+    const releaseBtn = firstDialog.querySelector<HTMLButtonElement>('button')
+    expect(releaseBtn?.textContent).toBe(zh.practiceRelease)
+    await act(async () => { releaseBtn?.click() })
+    expect(clear).not.toHaveBeenCalled()
+    expect(releaseBtn?.textContent).toBe(zh.practiceReleaseConfirm)
+    await act(async () => { releaseBtn?.click() })
     expect(clear).toHaveBeenCalledWith(first, updatedAt, expect.any(AbortSignal))
     expect(firstDialog.querySelector('button')?.disabled).toBe(true)
     await act(async () => { render(second) })
@@ -291,6 +296,8 @@ it('exposes trigger dialog ARIA attributes, supports non-IME Enter for inline al
 
     const releaseBtn = dialog.querySelector<HTMLButtonElement>('button')!
     await act(async () => { releaseBtn.click() })
+    expect(releaseBtn.textContent).toBe(zh.practiceReleaseConfirm)
+    await act(async () => { releaseBtn.click() })
     const alertEl = dialog.querySelector<HTMLElement>('[role="alert"]')
     expect(alertEl?.textContent).toBe(zh.practiceReleaseUnconfirmed)
     expect(alertEl?.className).toBeTruthy()
@@ -305,5 +312,106 @@ it('exposes trigger dialog ARIA attributes, supports non-IME Enter for inline al
   } finally {
     await act(async () => { root.unmount() })
     host.remove()
+  }
+})
+
+it('uses friendly copy, accessible close/trigger labels, and auto-resets unconfirmed release state', async () => {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  vi.useFakeTimers()
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const sessionId = SessionId('practice-a11y-copy')
+  const updatedAt = '2026-11-19T00:00:05.000Z'
+  let active = false
+  const watch = async function* (_id: string, signal: AbortSignal): AsyncIterable<PracticeUiStatus> {
+    yield active
+      ? { active: true, protectedGlobs: ['src/**'], updatedAt }
+      : { active: false, protectedGlobs: [], updatedAt: null }
+    if (!signal.aborted) {
+      await new Promise<void>((resolve) => {
+        signal.addEventListener('abort', () => { resolve() }, { once: true })
+      })
+    }
+  }
+  const clear = vi.fn(async (): Promise<PracticeUiStatus> => ({ active: false, protectedGlobs: [], updatedAt: null }))
+  const messages = new Map<string, string>(Object.entries(zh))
+  const t = (key: string) => messages.get(key) ?? key
+  const render = () => {
+    root.render(
+      <PracticeCapsule
+        sessionId={sessionId}
+        t={t}
+        watch={watch}
+        protect={vi.fn(async () => ({ active: true, protectedGlobs: ['src/**'], updatedAt }))}
+        clear={clear}
+        subscribeReset={() => () => {}}
+        useDirectoryFlow={<T,>(select: (occupied: boolean) => T): T => select(false)}
+        renderSlot={() => null}
+      />,
+    )
+  }
+  try {
+    await act(async () => { render() })
+    const summary = host.querySelector<HTMLElement>('summary')!
+    expect(summary.getAttribute('aria-label')).toBe(zh.practiceEnable)
+    expect(summary.getAttribute('title')).toBe(zh.practiceTriggerTitleIdle)
+
+    const details = host.querySelector<HTMLDetailsElement>('[data-avenlo-practice-capsule]')!
+    await act(async () => {
+      details.open = true
+      fireEvent(details, new Event('toggle'))
+    })
+    const idleDialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!
+    expect(idleDialog.textContent).toContain('保护全部文件')
+    expect(idleDialog.textContent).toContain('保护源码目录（src）')
+    expect(idleDialog.textContent).toContain('路径匹配规则')
+    expect(idleDialog.textContent).not.toContain('glob 通配符')
+    expect(idleDialog.textContent).not.toContain('锁定工作区全部文件')
+    const closeBtn = idleDialog.querySelector<HTMLButtonElement>(`button[aria-label="${zh.practiceClose}"]`)
+    expect(closeBtn).not.toBeNull()
+    expect(closeBtn?.getAttribute('title')).toBe(zh.practiceClose)
+    expect(idleDialog.querySelector(`button[aria-label="${zh.practiceCancel}"]`)).toBeNull()
+
+    // Switch to active session to verify active trigger title and 4s auto-revert on release confirm
+    active = true
+    await act(async () => {
+      root.render(
+        <PracticeCapsule
+          sessionId={SessionId('practice-a11y-active')}
+          t={t}
+          watch={watch}
+          protect={vi.fn(async () => ({ active: true, protectedGlobs: ['src/**'], updatedAt }))}
+          clear={clear}
+          subscribeReset={() => () => {}}
+          useDirectoryFlow={<T,>(select: (occupied: boolean) => T): T => select(false)}
+          renderSlot={() => null}
+        />,
+      )
+    })
+    const activeSummary = host.querySelector<HTMLElement>('summary')!
+    expect(activeSummary.getAttribute('aria-label')).toBe(zh.practiceActive)
+    expect(activeSummary.getAttribute('title')).toBe(zh.practiceTriggerTitleActive)
+
+    const activeDetails = host.querySelector<HTMLDetailsElement>('[data-avenlo-practice-capsule]')!
+    await act(async () => {
+      activeDetails.open = true
+      fireEvent(activeDetails, new Event('toggle'))
+    })
+    const activeDialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!
+    const releaseBtn = activeDialog.querySelector<HTMLButtonElement>('button')!
+    expect(releaseBtn.textContent).toBe('解除保护')
+    await act(async () => { releaseBtn.click() })
+    expect(releaseBtn.textContent).toBe('确认解除')
+    expect(releaseBtn.getAttribute('data-confirming')).toBe('true')
+    expect(clear).not.toHaveBeenCalled()
+
+    await act(async () => { vi.advanceTimersByTime(4100) })
+    expect(releaseBtn.textContent).toBe('解除保护')
+    expect(releaseBtn.getAttribute('data-confirming')).toBeNull()
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+    vi.useRealTimers()
   }
 })

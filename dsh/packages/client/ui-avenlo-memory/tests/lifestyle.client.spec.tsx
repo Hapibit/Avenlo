@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import type { BodyAction, BodyOverview, BodyUpdate, CompanionAmbientNow, LifeCommand, LifeOverview } from '@deepseek-ai/dsh-avenlo-companion/types'
 import { CompanionLifestyle } from '../src/client/CompanionLifestyle.tsx'
 import { LifestylePanels, type LifestylePanelsProps } from '../src/client/LifestylePanels.tsx'
-import { physicalNeedTone, stressTone } from '../src/client/lifestyle-helpers.ts'
+import { physicalVitalTone, stressTone } from '../src/client/lifestyle-helpers.ts'
 import { lifeEn, lifeZh } from '../src/client/lifestyle-locales.ts'
 import { zh, type MemoryKey } from '../src/client/locales.ts'
 import type { CompanionBodyActionOutcome } from '../src/client/types.ts'
@@ -40,14 +40,17 @@ it('shows core body state immediately and collapses neurotransmitters and prompt
   const props = fixture('body')
   const view = render(<LifestylePanels {...props} />)
   expect(screen.getByRole('region', { name: lifeZh.lifeBodyCardTitle })).toBeTruthy()
-  expect(screen.getByRole('meter', { name: '精力' }).getAttribute('aria-valuenow')).toBe('65')
-  expect(screen.getByRole('meter', { name: '饥饿' }).getAttribute('aria-valuenow')).toBe('75')
+  expect(screen.getByRole('meter', { name: lifeZh.lifeEnergy }).getAttribute('aria-valuenow')).toBe('65')
+  expect(screen.getByRole('meter', { name: lifeZh.lifeHunger }).getAttribute('aria-valuenow')).toBe('25')
+  expect(screen.getByRole('meter', { name: lifeZh.lifeSleepiness }).getAttribute('aria-valuenow')).toBe('80')
   expect(view.container.querySelectorAll('details')).toHaveLength(0)
 
   const metricsTrigger = screen.getByRole('button', { name: new RegExp(lifeZh.lifeViewMetrics) })
   const notesTrigger = screen.getByRole('button', { name: new RegExp(lifeZh.lifeMoreNotes) })
+  const cycleTrigger = screen.getByRole('button', { name: /生理周期设定/ })
   expect(metricsTrigger.getAttribute('aria-expanded')).toBe('false')
   expect(notesTrigger.getAttribute('aria-expanded')).toBe('false')
+  expect(cycleTrigger.getAttribute('aria-expanded')).toBe('false')
   expect(screen.queryByRole('meter', { name: '多巴胺' })).toBeNull()
   expect(screen.queryByRole('textbox', { name: lifeZh.lifeAlwaysPrompt })).toBeNull()
 
@@ -61,6 +64,8 @@ it('shows core body state immediately and collapses neurotransmitters and prompt
   fireEvent.click(notesTrigger)
   expect(notesTrigger.getAttribute('aria-expanded')).toBe('true')
   expect(screen.getByRole('textbox', { name: lifeZh.lifeAlwaysPrompt })).toBeTruthy()
+  fireEvent.click(cycleTrigger)
+  expect(cycleTrigger.getAttribute('aria-expanded')).toBe('true')
   expect(screen.getByText('预测（虚线）')).toBeTruthy()
   expect(view.container.textContent).not.toMatch(/她|主人|大肥鱼|状态注入|派生量/u)
 })
@@ -71,7 +76,7 @@ it('offers animated optional cycle setup without inventing a cycle or requiring 
     forecast: null, hormones: null, calendar: body.calendar.map(cell => ({ ...cell, day: null, phase: null, predicted: false })) }
   const view = render(<LifestylePanels {...props} body={noCycle} />)
   expect(view.container.querySelectorAll('details')).toHaveLength(0)
-  const trigger = screen.getByRole('button', { name: /设置可选周期/ })
+  const trigger = screen.getByRole('button', { name: /生理周期设定/ })
   expect(trigger.getAttribute('aria-expanded')).toBe('false')
   expect(screen.getByRole('button', { name: '哄一哄' })).toHaveProperty('disabled', false)
   fireEvent.click(trigger)
@@ -86,12 +91,12 @@ it('keeps animated cycle setup disclosure open across a month replacement', () =
   const props = fixture('body')
   const noCycle: BodyOverview = { ...body, config: { ...body.config, cycleStart: '' }, phase: null, forecast: null, hormones: null }
   const view = render(<LifestylePanels {...props} body={noCycle} />)
-  const trigger = screen.getByRole('button', { name: /设置可选周期/ })
+  const trigger = screen.getByRole('button', { name: /生理周期设定/ })
   fireEvent.click(trigger)
   expect(trigger.getAttribute('aria-expanded')).toBe('true')
   view.rerender(<LifestylePanels {...props} loading ready={false} body={undefined} />)
   view.rerender(<LifestylePanels {...props} body={{ ...noCycle, month: '2026-10' }} />)
-  expect(screen.getByRole('button', { name: /设置可选周期/ }).getAttribute('aria-expanded')).toBe('true')
+  expect(screen.getByRole('button', { name: /生理周期设定/ }).getAttribute('aria-expanded')).toBe('true')
 })
 
 it.each(['body', 'life', 'schedule'] as const)('omits all generation controls and Session prompts when no generator is supplied: %s', (tab) => {
@@ -145,10 +150,11 @@ it('shows simulated physiology and the selected cycle month; edits and actions r
   expect(screen.queryByText(/按模拟周期曲线估算/)).toBeNull()
   expect(screen.queryByText(/可选：用于模拟生理节律/)).toBeNull()
   expect(screen.queryByText(/调整搭子对你的亲近程度/)).toBeNull()
-  expect(screen.getByRole('meter', { name: '饥饿' }).getAttribute('aria-valuenow')).toBe('75')
+  expect(screen.getByRole('meter', { name: lifeZh.lifeHunger }).getAttribute('aria-valuenow')).toBe('25')
   fireEvent.click(screen.getByRole('button', { name: new RegExp(lifeZh.lifeViewMetrics) }))
   expect(screen.getByRole('meter', { name: '多巴胺' }).getAttribute('aria-valuenow')).toBe('40')
   expect(screen.getByText('36.6°C')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: /生理周期设定/ }))
   expect(screen.getByText('预测（虚线）')).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: '上一月' }))
   expect(props.onMonthChange).toHaveBeenCalledWith('2026-10')
@@ -251,7 +257,7 @@ it('shows today, tomorrow and recent plans, and saves routine settings without f
   fireEvent.change(screen.getByRole('textbox', { name: '当前作息说明' }), { target: { value: '今天醒得早' } })
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存作息' })) })
   expect(props.onLife).toHaveBeenLastCalledWith({ kind: 'schedule', wakeHour: 8, sleepHour: 1, note: '今天醒得早' }, expect.any(AbortSignal))
-  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '让搭子想一想' })) })
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: lifeZh.lifeThink })) })
   expect(props.onGenerate).toHaveBeenLastCalledWith('schedule', expect.any(String), expect.any(AbortSignal))
   expect(screen.getByRole('status').textContent).toContain('已在后台静默构思并保存')
 })
@@ -331,13 +337,13 @@ it('retains midnight as 24:00 when editing a plan and refuses an empty plan', as
   const props = { ...fixture('schedule'), readDayPlan, life: { ...life, today: current } }
   render(<LifestylePanels {...props} />)
   fireEvent.change(screen.getByLabelText('选择日程日期'), { target: { value: '2026-11-13' } })
-  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '手动编辑日程' })) })
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: lifeZh.lifeEditSelectedPlan })) })
   expect(screen.getByRole('textbox', { name: '结束时间 2' })).toHaveProperty('value', '24:00')
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存日程' })) })
   const finalItems: unknown = expect.arrayContaining([expect.objectContaining({ end: '24:00' })])
   expect(props.onLife).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'dayplan', items: finalItems }), expect.any(AbortSignal))
   fireEvent.change(screen.getByLabelText('选择日程日期'), { target: { value: '2026-11-01' } })
-  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '手动编辑日程' })) })
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: lifeZh.lifeEditSelectedPlan })) })
   expect(screen.getByRole('button', { name: '保存日程' })).toHaveProperty('disabled', true)
 })
 
@@ -346,7 +352,7 @@ it('accepts a valid segment even when a manual plan has no title', async () => {
   render(<LifestylePanels {...props} />)
   const editor = within(screen.getByRole('region', { name: '手动编辑日程' }))
   fireEvent.change(editor.getByLabelText('选择日程日期'), { target: { value: '2026-11-01' } })
-  await act(async () => { fireEvent.click(editor.getByRole('button', { name: '手动编辑日程' })) })
+  await act(async () => { fireEvent.click(editor.getByRole('button', { name: lifeZh.lifeEditSelectedPlan })) })
   fireEvent.click(editor.getByRole('button', { name: '添加时段' }))
   fireEvent.change(editor.getByRole('textbox', { name: '开始时间 1' }), { target: { value: '09:00' } })
   fireEvent.change(editor.getByRole('textbox', { name: '结束时间 1' }), { target: { value: '10:00' } })
@@ -379,7 +385,7 @@ it('reads the full future plan before opening an editor and submits that exact b
   const props = fixture('schedule')
   render(<LifestylePanels {...props} readDayPlan={readDayPlan} />)
   fireEvent.change(screen.getByLabelText('选择日程日期'), { target: { value: baseline.date } })
-  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '手动编辑日程' })) })
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: lifeZh.lifeEditSelectedPlan })) })
   expect(readDayPlan).toHaveBeenCalledWith(baseline.date, expect.any(AbortSignal))
   expect(screen.getByRole('textbox', { name: '日程标题' })).toHaveProperty('value', baseline.title)
   fireEvent.change(screen.getByRole('textbox', { name: '日程标题' }), { target: { value: '编辑后的计划' } })
@@ -520,11 +526,12 @@ it('sanitizes legacy persisted 模拟周期 note prose and removes visible 模�
 })
 
 it('applies unified 3-family semantic meter tones, honest 0-value empty track, and alert value highlights', () => {
-  expect(physicalNeedTone(34)).toBe('slate')
-  expect(physicalNeedTone(45)).toBe('amber')
-  expect(physicalNeedTone(64)).toBe('amber')
-  expect(physicalNeedTone(70)).toBe('amber')
-  expect(physicalNeedTone(71)).toBe('rose')
+  expect(physicalVitalTone(22)).toBe('rose')
+  expect(physicalVitalTone(29)).toBe('rose')
+  expect(physicalVitalTone(30)).toBe('amber')
+  expect(physicalVitalTone(55)).toBe('amber')
+  expect(physicalVitalTone(56)).toBe('green')
+  expect(physicalVitalTone(66)).toBe('green')
 
   expect(stressTone(4)).toBe('slate')
   expect(stressTone(39)).toBe('slate')
@@ -539,7 +546,7 @@ it('applies unified 3-family semantic meter tones, honest 0-value empty track, a
       body={{
         ...body,
         derived: [
-          { key: 'energy', label: '精力', value: 0 },
+          { key: 'energy', label: '活力', value: 0 },
           { key: 'valence', label: '愉悦度', value: 60 },
           { key: 'clinginess', label: '亲近感', value: 52 },
           { key: 'irritability', label: '烦躁', value: 4 },
@@ -556,47 +563,47 @@ it('applies unified 3-family semantic meter tones, honest 0-value empty track, a
   const meterToneOf = (name: string): string | null =>
     meterRowOf(name).getAttribute('data-tone')
 
-  expect(meterToneOf('精力')).toBe('rose')
+  expect(meterToneOf('活力')).toBe('rose')
   expect(meterToneOf('愉悦度')).toBe('pink')
   expect(meterToneOf('亲近感')).toBe('pink')
   expect(meterToneOf('烦躁')).toBe('slate')
   expect(meterToneOf('孤独感')).toBe('slate')
   expect(meterToneOf('掌控感')).toBe('violet')
-  expect(meterToneOf('饥饿')).toBe('slate')
-  expect(meterToneOf('口渴')).toBe('amber')
-  expect(meterToneOf('困倦')).toBe('rose')
+  expect(meterToneOf('饱腹度')).toBe('green')
+  expect(meterToneOf('水分')).toBe('amber')
+  expect(meterToneOf('精力')).toBe('rose')
 
-  const energyMeter = screen.getByRole('meter', { name: '精力' })
+  const energyMeter = screen.getByRole('meter', { name: '活力' })
   const energyTrack = energyMeter.parentElement!
   const energyFill = energyTrack.querySelector('span[aria-hidden="true"]') as HTMLElement
   expect(energyTrack.getAttribute('data-depleted')).toBeNull()
   expect(energyFill.getAttribute('data-depleted')).toBeNull()
   expect(energyFill.getAttribute('data-nonzero')).toBeNull()
   expect(energyFill.style.transform).toBe('scaleX(0)')
-  expect(meterRowOf('精力').querySelector('[data-alert="true"]')?.textContent).toBe('0')
+  expect(meterRowOf('活力').querySelector('[data-alert="true"]')?.textContent).toBe('0')
 
   const irritabilityFill = screen.getByRole('meter', { name: '烦躁' }).parentElement?.querySelector('span[aria-hidden="true"]') as HTMLElement
   expect(irritabilityFill.getAttribute('data-nonzero')).toBe('true')
   expect(irritabilityFill.style.transform).toBe('scaleX(0.04)')
   expect(meterRowOf('烦躁').querySelector('[data-alert="true"]')).toBeNull()
-  expect(meterRowOf('困倦').querySelector('[data-alert="true"]')?.textContent).toBe('78')
+  expect(meterRowOf('精力').querySelector('[data-alert="true"]')?.textContent).toBe('22')
 
-  // Mid energy (30) switches to amber, clears alert, and marks fill nonzero; high irritability alerts
+  // Mid vitality (30) switches to amber, clears alert, and marks fill nonzero; high irritability alerts
   view.rerender(
     <LifestylePanels
       {...props}
       body={{
         ...body,
         derived: [
-          { key: 'energy', label: '精力', value: 30 },
+          { key: 'energy', label: '活力', value: 30 },
           { key: 'irritability', label: '烦躁', value: 78 },
         ],
       }}
     />,
   )
-  expect(meterToneOf('精力')).toBe('amber')
-  expect(meterRowOf('精力').querySelector('[data-alert="true"]')).toBeNull()
-  expect(screen.getByRole('meter', { name: '精力' }).parentElement?.querySelector('span[aria-hidden="true"]')?.getAttribute('data-nonzero')).toBe('true')
+  expect(meterToneOf('活力')).toBe('amber')
+  expect(meterRowOf('活力').querySelector('[data-alert="true"]')).toBeNull()
+  expect(screen.getByRole('meter', { name: '活力' }).parentElement?.querySelector('span[aria-hidden="true"]')?.getAttribute('data-nonzero')).toBe('true')
   expect(meterToneOf('烦躁')).toBe('rose')
   expect(meterRowOf('烦躁').querySelector('[data-alert="true"]')?.textContent).toBe('78')
 })

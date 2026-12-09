@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 /** The settings form frame: what it says in each state, and that leaving it discards. */
 
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { SettingsForm } from '../src/settings-form/SettingsForm.tsx'
 import type { SettingsFormShell } from '../src/settings-form/form-model.ts'
@@ -79,4 +79,95 @@ it('discards when it leaves the page, calling the latest discard it was given', 
 
   expect(first).not.toHaveBeenCalled()
   expect(second).toHaveBeenCalledOnce()
+})
+
+it('shows a brief saved notice after a save succeeds and auto-dismisses it', () => {
+  vi.useFakeTimers()
+  try {
+    const onSave = vi.fn()
+    const { rerender } = render(
+      <SettingsForm labels={labels} state={{ ...settled, dirty: true }} onSave={onSave} onDiscard={vi.fn()}>
+        <input aria-label="Field" />
+      </SettingsForm>,
+    )
+    fireEvent.click(screen.getByRole('button', { name: labels.save }))
+    rerender(
+      <SettingsForm labels={labels} state={{ ...settled, dirty: true, saving: true }} onSave={onSave} onDiscard={vi.fn()}>
+        <input aria-label="Field" />
+      </SettingsForm>,
+    )
+    expect(screen.queryByRole('status')).toBeNull()
+
+    rerender(
+      <SettingsForm labels={labels} state={settled} onSave={onSave} onDiscard={vi.fn()}>
+        <input aria-label="Field" />
+      </SettingsForm>,
+    )
+    expect(screen.getByRole('status').textContent).toBe('Saved')
+
+    act(() => { vi.advanceTimersByTime(2800) })
+    expect(screen.queryByRole('status')).toBeNull()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('uses Chinese fallback or custom saved copy, hides on next edit, and does not show on failed saves', () => {
+  vi.useFakeTimers()
+  try {
+    const zhLabels = {
+      unavailable: '未加载',
+      readOnly: '只读',
+      saveFailed: '保存失败',
+      save: '保存',
+      saving: '保存中…',
+    }
+    const { rerender } = render(
+      <SettingsForm labels={zhLabels} state={{ ...settled, dirty: true, saving: true }} onSave={vi.fn()} onDiscard={vi.fn()}>
+        <input aria-label="Field" />
+      </SettingsForm>,
+    )
+    rerender(
+      <SettingsForm labels={zhLabels} state={settled} onSave={vi.fn()} onDiscard={vi.fn()}>
+        <input aria-label="Field" />
+      </SettingsForm>,
+    )
+    expect(screen.getByRole('status').textContent).toBe('已保存')
+
+    // Editing again clears the saved notice immediately.
+    rerender(
+      <SettingsForm labels={zhLabels} state={{ ...settled, dirty: true }} onSave={vi.fn()} onDiscard={vi.fn()}>
+        <input aria-label="Field" />
+      </SettingsForm>,
+    )
+    expect(screen.queryByRole('status')).toBeNull()
+
+    // A failed save shows saveFailed rather than saved.
+    rerender(
+      <SettingsForm labels={{ ...labels, saved: 'All changes saved' }} state={{ ...settled, dirty: true, saving: true }} onSave={vi.fn()} onDiscard={vi.fn()}>
+        <input aria-label="Field" />
+      </SettingsForm>,
+    )
+    rerender(
+      <SettingsForm labels={{ ...labels, saved: 'All changes saved' }} state={{ ...settled, dirty: true, failed: true }} onSave={vi.fn()} onDiscard={vi.fn()}>
+        <input aria-label="Field" />
+      </SettingsForm>,
+    )
+    expect(screen.getByRole('status').textContent).toBe(labels.saveFailed)
+
+    // Custom labels.saved overrides the default copy.
+    rerender(
+      <SettingsForm labels={{ ...labels, saved: 'All changes saved' }} state={{ ...settled, dirty: true, saving: true }} onSave={vi.fn()} onDiscard={vi.fn()}>
+        <input aria-label="Field" />
+      </SettingsForm>,
+    )
+    rerender(
+      <SettingsForm labels={{ ...labels, saved: 'All changes saved' }} state={settled} onSave={vi.fn()} onDiscard={vi.fn()}>
+        <input aria-label="Field" />
+      </SettingsForm>,
+    )
+    expect(screen.getByRole('status').textContent).toBe('All changes saved')
+  } finally {
+    vi.useRealTimers()
+  }
 })

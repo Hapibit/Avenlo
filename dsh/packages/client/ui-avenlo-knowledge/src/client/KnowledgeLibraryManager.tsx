@@ -208,17 +208,20 @@ export function KnowledgeLibraryManager({
     })
   }
 
+  const displayLibraryName = (name: string): string =>
+    name === 'default-workspace' ? t('libraryDefaultName') : name
+
   const attachedIds = new Set(binding?.attachedLibraryIds ?? [])
   const defaultSelectOptions: readonly KnowledgeSelectOption[] = (binding?.attachedLibraryIds ?? [])
     .map((id) => {
       const lib = catalog.find(item => item.id === id)
-      return lib === undefined ? null : { value: lib.id, label: lib.name }
+      return lib === undefined ? null : { value: lib.id, label: displayLibraryName(lib.name) }
     })
     .filter((item): item is KnowledgeSelectOption => item !== null)
 
   const manageOptions: readonly KnowledgeSelectOption[] = catalog.map(lib => ({
     value: lib.id,
-    label: `${lib.name} (${t('libraryBadgeFiles', { files: lib.indexedFileCount, chunks: lib.totalChunks })})`,
+    label: `${displayLibraryName(lib.name)} (${t('libraryBadgeFiles', { files: lib.indexedFileCount, chunks: lib.totalChunks })})`,
   }))
   const inspected = catalog.find(item => item.id === selectedLibraryId) ?? null
 
@@ -228,7 +231,7 @@ export function KnowledgeLibraryManager({
         <div className={css.libraryBlock}>
           <h3>{t('libraryAttachedTitle')}</h3>
           {catalog.length === 0 && !loading ? (
-            <p className={css.hint}>{t('libraryNoneAttached')}</p>
+            <p className={css.hint}>{t('libraryEmptyShelf')}</p>
           ) : (
             <ul className={css.libraryBindList}>
               {catalog.map(lib => (
@@ -242,7 +245,7 @@ export function KnowledgeLibraryManager({
                       onChange={(event) => { handleToggleAttach(lib.id, event.currentTarget.checked) }}
                     />
                     <span className={css.libraryBindMeta}>
-                      <span>{lib.name}</span>
+                      <span>{displayLibraryName(lib.name)}</span>
                       <span className={css.hint}>{t('libraryBadgeFiles', { files: lib.indexedFileCount, chunks: lib.totalChunks })}</span>
                     </span>
                   </label>
@@ -406,7 +409,13 @@ export function KnowledgeLibraryManager({
                   }
                 }}
               />
-              <Button variant="outline" size="sm" disabled={busy || newName.trim() === ''} onClick={handleCreate}>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={busy || newName.trim() === ''}
+                title={!busy && newName.trim() === '' ? t('libraryCreateDisabledHint') : undefined}
+                onClick={handleCreate}
+              >
                 {t('libraryCreateButton')}
               </Button>
             </div>

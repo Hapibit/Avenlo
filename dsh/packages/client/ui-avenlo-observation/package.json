@@ -1,6 +1,6 @@
 {
   "name": "@deepseek-ai/dsh-client-ui-avenlo-observation",
-  "description": "Avenlo computer observation privacy indicator capsule and one-click revocation control in the session header",
+  "description": "Avenlo computer observation header capsule, unified observation/ambient settings page, and session practice boundary capsule",
   "version": "0.2.1-rc.5",
   "type": "module",
   "main": "lib/index.js",
@@ -28,8 +28,8 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/deepseek-ai/deepseek-harness.git",
-    "directory": "packages/client/ui-avenlo-observation"
+    "url": "git+https://github.com/Hapibit/Avenlo.git",
+    "directory": "dsh/packages/client/ui-avenlo-observation"
   },
   "dsh": {
     "client": {

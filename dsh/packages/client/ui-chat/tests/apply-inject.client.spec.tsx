@@ -234,6 +234,19 @@ describe('Chat inject API', () => {
         sessionId: ROOT, atSeq: 18, increaseTitle: true, onCreated: expect.any(Function) as (childId: SessionId) => void,
       })
     })
+
+    const promptSpy = vi.spyOn(b.session, 'prompt').mockResolvedValueOnce({ ok: true, value: { accepted: true } } as never)
+    await expect(injected.resendPrompt?.('  retry this turn  ')).resolves.toBe(true)
+    expect(promptSpy).toHaveBeenCalledExactlyOnceWith([{ type: 'text', text: 'retry this turn' }], 'queue')
+    await expect(injected.resendPrompt?.('   ')).resolves.toBe(false)
+
+    const sessionInput = b.runtime.ctx.conversation.input.for(b.rootReference.binding.ctx)
+    const setDraftSpy = vi.spyOn(sessionInput, 'setDraft')
+    const focusSpy = vi.spyOn(sessionInput, 'focus')
+    expect(injected.editPrompt?.('edit me')).toBe(true)
+    expect(setDraftSpy).toHaveBeenCalledExactlyOnceWith('edit me')
+    expect(focusSpy).toHaveBeenCalledOnce()
+
     await b.runtime.dispose()
   })
 

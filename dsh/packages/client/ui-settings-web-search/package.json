@@ -1,6 +1,6 @@
 {
   "name": "@deepseek-ai/dsh-client-ui-settings-web-search",
-  "description": "Settings page of the DeepSeek web-search provider on the dsh web client's Plugins page: its API key, endpoint, and per-request search budget",
+  "description": "Settings page of the Avenlo web-search provider on the Plugins page: Search and Fetch API switch, API key, endpoint, and per-search limit",
   "version": "0.2.1-rc.5",
   "publishConfig": {
     "access": "public"

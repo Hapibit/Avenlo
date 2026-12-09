@@ -3,6 +3,7 @@ import type { PetDesktopEvent, PetFeedingTreat } from '@deepseek-ai/dsh-avenlo-p
 import type { PetActionMeta } from '@deepseek-ai/dsh-avenlo-pet/types'
 import { selectFeedingActionsForTreat } from './schedule.ts'
 import { randomUUID } from './uuid.ts'
+import { createPetActionPicker } from './web-pet-action-picker.ts'
 import { formatFriendlyNotice, type PetCopy, type PetDesktopNotice } from './web-pet-carrier-bubble.ts'
 import { hasMultiTreatCatalog } from './web-pet-reactions.ts'
 
@@ -37,7 +38,8 @@ export interface WebPetPanelHost {
   emitWithOwner(event: PetDesktopEvent): void
   toggleSleep(): void
   feedTreat(treat: PetFeedingTreat): void
-  playRandomAction(): void
+  playRandomAction(): string | undefined
+  playNamedAction(actionName: string): boolean
   resetPosition?: () => void
   toggleClickSound?: () => void
   onStartCall(): void
@@ -51,6 +53,7 @@ export interface WebPetPanelController {
   readonly callBar: HTMLDivElement
   readonly chatBar: HTMLFormElement
   readonly menu: HTMLDivElement
+  readonly actionPicker: HTMLDivElement
   isCallOpen(): boolean
   isCallMuted(): boolean
   openDock(): void
@@ -104,6 +107,7 @@ export function createPetPanelController(host: WebPetPanelHost): WebPetPanelCont
   }
   const menuChatBtn = makeMenuItem('chat', copy.webMenuChat)
   const menuFeedBtn = makeMenuItem('feed', copy.webMenuFeed)
+  const menuActionsBtn = makeMenuItem('actions', copy.webMenuActions)
   const menuSleepBtn = makeMenuItem('sleep', copy.webSleep)
   const menuSep = document.createElement('div')
   menuSep.className = 'avenlo-web-pet-menu-sep'
@@ -111,7 +115,7 @@ export function createPetPanelController(host: WebPetPanelHost): WebPetPanelCont
   const menuResetPosBtn = makeMenuItem('reset-pos', copy.webMenuResetPos)
   const menuSoundBtn = makeMenuItem('sound', copy.webMenuClickSoundOff)
   const menuHideBtn = makeMenuItem('hide', copy.webMenuHide, 'muted')
-  menu.append(menuChatBtn, menuFeedBtn, menuSleepBtn, menuSep, menuResetPosBtn, menuSoundBtn, menuHideBtn)
+  menu.append(menuChatBtn, menuFeedBtn, menuActionsBtn, menuSleepBtn, menuSep, menuResetPosBtn, menuSoundBtn, menuHideBtn)
 
   const dock = document.createElement('div')
   dock.className = 'avenlo-web-pet-dock'
@@ -121,14 +125,14 @@ export function createPetPanelController(host: WebPetPanelHost): WebPetPanelCont
   feedTray.dataset.petFeedTray = ''
   feedTray.hidden = true
   feedTray.setAttribute('role', 'group')
-  feedTray.setAttribute('aria-label', '投喂小食盘')
+  feedTray.setAttribute('aria-label', copy.webFeedTrayLabel)
   const makeTreatButton = (treat: PetFeedingTreat, label: string): HTMLButtonElement => {
     const btn = document.createElement('button')
     btn.type = 'button'
     btn.className = 'avenlo-web-pet-feed-item'
     btn.dataset.petFeedTreat = treat
     btn.textContent = label
-    btn.setAttribute('aria-label', `投喂${label}`)
+    btn.setAttribute('aria-label', copy.webFeedTreatAria.replace('{label}', label))
     return btn
   }
   const feedMealBtn = makeTreatButton('meal', copy.treatMeal)
@@ -237,6 +241,26 @@ export function createPetPanelController(host: WebPetPanelHost): WebPetPanelCont
     host.root.dataset.dockOpen = 'true'
   }
 
+  let actionButtonRef: HTMLButtonElement | undefined
+  const actionPickerCtrl = createPetActionPicker({
+    copy,
+    root: host.root,
+    getActions: () => host.slotState.active?.catalog.actions ?? [],
+    isSleeping: () => host.slotState.sleeping,
+    isVisible: () => host.slotState.visible,
+    onPlayNamed: (actionName) => host.playNamedAction(actionName),
+    onPlayRandom: () => host.playRandomAction(),
+    onOpenChange: (open) => {
+      if (actionButtonRef !== undefined) {
+        actionButtonRef.setAttribute('aria-expanded', String(open))
+        if (open) actionButtonRef.dataset.active = 'true'
+        else delete actionButtonRef.dataset.active
+      }
+      if (open) openDock()
+      else scheduleCloseDock(350)
+    },
+  })
+
   const scheduleCloseDock = (delayMs = 450): void => {
     clearDockHideTimer()
     dockHideTimer = setTimeout(() => {
@@ -245,6 +269,7 @@ export function createPetPanelController(host: WebPetPanelHost): WebPetPanelCont
         chatBar.dataset.open !== 'true'
         && !feedTrayHovered
         && feedTray.hidden
+        && !actionPickerCtrl.isOpen()
         && menu.hidden
         && (document.activeElement === null || !host.root.contains(document.activeElement))
       ) {
@@ -259,6 +284,9 @@ export function createPetPanelController(host: WebPetPanelHost): WebPetPanelCont
     menuChatBtn.disabled = sleeping
     menuFeedBtn.hidden = feedButton.hidden
     menuFeedBtn.disabled = sleeping
+    const hasActions = (host.slotState.active?.catalog.actions.length ?? 0) > 0
+    menuActionsBtn.hidden = !hasActions
+    menuActionsBtn.disabled = sleeping
     menuSleepBtn.hidden = sleepButton.hidden
     menuSleepBtn.textContent = sleeping ? copy.webWake : copy.webSleep
     menuResetPosBtn.disabled = !host.slotState.userDragged
@@ -324,6 +352,7 @@ export function createPetPanelController(host: WebPetPanelHost): WebPetPanelCont
   })
   menuFeedBtn.addEventListener('click', () => {
     closeContextMenu()
+    actionPickerCtrl.close()
     if (!host.slotState.visible || host.slotState.sleeping) return
     const actions = host.slotState.active?.catalog.actions
     if (actions !== undefined && hasMultiTreatCatalog(actions)) {
@@ -333,6 +362,12 @@ export function createPetPanelController(host: WebPetPanelHost): WebPetPanelCont
       return
     }
     host.feedTreat('meal')
+  })
+  menuActionsBtn.addEventListener('click', () => {
+    closeContextMenu()
+    closeFeedTray()
+    if (!host.slotState.visible || host.slotState.sleeping) return
+    actionPickerCtrl.open()
   })
   menuSleepBtn.addEventListener('click', () => {
     closeContextMenu()
@@ -392,6 +427,8 @@ export function createPetPanelController(host: WebPetPanelHost): WebPetPanelCont
     } else {
       closeFeedTray()
     }
+    if (sleeping) actionPickerCtrl.close()
+    else actionPickerCtrl.refresh()
     for (const btn of sleepDisabledButtons) {
       btn.disabled = sleeping
       btn.title = sleeping ? copy.webSleepingDisabledHint : ''
@@ -423,7 +460,7 @@ export function createPetPanelController(host: WebPetPanelHost): WebPetPanelCont
     disableWhenSleeping = true,
     cooldownMs = 0,
     extraClass?: string,
-  ): void => {
+  ): HTMLButtonElement => {
     const btn = document.createElement('button')
     btn.type = 'button'
     btn.className = extraClass ? `avenlo-web-pet-btn ${extraClass}` : 'avenlo-web-pet-btn'
@@ -435,6 +472,7 @@ export function createPetPanelController(host: WebPetPanelHost): WebPetPanelCont
       runWithButtonCooldown(btn, cooldownMs, onClick)
     })
     dock.appendChild(btn)
+    return btn
   }
 
   const toggleChatBar = (): void => {
@@ -465,12 +503,20 @@ export function createPetPanelController(host: WebPetPanelHost): WebPetPanelCont
       requestId: randomUUID(),
     })
   }, true, 500)
-  addDockButton(copy.webQuickAction, () => {
+  actionButtonRef = addDockButton(copy.webQuickAction, () => {
     closeFeedTray()
-    host.playRandomAction()
+    if ((host.slotState.active?.catalog.actions.length ?? 0) === 0) {
+      host.playRandomAction()
+      return
+    }
+    actionPickerCtrl.toggle()
   })
+  actionButtonRef.dataset.petActions = ''
+  actionButtonRef.setAttribute('aria-haspopup', 'dialog')
+  actionButtonRef.setAttribute('aria-expanded', 'false')
   addDockButton(copy.webQuickHide, () => {
     closeFeedTray()
+    actionPickerCtrl.close()
     host.emitWithOwner({
       type: 'hide-request',
       generation: host.slotState.generation,
@@ -660,6 +706,7 @@ export function createPetPanelController(host: WebPetPanelHost): WebPetPanelCont
     callBar,
     chatBar,
     menu,
+    actionPicker: actionPickerCtrl.element,
     isCallOpen: () => callBar.dataset.open === 'true',
     isCallMuted: () => callMuted,
     openDock,
@@ -668,6 +715,7 @@ export function createPetPanelController(host: WebPetPanelHost): WebPetPanelCont
     openChatBar(draft) {
       closeContextMenu()
       closeFeedTray()
+      actionPickerCtrl.close()
       chatBar.dataset.open = 'true'
       if (draft !== undefined && draft.trim().length > 0 && chatInput.value.trim() === '') {
         chatInput.value = draft
@@ -679,9 +727,10 @@ export function createPetPanelController(host: WebPetPanelHost): WebPetPanelCont
       contextTarget.addEventListener('contextmenu', (event) => {
         event.preventDefault()
         event.stopPropagation()
+        actionPickerCtrl.close()
         openContextMenu(event.clientX, event.clientY)
       })
-      for (const surface of [...surfaces, dock, feedTray, callBar, chatBar]) {
+      for (const surface of [...surfaces, dock, feedTray, actionPickerCtrl.element, callBar, chatBar]) {
         surface.addEventListener('pointerenter', () => { openDock() })
         surface.addEventListener('mouseenter', () => { openDock() })
         surface.addEventListener('pointerleave', () => { scheduleCloseDock(450) })
@@ -698,6 +747,7 @@ export function createPetPanelController(host: WebPetPanelHost): WebPetPanelCont
       closeContextMenu()
       clearDockHideTimer()
       closeFeedTray()
+      actionPickerCtrl.close()
       for (const timer of cooldownTimers) clearTimeout(timer)
       cooldownTimers.clear()
       for (const btn of dock.querySelectorAll<HTMLButtonElement>('[data-cooldown="true"]')) {

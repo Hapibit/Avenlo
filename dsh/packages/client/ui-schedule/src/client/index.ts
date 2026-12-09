@@ -41,7 +41,10 @@ import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type {} from '@deepseek-ai/dsh-client-connection/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { ScheduleCatalogEntry, ScheduleDeliveryHistoryRequest, ScheduleId, ScheduleUpdateRequest } from '@deepseek-ai/dsh-schedule/client'
+import type {
+  ScheduleCatalogEntry, ScheduleDeliveryHistoryRequest, ScheduleId,
+  ScheduleRemoteCreateRequest, ScheduleUpdateRequest,
+} from '@deepseek-ai/dsh-schedule/client'
 import { createCatalogSource, type CatalogDeleteOutcome, type CatalogInjected } from './catalog-source.ts'
 import { createDeleteToastSource, ScheduleDeleteToast } from './DeleteToast.tsx'
 import { SCHEDULE_TASK_ID, SCHEDULE_TASK_KIND, scheduleTaskDefinition } from './definition.ts'
@@ -132,6 +135,29 @@ export function apply(ctx: ClientContext): void {
     return result
   }
   const loadHistory = (request: ScheduleDeliveryHistoryRequest) => ctx.remote.schedule.history(request)
+  const createTask = async (request: ScheduleRemoteCreateRequest) => {
+    const result = await ctx.remote.schedule.create(request)
+    if (result.ok && result.value.created) {
+      await manager.onRetry(manager.hooks.catalog.getSnapshot().readRequest)
+    }
+    return result
+  }
+  const toggleTaskStatus = async (task: ScheduleCatalogEntry, nextActive: boolean) => {
+    const result = nextActive
+      ? await ctx.remote.schedule.resume({ sessionId: task.sessionId, id: task.id })
+      : await ctx.remote.schedule.pause({ sessionId: task.sessionId, id: task.id })
+    if (result.ok && (result.value.updated || result.value.code === 'schedule_not_found' || result.value.code === 'schedule_ended')) {
+      await manager.onRetry(manager.hooks.catalog.getSnapshot().readRequest)
+    }
+    return result
+  }
+  const runTaskNow = async (task: ScheduleCatalogEntry) => {
+    const result = await ctx.remote.schedule.runNow({ sessionId: task.sessionId, id: task.id })
+    if (result.ok && (result.value.ran || result.value.code === 'schedule_not_found')) {
+      await manager.onRetry(manager.hooks.catalog.getSnapshot().readRequest)
+    }
+    return result
+  }
   const openSession = (id: SessionId): void => {
     if (sessionLinkState(id, ctx.sessions.list.getSnapshot(), ctx.workspaces.list.getSnapshot()) === 'available') {
       ctx.uiWorkspace.openSession(id)
@@ -142,6 +168,8 @@ export function apply(ctx: ClientContext): void {
     onDelete: reportedDelete(manager.onDelete),
     onRetry: manager.onRetry,
     onUpdateTiming: updateTask,
+    onToggleStatus: toggleTaskStatus,
+    onRunNow: runTaskNow,
     loadHistory,
     onOpenSession: openSession,
   }
@@ -171,7 +199,7 @@ export function apply(ctx: ClientContext): void {
     locale: MANAGER_NS,
     inject: (): TaskManagerInjected => ({
       ...detail,
-      // The page has no creation form: a new reminder starts in a Session.
+      onCreateTask: createTask,
       onNewTask: () => { ctx.uiWorkspace.startSession() },
     }),
   }, TaskManagerPage))

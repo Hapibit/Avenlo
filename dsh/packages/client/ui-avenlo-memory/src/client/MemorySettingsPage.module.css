@@ -1,4 +1,4 @@
-/* Long-term memory retrieval settings aligned with the Avenlo studio surface hierarchy. */
+/* Long-term memory retrieval settings: box-free hairline-divided editorial sections. */
 .page {
   box-sizing: border-box;
   display: flex;
@@ -8,7 +8,11 @@
   max-width: 720px;
   min-width: 0;
   container-type: inline-size;
-  color: var(--dsw-alias-label-primary);
+  --ms-ink-1: var(--dsw-alias-label-primary);
+  --ms-ink-2: var(--dsw-alias-label-secondary);
+  --ms-ink-3: var(--dsw-alias-label-tertiary);
+  --ms-well-bg: var(--dsw-alias-settings-well-fill);
+  color: var(--ms-ink-1);
   font-size: 13px;
   line-height: 1.65;
   font-variant-numeric: tabular-nums;
@@ -25,9 +29,9 @@
 .pageHeader {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-start;
   flex-wrap: wrap;
-  gap: 10px 16px;
+  gap: 8px 12px;
   min-width: 0;
   padding-bottom: 2px;
 }
@@ -36,15 +40,15 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
-  flex: 1 1 240px;
+  flex: 0 1 auto;
   min-width: 0;
 }
 
 .pageHeading h2 {
   font-size: 18px;
-  font-weight: 500;
+  font-weight: 600;
   line-height: 26px;
-  letter-spacing: -0.015em;
+  letter-spacing: var(--dsw-tracking-heading, -0.015em);
   color: var(--dsw-alias-label-primary);
 }
 
@@ -53,10 +57,16 @@
   max-width: 100%;
 }
 
-.statusTag {
-  font-size: 12px;
+/* Apple HIG inline status indicator (fill-free emerald/amber dot + crisp ink, never gray box pill) */
+.statusWrap .statusTag {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font-size: 12.5px;
   line-height: 18px;
-  padding: 3px 10px;
+  font-weight: 550;
   white-space: normal;
 }
 
@@ -66,17 +76,24 @@
   gap: 6px;
 }
 
+/* Box-free architectural settings sections divided solely by 0.5px hairlines. */
 .card {
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
   min-width: 0;
-  padding: 20px 22px;
-  border: 0.5px solid var(--dsw-alias-settings-card-stroke);
-  border-radius: var(--dsw-radius-lg);
-  background: var(--dsw-alias-settings-card-fill);
-  box-shadow: 0 1px 2px rgba(28, 22, 26, 0.035);
+  padding: 18px 0 0;
+  border: 0;
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.card:first-of-type {
+  padding-top: 2px;
+  border-top: 0;
 }
 
 .formStack {
@@ -117,16 +134,15 @@
 
 .modeSummary {
   box-sizing: border-box;
-  padding: 10px 14px;
-  border: 0.5px solid var(--dsw-alias-border-l2);
-  border-radius: var(--dsw-radius-md);
-  background: var(--dsw-alias-settings-card-fill);
+  padding: 0;
+  border: 0;
+  background: transparent;
 }
 
 .modeDesc {
-  color: var(--dsw-alias-label-primary);
-  font-size: 13px;
-  line-height: 1.65;
+  color: var(--ms-ink-3);
+  font-size: 12.5px;
+  line-height: 1.6;
   text-wrap: pretty;
 }
 
@@ -136,6 +152,20 @@
   gap: 12px 16px;
   align-items: start;
   min-width: 0;
+}
+
+.fieldGridThree {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px 12px;
+  align-items: start;
+  min-width: 0;
+}
+
+@container (max-width: 520px) {
+  .fieldGridThree {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .field {
@@ -372,8 +402,8 @@
 
 .hint,
 .error {
-  color: var(--dsw-alias-label-tertiary);
-  font-size: 12px;
+  color: var(--ms-ink-3);
+  font-size: 12.5px;
   line-height: 1.6;
 }
 
@@ -394,16 +424,17 @@
 }
 
 .infoTitle {
-  font-size: 14px;
+  font-size: 14.5px;
   font-weight: 600;
   line-height: 20px;
-  color: var(--dsw-alias-label-primary);
+  letter-spacing: -0.01em;
+  color: var(--ms-ink-1);
 }
 
 .infoIntro {
   font-size: 12.5px;
-  line-height: 1.65;
-  color: var(--dsw-alias-label-secondary);
+  line-height: 1.6;
+  color: var(--ms-ink-3);
 }
 
 .pathBox {
@@ -411,18 +442,18 @@
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 10px 12px;
-  padding: 10px 12px;
-  border: 0.5px solid var(--dsw-alias-border-l2);
+  gap: 10px 14px;
+  padding: 11px 14px;
+  border: 0.5px solid var(--dsw-alias-border-l1);
   border-radius: var(--dsw-radius-md);
-  background: var(--dsw-alias-bg-layer-2);
+  background: var(--ms-well-bg);
   min-width: 0;
 }
 
 .pathMeta {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
   flex: 1 1 260px;
   min-width: 0;
 }
@@ -430,71 +461,120 @@
 .pathCaption,
 .filesCaption {
   font-size: 11.5px;
-  font-weight: 500;
+  font-weight: 600;
   line-height: 16px;
-  color: var(--dsw-alias-label-tertiary);
+  color: var(--ms-ink-3);
 }
 
 .storagePathCode,
 .storagePathFallback {
   display: block;
   width: 100%;
-  font-family: var(--dsw-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  min-width: 0;
+  font-family: var(--ds-font-family-code);
   font-size: 12px;
   line-height: 1.55;
-  color: var(--dsw-alias-label-primary);
-  overflow-wrap: anywhere;
-  word-break: break-all;
+  color: var(--ms-ink-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   user-select: text;
 }
 
-.fileListBlock {
+.fileDisclosure {
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
+  padding-top: 10px;
+}
+
+.fileDisclosureSummary {
+  list-style: none;
   display: flex;
-  flex-direction: column;
-  gap: 8px;
-  min-width: 0;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  user-select: none;
+  padding: 2px 0;
+}
+
+.fileDisclosureSummary::-webkit-details-marker {
+  display: none;
+}
+
+.fileDisclosureSummary::before {
+  content: "";
+  flex: none;
+  width: 8px;
+  height: 8px;
+  background: var(--ms-ink-3);
+  clip-path: polygon(16% 30%, 50% 64%, 84% 30%, 94% 40%, 50% 84%, 6% 40%);
+  transform: rotate(-90deg);
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.fileDisclosure[open] > .fileDisclosureSummary::before {
+  transform: rotate(0deg);
+}
+
+.fileDisclosureSummary:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+  border-radius: var(--dsw-radius-xs);
 }
 
 .fileList {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  margin: 0;
+  gap: 0;
+  margin: 8px 0 0;
   padding: 0;
   list-style: none;
 }
 
 .fileItem {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 4px 10px;
-  padding: 6px 10px;
-  border: 0.5px solid var(--dsw-alias-border-l1);
-  border-radius: var(--dsw-radius-sm);
-  background: var(--dsw-alias-settings-card-fill);
+  display: grid;
+  grid-template-columns: minmax(150px, 190px) minmax(0, 1fr);
+  align-items: start;
+  gap: 6px 16px;
+  padding: 10px 2px;
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
+  background: transparent;
 }
 
-.fileName {
-  flex: none;
-  font-family: var(--dsw-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--dsw-alias-label-primary);
+.fileItem:first-child {
+  border-top: 0;
+}
+
+.fileCategoryHead {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.fileCategoryTitle {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 18px;
+  color: var(--ms-ink-1);
+}
+
+.fileCategoryNote {
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--ms-ink-3);
 }
 
 .fileDesc {
-  flex: 1 1 220px;
   min-width: 0;
-  font-size: 12px;
-  line-height: 1.55;
-  color: var(--dsw-alias-label-secondary);
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--ms-ink-2);
 }
 
 .relationList {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 0;
   min-width: 0;
 }
 
@@ -502,24 +582,40 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding: 10px 12px;
-  border: 0.5px solid var(--dsw-alias-border-l2);
-  border-radius: var(--dsw-radius-md);
-  background: var(--dsw-alias-bg-layer-2);
+  padding: 10px 0;
+  border: 0;
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
+  border-radius: 0;
+  background: transparent;
+}
+
+.relationItem:first-child {
+  padding-top: 2px;
+  border-top: 0;
+}
+
+.relationItem:last-child {
+  padding-bottom: 0;
 }
 
 .relationTitle {
-  font-size: 13px;
-  font-weight: 500;
-  line-height: 19px;
-  color: var(--dsw-alias-label-primary);
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 20px;
+  color: var(--ms-ink-1);
 }
 
 .relationBody {
   font-size: 12.5px;
   line-height: 1.65;
-  color: var(--dsw-alias-label-secondary);
+  color: var(--ms-ink-3);
   text-wrap: pretty;
+}
+
+@container (max-width: 480px) {
+  .fileItem {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 @container (max-width: 440px) {

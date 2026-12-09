@@ -1,15 +1,18 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, within } from '@testing-library/react'
-import type { Context } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
 import type {
   SessionEventLikeEntry,
   SessionListState,
   SessionSummary,
 } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session/client'
+import type { SessionStatus, SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session/client'
 import type { GlobalStandardProps } from '@deepseek-ai/dsh-client-ui-slots'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import type { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm/brand'
+import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import {
   allowAllAccess,
   bindSnapshotSelector,
@@ -17,7 +20,7 @@ import {
   sessionSnapshot as sessionFixture,
 } from '@deepseek-ai/dsh-client-test-runtime'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
-import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import { SessionSeq, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session/types'
 import { ConversationNodeAssembler } from '../src/client/conversation/assembler.ts'
 import { ConversationEventRegistry } from '../src/client/conversation/event-registry.ts'
 import { ConversationViewRegistry } from '../src/client/conversation/view-registry.ts'
@@ -48,25 +51,132 @@ import type { ConversationSessionHeaderSlotProps } from '../src/client/contract/
 const SID = 'session-agg-1' as SessionId
 const t = makeTranslate(zh, commonZh)
 
-function fakeCordisCtx(): Context {
-  return {
-    effect: (fn: () => (() => void) | undefined) => {
-      const dispose = fn()
-      return () => {
-        if (typeof dispose === 'function') dispose()
+type TestEventInput =
+  | {
+    readonly seq: number
+    readonly type: 'user/message'
+    readonly surfaceOp: 'append'
+    readonly data: {
+      readonly id: string
+      readonly source: { readonly kind: 'avenlo-memory'; readonly form: 'recall' }
+      readonly content: readonly { readonly type: 'text'; readonly text: string }[]
+    }
+  }
+  | {
+    readonly seq: number
+    readonly type: 'tool/call'
+    readonly data: {
+      readonly turn: number
+      readonly callId: string
+      readonly name: string
+      readonly arguments: string
+    }
+  }
+  | {
+    readonly seq: number
+    readonly type: 'tool/result'
+    readonly surfaceOp: 'append'
+    readonly data: {
+      readonly turn: number
+      readonly meta?: JsonValue
+      readonly message: {
+        readonly source: { readonly callId: string }
+        readonly content: readonly { readonly type: 'text'; readonly text: string }[]
+        readonly isError: boolean
       }
-    },
-  } as unknown as Context
+    }
+  }
+  | {
+    readonly seq: number
+    readonly type: 'deliverables/presented'
+    readonly data: {
+      readonly turn: number
+      readonly callId: string
+      readonly files: readonly { readonly path: string; readonly description?: string }[]
+    }
+  }
+
+function fakeCordisCtx(): Context {
+  const ctx = new Context()
+  onTestFinished(async () => { await ctx.fiber.dispose() })
+  return ctx
 }
 
-function makeEntry(event: Record<string, unknown>): SessionEventLikeEntry {
-  return {
-    type: 'durable',
-    event: {
-      time: 1_700_000_000_000,
-      ...event,
-    },
-  } as unknown as SessionEventLikeEntry
+function makeEntry(input: TestEventInput): SessionEventLikeEntry {
+  const seq = SessionSeq(input.seq)
+  const time = 1_700_000_000_000
+  switch (input.type) {
+    case 'user/message': {
+      const source: UserMessage['source'] = JSON.parse(JSON.stringify(input.data.source))
+      const event: SessionEvent<'user/message'> = {
+        type: 'user/message',
+        seq,
+        time,
+        surfaceOp: input.surfaceOp,
+        data: {
+          role: 'user',
+          id: input.data.id as MessageId,
+          source,
+          content: input.data.content,
+        },
+      }
+      return { type: 'event', event }
+    }
+    case 'tool/call': {
+      const event: SessionEvent<'tool/call'> = {
+        type: 'tool/call',
+        seq,
+        time,
+        data: {
+          turn: input.data.turn,
+          step: 1,
+          callId: input.data.callId as ToolCallId,
+          name: input.data.name,
+          arguments: input.data.arguments,
+        },
+      }
+      return { type: 'event', event }
+    }
+    case 'tool/result': {
+      const callId = input.data.message.source.callId as ToolCallId
+      const event: SessionEvent<'tool/result'> = {
+        type: 'tool/result',
+        seq,
+        time,
+        surfaceOp: input.surfaceOp,
+        data: {
+          turn: input.data.turn,
+          step: 1,
+          ...(input.data.meta === undefined ? {} : { meta: input.data.meta }),
+          message: {
+            role: 'tool',
+            id: `tool-result-${String(input.seq)}` as MessageId,
+            toolCallId: callId,
+            source: { kind: 'tool', callId },
+            content: input.data.message.content,
+            isError: input.data.message.isError,
+          },
+        },
+      }
+      return { type: 'event', event }
+    }
+    case 'deliverables/presented': {
+      const event: SessionEvent<'deliverables/presented'> = {
+        type: 'deliverables/presented',
+        seq,
+        time,
+        data: {
+          turn: input.data.turn,
+          callId: input.data.callId as ToolCallId,
+          files: input.data.files.map(file => ({
+            path: file.path,
+            ...(file.description === undefined ? {} : { description: file.description }),
+          })),
+        },
+      }
+      return { type: 'event', event }
+    }
+  }
 }
 
 function setViewportWidth(width: number): void {
@@ -310,9 +420,13 @@ function renderCardHarness(options: {
   withHeader?: boolean
 } = {}) {
   const aggregate = options.aggregate ?? EMPTY_SESSION_AGGREGATE_SNAPSHOT
+  const viewTable: object = Object.assign(
+    Object.create(null),
+    { [SESSION_AGGREGATE_TARGET]: aggregate },
+  )
   const conversationStore = createSnapshotStore<ConversationSnapshot>({
     views: {
-      get: (((target: string) => (target === SESSION_AGGREGATE_TARGET ? aggregate : undefined)) as unknown) as ConversationSnapshot['views']['get'],
+      get: target => Reflect.get(viewTable, target),
       grouped: () => undefined,
     },
     activeTargets: new Set(['chat']),
@@ -339,25 +453,42 @@ function renderCardHarness(options: {
       ...partial,
     }
   }
+  type SubagentCatalog = NonNullable<
+    SessionListState['projectionsBySession'][SessionId]['values']['subagentCatalog']
+  >
+  const subagentCatalog: SubagentCatalog | undefined = options.subagentEntries?.map((entry, index) => (
+    entry.mode === 'continuable'
+      ? { id: entry.id as SessionId, createdAt: index + 1, mode: 'continuable', label: entry.label ?? entry.id }
+      : {
+        id: entry.id as SessionId,
+        createdAt: index + 1,
+        mode: entry.mode,
+        ...(entry.label === undefined ? {} : { label: entry.label }),
+      }
+  ))
   const sessionsStore = createSnapshotStore<SessionListState>({
     ids: Object.keys(byId) as SessionId[],
     byId,
     phase: 'ready',
-    projectionsBySession: options.subagentEntries === undefined ? {} : {
+    projectionsBySession: subagentCatalog === undefined ? {} : {
       [SID]: {
         state: 'ready',
         error: null,
         values: {
-          subagentCatalog: options.subagentEntries,
-        } as unknown as SessionListState['projectionsBySession'][SessionId]['values'],
+          subagentCatalog,
+        },
       },
     },
   })
-  const statusMap = new Map<SessionId, { running: boolean }>()
+  const statusMap = new Map<SessionId, SessionStatus>()
   for (const id of options.runningIds ?? []) {
-    statusMap.set(id as SessionId, { running: true })
+    statusMap.set(id as SessionId, {
+      running: true,
+      pendingInteraction: undefined,
+      completionUnread: false,
+    })
   }
-  const statusStore = createSnapshotStore<SessionStatusSnapshot>(statusMap as unknown as SessionStatusSnapshot)
+  const statusStore = createSnapshotStore<SessionStatusSnapshot>(statusMap)
   const useConversation = bindSnapshotSelector(conversationStore)
   const useSessions = bindSnapshotSelector(sessionsStore)
   const useSessionStatus = bindSnapshotSelector(statusStore)

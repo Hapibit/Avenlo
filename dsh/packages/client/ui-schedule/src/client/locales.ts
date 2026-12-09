@@ -9,22 +9,22 @@ export const NS = 'schedule.catalog'
 
 /** Simplified Chinese dictionary (the key-set source of truth). */
 export const zh = {
-  'trigger.label': '提醒',
-  'list.loading': '正在加载提醒…',
-  'list.error': '无法加载提醒。',
+  'trigger.label': '定时任务',
+  'list.loading': '正在加载定时任务…',
+  'list.error': '无法加载定时任务。',
   'list.retry': '重试',
   'delete.action': '删除',
   'delete.pending': '正在删除…',
-  'delete.label': '删除提醒：{title}',
-  'list.open': '打开提醒详情：{title}',
-  'trigger.one': '{count} 个提醒',
-  'trigger.other': '{count} 个提醒',
-  'list.aria': '活动提醒',
+  'delete.label': '删除定时任务：{title}',
+  'list.open': '打开定时任务详情：{title}',
+  'trigger.one': '{count} 个定时任务',
+  'trigger.other': '{count} 个定时任务',
+  'list.aria': '活动定时任务',
   'list.nextRun': '下次运行',
   'frequency.once': '单次',
   'frequency.every': '{value}{unit}一次',
   ...frequencyZh,
-  'mark.aria': '{count} 个自动化任务',
+  'mark.aria': '{count} 个定时任务',
   'hover.more': '另有 {count} 个任务',
 } as const
 

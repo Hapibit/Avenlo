@@ -1,9 +1,9 @@
-import { memo, useEffect, useMemo, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import type { PendingSubmission } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { PropsRenderFactories } from '@deepseek-ai/dsh-client-ui-slots'
 import type { UserTextFacts } from '@deepseek-ai/dsh-client-ui-conversation/client'
-import { JsonBlock, StateDot, TextShimmer } from '@deepseek-ai/dsh-client-ui-primitives'
+import { IconRefreshOutlineRegular, JsonBlock, StateDot, TextShimmer } from '@deepseek-ai/dsh-client-ui-primitives'
 import type {
   ChatNodeOwnerProps, ChatNodeViewProps, ChatViewSlotProps, UserContentAttachment, UserContentData, UserContentInput,
 } from '../contract/slots.ts'
@@ -11,6 +11,7 @@ import type { ModelRetryNode, TurnErrorNode, UserMessageNode } from '../contract
 import { CompactionItem } from './CompactionItem.tsx'
 import { ContextInjectionRow } from './ContextInjectionRow.tsx'
 import { MessageIconActions } from './MessageIconActions.tsx'
+import { turnUserPromptText } from './turn-assistant.ts'
 import css from './MessageItem.module.css'
 
 const EMPTY_TEXT_FACTS: Readonly<Partial<UserTextFacts>> = {}
@@ -147,8 +148,10 @@ function ModelRetryItem({ node, active, t }: {
 }
 
 /** Persistent, turn-positioned feedback for a terminal failure. */
-function TurnErrorItem({ node, t }: {
+function TurnErrorItem({ node, onRetry, retryDisabled = false, t }: {
   node: TurnErrorNode
+  onRetry?: (() => void) | undefined
+  retryDisabled?: boolean | undefined
   t: ChatViewSlotProps['t']
 }) {
   return (
@@ -158,7 +161,20 @@ function TurnErrorItem({ node, t }: {
         <span className={css.turnErrorTitle}>{node.code === 'ACCOUNT_SIGNED_OUT' || node.code === 'INTERRUPTED' ? t('message.taskStopped') : t('message.turnError')}</span>
         <span className={css.turnErrorMessage}>{failureMessage(node.message, node.code, t)}</span>
       </div>
-      {node.code !== undefined && node.code !== 'INTERRUPTED' && node.code !== 'TRANSPORT' && node.code !== 'TIMEOUT' && <code className={css.turnErrorCode}>{node.code}</code>}
+      <div className={css.turnErrorMeta}>
+        {node.code !== undefined && node.code !== 'INTERRUPTED' && node.code !== 'TRANSPORT' && node.code !== 'TIMEOUT' && <code className={css.turnErrorCode}>{node.code}</code>}
+        {onRetry !== undefined && (
+          <button
+            type="button"
+            className={css.turnErrorRetry}
+            disabled={retryDisabled}
+            onClick={onRetry}
+          >
+            <IconRefreshOutlineRegular size={13} />
+            {retryDisabled ? t('message.retryingTurn') : t('message.retryTurn')}
+          </button>
+        )}
+      </div>
     </div>
   )
 }
@@ -314,9 +330,13 @@ export function PendingSubmissionBubble({ submission, loadImage, renderFactorySl
 
 /** User and admitted-steering keyed Chat renderer. */
 export const UserMessageNodeView = memo(function UserMessageNodeView({
-  node, renderFactorySlot, loadImage, t,
+  node, renderFactorySlot, loadImage, editPrompt, sessionId, useWorkspaces, useAccess, t,
 }: ChatNodeViewProps<'user' | 'steering'>) {
   const data = node.data
+  const archived = useWorkspaces !== undefined && sessionId !== undefined
+    ? useWorkspaces(snapshot => snapshot.archivedSessionIds.includes(sessionId))
+    : false
+  const promptAllowed = useAccess !== undefined ? useAccess('session/prompt') : true
   return (
     <UserStyleBubble
       content={data.content}
@@ -330,6 +350,9 @@ export const UserMessageNodeView = memo(function UserMessageNodeView({
           text={text}
           time={data.time}
           clock="start"
+          onEdit={editPrompt !== undefined && !archived && promptAllowed && text.trim().length > 0
+            ? () => { editPrompt(text) }
+            : undefined}
           className={css.actions}
           t={t}
         />
@@ -364,8 +387,40 @@ export const RetryNodeView = memo(function RetryNodeView({ node, t }: ChatNodeVi
 })
 
 /** Terminal turn-error keyed Chat renderer. */
-export const TurnErrorNodeView = memo(function TurnErrorNodeView({ node, t }: ChatNodeViewProps<'turn-error'>) {
-  return <TurnErrorItem node={node.data} t={t} />
+export const TurnErrorNodeView = memo(function TurnErrorNodeView({
+  node, resendPrompt, sessionId, useChat, useSession, useWorkspaces, useAccess, t,
+}: ChatNodeViewProps<'turn-error'>) {
+  const [retrying, setRetrying] = useState(false)
+  const aliveRef = useRef(true)
+  useEffect(() => {
+    aliveRef.current = true
+    return () => { aliveRef.current = false }
+  }, [])
+  const turn = node.location.kind === 'turn' || node.location.kind === 'step' ? node.location.turn.turn : undefined
+  const promptText = useChat !== undefined
+    ? useChat(snapshot => (turn === undefined ? undefined : turnUserPromptText(snapshot, turn)))
+    : undefined
+  const running = useSession !== undefined ? useSession(snapshot => snapshot.running) : false
+  const archived = useWorkspaces !== undefined && sessionId !== undefined
+    ? useWorkspaces(snapshot => snapshot.archivedSessionIds.includes(sessionId))
+    : false
+  const promptAllowed = useAccess !== undefined ? useAccess('session/prompt') : true
+  const canRetry = resendPrompt !== undefined && promptText !== undefined && !archived && promptAllowed
+  const handleRetry = (): void => {
+    if (!canRetry || running || retrying) return
+    setRetrying(true)
+    void resendPrompt(promptText).finally(() => {
+      if (aliveRef.current) setRetrying(false)
+    })
+  }
+  return (
+    <TurnErrorItem
+      node={node.data}
+      onRetry={canRetry ? handleRetry : undefined}
+      retryDisabled={running || retrying}
+      t={t}
+    />
+  )
 })
 
 /** Max-tokens turn-end notice keyed Chat renderer. */

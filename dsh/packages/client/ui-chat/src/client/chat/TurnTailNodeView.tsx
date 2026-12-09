@@ -1,9 +1,9 @@
-import { memo } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import type { InjectFace, PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ChatNodeViewProps, PerformanceUsageInjected, TurnTailOwnerProps } from '../contract/slots.ts'
 import { MessageIconActions } from './MessageIconActions.tsx'
 import { TurnUsagePanel } from './TurnUsagePanel.tsx'
-import { assistantText } from './turn-assistant.ts'
+import { assistantText, turnUserPromptText } from './turn-assistant.ts'
 import { hasAssistantReplyContent } from '../contract/assistant-content.ts'
 import type { ChatNode } from '../contract/chat-nodes.ts'
 import type { ChatSnapshot } from '../contract/snapshot.ts'
@@ -26,13 +26,26 @@ function lastContent(snapshot: ChatSnapshot, turn: number, skipWarning: boolean)
 
 /** Turn-local actions and feature tail over the Location index, independent of Assistant placement. */
 export const TurnTailNodeView = memo(function TurnTailNodeView({
-  node, openFile, forkAt, renderSlot, t, useAccess, useChat, usePerformanceUsage,
+  node, openFile, forkAt, resendPrompt, renderSlot, sessionId, t, useAccess, useChat, useSession, useWorkspaces, usePerformanceUsage,
 }: TurnTailNodeViewProps) {
+  const [regenerating, setRegenerating] = useState(false)
+  const aliveRef = useRef(true)
+  useEffect(() => {
+    aliveRef.current = true
+    return () => { aliveRef.current = false }
+  }, [])
   const detailed = usePerformanceUsage(mode => mode) === 'detailed'
   const forkAllowed = useAccess('session/fork')
+  const promptAllowed = useAccess('session/prompt')
+  const running = useSession !== undefined ? useSession(snapshot => snapshot.running) : false
+  const archived = useWorkspaces !== undefined && sessionId !== undefined
+    ? useWorkspaces(snapshot => snapshot.archivedSessionIds.includes(sessionId))
+    : false
   const data = node.data
   const hasLaterChatNode = useChat(snapshot =>
     (lastContent(snapshot, data.turn, true)?.anchorSeq ?? -1) > (data.closing?.finalNode.seq ?? data.seq))
+  const isLatestTurn = useChat(snapshot => snapshot.timeline.turnOrder.at(-1) === data.turn)
+  const promptText = useChat(snapshot => turnUserPromptText(snapshot, data.turn))
   const endsWithResponse = useChat((snapshot) => {
     if (snapshot.timeline.turnOrder.at(-1) !== data.turn) return false
     const last = lastContent(snapshot, data.turn, false)
@@ -54,6 +67,19 @@ export const TurnTailNodeView = memo(function TurnTailNodeView({
   const assistantActions = messageId === undefined
     ? null
     : renderSlot('conversation.chat.assistant-actions', { messageId })
+  const canRegenerate = resendPrompt !== undefined
+    && promptText !== undefined
+    && isLatestTurn
+    && !hasLaterChatNode
+    && !archived
+    && promptAllowed
+  const handleRegenerate = (): void => {
+    if (!canRegenerate || running || regenerating) return
+    setRegenerating(true)
+    void resendPrompt(promptText).finally(() => {
+      if (aliveRef.current) setRegenerating(false)
+    })
+  }
   return (
     <div
       className={css.root}
@@ -69,6 +95,8 @@ export const TurnTailNodeView = memo(function TurnTailNodeView({
         // turn/end seq it already has, and the Host cuts exactly there.
         onBranch={forkAllowed ? () => { forkAt(data.seq) } : undefined}
         branchUnavailable={data.branchUnavailable || hasLaterChatNode}
+        onRegenerate={canRegenerate ? handleRegenerate : undefined}
+        regenerateDisabled={running || regenerating}
         className={css.actions}
         extraActions={assistantActions}
         usageAction={detailed && data.tokenUsage !== undefined

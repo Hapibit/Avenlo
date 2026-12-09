@@ -10,7 +10,7 @@
 
 /** Simplified Chinese dictionary (the key-set source of truth). */
 export const zh = {
-  'provider.account': 'DeepSeek 账号',
+  'provider.account': '官方账号',
   'command.label': '模型',
   'command.description': '选择本会话使用的模型',
   'option.loadError': '目录加载失败：{message}',
@@ -24,7 +24,7 @@ export const zh = {
   'menu.effort': '推理等级',
   'menu.switchModel': '切换模型与分组',
   'menu.backToEffort': '返回推理等级',
-  'effort.providerDefault': 'Default',
+  'effort.providerDefault': '默认',
   'status.loading': '正在刷新模型列表…',
   'error.action': '模型操作失败：{message}',
   'error.sessionInUse': '当前会话已被占用，可能是其他正在运行的 Avenlo 实例导致的（如其他网页端或桌面端），请退出其他正在运行的 Avenlo 实例后重试。',
@@ -42,7 +42,7 @@ export type ModelKey = keyof typeof zh
 
 /** English dictionary, checked complete against the zh key set. */
 export const en = {
-  'provider.account': 'DeepSeek Account',
+  'provider.account': 'Official Account',
   'command.label': 'Model',
   'command.description': 'Select the model for this conversation',
   'option.loadError': 'Catalog failed to load: {message}',

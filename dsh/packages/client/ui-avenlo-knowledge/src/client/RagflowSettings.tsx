@@ -71,6 +71,19 @@ export async function saveRagflowBinding(
   return profile.mutate([dataset ? { op: 'set', path, value: dataset } : { op: 'unset', path }], revision)
 }
 
+/**
+ * Disable remote RAGFlow mode by clearing the configured endpoint and dataset bindings in one revisioned edit.
+ * @param profile - Revisioned profile owning the RAGFlow settings.
+ * @param revision - Revision seen when editing began.
+ * @returns Whether the saved revision still matched and accepted the change.
+ */
+export async function disableRagflowConnection(
+  profile: ConfigForm<KnowledgeProfileConfig>, revision: number,
+): Promise<boolean> {
+  if (profile.getSnapshot().revision !== revision) return false
+  return profile.mutate([{ op: 'unset', path: ['ragflow'] }], revision)
+}
+
 interface Props {
   readonly controls?: RagflowActions | undefined
   readonly workspaceId?: string | undefined
@@ -89,6 +102,8 @@ export function RagflowSettings({ controls, workspaceId, t, onChanged, onActiveC
   const [info, setInfo] = useState<Connection | null>(null)
   const [failed, setFailed] = useState(false)
   const [retry, setRetry] = useState(0)
+  const [disabledLocally, setDisabledLocally] = useState(false)
+  const [disabledNotice, setDisabledNotice] = useState(false)
   const [pendingDataset, setPendingDataset] = useState<{ readonly workspaceId: string; readonly id: string } | null>(null)
   const [pendingMessage, setPendingMessage] = useState<KnowledgeUiKey | null>(null)
   const activeChangeRef = useRef(onActiveChange)
@@ -102,18 +117,36 @@ export function RagflowSettings({ controls, workspaceId, t, onChanged, onActiveC
     }, () => { if (!request.signal.aborted) setFailed(true) })
     return () => { request.abort() }
   }, [controls, retry])
+  const effectiveActive = info !== null && info.active && !disabledLocally
   useEffect(() => {
     if (controls === undefined) {
       activeChangeRef.current?.(false)
       return
     }
-    if (info !== null) activeChangeRef.current?.(info.active)
-  }, [controls, info])
+    if (info !== null) activeChangeRef.current?.(effectiveActive)
+  }, [controls, effectiveActive, info])
   if (controls === undefined) return <>{children}</>
   if (failed) return <div className={css.feedback} role="alert">{t('statusUnavailable')}
     <Button variant="outline" size="sm" onClick={() => { setRetry(value => value + 1) }}>{t('retryStatus')}</Button></div>
   if (info === null) return <p role="status" className={css.hint}>{t('ragflowLoading')}</p>
-  if (!info.active) return <>{children}</>
+  if (!effectiveActive) {
+    return <>
+      {disabledNotice && (
+        <div className={css.feedback} role="status">
+          <p className={css.hint}>{t('ragflowDisabledNotice')}</p>
+          {info.active && (
+            <Button variant="outline" size="sm" onClick={() => {
+              setDisabledLocally(false)
+              setDisabledNotice(false)
+            }}>
+              {t('ragflowReconnectButton')}
+            </Button>
+          )}
+        </div>
+      )}
+      {children}
+    </>
+  }
   return <RagflowEditor
     key={JSON.stringify([workspaceId, info.endpoint, info.keyConfigured, retry])}
     controls={controls}
@@ -125,6 +158,14 @@ export function RagflowSettings({ controls, workspaceId, t, onChanged, onActiveC
     onCreatedDataset={(wsId, id) => { setPendingDataset({ workspaceId: wsId, id }) }}
     onClearPending={() => { setPendingDataset(null); setPendingMessage(null) }}
     onClearMessage={() => { setPendingMessage(null) }}
+    onDisabled={() => {
+      setDisabledLocally(true)
+      setDisabledNotice(true)
+      setPendingDataset(null)
+      setPendingMessage(null)
+      setRetry(value => value + 1)
+      onChanged()
+    }}
     onChanged={(nextMessage) => {
       setPendingMessage(nextMessage ?? null)
       setRetry(value => value + 1)
@@ -143,6 +184,7 @@ interface EditorProps {
   readonly onCreatedDataset: (workspaceId: string, id: string) => void
   readonly onClearPending: () => void
   readonly onClearMessage: () => void
+  readonly onDisabled: () => void
   readonly onChanged: (nextMessage?: KnowledgeUiKey) => void
 }
 
@@ -156,6 +198,7 @@ function RagflowEditor({
   onCreatedDataset,
   onClearPending,
   onClearMessage,
+  onDisabled,
   onChanged,
 }: EditorProps): JSX.Element {
   const { profile } = controls
@@ -174,6 +217,7 @@ function RagflowEditor({
     onCreatedDataset={onCreatedDataset}
     onClearPending={onClearPending}
     onClearMessage={onClearMessage}
+    onDisabled={onDisabled}
     onChanged={onChanged}
     writable={snapshot.writable}
     revision={snapshot.revision}
@@ -191,6 +235,7 @@ function RagflowFields({
   onCreatedDataset,
   onClearPending,
   onClearMessage,
+  onDisabled,
   onChanged,
   revision,
   writable,
@@ -207,13 +252,17 @@ function RagflowFields({
   const [draftRevision, setDraftRevision] = useState<number>()
   const [message, setMessage] = useState<KnowledgeUiKey | null>(initialMessage ?? null)
   const [busy, setBusy] = useState(false)
+  const [confirmDisable, setConfirmDisable] = useState(false)
   const operation = useRef<AbortController>()
   useEffect(() => () => { operation.current?.abort() }, [])
   const markEdited = (): void => { setDraftRevision(previous => previous ?? revision); setMessage(null); onClearMessage() }
   const changedEndpoint = endpoint.trim().replace(/\/+$/u, '') !== info.endpoint.replace(/\/+$/u, '')
   const unavailable = !writable || busy
+  const saveConnectionDisabled = unavailable || !endpoint.trim() || (!changedEndpoint && !secret)
+  const bindDisabled = unavailable || changedEndpoint || !info.keyConfigured || dataset.trim() === savedDataset
+  const createDisabled = unavailable || changedEndpoint || !info.keyConfigured
 
-  async function perform(action: 'connection' | 'bind' | 'create'): Promise<void> {
+  async function perform(action: 'connection' | 'bind' | 'create' | 'disable'): Promise<void> {
     if (operation.current !== undefined) return
     const expectedRevision = draftRevision ?? revision
     if (expectedRevision !== controls.profile.getSnapshot().revision) { setMessage('ragflowConflict'); return }
@@ -222,8 +271,20 @@ function RagflowFields({
     setBusy(true)
     setMessage(null)
     onClearMessage()
-    let failure: KnowledgeUiKey = 'ragflowSaveFailed'
+    let failure: KnowledgeUiKey = action === 'disable' ? 'ragflowDisableFailed' : 'ragflowSaveFailed'
     try {
+      if (action === 'disable') {
+        if (!await disableRagflowConnection(controls.profile, expectedRevision)) {
+          setDraftRevision(undefined)
+          setMessage('ragflowConflict')
+          return
+        }
+        if (!request.signal.aborted) {
+          setConfirmDisable(false)
+          onDisabled()
+        }
+        return
+      }
       if (action === 'connection') {
         failure = 'ragflowEndpointInvalid'
         const normalized = canonicalEndpoint(endpoint)
@@ -302,8 +363,15 @@ function RagflowFields({
     <p className={css.hint}>{t(info.keyConfigured && !changedEndpoint ? 'ragflowKeyConfigured' : 'ragflowKeyHelp')}</p>
     {changedEndpoint && Object.keys(configured?.workspaceDatasets ?? {}).length > 0 && <p className={css.hint}>{t('ragflowRebindHelp')}</p>}
     <div className={css.actions}>
-      <Button variant="outline" size="sm" disabled={unavailable || !endpoint.trim() || (!changedEndpoint && !secret)}
-        onClick={() => { void perform('connection') }}>{t('ragflowSaveConnection')}</Button>
+      <Button
+        variant="outline"
+        size="sm"
+        disabled={saveConnectionDisabled}
+        title={saveConnectionDisabled && !busy ? t(writable ? 'ragflowSaveConnectionDisabledHint' : 'ragflowFormUnavailable') : undefined}
+        onClick={() => { void perform('connection') }}
+      >
+        {t('ragflowSaveConnection')}
+      </Button>
     </div>
     {workspaceId !== undefined && <>
       <div className={css.sectionDivider} />
@@ -317,7 +385,8 @@ function RagflowFields({
         <Button
           variant="outline"
           size="sm"
-          disabled={unavailable || changedEndpoint || !info.keyConfigured || dataset.trim() === savedDataset}
+          disabled={bindDisabled}
+          title={bindDisabled && !busy ? t(writable ? 'ragflowBindDisabledHint' : 'ragflowFormUnavailable') : undefined}
           onClick={() => { void perform('bind') }}
         >
           {t(dataset.trim() ? 'ragflowBind' : 'ragflowUnbind')}
@@ -326,7 +395,8 @@ function RagflowFields({
           <Button
             variant="outline"
             size="sm"
-            disabled={unavailable || changedEndpoint || !info.keyConfigured}
+            disabled={createDisabled}
+            title={createDisabled && !busy ? t(writable ? 'ragflowCreateDisabledHint' : 'ragflowFormUnavailable') : undefined}
             onClick={() => { void perform('create') }}
           >
             {t('ragflowCreate')}
@@ -334,6 +404,44 @@ function RagflowFields({
         )}
       </div>
     </>}
+    <div className={css.sectionDivider} />
+    {!confirmDisable ? (
+      <div className={css.actions}>
+        <Button
+          variant="outline"
+          size="sm"
+          className={css.dangerButton}
+          disabled={unavailable}
+          title={!writable ? t('ragflowFormUnavailable') : undefined}
+          onClick={() => { setConfirmDisable(true) }}
+        >
+          {t('ragflowDisableButton')}
+        </Button>
+      </div>
+    ) : (
+      <div className={css.confirmPrompt}>
+        <p className={css.hint}>{t('ragflowDisablePrompt')}</p>
+        <div className={css.actions}>
+          <Button
+            variant="outline"
+            size="sm"
+            className={css.dangerButton}
+            disabled={unavailable}
+            onClick={() => { void perform('disable') }}
+          >
+            {t('ragflowDisableConfirm')}
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={busy}
+            onClick={() => { setConfirmDisable(false) }}
+          >
+            {t('ragflowDisableCancel')}
+          </Button>
+        </div>
+      </div>
+    )}
     {message !== null && <div className={css.feedback}><p role="alert" className={css.error}>{t(message)}</p>
       {message === 'ragflowConflict' && <Button variant="outline" size="sm" onClick={() => { onChanged() }}>{t('retryStatus')}</Button>}</div>}
   </section>

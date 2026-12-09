@@ -81,9 +81,16 @@
   box-shadow: 0 0 0 1px var(--dsw-alias-state-business-primary);
 }
 
+.cancel {
+  height: 36px;
+  min-width: 88px;
+  border-radius: var(--dsw-radius-lg);
+  font-size: 14px;
+}
+
 .submit {
-  width: 100%;
-  height: 44px;
+  height: 36px;
+  min-width: 96px;
   border-radius: var(--dsw-radius-lg);
   font-size: 14px;
   font-weight: 500;

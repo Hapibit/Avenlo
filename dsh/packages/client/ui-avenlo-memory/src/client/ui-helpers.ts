@@ -34,3 +34,46 @@ export function formatFriendlyMemoryError(error: unknown, fallback: string): str
   }
   return raw
 }
+
+/**
+ * Trigger a browser download for a UTF-8 text file and release its object URL afterwards.
+ * @param filename - Target download filename.
+ * @param content - UTF-8 file contents.
+ * @param mimeType - MIME type for the generated Blob.
+ */
+export function downloadTextFile(filename: string, content: string, mimeType: string): void {
+  const blob = new Blob([content], { type: mimeType })
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = filename
+  anchor.style.display = 'none'
+  document.body.appendChild(anchor)
+  try {
+    anchor.click()
+  } finally {
+    anchor.remove()
+    window.setTimeout(() => { URL.revokeObjectURL(url) }, 1000)
+  }
+}
+
+/**
+ * Read a browser File object as UTF-8 text, supporting environments without `File.prototype.text`.
+ * @param file - User-selected File object.
+ * @returns Resolves to the decoded text contents.
+ */
+export function readUploadedTextFile(file: File): Promise<string> {
+  if (typeof file.text === 'function') {
+    return file.text()
+  }
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      resolve(typeof reader.result === 'string' ? reader.result : '')
+    }
+    reader.onerror = () => {
+      reject(reader.error ?? new Error('File read failed'))
+    }
+    reader.readAsText(file, 'utf-8')
+  })
+}

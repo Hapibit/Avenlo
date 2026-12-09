@@ -5,7 +5,12 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { KnowledgeProfileConfig } from '../src/client/embedding-settings.ts'
-import { RagflowSettings, saveRagflowBinding, saveRagflowEndpoint } from '../src/client/RagflowSettings.tsx'
+import {
+  disableRagflowConnection,
+  RagflowSettings,
+  saveRagflowBinding,
+  saveRagflowEndpoint,
+} from '../src/client/RagflowSettings.tsx'
 import { zh } from '../src/client/locales.ts'
 import type { KnowledgeUiKey } from '../src/client/locales.ts'
 
@@ -205,6 +210,60 @@ it('syncs revision after partial endpoint+key failure and preserves created data
     if (!bindBtn) throw new Error('missing bind button')
     await act(async () => { bindBtn.click() })
     expect(snapshot.getSnapshot().value?.ragflow?.workspaceDatasets?.['ws-1']).toBe('ds-created-99')
+  } finally {
+    await act(async () => { root.unmount() })
+  }
+})
+
+it('disables active RAGFlow mode via two-step confirm, unsets ragflow config, notifies parent, and reveals local children', async () => {
+  const { controls, profile } = setup()
+  const onChanged = vi.fn()
+  const onActiveChange = vi.fn()
+  const container = document.createElement('div')
+  document.body.append(container)
+  const root = createRoot(container)
+  try {
+    expect(await disableRagflowConnection(profile, 6)).toBe(false)
+    expect(profile.mutate).not.toHaveBeenCalled()
+
+    await act(async () => {
+      root.render(
+        <RagflowSettings controls={controls} workspaceId="first" t={t} onChanged={onChanged} onActiveChange={onActiveChange}>
+          <div data-local-engine-panel>本地知识库配置</div>
+        </RagflowSettings>,
+      )
+    })
+    expect(onActiveChange).toHaveBeenLastCalledWith(true)
+    expect(container.querySelector('[data-local-engine-panel]')).toBeNull()
+
+    const saveConnBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent === zh.ragflowSaveConnection)
+    expect(saveConnBtn?.disabled).toBe(true)
+    expect(saveConnBtn?.getAttribute('title')).toBe(zh.ragflowSaveConnectionDisabledHint)
+
+    const disableBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent === zh.ragflowDisableButton)
+    expect(disableBtn).toBeDefined()
+    expect(disableBtn?.className).toContain('dangerButton')
+    await act(async () => { disableBtn?.click() })
+
+    expect(profile.mutate).not.toHaveBeenCalled()
+    expect(container.textContent).toContain(zh.ragflowDisablePrompt)
+
+    const confirmBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent === zh.ragflowDisableConfirm)
+    expect(confirmBtn).toBeDefined()
+    expect(confirmBtn?.className).toContain('dangerButton')
+    await act(async () => { confirmBtn?.click() })
+
+    expect(profile.mutate).toHaveBeenCalledWith([{ op: 'unset', path: ['ragflow'] }], 7)
+    expect(onChanged).toHaveBeenCalledTimes(1)
+    expect(onActiveChange).toHaveBeenLastCalledWith(false)
+    expect(container.textContent).toContain(zh.ragflowDisabledNotice)
+    expect(container.querySelector('[data-local-engine-panel]')).not.toBeNull()
+
+    const reconnectBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent === zh.ragflowReconnectButton)
+    expect(reconnectBtn).toBeDefined()
+    await act(async () => { reconnectBtn?.click() })
+    expect(onActiveChange).toHaveBeenLastCalledWith(true)
+    expect(container.querySelector('[data-local-engine-panel]')).toBeNull()
   } finally {
     await act(async () => { root.unmount() })
   }

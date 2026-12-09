@@ -22,9 +22,13 @@ import {
   MAX_EXPLAIN_ERROR_STACK_CHARS,
   MAX_EXPLAIN_REACTION_DETAIL_CHARS,
   MAX_EXPLAIN_REACTION_TOPIC_CHARS,
+  MAX_EXPLAIN_SNAPSHOT_CONTROL_KEY_CHARS,
+  MAX_EXPLAIN_SNAPSHOT_CONTROL_KEYS,
+  MAX_EXPLAIN_SNAPSHOT_CONTROL_VAL_CHARS,
+  MAX_EXPLAIN_SNAPSHOT_PARAM_KEYS,
   MAX_EXPLAIN_STATE_SUMMARY_CHARS,
 } from './frame.ts'
-import type { ExplainReactionKind } from './frame.ts'
+import type { ExplainReactionKind, ExplainStateSnapshot, ExplainStateSnapshotParams } from './frame.ts'
 
 /** Maximum accepted follow-up prompt length in UTF-16 code units. */
 export const MAX_EXPLAIN_PROMPT_CHARS = 2_000
@@ -73,7 +77,7 @@ export type ValidatedExplainMessage =
     readonly topic: string
     readonly detail?: string
   }
-  | { readonly kind: 'state'; readonly summary: string }
+  | { readonly kind: 'state'; readonly summary: string; readonly snapshot?: ExplainStateSnapshot }
   | { readonly kind: 'escape' }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -164,6 +168,89 @@ export function sanitizeExplainLiveState(data: Record<string, unknown>): string 
   }
   const combined = parts.join(' · ').slice(0, MAX_EXPLAIN_STATE_SUMMARY_CHARS).trim()
   return combined.length > 0 ? combined : null
+}
+
+/**
+ * Sanitize and validate a structured {@link ExplainStateSnapshot} received from an untrusted iframe or host caller.
+ * @param raw - Candidate snapshot object containing `summary`, `step`, `params`, and/or `controls`.
+ * @returns Bounded {@link ExplainStateSnapshot}, or `null` when malformed or empty.
+ */
+export function sanitizeExplainStateSnapshot(raw: unknown): ExplainStateSnapshot | null {
+  if (!isPlainRecord(raw)) return null
+  let step: string | number | undefined
+  if (raw.step !== undefined) {
+    if (typeof raw.step === 'string') {
+      const cleaned = stripSingleLineControlChars(raw.step).replace(/\s+/gu, ' ').trim().slice(0, 120)
+      if (cleaned.length > 0) step = cleaned
+    } else if (typeof raw.step === 'number' && Number.isFinite(raw.step)) {
+      step = raw.step
+    } else {
+      return null
+    }
+  }
+  let params: ExplainStateSnapshotParams | undefined
+  if (raw.params !== undefined) {
+    if (typeof raw.params === 'string') {
+      const cleaned = stripSingleLineControlChars(raw.params).replace(/\s+/gu, ' ').trim().slice(0, 240)
+      if (cleaned.length > 0) params = cleaned
+    } else if (isPlainRecord(raw.params)) {
+      const paramMap: Record<string, string | number | boolean> = {}
+      let count = 0
+      for (const [key, val] of Object.entries(raw.params)) {
+        if (count >= MAX_EXPLAIN_SNAPSHOT_PARAM_KEYS) break
+        if (
+          typeof val === 'string'
+          || typeof val === 'boolean'
+          || (typeof val === 'number' && Number.isFinite(val))
+        ) {
+          const cleanKey = stripSingleLineControlChars(key).replace(/\s+/gu, ' ').trim().slice(0, 64)
+          const cleanVal = typeof val === 'string'
+            ? stripSingleLineControlChars(val).replace(/\s+/gu, ' ').trim().slice(0, 120)
+            : val
+          const textVal = stripSingleLineControlChars(String(val)).replace(/\s+/gu, ' ').trim()
+          if (cleanKey.length > 0 && textVal.length > 0) {
+            paramMap[cleanKey] = cleanVal
+            count += 1
+          }
+        }
+      }
+      if (count > 0) params = paramMap
+    } else {
+      return null
+    }
+  }
+  let controls: Record<string, string | boolean> | undefined
+  if (raw.controls !== undefined) {
+    if (!isPlainRecord(raw.controls)) return null
+    const controlMap: Record<string, string | boolean> = {}
+    let count = 0
+    for (const [key, val] of Object.entries(raw.controls)) {
+      if (count >= MAX_EXPLAIN_SNAPSHOT_CONTROL_KEYS) break
+      if (typeof val !== 'boolean' && typeof val !== 'string') continue
+      const cleanKey = stripSingleLineControlChars(key).replace(/\s+/gu, ' ').trim().slice(0, MAX_EXPLAIN_SNAPSHOT_CONTROL_KEY_CHARS)
+      if (cleanKey.length === 0) continue
+      controlMap[cleanKey] = typeof val === 'string'
+        ? val.slice(0, MAX_EXPLAIN_SNAPSHOT_CONTROL_VAL_CHARS)
+        : val
+      count += 1
+    }
+    if (count > 0) controls = controlMap
+  }
+  const summaryFromField = typeof raw.summary === 'string'
+    ? stripSingleLineControlChars(raw.summary).replace(/\s+/gu, ' ').trim().slice(0, MAX_EXPLAIN_STATE_SUMMARY_CHARS)
+    : ''
+  const derivedSummary = summaryFromField.length > 0
+    ? summaryFromField
+    : sanitizeExplainLiveState(raw) ?? ''
+  if (derivedSummary.length === 0 && controls === undefined) {
+    return null
+  }
+  return {
+    summary: derivedSummary,
+    ...(step === undefined ? {} : { step }),
+    ...(params === undefined ? {} : { params }),
+    ...(controls === undefined ? {} : { controls }),
+  }
 }
 
 /**
@@ -274,7 +361,19 @@ export function validateExplainFrameMessage(
   if (event.data.type === EXPLAIN_STATE_WIRE_KIND) {
     const cleanedState = sanitizeExplainLiveState(event.data)
     if (cleanedState === null) return null
-    return { kind: 'state', summary: cleanedState }
+    const snapshotCandidate = event.data.snapshot !== undefined
+      ? sanitizeExplainStateSnapshot(event.data.snapshot)
+      : sanitizeExplainStateSnapshot({
+        ...(event.data.step === undefined ? {} : { step: event.data.step }),
+        summary: cleanedState,
+        ...(event.data.params === undefined ? {} : { params: event.data.params }),
+        ...(event.data.controls === undefined ? {} : { controls: event.data.controls }),
+      })
+    return {
+      kind: 'state',
+      summary: cleanedState,
+      ...(snapshotCandidate === null ? {} : { snapshot: snapshotCandidate }),
+    }
   }
   if (event.data.type === EXPLAIN_ESCAPE_WIRE_KIND) {
     return { kind: 'escape' }
@@ -293,10 +392,10 @@ export function buildExplainFixPrompt(
   meta: Pick<ExplainWidgetMeta, 'title'>,
   errors: readonly ExplainRuntimeError[],
 ): string {
-  const widgetName = stripSingleLineControlChars(meta.title).replace(/\s+/gu, ' ').trim().slice(0, 80) || '讲解微件'
+  const widgetName = stripSingleLineControlChars(meta.title).replace(/\s+/gu, ' ').trim().slice(0, 80) || '交互演示卡片'
   const intro =
-    `交互式讲解微件「${widgetName}」在运行中触发了脚本异常。`
-    + '请修复其中的 JS/DOM 错误并重新调用 avenlo_explain_widget 生成自包含离线内联微件'
+    `交互演示卡片「${widgetName}」在运行中触发了脚本异常。`
+    + '请修复其中的脚本或页面错误并重新调用 avenlo_explain_widget 生成离线交互演示卡片'
     + '（不使用外部 CDN 或网络请求，继续使用 --avenlo-explain-* 主题变量适配亮暗模式）：'
   const capped = errors.slice(0, MAX_EXPLAIN_ERROR_REPORTS)
   const bullets = capped.map((item, idx) => {

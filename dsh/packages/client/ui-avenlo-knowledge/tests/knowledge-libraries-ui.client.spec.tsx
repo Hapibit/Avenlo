@@ -989,4 +989,185 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
       embedding.dispose()
     }
   })
+
+  it('clarifies global library fallback copy, dangerButton on file remove, disabled button hints, and narrow capsule a11y', async () => {
+    const libId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    const catalog: KnowledgeLibrarySummary[] = [
+      { id: libId, name: '通用资料库', fileCount: 2, indexedFileCount: 2, totalChunks: 8, lastSyncedAt: null, attachedWorkspaceIds: [] },
+    ]
+    const libraries: KnowledgeLibraryActions = {
+      listLibraries: vi.fn(async () => catalog),
+      createLibrary: vi.fn(async () => catalog[0]!),
+      renameLibrary: vi.fn(async () => catalog[0]!),
+      deleteLibrary: vi.fn(async () => {}),
+      workspaceLibraries: vi.fn(async (wsId: string): Promise<WorkspaceLibraryBinding> => ({
+        workspaceId: wsId,
+        attachedLibraryIds: [],
+        defaultLibraryId: null,
+        libraries: catalog,
+      })),
+      setWorkspaceLibraries: vi.fn(async (wsId: string): Promise<WorkspaceLibraryBinding> => ({
+        workspaceId: wsId,
+        attachedLibraryIds: [],
+        defaultLibraryId: null,
+        libraries: catalog,
+      })),
+      libraryStatus: vi.fn(async () => ({
+        workspaceRoot: '',
+        workspaceHash: 'hash-global',
+        indexedFileCount: 2,
+        ocrRequiredFiles: [],
+        errorFiles: [],
+        skippedLargeFiles: 0,
+        totalChunks: 8,
+        lastSyncedAt: '2026-11-24T09:00:00.000Z',
+        raglite: true as const,
+      })),
+      libraryFiles: vi.fn(async () => ({
+        total: 1,
+        offset: 0,
+        undocumentedOversizedCount: 0,
+        items: [{
+          path: '.avenlo/knowledge/notes.md',
+          format: 'text' as const,
+          size: 64,
+          status: 'indexed' as const,
+          chunkCount: 4,
+          sha256: 'a'.repeat(64),
+          revisionId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+          libraryId: libId,
+          libraryName: '通用资料库',
+        }],
+      })),
+      syncLibrary: vi.fn(async () => ({
+        workspaceRoot: '', workspaceHash: 'h', added: [], updated: [], removed: [], unchangedCount: 0, ocrRequired: [], errors: [],
+        skippedLargeFiles: 0, indexedFileCount: 2, totalChunks: 8, syncedAt: '2026-11-24T09:05:00.000Z',
+      })),
+      searchLibrary: vi.fn(async () => ({ workspaceRoot: '', autoSynced: false, totalHits: 0, hits: [] })),
+      removeLibraryOriginal: vi.fn(async () => {}),
+    }
+
+    const profileStore = createSnapshotStore({
+      status: 'ready' as const,
+      value: { embeddingMode: 'local' } satisfies KnowledgeProfileConfig,
+      base: {},
+      user: { embeddingMode: 'local' },
+      writable: true,
+      revision: 1,
+    })
+    const profile: ConfigForm<KnowledgeProfileConfig> = {
+      getSnapshot: () => profileStore.getSnapshot(),
+      subscribe: listener => profileStore.subscribe(listener),
+      mutate: vi.fn().mockResolvedValue(true),
+      set: vi.fn(),
+      unset: vi.fn(),
+    }
+    const embedding = createEmbeddingSettings(profile)
+    const sessionId = SessionId('settings-global-scope')
+    root = createRoot(container)
+    try {
+      await act(async () => {
+        root?.render(
+          <KnowledgeSettings
+            t={formatZh}
+            useSettingsSession={select => select(sessionId)}
+            useWorkspaces={select => select(workspacesFor(sessionId, '/repo/alpha', 'ws-alpha'))}
+            libraries={libraries}
+            workspaceStatus={vi.fn()}
+            workspaceFiles={vi.fn()}
+            uploadWorkspaceFile={vi.fn()}
+            syncWorkspace={vi.fn()}
+            searchWorkspaceIndex={vi.fn()}
+            embedding={embedding.actions}
+            useEmbeddingSettings={selector => selector(useSyncExternalStore(
+              listener => embedding.store.subscribe(listener),
+              () => embedding.store.getSnapshot(),
+            ))}
+          />,
+        )
+      })
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain('.avenlo/knowledge/notes.md')
+      })
+
+      // 1. Global fallback scope copy when catalog is non-empty and workspace has no explicit subset
+      expect(container.textContent).toContain(zh.libraryNoneAttached)
+      expect(container.textContent).not.toContain('尚未挂载任何资料库')
+
+      // 2. Disabled buttons carry clear explanatory titles
+      const createLibBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent === zh.libraryCreateButton)
+      expect(createLibBtn?.disabled).toBe(true)
+      expect(createLibBtn?.getAttribute('title')).toBe(zh.libraryCreateDisabledHint)
+
+      const saveEmbeddingBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent === zh.embeddingSave)
+      expect(saveEmbeddingBtn?.disabled).toBe(true)
+      expect(saveEmbeddingBtn?.getAttribute('title')).toBe(zh.settingsSaveInvalidHint)
+
+      // 3. Remove & confirm-remove file buttons apply dangerButton styling
+      const removeBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent === zh.fileRemove)
+      assert(removeBtn)
+      expect(removeBtn.className).toContain('dangerButton')
+      await act(async () => { removeBtn.click() })
+      const confirmRemoveBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent === zh.fileRemoveConfirm)
+      assert(confirmRemoveBtn)
+      expect(confirmRemoveBtn.className).toContain('dangerButton')
+
+      // 4. KnowledgeEntry narrow capsule trigger preserves indexed count in aria-label & title, and global upload shows global copy
+      const uploadFile = vi.fn().mockResolvedValue({
+        kind: 'saved' as const,
+        path: '.avenlo/knowledge/guide.md',
+        fileStatus: 'indexed' as const,
+      })
+      const entryStatus = vi.fn(async () => ({
+        workspaceRoot: '/repo/alpha',
+        workspaceHash: 'hash-ws',
+        indexedFileCount: 2,
+        ocrRequiredFiles: [],
+        errorFiles: [],
+        skippedLargeFiles: 0,
+        totalChunks: 8,
+        lastSyncedAt: '2026-11-24T09:00:00.000Z',
+        raglite: true as const,
+      }))
+      await act(async () => {
+        root?.render(
+          <KnowledgeEntry
+            sessionId={sessionId}
+            t={formatZh}
+            useSession={sessionHook(sessionId)}
+            useSessions={sessionCatalogHook(sessionId, '/repo/alpha')}
+            useWorkspaces={select => select(workspacesFor(sessionId, '/repo/alpha', 'ws-alpha'))}
+            status={entryStatus}
+            sync={vi.fn()}
+            libraries={libraries}
+            workspaceActions={{ status: entryStatus, sync: vi.fn(), searchIndex: vi.fn() }}
+            uploadWorkspaceFile={uploadFile}
+          />,
+        )
+      })
+      const trigger = container.querySelector<HTMLButtonElement>('button')
+      assert(trigger)
+      await vi.waitFor(() => {
+        expect(trigger.getAttribute('aria-label')).toBe(formatZh('capsuleAriaIndexed', { count: 2 }))
+      })
+      expect(trigger.getAttribute('title')).toBe(formatZh('capsuleTitleIndexed', { count: 2 }))
+
+      await act(async () => { trigger.click() })
+      await vi.waitFor(() => {
+        expect(document.body.querySelector('[role="dialog"]')).not.toBeNull()
+      })
+      const fileInput = document.body.querySelector<HTMLInputElement>('[role="dialog"] input[type="file"]')
+      assert(fileInput)
+      const file = new File(['hello'], 'guide.md', { type: 'text/markdown' })
+      Object.defineProperty(fileInput, 'files', { configurable: true, value: [file] })
+      await act(async () => {
+        fileInput.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+      await vi.waitFor(() => {
+        expect(document.body.querySelector('[role="dialog"]')?.textContent).toContain(zh.uploadIndexedGlobal)
+      })
+    } finally {
+      embedding.dispose()
+    }
+  })
 })

@@ -161,6 +161,9 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     {}, { persist: { name: 'dsh.sessions.current' } },
   )
   private mainReference: SessionReference | undefined
+  private blockedArchivedIds = new Set<SessionId>()
+  private blockedArchivedReason: string | undefined
+  private observedArchivedIds = new Set<SessionId>()
 
   /**
    * @param ctx - Client root Context.
@@ -189,6 +192,9 @@ class UiWorkspaceService extends Service implements UiWorkspace {
         reference?.release()
       }
     }, 'ui-workspace: Workspace navigation policy')
+    ctx.inject(['conversation'], () => {
+      this.syncArchivedComposerBlocks(this.workspaces.list.getSnapshot().archivedSessionIds)
+    })
   }
 
   connectWorkspace(workspaceId: WorkspaceId, options: Pick<StartSessionOptions, 'agentPreset'> = {}): Promise<SessionId> {
@@ -277,6 +283,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   }
 
   openSession(target: SessionTarget): void {
+    this.syncArchivedComposerBlocks(this.workspaces.list.getSnapshot().archivedSessionIds)
     this.replaceMain(target, this.lifetime.signal, 'reveal')
   }
 
@@ -406,11 +413,46 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     return result.value
   }
 
+  private syncArchivedComposerBlocks(archivedIds: readonly SessionId[]): void {
+    const blocks = this.ctx.get('conversation')?.blocks
+    if (blocks === undefined) return
+    const locale = this.ctx.get('locale')
+    if (locale === undefined) return
+    const next = new Set(archivedIds)
+    const reason = locale.bind('workspace')('archived.readOnlyComposer')
+    const reasonChanged = this.blockedArchivedReason !== reason
+    for (const id of next) {
+      if (reasonChanged || !this.blockedArchivedIds.has(id)) {
+        blocks.set(id, { reason })
+        this.blockedArchivedIds.add(id)
+      }
+    }
+    this.blockedArchivedReason = reason
+    for (const id of [...this.blockedArchivedIds]) {
+      if (!next.has(id)) {
+        blocks.set(id, undefined)
+        this.blockedArchivedIds.delete(id)
+      }
+    }
+  }
+
+  private clearAllArchivedComposerBlocks(): void {
+    const blocks = this.ctx.get('conversation')?.blocks
+    if (blocks !== undefined) {
+      for (const id of this.blockedArchivedIds) blocks.set(id, undefined)
+    }
+    this.blockedArchivedIds.clear()
+    this.blockedArchivedReason = undefined
+  }
+
   private watchNavigation(): () => void {
     let initial: 'waiting' | 'connecting' | 'done' = 'waiting'
+    this.observedArchivedIds = new Set(this.workspaces.list.getSnapshot().archivedSessionIds)
     const reconcile = (): void => {
       if (this.lifetime.signal.aborted) return
-      if (this.clearArchivedCurrent()) return
+      const currentArchived = this.workspaces.list.getSnapshot().archivedSessionIds
+      this.syncArchivedComposerBlocks(currentArchived)
+      if (this.clearNewlyArchivedCurrent(currentArchived)) return
       if (initial !== 'waiting') return
       const workspace = this.workspaces.list.getSnapshot()
       const sessions = this.sessions.list.getSnapshot()
@@ -435,6 +477,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     reconcile()
     return () => {
       this.lifetime.abort()
+      this.clearAllArchivedComposerBlocks()
       disposeSessions()
       disposeWorkspaces()
     }
@@ -480,11 +523,20 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     }
   }
 
-  /** @returns true when an archived current selection was cleared. */
-  private clearArchivedCurrent(): boolean {
+  /**
+   * Clear the current view only when a previously active selection transitions
+   * into the archived set. An already-archived session opened explicitly for
+   * read-only inspection stays open.
+   * @returns true when a newly archived current selection was cleared.
+   */
+  private clearNewlyArchivedCurrent(archivedIds: readonly SessionId[]): boolean {
+    const nextArchived = new Set(archivedIds)
     const current = this.mainReference?.sessionId
-    if (current === undefined
-      || !this.workspaces.list.getSnapshot().archivedSessionIds.includes(current)) return false
+    const newlyArchived = current !== undefined
+      && nextArchived.has(current)
+      && !this.observedArchivedIds.has(current)
+    this.observedArchivedIds = nextArchived
+    if (!newlyArchived) return false
     this.clearMain()
     return true
   }

@@ -420,7 +420,7 @@ export function ModelListEditor(props: ModelListEditorProps): ReactNode {
         footer={(
           <>
             <Button variant="outline" onClick={closePicker}>{t('cancel')}</Button>
-            <Button variant="outline" onClick={adoptPicked}>{t('fetchAdopt')}</Button>
+            <Button variant="primary" onClick={adoptPicked}>{t('fetchAdopt')}</Button>
           </>
         )}
       >

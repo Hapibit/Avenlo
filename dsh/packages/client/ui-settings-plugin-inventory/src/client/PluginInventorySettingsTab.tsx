@@ -91,7 +91,21 @@ function cardLabel(title: string, entryId: string | null, state: string): string
 }
 
 /** Preserve translated titles and shorten literal package or module name fallbacks in Settings. */
-function pluginText(row: PluginInventoryEntry | AgentPresetRow, resolveText: PluginInventorySettingsTabInjected['resolveText']) {
+function pluginText(
+  row: PluginInventoryEntry | AgentPresetRow,
+  resolveText: PluginInventorySettingsTabInjected['resolveText'],
+  t: Translate,
+) {
+  if (
+    row.moduleName === '@deepseek-ai/dsh-tool-subagent'
+    && row.entryId !== null
+    && entrySubtitle(row.entryId) === 'tool-subagent-fork'
+  ) {
+    return {
+      title: t('entry.toolSubagentFork.title'),
+      description: t('entry.toolSubagentFork.description'),
+    }
+  }
   const title = row.meta?.title
   return {
     title: typeof title === 'object' ? resolveText(title) : moduleShortName(title ?? row.moduleName),
@@ -100,9 +114,14 @@ function pluginText(row: PluginInventoryEntry | AgentPresetRow, resolveText: Plu
 }
 
 /** Match translated text alongside the row's technical module and entry identities. */
-function matches(row: PluginInventoryEntry | AgentPresetRow, normalizedQuery: string, resolveText: PluginInventorySettingsTabInjected['resolveText']): boolean {
+function matches(
+  row: PluginInventoryEntry | AgentPresetRow,
+  normalizedQuery: string,
+  resolveText: PluginInventorySettingsTabInjected['resolveText'],
+  t: Translate,
+): boolean {
   if (normalizedQuery.length === 0) return true
-  const { title, description } = pluginText(row, resolveText)
+  const { title, description } = pluginText(row, resolveText, t)
   return [row.moduleName, row.entryId, title, description]
     .some(value => value?.toLocaleLowerCase().includes(normalizedQuery))
 }
@@ -300,8 +319,8 @@ export function PluginInventorySettingsTab(
     else regularEntries.push(entry)
   }
 
-  const entryMatch = (entry: PluginInventoryEntry): boolean => matches(entry, normalizedQuery, resolveText)
-  const rowMatch = (row: AgentPresetRow): boolean => matches(row, normalizedQuery, resolveText)
+  const entryMatch = (entry: PluginInventoryEntry): boolean => matches(entry, normalizedQuery, resolveText, t)
+  const rowMatch = (row: AgentPresetRow): boolean => matches(row, normalizedQuery, resolveText, t)
   const filteredFailed = failedEntries.filter(entryMatch)
   const filteredRegular = regularEntries.filter(entryMatch)
   const globalCount = filteredFailed.length + filteredRegular.length
@@ -329,7 +348,7 @@ export function PluginInventorySettingsTab(
   /** Trailing status and detail facts for one row of the selected preset. */
   const presetRowCard = (preset: AgentPresetGroup, row: AgentPresetRow, index: number): ReactNode => {
     const key = `preset:${preset.id}:${String(index)}`
-    const { title, description } = pluginText(row, resolveText)
+    const { title, description } = pluginText(row, resolveText, t)
     const failed = row.fiberPhase === 'failed'
     const stateText = failed
       ? t('failedTag')
@@ -378,7 +397,7 @@ export function PluginInventorySettingsTab(
     providers?: readonly [AgentPresetGroup, ...AgentPresetGroup[]],
   ): ReactNode => {
     const key = `global:${entry.entryId}`
-    const { title, description } = pluginText(entry, resolveText)
+    const { title, description } = pluginText(entry, resolveText, t)
     const failed = entry.fiberPhase === 'failed'
     const stateText = failed
       ? t('failedTag')

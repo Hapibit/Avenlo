@@ -2,9 +2,12 @@
   position: relative;
   display: inline-flex;
   align-items: center;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .capsule {
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -16,7 +19,9 @@
   line-height: 1;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-  max-width: 280px;
+  min-width: 0;
+  max-width: min(320px, 100%);
+  overflow: hidden;
 }
 
 .observeTier {
@@ -55,9 +60,11 @@
 }
 
 .statusText {
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
   font-weight: 500;
 }
 
@@ -75,6 +82,7 @@
   font-size: 12px;
   line-height: 1;
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
   flex-shrink: 0;
   transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease, transform 100ms ease-out;
@@ -113,7 +121,7 @@
 
 @container (max-width: 640px) {
   .capsule {
-    max-width: 176px;
+    max-width: min(240px, calc(100cqi - 12px));
     padding: 0 4px 0 7px;
   }
 }

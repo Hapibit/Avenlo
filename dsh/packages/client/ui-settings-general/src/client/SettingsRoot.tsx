@@ -138,6 +138,7 @@ type PanelProps = {
   rows: readonly SettingsSectionRow[]
   renderSlot: SettingsRootComponentProps['renderSlot']
   activeId: string | undefined
+  closeLabel: string
   onSelect: (id: string) => void
   onClose: () => void
 }
@@ -147,7 +148,7 @@ type PanelProps = {
  * header button, a mask click, and document-level Escape (mounted only while
  * open, so the listener lifetime is the panel's).
  */
-function SettingsPanel({ rows, renderSlot, activeId, onSelect, onClose }: PanelProps) {
+function SettingsPanel({ rows, renderSlot, activeId, closeLabel, onSelect, onClose }: PanelProps) {
   // Entries can unmount underneath the requested id, so the render-time
   // projection falls back to the first row when the id is gone.
   const active = rows.find(r => r.id === activeId)?.id ?? rows[0]?.id
@@ -186,7 +187,13 @@ function SettingsPanel({ rows, renderSlot, activeId, onSelect, onClose }: PanelP
         <div className={css.content}>
           <div className={css.header}>
             <div className={css.actions}>{renderSlot('settings.action', {})}</div>
-            <button type="button" className={css.close} onClick={onClose}>
+            <button
+              type="button"
+              className={css.close}
+              aria-label={closeLabel}
+              title={closeLabel}
+              onClick={onClose}
+            >
               <IconCloseOutlineRegular size={14} />
               <span className={css.hiddenLabel}>{renderSlot('settings.close', {})}</span>
             </button>
@@ -316,7 +323,18 @@ export function SettingsRoot(props: SettingsRootComponentProps) {
         {renderSlot('settings.launcher', {
           wide, settingsOpen: open, openSettings: actions.open,
           ...(shortcut?.keys.length ? { settingsShortcut: { keys: shortcut.keys, aria: shortcut.aria } } : {}),
-          openOnboarding: (id) => { close(); setRequestedOnboarding(id) },
+          openOnboarding: (id) => {
+            if (onboardingSteps.some(step => step.id === id)) {
+              close()
+              setRequestedOnboarding(id)
+              return
+            }
+            if (rows.some(row => row.id === id)) {
+              openSection(id)
+              return
+            }
+            actions.open()
+          },
         }, { fallback: <Tooltip disabled={open} label={t('trigger')} shortcutKeys={shortcut?.keys}>
           <button
             type="button"
@@ -347,6 +365,7 @@ export function SettingsRoot(props: SettingsRootComponentProps) {
           rows={rows}
           renderSlot={renderSlot}
           activeId={activeId}
+          closeLabel={t('closeSettings')}
           onSelect={actions.select}
           onClose={close}
         />

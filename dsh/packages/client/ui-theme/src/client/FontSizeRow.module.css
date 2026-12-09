@@ -33,100 +33,149 @@
   color: var(--dsw-alias-label-tertiary);
 }
 
-/* Standard-size stepper with an always-visible arrow column and an external unit label. */
+/* Unified Apple input+unit+stepper control matching adjacent 36px General
+   Settings dropdowns: single hairline-framed capsule holding value, px unit,
+   compact stacked stepper arrows, and optional trailing disclosure trigger. */
 .control {
+  box-sizing: border-box;
   display: inline-flex;
-  align-items: center;
-  gap: 8px;
+  align-items: stretch;
+  height: 36px;
+  border: 0.5px solid var(--dsw-alias-settings-input-stroke, var(--dsw-alias-border-l3));
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-settings-input-fill, var(--dsw-alias-bg-layer-1));
+  box-shadow:
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.72),
+    0 1px 2px rgba(15, 23, 42, 0.045);
+  overflow: hidden;
+  transition:
+    border-color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    background-color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    box-shadow var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out);
+}
+
+:global(body[data-ds-dark-theme]) .control {
+  box-shadow:
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.06),
+    0 1px 2px rgba(0, 0, 0, 0.28);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .control:hover:not(:focus-within) {
+    border-color: var(--dsw-alias-border-l4);
+  }
+}
+
+.control:focus-within {
+  border-color: var(--dsw-alias-state-business-primary);
 }
 
 .stepper {
-  position: relative; /* the arrow column anchors to the pill's right edge */
   display: inline-flex;
   align-items: center;
+  justify-content: space-between;
+  gap: 2px;
+  min-width: 112px;
+  height: 100%;
+  padding: 0 4px;
+}
+
+.readout {
+  display: inline-flex;
+  align-items: baseline;
   justify-content: center;
-  min-width: 72px;
-  height: 36px;
-  border-radius: var(--dsw-radius-md);
-  background: var(--dsw-alias-bg-module-platform);
+  gap: 2px;
+  min-width: 44px;
+  padding: 0 2px;
 }
 
 .value {
   min-width: 18px;
-  text-align: center;
+  text-align: right;
   font-size: 14px;
+  font-weight: 500;
   line-height: 22px;
   font-variant-numeric: tabular-nums;
   color: var(--dsw-alias-label-primary);
 }
 
 .unit {
-  font-size: 14px;
-  line-height: 22px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
   color: var(--dsw-alias-label-secondary);
 }
 
-/* Arrow column: anchored right so the value stays pill-centered whether or
-   not the arrows are showing; revealed on hover/focus-within. Hidden with
-   opacity, not visibility: the buttons stay in tab order and in the
-   accessibility tree, so keyboard focus itself triggers the reveal. */
-.arrows {
-  position: absolute;
-  right: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  opacity: 0;
-}
-
-.stepper:hover .arrows,
-.stepper:focus-within .arrows {
-  opacity: 1;
-}
-
-/* Arrow buttons: small chips carrying a translucent wash of the layer-1
-   surface (white in light, the elevated layer in dark) over the module fill;
-   hover raises the full layer-1 chip. */
-.arrow {
+/* Crisp minus/plus steppers flanking the value inside the 36px capsule (no chevron collision with expander). */
+.stepBtn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 17px;
-  height: 12px;
-  padding: 0;
-  border: none;
-  border-radius: var(--dsw-radius-xs);
-  background: color-mix(in srgb, var(--dsw-alias-bg-layer-1) 75%, transparent);
-  color: var(--dsw-alias-label-primary);
-  cursor: pointer;
-}
-
-.arrow:hover:not(:disabled) {
-  background: var(--dsw-alias-bg-layer-1);
-}
-
-.arrow:disabled {
-  color: var(--dsw-alias-label-caption);
-  cursor: default;
-}
-
-/* Disclosure for the per-role font settings; rotates while open. */
-.expander {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 28px;
+  height: 28px;
   padding: 0;
   border: none;
   border-radius: var(--dsw-radius-xs);
   background: transparent;
-  color: var(--dsw-alias-label-tertiary);
+  color: var(--dsw-alias-label-primary);
   cursor: pointer;
+  transition:
+    background-color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out);
+}
+
+.stepBtn:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-state-business-primary);
+}
+
+.stepBtn:disabled {
+  color: var(--dsw-alias-label-dimmed);
+  opacity: 0.42;
+  cursor: default;
+}
+
+.stepBtn:focus-visible {
+  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -1px;
+}
+
+/* Integrated disclosure trigger for per-role font settings; separated by a hairline inside .control. */
+.expander {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 100%;
+  padding: 0;
+  border: none;
+  border-left: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  opacity: 1;
+  cursor: pointer;
+  transition:
+    background-color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    opacity var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out);
 }
 
 .expander:hover {
   background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+  opacity: 1;
+}
+
+.expander[aria-expanded='true'] {
+  background: var(--avenlo-gradient-primary-soft, var(--dsw-alias-state-business-tertiary));
+  color: var(--dsw-alias-state-business-primary);
+  opacity: 1;
+}
+
+.expander:focus-visible {
+  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -2px;
 }
 
 .expander svg {
@@ -138,6 +187,9 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .control,
+  .stepBtn,
+  .expander,
   .expander svg {
     transition: none;
   }

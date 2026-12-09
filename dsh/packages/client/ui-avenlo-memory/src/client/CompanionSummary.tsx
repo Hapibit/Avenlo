@@ -10,12 +10,13 @@ import type { NS } from './locales.ts'
 import css from './MemoryEntry.module.css'
 import settings from './CompanionSettings.module.css'
 import { HomeCard } from './HomeCard.tsx'
+import { physicalVitalTone, vitalReservePercent, type MeterTone } from './lifestyle-helpers.ts'
 
 type Translate = PropsLocale<typeof NS>['t']
 
-function StateBar({ label, value, metric }: { label: string; value: number; metric: string }): React.JSX.Element {
+function StateBar({ label, value, metric, tone }: { label: string; value: number; metric: string; tone?: MeterTone }): React.JSX.Element {
   const percent = Math.round(Math.max(0, Math.min(100, value * 100)))
-  return <div className={css.stateRow} data-metric={metric}>
+  return <div className={css.stateRow} data-metric={metric} data-tone={tone}>
     <span>{label}</span>
     <span className={css.stateTrack}>
       <meter
@@ -77,7 +78,14 @@ export function CompanionSummary({
       {!hideVitals && <HomeCard title={t('vitals')} className={settings.summaryCard ?? ''}>
         {vitals === undefined ? <p>{t('vitalsUnavailable')}</p> : <>
           <div className={settings.vitalsLabel}><Tag tone="neutral">{vitals.label}</Tag></div>
-          {(['hunger', 'thirst', 'sleepiness'] as const).map(key => <StateBar key={key} label={t(key)} value={vitals.current[key]} metric={key} />)}
+          {([
+            ['hunger', 'satiety'],
+            ['thirst', 'hydration'],
+            ['sleepiness', 'vitalEnergy'],
+          ] as const).map(([key, metric]) => {
+            const reserve = vitalReservePercent(vitals.current[key])
+            return <StateBar key={key} label={t(key)} value={reserve / 100} metric={metric} tone={physicalVitalTone(reserve)} />
+          })}
         </>}
       </HomeCard>}
     </div>}

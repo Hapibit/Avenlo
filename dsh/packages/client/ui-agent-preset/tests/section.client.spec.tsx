@@ -301,3 +301,13 @@ it('renders descriptions and allows selection without resize observation', () =>
   fireEvent.click(screen.getByRole('button', { name: `${en.setDefault}: Mine` }))
   expect(actions.makeDefault).toHaveBeenCalledWith('mine')
 })
+
+it('hides raw slug badges on built-in preset cards and labels the active default card clearly', () => {
+  view({ rows: [{ id: 'standard', isDefault: true }, { id: 'super-agent', isDefault: false }] })
+  const standardCard = rowFor('standard')
+  expect(standardCard.querySelector('code')).toBeNull()
+  expect(within(standardCard).getByText(en.inUse)).toBeTruthy()
+  const superAgentCard = rowFor('super-agent')
+  expect(superAgentCard.querySelector('code')).toBeNull()
+  expect(within(superAgentCard).getByText(en.presetSuperAgentName)).toBeTruthy()
+})

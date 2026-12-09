@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import observationRemote from '@deepseek-ai/dsh-avenlo-observation/remote'
 import practiceRemote from '@deepseek-ai/dsh-avenlo-practice/remote'
@@ -540,5 +542,21 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-observation', () => {
     expect(container.textContent).toContain(zh.statusUnavailable)
     const retryBtn = container.querySelector<HTMLButtonElement>('button')
     expect(retryBtn?.textContent).toBe(zh.settingsRetryButton)
+    expect(retryBtn?.getAttribute('title')).toBe(zh.settingsRetryButton)
+    expect(retryBtn?.getAttribute('aria-label')).toBe(zh.settingsRetryButton)
+  })
+
+  it('keeps the emergency stop button non-shrinking while ellipsizing status text on narrow viewports', () => {
+    const cssSource = readFileSync(
+      resolve(import.meta.dirname, '../src/client/ObservationCapsule.module.css'),
+      'utf8',
+    )
+    const statusTextBlock = cssSource.match(/\.statusText\s*\{[^}]+\}/)?.[0] ?? ''
+    const stopBtnBlock = cssSource.match(/\.stopBtn\s*\{[^}]+\}/)?.[0] ?? ''
+    expect(statusTextBlock).toContain('min-width: 0')
+    expect(statusTextBlock).toContain('overflow: hidden')
+    expect(statusTextBlock).toContain('text-overflow: ellipsis')
+    expect(stopBtnBlock).toContain('flex-shrink: 0')
+    expect(stopBtnBlock).toContain('white-space: nowrap')
   })
 })

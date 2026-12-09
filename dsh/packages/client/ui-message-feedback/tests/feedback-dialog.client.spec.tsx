@@ -92,12 +92,16 @@ describe('FeedbackDialog', () => {
 
     fireEvent.click(ui.getByRole('button', { name: commonZh.close }))
     expect(ui.dismiss).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(ui.getByRole('button', { name: commonZh.cancel }))
+    expect(ui.dismiss).toHaveBeenCalledTimes(2)
   })
 
-  it('disables Submit and the chips while a submission is in flight', () => {
+  it('disables Submit, Cancel, and the chips while a submission is in flight', () => {
     const ui = mount({ submitting: true })
 
     expect(ui.getByRole('button', { name: commonZh.submitting }).hasAttribute('disabled')).toBe(true)
+    expect(ui.getByRole('button', { name: commonZh.cancel }).hasAttribute('disabled')).toBe(true)
     const chips = ui.getByRole('group', { name: zh['dialog.categories'] }).querySelectorAll('button')
     expect([...chips].every(chip => chip.hasAttribute('disabled'))).toBe(true)
   })

@@ -8,7 +8,9 @@
   border: 0.5px solid var(--dsw-alias-settings-input-stroke, var(--dsw-alias-border-l4));
   border-radius: var(--dsw-radius-sm);
   background: var(--dsw-alias-settings-input-fill, var(--dsw-alias-bg-layer-1));
-  transition: border-color 140ms ease-out, background-color 140ms ease-out;
+  transition:
+    border-color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    background-color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out);
 }
 
 @media (hover: hover) and (pointer: fine) {

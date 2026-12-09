@@ -144,6 +144,8 @@ export function ObservationCapsule({
           <button
             type="button"
             className={css.stopBtn}
+            title={t('settingsRetryButton')}
+            aria-label={t('settingsRetryButton')}
             onClick={() => { setRetryNonce(current => current + 1) }}
           >
             {t('settingsRetryButton')}
@@ -201,6 +203,7 @@ export function ObservationCapsule({
         role="status"
         aria-label={t('capsuleAriaLabel')}
         data-avenlo-observation-capsule={hasControl ? 'control' : 'observe'}
+        data-ambient-state={uiState.ambientEnabled ? (uiState.ambientPaused ? 'paused' : 'active') : 'off'}
       >
         <span className={css.pulseDot} aria-hidden="true" />
         <span className={css.statusText} title={tierLabel}>{tierLabel}</span>

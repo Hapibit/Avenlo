@@ -34,8 +34,29 @@ class Entry {
 /** The session-keyed directory cache. Plain class — the owning service wires events and RPC. */
 export class CommandDirectory {
   private readonly entries = new Map<SessionId, Entry>()
+  private readonly listeners = new Set<() => void>()
 
   constructor(private readonly fetchCommands: FetchCommands) {}
+
+  /**
+   * Subscribe to catalog publication updates (ready or failed snapshots).
+   * @param listener - callback notified whenever any session catalog settles.
+   * @returns disposer removing the listener.
+   */
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
+  }
+
+  /**
+   * Synchronous snapshot of one session's cached commands.
+   * @param sessionId - session key.
+   * @returns the ready command list, or an empty array when not yet ready.
+   */
+  snapshot(sessionId: SessionId): readonly CommandDescriptor[] {
+    const entry = this.entries.get(sessionId)
+    return entry !== undefined && entry.state === 'ready' ? entry.commands : []
+  }
 
   /**
    * Current cache status for one session.
@@ -120,7 +141,10 @@ export class CommandDirectory {
       entry.state = 'failed'
       entry.lastError = error
     } finally {
-      if (epoch === entry.epoch) notifyWaiters(entry)
+      if (epoch === entry.epoch) {
+        notifyWaiters(entry)
+        for (const listener of [...this.listeners]) listener()
+      }
     }
   }
 

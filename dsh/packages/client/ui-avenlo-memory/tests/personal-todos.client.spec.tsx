@@ -124,6 +124,7 @@ it('ignores Enter during Chinese IME composition (isComposing or keyCode 229) an
   expect(composingEvent.defaultPrevented).toBe(true)
 
   // 2. KeyDown with legacy keyCode 229 also prevents default
+  // oxlint-disable-next-line typescript/no-deprecated -- Intentionally testing legacy IME keyCode 229 compatibility.
   const legacyComposingEvent = new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, bubbles: true, cancelable: true })
   input.dispatchEvent(legacyComposingEvent)
   expect(legacyComposingEvent.defaultPrevented).toBe(true)

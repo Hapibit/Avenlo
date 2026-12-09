@@ -1,12 +1,12 @@
 body {
   --dsw-linear-gradient-think: linear-gradient(180deg, #fff 20.19%, rgba(255, 255, 255, 0) 100%);
-  --dsw-linear-think-select: linear-gradient(180deg, #f5f6f7 20.19%, rgba(245, 246, 247, 0) 100%);
-  /* 阴影 */
-  --dsw-shadow-lv1: 0 2px 4px 0 rgba(0, 0, 0, 0.05);
-  --dsw-shadow-lv1-blur: 0 4px 12px 0 rgba(0, 0, 0, 0.02);
-  --dsw-shadow-lv2: 0 4px 12px 0 rgba(0, 0, 0, 0.02), 0 2px 8px 0 rgba(0, 0, 0, 0.04);
+  --dsw-linear-think-select: linear-gradient(180deg, #f4f7fc 20.19%, rgba(244, 247, 252, 0) 100%);
+  /* 阴影：双层接触阴影 + 蓝宝石环境漫射，克制立体 */
+  --dsw-shadow-lv1: 0 1px 2px 0 rgba(15, 23, 42, 0.05), 0 1px 3px 0 rgba(67, 56, 202, 0.03);
+  --dsw-shadow-lv1-blur: 0 4px 14px -2px rgba(15, 23, 42, 0.05), 0 2px 6px -2px rgba(67, 56, 202, 0.04);
+  --dsw-shadow-lv2: 0 2px 6px -1px rgba(15, 23, 42, 0.05), 0 8px 20px -4px rgba(30, 41, 82, 0.075);
   --dsw-shadow-lv3:
-    0 0 1px 0 rgba(0, 0, 0, 0.2), 0 0 4px 0 rgba(0, 0, 0, 0.02), 0 12px 32px 0 rgba(0, 0, 0, 0.08);
+    0 0 1px 0 rgba(15, 23, 42, 0.14), 0 6px 16px -3px rgba(30, 41, 82, 0.07), 0 20px 42px -10px rgba(30, 41, 82, 0.14);
   /* Elevation：浮层/面板/面型按钮的描边+投影三件套。0.5px 发丝描边画在
      box-shadow 里（组件配 border: 0，不占布局），叠两层极淡柔光；深色主题下
      柔光几乎不可见，由描边承担分离。描边颜色经 --dsw-elevation-stroke-color
@@ -32,16 +32,21 @@ body,
 body * {
   --dsw-elevation-stroke: 0 0 0 0.5px var(--dsw-elevation-stroke-color);
   --dsw-elevation-panel:
-    var(--dsw-elevation-stroke), 0 3px 8px 0 rgba(0, 0, 0, 0.03), 0 0 16px 0 rgba(0, 0, 0, 0.02);
+    var(--dsw-elevation-stroke), 0 1px 3px 0 rgba(15, 23, 42, 0.045), 0 10px 24px -6px rgba(30, 41, 82, 0.085);
   --dsw-elevation-prominent:
-    var(--dsw-elevation-stroke), 0 3px 8px 0 rgba(0, 0, 0, 0.04), 0 0 20px 0 rgba(0, 0, 0, 0.05);
+    var(--dsw-elevation-stroke), 0 4px 12px -2px rgba(15, 23, 42, 0.065), 0 20px 46px -10px rgba(24, 34, 72, 0.16);
   --dsw-elevation-soft:
-    var(--dsw-elevation-stroke), 0 4px 16px 0 rgba(0, 0, 0, 0.03), 0 0 24px 0 rgba(0, 0, 0, 0.03);
+    var(--dsw-elevation-stroke), 0 2px 6px -1px rgba(15, 23, 42, 0.04), 0 12px 28px -8px rgba(30, 41, 82, 0.08);
 }
 
 body[data-ds-dark-theme] {
-  --dsw-linear-gradient-think: linear-gradient(180deg, #151517 20.19%, rgba(21, 21, 23, 0) 100%);
-  --dsw-linear-think-select: linear-gradient(180deg, #232325 20.19%, rgba(35, 35, 37, 0) 100%);
+  --dsw-linear-gradient-think: linear-gradient(180deg, #0f1422 20.19%, rgba(15, 20, 34, 0) 100%);
+  --dsw-linear-think-select: linear-gradient(180deg, #1f263a 20.19%, rgba(31, 38, 58, 0) 100%);
+  --dsw-shadow-lv1: 0 1px 2px 0 rgba(2, 6, 20, 0.34);
+  --dsw-shadow-lv1-blur: 0 4px 14px -2px rgba(2, 6, 20, 0.38);
+  --dsw-shadow-lv2: 0 2px 8px -1px rgba(2, 6, 20, 0.42), 0 10px 24px -6px rgba(2, 6, 20, 0.48);
+  --dsw-shadow-lv3:
+    0 0 1px 0 rgba(255, 255, 255, 0.08), 0 8px 20px -4px rgba(2, 6, 20, 0.52), 0 22px 48px -10px rgba(2, 6, 20, 0.64);
 }
 
 /* ---------- 字体 ---------- */

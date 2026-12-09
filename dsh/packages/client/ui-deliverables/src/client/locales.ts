@@ -5,16 +5,16 @@ export const NS = 'deliverables'
 
 /** Simplified Chinese dictionary (the key-set source of truth). */
 export const zh = {
-  'presented.nativeUnavailable': '此文件没有可用的主机路径，请在侧边栏预览',
+  'presented.nativeUnavailable': '当前设备未找到文件路径，请在侧边栏预览',
   'presented.revealError': '无法在文件管理器中显示，请重试',
   'presented.directoryError': '无法打开所在文件夹，请重试',
   'presented.directoryOpening': '正在打开所在文件夹…',
   'presented.directoryOpened': '已请求打开所在文件夹',
   'presented.revealed': '已请求在文件管理器中显示',
   'presented.revealing': '正在文件管理器中显示…',
-  'presented.unavailable': '此主机没有可用的桌面，无法使用外部程序打开文件或文件夹；文件仍可在侧边栏预览',
+  'presented.unavailable': '当前环境不支持桌面操作，无法使用外部程序打开文件或文件夹；文件仍可在侧边栏预览',
   'presented.retry': '重试',
-  'presented.hostError': '无法读取主机桌面信息',
+  'presented.hostError': '无法读取当前设备的桌面信息',
   'presented.preview': '在侧边栏预览',
   'presented.previewButton': '在侧边栏打开 {name}',
   'presented.previewCard': '在侧边栏预览 {name}',

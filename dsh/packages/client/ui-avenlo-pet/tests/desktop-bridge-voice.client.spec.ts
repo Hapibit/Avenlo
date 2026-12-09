@@ -1256,4 +1256,96 @@ describe('desktop bridge ephemeral voice and single-pet call safety', () => {
       await bridge.done
     }
   })
+
+  it('strictly honors silentNotice quiet contract without triggering unsolicited TTS even when proactive voice is enabled', async () => {
+    const f = bridgeFixture()
+    f.first.renderer.ready = true
+    f.first.pendingAppearance = null
+    f.first.appearance = { id: 'fish', version: '1', revision: 1, actions: [{ name: 'idle', role: 'idle' }] }
+    f.first.profile.startupGreeting = { enabled: false, mode: 'off' }
+    f.first.profile.voiceBroadcast = true
+    f.first.profile.proactiveChat = {
+      enabled: true,
+      vibePreset: 'normal-buddy',
+      voiceEnabled: true,
+    }
+    const speechSpy = vi.fn(async () => {})
+    const whisperQueue: import('@deepseek-ai/dsh-avenlo-pet/types').PetWhisperView[] = []
+    let wakeWhisper: (() => void) | undefined
+    const pushWhisper = (item: import('@deepseek-ai/dsh-avenlo-pet/types').PetWhisperView): void => {
+      whisperQueue.push(item)
+      wakeWhisper?.()
+      wakeWhisper = undefined
+    }
+    f.remote.watchWhisper = async function* (signal: AbortSignal) {
+      while (!signal.aborted) {
+        if (whisperQueue.length > 0) {
+          yield whisperQueue.shift()!
+          continue
+        }
+        await new Promise<void>((resolve) => {
+          wakeWhisper = resolve
+          signal.addEventListener('abort', () => { resolve() }, { once: true })
+        })
+      }
+    }
+
+    f.remote.requestWhisper = vi.fn(async (_sid, reqId) => ({ queued: true as const, requestId: reqId }))
+    f.remote.cancelWhisper = vi.fn(async () => true)
+    const origOpen = f.desktop.open
+    f.desktop.open = vi.fn(async (req) => {
+      const res = await origOpen(req)
+      f.emit({ type: 'ready', petId: 'avenlo-pet', ownerToken: 'owner-quiet-test', generation: req.generation })
+      f.emit({ type: 'sleep-state', petId: 'avenlo-pet', ownerToken: 'owner-quiet-test', generation: req.generation, sleeping: false })
+      f.emit({ type: 'visibility-state', petId: 'avenlo-pet', ownerToken: 'owner-quiet-test', generation: req.generation, visible: true })
+      return res
+    })
+
+    const bridge = startPetDesktopBridge({
+      petId: 'avenlo-pet',
+      ownerToken: 'owner-quiet-test',
+      remote: f.remote,
+      desktop: f.desktop,
+      failureText: '桌宠操作失败',
+      actionFailedText: '动作未执行',
+      sessionFailedText: '请先选择一个对话。',
+      queryBalance: vi.fn(async () => null),
+      startChat: vi.fn(async () => 's' as SessionId),
+      newSession: vi.fn(async () => 's' as SessionId),
+      currentSession: f.getSession,
+      watchSession: f.watchSession,
+      speech: speechSpy,
+      proactiveVoiceEnabled: () => true,
+      onError: () => {},
+    })
+    try {
+      f.asset.resolve({ mime: 'video/webm', digest: 'a'.repeat(64), dataBase64: btoa('idle') })
+      await flush()
+      const openedGen = vi.mocked(f.desktop.open).mock.calls[0]?.[0]?.generation ?? 1
+      const presentedReqId = vi.mocked(f.desktop.present).mock.calls[0]?.[0]?.requestId ?? 'active'
+      f.emit({ type: 'prepared', petId: 'avenlo-pet', ownerToken: 'owner-quiet-test', generation: openedGen, requestId: presentedReqId, appearanceRevision: 1, ok: true })
+      await flush()
+      f.emit({ type: 'activated', petId: 'avenlo-pet', ownerToken: 'owner-quiet-test', generation: openedGen, requestId: presentedReqId, appearanceRevision: 1 })
+      await flush()
+
+      pushWhisper({
+        petId: 'avenlo-pet' as never,
+        sessionId: 'sess-1' as SessionId,
+        requestId: 'silent-notice-quiet-1',
+        generation: openedGen,
+        text: '写累了记得喝口水～',
+        expiresAt: Date.now() + 15_000,
+        silentNotice: true,
+      })
+      await flush()
+      expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({
+        generation: openedGen,
+        text: '写累了记得喝口水～',
+      }))
+      expect(speechSpy).not.toHaveBeenCalled()
+    } finally {
+      await bridge.dispose()
+      await bridge.done
+    }
+  })
 })

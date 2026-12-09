@@ -802,6 +802,7 @@ function SearchResults({
   useSessionStatus,
   open,
   onUnarchive,
+  onRetry,
   workspaces,
   archivedSessionIds,
   archivedFilter,
@@ -817,6 +818,8 @@ function SearchResults({
   archivedFilter: ArchivedFilter
   /** Unarchive an archived result row in place. */
   onUnarchive: (id: SessionNode['id']) => void
+  /** Retry the failed remote history search. */
+  onRetry: () => void
   query: string
   remote: RemoteSearchState
   resultLimit: number
@@ -841,6 +844,7 @@ function SearchResults({
     [list, workspaces, query, archivedSessionIds, archivedFilter, statuses, currentRemote, resultLimit],
   )
   const pending = currentRemote.status === 'loading'
+  const failed = currentRemote.status === 'error'
   const currentId = panelActive
     ? undefined
     : Object.values(list.byId).find(session => (session.retainedBy.mainView ?? 0) > 0)?.id
@@ -875,7 +879,15 @@ function SearchResults({
             ))}
           </div>
         )}
-        {!pending && results.items.length === 0 && (
+        {failed && (
+          <div className={css.searchError} role="alert">
+            <span>{t(results.items.length === 0 ? 'search.error' : 'search.partialError')}</span>
+            <button type="button" className={css.searchRetry} onClick={onRetry}>
+              {t('search.retry')}
+            </button>
+          </div>
+        )}
+        {!pending && !failed && results.items.length === 0 && (
           <div className={css.empty}>{t('search.noMatches')}</div>
         )}
         {results.hasMore && (
@@ -906,7 +918,6 @@ export function WorkspaceBrowser({
   startSession,
   open,
   requestSessionRename,
-  notifyArchivedNotOpenable,
   renameWorkspace,
   deleteWorkspace,
   insertWorkspaceBefore,
@@ -957,13 +968,10 @@ export function WorkspaceBrowser({
   const archivedFilter = useStore(s => s.archivedFilter ?? 'default')
   const groupExpansion = useStore(s => s.groupExpansion)
   const sessionOrderByAccount = useStore(s => s.sessionOrderByAccount)
-  // Archived sessions are not openable: the row stays visible under the
-  // filter but a click explains instead of navigating.
+  // Archived sessions can be opened for read-only inspection; the navigation
+  // service blocks composer submission and the Host ArchivedSessionGate prevents
+  // any model step while archived.
   const guardedOpen = (sessionId: SessionId): void => {
-    if (archivedSessionIds.includes(sessionId)) {
-      notifyArchivedNotOpenable()
-      return
-    }
     open(sessionId)
   }
   const leaveArchivedOnly = (): void => { actions.setArchivedFilter('default') }
@@ -1073,6 +1081,7 @@ export function WorkspaceBrowser({
   // does not silently drop an in-progress filter.
   const [query, setQuery] = useState('')
   const [searchExpanded, setSearchExpanded] = useState(false)
+  const [searchRetryEpoch, setSearchRetryEpoch] = useState(0)
   const [revealSessionId, setRevealSessionId] = useState<SessionId | undefined>(undefined)
   const normalizedQuery = sanitizeSearchQuery(query).trim()
   const [remoteSearch, setRemoteSearch] = useState<RemoteSearchState>({
@@ -1090,14 +1099,13 @@ export function WorkspaceBrowser({
   const composingRef = useRef(false)
 
   const openSearchResult = (sessionId: SessionId): void => {
-    if (archivedSessionIds.includes(sessionId)) {
-      notifyArchivedNotOpenable()
-      return
-    }
     setRevealSessionId(sessionId)
     setQuery('')
     setSearchExpanded(false)
     open(sessionId)
+  }
+  const retrySearch = (): void => {
+    setSearchRetryEpoch(current => current + 1)
   }
   const acknowledgeSessionReveal = (sessionId: SessionId): void => {
     setRevealSessionId(current => current === sessionId ? undefined : current)
@@ -1185,7 +1193,7 @@ export function WorkspaceBrowser({
       window.clearTimeout(timer)
       controller.abort()
     }
-  }, [normalizedQuery, searchSessions])
+  }, [normalizedQuery, searchSessions, searchRetryEpoch])
 
   // Rename dialog (browser-owned so it outlives row unmounts during collapse).
   // The stored title decides whether confirming is a real rename; the draft is
@@ -1409,6 +1417,7 @@ export function WorkspaceBrowser({
               useSessionStatus={useSessionStatus}
               open={openSearchResult}
               onUnarchive={onSessionUnarchive}
+              onRetry={retrySearch}
               workspaces={workspaces}
               archivedSessionIds={archivedSessionIds}
               archivedFilter={archivedFilter}
@@ -1526,7 +1535,7 @@ export function WorkspaceBrowser({
           <>
             <Button variant="outline" disabled={deleting} onClick={closeDelete}>{t('cancel')}</Button>
             <Button
-              variant="outline"
+              variant="primary"
               className={actionsCss.deleteAction}
               disabled={deleting}
               onClick={confirmDelete}

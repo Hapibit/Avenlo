@@ -232,7 +232,7 @@ describe('fork and rename rows', () => {
     const { state, setMenuOpen } = openMenu()
     const forkSession = vi.fn()
     render(<ForkSessionMenuItem {...menuRow(state)} forkSession={forkSession} />)
-    fireEvent.click(screen.getByRole('menuitem', { name: '分叉会话' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '分支会话' }))
     expect(forkSession).toHaveBeenCalledWith(sid('one'))
     expect(setMenuOpen).toHaveBeenCalledWith(false)
     expect(callOrder(setMenuOpen)).toBeLessThan(callOrder(forkSession))
@@ -442,7 +442,7 @@ describe('SessionArchiveConfirmDialog', () => {
       '进行中的回合',
       '2 个运行中的子智能体：reviewer、child-2',
       '1 个后台任务：pnpm run build',
-      '1 条定时提醒：check the build',
+      '1 条定时任务：check the build',
     ])
     fireEvent.click(screen.getByRole('button', { name: '停止并归档' }))
     expect(stopAndArchiveSession).toHaveBeenCalledWith(sid('one'))
@@ -738,7 +738,7 @@ describe('RowActionToast', () => {
   it.each([
     ['pinFailed', '置顶失败，请稍后重试'],
     ['unpinFailed', '取消置顶失败，请稍后重试'],
-    ['archivedNotOpenable', '已归档对话暂时无法查看，请取消归档后查看'],
+    ['archivedNotOpenable', '已归档会话暂时无法查看，请取消归档后查看'],
     ['defaultWorkspaceFailed', '无法创建默认工作区，请通过“选择工作区”选择文件夹'],
   ] as const)('shows the %s warning and takes it down when its hold ends', async (kind, text) => {
     const { dismissToast, notify } = await toastSurface()
@@ -816,7 +816,7 @@ it('shows effective Session shortcuts while menu clicks keep the row target', ()
   expect(screen.getAllByRole('menuitem').map(item => item.getAttribute('aria-keyshortcuts')))
     .toEqual(['Alt+Meta+R', 'Alt+Meta+F', 'Shift+Meta+A'])
   fireEvent.click(screen.getByRole('menuitem', { name: '重命名' }))
-  fireEvent.click(screen.getByRole('menuitem', { name: '分叉会话' }))
+  fireEvent.click(screen.getByRole('menuitem', { name: '分支会话' }))
   fireEvent.click(screen.getByRole('menuitem', { name: '归档会话' }))
   expect(requestSessionRename).toHaveBeenCalledWith(ROW.sessionId, ROW.displayTitle)
   expect(forkSession).toHaveBeenCalledWith(ROW.sessionId)

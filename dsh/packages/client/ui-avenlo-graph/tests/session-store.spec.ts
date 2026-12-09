@@ -1365,4 +1365,30 @@ describe('GraphSessionStore debounced persistence, reopen recovery, and 3-way me
     }
     expect(store.getState().nodes[0]?.data.label).toBe('Step 0')
   })
+
+  it('keeps the untouched default starter graph clean across initial mount, legacy storage hydration, and undo back to baseline', () => {
+    const store = getGraphSessionStore('starter-clean-check', 'untitled')
+    expect(store.getState().dirty).toBe(false)
+    expect(store.getState().status).toBeUndefined()
+
+    // Edit and undo back to untouched starter graph -> returns clean (dirty=false)
+    store.pushHistory()
+    store.setNodes(nodes => nodes.map((node, idx) => (idx === 0 ? relabel(node, '已修改节点') : node)), { markDirty: true })
+    expect(store.getState().dirty).toBe(true)
+    store.undo()
+    expect(store.getState().dirty).toBe(false)
+
+    // Legacy localStorage payload storing an untouched starter graph with dirty:true rehydrates cleanly
+    const legacyId = 'starter-legacy-rehydrate'
+    const starterGraph = fromGraph(store.getState().nodes, store.getState().edges, 'untitled')
+    localStorage.setItem(`${GRAPH_STORAGE_PREFIX}:${legacyId}`, JSON.stringify(starterGraph))
+    localStorage.setItem(`${GRAPH_STORAGE_PREFIX}:${legacyId}:meta`, JSON.stringify({
+      dirty: true,
+      name: 'untitled',
+    }))
+    resetGraphSessionStores()
+    const rehydrated = getGraphSessionStore(legacyId, 'untitled')
+    expect(rehydrated.getState().dirty).toBe(false)
+    expect(rehydrated.getState().status).toBeUndefined()
+  })
 })

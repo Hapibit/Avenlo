@@ -30,6 +30,15 @@ import {
 import { en, zh, type GraphKey } from './locales.ts'
 import { superviseGraphWrites } from './write-supervisor.ts'
 
+export {
+  buildGraphTemplate,
+  GRAPH_TEMPLATES,
+  type BuiltGraphTemplate,
+  type GraphTemplateDefinition,
+  type GraphTemplateId,
+  type GraphTemplateLocale,
+} from './graph-templates.ts'
+
 /** Locale namespace owned by this plugin. */
 export const NS = 'avenloGraph'
 const TAB_ID = '@deepseek-ai/dsh-client-ui-avenlo-graph'

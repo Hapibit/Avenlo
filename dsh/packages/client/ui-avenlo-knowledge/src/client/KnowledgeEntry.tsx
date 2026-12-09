@@ -1,15 +1,17 @@
 /** Read-only workspace knowledge status capsule and lightweight popover mounted in the Session header utilities. */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type * as React from 'react'
 import { createPortal } from 'react-dom'
 import type { WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
-import type { KnowledgeStatus, WorkspaceLibraryBinding } from '@deepseek-ai/dsh-avenlo-knowledge/types'
+import type { KnowledgeLocalPdfOcrStatus, KnowledgeStatus, WorkspaceLibraryBinding } from '@deepseek-ai/dsh-avenlo-knowledge/types'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { useAnchoredPosition, useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type { HostObservable, InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type { EmbeddingSettingsState } from './embedding-settings.ts'
 import css from './KnowledgeEntry.module.css'
 import { KnowledgeIndexSearch } from './KnowledgeIndexSearch.tsx'
-import { formatKnowledgeError, isKnowledgeImeComposing, type NS } from './locales.ts'
+import { formatKnowledgeError, isKnowledgeImeComposing, type KnowledgeUiKey, type NS } from './locales.ts'
+import type { OcrSettingsState } from './ocr-settings.ts'
 import type { KnowledgeEntryInjected } from './remote.ts'
 
 /** Props supplied to {@link KnowledgeEntry} by `conversation.session.header.utilities`. */
@@ -32,9 +34,24 @@ export function summarizeWorkspacePath(rawPath: string): string {
  * @param props - Session identity, Session and Workspace selectors, localized dictionary, and injected Remote actions.
  * @returns Header status capsule and optional popover, or `null` when the Session has no associated workspace.
  */
+const NOOP_UNSUBSCRIBE = (): void => {}
+const EMPTY_EMBEDDING_STATE: EmbeddingSettingsState | null = null
+const EMPTY_OCR_STATE: OcrSettingsState | null = null
+
+function useOptionalObservable<T>(source: HostObservable<T> | undefined, fallback: T): T {
+  return useSyncExternalStore(
+    useCallback(
+      (listener: () => void) => (source === undefined ? NOOP_UNSUBSCRIBE : source.subscribe(listener)),
+      [source],
+    ),
+    () => (source === undefined ? fallback : source.getSnapshot()),
+    () => (source === undefined ? fallback : source.getSnapshot()),
+  )
+}
+
 export function KnowledgeEntry({
   sessionId, useSession, useSessions, useWorkspaces, workspaceActions, subscribeReset, renderOriginal, prefillDraft,
-  uploadWorkspaceFile, libraries, t, ...sessionActions
+  uploadWorkspaceFile, libraries, openSettings, embeddingSettings, ocrSettings, localPdfOcrStatus, t, ...sessionActions
 }: KnowledgeEntryProps): React.JSX.Element {
   const workspace = useWorkspaces((snapshot) => {
     const matches = snapshot.items.filter(item => item.sessionIds.includes(sessionId))
@@ -58,6 +75,10 @@ export function KnowledgeEntry({
       {...(prefillDraft === undefined ? {} : { prefillDraft })}
       {...(isRoot && uploadWorkspaceFile !== undefined ? { uploadWorkspaceFile } : {})}
       {...(isRoot && libraries !== undefined ? { libraries } : {})}
+      {...(openSettings === undefined ? {} : { openSettings })}
+      {...(embeddingSettings === undefined ? {} : { embeddingSettings })}
+      {...(ocrSettings === undefined ? {} : { ocrSettings })}
+      {...(localPdfOcrStatus === undefined ? {} : { localPdfOcrStatus })}
       {...(workspace === undefined ? {} : { citationWorkspaceId: workspace.workspaceId })}
       sessionId={sessionId}
       t={t}
@@ -85,6 +106,7 @@ function formatSyncTime(iso: string): string {
 function WorkspaceKnowledgeEntry({
   targetId, sessionId, citationWorkspaceId, workspacePath, blank, t, status, watchStatus,
   subscribeReset, searchIndex, sync, renderOriginal, prefillDraft, uploadWorkspaceFile, libraries,
+  openSettings, embeddingSettings, ocrSettings, localPdfOcrStatus,
 }: WorkspaceEntryProps): React.JSX.Element | null {
   const [open, setOpen] = useState(false)
   const [placement, setPlacement] = useState<{ readonly side: 'top' | 'bottom'; readonly align: 'start' | 'end' }>({
@@ -105,10 +127,20 @@ function WorkspaceKnowledgeEntry({
   const [binding, setBinding] = useState<WorkspaceLibraryBinding | null>(null)
   const [bindingBusy, setBindingBusy] = useState(false)
   const [bindingError, setBindingError] = useState<string | null>(null)
+  const [quickCreateOpen, setQuickCreateOpen] = useState(false)
+  const [quickCreateName, setQuickCreateName] = useState('')
+  const [quickCreateBusy, setQuickCreateBusy] = useState(false)
+  const [quickCreateError, setQuickCreateError] = useState<string | null>(null)
+  const [quickCreateNotice, setQuickCreateNotice] = useState<string | null>(null)
+  const [ocrRuntimeStatus, setOcrRuntimeStatus] = useState<KnowledgeLocalPdfOcrStatus | null>(null)
+  const [externalSearchQuery, setExternalSearchQuery] = useState<{ readonly query: string; readonly seq: number } | null>(null)
   const syncRequest = useRef<AbortController | undefined>(undefined)
   const quickUploadRequest = useRef<AbortController | undefined>(undefined)
   const bindingRequest = useRef<AbortController | undefined>(undefined)
+  const quickCreateRequest = useRef<AbortController | undefined>(undefined)
   const quickUploadPickerRef = useRef<HTMLInputElement | null>(null)
+  const embeddingState = useOptionalObservable(embeddingSettings, EMPTY_EMBEDDING_STATE)
+  const ocrState = useOptionalObservable(ocrSettings, EMPTY_OCR_STATE)
   const wrapperRef = useRef<HTMLDivElement | null>(null)
   const buttonRef = useRef<HTMLButtonElement | null>(null)
   const popoverRef = useRef<HTMLDivElement | null>(null)
@@ -172,6 +204,8 @@ function WorkspaceKnowledgeEntry({
     quickUploadRequest.current = undefined
     bindingRequest.current?.abort()
     bindingRequest.current = undefined
+    quickCreateRequest.current?.abort()
+    quickCreateRequest.current = undefined
   }, [])
 
   const effectivePath = kbStatus?.workspaceRoot ?? workspacePath
@@ -198,6 +232,19 @@ function WorkspaceKnowledgeEntry({
     })()
     return () => { controller.abort() }
   }, [attachedLibrarySignature, citationWorkspaceId, hasWorkspaceScope, libraries, open, remote, statusRevision, t])
+
+  useEffect(() => {
+    if (!open || remote !== undefined || localPdfOcrStatus === undefined) return
+    const controller = new AbortController()
+    void localPdfOcrStatus(controller.signal)
+      .then((next) => {
+        if (!controller.signal.aborted) setOcrRuntimeStatus(next)
+      })
+      .catch(() => {
+        // OCR readiness probe degrades gracefully to configured form state.
+      })
+    return () => { controller.abort() }
+  }, [localPdfOcrStatus, open, remote, statusRevision])
 
   useEffect(() => {
     if (!open) return
@@ -278,7 +325,8 @@ function WorkspaceKnowledgeEntry({
           setQuickUploadMessage(t('uploadPartialSuccess', { succeeded, failed }))
         } else {
           setQuickUploadFailed(false)
-          setQuickUploadMessage(t('uploadIndexed'))
+          const isGlobalTarget = hasGlobalScope || quickUploadLibraryId !== undefined || kbStatus?.raglite === true
+          setQuickUploadMessage(t(isGlobalTarget ? 'uploadIndexedGlobal' : 'uploadIndexed'))
         }
         retryStatus()
       }
@@ -286,6 +334,33 @@ function WorkspaceKnowledgeEntry({
       if (quickUploadRequest.current === controller) {
         quickUploadRequest.current = undefined
         setQuickUploading(false)
+      }
+    }
+  }
+
+  const handleQuickCreateLibrary = async (event: React.FormEvent<HTMLFormElement>): Promise<void> => {
+    event.preventDefault()
+    const trimmed = quickCreateName.trim()
+    if (trimmed === '' || libraries?.createLibrary === undefined || quickCreateRequest.current !== undefined) return
+    const controller = new AbortController()
+    quickCreateRequest.current = controller
+    setQuickCreateBusy(true)
+    setQuickCreateError(null)
+    setQuickCreateNotice(null)
+    try {
+      const created = await libraries.createLibrary(trimmed, controller.signal)
+      if (!controller.signal.aborted) {
+        setQuickCreateName('')
+        setQuickCreateOpen(false)
+        setQuickCreateNotice(t('quickCreateLibrarySuccess', { name: created.name }))
+        retryStatus()
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) setQuickCreateError(formatKnowledgeError(error, t))
+    } finally {
+      if (quickCreateRequest.current === controller) {
+        quickCreateRequest.current = undefined
+        setQuickCreateBusy(false)
       }
     }
   }
@@ -384,6 +459,7 @@ function WorkspaceKnowledgeEntry({
       const detail = (event as CustomEvent<{
         readonly sessionId?: unknown
         readonly open?: unknown
+        readonly query?: unknown
         readonly anchorRect?: { readonly top?: number; readonly left?: number }
       } | undefined>).detail
       if (typeof detail?.sessionId === 'string' && detail.sessionId !== sessionId) return
@@ -393,6 +469,9 @@ function WorkspaceKnowledgeEntry({
         return
       }
       if (detail?.open === undefined && Date.now() - lastDismissedAt.current < 180) return
+      if (typeof detail?.query === 'string' && detail.query.trim() !== '') {
+        setExternalSearchQuery(prev => ({ query: detail.query as string, seq: (prev?.seq ?? 0) + 1 }))
+      }
       const vw = window.innerWidth
       const vh = window.innerHeight
       const width = Math.min(360, Math.max(240, vw - 24))
@@ -413,6 +492,22 @@ function WorkspaceKnowledgeEntry({
   const capsuleLabel = statusError !== null || (streamDisconnected && kbStatus === null)
     ? t('statusUnavailable')
     : hasCount ? t('capsuleIndexed', { count: indexedCount }) : t('capsuleLabel')
+
+  const retrievalReadinessKey: KnowledgeUiKey = remote !== undefined
+    ? 'readinessRagflow'
+    : embeddingState?.available === true && embeddingState.configured
+      ? ((embeddingState.savedMode ?? embeddingState.mode) === 'bailian' ? 'readinessSemanticCloud' : 'readinessSemanticLocal')
+      : 'readinessKeywordOnly'
+  const semanticActive = retrievalReadinessKey !== 'readinessKeywordOnly'
+  const ocrReadinessKey: KnowledgeUiKey | null = remote !== undefined
+    ? null
+    : (ocrState?.available === true && ocrState.configured) || ocrRuntimeStatus?.source === 'custom'
+      ? 'readinessOcrEnabled'
+      : ocrRuntimeStatus?.source === 'bundled' || ocrRuntimeStatus?.bundledAvailable === true
+        ? 'readinessOcrBundled'
+        : 'readinessOcrOff'
+  const ocrActive = ocrReadinessKey === 'readinessOcrEnabled' || ocrReadinessKey === 'readinessOcrBundled'
+  const canQuickCreateLibrary = remote === undefined && libraries?.createLibrary !== undefined
 
   const title = t('popoverTitle')
   const panel = (
@@ -471,6 +566,108 @@ function WorkspaceKnowledgeEntry({
             ×
           </button>
         </div>
+      </div>
+
+      {(openSettings !== undefined || canQuickCreateLibrary) && (
+        <div className={css.quickNavRow} data-avenlo-kb-quick-nav="">
+          {openSettings !== undefined && (
+            <button
+              type="button"
+              className={css.quickNavBtn}
+              data-avenlo-kb-open-settings=""
+              onClick={() => {
+                setOpen(false)
+                openSettings()
+              }}
+            >
+              {t('quickManageSettings')}
+            </button>
+          )}
+          {canQuickCreateLibrary && (
+            <button
+              type="button"
+              className={css.quickNavBtn}
+              aria-expanded={quickCreateOpen}
+              data-avenlo-kb-quick-create-toggle=""
+              onClick={() => {
+                setQuickCreateError(null)
+                setQuickCreateOpen(prev => !prev)
+              }}
+            >
+              {t('quickCreateLibraryButton')}
+            </button>
+          )}
+        </div>
+      )}
+
+      {quickCreateOpen && canQuickCreateLibrary && (
+        <form className={css.quickCreateForm} onSubmit={(event) => { void handleQuickCreateLibrary(event) }}>
+          <input
+            type="text"
+            className={css.quickCreateInput}
+            maxLength={80}
+            placeholder={t('quickCreateLibraryPlaceholder')}
+            aria-label={t('quickCreateLibraryPlaceholder')}
+            value={quickCreateName}
+            disabled={quickCreateBusy}
+            onChange={(event) => { setQuickCreateName(event.currentTarget.value) }}
+          />
+          <button
+            type="submit"
+            className={css.syncBtn}
+            disabled={quickCreateBusy || quickCreateName.trim() === ''}
+            data-avenlo-kb-quick-create-submit=""
+          >
+            {t('quickCreateLibrarySubmit')}
+          </button>
+          <button
+            type="button"
+            className={css.syncBtn}
+            disabled={quickCreateBusy}
+            onClick={() => {
+              setQuickCreateOpen(false)
+              setQuickCreateError(null)
+            }}
+          >
+            {t('quickCreateLibraryCancel')}
+          </button>
+        </form>
+      )}
+
+      {quickCreateNotice !== null && (
+        <div className={css.quickUploadStatus} role="status">{quickCreateNotice}</div>
+      )}
+      {quickCreateError !== null && (
+        <div className={css.errorBanner}>
+          <span role="alert" className={css.error}>{quickCreateError}</span>
+          <button type="button" className={css.syncBtn} onClick={() => { setQuickCreateError(null) }}>
+            {t('dismissError')}
+          </button>
+        </div>
+      )}
+
+      <div
+        className={css.readinessRow}
+        role="group"
+        aria-label={t('readinessGroupLabel')}
+        data-avenlo-kb-readiness=""
+      >
+        <span
+          className={semanticActive ? `${css.readinessPill} ${css.readinessPillActive}` : css.readinessPill}
+          data-readiness-kind="retrieval"
+          data-active={semanticActive ? 'true' : undefined}
+        >
+          {t(retrievalReadinessKey)}
+        </span>
+        {ocrReadinessKey !== null && (
+          <span
+            className={ocrActive ? `${css.readinessPill} ${css.readinessPillActive}` : css.readinessPill}
+            data-readiness-kind="ocr"
+            data-active={ocrActive ? 'true' : undefined}
+          >
+            {t(ocrReadinessKey)}
+          </span>
+        )}
       </div>
 
       {quickUploadMessage !== null && (
@@ -561,18 +758,19 @@ function WorkspaceKnowledgeEntry({
               t={t}
               compactFilters
               hidePathPrefix={remote !== undefined}
+              {...(externalSearchQuery === null ? {} : { externalQuery: externalSearchQuery })}
+              {...(prefillDraft === undefined ? {} : {
+                prefillDraft,
+                onAskCurrentPage: async (draft: string) => {
+                  await prefillDraft(sessionId, draft)
+                  setOpen(false)
+                },
+              })}
               {...(renderOriginal === undefined || (citationWorkspaceId === undefined && kbStatus.raglite !== true) ? {} : {
                 renderOriginal,
-                ...(prefillDraft === undefined ? {} : {
-                  prefillDraft,
-                  onAskCurrentPage: async (draft: string) => {
-                    await prefillDraft(sessionId, draft)
-                    setOpen(false)
-                  },
-                }),
-                citationWorkspaceId: citationWorkspaceId ?? '',
-                sessionId,
               })}
+              citationWorkspaceId={citationWorkspaceId ?? ''}
+              sessionId={sessionId}
             />
           )}
 
@@ -676,8 +874,8 @@ function WorkspaceKnowledgeEntry({
         ref={buttonRef}
         type="button"
         className={css.capsule}
-        title={statusError === null ? t('capsuleTitle') : capsuleLabel}
-        aria-label={statusError === null ? t('capsuleLabel') : capsuleLabel}
+        title={statusError === null ? (hasCount ? t('capsuleTitleIndexed', { count: indexedCount }) : t('capsuleTitle')) : capsuleLabel}
+        aria-label={statusError === null ? (hasCount ? t('capsuleAriaIndexed', { count: indexedCount }) : t('capsuleLabel')) : capsuleLabel}
         aria-haspopup="dialog"
         aria-expanded={open}
         onClick={handleToggle}

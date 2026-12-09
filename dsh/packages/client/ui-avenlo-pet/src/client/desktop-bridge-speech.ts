@@ -518,7 +518,7 @@ export function createPetBridgeSpeechController(host: PetBridgeSpeechHost): PetB
           returnAfterMs: 6000,
         }).catch(onError)
       }
-      playLocalSpeech(result.generation, text, 'proactive')
+      // Strictly honor the `silentNotice` quiet contract: bubble-only, never unsolicited TTS.
       return
     }
     const attempt = whisper, item = getProjection(), frame = getView()

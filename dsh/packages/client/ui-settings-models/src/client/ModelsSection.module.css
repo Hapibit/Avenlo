@@ -40,6 +40,13 @@
   color: var(--dsw-alias-state-success-primary);
 }
 
+.loadingNotice {
+  margin: 4px 0 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
 .rows {
   list-style: none;
   /* Extra air between the title/intro block and the first provider card. */
@@ -111,6 +118,27 @@
 
 .credentialDotMissing {
   background: var(--dsw-alias-state-error-primary);
+}
+
+.credentialStatus {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.credentialStatusConfigured {
+  color: var(--dsw-alias-state-success-primary);
+}
+
+.credentialStatusMissing {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.credentialStatusText {
+  white-space: nowrap;
 }
 
 .accountStatus {
@@ -755,11 +783,13 @@ select.input {
 
 .deleteConfirm:not(:disabled) {
   border-color: var(--dsw-alias-state-error-primary);
-  color: var(--dsw-alias-state-error-primary);
+  background: var(--dsw-alias-state-error-primary);
+  color: var(--dsw-alias-label-primary-foreground);
 }
 
 .deleteConfirm:hover:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-hover-danger);
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 88%, var(--dsw-alias-label-primary));
+  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 88%, var(--dsw-alias-label-primary));
 }
 
 /* Icon-button label seat: named for assistive tech and for the tests that

@@ -142,13 +142,13 @@ export function KnowledgeFileActions({
       <Button variant="outline" size="sm" disabled={pending !== undefined || confirm !== undefined}
         onClick={() => { selectedRevision.current = { sha256, revisionId }; picker.current?.click() }}>{t('fileUpdate')}</Button>
       {removable && !confirm &&
-        <Button variant="outline" size="sm" disabled={pending !== undefined}
+        <Button variant="outline" size="sm" className={css.dangerButton} disabled={pending !== undefined}
           onClick={() => { setConfirm({ sha256, revisionId }) }}>{t('fileRemove')}</Button>}
     </div>
     {confirm && <div className={css.confirmPrompt}>
       <p className={css.hint}>{t('fileRemovePrompt', { name })}</p>
       <div className={css.actions}>
-        <Button variant="outline" size="sm" onClick={() => { void run({ kind: 'remove', ...confirm }) }}>{t('fileRemoveConfirm')}</Button>
+        <Button variant="outline" size="sm" className={css.dangerButton} onClick={() => { void run({ kind: 'remove', ...confirm }) }}>{t('fileRemoveConfirm')}</Button>
         <Button variant="ghost" size="sm" onClick={() => { setConfirm(undefined) }}>{t('fileRemoveCancel')}</Button>
       </div>
     </div>}

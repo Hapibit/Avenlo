@@ -339,7 +339,7 @@ export function SidebarRoot({
           <button
             type="button"
             className={clsx(css.brand, css.wide)}
-            aria-label={t('session.new.label')}
+            aria-label={t('brand.home')}
             aria-keyshortcuts={newShortcut?.aria}
             onClick={openNewSession}
           >

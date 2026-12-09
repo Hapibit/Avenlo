@@ -18,6 +18,21 @@ export type {
 } from './ObservationSettingsPage.tsx'
 export { NS, en, zh } from './locales.ts'
 export type { ObservationUiKey } from './locales.ts'
+export {
+  MAX_PRACTICE_GLOB_BRACE_EXPANSIONS,
+  evaluatePracticePathProtection,
+  expandPracticeGlobBraces,
+  isWindowsPracticeClient,
+  matchPracticeGlob,
+  normalizePracticeRelativePath,
+  previewPracticePathProtection,
+} from './practice-path-preview.ts'
+export type {
+  PracticeClientNavigator,
+  PracticePathMatchOptions,
+  PracticePathPreviewResult,
+  PracticePathVerdict,
+} from './practice-path-preview.ts'
 export { unwrapObservationRemote } from './remote.ts'
 export type {
   ObservationCapsuleInjected,

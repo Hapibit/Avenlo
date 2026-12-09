@@ -51,6 +51,7 @@
 .card {
   box-sizing: border-box;
   position: relative; /* overlay anchor positioning context */
+  isolation: isolate;
   display: flex;
   flex-direction: column;
   /* figma Input 75:8208: 12px between the text area and the button row; the
@@ -62,12 +63,16 @@
   padding-top: 8px;
   /* Input stroke: the light neutral (l2, one step above the menus' l1),
      drawn as the elevation hairline so it costs no layout; the shadow is the
-     soft elevation tier. Fill: the input surface token (elevated in dark). */
+     soft elevation tier paired with sapphire-kissed lift. Fill rides ::before
+     so backdrop-filter never traps fixed-position descendants. */
   border: 0;
   --dsw-elevation-stroke-color: var(--dsw-alias-border-l2);
   border-radius: var(--dsw-radius-xl);
-  background: var(--dsw-specific-input-major);
-  box-shadow: var(--dsw-elevation-soft);
+  background: transparent;
+  box-shadow:
+    var(--dsw-elevation-soft),
+    0 10px 28px -12px rgba(79, 70, 229, 0.08);
+  transition: box-shadow 180ms var(--dsw-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
   /* The draft text follows the Settings font-size preference (the textarea,
      mirror, and backdrop all inherit from here, so the three layers stay in
      step); the line height keeps the default 10px leading via the shared px
@@ -83,8 +88,33 @@
   --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
 }
 
+.card::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(18px) saturate(150%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.88);
+  pointer-events: none;
+}
+
+:global(body[data-ds-dark-theme]) .card {
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l3);
+  box-shadow:
+    var(--dsw-elevation-soft),
+    0 12px 32px -12px rgba(0, 0, 0, 0.42);
+}
+
+:global(body[data-ds-dark-theme]) .card::before {
+  background: color-mix(in srgb, var(--dsw-specific-input-major) 92%, rgba(15, 23, 42, 0.45));
+  backdrop-filter: blur(18px) saturate(145%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+}
+
 .card:focus-within {
-  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
+  --dsw-elevation-stroke-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 42%, var(--dsw-alias-border-l3));
 }
 
 /* No-workspace trigger state: an inset 1px dashed outline marks the card as a
@@ -371,12 +401,19 @@
   background: transparent;
   color: var(--dsw-alias-label-secondary);
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition:
+    background-color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    transform var(--dsw-duration-micro, 110ms) var(--dsw-ease-tactile, ease-out);
 }
 
 .add:hover:not(:disabled) {
   background: var(--dsw-alias-interactive-bg-hover);
   color: var(--dsw-alias-label-primary);
+}
+
+.add:active:not(:disabled) {
+  transform: scale(0.93);
 }
 
 .add:disabled {
@@ -422,8 +459,7 @@
   cursor: default;
 }
 
-/* Primary send (Stitch 30px circle): bright pastel sakura fill + crisp white arrow
-   when idle, glossy sakura-orchid gradient + white arrow when ready to send. */
+/* Primary send (30px circle): calm neutral well when idle, crisp cobalt fill when ready to send. */
 .primary {
   display: grid;
   place-items: center;
@@ -434,15 +470,30 @@
   border: none;
   border-radius: 999px;
   corner-shape: round;
-  background: linear-gradient(135deg, #f04b98 0%, #e63b8c 55%, #a155f7 100%);
-  color: var(--dsw-static-neutral-00, #ffffff);
+  background: var(--avenlo-gradient-primary, var(--dsw-alias-button-primary-fill));
+  color: var(--dsw-alias-label-primary-foreground, #ffffff);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.24),
+    0 2px 8px -2px color-mix(in srgb, var(--dsw-alias-state-business-primary) 42%, transparent);
   cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease, transform 140ms ease;
+  transition:
+    background-color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    box-shadow var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    transform var(--dsw-duration-micro, 110ms) var(--dsw-ease-tactile, ease-out);
 }
 
-.primary:hover:not(:disabled) {
-  background: linear-gradient(135deg, #e23b89 0%, #d92d7f 55%, #9333ea 100%);
-  box-shadow: 0 3px 10px rgba(232, 39, 123, 0.22);
+@media (hover: hover) and (pointer: fine) {
+  .primary:hover:not(:disabled) {
+    background: var(--avenlo-gradient-primary-hover, var(--dsw-alias-button-primary-hover));
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.28),
+      0 4px 12px -2px color-mix(in srgb, var(--dsw-alias-state-business-primary) 50%, transparent);
+  }
+}
+
+.primary:active:not(:disabled) {
+  transform: scale(0.93);
 }
 
 /* Call hang-up variant: uses danger red so a concurrent running task's blue
@@ -463,22 +514,29 @@
 }
 
 .primary:disabled:not(.hangUp) {
-  background: linear-gradient(135deg, #f8bfd8 0%, #f4b2cf 100%);
-  box-shadow: none;
-  color: var(--dsw-static-neutral-00, #ffffff);
+  background: var(--avenlo-gradient-primary-soft, color-mix(in srgb, var(--dsw-alias-state-business-primary) 13%, var(--dsw-alias-bg-layer-1)));
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--dsw-alias-state-business-primary) 20%, transparent);
+  color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 64%, transparent);
   opacity: 1;
 }
 
 :global(body[data-ds-dark-theme]) .primary:disabled:not(.hangUp) {
-  background: rgba(244, 114, 182, 0.28);
-  box-shadow: none;
-  color: rgba(255, 255, 255, 0.84);
+  background: var(--avenlo-gradient-primary-soft, rgba(145, 155, 255, 0.16));
+  box-shadow: inset 0 0 0 0.5px rgba(165, 180, 252, 0.20);
+  color: rgba(165, 180, 252, 0.68);
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .card,
   .cardWorkspaceTrigger::after,
+  .add,
   .primary {
-    transition: none;
+    transition: background-color 120ms ease-out, color 120ms ease-out;
+  }
+
+  .add:active:not(:disabled),
+  .primary:active:not(:disabled) {
+    transform: none;
   }
 
   .pending {

@@ -15,6 +15,7 @@ import type {
   ConversationViewDefinition,
   ConversationViewNode,
 } from './contract/conversation.ts'
+import { en } from './locales.ts'
 
 /** View target and Definition kind for the per-Session context aggregate card. */
 export const SESSION_AGGREGATE_TARGET = 'session-aggregate'
@@ -90,8 +91,7 @@ function isSessionAggregateSnapshot(value: unknown): value is SessionAggregateSn
 export function readSessionAggregateSnapshot(
   views: { readonly get: (target: never) => unknown },
 ): SessionAggregateSnapshot | undefined {
-  const reader = views as unknown as { readonly get: (target: string) => unknown }
-  const raw = reader.get(SESSION_AGGREGATE_TARGET)
+  const raw: unknown = Reflect.apply(views.get, views, [SESSION_AGGREGATE_TARGET])
   return isSessionAggregateSnapshot(raw) ? raw : undefined
 }
 
@@ -367,9 +367,12 @@ function countApprovedReviewItems(content: unknown, meta: unknown): number {
 
 function formatKnowledgeCitationTitle(path: string, page?: number): string {
   const name = basenameOfPath(path)
-  return page !== undefined && Number.isInteger(page) && page > 0
-    ? `${name} · p.${page}`
-    : name
+  if (page === undefined || !Number.isInteger(page) || page <= 0) return name
+  const params: Readonly<Record<string, string>> = { name, page: String(page) }
+  return en['aggregate.sourcesKnowledgeCitationWithPage'].replace(
+    /\{(name|page)\}/g,
+    (_, token: string) => params[token] ?? '',
+  )
 }
 
 function collectKnowledgeCitations(

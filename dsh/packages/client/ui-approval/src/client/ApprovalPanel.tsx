@@ -1,7 +1,7 @@
 /** Composer takeover for one pending approval waterfall. */
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { Button, StateDot } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { ApprovalComposerProps, PendingApproval } from './contract/slots.ts'
+import type { ApprovalComposerProps, ApprovalDecision, PendingApproval } from './contract/slots.ts'
 import css from './ApprovalPanel.module.css'
 
 /**
@@ -25,6 +25,7 @@ function ApprovalFlow({ pending, reason, detail, t }: {
   t: ApprovalComposerProps['t']
 }) {
   const [answered, setAnswered] = useState(false)
+  const [feedback, setFeedback] = useState('')
   const waiting = useRef(false)
   const active = useRef(true)
   const composing = useRef(false)
@@ -33,15 +34,29 @@ function ApprovalFlow({ pending, reason, detail, t }: {
     active.current = true
     return () => { active.current = false }
   }, [])
-  const answer = (outcome: 'allowed-once' | 'rejected'): void => {
+  const answer = (decision: ApprovalDecision): void => {
     if (waiting.current || !pending.answerable) return
     waiting.current = true
     setAnswered(true)
-    void pending.answer(outcome).catch(() => {
+    void pending.answer(decision).catch(() => {
       if (!active.current || !pending.answerable) return
       waiting.current = false
       setAnswered(false)
     })
+  }
+  const reject = (): void => {
+    const trimmed = feedback.trim()
+    answer(trimmed.length > 0 ? { outcome: 'rejected', feedback: trimmed } : 'rejected')
+  }
+  const feedbackKeydown = (event: KeyboardEvent<HTMLInputElement>): void => {
+    if (event.key !== 'Enter') return
+    if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
+    // oxlint-disable-next-line typescript/no-deprecated -- IME 229 covers engines without isComposing.
+    if (event.repeat || composing.current || compositionEnded.current || event.nativeEvent.isComposing || event.keyCode === 229) return
+    if (feedback.trim().length === 0) return
+    event.preventDefault()
+    event.stopPropagation()
+    reject()
   }
   const keydown = (event: KeyboardEvent<HTMLDivElement>): void => {
     const element = event.target as Element
@@ -54,8 +69,10 @@ function ApprovalFlow({ pending, reason, detail, t }: {
     event.stopPropagation()
     // oxlint-disable-next-line typescript/no-deprecated -- IME 229 covers engines without isComposing.
     if (event.repeat || composing.current || compositionEnded.current || event.nativeEvent.isComposing || event.keyCode === 229) return
-    answer(event.key === 'Enter' ? 'allowed-once' : 'rejected')
+    if (event.key === 'Enter') answer('allowed-once')
+    else reject()
   }
+  const hasFeedback = feedback.trim().length > 0
   return (
     <div className={css.root} data-approval-key={pending.key} aria-busy={answered}
       onKeyDown={keydown}
@@ -74,13 +91,30 @@ function ApprovalFlow({ pending, reason, detail, t }: {
           <div className={css.headline}>{reason ?? t('escalation', { toolName: pending.toolName })}</div>
           {detail !== null && <div className={css.command}>{detail}</div>}
         </div>
+        <div className={css.feedbackRow}>
+          <input
+            type="text"
+            className={css.feedbackInput}
+            value={feedback}
+            disabled={answered}
+            placeholder={t('rejectFeedback.placeholder')}
+            aria-label={t('rejectFeedback.aria')}
+            onChange={(event) => { setFeedback(event.target.value) }}
+            onKeyDown={feedbackKeydown}
+          />
+        </div>
         <div className={css.actionRow}>
-          <Button variant="outline" className={css.reject} disabled={answered} onClick={() => { answer('rejected') }}>
-            {t('reject')}
+          <Button variant="outline" className={css.reject} disabled={answered} onClick={reject}>
+            {hasFeedback ? t('rejectWithFeedback') : t('reject')}
           </Button>
-          <Button variant="primary" disabled={answered} onClick={() => { answer('allowed-once') }}>
-            {t('allowOnce')}
-          </Button>
+          <div className={css.allowGroup}>
+            <Button variant="outline" disabled={answered} onClick={() => { answer('allowed-session') }}>
+              {t('allowSession')}
+            </Button>
+            <Button variant="primary" disabled={answered} onClick={() => { answer('allowed-once') }}>
+              {t('allowOnce')}
+            </Button>
+          </div>
         </div>
       </div>
     </div>

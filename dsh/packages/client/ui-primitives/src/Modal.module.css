@@ -26,7 +26,7 @@
   position: absolute;
   inset: 0;
   background: var(--dsw-alias-bg-mask-1);
-  animation: modalEnter var(--ds-transition-duration) var(--ds-ease-in-out);
+  animation: modalMaskEnter 170ms ease-out;
 }
 
 /* Dialogs use the prominent elevation on the secondary layer. */
@@ -45,16 +45,30 @@
   border-radius: var(--dsw-radius-panel);
   background: var(--dsw-alias-bg-layer-2);
   box-shadow: var(--dsw-elevation-prominent);
-  animation: modalEnter var(--ds-transition-duration) var(--ds-ease-in-out);
+  animation: modalDialogEnter var(--dsw-duration-sheet, 250ms) var(--dsw-ease-sheet, cubic-bezier(0.32, 0.72, 0, 1));
 }
 
-@keyframes modalEnter {
+@keyframes modalMaskEnter {
   from { opacity: 0; }
   to { opacity: 1; }
 }
 
+@keyframes modalDialogEnter {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .mask::after, .dialog { animation: none; }
+  .mask::after,
+  .dialog {
+    animation: modalMaskEnter 130ms ease-out;
+  }
 }
 
 .dialog:focus {
@@ -86,6 +100,7 @@
   font-size: 16px;
   line-height: 24px;
   font-weight: 500; /* figma wt510, rendered 500 */
+  letter-spacing: var(--dsw-tracking-heading, -0.015em);
   color: var(--dsw-alias-label-primary);
 }
 
@@ -101,10 +116,21 @@
   background: transparent;
   cursor: pointer;
   color: var(--dsw-alias-label-secondary);
+  transition:
+    background-color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    transform var(--dsw-duration-micro, 110ms) var(--dsw-ease-tactile, ease-out);
 }
 
-.close:hover {
-  background: var(--dsw-alias-interactive-bg-hover);
+@media (hover: hover) and (pointer: fine) {
+  .close:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
+  }
+}
+
+.close:active {
+  transform: scale(0.94);
 }
 
 /* Description and body share the 332px content column (24px side pads). */

@@ -120,6 +120,10 @@ export async function mountPracticeUi(ctx: Context, contribution: TypertRemoteCo
   const withdraw = await ctx.remote.$mount(contribution)
   const ui = ctx.inject(['remote.avenloPractice'], (inner) => {
     const namespace = inner.remote.avenloPractice
+    const practiceRemote: Partial<typeof namespace> = namespace
+    const inspectSlotsFn = practiceRemote.inspectSlots
+    const listProtectedSlotsFn = practiceRemote.listProtectedSlots
+    const revokeTurnLeaseFn = practiceRemote.revokeTurnLease
     const actions: PracticeCapsuleInjected = {
       hooks: { directoryFlow: {
         getSnapshot: () => inner.slots.entries('conversation.session.header.directoryFlow').length > 0,
@@ -146,6 +150,33 @@ export async function mountPracticeUi(ctx: Context, contribution: TypertRemoteCo
         if (!result.ok) throw result.error
         return result.value
       },
+      ...(typeof inspectSlotsFn === 'function'
+        ? {
+            inspectSlots: async (sessionId, filePath, signal) => {
+              const result = await inspectSlotsFn(sessionId, filePath, signal)
+              if (!result.ok) throw result.error
+              return result.value
+            },
+          }
+        : {}),
+      ...(typeof listProtectedSlotsFn === 'function'
+        ? {
+            listProtectedSlots: async (sessionId, signal) => {
+              const result = await listProtectedSlotsFn(sessionId, signal)
+              if (!result.ok) throw result.error
+              return result.value
+            },
+          }
+        : {}),
+      ...(typeof revokeTurnLeaseFn === 'function'
+        ? {
+            revokeTurnLease: async (sessionId, signal) => {
+              const result = await revokeTurnLeaseFn(sessionId, signal)
+              if (!result.ok) throw result.error
+              return result.value
+            },
+          }
+        : {}),
       subscribeReset: listener => inner.on('connection/reset', listener),
     }
     inner.slots.inject('conversation.session.header.utilities', () => inner.slots.register(

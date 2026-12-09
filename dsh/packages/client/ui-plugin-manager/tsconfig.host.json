@@ -6,9 +6,13 @@
     "tsBuildInfoFile": "lib/tsconfig.host.tsbuildinfo"
   },
   "files": [
-    "src/index.ts"
+    "src/index.ts",
+    "src/mcp-servers.ts"
   ],
   "references": [
+    {
+      "path": "./tsconfig.types.json"
+    },
     {
       "path": "../../../vendor/cordis"
     },

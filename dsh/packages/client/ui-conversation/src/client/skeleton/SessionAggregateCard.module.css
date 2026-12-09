@@ -155,13 +155,9 @@
 .sectionTitle {
   margin: 0;
   font-size: 12px;
-  font-weight: 400;
+  font-weight: 500;
   line-height: 16px;
-  color: #86868e;
-}
-
-:global(body[data-ds-dark-theme]) .sectionTitle {
-  color: rgb(156, 162, 176);
+  color: var(--dsw-alias-label-tertiary);
 }
 
 /* Bare + icon matching main.html (thin muted stroke, soft hover) */
@@ -220,7 +216,7 @@
   border: none;
   border-radius: var(--dsw-radius-xs);
   background: transparent;
-  color: #2f2f35;
+  color: var(--dsw-alias-label-primary);
   font: inherit;
   font-size: 12.5px;
   font-weight: 400;
@@ -229,20 +225,11 @@
   white-space: nowrap;
   overflow: hidden;
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
-}
-
-:global(body[data-ds-dark-theme]) .srow {
-  color: rgb(228, 230, 238);
+  transition: background-color 120ms var(--dsw-ease-tactile, ease-out), color 120ms ease;
 }
 
 @media (hover: hover) {
   .srow:hover {
-    background: #f5f5f5;
-    color: #0d0d0d;
-  }
-
-  :global(body[data-ds-dark-theme]) .srow:hover {
     background: var(--dsw-alias-interactive-bg-hover);
     color: var(--dsw-alias-label-primary);
   }
@@ -478,13 +465,13 @@
 }
 
 .subagentIconRunning {
-  background: #fbeff3;
-  color: #be3a6b;
+  background: var(--dsw-alias-state-business-tertiary);
+  color: var(--dsw-alias-state-business-primary);
 }
 
 .subagentIconError {
-  background: #fdf0f3;
-  color: #c22846;
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 12%, transparent);
+  color: var(--dsw-alias-state-error-primary);
 }
 
 :global(body[data-ds-dark-theme]) .subagentIcon {
@@ -493,13 +480,13 @@
 }
 
 :global(body[data-ds-dark-theme]) .subagentIconRunning {
-  background: rgba(232, 39, 123, 0.18);
-  color: #f996c2;
+  background: var(--dsw-alias-state-business-tertiary);
+  color: var(--dsw-alias-state-business-primary);
 }
 
 :global(body[data-ds-dark-theme]) .subagentIconError {
-  background: rgba(244, 63, 94, 0.18);
-  color: #fda4af;
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 16%, transparent);
+  color: var(--dsw-alias-state-error-primary);
 }
 
 .subagentMain {

@@ -39,6 +39,8 @@ export const zh = {
   active: '运行中',
   failed: '启动失败',
   unloading: '卸载中',
+  'entry.toolSubagentFork.title': '子智能体分支委派工具（继承上下文）',
+  'entry.toolSubagentFork.description': '让智能体继承当前对话上下文创建分支子智能体执行任务，并获取运行结果。',
 } satisfies Record<string, string>
 
 /** Plugin inventory locale key union. */
@@ -83,4 +85,6 @@ export const en = {
   active: 'Running',
   failed: 'Failed to start',
   unloading: 'Unloading',
+  'entry.toolSubagentFork.title': 'Subagent fork delegation tool (inherits context)',
+  'entry.toolSubagentFork.description': 'Let the agent fork a subagent that inherits the current conversation context and return its result.',
 } satisfies Record<PluginInventoryLocaleKey, string>

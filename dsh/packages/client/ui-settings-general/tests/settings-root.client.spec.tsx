@@ -288,11 +288,12 @@ describe('SettingsPanel chrome seats', () => {
     expect(screen.getByRole('dialog', { name: 'Settings Title' })).toBeTruthy()
   })
 
-  it('names the close button through the visually-hidden close seat text', () => {
+  it('names the close button with localized aria-label, title, and visually-hidden text', () => {
     mount()
     openPanel()
-    const close = screen.getByRole('button', { name: 'Close' })
-    expect(close.hasAttribute('aria-label')).toBe(false)
+    const close = screen.getByRole('button', { name: 'Close settings' })
+    expect(close.getAttribute('aria-label')).toBe('Close settings')
+    expect(close.getAttribute('title')).toBe('Close settings')
     expect(close.textContent).toContain('Close')
   })
 
@@ -308,7 +309,7 @@ describe('SettingsPanel close paths', () => {
   it('closes via the header button and restores trigger focus', async () => {
     mount()
     const trigger = openPanel()
-    fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Close settings' }))
     expect(screen.queryByRole('dialog')).toBeNull()
     await vi.waitFor(() => { expect(document.activeElement).toBe(trigger) })
   })
@@ -497,6 +498,19 @@ it('explicitly reopens one onboarding editor during an existing session', () => 
   act(() => { (call?.[1] as { complete: () => void }).complete() })
   renderSlot.mockClear()
   expect(screen.queryByTestId('onboarding')).toBeNull()
+})
+
+it('routes openOnboarding with a settings section id directly to that section', () => {
+  const { renderSlot } = mount({
+    onboardingActive: false,
+    rows: [
+      { id: 'general', order: 0, label: 'General' },
+      { id: 'models', order: 10, label: 'Models' },
+    ],
+  })
+  const launcher = renderSlot.mock.calls.find(call => call[0] === 'settings.launcher')
+  act(() => { (launcher?.[1] as { openOnboarding: (id: string) => void }).openOnboarding('models') })
+  expect(screen.getByTestId('section-models')).toBeTruthy()
 })
 
 it('opens Account from the contributed sidebar launcher', () => {

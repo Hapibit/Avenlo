@@ -393,11 +393,13 @@ export function planWebWalkTarget(input: {
   readonly stageWidth: number
   readonly viewportWidth: number
   readonly movement: PetMovement
+  readonly minX?: number
+  readonly maxX?: number
   readonly random?: () => number
 }): { readonly targetX: number; readonly direction: 'left' | 'right' } | null {
   const margin = Math.max(12, Math.min(48, Math.round(input.movement.margin * (input.stageWidth / PET_REF_WIDTH))))
-  const minX = margin
-  const maxX = input.viewportWidth - input.stageWidth - margin
+  const minX = Math.max(margin, input.minX ?? margin)
+  const maxX = Math.min(input.viewportWidth - input.stageWidth - margin, input.maxX ?? (input.viewportWidth - input.stageWidth - margin))
   if (maxX - minX < 36) return null
   const scale = Math.max(0.38, input.stageWidth / PET_REF_WIDTH)
   const minDist = Math.max(48, input.movement.minDist * scale)

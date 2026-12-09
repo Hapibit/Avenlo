@@ -1,6 +1,6 @@
 {
   "name": "@deepseek-ai/dsh-client-ui-avenlo-pet",
-  "description": "Avenlo pet owner controls and restricted desktop projection",
+  "description": "Avenlo desktop pet settings page, proactive/organizer controls, browser floating carrier, todo reminder scheduler, and native Electron bridge",
   "version": "0.2.1-rc.5",
   "type": "module",
   "main": "lib/index.js",
@@ -34,8 +34,8 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/deepseek-ai/deepseek-harness.git",
-    "directory": "packages/client/ui-avenlo-pet"
+    "url": "git+https://github.com/Hapibit/Avenlo.git",
+    "directory": "dsh/packages/client/ui-avenlo-pet"
   },
   "dsh": {
     "client": {
