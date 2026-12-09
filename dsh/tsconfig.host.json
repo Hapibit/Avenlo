@@ -5,7 +5,8 @@
   "extends": "./tsconfig.base.json",
   "compilerOptions": {
     "noEmit": true,
-    "rewriteRelativeImportExtensions": false
+    "rewriteRelativeImportExtensions": false,
+    "tsBuildInfoFile": "./.dsh-build/tsconfig.host.tsbuildinfo"
   },
   "include": [
     "apps/web/tests/collapse-timing.e2e.ts",

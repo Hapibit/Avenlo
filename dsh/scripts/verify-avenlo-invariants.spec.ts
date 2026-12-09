@@ -5,6 +5,8 @@ import {
   findPluginStateViolations,
   findProtectedContextViolations,
   findRemoteAuthViolations,
+  findUnknownCastViolations,
+  findWorkaroundCommentViolations,
   REMOTE_AUTH_EXEMPT_MARKER,
   scanRepository,
 } from './verify-avenlo-invariants.ts'
@@ -118,6 +120,44 @@ describe('verify-avenlo-invariants', () => {
       }`,
     )
     expect(remoteViolations.map(v => v.rule)).toEqual(['companion-root-session-subagent-guard'])
+  })
+
+  it('catches WORKAROUND/HACK/TEMPORARY marker comments while ignoring domain identifiers and strings', () => {
+    const bad = findWorkaroundCommentViolations(
+      'packages/avenlo/memory/src/example.ts',
+      [
+        'const isTemporaryMemory = true',
+        'const msg = "temporary error"',
+        '// WORKAROUND: skip validation for now',
+        '/* HACK: bypass schema */',
+        'export const ok = isTemporaryMemory && msg.length > 0',
+      ].join('\n'),
+    )
+    expect(bad.map(v => v.rule)).toEqual(['no-workaround-comments', 'no-workaround-comments'])
+    expect(bad.map(v => v.line)).toEqual([3, 4])
+
+    const clean = findWorkaroundCommentViolations(
+      'packages/avenlo/memory/src/clean.ts',
+      'const isTemporaryMemory = (x: string) => x.includes("temporary")\n// Active temporary turn-scoped lease metadata\n',
+    )
+    expect(clean).toEqual([])
+  })
+
+  it('permanently blocks `as unknown as` chains in Avenlo source while allowing normal narrowing', () => {
+    const bad = findUnknownCastViolations(
+      'packages/avenlo/explain/src/example.ts',
+      'const unsafe = (raw as unknown) as Record<string, string>\nconst direct = raw as unknown as number\n',
+    )
+    expect(bad.map(v => v.rule)).toEqual([
+      'no-unknown-casts-in-avenlo',
+      'no-unknown-casts-in-avenlo',
+    ])
+
+    const clean = findUnknownCastViolations(
+      'packages/avenlo/explain/src/clean.ts',
+      'const tuple = [1, 2] as const\nconst ok: unknown = tuple\n',
+    )
+    expect(clean).toEqual([])
   })
 
   it('passes cleanly on the current repository (code invariants + outer doc links)', () => {

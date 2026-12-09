@@ -473,3 +473,17 @@ it('requires the standalone shortcut protocol and rejects unrelated runtime file
       .toEqual([expect.stringContaining('package.json files must be')])
   }
 })
+
+it('validates Avenlo-owned release packages against the Avenlo repository and dsh/ directory prefix', () => {
+  for (const dir of ['packages/avenlo/companion', 'packages/client/ui-avenlo-support']) {
+    const manifest = JSON.parse(readFileSync(new URL(`../${dir}/package.json`, import.meta.url), 'utf8')) as WorkspaceManifest['manifest']
+    expect(checkWorkspaceManifest({ dir, manifest })).toEqual([])
+    expect(checkWorkspaceManifest({
+      dir,
+      manifest: {
+        ...manifest,
+        repository: { type: 'git', url: 'git+https://github.com/deepseek-ai/deepseek-harness.git', directory: dir },
+      },
+    })).toEqual([expect.stringContaining(`release member repository must use git+https://github.com/Hapibit/Avenlo.git with directory dsh/${dir}`)])
+  }
+})

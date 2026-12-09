@@ -8,34 +8,38 @@
  */
 
 import { existsSync, readFileSync } from 'node:fs'
-import { dirname, relative, resolve } from 'node:path'
+import { dirname, relative, resolve, sep } from 'node:path'
 import type { Nodes } from 'mdast'
 import { markdownHeadingLines, parseMarkdown, visitMarkdown } from './markdown.ts'
-import { isArchivedAgentNotePath, uniqueRepoFiles } from './repo-files.ts'
+import { uniqueRepoFiles } from './repo-files.ts'
 
 const root = resolve(import.meta.dirname, '..')
 
 /** Repo-authored Markdown checked for relative links. */
 const PATTERNS = [
   'README.md',
-  'README.zh.md',
-  '.agents/notes/**/*.md',
+  'DESIGN.md',
+  'THIRD_PARTY_NOTICES.md',
   'docs/**/*.md',
+  'apps/*/README*.md',
+  'benchmarks/AGENTS.md',
+  'benchmarks/*/README*.md',
   'packages/*.md',
   'packages/*/*.md',
   'packages/*/*/*.md',
   'AGENTS.md',
+  '.github/AGENTS.md',
+  'scripts/AGENTS.md',
   '.agents/skills/**/*.md',
 ]
 
 /**
  * Discover authored Markdown sources, deduplicating symlinks.
- * Archived notes are excluded as sources, but links to them remain checked.
  * @param scanRoot - absolute repository root; pass the same root to findViolations for matching diagnostics.
  * @returns forward-slash source paths relative to scanRoot.
  */
 export function markdownLinkSourcePaths(scanRoot: string = root): string[] {
-  return uniqueRepoFiles(scanRoot, PATTERNS, isArchivedAgentNotePath)
+  return uniqueRepoFiles(scanRoot, PATTERNS)
     .map(file => relative(scanRoot, file.abs).replaceAll('\\', '/'))
 }
 
@@ -199,6 +203,29 @@ export function markdownLinkCache(): MarkdownLinkCache {
   }
 }
 
+function toPosixRelative(scanRoot: string, targetPath: string): string {
+  const rel = relative(scanRoot, targetPath)
+  return sep === '\\' ? rel.replaceAll('\\', '/') : rel
+}
+
+/**
+ * Upstream-protected `packages/core/` READMEs retain historical links to the
+ * removed `.agents/notes/` archive. Exempt only those links when `.agents/notes`
+ * is absent on disk; every other link in `packages/core/` and every `.agents/notes/`
+ * link outside `packages/core/` remains strictly enforced.
+ */
+function isRemovedUpstreamCoreNoteLink(
+  sourceRelPosix: string,
+  resolvedTarget: string,
+  scanRoot: string,
+  cache: MarkdownLinkCache,
+): boolean {
+  if (!sourceRelPosix.startsWith('packages/core/')) return false
+  if (cache.exists(resolve(scanRoot, '.agents/notes'))) return false
+  const targetRelPosix = toPosixRelative(scanRoot, resolvedTarget)
+  return targetRelPosix.startsWith('.agents/notes/')
+}
+
 /**
  * Find every broken relative cross-link in one Markdown file via its AST: a
  * relative target that does not exist, or a fragment onto a Markdown file
@@ -216,6 +243,7 @@ export function findViolations(
   scanRoot: string = root,
 ): Violation[] {
   const file = relative(scanRoot, absPath)
+  const filePosix = toPosixRelative(scanRoot, absPath)
   const dir = dirname(absPath)
   const out: Violation[] = []
   for (const { url, line } of cache.document(absPath).destinations) {
@@ -223,6 +251,7 @@ export function findViolations(
     const target = pathPart(url)
     const resolved = target === '' ? absPath : resolve(dir, target)
     if (!cache.exists(resolved)) {
+      if (isRemovedUpstreamCoreNoteLink(filePosix, resolved, scanRoot, cache)) continue
       out.push({ file, line, url, reason: 'target' })
       continue
     }

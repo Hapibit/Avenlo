@@ -7,6 +7,9 @@
   // NEVER add include/files entries, and NEVER flatten this solution into a
   // single ts.Program (scripts seed tsconfig.host.json or tsconfig.client.json).
   "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "tsBuildInfoFile": "./.dsh-build/tsconfig.tsbuildinfo"
+  },
   "files": [],
   "references": [
     { "path": "./tsconfig.host.json" },

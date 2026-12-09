@@ -382,6 +382,7 @@
       "@deepseek-ai/dsh-avenlo-observation/types": ["./packages/avenlo/observation/src/types.ts"],
       "@deepseek-ai/dsh-avenlo-explain": ["./packages/avenlo/explain/src/index.ts"],
       "@deepseek-ai/dsh-avenlo-explain/types": ["./packages/avenlo/explain/src/types.ts"],
+      "@deepseek-ai/dsh-avenlo-explain/tool-deferral": ["./packages/avenlo/explain/src/tool-deferral.ts"],
       "@deepseek-ai/dsh-avenlo-practice": ["./packages/avenlo/practice/src/index.ts"],
       "@deepseek-ai/dsh-avenlo-practice/types": ["./packages/avenlo/practice/src/types.ts"],
       "@deepseek-ai/dsh-avenlo-pet": ["./packages/avenlo/pet/src/index.ts"],

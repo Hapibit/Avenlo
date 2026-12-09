@@ -8,6 +8,7 @@
   "compilerOptions": {
     "noEmit": true,
     "rewriteRelativeImportExtensions": false,
+    "tsBuildInfoFile": "./.dsh-build/tsconfig.client.tsbuildinfo",
     // Tests execute under vitest on node (e2e files spawn processes); browser
     // purity of package src is each package's own tsconfig plus
     // scripts/client-bundle-purity.spec.ts.

@@ -404,6 +404,81 @@ export function findRemoteAuthViolations(file: string, source: string): {
   return { remoteClasses, remoteMethods, violations }
 }
 
+const WORKAROUND_MARKER_CASE_INSENSITIVE = /\b(?:WORKAROUND|TEMP\s+FIX)\b|\b(?:HACK|TEMPORARY)\s*:/i
+const WORKAROUND_MARKER_UPPERCASE = /\b(?:HACK|TEMPORARY)\b/
+
+function matchWorkaroundMarker(commentText: string): string | undefined {
+  return WORKAROUND_MARKER_CASE_INSENSITIVE.exec(commentText)?.[0]
+    ?? WORKAROUND_MARKER_UPPERCASE.exec(commentText)?.[0]
+}
+
+/**
+ * Reject `WORKAROUND`, `TEMP FIX`, `HACK` / `hack:`, or `TEMPORARY` / `temporary:` marker comments
+ * inside Avenlo source files using the TypeScript lexical scanner (ignoring identifiers, string
+ * literals, and normal lowercase prose such as "temporary lease").
+ */
+export function findWorkaroundCommentViolations(file: string, source: string): AvenloInvariantViolation[] {
+  const norm = normalizePosix(file)
+  const sf = ts.createSourceFile(norm, source, ts.ScriptTarget.Latest, true)
+  const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, ts.LanguageVariant.Standard, source)
+  const violations: AvenloInvariantViolation[] = []
+
+  let token = scanner.scan()
+  while (token !== ts.SyntaxKind.EndOfFileToken) {
+    if (token === ts.SyntaxKind.SingleLineCommentTrivia || token === ts.SyntaxKind.MultiLineCommentTrivia) {
+      const commentText = scanner.getTokenText()
+      const marker = matchWorkaroundMarker(commentText)
+      if (marker !== undefined) {
+        const line = sf.getLineAndCharacterOfPosition(scanner.getTokenStart()).line + 1
+        violations.push({
+          file: norm,
+          line,
+          rule: 'no-workaround-comments',
+          what: `Avenlo source must not leave "${marker}" marker comments; fix root cause instead`,
+        })
+      }
+    }
+    token = scanner.scan()
+  }
+
+  return violations
+}
+
+function unwrapParens(expr: ts.Expression): ts.Expression {
+  let current = expr
+  while (ts.isParenthesizedExpression(current)) {
+    current = current.expression
+  }
+  return current
+}
+
+/**
+ * Permanently lock zero `as unknown as` type assertions across all Avenlo host and UI packages.
+ */
+export function findUnknownCastViolations(file: string, source: string): AvenloInvariantViolation[] {
+  const norm = normalizePosix(file)
+  const sf = ts.createSourceFile(norm, source, ts.ScriptTarget.Latest, true)
+  const violations: AvenloInvariantViolation[] = []
+
+  const visit = (node: ts.Node): void => {
+    if (ts.isAsExpression(node)) {
+      const inner = unwrapParens(node.expression)
+      if (ts.isAsExpression(inner) && inner.type.kind === ts.SyntaxKind.UnknownKeyword) {
+        violations.push({
+          file: norm,
+          line: lineOf(sf, node),
+          rule: 'no-unknown-casts-in-avenlo',
+          what: 'Avenlo source must not use `as unknown as` type assertions; narrow types cleanly instead',
+        })
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+
+  visit(sf)
+  return violations
+}
+
 const LOCAL_PATH_PATTERN = /[a-z]:\\(?:project|Users)\\/i
 
 /**
@@ -605,6 +680,39 @@ export function findBundleWiringViolations(dshRoot: string): AvenloInvariantViol
       })
     }
   }
+  if (!webAppPatch.includes('@deepseek-ai/dsh-avenlo-explain/tool-deferral')) {
+    violations.push({
+      file: webAppPatchRel,
+      line: 1,
+      rule: 'tool-deferral-bundle-wiring',
+      what: 'web-app cordis.patch.yml must mount "@deepseek-ai/dsh-avenlo-explain/tool-deferral" to preserve Turn-1 schema deferral',
+    })
+  }
+
+  const explainPkgRel = 'packages/avenlo/explain/package.json'
+  const explainPkg = JSON.parse(readFileSync(resolve(dshRoot, explainPkgRel), 'utf8')) as {
+    readonly exports?: Readonly<Record<string, unknown>>
+  }
+  if (explainPkg.exports === undefined || !('./tool-deferral' in explainPkg.exports)) {
+    violations.push({
+      file: explainPkgRel,
+      line: 1,
+      rule: 'tool-deferral-bundle-wiring',
+      what: 'packages/avenlo/explain/package.json must export "./tool-deferral"',
+    })
+  }
+
+  const tsconfigBaseRel = 'tsconfig.base.json'
+  const tsconfigBase = readFileSync(resolve(dshRoot, tsconfigBaseRel), 'utf8')
+  if (!tsconfigBase.includes('"@deepseek-ai/dsh-avenlo-explain/tool-deferral"')) {
+    violations.push({
+      file: tsconfigBaseRel,
+      line: 1,
+      rule: 'tool-deferral-bundle-wiring',
+      what: 'tsconfig.base.json must map "@deepseek-ai/dsh-avenlo-explain/tool-deferral"',
+    })
+  }
+
   if (webAppPatch.includes('@deepseek-ai/dsh-avenlo-knowledge') || webAppPatch.includes('@deepseek-ai/dsh-client-ui-avenlo-knowledge')) {
     violations.push({
       file: webAppPatchRel,
@@ -759,6 +867,8 @@ export function scanRepository(
     violations.push(...remoteRes.violations)
     violations.push(...findLocalLeakViolations(file, src))
     violations.push(...findCompanionBoundaryViolations(file, src))
+    violations.push(...findWorkaroundCommentViolations(file, src))
+    violations.push(...findUnknownCastViolations(file, src))
   }
 
   if (remoteClasses < 7) {
@@ -769,6 +879,8 @@ export function scanRepository(
     const src = readFileSync(resolve(dshRoot, file), 'utf8')
     violations.push(...findPluginStateViolations(file, src))
     violations.push(...findLocalLeakViolations(file, src))
+    violations.push(...findWorkaroundCommentViolations(file, src))
+    violations.push(...findUnknownCastViolations(file, src))
   }
 
   violations.push(...findCoreBaselineViolations(dshRoot))
