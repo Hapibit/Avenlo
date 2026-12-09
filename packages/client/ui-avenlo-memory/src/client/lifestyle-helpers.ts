@@ -113,14 +113,34 @@ export const metricTones: Record<string, MeterTone> = {
 }
 
 /**
- * 将饥饿、口渴、困倦等身体需求强度百分比映射为统一的语义进度条色调。
- * @param percent - 0–100 的需求强度百分比。
- * @returns `< 45` 返回平静 `'slate'`，`45..70` 返回中度提醒 `'amber'`，`> 70` 返回高需求警示 `'rose'`。
+ * 将原始 0–1（或 0–100）耗损数值归一化到 [0, 1] 区间。
+ * @param raw - 原始体征数值。
+ * @returns 夹逼后的 [0, 1] 耗损比例。
  */
-export function physicalNeedTone(percent: number): MeterTone {
-  if (percent > 70) return 'rose'
-  if (percent >= 45) return 'amber'
-  return 'slate'
+export function clampVitalUnit(raw: number): number {
+  if (!Number.isFinite(raw)) return 0
+  const scaled = raw > 1 ? raw / 100 : raw
+  return Math.max(0, Math.min(1, scaled))
+}
+
+/**
+ * 将饥饿、口渴、困倦等耗损值统一转换为正向直观的储备百分比（饱腹度、水分、精力）。
+ * @param raw - 0–1（或 0–100）耗损值。
+ * @returns 0–100 的正向储备百分比，数值越高状态越好。
+ */
+export function vitalReservePercent(raw: number): number {
+  return Math.round((1 - clampVitalUnit(raw)) * 100)
+}
+
+/**
+ * 将正向身体储备百分比（饱腹度、水分、精力）映射为统一的语义进度条色调。
+ * @param percent - 0–100 的正向储备百分比，数值越高状态越好。
+ * @returns `< 30` 返回偏低警示 `'rose'`，`30..55` 返回温和提醒 `'amber'`，`> 55` 返回健康 `'green'`。
+ */
+export function physicalVitalTone(percent: number): MeterTone {
+  if (percent < 30) return 'rose'
+  if (percent <= 55) return 'amber'
+  return 'green'
 }
 
 /**
@@ -153,6 +173,13 @@ export function emotionTone(label: string): 'info' | 'success' | 'warning' | 'ne
     case '幸福':
     case 'happy':
     case 'happiness':
+    case '满足':
+    case 'content':
+    case 'satisfied':
+    case '温暖':
+    case 'warm':
+    case '愉悦':
+    case 'cheerful':
     case '困倦':
     case '疲惫':
     case 'sleepy':
@@ -231,6 +258,68 @@ export function planMinute(time: string, end: boolean): number | null {
   const minute = Number(match[2])
   if (minute > 59 || hour > 24 || (hour === 24 && (!end || minute !== 0))) return null
   return hour * 60 + minute
+}
+
+/**
+ * 将以小时计（0–24，支持小数分钟）的作息时间格式化为 `HH:MM` 字符串。
+ * @param hour - 0–24 的小时数值。
+ * @returns 规范的 `HH:MM` 文本（如 `08:00`、`17:30`、`24:00`）。
+ */
+export function formatScheduleHour(hour: number): string {
+  if (!Number.isFinite(hour)) return '00:00'
+  const totalMinutes = Math.max(0, Math.min(24 * 60, Math.round(hour * 60)))
+  const hh = Math.floor(totalMinutes / 60)
+  const mm = totalMinutes % 60
+  return `${pad(hh)}:${pad(mm)}`
+}
+
+/**
+ * 解析 `HH:MM` 作息时段文本为 0–24 的小时数值，支持结束时间写为 `24:00`。
+ * @param time - 待解析的时间字符串。
+ * @param allowEndOfDay - 是否允许 `24:00`。
+ * @returns 有效小时数值，非法格式返回 `null`。
+ */
+export function parseScheduleHour(time: string, allowEndOfDay: boolean): number | null {
+  const minutes = planMinute(time, allowEndOfDay)
+  if (minutes === null) return null
+  return Math.round((minutes / 60) * 10000) / 10000
+}
+
+const RAW_UUID_SESSION_RE = /^(?:session-)?([0-9a-f]{8})-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu
+const LONG_OPAQUE_SESSION_RE = /^(?:session[-_:])([a-z0-9]{6})[a-z0-9-]{8,}$/iu
+
+/**
+ * 提取会话 ID 的简短可辨识尾标，避免在界面下拉框中裸露冗长 UUID。
+ * @param id - 原始会话标识。
+ * @returns 适合短标识展示的片段。
+ */
+export function shortSessionTag(id: string): string {
+  const trimmed = id.trim()
+  const uuidMatch = RAW_UUID_SESSION_RE.exec(trimmed)
+  if (uuidMatch?.[1] !== undefined) return uuidMatch[1].slice(0, 6)
+  const opaqueMatch = LONG_OPAQUE_SESSION_RE.exec(trimmed)
+  if (opaqueMatch?.[1] !== undefined) return opaqueMatch[1]
+  return trimmed.length > 16 ? trimmed.slice(0, 8) : trimmed
+}
+
+/**
+ * 清理会话下拉项中的 `(<raw-session-id>)` 与裸 UUID 展示文本，保留易读标题。
+ * @param id - 会话 ID。
+ * @param rawLabel - 上游提供的展示文本。
+ * @param shortTemplate - 当无可读标题时使用的短标识模板（含 `{short}`）。
+ * @returns 面向用户的友好会话名称。
+ */
+export function formatFriendlySessionLabel(id: string, rawLabel: string | undefined, shortTemplate: string): string {
+  const trimmedId = id.trim()
+  let clean = (rawLabel ?? '').trim()
+  if (trimmedId.length > 0 && clean.endsWith(`(${trimmedId})`)) {
+    clean = clean.slice(0, clean.length - trimmedId.length - 2).trim()
+  }
+  if (clean.length === 0 || clean === trimmedId || RAW_UUID_SESSION_RE.test(clean) || LONG_OPAQUE_SESSION_RE.test(clean)) {
+    const short = shortSessionTag(trimmedId || clean)
+    return shortTemplate.replace('{short}', () => short)
+  }
+  return clean
 }
 
 /**

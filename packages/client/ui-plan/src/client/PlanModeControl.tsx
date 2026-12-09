@@ -13,19 +13,19 @@ export type PlanChipProps =
   PropsRuntime<'conversation.input.plan'> & InjectFace<PlanChipInjected> & PropsLocale<'plan'>
 
 /**
- * Plan-mode status over the host-computed `plan` projection. The chip renders
- * while either this session's own target (`pending ? !active : active`) or a
- * live parent session's inherited plan restriction (`inheritedActive`) is in
- * force; pure inherited restrictions disable the button so clicks never dispatch
- * a misleading no-op `/plan off` in the child session.
+ * Persistent plan-mode toggle over the host-computed `plan` projection.
+ * Renders nothing only when the host does not compose the `plan` capability.
+ * When inactive, clicking enters plan mode (`/plan`); when active (or pending
+ * entry), it highlights and clicking exits (`/plan off`), while pure inherited
+ * parent restrictions remain disabled so child sessions never dispatch a no-op.
  *
- * @param props - Slot runtime props, exit callback, and localized `plan` strings.
- * @returns Rendered plan status chip, or `null` when plan mode is inactive.
+ * @param props - Slot runtime props, enter/exit callbacks, and localized `plan` strings.
+ * @returns Rendered plan toggle chip, or `null` when the plan capability is absent.
  */
-export function PlanChip({ useProjection, locked, exitPlanMode, t }: PlanChipProps): React.JSX.Element | null {
+export function PlanChip({ useProjection, locked, enterPlanMode, exitPlanMode, t }: PlanChipProps): React.JSX.Element | null {
   const plan = useProjection('plan')
-  const [leaving, setLeaving] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [toggling, setToggling] = useState(false)
+  const [error, setError] = useState<{ readonly action: 'enter' | 'exit'; readonly detail: string } | null>(null)
   const aliveRef = useRef(true)
 
   useEffect(() => {
@@ -39,40 +39,55 @@ export function PlanChip({ useProjection, locked, exitPlanMode, t }: PlanChipPro
   const ownTarget = plan.pending ? !plan.active : plan.active
   const inheritedOnly = plan.inheritedActive === true && !ownTarget
   const effectiveTarget = plan.effectiveActive ?? (ownTarget || plan.inheritedActive === true)
-  if (!effectiveTarget) return null
 
-  const off = (): void => {
-    // No leaving/locked/inheritedOnly guard: all disable the button, so no click arrives.
-    setLeaving(true)
+  const toggle = (): void => {
+    const action: 'enter' | 'exit' = effectiveTarget ? 'exit' : 'enter'
+    const run = effectiveTarget ? exitPlanMode : enterPlanMode
+    if (run === undefined) return
+    setToggling(true)
     setError(null)
-    void exitPlanMode().then((failure) => {
+    void run().then((failure) => {
       if (!aliveRef.current) return
-      setLeaving(false)
-      setError(failure)
+      setToggling(false)
+      setError(failure === null ? null : { action, detail: failure })
     }, (reason: unknown) => {
       if (!aliveRef.current) return
-      setLeaving(false)
-      setError(reason instanceof Error ? reason.message : String(reason))
+      setToggling(false)
+      setError({ action, detail: reason instanceof Error ? reason.message : String(reason) })
     })
   }
+
+  const disabled = locked || toggling || (effectiveTarget ? inheritedOnly : enterPlanMode === undefined)
+  const ariaLabel = effectiveTarget
+    ? t(inheritedOnly ? 'chip.inherited.aria' : 'chip.on.aria')
+    : t('chip.off.aria')
+  const title = effectiveTarget
+    ? t(inheritedOnly ? 'chip.inherited.title' : 'chip.on.title')
+    : t('chip.off.title')
 
   return (
     <span className={css.wrap}>
       <button
         type="button"
-        className={css.chip}
-        aria-label={t(inheritedOnly ? 'chip.inherited.aria' : 'chip.on.aria')}
-        title={t(inheritedOnly ? 'chip.inherited.title' : 'chip.on.title')}
-        disabled={locked || leaving || inheritedOnly}
-        onClick={off}
+        className={`${css.chip} ${effectiveTarget ? css.chipActive : css.chipIdle}`}
+        aria-label={ariaLabel}
+        aria-pressed={effectiveTarget}
+        data-plan-active={effectiveTarget ? 'true' : 'false'}
+        title={title}
+        disabled={disabled}
+        onClick={toggle}
       >
         <span className={css.glyph} aria-hidden>
-          <IconPlanOutlineRegular className={css.restGlyph} size={14} />
-          <IconCloseCircleFillRegular className={css.hoverGlyph} size={14} />
+          <IconPlanOutlineRegular className={effectiveTarget ? css.restGlyph : undefined} size={14} />
+          {effectiveTarget && <IconCloseCircleFillRegular className={css.hoverGlyph} size={14} />}
         </span>
         {t('chip.label')}
       </button>
-      {error !== null && <span className={css.error} role="status" title={error}>{t('chip.exitFailed')}</span>}
+      {error !== null && (
+        <span className={css.error} role="status" title={error.detail}>
+          {t(error.action === 'enter' ? 'chip.enterFailed' : 'chip.exitFailed')}
+        </span>
+      )}
     </span>
   )
 }

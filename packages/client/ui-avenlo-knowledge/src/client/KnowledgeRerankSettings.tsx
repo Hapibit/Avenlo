@@ -1,4 +1,5 @@
 /** Profile configuration card for optional cross-encoder reranking and independent Bailian workspace authorization. */
+import { useEffect, useRef } from 'react'
 import type * as React from 'react'
 import type { KnowledgeRerankMode } from '@deepseek-ai/dsh-avenlo-knowledge/types'
 import type { SnapshotSelectorHook } from '@deepseek-ai/dsh-client-store'
@@ -47,6 +48,29 @@ export function KnowledgeRerankSettings({
 }: KnowledgeRerankSettingsProps): React.JSX.Element {
   const state = useRerankSettings(snapshot => snapshot)
   const disabled = !state.writable || state.saving
+  const sectionRef = useRef<HTMLElement | null>(null)
+
+  useEffect(() => {
+    const section = sectionRef.current
+    if (section === null) return
+    const saveText = t('rerankSave')
+    const savingText = t('rerankSaving')
+    const saveButton = [...section.querySelectorAll<HTMLButtonElement>('button')].find(
+      button => button.textContent === saveText || button.textContent === savingText,
+    )
+    if (saveButton === undefined) return
+    const hint = !state.writable
+      ? t('rerankReadOnly')
+      : state.saving
+        ? savingText
+        : state.invalid
+          ? t('settingsSaveInvalidHint')
+          : !state.dirty
+            ? t('settingsSaveCleanHint')
+            : undefined
+    if (hint !== undefined && saveButton.disabled) saveButton.title = hint
+    else saveButton.removeAttribute('title')
+  }, [state.available, state.dirty, state.invalid, state.saving, state.writable, t])
 
   const modeOptions: readonly SegmentedControlOption<KnowledgeRerankMode>[] = [
     { value: 'off', label: t('rerankOffChoice') },
@@ -65,7 +89,7 @@ export function KnowledgeRerankSettings({
   }))
 
   return (
-    <section className={css.card} aria-label={t('rerankTitle')}>
+    <section ref={sectionRef} className={css.card} aria-label={t('rerankTitle')}>
       <div className={css.cardHeader}>
         <h3>{t('rerankTitle')}</h3>
         {state.available && (

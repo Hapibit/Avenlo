@@ -223,23 +223,39 @@ export function formatSearchHitCitation(
   return snippet.length > 0 ? `${header}\n${snippet}` : header
 }
 
+/** Classified numeric relevance representation distinguishing 0..1 ratios from open-ended rank scores. */
+export interface RelevanceBadgeInfo {
+  readonly kind: 'ratio' | 'score'
+  readonly value: string
+}
+
 /**
- * Normalize a numeric hit score into a compact relevance badge label without `NaN` output.
+ * Classify and format a numeric hit score into a normalized ratio percentage (`<= 1`) or bounded rank score (`> 1`).
+ * Non-finite or negative values return `null`.
+ * @param score - Raw numeric score from lexical, vector, hybrid, or reranked retrieval.
+ * @returns Structured relevance badge info, or `null` when unavailable/invalid.
+ */
+export function describeRelevanceScore(score: number | undefined): RelevanceBadgeInfo | null {
+  if (typeof score !== 'number' || !Number.isFinite(score) || score < 0) return null
+  if (score <= 1) {
+    if (score === 0) return { kind: 'ratio', value: '0%' }
+    const pct = Math.max(1, Math.min(100, Math.round(score * 100)))
+    return { kind: 'ratio', value: `${String(pct)}%` }
+  }
+  if (score >= 100) return { kind: 'score', value: String(Math.round(score)) }
+  if (score >= 10) return { kind: 'score', value: score.toFixed(1).replace(/\.0$/u, '') }
+  return { kind: 'score', value: score.toFixed(2).replace(/\.?0+$/u, '') }
+}
+
+/**
+ * Normalize a numeric hit score into a compact relevance badge value without `NaN` output.
  * Scores in `[0, 1]` format as whole percentages (e.g. `0.86` -> `86%`); positive rank scores `> 1`
  * format cleanly to bounded decimal precision. Non-finite or negative values return `null`.
  * @param score - Raw numeric score from lexical, vector, hybrid, or reranked retrieval.
- * @returns Compact formatted badge string, or `null` when unavailable/invalid.
+ * @returns Compact formatted badge value string, or `null` when unavailable/invalid.
  */
 export function formatRelevanceBadge(score: number | undefined): string | null {
-  if (typeof score !== 'number' || !Number.isFinite(score) || score < 0) return null
-  if (score <= 1) {
-    if (score === 0) return '0%'
-    const pct = Math.max(1, Math.min(100, Math.round(score * 100)))
-    return `${String(pct)}%`
-  }
-  if (score >= 100) return String(Math.round(score))
-  if (score >= 10) return score.toFixed(1).replace(/\.0$/u, '')
-  return score.toFixed(2).replace(/\.?0+$/u, '')
+  return describeRelevanceScore(score)?.value ?? null
 }
 
 /**

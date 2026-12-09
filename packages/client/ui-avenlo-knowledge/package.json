@@ -1,6 +1,6 @@
 {
   "name": "@deepseek-ai/dsh-client-ui-avenlo-knowledge",
-  "description": "Avenlo workspace knowledge controls in the session header and system settings",
+  "description": "Avenlo workspace knowledge controls in the session header, chat citations, and system settings for default RAGLite multi-library, OCR/rerank/embedding, and optional Codfish/RAGFlow",
   "version": "0.2.1-rc.5",
   "type": "module",
   "main": "lib/index.js",
@@ -28,8 +28,8 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/deepseek-ai/deepseek-harness.git",
-    "directory": "packages/client/ui-avenlo-knowledge"
+    "url": "git+https://github.com/Hapibit/Avenlo.git",
+    "directory": "dsh/packages/client/ui-avenlo-knowledge"
   },
   "dsh": {
     "client": {

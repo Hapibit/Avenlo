@@ -14,18 +14,23 @@ import { formatKnowledgeError, isKnowledgeImeComposing, type KnowledgeUiKey, typ
 import { KnowledgeCitations, type PrefillKnowledgeDraft, type RenderKnowledgeOriginal } from './KnowledgeCitations.tsx'
 import { verifiedPdfCitations } from './knowledge-citation.ts'
 import {
-  formatRelevanceBadge,
+  describeRelevanceScore,
   formatSearchHitCitation,
   recordRecentSearchQuery,
   tokenizeSearchHighlight,
 } from './search-highlight.ts'
 
 const COPY_RECEIPT_MS = 2000
+const CODE_PATH_RE = /\.(?:[cm]?[jt]sx?|py|java|kt|go|rs|c|cc|cpp|h|hpp|cs|rb|php|sh|bash|zsh|ps1|sql|json|ya?ml|toml|xml|css|scss|html)$/iu
 
 const RETRIEVAL_MODE_LABEL: Record<NonNullable<KnowledgeSearchResponse['retrievalMode']>, KnowledgeUiKey> = {
   lexical: 'searchModeLexical',
   vector: 'searchModeVector',
   hybrid: 'searchModeHybrid',
+}
+
+function isCodeLikePath(path: string): boolean {
+  return CODE_PATH_RE.test(path.trim())
 }
 
 function formatLocaleKey(format: KnowledgeFileFormat): KnowledgeUiKey {
@@ -83,6 +88,7 @@ export function KnowledgeIndexSearch({
   renderOriginal,
   prefillDraft,
   onAskCurrentPage,
+  externalQuery,
 }: {
   readonly targetId: string
   readonly citationWorkspaceId?: string
@@ -101,6 +107,7 @@ export function KnowledgeIndexSearch({
   readonly renderOriginal?: RenderKnowledgeOriginal
   readonly prefillDraft?: PrefillKnowledgeDraft
   readonly onAskCurrentPage?: (prompt: string) => void | Promise<void>
+  readonly externalQuery?: { readonly query: string; readonly seq: number }
 }): React.JSX.Element {
   const [query, setQuery] = useState('')
   const [activeQuery, setActiveQuery] = useState('')
@@ -113,8 +120,12 @@ export function KnowledgeIndexSearch({
   const [failed, setFailed] = useState<string | null>(null)
   const [copiedHitKey, setCopiedHitKey] = useState<string | null>(null)
   const [copyFailedHitKey, setCopyFailedHitKey] = useState<string | null>(null)
+  const [expandedHitKey, setExpandedHitKey] = useState<string | null>(null)
+  const [draftAppliedHitKey, setDraftAppliedHitKey] = useState<string | null>(null)
   const request = useRef<AbortController | undefined>(undefined)
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const draftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const lastExternalSeqRef = useRef(0)
   const mountedRef = useRef(true)
 
   const clearCopyFeedback = (): void => {
@@ -122,8 +133,13 @@ export function KnowledgeIndexSearch({
       clearTimeout(copyTimerRef.current)
       copyTimerRef.current = null
     }
+    if (draftTimerRef.current !== null) {
+      clearTimeout(draftTimerRef.current)
+      draftTimerRef.current = null
+    }
     setCopiedHitKey(null)
     setCopyFailedHitKey(null)
+    setDraftAppliedHitKey(null)
   }
 
   useEffect(() => {
@@ -136,6 +152,10 @@ export function KnowledgeIndexSearch({
         clearTimeout(copyTimerRef.current)
         copyTimerRef.current = null
       }
+      if (draftTimerRef.current !== null) {
+        clearTimeout(draftTimerRef.current)
+        draftTimerRef.current = null
+      }
     }
   }, [])
 
@@ -143,6 +163,7 @@ export function KnowledgeIndexSearch({
     request.current?.abort()
     request.current = undefined
     clearCopyFeedback()
+    setExpandedHitKey(null)
     setBusy(false)
     setResult(null)
     setShowAllHits(false)
@@ -161,6 +182,7 @@ export function KnowledgeIndexSearch({
     const controller = new AbortController()
     request.current = controller
     clearCopyFeedback()
+    setExpandedHitKey(null)
     setActiveQuery(text)
     setRecentQueries(prev => recordRecentSearchQuery(prev, text))
     setBusy(true)
@@ -188,6 +210,54 @@ export function KnowledgeIndexSearch({
         setBusy(false)
       }
     }
+  }
+
+  const runSearchRef = useRef(runSearch)
+  runSearchRef.current = runSearch
+
+  useEffect(() => {
+    if (externalQuery === undefined || externalQuery.seq <= lastExternalSeqRef.current) return
+    const trimmed = externalQuery.query.trim()
+    if (trimmed === '') return
+    lastExternalSeqRef.current = externalQuery.seq
+    setQuery(trimmed)
+    void runSearchRef.current(trimmed)
+  }, [externalQuery])
+
+  const canDraftToSession = onAskCurrentPage !== undefined || (prefillDraft !== undefined && sessionId !== undefined)
+
+  const handleApplyHitDraft = async (
+    hitKey: string,
+    hit: KnowledgeSearchHit,
+    locationText: string,
+    kind: 'ask' | 'note',
+  ): Promise<void> => {
+    const excerpt = hit.snippet.replace(/\r\n?/gu, '\n').trim().slice(0, 600)
+    const locationPart = locationText.trim() === '' ? '' : `（${locationText.trim()}）`
+    const draft = t(kind === 'ask' ? 'searchAskHitDraft' : 'searchNoteHitDraft', {
+      path: hit.path,
+      location: locationPart,
+      snippet: excerpt,
+    })
+    if (onAskCurrentPage !== undefined) {
+      await onAskCurrentPage(draft)
+    } else if (prefillDraft !== undefined && sessionId !== undefined) {
+      await prefillDraft(sessionId, draft)
+    } else {
+      await handleCopyCitation(hitKey, hit, locationText)
+      return
+    }
+    if (!mountedRef.current) return
+    if (draftTimerRef.current !== null) {
+      clearTimeout(draftTimerRef.current)
+      draftTimerRef.current = null
+    }
+    setDraftAppliedHitKey(`${hitKey}:${kind}`)
+    draftTimerRef.current = setTimeout(() => {
+      draftTimerRef.current = null
+      if (!mountedRef.current) return
+      setDraftAppliedHitKey(prev => (prev === `${hitKey}:${kind}` ? null : prev))
+    }, COPY_RECEIPT_MS)
   }
 
   const handleCopyCitation = async (
@@ -385,24 +455,51 @@ export function KnowledgeIndexSearch({
               {visibleHits.map((hit, index) => {
                 const hitKey = `${hit.path}:${hit.page ?? ''}:${hit.startLine ?? ''}:${index}`
                 const locationText = citation(hit, t)
-                const relevanceBadge = formatRelevanceBadge(hit.score)
+                const relevance = describeRelevanceScore(hit.score)
+                const relevanceLabel = relevance === null
+                  ? null
+                  : t(
+                    relevance.kind === 'ratio' ? 'searchRelevanceRatioLabel' : 'searchRelevanceScoreLabel',
+                    { score: relevance.value },
+                  )
                 const segments = tokenizeSearchHighlight(hit.snippet, activeQuery)
                 const isCopied = copiedHitKey === hitKey
                 const isCopyFailed = copyFailedHitKey === hitKey
+                const isNonPdf = hit.format !== 'pdf'
+                const isExpanded = expandedHitKey === hitKey
+                const isAskApplied = draftAppliedHitKey === `${hitKey}:ask`
+                const isNoteApplied = draftAppliedHitKey === `${hitKey}:note`
+                const excerptLines = hit.snippet.replace(/\r\n?/gu, '\n').trim()
+                const codePreview = isCodeLikePath(hit.path)
                 return (
                   <li key={hitKey} className={css.ocrItem}>
                     <div className={css.searchHitHeader}>
                       <code className={css.searchHitPath}>{hit.path}</code>
                       <div className={css.searchHitControls}>
-                        {relevanceBadge !== null && (
+                        {relevance !== null && relevanceLabel !== null && (
                           <span
                             className={css.relevanceBadge}
-                            title={t('searchRelevanceLabel', { score: relevanceBadge })}
-                            aria-label={t('searchRelevanceLabel', { score: relevanceBadge })}
+                            title={relevanceLabel}
+                            aria-label={relevanceLabel}
                             data-avenlo-kb-score=""
+                            data-score-kind={relevance.kind}
                           >
-                            {relevanceBadge}
+                            {relevanceLabel}
                           </span>
+                        )}
+                        {isNonPdf && (
+                          <button
+                            type="button"
+                            className={css.copyCitationBtn}
+                            aria-expanded={isExpanded}
+                            data-avenlo-kb-preview-toggle=""
+                            data-expanded={isExpanded ? 'true' : undefined}
+                            onClick={() => {
+                              setExpandedHitKey(prev => (prev === hitKey ? null : hitKey))
+                            }}
+                          >
+                            {isExpanded ? t('searchHideExcerpt') : t('searchPreviewExcerpt')}
+                          </button>
                         )}
                         <button
                           type="button"
@@ -438,6 +535,65 @@ export function KnowledgeIndexSearch({
                           : <Fragment key={segIndex}>{segment.text}</Fragment>
                       ))}
                     </p>
+                    {isNonPdf && isExpanded && (
+                      <div
+                        className={css.excerptDrawer}
+                        role="region"
+                        aria-label={t('searchExcerptLabel', { path: hit.path })}
+                        data-avenlo-kb-preview-drawer=""
+                      >
+                        <div className={css.excerptMeta}>
+                          <span className={css.excerptFormatPill}>{t(formatLocaleKey(hit.format))}</span>
+                          {locationText !== '' && <span className={css.excerptLocation}>{locationText}</span>}
+                          {hit.libraryName !== undefined && hit.libraryName.trim() !== '' && (
+                            <span className={css.excerptLocation}>{t('libraryBadge', { name: hit.libraryName })}</span>
+                          )}
+                        </div>
+                        {codePreview ? (
+                          <pre className={css.excerptCode}>
+                            <code>
+                              {tokenizeSearchHighlight(excerptLines, activeQuery).map((segment, segIndex) => (
+                                segment.matched
+                                  ? <mark key={segIndex} className={css.searchMark}>{segment.text}</mark>
+                                  : <Fragment key={segIndex}>{segment.text}</Fragment>
+                              ))}
+                            </code>
+                          </pre>
+                        ) : (
+                          <div className={css.excerptProse}>
+                            {tokenizeSearchHighlight(excerptLines, activeQuery).map((segment, segIndex) => (
+                              segment.matched
+                                ? <mark key={segIndex} className={css.searchMark}>{segment.text}</mark>
+                                : <Fragment key={segIndex}>{segment.text}</Fragment>
+                            ))}
+                          </div>
+                        )}
+                        <div className={css.excerptActions}>
+                          {canDraftToSession && (
+                            <button
+                              type="button"
+                              className={css.copyCitationBtn}
+                              data-avenlo-kb-ask-hit=""
+                              {...(isAskApplied ? { 'data-copied': 'true' } : {})}
+                              onClick={() => { void handleApplyHitDraft(hitKey, hit, locationText, 'ask') }}
+                            >
+                              {isAskApplied ? t('searchHitDraftApplied') : t('searchAskHit')}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className={css.copyCitationBtn}
+                            data-avenlo-kb-note-hit=""
+                            {...(isNoteApplied ? { 'data-copied': 'true' } : {})}
+                            onClick={() => { void handleApplyHitDraft(hitKey, hit, locationText, 'note') }}
+                          >
+                            {isNoteApplied
+                              ? t('searchHitDraftApplied')
+                              : canDraftToSession ? t('searchNoteHit') : t('searchCopyNote')}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </li>
                 )
               })}

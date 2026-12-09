@@ -131,6 +131,7 @@
   block-size: 5px;
   border: 0 solid;
   border-radius: 999px;
+  corner-shape: round;
   overflow: clip;
   background: color-mix(in srgb, var(--dsw-alias-label-primary) 10%, transparent);
 }
@@ -154,12 +155,14 @@
 .cacheBar::-webkit-progress-value {
   background: var(--cache-bar-fill);
   border-radius: 999px;
+  corner-shape: round;
   transition: inline-size 0.3s ease-out;
 }
 
 .cacheBar::-moz-progress-bar {
   background: var(--cache-bar-fill);
   border-radius: 999px;
+  corner-shape: round;
   transition: inline-size 0.3s ease-out;
 }
 

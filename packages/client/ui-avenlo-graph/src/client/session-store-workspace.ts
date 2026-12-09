@@ -18,6 +18,7 @@ import {
   hydrateGraphSessionState,
   isHashMismatchError,
   isMissingWorkspaceGraphError,
+  isUntouchedStarterGraph,
   MAX_MEMORY_HISTORY,
   metaFromGraph,
   NO_WORKSPACE_FILE,
@@ -207,7 +208,13 @@ export function computeExternalGraphTransition(
     (state.syncedText !== '' && incomingText === state.syncedText)
     || (state.baseGraph !== undefined && stableGraphEqual(state.baseGraph, incomingGraph))
   )
-  const matchesCurrentCanvas = !differentWorkspaceFile && stableGraphEqual(currentGraph, incomingGraph)
+  const matchesCurrentCanvas = !differentWorkspaceFile && (
+    stableGraphEqual(currentGraph, incomingGraph)
+    || (state.workspaceFilePath === undefined
+      && state.fileHandle === undefined
+      && isUntouchedStarterGraph(currentGraph, state.fileName)
+      && isUntouchedStarterGraph(incomingGraph, state.fileName))
+  )
   if (matchesSyncedBaseline || matchesCurrentCanvas) {
     const nextDirty = !matchesCurrentCanvas
     const metadataChanged = (sourceInfo?.fileHandle !== undefined && sourceInfo.fileHandle !== state.fileHandle)

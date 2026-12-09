@@ -107,6 +107,7 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
   const moreButtonRef = useRef<HTMLButtonElement>(null)
   const edgeLabelHistory = useRef(false)
   const inspectorHistory = useRef(false)
+  const dragOriginRef = useRef<Map<string, { readonly x: number; readonly y: number }>>(new Map())
   const canvas = useRef<HTMLDivElement>(null)
   const shell = useRef<HTMLElement>(null)
   const workspaceRef = useRef<HTMLDivElement>(null)
@@ -264,11 +265,11 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
     askAboutSelection,
     expandSubgraphWithAi,
     explainSelectionInteractive,
+    askAboutSource,
     practiceAboutSelection,
     applyPendingDistillMerge,
     copyForAi,
     handleExportAction,
-    handleExportSvg,
     handleExportPng,
   } = sessionActions
 
@@ -380,7 +381,31 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
   }, [notifyGraphCoEdited, pushHistory])
 
   const nodesChange = useCallback((changes: NodeChange<AnyGraphNode>[]) => {
-    const dragFinished = changes.some(change => change.type === 'position' && change.dragging === false)
+    const currentNodes = store.getState().nodes
+    const byId = new Map(currentNodes.map(node => [node.id, node]))
+    let dragMoved = false
+    let structuralChange = false
+    for (const change of changes) {
+      if (change.type === 'position') {
+        const existing = byId.get(change.id)
+        if (change.dragging === true) {
+          if (existing !== undefined && !dragOriginRef.current.has(change.id)) {
+            dragOriginRef.current.set(change.id, { x: existing.position.x, y: existing.position.y })
+          }
+        } else if (change.dragging === false) {
+          const origin = dragOriginRef.current.get(change.id)
+          dragOriginRef.current.delete(change.id)
+          const finalPos = change.position ?? existing?.position
+          if (origin !== undefined && finalPos !== undefined) {
+            if (finalPos.x !== origin.x || finalPos.y !== origin.y) dragMoved = true
+          } else if (existing !== undefined && change.position !== undefined) {
+            if (change.position.x !== existing.position.x || change.position.y !== existing.position.y) dragMoved = true
+          }
+        }
+      } else if (change.type === 'add' || change.type === 'remove' || change.type === 'replace') {
+        structuralChange = true
+      }
+    }
     store.setNodes((current) => {
       const collapsedFrameIds = new Set(
         current.filter(node => isFrameNode(node) && node.data.collapsed === true).map(node => node.id),
@@ -389,11 +414,12 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
         ? changes
         : changes.filter(change => !(change.type === 'dimensions' && collapsedFrameIds.has(change.id)))
       return applyNodeChanges(filtered, current)
-    }, { markDirty: dragFinished })
+    }, { markDirty: dragMoved, persist: dragMoved || structuralChange })
   }, [store])
 
   const edgesChange = useCallback((changes: EdgeChange<GraphEdge>[]) => {
-    store.setEdges(current => applyEdgeChanges(changes, current))
+    const structuralChange = changes.some(change => change.type === 'add' || change.type === 'remove' || change.type === 'replace')
+    store.setEdges(current => applyEdgeChanges(changes, current), { persist: structuralChange })
   }, [store])
 
   const connect = useCallback((connection: Connection) => {
@@ -456,7 +482,11 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
     const current = store.getState()
     const selectedNodes = new Set(current.nodes.filter(node => node.selected).map(node => node.id))
     const selectedEdges = new Set(current.edges.filter(edge => edge.selected).map(edge => edge.id))
-    if (selectedNodes.size === 0 && selectedEdges.size === 0) return
+    const removedCount = selectedNodes.size + selectedEdges.size
+    if (removedCount === 0) return
+    const singleNodeLabel = selectedNodes.size === 1 && selectedEdges.size === 0
+      ? (current.nodes.find(node => node.selected)?.data.label.trim() ?? '')
+      : ''
     pushHistory()
     const nextNodes = detachRemovedParents(current.nodes, selectedNodes)
     const ids = new Set(nextNodes.map(node => node.id))
@@ -464,6 +494,11 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
     store.setEdges(
       current.edges.filter(edge => !selectedEdges.has(edge.id) && ids.has(edge.source) && ids.has(edge.target)),
       { markDirty: true },
+    )
+    store.setStatus(
+      singleNodeLabel !== ''
+        ? { key: 'deletedSingleNodeUndoHint', params: { label: singleNodeLabel } }
+        : { key: 'deletedNodesUndoHint', params: { count: String(removedCount) } },
     )
   }, [pushHistory, store])
 
@@ -480,10 +515,14 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
   }, [duplicateNodes, store])
 
   const deleteNode = useCallback((id: string) => {
+    const target = store.getState().nodes.find(node => node.id === id)
+    if (target === undefined) return
+    const targetLabel = target.data.label.trim() || target.id
     pushHistory()
     const removed = new Set([id])
     store.setNodes(current => detachRemovedParents(current, removed), { markDirty: true })
     store.setEdges(current => current.filter(edge => edge.source !== id && edge.target !== id), { markDirty: true })
+    store.setStatus({ key: 'deletedSingleNodeUndoHint', params: { label: targetLabel } })
   }, [pushHistory, store])
 
   const copyNodeText = useCallback((id: string) => {
@@ -563,7 +602,7 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
   }, [applyTemplate, guardReplace])
 
   const applyQuickTemplate = useCallback((templateId: GraphTemplateId) => {
-    const locale = t('title') === '图' ? 'zh' : 'en'
+    const locale = /[\u4e00-\u9fff]/u.test(t('title')) ? 'zh' : 'en'
     const built = buildGraphTemplate(templateId, locale)
     store.replaceWithGraph(built.graph, built.title, { key: 'templateAppliedUndoHint' })
   }, [store, t])
@@ -908,7 +947,6 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
             onToggleLayoutMenu={(x, y) => {
               setLayoutMenu(current => (current !== undefined ? undefined : { x, y }))
             }}
-            onFitView={() => { void fitView(FIT_VIEW_OPTIONS) }}
             onOpenSearch={() => { setSearchOpen(current => !current) }}
             onSave={() => { void save(false) }}
             onToggleExportMenu={(x, y) => {
@@ -1038,6 +1076,7 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
             collapsed={inspectorCollapsed}
             labelInputRef={labelInput}
             selection={selection}
+            sessionId={sessionId}
             workspaceFilePath={sessionState.workspaceFilePath}
             onToggleCollapsed={updateInspectorCollapsed}
             onResetEditHistory={() => { inspectorHistory.current = false }}
@@ -1047,6 +1086,7 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
             onExpandSubgraphWithAi={(nodeId) => { void expandSubgraphWithAi(nodeId) }}
             onCreateChildGraph={(nodeId) => { void createChildGraphForSelected(nodeId) }}
             onExplainInteractive={(nodeId) => { void explainSelectionInteractive(nodeId) }}
+            onAskAboutSource={(nodeId, source) => { void askAboutSource(nodeId, source) }}
           />
         )}
       </div>
@@ -1136,7 +1176,6 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
           onOpenFile: () => { void openFile() },
           onPromptWorkspaceSave: handlePromptWorkspaceSave,
           onSaveAs: () => { void save(true) },
-          onExportSvg: handleExportSvg,
           onExportPng: () => { void handleExportPng() },
           onImportClipboard: () => { void importFromClipboard() },
           onCopyForAi: () => { void copyForAi() },
@@ -1191,6 +1230,18 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
           aria-live={activeNotice === undefined ? undefined : 'polite'}
           className={statusIsError ? css.statusError : statusIsWarning ? css.statusWarning : undefined}
         >{activeNotice ?? graphKey('help')}</span>
+        {(statusNotice?.key === 'deletedNodesUndoHint' || statusNotice?.key === 'deletedSingleNodeUndoHint') && canUndo && (
+          <button
+            type="button"
+            className={css.footerUndoBtn}
+            onClick={() => {
+              undo()
+              store.setStatus(undefined)
+            }}
+          >
+            {graphKey('undo')}
+          </button>
+        )}
         {dirty && <span className={css.dirty}>{graphKey('unsaved')}</span>}
       </footer>
       <input

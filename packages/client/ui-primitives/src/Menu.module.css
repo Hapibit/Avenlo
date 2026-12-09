@@ -22,6 +22,35 @@
      ui-theme styles/scrollbar.css for the rebinding contract). */
   --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
   --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
+  transform-origin: top left;
+  animation: dsh-menu-in var(--dsw-duration-fast, 150ms) var(--dsw-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+@keyframes dsh-menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes dsh-menu-in-top {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes dsh-menu-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 
 /* Primary cards grow with their content between compact and readable bounds. */
@@ -49,11 +78,18 @@
 .sideTop {
   top: auto;
   bottom: calc(100% + 4px);
+  transform-origin: bottom left;
+  animation-name: dsh-menu-in-top;
 }
 
 .alignEnd {
   left: auto;
   right: 0;
+  transform-origin: top right;
+}
+
+.sideTop.alignEnd {
+  transform-origin: bottom right;
 }
 
 /* Viewport fit: the card stops 12px short of the viewport's top/bottom edges
@@ -107,6 +143,16 @@
   line-height: 20px;
   color: var(--dsw-alias-label-primary);
   text-align: left;
+  transition:
+    background-color 80ms var(--dsw-ease-tactile, ease-out),
+    color 80ms var(--dsw-ease-tactile, ease-out);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .list,
+  .submenu {
+    animation: dsh-menu-fade 120ms ease-out;
+  }
 }
 
 .item:hover:not(:disabled) {

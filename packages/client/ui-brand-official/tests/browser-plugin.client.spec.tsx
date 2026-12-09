@@ -5,6 +5,7 @@ import { cleanup, render } from '@testing-library/react'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { apply, inject } from '../src/client/index.ts'
 import { OfficialBrandMark, OfficialBrandName } from '../src/client/Brand.tsx'
+import { brandCopy } from '../src/client/locales.ts'
 import { apply as hostApply } from '../src/index.ts'
 
 afterEach(() => {
@@ -89,5 +90,19 @@ describe('official browser-brand plugin', () => {
     expect(mark.container.querySelector('svg')?.getAttribute('width')).toBe('34')
     mark.rerender(<OfficialBrandMark size={24} />)
     expect(mark.container.querySelector('svg')?.getAttribute('width')).toBe('24')
+  })
+
+  it('resolves brandCopy according to explicit locale and document language', () => {
+    const previousLang = document.documentElement.lang
+    try {
+      expect(brandCopy('brand.name', 'zh')).toBe('Avenlo')
+      expect(brandCopy('brand.name', 'en')).toBe('Avenlo')
+      document.documentElement.lang = 'zh-CN'
+      expect(brandCopy('brand.name')).toBe('Avenlo')
+      document.documentElement.lang = 'en-US'
+      expect(brandCopy('brand.name')).toBe('Avenlo')
+    } finally {
+      document.documentElement.lang = previousLang
+    }
   })
 })

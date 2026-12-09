@@ -115,8 +115,31 @@ export function KnowledgeEmbeddingSettings({
     state.mode === 'local' || state.mode === 'bailian' ? state.mode : 'lexical'
   const [discovery, setDiscovery] = useState<LocalDiscoveryState>({ kind: 'idle' })
   const [probe, setProbe] = useState<EmbeddingProbeState>({ kind: 'idle' })
+  const sectionRef = useRef<HTMLElement | null>(null)
   const activeScan = useRef<AbortController | undefined>(undefined)
   const activeProbe = useRef<AbortController | undefined>(undefined)
+
+  useEffect(() => {
+    const section = sectionRef.current
+    if (section === null) return
+    const saveText = t('embeddingSave')
+    const savingText = t('embeddingSaving')
+    const saveButton = [...section.querySelectorAll<HTMLButtonElement>('button')].find(
+      button => button.textContent === saveText || button.textContent === savingText,
+    )
+    if (saveButton === undefined) return
+    const hint = !state.writable
+      ? t('embeddingReadOnly')
+      : state.saving
+        ? savingText
+        : state.invalid
+          ? t('settingsSaveInvalidHint')
+          : !state.dirty
+            ? t('settingsSaveCleanHint')
+            : undefined
+    if (hint !== undefined && saveButton.disabled) saveButton.title = hint
+    else saveButton.removeAttribute('title')
+  }, [state.available, state.dirty, state.invalid, state.saving, state.writable, t])
 
   useEffect(() => () => {
     activeScan.current?.abort()
@@ -221,7 +244,7 @@ export function KnowledgeEmbeddingSettings({
   }))
 
   return (
-    <section className={css.card} aria-label={t('embeddingTitle')}>
+    <section ref={sectionRef} className={css.card} aria-label={t('embeddingTitle')}>
       <div className={css.cardHeader}>
         <h3>{t('embeddingTitle')}</h3>
         {state.available && (
@@ -292,6 +315,13 @@ export function KnowledgeEmbeddingSettings({
                         variant="outline"
                         size="sm"
                         disabled={disabled || probe.kind === 'testing' || !canTestBailian}
+                        title={
+                          !state.writable
+                            ? t('embeddingReadOnly')
+                            : !canTestBailian && probe.kind !== 'testing'
+                              ? t('embeddingTestBailianDisabledHint')
+                              : undefined
+                        }
                         onClick={() => { void runConnectionTest() }}
                       >
                         {t(probe.kind === 'testing' ? 'embeddingTestingConnection' : 'embeddingTestConnection')}
@@ -353,6 +383,13 @@ export function KnowledgeEmbeddingSettings({
                           variant="outline"
                           size="sm"
                           disabled={disabled || probe.kind === 'testing' || !canTestLocal}
+                          title={
+                            !state.writable
+                              ? t('embeddingReadOnly')
+                              : !canTestLocal && probe.kind !== 'testing'
+                                ? t('embeddingTestLocalDisabledHint')
+                                : undefined
+                          }
                           onClick={() => { void runConnectionTest() }}
                         >
                           {t(probe.kind === 'testing' ? 'embeddingTestingConnection' : 'embeddingTestConnection')}

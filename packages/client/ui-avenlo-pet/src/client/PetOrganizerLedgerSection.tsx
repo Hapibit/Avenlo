@@ -145,6 +145,7 @@ export function PetOrganizerLedgerSection({
   const [categoriesLoading, setCategoriesLoading] = useState(false)
   const [refilingEntryId, setRefilingEntryId] = useState<string | null>(null)
   const [refileCategory, setRefileCategory] = useState('')
+  const [confirmingUndoEntryId, setConfirmingUndoEntryId] = useState<string | null>(null)
   const [busyByEntry, setBusyByEntry] = useState<Readonly<Record<string, EntryBusyKind>>>({})
   const [actionFeedback, setActionFeedback] = useState<LedgerFeedback | null>(null)
 
@@ -172,6 +173,7 @@ export function PetOrganizerLedgerSection({
   useEffect(() => {
     setRefilingEntryId(null)
     setRefileCategory('')
+    setConfirmingUndoEntryId(null)
     setActionFeedback(null)
   }, [petId])
 
@@ -182,6 +184,7 @@ export function PetOrganizerLedgerSection({
     loadAbortRef.current = controller
     setLoading(true)
     setLoadError(null)
+    setConfirmingUndoEntryId(null)
     try {
       const nextEntries = await listOrganizedEntries(
         { limit: DEFAULT_LEDGER_LIMIT, status: targetStatus },
@@ -321,6 +324,7 @@ export function PetOrganizerLedgerSection({
     }
     setRefilingEntryId(entry.entryId)
     setRefileCategory(entry.category)
+    setConfirmingUndoEntryId(null)
     setActionFeedback(null)
     if (listOrganizeCategories !== undefined && !categoriesLoaded && !categoriesLoading) {
       void loadCategories()
@@ -375,6 +379,7 @@ export function PetOrganizerLedgerSection({
 
   const handleUndo = async (entry: PetOrganizedEntry): Promise<void> => {
     if (!ready || undoOrganizedEntry === undefined) return
+    setConfirmingUndoEntryId(null)
     const controller = beginEntryAction(entry.entryId, 'undo')
     try {
       const outcome = await undoOrganizedEntry({ entryId: entry.entryId }, controller.signal)
@@ -602,6 +607,7 @@ export function PetOrganizerLedgerSection({
                             size="sm"
                             variant="outline"
                             disabled={!ready || isRowBusy || openOrganizedEntry === undefined}
+                            title={openOrganizedEntry === undefined ? t('disabledHintDesktopOnly') : undefined}
                             onClick={() => { void handleReveal(entry) }}
                           >
                             {t('organizerLedgerActionReveal')}
@@ -610,19 +616,51 @@ export function PetOrganizerLedgerSection({
                             size="sm"
                             variant="outline"
                             disabled={!ready || isRowBusy || refileOrganizedEntry === undefined}
+                            title={refileOrganizedEntry === undefined ? t('disabledHintDesktopOnly') : undefined}
                             aria-expanded={isPickerOpen}
                             onClick={() => { handleToggleRefile(entry) }}
                           >
                             {t('organizerLedgerActionRefile')}
                           </Button>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={!ready || isRowBusy || undoOrganizedEntry === undefined}
-                            onClick={() => { void handleUndo(entry) }}
-                          >
-                            {t('organizerLedgerActionUndo')}
-                          </Button>
+                          {confirmingUndoEntryId === entry.entryId ? (
+                            <>
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className={css.dangerButton}
+                                data-danger-confirm=""
+                                disabled={!ready || isRowBusy || undoOrganizedEntry === undefined}
+                                title={undoOrganizedEntry === undefined ? t('disabledHintDesktopOnly') : undefined}
+                                onClick={() => { void handleUndo(entry) }}
+                              >
+                                {t('organizerLedgerActionUndoConfirm')}
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                disabled={isRowBusy}
+                                onClick={() => { setConfirmingUndoEntryId(null) }}
+                              >
+                                {t('cancel')}
+                              </Button>
+                            </>
+                          ) : (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={!ready || isRowBusy || undoOrganizedEntry === undefined}
+                              title={undoOrganizedEntry === undefined ? t('disabledHintDesktopOnly') : undefined}
+                              onClick={() => {
+                                setConfirmingUndoEntryId(entry.entryId)
+                                if (refilingEntryId === entry.entryId) {
+                                  setRefilingEntryId(null)
+                                  setRefileCategory('')
+                                }
+                              }}
+                            >
+                              {t('organizerLedgerActionUndo')}
+                            </Button>
+                          )}
                         </div>
                       )}
 
@@ -653,6 +691,11 @@ export function PetOrganizerLedgerSection({
                                       || isRowBusy
                                       || refileCategory.trim().length === 0
                                       || refileCategory.trim() === entry.category
+                                    }
+                                    title={
+                                      (refileCategory.trim().length === 0 || refileCategory.trim() === entry.category)
+                                        ? t('disabledHintSelectDifferentCategory')
+                                        : undefined
                                     }
                                     onClick={() => { void handleConfirmRefile(entry) }}
                                   >

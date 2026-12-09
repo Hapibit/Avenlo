@@ -240,7 +240,7 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
     }
   })
 
-  it('renders purified Computer Control rows without ambient awareness, receives watchSettings updates, and revokes all permissions', async () => {
+  it('renders Computer Control rows including ambient awareness switch, receives watchSettings updates, and revokes all permissions', async () => {
     let currentState: ObservationSettingsView = {
       enableControl: true,
       ambientEnabled: true,
@@ -279,6 +279,24 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
       }
       return { ...currentState }
     })
+    const setAmbientEnabled = vi.fn(async (enabled: boolean): Promise<ObservationUiStatus> => {
+      currentState = {
+        ...currentState,
+        ambientEnabled: enabled,
+        ambientCategory: enabled ? 'coding' : 'blind',
+        ambientPaused: !enabled,
+      }
+      return {
+        active: false,
+        observeTargets: [],
+        controlTargets: [],
+        lastTarget: null,
+        updatedAt: null,
+        ambientEnabled: currentState.ambientEnabled,
+        ambientCategory: currentState.ambientCategory,
+        ambientPaused: currentState.ambientPaused,
+      }
+    })
     const revokeAllGlobal = vi.fn(async () => {
       currentState = {
         ...currentState,
@@ -296,6 +314,7 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
           getSettings={getSettings}
           watchSettings={watchSettings}
           setControlEnabled={setControlEnabled}
+          setAmbientEnabled={setAmbientEnabled}
           revokeAllGlobal={revokeAllGlobal}
           subscribeReset={(listener) => {
             resetListener = listener
@@ -305,7 +324,7 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
       )
     })
 
-    // Verify purified Computer Control page renders only control & overview rows (no ambient row or subtitle).
+    // Verify Computer Control page renders control, lightweight ambient awareness, and overview rows.
     expect(Object.keys(en).sort()).toEqual(Object.keys(zh).sort())
     expect(Object.values(zh).every(v => v.trim().length > 0)).toBe(true)
     expect(Object.values(en).every(v => v.trim().length > 0)).toBe(true)
@@ -315,7 +334,7 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
     const ambientCard = container.querySelector('[data-avenlo-settings-card="ambient"]')
     const overviewCard = container.querySelector('[data-avenlo-settings-card="overview"]')
     expect(controlCard).not.toBeNull()
-    expect(ambientCard).toBeNull()
+    expect(ambientCard).not.toBeNull()
     expect(overviewCard).not.toBeNull()
     expect(controlCard?.textContent).toContain('允许协助操作电脑')
     expect(controlCard?.textContent).toContain(zh.settingsControlDesc)
@@ -327,16 +346,20 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
     expect(safetyDetails?.textContent).toContain(zh.settingsControlGuard3)
     expect(controlCard?.textContent).toContain('已开启')
     expect(controlCard?.textContent).not.toContain('Tier-2')
+    expect(ambientCard?.textContent).toContain('轻量桌面感知（不耗额度）')
+    expect(ambientCard?.textContent).toContain('感知中')
+    expect(ambientCard?.querySelector('[data-avenlo-ambient-status]')?.textContent).toContain('编写代码')
     expect(overviewCard?.textContent).toContain('当前已授权权限')
-    expect(container.textContent).not.toContain('桌面陪伴感知')
     expect(container.querySelector('[data-avenlo-active-observe-count="3"]')).not.toBeNull()
     expect(container.querySelector('[data-avenlo-active-control-count="2"]')).not.toBeNull()
 
     // 1. Turning OFF control switch immediately updates badge and zeroes active control session count (2 -> 0).
     const switches = container.querySelectorAll<HTMLButtonElement>('button[role="switch"]')
-    expect(switches).toHaveLength(1)
+    expect(switches).toHaveLength(2)
     const controlSwitch = switches[0]!
+    const ambientSwitch = switches[1]!
     expect(controlSwitch.getAttribute('aria-checked')).toBe('true')
+    expect(ambientSwitch.getAttribute('aria-checked')).toBe('true')
 
     await act(async () => {
       controlSwitch.click()
@@ -347,11 +370,30 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
     expect(container.querySelector('[data-avenlo-active-control-count="0"]')).not.toBeNull()
     expect(container.querySelector('[data-avenlo-active-observe-count="3"]')).not.toBeNull()
 
-    // 2. External change pushed via `watchSettings` updates the open settings page in real time!
+    // 1b. Toggling ambient switch off and back on calls setAmbientEnabled and updates badge + scene status.
+    await act(async () => {
+      ambientSwitch.click()
+    })
+    expect(setAmbientEnabled).toHaveBeenCalledWith(false, expect.any(AbortSignal))
+    expect(ambientSwitch.getAttribute('aria-checked')).toBe('false')
+    expect(ambientCard?.textContent).toContain(zh.settingsAmbientBadgeOff)
+    expect(ambientCard?.querySelector('[data-avenlo-ambient-status]')).toBeNull()
+
+    await act(async () => {
+      ambientSwitch.click()
+    })
+    expect(setAmbientEnabled).toHaveBeenCalledWith(true, expect.any(AbortSignal))
+    expect(ambientSwitch.getAttribute('aria-checked')).toBe('true')
+    expect(ambientCard?.textContent).toContain(zh.settingsAmbientBadgeOn)
+
+    // 2. External change pushed via `watchSettings` updates control and ambient privacy-pause state in real time!
     await act(async () => {
       watchQueue.push({
         ...currentState,
         enableControl: true,
+        ambientEnabled: true,
+        ambientCategory: 'blind',
+        ambientPaused: true,
         activeControlSessions: 1,
       })
       wakeWatch?.()
@@ -359,6 +401,8 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
     })
     expect(controlSwitch.getAttribute('aria-checked')).toBe('true')
     expect(controlCard?.textContent).toContain('已开启')
+    expect(ambientCard?.textContent).toContain(zh.settingsAmbientBadgePaused)
+    expect(ambientCard?.querySelector('[data-avenlo-ambient-status]')?.textContent).toContain(zh.settingsAmbientPausedHint)
     expect(container.querySelector('[data-avenlo-active-control-count="1"]')).not.toBeNull()
 
     // 3. Connection reset reloads latest state.

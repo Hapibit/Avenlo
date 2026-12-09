@@ -1,6 +1,6 @@
 {
   "name": "@deepseek-ai/dsh-client-ui-schedule",
-  "description": "Host task management page and Session reminder catalog",
+  "description": "Host automation task management page (create, pause/resume, run now) and Session reminder catalog",
   "version": "0.2.1-rc.5",
   "type": "module",
   "main": "lib/index.js",

@@ -1,5 +1,5 @@
 /** A current record editor; drafts remain local until the Host commits the action. */
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import type React from 'react'
 import type { MemoryRecord, MemoryScope } from '@deepseek-ai/dsh-avenlo-memory/types'
 import { needsSensitiveConfirmation } from '@deepseek-ai/dsh-avenlo-memory/confirmation-policy'
@@ -7,7 +7,6 @@ import type { MemoryEntryProps } from './MemoryEntry.tsx'
 import type { MemoryEntryInjected, EntryActionResult, MemoryEditDraft } from './types.ts'
 import type { MemoryKey } from './locales.ts'
 import { Button, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
-import { AnimatedDisclosure } from './AnimatedDisclosure.tsx'
 import css from './MemoryEntry.module.css'
 import management from './MemoryManagement.module.css'
 import type { MemoryPreference } from '@deepseek-ai/dsh-avenlo-memory/types'
@@ -43,6 +42,13 @@ export function formatMemoryTime(value: string): string {
   return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(timestamp)
 }
 
+function formatFriendlyCardRef(bodyRef: string): string {
+  const normalized = bodyRef.trim().replace(/^\/+/u, '').replace(/^files\//u, '').replace(/^cards\//u, '')
+  const segments = normalized.split('/').filter(Boolean)
+  const fileName = segments.at(-1) ?? normalized
+  return fileName.replace(/\.md$/iu, '')
+}
+
 /** Render correction, forgetting and safe scope controls across both session and owner views. */
 export function MemoryRecordRow({
   record, ready, draft, edit, changeDraft, cancelDraft, t, correct, forget, changeScope, promoteToGlobal, recordStudyReview, perform,
@@ -50,8 +56,11 @@ export function MemoryRecordRow({
 }: Props): React.JSX.Element {
   const [confirmingForget, setConfirmingForget] = useState(false)
   const [confirmingPromote, setConfirmingPromote] = useState(false)
+  const [detailsOpen, setDetailsOpen] = useState(false)
+  const detailsPanelId = useId()
   const conflict = draft !== undefined && (draft.baseText !== record.text || draft.baseExpiry !== (record.expiresAt ?? ''))
-  const importance = importanceDraft ?? String(preference?.importance ?? 0)
+  const importanceScore = preference?.importance ?? 0
+  const importance = importanceDraft ?? String(importanceScore)
   const validImportance = importance.trim() !== '' && Number.isInteger(Number(importance)) && Number(importance) >= 0 && Number(importance) <= 100
   const scopeBadgeKey: MemoryKey = record.scope.kind === 'global'
     ? (owner ? 'global' : 'filterScopeGlobal')
@@ -77,44 +86,64 @@ export function MemoryRecordRow({
     && (record.kind === 'mistake' || record.kind === 'weak_concept')
     && record.mastery !== 'mastered'
     && record.mastery !== 'resolved'
-  return <li className={management.record}>
+  return <li className={management.record} data-pinned={preference?.pinned ? 'true' : undefined}>
     <p className={management.recordText}>{record.text}</p>
-    <div className={management.recordHeading}>
-      <div className={management.badges}><Tag>{t(record.category)}</Tag>
-        <Tag tone={record.scope.kind === 'global' ? 'neutral' : 'info'}>{t(scopeBadgeKey)}</Tag>
-        {domainBadgeKey !== undefined && <Tag tone="neutral">{t(domainBadgeKey)}</Tag>}
-        {masteryBadgeKey !== undefined && <Tag tone={record.mastery === 'weak' ? 'warning' : record.mastery === 'mastered' ? 'success' : 'info'}>{t(masteryBadgeKey)}</Tag>}
-        {record.trustTier === 'T3_UNTRUSTED' && <Tag tone="warning">{t('trustUntrustedBadge')}</Tag>}
-        {preference?.pinned && <Tag tone="info">{t('pinMemory')}</Tag>}
-      </div>
-      <div className={management.rowActions}>
-        {draft === undefined && <Button size="sm" variant="outline" disabled={!ready} onClick={() => { setConfirmingForget(false); setConfirmingPromote(false); edit() }}>{t('edit')}</Button>}
-        {promoteToGlobal !== undefined && record.scope.kind !== 'global' && (confirmingPromote ? <>
-          <Button size="sm" variant="primary" disabled={!ready} onClick={() => {
-            setConfirmingPromote(false)
-            void perform(signal => promoteToGlobal(record.id, signal), 'promotedGlobal')
-          }}>{t('confirmPromoteGlobal')}</Button>
-          <Button size="sm" variant="outline" disabled={!ready} onClick={() => { setConfirmingPromote(false) }}>{t('cancelSettings')}</Button>
-        </> : <Button size="sm" variant="outline" disabled={!ready} onClick={() => { setConfirmingForget(false); setConfirmingPromote(true) }}>{t('promoteToGlobal')}</Button>)}
-        {setPreference !== undefined && <Button size="sm" variant="outline" aria-pressed={preference?.pinned ?? false} disabled={!ready} onClick={() => {
-          void perform(signal => setPreference(record.id, { pinned: !preference?.pinned }, preference ?? null, signal).then(() => ({})), 'preferenceSaved')
-        }}>{t(preference?.pinned ? 'unpinMemory' : 'pinMemory')}</Button>}
-        {confirmingForget ? <>
-          <Button size="sm" variant="ghost" className={management.dangerButton} disabled={!ready} onClick={() => {
-            setConfirmingForget(false)
-            void perform(signal => forget([record.id], signal), 'forgotten')
-          }}>{t('confirmForget')}</Button>
-          <Button size="sm" variant="outline" disabled={!ready} onClick={() => { setConfirmingForget(false) }}>{t('cancelSettings')}</Button>
-        </> : <Button size="sm" variant="ghost" className={management.dangerButton} disabled={!ready} onClick={() => { setConfirmingPromote(false); setConfirmingForget(true) }}>{t('forget')}</Button>}
-      </div>
+    <div className={`${management.rowActions} ${management.recordActions}`}>
+      {draft === undefined && <Button size="sm" variant="ghost" disabled={!ready} onClick={() => { setConfirmingForget(false); setConfirmingPromote(false); edit() }}>{t('edit')}</Button>}
+      {promoteToGlobal !== undefined && record.scope.kind !== 'global' && (confirmingPromote ? <>
+        <Button size="sm" variant="primary" disabled={!ready} onClick={() => {
+          setConfirmingPromote(false)
+          void perform(signal => promoteToGlobal(record.id, signal), 'promotedGlobal')
+        }}>{t('confirmPromoteGlobal')}</Button>
+        <Button size="sm" variant="outline" disabled={!ready} onClick={() => { setConfirmingPromote(false) }}>{t('cancelSettings')}</Button>
+      </> : <Button size="sm" variant="ghost" disabled={!ready} onClick={() => { setConfirmingForget(false); setConfirmingPromote(true) }}>{t('promoteToGlobal')}</Button>)}
+      {setPreference !== undefined && <Button size="sm" variant="ghost" aria-pressed={preference?.pinned ?? false} disabled={!ready} onClick={() => {
+        void perform(signal => setPreference(record.id, { pinned: !preference?.pinned }, preference ?? null, signal).then(() => ({})), 'preferenceSaved')
+      }}>{t(preference?.pinned ? 'unpinMemory' : 'pinMemory')}</Button>}
+      {confirmingForget ? <>
+        <Button size="sm" variant="ghost" data-confirm="true" className={management.dangerButton} disabled={!ready} onClick={() => {
+          setConfirmingForget(false)
+          void perform(signal => forget([record.id], signal), 'forgotten')
+        }}>{t('confirmForget')}</Button>
+        <Button size="sm" variant="outline" disabled={!ready} onClick={() => { setConfirmingForget(false) }}>{t('cancelSettings')}</Button>
+      </> : <Button size="sm" variant="ghost" className={management.dangerButton} disabled={!ready} onClick={() => { setConfirmingPromote(false); setConfirmingForget(true) }}>{t('forget')}</Button>}
     </div>
     <div className={management.recordMeta}>
-      <span>{t('importance')} {preference?.importance ?? 0}</span>
+      {preference?.pinned && <span className={management.pinnedChip}>{t('pinMemory')}</span>}
+      {record.proceduralSkill !== undefined && (
+        <Tag tone={record.proceduralSkill.outcome === 'failure_recovery' ? 'warning' : 'success'}>
+          {t(record.proceduralSkill.outcome === 'failure_recovery' ? 'skillBadgeRecovery' : 'skillBadgeSuccess')}
+        </Tag>
+      )}
+      {masteryBadgeKey !== undefined && <Tag tone={record.mastery === 'weak' ? 'warning' : record.mastery === 'mastered' ? 'success' : 'info'}>{t(masteryBadgeKey)}</Tag>}
+      {record.trustTier === 'T3_UNTRUSTED' && <Tag tone="warning">{t('trustUntrustedBadge')}</Tag>}
+      <span className={management.metaKind} data-category={record.category}>{t(record.category)}</span>
+      <span>{t(scopeBadgeKey)}</span>
+      {domainBadgeKey !== undefined && <span className={management.metaDomain} data-domain={record.domain}>{t(domainBadgeKey)}</span>}
+      {importanceScore > 0 && <span>{t('importance')} {importanceScore}</span>}
       <span>{t('useCount', { count: record.useCount })}</span>
       <span>{t('lastUsed', { at: formatMemoryTime(record.lastUsedAt) })}</span>
     </div>
-    {showStudyReview && <div className={management.rowActions} role="group" aria-label={t('studyReviewLabel')}>
-      <span>{t('studyReviewLabel')}</span>
+    <button
+      type="button"
+      className={management.inlineDetailsToggle}
+      aria-expanded={detailsOpen}
+      aria-controls={detailsPanelId}
+      onClick={() => { setDetailsOpen(value => !value) }}
+    >
+      <svg className={management.inlineDetailsChevron} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <path
+          d="M4.5 6L8 9.5L11.5 6"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+      <span>{t('memoryDetails')}</span>
+    </button>
+    {showStudyReview && <div className={`${management.rowActions} ${management.studyReviewRow}`} role="group" aria-label={t('studyReviewLabel')}>
+      <span className={management.studyReviewLabel}>{t('studyReviewLabel')}</span>
       {([
         [1, 'studyRateAgain'],
         [2, 'studyRateHard'],
@@ -141,48 +170,81 @@ export function MemoryRecordRow({
       }}>{t('saveCorrection')}</Button>
       <Button size="sm" variant="outline" disabled={!ready} onClick={cancelDraft}>{t('cancel')}</Button></div>
     </div>}
-    <AnimatedDisclosure className={management.disclosure ?? ''} summaryClassName={management.disclosureTrigger ?? ''} label={t('memoryDetails')}>
-      <div className={management.recordSettings}>
-        <p className={management.source}>{t('source', { source: record.source.detail })}</p>
-        {record.bodyRef !== undefined && <p className={management.source}>{t('cardPathLabel', { path: `files/${record.bodyRef}` })}</p>}
-        {record.expiresAt !== undefined && <p className={management.source}>{t('expiry')} · {record.expiresAt}</p>}
-        {setPreference !== undefined && <div className={management.importanceRow}>
-          <label>{t('importance')} <input className={`${css.textInput} ${css.numberInput}`} type="number" min={0} max={100} step={1} aria-label={t('importance')} value={importance} disabled={!ready}
-            onChange={(event) => { changeImportance?.(event.currentTarget.value) }} /></label>
-          <Button variant="outline" size="sm" disabled={!ready || !validImportance || Number(importance) === (preference?.importance ?? 0)} onClick={() => {
-            void perform(signal => setPreference(record.id, { importance: Number(importance) }, preference ?? null, signal).then(() => ({})), 'preferenceSaved').then((result) => {
-              if (result !== undefined && !result.cancelled) clearImportance?.(importance)
-            })
-          }}>{t('saveImportance')}</Button>
-        </div>}
-        {owner ? <div className={management.scopeRow}>
-          <span>{t('scope')}</span>
-          {/* biome-ignore lint/a11y/useSemanticElements: role="group" preserves inline flex layout without fieldset box quirks. */}
-          <div className={management.scopeGroup} role="group" aria-label={t('scope')}>
-            {(['global', 'workspace', 'session'] as const).map((kind) => {
-              const workspaceUnavailable = kind === 'workspace' && actionWorkspaceId === undefined
-              const selected = record.scope.kind === kind
-              && (record.scope.kind !== 'workspace' || actionWorkspaceId === undefined || record.scope.workspaceId === actionWorkspaceId)
-              return <span key={kind} title={workspaceUnavailable ? t('workspaceNeedsTarget') : undefined}>
-                <Button size="sm" variant={selected ? 'primary' : 'outline'} aria-pressed={selected}
-                  disabled={!ready || selected || workspaceUnavailable} onClick={() => {
-                    void perform(signal => changeScope(record.id, kind, signal, record), 'scoped')
-                  }}>{t(kind === 'global' ? 'filterScopeGlobal' : kind)}</Button>
-              </span>
-            })}
-          </div>
-        </div> : <label className={management.scopeSelectRow}>{t('scope')} <select className={css.selectInput} aria-label={t('scope')} value={record.scope.kind} disabled={!ready} onChange={(event) => {
-          const kind = event.currentTarget.value as MemoryScope['kind']
-          const crossSessionDowngrade = kind === 'session'
-          && record.scope.kind === 'global'
-          && (record.source.kind === 'owner-ui' || record.source.kind === 'subagent-proposal' || (currentSessionId !== undefined && record.source.sessionId !== currentSessionId))
-          void perform(signal => changeScope(record.id, kind, signal), 'scoped', kind === 'global' || crossSessionDowngrade)
-        }}>
-          <option value="global">{t('global')}</option>
-          <option value="workspace">{t('workspace')}</option>
-          <option value="session">{t('session')}</option>
-        </select></label>}
+    <div
+      id={detailsPanelId}
+      className={management.inlineDetailsBody}
+      data-open={detailsOpen ? 'true' : 'false'}
+      aria-hidden={!detailsOpen}
+    >
+      <div className={management.inlineDetailsInner}>
+        <div className={management.recordSettings}>
+          <p className={management.source}>{t('source', { source: record.source.detail })}</p>
+          {record.bodyRef !== undefined && <p className={management.source}>{t('cardPathLabel', { path: formatFriendlyCardRef(record.bodyRef) })}</p>}
+          {record.validFrom !== undefined && <p className={management.source}>{t('validFromLabel', { at: formatMemoryTime(record.validFrom) })}</p>}
+          {record.validTo !== undefined && <p className={management.source}>{t('validToLabel', { at: formatMemoryTime(record.validTo) })}</p>}
+          {record.expiresAt !== undefined && <p className={management.source}>{t('expiry')} · {record.expiresAt}</p>}
+          {record.proceduralSkill !== undefined && (
+            <div className={management.skillCard} data-avenlo-procedural-skill="">
+              <p className={management.skillGoal}>{t('skillGoalLabel', { goal: record.proceduralSkill.goal })}</p>
+              {record.proceduralSkill.applicability !== undefined && record.proceduralSkill.applicability.trim() !== '' && (
+                <p className={management.source}>{t('skillApplicabilityLabel', { text: record.proceduralSkill.applicability })}</p>
+              )}
+              {record.proceduralSkill.steps.length > 0 && (
+                <div className={management.skillSection}>
+                  <span className={management.skillSectionLabel}>{t('skillStepsLabel')}</span>
+                  <ol className={management.skillStepList}>
+                    {record.proceduralSkill.steps.map((step, idx) => <li key={`${String(idx)}:${step}`}>{step}</li>)}
+                  </ol>
+                </div>
+              )}
+              {record.proceduralSkill.pitfallCues !== undefined && record.proceduralSkill.pitfallCues.length > 0 && (
+                <div className={management.skillSection}>
+                  <span className={management.skillSectionLabel}>{t('skillPitfallsLabel')}</span>
+                  <ul className={management.skillPitfallList}>
+                    {record.proceduralSkill.pitfallCues.map((cue, idx) => <li key={`${String(idx)}:${cue}`}>{cue}</li>)}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
+          {setPreference !== undefined && <div className={management.importanceRow}>
+            <label>{t('importance')} <input className={`${css.textInput} ${css.numberInput}`} type="number" min={0} max={100} step={1} aria-label={t('importance')} value={importance} disabled={!ready}
+              onChange={(event) => { changeImportance?.(event.currentTarget.value) }} /></label>
+            <Button variant="outline" size="sm" disabled={!ready || !validImportance || Number(importance) === importanceScore} onClick={() => {
+              void perform(signal => setPreference(record.id, { importance: Number(importance) }, preference ?? null, signal).then(() => ({})), 'preferenceSaved').then((result) => {
+                if (result !== undefined && !result.cancelled) clearImportance?.(importance)
+              })
+            }}>{t('saveImportance')}</Button>
+          </div>}
+          {owner ? <div className={management.scopeRow}>
+            <span>{t('scope')}</span>
+            {/* biome-ignore lint/a11y/useSemanticElements: role="group" preserves inline flex layout without fieldset box quirks. */}
+            <div className={management.scopeGroup} role="group" aria-label={t('scope')}>
+              {(['global', 'workspace', 'session'] as const).map((kind) => {
+                const workspaceUnavailable = kind === 'workspace' && actionWorkspaceId === undefined
+                const selected = record.scope.kind === kind
+                && (record.scope.kind !== 'workspace' || actionWorkspaceId === undefined || record.scope.workspaceId === actionWorkspaceId)
+                return <span key={kind} title={workspaceUnavailable ? t('workspaceNeedsTarget') : undefined}>
+                  <Button size="sm" variant={selected ? 'primary' : 'outline'} aria-pressed={selected}
+                    disabled={!ready || selected || workspaceUnavailable} onClick={() => {
+                      void perform(signal => changeScope(record.id, kind, signal, record), 'scoped')
+                    }}>{t(kind === 'global' ? 'filterScopeGlobal' : kind)}</Button>
+                </span>
+              })}
+            </div>
+          </div> : <label className={management.scopeSelectRow}>{t('scope')} <select className={css.selectInput} aria-label={t('scope')} value={record.scope.kind} disabled={!ready} onChange={(event) => {
+            const kind = event.currentTarget.value as MemoryScope['kind']
+            const crossSessionDowngrade = kind === 'session'
+            && record.scope.kind === 'global'
+            && (record.source.kind === 'owner-ui' || record.source.kind === 'subagent-proposal' || (currentSessionId !== undefined && record.source.sessionId !== currentSessionId))
+            void perform(signal => changeScope(record.id, kind, signal), 'scoped', kind === 'global' || crossSessionDowngrade)
+          }}>
+            <option value="global">{t('global')}</option>
+            <option value="workspace">{t('workspace')}</option>
+            <option value="session">{t('session')}</option>
+          </select></label>}
+        </div>
       </div>
-    </AnimatedDisclosure>
+    </div>
   </li>
 }

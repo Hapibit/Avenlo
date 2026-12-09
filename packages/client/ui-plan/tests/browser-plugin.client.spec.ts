@@ -42,8 +42,9 @@ function providePreview(ctx: Context) {
   ctx.provide('resources', { register: vi.fn(() => removeResources) })
   ctx.provide('sidebarRightTabs', { register: registerType })
   ctx.provide('sidebarRight', { openResourceIn, openResource, mounted })
-  ctx.provide('remote.session', {})
-  return { events, removeResources, removeType, registerType, openResourceIn, openResource, mounted, subagentAddress, chat, binding }
+  const prompt = vi.fn(() => Promise.resolve({ ok: true, value: { accepted: true as const } }))
+  ctx.provide('remote.session', { prompt })
+  return { events, removeResources, removeType, registerType, openResourceIn, openResource, mounted, subagentAddress, chat, binding, prompt }
 }
 
 const SID = 's-plan' as SessionId
@@ -66,7 +67,7 @@ async function bench() {
   const execute = vi.fn((_sessionId: SessionId, _line: string) =>
     Promise.resolve({ ok: true, value: { commandId: 'c1', result: { kind: 'success' as const } } }))
   const commandsRemote = { execute }
-  ctx.provide('remote', { commands: commandsRemote })
+  ctx.provide('remote', { commands: commandsRemote, session: { prompt: preview.prompt } })
   ctx.provide('remote.commands', commandsRemote)
   ctx.provide('locale', new LocaleRuntime(ctx))
   return { ctx, slots, execute, ...preview }
@@ -176,8 +177,20 @@ describe('ui-plan browser apply', () => {
     expect(entry.component).toBe(PlanChip)
     const injected = (entry.inject as unknown as (id: SessionId) => PlanChipInjected)(SID)
 
+    await expect(injected.enterPlanMode()).resolves.toBeNull()
+    expect(b.execute).toHaveBeenLastCalledWith(SID, '/plan', [])
+
     await expect(injected.exitPlanMode()).resolves.toBeNull()
     expect(b.execute).toHaveBeenLastCalledWith(SID, '/plan off', [])
+
+    const previewEntry = b.slots.entries('sidebar.right.pane.tab')[0]!
+    const previewInjected = (previewEntry.inject as never as (id: SessionId) => { submitFeedback: (text: string) => Promise<string | null> })(SID)
+    await expect(previewInjected.submitFeedback('Add benchmarks')).resolves.toBeNull()
+    expect(b.prompt).toHaveBeenCalledWith(expect.objectContaining({
+      sessionId: SID,
+      mode: 'queue',
+      content: [{ type: 'text', text: 'Add benchmarks' }],
+    }))
 
     // Business failure folds to the composer-visible line: the generated method
     // reports the RPC failure in its error branch.

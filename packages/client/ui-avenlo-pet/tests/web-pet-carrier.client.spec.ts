@@ -2141,24 +2141,23 @@ describe('createBrowserPetCarrier', () => {
     expect(feedTrayRule).toContain('padding: 3px 4px;')
     expect(styleSheet).toMatch(/\.avenlo-web-pet-feed-tray::before\s*\{[^}]*bottom:\s*-10px;[^}]*height:\s*12px;/u)
     expect(styleSheet).toMatch(/\.avenlo-web-pet-feed-item\s*\{[^}]*padding:\s*2px\s+7px;[^}]*font-size:\s*11\.5px;/u)
-    expect(styleSheet).toContain('rgb(126, 8, 56)')
-    expect(styleSheet).toContain('#fce3ee')
-    expect(styleSheet).toContain('rgba(126, 8, 56, 0.28)')
+    expect(styleSheet).toContain('var(--dsw-alias-brand-primary')
+    expect(styleSheet).not.toContain('rgb(126, 8, 56)')
+    expect(styleSheet).not.toContain('#fce3ee')
     expect(styleSheet).not.toContain('rgb(154, 14, 70)')
     const activeBtnRule = styleSheet.match(
-      /\.avenlo-web-pet-btn-active,\s*\.avenlo-web-pet-btn\[data-active="true"\]\s*\{[^}]*\}/u,
+      /\.avenlo-web-pet-btn-active,\s*\.avenlo-web-pet-btn\[data-active="true"\],\s*\.avenlo-web-pet-btn\.avenlo-web-pet-bubble-confirm\.avenlo-web-pet-btn-active\s*\{[^}]*\}/u,
     )?.[0] ?? ''
-    expect(activeBtnRule).toContain('background: #fce3ee;')
-    expect(activeBtnRule).toContain('color: rgb(126, 8, 56);')
+    expect(activeBtnRule).toContain('var(--dsw-alias-brand-primary')
     expect(activeBtnRule).toContain('font-weight: 600;')
-    expect(activeBtnRule).toContain('box-shadow: inset 0 0 0 1px rgba(126, 8, 56, 0.28);')
     expect(styleSheet).toMatch(
-      /\.avenlo-web-pet-btn:hover:not\(:disabled\)\s*\{[^}]*color:\s*rgb\(126,\s*8,\s*56\);/u,
+      /\.avenlo-web-pet-btn:hover:not\(:disabled\)\s*\{[^}]*var\(--dsw-alias-brand-primary/u,
     )
     expect(styleSheet).toMatch(
-      /\.avenlo-web-pet-feed-item:hover\s*\{[^}]*color:\s*rgb\(126,\s*8,\s*56\);/u,
+      /\.avenlo-web-pet-feed-item:hover\s*\{[^}]*var\(--dsw-alias-brand-primary/u,
     )
-    expect(styleSheet).toContain('#ff7cb8')
+    expect(styleSheet).toContain('.avenlo-web-pet-speech-wave-bar')
+    expect(styleSheet).toContain('.avenlo-web-pet-bubble[data-placement="side-left"]')
     expect(styleSheet).toContain('avenlo-web-pet-alpha-clean-dark')
     expect(styleSheet).not.toContain('#cc1862')
     expect(styleSheet).not.toContain('rgb(204, 24, 98)')
@@ -2187,7 +2186,7 @@ describe('createBrowserPetCarrier', () => {
     expect(feedTray.hidden).toBe(false)
     expect(feedBtn.dataset.active).toBe('true')
     expect(feedBtn.getAttribute('aria-expanded')).toBe('true')
-    expect(feedTray.querySelector<HTMLButtonElement>('[data-pet-feed-treat="token"]')?.textContent).toBe('Token 小零食')
+    expect(feedTray.querySelector<HTMLButtonElement>('[data-pet-feed-treat="token"]')?.textContent).toBe('能量小零食')
 
     feedTray.querySelector<HTMLButtonElement>('[data-pet-feed-treat="drink"]')?.click()
     expect(feedTray.hidden).toBe(true)
@@ -2926,5 +2925,150 @@ describe('createBrowserPetCarrier', () => {
       Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: prevInnerWidth })
       Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: prevInnerHeight })
     }
+  })
+
+  it('docks in the bottom-right safe zone on initial load and never overlaps the left sidebar or plugin nav rail', async () => {
+    vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36')
+    const prevInnerWidth = window.innerWidth
+    const prevInnerHeight = window.innerHeight
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1280 })
+    Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 800 })
+
+    const leftNav = document.createElement('nav')
+    leftNav.setAttribute('aria-label', 'Plugins')
+    leftNav.getBoundingClientRect = () => ({
+      x: 0, y: 0, left: 0, top: 0, right: 280, bottom: 800, width: 280, height: 800, toJSON: () => ({}),
+    })
+    const rightbar = document.createElement('div')
+    rightbar.setAttribute('data-rightbar-col', '')
+    rightbar.getBoundingClientRect = () => ({
+      x: 860, y: 0, left: 860, top: 0, right: 1280, bottom: 800, width: 420, height: 800, toJSON: () => ({}),
+    })
+    const composer = document.createElement('div')
+    composer.setAttribute('data-composer-card', '')
+    composer.getBoundingClientRect = () => ({
+      x: 320, y: 660, left: 320, top: 660, right: 840, bottom: 780, width: 520, height: 120, toJSON: () => ({}),
+    })
+    document.body.append(leftNav, rightbar, composer)
+
+    try {
+      const carrier = createBrowserPetCarrier()
+      activeCarrier = carrier
+      if (!carrier?.claimOwner) throw new Error('browser carrier unavailable')
+      const { ownerToken } = await carrier.claimOwner({ expectedOwner: null })
+      await carrier.open({
+        petId: 'avenlo-pet',
+        generation: 1,
+        visible: true,
+        ownerToken,
+        home: { anchor: 'bottom-right', offsetX: 24, offsetY: 44 },
+      })
+
+      const root = document.querySelector<HTMLElement>('[data-avenlo-web-pet="avenlo-pet"]')!
+      // When rightbar + composer squeeze occurs next to a 280px left sidebar, do NOT jump over the left sidebar!
+      expect(root.dataset.anchorX).toBe('right')
+      expect(root.dataset.anchorY).toBe('bottom')
+      expect(root.dataset.rightbarRelocated).toBeUndefined()
+      const rightOffset = Number.parseInt(root.style.right, 10)
+      const computedLeft = 1280 - 260 - rightOffset
+      expect(computedLeft).toBeGreaterThanOrEqual(280 + 16)
+      expect(Number.parseInt(root.style.bottom, 10)).toBeGreaterThanOrEqual(800 - 660 + 52)
+    } finally {
+      leftNav.remove()
+      rightbar.remove()
+      composer.remove()
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: prevInnerWidth })
+      Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: prevInnerHeight })
+    }
+  })
+
+  it('opens the categorized searchable Action Picker from the dock and plays selected named actions directly', async () => {
+    vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36')
+    vi.spyOn(window.navigator, 'language', 'get').mockReturnValue('zh-CN')
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:avenlo-pet-action-picker')
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
+
+    const carrier = createBrowserPetCarrier()
+    activeCarrier = carrier
+    if (!carrier?.claimOwner) throw new Error('browser carrier unavailable')
+    const { ownerToken } = await carrier.claimOwner({ expectedOwner: null })
+    await carrier.open({ petId: 'avenlo-pet', generation: 1, visible: true, ownerToken })
+    await carrier.present({
+      petId: 'avenlo-pet',
+      generation: 1,
+      ownerToken,
+      requestId: 'actions-picker-pack',
+      appearanceId: 'dsh-pet-original',
+      appearanceVersion: 'c253868-1',
+      appearanceRevision: 1,
+      assets: [
+        makeWebPetAsset('待机', 'idle'),
+        makeWebPetAsset('可爱宅舞', 'action'),
+        makeWebPetAsset('吃大闸蟹', 'action'),
+        makeWebPetAsset('写代码', 'action'),
+        makeWebPetAsset('堆雪人', 'action'),
+      ],
+      catalog: {
+        actions: [
+          { name: '待机', role: 'idle', pool: 'idle' },
+          { name: '可爱宅舞', role: 'action', pool: 'category', category: '玩耍', weight: 20 },
+          { name: '吃大闸蟹', role: 'action', pool: 'category', category: '吃什么', weight: 16 },
+          { name: '写代码', role: 'action', pool: 'category', category: '小动作', weight: 20 },
+          { name: '堆雪人', role: 'action', pool: 'category', category: '时节', weight: 14 },
+        ],
+        scheduler: { top: { idle: 20, turn: 0, move: 0 }, categories: { 玩耍: 30, 吃什么: 20, 小动作: 20, 时节: 10 } },
+      },
+    })
+    await carrier.activate({ petId: 'avenlo-pet', generation: 1, ownerToken, requestId: 'actions-picker-pack', appearanceRevision: 1 })
+
+    const root = document.querySelector<HTMLElement>('[data-avenlo-web-pet="avenlo-pet"]')!
+    const actionsBtn = root.querySelector<HTMLButtonElement>('[data-pet-actions]')!
+    const picker = root.querySelector<HTMLElement>('[data-pet-action-picker]')!
+    expect(picker.hidden).toBe(true)
+
+    // Open picker from dock button
+    actionsBtn.click()
+    expect(picker.hidden).toBe(false)
+    expect(actionsBtn.getAttribute('aria-expanded')).toBe('true')
+    const tabLabels = [...picker.querySelectorAll<HTMLButtonElement>('[data-pet-action-category]')].map(b => b.textContent)
+    expect(tabLabels).toEqual(['全部', '玩耍', '吃什么', '小动作', '时节', '基础动作'])
+    expect(picker.querySelectorAll('[data-pet-action-name]').length).toBe(5)
+
+    // Filter by category tab
+    picker.querySelector<HTMLButtonElement>('[data-pet-action-category="cat:玩耍"]')!.click()
+    expect([...picker.querySelectorAll<HTMLButtonElement>('[data-pet-action-name]')].map(b => b.dataset.petActionName)).toEqual(['可爱宅舞'])
+
+    // Search globally across categories
+    const search = picker.querySelector<HTMLInputElement>('[data-pet-action-search]')!
+    search.value = '大闸蟹'
+    search.dispatchEvent(new Event('input', { bubbles: true }))
+    const matched = picker.querySelectorAll<HTMLButtonElement>('[data-pet-action-name]')
+    expect(matched.length).toBe(1)
+    expect(matched[0]?.dataset.petActionName).toBe('吃大闸蟹')
+
+    // Click action -> plays clip and marks active without closing picker
+    matched[0]!.click()
+    expect(matched[0]?.dataset.active).toBe('true')
+    expect(picker.hidden).toBe(false)
+
+    // Random button plays an action and keeps picker open
+    picker.querySelector<HTMLButtonElement>('[data-pet-action-random]')!.click()
+    expect(picker.hidden).toBe(false)
+
+    // Escape clears search first, second Escape closes picker
+    search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    expect(search.value).toBe('')
+    expect(picker.hidden).toBe(false)
+    search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    expect(picker.hidden).toBe(true)
+
+    // Right-click menu entry opens the picker as well
+    const hitbox = root.querySelector<HTMLElement>('.avenlo-web-pet-hitbox')!
+    hitbox.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 400, clientY: 320 }))
+    const menuActions = document.querySelector<HTMLButtonElement>('[data-pet-menu-item="actions"]')
+    expect(menuActions).not.toBeNull()
+    menuActions!.click()
+    expect(picker.hidden).toBe(false)
   })
 })

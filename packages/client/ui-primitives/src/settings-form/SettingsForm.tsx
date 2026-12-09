@@ -10,9 +10,12 @@
  * showing fields nothing would accept.
  */
 
-import { useEffect, useRef, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import type { SettingsFormShell } from './form-model.ts'
+import { defaultSavedCopy } from './locales.ts'
 import css from './SettingsForm.module.css'
+
+const SAVED_NOTICE_DURATION_MS = 2800
 
 /** The copy the form frame renders, from the owning plugin's dictionary. */
 export interface SettingsFormLabels {
@@ -22,6 +25,8 @@ export interface SettingsFormLabels {
   readOnly: string
   /** Shown beside the save after a save the Host did not accept. */
   saveFailed: string
+  /** Shown briefly beside the save after a save succeeds; defaults to localized "Saved". */
+  saved?: string
   /** The save control. */
   save: string
   /** The save control while a save is crossing the wire. */
@@ -51,20 +56,85 @@ export function SettingsForm(props: SettingsFormProps) {
   const { state, labels } = props
   const discard = useRef(props.onDiscard)
   discard.current = props.onDiscard
-  useEffect(() => () => { discard.current() }, [])
+  const [savedVisible, setSavedVisible] = useState(false)
+  const savePending = useRef(false)
+  const wasSaving = useRef(state.saving)
+  const savedTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+
+  const clearSavedTimer = (): void => {
+    if (savedTimer.current !== undefined) {
+      clearTimeout(savedTimer.current)
+      savedTimer.current = undefined
+    }
+  }
+
+  useEffect(() => () => {
+    clearSavedTimer()
+    discard.current()
+  }, [])
+
+  useEffect(() => {
+    const finishedSaving = (wasSaving.current || savePending.current) && !state.saving
+    wasSaving.current = state.saving
+
+    if (!state.available || state.failed || state.dirty || state.saving) {
+      if (state.failed || !state.available) savePending.current = false
+      setSavedVisible(false)
+      clearSavedTimer()
+      return
+    }
+
+    if (finishedSaving) {
+      savePending.current = false
+      setSavedVisible(true)
+      clearSavedTimer()
+      savedTimer.current = setTimeout(() => {
+        savedTimer.current = undefined
+        setSavedVisible(false)
+      }, SAVED_NOTICE_DURATION_MS)
+    }
+  }, [state.available, state.dirty, state.failed, state.saving])
+
   if (!state.available) return <p className={css.unavailable} role="status">{labels.unavailable}</p>
   const blocked = !state.dirty || state.invalid || state.saving
+  const handleSave = (): void => {
+    savePending.current = true
+    props.onSave()
+  }
+  const savedCopy = labels.saved ?? defaultSavedCopy(labels.save, labels.saving)
   return (
     <div className={css.form}>
       {!state.writable ? <p className={css.readOnly} role="status">{labels.readOnly}</p> : null}
       {props.children}
       <div className={css.footer}>
-        {state.failed ? <p className={css.failed} role="status">{labels.saveFailed}</p> : null}
+        {state.failed ? (
+          <p className={css.failed} role="status">{labels.saveFailed}</p>
+        ) : savedVisible ? (
+          <p className={css.saved} role="status">
+            <svg
+              className={css.savedIcon}
+              viewBox="0 0 16 16"
+              width="13"
+              height="13"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M3.5 8.5L6.5 11.5L12.5 4.5"
+                stroke="currentColor"
+                strokeWidth="1.6"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+            <span>{savedCopy}</span>
+          </p>
+        ) : null}
         <button
           type="button"
           className={css.save}
           disabled={blocked}
-          onClick={props.onSave}
+          onClick={handleSave}
         >
           {state.saving ? labels.saving : labels.save}
         </button>

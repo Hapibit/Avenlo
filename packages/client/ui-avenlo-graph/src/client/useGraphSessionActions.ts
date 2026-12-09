@@ -14,7 +14,7 @@ import {
 } from './distill-context.ts'
 import type { EdgeRoutingMode } from './edge-path.ts'
 import { downloadGraphPng, downloadGraphSvg } from './export-image.ts'
-import { fromGraph, isMaterialNode } from './graph.ts'
+import { formatSourceRef, fromGraph, isMaterialNode, type GraphSourceRef } from './graph.ts'
 import {
   buildGraphExportArtifact,
   type GraphExportAction,
@@ -67,6 +67,7 @@ export interface GraphSessionActionsController {
   readonly askAboutSelection: () => Promise<void>
   readonly expandSubgraphWithAi: (explicitNodeId?: string) => Promise<void>
   readonly explainSelectionInteractive: (explicitNodeId?: string) => Promise<void>
+  readonly askAboutSource: (nodeId: string, source: GraphSourceRef) => Promise<void>
   readonly practiceAboutSelection: () => Promise<void>
   readonly applyPendingDistillMerge: () => Promise<void>
   readonly copyForAi: () => Promise<void>
@@ -629,6 +630,31 @@ export function useGraphSessionActions({
     }
   }, [displayTitle, routingMode, store])
 
+  const askAboutSource = useCallback(async (nodeId: string, source: GraphSourceRef) => {
+    const currentState = store.getState()
+    const targetNode = currentState.nodes.find(node => node.id === nodeId)
+    const nodeLabel = targetNode?.data.label.trim() || nodeId
+    const location = formatSourceRef(source)
+    const kindKey: GraphKey = source.kind === 'kb'
+      ? 'sourceKindKb'
+      : source.kind === 'file'
+        ? 'sourceKindFile'
+        : source.kind === 'url'
+          ? 'sourceKindUrl'
+          : 'sourceKindSession'
+    const draft = t('promptInspectSource')
+      .replaceAll('{nodeLabel}', nodeLabel)
+      .replaceAll('{kindLabel}', t(kindKey))
+      .replaceAll('{sourceLabel}', source.label)
+      .replaceAll('{location}', location)
+    try {
+      await draftInSession(sessionId, draft)
+      store.setStatus({ key: 'sourceDrafted' })
+    } catch {
+      store.setStatus({ key: 'sendFailed' })
+    }
+  }, [sessionId, store, t])
+
   const handleExportPng = useCallback(async () => {
     try {
       const currentState = store.getState()
@@ -650,6 +676,7 @@ export function useGraphSessionActions({
     askAboutSelection,
     expandSubgraphWithAi,
     explainSelectionInteractive,
+    askAboutSource,
     practiceAboutSelection,
     applyPendingDistillMerge,
     copyForAi,

@@ -1,5 +1,5 @@
 /** Pure offline graph exporters (Markdown outline, Mermaid flowchart, standalone SVG) and Windows-safe filenames. */
-import type { FrameColor, GraphEdgeRecord, GraphNodeRecord, GraphType } from './graph.ts'
+import { formatSourceRef, type FrameColor, type GraphEdgeRecord, type GraphNodeRecord, type GraphSourceRef, type GraphType } from './graph.ts'
 
 /** Supported offline export formats for an Avenlo graph document. */
 export type GraphExportFormat = 'markdown' | 'mermaid' | 'svg'
@@ -11,6 +11,8 @@ export type GraphExportSvgTheme = 'light' | 'dark'
 export interface GraphExportDocument {
   readonly name?: string
   readonly graphType?: GraphType
+  readonly parentGraph?: string
+  readonly parentNodeId?: string
   readonly nodes: readonly GraphNodeRecord[]
   readonly edges: readonly GraphEdgeRecord[]
 }
@@ -86,6 +88,7 @@ const FALLBACK_GRAPH_NAME = 'Untitled Graph'
 const FALLBACK_FILENAME_STEM = 'avenlo-graph'
 const UNGROUPED_SECTION_LINE = '## 未分组 / Ungrouped'
 const RELATIONS_SECTION_LINE = '## 关系 / Relations'
+const SOURCES_SECTION_LINE = '## 参考来源 / Sources'
 
 const DEFAULT_FRAME_WIDTH = 360
 const DEFAULT_FRAME_HEIGHT = 240
@@ -535,15 +538,95 @@ function computeEdgeCurve(
   }
 }
 
-function formatMarkdownNodeBullet(node: GraphNodeRecord): string {
+interface IndexedExportSource {
+  readonly index: number
+  readonly source: GraphSourceRef
+  readonly location: string
+}
+
+function collectExportFootnotes(nodes: readonly GraphNodeRecord[]): {
+  readonly ordered: readonly IndexedExportSource[]
+  readonly indicesByNodeId: ReadonlyMap<string, readonly number[]>
+} {
+  const indexByKey = new Map<string, number>()
+  const ordered: IndexedExportSource[] = []
+  const indicesByNodeId = new Map<string, number[]>()
+
+  for (const node of nodes) {
+    if (node.sources === undefined || node.sources.length === 0) continue
+    const nodeIndices: number[] = []
+    for (const src of node.sources) {
+      const location = formatSourceRef(src)
+      const label = normalizeInline(src.label)
+      const key = `${src.kind}\0${label}\0${location}`
+      let idx = indexByKey.get(key)
+      if (idx === undefined) {
+        idx = ordered.length + 1
+        indexByKey.set(key, idx)
+        ordered.push({ index: idx, source: src, location })
+      }
+      if (!nodeIndices.includes(idx)) {
+        nodeIndices.push(idx)
+      }
+    }
+    if (nodeIndices.length > 0) {
+      indicesByNodeId.set(node.id, nodeIndices)
+    }
+  }
+
+  return { ordered, indicesByNodeId }
+}
+
+function formatMarkdownSourceFootnote(entry: IndexedExportSource): string {
+  const kindTag = `[${entry.source.kind.toUpperCase()}]`
+  const label = normalizeInline(entry.source.label)
+  const location = normalizeInline(entry.location)
+  const safeHref = entry.source.href !== undefined && /^https?:\/\//iu.test(entry.source.href.trim())
+    ? entry.source.href.trim()
+    : undefined
+  if (safeHref !== undefined) {
+    const linkTitle = label || safeHref
+    return `[^${String(entry.index)}]: ${kindTag} [${linkTitle}](${safeHref})`
+  }
+  if (location !== '' && location !== label) {
+    return `[^${String(entry.index)}]: ${kindTag} ${label} (\`${location}\`)`
+  }
+  return `[^${String(entry.index)}]: ${kindTag} \`${location || label}\``
+}
+
+function formatMermaidSourceComment(entry: IndexedExportSource): string {
+  const kindTag = `[${entry.source.kind.toUpperCase()}]`
+  const label = normalizeInline(entry.source.label)
+  const location = normalizeInline(entry.location)
+  const body = location !== '' && location !== label ? `${label} (${location})` : (location || label)
+  return `  %% [^${String(entry.index)}]: ${kindTag} ${body}`
+}
+
+function formatMarkdownNodeBullet(
+  node: GraphNodeRecord,
+  footnoteIndices?: readonly number[],
+): string {
   const displayName = normalizeInline(node.label) || node.id
+  const footnoteSuffix = footnoteIndices !== undefined && footnoteIndices.length > 0
+    ? ` ${footnoteIndices.map(idx => `[^${String(idx)}]`).join('')}`
+    : ''
+  const childGraph = normalizeInline(node.childGraph)
+  const childLine = childGraph !== '' ? `  - 子图 / Subgraph: \`${childGraph}\`` : undefined
   const body = extractNodeBody(node)
-  if (body === '') return `- **${displayName}**`
+  if (body === '') {
+    const head = `- **${displayName}**${footnoteSuffix}`
+    return childLine === undefined ? head : `${head}\n${childLine}`
+  }
   const lines = body.split('\n').map(line => line.trim()).filter(line => line !== '')
   if (lines.length === 1) {
-    return `- **${displayName}**: ${lines[0]}`
+    const head = `- **${displayName}**${footnoteSuffix}: ${lines[0]}`
+    return childLine === undefined ? head : `${head}\n${childLine}`
   }
-  return [`- **${displayName}**`, ...lines.map(line => `  ${line}`)].join('\n')
+  return [
+    `- **${displayName}**${footnoteSuffix}`,
+    ...lines.map(line => `  ${line}`),
+    ...(childLine === undefined ? [] : [childLine]),
+  ].join('\n')
 }
 
 /**
@@ -556,14 +639,23 @@ export function isGraphExportEmpty(doc: GraphExportDocument): boolean {
 }
 
 /**
- * Export an Avenlo graph document into a clean, readable Markdown outline grouped by frames.
+ * Export an Avenlo graph document into a clean, readable Markdown outline grouped by frames,
+ * preserving node `sources` citations as Markdown footnotes and `childGraph` / `parentGraph` hierarchy metadata.
  * @param doc - Graph document containing nodes, frames, and edges.
  * @returns UTF-8 Markdown outline string ending with a newline.
  */
 export function exportGraphToMarkdown(doc: GraphExportDocument): string {
   const rootHeading = normalizeInline(doc.name) || FALLBACK_GRAPH_NAME
-  const sections: string[] = [`# ${rootHeading}`]
+  const headerLines: string[] = [`# ${rootHeading}`]
+  const parentGraph = normalizeInline(doc.parentGraph)
+  const parentNodeId = normalizeInline(doc.parentNodeId)
+  if (parentGraph !== '') {
+    const parentTarget = parentNodeId !== '' ? `${parentGraph}#${parentNodeId}` : parentGraph
+    headerLines.push('', `> 上级图 / Parent graph: \`${parentTarget}\``)
+  }
+  const sections: string[] = [headerLines.join('\n')]
   const hierarchy = resolveFrameHierarchy(doc.nodes)
+  const footnotes = collectExportFootnotes(doc.nodes)
   const visitedFrames = new Set<string>()
 
   const appendFrameSection = (frame: GraphNodeRecord, depth: number): void => {
@@ -571,10 +663,18 @@ export function exportGraphToMarkdown(doc: GraphExportDocument): string {
     visitedFrames.add(frame.id)
     const hashes = '#'.repeat(Math.min(6, Math.max(2, depth)))
     const frameName = normalizeInline(frame.label) || frame.id
-    const lines: string[] = [`${hashes} ${frameName}`]
+    const frameFootnotes = footnotes.indicesByNodeId.get(frame.id)
+    const frameFootnoteSuffix = frameFootnotes !== undefined && frameFootnotes.length > 0
+      ? ` ${frameFootnotes.map(idx => `[^${String(idx)}]`).join('')}`
+      : ''
+    const lines: string[] = [`${hashes} ${frameName}${frameFootnoteSuffix}`]
+    const frameChildGraph = normalizeInline(frame.childGraph)
+    if (frameChildGraph !== '') {
+      lines.push('', `> 子图 / Subgraph: \`${frameChildGraph}\``)
+    }
     const members = hierarchy.membersByFrame.get(frame.id) ?? []
     if (members.length > 0) {
-      lines.push('', ...members.map(formatMarkdownNodeBullet))
+      lines.push('', ...members.map(member => formatMarkdownNodeBullet(member, footnotes.indicesByNodeId.get(member.id))))
     }
     sections.push(lines.join('\n'))
     for (const childFrame of hierarchy.childFramesByParent.get(frame.id) ?? []) {
@@ -587,7 +687,7 @@ export function exportGraphToMarkdown(doc: GraphExportDocument): string {
   }
 
   if (hierarchy.ungroupedNodes.length > 0) {
-    const bullets = hierarchy.ungroupedNodes.map(formatMarkdownNodeBullet)
+    const bullets = hierarchy.ungroupedNodes.map(node => formatMarkdownNodeBullet(node, footnotes.indicesByNodeId.get(node.id)))
     if (hierarchy.frames.length > 0) {
       sections.push([UNGROUPED_SECTION_LINE, '', ...bullets].join('\n'))
     } else {
@@ -610,18 +710,32 @@ export function exportGraphToMarkdown(doc: GraphExportDocument): string {
     sections.push([RELATIONS_SECTION_LINE, '', ...relationLines].join('\n'))
   }
 
+  if (footnotes.ordered.length > 0) {
+    const sourceLines = footnotes.ordered.map(formatMarkdownSourceFootnote)
+    sections.push([SOURCES_SECTION_LINE, '', ...sourceLines].join('\n'))
+  }
+
   return `${sections.join('\n\n')}\n`
 }
 
 /**
- * Export an Avenlo graph document into valid, escaped Mermaid `flowchart TD` syntax.
+ * Export an Avenlo graph document into valid, escaped Mermaid `flowchart TD` syntax,
+ * preserving node `sources` footnote references and `childGraph` / `parentGraph` hierarchy metadata.
  * @param doc - Graph document containing nodes, frames, and edges.
  * @returns Escaped Mermaid `flowchart TD` source ending with a newline.
  */
 export function exportGraphToMermaid(doc: GraphExportDocument): string {
   const lines: string[] = ['flowchart TD']
+  const parentGraph = normalizeInline(doc.parentGraph)
+  const parentNodeId = normalizeInline(doc.parentNodeId)
+  if (parentGraph !== '') {
+    const parentTarget = parentNodeId !== '' ? `${parentGraph}#${parentNodeId}` : parentGraph
+    lines.push(`  %% parentGraph: ${parentTarget}`)
+  }
   const hierarchy = resolveFrameHierarchy(doc.nodes)
+  const footnotes = collectExportFootnotes(doc.nodes)
   const mermaidIdByNodeId = new Map<string, string>()
+  const childGraphEntries: Array<{ readonly safeId: string; readonly childGraph: string }> = []
 
   let nodeIndex = 0
   let frameIndex = 0
@@ -639,8 +753,18 @@ export function exportGraphToMermaid(doc: GraphExportDocument): string {
   const emitNodeDecl = (node: GraphNodeRecord, indent: string): void => {
     const safeId = mermaidIdByNodeId.get(node.id)
     if (safeId === undefined) return
-    const display = formatMermaidNodeDisplay(node.label || node.id)
-    lines.push(`${indent}${safeId}["${display}"]`)
+    const displayParts = [formatMermaidNodeDisplay(node.label || node.id)]
+    const nodeFootnotes = footnotes.indicesByNodeId.get(node.id)
+    if (nodeFootnotes !== undefined && nodeFootnotes.length > 0) {
+      const refs = nodeFootnotes.map(idx => `&#91;^${String(idx)}&#93;`).join('')
+      displayParts[0] = `${displayParts[0]} ${refs}`
+    }
+    const childGraph = normalizeInline(node.childGraph)
+    if (childGraph !== '') {
+      displayParts.push(`↳ ${escapeMermaidChars(childGraph)}`)
+      childGraphEntries.push({ safeId, childGraph })
+    }
+    lines.push(`${indent}${safeId}["${displayParts.join('<br/>')}"]`)
   }
 
   const emitFrameBlock = (frame: GraphNodeRecord, depth: number): void => {
@@ -650,7 +774,17 @@ export function exportGraphToMermaid(doc: GraphExportDocument): string {
     if (safeFrameId === undefined) return
     const indent = '  '.repeat(depth)
     const innerIndent = '  '.repeat(depth + 1)
-    const frameDisplay = formatMermaidNodeDisplay(frame.label || frame.id)
+    let frameDisplay = formatMermaidNodeDisplay(frame.label || frame.id)
+    const frameFootnotes = footnotes.indicesByNodeId.get(frame.id)
+    if (frameFootnotes !== undefined && frameFootnotes.length > 0) {
+      const refs = frameFootnotes.map(idx => `&#91;^${String(idx)}&#93;`).join('')
+      frameDisplay = `${frameDisplay} ${refs}`
+    }
+    const frameChildGraph = normalizeInline(frame.childGraph)
+    if (frameChildGraph !== '') {
+      frameDisplay = `${frameDisplay}<br/>↳ ${escapeMermaidChars(frameChildGraph)}`
+      childGraphEntries.push({ safeId: safeFrameId, childGraph: frameChildGraph })
+    }
     lines.push(`${indent}subgraph ${safeFrameId}["${frameDisplay}"]`)
     for (const member of hierarchy.membersByFrame.get(frame.id) ?? []) {
       emitNodeDecl(member, innerIndent)
@@ -678,6 +812,13 @@ export function exportGraphToMermaid(doc: GraphExportDocument): string {
     } else {
       lines.push(`  ${srcId} --> ${tgtId}`)
     }
+  }
+
+  for (const entry of childGraphEntries) {
+    lines.push(`  %% childGraph: ${entry.safeId} -> ${entry.childGraph}`)
+  }
+  for (const footnote of footnotes.ordered) {
+    lines.push(formatMermaidSourceComment(footnote))
   }
 
   return `${lines.join('\n')}\n`

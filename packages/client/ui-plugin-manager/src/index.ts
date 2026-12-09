@@ -4,6 +4,33 @@ import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
+import { McpServerHostController } from './mcp-servers.ts'
+import type {
+  McpServerCreateInput,
+  McpServerDiagnosticResult,
+  McpServerListResult,
+  McpServerMutationResult,
+} from './types.ts'
+
+export {
+  McpServerHostController,
+  parseExternalMcpYaml,
+  parseManagedMcpYaml,
+  redactMcpUrl,
+  renderManagedMcpYaml,
+  sanitizeDiagnosticError,
+  spliceManagedMcpYaml,
+} from './mcp-servers.ts'
+export type {
+  McpServerCreateInput,
+  McpServerDiagnosticResult,
+  McpServerInfo,
+  McpServerListResult,
+  McpServerMutationResult,
+  McpServerStatus,
+  McpServerTransport,
+  McpToolInfo,
+} from './types.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -30,15 +57,72 @@ export default class PluginRegistryProbe extends TypertRemoteService {
   })
 
   private readonly lifetime = new AbortController()
+  private readonly mcpServers: McpServerHostController
   private pending: Promise<string | null> | undefined
   private cached: { registry: string | null; expiresAt: number } | undefined
 
   constructor(ctx: Context, private readonly config: Config) {
     super(ctx, 'pluginRegistryProbe')
+    this.mcpServers = new McpServerHostController(ctx)
     ctx.effect(() => async () => {
       this.lifetime.abort()
       await this.pending
     })
+  }
+
+  /**
+   * List configured and live MCP tool servers without exposing secret values.
+   * @returns writability flag, target patch path, and redacted server snapshots.
+   */
+  @Remote
+  async mcpListServers(): Promise<McpServerListResult> {
+    this.lifetime.signal.throwIfAborted()
+    return this.mcpServers.listServers()
+  }
+
+  /**
+   * Add a new managed MCP server (`stdio` or `streamable-http`) into the profile patch.
+   * @param input - server configuration payload.
+   * @returns mutation outcome with redacted server view on success.
+   */
+  @Remote
+  async mcpAddServer(input: McpServerCreateInput): Promise<McpServerMutationResult> {
+    this.lifetime.signal.throwIfAborted()
+    return this.mcpServers.addServer(input)
+  }
+
+  /**
+   * Enable or disable one managed MCP server entry.
+   * @param serverName - unique server namespace.
+   * @param enabled - desired active state.
+   * @returns mutation outcome with updated redacted server snapshot.
+   */
+  @Remote
+  async mcpSetServerEnabled(serverName: string, enabled: boolean): Promise<McpServerMutationResult> {
+    this.lifetime.signal.throwIfAborted()
+    return this.mcpServers.setServerEnabled(serverName, enabled)
+  }
+
+  /**
+   * Remove one managed MCP server entry from configuration.
+   * @param serverName - unique server namespace.
+   * @returns mutation outcome.
+   */
+  @Remote
+  async mcpRemoveServer(serverName: string): Promise<McpServerMutationResult> {
+    this.lifetime.signal.throwIfAborted()
+    return this.mcpServers.removeServer(serverName)
+  }
+
+  /**
+   * Run a one-click reconnect and tool-discovery diagnostic for one MCP server.
+   * @param serverName - unique server namespace.
+   * @returns measured latency, resulting status, discovered tools, and sanitized error.
+   */
+  @Remote
+  async mcpReconnectServer(serverName: string): Promise<McpServerDiagnosticResult> {
+    this.lifetime.signal.throwIfAborted()
+    return this.mcpServers.reconnectServer(serverName)
   }
 
   /**

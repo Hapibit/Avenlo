@@ -192,6 +192,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
       root = undefined
     }
     explainFramePool.clear()
+    explainUi.explainStateSnapshotStore.clear()
     container.remove()
   })
 
@@ -496,6 +497,10 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
     const sourceRegion = container.querySelector(`section[aria-label="${zh.sourceRegionLabel}"]`)
     expect(sourceRegion?.textContent).toContain('<div class="cwnd-sim">')
 
+    await act(async () => {
+      resetBtn?.click()
+    })
+    expect(resetBtn?.textContent).toBe(zh.resetWidgetConfirm)
     await act(async () => {
       resetBtn?.click()
     })
@@ -1545,8 +1550,17 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
     expect(confirmBar?.textContent).toContain('红黑树旋转实验台')
     expect(confirmBar?.textContent).toContain('avenlo_explain_widget')
 
-    // Reset clears runtimeErrors banner
+    // Runtime error banner exposes full error text via tooltip title for ellipsized single-line detail
+    const errorDetailSpan = errorBanner?.querySelector<HTMLSpanElement>('span[title]')
+    expect(errorDetailSpan?.getAttribute('title')).toBe(
+      zh.runtimeErrorBanner.replace('{message}', 'TypeError: Cannot read properties of null (reading "left")'),
+    )
+
+    // Two-step reset clears runtimeErrors banner
     const resetBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent === zh.resetWidget)
+    await act(async () => { resetBtn?.click() })
+    expect(resetBtn?.textContent).toBe(zh.resetWidgetConfirm)
+    expect(container.querySelector('[data-avenlo-explain-error-banner]')).not.toBeNull()
     await act(async () => { resetBtn?.click() })
     expect(container.querySelector('[data-avenlo-explain-error-banner]')).toBeNull()
   })
@@ -1807,11 +1821,18 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
       fakeBody.dispatchEvent(new Event('input', { bubbles: true }))
       expect(fakeParent.postMessage).toHaveBeenCalledTimes(1)
       expect(fakeParent.postMessage).toHaveBeenLastCalledWith(
-        {
+        expect.objectContaining({
           type: EXPLAIN_STATE_WIRE_KIND,
           token: 'tok-state',
           summary: '第 2 步：双红叔节点变色 · 插入值=15, 视角=rotate',
-        },
+          snapshot: {
+            summary: '第 2 步：双红叔节点变色 · 插入值=15, 视角=rotate',
+            controls: {
+              'id:ins-val': '15',
+              'idx:1': 'rotate',
+            },
+          },
+        }),
         '*',
       )
 
@@ -1837,11 +1858,20 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
       vi.advanceTimersByTime(200)
       expect(fakeParent.postMessage).toHaveBeenCalledTimes(3)
       expect(fakeParent.postMessage).toHaveBeenLastCalledWith(
-        {
+        expect.objectContaining({
           type: EXPLAIN_STATE_WIRE_KIND,
           token: 'tok-state',
           summary: '#6 · 根节点染黑完成 · blackHeight=3',
-        },
+          snapshot: {
+            summary: '#6 · 根节点染黑完成 · blackHeight=3',
+            step: 6,
+            params: { blackHeight: 3 },
+            controls: {
+              'id:ins-val': '15',
+              'idx:1': 'rotate',
+            },
+          },
+        }),
         '*',
       )
 
@@ -2029,6 +2059,13 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
       await act(async () => {
         wokenIframe.dispatchEvent(new Event('load'))
       })
+      expect(wokenPostSpy).toHaveBeenCalledWith(
+        {
+          type: explainUi.EXPLAIN_RESTORE_STATE_WIRE_KIND,
+          snapshot: { summary: '第 4 步 · 序列=[10,20,30,15], 双红冲突待左旋' },
+        },
+        '*',
+      )
       expect(wokenPostSpy).toHaveBeenCalledWith({ type: EXPLAIN_MEASURE_WIRE_KIND }, '*')
     }
   })
@@ -2541,13 +2578,23 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
 
       const ahaNext = container.querySelector('[data-avenlo-explain-aha-next]')
       expect(ahaNext).not.toBeNull()
-      const distillQuickBtn = container.querySelector<HTMLButtonElement>('[data-avenlo-explain-aha-action="distill"]')
+      // No duplicate "沉淀到图" button inside receiptAha strip; footer retains the single distill button
+      expect(container.querySelector('[data-avenlo-explain-aha-action="distill"]')).toBeNull()
+      const allDistillButtons = Array.from(container.querySelectorAll<HTMLButtonElement>('button'))
+        .filter(btn => btn.textContent === zh.actionDistillGraph)
+      expect(allDistillButtons).toHaveLength(1)
+      const distillFooterBtn = container.querySelector<HTMLButtonElement>('[data-avenlo-explain-action="graph"]')
       const boundaryQuickBtn = container.querySelector<HTMLButtonElement>('[data-avenlo-explain-aha-action="boundary"]')
-      expect(distillQuickBtn?.textContent).toBe(zh.ahaNextDistillGraph)
+      expect(distillFooterBtn?.textContent).toBe(zh.actionDistillGraph)
       expect(boundaryQuickBtn?.textContent).toBe(zh.ahaNextBoundaryVariant)
+      expect(zh.receiptRememberBreakthrough).toBe('已填入追问草稿，发送后继续探讨')
+      expect(zh.fallbackTitle).toBe('交互演示卡片')
+      expect(zh.toolRowTitle).toBe('交互演示卡片')
+      expect(zh.sourceRegionLabel).toBe('卡片源码')
+      expect(zh.quickBreakTracePrompt).toContain('2-3 步状态变化演示')
 
-      // 3. Clicking "沉淀到图" dispatches avenlo-explain:distill-graph
-      act(() => { distillQuickBtn?.click() })
+      // 3. Clicking the single "沉淀到图" button dispatches avenlo-explain:distill-graph
+      act(() => { distillFooterBtn?.click() })
       expect(distillEvents).toHaveLength(1)
       expect(distillEvents[0]?.detail).toMatchObject({
         sessionId: 'sess-teach-aha',

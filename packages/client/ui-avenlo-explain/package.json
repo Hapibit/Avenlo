@@ -29,8 +29,8 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/deepseek-ai/deepseek-harness.git",
-    "directory": "packages/client/ui-avenlo-explain"
+    "url": "git+https://github.com/Hapibit/Avenlo.git",
+    "directory": "dsh/packages/client/ui-avenlo-explain"
   },
   "dsh": {
     "client": {

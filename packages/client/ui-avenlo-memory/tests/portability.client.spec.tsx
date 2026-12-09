@@ -200,7 +200,7 @@ describe('CompanionSettings persona card export & import UI', () => {
     expect(capturedDownload).toBe('大肥鱼.avenlo-companion.json')
     expect(screen.getByRole('status').textContent).toContain(zh.personaCardExported)
 
-    const exportedText = await readCapturedBlobText(capturedBlobs[0]!)
+    const exportedText = await readCapturedBlobText(capturedBlobs[0])
     expect(exportedText).not.toContain('PRIVATE_GROWTH_SHOULD_NOT_EXPORT')
     expect(exportedText).not.toContain('PRIVATE_MOOD_REASON')
     const parsed = parseCompanionPersonaCard(exportedText)
@@ -365,7 +365,7 @@ describe('MemoryEntry Markdown backup export button', () => {
     expect(clickSpy).toHaveBeenCalledTimes(1)
     expect(screen.getByRole('status').textContent).toContain(zh.memoryExported)
 
-    const markdown = await readCapturedBlobText(capturedBlobs[0]!)
+    const markdown = await readCapturedBlobText(capturedBlobs[0])
     expect(markdown).toContain(`## ${zh.memoryBackupDomainProject} (1)`)
     expect(markdown).toContain(`## ${zh.memoryBackupDomainStudy} (1)`)
     expect(markdown).toContain(`## ${zh.memoryBackupDomainPersonal} (1)`)

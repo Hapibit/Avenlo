@@ -207,12 +207,16 @@ export function createWebPetMotionController(host: WebPetMotionHost): WebPetMoti
   const startWalkMove = (slot: PetSlot, clipName: string, movement: PetMovement): void => {
     const stageSize = slot.bounds.width
     const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+    const leftAvoid = layout.getLeftSidebarAvoidanceWidth()
+    const rightAvoid = layout.getRightbarAvoidanceWidth()
     const plan = planWebWalkTarget({
       currentX: slot.bounds.x,
       facing: slot.facing,
       stageWidth: stageSize,
       viewportWidth: vw,
       movement,
+      ...(leftAvoid > 0 ? { minX: leftAvoid + 16 } : {}),
+      ...(rightAvoid > 0 ? { maxX: vw - stageSize - rightAvoid - 16 } : {}),
     })
     if (plan === null) {
       playClip(slot, clipName, false, () => {

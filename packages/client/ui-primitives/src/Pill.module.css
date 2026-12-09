@@ -15,10 +15,29 @@
 
 .interactive {
   cursor: pointer;
+  transition:
+    background-color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    transform var(--dsw-duration-micro, 110ms) var(--dsw-ease-tactile, ease-out);
 }
 
-.interactive:hover {
-  background: var(--dsw-alias-interactive-bg-hover);
+@media (hover: hover) and (pointer: fine) {
+  .interactive:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
+.interactive:active {
+  transform: scale(0.97);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .interactive {
+    transition: background-color 120ms ease-out, color 120ms ease-out;
+  }
+  .interactive:active {
+    transform: none;
+  }
 }
 
 .active {

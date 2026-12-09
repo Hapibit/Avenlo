@@ -11,6 +11,7 @@ import type {} from '@deepseek-ai/dsh-plan-mode/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-api-session-controller/remote'
+import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types'
 import type {} from '@deepseek-ai/dsh-client-ui-chat/client'
 import type {} from '@deepseek-ai/dsh-client-ui-user-questions/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
@@ -42,10 +43,25 @@ const NS = 'plan'
 /** Injected business face of the composer plan seat. */
 export interface PlanChipInjected {
   /**
-   * Leave plan mode by executing /plan off.
+   * Enter plan mode by executing `/plan`.
+   * @returns null on admitted execution; a user-visible failure line otherwise.
+   */
+  enterPlanMode: () => Promise<string | null>
+  /**
+   * Leave plan mode by executing `/plan off`.
    * @returns null on admitted execution; a user-visible failure line otherwise.
    */
   exitPlanMode: () => Promise<string | null>
+}
+
+/** Injected business face of the sidebar plan preview tab. */
+export interface PlanPreviewInjected {
+  /**
+   * Send user revision notes for the previewed plan back to its owning session.
+   * @param text - composed revision note message.
+   * @returns null on acceptance; a user-visible failure line otherwise.
+   */
+  submitFeedback?: (text: string) => Promise<string | null>
 }
 
 /** Services for plan controls, Conversation projection, and resource navigation. */
@@ -107,23 +123,40 @@ export function apply(ctx: ClientContext): void {
     }),
   }, PlanReviewOpen))
   ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
-    name: 'sidebar.right.pane.tab', key: previewId, locale: NS,
+    name: 'sidebar.right.pane.tab',
+    key: previewId,
+    locale: NS,
+    inject: (sessionId: SessionId): PlanPreviewInjected => ({
+      submitFeedback: async (text: string) => {
+        const result = await ctx.remote.session.prompt({
+          sessionId,
+          requestId: randomUUID() as SessionRequestId,
+          mode: 'queue',
+          content: [{ type: 'text', text }],
+        })
+        if (!result.ok) return `${result.error.message} (${result.error.code})`
+        return null
+      },
+    }),
   }, PlanPreview))
   ctx.slots.inject('sidebar.right.pane.tab.title', () => ctx.slots.register({
     name: 'sidebar.right.pane.tab.title', key: previewId,
   }, PlanTitle))
+
+  const runPlanCommand = async (sessionId: SessionId, line: '/plan' | '/plan off'): Promise<string | null> => {
+    const result = await ctx.remote.commands.execute(sessionId, line, [])
+    if (!result.ok) return `${result.error.message} (${result.error.code})`
+    if (result.value === undefined) return `unknown command: ${line}`
+    return null
+  }
 
   ctx.slots.inject('conversation.input.plan', () => ctx.slots.register({
     name: 'conversation.input.plan',
     locale: NS,
     inject: (sessionId: SessionId): PlanChipInjected => ({
       // Failure strings stay English (error-surface policy: not localized).
-      exitPlanMode: async () => {
-        const result = await ctx.remote.commands.execute(sessionId, '/plan off', [])
-        if (!result.ok) return `${result.error.message} (${result.error.code})`
-        if (result.value === undefined) return 'unknown command: /plan off'
-        return null
-      },
+      enterPlanMode: () => runPlanCommand(sessionId, '/plan'),
+      exitPlanMode: () => runPlanCommand(sessionId, '/plan off'),
     }),
   }, PlanChip))
 }

@@ -6,6 +6,7 @@ import {
   buildExplainDevMenuItems,
   deriveReactionTopic,
   ExplainFrameMessageRouter,
+  ExplainStateSnapshotStore,
   extractExplainErrorReason,
   extractTeachingStyleFromEventDetail,
   isExplainImeComposing,
@@ -15,7 +16,13 @@ import {
   runtimeErrorDedupKey,
   type ExplainTranslate,
 } from '../src/client/explain-card-runtime.ts'
-import { MAX_EXPLAIN_ERROR_REPORTS, MAX_EXPLAIN_REACTION_TOPIC_CHARS } from '../src/client/frame.ts'
+import {
+  buildExplainFrameDoc,
+  buildExplainShellDoc,
+  EXPLAIN_RESTORE_STATE_WIRE_KIND,
+  MAX_EXPLAIN_ERROR_REPORTS,
+  MAX_EXPLAIN_REACTION_TOPIC_CHARS,
+} from '../src/client/frame.ts'
 import { zh } from '../src/client/locales.ts'
 
 const zhMessages = new Map<string, string>(Object.entries(zh))
@@ -158,5 +165,149 @@ describe('explain-card-runtime pure helpers and message router', () => {
 
     offBeta()
     expect(router.subscriberCount()).toBe(0)
+  })
+
+  it('retains bounded ExplainStateSnapshotStore snapshots with LRU eviction and deep cloning', () => {
+    const store = new ExplainStateSnapshotStore(2)
+    store.setSnapshot('k1', { summary: 's1', step: 1, params: { rate: 2 }, controls: { 'id:r': '2' } })
+    store.setSnapshot('k2', { summary: 's2', step: 2 })
+    // Refresh k1 so k2 becomes oldest
+    store.setSnapshot('k1', { summary: 's1-updated', step: 3, params: { rate: 5 }, controls: { 'id:r': '5' } })
+    store.setSnapshot('k3', { summary: 's3' })
+
+    expect(store.getSnapshot('k2')).toBeNull()
+    const snap1 = store.getSnapshot('k1')
+    expect(snap1).toEqual({ summary: 's1-updated', step: 3, params: { rate: 5 }, controls: { 'id:r': '5' } })
+    // Returned snapshot is cloned so caller mutations cannot poison store
+    if (snap1?.controls !== undefined) {
+      Reflect.set(snap1.controls, 'id:r', '999')
+    }
+    expect(store.getSnapshot('k1')?.controls?.['id:r']).toBe('5')
+
+    store.deleteSnapshot('k1')
+    expect(store.getSnapshot('k1')).toBeNull()
+  })
+
+  it('supports window.avenloExplain.getSnapshot / restoreSnapshot inside the sandboxed frame and replays restore through outer shell load', () => {
+    const innerDoc = buildExplainFrameDoc({
+      html: '<input id="gain" type="range" value="1"><input id="mute" type="checkbox">',
+      token: 'tok-snap-1',
+      theme: { colorScheme: 'light', vars: {} },
+    })
+    const bridgeCode = innerDoc.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? ''
+    const fakeBody = document.createElement('body')
+    fakeBody.innerHTML = '<input id="gain" type="range" value="1"><input id="mute" type="checkbox">'
+    const gainInput = fakeBody.querySelector<HTMLInputElement>('#gain')!
+    const muteInput = fakeBody.querySelector<HTMLInputElement>('#mute')!
+    const messageListeners: ((ev: { source: unknown; data: unknown }) => void)[] = []
+    const restoredPayloads: unknown[] = []
+    const fakeParent = { postMessage: vi.fn() }
+    const fakeWin: {
+      parent: typeof fakeParent
+      addEventListener: (type: string, cb: (ev: { source: unknown; data: unknown }) => void) => void
+      dispatchEvent: (ev: Event) => boolean
+      avenloExplain?: {
+        setState(payload: unknown): boolean
+        getSnapshot(): Record<string, unknown> | null
+        restoreSnapshot(snapshot: unknown): boolean
+      }
+    } = {
+      parent: fakeParent,
+      addEventListener: (type, cb) => {
+        if (type === 'message') messageListeners.push(cb)
+      },
+      dispatchEvent: (ev) => {
+        restoredPayloads.push((ev as CustomEvent<unknown>).detail)
+        return true
+      },
+    }
+    const execBridge = new Function('window', 'parent', 'document', 'navigator', 'Event', 'CustomEvent', bridgeCode) as (
+      win: typeof fakeWin,
+      par: typeof fakeParent,
+      docObj: {
+        readyState: string
+        documentElement: HTMLElement
+        body: HTMLElement
+        addEventListener: () => void
+        currentScript: null
+      },
+      nav: { userActivation: { isActive: boolean } },
+      evCtor: typeof Event,
+      customEvCtor: typeof CustomEvent,
+    ) => void
+    execBridge(
+      fakeWin,
+      fakeParent,
+      {
+        readyState: 'complete',
+        documentElement: document.createElement('html'),
+        body: fakeBody,
+        addEventListener: () => {},
+        currentScript: null,
+      },
+      { userActivation: { isActive: false } },
+      Event,
+      CustomEvent,
+    )
+
+    // 1. Capture state snapshot via setState + DOM controls
+    gainInput.value = '7'
+    muteInput.checked = true
+    expect(fakeWin.avenloExplain?.setState({ step: 'step-2', summary: '滤波器调节', params: { gain: 7 } })).toBe(true)
+    const captured = fakeWin.avenloExplain?.getSnapshot()
+    expect(captured).toEqual({
+      summary: 'step-2 · 滤波器调节 · gain=7',
+      step: 'step-2',
+      params: { gain: 7 },
+      controls: { 'id:gain': '7', 'id:mute': true },
+    })
+
+    // 2. Reset DOM values and restore via parent postMessage (EXPLAIN_RESTORE_STATE_WIRE_KIND)
+    gainInput.value = '1'
+    muteInput.checked = false
+    const onMessage = messageListeners[0]
+    expect(onMessage).toBeDefined()
+    onMessage?.({
+      source: fakeParent,
+      data: { type: EXPLAIN_RESTORE_STATE_WIRE_KIND, snapshot: captured },
+    })
+    expect(gainInput.value).toBe('7')
+    expect(muteInput.checked).toBe(true)
+    expect(restoredPayloads).toHaveLength(1)
+
+    // 3. Outer shell doc caches latest restore message and replays it when inner iframe fires load
+    const shellDoc = buildExplainShellDoc({ innerDoc, token: 'tok-snap-1', colorScheme: 'light' })
+    const relayCode = [...shellDoc.matchAll(/<script>([\s\S]*?)<\/script>/gu)].at(-1)?.[1] ?? ''
+    const innerWin = { postMessage: vi.fn() }
+    const shellParent = { postMessage: vi.fn() }
+    const shellMsgHandlers: ((ev: { source: unknown; data: unknown }) => void)[] = []
+    const innerLoadHandlers: (() => void)[] = []
+    const shellWin = {
+      parent: shellParent,
+      addEventListener: (type: string, cb: (ev: { source: unknown; data: unknown }) => void) => {
+        if (type === 'message') shellMsgHandlers.push(cb)
+      },
+    }
+    const shellFakeDoc = {
+      getElementById: () => ({
+        contentWindow: innerWin,
+        addEventListener: (type: string, cb: () => void) => {
+          if (type === 'load') innerLoadHandlers.push(cb)
+        },
+      }),
+      currentScript: null,
+    }
+    const execShell = new Function('window', 'document', relayCode) as (
+      win: typeof shellWin,
+      docObj: typeof shellFakeDoc,
+    ) => void
+    execShell(shellWin, shellFakeDoc)
+    const restoreMsg = { type: EXPLAIN_RESTORE_STATE_WIRE_KIND, snapshot: captured }
+    shellMsgHandlers[0]?.({ source: shellParent, data: restoreMsg })
+    expect(innerWin.postMessage).toHaveBeenCalledTimes(1)
+    expect(innerWin.postMessage).toHaveBeenLastCalledWith(restoreMsg, '*')
+    innerLoadHandlers[0]?.()
+    expect(innerWin.postMessage).toHaveBeenCalledTimes(2)
+    expect(innerWin.postMessage).toHaveBeenLastCalledWith(restoreMsg, '*')
   })
 })

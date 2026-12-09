@@ -8,6 +8,7 @@ export const DEFAULT_HOME: PetDesktopHome = { anchor: 'bottom-right', offsetX: 2
 export const DOCK_FOOTPRINT_WIDTH = 260
 
 const RIGHTBAR_AVOID_GAP = 12
+const LEFTBAR_AVOID_GAP = 16
 
 /**
  * Whether the current window viewport matches compact mobile layout rules.
@@ -73,12 +74,28 @@ function clampTopOffset(offsetY: number | undefined): number {
   return Math.max(16, Math.min(96, Math.round(offsetY ?? DEFAULT_HOME.offsetY)))
 }
 
-function resolveRightEdgeOffset(size: number, offsetX: number | undefined, rightbarWidth: number): number {
+function resolveLeftEdgeOffset(size: number, offsetX: number | undefined, leftSidebarWidth: number): number {
+  const baseLeft = clampHorizontalOffset(offsetX)
+  if (isCompactMobileViewport() || leftSidebarWidth <= 0) return baseLeft
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+  const footprintW = Math.max(size, DOCK_FOOTPRINT_WIDTH)
+  const minSafeLeft = Math.round(leftSidebarWidth) + LEFTBAR_AVOID_GAP
+  const maxSafeLeft = Math.max(12, vw - footprintW - 12)
+  return Math.min(maxSafeLeft, Math.max(baseLeft, minSafeLeft))
+}
+
+function resolveRightEdgeOffset(
+  size: number,
+  offsetX: number | undefined,
+  rightbarWidth: number,
+  leftSidebarWidth = 0,
+): number {
   const baseRight = clampHorizontalOffset(offsetX)
   if (isCompactMobileViewport() || rightbarWidth <= 0) return baseRight
   const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
   const footprintW = Math.max(size, DOCK_FOOTPRINT_WIDTH)
-  const maxSafeRight = Math.max(12, vw - footprintW - 12)
+  const minSafeLeft = leftSidebarWidth > 0 ? Math.round(leftSidebarWidth) + LEFTBAR_AVOID_GAP : 12
+  const maxSafeRight = Math.max(12, vw - footprintW - minSafeLeft)
   const desired = baseRight + Math.round(rightbarWidth) + RIGHTBAR_AVOID_GAP
   return Math.min(desired, maxSafeRight)
 }
@@ -88,12 +105,14 @@ function resolveRightEdgeOffset(size: number, offsetX: number | undefined, right
  * @param size Stage size in CSS pixels.
  * @param home Anchor corner and offset preference.
  * @param rightbarWidth Current right sidebar width to dodge when anchored right.
+ * @param leftSidebarWidth Current left sidebar/navigation width to stay clear of.
  * @returns Screen-relative `PetDesktopBounds`.
  */
 export function computeAnchorBounds(
   size: number,
   home: PetDesktopHome = DEFAULT_HOME,
   rightbarWidth = 0,
+  leftSidebarWidth = 0,
 ): PetDesktopBounds {
   const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
   const vh = typeof window !== 'undefined' ? window.innerHeight : 800
@@ -102,17 +121,20 @@ export function computeAnchorBounds(
   const anchor = home.anchor
   const isLeft = anchor === 'top-left' || anchor === 'bottom-left'
   const ox = isLeft
-    ? clampHorizontalOffset(home.offsetX)
-    : resolveRightEdgeOffset(size, home.offsetX, rightbarWidth)
+    ? resolveLeftEdgeOffset(size, home.offsetX, leftSidebarWidth)
+    : resolveRightEdgeOffset(size, home.offsetX, rightbarWidth, leftSidebarWidth)
   const oy = anchor === 'top-left' || anchor === 'top-right'
     ? clampTopOffset(home.offsetY)
     : clampBottomOffset(home.offsetY)
   const rawX = isLeft ? ox : vw - footprintW - ox
   const rawY = anchor === 'top-left' || anchor === 'top-right' ? oy : vh - footprintH - oy
-  const maxX = Math.max(12, vw - footprintW - 12)
+  const minX = !isCompactMobileViewport() && leftSidebarWidth > 0
+    ? Math.min(Math.max(12, vw - footprintW - 12), Math.round(leftSidebarWidth) + LEFTBAR_AVOID_GAP)
+    : 12
+  const maxX = Math.max(minX, vw - footprintW - 12)
   const maxY = Math.max(12, vh - footprintH - 12)
   return {
-    x: Math.max(12, Math.min(maxX, rawX)),
+    x: Math.max(minX, Math.min(maxX, rawX)),
     y: Math.max(12, Math.min(maxY, rawY)),
     width: size,
     height: size,
@@ -152,6 +174,7 @@ export interface WebPetLayoutTarget {
 
 /** Rightbar/composer observer controller and slot layout applier. */
 export interface WebPetLayoutController {
+  getLeftSidebarAvoidanceWidth(): number
   getRightbarAvoidanceWidth(): number
   applyAnchorPosition(slot: WebPetLayoutTarget, size?: number): void
   applyDraggedPosition(slot: WebPetLayoutTarget, x: number, y: number, size?: number): void
@@ -209,6 +232,58 @@ export function createWebPetLayoutController(
     return parsePx(element.style.width)
   }
 
+  const findLeftSidebarElements = (): {
+    frame: HTMLElement | null
+    sidebar: HTMLElement | null
+  } => {
+    const explicit = document.querySelector<HTMLElement>('[data-sidebar-col]')
+    const frame = explicit?.closest<HTMLElement>(
+      '[data-sidebar-collapsed], [data-sidebar-overlay], [data-rightbar-collapsed], [data-rightbar-fullscreen]',
+    ) ?? document.querySelector<HTMLElement>(
+      '[data-sidebar-collapsed], [data-sidebar-overlay], [data-rightbar-collapsed], [data-rightbar-fullscreen]',
+    )
+    if (explicit !== null) return { frame, sidebar: explicit }
+    const drawer = document.querySelector<HTMLElement>('[data-sidebar-drawer]')
+    if (drawer !== null) return { frame, sidebar: drawer }
+    const rightbarCol = document.querySelector<HTMLElement>('[data-rightbar-col]')
+    const appFrame = frame ?? rightbarCol?.parentElement ?? null
+    if (appFrame !== null && appFrame.firstElementChild instanceof HTMLElement && appFrame.firstElementChild !== rightbarCol) {
+      const firstChild = appFrame.firstElementChild
+      if (firstChild.querySelector('nav, [role="navigation"]') !== null || parsePx(appFrame.style.gridTemplateColumns.split(' ')[0] ?? '') > 0) {
+        return { frame: appFrame, sidebar: firstChild }
+      }
+    }
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 800
+    const candidates = document.querySelectorAll<HTMLElement>('aside, nav[aria-label], [role="navigation"]')
+    for (const candidate of candidates) {
+      if (candidate.closest('.avenlo-web-pet-root') !== null) continue
+      const rect = candidate.getBoundingClientRect()
+      if (rect.left <= 24 && rect.width >= 40 && rect.width <= Math.floor(vw * 0.45) && rect.height >= Math.min(200, vh * 0.35)) {
+        return { frame, sidebar: candidate }
+      }
+    }
+    return { frame, sidebar: null }
+  }
+
+  const getLeftSidebarAvoidanceWidth = (): number => {
+    if (isCompactMobileViewport()) return 0
+    const { frame, sidebar } = findLeftSidebarElements()
+    if (isTruthyAttr(frame, 'data-sidebar-overlay') && sidebar !== null && isTruthyAttr(sidebar, 'data-sidebar-drawer')) {
+      return 0
+    }
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+    const maxAllowed = Math.floor(vw * 0.45)
+    const directWidth = readElementWidth(sidebar)
+    if (directWidth > 0 && directWidth <= maxAllowed) return Math.round(directWidth)
+    if (frame !== null) {
+      const firstTrack = frame.style.gridTemplateColumns.trim().split(/\s+/u)[0] ?? ''
+      const trackPx = parsePx(firstTrack)
+      if (trackPx > 0 && trackPx <= maxAllowed) return Math.round(trackPx)
+    }
+    return 0
+  }
+
   const getRightbarAvoidanceWidth = (): number => {
     if (isCompactMobileViewport()) return 0
     const { frame, col, activePanel } = findRightbarElements()
@@ -247,9 +322,9 @@ export function createWebPetLayoutController(
     const baseTop = vh - footprintH - baseBottom
     const baseBottomEdge = vh - baseBottom
     if (baseBottomEdge <= rect.top - 8 || baseTop >= rect.bottom + 8) return baseBottom
-    if (rect.bottom < vh - 140) {
-      const belowFit = Math.floor(vh - rect.bottom - footprintH - 8)
-      if (belowFit >= 16) return Math.min(baseBottom, belowFit)
+    if (rect.bottom < vh - 120) {
+      const belowStageFit = Math.floor(vh - rect.bottom - size - 12)
+      if (belowStageFit >= 16) return Math.min(baseBottom, belowStageFit)
     }
     const aboveGap = isCompactMobileViewport() ? 12 : 52
     const aboveBottom = Math.round(vh - rect.top + aboveGap)
@@ -259,13 +334,17 @@ export function createWebPetLayoutController(
   }
 
   const applyAnchorPosition = (slot: WebPetLayoutTarget, size: number = slot.bounds.width): void => {
+    const leftSidebarWidth = getLeftSidebarAvoidanceWidth()
     const rightbarWidth = getRightbarAvoidanceWidth()
-    slot.bounds = computeAnchorBounds(size, slot.home, rightbarWidth)
+    slot.bounds = computeAnchorBounds(size, slot.home, rightbarWidth, leftSidebarWidth)
     slot.root.style.setProperty('--avenlo-pet-size', `${String(size)}px`)
     const isLeft = slot.home.anchor === 'top-left' || slot.home.anchor === 'bottom-left'
     const isTop = slot.home.anchor === 'top-left' || slot.home.anchor === 'top-right'
     const baseRight = clampHorizontalOffset(slot.home.offsetX)
-    const effectiveRight = isLeft ? baseRight : resolveRightEdgeOffset(size, slot.home.offsetX, rightbarWidth)
+    const effectiveLeft = resolveLeftEdgeOffset(size, slot.home.offsetX, leftSidebarWidth)
+    const effectiveRight = isLeft
+      ? baseRight
+      : resolveRightEdgeOffset(size, slot.home.offsetX, rightbarWidth, leftSidebarWidth)
     const dodgeOffset = isLeft ? 0 : Math.max(0, effectiveRight - baseRight)
     let squeezedByRightbar = false
     if (!isLeft && !isTop && rightbarWidth > 0 && typeof document !== 'undefined' && typeof window !== 'undefined') {
@@ -276,7 +355,9 @@ export function createWebPetLayoutController(
           const footprintW = isCompactMobileViewport() ? size : Math.max(size, DOCK_FOOTPRINT_WIDTH)
           const petLeft = window.innerWidth - effectiveRight - footprintW
           const petRight = petLeft + footprintW
-          if (petLeft < rect.right + 8 && petRight > rect.left - 8) {
+          const overlapsComposer = petLeft < rect.right + 8 && petRight > rect.left - 8
+          const canRelocateLeftCleanly = leftSidebarWidth <= 0 || effectiveLeft + footprintW <= rect.left - 8
+          if (overlapsComposer && canRelocateLeftCleanly) {
             squeezedByRightbar = true
           }
         }
@@ -289,22 +370,23 @@ export function createWebPetLayoutController(
       delete slot.root.dataset.rightbarRelocated
     }
     delete slot.root.dataset.rightbarSqueezed
-    const effectiveHorizontal = effectiveIsLeft ? baseRight : effectiveRight
+    const effectiveHorizontal = effectiveIsLeft ? effectiveLeft : effectiveRight
     const effectiveHome = squeezedByRightbar ? { ...slot.home, anchor: 'bottom-left' as const } : slot.home
     const effectiveBottom = isTop ? 0 : resolveBottomAvoidanceOffset(size, effectiveHome, effectiveIsLeft, effectiveHorizontal)
     if (!isTop) {
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
       const vh = typeof window !== 'undefined' ? window.innerHeight : 800
       const footprintW = isCompactMobileViewport() ? size : Math.max(size, DOCK_FOOTPRINT_WIDTH)
       slot.bounds = {
         ...slot.bounds,
-        x: effectiveIsLeft ? baseRight : (typeof window !== 'undefined' ? window.innerWidth : 1280) - footprintW - effectiveRight,
+        x: effectiveIsLeft ? effectiveLeft : vw - footprintW - effectiveRight,
         y: Math.max(12, vh - (size + 44) - effectiveBottom),
       }
     }
     slot.root.style.setProperty('--avenlo-pet-rightbar-offset', `${String(squeezedByRightbar ? 0 : dodgeOffset)}px`)
     slot.root.dataset.anchorX = effectiveIsLeft ? 'left' : 'right'
     slot.root.dataset.anchorY = isTop ? 'top' : 'bottom'
-    slot.root.style.left = effectiveIsLeft ? `${String(baseRight)}px` : 'auto'
+    slot.root.style.left = effectiveIsLeft ? `${String(effectiveLeft)}px` : 'auto'
     slot.root.style.right = effectiveIsLeft ? 'auto' : `${String(effectiveRight)}px`
     slot.root.style.top = isTop ? `${String(clampTopOffset(slot.home.offsetY))}px` : 'auto'
     slot.root.style.bottom = isTop ? 'auto' : `${String(effectiveBottom)}px`
@@ -361,10 +443,12 @@ export function createWebPetLayoutController(
   const syncRightbarObservers = (): void => {
     if (isDisposed()) return
     const { frame, col, activePanel } = findRightbarElements()
+    const { frame: leftFrame, sidebar: leftSidebar } = findLeftSidebarElements()
     const composer = document.querySelector<HTMLElement>('[data-composer-card]')
     const desired = new Set<Element>()
     if (col !== null) desired.add(col)
     if (activePanel !== null) desired.add(activePanel)
+    if (leftSidebar !== null) desired.add(leftSidebar)
     if (composer !== null) desired.add(composer)
 
     if (rightbarResizeObserver !== undefined) {
@@ -387,12 +471,14 @@ export function createWebPetLayoutController(
       const attrFilter = [
         'style',
         'hidden',
+        'data-sidebar-collapsed',
+        'data-sidebar-overlay',
         'data-rightbar-collapsed',
         'data-rightbar-fullscreen',
         'data-sidebar-right-open',
         'data-sidebar-right-panel',
       ]
-      for (const target of [frame, col, activePanel]) {
+      for (const target of new Set([frame, leftFrame, leftSidebar, col, activePanel])) {
         if (target !== null) {
           attrMutationObserver.observe(target, { attributes: true, attributeFilter: attrFilter })
         }
@@ -442,6 +528,8 @@ export function createWebPetLayoutController(
       subtree: true,
       attributes: true,
       attributeFilter: [
+        'data-sidebar-collapsed',
+        'data-sidebar-overlay',
         'data-rightbar-collapsed',
         'data-rightbar-fullscreen',
         'data-sidebar-right-open',
@@ -453,6 +541,7 @@ export function createWebPetLayoutController(
   syncRightbarObservers()
 
   return {
+    getLeftSidebarAvoidanceWidth,
     getRightbarAvoidanceWidth,
     applyAnchorPosition,
     applyDraggedPosition,

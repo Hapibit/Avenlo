@@ -107,12 +107,18 @@ describe('Phase 3 MemorySettingsPage & MemoryEntry upgrades', () => {
     }
 
     render(<Harness />)
-    fireEvent.click(screen.getByRole('tab', { name: zh.memoryModeRemoteChoice }))
+    // Strictly 2 top-level modes: 纯本地 and API
+    expect(screen.getByRole('tab', { name: zh.memoryModeLexicalChoice })).toBeTruthy()
+    expect(screen.getByRole('tab', { name: zh.memoryModeApiChoice })).toBeTruthy()
+    fireEvent.click(screen.getByRole('tab', { name: zh.memoryModeApiChoice }))
+    const providerButton = document.getElementById('avenlo-memory-api-provider') as HTMLButtonElement
+    fireEvent.click(providerButton)
+    fireEvent.click(screen.getByRole('menuitem', { name: zh.memoryModeRemoteChoice }))
     fireEvent.change(screen.getByLabelText(zh.memoryRemoteEndpoint), { target: { value: 'https://api.siliconflow.cn/v1' } })
     fireEvent.change(screen.getByLabelText(zh.memoryLocalModel), { target: { value: 'BAAI/bge-m3' } })
     // Invalid env var name is rejected until corrected
     fireEvent.change(screen.getByLabelText(zh.memoryRemoteApiKeyEnv), { target: { value: '123-BAD' } })
-    expect((screen.getByRole('button', { name: zh.memorySettingsSave }) as HTMLButtonElement).disabled).toBe(true)
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: zh.memorySettingsSave }).disabled).toBe(true)
     fireEvent.change(screen.getByLabelText(zh.memoryRemoteApiKeyEnv), { target: { value: 'SILICONFLOW_API_KEY' } })
     fireEvent.click(screen.getByRole('checkbox', { name: zh.memoryAuthorizeGlobal }))
     // Dynamic recall strategy description updates per selection
@@ -133,7 +139,7 @@ describe('Phase 3 MemorySettingsPage & MemoryEntry upgrades', () => {
       authorizeSession: false,
       workspaceIds: [],
     })
-    expect(screen.getByText('files/cards/*.md')).toBeTruthy()
+    expect(screen.getByText(zh.memoryStorageCatCoreTitle)).toBeTruthy()
     // Warm vector index button appears once configured and triggers RPC
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: zh.memoryWarmVectorsAction }))

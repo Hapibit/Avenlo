@@ -16,6 +16,7 @@ import {
   EXPLAIN_SHELL_CSP,
   EXPLAIN_WIDGET_TOOL_NAME,
   explainFramePool,
+  explainStateSnapshotStore,
   ExplainWidgetCard,
   zh,
   type ExplainToolViewCardProps,
@@ -159,6 +160,7 @@ describe('ExplainWidgetCard one-click Reset', () => {
       root = undefined
     }
     explainFramePool.clear()
+    explainStateSnapshotStore.clear()
     container.remove()
   })
 
@@ -245,13 +247,27 @@ describe('ExplainWidgetCard one-click Reset', () => {
     expect(container.querySelector('[data-avenlo-explain-live-state]')?.textContent).toContain('harmonics=9')
     expect(container.querySelector('[data-avenlo-explain-confirm]')).not.toBeNull()
 
-    // Click the crisp one-click Reset button in the card header
+    // Two-step Reset confirmation in the card header prevents accidental loss of interactive state
     const resetBtn = container.querySelector<HTMLButtonElement>('[data-avenlo-explain-reset]')
     expect(resetBtn).not.toBeNull()
     expect(resetBtn?.textContent).toBe(zh.resetWidget)
     expect(resetBtn?.getAttribute('title')).toBe(zh.resetWidgetHint)
 
     onReaction.mockClear()
+    await act(async () => { resetBtn?.click() })
+    expect(resetBtn?.textContent).toBe(zh.resetWidgetConfirm)
+    expect(resetBtn?.getAttribute('data-confirming')).toBe('true')
+    expect(resetBtn?.getAttribute('title')).toBe(zh.resetWidgetConfirmHint)
+    expect(container.querySelector<HTMLIFrameElement>('iframe')).toBe(initialIframe)
+
+    // Auto-reverts confirmation if user does not confirm within 4s
+    await act(async () => { vi.advanceTimersByTime(4100) })
+    expect(resetBtn?.textContent).toBe(zh.resetWidget)
+    expect(resetBtn?.getAttribute('data-confirming')).toBeNull()
+    expect(container.querySelector<HTMLIFrameElement>('iframe')).toBe(initialIframe)
+
+    // Two clicks execute the actual reset
+    await act(async () => { resetBtn?.click() })
     await act(async () => { resetBtn?.click() })
 
     const remountedIframe = container.querySelector<HTMLIFrameElement>('iframe')
@@ -295,7 +311,9 @@ describe('ExplainWidgetCard one-click Reset', () => {
     await act(async () => { vi.advanceTimersByTime(3600) })
     expect(container.querySelector('[data-avenlo-explain-receipt]')).toBeNull()
 
-    // Repeated reset increments nonce again (:1 -> :2)
+    // Repeated two-step reset increments nonce again (:1 -> :2)
+    await act(async () => { resetBtn?.click() })
+    expect(resetBtn?.textContent).toBe(zh.resetWidgetConfirm)
     await act(async () => { resetBtn?.click() })
     expect(container.querySelector<HTMLIFrameElement>('iframe')?.getAttribute('srcdoc')).toContain('call-reset-main:2')
   })
@@ -333,6 +351,9 @@ describe('ExplainWidgetCard one-click Reset', () => {
     expect(fullscreenResetBtn).not.toBeNull()
     expect(fullscreenResetBtn?.textContent).toBe(zh.resetWidget)
 
+    await act(async () => { fullscreenResetBtn?.click() })
+    expect(fullscreenResetBtn?.textContent).toBe(zh.resetWidgetConfirm)
+    expect(container.querySelector<HTMLIFrameElement>('iframe')).toBe(iframeBefore)
     await act(async () => { fullscreenResetBtn?.click() })
 
     // Remains expanded, remounts iframe with :1 token, clears error & resets companion pill tone to idle

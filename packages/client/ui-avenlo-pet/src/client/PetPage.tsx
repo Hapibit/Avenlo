@@ -600,6 +600,7 @@ export function PetPage({
             size="sm"
             variant="outline"
             disabled={collectionBusy || !ready || collection.pets.length <= 1}
+            title={collection.pets.length <= 1 ? t('disabledHintKeepAtLeastOnePet') : undefined}
             aria-label={`${t('deletePet')} ${data.profile.name}`}
             onClick={() => { setConfirmingPetRemoval(true); setCollectionFailure(null) }}
           >
@@ -620,7 +621,13 @@ export function PetPage({
           />
         </label>
         <div className={css.toolbar}>
-          <Button size="sm" variant="primary" type="submit" disabled={collectionBusy || !ready || !newPetName.trim()}>
+          <Button
+            size="sm"
+            variant="primary"
+            type="submit"
+            disabled={collectionBusy || !ready || !newPetName.trim()}
+            title={!newPetName.trim() ? t('disabledHintEnterContentToAdd') : undefined}
+          >
             {t('confirmAddPet')}
           </Button>
           <Button size="sm" variant="outline" disabled={collectionBusy} onClick={() => { setAdding(false) }}>
@@ -633,8 +640,11 @@ export function PetPage({
         <div className={css.toolbar}>
           <Button
             size="sm"
-            variant="primary"
+            variant="outline"
+            className={css.dangerButton}
+            data-danger-confirm=""
             disabled={collectionBusy || !ready || collection.pets.length <= 1}
+            title={collection.pets.length <= 1 ? t('disabledHintKeepAtLeastOnePet') : undefined}
             aria-label={`${t('confirmDeletePet')} ${data.profile.name}`}
             onClick={() => { void removeSelectedPet() }}
           >
@@ -678,6 +688,11 @@ export function PetPage({
                 || !validNumericProfile
                 || !validAutomaticInterval
                 || greetingLineError !== undefined
+              }
+              title={
+                (!validPetName || !validSizePx || !validNumericProfile || !validAutomaticInterval || greetingLineError !== undefined)
+                  ? t('disabledHintFixInvalidFields')
+                  : undefined
               }
               onClick={saveProfile}
             >
@@ -729,6 +744,11 @@ export function PetPage({
                   || !validNumericProfile
                   || !validAutomaticInterval
                   || greetingLineError !== undefined
+                }
+                title={
+                  (!validPetName || !validSizePx || !validNumericProfile || !validAutomaticInterval || greetingLineError !== undefined)
+                    ? t('disabledHintFixInvalidFields')
+                    : undefined
                 }
                 onClick={saveProfile}
               >
@@ -900,13 +920,24 @@ export function PetPage({
                   <small id={greetingHelpId} className={`${css.hint} ${css.greetingHelp}`} role={greetingLineError === undefined ? undefined : 'alert'}>
                     {t(greetingLineError ?? 'startupGreetingLimits')}
                   </small>
-                  <Button size="sm" variant="outline" disabled={!ready || !desktopAvailable || greetingLineError !== undefined}
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={!ready || !desktopAvailable || greetingLineError !== undefined}
+                    title={
+                      !desktopAvailable
+                        ? t('disabledHintDesktopOnly')
+                        : greetingLineError !== undefined
+                          ? t(greetingLineError)
+                          : undefined
+                    }
                     onClick={() => {
                       void run(signal => previewStartupGreeting(buildClientStartupGreeting({
                         name: profileDraft.name,
                         ...(greetingLines === undefined ? {} : { lines: greetingLines }),
                       }), signal, petId), 'startupPreviewDone')
-                    }}>
+                    }}
+                  >
                     {t('startupGreetingPreview')}
                   </Button>
                   {startupStatuses[petId] !== undefined && <small role="status" className={css.hint}>{t(`startupStatus_${startupStatuses[petId]}`)}</small>}
@@ -1005,30 +1036,59 @@ export function PetPage({
         </div>
       </details>
 
-      <section className={css.card}>
-        <div className={css.cardHead}>
-          <div className={css.cardTitleGroup}><h2>{t('globalTitle')}</h2></div>
-          {isWebCarrier === true && <span className={css.statusPill}>{t('webDesktopOnlyBadge')}</span>}
-        </div>
-        {isWebCarrier === true && <small className={css.hint}>{t('webDesktopOnlyHint')}</small>}
-        {profileDraft !== null && <div className={css.checkGrid}>
-          <Checkbox
-            label={t('systemNotify')} checked={profileDraft.notifications} disabled={!ready}
-            onChange={(checked) => { setProfileDraft({ ...profileDraft, notifications: checked }) }}
-          />
-          <Checkbox
-            label={t('clickSound')} checked={profileDraft.clickSound} disabled={!ready}
-            onChange={(checked) => { setProfileDraft({ ...profileDraft, clickSound: checked }) }}
-          />
-          <Checkbox
-            label={t('lockScreen')} checked={profileDraft.lockScreen} disabled={!ready}
-            onChange={(checked) => { setProfileDraft({ ...profileDraft, lockScreen: checked }) }}
-          />
-        </div>}
-      </section>
+      {isWebCarrier === true ? (
+        <details className={css.detailsCard} data-pet-desktop-only="true">
+          <summary>
+            <span>{t('globalTitle')}</span>
+            <span className={`${css.statusPill} ${css.webDesktopSummaryBadge}`}>{t('webDesktopOnlyBadge')}</span>
+          </summary>
+          <div className={css.detailsBody}>
+            <small className={css.hint}>{t('webDesktopOnlyHint')}</small>
+            {profileDraft !== null && <div className={css.checkGrid}>
+              <Checkbox
+                label={t('systemNotify')} checked={profileDraft.notifications} disabled={!ready}
+                onChange={(checked) => { setProfileDraft({ ...profileDraft, notifications: checked }) }}
+              />
+              <Checkbox
+                label={t('clickSound')} checked={profileDraft.clickSound} disabled={!ready}
+                onChange={(checked) => { setProfileDraft({ ...profileDraft, clickSound: checked }) }}
+              />
+              <Checkbox
+                label={t('lockScreen')} checked={profileDraft.lockScreen} disabled={!ready}
+                onChange={(checked) => { setProfileDraft({ ...profileDraft, lockScreen: checked }) }}
+              />
+            </div>}
+          </div>
+        </details>
+      ) : (
+        <section className={css.card}>
+          <div className={css.cardHead}>
+            <div className={css.cardTitleGroup}><h2>{t('globalTitle')}</h2></div>
+          </div>
+          {profileDraft !== null && <div className={css.checkGrid}>
+            <Checkbox
+              label={t('systemNotify')} checked={profileDraft.notifications} disabled={!ready}
+              onChange={(checked) => { setProfileDraft({ ...profileDraft, notifications: checked }) }}
+            />
+            <Checkbox
+              label={t('clickSound')} checked={profileDraft.clickSound} disabled={!ready}
+              onChange={(checked) => { setProfileDraft({ ...profileDraft, clickSound: checked }) }}
+            />
+            <Checkbox
+              label={t('lockScreen')} checked={profileDraft.lockScreen} disabled={!ready}
+              onChange={(checked) => { setProfileDraft({ ...profileDraft, lockScreen: checked }) }}
+            />
+          </div>}
+        </section>
+      )}
 
-      <details className={css.detailsCard}>
-        <summary>{t('placement')}</summary>
+      <details className={css.detailsCard} data-pet-desktop-only={isWebCarrier === true ? 'true' : undefined}>
+        <summary>
+          <span>{t('placement')}</span>
+          {isWebCarrier === true && (
+            <span className={`${css.statusPill} ${css.webDesktopSummaryBadge}`}>{t('webDesktopOnlyBadge')}</span>
+          )}
+        </summary>
         <div className={css.detailsBody}>
           <span className={css.hint}>{t('placementHint')}</span>
           <div className={css.form}>
@@ -1063,6 +1123,7 @@ export function PetPage({
               size="sm" variant="primary"
               disabled={!ready || placement === null || !Object.values(placement).every(Number.isInteger)
                 || placement.width <= 0 || placement.height <= 0}
+              title={placement === null ? t('disabledHintModifyPlacementToSave') : undefined}
               onClick={() => {
                 if (placement === null) return
                 void update({ placement }).then((ok) => {

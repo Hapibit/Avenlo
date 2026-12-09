@@ -176,6 +176,46 @@ function registerKnowledgeUi(innerCtx: Context): void {
         unwrapKnowledgeRemote(removeLibraryOriginal(libraryId, path, expectedSha256, expectedRevisionId, signal)),
     }
     : undefined
+  const profile = innerCtx.configForms.get<KnowledgeProfileConfig>('avenlo-knowledge')
+  const embedding = createEmbeddingSettings(profile)
+  const rerank = createRerankSettings(profile)
+  const ocr = createOcrSettings(profile)
+  const localPdfOcrStatus: NonNullable<KnowledgeSettingsInjected['localPdfOcrStatus']> = (signal) => {
+    const readStatus = remoteApi.localPdfOcrStatus
+    if (typeof readStatus !== 'function') {
+      return Promise.resolve({ source: 'none', bundledAvailable: false })
+    }
+    return unwrapKnowledgeRemote(readStatus(signal))
+  }
+  const openSettings = (): void => {
+    try {
+      const readEntries: unknown = Reflect.get(innerCtx.slots, 'entries')
+      if (typeof readEntries !== 'function') return
+      const entries: unknown = Reflect.apply(readEntries, innerCtx.slots, ['sidebar.settings'])
+      if (!Array.isArray(entries) || entries.length === 0) return
+      const first: unknown = entries[0]
+      if (first === null || typeof first !== 'object') return
+      const store: unknown = Reflect.get(first, 'store')
+      if (store === null || typeof store !== 'object') return
+      const createStore: unknown = Reflect.get(store, 'create')
+      if (typeof createStore !== 'function') return
+      const instance: unknown = Reflect.apply(createStore, store, [])
+      if (instance === null || typeof instance !== 'object') return
+      const actions: unknown = Reflect.get(instance, 'actions')
+      if (actions === null || typeof actions !== 'object') return
+      const openSection: unknown = Reflect.get(actions, 'openSection')
+      if (typeof openSection === 'function') {
+        Reflect.apply(openSection, actions, ['avenlo-knowledge'])
+        return
+      }
+      const openModal: unknown = Reflect.get(actions, 'open')
+      if (typeof openModal === 'function') {
+        Reflect.apply(openModal, actions, [])
+      }
+    } catch {
+      // Settings shell may be absent in isolated test harnesses.
+    }
+  }
   const provideActions = (): KnowledgeEntryInjected => ({
     status: (sessionId, signal) => unwrapKnowledgeRemote(innerCtx.remote.avenloKnowledge.status(sessionId, signal)),
     watchStatus: (sessionId, signal) => innerCtx.remote.avenloKnowledge.watchStatus(sessionId, signal),
@@ -186,11 +226,16 @@ function registerKnowledgeUi(innerCtx: Context): void {
     renderOriginal,
     prefillDraft,
     uploadWorkspaceFile,
+    openSettings,
+    embeddingSettings: embedding.store,
+    ocrSettings: ocr.store,
+    localPdfOcrStatus,
     ...(libraries === undefined ? {} : {
       libraries: {
         workspaceLibraries: libraries.workspaceLibraries,
         setWorkspaceLibraries: libraries.setWorkspaceLibraries,
         listLibraries: libraries.listLibraries,
+        createLibrary: libraries.createLibrary,
       },
     }),
     workspaceActions: {
@@ -223,10 +268,6 @@ function registerKnowledgeUi(innerCtx: Context): void {
     locale: NS,
     inject: () => ({ renderOriginal, prefillDraft, hooks: { activeSession: settingsSession } }),
   }, KnowledgeTurnCitations))
-  const profile = innerCtx.configForms.get<KnowledgeProfileConfig>('avenlo-knowledge')
-  const embedding = createEmbeddingSettings(profile)
-  const rerank = createRerankSettings(profile)
-  const ocr = createOcrSettings(profile)
   const ragflow: NonNullable<KnowledgeSettingsInjected['ragflow']> = {
     profile,
     connection: signal => unwrapKnowledgeRemote(innerCtx.remote.avenloKnowledge.ragflowConnection(signal)),
@@ -269,13 +310,7 @@ function registerKnowledgeUi(innerCtx: Context): void {
         }
         return unwrapKnowledgeRemote(probe(request, signal))
       },
-      localPdfOcrStatus: (signal) => {
-        const readStatus = remoteApi.localPdfOcrStatus
-        if (typeof readStatus !== 'function') {
-          return Promise.resolve({ source: 'none', bundledAvailable: false })
-        }
-        return unwrapKnowledgeRemote(readStatus(signal))
-      },
+      localPdfOcrStatus,
       inspectLocalPdfOcr: (runtimeDirectory, modelDirectory, signal) =>
         unwrapKnowledgeRemote(innerCtx.remote.avenloKnowledge.inspectLocalPdfOcr(runtimeDirectory, modelDirectory, signal)),
       removeWorkspaceOriginal: (workspaceId, path, expectedSha256, expectedRevisionId, signal) =>

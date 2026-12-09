@@ -11,7 +11,7 @@ import {
   type AnyGraphNode, type GraphDocumentMeta, type GraphEdge, type GraphFile, type GraphNodeData, type GraphType,
 } from './graph.ts'
 import type { GraphKey } from './locales.ts'
-import type { GraphMergeConflict } from './merge.ts'
+import { stableGraphEqual, type GraphMergeConflict } from './merge.ts'
 import type { GraphSelectionRemote } from './selection-remote.ts'
 
 /** Writable stream returned by `FileSystemFileHandle.createWritable()`. */
@@ -500,6 +500,26 @@ export function fileStorageKeyOf(storageKey: string, workspaceId: string, path: 
 }
 
 /**
+ * Check whether a graph matches the untouched built-in starter sample graph (ignoring default fallback names).
+ * @param graph - Candidate graph document.
+ * @param fallbackFileName - Optional localized fallback title to ignore during comparison.
+ * @returns `true` when nodes, edges, and non-default metadata are identical to {@link emptyGraph}.
+ */
+export function isUntouchedStarterGraph(graph: GraphFile, fallbackFileName?: string): boolean {
+  const { name, ...rest } = graph
+  if (
+    name !== undefined
+    && name !== fallbackFileName
+    && name !== '未命名图'
+    && name !== 'Untitled graph'
+    && name !== 'graph'
+  ) {
+    return false
+  }
+  return stableGraphEqual(rest, emptyGraph())
+}
+
+/**
  * Hydrate a {@link GraphSessionState} from `localStorage` for a primary session or archived file key.
  * @param fallbackFileName - Default display title when no stored name exists.
  * @param key - Storage key to hydrate from.
@@ -530,9 +550,13 @@ export function hydrateGraphSessionState(
     ...(initial.parentNodeId === undefined ? {} : { parentNodeId: initial.parentNodeId }),
     ...(initial.extra === undefined ? {} : { extra: initial.extra }),
   }
-  const dirty = storedMeta?.dirty === true
-  const baseGraph = storedMeta?.baseGraph ?? (dirty ? undefined : initial)
   const restoredHistory = storedMeta?.history ?? []
+  const untouchedStarter = stored !== undefined
+    && storedMeta?.workspaceFilePath === undefined
+    && restoredHistory.length === 0
+    && isUntouchedStarterGraph(stored, fallbackFileName)
+  const dirty = untouchedStarter ? false : storedMeta?.dirty === true
+  const baseGraph = storedMeta?.baseGraph ?? (dirty ? undefined : initial)
 
   return {
     writeCursor,
@@ -561,7 +585,7 @@ export function hydrateGraphSessionState(
       externalFileHandle: undefined,
       conflictDetails: [],
       conflictPreview: undefined,
-      status: stored === undefined ? undefined : { key: 'opened' },
+      status: stored === undefined || untouchedStarter ? undefined : { key: 'opened' },
     },
   }
 }

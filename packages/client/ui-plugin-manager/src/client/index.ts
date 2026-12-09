@@ -21,11 +21,13 @@ import type {} from '@deepseek-ai/dsh-api-remotes/client'
 // through the owning package's client-safe types subpath).
 import type {} from '@deepseek-ai/dsh-plugin-manager/types'
 import { PluginManagerPage } from './PluginManagerPage.tsx'
+import { McpServersPanel, McpServersSettingsSection } from './McpServersPanel.tsx'
 import { PluginRefreshToast, type PluginRefreshToastFace } from './PluginRefreshToast.tsx'
 import { PluginsPanelIcon } from './PluginsPanelIcon.tsx'
 import { configLedgerSource } from './config-ledger.ts'
 import { tabLedgerSource } from './tab-ledger.ts'
 import { PluginManagerController } from './manager-store.ts'
+import { McpServersController } from './mcp-store.ts'
 import { en, zh, type PluginManagerLocaleKey } from './locales.ts'
 import { createNavigationStore } from './navigation-store.ts'
 import type {} from './slot-contract.ts'
@@ -42,13 +44,17 @@ declare module '@deepseek-ai/cordis' {
       openBundle(packageName: string): void
       /** Open the Plugins main list without opening a dialog or changing the current Session. */
       openList(): void
+      /** Open the Plugins panel directly on the MCP Tool Servers tab. */
+      openMcp(): void
     }
   }
 }
 
 export type { PluginManagerPageProps } from './PluginManagerPage.tsx'
+export type { McpServersPanelProps } from './McpServersPanel.tsx'
 export type { ConfigLedger, OfficialItem } from './config-ledger.ts'
 export type { PluginManagerFace } from './manager-store.ts'
+export type { McpDiagnosticFeedback, McpNotice, McpServersFace, McpServersState } from './mcp-store.ts'
 export type { PluginManagerLocaleKey } from './locales.ts'
 export type {
   ConfigPageForm, PluginActivationOwnerProps, PluginAddActionsProps, PluginTabInstall, PluginTabProps,
@@ -80,13 +86,15 @@ export function apply(ctx: ClientContext): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'ui-plugin-manager: dictionaries')
   const t = ctx.locale.bind(NS)
   const controller = new PluginManagerController(ctx)
-  ctx.effect(() => () => { controller.dispose() }, 'ui-plugin-manager: controller')
+  const mcpController = new McpServersController(ctx)
+  ctx.effect(() => () => { controller.dispose(); mcpController.dispose() }, 'ui-plugin-manager: controller')
   // The Host says when what is installed, enabled, or composed changed — from
   // this page, the CLI, or another browser — and streams install output.
   ctx.effect(() => {
     // A page never rendered holds no snapshot to refresh.
     const refresh = (): void => {
       if (controller.getSnapshot().status !== 'idle') void controller.load()
+      if (mcpController.getSnapshot().status !== 'idle') void mcpController.load(true)
     }
     const disposers = [
       ctx.remote.$on('plugin-manager/changed', refresh),
@@ -103,6 +111,7 @@ export function apply(ctx: ClientContext): void {
   // page declares here, so the page never names a configurable plugin.
   const configLedger = configLedgerSource(ctx)
   const face = controller.inject(configLedger, tabLedgerSource(ctx), text => ctx.locale.resolveText(text))
+  const mcpFace = mcpController.face()
   ctx.slots.inject('shell.overlay', () => ctx.slots.register({
     name: 'shell.overlay', id: 'plugin-manager.refresh-toast', locale: NS,
     inject: (): PluginRefreshToastFace => ({
@@ -145,9 +154,30 @@ export function apply(ctx: ClientContext): void {
         instance.actions.setTab('installed')
         instance.actions.setView({ kind: 'package', name: packageName })
       },
+      openMcp: () => {
+        ctx.layout.selectPanel(PANEL_ID)
+        instance.actions.setTab('mcp-servers')
+        instance.actions.setView({ kind: 'list' })
+      },
     })
     yield () => { void disposeNavigation() }
   })
+  ctx.slots.inject('plugins.tab', () => ctx.slots.register({
+    name: 'plugins.tab',
+    id: 'mcp-servers',
+    order: 5,
+    label: () => t('mcpTabLabel'),
+    locale: NS,
+    inject: () => mcpFace,
+  }, McpServersPanel))
+  ctx.slots.inject('settings.section', () => ctx.slots.register({
+    name: 'settings.section',
+    id: 'mcp-servers',
+    order: 38,
+    label: () => t('mcpSettingsNav'),
+    locale: NS,
+    inject: () => mcpFace,
+  }, McpServersSettingsSection))
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
     name: 'sidebar.panellist',
     id: PANEL_ID,

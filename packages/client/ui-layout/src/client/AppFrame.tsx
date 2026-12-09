@@ -42,7 +42,36 @@ function CenterColumn(props: { children?: ReactNode }) {
 /** Subscribe to the main key without subscribing the column frame to each panel id. */
 function MainPanel({ usePanelInfo, renderSlot }: Pick<PropsRuntime<'root'>, 'usePanelInfo'> & PropsRenderSlots<'main'>) {
   const panelId = usePanelInfo(info => info.activePanelId)
+  useEffect(() => {
+    const active = panelId ?? 'conversation'
+    document.documentElement.dataset.avenloActivePanel = active
+    return () => {
+      if (document.documentElement.dataset.avenloActivePanel === active) {
+        delete document.documentElement.dataset.avenloActivePanel
+      }
+    }
+  }, [panelId])
   return renderSlot('main', {}, { entryKey: panelId ?? 'conversation' })
+}
+
+/** Auto-dismiss the narrow-viewport overlay sidebar drawer whenever the active route changes. */
+function OverlayAutoCloser({
+  usePanelInfo,
+  useSessions,
+  onClose,
+}: Pick<PropsRuntime<'root'>, 'usePanelInfo' | 'useSessions'> & { onClose: () => void }): null {
+  const panelId = usePanelInfo(info => info.activePanelId)
+  const activeSessionId = useSessions(state =>
+    Object.values(state.byId).find(session => (session.retainedBy.mainView ?? 0) > 0)?.id ?? null,
+  )
+  const routeKey = `${panelId ?? 'conversation'}:${activeSessionId ?? ''}`
+  const initialRoute = useRef(routeKey)
+  useEffect(() => {
+    if (routeKey === initialRoute.current) return
+    initialRoute.current = routeKey
+    onClose()
+  }, [routeKey, onClose])
+  return null
 }
 
 /**
@@ -317,6 +346,13 @@ export function AppFrame({
           {renderSlot('rightbar', { width: normal.rightbar, viewportWidth: viewport, canShow: normal.rightbar > 0 })}
         </RightbarColumn>
       </>
+      {sidebarOverlay && (
+        <OverlayAutoCloser
+          usePanelInfo={usePanelInfo}
+          useSessions={useSessions}
+          onClose={closeSidebarOverlay}
+        />
+      )}
       {sidebarOverlay && (
         <div
           className={css.sidebarBackdrop}

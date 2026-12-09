@@ -2146,6 +2146,28 @@ describe('ModelsSection', () => {
     expect(mutate).not.toHaveBeenCalled()
   })
 
+  it('shows a loading status before the initial snapshot resolves and pairs credential dots with status text', async () => {
+    const pending = Promise.withResolvers<ReturnType<typeof remoteOk>>()
+    const { face } = scriptedFace()
+    face.settings.describe = vi.fn(() => pending.promise as ReturnType<typeof face.settings.describe>)
+    const mirror = new SettingsDescribeMirror(ctxWith(face))
+    const controller = new ModelsSettingsStore(ctxWith(face), settingsSchema, mirror)
+    render(<ModelsSection
+      controller={controller}
+      useSnapshot={bindSnapshotSelector(controller.store)}
+      operations={operationsWith(face)}
+      schema={settingsSchema}
+      t={t}
+      renderSlot={() => null}
+    />)
+    expect(screen.getByRole('status').textContent).toContain(en.loading)
+    cleanup()
+
+    await mountSection()
+    expect(screen.getAllByRole('img', { name: en.credentialConfigured }).length).toBeGreaterThan(0)
+    expect(screen.getAllByText(en.credentialConfiguredShort).length).toBeGreaterThan(0)
+  })
+
 })
 
 describe('apiKeyFailure', () => {

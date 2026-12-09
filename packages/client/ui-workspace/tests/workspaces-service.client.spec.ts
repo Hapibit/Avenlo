@@ -286,7 +286,17 @@ function bench(options: BenchOptions = {}) {
   ctx.effect(() => locale.register('workspace', { en, zh }))
   ctx.provide('locale', locale)
   const requestDraftInitialization = vi.fn<SessionInputResolver['requestDraftInitialization']>(() => 'applied')
-  if (options.conversation !== false) ctx.provide('conversation', { input: { requestDraftInitialization } })
+  const composerBlocks = new Map<SessionId, { readonly reason: string } | undefined>()
+  const setComposerBlock = vi.fn((sessionId: SessionId, block: { readonly reason: string } | undefined) => {
+    if (block === undefined) composerBlocks.delete(sessionId)
+    else composerBlocks.set(sessionId, block)
+  })
+  if (options.conversation !== false) {
+    ctx.provide('conversation', {
+      input: { requestDraftInitialization },
+      blocks: { set: setComposerBlock },
+    })
+  }
   const layout = new LayoutController({
     selectPanel: vi.fn(), retainMainPanels: vi.fn(),
     setSidebar: vi.fn(), toggleSidebar: vi.fn(), setViewportWidth: vi.fn(),
@@ -310,7 +320,10 @@ function bench(options: BenchOptions = {}) {
     view.actions,
     notify,
   )
-  return { ctx, directoryPicker, sessions, uiWorkspace, workspaces, layout, selectPanel, view, notify, requestDraftInitialization }
+  return {
+    ctx, directoryPicker, sessions, uiWorkspace, workspaces, layout, selectPanel, view, notify,
+    requestDraftInitialization, composerBlocks, setComposerBlock,
+  }
 }
 
 function lastOpening(open: MockInstance<UiWorkspaceService['openWorkspace']>): Promise<void> {
@@ -1476,6 +1489,26 @@ describe('UiWorkspaceService', () => {
 
     expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
     expect(b.selectPanel).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps an explicitly opened archived Session open in read-only mode and clears the composer block on unarchive', async () => {
+    const archivedId = sid('archived-history')
+    const b = bench({
+      sessions: sessionState([summary('archived-history')]),
+      workspaces: workspaceState([workspace('a', [archivedId])], [archivedId]),
+    })
+    expect(b.composerBlocks.get(archivedId)).toEqual({ reason: en['archived.readOnlyComposer'] })
+
+    b.uiWorkspace.openSession(archivedId)
+    expect(b.sessions.retained[0]!.reference.sessionId).toBe(archivedId)
+
+    // Subsequent snapshots keeping the session archived do not evict read-only inspection.
+    b.workspaces.list.set(workspaceState([workspace('a', [archivedId])], [archivedId]))
+    expect(b.sessions.retained[0]!.release).not.toHaveBeenCalled()
+
+    await b.uiWorkspace.unarchiveSession(archivedId)
+    expect(b.composerBlocks.has(archivedId)).toBe(false)
+    expect(b.sessions.retained[0]!.release).not.toHaveBeenCalled()
   })
 
   it('forwards archive commands and preserves failures', async () => {

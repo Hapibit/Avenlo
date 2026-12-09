@@ -350,7 +350,7 @@ export function formatAskSelectionDraft(
     const base = t('promptAskSelection').replace('{name}', graphTitle).replace('{selection}', t('selectionNone'))
     return `${hint}\n${base}`
   }
-  const cjk = t('title') === '图'
+  const cjk = /[\u4e00-\u9fff]/u.test(t('title'))
   const itemJoiner = cjk ? '、' : ', '
   const formatItem = (itemName: string, id: string): string => (cjk ? `「${itemName}」(${id})` : `“${itemName}” (${id})`)
   const nodeItems = selectedNodes.map((node) => {
@@ -439,7 +439,7 @@ export function buildPracticeDraft(
   graphTitle: string,
   scope: PracticeScope,
 ): string {
-  const cjk = t('title') === '图'
+  const cjk = /[\u4e00-\u9fff]/u.test(t('title'))
   const itemJoiner = cjk ? '、' : ', '
   const formatItem = (itemName: string, id: string): string => (cjk ? `「${itemName}」(${id})` : `“${itemName}” (${id})`)
   const nodePart = scope.targetNodes.length > 0
@@ -502,7 +502,7 @@ export function buildInteractiveExplainDraft(params: {
   readonly allEdges: readonly GraphEdge[]
 }): string {
   const { t, graphTitle, filePath, targetNodes, allNodes, allEdges } = params
-  const cjk = t('title') === '图'
+  const cjk = /[\u4e00-\u9fff]/u.test(t('title'))
   const joiner = cjk ? '、' : ', '
   const fmt = (itemName: string, id: string): string => (
     cjk ? `「${itemName}」(${id})` : `“${itemName}” (${id})`

@@ -57,7 +57,7 @@ function setup(options: {
 }
 
 function trigger(): HTMLButtonElement {
-  return screen.getByRole('button', { name: /^访问模式/ }) as HTMLButtonElement
+  return screen.getByRole('button', { name: /^权限模式/ }) as HTMLButtonElement
 }
 
 describe('PermissionSelect', () => {
@@ -81,7 +81,7 @@ describe('PermissionSelect', () => {
 
     fireEvent.click(trigger())
     expect(screen.getAllByRole('menuitem').map(item => item.textContent))
-      .toEqual(['仅可查看', '工作区内修改', '完全权限', '自动审查EXP'])
+      .toEqual(['仅可查看', '工作区内修改', '完全权限', '自动审查实验'])
     fireEvent.click(screen.getByRole('menuitem', { name: '工作区内修改' }))
 
     expect(select).toHaveBeenCalledExactlyOnceWith('workspace-write')
@@ -143,7 +143,7 @@ describe('PermissionSelect', () => {
   it('marks Auto experimental and uses the current-session risk copy', async () => {
     const { select, selection } = setup()
     fireEvent.click(trigger())
-    const autoOption = screen.getByRole('menuitem', { name: '自动审查 EXP' })
+    const autoOption = screen.getByRole('menuitem', { name: '自动审查 实验' })
     const autoGlyph = autoOption.querySelector('svg[aria-hidden="true"]')
     expect(autoGlyph).not.toBeNull()
     expect(autoGlyph!.innerHTML)
@@ -159,7 +159,7 @@ describe('PermissionSelect', () => {
     act(() => { selection.set({ value: { currentValue: 'auto' } }) })
     await act(async () => {})
 
-    expect(trigger().getAttribute('aria-label')).toBe('访问模式，当前：自动审查')
+    expect(trigger().getAttribute('aria-label')).toBe('权限模式，当前：自动审查')
     expect(trigger().textContent).toBe('自动审查')
     expect(trigger().querySelectorAll('svg[aria-hidden="true"]')).toHaveLength(2)
     expect(trigger().getAttribute('title')).toBe('无沙箱运行；每次原生工具调用和 PTC 内层调用前由同一模型进行实验性审查。')
@@ -192,7 +192,7 @@ describe('PermissionSelect', () => {
     const withoutAuto = { ...CATALOG, options: CATALOG.options.filter(option => option.value !== 'auto') }
     const chooseAuto = () => {
       fireEvent.click(trigger())
-      fireEvent.click(screen.getByRole('menuitem', { name: '自动审查 EXP' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: '自动审查 实验' }))
     }
     try {
       chooseAuto()

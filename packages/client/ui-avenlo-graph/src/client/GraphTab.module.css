@@ -572,7 +572,8 @@
 
   .fileName:has(.graphSwitcherBtn) {
     display: inline-flex;
-    flex: 0 1 9ch;
+    flex: 0 1 clamp(12ch, 38%, 18ch);
+    min-width: 72px;
   }
 
   .actions {
@@ -1099,6 +1100,14 @@
   white-space: nowrap;
 }
 
+.inspectorSummaryInfo {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
 .inspectorSummaryTrigger {
   display: inline-flex;
   align-items: center;
@@ -1135,6 +1144,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 4px;
   flex: none;
   height: 24px;
   padding: 0 8px;
@@ -1445,10 +1455,84 @@
   overflow-wrap: anywhere;
 }
 
-.sourceLink:focus-visible {
+.sourceLink:focus-visible,
+.sourceCardTrigger:focus-visible,
+.sourceActionBtn:focus-visible {
   outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: 2px;
   border-radius: var(--dsw-radius-xs);
+}
+
+.sourceCardTrigger {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  border: 0;
+  border-radius: var(--dsw-radius-xs);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.sourceLocationLine {
+  color: var(--dsw-alias-label-secondary);
+  font-family: var(--ds-font-family-code);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.sourceDetailPanel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+}
+
+.sourceDetailPath {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+}
+
+.sourceActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.sourceActionBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: var(--dsw-radius-xs);
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  background: var(--dsw-alias-bg-module-platform);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.sourceActionBtn[data-copied='true'] {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 42%, var(--dsw-alias-border-l3));
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent);
+  color: var(--dsw-alias-state-business-primary);
 }
 
 .proposalText {
@@ -1492,6 +1576,32 @@
   flex: none;
   color: var(--dsw-alias-state-warn-primary);
   font-weight: 600;
+}
+
+.footerUndoBtn {
+  flex: none;
+  padding: 1px 8px;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-xs);
+  background: transparent;
+  color: var(--dsw-alias-state-business-primary);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 16px;
+  cursor: pointer;
+}
+
+.footerUndoBtn:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 1px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .footerUndoBtn:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+    border-color: var(--dsw-alias-border-l4, var(--dsw-alias-border-l3));
+  }
 }
 
 .zoom {
@@ -1738,6 +1848,11 @@
     border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 42%, var(--dsw-alias-border-l3));
     background: var(--dsw-alias-interactive-bg-hover);
   }
+
+  .sourceCardTrigger:hover,
+  .sourceActionBtn:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1759,7 +1874,9 @@
   .proposalActions button,
   .trigger,
   .guide button,
-  .emptyTemplateBtn {
+  .emptyTemplateBtn,
+  .sourceCardTrigger,
+  .sourceActionBtn {
     transition: none;
   }
 }

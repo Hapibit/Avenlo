@@ -235,11 +235,13 @@ describe('<KnowledgeOcrSettings />', () => {
     expect(Object.keys(en).sort()).toEqual(Object.keys(zh).sort())
     const { source, form, mutate } = setup()
     root = createRoot(container)
+    const inspectOcr = vi.fn()
     function Harness() {
       return (
         <KnowledgeOcrSettings
           t={formatZh}
           ocr={form.actions}
+          inspectOcr={inspectOcr}
           useOcrSettings={selector => selector(useSyncExternalStore(
             listener => form.store.subscribe(listener),
             () => form.store.getSnapshot(),
@@ -259,15 +261,20 @@ describe('<KnowledgeOcrSettings />', () => {
       await act(async () => { root?.render(<Harness />) })
       expect(container.textContent).toContain(zh.ocrSettingsTitle)
       expect(container.textContent).toContain(zh.ocrSettingsUnconfigured)
-      expect(container.textContent).toContain('ppu-paddle-ocr')
-      expect(container.textContent).toContain('PP-OCRv5')
+      expect(container.textContent).toContain(zh.ocrHelpHint)
+      expect(container.textContent).not.toContain('ppu-paddle-ocr')
+      expect(container.textContent).not.toContain('PP-OCRv5')
       expect(container.textContent).toContain('同步刷新')
 
       const runtimeInput = container.querySelector<HTMLInputElement>('#knowledge-ocr-runtime-directory')
       const modelInput = container.querySelector<HTMLInputElement>('#knowledge-ocr-model-directory')
       const saveButton = [...container.querySelectorAll('button')].find(btn => btn.textContent === zh.ocrSave)
-      assert(runtimeInput && modelInput && saveButton)
+      const inspectButton = [...container.querySelectorAll('button')].find(btn => btn.textContent === zh.ocrDiagnoseButton)
+      assert(runtimeInput && modelInput && saveButton && inspectButton)
       expect(saveButton.disabled).toBe(true)
+      expect(saveButton.getAttribute('title')).toBe(zh.settingsSaveCleanHint)
+      expect(inspectButton.disabled).toBe(true)
+      expect(inspectButton.getAttribute('title')).toBe(zh.ocrDiagnoseDisabledHint)
 
       await type(runtimeInput, 'relative/runtime')
       expect(container.textContent).toContain(zh.ocrInvalidDirectory)

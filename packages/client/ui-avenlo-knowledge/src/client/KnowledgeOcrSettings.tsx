@@ -95,7 +95,30 @@ export function KnowledgeOcrSettings({
   const [report, setReport] = useState<KnowledgeOcrInspectionResult | null>(null)
   const [diagnoseError, setDiagnoseError] = useState<string | null>(null)
   const [ocrStatus, setOcrStatus] = useState<KnowledgeLocalPdfOcrStatus | null>(null)
+  const sectionRef = useRef<HTMLElement | null>(null)
   const activeInspect = useRef<AbortController | undefined>(undefined)
+
+  useEffect(() => {
+    const section = sectionRef.current
+    if (section === null) return
+    const saveText = t('ocrSave')
+    const savingText = t('ocrSaving')
+    const saveButton = [...section.querySelectorAll<HTMLButtonElement>('button')].find(
+      button => button.textContent === saveText || button.textContent === savingText,
+    )
+    if (saveButton === undefined) return
+    const hint = !state.writable
+      ? t('ocrReadOnly')
+      : state.saving
+        ? savingText
+        : state.invalid
+          ? t('settingsSaveInvalidHint')
+          : !state.dirty
+            ? t('settingsSaveCleanHint')
+            : undefined
+    if (hint !== undefined && saveButton.disabled) saveButton.title = hint
+    else saveButton.removeAttribute('title')
+  }, [state.available, state.dirty, state.invalid, state.saving, state.writable, t])
 
   useEffect(() => () => {
     activeInspect.current?.abort()
@@ -222,7 +245,13 @@ export function KnowledgeOcrSettings({
     <>
       {inspectOcr !== undefined && (
         <div className={css.actions}>
-          <Button variant="outline" size="sm" disabled={!canDiagnose} onClick={() => { void runDiagnostics() }}>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={!canDiagnose}
+            title={!canDiagnose && !diagnosing ? t('ocrDiagnoseDisabledHint') : undefined}
+            onClick={() => { void runDiagnostics() }}
+          >
             {t(diagnosing ? 'ocrDiagnosingButton' : 'ocrDiagnoseButton')}
           </Button>
         </div>
@@ -262,7 +291,7 @@ export function KnowledgeOcrSettings({
   )
 
   return (
-    <section className={css.card} aria-label={t('ocrSettingsTitle')}>
+    <section ref={sectionRef} className={css.card} aria-label={t('ocrSettingsTitle')}>
       <div className={css.cardHeader}>
         <h3>{t('ocrSettingsTitle')}</h3>
         {state.available && (

@@ -3,9 +3,11 @@ import type { KnowledgeSearchResponse } from '@deepseek-ai/dsh-avenlo-knowledge/
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { KnowledgeEntry } from '../src/client/KnowledgeEntry.tsx'
 import { KnowledgeIndexSearch } from '../src/client/KnowledgeIndexSearch.tsx'
 import { en, zh } from '../src/client/locales.ts'
 import {
+  describeRelevanceScore,
   extractSearchHighlightTokens,
   formatRelevanceBadge,
   formatSearchHitCitation,
@@ -247,9 +249,16 @@ describe('KnowledgeIndexSearch Search Pro UI', () => {
     expect(items[1]!.querySelector('p')?.textContent).toBe('防御 <script>alert(1)</script> 对 TCP 服务的注入攻击。')
     expect(Array.from(items[1]!.querySelectorAll('mark')).map(el => el.textContent)).toEqual(['TCP'])
 
-    // 2. Relevance badges on finite non-negative scores only
-    expect(items[0]!.querySelector('[data-avenlo-kb-score]')?.textContent).toBe('86%')
-    expect(items[1]!.querySelector('[data-avenlo-kb-score]')?.textContent).toBe('2.45')
+    // 2. Relevance badges distinguish [0, 1] ratio ("匹配度 XX%") from >1 raw scores ("相关分 X.XX")
+    expect(describeRelevanceScore(0.86)).toEqual({ kind: 'ratio', value: '86%' })
+    expect(describeRelevanceScore(2.45)).toEqual({ kind: 'score', value: '2.45' })
+    expect(describeRelevanceScore(undefined)).toBeNull()
+    const firstBadge = items[0]!.querySelector('[data-avenlo-kb-score]')
+    const secondBadge = items[1]!.querySelector('[data-avenlo-kb-score]')
+    expect(firstBadge?.textContent).toBe('匹配度 86%')
+    expect(firstBadge?.getAttribute('data-score-kind')).toBe('ratio')
+    expect(secondBadge?.textContent).toBe('相关分 2.45')
+    expect(secondBadge?.getAttribute('data-score-kind')).toBe('score')
     expect(items[2]!.querySelector('[data-avenlo-kb-score]')).toBeNull()
 
     // 3. Copy citation button copies formatted citation block and shows transient "已复制" badge
@@ -337,5 +346,210 @@ describe('KnowledgeIndexSearch Search Pro UI', () => {
     const reorderedPills = Array.from(container.querySelectorAll<HTMLButtonElement>('[data-avenlo-kb-recent-query]'))
     expect(reorderedPills.map(pill => pill.textContent)).toEqual(['TCP', '注意力机制', 'RAGFlow', '向量索引', '梯度下降'])
     expect(Array.from(container.querySelectorAll('ol li mark')).map(el => el.textContent)).toEqual(['TCP'])
+  })
+
+  it('provides inline excerpt preview drawer with Ask and Take-Note actions for non-PDF hits', async () => {
+    const onAskCurrentPage = vi.fn(async (_draft: string) => {})
+    const search = vi.fn(async (): Promise<KnowledgeSearchResponse> => ({
+      workspaceRoot: '/repo/demo',
+      autoSynced: false,
+      totalHits: 2,
+      hits: [
+        {
+          path: 'src/scheduler.ts',
+          format: 'text',
+          startLine: 12,
+          endLine: 20,
+          score: 0.91,
+          snippet: 'export function scheduleRetry(ms: number) {\n  return Math.min(ms * 2, 15000)\n}',
+        },
+        {
+          path: 'docs/paper.pdf',
+          format: 'pdf',
+          page: 3,
+          score: 0.85,
+          snippet: 'PDF 原文摘录',
+        },
+      ],
+    }))
+
+    root = createRoot(container)
+    await act(async () => {
+      root!.render(
+        <KnowledgeIndexSearch
+          targetId="ws-preview"
+          sessionId="sess-kb-preview"
+          search={search}
+          onAskCurrentPage={onAskCurrentPage}
+          t={formatZh}
+        />,
+      )
+    })
+
+    const input = container.querySelector<HTMLInputElement>('input[type="search"]')!
+    await act(async () => { setInputValue(input, 'scheduleRetry') })
+    await act(async () => {
+      input.form?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    })
+
+    const items = Array.from(container.querySelectorAll('ol li'))
+    expect(items).toHaveLength(2)
+
+    // Non-PDF hit gets Preview Excerpt button; PDF hit uses KnowledgeCitations instead
+    const previewToggle = items[0]!.querySelector<HTMLButtonElement>('[data-avenlo-kb-preview-toggle]')
+    expect(previewToggle).not.toBeNull()
+    expect(previewToggle?.textContent).toBe(zh.searchPreviewExcerpt)
+    expect(items[1]!.querySelector('[data-avenlo-kb-preview-toggle]')).toBeNull()
+
+    // Expand inline preview drawer -> renders code block with highlight + Ask & Note buttons
+    await act(async () => { previewToggle!.click() })
+    expect(previewToggle?.textContent).toBe(zh.searchHideExcerpt)
+    const drawer = items[0]!.querySelector('[data-avenlo-kb-preview-drawer]')
+    expect(drawer).not.toBeNull()
+    expect(drawer?.querySelector('pre code')?.textContent).toContain('scheduleRetry')
+
+    const askBtn = drawer!.querySelector<HTMLButtonElement>('[data-avenlo-kb-ask-hit]')!
+    await act(async () => {
+      askBtn.click()
+      await Promise.resolve()
+    })
+    expect(onAskCurrentPage).toHaveBeenCalledTimes(1)
+    expect(onAskCurrentPage.mock.calls[0]?.[0]).toContain('src/scheduler.ts')
+    expect(onAskCurrentPage.mock.calls[0]?.[0]).toContain('scheduleRetry')
+
+    const noteBtn = drawer!.querySelector<HTMLButtonElement>('[data-avenlo-kb-note-hit]')!
+    await act(async () => {
+      noteBtn.click()
+      await Promise.resolve()
+    })
+    expect(onAskCurrentPage).toHaveBeenCalledTimes(2)
+    expect(onAskCurrentPage.mock.calls[1]?.[0]).toContain('笔记')
+  })
+
+  it('surfaces Manage Settings, inline New Library creation, and retrieval/OCR readiness pills in KnowledgeEntry popover', async () => {
+    const openSettings = vi.fn()
+    const createLibrary = vi.fn(async (name: string) => ({
+      id: '11111111-1111-4111-8111-111111111111',
+      name,
+      fileCount: 0,
+      indexedFileCount: 0,
+      totalChunks: 0,
+      lastSyncedAt: null,
+      attachedWorkspaceIds: [],
+    }))
+    const status = vi.fn(async () => ({
+      raglite: true as const,
+      workspaceRoot: '',
+      workspaceHash: 'global',
+      indexedFileCount: 2,
+      ocrRequiredFiles: [],
+      errorFiles: [],
+      skippedLargeFiles: 0,
+      totalChunks: 8,
+      lastSyncedAt: '2026-01-01T00:00:00.000Z',
+      libraries: [],
+    }))
+    const field = (value: string) => ({
+      value,
+      text: value,
+      saved: value,
+      inherited: undefined,
+      source: 'user' as const,
+      overridden: false,
+      dirty: false,
+      invalid: false,
+    })
+    const embeddingSnapshot = {
+      available: true,
+      writable: true,
+      dirty: false,
+      invalid: false,
+      saving: false,
+      failed: false,
+      endpoint: field('http://127.0.0.1:11434/v1/embeddings'),
+      model: field('bge-m3'),
+      incomplete: false,
+      configured: true,
+      showLocal: true,
+      mode: 'local',
+      savedMode: 'local',
+      region: 'beijing',
+      bailianModel: 'text-embedding-v4',
+      workspaceIds: [],
+    }
+    const embeddingSettings = {
+      getSnapshot: () => embeddingSnapshot,
+      subscribe: () => () => {},
+    }
+    const localPdfOcrStatus = vi.fn(async () => ({
+      source: 'bundled' as const,
+      bundledAvailable: true,
+    }))
+
+    root = createRoot(container)
+    await act(async () => {
+      root!.render(
+        <KnowledgeEntry
+          sessionId={'sess-entry-1' as never}
+          useSession={select => select({ subagent: null, blank: false } as never)}
+          useSessions={select => select({ byId: {} } as never)}
+          useWorkspaces={select => select({ items: [] } as never)}
+          status={status}
+          sync={vi.fn(async () => ({
+            workspaceRoot: '',
+            workspaceHash: 'global',
+            added: [],
+            updated: [],
+            removed: [],
+            unchangedCount: 0,
+            ocrRequired: [],
+            errors: [],
+            skippedLargeFiles: 0,
+            indexedFileCount: 2,
+            totalChunks: 8,
+            syncedAt: '2026-01-01T00:00:00.000Z',
+          }))}
+          openSettings={openSettings}
+          embeddingSettings={embeddingSettings}
+          localPdfOcrStatus={localPdfOcrStatus}
+          libraries={{
+            workspaceLibraries: vi.fn(async () => ({ workspaceId: 'ws', attachedLibraryIds: [], defaultLibraryId: null, libraries: [] })),
+            setWorkspaceLibraries: vi.fn(async () => ({ workspaceId: 'ws', attachedLibraryIds: [], defaultLibraryId: null, libraries: [] })),
+            createLibrary,
+          }}
+          t={formatZh}
+        />,
+      )
+      await Promise.resolve()
+    })
+
+    const trigger = container.querySelector<HTMLButtonElement>('button')!
+    await act(async () => {
+      trigger.click()
+      await Promise.resolve()
+    })
+
+    // Retrieval & OCR readiness pills clearly shown on first open
+    const readiness = document.body.querySelector('[data-avenlo-kb-readiness]')
+    expect(readiness?.textContent).toContain(zh.readinessSemanticLocal)
+    expect(readiness?.textContent).toContain(zh.readinessOcrBundled)
+
+    // Inline create library workflow
+    const createToggle = document.body.querySelector<HTMLButtonElement>('[data-avenlo-kb-quick-create-toggle]')!
+    await act(async () => { createToggle.click() })
+    const nameInput = document.body.querySelector<HTMLInputElement>('input[aria-label="' + zh.quickCreateLibraryPlaceholder + '"]')!
+    await act(async () => { setInputValue(nameInput, '操作系统课件') })
+    const submitBtn = document.body.querySelector<HTMLButtonElement>('[data-avenlo-kb-quick-create-submit]')!
+    await act(async () => {
+      submitBtn.click()
+      await Promise.resolve()
+    })
+    expect(createLibrary).toHaveBeenCalledWith('操作系统课件', expect.any(AbortSignal))
+
+    // Manage settings shortcut opens Knowledge Base settings and closes popover
+    const settingsBtn = document.body.querySelector<HTMLButtonElement>('[data-avenlo-kb-open-settings]')!
+    await act(async () => { settingsBtn.click() })
+    expect(openSettings).toHaveBeenCalledTimes(1)
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull()
   })
 })

@@ -39,11 +39,18 @@ export function CompanionPage({
   consolidateNow,
   getCueStatus,
   getPetDigest,
+  getDailyBriefing,
   requestReview,
   verifyLedger,
+  inspectHealth,
+  runDreamHygiene,
   promoteToGlobal,
   reverifyRecord,
+  listDueStudyReviews,
   recordStudyReview,
+  listPendingSuggestions,
+  settlePendingSuggestions,
+  dismissPendingSuggestions,
   rollbackCausalClosure,
   scanLocalCardEdits,
   commitLocalCardEdits,
@@ -72,7 +79,7 @@ export function CompanionPage({
       .map((row) => {
         const title = typeof row.displayTitle === 'string' ? row.displayTitle.trim() : ''
         const live = (row.retainedBy.mainView ?? 0) > 0
-        return { id: row.id, label: title.length > 0 ? `${title} (${row.id})` : row.id, live }
+        return { id: row.id, label: title.length > 0 ? title : row.id, live }
       })
   ), [sessionsById])
   const actionWorkspaceId = useWorkspaces((list) => {
@@ -131,7 +138,8 @@ export function CompanionPage({
     ...(consolidateNow === undefined ? {} : { consolidateNow }),
     ...(getCueStatus === undefined ? {} : { getCueStatus }),
     ...(getPetDigest === undefined ? {} : { getPetDigest }),
-  }), [getLifeHeroSnapshot, getProactiveBudget, setProactiveBudget, consolidateNow, getCueStatus, getPetDigest])
+    ...(getDailyBriefing === undefined ? {} : { getDailyBriefing }),
+  }), [getLifeHeroSnapshot, getProactiveBudget, setProactiveBudget, consolidateNow, getCueStatus, getPetDigest, getDailyBriefing])
   return <div className={css.pageHost}><main className={css.pageBody}>
     <MemoryEntry t={t} useResource={useResource} view="owner" presentation="page"
       {...Object.keys(heroActions).length === 0 ? {} : { heroActions }}
@@ -151,9 +159,15 @@ export function CompanionPage({
       {...actionWorkspaceId === undefined ? {} : { actionWorkspaceId }}
       {...actionSessionId === undefined || requestReview === undefined ? {} : { requestReview }}
       {...verifyLedger === undefined ? {} : { verifyLedger }}
+      {...inspectHealth === undefined ? {} : { inspectHealth }}
+      {...runDreamHygiene === undefined ? {} : { runDreamHygiene }}
       {...promoteToGlobal === undefined ? {} : { promoteToGlobal }}
       {...reverifyRecord === undefined ? {} : { reverifyRecord }}
+      {...listDueStudyReviews === undefined ? {} : { listDueStudyReviews }}
       {...recordStudyReview === undefined ? {} : { recordStudyReview }}
+      {...listPendingSuggestions === undefined ? {} : { listPendingSuggestions }}
+      {...settlePendingSuggestions === undefined ? {} : { settlePendingSuggestions }}
+      {...dismissPendingSuggestions === undefined ? {} : { dismissPendingSuggestions }}
       {...rollbackCausalClosure === undefined ? {} : { rollbackCausalClosure }}
       {...scanLocalCardEdits === undefined ? {} : { scanLocalCardEdits }}
       {...commitLocalCardEdits === undefined ? {} : { commitLocalCardEdits }}

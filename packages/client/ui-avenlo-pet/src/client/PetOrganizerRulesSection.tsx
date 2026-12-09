@@ -417,6 +417,7 @@ export function PetOrganizerRulesSection({
             size="sm"
             variant="outline"
             disabled={!ready || excludeInput.trim().length === 0}
+            title={excludeInput.trim().length === 0 ? t('disabledHintEnterContentToAdd') : undefined}
             onClick={handleAddExclude}
           >
             {t('organizerRuleAdd')}
@@ -478,6 +479,7 @@ export function PetOrganizerRulesSection({
             size="sm"
             variant="outline"
             disabled={!ready || extInput.trim().length === 0 || extCategoryInput.trim().length === 0}
+            title={(extInput.trim().length === 0 || extCategoryInput.trim().length === 0) ? t('disabledHintEnterContentToAdd') : undefined}
             onClick={handleAddExtension}
           >
             {t('organizerRuleAdd')}
@@ -542,6 +544,7 @@ export function PetOrganizerRulesSection({
             size="sm"
             variant="outline"
             disabled={!ready || keywordInput.trim().length === 0 || keywordCategoryInput.trim().length === 0}
+            title={(keywordInput.trim().length === 0 || keywordCategoryInput.trim().length === 0) ? t('disabledHintEnterContentToAdd') : undefined}
             onClick={handleAddKeyword}
           >
             {t('organizerRuleAdd')}
@@ -582,6 +585,7 @@ export function PetOrganizerRulesSection({
           size="sm"
           variant="primary"
           disabled={!ready || !isDirty}
+          title={!isDirty ? t('disabledHintModifyRulesToSave') : undefined}
           onClick={() => { void handleSaveRules() }}
         >
           {t('organizerRulesSave')}
@@ -637,6 +641,13 @@ export function PetOrganizerRulesSection({
             size="sm"
             variant="outline"
             disabled={!ready || previewBusy || previewOrganizeFiles === undefined || parsedPreviewPaths.length === 0}
+            title={
+              previewOrganizeFiles === undefined
+                ? t('disabledHintDesktopOnly')
+                : parsedPreviewPaths.length === 0
+                  ? t('disabledHintEnterPathsToPreview')
+                  : undefined
+            }
             onClick={() => { void handlePreview() }}
           >
             {t(previewBusy ? 'organizerPreviewRunning' : 'organizerPreviewRun')}

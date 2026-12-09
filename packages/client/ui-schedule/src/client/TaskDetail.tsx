@@ -6,13 +6,13 @@ import clsx from 'clsx'
 import {
   Button, IconChevronDownOutlineRegular, IconChevronRightOutlineRegular, IconChevronUpOutlineRegular,
   IconClockOutlineRegular, IconCloseOutlineRegular,
-  IconEllipsisOutlineRegular, IconTrashOutlineRegular, Modal, Pill, ReferenceIconRegular, Tooltip,
+  IconEllipsisOutlineRegular, IconTrashOutlineRegular, IconTriangleRightFillRegular, Modal, Pill, ReferenceIconRegular, Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { RemoteResult } from '@deepseek-ai/dsh-api-remotes/client'
 import type {
-  ScheduleCatalogEntry, ScheduleId, ScheduleRecord, ScheduleTimingChange, ScheduleUpdateContent,
-  ScheduleUpdateRequest, ScheduleUpdateResult,
+  ScheduleCatalogEntry, ScheduleId, ScheduleRecord, ScheduleRunNowResult, ScheduleStatusChangeResult,
+  ScheduleTimingChange, ScheduleUpdateContent, ScheduleUpdateRequest, ScheduleUpdateResult,
 } from '@deepseek-ai/dsh-schedule/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { CatalogFeedback } from './CatalogFeedback.tsx'
@@ -176,6 +176,17 @@ export interface TaskDetailInjected extends DeliveryHistoryInjected, TaskTimingI
    * @param id - Session bound to the shown task.
    */
   readonly onOpenSession: (id: SessionId) => void
+  /**
+   * Pause an active task or resume a paused task without deleting its rule.
+   * @param task - Retained task whose active state is toggling.
+   * @param nextActive - Desired active state (`true` to resume, `false` to pause).
+   */
+  readonly onToggleStatus?: (task: ScheduleCatalogEntry, nextActive: boolean) => Promise<RemoteResult<ScheduleStatusChangeResult>>
+  /**
+   * Trigger one immediate test run of the task into its bound Session.
+   * @param task - Retained task to test-run once.
+   */
+  readonly onRunNow?: (task: ScheduleCatalogEntry) => Promise<RemoteResult<ScheduleRunNowResult>>
 }
 
 /** One task's detail, as the Tasks page and the task tab both compose it. */
@@ -289,7 +300,8 @@ export function useTaskDetail(
  * @returns the detail region, its deletion confirmation dialog, and the linked Session entry.
  */
 export function TaskDetail({
-  task, authoritative, id, status, deleting, onDelete, onRetry, onUpdateTiming, loadHistory, onOpenSession,
+  task, authoritative, id, status, deleting, onDelete, onRetry, onUpdateTiming, onToggleStatus, onRunNow,
+  loadHistory, onOpenSession,
   onEditState, tab, onTabChange, confirmId, onConfirm, onDeleted, onClose, withinSession, useSessions, useWorkspaces, t,
 }: TaskDetailProps): ReactNode {
   const sessions = useSessions(snapshot => snapshot)
@@ -373,6 +385,9 @@ export function TaskDetail({
     setIntervalUnit(preferredIntervalUnit(edit.shown.draft.seconds))
   }, [edit.shown.kind, edit.shown.draft.seconds])
   const [pending, setPending] = useState(false)
+  const [togglingStatus, setTogglingStatus] = useState(false)
+  const [runningNow, setRunningNow] = useState(false)
+  const [actionFeedback, setActionFeedback] = useState<{ readonly kind: 'ok' | 'error'; readonly key: TaskManagerKey } | null>(null)
   const [failure, setFailure] = useState<TaskManagerKey>()
   // A locally refused save re-reads the draft on every render, so its message
   // leaves the hint slot as soon as edits remove the cause and the descriptive
@@ -466,6 +481,9 @@ export function TaskDetail({
     setEdit(initialRuleEdit(task))
     setIntervalUnit(preferredIntervalUnit(storedValues.draft.seconds))
     setPending(false)
+    setTogglingStatus(false)
+    setRunningNow(false)
+    setActionFeedback(null)
     setFailure(undefined)
     setDeletionConfirmed(false)
   } else if (edit.propKey !== propKey) {
@@ -691,6 +709,66 @@ export function TaskDetail({
     void onDelete(task.id)
   }
 
+  const canToggleStatus = onToggleStatus !== undefined && (task.status === 'active' || task.paused === true)
+  const handleToggleStatus = async (): Promise<void> => {
+    if (!canToggleStatus || busy || pending || togglingStatus || !authoritative) return
+    const submitted = taskIdentity
+    const nextActive = task.status !== 'active'
+    setTogglingStatus(true)
+    setActionFeedback(null)
+    try {
+      const result = await onToggleStatus(task, nextActive)
+      if (!mounted.current || identityRef.current !== submitted) return
+      setTogglingStatus(false)
+      if (!result.ok) {
+        setActionFeedback({ kind: 'error', key: 'action.toggle.failed' })
+        return
+      }
+      if (!result.value.updated) {
+        const key: TaskManagerKey = result.value.code === 'not_future'
+          ? 'action.toggle.notFuture'
+          : result.value.code === 'subagent_session'
+            ? 'timing.subagentSession'
+            : 'action.toggle.failed'
+        setActionFeedback({ kind: 'error', key })
+      }
+    } catch {
+      if (!mounted.current || identityRef.current !== submitted) return
+      setTogglingStatus(false)
+      setActionFeedback({ kind: 'error', key: 'action.toggle.failed' })
+    }
+  }
+
+  const handleRunNow = async (): Promise<void> => {
+    if (onRunNow === undefined || busy || runningNow || !authoritative) return
+    const submitted = taskIdentity
+    setRunningNow(true)
+    setActionFeedback(null)
+    try {
+      const result = await onRunNow(task)
+      if (!mounted.current || identityRef.current !== submitted) return
+      setRunningNow(false)
+      if (!result.ok) {
+        setActionFeedback({ kind: 'error', key: 'action.runNow.failed' })
+        return
+      }
+      if (!result.value.ran) {
+        const key: TaskManagerKey = result.value.code === 'session_unavailable'
+          ? 'action.runNow.sessionUnavailable'
+          : result.value.code === 'subagent_session'
+            ? 'timing.subagentSession'
+            : 'action.runNow.failed'
+        setActionFeedback({ kind: 'error', key })
+        return
+      }
+      setActionFeedback({ kind: 'ok', key: 'action.runNow.done' })
+    } catch {
+      if (!mounted.current || identityRef.current !== submitted) return
+      setRunningNow(false)
+      setActionFeedback({ kind: 'error', key: 'action.runNow.failed' })
+    }
+  }
+
   return <>
     <aside ref={panelRef} className={css.detail} id={id} tabIndex={-1} aria-label={t('detail.label')}>
       <div className={css.detailTabsBar}>
@@ -824,19 +902,63 @@ export function TaskDetail({
               onChange={(event) => { editContent({ title: event.target.value }) }}
             />}
         </header>}
-        {tab === 'rule' && !deleted && <div className={css.nextRun}>
-          {task.status === 'active'
-            ? <p>
-              {t('detail.nextRun')}{' '}
-              <time dateTime={task.scheduledAt}>{nextRun.absolute}</time>
-              {' '}
-              {/* The relative distance stays beside the absolute stamp: the card
-                  has always shown the countdown, and the document asks for the
-                  local stamp as well. */}
-              <span className={css.nextRunRelative}>{nextRun.relative}</span>
-            </p>
-            : <p>{t('status.inactive')}</p>}
+        {tab === 'rule' && !deleted && <div className={css.nextRunRow}>
+          <div className={css.nextRun}>
+            {task.status === 'active'
+              ? <p>
+                {t('detail.nextRun')}{' '}
+                <time dateTime={task.scheduledAt}>{nextRun.absolute}</time>
+                {' '}
+                {/* The relative distance stays beside the absolute stamp: the card
+                    has always shown the countdown, and the document asks for the
+                    local stamp as well. */}
+                <span className={css.nextRunRelative}>{nextRun.relative}</span>
+              </p>
+              : <p>{t(task.paused === true ? 'status.paused' : 'status.inactive')}</p>}
+          </div>
+          {(onToggleStatus !== undefined || onRunNow !== undefined) && (
+            <div className={css.detailControls}>
+              {onToggleStatus !== undefined && (
+                <label className={css.statusSwitchWrap}>
+                  <button
+                    type="button"
+                    role="switch"
+                    className={clsx(css.statusSwitch, task.status === 'active' && css.statusSwitchOn)}
+                    aria-checked={task.status === 'active'}
+                    aria-label={t(task.status === 'active' ? 'action.pause' : 'action.resume')}
+                    disabled={busy || pending || togglingStatus || !authoritative || !canToggleStatus}
+                    onClick={() => { void handleToggleStatus() }}
+                  >
+                    <span className={css.statusSwitchThumb} aria-hidden="true" />
+                  </button>
+                  <span className={css.statusSwitchText}>
+                    {t(task.status === 'active' ? 'status.active' : task.paused === true ? 'status.paused' : 'status.inactive')}
+                  </span>
+                </label>
+              )}
+              {onRunNow !== undefined && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className={css.runNowButton}
+                  icon={<IconTriangleRightFillRegular size={11} />}
+                  disabled={busy || runningNow || !authoritative}
+                  onClick={() => { void handleRunNow() }}
+                >
+                  {t(runningNow ? 'action.runningNow' : 'action.runNow')}
+                </Button>
+              )}
+            </div>
+          )}
         </div>}
+        {tab === 'rule' && !deleted && actionFeedback !== null && (
+          <p
+            className={actionFeedback.kind === 'error' ? css.actionFeedbackError : css.actionFeedbackOk}
+            role={actionFeedback.kind === 'error' ? 'alert' : 'status'}
+          >
+            {t(actionFeedback.key)}
+          </p>
+        )}
         <div role="tabpanel" id={`${id}-rule-panel`} aria-labelledby={`${id}-rule-tab`}
           hidden={tab !== 'rule' || deleted} tabIndex={0}>
           {!deleted && <>
@@ -911,7 +1033,7 @@ export function TaskDetail({
       onClose={closeConfirmation}
       footer={confirming && <div ref={footerRef} className={css.confirmActions}>
         <Button variant="outline" onClick={closeConfirmation}>{t('delete.cancel')}</Button>
-        <Button className={css.deleteButton} disabled={busy} onClick={confirmDelete}>
+        <Button variant="primary" className={css.deleteButton} disabled={busy} onClick={confirmDelete}>
           {t('delete.confirm')}
         </Button>
       </div>}

@@ -450,8 +450,26 @@ export function createBrowserPetCarrier(): BrowserPetCarrier | undefined {
     emitWithOwner(slot, { type: 'feeding', generation: slot.generation, treat })
   }
 
-  const playRandomAction = (slot: PetSlot): void => {
-    if (!slot.visible || slot.sleeping || slot.active === undefined) return
+  const playNamedAction = (slot: PetSlot, actionName: string): boolean => {
+    if (!slot.visible || slot.sleeping || slot.active === undefined) return false
+    const match = slot.active.catalog.actions.find(action => action.name === actionName)
+    if (match === undefined || !slot.active.assets.has(match.name)) return false
+    cancelActiveHostCommand(slot)
+    clearIdleLoop(slot)
+    if (match.role === 'idle') {
+      playBaseLoop(slot)
+      motion.armIdleLoop(slot)
+      return true
+    }
+    slot.recentActionNames.push(match.name)
+    if (slot.recentActionNames.length > 6) slot.recentActionNames.shift()
+    slot.bubbleCtrl.showIfUnlocked(slot.reactions.describeActionLine(match.name), 3000, 'action')
+    playClip(slot, match.name, false, () => { playBaseLoop(slot); motion.armIdleLoop(slot) })
+    return true
+  }
+
+  const playRandomAction = (slot: PetSlot): string | undefined => {
+    if (!slot.visible || slot.sleeping || slot.active === undefined) return undefined
     const actions = slot.active.catalog.actions
     const stationary = actions.filter(
       action => action.role === 'action'
@@ -465,27 +483,29 @@ export function createBrowserPetCarrier(): BrowserPetCarrier | undefined {
     const candidates = mirrorSafe.length > 0 ? mirrorSafe : stationary
     if (candidates.length === 0) {
       const names = slot.active.actionNames
-      if (names.length === 0) return
+      if (names.length === 0) return undefined
       const fallbackName = names[Math.floor(Math.random() * names.length)]
       if (fallbackName !== undefined) {
         cancelActiveHostCommand(slot)
         clearIdleLoop(slot)
         slot.bubbleCtrl.showIfUnlocked(slot.reactions.describeActionLine(fallbackName), 3000, 'action')
         playClip(slot, fallbackName, false, () => { playBaseLoop(slot); motion.armIdleLoop(slot) })
+        return fallbackName
       }
-      return
+      return undefined
     }
     const recent = new Set(slot.recentActionNames)
     const filtered = candidates.filter(action => !recent.has(action.name))
     const pool = filtered.length > 0 ? filtered : candidates
     const picked = pool[Math.floor(Math.random() * pool.length)]
-    if (picked === undefined) return
+    if (picked === undefined) return undefined
     slot.recentActionNames.push(picked.name)
     if (slot.recentActionNames.length > 6) slot.recentActionNames.shift()
     cancelActiveHostCommand(slot)
     clearIdleLoop(slot)
     slot.bubbleCtrl.showIfUnlocked(slot.reactions.describeActionLine(picked.name), 3000, 'action')
     playClip(slot, picked.name, false, () => { playBaseLoop(slot); motion.armIdleLoop(slot) })
+    return picked.name
   }
 
   const resolveExistingSlot = (
@@ -573,7 +593,12 @@ export function createBrowserPetCarrier(): BrowserPetCarrier | undefined {
 
     const size = clampWebSize(220)
     const initialHome = { ...DEFAULT_HOME }
-    const initialBounds = computeAnchorBounds(size, initialHome, layout.getRightbarAvoidanceWidth())
+    const initialBounds = computeAnchorBounds(
+      size,
+      initialHome,
+      layout.getRightbarAvoidanceWidth(),
+      layout.getLeftSidebarAvoidanceWidth(),
+    )
 
     const state: PetSlotState = {
       petId,
@@ -684,7 +709,8 @@ export function createBrowserPetCarrier(): BrowserPetCarrier | undefined {
       emitWithOwner: (event) => { emitWithOwner(state, event) },
       toggleSleep: () => { toggleSleep(slot) },
       feedTreat: (treat) => { feedTreat(slot, treat) },
-      playRandomAction: () => { playRandomAction(slot) },
+      playRandomAction: () => playRandomAction(slot),
+      playNamedAction: (actionName) => playNamedAction(slot, actionName),
       resetPosition: () => {
         stopActiveMotion(slot, true)
         state.userDragged = false
@@ -733,7 +759,7 @@ export function createBrowserPetCarrier(): BrowserPetCarrier | undefined {
 
     panelCtrl.bindSurfaceEvents([stage, hitbox], stage)
 
-    root.append(bubbleCtrl.element, stage, panelCtrl.dock, panelCtrl.callBar, panelCtrl.chatBar, panelCtrl.menu)
+    root.append(bubbleCtrl.element, stage, panelCtrl.dock, panelCtrl.callBar, panelCtrl.chatBar, panelCtrl.menu, panelCtrl.actionPicker)
     if (panicHidden) root.dataset.panicHidden = 'true'
     const savedPos = readSavedDraggedPosition(petId)
     if (savedPos !== undefined) {

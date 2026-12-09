@@ -32,8 +32,16 @@
 .reviewLink { display: inline-flex; align-items: center; gap: 4px; padding: 0; border: 0; background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; cursor: pointer; }
 .reviewLink:hover { color: var(--dsw-alias-label-primary); }
 .reviewLink:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 3px; }
-.preview { position: relative; height: 100%; overflow: auto; padding: 20px 24px 40px; box-sizing: border-box; }
+.previewShell { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.preview { position: relative; flex: 1; min-height: 0; overflow: auto; padding: 20px 24px 40px; box-sizing: border-box; }
 .document { color: var(--dsw-alias-label-primary); font-size: 14px; line-height: 1.75; overflow-wrap: anywhere; }
+.feedbackBar { flex: none; display: flex; flex-direction: column; gap: 6px; padding: 10px 16px 12px; border-top: 0.5px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-base); }
+.feedbackRow { display: flex; align-items: center; gap: 8px; }
+.feedbackInput { flex: 1; min-width: 0; box-sizing: border-box; height: 32px; padding: 0 10px; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font: inherit; font-size: 13px; line-height: 20px; }
+.feedbackInput::placeholder { color: var(--dsw-alias-label-tertiary); }
+.feedbackInput:focus-visible { border-color: var(--dsw-alias-state-business-primary); outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: -1px; }
+.feedbackSent { color: var(--dsw-alias-state-success-primary); font-size: 12px; line-height: 18px; }
+.feedbackError { color: var(--dsw-alias-state-error-primary); font-size: 12px; line-height: 18px; }
 .message { padding: 24px; color: var(--dsw-alias-label-secondary); font-size: 14px; }
 .titleIcon { flex: none; }
-@media (max-width: 767px) { .preview { padding: 16px 18px 32px; } }
+@media (max-width: 767px) { .preview { padding: 16px 18px 32px; } .feedbackBar { padding: 10px 12px 12px; } }

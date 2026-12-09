@@ -15,21 +15,27 @@
 
 .markdown h1 {
   font: var(--dsw-font-markdown-h1);
+  letter-spacing: var(--dsw-tracking-display, -0.025em);
+  text-wrap: balance;
   margin: 32px 0 16px;
 }
 
 .markdown h2 {
   font: var(--dsw-font-markdown-h2);
+  letter-spacing: var(--dsw-tracking-heading, -0.015em);
+  text-wrap: balance;
   margin: 32px 0 16px;
 }
 
 .markdown h3 {
   font: var(--dsw-font-markdown-h3);
+  letter-spacing: var(--dsw-tracking-heading, -0.015em);
   margin: 32px 0 16px;
 }
 
 .markdown h4 {
   font: var(--dsw-font-markdown-h4);
+  letter-spacing: var(--dsw-tracking-ui, -0.006em);
   margin: 16px 0;
 }
 
@@ -149,9 +155,10 @@
 }
 
 .markdown blockquote {
-  border-left: 2px solid var(--dsw-alias-label-caption);
+  border-left: 2px solid var(--dsw-alias-label-dimmed);
   margin: 16px 0 0;
   padding-left: 14px;
+  color: var(--dsw-alias-label-secondary);
 }
 
 .markdown pre {

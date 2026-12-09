@@ -588,7 +588,9 @@ describe('Wave 3A Graph Workbench UX and Client Integration', () => {
     expect(protectPractice).toHaveBeenCalledWith(sid, ['src/auth/jwt.ts'], ['tests/auth/jwt.spec.ts'], expect.any(AbortSignal))
     expect(drafts).toHaveLength(3)
     expect(drafts[2]).toContain('avenlo_explain_widget')
-    expect(drafts[2]).toContain('TODO(human)')
+    expect(drafts[2]).toContain('练习模式')
+    expect(drafts[2]).not.toContain('TODO(human)')
+    expect(drafts[2]).not.toContain('防代写')
     expect(drafts[2]).toContain('src/auth/jwt.ts')
     expect(drafts[2]).toContain('实现签名过期检查')
 
@@ -775,11 +777,18 @@ describe('Wave 3A Graph Workbench UX and Client Integration', () => {
       )
     })
 
+    // More menu no longer duplicates layout or export-SVG entries; auto-layout lives in the top toolbar
     act(() => { container.querySelector<HTMLButtonElement>(`button[aria-label="${zh.moreActions}"]`)?.click() })
-    const autoLayoutBtn = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]')).find(
-      btn => btn.textContent === zh.autoLayout,
-    )
-    expect(autoLayoutBtn).toBeDefined()
+    const moreMenuLabels = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]'))
+      .map(btn => btn.textContent)
+    expect(moreMenuLabels).not.toContain(zh.autoLayout)
+    expect(moreMenuLabels).not.toContain(zh.layoutVertical)
+    expect(moreMenuLabels).not.toContain(zh.layoutHorizontal)
+    expect(moreMenuLabels).not.toContain(zh.exportSvg)
+    act(() => { container.querySelector<HTMLButtonElement>(`button[aria-label="${zh.moreActions}"]`)?.click() })
+
+    const autoLayoutBtn = container.querySelector<HTMLButtonElement>(`button[aria-label="${zh.autoLayout}"]`)
+    expect(autoLayoutBtn).not.toBeNull()
     act(() => { autoLayoutBtn?.click() })
 
     const laidOut = store.getState().nodes
@@ -1039,12 +1048,10 @@ describe('Wave 3A Graph Workbench UX and Client Integration', () => {
     expect(e1AfterAuto?.sourceHandle).toBe('bottom')
     expect(e1AfterAuto?.targetHandle).toBe('top')
 
-    // Switching to Horizontal LR layout via More menu clears vertical bottom/top dead handles; Vertical TB restores them
-    act(() => { container.querySelector<HTMLButtonElement>(`button[aria-label="${zh.moreActions}"]`)?.click() })
-    const horizontalBtn = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]')).find(
-      btn => btn.textContent === zh.layoutHorizontal,
-    )
-    expect(horizontalBtn).toBeDefined()
+    // Switching to Horizontal LR layout via Layout menu clears vertical bottom/top dead handles; Vertical TB restores them
+    act(() => { container.querySelector<HTMLButtonElement>(`button[aria-label="${zh.layoutDirectionMenu}"]`)?.click() })
+    const horizontalBtn = document.body.querySelector<HTMLButtonElement>('button[role="menuitem"][data-layout-direction="LR"]')
+    expect(horizontalBtn).not.toBeNull()
     act(() => { horizontalBtn?.click() })
     const lrNodes = store.getState().nodes
     const f1Lr = lrNodes.find(node => node.id === 'f1')!
@@ -1054,11 +1061,9 @@ describe('Wave 3A Graph Workbench UX and Client Integration', () => {
     expect(e1AfterLr?.sourceHandle).toBeUndefined()
     expect(e1AfterLr?.targetHandle).toBeUndefined()
 
-    act(() => { container.querySelector<HTMLButtonElement>(`button[aria-label="${zh.moreActions}"]`)?.click() })
-    const verticalBtn = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]')).find(
-      btn => btn.textContent === zh.layoutVertical,
-    )
-    expect(verticalBtn).toBeDefined()
+    act(() => { container.querySelector<HTMLButtonElement>(`button[aria-label="${zh.layoutDirectionMenu}"]`)?.click() })
+    const verticalBtn = document.body.querySelector<HTMLButtonElement>('button[role="menuitem"][data-layout-direction="TB"]')
+    expect(verticalBtn).not.toBeNull()
     act(() => { verticalBtn?.click() })
     const e1AfterTb = store.getState().edges.find(edge => edge.id === 'e1')
     expect(e1AfterTb?.sourceHandle).toBe('bottom')
@@ -1078,10 +1083,8 @@ describe('Wave 3A Graph Workbench UX and Client Integration', () => {
       ], { persist: false })
       store.setEdges([{ id: 'etall', source: 'tall-a', target: 'tall-b', type: 'smoothstep' }], { persist: false })
     })
-    act(() => { container.querySelector<HTMLButtonElement>(`button[aria-label="${zh.moreActions}"]`)?.click() })
-    const verticalForTall = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]')).find(
-      btn => btn.textContent === zh.layoutVertical,
-    )
+    act(() => { container.querySelector<HTMLButtonElement>(`button[aria-label="${zh.layoutDirectionMenu}"]`)?.click() })
+    const verticalForTall = document.body.querySelector<HTMLButtonElement>('button[role="menuitem"][data-layout-direction="TB"]')
     act(() => { verticalForTall?.click() })
     const tallNodes = store.getState().nodes
     const tallA = tallNodes.find(n => n.id === 'tall-a')!
@@ -1096,10 +1099,8 @@ describe('Wave 3A Graph Workbench UX and Client Integration', () => {
       ], { persist: false })
       store.setEdges([{ id: 'ezoom', source: 'zoom-a', target: 'zoom-b', type: 'smoothstep' }], { persist: false })
     })
-    act(() => { container.querySelector<HTMLButtonElement>(`button[aria-label="${zh.moreActions}"]`)?.click() })
-    const horizontalForZoom = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]')).find(
-      btn => btn.textContent === zh.layoutHorizontal,
-    )
+    act(() => { container.querySelector<HTMLButtonElement>(`button[aria-label="${zh.layoutDirectionMenu}"]`)?.click() })
+    const horizontalForZoom = document.body.querySelector<HTMLButtonElement>('button[role="menuitem"][data-layout-direction="LR"]')
     act(() => { horizontalForZoom?.click() })
     const zoomNodes = store.getState().nodes
     const zoomA = zoomNodes.find(n => n.id === 'zoom-a')!
@@ -1383,5 +1384,71 @@ describe('Wave 3A Graph Workbench UX and Client Integration', () => {
     } finally {
       resetPendingDistillContexts()
     }
+  })
+
+  it('uses 图谱 nav title, keeps starter graph clean, deduplicates fit/inspector buttons, and offers inline undo after delete', async () => {
+    const sid = 'wave3a-graph-p1-polish'
+    expect(zh.title).toBe('图谱')
+
+    await act(async () => {
+      root?.render(
+        <ReactFlowProvider>
+          <GraphCanvas
+            t={(key: GraphKey) => zh[key]}
+            sessionId={sid}
+            useSessions={select => select(emptySessionList)}
+            useWorkspaces={select => select(emptyWorkspaces)}
+          />
+        </ReactFlowProvider>,
+      )
+      await Promise.resolve()
+    })
+
+    // 1. Fresh untouched starter graph must not falsely show "已打开 · 有未保存修改"
+    const footer = container.querySelector('footer')
+    expect(footer?.textContent).not.toContain(zh.unsaved)
+    expect(footer?.textContent).not.toContain(zh.opened)
+
+    // 2. Fit-to-canvas button appears only once (in ZoomBar, not duplicated in top toolbar)
+    const fitButtons = container.querySelectorAll<HTMLButtonElement>(`button[aria-label="${zh.fit}"]`)
+    expect(fitButtons).toHaveLength(1)
+
+    // 3. Collapsed inspector renders a single clear expand button instead of 3 duplicate triggers
+    const store = getGraphSessionStore(sid, zh.fileName)
+    act(() => {
+      store.setNodes(items => items.map((node, idx) => ({ ...node, selected: idx === 0 })), { persist: false })
+    })
+    let inspector = container.querySelector<HTMLElement>('aside[data-collapsed]')
+    if (inspector === null) {
+      const collapseBtn = container.querySelector<HTMLButtonElement>(`aside button[aria-label="${zh.collapse}"]`)
+      expect(collapseBtn).not.toBeNull()
+      act(() => { collapseBtn?.click() })
+      inspector = container.querySelector<HTMLElement>('aside[data-collapsed]')
+    }
+    expect(inspector).not.toBeNull()
+    const collapsedButtons = inspector?.querySelectorAll<HTMLButtonElement>('button')
+    expect(collapsedButtons).toHaveLength(1)
+    expect(collapsedButtons?.[0]?.getAttribute('aria-label')).toBe(zh.expandInspector)
+    expect(collapsedButtons?.[0]?.getAttribute('title')).toBe(zh.expandInspector)
+
+    act(() => { collapsedButtons?.[0]?.click() })
+    expect(container.querySelector('aside[data-collapsed]')).toBeNull()
+
+    // 4. Deleting the selected node shows undo hint with clickable inline 撤销 action that restores it
+    const initialNodeCount = store.getState().nodes.length
+    act(() => { container.querySelector<HTMLButtonElement>(`button[aria-label="${zh.moreActions}"]`)?.click() })
+    const deleteMenuBtn = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]'))
+      .find(btn => btn.textContent === zh.delete)
+    expect(deleteMenuBtn).toBeDefined()
+    act(() => { deleteMenuBtn?.click() })
+    expect(store.getState().nodes).toHaveLength(initialNodeCount - 1)
+    expect(footer?.textContent).toContain(zh.deletedSingleNodeUndoHint.replace('{label}', '开始'))
+
+    const inlineUndoBtn = Array.from(footer?.querySelectorAll<HTMLButtonElement>('button') ?? [])
+      .find(btn => btn.textContent === zh.undo)
+    expect(inlineUndoBtn).toBeDefined()
+    act(() => { inlineUndoBtn?.click() })
+    expect(store.getState().nodes).toHaveLength(initialNodeCount)
+    expect(store.getState().dirty).toBe(false)
   })
 })

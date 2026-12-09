@@ -1,4 +1,5 @@
 /** Floating node property inspector sidebar and edge kind/label editor menu. */
+import { useEffect, useRef, useState } from 'react'
 import type * as React from 'react'
 import { EdgeKindMenu } from './EdgeKindMenu.tsx'
 import {
@@ -9,12 +10,25 @@ import {
   type AnyGraphNode,
   type EdgeKind,
   type GraphEdge,
+  type GraphSourceKind,
+  type GraphSourceRef,
   type NodeCertainty,
 } from './graph.ts'
 import type { GraphKey } from './locales.ts'
 import type { GraphSelectionRemote } from './selection-remote.ts'
 import { SequenceEditor } from './SequenceEditor.tsx'
 import css from './GraphTab.module.css'
+
+const SOURCE_COPY_RECEIPT_MS = 2000
+
+function sourceKindLabelKey(kind: GraphSourceKind): GraphKey {
+  switch (kind) {
+    case 'kb': return 'sourceKindKb'
+    case 'file': return 'sourceKindFile'
+    case 'url': return 'sourceKindUrl'
+    case 'session': return 'sourceKindSession'
+  }
+}
 
 /** Patch payload emitted when editing node fields inside {@link GraphInspector}. */
 export interface GraphInspectorNodePatch {
@@ -35,6 +49,7 @@ export interface GraphInspectorProps {
   readonly collapsed: boolean
   readonly labelInputRef: React.RefObject<HTMLInputElement>
   readonly selection?: GraphSelectionRemote | undefined
+  readonly sessionId?: string | undefined
   readonly workspaceFilePath?: string | undefined
   readonly onToggleCollapsed: (collapsed: boolean) => void
   readonly onResetEditHistory: () => void
@@ -44,6 +59,8 @@ export interface GraphInspectorProps {
   readonly onExpandSubgraphWithAi: (nodeId: string) => void
   readonly onCreateChildGraph: (nodeId: string) => void
   readonly onExplainInteractive: (nodeId: string) => void
+  readonly onAskAboutSource?: (nodeId: string, source: GraphSourceRef) => void
+  readonly onOpenKnowledgeSource?: (source: GraphSourceRef) => void
 }
 
 function InspectorChevron({ collapsed }: { collapsed: boolean }): React.JSX.Element {
@@ -73,10 +90,76 @@ function InspectorChevron({ collapsed }: { collapsed: boolean }): React.JSX.Elem
  */
 export function GraphInspector(props: GraphInspectorProps): React.JSX.Element {
   const {
-    t, fieldIdPrefix, selected, collapsed, labelInputRef, selection, workspaceFilePath,
+    t, fieldIdPrefix, selected, collapsed, labelInputRef, selection, sessionId, workspaceFilePath,
     onToggleCollapsed, onResetEditHistory, onBeginEdit, onUpdateSelected,
     onOpenLinkedGraph, onExpandSubgraphWithAi, onCreateChildGraph, onExplainInteractive,
+    onAskAboutSource, onOpenKnowledgeSource,
   } = props
+
+  const [expandedSourceKey, setExpandedSourceKey] = useState<string | null>(null)
+  const [copiedSourceKey, setCopiedSourceKey] = useState<string | null>(null)
+  const [copyFailedSourceKey, setCopyFailedSourceKey] = useState<string | null>(null)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current)
+        copyTimerRef.current = null
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    setExpandedSourceKey(null)
+  }, [selected.id])
+
+  const handleCopySource = async (sourceKey: string, src: GraphSourceRef, location: string): Promise<void> => {
+    const text = location === src.label ? location : `${src.label} (${location})`
+    let copied = false
+    try {
+      const clipboard: Partial<Clipboard> | undefined = typeof navigator === 'undefined' ? undefined : navigator.clipboard
+      if (typeof clipboard?.writeText === 'function') {
+        await clipboard.writeText(text)
+        copied = true
+      }
+    } catch {
+      copied = false
+    }
+    if (!mountedRef.current) return
+    if (copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = null
+    }
+    setCopiedSourceKey(copied ? sourceKey : null)
+    setCopyFailedSourceKey(copied ? null : sourceKey)
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null
+      if (!mountedRef.current) return
+      setCopiedSourceKey(prev => (prev === sourceKey ? null : prev))
+      setCopyFailedSourceKey(prev => (prev === sourceKey ? null : prev))
+    }, SOURCE_COPY_RECEIPT_MS)
+  }
+
+  const handleOpenKbSource = (src: GraphSourceRef): void => {
+    if (onOpenKnowledgeSource !== undefined) {
+      onOpenKnowledgeSource(src)
+      return
+    }
+    if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+      const query = (src.path ?? src.label).trim()
+      window.dispatchEvent(new CustomEvent('avenlo:open-knowledge-entry', {
+        detail: {
+          ...(sessionId === undefined ? {} : { sessionId }),
+          open: true,
+          ...(query === '' ? {} : { query }),
+        },
+      }))
+    }
+  }
 
   const standardSelected = selected.type === 'graph' ? selected : undefined
   const isHierarchyCapableSelected = !isMaterialNode(selected)
@@ -99,13 +182,7 @@ export function GraphInspector(props: GraphInspectorProps): React.JSX.Element {
     <aside className={css.inspector} data-collapsed={collapsed ? '' : undefined}>
       {collapsed ? (
         <div className={css.inspectorHead}>
-          <button
-            type="button"
-            className={css.inspectorSummaryTrigger}
-            aria-label={t('expand')}
-            aria-expanded={false}
-            onClick={() => { onToggleCollapsed(false) }}
-          >
+          <div className={css.inspectorSummaryInfo}>
             <span className={css.inspectorTitleText}>{t('inspectorTitle')}</span>
             <span
               className={css.inspectorSummaryLabel}
@@ -113,23 +190,16 @@ export function GraphInspector(props: GraphInspectorProps): React.JSX.Element {
             >
               {selected.data.label.trim() || selected.id}
             </span>
-          </button>
+          </div>
           <button
             type="button"
             className={css.inspectorEditBtn}
+            aria-label={t('expandInspector')}
             aria-expanded={false}
+            title={t('expandInspector')}
             onClick={() => { onToggleCollapsed(false) }}
           >
-            {t('editProperties')}
-          </button>
-          <button
-            type="button"
-            className={css.inspectorToggle}
-            aria-label={t('expand')}
-            aria-expanded={false}
-            title={t('expand')}
-            onClick={() => { onToggleCollapsed(false) }}
-          >
+            <span>{t('editProperties')}</span>
             <InspectorChevron collapsed />
           </button>
         </div>
@@ -265,17 +335,93 @@ export function GraphInspector(props: GraphInspectorProps): React.JSX.Element {
                     ? src.href.trim()
                     : undefined
                   const sourceKey = `${src.kind}:${src.label}:${location}`
+                  const isInteractive = safeUrl === undefined && (src.kind === 'kb' || src.kind === 'file')
+                  const isExpanded = expandedSourceKey === sourceKey
+                  const isCopied = copiedSourceKey === sourceKey
+                  const isCopyFailed = copyFailedSourceKey === sourceKey
+                  const kindText = t(sourceKindLabelKey(src.kind))
                   return (
-                    <li key={sourceKey} className={css.sourceItem}>
-                      <span className={css.sourceKind}>{src.kind.toUpperCase()}</span>
+                    <li key={sourceKey} className={css.sourceItem} data-source-kind={src.kind}>
+                      <span className={css.sourceKind}>{kindText}</span>
                       <div className={css.sourceBody}>
-                        <span className={css.sourceTitle}>{src.label}</span>
-                        {safeUrl !== undefined ? (
-                          <a className={css.sourceLink} href={safeUrl} target="_blank" rel="noreferrer">
-                            {location}
-                          </a>
+                        {isInteractive ? (
+                          <>
+                            <button
+                              type="button"
+                              className={css.sourceCardTrigger}
+                              aria-expanded={isExpanded}
+                              title={isExpanded ? t('sourceHideSummary') : t('sourceViewSummary')}
+                              data-avenlo-graph-source-trigger=""
+                              onClick={() => {
+                                setExpandedSourceKey(prev => (prev === sourceKey ? null : sourceKey))
+                              }}
+                            >
+                              <span className={css.sourceTitle}>{src.label}</span>
+                              <span className={css.sourceLocationLine}>{location}</span>
+                            </button>
+                            {isExpanded && (
+                              <div className={css.sourceDetailPanel} data-avenlo-graph-source-detail="">
+                                <div className={css.sourceDetailPath}>
+                                  {t('sourceSummaryPath').replaceAll('{location}', location)}
+                                </div>
+                                <div className={css.sourceActions}>
+                                  <button
+                                    type="button"
+                                    className={css.sourceActionBtn}
+                                    data-avenlo-graph-source-copy=""
+                                    data-copied={isCopied ? 'true' : undefined}
+                                    onClick={() => { void handleCopySource(sourceKey, src, location) }}
+                                  >
+                                    {isCopied
+                                      ? t('sourceCopied')
+                                      : isCopyFailed
+                                        ? t('sourceCopyFailed')
+                                        : t('sourceCopyRef')}
+                                  </button>
+                                  {src.kind === 'kb' && (
+                                    <button
+                                      type="button"
+                                      className={css.sourceActionBtn}
+                                      data-avenlo-graph-source-open-kb=""
+                                      onClick={() => { handleOpenKbSource(src) }}
+                                    >
+                                      {t('sourceOpenKnowledge')}
+                                    </button>
+                                  )}
+                                  {onAskAboutSource !== undefined && (
+                                    <button
+                                      type="button"
+                                      className={css.sourceActionBtn}
+                                      data-avenlo-graph-source-ask=""
+                                      onClick={() => { onAskAboutSource(selected.id, src) }}
+                                    >
+                                      {t('sourceAskAi')}
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            )}
+                          </>
                         ) : (
-                          <code className={css.sourceCode}>{location}</code>
+                          <>
+                            <span className={css.sourceTitle}>{src.label}</span>
+                            {safeUrl !== undefined ? (
+                              <a className={css.sourceLink} href={safeUrl} target="_blank" rel="noreferrer">
+                                {location}
+                              </a>
+                            ) : (
+                              <button
+                                type="button"
+                                className={css.sourceCardTrigger}
+                                data-avenlo-graph-source-copy=""
+                                onClick={() => { void handleCopySource(sourceKey, src, location) }}
+                              >
+                                <span className={css.sourceLocationLine}>
+                                  {isCopied ? t('sourceCopied') : location}
+                                </span>
+                              </button>
+                            )}
+                          </>
                         )}
                       </div>
                     </li>

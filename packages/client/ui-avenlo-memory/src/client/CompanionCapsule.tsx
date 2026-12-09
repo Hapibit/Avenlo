@@ -4,6 +4,7 @@ import { useEffect, useId, useRef, useState, useSyncExternalStore, type CSSPrope
 import { createPortal } from 'react-dom'
 import { useAnchoredPosition, useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
+import type { MemoryId } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import {
   MemoryDigestCard,
@@ -11,8 +12,9 @@ import {
   type MemoryDigestCueInfo,
   type MemoryDigestDraftItem,
 } from './MemoryDigestCard.tsx'
+import { StudyReviewModal } from './StudyReviewModal.tsx'
 import type { MemoryKey, NS } from './locales.ts'
-import type { CompanionTeachingStyle } from './types.ts'
+import type { CompanionTeachingStyle, MemoryDueStudyReviewItem } from './types.ts'
 import { formatFriendlyMemoryError, isImeComposing } from './ui-helpers.ts'
 import css from './CompanionCapsule.module.css'
 
@@ -67,9 +69,20 @@ export interface CompanionCapsuleRuntime {
   ) => Promise<{
     readonly cueStatus?: MemoryDigestCueInfo | undefined
     readonly pendingDraftsCount?: number | undefined
+    readonly dueStudyReviewCount?: number | undefined
     readonly proactive?: Partial<CompanionProactiveBudget> | undefined
     readonly teachingStyle?: CompanionTeachingStyle | undefined
   }>) | undefined
+  readonly listDueStudyReviews?: ((
+    sessionId: SessionId | undefined,
+    signal: AbortSignal,
+  ) => Promise<readonly MemoryDueStudyReviewItem[]>) | undefined
+  readonly recordStudyReview?: ((
+    sessionId: SessionId | undefined,
+    id: MemoryId,
+    rating: 1 | 2 | 3 | 4,
+    signal: AbortSignal,
+  ) => Promise<{ promotedToMastered?: boolean }>) | undefined
   readonly setVibePreset?: ((preset: CompanionVibePreset, signal: AbortSignal) => Promise<void>) | undefined
   readonly setTeachingStyle?: ((style: CompanionTeachingStyle, signal: AbortSignal) => Promise<void>) | undefined
   readonly prefillSessionDraft?: ((sessionId: SessionId, text: string) => boolean | Promise<boolean>) | undefined
@@ -229,6 +242,7 @@ export interface CompanionCapsuleDeckProps {
   readonly onDataMutated?: (() => void) | undefined
   readonly onOpenStudioFallback?: (() => void) | undefined
   readonly onClosePopover?: (() => void) | undefined
+  readonly onModalOpenChange?: ((open: boolean) => void) | undefined
 }
 
 /**
@@ -250,6 +264,7 @@ export function CompanionCapsuleDeck({
   onDataMutated,
   onOpenStudioFallback,
   onClosePopover,
+  onModalOpenChange,
 }: CompanionCapsuleDeckProps): React.JSX.Element {
   const controlId = useId()
   const [budget, setBudget] = useState<CompanionProactiveBudget>(() => ({
@@ -259,6 +274,9 @@ export function CompanionCapsuleDeck({
   const [teachingStyle, setTeachingStyle] = useState<CompanionTeachingStyle>(initialTeachingStyle)
   const [teachingStyleBusy, setTeachingStyleBusy] = useState(false)
   const [cueInfo, setCueInfo] = useState<MemoryDigestCueInfo | undefined>(undefined)
+  const [dueStudyReviews, setDueStudyReviews] = useState<readonly MemoryDueStudyReviewItem[]>([])
+  const [dueStudyCount, setDueStudyCount] = useState(0)
+  const [studyReviewOpen, setStudyReviewOpen] = useState(false)
   const [committedItems, setCommittedItems] = useState<readonly MemoryDigestCommittedItem[]>([])
   const [extraDrafts, setExtraDrafts] = useState<readonly MemoryDigestDraftItem[]>([])
   const [skippedReason, setSkippedReason] = useState<string | undefined>(undefined)
@@ -311,6 +329,9 @@ export function CompanionCapsuleDeck({
         .then((snapshot) => {
           if (fetchController.signal.aborted || !mountedRef.current || mutationSeqRef.current !== seqAtStart) return
           if (snapshot.cueStatus !== undefined) setCueInfo(snapshot.cueStatus)
+          if (typeof snapshot.dueStudyReviewCount === 'number' && Number.isFinite(snapshot.dueStudyReviewCount)) {
+            setDueStudyCount(Math.max(0, Math.floor(snapshot.dueStudyReviewCount)))
+          }
           if (snapshot.proactive !== undefined) {
             setBudget(prev => ({
               ...prev,
@@ -330,6 +351,17 @@ export function CompanionCapsuleDeck({
         })
         .catch(() => {
           // Optional status hydration degrades gracefully when companion/pet/observation remotes are absent.
+        })
+    }
+    if (runtime?.listDueStudyReviews !== undefined) {
+      void runtime.listDueStudyReviews(sessionId, fetchController.signal)
+        .then((items) => {
+          if (fetchController.signal.aborted || !mountedRef.current) return
+          setDueStudyReviews(items)
+          setDueStudyCount(items.length)
+        })
+        .catch(() => {
+          // Optional study review queue degrades silently when unsupported.
         })
     }
     return () => {
@@ -667,6 +699,20 @@ export function CompanionCapsuleDeck({
 
       <div className={css.budgetRow}>
         <div className={css.consolidateCluster}>
+          {dueStudyCount > 0 && runtime?.recordStudyReview !== undefined && (
+            <button
+              type="button"
+              className={css.studyReviewPillBtn}
+              disabled={deckBusy}
+              onClick={() => {
+                setStudyReviewOpen(true)
+                onModalOpenChange?.(true)
+              }}
+              data-avenlo-capsule-study-review=""
+            >
+              {t('studyReviewEntryBtn', { count: dueStudyCount })}
+            </button>
+          )}
           {cueInfo !== undefined && cueInfo.count > 0 && (
             <span className={css.cuePill}>{t('capsuleCueBadge', { count: cueInfo.count })}</span>
           )}
@@ -734,6 +780,35 @@ export function CompanionCapsuleDeck({
           })}
         />
       )}
+      {runtime?.recordStudyReview !== undefined && (
+        <StudyReviewModal
+          open={studyReviewOpen}
+          t={t}
+          items={dueStudyReviews}
+          onRate={async (id, rating, signal) => {
+            const rateFn = runtime.recordStudyReview
+            if (rateFn === undefined) return {}
+            const res = await rateFn(sessionId, id, rating, signal)
+            if (!signal.aborted && mountedRef.current) {
+              setDueStudyReviews(prev => prev.filter(item => item.record.id !== id))
+              setDueStudyCount(prev => Math.max(0, prev - 1))
+              onDataMutated?.()
+            }
+            return res
+          }}
+          onCompleted={() => {
+            if (mountedRef.current) {
+              setDueStudyReviews([])
+              setDueStudyCount(0)
+              onDataMutated?.()
+            }
+          }}
+          onClose={() => {
+            setStudyReviewOpen(false)
+            onModalOpenChange?.(false)
+          }}
+        />
+      )}
     </section>
   )
 }
@@ -771,11 +846,12 @@ export function CompanionCapsule({
   onDataMutated,
 }: CompanionCapsuleProps): React.JSX.Element {
   const [open, setOpen] = useState(false)
+  const [modalOpen, setModalOpen] = useState(false)
   const rootRef = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
   const position = useAnchoredPosition({ open, anchorRef: triggerRef, panelRef, side: 'bottom', gap: 6, margin: 16 })
-  useDismissOnOutsidePointer(rootRef, open, setOpen, panelRef)
+  useDismissOnOutsidePointer(rootRef, open && !modalOpen, setOpen, panelRef)
 
   useEffect(() => {
     if (!open) return
@@ -829,6 +905,7 @@ export function CompanionCapsule({
             runtime={runtime}
             onDataMutated={onDataMutated}
             onClosePopover={() => { setOpen(false); triggerRef.current?.focus() }}
+            onModalOpenChange={setModalOpen}
           />
         </div>,
         document.body,

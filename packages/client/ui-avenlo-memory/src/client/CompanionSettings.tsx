@@ -801,7 +801,7 @@ export function CompanionSettings({
             <div className={settings.customField}><HomeField label={t('customStyle')}><textarea className={css.textareaInput} rows={3} aria-label={t('customStyle')} value={style.custom} disabled={!available} onChange={(event) => { setStyle('custom', event.currentTarget.value) }} /></HomeField></div>
 
             <div className={settings.trialRow}>
-              <div><strong>{t('tryStyle')}</strong>{(trialSessionId === undefined || anyDirty) && <p>{t(trialSessionId === undefined ? 'trialChooseSession' : 'trialSaveFirst')}</p>}</div>
+              <div><strong>{t('tryStyleTitle')}</strong>{(trialSessionId === undefined || anyDirty) && <p>{t(trialSessionId === undefined ? 'trialChooseSession' : 'trialSaveFirst')}</p>}</div>
               <Button variant="outline" className={css.homeButton} disabled={!available || anyDirty || trialSessionId === undefined || actions.tryStyle === undefined} onClick={() => {
                 if (trialSessionId === undefined || actions.tryStyle === undefined) return
                 const trial = actions.tryStyle
@@ -932,12 +932,12 @@ export function CompanionSettings({
     </Modal>
     <Modal open={clearGrowthOpen} title={t('growthClearConfirm')} closeLabel={t('close')} onClose={() => { if (!busy) setClearGrowthOpen(false) }}
       footer={<><Button disabled={busy} onClick={() => { setClearGrowthOpen(false) }}>{t('cancelSettings')}</Button>
-        <Button variant="primary" disabled={!available} onClick={clearAllGrowth}>{t('growthClear')}</Button></>}>
+        <Button variant="outline" className={settings.dangerConfirmBtn} disabled={!available} onClick={clearAllGrowth}>{t('growthClear')}</Button></>}>
       <p>{t('growthClearHint')}</p>
     </Modal>
     <Modal open={remove !== null} title={t('confirmRemoveTrait')} closeLabel={t('close')} onClose={() => { if (!busy) setRemove(null) }}
       footer={<><Button disabled={busy} onClick={() => { setRemove(null) }}>{t('cancelSettings')}</Button>
-        <Button variant="primary" disabled={!available || removeGrowth === undefined} onClick={() => {
+        <Button variant="outline" className={settings.dangerConfirmBtn} disabled={!available || removeGrowth === undefined} onClick={() => {
           if (remove !== null && removeGrowth !== undefined) void run(signal => removeGrowth(remove.id, signal), () => { setRemove(null) })
         }}>{t('confirmRemove')}</Button></>}>
       <p>{remove?.text}</p>

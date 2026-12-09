@@ -131,6 +131,12 @@
   line-height: 1.6;
 }
 
+.ambientStatusLine {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--dsw-alias-label-tertiary);
+}
+
 .grantSummary {
   font-variant-numeric: tabular-nums;
 }

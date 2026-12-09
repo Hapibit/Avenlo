@@ -3,7 +3,8 @@
 
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import {
-  IconBranchOutlineRegular, IconCheckOutlineRegular, IconCopyOutlineRegular, Tooltip, writeClipboard,
+  IconBranchOutlineRegular, IconCheckOutlineRegular, IconCopyOutlineRegular,
+  IconEditOutlineRegular, IconRefreshOutlineRegular, Tooltip, writeClipboard,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ChatViewSlotProps } from '../contract/slots.ts'
 import { formatMessageClock } from './message-chrome.ts'
@@ -21,6 +22,12 @@ export interface MessageIconActionsProps {
   onBranch?: (() => void) | undefined
   /** The message is not a completed transcript tail, so branch stays visible but unavailable. */
   branchUnavailable?: boolean | undefined
+  /** Prefill this user message back into the composer for editing and resending. */
+  onEdit?: (() => void) | undefined
+  /** Regenerate the latest completed turn using its original user prompt. */
+  onRegenerate?: (() => void) | undefined
+  /** Temporarily disables regenerate while the session is busy. */
+  regenerateDisabled?: boolean | undefined
   /** Parent layout class composed onto the actions row. */
   className?: string | undefined
   /**
@@ -43,7 +50,7 @@ export interface MessageIconActionsProps {
  * @returns The actions row element.
  */
 export function MessageIconActions({
-  text, time, clock, onBranch, branchUnavailable = false, className,
+  text, time, clock, onBranch, branchUnavailable = false, onEdit, onRegenerate, regenerateDisabled = false, className,
   extraActions, usageAction, t,
 }: MessageIconActionsProps) {
   const day = useCalendarDay()
@@ -87,6 +94,27 @@ export function MessageIconActions({
           {copied ? <IconCheckOutlineRegular /> : <IconCopyOutlineRegular />}
         </button>
       </Tooltip>
+      {onEdit !== undefined && (
+        <Tooltip label={t('message.editResend')} side="bottom">
+          <button type="button" className={css.action} aria-label={t('message.editResend')} onClick={onEdit}>
+            <IconEditOutlineRegular />
+          </button>
+        </Tooltip>
+      )}
+      {onRegenerate !== undefined && (
+        <Tooltip label={t('message.regenerate')} side="bottom">
+          <button
+            type="button"
+            className={css.action}
+            aria-label={t('message.regenerate')}
+            aria-disabled={regenerateDisabled || undefined}
+            data-unavailable={regenerateDisabled || undefined}
+            onClick={regenerateDisabled ? undefined : onRegenerate}
+          >
+            <IconRefreshOutlineRegular />
+          </button>
+        </Tooltip>
+      )}
       {extraActions}
       {onBranch !== undefined && (
         <Tooltip label={branchUnavailable ? t('message.branchUnavailable') : t('message.branch')} side="bottom">

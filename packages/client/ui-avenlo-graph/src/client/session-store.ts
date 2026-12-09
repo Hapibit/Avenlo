@@ -20,6 +20,7 @@ import {
   GRAPH_PERSIST_DEBOUNCE_MS,
   GRAPH_STORAGE_PREFIX,
   hydrateGraphSessionState,
+  isUntouchedStarterGraph,
   listStoredWorkspaceGraphPaths,
   MAX_MEMORY_HISTORY,
   MAX_PERSISTED_HISTORY,
@@ -465,9 +466,14 @@ export class GraphSessionStore {
     }
     const binding = this.historyBinding(previous)
     const restoredFile = fromGraph(previous.nodes, previous.edges, binding.fileName, previous.meta)
-    const cleanAgainstBase = binding.baseGraph !== undefined
+    const cleanStarter = binding.baseGraph !== undefined
+      && binding.workspaceFilePath === undefined
+      && binding.fileHandle === undefined
+      && isUntouchedStarterGraph(restoredFile, binding.fileName)
+      && isUntouchedStarterGraph(binding.baseGraph, binding.fileName)
+    const cleanAgainstBase = cleanStarter || (binding.baseGraph !== undefined
       && (binding.syncedText !== '' || binding.workspaceFilePath !== undefined)
-      && stableGraphEqual(restoredFile, binding.baseGraph)
+      && stableGraphEqual(restoredFile, binding.baseGraph))
     this.editRevision += 1
     this.state = {
       ...this.state,
@@ -500,9 +506,14 @@ export class GraphSessionStore {
     }
     const binding = this.historyBinding(next)
     const restoredFile = fromGraph(next.nodes, next.edges, binding.fileName, next.meta)
-    const cleanAgainstBase = binding.baseGraph !== undefined
+    const cleanStarter = binding.baseGraph !== undefined
+      && binding.workspaceFilePath === undefined
+      && binding.fileHandle === undefined
+      && isUntouchedStarterGraph(restoredFile, binding.fileName)
+      && isUntouchedStarterGraph(binding.baseGraph, binding.fileName)
+    const cleanAgainstBase = cleanStarter || (binding.baseGraph !== undefined
       && (binding.syncedText !== '' || binding.workspaceFilePath !== undefined)
-      && stableGraphEqual(restoredFile, binding.baseGraph)
+      && stableGraphEqual(restoredFile, binding.baseGraph))
     this.editRevision += 1
     this.state = {
       ...this.state,

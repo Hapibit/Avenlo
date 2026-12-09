@@ -282,4 +282,74 @@ describe('graph-export domain module', () => {
       expect(artifact.content.length).toBeGreaterThan(0)
     }
   })
+
+  it('preserves node sources footnotes and childGraph / parentGraph hierarchy losslessly in Markdown and Mermaid exports', () => {
+    const richDoc: GraphExportDocument = {
+      name: '分布式存储总览',
+      parentGraph: '.avenlo/graphs/root.graph.json',
+      parentNodeId: 'storage-root',
+      nodes: [
+        {
+          id: 'frame-engine',
+          kind: 'frame',
+          label: '存储引擎层',
+          childGraph: '.avenlo/graphs/engine-overview.graph.json',
+          x: 0,
+          y: 0,
+          width: 420,
+          height: 220,
+          color: 'sky',
+        },
+        {
+          id: 'wal',
+          parentId: 'frame-engine',
+          label: '预写日志 WAL',
+          description: '顺序追加写盘保证崩溃恢复',
+          childGraph: '.avenlo/graphs/wal-detail.graph.json',
+          sources: [
+            { kind: 'kb', label: 'DDIA 第3章', path: 'books/ddia.pdf', page: 76 },
+            { kind: 'file', label: 'WAL 实现', path: 'src/wal/writer.ts', line: 42 },
+          ],
+          x: 30,
+          y: 60,
+        },
+        {
+          id: 'compaction',
+          label: '后台 Compaction',
+          sources: [
+            { kind: 'kb', label: 'DDIA 第3章', path: 'books/ddia.pdf', page: 76 },
+            { kind: 'url', label: 'RocksDB Wiki', href: 'https://github.com/facebook/rocksdb/wiki' },
+          ],
+          x: 500,
+          y: 60,
+        },
+      ],
+      edges: [
+        { id: 'e1', source: 'wal', target: 'compaction', label: '刷盘触发' },
+      ],
+    }
+
+    const md = exportGraphToMarkdown(richDoc)
+    expect(md).toContain('> 上级图 / Parent graph: `.avenlo/graphs/root.graph.json#storage-root`')
+    expect(md).toContain('> 子图 / Subgraph: `.avenlo/graphs/engine-overview.graph.json`')
+    expect(md).toContain('- **预写日志 WAL** [^1][^2]: 顺序追加写盘保证崩溃恢复')
+    expect(md).toContain('  - 子图 / Subgraph: `.avenlo/graphs/wal-detail.graph.json`')
+    // Shared source deduplicates to footnote [^1]
+    expect(md).toContain('- **后台 Compaction** [^1][^3]')
+    expect(md).toContain('## 参考来源 / Sources')
+    expect(md).toContain('[^1]: [KB] DDIA 第3章 (`books/ddia.pdf p.76`)')
+    expect(md).toContain('[^2]: [FILE] WAL 实现 (`src/wal/writer.ts:42`)')
+    expect(md).toContain('[^3]: [URL] [RocksDB Wiki](https://github.com/facebook/rocksdb/wiki)')
+
+    const mmd = exportGraphToMermaid(richDoc)
+    expect(mmd).toContain('%% parentGraph: .avenlo/graphs/root.graph.json#storage-root')
+    expect(mmd).toContain('subgraph sg0["存储引擎层<br/>↳ .avenlo/graphs/engine-overview.graph.json"]')
+    expect(mmd).toContain('n0["预写日志 WAL &#91;^1&#93;&#91;^2&#93;<br/>↳ .avenlo/graphs/wal-detail.graph.json"]')
+    expect(mmd).toContain('n1["后台 Compaction &#91;^1&#93;&#91;^3&#93;"]')
+    expect(mmd).toContain('%% childGraph: sg0 -> .avenlo/graphs/engine-overview.graph.json')
+    expect(mmd).toContain('%% childGraph: n0 -> .avenlo/graphs/wal-detail.graph.json')
+    expect(mmd).toContain('%% [^1]: [KB] DDIA 第3章 (books/ddia.pdf p.76)')
+    expect(mmd).toContain('%% [^2]: [FILE] WAL 实现 (src/wal/writer.ts:42)')
+    expect(mmd).toContain('%% [^3]: [URL] RocksDB Wiki (https://github.com/facebook/rocksdb/wiki)')
+  })
 })

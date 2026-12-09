@@ -11,6 +11,7 @@ import {
   applyPromptToSessionDraft,
   PromptRateGate,
   ReactionRateGate,
+  sanitizeExplainStateSnapshot,
   sanitizeFollowUpPrompt,
   validateExplainFrameMessage,
 } from './bridge.ts'
@@ -18,12 +19,13 @@ import type { ExplainComposerTarget, ExplainRuntimeError, ExplainSendResult } fr
 import type { ExplainChatCallStage } from './explain-definition.ts'
 import type { ExplainFrameLruPool } from './frame-pool.ts'
 import {
+  createExplainRestoreMessage,
   EXPLAIN_REACTION_WIRE_KIND,
   EXPLAIN_STATE_THROTTLE_MS,
   MAX_EXPLAIN_ERROR_REPORTS,
   MAX_EXPLAIN_REACTION_TOPIC_CHARS,
 } from './frame.ts'
-import type { ExplainReactionKind } from './frame.ts'
+import type { ExplainReactionKind, ExplainStateSnapshot } from './frame.ts'
 import type { ExplainUiKey, NS } from './locales.ts'
 
 /** Viewport margin pre-mounting explanation widget iframes before scrolling into view. */
@@ -263,6 +265,76 @@ export class ExplainFrameMessageRouter {
 
 /** Reference-counted singleton routing widget `postMessage` frames by `frameToken`. */
 export const explainFrameMessageRouter = new ExplainFrameMessageRouter()
+
+/** Maximum number of widget state snapshots retained across LRU sleep cycles. */
+export const MAX_EXPLAIN_STATE_SNAPSHOTS = 64
+
+/** Bounded LRU store preserving interactive widget state snapshots across offscreen sleep and remounts. */
+export class ExplainStateSnapshotStore {
+  private readonly entries = new Map<string, ExplainStateSnapshot>()
+
+  /**
+   * @param maxEntries - Maximum snapshots retained in memory (default `64`).
+   */
+  constructor(private readonly maxEntries: number = MAX_EXPLAIN_STATE_SNAPSHOTS) {}
+
+  /**
+   * Read the most recently saved snapshot for a card key.
+   * @param key - Card pool key (`${sessionId}:${callId}`).
+   * @returns Cloned {@link ExplainStateSnapshot} when present, otherwise `null`.
+   */
+  getSnapshot(key: string): ExplainStateSnapshot | null {
+    const existing = this.entries.get(key)
+    if (existing === undefined) return null
+    return {
+      summary: existing.summary,
+      ...(existing.step === undefined ? {} : { step: existing.step }),
+      ...(existing.params === undefined
+        ? {}
+        : {
+          params: typeof existing.params === 'string' ? existing.params : { ...existing.params },
+        }),
+      ...(existing.controls === undefined ? {} : { controls: { ...existing.controls } }),
+    }
+  }
+
+  /**
+   * Save or refresh a sanitized snapshot for a card key, evicting the oldest entry if over capacity.
+   * @param key - Card pool key (`${sessionId}:${callId}`).
+   * @param snapshot - Sanitized snapshot to retain.
+   */
+  setSnapshot(key: string, snapshot: ExplainStateSnapshot): void {
+    const clean = sanitizeExplainStateSnapshot(snapshot)
+    if (clean === null) return
+    if (this.entries.has(key)) {
+      this.entries.delete(key)
+    }
+    this.entries.set(key, clean)
+    while (this.entries.size > this.maxEntries) {
+      const oldestKey = this.entries.keys().next().value
+      if (oldestKey === undefined) break
+      this.entries.delete(oldestKey)
+    }
+  }
+
+  /**
+   * Remove a single card's retained snapshot (called on explicit user Reset).
+   * @param key - Card pool key (`${sessionId}:${callId}`).
+   */
+  deleteSnapshot(key: string): void {
+    this.entries.delete(key)
+  }
+
+  /**
+   * Remove all retained snapshots (for diagnostics and isolated test resets).
+   */
+  clear(): void {
+    this.entries.clear()
+  }
+}
+
+/** Shared singleton retaining interactive widget state snapshots across sleep/wake cycles. */
+export const explainStateSnapshotStore = new ExplainStateSnapshotStore()
 
 /**
  * Compute a stable deduplication key for a captured iframe runtime error.
@@ -695,6 +767,7 @@ export interface UseExplainFrameLifecycleParams {
   readonly sessionId: SessionId
   readonly cardRef: React.RefObject<HTMLDivElement>
   readonly isLabExpanded: boolean
+  readonly onBeforeEvict?: () => void
   readonly onEvictedCollapse: () => void
 }
 
@@ -718,6 +791,7 @@ export function useExplainFrameLifecycle({
   sessionId,
   cardRef,
   isLabExpanded,
+  onBeforeEvict,
   onEvictedCollapse,
 }: UseExplainFrameLifecycleParams): ExplainFrameLifecycleState {
   const [inViewport, setInViewport] = useState(() => typeof IntersectionObserver !== 'function')
@@ -726,8 +800,11 @@ export function useExplainFrameLifecycle({
   const hasActivatedRef = useRef(false)
   const inViewportRef = useRef(inViewport)
   inViewportRef.current = inViewport
+  const onBeforeEvictRef = useRef(onBeforeEvict)
+  onBeforeEvictRef.current = onBeforeEvict
 
   const handlePoolEvict = useCallback((): void => {
+    onBeforeEvictRef.current?.()
     setIsMounted(false)
     setIsSlept(true)
     onEvictedCollapse()
@@ -832,12 +909,26 @@ export interface UseExplainFrameBridgeParams {
   readonly onRecentReaction: (kind: ExplainReactionKind) => void
   readonly onPendingSend: (text: string) => void
   readonly onAppendInlineAsk: (text: string) => void
+  readonly snapshotStore?: ExplainStateSnapshotStore
+}
+
+/** Imperative snapshot access and restoration handle returned by {@link useExplainFrameBridge}. */
+export interface ExplainFrameBridgeHandle {
+  /** Read the most recent captured widget state snapshot for this card, or `null` when none exists. */
+  readonly getSnapshot: () => ExplainStateSnapshot | null
+  /** Push a state snapshot into the active widget iframe via `avenlo-explain:restore`. */
+  readonly restoreSnapshot: (snapshot?: ExplainStateSnapshot | null) => boolean
+  /** Flush pending throttled state updates and preserve the latest snapshot before sleep eviction. */
+  readonly preserveSnapshotBeforeEvict: () => void
+  /** Clear any retained snapshot for this card (used on explicit user Reset). */
+  readonly clearSnapshot: () => void
 }
 
 /**
  * Subscribe to `frameToken`-routed iframe messages, enforcing rate gates, throttled live-state updates,
- * deduplicated runtime error capture, escape dismissal, and draft/send routing.
+ * snapshot capture/restoration across sleep eviction, deduplicated runtime error capture, escape dismissal, and draft/send routing.
  * @param params - Active frame metadata, refs, and state update callbacks.
+ * @returns Snapshot inspection and restoration handle ({@link ExplainFrameBridgeHandle}).
  */
 export function useExplainFrameBridge({
   enabled,
@@ -861,7 +952,8 @@ export function useExplainFrameBridge({
   onRecentReaction,
   onPendingSend,
   onAppendInlineAsk,
-}: UseExplainFrameBridgeParams): void {
+  snapshotStore = explainStateSnapshotStore,
+}: UseExplainFrameBridgeParams): ExplainFrameBridgeHandle {
   const rateGateRef = useRef<PromptRateGate | null>(null)
   rateGateRef.current ??= new PromptRateGate()
   const reactionGateRef = useRef<ReactionRateGate | null>(null)
@@ -869,6 +961,12 @@ export function useExplainFrameBridge({
   const lastStateAtRef = useRef(-Infinity)
   const pendingStateValRef = useRef<string | null>(null)
   const stateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const latestSnapshotRef = useRef<ExplainStateSnapshot | null>(snapshotStore.getSnapshot(poolKey))
+  const snapshotPoolKeyRef = useRef(poolKey)
+  if (snapshotPoolKeyRef.current !== poolKey) {
+    snapshotPoolKeyRef.current = poolKey
+    latestSnapshotRef.current = snapshotStore.getSnapshot(poolKey)
+  }
 
   const callbacksRef = useRef({
     onHeightUpdate,
@@ -936,6 +1034,9 @@ export function useExplainFrameBridge({
         return
       }
       if (validated.kind === 'state') {
+        const capturedSnapshot: ExplainStateSnapshot = validated.snapshot ?? { summary: validated.summary }
+        latestSnapshotRef.current = capturedSnapshot
+        snapshotStore.setSnapshot(poolKey, capturedSnapshot)
         const now = Date.now()
         const elapsed = now - lastStateAtRef.current
         if (elapsed >= EXPLAIN_STATE_THROTTLE_MS) {
@@ -1036,9 +1137,70 @@ export function useExplainFrameBridge({
     latestActionsRef,
     latestDraftRef,
     notifyDistillCleared,
+    poolKey,
     sessionId,
     settledNameRef,
+    snapshotStore,
   ])
+
+  const getSnapshot = useCallback((): ExplainStateSnapshot | null => {
+    const current = latestSnapshotRef.current ?? snapshotStore.getSnapshot(poolKey)
+    if (current === null) return null
+    return sanitizeExplainStateSnapshot(current)
+  }, [poolKey, snapshotStore])
+
+  const restoreSnapshot = useCallback((snapshot?: ExplainStateSnapshot | null): boolean => {
+    const candidate = snapshot === undefined ? getSnapshot() : snapshot
+    if (candidate === null) return false
+    const clean = sanitizeExplainStateSnapshot(candidate)
+    if (clean === null) return false
+    latestSnapshotRef.current = clean
+    snapshotStore.setSnapshot(poolKey, clean)
+    if (clean.summary.length > 0) {
+      callbacksRef.current.onLiveStateChange(clean.summary)
+    }
+    const targetWindow = iframeRef.current?.contentWindow
+    if (targetWindow === null || targetWindow === undefined) {
+      return false
+    }
+    targetWindow.postMessage(createExplainRestoreMessage(clean), '*')
+    return true
+  }, [getSnapshot, iframeRef, poolKey, snapshotStore])
+
+  const preserveSnapshotBeforeEvict = useCallback((): void => {
+    if (stateTimerRef.current !== null) {
+      clearTimeout(stateTimerRef.current)
+      stateTimerRef.current = null
+    }
+    const pendingSummary = pendingStateValRef.current
+    pendingStateValRef.current = null
+    if (pendingSummary !== null) {
+      lastStateAtRef.current = Date.now()
+      callbacksRef.current.onLiveStateChange(pendingSummary)
+    }
+    const snap = latestSnapshotRef.current ?? (pendingSummary !== null ? { summary: pendingSummary } : null)
+    if (snap !== null) {
+      latestSnapshotRef.current = snap
+      snapshotStore.setSnapshot(poolKey, snap)
+    }
+  }, [poolKey, snapshotStore])
+
+  const clearSnapshot = useCallback((): void => {
+    if (stateTimerRef.current !== null) {
+      clearTimeout(stateTimerRef.current)
+      stateTimerRef.current = null
+    }
+    pendingStateValRef.current = null
+    latestSnapshotRef.current = null
+    snapshotStore.deleteSnapshot(poolKey)
+  }, [poolKey, snapshotStore])
+
+  return {
+    getSnapshot,
+    restoreSnapshot,
+    preserveSnapshotBeforeEvict,
+    clearSnapshot,
+  }
 }
 
 /**

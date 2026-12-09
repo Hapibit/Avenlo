@@ -2,6 +2,9 @@
   "files": [],
   "references": [
     {
+      "path": "./tsconfig.types.json"
+    },
+    {
       "path": "./tsconfig.host.json"
     },
     {

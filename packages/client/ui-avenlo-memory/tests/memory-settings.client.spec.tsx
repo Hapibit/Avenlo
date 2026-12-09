@@ -200,8 +200,16 @@ describe('MemorySettingsPage, mount settings.section, and MemoryEntry recall sta
     renderSettingsWithWorkspaces(binding, workspaces)
     expect(screen.getByRole('status').textContent).toContain(zh.memoryStatusLexical)
 
-    // Switch to local mode: non-loopback rejected, loopback accepted
-    fireEvent.click(screen.getByRole('tab', { name: zh.memoryModeLocalChoice }))
+    // Helper to switch to API mode and pick a specific API provider from the dropdown
+    const selectApiProvider = (providerLabel: string): void => {
+      fireEvent.click(screen.getByRole('tab', { name: zh.memoryModeApiChoice }))
+      const providerButton = document.getElementById('avenlo-memory-api-provider') as HTMLButtonElement
+      fireEvent.click(providerButton)
+      fireEvent.click(screen.getByRole('menuitem', { name: providerLabel }))
+    }
+
+    // Switch to local API provider: non-loopback rejected, loopback accepted
+    selectApiProvider(zh.memoryModeLocalChoice)
     const endpointInput = screen.getByLabelText(zh.memoryLocalEndpoint)
     const modelInput = screen.getByLabelText(zh.memoryLocalModel)
     const dimsInput = screen.getByLabelText(zh.memoryLocalDimensions)
@@ -222,10 +230,10 @@ describe('MemorySettingsPage, mount settings.section, and MemoryEntry recall sta
       embeddingMode: 'local',
       localEmbedding: { endpoint: 'http://127.0.0.1:11434/v1', model: 'bge-m3', dimensions: 1024 },
     })
-    expect(screen.getByRole('status').textContent).toContain(zh.memoryStatusLocal)
+    expect(screen.getAllByRole('status')[0]?.textContent).toContain(zh.memoryStatusLocal)
 
-    // Switch to Bailian mode: verify explicit query privacy notice and 3-scope checkboxes
-    fireEvent.click(screen.getByRole('tab', { name: zh.memoryModeBailianChoice }))
+    // Switch to Bailian provider under API mode: verify explicit query privacy notice and 3-scope checkboxes
+    selectApiProvider(zh.memoryModeBailianChoice)
     const privacyText = screen.getByText(zh.memoryBailianPrivacyNotice).textContent ?? ''
     expect(privacyText).toContain('查询词')
     expect(privacyText).toContain('不会联网外发')
@@ -244,11 +252,11 @@ describe('MemorySettingsPage, mount settings.section, and MemoryEntry recall sta
       authorizeSession: false,
       workspaceIds: ['ws-one'],
     })
-    expect(screen.getByRole('status').textContent).toContain(zh.memoryStatusBailianActive)
+    expect(screen.getAllByRole('status')[0]?.textContent).toContain(zh.memoryStatusBailianActive)
 
     // Switching away from local resets hidden invalid drafts so Save succeeds cleanly
     // without erasing saved localEmbedding.
-    fireEvent.click(screen.getByRole('tab', { name: zh.memoryModeLocalChoice }))
+    selectApiProvider(zh.memoryModeLocalChoice)
     fireEvent.change(screen.getByLabelText(zh.memoryLocalEndpoint), { target: { value: 'https://blocked.example.com/v1' } })
     fireEvent.change(screen.getByLabelText(zh.memoryLocalDimensions), { target: { value: '0' } })
     expect(binding.store.getSnapshot().invalid).toBe(true)
@@ -337,7 +345,7 @@ describe('MemorySettingsPage, mount settings.section, and MemoryEntry recall sta
     expect(screen.queryByText('仅在单个对话内保留的私密内容')).toBeNull()
     expect(screen.queryByText(/自动复用「模型」/)).toBeNull()
 
-    fireEvent.click(screen.getByRole('tab', { name: zh.memoryModeBailianChoice }))
+    fireEvent.click(screen.getByRole('tab', { name: zh.memoryModeApiChoice }))
     const checkboxes = workspaces.map(ws =>
       screen.getByRole('checkbox', { name: new RegExp(`允许工作区「${ws.title}」`, 'u') }),
     )
@@ -397,7 +405,7 @@ describe('MemorySettingsPage, mount settings.section, and MemoryEntry recall sta
       fireEvent.click(screen.getByRole('button', { name: zh.memorySettingsSave }))
     })
     expect(form.getSnapshot().value?.bailianEmbedding?.workspaceIds).toEqual(['ws-deleted', 'ws-live-1', 'ws-live-2'])
-    expect(screen.getByRole('status').textContent).toContain(zh.memoryStatusBailianActive)
+    expect(screen.getAllByRole('status')[0]?.textContent).toContain(zh.memoryStatusBailianActive)
   })
 
   it('displays live local memory storage path, key files, and privacy relationship explanations', async () => {
@@ -411,9 +419,10 @@ describe('MemorySettingsPage, mount settings.section, and MemoryEntry recall sta
 
     expect(screen.getByRole('heading', { name: zh.memoryStorageHeading, level: 3 })).toBeTruthy()
     expect(screen.getByTitle('C:\\Users\\demo\\.dsh\\avenlo\\memory')).toBeTruthy()
-    expect(screen.getByText('memories.json')).toBeTruthy()
-    expect(screen.getByText('recent.json')).toBeTruthy()
-    expect(screen.getByText('../companion/persona.json')).toBeTruthy()
+    expect(screen.getByText(zh.memoryStorageCatCoreTitle)).toBeTruthy()
+    expect(screen.getByText(zh.memoryStorageCatCacheTitle)).toBeTruthy()
+    expect(screen.getByText(zh.memoryStorageCatCompanionTitle)).toBeTruthy()
+    expect(screen.queryByText('memory-ops.jsonl')).toBeNull()
     expect(screen.getByRole('heading', { name: zh.memoryRelationsHeading, level: 3 })).toBeTruthy()
     expect(screen.getByText(zh.memoryRelationsPrivacyTitle)).toBeTruthy()
     expect(screen.getByText(zh.memoryRelationsPrivacyBody)).toBeTruthy()

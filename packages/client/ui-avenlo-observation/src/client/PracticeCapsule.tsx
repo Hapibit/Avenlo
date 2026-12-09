@@ -1,7 +1,7 @@
 /** Session-header practice status backed by the owner's live boundary stream. */
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import type { PracticeUiStatus } from '@deepseek-ai/dsh-avenlo-practice/types'
+import type { PracticeUiStatus, SlotInspectionSummary } from '@deepseek-ai/dsh-avenlo-practice/types'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { useAnchoredPosition, useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives'
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
@@ -22,6 +22,9 @@ export interface PracticeCapsuleInjected {
   grantAllowPath?(
     this: void, sessionId: string, pathOrGlob: string, updatedAt: string, signal: AbortSignal,
   ): Promise<PracticeUiStatus>
+  inspectSlots?(this: void, sessionId: string, filePath: string, signal: AbortSignal): Promise<SlotInspectionSummary>
+  listProtectedSlots?(this: void, sessionId: string, signal: AbortSignal): Promise<SlotInspectionSummary[]>
+  revokeTurnLease?(this: void, sessionId: string, signal: AbortSignal): Promise<PracticeUiStatus>
   subscribeReset(this: void, listener: () => void): () => void
 }
 
@@ -42,6 +45,21 @@ const RETRY_DELAYS = [250, 1000, 4000, 15_000] as const
 /** Accept newline-, comma-, or semicolon-separated workspace-relative globs. */
 function parseGlobs(value: string): string[] {
   return value.split(/[\n,，;；]+/u).map(item => item.trim()).filter(item => item.length > 0)
+}
+
+function isConcreteRelativeFileRule(rule: string): boolean {
+  const trimmed = rule.trim()
+  if (trimmed.length === 0) return false
+  if (/[*?{}]/u.test(trimmed)) return false
+  if (trimmed.endsWith('/') || trimmed.endsWith('\\')) return false
+  return true
+}
+
+function formatLeaseRemaining(remainingMs: number): string {
+  const totalSeconds = Math.max(0, Math.ceil(remainingMs / 1000))
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
 }
 
 function isPracticeImeComposing(event: {
@@ -104,7 +122,19 @@ function PracticeChevronGlyph(): React.JSX.Element {
  * @returns The capsule while protection status is known for this Session.
  */
 export function PracticeCapsule({
-  sessionId, t, watch, protect, clear, clearDirect, grantAllowPath, subscribeReset, useDirectoryFlow, renderSlot,
+  sessionId,
+  t,
+  watch,
+  protect,
+  clear,
+  clearDirect,
+  grantAllowPath,
+  inspectSlots,
+  listProtectedSlots,
+  revokeTurnLease,
+  subscribeReset,
+  useDirectoryFlow,
+  renderSlot,
 }: PracticeCapsuleProps): React.JSX.Element | null {
   const panelId = useId()
   const allowFieldId = useId()
@@ -129,11 +159,29 @@ export function PracticeCapsule({
   const [allowFailure, setAllowFailure] = useState<string | null>(null)
   const [enabling, setEnabling] = useState(false)
   const [enableFailure, setEnableFailure] = useState<string | null>(null)
+  const [confirmingRelease, setConfirmingRelease] = useState(false)
+  const [revokingLease, setRevokingLease] = useState(false)
+  const [leaseFailure, setLeaseFailure] = useState<string | null>(null)
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  const [slotItems, setSlotItems] = useState<readonly SlotInspectionSummary[]>([])
+  const [slotsLoading, setSlotsLoading] = useState(false)
+  const [slotsFailed, setSlotsFailed] = useState(false)
+  const [slotsRefreshNonce, setSlotsRefreshNonce] = useState(0)
+  const releaseConfirmTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const releasing = useRef<AbortController | null>(null)
   const allowingOperation = useRef<AbortController | null>(null)
   const enablingOperation = useRef<AbortController | null>(null)
+  const revokingLeaseOperation = useRef<AbortController | null>(null)
   const binding = useRef<SessionBinding | null>(null)
   const directoryFlow = useDirectoryFlow(value => value)
+
+  const clearReleaseConfirm = useCallback((): void => {
+    if (releaseConfirmTimer.current !== null) {
+      clearTimeout(releaseConfirmTimer.current)
+      releaseConfirmTimer.current = null
+    }
+    setConfirmingRelease(false)
+  }, [])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -165,6 +213,7 @@ export function PracticeCapsule({
             if (!state.active || state.updatedAt !== lastUpdatedAt) {
               setFailure(null)
               setAllowFailure(null)
+              clearReleaseConfirm()
             }
             lastUpdatedAt = state.updatedAt
           }
@@ -201,6 +250,12 @@ export function PracticeCapsule({
     setAllowPaths('')
     setPreviewPath('')
     setEnabling(false)
+    setRevokingLease(false)
+    setLeaseFailure(null)
+    setSlotItems([])
+    setSlotsLoading(false)
+    setSlotsFailed(false)
+    clearReleaseConfirm()
     const offReset = subscribeReset(() => { refresh(true) })
     refresh(true)
     return () => {
@@ -209,21 +264,25 @@ export function PracticeCapsule({
         clearTimeout(retryTimer)
         retryTimer = undefined
       }
+      clearReleaseConfirm()
       releasing.current?.abort()
       releasing.current = null
       allowingOperation.current?.abort()
       allowingOperation.current = null
       enablingOperation.current?.abort()
       enablingOperation.current = null
+      revokingLeaseOperation.current?.abort()
+      revokingLeaseOperation.current = null
       offReset()
       if (binding.current === active) binding.current = null
     }
-  }, [sessionId, watch, subscribeReset])
+  }, [clearReleaseConfirm, sessionId, watch, subscribeReset])
 
   const closeCapsule = useCallback((): void => {
+    clearReleaseConfirm()
     if (detailsRef.current !== null) detailsRef.current.open = false
     setOpen(false)
-  }, [])
+  }, [clearReleaseConfirm])
 
   const handleOpenChange = useCallback((nextOpen: boolean): void => {
     if (!nextOpen) closeCapsule()
@@ -250,6 +309,76 @@ export function PracticeCapsule({
     setOpen(false)
   }, [sessionId])
 
+  const activeLeaseExpiresAt = status?.sessionId === sessionId && status.state.active && status.state.turnLease?.active === true
+    ? status.state.turnLease.expiresAt
+    : null
+
+  useEffect(() => {
+    if (activeLeaseExpiresAt === null) {
+      setLeaseFailure(null)
+      return
+    }
+    const tick = (): void => {
+      setNowMs(Date.now())
+    }
+    tick()
+    if (activeLeaseExpiresAt <= Date.now()) return
+    const timer = setInterval(tick, 1000)
+    return () => {
+      clearInterval(timer)
+    }
+  }, [activeLeaseExpiresAt])
+
+  const hasSlotScanner = listProtectedSlots !== undefined || inspectSlots !== undefined
+  const activeStatusForSlots = status?.sessionId === sessionId && status.state.active ? status.state : null
+  const activeGlobsKey = activeStatusForSlots === null ? '' : activeStatusForSlots.protectedGlobs.join('\n')
+  const activeUpdatedAtKey = activeStatusForSlots?.updatedAt ?? ''
+
+  useEffect(() => {
+    if (!open || activeStatusForSlots === null || !hasSlotScanner) return
+    const controller = new AbortController()
+    const signal = controller.signal
+    setSlotsLoading(true)
+    setSlotsFailed(false)
+    void (async () => {
+      try {
+        let collected: SlotInspectionSummary[]
+        if (listProtectedSlots !== undefined) {
+          collected = await listProtectedSlots(sessionId, signal)
+        } else if (inspectSlots !== undefined) {
+          const concreteFiles = activeStatusForSlots.protectedGlobs
+            .filter(isConcreteRelativeFileRule)
+            .slice(0, 20)
+          const settled = await Promise.allSettled(
+            concreteFiles.map(filePath => inspectSlots(sessionId, filePath, signal)),
+          )
+          collected = []
+          for (const item of settled) {
+            if (item.status === 'fulfilled' && (item.value.humanSlotIds.length > 0 || item.value.malformed.length > 0)) {
+              collected.push(item.value)
+            }
+          }
+          collected.sort((a, b) => a.filePath.localeCompare(b.filePath))
+        } else {
+          collected = []
+        }
+        if (signal.aborted) return
+        setSlotItems(collected.filter(item => item.humanSlotIds.length > 0 || item.malformed.length > 0))
+      } catch {
+        if (!signal.aborted) {
+          setSlotsFailed(true)
+        }
+      } finally {
+        if (!signal.aborted) {
+          setSlotsLoading(false)
+        }
+      }
+    })()
+    return () => {
+      controller.abort()
+    }
+  }, [open, sessionId, hasSlotScanner, listProtectedSlots, inspectSlots, activeGlobsKey, activeUpdatedAtKey, slotsRefreshNonce])
+
   useEffect(() => {
     if (!open || picking) return
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -268,10 +397,40 @@ export function PracticeCapsule({
   if (status?.sessionId !== sessionId) return null
   const isActive = status.state.active
   const expected = status.state.updatedAt
+  const leaseRemainingMs = activeLeaseExpiresAt === null ? 0 : Math.max(0, activeLeaseExpiresAt - nowMs)
+  const turnLeaseActive = isActive && activeLeaseExpiresAt !== null && leaseRemainingMs > 0
+  const leaseRemainingText = turnLeaseActive ? formatLeaseRemaining(leaseRemainingMs) : ''
+  const totalPendingHumanSlots = slotItems.reduce((sum, item) => sum + item.humanSlotIds.length, 0)
   const requesting = pending === sessionId
-  const busy = requesting || allowing || enabling
+  const busy = requesting || allowing || enabling || revokingLease
   const hasInflightMutation = (): boolean =>
-    releasing.current !== null || allowingOperation.current !== null || enablingOperation.current !== null
+    releasing.current !== null
+    || allowingOperation.current !== null
+    || enablingOperation.current !== null
+    || revokingLeaseOperation.current !== null
+  const handleRevokeTurnLease = async (): Promise<void> => {
+    const current = binding.current
+    if (revokeTurnLease === undefined || current === null || hasInflightMutation() || !status.connected) return
+    const operation = new AbortController()
+    revokingLeaseOperation.current = operation
+    const signal = AbortSignal.any([operation.signal, current.controller.signal])
+    setRevokingLease(true)
+    setLeaseFailure(null)
+    try {
+      const nextState = await revokeTurnLease(sessionId, signal)
+      if (signal.aborted) return
+      setStatus({ sessionId, state: nextState, connected: true })
+      current.refresh(false)
+    } catch {
+      if (!signal.aborted) {
+        setLeaseFailure(t('practiceTurnLeaseRevokeFailed'))
+        current.refresh(false)
+      }
+    } finally {
+      if (revokingLeaseOperation.current === operation) revokingLeaseOperation.current = null
+      if (!signal.aborted) setRevokingLease(false)
+    }
+  }
   const requestRelease = async (): Promise<void> => {
     const current = binding.current
     if (current === null || hasInflightMutation() || expected === null || !status.connected) return
@@ -439,6 +598,34 @@ export function PracticeCapsule({
       <p className={css.intro}>{t('practicePopoverDesc')}</p>
       {isActive ? (
         <>
+          {turnLeaseActive && (
+            <div className={css.leaseBanner} data-avenlo-practice-lease="">
+              <div className={css.leaseHeader}>
+                <span className={css.leaseTitleGroup}>
+                  <span className={css.leaseDot} aria-hidden="true" />
+                  <strong className={css.leaseTitle}>{t('practiceTurnLeaseTitle')}</strong>
+                </span>
+                <span className={css.leaseCountdown} data-avenlo-practice-lease-countdown="">
+                  {t('practiceTurnLeaseCountdown', { remaining: leaseRemainingText })}
+                </span>
+              </div>
+              <p className={css.leaseDesc}>{t('practiceTurnLeaseDesc')}</p>
+              {leaseFailure !== null && <p role="alert" className={css.error}>{leaseFailure}</p>}
+              {revokeTurnLease !== undefined && (
+                <div className={css.leaseActions}>
+                  <button
+                    type="button"
+                    className={css.leaseRevokeBtn}
+                    data-avenlo-practice-revoke-lease=""
+                    disabled={!status.connected || busy}
+                    onClick={() => { void handleRevokeTurnLease() }}
+                  >
+                    {revokingLease ? t('practiceTurnLeaseRevoking') : t('practiceTurnLeaseRevoke')}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
           <div className={css.ruleGroup}>
             <strong className={css.sectionLabel}>{t('practicePaths')}</strong>
             <ul className={css.paths}>
@@ -462,12 +649,80 @@ export function PracticeCapsule({
           {failure === sessionId && <p role="alert" className={css.error}>{t('practiceReleaseUnconfirmed')}</p>}
           <button
             type="button"
-            className={css.release}
+            className={confirmingRelease ? `${css.release} ${css.releaseConfirm}` : css.release}
             disabled={!status.connected || busy || expected === null}
-            onClick={() => { void requestRelease() }}
+            title={confirmingRelease ? t('practiceReleaseConfirmHint') : undefined}
+            data-confirming={confirmingRelease ? 'true' : undefined}
+            onClick={() => {
+              if (!confirmingRelease) {
+                if (releaseConfirmTimer.current !== null) clearTimeout(releaseConfirmTimer.current)
+                setConfirmingRelease(true)
+                releaseConfirmTimer.current = setTimeout(() => {
+                  releaseConfirmTimer.current = null
+                  setConfirmingRelease(false)
+                }, 4000)
+                return
+              }
+              clearReleaseConfirm()
+              void requestRelease()
+            }}
           >
-            {requesting ? t('practiceConfirming') : t('practiceRelease')}
+            {requesting
+              ? t('practiceConfirming')
+              : confirmingRelease
+                ? t('practiceReleaseConfirm')
+                : t('practiceRelease')}
           </button>
+          {hasSlotScanner && (
+            <div className={css.slotsBox} data-avenlo-practice-slots="">
+              <div className={css.slotsHeader}>
+                <span className={css.slotsTitleGroup}>
+                  <strong className={css.sectionLabel}>{t('practicePendingSlotsTitle')}</strong>
+                  {totalPendingHumanSlots > 0 && (
+                    <span className={css.slotsCountBadge} data-avenlo-practice-slots-count={String(totalPendingHumanSlots)}>
+                      {t('practicePendingSlotsCount', { count: String(totalPendingHumanSlots) })}
+                    </span>
+                  )}
+                </span>
+                <button
+                  type="button"
+                  className={css.slotsRefreshBtn}
+                  data-avenlo-practice-slots-refresh=""
+                  disabled={slotsLoading || !status.connected}
+                  onClick={() => { setSlotsRefreshNonce(value => value + 1) }}
+                >
+                  {t('practicePendingSlotsRefresh')}
+                </button>
+              </div>
+              {slotsLoading && slotItems.length === 0 ? (
+                <p className={css.hint}>{t('practicePendingSlotsLoading')}</p>
+              ) : slotsFailed ? (
+                <p role="alert" className={css.error}>{t('practicePendingSlotsFailed')}</p>
+              ) : slotItems.length === 0 ? (
+                <p className={css.hint}>{t('practicePendingSlotsEmpty')}</p>
+              ) : (
+                <ul className={css.slotList}>
+                  {slotItems.map(item => (
+                    <li key={item.filePath} className={css.slotRow} data-avenlo-practice-slot-file={item.filePath}>
+                      <code className={css.slotFilePath}>{item.filePath}</code>
+                      <span className={css.slotRowMeta}>
+                        {item.humanSlotIds.length > 0 && (
+                          <span className={css.slotFileBadge}>
+                            {t('practiceSlotFileCount', { count: String(item.humanSlotIds.length) })}
+                          </span>
+                        )}
+                        {item.malformed.length > 0 && (
+                          <span className={css.slotMalformedBadge}>
+                            {t('practiceSlotMalformedBadge')}
+                          </span>
+                        )}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
           {grantAllowPath !== undefined && (
             <div className={css.allowInline}>
               <label htmlFor={allowFieldId} className={css.field}>
@@ -611,7 +866,8 @@ export function PracticeCapsule({
       <button
         type="button"
         className={css.closeBtn}
-        aria-label={t('practiceCancel')}
+        aria-label={t('practiceClose')}
+        title={t('practiceClose')}
         onClick={() => {
           closeCapsule()
           summaryRef.current?.focus()
@@ -648,12 +904,17 @@ export function PracticeCapsule({
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
-        title={isActive ? triggerLabel : `${triggerLabel} · ${t('practicePopoverDesc')}`}
+        title={t(isActive ? 'practiceTriggerTitleActive' : 'practiceTriggerTitleIdle')}
         aria-label={triggerLabel}
       >
         <ShieldGlyph active={isActive} size={16} />
         {isActive && <span className={css.statusDot} aria-hidden="true" />}
         <span className={css.triggerText}>{triggerLabel}</span>
+        {turnLeaseActive && (
+          <span className={css.triggerLeaseChip} data-avenlo-practice-lease-badge="">
+            {t('practiceTurnLeaseChip', { remaining: leaseRemainingText })}
+          </span>
+        )}
       </summary>
       {open && typeof document !== 'undefined' && createPortal(panel, document.body)}
     </details>

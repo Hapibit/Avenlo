@@ -130,7 +130,7 @@ function ArchiveConfirmForm({ request, stopAndArchiveSession, onSettle, t }: {
         <>
           <Button variant="outline" disabled={archiving} onClick={close}>{t('cancel')}</Button>
           <Button
-            variant="outline"
+            variant="primary"
             className={actionsCss.deleteAction}
             disabled={archiving}
             onClick={confirm}

@@ -89,10 +89,19 @@ export interface KnowledgeEntryInjected {
   readonly prefillDraft?: PrefillKnowledgeDraft
   /** Direct file upload into the active workspace's default attached library. */
   readonly uploadWorkspaceFile?: UploadWorkspaceFile
-  /** Standalone library listing and workspace binding toggles inside the header popover. */
+  /** Standalone library listing, creation, and workspace binding toggles inside the header popover. */
   readonly libraries?: Pick<KnowledgeLibraryActions, 'workspaceLibraries' | 'setWorkspaceLibraries'> & {
     readonly listLibraries?: KnowledgeLibraryActions['listLibraries']
+    readonly createLibrary?: KnowledgeLibraryActions['createLibrary']
   }
+  /** Open the Knowledge Base section inside application Settings. */
+  readonly openSettings?: () => void
+  /** Live embedding configuration mirror used to display retrieval readiness badges in the header popover. */
+  readonly embeddingSettings?: HostObservable<EmbeddingSettingsState>
+  /** Live local OCR configuration mirror used to display scan-recognition readiness in the header popover. */
+  readonly ocrSettings?: HostObservable<OcrSettingsState>
+  /** Probe active local PDF OCR source and bundled engine readiness. */
+  readonly localPdfOcrStatus?: (signal: AbortSignal) => Promise<KnowledgeLocalPdfOcrStatus>
 }
 
 /** Settings actions bound to workspace IDs and the current main Session observable. */

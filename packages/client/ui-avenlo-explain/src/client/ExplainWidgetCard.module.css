@@ -105,6 +105,12 @@
   color: var(--dsw-alias-label-primary);
 }
 
+.actionBtnConfirm {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 42%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 9%, transparent);
+  color: var(--dsw-alias-state-error-primary);
+}
+
 .actionBtn:focus-visible,
 .iconActionBtn:focus-visible {
   outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));

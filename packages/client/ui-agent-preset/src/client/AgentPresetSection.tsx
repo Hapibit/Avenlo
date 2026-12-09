@@ -133,7 +133,7 @@ export function AgentPresetSection({
                       {row.isDefault ? t('inUse') : t(builtIn ? 'builtInGroup' : 'customGroup')}
                     </Tag>
                   </span>
-                  <code className={css.cardId} title={row.id}>{row.id}</code>
+                  {builtIn || row.id === display.name ? null : <code className={css.cardId} title={row.id}>{row.id}</code>}
                 </span>
                 <CardDescription text={display.description ?? t('noDescription')} />
                 {row.broken === undefined ? null : <span className={css.cardBrokenReason} role="alert">{row.broken}</span>}

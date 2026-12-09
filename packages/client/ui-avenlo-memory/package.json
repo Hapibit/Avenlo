@@ -1,6 +1,6 @@
 {
   "name": "@deepseek-ai/dsh-client-ui-avenlo-memory",
-  "description": "Avenlo memory book with editing, scoped memories, evolution history and companion controls",
+  "description": "Avenlo memory book and companion workbench with health audit, FSRS study review, personal todos, backup portability, living dashboard, panic switch, and retrieval settings",
   "version": "0.2.1-rc.5",
   "type": "module",
   "main": "lib/index.js",
@@ -18,8 +18,8 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/deepseek-ai/deepseek-harness.git",
-    "directory": "packages/client/ui-avenlo-memory"
+    "url": "git+https://github.com/Hapibit/Avenlo.git",
+    "directory": "dsh/packages/client/ui-avenlo-memory"
   },
   "dsh": { "client": { "platform": "web", "inject": [
     "@deepseek-ai/dsh-api-remotes", "@deepseek-ai/dsh-api-session-controller",

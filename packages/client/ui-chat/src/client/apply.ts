@@ -293,6 +293,21 @@ export function apply(ctx: Context): void {
                 // Fork or child-title failure leaves the source view unchanged.
               })
           },
+          resendPrompt: async (text) => {
+            const trimmed = text.trim()
+            if (trimmed.length === 0) return false
+            if (ctx.get('workspaces')?.list.getSnapshot().archivedSessionIds.includes(sessionId) === true) return false
+            const result = await session.prompt([{ type: 'text', text: trimmed }], 'queue')
+            return result.ok
+          },
+          editPrompt: (text) => {
+            if (ctx.get('workspaces')?.list.getSnapshot().archivedSessionIds.includes(sessionId) === true) return false
+            const input = ctx.get('conversation')?.input.for(binding.ctx)
+            if (input === undefined) return false
+            input.setDraft(text)
+            input.focus()
+            return true
+          },
         }
       },
     }, ChatView)

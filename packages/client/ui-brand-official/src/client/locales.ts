@@ -16,8 +16,11 @@ export const en: Record<BrandKey, string> = {
 /**
  * Resolve locale-owned brand copy without requiring an injected locale service.
  * @param key - Brand dictionary key.
+ * @param locale - Optional BCP-47 locale tag; falls back to document language then English.
  * @returns localized brand wordmark string.
  */
-export function brandCopy(key: BrandKey): string {
+export function brandCopy(key: BrandKey, locale?: string): string {
+  const tag = (locale ?? (typeof document !== 'undefined' ? document.documentElement.lang : '')).trim().toLowerCase()
+  if (tag.startsWith('zh')) return zh[key]
   return en[key]
 }

@@ -305,9 +305,27 @@ describe('PetOrganizerLedgerSection visual history ledger UI', () => {
       expect(within(ledger).getByRole('status').textContent).toContain('文档')
     })
 
-    // 3. One-click undo restores in place to undone status and hides action buttons
+    // 3. Two-step inline undo confirmation prevents accidental file moves
     await act(async () => {
       fireEvent.click(within(row).getByRole('button', { name: zh.organizerLedgerActionUndo }))
+    })
+    expect(undoOrganizedEntry).not.toHaveBeenCalled()
+    const confirmUndoBtn = within(row).getByRole('button', { name: zh.organizerLedgerActionUndoConfirm })
+    expect(confirmUndoBtn.hasAttribute('data-danger-confirm')).toBe(true)
+
+    // Cancelling resets back to the initial undo button without calling RPC
+    await act(async () => {
+      fireEvent.click(within(row).getByRole('button', { name: zh.cancel }))
+    })
+    expect(undoOrganizedEntry).not.toHaveBeenCalled()
+    expect(within(row).getByRole('button', { name: zh.organizerLedgerActionUndo })).toBeTruthy()
+
+    // Confirming executes undo and updates status to undone
+    await act(async () => {
+      fireEvent.click(within(row).getByRole('button', { name: zh.organizerLedgerActionUndo }))
+    })
+    await act(async () => {
+      fireEvent.click(within(row).getByRole('button', { name: zh.organizerLedgerActionUndoConfirm }))
     })
     await waitFor(() => {
       expect(undoOrganizedEntry).toHaveBeenCalledWith({ entryId: 'org-1' }, expect.any(AbortSignal))

@@ -173,6 +173,15 @@ describe('PetProactiveSection desktop interaction & organizer warehouse settings
     props.isWebCarrier = true
     render(<PetPage {...props} />)
 
+    // Desktop-only sections start collapsed in Web carrier mode for denoising and carry desktop-only badges
+    const desktopOnlyNodes = [...document.querySelectorAll<HTMLDetailsElement>('details[data-pet-desktop-only="true"]')]
+    expect(desktopOnlyNodes.length).toBeGreaterThanOrEqual(2)
+    expect(desktopOnlyNodes.every(el => el.open === false)).toBe(true)
+    expect(screen.getAllByText(zh.webDesktopOnlyBadge).length).toBeGreaterThanOrEqual(2)
+
+    // Expanding the desktop interaction disclosure reveals the lightweight desktop sensing toggle
+    const desktopInteractionSummary = screen.getByText(zh.desktopInteractionTitle).closest('summary')!
+    fireEvent.click(desktopInteractionSummary)
     const ambientBox = screen.getByRole('checkbox', { name: zh.ambientSightEnabled }) as HTMLInputElement
     expect(ambientBox.checked).toBe(false)
 
@@ -184,11 +193,6 @@ describe('PetProactiveSection desktop interaction & organizer warehouse settings
       )
       expect(ambientBox.checked).toBe(true)
     })
-
-    // voiceHotkey wrapper carries data-pet-desktop-only and desktop-only badge in Web mode
-    const desktopOnlyNodes = document.querySelectorAll('[data-pet-desktop-only="true"]')
-    expect(desktopOnlyNodes.length).toBeGreaterThanOrEqual(2)
-    expect(screen.getAllByText(zh.webDesktopOnlyBadge).length).toBeGreaterThanOrEqual(2)
 
     // Fallback prefillComposerFromExplainDraft MUST NOT clobber a Lexical composer input's raw DOM textContent
     const card = document.createElement('div')

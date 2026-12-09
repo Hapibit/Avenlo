@@ -31,6 +31,7 @@ import {
   EXPLAIN_TEACHING_STYLE_CHANGED_EVENT,
   EXPLAIN_VIEWPORT_ROOT_MARGIN,
   explainFrameMessageRouter,
+  explainStateSnapshotStore,
   extractTeachingStyleFromEventDetail,
   HostThemeStore,
   isExplainTeachingStyle,
@@ -138,7 +139,8 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
   const [pendingSend, setPendingSend] = useState<string | null>(null)
   const [sendBusy, setSendBusy] = useState(false)
   const [sendError, setSendError] = useState<string | null>(null)
-  const [liveState, setLiveState] = useState('')
+  const poolKey = `${String(sessionId)}:${callId}`
+  const [liveState, setLiveState] = useState(() => explainStateSnapshotStore.getSnapshot(poolKey)?.summary ?? '')
   const [recentReaction, setRecentReaction] = useState<ExplainReactionKind | null>(null)
   const [footerReceipt, setFooterReceipt] = useState<ExplainUiKey | null>(null)
   const [inlineAskOpen, setInlineAskOpen] = useState(false)
@@ -162,6 +164,8 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
   const teachingStyleLockRef = useRef(false)
   const pendingWakeMeasureRef = useRef(false)
   const pendingLoadMeasureRef = useRef(false)
+  const pendingWakeRestoreRef = useRef(false)
+  const preserveBeforeEvictRef = useRef<() => void>(() => {})
   const pendingSendIsDistillRef = useRef(false)
   const sendBusyRef = useRef(sendBusy)
   sendBusyRef.current = sendBusy
@@ -192,6 +196,15 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
   }, [])
 
   const transientReceiptTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const resetConfirmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const [resetConfirming, setResetConfirming] = useState(false)
+
+  const clearResetConfirmTimer = useCallback((): void => {
+    if (resetConfirmTimerRef.current !== null) {
+      clearTimeout(resetConfirmTimerRef.current)
+      resetConfirmTimerRef.current = null
+    }
+  }, [])
 
   const clearTransientReceiptTimer = useCallback((): void => {
     if (transientReceiptTimerRef.current !== null) {
@@ -240,8 +253,9 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
     activeCardRef.current.mounted = true
     return () => {
       activeCardRef.current.mounted = false
+      clearResetConfirmTimer()
     }
-  }, [])
+  }, [clearResetConfirmTimer])
 
   useEffect(() => {
     if (teachingStyleBusy) return
@@ -324,6 +338,7 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
     setInlineAskError(null)
     setStyleReplayOffer(null)
     setTeachingStyleBusy(false)
+    setLiveState(explainStateSnapshotStore.getSnapshot(`${String(sessionId)}:${callId}`)?.summary ?? '')
     clearTransientReceiptTimer()
     teachingStyleSeqRef.current += 1
     return () => {
@@ -332,7 +347,6 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
     }
   }, [sessionId, callId, notifyDistillCleared, clearTransientReceiptTimer])
 
-  const poolKey = `${String(sessionId)}:${callId}`
   const frameToken = `${callId}:${String(resetNonce)}`
   const resolvedTheme = useMemo(() => {
     void themeVersion
@@ -371,6 +385,10 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
     iframeRef.current?.contentWindow?.postMessage({ type: EXPLAIN_EXPAND_WIRE_KIND, expanded }, '*')
   }, [])
 
+  const handleBeforePoolEvict = useCallback((): void => {
+    preserveBeforeEvictRef.current()
+  }, [])
+
   const { inViewport, isMounted, isSlept, activateFrame } = useExplainFrameLifecycle({
     enabled: settledMeta !== null,
     pool,
@@ -378,6 +396,7 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
     sessionId,
     cardRef,
     isLabExpanded,
+    onBeforeEvict: handleBeforePoolEvict,
     onEvictedCollapse: closeLab,
   })
 
@@ -425,7 +444,7 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
     win.postMessage(themePayload, '*')
   }, [settledMeta, isMounted, themePayload, themePayloadJson])
 
-  useExplainFrameBridge({
+  const frameBridge = useExplainFrameBridge({
     enabled: settledMeta !== null,
     isMounted,
     poolKey,
@@ -460,6 +479,15 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
       setInlineAskText(prev => (prev.trim().length === 0 ? text : `${prev.trim()}\n\n${text}`))
     },
   })
+  preserveBeforeEvictRef.current = frameBridge.preserveSnapshotBeforeEvict
+
+  useEffect(() => {
+    if (!isMounted || !pendingWakeRestoreRef.current) return
+    const saved = frameBridge.getSnapshot()
+    if (saved !== null) {
+      frameBridge.restoreSnapshot(saved)
+    }
+  }, [frameBridge, isMounted])
 
   if (call.phase !== 'result' || call.isError || settledMeta === null || srcDoc === null) {
     return <ExplainPhaseStatusCard call={call} t={t} />
@@ -475,11 +503,25 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
   const handleResumeSlept = (): void => {
     pendingWakeMeasureRef.current = true
     pendingLoadMeasureRef.current = true
+    pendingWakeRestoreRef.current = true
     activateFrame(isLabExpandedRef.current)
   }
 
   const handleReset = (): void => {
+    if (!resetConfirming) {
+      clearResetConfirmTimer()
+      setResetConfirming(true)
+      resetConfirmTimerRef.current = setTimeout(() => {
+        resetConfirmTimerRef.current = null
+        setResetConfirming(false)
+      }, 4000)
+      return
+    }
+    clearResetConfirmTimer()
+    setResetConfirming(false)
     pendingLoadMeasureRef.current = false
+    pendingWakeRestoreRef.current = false
+    frameBridge.clearSnapshot()
     activateFrame(isLabExpandedRef.current)
     notifyDistillCleared(sessionId)
     setRuntimeErrors([])
@@ -510,6 +552,11 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
       iframeRef.current?.contentWindow?.postMessage(latestMsg, '*')
     }
     postExpandToFrame(isLabExpandedRef.current)
+    const savedSnapshot = frameBridge.getSnapshot()
+    if (savedSnapshot !== null) {
+      frameBridge.restoreSnapshot(savedSnapshot)
+    }
+    pendingWakeRestoreRef.current = false
     postMeasureToFrame()
     pendingLoadMeasureRef.current = false
   }
@@ -812,10 +859,12 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
 
   const handleExportStandaloneHtml = (): void => {
     if (!hasExportableHtml) return
+    const currentSnapshot = frameBridge.getSnapshot()
     const outcome = downloadStandaloneExplainHtml({
       title: settledMeta.title,
       html: settledMeta.html,
       theme: latestThemeRef.current,
+      ...(currentSnapshot === null ? {} : { initialSnapshot: currentSnapshot }),
     })
     showTransientReceipt(outcome.status === 'downloaded' ? 'receiptExportHtml' : 'receiptExportFailed')
   }
@@ -925,6 +974,7 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
         isLabExpanded={isLabExpanded}
         onOpenLab={handleOpenLab}
         onCloseLab={closeLab}
+        resetConfirming={resetConfirming}
         onReset={handleReset}
         devMenuOpen={devMenuOpen}
         onToggleDevMenu={() => { setDevMenuOpen(open => !open) }}
@@ -977,6 +1027,7 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
         hasRuntimeError={runtimeErrors.length > 0}
         onToggleCompanionAsk={handleToggleCompanionAsk}
         onRequestFix={handleRequestFix}
+        resetConfirming={resetConfirming}
         onReset={handleReset}
         onCloseLab={closeLab}
         styleReplayOffer={styleReplayOffer}

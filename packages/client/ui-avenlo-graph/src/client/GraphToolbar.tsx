@@ -29,7 +29,7 @@ import {
 } from './graph-tab-helpers.ts'
 import type { GraphFile } from './graph.ts'
 import {
-  BackArrowIcon, CheckIcon, ChevronDownIcon, CopyIcon, DownloadIcon, ExportIcon, FitIcon, FolderOpenIcon, FrameIcon,
+  BackArrowIcon, CheckIcon, ChevronDownIcon, CopyIcon, DownloadIcon, ExportIcon, FolderOpenIcon, FrameIcon,
   ImportIcon, KeyboardIcon, LayoutHorizontalIcon, LayoutIcon, LayoutVerticalIcon, MoreIcon, PlusIcon, RedoIcon,
   SaveAsIcon, SaveIcon, SearchIcon, SendIcon, ShapeIcon, SubgraphAddIcon, SubgraphOpenIcon, TemplateIcon, TrashIcon,
   UndoIcon,
@@ -81,7 +81,7 @@ export interface GraphToolbarProps {
   readonly onRedo: () => void
   readonly onAutoLayout: () => void
   readonly onToggleLayoutMenu?: ((x: number, y: number) => void) | undefined
-  readonly onFitView: () => void
+  readonly onFitView?: (() => void) | undefined
   readonly onOpenSearch: () => void
   readonly onSave: () => void
   readonly onToggleExportMenu: (x: number, y: number) => void
@@ -100,7 +100,7 @@ export function GraphToolbar(props: GraphToolbarProps): React.JSX.Element {
     shapeMenuOpen = false, templateMenuOpen = false, layoutMenuOpen = false, sendMenuOpen = false, searchOpen = false,
     graphButtonRef, exportButtonRef, moreButtonRef, layoutButtonRef, searchButtonRef, immediateParent, linkedGraph, linkedNodeId,
     canCreateChildGraph, canExport, canUndo, canRedo, onToggleGraphMenu, onAddNode, onOpenShapeMenu, onOpenTemplateMenu,
-    onOpenLinkedGraph, onCreateChildGraph, onUndo, onRedo, onAutoLayout, onToggleLayoutMenu, onFitView, onOpenSearch, onSave,
+    onOpenLinkedGraph, onCreateChildGraph, onUndo, onRedo, onAutoLayout, onToggleLayoutMenu, onOpenSearch, onSave,
     onToggleExportMenu, onOpenSendMenu, onToggleMoreMenu,
   } = props
 
@@ -138,6 +138,7 @@ export function GraphToolbar(props: GraphToolbarProps): React.JSX.Element {
             ref={graphButtonRef}
             type="button"
             className={css.graphSwitcherBtn}
+            title={workspaceFilePath ?? displayTitle}
             aria-label={t('workspaceGraphFiles')}
             aria-haspopup="menu"
             aria-expanded={graphMenuOpen}
@@ -277,12 +278,6 @@ export function GraphToolbar(props: GraphToolbarProps): React.JSX.Element {
             ><ChevronDownIcon size={11} /></button>
           )}
         </span>
-        <button
-          type="button"
-          title={t('fit')}
-          aria-label={t('fit')}
-          onClick={onFitView}
-        ><FitIcon /></button>
         <button
           ref={searchButtonRef}
           type="button"
@@ -452,7 +447,7 @@ export interface GraphToolbarOverlaysProps {
   readonly onOpenFile: () => void
   readonly onPromptWorkspaceSave: () => void
   readonly onSaveAs: () => void
-  readonly onExportSvg: () => void
+  readonly onExportSvg?: (() => void) | undefined
   readonly onExportPng: () => void
   readonly onImportClipboard: () => void
   readonly onCopyForAi: () => void
@@ -482,7 +477,7 @@ export function GraphToolbarOverlays(props: GraphToolbarOverlaysProps): React.JS
     onWorkspacePathChange, onWorkspaceSaveSubmit, onWorkspaceSaveCancel,
     onConfirmPendingReplace, onCancelPendingReplace, onLoadExternal, onAcceptNonConflicting, onKeepLocal,
     onCloseGraphMenu, onCloseLayoutMenu, onCloseExportMenu, onCloseMoreMenu, onRunExportAction, onSwitchGraph, onOpenRenameDialog,
-    onCreateBlankGraph, onOpenFile, onPromptWorkspaceSave, onSaveAs, onExportSvg, onExportPng, onImportClipboard,
+    onCreateBlankGraph, onOpenFile, onPromptWorkspaceSave, onSaveAs, onExportPng, onImportClipboard,
     onCopyForAi, onAddFrame, onAutoLayout, onApplyQuickTemplate, onOpenShortcuts, onToggleRoutingMode,
     onDuplicateSelected, onDeleteSelected, onChangeRenameTarget, onSubmitRename,
   } = props
@@ -948,15 +943,6 @@ export function GraphToolbarOverlays(props: GraphToolbarOverlaysProps): React.JS
             type="button"
             role="menuitem"
             className={css.moreItem}
-            onClick={runMoreAction(onExportSvg)}
-          >
-            <span className={css.moreItemIcon}><SaveAsIcon size={14} /></span>
-            <span className={css.moreItemLabel}>{t('exportSvg')}</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className={css.moreItem}
             onClick={runMoreAction(onExportPng)}
           >
             <span className={css.moreItemIcon}><SaveAsIcon size={14} /></span>
@@ -984,18 +970,6 @@ export function GraphToolbarOverlays(props: GraphToolbarOverlaysProps): React.JS
           <button type="button" role="menuitem" className={css.moreItem} onClick={runMoreAction(onAddFrame)}>
             <span className={css.moreItemIcon}><FrameIcon size={14} /></span>
             <span className={css.moreItemLabel}>{t('addFrame')}</span>
-          </button>
-          <button type="button" role="menuitem" className={css.moreItem} onClick={runMoreAction(() => { onAutoLayout('auto') })}>
-            <span className={css.moreItemIcon}><LayoutIcon size={14} /></span>
-            <span className={css.moreItemLabel}>{t('autoLayout')}</span>
-          </button>
-          <button type="button" role="menuitem" className={css.moreItem} onClick={runMoreAction(() => { onAutoLayout('TB') })}>
-            <span className={css.moreItemIcon}><LayoutVerticalIcon size={14} /></span>
-            <span className={css.moreItemLabel}>{t('layoutVertical')}</span>
-          </button>
-          <button type="button" role="menuitem" className={css.moreItem} onClick={runMoreAction(() => { onAutoLayout('LR') })}>
-            <span className={css.moreItemIcon}><LayoutHorizontalIcon size={14} /></span>
-            <span className={css.moreItemLabel}>{t('layoutHorizontal')}</span>
           </button>
           {onApplyQuickTemplate !== undefined && (
             <>

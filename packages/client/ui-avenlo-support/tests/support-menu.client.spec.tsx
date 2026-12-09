@@ -95,6 +95,8 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-support', () => {
     expect(zh.help).toBe('使用帮助')
     expect(zh.feedback).toBe('意见反馈')
     expect(zh.about).toBe('关于 Avenlo')
+    expect(zh.versionFallback).toBe('开发版')
+    expect(zh.diagnosticsUserAgent).toBe('设备与环境标识')
     for (const [key, value] of Object.entries(zh)) {
       expect(value.trim(), `zh.${key} must be non-empty`).not.toBe('')
     }
@@ -178,7 +180,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-support', () => {
     fireEvent.click(trigger)
     fireEvent.click(screen.getByRole('menuitem', { name: zh.help }))
     fireEvent.click(screen.getByRole('button', { name: zh.apiKey }))
-    expect(openOnboarding).toHaveBeenCalledWith('deepseek-official')
+    expect(openOnboarding).toHaveBeenCalledWith('models')
     expect(screen.queryByRole('dialog')).toBeNull()
 
     cleanup()
@@ -255,15 +257,17 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-support', () => {
     const copyButton = screen.getByRole('button', { name: zh.feedbackCopy }) as HTMLButtonElement
     expect(copyButton.disabled).toBe(true)
 
-    // Diagnostics-only copy (empty draft + checkbox checked).
+    // Diagnostics-only copy (empty draft + checkbox checked) uses explicit diagnostics-only label & toast.
     fireEvent.click(screen.getByRole('checkbox', { name: zh.feedbackIncludeDiagnostics }))
-    expect(copyButton.disabled).toBe(false)
-    fireEvent.click(copyButton)
+    const diagnosticsOnlyButton = screen.getByRole('button', { name: zh.feedbackCopyDiagnosticsOnly }) as HTMLButtonElement
+    expect(diagnosticsOnlyButton.disabled).toBe(false)
+    fireEvent.click(diagnosticsOnlyButton)
     await waitFor(() => {
       expect(writeText).toHaveBeenCalledTimes(3)
     })
     expect(writeText.mock.calls[2]?.[0]).not.toContain(zh.feedbackBodyHeading)
     expect(writeText.mock.calls[2]?.[0]).toContain('0.2.1-test')
+    expect(screen.getByRole('alert').textContent).toContain(zh.feedbackDiagnosticsCopied)
     const trigger = screen.getByRole('button', { name: zh.trigger })
     expect(document.activeElement).toBe(trigger)
 

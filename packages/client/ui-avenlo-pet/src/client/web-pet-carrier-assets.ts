@@ -187,7 +187,7 @@ export const DIZZY_BOUNCE_LINES = [
 /** Coaxing bubble lines when feeding calms down an upset pet. */
 export const COAX_FEED_LINES: Readonly<Record<PetFeedingTreat, string>> = {
   drink: '哼……看在冰西瓜的份上，原谅你一次好啦！',
-  token: '哇是亮晶晶的 Token！勉强被你哄好啦~',
+  token: '哇是亮晶晶的能量小零食！勉强被你哄好啦~',
   meal: '看在热乎乎干饭的份上，这次就不气啦~',
 }
 

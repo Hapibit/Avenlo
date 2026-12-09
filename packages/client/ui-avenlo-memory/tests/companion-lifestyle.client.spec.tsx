@@ -46,7 +46,7 @@ it('renders live body, diary and routine data from the same resource without gen
   const view = render(<CompanionLifestyle {...f.props} />)
   expect(f.addresses[0]).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-11/0')
   expect(screen.getByRole('tab', { name: '当前身体状态' }).getAttribute('aria-selected')).toBe('true')
-  expect(screen.getByRole('meter', { name: '饥饿' }).getAttribute('aria-valuenow')).toBe('35')
+  expect(screen.getByRole('meter', { name: zh.lifeHunger }).getAttribute('aria-valuenow')).toBe('65')
   expect(view.container.querySelectorAll('details')).toHaveLength(0)
   const metricsTrigger = screen.getByRole('button', { name: new RegExp(zh.lifeViewMetrics) })
   expect(metricsTrigger.getAttribute('aria-expanded')).toBe('false')
@@ -58,7 +58,7 @@ it('renders live body, diary and routine data from the same resource without gen
   if (diaryGeneration) expect(diaryGeneration).toHaveProperty('disabled', true)
   fireEvent.click(screen.getByRole('tab', { name: '作息' }))
   expect(screen.getByRole('textbox', { name: '当前作息说明' })).toHaveProperty('value', '合成作息')
-  const scheduleGeneration = screen.queryByRole('button', { name: '让搭子想一想' })
+  const scheduleGeneration = screen.queryByRole('button', { name: zh.lifeThink })
   if (scheduleGeneration) expect(scheduleGeneration).toHaveProperty('disabled', true)
   expect(f.generate).not.toHaveBeenCalled()
 })
@@ -123,7 +123,7 @@ it('shows loading and retries a failed resource with a new revision', async () =
   expect(screen.getByRole('alert').textContent).toContain('synthetic transport failure')
   fireEvent.click(within(screen.getByRole('alert')).getByRole('button', { name: '重试' }))
   expect(addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-11/1')
-  expect(screen.getByRole('meter', { name: '饥饿' }).getAttribute('aria-valuenow')).toBe('35')
+  expect(screen.getByRole('meter', { name: zh.lifeHunger }).getAttribute('aria-valuenow')).toBe('65')
 })
 
 it('forwards body edits, body actions and life commands with the original abort signals', async () => {
@@ -197,7 +197,7 @@ it('releases old resource streams on month change and unmount using a cancellabl
     return useSyncExternalStore(binding.subscribe, binding.getSnapshot)
   }) as Props['useResource']
   const view = render(<CompanionLifestyle t={translate} useResource={useResource} companionActions={{}} />)
-  await waitFor(() => { expect(screen.getByRole('meter', { name: '饥饿' })).toBeTruthy() })
+  await waitFor(() => { expect(screen.getByRole('meter', { name: zh.lifeHunger })).toBeTruthy() })
   expect(opened[0]).toMatchObject({ day: '2026-11-13', month: '2026-11' })
   fireEvent.click(screen.getByText(zh.lifeCycleDetails))
   fireEvent.click(screen.getByRole('button', { name: '上一月' }))
@@ -327,16 +327,14 @@ it('preserves free-form NumberField drafts during partial typing and enables hal
   fireEvent.blur(cycleDaysInput)
   expect(cycleDaysInput.value).toBe('20')
 
-  // 2. SchedulePane start/end hour inputs expose step="any" and commit 10.5 -> 13.5 half-hour blocks
+  // 2. SchedulePane start/end HH:MM text inputs commit 10:30 -> 13:30 as fractional hours 10.5 -> 13.5
   fireEvent.click(screen.getByRole('tab', { name: zh.lifeRoutine }))
   fireEvent.click(screen.getByRole('button', { name: zh.lifeAddScheduleBlock }))
-  const startInput = screen.getByRole<HTMLInputElement>('spinbutton', { name: `${zh.lifePlanStart} 1` })
-  const endInput = screen.getByRole<HTMLInputElement>('spinbutton', { name: `${zh.lifePlanEnd} 1` })
-  expect(startInput.getAttribute('step')).toBe('any')
-  expect(endInput.getAttribute('step')).toBe('any')
+  const startInput = screen.getByRole<HTMLInputElement>('textbox', { name: `${zh.lifePlanStart} 1` })
+  const endInput = screen.getByRole<HTMLInputElement>('textbox', { name: `${zh.lifePlanEnd} 1` })
 
-  fireEvent.change(startInput, { target: { value: '10.5' } })
-  fireEvent.change(endInput, { target: { value: '13.5' } })
+  fireEvent.change(startInput, { target: { value: '10:30' } })
+  fireEvent.change(endInput, { target: { value: '13:30' } })
   fireEvent.change(screen.getByRole('textbox', { name: `${zh.lifePlanActivity} 1` }), { target: { value: '午间实验' } })
 
   await act(async () => {
@@ -353,16 +351,16 @@ it('preserves free-form NumberField drafts during partial typing and enables hal
   // 3. Adding consecutive blocks places each after existing blocks without overlap; creating an overlap triggers alert and blocks Save
   fireEvent.click(screen.getByRole('button', { name: zh.lifeAddScheduleBlock }))
   fireEvent.click(screen.getByRole('button', { name: zh.lifeAddScheduleBlock }))
-  const nextStart1 = screen.getByRole<HTMLInputElement>('spinbutton', { name: `${zh.lifePlanStart} 1` })
-  const nextEnd1 = screen.getByRole<HTMLInputElement>('spinbutton', { name: `${zh.lifePlanEnd} 1` })
-  const start2 = screen.getByRole<HTMLInputElement>('spinbutton', { name: `${zh.lifePlanStart} 2` })
-  const end2 = screen.getByRole<HTMLInputElement>('spinbutton', { name: `${zh.lifePlanEnd} 2` })
-  expect(Number(start2.value)).toBeGreaterThanOrEqual(Number(nextEnd1.value))
-  expect(Number(end2.value)).toBeGreaterThan(Number(start2.value))
+  const nextStart1 = screen.getByRole<HTMLInputElement>('textbox', { name: `${zh.lifePlanStart} 1` })
+  const nextEnd1 = screen.getByRole<HTMLInputElement>('textbox', { name: `${zh.lifePlanEnd} 1` })
+  const start2 = screen.getByRole<HTMLInputElement>('textbox', { name: `${zh.lifePlanStart} 2` })
+  const end2 = screen.getByRole<HTMLInputElement>('textbox', { name: `${zh.lifePlanEnd} 2` })
+  expect(start2.value >= nextEnd1.value).toBe(true)
+  expect(end2.value > start2.value).toBe(true)
   expect(screen.queryByRole('alert')).toBeNull()
 
   fireEvent.change(start2, { target: { value: nextStart1.value } })
-  fireEvent.change(end2, { target: { value: String(Number(nextStart1.value) + 1) } })
+  fireEvent.change(end2, { target: { value: nextEnd1.value } })
   expect(screen.getByRole('alert').textContent).toContain(zh.lifeInvalidScheduleBlock)
   expect(screen.getByRole('button', { name: zh.lifeSaveSchedule })).toHaveProperty('disabled', true)
 })

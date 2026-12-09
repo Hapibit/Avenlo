@@ -11,6 +11,7 @@ import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 // key's owner) into this program so the overlay registration below typechecks
 // against the real declaration — no runtime edge to ui-conversation.
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
+import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 // Type-only: pulls the locale plugin's Context merge (ctx.locale).
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
@@ -18,14 +19,32 @@ import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import { CommandUiRuntime } from './service.ts'
 import type { PopupSelectInjected } from './PopupSelectView.tsx'
 import { PopupSelectView } from './PopupSelectView.tsx'
+import type { CommandPaletteInjected } from './CommandPalette.tsx'
+import { CommandPalette } from './CommandPalette.tsx'
+import { createPaletteAdapter } from './palette-model.ts'
 import { en, zh, type CommandKey } from './locales.ts'
 
 export { CommandUiRuntime } from './service.ts'
+export type { PaletteSlashCommand } from './service.ts'
 export { CommandDirectory } from './directory.ts'
 export type { CommandDescriptor, DirectoryStatus } from './directory.ts'
 export { filterOptions, PopupSelectController } from './popup.ts'
 export type { PopupSelectDeps, PopupSpec, PopupState, TokenSegment } from './popup.ts'
 export type { PopupSelectInjected, PopupSelectViewProps } from './PopupSelectView.tsx'
+export { CommandPalette } from './CommandPalette.tsx'
+export type { CommandPaletteInjected, CommandPaletteProps } from './CommandPalette.tsx'
+export { buildPaletteItems, createPaletteAdapter, groupPaletteItems, scorePaletteItem } from './palette-model.ts'
+export type {
+  CommandPaletteActions,
+  CommandPaletteAdapter,
+  CommandPaletteSnapshot,
+  PaletteCategory,
+  PaletteGroup,
+  PaletteIconKind,
+  PaletteItem,
+  PaletteThemePreference,
+  PaletteWorkspaceRecord,
+} from './palette-model.ts'
 export type {
   ActionSpec, CommandContribution, CommandDecoration, CommandUiContract, CommandUiSpec, PopupSearchLabels, PopupSelectSpec,
   SelectConfirmation, SelectOption, SelectOptionGroup, PopupSearchMode,
@@ -72,5 +91,13 @@ export function apply(ctx: ClientContext): void {
         return { popup: command.popupFor(actx) }
       },
     }, PopupSelectView))
+    const palette = createPaletteAdapter(scope, command, sessions)
+    scope.slots.inject('shell.overlay', () => scope.slots.register({
+      name: 'shell.overlay',
+      id: 'command-palette',
+      order: 20,
+      locale: NS,
+      inject: (): CommandPaletteInjected => ({ palette }),
+    }, CommandPalette))
   })
 }

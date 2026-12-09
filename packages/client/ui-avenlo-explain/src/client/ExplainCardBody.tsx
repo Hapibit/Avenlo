@@ -366,14 +366,6 @@ export function ExplainExploreBar({
               <button
                 type="button"
                 className={css.ahaNextBtn}
-                data-avenlo-explain-aha-action="distill"
-                onClick={onActionDistillGraph}
-              >
-                {t('ahaNextDistillGraph')}
-              </button>
-              <button
-                type="button"
-                className={css.ahaNextBtn}
                 data-avenlo-explain-aha-action="boundary"
                 onClick={onActionBoundaryVariant}
               >
@@ -422,6 +414,7 @@ export interface ExplainCardStageProps {
   readonly hasRuntimeError: boolean
   readonly onToggleCompanionAsk: (triggerEl: HTMLButtonElement) => void
   readonly onRequestFix: () => void
+  readonly resetConfirming: boolean
   readonly onReset: () => void
   readonly onCloseLab: () => void
   readonly styleReplayOffer: ExplainTeachingStyle | null
@@ -464,6 +457,7 @@ export function ExplainCardStage({
   hasRuntimeError,
   onToggleCompanionAsk,
   onRequestFix,
+  resetConfirming,
   onReset,
   onCloseLab,
   styleReplayOffer,
@@ -501,6 +495,7 @@ export function ExplainCardStage({
                 hasRuntimeError={hasRuntimeError}
                 onToggleCompanionAsk={onToggleCompanionAsk}
                 onRequestFix={onRequestFix}
+                resetConfirming={resetConfirming}
                 onReset={onReset}
                 onCloseLab={onCloseLab}
               />

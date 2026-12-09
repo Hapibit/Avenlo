@@ -1452,7 +1452,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
         label: zh.pdfStudyPractice,
         steps: 3,
         expectedPage: 5,
-        expectedDraft: '我想围绕《calculus-notes.pdf》第 5 页自己动手练一下，请帮我开启防代写练习边界并先给一个最小引导步骤。',
+        expectedDraft: '我想围绕《calculus-notes.pdf》第 5 页自己动手练一下，请帮我开启练习保护并先给一个最小引导步骤。',
       },
     ] as const
     try {

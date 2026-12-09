@@ -345,9 +345,10 @@ function Loaded({ injected, renderSlot }: { injected: ModelsSectionFace; renderS
   }
   if (!hasReadySnapshot && state.status !== 'ready') {
     return (
-      <div className={styles['section']}>
+      <div className={styles['section']} aria-busy="true">
         <h2 className={styles['title']}>{t('title')}</h2>
         <p className={styles['intro']}>{t('intro')}</p>
+        <p className={styles['loadingNotice']} role="status" aria-live="polite">{t('loading')}</p>
       </div>
     )
   }
@@ -483,21 +484,31 @@ function Loaded({ injected, renderSlot }: { injected: ModelsSectionFace; renderS
                     : null}
                   {credentialConfigured
                     ? (
-                      <span
-                        className={`${styles['credentialDot']} ${styles['credentialDotConfigured']}`}
-                        role="img"
-                        aria-label={t('credentialConfigured')}
-                        title={t('credentialConfigured')}
-                      />
+                      <span className={`${styles['credentialStatus']} ${styles['credentialStatusConfigured']}`}>
+                        <span
+                          className={`${styles['credentialDot']} ${styles['credentialDotConfigured']}`}
+                          role="img"
+                          aria-label={t('credentialConfigured')}
+                          title={t('credentialConfigured')}
+                        />
+                        <span className={styles['credentialStatusText']} aria-hidden="true">
+                          {t('credentialConfiguredShort')}
+                        </span>
+                      </span>
                     )
                     : credentialMissing
                       ? (
-                        <span
-                          className={`${styles['credentialDot']} ${styles['credentialDotMissing']}`}
-                          role="img"
-                          aria-label={t('credentialMissing')}
-                          title={t('credentialMissing')}
-                        />
+                        <span className={`${styles['credentialStatus']} ${styles['credentialStatusMissing']}`}>
+                          <span
+                            className={`${styles['credentialDot']} ${styles['credentialDotMissing']}`}
+                            role="img"
+                            aria-label={t('credentialMissing')}
+                            title={t('credentialMissing')}
+                          />
+                          <span className={styles['credentialStatusText']} aria-hidden="true">
+                            {t('credentialMissingShort')}
+                          </span>
+                        </span>
                       )
                       : null}
                 </span>
@@ -739,7 +750,7 @@ function Loaded({ injected, renderSlot }: { injected: ModelsSectionFace; renderS
               {t('cancel')}
             </Button>
             <Button
-              variant="outline"
+              variant="primary"
               className={styles['deleteConfirm']}
               disabled={deleting}
               onClick={confirmDelete}

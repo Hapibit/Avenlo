@@ -996,6 +996,13 @@
   transform: scale(0.97);
 }
 
+button.dangerConfirmBtn {
+  border: 0.5px solid var(--dsw-alias-state-error-primary);
+  background: var(--dsw-alias-state-error-primary);
+  color: var(--dsw-alias-label-primary-foreground, var(--dsw-static-neutral-00));
+  font-weight: 500;
+}
+
 @media (hover: hover) and (pointer: fine) {
   .silentCard:hover {
     border-color: var(--dsw-alias-border-l3);
@@ -1013,6 +1020,12 @@
   .dangerAction:hover:not(:disabled) {
     background: var(--dsw-alias-interactive-bg-hover-danger);
     color: var(--dsw-alias-state-error-primary);
+  }
+
+  button.dangerConfirmBtn:hover:not(:disabled) {
+    border-color: var(--dsw-alias-state-error-primary);
+    background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 86%, var(--dsw-alias-label-primary));
+    color: var(--dsw-alias-label-primary-foreground, var(--dsw-static-neutral-00));
   }
 }
 

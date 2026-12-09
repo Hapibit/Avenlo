@@ -52,7 +52,7 @@ export const en: Record<AgentPresetSettingsKey, string> = {
   presetStandardName: 'Standard mode',
   presetStandardDescription:
     'Work with code, files, and information. Suitable for most tasks, with search, editing, terminal commands, and other tools available as needed.',
-  presetSuperAgentName: 'Super Agent',
+  presetSuperAgentName: 'Deep Autonomous mode',
   presetSuperAgentDescription:
     'Built on Standard mode for deep autonomous execution. Coordinates subagents and workflows, prioritizes batch read-only analysis, minimizes interruptions, and stays strictly within sandbox and permission boundaries.',
   presetPtcName: 'PTC mode',
@@ -65,7 +65,7 @@ export const en: Record<AgentPresetSettingsKey, string> = {
   presetCordisDescription:
     'Customize Avenlo through conversation. Let the agent write plugins that add features or UI, or combine tools and prompts to create your own mode.',
 
-  inUse: 'New task default',
+  inUse: 'Current default',
 
   noDescription: 'No description.',
   brokenBadge: 'Failed to load',
@@ -99,9 +99,9 @@ export const zh: Record<AgentPresetSettingsKey, string> = {
 
   presetStandardName: '标准模式',
   presetStandardDescription: '处理代码、文件和资料，适合大多数任务。Agent 会按需使用检索、编辑和终端等工具。',
-  presetSuperAgentName: 'Super Agent（深度自主）',
+  presetSuperAgentName: '深度自主模式',
   presetSuperAgentDescription:
-    '基于标准模式强化深度自主执行：优先通过多子 Agent 与工作流分工协作，并用批量只读分析提升信息处理效率，减少中途打扰，同时严守现有沙箱与权限边界。',
+    '基于标准模式强化深度自主执行：优先通过多子智能体与工作流分工协作，并用批量只读分析提升信息处理效率，减少中途打扰，同时严守现有沙箱与权限边界。',
   presetPtcName: 'PTC 模式',
   presetPtcDescription: '包含标准模式的所有能力，更适合批量调用工具，并对结果进行筛选、整理、去重、统计或汇总的任务。',
   presetMinimalName: '极简模式',
@@ -109,7 +109,7 @@ export const zh: Record<AgentPresetSettingsKey, string> = {
   presetCordisName: '创造模式',
   presetCordisDescription: '用对话定制 Avenlo：让 Agent 编写插件，添加新功能或界面；也能组合工具和提示词，创建自己的模式。',
 
-  inUse: '新任务默认',
+  inUse: '当前默认',
 
   noDescription: '暂无描述。',
   brokenBadge: '加载失败',

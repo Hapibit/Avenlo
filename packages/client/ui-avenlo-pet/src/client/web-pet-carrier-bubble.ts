@@ -162,10 +162,70 @@ export function createPetBubbleController(host: WebPetBubbleHost): WebPetBubbleC
     const parent = bubble.parentElement
     if (parent === null) return
     const rect = parent.getBoundingClientRect()
-    if (rect.height > 0 && rect.top < 110) {
+    delete bubble.dataset.align
+    if (rect.height <= 0 || rect.width <= 0) {
+      delete bubble.dataset.placement
+      return
+    }
+    const vw = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1280
+    const bubbleW = bubble.offsetWidth > 0 ? bubble.offsetWidth : 280
+    const bubbleH = bubble.offsetHeight > 0 ? bubble.offsetHeight : 108
+    if (rect.top < 120) {
       bubble.dataset.placement = 'below'
     } else {
+      let placeSide: 'side-left' | 'side-right' | undefined
+      if (vw > 640 && typeof document !== 'undefined') {
+        const composer = document.querySelector<HTMLElement>('[data-composer-card]')
+        if (composer !== null) {
+          const cRect = composer.getBoundingClientRect()
+          if (cRect.width > 0 && cRect.height > 0) {
+            const centerX = rect.left + rect.width / 2
+            const aboveLeft = centerX - bubbleW / 2
+            const aboveRight = centerX + bubbleW / 2
+            const aboveBottom = rect.top - 10
+            const aboveTop = aboveBottom - bubbleH
+            const hitsComposerAbove = aboveLeft < cRect.right + 10
+              && aboveRight > cRect.left - 10
+              && aboveTop < cRect.bottom + 10
+              && aboveBottom > cRect.top - 10
+            if (hitsComposerAbove) {
+              const sideTop = rect.top + 12
+              const sideBottom = sideTop + bubbleH
+              const roomLeft = rect.left - bubbleW - 14 >= 12
+              const roomRight = vw - rect.right - bubbleW - 14 >= 12
+              const leftHitsComposer = (rect.left - 10) > cRect.left - 8
+                && (rect.left - 10 - bubbleW) < cRect.right + 8
+                && sideTop < cRect.bottom + 8
+                && sideBottom > cRect.top - 8
+              const rightHitsComposer = (rect.right + 10 + bubbleW) > cRect.left - 8
+                && (rect.right + 10) < cRect.right + 8
+                && sideTop < cRect.bottom + 8
+                && sideBottom > cRect.top - 8
+              const preferLeft = centerX >= vw / 2
+              if (preferLeft && roomLeft && !leftHitsComposer) {
+                placeSide = 'side-left'
+              } else if (!preferLeft && roomRight && !rightHitsComposer) {
+                placeSide = 'side-right'
+              } else if (roomLeft && !leftHitsComposer) {
+                placeSide = 'side-left'
+              } else if (roomRight && !rightHitsComposer) {
+                placeSide = 'side-right'
+              }
+            }
+          }
+        }
+      }
+      if (placeSide !== undefined) {
+        bubble.dataset.placement = placeSide
+        return
+      }
       delete bubble.dataset.placement
+    }
+    const centerX = rect.left + rect.width / 2
+    if (centerX + bubbleW / 2 > vw - 12) {
+      bubble.dataset.align = 'right'
+    } else if (centerX - bubbleW / 2 < 12) {
+      bubble.dataset.align = 'left'
     }
   }
 
@@ -225,20 +285,46 @@ export function createPetBubbleController(host: WebPetBubbleHost): WebPetBubbleC
     if (phase === 'preparing' || phase === 'speaking') {
       const status = document.createElement('span')
       status.className = 'avenlo-web-pet-bubble-speech-status'
-      const dot = document.createElement('span')
-      dot.className = 'avenlo-web-pet-bubble-speech-dot'
-      dot.setAttribute('aria-hidden', 'true')
-      status.append(dot)
-      if (phase === 'preparing') {
+      if (phase === 'speaking') {
+        const wave = document.createElement('span')
+        wave.className = 'avenlo-web-pet-speech-wave'
+        wave.setAttribute('aria-hidden', 'true')
+        for (let i = 0; i < 3; i += 1) {
+          const barEl = document.createElement('span')
+          barEl.className = 'avenlo-web-pet-speech-wave-bar'
+          wave.appendChild(barEl)
+        }
+        const label = document.createElement('span')
+        label.textContent = copy.webSpeechSpeaking
+        status.append(wave, label)
+      } else {
+        const dot = document.createElement('span')
+        dot.className = 'avenlo-web-pet-bubble-speech-dot'
+        dot.setAttribute('aria-hidden', 'true')
         const label = document.createElement('span')
         label.textContent = copy.webSpeechPreparing
-        status.append(label)
+        status.append(dot, label)
       }
       const stopBtn = document.createElement('button')
       stopBtn.type = 'button'
       stopBtn.className = 'avenlo-web-pet-btn avenlo-web-pet-bubble-speech-btn'
       stopBtn.dataset.petSpeechStop = ''
-      stopBtn.textContent = copy.webSpeechStop
+      const stopIcon = document.createElementNS(SVG_NS, 'svg')
+      stopIcon.setAttribute('aria-hidden', 'true')
+      stopIcon.setAttribute('width', '8')
+      stopIcon.setAttribute('height', '8')
+      stopIcon.setAttribute('viewBox', '0 0 8 8')
+      stopIcon.setAttribute('fill', 'currentColor')
+      const stopRect = document.createElementNS(SVG_NS, 'rect')
+      stopRect.setAttribute('x', '1')
+      stopRect.setAttribute('y', '1')
+      stopRect.setAttribute('width', '6')
+      stopRect.setAttribute('height', '6')
+      stopRect.setAttribute('rx', '1.4')
+      stopIcon.appendChild(stopRect)
+      const stopText = document.createElement('span')
+      stopText.textContent = copy.webSpeechStop
+      stopBtn.append(stopIcon, stopText)
       stopBtn.addEventListener('pointerdown', (event) => { event.stopPropagation() })
       stopBtn.addEventListener('click', (event) => {
         event.stopPropagation()
@@ -260,6 +346,7 @@ export function createPetBubbleController(host: WebPetBubbleHost): WebPetBubbleC
     }
     speechBarEl = bar
     bubble.appendChild(bar)
+    syncBubblePlacement()
   }
 
   const clearBubbleTimer = (): void => {
@@ -283,6 +370,7 @@ export function createPetBubbleController(host: WebPetBubbleHost): WebPetBubbleC
     delete bubble.dataset.kind
     delete bubble.dataset.workState
     delete bubble.dataset.placement
+    delete bubble.dataset.align
   }
 
   const armBubbleTimer = (durationMs: number): void => {

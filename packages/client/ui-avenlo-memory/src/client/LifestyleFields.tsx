@@ -106,12 +106,13 @@ export function TextField({ label, value, onChange, disabled, type = 'text', max
  * @param props - 标签、当前字符串值、变更回调、禁用态与可选最大长度。
  * @returns 垂直布局的多行文本域组件。
  */
-export function TextArea({ label, value, onChange, disabled, maxLength }: {
+export function TextArea({ label, value, onChange, disabled, maxLength, rows = 3 }: {
   label: string
   value: string
   onChange: (value: string) => void
   disabled: boolean
   maxLength?: number | undefined
+  rows?: number | undefined
 }): React.JSX.Element {
   return (
     <HomeField label={label}>
@@ -120,7 +121,7 @@ export function TextArea({ label, value, onChange, disabled, maxLength }: {
         aria-label={label}
         value={value}
         disabled={disabled}
-        rows={3}
+        rows={rows}
         {...maxLength === undefined ? {} : { maxLength }}
         onChange={(event) => { onChange(event.currentTarget.value) }}
       />
@@ -133,17 +134,18 @@ export function TextArea({ label, value, onChange, disabled, maxLength }: {
  * @param props - 指标名称、0–100 数值、可选色调与可选告警读数标记。
  * @returns 包含标签、轨道及数字读数的指标条组件。
  */
-export function Meter({ label, value, tone = 'blue', alert = false }: {
+export function Meter({ label, value, tone = 'blue', alert = false, metricKey }: {
   label: string
   value: number
   tone?: MeterTone | undefined
   alert?: boolean | undefined
+  metricKey?: string | undefined
 }): React.JSX.Element {
   const clampedValue = Math.round(Math.max(0, Math.min(100, value)))
   const nonzero = clampedValue > 0
   return (
-    <div className={css.meter} data-tone={tone}>
-      <span>{label}</span>
+    <div className={css.meter} data-tone={tone} data-metric={metricKey}>
+      <span className={css.meterLabel}>{label}</span>
       <span className={css.track}>
         <meter className={homeCss.srMeter} min={0} max={100} value={clampedValue} aria-label={label} aria-valuenow={clampedValue} />
         <span

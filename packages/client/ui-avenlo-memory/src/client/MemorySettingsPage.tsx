@@ -25,6 +25,9 @@ export type MemorySettingsPageProps = Pick<PropsRuntime<'settings.section'>, 'us
   & PropsLocale<typeof NS>
   & InjectFace<MemorySettingsInjected>
 
+type PrimaryRetrievalMode = 'lexical' | 'api'
+type ApiEmbeddingProvider = Exclude<MemoryEmbeddingMode, 'lexical'>
+
 const MODE_DESC_KEYS: Readonly<Record<MemoryEmbeddingMode, MemoryKey>> = {
   lexical: 'memoryModeLexicalDesc',
   local: 'memoryModeLocalDesc',
@@ -62,6 +65,20 @@ export function MemorySettingsPage({
   const [copiedPath, setCopiedPath] = useState(false)
   const [warmingVectors, setWarmingVectors] = useState(false)
   const [warmStatusText, setWarmStatusText] = useState<string | null>(null)
+  const lastApiProviderRef = useRef<ApiEmbeddingProvider>(
+    state.mode !== 'lexical'
+      ? state.mode
+      : state.savedMode !== 'lexical'
+        ? state.savedMode
+        : state.remoteEndpoint.text.trim() !== ''
+          ? 'remote'
+          : state.endpoint.text.trim() !== ''
+            ? 'local'
+            : 'bailian',
+  )
+  if (state.mode !== 'lexical') {
+    lastApiProviderRef.current = state.mode
+  }
   const copyTimerRef = useRef<number | undefined>(undefined)
   const warmAbortRef = useRef<AbortController | null>(null)
 
@@ -108,9 +125,10 @@ export function MemorySettingsPage({
   }
 
   const copyStoragePath = (): void => {
-    const value = storageDir ?? '~/.dsh/avenlo/memory'
-    if (typeof navigator === 'undefined' || navigator.clipboard?.writeText === undefined) return
-    void navigator.clipboard.writeText(value).then(() => {
+    if (storageDir === undefined || storageDir.trim().length === 0) return
+    const clipboard = typeof navigator === 'undefined' ? undefined : Reflect.get(navigator, 'clipboard') as Clipboard | undefined
+    if (clipboard === undefined || typeof clipboard.writeText !== 'function') return
+    void clipboard.writeText(storageDir).then(() => {
       setCopiedPath(true)
       if (copyTimerRef.current !== undefined) window.clearTimeout(copyTimerRef.current)
       copyTimerRef.current = window.setTimeout(() => { setCopiedPath(false) }, 1800)
@@ -149,17 +167,13 @@ export function MemorySettingsPage({
     ? (savedBailianAuthorized ? 'success' : 'warning')
     : state.savedMode === 'remote'
       ? (savedRemoteAuthorized && state.configured ? 'success' : 'warning')
-      : state.savedMode === 'local' && state.configured
-        ? 'success'
-        : 'neutral'
+      : 'success'
 
   const statusDot: StateDotState = state.savedMode === 'bailian'
     ? (savedBailianAuthorized ? 'done' : 'warning')
     : state.savedMode === 'remote'
       ? (savedRemoteAuthorized && state.configured ? 'done' : 'warning')
-      : state.savedMode === 'local' && state.configured
-        ? 'done'
-        : 'idle'
+      : 'done'
 
   const updateWorkspaceSelection = (updater: (previous: readonly string[]) => readonly string[]): void => {
     const next = updater(workspaceIdsRef.current)
@@ -172,11 +186,17 @@ export function MemorySettingsPage({
     embedding.edit('remoteWorkspaceIds', JSON.stringify(next))
   }
 
-  const modeOptions: readonly SegmentedControlOption<MemoryEmbeddingMode>[] = [
+  const primaryMode: PrimaryRetrievalMode = state.mode === 'lexical' ? 'lexical' : 'api'
+  const activeApiProvider: ApiEmbeddingProvider = state.mode === 'lexical' ? lastApiProviderRef.current : state.mode
+
+  const modeOptions: readonly SegmentedControlOption<PrimaryRetrievalMode>[] = [
     { value: 'lexical', label: t('memoryModeLexicalChoice') },
-    { value: 'local', label: t('memoryModeLocalChoice') },
+    { value: 'api', label: t('memoryModeApiChoice') },
+  ]
+  const apiProviderOptions: readonly MemorySelectOption<ApiEmbeddingProvider>[] = [
     { value: 'bailian', label: t('memoryModeBailianChoice') },
     { value: 'remote', label: t('memoryModeRemoteChoice') },
+    { value: 'local', label: t('memoryModeLocalChoice') },
   ]
   const strategyOptions: readonly SegmentedControlOption<MemoryRecallStrategy>[] = [
     { value: 'model-first', label: t('memoryRecallModelFirst') },
@@ -236,27 +256,58 @@ export function MemorySettingsPage({
               <SegmentedControl
                 id="avenlo-memory-embedding-mode"
                 label={t('memoryEmbeddingModeLabel')}
-                value={state.mode}
+                value={primaryMode}
                 disabled={disabled}
                 options={modeOptions}
-                onChange={(next) => { embedding.edit('mode', next) }}
+                onChange={(next) => {
+                  if (next === 'lexical') {
+                    embedding.edit('mode', 'lexical')
+                  } else {
+                    embedding.edit('mode', lastApiProviderRef.current)
+                  }
+                }}
                 className={css.modeControl}
               />
             </div>
 
             <div
-              id={`avenlo-memory-embedding-mode-${state.mode}-panel`}
+              id={`avenlo-memory-embedding-mode-${primaryMode}-panel`}
               role="tabpanel"
-              aria-labelledby={`avenlo-memory-embedding-mode-${state.mode}`}
+              aria-labelledby={`avenlo-memory-embedding-mode-${primaryMode}`}
               className={css.modePanel}
             >
+              {primaryMode === 'api' && state.mode !== 'bailian' && (
+                <MemorySelectMenu
+                  id="avenlo-memory-api-provider"
+                  label={t('memoryApiProviderLabel')}
+                  value={activeApiProvider}
+                  disabled={disabled}
+                  options={apiProviderOptions}
+                  onChange={(next) => {
+                    lastApiProviderRef.current = next
+                    embedding.edit('mode', next)
+                  }}
+                />
+              )}
+
               <div className={css.modeSummary}>
                 <p className={css.modeDesc}>{t(MODE_DESC_KEYS[state.mode])}</p>
               </div>
 
               {state.mode === 'bailian' && (
                 <>
-                  <div className={css.fieldGrid}>
+                  <div className={css.fieldGridThree}>
+                    <MemorySelectMenu
+                      id="avenlo-memory-api-provider"
+                      label={t('memoryApiProviderLabel')}
+                      value={activeApiProvider}
+                      disabled={disabled}
+                      options={apiProviderOptions}
+                      onChange={(next) => {
+                        lastApiProviderRef.current = next
+                        embedding.edit('mode', next)
+                      }}
+                    />
                     <MemorySelectMenu
                       id="avenlo-memory-bailian-region"
                       label={t('memoryBailianRegion')}
@@ -603,47 +654,44 @@ export function MemorySettingsPage({
               <code className={css.storagePathFallback}>{t('memoryStoragePathFallback')}</code>
             )}
           </div>
-          <Button variant="outline" size="sm" onClick={copyStoragePath}>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={storageDir === undefined || storageDir.trim().length === 0}
+            title={storageDir === undefined ? t('memoryStoragePathFallback') : undefined}
+            onClick={copyStoragePath}
+          >
             {copiedPath ? t('memoryStorageCopied') : t('memoryStorageCopyPath')}
           </Button>
         </div>
-        <div className={css.fileListBlock}>
-          <span className={css.filesCaption}>{t('memoryStorageFilesHeading')}</span>
+        <details className={css.fileDisclosure}>
+          <summary className={css.fileDisclosureSummary}>
+            <span className={css.filesCaption}>{t('memoryStorageFilesHeading')}</span>
+          </summary>
           <ul className={css.fileList}>
             <li className={css.fileItem}>
-              <code className={css.fileName}>memories.json</code>
-              <span className={css.fileDesc}>{t('memoryFileMemoriesDesc')}</span>
+              <div className={css.fileCategoryHead}>
+                <span className={css.fileCategoryTitle}>{t('memoryStorageCatCoreTitle')}</span>
+                <span className={css.fileCategoryNote}>{t('memoryStorageCatCoreNote')}</span>
+              </div>
+              <span className={css.fileDesc}>{t('memoryStorageCatCoreDesc')}</span>
             </li>
             <li className={css.fileItem}>
-              <code className={css.fileName}>recent.json</code>
-              <span className={css.fileDesc}>{t('memoryFileRecentDesc')}</span>
+              <div className={css.fileCategoryHead}>
+                <span className={css.fileCategoryTitle}>{t('memoryStorageCatCacheTitle')}</span>
+                <span className={css.fileCategoryNote}>{t('memoryStorageCatCacheNote')}</span>
+              </div>
+              <span className={css.fileDesc}>{t('memoryStorageCatCacheDesc')}</span>
             </li>
             <li className={css.fileItem}>
-              <code className={css.fileName}>memory-preferences.json</code>
-              <span className={css.fileDesc}>{t('memoryFilePreferencesDesc')}</span>
-            </li>
-            <li className={css.fileItem}>
-              <code className={css.fileName}>{t('memoryFileCardsName')}</code>
-              <span className={css.fileDesc}>{t('memoryFileCardsDesc')}</span>
-            </li>
-            <li className={css.fileItem}>
-              <code className={css.fileName}>memory-ops.jsonl</code>
-              <span className={css.fileDesc}>{t('memoryFileOpsDesc')}</span>
-            </li>
-            <li className={css.fileItem}>
-              <code className={css.fileName}>memory-index.sqlite</code>
-              <span className={css.fileDesc}>{t('memoryFileIndexDbDesc')}</span>
-            </li>
-            <li className={css.fileItem}>
-              <code className={css.fileName}>memory-vectors.sqlite</code>
-              <span className={css.fileDesc}>{t('memoryFileVectorsDesc')}</span>
-            </li>
-            <li className={css.fileItem}>
-              <code className={css.fileName}>{t('memoryFilePersonaName')}</code>
-              <span className={css.fileDesc}>{t('memoryFilePersonaDesc')}</span>
+              <div className={css.fileCategoryHead}>
+                <span className={css.fileCategoryTitle}>{t('memoryStorageCatCompanionTitle')}</span>
+                <span className={css.fileCategoryNote}>{t('memoryStorageCatCompanionNote')}</span>
+              </div>
+              <span className={css.fileDesc}>{t('memoryStorageCatCompanionDesc')}</span>
             </li>
           </ul>
-        </div>
+        </details>
       </section>
 
       <section className={css.card} aria-labelledby="avenlo-memory-relations-heading" data-memory-relations-card="">

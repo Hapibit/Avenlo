@@ -334,9 +334,9 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     expect(screen.queryByRole('meter', { name: zh.energy })).toBeNull()
     expect(screen.queryByRole('meter', { name: zh.warmth })).toBeNull()
     expect(screen.queryByRole('meter', { name: zh.calm })).toBeNull()
-    expect(screen.queryByRole('meter', { name: zh.hunger })).toBeNull()
-    expect(screen.queryByRole('meter', { name: zh.thirst })).toBeNull()
-    expect(screen.queryByRole('meter', { name: zh.sleepiness })).toBeNull()
+    expect(screen.getAllByRole('meter', { name: zh.hunger })).toHaveLength(1)
+    expect(screen.getAllByRole('meter', { name: zh.thirst })).toHaveLength(1)
+    expect(screen.getAllByRole('meter', { name: zh.sleepiness })).toHaveLength(1)
   })
 
   it('renders compact empty-mind hint, drives 4-tier vibe + proactive + voiceEnabled + hotkey + nightly silent dream switches without ambientSight', async () => {

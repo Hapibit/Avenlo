@@ -448,32 +448,54 @@ export function PetProactiveSection({
           />
           <small className={css.hint}>{t('proactiveVoiceHint')}</small>
         </div>
-        <div className={css.settingMeta} data-pet-desktop-only={isWebCarrier === true ? 'true' : undefined}>
-          {isWebCarrier === true && (
-            <div className={css.fieldHeaderRow}>
-              <span className={css.statusPill}>{t('webDesktopOnlyBadge')}</span>
+        {isWebCarrier === true ? (
+          <details className={css.detailsCard} data-pet-desktop-only="true">
+            <summary>
+              <span>{t('voiceHotkeyLabel')}</span>
+              <span className={`${css.statusPill} ${css.webDesktopSummaryBadge}`}>{t('webDesktopOnlyBadge')}</span>
+            </summary>
+            <div className={css.detailsBody}>
+              <small className={css.hint}>{t('webDesktopOnlyHint')}</small>
+              <PetSelectMenu
+                label={t('voiceHotkeyLabel')}
+                value={activeHotkey}
+                options={hotkeyOptions}
+                disabled={!ready}
+                onChange={(nextHotkey) => {
+                  saveProactivePreference({
+                    proactiveChat: {
+                      enabled: currentProactive?.enabled ?? true,
+                      vibePreset: activePreset,
+                      voiceEnabled,
+                      voiceHotkey: nextHotkey,
+                    },
+                  }, { voiceHotkey: nextHotkey })
+                }}
+              />
+              <small className={css.hint}>{t('voiceHotkeyHint')}</small>
             </div>
-          )}
-          <PetSelectMenu
-            label={t('voiceHotkeyLabel')}
-            value={activeHotkey}
-            options={hotkeyOptions}
-            disabled={!ready}
-            onChange={(nextHotkey) => {
-              saveProactivePreference({
-                proactiveChat: {
-                  enabled: currentProactive?.enabled ?? true,
-                  vibePreset: activePreset,
-                  voiceEnabled,
-                  voiceHotkey: nextHotkey,
-                },
-              }, { voiceHotkey: nextHotkey })
-            }}
-          />
-          <small className={css.hint}>
-            {isWebCarrier === true ? `${t('voiceHotkeyHint')} ${t('webDesktopOnlyHint')}` : t('voiceHotkeyHint')}
-          </small>
-        </div>
+          </details>
+        ) : (
+          <div className={css.settingMeta}>
+            <PetSelectMenu
+              label={t('voiceHotkeyLabel')}
+              value={activeHotkey}
+              options={hotkeyOptions}
+              disabled={!ready}
+              onChange={(nextHotkey) => {
+                saveProactivePreference({
+                  proactiveChat: {
+                    enabled: currentProactive?.enabled ?? true,
+                    vibePreset: activePreset,
+                    voiceEnabled,
+                    voiceHotkey: nextHotkey,
+                  },
+                }, { voiceHotkey: nextHotkey })
+              }}
+            />
+            <small className={css.hint}>{t('voiceHotkeyHint')}</small>
+          </div>
+        )}
         {feedbackScope === 'proactive' && feedback !== null && (
           <p role={failed ? 'alert' : 'status'} className={css.feedback} data-tone={failed ? 'error' : undefined}>
             {t(feedback)}{failureDetail !== null && <span data-pet-failure-detail=""> {failureDetail}</span>}
@@ -486,138 +508,275 @@ export function PetProactiveSection({
       </div>
     </div>
 
-    <div className={css.settingItem} data-pet-desktop-only={isWebCarrier === true ? 'true' : undefined}>
-      <div className={css.settingRow}>
-        <div className={css.settingMeta}>
-          <div className={css.fieldHeaderRow}>
-            <span className={css.fieldLabel}>{t('desktopInteractionTitle')}</span>
-            {isWebCarrier === true && <span className={css.statusPill}>{t('webDesktopOnlyBadge')}</span>}
+    {isWebCarrier === true ? (
+      <div className={css.settingItem}>
+        <details className={css.detailsCard} data-pet-desktop-only="true">
+          <summary>
+            <span>{t('desktopInteractionTitle')}</span>
+            <span className={`${css.statusPill} ${css.webDesktopSummaryBadge}`}>{t('webDesktopOnlyBadge')}</span>
+          </summary>
+          <div className={css.detailsBody}>
+            <small className={css.hint}>{t('webDesktopOnlyHint')}</small>
+            <div className={css.settingMeta}>
+              <Checkbox
+                label={t('ambientSightEnabled')}
+                checked={ambientSightEnabled}
+                disabled={!ready}
+                onChange={(checked) => {
+                  saveProactivePreference({
+                    ambientSightEnabled: checked,
+                  }, { ambientSightEnabled: checked })
+                }}
+              />
+              <small className={css.hint}>{t('ambientSightHint')}</small>
+              <Checkbox
+                label={t('desktopWatchEnabled')}
+                checked={desktopWatchEnabled}
+                disabled={!ready}
+                onChange={(checked) => {
+                  saveProactivePreference({
+                    desktopInteraction: {
+                      ...currentDesktop,
+                      desktopWatchEnabled: checked,
+                    },
+                  }, { desktopWatchEnabled: checked })
+                }}
+              />
+              <small className={css.hint}>{t('desktopWatchHint')}</small>
+            </div>
+            <div className={css.subPanel}>
+              <label htmlFor={`${fieldId}-warehouse-dir`} className={css.field}>
+                <span className={css.fieldLabel}>{t('warehouseDirLabel')}</span>
+                <div className={css.toolbar}>
+                  <Input
+                    id={`${fieldId}-warehouse-dir`}
+                    type="text"
+                    value={warehouseDraft ?? savedWarehouseDir}
+                    placeholder={t('warehouseDirPlaceholder')}
+                    disabled={!ready}
+                    onCompositionStart={() => { warehouseComposingRef.current = true }}
+                    onCompositionEnd={() => { warehouseComposingRef.current = false }}
+                    onChange={(event) => { setWarehouseDraft(event.target.value) }}
+                    onBlur={commitWarehouseDraft}
+                    onKeyDown={(event) => {
+                      const composing = warehouseComposingRef.current
+                        || event.nativeEvent.isComposing
+                        || Reflect.get(event.nativeEvent, 'keyCode') === 229
+                      if (event.key === 'Enter' && !composing) {
+                        event.preventDefault()
+                        commitWarehouseDraft()
+                      }
+                    }}
+                  />
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={!ready || warehouseDraft === null || warehouseDraft.trim() === savedWarehouseDir}
+                    title={(warehouseDraft === null || warehouseDraft.trim() === savedWarehouseDir) ? t('disabledHintModifyPathToSave') : undefined}
+                    onClick={commitWarehouseDraft}
+                  >
+                    {t('warehouseDirSave')}
+                  </Button>
+                </div>
+                <small className={css.hint}>{t('warehouseDirHint')}</small>
+              </label>
+              <PetOrganizerRulesSection
+                petId={petId}
+                fieldId={fieldId}
+                ready={ready}
+                savedRules={currentDesktop?.organizeRules}
+                warehouseDir={warehouseDraft ?? savedWarehouseDir}
+                t={t}
+                failureDetail={feedbackScope === 'proactive' && failed ? failureDetail : null}
+                onSaveRules={rules => saveProactivePreferenceAsync({
+                  desktopInteraction: {
+                    ...currentDesktop,
+                    organizeRules: rules,
+                  },
+                }, { organizeRules: rules }, undefined, 'organizerRulesSaved')}
+                {...(previewOrganizeFiles === undefined ? {} : { previewOrganizeFiles })}
+              />
+              <PetOrganizerLedgerSection
+                petId={petId}
+                fieldId={fieldId}
+                ready={ready}
+                warehouseDir={warehouseDraft ?? savedWarehouseDir}
+                t={t}
+                {...(listOrganizedEntries === undefined ? {} : { listOrganizedEntries })}
+                {...(listOrganizeCategories === undefined ? {} : { listOrganizeCategories })}
+                {...(openOrganizedEntry === undefined ? {} : { openOrganizedEntry })}
+                {...(refileOrganizedEntry === undefined ? {} : { refileOrganizedEntry })}
+                {...(undoOrganizedEntry === undefined ? {} : { undoOrganizedEntry })}
+              />
+              <div className={css.settingMeta}>
+                <Checkbox
+                  label={t('edgePeekEnabled')}
+                  checked={edgePeekEnabled}
+                  disabled={!ready}
+                  onChange={(checked) => {
+                    saveProactivePreference({
+                      desktopInteraction: {
+                        ...currentDesktop,
+                        edgePeekEnabled: checked,
+                      },
+                    }, { edgePeekEnabled: checked })
+                  }}
+                />
+                <small className={css.hint}>{t('edgePeekHint')}</small>
+              </div>
+              <div className={css.settingMeta}>
+                <Checkbox
+                  label={t('windowSupervisorEnabled')}
+                  checked={windowSupervisorEnabled}
+                  disabled={!ready}
+                  onChange={(checked) => {
+                    saveProactivePreference({
+                      desktopInteraction: {
+                        ...currentDesktop,
+                        windowSupervisorEnabled: checked,
+                      },
+                    }, { windowSupervisorEnabled: checked })
+                  }}
+                />
+                <small className={css.hint}>{t('windowSupervisorHint')}</small>
+              </div>
+            </div>
           </div>
-          {isWebCarrier === true && <small className={css.hint}>{t('webDesktopOnlyHint')}</small>}
-          <Checkbox
-            label={t('ambientSightEnabled')}
-            checked={ambientSightEnabled}
-            disabled={!ready}
-            onChange={(checked) => {
-              saveProactivePreference({
-                ambientSightEnabled: checked,
-              }, { ambientSightEnabled: checked })
-            }}
-          />
-          <small className={css.hint}>{t('ambientSightHint')}</small>
-          <Checkbox
-            label={t('desktopWatchEnabled')}
-            checked={desktopWatchEnabled}
-            disabled={!ready}
-            onChange={(checked) => {
-              saveProactivePreference({
-                desktopInteraction: {
-                  ...currentDesktop,
-                  desktopWatchEnabled: checked,
-                },
-              }, { desktopWatchEnabled: checked })
-            }}
-          />
-          <small className={css.hint}>{t('desktopWatchHint')}</small>
-        </div>
+        </details>
       </div>
-      <div className={css.subPanel}>
-        <label htmlFor={`${fieldId}-warehouse-dir`} className={css.field}>
-          <span className={css.fieldLabel}>{t('warehouseDirLabel')}</span>
-          <div className={css.toolbar}>
-            <Input
-              id={`${fieldId}-warehouse-dir`}
-              type="text"
-              value={warehouseDraft ?? savedWarehouseDir}
-              placeholder={t('warehouseDirPlaceholder')}
+    ) : (
+      <div className={css.settingItem}>
+        <div className={css.settingRow}>
+          <div className={css.settingMeta}>
+            <div className={css.fieldHeaderRow}>
+              <span className={css.fieldLabel}>{t('desktopInteractionTitle')}</span>
+            </div>
+            <Checkbox
+              label={t('ambientSightEnabled')}
+              checked={ambientSightEnabled}
               disabled={!ready}
-              onCompositionStart={() => { warehouseComposingRef.current = true }}
-              onCompositionEnd={() => { warehouseComposingRef.current = false }}
-              onChange={(event) => { setWarehouseDraft(event.target.value) }}
-              onBlur={commitWarehouseDraft}
-              onKeyDown={(event) => {
-                const composing = warehouseComposingRef.current
-                  || event.nativeEvent.isComposing
-                  || Reflect.get(event.nativeEvent, 'keyCode') === 229
-                if (event.key === 'Enter' && !composing) {
-                  event.preventDefault()
-                  commitWarehouseDraft()
-                }
+              onChange={(checked) => {
+                saveProactivePreference({
+                  ambientSightEnabled: checked,
+                }, { ambientSightEnabled: checked })
               }}
             />
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={!ready || warehouseDraft === null || warehouseDraft.trim() === savedWarehouseDir}
-              onClick={commitWarehouseDraft}
-            >
-              {t('warehouseDirSave')}
-            </Button>
+            <small className={css.hint}>{t('ambientSightHint')}</small>
+            <Checkbox
+              label={t('desktopWatchEnabled')}
+              checked={desktopWatchEnabled}
+              disabled={!ready}
+              onChange={(checked) => {
+                saveProactivePreference({
+                  desktopInteraction: {
+                    ...currentDesktop,
+                    desktopWatchEnabled: checked,
+                  },
+                }, { desktopWatchEnabled: checked })
+              }}
+            />
+            <small className={css.hint}>{t('desktopWatchHint')}</small>
           </div>
-          <small className={css.hint}>{t('warehouseDirHint')}</small>
-        </label>
-        <PetOrganizerRulesSection
-          petId={petId}
-          fieldId={fieldId}
-          ready={ready}
-          savedRules={currentDesktop?.organizeRules}
-          warehouseDir={warehouseDraft ?? savedWarehouseDir}
-          t={t}
-          failureDetail={feedbackScope === 'proactive' && failed ? failureDetail : null}
-          onSaveRules={rules => saveProactivePreferenceAsync({
-            desktopInteraction: {
-              ...currentDesktop,
-              organizeRules: rules,
-            },
-          }, { organizeRules: rules }, undefined, 'organizerRulesSaved')}
-          {...(previewOrganizeFiles === undefined ? {} : { previewOrganizeFiles })}
-        />
-        <PetOrganizerLedgerSection
-          petId={petId}
-          fieldId={fieldId}
-          ready={ready}
-          warehouseDir={warehouseDraft ?? savedWarehouseDir}
-          t={t}
-          {...(listOrganizedEntries === undefined ? {} : { listOrganizedEntries })}
-          {...(listOrganizeCategories === undefined ? {} : { listOrganizeCategories })}
-          {...(openOrganizedEntry === undefined ? {} : { openOrganizedEntry })}
-          {...(refileOrganizedEntry === undefined ? {} : { refileOrganizedEntry })}
-          {...(undoOrganizedEntry === undefined ? {} : { undoOrganizedEntry })}
-        />
-        <div className={css.settingMeta}>
-          <Checkbox
-            label={t('edgePeekEnabled')}
-            checked={edgePeekEnabled}
-            disabled={!ready}
-            onChange={(checked) => {
-              saveProactivePreference({
-                desktopInteraction: {
-                  ...currentDesktop,
-                  edgePeekEnabled: checked,
-                },
-              }, { edgePeekEnabled: checked })
-            }}
-          />
-          <small className={css.hint}>{t('edgePeekHint')}</small>
         </div>
-        <div className={css.settingMeta}>
-          <Checkbox
-            label={t('windowSupervisorEnabled')}
-            checked={windowSupervisorEnabled}
-            disabled={!ready}
-            onChange={(checked) => {
-              saveProactivePreference({
-                desktopInteraction: {
-                  ...currentDesktop,
-                  windowSupervisorEnabled: checked,
-                },
-              }, { windowSupervisorEnabled: checked })
-            }}
+        <div className={css.subPanel}>
+          <label htmlFor={`${fieldId}-warehouse-dir`} className={css.field}>
+            <span className={css.fieldLabel}>{t('warehouseDirLabel')}</span>
+            <div className={css.toolbar}>
+              <Input
+                id={`${fieldId}-warehouse-dir`}
+                type="text"
+                value={warehouseDraft ?? savedWarehouseDir}
+                placeholder={t('warehouseDirPlaceholder')}
+                disabled={!ready}
+                onCompositionStart={() => { warehouseComposingRef.current = true }}
+                onCompositionEnd={() => { warehouseComposingRef.current = false }}
+                onChange={(event) => { setWarehouseDraft(event.target.value) }}
+                onBlur={commitWarehouseDraft}
+                onKeyDown={(event) => {
+                  const composing = warehouseComposingRef.current
+                    || event.nativeEvent.isComposing
+                    || Reflect.get(event.nativeEvent, 'keyCode') === 229
+                  if (event.key === 'Enter' && !composing) {
+                    event.preventDefault()
+                    commitWarehouseDraft()
+                  }
+                }}
+              />
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!ready || warehouseDraft === null || warehouseDraft.trim() === savedWarehouseDir}
+                title={(warehouseDraft === null || warehouseDraft.trim() === savedWarehouseDir) ? t('disabledHintModifyPathToSave') : undefined}
+                onClick={commitWarehouseDraft}
+              >
+                {t('warehouseDirSave')}
+              </Button>
+            </div>
+            <small className={css.hint}>{t('warehouseDirHint')}</small>
+          </label>
+          <PetOrganizerRulesSection
+            petId={petId}
+            fieldId={fieldId}
+            ready={ready}
+            savedRules={currentDesktop?.organizeRules}
+            warehouseDir={warehouseDraft ?? savedWarehouseDir}
+            t={t}
+            failureDetail={feedbackScope === 'proactive' && failed ? failureDetail : null}
+            onSaveRules={rules => saveProactivePreferenceAsync({
+              desktopInteraction: {
+                ...currentDesktop,
+                organizeRules: rules,
+              },
+            }, { organizeRules: rules }, undefined, 'organizerRulesSaved')}
+            {...(previewOrganizeFiles === undefined ? {} : { previewOrganizeFiles })}
           />
-          <small className={css.hint}>{t('windowSupervisorHint')}</small>
+          <PetOrganizerLedgerSection
+            petId={petId}
+            fieldId={fieldId}
+            ready={ready}
+            warehouseDir={warehouseDraft ?? savedWarehouseDir}
+            t={t}
+            {...(listOrganizedEntries === undefined ? {} : { listOrganizedEntries })}
+            {...(listOrganizeCategories === undefined ? {} : { listOrganizeCategories })}
+            {...(openOrganizedEntry === undefined ? {} : { openOrganizedEntry })}
+            {...(refileOrganizedEntry === undefined ? {} : { refileOrganizedEntry })}
+            {...(undoOrganizedEntry === undefined ? {} : { undoOrganizedEntry })}
+          />
+          <div className={css.settingMeta}>
+            <Checkbox
+              label={t('edgePeekEnabled')}
+              checked={edgePeekEnabled}
+              disabled={!ready}
+              onChange={(checked) => {
+                saveProactivePreference({
+                  desktopInteraction: {
+                    ...currentDesktop,
+                    edgePeekEnabled: checked,
+                  },
+                }, { edgePeekEnabled: checked })
+              }}
+            />
+            <small className={css.hint}>{t('edgePeekHint')}</small>
+          </div>
+          <div className={css.settingMeta}>
+            <Checkbox
+              label={t('windowSupervisorEnabled')}
+              checked={windowSupervisorEnabled}
+              disabled={!ready}
+              onChange={(checked) => {
+                saveProactivePreference({
+                  desktopInteraction: {
+                    ...currentDesktop,
+                    windowSupervisorEnabled: checked,
+                  },
+                }, { windowSupervisorEnabled: checked })
+              }}
+            />
+            <small className={css.hint}>{t('windowSupervisorHint')}</small>
+          </div>
         </div>
       </div>
-    </div>
+    )}
 
     <div className={css.settingItem}>
       <div className={css.settingRow}>

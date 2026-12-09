@@ -16,11 +16,14 @@ import {
   downloadStandaloneExplainHtml,
   en,
   EXPLAIN_OFFLINE_CSP,
+  EXPLAIN_STATE_WIRE_KIND,
   EXPLAIN_WIDGET_TOOL_NAME,
   explainFramePool,
+  explainStateSnapshotStore,
   ExplainWidgetCard,
   MAX_EXPLAIN_EXPORT_STEM_CHARS,
   zh,
+  type ExplainStateSnapshot,
   type ExplainToolViewCardProps,
 } from '../src/client/index.ts'
 
@@ -166,7 +169,7 @@ describe('buildStandaloneExplainHtml', () => {
     expect(doc).not.toContain('window.avenloMath=')
   })
 
-  it('embeds offline window.avenloExplain no-op shim and lazy avenloMath runtime when referenced', () => {
+  it('embeds offline window.avenloExplain state bridge (setState/getSnapshot/restoreSnapshot) and lazy avenloMath runtime when referenced', () => {
     const mathHtml = '<div id="plot"></div><script>window.avenloMath.render2D("#plot", {})</script>'
     const doc = buildStandaloneExplainHtml({
       title: '微积分面积演示',
@@ -184,6 +187,8 @@ describe('buildStandaloneExplainHtml', () => {
         sendPrompt(text: string): boolean
         reportReaction(payload: unknown): boolean
         setState(payload: unknown): boolean
+        getSnapshot(): ExplainStateSnapshot | null
+        restoreSnapshot(snapshot: unknown): boolean
       }
     } = {}
     runInNewContext(shimCode ?? '', {
@@ -192,10 +197,99 @@ describe('buildStandaloneExplainHtml', () => {
     })
     expect(sandboxWindow.avenloExplain).toBeDefined()
     expect(Object.isFrozen(sandboxWindow.avenloExplain)).toBe(true)
-    expect(sandboxWindow.avenloExplain?.setState({ step: 1 })).toBe(false)
+    expect(sandboxWindow.avenloExplain?.getSnapshot()).toBeNull()
+    expect(sandboxWindow.avenloExplain?.setState({ step: 1, summary: '黎曼和', params: { n: 16 } })).toBe(true)
+    expect(sandboxWindow.avenloExplain?.getSnapshot()).toEqual({
+      summary: '#1 · 黎曼和 · n=16',
+      step: 1,
+      params: { n: 16 },
+    })
+    expect(sandboxWindow.avenloExplain?.setState(null)).toBe(false)
     expect(sandboxWindow.avenloExplain?.reportReaction({ kind: 'aha', topic: 'demo' })).toBe(false)
     expect(sandboxWindow.avenloExplain?.fillPrompt('hi')).toBe(false)
     expect(sandboxWindow.avenloExplain?.sendPrompt('hi')).toBe(false)
+  })
+
+  it('embeds and restores initialSnapshot safely (escaping </script>) and restores slider controls offline', () => {
+    const html = '<div class="sim"><input id="cwnd" type="range" value="1"><input id="fast" type="checkbox"></div>'
+    const doc = buildStandaloneExplainHtml({
+      title: '拥塞窗口',
+      html,
+      theme: { colorScheme: 'light', vars: {} },
+      initialSnapshot: {
+        step: 4,
+        summary: '拥塞避免 </script><script>alert(1)</script>',
+        params: { cwnd: 18, mode: 'cubic' },
+        controls: { 'id:cwnd': '18', 'id:fast': true },
+      },
+    })
+
+    expect(doc).not.toContain('</script><script>alert(1)')
+    expect(doc).toContain('\\u003c\\u002fscript\\u003e')
+    const scripts = [...doc.matchAll(/<script>([\s\S]*?)<\/script>/gu)].map(match => match[1] ?? '')
+    const bridgeCode = scripts[0] ?? ''
+
+    const rootEl = document.createElement('div')
+    rootEl.innerHTML = '<header><p data-avenlo-standalone-state="" hidden></p></header><div class="avenlo-standalone-body">' + html + '</div>'
+    const rangeInput = rootEl.querySelector<HTMLInputElement>('#cwnd')!
+    const checkboxInput = rootEl.querySelector<HTMLInputElement>('#fast')!
+    const inputEvents = vi.fn()
+    const changeEvents = vi.fn()
+    rangeInput.addEventListener('input', inputEvents)
+    checkboxInput.addEventListener('change', changeEvents)
+
+    const restoredEvents: unknown[] = []
+    const sandboxWindow: {
+      avenloExplain?: {
+        getSnapshot(): ExplainStateSnapshot | null
+        setState(payload: unknown): boolean
+      }
+      dispatchEvent: (ev: Event) => boolean
+    } = {
+      dispatchEvent: (ev: Event) => {
+        restoredEvents.push((ev as CustomEvent<unknown>).detail)
+        return true
+      },
+    }
+    const execStandalone = new Function('window', 'document', 'Event', 'CustomEvent', bridgeCode) as (
+      win: typeof sandboxWindow,
+      docObj: {
+        readyState: string
+        querySelector: (sel: string) => Element | null
+        body: HTMLElement
+        currentScript: null
+      },
+      evCtor: typeof Event,
+      customEvCtor: typeof CustomEvent,
+    ) => void
+    execStandalone(
+      sandboxWindow,
+      {
+        readyState: 'complete',
+        querySelector: sel => rootEl.querySelector(sel),
+        body: rootEl,
+        currentScript: null,
+      },
+      Event,
+      CustomEvent,
+    )
+
+    expect(rangeInput.value).toBe('18')
+    expect(checkboxInput.checked).toBe(true)
+    expect(inputEvents).toHaveBeenCalledTimes(1)
+    expect(changeEvents).toHaveBeenCalledTimes(1)
+    expect(restoredEvents).toHaveLength(1)
+    expect(sandboxWindow.avenloExplain?.getSnapshot()).toMatchObject({
+      step: 4,
+      params: { cwnd: 18, mode: 'cubic' },
+      controls: { 'id:cwnd': '18', 'id:fast': true },
+    })
+
+    // Continued offline interaction via setState updates state banner and snapshot
+    rangeInput.value = '24'
+    expect(sandboxWindow.avenloExplain?.setState({ step: 5, summary: '快速恢复', params: { cwnd: 24 } })).toBe(true)
+    expect(rootEl.querySelector('[data-avenlo-standalone-state]')?.textContent).toBe('#5 · 快速恢复 · cwnd=24')
+    expect(sandboxWindow.avenloExplain?.getSnapshot()?.controls?.['id:cwnd']).toBe('24')
   })
 
   it('applies dark and light theme variables cleanly and neutralizes unsafe CSS token values', () => {
@@ -327,6 +421,7 @@ describe('standalone export & source copy helpers and ExplainWidgetCard overflow
       root = undefined
     }
     explainFramePool.clear()
+    explainStateSnapshotStore.clear()
     container.remove()
     if (originalClipboard !== undefined) {
       Object.defineProperty(navigator, 'clipboard', originalClipboard)
@@ -353,7 +448,7 @@ describe('standalone export & source copy helpers and ExplainWidgetCard overflow
   it('keeps symmetric non-empty zh and en locale keys for export and copy actions', () => {
     expect(Object.keys(en).sort()).toEqual(Object.keys(zh).sort())
     expect(zh.exportStandaloneHtml).toBe('导出独立交互页 (.html)')
-    expect(zh.copyWidgetSource).toBe('复制图解源码')
+    expect(zh.copyWidgetSource).toBe('复制卡片源码')
     expect(en.exportStandaloneHtml.length).toBeGreaterThan(0)
     expect(en.copyWidgetSource.length).toBeGreaterThan(0)
     expect(zh.receiptExportHtml.length).toBeGreaterThan(0)
@@ -416,6 +511,26 @@ describe('standalone export & source copy helpers and ExplainWidgetCard overflow
       })))
     })
 
+    // Simulate live interaction snapshot before exporting standalone HTML
+    const mountedIframe = container.querySelector<HTMLIFrameElement>('iframe')
+    expect(mountedIframe?.contentWindow).not.toBeNull()
+    await act(async () => {
+      window.dispatchEvent(new MessageEvent('message', {
+        source: mountedIframe!.contentWindow,
+        data: {
+          type: EXPLAIN_STATE_WIRE_KIND,
+          token: 'call-export-1:0',
+          summary: '#3 · 拥塞避免 · cwnd=12',
+          snapshot: {
+            step: 3,
+            summary: '#3 · 拥塞避免 · cwnd=12',
+            params: { cwnd: 12 },
+            controls: { 'id:slider-cwnd': '12' },
+          },
+        },
+      }))
+    })
+
     // Zero extra buttons cluttering the card header: only expand, reset, and overflow trigger
     const headerButtons = Array.from(container.querySelectorAll('div[data-avenlo-explain-card="ready"] > div:first-child button'))
     expect(headerButtons.length).toBe(3)
@@ -458,6 +573,8 @@ describe('standalone export & source copy helpers and ExplainWidgetCard overflow
     })
     expect(exportedText).toContain('default-src &#39;none&#39;')
     expect(exportedText).toContain(widgetHtml)
+    expect(exportedText).toContain('"id:slider-cwnd":"12"')
+    expect(exportedText).toContain('#3 · 拥塞避免 · cwnd=12')
 
     // 2. Open overflow menu and invoke "复制图解源码"
     await act(async () => { moreBtn?.click() })

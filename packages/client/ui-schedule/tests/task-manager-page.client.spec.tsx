@@ -904,11 +904,14 @@ describe('Task manager catalog', () => {
     h.update({ status: 'ready' })
     expect(screen.getByRole('status').textContent).toContain(en['list.empty'])
     // The mock keeps one creation entry in the empty state whether or not a
-    // query is active, so the action never disappears behind a filter.
+    // query is active, so the action never disappears behind a filter, and hides
+    // the duplicate top-right New button while empty.
     expect(emptyNewTaskButton().textContent).toBe(en['empty.action'])
+    expect(screen.queryByRole('button', { name: en['new.action'] })).toBeNull()
     fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'missing' } })
     expect(screen.getByRole('status').textContent).toContain(en['list.empty'])
     expect(emptyNewTaskButton().textContent).toBe(en['empty.action'])
+    expect(screen.queryByRole('button', { name: en['new.action'] })).toBeNull()
   })
 
   it('keeps previously loaded rows available during loading and errors', () => {
@@ -1530,7 +1533,7 @@ describe('Task manager details', () => {
 
   it('renders Chinese labels and local time without translating stored user data', () => {
     mount({}, zh)
-    expect(screen.getByRole('heading', { level: 1, name: '自动化任务' })).toBeDefined()
+    expect(screen.getByRole('heading', { level: 1, name: '定时任务' })).toBeDefined()
     expect(screen.getByRole('searchbox', { name: '搜索任务' })).toBeDefined()
     const statuses = screen.getByRole('group', { name: '任务状态' })
     expect(within(statuses).getAllByRole('button')[0]?.textContent).toBe('全部')
@@ -1559,7 +1562,7 @@ describe('Task manager details', () => {
     h.view.rerender(<TaskManagerPage {...h.props} t={makeTranslate(zh)} />)
     expect(time?.textContent).toBe(absoluteNextRun(at.scheduledAt, zh))
     expect(relativeText(row)).toBe(relativeNextRun(at.scheduledAt, zh))
-    expect(screen.getByRole('heading', { level: 1, name: '自动化任务' })).toBeDefined()
+    expect(screen.getByRole('heading', { level: 1, name: '定时任务' })).toBeDefined()
   })
 
   it('states the next run in the device zone even when the rule stores another one', () => {

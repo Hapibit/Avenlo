@@ -496,7 +496,8 @@ it('requests an imported appearance without changing last-good display before an
   fireEvent.change(screen.getByRole('textbox', { name: zh.appearanceVersion }), { target: { value: '2' } })
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh.applyAppearance })) })
   expect(f.configure).toHaveBeenCalledWith({ appearance: { id: 'grown', version: '2' } }, 3, expect.any(AbortSignal))
-  expect(screen.getAllByText('original · 1').length).toBeGreaterThan(0)
+  expect(screen.getAllByText('自定义形象（版本 1）').length).toBeGreaterThan(0)
+  expect(screen.queryByText('original · 1')).toBeNull()
   expect(screen.getByRole('status').textContent).toContain(zh.prepared)
 })
 
@@ -794,7 +795,8 @@ it('explicitly requests the full Dafeiyu actions for the selected pet without re
   expect(importBuiltinPetAppearance).not.toHaveBeenCalled()
   fireEvent.click(screen.getByRole('button', { name: '使用大肥鱼完整动作' }))
   await waitFor(() =>{  expect(importBuiltinPetAppearance).toHaveBeenCalledWith('avenlo-pet', f.view.revision, expect.any(AbortSignal)) })
-  expect(screen.getAllByText('custom · 1')).toHaveLength(1)
+  expect(screen.getAllByText('自定义形象（版本 1）')).toHaveLength(1)
+  expect(screen.queryByText('custom · 1')).toBeNull()
 })
 it('does not reimport an already selected full action pack', async () => {
   const f = fixture()

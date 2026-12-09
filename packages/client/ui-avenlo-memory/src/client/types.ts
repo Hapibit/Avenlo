@@ -1,7 +1,7 @@
 /** JSON-compatible data and callbacks owned by the memory entry. */
 import type { SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { SettingsFormActions } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { MemoryId, MemoryOverview, MemoryCategory, MemoryScope, MemoryRecord, MemoryOwnerCommand, MemoryOwnerPlan, MemoryOwnerResult, MemoryLedgerReport } from '@deepseek-ai/dsh-avenlo-memory/types'
+import type { MemoryId, MemoryOverview, MemoryCategory, MemoryScope, MemoryRecord, MemoryOwnerCommand, MemoryOwnerPlan, MemoryOwnerResult, MemoryLedgerReport, MemoryHealthReport, MemoryDreamHygieneResult } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { PersonaRecord, PersonaUpdate, GrowthId, GrowthUpdate, CompanionSnapshot, CompanionStyle, PersonaBaseline, GrowthEvolutionResult, GrowthEvolutionScope, CompanionPetAction } from '@deepseek-ai/dsh-avenlo-companion/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { MemoryPreference, MemoryPreferenceUpdate } from '@deepseek-ai/dsh-avenlo-memory/types'
@@ -101,6 +101,37 @@ export interface CompanionPetDigestItem {
   readonly updatedAt: string
 }
 
+/** Origin source of a unified daily briefing item across todos, companion promises, and memory promises. */
+export type CompanionDailyBriefingSource = 'pet-todo' | 'companion-promise' | 'memory-promise'
+
+/** Contextual trigger cue classifying urgency in the daily briefing card. */
+export type CompanionDailyBriefingCue = 'overdue' | 'due-soon' | 'time-window' | 'return-greeting' | 'idle-gentle'
+
+/** Deduplicated cross-source item rendered inside the companion home Today's Briefing card. */
+export interface CompanionDailyBriefingItem {
+  readonly id: string
+  readonly source: CompanionDailyBriefingSource
+  readonly text: string
+  readonly dueAt?: number | undefined
+  readonly targetDate?: string | undefined
+  readonly triggerCue: CompanionDailyBriefingCue
+  readonly priority: number
+  readonly rawId?: string | undefined
+  readonly updatedAt?: number | undefined
+}
+
+/** Due learning-memory item returned for the active-recall self-test queue. */
+export interface MemoryDueStudyReviewItem {
+  readonly record: MemoryRecord
+  readonly urgency: number
+}
+
+/** Pending organized memory suggestions awaiting owner confirmation or dismissal. */
+export interface MemoryPendingSuggestionsSummary {
+  readonly count: number
+  readonly previews: readonly { readonly id: string; readonly text: string }[]
+}
+
 /** Partial update accepted by proactive chat, voice playback, and hotkey controls. */
 export interface CompanionProactiveBudgetPatch {
   readonly enabled?: boolean | undefined
@@ -190,6 +221,7 @@ export interface CompanionHumanActions {
   ) => Promise<CompanionConsolidateResult>
   getCueStatus?: (sessionId: string | undefined, signal: AbortSignal) => Promise<MemoryDigestCueInfo>
   getPetDigest?: (signal: AbortSignal, sessionId?: string) => Promise<readonly CompanionPetDigestItem[]>
+  getDailyBriefing?: (signal: AbortSignal, sessionId?: string) => Promise<readonly CompanionDailyBriefingItem[]>
   ambientOverview?: (signal: AbortSignal) => Promise<CompanionAmbientNow>
   watchAmbient?: (signal: AbortSignal) => AsyncIterable<CompanionAmbientNow>
   savePersona: (update: PersonaUpdate, expected: Pick<PersonaRecord, 'name' | 'description' | 'style'>, signal: AbortSignal) => Promise<PersonaRecord>
@@ -276,8 +308,17 @@ export interface MemoryEntryInjected {
   undo: (id: string, signal: AbortSignal) => Promise<EntryActionResult>
   promoteToGlobal?: (id: MemoryId, signal: AbortSignal) => Promise<EntryActionResult>
   reverifyRecord?: (id: MemoryId, signal: AbortSignal) => Promise<EntryActionResult>
+  listDueStudyReviews?: (signal: AbortSignal, limit?: number) => Promise<readonly MemoryDueStudyReviewItem[]>
   recordStudyReview?: (id: MemoryId, rating: 1 | 2 | 3 | 4, signal: AbortSignal) => Promise<{ promotedToMastered?: boolean }>
+  listPendingSuggestions?: (sessionId: SessionId, signal: AbortSignal) => Promise<MemoryPendingSuggestionsSummary>
+  settlePendingSuggestions?: (
+    sessionId: SessionId,
+    signal: AbortSignal,
+  ) => Promise<{ readonly committed: number; readonly drafts: number; readonly abstained: number }>
+  dismissPendingSuggestions?: (sessionId: SessionId, signal: AbortSignal) => Promise<{ readonly dismissed: number }>
   rollbackCausalClosure?: (targetId: string, signal: AbortSignal) => Promise<EntryActionResult>
+  inspectHealth?: (signal: AbortSignal) => Promise<MemoryHealthReport>
+  runDreamHygiene?: (signal: AbortSignal) => Promise<MemoryDreamHygieneResult>
   scanLocalCardEdits?: (signal: AbortSignal) => Promise<MemoryLocalCardScanReport>
   commitLocalCardEdits?: (
     diffs: readonly MemoryLocalCardDiff[],
@@ -316,11 +357,18 @@ export interface MemoryOwnerInjected {
   consolidateNow?: CompanionHumanActions['consolidateNow']
   getCueStatus?: CompanionHumanActions['getCueStatus']
   getPetDigest?: CompanionHumanActions['getPetDigest']
+  getDailyBriefing?: CompanionHumanActions['getDailyBriefing']
   requestReview?: (sessionId: SessionId, signal: AbortSignal) => Promise<{ text: string }>
   verifyLedger?: (signal: AbortSignal) => Promise<MemoryLedgerReport>
+  inspectHealth?: (signal: AbortSignal) => Promise<MemoryHealthReport>
+  runDreamHygiene?: (signal: AbortSignal) => Promise<MemoryDreamHygieneResult>
   promoteToGlobal?: (id: MemoryId, signal: AbortSignal) => Promise<EntryActionResult>
   reverifyRecord?: (id: MemoryId, signal: AbortSignal) => Promise<EntryActionResult>
+  listDueStudyReviews?: (signal: AbortSignal, limit?: number) => Promise<readonly MemoryDueStudyReviewItem[]>
   recordStudyReview?: (id: MemoryId, rating: 1 | 2 | 3 | 4, signal: AbortSignal) => Promise<{ promotedToMastered?: boolean }>
+  listPendingSuggestions?: MemoryEntryInjected['listPendingSuggestions']
+  settlePendingSuggestions?: MemoryEntryInjected['settlePendingSuggestions']
+  dismissPendingSuggestions?: MemoryEntryInjected['dismissPendingSuggestions']
   rollbackCausalClosure?: (targetId: string, signal: AbortSignal) => Promise<EntryActionResult>
   scanLocalCardEdits?: (signal: AbortSignal) => Promise<MemoryLocalCardScanReport>
   commitLocalCardEdits?: (

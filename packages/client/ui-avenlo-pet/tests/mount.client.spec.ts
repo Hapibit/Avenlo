@@ -1971,6 +1971,7 @@ it('isolates proactiveVoiceEnabled per pet across multiple mounted pets', async 
     if (alphaStream === undefined || betaStream === undefined) throw new Error('whisper streams missing')
 
     const expiresAt = Date.now() + 10_000
+    // Both pets must strictly honor the `silentNotice: true` quiet contract (bubble-only, zero TTS).
     betaStream.push({
       petId: 'pet-cat',
       sessionId: 'shared-session',
@@ -1980,19 +1981,46 @@ it('isolates proactiveVoiceEnabled per pet across multiple mounted pets', async 
       expiresAt,
       silentNotice: true,
     })
+    alphaStream.push({
+      petId: 'avenlo-pet',
+      sessionId: 'shared-session',
+      requestId: 'silent-alpha-1',
+      generation: 2,
+      text: '小鱼安静冒泡',
+      expiresAt,
+      silentNotice: true,
+    })
+    await flushFrames()
+    expect(synthesizeSpeech).not.toHaveBeenCalled()
+
+    // Non-silent whisper results isolate proactiveVoiceEnabled per pet (beta=false stays silent, alpha=true speaks).
+    f.emit({ type: 'whisper-request', petId: 'pet-cat', generation: 2, requestId: 'whisper-beta-1' })
+    f.emit({ type: 'whisper-request', petId: 'avenlo-pet', generation: 2, requestId: 'whisper-alpha-1' })
+    await flushFrames()
+    betaStream.push({
+      petId: 'pet-cat',
+      sessionId: 'shared-session',
+      requestId: 'whisper-beta-1',
+      messageId: 'm-beta',
+      turn: 1,
+      generation: 2,
+      text: '小猫文字碎碎念',
+      expiresAt,
+    })
     await flushFrames()
     expect(synthesizeSpeech).not.toHaveBeenCalled()
 
     alphaStream.push({
       petId: 'avenlo-pet',
       sessionId: 'shared-session',
-      requestId: 'silent-alpha-1',
+      requestId: 'whisper-alpha-1',
+      messageId: 'm-alpha',
+      turn: 1,
       generation: 2,
-      text: '小鱼开口冒泡',
+      text: '小鱼开口碎碎念',
       expiresAt,
-      silentNotice: true,
     })
-    await vi.waitFor(() => { expect(synthesizeSpeech).toHaveBeenCalledWith('小鱼开口冒泡', expect.any(AbortSignal)) })
+    await vi.waitFor(() => { expect(synthesizeSpeech).toHaveBeenCalledWith('小鱼开口碎碎念', expect.any(AbortSignal)) })
     for (const node of scheduled) node.onended?.()
   } finally {
     await f.ctx.fiber.dispose()

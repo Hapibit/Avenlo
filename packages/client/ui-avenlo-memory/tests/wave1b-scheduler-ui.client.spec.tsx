@@ -245,7 +245,7 @@ describe('wave 1B companion auto-schedule UI', () => {
     )
 
     // 身体页签既有控件
-    expect(screen.getByRole('meter', { name: zh.lifeHunger }).getAttribute('aria-valuenow')).toBe('35')
+    expect(screen.getByRole('meter', { name: zh.lifeHunger }).getAttribute('aria-valuenow')).toBe('65')
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: zh.lifeComfort }))
     })

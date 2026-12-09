@@ -167,15 +167,16 @@ export function ExplainRuntimeErrorBanner({
 }: ExplainRuntimeErrorBannerProps): React.JSX.Element | null {
   const firstRuntimeError = runtimeErrors[0]
   if (firstRuntimeError === undefined) return null
+  const errorMessage = runtimeErrors.length > 1
+    ? t('runtimeErrorBannerCount', {
+      count: runtimeErrors.length,
+      message: firstRuntimeError.message,
+    })
+    : t('runtimeErrorBanner', { message: firstRuntimeError.message })
   return (
     <div className={css.runtimeErrorBar} role="alert" data-avenlo-explain-error-banner="">
-      <span className={css.runtimeErrorDetail}>
-        {runtimeErrors.length > 1
-          ? t('runtimeErrorBannerCount', {
-            count: runtimeErrors.length,
-            message: firstRuntimeError.message,
-          })
-          : t('runtimeErrorBanner', { message: firstRuntimeError.message })}
+      <span className={css.runtimeErrorDetail} title={errorMessage}>
+        {errorMessage}
       </span>
       <div className={css.runtimeErrorActions}>
         <button
@@ -210,6 +211,7 @@ export interface ExplainCardHeaderProps {
   readonly isLabExpanded: boolean
   readonly onOpenLab: () => void
   readonly onCloseLab: () => void
+  readonly resetConfirming: boolean
   readonly onReset: () => void
   readonly devMenuOpen: boolean
   readonly onToggleDevMenu: () => void
@@ -232,6 +234,7 @@ export function ExplainCardHeader({
   isLabExpanded,
   onOpenLab,
   onCloseLab,
+  resetConfirming,
   onReset,
   devMenuOpen,
   onToggleDevMenu,
@@ -261,16 +264,17 @@ export function ExplainCardHeader({
         </button>
         <button
           type="button"
-          className={css.actionBtn}
-          title={t('resetWidgetHint')}
+          className={resetConfirming ? `${css.actionBtn} ${css.actionBtnConfirm}` : css.actionBtn}
+          title={resetConfirming ? t('resetWidgetConfirmHint') : t('resetWidgetHint')}
           onClick={onReset}
           data-avenlo-explain-reset=""
+          data-confirming={resetConfirming ? 'true' : undefined}
         >
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
             <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
             <path d="M3 3v5h5" />
           </svg>
-          {t('resetWidget')}
+          {resetConfirming ? t('resetWidgetConfirm') : t('resetWidget')}
         </button>
         <Menu
           open={devMenuOpen}
@@ -310,6 +314,7 @@ export interface ExplainLabToolbarProps {
   readonly hasRuntimeError: boolean
   readonly onToggleCompanionAsk: (triggerEl: HTMLButtonElement) => void
   readonly onRequestFix: () => void
+  readonly resetConfirming: boolean
   readonly onReset: () => void
   readonly onCloseLab: () => void
 }
@@ -329,6 +334,7 @@ export function ExplainLabToolbar({
   hasRuntimeError,
   onToggleCompanionAsk,
   onRequestFix,
+  resetConfirming,
   onReset,
   onCloseLab,
 }: ExplainLabToolbarProps): React.JSX.Element {
@@ -363,16 +369,17 @@ export function ExplainLabToolbar({
         )}
         <button
           type="button"
-          className={css.actionBtn}
-          title={t('resetWidgetHint')}
+          className={resetConfirming ? `${css.actionBtn} ${css.actionBtnConfirm}` : css.actionBtn}
+          title={resetConfirming ? t('resetWidgetConfirmHint') : t('resetWidgetHint')}
           onClick={onReset}
           data-avenlo-explain-reset=""
+          data-confirming={resetConfirming ? 'true' : undefined}
         >
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
             <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
             <path d="M3 3v5h5" />
           </svg>
-          {t('resetWidget')}
+          {resetConfirming ? t('resetWidgetConfirm') : t('resetWidget')}
         </button>
         <button
           type="button"

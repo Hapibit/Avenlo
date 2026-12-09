@@ -424,7 +424,7 @@ describe('WorkspaceBrowser', () => {
       expect(screen.getByText('alive')).toBeTruthy()
       expect(screen.queryByText('gone')).toBeNull()
       fireEvent.click(screen.getByRole('button', { name: '视图选项' }))
-      fireEvent.click(screen.getByRole('menuitem', { name: '全部对话（显示已归档）' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: '全部会话（显示已归档）' }))
       expect(b.store.getSnapshot().archivedFilter).toBe('show')
       expect(screen.getByText('gone')).toBeTruthy()
     } finally {
@@ -449,7 +449,7 @@ describe('WorkspaceBrowser', () => {
     expect(screen.getByText('分组方式')).toBeTruthy() // the menu heading label
     expect(screen.getAllByRole('separator')).toHaveLength(2)
     expect(screen.getAllByRole('menuitem').map(item => item.textContent)).toEqual([
-      '按工作区', '按工作区树', '单列表', '手动排序', '最近更新', '隐藏已归档', '全部对话（显示已归档）', '仅显示已归档',
+      '按工作区', '按工作区树', '单列表', '手动排序', '最近更新', '隐藏已归档', '全部会话（显示已归档）', '仅显示已归档',
     ])
     expect(screen.getByRole('menuitem', { name: '按工作区' }).querySelector('svg')).toBeTruthy()
     expect(screen.getByRole('menuitem', { name: '手动排序' }).querySelector('svg')).toBeTruthy()
@@ -475,7 +475,7 @@ describe('WorkspaceBrowser', () => {
     expect(b.store.getSnapshot().groupBy).toBe('workspace')
   })
 
-  it('picking 全部对话（显示已归档） keeps existing rows and reveals archived ones in place', () => {
+  it('picking 全部会话（显示已归档） keeps existing rows and reveals archived ones in place', () => {
     mount({
       useSessions: hook(sessionState([summary('kept', 2), summary('stored', 1)])),
       useWorkspaces: hook(workspaceState([workspace('alpha', ['kept', 'stored'])], [sid('stored')])),
@@ -485,7 +485,7 @@ describe('WorkspaceBrowser', () => {
     expect(screen.queryByText('stored')).toBeNull()
 
     fireEvent.click(screen.getByRole('button', { name: '视图选项' }))
-    fireEvent.click(screen.getByRole('menuitem', { name: '全部对话（显示已归档）' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '全部会话（显示已归档）' }))
     expect(screen.getByText('kept')).toBeTruthy()
     expect(screen.getByText('stored')).toBeTruthy()
   })
@@ -508,13 +508,13 @@ describe('WorkspaceBrowser', () => {
     expect(screen.getByText('stored')).toBeTruthy()
 
     // Picking another filter replaces it: everything visible.
-    pick('全部对话（显示已归档）')
+    pick('全部会话（显示已归档）')
     expect(b.store.getSnapshot().archivedFilter).toBe('show')
     expect(screen.getByText('kept')).toBeTruthy()
     expect(screen.getByText('stored')).toBeTruthy()
 
     // Re-picking the selected filter keeps it selected.
-    pick('全部对话（显示已归档）')
+    pick('全部会话（显示已归档）')
     expect(b.store.getSnapshot().archivedFilter).toBe('show')
     expect(screen.getByText('kept')).toBeTruthy()
     expect(screen.getByText('stored')).toBeTruthy()
@@ -597,7 +597,7 @@ describe('WorkspaceBrowser', () => {
     const b = mount(seats)
     fireEvent.click(screen.getByText('alpha'))
     fireEvent.click(screen.getByRole('button', { name: '视图选项' }))
-    fireEvent.click(screen.getByRole('menuitem', { name: '全部对话（显示已归档）' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '全部会话（显示已归档）' }))
     expect(b.store.getSnapshot().archivedFilter).toBe('show')
 
     cleanup()
@@ -1199,7 +1199,7 @@ describe('WorkspaceBrowser', () => {
       .toEqual(['c', 'a', 'b'])
   })
 
-  it.each(['show', 'only'] as const)('does not open an archived row in the %s filter; it raises the not-openable notice instead', (filter) => {
+  it.each(['show', 'only'] as const)('opens an archived row in the %s filter for read-only inspection', (filter) => {
     const open = vi.fn()
     const notifyArchivedNotOpenable = vi.fn()
     const b = mount({
@@ -1211,13 +1211,13 @@ describe('WorkspaceBrowser', () => {
     act(() => { b.store.actions.setArchivedFilter(filter) })
     fireEvent.click(screen.getByText('alpha'))
     fireEvent.click(screen.getByText('gone'))
-    expect(open).not.toHaveBeenCalled()
-    expect(notifyArchivedNotOpenable).toHaveBeenCalledOnce()
+    expect(open).toHaveBeenCalledExactlyOnceWith(sid('gone'))
+    expect(notifyArchivedNotOpenable).not.toHaveBeenCalled()
     expect(screen.getByText('gone').closest('[role="treeitem"]')?.getAttribute('aria-description'))
-      .toBe('已归档对话暂时无法查看，请取消归档后查看')
+      .toBe('已归档会话，点击进入只读查阅')
   })
 
-  it('does not open an archived search result or clear its query; it raises the not-openable notice instead', async () => {
+  it('opens an archived search result for read-only inspection and closes the search query', async () => {
     const open = vi.fn()
     const notifyArchivedNotOpenable = vi.fn()
     const b = mount({
@@ -1232,11 +1232,65 @@ describe('WorkspaceBrowser', () => {
     fireEvent.change(input, { target: { value: 'gone' } })
     await act(async () => { await Promise.resolve() })
     const row = within(screen.getByRole('tree', { name: '搜索结果' })).getByRole('treeitem')
+    expect(row.getAttribute('aria-description')).toBe('已归档会话，点击进入只读查阅')
     fireEvent.click(row)
-    expect(open).not.toHaveBeenCalled()
-    expect(notifyArchivedNotOpenable).toHaveBeenCalledOnce()
-    expect(row.getAttribute('aria-description')).toBe('已归档对话暂时无法查看，请取消归档后查看')
-    expect((input as HTMLInputElement).value).toBe('gone')
+    expect(open).toHaveBeenCalledExactlyOnceWith(sid('gone'))
+    expect(notifyArchivedNotOpenable).not.toHaveBeenCalled()
+  })
+
+  it('shows an explicit error and retry button when remote search fails instead of reporting no matches', async () => {
+    vi.useFakeTimers()
+    try {
+      const searchSessions = vi.fn()
+        .mockRejectedValueOnce(new Error('network offline'))
+        .mockResolvedValueOnce({
+          items: [{ sessionId: sid('hit-1'), snippet: 'Found snippet', updatedAt: 5 }],
+          hasMore: false,
+        })
+      mount({
+        useSessions: hook(sessionState([summary('hit-1', 5, { displayTitle: 'Matched history' })])),
+        useWorkspaces: hook(workspaceState([workspace('alpha', ['hit-1'])])),
+        searchSessions,
+      })
+      fireEvent.click(screen.getByRole('button', { name: '搜索会话' }))
+      fireEvent.change(screen.getByPlaceholderText('搜索会话名称'), { target: { value: 'needle' } })
+      await act(async () => { await vi.advanceTimersByTimeAsync(250) })
+
+      expect(screen.queryByText('无匹配会话')).toBeNull()
+      const alert = screen.getByRole('alert')
+      expect(alert.textContent).toContain('会话检索失败，请检查连接后重试')
+      const retryButton = within(alert).getByRole('button', { name: '重试' })
+
+      fireEvent.click(retryButton)
+      await act(async () => { await vi.advanceTimersByTimeAsync(250) })
+      expect(searchSessions).toHaveBeenCalledTimes(2)
+      expect(screen.queryByRole('alert')).toBeNull()
+      expect(within(screen.getByRole('tree', { name: '搜索结果' })).getByText('Matched history')).toBeTruthy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps local title matches while surfacing a partial error with retry when remote history search fails', async () => {
+    vi.useFakeTimers()
+    try {
+      const searchSessions = vi.fn().mockRejectedValueOnce(new Error('history index busy'))
+      mount({
+        useSessions: hook(sessionState([summary('local-hit', 5, { displayTitle: 'Needle report' })])),
+        useWorkspaces: hook(workspaceState([workspace('alpha', ['local-hit'])])),
+        searchSessions,
+      })
+      fireEvent.click(screen.getByRole('button', { name: '搜索会话' }))
+      fireEvent.change(screen.getByPlaceholderText('搜索会话名称'), { target: { value: 'needle' } })
+      await act(async () => { await vi.advanceTimersByTimeAsync(250) })
+
+      expect(within(screen.getByRole('tree', { name: '搜索结果' })).getByText('Needle report')).toBeTruthy()
+      const alert = screen.getByRole('alert')
+      expect(alert.textContent).toContain('历史内容检索失败，仅显示名称匹配')
+      expect(within(alert).getByRole('button', { name: '重试' })).toBeTruthy()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('offers unarchive on archived search results only', async () => {
@@ -1247,7 +1301,7 @@ describe('WorkspaceBrowser', () => {
       unarchiveSession,
     })
     fireEvent.click(screen.getByRole('button', { name: '视图选项' }))
-    fireEvent.click(screen.getByRole('menuitem', { name: '全部对话（显示已归档）' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '全部会话（显示已归档）' }))
     fireEvent.click(screen.getByRole('button', { name: '搜索会话' }))
     fireEvent.change(screen.getByPlaceholderText('搜索会话名称'), { target: { value: 'e' } })
     await act(async () => { await Promise.resolve() })

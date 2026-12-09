@@ -132,9 +132,11 @@ describe('SidebarRoot shell', () => {
     const b = mountShell()
     expect(screen.getByTestId('custom-brand-mark')).toBeTruthy()
     expect(screen.getByTestId('custom-brand-name')).toBeTruthy()
-    // Expanded, both the wordmark and the capsule start a session and report a sidebar New Session click first.
-    const starters = screen.getAllByRole('button', { name: 'New session' })
-    expect(starters).toHaveLength(2)
+    // Expanded, both the brand home button and the New Session capsule start a session with distinct accessible names.
+    const starters = [
+      screen.getByRole('button', { name: 'Avenlo home (new session)' }),
+      screen.getByRole('button', { name: 'New session' }),
+    ]
     for (const button of starters) fireEvent.click(button)
     expect(b.startSession).toHaveBeenCalledTimes(2)
     expect(b.trackEntryClick.mock.calls).toEqual([
@@ -323,8 +325,10 @@ describe('Windows caption New Session analytics', () => {
   it('reports the expanded brand and New Session button as sidebar clicks', () => {
     document.documentElement.setAttribute('data-windows-titlebar', '')
     const b = mountShell()
-    const starters = screen.getAllByRole('button', { name: 'New session' })
-    expect(starters).toHaveLength(2)
+    const starters = [
+      screen.getByRole('button', { name: 'Avenlo home (new session)' }),
+      screen.getByRole('button', { name: 'New session' }),
+    ]
     for (const button of starters) fireEvent.click(button)
     expect(b.startSession).toHaveBeenCalledTimes(2)
     expect(b.trackEntryClick.mock.calls).toEqual([

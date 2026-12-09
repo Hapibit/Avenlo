@@ -5,9 +5,11 @@ import type { BodyOverview, LifeCommand, LifeOverview, LifeSettings } from '@dee
 import { HomeCard, HomeField } from './HomeCard.tsx'
 import {
   deriveLifeMilestones,
+  formatFriendlySessionLabel,
   localDay,
   reviewDay,
   reviewKeys,
+  shortSessionTag,
   type Generation,
   type LifestylePanelsProps,
   type Run,
@@ -151,32 +153,46 @@ export function LifePane({
   const toggleId = `${autoControlId}-auto-schedule-enabled`
   const selectId = `${autoControlId}-auto-schedule-session`
   const seenIds = new Set<string>()
-  const candidateSessions: CompanionRootSessionOption[] = []
+  const rawCandidates: { id: string; label: string }[] = []
+  const shortTemplate = t('lifeAutoScheduleShortSession')
   const addCandidate = (id: string | undefined, label: string): void => {
     const trimmed = typeof id === 'string' ? id.trim() : ''
     if (trimmed.length === 0 || seenIds.has(trimmed)) return
     seenIds.add(trimmed)
-    candidateSessions.push({ id: trimmed, label })
+    rawCandidates.push({ id: trimmed, label })
   }
   for (const item of sessionOptions ?? []) {
     if (item.live !== false) {
-      addCandidate(item.id, item.label)
+      addCandidate(item.id, formatFriendlySessionLabel(item.id, item.label, shortTemplate))
     }
   }
   const trimmedAction = typeof actionSessionId === 'string' ? actionSessionId.trim() : ''
   const actionIsLive = trimmedAction.length > 0
     && sessionOptions?.find(opt => opt.id.trim() === trimmedAction)?.live !== false
   if (actionIsLive) {
-    addCandidate(trimmedAction, t('lifeAutoScheduleCurrentSession').replace('{id}', () => trimmedAction))
+    addCandidate(trimmedAction, t('lifeAutoScheduleCurrentSession').replace('{id}', () => shortSessionTag(trimmedAction)))
   }
   if (committedSessionId.length > 0) {
-    addCandidate(committedSessionId, t('lifeAutoScheduleBoundSession').replace('{id}', () => committedSessionId))
+    addCandidate(committedSessionId, t('lifeAutoScheduleBoundSession').replace('{id}', () => shortSessionTag(committedSessionId)))
   }
+  const labelCounts = new Map<string, number>()
+  for (const item of rawCandidates) {
+    labelCounts.set(item.label, (labelCounts.get(item.label) ?? 0) + 1)
+  }
+  const candidateSessions: CompanionRootSessionOption[] = rawCandidates.map(item => (
+    (labelCounts.get(item.label) ?? 0) > 1
+      ? { id: item.id, label: `${item.label} · #${shortSessionTag(item.id)}` }
+      : item
+  ))
   return <div className={css.pane}>
     <HomeCard
       title={t('lifeDiaryReview')}
       extra={<>
-        <Tag tone="info">{life.diary.length}</Tag>
+        <Tag tone="info">
+          {t('lifeDiaryReviewCount')
+            .replace('{diary}', () => String(life.diary.length))
+            .replace('{reviews}', () => String(life.reviews.length))}
+        </Tag>
         <Button
           size="sm"
           variant="outline"
@@ -265,11 +281,13 @@ export function LifePane({
           <article>
             <div className={css.reviewMeta}>
               <Tag tone="neutral">{t(reviewKeys[item.kind])}</Tag><small className={css.reviewKey}>{item.key}</small>
-              <Button size="sm" variant="outline" className={css.compactAction} disabled={disabled} onClick={() => { setReview({ period: item.kind, date: reviewDay(item.kind, item.key, date), text: item.text }) }}>{t('lifeEditReview')}</Button>
-              {removeLifeHistory !== undefined && <Button size="sm" variant="ghost" disabled={disabled} onClick={() => {
-                const { kind, key, text, createdAt } = item
-                setRemoveHistory({ kind: 'review', entry: { kind, key, text, createdAt } })
-              }}>{t('lifeRemoveReview')}</Button>}
+              <div className={css.reviewActions}>
+                <Button size="sm" variant="outline" className={css.compactAction} disabled={disabled} onClick={() => { setReview({ period: item.kind, date: reviewDay(item.kind, item.key, date), text: item.text }) }}>{t('lifeEditReview')}</Button>
+                {removeLifeHistory !== undefined && <Button size="sm" variant="ghost" disabled={disabled} onClick={() => {
+                  const { kind, key, text, createdAt } = item
+                  setRemoveHistory({ kind: 'review', entry: { kind, key, text, createdAt } })
+                }}>{t('lifeRemoveReview')}</Button>}
+              </div>
             </div>
             <p className={css.entryText}>{item.text}</p>
           </article>
@@ -277,7 +295,7 @@ export function LifePane({
       <Modal open={removeHistory !== null && active} title={t(removeHistory?.kind === 'diary' ? 'lifeRemoveDiary' : 'lifeRemoveReview')}
         closeLabel={t('lifeClose')} onClose={() => { if (!disabled) setRemoveHistory(null) }}
         footer={<><Button disabled={disabled} onClick={() => { setRemoveHistory(null) }}>{t('lifeCancel')}</Button>
-          <Button variant="primary" disabled={disabled} onClick={() => {
+          <Button variant="outline" className={css.dangerConfirmBtn} disabled={disabled} onClick={() => {
             if (removeHistory !== null && removeLifeHistory !== undefined) {
               const target = removeHistory
               run(signal => removeLifeHistory(target, signal), false, () => { setRemoveHistory(null) })
@@ -291,6 +309,7 @@ export function LifePane({
         <div className={css.composeText}><TextField label={t('lifePromiseText')} value={promiseText} disabled={disabled} onChange={setPromiseText} /></div>
         <div className={css.composeDue}><TextField label={t('lifePromiseDue')} type="datetime-local" value={promiseDue} disabled={disabled} onChange={setPromiseDue} /></div>
         <Button variant="outline" disabled={disabled || !promiseText.trim() || (promiseDue !== '' && !Number.isFinite(new Date(promiseDue).getTime()))}
+          title={!promiseText.trim() ? t('lifePromiseInputRequiredHint') : undefined}
           onClick={() => { const dueAt = promiseDue ? new Date(promiseDue).getTime() : undefined
             run(signal => onLife({ kind: 'promise', text: promiseText.trim(), ...(dueAt === undefined ? {} : { dueAt }) }, signal), false, () => { setPromiseText(''); setPromiseDue('') }) }}>{t('lifePromiseAdd')}</Button>
       </div>
@@ -305,7 +324,7 @@ export function LifePane({
           <Button size="sm" variant="ghost" className={`${css.compactAction} ${css.dangerAction}`} disabled={disabled} onClick={() => { setRemove({ id: item.id, text: item.text }) }}>{t('lifeRemove')}</Button></div>
         </li>)}</ol>}
       <Modal open={remove !== null && active} title={t('lifeRemovePromise')} closeLabel={t('lifeClose')} onClose={() => { if (!disabled) setRemove(null) }}
-        footer={<><Button disabled={disabled} onClick={() => { setRemove(null) }}>{t('lifeCancel')}</Button><Button variant="primary" disabled={disabled}
+        footer={<><Button disabled={disabled} onClick={() => { setRemove(null) }}>{t('lifeCancel')}</Button><Button variant="outline" className={css.dangerConfirmBtn} disabled={disabled}
           onClick={() => { if (remove) run(signal => onLife({ kind: 'promise-remove', id: remove.id }, signal), false, () => { setRemove(null) }) }}>{t('lifeConfirmRemove')}</Button></>}>
         <p>{remove?.text}</p></Modal>
     </HomeCard>
@@ -412,6 +431,7 @@ export function LifePane({
         <Button
           variant="primary"
           disabled={disabled || Object.keys(settingsDraft).length === 0}
+          title={Object.keys(settingsDraft).length === 0 ? t('lifeModifyToSaveHint') : undefined}
           onClick={() => {
             run(signal => onLife({ kind: 'settings', settings: settingsDraft }, signal), false, () => {
               setSettingsDraft({})
@@ -469,6 +489,7 @@ export function LifePane({
           <Button
             variant="outline"
             disabled={disabled || !autoDirty}
+            title={!autoDirty ? t('lifeModifyToSaveHint') : undefined}
             onClick={() => {
               const targetSession = autoEnabled && selectedSessionId !== '' ? selectedSessionId : null
               run(

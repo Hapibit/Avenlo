@@ -50,6 +50,20 @@ const MEASURE_STYLE: CSSProperties = { visibility: 'hidden', left: 0, top: 0 }
 const SLIDER_PAD = 15
 
 /**
+ * Apply subtle magnetic detent attraction near discrete stops while keeping
+ * pointer travel continuous and liquid-smooth (zero abrupt jumps).
+ */
+function magneticRatio(raw: number, steps: number): number {
+  if (steps <= 0) return 1
+  const clamped = Math.max(0, Math.min(1, raw))
+  const nearest = Math.round(clamped * steps) / steps
+  const delta = clamped - nearest
+  const half = 0.5 / steps
+  const normalized = half > 0 ? Math.max(-1, Math.min(1, delta / half)) : 0
+  return Math.max(0, Math.min(1, nearest + delta * (0.76 + 0.24 * normalized * normalized)))
+}
+
+/**
  * Render the composer model seat.
  * @param props - owner share (locked) + injected face (shared directory
  * store/verbs) + the standard locale seat.
@@ -69,7 +83,7 @@ export function ModelSelect(
   const [query, setQuery] = useState('')
   const [highlightedIndex, setHighlightedIndex] = useState<number | null>(null)
   const [selectionFocus, setSelectionFocus] = useState(false)
-  const [dragRatio, setDragRatio] = useState<number | null>(null)
+  const [dragging, setDragging] = useState(false)
   const [dragIndex, setDragIndex] = useState<number | null>(null)
   const [snapping, setSnapping] = useState(false)
   const [pulsedTick, setPulsedTick] = useState<number | null>(null)
@@ -82,6 +96,11 @@ export function ModelSelect(
   const lastActionRef = useRef<'load' | 'select'>('load')
   const closeOnSelectRef = useRef(true)
   const draggingRef = useRef(false)
+  const dragMovedRef = useRef(false)
+  const pointerDownXRef = useRef(0)
+  const dragIndexRef = useRef<number | null>(null)
+  const pendingRatioRef = useRef<number | null>(null)
+  const rafIdRef = useRef<number | null>(null)
   const wasMaxRef = useRef(false)
   const pulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [toast, setToast] = useState<{ seq: number; text: string } | null>(null)
@@ -93,7 +112,7 @@ export function ModelSelect(
   const searchRef = useRef<HTMLInputElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
   const groupsRef = useRef<HTMLDivElement | null>(null)
-  const [menuPos, setMenuPos] = useState<CSSProperties | null>(null)
+  const [menuLayout, setMenuLayout] = useState<{ style: CSSProperties; placement: 'above' | 'below' } | null>(null)
   const itemRefs = useRef<(HTMLButtonElement | null)[]>([])
   const id = useId()
 
@@ -169,7 +188,7 @@ export function ModelSelect(
   const liveEffortIndex = dragIndex ?? pendingEffortIndex ?? committedEffortIndex
   const liveEffortChoice = effortChoices[liveEffortIndex]
   const isAtMax = hasEffortSlider && maxEffortIndex > 0 && liveEffortIndex === maxEffortIndex
-  const sliderRatio = dragRatio ?? (maxEffortIndex === 0 ? 1 : liveEffortIndex / maxEffortIndex)
+  const settledRatio = maxEffortIndex === 0 ? 1 : liveEffortIndex / maxEffortIndex
   const displayEffortLabel = hasEffortSlider ? (liveEffortChoice?.label ?? effortLabel) : effortLabel
 
   useEffect(() => {
@@ -190,7 +209,16 @@ export function ModelSelect(
 
   useEffect(() => () => {
     if (pulseTimerRef.current !== null) clearTimeout(pulseTimerRef.current)
+    if (rafIdRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafIdRef.current)
+    }
   }, [])
+
+  // Keep imperative CSS ratio aligned whenever the settled effort stop changes outside active drag.
+  useLayoutEffect(() => {
+    if (draggingRef.current) return
+    sliderRef.current?.style.setProperty('--r', settledRatio.toFixed(4))
+  }, [open, activePane, settledRatio])
 
   useEffect(() => {
     if (!open) return
@@ -258,7 +286,7 @@ export function ModelSelect(
   // The portal needs viewport coordinates from the trigger and the menu's
   // measured size before paint. Slot content can resize without parent renders.
   useLayoutEffect(() => {
-    if (!available || !open) { setMenuPos(null); return }
+    if (!available || !open) { setMenuLayout(null); return }
     const place = (): void => {
       /* v8 ignore next 2 -- the trigger ref is attached whenever the menu is open. */
       const rect = triggerRef.current?.getBoundingClientRect()
@@ -267,10 +295,14 @@ export function ModelSelect(
       const lw = menuRef.current?.offsetWidth ?? 0
       const lh = menuRef.current?.offsetHeight ?? 0
       let x = rect.right - lw
-      let y = rect.top - 8 - lh
+      // In the centered Hero empty-state, anchor below the trigger when space permits so the
+      // popover floats over empty canvas instead of colliding with the hero heading above.
+      const inHero = triggerRef.current?.closest('[data-phase="hero"], [data-content-phase="hero"]') !== null
+      const openBelow = inHero && lh > 0 && rect.bottom + 8 + lh <= window.innerHeight - MARGIN
+      let y = openBelow ? rect.bottom + 8 : rect.top - 8 - lh
       if (lw > 0) x = Math.min(Math.max(x, MARGIN), window.innerWidth - lw - MARGIN)
       if (lh > 0) y = Math.min(Math.max(y, MARGIN), window.innerHeight - lh - MARGIN)
-      setMenuPos({ left: x, top: y })
+      setMenuLayout({ style: { left: x, top: y }, placement: openBelow ? 'below' : 'above' })
     }
     place()
     window.addEventListener('scroll', place, true)
@@ -300,17 +332,41 @@ export function ModelSelect(
 
   const ratioAt = (clientX: number): number => {
     const rect = sliderRef.current?.getBoundingClientRect()
-    if (rect === undefined) return sliderRatio
+    if (rect === undefined) return settledRatio
     const usable = rect.width - SLIDER_PAD * 2
-    if (usable <= 0) return sliderRatio
+    if (usable <= 0) return settledRatio
     return Math.max(0, Math.min(1, (clientX - rect.left - SLIDER_PAD) / usable))
   }
 
+  const flushRatioToDom = (ratio: number): void => {
+    pendingRatioRef.current = ratio
+    if (typeof requestAnimationFrame !== 'function') {
+      sliderRef.current?.style.setProperty('--r', ratio.toFixed(4))
+      return
+    }
+    if (rafIdRef.current !== null) return
+    rafIdRef.current = requestAnimationFrame(() => {
+      rafIdRef.current = null
+      const next = pendingRatioRef.current
+      if (next !== null) sliderRef.current?.style.setProperty('--r', next.toFixed(4))
+    })
+  }
+
+  const cancelPendingRatioFrame = (): void => {
+    if (rafIdRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafIdRef.current)
+      rafIdRef.current = null
+    }
+    pendingRatioRef.current = null
+  }
+
   const show = (): void => {
+    cancelPendingRatioFrame()
     setSelectionFocus(false)
     setReturning(false)
     setSnapping(false)
-    setDragRatio(null)
+    setDragging(false)
+    dragIndexRef.current = null
     setDragIndex(null)
     triggerRef.current?.focus()
     setQuery('')
@@ -332,8 +388,11 @@ export function ModelSelect(
   }
 
   const close = (restoreFocus = false): void => {
+    cancelPendingRatioFrame()
     draggingRef.current = false
-    setDragRatio(null)
+    dragMovedRef.current = false
+    dragIndexRef.current = null
+    setDragging(false)
     setDragIndex(null)
     setReturning(false)
     setOpen(false)
@@ -533,34 +592,49 @@ export function ModelSelect(
     event.preventDefault()
     sliderRef.current?.focus({ preventScroll: true })
     draggingRef.current = true
+    dragMovedRef.current = false
+    pointerDownXRef.current = event.clientX
     try { event.currentTarget.setPointerCapture(event.pointerId) } catch { /* synthetic events */ }
-    const nextRatio = maxEffortIndex === 0 ? 1 : ratioAt(event.clientX)
-    const nextIndex = Math.round(nextRatio * maxEffortIndex)
+    const rawRatio = maxEffortIndex === 0 ? 1 : ratioAt(event.clientX)
+    const nextIndex = Math.round(rawRatio * maxEffortIndex)
+    const targetRatio = magneticRatio(rawRatio, maxEffortIndex)
     setSnapping(true)
-    setDragRatio(nextRatio)
+    setDragging(true)
+    sliderRef.current?.style.setProperty('--r', targetRatio.toFixed(4))
+    dragIndexRef.current = nextIndex
     setDragIndex(nextIndex)
     if (nextIndex !== liveEffortIndex) pulseTick(nextIndex)
   }
 
   const onSliderPointerMove = (event: PointerEvent<HTMLDivElement>): void => {
     if (!draggingRef.current) return
-    setSnapping(false)
-    const nextRatio = maxEffortIndex === 0 ? 1 : ratioAt(event.clientX)
-    const nextIndex = Math.round(nextRatio * maxEffortIndex)
-    setDragRatio(nextRatio)
-    setDragIndex((prev) => {
-      if (prev !== nextIndex) pulseTick(nextIndex)
-      return nextIndex
-    })
+    if (!dragMovedRef.current && Math.abs(event.clientX - pointerDownXRef.current) >= 2) {
+      dragMovedRef.current = true
+      setSnapping(false)
+    }
+    const rawRatio = maxEffortIndex === 0 ? 1 : ratioAt(event.clientX)
+    const nextRatio = magneticRatio(rawRatio, maxEffortIndex)
+    const nextIndex = Math.round(rawRatio * maxEffortIndex)
+    flushRatioToDom(nextRatio)
+    if (dragIndexRef.current !== nextIndex) {
+      dragIndexRef.current = nextIndex
+      pulseTick(nextIndex)
+      setDragIndex(nextIndex)
+    }
   }
 
   const finishSliderDrag = (event: PointerEvent<HTMLDivElement>): void => {
     if (!draggingRef.current) return
+    cancelPendingRatioFrame()
     draggingRef.current = false
-    const nextRatio = maxEffortIndex === 0 ? 1 : ratioAt(event.clientX)
-    const targetIndex = Math.round(nextRatio * maxEffortIndex)
+    dragMovedRef.current = false
+    const rawRatio = maxEffortIndex === 0 ? 1 : ratioAt(event.clientX)
+    const targetIndex = Math.round(rawRatio * maxEffortIndex)
+    const snapped = maxEffortIndex === 0 ? 1 : targetIndex / maxEffortIndex
     setSnapping(true)
-    setDragRatio(null)
+    setDragging(false)
+    sliderRef.current?.style.setProperty('--r', snapped.toFixed(4))
+    dragIndexRef.current = null
     setDragIndex(null)
     const target = effortChoices[targetIndex]
     if (target !== undefined) chooseEffort(target.effort)
@@ -623,7 +697,7 @@ export function ModelSelect(
     return (node: HTMLButtonElement | null) => { itemRefs.current[at] = node }
   }
 
-  const sliderStyle = { '--r': sliderRatio.toFixed(4) } as CSSProperties
+  const sliderStyle = { '--r': settledRatio.toFixed(4) } as CSSProperties
 
   return (
     <div
@@ -672,8 +746,12 @@ export function ModelSelect(
         <MenuSurface
           ref={menuRef}
           id={`${id}-menu`}
-          className={clsx(css.menu, activePane === 'root' ? css.menuSlider : css.menuModels)}
-          style={menuPos ?? MEASURE_STYLE}
+          className={clsx(
+            css.menu,
+            activePane === 'root' ? css.menuSlider : css.menuModels,
+            menuLayout?.placement === 'below' && css.menuBelow,
+          )}
+          style={menuLayout?.style ?? MEASURE_STYLE}
           role={activePane === 'model' ? 'group' : 'menu'}
           aria-label={t('menu.aria')}
           aria-busy={state.status === 'loading' || busy}
@@ -722,12 +800,12 @@ export function ModelSelect(
                 className={clsx(
                   css.effortSlider,
                   snapping && css.effortSliderSnapping,
-                  dragRatio !== null && css.effortSliderDragging,
+                  dragging && css.effortSliderDragging,
                   isAtMax && css.effortSliderMax,
                   busy && css.effortSliderBusy,
                 )}
                 data-max-effort={isAtMax ? '' : undefined}
-                style={sliderStyle}
+                style={dragging ? undefined : sliderStyle}
                 aria-label={t('menu.effort')}
                 aria-valuemin={0}
                 aria-valuemax={maxEffortIndex}
@@ -740,7 +818,7 @@ export function ModelSelect(
                 onPointerCancel={finishSliderDrag}
                 onKeyDown={onSliderKeyDown}
               >
-                <div className={clsx(css.effortSliderInner, isAtMax && css.effortSliderRecoil)} key={isAtMax ? `recoil-${maxBurstSeq}` : 'rest'}>
+                <div className={css.effortSliderInner}>
                   <div className={css.effortTrack}>
                     <div className={clsx(css.effortFill, isAtMax && css.effortFillMax)} />
                   </div>
@@ -752,13 +830,12 @@ export function ModelSelect(
                     } as CSSProperties
                     return (
                       <i
-                        key={isAtMax ? `${choice.key}-max-${maxBurstSeq}` : choice.key}
+                        key={choice.key}
                         aria-hidden="true"
                         className={clsx(
                           css.effortTick,
                           index <= liveEffortIndex && css.effortTickOn,
                           pulsedTick === index && css.effortTickPulse,
-                          isAtMax && index < maxEffortIndex && css.effortTickWave,
                         )}
                         style={tickStyle}
                       />
@@ -776,7 +853,7 @@ export function ModelSelect(
                       <span className={clsx(css.maxSpark, css.maxSpark6)} />
                     </div>
                   )}
-                  <div className={clsx(css.effortThumb, dragRatio !== null && css.effortThumbActive, isAtMax && css.effortThumbMax)} />
+                  <div className={clsx(css.effortThumb, dragging && css.effortThumbActive, isAtMax && css.effortThumbMax)} />
                 </div>
               </div>
               <div className={css.effortTickLabels} aria-hidden="true">
