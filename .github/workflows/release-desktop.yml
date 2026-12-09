@@ -14,13 +14,21 @@ on:
           - lite
         default: full
         required: true
+      win_format:
+        description: 'Windows installer format (msi produces Windows Installer .msi; nsis produces Setup .exe)'
+        type: choice
+        options:
+          - msi
+          - nsis
+        default: msi
+        required: true
       release_tag:
-        description: 'Optional GitHub Release tag (e.g. v1.0.0) to attach the built .exe and SHA256SUMS'
+        description: 'Optional GitHub Release tag (e.g. v1.0.0) to attach the built installer and SHA256SUMS'
         type: string
         default: ''
         required: false
       asset_name:
-        description: 'Optional clean .exe filename for Release upload (e.g. Avenlo-1.0-Setup.exe)'
+        description: 'Optional clean installer filename for Release upload (e.g. Avenlo-1.0.0-win-x64.msi)'
         type: string
         default: ''
         required: false
@@ -29,7 +37,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.ocr_mode || 'full' }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.win_format || 'msi' }}-${{ inputs.ocr_mode || 'full' }}
   cancel-in-progress: false
 
 env:
@@ -77,6 +85,7 @@ jobs:
         env:
           AVENLO_BUNDLED_OCR: ${{ inputs.ocr_mode == 'lite' && '0' || '1' }}
           DSH_DESKTOP_SKIP_BUNDLED_OCR: ${{ inputs.ocr_mode == 'lite' && '1' || '0' }}
+          DSH_DESKTOP_WIN_TARGET: ${{ inputs.win_format || 'msi' }}
         run: |
           pnpm run package:desktop:win:x64:unsigned
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -84,33 +93,36 @@ jobs:
       - name: Stage installer and compute SHA256SUMS
         env:
           INPUT_OCR_MODE: ${{ inputs.ocr_mode || 'full' }}
+          INPUT_WIN_FORMAT: ${{ inputs.win_format || 'msi' }}
           INPUT_ASSET_NAME: ${{ inputs.asset_name }}
         run: |
           $artifactDir = 'apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts'
           $stagingDir = 'release-staging'
           $ocrMode = if ($env:INPUT_OCR_MODE) { $env:INPUT_OCR_MODE } else { 'full' }
+          $winFormat = if ($env:INPUT_WIN_FORMAT) { $env:INPUT_WIN_FORMAT } else { 'msi' }
+          $installerExt = if ($winFormat -eq 'msi') { 'msi' } else { 'exe' }
           $assetName = if ($env:INPUT_ASSET_NAME) { $env:INPUT_ASSET_NAME.Trim() } else { '' }
-          if ($assetName -ne '' -and $assetName -notmatch '^[A-Za-z0-9._-]+\.exe$') {
-            throw "Invalid asset_name: '$assetName'"
+          if ($assetName -ne '' -and ($assetName -notmatch '^[A-Za-z0-9._-]+\.(?:exe|msi)$' -or -not $assetName.EndsWith(".$installerExt"))) {
+            throw "Invalid asset_name '$assetName' for format '$winFormat'"
           }
 
           New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
-          $installers = @(Get-ChildItem -Path $artifactDir -File -Filter '*.exe' | Sort-Object Name)
+          $installers = @(Get-ChildItem -Path $artifactDir -File -Filter "*.$installerExt" | Sort-Object Name)
           if ($installers.Count -eq 0) {
-            throw "No .exe installer found under $artifactDir"
+            throw "No .$installerExt installer found under $artifactDir"
           }
 
           $checksumLines = @()
-          foreach ($exe in $installers) {
+          foreach ($installer in $installers) {
             $destName = if ($assetName -ne '' -and $installers.Count -eq 1) {
               $assetName
             } elseif ($ocrMode -eq 'lite') {
-              "$($exe.BaseName)-lite$($exe.Extension)"
+              "$($installer.BaseName)-lite$($installer.Extension)"
             } else {
-              $exe.Name
+              $installer.Name
             }
             $destPath = Join-Path $stagingDir $destName
-            Copy-Item -Path $exe.FullName -Destination $destPath -Force
+            Copy-Item -Path $installer.FullName -Destination $destPath -Force
             $hash = (Get-FileHash -Path $destPath -Algorithm SHA256).Hash.ToLowerInvariant()
             $checksumLines += "$hash  $destName"
           }
@@ -127,7 +139,7 @@ jobs:
       - name: Upload installer artifact
         uses: actions/upload-artifact@v7.0.1
         with:
-          name: avenlo-win-x64-${{ inputs.ocr_mode || 'full' }}-${{ github.run_id }}
+          name: avenlo-win-x64-${{ inputs.win_format || 'msi' }}-${{ inputs.ocr_mode || 'full' }}-${{ github.run_id }}
           path: release-staging/
           if-no-files-found: error
           retention-days: 14

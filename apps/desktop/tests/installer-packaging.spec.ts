@@ -118,6 +118,31 @@ describe('installer preparation preserves application dependencies', () => {
       DSH_DESKTOP_UNSIGNED: '1',
     }, 'win32', 'x64')
     expect(overridden.productName).toBe('Custom Avenlo Build')
+    expect(overridden.win.target).toEqual(['nsis'])
+
+    const msiConfig = createElectronBuilderConfig({
+      DSH_DESKTOP_APP_ID: 'com.example.installer',
+      DSH_DESKTOP_MANDATORY_UPDATE_TEST_ORIGIN: 'https://policy.example.com',
+      DSH_DESKTOP_MANDATORY_UPDATE_CONFIG: JSON.stringify({ allowedAuthOrigins: ['https://login.example.com'] }),
+      DSH_DESKTOP_TARGET_PLATFORM: 'win32',
+      DSH_DESKTOP_TARGET_ARCH: 'x64',
+      DSH_DESKTOP_UNSIGNED: '1',
+      DSH_DESKTOP_WIN_TARGET: 'msi',
+    }, 'win32', 'x64')
+    expect(msiConfig.win.target).toEqual(['msi'])
+    expect(msiConfig.msi.oneClick).toBe(false)
+    expect(msiConfig.msi.perMachine).toBe(false)
+    expect(msiConfig.msi.warningsAsErrors).toBe(false)
+    expect(msiConfig.msi.additionalLightArgs).toEqual(['-sval'])
+    expect(await msiConfig.beforeBuild()).toBe(true)
+
+    expect(() => createElectronBuilderConfig({
+      DSH_DESKTOP_APP_ID: 'com.example.installer',
+      DSH_DESKTOP_TARGET_PLATFORM: 'win32',
+      DSH_DESKTOP_TARGET_ARCH: 'x64',
+      DSH_DESKTOP_UNSIGNED: '1',
+      DSH_DESKTOP_WIN_TARGET: 'dmg',
+    }, 'win32', 'x64')).toThrow(/DSH_DESKTOP_WIN_TARGET/u)
   })
 
   it('ships third-party notices covering dsh-pet MIT code and CC BY-NC-SA 4.0 character assets', () => {

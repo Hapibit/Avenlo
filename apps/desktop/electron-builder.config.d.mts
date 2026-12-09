@@ -42,6 +42,17 @@ export interface DesktopElectronBuilderConfig {
       readonly sign: ((configuration: { path: string, hash: string, isNest: boolean }) => Promise<void>) | undefined
       readonly signingHashAlgorithms: readonly string[]
     }
+    readonly target: readonly ('nsis' | 'msi')[]
+  }
+  readonly msi: {
+    readonly oneClick: false
+    readonly perMachine: false
+    readonly createDesktopShortcut: true
+    readonly createStartMenuShortcut: true
+    readonly shortcutName: string
+    readonly runAfterFinish: true
+    readonly warningsAsErrors: false
+    readonly additionalLightArgs: readonly ['-sval']
   }
   readonly nsis: {
     readonly include: string
