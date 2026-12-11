@@ -69,26 +69,24 @@
   对话右侧直接展开画布，随聊随画架构图、流程图与知识脉络；点选任意节点就能接着追问，和 AI 一起把复杂想法理顺。
 
 - **你的本地知识库**
-  论文、扫描版 PDF、Word / Excel / PPT、笔记和代码拖进来就能直接问答；支持提取 PDF 原生目录先定位章节再跳页精读，内置数值与条款引文核验，每条回答都能准确回到原页出处。
+  论文、扫描版 PDF、Word / Excel / PPT、笔记和代码拖进来就能直接问答；支持提取 PDF 原生目录先定位章节再跳页精读，内置结构化切分、中英双语自适应 BM25 + 向量 RRF 融合召回与数值/条款引文核验，每条回答都能准确回到原页出处。
 
 - **双时态长期记忆与 AI 搭子**
-  记住你的习惯、项目脉络和容易遗忘的知识点；支持双时态有效时间窗、事实更新后的 2 跳依赖冲突标疑（`stale_suspect`）与结构化排错技能卡沉淀，每一段脉络清清楚楚，敏感更新先确认再保存，随时一键修改或撤回。搭子的性格、说话风格和日常作息也能自由定制。
+  记住你的习惯、项目脉络和容易遗忘的知识点；内置双时态有效时间窗、P1 工作区技术栈防火墙、SQLite 演化信念持久化、ACE 反坍塌合并策展与 2 跳依赖冲突标疑（`stale_suspect`），1,000+ 活跃记忆毫秒级精准召回且敏感更新先确认再保存，随时一键修改或撤回。AI 搭子支持 7 日多场景日常作息轮换与统一性格/关系阶段表达，说话风格与相处氛围自由定制。
 
 - **看屏协助 & 实时语音**
   Windows 下支持 UI Automation 语义控件触发与动作后视觉/焦点双校验，自动跳过密码控件并对回执脱敏；「只看不动」和「帮你操作」严格分级授权，顶部一键即可收回权限；按快捷键就能直接语音开聊，和文字对话无缝衔接。
 
-- **工具按需加载 & 桌面伴侣**
-  首轮仅常驻 7 项核心记忆与知识库工具，其余 33 项领域工具经双语检索按需激活（40 工具目录首轮 schema 负载降低 79.1%）。支持自定义 2D 桌面伴侣与一键理桌——只移动、不删除，随时一键还原。
+- **工具按需加载、长上下文压缩与桌面伴侣**
+  首轮仅常驻 7 项核心工具，其余 62 项领域与扩展工具经双语检索按需激活（首轮 Schema 负载降低 90.3%）；内置可逆落盘卸载与零前缀缓存失效的尾部任务锚点，超长多轮任务高保真不失忆。支持自定义 2D 桌面伴侣与一键理桌——只移动、不删除，随时一键还原。
 
 ---
 
 ## 下载安装（Windows x64 · `.msi`）
 
 - **发布页**：[Avenlo v1.0.0 Release](https://github.com/Hapibit/Avenlo/releases/tag/v1.0.0)
-- **完整版安装包（推荐）**：[`Avenlo-1.0.0-win-x64.msi`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0.0-win-x64.msi)（`432.4 MiB`，Windows Installer `.msi`，开箱即用支持本地离线解析扫描件）
-  - SHA-256：`02540ffd46fd05c46a608ce8173adefdc5efe8958b88042beb6dc0e8636176e9`
-- **轻量版安装包**：[`Avenlo-1.0.0-win-x64-lite.msi`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0.0-win-x64-lite.msi)（`370.4 MiB`，不含离线扫描件识别，体积更轻）
-  - SHA-256：`3dc65fd18b328d66cebcf443561a84651f9f82cd45e48b6d3c7708c5708beffa`
+- **Windows 完整版安装包**：[`Avenlo-1.0.0-win-x64.msi`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0.0-win-x64.msi)（`432.6 MiB`，Windows Installer `.msi`，开箱即用支持本地离线解析扫描件）
+  - SHA-256：`1ca1d63404cd082d96e3557821c8833969926252fa5354cffd18059524a40f60`
 - **官方宣传片**：[`Avenlo-1.0-Launch-Promo.mp4`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Launch-Promo.mp4)（`720p · 8.31 MB · 00:59`，电影级实拍运镜 × 实机动态交互）
   - SHA-256：`8937cbc2292a38c0c102ddca9160d548d4304575f1877d3327326f002bdadeda`
 
