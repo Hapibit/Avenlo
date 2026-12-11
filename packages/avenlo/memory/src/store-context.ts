@@ -1,7 +1,12 @@
 /** 记忆存储的纯上下文投影、有界裁剪、近期要点校验、桌宠摘要与学习到期渲染逻辑。 */
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { MIN_BM25_SCORE, prepareBM25Tokens } from './bm25.ts'
-import { isProjectMemoryText, isStudyMemoryText } from './confirmation-policy.ts'
+import {
+  evaluateCompartmentForPassiveRecall,
+  isProjectMemoryText,
+  isStudyMemoryText,
+  type TurnCompartment,
+} from './confirmation-policy.ts'
 import type { MemoryDocument } from './durable.ts'
 import {
   defaultScope,
@@ -10,8 +15,10 @@ import {
   refuseSecrets,
   visible as inScope,
 } from './evolution.ts'
-import { computeStudyReviewUrgency, createInitialFsrsState, isFsrsTrackedStudyRecord } from './fsrs.ts'
+import { computeStudyReviewUrgency, createInitialFsrsState, isFsrsTrackedStudyRecord, extractEntityKeys } from './fsrs.ts'
 import { MIN_INDEX_BUDGET_BYTES, renderMemoryIndexBlock } from './memory-index-dir.ts'
+import { AUTO_RECALL_CIRCUIT_BREAK_SCORE, CORE_MEMORY_CIRCUIT_BREAK_SCORE } from './retrieval-harness.ts'
+import { evaluateSlotFirewall, type ActiveSlotProfile } from './slot-firewall.ts'
 import {
   computeEbbinghausScore,
   effectiveRecordDomain,
@@ -439,8 +446,23 @@ export function renderCoreContextFromRecords(params: {
   readonly maxBytes?: number | undefined
   readonly now?: number | undefined
   readonly contextHint?: 'coding' | 'study' | 'daily' | undefined
+  readonly utilityScoreOf?: ((id: MemoryId) => number) | undefined
+  readonly isCodeDrifted?: ((record: MemoryRecord) => boolean) | undefined
+  readonly activeSlotProfile?: ActiveSlotProfile | undefined
 }): CoreContextResult {
-  const { approvedRecords, preferences, maxBytesCap, sessionId, visible, maxBytes, now = Date.now(), contextHint } = params
+  const {
+    approvedRecords,
+    preferences,
+    maxBytesCap,
+    sessionId,
+    visible,
+    maxBytes,
+    now = Date.now(),
+    contextHint,
+    utilityScoreOf,
+    isCodeDrifted,
+    activeSlotProfile,
+  } = params
   const empty: CoreContextResult = { text: '', ids: new Set<MemoryId>() }
   const defaultBudget = Math.min(maxBytesCap, 4096)
   const budget = maxBytes === undefined ? defaultBudget : Math.min(maxBytes, defaultBudget)
@@ -452,6 +474,17 @@ export function renderCoreContextFromRecords(params: {
   const outOfWindow = approvedRecords.filter((record) => {
     if (record.expiresAt !== undefined && Date.parse(record.expiresAt) <= now) return false
     if (record.mastery === 'mastered' || record.mastery === 'resolved') return false
+    if (isCodeDrifted?.(record) === true) return false
+    if (activeSlotProfile !== undefined && evaluateSlotFirewall(record, activeSlotProfile).action === 'suppress') {
+      return false
+    }
+    if (
+      utilityScoreOf !== undefined
+      && prefByFact.get(record.factId)?.pinned !== true
+      && utilityScoreOf(record.id) <= CORE_MEMORY_CIRCUIT_BREAK_SCORE
+    ) {
+      return false
+    }
     const inCurrentWindow = isSessionSource(record.source)
       && record.source.sessionId === sessionId
       && record.source.seqs.some(seq => visible.has(seq))
@@ -584,8 +617,10 @@ export function buildStableContextCacheKey(params: {
   readonly resolvedView: MemoryView
   readonly visible: ReadonlySet<number>
   readonly maxBytes: number
+  readonly slotProfileKey?: string | undefined
+  readonly codeDriftKey?: string | undefined
 }): string {
-  const { notes, records, sessionId, resolvedView, visible, maxBytes } = params
+  const { notes, records, sessionId, resolvedView, visible, maxBytes, slotProfileKey, codeDriftKey } = params
   const referencedVisibleSeqs = new Set<number>()
   for (const note of notes) {
     if (note.source.sessionId !== sessionId) continue
@@ -600,7 +635,7 @@ export function buildStableContextCacheKey(params: {
     }
   }
   const visibleKey = [...referencedVisibleSeqs].sort((a, b) => a - b).join(',')
-  return `${sessionId}\0${resolvedView.sessionId}\0${resolvedView.workspaceId ?? ''}\0${maxBytes}\0${visibleKey}`
+  return `${sessionId}\0${resolvedView.sessionId}\0${resolvedView.workspaceId ?? ''}\0${maxBytes}\0${visibleKey}\0${slotProfileKey ?? ''}\0${codeDriftKey ?? ''}`
 }
 
 /**
@@ -843,6 +878,7 @@ export function renderRelevantContextDetailedFromHits(params: {
   readonly expandWithPpr: (seedWeights: ReadonlyMap<string, number>, visibleSet: ReadonlySet<string>) => ReadonlyMap<string, number>
   readonly effectiveEbbinghausScore: (record: MemoryRecord, pinned: boolean, nowMs: number) => number
   readonly utilityMultiplierOf: (id: MemoryId) => number
+  readonly utilityScoreOf?: ((id: MemoryId) => number) | undefined
   readonly lexicalNoiseRatio: number
   readonly pprMinScore: number
   readonly excludeIds: ReadonlySet<MemoryId>
@@ -850,6 +886,11 @@ export function renderRelevantContextDetailedFromHits(params: {
   readonly budget: number
   readonly limit: number
   readonly now?: number | undefined
+  readonly isCodeDrifted?: ((record: MemoryRecord) => boolean) | undefined
+  readonly activeSlotProfile?: ActiveSlotProfile | undefined
+  readonly turnCompartment?: TurnCompartment | undefined
+  readonly query?: string | undefined
+  readonly queryEntities?: ReadonlySet<string> | undefined
 }): RecalledContextResult {
   const {
     sessionId,
@@ -860,6 +901,7 @@ export function renderRelevantContextDetailedFromHits(params: {
     expandWithPpr,
     effectiveEbbinghausScore,
     utilityMultiplierOf,
+    utilityScoreOf,
     lexicalNoiseRatio,
     pprMinScore,
     excludeIds,
@@ -867,24 +909,61 @@ export function renderRelevantContextDetailedFromHits(params: {
     budget,
     limit,
     now = Date.now(),
+    isCodeDrifted,
+    activeSlotProfile,
+    turnCompartment,
+    query = '',
+    queryEntities,
   } = params
+  const resolvedQueryEntities = queryEntities ?? (
+    turnCompartment !== undefined && query.trim().length > 0
+      ? new Set(extractEntityKeys({ text: query }))
+      : new Set<string>()
+  )
   const effectiveById = new Map(effective.map(item => [item.id, item]))
   const maxHits = Math.min(limit, 5)
   const candidateLimit = Math.min(24, Math.max(maxHits * 4, 16))
+  const compartmentMultiplierById = new Map<MemoryId, number>()
   const isEligibleRecord = (record: MemoryRecord): boolean => {
     if (excludeIds.has(record.id)) return false
     if (record.mastery === 'mastered' || record.mastery === 'resolved') return false
     if (excludeTexts !== undefined && excludeTexts.has(record.text.trim())) return false
     if (record.expiresAt !== undefined && Date.parse(record.expiresAt) <= now) return false
     if (!isRecordValidAtTime(record, now)) return false
+    if (isCodeDrifted?.(record) === true) return false
+    if (activeSlotProfile !== undefined && evaluateSlotFirewall(record, activeSlotProfile).action === 'suppress') {
+      return false
+    }
+    if (
+      utilityScoreOf !== undefined
+      && preferences.get(record.factId)?.pinned !== true
+      && utilityScoreOf(record.id) < AUTO_RECALL_CIRCUIT_BREAK_SCORE
+    ) {
+      return false
+    }
     const inCurrentWindow = isSessionSource(record.source)
       && record.source.sessionId === sessionId
       && record.source.seqs.some(seq => visible.has(seq))
-    return !inCurrentWindow
+    if (inCurrentWindow) return false
+    if (turnCompartment !== undefined) {
+      const comp = evaluateCompartmentForPassiveRecall({
+        compartment: turnCompartment,
+        record,
+        query,
+        queryEntities: resolvedQueryEntities,
+      })
+      if (!comp.eligible) return false
+      compartmentMultiplierById.set(record.id, comp.multiplier)
+    }
+    return true
   }
   const scoreMultiplierOf = (record: MemoryRecord): number => {
     const pinned = preferences.get(record.factId)?.pinned === true
-    return recallScopeMultiplier(record) * effectiveEbbinghausScore(record, pinned, now) * utilityMultiplierOf(record.id)
+    const compartmentMultiplier = compartmentMultiplierById.get(record.id) ?? 1
+    return recallScopeMultiplier(record)
+      * effectiveEbbinghausScore(record, pinned, now)
+      * utilityMultiplierOf(record.id)
+      * compartmentMultiplier
   }
   const scoredCandidates: ScoredMemoryRecord[] = []
   let topEligibleLexicalScore = 0
@@ -921,8 +1000,9 @@ export function renderRelevantContextDetailedFromHits(params: {
     const visibleSet = new Set<string>(effective.map(item => item.id))
     const pprScores = expandWithPpr(seedWeights, visibleSet)
     const existingIds = new Set<MemoryId>(scoredCandidates.map(c => c.record.id))
+    const effectivePprMinScore = pprMinScore <= 0.06 ? pprMinScore * 0.25 : pprMinScore
     for (const [rawId, pprScore] of [...pprScores.entries()].sort((a, b) => b[1] - a[1])) {
-      if (pprScore < pprMinScore) continue
+      if (pprScore < effectivePprMinScore) continue
       const id = rawId as MemoryId
       if (existingIds.has(id)) continue
       const record = effectiveById.get(id)
@@ -980,10 +1060,16 @@ export function rankAndFormatAsyncRecalledContextDetailed(params: {
   readonly coreIds: ReadonlySet<MemoryId>
   readonly excludeTexts?: ReadonlySet<string> | undefined
   readonly utilityMultiplierOf: (id: MemoryId) => number
+  readonly utilityScoreOf?: ((id: MemoryId) => number) | undefined
   readonly relativeNoiseRatio?: number | undefined
   readonly maxHits: number
   readonly budget: number
   readonly now?: number | undefined
+  readonly isCodeDrifted?: ((record: MemoryRecord) => boolean) | undefined
+  readonly activeSlotProfile?: ActiveSlotProfile | undefined
+  readonly turnCompartment?: TurnCompartment | undefined
+  readonly query?: string | undefined
+  readonly queryEntities?: ReadonlySet<string> | undefined
 }): RecalledContextResult {
   const {
     records,
@@ -993,11 +1079,22 @@ export function rankAndFormatAsyncRecalledContextDetailed(params: {
     coreIds,
     excludeTexts,
     utilityMultiplierOf,
+    utilityScoreOf,
     relativeNoiseRatio = 0.2,
     maxHits,
     budget,
     now = Date.now(),
+    isCodeDrifted,
+    activeSlotProfile,
+    turnCompartment,
+    query = '',
+    queryEntities,
   } = params
+  const resolvedQueryEntities = queryEntities ?? (
+    turnCompartment !== undefined && query.trim().length > 0
+      ? new Set(extractEntityKeys({ text: query }))
+      : new Set<string>()
+  )
   const prefMap = new Map(preferences.map(item => [item.factId, item]))
   const scoredCandidates: ScoredMemoryRecord[] = []
   let rank = 0
@@ -1007,18 +1104,37 @@ export function rankAndFormatAsyncRecalledContextDetailed(params: {
     if (excludeTexts !== undefined && excludeTexts.has(record.text.trim())) continue
     if (record.expiresAt !== undefined && Date.parse(record.expiresAt) <= now) continue
     if (!isRecordValidAtTime(record, now)) continue
+    if (isCodeDrifted?.(record) === true) continue
+    if (activeSlotProfile !== undefined && evaluateSlotFirewall(record, activeSlotProfile).action === 'suppress') {
+      continue
+    }
+    const pinned = prefMap.get(record.factId)?.pinned === true
+    if (utilityScoreOf !== undefined && !pinned && utilityScoreOf(record.id) < AUTO_RECALL_CIRCUIT_BREAK_SCORE) {
+      continue
+    }
     const inCurrentWindow = isSessionSource(record.source)
       && record.source.sessionId === sessionId
       && record.source.seqs.some(seq => visible.has(seq))
     if (inCurrentWindow) continue
-    const pinned = prefMap.get(record.factId)?.pinned === true
+    let compartmentMultiplier = 1
+    if (turnCompartment !== undefined) {
+      const comp = evaluateCompartmentForPassiveRecall({
+        compartment: turnCompartment,
+        record,
+        query,
+        queryEntities: resolvedQueryEntities,
+      })
+      if (!comp.eligible) continue
+      compartmentMultiplier = comp.multiplier
+    }
     scoredCandidates.push({
       record,
       score:
         (1 / (rank + 2))
         * recallScopeMultiplier(record)
         * computeEbbinghausScore(record, pinned, now)
-        * utilityMultiplierOf(record.id),
+        * utilityMultiplierOf(record.id)
+        * compartmentMultiplier,
     })
     rank += 1
   }
@@ -1033,8 +1149,9 @@ export function rankAndFormatAsyncRecalledContextDetailed(params: {
   const boundedNoiseRatio = Number.isFinite(relativeNoiseRatio)
     ? Math.max(0.12, Math.min(0.45, relativeNoiseRatio))
     : 0.2
+  const noiseCutoff = Math.max(0.02, topScore * boundedNoiseRatio)
   const qualityCandidates = topScore > 0
-    ? scoredCandidates.filter((item, idx) => idx === 0 || item.score >= Math.min(0.05, topScore * boundedNoiseRatio))
+    ? scoredCandidates.filter((item, idx) => idx === 0 || item.score >= noiseCutoff)
     : scoredCandidates
   const picked = pickDiverseRecords(qualityCandidates, maxHits)
   const entries: ContextEntryItem[] = []

@@ -1732,8 +1732,8 @@ class LiveCallSession {
   private recordSpoken(role: 'user' | 'assistant', rawText: string): void {
     const text = rawText.trim()
     if (text.length === 0) return
-    const last = this.spoken[this.spoken.length - 1]
-    if (last?.role === role && last.text === text) return
+    const last = this.spoken.at(-1)
+    if (last !== undefined && last.role === role && last.text === text) return
     this.spoken.push({ role, text })
     if (this.spoken.length > 64) {
       this.spoken.splice(0, this.spoken.length - 64)

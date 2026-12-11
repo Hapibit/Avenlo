@@ -213,6 +213,10 @@ function positiveIntOr(value: number | undefined, fallback: number): number {
     : fallback
 }
 
+function isAborted(signal: AbortSignal): boolean {
+  return signal.aborted
+}
+
 async function readBoundedResponseBytes(
   response: Response,
   maxBytes: number,
@@ -243,7 +247,7 @@ async function readBoundedResponseBytes(
       const step = await reader.read()
       if (step.done) break
       const value = step.value
-      if (value === undefined || value.byteLength === 0) continue
+      if (value.byteLength === 0) continue
       total += value.byteLength
       if (total > maxBytes) {
         await reader.cancel().catch(() => {})
@@ -449,7 +453,7 @@ export async function transcribeOpenAiCompatible(
   pcm16: Buffer,
   signal: AbortSignal,
 ): Promise<string> {
-  if (signal.aborted) throw makeAbortError(signal, config.apiKey, 'Voice transcription cancelled')
+  if (isAborted(signal)) throw makeAbortError(signal, config.apiKey, 'Voice transcription cancelled')
   const { baseUrl, apiKey } = resolveValidatedEndpoint(config.baseUrl, config.apiKey)
   const maxAudioBytes = positiveIntOr(config.maxAudioBytes, DEFAULT_MAX_ASR_PCM_BYTES)
   if (!Buffer.isBuffer(pcm16) || pcm16.length === 0 || pcm16.length % 2 !== 0 || pcm16.length > maxAudioBytes) {
@@ -468,12 +472,10 @@ export async function transcribeOpenAiCompatible(
 
   const timeoutMs = positiveIntOr(config.timeoutMs, DEFAULT_ASR_TIMEOUT_MS)
   const timeoutController = new AbortController()
-  let timedOut = false
   const timer = setTimeout(() => {
-    timedOut = true
     timeoutController.abort(new Error('OpenAI-compatible ASR timed out'))
   }, timeoutMs)
-  timer.unref?.()
+  timer.unref()
 
   const combinedSignal = AbortSignal.any([signal, timeoutController.signal])
   const fetchFn = config.fetchImpl ?? fetch
@@ -513,10 +515,10 @@ export async function transcribeOpenAiCompatible(
     return parsed.text.trim()
   } catch (error) {
     if (error instanceof LiveVoiceError) throw error
-    if (timedOut) {
+    if (isAborted(timeoutController.signal)) {
       throw new LiveVoiceError('network', 504, 'OpenAI-compatible voice ASR request timed out.')
     }
-    if (signal.aborted) {
+    if (isAborted(signal)) {
       throw makeAbortError(signal, apiKey, 'Voice transcription cancelled')
     }
     throw new LiveVoiceError('network', 502, 'OpenAI-compatible voice ASR request failed.')
@@ -538,7 +540,7 @@ export async function synthesizeOpenAiCompatibleSpeech(
   text: string,
   signal: AbortSignal,
 ): Promise<Buffer> {
-  if (signal.aborted) throw makeAbortError(signal, config.apiKey, 'Voice synthesis cancelled')
+  if (isAborted(signal)) throw makeAbortError(signal, config.apiKey, 'Voice synthesis cancelled')
   const { baseUrl, apiKey } = resolveValidatedEndpoint(config.baseUrl, config.apiKey)
   if (typeof text !== 'string' || text.trim().length === 0 || text.length > MAX_TTS_INPUT_CHARS) {
     throw new Error('Invalid speech synthesis text')
@@ -554,12 +556,10 @@ export async function synthesizeOpenAiCompatibleSpeech(
 
   const timeoutMs = positiveIntOr(config.timeoutMs, DEFAULT_TTS_TIMEOUT_MS)
   const timeoutController = new AbortController()
-  let timedOut = false
   const timer = setTimeout(() => {
-    timedOut = true
     timeoutController.abort(new Error('OpenAI-compatible TTS timed out'))
   }, timeoutMs)
-  timer.unref?.()
+  timer.unref()
 
   const combinedSignal = AbortSignal.any([signal, timeoutController.signal])
   const fetchFn = config.fetchImpl ?? fetch
@@ -595,10 +595,10 @@ export async function synthesizeOpenAiCompatibleSpeech(
     return decodeOpenAiSpeechAudio(rawAudio, contentType, maxAudioBytes)
   } catch (error) {
     if (error instanceof LiveVoiceError) throw error
-    if (timedOut) {
+    if (isAborted(timeoutController.signal)) {
       throw new LiveVoiceError('network', 504, 'OpenAI-compatible voice TTS request timed out.')
     }
-    if (signal.aborted) {
+    if (isAborted(signal)) {
       throw makeAbortError(signal, apiKey, 'Voice synthesis cancelled')
     }
     throw new LiveVoiceError('network', 502, 'OpenAI-compatible voice TTS request failed.')
@@ -710,14 +710,18 @@ export class OpenAiCompatibleSessionVoiceProvider implements VoiceProvider {
    * @param events - 通话事件与音频帧回调集合。
    * @returns 可直接连接与收发音频的会话实例。
    */
-  async startWithResolved(
+  startWithResolved(
     config: OpenAiCompatibleConfig,
     input: VoiceProviderStart,
     events: VoiceProviderEvents,
   ): Promise<VoiceProviderSession> {
-    input.signal.throwIfAborted()
+    try {
+      input.signal.throwIfAborted()
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)))
+    }
     const issue = openAiCompatibleConfigError(config)
-    if (issue !== undefined) throw issue
+    if (issue !== undefined) return Promise.reject(issue)
 
     const transcribeFn = this.options.transcribe ?? transcribeOpenAiCompatible
     const synthesizeFn = this.options.synthesize ?? synthesizeOpenAiCompatibleSpeech
@@ -731,6 +735,7 @@ export class OpenAiCompatibleSessionVoiceProvider implements VoiceProvider {
     const effectiveVoice = input.voice.trim().length > 0 ? input.voice.trim() : config.ttsVoice
 
     let closed = false
+    const isClosed = (): boolean => closed
     let connected = false
     let closePromise: Promise<void> | undefined
     const sessionAbort = new AbortController()
@@ -800,14 +805,14 @@ export class OpenAiCompatibleSessionVoiceProvider implements VoiceProvider {
       const hadVoiced = voicedBytes >= minSpeechBytes
       const pcm = speechBytes > 0 ? Buffer.concat(speechChunks, speechBytes) : Buffer.alloc(0)
       resetSpeechBuffers()
-      if (!hadVoiced || pcm.length < 2 || closed) return
+      if (!hadVoiced || pcm.length < 2 || isClosed()) return
 
       events.onSpeechStopped?.(segmentId)
       const requestAbort = new AbortController()
       inFlightAsrControllers.add(requestAbort)
       const combinedSignal = AbortSignal.any([sessionAbort.signal, requestAbort.signal])
       const task = asrChain.then(async () => {
-        if (closed || combinedSignal.aborted) return
+        if (isClosed() || isAborted(combinedSignal)) return
         try {
           const transcript = await transcribeFn(
             {
@@ -819,13 +824,13 @@ export class OpenAiCompatibleSessionVoiceProvider implements VoiceProvider {
             pcm,
             combinedSignal,
           )
-          if (closed || combinedSignal.aborted) return
+          if (isClosed() || isAborted(combinedSignal)) return
           const trimmed = transcript.trim()
           if (trimmed.length > 0) {
             events.onFinalTranscript?.(segmentId, trimmed)
           }
         } catch (error) {
-          if (closed || combinedSignal.aborted) return
+          if (isClosed() || isAborted(combinedSignal)) return
           const code = error instanceof LiveVoiceError ? error.code : undefined
           events.onEvent({
             type: 'error',
@@ -841,12 +846,12 @@ export class OpenAiCompatibleSessionVoiceProvider implements VoiceProvider {
 
     const armIdleCommitTimer = (): void => {
       clearIdleCommitTimer()
-      if (closed || !speaking) return
+      if (isClosed() || !speaking) return
       idleCommitTimer = setTimeout(() => {
         idleCommitTimer = undefined
-        if (!closed && speaking) commitSpeech()
+        if (!isClosed() && speaking) commitSpeech()
       }, silenceCommitMs)
-      idleCommitTimer.unref?.()
+      idleCommitTimer.unref()
     }
 
     const completeSpeechEntry = (entry: ActiveHttpTts): void => {
@@ -854,7 +859,7 @@ export class OpenAiCompatibleSessionVoiceProvider implements VoiceProvider {
       entry.finished = true
       rememberFinishedResponseId(entry.responseId)
       if (activeTts === entry) activeTts = undefined
-      if (!closed && entry.generation === speechGeneration) {
+      if (!isClosed() && entry.generation === speechGeneration) {
         events.onSpeechFinished?.(entry.responseId)
       }
     }
@@ -894,12 +899,12 @@ export class OpenAiCompatibleSessionVoiceProvider implements VoiceProvider {
       responseId: string,
       options?: { finish?: boolean },
     ): Promise<void> => {
-      if (closed) throw new Error('Voice session is closed')
+      if (isClosed()) throw new Error('Voice session is closed')
       if (finishedResponseIds.has(responseId)) throw new Error('Speech already finished')
       if (activeTts !== undefined && activeTts.responseId !== responseId) {
         await cancelSpeech()
       }
-      if (closed) throw new Error('Voice session is closed')
+      if (isClosed()) throw new Error('Voice session is closed')
       if (finishedResponseIds.has(responseId)) throw new Error('Speech already finished')
       if (activeTts === undefined) {
         activeTts = {
@@ -911,7 +916,7 @@ export class OpenAiCompatibleSessionVoiceProvider implements VoiceProvider {
       }
       const entry = activeTts
       const isCurrent = (): boolean =>
-        !closed
+        !isClosed()
         && activeTts === entry
         && entry.generation === speechGeneration
         && !entry.finished
@@ -958,30 +963,34 @@ export class OpenAiCompatibleSessionVoiceProvider implements VoiceProvider {
       }
     }
 
-    const finishSpeech = async (responseId: string): Promise<void> => {
-      if (closed || activeTts === undefined || activeTts.responseId !== responseId || activeTts.finished) {
-        return
+    const finishSpeech = (responseId: string): Promise<void> => {
+      if (isClosed() || activeTts === undefined || activeTts.responseId !== responseId || activeTts.finished) {
+        return Promise.resolve()
       }
       completeSpeechEntry(activeTts)
+      return Promise.resolve()
     }
 
-    return {
+    return Promise.resolve({
       kind: 'openai-compatible',
       callId: input.realtimeSessionId,
       transport: 'aliyun-websocket',
       sessionOwned: true,
-      connect: async () => {
-        if (closed || connected) throw new Error('Voice session is closed or already connected')
+      connect: (): Promise<void> => {
+        if (isClosed() || connected) {
+          return Promise.reject(new Error('Voice session is closed or already connected'))
+        }
         connected = true
         events.onEvent({ type: 'session.started', session: { id: input.realtimeSessionId } })
+        return Promise.resolve()
       },
       send: async (message) => {
         if (message.type === 'session.close') await close()
       },
-      sendAudio: async (pcm16) => {
-        if (closed || !connected) throw new Error('ASR is not connected')
+      sendAudio: (pcm16): Promise<void> => {
+        if (isClosed() || !connected) return Promise.reject(new Error('ASR is not connected'))
         const evenLength = pcm16.length - (pcm16.length % 2)
-        if (evenLength === 0) return
+        if (evenLength === 0) return Promise.resolve()
         const aligned = evenLength === pcm16.length ? pcm16 : pcm16.subarray(0, evenLength)
 
         // Controller injects a 320 ms all-zero frame on PTT release to commit buffered speech immediately.
@@ -993,7 +1002,7 @@ export class OpenAiCompatibleSessionVoiceProvider implements VoiceProvider {
             speechBytes += tailLen - (tailLen % 2)
           }
           commitSpeech()
-          return
+          return Promise.resolve()
         }
 
         for (let offset = 0; offset < aligned.length; offset += VAD_FRAME_BYTES) {
@@ -1050,12 +1059,13 @@ export class OpenAiCompatibleSessionVoiceProvider implements VoiceProvider {
         }
 
         if (speaking) armIdleCommitTimer()
+        return Promise.resolve()
       },
       speak: (text, responseId) => speakSegment(text, responseId, { finish: true }),
       speakSegment,
       finishSpeech,
       cancelSpeech,
       close,
-    }
+    })
   }
 }

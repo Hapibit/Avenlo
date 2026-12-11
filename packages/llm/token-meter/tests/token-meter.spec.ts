@@ -859,3 +859,40 @@ describe('CJK-aware text token estimation', () => {
     })).toBe(1 + 2 + 4)
   })
 })
+
+describe('TokenMeter.measure memoization and invalidation', () => {
+  it('returns identical memoized measurement on unchanged reads and invalidates on requestHeader or llm topology changes', () => {
+    const ctx = new Context()
+    new SessionProjectionRegistry(ctx)
+    const service = new TokenMeter(ctx)
+    const session = Session.create(SessionId('memo-invalidation'))
+    const headerA = header('model-a', { tools: [READ_TOOL] })
+    const headerB = header('model-b', { tools: [READ_TOOL, { name: 'write', description: 'write', parameters: { type: 'object' } }] })
+
+    appendHeader(session, headerA)
+    session.append('turn/start', { turn: 1 })
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'Measure repeated calls' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+
+    const first = service.measure(session)
+    const second = service.measure(session)
+    expect(second).toBe(first)
+
+    const withOverride = service.measure(session, headerB)
+    expect(withOverride).not.toBe(first)
+    expect(withOverride.totalTokens).toBeGreaterThan(first.totalTokens)
+    expect(service.measure(session, headerB)).toBe(withOverride)
+
+    const backToSessionHeader = service.measure(session)
+    expect(backToSessionHeader).not.toBe(withOverride)
+    expect(service.measure(session)).toBe(backToSessionHeader)
+
+    ctx.emit('llm/adapters-updated')
+    const afterLlmUpdate = service.measure(session)
+    expect(afterLlmUpdate).not.toBe(backToSessionHeader)
+    expect(afterLlmUpdate).toEqual(backToSessionHeader)
+    expect(service.measure(session)).toBe(afterLlmUpdate)
+  })
+})

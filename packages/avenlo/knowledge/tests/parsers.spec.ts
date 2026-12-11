@@ -1,6 +1,7 @@
 import { strToU8, zipSync } from 'fflate'
 import { describe, expect, it, vi } from 'vitest'
-import { rankKnowledgeChunks, tokenizeKnowledgeText } from '../src/bm25.ts'
+import { isStructuralTocChunk, rankKnowledgeChunks, tokenizeKnowledgeText } from '../src/bm25.ts'
+import { detectHeuristicHeadingLine } from '../src/parsers-tabular.ts'
 import {
   detectKnowledgeFormat,
   extractCsvLines,
@@ -789,5 +790,64 @@ describe('Office streaming unzip limits', () => {
     const csvController = new AbortController()
     setImmediate(() => { csvController.abort(abortReason) })
     await expect(extractCsvLines(largeCsvBytes, 'csv', undefined, csvController.signal)).rejects.toBe(abortReason)
+  })
+})
+
+describe('compact TOC detection and trailing-dot heuristic headings', () => {
+  it('detects compact Overview/Index and 3-4 line non-dotted TOC blocks without false positives on prose, IPs, or tables', () => {
+    expect(isStructuralTocChunk(undefined, [
+      'Overview',
+      'Chapter 1 Architecture 12',
+      'Chapter 2 Storage Engine 24',
+      'Chapter 3 Security Model 36',
+    ].join('\n'))).toBe(true)
+
+    expect(isStructuralTocChunk(undefined, [
+      'Index',
+      '1.1 System Overview 4',
+      '1.2 Deployment Guide 10',
+    ].join('\n'))).toBe(true)
+
+    expect(isStructuralTocChunk(undefined, [
+      'Chapter 1 Architecture 12',
+      'Chapter 2 Storage Engine 24',
+      'Chapter 3 Security Model 36',
+    ].join('\n'))).toBe(true)
+
+    // Zero false positives on prose, IPs, non-TOC numbered metrics, and GFM tables
+    expect(isStructuralTocChunk('Overview', 'This service uses port 8080 and internal IP 10.0.0.1 for routing.')).toBe(false)
+    expect(isStructuralTocChunk(undefined, [
+      '10.0.0.1 primary gateway node',
+      '192.168.1.10 secondary standby node',
+      '172.16.0.5 metrics collector node',
+    ].join('\n'))).toBe(false)
+    expect(isStructuralTocChunk(undefined, [
+      '1 Latency threshold 100',
+      '2 Port binding 8080',
+      '3 Pool size 64',
+    ].join('\n'))).toBe(false)
+    expect(isStructuralTocChunk(undefined, [
+      '| Chapter 1 | Architecture | 12 |',
+      '| Chapter 2 | Storage | 24 |',
+      '| Chapter 3 | Security | 36 |',
+    ].join('\n'))).toBe(false)
+  })
+
+  it('supports trailing dot on numbered headings like 3.2.1. 标题 in detectHeuristicHeadingLine and chunking', async () => {
+    expect(detectHeuristicHeadingLine('3.2.1. 标题')).toEqual({ level: 3, title: '3.2.1. 标题' })
+    expect(detectHeuristicHeadingLine('3.2. 日志压缩')).toEqual({ level: 2, title: '3.2. 日志压缩' })
+    expect(detectHeuristicHeadingLine('3.2.1. 这是一句以句号结尾的正文。')).toBeUndefined()
+
+    const parsed = await parseDocumentBytes('manual.txt', strToU8([
+      '3.2. 日志压缩',
+      '本节介绍日志压缩的背景与参数。',
+      '3.2.1. 快照校验机制',
+      '每次生成快照后校验 CRC64 摘要。',
+    ].join('\n')))
+    expect(parsed.status).toBe('indexed')
+    expect(parsed.chunks[0]?.section).toBe('3.2. 日志压缩')
+    const subChunk = parsed.chunks.find(c => c.section === '3.2. 日志压缩 > 3.2.1. 快照校验机制')
+    expect(subChunk).toBeDefined()
+    expect(subChunk?.text).toContain('CRC64')
   })
 })

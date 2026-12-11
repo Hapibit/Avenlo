@@ -1587,7 +1587,9 @@ it('persists sanitized organizeRules across reload and enforces owner guard + ze
   // 1. Owner authorization & input bounds on previewOrganizeFiles
   await expect(guest.previewOrganizeFiles({ paths: [psdFile] }, signal)).rejects.toThrow(/owner|拥有者/)
   await expect(bare.previewOrganizeFiles({ paths: [psdFile] }, signal)).rejects.toThrow(/owner|拥有者/)
-  const malformedPathsRequest: { paths: readonly string[] } = JSON.parse('{"paths":"not-an-array"}')
+  const malformedPathsRequest: { paths: readonly string[] } = {
+    paths: 'not-an-array' as unknown as readonly string[],
+  }
   await expect(
     owner.previewOrganizeFiles(malformedPathsRequest, signal),
   ).rejects.toThrow(/array/)
@@ -1843,7 +1845,9 @@ it('enforces owner auth, zero-mutation empty reads, status/category filtering, a
   expect(await owner.listOrganizedEntries({ limit: Number.POSITIVE_INFINITY }, signal)).toHaveLength(200)
 
   // 8. Invalid status filter fails closed
-  const invalidStatusRequest: { status?: 'moved' | 'undone' | 'all' } = JSON.parse('{"status":"bogus"}')
+  const invalidStatusRequest: { status?: 'moved' | 'undone' | 'all' } = {
+    status: 'bogus' as unknown as 'moved' | 'undone' | 'all',
+  }
   await expect(owner.listOrganizedEntries(invalidStatusRequest, signal)).rejects.toThrow(/status/)
 
   // 9. Cold read-only query from a fresh PetFileOrganizer instance reads existing DB without mutating it

@@ -915,12 +915,12 @@ const SERVICE_ROLES: ServiceRole[] = [
     note: 'Host UI service for pet configuration, appearance, playback, personal todos, and original-Session actions; the package README owns the contract.',
   },
   {
-    key: 'avenloCompanion',
+    key: 'avenloAttentionGate',
     pkg: 'avenlo-companion',
-    title: 'Avenlo companion state service',
+    title: 'Avenlo dual-channel attention gate',
     mode: 'core',
-    consumers: ['avenlo-pet', 'avenlo-voice'],
-    note: 'Host service for in-process companion snapshots, silence, and proactivity. Accepts verified Pet actions for the active root Session when simulated mood and body are enabled.',
+    consumers: ['avenlo-pet', 'avenlo-practice'],
+    note: 'Dual-channel attention gate isolating low-priority ambient companionship notices from structured escalation alerts under global silence and cooldown budgets.',
   },
   {
     key: 'avenloCompanionUi',
@@ -939,12 +939,36 @@ const SERVICE_ROLES: ServiceRole[] = [
     note: 'Host UI service for workspace-folder knowledge base status and manual incremental synchronization; the package README owns the contract.',
   },
   {
+    key: 'avenloMemoryConsolidate',
+    pkg: 'avenlo-memory',
+    title: 'Avenlo memory consolidation service',
+    mode: 'core',
+    consumers: ['avenlo-companion', 'avenlo-pet', 'avenlo-voice'],
+    note: 'Host memory consolidation and ephemeral cue recording service supporting post-turn cue precipitation and Dream consolidation.',
+  },
+  {
+    key: 'avenloMemoryDigest',
+    pkg: 'avenlo-memory',
+    title: 'Avenlo memory digest service',
+    mode: 'core',
+    consumers: ['avenlo-companion', 'avenlo-pet', 'client-ui-avenlo-memory'],
+    note: 'Read-only Host memory digest and topic summary service consumed by companion generation, pet proactive briefings, and memory UI.',
+  },
+  {
     key: 'avenloMemoryUi',
     pkg: 'avenlo-memory',
     title: 'Avenlo memory UI remote',
     mode: 'core',
     consumers: [],
     note: 'Host UI service for the human memory book, review, scope filters, ledger verification, and corrections; the package README owns the contract.',
+  },
+  {
+    key: 'avenloDesktopPulse',
+    pkg: 'avenlo-observation',
+    title: 'Avenlo ambient desktop pulse',
+    mode: 'core',
+    consumers: ['avenlo-companion', 'avenlo-pet', 'avenlo-voice'],
+    note: 'Privacy-filtered L0 foreground rhythm sensor providing sanitized activity category and focus duration without retaining raw private window titles.',
   },
   {
     key: 'avenloObservationBackend',
@@ -1579,8 +1603,9 @@ function renderEventRelations(pkgs: Pkg[], events: readonly EventEntry[]): strin
   // aggregate program only (host+client cannot share one program — the cordis
   // Context merges collide), so client dispatch sites are structurally
   // invisible here; their rows stay in the table for the declarations' sake.
+  // `loader/volatile-update` is dispatched by `vendor/loader/` outside `packages/`.
   const undispatched = [...events]
-    .filter(event => !event.source.startsWith('packages/client/'))
+    .filter(event => !event.source.startsWith('packages/client/') && event.name !== 'loader/volatile-update')
     .filter(event => (relations.get(event.name)?.dispatchers.size ?? 0) === 0)
     .map(event => event.name)
     .sort()
@@ -1835,7 +1860,7 @@ function renderIndex(docs: GraphDoc[]): string {
     ...generatedHeader('Documentation Graph Index'),
     'These diagrams show relationships that the generated catalogs do not. Use them to find package relationships, capability seams, event flow, model-facing tools, app composition, and runtime lifecycle paths. Exact signatures and type definitions still live in the [subsystem pages](subsystems/core.md) (types + the generated Cordis API regions) and [tool-catalog.md](tool-catalog.md).',
     '',
-    'The process decision behind this index is recorded in [the documentation graph Agent Note](../.agents/notes/archived/process/2026-07-03-documentation-graph-atlas.md).',
+    'This index summarizes the repository\'s generated architecture and dependency graphs.',
     '',
     '| Graph | Mode |',
     '| --- | --- |',

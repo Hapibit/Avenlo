@@ -500,6 +500,35 @@ function parseMaterialAttachmentRef(
   return { attachmentId, name, objectName, bytes, ext }
 }
 
+/**
+ * 将 UTF-8 字节缓冲区按字节预算安全截断在完整码点边界，避免切碎多字节字符产生 `\uFFFD`。
+ * @param buf - 原始 UTF-8 字节缓冲区。
+ * @param maxBytes - 允许的最大字节数。
+ * @returns 不超过 `maxBytes` 且末尾不包含残缺多字节序列的切片。
+ */
+export function clipUtf8Buffer(buf: Buffer, maxBytes: number): Buffer {
+  if (maxBytes <= 0 || buf.byteLength === 0) return buf.subarray(0, 0)
+  const end = Math.min(buf.byteLength, maxBytes)
+  const last = buf[end - 1]
+  if (last === undefined || (last & 0x80) === 0) return buf.subarray(0, end)
+  let pos = end - 1
+  while (pos >= 0) {
+    const byte = buf[pos]
+    if (byte === undefined || (byte & 0xc0) !== 0x80) break
+    pos -= 1
+  }
+  if (pos < 0) return buf.subarray(0, 0)
+  const lead = buf[pos]
+  if (lead === undefined) return buf.subarray(0, 0)
+  let expectedLen = 1
+  if ((lead & 0xe0) === 0xc0) expectedLen = 2
+  else if ((lead & 0xf0) === 0xe0) expectedLen = 3
+  else if ((lead & 0xf8) === 0xf0) expectedLen = 4
+  else if ((lead & 0xc0) === 0xc0) return buf.subarray(0, pos)
+  else return buf.subarray(0, end)
+  return end - pos >= expectedLen ? buf.subarray(0, end) : buf.subarray(0, pos)
+}
+
 async function readBoundedTextFile(absPath: string, limit: number): Promise<{
   readonly binary: boolean
   readonly bytes: number
@@ -511,15 +540,18 @@ async function readBoundedTextFile(absPath: string, limit: number): Promise<{
   if (!info.isFile()) throw new Error(`源路径不是常规文件：${absPath}`)
   const handle = await open(absPath, 'r')
   try {
-    const buf = Buffer.allocUnsafe(limit + 1)
-    const { bytesRead } = await handle.read(buf, 0, limit + 1, 0)
-    const slice = buf.subarray(0, Math.min(bytesRead, limit))
-    if (slice.includes(0)) return { binary: true, bytes: info.size }
+    const safeLimit = Math.max(0, limit)
+    const buf = Buffer.allocUnsafe(safeLimit + 1)
+    const { bytesRead } = await handle.read(buf, 0, safeLimit + 1, 0)
+    const rawSlice = buf.subarray(0, Math.min(bytesRead, safeLimit))
+    if (rawSlice.includes(0)) return { binary: true, bytes: info.size }
+    const truncated = bytesRead > safeLimit
+    const slice = truncated ? clipUtf8Buffer(buf, safeLimit) : rawSlice
     return {
       binary: false,
       bytes: info.size,
       content: slice.toString('utf8'),
-      truncated: bytesRead > limit,
+      truncated,
     }
   } finally {
     await handle.close()
@@ -586,16 +618,134 @@ async function readMaterialAttachment(
   if (combined.includes(0)) {
     return { payload: { binary: true, name: ref.name, bytes: ref.bytes }, consumedBytes: 0 }
   }
+  const finalBuf = truncated ? clipUtf8Buffer(combined, maxTextBytes) : combined
   return {
     payload: {
       binary: false,
       name: ref.name,
       bytes: ref.bytes,
-      content: combined.toString('utf8'),
+      content: finalBuf.toString('utf8'),
       truncated,
     },
-    consumedBytes: combined.byteLength,
+    consumedBytes: finalBuf.byteLength,
   }
+}
+
+interface SessionHeaderLike {
+  readonly origin?: unknown
+  readonly parentSession?: unknown
+}
+
+interface AgentEntryLike {
+  readonly id?: unknown
+  readonly session: {
+    readonly id: unknown
+    readonly header?: SessionHeaderLike
+  }
+}
+
+interface AgentRegistryReaderLike {
+  get?(id: unknown): AgentEntryLike | undefined
+  list?(): readonly AgentEntryLike[]
+  roots?(): readonly AgentEntryLike[]
+  isOwnedBy?(id: unknown, owner: AgentEntryLike): boolean
+}
+
+interface SessionEntryLike {
+  readonly header?: SessionHeaderLike
+}
+
+interface SessionRegistryReaderLike {
+  get?(id: unknown): SessionEntryLike | undefined
+}
+
+function isAgentEntryLike(value: unknown): value is AgentEntryLike {
+  return typeof value === 'object'
+    && value !== null
+    && 'session' in value
+    && typeof Reflect.get(value, 'session') === 'object'
+    && Reflect.get(value, 'session') !== null
+}
+
+function isAgentRegistryReaderLike(value: unknown): value is AgentRegistryReaderLike {
+  return typeof value === 'object' && value !== null
+}
+
+function isSessionRegistryReaderLike(value: unknown): value is SessionRegistryReaderLike {
+  return typeof value === 'object' && value !== null && 'get' in value && typeof Reflect.get(value, 'get') === 'function'
+}
+
+function resolveKbSessionId(
+  agent: Agent,
+  resolveRootOption?: (sessionId: string) => string | undefined,
+): string {
+  const selfId = String(agent.session.id)
+  if (resolveRootOption !== undefined) {
+    const resolved = resolveRootOption(selfId)
+    if (resolved !== undefined && resolved.trim() !== '') return resolved
+  }
+  if (agent.session.header.origin !== 'subagent') return selfId
+
+  const reader: OptionalServiceReader = agent.ctx
+  const rawAgents = reader.get('agents')
+  const agents = isAgentRegistryReaderLike(rawAgents) ? rawAgents : undefined
+  const rawSessions = reader.get('sessions')
+  const sessions = isSessionRegistryReaderLike(rawSessions) ? rawSessions : undefined
+  const roots = typeof agents?.roots === 'function' ? agents.roots() : undefined
+  const all = typeof agents?.list === 'function' ? agents.list() : undefined
+
+  let currentId = selfId
+  let currentHeader: SessionHeaderLike = agent.session.header
+  let currentAgent: AgentEntryLike | undefined = agent
+  let lastParentId: string | undefined
+  const visited = new Set<string>()
+
+  while (!visited.has(currentId)) {
+    visited.add(currentId)
+    if (currentHeader.origin !== 'subagent') return currentId
+
+    const rawParent = currentHeader.parentSession
+    const parentId = typeof rawParent === 'string' && rawParent.trim() !== '' ? rawParent : undefined
+
+    let nextAgent: AgentEntryLike | undefined
+    if (agents !== undefined && currentAgent !== undefined && typeof agents.isOwnedBy === 'function' && all !== undefined) {
+      const ownerId = currentAgent.id ?? currentId
+      nextAgent = all.find(candidate => isAgentEntryLike(candidate) && agents.isOwnedBy?.(ownerId, candidate) === true)
+    }
+    if (nextAgent === undefined && parentId !== undefined) {
+      const byGet = typeof agents?.get === 'function' ? agents.get(parentId) : undefined
+      if (isAgentEntryLike(byGet)) {
+        nextAgent = byGet
+      } else if (all !== undefined) {
+        nextAgent = all.find(candidate => isAgentEntryLike(candidate) && String(candidate.session.id) === parentId)
+      }
+    }
+    if (nextAgent !== undefined) {
+      const nextHeader = nextAgent.session.header ?? {}
+      const nextSessionId = String(nextAgent.session.id)
+      if (roots !== undefined && roots.includes(nextAgent) && nextHeader.origin !== 'subagent') {
+        return nextSessionId
+      }
+      currentAgent = nextAgent
+      currentId = nextSessionId
+      currentHeader = nextHeader
+      lastParentId = undefined
+      continue
+    }
+
+    if (parentId === undefined) break
+    lastParentId = parentId
+    const parentSession = sessions?.get?.(parentId)
+    if (parentSession?.header !== undefined) {
+      currentAgent = undefined
+      currentId = parentId
+      currentHeader = parentSession.header
+      continue
+    }
+    break
+  }
+
+  return lastParentId ?? selfId
 }
 
 async function readNodeMaterialPayload(
@@ -604,6 +754,7 @@ async function readNodeMaterialPayload(
   loaded: GraphWorkspaceFilePayload,
   nodeId: string,
   signal: AbortSignal | undefined,
+  resolveRootSessionId?: (sessionId: string) => string | undefined,
 ): Promise<Record<string, unknown>> {
   const rawDoc: unknown = JSON.parse(loaded.text)
   if (!isPlainJsonRecord(rawDoc) || !Array.isArray(rawDoc.nodes)) {
@@ -643,11 +794,13 @@ async function readNodeMaterialPayload(
         continue
       }
       const kbBudget = Math.min(MAX_SOURCE_EXCERPT_BYTES, remainingBytes)
-      const kbSessionId = agent.session.header.origin === 'subagent' && agent.session.header.parentSession !== undefined
-        ? String(agent.session.header.parentSession)
-        : String(agent.session.id)
+      const kbSessionId = resolveKbSessionId(agent, resolveRootSessionId)
+      if (kbService.readSourceForSession === undefined) {
+        sourceExcerpts.push({ ...baseMeta, available: false })
+        continue
+      }
       try {
-        const kbResult = await kbService.readSourceForSession!(
+        const kbResult = await kbService.readSourceForSession(
           kbSessionId,
           {
             ...(typeof item.path === 'string' ? { path: item.path } : {}),
@@ -669,7 +822,7 @@ async function readNodeMaterialPayload(
         }
         const rawBytes = Buffer.byteLength(kbResult.content, 'utf8')
         const clipped = rawBytes > kbBudget
-          ? Buffer.from(kbResult.content, 'utf8').subarray(0, kbBudget).toString('utf8')
+          ? clipUtf8Buffer(Buffer.from(kbResult.content, 'utf8'), kbBudget).toString('utf8')
           : kbResult.content
         remainingBytes = Math.max(0, remainingBytes - Buffer.byteLength(clipped, 'utf8'))
         sourceExcerpts.push({
@@ -775,9 +928,15 @@ export interface RegisterGraphToolsOptions {
   /** 当前所属根会话的文件绑定；省略时保持工作区内通用图文件操作。 */
   readonly currentBinding?: () => { readonly filePath?: string; readonly workspaceId?: string } | undefined
   readonly currentPreparedEdit?: (signal?: AbortSignal) => Promise<PreparedGraphEdit | undefined>
+  /** 解析指定会话所属的活体根会话 ID，供多层子代理读取根会话知识库等资源。 */
+  readonly resolveRootSessionId?: (sessionId: string) => string | undefined
   /** `avenlo_graph_write` / `avenlo_graph_patch` 成功落盘后触发，用于通知所属根会话的前端图工作台。 */
   readonly onWrite?: (
-    event: GraphFileWriteEvent & { readonly workspaceId: string; readonly previousSha256?: string },
+    event: GraphFileWriteEvent & {
+      readonly workspaceId: string
+      readonly previousSha256?: string
+      readonly linkedParentPath?: string
+    },
   ) => void | Promise<void>
 }
 
@@ -788,6 +947,10 @@ export interface RegisterGraphToolsOptions {
  * @returns 可幂等撤回本次登记的清理函数。
  */
 export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOptions): () => void {
+  const resolvePreparedEditHash = (edit: PreparedGraphEdit, filePath: string): string | undefined => {
+    if (edit.path === filePath) return edit.sha256
+    return edit.linkedFiles?.get(filePath)
+  }
   const verifyPreparedEdit = (
     edit: PreparedGraphEdit | undefined,
     filePath: string,
@@ -795,8 +958,9 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
     linkedParentPath?: string,
   ): void => {
     if (edit === undefined) return
-    const allowedTarget = edit.path === filePath
-      || (linkedParentPath !== undefined && edit.path === linkedParentPath)
+    const allowedTarget = linkedParentPath !== undefined
+      ? (edit.path === linkedParentPath || (edit.linkedFiles?.has(linkedParentPath) ?? false))
+      : (edit.path === filePath || (edit.linkedFiles?.has(filePath) ?? false))
     if (edit.workspaceId !== scope.id || !allowedTarget) {
       throw new Error('graph: 本次修改只能访问发起请求时绑定的原图。')
     }
@@ -839,6 +1003,13 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
       if (linkedParentPath !== undefined) verifyCurrentBinding(linkedParentPath, scope)
     } else {
       verifyPreparedEdit(edit, filePath, scope, linkedParentPath)
+      const expectedEditSha = resolvePreparedEditHash(edit, filePath)
+      if (expectedEditSha !== undefined && expectedHash !== expectedEditSha) {
+        throw new Error('graph: 原图版本与本次修改请求不符。')
+      }
+      if (linkedParentPath === undefined && expectedEditSha === undefined) {
+        throw new Error('graph: 本次修改只能访问发起请求时绑定的原图。')
+      }
     }
     verifyObservedHash(filePath, expectedHash, scope)
   }
@@ -898,9 +1069,6 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
     const parentRel = relativePosixPath(scope.directory, parentAbs)
     const initialChildRel = relativePosixPath(scope.directory, childAbs)
     verifyWriteScope(edit, initialChildRel, scope, expectedHash, parentRel)
-    if (edit !== undefined && edit.path === initialChildRel && expectedHash !== edit.sha256) {
-      throw new Error('graph: 原图版本与本次修改请求不符。')
-    }
 
     let parsedRawChild: unknown
     try {
@@ -961,8 +1129,11 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
       }
       const parentRawBytes = await readFile(parentAbs, signal === undefined ? undefined : { signal })
       const oldParentHash = hashBytes(parentRawBytes)
-      if (edit !== undefined && edit.path === parentRel && oldParentHash !== edit.sha256) {
-        throw new Error('graph: 原图版本与本次修改请求不符。')
+      if (edit !== undefined) {
+        const expectedParentHash = resolvePreparedEditHash(edit, parentRel)
+        if (expectedParentHash !== undefined && oldParentHash !== expectedParentHash) {
+          throw new Error('graph: 原图版本与本次修改请求不符。')
+        }
       }
       const parentRawText = parentRawBytes.toString('utf8')
       parseGraphJson(parentRawText)
@@ -1022,6 +1193,7 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
       filePath: committed.childRel,
       sha256: committed.childSha,
       workspaceId: committed.workspaceId,
+      linkedParentPath: committed.parentRel,
       ...(expectedHash === undefined ? {} : { previousSha256: expectedHash }),
       ...(typeof openInCanvas === 'boolean' ? { openInCanvas } : {}),
       updatedAt: Date.now(),
@@ -1036,9 +1208,9 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
         return rawText.slice(0, MAX_GRAPH_READ_INLINE_BYTES)
       }
       const doc = parsed as Record<string, unknown>
-      const rawNodes = Array.isArray(doc['nodes']) ? doc['nodes'] : []
-      const rawEdges = Array.isArray(doc['edges']) ? doc['edges'] : []
-      const nodes = rawNodes.slice(0, 200).map((item) => {
+      const rawNodes: unknown[] = Array.isArray(doc['nodes']) ? (doc['nodes'] as unknown[]) : []
+      const rawEdges: unknown[] = Array.isArray(doc['edges']) ? (doc['edges'] as unknown[]) : []
+      const nodes = rawNodes.slice(0, 200).map((item): unknown => {
         if (typeof item !== 'object' || item === null) return item
         const n = item as Record<string, unknown>
         return {
@@ -1049,7 +1221,7 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
           ...(n['childGraph'] === undefined ? {} : { childGraph: n['childGraph'] }),
         }
       })
-      const edges = rawEdges.slice(0, 300).map((item) => {
+      const edges = rawEdges.slice(0, 300).map((item): unknown => {
         if (typeof item !== 'object' || item === null) return item
         const e = item as Record<string, unknown>
         return {
@@ -1099,7 +1271,12 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
           },
           ...(execCtx.signal === undefined ? {} : { signal: execCtx.signal }),
         })
-        if (edit !== undefined && loaded.sha256 !== edit.sha256) throw new Error('graph: 原图版本已变化，请重新发起修改。')
+        if (edit !== undefined) {
+          const expectedEditSha = resolvePreparedEditHash(edit, loaded.filePath)
+          if (expectedEditSha === undefined || loaded.sha256 !== expectedEditSha) {
+            throw new Error('graph: 原图版本已变化，请重新发起修改。')
+          }
+        }
         recordObservedHash(loaded.filePath, loaded.sha256, loaded.workspaceId)
         const byteLength = Buffer.byteLength(loaded.text, 'utf8')
         const resultText = args.summary_only === true || byteLength > MAX_GRAPH_READ_INLINE_BYTES
@@ -1111,7 +1288,8 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
     defineTool({
       name: GRAPH_WRITE_TOOL,
       description: [
-        '写入当前工作目录可编辑 Avenlo 图。路径须语义化（如 .avenlo/graphs/<topic>.graph.json）并设简洁顶层 name，禁 session-<uuid>。',
+        '写入当前工作目录可编辑 Avenlo 图（画图优先用本工具或 avenlo_graph_patch，禁退回 Mermaid/SVG）。',
+        '新建路径须语义化（如 .avenlo/graphs/<topic>.graph.json）并设简洁顶层 name，禁 session-<uuid>；改现有图取 avenlo-graph-selection.graph.filePath（选区只决定修改范围，没有选中项仍修改同一文件；dirty: true 先处理）。',
         `格式：JSON 含 format:"avenlo-graph"、version:1、nodes、edges；可选 graphType(${GRAPH_TYPES.join('/')})、parentGraph、parentNodeId。`,
         '分层下钻：复杂系统先画第 1 层总览（3–5 frame、6–15 节点）并提示可点开子图；展开节点时同传 path+parent_path+parent_node_id+open_in_canvas:true 原子挂载 childGraph；同轮预建子图且留在总图传 open_in_canvas:false。',
         '排版：分层图（kind:"frame"+parentId）与有边无框图推荐统一省略 x/y（或全 0）自动分层防重叠；显式坐标（卡 340×150px）须水平步进>=420px、垂直>=220px、frame 内边距左右/底>=44px、顶>=76px，禁重叠压边。',
@@ -1176,7 +1354,6 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
             ].join(''),
           }
         }
-        if (edit !== undefined && args.expected_hash !== edit.sha256) throw new Error('graph: 原图版本与本次修改请求不符。')
         const written = await commitGraphWrite(
           directory,
           args.path,
@@ -1192,8 +1369,8 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
     defineTool({
       name: GRAPH_PATCH_TOOL,
       description: [
-        '对已有 .graph.json / .json 图文件执行结构化增量补丁（每次 1 至 100 步），保留未涉及的节点、坐标、附件与扩展字段。',
-        '修改已有大图的一部分节点或连线时优先使用本工具，减少全量 JSON 重写；新增节点请放入合适 parentId 或保持横向 >= 420px、纵向 >= 220px 间距，新增边标签保持 2–8 字少交叉。覆盖前须先用 avenlo_graph_read 获取最新 hash 并传为 expected_hash。',
+        '对已有 .graph.json / .json 图文件执行结构化增量补丁（每次 1 至 100 步），保留未涉及的节点、坐标、附件与扩展字段（禁退回 Mermaid/SVG）。',
+        '改现有图取 avenlo-graph-selection.graph.filePath（选区只决定修改范围，没有选中项仍修改同一文件；dirty: true 先处理）；修改已有大图的一部分节点或连线时优先使用本工具，减少全量 JSON 重写；新增节点请放入合适 parentId 或保持横向 >= 420px、纵向 >= 220px 间距，新增边标签保持 2–8 字少交叉。覆盖前须先用 avenlo_graph_read 获取最新 hash 并传为 expected_hash。',
       ].join(' '),
       parameters: {
         path: { type: 'string', required: true, description: '图文件路径，相对会话工作目录或该目录内的绝对路径。' },
@@ -1201,7 +1378,7 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
         ops: {
           type: 'array',
           required: true,
-          description: '按顺序应用的增量补丁数组（1 至 100 步）。',
+          description: '按顺序应用的增量补丁数组（1 至 100 步）。例：[{"op":"add_node","node":{"id":"n1","label":"网关"}},{"op":"add_edge","edge":{"id":"e1","source":"n1","target":"n2","label":"转发"}},{"op":"update_node","id":"n1","patch":{"label":"API 网关"}}]',
           items: {
             type: 'object',
             additionalProperties: false,
@@ -1231,7 +1408,6 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
         assertGraphFileExtension(args.path)
         const directory = cwdOfAgent(agent)
         const edit = await options?.currentPreparedEdit?.(execCtx.signal)
-        if (edit !== undefined && args.expected_hash !== edit.sha256) throw new Error('graph: 原图版本与本次修改请求不符。')
         const loaded = await readValidatedWorkspaceGraph(directory, args.path, {
           currentCwd: () => cwdOfAgent(agent),
           verifyTarget: (filePath, scope) => { verifyWriteScope(edit, filePath, scope, args.expected_hash) },
@@ -1276,7 +1452,14 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
         const scope = await captureGraphWorkspace(directory)
         if (loaded.workspaceId !== undefined && loaded.workspaceId !== scope.id) throw workspaceChanged()
         await assertLiveWorkspace(scope, () => cwdOfAgent(agent))
-        const summary = await readNodeMaterialPayload(agent, scope, loaded, args.node_id, execCtx.signal)
+        const summary = await readNodeMaterialPayload(
+          agent,
+          scope,
+          loaded,
+          args.node_id,
+          execCtx.signal,
+          options?.resolveRootSessionId,
+        )
         return { result: JSON.stringify(summary, null, 2) }
       },
     }),

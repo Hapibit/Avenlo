@@ -79,14 +79,14 @@ dsh plugin --profile <name> remove @deepseek-ai/dsh-avenlo-voice
 
 ### 设计理念
 
-[`apply`](src/index.ts) 注册 `avenloReminderSpeech`、`avenloVoicePresence`（`hasActiveCall`、`activeCallCount` 及纯内存 24h TTL 的 `verifiedAsrTextForMessage` 真 ASR 原文核验）、`avenloVoiceAsr`（面向桌宠轻量语音回复的单句 16 kHz 单声道 PCM16 `transcribe`，复用 OpenAI 兼容或阿里云 ASR 且不启动实时通话）、`LiveCallRegistry`、`/live` 斜杠命令、非子代理 Agent 上的静态 `avenlo:voice-spoken` 系统提示段落，以及 `/plugins/avenlo-voice/*` 宿主 WebServer 路由（`status`、`settings`、`cache/clear`、`voices`、`voices/preview`、`local-discovery`、`microphone-settings`、`calls`、`events`、`audio` WebSocket 升级、`stop` 与 `cancel`）。`LiveCallRegistry` 通过 `enqueue` 串行保障同一宿主仅维持一通活跃通话，按会话开启可释放的 `avenlo-voice` `pluginState` 域（上限 4096 字节），并在 `/plugins/avenlo-voice/audio` 上双工传输 16 kHz 上行 / 24 kHz 下行 PCM16 音频。客户端入口（`./client`）提供 `ctx.avenloVoice`（`LiveVoiceControl`，含 `sessionOf`、`activeSessionId`、`setPushToTalk`、`recordUtterance`、`panicStopLocal`、`stopFence`、`activity`、`subscribeActivity`）与 `composerVoiceControls`、快捷键守卫、设置页（`LiveMicrophoneTester`、`LiveVoiceCloneDrawer`）以及输入框语音芯片与 `/hear`（`LiveHear`、`avenlo-voice-hear`）/ `/say`（`LiveSay`、`avenlo-voice`）命令视图。
+[`apply`](src/index.ts) 注册 `avenloReminderSpeech`、`avenloVoicePresence`（`hasActiveCall`、`activeCallCount` 及纯内存 24h TTL 的 `verifiedAsrTextForMessage` 真 ASR 原文核验）、`avenloVoiceAsr`（面向桌宠轻量语音回复的单句 16 kHz 单声道 PCM16 `transcribe`，复用 OpenAI 兼容或阿里云 ASR 且不启动实时通话）、`LiveCallRegistry`、`/live` 斜杠命令，以及 `/plugins/avenlo-voice/*` 宿主 WebServer 路由（`status`、`settings`、`cache/clear`、`voices`、`voices/preview`、`local-discovery`、`microphone-settings`、`calls`、`events`、`audio` WebSocket 升级、`stop` 与 `cancel`）。`LiveCallRegistry` 通过 `enqueue` 串行保障同一宿主仅维持一通活跃通话，按会话开启可释放的 `avenlo-voice` `pluginState` 域（上限 4096 字节），并在 `/plugins/avenlo-voice/audio` 上双工传输 16 kHz 上行 / 24 kHz 下行 PCM16 音频。客户端入口（`./client`）提供 `ctx.avenloVoice`（`LiveVoiceControl`，含 `sessionOf`、`activeSessionId`、`setPushToTalk`、`recordUtterance`、`panicStopLocal`、`stopFence`、`activity`、`subscribeActivity`）与 `composerVoiceControls`、快捷键守卫、设置页（`LiveMicrophoneTester`、`LiveVoiceCloneDrawer`）以及输入框语音芯片与 `/hear`（`LiveHear`、`avenlo-voice-hear`）/ `/say`（`LiveSay`、`avenlo-voice`）命令视图。
 
 ### 源码地图
 
 | 文件 | 职责 |
 |---|---|
 | [`cordis.patch.yml`](cordis.patch.yml) | 插入 `avenlo-voice` 宿主插件行的 profile 组合包层 |
-| [`src/index.ts`](src/index.ts) | 插件入口（`avenlo-voice`）、4 字段 `Config` schema、`avenloReminderSpeech`、`avenloVoicePresence`、`avenloVoiceAsr`、`avenlo:voice-spoken` 提示段与 `/live` 命令 |
+| [`src/index.ts`](src/index.ts) | 插件入口（`avenlo-voice`）、4 字段 `Config` schema、`avenloReminderSpeech`、`avenloVoicePresence`、`avenloVoiceAsr` 与 `/live` 命令 |
 | [`src/controller.ts`](src/controller.ts) | `LiveCallRegistry`、`avenlo-voice` `pluginState` 域、会话语音输入、已完成回复播报与挂断沉淀触发 |
 | [`src/routes.ts`](src/routes.ts) | 仅限本地回环且要求通过所有者认证的 `/plugins/avenlo-voice/*` HTTP、SSE 和精确路径的音频 WebSocket 路由 |
 | [`src/settings.ts`](src/settings.ts) | `$DSH_HOME/avenlo-voice/config.json` 原子落盘与 `dsh-livevoice/aliyun` 凭据迁移 |
@@ -96,7 +96,7 @@ dsh plugin --profile <name> remove @deepseek-ai/dsh-avenlo-voice
 | [`src/broadcast-cache.ts`](src/broadcast-cache.ts) | 内存 LRU + `$DSH_HOME/avenlo-voice/broadcast-cache` HMAC-SHA256 磁盘二级 PCM 缓存 |
 | [`src/hangup-precipitation.ts`](src/hangup-precipitation.ts) | 挂断后非阻塞提取有效口语对话与口头约定并沉淀至记忆/搭子线索管线 |
 | [`src/aliyun/preview.ts`](src/aliyun/preview.ts) | 试听参数校验与 `$DSH_HOME/avenlo-voice/previews/` 24 kHz WAV 磁盘缓存合成 |
-| [`src/prompts.ts`](src/prompts.ts) | 实时语音提示词模板（`LIVE_INSTRUCTIONS_TEMPLATE`）、`VOICE_SPOKEN_SYSTEM_SECTION` 与 `"Agent Final Message"` 封装 |
+| [`src/prompts.ts`](src/prompts.ts) | 实时语音提示词模板（`LIVE_INSTRUCTIONS_TEMPLATE`）、`VOICE_SESSION_SUMMARY_GUIDANCE` 与 `"Agent Final Message"` 封装 |
 | [`src/client/index.tsx`](src/client/index.tsx) | 客户端插件（`avenlo-voice-client`）、`ctx.avenloVoice`、`/hear`（`LiveHear`）与 `/say`（`LiveSay`）命令视图、`LiveMicrophoneTester`、`LiveVoiceCloneDrawer` 及 `Ctrl+Shift+L` / `Esc` / `Space` 守卫 |
 
 </details>
@@ -127,7 +127,7 @@ dsh plugin --profile <name> remove @deepseek-ai/dsh-avenlo-voice
 
 #### Token 影响
 
-本包不为绑定 DSH 智能体增加工具，仅在非子代理 Agent 上附加 2 行静态 `avenlo:voice-spoken` 段落（`interpolate: false`），活跃通话期间仅增加不超过 4096 字节的 `avenlo-voice` JSON 状态和普通 `voice-final` 用户消息。
+本包不为绑定 DSH 智能体增加工具，也不向纯文本会话注入任何静态 `systemPrompt` 段落；仅在活跃通话期间附加不超过 4096 字节的 `avenlo-voice` JSON 状态（`session-owned` 模式自带 `spokenGuidance`）与普通 `voice-final` 用户消息。
 
 #### KV Cache 影响
 

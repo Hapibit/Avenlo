@@ -55,17 +55,24 @@ function resolveCaptureErrorKey(error: unknown): 'settings.micTester.permissionD
   return 'settings.micTester.failed'
 }
 
+function getMediaDevices(): Partial<MediaDevices> | undefined {
+  if (typeof navigator === 'undefined') return undefined
+  const raw: unknown = Reflect.get(navigator, 'mediaDevices')
+  return typeof raw === 'object' && raw !== null ? raw : undefined
+}
+
 async function resolveDeviceLabel(stream: MediaStream): Promise<string> {
-  const primaryTrack = stream.getAudioTracks()[0]
-  const directLabel = primaryTrack?.label?.trim() ?? ''
+  const primaryTrack = stream.getAudioTracks().at(0)
+  const directLabel = primaryTrack?.label.trim() ?? ''
   if (directLabel.length > 0) return directLabel
-  if (typeof navigator === 'undefined' || typeof navigator.mediaDevices?.enumerateDevices !== 'function') {
+  const mediaDevices = getMediaDevices()
+  if (mediaDevices === undefined || typeof mediaDevices.enumerateDevices !== 'function') {
     return ''
   }
   try {
-    const devices = await navigator.mediaDevices.enumerateDevices()
+    const devices = await mediaDevices.enumerateDevices()
     const audioInputs = devices.filter(device => device.kind === 'audioinput')
-    const trackDeviceId = typeof primaryTrack?.getSettings === 'function'
+    const trackDeviceId = primaryTrack !== undefined && typeof primaryTrack.getSettings === 'function'
       ? primaryTrack.getSettings().deviceId
       : undefined
     if (trackDeviceId !== undefined && trackDeviceId.length > 0) {
@@ -101,6 +108,7 @@ export function LiveMicrophoneTester(props: LiveMicrophoneTesterProps) {
 
   const runIdRef = useRef(0)
   const unmountedRef = useRef(false)
+  const isUnmounted = (): boolean => unmountedRef.current
   const openingSettingsRef = useRef(false)
   const settingsAbortRef = useRef<AbortController | null>(null)
   const resourcesRef = useRef<ActiveMicResources>({
@@ -127,7 +135,7 @@ export function LiveMicrophoneTester(props: LiveMicrophoneTesterProps) {
       res.silenceTimer = null
     }
     if (res.primaryTrack !== null && res.onTrackEnded !== null) {
-      res.primaryTrack.removeEventListener?.('ended', res.onTrackEnded)
+      res.primaryTrack.removeEventListener('ended', res.onTrackEnded)
     }
     res.primaryTrack = null
     res.onTrackEnded = null
@@ -176,7 +184,8 @@ export function LiveMicrophoneTester(props: LiveMicrophoneTesterProps) {
 
   const startTest = async (): Promise<void> => {
     if (starting || testing) return
-    if (typeof navigator === 'undefined' || navigator.mediaDevices === undefined || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+    const mediaDevices = getMediaDevices()
+    if (mediaDevices === undefined || typeof mediaDevices.getUserMedia !== 'function') {
       setErrorMessage(props.t('settings.micTester.unsupported'))
       return
     }
@@ -194,30 +203,30 @@ export function LiveMicrophoneTester(props: LiveMicrophoneTesterProps) {
 
     let stream: MediaStream
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      stream = await mediaDevices.getUserMedia({ audio: true })
     } catch (error) {
-      if (unmountedRef.current || runId !== runIdRef.current) return
+      if (isUnmounted() || runId !== runIdRef.current) return
       setStarting(false)
       setErrorMessage(props.t(resolveCaptureErrorKey(error)))
       return
     }
 
-    if (unmountedRef.current || runId !== runIdRef.current) {
+    if (isUnmounted() || runId !== runIdRef.current) {
       stopMediaStream(stream)
       return
     }
 
     const resolvedName = await resolveDeviceLabel(stream)
-    if (unmountedRef.current || runId !== runIdRef.current) {
+    if (isUnmounted() || runId !== runIdRef.current) {
       stopMediaStream(stream)
       return
     }
 
     const res = resourcesRef.current
     res.stream = stream
-    const primaryTrack = stream.getAudioTracks()[0] ?? null
+    const primaryTrack = stream.getAudioTracks().at(0) ?? null
     const onTrackEnded = (): void => {
-      if (unmountedRef.current || runId !== runIdRef.current) return
+      if (isUnmounted() || runId !== runIdRef.current) return
       runIdRef.current += 1
       releaseCaptureResources()
       setStarting(false)
@@ -229,7 +238,7 @@ export function LiveMicrophoneTester(props: LiveMicrophoneTesterProps) {
     if (primaryTrack !== null) {
       res.primaryTrack = primaryTrack
       res.onTrackEnded = onTrackEnded
-      primaryTrack.addEventListener?.('ended', onTrackEnded, { once: true })
+      primaryTrack.addEventListener('ended', onTrackEnded, { once: true })
     }
 
     let silentWarningActive = false
@@ -239,7 +248,7 @@ export function LiveMicrophoneTester(props: LiveMicrophoneTesterProps) {
       }
       res.silenceTimer = globalThis.setTimeout(() => {
         res.silenceTimer = null
-        if (unmountedRef.current || runId !== runIdRef.current) return
+        if (isUnmounted() || runId !== runIdRef.current) return
         silentWarningActive = true
         setSilentWarning(true)
       }, MIC_SILENCE_WARNING_MS)
@@ -256,7 +265,7 @@ export function LiveMicrophoneTester(props: LiveMicrophoneTesterProps) {
         analyser.fftSize = 256
         analyser.smoothingTimeConstant = 0.65
         source.connect(analyser)
-        void Promise.resolve(audioContext.resume?.()).catch(() => {})
+        void Promise.resolve(audioContext.resume()).catch(() => {})
 
         const buffer = new Uint8Array(new ArrayBuffer(analyser.fftSize))
         let smoothed = 0
@@ -265,7 +274,7 @@ export function LiveMicrophoneTester(props: LiveMicrophoneTesterProps) {
         let lastPeak = -1
 
         const tick = (): void => {
-          if (unmountedRef.current || runId !== runIdRef.current) return
+          if (isUnmounted() || runId !== runIdRef.current) return
           const rawRms = rmsFromAnalyser(analyser, buffer)
           smoothed = smoothLevel(smoothed, rawRms, 0.45, 0.18)
           if (rawRms > peakRms) peakRms = rawRms
@@ -310,7 +319,7 @@ export function LiveMicrophoneTester(props: LiveMicrophoneTesterProps) {
   }
 
   const onOpenPrivacySettings = async (): Promise<void> => {
-    if (openingSettingsRef.current || unmountedRef.current) return
+    if (openingSettingsRef.current || isUnmounted()) return
     openingSettingsRef.current = true
     setOpeningSettings(true)
     setSettingsNotice('')
@@ -324,15 +333,15 @@ export function LiveMicrophoneTester(props: LiveMicrophoneTesterProps) {
         headers: { [LIVE_ACTION_HEADER]: 'microphone-settings' },
         signal: abort.signal,
       })
-      if (unmountedRef.current || abort.signal.aborted) return
+      if (isUnmounted() || abort.signal.aborted) return
       setSettingsNotice(props.t(response.ok ? 'settings.micTester.settingsOpened' : 'settings.micTester.openSettingsFailed'))
     } catch {
-      if (unmountedRef.current || abort.signal.aborted) return
+      if (isUnmounted() || abort.signal.aborted) return
       setSettingsNotice(props.t('settings.micTester.openSettingsFailed'))
     } finally {
       if (settingsAbortRef.current === abort) settingsAbortRef.current = null
       openingSettingsRef.current = false
-      if (!unmountedRef.current) setOpeningSettings(false)
+      if (!isUnmounted()) setOpeningSettings(false)
     }
   }
 

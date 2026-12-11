@@ -36,6 +36,129 @@ export const GLOB_MAX_RESULTS = 100
  */
 export const GLOB_VCS_EXCLUDES: readonly string[] = ['.git', '.svn', '.hg', '.bzr', '.jj', '.sl']
 
+/**
+ * Default dependency, build-output, and tool-cache directory names excluded
+ * under `--no-ignore --hidden` unless explicitly targeted by `input.path` or an
+ * exact literal segment in `input.pattern`.
+ */
+export const GLOB_DEFAULT_DIR_EXCLUDES: readonly string[] = [
+  'node_modules',
+  'dist',
+  'build',
+  'out',
+  '.dsh-build',
+  '.next',
+  '.nuxt',
+  '.svelte-kit',
+  '.output',
+  '.turbo',
+  '.cache',
+  '.parcel-cache',
+  '.vite',
+  'coverage',
+  'target',
+  '.gradle',
+  '__pycache__',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.ruff_cache',
+  '.venv',
+  'venv',
+  '.tox',
+]
+
+const MAX_BRACE_EXPANSIONS = 256
+
+function splitTopLevelAlternatives(body: string): string[] {
+  const parts: string[] = []
+  let depth = 0
+  let start = 0
+  for (let i = 0; i < body.length; i++) {
+    const ch = body.charAt(i)
+    if (ch === '{') depth += 1
+    else if (ch === '}' && depth > 0) depth -= 1
+    else if (ch === ',' && depth === 0) {
+      parts.push(body.slice(start, i))
+      start = i + 1
+    }
+  }
+  parts.push(body.slice(start))
+  return parts
+}
+
+function findOuterBracePair(pattern: string): { open: number; close: number } | undefined {
+  let open = -1
+  let depth = 0
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern.charAt(i)
+    if (ch === '{') {
+      if (depth === 0) open = i
+      depth += 1
+    } else if (ch === '}' && depth > 0) {
+      depth -= 1
+      if (depth === 0) return { open, close: i }
+    }
+  }
+  return undefined
+}
+
+function expandBraces(pattern: string, remainingBudget = MAX_BRACE_EXPANSIONS): string[] {
+  const pair = findOuterBracePair(pattern)
+  if (pair === undefined || remainingBudget <= 1) return [pattern]
+  const prefix = pattern.slice(0, pair.open)
+  const body = pattern.slice(pair.open + 1, pair.close)
+  const suffix = pattern.slice(pair.close + 1)
+  const out: string[] = []
+  for (const alt of splitTopLevelAlternatives(body)) {
+    const budgetLeft = remainingBudget - out.length
+    if (budgetLeft <= 0) break
+    for (const expanded of expandBraces(`${prefix}${alt}${suffix}`, budgetLeft)) {
+      out.push(expanded)
+      if (out.length >= remainingBudget) break
+    }
+  }
+  return out
+}
+
+function normalizeSegments(raw: string): string[] {
+  const normalized = raw.replaceAll('\\', '/')
+  const isWinDrive = /^[A-Za-z]:(?:\/|$)/.test(normalized)
+  const isRooted = normalized.startsWith('/') || isWinDrive
+  const stack: string[] = []
+  for (const [index, seg] of normalized.split('/').entries()) {
+    if (index === 0 && isWinDrive) continue
+    if (seg.length === 0 || seg === '.') continue
+    if (seg === '..') {
+      const top = stack.at(-1)
+      if (top !== undefined && top !== '..') {
+        stack.pop()
+      } else if (!isRooted) {
+        stack.push('..')
+      }
+      continue
+    }
+    stack.push(seg)
+  }
+  return stack
+}
+
+function isDirExplicitlyTargeted(dirName: string, input: GlobInput): boolean {
+  if (input.path !== undefined) {
+    const isWin32 = process.platform === 'win32'
+    const lowerDir = dirName.toLowerCase()
+    for (const seg of normalizeSegments(input.path)) {
+      if (seg === dirName || (isWin32 && seg.toLowerCase() === lowerDir)) return true
+    }
+  }
+  for (const expanded of expandBraces(input.pattern)) {
+    for (const seg of normalizeSegments(expanded)) {
+      if (seg.includes('*') || seg.includes('?') || seg.includes('[')) continue
+      if (seg === dirName) return true
+    }
+  }
+  return false
+}
+
 /** Resolved glob-tool caps — plugin config after defaulting (see `Config` in index.ts). */
 export interface GlobToolCaps {
   /** Whether over-cap pages are sampled across top-level entries instead of taking the modification-time head. */
@@ -87,17 +210,22 @@ export function parseGlobArgs(args: { pattern: string; path?: string }): GlobInp
  * @returns the complete ripgrep argument vector (excluding the binary itself).
  */
 export function buildGlobCommand(input: GlobInput): string[] {
+  const defaultDirExcludes = GLOB_DEFAULT_DIR_EXCLUDES.filter(name => !isDirExplicitlyTargeted(name, input))
   const parts = [
     '--files',
     `--glob=${input.pattern}`,
     '--sort=modified',
     '--no-ignore',
     '--hidden',
-    // Two negated globs per VCS name: the bare form prunes the directory
+    // Two negated globs per excluded name: the bare form prunes the directory
     // during traversal; the /** form still excludes the contents when the
     // search root is AT or INSIDE the directory (where the bare form,
     // matched against root-prefixed paths, never fires).
     ...GLOB_VCS_EXCLUDES.flatMap(name => [
+      `--glob=!**/${name}`,
+      `--glob=!**/${name}/**`,
+    ]),
+    ...defaultDirExcludes.flatMap(name => [
       `--glob=!**/${name}`,
       `--glob=!**/${name}/**`,
     ]),

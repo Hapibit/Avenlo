@@ -1,6 +1,7 @@
 /** Auto-Dream 2.0 安全维护草稿暂存器：100% 幂等暂存可人工审阅的合并草稿，绝不静默删除或覆写记忆。 */
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import { curateAceDeltaMerge } from './ace-curator.ts'
 import { refuseSecrets } from './evolution.ts'
 import type {
   MemoryDraft,
@@ -99,11 +100,11 @@ function isSafeMergedText(text: string): boolean {
   }
 }
 
-function resolveEligibleClusterCanonical(
+function resolveEligibleCluster(
   sink: DreamHygieneDraftSink,
   memberIds: readonly MemoryId[],
   canonicalId: MemoryId,
-): MemoryRecord | undefined {
+): { readonly canonical: MemoryRecord; readonly records: readonly MemoryRecord[] } | undefined {
   const records: MemoryRecord[] = []
   for (const id of memberIds) {
     const record = sink.getRecord(id)
@@ -124,7 +125,7 @@ function resolveEligibleClusterCanonical(
     }
   }
 
-  return canonical
+  return { canonical, records }
 }
 
 function buildMergeProposal(
@@ -227,18 +228,24 @@ export async function runDreamHygieneStaging(
       continue
     }
 
-    const canonical = resolveEligibleClusterCanonical(params.sink, memberIds, cluster.canonicalId)
-    if (canonical === undefined) {
+    const eligible = resolveEligibleCluster(params.sink, memberIds, cluster.canonicalId)
+    if (eligible === undefined) {
       continue
     }
 
-    const mergedText = cluster.suggestedMergedText.trim()
+    const rawMergedText = cluster.suggestedMergedText.trim()
+    if (!isSafeMergedText(rawMergedText)) {
+      continue
+    }
+
+    const curated = curateAceDeltaMerge(eligible.records, rawMergedText, MAX_MERGED_TEXT_BYTES)
+    const mergedText = curated.mergedText
     if (!isSafeMergedText(mergedText)) {
       continue
     }
 
     const proposal = buildMergeProposal(
-      canonical,
+      eligible.canonical,
       memberIds,
       mergedText,
       params.sessionId,

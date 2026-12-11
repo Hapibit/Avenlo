@@ -5,6 +5,7 @@ import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { extractAssertionSnippet, refuseDeniedWrite } from './authority.ts'
+import { isUserCorrectionOrDissatisfaction } from './confirmation-policy.ts'
 import { readDocument } from './durable.ts'
 import { literal as normalized, refuseSecrets } from './evolution.ts'
 import type { MemoryCue, MemoryCueKind, MemoryCueStatus } from './types.ts'
@@ -247,7 +248,7 @@ export function classifyUserCue(rawText: string): { kind: MemoryCueKind; salienc
     return undefined
   }
   const snippet = extractAssertionSnippet(rawText)
-  if (snippet.length < 4) return undefined
+  if (snippet.length < 3) return undefined
   try {
     refuseSecrets(snippet)
   } catch (secretInSnippet) {
@@ -256,6 +257,8 @@ export function classifyUserCue(rawText: string): { kind: MemoryCueKind; salienc
     return undefined
   }
 
+  if (isUserCorrectionOrDissatisfaction(snippet)) return { kind: 'preference', salience: 0.90, snippet }
+  if (snippet.length < 4) return undefined
   if (CUE_PROMISE_RE.test(snippet)) return { kind: 'promise', salience: 0.88, snippet }
   if (CUE_PREFERENCE_RE.test(snippet)) return { kind: 'preference', salience: 0.85, snippet }
   if (CUE_BLOCKER_RE.test(snippet)) return { kind: 'blocker', salience: 0.78, snippet }

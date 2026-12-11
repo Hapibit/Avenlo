@@ -3,6 +3,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types'
 import { memoryId } from './durable.ts'
+import { assertSafeWorkspaceMetadataPaths } from './code-grounding.ts'
 import type { MemoryStore } from './store.ts'
 import type { MemoryHost } from './approval.ts'
 import type { MemoryDomain, MemoryId, MemoryMastery, MemoryProposal, MemoryRecallStrategy, MemoryScope, MemorySource, MemoryWriteResult } from './types.ts'
@@ -296,6 +297,7 @@ function sourceOf(agent: Agent, events: readonly SessionEvent[], detail: string,
  * @param host - 原官方用户问答入口，不从模型读取批准结果。
  * @param lifetime - 所属 Host 的卸载信号。
  * @param observe - 取得并持有原会话事件快照的 Host 入口。
+ * @param recallOptions - 可选运行时检索策略、百炼密钥读取器与检索完成反馈回调。
  * @returns 可幂等撤回本次登记的清理函数。
  */
 export function registerMemoryTools(
@@ -377,14 +379,14 @@ export function registerMemoryTools(
       planAccess: 'read',
       isConcurrencySafe: () => true,
       timeoutMs: 30_000,
-      description: '召回当前会话可见且仍有效的长期记忆，返回实际检索模式（keyword / hybrid-partial / hybrid）及使用统计。当用户提及“还记得/之前说过/上次我们/按老规矩/按我的习惯或偏好”，或涉及跨会话项目约定且当前 <recent_memory> 与 <core_memory> 未涵盖时，必须先调用本工具检索，严禁凭印象猜测。',
+      description: '召回长期记忆与检索模式。提及“还记得”/既往约定/偏好且 <recent_memory>/<core_memory> 未覆盖时先查勿猜。',
       parameters: {
-        query: { type: 'string', required: true, description: '要回忆的关键词或查询短语。' },
-        category: { type: 'string', enum: ['user_fact', 'ai_background', 'shared_experience'], description: '可选的三类记忆归属。' },
-        domain: { type: 'string', enum: [...MEMORY_DOMAINS], description: '可选业务域过滤：daily / project / study。' },
-        topic: { type: 'string', description: '可选学科或模块主题过滤。' },
-        cross_workspace: { type: 'boolean', description: '是否显式按需检索其他工作区非私密参考记忆（默认 false；返回项带非约束围栏，绝不自动覆盖当前工作区约定）。' },
-        limit: { type: 'integer', description: '最多返回数量，1–20，默认 5。' },
+        query: { type: 'string', required: true, description: '查询词。' },
+        category: { type: 'string', enum: ['user_fact', 'ai_background', 'shared_experience'], description: '分类。' },
+        domain: { type: 'string', enum: [...MEMORY_DOMAINS], description: '域。' },
+        topic: { type: 'string', description: '主题。' },
+        cross_workspace: { type: 'boolean', description: '跨工作区参考（默认 false）。' },
+        limit: { type: 'integer', description: '上限（1–20，默认 5）。' },
       }, output: searchOutput,
       async execute(args, exec) {
         const signal = control(exec.agent, exec.signal)
@@ -442,13 +444,21 @@ export function registerMemoryTools(
         if (!readOnly && hasSecondaryFilter && filteredRecords.length > 0) {
           filteredRecords = await store.recordMatchedUsage(filteredRecords.map(r => r.id), view, signal)
         }
+        const dirMtimeMemo = new Map<string, number>()
+        const displayRecords = filteredRecords.map((record) => {
+          if (!store.isRecordCodeDrifted(record, dirMtimeMemo)) return record
+          const prefixedText = record.text.startsWith('[CODE_DRIFTED] ')
+            ? record.text
+            : `[CODE_DRIFTED] ${record.text}`
+          return { ...record, text: prefixedText }
+        })
         recallOptions?.onSearchExecuted?.({
           sessionId: agent.session.id,
           query: args.query,
-          hitCount: filteredRecords.length,
+          hitCount: displayRecords.length,
           readOnly,
           ...(args.domain === undefined ? {} : { domain: args.domain }),
-          recordIds: filteredRecords.map(r => r.id),
+          recordIds: displayRecords.map(r => r.id),
         })
         const crossWorkspaceReferences = args.cross_workspace === true
           ? store.recallCrossWorkspace(args.query, view, Math.min(requestedLimit, 5)).map(({ record, sourceWorkspaceId }) => ({
@@ -464,18 +474,18 @@ export function registerMemoryTools(
           ...recall,
           result: JSON.stringify({
             ...recall,
-            records: filteredRecords,
+            records: displayRecords,
             ...(crossWorkspaceReferences === undefined ? {} : { crossWorkspaceReferences }),
           }),
-          records: filteredRecords.map(({ id, category, text, useCount, lastUsedAt }) => ({ id, category, text, useCount, lastUsedAt })),
+          records: displayRecords.map(({ id, category, text, useCount, lastUsedAt }) => ({ id, category, text, useCount, lastUsedAt })),
         }
       },
     }),
     ...(['remember', 'correct'] as const).map(operation => defineTool({
       name: operation === 'remember' ? 'avenlo_memory_remember' : 'avenlo_memory_correct',
       description: operation === 'remember'
-        ? '按用户原话记住长期事实、背景或共同经历，默认直接生效。稳定长期事实默认跨会话（global），明确项目/工作区语境限工作区（workspace），临时或到期近况限本会话（session）；尊重谨慎模式与到期。严禁写入搭子模拟日程/虚拟小屋活动、一次性任务指令、普通技术问答、临时语气要求、未确认推测或角色台词；若用户新原话与既有记忆冲突，一律以用户最新原话为准并优先先检索旧 id 改用 avenlo_memory_correct 替换。相同事实去重，更正/合并保留历史。'
-        : '更正当前会话可见的已有事实：当用户最新表述与已有记忆冲突或明确修改时，一律以用户最新原话为准，先用 avenlo_memory_search 查得真实条目 id 并传入 replaces；旧值停用并保留历史，不因删除新值而复活。严禁写入搭子模拟日程/虚拟小屋活动、一次性任务指令、普通技术问答、临时语气要求、未确认推测或角色台词。',
+        ? '按用户原话记录长期偏好、协作反馈、项目约定/决策或已验证坑点（默认 global；项目限定用 workspace；临时近况用 session）。勿记一次性任务指令、普通问答、未确认推测或虚构/搭子模拟内容；若与既有记忆冲突，先用 avenlo_memory_search 查旧 id 并改用 avenlo_memory_correct 替换。例：{"category":"user_fact","text":"本项目统一用 pnpm 禁止 npm","detail":"用户明确约定","nature":"reported","scope":"workspace","kind":"convention"}'
+        : '更正已有记忆：以用户最新原话为准，先用 avenlo_memory_search 查得可见条目 id 传入 replaces 停用旧值并保留历史。勿写入一次性任务指令、普通问答、未确认推测或虚构/搭子模拟内容。例：{"category":"user_fact","text":"本项目改用 Rust 重写后端","detail":"用户明确更正技术栈","nature":"reported","scope":"workspace","replaces":"<search返回的旧id>"}',
       parameters: {
         category: { type: 'string', required: true, enum: ['user_fact', 'ai_background', 'shared_experience'] },
         text: { type: 'string', required: true, description: '由用户原话支持的正文，最多4096字节。' },
@@ -508,6 +518,13 @@ export function registerMemoryTools(
         refuseSecrets(evidence.text)
         refuseSecrets(args.text); refuseSecrets(args.detail)
         const view = memoryView(agent.ctx, agent.session.id)
+        assertSafeWorkspaceMetadataPaths(
+          {
+            ...(args.globs === undefined ? {} : { globs: args.globs }),
+            ...(args.artifact_ref === undefined ? {} : { artifactRef: args.artifact_ref }),
+          },
+          store.resolveWorkspaceRoot(view.workspaceId),
+        )
         if (operation === 'correct' && args.replaces === undefined) {
           throw new Error('memory: correct requires replaces；下一步建议：请先调用 avenlo_memory_search 检索已有记忆获取真实条目 id，再将其填入 replaces 后重试 avenlo_memory_correct。')
         }
@@ -683,7 +700,7 @@ export function registerMemoryTools(
         const evidence = await readSource('忘记请求', 'reported', signal, args.source_seq, exec.rootCallId)
         const view = memoryView(agent.ctx, agent.session.id), ids = args.ids.map(memoryId)
         if (ids.length < 1 || ids.length > 20 || new Set(ids).size !== ids.length) throw new Error('memory: 需要1–20个不同身份。')
-        const records = ids.map((id) => { const row = store.get(id, view); if (!row) throw new Error('memory: 条目无效或不可见。'); return row })
+        const records = ids.map((id) => { const row = store.getForgettable(id, view); if (!row) throw new Error('memory: 条目无效或不可见。'); return row })
         if (/不要忘|别忘|不许忘|保留|别删|不要删|不删除|取消/u.test(evidence.text + evidence.later)) throw new Error('memory: 用户要求保留或取消，未忘记。')
         const current = store.listApproved(view).filter(row => row.source.kind !== 'owner-ui' && row.source.kind !== 'subagent-proposal' && row.source.sessionId === agent.session.id
           && row.source.seqs.some(seq => evidence.ownUserSeqs.some(own => own === seq) && seq < evidence.sourceSeq)), latest = current[0]

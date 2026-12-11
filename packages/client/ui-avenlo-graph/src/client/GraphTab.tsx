@@ -529,7 +529,11 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
     const node = store.getState().nodes.find(item => item.id === id)
     if (node === undefined) return
     const text = [node.data.label, node.data.description].filter(part => part !== undefined && part !== '').join('\n\n')
-    void navigator.clipboard.writeText(text)
+    const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined
+    if (typeof clipboard?.writeText !== 'function') return
+    void Promise.resolve(clipboard.writeText(text)).catch(() => {
+      // Ignore clipboard permission denials in restricted browser contexts.
+    })
   }, [store])
 
   const arrangeSelection = useCallback((mode: 'left' | 'top' | 'distribute') => {

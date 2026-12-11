@@ -7,7 +7,7 @@
 import type {} from '@deepseek-ai/dsh-working-directory'
 import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import { AnonymousEntries, NamedEntries, ScopedLayers, scopeOf, scopeTarget } from '@deepseek-ai/dsh-scope'
+import { AnonymousEntries, NamedEntries, ScopedLayers, scopeOf, scopeParentOf, scopeTarget } from '@deepseek-ai/dsh-scope'
 import type { ScopeKey, ScopeLayer, Scoped } from '@deepseek-ai/dsh-scope'
 import type { ToolCallId, ContentBlock, ToolSchema } from '@deepseek-ai/dsh-llm'
 import { HarnessError } from '@deepseek-ai/dsh-llm'
@@ -281,9 +281,7 @@ export interface ToolDefinition extends ToolSchema {
    *
    * Opted-in executions must not mutate parent-owned state. Shared state must
    * tolerate concurrent dispatch; recorder races are permitted only when they
-   * commute or fail closed. See the
-   * [parallel-tool-call Agent Note](../../../../.agents/notes/implemented/feature/2026-07-10-parallel-tool-call-execution.md)
-   * for the full contract.
+   * commute or fail closed.
    * @param args - parsed arguments; `defineTool` validates before calling.
    * @returns Whether this call may join a parallel group.
    */
@@ -901,6 +899,20 @@ interface ToolView {
   readonly knownNames: ReadonlySet<string>
   /** Current global names that a scoped restriction may name. */
   readonly restrictableNames: ReadonlySet<string>
+  /** Resolved presentation mode for this scope. */
+  readonly mode: ToolPresentationMode
+}
+
+interface CachedToolLayerEntry {
+  readonly key: ScopeKey
+  readonly layer: ToolLayer | undefined
+  readonly version: number
+}
+
+interface CachedToolView {
+  readonly globalVersion: number
+  readonly chain: readonly CachedToolLayerEntry[]
+  readonly view: ToolView
 }
 
 /**
@@ -925,6 +937,8 @@ class ToolLayer implements ScopeLayer {
    * "which form does the model see" is a contradiction, not a merge.
    */
   mode: ToolPresentationMode | undefined
+  /** Monotonic version incremented on every view-affecting mutation in this layer. */
+  viewVersion = 0
 
   constructor(scope: ScopeKey | undefined) {
     this.tools = new NamedEntries(name => new Error(scope === undefined
@@ -1030,6 +1044,8 @@ export class ToolRuntime extends Service {
     scope => new ToolLayer(scope),
     () => { this.ctx.emit('tools/change') },
   )
+  private globalViewCache: { readonly globalVersion: number; readonly view: ToolView } | undefined
+  private readonly scopedViewCache = new WeakMap<ScopeKey, CachedToolView>()
   /** Presentation for scopes that declare none; {@link presentAs} shadows it per scope. */
   private readonly defaultMode: ToolPresentationMode
   private readonly maxParallelSubCalls: number
@@ -1078,7 +1094,7 @@ export class ToolRuntime extends Service {
       // The SAME predicate the executor denies by, so the prompt cannot state
       // a rule the registry does not enforce (see `collapses`).
       text: (context) => {
-        if (this.modeFor(context.scope) !== 'ptc') return ''
+        if (this.view(context.scope).mode !== 'ptc') return ''
         if (this.directToolsUnderRestriction(context.scope).length === 0) return PTC_ONLY_INSTRUCTION
         return 'Call the structured tools offered directly when possible. Raw programs require full read-only enforcement.'
       },
@@ -1102,7 +1118,7 @@ export class ToolRuntime extends Service {
       interpolate: false,
       // Regenerate from the calling scope's visible tools in stable order.
       text: (context) => {
-        const mode = this.modeFor(context.scope)
+        const mode = this.view(context.scope).mode
         if (mode === 'native') return ''
         const runtime = this.requirePtcRuntime(mode)
         // Own-property read: a language like `toString`/`constructor` would
@@ -1113,25 +1129,6 @@ export class ToolRuntime extends Service {
         return render(this.sdkSchemas(context.scope), runtime.programFormat)
       },
     }
-  }
-
-  /**
-   * The presentation one scope's agent sees: its own declaration, else the
-   * deployment default.
-   * @param scope - the calling agent, or undefined for the global view.
-   * @returns the resolved presentation mode.
-   */
-  private modeFor(scope?: ScopeKey): ToolPresentationMode {
-    // Nearest scope wins along the chain: a preset's standing declaration
-    // covers every agent parented under it, and an agent's own (were one ever
-    // declared) would override its preset's. The mode decides what the model
-    // SEES, which is exactly the class of fact the chain inherits.
-    const layers = this.layers.chainLayers(scope)
-    for (let index = layers.length - 1; index >= 0; index -= 1) {
-      const mode = layers[index]?.mode
-      if (mode !== undefined) return mode
-    }
-    return this.defaultMode
   }
 
   /**
@@ -1198,7 +1195,11 @@ export class ToolRuntime extends Service {
             throw new Error(`tools.presentAs("${mode}") conflicts with "${layer.mode}" already declared for this scope; one composition selects one presentation`)
           }
           layer.mode = mode
-          return () => { layer.mode = undefined }
+          layer.viewVersion += 1
+          return () => {
+            layer.mode = undefined
+            layer.viewVersion += 1
+          }
         },
         { label: 'tools.presentAs()' },
       )
@@ -1228,7 +1229,7 @@ export class ToolRuntime extends Service {
    */
   private wireSchemas(scope?: ScopeKey): ToolProviderResult {
     const view = this.view(scope)
-    const mode = this.modeFor(scope)
+    const mode = view.mode
     if (mode === 'native') {
       const schemas = [...view.visible.values()].map(definition => this.schemaOf(definition, false))
       return { schemas, knownNames: [...view.knownNames] }
@@ -1301,7 +1302,14 @@ export class ToolRuntime extends Service {
     }
     return this.layers.effect(
       this.ctx,
-      layer => layer.tools.insert(name, definition),
+      (layer) => {
+        const undo = layer.tools.insert(name, definition)
+        layer.viewVersion += 1
+        return () => {
+          undo()
+          layer.viewVersion += 1
+        }
+      },
       { label: 'tools.register()' },
     )
   }
@@ -1337,7 +1345,14 @@ export class ToolRuntime extends Service {
     }
     return this.layers.effect(
       this.ctx,
-      layer => layer.restrictions.append(compiled),
+      (layer) => {
+        const undo = layer.restrictions.append(compiled)
+        layer.viewVersion += 1
+        return () => {
+          undo()
+          layer.viewVersion += 1
+        }
+      },
       { label: 'tools.restrict()' },
     )
   }
@@ -1430,7 +1445,48 @@ export class ToolRuntime extends Service {
    * @param scope - the viewing scope (the agent), or undefined for the global view.
    * @returns the complete derived view for that scope.
    */
+  private isCachedViewValid(scope: ScopeKey, cached: CachedToolView): boolean {
+    if (cached.globalVersion !== this.layers.global.viewVersion) return false
+    let cursor: ScopeKey | undefined = scope
+    let index = 0
+    while (cursor !== undefined) {
+      const entry = cached.chain[index]
+      if (entry === undefined || entry.key !== cursor) return false
+      const layer = this.layers.peek(cursor)
+      if (layer !== entry.layer) return false
+      if (layer !== undefined && layer.viewVersion !== entry.version) return false
+      cursor = scopeParentOf(cursor)
+      index += 1
+    }
+    return index === cached.chain.length
+  }
+
   private view(scope?: ScopeKey): ToolView {
+    if (scope === undefined) {
+      const globalVersion = this.layers.global.viewVersion
+      const cached = this.globalViewCache
+      if (cached !== undefined && cached.globalVersion === globalVersion) return cached.view
+      const view = this.computeView(undefined)
+      this.globalViewCache = { globalVersion, view }
+      return view
+    }
+    const cached = this.scopedViewCache.get(scope)
+    if (cached !== undefined && this.isCachedViewValid(scope, cached)) return cached.view
+    const view = this.computeView(scope)
+    const chain: CachedToolLayerEntry[] = []
+    for (let cursor: ScopeKey | undefined = scope; cursor !== undefined; cursor = scopeParentOf(cursor)) {
+      const layer = this.layers.peek(cursor)
+      chain.push({ key: cursor, layer, version: layer?.viewVersion ?? 0 })
+    }
+    this.scopedViewCache.set(scope, {
+      globalVersion: this.layers.global.viewVersion,
+      chain,
+      view,
+    })
+    return view
+  }
+
+  private computeView(scope?: ScopeKey): ToolView {
     // Scope-chain layers, farthest ancestor first, the exact scope last.
     const layers = this.layers.chainLayers(scope)
     // Chain-blind on purpose: this is the ONE layer whose registrations the
@@ -1462,15 +1518,23 @@ export class ToolRuntime extends Service {
         visible.set(name, definition)
       }
     }
+    let mode = this.defaultMode
+    for (let index = layers.length - 1; index >= 0; index -= 1) {
+      const layerMode = layers[index]?.mode
+      if (layerMode !== undefined) {
+        mode = layerMode
+        break
+      }
+    }
     // Presentation infrastructure is resolved last and outside capability
     // filtering. Registration rejects this reserved name, so the insertion is
     // an invariant assertion as well as protection against future layer
     // changes. Per scope: a native agent must not find `run_code` in its
     // dispatch table because some other agent in the process presents it.
-    if (this.modeFor(scope) !== 'native') {
+    if (mode !== 'native') {
       visible.set(RUN_CODE_NAME, this.requirePtcTransport())
     }
-    return { visible, knownNames, restrictableNames }
+    return { visible, knownNames, restrictableNames, mode }
   }
 
   /**
@@ -1616,7 +1680,7 @@ export class ToolRuntime extends Service {
    * @param nested - whether the call is a transport sub-dispatch, not a model-direct call.
    */
   private collapses(name: string, scope: ScopeKey | undefined, nested: boolean): boolean {
-    return !nested && this.modeFor(scope) === 'ptc' && name !== RUN_CODE_NAME
+    return !nested && this.view(scope).mode === 'ptc' && name !== RUN_CODE_NAME
       && !this.directToolsUnderRestriction(scope).includes(name)
   }
 

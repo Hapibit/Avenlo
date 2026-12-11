@@ -83,7 +83,7 @@ function createFakeAdapter(overrides: Partial<CommandPaletteSnapshot> = {}) {
     themePreference: 'light',
     ...overrides,
   })
-  const actions: CommandPaletteActions = {
+  const actions = {
     startSession: vi.fn(),
     openPanel: vi.fn(),
     openMcpServers: vi.fn(),
@@ -94,7 +94,7 @@ function createFakeAdapter(overrides: Partial<CommandPaletteSnapshot> = {}) {
     setTheme: vi.fn((pref: PaletteThemePreference) => {
       store.set({ ...store.getSnapshot(), themePreference: pref })
     }),
-  }
+  } satisfies CommandPaletteActions
   const adapter: CommandPaletteAdapter = {
     getSnapshot: () => store.getSnapshot(),
     subscribe: listener => store.subscribe(listener),

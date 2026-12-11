@@ -622,14 +622,14 @@ describe('avenlo workspace knowledge base plugin, store, and tools', () => {
     await mkdir(join(workspaceA, '.venv', 'lib'), { recursive: true })
     await mkdir(join(workspaceA, '__pycache__'), { recursive: true })
     await mkdir(join(workspaceA, 'target', 'release'), { recursive: true })
-    await mkdir(join(workspaceA, 'docs'), { recursive: true })
+    await mkdir(join(workspaceA, 'kb'), { recursive: true })
     await writeFile(join(workspaceA, '.venv', 'lib', 'ignored.py'), 'VENV_IGNORED_TOKEN_999', 'utf8')
     await writeFile(join(workspaceA, '__pycache__', 'ignored.txt'), 'PYCACHE_IGNORED_TOKEN_999', 'utf8')
     await writeFile(join(workspaceA, 'target', 'release', 'ignored.md'), 'TARGET_IGNORED_TOKEN_999', 'utf8')
-    await writeFile(join(workspaceA, 'docs', 'architecture.md'), 'Distributed consensus state machine replication.', 'utf8')
-    await writeFile(join(workspaceA, 'docs', 'extra1.md'), 'Extra document 1 content.', 'utf8')
-    await writeFile(join(workspaceA, 'docs', 'extra2.md'), 'Extra document 2 content.', 'utf8')
-    await writeFile(join(workspaceA, 'docs', 'huge.md'), Buffer.alloc(4_096, 0x62))
+    await writeFile(join(workspaceA, 'kb', 'architecture.md'), 'Distributed consensus state machine replication.', 'utf8')
+    await writeFile(join(workspaceA, 'kb', 'extra1.md'), 'Extra document 1 content.', 'utf8')
+    await writeFile(join(workspaceA, 'kb', 'extra2.md'), 'Extra document 2 content.', 'utf8')
+    await writeFile(join(workspaceA, 'kb', 'huge.md'), Buffer.alloc(4_096, 0x62))
 
     const store = new knowledgePlugin.WorkspaceKnowledgeStore(
       await knowledgePlugin.canonicalWorkspaceRoot(workspaceA),
@@ -654,7 +654,7 @@ describe('avenlo workspace knowledge base plugin, store, and tools', () => {
     ])
     expect(syncSpyCount).toBe(1)
     expect(concurrentSearches[0]?.autoSynced).toBe(true)
-    expect(concurrentSearches[0]?.hits[0]?.path).toBe('docs/architecture.md')
+    expect(concurrentSearches[0]?.hits[0]?.path).toBe('kb/architecture.md')
     expect(concurrentSearches[2]?.hits).toEqual([])
     expect(concurrentSearches[3]?.hits).toEqual([])
     expect(concurrentSearches[4]?.hits).toEqual([])
@@ -674,18 +674,20 @@ describe('avenlo workspace knowledge base plugin, store, and tools', () => {
       const hit1 = await store.search('replication')
       const hit2 = await store.search('consensus')
       const st = await store.status()
-      expect(hit1.hits[0]?.path).toBe('docs/architecture.md')
-      expect(hit2.hits[0]?.path).toBe('docs/architecture.md')
+      expect(hit1.hits[0]?.path).toBe('kb/architecture.md')
+      expect(hit2.hits[0]?.path).toBe('kb/architecture.md')
       expect(st.indexedFileCount).toBe(2)
       expect(parseSpy.count).toBe(0)
     } finally {
       JSON.parse = origParse
     }
 
-    // A corrupt SQLite file leaves the source readable and is preserved on repair.
+    // A corrupt SQLite file (plus orphaned WAL/SHM sidecars) leaves sources readable and cleans sidecars on repair.
     await writeFile(store.indexFilePath, '{ broken-corrupt-index !!!', 'utf8')
+    await writeFile(`${store.indexFilePath}-wal`, 'corrupt-wal-bytes', 'utf8')
+    await writeFile(`${store.indexFilePath}-shm`, 'corrupt-shm-bytes', 'utf8')
 
-    const degradedRead = await store.read('docs/architecture.md', { startLine: 1, endLine: 1 })
+    const degradedRead = await store.read('kb/architecture.md', { startLine: 1, endLine: 1 })
     expect(degradedRead.stale).toBe(true)
     expect(degradedRead.indexedSha256).toBeUndefined()
     expect(degradedRead.content).toContain('Distributed consensus')
@@ -696,8 +698,10 @@ describe('avenlo workspace knowledge base plugin, store, and tools', () => {
 
     const kbDirEntries = await readdir(join(store.indexFilePath, '..'))
     expect(kbDirEntries.some(name => /^codfish-v1\.2\.6\.corrupt\.\d+.*\.sqlite$/u.test(name))).toBe(true)
+    expect(kbDirEntries.includes('codfish-v1.2.6.sqlite-wal')).toBe(false)
+    expect(kbDirEntries.includes('codfish-v1.2.6.sqlite-shm')).toBe(false)
 
-    const freshRead = await store.read('docs/architecture.md', { startLine: 1, endLine: 1 })
+    const freshRead = await store.read('kb/architecture.md', { startLine: 1, endLine: 1 })
     expect(freshRead.stale).toBe(false)
     expect(freshRead.indexedSha256).toBe(freshRead.currentSha256)
   })

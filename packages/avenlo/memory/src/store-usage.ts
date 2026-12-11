@@ -8,6 +8,11 @@ import { constants, copyFile, readFile } from 'node:fs/promises'
 import { isDeepStrictEqual } from 'node:util'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import type { CueBuffer } from './cues.ts'
+import {
+  computeBeliefRecallMultiplier,
+  updateBeliefState,
+  type BeliefUpdateOutcome,
+} from './belief-engine.ts'
 import { parseMemories, parseRecent, readDocument, type MemoryDocument, type RecentDocument } from './durable.ts'
 import { contentRevision } from './evolution.ts'
 import { computeCardRelativePath, syncMaterializedCards, type WorkspaceAnchorIdentity } from './memory-cards.ts'
@@ -15,20 +20,47 @@ import { appendMemoryOpAndHead, readCommitHead, scopeKeyOf, type MemoryCommitHea
 import { emptyPreferences, parsePreferences, type MemoryPreferencesDocument } from './preferences.ts'
 import {
   applyRetrievalFeedback,
+  AUTO_RECALL_CIRCUIT_BREAK_SCORE,
   computeBayesianReliabilityMultiplier,
+  CORE_MEMORY_CIRCUIT_BREAK_SCORE,
   defaultMemoHarnessState,
   parseMemoHarnessState,
   resolveHarnessKnobsForDomain,
+  UNADOPTED_UTILITY_FLOOR,
+  UTILITY_MAX_SCORE,
+  UTILITY_MIN_SCORE,
   type MemoHarnessKnobs,
   type MemoHarnessState,
   type RetrievalFeedbackEvent,
+  type RetrievalFeedbackKind,
 } from './retrieval-harness.ts'
+
+/** Positive utility delta applied when a turn closes with verified tool execution and adoption. */
+export const CAUSAL_VERIFIED_PASS_DELTA = 0.8
+/** Negative utility delta applied when a turn suffers causal regression (errors or failed verification streak). */
+export const CAUSAL_REGRESSION_DELTA = -0.7
+
+export {
+  AUTO_RECALL_CIRCUIT_BREAK_SCORE,
+  CORE_MEMORY_CIRCUIT_BREAK_SCORE,
+  UNADOPTED_UTILITY_FLOOR,
+  UTILITY_MAX_SCORE,
+  UTILITY_MIN_SCORE,
+}
 import type { MemoryRuntimeDb } from './runtime-db.ts'
 import type { SemanticIndex } from './semantic.ts'
 import { copies } from './store-context.ts'
 import { computeEbbinghausScore, isSessionSource } from './store-evolution.ts'
 import { newerIsoTimestamp } from './store-lifecycle.ts'
-import type { MemoryDomain, MemoryFlakyProcedureItem, MemoryId, MemoryRecord, MemoryScope, RecentNote } from './types.ts'
+import type {
+  MemoryBeliefState,
+  MemoryDomain,
+  MemoryFlakyProcedureItem,
+  MemoryId,
+  MemoryRecord,
+  MemoryScope,
+  RecentNote,
+} from './types.ts'
 import { memoryValidity } from './validity.ts'
 
 /** In-memory derived retrieval usage & feedback utility snapshot for one memory record. */
@@ -58,24 +90,51 @@ export interface DirtyUsageFlushPlan {
  */
 export class MemoryUsageTracker {
   private readonly retrievalStatsCache = new Map<MemoryId, RetrievalStatSnapshot>()
+  private readonly beliefOverlayCache = new Map<MemoryId, MemoryBeliefState>()
   private readonly dirtyUsageIds = new Set<MemoryId>()
+  private readonly dirtyBeliefIds = new Set<MemoryId>()
+  private readonly dirtyUtilityDeltas = new Map<MemoryId, { readonly delta: number; readonly floor: number }>()
+  private dirtyMemoHarnessState = false
   private memoHarnessState: MemoHarnessState = defaultMemoHarnessState()
 
-  /** Hydrate retrieval stats and MemoHarness state from the SQLite runtime database on store open. */
+  /**
+   * Hydrate retrieval stats, persisted belief states, and MemoHarness state from the SQLite runtime database on store open.
+   * @param runtimeDb - SQLite runtime database backing retrieval stats, beliefs, and metadata.
+   */
   hydrateFromRuntimeDb(runtimeDb: MemoryRuntimeDb): void {
+    this.retrievalStatsCache.clear()
+    this.beliefOverlayCache.clear()
+    this.dirtyUsageIds.clear()
+    this.dirtyBeliefIds.clear()
+    this.dirtyUtilityDeltas.clear()
+    this.dirtyMemoHarnessState = false
     const hydratedStats = runtimeDb.loadRetrievalStats()
     for (const [cardId, stat] of hydratedStats.entries()) {
       this.retrievalStatsCache.set(cardId, { ...stat })
     }
+    const hydratedBeliefs = runtimeDb.loadBeliefStates()
+    for (const [cardId, belief] of hydratedBeliefs.entries()) {
+      this.beliefOverlayCache.set(cardId, belief)
+    }
     this.memoHarnessState = parseMemoHarnessState(runtimeDb.getMetaValue('memo_harness_state'))
   }
 
-  /** Whether any derived retrieval usage counters are pending flush to `memories.json`. */
+  /**
+   * Whether any derived retrieval usage counters or failed SQLite belief/feedback writes are pending flush.
+   * @returns `true` when dirty usage counters or pending SQLite retries remain unflushed.
+   */
   hasDirtyUsage(): boolean {
     return this.dirtyUsageIds.size > 0
+      || this.dirtyBeliefIds.size > 0
+      || this.dirtyMemoHarnessState
+      || this.dirtyUtilityDeltas.size > 0
   }
 
-  /** Return a cloned record overlaid with the newest derived retrieval count and timestamp. */
+  /**
+   * Return a cloned record overlaid with the newest derived retrieval count and timestamp.
+   * @param record - Durable memory record to overlay.
+   * @returns Cloned record with overlaid usage counters.
+   */
   overlayUsage(record: MemoryRecord): MemoryRecord {
     const cloned = structuredClone(record)
     const stat = this.retrievalStatsCache.get(record.id)
@@ -86,29 +145,113 @@ export class MemoryUsageTracker {
     return cloned
   }
 
-  /** Compute the effective monotonic usage count combining durable record and derived SQLite cache. */
+  /**
+   * Compute the effective monotonic usage count combining durable record and derived SQLite cache.
+   * @param record - Durable memory record.
+   * @returns Effective non-decreasing usage count.
+   */
   effectiveUseCountOf(record: MemoryRecord): number {
     const stat = this.retrievalStatsCache.get(record.id)
     return stat === undefined ? record.useCount : Math.max(record.useCount, stat.count)
   }
 
-  /** Compute the effective monotonic `lastUsedAt` ISO timestamp for `record`. */
+  /**
+   * Compute the effective monotonic `lastUsedAt` ISO timestamp for `record`.
+   * @param record - Durable memory record.
+   * @returns Newest ISO timestamp across durable and cached usage.
+   */
   effectiveLastUsedAtOf(record: MemoryRecord): string {
     const stat = this.retrievalStatsCache.get(record.id)
     return stat === undefined ? record.lastUsedAt : newerIsoTimestamp(record.lastUsedAt, stat.lastRetrievedAt)
   }
 
-  /** Compute the Laplace-smoothed Bayesian reliability multiplier (`[0.72, 1.38]`, neutral `1.0`) for one memory record. */
-  utilityMultiplierOf(id: MemoryId): number {
+  /**
+   * Return the current bounded cumulative utility score (`0` when absent or non-finite).
+   * @param id - Memory record ID.
+   * @returns Current utility score.
+   */
+  utilityScoreOf(id: MemoryId): number {
     const score = this.retrievalStatsCache.get(id)?.utilityScore ?? 0
-    if (score === 0 || !Number.isFinite(score)) return 1
-    const clamped = Math.max(-5, Math.min(10, score))
-    return clamped > 0
-      ? computeBayesianReliabilityMultiplier({ helpful: clamped * 2, noise: 0, corrections: 0 })
-      : computeBayesianReliabilityMultiplier({ helpful: 0, noise: Math.abs(clamped) * 2, corrections: 0 })
+    return Number.isFinite(score) ? score : 0
   }
 
-  /** Compute the effective Ebbinghaus retention score overlaying cached retrieval stats. */
+  /**
+   * Compute the Laplace-smoothed Bayesian reliability multiplier with smooth chronic demotion down to `0.55` at `-5.0`.
+   * @param id - Memory record ID.
+   * @returns Bounded utility ranking multiplier.
+   */
+  utilityMultiplierOf(id: MemoryId): number {
+    const score = this.utilityScoreOf(id)
+    if (score === 0) return 1
+    if (score > 0) {
+      const clamped = Math.min(UTILITY_MAX_SCORE, score)
+      return computeBayesianReliabilityMultiplier({ helpful: clamped * 2, noise: 0, corrections: 0 })
+    }
+    if (score > -1.5) {
+      return computeBayesianReliabilityMultiplier({ helpful: 0, noise: Math.abs(score) * 2, corrections: 0 })
+    }
+    const clamped = Math.max(UTILITY_MIN_SCORE, score)
+    const baseAtThreshold = computeBayesianReliabilityMultiplier({ helpful: 0, noise: 3, corrections: 0 })
+    const t = Math.max(0, Math.min(1, (-clamped - 1.5) / 3.5))
+    return Math.round((baseAtThreshold - t * (baseAtThreshold - 0.55)) * 10_000) / 10_000
+  }
+
+  /**
+   * Resolve the effective Hindsight belief state for `record`, preferring runtime Bayesian overlay
+   * when updated during this session and falling back to the persisted `record.beliefState`.
+   * @param record - Candidate memory record.
+   * @returns Effective belief state, or `undefined` when neutral/absent.
+   */
+  effectiveBeliefOf(record: Pick<MemoryRecord, 'id' | 'beliefState'>): MemoryBeliefState | undefined {
+    return this.beliefOverlayCache.get(record.id) ?? record.beliefState
+  }
+
+  /**
+   * Compute the bounded `[0.65, 1.25]` recall multiplier from a record's effective belief state
+   * (returns `1.0` when neutral or absent for zero cold-start regression).
+   * @param record - Candidate memory record.
+   * @returns Bounded belief recall multiplier.
+   */
+  beliefMultiplierOf(record: Pick<MemoryRecord, 'id' | 'beliefState'>): number {
+    return computeBeliefRecallMultiplier(this.effectiveBeliefOf(record))
+  }
+
+  /**
+   * Apply a 0-LLM Bayesian belief update (support, refute, or counterexample condition split)
+   * into the runtime overlay cache for `id`.
+   * @param id - Memory record ID.
+   * @param outcome - Bayesian update direction.
+   * @param options - Optional base persisted belief, weight, condition clause, and ISO timestamp.
+   * @returns Updated immutable belief state.
+   */
+  recordBeliefUpdate(
+    id: MemoryId,
+    outcome: BeliefUpdateOutcome,
+    options: {
+      readonly baseBelief?: MemoryBeliefState | undefined
+      readonly weight?: number | undefined
+      readonly condition?: string | undefined
+      readonly nowIso?: string | undefined
+    } = {},
+  ): MemoryBeliefState {
+    const prev = this.beliefOverlayCache.get(id) ?? options.baseBelief
+    const next = updateBeliefState(prev, outcome, {
+      ...(options.weight === undefined ? {} : { weight: options.weight }),
+      ...(options.condition === undefined ? {} : { condition: options.condition }),
+      ...(options.nowIso === undefined ? {} : { nowIso: options.nowIso }),
+    })
+    this.beliefOverlayCache.set(id, next)
+    this.dirtyBeliefIds.add(id)
+    return next
+  }
+
+  /**
+   * Compute the effective Ebbinghaus retention score overlaying cached retrieval stats.
+   * @param record - Memory record to score.
+   * @param pinned - Whether the record is pinned by owner preference.
+   * @param nowMs - Current Unix timestamp in milliseconds.
+   * @returns Effective Ebbinghaus retention score.
+   */
   effectiveEbbinghausScore(record: MemoryRecord, pinned: boolean, nowMs: number): number {
     const stat = this.retrievalStatsCache.get(record.id)
     if (stat === undefined) {
@@ -126,7 +269,10 @@ export class MemoryUsageTracker {
     }, pinned, nowMs)
   }
 
-  /** Clear dirty usage flags whose latest in-memory stats did not advance past `flushedSnapshots`. */
+  /**
+   * Clear dirty usage flags whose latest in-memory stats did not advance past `flushedSnapshots`.
+   * @param flushedSnapshots - Snapshots written to `memories.json`.
+   */
   clearFlushedDirtyIds(flushedSnapshots: ReadonlyMap<MemoryId, FlushedUsageSnapshot>): void {
     for (const [id, written] of flushedSnapshots.entries()) {
       const latest = this.retrievalStatsCache.get(id)
@@ -140,7 +286,11 @@ export class MemoryUsageTracker {
     }
   }
 
-  /** Apply cached derived usage counts and timestamps onto `document.records` in place. */
+  /**
+   * Apply cached derived usage counts and timestamps onto `document.records` in place.
+   * @param document - Memory document to update in place.
+   * @returns `true` if any record was modified.
+   */
   applyDerivedUsageInPlace(document: MemoryDocument): boolean {
     let changed = false
     for (const row of document.records) {
@@ -160,6 +310,10 @@ export class MemoryUsageTracker {
   /**
    * Record retrieval usage directly into SQLite `retrieval_stats` and in-memory cache
    * without acquiring the `memories.json` write lock.
+   * @param runtimeDb - Derived SQLite runtime database.
+   * @param matched - Matched records whose usage counters should increment.
+   * @param nowIso - ISO timestamp of the retrieval event.
+   * @returns Cloned records with updated usage counters.
    */
   recordDerivedUsage(
     runtimeDb: MemoryRuntimeDb,
@@ -198,7 +352,12 @@ export class MemoryUsageTracker {
     return out
   }
 
-  /** Reconcile cached stats and clear flushed dirty IDs after a locked `mutate()` document write. */
+  /**
+   * Reconcile cached stats and clear flushed dirty IDs after a locked `mutate()` document write.
+   * @param runtimeDb - Derived SQLite runtime database.
+   * @param records - Committed document records.
+   * @param flushedSnapshots - Flushed usage snapshots captured prior to write.
+   */
   syncAfterDocumentWrite(
     runtimeDb: MemoryRuntimeDb,
     records: readonly MemoryRecord[],
@@ -219,7 +378,12 @@ export class MemoryUsageTracker {
     this.clearFlushedDirtyIds(flushedSnapshots)
   }
 
-  /** Sync SQLite and in-memory stats after a locked format-1/expiry matched-usage write. */
+  /**
+   * Sync SQLite and in-memory stats after a locked format-1/expiry matched-usage write.
+   * @param runtimeDb - Derived SQLite runtime database.
+   * @param matched - Records updated on disk.
+   * @param explicitNowIso - Optional explicit retrieval timestamp.
+   */
   syncAfterMatchedUsageWrite(
     runtimeDb: MemoryRuntimeDb,
     matched: readonly MemoryRecord[],
@@ -242,8 +406,41 @@ export class MemoryUsageTracker {
     }
   }
 
-  /** Merge fresh SQLite stats onto `document` and compute which records need writing during flush. */
+  /**
+   * Merge fresh SQLite stats onto `document` and compute which records need writing during flush.
+   * @param document - Loaded `memories.json` document to update.
+   * @param runtimeDb - Derived SQLite runtime database.
+   * @returns Prepared flush plan with flushed count and snapshot map.
+   */
   prepareDirtyUsageFlush(document: MemoryDocument, runtimeDb: MemoryRuntimeDb): DirtyUsageFlushPlan {
+    if (this.dirtyMemoHarnessState) {
+      if (runtimeDb.setMetaValue('memo_harness_state', JSON.stringify(this.memoHarnessState))) {
+        this.dirtyMemoHarnessState = false
+      }
+    }
+    if (this.dirtyUtilityDeltas.size > 0) {
+      for (const [id, pending] of [...this.dirtyUtilityDeltas.entries()]) {
+        const failBefore = runtimeDb.getPersistenceFailureCount()
+        runtimeDb.updateRetrievalUtility([id], pending.delta, pending.floor)
+        if (runtimeDb.getPersistenceFailureCount() === failBefore) {
+          this.dirtyUtilityDeltas.delete(id)
+        }
+      }
+    }
+    if (this.dirtyBeliefIds.size > 0) {
+      const beliefEntries: { readonly cardId: MemoryId; readonly belief: MemoryBeliefState }[] = []
+      for (const id of this.dirtyBeliefIds) {
+        const belief = this.beliefOverlayCache.get(id)
+        if (belief !== undefined) beliefEntries.push({ cardId: id, belief })
+      }
+      if (beliefEntries.length === 0) {
+        this.dirtyBeliefIds.clear()
+      } else if (runtimeDb.upsertBeliefStatesBatch(beliefEntries)) {
+        for (const entry of beliefEntries) {
+          this.dirtyBeliefIds.delete(entry.cardId)
+        }
+      }
+    }
     const pendingIds = [...this.dirtyUsageIds]
     const freshStats = runtimeDb.loadRetrievalStats(pendingIds)
     for (const [id, stat] of freshStats.entries()) {
@@ -273,7 +470,10 @@ export class MemoryUsageTracker {
     return { flushed, flushedSnapshots, pendingIds, presentIds }
   }
 
-  /** Finalize dirty ID cleanup after a flush plan completes. */
+  /**
+   * Finalize dirty ID cleanup after a flush plan completes.
+   * @param plan - Flush plan returned by {@link prepareDirtyUsageFlush}.
+   */
   finishDirtyUsageFlush(plan: DirtyUsageFlushPlan): void {
     // Only clear dirty flags whose latest derived count/timestamp did not advance concurrently during lock/write.
     this.clearFlushedDirtyIds(plan.flushedSnapshots)
@@ -282,43 +482,97 @@ export class MemoryUsageTracker {
     }
   }
 
-  /** Apply one MemoHarness online feedback signal and update bounded utility scores in SQLite + cache. */
+  /**
+   * Apply one MemoHarness online feedback signal and update bounded utility scores in SQLite + cache.
+   * Protects pinned and `owner-ui` records from `causal_regression` penalties while keeping
+   * session-sourced records (including `T0_OWNER`) subject to causal regression attribution.
+   * @param runtimeDb - Derived SQLite runtime kernel storing `memo_harness_state` and `retrieval_stats`.
+   * @param event - Observed retrieval or causal feedback event.
+   * @param options - Optional Plan-mode read-only guard and record metadata lookup for causal protection.
+   * @returns Cloned snapshot of the updated MemoHarness calibration state.
+   */
   recordRetrievalFeedback(
     runtimeDb: MemoryRuntimeDb,
     event: RetrievalFeedbackEvent,
-    options?: { readonly readOnly?: boolean },
+    options?: {
+      readonly readOnly?: boolean
+      readonly recordLookup?: (id: MemoryId) => {
+        readonly pinned: boolean
+        readonly isOwnerUi: boolean
+        readonly beliefState?: MemoryBeliefState
+      } | undefined
+    },
   ): MemoHarnessState {
     if (options?.readOnly === true) {
       return structuredClone(this.memoHarnessState)
     }
     this.memoHarnessState = applyRetrievalFeedback(this.memoHarnessState, event)
-    runtimeDb.setMetaValue('memo_harness_state', JSON.stringify(this.memoHarnessState))
+    if (runtimeDb.setMetaValue('memo_harness_state', JSON.stringify(this.memoHarnessState))) {
+      this.dirtyMemoHarnessState = false
+    } else {
+      this.dirtyMemoHarnessState = true
+    }
     if (event.recordIds !== undefined && event.recordIds.length > 0) {
-      const delta = event.kind === 'hit_helpful'
-        ? 0.5
-        : event.kind === 'noise_dismissed'
-          ? -0.5
-          : event.kind === 'correction_after_recall'
-            ? -0.3
-            : event.kind === 'hit_unadopted'
-              ? -0.1
-              : 0
+      const delta = feedbackUtilityDelta(event.kind)
       if (delta !== 0) {
+        const floor = event.kind === 'hit_unadopted' ? UNADOPTED_UTILITY_FLOOR : UTILITY_MIN_SCORE
+        const uniqueIds = [...new Set(event.recordIds)]
         const targetIds = event.kind === 'hit_unadopted'
-          ? event.recordIds.filter(id => (this.retrievalStatsCache.get(id)?.utilityScore ?? 0) > 0)
-          : event.recordIds
+          ? uniqueIds.filter(id => this.utilityScoreOf(id) > UNADOPTED_UTILITY_FLOOR)
+          : event.kind === 'causal_regression'
+            ? uniqueIds.filter((id) => {
+              const meta = options?.recordLookup?.(id)
+              return meta?.pinned !== true && meta?.isOwnerUi !== true
+            })
+            : uniqueIds
         if (targetIds.length > 0) {
-          runtimeDb.updateRetrievalUtility(targetIds, delta)
+          const failBefore = runtimeDb.getPersistenceFailureCount()
+          runtimeDb.updateRetrievalUtility(targetIds, delta, floor)
+          const utilityPersisted = runtimeDb.getPersistenceFailureCount() === failBefore
+          const updatedBeliefEntries: { readonly cardId: MemoryId; readonly belief: MemoryBeliefState }[] = []
           for (const id of targetIds) {
             const prev = this.retrievalStatsCache.get(id)
             if (prev !== undefined) {
-              prev.utilityScore = Math.max(-5, Math.min(10, prev.utilityScore + delta))
+              const current = Number.isFinite(prev.utilityScore) ? prev.utilityScore : 0
+              if (delta < 0 && current <= floor) {
+                prev.utilityScore = current
+              } else {
+                const updated = Math.round((current + delta) * 10_000) / 10_000
+                prev.utilityScore = Math.max(floor, Math.min(UTILITY_MAX_SCORE, updated))
+              }
             } else {
+              const initial = Math.round(delta * 10_000) / 10_000
               this.retrievalStatsCache.set(id, {
                 count: 0,
                 lastRetrievedAt: '',
-                utilityScore: Math.max(-5, Math.min(10, delta)),
+                utilityScore: Math.max(floor, Math.min(UTILITY_MAX_SCORE, initial)),
               })
+            }
+            if (!utilityPersisted) {
+              const prevPending = this.dirtyUtilityDeltas.get(id)
+              this.dirtyUtilityDeltas.set(id, {
+                delta: Math.round(((prevPending?.delta ?? 0) + delta) * 10_000) / 10_000,
+                floor: prevPending === undefined ? floor : Math.min(prevPending.floor, floor),
+              })
+            }
+            const meta = options?.recordLookup?.(id)
+            if (event.kind === 'causal_verified_pass') {
+              const nextBelief = this.recordBeliefUpdate(id, 'support', {
+                weight: 1.5,
+                ...(meta?.beliefState === undefined ? {} : { baseBelief: meta.beliefState }),
+              })
+              updatedBeliefEntries.push({ cardId: id, belief: nextBelief })
+            } else if (event.kind === 'causal_regression') {
+              const nextBelief = this.recordBeliefUpdate(id, 'refute', {
+                weight: 1.5,
+                ...(meta?.beliefState === undefined ? {} : { baseBelief: meta.beliefState }),
+              })
+              updatedBeliefEntries.push({ cardId: id, belief: nextBelief })
+            }
+          }
+          if (updatedBeliefEntries.length > 0 && runtimeDb.upsertBeliefStatesBatch(updatedBeliefEntries)) {
+            for (const entry of updatedBeliefEntries) {
+              this.dirtyBeliefIds.delete(entry.cardId)
             }
           }
         }
@@ -327,12 +581,19 @@ export class MemoryUsageTracker {
     return structuredClone(this.memoHarnessState)
   }
 
-  /** Return a cloned snapshot of the current MemoHarness calibration state. */
+  /**
+   * Return a cloned snapshot of the current MemoHarness calibration state.
+   * @returns Cloned MemoHarness state.
+   */
   getRetrievalHarnessState(): MemoHarnessState {
     return structuredClone(this.memoHarnessState)
   }
 
-  /** Read the current MemoHarness recall threshold knobs (per-domain when calibrated, else global). */
+  /**
+   * Read the current MemoHarness recall threshold knobs (per-domain when calibrated, else global).
+   * @param domain - Optional memory domain.
+   * @returns Bounded MemoHarness retrieval knobs.
+   */
   getHarnessKnobs(domain?: MemoryDomain): MemoHarnessKnobs {
     return resolveHarnessKnobsForDomain(this.memoHarnessState, domain)
   }
@@ -340,6 +601,9 @@ export class MemoryUsageTracker {
   /**
    * List active procedural/pitfall/experience memories whose cumulative utility score
    * dropped below `threshold` due to repeated dismissals or corrections (for Auto-Dream & Health audit).
+   * @param records - Memory records to inspect.
+   * @param threshold - Maximum utility score included as flaky (default `-1.5`).
+   * @returns Bounded list of low-reliability procedural items.
    */
   listLowReliabilityProceduralItems(records: readonly MemoryRecord[], threshold = -1.5): MemoryFlakyProcedureItem[] {
     const PROCEDURAL_KINDS = new Set(['experience', 'pitfall', 'template', 'convention', 'feedback'])
@@ -368,14 +632,22 @@ export class MemoryUsageTracker {
   /**
    * List active procedural/pitfall/experience memory IDs whose cumulative utility score
    * dropped below `threshold` due to repeated dismissals or corrections (for Auto-Dream audit).
+   * @param records - Memory records to inspect.
+   * @param threshold - Maximum utility score included as flaky (default `-1.5`).
+   * @returns Bounded list of low-reliability procedural record IDs.
    */
   listLowReliabilityProceduralIds(records: readonly MemoryRecord[], threshold = -1.5): MemoryId[] {
     return this.listLowReliabilityProceduralItems(records, threshold).map(item => item.id)
   }
 
-  /** Reconcile cached stats and MemoHarness state after syncing newer disk commits. */
+  /**
+   * Reconcile cached stats and MemoHarness state after syncing newer disk commits.
+   * @param runtimeDb - Derived SQLite runtime database.
+   * @param memories - Synchronized memory document.
+   */
   reconcileFromDisk(runtimeDb: MemoryRuntimeDb, memories: MemoryDocument): void {
     const freshStats = runtimeDb.loadRetrievalStats()
+    const freshBeliefs = runtimeDb.loadBeliefStates()
     const activeFreshIds = new Set<MemoryId>()
     const activeAfterSync = memoryValidity(memories)
     for (const row of memories.records) {
@@ -385,6 +657,18 @@ export class MemoryUsageTracker {
       if (!activeFreshIds.has(existingId)) {
         this.retrievalStatsCache.delete(existingId)
         this.dirtyUsageIds.delete(existingId)
+        this.dirtyUtilityDeltas.delete(existingId)
+      }
+    }
+    for (const existingBeliefId of [...this.beliefOverlayCache.keys()]) {
+      if (!activeFreshIds.has(existingBeliefId)) {
+        this.beliefOverlayCache.delete(existingBeliefId)
+        this.dirtyBeliefIds.delete(existingBeliefId)
+      }
+    }
+    for (const dirtyBeliefId of [...this.dirtyBeliefIds]) {
+      if (!activeFreshIds.has(dirtyBeliefId)) {
+        this.dirtyBeliefIds.delete(dirtyBeliefId)
       }
     }
     for (const [cardId, stat] of freshStats.entries()) {
@@ -396,25 +680,64 @@ export class MemoryUsageTracker {
         utilityScore: stat.utilityScore,
       })
     }
+    for (const [cardId, belief] of freshBeliefs.entries()) {
+      if (!activeFreshIds.has(cardId)) continue
+      if (!this.dirtyBeliefIds.has(cardId)) {
+        this.beliefOverlayCache.set(cardId, belief)
+      }
+    }
     this.memoHarnessState = parseMemoHarnessState(runtimeDb.getMetaValue('memo_harness_state'))
   }
 
-  /** Remove purged card IDs from in-memory usage and dirty tracking caches. */
+  /**
+   * Remove purged card IDs from in-memory usage, belief overlay, and dirty tracking caches.
+   * @param ids - Purged memory record IDs.
+   */
   purgeIds(ids: readonly MemoryId[]): void {
     for (const id of ids) {
       this.retrievalStatsCache.delete(id)
       this.dirtyUsageIds.delete(id)
+      this.beliefOverlayCache.delete(id)
+      this.dirtyBeliefIds.delete(id)
+      this.dirtyUtilityDeltas.delete(id)
     }
   }
 
-  /** Clear all in-memory usage tracking caches on store close. */
+  /** Clear all in-memory usage tracking, belief overlay, and dirty retry caches on store close. */
   clear(): void {
     this.retrievalStatsCache.clear()
     this.dirtyUsageIds.clear()
+    this.beliefOverlayCache.clear()
+    this.dirtyBeliefIds.clear()
+    this.dirtyUtilityDeltas.clear()
+    this.dirtyMemoHarnessState = false
   }
 }
 
-/** Upgrade a legacy format-1 `memories.json` document to format-2 after creating a verified backup. */
+function feedbackUtilityDelta(kind: RetrievalFeedbackKind): number {
+  switch (kind) {
+    case 'hit_helpful':
+      return 0.5
+    case 'causal_verified_pass':
+      return CAUSAL_VERIFIED_PASS_DELTA
+    case 'noise_dismissed':
+      return -0.5
+    case 'correction_after_recall':
+      return -0.3
+    case 'hit_unadopted':
+      return -0.1
+    case 'causal_regression':
+      return CAUSAL_REGRESSION_DELTA
+    case 'miss_followup_search':
+      return 0
+  }
+}
+
+/**
+ * Upgrade a legacy format-1 `memories.json` document to format-2 after creating a verified backup.
+ * @param memoryFile - Absolute path to `memories.json`.
+ * @param document - Loaded memory document to upgrade in place.
+ */
 export async function upgradeLegacyMemoryDocument(memoryFile: string, document: MemoryDocument): Promise<void> {
   if (document.format === 1) {
     const backupFile = memoryFile.replace('memories.json', 'memories.format1.backup.json')
@@ -430,7 +753,13 @@ export async function upgradeLegacyMemoryDocument(memoryFile: string, document: 
   }
 }
 
-/** Compute the next monotonic commit sequence number from memory records and disk head. */
+/**
+ * Compute the next monotonic commit sequence number from memory records and disk head.
+ * @param currentCommitSeq - Current in-memory commit sequence number.
+ * @param document - Current memory document.
+ * @param diskHead - Optional disk commit-head watermark.
+ * @returns Next monotonic commit sequence number.
+ */
 export function computeNextCommitSeq(
   currentCommitSeq: number,
   document: MemoryDocument,
@@ -458,6 +787,8 @@ export interface PreparedMutationCommitDelta {
 /**
  * Assign monotonic serial numbers, transaction IDs, card body references, and stale-suspect flags
  * onto `next`, then overlay in-memory derived usage stats prior to atomic commit.
+ * @param params - Pre-commit snapshot, candidate next document, watermarks, and tracker helpers.
+ * @returns Prepared mutation commit delta.
  */
 export function prepareMutationCommitDelta(params: {
   readonly before: MemoryDocument
@@ -568,6 +899,8 @@ export function prepareMutationCommitDelta(params: {
 /**
  * Append a best-effort op-log/commit-head entry and synchronize materialized markdown cards
  * after an authoritative `memories.json` write.
+ * @param params - Directory, instance ID, records, changed card IDs, anchors, and op entry.
+ * @returns Committed sequence number.
  */
 export async function appendOpLogAndSyncCards(params: {
   readonly directory: string
@@ -589,7 +922,11 @@ export async function appendOpLogAndSyncCards(params: {
   return committedSeq
 }
 
-/** Best-effort purge of matching unconsolidated cues after authoritative forget/revert commit. */
+/**
+ * Best-effort purge of matching unconsolidated cues after authoritative forget/revert commit.
+ * @param cueBuffer - Optional cue buffer instance.
+ * @param records - Forgotten or reverted records.
+ */
 export async function purgeMatchingCuesForRecords(
   cueBuffer: CueBuffer | undefined,
   records: readonly MemoryRecord[],
@@ -625,6 +962,8 @@ export interface DiskSyncOutcome {
 /**
  * Reload durable JSON documents and SQLite derived tables inside the store serialization queue
  * whenever cross-process `commit-head.json`, `meta.commit_seq`, or `model_index` watermarks advance.
+ * @param params - File paths, current watermarks, and store caches.
+ * @returns Disk synchronization outcome with any reloaded documents.
  */
 export async function loadStaleDiskSyncSnapshot(params: {
   readonly directory: string

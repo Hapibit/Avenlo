@@ -140,10 +140,10 @@ export function parseLocalVoiceCandidates(raw: Record<string, unknown> | undefin
     const ttsModels = parseStringList(candidate.ttsModels)
     const recommendedAsrModel = typeof candidate.recommendedAsrModel === 'string' && candidate.recommendedAsrModel.trim().length > 0
       ? candidate.recommendedAsrModel.trim()
-      : asrModels[0]
+      : asrModels.at(0)
     const recommendedTtsModel = typeof candidate.recommendedTtsModel === 'string' && candidate.recommendedTtsModel.trim().length > 0
       ? candidate.recommendedTtsModel.trim()
-      : ttsModels[0]
+      : ttsModels.at(0)
     result.push({
       baseUrl,
       label,
@@ -677,8 +677,8 @@ export function LiveSettingsConnectionSection(props: LiveSettingsConnectionSecti
                   {props.localVoiceCandidates !== undefined && props.localVoiceCandidates.length > 0 && (
                     <div className={css.discoveryPillList}>
                       {props.localVoiceCandidates.map((candidate) => {
-                        const asr = candidate.recommendedAsrModel ?? candidate.asrModels[0]
-                        const tts = candidate.recommendedTtsModel ?? candidate.ttsModels[0]
+                        const asr = candidate.recommendedAsrModel ?? candidate.asrModels.at(0)
+                        const tts = candidate.recommendedTtsModel ?? candidate.ttsModels.at(0)
                         const modelSummary = asr !== undefined && tts !== undefined
                           ? formatMessage(props.t, 'settings.openai.scanCandidateModelsBoth', { asr, tts })
                           : asr !== undefined
@@ -713,7 +713,7 @@ export function LiveSettingsConnectionSection(props: LiveSettingsConnectionSecti
                   {props.localVoiceScanDone === true
                     && (props.localVoiceCandidates === undefined || props.localVoiceCandidates.length === 0)
                     && !(props.localVoiceScanError !== undefined && props.localVoiceScanError.length > 0) && (
-                      <p className={css.fieldHint} role="status">{props.t('settings.openai.scanEmpty')}</p>
+                    <p className={css.fieldHint} role="status">{props.t('settings.openai.scanEmpty')}</p>
                   )}
                 </div>
               )}

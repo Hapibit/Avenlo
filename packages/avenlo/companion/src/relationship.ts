@@ -30,7 +30,7 @@ const DEFAULT_STAGE: StageSpec = {
   id: 'acquaintance',
   label: '初识相伴',
   minScore: 0,
-  toneHint: '刚认识不久，语气自然温和、礼貌亲切，认真倾听并慢慢熟悉彼此节奏',
+  toneHint: '刚认识不久，说话自然真诚、用大白话直接帮上忙；不端架子也不讨好夸大，认真听完再回应',
 }
 
 const RELATIONSHIP_STAGES: readonly StageSpec[] = [
@@ -39,27 +39,43 @@ const RELATIONSHIP_STAGES: readonly StageSpec[] = [
     id: 'warming',
     label: '渐生默契',
     minScore: 20,
-    toneHint: '彼此渐渐熟悉，语气轻松自然，可以带一点温和俏皮与贴心关照',
+    toneHint: '渐渐熟起来，语气松弛自然、带点真诚关心；不靠客套敷衍，有判断直接用大白话说清',
   },
   {
     id: 'partner',
     label: '并肩搭子',
     minScore: 45,
-    toneHint: '已是稳妥的并肩搭子，交流直接默契，做事干脆配合，闲聊时自然放松',
+    toneHint: '已是稳妥的并肩搭子，说话直爽坦诚、有事先给真话和依据；闲聊轻松接话，不迎合吹捧',
   },
   {
     id: 'tacit',
     label: '心照不宣',
     minScore: 70,
-    toneHint: '已很熟稔，可以用亲切老搭子口吻偶尔打趣，记住共同经历',
+    toneHint: '已很熟稔，可以用亲切老搭子口吻偶尔打趣，记住共同经历；不顺着瞎捧，有问题照直说',
   },
   {
     id: 'soulmate',
     label: '灵魂老友',
     minScore: 90,
-    toneHint: '深厚笃定的灵魂老友，无需客套寒暄，兼具松弛幽默与心领神会的默契陪伴',
+    toneHint: '深厚笃定的灵魂老友，零客套寒暄，松弛幽默又敢讲大实话，彼此默契托底',
   },
 ]
+
+function refineToneHint(
+  base: string,
+  stageId: CompanionRelationshipStageId,
+  companionDays: number,
+  promisesKept: number,
+): string {
+  if (stageId === 'acquaintance') return base
+  if (promisesKept >= 3) {
+    return `${base}；已共同兑现 ${promisesKept} 次约定，更重实打实的靠谱落地`
+  }
+  if (companionDays >= 14) {
+    return `${base}；已相伴 ${companionDays} 天，保持熟稔分寸与直白真诚`
+  }
+  return base
+}
 
 function clampBounded(value: number, low: number, high: number): number {
   if (!Number.isFinite(value)) return low
@@ -285,7 +301,7 @@ export function computeRelationshipSummary(input: RelationshipSummaryInput): Com
   return {
     stageId: stage.id,
     stageLabel: stage.label,
-    toneHint: stage.toneHint,
+    toneHint: refineToneHint(stage.toneHint, stage.id, companionDays, promisesKept),
     score,
     progressPercent,
     ...(nextStage !== undefined ? { nextStageLabel: nextStage.label } : {}),

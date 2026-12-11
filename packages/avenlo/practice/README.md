@@ -59,7 +59,7 @@ The monotonic guard walks `ctx.agents` ownership (`isOwnedBy`) and subagent `par
 
 #### What the model sees
 
-While `mode === 'free'`, no `<current_plugin_state>` entry is emitted for `avenlo-practice`. While `mode === 'protected-core'`, the logical model receives `{ mode: 'protected-core', updatedAt, protectedGlobs, allowGlobs, note?, scaffolding?, guidance }` inside `<current_plugin_state>` in `runtime-context` (with live `scaffolding` updated after practice test runs), and blocked write attempts return a descriptive policy message naming the matched path, matched rule, and allowed alternatives.
+While `mode === 'free'`, no `<current_plugin_state>` entry is emitted for `avenlo-practice`. While `mode === 'protected-core'`, the logical model receives `{ mode: 'protected-core', protectedGlobs, allowGlobs, turnLease?, note?, scaffolding?, guidance }` inside `<current_plugin_state>` in `runtime-context` (omitting volatile timestamps to keep `runtime-context` cache-stable, with live `scaffolding` updated after practice test runs), and blocked write attempts return a descriptive policy message naming the matched path, matched rule, and allowed alternatives.
 
 #### Token effect
 

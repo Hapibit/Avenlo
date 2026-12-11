@@ -8,6 +8,29 @@ import type { PracticeUiStatus } from '@deepseek-ai/dsh-avenlo-practice/types'
 import { PracticeCapsule } from '../src/client/PracticeCapsule.tsx'
 import { zh } from '../src/client/locales.ts'
 
+const zhMessages = new Map<string, string>(Object.entries(zh))
+
+function translateZh(key: string, params?: Record<string, unknown>): string {
+  let text = zhMessages.get(key) ?? key
+  if (params !== undefined) {
+    for (const [k, v] of Object.entries(params)) {
+      text = text.replaceAll(`{${k}}`, String(v))
+    }
+  }
+  return text
+}
+
+function createPracticeWatcher(getState: () => PracticeUiStatus) {
+  return async function* (_id: string, signal: AbortSignal): AsyncIterable<PracticeUiStatus> {
+    yield getState()
+    if (!signal.aborted) {
+      await new Promise<void>((resolve) => {
+        signal.addEventListener('abort', () => { resolve() }, { once: true })
+      })
+    }
+  }
+}
+
 it('prefers clearDirect when provided, renders truncated/allow status, and submits grantAllowPath inline', async () => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
   const host = document.createElement('div')
@@ -27,14 +50,7 @@ it('prefers clearDirect when provided, renders truncated/allow status, and submi
     },
   }
 
-  const watch = async function* (_id: string, signal: AbortSignal): AsyncIterable<PracticeUiStatus> {
-    yield currentState.value
-    if (!signal.aborted) {
-      await new Promise<void>((resolve) => {
-        signal.addEventListener('abort', () => { resolve() }, { once: true })
-      })
-    }
-  }
+  const watch = createPracticeWatcher(() => currentState.value)
 
   const protect = vi.fn(async (): Promise<PracticeUiStatus> => currentState.value)
   const clear = vi.fn(async (): Promise<PracticeUiStatus> => ({ active: false, protectedGlobs: [], updatedAt: null }))
@@ -209,14 +225,7 @@ it('displays pending human slots, live AI turn-lease countdown, and one-click ea
       updatedAt,
     },
   }
-  const watch = async function* (_id: string, signal: AbortSignal): AsyncIterable<PracticeUiStatus> {
-    yield currentState.value
-    if (!signal.aborted) {
-      await new Promise<void>((resolve) => {
-        signal.addEventListener('abort', () => { resolve() }, { once: true })
-      })
-    }
-  }
+  const watch = createPracticeWatcher(() => currentState.value)
   const listProtectedSlots = vi.fn(async () => ([
     {
       filePath: 'src/core/algo.ts',
@@ -234,16 +243,7 @@ it('displays pending human slots, live AI turn-lease countdown, and one-click ea
     }
     return currentState.value
   })
-  const messages = new Map<string, string>(Object.entries(zh))
-  const t = (key: string, params?: Record<string, unknown>) => {
-    let text = messages.get(key) ?? key
-    if (params !== undefined) {
-      for (const [k, v] of Object.entries(params)) {
-        text = text.replaceAll(`{${k}}`, String(v))
-      }
-    }
-    return text
-  }
+  const t = translateZh
 
   try {
     await act(async () => {
@@ -323,14 +323,7 @@ it('falls back to inspectSlots for concrete protected file paths when listProtec
     protectedGlobs: ['src/core/lab.ts', 'src/other/**'],
     updatedAt: '2026-12-08T12:10:00.000Z',
   }
-  const watch = async function* (_id: string, signal: AbortSignal): AsyncIterable<PracticeUiStatus> {
-    yield state
-    if (!signal.aborted) {
-      await new Promise<void>((resolve) => {
-        signal.addEventListener('abort', () => { resolve() }, { once: true })
-      })
-    }
-  }
+  const watch = createPracticeWatcher(() => state)
   const inspectSlots = vi.fn(async (_id: string, filePath: string) => ({
     filePath,
     hasMarkers: true,
@@ -338,16 +331,7 @@ it('falls back to inspectSlots for concrete protected file paths when listProtec
     aiSlotIds: [],
     malformed: [],
   }))
-  const messages = new Map<string, string>(Object.entries(zh))
-  const t = (key: string, params?: Record<string, unknown>) => {
-    let text = messages.get(key) ?? key
-    if (params !== undefined) {
-      for (const [k, v] of Object.entries(params)) {
-        text = text.replaceAll(`{${k}}`, String(v))
-      }
-    }
-    return text
-  }
+  const t = translateZh
 
   try {
     await act(async () => {

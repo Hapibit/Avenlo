@@ -3,7 +3,6 @@ import z from '@deepseek-ai/schemastery'
 import type {} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-commands'
 import type {} from '@deepseek-ai/dsh-plugin-state'
-import type {} from '@deepseek-ai/dsh-system-prompt'
 import {
   ALIYUN_TTS_SYSTEM_VOICES,
   ALIYUN_TTS_VOICE_MODEL,
@@ -31,11 +30,7 @@ import { LiveCallRegistry } from './controller.js'
 import { BOOT_MARKER, PLUGIN_NAME } from './ids.js'
 import { DEFAULT_LIVE_TRANSPORT } from './kinds.js'
 import { LiveVoiceError, voiceConnectionError } from './failure.js'
-import {
-  renderLiveInstructions,
-  VOICE_SPOKEN_SECTION_NAME,
-  VOICE_SPOKEN_SYSTEM_SECTION,
-} from './prompts.js'
+import { renderLiveInstructions } from './prompts.js'
 import { registerLiveVoiceRoutes } from './routes.js'
 import {
   DEFAULT_SPEECH_RATE,
@@ -173,18 +168,8 @@ export const Config: z<Config> = z.object({
   turnContinuationMs: z.natural().min(1_000).max(15_000).default(DEFAULT_TURN_CONTINUATION_MS),
 })
 
-function isSubagentAssembleContext(context: object): boolean {
-  if (!('agent' in context)) return false
-  const agent: unknown = context.agent
-  if (typeof agent !== 'object' || agent === null || !('session' in agent)) return false
-  const session: unknown = agent.session
-  if (typeof session !== 'object' || session === null || !('header' in session)) return false
-  const header: unknown = session.header
-  return typeof header === 'object' && header !== null && 'origin' in header && header.origin === 'subagent'
-}
-
 /**
- * 注册 Avenlo 阿里云实时语音服务、提示词注入与路由控制面。
+ * 注册 Avenlo 阿里云实时语音服务、会话级语音状态投影与路由控制面。
  * @param ctx - 插件运行时 Cordis 上下文。
  * @param config - 插件启用与默认音色配置。
  */
@@ -194,36 +179,39 @@ export function apply(ctx: Context, config: Config = {}): void {
     return
   }
 
-  ctx.inject(['systemPrompt'], (scope) => {
-    scope.on('system-prompt/assemble', async (_assembly, context, next) => {
-      const assembly = await next()
-      if (isSubagentAssembleContext(context)) return assembly
-      if (assembly.sections.some(section => section.name === VOICE_SPOKEN_SECTION_NAME)) return assembly
-      const section = {
-        name: VOICE_SPOKEN_SECTION_NAME,
-        interpolate: false,
-        text: VOICE_SPOKEN_SYSTEM_SECTION,
+  let disposed = false
+  let keyMigrationTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
+    keyMigrationTimer = undefined
+    if (disposed) return
+    void resolveAliyunKeyState(ctx).then((keyState) => {
+      if (!disposed && keyState.migrationWarning !== undefined) {
+        ctx.logger.warn('[avenlo-voice] %s', keyState.migrationWarning)
       }
-      return {
-        ...assembly,
-        sections: [...assembly.sections, section],
-      }
+    }).catch(() => {
+      if (!disposed) ctx.logger.warn('[avenlo-voice] voice key migration check failed')
     })
-  })
-
-  // Migrate legacy dsh-livevoice credential key lazily at startup without touching secrets.
-  void resolveAliyunKeyState(ctx).then((keyState) => {
-    if (keyState.migrationWarning !== undefined) {
-      ctx.logger.warn('[avenlo-voice] %s', keyState.migrationWarning)
+  }, 500)
+  keyMigrationTimer.unref()
+  ctx.effect(() => () => {
+    disposed = true
+    if (keyMigrationTimer !== undefined) {
+      clearTimeout(keyMigrationTimer)
+      keyMigrationTimer = undefined
     }
-  }).catch(() => { ctx.logger.warn('[avenlo-voice] voice key migration check failed') })
+  }, 'avenlo-voice: key migration timer')
 
-  const omni = new AliyunVoiceProvider(async () => {
-    const resolved = await resolveAliyunConfigFor(ctx)
-    const issue = aliyunConfigError(resolved, 'omni')
-    if (issue !== undefined) throw issue
-    return resolved
-  }, { transcriptionOnly: false })
+  let omniInstance: AliyunVoiceProvider | undefined
+  const getOmni = (): AliyunVoiceProvider => {
+    if (omniInstance === undefined) {
+      omniInstance = new AliyunVoiceProvider(async () => {
+        const resolved = await resolveAliyunConfigFor(ctx)
+        const issue = aliyunConfigError(resolved, 'omni')
+        if (issue !== undefined) throw issue
+        return resolved
+      }, { transcriptionOnly: false })
+    }
+    return omniInstance
+  }
   const activeReminderAborts = new Set<AbortController>()
   const abortActiveReminders = (): void => {
     for (const controller of [...activeReminderAborts]) {
@@ -234,10 +222,16 @@ export function apply(ctx: Context, config: Config = {}): void {
   const FAILED_CUSTOM_VOICE_TTL_MS = 5 * 60_000
   const CACHE_STREAM_CHUNK_BYTES = 32_768
   const failedCustomVoices = new Map<string, number>()
-  const broadcastCache = createBroadcastAudioCache()
+  let broadcastCacheInstance: ReturnType<typeof createBroadcastAudioCache> | undefined
+  const getBroadcastCache = (): ReturnType<typeof createBroadcastAudioCache> => {
+    if (broadcastCacheInstance === undefined) {
+      broadcastCacheInstance = createBroadcastAudioCache()
+    }
+    return broadcastCacheInstance
+  }
   const pendingCacheWrites = new Set<Promise<void>>()
   const enqueueCacheWrite = (input: BroadcastCacheInput, pcm: Buffer): void => {
-    const writePromise = broadcastCache.write(input, pcm).finally(() => {
+    const writePromise = getBroadcastCache().write(input, pcm).finally(() => {
       pendingCacheWrites.delete(writePromise)
     })
     pendingCacheWrites.add(writePromise)
@@ -345,7 +339,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   })
   const synthesizeEdgeWhaleWithCache = async (speakText: string, speechRate: number, signal: AbortSignal): Promise<Buffer> => {
     const edgeCacheInput = buildEdgeWhaleCacheInput(speakText, speechRate)
-    const cached = await broadcastCache.read(edgeCacheInput, signal)
+    const cached = await getBroadcastCache().read(edgeCacheInput, signal)
     if (cached !== undefined) return cached
     ctx.logger.debug('[avenlo-voice] synthesizing broadcast with free Edge Whale Girl (%s rate=%s)', EDGE_WHALE_VOICE_ID, speechRate)
     const pcm = await synthesizeEdgeWhaleSpeech(speakText, signal, { speechRate })
@@ -361,7 +355,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     state: { emitted: boolean },
   ): AsyncIterable<Buffer> {
     const edgeCacheInput = buildEdgeWhaleCacheInput(speakText, speechRate)
-    const cached = await broadcastCache.read(edgeCacheInput, signal)
+    const cached = await getBroadcastCache().read(edgeCacheInput, signal)
     if (cached !== undefined && cached.length > 0) {
       for (let offset = 0; offset < cached.length; offset += CACHE_STREAM_CHUNK_BYTES) {
         signal.throwIfAborted()
@@ -399,7 +393,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       speakText,
       speechRate,
     }
-    const cached = await broadcastCache.read(localCacheInput, signal)
+    const cached = await getBroadcastCache().read(localCacheInput, signal)
     if (cached !== undefined) return cached
     const pcm = await synthesizeWindowsLocalSpeech(speakText, signal, { speechRate })
     if (!signal.aborted && !isCompanionSilent(ctx)) {
@@ -463,7 +457,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             speakText: cleanedSpeakText,
             speechRate,
           }
-          const cached = await broadcastCache.read(openaiCacheInput, combinedSignal)
+          const cached = await getBroadcastCache().read(openaiCacheInput, combinedSignal)
           if (cached !== undefined) return cached
           try {
             const pcm = await synthesizeOpenAiCompatibleSpeech(openaiConfig, cleanedSpeakText, combinedSignal)
@@ -513,7 +507,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           plan.stored,
           combinedSignal,
         )
-        const cached = await broadcastCache.read(cacheInput, combinedSignal)
+        const cached = await getBroadcastCache().read(cacheInput, combinedSignal)
         if (cached !== undefined) return cached
         const primarySpeech = synthesizeTargetSpeech({
           baseUrl: target.baseUrl,
@@ -558,7 +552,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           if (target.failureKey !== undefined) markCustomVoiceFailed(target.failureKey)
           ctx.logger.warn('[avenlo-voice] custom TTS synthesis failed for broadcast; retrying with default system voice')
           try {
-            const systemCached = await broadcastCache.read(systemCacheInput, combinedSignal)
+            const systemCached = await getBroadcastCache().read(systemCacheInput, combinedSignal)
             if (systemCached !== undefined) return systemCached
             const fallbackPcm = await fallbackSystemSpeech.synthesize(text, combinedSignal)
             enqueueCacheWrite(systemCacheInput, fallbackPcm)
@@ -623,7 +617,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             speakText: cleanedSpeakText,
             speechRate,
           }
-          const cached = await broadcastCache.read(openaiCacheInput, combinedSignal)
+          const cached = await getBroadcastCache().read(openaiCacheInput, combinedSignal)
           if (cached !== undefined && cached.length > 0) {
             yield* yieldBufferedPcm(cached, combinedSignal)
             return
@@ -684,7 +678,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           plan.stored,
           combinedSignal,
         )
-        const cached = await broadcastCache.read(cacheInput, combinedSignal)
+        const cached = await getBroadcastCache().read(cacheInput, combinedSignal)
         if (cached !== undefined && cached.length > 0) {
           yield* yieldBufferedPcm(cached, combinedSignal)
           return
@@ -752,7 +746,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           let emittedFallbackChunk = false
           const readAborted = (sig: AbortSignal): boolean => sig.aborted
           try {
-            const systemCached = await broadcastCache.read(systemCacheInput, combinedSignal)
+            const systemCached = await getBroadcastCache().read(systemCacheInput, combinedSignal)
             if (systemCached !== undefined && systemCached.length > 0) {
               yield* yieldBufferedPcm(systemCached, combinedSignal)
               return
@@ -804,18 +798,30 @@ export function apply(ctx: Context, config: Config = {}): void {
       return voice
     },
   }
-  const asrTts = new AliyunSessionVoiceProvider(sessionSpeech)
-  const openaiCompatible = new OpenAiCompatibleSessionVoiceProvider({
-    resolveConfig: async () => {
-      const stored = await readStoredProviderConfig()
-      const resolved = await resolveOpenAiCompatibleConfigFor(ctx, process.env, stored)
-      const issue = openAiCompatibleConfigError(resolved)
-      if (issue !== undefined) throw issue
-      return resolved
-    },
-  })
+  let asrTtsInstance: AliyunSessionVoiceProvider | undefined
+  const getAsrTts = (): AliyunSessionVoiceProvider => {
+    if (asrTtsInstance === undefined) {
+      asrTtsInstance = new AliyunSessionVoiceProvider(sessionSpeech)
+    }
+    return asrTtsInstance
+  }
+  let openaiCompatibleInstance: OpenAiCompatibleSessionVoiceProvider | undefined
+  const getOpenAiCompatible = (): OpenAiCompatibleSessionVoiceProvider => {
+    if (openaiCompatibleInstance === undefined) {
+      openaiCompatibleInstance = new OpenAiCompatibleSessionVoiceProvider({
+        resolveConfig: async () => {
+          const stored = await readStoredProviderConfig()
+          const resolved = await resolveOpenAiCompatibleConfigFor(ctx, process.env, stored)
+          const issue = openAiCompatibleConfigError(resolved)
+          if (issue !== undefined) throw issue
+          return resolved
+        },
+      })
+    }
+    return openaiCompatibleInstance
+  }
   const selectedAliyun = async (): Promise<VoiceProvider> =>
-    ((await readStoredProviderConfig()).transportMode ?? DEFAULT_LIVE_TRANSPORT) === 'asr-tts' ? asrTts : omni
+    ((await readStoredProviderConfig()).transportMode ?? DEFAULT_LIVE_TRANSPORT) === 'asr-tts' ? getAsrTts() : getOmni()
   const aliyun: VoiceProvider = {
     kind: 'aliyun',
     status: async () => {
@@ -864,8 +870,8 @@ export function apply(ctx: Context, config: Config = {}): void {
             provider: {
               kind: 'openai-compatible',
               sessionOwned: true,
-              status: () => openaiCompatible.status(),
-              start: (input, events) => openaiCompatible.startWithResolved(resolved, input, events),
+              status: () => getOpenAiCompatible().status(),
+              start: (input, events) => getOpenAiCompatible().startWithResolved(resolved, input, events),
             },
           }
         }
@@ -899,7 +905,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               kind: 'aliyun',
               sessionOwned: false,
               status: () => aliyun.status(),
-              start: (input, events) => omni.startWithConfig(resolved, input, events),
+              start: (input, events) => getOmni().startWithConfig(resolved, input, events),
             },
           }
         }
@@ -920,7 +926,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             kind: 'aliyun',
             sessionOwned: true,
             status: () => aliyun.status(),
-            start: (input, events) => asrTts.startWithResolved({ config: ttsConfig, voice }, input, events),
+            start: (input, events) => getAsrTts().startWithResolved({ config: ttsConfig, voice }, input, events),
           },
         }
       },
@@ -1118,7 +1124,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     registry.clearAllVerifiedAsr()
   }, 'avenlo-voice: close live calls')
   registerLiveVoiceRoutes(ctx, registry, {
-    clearBroadcastCache: () => { broadcastCache.clear() },
+    clearBroadcastCache: () => { broadcastCacheInstance?.clear() },
   })
   ctx.effect(() => ctx.commands.register({
     name: 'live',

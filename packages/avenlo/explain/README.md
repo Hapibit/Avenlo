@@ -46,7 +46,7 @@ The `presentationMeta` replay pattern and sandboxed card boundary reference [`@n
 
 #### What the model sees
 
-Root Agents see the `avenlo_explain_widget` schema accepting `title`, optional `summary`, `html`, and optional `preferredHeight`, plus `avenlo_readonly_ptc` accepting `code` and optional `purpose` when `ctx.ptcRuntime` is mounted. Whenever `avenlo_explain_widget` is present in `assembly.tools`, the `system-prompt/assemble` hook in `src/index.ts` injects the `'avenlo:inline-explanations'` section (`interpolate: false`, ordered before `'avenlo:editable-graphs'` or `'avenlo:voice-spoken'`) directing multi-variable interactive demonstrations to offline self-contained HTML with `--avenlo-explain-*` theme variables and `window.avenloExplain` / `window.avenloMath`. Success returns a one-line confirmation for widgets or UTF-8-bounded text output for read-only PTC.
+Root Agents see the `avenlo_explain_widget` schema accepting `title`, optional `summary`, `html`, and optional `preferredHeight`, plus `avenlo_readonly_ptc` accepting `code` and optional `purpose` when `ctx.ptcRuntime` is mounted. The complete interactive widget constraints (offline self-contained HTML, `--avenlo-explain-*` theme variables, no `100vh` scroll trap, no unsolicited quizzes or duplicate feedback buttons, `window.avenloExplain` / `window.avenloMath`) live directly on the `avenlo_explain_widget` tool description rather than dynamically injecting a `systemPrompt` section. Success returns a one-line confirmation for widgets or UTF-8-bounded text output for read-only PTC.
 
 #### Token effect
 
@@ -54,7 +54,7 @@ When `AvenloToolDeferralService` is mounted, root Agents pay only the compact `a
 
 #### KV Cache effect
 
-`src/index.ts` hooks `system-prompt/assemble` to conditionally inject the constant `'avenlo:inline-explanations'` section (`interpolate: false`) only when `avenlo_explain_widget` is in `assembly.tools`. Because the section text is static across turns and historical messages are never mutated, request prefixes remain stable across steps and compactions once the tool is mounted.
+Because `avenlo_explain_widget` carries its full operational rules in its tool schema description and never hooks `system-prompt/assemble`, promoting it mid-session via `avenlo_tools_search` leaves `systemPrompt` sections byte-for-byte invariant and preserves the initial KV-Cache prefix across turns and compactions.
 
 ## Known Limitations and Deferred Work
 

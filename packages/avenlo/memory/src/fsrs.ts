@@ -327,6 +327,19 @@ export function extractDeterministicSlotKey(text: string, domain?: string, kind?
 const PUBLIC_TECH_ENTITIES_PATTERN = String.raw`\b(?:sqlite|wal|fts5|postgres(?:ql)?|mysql|redis|pnpm|npm|yarn|bun|vite|webpack|tsdown|esbuild|next\.?js|react|vue|svelte|typescript|javascript|node(?:\.js)?|electron|rust|cargo|usize|python|pytest|fastapi|java|spring|mybatis|docker|kubernetes|git|worktree|powershell|bash|cors|oauth|jwt|tls|ssl|http|tcp|udp|vitest|jest|playwright|drizzle|prisma|hono|fastify|express|latex|fsrs)\b`
 const PUBLIC_TECH_ENTITIES_RE = new RegExp(PUBLIC_TECH_ENTITIES_PATTERN, 'giu')
 const PUBLIC_TECH_ENTITY_TEST_RE = new RegExp(PUBLIC_TECH_ENTITIES_PATTERN, 'iu')
+const ZH_QUOTED_ENTITY_RE = /(?:《([^》\n]{2,24})》|「([^」\n]{2,24})」|『([^』\n]{2,24})』|【([^】\n]{2,24})】|“([^”\n]{2,24})”)/gu
+const CLAUSE_REF_RE = /(?:第[一二三四五六七八九十百千万\d]+[章节条款项](?:\s*第[一二三四五六七八九十百千万\d]+[条款项])?|\b(?:section|article)\s+\d+(?:\.\d+)*\b)/giu
+const CODE_IDENT_ENTITY_RE = new RegExp([
+  String.raw`(?:\b[A-Z]{2,}[_-][A-Z0-9_-]{1,24}\b`,
+  String.raw`|\bv?\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?\b`,
+  String.raw`|\b[A-Za-z0-9_.-]+\.(?:json|ts|tsx|js|jsx|yml|yaml|toml|md|sql|rs|go|py)\b)`,
+].join(''), 'gu')
+const ZH_TECH_COMPOUND_RE = new RegExp([
+  '(?:熔断器|限流器|令牌桶|漏桶|布隆过滤器|滑动窗口|指数退避|一致性哈希|分布式锁|网关鉴权',
+  '|审计日志|审计总线|降级开关|合规手册|事务超时|内存泄漏|死锁排查|缓存穿透|缓存击穿',
+  '|负载均衡|反向代理|消息队列|主从同步|读写分离|慢查询|微服务|链路追踪|灰度发布',
+  '|容器编排|幂等性|索引重建|冷启动)',
+].join(''), 'gu')
 
 /**
  * 0-Token 确定性提取卡片关联的规范实体键（供 HippoRAG 2 无损二分图 2-hop PPR 与 `card_entity_refs` 失效反链扫描）。
@@ -360,6 +373,25 @@ export function extractEntityKeys(input: {
   for (const pathMatch of norm.matchAll(/\b(?:packages|src|apps)\/[a-z0-9_./-]{2,60}/giu)) {
     const p = pathMatch[0].toLowerCase()
     if (p) keys.add(`path:${p}`)
+  }
+  for (const quotedMatch of norm.matchAll(ZH_QUOTED_ENTITY_RE)) {
+    const raw = quotedMatch[1] ?? quotedMatch[2] ?? quotedMatch[3] ?? quotedMatch[4] ?? quotedMatch[5]
+    const clean = raw?.trim().toLowerCase()
+    if (clean !== undefined && clean.length >= 2) {
+      keys.add(`ent:${clean}`)
+    }
+  }
+  for (const clauseMatch of norm.match(CLAUSE_REF_RE) ?? []) {
+    const clean = clauseMatch.replace(/\s+/gu, '').toLowerCase()
+    if (clean.length >= 3) keys.add(`clause:${clean}`)
+  }
+  for (const identMatch of norm.match(CODE_IDENT_ENTITY_RE) ?? []) {
+    keys.add(`ident:${identMatch.toLowerCase()}`)
+  }
+  for (const zhCompound of norm.match(ZH_TECH_COMPOUND_RE) ?? []) {
+    if (!keys.has(`ent:${zhCompound}`)) {
+      keys.add(`zh_tech:${zhCompound}`)
+    }
   }
   return [...keys].slice(0, 24)
 }

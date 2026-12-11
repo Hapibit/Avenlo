@@ -155,6 +155,91 @@ export function detachDanglingParents(traits: readonly GrowthTrait[]): GrowthTra
   })
 }
 
+function normalizeInsightTextKey(text: string): string {
+  return text.normalize('NFKC').toLocaleLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '')
+}
+
+function insightBigrams(normalized: string): Set<string> {
+  const chars = Array.from(normalized)
+  const grams = new Set<string>()
+  for (let i = 0; i < chars.length - 1; i += 1) {
+    grams.add(`${chars[i]}${chars[i + 1]}`)
+  }
+  return grams
+}
+
+function isNearDuplicateInsight(
+  candidateNorm: string,
+  candidateGrams: ReadonlySet<string>,
+  accepted: readonly { readonly norm: string; readonly grams: ReadonlySet<string> }[],
+): boolean {
+  for (const prev of accepted) {
+    if (prev.norm === candidateNorm) return true
+    const shorter = candidateNorm.length <= prev.norm.length ? candidateNorm : prev.norm
+    const longer = candidateNorm.length <= prev.norm.length ? prev.norm : candidateNorm
+    const minLen = Array.from(shorter).length
+    const maxLen = Array.from(longer).length
+    if (minLen >= 6 && longer.includes(shorter) && minLen / Math.max(1, maxLen) >= 0.7) {
+      return true
+    }
+    const minGrams = Math.min(candidateGrams.size, prev.grams.size)
+    if (minGrams < 4) continue
+    let overlap = 0
+    for (const gram of candidateGrams) {
+      if (prev.grams.has(gram)) overlap += 1
+    }
+    const union = candidateGrams.size + prev.grams.size - overlap
+    if ((union > 0 && overlap / union >= 0.65) || overlap / minGrams >= 0.78) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * 确定性筛选当前启用且未被源记忆遗忘降权的 DualMem 主观洞察短句：
+ * 先按置顶、权重与更新时间降序排列，再对高度重合/近义重复的洞察文本去重，最后截断至 `maxItems`。
+ * @param items - 持久化成长与洞察条目列表。
+ * @param maxItems - 最多返回的去重洞察条数（默认 3）。
+ * @returns 去重且排序稳定的主观洞察短句列表。
+ */
+export function selectActiveSubjectiveInsights(
+  items: readonly GrowthTrait[],
+  maxItems = 3,
+): readonly string[] {
+  const limit = Number.isFinite(maxItems) ? Math.max(0, Math.trunc(maxItems)) : 0
+  if (limit <= 0 || items.length === 0) return []
+  const eligible = items
+    .filter(item =>
+      item.enabled
+      && inferGrowthStream(item) === 'subjective_insight'
+      && item.evidenceStatus !== 'demoted'
+      && (item.pinned || item.weight >= 1)
+      && item.text.trim().length > 0,
+    )
+    .sort((a, b) =>
+      Number(b.pinned) - Number(a.pinned)
+      || b.weight - a.weight
+      || b.updatedAt - a.updatedAt
+      || (a.text < b.text ? -1 : a.text > b.text ? 1 : 0)
+      || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+    )
+
+  const selected: string[] = []
+  const accepted: { readonly norm: string; readonly grams: ReadonlySet<string> }[] = []
+  for (const item of eligible) {
+    if (selected.length >= limit) break
+    const text = item.text.trim()
+    const norm = normalizeInsightTextKey(text)
+    if (norm.length === 0) continue
+    const grams = insightBigrams(norm)
+    if (isNearDuplicateInsight(norm, grams, accepted)) continue
+    accepted.push({ norm, grams })
+    selected.push(text)
+  }
+  return selected
+}
+
 /**
  * Assemble the 3-layer PersonaTree (`trait` -> `pattern` -> `evidence`) and DualMem subjective insight view.
  * @param traits - Flat persisted `GrowthTrait[]` records.

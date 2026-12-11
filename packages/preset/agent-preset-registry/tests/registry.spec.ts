@@ -4,10 +4,17 @@ import { assembleContextFor } from '@deepseek-ai/dsh-agent'
 import { entryListProblem } from '../src/index.ts'
 import { currentKey, harness, declare, contribution, agentOn, liveRegistries, plugin } from './harness.ts'
 import { omitsGeneratedPage } from '../../../settings/settings/tests/live-config.ts'
+import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
+import Group from '@deepseek-ai/cordis-plugin-group'
+import LlmRuntime from '@deepseek-ai/dsh-llm'
+import SessionStore from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import ToolRuntime from '@deepseek-ai/dsh-tools'
+import AgentRegistry from '@deepseek-ai/dsh-agent'
+import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import AgentPresets from '../src/index.ts'
-import type { Context } from '@deepseek-ai/cordis'
 
 const contexts: Context[] = []
 afterEach(async () => { for (const ctx of contexts.splice(0)) await ctx.fiber.dispose() })
@@ -410,4 +417,133 @@ it('reports every process-global service published by a preset', async () => {
   } }
   await declare(ctx, { id: 'leaks', plugins: [{ name: 'cordis:leaks' }] })
   expect((await ctx.agentPresets.resolve('leaks')).broken).toContain('presetAlpha, presetZulu')
+})
+
+describe('lazy preset activation', () => {
+  async function lazySetup(config: { lazyActivation?: boolean; eagerPresets?: string[] } = {}): Promise<Context> {
+    const ctx = new Context()
+    contexts.push(ctx)
+    ctx.baseUrl = new URL('./fixtures/', import.meta.url).href
+    await ctx.plugin(Loader)
+    ctx.loader.builtins.group = Group
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SystemPrompt, { personaPrefix: '' })
+    await ctx.plugin(ToolRuntime)
+    await ctx.plugin(AgentRegistry)
+    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.plugin(AgentPresets, {
+      default: 'standard',
+      lazyActivation: config.lazyActivation ?? true,
+      eagerPresets: config.eagerPresets ?? ['standard'],
+    })
+    return ctx
+  }
+
+  it('activates only eagerPresets on declare() and leaves list(), resolve(), and compositionInventory() non-activating', async () => {
+    const ctx = await lazySetup({ lazyActivation: true, eagerPresets: ['standard'] })
+    let minimalApplied = 0
+    let ptcApplied = 0
+    ctx.loader.builtins.lazyMinimal = { apply() { minimalApplied += 1 } }
+    ctx.loader.builtins.lazyPtc = { apply() { ptcApplied += 1 } }
+
+    await declare(ctx, { ...contribution('standard'), name: 'Standard', order: 1 })
+    await declare(ctx, { id: 'minimal', name: 'Minimal', order: 2, plugins: [{ id: 'min-row', name: 'cordis:lazyMinimal' }] })
+    await declare(ctx, { id: 'ptc', name: 'PTC', order: 3, plugins: [{ id: 'ptc-row', name: 'cordis:lazyPtc' }] })
+
+    expect(ctx.agentPresets.inspectCompositions().map(row => row.id)).toEqual(['standard'])
+    expect(minimalApplied).toBe(0)
+    expect(ptcApplied).toBe(0)
+
+    const listed = await ctx.agentPresets.list()
+    expect(listed.map(row => row.id)).toEqual(['standard', 'minimal', 'ptc'])
+    expect(await ctx.agentPresets.resolve('minimal')).toEqual({ id: 'minimal' })
+    const roster = await ctx.agentPresets.remoteExportList()
+    expect(roster.presets.find(row => row.id === 'standard')?.isDefault).toBe(true)
+    const inventory = await ctx.agentPresets.compositionInventory()
+    expect(inventory.find(row => row.id === 'minimal')).toMatchObject({
+      id: 'minimal',
+      name: 'Minimal',
+      rows: [{ entryId: 'min-row', moduleName: 'cordis:lazyMinimal', enabled: true }],
+    })
+    expect(minimalApplied).toBe(0)
+    expect(ptcApplied).toBe(0)
+    expect(ctx.agentPresets.inspectCompositions().map(row => row.id)).toEqual(['standard'])
+  })
+
+  it('deduplicates concurrent mount() and acquireScope() calls through single-flight activation and disposes cleanly', async () => {
+    const ctx = await lazySetup({ lazyActivation: true, eagerPresets: ['standard'] })
+    let applyCount = 0
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    let entered!: () => void
+    const started = new Promise<void>((resolve) => { entered = resolve })
+    ctx.loader.builtins.slowLazy = {
+      async apply() {
+        applyCount += 1
+        entered()
+        await gate
+      },
+    }
+
+    const unregister = await declare(ctx, { id: 'minimal', plugins: [{ id: 'slow-row', name: 'cordis:slowLazy' }] })
+    expect(applyCount).toBe(0)
+
+    const scopeA = createScope(ctx, {})
+    const scopeB = createScope(ctx, {})
+    const pMountA = ctx.agentPresets.mount(scopeA.ctx, 'minimal')
+    await started
+    const pMountB = ctx.agentPresets.mount(scopeB.ctx, 'minimal')
+    const pLease = ctx.agentPresets.acquireScope('minimal')
+    expect(applyCount).toBe(1)
+
+    release()
+    const [resA, resB, lease] = await Promise.all([pMountA, pMountB, pLease])
+    expect(applyCount).toBe(1)
+    expect(resA).toEqual({ id: 'minimal' })
+    expect(resB).toEqual({ id: 'minimal' })
+    expect(ctx.agentPresets.inspectCompositions().map(row => row.id)).toEqual(['minimal'])
+
+    await unregister.dispose()
+    expect(ctx.agentPresets.inspectCompositions()).toHaveLength(1)
+    await scopeA.dispose()
+    await scopeB.dispose()
+    expect(ctx.agentPresets.inspectCompositions()).toHaveLength(1)
+    await lease[Symbol.asyncDispose]()
+    expect(ctx.agentPresets.inspectCompositions()).toEqual([])
+  })
+
+  it('supports eagerPresets: [] with zero preset activations at boot and activates standard on first mount()', async () => {
+    const ctx = await lazySetup({ lazyActivation: true, eagerPresets: [] })
+    await declare(ctx, { ...contribution('standard'), name: 'Standard', order: 1 })
+    await declare(ctx, { ...contribution('minimal'), name: 'Minimal', order: 2 })
+
+    expect(ctx.agentPresets.inspectCompositions()).toEqual([])
+    expect((await ctx.agentPresets.list()).map(row => row.id)).toEqual(['standard', 'minimal'])
+    expect(await ctx.agentPresets.resolve()).toEqual({ id: 'standard' })
+    expect(ctx.agentPresets.inspectCompositions()).toEqual([])
+
+    const agent = await agentOn(ctx, 'first-session')
+    expect(ctx.agentPresets.composedPreset(agent.ctx)).toBe('standard')
+    expect(ctx.agentPresets.inspectCompositions().map(row => row.id)).toEqual(['standard'])
+    expect(ctx.tools.schemas(agent).map(row => row.name)).toEqual(['standard'])
+  })
+
+  it('activates on select() and surfaces deferred activation failure on mount()', async () => {
+    const ctx = await lazySetup({ lazyActivation: true, eagerPresets: ['standard'] })
+    await declare(ctx, contribution('standard'))
+    await declare(ctx, contribution('minimal'))
+    await declare(ctx, { id: 'broken-lazy', plugins: [{ name: 'missing-lazy-plugin-for-test' }] })
+
+    expect(ctx.agentPresets.inspectCompositions().map(row => row.id)).toEqual(['standard'])
+    expect(await ctx.agentPresets.resolve('broken-lazy')).toEqual({ id: 'broken-lazy' })
+
+    const agent = await agentOn(ctx, 'lazy-select')
+    expect(await ctx.agentPresets.select(agent, 'minimal')).toBe('minimal')
+    expect(ctx.agentPresets.inspectCompositions().map(row => row.id).sort()).toEqual(['minimal', 'standard'])
+
+    await expect(ctx.agentPresets.mount(createScope(ctx, {}).ctx, 'broken-lazy')).rejects.toThrow()
+    expect((await ctx.agentPresets.resolve('broken-lazy')).broken).toEqual(expect.any(String))
+  })
 })

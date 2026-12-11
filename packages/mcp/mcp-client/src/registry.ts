@@ -104,7 +104,7 @@ export function sanitizeMcpError(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error)
   const compact = raw.replace(/\s+/gu, ' ').trim()
   const redacted = compact
-    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}/giu, '$1 [REDACTED]')
+    .replace(/\b(Bearer|Basic)\s+[a-z0-9._~+/=-]{4,}/giu, '$1 [REDACTED]')
     .replace(/(authorization\s*[:=]\s*)([^\s,;]+)/giu, '$1[REDACTED]')
     .replace(/([?&](?:api[_-]?key|access[_-]?token|token|secret|password|auth)=)([^&\s]+)/giu, '$1[REDACTED]')
     .replace(/(\b(?:API_KEY|ACCESS_TOKEN|SECRET|PASSWORD|TOKEN)\s*=\s*)([^\s,;]+)/giu, '$1[REDACTED]')

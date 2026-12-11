@@ -134,14 +134,22 @@ function attachmentExtension(name: string): string {
   return suffix.toLowerCase()
 }
 
-/** Exact graph file and revision authorized by the owner's draft. */
+/** Exact graph file and revision authorized by the owner's draft, plus same-turn linked child graphs. */
 export interface PreparedGraphEdit {
   readonly path: string
   readonly workspaceId: string
   readonly sha256: string
+  readonly linkedFiles?: ReadonlyMap<string, string>
 }
 
-type EditTicket = { path: string; readonly workspaceId: string; sha256: string; readonly expires: number; turn?: number }
+type EditTicket = {
+  path: string
+  readonly workspaceId: string
+  sha256: string
+  readonly linkedFiles: Map<string, string>
+  readonly expires: number
+  turn?: number
+}
 const editMarker = /\[\[avenlo-graph-edit:([a-f0-9-]{36})\]\]/gu
 
 /** 用户图工作台与逻辑模型之间的选区及文件同步通道；不写 Session、不读其他插件状态。 */
@@ -298,7 +306,13 @@ export class GraphUiRemote extends TypertRemoteService {
       const oldest = tickets.keys().next().value
       if (oldest !== undefined) tickets.delete(oldest)
     }
-    tickets.set(ticketId, { path: observed.filePath, workspaceId, sha256: observed.sha256, expires: Date.now() + 24 * 60 * 60 * 1000 })
+    tickets.set(ticketId, {
+      path: observed.filePath,
+      workspaceId,
+      sha256: observed.sha256,
+      linkedFiles: new Map(),
+      expires: Date.now() + 24 * 60 * 60 * 1000,
+    })
     return ticketId
   }
 
@@ -322,10 +336,49 @@ export class GraphUiRemote extends TypertRemoteService {
     const now = Date.now()
     let updated = 0
     for (const ticket of tickets.values()) {
-      if (ticket.expires > now && ticket.path === filePath && ticket.sha256 === expectedOldSha256) {
+      if (ticket.expires <= now) continue
+      if (ticket.path === filePath && ticket.sha256 === expectedOldSha256) {
         ticket.sha256 = nextSha256
         updated += 1
+      } else if (ticket.linkedFiles.get(filePath) === expectedOldSha256) {
+        ticket.linkedFiles.set(filePath, nextSha256)
+        updated += 1
       }
+    }
+    return updated
+  }
+
+  /**
+   * Record or advance a linked child graph revision on any active edit ticket bound to `parentFilePath`
+   * (either as the primary ticket path or as an already-linked ancestor graph in the same turn).
+   * @param session - Root session owning the edit tickets.
+   * @param parentFilePath - Normalized workspace-relative path of the parent graph.
+   * @param childFilePath - Normalized workspace-relative path of the linked child graph.
+   * @param nextChildSha256 - Committed SHA-256 of the linked child graph.
+   * @param expectedOldChildSha256 - Previous child SHA-256 when updating an existing linked child.
+   * @returns Number of active edit tickets updated.
+   */
+  recordLinkedWrite(
+    session: Agent['session'],
+    parentFilePath: string,
+    childFilePath: string,
+    nextChildSha256: string,
+    expectedOldChildSha256?: string,
+  ): number {
+    const tickets = this.editTickets.get(session)
+    if (tickets === undefined) return 0
+    const now = Date.now()
+    let updated = 0
+    for (const ticket of tickets.values()) {
+      if (ticket.expires <= now) continue
+      const parentAuthorized = ticket.path === parentFilePath || ticket.linkedFiles.has(parentFilePath)
+      if (!parentAuthorized || ticket.path === childFilePath) continue
+      const trackedSha = ticket.linkedFiles.get(childFilePath)
+      if (trackedSha !== undefined && expectedOldChildSha256 !== undefined && trackedSha !== expectedOldChildSha256) {
+        continue
+      }
+      ticket.linkedFiles.set(childFilePath, nextChildSha256)
+      updated += 1
     }
     return updated
   }
@@ -351,9 +404,14 @@ export class GraphUiRemote extends TypertRemoteService {
     const now = Date.now()
     let updated = 0
     for (const ticket of tickets.values()) {
-      if (ticket.expires > now && ticket.path === oldFilePath && ticket.sha256 === expectedOldSha256) {
+      if (ticket.expires <= now) continue
+      if (ticket.path === oldFilePath && ticket.sha256 === expectedOldSha256) {
         ticket.path = newFilePath
         ticket.sha256 = nextSha256
+        updated += 1
+      } else if (ticket.linkedFiles.get(oldFilePath) === expectedOldSha256) {
+        ticket.linkedFiles.delete(oldFilePath)
+        ticket.linkedFiles.set(newFilePath, nextSha256)
         updated += 1
       }
     }
@@ -563,6 +621,7 @@ export class GraphUiRemote extends TypertRemoteService {
         await writeFileAtomic(probedExisting.childAbs, nextChildText, { mode: 0o644 })
         const nextChildSha = hashBytes(Buffer.from(nextChildText, 'utf8'))
         this.advanceEditTicketHash(rootAgent.session, probedExisting.childRel, oldChildSha, nextChildSha)
+        this.recordLinkedWrite(rootAgent.session, parentRel, probedExisting.childRel, nextChildSha, oldChildSha)
         return {
           parent: { filePath: parentRel, text: parentRawText, sha256: parentSha, workspaceId: scope.id },
           child: { filePath: probedExisting.childRel, text: nextChildText, sha256: nextChildSha, workspaceId: scope.id },
@@ -647,6 +706,7 @@ export class GraphUiRemote extends TypertRemoteService {
       const parentSha = hashBytes(Buffer.from(nextParentText, 'utf8'))
       const childSha = hashBytes(Buffer.from(childText, 'utf8'))
       this.advanceEditTicketHash(rootAgent.session, parentRel, oldParentHash, parentSha)
+      this.recordLinkedWrite(rootAgent.session, parentRel, normalizedChildRel, childSha)
       return {
         parent: { filePath: parentRel, text: nextParentText, sha256: parentSha, workspaceId: scope.id },
         child: { filePath: normalizedChildRel, text: childText, sha256: childSha, workspaceId: scope.id },
@@ -686,7 +746,12 @@ export class GraphUiRemote extends TypertRemoteService {
         if (found.size !== 1 || ticket === undefined || ticket.expires <= Date.now()
           || (ticket.turn !== undefined && ticket.turn !== event.data.turn)) throw new Error('graph: 原图修改凭据已失效，请从原图重新发起修改。')
         ticket.turn = event.data.turn
-        return ticket
+        return {
+          path: ticket.path,
+          workspaceId: ticket.workspaceId,
+          sha256: ticket.sha256,
+          linkedFiles: new Map(ticket.linkedFiles),
+        }
       }
       if (event.type !== 'user/message') continue
       if (event.data.source.kind === 'user') {

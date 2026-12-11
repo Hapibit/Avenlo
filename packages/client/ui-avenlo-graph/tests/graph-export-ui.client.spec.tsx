@@ -215,16 +215,9 @@ describe('GraphCanvas offline Export menu UI', () => {
     const revokeObjectURL = vi.fn()
     vi.stubGlobal('URL', Object.assign(URL, { createObjectURL, revokeObjectURL }))
 
-    const origCreateElement = document.createElement.bind(document)
-    vi.spyOn(document, 'createElement').mockImplementation(((tagName: string, options?: ElementCreationOptions) => {
-      const element = origCreateElement(tagName, options)
-      if (tagName.toLowerCase() === 'a') {
-        vi.spyOn(element as HTMLAnchorElement, 'click').mockImplementation(() => {
-          downloads.push((element as HTMLAnchorElement).download)
-        })
-      }
-      return element
-    }) as typeof document.createElement)
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      downloads.push(this.download)
+    })
 
     const sid = 'export-download-actions'
     const store = getGraphSessionStore(sid, en.fileName)
@@ -291,5 +284,38 @@ describe('GraphCanvas offline Export menu UI', () => {
       .find(button => button.textContent === zh.exportCopyMarkdown)
     await act(async () => { copyMdBtn?.click() })
     expect(container.querySelector('[role="status"]')?.textContent).toBe(zh.exportCopyFailed)
+  })
+
+  it('handles missing or rejecting navigator.clipboard safely when copying node text from the node menu', async () => {
+    const sid = 'node-copy-clipboard-guard'
+    const store = getGraphSessionStore(sid, zh.fileName)
+    store.loadSynchronizedText(JSON.stringify(sampleGraph), 'auth.graph.json')
+    renderCanvas(sid)
+
+    const nodeEl = container.querySelector<HTMLElement>('[data-id="f-core"]')
+    expect(nodeEl).not.toBeNull()
+
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined })
+    act(() => {
+      nodeEl?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 120, clientY: 140 }))
+    })
+    const copyBtnMissing = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button'))
+      .find(button => button.textContent?.includes(zh.copyText))
+    expect(copyBtnMissing).toBeDefined()
+    expect(() => { act(() => { copyBtnMissing?.click() }) }).not.toThrow()
+
+    const writeText = vi.fn(() => Promise.reject(new Error('Clipboard denied')))
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+    act(() => {
+      nodeEl?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 120, clientY: 140 }))
+    })
+    const copyBtnReject = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button'))
+      .find(button => button.textContent?.includes(zh.copyText))
+    expect(copyBtnReject).toBeDefined()
+    await act(async () => {
+      copyBtnReject?.click()
+      await Promise.resolve()
+    })
+    expect(writeText).toHaveBeenCalledTimes(1)
   })
 })

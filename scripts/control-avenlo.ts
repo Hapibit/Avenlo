@@ -17,15 +17,21 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import type { ToolDeferralSavingsReport } from '../packages/avenlo/explain/src/tool-deferral.ts'
 import {
-  measureToolDeferralSavings,
-  type ToolDeferralSavingsReport,
-} from '../packages/avenlo/explain/src/tool-deferral.ts'
-import {
-  buildRepresentativeAvenloCatalog,
+  measureRealMountedToolOverhead,
   runAvenloOfflineEval,
   type AvenloOfflineEvalReport,
+  type RealMountedToolOverheadReport,
 } from './eval-avenlo-harness.ts'
+import {
+  runCompactionProbes,
+  type CompactionProbesReport,
+} from './eval-compaction-probes.ts'
+import {
+  runMemorySotaEvaluation,
+  type MemorySotaEvalReport,
+} from './eval-memory-sota.ts'
 import {
   findUnknownCastViolations,
   findWorkaroundCommentViolations,
@@ -97,6 +103,7 @@ export interface OverheadReport {
   readonly ok: boolean
   readonly minSavedPercent: number
   readonly savings: ToolDeferralSavingsReport
+  readonly presets: RealMountedToolOverheadReport
   readonly nextCommand?: string
 }
 
@@ -295,7 +302,7 @@ export function renderHelp(subcommand?: ControlSubcommand): string {
       '  pnpm exec tsx scripts/control-avenlo.ts <subcommand> [options]',
       '',
       'Subcommands:',
-      '  doctor       Run health checks: Node runtime, Avenlo invariants, 24-task eval, and repo gates',
+      '  doctor       Run health checks: Node runtime, invariants, 24-task eval, compaction/memory probes, and gates',
       '  eval         Run the 24-task offline trace harness (optional --out <dir>)',
       '  overhead     Measure Turn-1 tool schema bytes/tokens (eager vs deferred)',
       '  gates        Run curated repository verification gates (--scope avenlo|docs|full)',
@@ -327,10 +334,11 @@ export function renderHelp(subcommand?: ControlSubcommand): string {
         'Usage: pnpm run control-avenlo -- doctor [--quick] [--json]',
         '',
         'Checks Node version (>=22.19), Avenlo AST/wiring invariants, 24-task offline eval,',
-        'Turn-1 schema overhead (>=65% savings), and repository verification gates.',
+        'real mounted Turn-1 schema overhead (>=90% savings), compaction probes, memory SOTA',
+        'evaluation, working-tree diff-audit, and repository verification gates.',
         '',
         'Options:',
-        '  --quick   Skip slower full-corpus Markdown/doc gates; keep invariants + 24-task eval + diff-audit',
+        '  --quick   Skip slower full-corpus Markdown/doc gates; keep invariants + offline eval + compaction/memory probes + diff-audit',
         '  --json    Output structured JSON report',
       ].join('\n')
     case 'eval':
@@ -347,8 +355,9 @@ export function renderHelp(subcommand?: ControlSubcommand): string {
       return [
         'Usage: pnpm run control-avenlo -- overhead [--json]',
         '',
-        'Measures Turn-1 tool schema bytes and estimated tokens comparing eager vs deferred catalogs.',
-        'Fails with exit code 1 if Turn-1 byte savings fall below 65%.',
+        'Measures real mounted Turn-1 `ctx.tools.schemas(agent)` bytes and estimated tokens',
+        'across booted `standard` and `super-agent` preset registries (deferral disabled vs enabled).',
+        'Fails with exit code 1 if Turn-1 byte savings fall below 90% on either preset.',
       ].join('\n')
     case 'gates':
       return [
@@ -542,17 +551,24 @@ export function runGatesCommand(
 }
 
 /**
- * Measure live Turn-1 tool schema overhead using the representative Avenlo 40-tool catalog.
+ * Measure live Turn-1 tool schema overhead against booted `standard` and `super-agent`
+ * preset registries via real `ctx.tools.schemas(agent)` snapshots.
  */
-export function runOverheadCommand(minSavedPercent: number = 65): OverheadReport {
-  const savings = measureToolDeferralSavings(buildRepresentativeAvenloCatalog())
-  const ok = savings.savedPercent >= minSavedPercent
+export async function runOverheadCommand(
+  minSavedPercent: number = 90,
+  dshRoot: string = DEFAULT_DSH_ROOT,
+): Promise<OverheadReport> {
+  const presets = await measureRealMountedToolOverhead({ dshRoot })
+  const savings = presets.standard.savings
+  const ok = presets.standard.savings.savedPercent >= minSavedPercent
+    && presets['super-agent'].savings.savedPercent >= minSavedPercent
   return {
     command: 'overhead',
     ok,
     minSavedPercent,
     savings,
-    ...(ok ? {} : { nextCommand: 'pnpm exec vitest run packages/avenlo/explain/tests/tool-deferral.spec.ts' }),
+    presets,
+    ...(ok ? {} : { nextCommand: 'pnpm exec vitest run packages/avenlo/explain/tests/real-preset-deferral.spec.ts' }),
   }
 }
 
@@ -565,9 +581,20 @@ function isProtectedChange(relPosix: string, status: string): boolean {
   return false
 }
 
-function isAvenloSourceFile(relPosix: string): boolean {
-  return /^packages\/avenlo\/[^/]+\/src\/.+\.ts$/.test(relPosix)
-    || /^packages\/client\/ui-avenlo-[^/]+\/src\/.+\.tsx?$/.test(relPosix)
+const AVENLO_SOURCE_EXT_RE = /\.(?:[cm]?[jt]s|[jt]sx)$/
+
+/**
+ * Determine whether a repository-relative POSIX path is an Avenlo-governed source or test file
+ * subject to workaround-comment and unknown-cast checks.
+ */
+export function isAvenloSourceFile(relPosix: string): boolean {
+  if (!AVENLO_SOURCE_EXT_RE.test(relPosix) || relPosix.endsWith('.d.ts')) return false
+  if (/(?:^|\/)(?:lib|node_modules)\//.test(relPosix)) return false
+  return /^packages\/avenlo\/[^/]+\/(?:src|tests)\/.+$/.test(relPosix)
+    || /^packages\/client\/ui-avenlo-[^/]+\/(?:src|tests)\/.+$/.test(relPosix)
+    || /^packages\/compaction\/.+$/.test(relPosix)
+    || /^packages\/guard\/.+$/.test(relPosix)
+    || /^scripts\/.+$/.test(relPosix)
 }
 
 /**
@@ -583,11 +610,14 @@ export function auditChangedFiles(
     const status = typeof rawEntry === 'string' ? ' M' : rawEntry.status
     const file = normalizePosix(rawFile)
     if (isProtectedChange(file, status)) {
+      const isUntracked = status === '??'
       issues.push({
         category: 'protected-zone',
         file,
-        detail: `Protected path "${file}" was modified (${status.trim()}) in working tree.`,
-        nextCommand: `git checkout -- "${file}"`,
+        detail: isUntracked
+          ? `Protected path "${file}" was added (??) in working tree.`
+          : `Protected path "${file}" was modified (${status.trim()}) in working tree.`,
+        nextCommand: isUntracked ? `git clean -fd -- "${file}"` : `git checkout -- "${file}"`,
       })
       continue
     }
@@ -631,6 +661,46 @@ export function resolveAuditGitRoot(dshRoot: string): { readonly gitRoot: string
 }
 
 /**
+ * Parse NUL-delimited `git -c core.quotePath=false status --porcelain=v1 -z` stdout
+ * without corrupting non-ASCII paths, spaces, or rename/copy pairs.
+ */
+export function parseGitStatusPorcelainZ(stdout: string, dshPrefix: string = ''): ChangedFileEntry[] {
+  const entries: ChangedFileEntry[] = []
+  const tokens = stdout.split('\0')
+  const pushScoped = (status: string, rawPath: string): void => {
+    const finalPath = normalizePosix(rawPath)
+    if (finalPath.length === 0) return
+    if (dshPrefix.length > 0) {
+      if (!finalPath.startsWith(dshPrefix)) return
+      entries.push({ status, path: finalPath.slice(dshPrefix.length) })
+    } else {
+      entries.push({ status, path: finalPath })
+    }
+  }
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i] ?? ''
+    if (token.length < 4) continue
+    const status = token.slice(0, 2)
+    const rawPath = token.slice(3)
+    const isRenameOrCopy = status[0] === 'R' || status[0] === 'C' || status[1] === 'R' || status[1] === 'C'
+    if (isRenameOrCopy) {
+      const origRawPath = tokens[i + 1] ?? ''
+      i += 1
+      const origNorm = normalizePosix(origRawPath)
+      const origRel = dshPrefix.length > 0
+        ? (origNorm.startsWith(dshPrefix) ? origNorm.slice(dshPrefix.length) : '')
+        : origNorm
+      if (origRel.length > 0 && isProtectedChange(origRel, ' D')) {
+        entries.push({ status: ' D', path: origRel })
+      }
+    }
+    pushScoped(status, rawPath)
+  }
+  return entries
+}
+
+/**
  * Audit the live git working tree (preferring the owning outer Avenlo repo only when it tracks
  * `dsh/package.json`) for protected-zone edits, whitespace errors, and banned markers in changed
  * Avenlo source files. Fails closed if `git status` exits non-zero.
@@ -638,12 +708,16 @@ export function resolveAuditGitRoot(dshRoot: string): { readonly gitRoot: string
 export function runDiffAuditCommand(dshRoot: string = DEFAULT_DSH_ROOT): DiffAuditReport {
   const issues: DiffAuditIssue[] = []
   const { gitRoot, dshPrefix } = resolveAuditGitRoot(dshRoot)
-  const statusProc = spawnSync('git', ['status', '--porcelain=v1', '-uall'], {
-    cwd: gitRoot,
-    encoding: 'utf8',
-    windowsHide: true,
-    timeout: 30_000,
-  })
+  const statusProc = spawnSync(
+    'git',
+    ['-c', 'core.quotePath=false', 'status', '--porcelain=v1', '-uall', '-z'],
+    {
+      cwd: gitRoot,
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 30_000,
+    },
+  )
   const changedEntries: ChangedFileEntry[] = []
   if (statusProc.status !== 0) {
     const firstNonEmpty = `${statusProc.stdout || ''}\n${statusProc.stderr || ''}`
@@ -659,24 +733,12 @@ export function runDiffAuditCommand(dshRoot: string = DEFAULT_DSH_ROOT): DiffAud
       nextCommand: 'git status --short',
     })
   } else {
-    for (const rawLine of (statusProc.stdout || '').split(/\r?\n/)) {
-      if (rawLine.length < 4) continue
-      const status = rawLine.slice(0, 2)
-      const pathPart = rawLine.slice(3).trim()
-      const finalPath = normalizePosix(
-        pathPart.includes(' -> ') ? (pathPart.split(' -> ').at(-1) ?? pathPart) : pathPart,
-      )
-      if (finalPath.length === 0) continue
-      if (dshPrefix.length > 0) {
-        if (!finalPath.startsWith(dshPrefix)) continue
-        changedEntries.push({ status, path: finalPath.slice(dshPrefix.length) })
-      } else {
-        changedEntries.push({ status, path: finalPath })
-      }
-    }
+    changedEntries.push(...parseGitStatusPorcelainZ(statusProc.stdout || '', dshPrefix))
   }
 
-  const diffCheckArgs = dshPrefix.length > 0 ? ['diff', '--check', '--', 'dsh'] : ['diff', '--check']
+  const diffCheckArgs = dshPrefix.length > 0
+    ? ['-c', 'core.quotePath=false', 'diff', '--check', '--', 'dsh']
+    : ['-c', 'core.quotePath=false', 'diff', '--check']
   const diffCheckProc = spawnSync('git', diffCheckArgs, {
     cwd: gitRoot,
     encoding: 'utf8',
@@ -808,9 +870,10 @@ function summarizeInvariantViolations(violations: readonly AvenloInvariantViolat
  * Run unified Avenlo health check (`doctor`).
  */
 export async function runDoctorCommand(
-  options: { readonly quick?: boolean; readonly dshRoot?: string } = {},
+  options: { readonly quick?: boolean; readonly dshRoot?: string; readonly diffAuditRoot?: string } = {},
 ): Promise<DoctorReport> {
   const dshRoot = options.dshRoot ?? DEFAULT_DSH_ROOT
+  const diffAuditRoot = options.diffAuditRoot ?? dshRoot
   const quick = options.quick === true
   const checks: ControlCheckOutcome[] = []
 
@@ -852,17 +915,19 @@ export async function runDoctorCommand(
     })
   }
 
-  // 3. 24-task offline trace eval + Turn-1 schema savings
+  // 3. 24-task offline trace eval + real mounted Turn-1 schema savings
   const evalStart = performance.now()
   try {
-    const evalReport: AvenloOfflineEvalReport = await runAvenloOfflineEval()
-    const ok = evalReport.failedTasks === 0 && evalReport.overheadSavings.savedPercent >= 65
+    const evalReport: AvenloOfflineEvalReport = await runAvenloOfflineEval({ dshRoot })
+    const stdSaved = evalReport.presetOverheads.standard.savings.savedPercent
+    const superSaved = evalReport.presetOverheads['super-agent'].savings.savedPercent
+    const ok = evalReport.failedTasks === 0 && stdSaved >= 90 && superSaved >= 90
     checks.push({
       id: 'offline-eval-24',
       label: '24-task offline trace harness & Turn-1 schema deferral',
       passed: ok,
       durationMs: Number((performance.now() - evalStart).toFixed(1)),
-      detail: `${String(evalReport.passedTasks)}/${String(evalReport.totalTasks)} passed (${String(evalReport.passRatePercent)}%), Turn-1 saved ${String(evalReport.overheadSavings.savedPercent)}%`,
+      detail: `${String(evalReport.passedTasks)}/${String(evalReport.totalTasks)} passed (${String(evalReport.passRatePercent)}%), Turn-1 saved standard=${String(stdSaved)}% / super-agent=${String(superSaved)}%`,
       ...(ok ? {} : { nextCommand: 'pnpm run control-avenlo -- eval --json' }),
     })
   } catch (error: unknown) {
@@ -876,9 +941,65 @@ export async function runDoctorCommand(
     })
   }
 
-  // 4. Working tree diff-audit
+  // 4. Deterministic compaction fidelity & context-economics probes (0-LLM offline)
+  const compactionStart = performance.now()
+  try {
+    const compactionReport: CompactionProbesReport = await runCompactionProbes()
+    const ok = compactionReport.passed && compactionReport.llmCallCount === 0
+    const failedProbes = compactionReport.probes.filter(p => !p.passed).map(p => p.id)
+    checks.push({
+      id: 'compaction-probes',
+      label: 'Compaction fidelity & context-economics probes',
+      passed: ok,
+      durationMs: Number((performance.now() - compactionStart).toFixed(1)),
+      detail: ok
+        ? `${String(compactionReport.passedProbes)}/${String(compactionReport.totalProbes)} passed (llmCalls=${String(compactionReport.llmCallCount)})`
+        : `${String(compactionReport.passedProbes)}/${String(compactionReport.totalProbes)} passed (llmCalls=${String(compactionReport.llmCallCount)}); failed: ${failedProbes.join(', ') || 'llmCallCount>0'}`,
+      ...(ok ? {} : { nextCommand: 'pnpm exec tsx scripts/eval-compaction-probes.ts --json' }),
+    })
+  } catch (error: unknown) {
+    checks.push({
+      id: 'compaction-probes',
+      label: 'Compaction fidelity & context-economics probes',
+      passed: false,
+      durationMs: Number((performance.now() - compactionStart).toFixed(1)),
+      detail: error instanceof Error ? error.message : String(error),
+      nextCommand: 'pnpm exec tsx scripts/eval-compaction-probes.ts --json',
+    })
+  }
+
+  // 5. Memory SOTA adversarial offline evaluation (0-LLM, 0-network)
+  const memoryStart = performance.now()
+  try {
+    const memoryReport: MemorySotaEvalReport = await runMemorySotaEvaluation()
+    const ok = memoryReport.passed
+      && memoryReport.llmCallCount === 0
+      && memoryReport.networkCallCount === 0
+    const failedScenarios = memoryReport.scenarios.filter(s => !s.passed).map(s => s.id)
+    checks.push({
+      id: 'memory-sota',
+      label: 'Memory SOTA offline adversarial evaluation',
+      passed: ok,
+      durationMs: Number((performance.now() - memoryStart).toFixed(1)),
+      detail: ok
+        ? `${String(memoryReport.passedScenarios)}/${String(memoryReport.totalScenarios)} passed (llmCalls=${String(memoryReport.llmCallCount)}, networkCalls=${String(memoryReport.networkCallCount)}, s5P95=${String(memoryReport.metrics.s5.recallP95Ms)}ms)`
+        : `${String(memoryReport.passedScenarios)}/${String(memoryReport.totalScenarios)} passed (llmCalls=${String(memoryReport.llmCallCount)}, networkCalls=${String(memoryReport.networkCallCount)}); failed: ${failedScenarios.join(', ') || 'budget violation'}`,
+      ...(ok ? {} : { nextCommand: 'pnpm exec tsx scripts/eval-memory-sota.ts --json' }),
+    })
+  } catch (error: unknown) {
+    checks.push({
+      id: 'memory-sota',
+      label: 'Memory SOTA offline adversarial evaluation',
+      passed: false,
+      durationMs: Number((performance.now() - memoryStart).toFixed(1)),
+      detail: error instanceof Error ? error.message : String(error),
+      nextCommand: 'pnpm exec tsx scripts/eval-memory-sota.ts --json',
+    })
+  }
+
+  // 6. Working tree diff-audit
   const diffStart = performance.now()
-  const diffAudit = runDiffAuditCommand(dshRoot)
+  const diffAudit = runDiffAuditCommand(diffAuditRoot)
   checks.push({
     id: 'diff-audit',
     label: 'Protected-zone & working-tree diff audit',
@@ -890,7 +1011,7 @@ export async function runDoctorCommand(
     ...(diffAudit.ok ? {} : { nextCommand: 'pnpm run control-avenlo -- diff-audit --json' }),
   })
 
-  // 5. Full repository verification gates (skipped in --quick mode)
+  // 7. Full repository verification gates (skipped in --quick mode)
   if (!quick) {
     const fullGates = runGatesCommand('full', dshRoot)
     for (const gate of fullGates.gates) {
@@ -923,8 +1044,13 @@ function renderHumanSummary(
   if ('totalTasks' in report) {
     const lines = [
       `control-avenlo eval: ${String(report.passedTasks)}/${String(report.totalTasks)} passed (${String(report.passRatePercent)}%) in ${String(report.totalDurationMs)}ms`,
-      `  Turn-1 schema tax: ${String(report.overheadSavings.fullSchemaBytes)} B (~${String(report.overheadSavings.estimatedFullTokens)} tok) -> ${String(report.overheadSavings.deferredTurn1SchemaBytes)} B (~${String(report.overheadSavings.estimatedDeferredTurn1Tokens)} tok), saved ${String(report.overheadSavings.savedPercent)}%`,
     ]
+    for (const preset of ['standard', 'super-agent'] as const) {
+      const s = report.presetOverheads[preset].savings
+      lines.push(
+        `  Turn-1 schema tax [${preset}]: ${String(s.fullSchemaBytes)} B (~${String(s.estimatedFullTokens)} tok) -> ${String(s.deferredTurn1SchemaBytes)} B (~${String(s.estimatedDeferredTurn1Tokens)} tok), saved ${String(s.savedPercent)}%`,
+      )
+    }
     for (const [domain, stats] of Object.entries(report.byDomain)) {
       lines.push(`  [${domain}] ${String(stats.passed)}/${String(stats.total)}`)
     }
@@ -950,11 +1076,15 @@ function renderHumanSummary(
     case 'overhead': {
       const s = report.savings
       const lines = [
-        `control-avenlo overhead: ${report.ok ? 'PASS' : 'FAIL'} (saved ${String(s.savedPercent)}%, floor ${String(report.minSavedPercent)}%)`,
-        `  Catalog: ${String(s.totalTools)} tools (${String(s.eagerTools)} eager, ${String(s.deferredTools)} deferred)`,
-        `  Bytes: ${String(s.fullSchemaBytes)} B -> ${String(s.deferredTurn1SchemaBytes)} B`,
-        `  Est. tokens: ~${String(s.estimatedFullTokens)} -> ~${String(s.estimatedDeferredTurn1Tokens)}`,
+        `control-avenlo overhead: ${report.ok ? 'PASS' : 'FAIL'} (standard=${String(s.savedPercent)}%, super-agent=${String(report.presets['super-agent'].savings.savedPercent)}%, floor ${String(report.minSavedPercent)}%)`,
       ]
+      for (const preset of ['standard', 'super-agent'] as const) {
+        const entry = report.presets[preset]
+        const ps = entry.savings
+        lines.push(
+          `  [${preset}] ${String(ps.totalTools)} mounted -> Turn-1 ${String(entry.turn1ToolNames.length)} visible (${String(ps.deferredTools)} deferred), ${String(ps.fullSchemaBytes)} B -> ${String(ps.deferredTurn1SchemaBytes)} B (~${String(ps.estimatedFullTokens)} -> ~${String(ps.estimatedDeferredTurn1Tokens)} tok), saved ${String(ps.savedPercent)}%`,
+        )
+      }
       if (report.nextCommand !== undefined) lines.push(`  next: ${report.nextCommand}`)
       return lines.join('\n')
     }
@@ -1021,12 +1151,12 @@ export async function runControlCli(
     }
     case 'eval': {
       const outDir = parsed.outDir === undefined ? undefined : resolve(dshRoot, parsed.outDir)
-      const report = await runAvenloOfflineEval(outDir === undefined ? {} : { outDir })
+      const report = await runAvenloOfflineEval({ dshRoot, ...(outDir === undefined ? {} : { outDir }) })
       const out = parsed.json ? `${JSON.stringify(report, null, 2)}\n` : `${renderHumanSummary(report)}\n`
       return { exitCode: report.failedTasks === 0 ? 0 : 1, stdout: out, stderr: '' }
     }
     case 'overhead': {
-      const report = runOverheadCommand()
+      const report = await runOverheadCommand(90, dshRoot)
       const out = parsed.json ? `${JSON.stringify(report, null, 2)}\n` : `${renderHumanSummary(report)}\n`
       return { exitCode: report.ok ? 0 : 1, stdout: out, stderr: '' }
     }

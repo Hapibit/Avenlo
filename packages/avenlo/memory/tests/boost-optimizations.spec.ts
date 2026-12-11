@@ -292,7 +292,7 @@ describe('memory boost optimizations', () => {
   it('blocks raw workspace knowledge base dumps from entering long-term memory while allowing normal user facts', async () => {
     expect(isKnowledgeBaseDuplicateText('来自 .avenlo/knowledge/handbook.pdf 第 12 页的完整规定')).toBe(true)
     expect(isKnowledgeBaseDuplicateText('verifiedSource revisionId: rev-123456 报销上限为 500 元')).toBe(true)
-    expect(isKnowledgeBaseDuplicateText('avenlo_kb_search 返回命中片段 path=docs/api.md')).toBe(true)
+    expect(isKnowledgeBaseDuplicateText('avenlo_kb_search 返回命中片段 path=kb/api.md')).toBe(true)
     expect(isKnowledgeBaseDuplicateText('expected_sha256=' + 'a'.repeat(64))).toBe(true)
     // Legitimate user preferences/facts mentioning knowledge base stay allowed
     expect(isKnowledgeBaseDuplicateText('回答工作区知识库问题时请优先附带页码')).toBe(false)
@@ -825,5 +825,114 @@ describe('memory boost optimizations', () => {
     )
     expect(settledNewText).not.toContain('<memory_invalidation>')
     expect(settledNewText).not.toContain('<memory_update>')
+  })
+
+  it('invalidates cached listActiveCoreCandidates and renderStableWithFrozenCore on mastery, contextCondition, and expiresAt changes', async () => {
+    const dir = await makeTempDir('avenlo-stable-cache-inv-')
+    const store = await MemoryStore.open(dir)
+    cleanups.push(async () => { store.close() })
+
+    const baseNow = Date.now()
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(baseNow)
+    try {
+      const sid = SessionId('cache-inv-sess')
+      const view = { sessionId: sid }
+      const visible = new Set<number>()
+
+      const studyRes = await store.remember({
+        category: 'user_fact',
+        text: '薄弱知识点：二分查找边界条件',
+        scope: { kind: 'global' },
+        source: { sessionId: sid, seqs: [1], detail: 'study', nature: 'reported' },
+        domain: 'study',
+        mastery: 'weak',
+      }, view)
+      const condRes = await store.remember({
+        category: 'user_fact',
+        text: '编码约束：使用严格类型检查',
+        scope: { kind: 'global' },
+        source: { sessionId: sid, seqs: [2], detail: 'cond', nature: 'reported' },
+        contextCondition: 'coding',
+      }, view)
+      const expRes = await store.remember({
+        category: 'user_fact',
+        text: '临时会话提醒：稍后清理测试数据',
+        scope: { kind: 'global' },
+        source: { sessionId: sid, seqs: [3], detail: 'exp', nature: 'reported' },
+        expiresAt: new Date(baseNow + 5_000).toISOString(),
+      }, view)
+
+      const studyRecord = studyRes.record
+      const condRecord = condRes.record
+      const expRecord = expRes.record
+      if (studyRecord === undefined || condRecord === undefined || expRecord === undefined) {
+        throw new Error('expected saved memory records')
+      }
+
+      const snap = store.renderStableContextSnapshot(sid, visible, view, 4096)
+      const frozenCore = snap.coreText
+
+      // Warm hits return identical cached array/text.
+      const candWarm1 = store.listActiveCoreCandidates(sid, visible, view, 4096)
+      const candWarm2 = store.listActiveCoreCandidates(sid, visible, view, 4096)
+      expect(candWarm2).toBe(candWarm1)
+      expect(candWarm1.some(item => item.id === expRecord.id)).toBe(true)
+      const frozenWarm1 = store.renderStableWithFrozenCore(sid, visible, view, frozenCore, 4096)
+      const frozenWarm2 = store.renderStableWithFrozenCore(sid, visible, view, frozenCore, 4096)
+      expect(frozenWarm2).toBe(frozenWarm1)
+
+      // 1. Mastery/review update invalidates cached candidates and frozen stable render.
+      await store.recordStudyReview(studyRecord.id, 4, view)
+      const candAfterMastery = store.listActiveCoreCandidates(sid, visible, view, 4096)
+      expect(candAfterMastery).not.toBe(candWarm1)
+
+      // 2. contextCondition update invalidates cached candidates.
+      await store.correct({
+        replaces: condRecord.id,
+        category: 'user_fact',
+        text: '学习约束：先画图再推导边界',
+        scope: { kind: 'global' },
+        source: { sessionId: sid, seqs: [4], detail: 'cond-update', nature: 'reported' },
+        contextCondition: 'study',
+      }, view)
+      const candAfterCondition = store.listActiveCoreCandidates(sid, visible, view, 4096)
+      expect(candAfterCondition).not.toBe(candAfterMastery)
+
+      // 3. expiresAt expiry invalidates both caches and drops expired record deterministically.
+      nowSpy.mockReturnValue(baseNow + 10_000)
+      const candAfterExpiry = store.listActiveCoreCandidates(sid, visible, view, 4096)
+      expect(candAfterExpiry).not.toBe(candAfterCondition)
+      expect(candAfterExpiry.some(item => item.id === expRecord.id)).toBe(false)
+    } finally {
+      nowSpy.mockRestore()
+    }
+  })
+
+  it('probes syncIfStaleOnDisk at most once per pre-step hook when pre-recall runs', async () => {
+    const home = await makeTempDir('avenlo-prestep-sync-once-')
+    vi.stubEnv('DSH_HOME', home)
+    const ctx = new Context()
+    cleanups.push(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
+    await ctx.plugin(teaching)
+    await ctx.plugin(TokenMeter)
+    await ctx.plugin(UserQuestions)
+    await ctx.plugin(memory)
+    const adapter = new SimpleTestAdapter()
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const loop = await mountAgentLoopTestHarness(ctx)
+    const agent = await loop.create(SessionId('prestep-sync-once'), { provider: 'mock', model: 'mock' })
+    const ui = ctx.get('avenloMemoryUi')
+    if (ui === undefined) throw new Error('expected avenloMemoryUi')
+    await ui.remember(agent, '用户偏好：回归验证使用确定性测试夹具', 'user_fact', 'global', undefined, new AbortController().signal)
+
+    const syncSpy = vi.spyOn(MemoryStore.prototype, 'syncIfStaleOnDisk')
+    agent.followup(createUserMessage({
+      content: [{ type: 'text', text: '请帮我核对确定性测试夹具的偏好记录并给出检查结论' }],
+      source: { kind: 'user', rpcId: 'sync-once-turn' },
+    }))
+    await agent.whenIdle()
+
+    expect(syncSpy).toHaveBeenCalledTimes(1)
   })
 })

@@ -3,7 +3,6 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentRegistry } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-plugin-state'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
 import { GraphUiRemote } from './remote.ts'
 import { GraphSelectionRegistry } from './selection.ts'
@@ -42,7 +41,9 @@ export function resolveRootSessionId(agents: AgentRegistry, agent: Agent): Sessi
     const currentId: SessionId = current.id
     const header: Agent['session']['header'] = current.session.header
     current = all.find(candidate => agents.isOwnedBy(currentId, candidate))
-      ?? (header.origin === 'subagent' && header.parentSession !== undefined ? agents.get(header.parentSession) : undefined)
+      ?? (header.origin === 'subagent' && header.parentSession !== undefined
+        ? (agents.get(header.parentSession) ?? all.find(candidate => candidate.session.id === header.parentSession))
+        : undefined)
   }
   return undefined
 }
@@ -56,27 +57,6 @@ export async function apply(ctx: Context): Promise<void> {
   ctx.effect(() => () => { lifetime.abort(new Error('avenlo-graph disposed')) })
   const selections = new GraphSelectionRegistry(ctx.pluginState)
   const remote = new GraphUiRemote(ctx, selections, lifetime.signal)
-  ctx.inject(['systemPrompt'], (scope) => {
-    scope.on('system-prompt/assemble', async (_assembly, _context, next) => {
-      const assembly = await next()
-      if (!assembly.tools.some(tool => tool.name === GRAPH_WRITE_TOOL)) return assembly
-      if (assembly.sections.some(section => section.name === 'avenlo:editable-graphs')) return assembly
-      const section = {
-        name: 'avenlo:editable-graphs',
-        interpolate: false,
-        text: [
-          '画图用 avenlo_graph_write/patch，禁Mermaid/SVG；复杂系统先画顶层总图(frame省x/y)，节点子图传parent_path+parent_node_id。',
-          '改图取 avenlo-graph-selection.graph.filePath(选区只决定修改范围，没有选中项仍修改同一文件；dirty: true 先处理)，',
-          '先 avenlo_graph_read 取 expected_hash；新建 .avenlo/graphs/<name>.graph.json 设name。',
-        ].join(''),
-      }
-      const nextSections = [...assembly.sections]
-      const insertAt = nextSections.findIndex(item => item.name === 'avenlo:voice-spoken')
-      if (insertAt === -1) nextSections.push(section)
-      else nextSections.splice(insertAt, 0, section)
-      return { ...assembly, sections: nextSections }
-    })
-  })
   await ctx.inject(['agents', 'tools'], (scope) => {
     const installed = new Map<Agent, () => void>()
     const attachedRoots = new Set<SessionId>()
@@ -96,6 +76,10 @@ export async function apply(ctx: Context): Promise<void> {
           const root = rootSessionId === undefined ? undefined : scope.agents.get(rootSessionId)
           return root === undefined ? undefined : remote.currentPreparedEdit(root, signal)
         },
+        resolveRootSessionId: (sessionId) => {
+          const target = scope.agents.get(sessionId as SessionId)
+          return target === undefined ? undefined : resolveRootSessionId(scope.agents, target)
+        },
         onWrite: async (event) => {
           const rootSessionId = resolveRootSessionId(scope.agents, agent)
           const root = rootSessionId === undefined ? undefined : scope.agents.get(rootSessionId)
@@ -107,7 +91,15 @@ export async function apply(ctx: Context): Promise<void> {
           if (authorized && resolveRootSessionId(scope.agents, agent) === rootSessionId
             && scope.agents.get(root.session.id) === root
             && cwdOfAgent(root) === rootDirectory && cwdOfAgent(agent) === writeDirectory) {
-            if (event.previousSha256 !== undefined) {
+            if (event.linkedParentPath !== undefined) {
+              remote.recordLinkedWrite(
+                root.session,
+                event.linkedParentPath,
+                event.filePath,
+                event.sha256,
+                event.previousSha256,
+              )
+            } else if (event.previousSha256 !== undefined) {
               remote.advanceEditTicketHash(root.session, event.filePath, event.previousSha256, event.sha256)
             }
             selections.recordWrite(root.session.id, event)

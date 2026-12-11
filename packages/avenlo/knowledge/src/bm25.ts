@@ -1,17 +1,20 @@
 /**
  * Hybrid BM25 + substring lexical tokenizer and ranker for English and CJK workspace documents.
  * Adapts the BM25 scoring constants and IDF formulation from `slow-stack/mneme` (`dsh-mneme/src/search/bm25.js`, MIT;
- * see `THIRD_PARTY_NOTICES.md`), extended with CJK unigrams + bigrams, camelCase/snake_case identifier sub-tokens,
- * pre-tokenized corpus caching, and separated body vs file-path phrase boosting.
+ * see `THIRD_PARTY_NOTICES.md`), extended with CJK unigrams + bigrams, compound identifier & clause preservation,
+ * camelCase/snake_case identifier sub-tokens, precision-safe EN<->ZH synonym expansion, structural TOC damping,
+ * and separated body vs file-path phrase boosting.
  * @module @deepseek-ai/dsh-avenlo-knowledge/src/bm25
  */
 
 const BM25_K1 = 1.5
 const BM25_B = 0.75
 const EXACT_PHRASE_BOOST = 3.0
+const EXACT_COMPOUND_BOOST = 2.6
 const ALL_TERMS_SUBSTRING_BOOST = 1.25
 const PATH_EXPLICIT_MATCH_BOOST = 1.5
 const MAX_SNIPPET_CHARS = 240
+const MAX_COMPOUND_LENGTH = 64
 
 function splitCamelAndIdentifierParts(word: string): string[] {
   const expanded = word
@@ -41,9 +44,327 @@ const STOP_HAN_CHARS: ReadonlySet<string> = new Set(
 )
 const TECH_OR_WORD_PATTERN = /(?<![a-z0-9_])c\+\+|(?<![a-z0-9_])c#|(?<![a-z0-9_])\.net(?![a-z_])|[a-z0-9_]+/giu
 const HAN_RUN_PATTERN = /[\p{Script_Extensions=Han}]+/gu
+const COMPOUND_ID_PATTERN = /(?<![a-z0-9_])(?:[a-z0-9_]+(?:[.\-/][a-z0-9_]+)+)(?![a-z0-9_])/giu
+const CN_CLAUSE_UNIT = '第\\s*(?:\\d+(?:\\.\\d+)*|[一二三四五六七八九十百千万零〇]+)\\s*[章节条款项目篇编]'
+const CN_CLAUSE_PATTERN = new RegExp(`${CN_CLAUSE_UNIT}(?:\\s*${CN_CLAUSE_UNIT})*`, 'gu')
+const CN_CLAUSE_SINGLE_PATTERN = new RegExp(CN_CLAUSE_UNIT, 'gu')
+const EN_CLAUSE_PATTERN = /(?<![a-z0-9_])(article|clause|section|chapter)\s+(\d+(?:\.\d+)*)(?![a-z0-9_.])/giu
+const TOC_QUERY_PATTERN = /\b(?:toc|table\s+of\s+contents|contents\s+page)\b|目录|章节列表|目次/iu
+const TOC_TITLE_LINE_PATTERN = /^(?:#{1,6}\s*)?(?:目录|目\s*录|table\s+of\s+contents|contents|overview|index)\s*$/iu
+const TOC_DOT_LEADER_PAGE_PATTERN = /(?:\.{3,}|·{3,}|…{2,}|-{4,}|_{4,}|—{3,})\s*\d{1,5}\s*$/u
+const TOC_EXPLICIT_INDEX_PREFIX_PATTERN =
+  /^\s*(?:第[一二三四五六七八九十百千万\d]+[章节编篇条款]|\d+\.\d+(?:\.\d+)*|chapter\s+\d+|article\s+\d+|section\s+\d+)\s+/iu
+const TOC_INDEX_LINE_PATTERN = new RegExp(
+  '^\\s*(?:第[一二三四五六七八九十百千万\\d]+[章节编篇条款]|\\d+(?:\\.\\d+)*|chapter\\s+\\d+|article\\s+\\d+|section\\s+\\d+)'
+  + '\\s+[^|]{1,80}?\\s+(\\d{1,4})\\s*$',
+  'iu',
+)
+const EXACT_INTENT_QUOTED_PATTERN = /["'`“”‘’][^"'`“”‘’]{2,80}["'`“”‘’]/u
+const EXACT_INTENT_SNAKE_OR_CAMEL_PATTERN = new RegExp(
+  '(?<![a-z0-9_])(?:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|[a-z][a-z0-9]*(?:_[a-z0-9]+)+|[a-z]+[A-Z][A-Za-z0-9]*)(?![a-z0-9_])',
+  'u',
+)
+const EXACT_INTENT_SHORT_ENTITY_PATTERN = /[A-Z]{2,}\d*|\d+[A-Z]{2,}/u
+
+interface BilingualSynonymEntry {
+  readonly zh: readonly string[]
+  readonly en: readonly string[]
+}
+
+interface CompiledBilingualSynonymEntry {
+  readonly zh: readonly string[]
+  readonly en: readonly string[]
+  readonly enPatterns: readonly RegExp[]
+}
+
+const RAW_BILINGUAL_SYNONYMS: readonly BilingualSynonymEntry[] = [
+  { zh: ['数据库'], en: ['database', 'sqlite'] },
+  { zh: ['锁冲突', '锁竞争'], en: ['lock contention', 'lock'] },
+  { zh: ['重试'], en: ['retry', 'backoff'] },
+  { zh: ['熔断'], en: ['circuit breaker'] },
+  { zh: ['降级'], en: ['fallback', 'degradation'] },
+  { zh: ['限流'], en: ['rate limit', 'throttle'] },
+  { zh: ['缓存失效'], en: ['cache invalidation'] },
+  { zh: ['缓存'], en: ['cache'] },
+  { zh: ['失效'], en: ['invalidation', 'expiration'] },
+  { zh: ['鉴权', '认证'], en: ['auth', 'authentication'] },
+  { zh: ['令牌'], en: ['token', 'jwt'] },
+  { zh: ['过期'], en: ['expiration', 'expired'] },
+  { zh: ['连接池'], en: ['connection pool'] },
+  { zh: ['耗尽'], en: ['exhaustion', 'exhausted'] },
+  { zh: ['无停机', '零停机'], en: ['zero-downtime'] },
+  { zh: ['回滚'], en: ['rollback'] },
+  { zh: ['超时'], en: ['timeout'] },
+  { zh: ['延迟'], en: ['latency'] },
+  { zh: ['事务'], en: ['transaction'] },
+  { zh: ['快照'], en: ['snapshot'] },
+  { zh: ['配额'], en: ['quota'] },
+  { zh: ['日志压缩'], en: ['log compaction'] },
+  { zh: ['检查点'], en: ['checkpoint'] },
+  { zh: ['健康检查'], en: ['health check'] },
+  { zh: ['集群'], en: ['cluster'] },
+  { zh: ['并发'], en: ['concurrency'] },
+  { zh: ['配置'], en: ['configuration', 'config'] },
+  { zh: ['错误', '报错'], en: ['error'] },
+  { zh: ['异常'], en: ['exception'] },
+]
+
+const BILINGUAL_ENGINEERING_SYNONYMS: readonly CompiledBilingualSynonymEntry[] = RAW_BILINGUAL_SYNONYMS.map(entry => ({
+  ...entry,
+  enPatterns: entry.en.map((term) => {
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    return new RegExp(`(?<![a-z0-9_])${escaped}(?![a-z0-9_])`, 'iu')
+  }),
+}))
+
+const EXACT_INTENT_MEASUREMENT_PATTERN = /(?<![a-z0-9_.])\d+(?:\.\d+)?\s*(?:ms|kb|mb|gb|tb|kib|mib|gib|hz|khz|mhz|ghz|rps|px|%)\b/iu
 
 /**
- * Tokenize English/code identifiers and Chinese CJK runs into normalized lexical terms.
+ * Extract compound technical identifiers (`err-504`, `v2.4.1-rc3`, `tsconfig.client.json`, `3.2.1`)
+ * and Chinese/English clause references (`第12条`, `第3款`, `第12条第3款`, `article:5`) from NFKC-normalized text.
+ * @param normalizedText - NFKC-normalized text string.
+ * @returns Ordered compound tokens (may repeat if occurring multiple times).
+ */
+export function extractCompoundIdentifiers(normalizedText: string): string[] {
+  const out: string[] = []
+  COMPOUND_ID_PATTERN.lastIndex = 0
+  for (const match of normalizedText.matchAll(COMPOUND_ID_PATTERN)) {
+    const raw = match[0].toLowerCase()
+    if (raw.length >= 3 && raw.length <= MAX_COMPOUND_LENGTH) {
+      out.push(raw)
+    }
+  }
+  CN_CLAUSE_PATTERN.lastIndex = 0
+  for (const match of normalizedText.matchAll(CN_CLAUSE_PATTERN)) {
+    const compact = match[0].replace(/\s+/gu, '')
+    if (compact.length >= 3 && compact.length <= MAX_COMPOUND_LENGTH) {
+      out.push(compact)
+    }
+    CN_CLAUSE_SINGLE_PATTERN.lastIndex = 0
+    const singles = [...match[0].matchAll(CN_CLAUSE_SINGLE_PATTERN)].map(m => m[0].replace(/\s+/gu, ''))
+    if (singles.length > 1) {
+      for (const single of singles) {
+        if (single.length >= 3) out.push(single)
+      }
+    }
+  }
+  EN_CLAUSE_PATTERN.lastIndex = 0
+  for (const match of normalizedText.matchAll(EN_CLAUSE_PATTERN)) {
+    const kind = match[1]?.toLowerCase()
+    const num = match[2]
+    if (kind !== undefined && num !== undefined) {
+      out.push(`${kind}:${num}`)
+    }
+  }
+  return out
+}
+
+/**
+ * Detect whether a query explicitly asks for a table of contents or document outline.
+ * @param query - Raw query text.
+ * @returns `true` when TOC/outline terms are explicitly requested.
+ */
+export function isTocQuery(query: string): boolean {
+  return TOC_QUERY_PATTERN.test(query.normalize('NFKC'))
+}
+
+/**
+ * Detect whether a chunk is structurally a Table of Contents (`目录` / `Table of Contents` with dot leaders or page-number listings).
+ * @param section - Optional chunk section breadcrumb.
+ * @param body - Chunk body text.
+ * @returns `true` when the chunk exhibits structural TOC patterns.
+ */
+export function isStructuralTocChunk(section: string | null | undefined, body: string): boolean {
+  const hasSectionToc = typeof section === 'string' && TOC_TITLE_LINE_PATTERN.test(section.trim())
+  const lines = body.split('\n')
+  let nonEmpty = 0
+  let hasTocTitle = hasSectionToc
+  let dotLeaderPageLines = 0
+  let trailingPageNumLines = 0
+  let explicitTocIndexLines = 0
+  const trailingPageNums: number[] = []
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim()
+    if (line.length === 0) continue
+    nonEmpty += 1
+    if (nonEmpty <= 4 && TOC_TITLE_LINE_PATTERN.test(line)) {
+      hasTocTitle = true
+      continue
+    }
+    if (line.includes('|')) continue
+    if (TOC_DOT_LEADER_PAGE_PATTERN.test(line)) {
+      dotLeaderPageLines += 1
+      continue
+    }
+    const indexMatch = TOC_INDEX_LINE_PATTERN.exec(line)
+    if (indexMatch !== null) {
+      trailingPageNumLines += 1
+      if (TOC_EXPLICIT_INDEX_PREFIX_PATTERN.test(line)) {
+        explicitTocIndexLines += 1
+      }
+      const parsedPage = Number.parseInt(indexMatch[1] ?? '', 10)
+      if (Number.isFinite(parsedPage)) {
+        trailingPageNums.push(parsedPage)
+      }
+    }
+  }
+
+  if (nonEmpty === 0) return false
+  if (hasTocTitle && (dotLeaderPageLines >= 1 || trailingPageNumLines >= 2)) return true
+  if (dotLeaderPageLines >= 2 && dotLeaderPageLines / nonEmpty >= 0.35) return true
+  const totalTocLines = dotLeaderPageLines + trailingPageNumLines
+  if (nonEmpty >= 5 && totalTocLines / nonEmpty >= 0.55) return true
+  if (nonEmpty >= 3 && totalTocLines >= 3 && totalTocLines / nonEmpty >= 0.75) {
+    if (dotLeaderPageLines >= 1 || explicitTocIndexLines >= 2) return true
+    if (trailingPageNums.length >= 3) {
+      let monotonic = true
+      for (let i = 1; i < trailingPageNums.length; i += 1) {
+        if ((trailingPageNums[i] ?? 0) < (trailingPageNums[i - 1] ?? 0)) {
+          monotonic = false
+          break
+        }
+      }
+      if (monotonic) return true
+    }
+  }
+  return false
+}
+
+/**
+ * Detect whether a query targets exact technical identifiers, error codes, versions, clauses, or quoted phrases.
+ * Used to adapt hybrid RRF weighting toward exact/lexical precision over noisy dense similarity.
+ * @param query - Raw user or model query text.
+ * @returns `true` when exact lexical matching should be prioritized.
+ */
+export function detectExactQueryIntent(query: string): boolean {
+  const normalized = query.normalize('NFKC').trim()
+  if (normalized.length === 0) return false
+  if (EXACT_INTENT_QUOTED_PATTERN.test(normalized)) return true
+  if (extractCompoundIdentifiers(normalized).length > 0) return true
+  if (EXACT_INTENT_SNAKE_OR_CAMEL_PATTERN.test(normalized)) return true
+  if (EXACT_INTENT_MEASUREMENT_PATTERN.test(normalized)) return true
+  const words = normalized.split(/\s+/u).filter(Boolean)
+  if (words.length <= 3 && EXACT_INTENT_SHORT_ENTITY_PATTERN.test(normalized)) return true
+  return false
+}
+
+/**
+ * Expand a query with bounded, precision-safe cross-lingual EN<->ZH engineering synonyms.
+ * @param query - Raw query text.
+ * @returns Unique cross-lingual expansion phrases not already verbatim in `query`.
+ */
+export function expandBilingualEngineeringSynonyms(query: string): string[] {
+  const normalized = query.normalize('NFKC')
+  const lower = normalized.toLowerCase()
+  const expansions: string[] = []
+  const seen = new Set<string>()
+
+  const addExpansion = (phrase: string): void => {
+    const pLower = phrase.toLowerCase()
+    if (!lower.includes(pLower) && !seen.has(pLower)) {
+      seen.add(pLower)
+      expansions.push(phrase)
+    }
+  }
+
+  for (const entry of BILINGUAL_ENGINEERING_SYNONYMS) {
+    const matchedZh = entry.zh.some(term => normalized.includes(term))
+    const matchedEn = entry.enPatterns.some(pattern => pattern.test(lower))
+    if (matchedZh) {
+      for (const enTerm of entry.en) addExpansion(enTerm)
+    }
+    if (matchedEn) {
+      for (const zhTerm of entry.zh) addExpansion(zhTerm)
+    }
+  }
+
+  return expansions.slice(0, 8)
+}
+
+/**
+ * Partition a query into distinct concept groups (`[primaryTerm, ...matchingSynonyms]`),
+ * ensuring each term's bilingual synonyms stay scoped to that concept without cross-pollination.
+ * @param query - Raw query string.
+ * @returns Array of concept variant lists (all lowercase).
+ */
+export function buildBilingualQueryConcepts(query: string): readonly (readonly string[])[] {
+  const normalized = query.normalize('NFKC')
+  const lower = normalized.toLowerCase()
+  const concepts: string[][] = []
+  const seenPrimary = new Set<string>()
+
+  const pushConcept = (primary: string, extraVariants: readonly string[] = []): void => {
+    const pLower = primary.toLowerCase()
+    if (pLower.length < 2 || seenPrimary.has(pLower)) return
+    seenPrimary.add(pLower)
+    const variants = new Set<string>([pLower])
+    for (const v of extraVariants) {
+      const vl = v.toLowerCase()
+      if (vl.length >= 2) variants.add(vl)
+    }
+    concepts.push([...variants])
+  }
+
+  for (const cid of extractCompoundIdentifiers(normalized)) {
+    pushConcept(cid)
+  }
+
+  const matchedSynEntries: CompiledBilingualSynonymEntry[] = []
+  for (const entry of BILINGUAL_ENGINEERING_SYNONYMS) {
+    const matchedZh = entry.zh.some(term => normalized.includes(term))
+    const matchedEn = entry.enPatterns.some(pattern => pattern.test(lower))
+    if (matchedZh || matchedEn) {
+      matchedSynEntries.push(entry)
+      const allForms = [...entry.zh, ...entry.en]
+      const primary = matchedZh
+        ? (entry.zh.find(t => normalized.includes(t)) ?? allForms[0])
+        : (entry.en[0] ?? allForms[0])
+      if (primary !== undefined) {
+        pushConcept(primary, allForms)
+      }
+    }
+  }
+
+  for (const raw of normalized.match(TECH_OR_WORD_PATTERN) ?? []) {
+    const w = raw.toLowerCase()
+    if (w.length < 2) continue
+    const coveredBySyn = matchedSynEntries.some(e => e.en.some(en => en.toLowerCase().includes(w)))
+    const coveredByCompound = [...seenPrimary].some(p => p.includes(w))
+    if (!coveredBySyn && !coveredByCompound) {
+      pushConcept(w)
+    }
+  }
+
+  for (const run of normalized.match(HAN_RUN_PATTERN) ?? []) {
+    const chars = Array.from(run)
+    let segment: string[] = []
+    const flushSegment = (): void => {
+      if (segment.length >= 2) {
+        const seg = segment.join('')
+        const coveredBySyn = matchedSynEntries.some(e => e.zh.some(zh => seg.includes(zh) || zh.includes(seg)))
+        const coveredByCompound = [...seenPrimary].some(p => p.includes(seg))
+        if (!coveredBySyn && !coveredByCompound) {
+          pushConcept(seg)
+        }
+      }
+      segment = []
+    }
+    for (const ch of chars) {
+      if (STOP_HAN_CHARS.has(ch)) {
+        flushSegment()
+      } else {
+        segment.push(ch)
+      }
+    }
+    flushSegment()
+  }
+
+  return concepts
+}
+
+/**
+ * Tokenize English/code identifiers, compound versions/error codes, Chinese clauses, and CJK runs into normalized lexical terms.
  * ASCII runs keep whole lowercase tokens plus snake_case/camelCase/PascalCase sub-tokens when `splitCompoundIdentifiers` is `true`;
  * CJK runs emit sliding bigrams and non-stopword single characters so single-char and multi-char Chinese queries match accurately.
  * @param text - Raw query or document chunk text.
@@ -53,6 +374,10 @@ const HAN_RUN_PATTERN = /[\p{Script_Extensions=Han}]+/gu
 export function tokenizeKnowledgeText(text: string, splitCompoundIdentifiers = true): string[] {
   const normalized = text.normalize('NFKC')
   const tokens: string[] = []
+
+  for (const compound of extractCompoundIdentifiers(normalized)) {
+    tokens.push(compound)
+  }
 
   for (const rawWord of normalized.match(TECH_OR_WORD_PATTERN) ?? []) {
     const lowerWord = rawWord.toLowerCase()
@@ -97,21 +422,30 @@ export function tokenizeKnowledgeText(text: string, splitCompoundIdentifiers = t
 }
 
 /**
- * Return a bounded excerpt around the first matching query term.
+ * Return a bounded excerpt around the highest-priority matching query term or compound identifier.
  * @param text - Full chunk or document text.
  * @param query - User or tool search query.
- * @returns Trimmed excerpt around the earliest match.
+ * @returns Trimmed excerpt around the best match.
  */
 export function buildSnippet(text: string, query: string): string {
   const normalizedText = text.replace(/\s+/g, ' ').trim()
   if (normalizedText.length <= MAX_SNIPPET_CHARS) return normalizedText
 
-  const lowerText = normalizedText.toLowerCase()
-  const trimmedQuery = query.trim().toLowerCase()
+  const lowerText = normalizedText.normalize('NFKC').toLowerCase()
+  const trimmedQuery = query.normalize('NFKC').trim().toLowerCase()
   let matchIndex = trimmedQuery.length > 0 ? lowerText.indexOf(trimmedQuery) : -1
   if (matchIndex < 0) {
+    for (const compound of extractCompoundIdentifiers(trimmedQuery)) {
+      const idx = lowerText.indexOf(compound.toLowerCase())
+      if (idx >= 0) {
+        matchIndex = idx
+        break
+      }
+    }
+  }
+  if (matchIndex < 0) {
     for (const part of trimmedQuery.split(/\s+/)) {
-      if (part.length === 0) continue
+      if (part.length < 2) continue
       const idx = lowerText.indexOf(part)
       if (idx >= 0) {
         matchIndex = idx
@@ -123,6 +457,15 @@ export function buildSnippet(text: string, query: string): string {
     for (const token of tokenizeKnowledgeText(query)) {
       if (token.length < 2) continue
       const idx = lowerText.indexOf(token)
+      if (idx >= 0) {
+        matchIndex = idx
+        break
+      }
+    }
+  }
+  if (matchIndex < 0) {
+    for (const syn of expandBilingualEngineeringSynonyms(query)) {
+      const idx = lowerText.indexOf(syn.toLowerCase())
       if (idx >= 0) {
         matchIndex = idx
         break
@@ -154,6 +497,8 @@ export interface PreparedKnowledgeChunk<T> {
   readonly lowerText: string
   /** Lowercase normalized file path used only when the query explicitly targets a path or filename. */
   readonly lowerPath: string
+  /** Whether the chunk exhibits structural Table-of-Contents formatting. */
+  readonly isToc: boolean
 }
 
 /** Ranked search candidate with hybrid score and contextual snippet. */
@@ -188,13 +533,15 @@ export function prepareKnowledgeChunk<T extends { readonly path: string; readonl
     doc,
     frequency,
     length: tokens.length,
-    lowerText: doc.text.toLowerCase(),
+    lowerText: doc.text.normalize('NFKC').toLowerCase(),
     lowerPath: doc.path.replace(/\\/g, '/').toLowerCase(),
+    isToc: isStructuralTocChunk(undefined, doc.text),
   }
 }
 
 /**
- * Score and rank pre-tokenized workspace chunks against `query` using BM25 plus separated body vs path boosting.
+ * Score and rank pre-tokenized workspace chunks against `query` using BM25 plus separated body vs path boosting,
+ * compound identifier preservation, cross-lingual engineering synonym expansion, and structural TOC damping.
  * @param prepared - Pre-tokenized candidate chunks.
  * @param query - User or model search query.
  * @param precomputedStats - Optional precomputed corpus `documentFrequency` and `averageLength` when unfiltered.
@@ -211,10 +558,29 @@ export function rankPreparedKnowledgeChunks<T extends { readonly path: string; r
   const trimmedQuery = query.trim()
   if (trimmedQuery.length === 0 || prepared.length === 0) return []
 
+  const normalizedQuery = trimmedQuery.normalize('NFKC')
+  const lowerQuery = normalizedQuery.toLowerCase()
   const queryTokens = tokenizeKnowledgeText(trimmedQuery, false)
-  const lowerQuery = trimmedQuery.toLowerCase()
+  const compoundIds = extractCompoundIdentifiers(normalizedQuery)
+  const synonymPhrases = expandBilingualEngineeringSynonyms(normalizedQuery)
+  const synonymTokens = synonymPhrases.flatMap(phrase => tokenizeKnowledgeText(phrase, false))
+  const queryConcepts = buildBilingualQueryConcepts(normalizedQuery)
   const queryParts = lowerQuery.split(/\s+/).filter(part => part.length > 0)
   const queryTargetsPath = /[./\\]/u.test(lowerQuery)
+  const tocRequested = isTocQuery(trimmedQuery)
+
+  const tokenWeights = new Map<string, number>()
+  for (const token of queryTokens) {
+    const baseWeight = /^[\p{Script_Extensions=Han}]$/u.test(token) ? 0.35 : 1.0
+    const prev = tokenWeights.get(token) ?? 0
+    if (baseWeight > prev) tokenWeights.set(token, baseWeight)
+  }
+  for (const token of synonymTokens) {
+    const synWeight = /^[\p{Script_Extensions=Han}]$/u.test(token) ? 0.2 : 0.55
+    if (!tokenWeights.has(token)) {
+      tokenWeights.set(token, synWeight)
+    }
+  }
 
   const count = prepared.length
   let documentFrequency: ReadonlyMap<string, number>
@@ -240,14 +606,44 @@ export function rankPreparedKnowledgeChunks<T extends { readonly path: string; r
 
   for (const row of prepared) {
     let score = 0
-    for (const token of queryTokens) {
+    let matchedPrimaryTokens = 0
+    let totalPrimaryTokens = 0
+
+    for (const [token, weight] of tokenWeights.entries()) {
+      const isPrimary = weight >= 0.9
+      if (isPrimary) totalPrimaryTokens += 1
       const freq = row.frequency.get(token)
       if (freq === undefined || freq === 0) continue
+      if (isPrimary) matchedPrimaryTokens += 1
       const df = documentFrequency.get(token) ?? 0
       const idf = Math.log((count - df + 0.5) / (df + 0.5) + 1)
       const norm = row.length > 0 ? BM25_K1 * (1 - BM25_B + BM25_B * (row.length / averageLength)) : BM25_K1
-      const weight = /^[\p{Script_Extensions=Han}]$/u.test(token) ? 0.35 : 1.0
       score += weight * idf * ((freq * (BM25_K1 + 1)) / (freq + norm))
+    }
+
+    if (score > 0 && queryConcepts.length > 1) {
+      let matchedConcepts = 0
+      for (const variants of queryConcepts) {
+        if (variants.some(v => row.lowerText.includes(v) || row.lowerPath.includes(v))) {
+          matchedConcepts += 1
+        }
+      }
+      score *= 0.45 + 0.55 * (matchedConcepts / queryConcepts.length)
+    } else if (score > 0 && totalPrimaryTokens > 1) {
+      const coverage = matchedPrimaryTokens / totalPrimaryTokens
+      score *= 0.55 + 0.45 * coverage
+    }
+
+    if (compoundIds.length > 0) {
+      let matchedCompounds = 0
+      for (const cid of compoundIds) {
+        if (row.frequency.has(cid) || row.lowerText.includes(cid)) {
+          matchedCompounds += 1
+        }
+      }
+      if (matchedCompounds > 0) {
+        score += EXACT_COMPOUND_BOOST * (matchedCompounds / compoundIds.length)
+      }
     }
 
     if (lowerQuery.length >= 2 && row.lowerText.includes(lowerQuery)) {
@@ -256,8 +652,24 @@ export function rankPreparedKnowledgeChunks<T extends { readonly path: string; r
       score += ALL_TERMS_SUBSTRING_BOOST
     }
 
+    if (synonymPhrases.length > 0) {
+      let synPhraseMatches = 0
+      for (const phrase of synonymPhrases) {
+        if (phrase.length >= 2 && row.lowerText.includes(phrase.toLowerCase())) {
+          synPhraseMatches += 1
+        }
+      }
+      if (synPhraseMatches > 0) {
+        score += Math.min(1.5, synPhraseMatches * 0.65)
+      }
+    }
+
     if (queryTargetsPath && lowerQuery.length >= 2 && row.lowerPath.includes(lowerQuery)) {
       score += PATH_EXPLICIT_MATCH_BOOST
+    }
+
+    if (row.isToc) {
+      score *= tocRequested ? 1.8 : 0.2
     }
 
     if (score > 0) {

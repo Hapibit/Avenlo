@@ -1285,6 +1285,7 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
     const state = extractObservationPluginState(runtimeContextText(nextRequest))
     expect(state.entryBytes).toBeLessThanOrEqual(observation.OBSERVATION_MAX_BYTES)
     expect(state.value.screenshotAttachmentId).toBe('png-attachment-2')
+    expect('observedAt' in state.value).toBe(false)
     expect('image' in state.value).toBe(false)
     expect('screenshotPng' in state.value).toBe(false)
     expect('bytes' in state.value).toBe(false)
@@ -1468,5 +1469,75 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('omits volatile observedAt from pluginState and keeps <current_plugin_state> byte-identical across unchanged re-observations', async () => {
+    const backend: ObservationBackend = {
+      async listWindows() {
+        return [{ id: 301, processName: 'Code', title: 'Stable Editor Window' }]
+      },
+      async inspectScreen(request) {
+        return {
+          target: request.target ?? 'screen',
+          windows: [{ id: 301, processName: 'Code', title: 'Stable Editor Window' }],
+          activeWindow: { id: 301, processName: 'Code', title: 'Stable Editor Window' },
+          elementsSummary: 'Stable editor summary',
+        }
+      },
+    }
+
+    const h = await createHarness({ backend })
+    h.setAnswer(() => observation.OBSERVE_ALLOW_SESSION_LABEL)
+
+    const firstSnap = parseSnapshot(await h.executeTool('avenlo_observe_windows'))
+    const firstContext = renderContextSnapshot(await h.ctx.systemPrompt.assemble({ agent: h.agent }))
+    const firstPluginState = extractObservationPluginState(firstContext)
+    expect('observedAt' in firstPluginState.value).toBe(false)
+    expect(typeof firstSnap.observedAt).toBe('string')
+
+    await new Promise(resolve => setTimeout(resolve, 15))
+    const secondSnap = parseSnapshot(await h.executeTool('avenlo_observe_windows'))
+    expect(secondSnap.observedAt).not.toBe(firstSnap.observedAt)
+    const secondContext = renderContextSnapshot(await h.ctx.systemPrompt.assemble({ agent: h.agent }))
+    expect(secondContext).toBe(firstContext)
+
+    // A transient handle.write failure must not poison ObservationStateRegistry's dedup cache.
+    const ctxRetry = new Context()
+    cleanups.push(() => ctxRetry.fiber.dispose())
+    let obsWrites = 0
+    let obsStored: unknown
+    ctxRetry.provide('pluginState', {
+      register: () => ({
+        write: (value: unknown) => {
+          obsWrites += 1
+          if (obsWrites === 1) throw new Error('transient obs write error')
+          obsStored = value
+        },
+        read: () => obsStored as never,
+        clear: () => { obsStored = undefined },
+      }),
+    } as never)
+    const obsStates = new observation.ObservationStateRegistry(ctxRetry)
+    cleanups.push(() => obsStates.dispose())
+    const retrySid = SessionId('obs-retry-session')
+    await obsStates.attach(retrySid)
+    expect(() => obsStates.write(retrySid, {
+      observedAt: '2026-12-10T00:00:00.000Z',
+      target: 'screen',
+      elementsSummary: 'Stable',
+    })).toThrow('transient obs write error')
+    obsStates.write(retrySid, {
+      observedAt: '2026-12-10T00:00:01.000Z',
+      target: 'screen',
+      elementsSummary: 'Stable',
+    })
+    expect(obsWrites).toBe(2)
+    expect(obsStored).toMatchObject({ target: 'screen', elementsSummary: 'Stable' })
+    obsStates.write(retrySid, {
+      observedAt: '2026-12-10T00:00:02.000Z',
+      target: 'screen',
+      elementsSummary: 'Stable',
+    })
+    expect(obsWrites).toBe(2)
   })
 })

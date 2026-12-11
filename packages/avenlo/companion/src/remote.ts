@@ -72,6 +72,7 @@ export class CompanionUiRemote extends TypertRemoteService {
     private readonly publish: () => void = () => {},
     private readonly generation?: CompanionGenerationBridge,
     private readonly scheduler?: CompanionLifeScheduler,
+    private readonly readSharedMemoryCount?: (now?: number) => number,
   ) {
     super(ctx, 'avenloCompanionUi', { namespace: 'avenloCompanion' })
     const offEscalation = ctx.on('avenlo/attention-escalation-changed', () => {
@@ -169,7 +170,9 @@ export class CompanionUiRemote extends TypertRemoteService {
         ? rawSecond.trim()
         : undefined
     this.globalControl(resolvedSignal)
-    return Promise.resolve(this.store.lifeHeroSnapshot(resolvedSessionId))
+    const now = Date.now()
+    const sharedMemoryCount = this.readSharedMemoryCount?.(now)
+    return Promise.resolve(this.store.lifeHeroSnapshot(resolvedSessionId, now, sharedMemoryCount))
   }
 
   /**

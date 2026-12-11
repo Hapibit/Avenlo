@@ -727,13 +727,13 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
     dirtyConnectionRef.current.openaiBaseUrl = true
     openaiBaseUrlRef.current = candidate.baseUrl
     setOpenaiBaseUrl(candidate.baseUrl)
-    const nextAsr = candidate.recommendedAsrModel ?? candidate.asrModels[0]
+    const nextAsr = candidate.recommendedAsrModel ?? candidate.asrModels.at(0)
     if (nextAsr !== undefined && nextAsr.length > 0) {
       dirtyConnectionRef.current.openaiAsrModel = true
       openaiAsrModelRef.current = nextAsr
       setOpenaiAsrModel(nextAsr)
     }
-    const nextTts = candidate.recommendedTtsModel ?? candidate.ttsModels[0]
+    const nextTts = candidate.recommendedTtsModel ?? candidate.ttsModels.at(0)
     if (nextTts !== undefined && nextTts.length > 0) {
       dirtyConnectionRef.current.openaiTtsModel = true
       openaiTtsModelRef.current = nextTts

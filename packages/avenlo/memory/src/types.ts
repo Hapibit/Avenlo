@@ -92,6 +92,20 @@ export type MemorySource = MemorySessionSource | MemoryOwnerSource | MemorySubag
 export type MemoryScope = { kind: 'global' } | { kind: 'workspace'; workspaceId: WorkspaceId } | { kind: 'session'; sessionId: SessionId }
 /** 当前操作的真实会话/工作区；模型不得提供这两项身份。 */
 export interface MemoryView { sessionId: SessionId; workspaceId?: WorkspaceId }
+/** Hindsight 第四层认识论网络：0-LLM 贝叶斯演化信念状态（带置信度、正反证据与适用条件）。 */
+export interface MemoryBeliefState {
+  /** 经 Beta-Binomial 平滑计算的后验置信度（严格界定在 `[0.05, 0.99]`）。 */
+  readonly confidence: number
+  /** 已核实的支持证据累计权重（非负有限数）。 */
+  readonly supportingEvidence: number
+  /** 已观测的反驳/纠偏/回归反例累计权重（非负有限数）。 */
+  readonly refutingEvidence: number
+  /** 遇到反例条件分裂后细化的适用边界列表（最多 6 条，每条 `<= 120` 字节）。 */
+  readonly conditions?: readonly string[]
+  /** 最近一次信念更新的 ISO UTC 时间戳。 */
+  readonly updatedAt?: string
+}
+
 /** 直接写入或谨慎草稿的候选；历史来源与活跃派生依赖分开。 */
 export interface MemoryProposal {
   category: MemoryCategory
@@ -114,6 +128,8 @@ export interface MemoryProposal {
   tags?: readonly string[]
   /** 可选项目路径 glob 关联（如 src/api/**，最多 16 项）。 */
   globs?: readonly string[]
+  /** 可选与该记忆强绑定的工作区相对文件路径列表（最多 16 项，用于代码活性漂移检测）。 */
+  readonly anchoredPaths?: readonly string[]
   /** 可选外部资料/知识图谱/文件指针（reference 范式）。 */
   artifactRef?: string
   /** 可选多维切面标签（消灭单亲文件夹归类割裂，如 `['feedback', 'study/算法与数据结构', 'project/pitfall']`）。 */
@@ -134,6 +150,8 @@ export interface MemoryProposal {
   fsrs?: MemoryFsrsState
   /** 可选 ReasoningBank 程序性技能结构化步骤与避坑卡（steps <= 8，pitfallCues <= 6）。 */
   proceduralSkill?: ProceduralSkillSpec
+  /** 可选 Hindsight 风格 0-LLM 演化信念置信度与反例条件状态。 */
+  beliefState?: MemoryBeliefState
 }
 /** 尚未批准的候选项。 */
 export interface MemoryDraft extends MemoryProposal {
@@ -282,6 +300,7 @@ export interface MemoryRemoteEmbeddingSettings {
 
 /** 模型优先召回策略：默认 Web 开启 `model-first`（有向量用向量，无向量用对话模型建索引+语义精排，离线退回本地 BM25）。 */
 export const MEMORY_RECALL_STRATEGIES = ['model-first', 'embedding-only', 'lexical'] as const
+/** 记忆模型优先召回策略标识。 */
 export type MemoryRecallStrategy = typeof MEMORY_RECALL_STRATEGIES[number]
 
 /** 影子语义索引条目（落盘至 `memory-index.json`，可随时删除由模型/规则重建）。 */
@@ -614,6 +633,20 @@ export interface MemoryFlakyProcedureItem {
   readonly utilityScore: number
 }
 
+/** 锚定工作区文件均已从磁盘缺失或越界的代码漂移记忆项（仅只读标注与告警，绝不静默删除）。 */
+export interface MemoryCodeDriftedItem {
+  /** 发生代码漂移的记忆条目唯一身份。 */
+  readonly id: MemoryId
+  /** 记忆正文短摘。 */
+  readonly text: string
+  /** 记忆所属业务域。 */
+  readonly domain: MemoryDomain
+  /** 记忆所属可见范围类型。 */
+  readonly scopeKind: MemoryScope['kind']
+  /** 校验时已缺失或越界的工作区相对路径列表。 */
+  readonly missingPaths: readonly string[]
+}
+
 /** 0-Token 确定性记忆健康与抗腐化审计报告。 */
 export interface MemoryHealthReport {
   /** 报告生成时间（ISO UTC）。 */
@@ -634,6 +667,8 @@ export interface MemoryHealthReport {
     readonly rotCandidateCount: number
     /** 可选：检出的低可靠性程序性经验/习惯数量（仅 > 0 时透出）。 */
     readonly flakyProceduralCount?: number
+    /** 可选：检出的代码漂移记忆数量（仅 > 0 时透出）。 */
+    readonly codeDriftedCount?: number
   }
   /** 检测到的重复或近似重复活跃聚类（有界截断）。 */
   readonly duplicates: readonly MemoryDuplicateCluster[]
@@ -645,6 +680,8 @@ export interface MemoryHealthReport {
   readonly rotCandidates: readonly MemoryRotCandidate[]
   /** 可选：多次被纠正或忽略的低可靠性程序性经验/习惯（只读提示，仅 > 0 时透出）。 */
   readonly flakyProcedures?: readonly MemoryFlakyProcedureItem[]
+  /** 可选：全部具体锚定文件均已失效的代码漂移记忆项（只读提示，仅 > 0 时透出）。 */
+  readonly codeDrifted?: readonly MemoryCodeDriftedItem[]
   /** 第三层结构化主题目录汇总。 */
   readonly topicBuckets: readonly MemoryTopicBucketSummary[]
 }

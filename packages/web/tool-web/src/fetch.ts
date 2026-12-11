@@ -48,6 +48,77 @@ turndown.addRule('removeNonVisibleContent', {
   },
 })
 
+const MAIN_CONTENT_SELECTOR = 'main, article, [role="main"], [role="article"]'
+const PRESERVED_ELEMENTS = new Set(['HTML', 'BODY', 'MAIN', 'ARTICLE'])
+const PRESERVED_ROLES = new Set(['main', 'article'])
+const NAV_ROLES = new Set(['navigation'])
+const FOOTER_OR_ASIDE_ROLES = new Set(['contentinfo', 'complementary'])
+const NAV_CONTENT_SELECTOR = 'p, pre'
+const FOOTER_OR_ASIDE_CONTENT_SELECTOR = 'p, pre, h2, h3'
+const MIN_INLINE_PROSE_CHARS = 200
+
+type ChromeKind = 'nav' | 'footer-or-aside'
+
+/** Whether an element declares any role token in `targetRoles`. */
+function hasAnyRole(node: HTMLElement, targetRoles: ReadonlySet<string>): boolean {
+  const raw = node.getAttribute('role')
+  if (!raw) return false
+  return raw.trim().toLowerCase().split(/\s+/).some(role => targetRoles.has(role))
+}
+
+/** Classify chrome noise elements while leaving `<header>` and other containers alone. */
+function getChromeKind(node: HTMLElement): ChromeKind | undefined {
+  if (node.nodeName === 'NAV' || hasAnyRole(node, NAV_ROLES)) return 'nav'
+  if (
+    node.nodeName === 'FOOTER'
+    || node.nodeName === 'ASIDE'
+    || hasAnyRole(node, FOOTER_OR_ASIDE_ROLES)
+  ) return 'footer-or-aside'
+  return undefined
+}
+
+/** Measure visible non-link prose characters inside a subtree without mutating the source DOM. */
+function hasSubstantialNonLinkProse(node: HTMLElement): boolean {
+  const clone = node.cloneNode(true) as HTMLElement
+  for (const ignored of Array.from(clone.querySelectorAll('a, script, style, noscript, template, svg, [hidden], [aria-hidden="true"]'))) {
+    ignored.remove()
+  }
+  const prose = clone.textContent.replace(/\s+/g, ' ').trim()
+  return prose.length >= MIN_INLINE_PROSE_CHARS
+}
+
+/**
+ * Identify pure navigation, footer, and sidebar chrome while strictly preserving
+ * document bodies, main/article wrappers, and substantive in-article callouts/footers.
+ */
+function isPureChromeNoise(node: HTMLElement): boolean {
+  if (PRESERVED_ELEMENTS.has(node.nodeName) || hasAnyRole(node, PRESERVED_ROLES)) return false
+
+  const chromeKind = getChromeKind(node)
+  if (chromeKind === undefined) return false
+
+  if (node.querySelector(MAIN_CONTENT_SELECTOR)) return false
+
+  if (node.closest(MAIN_CONTENT_SELECTOR)) {
+    if (chromeKind === 'nav') {
+      return !node.querySelector(NAV_CONTENT_SELECTOR)
+    }
+    return !node.querySelector(FOOTER_OR_ASIDE_CONTENT_SELECTOR)
+      && !hasSubstantialNonLinkProse(node)
+  }
+
+  return true
+}
+
+turndown.addRule('removeSvgAndChromeNoise', {
+  filter(node) {
+    return node.nodeName.toUpperCase() === 'SVG' || isPureChromeNoise(node)
+  },
+  replacement() {
+    return ''
+  },
+})
+
 /** Render one GFM table cell without interpreting HTML span counts. */
 function renderTableCell(content: string, index: number): string {
   const prefix = index === 0 ? '| ' : ' '

@@ -89,10 +89,23 @@ export function resolveImageOffloadConfig(
   }
 }
 
+function hasRawImageBlock(
+  event: SessionEvent<'user/message'> | SessionEvent<'tool/result'>,
+): boolean {
+  const rawContent = event.type === 'user/message'
+    ? event.data.content
+    : event.data.message.content
+  for (const block of rawContent) {
+    if (block.type === 'image') return true
+  }
+  return false
+}
+
 function countLiveInputImages(
   session: Session,
   event: SessionEvent<'user/message'> | SessionEvent<'tool/result'>,
 ): number {
+  if (!hasRawImageBlock(event)) return 0
   const message = session.deriveEventMessage(event)
   if (message === null) return 0
   let live = 0
@@ -117,6 +130,7 @@ function offloadOldestImageOccurrences(
     // oxlint-disable-next-line typescript/no-deprecated
     const event = session.eventAt(seq)
     if (event === undefined || (event.type !== 'user/message' && event.type !== 'tool/result')) continue
+    if (!hasRawImageBlock(event)) continue
     const message = session.deriveEventMessage(event)
     if (message === null) continue
     const imageIndexes: number[] = []

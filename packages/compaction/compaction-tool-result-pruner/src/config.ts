@@ -1,12 +1,15 @@
 /** Configuration resolution for deterministic tool-result pruning. */
 
+import { resolve } from 'node:path'
 import { deepFreeze } from '@deepseek-ai/dsh-util-values'
 import type {
   AgedPruneOptions,
   DuplicatePruneOptions,
+  FoldSupersededSearchesOptions,
   ResolvedAgedPruneOptions,
   ResolvedConfig,
   ResolvedDuplicatePruneOptions,
+  ResolvedFoldSupersededSearchesOptions,
   ResolvedStaleReadPruneOptions,
   StaleReadPruneOptions,
   ToolResultPruneConfig,
@@ -41,10 +44,39 @@ export const STALE_READ_PRUNE_DEFAULTS: ResolvedStaleReadPruneOptions = deepFree
   protectRecentUserTurns: 1,
 })
 
+/** Default thresholds for folding superseded or stale search/outline outputs. */
+export const SEARCH_FOLD_DEFAULTS: ResolvedFoldSupersededSearchesOptions = deepFreeze({
+  minSearchChars: 512,
+  protectRecentUserTurns: 2,
+})
+
+/** Default minimum original code-point size before spilling full pruned output to disk. */
+export const DEFAULT_SPILL_MIN_CHARS = 4096
+
+/** Directory prefix used when creating private per-pruner ephemeral spill roots in `os.tmpdir()`. */
+export const AUTO_SPILL_DIR_PREFIX = 'dsh-tool-spill-'
+
+/** Default age cutoff (24 hours) for sweeping orphaned ephemeral auto-spill directories. */
+export const DEFAULT_AUTO_SPILL_TTL_MS = 24 * 60 * 60 * 1000
+
+/** Default tool names and prefixes protected from aged observation masking (memory, goal, todo, plan, search). */
+export const DEFAULT_PROTECTED_AGED_TOOL_NAMES: readonly string[] = deepFreeze([
+  'avenlo_memory_*',
+  'get_goal',
+  'create_goal',
+  'update_goal',
+  'todo_write',
+  'exit_plan_mode',
+  'avenlo_tools_search',
+])
+
 const CONFIG_KEYS: ReadonlySet<string> = new Set([
   'thresholdChars',
   'headChars',
   'tailChars',
+  'spillDir',
+  'spillMinChars',
+  'protectedToolNames',
 ])
 
 const AGED_OPTION_KEYS: ReadonlySet<string> = new Set([
@@ -52,6 +84,8 @@ const AGED_OPTION_KEYS: ReadonlySet<string> = new Set([
   'agedThresholdChars',
   'agedHeadChars',
   'agedTailChars',
+  'protectedToolNames',
+  'spillDir',
 ])
 
 const DUPLICATE_OPTION_KEYS: ReadonlySet<string> = new Set([
@@ -63,6 +97,13 @@ const STALE_READ_OPTION_KEYS: ReadonlySet<string> = new Set([
   'protectRecentUserTurns',
 ])
 
+const SEARCH_FOLD_OPTION_KEYS: ReadonlySet<string> = new Set([
+  'minSearchChars',
+  'protectRecentUserTurns',
+])
+
+const SURROGATE_RE = /[\uD800-\uDFFF]/
+
 /**
  * Count Unicode code points without splitting surrogate pairs or allocating
  * intermediate arrays. Semantics match `Array.from(text).length` for BMP,
@@ -71,8 +112,9 @@ const STALE_READ_OPTION_KEYS: ReadonlySet<string> = new Set([
  * @returns the Unicode code-point count.
  */
 export function codePointLength(text: string): number {
-  let count = 0
   const len = text.length
+  if (len === 0 || !SURROGATE_RE.test(text)) return len
+  let count = 0
   for (let i = 0; i < len; i += 1) {
     const code = text.charCodeAt(i)
     if (code >= 0xD800 && code <= 0xDBFF && i + 1 < len) {
@@ -95,9 +137,11 @@ export function codePointLength(text: string): number {
  */
 export function utf16IndexForCodePointOffset(text: string, targetCodePoints: number): number {
   if (targetCodePoints <= 0) return 0
+  const len = text.length
+  if (targetCodePoints >= len && !SURROGATE_RE.test(text)) return len
+  if (!SURROGATE_RE.test(text)) return targetCodePoints
   let utf16 = 0
   let cp = 0
-  const len = text.length
   while (utf16 < len && cp < targetCodePoints) {
     const code = text.charCodeAt(utf16)
     if (code >= 0xD800 && code <= 0xDBFF && utf16 + 1 < len) {
@@ -115,6 +159,67 @@ export function utf16IndexForCodePointOffset(text: string, targetCodePoints: num
 }
 
 /**
+ * Normalize `'auto'` or an explicit filesystem directory for reversible tool-result spilling.
+ * `'auto'` stays symbolic so config resolution stays side-effect-free and each pruner lazily
+ * allocates its own private `0o700` temp directory on first spill.
+ * @param raw - raw `spillDir` option.
+ * @param scope - owner config label used in error messages.
+ * @returns `'auto'`, resolved absolute directory path, or `undefined` when omitted.
+ */
+export function normalizeSpillDir(raw: string | undefined, scope: string): string | undefined {
+  if (raw === undefined) return undefined
+  if (typeof raw !== 'string') {
+    throw new Error(`${scope}: spillDir must be a non-empty string`)
+  }
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) {
+    throw new Error(`${scope}: spillDir must be a non-empty string`)
+  }
+  return trimmed === 'auto' ? 'auto' : resolve(trimmed)
+}
+
+function normalizeProtectedToolNames(
+  raw: readonly string[] | undefined,
+  scope: string,
+): readonly string[] | undefined {
+  if (raw === undefined) return undefined
+  if (!Array.isArray(raw)) {
+    throw new Error(`${scope}: protectedToolNames must be an array of non-empty strings`)
+  }
+  const out: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string' || item.trim().length === 0) {
+      throw new Error(`${scope}: protectedToolNames entries must be non-empty strings`)
+    }
+    out.push(item.trim())
+  }
+  return out
+}
+
+/**
+ * Determine whether `toolName` is exempt from aged observation masking under `patterns`
+ * (supporting exact tool names and trailing-`*` prefix wildcards such as `'avenlo_memory_*'`).
+ * @param toolName - tool name resolved from the corresponding `tool/call`.
+ * @param patterns - exact names or trailing-`*` prefix patterns.
+ * @returns `true` when the tool output must stay protected from aged masking.
+ */
+export function isProtectedToolName(
+  toolName: string | undefined,
+  patterns: readonly string[],
+): boolean {
+  if (toolName === undefined || toolName.length === 0 || patterns.length === 0) return false
+  for (const pattern of patterns) {
+    if (pattern.endsWith('*')) {
+      const prefix = pattern.slice(0, -1)
+      if (toolName.startsWith(prefix)) return true
+    } else if (toolName === pattern) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
  * Resolve and validate pruning budgets.
  * @param config - raw plugin configuration.
  * @returns a detached deeply immutable configuration.
@@ -124,15 +229,24 @@ export function resolveConfig(config: ToolResultPruneConfig = {}): ResolvedConfi
     if (!CONFIG_KEYS.has(key)) {
       throw new Error(
         `ToolResultPruneConfig: unknown key "${key}" `
-        + '(allowed: thresholdChars, headChars, tailChars)',
+        + '(allowed: thresholdChars, headChars, tailChars, spillDir, spillMinChars, protectedToolNames)',
       )
     }
+  }
+
+  const spillDir = normalizeSpillDir(config.spillDir, 'ToolResultPruneConfig')
+  const protectedToolNames = normalizeProtectedToolNames(config.protectedToolNames, 'ToolResultPruneConfig')
+  if (config.spillMinChars !== undefined) {
+    assertPositiveInteger('ToolResultPruneConfig', 'spillMinChars', config.spillMinChars)
   }
 
   const resolved: ResolvedConfig = {
     thresholdChars: config.thresholdChars ?? DEFAULTS.thresholdChars,
     headChars: config.headChars ?? DEFAULTS.headChars,
     tailChars: config.tailChars ?? DEFAULTS.tailChars,
+    ...(spillDir === undefined ? {} : { spillDir }),
+    ...(config.spillMinChars === undefined ? {} : { spillMinChars: config.spillMinChars }),
+    ...(protectedToolNames === undefined ? {} : { protectedToolNames }),
   }
   assertPositiveInteger('ToolResultPruneConfig', 'thresholdChars', resolved.thresholdChars)
   assertNonNegativeInteger('ToolResultPruneConfig', 'headChars', resolved.headChars)
@@ -160,16 +274,21 @@ export function resolveAgedPruneOptions(options: AgedPruneOptions = {}): Resolve
     if (!AGED_OPTION_KEYS.has(key)) {
       throw new Error(
         `AgedPruneOptions: unknown key "${key}" `
-        + '(allowed: protectRecentUserTurns, agedThresholdChars, agedHeadChars, agedTailChars)',
+        + '(allowed: protectRecentUserTurns, agedThresholdChars, agedHeadChars, agedTailChars, protectedToolNames, spillDir)',
       )
     }
   }
+
+  const spillDir = normalizeSpillDir(options.spillDir, 'AgedPruneOptions')
+  const protectedToolNames = normalizeProtectedToolNames(options.protectedToolNames, 'AgedPruneOptions')
 
   const resolved: ResolvedAgedPruneOptions = {
     protectRecentUserTurns: options.protectRecentUserTurns ?? AGED_PRUNE_DEFAULTS.protectRecentUserTurns,
     agedThresholdChars: options.agedThresholdChars ?? AGED_PRUNE_DEFAULTS.agedThresholdChars,
     agedHeadChars: options.agedHeadChars ?? AGED_PRUNE_DEFAULTS.agedHeadChars,
     agedTailChars: options.agedTailChars ?? AGED_PRUNE_DEFAULTS.agedTailChars,
+    ...(protectedToolNames === undefined ? {} : { protectedToolNames }),
+    ...(spillDir === undefined ? {} : { spillDir }),
   }
   assertNonNegativeInteger('AgedPruneOptions', 'protectRecentUserTurns', resolved.protectRecentUserTurns)
   assertPositiveInteger('AgedPruneOptions', 'agedThresholdChars', resolved.agedThresholdChars)
@@ -235,6 +354,32 @@ export function resolveStaleReadPruneOptions(
   }
   assertPositiveInteger('StaleReadPruneOptions', 'minStaleReadChars', resolved.minStaleReadChars)
   assertNonNegativeInteger('StaleReadPruneOptions', 'protectRecentUserTurns', resolved.protectRecentUserTurns)
+  return deepFreeze(structuredClone(resolved))
+}
+
+/**
+ * Resolve and validate options for folding superseded or stale search/outline outputs.
+ * @param options - optional overrides for minimum search size and recent-turn protection.
+ * @returns a detached deeply immutable search-folding configuration.
+ */
+export function resolveFoldSupersededSearchesOptions(
+  options: FoldSupersededSearchesOptions = {},
+): ResolvedFoldSupersededSearchesOptions {
+  for (const key of Object.keys(options)) {
+    if (!SEARCH_FOLD_OPTION_KEYS.has(key)) {
+      throw new Error(
+        `FoldSupersededSearchesOptions: unknown key "${key}" `
+        + '(allowed: minSearchChars, protectRecentUserTurns)',
+      )
+    }
+  }
+
+  const resolved: ResolvedFoldSupersededSearchesOptions = {
+    minSearchChars: options.minSearchChars ?? SEARCH_FOLD_DEFAULTS.minSearchChars,
+    protectRecentUserTurns: options.protectRecentUserTurns ?? SEARCH_FOLD_DEFAULTS.protectRecentUserTurns,
+  }
+  assertPositiveInteger('FoldSupersededSearchesOptions', 'minSearchChars', resolved.minSearchChars)
+  assertNonNegativeInteger('FoldSupersededSearchesOptions', 'protectRecentUserTurns', resolved.protectRecentUserTurns)
   return deepFreeze(structuredClone(resolved))
 }
 

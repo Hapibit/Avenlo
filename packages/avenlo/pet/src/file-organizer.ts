@@ -1055,7 +1055,7 @@ export class PetFileOrganizer {
    */
   listEntries(options?: PetListOrganizedEntriesRequest): readonly PetOrganizedEntry[] {
     const safeLimit = clampOrganizedEntriesLimit(options?.limit)
-    const rawStatus = options?.status ?? 'all'
+    const rawStatus: unknown = options?.status ?? 'all'
     if (rawStatus !== 'all' && rawStatus !== 'moved' && rawStatus !== 'undone') {
       throw new Error('pet: invalid organize entry status filter')
     }

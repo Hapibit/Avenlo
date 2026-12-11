@@ -99,13 +99,13 @@ export function parseCliArgs(raw: string): string[] {
   let tokenStarted = false
 
   for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i]!
+    const ch = raw.charAt(i)
     if (quote !== null) {
       if (ch === quote) {
         quote = null
       } else if (ch === '\\' && quote === '"' && i + 1 < raw.length) {
         i += 1
-        current += raw[i]!
+        current += raw.charAt(i)
       } else {
         current += ch
       }
@@ -194,9 +194,9 @@ export class McpServersController {
       refresh: () => { void this.load(true) },
       openAdd: () => { this.openAdd() },
       closeAdd: () => { this.closeAdd() },
-      addServer: (input) => this.addServer(input),
+      addServer: input => this.addServer(input),
       setEnabled: (serverName, enabled) => this.setEnabled(serverName, enabled),
-      reconnect: (serverName) => this.reconnect(serverName),
+      reconnect: serverName => this.reconnect(serverName),
       requestDelete: (server) => { this.requestDelete(server) },
       cancelDelete: () => { this.cancelDelete() },
       confirmDelete: () => this.confirmDelete(),
@@ -213,7 +213,7 @@ export class McpServersController {
 
   /** Refresh server list from Host. */
   async load(isRefresh = false): Promise<void> {
-    if (this.disposed) return
+    if (this.isDisposed()) return
     const probe = this.probe()
     if (typeof probe?.mcpListServers !== 'function') {
       this.patch({ status: 'unavailable', refreshing: false })
@@ -227,7 +227,7 @@ export class McpServersController {
     })
     try {
       const result = await probe.mcpListServers()
-      if (this.disposed || seq !== this.loadSeq) return
+      if (this.isDisposed() || seq !== this.loadSeq) return
       if (!result.ok) {
         this.patch({
           status: current.status === 'ready' ? 'ready' : 'error',
@@ -244,7 +244,7 @@ export class McpServersController {
         servers: result.value.servers,
       })
     } catch (error) {
-      if (this.disposed || seq !== this.loadSeq) return
+      if (this.isDisposed() || seq !== this.loadSeq) return
       this.patch({
         status: current.status === 'ready' ? 'ready' : 'error',
         refreshing: false,
@@ -348,7 +348,7 @@ export class McpServersController {
         error: diag.error,
         timestamp: Date.now(),
       })
-      const updated = this.store.getSnapshot().servers.map((server) => (
+      const updated = this.store.getSnapshot().servers.map(server => (
         server.serverName === serverName
           ? {
             ...server,
@@ -401,8 +401,9 @@ export class McpServersController {
         this.patch({ deleting: false, deleteTarget: null, notice: this.nextErrorNotice(result.value.error ?? '') })
         return
       }
-      const nextDiagnostics = { ...this.store.getSnapshot().diagnostics }
-      delete nextDiagnostics[target.serverName]
+      const nextDiagnostics = Object.fromEntries(
+        Object.entries(this.store.getSnapshot().diagnostics).filter(([name]) => name !== target.serverName),
+      )
       this.patch({
         deleting: false,
         deleteTarget: null,
@@ -420,8 +421,12 @@ export class McpServersController {
     this.patch({ notice: null })
   }
 
+  private isDisposed(): boolean {
+    return this.disposed
+  }
+
   private probe(): MaybeMcpProbe | undefined {
-    return this.ctx.remote?.pluginRegistryProbe
+    return this.ctx.get('remote')?.pluginRegistryProbe
   }
 
   private nextErrorNotice(reason: string): McpNotice {

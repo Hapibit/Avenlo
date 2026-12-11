@@ -18,7 +18,7 @@ afterEach(() => {
 })
 
 const SID = SessionId('chat-actions-session')
-const t: ChatNodeViewProps<'user'>['t'] = makeTranslate(en, commonEn) as never
+const t: ChatNodeViewProps<'user'>['t'] = makeTranslate(en, commonEn)
 
 function makeHooks(snapshot: ReturnType<typeof chatSnapshotFixture>, options?: {
   running?: boolean

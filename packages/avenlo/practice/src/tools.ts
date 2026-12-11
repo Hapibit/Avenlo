@@ -1308,14 +1308,35 @@ export function createPracticeToolGuard(
         })
       }
 
-      if (!raw && resolved !== undefined && !resolved.throughSymlink && isTestFilePath(targetLabel)) {
-        const candidate = reconstructCandidateContent(exec.name, exec.arguments, resolved.absPath)
+      const targetsTestFile = isTestFilePath(targetLabel)
+        || (resolved !== undefined && isTestFilePath(resolved.canonicalRelPath))
+
+      if (!raw && targetsTestFile) {
+        if (resolved === undefined) {
+          const msg = confirmPrompt.locale === 'en'
+            ? `Practice guard blocked unverified mutation "${exec.name}" on test path "${targetLabel}": `
+              + 'target path could not be safely resolved inside the workspace.'
+            : `自主实践保护已拦截对测试路径「${targetLabel}」的不可验证修改 "${exec.name}"：无法在当前工作区内安全解析目标路径。`
+          return appendBlockedMarker(msg, {
+            marker: 'avenlo-practice-blocked',
+            tool: exec.name,
+            path: targetLabel,
+            reason: 'test-weakening',
+            canRequestOneTimeAllow: false,
+          })
+        }
+        const candidate = reconstructCandidateContent(exec.name, exec.arguments, resolved.absPath, resolved.lexicalAbsPath)
         if (!candidate.known) {
-          if (existsSync(resolved.absPath)) {
+          const normalizedTool = exec.name.trim().toLowerCase()
+          const requiresVerifiedContent = existsSync(resolved.absPath)
+            || resolved.throughSymlink
+            || normalizedTool === 'apply_patch'
+            || normalizedTool === 'patch'
+          if (requiresVerifiedContent) {
             const msg = confirmPrompt.locale === 'en'
-              ? `Practice guard blocked unverified mutation "${exec.name}" on existing test file "${targetLabel}": `
+              ? `Practice guard blocked unverified mutation "${exec.name}" on test file "${targetLabel}": `
                 + 'use structured edit/write tools so test integrity can be verified.'
-              : `自主实践保护已拦截对既有测试文件「${targetLabel}」的不可验证修改 "${exec.name}"：请改用结构化编辑工具以便校验测试完整性。`
+              : `自主实践保护已拦截对测试文件「${targetLabel}」的不可验证修改 "${exec.name}"：请改用结构化编辑工具以便校验测试完整性。`
             return appendBlockedMarker(msg, {
               marker: 'avenlo-practice-blocked',
               tool: exec.name,

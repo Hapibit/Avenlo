@@ -24,9 +24,11 @@ import {
 import { registerExperienceTools } from './experience-tools.ts'
 import { registerMemoryTools } from './tools.ts'
 import { isPetEphemeralSession } from './cues.ts'
-import { computeAdoptedMemoryIds, inferRecallQueryDomain } from './retrieval-harness.ts'
-import { isStudyMemoryText } from './confirmation-policy.ts'
+import { CausalOutcomeTracker, computeAdoptedMemoryIds, inferRecallQueryDomain } from './retrieval-harness.ts'
+import { isStudyMemoryText, isUserCorrectionOrDissatisfaction } from './confirmation-policy.ts'
 import { needsSensitiveConfirmation } from './evolution.ts'
+import { experienceCandidates } from './experience.ts'
+import { isOwnerSource } from './sources.ts'
 import { resolveWorkspaceAnchors } from './memory-cards.ts'
 import { consolidateCues, MemoryUiRemote } from './remote.ts'
 import { enrichMemoryCardsWithModel, type ModelIndexRetryState } from './llm-index.ts'
@@ -140,6 +142,7 @@ export type {
   MemoryBailianModel,
   MemoryBailianRegion,
   MemoryCategory,
+  MemoryCodeDriftedItem,
   MemoryConsolidateResult,
   MemoryConsolidateService,
   MemoryConsolidateTrigger,
@@ -184,17 +187,54 @@ export { MIN_COSINE_SIMILARITY } from './semantic.ts'
 export type { VectorCacheLike } from './vector-cache.ts'
 export {
   applyRetrievalFeedback,
+  CausalOutcomeTracker,
   DEFAULT_MEMO_HARNESS_KNOBS,
   defaultMemoHarnessState,
+  evaluateTurnCausalOutcome,
+  isVerificationToolCall,
+  MAX_CAUSAL_EVALUATED_TURNS,
   parseMemoHarnessState,
 } from './retrieval-harness.ts'
 export type {
+  CausalToolRecord,
   MemoHarnessKnobs,
   MemoHarnessState,
   MemoHarnessStats,
   RetrievalFeedbackEvent,
   RetrievalFeedbackKind,
+  TurnCausalDecision,
+  TurnCausalInput,
 } from './retrieval-harness.ts'
+export {
+  assertSafeWorkspaceMetadataPaths,
+  collectConcreteAnchoredPaths,
+  extractAnchoredWorkspacePaths,
+  MemoryCodeLivenessChecker,
+  normalizeWorkspaceRelativePath,
+} from './code-grounding.ts'
+export type {
+  CodeLivenessStatus,
+  ExtractAnchoredWorkspacePathsInput,
+  MemoryCodeLivenessCheckerOptions,
+  SafeRelativePathResult,
+  WorkspaceMetadataPathsInput,
+} from './code-grounding.ts'
+export {
+  CANONICAL_TECH_SLOTS,
+  evaluateSlotFirewall,
+  extractSlotsFromText,
+  formatActiveSlotProfileKey,
+  resolveActiveSlotProfile,
+  WorkspaceManifestCache,
+} from './slot-firewall.ts'
+export type {
+  ActiveSlotProfile,
+  CanonicalTechSlot,
+  ResolveActiveSlotProfileParams,
+  SlotExtractionOptions,
+  SlotFirewallDecision,
+  SlotValueSet,
+} from './slot-firewall.ts'
 export { MIN_BM25_SCORE, prepareBM25Tokens, STOP_HAN_CHARS } from './bm25.ts'
 export type { WeightedToken } from './bm25.ts'
 export {
@@ -246,8 +286,27 @@ export {
   rerankProceduralCandidatesWithQValue,
 } from './store-recall.ts'
 export type { BM25CacheStats } from './store-recall.ts'
-export { distillProceduralSkill } from './experience.ts'
-export type { ExperienceCandidate } from './experience.ts'
+export { buildAutonomousRecoveryProposal, distillProceduralSkill, experienceCandidates } from './experience.ts'
+export type { AutonomousRecoveryDraftInput, ExperienceCandidate, PlannedAutonomousRecoveryDraft } from './experience.ts'
+export {
+  classifyTurnCompartment,
+  evaluateCompartmentForPassiveRecall,
+  isUserCorrectionOrDissatisfaction,
+} from './confirmation-policy.ts'
+export type {
+  CompartmentEvaluationResult,
+  EvaluateCompartmentParams,
+  TurnCompartment,
+} from './confirmation-policy.ts'
+export {
+  AUTO_RECALL_CIRCUIT_BREAK_SCORE,
+  CAUSAL_REGRESSION_DELTA,
+  CAUSAL_VERIFIED_PASS_DELTA,
+  CORE_MEMORY_CIRCUIT_BREAK_SCORE,
+  UNADOPTED_UTILITY_FLOOR,
+  UTILITY_MAX_SCORE,
+  UTILITY_MIN_SCORE,
+} from './store-usage.ts'
 export { registerMemoryToolWithDeferral } from './tools.ts'
 export {
   isLiveNonSubagentRoot,
@@ -363,10 +422,16 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   }
   let vectorWarmupTimer: ReturnType<typeof setTimeout> | undefined
   let modelIndexWarmupTimer: ReturnType<typeof setTimeout> | undefined
+  let deferredAnchorTimer: ReturnType<typeof setTimeout> | undefined
   let modelIndexWarmupCtrl: AbortController | undefined
   let modelIndexWarmupInFlight = false
+  let initialWarmupScheduled = false
   const failedModelIndexAttempts = new Map<string, ModelIndexRetryState>()
   ctx.effect(() => () => {
+    if (deferredAnchorTimer !== undefined) {
+      clearTimeout(deferredAnchorTimer)
+      deferredAnchorTimer = undefined
+    }
     if (vectorWarmupTimer !== undefined) {
       clearTimeout(vectorWarmupTimer)
       vectorWarmupTimer = undefined
@@ -465,7 +530,14 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   }>()
   const lastZeroHitPreRecall = new Map<SessionId, { readonly query: string; readonly at: number }>()
   const recentSearchHitsBySession = new Map<SessionId, Set<MemoryId>>()
+  const lastTurnRecalledIdsBySession = new Map<SessionId, readonly MemoryId[]>()
+  const pendingTurnRecalledIdsBySession = new Map<SessionId, readonly MemoryId[]>()
   const turnHelpfulCandidates = new Map<SessionId, Set<MemoryId>>()
+  const turnAdoptionSignals = new Map<SessionId, {
+    turn: number
+    readonly assistantParts: string[]
+    readonly toolArgParts: string[]
+  }>()
   const taintedSessions = new Set<string>()
   const trustedRelayMsgIds = new Set<string>()
   const recordTrustedRelayMessage = (msgId: string): void => {
@@ -529,10 +601,12 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   }
   const syncRegisteredWorkspaceAnchors = () => {
     if (lifetime.signal.aborted) return
-    const workspaces = ctx.get('workspaceRegistry')?.list() ?? []
+    const registry = ctx.get('workspaceRegistry')
+    const workspaces = typeof registry?.list === 'function' ? registry.list() : []
     for (const ws of workspaces) {
-      const wsPath = (ws as { readonly path?: unknown }).path
+      const wsPath = ws.path
       if (typeof wsPath !== 'string' || wsPath.trim().length === 0) continue
+      store.registerWorkspaceRoot(ws.id, wsPath)
       if (anchoredWorkspacePaths.get(ws.id) === wsPath) continue
       anchoredWorkspacePaths.set(ws.id, wsPath)
       void resolveWorkspaceAnchors(wsPath)
@@ -623,10 +697,43 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     },
   )
   store.setRecallStrategyResolver(getRecallStrategy)
+  store.setWorkspaceRootResolver((wsId) => {
+    const registry = ctx.get('workspaceRegistry')
+    if (registry === undefined) return undefined
+    const ws = typeof registry.get === 'function'
+      ? registry.get(wsId)
+      : (typeof registry.list === 'function' ? registry.list().find(item => item.id === wsId) : undefined)
+    const wsPath = ws?.path
+    return typeof wsPath === 'string' && wsPath.trim().length > 0 ? wsPath : undefined
+  })
   syncRegisteredWorkspaceAnchors()
-  // 启动后异步增量补热既有活跃记忆的向量与 model-first 别名索引，消除冷启动检索退化。
-  scheduleVectorWarmup()
-  scheduleModelIndexWarmup()
+  deferredAnchorTimer = setTimeout(() => {
+    deferredAnchorTimer = undefined
+    if (!lifetime.signal.aborted) syncRegisteredWorkspaceAnchors()
+  }, 0)
+  deferredAnchorTimer.unref()
+  const causalTracker = new CausalOutcomeTracker()
+  const pendingMutatingToolCalls = new Set<string>()
+  const MUTATING_WORKSPACE_TOOL_RE = new RegExp(
+    '(?:write|edit|patch|delete|remove|unlink|rename|move|create|apply_edits|shell|bash|exec|run_command|run_code)',
+    'iu',
+  )
+  const invalidateLivenessForSession = (sessionId: SessionId) => {
+    let wsId: WorkspaceId | undefined
+    try {
+      wsId = memoryView(ctx, sessionId).workspaceId
+    } catch {
+      wsId = undefined
+    }
+    const wsRoot = store.resolveWorkspaceRoot(wsId)
+    store.invalidateCodeLivenessCache(wsRoot)
+  }
+  const scheduleInitialWarmupOnce = (): void => {
+    if (initialWarmupScheduled || lifetime.signal.aborted) return
+    initialWarmupScheduled = true
+    scheduleVectorWarmup()
+    scheduleModelIndexWarmup()
+  }
   ctx.on('internal/config', function (this: Fiber, _raw, next) {
     const raw: unknown = next()
     if (this !== ctx.fiber) return raw
@@ -656,7 +763,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       if (agent === undefined || !isLiveNonSubagentRoot(agents, agent)) return ''
       try {
         const view = memoryView(ctx, agent.session.id)
-        const visibleSeqs = new Set(agent.session.surface.nodes)
+        const visibleSeqs = getVisibleSeqs(agent.session)
         const maxTotalChars = 1200
         const maxTotalBytes = 3600
         const summary = store.renderVoiceSummary(view, 10, 900)
@@ -773,6 +880,36 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     listPendingPetSessionIds: () => store.listPendingPetSessionIds(),
   })
   new MemoryUiRemote(ctx, store, host, lifetime.signal, observe, getRecallStrategy)
+  const visibleSeqsCache = new WeakMap<
+    Agent['session'],
+    {
+      readonly nodesRef: readonly number[]
+      readonly length: number
+      readonly lastSeq: number | undefined
+      readonly replaceGeneration: number
+      readonly seqs: ReadonlySet<number>
+    }
+  >()
+  const getVisibleSeqs = (session: Agent['session']): ReadonlySet<number> => {
+    const surface = session.surface
+    const nodes = surface.nodes
+    const length = nodes.length
+    const lastSeq = length > 0 ? nodes[length - 1] : undefined
+    const replaceGeneration = surface.replaceGeneration
+    const cached = visibleSeqsCache.get(session)
+    if (
+      cached !== undefined
+      && cached.nodesRef === nodes
+      && cached.length === length
+      && cached.lastSeq === lastSeq
+      && cached.replaceGeneration === replaceGeneration
+    ) {
+      return cached.seqs
+    }
+    const seqs = new Set<number>(nodes)
+    visibleSeqsCache.set(session, { nodesRef: nodes, length, lastSeq, replaceGeneration, seqs })
+    return seqs
+  }
   const hasPriorHistoryRecallOnSurface = (session: Agent['session']): boolean => {
     const surfaceMessages = session.deriveSurfaceMessages()
     for (const entry of surfaceMessages) {
@@ -804,7 +941,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       const agent = context.agent
       const agents = ctx.get('agents')
       if (agent === undefined || !isLiveNonSubagentRoot(agents, agent)) return ''
-      const visibleSeqs = new Set(agent.session.surface.nodes)
+      syncRegisteredWorkspaceAnchors()
+      const visibleSeqs = getVisibleSeqs(agent.session)
       const view = memoryView(ctx, agent.session.id)
       const maxRecentBytes = config.maxRecentBytes ?? 4096
       const replaceGeneration = agent.session.surface.replaceGeneration
@@ -818,7 +956,14 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         || existing.maxRecentBytes !== maxRecentBytes
       ) {
         pendingRootDeltaCommits.delete(agent.session.id)
-        const snap = store.renderStableContextSnapshot(agent.session.id, visibleSeqs, view, maxRecentBytes)
+        const firstTurnQuery = context.pendingUserTexts?.join('\n').trim()
+        const snap = store.renderStableContextSnapshot(
+          agent.session.id,
+          visibleSeqs,
+          view,
+          maxRecentBytes,
+          firstTurnQuery !== undefined && firstTurnQuery.length > 0 ? { query: firstTurnQuery } : undefined,
+        )
         const prevDeliveredRecalled = new Set<MemoryId>(existing?.deliveredRecalledIds ?? [])
         if (existing !== undefined && existing.baselineCommitted) {
           for (const id of existing.deliveredCoreIds) prevDeliveredRecalled.add(id)
@@ -1000,10 +1145,47 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     }
     const agents = ctx.get('agents')
     if (!isLiveNonSubagentRoot(agents, agent)) return decision
-    await store.syncIfStaleOnDisk({ readOnly: true }).catch(() => false)
-    const visibleSeqs = new Set(agent.session.surface.nodes)
+    syncRegisteredWorkspaceAnchors()
+    const syncedOnEntry = await store.syncIfStaleOnDisk({ readOnly: true }).then(() => true, () => false)
+    const visibleSeqs = getVisibleSeqs(agent.session)
     const view = memoryView(ctx, agent.session.id)
     const maxRecentBytes = config.maxRecentBytes ?? 4096
+    let latestUserText = ''
+    const priorUserTexts: string[] = []
+    for (let idx = messages.length - 1; idx >= 0; idx -= 1) {
+      const message = messages[idx]
+      if (message === undefined) continue
+      const sourceKind: string = message.source.kind
+      let extracted: string | undefined
+      if (
+        (sourceKind === 'user' || sourceKind === 'avenlo-pet')
+        && !('principal' in message.source && message.source.principal !== undefined)
+      ) {
+        const joined = message.content
+          .filter(block => block.type === 'text')
+          .map(block => block.text)
+          .join('\n')
+          .trim()
+        if (joined.length > 0 && !joined.startsWith('[avenlo-companion:')) {
+          extracted = joined
+        }
+      } else if (message.source.kind === 'avenlo-voice') {
+        const msgId = typeof message.id === 'string' && message.id.length > 0 ? String(message.id) : undefined
+        const verified = msgId === undefined
+          ? undefined
+          : ctx.get('avenloVoicePresence')?.verifiedAsrTextForMessage?.(agent.session.id, msgId)?.trim()
+        if (verified !== undefined && verified.length > 0) {
+          extracted = verified
+        }
+      }
+      if (extracted === undefined) continue
+      if (latestUserText.length === 0) {
+        latestUserText = extracted
+      } else {
+        priorUserTexts.push(extracted.slice(0, 120))
+        if (priorUserTexts.length >= 2) break
+      }
+    }
     const currentWorkspaceKey = view.workspaceId === undefined ? undefined : String(view.workspaceId)
     const rawRootProj = rootCoreProjections.get(agent.session.id)
     const rootProj = rawRootProj !== undefined
@@ -1065,7 +1247,13 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       if (invalidationItems.length > 0) {
         invalidationBlock = `<memory_invalidation>\n以下先前注入 <core_memory> 的条目已被撤销或更正，请勿继续沿用：${invalidationItems.join('；')}\n</memory_invalidation>`
       }
-      const newlyAddedCore = store.listActiveCoreCandidates(agent.session.id, visibleSeqs, view, maxRecentBytes)
+      const newlyAddedCore = store.listActiveCoreCandidates(
+        agent.session.id,
+        visibleSeqs,
+        view,
+        maxRecentBytes,
+        latestUserText.length > 0 ? { query: latestUserText } : undefined,
+      )
         .filter(item => !effectiveDeliveredIds.has(item.id))
         .slice(0, MAX_CORE_UPDATE_DELTA)
       if (newlyAddedCore.length > 0) {
@@ -1077,42 +1265,6 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         }
         const lines = newlyAddedCore.map(item => `[${item.category}/${item.scope}] ${item.text}`)
         coreUpdateBlock = `<memory_update>\n以下本会话中途新增或更正的核心记忆已生效（为保护前缀缓存未改写前文 <core_memory>）：${lines.join('；')}\n</memory_update>`
-      }
-    }
-    let latestUserText = ''
-    const priorUserTexts: string[] = []
-    for (let idx = messages.length - 1; idx >= 0; idx -= 1) {
-      const message = messages[idx]
-      if (message === undefined) continue
-      const sourceKind: string = message.source.kind
-      let extracted: string | undefined
-      if (
-        (sourceKind === 'user' || sourceKind === 'avenlo-pet')
-        && !('principal' in message.source && message.source.principal !== undefined)
-      ) {
-        const joined = message.content
-          .filter(block => block.type === 'text')
-          .map(block => block.text)
-          .join('\n')
-          .trim()
-        if (joined.length > 0 && !joined.startsWith('[avenlo-companion:')) {
-          extracted = joined
-        }
-      } else if (message.source.kind === 'avenlo-voice') {
-        const msgId = typeof message.id === 'string' && message.id.length > 0 ? String(message.id) : undefined
-        const verified = msgId === undefined
-          ? undefined
-          : ctx.get('avenloVoicePresence')?.verifiedAsrTextForMessage?.(agent.session.id, msgId)?.trim()
-        if (verified !== undefined && verified.length > 0) {
-          extracted = verified
-        }
-      }
-      if (extracted === undefined) continue
-      if (latestUserText.length === 0) {
-        latestUserText = extracted
-      } else {
-        priorUserTexts.push(extracted.slice(0, 120))
-        if (priorUserTexts.length >= 2) break
       }
     }
     let recalled = ''
@@ -1141,6 +1293,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         combinedSignal,
         recentRecalled.size === 0 ? undefined : recentRecalled,
         excludedIds,
+        syncedOnEntry ? { skipSyncProbe: true } : undefined,
       )
       recalled = recalledOutcome.text
       if (recalled.length === 0) {
@@ -1159,6 +1312,12 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
             hitSet.delete(oldest.value)
           }
           recentSearchHitsBySession.set(agent.session.id, hitSet)
+          pendingTurnRecalledIdsBySession.set(agent.session.id, recalledOutcome.ids.slice(0, 5))
+          while (pendingTurnRecalledIdsBySession.size > 256) {
+            const oldest = pendingTurnRecalledIdsBySession.keys().next()
+            if (oldest.done) break
+            pendingTurnRecalledIdsBySession.delete(oldest.value)
+          }
           if (!isAgentInReadOnlyPlanMode(ctx, agent)) {
             const helpfulSet = turnHelpfulCandidates.get(agent.session.id) ?? new Set<MemoryId>()
             for (const id of recalledOutcome.ids) helpfulSet.add(id)
@@ -1211,6 +1370,10 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   }
   const stagedPedagogyDraftKeysBySession = new Map<SessionId, Set<string>>()
   const pedagogyAbortBySession = new Map<SessionId, AbortController>()
+  const MAX_SESSION_AUTONOMOUS_RECOVERY_DRAFTS = 2
+  const autonomousRecoveryDraftsBySession = new Map<SessionId, number>()
+  const autonomousRecoveryQueueBySession = new Map<SessionId, Promise<void>>()
+  const autonomousRecoveryAbortBySession = new Map<SessionId, AbortController>()
   ctx.on('avenlo/pedagogy-transfer-check', (rawPayload) => {
     if (lifetime.signal.aborted) return
     const parsed = parsePedagogyTransferCheckPayload(rawPayload)
@@ -1378,15 +1541,30 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     pendingRootDeltaCommits.delete(session.id)
     lastZeroHitPreRecall.delete(session.id)
     recentSearchHitsBySession.delete(session.id)
+    lastTurnRecalledIdsBySession.delete(session.id)
+    pendingTurnRecalledIdsBySession.delete(session.id)
     turnHelpfulCandidates.delete(session.id)
+    turnAdoptionSignals.delete(session.id)
     taintedSessions.delete(session.id)
     stagedPedagogyDraftKeysBySession.delete(session.id)
+    autonomousRecoveryDraftsBySession.delete(session.id)
+    autonomousRecoveryQueueBySession.delete(session.id)
     const pedagogyAbort = pedagogyAbortBySession.get(session.id)
     if (pedagogyAbort !== undefined) {
       pedagogyAbort.abort(new Error('session disposed'))
       pedagogyAbortBySession.delete(session.id)
     }
+    const recoveryAbort = autonomousRecoveryAbortBySession.get(session.id)
+    if (recoveryAbort !== undefined) {
+      recoveryAbort.abort(new Error('session disposed'))
+      autonomousRecoveryAbortBySession.delete(session.id)
+    }
     clearCompactionConsolidation(session.id)
+    causalTracker.clearSession(session.id)
+    const callPrefix = `${session.id}:`
+    for (const callKey of [...pendingMutatingToolCalls]) {
+      if (callKey.startsWith(callPrefix)) pendingMutatingToolCalls.delete(callKey)
+    }
   }, { global: true })
   ctx.on('session/event', (session, event) => {
     if (ctx.get('sessionQuery') !== undefined) {
@@ -1488,7 +1666,9 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       const liveRoot = findLiveRootForSession(session.id)
       if (liveRoot !== undefined && liveRoot.session.isOwnSeq(event.seq)) {
         let userText: string | undefined
+        let ownerInputText: string | undefined
         const eventSourceKind: string = event.data.source.kind
+        const msgId = typeof event.data.id === 'string' && event.data.id.length > 0 ? String(event.data.id) : undefined
         if (
           (eventSourceKind === 'user' || eventSourceKind === 'avenlo-pet')
           && !('principal' in event.data.source && event.data.source.principal !== undefined)
@@ -1496,11 +1676,34 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           const joined = event.data.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim()
           if (!joined.startsWith('[avenlo-companion:')) {
             userText = joined
+            if (event.data.source.kind === 'user' && isOwnerSource(event.data.source) && joined.length > 0) {
+              ownerInputText = joined
+            } else if (eventSourceKind === 'avenlo-pet' && msgId !== undefined) {
+              const verifiedPet = ctx.get('avenloPetPresence')?.verifiedPetTextForMessage?.(session.id, msgId)?.trim()
+              if (verifiedPet !== undefined && verifiedPet.length > 0 && !verifiedPet.startsWith('[avenlo-companion:')) {
+                ownerInputText = verifiedPet
+              } else if (ctx.get('avenloPetPresence')?.isVerifiedPetMessage?.(session.id, msgId) === true && joined.length > 0) {
+                ownerInputText = joined
+              }
+            }
           }
         } else if (event.data.source.kind === 'avenlo-voice') {
-          const msgId = typeof event.data.id === 'string' && event.data.id.length > 0 ? String(event.data.id) : undefined
           if (msgId !== undefined) {
-            userText = ctx.get('avenloVoicePresence')?.verifiedAsrTextForMessage?.(session.id, msgId)?.trim()
+            const verifiedAsr = ctx.get('avenloVoicePresence')?.verifiedAsrTextForMessage?.(session.id, msgId)?.trim()
+            userText = verifiedAsr
+            if (verifiedAsr !== undefined && verifiedAsr.length > 0) {
+              ownerInputText = verifiedAsr
+            }
+          }
+        }
+        if (ownerInputText !== undefined && lastTurnRecalledIdsBySession.has(session.id)) {
+          const recalledBatch = lastTurnRecalledIdsBySession.get(session.id)
+          lastTurnRecalledIdsBySession.delete(session.id)
+          if (recalledBatch !== undefined && recalledBatch.length > 0 && isUserCorrectionOrDissatisfaction(ownerInputText)) {
+            store.recordRetrievalFeedback(
+              { kind: 'correction_after_recall', recordIds: [...recalledBatch] },
+              { readOnly: isAgentInReadOnlyPlanMode(ctx, liveRoot) },
+            )
           }
         }
         if (userText !== undefined && userText.length > 0) {
@@ -1511,13 +1714,56 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       }
       const pending = pendingShadows.get(session.id)
       if (pending === undefined) return
-      const visible = new Set<number>(session.surface.nodes)
+      const visible = getVisibleSeqs(session)
       const committed = new Set([...pending].filter(seq => !visible.has(seq)))
       if (committed.size === 0) return
       for (const seq of committed) pending.delete(seq)
       if (pending.size === 0) pendingShadows.delete(session.id)
       void store.recordShadowed(session.id, committed).catch(report)
+    } else if (event.type === 'assistant/message') {
+      const turnNum = event.data.turn
+      let signal = turnAdoptionSignals.get(session.id)
+      if (signal === undefined || signal.turn !== turnNum) {
+        signal = { turn: turnNum, assistantParts: [], toolArgParts: [] }
+        turnAdoptionSignals.set(session.id, signal)
+      }
+      for (const blk of event.data.message.content) {
+        if (blk.type === 'text' && blk.text.trim().length > 0) signal.assistantParts.push(blk.text)
+        else if (blk.type === 'tool-call' && blk.arguments.length > 0 && !signal.toolArgParts.includes(blk.arguments)) {
+          signal.toolArgParts.push(blk.arguments)
+        }
+      }
     } else if (event.type === 'tool/call' || event.type === 'tool/ptc-dispatch-start' || event.type === 'tool/ptc-dispatch') {
+      causalTracker.observeSessionEvent(session.id, event)
+      if (MUTATING_WORKSPACE_TOOL_RE.test(event.data.name)) {
+        const callKey = event.type === 'tool/call'
+          ? `${session.id}:${event.data.callId}`
+          : `${session.id}:${event.data.subCallId}`
+        if (event.type === 'tool/ptc-dispatch') {
+          pendingMutatingToolCalls.delete(callKey)
+          invalidateLivenessForSession(session.id)
+        } else {
+          pendingMutatingToolCalls.add(callKey)
+          while (pendingMutatingToolCalls.size > 512) {
+            const oldest = pendingMutatingToolCalls.values().next()
+            if (oldest.done) break
+            pendingMutatingToolCalls.delete(oldest.value)
+          }
+        }
+      } else if (event.type === 'tool/ptc-dispatch' && pendingMutatingToolCalls.delete(`${session.id}:${event.data.subCallId}`)) {
+        invalidateLivenessForSession(session.id)
+      }
+      if (event.type === 'tool/call' && event.data.arguments.length > 0) {
+        const turnNum = event.data.turn
+        let signal = turnAdoptionSignals.get(session.id)
+        if (signal === undefined || signal.turn !== turnNum) {
+          signal = { turn: turnNum, assistantParts: [], toolArgParts: [] }
+          turnAdoptionSignals.set(session.id, signal)
+        }
+        if (!signal.toolArgParts.includes(event.data.arguments)) {
+          signal.toolArgParts.push(event.data.arguments)
+        }
+      }
       if (EXTERNAL_TAINT_TOOL_RE.test(event.data.name)) {
         taintedSessions.add(session.id)
       }
@@ -1527,7 +1773,14 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           void store.recordToolCue(session.id, event.seq, event.data.name, event.data.arguments).catch(report)
         }
       }
+    } else if (event.type === 'tool/result') {
+      causalTracker.observeSessionEvent(session.id, event)
+      if (pendingMutatingToolCalls.delete(`${session.id}:${event.data.message.toolCallId}`)) {
+        invalidateLivenessForSession(session.id)
+      }
     } else if (event.type === 'turn/start') {
+      causalTracker.observeSessionEvent(session.id, event)
+      turnAdoptionSignals.set(session.id, { turn: event.data.turn, assistantParts: [], toolArgParts: [] })
       // 用户开启新回合时立即让路，中止后台模型别名索引预热防止与主对话争抢模型流。
       if (modelIndexWarmupCtrl !== undefined && findLiveRootForSession(session.id) !== undefined) {
         modelIndexWarmupCtrl.abort(new Error('preempted by active turn'))
@@ -1535,62 +1788,215 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       }
     } else if (event.type === 'turn/end') {
       const liveRoot = findLiveRootForSession(session.id)
+      const turnSignal = turnAdoptionSignals.get(session.id)
+      turnAdoptionSignals.delete(session.id)
       if (liveRoot !== undefined) {
         const helpfulIds = turnHelpfulCandidates.get(session.id)
         turnHelpfulCandidates.delete(session.id)
-        if (helpfulIds !== undefined && helpfulIds.size > 0 && event.data.reason.kind === 'completed') {
-          const candidateIds = [...helpfulIds].slice(0, 8)
-          // oxlint-disable-next-line typescript/no-deprecated -- Existing turn adoption scan; migration deferred.
-          const eventsSnap = liveRoot.session.snapshotEvents()
-          const turnNum = event.data.turn
-          const assistantParts: string[] = []
-          const toolArgParts: string[] = []
-          for (const ev of eventsSnap) {
-            if (ev.type === 'assistant/message' && ev.data.turn === turnNum) {
-              for (const blk of ev.data.message.content) {
-                if (blk.type === 'text' && blk.text.trim().length > 0) assistantParts.push(blk.text)
-                else if (blk.type === 'tool-call' && blk.arguments.length > 0) toolArgParts.push(blk.arguments)
-              }
-            } else if (ev.type === 'tool/call' && ev.data.turn === turnNum && ev.data.arguments.length > 0) {
-              toolArgParts.push(ev.data.arguments)
-            }
-          }
-          const assistantJoined = assistantParts.join('\n').trim()
-          const isSubstantiveTurn = assistantJoined.length >= 24 || toolArgParts.length > 0
-          const candidateRecords = candidateIds
-            .map(id => store.get(id))
-            .filter((row): row is NonNullable<typeof row> => row !== undefined)
-          if (candidateRecords.length > 0) {
-            const readOnly = isAgentInReadOnlyPlanMode(ctx, liveRoot)
-            const singleDomain = candidateRecords.every(r => r.domain !== undefined && r.domain === candidateRecords[0]?.domain)
-              ? candidateRecords[0]?.domain
-              : undefined
-            if (!isSubstantiveTurn) {
+        const candidateIds = helpfulIds === undefined ? [] : [...helpfulIds].slice(0, 8)
+        const turnNum = event.data.turn
+        const assistantParts = turnSignal !== undefined && turnSignal.turn === turnNum ? turnSignal.assistantParts : []
+        const toolArgParts = turnSignal !== undefined && turnSignal.turn === turnNum ? turnSignal.toolArgParts : []
+        const assistantJoined = assistantParts.join('\n').trim()
+        const isSubstantiveTurn = assistantJoined.length >= 24 || toolArgParts.length > 0
+        const candidateRecords = candidateIds
+          .map(id => store.get(id))
+          .filter((row): row is NonNullable<typeof row> => row !== undefined)
+        const readOnly = isAgentInReadOnlyPlanMode(ctx, liveRoot)
+        const singleDomain = candidateRecords.length > 0
+          && candidateRecords.every(r => r.domain !== undefined && r.domain === candidateRecords[0]?.domain)
+          ? candidateRecords[0]?.domain
+          : undefined
+        const { adoptedIds, unadoptedIds } = candidateRecords.length === 0
+          ? { adoptedIds: [] as MemoryId[], unadoptedIds: [] as MemoryId[] }
+          : (isSubstantiveTurn
+            ? computeAdoptedMemoryIds(assistantJoined, toolArgParts, candidateRecords)
+            : { adoptedIds: candidateRecords.map(r => r.id), unadoptedIds: [] as MemoryId[] })
+        const injectedIds = candidateRecords.map(r => r.id)
+        const pinnedIds = new Set<MemoryId>(injectedIds.filter(id => store.isPinned(id)))
+        const hasTurnToolError = causalTracker.getToolCalls(session.id, turnNum).some(call => call.isError)
+        const causalDecision = causalTracker.evaluateTurn({
+          sessionId: session.id,
+          turn: turnNum,
+          reasonKind: event.data.reason.kind,
+          injectedIds,
+          pinnedIds,
+          adoptedIds,
+          unadoptedIds,
+        })
+        if (candidateRecords.length > 0) {
+          if (causalDecision.kind === 'causal_verified_pass') {
+            if (causalDecision.positiveIds.length > 0) {
               store.recordRetrievalFeedback({
-                kind: 'hit_helpful',
+                kind: 'causal_verified_pass',
                 ...(singleDomain === undefined ? {} : { domain: singleDomain }),
-                recordIds: candidateRecords.map(r => r.id).slice(0, 5),
+                recordIds: causalDecision.positiveIds.slice(0, 5),
               }, { readOnly })
-            } else {
-              const { adoptedIds, unadoptedIds } = computeAdoptedMemoryIds(assistantJoined, toolArgParts, candidateRecords)
-              if (adoptedIds.length > 0) {
+            }
+            if (causalDecision.unadoptedIds.length > 0) {
+              store.recordRetrievalFeedback({
+                kind: 'hit_unadopted',
+                ...(singleDomain === undefined ? {} : { domain: singleDomain }),
+                recordIds: causalDecision.unadoptedIds.slice(0, 5),
+              }, { readOnly })
+            }
+          } else if (causalDecision.kind === 'causal_regression') {
+            if (causalDecision.penalizedIds.length > 0) {
+              store.recordRetrievalFeedback({
+                kind: 'causal_regression',
+                ...(singleDomain === undefined ? {} : { domain: singleDomain }),
+                recordIds: causalDecision.penalizedIds.slice(0, 5),
+              }, { readOnly })
+            }
+          } else if (causalDecision.kind === 'fallback_surface') {
+            if (!isSubstantiveTurn) {
+              if (!hasTurnToolError && causalDecision.helpfulIds.length > 0) {
                 store.recordRetrievalFeedback({
                   kind: 'hit_helpful',
                   ...(singleDomain === undefined ? {} : { domain: singleDomain }),
-                  recordIds: adoptedIds.slice(0, 5),
+                  recordIds: injectedIds.slice(0, 5),
                 }, { readOnly })
               }
-              if (unadoptedIds.length > 0) {
+            } else {
+              if (causalDecision.helpfulIds.length > 0) {
+                store.recordRetrievalFeedback({
+                  kind: 'hit_helpful',
+                  ...(singleDomain === undefined ? {} : { domain: singleDomain }),
+                  recordIds: causalDecision.helpfulIds.slice(0, 5),
+                }, { readOnly })
+              }
+              if (causalDecision.unadoptedIds.length > 0) {
                 store.recordRetrievalFeedback({
                   kind: 'hit_unadopted',
                   ...(singleDomain === undefined ? {} : { domain: singleDomain }),
-                  recordIds: unadoptedIds.slice(0, 5),
+                  recordIds: causalDecision.unadoptedIds.slice(0, 5),
                 }, { readOnly })
               }
             }
           }
         }
         void store.pruneRecent().catch(report)
+        const pendingRecalled = pendingTurnRecalledIdsBySession.get(session.id)
+        pendingTurnRecalledIdsBySession.delete(session.id)
+        if (pendingRecalled !== undefined && pendingRecalled.length > 0) {
+          lastTurnRecalledIdsBySession.set(session.id, pendingRecalled)
+          while (lastTurnRecalledIdsBySession.size > 256) {
+            const oldest = lastTurnRecalledIdsBySession.keys().next()
+            if (oldest.done) break
+            lastTurnRecalledIdsBySession.delete(oldest.value)
+          }
+        }
+        if (
+          event.data.reason.kind === 'completed'
+          && !isAgentInReadOnlyPlanMode(ctx, liveRoot)
+          && !taintedSessions.has(session.id)
+          && (autonomousRecoveryDraftsBySession.get(session.id) ?? 0) < MAX_SESSION_AUTONOMOUS_RECOVERY_DRAFTS
+        ) {
+          let recoveryView: ReturnType<typeof memoryView> | undefined
+          try {
+            recoveryView = memoryView(ctx, session.id)
+          } catch {
+            recoveryView = undefined
+          }
+          if (recoveryView !== undefined) {
+            let sessionAbort = autonomousRecoveryAbortBySession.get(session.id)
+            if (sessionAbort === undefined || sessionAbort.signal.aborted) {
+              sessionAbort = new AbortController()
+              autonomousRecoveryAbortBySession.set(session.id, sessionAbort)
+            }
+            const guardAbort = sessionAbort
+            const combinedSignal = AbortSignal.any([lifetime.signal, guardAbort.signal])
+            const guardErrorPrefix = 'memory: autonomous recovery staging aborted'
+            const turnEndSeq = event.seq
+            const turnNumber = event.data.turn
+            const inheritedCount = liveRoot.session.inheritedEventCount
+            const targetView = recoveryView
+            const prevQueue = autonomousRecoveryQueueBySession.get(session.id) ?? Promise.resolve()
+            const nextTask = prevQueue.then(async () => {
+              if (combinedSignal.aborted) return
+              if ((autonomousRecoveryDraftsBySession.get(session.id) ?? 0) >= MAX_SESSION_AUTONOMOUS_RECOVERY_DRAFTS) return
+              const observation = await observe(session.id, combinedSignal)
+              try {
+                const ownEvents = observation.events.filter(ev => ev.seq >= inheritedCount)
+                const turnStart = ownEvents.find(
+                  ev => ev.type === 'turn/start' && ev.data.turn === turnNumber && ev.seq < turnEndSeq,
+                )
+                const currentTurnUserTexts: string[] = []
+                if (turnStart !== undefined) {
+                  for (const ev of ownEvents) {
+                    if (ev.seq <= turnStart.seq || ev.seq >= turnEndSeq || ev.type !== 'user/message') continue
+                    const evKind: string = ev.data.source.kind
+                    if (evKind === 'user' || evKind === 'avenlo-pet') {
+                      const joined = ev.data.content
+                        .filter(block => block.type === 'text')
+                        .map(block => block.text)
+                        .join('\n')
+                        .trim()
+                      if (joined.length > 0 && !joined.startsWith('[avenlo-companion:')) {
+                        currentTurnUserTexts.push(joined)
+                      }
+                      if (evKind === 'avenlo-pet' && typeof ev.data.id === 'string' && ev.data.id.length > 0) {
+                        const verifiedPet = ctx.get('avenloPetPresence')?.verifiedPetTextForMessage?.(session.id, ev.data.id)?.trim()
+                        if (verifiedPet !== undefined && verifiedPet.length > 0) currentTurnUserTexts.push(verifiedPet)
+                      }
+                    } else if (evKind === 'avenlo-voice' && typeof ev.data.id === 'string' && ev.data.id.length > 0) {
+                      const verifiedAsr = ctx.get('avenloVoicePresence')?.verifiedAsrTextForMessage?.(session.id, ev.data.id)?.trim()
+                      if (verifiedAsr !== undefined && verifiedAsr.length > 0) currentTurnUserTexts.push(verifiedAsr)
+                    }
+                  }
+                }
+                const candidates = experienceCandidates(
+                  observation.events,
+                  inheritedCount,
+                  20,
+                  (sid, msgId) => ctx.get('avenloPetPresence')?.isVerifiedPetMessage?.(sid, msgId) === true,
+                  session.id,
+                ).filter(
+                  candidate => candidate.seqs[2] === turnEndSeq
+                    && candidate.recoveredFromTools !== undefined
+                    && candidate.recoveredFromTools.length > 0,
+                )
+                for (const candidate of candidates) {
+                  const currentCount = autonomousRecoveryDraftsBySession.get(session.id) ?? 0
+                  if (currentCount >= MAX_SESSION_AUTONOMOUS_RECOVERY_DRAFTS) break
+                  const staged = await store.stageAutonomousRecoveryDraft(
+                    { candidate, userTexts: currentTurnUserTexts },
+                    targetView,
+                    combinedSignal,
+                    () => {
+                      if (lifetime.signal.aborted || guardAbort.signal.aborted) {
+                        throw new Error(`${guardErrorPrefix} (session closed)`)
+                      }
+                      const liveRootNow = findLiveRootForSession(session.id)
+                      if (
+                        liveRootNow === undefined
+                        || isAgentInReadOnlyPlanMode(ctx, liveRootNow)
+                        || taintedSessions.has(session.id)
+                      ) {
+                        throw new Error(`${guardErrorPrefix} (live guard)`)
+                      }
+                    },
+                  )
+                  if (staged === undefined) continue
+                  autonomousRecoveryDraftsBySession.set(session.id, currentCount + 1)
+                  if (!lifetime.signal.aborted) refreshDigest()
+                }
+              } finally {
+                observation[Symbol.dispose]()
+              }
+            }).catch((error: unknown) => {
+              const message = error instanceof Error ? error.message : String(error)
+              const isExpectedSkip = combinedSignal.aborted
+                || message.startsWith(guardErrorPrefix)
+                || message.includes('拒绝保存密钥')
+                || message.includes('用户要求取消或不要记')
+                || message.includes('来源记录不完整')
+                || message.includes('当前会话不可观察')
+              if (!isExpectedSkip && !lifetime.signal.aborted) report(error)
+            })
+            autonomousRecoveryQueueBySession.set(session.id, nextTask.then(() => {}, () => {}))
+          }
+        }
         // 回合结束回到空闲后自动续跑此前被 turn/start 抢占的后台索引与向量补热。
         scheduleVectorWarmup()
         scheduleModelIndexWarmup()
@@ -1641,6 +2047,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       syncRegisteredWorkspaceAnchors()
       if (installed.has(agent)) return
       if (isLiveNonSubagentRoot(scope.agents, agent)) {
+        scheduleInitialWarmupOnce()
         const disposeMemory = registerMemoryTools(agent, store, host, lifetime.signal, observe, {
           getRecallStrategy,
           readBailianKey,
@@ -1753,13 +2160,24 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     pendingRootDeltaCommits.clear()
     lastZeroHitPreRecall.clear()
     recentSearchHitsBySession.clear()
+    lastTurnRecalledIdsBySession.clear()
+    pendingTurnRecalledIdsBySession.clear()
     turnHelpfulCandidates.clear()
+    turnAdoptionSignals.clear()
+    causalTracker.clear()
+    pendingMutatingToolCalls.clear()
     trustedRelayMsgIds.clear()
     stagedPedagogyDraftKeysBySession.clear()
+    autonomousRecoveryDraftsBySession.clear()
+    autonomousRecoveryQueueBySession.clear()
     for (const ctrl of pedagogyAbortBySession.values()) {
       ctrl.abort(new Error('memory plugin disposed'))
     }
     pedagogyAbortBySession.clear()
+    for (const ctrl of autonomousRecoveryAbortBySession.values()) {
+      ctrl.abort(new Error('memory plugin disposed'))
+    }
+    autonomousRecoveryAbortBySession.clear()
     await store.flushDirtyUsageStats().catch(() => {})
     await store.idle()
     store.close()

@@ -6,6 +6,12 @@
  */
 
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
+import {
+  expandBilingualEngineeringSynonyms,
+  extractCompoundIdentifiers,
+  isStructuralTocChunk,
+  isTocQuery,
+} from '../bm25.ts'
 import type { CodfishSearchResult, SqliteKnowledgeHit } from './index.ts'
 import { bm25, type CorpusStats, cosine, hashVector, normalizeVector, termFrequency, terms } from './tokenize.ts'
 
@@ -98,6 +104,9 @@ function readModelVector(blob: Uint8Array): Float32Array {
 
 interface PreparedSearch {
   readonly queryTerms: readonly string[]
+  readonly synonymTerms: readonly string[]
+  readonly compoundIds: readonly string[]
+  readonly tocRequested: boolean
   readonly stats: CorpusStats
   readonly localQuery: Float32Array
   readonly denseQuery: Float32Array
@@ -112,7 +121,15 @@ function prepareCodfishSearch(
   queryVector: readonly number[] | undefined,
   cancelView?: Int32Array,
 ): PreparedSearch {
-  const queryTerms = terms(query)
+  const normalizedQuery = query.normalize('NFKC')
+  const queryTerms = terms(normalizedQuery)
+  const synonymPhrases = expandBilingualEngineeringSynonyms(normalizedQuery)
+  const synonymTerms = [...new Set(synonymPhrases.flatMap(phrase => terms(phrase)))].filter(
+    term => !queryTerms.includes(term),
+  )
+  const compoundIds = extractCompoundIdentifiers(normalizedQuery)
+  const tocRequested = isTocQuery(normalizedQuery)
+  const allMatchTerms = [...new Set([...queryTerms, ...synonymTerms])]
   const stats = readStats(db, workspaceKey, cancelView)
   throwIfCancelled(cancelView)
   const localQuery = hashVector(termFrequency(queryTerms), HASH_DIMENSION, stats)
@@ -122,7 +139,7 @@ function prepareCodfishSearch(
   const rows = db.prepare(`
     WITH options (workspace_key, prefix, directory, query, dense_bytes, terms) AS (VALUES (?, ?, ?, ?, ?, ?)),
     matches AS (
-      SELECT source_path, source_sha, chunk_number, term_frequency, unique_terms,
+      SELECT source_path, source_sha, chunk_number, heading, body, term_frequency, unique_terms,
         instr(heading, query) AS heading_match, instr(title, query) AS title_match, instr(body, query) AS body_match,
         CASE WHEN length(model_vector) = dense_bytes THEN model_vector END AS matching_vector,
         EXISTS (SELECT 1 FROM json_each(term_frequency) WHERE key IN (SELECT value FROM json_each(terms))) AS term_match
@@ -130,8 +147,8 @@ function prepareCodfishSearch(
       WHERE prefix IS NULL OR source_path = prefix OR substr(source_path, 1, length(directory)) = directory
     )
     SELECT * FROM matches WHERE term_match OR heading_match OR title_match OR body_match OR matching_vector IS NOT NULL
-  `).iterate(workspaceKey, prefix, `${prefix ?? ''}/`, query, denseBytes, JSON.stringify([...new Set(queryTerms)]))
-  return { queryTerms, stats, localQuery, denseQuery, rows }
+  `).iterate(workspaceKey, prefix, `${prefix ?? ''}/`, query, denseBytes, JSON.stringify(allMatchTerms))
+  return { queryTerms, synonymTerms, compoundIds, tocRequested, stats, localQuery, denseQuery, rows }
 }
 
 function scoreCandidateRow(
@@ -145,9 +162,19 @@ function scoreCandidateRow(
   const boost = (row.heading_match ? 0.12 : 0) + (row.title_match ? 0.1 : 0) + (row.body_match ? 0.08 : 0)
   let lexicalRaw = 0
   let hashedCosine = 0
+  let compoundBonus = 0
   if (row.term_match) {
     const frequencies = parseFrequencies(row.term_frequency)
     lexicalRaw = bm25(frequencies, prepared.queryTerms, prepared.stats, row.unique_terms)
+    if (prepared.synonymTerms.length > 0) {
+      lexicalRaw += 0.45 * bm25(frequencies, prepared.synonymTerms, prepared.stats, row.unique_terms)
+    }
+    if (prepared.compoundIds.length > 0) {
+      const matched = prepared.compoundIds.filter(cid => frequencies.has(cid)).length
+      if (matched > 0) {
+        compoundBonus = 0.15 * (matched / prepared.compoundIds.length)
+      }
+    }
     // Require a shared term before admitting a local hash score. Hash buckets may collide.
     if (row.matching_vector === null) {
       hashedCosine = Math.max(0, cosine(hashVector(frequencies, HASH_DIMENSION, prepared.stats), prepared.localQuery))
@@ -157,7 +184,14 @@ function scoreCandidateRow(
   const dense = row.matching_vector instanceof Uint8Array
     ? Math.max(0, cosine(readModelVector(row.matching_vector), prepared.denseQuery))
     : 0
-  const score = VECTOR_WEIGHT * (dense + hashedCosine) + LEXICAL_WEIGHT * lexical + boost
+  let score = VECTOR_WEIGHT * (dense + hashedCosine) + LEXICAL_WEIGHT * lexical + boost + compoundBonus
+  if (
+    !prepared.tocRequested
+    && typeof row.body === 'string'
+    && isStructuralTocChunk(typeof row.heading === 'string' ? row.heading : undefined, row.body)
+  ) {
+    score *= 0.2
+  }
   if (!Number.isFinite(score) || score <= MIN_SCORE) return undefined
   return {
     hit: { path: row.source_path, sha256: row.source_sha, index: row.chunk_number, score },

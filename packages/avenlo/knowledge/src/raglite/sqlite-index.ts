@@ -10,17 +10,25 @@ import { dirname, resolve } from 'node:path'
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { throwIfWorkerAborted, WorkerTaskAbortedError } from '../codfish/search.ts'
 import { cosine, normalizeVector } from '../codfish/tokenize.ts'
+import {
+  buildBilingualQueryConcepts,
+  detectExactQueryIntent,
+  expandBilingualEngineeringSynonyms,
+  extractCompoundIdentifiers,
+  isStructuralTocChunk,
+  isTocQuery,
+} from '../bm25.ts'
 import type { KnowledgeChunk, KnowledgeFileFormat, KnowledgeSearchHit } from '../types.ts'
 
 const RAGLITE_APP_ID = 0x4156524c
 /** Current monotonic SQLite user_version for the 3-column BM25F RAGLite schema. */
-export const RAGLITE_SCHEMA_VERSION = 2
+export const RAGLITE_SCHEMA_VERSION = 3
 const MAX_VECTOR_CACHE_ENTRIES = 8
 const MAX_VECTOR_CACHE_BYTES = 32 * 1024 * 1024
 const MAX_PREPARED_STATEMENTS_PER_DB = 64
 const MAX_TRACKED_COUNTER_PATHS = 64
 const VECTOR_CANCEL_CHECK_INTERVAL = 512
-const MAX_FTS_QUERY_TOKENS = 64
+const MAX_FTS_QUERY_TOKENS = 128
 const MAX_RERANK_CANDIDATE_CHARS = 1_800
 
 const BM25F_K1 = 1.2
@@ -183,6 +191,26 @@ export function encodeRagliteIndexTokens(value: string): string {
   const primaryTokens: string[] = []
   const pureStopBigrams: string[] = []
 
+  for (const compound of extractCompoundIdentifiers(normalized)) {
+    primaryTokens.push(hexEncodeTerm('t', compound))
+    if (compound.includes('.') || compound.includes('-') || compound.includes('/')) {
+      for (const part of compound.split(/[.\-/]/u)) {
+        if (part.length >= 2 && part !== compound) {
+          primaryTokens.push(hexEncodeTerm('s', part))
+        }
+      }
+      const lastDot = compound.lastIndexOf('.')
+      const lastDash = compound.lastIndexOf('-')
+      const cut = Math.max(lastDot, lastDash)
+      if (cut > 1) {
+        const prefix = compound.slice(0, cut)
+        if (prefix.length >= 3 && prefix !== compound) {
+          primaryTokens.push(hexEncodeTerm('s', prefix))
+        }
+      }
+    }
+  }
+
   for (const raw of matches) {
     const lower = raw.toLowerCase()
     if (lower === 'c++' || lower === 'c#') {
@@ -246,41 +274,79 @@ function encodeSectionTokens(section: string | null | undefined, tableHeader: st
 
 interface RagliteQueryPlan {
   readonly weights: ReadonlyMap<string, number>
+  readonly tier1Weights: ReadonlyMap<string, number>
+  readonly tier2Weights: ReadonlyMap<string, number>
+  readonly exactCompounds: readonly string[]
+  readonly queryConcepts: readonly (readonly string[])[]
+  readonly orderedTerms: readonly string[]
+  readonly isExactIntent: boolean
+  readonly isTocIntent: boolean
+  readonly normalizedQuery: string
   readonly highlightTerms: readonly string[]
 }
 
 /**
- * Build weighted query-side FTS5 lookup tokens (`1.0` exact/bigram, `0.85` subword, `0.35` 1-char Han, `0.25` multi-char Han fallback).
+ * Build tiered weighted query-side FTS5 lookup tokens (`1.0` exact/compound/bigram, `0.85` subword, `0.55` bilingual synonym,
+ * `0.35` 1-char Han, `0.25` multi-char Han unigram fallback), separating Tier 1 core terms from Tier 2 unigram/subword fallback
+ * to prevent `MAX_FTS_QUERY_TOKENS` truncation and `LIMIT` candidate starvation.
  * @param query - Raw user or model query text.
- * @returns Deduplicated FTS5 token weights and plain-text highlight substrings.
+ * @returns Tiered FTS5 token weights, exact/concept metadata, and plain-text highlight substrings.
  */
 export function buildRagliteQueryPlan(query: string): RagliteQueryPlan {
   const normalized = query.normalize('NFKC')
   const matches = normalized.match(RAW_TOKEN_PATTERN) ?? []
-  const primaryWeights = new Map<string, number>()
+  const tier1Weights = new Map<string, number>()
+  const tier1Priorities = new Map<string, number>()
+  const hanBigramKeys = new Set<string>()
+  const tier2Weights = new Map<string, number>()
   const fallbackStopWeights = new Map<string, number>()
+  const exactCompoundSet = new Set<string>()
   const primaryHighlightSet = new Set<string>()
   const subwordHighlightSet = new Set<string>()
   const singleCharHighlightSet = new Set<string>()
+  const orderedTermSet = new Set<string>()
 
   const upsertWeight = (target: Map<string, number>, token: string, weight: number): void => {
     const prev = target.get(token) ?? 0
     if (weight > prev) target.set(token, weight)
   }
+  const upsertTier1 = (token: string, weight: number, priority: number): void => {
+    upsertWeight(tier1Weights, token, weight)
+    const prevPri = tier1Priorities.get(token) ?? 0
+    if (priority > prevPri) tier1Priorities.set(token, priority)
+  }
+
+  for (const compound of extractCompoundIdentifiers(normalized)) {
+    exactCompoundSet.add(compound)
+    upsertTier1(hexEncodeTerm('t', compound), 1.0, 4)
+    primaryHighlightSet.add(compound)
+    orderedTermSet.add(compound)
+    if (compound.includes('.') || compound.includes('-') || compound.includes('/')) {
+      for (const part of compound.split(/[.\-/]/u)) {
+        if (part.length >= 2 && part !== compound) {
+          upsertWeight(tier2Weights, hexEncodeTerm('s', part), 0.75)
+          upsertWeight(tier2Weights, hexEncodeTerm('t', part), 0.75)
+          subwordHighlightSet.add(part)
+        }
+      }
+    }
+  }
 
   for (const raw of matches) {
     const lower = raw.toLowerCase()
     if (lower === 'c++' || lower === 'c#') {
-      upsertWeight(primaryWeights, hexEncodeTerm('t', lower), 1.0)
+      upsertTier1(hexEncodeTerm('t', lower), 1.0, 4)
       primaryHighlightSet.add(lower)
+      orderedTermSet.add(lower)
       continue
     }
     if (lower === '.net') {
-      upsertWeight(primaryWeights, hexEncodeTerm('t', '.net'), 1.0)
-      upsertWeight(primaryWeights, hexEncodeTerm('t', 'net'), 0.85)
-      upsertWeight(primaryWeights, hexEncodeTerm('s', 'net'), 0.85)
+      upsertTier1(hexEncodeTerm('t', '.net'), 1.0, 4)
+      upsertWeight(tier2Weights, hexEncodeTerm('t', 'net'), 0.85)
+      upsertWeight(tier2Weights, hexEncodeTerm('s', 'net'), 0.85)
       primaryHighlightSet.add('.net')
       subwordHighlightSet.add('net')
+      orderedTermSet.add('.net')
       continue
     }
     if (HAN_RUN.test(raw)) {
@@ -291,8 +357,8 @@ export function buildRagliteQueryPlan(query: string): RagliteQueryPlan {
           if (STOP_HAN_CHARS.has(ch)) {
             upsertWeight(fallbackStopWeights, hexEncodeTerm('t', ch), 0.25)
           } else {
-            upsertWeight(primaryWeights, hexEncodeTerm('t', ch), 1.0)
-            upsertWeight(primaryWeights, hexEncodeTerm('u', ch), 0.35)
+            upsertTier1(hexEncodeTerm('t', ch), 1.0, 2)
+            upsertWeight(tier2Weights, hexEncodeTerm('u', ch), 0.35)
             singleCharHighlightSet.add(ch)
           }
         }
@@ -304,45 +370,138 @@ export function buildRagliteQueryPlan(query: string): RagliteQueryPlan {
           if (STOP_HAN_CHARS.has(first) && STOP_HAN_CHARS.has(second)) {
             upsertWeight(fallbackStopWeights, hexEncodeTerm('t', bigram), 0.25)
           } else {
-            upsertWeight(primaryWeights, hexEncodeTerm('t', bigram), 1.0)
+            const bigramKey = hexEncodeTerm('t', bigram)
+            upsertTier1(bigramKey, 1.0, 2)
+            hanBigramKeys.add(bigramKey)
             primaryHighlightSet.add(bigram)
           }
         }
+        let segment: string[] = []
         for (const ch of chars) {
-          if (!STOP_HAN_CHARS.has(ch)) {
-            upsertWeight(primaryWeights, hexEncodeTerm('u', ch), 0.25)
+          if (STOP_HAN_CHARS.has(ch)) {
+            if (segment.length >= 2) orderedTermSet.add(segment.join(''))
+            segment = []
+          } else {
+            segment.push(ch)
+            upsertWeight(tier2Weights, hexEncodeTerm('u', ch), 0.25)
             singleCharHighlightSet.add(ch)
           }
         }
+        if (segment.length >= 2) orderedTermSet.add(segment.join(''))
       }
       continue
     }
-    upsertWeight(primaryWeights, hexEncodeTerm('t', lower), 1.0)
-    upsertWeight(primaryWeights, hexEncodeTerm('s', lower), 0.85)
+    const isCompoundAsciiId =
+      raw.includes('_')
+      || /[a-z][A-Z]/u.test(raw)
+      || /[A-Z]{2,}[a-z]/u.test(raw)
+      || /[A-Za-z]\d|\d[A-Za-z]/u.test(raw)
+    const asciiPriority = isCompoundAsciiId ? 4 : (lower.length >= 2 ? 3 : 2)
+    upsertTier1(hexEncodeTerm('t', lower), 1.0, asciiPriority)
+    upsertWeight(tier2Weights, hexEncodeTerm('s', lower), 0.85)
     primaryHighlightSet.add(lower)
+    if (lower.length >= 2) orderedTermSet.add(lower)
+    if (raw.includes('_') || /[a-z][A-Z]/u.test(raw) || /[A-Z]{2,}[a-z]/u.test(raw)) {
+      exactCompoundSet.add(lower)
+    }
     for (const subpart of splitCompoundSubparts(raw)) {
-      upsertWeight(primaryWeights, hexEncodeTerm('t', subpart), 0.85)
-      upsertWeight(primaryWeights, hexEncodeTerm('s', subpart), 0.85)
+      upsertWeight(tier2Weights, hexEncodeTerm('t', subpart), 0.85)
+      upsertWeight(tier2Weights, hexEncodeTerm('s', subpart), 0.85)
       if (subpart.length >= 2) subwordHighlightSet.add(subpart)
     }
   }
 
+  const synonymPhrases = expandBilingualEngineeringSynonyms(normalized)
+  const synonymHighlightSet = new Set<string>()
+  for (const phrase of synonymPhrases) {
+    const pLower = phrase.toLowerCase()
+    synonymHighlightSet.add(pLower)
+    for (const raw of phrase.match(RAW_TOKEN_PATTERN) ?? []) {
+      const lower = raw.toLowerCase()
+      if (HAN_RUN.test(raw)) {
+        const chars = Array.from(raw)
+        for (let i = 0; i + 1 < chars.length; i += 1) {
+          const first = chars[i] ?? ''
+          const second = chars[i + 1] ?? ''
+          if (STOP_HAN_CHARS.has(first) && STOP_HAN_CHARS.has(second)) continue
+          const bigram = `${first}${second}`
+          const bigramKey = hexEncodeTerm('t', bigram)
+          if (!tier1Weights.has(bigramKey)) {
+            upsertTier1(bigramKey, 0.55, 1)
+          }
+        }
+      } else if (lower.length >= 2) {
+        const lowerKey = hexEncodeTerm('t', lower)
+        if (!tier1Weights.has(lowerKey)) {
+          upsertTier1(lowerKey, 0.55, 1)
+        }
+      }
+    }
+  }
+
+  const conceptList = buildBilingualQueryConcepts(normalized)
+
+  if (hanBigramKeys.size > 12) {
+    const dampedWeight = Math.max(0.1, Math.min(1.0, 12 / hanBigramKeys.size))
+    for (const key of hanBigramKeys) {
+      const current = tier1Weights.get(key)
+      if (current !== undefined && current > dampedWeight) {
+        tier1Weights.set(key, dampedWeight)
+      }
+    }
+  }
+
+  const boundedTier1Weights: ReadonlyMap<string, number> = tier1Weights.size > MAX_FTS_QUERY_TOKENS
+    ? new Map(
+      [...tier1Weights.entries()]
+        .sort((a, b) => (tier1Priorities.get(b[0]) ?? 0) - (tier1Priorities.get(a[0]) ?? 0) || b[1] - a[1])
+        .slice(0, MAX_FTS_QUERY_TOKENS),
+    )
+    : tier1Weights
+
+  const combinedWeights = new Map<string, number>()
+  const addBounded = (source: ReadonlyMap<string, number>, priorities?: ReadonlyMap<string, number>): void => {
+    const sorted = [...source.entries()].sort((a, b) => {
+      if (priorities !== undefined) {
+        const priDiff = (priorities.get(b[0]) ?? 0) - (priorities.get(a[0]) ?? 0)
+        if (priDiff !== 0) return priDiff
+      }
+      return b[1] - a[1]
+    })
+    for (const [k, v] of sorted) {
+      if (combinedWeights.size >= MAX_FTS_QUERY_TOKENS) break
+      const prev = combinedWeights.get(k) ?? 0
+      if (v > prev) combinedWeights.set(k, v)
+    }
+  }
+
+  if (boundedTier1Weights.size > 0 || tier2Weights.size > 0) {
+    addBounded(boundedTier1Weights, tier1Priorities)
+    addBounded(tier2Weights)
+  } else {
+    addBounded(fallbackStopWeights)
+  }
+
   const orderedHighlights = [
-    ...primaryHighlightSet,
-    ...[...subwordHighlightSet].filter(item => !primaryHighlightSet.has(item)),
+    ...exactCompoundSet,
+    ...[...primaryHighlightSet].filter(item => !exactCompoundSet.has(item)),
+    ...[...subwordHighlightSet].filter(item => !primaryHighlightSet.has(item) && !exactCompoundSet.has(item)),
+    ...[...synonymHighlightSet].filter(item => !primaryHighlightSet.has(item)),
     ...singleCharHighlightSet,
   ]
 
-  const chosen = primaryWeights.size > 0 ? primaryWeights : fallbackStopWeights
-  if (chosen.size <= MAX_FTS_QUERY_TOKENS) {
-    return { weights: chosen, highlightTerms: orderedHighlights }
+  return {
+    weights: combinedWeights,
+    tier1Weights: boundedTier1Weights,
+    tier2Weights,
+    exactCompounds: [...exactCompoundSet],
+    queryConcepts: conceptList,
+    orderedTerms: [...orderedTermSet],
+    isExactIntent: detectExactQueryIntent(query),
+    isTocIntent: isTocQuery(query),
+    normalizedQuery: normalized.trim().toLowerCase(),
+    highlightTerms: orderedHighlights,
   }
-  const bounded = new Map<string, number>(
-    [...chosen.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, MAX_FTS_QUERY_TOKENS),
-  )
-  return { weights: bounded, highlightTerms: orderedHighlights }
 }
 
 function encodeFloat32Vector(
@@ -400,21 +559,24 @@ const SQL_SELECT_ALL_EMBEDDINGS = `
   JOIN raglite_chunks c ON c.chunk_id = e.chunk_id
   WHERE e.model_key = ? AND e.dimensions = ?
 `
-const SQL_HAS_ACTIVE_CHUNKS = `
-  SELECT 1 AS present FROM raglite_chunks
-  WHERE doc_id IN (SELECT value FROM json_each(?)) LIMIT 1
-`
 const SQL_COUNT_ACTIVE_CHUNKS = `
   SELECT COUNT(*) AS total FROM raglite_chunks
   WHERE doc_id IN (SELECT value FROM json_each(?))
 `
 const SQL_FTS_SEARCH = `
-  SELECT c.chunk_id, c.path_tokens, c.section_tokens, c.search_tokens
+  SELECT c.chunk_id, d.path, c.section, c.body, c.path_tokens, c.section_tokens, c.search_tokens,
+    bm25(raglite_chunks_fts, 3.0, 2.0, 1.0) AS fts_bm25
   FROM raglite_chunks_fts
   JOIN raglite_chunks c ON c.rowid = raglite_chunks_fts.rowid
+  JOIN raglite_documents d ON d.doc_id = c.doc_id
   WHERE raglite_chunks_fts MATCH ? AND c.doc_id IN (SELECT value FROM json_each(?))
-  ORDER BY bm25(raglite_chunks_fts, 3.0, 2.0, 1.0) ASC, c.chunk_id ASC
+  ORDER BY fts_bm25 ASC, c.chunk_id ASC
   LIMIT ?
+`
+const SQL_SELECT_CHUNK_TOC_FIELDS = `
+  SELECT c.chunk_id, c.section, c.body
+  FROM raglite_chunks c
+  WHERE c.chunk_id IN (SELECT value FROM json_each(?))
 `
 const SQL_COUNT_EMBEDDINGS =
   'SELECT COUNT(*) AS count FROM raglite_embeddings WHERE model_key = ? AND dimensions = ?'
@@ -960,6 +1122,47 @@ function migrateRagliteSchemaV1ToV2(db: DatabaseSync): void {
   }
 }
 
+function migrateRagliteSchemaV2ToV3(db: DatabaseSync): void {
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const storedRows = db.prepare(`
+      SELECT c.rowid, d.path, c.section, c.table_header, c.body
+      FROM raglite_chunks c
+      JOIN raglite_documents d ON d.doc_id = c.doc_id
+    `).all()
+    const backfillStmt = db.prepare(`
+      UPDATE raglite_chunks
+      SET path_tokens = ?, section_tokens = ?, search_tokens = ?
+      WHERE rowid = ?
+    `)
+    const pathTokenCache = new Map<string, string>()
+    for (const row of storedRows) {
+      if (typeof row.rowid !== 'number' || typeof row.path !== 'string' || typeof row.body !== 'string') continue
+      let pathTokens = pathTokenCache.get(row.path)
+      if (pathTokens === undefined) {
+        pathTokens = encodePathTokens(row.path)
+        pathTokenCache.set(row.path, pathTokens)
+      }
+      const section = typeof row.section === 'string' ? row.section : null
+      const tableHeader = typeof row.table_header === 'string' ? row.table_header : null
+      const sectionTokens = encodeSectionTokens(section, tableHeader)
+      const bodyTokens = encodeRagliteIndexTokens(row.body)
+      backfillStmt.run(pathTokens, sectionTokens, bodyTokens, row.rowid)
+    }
+
+    db.exec("INSERT INTO raglite_chunks_fts(raglite_chunks_fts) VALUES('rebuild');")
+    db.exec(`PRAGMA application_id = ${RAGLITE_APP_ID}; PRAGMA user_version = ${RAGLITE_SCHEMA_VERSION};`)
+    db.exec('COMMIT')
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK')
+    } catch {
+      // Ignore rollback error if transaction already closed.
+    }
+    throw error
+  }
+}
+
 function ensureRagliteSchema(db: DatabaseSync): void {
   const appId = db.prepare('PRAGMA application_id').get()?.application_id
   const version = db.prepare('PRAGMA user_version').get()?.user_version
@@ -968,6 +1171,10 @@ function ensureRagliteSchema(db: DatabaseSync): void {
   db.exec('PRAGMA journal_mode = WAL;')
   if (appId === RAGLITE_APP_ID && version === 1) {
     migrateRagliteSchemaV1ToV2(db)
+    return
+  }
+  if (appId === RAGLITE_APP_ID && version === 2) {
+    migrateRagliteSchemaV2ToV3(db)
     return
   }
   db.exec(`
@@ -1238,11 +1445,21 @@ function buildExcerpt(body: string, highlightTerms: readonly string[]): string {
   const normalized = body.normalize('NFKC').toLowerCase()
   let earliest = -1
   for (const term of highlightTerms) {
-    if (Array.from(term).length < 2) continue
+    if (Array.from(term).length < 3) continue
     const pos = normalized.indexOf(term)
     if (pos >= 0) {
       earliest = pos
       break
+    }
+  }
+  if (earliest === -1) {
+    for (const term of highlightTerms) {
+      if (Array.from(term).length < 2) continue
+      const pos = normalized.indexOf(term)
+      if (pos >= 0) {
+        earliest = pos
+        break
+      }
     }
   }
   if (earliest === -1) {
@@ -1479,17 +1696,26 @@ interface FieldTokenStats {
   readonly tf: ReadonlyMap<string, number>
 }
 
+const EMPTY_TF_MAP: ReadonlyMap<string, number> = new Map()
+
 function analyzeCandidateField(encoded: string, queryWeights: ReadonlyMap<string, number>): FieldTokenStats {
-  if (encoded.length === 0) return { dl: 0, tf: new Map() }
-  const parts = encoded.split(' ')
-  const tf = new Map<string, number>()
+  const len = encoded.length
+  if (len === 0) return { dl: 0, tf: EMPTY_TF_MAP }
   let dl = 0
-  for (const token of parts) {
-    if (token.length === 0) continue
-    dl += 1
-    if (queryWeights.has(token)) {
-      tf.set(token, (tf.get(token) ?? 0) + 1)
+  const tf = new Map<string, number>()
+  let pos = 0
+  while (pos < len) {
+    const spaceIdx = encoded.indexOf(' ', pos)
+    const end = spaceIdx === -1 ? len : spaceIdx
+    if (end > pos) {
+      dl += 1
+      const token = encoded.slice(pos, end)
+      if (queryWeights.has(token)) {
+        tf.set(token, (tf.get(token) ?? 0) + 1)
+      }
     }
+    if (spaceIdx === -1) break
+    pos = spaceIdx + 1
   }
   return { dl, tf }
 }
@@ -1498,6 +1724,61 @@ function indexTokenFactor(token: string): number {
   if (token.startsWith('u')) return 0.35
   if (token.startsWith('s')) return 0.85
   return 1.0
+}
+
+const FULLWIDTH_OR_COMPAT_RE = /[\uFF00-\uFFEF\u3000\u00A0\u2000-\u206F]/u
+
+function fastLowerNfkc(text: string): string {
+  return FULLWIDTH_OR_COMPAT_RE.test(text) ? text.normalize('NFKC').toLowerCase() : text.toLowerCase()
+}
+
+function hasBoundaryTokenMatch(lowerText: string, needle: string): boolean {
+  if (needle.length === 0) return false
+  const isAsciiId = (ch: string) => (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch === '_' || ch === '-'
+  const isAsciiAlphaNum = (ch: string) => (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
+  const isDigit = (ch: string) => ch >= '0' && ch <= '9'
+  const isHanNeedle = /^[\p{Script_Extensions=Han}0-9]+$/u.test(needle)
+  let pos = lowerText.indexOf(needle)
+  while (pos >= 0) {
+    const before = pos > 0 ? lowerText.charAt(pos - 1) : ''
+    const afterIdx = pos + needle.length
+    const after = afterIdx < lowerText.length ? lowerText.charAt(afterIdx) : ''
+    if (isHanNeedle) {
+      if (!isDigit(before) && !isDigit(after)) return true
+    } else {
+      const beforeDotCont = before === '.' && pos >= 2 && isAsciiAlphaNum(lowerText.charAt(pos - 2))
+      const afterDotCont = after === '.' && afterIdx + 1 < lowerText.length && isAsciiAlphaNum(lowerText.charAt(afterIdx + 1))
+      if (!isAsciiId(before) && !isAsciiId(after) && !beforeDotCont && !afterDotCont) {
+        return true
+      }
+    }
+    pos = lowerText.indexOf(needle, pos + 1)
+  }
+  return false
+}
+
+function hasOrderedProximity(lowerText: string, orderedTerms: readonly string[], maxSpan = 160): boolean {
+  if (orderedTerms.length < 2) return false
+  const first = orderedTerms[0]
+  if (first === undefined) return false
+  let start = lowerText.indexOf(first)
+  while (start >= 0) {
+    let cursor = start + first.length
+    let ok = true
+    for (let i = 1; i < orderedTerms.length; i += 1) {
+      const term = orderedTerms[i]
+      if (term === undefined) continue
+      const next = lowerText.indexOf(term, cursor)
+      if (next < 0 || next - start > maxSpan) {
+        ok = false
+        break
+      }
+      cursor = next + term.length
+    }
+    if (ok) return true
+    start = lowerText.indexOf(first, start + 1)
+  }
+  return false
 }
 
 /**
@@ -1517,25 +1798,46 @@ export function executeRagliteSearch(request: RagliteSearchWorkerRequest): Ragli
       const activeDocIds = new Set(active.map(rev => sha256Text(`${rev.path}\0${rev.sha256}`)))
       if (activeDocIds.size === 0) return { hits: [], retrievalMode: 'lexical' }
       const docIdJson = JSON.stringify([...activeDocIds])
-      const hasAny = prepareCached(db, SQL_HAS_ACTIVE_CHUNKS).get(docIdJson)
-      if (hasAny === undefined) return { hits: [], retrievalMode: 'lexical' }
-
       const activeCountRow = prepareCached(db, SQL_COUNT_ACTIVE_CHUNKS).get(docIdJson)
-      const activeTotal = typeof activeCountRow?.total === 'number' && activeCountRow.total > 0
-        ? activeCountRow.total
-        : 1
+      if (typeof activeCountRow?.total !== 'number' || activeCountRow.total <= 0) {
+        return { hits: [], retrievalMode: 'lexical' }
+      }
+      const activeTotal = activeCountRow.total
 
       throwIfWorkerAborted(cancelBuffer)
       const oversample = Math.max(limit * 2, 40)
       const queryPlan = buildRagliteQueryPlan(query)
       const lexicalRanked: Array<{ readonly chunkId: string; readonly score: number }> = []
+      const exactRanked: Array<{ readonly chunkId: string; readonly score: number }> = []
+
       if (queryPlan.weights.size > 0) {
-        const matchExpr = [...queryPlan.weights.keys()].join(' OR ')
-        const candidateLimit = 256
-        const ftsRows = prepareCached(db, SQL_FTS_SEARCH).all(matchExpr, docIdJson, candidateLimit)
+        const tier1Keys = queryPlan.tier1Weights.size > 0 ? [...queryPlan.tier1Weights.keys()] : [...queryPlan.weights.keys()]
+        const tier1Limit = Math.max(256, oversample * 4)
+        const ftsRows = prepareCached(db, SQL_FTS_SEARCH).all(tier1Keys.join(' OR '), docIdJson, tier1Limit)
+
+        if (queryPlan.tier1Weights.size > 0 && ftsRows.length < Math.max(oversample, 32) && queryPlan.tier2Weights.size > 0) {
+          const seenIds = new Set<string>()
+          for (const row of ftsRows) {
+            if (typeof row.chunk_id === 'string') seenIds.add(row.chunk_id)
+          }
+          const tier2Expr = [...queryPlan.weights.keys()].join(' OR ')
+          const tier2Rows = prepareCached(db, SQL_FTS_SEARCH).all(tier2Expr, docIdJson, 256)
+          for (const row of tier2Rows) {
+            if (typeof row.chunk_id === 'string' && !seenIds.has(row.chunk_id)) {
+              seenIds.add(row.chunk_id)
+              ftsRows.push(row)
+            }
+          }
+        }
 
         interface Bm25fCandidate {
           readonly chunkId: string
+          readonly pathStemLower: string
+          readonly sectionLower: string
+          readonly bodyLower: string
+          readonly rawSection: string | null
+          readonly rawBody: string
+          readonly ftsBm25: number
           readonly path: FieldTokenStats
           readonly section: FieldTokenStats
           readonly body: FieldTokenStats
@@ -1551,6 +1853,8 @@ export function executeRagliteSearch(request: RagliteSearchWorkerRequest): Ragli
         for (const row of ftsRows) {
           if (
             typeof row.chunk_id !== 'string'
+            || typeof row.path !== 'string'
+            || typeof row.body !== 'string'
             || typeof row.path_tokens !== 'string'
             || typeof row.section_tokens !== 'string'
             || typeof row.search_tokens !== 'string'
@@ -1560,20 +1864,27 @@ export function executeRagliteSearch(request: RagliteSearchWorkerRequest): Ragli
           const pathStats = analyzeCandidateField(row.path_tokens, queryPlan.weights)
           const sectionStats = analyzeCandidateField(row.section_tokens, queryPlan.weights)
           const bodyStats = analyzeCandidateField(row.search_tokens, queryPlan.weights)
-          const matchedTokens = new Set<string>([
-            ...pathStats.tf.keys(),
-            ...sectionStats.tf.keys(),
-            ...bodyStats.tf.keys(),
-          ])
+          const matchedTokens = new Set<string>()
+          for (const key of pathStats.tf.keys()) matchedTokens.add(key)
+          for (const key of sectionStats.tf.keys()) matchedTokens.add(key)
+          for (const key of bodyStats.tf.keys()) matchedTokens.add(key)
           if (matchedTokens.size === 0) continue
+
           totalPathDl += pathStats.dl
           totalSectionDl += sectionStats.dl
           totalBodyDl += bodyStats.dl
           for (const token of matchedTokens) {
             df.set(token, (df.get(token) ?? 0) + 1)
           }
+          const rawSection = typeof row.section === 'string' ? row.section : null
           candidates.push({
             chunkId: row.chunk_id,
+            pathStemLower: fastLowerNfkc(stripPathBasenameStem(row.path)),
+            sectionLower: rawSection === null ? '' : fastLowerNfkc(rawSection),
+            bodyLower: fastLowerNfkc(row.body),
+            rawSection,
+            rawBody: row.body,
+            ftsBm25: typeof row.fts_bm25 === 'number' && Number.isFinite(row.fts_bm25) ? Math.max(0, -row.fts_bm25) : 0,
             path: pathStats,
             section: sectionStats,
             body: bodyStats,
@@ -1586,6 +1897,7 @@ export function executeRagliteSearch(request: RagliteSearchWorkerRequest): Ragli
           const avgSectionDl = Math.max(1, totalSectionDl / candidates.length)
           const avgBodyDl = Math.max(1, totalBodyDl / candidates.length)
           const scored: Array<{ readonly chunkId: string; readonly score: number }> = []
+          const exactScored: Array<{ readonly chunkId: string; readonly score: number }> = []
 
           for (const candidate of candidates) {
             let score = 0
@@ -1610,14 +1922,100 @@ export function executeRagliteSearch(request: RagliteSearchWorkerRequest): Ragli
               const pseudoTf = normPath + normSection + normBody
               if (pseudoTf <= 0) continue
 
-              const docFreq = df.get(token) ?? 1
+              const docFreq = Math.min(activeTotal, df.get(token) ?? 1)
               const idf = Math.log(1 + Math.max(0.05, (activeTotal - docFreq + 0.5) / (docFreq + 0.5)))
               score += effectiveWeight * idf * ((pseudoTf * (BM25F_K1 + 1)) / (pseudoTf + BM25F_K1))
             }
+
+            if (candidate.ftsBm25 > 0) {
+              score += 0.25 * Math.min(20, candidate.ftsBm25)
+            }
+
+            let exactScore = 0
+            if (queryPlan.queryConcepts.length > 1) {
+              let matchedConcepts = 0
+              for (const conceptVariants of queryPlan.queryConcepts) {
+                const hitConcept = conceptVariants.some(variant =>
+                  candidate.pathStemLower.includes(variant)
+                  || candidate.sectionLower.includes(variant)
+                  || candidate.bodyLower.includes(variant),
+                )
+                if (hitConcept) matchedConcepts += 1
+              }
+              const coverage = matchedConcepts / queryPlan.queryConcepts.length
+              score *= 0.4 + 0.6 * coverage
+              if (matchedConcepts === queryPlan.queryConcepts.length) {
+                exactScore += 2.2
+              }
+            }
+            if (queryPlan.normalizedQuery.length >= 2) {
+              if (candidate.pathStemLower.includes(queryPlan.normalizedQuery)) {
+                score += 4.5
+                exactScore += 4.5
+              } else if (candidate.sectionLower.includes(queryPlan.normalizedQuery)) {
+                score += 3.0
+                exactScore += 3.0
+              } else if (candidate.bodyLower.includes(queryPlan.normalizedQuery)) {
+                score += 1.8
+                exactScore += 1.8
+              }
+            }
+
+            if (queryPlan.exactCompounds.length > 0) {
+              let matchedCompounds = 0
+              let compoundFieldScore = 0
+              for (const cid of queryPlan.exactCompounds) {
+                const tToken = hexEncodeTerm('t', cid)
+                if (candidate.path.tf.has(tToken) || hasBoundaryTokenMatch(candidate.pathStemLower, cid)) {
+                  matchedCompounds += 1
+                  compoundFieldScore += 4.5
+                } else if (candidate.section.tf.has(tToken) || hasBoundaryTokenMatch(candidate.sectionLower, cid)) {
+                  matchedCompounds += 1
+                  compoundFieldScore += 3.2
+                } else if (candidate.body.tf.has(tToken) || hasBoundaryTokenMatch(candidate.bodyLower, cid)) {
+                  matchedCompounds += 1
+                  compoundFieldScore += 2.2
+                }
+              }
+              if (matchedCompounds > 0) {
+                const totalCompounds = queryPlan.exactCompounds.length
+                const allBonus = matchedCompounds === totalCompounds ? 2.5 : 0
+                const ratio = matchedCompounds / totalCompounds
+                const boost = (compoundFieldScore / totalCompounds) * ratio + allBonus
+                score += boost
+                exactScore += boost
+              } else {
+                score *= 0.25
+              }
+            }
+
+            if (queryPlan.orderedTerms.length >= 2) {
+              if (hasOrderedProximity(candidate.sectionLower, queryPlan.orderedTerms)) {
+                score += 1.6
+              } else if (hasOrderedProximity(candidate.bodyLower, queryPlan.orderedTerms)) {
+                score += 1.1
+              }
+            }
+
+            const isToc = isStructuralTocChunk(candidate.rawSection, candidate.rawBody)
+            if (isToc) {
+              if (queryPlan.isTocIntent) {
+                score *= 1.8
+                exactScore *= 1.5
+              } else {
+                score *= 0.15
+                exactScore = 0
+              }
+            }
+
             if (score > 0) scored.push({ chunkId: candidate.chunkId, score })
+            if (exactScore > 0) exactScored.push({ chunkId: candidate.chunkId, score: exactScore })
           }
+
           scored.sort((a, bSort) => bSort.score - a.score || a.chunkId.localeCompare(bSort.chunkId))
           lexicalRanked.push(...scored.slice(0, oversample))
+          exactScored.sort((a, bSort) => bSort.score - a.score || a.chunkId.localeCompare(bSort.chunkId))
+          exactRanked.push(...exactScored.slice(0, oversample))
         }
       }
 
@@ -1670,24 +2068,65 @@ export function executeRagliteSearch(request: RagliteSearchWorkerRequest): Ragli
                 }
               }
             }
-            denseRanked.push(
-              ...[...bestByChunk.entries()]
-                .map(([chunkId, score]) => ({ chunkId, score }))
-                .sort((a, b) => b.score - a.score || a.chunkId.localeCompare(b.chunkId))
-                .slice(0, oversample),
-            )
+            const preDense = [...bestByChunk.entries()]
+              .map(([chunkId, score]) => ({ chunkId, score }))
+              .sort((a, b) => b.score - a.score || a.chunkId.localeCompare(b.chunkId))
+              .slice(0, oversample * 2)
+            if (preDense.length > 0) {
+              const tocRows = prepareCached(db, SQL_SELECT_CHUNK_TOC_FIELDS).all(
+                JSON.stringify(preDense.map(item => item.chunkId)),
+              )
+              const tocIds = new Set<string>()
+              for (const row of tocRows) {
+                if (typeof row.chunk_id === 'string' && typeof row.body === 'string') {
+                  const sec = typeof row.section === 'string' ? row.section : null
+                  if (isStructuralTocChunk(sec, row.body)) {
+                    tocIds.add(row.chunk_id)
+                  }
+                }
+              }
+              if (tocIds.size > 0) {
+                const tocFactor = queryPlan.isTocIntent ? 1.5 : 0.25
+                for (let i = 0; i < preDense.length; i += 1) {
+                  const item = preDense[i]
+                  if (item !== undefined && tocIds.has(item.chunkId)) {
+                    preDense[i] = { chunkId: item.chunkId, score: item.score * tocFactor }
+                  }
+                }
+                preDense.sort((a, b) => b.score - a.score || a.chunkId.localeCompare(b.chunkId))
+              }
+            }
+            denseRanked.push(...preDense.slice(0, oversample))
           }
         }
       }
 
-      const ranked = denseRanked.length > 0
-        ? reciprocalRankFusion(
-          [denseRanked.map(item => item.chunkId), lexicalRanked.map(item => item.chunkId)],
-          [0.75, 0.25],
-        ).slice(0, limit)
-        : (includeCandidates === true
-          ? reciprocalRankFusion([lexicalRanked.map(item => item.chunkId)], [1.0]).slice(0, limit)
-          : lexicalRanked.slice(0, limit))
+      const fuseRanked = () => {
+        if (denseRanked.length === 0) {
+          return includeCandidates === true
+            ? reciprocalRankFusion([lexicalRanked.map(item => item.chunkId)], [1.0]).slice(0, limit)
+            : lexicalRanked.slice(0, limit)
+        }
+        const denseIds = denseRanked.map(item => item.chunkId)
+        const lexicalIds = lexicalRanked.map(item => item.chunkId)
+        const exactIds = exactRanked.map(item => item.chunkId)
+        const denseTop = denseRanked[0]?.score ?? 0
+        const denseTail = denseRanked[Math.min(denseRanked.length - 1, 9)]?.score ?? denseTop
+        const lowDenseContrast = denseRanked.length >= 5 && (denseTop - denseTail) < 0.05
+        if (queryPlan.isExactIntent && exactIds.length > 0) {
+          return reciprocalRankFusion([denseIds, lexicalIds, exactIds], [0.25, 0.40, 0.35]).slice(0, limit)
+        }
+        if (queryPlan.isExactIntent) {
+          return reciprocalRankFusion([denseIds, lexicalIds], [0.35, 0.65]).slice(0, limit)
+        }
+        if (exactIds.length > 0) {
+          const weights = lowDenseContrast ? [0.28, 0.40, 0.32] : [0.50, 0.28, 0.22]
+          return reciprocalRankFusion([denseIds, lexicalIds, exactIds], weights).slice(0, limit)
+        }
+        return reciprocalRankFusion([denseIds, lexicalIds], [0.68, 0.32]).slice(0, limit)
+      }
+
+      const ranked = fuseRanked()
 
       const retrievalMode: RagliteWorkerSearchResult['retrievalMode'] = denseRanked.length > 0
         ? (lexicalRanked.length > 0 ? 'hybrid' : 'vector')

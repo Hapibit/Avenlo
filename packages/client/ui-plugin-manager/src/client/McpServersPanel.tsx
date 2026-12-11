@@ -223,7 +223,7 @@ function ServerCard({
           <p className={css.toolsEmpty}>{t('mcpToolsEmpty')}</p>
         ) : (
           <ul className={css.toolsList}>
-            {server.tools.map((tool) => (
+            {server.tools.map(tool => (
               <li key={tool.publicName} className={css.toolItem}>
                 <span className={css.toolName}>{tool.name}</span>
                 <p className={css.toolDesc}>
@@ -279,16 +279,16 @@ function AddServerModal({
   }, [open])
 
   const addKvRow = (): void => {
-    setKvRows((rows) => [...rows, { id: nextRowId, key: '', value: '' }])
-    setNextRowId((id) => id + 1)
+    setKvRows(rows => [...rows, { id: nextRowId, key: '', value: '' }])
+    setNextRowId(id => id + 1)
   }
 
   const updateKvRow = (id: number, field: 'key' | 'value', nextValue: string): void => {
-    setKvRows((rows) => rows.map((row) => (row.id === id ? { ...row, [field]: nextValue } : row)))
+    setKvRows(rows => rows.map(row => (row.id === id ? { ...row, [field]: nextValue } : row)))
   }
 
   const removeKvRow = (id: number): void => {
-    setKvRows((rows) => rows.filter((row) => row.id !== id))
+    setKvRows(rows => rows.filter(row => row.id !== id))
   }
 
   const handleSubmit = async (event: FormEvent): Promise<void> => {
@@ -575,7 +575,7 @@ export function McpServersPanel({
     }
   }, [refresh])
 
-  const connectedCount = state.servers.filter((server) => server.status === 'connected').length
+  const connectedCount = state.servers.filter(server => server.status === 'connected').length
   const totalTools = state.servers.reduce((acc, server) => acc + server.toolCount, 0)
   const canAdd = state.status === 'ready' && state.writable
 
@@ -688,7 +688,7 @@ export function McpServersPanel({
 
       {state.status === 'ready' && state.servers.length > 0 && (
         <ul className={css.list}>
-          {state.servers.map((server) => (
+          {state.servers.map(server => (
             <ServerCard
               key={server.id}
               server={server}

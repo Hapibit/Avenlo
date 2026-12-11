@@ -38,6 +38,24 @@ describe('avenlo-voice post-hangup memory and oral commitment precipitation', ()
     expect(payload?.commitments).toEqual(['明天上午九点记得提醒我提交项目周报'])
   })
 
+  it('filters multi-word fillers like "thank you" and avoids catastrophic backtracking on long repeated fillers', () => {
+    const fillerOnly = extractVoicePrecipitationPayload([
+      { role: 'user', text: 'thank you!' },
+      { role: 'user', text: 'Thank You, okay bye' },
+    ], { sessionId: 'sess-filler-en', callId: 'call-filler-en', at: 1_765_000_000_000 })
+    expect(fillerOnly).toBeUndefined()
+
+    const adversarial = `${'嗯'.repeat(160)}计划`
+    const startedAt = performance.now()
+    const payload = extractVoicePrecipitationPayload([
+      { role: 'user', text: adversarial },
+    ], { sessionId: 'sess-redos', callId: 'call-redos', at: 1_765_000_000_000 })
+    const elapsedMs = performance.now() - startedAt
+    expect(elapsedMs).toBeLessThan(100)
+    expect(payload?.exchanges).toHaveLength(1)
+    expect(payload?.exchanges[0]?.userText).toBe(adversarial)
+  })
+
   it('safely degrades when no memory or companion service is mounted', async () => {
     const res = await precipitateVoiceCallOnHangup({
       sessionId: 'sess-empty',

@@ -92,7 +92,7 @@ function commandFromModel(input: ModelCommand): Exclude<LifeCommand, { kind: 'se
   }
   if (!Object.hasOwn(allowed, input.kind)) {
     throw new Error(
-      `companion life: invalid command fields (unsupported kind "${String(input.kind)}"; allowed kinds: ${Object.keys(allowed).join(', ')})`,
+      `companion life: invalid command fields (unsupported kind "${input.kind}"; allowed kinds: ${Object.keys(allowed).join(', ')})`,
     )
   }
   const unexpected = Object.keys(input).filter(key => !allowed[input.kind].includes(key))
@@ -292,7 +292,7 @@ export function registerLifestyleTools(
     },
   })
   const deferral = owner.get('avenloToolDeferral')
-  const registerOne = (definition: typeof life | typeof body): () => void => typeof deferral?.registerAgentTool === 'function'
+  const registerOne = (definition: typeof life  ): () => void => typeof deferral?.registerAgentTool === 'function'
     ? deferral.registerAgentTool(agent, definition, {
       category: 'companion',
       keywords: ['搭子', '生活', '日记', '复盘', '承诺', '作息', '日程', '身体', 'companion', 'life', 'body', 'schedule'],

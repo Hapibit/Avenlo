@@ -301,6 +301,7 @@ export class DesktopFileWatcher {
   private watcher: FSWatcher | undefined
   private reconcileTimer: ReturnType<typeof setInterval> | undefined
   private readonly pendingTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly inFlightCandidates = new Set<string>()
   private readonly settleRetries = new Map<string, number>()
   private readonly seenSignatures = new Set<string>()
   private readonly baselineNames = new Set<string>()
@@ -398,7 +399,7 @@ export class DesktopFileWatcher {
       if (!currentSet.has(prev)) this.baselineNames.delete(prev)
     }
     for (const name of names) {
-      if (!this.baselineNames.has(name) && !this.pendingTimers.has(name)) {
+      if (!this.baselineNames.has(name) && !this.pendingTimers.has(name) && !this.inFlightCandidates.has(name)) {
         this.scheduleCandidate(name)
       }
     }
@@ -417,83 +418,88 @@ export class DesktopFileWatcher {
 
   private async evaluateCandidate(name: string): Promise<void> {
     const epoch = this.watchEpoch
-    if (!this.isActive(epoch)) return
-    if (!name || name.startsWith('.') || name.startsWith('~$')) {
-      if (name) this.baselineNames.add(name)
-      this.settleRetries.delete(name)
-      return
-    }
-    const fullPath = join(this.watchDir, name)
-    if (isRestrictedOrganizerPath(fullPath)) {
-      this.baselineNames.add(name)
-      this.settleRetries.delete(name)
-      return
-    }
-
-    let info: Awaited<ReturnType<typeof lstat>>
+    if (!this.isActive(epoch) || this.inFlightCandidates.has(name)) return
+    this.inFlightCandidates.add(name)
     try {
-      info = await lstat(fullPath)
-    } catch {
-      this.settleRetries.delete(name)
-      return
-    }
-    if (!info.isFile() || info.isSymbolicLink() || info.size > 100 * 1024 * 1024) {
-      this.baselineNames.add(name)
-      this.settleRetries.delete(name)
-      return
-    }
-    const signature = `${fullPath}|${String(info.ino)}|${String(info.size)}|${String(Math.trunc(info.mtimeMs))}`
-    if (this.seenSignatures.has(signature)) {
-      this.baselineNames.add(name)
-      this.settleRetries.delete(name)
-      return
-    }
-
-    let sniff: PetFileSniffResult
-    try {
-      sniff = await sniffLocalFile(fullPath, info.size)
-    } catch {
-      this.settleRetries.delete(name)
-      return
-    }
-    if (!this.isActive(epoch)) return
-    const settledStat = await lstat(fullPath).catch(() => undefined)
-    if (settledStat === undefined || !settledStat.isFile() || settledStat.isSymbolicLink()) {
-      this.settleRetries.delete(name)
-      return
-    }
-    if (settledStat.size !== info.size || Math.abs(settledStat.mtimeMs - info.mtimeMs) >= 1) {
-      const attempt = (this.settleRetries.get(name) ?? 0) + 1
-      if (attempt <= MAX_WRITE_SETTLE_RETRIES && this.isActive(epoch)) {
-        this.settleRetries.set(name, attempt)
-        this.scheduleCandidate(name)
-      } else {
+      if (!name || name.startsWith('.') || name.startsWith('~$')) {
+        if (name) this.baselineNames.add(name)
         this.settleRetries.delete(name)
+        return
       }
-      return
-    }
-    this.settleRetries.delete(name)
-    this.seenSignatures.add(signature)
-    while (this.seenSignatures.size > MAX_DISCOVERY_CACHE) {
-      const oldest = this.seenSignatures.values().next()
-      if (oldest.done) break
-      this.seenSignatures.delete(oldest.value)
-    }
-    this.baselineNames.add(name)
+      const fullPath = join(this.watchDir, name)
+      if (isRestrictedOrganizerPath(fullPath)) {
+        this.baselineNames.add(name)
+        this.settleRetries.delete(name)
+        return
+      }
 
-    const classified = classifySniffedFile(sniff)
-    const iconDip = await this.enqueueLocateIcon(name, epoch, this.abortController.signal)
-    if (!this.isActive(epoch)) return
+      let info: Awaited<ReturnType<typeof lstat>>
+      try {
+        info = await lstat(fullPath)
+      } catch {
+        this.settleRetries.delete(name)
+        return
+      }
+      if (!info.isFile() || info.isSymbolicLink() || info.size > 100 * 1024 * 1024) {
+        this.baselineNames.add(name)
+        this.settleRetries.delete(name)
+        return
+      }
+      const signature = `${fullPath}|${String(info.ino)}|${String(info.size)}|${String(Math.trunc(info.mtimeMs))}`
+      if (this.seenSignatures.has(signature)) {
+        this.baselineNames.add(name)
+        this.settleRetries.delete(name)
+        return
+      }
 
-    await Promise.resolve(this.options.onFileDiscovered({
-      path: fullPath,
-      name,
-      sniff,
-      category: classified.category,
-      reason: classified.reason,
-      ...(classified.quip === undefined ? {} : { quip: classified.quip }),
-      ...(iconDip === undefined ? {} : { iconDip }),
-    }))
+      let sniff: PetFileSniffResult
+      try {
+        sniff = await sniffLocalFile(fullPath, info.size)
+      } catch {
+        this.settleRetries.delete(name)
+        return
+      }
+      if (!this.isActive(epoch)) return
+      const settledStat = await lstat(fullPath).catch(() => undefined)
+      if (settledStat === undefined || !settledStat.isFile() || settledStat.isSymbolicLink()) {
+        this.settleRetries.delete(name)
+        return
+      }
+      if (settledStat.size !== info.size || Math.abs(settledStat.mtimeMs - info.mtimeMs) >= 1) {
+        const attempt = (this.settleRetries.get(name) ?? 0) + 1
+        if (attempt <= MAX_WRITE_SETTLE_RETRIES && this.isActive(epoch)) {
+          this.settleRetries.set(name, attempt)
+          this.scheduleCandidate(name)
+        } else {
+          this.settleRetries.delete(name)
+        }
+        return
+      }
+      this.settleRetries.delete(name)
+      this.seenSignatures.add(signature)
+      while (this.seenSignatures.size > MAX_DISCOVERY_CACHE) {
+        const oldest = this.seenSignatures.values().next()
+        if (oldest.done) break
+        this.seenSignatures.delete(oldest.value)
+      }
+      this.baselineNames.add(name)
+
+      const classified = classifySniffedFile(sniff)
+      const iconDip = await this.enqueueLocateIcon(name, epoch, this.abortController.signal)
+      if (!this.isActive(epoch)) return
+
+      await Promise.resolve(this.options.onFileDiscovered({
+        path: fullPath,
+        name,
+        sniff,
+        category: classified.category,
+        reason: classified.reason,
+        ...(classified.quip === undefined ? {} : { quip: classified.quip }),
+        ...(iconDip === undefined ? {} : { iconDip }),
+      }))
+    } finally {
+      this.inFlightCandidates.delete(name)
+    }
   }
 
   private stopWatching(): void {
@@ -508,6 +514,7 @@ export class DesktopFileWatcher {
     }
     for (const timer of this.pendingTimers.values()) clearTimeout(timer)
     this.pendingTimers.clear()
+    this.inFlightCandidates.clear()
     this.settleRetries.clear()
   }
 

@@ -3,16 +3,26 @@
  * for `AvenloToolDeferralService` (`@deepseek-ai/dsh-avenlo-explain/tool-deferral`).
  */
 
+import { readFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
-import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { defineTool } from '@deepseek-ai/dsh-tools'
+import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
+import { defineTool, RUN_CODE_NAME, type ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { PtcRuntime } from '@deepseek-ai/dsh-ptc-runtime'
 import { describe, expect, it } from 'vitest'
+import { publicToolName, syncTools, type ToolBridgeOptions } from '../../../mcp/mcp-client/src/tools.ts'
+import * as explainPlugin from '../src/index.ts'
 import AvenloToolDeferralService, {
   AVENLO_TOOLS_SEARCH_NAME,
   DEFAULT_EAGER_AVENLO_TOOLS,
+  DEFAULT_EAGER_INHERITED_TOOLS,
+  DEFERRED_TOOL_CATEGORIES,
+  SHELL_FALLBACK_TOOLS,
+  detectPlainLanguageToolPrewarm,
   measureToolDeferralSavings,
   searchDeferredTools,
   tokenizeToolSearchText,
@@ -165,10 +175,1452 @@ describe('AvenloToolDeferralService', () => {
       })),
     ]
     const report = measureToolDeferralSavings(sampleDefs)
-    expect(report.totalTools).toBe(31)
-    expect(report.eagerTools).toBe(7)
+    expect(report.totalTools).toBe(25)
+    expect(report.eagerTools).toBe(1)
     expect(report.deferredTools).toBe(24)
-    expect(report.savedPercent).toBeGreaterThan(50)
+    expect(report.savedPercent).toBeGreaterThan(80)
     expect(report.estimatedDeferredTurn1Tokens).toBeLessThan(report.estimatedFullTokens)
+  })
+
+  it('enforces strictEagerAllowlist over legacy eager:true while honoring eagerTools and strictEagerAllowlist:false', async () => {
+    const ctx1 = new Context()
+    await mountAgentLoopTestDependencies(ctx1, { systemPrompt: { includeHarnessIdentity: false } })
+    ctx1.llm.registerAdapter(['mock'], new MockAdapter())
+    const loop1 = await mountAgentLoopTestHarness(ctx1)
+    await ctx1.plugin(AvenloToolDeferralService, { eagerTools: ['avenlo_kb_outline'] })
+
+    try {
+      const agent1 = await loop1.create(SessionId('strict-allowlist-1'), { provider: 'mock', model: 'mock' })
+      const deferral1 = ctx1.get('avenloToolDeferral')!
+      const makeTool = (name: string) => defineTool({
+        name,
+        description: `Tool ${name}`,
+        parameters: { query: { type: 'string' } },
+        output: simpleOutput,
+        execute: () => Promise.resolve({ ok: true }),
+      })
+      deferral1.registerAgentTool(agent1, makeTool('avenlo_memory_search'), { category: 'memory', eager: true })
+      deferral1.registerAgentTool(agent1, makeTool('avenlo_memory_remember'), { category: 'memory', eager: true })
+      deferral1.registerAgentTool(agent1, makeTool('avenlo_memory_correct'), { category: 'memory', eager: true })
+      deferral1.registerAgentTool(agent1, makeTool('avenlo_kb_search'), { category: 'knowledge', eager: true })
+      deferral1.registerAgentTool(agent1, makeTool('avenlo_kb_outline'), { category: 'knowledge', eager: true })
+
+      const visible1 = ctx1.tools.schemas(agent1).map(s => s.name)
+      expect(visible1).toContain('avenlo_memory_search')
+      expect(visible1).toContain('avenlo_kb_outline')
+      expect(visible1).not.toContain('avenlo_memory_remember')
+      expect(visible1).not.toContain('avenlo_memory_correct')
+      expect(visible1).not.toContain('avenlo_kb_search')
+
+      // Legacy eager tools still receive rich default bilingual keywords when deferred.
+      const resMem = await ctx1.tools.execute({
+        callId: ToolCallId('call-remember-search'),
+        name: AVENLO_TOOLS_SEARCH_NAME,
+        arguments: { query: '记住 偏好', category: 'memory' },
+        agent: agent1,
+        signal: new AbortController().signal,
+      })
+      expect(resMem.isError).toBe(false)
+      expect(ctx1.tools.schemas(agent1).map(s => s.name)).toContain('avenlo_memory_remember')
+
+      const res = await ctx1.tools.execute({
+        callId: ToolCallId('call-kb-search'),
+        name: AVENLO_TOOLS_SEARCH_NAME,
+        arguments: { query: '文档搜索', category: 'knowledge' },
+        agent: agent1,
+        signal: new AbortController().signal,
+      })
+      expect(res.isError).toBe(false)
+      expect(ctx1.tools.schemas(agent1).map(s => s.name)).toContain('avenlo_kb_search')
+    } finally {
+      await ctx1.fiber.dispose()
+    }
+
+    const ctx2 = new Context()
+    await mountAgentLoopTestDependencies(ctx2, { systemPrompt: { includeHarnessIdentity: false } })
+    ctx2.llm.registerAdapter(['mock'], new MockAdapter())
+    const loop2 = await mountAgentLoopTestHarness(ctx2)
+    await ctx2.plugin(AvenloToolDeferralService, { strictEagerAllowlist: false })
+    try {
+      const agent2 = await loop2.create(SessionId('legacy-allowlist-2'), { provider: 'mock', model: 'mock' })
+      const deferral2 = ctx2.get('avenloToolDeferral')!
+      deferral2.registerAgentTool(agent2, defineTool({
+        name: 'avenlo_kb_search',
+        description: 'Search KB',
+        parameters: {},
+        output: simpleOutput,
+        execute: () => Promise.resolve({ ok: true }),
+      }), { category: 'knowledge', eager: true })
+      expect(ctx2.tools.schemas(agent2).map(s => s.name)).toContain('avenlo_kb_search')
+    } finally {
+      await ctx2.fiber.dispose()
+    }
+  })
+
+  it('defers inherited preset/global tools on root agents, preserves run_code in PTC mode, and keeps subagents intact', async () => {
+    class StubPtcRuntime extends PtcRuntime {
+      readonly language = 'typescript'
+      readonly isolation = 'stub'
+      resolve(req: import('@deepseek-ai/dsh-ptc-runtime').PtcRunRequest) { return { ...req, cwd: process.cwd(), timeoutMs: 30_000 } }
+      run(): Promise<import('@deepseek-ai/dsh-ptc-runtime').PtcRunResult> { return Promise.resolve({ logs: [] }) }
+    }
+
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, {
+      systemPrompt: { includeHarnessIdentity: false },
+      tools: { mode: 'ptc' },
+    })
+    await ctx.plugin(StubPtcRuntime)
+    ctx.llm.registerAdapter(['mock'], new MockAdapter())
+
+    const globalTool = (name: string, description: string) => defineTool({
+      name,
+      description,
+      parameters: { input: { type: 'string' } },
+      output: simpleOutput,
+      execute: () => Promise.resolve({ ok: true }),
+    })
+    ctx.tools.register(globalTool('read', 'Read file'))
+    ctx.tools.register(globalTool('schedule_create', 'Create scheduled reminder'))
+    ctx.tools.register(globalTool('web_fetch', 'Fetch URL'))
+    ctx.tools.register(globalTool('workflow', 'Run workflow'))
+    ctx.tools.register(globalTool('present', 'Deliver file'))
+    ctx.tools.register(globalTool('job_list', 'List jobs'))
+    ctx.tools.register(globalTool('skill', 'Load skill'))
+    ctx.tools.register(globalTool('get_goal', 'Get goal'))
+    ctx.tools.register(globalTool('subagent_fork', 'Fork subagent'))
+    ctx.tools.register(globalTool('working_directory', 'Read cwd'))
+
+    const loop = await mountAgentLoopTestHarness(ctx)
+    // Register an own-layer tool on a pre-existing root agent before mounting AvenloToolDeferralService.
+    const existingRoot = await loop.create(SessionId('ptc-existing-root'), { provider: 'mock', model: 'mock' })
+    existingRoot.ctx.tools.register(globalTool('custom_own_tool', 'Agent own tool'))
+
+    await ctx.plugin(AvenloToolDeferralService)
+
+    try {
+      // run_code is never restricted; read & custom_own_tool stay eager; low-frequency inherited tools are deferred.
+      const turn1Names = ctx.tools.schemas(existingRoot).map(s => s.name)
+      expect(turn1Names).toContain(RUN_CODE_NAME)
+      expect(turn1Names).toContain('read')
+      expect(turn1Names).toContain('custom_own_tool')
+      expect(turn1Names).toContain(AVENLO_TOOLS_SEARCH_NAME)
+      expect(turn1Names).not.toContain('schedule_create')
+      expect(turn1Names).not.toContain('web_fetch')
+      expect(turn1Names).not.toContain('workflow')
+      expect(turn1Names).not.toContain('present')
+      expect(turn1Names).not.toContain('job_list')
+      expect(turn1Names).not.toContain('skill')
+      expect(turn1Names).not.toContain('get_goal')
+      expect(turn1Names).not.toContain('subagent_fork')
+      expect(turn1Names).not.toContain('working_directory')
+
+      // Subagent keeps full inherited toolset without avenlo_tools_search.
+      const childHandle = await ctx.agents.create({
+        sessionId: SessionId('ptc-child-1'),
+        parentAgent: existingRoot,
+        agentOptions: { provider: 'mock', model: 'mock' },
+        meta: { parentSession: existingRoot.session.id, origin: 'subagent' },
+      })
+      const childNames = ctx.tools.schemas(childHandle.agent).map(s => s.name)
+      expect(childNames).toContain('schedule_create')
+      expect(childNames).toContain('web_fetch')
+      expect(childNames).not.toContain(AVENLO_TOOLS_SEARCH_NAME)
+      await childHandle.dispose()
+
+      // Promote schedule_create via avenlo_tools_search (invoked inside nested sub-dispatch or direct lookup).
+      const service = ctx.get('avenloToolDeferral')
+      expect(service).toBeInstanceOf(AvenloToolDeferralService)
+      if (!(service instanceof AvenloToolDeferralService)) {
+        throw new Error('expected AvenloToolDeferralService')
+      }
+      expect(service.listDeferredTools(existingRoot).some(t => t.name === 'schedule_create' && t.category === 'schedule')).toBe(true)
+
+      // Test all 17 categories are valid in search tool schema and searchable.
+      const searchSchema = ctx.tools.schemas(existingRoot).find(s => s.name === AVENLO_TOOLS_SEARCH_NAME)
+      const props = (searchSchema?.parameters as { properties?: Record<string, { enum?: string[] }> })?.properties
+      expect(props?.['category']?.enum).toEqual([...DEFERRED_TOOL_CATEGORIES])
+
+      // Promote inherited tools monotonically until all inherited tools are active.
+      for (const [query, category, expectedName] of [
+        ['定时提醒', 'schedule', 'schedule_create'],
+        ['抓取网页', 'web', 'web_fetch'],
+        ['工作流', 'workflow', 'workflow'],
+        ['交付成果', 'deliverables', 'present'],
+        ['后台任务', 'jobs', 'job_list'],
+        ['技能', 'skill', 'skill'],
+        ['目标', 'goal', 'get_goal'],
+        ['分叉', 'delegation', 'subagent_fork'],
+        ['工作目录', 'general', 'working_directory'],
+      ] as const) {
+        const res = await ctx.tools.execute({
+          callId: ToolCallId(`promote-${expectedName}`),
+          name: AVENLO_TOOLS_SEARCH_NAME,
+          arguments: { query, category },
+          agent: existingRoot,
+          signal: new AbortController().signal,
+          parent: Symbol('ptc') as never,
+        })
+        expect(res.isError).toBe(false)
+        expect(ctx.tools.schemas(existingRoot).map(s => s.name)).toContain(expectedName)
+      }
+
+      // Repeat search is monotonic and reports alreadyActive.
+      const repeatRes = await ctx.tools.execute({
+        callId: ToolCallId('repeat-schedule'),
+        name: AVENLO_TOOLS_SEARCH_NAME,
+        arguments: { query: 'schedule_create', category: 'schedule' },
+        agent: existingRoot,
+        signal: new AbortController().signal,
+        parent: Symbol('ptc') as never,
+      })
+      expect(repeatRes.isError).toBe(false)
+      const parsedRepeat = JSON.parse((repeatRes.content[0] as { text: string }).text) as { alreadyActive: string[] }
+      expect(parsedRepeat.alreadyActive).toContain('schedule_create')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('respects DEFAULT_EAGER_INHERITED_TOOLS including run_code and honors deferInheritedTools: false', async () => {
+    expect(DEFAULT_EAGER_INHERITED_TOOLS.has('read')).toBe(true)
+    expect(DEFAULT_EAGER_INHERITED_TOOLS.has('write')).toBe(true)
+    expect(DEFAULT_EAGER_INHERITED_TOOLS.has('edit')).toBe(true)
+    expect(DEFAULT_EAGER_INHERITED_TOOLS.has('glob')).toBe(true)
+    expect(DEFAULT_EAGER_INHERITED_TOOLS.has('grep')).toBe(true)
+    expect(DEFAULT_EAGER_INHERITED_TOOLS.has('pwsh')).toBe(false)
+    expect(DEFAULT_EAGER_INHERITED_TOOLS.has('bash')).toBe(false)
+    expect(DEFAULT_EAGER_INHERITED_TOOLS.has('todo_write')).toBe(false)
+    expect(DEFAULT_EAGER_INHERITED_TOOLS.has('ask_user_question')).toBe(false)
+    expect(DEFAULT_EAGER_INHERITED_TOOLS.has('exit_plan_mode')).toBe(false)
+    expect(DEFAULT_EAGER_INHERITED_TOOLS.has(RUN_CODE_NAME)).toBe(true)
+    expect([...DEFAULT_EAGER_AVENLO_TOOLS]).toEqual([
+      AVENLO_TOOLS_SEARCH_NAME,
+      'avenlo_memory_search',
+    ])
+
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    ctx.llm.registerAdapter(['mock'], new MockAdapter())
+    ctx.tools.register(defineTool({
+      name: 'schedule_create',
+      description: 'Create reminder',
+      parameters: {},
+      output: simpleOutput,
+      execute: () => Promise.resolve({ ok: true }),
+    }))
+    const loop = await mountAgentLoopTestHarness(ctx)
+    await ctx.plugin(AvenloToolDeferralService, { deferInheritedTools: false })
+    try {
+      const agent = await loop.create(SessionId('no-inherit-defer'), { provider: 'mock', model: 'mock' })
+      expect(ctx.tools.schemas(agent).map(s => s.name)).toContain('schedule_create')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('keeps rendered systemPrompt byte-identical when avenlo_tools_search promotes avenlo_explain_widget', async () => {
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
+    ctx.llm.registerAdapter(['mock'], new MockAdapter())
+    const loop = await mountAgentLoopTestHarness(ctx)
+    await ctx.plugin(AvenloToolDeferralService)
+    await ctx.plugin(explainPlugin)
+
+    try {
+      const agent = await loop.create(SessionId('deferral-kv-invariance'), { provider: 'mock', model: 'mock' })
+      const before = await ctx.systemPrompt.assemble({ scope: agent, agent })
+      const beforePrompt = renderPrompt(before)
+      expect(before.tools.some(tool => tool.name === explainPlugin.EXPLAIN_TOOL_NAME)).toBe(false)
+
+      const searchRes = await ctx.tools.execute({
+        callId: ToolCallId('call-promote-explain'),
+        name: AVENLO_TOOLS_SEARCH_NAME,
+        arguments: { query: '滑块 实验台', category: 'explain' },
+        agent,
+        signal: new AbortController().signal,
+      })
+      expect(searchRes.isError).toBe(false)
+
+      const after = await ctx.systemPrompt.assemble({ scope: agent, agent })
+      expect(after.tools.some(tool => tool.name === explainPlugin.EXPLAIN_TOOL_NAME)).toBe(true)
+      expect(renderPrompt(after)).toBe(beforePrompt)
+      const explainSchema = after.tools.find(tool => tool.name === explainPlugin.EXPLAIN_TOOL_NAME)
+      expect(explainSchema?.description).toContain('--avenlo-explain-{fg,bg,surface,muted,border,primary,primary-fg}')
+      expect(explainSchema?.description).toContain('window.avenloExplain')
+      expect(explainSchema?.description).toContain('禁止强行插入测验')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('keeps shipped Web bundle presets harmonized, contradiction-free, and minimal strictly leaner than standard', async () => {
+    const readBundle = (rel: string): Promise<string> =>
+      readFile(fileURLToPath(new URL(`../../../bundle/web-app/${rel}`, import.meta.url)), 'utf8')
+    const [base, standard, superAgent, ptc, minimal, cordis] = await Promise.all([
+      readBundle('cordis.patch.yml'),
+      readBundle('presets/standard.patch.yml'),
+      readBundle('presets/super-agent.patch.yml'),
+      readBundle('presets/ptc.patch.yml'),
+      readBundle('presets/minimal.patch.yml'),
+      readBundle('presets/cordis.patch.yml'),
+    ])
+
+    const extractPrefix = (yaml: string): string => {
+      const match = /(?:personaPrefix|prefix): \|\n([\s\S]*?)(?:\n {0,14}(?:- id:|complete:|# Full-text))/u.exec(yaml)
+      if (!match?.[1]) throw new Error('failed to extract persona prefix from bundle patch')
+      return match[1]
+    }
+
+    const standardPrefix = extractPrefix(standard)
+    const minimalPrefix = extractPrefix(minimal)
+    const ptcPrefix = extractPrefix(ptc)
+    const superAgentPrefix = extractPrefix(superAgent)
+
+    // Minimal must be strictly and substantially leaner than standard, with zero Mermaid contradiction.
+    expect(minimalPrefix.length).toBeLessThan(standardPrefix.length * 0.6)
+    expect(minimalPrefix).not.toContain('Use Mermaid for a static diagram')
+    expect(minimalPrefix).toContain('never fall back to raw Mermaid/SVG')
+
+    // PTC must route all Avenlo tools through run_code + tools.* SDK, never direct tool calls.
+    expect(ptcPrefix).toContain('await tools.avenlo_tools_search')
+    expect(ptcPrefix).toContain('tools.avenlo_kb_outline')
+    expect(ptcPrefix).toContain('tools.avenlo_kb_read')
+    expect(ptcPrefix).toContain('never invoke SDK-declared tools directly outside `run_code`')
+    expect(ptcPrefix).not.toContain('call `avenlo_tools_search` first')
+
+    // Super-agent must activate deferred avenlo_readonly_ptc via avenlo_tools_search before calling it.
+    expect(superAgentPrefix).toContain('activate `avenlo_readonly_ptc` via `avenlo_tools_search`')
+
+    // All 6 Web bundle prompt layers include crisp Turn-1 deferred tool routing categories.
+    for (const content of [extractPrefix(base), standardPrefix, superAgentPrefix, ptcPrefix, minimalPrefix, extractPrefix(cordis)]) {
+      expect(content).toContain('avenlo_tools_search')
+      expect(content).toContain('category: "explain"')
+      expect(content).toContain('category: "graph"')
+      expect(content).toContain('never fall back to raw Mermaid/SVG')
+    }
+  })
+
+  it('auto-promotes /plan and /goal required tools on mode activation while keeping normal Turn 1 deferred', async () => {
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    ctx.llm.registerAdapter(['mock'], new MockAdapter())
+
+    const makeInherited = (name: string) => defineTool({
+      name,
+      description: `Tool ${name}`,
+      parameters: {},
+      output: simpleOutput,
+      execute: () => Promise.resolve({ ok: true }),
+    })
+    for (const name of [
+      'read',
+      'exit_plan_mode',
+      'ask_user_question',
+      'get_goal',
+      'create_goal',
+      'update_goal',
+      'todo_write',
+      'web_search',
+    ]) {
+      ctx.tools.register(makeInherited(name))
+    }
+
+    const loop = await mountAgentLoopTestHarness(ctx)
+    await ctx.plugin(AvenloToolDeferralService)
+
+    try {
+      const agent = await loop.create(SessionId('mode-aware-deferral'), { provider: 'mock', model: 'mock' })
+      // Fresh normal Turn 1 keeps plan/goal tools deferred.
+      const turn1 = ctx.tools.schemas(agent).map(s => s.name)
+      expect(turn1).toContain('read')
+      expect(turn1).toContain(AVENLO_TOOLS_SEARCH_NAME)
+      expect(turn1).not.toContain('exit_plan_mode')
+      expect(turn1).not.toContain('ask_user_question')
+      expect(turn1).not.toContain('get_goal')
+      expect(turn1).not.toContain('todo_write')
+      expect(turn1).not.toContain('web_search')
+
+      // Entering /plan automatically promotes exit_plan_mode & ask_user_question without avenlo_tools_search.
+      agent.session.append('command/run', {
+        commandId: 'cmd-plan-1' as never,
+        name: 'plan',
+        args: '',
+        source: { kind: 'user' },
+      })
+      const afterPlan = ctx.tools.schemas(agent).map(s => s.name)
+      expect(afterPlan).toContain('exit_plan_mode')
+      expect(afterPlan).toContain('ask_user_question')
+      expect(afterPlan).not.toContain('get_goal')
+      expect(afterPlan).not.toContain('web_search')
+
+      // Entering /goal <objective> automatically promotes goal + todo_write tools while keeping web_search deferred.
+      agent.session.append('command/run', {
+        commandId: 'cmd-goal-1' as never,
+        name: 'goal',
+        args: 'Finish full migration cleanly',
+        source: { kind: 'user' },
+      })
+      const afterGoal = ctx.tools.schemas(agent).map(s => s.name)
+      expect(afterGoal).toContain('get_goal')
+      expect(afterGoal).toContain('create_goal')
+      expect(afterGoal).toContain('update_goal')
+      expect(afterGoal).toContain('todo_write')
+      expect(afterGoal).not.toContain('web_search')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('keeps pwsh/bash capability-adaptive eager when read or edit is missing and reconciles tools/change transitions', async () => {
+    expect([...SHELL_FALLBACK_TOOLS]).toEqual(['pwsh', 'bash'])
+
+    const makeTool = (name: string, description = `Tool ${name}`) => defineTool({
+      name,
+      description,
+      parameters: {},
+      output: simpleOutput,
+      execute: () => Promise.resolve({ ok: true }),
+    })
+
+    // 1. Agent with pwsh/bash + schedule_create but neither read nor edit: shells stay eager on Turn 1.
+    const ctx1 = new Context()
+    await mountAgentLoopTestDependencies(ctx1, { systemPrompt: { includeHarnessIdentity: false } })
+    ctx1.llm.registerAdapter(['mock'], new MockAdapter())
+    const disposeRead1 = ctx1.tools.register(makeTool('read'))
+    const disposeEdit1 = ctx1.tools.register(makeTool('edit'))
+    ctx1.tools.register(makeTool('pwsh'))
+    ctx1.tools.register(makeTool('bash'))
+    let disposeSchedule1 = ctx1.tools.register(makeTool('schedule_create'))
+    let disposeWebFetch1 = ctx1.tools.register(makeTool('web_fetch'))
+    const loop1 = await mountAgentLoopTestHarness(ctx1)
+    await ctx1.plugin(AvenloToolDeferralService)
+
+    try {
+      const agent = await loop1.create(SessionId('adaptive-shell-root'), { provider: 'mock', model: 'mock' })
+      const deferral = ctx1.get('avenloToolDeferral')
+      if (!(deferral instanceof AvenloToolDeferralService)) {
+        throw new Error('expected AvenloToolDeferralService')
+      }
+      deferral.registerAgentTool(agent, makeTool('avenlo_graph_patch'), { category: 'graph' })
+      // Own-layer tool enters nonRestrictableNames, then gets removed on dispose.
+      const disposeOwn = agent.ctx.tools.register(makeTool('own_ephemeral_tool'))
+      ctx1.emit('tools/change')
+
+      const standardNames = ctx1.tools.schemas(agent).map(s => s.name)
+      expect(standardNames).toContain('read')
+      expect(standardNames).toContain('edit')
+      expect(standardNames).not.toContain('pwsh')
+      expect(standardNames).not.toContain('bash')
+      expect(standardNames).not.toContain('schedule_create')
+      expect(standardNames).not.toContain('web_fetch')
+
+      // Transition standard -> minimal: remove read, edit, schedule_create, web_fetch, and own tool.
+      disposeOwn()
+      disposeRead1()
+      disposeEdit1()
+      disposeSchedule1()
+      disposeWebFetch1()
+
+      const minimalNames = ctx1.tools.schemas(agent).map(s => s.name)
+      expect(minimalNames).toContain('pwsh')
+      expect(minimalNames).toContain('bash')
+      expect(minimalNames).toContain(AVENLO_TOOLS_SEARCH_NAME)
+      const minimalDeferred = deferral.listDeferredTools(agent).map(t => t.name)
+      expect(minimalDeferred).toEqual(['avenlo_graph_patch'])
+
+      // Re-register read, edit, schedule_create, and web_fetch (minimal -> standard):
+      // pwsh/bash and schedule_create/web_fetch must all re-defer cleanly without nonRestrictable poisoning.
+      ctx1.tools.register(makeTool('read'))
+      ctx1.tools.register(makeTool('edit'))
+      disposeSchedule1 = ctx1.tools.register(makeTool('schedule_create', 'Updated reminder'))
+      disposeWebFetch1 = ctx1.tools.register(makeTool('web_fetch'))
+
+      const restoredNames = ctx1.tools.schemas(agent).map(s => s.name)
+      expect(restoredNames).toContain('read')
+      expect(restoredNames).toContain('edit')
+      expect(restoredNames).not.toContain('pwsh')
+      expect(restoredNames).not.toContain('bash')
+      expect(restoredNames).not.toContain('schedule_create')
+      expect(restoredNames).not.toContain('web_fetch')
+
+      // Updating an inherited tool definition refreshes its deferred metadata cleanly.
+      disposeSchedule1()
+      ctx1.tools.register(makeTool('schedule_create', 'Re-updated reminder'))
+      const refreshedSchedule = deferral.listDeferredTools(agent).find(t => t.name === 'schedule_create')
+      expect(refreshedSchedule?.description).toBe('Re-updated reminder')
+
+      // Activate pwsh via avenlo_tools_search, then switch standard -> minimal -> standard:
+      // pwsh stays visible via searchActivatedNames while bash re-defers.
+      const searchPwsh = await ctx1.tools.execute({
+        callId: ToolCallId('search-pwsh-1'),
+        name: AVENLO_TOOLS_SEARCH_NAME,
+        arguments: { query: 'pwsh', category: 'general' },
+        agent,
+        signal: new AbortController().signal,
+      })
+      expect(searchPwsh.isError).toBe(false)
+      expect(ctx1.tools.schemas(agent).map(s => s.name)).toContain('pwsh')
+    } finally {
+      await ctx1.fiber.dispose()
+    }
+
+    // 2. Partial capability (only read, no edit) keeps pwsh eager; registering edit later defers pwsh.
+    // Also test searchActivatedNames persistence across standard -> minimal -> standard.
+    const ctx2 = new Context()
+    await mountAgentLoopTestDependencies(ctx2, { systemPrompt: { includeHarnessIdentity: false } })
+    ctx2.llm.registerAdapter(['mock'], new MockAdapter())
+    ctx2.tools.register(makeTool('read'))
+    ctx2.tools.register(makeTool('pwsh'))
+    ctx2.tools.register(makeTool('bash'))
+    const loop2 = await mountAgentLoopTestHarness(ctx2)
+    await ctx2.plugin(AvenloToolDeferralService)
+
+    try {
+      const agent2 = await loop2.create(SessionId('partial-capability-root'), { provider: 'mock', model: 'mock' })
+      const deferral2 = ctx2.get('avenloToolDeferral')
+      if (!(deferral2 instanceof AvenloToolDeferralService)) {
+        throw new Error('expected AvenloToolDeferralService')
+      }
+      // Only read exists, no deferred tools -> pwsh & bash stay eager and search tool is not mounted.
+      expect(ctx2.tools.schemas(agent2).map(s => s.name)).toEqual(expect.arrayContaining(['read', 'pwsh', 'bash']))
+      expect(ctx2.tools.schemas(agent2).map(s => s.name)).not.toContain(AVENLO_TOOLS_SEARCH_NAME)
+
+      // Register edit eagerly on agent -> triggers adaptive deferral of pwsh & bash.
+      const disposeEdit2 = deferral2.registerAgentTool(agent2, makeTool('edit'), { eager: true })
+      expect(deferral2.listDeferredTools(agent2).map(t => t.name)).toContain('edit')
+      expect(ctx2.tools.schemas(agent2).map(s => s.name)).not.toContain('pwsh')
+      expect(ctx2.tools.schemas(agent2).map(s => s.name)).not.toContain('bash')
+      expect(ctx2.tools.schemas(agent2).map(s => s.name)).toContain(AVENLO_TOOLS_SEARCH_NAME)
+
+      // Activate pwsh via search, then remove edit -> pwsh & bash visible and search tool unmounts (0 deferred).
+      await ctx2.tools.execute({
+        callId: ToolCallId('search-pwsh-2'),
+        name: AVENLO_TOOLS_SEARCH_NAME,
+        arguments: { query: 'pwsh', category: 'general' },
+        agent: agent2,
+        signal: new AbortController().signal,
+      })
+      disposeEdit2()
+      expect(ctx2.tools.schemas(agent2).map(s => s.name)).toContain('pwsh')
+      expect(ctx2.tools.schemas(agent2).map(s => s.name)).toContain('bash')
+      expect(ctx2.tools.schemas(agent2).map(s => s.name)).not.toContain(AVENLO_TOOLS_SEARCH_NAME)
+
+      // Re-register edit eagerly via ctx2.tools -> bash re-defers, pwsh stays visible via searchActivatedNames!
+      ctx2.tools.register(makeTool('edit'))
+      const finalNames2 = ctx2.tools.schemas(agent2).map(s => s.name)
+      expect(finalNames2).toContain('pwsh')
+      expect(finalNames2).not.toContain('bash')
+
+      // Also exercise eager registerAgentTool with strictEagerAllowlist:false for 'read' / 'edit'.
+      const ctx3 = new Context()
+      await mountAgentLoopTestDependencies(ctx3, { systemPrompt: { includeHarnessIdentity: false } })
+      ctx3.llm.registerAdapter(['mock'], new MockAdapter())
+      ctx3.tools.register(makeTool('read'))
+      ctx3.tools.register(makeTool('pwsh'))
+      const loop3 = await mountAgentLoopTestHarness(ctx3)
+      await ctx3.plugin(AvenloToolDeferralService, { strictEagerAllowlist: false })
+      try {
+        const agent3 = await loop3.create(SessionId('eager-reg-capability'), { provider: 'mock', model: 'mock' })
+        const deferral3 = ctx3.get('avenloToolDeferral')!
+        const dEdit3 = deferral3.registerAgentTool(agent3, makeTool('edit'), { eager: true })
+        expect(ctx3.tools.schemas(agent3).map(s => s.name)).toContain('edit')
+        expect(ctx3.tools.schemas(agent3).map(s => s.name)).not.toContain('pwsh')
+        dEdit3()
+      } finally {
+        await ctx3.fiber.dispose()
+      }
+    } finally {
+      await ctx2.fiber.dispose()
+    }
+  })
+
+  it('covers BM25 search edge cases, parameter summarization, category inference, mode projections, and service guards', async () => {
+    // Search edge cases: empty category, empty query tokens, exact & substring boost, tie-break, limit, 0-score
+    expect(searchDeferredTools([], 'anything')).toEqual([])
+    const tieEntries = [
+      { name: 'tool_b', category: 'general', description: 'alpha helper', keywords: [], parametersSummary: '()', activated: false },
+      { name: 'tool_a', category: 'general', description: 'alpha helper', keywords: [], parametersSummary: '()', activated: false },
+      { name: 'exact_name', category: 'general', description: 'desc', keywords: [], parametersSummary: '()', activated: false },
+      { name: 'sub_exact_name_extra', category: 'general', description: 'desc', keywords: [], parametersSummary: '()', activated: false },
+    ]
+    expect(searchDeferredTools(tieEntries, '???', { limit: 2 }).map(h => h.name)).toEqual(['tool_b', 'tool_a'])
+    expect(searchDeferredTools(tieEntries, 'alpha').map(h => h.name)).toEqual(['tool_a', 'tool_b'])
+    expect(searchDeferredTools(tieEntries, 'exact_name').map(h => h.name)).toEqual(['exact_name', 'sub_exact_name_extra'])
+    expect(searchDeferredTools(tieEntries, 'nonexistent_token')).toEqual([])
+
+    // Savings edge cases: empty defs, search tool already present, includeDefaultInheritedEager: false
+    expect(measureToolDeferralSavings([]).savedPercent).toBe(0)
+    const searchAlreadyPresent = measureToolDeferralSavings([
+      { name: AVENLO_TOOLS_SEARCH_NAME, description: 'search', parameters: {} },
+      { name: 'other_tool', description: 'other', parameters: {} },
+    ], { includeDefaultInheritedEager: false, eagerTools: ['other_tool'] })
+    expect(searchAlreadyPresent.deferredTools).toBe(0)
+    expect(searchAlreadyPresent.eagerTools).toBe(2)
+
+    // Service with enabled: false + registerAgentTool edge cases + mode projection fallbacks
+    const ctxDisabled = new Context()
+    await mountAgentLoopTestDependencies(ctxDisabled, { systemPrompt: { includeHarnessIdentity: false } })
+    ctxDisabled.llm.registerAdapter(['mock'], new MockAdapter())
+    const loopDisabled = await mountAgentLoopTestHarness(ctxDisabled)
+    await ctxDisabled.plugin(AvenloToolDeferralService, { enabled: false })
+    try {
+      const rootDisabled = await loopDisabled.create(SessionId('disabled-root'), { provider: 'mock', model: 'mock' })
+      const deferralDisabled = ctxDisabled.get('avenloToolDeferral')
+      if (!(deferralDisabled instanceof AvenloToolDeferralService)) {
+        throw new Error('expected AvenloToolDeferralService')
+      }
+      expect(deferralDisabled.listDeferredTools(rootDisabled)).toEqual([])
+      const makeRawTool = (name: string) => defineTool({
+        name,
+        description: name,
+        parameters: {},
+        output: simpleOutput,
+        execute: () => Promise.resolve({ ok: true }),
+      })
+      deferralDisabled.registerAgentTool(rootDisabled, makeRawTool('avenlo_graph_patch'))
+      expect(ctxDisabled.tools.schemas(rootDisabled).map(s => s.name)).toContain('avenlo_graph_patch')
+      rootDisabled.session.append('plan/mode', { active: true })
+      ctxDisabled.emit('tools/change')
+    } finally {
+      await ctxDisabled.fiber.dispose()
+    }
+
+    // Service with deferInheritedTools:false + plan/mode before any registerAgentTool (state === undefined in promoteDeferredTools)
+    const ctxNoDefer = new Context()
+    await mountAgentLoopTestDependencies(ctxNoDefer, { systemPrompt: { includeHarnessIdentity: false } })
+    ctxNoDefer.llm.registerAdapter(['mock'], new MockAdapter())
+    const loopNoDefer = await mountAgentLoopTestHarness(ctxNoDefer)
+    await ctxNoDefer.plugin(AvenloToolDeferralService, { deferInheritedTools: false })
+    try {
+      const noDeferRoot = await loopNoDefer.create(SessionId('no-defer-plan-root'), { provider: 'mock', model: 'mock' })
+      noDeferRoot.session.append('plan/mode', { active: true })
+    } finally {
+      await ctxNoDefer.fiber.dispose()
+    }
+
+    // Exercise readSessionProjectionState when sessionProjections is absent on ctx
+    const ctxNoProj = new Context()
+    const { SystemPrompt } = await import('@deepseek-ai/dsh-system-prompt')
+    const { ToolRuntime } = await import('@deepseek-ai/dsh-tools')
+    await ctxNoProj.plugin(SystemPrompt)
+    await ctxNoProj.plugin(ToolRuntime)
+    const fakeSession = { id: SessionId('no-proj-s'), header: { origin: 'user' } } as never
+    const fakeAgent = { id: 'no-proj-a', ctx: ctxNoProj, session: fakeSession } as never
+    ctxNoProj.provide('agents', { roots: () => [fakeAgent], get: () => fakeAgent } as never)
+    await ctxNoProj.plugin(AvenloToolDeferralService, { deferInheritedTools: false })
+    await ctxNoProj.systemPrompt.assemble({ scope: ctxNoProj, agent: fakeAgent, readonly: false })
+    await ctxNoProj.fiber.dispose()
+
+    // Full coverage for category inference, parameter summarization, mode projections, re-registration, and search guards
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    ctx.llm.registerAdapter(['mock'], new MockAdapter())
+    const projectionStates = new Map<string, unknown>()
+    const originalProjections = ctx.get('sessionProjections')
+    if (originalProjections === undefined) {
+      ctx.provide('sessionProjections', {
+        stateOf: (_session: unknown, key: string) => projectionStates.get(key),
+      } as never)
+    } else {
+      const origStateOf: (session: unknown, key: string) => unknown = originalProjections.stateOf.bind(originalProjections) as never
+      originalProjections.stateOf = ((session: unknown, key: string): unknown => {
+        if (projectionStates.has(key)) return projectionStates.get(key)
+        return origStateOf(session, key)
+      }) as typeof originalProjections.stateOf
+    }
+    let rootPlanRestricted = false
+    ctx.provide('planMode', { isRestricted: () => rootPlanRestricted } as never)
+
+    const makeInherited = (name: string) => defineTool({
+      name,
+      description: `Coverage tool ${name}`,
+      parameters: {},
+      output: simpleOutput,
+      execute: () => Promise.resolve({ ok: true }),
+    })
+
+    for (const name of [
+      'read',
+      'edit',
+      'avenlo_kb_custom',
+      'avenlo_observe_custom',
+      'avenlo_recent_custom',
+      'avenlo_readonly_custom',
+      'avenlo_practice_custom',
+      'schedule_custom',
+      'custom_goal',
+      'workflow',
+      'subagent_custom',
+      'send_message',
+      'interrupt_agent',
+      'list_agents',
+      'web_custom',
+      'job_custom',
+      'skill',
+      'present',
+      'exit_plan_mode',
+      'ask_user_question',
+      'get_goal',
+      'create_goal',
+      'update_goal',
+      'todo_write',
+    ]) {
+      ctx.tools.register(makeInherited(name))
+    }
+
+    const loop = await mountAgentLoopTestHarness(ctx)
+    await ctx.plugin(AvenloToolDeferralService, { eagerTools: ['own_eager_custom'] })
+
+    try {
+      const root = await loop.create(SessionId('coverage-root'), { provider: 'mock', model: 'mock' })
+      const deferral = ctx.get('avenloToolDeferral')!
+      if (!(deferral instanceof AvenloToolDeferralService)) throw new Error('expected AvenloToolDeferralService')
+
+      // Exercise summarizeToolParameters: non-record parameters, raw properties, >12 props, required array, non-record prop
+      const richParamsTool: ToolDefinition = {
+        ...makeInherited('avenlo_custom_rich'),
+        description: 'Rich params tool',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['p1'],
+          properties: {
+            p1: { type: 'string' },
+            p2: {},
+            p3: 'primitive-prop',
+            p4: { type: 'number' },
+            p5: { type: 'boolean' },
+            p6: { type: 'string' },
+            p7: { type: 'string' },
+            p8: { type: 'string' },
+            p9: { type: 'string' },
+            p10: { type: 'string' },
+            p11: { type: 'string' },
+            p12: { type: 'string' },
+            p13: { type: 'string' },
+          },
+        },
+      }
+      const flatParamsTool: ToolDefinition = {
+        ...makeInherited('avenlo_custom_flat'),
+        description: 'Flat params tool without properties wrapper',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          flag: { type: 'boolean' },
+        },
+      }
+      const nonObjectParamsTool: ToolDefinition = {
+        ...makeInherited('avenlo_custom_primitive'),
+        description: 'No object params',
+        parameters: 'invalid' as never,
+      }
+
+      const dCoreMem = deferral.registerAgentTool(root, makeInherited('avenlo_memory_search'), { eager: true })
+      const dOwnEager = deferral.registerAgentTool(root, makeInherited('own_eager_custom'), { eager: true })
+      const dValid1 = deferral.registerAgentTool(root, makeInherited('avenlo_custom_valid'), { category: 'general' })
+      const dRich1 = deferral.registerAgentTool(root, richParamsTool, { keywords: ['customkw'] })
+      const dFlat = deferral.registerAgentTool(root, flatParamsTool)
+      // Promote valid tool, emit tools/change while own-registered promoted tool exists,
+      // then re-register to cover previous.activeDisposer cleanup.
+      const promoteValid = await ctx.tools.execute({
+        callId: ToolCallId('promote-valid'),
+        name: AVENLO_TOOLS_SEARCH_NAME,
+        arguments: { query: 'avenlo_custom_valid' },
+        agent: root,
+        signal: new AbortController().signal,
+      })
+      expect(promoteValid.isError).toBe(false)
+      ctx.emit('tools/change')
+      const dValid2 = deferral.registerAgentTool(root, makeInherited('avenlo_custom_valid'), { category: 'general' })
+      const dNonObj = deferral.registerAgentTool(root, nonObjectParamsTool)
+      const dBuiltinMerge = deferral.registerAgentTool(root, makeInherited('avenlo_kb_read'), { keywords: ['extra_kw'] })
+      dValid1() // stale disposer no-op since replaced by dValid2
+      dValid2()
+      dValid2() // idempotent second call
+      dFlat()
+      dRich1()
+      dNonObj()
+      dBuiltinMerge()
+      dOwnEager()
+      dCoreMem()
+
+      // Search with no hits & default limit / undefined category
+      const noHitsRes = await ctx.tools.execute({
+        callId: ToolCallId('no-hits'),
+        name: AVENLO_TOOLS_SEARCH_NAME,
+        arguments: { query: 'xyznomatch' },
+        agent: root,
+        signal: new AbortController().signal,
+      })
+      expect(noHitsRes.isError).toBe(false)
+      expect((noHitsRes.content[0] as { text: string }).text).toContain('availableCategories')
+
+      // Check isConcurrencySafe on search tool
+      expect(ctx.tools.executionMode({
+        callId: ToolCallId('exec-mode-1'),
+        name: AVENLO_TOOLS_SEARCH_NAME,
+        arguments: { query: 'x' },
+        agent: root,
+        signal: new AbortController().signal,
+      })).toEqual({ kind: 'parallel' })
+
+      // Exercise mode projections & session/event branches:
+      // 1. Non-object event data, non-string command args/action/phase, plan off, goal clear/pause
+      root.session.append('plan/mode', 'invalid-payload' as never)
+      root.session.append('command/run', { commandId: 'c1' as never, name: 'plan', args: 'off', source: { kind: 'user' } })
+      root.session.append('command/run', { commandId: 'c1b' as never, name: 'plan', args: 123, source: { kind: 'user' } } as never)
+      root.session.append('command/run', { commandId: 'c2' as never, name: 'goal', args: 'clear', source: { kind: 'user' } })
+      root.session.append('command/run', { commandId: 'c2b' as never, name: 'goal', args: 123, source: { kind: 'user' } } as never)
+      root.session.append('goal/change', { action: 'clear', phase: 'active' } as never)
+      root.session.append('goal/change', { action: 123, phase: 456 } as never)
+      // 2. Plan & goal projections across agentPresets, agent.ctx.planMode, ctx.planMode, and sessionProjections
+      let presetPlanRestricted = false
+      projectionStates.set('plan', { active: true })
+      projectionStates.set('goal', { current: { phase: 'complete' } })
+      root.ctx.provide('agentPresets', {
+        serviceFor: () => ({ isRestricted: () => presetPlanRestricted }),
+      } as never)
+      rootPlanRestricted = true
+      await ctx.systemPrompt.assemble({ scope: root, agent: root, readonly: false })
+
+      projectionStates.set('plan', { wanted: true })
+      projectionStates.set('goal', { current: 'bad' })
+      rootPlanRestricted = false
+      await ctx.systemPrompt.assemble({ scope: root, agent: root, readonly: false })
+
+      // Cover sessionProjections plan/goal fallback checks directly
+      const ctxProj = new Context()
+      await mountAgentLoopTestDependencies(ctxProj, { systemPrompt: { includeHarnessIdentity: false } })
+      ctxProj.llm.registerAdapter(['mock'], new MockAdapter())
+      const projMap = new Map<string, unknown>()
+      const realProj = ctxProj.get('sessionProjections')
+      if (realProj === undefined) throw new Error('expected sessionProjections')
+      realProj.stateOf = ((_session: unknown, key: string) => projMap.get(key)) as typeof realProj.stateOf
+      const loopProj = await mountAgentLoopTestHarness(ctxProj)
+      await ctxProj.plugin(AvenloToolDeferralService)
+      try {
+        const pRoot = await loopProj.create(SessionId('proj-root'), { provider: 'mock', model: 'mock' })
+        // Pre-assemble before any deferred tools exist (state === undefined -> promoteDeferredTools early return)
+        projMap.set('plan', { ownActive: true })
+        await ctxProj.systemPrompt.assemble({ scope: pRoot, agent: pRoot, readonly: false })
+        projMap.set('plan', { ownWanted: true })
+        await ctxProj.systemPrompt.assemble({ scope: pRoot, agent: pRoot, readonly: false })
+        projMap.set('plan', { active: true })
+        await ctxProj.systemPrompt.assemble({ scope: pRoot, agent: pRoot, readonly: false })
+        projMap.set('plan', { wanted: true })
+        await ctxProj.systemPrompt.assemble({ scope: pRoot, agent: pRoot, readonly: false })
+        projMap.set('plan', { running: { wanted: true } })
+        await ctxProj.systemPrompt.assemble({ scope: pRoot, agent: pRoot, readonly: false })
+        projMap.set('plan', {})
+        projMap.set('goal', { current: { phase: 'active' } })
+        await ctxProj.systemPrompt.assemble({ scope: pRoot, agent: pRoot, readonly: false })
+        // Missing stateOf on sessionProjections
+        realProj.stateOf = undefined as never
+        await ctxProj.systemPrompt.assemble({ scope: pRoot, agent: pRoot, readonly: false })
+      } finally {
+        await ctxProj.fiber.dispose()
+      }
+
+      // Also cover readonly: true & agentPresets.serviceFor returning true
+      projectionStates.set('plan', { running: { wanted: true } })
+      projectionStates.set('goal', { current: { phase: 'active' } })
+      presetPlanRestricted = true
+      await ctx.systemPrompt.assemble({ scope: root, agent: root, readonly: true })
+      // Trigger tools/change while plan/goal projections are active to exercise nested withReconcilingGuard
+      ctx.emit('tools/change')
+      expect(ctx.tools.schemas(root).map(s => s.name)).toContain('exit_plan_mode')
+      expect(ctx.tools.schemas(root).map(s => s.name)).toContain('todo_write')
+
+      // 3. plan/mode active:true & goal/change active events
+      projectionStates.clear()
+      root.session.append('plan/mode', { active: true })
+      root.session.append('goal/change', { action: 'update', phase: 'active' } as never)
+
+      // 4. Child agent cannot execute avenlo_tools_search directly (live root agent required guard)
+      const child = await ctx.agents.create({
+        sessionId: SessionId('guard-child'),
+        parentAgent: root,
+        agentOptions: { provider: 'mock', model: 'mock' },
+        meta: { parentSession: root.session.id, origin: 'subagent' },
+      })
+      // Subagent event should be ignored by findRootAgentBySession
+      child.agent.session.append('plan/mode', { active: true })
+      // Registering on subagent executes eager fallback path
+      const dChild = deferral.registerAgentTool(child.agent, makeInherited('child_only_tool'))
+      dChild()
+      const searchToolDef = ctx.tools.get(AVENLO_TOOLS_SEARCH_NAME, root)!
+      await expect(searchToolDef.execute({ query: 'x' }, {
+        agent: child.agent,
+        signal: new AbortController().signal,
+      } as never)).rejects.toThrow('live root agent required')
+      await child.dispose()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+
+    // Exercise applyDenyRestriction when ALL target tools are non-restrictable (disposer === undefined)
+    const ctxOwnOnly = new Context()
+    await mountAgentLoopTestDependencies(ctxOwnOnly, { systemPrompt: { includeHarnessIdentity: false } })
+    ctxOwnOnly.llm.registerAdapter(['mock'], new MockAdapter())
+    const loopOwnOnly = await mountAgentLoopTestHarness(ctxOwnOnly)
+    await ctxOwnOnly.plugin(AvenloToolDeferralService)
+    try {
+      const ownRoot = await loopOwnOnly.create(SessionId('own-only-root'), { provider: 'mock', model: 'mock' })
+      ownRoot.ctx.tools.register(makeInherited('own_only_non_restrictable'))
+      ctxOwnOnly.emit('tools/change')
+      expect(ctxOwnOnly.tools.schemas(ownRoot).map(s => s.name)).toContain('own_only_non_restrictable')
+    } finally {
+      await ctxOwnOnly.fiber.dispose()
+    }
+
+    // Exercise direct service construction (default config parameter) & missing optional sessionProjections
+    const ctxDirect = new Context()
+    await mountAgentLoopTestDependencies(ctxDirect, { systemPrompt: { includeHarnessIdentity: false } })
+    ctxDirect.llm.registerAdapter(['mock'], new MockAdapter())
+    const loopDirect = await mountAgentLoopTestHarness(ctxDirect)
+    const directRoot = await loopDirect.create(SessionId('direct-ctor-root'), { provider: 'mock', model: 'mock' })
+    const directDeferral = new AvenloToolDeferralService(ctxDirect)
+    expect(directDeferral).toBeInstanceOf(AvenloToolDeferralService)
+    await ctxDirect.systemPrompt.assemble({ scope: directRoot, agent: directRoot, readonly: false })
+    await ctxDirect.fiber.dispose()
+  })
+
+  it('pre-warms deferred tools on plain-language user intent without bloating ordinary chat or coding Turn 1', async () => {
+    // Ordinary greetings, short chat, and normal code edits trigger zero pre-warming.
+    expect(detectPlainLanguageToolPrewarm('')).toEqual([])
+    expect(detectPlainLanguageToolPrewarm('你好呀，今天有点累')).toEqual([])
+    expect(detectPlainLanguageToolPrewarm('帮我修改 src/utils.ts 里的 clamp 函数')).toEqual([])
+
+    // High-precision everyday intents pre-warm exact domain tools.
+    expect(detectPlainLanguageToolPrewarm('帮我画个架构图理清一下模块关系')).toEqual([
+      'avenlo_graph_read',
+      'avenlo_graph_write',
+      'avenlo_graph_patch',
+    ])
+    expect(detectPlainLanguageToolPrewarm('这段太抽象了，做个交互式演示给我看')).toEqual(['avenlo_explain_widget'])
+    expect(detectPlainLanguageToolPrewarm('帮我核验一下这份合同里有没有风险条款')).toEqual([
+      'avenlo_kb_outline',
+      'avenlo_kb_search',
+      'avenlo_kb_read',
+    ])
+    expect(detectPlainLanguageToolPrewarm('帮我联网查一下最新版本发布说明')).toEqual(['web_search', 'web_fetch'])
+    expect(detectPlainLanguageToolPrewarm('帮我记住我喜欢简洁中文回复')).toEqual([
+      'avenlo_memory_remember',
+      'avenlo_memory_correct',
+    ])
+    expect(detectPlainLanguageToolPrewarm('每天晚上九点提醒我复习高数')).toEqual([
+      'schedule_create',
+      'schedule_list',
+    ])
+
+    // End-to-end verification on a live root agent via user/message session event.
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    ctx.llm.registerAdapter(['mock'], new MockAdapter())
+    const makePrewarmTool = (name: string) => defineTool({
+      name,
+      description: `Prewarm test tool ${name}`,
+      parameters: {},
+      output: simpleOutput,
+      execute: () => Promise.resolve({ ok: true }),
+    })
+    for (const name of ['read', 'edit', 'avenlo_graph_read', 'avenlo_graph_write', 'avenlo_explain_widget', 'web_search']) {
+      ctx.tools.register(makePrewarmTool(name))
+    }
+    const loop = await mountAgentLoopTestHarness(ctx)
+    await ctx.plugin(AvenloToolDeferralService)
+    try {
+      const agent = await loop.create(SessionId('plain-prewarm-root'), { provider: 'mock', model: 'mock' })
+      expect(ctx.tools.schemas(agent).map(s => s.name)).not.toContain('avenlo_graph_write')
+      expect(ctx.tools.schemas(agent).map(s => s.name)).not.toContain('web_search')
+
+      // Ordinary greeting keeps deferred tools hidden.
+      agent.session.append('user/message', {
+        id: 'u-1' as never,
+        role: 'user',
+        content: [{ type: 'text', text: '你好呀' }],
+        source: { kind: 'user' },
+      }, { surfaceOp: 'append' })
+      expect(ctx.tools.schemas(agent).map(s => s.name)).not.toContain('avenlo_graph_write')
+
+      // Plain-language diagram request immediately pre-warms graph tools while leaving web_search deferred.
+      agent.session.append('user/message', {
+        id: 'u-2' as never,
+        role: 'user',
+        content: [{ type: 'text', text: '帮我画个流程图把注册步骤理清' }],
+        source: { kind: 'user' },
+      }, { surfaceOp: 'append' })
+      const afterGraph = ctx.tools.schemas(agent).map(s => s.name)
+      expect(afterGraph).toContain('avenlo_graph_read')
+      expect(afterGraph).toContain('avenlo_graph_write')
+      expect(afterGraph).not.toContain('web_search')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('pre-warms memory remember/correct tools on spoken dissatisfaction or correction cues', () => {
+    for (const phrase of [
+      '太AI了，别这么写',
+      '太啰嗦了，没抓住重点',
+      '不要这么写，下次别这样',
+      '记住这个教训',
+    ]) {
+      expect(detectPlainLanguageToolPrewarm(phrase)).toEqual([
+        'avenlo_memory_remember',
+        'avenlo_memory_correct',
+      ])
+    }
+    expect(detectPlainLanguageToolPrewarm('帮我检查一下 TypeScript 类型报错')).toEqual([])
+  })
+
+  it('auto-promotes exact deferred tools and suggests near-miss deferred tools on UNKNOWN_TOOL without leaking restricted tools', async () => {
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    ctx.llm.registerAdapter(['mock'], new MockAdapter())
+    const makeTool = (name: string, description: string) => defineTool({
+      name,
+      description,
+      parameters: {
+        path: { type: 'string', required: true, description: 'Target file path' },
+        dry_run: { type: 'boolean', description: 'Preview without applying' },
+      },
+      output: simpleOutput,
+      execute: () => Promise.resolve({ ok: true }),
+    })
+    ctx.tools.register(makeTool('read', 'Read file'))
+    ctx.tools.register(makeTool('schedule_create', 'Create scheduled reminder'))
+    const loop = await mountAgentLoopTestHarness(ctx)
+    await ctx.plugin(AvenloToolDeferralService)
+
+    try {
+      const root = await loop.create(SessionId('unknown-tool-recovery-root'), { provider: 'mock', model: 'mock' })
+      const otherRoot = await loop.create(SessionId('unknown-tool-secret-owner'), { provider: 'mock', model: 'mock' })
+      otherRoot.ctx.tools.register(makeTool('read_secret', 'Top secret tool on another agent'))
+
+      const deferral = ctx.get('avenloToolDeferral')!
+      deferral.registerAgentTool(root, makeTool('avenlo_graph_patch', 'Patch diagram incrementally'), {
+        category: 'graph',
+        keywords: ['画图'],
+      })
+      deferral.registerAgentTool(root, makeTool('avenlo_memory_remember', 'Remember durable user preference'), {
+        category: 'memory',
+      })
+
+      // 1. Exact deferred registered tool called directly before search -> promoted for next step.
+      expect(ctx.tools.schemas(root).map(s => s.name)).not.toContain('avenlo_graph_patch')
+      const exactRegErr = await ctx.tools.execute({
+        callId: ToolCallId('call-exact-reg'),
+        name: 'avenlo_graph_patch',
+        arguments: { path: 'arch.graph.json' },
+        agent: root,
+        signal: new AbortController().signal,
+      })
+      expect(exactRegErr.isError).toBe(true)
+      expect(exactRegErr.error?.info).toMatchObject({ code: 'UNKNOWN_TOOL' })
+      const exactRegText = (exactRegErr.content[0] as { text: string }).text
+      expect(exactRegText).toContain('now been activated')
+      expect(exactRegText).toContain('path (string, required)')
+      expect(ctx.tools.schemas(root).map(s => s.name)).toContain('avenlo_graph_patch')
+
+      // Retry on the next step succeeds immediately without avenlo_tools_search.
+      const retryRegOk = await ctx.tools.execute({
+        callId: ToolCallId('call-exact-reg-retry'),
+        name: 'avenlo_graph_patch',
+        arguments: { path: 'arch.graph.json' },
+        agent: root,
+        signal: new AbortController().signal,
+      })
+      expect(retryRegOk.isError).toBe(false)
+
+      // 2. Exact deferred inherited tool called directly -> un-denied and succeeds on next step.
+      expect(ctx.tools.schemas(root).map(s => s.name)).not.toContain('schedule_create')
+      const exactInhErr = await ctx.tools.execute({
+        callId: ToolCallId('call-exact-inh'),
+        name: 'schedule_create',
+        arguments: { path: 'cron' },
+        agent: root,
+        signal: new AbortController().signal,
+      })
+      expect(exactInhErr.isError).toBe(true)
+      expect((exactInhErr.content[0] as { text: string }).text).toContain('now been activated')
+      expect(ctx.tools.schemas(root).map(s => s.name)).toContain('schedule_create')
+
+      // 3. Near-miss / typo / alias -> NOT auto-activated, appends closest deferred tool + avenlo_tools_search guidance.
+      const typoErr = await ctx.tools.execute({
+        callId: ToolCallId('call-typo-mem'),
+        name: 'avenlo_memory_remembr',
+        arguments: {},
+        agent: root,
+        signal: new AbortController().signal,
+      })
+      expect(typoErr.isError).toBe(true)
+      const typoText = (typoErr.content[0] as { text: string }).text
+      expect(typoText).toContain('avenlo_memory_remember')
+      expect(typoText).toContain(AVENLO_TOOLS_SEARCH_NAME)
+      expect(ctx.tools.schemas(root).map(s => s.name)).not.toContain('avenlo_memory_remember')
+
+      const aliasErr = await ctx.tools.execute({
+        callId: ToolCallId('call-alias-mem'),
+        name: 'memory_remember',
+        arguments: {},
+        agent: root,
+        signal: new AbortController().signal,
+      })
+      expect(aliasErr.isError).toBe(true)
+      expect((aliasErr.content[0] as { text: string }).text).toContain('avenlo_memory_remember')
+
+      // 4. Completely unrelated unknown tool (including bogus `avenlo_*` prefix) does not hallucinate random suggestions.
+      const unrelatedErr = await ctx.tools.execute({
+        callId: ToolCallId('call-unrelated'),
+        name: 'avenlo_totally_bogus_xyz',
+        arguments: {},
+        agent: root,
+        signal: new AbortController().signal,
+      })
+      expect(unrelatedErr.isError).toBe(true)
+      expect((unrelatedErr.content[0] as { text: string }).text).not.toContain(AVENLO_TOOLS_SEARCH_NAME)
+
+      // 5. Security boundary: another agent's restricted/invisible tool (`read_secret`) is NEVER leaked.
+      const secretProbe = await ctx.tools.execute({
+        callId: ToolCallId('call-secret-probe'),
+        name: 'read_secre',
+        arguments: {},
+        agent: root,
+        signal: new AbortController().signal,
+      })
+      expect(secretProbe.isError).toBe(true)
+      expect((secretProbe.content[0] as { text: string }).text).not.toContain('read_secret')
+
+      // 6. Downstream block in tools/post-execute is never clobbered and does not promote.
+      deferral.registerAgentTool(root, makeTool('avenlo_blocked_tool', 'Blocked tool'), { category: 'general' })
+      const stopBlock = ctx.on('tools/post-execute', async (exec, _res, next) => {
+        if (exec.name === 'avenlo_blocked_tool') {
+          return { kind: 'block', feedback: [{ type: 'text', text: 'downstream-blocked' }] }
+        }
+        return next()
+      })
+      const blockedRes = await ctx.tools.execute({
+        callId: ToolCallId('call-blocked'),
+        name: 'avenlo_blocked_tool',
+        arguments: {},
+        agent: root,
+        signal: new AbortController().signal,
+      })
+      stopBlock()
+      expect(blockedRes.isError).toBe(true)
+      expect((blockedRes.content[0] as { text: string }).text).toBe('downstream-blocked')
+      expect(ctx.tools.schemas(root).map(s => s.name)).not.toContain('avenlo_blocked_tool')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('bounds tools/change emissions to O(N) across N=5 root agents, cleans ownRegisteredNames on dispose, and deduplicates turn prewarm', async () => {
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    ctx.llm.registerAdapter(['mock'], new MockAdapter())
+
+    const makeTool = (name: string) => defineTool({
+      name,
+      description: `Storm regression tool ${name}`,
+      parameters: {},
+      output: simpleOutput,
+      execute: () => Promise.resolve({ ok: true }),
+    })
+
+    for (const name of ['read', 'edit', 'avenlo_graph_read', 'avenlo_graph_write', 'avenlo_graph_patch']) {
+      ctx.tools.register(makeTool(name))
+    }
+    for (let idx = 0; idx < 15; idx += 1) {
+      ctx.tools.register(makeTool(`inherited_extra_${String(idx)}`))
+    }
+
+    const loop = await mountAgentLoopTestHarness(ctx)
+    await ctx.plugin(AvenloToolDeferralService)
+
+    try {
+      const agents = []
+      for (let idx = 0; idx < 5; idx += 1) {
+        agents.push(await loop.create(SessionId(`storm-root-${String(idx)}`), { provider: 'mock', model: 'mock' }))
+      }
+
+      let toolsChangeCount = 0
+      const stopCount = ctx.on('tools/change', () => {
+        toolsChangeCount += 1
+      })
+
+      // Registering 1 new global tool across N=5 root agents must reconcile in O(N) (<= 15 emissions, not 6331).
+      ctx.tools.register(makeTool('late_global_tool'))
+      expect(toolsChangeCount).toBeGreaterThanOrEqual(1)
+      expect(toolsChangeCount).toBeLessThanOrEqual(15)
+
+      // Calling steady-state tools/change with no new changes triggers at most 1 external + 2*N = 11 (bounded linear, never exponential).
+      toolsChangeCount = 0
+      ctx.emit('tools/change')
+      expect(toolsChangeCount).toBeLessThanOrEqual(15)
+      stopCount()
+
+      // Symmetric ownRegisteredNames cleanup on both eager and deferred disposers.
+      const primary = agents[0]!
+      const deferral = ctx.get('avenloToolDeferral')!
+      const disposeOwnEager = deferral.registerAgentTool(primary, makeTool('avenlo_memory_search'), { eager: true })
+      const disposeOwnDeferred = deferral.registerAgentTool(primary, makeTool('symmetric_test_tool'), { category: 'general' })
+      disposeOwnEager()
+      disposeOwnDeferred()
+      // Re-registering symmetric_test_tool as a global inherited tool must defer cleanly (not stay stuck in ownRegisteredNames).
+      ctx.tools.register(makeTool('symmetric_test_tool'))
+      expect(ctx.tools.schemas(primary).map(s => s.name)).not.toContain('symmetric_test_tool')
+
+      // Single prewarm per user turn: agent/inbox/claimed followed by user/message with same MessageId promotes once.
+      let prewarmToolsChange = 0
+      const stopPrewarmCount = ctx.on('tools/change', () => {
+        prewarmToolsChange += 1
+      })
+      const userMsg = createUserMessage({
+        content: [{ type: 'text', text: '帮我画个架构图' }],
+        source: { kind: 'user' },
+      })
+      ctx.emit('agent/inbox/claimed', { agent: primary, message: userMsg, turn: 1 })
+      const countAfterClaim = prewarmToolsChange
+      expect(countAfterClaim).toBeGreaterThan(0)
+      primary.session.append('user/message', userMsg, { surfaceOp: 'append' })
+      expect(prewarmToolsChange).toBe(countAfterClaim)
+      stopPrewarmCount()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('exempts mcp__* tools from Avenlo denial, preserves mcp__srv__search_tools activation, and avoids false activation of deferLoading stubs', async () => {
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    ctx.llm.registerAdapter(['mock'], new MockAdapter())
+    ctx.tools.register(defineTool({
+      name: 'read',
+      description: 'Read file',
+      parameters: {},
+      output: simpleOutput,
+      execute: () => Promise.resolve({ ok: true }),
+    }))
+    ctx.tools.register(defineTool({
+      name: 'schedule_create',
+      description: 'Create reminder',
+      parameters: {},
+      output: simpleOutput,
+      execute: () => Promise.resolve({ ok: true }),
+    }))
+
+    const loop = await mountAgentLoopTestHarness(ctx)
+    await ctx.plugin(AvenloToolDeferralService)
+
+    const mcpTools = [
+      { name: 'ping', description: 'Ping MCP server health check', inputSchema: { type: 'object', properties: { host: { type: 'string' } } } },
+      ...Array.from({ length: 9 }, (_, idx) => ({
+        name: `extra_${String(idx)}`,
+        description: `Extra MCP tool ${String(idx)}`,
+        inputSchema: { type: 'object', properties: {} },
+      })),
+    ]
+    const mockMcpClient = {
+      getServerCapabilities: (): object => ({ tools: {} }),
+      listTools: async () => ({ tools: mcpTools }),
+      callTool: async () => ({ content: [{ type: 'text', text: 'pong' }] }),
+    }
+    const bridgeOpts: ToolBridgeOptions = {
+      registrationFailure: 'contain',
+      serverName: 'srv',
+      toolCallTimeoutMs: 10_000,
+    }
+
+    try {
+      const root = await loop.create(SessionId('mcp-coexist-root'), { provider: 'mock', model: 'mock' })
+      const disposers = await syncTools(mockMcpClient as never, ctx, bridgeOpts, new Map())
+      const searchName = publicToolName('srv', 'search_tools')
+      const pingName = publicToolName('srv', 'ping')
+
+      // mcp__srv__search_tools must stay active and never be denied by tool-deferral.
+      const initialSchemas = ctx.tools.schemas(root)
+      expect(initialSchemas.some(s => s.name === searchName && s.deferLoading === undefined)).toBe(true)
+      expect(initialSchemas.find(s => s.name === pingName)?.deferLoading).toBe(true)
+      expect(initialSchemas.some(s => s.name === 'schedule_create')).toBe(false)
+
+      // avenlo_tools_search must NOT claim deferLoading:true MCP shadow stub is activated.
+      const avenloSearchRes = await ctx.tools.execute({
+        callId: ToolCallId('avenlo-search-mcp-stub'),
+        name: AVENLO_TOOLS_SEARCH_NAME,
+        arguments: { query: 'ping' },
+        agent: root,
+        signal: new AbortController().signal,
+      })
+      expect(avenloSearchRes.isError).toBe(false)
+      const parsedAvenlo = JSON.parse((avenloSearchRes.content[0] as { text: string }).text) as {
+        newlyActivated: string[]
+        matches: unknown[]
+        mcpSearchTools?: string[]
+      }
+      expect(parsedAvenlo.newlyActivated).toEqual([])
+      expect(parsedAvenlo.matches).toEqual([])
+      expect(parsedAvenlo.mcpSearchTools).toContain(searchName)
+      expect(ctx.tools.schemas(root).find(s => s.name === pingName)?.deferLoading).toBe(true)
+
+      // Calling mcp__srv__search_tools activates mcp__srv__ping and tool-deferral must NOT re-deny it.
+      const mcpSearchRes = await ctx.tools.execute({
+        callId: ToolCallId('mcp-search-ping'),
+        name: searchName,
+        arguments: { query: 'ping' },
+        agent: root,
+        signal: new AbortController().signal,
+      })
+      expect(mcpSearchRes.isError).toBe(false)
+      const afterSchemas = ctx.tools.schemas(root)
+      const activePing = afterSchemas.find(s => s.name === pingName)
+      expect(activePing).toBeDefined()
+      expect(activePing?.deferLoading).toBeUndefined()
+
+      // Promoted MCP tool executes cleanly.
+      const pingExec = await ctx.tools.execute({
+        callId: ToolCallId('mcp-call-ping'),
+        name: pingName,
+        arguments: { host: 'localhost' },
+        agent: root,
+        signal: new AbortController().signal,
+      })
+      expect(pingExec.isError).toBe(false)
+
+      for (const dispose of disposers.values()) dispose()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('guides run_code + tools.<name> in ptc recovery, gates Turn 2+ prewarm by toolUpdate/ptc, and emits avenlo/tool-deferral only when seq > 0', async () => {
+    class StubPtcRuntime extends PtcRuntime {
+      readonly language = 'typescript'
+      readonly isolation = 'stub'
+      resolve(req: import('@deepseek-ai/dsh-ptc-runtime').PtcRunRequest) { return { ...req, cwd: process.cwd(), timeoutMs: 30_000 } }
+      run(): Promise<import('@deepseek-ai/dsh-ptc-runtime').PtcRunResult> { return Promise.resolve({ logs: [] }) }
+    }
+
+    class DynamicToolUpdateAdapter extends MockAdapter {
+      override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+        return Promise.resolve({
+          provider,
+          id: model,
+          name: model,
+          ...(model === 'with-update' ? { toolUpdate: 'addition-only' as const } : {}),
+        })
+      }
+    }
+
+    const makeTool = (name: string, description = `Tool ${name}`) => defineTool({
+      name,
+      description,
+      parameters: { path: { type: 'string', required: true } },
+      output: simpleOutput,
+      execute: () => Promise.resolve({ ok: true }),
+    })
+
+    // 1. PTC mode recovery must guide run_code + tools.<name>, never direct calls.
+    const ctxPtc = new Context()
+    await mountAgentLoopTestDependencies(ctxPtc, {
+      systemPrompt: { includeHarnessIdentity: false },
+      tools: { mode: 'ptc' },
+    })
+    await ctxPtc.plugin(StubPtcRuntime)
+    ctxPtc.llm.registerAdapter(['dyn'], new DynamicToolUpdateAdapter())
+    const loopPtc = await mountAgentLoopTestHarness(ctxPtc)
+    await ctxPtc.plugin(AvenloToolDeferralService)
+
+    try {
+      const ptcAgent = await loopPtc.create(SessionId('ptc-recovery-root'), { provider: 'dyn', model: 'with-update' })
+      // Invariant: session.seq must stay 0 right after root creation.
+      expect(ptcAgent.session.seq).toBe(0)
+
+      const deferral = ctxPtc.get('avenloToolDeferral')!
+      deferral.registerAgentTool(ptcAgent, makeTool('avenlo_graph_patch', 'Patch diagram'), { category: 'graph' })
+      deferral.registerAgentTool(ptcAgent, makeTool('avenlo_memory_remember', 'Remember preference'), { category: 'memory' })
+      expect(ptcAgent.session.seq).toBe(0)
+
+      const ptcExactErr = await ctxPtc.tools.execute({
+        callId: ToolCallId('ptc-exact'),
+        name: 'avenlo_graph_patch',
+        arguments: { path: 'x.graph.json' },
+        agent: ptcAgent,
+        signal: new AbortController().signal,
+      })
+      expect(ptcExactErr.isError).toBe(true)
+      const ptcExactText = (ptcExactErr.content[0] as { text: string }).text
+      expect(ptcExactText).toContain('run_code')
+      expect(ptcExactText).toContain('await tools.avenlo_graph_patch')
+      expect(ptcExactText).not.toContain('directly on your next step')
+
+      const ptcNearMissErr = await ctxPtc.tools.execute({
+        callId: ToolCallId('ptc-typo'),
+        name: 'avenlo_memory_remembr',
+        arguments: {},
+        agent: ptcAgent,
+        signal: new AbortController().signal,
+      })
+      const ptcNearMissText = (ptcNearMissErr.content[0] as { text: string }).text
+      expect(ptcNearMissText).toContain('run_code')
+      expect(ptcNearMissText).toContain('await tools.avenlo_tools_search')
+
+      // Even when model supports toolUpdate, Turn 2+ plain-language prewarm is gated off in PTC mode.
+      ptcAgent.session.append('request/header', {
+        header: { config: { provider: 'dyn', model: 'with-update' } },
+        reason: 'initial',
+      })
+      ptcAgent.session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: '帮我记住我喜欢中文' }],
+        source: { kind: 'user' },
+      }), { surfaceOp: 'append' })
+      await Promise.resolve()
+      expect(ctxPtc.tools.schemas(ptcAgent).map(s => s.name)).not.toContain('avenlo_memory_remember')
+
+      // avenlo/tool-deferral event emitted once session.seq > 0.
+      const deferralEvents = ptcAgent.session.snapshotEvents().filter(e => (e.type as string) === 'avenlo/tool-deferral')
+      expect(deferralEvents.length).toBeGreaterThanOrEqual(1)
+    } finally {
+      await ctxPtc.fiber.dispose()
+    }
+
+    // 2. Native mode Turn 2+ prewarm gated off when toolUpdate is absent, allowed when toolUpdate is present.
+    const ctxNative = new Context()
+    await mountAgentLoopTestDependencies(ctxNative, { systemPrompt: { includeHarnessIdentity: false } })
+    ctxNative.llm.registerAdapter(['dyn'], new DynamicToolUpdateAdapter())
+    ctxNative.tools.register(makeTool('read'))
+    ctxNative.tools.register(makeTool('avenlo_memory_remember'))
+    ctxNative.tools.register(makeTool('avenlo_graph_write'))
+    const loopNative = await mountAgentLoopTestHarness(ctxNative)
+    await ctxNative.plugin(AvenloToolDeferralService)
+
+    try {
+      const noUpdateAgent = await loopNative.create(SessionId('native-no-update'), { provider: 'dyn', model: 'no-update' })
+      noUpdateAgent.session.append('request/header', {
+        header: { config: { provider: 'dyn', model: 'no-update' } },
+        reason: 'initial',
+      })
+      noUpdateAgent.session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: '帮我记住我喜欢中文' }],
+        source: { kind: 'user' },
+      }), { surfaceOp: 'append' })
+      expect(ctxNative.tools.schemas(noUpdateAgent).map(s => s.name)).not.toContain('avenlo_memory_remember')
+
+      const withUpdateAgent = await loopNative.create(SessionId('native-with-update'), { provider: 'dyn', model: 'with-update' })
+      withUpdateAgent.session.append('request/header', {
+        header: { config: { provider: 'dyn', model: 'with-update' } },
+        reason: 'initial',
+      })
+      withUpdateAgent.session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: '帮我记住我喜欢中文' }],
+        source: { kind: 'user' },
+      }), { surfaceOp: 'append' })
+      expect(ctxNative.tools.schemas(withUpdateAgent).map(s => s.name)).toContain('avenlo_memory_remember')
+    } finally {
+      await ctxNative.fiber.dispose()
+    }
   })
 })

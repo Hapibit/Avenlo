@@ -907,9 +907,7 @@ export function SessionAggregateCard({
                               <span className={css.modalItemTitle}>{source.title}</span>
                               <span className={css.subagentModeTag}>{kindLabel}</span>
                             </span>
-                            {source.url !== undefined && (
-                              <span className={css.modalItemSub}>{source.url}</span>
-                            )}
+                            <span className={css.modalItemSub}>{source.url}</span>
                           </span>
                         </a>
                       ) : (

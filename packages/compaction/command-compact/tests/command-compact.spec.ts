@@ -32,7 +32,11 @@ class StubCompactionEngine extends CompactionEngine {
   result: CompactionResult | null = RESULT
   failure: unknown
   operation: (() => Promise<CompactionResult | null>) | undefined
-  calls: { agent: ManualCompactAgentContext; signal: AbortSignal }[] = []
+  calls: {
+    agent: ManualCompactAgentContext
+    signal: AbortSignal
+    options?: Parameters<CompactionEngine['compactNow']>[3]
+  }[] = []
 
   override compactIfNeeded(
     _agent: CompactionAgentContext,
@@ -50,8 +54,9 @@ class StubCompactionEngine extends CompactionEngine {
     agent: ManualCompactAgentContext,
     signal: AbortSignal,
     sourceCommandId?: Parameters<CompactionEngine['compactNow']>[2],
+    options?: Parameters<CompactionEngine['compactNow']>[3],
   ): Promise<CompactionResult | null> {
-    this.calls.push({ agent, signal })
+    this.calls.push({ agent, signal, ...(options === undefined ? {} : { options }) })
     if (this.operation !== undefined) return this.operation()
     return this.failure === undefined
       ? Promise.resolve(this.result === null ? null : this.appendResult(agent, this.result, sourceCommandId))
@@ -165,6 +170,7 @@ describe('@deepseek-ai/dsh-command-compact registration', () => {
       definitionId: '@deepseek-ai/dsh-command-compact',
       name: 'compact',
       description: 'Compact older conversation history',
+      input: { hint: '[focus]' },
     })
 
     await test.plugin.dispose()
@@ -186,7 +192,7 @@ describe('/compact human command', () => {
     expect(test.compact.calls).toEqual([{ agent: test.agent, signal: controller.signal }])
   })
 
-  it('returns direct no-history and argument-rejection results', async () => {
+  it('returns direct no-history, forwards optional focus with savings receipt, and rejects oversized focus', async () => {
     const test = await harness()
     test.compact.result = null
     const empty = await run(test)
@@ -196,13 +202,24 @@ describe('/compact human command', () => {
     })
     expect(empty.commandId).toBe(expectLastLifecycle(test, '', empty.result))
 
-    const rejected = await run(test, ' now')
+    test.compact.result = { ...RESULT, shadowedTokenCount: 1000, summaryTokenCount: 120 }
+    const focused = await run(test, ' preserve API contracts')
+    expect(focused.result).toEqual({
+      kind: 'success',
+      text: 'Compacted 3 history items (~1000 -> ~120 tokens, -88%) (focus: preserve API contracts).',
+      sourceEventSeq: RESULT.summarySeq,
+    })
+    expect(focused.commandId).toBe(expectLastLifecycle(test, ' preserve API contracts', focused.result))
+    expect(test.compact.calls.at(-1)?.options).toEqual({ focus: 'preserve API contracts' })
+
+    const tooLong = ` ${'x'.repeat(501)}`
+    const rejected = await run(test, tooLong)
     expect(rejected.result).toEqual({
       kind: 'error',
-      text: 'Usage: /compact (no arguments)',
+      text: 'Compaction focus instruction must be 500 characters or fewer.',
     })
-    expect(rejected.commandId).toBe(expectLastLifecycle(test, ' now', rejected.result))
-    expect(test.compact.calls).toHaveLength(1)
+    expect(rejected.commandId).toBe(expectLastLifecycle(test, tooLong, rejected.result))
+    expect(test.compact.calls).toHaveLength(2)
   })
 
   it.each([

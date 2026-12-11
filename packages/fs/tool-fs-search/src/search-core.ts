@@ -306,11 +306,12 @@ export function toWorkdirRelative(path: string, workdir: string): string {
   return rel
 }
 
-/** One parsed match: the file, the 1-based line number, and the (possibly previewed) line text. */
+/** One parsed match or context line: the file, 1-based line number, line text, and optional context flag. */
 export interface GrepMatch {
   path: string
   lineNumber: number
   line: string
+  isContext?: boolean
 }
 
 /**
@@ -331,21 +332,98 @@ export function previewLine(line: string, maxBytes: number): string {
 
 /**
  * Apply the shared inline cap to a canonical `grep` match list: preview each
- * retained line to `maxLineBytes` and keep the first `maxMatches`. The single
- * retention pass both the model-facing render ({@link module:@deepseek-ai/dsh-tool-fs-search/grep}
- * `formatGrepOutput`) and the search-card projection
- * ({@link module:@deepseek-ai/dsh-tool-fs-search/presentation} `grepSearchMeta`)
- * consume, so text and card never disagree about which matches survived.
+ * retained line to `maxLineBytes` and keep the first `maxMatches` matched
+ * lines (`isContext !== true`). Context lines adjacent to retained matches are
+ * preserved without counting against `maxMatches`.
  *
- * @param matches - every match the search parsed (the canonical value's matches).
+ * @param matches - every match (and optional context line) the search parsed.
  * @param maxMatches - the inline match cap (the `grepMaxMatches` config).
  * @param maxLineBytes - the per-matched-line preview budget in bytes.
+ * @param contextLines - optional context radius used when bounding adjacent context on truncation.
  * @returns the retention outcome over the previewed matches.
  */
-export function retainGrepMatches(matches: GrepMatch[], maxMatches: number, maxLineBytes: number): RetainedItems<GrepMatch> {
-  const retainer = new ItemRetainer<GrepMatch>({ kind: 'head', maxItems: maxMatches })
-  for (const match of matches) retainer.push({ ...match, line: previewLine(match.line, maxLineBytes) })
-  return retainer.finish()
+export function retainGrepMatches(
+  matches: GrepMatch[],
+  maxMatches: number,
+  maxLineBytes: number,
+  contextLines?: number,
+): RetainedItems<GrepMatch> {
+  const hasContext = matches.some(match => match.isContext === true)
+  if (!hasContext) {
+    const retainer = new ItemRetainer<GrepMatch>({ kind: 'head', maxItems: maxMatches })
+    for (const match of matches) retainer.push({ ...match, line: previewLine(match.line, maxLineBytes) })
+    return retainer.finish()
+  }
+  let seen = 0
+  const retainedMatchIndices = new Set<number>()
+  for (const [index, match] of matches.entries()) {
+    if (match.isContext !== true) {
+      seen += 1
+      if (retainedMatchIndices.size < maxMatches) retainedMatchIndices.add(index)
+    }
+  }
+  if (seen <= maxMatches) {
+    return {
+      items: matches.map(match => ({ ...match, line: previewLine(match.line, maxLineBytes) })),
+      truncated: false,
+      seen,
+      kept: seen,
+      omitted: { kind: 'none' },
+    }
+  }
+  const keepIndices = new Set<number>(retainedMatchIndices)
+  let forwardAnchor: GrepMatch | undefined
+  let prevLine = 0
+  for (const [index, curr] of matches.entries()) {
+    if (retainedMatchIndices.has(index)) {
+      forwardAnchor = curr
+      prevLine = curr.lineNumber
+    } else if (
+      curr.isContext === true
+      && forwardAnchor !== undefined
+      && curr.path === forwardAnchor.path
+      && curr.lineNumber === prevLine + 1
+      && (contextLines === undefined || curr.lineNumber - forwardAnchor.lineNumber <= contextLines)
+    ) {
+      keepIndices.add(index)
+      prevLine = curr.lineNumber
+    } else {
+      forwardAnchor = undefined
+    }
+  }
+  let backwardAnchor: GrepMatch | undefined
+  let nextLine = 0
+  for (const [index, curr] of [...matches.entries()].reverse()) {
+    if (retainedMatchIndices.has(index)) {
+      backwardAnchor = curr
+      nextLine = curr.lineNumber
+    } else if (
+      curr.isContext === true
+      && backwardAnchor !== undefined
+      && curr.path === backwardAnchor.path
+      && curr.lineNumber === nextLine - 1
+      && (contextLines === undefined || backwardAnchor.lineNumber - curr.lineNumber <= contextLines)
+    ) {
+      keepIndices.add(index)
+      nextLine = curr.lineNumber
+    } else {
+      backwardAnchor = undefined
+    }
+  }
+  const items: GrepMatch[] = []
+  for (const [index, match] of matches.entries()) {
+    if (keepIndices.has(index)) {
+      items.push({ ...match, line: previewLine(match.line, maxLineBytes) })
+    }
+  }
+  const kept = retainedMatchIndices.size
+  return {
+    items,
+    truncated: true,
+    seen,
+    kept,
+    omitted: { kind: 'exact', count: seen - kept },
+  }
 }
 
 /**

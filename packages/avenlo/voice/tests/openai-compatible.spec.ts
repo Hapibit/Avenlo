@@ -259,7 +259,7 @@ describe('OpenAI-compatible voice provider & settings', () => {
         {
           baseUrl: 'http://127.0.0.1:8000/v1/',
           asrModel: 'Systran/faster-whisper-small',
-          fetchImpl: fetchMock as typeof fetch,
+          fetchImpl: fetchMock,
         },
         pcm,
         new AbortController().signal,
@@ -282,7 +282,7 @@ describe('OpenAI-compatible voice provider & settings', () => {
         {
           baseUrl: 'https://api.example.com/v1',
           apiKey: 'sk-remote-secret-value',
-          fetchImpl: fetchMock as typeof fetch,
+          fetchImpl: fetchMock,
         },
         pcm,
         new AbortController().signal,
@@ -308,14 +308,14 @@ describe('OpenAI-compatible voice provider & settings', () => {
       const secret = 'sk-ultra-secret-token-xyz'
       const failingFetch = vi.fn(async () => new Response(`bad key ${secret}`, { status: 401 }))
       await expect(transcribeOpenAiCompatible(
-        { baseUrl: 'https://api.example.com/v1', apiKey: secret, fetchImpl: failingFetch as typeof fetch },
+        { baseUrl: 'https://api.example.com/v1', apiKey: secret, fetchImpl: failingFetch },
         createTonePcm16(320),
         new AbortController().signal,
       )).rejects.toSatisfy((err: Error) => !err.message.includes(secret) && /API key/i.test(err.message))
 
       const networkThrow = vi.fn(async () => { throw new Error(`redirect failed Bearer ${secret}`) })
       await expect(synthesizeOpenAiCompatibleSpeech(
-        { baseUrl: 'https://api.example.com/v1', apiKey: secret, fetchImpl: networkThrow as typeof fetch },
+        { baseUrl: 'https://api.example.com/v1', apiKey: secret, fetchImpl: networkThrow },
         'hello world',
         new AbortController().signal,
       )).rejects.toSatisfy((err: Error) => !err.message.includes(secret))
@@ -330,7 +330,7 @@ describe('OpenAI-compatible voice provider & settings', () => {
         })
       })
       const pending = synthesizeOpenAiCompatibleSpeech(
-        { baseUrl: 'http://127.0.0.1:8000/v1', fetchImpl: slowFetch as typeof fetch },
+        { baseUrl: 'http://127.0.0.1:8000/v1', fetchImpl: slowFetch },
         'cancel me',
         abort.signal,
       )
@@ -343,7 +343,8 @@ describe('OpenAI-compatible voice provider & settings', () => {
       const rawPcm = createTonePcm16(480)
       const payloads: Array<Record<string, unknown>> = []
       const fetchMock = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
-        payloads.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+        const bodyText = typeof init?.body === 'string' ? init.body : '{}'
+        payloads.push(JSON.parse(bodyText) as Record<string, unknown>)
         expect(init?.redirect).toBe('error')
         if (payloads.length === 1) {
           return new Response(new Uint8Array(rawPcm), {
@@ -364,7 +365,7 @@ describe('OpenAI-compatible voice provider & settings', () => {
           ttsModel: 'kokoro',
           ttsVoice: 'af_heart',
           speechRate: 1.15,
-          fetchImpl: fetchMock as typeof fetch,
+          fetchImpl: fetchMock,
         },
         '测试语音合成',
         new AbortController().signal,
@@ -381,7 +382,7 @@ describe('OpenAI-compatible voice provider & settings', () => {
       const pcmFromWav = await synthesizeOpenAiCompatibleSpeech(
         {
           baseUrl: 'http://127.0.0.1:8880/v1',
-          fetchImpl: fetchMock as typeof fetch,
+          fetchImpl: fetchMock,
         },
         'WAV 回退测试',
         new AbortController().signal,
@@ -427,7 +428,7 @@ describe('OpenAI-compatible voice provider & settings', () => {
           ttsVoice: 'alloy',
           speechRate: 1,
         }),
-        fetchImpl: fetchMock as typeof fetch,
+        fetchImpl: fetchMock,
         silenceCommitMs: 120,
         ttsChunkBytes: 160,
       })
@@ -577,12 +578,12 @@ describe('OpenAI-compatible voice provider & settings', () => {
         transport: 'aliyun-websocket',
         voiceId: 'af_heart',
         defaultVoice: 'af_heart',
-        provider: expect.objectContaining({
+        provider: {
           kind: 'openai-compatible',
           ready: true,
           baseUrl: 'http://127.0.0.1:8000/v1',
           voiceId: 'af_heart',
-        }),
+        },
       })
 
       // 3. Remote HTTPS without key -> ready: false + API_KEY_REQUIRED; saving key stores under openai-compatible only.

@@ -241,20 +241,21 @@ export function createPetPanelController(host: WebPetPanelHost): WebPetPanelCont
     host.root.dataset.dockOpen = 'true'
   }
 
-  let actionButtonRef: HTMLButtonElement | undefined
+  const actionButtonRef: { current: HTMLButtonElement | undefined } = { current: undefined }
   const actionPickerCtrl = createPetActionPicker({
     copy,
     root: host.root,
     getActions: () => host.slotState.active?.catalog.actions ?? [],
     isSleeping: () => host.slotState.sleeping,
     isVisible: () => host.slotState.visible,
-    onPlayNamed: (actionName) => host.playNamedAction(actionName),
+    onPlayNamed: actionName => host.playNamedAction(actionName),
     onPlayRandom: () => host.playRandomAction(),
     onOpenChange: (open) => {
-      if (actionButtonRef !== undefined) {
-        actionButtonRef.setAttribute('aria-expanded', String(open))
-        if (open) actionButtonRef.dataset.active = 'true'
-        else delete actionButtonRef.dataset.active
+      const actionBtn = actionButtonRef.current
+      if (actionBtn !== undefined) {
+        actionBtn.setAttribute('aria-expanded', String(open))
+        if (open) actionBtn.dataset.active = 'true'
+        else delete actionBtn.dataset.active
       }
       if (open) openDock()
       else scheduleCloseDock(350)
@@ -503,7 +504,7 @@ export function createPetPanelController(host: WebPetPanelHost): WebPetPanelCont
       requestId: randomUUID(),
     })
   }, true, 500)
-  actionButtonRef = addDockButton(copy.webQuickAction, () => {
+  const actionButton = addDockButton(copy.webQuickAction, () => {
     closeFeedTray()
     if ((host.slotState.active?.catalog.actions.length ?? 0) === 0) {
       host.playRandomAction()
@@ -511,9 +512,10 @@ export function createPetPanelController(host: WebPetPanelHost): WebPetPanelCont
     }
     actionPickerCtrl.toggle()
   })
-  actionButtonRef.dataset.petActions = ''
-  actionButtonRef.setAttribute('aria-haspopup', 'dialog')
-  actionButtonRef.setAttribute('aria-expanded', 'false')
+  actionButtonRef.current = actionButton
+  actionButton.dataset.petActions = ''
+  actionButton.setAttribute('aria-haspopup', 'dialog')
+  actionButton.setAttribute('aria-expanded', 'false')
   addDockButton(copy.webQuickHide, () => {
     closeFeedTray()
     actionPickerCtrl.close()

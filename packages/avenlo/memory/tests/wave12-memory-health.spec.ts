@@ -315,7 +315,7 @@ describe('wave12 memory-health: slot & bilingual polarity contradictions', () =>
     expect(conflict.newerId).toBe(newer.id)
   })
 
-  it('flags global vs workspace slot-conflict when values diverge', () => {
+  it('does NOT flag cross-scope global vs workspace slot or polarity divergence as contradictions', () => {
     const globalRec = makeRecord({
       id: mid('port-global'),
       text: '前端开发端口固定为 3000',
@@ -330,16 +330,28 @@ describe('wave12 memory-health: slot & bilingual polarity contradictions', () =>
       scope: { kind: 'workspace', workspaceId: WORKSPACE_A },
       createdAt: new Date(BASE_NOW - 1 * DAY_MS).toISOString(),
     })
+    const globalPol = makeRecord({
+      id: mid('pol-global'),
+      text: 'always prefer C++ systems libraries',
+      domain: 'project',
+      scope: { kind: 'global' },
+      createdAt: new Date(BASE_NOW - 6 * DAY_MS).toISOString(),
+    })
+    const wsPol = makeRecord({
+      id: mid('pol-ws'),
+      text: 'never use C++ systems libraries in this Rust service',
+      domain: 'project',
+      scope: { kind: 'workspace', workspaceId: WORKSPACE_A },
+      createdAt: new Date(BASE_NOW - 1 * DAY_MS).toISOString(),
+    })
 
     const report = inspectMemoryHealth({
-      records: [globalRec, wsRec],
+      records: [globalRec, wsRec, globalPol, wsPol],
       preferences: [],
       nowMs: BASE_NOW,
     })
 
-    expect(report.contradictions).toHaveLength(1)
-    expect(report.contradictions[0]!.reason).toBe('slot-conflict')
-    expect(report.contradictions[0]!.signal).toBe('project:port:frontend')
+    expect(report.contradictions).toHaveLength(0)
   })
 
   it('detects Chinese and English polarity-conflict while avoiding false positives on unrelated or contrast-pivot records', () => {
@@ -739,12 +751,19 @@ describe('wave13c memory-health: inverted-index exact equivalence & scale', () =
       createdAt: new Date(BASE_NOW - 2 * DAY_MS).toISOString(),
     })
 
-    // 4. Global vs workspace slot-conflict (must NOT cluster as duplicate)
+    // 4. Cross-scope global vs workspace (never contradicts) + same-scope workspace slot-conflict
     const slotConflictGlobal = makeRecord({
       id: mid('eq-slot-conf-global'),
       text: '前端开发端口固定为 3000',
       domain: 'project',
       scope: { kind: 'global' },
+      createdAt: new Date(BASE_NOW - 10 * DAY_MS).toISOString(),
+    })
+    const slotConflictWsOld = makeRecord({
+      id: mid('eq-slot-conf-ws-old'),
+      text: '前端开发端口固定为 4173',
+      domain: 'project',
+      scope: { kind: 'workspace', workspaceId: WORKSPACE_A },
       createdAt: new Date(BASE_NOW - 9 * DAY_MS).toISOString(),
     })
     const slotConflictWs = makeRecord({
@@ -777,7 +796,7 @@ describe('wave13c memory-health: inverted-index exact equivalence & scale', () =
       id: mid('eq-pol-en-aff'),
       text: 'always use strict mode lint check rule',
       domain: 'daily',
-      scope: { kind: 'workspace', workspaceId: WORKSPACE_A },
+      scope: { kind: 'global' },
       createdAt: new Date(BASE_NOW - 11 * DAY_MS).toISOString(),
     })
     const enPolNeg = makeRecord({
@@ -910,6 +929,7 @@ describe('wave13c memory-health: inverted-index exact equivalence & scale', () =
       slotDupA,
       slotDupB,
       slotConflictGlobal,
+      slotConflictWsOld,
       slotConflictWs,
       zhPolAff,
       zhPolNeg,
@@ -983,7 +1003,7 @@ describe('wave13c memory-health: inverted-index exact equivalence & scale', () =
       newerId: c.newerId,
       reason: c.reason,
     }))).toEqual([
-      { olderId: slotConflictGlobal.id, newerId: slotConflictWs.id, reason: 'slot-conflict' },
+      { olderId: slotConflictWsOld.id, newerId: slotConflictWs.id, reason: 'slot-conflict' },
       { olderId: enPolAff.id, newerId: enPolNeg.id, reason: 'polarity-conflict' },
       { olderId: entityPolAff.id, newerId: entityPolNeg.id, reason: 'polarity-conflict' },
       { olderId: highJaccardPolAff.id, newerId: highJaccardPolNeg.id, reason: 'polarity-conflict' },

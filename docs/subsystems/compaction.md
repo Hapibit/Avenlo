@@ -176,13 +176,14 @@ abstract compactIfNeeded( agent: CompactionAgentContext, trigger: CompactionTrig
  * @param agent - idle agent whose durable history should be compacted.
  * @param signal - cancellation scoped to this compaction request.
  * @param sourceCommandId - initiating command identity for a manual compaction.
+ * @param options - optional manual compaction parameters, such as a user-supplied focus directive.
  * @returns the compaction result, or `null` when no safe useful range exists.
  * @throws {@link ManualCompactionError} for expected busy, agent-cancellation,
  * changed-span, summarization/shrink, commit-stage, or persistence failures;
  * an aborted request preserves its exact abort reason. Failed attempts remain
  * visible in the log.
  */
-abstract compactNow( agent: ManualCompactAgentContext, signal: AbortSignal, sourceCommandId?: CommandId, ): Promise<CompactionResult | null>
+abstract compactNow( agent: ManualCompactAgentContext, signal: AbortSignal, sourceCommandId?: CommandId, options?: ManualCompactionOptions, ): Promise<CompactionResult | null>
 
 /**
  * Forcibly compact a range of surface nodes into a single summary node.
@@ -217,6 +218,9 @@ Source: [`packages/compaction/compaction/src/index.ts`](../../packages/compactio
 Deterministic head/middle/tail pruning for current tool-result surface nodes.
 
 ```ts cordis-catalog
+/** Release any lazily-created ephemeral auto-spill directory owned by this pruner instance. */
+dispose(): void
+
 /**
  * Measure text content in Unicode code points; non-text blocks cost zero.
  * @param blocks - tool-result content to measure.
@@ -250,10 +254,13 @@ pruneSession(session: Session): PruneResult
 /**
  * Progressively mask oversized tool results older than the most recent
  * `protectRecentUserTurns` user turns using tighter aged character budgets,
- * while keeping recent working context 100% verbatim. Uses the exact same
- * `compaction/prune` shadow-price and `surfaceOp: replace` protocol as
- * {@link pruneSession}, preserving rich non-text blocks and Unicode code-point
- * boundaries.
+ * while keeping recent working context 100% verbatim. Aged errors whose
+ * canonical `(toolName, target)` or scoped check target is resolved by a later
+ * non-error execution on the surface use the compact `normalBudget`, while
+ * unresolved/open aged errors retain the tail-heavy `errorBudget`. Uses the
+ * exact same `compaction/prune` shadow-price and `surfaceOp: replace`
+ * protocol as {@link pruneSession}, preserving rich non-text blocks and
+ * Unicode code-point boundaries.
  * @param session - session whose aged tool-result surface nodes are rewritten.
  * @param options - optional overrides for recent-turn protection and aged budgets.
  * @returns landed replacements and aggregate Unicode-code-point savings.
@@ -275,20 +282,46 @@ pruneAgedToolResults(session: Session, options: AgedPruneOptions = {}): PruneRes
 deduplicateRepeatedToolResults( session: Session, options: DuplicatePruneOptions = {}, ): PruneResult
 
 /**
- * Fold obsolete file reads on the current surface when either:
- * 1. A newer intact verbatim read of the same canonical path covers the
- *    earlier read's entire line interval; or
+ * Fold obsolete file reads (including `avenlo_kb_read`) on the current surface
+ * when either:
+ * 1. A newer intact verbatim read of the same canonical path/resource key
+ *    covers the earlier read's entire span/line interval; or
  * 2. A newer successful file mutation (`edit`, `write`, `edit_file`,
- *    `write_file`, `str_replace_editor`) of the same canonical path occurred
- *    before the protected recent user turns boundary.
+ *    `write_file`, `str_replace_editor`, `avenlo_graph_write`,
+ *    `avenlo_graph_patch`) of the same canonical path occurred before the
+ *    protected recent user turns boundary.
  *
- * Replacements use the replay-safe `compaction/prune` shadow-price +
- * `surfaceOp: replace` protocol and only commit when strictly shrinking.
+ * Replacements preserve line coordinates `(lines S-E)` when finite and use the
+ * replay-safe `compaction/prune` shadow-price + `surfaceOp: replace` protocol
+ * whenever strictly shrinking.
  * @param session - session whose current surface is inspected and rewritten.
  * @param options - optional overrides for minimum read size and recent-turn protection.
  * @returns landed replacements in surface order and aggregate Unicode-code-point savings.
  */
 foldSupersededFileReads( session: Session, options: StaleReadPruneOptions = {}, ): PruneResult
+
+/**
+ * Fold obsolete search and outline tool outputs (`grep`, `glob`,
+ * `avenlo_kb_search`, `avenlo_kb_outline`, `avenlo_memory_search`) strictly
+ * before `protectRecentUserTurns` when superseded by a newer identical query,
+ * a newer `avenlo_kb_outline` for the same `(path, library_id)`, or a later
+ * file mutation intersecting the search's scoped `path` or matched file paths.
+ * @param session - session whose current surface is inspected and rewritten.
+ * @param options - optional overrides for minimum search size and recent-turn protection.
+ * @returns promise resolving to landed replacements and aggregate Unicode-code-point savings.
+ */
+async foldSupersededSearches( session: Session, options: FoldSupersededSearchesOptions = {}, ): Promise<ToolResultPruneOutcome>
+
+/**
+ * Synchronously estimate total and per-pass Layer-1 Unicode-code-point savings
+ * across deduplication, stale-read folding, superseded-search folding, and aged
+ * observation masking without mutating `session`. Each surface node is counted
+ * at most once via a shared replaced-seq set.
+ * @param session - session whose current surface is inspected read-only.
+ * @param options - optional per-pass overrides matching the mutating passes.
+ * @returns deduplicated total savings, distinct candidate count, and per-pass breakdown.
+ */
+estimateLayer1Savings( session: Session, options: EstimateLayer1SavingsOptions = {}, ): Layer1SavingsEstimate
 ```
 
 Types: [ContentBlock](llm-streaming.md) · [Session](session.md)

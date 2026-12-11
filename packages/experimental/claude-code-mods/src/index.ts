@@ -70,9 +70,6 @@ export const SERVED_EVENTS: ReadonlySet<string> = new Set([
   'session.start', 'session.end', 'prompt.submit', 'turn.start', 'turn.complete', 'tool.call', 'command.run', 'ui.render',
 ])
 
-/** Where the deferred argument-rewrite mechanism is specified. */
-const REWRITE_NOTE = '.agents/notes/proposed/feature/2026-06-30-pre-tool-input-rewrite.md'
-
 function assertPositive(field: string, value: number): void {
   if (!Number.isFinite(value) || value <= 0) throw new Error(`claude-code-mods: ${field} must be a positive number of milliseconds`)
 }
@@ -403,7 +400,7 @@ export class ClaudeCodeMods extends TypertRemoteService {
             throw new RewriteRefusedError(`rerouted the call from ${modName} to ${tool}; the logged call runs the tool it named`)
           }
           if (JSON.stringify(rest) !== logged) {
-            throw new RewriteRefusedError(`rewrote the arguments of ${modName}; argument rewrites need the pre-tool input rewrite mechanism (${REWRITE_NOTE})`)
+            throw new RewriteRefusedError(`rewrote the arguments of ${modName}; argument rewrites need the pre-tool input rewrite mechanism`)
           }
         },
       })

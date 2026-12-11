@@ -26,6 +26,7 @@ import type {
 import * as FsPolicy from '@deepseek-ai/dsh-fs-observation-policy'
 import * as ToolFs from '@deepseek-ai/dsh-tool-fs'
 import { STREAM_MIN_SIZE } from '../src/read.ts'
+import { formatEditOutput, summarizeEditedLineRanges } from '../src/edit.ts'
 import { formatReadOutput } from '../src/read-render.ts'
 import type { FileReadOutcome } from '../src/read-render.ts'
 import { sessionResolveOptions } from '../src/session-cwd.ts'
@@ -186,6 +187,9 @@ describe('registration', () => {
         .toEqual(['file_path', ...fields])
       expect(schema.parameters).toHaveProperty('required', ['file_path', ...fields])
       expect(schema.parameters).toHaveProperty('properties.file_path.description', expect.stringContaining(hint))
+      if (name === 'edit') {
+        expect(schema.parameters).toHaveProperty('properties.old_string.description', expect.stringContaining('FS_EDIT_NOT_FOUND'))
+      }
     } finally {
       await ctx.fiber.dispose()
     }
@@ -465,7 +469,7 @@ describe('edit tool', () => {
     const result = await call(ctx, 'edit', { file_path: 'a.txt', old_string: 'a', new_string: 'b' }, { session })
     if (result.isError) throw new Error('expected edit success')
     expect(result.value).toEqual({ path: '/abs/a.txt', before: 'a', after: 'b' })
-    expect(text(result)).toBe('The file /abs/a.txt has been updated successfully.')
+    expect(text(result)).toBe('The file /abs/a.txt has been updated successfully (line 1).')
   })
 
   it('formats the replace_all success message distinctly', async () => {
@@ -474,7 +478,39 @@ describe('edit tool', () => {
     fs.files.set('key:a.txt', 'a a a')
     await call(ctx, 'read', { file_path: 'a.txt' }, { session })
     const result = await call(ctx, 'edit', { file_path: 'a.txt', old_string: 'a', new_string: 'b', replace_all: true }, { session })
-    expect(text(result)).toBe('The file /abs/a.txt has been updated. All occurrences were successfully replaced.')
+    expect(text(result)).toBe('The file /abs/a.txt has been updated. All occurrences were successfully replaced (line 1).')
+  })
+
+  it('formats multi-line, pure-deletion, normalized no-op, and capped replace_all line-range receipts', async () => {
+    const { ctx, fs } = await setup()
+    const session = { header: {} }
+
+    fs.files.set('key:multi.txt', 'one\ntwo\nthree\nfour\n')
+    await call(ctx, 'read', { file_path: 'multi.txt' }, { session })
+    const multi = await call(ctx, 'edit', { file_path: 'multi.txt', old_string: 'two\nthree', new_string: 'TWO\nTHREE' }, { session })
+    expect(text(multi)).toBe('The file /abs/multi.txt has been updated successfully (lines 2–3).')
+
+    fs.files.set('key:del1.txt', 'first\nsecond\nthird\n')
+    await call(ctx, 'read', { file_path: 'del1.txt' }, { session })
+    const del1 = await call(ctx, 'edit', { file_path: 'del1.txt', old_string: 'first\n', new_string: '' }, { session })
+    expect(text(del1)).toBe('The file /abs/del1.txt has been updated successfully (at line 1).')
+
+    fs.files.set('key:del2.txt', 'first\nsecond\nthird\n')
+    await call(ctx, 'read', { file_path: 'del2.txt' }, { session })
+    const del2 = await call(ctx, 'edit', { file_path: 'del2.txt', old_string: 'second\n', new_string: '' }, { session })
+    expect(text(del2)).toBe('The file /abs/del2.txt has been updated successfully (at line 2).')
+
+    const scattered = Array.from({ length: 20 }, (_, i) => i % 3 === 1 ? 'OLD' : `keep-${i}`).join('\n')
+    fs.files.set('key:many.txt', scattered)
+    await call(ctx, 'read', { file_path: 'many.txt' }, { session })
+    const many = await call(ctx, 'edit', { file_path: 'many.txt', old_string: 'OLD', new_string: 'NEW', replace_all: true }, { session })
+    expect(text(many)).toBe(
+      'The file /abs/many.txt has been updated. All occurrences were successfully replaced (line 2, line 5, line 8, line 11, line 14, +2 more).',
+    )
+
+    expect(summarizeEditedLineRanges('a\nb\n', 'a\nb\n')).toBeUndefined()
+    expect(formatEditOutput('/abs/noop.txt', false)).toBe('The file /abs/noop.txt has been updated successfully.')
+    expect(formatEditOutput('/abs/noop.txt', true, '')).toBe('The file /abs/noop.txt has been updated. All occurrences were successfully replaced.')
   })
 
   it('rejects identical old/new strings', async () => {

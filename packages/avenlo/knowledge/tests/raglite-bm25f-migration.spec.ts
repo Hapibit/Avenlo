@@ -134,8 +134,8 @@ describe('RAGLite BM25F 3-field FTS5, isomorphic tokenizer, and v1->v2 vector-pr
     await rm(tempDir, { recursive: true, force: true })
   })
 
-  it('migrates schema v1 to v2 atomically in openRagliteDb while preserving 100% of stored embeddings without re-embedding', async () => {
-    expect(RAGLITE_SCHEMA_VERSION).toBe(2)
+  it('migrates schema v1 to v3 atomically in openRagliteDb while preserving 100% of stored embeddings without re-embedding', async () => {
+    expect(RAGLITE_SCHEMA_VERSION).toBe(3)
     const workspaceRoot = join(tempDir, 'workspace')
     const stateDir = join(tempDir, 'state')
     await mkdir(workspaceRoot, { recursive: true })
@@ -182,7 +182,7 @@ describe('RAGLite BM25F 3-field FTS5, isomorphic tokenizer, and v1->v2 vector-pr
     const checkDb = new DatabaseSync(dbPath, { readOnly: true })
     try {
       const version = checkDb.prepare('PRAGMA user_version').get()?.user_version
-      expect(version).toBe(2)
+      expect(version).toBe(3)
       const chunks = checkDb.prepare(`
         SELECT rowid, chunk_id, path_tokens, section_tokens, search_tokens, table_header
         FROM raglite_chunks ORDER BY rowid ASC
@@ -337,5 +337,193 @@ describe('RAGLite BM25F 3-field FTS5, isomorphic tokenizer, and v1->v2 vector-pr
       'fixtures/notes-b.md',
       'fixtures/notes-a.md',
     ])
+  })
+
+  it('migrates schema v2 to v3 atomically, backfilling compound identifier tokens while preserving 100% of stored embeddings', () => {
+    const dbPath = join(tempDir, 'v2-to-v3.sqlite')
+    const docA = { path: '.avenlo/knowledge/err-guide.md', sha256: 'a'.repeat(64) }
+    const docB = { path: '.avenlo/knowledge/distractor.md', sha256: 'b'.repeat(64) }
+    const docIdA = sha256Hex(`${docA.path}\0${docA.sha256}`)
+    const docIdB = sha256Hex(`${docB.path}\0${docB.sha256}`)
+    const chunkIdA = sha256Hex(`${docIdA}-0`)
+    const chunkIdB = sha256Hex(`${docIdB}-0`)
+    const vecA = new Float32Array([1, 0])
+    const vecB = new Float32Array([0, 1])
+
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA application_id = ${RAGLITE_APPLICATION_ID};
+        PRAGMA user_version = 2;
+        CREATE TABLE raglite_documents (
+          doc_id TEXT PRIMARY KEY,
+          path TEXT NOT NULL,
+          sha256 TEXT NOT NULL,
+          format TEXT NOT NULL,
+          chunk_hash TEXT NOT NULL,
+          UNIQUE (path, sha256)
+        ) STRICT;
+        CREATE TABLE raglite_chunks (
+          rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+          chunk_id TEXT NOT NULL UNIQUE,
+          doc_id TEXT NOT NULL,
+          chunk_index INTEGER NOT NULL,
+          section TEXT,
+          table_header TEXT,
+          body TEXT NOT NULL,
+          page INTEGER,
+          start_line INTEGER,
+          end_line INTEGER,
+          path_tokens TEXT NOT NULL DEFAULT '',
+          section_tokens TEXT NOT NULL DEFAULT '',
+          search_tokens TEXT NOT NULL
+        ) STRICT;
+        CREATE VIRTUAL TABLE raglite_chunks_fts USING fts5(
+          path_tokens,
+          section_tokens,
+          search_tokens,
+          content='raglite_chunks',
+          content_rowid='rowid',
+          tokenize='unicode61',
+          detail='column'
+        );
+        CREATE TABLE raglite_embeddings (
+          chunk_id TEXT NOT NULL,
+          segment_index INTEGER NOT NULL,
+          model_key TEXT NOT NULL,
+          dimensions INTEGER NOT NULL,
+          vector BLOB NOT NULL,
+          PRIMARY KEY (chunk_id, segment_index)
+        ) WITHOUT ROWID, STRICT;
+      `)
+      db.prepare('INSERT INTO raglite_documents VALUES (?, ?, ?, ?, ?)').run(docIdA, docA.path, docA.sha256, 'text', 'h1')
+      db.prepare('INSERT INTO raglite_documents VALUES (?, ?, ?, ?, ?)').run(docIdB, docB.path, docB.sha256, 'text', 'h2')
+      db.prepare(`
+        INSERT INTO raglite_chunks (chunk_id, doc_id, chunk_index, section, body, start_line, end_line, path_tokens, section_tokens, search_tokens)
+        VALUES (?, ?, 0, ?, ?, 1, 1, 'oldpath', 'oldsec', 'oldbody'),
+               (?, ?, 0, ?, ?, 1, 1, 'oldpath', 'oldsec', 'oldbody')
+      `).run(
+        chunkIdA, docIdA, '第12条第3款', '错误码 ERR-504 触发时请升级到 v2.4.1-rc3。',
+        chunkIdB, docIdB, '第12条第1款', '错误码 ERR-502 发生于 504 端口检查与 v2.4.0 分支。',
+      )
+      db.exec("INSERT INTO raglite_chunks_fts(raglite_chunks_fts) VALUES('rebuild');")
+      db.prepare('INSERT INTO raglite_embeddings VALUES (?, 0, ?, 2, ?), (?, 0, ?, 2, ?)').run(
+        chunkIdA, 'embed-v1', new Uint8Array(vecA.buffer),
+        chunkIdB, 'embed-v1', new Uint8Array(vecB.buffer),
+      )
+    } finally {
+      db.close()
+    }
+
+    const active = [docA, docB]
+    const errRes = executeRagliteSearch({ dbPath, query: 'ERR-504', active, limit: 5 })
+    expect(errRes.hits[0]?.path).toBe(docA.path)
+    const verRes = executeRagliteSearch({ dbPath, query: 'v2.4.1-rc3', active, limit: 5 })
+    expect(verRes.hits[0]?.path).toBe(docA.path)
+    const clauseRes = executeRagliteSearch({ dbPath, query: '第12条第3款', active, limit: 5 })
+    expect(clauseRes.hits[0]?.path).toBe(docA.path)
+
+    closeRagliteDatabases()
+    const checkDb = new DatabaseSync(dbPath, { readOnly: true })
+    try {
+      expect(checkDb.prepare('PRAGMA user_version').get()?.user_version).toBe(3)
+      const embeddings = checkDb.prepare('SELECT chunk_id FROM raglite_embeddings').all()
+      expect(embeddings).toHaveLength(2)
+    } finally {
+      checkDb.close()
+    }
+  })
+
+  it('retains trailing camelCase/PascalCase English identifiers in long Chinese queries (>128 tokens) without dropping target recall', () => {
+    const dbPath = join(tempDir, 'raglite-long-zh-en.sqlite')
+    const preamble = [
+      '星云网关在高并发流量冲击下需要检查上游健康状态并核对各区域机房容灾切换预案与链路追踪采样率和监控报警阈值',
+      '以及分布式事务补偿队列积压情况与数据库连接池最大等待队列长度还有灰度发布流量权重分配规则和审计日志落盘缓冲策略',
+      '并且需要校验全链路压测基准水位线与跨可用区双活路由同步延迟以及密钥轮换周期和证书自动续签健康探针状态。',
+    ].join('')
+    const targetPath = '.avenlo/knowledge/target-rate-limiter.md'
+    const targetSha = sha256Hex(targetPath)
+    executeRagliteReplace({
+      dbPath,
+      source: {
+        path: targetPath,
+        sha256: targetSha,
+        format: 'text',
+        chunks: [{
+          startLine: 1,
+          endLine: 2,
+          section: '核心流控',
+          text: 'RateLimiterConfig 与 TokenBucketQuota 用于控制突发流量的精细配额。',
+        }],
+      },
+    })
+    const active = [{ path: targetPath, sha256: targetSha }]
+    for (let i = 0; i < 12; i += 1) {
+      const noisePath = `.avenlo/knowledge/noise-${String(i)}.md`
+      const noiseSha = sha256Hex(noisePath)
+      executeRagliteReplace({
+        dbPath,
+        source: {
+          path: noisePath,
+          sha256: noiseSha,
+          format: 'text',
+          chunks: [{
+            startLine: 1,
+            endLine: 2,
+            section: '通用网关文档',
+            text: `${preamble} 常规说明条目 ${String(i)}。`,
+          }],
+        },
+      })
+      active.push({ path: noisePath, sha256: noiseSha })
+    }
+
+    const query = `${preamble} 请问如何配置 RateLimiterConfig 和 TokenBucketQuota？`
+    const plan = buildRagliteQueryPlan(query)
+    const rateToken = `t${Buffer.from('ratelimiterconfig', 'utf8').toString('hex')}`
+    const quotaToken = `t${Buffer.from('tokenbucketquota', 'utf8').toString('hex')}`
+    expect(plan.tier1Weights.has(rateToken)).toBe(true)
+    expect(plan.weights.has(quotaToken)).toBe(true)
+
+    const result = executeRagliteSearch({ dbPath, query, active, limit: 5 })
+    expect(result.hits[0]?.path).toBe(targetPath)
+  })
+
+  it('matches synthesized article:N / section:N exact compounds and avoids 3.2 prefix false-matching 3.2.1', () => {
+    const dbPath = join(tempDir, 'raglite-exact-compound-boundary.sqlite')
+    const articleTarget = '.avenlo/knowledge/article-five.md'
+    const articleDistractor = '.avenlo/knowledge/article-distractor.md'
+    const versionTarget = '.avenlo/knowledge/section-3-2.md'
+    const versionSub = '.avenlo/knowledge/section-3-2-1.md'
+    const versionParent = '.avenlo/knowledge/section-1-3-2.md'
+
+    const docs = [
+      { path: articleTarget, sha256: sha256Hex(articleTarget), section: 'Compliance', text: 'Under Article 5 every workspace enforces strict retention.' },
+      { path: articleDistractor, sha256: sha256Hex(articleDistractor), section: 'General', text: 'This article covers 5 unrelated retention policies and quota checks.' },
+      { path: versionTarget, sha256: sha256Hex(versionTarget), section: 'Spec', text: 'Refer to 3.2 for primary configuration parameters.' },
+      { path: versionSub, sha256: sha256Hex(versionSub), section: 'Spec', text: 'Refer to 3.2.1 for 3.2.1 sub-clause configuration parameters and 3.2.1 tuning.' },
+      { path: versionParent, sha256: sha256Hex(versionParent), section: 'Spec', text: 'Refer to 1.3.2 for parent configuration parameters and 1.3.2 defaults.' },
+    ]
+    for (const doc of docs) {
+      executeRagliteReplace({
+        dbPath,
+        source: {
+          path: doc.path,
+          sha256: doc.sha256,
+          format: 'text',
+          chunks: [{ startLine: 1, endLine: 1, section: doc.section, text: doc.text }],
+        },
+      })
+    }
+    const active = docs.map(d => ({ path: d.path, sha256: d.sha256 }))
+
+    const articleSearch = executeRagliteSearch({ dbPath, query: 'article 5', active, limit: 5 })
+    expect(articleSearch.hits[0]?.path).toBe(articleTarget)
+    expect((articleSearch.hits[0]?.score ?? 0) > (articleSearch.hits[1]?.score ?? 0)).toBe(true)
+
+    const versionSearch = executeRagliteSearch({ dbPath, query: '3.2', active, limit: 5 })
+    expect(versionSearch.hits[0]?.path).toBe(versionTarget)
+    expect((versionSearch.hits[0]?.score ?? 0) > (versionSearch.hits[1]?.score ?? 0)).toBe(true)
   })
 })

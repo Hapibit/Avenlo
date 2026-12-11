@@ -1,6 +1,6 @@
 /** 记忆存储的只读查询、总览过滤分页、演化视图、巩固上下文与词法/混合召回排序逻辑。 */
 import { isDeepStrictEqual } from 'node:util'
-import { createBM25Index, type WeightedToken } from './bm25.ts'
+import { createBM25Index, STOP_HAN_CHARS, type WeightedToken } from './bm25.ts'
 import { memoryId, type MemoryDocument } from './durable.ts'
 import type { ResolvedMemoryEmbedding } from './embedding.ts'
 import { contentRevision, needsSensitiveConfirmation, visible as inScope } from './evolution.ts'
@@ -578,8 +578,60 @@ export function buildConsolidationContext(params: {
   return structuredClone(merged)
 }
 
+const OVERVIEW_STOP_EN = new Set([
+  'the', 'a', 'an', 'is', 'are', 'was', 'were', 'be', 'been', 'being',
+  'to', 'of', 'in', 'on', 'for', 'with', 'at', 'by', 'from', 'as',
+  'it', 'its', 'this', 'that', 'these', 'those', 'my', 'your', 'our',
+  'we', 'me', 'you', 'what', 'how', 'why', 'when', 'where', 'which', 'who',
+  'do', 'does', 'did', 'can', 'could', 'should', 'would', 'will',
+  'have', 'has', 'had', 'and', 'or', 'but', 'if', 'then', 'about', 'into',
+])
+
+const OVERVIEW_EXACT_IDENT_RE = new RegExp([
+  String.raw`(?:[a-z]{2,}[_-][a-z0-9_-]{1,24}`,
+  String.raw`|\bv?\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?\b`,
+  String.raw`|[a-z0-9_.-]+\.(?:json|ts|tsx|js|jsx|yml|yaml|toml|md|sql|rs|go|py)`,
+  String.raw`|第[一二三四五六七八九十百千万\d]+[章节条款项])`,
+].join(''), 'iu')
+
+function escapeOverviewRegex(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+}
+
+function isPureHanStopword(term: string): boolean {
+  const chars = Array.from(term)
+  return chars.length > 0 && chars.every(ch => STOP_HAN_CHARS.has(ch))
+}
+
+function extractOverviewQueryTerms(query: string): {
+  readonly terms: readonly string[]
+  readonly exactPhrase: string
+} {
+  const normalized = query.normalize('NFKC').toLocaleLowerCase().trim()
+  if (normalized.length === 0) return { terms: [], exactPhrase: '' }
+  const rawParts = normalized
+    .split(/\s+/u)
+    .map(part => part.replace(/^[《「『【"'`()（）[\]]+|[》」』】"'`()（）[\],，。；;！!？?]+$/gu, ''))
+    .filter(Boolean)
+  const filtered: string[] = []
+  const seen = new Set<string>()
+  for (const part of rawParts) {
+    if (OVERVIEW_STOP_EN.has(part) || isPureHanStopword(part)) continue
+    if (!seen.has(part)) {
+      seen.add(part)
+      filtered.push(part)
+    }
+  }
+  const effectiveTerms = filtered.length > 0 ? filtered : rawParts.filter((t, i) => rawParts.indexOf(t) === i)
+  return {
+    terms: effectiveTerms,
+    exactPhrase: normalized.replace(/^[《「『【"'`]+|[》」』】"'`]+$/gu, '').trim(),
+  }
+}
+
 /**
- * 执行本地词法检索排序：先做子串匹配与偏好/近期度/作用域加权，再用 BM25 与 2-hop 二分图 PPR 补齐。
+ * 执行本地词法检索排序：结合词边界多字段匹配（`text`/`topic`/`tags`）、BM25 排序与 2-hop 二分图 PPR 补齐，
+ * 避免停用词/子串误撞与早退短路。
  * @param params - 文档快照、可见记录、偏好、查询参数及 BM25/PPR/统计回调。
  * @returns 按综合相关度排序并叠加使用统计的记忆副本列表。
  */
@@ -588,11 +640,18 @@ export function rankLexicalAndPprSearch(params: {
   readonly preferences: ReadonlyMap<string, MemoryPreference>
   readonly query: string
   readonly limit: number
+  readonly poolLimit?: number | undefined
+  readonly expandedQuery?: string | undefined
   readonly resolvedView?: MemoryView | undefined
   readonly effectiveUseCountOf: (record: MemoryRecord) => number
   readonly effectiveLastUsedAtOf: (record: MemoryRecord) => string
   readonly overlayUsage: (record: MemoryRecord) => MemoryRecord
   readonly getSearchIds: () => (query: string) => MemoryId[]
+  readonly getScoredSearch?: () => (query: string) => readonly {
+    readonly id: MemoryId
+    readonly score: number
+    readonly lexicalScore: number
+  }[]
   readonly expandWithPpr: (seedWeights: ReadonlyMap<string, number>, visibleSet: ReadonlySet<string>) => ReadonlyMap<string, number>
   readonly now?: number | undefined
 }): MemoryRecord[] {
@@ -601,17 +660,25 @@ export function rankLexicalAndPprSearch(params: {
     preferences,
     query,
     limit,
+    poolLimit,
+    expandedQuery,
     resolvedView,
     effectiveUseCountOf,
     effectiveLastUsedAtOf,
     overlayUsage,
     getSearchIds,
+    getScoredSearch,
     expandWithPpr,
     now = Date.now(),
   } = params
   if (!Number.isInteger(limit) || limit < 1 || limit > 20) throw new Error('memory: search limit must be 1–20')
-  const terms = query.toLocaleLowerCase().trim().split(/\s+/u).filter(Boolean)
-  if (terms.length === 0) return []
+  if (poolLimit !== undefined && (!Number.isInteger(poolLimit) || poolLimit < 1 || poolLimit > 200)) {
+    throw new Error('memory: search poolLimit must be 1–200')
+  }
+  const returnLimit = Math.min(200, Math.max(limit, poolLimit ?? limit))
+  const { terms, exactPhrase } = extractOverviewQueryTerms(query)
+  if (terms.length === 0 && (expandedQuery === undefined || expandedQuery.trim().length === 0)) return []
+
   const scopeWeight = (item: MemoryRecord): number => {
     let bonus = 0
     if (resolvedView?.workspaceId !== undefined && item.scope.kind === 'workspace' && item.scope.workspaceId === resolvedView.workspaceId) {
@@ -627,28 +694,116 @@ export function rankLexicalAndPprSearch(params: {
     + Math.min(0.25, Math.log1p(effectiveUseCountOf(item)) * 0.08)
     + 0.15 / (1 + Math.max(0, now - Date.parse(effectiveLastUsedAtOf(item))) / 86_400_000)
     + scopeWeight(item)
-  const matches = effective
-    .map(item => ({ item, score: terms.reduce((sum, term) => sum + (item.text.toLocaleLowerCase().includes(term) ? 1 : 0), 0) }))
-    .filter(row => row.score > 0)
-    .sort((a, b) => b.score - a.score || usage(b.item) - usage(a.item)
-      || b.item.createdAt.localeCompare(a.item.createdAt) || a.item.id.localeCompare(b.item.id))
-    .map(row => row.item)
-  if (matches.length >= limit) return matches.slice(0, limit).map(overlayUsage)
-  const matchedIds = new Set(matches.map(item => item.id))
-  const searchIds = getSearchIds()
 
-  const effectiveById = new Map(effective.map(item => [item.id, item]))
-  const lexical = searchIds(query)
-    .filter(id => !matchedIds.has(id))
-    .flatMap((id) => {
-      const item = effectiveById.get(id)
-      return item === undefined ? [] : [item]
+  const compiledTerms = terms.map((term) => {
+    const isAscii = /^[\x20-\x7e]+$/u.test(term)
+    const isExactIdent = OVERVIEW_EXACT_IDENT_RE.test(term) || (isAscii && /[._-]/u.test(term))
+    const boundaryRe = isAscii
+      ? new RegExp(`(?<![a-z0-9_-])${escapeOverviewRegex(term)}(?![a-z0-9_-])`, 'iu')
+      : undefined
+    return { term, isAscii, isExactIdent, boundaryRe }
+  })
+  const phraseIsAscii = /^[\x20-\x7e]+$/u.test(exactPhrase)
+  const phraseBoundaryRe = exactPhrase.length >= 3 && phraseIsAscii
+    ? new RegExp(`(?<![a-z0-9_-])${escapeOverviewRegex(exactPhrase)}(?![a-z0-9_-])`, 'iu')
+    : undefined
+
+  const bm25ScoreById = new Map<MemoryId, number>()
+  if (getScoredSearch !== undefined) {
+    const scoredSearch = getScoredSearch()
+    const primaryHits = scoredSearch(query)
+    for (const hit of primaryHits) {
+      const scaled = Math.min(3.0, hit.lexicalScore * 0.25)
+      if (scaled > (bm25ScoreById.get(hit.id) ?? 0)) {
+        bm25ScoreById.set(hit.id, scaled)
+      }
+    }
+    if (expandedQuery !== undefined && expandedQuery !== query) {
+      for (const hit of scoredSearch(expandedQuery)) {
+        const scaled = Math.min(2.6, hit.lexicalScore * 0.20)
+        if (scaled > (bm25ScoreById.get(hit.id) ?? 0)) {
+          bm25ScoreById.set(hit.id, scaled)
+        }
+      }
+    }
+  } else {
+    const searchIds = getSearchIds()
+    const primaryBm25Ids = searchIds(query)
+    for (let rank = 0; rank < primaryBm25Ids.length; rank += 1) {
+      const id = primaryBm25Ids[rank]
+      if (id !== undefined && !bm25ScoreById.has(id)) {
+        bm25ScoreById.set(id, 1.25 / (rank + 1))
+      }
+    }
+    if (expandedQuery !== undefined && expandedQuery !== query) {
+      const expandedBm25Ids = searchIds(expandedQuery)
+      for (let rank = 0; rank < expandedBm25Ids.length; rank += 1) {
+        const id = expandedBm25Ids[rank]
+        if (id !== undefined) {
+          const prev = bm25ScoreById.get(id) ?? 0
+          const next = 0.85 / (rank + 1)
+          if (next > prev) bm25ScoreById.set(id, next)
+        }
+      }
+    }
+  }
+
+  const scoredRows: { readonly item: MemoryRecord; readonly relevance: number; readonly usageScore: number }[] = []
+  const denom = Math.max(1, compiledTerms.length)
+  for (const item of effective) {
+    const textLower = item.text.normalize('NFKC').toLocaleLowerCase()
+    const metaRaw = [item.topic ?? '', ...(item.tags ?? []), item.proceduralSkill?.goal ?? ''].filter(Boolean).join(' ')
+    const metaLower = metaRaw.length > 0 ? metaRaw.normalize('NFKC').toLocaleLowerCase() : ''
+    let termScore = 0
+    for (const compiled of compiledTerms) {
+      const { term, isAscii, isExactIdent, boundaryRe } = compiled
+      if (isAscii && boundaryRe !== undefined) {
+        if (boundaryRe.test(textLower)) {
+          termScore += isExactIdent ? 1.8 : 1.0
+        } else if (metaLower.length > 0 && boundaryRe.test(metaLower)) {
+          termScore += isExactIdent ? 1.5 : 0.9
+        } else if (term.length >= 6 && !isExactIdent && (textLower.includes(term) || metaLower.includes(term))) {
+          termScore += 0.55
+        }
+      } else {
+        if (textLower.includes(term)) {
+          termScore += isExactIdent ? 1.8 : (term.length >= 2 ? 1.2 : 1.0)
+        } else if (metaLower.length > 0 && metaLower.includes(term)) {
+          termScore += isExactIdent ? 1.5 : 0.95
+        }
+      }
+    }
+    let phraseBonus = 0
+    if (exactPhrase.length >= 3 && compiledTerms.length > 1) {
+      if (phraseBoundaryRe !== undefined) {
+        if (phraseBoundaryRe.test(textLower) || (metaLower.length > 0 && phraseBoundaryRe.test(metaLower))) {
+          phraseBonus = 0.75
+        }
+      } else if (textLower.includes(exactPhrase) || (metaLower.length > 0 && metaLower.includes(exactPhrase))) {
+        phraseBonus = 0.75
+      }
+    }
+    const directScore = termScore / denom + phraseBonus
+    const bm25Score = bm25ScoreById.get(item.id) ?? 0
+    if (directScore <= 0 && bm25Score <= 0) continue
+    const relevance = Math.round((directScore + bm25Score) * 1_000_000) / 1_000_000
+    scoredRows.push({
+      item,
+      relevance,
+      usageScore: usage(item),
     })
-    .map((item, rank) => ({ item, score: 1 / (rank + 1) + usage(item) }))
-    .sort((a, b) => b.score - a.score)
-    .map(row => row.item)
-  const combined = [...matches, ...lexical]
-  if (combined.length > 0 && combined.length < limit) {
+  }
+
+  scoredRows.sort(
+    (a, b) => (b.relevance + b.usageScore * 0.25) - (a.relevance + a.usageScore * 0.25)
+      || b.usageScore - a.usageScore
+      || b.item.createdAt.localeCompare(a.item.createdAt)
+      || a.item.id.localeCompare(b.item.id),
+  )
+
+  const combined: MemoryRecord[] = scoredRows.slice(0, returnLimit).map(row => row.item)
+  if (combined.length > 0 && combined.length < returnLimit) {
+    const effectiveById = new Map(effective.map(item => [item.id, item]))
     const seedWeights = new Map<string, number>()
     for (const [idx, item] of combined.slice(0, 5).entries()) {
       seedWeights.set(item.id, 1 / (idx + 1))
@@ -657,7 +812,7 @@ export function rankLexicalAndPprSearch(params: {
     const pprScores = expandWithPpr(seedWeights, visibleSet)
     const combinedIds = new Set(combined.map(item => item.id))
     const expanded = [...pprScores.entries()]
-      .filter(([id, score]) => !combinedIds.has(id as MemoryId) && score >= 0.025)
+      .filter(([id, score]) => !combinedIds.has(id as MemoryId) && score >= 0.0075)
       .sort((a, b) => b[1] - a[1])
       .flatMap(([id]) => {
         const item = effectiveById.get(id as MemoryId)
@@ -665,7 +820,7 @@ export function rankLexicalAndPprSearch(params: {
       })
     combined.push(...expanded)
   }
-  return combined.slice(0, limit).map(overlayUsage)
+  return combined.slice(0, returnLimit).map(overlayUsage)
 }
 
 /**

@@ -287,8 +287,7 @@ export function createPetActionPicker(host: WebPetActionPickerHost): WebPetActio
 
     let maxH = Math.min(368, vh - 108)
     let y = Math.max(12, Math.min(vh - maxH - 12, Math.round(petRect.bottom - maxH)))
-    const horizontalOverlapComposer = hasComposer && x < cRect.right + 6 && x + pickerW > cRect.left - 6
-    if (horizontalOverlapComposer && hasComposer) {
+    if (hasComposer && x < cRect.right + 6 && x + pickerW > cRect.left - 6) {
       const belowSpace = Math.floor(vh - cRect.bottom - 20)
       const aboveSpace = Math.floor(cRect.top - 24)
       if (belowSpace >= 250) {
@@ -308,7 +307,8 @@ export function createPetActionPicker(host: WebPetActionPickerHost): WebPetActio
 
   const render = (): void => {
     const groups = buildActionGroups(host.getActions(), copy)
-    if (groups.length === 0) {
+    const firstGroup = groups.at(0)
+    if (firstGroup === undefined) {
       countEl.textContent = copy.webActionPickerCount.replace('{count}', '0')
       tabsEl.replaceChildren()
       const empty = document.createElement('p')
@@ -323,8 +323,8 @@ export function createPetActionPicker(host: WebPetActionPickerHost): WebPetActio
     }
 
     const query = searchQuery.trim().toLowerCase()
-    const activeGroup = groups.find(group => group.id === selectedGroupId) ?? groups[0]!
-    const sourceActions = query.length > 0 ? groups[0]!.actions : activeGroup.actions
+    const activeGroup = groups.find(group => group.id === selectedGroupId) ?? firstGroup
+    const sourceActions = query.length > 0 ? firstGroup.actions : activeGroup.actions
     const visibleActions = query.length > 0
       ? sourceActions.filter(action =>
         action.name.toLowerCase().includes(query)

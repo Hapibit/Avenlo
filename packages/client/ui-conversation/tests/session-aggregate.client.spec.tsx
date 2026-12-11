@@ -107,7 +107,7 @@ function makeEntry(input: TestEventInput): SessionEventLikeEntry {
   const time = 1_700_000_000_000
   switch (input.type) {
     case 'user/message': {
-      const source: UserMessage['source'] = JSON.parse(JSON.stringify(input.data.source))
+      const source = { ...input.data.source } as unknown as UserMessage['source']
       const event: SessionEvent<'user/message'> = {
         type: 'user/message',
         seq,
@@ -420,13 +420,12 @@ function renderCardHarness(options: {
   withHeader?: boolean
 } = {}) {
   const aggregate = options.aggregate ?? EMPTY_SESSION_AGGREGATE_SNAPSHOT
-  const viewTable: object = Object.assign(
-    Object.create(null),
-    { [SESSION_AGGREGATE_TARGET]: aggregate },
-  )
+  const viewTable = new Map<string, SessionAggregateSnapshot>([
+    [SESSION_AGGREGATE_TARGET, aggregate],
+  ])
   const conversationStore = createSnapshotStore<ConversationSnapshot>({
     views: {
-      get: target => Reflect.get(viewTable, target),
+      get: target => viewTable.get(target) as never,
       grouped: () => undefined,
     },
     activeTargets: new Set(['chat']),

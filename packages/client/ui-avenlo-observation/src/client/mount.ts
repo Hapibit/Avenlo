@@ -152,30 +152,30 @@ export async function mountPracticeUi(ctx: Context, contribution: TypertRemoteCo
       },
       ...(typeof inspectSlotsFn === 'function'
         ? {
-            inspectSlots: async (sessionId, filePath, signal) => {
-              const result = await inspectSlotsFn(sessionId, filePath, signal)
-              if (!result.ok) throw result.error
-              return result.value
-            },
-          }
+          inspectSlots: async (sessionId, filePath, signal) => {
+            const result = await inspectSlotsFn(sessionId, filePath, signal)
+            if (!result.ok) throw result.error
+            return result.value
+          },
+        }
         : {}),
       ...(typeof listProtectedSlotsFn === 'function'
         ? {
-            listProtectedSlots: async (sessionId, signal) => {
-              const result = await listProtectedSlotsFn(sessionId, signal)
-              if (!result.ok) throw result.error
-              return result.value
-            },
-          }
+          listProtectedSlots: async (sessionId, signal) => {
+            const result = await listProtectedSlotsFn(sessionId, signal)
+            if (!result.ok) throw result.error
+            return result.value
+          },
+        }
         : {}),
       ...(typeof revokeTurnLeaseFn === 'function'
         ? {
-            revokeTurnLease: async (sessionId, signal) => {
-              const result = await revokeTurnLeaseFn(sessionId, signal)
-              if (!result.ok) throw result.error
-              return result.value
-            },
-          }
+          revokeTurnLease: async (sessionId, signal) => {
+            const result = await revokeTurnLeaseFn(sessionId, signal)
+            if (!result.ok) throw result.error
+            return result.value
+          },
+        }
         : {}),
       subscribeReset: listener => inner.on('connection/reset', listener),
     }

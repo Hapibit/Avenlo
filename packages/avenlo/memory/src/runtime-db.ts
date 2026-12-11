@@ -17,10 +17,10 @@ import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { prepareBM25Tokens, type WeightedToken } from './bm25.ts'
 import { isProjectMemoryText, isStudyMemoryText } from './confirmation-policy.ts'
-import { memoryId } from './durable.ts'
+import { memoryId, parseBeliefState } from './durable.ts'
 import { extractDeterministicSlotKey, extractEntityKeys } from './fsrs.ts'
 import { scopeKeyOf } from './ops-log.ts'
-import type { MemoryId, MemoryIndexEntry, MemoryRecord, MemoryTrustTier } from './types.ts'
+import type { MemoryBeliefState, MemoryId, MemoryIndexEntry, MemoryRecord, MemoryTrustTier } from './types.ts'
 import { isRecordValidAtTime } from './validity.ts'
 import { VectorCache, type VectorCacheLike } from './vector-cache.ts'
 export { isRecordValidAtTime } from './validity.ts'
@@ -183,6 +183,11 @@ CREATE TABLE IF NOT EXISTS model_index (
   enriched_by TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS belief_states (
+  card_id TEXT PRIMARY KEY,
+  belief_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 `
 
 function hashString(value: string): string {
@@ -227,20 +232,39 @@ export function runBipartitePPR(
   seedCardWeights: ReadonlyMap<string, number>,
   cardToEntities: ReadonlyMap<string, readonly string[]>,
   entityToCards: ReadonlyMap<string, readonly string[]>,
-  options?: { readonly alpha?: number; readonly iterations?: number; readonly minScore?: number },
+  options?: {
+    readonly alpha?: number
+    readonly iterations?: number
+    readonly minScore?: number
+    readonly isCardValid?: (cardId: string) => boolean
+  },
 ): Map<string, number> {
   const scores = new Map<string, number>()
   if (seedCardWeights.size === 0) return scores
   const alpha = options?.alpha ?? 0.55
   const iterations = Math.max(1, Math.min(4, options?.iterations ?? 2))
-  const minScore = options?.minScore ?? 0.02
+  const minScore = options?.minScore ?? 0.005
+  const isCardValid = options?.isCardValid
+  const validityMemo = isCardValid === undefined ? undefined : new Map<string, boolean>()
+  const filteredNeighborsCache = isCardValid === undefined ? undefined : new Map<string, readonly string[]>()
+  const checkValid = (cardId: string): boolean => {
+    if (isCardValid === undefined || validityMemo === undefined) return true
+    const cached = validityMemo.get(cardId)
+    if (cached !== undefined) return cached
+    const valid = isCardValid(cardId)
+    validityMemo.set(cardId, valid)
+    return valid
+  }
 
   let totalSeed = 0
-  for (const weight of seedCardWeights.values()) totalSeed += Math.max(0, weight)
+  for (const [cardId, weight] of seedCardWeights.entries()) {
+    if (checkValid(cardId)) totalSeed += Math.max(0, weight)
+  }
   if (totalSeed <= 0) return scores
 
   const normalizedSeeds = new Map<string, number>()
   for (const [cardId, weight] of seedCardWeights.entries()) {
+    if (!checkValid(cardId)) continue
     const w = Math.max(0, weight) / totalSeed
     normalizedSeeds.set(cardId, w)
     scores.set(cardId, w)
@@ -261,7 +285,17 @@ export function runBipartitePPR(
       nextScores.set(cardId, alpha * seedW)
     }
     for (const [eid, eMass] of entityMass.entries()) {
-      const neighbors = entityToCards.get(eid)
+      let neighbors: readonly string[] | undefined
+      if (filteredNeighborsCache === undefined) {
+        neighbors = entityToCards.get(eid)
+      } else {
+        neighbors = filteredNeighborsCache.get(eid)
+        if (neighbors === undefined) {
+          const raw = entityToCards.get(eid)
+          neighbors = raw === undefined ? [] : raw.filter(checkValid)
+          filteredNeighborsCache.set(eid, neighbors)
+        }
+      }
       if (!neighbors || neighbors.length === 0) continue
       // 抑制超高频超级实体节点的发散噪声（反 GraphRAG-FI 噪声子图）
       if (neighbors.length > 48) continue
@@ -368,6 +402,10 @@ function fileIdentityEquals(a: FileIdentity, b: FileIdentity): boolean {
     && a.mtimeNs === b.mtimeNs
 }
 
+function refreshHandleIdentity(handle: PooledRuntimeDbHandle): void {
+  handle.identity = readFileIdentity(handle.filePath) ?? handle.identity
+}
+
 function clearIdleTimer(handle: PooledRuntimeDbHandle): void {
   if (handle.idleTimer !== undefined) {
     clearTimeout(handle.idleTimer)
@@ -453,6 +491,7 @@ function openFreshPooledHandle(
   filePath: string,
   mode: 'readonly' | 'write-existing' | 'write-create',
   idleCloseMs: number,
+  onError?: (error: unknown) => void,
 ): PooledRuntimeDbHandle | undefined {
   let db: DatabaseSync | undefined
   try {
@@ -478,6 +517,7 @@ function openFreshPooledHandle(
     }
     const identity = readFileIdentity(filePath)
     if (identity === undefined) {
+      onError?.(new Error(`memory-runtime-db: unable to stat opened SQLite database at ${filePath}`))
       try { db.close() } catch { /* ignore */ }
       return undefined
     }
@@ -507,7 +547,8 @@ function openFreshPooledHandle(
     runtimeDbHandlePool.set(key, handle)
     scheduleIdleClose(handle, idleCloseMs)
     return handle
-  } catch {
+  } catch (error) {
+    onError?.(error)
     if (db !== undefined) {
       try { db.close() } catch { /* ignore */ }
     }
@@ -519,6 +560,7 @@ function acquirePooledHandle(
   filePath: string,
   mode: 'readonly' | 'write-existing' | 'write-create',
   idleCloseMs: number,
+  onError?: (error: unknown) => void,
 ): PooledRuntimeDbHandle | undefined {
   const resolvedPath = resolve(filePath)
   const key = canonicalDbPoolKey(resolvedPath)
@@ -540,7 +582,7 @@ function acquirePooledHandle(
   if (mode !== 'write-create' && currentIdentity === undefined) {
     return undefined
   }
-  return openFreshPooledHandle(key, resolvedPath, mode, idleCloseMs)
+  return openFreshPooledHandle(key, resolvedPath, mode, idleCloseMs, onError)
 }
 
 /**
@@ -604,11 +646,20 @@ export function getRuntimeDbPoolStats(): RuntimeDbPoolStats {
   }
 }
 
+/** 持久化写失败诊断快照（用于追踪磁盘满、只读权限或 SQLite 异常并触发上层脏队列重试）。 */
+export interface RuntimeDbPersistenceError {
+  readonly operation: string
+  readonly message: string
+  readonly at: string
+}
+
 /** 可删重建的 `node:sqlite` WAL 记忆运行时派生内核。 */
 export class MemoryRuntimeDb {
   private readonly dbPath: string
   private readonly idleCloseMs: number
   private graphCache: { cardToEntities: Map<string, string[]>; entityToCards: Map<string, string[]> } | undefined
+  private lastPersistenceError: RuntimeDbPersistenceError | undefined
+  private persistenceFailureCount = 0
 
   constructor(directory: string, options?: { readonly idleCloseMs?: number }) {
     this.dbPath = resolve(join(directory, 'memory-index.sqlite'))
@@ -618,32 +669,74 @@ export class MemoryRuntimeDb {
       : DEFAULT_RUNTIME_DB_IDLE_CLOSE_MS
   }
 
+  private recordPersistenceError(operation: string, error: unknown): void {
+    this.persistenceFailureCount += 1
+    this.lastPersistenceError = {
+      operation,
+      message: error instanceof Error ? error.message : String(error),
+      at: new Date().toISOString(),
+    }
+  }
+
+  /** 返回最近一次 SQLite 持久化写失败诊断信息（无失败时返回 `undefined`）。 */
+  getLastPersistenceError(): RuntimeDbPersistenceError | undefined {
+    return this.lastPersistenceError
+  }
+
+  /** 返回本实例累计观察到的 SQLite 持久化写失败次数。 */
+  getPersistenceFailureCount(): number {
+    return this.persistenceFailureCount
+  }
+
+  /** 清除最近一次持久化错误快照（累计失败次数单调保留供诊断）。 */
+  clearLastPersistenceError(): void {
+    this.lastPersistenceError = undefined
+  }
+
   private withDb<T>(
     mode: 'readonly' | 'write-existing' | 'write-create',
     fn: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => T,
+    operation = 'sqlite_op',
   ): T | undefined {
     let handle: PooledRuntimeDbHandle | undefined
+    const openFailure: { hasError: boolean; error?: unknown } = { hasError: false }
     try {
-      handle = acquirePooledHandle(this.dbPath, mode, this.idleCloseMs)
-      if (handle === undefined) return undefined
+      handle = acquirePooledHandle(this.dbPath, mode, this.idleCloseMs, (err) => {
+        openFailure.hasError = true
+        openFailure.error = err
+      })
+      if (handle === undefined) {
+        if (openFailure.hasError && mode !== 'readonly') {
+          this.recordPersistenceError(operation, openFailure.error)
+        }
+        return undefined
+      }
       const activeHandle = handle
       const result = fn(activeHandle.db, sql => prepareCached(activeHandle, sql))
       if (mode !== 'readonly') {
-        const updatedIdentity = readFileIdentity(activeHandle.filePath)
-        if (updatedIdentity !== undefined) {
-          activeHandle.identity = updatedIdentity
-        }
+        refreshHandleIdentity(activeHandle)
       }
       if (runtimeDbHandlePool.get(activeHandle.key) === activeHandle) {
         scheduleIdleClose(activeHandle, this.idleCloseMs)
       }
       return result
-    } catch {
+    } catch (error) {
+      if (mode !== 'readonly') {
+        this.recordPersistenceError(operation, error)
+      }
       if (handle !== undefined && runtimeDbHandlePool.get(handle.key) === handle) {
         disposePooledHandle(handle, 'error')
       }
       return undefined
     }
+  }
+
+  /** 执行 WAL 检查点并同步刷新池化句柄文件身份，避免本进程写入后被后续池查询误淘汰。 */
+  checkpointWal(mode: 'PASSIVE' | 'FULL' | 'RESTART' | 'TRUNCATE' = 'PASSIVE'): boolean {
+    return this.withDb('write-existing', (db) => {
+      db.exec(`PRAGMA wal_checkpoint(${mode})`)
+      return true
+    }, 'checkpointWal') ?? false
   }
 
   private withReadOrRecover<T>(
@@ -785,13 +878,14 @@ export class MemoryRuntimeDb {
           upsertMeta.run('commit_seq', String(commitSeq))
         }
         db.exec('COMMIT')
-      } catch {
+      } catch (error) {
         try { db.exec('ROLLBACK') } catch { /* ignore */ }
+        this.recordPersistenceError('syncRecords', error)
       }
-    })
+    }, 'syncRecords')
   }
 
-  /** 显式清除已失效/撤销卡片的全部派生边、分词与槽位（不依赖 ON DELETE CASCADE）。 */
+  /** 显式清除已失效/撤销卡片的全部派生边、分词、信念与槽位（不依赖 ON DELETE CASCADE）。 */
   purgeCards(ids: readonly MemoryId[]): void {
     if (ids.length === 0) return
     this.graphCache = undefined
@@ -805,6 +899,7 @@ export class MemoryRuntimeDb {
         const delModel = prepare('DELETE FROM model_index WHERE card_id = ?')
         const delStats = prepare('DELETE FROM retrieval_stats WHERE card_id = ?')
         const delVec = prepare('DELETE FROM node_vectors WHERE card_id = ?')
+        const delBelief = prepare('DELETE FROM belief_states WHERE card_id = ?')
         for (const id of ids) {
           delToken.run(id)
           delEdge.run(id)
@@ -813,12 +908,14 @@ export class MemoryRuntimeDb {
           delModel.run(id)
           delStats.run(id)
           delVec.run(id)
+          delBelief.run(id)
         }
         db.exec('COMMIT')
-      } catch {
+      } catch (error) {
         try { db.exec('ROLLBACK') } catch { /* ignore */ }
+        this.recordPersistenceError('purgeCards', error)
       }
-    })
+    }, 'purgeCards')
   }
 
   /**
@@ -1147,17 +1244,24 @@ export class MemoryRuntimeDb {
       this.graphCache = loaded
     }
     const nowMs = typeof temporalFilter === 'object' ? (temporalFilter.nowMs ?? Date.now()) : Date.now()
+    const validityMemo = new Map<string, boolean>()
     const isValidCard = (cardId: string): boolean => {
-      if (!visibleIds.has(cardId)) return false
-      if (temporalFilter === undefined) return true
-      if (typeof temporalFilter === 'function') return temporalFilter(cardId)
-      if (temporalFilter.validIds !== undefined && !temporalFilter.validIds.has(cardId)) return false
-      if (temporalFilter.isRecordValidAt !== undefined && !temporalFilter.isRecordValidAt(cardId)) return false
-      if (temporalFilter.recordsById !== undefined) {
-        const rec = temporalFilter.recordsById.get(cardId)
-        if (rec !== undefined && !isRecordValidAtTime(rec, nowMs)) return false
+      const memoized = validityMemo.get(cardId)
+      if (memoized !== undefined) return memoized
+      let valid = true
+      if (!visibleIds.has(cardId)) {
+        valid = false
+      } else if (temporalFilter !== undefined) {
+        if (typeof temporalFilter === 'function') valid = temporalFilter(cardId)
+        else if (temporalFilter.validIds !== undefined && !temporalFilter.validIds.has(cardId)) valid = false
+        else if (temporalFilter.isRecordValidAt !== undefined && !temporalFilter.isRecordValidAt(cardId)) valid = false
+        else if (temporalFilter.recordsById !== undefined) {
+          const rec = temporalFilter.recordsById.get(cardId)
+          if (rec !== undefined && !isRecordValidAtTime(rec, nowMs)) valid = false
+        }
       }
-      return true
+      validityMemo.set(cardId, valid)
+      return valid
     }
     const filteredSeedWeights = new Map<string, number>()
     for (const [cardId, weight] of seedCardWeights.entries()) {
@@ -1166,18 +1270,12 @@ export class MemoryRuntimeDb {
       }
     }
     if (filteredSeedWeights.size === 0) return new Map()
-    const visibleCardToEntities = new Map<string, string[]>()
-    const visibleEntityToCards = new Map<string, string[]>()
-    for (const [cardId, ents] of this.graphCache.cardToEntities.entries()) {
-      if (!isValidCard(cardId)) continue
-      visibleCardToEntities.set(cardId, ents)
-      for (const eid of ents) {
-        let cards = visibleEntityToCards.get(eid)
-        if (cards === undefined) { cards = []; visibleEntityToCards.set(eid, cards) }
-        cards.push(cardId)
-      }
-    }
-    return runBipartitePPR(filteredSeedWeights, visibleCardToEntities, visibleEntityToCards)
+    return runBipartitePPR(
+      filteredSeedWeights,
+      this.graphCache.cardToEntities,
+      this.graphCache.entityToCards,
+      { isCardValid: isValidCard },
+    )
   }
 
   /** 批量保存复合主键 `(card_id, model_fingerprint)` Float32 向量，并在同事务维护模型维度校验。 */
@@ -1203,11 +1301,12 @@ export class MemoryRuntimeDb {
         }
         db.exec('COMMIT')
         return true
-      } catch {
+      } catch (error) {
         try { db.exec('ROLLBACK') } catch { /* ignore */ }
+        this.recordPersistenceError('saveVectors', error)
         return false
       }
-    }) ?? false
+    }, 'saveVectors') ?? false
   }
 
   /** 批量加载指定模型指纹下匹配的向量（纯只读零写盘，兼容历史未哈希与新哈希指纹键）。 */
@@ -1224,13 +1323,13 @@ export class MemoryRuntimeDb {
       const expectedMetaDim = dimRow?.value !== undefined ? Number.parseInt(dimRow.value, 10) : undefined
       const revRawById = new Map(candidates.map(c => [c.id, c.revision]))
       const revHashById = new Map(candidates.map(c => [c.id, hashString(c.revision)]))
+      const stmt = prepare(
+        'SELECT card_id, revision_hash, dimensions, vector FROM node_vectors WHERE model_fingerprint IN (?, ?) AND card_id IN (SELECT value FROM json_each(?))',
+      )
       const CHUNK = 200
       for (let i = 0; i < candidates.length; i += CHUNK) {
         const slice = candidates.slice(i, i + CHUNK)
-        const placeholders = slice.map(() => '?').join(', ')
-        const rows = prepare(
-          `SELECT card_id, revision_hash, dimensions, vector FROM node_vectors WHERE model_fingerprint IN (?, ?) AND card_id IN (${placeholders})`,
-        ).all(modelKey, fingerprint, ...slice.map(c => c.id)) as {
+        const rows = stmt.all(modelKey, fingerprint, JSON.stringify(slice.map(c => c.id))) as {
           card_id: string
           revision_hash: string
           dimensions: number
@@ -1292,10 +1391,11 @@ export class MemoryRuntimeDb {
           )
         }
         db.exec('COMMIT')
-      } catch {
+      } catch (error) {
         try { db.exec('ROLLBACK') } catch { /* ignore */ }
+        this.recordPersistenceError('saveModelIndexEntries', error)
       }
-    })
+    }, 'saveModelIndexEntries')
   }
 
   tryLoadModelIndexMap(allowRecovery = false): Map<string, { summary: string; aliases: string[]; tags: string[]; enrichedBy: 'heuristic' | 'llm'; revisionHash: string }> | undefined {
@@ -1360,13 +1460,13 @@ export class MemoryRuntimeDb {
         return
       }
       if (cardIds.length === 0) return
+      const stmt = prepare(
+        'SELECT card_id, retrieval_count, last_retrieved_at, utility_score FROM retrieval_stats WHERE card_id IN (SELECT value FROM json_each(?))',
+      )
       const CHUNK = 200
       for (let i = 0; i < cardIds.length; i += CHUNK) {
         const slice = cardIds.slice(i, i + CHUNK)
-        const placeholders = slice.map(() => '?').join(', ')
-        const rows = prepare(
-          `SELECT card_id, retrieval_count, last_retrieved_at, utility_score FROM retrieval_stats WHERE card_id IN (${placeholders})`,
-        ).all(...slice) as {
+        const rows = stmt.all(JSON.stringify(slice)) as {
           card_id: string
           retrieval_count: number
           last_retrieved_at: string
@@ -1421,31 +1521,142 @@ export class MemoryRuntimeDb {
           }
         }
         db.exec('COMMIT')
-      } catch {
+      } catch (error) {
         try { db.exec('ROLLBACK') } catch { /* ignore */ }
+        this.recordPersistenceError('recordRetrievalStats', error)
       }
-    })
+    }, 'recordRetrievalStats')
     return out
   }
 
   /** 调整单条或多条记忆在派生统计中的效用分（供 MemoHarness 反馈校准使用；不伪造最后检索时间）。 */
-  updateRetrievalUtility(cardIds: readonly MemoryId[], delta: number): void {
+  updateRetrievalUtility(cardIds: readonly MemoryId[], delta: number, floor = -5.0): void {
     if (cardIds.length === 0 || !Number.isFinite(delta) || delta === 0) return
+    const boundedFloor = Number.isFinite(floor) ? Math.max(-5.0, Math.min(0, floor)) : -5.0
+    const roundedDelta = Math.round(delta * 10_000) / 10_000
+    if (roundedDelta === 0) return
     this.withDb('write-create', (db, prepare) => {
       try {
         db.exec('BEGIN IMMEDIATE')
-        const stmt = prepare(`
-          INSERT INTO retrieval_stats (card_id, retrieval_count, last_retrieved_at, utility_score)
-          VALUES (?, 0, '', ?)
-          ON CONFLICT(card_id) DO UPDATE SET
-            utility_score = MAX(-5.0, MIN(10.0, retrieval_stats.utility_score + excluded.utility_score))
-        `)
-        for (const id of cardIds) stmt.run(id, delta)
+        if (roundedDelta < 0 && boundedFloor > -5.0) {
+          const initialScore = Math.max(boundedFloor, Math.min(10.0, roundedDelta))
+          const stmt = prepare(`
+            INSERT INTO retrieval_stats (card_id, retrieval_count, last_retrieved_at, utility_score)
+            VALUES (?, 0, '', ?)
+            ON CONFLICT(card_id) DO UPDATE SET
+              utility_score = CASE
+                WHEN retrieval_stats.utility_score <= ? THEN retrieval_stats.utility_score
+                ELSE MAX(?, MIN(10.0, ROUND(retrieval_stats.utility_score + ?, 4)))
+              END
+          `)
+          for (const id of cardIds) stmt.run(id, initialScore, boundedFloor, boundedFloor, roundedDelta)
+        } else {
+          const initialScore = Math.max(-5.0, Math.min(10.0, roundedDelta))
+          const stmt = prepare(`
+            INSERT INTO retrieval_stats (card_id, retrieval_count, last_retrieved_at, utility_score)
+            VALUES (?, 0, '', ?)
+            ON CONFLICT(card_id) DO UPDATE SET
+              utility_score = MAX(-5.0, MIN(10.0, ROUND(retrieval_stats.utility_score + ?, 4)))
+          `)
+          for (const id of cardIds) stmt.run(id, initialScore, roundedDelta)
+        }
         db.exec('COMMIT')
-      } catch {
+      } catch (error) {
         try { db.exec('ROLLBACK') } catch { /* ignore */ }
+        this.recordPersistenceError('updateRetrievalUtility', error)
       }
-    })
+    }, 'updateRetrievalUtility')
+  }
+
+  /** 读取 `belief_states` 表持久化的演化信念状态（纯只读零写盘；库或表缺失时返回空 `Map` 且不创建文件）。 */
+  loadBeliefStates(cardIds?: readonly MemoryId[]): Map<MemoryId, MemoryBeliefState> {
+    const out = new Map<MemoryId, MemoryBeliefState>()
+    if (!evictPooledHandleIfMissing(this.dbPath)) return out
+    if (cardIds !== undefined && cardIds.length === 0) return out
+    this.withDb('readonly', (_db, prepare) => {
+      const hasTable = prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'belief_states'").get()
+      if (hasTable === undefined) return
+      const parseAndAdd = (rows: readonly { card_id: string; belief_json: string }[]): void => {
+        for (const row of rows) {
+          try {
+            const parsed: unknown = JSON.parse(row.belief_json)
+            out.set(row.card_id as MemoryId, parseBeliefState(parsed))
+          } catch {
+            /* Ignore corrupted derived belief row; callers fall back to durable record beliefState. */
+          }
+        }
+      }
+      if (cardIds === undefined) {
+        const rows = prepare('SELECT card_id, belief_json FROM belief_states').all() as {
+          card_id: string
+          belief_json: string
+        }[]
+        parseAndAdd(rows)
+        return
+      }
+      const stmt = prepare(
+        'SELECT card_id, belief_json FROM belief_states WHERE card_id IN (SELECT value FROM json_each(?))',
+      )
+      const CHUNK = 200
+      for (let i = 0; i < cardIds.length; i += CHUNK) {
+        const slice = cardIds.slice(i, i + CHUNK)
+        const rows = stmt.all(JSON.stringify(slice)) as {
+          card_id: string
+          belief_json: string
+        }[]
+        parseAndAdd(rows)
+      }
+    }, 'loadBeliefStates')
+    return out
+  }
+
+  /** 写入或更新单条记忆的演化信念状态，返回是否成功持久落盘。 */
+  upsertBeliefState(cardId: MemoryId, belief: MemoryBeliefState, updatedAt?: string): boolean {
+    return this.upsertBeliefStatesBatch([{
+      cardId,
+      belief,
+      ...(updatedAt === undefined ? {} : { updatedAt }),
+    }])
+  }
+
+  /** 批量写入或更新多条记忆的演化信念状态，返回是否成功持久落盘。 */
+  upsertBeliefStatesBatch(
+    entries: readonly { readonly cardId: MemoryId; readonly belief: MemoryBeliefState; readonly updatedAt?: string }[],
+  ): boolean {
+    if (entries.length === 0) return true
+    const normalized: { readonly cardId: MemoryId; readonly json: string; readonly updatedAt: string }[] = []
+    const fallbackNow = new Date().toISOString()
+    for (const entry of entries) {
+      try {
+        const valid = parseBeliefState(entry.belief)
+        normalized.push({
+          cardId: entry.cardId,
+          json: JSON.stringify(valid),
+          updatedAt: entry.updatedAt ?? valid.updatedAt ?? fallbackNow,
+        })
+      } catch (error) {
+        this.recordPersistenceError('upsertBeliefStatesBatch', error)
+        return false
+      }
+    }
+    return this.withDb('write-create', (db, prepare) => {
+      try {
+        db.exec('BEGIN IMMEDIATE')
+        const stmt = prepare(`
+          INSERT OR REPLACE INTO belief_states (card_id, belief_json, updated_at)
+          VALUES (?, ?, ?)
+        `)
+        for (const item of normalized) {
+          stmt.run(item.cardId, item.json, item.updatedAt)
+        }
+        db.exec('COMMIT')
+        return true
+      } catch (error) {
+        try { db.exec('ROLLBACK') } catch { /* ignore */ }
+        this.recordPersistenceError('upsertBeliefStatesBatch', error)
+        return false
+      }
+    }, 'upsertBeliefStatesBatch') === true
   }
 
   /** 读取 `meta` 表任意键（纯只读零写盘）。 */
@@ -1461,7 +1672,7 @@ export class MemoryRuntimeDb {
     return this.withDb('write-create', (_db, prepare) => {
       prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(key, value)
       return true
-    }) ?? false
+    }, 'setMetaValue') ?? false
   }
 
   /**

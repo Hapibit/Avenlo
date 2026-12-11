@@ -35,17 +35,25 @@ interface Generation {
   users: number
   retired: boolean
 }
+type PresetGeneration = Generation
 interface Definition {
   config: PresetDefinition
   context: Context
   ready: Promise<void>
-  generation?: Generation
+  generation?: PresetGeneration
   /** Mount failure; unset while a tree is mounted, whose rows {@link AgentPresetRegistry.diagnostic} re-audits on read. */
   broken?: string
 }
 interface Binding {
   parent: ScopeParentBinding
-  generation: Generation
+  generation: PresetGeneration
+}
+
+type RegistryConfig = Config & {
+  /** Defer mounting inactive presets until a session selects them. */
+  readonly lazyActivation?: boolean
+  /** Preset ids mounted eagerly at startup even when lazy activation is enabled. */
+  readonly eagerPresets?: readonly string[]
 }
 
 /** Registry of YAML-declared presets and the revisions live Agents retain. */
@@ -54,14 +62,18 @@ export class AgentPresetRegistry extends TypertRemoteService {
   static Config = z.object({
     default: z.string().required(),
     selectedDefault: z.string().volatile(),
+    lazyActivation: z.boolean().default(false),
+    eagerPresets: z.array(z.string()).default([]),
   })
   private readonly owner: Context
   private readonly definitions = new Map<string, Definition>()
-  private readonly generations = new Map<ScopeKey, Generation>()
+  private readonly generations = new Map<ScopeKey, PresetGeneration>()
   private readonly bindings = new WeakMap<ScopeKey, Binding>()
   private readonly switches = new Map<string, Promise<unknown>>()
+  private readonly inFlightActivations = new Map<string, Promise<PresetGeneration | undefined>>()
+  private readonly inFlightOwners = new WeakMap<Promise<PresetGeneration | undefined>, Definition>()
 
-  constructor(ctx: Context, public config: Config) {
+  constructor(ctx: Context, public config: RegistryConfig) {
     super(ctx, 'agentPresets')
     this.owner = ctx
     ctx.sessionProjections.register(agentPresetProjectionDefinition)
@@ -74,9 +86,42 @@ export class AgentPresetRegistry extends TypertRemoteService {
   /** Default preset for a subsequently created session. */
   get defaultId(): string { return this.config.selectedDefault.get() ?? this.config.default }
 
-  /** Register and eagerly load a definition; activation failure remains visible in the roster.
+  private isLazy(): boolean {
+    return this.config.lazyActivation === true
+  }
+
+  private shouldActivateEagerly(id: string): boolean {
+    if (!this.isLazy()) return true
+    return this.config.eagerPresets?.includes(id) === true
+  }
+
+  private ensureActivated(record: Definition): Promise<PresetGeneration | undefined> {
+    if (record.generation !== undefined || record.broken !== undefined) {
+      return Promise.resolve(record.generation)
+    }
+    const id = record.config.id
+    const existing = this.inFlightActivations.get(id)
+    if (existing !== undefined && this.inFlightOwners.get(existing) === record) {
+      return existing
+    }
+    const task = (async (): Promise<PresetGeneration | undefined> => {
+      await this.activate(record)
+      return record.generation
+    })()
+    this.inFlightOwners.set(task, record)
+    this.inFlightActivations.set(id, task)
+    record.ready = task.then(() => undefined)
+    void task.finally(() => {
+      if (this.inFlightActivations.get(id) === task) {
+        this.inFlightActivations.delete(id)
+      }
+    })
+    return task
+  }
+
+  /** Register a definition and activate it eagerly unless lazy activation defers non-eager presets.
    * @param definition Parsed configuration supplied by the declaring plugin.
-   * @returns Definition disposer after activation or its diagnostic settles; the declaring plugin owns it.
+   * @returns Definition disposer after eager activation (or immediately when deferred); the declaring plugin owns it.
    */
   async register(definition: PresetDefinition): Promise<() => Promise<void>> {
     const context = this.ctx
@@ -95,8 +140,10 @@ export class AgentPresetRegistry extends TypertRemoteService {
         await this.collect(record.generation)
       }
     }
-    record.ready = this.activate(record)
-    await record.ready
+    if (this.shouldActivateEagerly(definition.id)) {
+      record.ready = this.ensureActivated(record).then(() => undefined)
+      await record.ready
+    }
     return unregister
   }
 
@@ -132,7 +179,18 @@ export class AgentPresetRegistry extends TypertRemoteService {
    * @param record - the definition to audit.
    * @returns one line per unusable row, or undefined when the definition is usable.
    */
-  private async diagnostic(record: Definition): Promise<string | undefined> {
+  private async diagnostic(record: Definition, options: { readonly activate?: boolean } = {}): Promise<string | undefined> {
+    if (options.activate !== false) {
+      await this.ensureActivated(record)
+    } else {
+      const inFlight = this.inFlightActivations.get(record.config.id)
+      if (inFlight !== undefined && this.inFlightOwners.get(inFlight) === record) {
+        await record.ready
+      }
+      if (record.generation === undefined) {
+        return record.broken ?? entryListProblem(record.config.plugins)
+      }
+    }
     await record.ready
     if (record.generation === undefined) return record.broken
     const tree = record.generation.mount.tree
@@ -175,8 +233,9 @@ export class AgentPresetRegistry extends TypertRemoteService {
    * @returns Display metadata and loading diagnostics.
    */
   async list(): Promise<AgentPreset[]> {
+    const activate = !this.isLazy()
     const rows = await Promise.all([...this.definitions.values()].map(async (record) => {
-      const broken = await this.diagnostic(record)
+      const broken = await this.diagnostic(record, { activate })
       return {
         id: record.config.id,
         ...(record.config.name === undefined ? {} : { name: record.config.name }),
@@ -206,7 +265,7 @@ export class AgentPresetRegistry extends TypertRemoteService {
     const record = this.definitions.get(wanted)
     if (record === undefined) throw new RemoteError('agent-preset/not-found', `Unknown agent preset: ${wanted}`,
       { agentPreset: wanted, available: [...this.definitions.keys()] })
-    const broken = await this.diagnostic(record)
+    const broken = await this.diagnostic(record, { activate: !this.isLazy() })
     return { id: wanted, ...(broken === undefined ? {} : { broken }) }
   }
 
@@ -235,7 +294,7 @@ export class AgentPresetRegistry extends TypertRemoteService {
       const record = this.definitions.get(wanted)
       if (record === undefined) throw new RemoteError('agent-preset/not-found', `Unknown agent preset: ${wanted}`,
         { agentPreset: wanted, available: [...this.definitions.keys()] })
-      const broken = await this.diagnostic(record)
+      const broken = await this.diagnostic(record, { activate: true })
       if (this.definitions.get(wanted) !== record) continue
       const generation = record.generation
       if (broken !== undefined || generation === undefined) {
@@ -385,13 +444,15 @@ export class AgentPresetRegistry extends TypertRemoteService {
    * @returns Current declaration metadata and activation states.
    */
   compositionInventory(): Promise<AgentPresetComposition[]> {
+    const activate = !this.isLazy()
     return Promise.all([...this.definitions.values()].map(async (record) => {
       const { id, name, description } = record.config
-      const broken = await this.diagnostic(record)
+      const broken = await this.diagnostic(record, { activate })
       const read = definitionComposition(record.config.plugins, () => { throw new Error('Inactive definition') })
+      const effectiveBroken = broken ?? ('broken' in read ? read.broken : undefined)
       return { id, ...(name === undefined ? {} : { name }), ...(description === undefined ? {} : { description }),
         isDefault: id === this.defaultId,
-        ...(broken === undefined ? {} : { broken }),
+        ...(effectiveBroken === undefined ? {} : { broken: effectiveBroken }),
         rows: record.generation === undefined ? ('rows' in read ? read.rows : []) : mountedCompositionRows(record.generation.mount.tree) }
     }))
   }

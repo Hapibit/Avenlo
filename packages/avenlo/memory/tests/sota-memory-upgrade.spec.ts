@@ -102,13 +102,16 @@ function parseRecalledEntries(xml: string): {
     readonly steps?: readonly string[]
     readonly pitfalls?: readonly string[]
   }[] = []
+  const isRecord = (value: unknown): value is Record<string, unknown> => (
+    typeof value === 'object' && value !== null
+  )
   for (const entry of parsed) {
-    if (typeof entry !== 'object' || entry === null) continue
-    const category = Reflect.get(entry, 'category')
-    const scope = Reflect.get(entry, 'scope')
-    const text = Reflect.get(entry, 'text')
-    const steps = Reflect.get(entry, 'steps')
-    const pitfalls = Reflect.get(entry, 'pitfalls')
+    if (!isRecord(entry)) continue
+    const category = entry.category
+    const scope = entry.scope
+    const text = entry.text
+    const steps = entry.steps
+    const pitfalls = entry.pitfalls
     if (typeof category !== 'string' || typeof scope !== 'string' || typeof text !== 'string') continue
     items.push({
       category,
@@ -193,7 +196,7 @@ describe('Phase 1A Avenlo memory SOTA upgrades', () => {
     const prunedBridge = db.expandWithBipartitePPR(
       new Map([[seedBridge.id, 1]]),
       visibleIds,
-      cardId => {
+      (cardId) => {
         const rec = byId.get(cardId)
         return rec !== undefined && isRecordValidAtTime(rec, nowMs)
       },

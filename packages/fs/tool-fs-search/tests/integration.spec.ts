@@ -106,6 +106,57 @@ describe('search tools over the real subprocess service + the packaged rg', () =
       expect(result.isError).toBe(true)
       expect(result.error).toMatchObject({ info: { name: 'SearchError', code: 'SEARCH_INVALID_PATTERN' } })
     })
+
+    it('excludes node_modules, dist, and .dsh-build by default while keeping vendor and bin, and allows explicit target overrides', async () => {
+      await mkdir(join(dir, 'node_modules', 'pkg'), { recursive: true })
+      await mkdir(join(dir, 'dist'), { recursive: true })
+      await mkdir(join(dir, '.dsh-build'), { recursive: true })
+      await mkdir(join(dir, 'vendor'), { recursive: true })
+      await mkdir(join(dir, 'bin'), { recursive: true })
+      await writeFile(join(dir, 'node_modules', 'pkg', 'dep.ts'), 'export const dep = 1\n')
+      await writeFile(join(dir, 'dist', 'bundle.ts'), 'export const bundle = 1\n')
+      await writeFile(join(dir, '.dsh-build', 'gen.ts'), 'export const gen = 1\n')
+      await writeFile(join(dir, 'vendor', 'vendored.ts'), 'export const vendored = 1\n')
+      await writeFile(join(dir, 'bin', 'cli.ts'), 'export const cli = 1\n')
+
+      const defaultResult = await call('glob', { pattern: '**/*.ts' }, agent())
+      expect(defaultResult.isError).toBe(false)
+      const defaultPaths = text(defaultResult).split('\n')
+      expect(defaultPaths).toContain(join('src', 'alpha.ts'))
+      expect(defaultPaths).toContain(join('vendor', 'vendored.ts'))
+      expect(defaultPaths).toContain(join('bin', 'cli.ts'))
+      expect(defaultPaths).not.toContain(join('node_modules', 'pkg', 'dep.ts'))
+      expect(defaultPaths).not.toContain(join('dist', 'bundle.ts'))
+      expect(defaultPaths).not.toContain(join('.dsh-build', 'gen.ts'))
+
+      const distResult = await call('glob', { pattern: '**/*.ts', path: 'dist' }, agent())
+      expect(text(distResult).split('\n')).toEqual([join('dist', 'bundle.ts')])
+
+      const dshBuildResult = await call('glob', { pattern: '.dsh-build/**/*.ts' }, agent())
+      expect(text(dshBuildResult).split('\n')).toEqual([join('.dsh-build', 'gen.ts')])
+
+      // Traversal segments that cancel out node_modules must NOT disable its exclusion.
+      await mkdir(join(dir, 'src', 'node_modules'), { recursive: true })
+      await writeFile(join(dir, 'src', 'node_modules', 'leak.ts'), 'export const leak = 1\n')
+      for (const args of [
+        { pattern: '**/*', path: 'node_modules/../src' },
+        { pattern: '**/*', path: 'src/node_modules/..' },
+        { pattern: '{node_modules/../src,src}/**' },
+      ]) {
+        const res = await call('glob', args, agent())
+        expect(res.isError).toBe(false)
+        const paths = text(res).split('\n')
+        expect(paths).not.toContain(join('src', 'node_modules', 'leak.ts'))
+      }
+
+      // Leading .. that still targets node_modules must allow it.
+      const subDir = join(dir, 'src')
+      const parentRes = await call('glob', { pattern: '**/*', path: '../node_modules' }, {
+        session: { header: { id: 'session-int', cwd: subDir } },
+      })
+      expect(parentRes.isError).toBe(false)
+      expect(text(parentRes)).toContain('dep.ts')
+    })
   })
 
   describe('grep', () => {
@@ -159,6 +210,40 @@ describe('search tools over the real subprocess service + the packaged rg', () =
       const result = await call('grep', { pattern: 'x', path: 'no-such-dir' })
       expect(result.isError).toBe(true)
       expect(result.error).toMatchObject({ info: { code: 'SEARCH_FAILED' } })
+    })
+
+    it('supports files_with_matches, count, case_insensitive, fixed_strings, and context_lines against real rg', async () => {
+      await writeFile(join(dir, 'context.txt'), 'line 1\nhit one\nline 3\nline 4\nline 5\nline 6\nhit two\nline 8\nliteral a.b(c)\n')
+
+      const filesRes = await call('grep', { pattern: 'ALPHA', case_insensitive: true, output_mode: 'files_with_matches' }, agent())
+      expect(filesRes.isError).toBe(false)
+      const filesOut = text(filesRes)
+      expect(filesOut).toContain('Found 2 files')
+      expect(filesOut).toContain(join('src', 'alpha.ts'))
+      expect(filesOut).toContain('notes.md')
+
+      const countRes = await call('grep', { pattern: 'alpha', output_mode: 'count', path: join('src', 'alpha.ts') }, agent())
+      expect(countRes.isError).toBe(false)
+      expect(text(countRes)).toBe(`Found 2 matches across 1 file\n\n${join('src', 'alpha.ts')}: 2`)
+
+      const fixedRes = await call('grep', { pattern: 'a.b(c)', fixed_strings: true, path: 'context.txt' }, agent())
+      expect(fixedRes.isError).toBe(false)
+      expect(text(fixedRes)).toBe('Found 1 match\n\ncontext.txt\nLine 9: literal a.b(c)')
+
+      const ctxRes = await call('grep', { pattern: 'hit', context_lines: 1, path: 'context.txt' }, agent())
+      expect(ctxRes.isError).toBe(false)
+      expect(text(ctxRes)).toBe([
+        'Found 2 matches',
+        '',
+        'context.txt',
+        'Line 1- line 1',
+        'Line 2: hit one',
+        'Line 3- line 3',
+        '--',
+        'Line 6- line 6',
+        'Line 7: hit two',
+        'Line 8- line 8',
+      ].join('\n'))
     })
   })
 

@@ -25,12 +25,12 @@ export function registerExplainTools(
   const definition = defineTool({
     name: EXPLAIN_TOOL_NAME,
     description:
-      '在对话流内渲染自包含自由交互探索实验台（滑块实验/分步可视化/架构拆解/实时推演），不写工作区文件。'
-      + '禁止强行插入测验或打分（仅用户要求自测时例外）。'
+      '当讲解涉及多变量交互、状态流转、算法推演或公式直觉（且非极简直答场景）时，在对话流内渲染自包含自由交互探索实验台（带默认参数、滑块/步进器，不写工作区文件）。'
+      + '禁止强行插入测验或打分（仅用户要求自测时例外），仅在已获准记忆内构造类比并严禁臆测背景。'
       + '约束：离线内联 HTML/CSS/SVG/Canvas/JS <= 128 KiB，禁外部 CDN 与嵌套 iframe；'
       + '配色用 --avenlo-explain-{fg,bg,surface,muted,border,primary,primary-fg} 并适配 [data-ds-dark-theme]（禁硬编码白底黑字）；'
-      + '宿主自动撑高至 960px 并带全屏，禁写 height: 100vh; overflow-y: auto 内部滚动陷阱；'
-      + '宿主已内置反馈/追问/沉淀到图底栏，请勿在 HTML 内重复手写通用反馈或追问按钮。'
+      + '容器自适应（宿主自动撑高至 960px 并带全屏），禁写 height: 100vh; overflow-y: auto 内部滚动陷阱；'
+      + '宿主已内置反馈/追问/沉淀到图底栏，禁止在微件 HTML 底部重复手写通用反馈或追问按钮。'
       + 'API：window.avenloExplain.{setState({step?,summary,params?})<=500字, fillPrompt(text), sendPrompt(text), '
       + 'reportReaction({kind:\'explored\'|\'aha\'|\'confused\',topic<=32,detail?<=160})}；'
       + '数学/物理用 window.avenloMath.{render2D,render3D}(el, spec)。',
@@ -111,7 +111,7 @@ export function registerExplainTools(
   const disposeTool = typeof deferral?.registerAgentTool === 'function'
     ? deferral.registerAgentTool(agent, definition, {
       category: 'explain',
-      keywords: ['交互图解', '可视化', '实验台', '微件', 'explain', 'widget', 'interactive', 'diagram'],
+      keywords: ['交互图解', '可视化', '实验台', '微件', '滑块', '推演', '公式', '模拟', 'explain', 'widget', 'interactive', 'simulation', 'diagram'],
     })
     : agent.ctx.tools.register(definition)
   let disposed = false

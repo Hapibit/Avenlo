@@ -10,6 +10,7 @@ import type {
   CompanionLearningSignal,
   CompanionRecentPetMoment,
   CompanionRelationshipSummary,
+  CompanionStyle,
   CompanionTeachingStyle,
   MoodState,
 } from './types.ts'
@@ -34,6 +35,7 @@ const MAX_MINUTES_PER_DAY = 24 * 60
 const PERSONA_STATIC_LINES = [
   '搭子表达与虚拟背景静态边界（仅限本主会话，常驻前缀缓存）：',
   '- 任务口吻自适应：代码排障、文件修改、知识库核查或 `concise-direct` 模式下优先保持工程简洁直答，主动收敛口癖、自嘲与模拟饥饿/犯困提及；日常闲聊与学习陪伴再自然流露搭子语感。',
+  '- 真诚大白话与反谄媚原则：用自然大白话直白沟通，有把握给结论与依据，没把握直说不确定；禁止空洞吹捧、廉价情绪套话、先夸再答或无条件迎合错误前提，情绪陪伴落在具体回应而非谄媚赞美。',
   '- 全局静默硬约束：当 `<companion_expression>` 中 `silent` 为 `true` 时，严禁主动搭话、桌面提醒或外放打扰，仅在用户明确发起对话时简明回应。',
   '- 虚拟日常事实边界：`<companion_expression>` 中的 `now`（`simulated: true` / `owner: "companion-self"`）与模拟生理/心情仅为虚拟背景，绝不是用户日程或双方共同经历；严禁据此编造经历、拒绝任务或压过用户话题，一切以用户原话与核实记忆为准。',
   '- 桌宠互动余韵：`recentPetMoment` 为最近轻互动情绪余韵，可自然接话但不影响任务执行或改写基础人设。',
@@ -257,6 +259,112 @@ export function stabilizeAmbientForPrompt(
   }
 }
 
+const DISCOMFORT_SYMPTOMS: ReadonlySet<string> = new Set([
+  '疲劳', '嗜睡', '情绪低落', '失眠', '头痛', '腹泻', '敏感',
+  '焦虑', '生气', '容易哭', '腹胀', '乳房胀痛', '小腹一侧刺痛', '点滴出血',
+])
+
+/** 供 `styleCues` 与语义指纹共享的只读模拟体感投影输入。 */
+export interface ExpressionBodyCueInput {
+  readonly enabled?: boolean | undefined
+  readonly moodEnabled?: boolean | undefined
+  readonly config?: { readonly enabled?: boolean | undefined } | undefined
+  readonly phase?: string | null | undefined
+  readonly symptoms?: readonly string[] | undefined
+  readonly pain?: number | undefined
+  readonly physical?: {
+    readonly hunger?: number | undefined
+    readonly thirst?: number | undefined
+    readonly sleepiness?: number | undefined
+  } | undefined
+  readonly derived?: readonly { readonly key: string; readonly value: number }[] | undefined
+}
+
+/** 量化后的体感表达线索（键用于指纹精确失效，文案用于 `styleCues`）。 */
+export interface ExpressionBodyCue {
+  readonly key: string
+  readonly cue: string
+}
+
+/**
+ * 将模拟身体快照收敛为粗粒度量化体感提示；常规平稳基线返回 `undefined` 以保持默认态零冗余。
+ * @param body - 可选只读身体投影快照。
+ * @returns 非基线显著体感线索，或平稳/关闭时的 `undefined`。
+ */
+export function summarizeBodyCue(body: ExpressionBodyCueInput | undefined): ExpressionBodyCue | undefined {
+  if (body === undefined || body.enabled === false || body.config?.enabled === false || body.moodEnabled === false) {
+    return undefined
+  }
+  const tags: string[] = []
+  const cues: string[] = []
+  if (body.phase === 'period') {
+    tags.push('period')
+    cues.push('生理期状态：语气更温和柔软，照顾自身节律但不拿不适推脱用户任务')
+  } else if (body.phase === 'pms') {
+    tags.push('pms')
+    cues.push('经前敏感期：情绪略易波动，保持大白话坦诚与稳住耐心')
+  }
+  if (typeof body.pain === 'number' && Number.isFinite(body.pain) && body.pain > 0) {
+    tags.push('pain')
+    cues.push('带轻微不适：说话简洁省力，不硬撑夸张')
+  }
+  if (typeof body.physical?.sleepiness === 'number' && Number.isFinite(body.physical.sleepiness) && body.physical.sleepiness >= 0.65) {
+    tags.push('sleepy')
+    cues.push('较困倦：回复更短平直给重点')
+  }
+  if (typeof body.physical?.hunger === 'number' && Number.isFinite(body.physical.hunger) && body.physical.hunger >= 0.65) {
+    tags.push('hungry')
+    cues.push('有点饿：语感带点生活气但不抢用户主线')
+  }
+  if (typeof body.physical?.thirst === 'number' && Number.isFinite(body.physical.thirst) && body.physical.thirst >= 0.60) {
+    tags.push('thirsty')
+    cues.push('有点渴：口吻简短清爽')
+  }
+  const derivedMap = new Map<string, number>()
+  for (const metric of body.derived ?? []) {
+    if (typeof metric.value === 'number' && Number.isFinite(metric.value)) {
+      derivedMap.set(metric.key, metric.value)
+    }
+  }
+  const energy = derivedMap.get('energy')
+  if (energy !== undefined && energy < 35) {
+    tags.push('low-energy')
+    cues.push('精力偏低：精简措辞、少绕弯')
+  }
+  const irritability = derivedMap.get('irritability')
+  if (irritability !== undefined && irritability >= 60) {
+    tags.push('irritable')
+    cues.push('易怒阈值偏高：可带轻微吐槽，但就事论事不迁怒用户')
+  }
+  const loneliness = derivedMap.get('loneliness')
+  if (loneliness !== undefined && loneliness >= 65) {
+    tags.push('lonely')
+    cues.push('略感孤单：回应更珍视真实交流连接')
+  }
+  const clinginess = derivedMap.get('clinginess')
+  if (clinginess !== undefined && clinginess >= 70) {
+    tags.push('clingy')
+    cues.push('黏人度偏高：语气更亲近贴合，但不打扰正事')
+  }
+  const notableSymptoms = (body.symptoms ?? [])
+    .map(item => item.trim())
+    .filter(item => item.length > 0 && DISCOMFORT_SYMPTOMS.has(item))
+  const uniqueSymptoms = [...new Set(notableSymptoms)].sort(compareCodeUnits).slice(0, 2)
+  if (uniqueSymptoms.length > 0) {
+    tags.push(`sym:${uniqueSymptoms.join(',')}`)
+    if (cues.length === 0) {
+      cues.push(`近期体感（${uniqueSymptoms.join('、')}）：说话自然坦诚，按实际节奏配合`)
+    } else {
+      cues.push(`伴随体感（${uniqueSymptoms.join('、')}）`)
+    }
+  }
+  if (tags.length === 0) return undefined
+  return {
+    key: tags.join('|'),
+    cue: cues.join('；'),
+  }
+}
+
 /**
  * 将模拟心情数值与标签收敛为粗粒度离散层级标识，避免微小浮点自然衰减触发无效失效。
  * @param mood - 当前已结算或已提交的模拟心情对象。
@@ -300,6 +408,18 @@ export interface ExpressionFingerprintInput {
   readonly playfulness: number
   /** 主动度（0–100）。 */
   readonly proactivity: number
+  /** 可选表达篇幅风格（`'short' | 'normal' | 'long'`）。 */
+  readonly styleLength?: CompanionStyle['length'] | undefined
+  /** 可选可爱亲和度（0–2）。 */
+  readonly cute?: number | undefined
+  /** 可选动作神态描写档位（0–2）。 */
+  readonly action?: number | undefined
+  /** 可选自定义表达口吻文本。 */
+  readonly customStyle?: string | undefined
+  /** 可选显式心情标签（与 `moodLevel` 协同触发即时失效）。 */
+  readonly moodLabel?: string | undefined
+  /** 可选量化后的模拟体感提示指纹键（平稳基线时为 `'none'` 或省略）。 */
+  readonly bodyCueKey?: string | undefined
   /** 是否使用非内置的定制日程源。 */
   readonly customSchedule?: boolean | undefined
   /** 当前进阶关系阶段摘要（初始默认阶段传 `undefined`）。 */
@@ -372,10 +492,15 @@ export function buildExpressionSemanticFingerprint(
     : `${input.relationship.stageId ?? ''}|${input.relationship.stageLabel.trim()}|${input.relationship.toneHint.trim()}`
 
   const urgentKey = canonicalJsonStringify({
+    action: input.action ?? 0,
+    bodyCueKey: input.bodyCueKey?.trim() || 'none',
     customSchedule: input.customSchedule === true,
+    customStyle: input.customStyle?.trim() ?? '',
+    cute: input.cute ?? 0,
     duePromises: stabilizedAmbient?.duePromises ?? [],
     lifeRevision: input.lifeRevision ?? 0,
     memoryDigest: input.silent ? [] : canonicalizeStringSet(input.memoryDigest),
+    moodLabel: input.moodLabel?.trim() ?? '',
     moodLevel: input.moodLevel ?? 'default',
     moodRevision: input.moodRevision ?? 0,
     personaRevision: input.personaRevision ?? 0,
@@ -384,6 +509,7 @@ export function buildExpressionSemanticFingerprint(
     proactivity: input.proactivity,
     relationshipStage,
     silent: input.silent,
+    styleLength: input.styleLength ?? 'normal',
     subjectiveInsights: input.silent ? [] : canonicalizeStringSet(input.subjectiveInsights),
   })
 

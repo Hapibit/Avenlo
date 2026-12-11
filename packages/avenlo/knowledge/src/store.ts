@@ -5,7 +5,7 @@
 
 import { createHash } from 'node:crypto'
 import type { BigIntStats, Dirent, Stats } from 'node:fs'
-import { copyFile, lstat, mkdir, readdir, readFile, realpath, rename, stat } from 'node:fs/promises'
+import { copyFile, lstat, mkdir, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises'
 import { basename, dirname, extname, join, relative, sep } from 'node:path'
 import { withFileLock } from '@deepseek-ai/dsh-atomic-write'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
@@ -662,9 +662,15 @@ export class WorkspaceKnowledgeStore {
     try {
       await rename(indexPath, backupPath)
     } catch (error) {
-      if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') return
-      await copyFile(indexPath, backupPath)
+      if ((error as NodeJS.ErrnoException | null)?.code !== 'ENOENT') {
+        await copyFile(indexPath, backupPath)
+        await rm(indexPath, { force: true, maxRetries: 5, retryDelay: 50 })
+      }
     }
+    await Promise.all([
+      rm(`${indexPath}-wal`, { force: true, maxRetries: 5, retryDelay: 50 }),
+      rm(`${indexPath}-shm`, { force: true, maxRetries: 5, retryDelay: 50 }),
+    ])
   }
 
   private async walkDirectory(

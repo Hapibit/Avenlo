@@ -42,7 +42,7 @@ kind: "package-reference"
 
 每个存活的 Agent 都会注册 `avenlo_graph_read`（声明 `planAccess: 'read'`）、`avenlo_graph_read_material`（`planAccess: 'read'`、并发安全，只读读取单个节点的资料文本、工作区附件摘录与关联本地源码片段）、`avenlo_graph_write` 以及 `avenlo_graph_patch`（基于 `src/patch.ts`，单次执行 1–100 步 `add_node` / `update_node` / `remove_node` / `add_edge` / `update_edge` / `remove_edge` / `set_meta` 补丁，保留未改动节点、坐标、附件与扩展字段并在 `remove_node` 时清理悬空边）。工具优先解析会话的显式工作区目录，无工作区的纯学习会话自动回退至 `defaultGlobalGraphDirectory`（`$DSH_HOME/avenlo/graphs` 或 `~/.dsh/avenlo/graphs`，绝不回退到宿主部署的 `workingDirectory.defaultDirectory`）。工具通过 `realpath` 与 `lstat` 校验真实目录边界，限制单文件不超过 2 MiB，接受通过 `parseGraphJson` 校验的 `.graph.json` 或 `.json` 文件。当文件超过 128 KiB 或传入 `summary_only` 时，`avenlo_graph_read` 返回附带全文件精确 `hash` 的结构索引，引导模型使用 `avenlo_graph_patch` 增量修改或用 `avenlo_graph_read_material` 按 `node_id` 查阅详情。
 
-模型可调用 `avenlo_graph_write` 时，系统提示与工具说明引导它将明确新建的图写到 `.avenlo/graphs/<name>.graph.json`。用户要求“改当前图”时，目标来自当前会话投影的 `graph.filePath`；选区只限定修改范围，空选区仍保留同一文件目标，不另建图替代。修改前先读最新内容与 hash，保留未涉及的节点、边、坐标和用户改动；图有未保存改动或缺少绑定路径时先处理草稿或确认目标。工具写入省略坐标时，由 `src/compound-layout.ts`（同步发布于 `@deepseek-ai/dsh-avenlo-graph/compound-layout`，零依赖、浏览器安全的同构复合 DAG 布局引擎，导出 `layoutCompoundGraph` 与 `defaultNodeBox`，支持 `LR`/`TB`/`auto` 方向与 `frame` 分组）自动排版防重叠，显式提供的有限坐标和其他图字段原样保留。磁盘图文件和拥有者界面写入仍要求提供两个坐标。
+`avenlo_graph_write` 与 `avenlo_graph_patch` 工具描述直接承载完整的可编辑图工作台规范（不动态改写 `systemPrompt` 段落，且禁止退回 Mermaid/SVG），引导明确新建的图写到 `.avenlo/graphs/<topic>.graph.json`。用户要求“改当前图”时，目标来自当前会话投影的 `graph.filePath`；选区只限定修改范围，空选区仍保留同一文件目标，不另建图替代。修改前先读最新内容与 hash，保留未涉及的节点、边、坐标和用户改动；图有未保存改动或缺少绑定路径时先处理草稿或确认目标。工具写入省略坐标时，由 `src/compound-layout.ts`（同步发布于 `@deepseek-ai/dsh-avenlo-graph/compound-layout`，零依赖、浏览器安全的同构复合 DAG 布局引擎，导出 `layoutCompoundGraph` 与 `defaultNodeBox`，支持 `LR`/`TB`/`auto` 方向与 `frame` 分组）自动排版防重叠，显式提供的有限坐标和其他图字段原样保留。磁盘图文件和拥有者界面写入仍要求提供两个坐标。
 
 ### 并发校验、选区与 Remote 接口
 
@@ -54,7 +54,7 @@ kind: "package-reference"
 
 `prepareEdit` 为当前图的路径、工作区和磁盘哈希签发临时凭据。图工具从根会话当前回合的实际用户消息解析凭据，核对提交目标和版本。会话替换使凭据失效，磁盘原图变化后需要重新发起编辑。
 
-取消选择时用 `update` 上报空选区并保留图绑定。`clear` 清空整份图与选区投影。绑定的 `graph.workspaceId` 是规范工作目录的 64 位十六进制 SHA-256，校验后以小写随有效 `graph.filePath` 投影。工具目标与绑定路径一致时，读取和写入都要求工作区身份可验证。旧绑定缺少身份或工作区不符时，可重新绑定到当前工作区文件后继续编辑。其他图路径仍在当前工作目录内解析。`complete: true` 人设会在装配后移除本插件追加的系统提示段。工具说明与 required `plugin-state` 上下文仍可进入模型请求。
+取消选择时用 `update` 上报空选区并保留图绑定。`clear` 清空整份图与选区投影。绑定的 `graph.workspaceId` 是规范工作目录的 64 位十六进制 SHA-256，校验后以小写随有效 `graph.filePath` 投影。工具目标与绑定路径一致时，读取和写入都要求工作区身份可验证。旧绑定缺少身份或工作区不符时，可重新绑定到当前工作区文件后继续编辑。其他图路径仍在当前工作目录内解析。由于本插件不追加任何 `systemPrompt` 段落，全部改图规则随工具描述与 required `plugin-state` 上下文交付，即使 `complete: true` 人设也能在激活工具时获得完整规范且不破坏缓存前缀。
 
 -----
 

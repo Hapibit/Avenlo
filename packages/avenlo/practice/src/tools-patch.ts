@@ -34,7 +34,12 @@ export function resolveWorkspaceFileStatus(
   workspaceRoot: string,
   callerCwd: string | undefined,
   rawPath: string,
-): { readonly absPath: string; readonly throughSymlink: boolean } | undefined {
+): {
+  readonly absPath: string
+  readonly lexicalAbsPath: string
+  readonly canonicalRelPath: string
+  readonly throughSymlink: boolean
+} | undefined {
   const rawInspection = inspectWindowsPathPrefix(rawPath)
   if (rawInspection.normalizedPath.length === 0 || rawInspection.isUnsafeDevice || rawInspection.hasNtfsAds) {
     return undefined
@@ -62,21 +67,6 @@ export function resolveWorkspaceFileStatus(
     ? resolve(effectiveCallerCwd)
     : lexicalRoot
 
-  let candidateAbs: string
-  if (isAbsolute(trimmed)) {
-    const abs = resolve(trimmed)
-    if (isInsideLexicalRoot(lexicalRoot, abs)) {
-      candidateAbs = abs
-    } else if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
-      candidateAbs = resolve(lexicalRoot, trimmed.replace(/^\/+/u, ''))
-    } else {
-      return undefined
-    }
-  } else {
-    candidateAbs = resolve(baseDir, trimmed)
-  }
-  if (!isInsideLexicalRoot(lexicalRoot, candidateAbs)) return undefined
-
   let canonicalRoot: string
   try {
     canonicalRoot = canonicalRealpathSync(lexicalRoot)
@@ -85,30 +75,122 @@ export function resolveWorkspaceFileStatus(
   }
 
   let throughSymlink = false
+  let candidateAbs: string
+  let lexicalAbsPath: string
+
+  const resolveDotDotAware = (startDir: string, segments: readonly string[]): string | undefined => {
+    let current = startDir
+    for (const seg of segments) {
+      if (seg.length === 0 || seg === '.') continue
+      if (seg === '..') {
+        try {
+          const stats = lstatSync(current)
+          if (stats.isSymbolicLink()) {
+            throughSymlink = true
+            const real = canonicalRealpathSync(current)
+            if (!isInsideLexicalRoot(canonicalRoot, real)) return undefined
+            current = real
+          }
+        } catch (error: unknown) {
+          const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined
+          if (code !== 'ENOENT' && code !== 'ENOTDIR') return undefined
+        }
+        current = dirname(current)
+        if (!isInsideLexicalRoot(canonicalRoot, current) && !isInsideLexicalRoot(lexicalRoot, current)) {
+          return undefined
+        }
+        continue
+      }
+      current = resolve(current, seg)
+      try {
+        const stats = lstatSync(current)
+        if (stats.isSymbolicLink()) {
+          throughSymlink = true
+          const real = canonicalRealpathSync(current)
+          if (!isInsideLexicalRoot(canonicalRoot, real)) return undefined
+          current = real
+        }
+      } catch (error: unknown) {
+        const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined
+        if (code !== 'ENOENT' && code !== 'ENOTDIR') return undefined
+      }
+    }
+    return current
+  }
+
+  if (isAbsolute(trimmed)) {
+    const abs = resolve(trimmed)
+    if (isInsideLexicalRoot(lexicalRoot, abs)) {
+      lexicalAbsPath = abs
+    } else if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+      lexicalAbsPath = resolve(lexicalRoot, trimmed.replace(/^\/+/u, ''))
+    } else {
+      return undefined
+    }
+    const rawSegs = trimmed.split(/[\\/]+/u)
+    if (rawSegs.includes('..')) {
+      const normalizedRoot = lexicalRoot.replace(/\\/gu, '/').replace(/\/+$/u, '')
+      const normalizedTrimmed = trimmed.replace(/\\/gu, '/')
+      const matchesRootPrefix = process.platform === 'win32'
+        ? normalizedTrimmed.toLowerCase().startsWith(`${normalizedRoot.toLowerCase()}/`)
+        : normalizedTrimmed.startsWith(`${normalizedRoot}/`)
+      const startSegs = matchesRootPrefix
+        ? normalizedTrimmed.slice(normalizedRoot.length + 1).split('/')
+        : trimmed.startsWith('/') && !trimmed.startsWith('//')
+          ? trimmed.replace(/^\/+/u, '').split('/')
+          : undefined
+      if (startSegs === undefined) return undefined
+      const walked = resolveDotDotAware(lexicalRoot, startSegs)
+      if (walked === undefined) return undefined
+      candidateAbs = walked
+    } else {
+      candidateAbs = lexicalAbsPath
+    }
+  } else {
+    lexicalAbsPath = resolve(baseDir, trimmed)
+    const rawSegs = trimmed.split(/[\\/]+/u)
+    if (rawSegs.includes('..')) {
+      const walked = resolveDotDotAware(baseDir, rawSegs)
+      if (walked === undefined) return undefined
+      candidateAbs = walked
+    } else {
+      candidateAbs = lexicalAbsPath
+    }
+  }
+  if (!isInsideLexicalRoot(lexicalRoot, lexicalAbsPath)) return undefined
+  if (!isInsideLexicalRoot(lexicalRoot, candidateAbs) && !isInsideLexicalRoot(canonicalRoot, candidateAbs)) {
+    return undefined
+  }
+
   let cursor = candidateAbs
   let canonicalCandidateAbs: string | undefined
   while (true) {
     try {
       const stats = lstatSync(cursor)
       if (stats.isSymbolicLink()) throughSymlink = true
-      if (!throughSymlink) {
-        const real = canonicalRealpathSync(cursor)
-        if (!isInsideLexicalRoot(canonicalRoot, real)) return undefined
-        if (cursor === candidateAbs) {
-          canonicalCandidateAbs = real
-        }
+      const real = canonicalRealpathSync(cursor)
+      if (!isInsideLexicalRoot(canonicalRoot, real)) return undefined
+      if (canonicalCandidateAbs === undefined) {
+        canonicalCandidateAbs = cursor === candidateAbs
+          ? real
+          : resolve(real, relative(cursor, candidateAbs))
       }
-      if (relative(lexicalRoot, cursor) === '') break
     } catch (error: unknown) {
       const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined
       if (code !== 'ENOENT' && code !== 'ENOTDIR') return undefined
     }
+    if (relative(lexicalRoot, cursor) === '' || relative(canonicalRoot, cursor) === '') break
     const parent = dirname(cursor)
     if (parent === cursor) break
     cursor = parent
   }
 
-  return { absPath: canonicalCandidateAbs ?? candidateAbs, throughSymlink }
+  const finalAbsPath = canonicalCandidateAbs ?? candidateAbs
+  const rawCanonicalRel = relative(canonicalRoot, finalAbsPath).split(sep).join('/')
+  const canonicalRelPath = rawCanonicalRel.length > 0 && !rawCanonicalRel.startsWith('../') && rawCanonicalRel !== '..'
+    ? rawCanonicalRel
+    : relative(lexicalRoot, lexicalAbsPath).split(sep).join('/')
+  return { absPath: finalAbsPath, lexicalAbsPath, canonicalRelPath, throughSymlink }
 }
 
 /**
@@ -270,6 +352,17 @@ function patchMatchesTargetPath(patchPath: string, absPath: string): boolean {
   return normAbs === normPatch || normAbs.endsWith(`/${normPatch}`)
 }
 
+function matchTargetAbsPath(patchPath: string, targetAbsPaths: readonly string[]): string | undefined {
+  for (const absPath of targetAbsPaths) {
+    if (patchMatchesTargetPath(patchPath, absPath)) return absPath
+  }
+  return undefined
+}
+
+function patchMatchesAnyTarget(patchPath: string, targetAbsPaths: readonly string[]): boolean {
+  return matchTargetAbsPath(patchPath, targetAbsPaths) !== undefined
+}
+
 function resolveSiblingPathFromTarget(
   sourceRaw: string,
   targetRaw: string,
@@ -386,11 +479,12 @@ function applyParsedHunks(
 function reconstructPatchContent(
   patchText: string,
   oldContent: string | undefined,
-  absPath: string,
+  targetAbsPaths: readonly string[],
 ): { readonly known: true; readonly oldContent: string | undefined; readonly newContent: string } | { readonly known: false } {
   const lines = patchText.split(/\r?\n/u)
   let inTargetSection = false
   let sectionKind: 'delete' | 'add' | 'update' | undefined
+  let targetSectionKind: 'delete' | 'add' | 'update' | undefined
   let sawTargetSection = false
   const addedLines: string[] = []
   const hunks: ParsedPatchHunk[] = []
@@ -398,6 +492,8 @@ function reconstructPatchContent(
   let moveTarget: string | undefined
   let moveSourceTarget: string | undefined
   let sectionSourceTarget: string | undefined
+  let currentUpdateSource: string | undefined
+  let effectiveOldContent: string | undefined = oldContent
   let renameFromTarget: string | undefined
   let pendingGitSectionReset = false
 
@@ -412,6 +508,7 @@ function reconstructPatchContent(
     inTargetSection = false
     sectionKind = undefined
     sectionSourceTarget = undefined
+    currentUpdateSource = undefined
     renameFromTarget = undefined
   }
 
@@ -444,10 +541,12 @@ function reconstructPatchContent(
     if (line.startsWith('*** Delete File:')) {
       resetSection()
       const target = line.slice('*** Delete File:'.length).trim()
-      inTargetSection = patchMatchesTargetPath(target, absPath)
+      inTargetSection = patchMatchesAnyTarget(target, targetAbsPaths)
       if (inTargetSection) {
+        if (sawTargetSection) return { known: false }
         sawTargetSection = true
         sectionKind = 'delete'
+        targetSectionKind = 'delete'
         sectionSourceTarget = target
       }
       continue
@@ -455,10 +554,12 @@ function reconstructPatchContent(
     if (line.startsWith('*** Add File:')) {
       resetSection()
       const target = line.slice('*** Add File:'.length).trim()
-      inTargetSection = patchMatchesTargetPath(target, absPath)
+      inTargetSection = patchMatchesAnyTarget(target, targetAbsPaths)
       if (inTargetSection) {
+        if (sawTargetSection) return { known: false }
         sawTargetSection = true
         sectionKind = 'add'
+        targetSectionKind = 'add'
         sectionSourceTarget = target
       }
       continue
@@ -467,10 +568,13 @@ function reconstructPatchContent(
       resetSection()
       const prefix = line.startsWith('*** Update File:') ? '*** Update File:' : '*** Rename File:'
       const target = line.slice(prefix.length).trim()
-      inTargetSection = patchMatchesTargetPath(target, absPath)
+      currentUpdateSource = target
+      inTargetSection = patchMatchesAnyTarget(target, targetAbsPaths)
       if (inTargetSection) {
+        if (sawTargetSection) return { known: false }
         sawTargetSection = true
         sectionKind = 'update'
+        targetSectionKind = 'update'
         sectionSourceTarget = target
       }
       continue
@@ -480,8 +584,23 @@ function reconstructPatchContent(
       if (inTargetSection) {
         moveTarget = dest
         moveSourceTarget = sectionSourceTarget
-      } else if (patchMatchesTargetPath(dest, absPath)) {
-        return { known: false }
+      } else {
+        const matchedDestAbs = matchTargetAbsPath(dest, targetAbsPaths)
+        if (matchedDestAbs !== undefined) {
+          if (sawTargetSection || currentUpdateSource === undefined) return { known: false }
+          const srcAbs = resolveSiblingPathFromTarget(currentUpdateSource, dest, matchedDestAbs)
+          if (srcAbs === undefined) return { known: false }
+          try {
+            effectiveOldContent = readFileSync(srcAbs, 'utf8')
+          } catch {
+            return { known: false }
+          }
+          inTargetSection = true
+          sawTargetSection = true
+          sectionKind = 'update'
+          targetSectionKind = 'update'
+          sectionSourceTarget = currentUpdateSource
+        }
       }
       continue
     }
@@ -492,10 +611,12 @@ function reconstructPatchContent(
     }
     if (line.startsWith('rename from ')) {
       renameFromTarget = line.slice('rename from '.length).trim()
-      if (patchMatchesTargetPath(renameFromTarget, absPath)) {
+      if (patchMatchesAnyTarget(renameFromTarget, targetAbsPaths)) {
+        if (sawTargetSection) return { known: false }
         inTargetSection = true
         sawTargetSection = true
         sectionKind = 'update'
+        targetSectionKind = 'update'
         sectionSourceTarget = renameFromTarget
       } else {
         inTargetSection = false
@@ -508,14 +629,17 @@ function reconstructPatchContent(
       if (inTargetSection) {
         moveTarget = dest
         moveSourceTarget = sectionSourceTarget
-      } else if (patchMatchesTargetPath(dest, absPath)) {
-        if (renameFromTarget === undefined) return { known: false }
-        const srcAbs = resolveSiblingPathFromTarget(renameFromTarget, dest, absPath)
-        if (srcAbs === undefined) return { known: false }
-        try {
-          return { known: true, oldContent, newContent: readFileSync(srcAbs, 'utf8') }
-        } catch {
-          return { known: false }
+      } else {
+        const matchedDestAbs = matchTargetAbsPath(dest, targetAbsPaths)
+        if (matchedDestAbs !== undefined) {
+          if (renameFromTarget === undefined) return { known: false }
+          const srcAbs = resolveSiblingPathFromTarget(renameFromTarget, dest, matchedDestAbs)
+          if (srcAbs === undefined) return { known: false }
+          try {
+            return { known: true, oldContent, newContent: readFileSync(srcAbs, 'utf8') }
+          } catch {
+            return { known: false }
+          }
         }
       }
       continue
@@ -523,10 +647,11 @@ function reconstructPatchContent(
     if (line.startsWith('--- ')) {
       const target = line.slice(4).trim()
       pendingGitSectionReset = false
-      if (target !== '/dev/null' && patchMatchesTargetPath(target, absPath)) {
+      if (target !== '/dev/null' && patchMatchesAnyTarget(target, targetAbsPaths)) {
         inTargetSection = true
         sawTargetSection = true
         sectionKind = 'update'
+        targetSectionKind = 'update'
         sectionSourceTarget = target
       } else {
         inTargetSection = false
@@ -539,10 +664,12 @@ function reconstructPatchContent(
       const target = line.slice(4).trim()
       if (target === '/dev/null' && inTargetSection) {
         sectionKind = 'delete'
-      } else if (target !== '/dev/null' && patchMatchesTargetPath(target, absPath)) {
+        targetSectionKind = 'delete'
+      } else if (target !== '/dev/null' && patchMatchesAnyTarget(target, targetAbsPaths)) {
         inTargetSection = true
         sawTargetSection = true
         sectionKind ??= oldContent === undefined ? 'add' : 'update'
+        targetSectionKind = sectionKind
         sectionSourceTarget ??= target
       } else {
         inTargetSection = false
@@ -586,8 +713,8 @@ function reconstructPatchContent(
   }
   closeHunk()
 
-  if (!sawTargetSection) return { known: false }
-  if (sectionKind === 'delete') {
+  if (!sawTargetSection || targetSectionKind === undefined) return { known: false }
+  if (targetSectionKind === 'delete') {
     return { known: true, oldContent, newContent: '' }
   }
   if (
@@ -600,11 +727,11 @@ function reconstructPatchContent(
   ) {
     return { known: true, oldContent, newContent: '' }
   }
-  if (sectionKind === 'add') {
+  if (targetSectionKind === 'add') {
     return { known: true, oldContent, newContent: addedLines.join('\n') }
   }
-  if (oldContent === undefined) return { known: false }
-  const applied = applyParsedHunks(oldContent, hunks)
+  if (effectiveOldContent === undefined) return { known: false }
+  const applied = applyParsedHunks(effectiveOldContent, hunks)
   if (applied === undefined) return { known: false }
   return { known: true, oldContent, newContent: applied }
 }
@@ -622,8 +749,10 @@ export function reconstructCandidateContent(
   toolName: string,
   args: unknown,
   absPath: string,
+  lexicalAbsPath = absPath,
 ): { readonly known: true; readonly oldContent: string | undefined; readonly newContent: string } | { readonly known: false } {
   if (!isPlainRecord(args)) return { known: false }
+  const targetAbsPaths = lexicalAbsPath === absPath ? [absPath] : [absPath, lexicalAbsPath]
   let oldContent: string | undefined
   try {
     if (existsSync(absPath)) {
@@ -655,8 +784,9 @@ export function reconstructCandidateContent(
       ?? args.targetPath
       ?? args.dest
     if (typeof srcRaw !== 'string' || typeof dstRaw !== 'string') return { known: false }
-    if (patchMatchesTargetPath(dstRaw, absPath)) {
-      const srcAbs = resolveSiblingPathFromTarget(srcRaw, dstRaw, absPath)
+    const matchedDstAbs = matchTargetAbsPath(dstRaw, targetAbsPaths)
+    if (matchedDstAbs !== undefined) {
+      const srcAbs = resolveSiblingPathFromTarget(srcRaw, dstRaw, matchedDstAbs)
       if (srcAbs === undefined) return { known: false }
       try {
         return { known: true, oldContent, newContent: readFileSync(srcAbs, 'utf8') }
@@ -664,7 +794,7 @@ export function reconstructCandidateContent(
         return { known: false }
       }
     }
-    if (patchMatchesTargetPath(srcRaw, absPath)) {
+    if (patchMatchesAnyTarget(srcRaw, targetAbsPaths)) {
       if (isCopy) return { known: true, oldContent, newContent: oldContent ?? '' }
       if (!isTestFilePath(srcRaw) || !isTestFilePath(dstRaw)) {
         return { known: true, oldContent, newContent: '' }
@@ -677,7 +807,7 @@ export function reconstructCandidateContent(
   if (normalized === 'apply_patch' || normalized === 'patch') {
     const patchText = args.patch ?? args.diff ?? args.input ?? args.text
     if (typeof patchText !== 'string') return { known: false }
-    return reconstructPatchContent(patchText, oldContent, absPath)
+    return reconstructPatchContent(patchText, oldContent, targetAbsPaths)
   }
 
   if (normalized === 'write' || normalized === 'create_file' || normalized === 'replace_file') {

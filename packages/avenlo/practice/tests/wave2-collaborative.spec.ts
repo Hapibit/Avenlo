@@ -26,6 +26,7 @@ import { defineContentToolFixture, type ToolExecutionResult } from '@deepseek-ai
 import type { PeerId, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import UserQuestions, { type AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
 import * as practice from '../src/index.ts'
+import { resolveWorkspaceFileStatus } from '../src/tools-patch.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -79,7 +80,17 @@ async function createWave2Harness(options: {
   }))
 
   const executed: Array<{ readonly tool: string; readonly args: unknown }> = []
-  for (const toolName of ['write', 'edit', 'bash', 'terminal_send', 'avenlo_graph_write', 'avenlo_graph_patch', 'read']) {
+  for (const toolName of [
+    'write',
+    'edit',
+    'apply_patch',
+    'copy_file',
+    'bash',
+    'terminal_send',
+    'avenlo_graph_write',
+    'avenlo_graph_patch',
+    'read',
+  ]) {
     ctx.tools.register(defineContentToolFixture({
       name: toolName,
       description: `fixture ${toolName}`,
@@ -373,6 +384,127 @@ describe('Wave 2 collaborative practice guard', () => {
     expect(strongerTestOk.isError).toBe(false)
   })
 
+  it('blocks test weakening even when targeting a test file via an in-workspace junction or symlink', async () => {
+    const h = await createWave2Harness()
+    mkdirSync(join(h.workspaceDir, 'tests'), { recursive: true })
+    const specPath = join(h.workspaceDir, 'tests', 'algo.spec.ts')
+    writeFileSync(specPath, [
+      'it("works", () => {',
+      '  expect(1 + 1).toBe(2)',
+      '  expect(2 + 2).toBe(4)',
+      '})',
+    ].join('\n'), 'utf8')
+
+    const junctionPath = join(h.workspaceDir, 'linked-tests')
+    symlinkSync(join(h.workspaceDir, 'tests'), junctionPath, process.platform === 'win32' ? 'junction' : 'dir')
+
+    let hasFileAlias = false
+    try {
+      symlinkSync(specPath, join(h.workspaceDir, 'alias.txt'), 'file')
+      hasFileAlias = true
+    } catch {
+      // File symlinks on Windows may require Developer Mode; junction coverage still runs unconditionally.
+    }
+
+    await h.executeTool(practice.PRACTICE_BOUNDARY_TOOL, {
+      action: 'protect',
+      protectedGlobs: ['src/core/**'],
+      allowGlobs: ['tests/**', 'linked-tests/**', 'alias.txt'],
+    })
+
+    const viaJunction = await h.executeTool('edit', {
+      file_path: 'linked-tests/algo.spec.ts',
+      old_string: 'it("works"',
+      new_string: 'it.skip("works"',
+    })
+    expect(viaJunction.isError).toBe(true)
+    expect(textContent(viaJunction)).toContain('"reason":"test-weakening"')
+
+    const viaJunctionAddPatch = await h.executeTool('apply_patch', {
+      patch: [
+        '*** Begin Patch',
+        '*** Add File: linked-tests/new-bypass.spec.ts',
+        '+it.skip("bypass", () => {})',
+        '*** End Patch',
+      ].join('\n'),
+    })
+    expect(viaJunctionAddPatch.isError).toBe(true)
+    expect(textContent(viaJunctionAddPatch)).toContain('"reason":"test-weakening"')
+
+    writeFileSync(join(h.workspaceDir, 'weak-source.ts'), 'it.skip("copied bypass", () => {})\n', 'utf8')
+    const viaJunctionCopy = await h.executeTool('copy_file', {
+      source: 'weak-source.ts',
+      destination: 'linked-tests/copied-bypass.spec.ts',
+    })
+    expect(viaJunctionCopy.isError).toBe(true)
+    expect(textContent(viaJunctionCopy)).toContain('"reason":"test-weakening"')
+
+    // Non-symlink apply_patch Add File / Delete File / Move to must not lose targetSectionKind on *** End Patch.
+    const directAddWeakPatch = await h.executeTool('apply_patch', {
+      patch: [
+        '*** Begin Patch',
+        '*** Add File: tests/direct-weak.spec.ts',
+        '+it.skip("direct bypass", () => {})',
+        '*** End Patch',
+      ].join('\n'),
+    })
+    expect(directAddWeakPatch.isError).toBe(true)
+    expect(textContent(directAddWeakPatch)).toContain('"reason":"test-weakening"')
+
+    const directAddStrongPatch = await h.executeTool('apply_patch', {
+      patch: [
+        '*** Begin Patch',
+        '*** Add File: tests/direct-strong.spec.ts',
+        '+import { solve } from "../src/core/algo.ts"',
+        '+it("direct valid", () => {',
+        '+  expect(solve(1, 1)).toBe(2)',
+        '+})',
+        '*** End Patch',
+      ].join('\n'),
+    })
+    expect(directAddStrongPatch.isError).toBe(false)
+
+    const directDeletePatch = await h.executeTool('apply_patch', {
+      patch: [
+        '*** Begin Patch',
+        '*** Delete File: tests/algo.spec.ts',
+        '*** End Patch',
+      ].join('\n'),
+    })
+    expect(directDeletePatch.isError).toBe(true)
+    expect(textContent(directDeletePatch)).toContain('"reason":"test-weakening"')
+
+    const directMoveIntoNewTest = await h.executeTool('apply_patch', {
+      patch: [
+        '*** Begin Patch',
+        '*** Update File: weak-source.ts',
+        '*** Move to: tests/moved-weak.spec.ts',
+        '*** End Patch',
+      ].join('\n'),
+    })
+    expect(directMoveIntoNewTest.isError).toBe(true)
+    expect(textContent(directMoveIntoNewTest)).toContain('"reason":"test-weakening"')
+
+    // Symlink segment followed by '..' must still detect symlink traversal before lexical folding.
+    const dotDotViaJunction = resolveWorkspaceFileStatus(
+      h.workspaceDir,
+      undefined,
+      'linked-tests/../tests/algo.spec.ts',
+    )
+    expect(dotDotViaJunction?.throughSymlink).toBe(true)
+    expect(dotDotViaJunction?.canonicalRelPath).toBe('tests/algo.spec.ts')
+
+    if (hasFileAlias) {
+      const viaNonTestAlias = await h.executeTool('edit', {
+        file_path: 'alias.txt',
+        old_string: 'it("works"',
+        new_string: 'it.skip("works"',
+      })
+      expect(viaNonTestAlias.isError).toBe(true)
+      expect(textContent(viaNonTestAlias)).toContain('"reason":"test-weakening"')
+    }
+  })
+
   it('whitelists strict pure test commands and rolls back protected file tampering', async () => {
     expect(practice.isPureTestCommand('vitest run tests/algo.spec.ts')).toBe(true)
     expect(practice.isPureTestCommand('pnpm run test -- tests/algo.spec.ts')).toBe(true)
@@ -477,7 +609,9 @@ describe('Wave 2 collaborative practice guard', () => {
       updatedAt: new Date().toISOString(),
     }, 800, { active: true, expiresAt: Date.now() + 60_000 })
     expect(fitted.truncatedProtectedCount).toBeGreaterThan(0)
-    expect(fitted.turnLease?.active).toBe(true)
+    expect(fitted.turnLease).toEqual({ active: true })
+    expect('updatedAt' in fitted).toBe(false)
+    expect('expiresAt' in (fitted.turnLease ?? {})).toBe(false)
 
     const owner = h.ownerContext('grantAllowPath')
     const protectedState = await owner.avenloPracticeUi.protect(
@@ -543,7 +677,45 @@ describe('Wave 2 collaborative practice guard', () => {
     await ctrl2.grantTurnLease(handle2.agent, 60_000, ['src/core/algo.ts'])
     const assembled = renderContextSnapshot(await ctx2.systemPrompt.assemble({ agent: handle2.agent }))
     expect(assembled).toContain('"truncatedProtectedCount"')
-    expect(assembled).toContain('"turnLease"')
+    expect(assembled).toContain('"turnLease":{"active":true}')
+    expect(assembled).not.toContain('"updatedAt"')
+    expect(assembled).not.toContain('"expiresAt"')
+    // Refreshing lease with a different expiresAt keeps pluginState byte-identical (no runtime-context churn).
+    await ctrl2.grantTurnLease(handle2.agent, 120_000, ['src/core/algo.ts'])
+    const assembledAfterRefresh = renderContextSnapshot(await ctx2.systemPrompt.assemble({ agent: handle2.agent }))
+    expect(assembledAfterRefresh).toBe(assembled)
+
+    // A transient handle.write throw must never poison lastSerialized dedup cache.
+    const ctx3 = new Context()
+    cleanups.push(() => ctx3.fiber.dispose())
+    let writeAttempts = 0
+    let storedValue: unknown
+    ctx3.provide('pluginState', {
+      register: () => ({
+        write: (value: unknown) => {
+          writeAttempts += 1
+          if (writeAttempts === 1) throw new Error('transient pluginState write failure')
+          storedValue = value
+        },
+        read: () => storedValue as never,
+        clear: () => { storedValue = undefined },
+      }),
+    } as never)
+    const states3 = new practice.PracticeStateRegistry(ctx3)
+    cleanups.push(() => states3.dispose())
+    const retryState: practice.PracticeBoundaryState = {
+      sessionId: SessionId('wave2-retry-session'),
+      mode: 'protected-core',
+      protectedGlobs: ['src/core/**'],
+      allowGlobs: [],
+      updatedAt: '2026-12-10T00:00:00.000Z',
+    }
+    await expect(states3.syncProtected(retryState)).rejects.toThrow('transient pluginState write failure')
+    await states3.syncProtected(retryState)
+    expect(writeAttempts).toBe(2)
+    expect(storedValue).toMatchObject({ mode: 'protected-core', protectedGlobs: ['src/core/**'] })
+    await states3.syncProtected({ ...retryState, updatedAt: '2026-12-10T01:00:00.000Z' })
+    expect(writeAttempts).toBe(2)
     expect(ctrl2.isProtectedTargetAllowedByTurnLease(session2Id, 'src/core/algo.ts', join(h.workspaceDir, 'src', 'core', 'algo.ts'))).toBe(true)
     expect(ctrl2.isProtectedTargetAllowedByTurnLease(session2Id, 'src/core/other.ts', join(h.workspaceDir, 'src', 'core', 'other.ts'))).toBe(false)
 
@@ -1225,5 +1397,109 @@ describe('Wave 2 collaborative practice guard', () => {
     if (testWeakCandidate.known) {
       expect(practice.detectTestWeakening(testWeakCandidate.oldContent ?? '', testWeakCandidate.newContent).weakened).toBe(true)
     }
+  })
+
+  it('normalizes CRLF/LF line endings in validateProtectedFileEdit without masking real slot violations or corrupting offsets', async () => {
+    const crlfLines = [
+      '// AVENLO:AI-START imports',
+      'export type Item = string',
+      '// AVENLO:AI-END imports',
+      'export const VERSION = 1',
+      '// AVENLO:HUMAN-START core',
+      'export function run(x: Item): Item {',
+      '  return x',
+      '}',
+      '// AVENLO:HUMAN-END core',
+      'export function helper(n: number): number {',
+      '  // TODO(human): implement helper',
+      '  return n',
+      '}',
+      '',
+    ]
+    const crlfOriginal = crlfLines.join('\r\n')
+
+    // 1. inspectFileSlots retains accurate raw CRLF offsets and rawSlice.
+    const inspected = practice.inspectFileSlots(crlfOriginal, { multiStatementTodo: true })
+    expect(inspected.aiSlots).toHaveLength(1)
+    expect(inspected.humanSlots).toHaveLength(2)
+    for (const slot of [...inspected.aiSlots, ...inspected.humanSlots]) {
+      expect(slot.rawSlice).toBe(crlfOriginal.slice(slot.startOffset, slot.endOffset))
+      expect(slot.rawSlice).toContain('\r\n')
+    }
+
+    // 2. Whole-file LF edit targeting only AVENLO:AI-START..END passes against CRLF file.
+    const lfValidAiEdit = crlfLines
+      .join('\n')
+      .replace('export type Item = string', 'export type Item = string | number')
+    expect(practice.validateProtectedFileEdit(crlfOriginal, lfValidAiEdit, {
+      allowScaffold: true,
+      filePath: 'src/core/algo.ts',
+    }).valid).toBe(true)
+
+    // 3. Reverse LF -> CRLF edit targeting only AVENLO:AI-START..END also passes.
+    const lfOriginal = crlfLines.join('\n')
+    const crlfValidAiEdit = lfOriginal
+      .replace('export type Item = string', 'export type Item = string | number')
+      .replace(/\n/gu, '\r\n')
+    expect(practice.validateProtectedFileEdit(lfOriginal, crlfValidAiEdit, {
+      allowScaffold: true,
+      filePath: 'src/core/algo.ts',
+    }).valid).toBe(true)
+
+    // 4. CRLF -> LF conversion does not mask real human-slot, TODO(human), or outside-AI edits.
+    const lfTamperedHumanSlot = crlfLines
+      .join('\n')
+      .replace('  return x', '  return x.trim()')
+    expect(practice.validateProtectedFileEdit(crlfOriginal, lfTamperedHumanSlot, {
+      allowScaffold: true,
+      filePath: 'src/core/algo.ts',
+    })).toMatchObject({ valid: false, reason: 'human-slot-modified' })
+
+    const lfTamperedTodo = crlfLines
+      .join('\n')
+      .replace('  return n', '  return n + 1')
+    expect(practice.validateProtectedFileEdit(crlfOriginal, lfTamperedTodo, {
+      allowScaffold: true,
+      filePath: 'src/core/algo.ts',
+    })).toMatchObject({ valid: false, reason: 'human-slot-modified' })
+
+    const lfTamperedOutsideAi = crlfLines
+      .join('\n')
+      .replace('export const VERSION = 1', 'export const VERSION = 2')
+    expect(practice.validateProtectedFileEdit(crlfOriginal, lfTamperedOutsideAi, {
+      allowScaffold: true,
+      filePath: 'src/core/algo.ts',
+    })).toMatchObject({ valid: false, reason: 'outside-ai-slot-modified' })
+
+    // 5. End-to-end tool guard check: `write` with LF content on a protected CRLF file.
+    const h = await createWave2Harness({ realDiskWrite: true })
+    mkdirSync(join(h.workspaceDir, 'src', 'core'), { recursive: true })
+    writeFileSync(join(h.workspaceDir, 'src', 'core', 'crlf-target.ts'), crlfOriginal, 'utf8')
+    await h.executeTool(practice.PRACTICE_BOUNDARY_TOOL, {
+      action: 'protect',
+      protectedGlobs: ['src/core/**'],
+    })
+
+    const writeValidAi = await h.executeTool('write', {
+      file_path: 'src/core/crlf-target.ts',
+      content: lfValidAiEdit,
+    })
+    expect(writeValidAi.isError).toBe(false)
+
+    writeFileSync(join(h.workspaceDir, 'src', 'core', 'crlf-target.ts'), crlfOriginal, 'utf8')
+    const writeBlockedHuman = await h.executeTool('write', {
+      file_path: 'src/core/crlf-target.ts',
+      content: lfTamperedHumanSlot,
+    })
+    expect(writeBlockedHuman.isError).toBe(true)
+    expect(textContent(writeBlockedHuman)).toContain('"reason":"human-slot-modified"')
+
+    const writeBlockedOutside = await h.executeTool('write', {
+      file_path: 'src/core/crlf-target.ts',
+      content: lfTamperedOutsideAi,
+    })
+    expect(writeBlockedOutside.isError).toBe(true)
+    expect(textContent(writeBlockedOutside)).toContain('"reason":"scaffold-violation"')
+    expect(textContent(writeBlockedOutside)).toContain('AI edits to an existing protected file are only allowed inside AVENLO:AI-START..END slots.')
   })
 })

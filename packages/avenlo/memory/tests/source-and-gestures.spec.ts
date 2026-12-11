@@ -27,16 +27,23 @@ afterEach(async () => {
   for (const dispose of disposers.splice(0).reverse()) await dispose()
   vi.unstubAllEnvs()
 })
-async function fixture(initialUser = true, seedDraft = false) {
+async function fixture(initialUser = true, seedDraft = false, seedStore?: (store: MemoryStore) => Promise<void>) {
   const directory = await mkdtemp(join(tmpdir(), 'avenlo-source-gesture-'))
   disposers.push(async () => {
     if (!resolve(directory).startsWith(resolve(tmpdir()) + sep + 'avenlo-source-gesture-')) throw new Error('unexpected cleanup path')
     await rm(directory, { recursive: true, force: true })
   })
   vi.stubEnv('DSH_HOME', directory)
-  if (seedDraft) {
+  if (seedDraft || seedStore !== undefined) {
     const seed = await MemoryStore.open(join(directory, 'avenlo', 'memory'))
-    await seed.propose({ category: 'user_fact', text: '原会话留下的待批内容', source: { sessionId: SessionId('historical'), seqs: [1], detail: '合成的历史用户事件', nature: 'reported' } })
+    if (seedDraft) {
+      await seed.propose({
+        category: 'user_fact',
+        text: '原会话留下的待批内容',
+        source: { sessionId: SessionId('historical'), seqs: [1], detail: '合成的历史用户事件', nature: 'reported' },
+      })
+    }
+    if (seedStore !== undefined) await seedStore(seed)
   }
   const ctx = new Context()
   disposers.push(() => ctx.fiber.dispose())
@@ -218,6 +225,44 @@ it('routes forget and shared-note tools through the real question service instea
   expect((await h.call('avenlo_memory_forget', { ids: [draft.id] })).isError).toBe(true)
   expect((await h.call('avenlo_recent_note', { ...recent, text: '部署重验完成' })).isError).toBe(true)
   expect((await h.reopen()).get(draft.id)).toBeDefined()
+})
+
+it('allows avenlo_memory_forget to forget needs_reverify records instead of rejecting them', async () => {
+  let childId: MemoryId | undefined
+  const h = await fixture(true, false, async (seed) => {
+    const sig = new AbortController().signal
+    const sid = SessionId('historical')
+    const view = { sessionId: sid }
+    const parentGood = (await seed.remember({
+      category: 'user_fact',
+      text: '稳定前置规范：接口必须保留追踪字段',
+      scope: { kind: 'global' },
+      source: { sessionId: sid, seqs: [1], detail: '规范依据', nature: 'reported' },
+    }, view, sig)).record
+    const parentBad = (await seed.remember({
+      category: 'user_fact',
+      text: '临时前置假设：网关超时固定五秒',
+      scope: { kind: 'global' },
+      source: { sessionId: sid, seqs: [2], detail: '临时假设', nature: 'reported' },
+    }, view, sig)).record
+    if (parentGood === undefined || parentBad === undefined) throw new Error('failed to seed parents')
+    const child = (await seed.remember({
+      category: 'user_fact',
+      text: '综合派生结论：网关日志记录追踪字段',
+      scope: { kind: 'global' },
+      derivedFrom: [parentGood.id, parentBad.id],
+      source: { sessionId: sid, seqs: [3], detail: '派生结论', nature: 'reported' },
+    }, view, sig)).record
+    if (child === undefined) throw new Error('failed to seed child')
+    childId = child.id
+    await seed.rollbackCausalClosure(parentBad.id, view, sig)
+  })
+  if (childId === undefined) throw new Error('missing seeded childId')
+  expect((await h.reopen()).getForgettable(childId)?.status).toBe('needs_reverify')
+  h.setChoice('确认忘记')
+  const forgotten = await h.call('avenlo_memory_forget', { ids: [childId] })
+  expect(forgotten.isError).toBe(false)
+  expect((await h.reopen()).getForgettable(childId)).toBeUndefined()
 })
 
 it('lets the human memory book create, correct, scope and forget through its original Host without model requests', async () => {

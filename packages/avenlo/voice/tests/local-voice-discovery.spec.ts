@@ -269,16 +269,18 @@ describe('local speech server loopback auto-discovery', () => {
       label: 'Speaches / Faster-Whisper',
       reason: 'Timed out after 40ms',
     })
-    expect(result.outcomes[1]).toMatchObject({
+    const secondOutcome = result.outcomes[1]
+    expect(secondOutcome).toMatchObject({
       status: 'unreachable',
       baseUrl: 'http://127.0.0.1:8880/v1',
-      reason: expect.stringMatching(/exceeded 256 bytes/u),
     })
-    expect(result.outcomes[2]).toMatchObject({
+    expect(secondOutcome?.status === 'unreachable' ? secondOutcome.reason : '').toMatch(/exceeded 256 bytes/u)
+    const thirdOutcome = result.outcomes[2]
+    expect(thirdOutcome).toMatchObject({
       status: 'unreachable',
       baseUrl: 'http://127.0.0.1:8080/v1',
-      reason: expect.stringMatching(/exceeded 256 bytes/u),
     })
+    expect(thirdOutcome?.status === 'unreachable' ? thirdOutcome.reason : '').toMatch(/exceeded 256 bytes/u)
     expect(result.candidates).toEqual([
       {
         baseUrl: 'http://127.0.0.1:5050/v1',

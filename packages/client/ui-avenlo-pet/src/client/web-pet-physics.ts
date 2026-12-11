@@ -142,7 +142,7 @@ export function toWebPhysicsParams(physics: PetPhysics = DEFAULT_WEB_PHYSICS): W
     gravity: Number.isFinite(physics.gravity) && physics.gravity >= 0 ? physics.gravity : DEFAULT_WEB_PHYSICS.gravity,
     restitution: Number.isFinite(physics.elasticity) ? Math.max(0, Math.min(0.98, physics.elasticity)) : DEFAULT_WEB_PHYSICS.elasticity,
     groundFriction: Number.isFinite(physics.friction) && physics.friction >= 0 ? physics.friction : DEFAULT_WEB_PHYSICS.friction,
-    ceilingBounce: physics.topBounce !== false,
+    ceilingBounce:  physics.topBounce,
     throwPower: Number.isFinite(physics.force) && physics.force >= 0 ? physics.force : DEFAULT_WEB_PHYSICS.force,
   }
 }

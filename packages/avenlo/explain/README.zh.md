@@ -46,7 +46,7 @@ kind: "package-reference"
 
 #### 模型看到什么
 
-根 Agent 获得接收 `title`、可选 `summary`、`html` 与可选 `preferredHeight` 的 `avenlo_explain_widget` 工具 schema，以及在挂载 `ctx.ptcRuntime` 时接收 `code` 与可选 `purpose` 的 `avenlo_readonly_ptc` schema。只要 `assembly.tools` 中存在 `avenlo_explain_widget`，`src/index.ts` 中的 `system-prompt/assemble` 钩子就会注入 `'avenlo:inline-explanations'` 段落（`interpolate: false`，排在 `'avenlo:editable-graphs'` 或 `'avenlo:voice-spoken'` 之前），引导多变量交互演示使用纯离线内联 HTML、`--avenlo-explain-*` 主题变量与 `window.avenloExplain` / `window.avenloMath`。微件调用成功后返回单行确认，只读 PTC 返回按 UTF-8 截断的文本输出。
+根 Agent 获得接收 `title`、可选 `summary`、`html` 与可选 `preferredHeight` 的 `avenlo_explain_widget` 工具 schema，以及在挂载 `ctx.ptcRuntime` 时接收 `code` 与可选 `purpose` 的 `avenlo_readonly_ptc` schema。完整的交互微件约束（纯离线内联 HTML、`--avenlo-explain-*` 主题变量、禁 `100vh` 滚动陷阱、禁强塞测验与重复底栏按钮、`window.avenloExplain` / `window.avenloMath`）直接收敛在 `avenlo_explain_widget` 工具描述中，不再动态改写 `systemPrompt` 段落。微件调用成功后返回单行确认，只读 PTC 返回按 UTF-8 截断的文本输出。
 
 #### Token 影响
 
@@ -54,7 +54,7 @@ kind: "package-reference"
 
 #### KV Cache 影响
 
-`src/index.ts` 通过 `system-prompt/assemble` 钩子仅在 `assembly.tools` 含 `avenlo_explain_widget` 时按条件注入常量文本段落 `'avenlo:inline-explanations'`（`interpolate: false`）。由于该段落内容跨轮恒定且不改写历史消息，工具挂载后的请求前缀在跨步与压缩前后均保持稳定。
+由于完整微件规则随 `avenlo_explain_widget` 工具 schema 交付且不再挂载 `system-prompt/assemble` 钩子，会话中途经 `avenlo_tools_search` 激活微件时 `systemPrompt` 段落保持字节级不变，跨步与压缩前后均不击穿首轮 KV-Cache 前缀。
 
 ## 已知限制与延期工作
 

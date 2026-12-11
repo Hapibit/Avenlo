@@ -59,7 +59,7 @@ kind: "package-reference"
 
 #### 模型看到什么
 
-处于 `mode === 'free'` 时，`avenlo-practice` 不会在 `<current_plugin_state>` 中产生任何条目。处于 `mode === 'protected-core'` 时，逻辑模型在 `runtime-context` 的 `<current_plugin_state>` 中读取 `{ mode: 'protected-core', updatedAt, protectedGlobs, allowGlobs, note?, scaffolding?, guidance }`（其中 `scaffolding` 随实践测试运行实时更新）；被拦截的写入调用会返回包含命中路径、命中规则与替代协作建议的明确反馈。
+处于 `mode === 'free'` 时，`avenlo-practice` 不会在 `<current_plugin_state>` 中产生任何条目。处于 `mode === 'protected-core'` 时，逻辑模型在 `runtime-context` 的 `<current_plugin_state>` 中读取 `{ mode: 'protected-core', protectedGlobs, allowGlobs, turnLease?, note?, scaffolding?, guidance }`（省略易变时间戳以保持 `runtime-context` 缓存稳定，其中 `scaffolding` 随实践测试运行实时更新）；被拦截的写入调用会返回包含命中路径、命中规则与替代协作建议的明确反馈。
 
 #### Token 影响
 

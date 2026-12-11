@@ -1480,7 +1480,7 @@ function normalizeBriefingKey(text: string): string {
   return text.normalize('NFKC').toLocaleLowerCase().replaceAll(/[\p{P}\p{S}\s]+/gu, '')
 }
 
-async function readDailyBriefingFromRemotes(
+export async function readDailyBriefingFromRemotes(
   ctx: Context,
   sessionId: string | undefined,
   signal: AbortSignal,
@@ -1498,15 +1498,20 @@ async function readDailyBriefingFromRemotes(
     }
   }
 
-  const out: CompanionDailyBriefingItem[] = []
-  const seen = new Set<string>()
+  const byKey = new Map<string, CompanionDailyBriefingItem>()
   const nowMs = Date.now()
   const today = localCalendarDay()
   const pushUnique = (item: CompanionDailyBriefingItem): void => {
     const key = normalizeBriefingKey(item.text)
-    if (!key || seen.has(key) || out.length >= 6) return
-    seen.add(key)
-    out.push(item)
+    if (!key) return
+    const existing = byKey.get(key)
+    if (
+      existing === undefined
+      || item.priority > existing.priority
+      || (item.priority === existing.priority && item.id.localeCompare(existing.id) < 0)
+    ) {
+      byKey.set(key, item)
+    }
   }
 
   const todos = personalTodoActions(ctx)
@@ -1522,8 +1527,18 @@ async function readDailyBriefingFromRemotes(
             ? 'overdue'
             : dueAt - nowMs <= 2 * 60 * 60_000
               ? 'due-soon'
-              : 'time-window'
-        const priority = triggerCue === 'overdue' ? 103 : triggerCue === 'due-soon' ? 88 : triggerCue === 'time-window' ? 68 : 33
+              : dueAt - nowMs <= 24 * 60 * 60_000
+                ? 'time-window'
+                : 'idle-gentle'
+        const priority = triggerCue === 'overdue'
+          ? 103
+          : triggerCue === 'due-soon'
+            ? 88
+            : triggerCue === 'time-window'
+              ? 68
+              : dueAt === undefined
+                ? 33
+                : 43
         pushUnique({
           id: `todo:${todo.id}`,
           source: 'pet-todo',
@@ -1587,7 +1602,9 @@ async function readDailyBriefingFromRemotes(
     // Ignore optional memory digest fallback failures.
   }
 
-  return out.sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id))
+  return [...byKey.values()]
+    .sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id))
+    .slice(0, 6)
 }
 
 function isMemoryRecordLike(value: unknown): value is MemoryRecord {

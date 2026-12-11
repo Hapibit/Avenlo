@@ -12,14 +12,20 @@ import { CompanionLifeScheduler } from '../src/life-scheduler.ts'
 import { computeRelationshipSummary } from '../src/relationship.ts'
 import { CompanionStore } from '../src/store.ts'
 
+function toAbortError(signal: AbortSignal | undefined): Error {
+  const reason: unknown = signal?.reason
+  if (reason instanceof Error) return reason
+  return new Error(typeof reason === 'string' && reason.length > 0 ? reason : 'aborted')
+}
+
 class SlowAbortableAdapter extends LlmAdapter {
   override async *stream(request: GenerateOptions): AsyncIterable<StreamChunk> {
     await new Promise<void>((resolve, reject) => {
       if (request.signal?.aborted) {
-        reject(request.signal.reason ?? new Error('aborted'))
+        reject(toAbortError(request.signal))
         return
       }
-      const onAbort = () => { reject(request.signal?.reason ?? new Error('aborted')) }
+      const onAbort = () => { reject(toAbortError(request.signal)) }
       request.signal?.addEventListener('abort', onAbort, { once: true })
       const timer = setTimeout(() => {
         request.signal?.removeEventListener('abort', onAbort)

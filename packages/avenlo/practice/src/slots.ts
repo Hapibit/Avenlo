@@ -658,6 +658,10 @@ export function inspectFileSlots(
   }
 }
 
+function normalizeLineEndings(text: string): string {
+  return text.replace(/\r\n/gu, '\n')
+}
+
 function replaceRangesWithTokens(content: string, ranges: readonly FileSlotRegion[], prefix: string): string {
   if (ranges.length === 0) return content
   const sorted = [...ranges].sort((a, b) => a.startOffset - b.startOffset)
@@ -1097,7 +1101,12 @@ export function validateProtectedFileEdit(
   for (let i = 0; i < prevSlots.humanSlots.length; i += 1) {
     const before = prevSlots.humanSlots[i]
     const after = nextSlots.humanSlots[i]
-    if (before === undefined || after === undefined || before.id !== after.id || before.rawSlice !== after.rawSlice) {
+    if (
+      before === undefined
+      || after === undefined
+      || before.id !== after.id
+      || normalizeLineEndings(before.rawSlice) !== normalizeLineEndings(after.rawSlice)
+    ) {
       return {
         valid: false,
         reason: 'human-slot-modified',
@@ -1109,7 +1118,7 @@ export function validateProtectedFileEdit(
 
   const prevOutsideAi = replaceRangesWithTokens(oldContent, prevSlots.aiSlots, 'AI')
   const nextOutsideAi = replaceRangesWithTokens(newContent, nextSlots.aiSlots, 'AI')
-  if (prevOutsideAi !== nextOutsideAi) {
+  if (normalizeLineEndings(prevOutsideAi) !== normalizeLineEndings(nextOutsideAi)) {
     return {
       valid: false,
       reason: 'outside-ai-slot-modified',

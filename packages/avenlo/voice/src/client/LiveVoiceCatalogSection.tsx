@@ -112,6 +112,7 @@ function CustomVoiceCard(props: {
 
   const commitRename = (): void => {
     if (!editingRef.current) return
+    composingRef.current = false
     editingRef.current = false
     setEditing(false)
     props.onRenameCommit()
@@ -204,8 +205,7 @@ function CustomVoiceCard(props: {
               event.nativeEvent.isComposing
               || composingRef.current
               || event.key === 'Process'
-              // oxlint-disable-next-line typescript/no-deprecated -- IME 229 covers engines without isComposing.
-              || event.keyCode === 229
+              || Reflect.get(event.nativeEvent, 'keyCode') === 229
             ) {
               return
             }
@@ -214,6 +214,7 @@ function CustomVoiceCard(props: {
               commitRename()
             } else if (event.key === 'Escape') {
               event.preventDefault()
+              composingRef.current = false
               editingRef.current = false
               setEditing(false)
               props.onRenameChange(initialNameRef.current)

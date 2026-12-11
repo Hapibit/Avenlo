@@ -297,17 +297,21 @@ flowchart LR
   pkg_avenlo_pet["avenlo-pet"]
   svc_avenloPetUi["ctx.avenloPetUi<br/>Avenlo pet UI remote"]
   pkg_avenlo_companion["avenlo-companion"]
-  svc_avenloCompanion["ctx.avenloCompanion<br/>Avenlo companion state service"]
-  pkg_avenlo_voice["avenlo-voice"]
+  svc_avenloAttentionGate["ctx.avenloAttentionGate<br/>Avenlo dual-channel attention gate"]
+  pkg_avenlo_practice["avenlo-practice"]
   svc_avenloCompanionUi["ctx.avenloCompanionUi<br/>Avenlo companion UI remote"]
   pkg_avenlo_knowledge["avenlo-knowledge"]
   svc_avenloKnowledgeUi["ctx.avenloKnowledgeUi<br/>Avenlo knowledge UI remote"]
   pkg_avenlo_memory["avenlo-memory"]
+  svc_avenloMemoryConsolidate["ctx.avenloMemoryConsolidate<br/>Avenlo memory consolidation service"]
+  pkg_avenlo_voice["avenlo-voice"]
+  svc_avenloMemoryDigest["ctx.avenloMemoryDigest<br/>Avenlo memory digest service"]
+  pkg_client_ui_avenlo_memory["client-ui-avenlo-memory"]
   svc_avenloMemoryUi["ctx.avenloMemoryUi<br/>Avenlo memory UI remote"]
   pkg_avenlo_observation["avenlo-observation"]
+  svc_avenloDesktopPulse["ctx.avenloDesktopPulse<br/>Avenlo ambient desktop pulse"]
   svc_avenloObservationBackend["ctx.avenloObservationBackend<br/>Avenlo desktop observation backend"]
   svc_avenloObservationUi["ctx.avenloObservationUi<br/>Avenlo observation UI remote"]
-  pkg_avenlo_practice["avenlo-practice"]
   svc_avenloPracticeUi["ctx.avenloPracticeUi<br/>Avenlo practice UI remote"]
   pkg_plugin_state["plugin-state"]
   svc_pluginState["ctx.pluginState<br/>Plugin state domains"]
@@ -332,10 +336,13 @@ flowchart LR
   pkg_attachment --> svc_attachments
   pkg_attachment_local --> svc_attachments
   pkg_authorization --> svc_authorization
-  pkg_avenlo_companion --> svc_avenloCompanion
+  pkg_avenlo_companion --> svc_avenloAttentionGate
   pkg_avenlo_companion --> svc_avenloCompanionUi
   pkg_avenlo_knowledge --> svc_avenloKnowledgeUi
+  pkg_avenlo_memory --> svc_avenloMemoryConsolidate
+  pkg_avenlo_memory --> svc_avenloMemoryDigest
   pkg_avenlo_memory --> svc_avenloMemoryUi
+  pkg_avenlo_observation --> svc_avenloDesktopPulse
   pkg_avenlo_observation --> svc_avenloObservationBackend
   pkg_avenlo_observation --> svc_avenloObservationUi
   pkg_avenlo_pet --> svc_avenloPetUi
@@ -494,8 +501,17 @@ flowchart LR
   svc_attachments --> pkg_llm_pi_ai
   svc_attachments --> pkg_tool_fs
   svc_authorization --> pkg_llm_pi_ai
-  svc_avenloCompanion --> pkg_avenlo_pet
-  svc_avenloCompanion --> pkg_avenlo_voice
+  svc_avenloAttentionGate --> pkg_avenlo_pet
+  svc_avenloAttentionGate --> pkg_avenlo_practice
+  svc_avenloDesktopPulse --> pkg_avenlo_companion
+  svc_avenloDesktopPulse --> pkg_avenlo_pet
+  svc_avenloDesktopPulse --> pkg_avenlo_voice
+  svc_avenloMemoryConsolidate --> pkg_avenlo_companion
+  svc_avenloMemoryConsolidate --> pkg_avenlo_pet
+  svc_avenloMemoryConsolidate --> pkg_avenlo_voice
+  svc_avenloMemoryDigest --> pkg_avenlo_companion
+  svc_avenloMemoryDigest --> pkg_avenlo_pet
+  svc_avenloMemoryDigest --> pkg_client_ui_avenlo_memory
   svc_avenloObservationBackend --> pkg_avenlo_observation
   svc_browserUse --> pkg_experimental_browser_use_chrome_devtools_mcp
   svc_browserUse --> pkg_experimental_browser_use_playwright_mcp
@@ -747,10 +763,13 @@ flowchart LR
 | `ctx.dynamicCordisRunner` | `core` | [`cordis-host-runner`](../packages/extensions/cordis-host-runner) | - | [`tool-cordis`](../packages/extensions/tool-cordis) | - | Owns the in-memory definition registry, the vm sandbox for host halves, and the request-run round trip; browser pages reach the same service over the wire through its remote namespace. |
 | `ctx.cordisInspect` | `core` | [`cordis-host-runner`](../packages/extensions/cordis-host-runner) | - | [`tool-cordis`](../packages/extensions/tool-cordis) | - | Registers host inspect providers, mirrors the client provider manifest, and routes client queries through the dynamic Cordis transport. |
 | `ctx.avenloPetUi` | `core` | [`avenlo-pet`](../packages/avenlo/pet) | - | - | - | Host UI service for pet configuration, appearance, playback, personal todos, and original-Session actions; the package README owns the contract. |
-| `ctx.avenloCompanion` | `core` | [`avenlo-companion`](../packages/avenlo/companion) | - | [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-voice`](../packages/avenlo/voice) | - | Host service for in-process companion snapshots, silence, and proactivity. Accepts verified Pet actions for the active root Session when simulated mood and body are enabled. |
+| `ctx.avenloAttentionGate` | `core` | [`avenlo-companion`](../packages/avenlo/companion) | - | [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-practice`](../packages/avenlo/practice) | - | Dual-channel attention gate isolating low-priority ambient companionship notices from structured escalation alerts under global silence and cooldown budgets. |
 | `ctx.avenloCompanionUi` | `core` | [`avenlo-companion`](../packages/avenlo/companion) | - | - | - | Host UI service for persona, simulated mood and body, growth, lifestyle, and original-Session generation; the package README owns the contract. |
 | `ctx.avenloKnowledgeUi` | `core` | [`avenlo-knowledge`](../packages/avenlo/knowledge) | - | - | - | Host UI service for workspace-folder knowledge base status and manual incremental synchronization; the package README owns the contract. |
+| `ctx.avenloMemoryConsolidate` | `core` | [`avenlo-memory`](../packages/avenlo/memory) | - | [`avenlo-companion`](../packages/avenlo/companion), [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-voice`](../packages/avenlo/voice) | - | Host memory consolidation and ephemeral cue recording service supporting post-turn cue precipitation and Dream consolidation. |
+| `ctx.avenloMemoryDigest` | `core` | [`avenlo-memory`](../packages/avenlo/memory) | - | [`avenlo-companion`](../packages/avenlo/companion), [`avenlo-pet`](../packages/avenlo/pet), [`client-ui-avenlo-memory`](../packages/client/ui-avenlo-memory) | - | Read-only Host memory digest and topic summary service consumed by companion generation, pet proactive briefings, and memory UI. |
 | `ctx.avenloMemoryUi` | `core` | [`avenlo-memory`](../packages/avenlo/memory) | - | - | - | Host UI service for the human memory book, review, scope filters, ledger verification, and corrections; the package README owns the contract. |
+| `ctx.avenloDesktopPulse` | `core` | [`avenlo-observation`](../packages/avenlo/observation) | - | [`avenlo-companion`](../packages/avenlo/companion), [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-voice`](../packages/avenlo/voice) | - | Privacy-filtered L0 foreground rhythm sensor providing sanitized activity category and focus duration without retaining raw private window titles. |
 | `ctx.avenloObservationBackend` | `seam` | [`avenlo-observation`](../packages/avenlo/observation) | - | [`avenlo-observation`](../packages/avenlo/observation) | - | Optional Host capability seam for read-only desktop window/screen inspection and Tier 2 input execution; defaults to the built-in local inspector when unmounted. |
 | `ctx.avenloObservationUi` | `core` | [`avenlo-observation`](../packages/avenlo/observation) | - | - | - | Host UI service for per-session computer observation and control privacy indicators and instant revocation; the package README owns the contract. |
 | `ctx.avenloPracticeUi` | `core` | [`avenlo-practice`](../packages/avenlo/practice) | - | - | - | Owner-only Host UI service that streams the open root Session practice boundary and confirms release of the visible version through the Practice controller. |

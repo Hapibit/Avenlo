@@ -380,7 +380,6 @@ function resolveFrameHierarchy(nodes: readonly GraphNodeRecord[]): FrameHierarch
 
 function escapeXml(raw: string): string {
   // Strip XML 1.0 illegal control characters before escaping markup metacharacters.
-  // eslint-disable-next-line no-control-regex
   const xmlSafe = raw.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/gu, '')
   return xmlSafe
     .replaceAll('&', '&amp;')
@@ -391,7 +390,6 @@ function escapeXml(raw: string): string {
 }
 
 function escapeMermaidChars(raw: string): string {
-  // eslint-disable-next-line no-control-regex
   const clean = raw.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/gu, '')
   return clean.replace(/[&"<>[\](){}|\\]/gu, ch => MERMAID_ESCAPE_MAP[ch] ?? ch)
 }
@@ -424,7 +422,7 @@ function wrapSvgLines(raw: string, maxUnits: number, maxLines: number): string[]
       if (lines.length >= maxLines) break
       continue
     }
-    const weight = /[\u2E80-\u9FFF\u3000-\u303F\uFF00-\uFFEF]/u.test(ch) ? 1.8 : 1
+    const weight = /[\u2E80-\u9FFF\uFF00-\uFFEF]/u.test(ch) ? 1.8 : 1
     if (units + weight > maxUnits && current !== '') {
       if (lines.length + 1 >= maxLines) {
         const glyphs = Array.from(current)
@@ -906,7 +904,7 @@ export function exportGraphToSvg(
       : (() => {
         const display = wrapSvgLines(cleanEdgeName, 24, 1)[0] ?? cleanEdgeName
         const approxUnits = Array.from(display).reduce(
-          (sum, ch) => sum + (/[\u2E80-\u9FFF\u3000-\u303F\uFF00-\uFFEF]/u.test(ch) ? 1.8 : 1),
+          (sum, ch) => sum + (/[\u2E80-\u9FFF\uFF00-\uFFEF]/u.test(ch) ? 1.8 : 1),
           0,
         )
         const pillW = Math.max(44, Math.min(200, Math.ceil(approxUnits * 7.2 + 20)))
@@ -1001,7 +999,6 @@ export function buildGraphExportFilename(title: string | undefined, format: Grap
   // Strip known graph/export suffixes so repeated exports do not stack extensions.
   stem = stem.replace(/(?:\.graph\.json|\.json|\.md|\.mmd|\.svg)+$/iu, '')
   // Strip ASCII control characters and Windows-illegal filename characters.
-  // eslint-disable-next-line no-control-regex
   stem = stem.replace(/[\u0000-\u001F\u007F<>:"/\\|?*]+/gu, '-')
   // Collapse whitespace around dashes and repeated dashes.
   stem = stem.replace(/\s+/gu, ' ').replace(/\s*-\s*/gu, '-').replace(/-{2,}/gu, '-')

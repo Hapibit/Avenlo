@@ -56,7 +56,6 @@ export function truncateCodepoints(text: string, maxCodepoints: number): string 
 function snapshotToJson(snapshot: PracticePluginStateSnapshot): DomainJsonValue {
   return {
     mode: snapshot.mode,
-    updatedAt: snapshot.updatedAt,
     protectedGlobs: [...snapshot.protectedGlobs],
     allowGlobs: [...snapshot.allowGlobs],
     ...(snapshot.truncatedAllowCount === undefined
@@ -67,7 +66,7 @@ function snapshotToJson(snapshot: PracticePluginStateSnapshot): DomainJsonValue 
       : { truncatedProtectedCount: snapshot.truncatedProtectedCount }),
     ...(snapshot.turnLease === undefined
       ? {}
-      : { turnLease: { active: snapshot.turnLease.active, expiresAt: snapshot.turnLease.expiresAt } }),
+      : { turnLease: { active: true } }),
     ...(snapshot.note === undefined ? {} : { note: snapshot.note }),
     ...(snapshot.scaffolding === undefined ? {} : {
       scaffolding: {
@@ -106,11 +105,10 @@ export function fitPracticeSnapshot(
   sessionId: SessionId,
   state: PracticeBoundaryState,
   maxBytes: number = PRACTICE_MAX_BYTES,
-  turnLease?: { readonly active: boolean; readonly expiresAt: number },
+  turnLease?: { readonly active: boolean; readonly expiresAt?: number },
   scaffolding?: PracticeScaffoldingProjection,
 ): PracticePluginStateSnapshot {
   const budget = Math.min(PRACTICE_MAX_BYTES, Math.max(512, Math.trunc(maxBytes)))
-  const updatedAt = state.updatedAt ?? new Date().toISOString()
   let protectedGlobs = [...state.protectedGlobs]
   let allowGlobs = [...state.allowGlobs]
   let truncatedAllowCount = 0
@@ -127,12 +125,11 @@ export function fitPracticeSnapshot(
 
   const build = (): PracticePluginStateSnapshot => ({
     mode: 'protected-core',
-    updatedAt,
     protectedGlobs,
     allowGlobs,
     ...(truncatedAllowCount > 0 ? { truncatedAllowCount } : {}),
     ...(truncatedProtectedCount > 0 ? { truncatedProtectedCount } : {}),
-    ...(turnLease?.active === true ? { turnLease } : {}),
+    ...(turnLease?.active === true ? { turnLease: { active: true as const } } : {}),
     ...(note === undefined ? {} : { note }),
     ...(boundedScaffolding === undefined ? {} : { scaffolding: boundedScaffolding }),
     guidance: PRACTICE_GUIDANCE_NOTE,
@@ -175,6 +172,7 @@ interface SessionDomainEntry {
  */
 export class PracticeStateRegistry {
   private readonly entries = new Map<SessionId, SessionDomainEntry>()
+  private readonly lastSerialized = new Map<SessionId, string>()
   private readonly queues = new Map<SessionId, Promise<void>>()
   private disposed = false
   private readonly maxBytes: number
@@ -229,13 +227,20 @@ export class PracticeStateRegistry {
    */
   async syncProtected(
     state: PracticeBoundaryState,
-    turnLease?: { readonly active: boolean; readonly expiresAt: number },
+    turnLease?: { readonly active: boolean; readonly expiresAt?: number },
     scaffolding?: PracticeScaffoldingProjection,
   ): Promise<PracticePluginStateSnapshot> {
     const snapshot = fitPracticeSnapshot(state.sessionId, state, this.maxBytes, turnLease, scaffolding)
     await this.attach(state.sessionId)
     const entry = this.entries.get(state.sessionId)
-    entry?.handle.write(snapshotToJson(snapshot))
+    if (entry !== undefined) {
+      const payload = snapshotToJson(snapshot)
+      const serialized = JSON.stringify(payload)
+      if (this.lastSerialized.get(state.sessionId) !== serialized) {
+        entry.handle.write(payload)
+        this.lastSerialized.set(state.sessionId, serialized)
+      }
+    }
     return snapshot
   }
 
@@ -249,6 +254,7 @@ export class PracticeStateRegistry {
    * @param sessionId - Root Session identity returning to `'free'` mode.
    */
   clear(sessionId: SessionId): void {
+    this.lastSerialized.delete(sessionId)
     const entry = this.entries.get(sessionId)
     if (entry === undefined) return
     try {

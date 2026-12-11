@@ -1,5 +1,6 @@
 /** Host桌宠的单一生命周期：先收口持久操作，再撤回工具、Remote和自有域。 */
 import { randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
@@ -644,29 +645,31 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     }
     const feedbackStatePath = dshHomePath('avenlo', 'pet', 'proactive-feedback.json')
     let initialFeedbackState: import('./proactive-engine.ts').ProactiveFeedbackState | undefined
-    try {
-      const rawFeedback: unknown = JSON.parse(await readFile(feedbackStatePath, 'utf8'))
-      const doc = asRecord(rawFeedback)
-      if (doc?.version === 1 && Array.isArray(doc.calibration) && Array.isArray(doc.retiredIntentIds)) {
-        const calibration = doc.calibration
-          .map(item => asRecord(item))
-          .filter((item): item is Record<string, unknown> => item !== undefined && typeof item.kind === 'string' && typeof item.cooldownMultiplier === 'number')
-          .map(item => ({
-            kind: item.kind as string,
-            cooldownMultiplier: item.cooldownMultiplier as number,
-            consecutiveNegative: typeof item.consecutiveNegative === 'number' ? item.consecutiveNegative : 0,
-            positiveStreak: typeof item.positiveStreak === 'number' ? item.positiveStreak : 0,
-            replied: typeof item.replied === 'number' ? item.replied : 0,
-            dismissed: typeof item.dismissed === 'number' ? item.dismissed : 0,
-            ignored: typeof item.ignored === 'number' ? item.ignored : 0,
-            silencedAfter: typeof item.silencedAfter === 'number' ? item.silencedAfter : 0,
-            ...(typeof item.lastFeedbackAt === 'number' && Number.isFinite(item.lastFeedbackAt) ? { lastFeedbackAt: item.lastFeedbackAt } : {}),
-          }))
-        const retiredIntentIds = doc.retiredIntentIds.filter((entry): entry is string => typeof entry === 'string')
-        initialFeedbackState = { version: 1, calibration, retiredIntentIds }
+    if (existsSync(feedbackStatePath)) {
+      try {
+        const rawFeedback: unknown = JSON.parse(await readFile(feedbackStatePath, 'utf8'))
+        const doc = asRecord(rawFeedback)
+        if (doc?.version === 1 && Array.isArray(doc.calibration) && Array.isArray(doc.retiredIntentIds)) {
+          const calibration = doc.calibration
+            .map(item => asRecord(item))
+            .filter((item): item is Record<string, unknown> => item !== undefined && typeof item.kind === 'string' && typeof item.cooldownMultiplier === 'number')
+            .map(item => ({
+              kind: item.kind as string,
+              cooldownMultiplier: item.cooldownMultiplier as number,
+              consecutiveNegative: typeof item.consecutiveNegative === 'number' ? item.consecutiveNegative : 0,
+              positiveStreak: typeof item.positiveStreak === 'number' ? item.positiveStreak : 0,
+              replied: typeof item.replied === 'number' ? item.replied : 0,
+              dismissed: typeof item.dismissed === 'number' ? item.dismissed : 0,
+              ignored: typeof item.ignored === 'number' ? item.ignored : 0,
+              silencedAfter: typeof item.silencedAfter === 'number' ? item.silencedAfter : 0,
+              ...(typeof item.lastFeedbackAt === 'number' && Number.isFinite(item.lastFeedbackAt) ? { lastFeedbackAt: item.lastFeedbackAt } : {}),
+            }))
+          const retiredIntentIds = doc.retiredIntentIds.filter((entry): entry is string => typeof entry === 'string')
+          initialFeedbackState = { version: 1, calibration, retiredIntentIds }
+        }
+      } catch {
+        /* Missing or damaged derived feedback calibration file starts fresh. */
       }
-    } catch {
-      /* Missing or damaged derived feedback calibration file starts fresh. */
     }
     let feedbackWriteQueue: Promise<void> = Promise.resolve()
     const proactiveEngine = new ProactiveEngine({
@@ -765,7 +768,21 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       )
       void desktopWatcher.setEnabled(want).catch(() => {})
     }
-    syncDesktopWatcher()
+    const deferredBootTimers = new Set<ReturnType<typeof setTimeout>>()
+    const scheduleDeferredPostBoot = (task: () => void): void => {
+      if (lifetime.signal.aborted) return
+      const timer = setTimeout(() => {
+        deferredBootTimers.delete(timer)
+        if (!lifetime.signal.aborted) task()
+      }, 0)
+      timer.unref()
+      deferredBootTimers.add(timer)
+    }
+    ctx.effect(() => () => {
+      for (const timer of deferredBootTimers) clearTimeout(timer)
+      deferredBootTimers.clear()
+    }, 'pet deferred boot timers')
+    scheduleDeferredPostBoot(() => { syncDesktopWatcher() })
     new PetUiRemote(
       ctx,
       store,
@@ -870,7 +887,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           subscribe?(listener: () => void): (() => void) | void
         }
         if (!lifetime.signal.aborted) {
-          void proactiveEngine.evaluateTick()
+          scheduleDeferredPostBoot(() => { void proactiveEngine.evaluateTick() })
         }
         if (typeof digestObj.subscribe === 'function') {
           const unsubscribe = digestObj.subscribe(() => {
@@ -887,21 +904,23 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         }
         const persistedVibe = resolveActivePetView()?.profile.proactiveChat?.vibePreset
         if (persistedVibe === undefined || lifetime.signal.aborted) return
-        const compSvc = asRecord(compCtx.get('avenloCompanion'))
-        if (compSvc !== undefined && typeof compSvc.setVibePreset === 'function') {
-          void Promise.resolve(compSvc.setVibePreset.call(
-            compSvc,
-            persistedVibe,
-            lifetime.signal,
-            { preserveSilent: true },
-          )).catch(() => {})
-          return
-        }
-        if (readCompanionPosture(ctx).silent && persistedVibe !== 'focus-silent') return
-        const compUi = asRecord(compCtx.get('avenloCompanionUi'))
-        if (compUi !== undefined && typeof compUi.setVibePreset === 'function') {
-          void Promise.resolve(compUi.setVibePreset.call(compUi, persistedVibe, lifetime.signal)).catch(() => {})
-        }
+        scheduleDeferredPostBoot(() => {
+          const compSvc = asRecord(compCtx.get('avenloCompanion'))
+          if (compSvc !== undefined && typeof compSvc.setVibePreset === 'function') {
+            void Promise.resolve(compSvc.setVibePreset.call(
+              compSvc,
+              persistedVibe,
+              lifetime.signal,
+              { preserveSilent: true },
+            )).catch(() => {})
+            return
+          }
+          if (readCompanionPosture(ctx).silent && persistedVibe !== 'focus-silent') return
+          const compUi = asRecord(compCtx.get('avenloCompanionUi'))
+          if (compUi !== undefined && typeof compUi.setVibePreset === 'function') {
+            void Promise.resolve(compUi.setVibePreset.call(compUi, persistedVibe, lifetime.signal)).catch(() => {})
+          }
+        })
       })
       const offLife = ctx.on('avenlo/companion-life-generated', (info) => {
         if (lifetime.signal.aborted) return

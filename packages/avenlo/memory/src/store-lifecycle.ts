@@ -2,7 +2,9 @@
 import { isDeepStrictEqual } from 'node:util'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import { refuseDeniedWrite } from './authority.ts'
+import { assertSafeWorkspaceMetadataPaths, extractAnchoredWorkspacePaths } from './code-grounding.ts'
 import { inferMemoryMetadata } from './confirmation-policy.ts'
 import { hasEquivalentPendingMergeDraft } from './dream-hygiene.ts'
 import { memoryId, parseScope, type MemoryDocument } from './durable.ts'
@@ -248,6 +250,41 @@ export function settleExpiredRecords(document: MemoryDocument, now = Date.now())
   return settled
 }
 
+function attachExtractedAnchoredPaths(
+  proposal: MemoryProposal,
+  scope: MemoryScope,
+  workspaceRoot?: string,
+): MemoryProposal {
+  const effectiveDomain = proposal.domain ?? effectiveRecordDomain({
+    domain: proposal.domain,
+    text: proposal.text,
+    scope,
+    source: proposal.source,
+  })
+  const effectiveKind = proposal.kind ?? inferMemoryMetadata({
+    text: proposal.text,
+    category: proposal.category,
+    scopeKind: scope.kind,
+    detail: proposal.source.detail,
+    domain: effectiveDomain,
+  }).kind
+  const anchoredPaths = extractAnchoredWorkspacePaths({
+    text: proposal.text,
+    anchoredPaths: proposal.anchoredPaths,
+    globs: proposal.globs,
+    artifactRef: proposal.artifactRef,
+    domain: effectiveDomain,
+    kind: effectiveKind,
+    workspaceRoot,
+  })
+  if (anchoredPaths.length > 0) {
+    return { ...proposal, anchoredPaths }
+  }
+  if (proposal.anchoredPaths === undefined) return proposal
+  const { anchoredPaths: _omitted, ...rest } = proposal
+  return rest
+}
+
 /**
  * 在持锁文档上执行 `remember` 写入逻辑：包含到期结算、去重计数、OCC/CAS 并发冲突弃权、震荡熔断与谨慎草稿分流。
  * @param params - 记忆文档、提案、作用域、视图、选项及外部统计/震荡检查回调。
@@ -258,6 +295,7 @@ export function applyRememberInDocument(params: {
   readonly input: MemoryProposal
   readonly scope: MemoryScope
   readonly resolvedView?: MemoryView | undefined
+  readonly workspaceRoot?: string | undefined
   readonly options: {
     readonly confirmed?: boolean | undefined
     readonly approval?: string | undefined
@@ -277,6 +315,7 @@ export function applyRememberInDocument(params: {
     input,
     scope,
     resolvedView: view,
+    workspaceRoot,
     options,
     owner = false,
     overlap,
@@ -285,11 +324,23 @@ export function applyRememberInDocument(params: {
     checkSlotOscillation,
   } = params
   if (!owner && !inScope(scope, view)) throw new Error('memory: 提交时 scope 已不属于当前可见工作区。')
+  assertSafeWorkspaceMetadataPaths(
+    {
+      anchoredPaths: input.anchoredPaths,
+      globs: input.globs,
+      artifactRef: input.artifactRef,
+    },
+    workspaceRoot,
+  )
   settleExpiredRecords(document)
   const active = memoryValidity(document)
   const candidates = document.records.filter(row =>
     active(row.id) && (owner || inScope(row.scope, view)) && row.category === input.category)
-  const proposal = resolveEvolution(document, input, scope, view, owner)
+  const proposal = attachExtractedAnchoredPaths(
+    resolveEvolution(document, input, scope, view, owner),
+    scope,
+    workspaceRoot,
+  )
   const targets = proposal.merge !== undefined ? uniqueIds(proposal.merge) : proposal.replaces === undefined ? [] : [proposal.replaces]
   if (options.expectedTargets !== undefined && !isDeepStrictEqual(targets, options.expectedTargets)) throw new Error('memory: 演化目标已变化，请重新确认。')
   if (input.merge !== undefined && (targets.length < 2 || input.replaces !== undefined)) throw new Error('memory: merge 需要至少两个目标，不能同时 replaces。')
@@ -538,11 +589,23 @@ export function prepareOwnerCommandInDocument(params: {
   readonly command: MemoryOwnerCommand
   readonly planId: string
   readonly at: number
+  readonly workspaceRoot?: string | undefined
+  readonly resolveWorkspaceRoot?: ((workspaceId?: WorkspaceId) => string | undefined) | undefined
   readonly scopeOverlap?: ((first: MemoryScope, second: MemoryScope) => boolean) | undefined
   readonly effectiveUseCountOf: (record: MemoryRecord) => number
   readonly effectiveLastUsedAtOf: (record: MemoryRecord) => string
 }): PreparedOwnerCommandOutcome {
-  const { expected, command, planId, at, scopeOverlap, effectiveUseCountOf, effectiveLastUsedAtOf } = params
+  const {
+    expected,
+    command,
+    planId,
+    at,
+    workspaceRoot,
+    resolveWorkspaceRoot,
+    scopeOverlap,
+    effectiveUseCountOf,
+    effectiveLastUsedAtOf,
+  } = params
   const allowed: Record<MemoryOwnerCommand['kind'], string[]> = {
     remember: ['kind', 'category', 'text', 'scope', 'expiresAt'],
     correct: ['kind', 'id', 'text', 'expiresAt'],
@@ -606,6 +669,19 @@ export function prepareOwnerCommandInDocument(params: {
       && old.source.sessionId === scope.sessionId
     requiresConfirmation = needsSensitiveConfirmation(text) || (old !== undefined && !isDeepStrictEqual(old.scope, scope)
       && !sameOriginSessionDowngrade)
+    const targetWorkspaceRoot = scope.kind === 'workspace'
+      ? (resolveWorkspaceRoot?.(scope.workspaceId) ?? workspaceRoot)
+      : workspaceRoot
+    if (old !== undefined) {
+      assertSafeWorkspaceMetadataPaths(
+        {
+          anchoredPaths: old.anchoredPaths,
+          globs: old.globs,
+          artifactRef: old.artifactRef,
+        },
+        targetWorkspaceRoot,
+      )
+    }
     const input: MemoryProposal = {
       text,
       category,
@@ -613,13 +689,18 @@ export function prepareOwnerCommandInDocument(params: {
       source,
       ...(old === undefined ? {} : { replaces: old.id }),
       ...(expiresAt === undefined ? {} : { expiresAt }),
+      ...(command.kind === 'changeScope' && old?.globs !== undefined ? { globs: old.globs } : {}),
+      ...(command.kind === 'changeScope' && old?.artifactRef !== undefined ? { artifactRef: old.artifactRef } : {}),
+      ...(command.kind === 'changeScope' && old?.anchoredPaths !== undefined ? { anchoredPaths: old.anchoredPaths } : {}),
     }
-    after = [structuredClone(resolveEvolution(next, input, scope, undefined, true))]
+    const evolvedProposal = resolveEvolution(next, input, scope, undefined, true)
+    after = [structuredClone(attachExtractedAnchoredPaths(evolvedProposal, scope, targetWorkspaceRoot))]
     result = {
       write: applyRememberInDocument({
         document: next,
         input,
         scope,
+        ...(targetWorkspaceRoot === undefined ? {} : { workspaceRoot: targetWorkspaceRoot }),
         options: { confirmed: true, approval: 'owner-ui' },
         owner: true,
         overlap,
@@ -792,10 +873,12 @@ export function applyMoveOrPromoteInDocument(params: {
   readonly id: MemoryId
   readonly update: MoveOrPromoteUpdate
   readonly resolvedView?: MemoryView | undefined
+  readonly workspaceRoot?: string | undefined
+  readonly resolveWorkspaceRoot?: ((workspaceId?: WorkspaceId) => string | undefined) | undefined
   readonly scopeOverlap?: ((first: MemoryScope, second: MemoryScope) => boolean) | undefined
   readonly anchorLabelForScope: (scope: MemoryScope) => string | undefined
 }): MemoryRecord {
-  const { document, id, update, resolvedView, scopeOverlap, anchorLabelForScope } = params
+  const { document, id, update, resolvedView, workspaceRoot, resolveWorkspaceRoot, scopeOverlap, anchorLabelForScope } = params
   settleExpiredRecords(document)
   const old = document.records.find(row =>
     row.id === id && (row.status === 'active' || row.status === 'stale_suspect' || row.status === 'needs_reverify'),
@@ -821,6 +904,17 @@ export function applyMoveOrPromoteInDocument(params: {
   if (resolvedView !== undefined && !inScope(nextScope, resolvedView)) {
     throw new Error('memory: 目标范围不属于当前可见会话/工作区。')
   }
+  const effectiveWorkspaceRoot = nextScope.kind === 'workspace'
+    ? (resolveWorkspaceRoot?.(nextScope.workspaceId) ?? workspaceRoot)
+    : workspaceRoot
+  assertSafeWorkspaceMetadataPaths(
+    {
+      anchoredPaths: old.anchoredPaths,
+      globs: old.globs,
+      artifactRef: old.artifactRef,
+    },
+    effectiveWorkspaceRoot,
+  )
   const sessionInWorkspace = (
     sessionScope: Extract<MemoryScope, { kind: 'session' }>,
     wsScope: Extract<MemoryScope, { kind: 'workspace' }>,
@@ -944,8 +1038,22 @@ export function applyMoveOrPromoteInDocument(params: {
   const nextTransferability = isReverifyOnly
     ? old.transferability
     : classifyTransferability({ text: nextText, kind: inferred.kind })
+  const textChanged = update.text !== undefined && update.text.trim().length > 0 && update.text.trim() !== old.text
+  const extractedAnchoredPaths = isReverifyOnly
+    ? old.anchoredPaths
+    : extractAnchoredWorkspacePaths({
+      text: nextText,
+      anchoredPaths: textChanged ? undefined : old.anchoredPaths,
+      globs: old.globs,
+      artifactRef: old.artifactRef,
+      domain: inferred.domain,
+      kind: inferred.kind,
+      workspaceRoot: effectiveWorkspaceRoot,
+    })
+  const baseOld: MemoryRecord = structuredClone(old)
+  Reflect.deleteProperty(baseOld, 'anchoredPaths')
   const nextRow: MemoryRecord = {
-    ...structuredClone(old),
+    ...baseOld,
     id: nextId,
     text: nextText,
     scope: nextScope,
@@ -957,6 +1065,7 @@ export function applyMoveOrPromoteInDocument(params: {
     ...(inferred.contextCondition === undefined ? {} : { contextCondition: inferred.contextCondition }),
     ...(nextSlotKey === undefined ? {} : { slotKey: nextSlotKey }),
     ...(nextTransferability === undefined ? {} : { transferability: nextTransferability }),
+    ...(extractedAnchoredPaths !== undefined && extractedAnchoredPaths.length > 0 ? { anchoredPaths: extractedAnchoredPaths } : {}),
     status: 'active',
     replaces: old.id,
     historyFrom: [old.id],
@@ -1194,22 +1303,39 @@ export function planSubagentSettlement(
   return { rejectedIds, entries }
 }
 
-/** Validate and append one pending draft into `document.drafts` inside a locked mutation. */
+/**
+ * Validate and append one pending draft into `document.drafts` inside a locked mutation.
+ * @param params - Locked memory document, proposal input, optional view/workspace root, and draft metadata.
+ * @returns Appended (or deduplicated `dream-hygiene`) {@link MemoryDraft}.
+ */
 export function applyProposeInDocument(params: {
   readonly document: MemoryDocument
   readonly input: MemoryProposal
   readonly resolvedView?: MemoryView
+  readonly workspaceRoot?: string | undefined
   readonly expectedTargets?: readonly MemoryId[]
   readonly draftReason?: MemoryDraft['draftReason']
 }): MemoryDraft {
-  const { document, input, resolvedView, expectedTargets, draftReason } = params
+  const { document, input, resolvedView, workspaceRoot, expectedTargets, draftReason } = params
   if (resolvedView !== undefined) {
     if (!inScope(input.scope ?? { kind: 'global' }, resolvedView)) {
       throw new Error('memory: 草稿 scope 不属于当前可见范围。')
     }
   }
+  assertSafeWorkspaceMetadataPaths(
+    {
+      anchoredPaths: input.anchoredPaths,
+      globs: input.globs,
+      artifactRef: input.artifactRef,
+    },
+    workspaceRoot,
+  )
   const proposalScope = input.scope ?? { kind: 'global' as const }
-  const proposal = resolveEvolution(document, input, proposalScope, resolvedView)
+  const proposal = attachExtractedAnchoredPaths(
+    resolveEvolution(document, input, proposalScope, resolvedView),
+    proposalScope,
+    workspaceRoot,
+  )
   if (draftReason === 'dream-hygiene' && proposal.merge !== undefined && proposal.merge.length >= 2) {
     const mergeIds = proposal.merge
     const existingEquivalent = document.drafts.find(existing =>
@@ -1446,16 +1572,31 @@ export interface PendingOwnerPlan {
 export class OwnerPlanRegistry {
   private readonly plans = new Map<string, PendingOwnerPlan>()
 
-  /** Prepare, validate, and register a new one-shot {@link MemoryOwnerPlan}. */
+  /**
+   * Prepare, validate, and register a new one-shot {@link MemoryOwnerPlan}.
+   * @param params - Memories snapshot, owner command, abort signal, workspace root resolvers, and usage callbacks.
+   * @returns Registered one-shot {@link MemoryOwnerPlan}.
+   */
   prepare(params: {
     readonly memories: MemoryDocument
     readonly command: MemoryOwnerCommand
     readonly signal: AbortSignal
+    readonly workspaceRoot?: string | undefined
+    readonly resolveWorkspaceRoot?: ((workspaceId?: WorkspaceId) => string | undefined) | undefined
     readonly scopeOverlap?: (first: MemoryScope, second: MemoryScope) => boolean
     readonly effectiveUseCountOf: (row: MemoryRecord) => number
     readonly effectiveLastUsedAtOf: (row: MemoryRecord) => string
   }): MemoryOwnerPlan {
-    const { memories, command, signal, scopeOverlap, effectiveUseCountOf, effectiveLastUsedAtOf } = params
+    const {
+      memories,
+      command,
+      signal,
+      workspaceRoot,
+      resolveWorkspaceRoot,
+      scopeOverlap,
+      effectiveUseCountOf,
+      effectiveLastUsedAtOf,
+    } = params
     signal.throwIfAborted()
     const expected = structuredClone(memories)
     const id = randomUUID()
@@ -1465,6 +1606,8 @@ export class OwnerPlanRegistry {
       command,
       planId: id,
       at,
+      ...(workspaceRoot === undefined ? {} : { workspaceRoot }),
+      ...(resolveWorkspaceRoot === undefined ? {} : { resolveWorkspaceRoot }),
       ...(scopeOverlap === undefined ? {} : { scopeOverlap }),
       effectiveUseCountOf,
       effectiveLastUsedAtOf,

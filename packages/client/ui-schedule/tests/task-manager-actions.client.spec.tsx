@@ -78,7 +78,7 @@ function mountPage(records: readonly ScheduleCatalogEntry[], dictionary: typeof 
     readRequest: 1,
     readSettled: 1,
   }
-  const onCreateTask = vi.fn<NonNullable<TaskManagerPageProps['onCreateTask']>>(async (req) => ({
+  const onCreateTask = vi.fn<NonNullable<TaskManagerPageProps['onCreateTask']>>(async req => ({
     ok: true,
     value: {
       created: true,
@@ -181,7 +181,7 @@ describe('TaskManagerPage visual create, pause/resume, and run-now', () => {
         title: 'Nightly lint',
         prompt: 'Run pnpm lint',
         workspaceId: WS_ID,
-        daily: expect.objectContaining({ time: '21:30:00' }),
+        daily: expect.objectContaining({ time: '21:30:00' }) as unknown,
       }))
     })
     await waitFor(() => {
@@ -207,7 +207,7 @@ describe('TaskManagerPage visual create, pause/resume, and run-now', () => {
     await waitFor(() => {
       expect(h.onCreateTask).toHaveBeenCalledWith(expect.objectContaining({
         title: 'Cron job',
-        cron: expect.objectContaining({ expression: '15 8 * * 1-5' }),
+        cron: expect.objectContaining({ expression: '15 8 * * 1-5' }) as unknown,
       }))
     })
   })

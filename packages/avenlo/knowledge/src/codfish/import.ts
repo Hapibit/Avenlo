@@ -45,7 +45,7 @@ function decodeLineText(bytes: Uint8Array): string {
 async function parsePdf(bytes: Uint8Array, limit: number, options: ParseDocumentOptions): Promise<ParsedDocumentResult> {
   const { signal, pdfOcr } = options
   const { numPages, pages, blankPages, outline } = await extractPdfPages(bytes, signal === undefined ? {} : { signal })
-  const pageSections = buildPdfPageSectionMap(outline, numPages)
+  const pageSections = buildPdfPageSectionMap(outline, numPages, pages)
   const ocr = pdfOcr !== undefined && blankPages.length > 0
     ? await recognizeBlankPdfPages(pdfOcr, bytes, blankPages, pages, signal)
     : undefined

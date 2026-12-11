@@ -79,14 +79,14 @@ This section outlines the Host/Client architecture and Aliyun transport wiring; 
 
 ### Design concept
 
-[`apply`](src/index.ts) registers `avenloReminderSpeech`, `avenloVoicePresence` (`hasActiveCall`, `activeCallCount`, and in-memory 24h TTL `verifiedAsrTextForMessage` verification), `avenloVoiceAsr` (single-utterance 16 kHz mono PCM16 `transcribe` for pet voice replies using either OpenAI-compatible or Aliyun ASR without opening a live call), `LiveCallRegistry`, the `/live` slash command, the static `avenlo:voice-spoken` system-prompt section on non-subagent Agents, and `/plugins/avenlo-voice/*` Host WebServer routes (`status`, `settings`, `cache/clear`, `voices`, `voices/preview`, `local-discovery`, `microphone-settings`, `calls`, `events`, `audio` WebSocket upgrade, `stop`, and `cancel`). `LiveCallRegistry` serializes `start` and `closeAll` calls for single-call exclusivity, opens a disposable session-scoped `avenlo-voice` `pluginState` domain (`maxBytes: 4096`), and streams 16 kHz inbound / 24 kHz outbound PCM16 audio over `/plugins/avenlo-voice/audio`. The browser entry (`./client`) provides `ctx.avenloVoice` (`LiveVoiceControl` with `sessionOf`, `activeSessionId`, `setPushToTalk`, `recordUtterance`, `panicStopLocal`, `stopFence`, `activity`, `subscribeActivity`) and `composerVoiceControls`, keyboard guards, settings UI (`LiveMicrophoneTester`, `LiveVoiceCloneDrawer`), and conversation dock/chip and `/hear` (`LiveHear`, `avenlo-voice-hear`) / `/say` (`LiveSay`, `avenlo-voice`) command views.
+[`apply`](src/index.ts) registers `avenloReminderSpeech`, `avenloVoicePresence` (`hasActiveCall`, `activeCallCount`, and in-memory 24h TTL `verifiedAsrTextForMessage` verification), `avenloVoiceAsr` (single-utterance 16 kHz mono PCM16 `transcribe` for pet voice replies using either OpenAI-compatible or Aliyun ASR without opening a live call), `LiveCallRegistry`, the `/live` slash command, and `/plugins/avenlo-voice/*` Host WebServer routes (`status`, `settings`, `cache/clear`, `voices`, `voices/preview`, `local-discovery`, `microphone-settings`, `calls`, `events`, `audio` WebSocket upgrade, `stop`, and `cancel`). `LiveCallRegistry` serializes `start` and `closeAll` calls for single-call exclusivity, opens a disposable session-scoped `avenlo-voice` `pluginState` domain (`maxBytes: 4096`), and streams 16 kHz inbound / 24 kHz outbound PCM16 audio over `/plugins/avenlo-voice/audio`. The browser entry (`./client`) provides `ctx.avenloVoice` (`LiveVoiceControl` with `sessionOf`, `activeSessionId`, `setPushToTalk`, `recordUtterance`, `panicStopLocal`, `stopFence`, `activity`, `subscribeActivity`) and `composerVoiceControls`, keyboard guards, settings UI (`LiveMicrophoneTester`, `LiveVoiceCloneDrawer`), and conversation dock/chip and `/hear` (`LiveHear`, `avenlo-voice-hear`) / `/say` (`LiveSay`, `avenlo-voice`) command views.
 
 ### Source map
 
 | File | Role |
 |---|---|
 | [`cordis.patch.yml`](cordis.patch.yml) | Profile bundle layer inserting the `avenlo-voice` Host row |
-| [`src/index.ts`](src/index.ts) | Plugin entry (`avenlo-voice`), 4-field `Config` schema, `avenloReminderSpeech`, `avenloVoicePresence`, `avenloVoiceAsr`, `avenlo:voice-spoken` prompt section, and `/live` command |
+| [`src/index.ts`](src/index.ts) | Plugin entry (`avenlo-voice`), 4-field `Config` schema, `avenloReminderSpeech`, `avenloVoicePresence`, `avenloVoiceAsr`, and `/live` command |
 | [`src/controller.ts`](src/controller.ts) | `LiveCallRegistry`, `avenlo-voice` `pluginState` domain, Session voice input, playback of completed replies, and hangup precipitation hook |
 | [`src/routes.ts`](src/routes.ts) | Local `/plugins/avenlo-voice/*` HTTP, SSE, and exact audio WebSocket routes requiring an authenticated owner |
 | [`src/settings.ts`](src/settings.ts) | `$DSH_HOME/avenlo-voice/config.json` atomic persistence and `dsh-livevoice/aliyun` key migration |
@@ -96,7 +96,7 @@ This section outlines the Host/Client architecture and Aliyun transport wiring; 
 | [`src/broadcast-cache.ts`](src/broadcast-cache.ts) | Two-tier memory LRU + HMAC-SHA256 disk PCM cache under `$DSH_HOME/avenlo-voice/broadcast-cache` |
 | [`src/hangup-precipitation.ts`](src/hangup-precipitation.ts) | Non-blocking post-hangup extraction of meaningful spoken exchanges and oral commitments |
 | [`src/aliyun/preview.ts`](src/aliyun/preview.ts) | Safe preview validation and disk-cached 24 kHz WAV synthesis under `$DSH_HOME/avenlo-voice/previews/` |
-| [`src/prompts.ts`](src/prompts.ts) | Voice system template (`LIVE_INSTRUCTIONS_TEMPLATE`), `VOICE_SPOKEN_SYSTEM_SECTION`, and `"Agent Final Message"` wrapper |
+| [`src/prompts.ts`](src/prompts.ts) | Voice system template (`LIVE_INSTRUCTIONS_TEMPLATE`), `VOICE_SESSION_SUMMARY_GUIDANCE`, and `"Agent Final Message"` wrapper |
 | [`src/client/index.tsx`](src/client/index.tsx) | Client plugin (`avenlo-voice-client`), `ctx.avenloVoice`, `/hear` (`LiveHear`) and `/say` (`LiveSay`) command views, `LiveMicrophoneTester`, `LiveVoiceCloneDrawer`, and `Ctrl+Shift+L` / `Esc` / `Space` guards |
 
 </details>
@@ -127,7 +127,7 @@ During an active call, the bound DSH Session receives `{ active: true, provider:
 
 #### Token effect
 
-The plugin adds zero tools to the bound DSH Agent, appends one static 2-line `avenlo:voice-spoken` section (`interpolate: false`) on non-subagent Agents, and during active calls adds only the bounded `avenlo-voice` JSON state (at most 4096 bytes) plus ordinary `voice-final` user messages.
+The plugin adds zero tools and zero static `systemPrompt` sections to text-only DSH Agents; only during active calls does it add the bounded `avenlo-voice` JSON state (at most 4096 bytes, carrying `spokenGuidance` for `session-owned` calls) plus ordinary `voice-final` user messages.
 
 #### KV Cache effect
 

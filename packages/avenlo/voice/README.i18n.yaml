@@ -27,11 +27,11 @@
   en: f5f59a73f3bd84a6
   zh: 809b8e870a4d0a90
 /deepseek-ai-dsh-avenlo-voice/understand-the-implementation/design-concept:
-  en: 0f6a3d6c0f1404ee
-  zh: 9416d459d836e6ef
+  en: 99f1e9beaaa60a37
+  zh: c2020f77eaae2a2e
 /deepseek-ai-dsh-avenlo-voice/understand-the-implementation/source-map:
-  en: b2277a3c8038db71
-  zh: fb4f5aa314cbfea1
+  en: bf50c59d22f0300a
+  zh: 0e32ec3060633e26
 /deepseek-ai-dsh-avenlo-voice/further-exploration:
   en: 4fe3776c6275ed54
   zh: d9ffa5b068fab74f
@@ -45,8 +45,8 @@
   en: fe9102839796be5e
   zh: ae5c89894083aaa1
 /deepseek-ai-dsh-avenlo-voice/model-experience/bound-session-state-and-voice-inputs/token-effect:
-  en: 299275f870495f3c
-  zh: bfc14d480ef9aac2
+  en: c3e513a5056713cb
+  zh: 413afc770da70e5d
 /deepseek-ai-dsh-avenlo-voice/model-experience/bound-session-state-and-voice-inputs/kv-cache-effect:
   en: b57bc3c2c010b193
   zh: d5f3365d4ac60fac

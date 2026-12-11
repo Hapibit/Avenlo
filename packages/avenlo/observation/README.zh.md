@@ -31,7 +31,7 @@ kind: "package-reference"
 - 拥有 `observe` 权限绝不自动授权 `control`。`performControlAction` 在发起确认前记录 `states.generation(sessionId)` 与 `consent.controlGeneration(sessionId)`，并在 `authorize` 返回后结合 `!signal.aborted` 再次校验，确保等待确认期间发生的撤权能够阻断输入执行。
 - 当会话轮次被中止（`turn/end` 且 `reason.kind === 'aborted'`）时，自动收回该会话的高危 `control` 临时授权，同时保留只读 `observe` 授权。
 
-每次成功的只读观察都会向所属会话的 `avenlo-observation` 状态域写入 `{ observedAt, target, windows?, activeWindow?, elementsSummary?, screenshotAttachmentId?, epistemicNote }`。调用 `avenlo_observe_clear`、触发 `ObservationUiRemote.revoke` / `revokeAllGlobal` / `revokeAll`、销毁 Agent 或卸载插件，都会清理投影状态并撤销授权。
+每次成功的只读观察都会向所属会话的 `avenlo-observation` 状态域写入 `{ target, windows?, activeWindow?, elementsSummary?, screenshotAttachmentId?, epistemicNote }`（`observedAt` 保留在内存 UI 快照与当次工具返回值中，不写入易变时间戳到 `pluginState`）。调用 `avenlo_observe_clear`、触发 `ObservationUiRemote.revoke` / `revokeAllGlobal` / `revokeAll`、销毁 Agent 或卸载插件，都会清理投影状态并撤销授权。
 
 全局二级控制与 L0 环境感知开关由 `ObservationSettingsStore`（`src/settings-store.ts`）以 `0o600` 临时文件 + 原子重命名（含 Windows 短暂重命名冲突退避重试）持久化至 `$DSH_HOME/avenlo/observation/settings.json`（`{ format: 1, enableControl, ambientEnabled }`）。仅限拥有者的 `avenloObservation` Remote（`src/remote.ts` 中的 `ObservationUiRemote`）完整提供 9 个 RPC：`status` 与 `watch`（单会话状态及实时流）、`getSettings` 与 `watchSettings`（全局设置与活跃观察/控制会话计数）、`setControlEnabled`（热开关 `avenlo_observe_act`，关闭时立即同步撤销全部会话的二级 `control` 授权）、`setAmbientEnabled`（开关 L0 环境感知并在关闭时清空看屏帧缓冲）、`revoke`（单会话撤权），以及 `revokeAllGlobal` / `revokeAll`（跨全部会话的全局一键撤权，同步清空所有 `pluginState` 域与内存关键帧）。
 

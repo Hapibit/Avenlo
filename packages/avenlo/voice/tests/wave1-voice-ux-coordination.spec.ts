@@ -8,15 +8,13 @@ import { assembleContextFor, type Agent } from '@deepseek-ai/dsh-agent'
 import { createAssistantMessage, LlmAttemptId } from '@deepseek-ai/dsh-llm'
 import PluginState from '@deepseek-ai/dsh-plugin-state'
 import { Session, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
-import SystemPrompt, { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
+import SystemPrompt, { renderContextSnapshot, renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { LiveCallRegistry, type LiveUiEvent } from '../src/controller.ts'
 import { WORKER_HANDOFF_PREFACE } from '../src/handoff.ts'
 import * as liveVoicePlugin from '../src/index.ts'
 import {
   LIVE_INSTRUCTIONS_TEMPLATE,
   VOICE_SESSION_SUMMARY_GUIDANCE,
-  VOICE_SPOKEN_SECTION_NAME,
-  VOICE_SPOKEN_SYSTEM_SECTION,
 } from '../src/prompts.ts'
 import { AliyunSessionVoiceProvider } from '../src/provider/aliyun-asr-tts.ts'
 import type { VoiceProvider, VoiceProviderEvents } from '../src/provider/types.ts'
@@ -44,13 +42,10 @@ async function settle(): Promise<void> {
 }
 
 describe('Wave 1 Track 4 voice streaming stability, multi-step tools, and multi-surface coordination', () => {
-  it('injects static 2-line Chinese avenlo:voice-spoken section for root sessions while skipping subagents and preserving inject', async () => {
+  it('omits <spoken> guidance from static systemPrompt in text sessions and injects it only via active session-owned pluginState', async () => {
     expect(liveVoicePlugin.inject).toEqual(['agents', 'commands', 'sessions'])
-    expect(VOICE_SPOKEN_SYSTEM_SECTION.split('\n')).toHaveLength(2)
-    expect(VOICE_SPOKEN_SYSTEM_SECTION).toContain('<current_plugin_state>')
-    expect(VOICE_SPOKEN_SYSTEM_SECTION).toContain('session-owned')
-    expect(VOICE_SPOKEN_SYSTEM_SECTION).toContain('禁止在调工具的中间步输出 `<spoken>`')
-    expect(VOICE_SPOKEN_SYSTEM_SECTION).toContain('<spoken>...</spoken>')
+    expect(VOICE_SESSION_SUMMARY_GUIDANCE).toContain('调工具中间步禁输 `<spoken>`')
+    expect(VOICE_SESSION_SUMMARY_GUIDANCE).toContain('<spoken>')
 
     const home = await mkdtemp(join(tmpdir(), 'avenlo-voice-prompt-sec-'))
     const prevHome = process.env.DSH_HOME
@@ -63,8 +58,15 @@ describe('Wave 1 Track 4 voice streaming stability, multi-step tools, and multi-
 
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
-    await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false })
-    ctx.provide('agents', { roots: () => [] })
+    await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: false })
+    await ctx.plugin(PluginState)
+    const rootBuilt = createTestAgent('root-voice-s1')
+    ctx.provide('agents', {
+      list: () => [rootBuilt.agent],
+      roots: () => [rootBuilt.agent],
+      get: (id: SessionId) => (id === rootBuilt.session.id ? rootBuilt.agent : undefined),
+      isOwnedBy: () => false,
+    })
     ctx.provide('commands', { register: () => () => {} })
     ctx.provide('sessions', {})
     await ctx.plugin(liveVoicePlugin)
@@ -74,9 +76,11 @@ describe('Wave 1 Track 4 voice streaming stability, multi-step tools, and multi-
       ctx,
       session: Session.create(SessionId('root-voice-s1')),
     } as Agent)
-    const rootAssembly = await ctx.systemPrompt.assemble(rootTarget)
-    expect(rootAssembly.sections.some(s => s.name === VOICE_SPOKEN_SECTION_NAME)).toBe(true)
-    expect(renderPrompt(rootAssembly)).toContain(VOICE_SPOKEN_SYSTEM_SECTION)
+    const beforeAssembly = await ctx.systemPrompt.assemble(rootTarget)
+    const beforePrompt = renderPrompt(beforeAssembly)
+    expect(beforeAssembly.sections.some(s => s.name === 'avenlo:voice-spoken')).toBe(false)
+    expect(beforePrompt).not.toContain('<spoken>')
+    expect(renderContextSnapshot(beforeAssembly)).not.toContain('spokenGuidance')
 
     const subSession = Session.create(SessionId('sub-voice-s1'), [], {
       id: SessionId('sub-voice-s1'),
@@ -92,7 +96,43 @@ describe('Wave 1 Track 4 voice streaming stability, multi-step tools, and multi-
       session: subSession,
     } as Agent)
     const subAssembly = await ctx.systemPrompt.assemble(subTarget)
-    expect(subAssembly.sections.some(s => s.name === VOICE_SPOKEN_SECTION_NAME)).toBe(false)
+    expect(subAssembly.sections.some(s => s.name === 'avenlo:voice-spoken')).toBe(false)
+    expect(renderPrompt(subAssembly)).not.toContain('<spoken>')
+
+    const sessionOwnedProvider: VoiceProvider = {
+      kind: 'aliyun',
+      sessionOwned: true,
+      status: async () => ({ kind: 'aliyun', ready: true, hasKey: true, voices: [] }),
+      start: async () => ({
+        kind: 'aliyun',
+        sessionOwned: true,
+        callId: 'spoken-state-call',
+        transport: 'aliyun-websocket',
+        connect: async () => {},
+        send: async () => {},
+        sendAudio: async () => {},
+        cancelSpeech: async () => {},
+        close: async () => {},
+      }),
+    }
+    const registry = new LiveCallRegistry(
+      id => (id === 'root-voice-s1' ? rootBuilt.agent : undefined),
+      { aliyun: sessionOwnedProvider, ctx },
+    )
+    const call = await registry.start({ sessionId: 'root-voice-s1' })
+    try {
+      const duringAssembly = await ctx.systemPrompt.assemble(rootTarget)
+      expect(renderPrompt(duringAssembly)).toBe(beforePrompt)
+      const activeContext = renderContextSnapshot(duringAssembly)
+      expect(activeContext).toContain('"mode":"session-owned"')
+      expect(activeContext).toContain(VOICE_SESSION_SUMMARY_GUIDANCE)
+      expect(renderContextSnapshot(await ctx.systemPrompt.assemble(subTarget))).not.toContain('spokenGuidance')
+    } finally {
+      await call.close()
+    }
+    const afterAssembly = await ctx.systemPrompt.assemble(rootTarget)
+    expect(renderPrompt(afterAssembly)).toBe(beforePrompt)
+    expect(renderContextSnapshot(afterAssembly)).not.toContain('spokenGuidance')
   })
 
   it('reinforces KB spoken basename+page/sheet rules and routes graph selection & screen observation to delegation', () => {

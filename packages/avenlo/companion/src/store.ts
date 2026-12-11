@@ -23,10 +23,10 @@ import { createMood, decayMood, settleVitals } from './model.ts'
 import {
   buildPersonaTree,
   detachDanglingParents,
-  inferGrowthStream,
   queryPersonaTree,
   reconcileGrowthWithMemoryChange,
   sanitizeEvidenceMemoryIds,
+  selectActiveSubjectiveInsights,
   type MemoryChangeImpact,
   type PersonaTreeQueryResult,
   type PersonaTreeView,
@@ -963,19 +963,10 @@ export class CompanionStore {
     if (!this.record.growthEnabled) return { matched: [], supporting: [], combined: [] }
     return queryPersonaTree(this.record.growth, query, { maxNodes })
   }
-  /** 提取当前启用且未被源记忆降权的 DualMem 主观洞察短句（供表达上下文投影）。 */
+  /** 提取当前启用且未被源记忆降权的 DualMem 主观洞察短句（去重后供表达上下文投影）。 */
   activeSubjectiveInsights(maxItems = 3): readonly string[] {
     if (!this.record.growthEnabled || maxItems <= 0) return []
-    return this.record.growth
-      .filter(item =>
-        item.enabled
-        && inferGrowthStream(item) === 'subjective_insight'
-        && item.evidenceStatus !== 'demoted'
-        && (item.pinned || item.weight >= 1),
-      )
-      .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.weight - a.weight || b.updatedAt - a.updatedAt)
-      .slice(0, maxItems)
-      .map(item => item.text)
+    return selectActiveSubjectiveInsights(this.record.growth, maxItems)
   }
   /** 清空全部模拟成长条目；保留基础人设、成长开关、心情、生理与生活/身体状态。
    * @param signal - 等待和原子提交开始前的取消信号；提交后不回滚。
@@ -1071,23 +1062,37 @@ export class CompanionStore {
   /**
    * 纯只读推演搭子当前 5 阶段关系成长摘要与共同里程碑，不写盘或消耗模型 Token。
    * @param now - 可选计算时刻（Unix 毫秒），默认当前系统时间。
+   * @param sharedMemoryCount - 可选跨会话长期记忆摘要条数，用于与 UI/提示词保持同步。
    * @returns 有界的关系阶段、语气提示、分值进度及共同里程碑列表。
    */
-  relationshipSummary(now = Date.now()): import('./types.ts').CompanionRelationshipSummary {
+  relationshipSummary(
+    now = Date.now(),
+    sharedMemoryCount?: number,
+  ): import('./types.ts').CompanionRelationshipSummary {
     const safeNow = Number.isFinite(now) ? now : Date.now()
     const day = currentDay(safeNow)
     const life = this.life.overview(day)
     const body = this.bodyOverview(day.slice(0, 7), day, safeNow)
-    return computeRelationshipSummary({ body, life, now: safeNow })
+    return computeRelationshipSummary({
+      body,
+      life,
+      now: safeNow,
+      ...(sharedMemoryCount === undefined ? {} : { sharedMemoryCount }),
+    })
   }
 
   /**
    * 组合搭子主页生命仪表盘首屏所需的纯只读整合快照（0-Token，不落盘）。
    * @param sessionId - 可选根会话标识，用于过滤会话可见日常与临期约定。
    * @param now - 可选计算时刻（Unix 毫秒），默认当前系统时间。
+   * @param sharedMemoryCount - 可选跨会话长期记忆摘要条数，用于与表达提示词保持一致。
    * @returns 包含生理、此刻日常、10 分钟桌宠余韵、关系成长与自主调度状态的首屏快照。
    */
-  lifeHeroSnapshot(sessionId?: string, now = Date.now()): CompanionLifeHeroSnapshot {
+  lifeHeroSnapshot(
+    sessionId?: string,
+    now = Date.now(),
+    sharedMemoryCount?: number,
+  ): CompanionLifeHeroSnapshot {
     const safeNow = Number.isFinite(now) ? now : Date.now()
     const day = currentDay(safeNow)
     const life = this.life.overview(day)
@@ -1095,7 +1100,12 @@ export class CompanionStore {
     const body = this.bodyOverview(day.slice(0, 7), day, safeNow)
     const ambientNow = computeAmbientNow(life, body, safeNow, sessionId)
     const recentPetMoment = this.getRecentPetMoment(safeNow)
-    const relationship = computeRelationshipSummary({ body, life, now: safeNow })
+    const relationship = computeRelationshipSummary({
+      body,
+      life,
+      now: safeNow,
+      ...(sharedMemoryCount === undefined ? {} : { sharedMemoryCount }),
+    })
     const { autoScheduleEnabled } = normalizeAutoScheduleSettings(life.settings)
     const teachingStyle = life.settings.teachingStyle ?? 'balanced'
     const highlights = this.learningHighlights.map(cloneLearningHighlight)

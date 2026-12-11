@@ -517,7 +517,9 @@ export function GraphToolbarOverlays(props: GraphToolbarOverlaysProps): React.JS
     exportMenuRef.current?.focus({ preventScroll: true })
     const onPointerDown = (event: MouseEvent): void => {
       const target = event.target as Node | null
-      if (target !== null && (exportMenuRef.current?.contains(target) === true || exportButtonRef.current?.contains(target) === true)) return
+      const insideMenu = target !== null && exportMenuRef.current?.contains(target) === true
+      const insideButton = target !== null && exportButtonRef.current?.contains(target) === true
+      if (insideMenu || insideButton) return
       onCloseExportMenu()
     }
     const onKeyDown = (event: KeyboardEvent): void => {

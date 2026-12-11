@@ -48,7 +48,9 @@ function toCompactUsableVector(raw: readonly number[] | undefined): Float32Array
   const compact = new Float32Array(raw.length)
   let nonZero = false
   for (let index = 0; index < raw.length; index += 1) {
-    const value = Math.fround(raw[index]!)
+    const rawValue = raw.at(index)
+    if (rawValue === undefined) return undefined
+    const value = Math.fround(rawValue)
     if (!Number.isFinite(value)) return undefined
     if (value !== 0) nonZero = true
     compact[index] = value

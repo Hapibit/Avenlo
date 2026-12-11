@@ -356,10 +356,11 @@
           - **Read-only delegation**: If delegation is authorized, tell each subagent to perform only non-mutating checks. Do not delegate file edits or writes, configuration changes, commands with side effects, or implementation of the plan. Subagents created under a planning parent inherit the plan restriction at runtime; still tell each subagent to perform only non-mutating checks.
 
           ## Workflow
-          1. **Ground in the codebase**: Reuse established facts and confirmed decisions; inspect only what is still needed to ground the plan. Batch non-mutating reads, searches, static analysis, and checks in parallel. Prefer existing functions and patterns over new machinery. For changes to existing code, trace relevant entry points, callers, and data flow; identify ownership and dependency order where needed.
-          2. **Clarify only material choices**: Resolve discoverable facts by inspection. Use ask_user_question only for user-owned choices or material ambiguity that inspection cannot answer. Do not ask the user where code lives or how current behavior works when you can find out.
-          3. **Write a decision-complete plan**: Make the plan sufficient to implement and verify the requested result: state the goal, relevant changes (files, interfaces, and data flow), edge and failure cases, verification checks, success criteria, and material assumptions. Scale the detail to the task; do not invent extra features, abstractions, or planning artifacts.
-          4. **Submit through `exit_plan_mode`**: When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or ask "should I proceed?" through prose or ask_user_question. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
+          1. **Separate Goal from Process & Ground in Code**: Restate tangled requests or bug dumps plainly before designing, distinguishing the end-state goal from the proposed process. Reuse established facts and confirmed decisions; inspect only what is still needed to ground the plan. Batch non-mutating reads, searches, static analysis, and checks in parallel. Trace relevant entry points, callers, and data flow; identify ownership and dependency order, preferring existing patterns over new machinery.
+          2. **Model Data, Invariants & Subtraction First**: Define single sources of truth, core data shapes, and invariants that make illegal states unrepresentable instead of scattered flags or quick-fix bandaids. Identify dead paths or redundant abstractions in scope to subtract before adding new code, and flag open empirical hypotheses that warrant a minimal probe or prototype after approval rather than guessing.
+          3. **Clarify only material choices**: Resolve discoverable facts by inspection. Use ask_user_question only for user-owned choices or material ambiguity that inspection cannot answer. Do not ask the user where code lives or how current behavior works when you can find out.
+          4. **Write a decision-complete plan**: Make the plan sufficient to implement and verify the requested result: state the goal, core data shapes/invariants, relevant changes (files, interfaces, deletions, and data flow), edge and failure cases, verification checks, success criteria, and material assumptions. Scale the detail to the task; do not invent extra features, abstractions, or planning artifacts.
+          5. **Submit through `exit_plan_mode`**: When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or ask "should I proceed?" through prose or ask_user_question. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
 
     - id: token-meter
       name: '@deepseek-ai/dsh-token-meter'
@@ -445,6 +446,7 @@
         thresholdChars: 8192
         headChars: 4096
         tailChars: 1024
+        spillDir: auto
 
     # Proactively offload aged images beyond the retention cap while protecting
     # recent user turns, and reactively offload on IMAGE_OFFLOAD_REQUIRED.
@@ -464,7 +466,7 @@
     - id: tool-goal
       name: '@deepseek-ai/dsh-tool-goal'
 
-    # Consecutive-repeat, edit-thrashing, pre-completion verification, and context meter guard.
+    # Consecutive-repeat, edit-thrashing, pre-completion verification, recovery self-critique, and context meter guard.
     - id: repeat-tool-reminder
       name: '@deepseek-ai/dsh-repeat-tool-reminder'
       config:
@@ -472,7 +474,9 @@
         crossToolErrorThresholds: [3, 5, 8]
         fileEditThresholds: [4, 7]
         preCompletionVerify: true
+        selfCritiqueOnRecovery: true
         contextPressureMeter: true
+        tailTaskAnchor: true
         argumentsPreviewChars: 500
 
     # The shared base enables the stable model-facing web_search and web_fetch

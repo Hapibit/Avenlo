@@ -3630,7 +3630,7 @@
       "kind": "event",
       "event": "approval/decided",
       "surface": false,
-      "digest": "bb1ab3d08f49a9f3b265f844cd78d5c49813062a7b34b54904b426f85d0ff6e3",
+      "digest": "a9c1e6a8ab2007f9d41d7314ae81a2c5568acede33c31e0e2a78b1c1fee0bb28",
       "schema": {
         "root": 0,
         "nodes": [
@@ -3644,22 +3644,22 @@
               },
               {
                 "name": "ignorable",
-                "type": 8,
+                "type": 9,
                 "optional": true
               },
               {
                 "name": "seq",
-                "type": 9,
+                "type": 10,
                 "optional": false
               },
               {
                 "name": "time",
-                "type": 9,
+                "type": 10,
                 "optional": false
               },
               {
                 "name": "type",
-                "type": 10,
+                "type": 11,
                 "optional": false
               }
             ],
@@ -3669,6 +3669,11 @@
             "kind": "object",
             "properties": [
               {
+                "name": "feedback",
+                "type": 2,
+                "optional": true
+              },
+              {
                 "name": "id",
                 "type": 2,
                 "optional": false
@@ -3677,6 +3682,11 @@
                 "name": "outcome",
                 "type": 3,
                 "optional": false
+              },
+              {
+                "name": "scope",
+                "type": 8,
+                "optional": true
               }
             ],
             "indices": []
@@ -3709,6 +3719,10 @@
           {
             "kind": "literal",
             "value": "unavailable"
+          },
+          {
+            "kind": "literal",
+            "value": "session"
           },
           {
             "kind": "literal",
@@ -5761,6 +5775,77 @@
           {
             "kind": "literal",
             "value": "assistant/message"
+          }
+        ]
+      }
+    },
+    {
+      "key": "event:avenlo/tool-deferral",
+      "kind": "event",
+      "event": "avenlo/tool-deferral",
+      "surface": false,
+      "digest": "64ee133de8a0169661f0ba246a34057fd0b4a51973cdb306b6b275f892019298",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "data",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "ignorable",
+                "type": 3,
+                "optional": true
+              },
+              {
+                "name": "seq",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "time",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "type",
+                "type": 4,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "activeTools",
+                "type": 2,
+                "optional": true
+              },
+              {
+                "name": "deferredTools",
+                "type": 2,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "primitive",
+            "type": "number"
+          },
+          {
+            "kind": "literal",
+            "value": true
+          },
+          {
+            "kind": "literal",
+            "value": "avenlo/tool-deferral"
           }
         ]
       }
@@ -23603,7 +23688,7 @@
       "digest": "023a355b2be0d688fb6e4df8388dadb942761d46cfe96d0f499aae9631a159d4",
       "names": [],
       "sources": [
-        "packages/core/session/src/types.ts:207"
+        "packages/core/session/src/types.ts:205"
       ]
     },
     {
@@ -23634,7 +23719,7 @@
         "packages/interaction/user-approval/src/index.ts#ApprovalPolicy"
       ],
       "sources": [
-        "packages/interaction/user-approval/src/index.ts:67"
+        "packages/interaction/user-approval/src/index.ts:236"
       ]
     },
     {
@@ -23650,7 +23735,7 @@
       "digest": "06ffe67a334e6ba3029c7eea6d12c071fc2c0e5e05113675ae65933f8ef5de1c",
       "names": [],
       "sources": [
-        "packages/avenlo/memory/src/tools.ts:20"
+        "packages/avenlo/memory/src/tools.ts:24"
       ]
     },
     {
@@ -23661,7 +23746,7 @@
       ],
       "sources": [
         "packages/session/session-title/src/types.ts:20",
-        "packages/subagent/tool-subagent/src/model-selection.ts:9"
+        "packages/subagent/tool-subagent/src/model-selection.ts:11"
       ]
     },
     {
@@ -23687,7 +23772,7 @@
       "digest": "0a30c3be336cdd4f8f34e66543a3d46d611c43986edd9b3ce6cbb9b721d3b5d3",
       "names": [],
       "sources": [
-        "packages/core/session/src/types.ts:205"
+        "packages/core/session/src/types.ts:203"
       ]
     },
     {
@@ -23765,6 +23850,11 @@
       "sources": [
         "packages/subagent/tool-subagent/src/model-selection-state.ts:17"
       ]
+    },
+    {
+      "digest": "0de757fa9cf0c09a843ffcfb31f498dd716b5bcda43ab3bf34ce172b02a86a63",
+      "names": [],
+      "sources": []
     },
     {
       "digest": "0e10d7c096b47e61defe372a5fc8bd37d835199410eac44367f95c45082498bd",
@@ -23912,7 +24002,7 @@
       "digest": "17d1afb770d9941936130996da00dc86782cfef731d8d6526162c301256a4ac3",
       "names": [],
       "sources": [
-        "packages/core/session/src/types.ts:428"
+        "packages/core/session/src/types.ts:426"
       ]
     },
     {
@@ -23921,7 +24011,7 @@
         "packages/schedule/schedule/src/types.ts#ScheduleDeleteChange"
       ],
       "sources": [
-        "packages/schedule/schedule/src/types.ts:230"
+        "packages/schedule/schedule/src/types.ts:232"
       ]
     },
     {
@@ -23978,7 +24068,7 @@
         "packages/core/session/src/types.ts#SessionHeader"
       ],
       "sources": [
-        "packages/core/session/src/types.ts:95"
+        "packages/core/session/src/types.ts:93"
       ]
     },
     {
@@ -24012,7 +24102,7 @@
       "digest": "1ccb56061942f5ccb0d30c9e4f2883b9d115ff906560029de637b61d3cde896d",
       "names": [],
       "sources": [
-        "packages/core/session/src/types.ts:342"
+        "packages/core/session/src/types.ts:340"
       ]
     },
     {
@@ -24100,7 +24190,7 @@
         "packages/core/session/src/types.ts#TurnEndCancelCause"
       ],
       "sources": [
-        "packages/core/session/src/types.ts:197"
+        "packages/core/session/src/types.ts:195"
       ]
     },
     {
@@ -24281,7 +24371,7 @@
       "digest": "2e1ddd56ae0cec97e7bcb594e8dc4eab016144d1050a8f2fa5a85a4ac949db88",
       "names": [],
       "sources": [
-        "packages/avenlo/memory/src/tools.ts:22"
+        "packages/avenlo/memory/src/tools.ts:26"
       ]
     },
     {
@@ -24290,7 +24380,7 @@
         "packages/schedule/schedule/src/types.ts#ScheduleChange"
       ],
       "sources": [
-        "packages/schedule/schedule/src/types.ts:256"
+        "packages/schedule/schedule/src/types.ts:258"
       ]
     },
     {
@@ -24311,7 +24401,7 @@
       "digest": "2f073452d0a8caa0f06a9ca40d3c969f8807af4b77c2fc6e99c97e502d58112f",
       "names": [],
       "sources": [
-        "packages/avenlo/pet/src/remote.ts:159"
+        "packages/avenlo/pet/src/remote.ts:163"
       ]
     },
     {
@@ -24389,7 +24479,7 @@
         "packages/core/session/src/types.ts#SurfaceOp"
       ],
       "sources": [
-        "packages/core/session/src/types.ts:463"
+        "packages/core/session/src/types.ts:461"
       ]
     },
     {
@@ -24528,7 +24618,7 @@
         "packages/core/tools/src/index.ts#ToolRestriction"
       ],
       "sources": [
-        "packages/core/tools/src/index.ts:883"
+        "packages/core/tools/src/index.ts:881"
       ]
     },
     {
@@ -24624,7 +24714,7 @@
       "digest": "450b3c2b251281b0c87c719b08a34d2f607baabfed7c24f3daeeb27f9b284571",
       "names": [],
       "sources": [
-        "packages/core/session/src/types.ts:312"
+        "packages/core/session/src/types.ts:310"
       ]
     },
     {
@@ -24636,7 +24726,7 @@
       "digest": "45f2a07ea94573123b6ae14db787a40062dec3834f36d8be92c523d40ba28448",
       "names": [],
       "sources": [
-        "packages/interaction/user-approval/src/types.ts:44"
+        "packages/interaction/user-approval/src/types.ts:62"
       ]
     },
     {
@@ -24702,7 +24792,7 @@
         "packages/subagent/subagent/src/continuation-messages.ts#AgentMessageSource"
       ],
       "sources": [
-        "packages/subagent/subagent/src/continuation-messages.ts:14"
+        "packages/subagent/subagent/src/continuation-messages.ts:15"
       ]
     },
     {
@@ -24747,7 +24837,7 @@
       "digest": "4bb451330ff699f36b45539ceb0eb2606ead72084e2c5bb637c36cc80e2252db",
       "names": [],
       "sources": [
-        "packages/core/session/src/types.ts:194"
+        "packages/core/session/src/types.ts:192"
       ]
     },
     {
@@ -24789,7 +24879,7 @@
       "sources": [
         "packages/api/session-controller/src/types.ts:425",
         "packages/attachment/attachment/src/brand.ts:6",
-        "packages/avenlo/pet/src/types.ts:22",
+        "packages/avenlo/pet/src/types.ts:40",
         "packages/compaction/compaction/src/brand.ts:4",
         "packages/core/session/src/types.ts:21",
         "packages/experimental/agent-team/src/types.ts:21",
@@ -24840,7 +24930,7 @@
         "packages/subagent/subagent/src/continuation-messages.ts#SubagentSettledMessageSource"
       ],
       "sources": [
-        "packages/subagent/subagent/src/continuation-messages.ts:29"
+        "packages/subagent/subagent/src/continuation-messages.ts:30"
       ]
     },
     {
@@ -24929,7 +25019,7 @@
       "digest": "5302e763151277614b97e77f00e3b326694c6c1247b916a20503c344dc970777",
       "names": [],
       "sources": [
-        "packages/core/session/src/types.ts:376"
+        "packages/core/session/src/types.ts:374"
       ]
     },
     {
@@ -24938,7 +25028,7 @@
         "packages/core/session/src/types.ts#RequestHeaderReason"
       ],
       "sources": [
-        "packages/core/session/src/types.ts:274"
+        "packages/core/session/src/types.ts:272"
       ]
     },
     {
@@ -24955,7 +25045,7 @@
       "digest": "54f9276a1617d7c12594722c89cfe864bcbe4517e9a6f9c98bab14f199a135e0",
       "names": [],
       "sources": [
-        "packages/core/session/src/types.ts:356"
+        "packages/core/session/src/types.ts:354"
       ]
     },
     {
@@ -24972,7 +25062,7 @@
       "digest": "56b7c047694875a843ba020dfea3c8380d54ae4ff88ab349e72004dc21e07c23",
       "names": [],
       "sources": [
-        "packages/core/session/src/types.ts:222"
+        "packages/core/session/src/types.ts:220"
       ]
     },
     {
@@ -25190,6 +25280,11 @@
       ]
     },
     {
+      "digest": "64ee133de8a0169661f0ba246a34057fd0b4a51973cdb306b6b275f892019298",
+      "names": [],
+      "sources": []
+    },
+    {
       "digest": "6598cd6da253948d6b207c6374a45335804c79b576866d6215649c2d1bc85e25",
       "names": [
         "packages/experimental/agent-team/src/types.ts#TeamMemberSnapshot"
@@ -25280,7 +25375,7 @@
       "digest": "6b8ea59cb8c2bfc846d30e793985f528ae89a167027ae1f39753922c0ad411fd",
       "names": [],
       "sources": [
-        "packages/avenlo/memory/src/tools.ts:18"
+        "packages/avenlo/memory/src/tools.ts:22"
       ]
     },
     {
@@ -25296,14 +25391,14 @@
       "digest": "6bc8e51124d0874bc89e1d0ceff381a9c3cd0fc240667d69f841ce4f60f65fe5",
       "names": [],
       "sources": [
-        "packages/core/session/src/types.ts:331"
+        "packages/core/session/src/types.ts:329"
       ]
     },
     {
       "digest": "6c03546143cdf6ae88f1745ac98c5139efa1588d1415249bbc5f3104d32ab800",
       "names": [],
       "sources": [
-        "packages/core/session/src/types.ts:192"
+        "packages/core/session/src/types.ts:190"
       ]
     },
     {
@@ -25315,7 +25410,7 @@
       "digest": "6c5a37d42ebdb12db4410699259335f1e149e3a0260425684c00b153afc8990d",
       "names": [],
       "sources": [
-        "packages/core/session/src/types.ts:193"
+        "packages/core/session/src/types.ts:191"
       ]
     },
     {
@@ -25474,7 +25569,7 @@
       "digest": "79650cfa10aa3c52440328d85e8a25f0ffadc8d7efd784e3c0819d8bb74a1985",
       "names": [],
       "sources": [
-        "packages/core/session/src/types.ts:213"
+        "packages/core/session/src/types.ts:211"
       ]
     },
     {
@@ -25837,7 +25932,7 @@
         "packages/schedule/schedule/src/types.ts#OneShotScheduleDispatchChange"
       ],
       "sources": [
-        "packages/schedule/schedule/src/types.ts:237"
+        "packages/schedule/schedule/src/types.ts:239"
       ]
     },
     {
@@ -25885,13 +25980,6 @@
       "digest": "93c33d9687613293f8c95d46c4d922fe9ceae83b84c384beff5c3315abe005f2",
       "names": [],
       "sources": []
-    },
-    {
-      "digest": "93cbbc5a7fd0b1aa1ff1b9a6bb5ec52b073f48e5a5200365c45c0cd54059e1b9",
-      "names": [],
-      "sources": [
-        "packages/interaction/user-approval/src/types.ts:55"
-      ]
     },
     {
       "digest": "93d38436347f67c9022aacbc4472e283d722bcab8eb73fc376aaf7b6a6b9fb35",
@@ -25998,7 +26086,7 @@
         "packages/core/session/src/types.ts#EpochHeader"
       ],
       "sources": [
-        "packages/core/session/src/types.ts:241"
+        "packages/core/session/src/types.ts:239"
       ]
     },
     {
@@ -26174,7 +26262,7 @@
       "digest": "a81059ca06999da1e712414520c2c65e491d052fcf9640fae20aa38f0a5dc735",
       "names": [],
       "sources": [
-        "packages/core/session/src/types.ts:384",
+        "packages/core/session/src/types.ts:382",
         "packages/core/tools/src/types.ts:27"
       ]
     },
@@ -26219,6 +26307,11 @@
       ]
     },
     {
+      "digest": "a9c1e6a8ab2007f9d41d7314ae81a2c5568acede33c31e0e2a78b1c1fee0bb28",
+      "names": [],
+      "sources": []
+    },
+    {
       "digest": "aa0957eca50aeb28bcd2e6930b95809926edacb550c8c340ba526ba6b861b3d8",
       "names": [],
       "sources": []
@@ -26256,7 +26349,7 @@
       "digest": "ab7ec5f9eb2c6dfacca5da4c37cf7ba85d04172053ee6b1ebf1709ffcd99c1a7",
       "names": [],
       "sources": [
-        "packages/core/session/src/types.ts:215",
+        "packages/core/session/src/types.ts:213",
         "packages/llm/llm/src/types.ts:159"
       ]
     },
@@ -26278,7 +26371,7 @@
       "digest": "ad0c38a0adb82a94c925456df41586d9b5f9202fca18593eae2213d4445b4585",
       "names": [],
       "sources": [
-        "packages/core/session/src/types.ts:391"
+        "packages/core/session/src/types.ts:389"
       ]
     },
     {
@@ -26302,7 +26395,7 @@
         "packages/interaction/commands/src/types.ts#CommandSource"
       ],
       "sources": [
-        "packages/core/session/src/types.ts:191",
+        "packages/core/session/src/types.ts:189",
         "packages/interaction/commands/src/types.ts:75",
         "packages/interaction/commands/src/types.ts:79",
         "packages/llm/llm/src/message.ts:111",
@@ -26369,7 +26462,7 @@
         "packages/core/session/src/types.ts#RequestContext"
       ],
       "sources": [
-        "packages/core/session/src/types.ts:255"
+        "packages/core/session/src/types.ts:253"
       ]
     },
     {
@@ -26490,7 +26583,7 @@
       "digest": "b6ef9c6210be8350cd465f485cf520031fffa6bf3809c61a1e713e834c5982d0",
       "names": [],
       "sources": [
-        "packages/core/session/src/types.ts:203"
+        "packages/core/session/src/types.ts:201"
       ]
     },
     {
@@ -26604,11 +26697,6 @@
       "sources": []
     },
     {
-      "digest": "bb1ab3d08f49a9f3b265f844cd78d5c49813062a7b34b54904b426f85d0ff6e3",
-      "names": [],
-      "sources": []
-    },
-    {
       "digest": "bb94f3217aa56c8876bbff0b8460d6a73cbead545659abb29e76cd0cf2cb92d6",
       "names": [],
       "sources": []
@@ -26622,7 +26710,7 @@
       "digest": "bcf0caf62d964b2fcf5404bd5c909cfa9a21c3f3c96e6b7e36d9e33565223825",
       "names": [],
       "sources": [
-        "packages/core/session/src/types.ts:465"
+        "packages/core/session/src/types.ts:463"
       ]
     },
     {
@@ -26748,6 +26836,13 @@
       "sources": []
     },
     {
+      "digest": "ca4d782271911e4ac737853223220b4429b902a75b7daeeed3b8dadde47d9355",
+      "names": [],
+      "sources": [
+        "packages/avenlo/explain/src/tool-deferral.ts:32"
+      ]
+    },
+    {
       "digest": "ca59530d1a4f3e191b4032bc4a20eded0d827db8b5a7efb27b3af9e9b456c6f2",
       "names": [],
       "sources": [
@@ -26833,7 +26928,7 @@
       "digest": "d39f3b4970f03d93720bac5be187475e1a65a0970a70ac76a7d698080103d281",
       "names": [],
       "sources": [
-        "packages/avenlo/pet/src/types.ts:31"
+        "packages/avenlo/pet/src/types.ts:49"
       ]
     },
     {
@@ -26928,7 +27023,7 @@
       "digest": "db732b2b4aa62e212459ea3d47a92c39c98627ee1254a7b936433fc1d10e7183",
       "names": [],
       "sources": [
-        "packages/avenlo/companion/src/generation.ts:337"
+        "packages/avenlo/companion/src/generation.ts:364"
       ]
     },
     {
@@ -27080,14 +27175,14 @@
       "digest": "e481c46af3813e0010558e93f578b2986acd658404cec2d1679e3ac2a6c48654",
       "names": [],
       "sources": [
-        "packages/core/session/src/types.ts:298"
+        "packages/core/session/src/types.ts:296"
       ]
     },
     {
       "digest": "e4c18e294232c3ba6c9f1999f168263cc55956147cfe4121720899be8e52edd1",
       "names": [],
       "sources": [
-        "packages/core/session/src/types.ts:362"
+        "packages/core/session/src/types.ts:360"
       ]
     },
     {
@@ -27106,7 +27201,7 @@
         "packages/schedule/schedule/src/types.ts#EveryScheduleDispatchChange"
       ],
       "sources": [
-        "packages/schedule/schedule/src/types.ts:244"
+        "packages/schedule/schedule/src/types.ts:246"
       ]
     },
     {
@@ -27162,7 +27257,7 @@
       "digest": "eaa71be0fbf0f702df8ea6c11d0aa2f9782263d45a10d0fb14eda662f4bfe04c",
       "names": [],
       "sources": [
-        "packages/core/session/src/types.ts:197"
+        "packages/core/session/src/types.ts:195"
       ]
     },
     {
@@ -27179,7 +27274,7 @@
       "digest": "ec8b5ff7c77ca6893ac7ba5a0c5b2aefeb52f12c64450b7359660c2a7e8a53d7",
       "names": [],
       "sources": [
-        "packages/core/session/src/types.ts:229"
+        "packages/core/session/src/types.ts:227"
       ]
     },
     {
@@ -27203,7 +27298,7 @@
         "packages/schedule/schedule/src/types.ts#ScheduleCreateChange"
       ],
       "sources": [
-        "packages/schedule/schedule/src/types.ts:223"
+        "packages/schedule/schedule/src/types.ts:225"
       ]
     },
     {
@@ -27215,8 +27310,8 @@
       "digest": "ef11a3b7fa2033ae4279545ff8a8a2ee4e301b9b73e5b91654c48e6d08283545",
       "names": [],
       "sources": [
-        "packages/core/session/src/types.ts:300",
-        "packages/core/session/src/types.ts:302"
+        "packages/core/session/src/types.ts:298",
+        "packages/core/session/src/types.ts:300"
       ]
     },
     {
@@ -27249,7 +27344,7 @@
         "packages/core/session/src/types.ts#TurnEndReason"
       ],
       "sources": [
-        "packages/core/session/src/types.ts:233"
+        "packages/core/session/src/types.ts:231"
       ]
     },
     {
@@ -27299,6 +27394,13 @@
       ],
       "sources": [
         "packages/llm/llm/src/types.ts:414"
+      ]
+    },
+    {
+      "digest": "f3b8c72c217c2bfbf3c68e3672fc1b44206ab1763315cae0ffbc6579941ddabc",
+      "names": [],
+      "sources": [
+        "packages/interaction/user-approval/src/types.ts:73"
       ]
     },
     {
@@ -27383,7 +27485,7 @@
       "digest": "f90eb4ab2d3897bc20c521a038e3119d581f791ec974b1a0004f63a8ab9e232d",
       "names": [],
       "sources": [
-        "packages/core/session/src/types.ts:289",
+        "packages/core/session/src/types.ts:287",
         "packages/deliverables/workspace-changes/src/types.ts:106"
       ]
     },

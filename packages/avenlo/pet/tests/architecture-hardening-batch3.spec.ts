@@ -38,7 +38,7 @@ function baseProfile(): PetProfile {
 
 describe('pet proactive engine batch 3 hardening', () => {
   it('aborts in-flight Tier B immediately on onTurnStart() and still accounts spent prompt tokens', async () => {
-    let nowMs = new Date(2026, 10, 21, 10, 0, 0).getTime()
+    const nowMs = new Date(2026, 10, 21, 10, 0, 0).getTime()
     let sawAbort = false
     const fakeAgent = {
       status: 'idle',

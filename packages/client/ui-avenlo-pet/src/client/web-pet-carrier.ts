@@ -710,7 +710,7 @@ export function createBrowserPetCarrier(): BrowserPetCarrier | undefined {
       toggleSleep: () => { toggleSleep(slot) },
       feedTreat: (treat) => { feedTreat(slot, treat) },
       playRandomAction: () => playRandomAction(slot),
-      playNamedAction: (actionName) => playNamedAction(slot, actionName),
+      playNamedAction: actionName => playNamedAction(slot, actionName),
       resetPosition: () => {
         stopActiveMotion(slot, true)
         state.userDragged = false

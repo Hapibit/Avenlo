@@ -543,6 +543,35 @@ describe('SystemPrompt', () => {
     expect(second.tools).toEqual([{ name: 't', description: 'tool', parameters: { type: 'object', properties: {} } }])
   })
 
+  it('isolates tool parameters across waterfall listener mutations in repeated assemblies', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false })
+    const providerParams = { type: 'object' as const, properties: { path: { type: 'string' } } }
+    ctx.systemPrompt.tools(() => ({
+      schemas: [{ name: 'inspect_file', description: 'Inspect', parameters: providerParams }],
+    }))
+
+    const observedInjections: unknown[] = []
+    ctx.on('system-prompt/assemble', (assembly, _context, next) => {
+      const toolSchema = assembly.tools[0]
+      if (toolSchema !== undefined) {
+        const props = (toolSchema.parameters as { properties: Record<string, unknown> }).properties
+        observedInjections.push(props['injectedByListener'])
+        props['injectedByListener'] = { type: 'boolean' }
+      }
+      return next()
+    })
+
+    const first = await ctx.systemPrompt.assemble()
+    const second = await ctx.systemPrompt.assemble()
+    expect(observedInjections).toEqual([undefined, undefined])
+    expect((first.tools[0]?.parameters as { properties: Record<string, unknown> }).properties['injectedByListener'])
+      .toEqual({ type: 'boolean' })
+    expect((second.tools[0]?.parameters as { properties: Record<string, unknown> }).properties['injectedByListener'])
+      .toEqual({ type: 'boolean' })
+    expect(Object.hasOwn(providerParams.properties, 'injectedByListener')).toBe(false)
+  })
+
   it('filters out empty section text from renderPrompt', () => {
     const result = renderPrompt({
       sections: [

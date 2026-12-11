@@ -674,6 +674,12 @@ export async function writeFileAtomic(
 /** Line ending style detected before LF normalization. */
 export type LineEndings = 'LF' | 'CRLF'
 
+/** Raw line-ending composition detected in a file before LF normalization. */
+export type FileLineEndings = 'lf' | 'crlf' | 'mixed'
+
+const MAX_EDIT_PREVIEW_CHARS = 120
+const NEAREST_LINE_SIMILARITY_THRESHOLD = 0.4
+
 /**
  * Collapse CRLF to LF — the canonical in-memory form every edit/diff basis
  * uses. Lone `\r` bytes (not followed by `\n`) are left untouched.
@@ -689,6 +695,13 @@ function detectLineEndings(raw: string): LineEndings {
   const crlfCount = sample.split('\r\n').length - 1
   const lfCount = sample.split('\n').length - 1 - crlfCount
   return crlfCount > lfCount ? 'CRLF' : 'LF'
+}
+
+function detectRawLineEndings(raw: string): FileLineEndings {
+  const hasCrlf = raw.includes('\r\n')
+  const hasBareLf = /(?:^|[^\r])\n/u.test(raw)
+  if (hasCrlf && hasBareLf) return 'mixed'
+  return hasCrlf ? 'crlf' : 'lf'
 }
 
 /**
@@ -726,13 +739,17 @@ export async function readForEdit(
   absolutePath: string,
   displayPath: string,
   signal?: AbortSignal,
-): Promise<{ content: string; lineEndings: LineEndings }> {
+): Promise<{ content: string; lineEndings: LineEndings; rawLineEndings: FileLineEndings }> {
   throwIfAborted(signal, 'edit')
   const buffer = await readFileAbortable(absolutePath, 'edit', signal)
   throwIfAborted(signal, 'edit')
   if (buffer.includes(0)) throw new FsError(`cannot edit "${displayPath}": binary file`, 'FS_NOT_TEXT')
   const raw = decodeUtf8(buffer, 'edit', displayPath)
-  return { content: normalizeLineEndings(raw), lineEndings: detectLineEndings(raw) }
+  return {
+    content: normalizeLineEndings(raw),
+    lineEndings: detectLineEndings(raw),
+    rawLineEndings: detectRawLineEndings(raw),
+  }
 }
 
 /**
@@ -800,6 +817,261 @@ export async function readTextForDiff(
   }
 }
 
+function formatLineRange(startLine: number, endLine: number): string {
+  return startLine === endLine ? `line ${startLine}` : `lines ${startLine}–${endLine}`
+}
+
+function sanitizeEditPreview(text: string): string {
+  const singleLine = text.replace(/\s+/g, ' ').trim()
+  if (singleLine.length <= MAX_EDIT_PREVIEW_CHARS) return singleLine
+  return `${singleLine.slice(0, MAX_EDIT_PREVIEW_CHARS - 3)}...`
+}
+
+function formatLineEndingContext(
+  oldString: string,
+  fileLineEndings?: LineEndings | FileLineEndings,
+): string {
+  const normalized = fileLineEndings?.toLowerCase()
+  if (normalized === 'crlf') return ' (file uses CRLF line endings)'
+  if (normalized === 'mixed') return ' (file uses mixed CRLF/LF line endings)'
+  if (normalized === 'lf' && oldString.includes('\r\n')) {
+    return ' (file uses LF line endings; old_string contained CRLF)'
+  }
+  return ''
+}
+
+function detectLoneCrDiagnostic(
+  content: string,
+  oldNorm: string,
+  displayPath: string,
+): string | undefined {
+  if (!content.includes('\r') && !oldNorm.includes('\r')) return undefined
+  const contentCrNorm = content.replace(/\r(?!\n)/g, '\n')
+  const oldCrNorm = oldNorm.replaceAll('\r', '\n')
+  const matchIndex = contentCrNorm.indexOf(oldCrNorm)
+  if (matchIndex === -1) return undefined
+  const startLine = contentCrNorm.slice(0, matchIndex).split('\n').length
+  const endLine = startLine + oldCrNorm.split('\n').length - 1
+  return `old_string was not found in "${displayPath}": lone \\r line endings prevented a literal match at ${formatLineRange(startLine, endLine)}`
+}
+
+function stripTrailingHorizontal(line: string): string {
+  return line.replace(/[ \t]+$/g, '')
+}
+
+function trimHorizontal(line: string): string {
+  return line.replace(/^[ \t]+|[ \t]+$/g, '')
+}
+
+function leadingHorizontalWs(line: string): string {
+  const trimmed = line.replace(/^[ \t]+/, '')
+  return line.slice(0, line.length - trimmed.length)
+}
+
+function trailingHorizontalWs(line: string): string {
+  const trimmed = line.replace(/[ \t]+$/, '')
+  return line.slice(trimmed.length)
+}
+
+function describeHorizontalWs(ws: string): string {
+  if (ws.length === 0) return 'none'
+  let tabs = 0
+  let spaces = 0
+  for (let i = 0; i < ws.length; i += 1) {
+    if (ws[i] === '\t') tabs += 1
+    else spaces += 1
+  }
+  if (tabs > 0 && spaces > 0) return `${ws.length} chars (${spaces} spaces, ${tabs} tabs)`
+  if (tabs > 0) return `${tabs} tab${tabs === 1 ? '' : 's'}`
+  return `${spaces} space${spaces === 1 ? '' : 's'}`
+}
+
+function describeWhitespaceDifference(actual: string, expected: string): string {
+  const actualLead = leadingHorizontalWs(actual)
+  const expectedLead = leadingHorizontalWs(expected)
+  const actualTrail = trailingHorizontalWs(actual)
+  const expectedTrail = trailingHorizontalWs(expected)
+  const leadDiffers = actualLead !== expectedLead
+  const trailDiffers = actualTrail !== expectedTrail
+  if (leadDiffers && trailDiffers) {
+    return `has ${describeHorizontalWs(actualLead)} leading / ${describeHorizontalWs(actualTrail)} trailing whitespace (expected ${describeHorizontalWs(expectedLead)} leading / ${describeHorizontalWs(expectedTrail)} trailing)`
+  }
+  if (leadDiffers) {
+    return `has ${describeHorizontalWs(actualLead)} leading whitespace (expected ${describeHorizontalWs(expectedLead)})`
+  }
+  return `has ${describeHorizontalWs(actualTrail)} trailing whitespace (expected ${describeHorizontalWs(expectedTrail)})`
+}
+
+interface WhitespaceWindowMatch {
+  startLine: number
+  endLine: number
+  diffLine: number
+  actual: string
+  expected: string
+}
+
+function findNormalizedWindowWithDiff(
+  contentLines: readonly string[],
+  oldLines: readonly string[],
+  normalize: (line: string) => string,
+): WhitespaceWindowMatch | undefined {
+  const limit = contentLines.length - oldLines.length
+  for (let start = 0; start <= limit; start += 1) {
+    const windowLines = contentLines.slice(start, start + oldLines.length)
+    const pairs = windowLines.map((actual, offset) => ({
+      lineNum: start + offset + 1,
+      actual,
+      expected: oldLines.slice(offset, offset + 1).join(''),
+    }))
+    let firstDiff: (typeof pairs)[number] | undefined
+    for (const pair of pairs) {
+      if (normalize(pair.actual) !== normalize(pair.expected)) {
+        firstDiff = undefined
+        break
+      }
+      if (firstDiff === undefined && pair.actual !== pair.expected) {
+        firstDiff = pair
+      }
+    }
+    if (firstDiff !== undefined) {
+      return {
+        startLine: start + 1,
+        endLine: start + oldLines.length,
+        diffLine: firstDiff.lineNum,
+        actual: firstDiff.actual,
+        expected: firstDiff.expected,
+      }
+    }
+  }
+  return undefined
+}
+
+function detectWhitespaceMismatch(
+  contentLines: readonly string[],
+  oldLines: readonly string[],
+  displayPath: string,
+  lineEndingNote: string,
+): string | undefined {
+  if (!oldLines.some(line => trimHorizontal(line).length > 0)) return undefined
+  const match = findNormalizedWindowWithDiff(contentLines, oldLines, stripTrailingHorizontal)
+    ?? findNormalizedWindowWithDiff(contentLines, oldLines, trimHorizontal)
+  if (match === undefined) return undefined
+  const rangeLabel = formatLineRange(match.startLine, match.endLine)
+  const wsSummary = describeWhitespaceDifference(match.actual, match.expected)
+  const preview = sanitizeEditPreview(match.actual)
+  return `Indentation or whitespace mismatch at ${rangeLabel} in "${displayPath}": line ${match.diffLine} ${wsSummary}; actual "${preview}"${lineEndingNote}`
+}
+
+function diceCoefficient(sharedCount: number, leftSize: number, rightSize: number): number {
+  const total = leftSize + rightSize
+  if (total === 0) return 0
+  return (2 * sharedCount) / total
+}
+
+function extractTokens(text: string): Set<string> {
+  const tokens = text.toLowerCase().match(/[a-z0-9_]+/g)
+  return new Set(tokens ?? [])
+}
+
+function tokenDice(leftText: string, rightText: string): number {
+  const left = extractTokens(leftText)
+  const right = extractTokens(rightText)
+  let shared = 0
+  for (const token of left) {
+    if (right.has(token)) shared += 1
+  }
+  return diceCoefficient(shared, left.size, right.size)
+}
+
+function buildBigrams(text: string): Map<string, number> {
+  const counts = new Map<string, number>()
+  const lower = text.toLowerCase()
+  for (let i = 0; i < lower.length - 1; i += 1) {
+    const gram = lower.slice(i, i + 2)
+    counts.set(gram, (counts.get(gram) ?? 0) + 1)
+  }
+  return counts
+}
+
+function bigramDice(leftText: string, rightText: string): number {
+  const left = buildBigrams(leftText)
+  const right = buildBigrams(rightText)
+  let shared = 0
+  for (const [gram, leftCount] of left) {
+    const rightCount = right.get(gram)
+    if (rightCount !== undefined) {
+      shared += Math.min(leftCount, rightCount)
+    }
+  }
+  const leftTotal = Math.max(0, leftText.length - 1)
+  const rightTotal = Math.max(0, rightText.length - 1)
+  return diceCoefficient(shared, leftTotal, rightTotal)
+}
+
+function lineSimilarity(actualTrimmed: string, anchor: string): number {
+  if (actualTrimmed === anchor) return 1
+  const lowerActual = actualTrimmed.toLowerCase()
+  const lowerAnchor = anchor.toLowerCase()
+  if (lowerAnchor.length >= 4 && lowerActual.includes(lowerAnchor)) {
+    return Math.max(0.5, (2 * lowerAnchor.length) / (lowerActual.length + lowerAnchor.length))
+  }
+  return Math.max(tokenDice(actualTrimmed, anchor), bigramDice(actualTrimmed, anchor))
+}
+
+function findNearestLineHint(
+  contentLines: readonly string[],
+  oldLines: readonly string[],
+): { line: number; preview: string } | undefined {
+  const nonEmptyAnchors = oldLines.map(line => line.trim()).filter(line => line.length > 0)
+  if (nonEmptyAnchors.length === 0) return undefined
+  const substantialAnchors = nonEmptyAnchors.filter(anchor => anchor.length >= 4)
+  const anchors = substantialAnchors.length > 0 ? substantialAnchors : nonEmptyAnchors
+  const uniqueAnchors = [...new Set(anchors)].sort((left, right) => right.length - left.length).slice(0, 3)
+
+  let bestScore = 0
+  let bestLine = 0
+  let bestRaw = ''
+  for (const [index, rawLine] of contentLines.entries()) {
+    const trimmed = rawLine.trim()
+    if (trimmed.length === 0) continue
+    for (const anchor of uniqueAnchors) {
+      const score = lineSimilarity(trimmed, anchor)
+      if (score > bestScore) {
+        bestScore = score
+        bestLine = index + 1
+        bestRaw = rawLine
+      }
+    }
+  }
+  if (bestScore < NEAREST_LINE_SIMILARITY_THRESHOLD) return undefined
+  return { line: bestLine, preview: sanitizeEditPreview(bestRaw) }
+}
+
+function buildEditNotFoundMessage(
+  content: string,
+  oldString: string,
+  oldNorm: string,
+  displayPath: string,
+  fileLineEndings?: LineEndings | FileLineEndings,
+): string {
+  const loneCr = detectLoneCrDiagnostic(content, oldNorm, displayPath)
+  if (loneCr !== undefined) return loneCr
+
+  const lineEndingNote = formatLineEndingContext(oldString, fileLineEndings)
+  const contentLines = content.split('\n')
+  const oldLines = oldNorm.split('\n')
+
+  const wsMismatch = detectWhitespaceMismatch(contentLines, oldLines, displayPath, lineEndingNote)
+  if (wsMismatch !== undefined) return wsMismatch
+
+  const nearest = findNearestLineHint(contentLines, oldLines)
+  if (nearest !== undefined) {
+    return `old_string was not found in "${displayPath}"${lineEndingNote}. Nearest similar content near line ${nearest.line}: "${nearest.preview}"`
+  }
+
+  return `old_string was not found in "${displayPath}"${lineEndingNote}`
+}
+
 /**
  * Apply a literal replacement to LF-normalized content. Empty or missing search text throws
  * `FS_EDIT_NOT_FOUND`; multiple matches throw `FS_AMBIGUOUS_EDIT` unless `replaceAll` is true.
@@ -809,6 +1081,7 @@ export async function readTextForDiff(
  * @param newString - literal replacement text, normalized the same way.
  * @param replaceAll - replace every match instead of requiring exactly one.
  * @param displayPath - the caller-facing path used in error messages.
+ * @param fileLineEndings - raw file line-ending style for richer failure diagnostics.
  * @returns the edited LF-normalized content plus how many occurrences were replaced.
  */
 export function applyLiteralEdit(
@@ -817,6 +1090,7 @@ export function applyLiteralEdit(
   newString: string,
   replaceAll: boolean,
   displayPath: string,
+  fileLineEndings?: LineEndings | FileLineEndings,
 ): { content: string; replacements: number } {
   const oldNorm = normalizeLineEndings(oldString)
   if (oldNorm.length === 0) {
@@ -825,7 +1099,10 @@ export function applyLiteralEdit(
   const newNorm = normalizeLineEndings(newString)
   const replacements = countOccurrences(content, oldNorm)
   if (replacements === 0) {
-    throw new FsError(`old_string was not found in "${displayPath}"`, 'FS_EDIT_NOT_FOUND')
+    throw new FsError(
+      buildEditNotFoundMessage(content, oldString, oldNorm, displayPath, fileLineEndings),
+      'FS_EDIT_NOT_FOUND',
+    )
   }
   if (!replaceAll && replacements > 1) {
     throw new FsError(`old_string matched ${replacements} times in "${displayPath}"; provide a more specific old_string or set replace_all to true`, 'FS_AMBIGUOUS_EDIT')

@@ -200,7 +200,12 @@ export async function loadOrInitializeCollectionOnDisk(
   limits: PetLimits,
   assets: PetAssets,
   signal: AbortSignal,
-): Promise<{ readonly collection: PetCollectionState; readonly appearances: Map<PetId, ValidatedAppearance | null>; readonly bytes: Buffer; readonly commitDisk: () => Promise<void> }> {
+): Promise<{
+  readonly collection: PetCollectionState
+  readonly appearances: Map<PetId, ValidatedAppearance | null>
+  readonly bytes: Buffer
+  readonly commitDisk: () => Promise<void>
+}> {
   let raw: Buffer
   try {
     raw = await readFile(path)

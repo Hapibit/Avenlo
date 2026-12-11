@@ -7,9 +7,24 @@ const MAX_USER_TEXT_CHARS = 320
 const MAX_REPLY_TEXT_CHARS = 240
 const MAX_SUMMARY_CHARS = 420
 
-const FILLER_ONLY_RE = /^(?:[嗯啊哦呃唔唉哈嘿喂好行的呀呢吧嘛喔噢]+|好的|好吧|好呀|你好|喂喂|收到|谢谢|行吧|可以|没事|拜拜|再见|ok|okay|yes|yeah|yep|no|nope|hi|hello|hey|bye|thanks|thank you|uh|um|hmm)+$/iu
-const SECRET_PATTERN_RE = /\b(?:sk-[a-z0-9_-]{12,}|gh[pousr]_[a-z0-9]{12,}|xox[baprs]-[a-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|Bearer\s+[A-Za-z0-9._~+/-]{12,})\b|(?:api[_ -]?key|access[_ -]?token|secret[_ -]?key|password|passwd|密码|密钥|口令|私钥)\s*[:=：]\s*\S{4,}/iu
-const COMMITMENT_CUE_RE = /(?:记得|别忘|不要忘|提醒我|约定|约好|答应|说好了|回头|等会儿|待会儿|一会儿|今晚|明早|明天|明晚|后天|这周|周末|下周|下个月|一定要|别错过|准时|remind\s+me|don['’]?t\s+forget|promise|tomorrow|tonight|next\s+week|this\s+weekend)/iu
+const FILLER_ONLY_RE = new RegExp(
+  '^(?:你好|收到|谢谢|可以|没事|拜拜|再见'
+  + '|thankyou|thanks|okay|hello|yeah|nope|yep|yes|hey|bye|hmm|ok|no|hi|uh|um'
+  + '|[嗯啊哦呃唔唉哈嘿喂好行的呀呢吧嘛喔噢])+$',
+  'iu',
+)
+const SECRET_PATTERN_RE = new RegExp(
+  '\\b(?:sk-[a-z0-9_-]{12,}|gh[pousr]_[a-z0-9]{12,}|xox[baprs]-[a-z0-9-]{10,}'
+  + '|AIza[0-9a-z_-]{20,}|Bearer\\s+[a-z0-9._~+/-]{12,})\\b'
+  + '|(?:api[_ -]?key|access[_ -]?token|secret[_ -]?key|password|passwd|密码|密钥|口令|私钥)\\s*[:=：]\\s*\\S{4,}',
+  'iu',
+)
+const COMMITMENT_CUE_RE = new RegExp(
+  '(?:记得|别忘|不要忘|提醒我|约定|约好|答应|说好了|回头|等会儿|待会儿|一会儿'
+  + '|今晚|明早|明天|明晚|后天|这周|周末|下周|下个月|一定要|别错过|准时'
+  + '|remind\\s+me|don[\'’]?t\\s+forget|promise|tomorrow|tonight|next\\s+week|this\\s+weekend)',
+  'iu',
+)
 
 /** Single meaningful user/assistant voice exchange extracted for post-hangup precipitation. */
 export interface VoiceHangupExchange {
@@ -93,7 +108,7 @@ export function extractVoicePrecipitationPayload(
   const seenUserKeys = new Set<string>()
 
   for (let i = 0; i < spoken.length; i += 1) {
-    const line = spoken[i]
+    const line = spoken.at(i)
     if (line === undefined || line.role !== 'user') continue
     const userText = cleanLine(line.text, MAX_USER_TEXT_CHARS)
     if (!isMeaningfulUserUtterance(userText)) continue
@@ -102,7 +117,7 @@ export function extractVoicePrecipitationPayload(
     seenUserKeys.add(dedupeKey)
 
     let replyText: string | undefined
-    const next = spoken[i + 1]
+    const next = spoken.at(i + 1)
     if (next !== undefined && next.role === 'assistant') {
       const candidate = cleanLine(next.text, MAX_REPLY_TEXT_CHARS)
       if (candidate.length > 0 && !SECRET_PATTERN_RE.test(candidate)) {

@@ -936,6 +936,16 @@ describe('writeFileAtomic — temp-file safety', () => {
   })
 })
 
+function captureFsError(run: () => unknown): FsError {
+  try {
+    run()
+  } catch (error: unknown) {
+    expect(error).toBeInstanceOf(FsError)
+    return error as FsError
+  }
+  throw new Error('Expected FsError to be thrown')
+}
+
 describe('applyLiteralEdit', () => {
   it('replaces a unique match', () => {
     expect(applyLiteralEdit('a b c', 'b', 'X', false, 'f')).toEqual({ content: 'a X c', replacements: 1 })
@@ -960,9 +970,165 @@ describe('applyLiteralEdit', () => {
   it('matches across normalized line endings', () => {
     expect(applyLiteralEdit('one\ntwo', 'one\ntwo', 'x', false, 'f').replacements).toBe(1)
   })
+
+  it('reports lone-CR line endings when \\r normalization yields a match', () => {
+    expect(() => applyLiteralEdit('alpha\rbeta\rgamma', 'alpha\nbeta', 'X', false, 'f')).toThrow(
+      expect.objectContaining({
+        code: 'FS_EDIT_NOT_FOUND',
+        message: 'old_string was not found in "f": lone \\r line endings prevented a literal match at lines 1–2',
+      }),
+    )
+    expect(() => applyLiteralEdit('alpha\nbeta', 'alpha\rbeta', 'X', false, 'f')).toThrow(
+      expect.objectContaining({
+        code: 'FS_EDIT_NOT_FOUND',
+        message: 'old_string was not found in "f": lone \\r line endings prevented a literal match at lines 1–2',
+      }),
+    )
+    expect(() => applyLiteralEdit('alpha\rgamma', 'completely_unrelated_xyz', 'X', false, 'f')).toThrow(
+      expect.objectContaining({
+        code: 'FS_EDIT_NOT_FOUND',
+        message: 'old_string was not found in "f"',
+      }),
+    )
+  })
+
+  it('reports trailing whitespace mismatch with exact line range and whitespace counts', () => {
+    const singleErr = captureFsError(() =>
+      applyLiteralEdit('const x = 1  \nconst y = 2', 'const x = 1\nconst y = 2', 'X', false, 'f'),
+    )
+    expect(singleErr.code).toBe('FS_EDIT_NOT_FOUND')
+    expect(singleErr.message).toContain(
+      'Indentation or whitespace mismatch at lines 1–2 in "f": line 1 has 2 spaces trailing whitespace (expected none)',
+    )
+
+    const singleLineErr = captureFsError(() =>
+      applyLiteralEdit('const x = 1  ', 'const x = 1    ', 'X', false, 'f'),
+    )
+    expect(singleLineErr.code).toBe('FS_EDIT_NOT_FOUND')
+    expect(singleLineErr.message).toContain(
+      'Indentation or whitespace mismatch at line 1 in "f": line 1 has 2 spaces trailing whitespace (expected 4 spaces)',
+    )
+
+    const tabErr = captureFsError(() =>
+      applyLiteralEdit('alpha\t\nbeta', 'alpha\nbeta\t', 'X', false, 'f'),
+    )
+    expect(tabErr.code).toBe('FS_EDIT_NOT_FOUND')
+    expect(tabErr.message).toContain(
+      'Indentation or whitespace mismatch at lines 1–2 in "f": line 1 has 1 tab trailing whitespace (expected none)',
+    )
+  })
+
+  it('reports leading indentation mismatch across spaces, tabs, and mixed whitespace', () => {
+    const spacesErr = captureFsError(() =>
+      applyLiteralEdit('  alpha\n    beta\n  gamma', 'alpha\n  beta\ngamma', 'X', false, 'f'),
+    )
+    expect(spacesErr.code).toBe('FS_EDIT_NOT_FOUND')
+    expect(spacesErr.message).toContain(
+      'Indentation or whitespace mismatch at lines 1–3 in "f": line 1 has 2 spaces leading whitespace (expected none)',
+    )
+
+    const tabsErr = captureFsError(() =>
+      applyLiteralEdit('\t\titem\n\t\tnext', '\titem\n\tnext', 'X', false, 'f'),
+    )
+    expect(tabsErr.code).toBe('FS_EDIT_NOT_FOUND')
+    expect(tabsErr.message).toContain('line 1 has 2 tabs leading whitespace (expected 1 tab)')
+
+    const mixedErr = captureFsError(() =>
+      applyLiteralEdit(' \t  item ', '  item  ', 'X', false, 'f'),
+    )
+    expect(mixedErr.code).toBe('FS_EDIT_NOT_FOUND')
+    expect(mixedErr.message).toContain(
+      'line 1 has 4 chars (3 spaces, 1 tabs) leading / 1 space trailing whitespace (expected 2 spaces leading / 2 spaces trailing)',
+    )
+  })
+
+  it('does not falsely match blank lines when oldString is whitespace-only', () => {
+    const err = captureFsError(() => applyLiteralEdit('first\n\nlast', '   ', 'X', false, 'f'))
+    expect(err.code).toBe('FS_EDIT_NOT_FOUND')
+    expect(err.message).toBe('old_string was not found in "f"')
+  })
+
+  it('includes file line-ending metadata on mismatch for CRLF, mixed, and LF-with-CRLF-input files', () => {
+    const crlfErr = captureFsError(() =>
+      applyLiteralEdit('const a = 1', 'totally_missing', 'X', false, 'f', 'crlf'),
+    )
+    expect(crlfErr.code).toBe('FS_EDIT_NOT_FOUND')
+    expect(crlfErr.message).toBe('old_string was not found in "f" (file uses CRLF line endings)')
+
+    const mixedErr = captureFsError(() =>
+      applyLiteralEdit('const a = 1', 'totally_missing', 'X', false, 'f', 'mixed'),
+    )
+    expect(mixedErr.code).toBe('FS_EDIT_NOT_FOUND')
+    expect(mixedErr.message).toBe('old_string was not found in "f" (file uses mixed CRLF/LF line endings)')
+
+    const lfErr = captureFsError(() =>
+      applyLiteralEdit('const a = 1', 'totally\r\nmissing', 'X', false, 'f', 'lf'),
+    )
+    expect(lfErr.code).toBe('FS_EDIT_NOT_FOUND')
+    expect(lfErr.message).toBe('old_string was not found in "f" (file uses LF line endings; old_string contained CRLF)')
+  })
+
+  it('provides nearest line-number hint with <= 120-char single-line preview and falls back cleanly', () => {
+    const content = [
+      'header line',
+      '---',
+      'export function calculateTotal(items: readonly Item[]): number {',
+      '  const subtotal = items.reduce((sum, item) => sum + item.price, 0)',
+      `  const veryLongDiagnosticLine = "${'x'.repeat(140)}"`,
+      '}',
+    ].join('\n')
+
+    const multiErr = captureFsError(() =>
+      applyLiteralEdit(
+        content,
+        'export function calculateTotal(items: readonly Item[]): number {\n  return 0\n}',
+        'X',
+        false,
+        'f',
+      ),
+    )
+    expect(multiErr.code).toBe('FS_EDIT_NOT_FOUND')
+    expect(multiErr.message).toBe(
+      'old_string was not found in "f". Nearest similar content near line 3: "export function calculateTotal(items: readonly Item[]): number {"',
+    )
+
+    const caseErr = captureFsError(() => applyLiteralEdit(content, 'CalculateTotal', 'X', false, 'f'))
+    expect(caseErr.code).toBe('FS_EDIT_NOT_FOUND')
+    expect(caseErr.message).toContain('Nearest similar content near line 3:')
+
+    const longErr = captureFsError(() =>
+      applyLiteralEdit(content, `const veryLongDiagnosticLine = "${'x'.repeat(130)}"`, 'X', false, 'f'),
+    )
+    expect(longErr.code).toBe('FS_EDIT_NOT_FOUND')
+    expect(longErr.message).toMatch(/Nearest similar content near line 5: ".{117}\.\.\."$/)
+
+    const shortErr = captureFsError(() => applyLiteralEdit('ab\ncd', 'ac', 'X', false, 'f'))
+    expect(shortErr.code).toBe('FS_EDIT_NOT_FOUND')
+    expect(shortErr.message).toBe('old_string was not found in "f"')
+
+    const emptyErr = captureFsError(() => applyLiteralEdit('', 'missing', 'X', false, 'f'))
+    expect(emptyErr.code).toBe('FS_EDIT_NOT_FOUND')
+    expect(emptyErr.message).toBe('old_string was not found in "f"')
+
+    const punctErr = captureFsError(() => applyLiteralEdit('---', '+++', 'X', false, 'f'))
+    expect(punctErr.code).toBe('FS_EDIT_NOT_FOUND')
+    expect(punctErr.message).toBe('old_string was not found in "f"')
+
+    const singleCharErr = captureFsError(() => applyLiteralEdit('a', 'b', 'X', false, 'f'))
+    expect(singleCharErr.code).toBe('FS_EDIT_NOT_FOUND')
+    expect(singleCharErr.message).toBe('old_string was not found in "f"')
+  })
 })
 
 describe('readForEdit + restoreLineEndings', () => {
+  it('detects lf, crlf, and mixed raw line endings', async () => {
+    const lfFile = join(dir, 'lf.txt')
+    const mixedFile = join(dir, 'mixed.txt')
+    await writeFile(lfFile, 'one\ntwo\n')
+    await writeFile(mixedFile, 'one\r\ntwo\nthree\r\n')
+    expect((await readForEdit(lfFile, lfFile)).rawLineEndings).toBe('lf')
+    expect((await readForEdit(mixedFile, mixedFile)).rawLineEndings).toBe('mixed')
+  })
   it('round-trips CRLF: matches on LF, writes back CRLF', async () => {
     const file = join(dir, 'crlf.txt')
     await writeFile(file, 'one\r\ntwo\r\n')

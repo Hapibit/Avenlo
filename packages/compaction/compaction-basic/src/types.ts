@@ -38,6 +38,12 @@ export interface CompactionPolicyConfig {
    * is ready before the hard pressure threshold is crossed; set `false` (or omit) to disable. Defaults to `false`.
    */
   preCompactRatio?: number | false
+  /** Optional hard token ceiling on the Layer-2 compaction trigger threshold. */
+  maxThresholdTokens?: number
+  /** Optional hard token ceiling on the Layer-1 progressive masking trigger. */
+  maxProgressiveMaskTokens?: number
+  /** Optional hard token ceiling on the retained unsummarized recent tail. */
+  maxRetainTokens?: number
 }
 
 /** Exact provider/model override merged over the default compaction policy. */
@@ -76,6 +82,12 @@ interface ResolvedPolicyFields {
   readonly progressiveMaskRatio?: number
   /** Configured background pre-compaction fraction of `thresholdTokens` (`false` when explicitly disabled; omitted when off). */
   readonly preCompactRatio?: number | false
+  /** Optional hard token ceiling on the Layer-2 compaction trigger threshold. */
+  readonly maxThresholdTokens?: number
+  /** Optional hard token ceiling on the Layer-1 progressive masking trigger. */
+  readonly maxProgressiveMaskTokens?: number
+  /** Optional hard token ceiling on the retained unsummarized recent tail. */
+  readonly maxRetainTokens?: number
 }
 
 /** Validated immutable config whose target-specific defaults remain unresolved. */

@@ -5,7 +5,7 @@
 
 These diagrams show relationships that the generated catalogs do not. Use them to find package relationships, capability seams, event flow, model-facing tools, app composition, and runtime lifecycle paths. Exact signatures and type definitions still live in the [subsystem pages](subsystems/core.md) (types + the generated Cordis API regions) and [tool-catalog.md](tool-catalog.md).
 
-This index catalogs the repository's generated architecture and dependency graphs.
+This index summarizes the repository's generated architecture and dependency graphs.
 
 | Graph | Mode |
 | --- | --- |

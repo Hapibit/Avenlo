@@ -153,7 +153,7 @@ function scoreToken(token: string, candidate: string): number {
     let last = -1
     let matched = true
     for (let i = 0; i < token.length; i += 1) {
-      const found = word.indexOf(token[i]!, pos)
+      const found = word.indexOf(token.charAt(i), pos)
       if (found === -1) { matched = false; break }
       if (last !== -1 && found > last + 1) gaps += found - last - 1
       last = found
@@ -190,9 +190,8 @@ export function scorePaletteItem(item: PaletteItem, rawQuery: string): number {
   for (const token of tokens) {
     const stripped = token.startsWith('/') && token.length > 1 ? token.slice(1) : token
     let best = 0
-    for (let i = 0; i < fields.length; i += 1) {
+    for (const [i, field] of fields.entries()) {
       const weight = i === 0 ? 1.25 : i === 1 ? 1.15 : 1
-      const field = fields[i]!
       const direct = scoreToken(token, field)
       const withoutSlash = stripped !== token ? scoreToken(stripped, field) : 0
       const score = Math.max(direct, withoutSlash) * weight
@@ -402,7 +401,7 @@ export function buildPaletteItems(
     .slice(0, MAX_RECENT_SESSIONS)
 
   for (const row of recentSessions) {
-    const rawTitle = (row.displayTitle ?? row.title ?? '').trim()
+    const rawTitle = row.displayTitle.trim()
     const title = rawTitle !== '' ? rawTitle : t('palette.session.untitled')
     const ownerWorkspace = workspaceBySession.get(row.id)
     const isCurrent = row.id === snapshot.activeSessionId && snapshot.activePanelId === null
@@ -502,8 +501,14 @@ export function groupPaletteItems(
   t: TranslateNS<'command'>,
 ): readonly PaletteGroup[] {
   const trimmed = query.trim()
-  const buckets = new Map<PaletteCategory, PaletteItem[]>()
-  for (const category of CATEGORY_ORDER) buckets.set(category, [])
+  const buckets: Record<PaletteCategory, PaletteItem[]> = {
+    quick: [],
+    navigation: [],
+    workspaces: [],
+    sessions: [],
+    commands: [],
+    theme: [],
+  }
 
   const groupBestScore = new Map<PaletteCategory, number>()
 
@@ -512,10 +517,10 @@ export function groupPaletteItems(
       .filter(item => item.quickOrder !== undefined)
       .sort((a, b) => (a.quickOrder ?? 999) - (b.quickOrder ?? 999))
     const quickIds = new Set(quick.map(item => item.id))
-    buckets.get('quick')!.push(...quick)
+    buckets.quick.push(...quick)
     for (const item of items) {
       if (quickIds.has(item.id)) continue
-      buckets.get(item.category)!.push(item)
+      buckets[item.category].push(item)
     }
   } else {
     const scored = items
@@ -523,7 +528,7 @@ export function groupPaletteItems(
       .filter(entry => entry.score > 0)
       .sort((left, right) => right.score - left.score || left.index - right.index)
     for (const entry of scored) {
-      buckets.get(entry.item.category)!.push(entry.item)
+      buckets[entry.item.category].push(entry.item)
       const prev = groupBestScore.get(entry.item.category) ?? 0
       if (entry.score > prev) groupBestScore.set(entry.item.category, entry.score)
     }
@@ -536,7 +541,7 @@ export function groupPaletteItems(
 
   const groups: PaletteGroup[] = []
   for (const category of orderedCategories) {
-    const list = buckets.get(category)!
+    const list = buckets[category]
     if (list.length === 0) continue
     groups.push({
       id: category,
@@ -566,7 +571,7 @@ interface RuntimeWorkspaceSnapshot {
     readonly name?: string
     readonly directory?: string
     readonly path?: string
-    readonly sessionIds: readonly SessionId[]
+    readonly sessionIds?: readonly SessionId[] | undefined
   }[]
   readonly archivedSessionIds: readonly SessionId[]
 }
@@ -629,45 +634,62 @@ function isRuntimePluginNavigationService(value: unknown): value is RuntimePlugi
   return isObject(value) && typeof value.openList === 'function'
 }
 
+interface RuntimeSlotEntry {
+  readonly options: { readonly id?: string; readonly key?: string }
+  readonly store?: { readonly create?: () => RuntimeSettingsStoreInstance }
+}
+
+function isUnknownArray(value: unknown): value is readonly unknown[] {
+  return Array.isArray(value)
+}
+
+function isRuntimeSlotEntry(value: unknown): value is RuntimeSlotEntry {
+  return isObject(value) && isObject(value.options)
+}
+
+function readContextService(ctx: ClientContext, name: string): unknown {
+  return (ctx as unknown as { readonly get: (service: string) => unknown }).get(name)
+}
+
 function readLayoutService(ctx: ClientContext): RuntimeLayoutService | undefined {
-  const value: unknown = ctx.get('layout' as never)
+  const value = readContextService(ctx, 'layout')
   return isRuntimeLayoutService(value) ? value : undefined
 }
 
 function readWorkspacesService(ctx: ClientContext): RuntimeWorkspacesService | undefined {
-  const value: unknown = ctx.get('workspaces' as never)
+  const value = readContextService(ctx, 'workspaces')
   return isRuntimeWorkspacesService(value) ? value : undefined
 }
 
 function readUiWorkspaceService(ctx: ClientContext): RuntimeUiWorkspaceService | undefined {
-  const value: unknown = ctx.get('uiWorkspace' as never)
+  const value = readContextService(ctx, 'uiWorkspace')
   return isRuntimeUiWorkspaceService(value) ? value : undefined
 }
 
 function readThemeService(ctx: ClientContext): RuntimeThemeService | undefined {
-  const value: unknown = ctx.get('theme' as never)
+  const value = readContextService(ctx, 'theme')
   return isRuntimeThemeService(value) ? value : undefined
 }
 
 function readPluginNavigationService(ctx: ClientContext): RuntimePluginNavigationService | undefined {
-  const value: unknown = ctx.get('pluginNavigation' as never)
+  const value = readContextService(ctx, 'pluginNavigation')
   return isRuntimePluginNavigationService(value) ? value : undefined
 }
 
-function readSlotEntries(ctx: ClientContext, slotName: string): readonly {
-  readonly options: { readonly id?: string; readonly key?: string }
-  readonly store?: { create?: () => RuntimeSettingsStoreInstance }
-}[] {
-  const slots: unknown = ctx.get('slots' as never)
+function readSlotEntries(ctx: ClientContext, slotName: string): readonly RuntimeSlotEntry[] {
+  const slots = readContextService(ctx, 'slots')
   if (!isObject(slots) || typeof slots.entries !== 'function') return []
-  const result: unknown = (slots.entries as (name: string) => unknown)(slotName)
-  return Array.isArray(result) ? result : []
+  const registry = slots as { readonly entries: (name: string) => unknown }
+  const result: unknown = registry.entries(slotName)
+  if (!isUnknownArray(result)) return []
+  return result.filter(isRuntimeSlotEntry)
 }
 
 function subscribeSlot(ctx: ClientContext, slotName: string, listener: () => void): () => void {
-  const slots: unknown = ctx.get('slots' as never)
+  const slots = readContextService(ctx, 'slots')
   if (!isObject(slots) || typeof slots.subscribe !== 'function') return () => {}
-  const dispose: unknown = (slots.subscribe as (name: string, fn: () => void) => unknown)(slotName, listener)
+  const registry = slots as { readonly subscribe: (name: string, fn: () => void) => unknown }
+  const dispose: unknown = registry.subscribe(slotName, listener)
   return typeof dispose === 'function' ? dispose as () => void : () => {}
 }
 

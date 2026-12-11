@@ -142,7 +142,7 @@ export function sanitizeDiagnosticError(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error)
   const compact = raw.replace(/\s+/gu, ' ').trim()
   const redacted = compact
-    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}/giu, '$1 [REDACTED]')
+    .replace(/\b(Bearer|Basic)\s+[a-z0-9._~+/=-]{4,}/giu, '$1 [REDACTED]')
     .replace(/(authorization\s*[:=]\s*)([^\s,;]+)/giu, '$1[REDACTED]')
     .replace(/([?&](?:api[_-]?key|access[_-]?token|token|secret|password|auth)=)([^&\s]+)/giu, '$1[REDACTED]')
     .replace(/(\b(?:API_KEY|ACCESS_TOKEN|SECRET|PASSWORD|TOKEN)\s*=\s*)([^\s,;]+)/giu, '$1[REDACTED]')
@@ -156,7 +156,7 @@ function getLiveRegistry(ctx: Context): LiveRegistryLike | undefined {
 
 function readPatchPath(ctx: Context, overridePath?: string): string | null {
   if (overridePath !== undefined && overridePath.trim() !== '') return overridePath
-  const profile: unknown = ctx.get('profileContext' as never)
+  const profile: unknown = ctx.get('profileContext')
   if (isObject(profile) && typeof profile.patchPath === 'string' && profile.patchPath.trim() !== '') {
     return profile.patchPath
   }
@@ -164,7 +164,7 @@ function readPatchPath(ctx: Context, overridePath?: string): string | null {
 }
 
 function readHomePatchPath(ctx: Context, patchPath: string | null): string | null {
-  const profile: unknown = ctx.get('profileContext' as never)
+  const profile: unknown = ctx.get('profileContext')
   if (!isObject(profile) || typeof profile.home !== 'string' || profile.home.trim() === '') return null
   const candidate = join(profile.home, 'cordis.patch.yml')
   if (patchPath !== null && resolve(candidate) === resolve(patchPath)) return null
@@ -181,12 +181,12 @@ function isHmrReconcilerLike(value: unknown): value is HmrReconcilerLike {
 }
 
 function getHmrReconciler(ctx: Context): HmrReconcilerLike | undefined {
-  const hmr: unknown = ctx.get('hmr' as never)
+  const hmr: unknown = ctx.get('hmr')
   return isHmrReconcilerLike(hmr) ? hmr : undefined
 }
 
 function readLoaderMcpEntries(ctx: Context): readonly LoaderEntryLike[] {
-  const loader: unknown = ctx.get('loader' as never)
+  const loader: unknown = ctx.get('loader')
   if (!isObject(loader) || typeof loader.entries !== 'function') return []
   const raw: unknown = (loader.entries as () => unknown)()
   if (raw === null || raw === undefined || typeof raw !== 'object' || !(Symbol.iterator in raw)) return []
@@ -326,11 +326,12 @@ export function parseManagedMcpYaml(content: string): PersistedMcpServer[] {
   for (const line of lines) {
     if (line.trim() === '' || line.trim().startsWith('#')) continue
     const idMatch = /^\s{4}-\s+id:\s*(.+)$/u.exec(line)
-    if (idMatch !== null) {
+    const rawId = idMatch?.[1]
+    if (rawId !== undefined) {
       flush()
       activeDict = undefined
       current = {
-        id: String(parseJsonScalar(idMatch[1]!)),
+        id: String(parseJsonScalar(rawId)),
         serverName: '',
         transport: 'stdio',
         enabled: true,
@@ -367,7 +368,7 @@ export function parseManagedMcpYaml(content: string): PersistedMcpServer[] {
     const configField = /^\s{8}([A-Za-z]+):\s*(.*)$/u.exec(line)
     if (configField === null) continue
     const [, field, rawVal] = configField
-    const parsed = parseJsonScalar(rawVal!)
+    const parsed = parseJsonScalar(rawVal ?? '')
     switch (field) {
       case 'serverName':
         if (typeof parsed === 'string') current.serverName = parsed
@@ -459,7 +460,7 @@ async function writeFileAtomicSecure(filePath: string, content: string): Promise
 function stripYamlComment(raw: string): string {
   let quote: '"' | '\'' | null = null
   for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i]!
+    const ch = raw.charAt(i)
     if (quote !== null) {
       if (ch === '\\' && quote === '"') {
         i += 1
@@ -472,7 +473,7 @@ function stripYamlComment(raw: string): string {
       quote = ch
       continue
     }
-    if (ch === '#' && (i === 0 || /\s/u.test(raw[i - 1]!))) {
+    if (ch === '#' && (i === 0 || /\s/u.test(raw.charAt(i - 1)))) {
       return raw.slice(0, i).trimEnd()
     }
   }
@@ -494,10 +495,10 @@ function parseYamlScalar(raw: string): unknown {
       let current = ''
       let quote: '"' | '\'' | null = null
       for (let i = 0; i < inner.length; i += 1) {
-        const ch = inner[i]!
+        const ch = inner.charAt(i)
         if (quote !== null) {
           if (ch === '\\' && quote === '"' && i + 1 < inner.length) {
-            current += inner[i + 1]!
+            current += inner.charAt(i + 1)
             i += 1
             continue
           }
@@ -538,10 +539,19 @@ function parseYamlScalar(raw: string): unknown {
   return cleaned
 }
 
+function yamlScalarToString(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
+    return String(value)
+  }
+  if (value === undefined || value === null) return ''
+  return JSON.stringify(value)
+}
+
 function splitKeyValue(text: string): [string, string] | undefined {
   let quote: '"' | '\'' | null = null
   for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i]!
+    const ch = text.charAt(i)
     if (quote !== null) {
       if (ch === '\\' && quote === '"') {
         i += 1
@@ -554,8 +564,8 @@ function splitKeyValue(text: string): [string, string] | undefined {
       quote = ch
       continue
     }
-    if (ch === ':' && (i + 1 === text.length || /\s/u.test(text[i + 1]!))) {
-      const key = String(parseYamlScalar(text.slice(0, i)) ?? '').trim()
+    if (ch === ':' && (i + 1 === text.length || /\s/u.test(text.charAt(i + 1)))) {
+      const key = yamlScalarToString(parseYamlScalar(text.slice(0, i))).trim()
       if (key === '') return undefined
       return [key, text.slice(i + 1).trim()]
     }
@@ -646,7 +656,7 @@ export function parseExternalMcpYaml(content: string): {
     if (nestedSection !== undefined && nestedSection.kind === 'args' && indent > nestedSection.indent && trimmed.startsWith('-')) {
       const val = parseYamlScalar(trimmed.slice(1))
       if (current !== undefined && val !== undefined) {
-        current.args = [...(current.args ?? []), String(val)]
+        current.args = [...(current.args ?? []), yamlScalarToString(val)]
       }
       continue
     }
@@ -656,7 +666,7 @@ export function parseExternalMcpYaml(content: string): {
       const kv = splitKeyValue(trimmed)
       if (kv !== undefined && current !== undefined) {
         const val = parseYamlScalar(kv[1])
-        current[nestedSection.kind][kv[0]] = val === undefined ? '' : String(val)
+        current[nestedSection.kind][kv[0]] = yamlScalarToString(val)
       }
       continue
     }
@@ -807,7 +817,8 @@ function applyExternalOverrides(byName: Map<string, McpServerInfo>, overrides: r
       }
     }
     if (matchKey === undefined) continue
-    const prev = byName.get(matchKey)!
+    const prev = byName.get(matchKey)
+    if (prev === undefined) continue
     const enabled = override.disabled !== undefined ? !override.disabled : prev.enabled
     const transport = override.transport ?? prev.transport
     byName.set(matchKey, {
@@ -820,7 +831,9 @@ function applyExternalOverrides(byName: Map<string, McpServerInfo>, overrides: r
       ...(override.cwd !== undefined ? { cwd: override.cwd } : {}),
       ...(override.url !== undefined ? { url: redactMcpUrl(override.url) } : {}),
       envKeys: override.env !== undefined ? [...new Set([...prev.envKeys, ...sortedKeys(override.env)])].sort() : prev.envKeys,
-      headerKeys: override.headers !== undefined ? [...new Set([...prev.headerKeys, ...sortedKeys(override.headers)])].sort() : prev.headerKeys,
+      headerKeys: override.headers !== undefined
+        ? [...new Set([...prev.headerKeys, ...sortedKeys(override.headers)])].sort()
+        : prev.headerKeys,
     })
   }
 }
@@ -1091,10 +1104,11 @@ export class McpServerHostController {
       const existing = await readPatchFile(patchPath)
       const persisted = parseManagedMcpYaml(existing)
       const index = persisted.findIndex(item => item.serverName === serverName)
-      if (index === -1) {
+      const existingServer = index === -1 ? undefined : persisted[index]
+      if (existingServer === undefined) {
         return { ok: false, error: `Managed MCP server "${serverName}" was not found` }
       }
-      const updated: PersistedMcpServer = { ...persisted[index]!, enabled }
+      const updated: PersistedMcpServer = { ...existingServer, enabled }
       const next = persisted.with(index, updated)
       await writeFileAtomicSecure(patchPath, spliceManagedMcpYaml(existing, next))
       this.lastDiskSignature = await this.diskSignature(patchPath, this.homePatchPath(patchPath))

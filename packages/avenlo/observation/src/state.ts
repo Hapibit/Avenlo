@@ -44,7 +44,6 @@ function windowToJson(item: ObservedWindow): DomainJsonValue {
 
 function snapshotToJson(snapshot: ObservationSnapshot): DomainJsonValue {
   const record: { [key: string]: DomainJsonValue } = {
-    observedAt: snapshot.observedAt,
     target: snapshot.target,
     epistemicNote: snapshot.epistemicNote,
   }
@@ -162,6 +161,7 @@ interface SessionDomainEntry {
 export class ObservationStateRegistry {
   private readonly entries = new Map<SessionId, SessionDomainEntry>()
   private readonly latestSnapshots = new Map<SessionId, ObservationSnapshot>()
+  private readonly lastSerialized = new Map<SessionId, string>()
   private readonly queues = new Map<SessionId, Promise<void>>()
   private readonly generations = new Map<SessionId, number>()
   private disposed = false
@@ -239,6 +239,7 @@ export class ObservationStateRegistry {
   async detach(sessionId: SessionId): Promise<void> {
     this.bumpGeneration(sessionId)
     this.latestSnapshots.delete(sessionId)
+    this.lastSerialized.delete(sessionId)
     const immediate = this.entries.get(sessionId)
     if (immediate !== undefined) {
       try {
@@ -271,6 +272,7 @@ export class ObservationStateRegistry {
   clear(sessionId: SessionId): void {
     this.bumpGeneration(sessionId)
     this.latestSnapshots.delete(sessionId)
+    this.lastSerialized.delete(sessionId)
     const entry = this.entries.get(sessionId)
     if (entry !== undefined) {
       try {
@@ -311,7 +313,12 @@ export class ObservationStateRegistry {
       throw new ObservationError('CALLER_NOT_LIVE', 'observation: 当前根会话未挂载观察状态域或已关闭')
     }
     const snapshot = fitObservationSnapshot(sessionId, input, this.maxBytes)
-    entry.handle.write(snapshotToJson(snapshot))
+    const payload = snapshotToJson(snapshot)
+    const serialized = JSON.stringify(payload)
+    if (this.lastSerialized.get(sessionId) !== serialized) {
+      entry.handle.write(payload)
+      this.lastSerialized.set(sessionId, serialized)
+    }
     this.latestSnapshots.set(sessionId, snapshot)
     this.onChanged?.(sessionId)
     return snapshot

@@ -123,7 +123,7 @@ export class PetStore {
       peekRuntime: petId => this.runtimes.get(petId),
       entries: () => this.runtimes.entries(),
       values: () => this.runtimes.values(),
-      onWhisperChanged: runtime => { this.changedWhisper(runtime) },
+      onWhisperChanged: (runtime) => { this.changedWhisper(runtime) },
       scheduleDeferredRemoval: (run) => {
         const task = Promise.resolve().then(run)
         this.operations.add(task)
@@ -787,7 +787,7 @@ export class PetStore {
       runtimes: this.runtimes,
       changed,
       clearWhisper: (runtime, removal) => { this.whispers.clearWhisper(runtime, removal) },
-      invalidate: runtime => { this.invalidate(runtime) },
+      invalidate: (runtime) => { this.invalidate(runtime) },
     })
     for (const runtime of removedRuntimes) { this.notify(runtime.observers); runtime.observers.clear() }
     for (const runtime of updatedRuntimes) this.notify(runtime.observers)

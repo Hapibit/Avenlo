@@ -30,6 +30,11 @@ function parseAmbientCategory(raw: string | undefined): AmbientActivityCategory 
     : undefined
 }
 
+function resolveAmbientSceneKey(category: AmbientActivityCategory): ObservationUiKey {
+  const parsed = parseAmbientCategory(category)
+  return parsed === undefined ? 'settingsAmbientSceneOther' : AMBIENT_SCENE_KEYS[parsed]
+}
+
 /** Settings panel id registered under `settings.section`. */
 export const OBSERVATION_SETTINGS_SECTION_ID = 'avenlo-observation'
 
@@ -323,8 +328,8 @@ export function ObservationSettingsPage({
                     {settings.ambientPaused
                       ? t('settingsAmbientPausedHint')
                       : t('settingsAmbientCurrentScene', {
-                          scene: t(AMBIENT_SCENE_KEYS[settings.ambientCategory] ?? 'settingsAmbientSceneOther'),
-                        })}
+                        scene: t(resolveAmbientSceneKey(settings.ambientCategory)),
+                      })}
                   </p>
                 )}
               </div>

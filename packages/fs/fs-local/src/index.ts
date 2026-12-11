@@ -275,7 +275,14 @@ export class LocalFileSystem extends FileSystem {
       }
 
       const original = await readForEdit(target.targetKey, target.displayPath, signal)
-      const edited = applyLiteralEdit(original.content, edit.oldString, edit.newString, edit.replaceAll, target.displayPath)
+      const edited = applyLiteralEdit(
+        original.content,
+        edit.oldString,
+        edit.newString,
+        edit.replaceAll,
+        target.displayPath,
+        original.rawLineEndings,
+      )
       const content = restoreLineEndings(edited.content, original.lineEndings)
       await writeFileAtomic(target.targetKey, content, existing.mode, signal, this.internals)
 

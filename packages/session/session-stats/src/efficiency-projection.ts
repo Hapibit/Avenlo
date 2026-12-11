@@ -11,15 +11,15 @@
 
 import { z } from 'zod'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
-import type { SessionEfficiencyProjection } from './types.ts'
+import type { SessionEfficiencyState } from './types.ts'
 
 declare module '@deepseek-ai/dsh-session-projection/types' {
   interface SessionProjectionStateMap {
-    sessionEfficiency: SessionEfficiencyProjection
+    sessionEfficiency: SessionEfficiencyState
   }
 }
 
-const sessionEfficiencySchema = z.object({
+const sessionEfficiencyViewSchema = z.object({
   prunedTokens: z.number().int().nonnegative(),
   prunedCount: z.number().int().nonnegative(),
   compactedTokens: z.number().int().nonnegative(),
@@ -29,6 +29,17 @@ const sessionEfficiencySchema = z.object({
   totalTools: z.number().int().nonnegative(),
 }).strict()
 
+const sessionEfficiencyStateSchema: z.ZodType<SessionEfficiencyState> = sessionEfficiencyViewSchema.extend({
+  headerDeferredTools: z.number().int().nonnegative().optional(),
+  headerTotalTools: z.number().int().nonnegative().optional(),
+  policyDeferredTools: z.number().int().nonnegative().optional(),
+}).strict().transform(({ headerDeferredTools, headerTotalTools, policyDeferredTools, ...base }) => ({
+  ...base,
+  ...(headerDeferredTools === undefined ? {} : { headerDeferredTools }),
+  ...(headerTotalTools === undefined ? {} : { headerTotalTools }),
+  ...(policyDeferredTools === undefined ? {} : { policyDeferredTools }),
+}))
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
@@ -37,6 +48,11 @@ function readNonNegativeInt(value: unknown): number | null {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null
   const rounded = Math.round(value)
   return Number.isSafeInteger(rounded) ? rounded : null
+}
+
+function readNonNegativeSafeInt(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) return null
+  return value === 0 ? 0 : value
 }
 
 function countOffloadedImages(data: unknown): number {
@@ -66,9 +82,9 @@ function countHeaderTools(data: unknown): { deferredTools: number; totalTools: n
 /** The `sessionEfficiency` unit registered on `ctx.sessionProjections`. */
 export const sessionEfficiencyProjectionDefinition = {
   key: 'sessionEfficiency',
-  stateVersion: 1,
-  stateSchema: sessionEfficiencySchema,
-  init: (): SessionEfficiencyProjection => ({
+  stateVersion: 2,
+  stateSchema: sessionEfficiencyStateSchema,
+  init: (): SessionEfficiencyState => ({
     prunedTokens: 0,
     prunedCount: 0,
     compactedTokens: 0,
@@ -109,22 +125,50 @@ export const sessionEfficiencyProjectionDefinition = {
         offloadedImages: state.offloadedImages + count,
       }
     }
+    if (type === 'avenlo/tool-deferral') {
+      const data: unknown = event.data
+      if (!isPlainRecord(data)) return state
+      const policyDeferred = readNonNegativeSafeInt(data['deferredTools'])
+      if (policyDeferred === null || policyDeferred === state.policyDeferredTools) return state
+      const headerDeferredTools = state.headerDeferredTools ?? state.deferredTools
+      const headerTotalTools = state.headerTotalTools ?? state.totalTools
+      return {
+        ...state,
+        headerDeferredTools,
+        headerTotalTools,
+        policyDeferredTools: policyDeferred,
+        deferredTools: headerDeferredTools + policyDeferred,
+        totalTools: headerTotalTools + policyDeferred,
+      }
+    }
     if (type === 'request/header') {
       const counts = countHeaderTools(event.data)
       if (counts === null) return state
-      if (counts.deferredTools === state.deferredTools && counts.totalTools === state.totalTools) {
+      if (state.policyDeferredTools === undefined) {
+        if (counts.deferredTools === state.deferredTools && counts.totalTools === state.totalTools) {
+          return state
+        }
+        return {
+          ...state,
+          deferredTools: counts.deferredTools,
+          totalTools: counts.totalTools,
+        }
+      }
+      if (counts.deferredTools === state.headerDeferredTools && counts.totalTools === state.headerTotalTools) {
         return state
       }
       return {
         ...state,
-        deferredTools: counts.deferredTools,
-        totalTools: counts.totalTools,
+        headerDeferredTools: counts.deferredTools,
+        headerTotalTools: counts.totalTools,
+        deferredTools: counts.deferredTools + state.policyDeferredTools,
+        totalTools: counts.totalTools + state.policyDeferredTools,
       }
     }
     return state
   },
   wire: {
-    viewSchema: sessionEfficiencySchema,
+    viewSchema: sessionEfficiencyViewSchema,
     view: state => ({
       prunedTokens: state.prunedTokens,
       prunedCount: state.prunedCount,
@@ -135,4 +179,4 @@ export const sessionEfficiencyProjectionDefinition = {
       totalTools: state.totalTools,
     }),
   },
-} satisfies ProjectionDefinition<'sessionEfficiency', SessionEfficiencyProjection>
+} satisfies ProjectionDefinition<'sessionEfficiency', SessionEfficiencyState>

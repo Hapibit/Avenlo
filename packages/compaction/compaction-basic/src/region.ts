@@ -26,7 +26,7 @@ import { frameSummary } from './summarizer.ts'
 import type { SummarizationInput, SummaryResult } from './summarizer.ts'
 interface RegionDependencies {
   readonly meter: TokenMeter
-  summarize(input: SummarizationInput, agent: Agent, signal?: AbortSignal): Promise<SummaryResult>
+  summarize(input: SummarizationInput, agent: Agent, signal?: AbortSignal, spanTokens?: number): Promise<SummaryResult>
   recover(error: unknown, agent: Agent, sourceEventSeqs: readonly SessionSeq[], signal?: AbortSignal): boolean
   consumePreCompaction?(
     session: Session,
@@ -53,11 +53,14 @@ interface PreparedCompaction extends SurfaceSelection {
   readonly shadowedTokenCount: number
   /** Route-priced total of the selected span; the shrink comparison's unit. */
   readonly shadowedRouteTokenCount: number
+  /** Route-priced token total across the shadowed non-system span passed for adaptive output capping. */
+  readonly spanTokens: number
   readonly input: SummarizationInput
 }
 
 type SummarizedCompaction = PreparedCompaction & SummaryResult & {
   readonly checkpointMessage: UserMessage
+  readonly summaryTokenCount: number
 }
 
 interface CompactionTransactionOptions {
@@ -71,6 +74,8 @@ interface CompactionTransactionOptions {
   readonly sourceCommandId?: CommandId
   /** Optional AgentFold directive granularity forwarded to the summarizer. */
   readonly foldMode?: CompactionFoldMode
+  /** Optional user-supplied focus directive prioritizing retained facts in manual compaction. */
+  readonly focusInstruction?: string
 }
 
 interface CompactionEntryState {
@@ -229,7 +234,13 @@ export async function compactSurfaceRegion(
   let stage: TransactionFailure['stage'] = 'summary'
 
   try {
-    const prepared = prepareCompaction(dependencies, session, selection, options.foldMode)
+    const prepared = prepareCompaction(
+      dependencies,
+      session,
+      selection,
+      options.foldMode,
+      options.focusInstruction,
+    )
     const summarized = await summarizeCompaction(
       dependencies,
       prepared,
@@ -373,6 +384,7 @@ function prepareCompaction(
   session: Session,
   selection: SurfaceSelection,
   foldMode?: CompactionFoldMode,
+  focusInstruction?: string,
 ): PreparedCompaction {
   const measurement = dependencies.meter.measure(session)
   const selectedNodes = measurement.nodes.slice(selection.startIdx, selection.endIdx + 1)
@@ -380,6 +392,11 @@ function prepareCompaction(
     || selectedNodes.some((node, index) => node.seq !== selection.shadowedSeqs[index])) {
     throw new SurfaceChangedError('compaction: selected surface changed before summarization began')
   }
+  const firstIsSystem = selection.startIdx === 0
+    && selection.shadowedSeqs[0] !== undefined
+    && systemHead(session, selection.shadowedSeqs[0]) !== undefined
+  const spanNodes = firstIsSystem ? selectedNodes.slice(1) : selectedNodes
+  const spanTokens = spanNodes.reduce((total, node) => total + node.tokens, 0)
   return {
     ...selection,
     measurement,
@@ -390,7 +407,8 @@ function prepareCompaction(
     // route-priced `tokens` instead.
     shadowedTokenCount: selectedNodes.reduce((total, node) => total + node.heuristicTokens, 0),
     shadowedRouteTokenCount: selectedNodes.reduce((total, node) => total + node.tokens, 0),
-    input: buildSummarizationInput(session, selection.shadowedSeqs, foldMode),
+    spanTokens,
+    input: buildSummarizationInput(session, selection.shadowedSeqs, foldMode, focusInstruction),
   }
 }
 
@@ -405,7 +423,7 @@ async function summarizeCompaction(
   signal?: AbortSignal,
 ): Promise<SummarizedCompaction> {
   let summaryResult: SummaryResult | undefined
-  if (dependencies.consumePreCompaction !== undefined) {
+  if (dependencies.consumePreCompaction !== undefined && prepared.input.focusInstruction === undefined) {
     signal?.throwIfAborted()
     const cached = await dependencies.consumePreCompaction(
       agent.session,
@@ -422,7 +440,7 @@ async function summarizeCompaction(
     for (;;) {
       signal?.throwIfAborted()
       try {
-        summaryResult = await dependencies.summarize(prepared.input, agent, signal)
+        summaryResult = await dependencies.summarize(prepared.input, agent, signal, prepared.spanTokens)
         break
       } catch (error: unknown) {
         if (signal?.aborted === true) throw error
@@ -433,6 +451,7 @@ async function summarizeCompaction(
           agent.session,
           validateSurfaceRegion(agent.session, prepared.start, prepared.end),
           prepared.input.foldMode,
+          prepared.input.focusInstruction,
         )
       }
     }
@@ -454,6 +473,7 @@ async function summarizeCompaction(
     ...prepared,
     ...summaryResult,
     checkpointMessage,
+    summaryTokenCount: framedSummaryTokenCount,
   }
 }
 
@@ -548,6 +568,7 @@ function commitCompactionBody(
     shadowedRange: { start, end },
     shadowedSeqs: [...shadowedSeqs],
     shadowedTokenCount,
+    summaryTokenCount: summarized.summaryTokenCount,
   }
 }
 
@@ -599,6 +620,7 @@ export function buildSummarizationInput(
   session: Session,
   shadowedSeqs: readonly SessionSeq[],
   foldMode?: CompactionFoldMode,
+  focusInstruction?: string,
 ): SummarizationInput {
   const header = session.requestHeader()
   // shadowedSeqs are current surface seqs, so the surface has a node 0.
@@ -613,10 +635,12 @@ export function buildSummarizationInput(
     .filter(event => !isRuntimeContextEvent(event))
     .map(event => session.deriveEventMessage(event))
     .filter((message): message is Message => message !== null)
+  const trimmedFocus = focusInstruction?.trim()
   return {
     ...header?.tools === undefined ? {} : { tools: header.tools },
     messages: system === null ? regionMessages : [system, ...regionMessages],
     ...foldMode === undefined ? {} : { foldMode },
+    ...trimmedFocus !== undefined && trimmedFocus.length > 0 ? { focusInstruction: trimmedFocus } : {},
   }
 }
 

@@ -2,6 +2,7 @@
  * Avenlo computer observation plugin with split `observe` vs `control` consent,
  * hot-toggleable Tier-2 settings persistence, `win32` screenshot capture, and `pluginState` projection.
  */
+import { existsSync } from 'node:fs'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -371,10 +372,16 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   })
 
   const settingsStore = new ObservationSettingsStore()
-  const initialSettings = await settingsStore.load({
-    enableControl: config.enableControl ?? false,
-    ambientEnabled: config.ambientEnabled ?? false,
-  })
+  const initialSettings = existsSync(settingsStore.filePath())
+    ? await settingsStore.load({
+      enableControl: config.enableControl ?? false,
+      ambientEnabled: config.ambientEnabled ?? false,
+    })
+    : {
+      format: OBSERVATION_SETTINGS_FORMAT,
+      enableControl: config.enableControl ?? false,
+      ambientEnabled: config.ambientEnabled ?? false,
+    }
   if (lifetime.signal.aborted) return
 
   let controlEnabled = initialSettings.enableControl
@@ -410,34 +417,32 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   })
   consentRef.current = consent
 
-  const defaultBackend = createLocalObservationBackend({
-    windowListLimit: config.windowListLimit ?? 30,
-    commandTimeoutMs: config.commandTimeoutMs ?? 5000,
-    screenshotTimeoutMs: config.screenshotTimeoutMs ?? DEFAULT_SCREENSHOT_TIMEOUT_MS,
-    enableControl: () => controlEnabled,
-  })
-  const defaultPerform = defaultBackend.performAction
+  let defaultBackend: ObservationBackend | undefined
+  const ensureDefaultBackend = (): ObservationBackend => {
+    if (defaultBackend === undefined) {
+      defaultBackend = createLocalObservationBackend({
+        windowListLimit: config.windowListLimit ?? 30,
+        commandTimeoutMs: config.commandTimeoutMs ?? 5000,
+        screenshotTimeoutMs: config.screenshotTimeoutMs ?? DEFAULT_SCREENSHOT_TIMEOUT_MS,
+        enableControl: () => controlEnabled,
+      })
+    }
+    return defaultBackend
+  }
   const gatedDefaultBackend: ObservationBackend = {
-    listWindows: signal => defaultBackend.listWindows(signal),
-    inspectScreen: (request, signal) => defaultBackend.inspectScreen(request, signal),
-    ...(defaultBackend.senseForeground === undefined
-      ? {}
-      : { senseForeground: signal => defaultBackend.senseForeground?.(signal) ?? Promise.resolve(null) }),
-    ...(defaultBackend.sampleWatchThumbnail === undefined
-      ? {}
-      : {
-        sampleWatchThumbnail: (request, signal) =>
-          defaultBackend.sampleWatchThumbnail?.(request, signal) ?? Promise.resolve(null),
-      }),
-    ...(defaultBackend.probeFocusedElement === undefined
-      ? {}
-      : {
-        probeFocusedElement: (request, signal) =>
-          defaultBackend.probeFocusedElement?.(request, signal) ?? Promise.resolve(null),
-      }),
-    dispose: () => { defaultBackend.dispose?.() },
+    listWindows: signal => ensureDefaultBackend().listWindows(signal),
+    inspectScreen: (request, signal) => ensureDefaultBackend().inspectScreen(request, signal),
+    senseForeground: signal => ensureDefaultBackend().senseForeground?.(signal) ?? Promise.resolve(null),
+    sampleWatchThumbnail: (request, signal) =>
+      ensureDefaultBackend().sampleWatchThumbnail?.(request, signal) ?? Promise.resolve(null),
+    probeFocusedElement: (request, signal) =>
+      ensureDefaultBackend().probeFocusedElement?.(request, signal) ?? Promise.resolve(null),
+    dispose: () => {
+      defaultBackend?.dispose?.()
+      defaultBackend = undefined
+    },
     get performAction() {
-      return controlEnabled ? defaultPerform : undefined
+      return controlEnabled ? ensureDefaultBackend().performAction : undefined
     },
   }
   if (ctx.get('avenloObservationBackend') === undefined) {
@@ -471,7 +476,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   }
 
   const ambient = new AmbientSenseMonitor({
-    initialEnabled: config.ambientEnabled ?? false,
+    initialEnabled: false,
     pollIntervalMs: config.ambientIntervalMs ?? DEFAULT_AMBIENT_POLL_MS,
     resolveBackend,
     hasObserveConsent: (sessionId, target) => hasObserveConsentForTarget(consent, sessionId, target),
@@ -486,7 +491,21 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       return undefined
     },
   })
-  ambient.setEnabled(initialSettings.ambientEnabled)
+  let pendingInitialAmbient = initialSettings.ambientEnabled
+  let ambientStartupTimer: ReturnType<typeof setTimeout> | undefined
+  const flushInitialAmbient = (): void => {
+    if (ambientStartupTimer !== undefined) {
+      clearTimeout(ambientStartupTimer)
+      ambientStartupTimer = undefined
+    }
+    if (!pendingInitialAmbient || lifetime.signal.aborted) return
+    pendingInitialAmbient = false
+    ambient.setEnabled(true)
+  }
+  if (pendingInitialAmbient) {
+    ambientStartupTimer = setTimeout(flushInitialAmbient, 0)
+    ambientStartupTimer.unref()
+  }
   ambientRef.current = ambient
   const uiRemoteRef: { current: ObservationUiRemote | undefined } = { current: undefined }
   const providedPulse: DesktopPulseService = {
@@ -494,6 +513,11 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     subscribe: listener => ambient.subscribe(listener),
     isEnabled: () => ambient.isEnabled(),
     setEnabled: (enabled: boolean) => {
+      pendingInitialAmbient = false
+      if (ambientStartupTimer !== undefined) {
+        clearTimeout(ambientStartupTimer)
+        ambientStartupTimer = undefined
+      }
       const synced = uiRemoteRef.current?.setAmbientEnabledFromPulse(enabled)
       if (synced !== undefined) return synced
       const next = ambient.setEnabled(enabled)
@@ -546,6 +570,13 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   })
 
   ctx.on('avenlo/panic-silent', (silent) => {
+    if (silent) {
+      pendingInitialAmbient = false
+      if (ambientStartupTimer !== undefined) {
+        clearTimeout(ambientStartupTimer)
+        ambientStartupTimer = undefined
+      }
+    }
     ambient.onPanicSilent(silent)
     if (!silent) return
     controller.clearAllGeometry()
@@ -556,11 +587,23 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   }, { global: true })
 
   ctx.on('avenlo/silent-changed', (silent) => {
+    if (silent) {
+      pendingInitialAmbient = false
+      if (ambientStartupTimer !== undefined) {
+        clearTimeout(ambientStartupTimer)
+        ambientStartupTimer = undefined
+      }
+    }
     ambient.onPanicSilent(silent)
   }, { global: true })
 
   cleanupRef.current = async () => {
     refreshToolsRef.current = undefined
+    pendingInitialAmbient = false
+    if (ambientStartupTimer !== undefined) {
+      clearTimeout(ambientStartupTimer)
+      ambientStartupTimer = undefined
+    }
     ambient.dispose()
     controller.clearAllGeometry()
     gatedDefaultBackend.dispose?.()
@@ -597,6 +640,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     }
 
     const install = async (agent: Agent): Promise<void> => {
+      flushInitialAmbient()
       if (installed.has(agent)) return
       if (!scope.agents.roots().includes(agent)) return
       trackedSessions.add(agent.session.id)

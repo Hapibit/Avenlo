@@ -13,8 +13,7 @@ import type { TerminalReadResult, TerminalSessionId } from '@deepseek-ai/dsh-ter
 import { deadline, timeoutOf } from '@deepseek-ai/dsh-timeout'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
-// TODO: Replace the file-search advice; arbitrary command output need not come from a searchable file.
-const TRUNCATED_MESSAGE = '<response clipped><NOTE>To save on context only part of this file has been shown to you. You should retry this tool after you have searched inside the file with `grep -n` in order to find the line numbers of what you are looking for.</NOTE>'
+const SCROLLBACK_CLIPPED_MESSAGE = '<response clipped><NOTE>The beginning of this command output was dropped by the terminal scrollback limit.</NOTE>'
 const LOST_PREFIX_MESSAGE = '<response clipped><NOTE>The beginning of this command output was dropped by the terminal scrollback limit. The following text is the earliest retained output.</NOTE>\n'
 const SHELL_RESET_MESSAGE = 'The persistent bash shell was reset; the next bash call starts from the workspace with a fresh current directory and environment.'
 // Status trailer for a command that never reported an exit code; settled
@@ -56,11 +55,33 @@ interface PersistentShells {
   reset(owner: Agent, reason: string): Promise<void>
 }
 
-function maybeTruncate(content: string, maxOutputChars: number, incomplete = false): string {
-  if (content.length <= maxOutputChars && !incomplete) return content
-  return content.length <= maxOutputChars
-    ? content + TRUNCATED_MESSAGE
-    : truncateWithoutSplittingSurrogatePair(content, maxOutputChars) + TRUNCATED_MESSAGE
+/**
+ * Cap command output to `maxOutputChars` by retaining head (30%) and tail (70%)
+ * without splitting UTF-16 surrogate pairs, inserting omission statistics between them.
+ */
+export function maybeTruncate(content: string, maxOutputChars: number, incomplete = false): string {
+  if (maxOutputChars <= 0) return ''
+  if (content.length <= maxOutputChars) {
+    return incomplete ? content + SCROLLBACK_CLIPPED_MESSAGE : content
+  }
+  const headBudget = Math.floor(maxOutputChars * 0.3)
+  const tailBudget = maxOutputChars - headBudget
+  const head = truncateWithoutSplittingSurrogatePair(content, headBudget)
+  let tailStart = Math.max(head.length, content.length - tailBudget)
+  if (
+    content.charCodeAt(tailStart) >= 0xDC00
+    && content.charCodeAt(tailStart) <= 0xDFFF
+    && content.charCodeAt(tailStart - 1) >= 0xD800
+    && content.charCodeAt(tailStart - 1) <= 0xDBFF
+  ) {
+    tailStart += 1
+  }
+  const tail = content.slice(tailStart)
+  const omittedSlice = content.slice(head.length, tailStart)
+  const omittedChars = content.length - head.length - tail.length
+  const omittedLines = omittedSlice.replace(/\r\n?/g, '\n').split('\n').length
+  const scrollbackNote = incomplete ? '; scrollback prefix truncated' : ''
+  return `${head}\n\n<response clipped><NOTE>Omitted ${omittedLines} lines (${omittedChars} chars); showing head ${head.length} chars (30%) and tail ${tail.length} chars (70%)${scrollbackNote}.</NOTE>\n\n${tail}`
 }
 
 function markers(): CommandMarkers {

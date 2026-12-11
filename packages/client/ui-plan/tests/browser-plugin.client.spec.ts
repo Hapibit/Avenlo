@@ -44,7 +44,10 @@ function providePreview(ctx: Context) {
   ctx.provide('sidebarRight', { openResourceIn, openResource, mounted })
   const prompt = vi.fn(() => Promise.resolve({ ok: true, value: { accepted: true as const } }))
   ctx.provide('remote.session', { prompt })
-  return { events, removeResources, removeType, registerType, openResourceIn, openResource, mounted, subagentAddress, chat, binding, prompt }
+  return {
+    events, removeResources, removeType, registerType, openResourceIn, openResource,
+    mounted, subagentAddress, chat, binding, prompt,
+  }
 }
 
 const SID = 's-plan' as SessionId
@@ -184,7 +187,10 @@ describe('ui-plan browser apply', () => {
     expect(b.execute).toHaveBeenLastCalledWith(SID, '/plan off', [])
 
     const previewEntry = b.slots.entries('sidebar.right.pane.tab')[0]!
-    const previewInjected = (previewEntry.inject as never as (id: SessionId) => { submitFeedback: (text: string) => Promise<string | null> })(SID)
+    const injectPreview = previewEntry.inject as never as (id: SessionId) => {
+      submitFeedback: (text: string) => Promise<string | null>
+    }
+    const previewInjected = injectPreview(SID)
     await expect(previewInjected.submitFeedback('Add benchmarks')).resolves.toBeNull()
     expect(b.prompt).toHaveBeenCalledWith(expect.objectContaining({
       sessionId: SID,

@@ -140,6 +140,38 @@ export function dotNormalizedFloat32Vectors(a: Float32Array, b: Float32Array): n
   return dot
 }
 
+const SEMANTIC_EXACT_IDENT_RE = new RegExp([
+  String.raw`(?:[A-Z]{2,}[_-][A-Z0-9_-]{1,24}`,
+  String.raw`|\bv?\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?\b`,
+  String.raw`|[A-Za-z0-9_.-]+\.(?:json|ts|tsx|js|jsx|yml|yaml|toml|md|sql|rs|go|py)`,
+  String.raw`|` + '`[^`]{2,40}`' + String.raw``,
+  String.raw`|第[一二三四五六七八九十百千万\d]+[章节条款项])`,
+].join(''), 'gu')
+
+function extractSemanticExactIdents(query: string): string[] {
+  const matches = query.normalize('NFKC').match(SEMANTIC_EXACT_IDENT_RE) ?? []
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const raw of matches) {
+    const clean = raw.replace(/^`|`$/gu, '').trim().toLowerCase()
+    if (clean.length < 2 || seen.has(clean)) continue
+    seen.add(clean)
+    out.push(clean)
+  }
+  return out
+}
+
+function escapeSemanticRegex(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+}
+
+function containsExactSemanticIdent(textLower: string, ident: string): boolean {
+  if (/^[a-z0-9_.-]+$/u.test(ident)) {
+    return new RegExp(`(?<![a-z0-9_-])${escapeSemanticRegex(ident)}(?![a-z0-9_-])`, 'u').test(textLower)
+  }
+  return textLower.includes(ident)
+}
+
 function isAbortError(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'name' in error && error.name === 'AbortError'
 }
@@ -616,6 +648,7 @@ export class SemanticIndex {
 
     const eligible = new Set(rows.map(candidate => candidate.id))
     const keywordRank = [...new Set(keywordIds.filter(id => eligible.has(id)))]
+    const keywordSet = new Set(keywordRank)
     const vectorCandidates: { id: string; vector: Float32Array }[] = []
     for (const candidate of rows) {
       const entry = this.entries.get(candidate.id)
@@ -630,21 +663,47 @@ export class SemanticIndex {
     }
     const threshold = options.minSimilarity ?? MIN_COSINE_SIMILARITY
     const activeQueryUnit = queryUnit
-    const vectorRank = vectorCandidates
+    const scoredVectorRows = vectorCandidates
       .map(entry => ({ id: entry.id, score: dotNormalizedFloat32Vectors(activeQueryUnit, entry.vector) }))
       .filter(row => Number.isFinite(row.score) && row.score >= threshold)
       .sort((a, b) => b.score - a.score)
+    const topCosine = scoredVectorRows[0]?.score ?? 0
+    const semanticOnlyFloor = options.minSimilarity === undefined && topCosine >= 0.65
+      ? Math.max(threshold, topCosine * 0.50, topCosine - 0.42)
+      : threshold
+    const vectorRank = scoredVectorRows
+      .filter(row => keywordSet.has(row.id) || row.score >= semanticOnlyFloor)
       .map(row => row.id)
+
+    const exactIdents = extractSemanticExactIdents(query)
+    const hasExactIdents = exactIdents.length > 0
+    const keywordWeight = hasExactIdents ? 1.45 : 1.0
+    const vectorWeight = hasExactIdents ? 0.85 : 1.0
+
     // 原件 fuseRecall 的 k=60、关键词先入表以及稳定同分顺序。
     const scores = new Map<string, number>()
-    const addList = (list: readonly string[]) => {
+    const addList = (list: readonly string[], weight: number) => {
       list.forEach((id, rank) => {
-        scores.set(id, (scores.get(id) ?? 0) + 1 / (60 + rank + 1))
+        scores.set(id, (scores.get(id) ?? 0) + weight / (60 + rank + 1))
       })
     }
-    addList(keywordRank)
-    addList(vectorRank)
+    addList(keywordRank, keywordWeight)
+    addList(vectorRank, vectorWeight)
     const byId = new Map(rows.map(candidate => [candidate.id, candidate]))
+    if (hasExactIdents) {
+      for (const [id, currentScore] of scores.entries()) {
+        const candidate = byId.get(id)
+        if (candidate === undefined) continue
+        const textLower = candidate.text.normalize('NFKC').toLowerCase()
+        let hits = 0
+        for (const ident of exactIdents) {
+          if (containsExactSemanticIdent(textLower, ident)) hits += 1
+        }
+        if (hits > 0) {
+          scores.set(id, currentScore + 0.025 * (hits / exactIdents.length))
+        }
+      }
+    }
     const ids = [...scores.entries()]
       .sort((a, b) => b[1] - a[1])
       .map(([id]) => id)

@@ -150,6 +150,7 @@ export function startConnection(
   const notifyState = (): void => { hooks.onStateChange?.() }
 
   let disposed = false
+  const isDisposed = (): boolean => disposed
   const maxInstructionBytes = config.maxInstructionBytes ?? DEFAULT_MAX_INSTRUCTION_BYTES
   let serverInstructions = ''
   /** Current generation: the connecting or connected client; undefined during backoff waits and after final failure. */
@@ -428,7 +429,7 @@ export function startConnection(
 
   const runReconnect = async (): Promise<McpReconnectDiagnostics> => {
     const startedAt = Date.now()
-    if (disposed) {
+    if (isDisposed()) {
       return {
         ok: false,
         status: 'error',
@@ -455,7 +456,7 @@ export function startConnection(
     }
     await settling
     await syncChain
-    if (disposed) {
+    if (isDisposed()) {
       return {
         ok: false,
         status: 'error',

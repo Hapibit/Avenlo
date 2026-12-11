@@ -6,8 +6,11 @@ import type { DayPlan, LifeOverview, Review } from './life.ts'
 import {
   canonicalJsonStringify,
   canonicalizeStringSet,
+  classifyMoodLevel,
   stabilizeAmbientForPrompt,
+  summarizeBodyCue,
 } from './kv-cache-shield.ts'
+import type { ExpressionBodyCueInput } from './kv-cache-shield.ts'
 import type {
   CompanionAmbientNow,
   CompanionGenerationKind,
@@ -206,6 +209,7 @@ export function renderTutoringAffectContext(
 /** `renderExpressionContext` 可选挂载的零冗余灵魂联动上下文输入。 */
 export interface ExpressionContextOptions {
   readonly ambient?: CompanionAmbientNow
+  readonly body?: ExpressionBodyCueInput
   readonly customSchedule?: boolean
   readonly recentPetMoment?: CompanionRecentPetMoment
   readonly desktopPulse?: {
@@ -221,6 +225,164 @@ export interface ExpressionContextOptions {
   readonly compactStaticProse?: boolean
   /** 可选粗粒度日程相位分桶宽度（分钟，默认 30），用于收敛 `now.start`/`now.end` 避免分钟抖动。 */
   readonly ambientBucketMinutes?: number
+}
+
+/** `renderExpressionContext` 接受的搭子快照（兼容极简 `{ silent, proactivity, persona: { style } }` 与完整 `CompanionSnapshot`）。 */
+export type ExpressionSnapshotInput = Pick<CompanionSnapshot, 'silent' | 'proactivity'> & {
+  readonly moodEnabled?: boolean | undefined
+  readonly mood?: {
+    readonly label?: string | undefined
+    readonly current?: Partial<Record<'energy' | 'warmth' | 'calm', number>> | undefined
+  } | undefined
+  readonly body?: ExpressionBodyCueInput | undefined
+  readonly persona: {
+    readonly style: Pick<CompanionStyle, 'playfulness' | 'proactivity'>
+      & Partial<Pick<CompanionStyle, 'length' | 'cute' | 'action' | 'custom' | 'filler' | 'selfMock'>>
+  }
+}
+
+const DEFAULT_PERSONA_STYLE_CUSTOM = '用自然的中文交流，多用短句，日常回复简短，认真话题按需要展开。轻松时可以小小吐槽，带一点俏皮和自嘲。认真做事时表达清晰，说清楚依据和下一步。称呼跟随用户明确表达的喜好。'
+const NEUTRAL_MOOD_LEVEL = '平静|e:mid|w:low|c:mid'
+
+function isNeutralStyleBaseline(style: {
+  readonly playfulness: number
+  readonly proactivity: number
+  readonly styleLength: CompanionStyle['length'] | undefined
+  readonly cute: number | undefined
+  readonly action: number | undefined
+  readonly customStyle: string
+}): boolean {
+  if (style.proactivity !== 50 || (style.action ?? 0) !== 0) return false
+  const isStyleOfOrMinimal = (style.styleLength === undefined || style.styleLength === 'normal')
+    && (style.cute === undefined || style.cute === 0)
+    && style.customStyle === ''
+    && (style.playfulness === 50 || style.playfulness === 15)
+  if (isStyleOfOrMinimal) return true
+  const isDefaultPersonaStyle = style.playfulness === 50
+    && style.styleLength === 'short'
+    && style.cute === 1
+    && (style.customStyle === DEFAULT_PERSONA_STYLE_CUSTOM || style.customStyle === '')
+  return isDefaultPersonaStyle
+}
+
+function classifyExpressionMood(snapshot: ExpressionSnapshotInput): {
+  readonly isNeutral: boolean
+  readonly label: string
+  readonly level: string
+} {
+  if (snapshot.moodEnabled === false || snapshot.mood === undefined) {
+    return { isNeutral: true, label: '', level: NEUTRAL_MOOD_LEVEL }
+  }
+  const label = (snapshot.mood.label ?? '').trim()
+  const normalizedLabel = label.length === 0 ? '平静' : label
+  const current = snapshot.mood.current
+  const level = classifyMoodLevel({
+    label: normalizedLabel,
+    current: {
+      energy: current?.energy ?? 0.5,
+      warmth: current?.warmth ?? 0.3,
+      calm: current?.calm ?? 0.5,
+    },
+  }, true)
+  const isNeutral = (label === '' || label === '平静') && level === NEUTRAL_MOOD_LEVEL
+  return { isNeutral, label: normalizedLabel, level }
+}
+
+function buildStyleCues(params: {
+  readonly playfulness: number
+  readonly proactivity: number
+  readonly styleLength: CompanionStyle['length'] | undefined
+  readonly cute: number | undefined
+  readonly action: number | undefined
+  readonly customStyle: string
+  readonly isDefaultStyle: boolean
+  readonly mood: { readonly isNeutral: boolean; readonly label: string; readonly level: string }
+  readonly bodyCue: ReturnType<typeof summarizeBodyCue>
+  readonly relationship: { readonly stageLabel: string; readonly toneHint: string } | undefined
+}): readonly string[] | undefined {
+  const {
+    playfulness,
+    proactivity,
+    styleLength,
+    cute,
+    action,
+    customStyle,
+    isDefaultStyle,
+    mood,
+    bodyCue,
+    relationship,
+  } = params
+  if (isDefaultStyle && mood.isNeutral && bodyCue === undefined && relationship === undefined) {
+    return undefined
+  }
+  const cues: string[] = []
+  if (playfulness >= 75) {
+    cues.push('高调皮度：闲聊时自然带一点打趣、吐槽或轻量自嘲，切回正事时立刻利落收敛')
+  } else if (playfulness >= 58) {
+    cues.push('偏俏皮：日常交流可带轻松幽默感，不抢正事节奏')
+  } else if (playfulness <= 25 && !(isDefaultStyle && playfulness === 15)) {
+    cues.push('低调皮度：保持沉稳克制，少玩笑与插科打诨')
+  } else if (playfulness < 45) {
+    cues.push('偏稳重：语气温和平实，少用夸张吐槽')
+  }
+
+  if (proactivity >= 75) {
+    cues.push('高主动度：答完当前问题后可顺手补 1 个具体下一步或轻量提醒；无事不硬找话题')
+  } else if (proactivity >= 58) {
+    cues.push('偏主动：适时接住话茬或轻声提醒待办，保持分寸不刷屏')
+  } else if (proactivity <= 25) {
+    cues.push('低主动度：克制延展，只答当前所问，不主动追问或延伸闲聊')
+  } else if (proactivity < 45) {
+    cues.push('偏克制：按需简洁回应，减少多余建议')
+  }
+
+  if (!isDefaultStyle && styleLength !== undefined) {
+    if (styleLength === 'long') {
+      cues.push('篇幅偏详尽：把背景、依据与步骤讲透，仍用大白话不堆废话')
+    } else if (styleLength === 'short') {
+      cues.push('短句优先：日常简短直给，复杂问题先给结论再按追问展开')
+    } else {
+      cues.push('篇幅适中：结论先行，按需补充关键依据')
+    }
+  }
+
+  if (!isDefaultStyle && cute !== undefined) {
+    if (cute >= 2) {
+      cues.push('高亲切可爱感：语气更轻快软和，技术与事实表达仍保持直白准确')
+    } else if (cute === 0) {
+      cues.push('零卖萌：去掉软萌语气词，保持干净利落口吻')
+    } else {
+      cues.push('微亲切感：保持自然随和，不过度卖萌')
+    }
+  }
+
+  if (action !== undefined && action > 0) {
+    cues.push(
+      action >= 2
+        ? '明显动作神态：闲聊可带轻量神态小动作，代码与排障时自动收敛'
+        : '轻动作神态：偶尔点缀极简神态，不干扰主干信息',
+    )
+  }
+
+  if (customStyle.length > 0 && customStyle !== DEFAULT_PERSONA_STYLE_CUSTOM) {
+    cues.push(`偏好口吻：${clip(customStyle, 160)}`)
+  }
+
+  if (!mood.isNeutral) {
+    const tierPart = mood.level.split('|').slice(1).join('/')
+    cues.push(`此刻心境（${mood.label}，${tierPart}）：自然流露该情绪底色，不编造原因或耽误正事`)
+  }
+
+  if (bodyCue !== undefined) {
+    cues.push(`体感参考：${bodyCue.cue}`)
+  }
+
+  if (relationship !== undefined) {
+    cues.push(`关系尺度（${relationship.stageLabel}）：${relationship.toneHint}`)
+  }
+
+  cues.push('表达底线：用大白话直说真话，有依据给结论，不吹捧谄媚、不无条件附和错误前提')
+  return cues
 }
 
 /**
@@ -245,12 +407,26 @@ export function bucketDesktopPulseMinutes(rawMinutes: number): number {
  * @returns XML 包装的表达控制说明，或默认初始态下的空字符串。
  */
 export function renderExpressionContext(
-  snapshot: Pick<CompanionSnapshot, 'silent' | 'proactivity'> & { persona: { style: Pick<CompanionStyle, 'playfulness' | 'proactivity'> } },
+  snapshot: ExpressionSnapshotInput,
   options?: ExpressionContextOptions,
 ): string {
   const silent = snapshot.silent
   const playfulness = snapshot.persona.style.playfulness
   const proactivity = snapshot.proactivity
+  const styleLength = snapshot.persona.style.length
+  const cute = snapshot.persona.style.cute
+  const action = snapshot.persona.style.action
+  const customStyle = snapshot.persona.style.custom?.trim() ?? ''
+  const isDefaultStyle = isNeutralStyleBaseline({
+    playfulness,
+    proactivity,
+    styleLength,
+    cute,
+    action,
+    customStyle,
+  })
+  const mood = classifyExpressionMood(snapshot)
+  const bodyCue = summarizeBodyCue(options?.body ?? snapshot.body)
   const stabilizedAmbient = options?.ambient === undefined
     ? undefined
     : stabilizeAmbientForPrompt(options.ambient, options.ambientBucketMinutes)
@@ -291,10 +467,23 @@ export function renderExpressionContext(
         .map(item => clip(item, 160)),
     )
     : []
+  const styleCues = buildStyleCues({
+    playfulness,
+    proactivity,
+    styleLength,
+    cute,
+    action,
+    customStyle,
+    isDefaultStyle,
+    mood,
+    bodyCue,
+    relationship,
+  })
   if (
     !silent
-    && playfulness === 50
-    && proactivity === 50
+    && isDefaultStyle
+    && mood.isNeutral
+    && bodyCue === undefined
     && !customSchedule
     && duePromises.length === 0
     && recentPetMoment === undefined
@@ -309,6 +498,7 @@ export function renderExpressionContext(
     silent,
     playfulness,
     proactivity,
+    ...(styleCues === undefined ? {} : { styleCues }),
     ...(silent
       ? { constraint: '全局静默免打扰已开启：禁止主动搭话、桌面提醒或外放打扰；仅在用户明确发起对话时简明回应。' }
       : {}),

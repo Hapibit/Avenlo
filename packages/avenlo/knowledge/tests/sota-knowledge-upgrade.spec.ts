@@ -365,9 +365,9 @@ describe('Phase 1B SOTA local knowledge base upgrades', () => {
       '## 1.2 安全边界',
       '路径隔离说明。',
     ]
-    const mdOutline = await extractDocumentOutline('docs/design.md', new Uint8Array(Buffer.from(mdLines.join('\n'), 'utf8')))
+    const mdOutline = await extractDocumentOutline('kb/design.md', new Uint8Array(Buffer.from(mdLines.join('\n'), 'utf8')))
     expect(mdOutline).toEqual({
-      path: 'docs/design.md',
+      path: 'kb/design.md',
       format: 'text',
       totalEntries: 4,
       entries: [
@@ -380,7 +380,7 @@ describe('Phase 1B SOTA local knowledge base upgrades', () => {
 
     // Verify 200-entry bound and truncated metadata.
     const bigMd = Array.from({ length: 230 }, (_, i) => `## Section ${i + 1}\nBody ${i + 1}`).join('\n')
-    const cappedMd = await extractDocumentOutline('docs/big.md', new Uint8Array(Buffer.from(bigMd, 'utf8')))
+    const cappedMd = await extractDocumentOutline('kb/big.md', new Uint8Array(Buffer.from(bigMd, 'utf8')))
     expect(cappedMd.entries).toHaveLength(200)
     expect(cappedMd.totalEntries).toBe(230)
     expect(cappedMd.truncated).toBe(true)
@@ -421,9 +421,9 @@ describe('Phase 1B SOTA local knowledge base upgrades', () => {
     tempDirs.push(base)
     const wsDir = join(base, 'workspace')
     const outsideFile = join(base, 'outside.md')
-    await mkdir(join(wsDir, 'docs'), { recursive: true })
+    await mkdir(join(wsDir, 'kb'), { recursive: true })
     await writeFile(outsideFile, '# Secret Outside\nDo not leak\n', 'utf8')
-    await writeFile(join(wsDir, 'docs', 'guide.md'), '# 部署指南\n说明正文。\n## 回滚策略\n步骤说明。\n', 'utf8')
+    await writeFile(join(wsDir, 'kb', 'guide.md'), '# 部署指南\n说明正文。\n## 回滚策略\n步骤说明。\n', 'utf8')
 
     const prosePage = 'This deployment guide explains the zero-downtime upgrade workflow for production services, '
       + 'covering readiness probes, canary rollouts, health checks, and automated rollback verification across every region.'
@@ -435,7 +435,7 @@ describe('Phase 1B SOTA local knowledge base upgrades', () => {
         { title: 'Benchmark Charts', page: 2 },
       ],
     )
-    await writeFile(join(wsDir, 'docs', 'manual.pdf'), manualPdf)
+    await writeFile(join(wsDir, 'kb', 'manual.pdf'), manualPdf)
 
     vi.stubEnv('DSH_HOME', join(base, 'dsh-home'))
     const ctx = new Context()
@@ -474,7 +474,7 @@ describe('Phase 1B SOTA local knowledge base upgrades', () => {
     const outlineDef = agent.ctx.tools.get('avenlo_kb_outline', agent)
     expect(outlineDef).toBeDefined()
     expect(outlineDef?.planAccess).toBe('read')
-    expect(outlineDef?.isConcurrencySafe?.({ path: 'docs/manual.pdf' })).toBe(true)
+    expect(outlineDef?.isConcurrencySafe?.({ path: 'kb/manual.pdf' })).toBe(true)
 
     const runTool = (name: string, args: Record<string, unknown>) => ctx.tools.execute({
       name,
@@ -484,9 +484,9 @@ describe('Phase 1B SOTA local knowledge base upgrades', () => {
       callId: ToolCallId(`${name}-${Math.random().toString(16).slice(2, 8)}`),
     })
 
-    const pdfOutlineRes = parseToolJson(await runTool('avenlo_kb_outline', { path: 'docs/manual.pdf' }))
+    const pdfOutlineRes = parseToolJson(await runTool('avenlo_kb_outline', { path: 'kb/manual.pdf' }))
     expect(pdfOutlineRes).toMatchObject({
-      path: 'docs/manual.pdf',
+      path: 'kb/manual.pdf',
       format: 'pdf',
       totalEntries: 2,
       entries: [
@@ -495,9 +495,9 @@ describe('Phase 1B SOTA local knowledge base upgrades', () => {
       ],
     })
 
-    const mdOutlineRes = parseToolJson(await runTool('avenlo_kb_outline', { path: 'docs/guide.md' }))
+    const mdOutlineRes = parseToolJson(await runTool('avenlo_kb_outline', { path: 'kb/guide.md' }))
     expect(mdOutlineRes).toMatchObject({
-      path: 'docs/guide.md',
+      path: 'kb/guide.md',
       format: 'text',
       entries: [
         { title: '部署指南', level: 1 },
@@ -512,10 +512,10 @@ describe('Phase 1B SOTA local knowledge base upgrades', () => {
     expect(absoluteOutside.isError).toBe(true)
 
     // Verify visualHint is omitted on normal prose PDF page and attached on visual-dense PDF page.
-    const proseRead = parseToolJson(await runTool('avenlo_kb_read', { path: 'docs/manual.pdf', page: 1 }))
+    const proseRead = parseToolJson(await runTool('avenlo_kb_read', { path: 'kb/manual.pdf', page: 1 }))
     expect(proseRead['visualHint']).toBeUndefined()
 
-    const visualRead = parseToolJson(await runTool('avenlo_kb_read', { path: 'docs/manual.pdf', page: 2 }))
+    const visualRead = parseToolJson(await runTool('avenlo_kb_read', { path: 'kb/manual.pdf', page: 2 }))
     expect(visualRead['visualHint']).toBe('该页可能含图表/公式或为扫描页，请结合原文坐标谨慎核对细节')
 
     // Verify visualHint is also attached when ocr === true even if OCR text reads like normal prose.

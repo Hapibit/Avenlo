@@ -487,7 +487,7 @@ describe('PetPage & sections Track 4 fixes', () => {
         ...petFixture().profile,
         proactiveChat: { enabled: true, vibePreset: 'normal-buddy', voiceEnabled: true },
         desktopInteraction: { desktopWatchEnabled: false, warehouseDir: '' },
-      } as PetView['profile'],
+      },
     }
     const configure = vi.fn<PetPageProps['configure']>(async (patch, expectedRevision) => {
       if (expectedRevision !== viewState.revision) {
@@ -518,7 +518,7 @@ describe('PetPage & sections Track 4 fixes', () => {
             ...currentDesktop,
             ...(req.warehouseDir === undefined ? {} : { warehouseDir: req.warehouseDir }),
           },
-        } as PetView['profile'],
+        },
       }
       return {
         ok: true,
@@ -561,7 +561,8 @@ describe('PetPage & sections Track 4 fixes', () => {
     fireEvent.change(warehouseInput, { target: { value: 'D:\\work\\draft' } })
     const composingEnter = new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true })
     warehouseInput.dispatchEvent(composingEnter)
-    const legacyComposingEnter = new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, bubbles: true, cancelable: true })
+    const legacyComposingEnter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    Object.defineProperty(legacyComposingEnter, 'keyCode', { value: 229 })
     warehouseInput.dispatchEvent(legacyComposingEnter)
     expect(setProactiveSettings).toHaveBeenCalledTimes(1)
 

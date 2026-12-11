@@ -61,6 +61,32 @@ export interface LiveVoiceControl {
   subscribeActivity(listener: (activity: LiveVoiceActivity) => void): () => void
 }
 
+interface LiveCommandUiContract {
+  decorate(decoration: {
+    readonly name: string
+    available(session: { readonly sessionId: string }): boolean
+    readonly ui: {
+      readonly kind: 'action'
+      run(session: { readonly sessionId: string }): void | Promise<void>
+    }
+  }): () => void
+}
+
+interface DynamicCommandUiInjector {
+  inject(deps: readonly string[], callback: (scope: ClientContext) => void): unknown
+}
+
+interface OptionalCommandUiLookup {
+  get(name: string): unknown
+}
+
+function isLiveCommandUiContract(value: unknown): value is LiveCommandUiContract {
+  return typeof value === 'object'
+    && value !== null
+    && 'decorate' in value
+    && typeof value.decorate === 'function'
+}
+
 export function apply(ctx: ClientContext): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'avenlo-voice: dictionaries')
   const owner = new LiveVoiceOwner()
@@ -148,6 +174,23 @@ export function apply(ctx: ClientContext): void {
     key: LIVE_HEAR_COMMAND,
     locale: NS,
   }, LiveHear))
+
+  // Bare `/live` (menu pick, bare Enter, or Cmd/Ctrl+K palette) directly toggles the active voice call;
+  // argued `/live 帮助` / `/live help` still routes to the Host help handler.
+  const injector: DynamicCommandUiInjector = ctx
+  injector.inject(['commandUi'], (scope: ClientContext) => {
+    const lookup: OptionalCommandUiLookup = scope
+    const commandUi = lookup.get('commandUi')
+    if (!isLiveCommandUiContract(commandUi)) return
+    scope.effect(() => commandUi.decorate({
+      name: 'live',
+      available: session => session.sessionId.length > 0,
+      ui: {
+        kind: 'action',
+        run: (session) => { void sessionOf(session.sessionId).toggle() },
+      },
+    }), 'avenlo-voice: /live decoration')
+  })
 }
 
 /**

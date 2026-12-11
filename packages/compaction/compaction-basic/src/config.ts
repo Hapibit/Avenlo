@@ -39,6 +39,9 @@ const POLICY_CONFIG_KEYS = [
   'maxOverflowRetries',
   'progressiveMaskRatio',
   'preCompactRatio',
+  'maxThresholdTokens',
+  'maxProgressiveMaskTokens',
+  'maxRetainTokens',
 ] as const
 
 /** Complete public top-level configuration key set. */
@@ -135,6 +138,11 @@ export function resolveConfig(config: BasicCompactionConfig = {}): ResolvedConfi
     maxOverflowRetries: config.maxOverflowRetries ?? 1,
     ...progressiveMaskRatio === undefined ? {} : { progressiveMaskRatio },
     ...preCompactRatio === undefined ? {} : { preCompactRatio },
+    ...config.maxThresholdTokens === undefined ? {} : { maxThresholdTokens: config.maxThresholdTokens },
+    ...config.maxProgressiveMaskTokens === undefined
+      ? {}
+      : { maxProgressiveMaskTokens: config.maxProgressiveMaskTokens },
+    ...config.maxRetainTokens === undefined ? {} : { maxRetainTokens: config.maxRetainTokens },
     modelPolicies,
     auto: config.auto ?? true,
     ...proactiveFold === undefined ? {} : { proactiveFold },
@@ -163,6 +171,9 @@ export function resolveTargetPolicy(
   const preCompactRatio = override?.preCompactRatio !== undefined
     ? override.preCompactRatio
     : config.preCompactRatio
+  const maxThresholdTokens = override?.maxThresholdTokens ?? config.maxThresholdTokens
+  const maxProgressiveMaskTokens = override?.maxProgressiveMaskTokens ?? config.maxProgressiveMaskTokens
+  const maxRetainTokens = override?.maxRetainTokens ?? config.maxRetainTokens
   return deepFreeze({
     target: { provider: target.provider, model: target.model },
     thresholdRatio: override?.thresholdRatio ?? config.thresholdRatio,
@@ -175,6 +186,9 @@ export function resolveTargetPolicy(
     maxOverflowRetries: override?.maxOverflowRetries ?? config.maxOverflowRetries,
     ...progressiveMaskRatio === undefined ? {} : { progressiveMaskRatio },
     ...preCompactRatio === undefined ? {} : { preCompactRatio },
+    ...maxThresholdTokens === undefined ? {} : { maxThresholdTokens },
+    ...maxProgressiveMaskTokens === undefined ? {} : { maxProgressiveMaskTokens },
+    ...maxRetainTokens === undefined ? {} : { maxRetainTokens },
   })
 }
 
@@ -228,10 +242,13 @@ export function resolveCompactSpec(
       + 'compaction headroomTokens, or configure a larger adapter model contextWindow',
     )
   }
-  const thresholdTokens = Math.floor(Math.min(
+  const rawThresholdTokens = Math.floor(Math.min(
     contextWindow * policy.thresholdRatio,
     pressureBudgetTokens,
   ))
+  const thresholdTokens = policy.maxThresholdTokens === undefined
+    ? rawThresholdTokens
+    : Math.min(rawThresholdTokens, policy.maxThresholdTokens)
   const effectiveProgressiveMaskRatio = policy.progressiveMaskRatio !== undefined
     ? policy.progressiveMaskRatio
     : (DEFAULT_PROGRESSIVE_MASK_RATIO < policy.thresholdRatio ? DEFAULT_PROGRESSIVE_MASK_RATIO : 0)
@@ -241,15 +258,21 @@ export function resolveCompactSpec(
       pressureBudgetTokens * (effectiveProgressiveMaskRatio / policy.thresholdRatio),
     ))
     : 0
+  const cappedProgressiveMaskTokens = policy.maxProgressiveMaskTokens === undefined
+    ? rawProgressiveMaskTokens
+    : Math.min(rawProgressiveMaskTokens, policy.maxProgressiveMaskTokens)
   const progressiveMaskTokens = effectiveProgressiveMaskRatio > 0 && thresholdTokens > 1
-    ? Math.min(rawProgressiveMaskTokens, thresholdTokens - 1)
+    ? Math.min(cappedProgressiveMaskTokens, thresholdTokens - 1)
     : 0
   const preCompactTokens = typeof policy.preCompactRatio === 'number' && thresholdTokens > 1
     ? Math.min(Math.floor(thresholdTokens * policy.preCompactRatio), thresholdTokens - 1)
     : 0
-  const retainTokens = policy.retainTokens === undefined
+  const rawRetainTokens = policy.retainTokens === undefined
     ? Math.floor(messageBudgetTokens * policy.retainRatio)
     : policy.retainTokens
+  const retainTokens = policy.maxRetainTokens === undefined
+    ? rawRetainTokens
+    : Math.min(rawRetainTokens, policy.maxRetainTokens)
   if (retainTokens >= thresholdTokens) {
     throw new TargetPressureConfigError(
       targetKey,
@@ -272,6 +295,11 @@ export function resolveCompactSpec(
     maxOverflowRetries: policy.maxOverflowRetries,
     ...policy.progressiveMaskRatio === undefined ? {} : { progressiveMaskRatio: policy.progressiveMaskRatio },
     ...policy.preCompactRatio === undefined ? {} : { preCompactRatio: policy.preCompactRatio },
+    ...policy.maxThresholdTokens === undefined ? {} : { maxThresholdTokens: policy.maxThresholdTokens },
+    ...policy.maxProgressiveMaskTokens === undefined
+      ? {}
+      : { maxProgressiveMaskTokens: policy.maxProgressiveMaskTokens },
+    ...policy.maxRetainTokens === undefined ? {} : { maxRetainTokens: policy.maxRetainTokens },
   })
 }
 
@@ -405,6 +433,9 @@ function validatePolicy(
   const maxOverflowRetries = config.maxOverflowRetries
   const progressiveMaskRatio = config.progressiveMaskRatio
   const preCompactRatio = config.preCompactRatio
+  const maxThresholdTokens = config.maxThresholdTokens
+  const maxProgressiveMaskTokens = config.maxProgressiveMaskTokens
+  const maxRetainTokens = config.maxRetainTokens
   if (thresholdRatio !== undefined) assertRatio(`${name}.thresholdRatio`, thresholdRatio)
   if (headroomTokens !== undefined) assertNonNegativeInteger(`${name}.headroomTokens`, headroomTokens)
   if (retainRatio !== undefined) assertRatio(`${name}.retainRatio`, retainRatio)
@@ -424,6 +455,15 @@ function validatePolicy(
   }
   if (preCompactRatio !== undefined) {
     assertPreCompactRatio(`${name}.preCompactRatio`, preCompactRatio)
+  }
+  if (maxThresholdTokens !== undefined) {
+    assertPositiveInteger(`${name}.maxThresholdTokens`, maxThresholdTokens)
+  }
+  if (maxProgressiveMaskTokens !== undefined) {
+    assertPositiveInteger(`${name}.maxProgressiveMaskTokens`, maxProgressiveMaskTokens)
+  }
+  if (maxRetainTokens !== undefined) {
+    assertPositiveInteger(`${name}.maxRetainTokens`, maxRetainTokens)
   }
 
   validateSummarizationPair(config, name)

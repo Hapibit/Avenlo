@@ -519,7 +519,7 @@ describe('Cordis provider composition', () => {
     const { ctx, http } = await boot()
     const warnings: unknown[][] = []
     ctx.logger.exporter({ levels: { default: LoggerLevel.WARN }, export: (message) => { if (message.type === 'warn') warnings.push(message.args) } })
-    const fixture = await readFile(new URL('../../../../snapshots/session/deepseek-messages-degraded-replay/session.v2.jsonl', import.meta.url), 'utf8')
+    const fixture = await readFile(new URL('./fixtures/deepseek-messages-degraded-replay.v2.jsonl', import.meta.url), 'utf8')
     const records = fixture.trim().split('\n').map(line => JSON.parse(line) as { type: string; data: { message?: Message } })
     const assistant = records.find(record => record.type === 'assistant/message')!.data.message!
     if (assistant.source.kind === 'model') assistant.source.provider = 'deepseek-official'

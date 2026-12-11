@@ -7,9 +7,6 @@
   },
   "references": [
     {
-      "path": "./tsconfig.types.json"
-    },
-    {
       "path": "../../util/package-manifest"
     },
     {
@@ -57,6 +54,7 @@
   ],
   "include": [
     "src/client",
+    "src/types.ts",
     "src/css-modules.d.ts"
   ]
 }

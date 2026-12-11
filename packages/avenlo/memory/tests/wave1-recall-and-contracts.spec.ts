@@ -624,7 +624,10 @@ describe('Wave 1 Cross-Track Contracts A & B: Dual memory events and verified Om
     expect(searchSchema?.description).toContain('<recent_memory>')
     expect(searchSchema?.description).not.toContain('未配置嵌入服务')
     expect(rememberSchema?.description).toContain('一次性任务指令')
+    expect(rememberSchema?.description).toContain('例：{"category":"user_fact"')
     expect(correctSchema?.description).toContain('avenlo_memory_search')
+    expect(correctSchema?.description).toContain('例：{"category":"user_fact"')
+    expect(correctSchema?.description).toContain('"replaces"')
 
     const firstResult = agent.session.snapshotEvents().findLast(e => e.type === 'tool/result')?.data.message
     expect(firstResult?.isError).toBe(true)

@@ -4,7 +4,7 @@
  * validates configuration strictly, and preserves reactive recovery.
  */
 
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { AttachmentId } from '@deepseek-ai/dsh-attachment'
@@ -503,5 +503,51 @@ describe('proactive agent/pre-step integration', () => {
     expect(offloadedImageNames(adapter.requests[2]!)).toEqual(['recent-1a', 'recent-1b'])
     expect(liveImageNames(adapter.requests[2]!)).toEqual(['recent-2a', 'recent-2b'])
     expect(offloadDecisions(agent.session)).toHaveLength(1)
+  })
+
+  it('skips deriveEventMessage on text-only events while respecting prior image/offload projections on raw image blocks', async () => {
+    const adapter = new ScriptedAdapter([textResponse('ok')])
+    const ctx = await createHarness(adapter, { maxRetainedImages: 1, protectRecentUserTurns: 1 })
+    const agent = await ctx.agentLoop.create(SessionId('m6c-text-only-skip'), { provider: 'mock', model: 'mock' })
+    const session = agent.session
+
+    appendUserImageTurn(session, 1, ['old-img'])
+    for (let turn = 2; turn <= 12; turn += 1) {
+      session.append('turn/start', { turn })
+      session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: `plain text turn ${turn}` }],
+        source: { kind: 'user' },
+      }), { surfaceOp: 'append' })
+      session.append('step/start', { turn, step: 1 })
+      session.append('assistant/message', {
+        turn,
+        step: 1,
+        stream: [],
+        message: createAssistantMessage({
+          content: [{ type: 'text', text: `reply ${turn}` }],
+          source: { provider: 'mock', model: 'mock' },
+        }),
+      }, { surfaceOp: 'append' })
+      session.append('step/end', { turn, step: 1 })
+      session.append('turn/end', { turn, reason: { kind: 'completed' } })
+    }
+    appendUserImageTurn(session, 13, ['latest-img'])
+
+    const deriveSpy = vi.spyOn(session, 'deriveEventMessage')
+    try {
+      const first = offloadAgedImages(session, { maxRetainedImages: 1, protectRecentUserTurns: 1 })
+      expect(first).toBe(1)
+      // Only the 2 raw-image events are derived during scanning (22 text-only events skipped),
+      // plus 1 derivation to emit the offload replacement on the oldest image event.
+      expect(deriveSpy).toHaveBeenCalledTimes(3)
+
+      deriveSpy.mockClear()
+      // Re-running respects the prior image/offload projection on old-img (2 scan derivations, 0 offloads).
+      const second = offloadAgedImages(session, { maxRetainedImages: 1, protectRecentUserTurns: 1 })
+      expect(second).toBe(0)
+      expect(deriveSpy).toHaveBeenCalledTimes(2)
+    } finally {
+      deriveSpy.mockRestore()
+    }
   })
 })

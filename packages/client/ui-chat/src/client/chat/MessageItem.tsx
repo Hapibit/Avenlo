@@ -328,10 +328,15 @@ export function PendingSubmissionBubble({ submission, loadImage, renderFactorySl
   )
 }
 
+type OptionalUserNodeHookProps = 'sessionId' | 'useWorkspaces' | 'useAccess'
+type UserMessageNodeViewProps =
+  Omit<ChatNodeViewProps<'user' | 'steering'>, OptionalUserNodeHookProps>
+  & { [K in OptionalUserNodeHookProps]?: ChatNodeViewProps<'user' | 'steering'>[K] | undefined }
+
 /** User and admitted-steering keyed Chat renderer. */
 export const UserMessageNodeView = memo(function UserMessageNodeView({
   node, renderFactorySlot, loadImage, editPrompt, sessionId, useWorkspaces, useAccess, t,
-}: ChatNodeViewProps<'user' | 'steering'>) {
+}: UserMessageNodeViewProps) {
   const data = node.data
   const archived = useWorkspaces !== undefined && sessionId !== undefined
     ? useWorkspaces(snapshot => snapshot.archivedSessionIds.includes(sessionId))
@@ -397,14 +402,10 @@ export const TurnErrorNodeView = memo(function TurnErrorNodeView({
     return () => { aliveRef.current = false }
   }, [])
   const turn = node.location.kind === 'turn' || node.location.kind === 'step' ? node.location.turn.turn : undefined
-  const promptText = useChat !== undefined
-    ? useChat(snapshot => (turn === undefined ? undefined : turnUserPromptText(snapshot, turn)))
-    : undefined
-  const running = useSession !== undefined ? useSession(snapshot => snapshot.running) : false
-  const archived = useWorkspaces !== undefined && sessionId !== undefined
-    ? useWorkspaces(snapshot => snapshot.archivedSessionIds.includes(sessionId))
-    : false
-  const promptAllowed = useAccess !== undefined ? useAccess('session/prompt') : true
+  const promptText = useChat(snapshot => (turn === undefined ? undefined : turnUserPromptText(snapshot, turn)))
+  const running = useSession(snapshot => snapshot.running)
+  const archived = useWorkspaces(snapshot => snapshot.archivedSessionIds.includes(sessionId))
+  const promptAllowed = useAccess('session/prompt')
   const canRetry = resendPrompt !== undefined && promptText !== undefined && !archived && promptAllowed
   const handleRetry = (): void => {
     if (!canRetry || running || retrying) return

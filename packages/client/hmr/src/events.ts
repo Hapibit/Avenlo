@@ -43,8 +43,5 @@ export function parsePluginsEventFrame(value: unknown): PluginsEventParseResult 
 /** System SSE endpoint pushing graph/rebuilt frames (wire protocol constant). */
 export const EVENTS_ENDPOINT = '/plugins/events'
 
-/**
- * Document-relative form of {@link EVENTS_ENDPOINT} used by the browser half.
- * See .agents/notes/implemented/architecture/2026-09-14-web-document-relative-app-routes.md.
- */
+/** Document-relative form of {@link EVENTS_ENDPOINT} used by the browser half. */
 export const EVENTS_ROUTE = EVENTS_ENDPOINT.slice(1)

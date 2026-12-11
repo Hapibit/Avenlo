@@ -509,9 +509,9 @@ Source: [`packages/core/agent-loop/src/index.ts`](../../packages/core/agent-loop
 Registry of YAML-declared presets and the revisions live Agents retain.
 
 ```ts cordis-catalog
-/** Register and eagerly load a definition; activation failure remains visible in the roster.
+/** Register a definition and activate it eagerly unless lazy activation defers non-eager presets.
  * @param definition Parsed configuration supplied by the declaring plugin.
- * @returns Definition disposer after activation or its diagnostic settles; the declaring plugin owns it.
+ * @returns Definition disposer after eager activation (or immediately when deferred); the declaring plugin owns it.
  */
 async register(definition: PresetDefinition): Promise<() => Promise<void>>
 

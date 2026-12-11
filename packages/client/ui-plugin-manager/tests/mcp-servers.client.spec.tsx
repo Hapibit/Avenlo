@@ -74,7 +74,7 @@ function makeServer(
 function renderPanel(face: McpServersFace) {
   function useMcpServers<R = McpServersState>(selector?: (state: McpServersState) => R): R {
     const snap = useSyncExternalStore(
-      (listener) => face.hooks.mcpServers.subscribe(listener),
+      listener => face.hooks.mcpServers.subscribe(listener),
       () => face.hooks.mcpServers.getSnapshot(),
     )
     return (selector !== undefined ? selector(snap) : snap) as R
@@ -149,12 +149,12 @@ async function createBench(initialServers: McpServerInfo[] = [], options: { writ
   })
 
   const mcpSetServerEnabled = vi.fn(async (serverName: string, enabled: boolean) => {
-    servers = servers.map((item) => (
+    servers = servers.map(item => (
       item.serverName === serverName
         ? { ...item, enabled, status: enabled ? 'connected' : 'disabled' }
         : item
     ))
-    const updated = servers.find((item) => item.serverName === serverName)
+    const updated = servers.find(item => item.serverName === serverName)
     return {
       ok: true as const,
       value: { ok: true, ...(updated !== undefined ? { server: updated } : {}) } satisfies McpServerMutationResult,
@@ -162,7 +162,7 @@ async function createBench(initialServers: McpServerInfo[] = [], options: { writ
   })
 
   const mcpRemoveServer = vi.fn(async (serverName: string) => {
-    servers = servers.filter((item) => item.serverName !== serverName)
+    servers = servers.filter(item => item.serverName !== serverName)
     return { ok: true as const, value: { ok: true } satisfies McpServerMutationResult }
   })
 
@@ -180,7 +180,7 @@ async function createBench(initialServers: McpServerInfo[] = [], options: { writ
       ],
       error: null,
     }
-    servers = servers.map((item) => (
+    servers = servers.map(item => (
       item.serverName === serverName
         ? { ...item, status: 'connected', toolCount: diag.toolCount, tools: diag.tools, lastLatencyMs: diag.latencyMs, lastError: null }
         : item
@@ -413,13 +413,13 @@ describe('McpServersPanel UI & interactions', () => {
     await b.ctx.plugin({ inject: [...inject], apply }).await()
 
     const pluginTabs = b.slots.entries('plugins.tab')
-    const mcpTab = pluginTabs.find((entry) => entry.options.id === 'mcp-servers')
+    const mcpTab = pluginTabs.find(entry => entry.options.id === 'mcp-servers')
     expect(mcpTab).toBeTruthy()
     expect(mcpTab?.locale).toBe(NS)
     expect(resolveSlotLabel(mcpTab?.options.label)).toBe(zh.mcpTabLabel)
 
     const settingsSections = b.slots.entries('settings.section')
-    const mcpSection = settingsSections.find((entry) => entry.options.id === 'mcp-servers')
+    const mcpSection = settingsSections.find(entry => entry.options.id === 'mcp-servers')
     expect(mcpSection).toBeTruthy()
     expect(resolveSlotLabel(mcpSection?.options.label)).toBe(zh.mcpSettingsNav)
 

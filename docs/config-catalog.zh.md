@@ -141,9 +141,16 @@ export type Config = PresetDefinition
 
 - `inject`: `loader` · `sessionProjections`
 - `refs`: `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/preset/agent-preset-registry/src/preset.ts:13`](../packages/preset/agent-preset-registry/src/preset.ts)
+- `source`: [`packages/preset/agent-preset-registry/src/index.ts:52`](../packages/preset/agent-preset-registry/src/index.ts)
 
 ```ts config-catalog
+type RegistryConfig = Config & {
+  /** Defer mounting inactive presets until a session selects them. */
+  readonly lazyActivation?: boolean
+  /** Preset ids mounted eagerly at startup even when lazy activation is enabled. */
+  readonly eagerPresets?: readonly string[]
+}
+
 /** Registry selection policy. */
 export interface Config {
   /** Deployment default when the caller omits a preset. */
@@ -388,7 +395,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-avenlo-companion`
 
 - `inject`: `pluginState` · `systemPrompt`
-- `source`: [`packages/avenlo/companion/src/index.ts:284`](../packages/avenlo/companion/src/index.ts)
+- `source`: [`packages/avenlo/companion/src/index.ts:350`](../packages/avenlo/companion/src/index.ts)
 
 ```ts config-catalog
 /** Companion部署可配置的状态和成长上限。 */
@@ -417,7 +424,7 @@ export type CompanionLimits = {
 
 ## `@deepseek-ai/dsh-avenlo-explain`
 
-- `source`: [`packages/avenlo/explain/src/index.ts:89`](../packages/avenlo/explain/src/index.ts)
+- `source`: [`packages/avenlo/explain/src/index.ts:122`](../packages/avenlo/explain/src/index.ts)
 
 ```ts config-catalog
 /** Validated deployment configuration for `@deepseek-ai/dsh-avenlo-explain`. */
@@ -437,7 +444,7 @@ export interface ExplainLimits {
 ## `@deepseek-ai/dsh-avenlo-memory`
 
 - `inject`: `systemPrompt`
-- `source`: [`packages/avenlo/memory/src/index.ts:285`](../packages/avenlo/memory/src/index.ts)
+- `source`: [`packages/avenlo/memory/src/index.ts:368`](../packages/avenlo/memory/src/index.ts)
 
 ```ts config-catalog
 /**
@@ -519,6 +526,7 @@ export interface MemoryRemoteEmbeddingSettings {
   readonly workspaceIds: readonly string[]
 }
 
+/** 记忆模型优先召回策略标识。 */
 export type MemoryRecallStrategy = typeof MEMORY_RECALL_STRATEGIES[number]
 
 /**
@@ -557,7 +565,7 @@ export type MemoryBailianModel = typeof MEMORY_BAILIAN_MODELS[number]
 ## `@deepseek-ai/dsh-avenlo-observation`
 
 - `inject`: `pluginState`
-- `source`: [`packages/avenlo/observation/src/index.ts:289`](../packages/avenlo/observation/src/index.ts)
+- `source`: [`packages/avenlo/observation/src/index.ts:312`](../packages/avenlo/observation/src/index.ts)
 
 ```ts config-catalog
 /** Validated deployment configuration for `@deepseek-ai/dsh-avenlo-observation`. */
@@ -632,7 +640,7 @@ export interface PetLimits {
 ## `@deepseek-ai/dsh-avenlo-practice`
 
 - `inject`: `tools`
-- `source`: [`packages/avenlo/practice/src/index.ts:216`](../packages/avenlo/practice/src/index.ts)
+- `source`: [`packages/avenlo/practice/src/index.ts:279`](../packages/avenlo/practice/src/index.ts)
 
 ```ts config-catalog
 /** Validated deployment configuration for `@deepseek-ai/dsh-avenlo-practice`. */
@@ -656,7 +664,7 @@ export interface PracticeLimits {
 ## `@deepseek-ai/dsh-avenlo-voice`
 
 - `inject`: `agents` · `commands` · `sessions`
-- `source`: [`packages/avenlo/voice/src/index.ts:158`](../packages/avenlo/voice/src/index.ts)
+- `source`: [`packages/avenlo/voice/src/index.ts:153`](../packages/avenlo/voice/src/index.ts)
 
 ```ts config-catalog
 /** 实时语音插件部署配置。 */
@@ -982,7 +990,7 @@ export type ThemePreference = typeof THEME_PREFERENCES[number]
 ## `@deepseek-ai/dsh-compaction-basic`
 
 - `inject`: `llm` · `tokenMeter` · `sessions`
-- `source`: [`packages/compaction/compaction-basic/src/types.ts:52`](../packages/compaction/compaction-basic/src/types.ts)
+- `source`: [`packages/compaction/compaction-basic/src/types.ts:58`](../packages/compaction/compaction-basic/src/types.ts)
 
 ```ts config-catalog
 /** Basic compaction configuration with an optional exact-target policy table. */
@@ -1026,6 +1034,12 @@ export interface CompactionPolicyConfig {
    * is ready before the hard pressure threshold is crossed; set `false` (or omit) to disable. Defaults to `false`.
    */
   preCompactRatio?: number | false
+  /** Optional hard token ceiling on the Layer-2 compaction trigger threshold. */
+  maxThresholdTokens?: number
+  /** Optional hard token ceiling on the Layer-1 progressive masking trigger. */
+  maxProgressiveMaskTokens?: number
+  /** Optional hard token ceiling on the retained unsummarized recent tail. */
+  maxRetainTokens?: number
 }
 
 /** Exact provider/model override merged over the default compaction policy. */
@@ -1095,6 +1109,21 @@ export interface ToolResultPruneConfig {
   headChars?: number
   /** Maximum trailing Unicode code points retained. Defaults to `1024`. */
   tailChars?: number
+  /**
+   * Optional directory for reversible spill-to-disk offloading of pruned oversized outputs.
+   * Pass `'auto'` to use a deterministic system-temp spill directory; omit to disable disk spilling.
+   */
+  spillDir?: string
+  /**
+   * Minimum original text size (Unicode code points) required before spilling full output to disk.
+   * Defaults to `4096` when `spillDir` is configured.
+   */
+  spillMinChars?: number
+  /**
+   * Tool names or trailing-`*` prefixes (e.g. `'avenlo_memory_*'`) exempt from aged observation masking.
+   * Defaults to {@link DEFAULT_PROTECTED_AGED_TOOL_NAMES} when omitted.
+   */
+  protectedToolNames?: string[] | undefined
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-compaction-tool-result-pruner -->
@@ -1123,7 +1152,7 @@ export interface Config {
 
 ## `@deepseek-ai/dsh-credentials-local`
 
-- `source`: [`packages/credentials/credentials-local/src/index.ts:64`](../packages/credentials/credentials-local/src/index.ts)
+- `source`: [`packages/credentials/credentials-local/src/index.ts:63`](../packages/credentials/credentials-local/src/index.ts)
 
 ```ts config-catalog
 /** Plugin config: file location and hot-reload behavior. */
@@ -3050,11 +3079,28 @@ export interface Config {
    */
   preCompletionVerify?: boolean
   /**
+   * When `true`, inspects `agent/turn-stopping` and steers at most once per turn when
+   * `preCompletionVerify` did not steer and the turn recovered after `>= 2` tool errors.
+   * Defaults to `false`.
+   */
+  selfCritiqueOnRecovery?: boolean
+  /**
    * When `true`, injects a coarse, cache-safe 1-line resource meter notice at most once per
    * pressure tier (`>= 72%`, `>= 88%` of `contextWindow`) per compaction generation.
    * Defaults to `false`.
    */
   contextPressureMeter?: boolean
+  /**
+   * When `true`, appends a compact (`<= 150` tokens) tail `<task_anchor>` recency recitation
+   * on long-horizon turns (`step >= tailAnchorStepInterval`) or immediately after compaction
+   * whenever active goal, unfinished todos, or unverified edits exist — without mutating prefix.
+   * Defaults to `false`.
+   */
+  tailTaskAnchor?: boolean
+  /**
+   * Step interval for emitting tail `<task_anchor>` recitations within a single turn (integer `>= 2`, default `6`).
+   */
+  tailAnchorStepInterval?: number
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-repeat-tool-reminder -->
@@ -3271,7 +3317,7 @@ export type JsonlCompression = 'zstd' | 'none'
 ## `@deepseek-ai/dsh-session-projection-cache`
 
 - `inject`: `storageDomain` · `sessionProjections` · `sessions`
-- `source`: [`packages/session/session-projection-cache/src/index.ts:75`](../packages/session/session-projection-cache/src/index.ts)
+- `source`: [`packages/session/session-projection-cache/src/index.ts:74`](../packages/session/session-projection-cache/src/index.ts)
 
 ```ts config-catalog
 /**
@@ -3769,7 +3815,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-subagent-acp`
 
 - `inject`: `subagents` · `subprocess`
-- `source`: [`packages/subagent/subagent-acp/src/index.ts:25`](../packages/subagent/subagent-acp/src/index.ts)
+- `source`: [`packages/subagent/subagent-acp/src/index.ts:24`](../packages/subagent/subagent-acp/src/index.ts)
 
 ```ts config-catalog
 /** Config: how to spawn and drive the child ACP agent process. */
@@ -3885,7 +3931,7 @@ export type CodexPermissionMode =
 ## `@deepseek-ai/dsh-subagent-dsh-sdk`
 
 - `inject`: `subagents`
-- `source`: [`packages/subagent/subagent-dsh-sdk/src/index.ts:34`](../packages/subagent/subagent-dsh-sdk/src/index.ts)
+- `source`: [`packages/subagent/subagent-dsh-sdk/src/index.ts:33`](../packages/subagent/subagent-dsh-sdk/src/index.ts)
 
 ```ts config-catalog
 /** Config: how to spawn and drive the child SDK runtime process. */
@@ -4160,7 +4206,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-tool-bash-persistent`
 
 - `inject`: `tools` · `terminals` · `workingDirectory`
-- `source`: [`packages/shell/tool-bash-persistent/src/index.ts:445`](../packages/shell/tool-bash-persistent/src/index.ts)
+- `source`: [`packages/shell/tool-bash-persistent/src/index.ts:466`](../packages/shell/tool-bash-persistent/src/index.ts)
 
 ```ts config-catalog
 /** Configuration for the persistent Bash tool. */
@@ -4214,7 +4260,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-tool-fs-search`
 
 - `inject`: `tools` · `systemPrompt` · `subprocess` · `workingDirectory`
-- `source`: [`packages/fs/tool-fs-search/src/index.ts:74`](../packages/fs/tool-fs-search/src/index.ts)
+- `source`: [`packages/fs/tool-fs-search/src/index.ts:76`](../packages/fs/tool-fs-search/src/index.ts)
 
 ```ts config-catalog
 /** Plugin config; over-cap glob sampling is an explicit deployment choice and the remaining fields have defaults. */
@@ -4372,7 +4418,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-tool-pwsh-persistent`
 
 - `inject`: `tools` · `terminals` · `workingDirectory`
-- `source`: [`packages/shell/tool-pwsh-persistent/src/index.ts:458`](../packages/shell/tool-pwsh-persistent/src/index.ts)
+- `source`: [`packages/shell/tool-pwsh-persistent/src/index.ts:479`](../packages/shell/tool-pwsh-persistent/src/index.ts)
 
 ```ts config-catalog
 /** Configuration for the persistent pwsh tool. */
@@ -4672,7 +4718,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-tools`
 
 - `inject`: `systemPrompt`
-- `source`: [`packages/core/tools/src/index.ts:857`](../packages/core/tools/src/index.ts)
+- `source`: [`packages/core/tools/src/index.ts:855`](../packages/core/tools/src/index.ts)
 
 ```ts config-catalog
 /** Plugin config: how the registered tools are presented to the model. */
@@ -5161,7 +5207,7 @@ export interface Config {
 
 ## Seam 包（不可直接加载）
 
-抽象服务类——部署时应改为加载具体的实现包（参见[能力 seam](capability-seams.zh.md)）。
+抽象服务类——部署时应改为加载具体的实现包。
 
 <!-- BEGIN GENERATED config-catalog:seam -->
 | `package` | `class` | `inject` | `source` |

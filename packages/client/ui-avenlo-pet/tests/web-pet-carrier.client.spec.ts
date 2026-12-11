@@ -2145,9 +2145,15 @@ describe('createBrowserPetCarrier', () => {
     expect(styleSheet).not.toContain('rgb(126, 8, 56)')
     expect(styleSheet).not.toContain('#fce3ee')
     expect(styleSheet).not.toContain('rgb(154, 14, 70)')
-    const activeBtnRule = styleSheet.match(
-      /\.avenlo-web-pet-btn-active,\s*\.avenlo-web-pet-btn\[data-active="true"\],\s*\.avenlo-web-pet-btn\.avenlo-web-pet-bubble-confirm\.avenlo-web-pet-btn-active\s*\{[^}]*\}/u,
-    )?.[0] ?? ''
+    const activeBtnPattern = new RegExp(
+      [
+        '\\.avenlo-web-pet-btn-active,\\s*',
+        '\\.avenlo-web-pet-btn\\[data-active="true"\\],\\s*',
+        '\\.avenlo-web-pet-btn\\.avenlo-web-pet-bubble-confirm\\.avenlo-web-pet-btn-active\\s*\\{[^}]*\\}',
+      ].join(''),
+      'u',
+    )
+    const activeBtnRule = styleSheet.match(activeBtnPattern)?.[0] ?? ''
     expect(activeBtnRule).toContain('var(--dsw-alias-brand-primary')
     expect(activeBtnRule).toContain('font-weight: 600;')
     expect(styleSheet).toMatch(
@@ -2824,7 +2830,7 @@ describe('createBrowserPetCarrier', () => {
       rafCallbacks.delete(id)
     })
     const flushOneRaf = (stepMs: number): void => {
-      const entry = rafCallbacks.entries().next().value as [number, FrameRequestCallback] | undefined
+      const entry = rafCallbacks.entries().next().value
       if (entry === undefined) throw new Error('expected queued rAF callback')
       rafCallbacks.delete(entry[0])
       fakeNow += stepMs

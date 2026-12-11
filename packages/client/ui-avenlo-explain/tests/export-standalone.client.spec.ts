@@ -251,28 +251,17 @@ describe('buildStandaloneExplainHtml', () => {
         return true
       },
     }
-    const execStandalone = new Function('window', 'document', 'Event', 'CustomEvent', bridgeCode) as (
-      win: typeof sandboxWindow,
-      docObj: {
-        readyState: string
-        querySelector: (sel: string) => Element | null
-        body: HTMLElement
-        currentScript: null
-      },
-      evCtor: typeof Event,
-      customEvCtor: typeof CustomEvent,
-    ) => void
-    execStandalone(
-      sandboxWindow,
-      {
+    runInNewContext(bridgeCode, {
+      window: sandboxWindow,
+      document: {
         readyState: 'complete',
-        querySelector: sel => rootEl.querySelector(sel),
+        querySelector: (sel: string) => rootEl.querySelector(sel),
         body: rootEl,
         currentScript: null,
       },
       Event,
       CustomEvent,
-    )
+    })
 
     expect(rangeInput.value).toBe('18')
     expect(checkboxInput.checked).toBe(true)

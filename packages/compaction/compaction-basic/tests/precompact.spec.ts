@@ -27,6 +27,7 @@ import SessionStore, { Session, SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { imageOffloadProjection } from '@deepseek-ai/dsh-compaction-image-offload/projection'
 
 const SIGNAL = new AbortController().signal
 const PROVIDER = 'precompact-provider'
@@ -750,5 +751,96 @@ describe('Dual-watermark zero-stall async pre-compaction', () => {
     })
     ctx.emit('agent/status', { agent: idleAgent, status: 'idle' })
     expect(idleBgSignal.aborted).toBe(true)
+  })
+
+  it('invalidates pre-compaction cache on image/offload events inside the span and still launches pre-compaction after proactiveFold if above preCompactTokens', async () => {
+    const { ctx } = createRuntime(10_000)
+    const engine = new DeferredCompactionEngine(ctx, {
+      auto: false,
+      headroomTokens: 0,
+      maxTokens: 2_048,
+      thresholdRatio: 0.8,
+      retainTokens: 2_800,
+      preCompactRatio: 0.72,
+    })
+
+    // 1. image/offload inside [start, end] invalidates and aborts active background pre-compaction immediately via session/event.
+    const offloadSession = Session.create(SessionId('precompact-image-offload'), undefined, undefined, undefined, [imageOffloadProjection])
+    offloadSession.append('turn/start', { turn: 1 })
+    offloadSession.append('system/message', {
+      turn: 1,
+      step: 1,
+      message: createSystemMessage('System guidance for pre-compaction tests.'),
+    }, { surfaceOp: 'append' })
+    offloadSession.append('request/header', {
+      header: { config: { provider: PROVIDER, model: MODEL } },
+      reason: 'initial',
+    })
+    const imgMsg = offloadSession.append('user/message', createUserMessage({
+      content: [
+        { type: 'text', text: `U1:${'u'.repeat(3_000)}` },
+        { type: 'image', attachment: { attachmentId: `sha256:${'c'.repeat(64)}` as never, mediaType: 'image/png', bytes: 1, width: 1, height: 1 } },
+      ],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    offloadSession.append('step/start', { turn: 1, step: 1 })
+    offloadSession.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      stream: [],
+      message: createMessage({
+        role: 'assistant',
+        content: [{ type: 'text', text: `A1:${'a'.repeat(3_000)}` }],
+        source: { kind: 'model', provider: PROVIDER, model: MODEL },
+      }),
+    }, { surfaceOp: 'append' })
+    offloadSession.append('step/end', { turn: 1, step: 1 })
+    offloadSession.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    appendTurn(offloadSession, 2, 3_000, 3_000)
+    appendTurn(offloadSession, 3, 10_400, 1_600)
+    offloadSession.append('turn/start', { turn: 4 })
+
+    expect(await engine.compactIfNeeded(mockAgent(offloadSession), 'pressure', SIGNAL)).toBeNull()
+    expect(engine.calls).toHaveLength(1)
+    const imgBgSignal = engine.calls[0]!.signal!
+    expect(imgBgSignal.aborted).toBe(false)
+
+    const offloadEvent = offloadSession.append('image/offload', {
+      targets: [{ seq: imgMsg.seq, imageIndexes: [0] }],
+    })
+    ctx.emit('session/event', offloadSession, offloadEvent)
+    expect(imgBgSignal.aborted).toBe(true)
+
+    // 2. When proactiveFold runs while post-fold tokens remain >= preCompactTokens, pre-compaction is still launched!
+    const { ctx: foldCtx } = createRuntime(10_000)
+    const foldEngine = new DeferredCompactionEngine(foldCtx, {
+      auto: false,
+      headroomTokens: 0,
+      maxTokens: 2_048,
+      thresholdRatio: 0.8,
+      retainTokens: 2_800,
+      preCompactRatio: 0.72,
+      proactiveFold: {
+        enabled: true,
+        triggerRatio: 0.65,
+        minSpanTokens: 500,
+        minToolCalls: 0,
+        retainRecentSubtasks: 1,
+      },
+    })
+    // Turn 1 (~1,400 tokens) is folded by proactiveFold; Turns 2..3 (~6,000 tokens) stay >= preCompactTokens!
+    const foldSession = Session.create(SessionId('precompact-after-proactive'))
+    appendTurn(foldSession, 1, 2_800, 2_800)
+    appendTurn(foldSession, 2, 6_000, 6_000)
+    appendTurn(foldSession, 3, 10_400, 1_600)
+    foldSession.append('turn/start', { turn: 4 })
+
+    foldEngine.autoResolve = true
+    const foldResult = await foldEngine.compactIfNeeded(mockAgent(foldSession), 'pressure', SIGNAL)
+    expect(foldResult).not.toBeNull()
+    // Call 1 was proactiveFold; because post-fold tokens stay >= preCompactTokens, call 2 started background pre-compaction!
+    expect(foldEngine.calls).toHaveLength(2)
+    expect(foldEngine.calls[0]?.input.foldMode).toBe('granular')
+    expect(foldEngine.calls[1]?.input.foldMode).toBeUndefined()
   })
 })

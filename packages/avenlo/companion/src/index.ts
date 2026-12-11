@@ -27,6 +27,7 @@ import {
   buildTutoringSemanticFingerprint,
   classifyMoodLevel,
   renderCompanionPersonaStaticSection,
+  summarizeBodyCue,
 } from './kv-cache-shield.ts'
 import { computeRelationshipSummary } from './relationship.ts'
 import { registerCompanionTools } from './tools.ts'
@@ -174,16 +175,81 @@ function readSanitizedDesktopPulse(ctx: Context): ExpressionContextOptions['desk
   }
 }
 
-function readSharedMemoryCount(ctx: Context, now: number): number {
-  const reader: OptionalServiceLookup = ctx
-  const service = reader.get('avenloMemoryDigest')
-  if (!isPlainObject(service) || typeof service['getPetDigest'] !== 'function') return 0
-  try {
-    const items: unknown = Reflect.apply(service['getPetDigest'], service, [now, { maxItems: 12 }])
-    return Array.isArray(items) ? items.length : 0
-  } catch (memoryErr) {
-    void memoryErr
-    return 0
+const SHARED_MEMORY_COUNT_TTL_MS = 60_000
+
+function createSharedMemoryCountReader(ctx: Context): {
+  read(now?: number): number
+  invalidate(): void
+  dispose(): void
+} {
+  let cached: { count: number; fetchedAt: number; serviceRef: unknown } | undefined
+  let subscribedService: unknown
+  let unsubscribe: (() => void) | undefined
+
+  const clearSubscription = (): void => {
+    if (unsubscribe !== undefined) {
+      try {
+        unsubscribe()
+      } catch (err) {
+        void err
+      }
+      unsubscribe = undefined
+    }
+    subscribedService = undefined
+  }
+
+  const invalidate = (): void => {
+    cached = undefined
+  }
+
+  return {
+    read(now = Date.now()): number {
+      const safeNow = Number.isFinite(now) ? now : Date.now()
+      const reader: OptionalServiceLookup = ctx
+      const service = reader.get('avenloMemoryDigest')
+      if (!isPlainObject(service) || typeof service['getPetDigest'] !== 'function') {
+        clearSubscription()
+        cached = undefined
+        return 0
+      }
+      if (service !== subscribedService) {
+        clearSubscription()
+        cached = undefined
+        subscribedService = service
+        if (typeof service['subscribe'] === 'function') {
+          try {
+            const unsub: unknown = Reflect.apply(service['subscribe'], service, [invalidate])
+            if (typeof unsub === 'function') {
+              unsubscribe = () => { Reflect.apply(unsub, undefined, []) }
+            }
+          } catch (subErr) {
+            void subErr
+          }
+        }
+      }
+      if (
+        cached !== undefined
+        && cached.serviceRef === service
+        && safeNow >= cached.fetchedAt
+        && safeNow - cached.fetchedAt < SHARED_MEMORY_COUNT_TTL_MS
+      ) {
+        return cached.count
+      }
+      try {
+        const items: unknown = Reflect.apply(service['getPetDigest'], service, [safeNow, { maxItems: 12 }])
+        const count = Array.isArray(items) ? items.length : 0
+        cached = { count, fetchedAt: safeNow, serviceRef: service }
+        return count
+      } catch (memoryErr) {
+        void memoryErr
+        return cached?.serviceRef === service ? cached.count : 0
+      }
+    },
+    invalidate,
+    dispose(): void {
+      clearSubscription()
+      cached = undefined
+    },
   }
 }
 
@@ -278,7 +344,7 @@ export type {
   CompanionTeachingStyle,
 } from './types.ts'
 export type { CompanionExtendedPetAction, CompanionVibePreset } from './store.ts'
-export type { ExpressionContextOptions } from './context.ts'
+export type { ExpressionContextOptions, ExpressionSnapshotInput } from './context.ts'
 export type { LifeCommand, LifeOverview, BodyUpdate, BodyAction, BodyActionOutcome, BodyOverview, CompanionLifestyleView } from './types.ts'
 /** Companion部署可配置的状态和成长上限。 */
 export type Config = CompanionLimits
@@ -301,17 +367,25 @@ export {
   classifyMoodLevel,
   renderCompanionPersonaStaticSection,
   stabilizeAmbientForPrompt,
+  summarizeBodyCue,
 } from './kv-cache-shield.ts'
 export type {
   CompanionContextCacheOptions,
   CompanionContextCacheResult,
   CompanionContextCacheTelemetry,
   CompanionSemanticFingerprint,
+  ExpressionBodyCue,
+  ExpressionBodyCueInput,
   ExpressionFingerprintInput,
   StabilizedAmbientPromptView,
   TutoringFingerprintInput,
 } from './kv-cache-shield.ts'
-export { buildPersonaTree, queryPersonaTree, reconcileGrowthWithMemoryChange } from './persona-tree.ts'
+export {
+  buildPersonaTree,
+  queryPersonaTree,
+  reconcileGrowthWithMemoryChange,
+  selectActiveSubjectiveInsights,
+} from './persona-tree.ts'
 export type {
   GrowthMemoryReconcileResult,
   MemoryChangeImpact,
@@ -351,8 +425,11 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     await store.flushLearningHighlights().catch(() => {})
     store.dispose()
   })
-  await store.initializeLegacyDefaults(lifetime.signal)
-  lifetime.signal.throwIfAborted()
+  const initialPersona = store.persona()
+  if (initialPersona.name === 'Avenlo' && initialPersona.description === '') {
+    await store.initializeLegacyDefaults(lifetime.signal)
+    lifetime.signal.throwIfAborted()
+  }
   const generation = new CompanionGenerationBridge(ctx, store, lifetime.signal)
   ctx.effect(() => () => { generation.dispose() })
   const publishTarget: { current?: () => void } = {}
@@ -362,6 +439,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   ctx.effect(() => async () => { await scheduler.dispose() })
   const contextCache = new CompanionContextCache()
   ctx.effect(() => () => { contextCache.clear() })
+  const sharedMemoryReader = createSharedMemoryCountReader(ctx)
+  ctx.effect(() => () => { sharedMemoryReader.dispose() })
   const isLiveCompanionRoot = (agent: Agent | undefined): agent is Agent => {
     const agents = ctx.get('agents')
     return agent !== undefined
@@ -423,7 +502,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       const recentPetMoment = store.getRecentPetMoment(now)
       const desktopPulse = readSanitizedDesktopPulse(ctx)
       const body = store.bodyOverview(day.slice(0, 7), day, now)
-      const relSummary = computeRelationshipSummary({ body, life, now })
+      const sharedMemoryCount = sharedMemoryReader.read(now)
+      const relSummary = computeRelationshipSummary({ body, life, now, sharedMemoryCount })
       const hasProgressedMilestone = relSummary.milestones.some(
         item => item.achieved && item.id !== 'first-meeting',
       )
@@ -434,18 +514,26 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       const ambient = store.ambientNow(sessionId, now, { life, body })
       const revisions = store.contextRevisions(sessionId)
       const committedMood = store.committedMoodSnapshot()
+      const moodLabel = snapshot.moodEnabled === false ? '' : snapshot.mood.label.trim()
       const moodLevel = classifyMoodLevel(
         { label: snapshot.mood.label, current: committedMood.current },
         snapshot.moodEnabled !== false,
       )
+      const bodyCue = summarizeBodyCue(body)
       const fingerprint = buildExpressionSemanticFingerprint({
         personaRevision: revisions.persona,
         moodRevision: revisions.mood,
         lifeRevision: revisions.life,
         moodLevel,
+        moodLabel,
         silent: snapshot.silent,
         playfulness: snapshot.persona.style.playfulness,
         proactivity: snapshot.proactivity,
+        styleLength: snapshot.persona.style.length,
+        cute: snapshot.persona.style.cute,
+        action: snapshot.persona.style.action,
+        customStyle: snapshot.persona.style.custom,
+        ...(bodyCue === undefined ? {} : { bodyCueKey: bodyCue.key }),
         customSchedule,
         ...(relationship === undefined
           ? {}
@@ -462,6 +550,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         now,
         () => renderExpressionContext(snapshot, {
           ambient,
+          body,
           customSchedule,
           compactStaticProse: true,
           ambientBucketMinutes: contextCache.ambientBucketMinutes,
@@ -483,9 +572,19 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   let lastPluginStateJson: string | undefined
   let lastPublishedPayload: CompanionPluginStatePayload | undefined
   let lastPublishedStructureJson: string | undefined
+  let lastPassivePublishKey: string | undefined
   const remote: { current?: CompanionUiRemote } = {}
   const publish = (changed = true) => {
     lifetime.signal.throwIfAborted()
+    if (!changed && lastPublishedPayload !== undefined) {
+      const rev = store.contextRevisions()
+      const nowBucket = Math.floor(Date.now() / 15_000)
+      const passiveKey = `${rev.persona}:${rev.mood}:${rev.life}:${String(store.moodEnabled())}:${String(store.silent())}:${String(store.proactivity())}:${postures.size}:${nowBucket}`
+      if (passiveKey === lastPassivePublishKey) return
+      lastPassivePublishKey = passiveKey
+    } else {
+      lastPassivePublishKey = undefined
+    }
     const snapshot = quantizeCompanionSnapshotForPluginState(store.snapshot())
     let payload: CompanionPluginStatePayload
     if (store.moodEnabled()) {
@@ -552,6 +651,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       if (!silent) attentionGate.setPanicSilent(false)
     }, { global: true })
     const offMemoryChanged = ctx.on('avenlo/memory-changed', (detail) => {
+      sharedMemoryReader.invalidate()
       if (lifetime.signal.aborted) return
       void store.reconcileMemoryChange(detail, { signal: lifetime.signal }).then((outcome) => {
         if (lifetime.signal.aborted || outcome.changedIds.length === 0) return
@@ -576,11 +676,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     ambientNow: (sessionId?: string, now?: number) => store.ambientNow(sessionId, now),
     relationshipSummary: (now?: number) => {
       const safeNow = now ?? Date.now()
-      const day = initializationDay(safeNow)
-      const body = store.bodyOverview(day.slice(0, 7), day, safeNow)
-      const life = store.lifeOverview(day)
-      const sharedMemoryCount = readSharedMemoryCount(ctx, safeNow)
-      return computeRelationshipSummary({ body, life, now: safeNow, sharedMemoryCount })
+      return store.relationshipSummary(safeNow, sharedMemoryReader.read(safeNow))
     },
     recentPetMoment: (now?: number) => store.getRecentPetMoment(now),
     anger: (now?: number) => store.currentAnger(now),
@@ -652,8 +748,15 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     contextCacheTelemetry: () => contextCache.telemetry(),
   })
   publish(false)
-  await scheduler.sync(lifetime.signal)
-  remote.current = new CompanionUiRemote(ctx, store, lifetime.signal, publish, generation, scheduler)
+  remote.current = new CompanionUiRemote(
+    ctx,
+    store,
+    lifetime.signal,
+    publish,
+    generation,
+    scheduler,
+    now => sharedMemoryReader.read(now),
+  )
   ctx.on('agent/request', async ({ agent, signal }, next) => {
     const result = await next()
     signal.throwIfAborted()

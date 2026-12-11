@@ -11,7 +11,7 @@ import type { CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands
 export const name = 'command-compact'
 export const inject = ['commands', 'compaction']
 
-const USAGE = 'Usage: /compact (no arguments)'
+const MAX_FOCUS_CHARS = 500
 
 /** Fail loudly if a locally closed union gains an unhandled member. */
 /* v8 ignore start -- closed-union backstop is unreachable without violating the TypeScript contract */
@@ -55,20 +55,49 @@ function expectedFailure(error: ManualCompactionError): CommandResult {
   }
 }
 
-/** Execute one argument-free manual compaction request. */
+/** Format a concise human-readable compaction accounting receipt. */
+function formatCompactionReceipt(
+  shadowedCount: number,
+  shadowedTokenCount: number,
+  summaryTokenCount: number | undefined,
+  focus: string,
+): string {
+  const focusSuffix = focus.length > 0 ? ` (focus: ${focus})` : ''
+  if (summaryTokenCount !== undefined && shadowedTokenCount > 0) {
+    const savedPct = Math.max(
+      0,
+      Math.round(((shadowedTokenCount - summaryTokenCount) / shadowedTokenCount) * 100),
+    )
+    return `Compacted ${shadowedCount} history items (~${shadowedTokenCount} -> ~${summaryTokenCount} tokens, -${savedPct}%)${focusSuffix}.`
+  }
+  return `Compacted ${shadowedCount} history items (~${shadowedTokenCount} tokens)${focusSuffix}.`
+}
+
+/** Execute one manual compaction request, optionally forwarding a focus retention directive. */
 async function executeCompact(
   ctx: Context,
   invocation: CommandInvocation,
 ): Promise<CommandResult> {
-  if (invocation.rawInput.trim().length > 0) {
-    return { kind: 'error', text: USAGE }
+  const focus = invocation.rawInput.trim()
+  if (focus.length > MAX_FOCUS_CHARS) {
+    return {
+      kind: 'error',
+      text: `Compaction focus instruction must be ${MAX_FOCUS_CHARS} characters or fewer.`,
+    }
   }
   try {
-    const result = await ctx.compaction.compactNow(invocation.agent, invocation.signal, invocation.commandId)
+    const result = focus.length > 0
+      ? await ctx.compaction.compactNow(invocation.agent, invocation.signal, invocation.commandId, { focus })
+      : await ctx.compaction.compactNow(invocation.agent, invocation.signal, invocation.commandId)
     if (result === null) return { kind: 'success', text: 'No compactable history yet.' }
     return {
       kind: 'success',
-      text: `Compacted ${result.shadowedSeqs.length} history items (~${result.shadowedTokenCount} tokens).`,
+      text: formatCompactionReceipt(
+        result.shadowedSeqs.length,
+        result.shadowedTokenCount,
+        result.summaryTokenCount,
+        focus,
+      ),
       sourceEventSeq: result.summarySeq,
     }
   } catch (error: unknown) {
@@ -102,6 +131,7 @@ export function apply(ctx: Context): void {
       definitionId: CommandDefinitionId('@deepseek-ai/dsh-command-compact'),
       name: 'compact',
       description: 'Compact older conversation history',
+      input: { hint: '[focus]' },
       handler,
     })
   }, 'command-compact lifecycle')

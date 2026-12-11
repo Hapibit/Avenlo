@@ -1310,6 +1310,15 @@ senseForeground?(signal: AbortSignal): Promise<RawForegroundSenseSample | null>
 sampleWatchThumbnail?( request: { readonly target?: string; readonly includeFrame?: boolean }, signal: AbortSignal, ): Promise<RawWatchThumbnailSample | null>
 
 /**
+ * Probe the active window and focused UI Automation element without reading password values
+ * (used for lightweight post-action self-verification).
+ * @param request - Optional consented target filter.
+ * @param signal - Cancellation signal bounding the probe.
+ * @returns Sanitized active window and focused element descriptor, or `null` when unsupported.
+ */
+probeFocusedElement?( request: { readonly target?: string }, signal: AbortSignal, ): Promise<FocusedElementProbe | null>
+
+/**
  * Release any persistent helper subprocesses or idle timers owned by the backend.
  */
 dispose?(): void
@@ -1841,7 +1850,7 @@ Source: [`packages/avenlo/observation/src/remote.ts`](../../packages/avenlo/obse
  * @param signal - Request cancellation signal.
  * @returns Read-only newest-first list of matching organized ledger entries.
  */
-@Remote async listOrganizedEntries( request: { limit?: number; status?: 'moved' | 'undone' | 'all'; category?: string } | undefined, signal: AbortSignal, ): Promise<readonly PetOrganizedEntry[]>
+@Remote listOrganizedEntries( request: { limit?: number; status?: 'moved' | 'undone' | 'all'; category?: string } | undefined, signal: AbortSignal, ): Promise<readonly PetOrganizedEntry[]>
 
 /** 以owner会话受理该宠动作请求，返回动作记录。
  * @param petId 目标宠物。
@@ -2393,6 +2402,44 @@ Source: [`packages/avenlo/practice/src/mandate.ts`](../../packages/avenlo/practi
 ```
 
 Source: [`packages/avenlo/voice/src/index.ts`](../../packages/avenlo/voice/src/index.ts)
+
+<a id="avenlopedagogy-transfer-check--emit"></a>
+
+#### `avenlo/pedagogy-transfer-check` — emit
+
+Read-only pedagogy transfer-check signal emitted by `avenlo-practice` when `'protected-core'` verification settles; consumed fail-closed to stage reviewable study drafts without mutating active memories directly.
+
+```ts cordis-catalog
+/**
+ * Read-only pedagogy transfer-check signal emitted by `avenlo-practice` when `'protected-core'`
+ * verification settles; consumed fail-closed to stage reviewable study drafts without mutating
+ * active memories directly.
+ * @param payload - Read-only transfer-check settlement event.
+ * @mode emit
+ */
+'avenlo/pedagogy-transfer-check'(payload: PedagogyTransferCheckInput): void
+```
+
+Source: [`packages/avenlo/memory/src/index.ts`](../../packages/avenlo/memory/src/index.ts)
+
+<a id="avenlopedagogy-transfer-check--emit"></a>
+
+#### `avenlo/pedagogy-transfer-check` — emit
+
+Read-only pedagogical transfer-check and FSRS-6 review rating signal broadcast after `avenlo/practice-verified` settles under `'protected-core'`. Never writes directly into `memory` or `graph` stores.
+
+```ts cordis-catalog
+/**
+ * Read-only pedagogical transfer-check and FSRS-6 review rating signal broadcast after
+ * `avenlo/practice-verified` settles under `'protected-core'`. Never writes directly
+ * into `memory` or `graph` stores.
+ * @param payload - Suggested FSRS-6 rating (`again`/`hard`/`good`/`easy`) and protected topic summary.
+ * @mode emit
+ */
+'avenlo/pedagogy-transfer-check'(payload: PedagogyTransferCheckEvent): void
+```
+
+Source: [`packages/avenlo/practice/src/index.ts`](../../packages/avenlo/practice/src/index.ts)
 
 <a id="avenlopractice-boundary-changed--emit"></a>
 

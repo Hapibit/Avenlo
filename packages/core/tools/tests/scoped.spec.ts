@@ -741,4 +741,49 @@ describe('scoped execution dispatch', () => {
     expect(deniedTypo).not.toContain('read_file')
     expect(deniedTypo).toContain('read_docs')
   })
+
+  it('keeps cached scoped views consistent across register, shadow, restrict, and disposals', async () => {
+    const ctx = await mount()
+    ctx.tools.register(tool('alpha'))
+    ctx.tools.register(tool('beta'))
+    const parent = await mintAgentScope(ctx, 'cache-parent')
+    const child = await mintAgentScope(ctx, 'cache-child')
+    bindScopeParent(child.key, parent.key)
+
+    const execAlpha = { signal: testToolSignal, callId: ToolCallId('em-alpha'), name: 'alpha', arguments: {}, agent: child.key }
+
+    // Warm cached views on parent and child scopes.
+    expect(ctx.tools.get('alpha', parent.key)?.name).toBe('alpha')
+    expect(ctx.tools.get('alpha', child.key)?.name).toBe('alpha')
+    expect(ctx.tools.executionMode(execAlpha)).toEqual({ kind: 'exclusive' })
+    expect(ctx.tools.schemas(child.key).map(s => s.name)).toEqual(['alpha', 'beta'])
+
+    // Scoped registration + disposal updates parent and inherited child views immediately.
+    const disposeGamma = parent.scope.ctx.tools.register(tool('gamma'))
+    expect(ctx.tools.get('gamma', parent.key)?.name).toBe('gamma')
+    expect(ctx.tools.get('gamma', child.key)?.name).toBe('gamma')
+    expect(ctx.tools.schemas(child.key).map(s => s.name)).toEqual(['alpha', 'beta', 'gamma'])
+    disposeGamma()
+    expect(ctx.tools.get('gamma', child.key)).toBeUndefined()
+    expect(ctx.tools.schemas(child.key).map(s => s.name)).toEqual(['alpha', 'beta'])
+
+    // Shadowing alpha in parent updates child's executionMode cache; disposal restores it.
+    const disposeShadow = parent.scope.ctx.tools.register({
+      ...tool('alpha'),
+      isConcurrencySafe: () => true,
+    })
+    expect(ctx.tools.executionMode(execAlpha)).toEqual({ kind: 'parallel' })
+
+    // Restriction + disposal on parent propagates through cached child view.
+    const disposeRestrict = parent.scope.ctx.tools.restrict({ deny: ['beta', 'alpha'] })
+    expect(ctx.tools.get('beta', child.key)).toBeUndefined()
+    expect(ctx.tools.executionMode(execAlpha)).toEqual({ kind: 'exclusive' })
+    expect(ctx.tools.schemas(child.key).map(s => s.name)).toEqual([])
+    disposeRestrict()
+    expect(ctx.tools.get('beta', child.key)?.name).toBe('beta')
+    expect(ctx.tools.executionMode(execAlpha)).toEqual({ kind: 'parallel' })
+
+    disposeShadow()
+    expect(ctx.tools.executionMode(execAlpha)).toEqual({ kind: 'exclusive' })
+  })
 })

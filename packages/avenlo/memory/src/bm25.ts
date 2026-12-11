@@ -156,47 +156,106 @@ export function createBM25ScoredIndex<T extends { content: string; boost?: numbe
   documents: readonly T[],
 ): (query: string) => { readonly document: T; readonly score: number; readonly lexicalScore: number }[] {
   const count = documents.length
-  const documentFrequency = new Map<string, number>()
-  const prepared = documents.map((document) => {
+  const postings = new Map<string, { readonly docIdx: number; readonly tf: number }[]>()
+  const docLengths = new Float64Array(count)
+  const docBoostBonus = new Float64Array(count)
+  let totalLength = 0
+
+  for (let docIdx = 0; docIdx < count; docIdx += 1) {
+    const document = documents[docIdx]
+    if (document === undefined) continue
     const tokens = document.tokens ?? tokenizeWeighted(document.content, false)
     const frequency = new Map<string, number>()
-    let length = 0
+    let nonUniLength = 0
+    let allLength = 0
     for (const token of tokens) {
-      frequency.set(token.term, (frequency.get(token.term) ?? 0) + token.weight)
-      if (!token.term.startsWith('u:')) length += token.weight
+      const prev = frequency.get(token.term)
+      frequency.set(token.term, prev === undefined ? token.weight : prev + token.weight)
+      allLength += token.weight
+      if (!token.term.startsWith('u:')) nonUniLength += token.weight
     }
-    for (const term of frequency.keys()) documentFrequency.set(term, (documentFrequency.get(term) ?? 0) + 1)
-    return { document, frequency, length: length || tokens.reduce((sum, item) => sum + item.weight, 0) }
-  })
-  const averageLength = (count ? prepared.reduce((sum, row) => sum + row.length, 0) / count : 0) || 1
+    const docLength = nonUniLength || allLength
+    docLengths[docIdx] = docLength
+    totalLength += docLength
+
+    const boost = Math.max(0, document.boost ?? 0)
+    if (boost > 0) docBoostBonus[docIdx] = Math.log1p(boost) * 0.25
+
+    for (const [term, tf] of frequency.entries()) {
+      let list = postings.get(term)
+      if (list === undefined) {
+        list = []
+        postings.set(term, list)
+      }
+      list.push({ docIdx, tf })
+    }
+  }
+
+  const averageLength = (count ? totalLength / count : 0) || 1
+  const docNorms = new Float64Array(count)
+  for (let i = 0; i < count; i += 1) {
+    const len = docLengths[i] ?? 0
+    docNorms[i] = len ? K1 * (1 - B + B * (len / averageLength)) : K1
+  }
+
+  const scores = new Float64Array(count)
+  const seenStamp = new Uint32Array(count)
+  let currentStamp = 0
 
   return (query) => {
     const queryTokens = tokenizeWeighted(query, true)
     if (!queryTokens.length || !count) return []
     const uniqueQuery = new Map<string, number>()
     for (const qt of queryTokens) {
-      uniqueQuery.set(qt.term, Math.max(uniqueQuery.get(qt.term) ?? 0, qt.weight))
+      const prev = uniqueQuery.get(qt.term)
+      uniqueQuery.set(qt.term, prev === undefined ? qt.weight : Math.max(prev, qt.weight))
     }
-    const scored = prepared.map((row) => {
-      let lexicalScore = 0
-      for (const [term, queryWeight] of uniqueQuery) {
-        const frequency = row.frequency.get(term)
-        if (!frequency) continue
-        const occurrences = documentFrequency.get(term) ?? 0
-        const smoothedDocs = Math.max(count, occurrences + 2)
-        const idf = Math.log((smoothedDocs - occurrences + 0.5) / (occurrences + 0.5) + 1)
-        const norm = row.length ? K1 * (1 - B + B * (row.length / averageLength)) : K1
-        lexicalScore += queryWeight * idf * ((frequency * (K1 + 1)) / (frequency + norm))
+
+    currentStamp += 1
+    if (currentStamp === 0xffffffff) {
+      seenStamp.fill(0)
+      currentStamp = 1
+    }
+
+    const touched: number[] = []
+    for (const [term, queryWeight] of uniqueQuery) {
+      const postingList = postings.get(term)
+      if (postingList === undefined) continue
+      const occurrences = postingList.length
+      const smoothedDocs = Math.max(count, occurrences + 2)
+      const idf = Math.log((smoothedDocs - occurrences + 0.5) / (occurrences + 0.5) + 1)
+      const queryIdf = queryWeight * idf
+      for (const posting of postingList) {
+        const tf = posting.tf
+        if (!tf) continue
+        const docIdx = posting.docIdx
+        if (seenStamp[docIdx] !== currentStamp) {
+          seenStamp[docIdx] = currentStamp
+          scores[docIdx] = 0
+          touched.push(docIdx)
+        }
+        const norm = docNorms[docIdx] ?? K1
+        scores[docIdx] = (scores[docIdx] ?? 0) + queryIdf * ((tf * (K1 + 1)) / (tf + norm))
       }
-      if (lexicalScore < MIN_BM25_SCORE) {
-        return { document: row.document, score: 0, lexicalScore: 0 }
-      }
-      let score = lexicalScore
-      const boost = Math.max(0, row.document.boost ?? 0)
-      if (boost > 0) score += Math.log1p(boost) * 0.25
-      return { document: row.document, score, lexicalScore }
-    })
-    return scored.filter(row => row.lexicalScore >= MIN_BM25_SCORE).sort((a, b) => b.score - a.score)
+    }
+
+    if (touched.length === 0) return []
+    const results: { readonly document: T; readonly score: number; readonly lexicalScore: number; readonly docIdx: number }[] = []
+    for (const docIdx of touched) {
+      const lexicalScore = scores[docIdx] ?? 0
+      scores[docIdx] = 0
+      if (lexicalScore < MIN_BM25_SCORE) continue
+      const document = documents[docIdx]
+      if (document === undefined) continue
+      results.push({
+        document,
+        score: lexicalScore + (docBoostBonus[docIdx] ?? 0),
+        lexicalScore,
+        docIdx,
+      })
+    }
+    results.sort((a, b) => b.score - a.score || a.docIdx - b.docIdx)
+    return results.map(({ document, score, lexicalScore }) => ({ document, score, lexicalScore }))
   }
 }
 

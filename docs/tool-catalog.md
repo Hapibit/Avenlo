@@ -1006,7 +1006,7 @@ Edit an existing UTF-8 text file by replacing literal text.
     },
     "old_string": {
       "type": "string",
-      "description": "Literal text to replace."
+      "description": "Literal text to replace. On FS_EDIT_NOT_FOUND, use the returned CRLF, whitespace, and nearest-line diagnostics to adjust old_string directly instead of re-reading."
     },
     "new_string": {
       "type": "string",
@@ -1136,7 +1136,7 @@ Source: [`packages/fs/tool-fs-search/src/index.ts`](../packages/fs/tool-fs-searc
 
 ### `grep`
 
-Search file contents with a ripgrep regular expression. Returns matching lines with line numbers, grouped by file. Returns up to 250 matches; a larger result reports where the complete match list was saved.
+Search files with ripgrep (up to 250 results; overflow spills).
 
 ```json
 {
@@ -1144,15 +1144,36 @@ Search file contents with a ripgrep regular expression. Returns matching lines w
   "properties": {
     "pattern": {
       "type": "string",
-      "description": "Regular expression to search for (ripgrep syntax)."
+      "description": "Regex or literal pattern."
     },
     "path": {
       "type": "string",
-      "description": "File or directory to search. Defaults to the session workspace; a relative path resolves against it."
+      "description": "Search path."
     },
     "include": {
       "type": "string",
-      "description": "One glob filter for which files to search (e.g. \"*.ts\", \"*.{js,jsx}\"). Not a list; negation is not supported."
+      "description": "Glob filter (e.g. \"*.ts\")."
+    },
+    "output_mode": {
+      "type": "string",
+      "description": "Output mode.",
+      "enum": [
+        "content",
+        "files_with_matches",
+        "count"
+      ]
+    },
+    "case_insensitive": {
+      "type": "boolean",
+      "description": "Ignore case."
+    },
+    "fixed_strings": {
+      "type": "boolean",
+      "description": "Literal match."
+    },
+    "context_lines": {
+      "type": "integer",
+      "description": "Context lines 0-20."
     }
   },
   "required": [
@@ -2091,7 +2112,7 @@ Source: [`packages/subagent/tool-subagent/src/list-models.ts`](../packages/subag
 
 ### `subagent`
 
-Delegate a self-contained task to a subagent (a separate agent that works in its own context) to offload focused, independent work — research, a scoped implementation, an analysis — so it does not consume this conversation's context. The subagent returns its result, not its intermediate steps. This tool starts an independently managed subagent and immediately returns its id. The runtime notifies you when it finishes. The child reports results with `send_message`; use `send_message` to steer it while running or continue its conversation after it finishes.
+Delegate a self-contained task to a subagent (works in its own context) to offload focused research, scoped implementation, or analysis without consuming this conversation's context. It returns only its final result, not intermediate steps. Starts a managed subagent and immediately returns its id; the runtime notifies you on completion. Use `send_message` to receive results, steer it while running, or continue it after completion.
 
 ```json
 {
@@ -2099,11 +2120,11 @@ Delegate a self-contained task to a subagent (a separate agent that works in its
   "properties": {
     "cwd": {
       "type": "string",
-      "description": "Initial child working directory. Relative paths use your current directory; omitted inherits it. Later directory changes in either agent are independent."
+      "description": "Initial working directory (relative paths resolve from yours; omitted inherits it). Independent thereafter."
     },
     "description": {
       "type": "string",
-      "description": "A short (3-5 word) description of the delegated task, for display."
+      "description": "Short (3-5 word) display label for the delegated task."
     },
     "prompt": {
       "type": "string",

@@ -8,6 +8,7 @@ import { extractDeterministicSlotKey, extractEntityKeys } from './fsrs.ts'
 import { computeEbbinghausScore, effectiveRecordDomain, isInvariantRecord } from './store-evolution.ts'
 import type {
   MemoryAttentionItem,
+  MemoryCodeDriftedItem,
   MemoryContradictionPair,
   MemoryDomain,
   MemoryDuplicateCluster,
@@ -31,6 +32,7 @@ const DEFAULT_MAX_DUPLICATES = 12
 const DEFAULT_MAX_CONTRADICTIONS = 12
 const DEFAULT_MAX_ATTENTION = 20
 const DEFAULT_MAX_ROT = 20
+const DEFAULT_MAX_CODE_DRIFTED = 20
 const NEAR_DUPLICATE_JACCARD = 0.72
 const SLOT_DUPLICATE_JACCARD = 0.55
 const MERGE_CLAUSE_OVERLAP_THRESHOLD = 0.85
@@ -130,6 +132,10 @@ export interface InspectMemoryHealthParams {
   readonly maxAttention?: number | undefined
   /** 返回抗腐化候选项的最大条数上限（默认 20）。 */
   readonly maxRot?: number | undefined
+  /** 可选代码漂移检测回调；返回已缺失的工作区相对路径列表（非空即判定为代码漂移）。 */
+  readonly findCodeDriftedPaths?: ((record: MemoryRecord) => readonly string[] | undefined) | undefined
+  /** 返回代码漂移记忆项的最大条数上限（默认 20）。 */
+  readonly maxCodeDrifted?: number | undefined
 }
 
 function trustRankOf(record: Pick<MemoryProposal, 'trustTier' | 'source'>): number {
@@ -211,9 +217,7 @@ function scopeBucketKey(scope: MemoryScope): string {
 }
 
 function hasOverlappingScope(a: MemoryScope, b: MemoryScope): boolean {
-  if (sameExactScope(a, b)) return true
-  return (a.kind === 'global' && b.kind === 'workspace')
-    || (a.kind === 'workspace' && b.kind === 'global')
+  return sameExactScope(a, b)
 }
 
 function isClosedMastery(record: Pick<MemoryRecord, 'mastery'>): boolean {
@@ -883,6 +887,7 @@ export function inspectMemoryHealth(params: InspectMemoryHealthParams): MemoryHe
   const maxContradictions = clampCap(params.maxContradictions, DEFAULT_MAX_CONTRADICTIONS)
   const maxAttention = clampCap(params.maxAttention, DEFAULT_MAX_ATTENTION)
   const maxRot = clampCap(params.maxRot, DEFAULT_MAX_ROT)
+  const maxCodeDrifted = clampCap(params.maxCodeDrifted, DEFAULT_MAX_CODE_DRIFTED)
 
   const pinnedFacts = new Set<MemoryId>()
   for (const pref of params.preferences) {
@@ -1161,6 +1166,33 @@ export function inspectMemoryHealth(params: InspectMemoryHealthParams): MemoryHe
   )
   const allRot = allRotScored.map(entry => entry.item)
 
+  // 3b. 代码锚定活性漂移检测（严格只读告警：绝不静默删除或篡改记忆记录）
+  interface ScoredCodeDriftedItem {
+    readonly createdAt: string
+    readonly item: MemoryCodeDriftedItem
+  }
+  const allCodeDriftedScored: ScoredCodeDriftedItem[] = []
+  if (params.findCodeDriftedPaths !== undefined) {
+    for (const prepared of workingPrepared) {
+      const missingPaths = params.findCodeDriftedPaths(prepared.record)
+      if (missingPaths === undefined || missingPaths.length === 0) continue
+      allCodeDriftedScored.push({
+        createdAt: prepared.record.createdAt,
+        item: {
+          id: prepared.record.id,
+          text: formatPreviewText(prepared.record.text),
+          domain: prepared.domain,
+          scopeKind: prepared.record.scope.kind,
+          missingPaths: [...missingPaths],
+        },
+      })
+    }
+  }
+  allCodeDriftedScored.sort(
+    (a, b) => compareCreatedAtDesc(a.createdAt, b.createdAt) || a.item.id.localeCompare(b.item.id),
+  )
+  const allCodeDrifted = allCodeDriftedScored.map(entry => entry.item)
+
   // 4. 第三层主题目录汇总（支持复用外部 buildMemoryTopicDirectory 输出或独立计算）
   const allTopicBuckets = params.topicBuckets !== undefined
     ? [...params.topicBuckets]
@@ -1183,11 +1215,13 @@ export function inspectMemoryHealth(params: InspectMemoryHealthParams): MemoryHe
   const contradictionCount = allContradictions.length
   const attentionCount = allAttention.length
   const rotCandidateCount = allRot.length
+  const codeDriftedCount = allCodeDrifted.length
   const rawScore = 100
     - Math.min(30, contradictionCount * 12)
     - Math.min(25, duplicateClusterCount * 7)
     - Math.min(25, attentionCount * 6)
     - Math.min(20, rotCandidateCount * 3)
+    - Math.min(20, codeDriftedCount * 5)
   const score = Math.max(0, Math.min(100, Math.round(rawScore)))
   const grade: MemoryHealthGrade = score >= 80 ? 'healthy' : score >= 55 ? 'attention' : 'rot_risk'
 
@@ -1204,11 +1238,13 @@ export function inspectMemoryHealth(params: InspectMemoryHealthParams): MemoryHe
       contradictionCount,
       attentionCount,
       rotCandidateCount,
+      ...(codeDriftedCount > 0 ? { codeDriftedCount } : {}),
     },
     duplicates: allDuplicates.slice(0, maxDuplicates),
     contradictions: allContradictions.slice(0, maxContradictions),
     needsAttention: allAttention.slice(0, maxAttention),
     rotCandidates: allRot.slice(0, maxRot),
+    ...(codeDriftedCount > 0 ? { codeDrifted: allCodeDrifted.slice(0, maxCodeDrifted) } : {}),
     topicBuckets: boundedTopicBuckets,
   }
 }

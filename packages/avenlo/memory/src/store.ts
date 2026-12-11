@@ -11,14 +11,29 @@ import { parseMemories, parseProceduralSkillSpec, parseRecent, readDocument } fr
 import type { ResolvedMemoryEmbedding } from './embedding.ts'
 import { SemanticIndex } from './semantic.ts'
 import { CueBuffer } from './cues.ts'
-import { memoryValidity, forgetAffected } from './validity.ts'
+import { memoryValidity, forgetAffected, isRecordValidAtTime } from './validity.ts'
 import { readCommitHead, scopeKeyOf, type MemoryOpEntry } from './ops-log.ts'
 import { scanLocalCardEdits, type MemoryCardEditDiff, type MemoryCardScanReport, type WorkspaceAnchorIdentity } from './memory-cards.ts'
 import { closeRuntimeDb, createRuntimeVectorCache, MemoryRuntimeDb, type SubagentProposalRecord } from './runtime-db.ts'
 import type { MemoHarnessKnobs, MemoHarnessState, RetrievalFeedbackEvent } from './retrieval-harness.ts'
 import { buildMemoryTopicDirectory } from './memory-index-dir.ts'
+import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
+import { assertSafeWorkspaceMetadataPaths, MemoryCodeLivenessChecker } from './code-grounding.ts'
+import {
+  formatActiveSlotProfileKey,
+  resolveActiveSlotProfile,
+  WorkspaceManifestCache,
+  type ActiveSlotProfile,
+} from './slot-firewall.ts'
+import { classifyTurnCompartment } from './confirmation-policy.ts'
 import { inspectMemoryHealth } from './memory-health.ts'
 import { runDreamHygieneStaging } from './dream-hygiene.ts'
+import { refuseDeniedWrite } from './authority.ts'
+import {
+  buildAutonomousRecoveryProposal,
+  MAX_AUTO_STAGED_RECOVERY_PENDING_DRAFTS,
+  type AutonomousRecoveryDraftInput,
+} from './experience.ts'
 import {
   buildPedagogyTransferProposal,
   type ParsedPedagogyTransferCheck,
@@ -37,16 +52,12 @@ import {
 } from './store-evolution.ts'
 import {
   boundRecentNotes,
-  buildActiveCoreCandidates,
-  buildCoreSnippets,
   buildPetDigestSnapshot,
-  computeStableContextParts,
   findActiveReplacementInRecords,
   formatDueStudyContext,
   formatRecentContextText,
   renderCoreContextFromRecords,
   renderRecentContext,
-  renderStableWithFrozenCoreText,
   renderTurnContextWithBudget,
   renderVoiceSummaryFromRecords,
   selectDueStudyReviews,
@@ -83,6 +94,7 @@ import {
   stripUsage,
 } from './store-lifecycle.ts'
 import {
+  CORE_MEMORY_CIRCUIT_BREAK_SCORE,
   MemoryUsageTracker,
   appendOpLogAndSyncCards,
   computeNextCommitSeq,
@@ -152,6 +164,11 @@ export class MemoryStore {
   private lastMetaCommitSeq = 0
   private lastModelIndexRevision = ''
   private readonly workspaceAnchors = new Map<string, WorkspaceAnchorIdentity>()
+  private readonly workspaceRoots = new Map<string, string>()
+  private workspaceRootResolver?: (workspaceId: WorkspaceId) => string | undefined
+  private readonly livenessChecker = new MemoryCodeLivenessChecker()
+  private readonly manifestCache = new WorkspaceManifestCache()
+  private livenessVersion = 0
   private readonly resolveEmbeddingFn: () => ResolvedMemoryEmbedding
   private revision = 0
   private contentGeneration = 0
@@ -252,6 +269,82 @@ export class MemoryStore {
   /** 注册工作区纯 Node.js 多锚定身份（供明文卡片按 `folderSlug--primaryAnchor` 稳定分目录）。 */
   registerWorkspaceAnchor(workspaceId: string, identity: WorkspaceAnchorIdentity): void {
     this.workspaceAnchors.set(workspaceId, identity)
+  }
+
+  /**
+   * 注册工作区物理根目录（供 R1 代码锚点活性检测与 R2 清单语言槽解析使用）。
+   * @param workspaceId - 官方工作区标识。
+   * @param rootPath - 工作区物理根目录绝对路径。
+   */
+  registerWorkspaceRoot(workspaceId: WorkspaceId | string, rootPath: string): void {
+    const trimmed = rootPath.trim()
+    if (trimmed.length === 0) return
+    const key = String(workspaceId)
+    const prev = this.workspaceRoots.get(key)
+    this.workspaceRoots.set(key, trimmed)
+    if (prev !== trimmed) {
+      this.livenessVersion += 1
+    }
+  }
+
+  /**
+   * 注册可选的延迟工作区物理根目录解析器（在尚未显式登记时按 `WorkspaceId` 回退查询）。
+   * @param fn - 根据工作区标识返回根目录路径的解析函数。
+   */
+  setWorkspaceRootResolver(fn: (workspaceId: WorkspaceId) => string | undefined): void {
+    this.workspaceRootResolver = fn
+  }
+
+  /**
+   * 解析指定工作区当前的物理根目录；未登记且解析器无结果时返回 `undefined`。
+   * @param workspaceId - 可选工作区标识。
+   * @returns 工作区根目录绝对路径，或 `undefined`。
+   */
+  resolveWorkspaceRoot(workspaceId?: WorkspaceId): string | undefined {
+    if (workspaceId === undefined) return undefined
+    const direct = this.workspaceRoots.get(String(workspaceId))
+    if (direct !== undefined) return direct
+    const resolved = this.workspaceRootResolver?.(workspaceId)
+    if (resolved !== undefined && resolved.trim().length > 0) {
+      this.workspaceRoots.set(String(workspaceId), resolved)
+      return resolved
+    }
+    return undefined
+  }
+
+  /**
+   * 主动失效代码锚点活性检测缓存与工作区技术栈清单缓存，并递增漂移版本号。
+   * @param workspaceRoot - 可选仅失效特定工作区根目录；省略时清空全部缓存。
+   */
+  invalidateCodeLivenessCache(workspaceRoot?: string): void {
+    this.livenessChecker.invalidate(workspaceRoot)
+    this.manifestCache.invalidate(workspaceRoot)
+    this.livenessVersion += 1
+  }
+
+  /**
+   * 检测单条记忆所锚定的工作区代码路径是否已发生物理漂移（被删除或全部失效）。
+   * 仅在 `record.scope.kind === 'workspace'` 且能解析工作区根目录时判定；不触及 `global` / `session` 记忆。
+   * @param record - 待检测的长期记忆条目。
+   * @param dirMtimeMemo - 可选单轮共享目录 `mtimeMs` 缓存，避免同目录下批量判定重复 `statSync`。
+   * @returns 当条目的全部具体代码锚点均已失效时返回 `true`。
+   */
+  isRecordCodeDrifted(record: MemoryRecord, dirMtimeMemo?: Map<string, number>): boolean {
+    if (record.scope.kind !== 'workspace') return false
+    const wsRoot = this.resolveWorkspaceRoot(record.scope.workspaceId)
+    if (wsRoot === undefined) return false
+    return this.livenessChecker.checkRecord(record, wsRoot, Date.now(), dirMtimeMemo).state === 'drifted'
+  }
+
+  /**
+   * 判断指定记忆条目当前是否处于用户置顶状态（受因果回归降权豁免）。
+   * @param id - 记忆条目 ID。
+   * @returns 若条目存在且其 `factId` 已被置顶则返回 `true`。
+   */
+  isPinned(id: MemoryId): boolean {
+    const record = this.memories.records.find(item => item.id === id)
+    if (record === undefined) return false
+    return this.preferences.items.some(item => item.factId === record.factId && item.pinned)
   }
 
   private anchorLabelForScope(scope: MemoryScope): string | undefined {
@@ -374,9 +467,41 @@ export class MemoryStore {
   /**
    * MemoHarness 轻量在线检索反馈校准：按命中/补搜/噪点/纠错信号在有界范围内自适应微调预召回阈值；
    * `readOnly: true`（如 Plan 模式）严禁写入 SQLite。
+   * @param event - 本次检索反馈事件（含类型、可选业务域与关联记忆 ID 列表）。
+   * @param options - 可选执行控制项（如 `readOnly: true` 时仅返回当前状态不落盘）。
+   * @returns 更新后的 MemoHarness 检索校准状态快照。
    */
   recordRetrievalFeedback(event: RetrievalFeedbackEvent, options?: { readonly readOnly?: boolean }): MemoHarnessState {
-    return this.usageTracker.recordRetrievalFeedback(this.runtimeDb, event, options)
+    const beforeScores = event.recordIds?.map(id => this.usageTracker.utilityScoreOf(id))
+    const nextState = this.usageTracker.recordRetrievalFeedback(this.runtimeDb, event, {
+      ...options,
+      recordLookup: (id) => {
+        const record = this.memories.records.find(item => item.id === id)
+        if (record === undefined) return undefined
+        const pinned = this.preferences.items.some(item => item.factId === record.factId && item.pinned)
+        return {
+          pinned,
+          isOwnerUi: record.source.kind === 'owner-ui',
+          ...(record.beliefState === undefined ? {} : { beliefState: record.beliefState }),
+        }
+      },
+    })
+    if (options?.readOnly !== true && event.recordIds !== undefined && beforeScores !== undefined) {
+      const crossedCircuitBreak = event.recordIds.some((id, idx) => {
+        const prev = beforeScores[idx] ?? 0
+        const curr = this.usageTracker.utilityScoreOf(id)
+        return (prev > CORE_MEMORY_CIRCUIT_BREAK_SCORE) !== (curr > CORE_MEMORY_CIRCUIT_BREAK_SCORE)
+      })
+      if (crossedCircuitBreak) {
+        this.stableContextGeneration += 1
+      }
+    }
+    return nextState
+  }
+
+  /** 读取单条记忆在派生统计中的当前累计效用分（不存在时返回 `0`）。 */
+  utilityScoreOf(id: MemoryId): number {
+    return this.usageTracker.utilityScoreOf(id)
   }
 
   /** 读取当前 MemoHarness 检索校准旋钮与反馈统计快照（纯只读）。 */
@@ -569,6 +694,16 @@ export class MemoryStore {
     boundedText(input.text, 4096, 'memory text')
     boundedText(input.source.detail, 1024, 'source detail')
     validateProposalProceduralSkill(input.proceduralSkill)
+    const targetWorkspaceId = input.scope?.kind === 'workspace' ? input.scope.workspaceId : view?.workspaceId
+    const workspaceRoot = this.resolveWorkspaceRoot(targetWorkspaceId)
+    assertSafeWorkspaceMetadataPaths(
+      {
+        ...(input.globs === undefined ? {} : { globs: input.globs }),
+        ...(input.artifactRef === undefined ? {} : { artifactRef: input.artifactRef }),
+        ...(input.anchoredPaths === undefined ? {} : { anchoredPaths: input.anchoredPaths }),
+      },
+      workspaceRoot,
+    )
     if (
       needsSensitiveConfirmation(input.text, input.source.detail)
       && !confirmed
@@ -582,6 +717,7 @@ export class MemoryStore {
       ...(view === undefined ? {} : { resolvedView: this.resolve(view) }),
       ...(expectedTargets === undefined ? {} : { expectedTargets }),
       ...(options?.draftReason === undefined ? {} : { draftReason: options.draftReason }),
+      ...(workspaceRoot === undefined ? {} : { workspaceRoot }),
     }), signal, options?.beforeCommit)
   }
 
@@ -618,6 +754,52 @@ export class MemoryStore {
         draftReason: planned.draftReason,
       })
       // Enforce full persisted schema & UTF-8 byte constraints before atomic write.
+      parseMemories(document)
+      return staged
+    }, signal, beforeCommit)
+  }
+
+  /**
+   * Atomically stage one idempotent, reviewable `pitfall` draft distilled from a verified
+   * tool error-recovery chain against the fresh locked on-disk document.
+   * Enforces secret, denied-write, UTF-8 byte, and `parseMemories` invariants before commit.
+   */
+  async stageAutonomousRecoveryDraft(
+    input: AutonomousRecoveryDraftInput,
+    view: MemoryView,
+    signal?: AbortSignal,
+    beforeCommit?: () => void,
+  ): Promise<MemoryDraft | undefined> {
+    return this.mutate((document) => {
+      if (document.drafts.length >= MAX_AUTO_STAGED_RECOVERY_PENDING_DRAFTS) return undefined
+      for (const userText of input.userTexts ?? []) {
+        if (userText.trim().length === 0) continue
+        refuseSecrets(userText)
+        refuseDeniedWrite(userText)
+      }
+      const resolvedView = this.resolve(view)
+      const active = memoryValidity(document)
+      const activeInView = document.records.filter(row => active(row.id) && inScope(row.scope, resolvedView))
+      const planned = buildAutonomousRecoveryProposal({
+        candidate: input.candidate,
+        view: resolvedView,
+        existingDrafts: document.drafts,
+        existingActiveRecords: activeInView,
+      })
+      if (planned === undefined) return undefined
+      refuseSecrets(planned.proposal.text)
+      refuseDeniedWrite(planned.proposal.text)
+      refuseSecrets(planned.proposal.source.detail)
+      refuseDeniedWrite(planned.proposal.source.detail)
+      boundedText(planned.proposal.text, 4096, 'memory text')
+      boundedText(planned.proposal.source.detail, 1024, 'source detail')
+      validateProposalProceduralSkill(planned.proposal.proceduralSkill)
+      const staged = applyProposeInDocument({
+        document,
+        input: planned.proposal,
+        resolvedView,
+        draftReason: planned.draftReason,
+      })
       parseMemories(document)
       return staged
     }, signal, beforeCommit)
@@ -720,6 +902,15 @@ export class MemoryStore {
     validateProposalProceduralSkill(input.proceduralSkill)
     const scope = input.scope ?? defaultScope(input.text, view, input.expiresAt)
     if (!inScope(scope, view)) return Promise.reject(new Error('memory: scope 不属于当前可见会话/工作区。'))
+    const workspaceRoot = this.resolveWorkspaceRoot(scope.kind === 'workspace' ? scope.workspaceId : view.workspaceId)
+    assertSafeWorkspaceMetadataPaths(
+      {
+        ...(input.globs === undefined ? {} : { globs: input.globs }),
+        ...(input.artifactRef === undefined ? {} : { artifactRef: input.artifactRef }),
+        ...(input.anchoredPaths === undefined ? {} : { anchoredPaths: input.anchoredPaths }),
+      },
+      workspaceRoot,
+    )
     if (
       input.expiresAt !== undefined
       && (!Number.isFinite(Date.parse(input.expiresAt)) || new Date(input.expiresAt).toISOString() !== input.expiresAt)
@@ -738,6 +929,7 @@ export class MemoryStore {
         effectiveLastUsedAtOf: row => this.usageTracker.effectiveLastUsedAtOf(row),
         checkSlotOscillation: (scopeKey, slotKey, nextText, prevText) =>
           this.runtimeDb.recordSlotTransitionAndCheckOscillation(scopeKey, slotKey, nextText, prevText),
+        ...(workspaceRoot === undefined ? {} : { workspaceRoot }),
       })
       const addedEvos = document.evolutions.slice(evolutionsBefore)
       const changedIds = new Set<MemoryId>()
@@ -845,7 +1037,7 @@ export class MemoryStore {
     category?: MemoryCategory,
     limit = 5,
     signal?: AbortSignal,
-    options?: { readOnly?: boolean },
+    options?: { readOnly?: boolean; skipSyncProbe?: boolean },
   ): Promise<MemoryRecallOutcome> {
     signal?.throwIfAborted()
     if (!Number.isInteger(limit) || limit < 1 || limit > 20) throw new Error('memory: search limit must be 1–20')
@@ -854,7 +1046,9 @@ export class MemoryStore {
       return { mode: 'keyword', reason: 'empty-query', records: [], embedded: 0, missing: 0, complete: true }
     }
     const readOnly = options?.readOnly === true
-    await this.syncIfStaleOnDisk({ readOnly }).catch(() => false)
+    if (options?.skipSyncProbe !== true) {
+      await this.syncIfStaleOnDisk({ readOnly }).catch(() => false)
+    }
     if (!readOnly && hasExpiredActiveRecord(this.memories)) {
       await this.settleExpirations(resolvedView, signal)
     }
@@ -1364,6 +1558,7 @@ export class MemoryStore {
       ...(scopeOverlap === undefined ? {} : { scopeOverlap }),
       effectiveUseCountOf: row => this.usageTracker.effectiveUseCountOf(row),
       effectiveLastUsedAtOf: row => this.usageTracker.effectiveLastUsedAtOf(row),
+      resolveWorkspaceRoot: wsId => this.resolveWorkspaceRoot(wsId),
     })
   }
 
@@ -1603,6 +1798,64 @@ export class MemoryStore {
     })
   }
 
+  private listEffectiveInView(resolvedView: MemoryView): {
+    readonly records: MemoryRecord[]
+    readonly hasTemporalBounds: boolean
+  } {
+    const { isValid } = this.recallEngine.getLiveIndex(this.memories)
+    const records: MemoryRecord[] = []
+    let hasTemporalBounds = false
+    for (const record of this.memories.records) {
+      if (!isValid(record.id) || !inScope(record.scope, resolvedView)) continue
+      if (record.validFrom !== undefined || record.validTo !== undefined) {
+        hasTemporalBounds = true
+      }
+      records.push(record)
+    }
+    return { records, hasTemporalBounds }
+  }
+
+  private computeViewSlotAndDriftState(
+    resolvedView: MemoryView,
+    query?: string,
+    precomputedApproved?: readonly MemoryRecord[],
+  ): {
+    readonly dirMtimeMemo: Map<string, number>
+    readonly isCodeDrifted: (record: MemoryRecord) => boolean
+    readonly activeSlotProfile: ActiveSlotProfile
+    readonly slotProfileKey: string
+    readonly codeDriftKey: string
+  } {
+    const dirMtimeMemo = new Map<string, number>()
+    const driftMemo = new Map<MemoryId, boolean>()
+    const isCodeDrifted = (record: MemoryRecord): boolean => {
+      const cached = driftMemo.get(record.id)
+      if (cached !== undefined) return cached
+      const drifted = this.isRecordCodeDrifted(record, dirMtimeMemo)
+      driftMemo.set(record.id, drifted)
+      return drifted
+    }
+    const approved = precomputedApproved ?? this.listEffectiveInView(resolvedView).records
+    const driftedIds: string[] = []
+    const nonDriftedWorkspaceRecords: MemoryRecord[] = []
+    for (const record of approved) {
+      if (isCodeDrifted(record)) {
+        driftedIds.push(record.id)
+      } else if (record.scope.kind === 'workspace') {
+        nonDriftedWorkspaceRecords.push(record)
+      }
+    }
+    const wsRoot = resolvedView.workspaceId === undefined ? undefined : this.resolveWorkspaceRoot(resolvedView.workspaceId)
+    const activeSlotProfile = resolveActiveSlotProfile({
+      ...(query === undefined ? {} : { query }),
+      ...(wsRoot === undefined ? {} : { workspaceRoot: wsRoot, manifestCache: this.manifestCache }),
+      workspaceRecords: nonDriftedWorkspaceRecords,
+    })
+    const slotProfileKey = formatActiveSlotProfileKey(activeSlotProfile)
+    const codeDriftKey = `${String(this.livenessVersion)}|${wsRoot ?? ''}|${driftedIds.join(',')}`
+    return { dirMtimeMemo, isCodeDrifted, activeSlotProfile, slotProfileKey, codeDriftKey }
+  }
+
   /**
    * 为新会话或压缩后的会话折叠不在当前可见窗口内的核心长期记忆（pinned + 工作区约定 + Top-5 核心用户事实 + Top-3 共同经历 + Top-2 AI 背景）。
    * 若同会话的所有相关来源均仍在 visible 窗口中则返回空串，不改变既有短要点输出与快照。
@@ -1610,25 +1863,57 @@ export class MemoryStore {
    * @param visible - 当前表面消息仍在展示中的序号集合。
    * @param view - 当前工作区与会话可见视角。
    * @param maxBytes - 可选的最大 UTF-8 字节预算。
+   * @param options - 可选查询上下文（供 Turn-1 语言槽防火墙过滤与当前技术栈冲突的核心条目）。
    * @returns 有界的核心长期记忆上下文块，或无跨窗口核心条时返回空字符串。
    */
-  renderCoreContext(sessionId: SessionId, visible: ReadonlySet<number>, view: MemoryView = { sessionId }, maxBytes?: number): string {
-    return this.renderCoreContextInternal(sessionId, visible, view, maxBytes).text
+  renderCoreContext(
+    sessionId: SessionId,
+    visible: ReadonlySet<number>,
+    view: MemoryView = { sessionId },
+    maxBytes?: number,
+    options?: { readonly query?: string },
+  ): string {
+    const resolvedView = this.resolve(view)
+    const { records: approvedRecords } = this.listEffectiveInView(resolvedView)
+    const { isCodeDrifted, activeSlotProfile } = this.computeViewSlotAndDriftState(
+      resolvedView,
+      options?.query,
+      approvedRecords,
+    )
+    return this.renderCoreContextInternal(sessionId, visible, resolvedView, maxBytes, {
+      approvedRecords,
+      isCodeDrifted,
+      activeSlotProfile,
+    }).text
   }
 
   private renderCoreContextInternal(
-    sessionId: SessionId, visible: ReadonlySet<number>, view: MemoryView = { sessionId }, maxBytes?: number,
+    sessionId: SessionId,
+    visible: ReadonlySet<number>,
+    view: MemoryView = { sessionId },
+    maxBytes?: number,
+    precomputed?: {
+      readonly approvedRecords?: readonly MemoryRecord[]
+      readonly isCodeDrifted?: (record: MemoryRecord) => boolean
+      readonly activeSlotProfile?: ActiveSlotProfile
+    },
   ): { readonly text: string; readonly ids: ReadonlySet<MemoryId> } {
     return renderCoreContextFromRecords({
-      approvedRecords: this.listApproved(view), preferences: this.preferences.items,
-      maxBytesCap: this.maxBytes, sessionId, visible,
+      approvedRecords: precomputed?.approvedRecords ?? this.listEffectiveInView(view).records,
+      preferences: this.preferences.items,
+      maxBytesCap: this.maxBytes,
+      sessionId,
+      visible,
+      utilityScoreOf: id => this.usageTracker.utilityScoreOf(id),
+      ...(precomputed?.isCodeDrifted === undefined ? {} : { isCodeDrifted: precomputed.isCodeDrifted }),
+      ...(precomputed?.activeSlotProfile === undefined ? {} : { activeSlotProfile: precomputed.activeSlotProfile }),
       ...(maxBytes === undefined ? {} : { maxBytes }),
     })
   }
 
   /**
    * 仅基于本机内存 BM25 缓存为当前轮用户输入做低延迟、零网络的 Top-K 长期记忆预召回。
-   * 自动跳过已失效、仍在当前可见对话窗口内、以及已在 `<core_memory>` 中注入的条目。
+   * 自动跳过已失效、仍在当前可见对话窗口内、已在 `<core_memory>` 中注入、代码已漂移以及被语言槽/双舱策略抑制的条目。
    * @param sessionId - 当前会话标识。
    * @param visible - 当前表面消息仍在展示中的序号集合。
    * @param query - 当前轮最新用户输入。
@@ -1643,25 +1928,80 @@ export class MemoryStore {
     sessionId: SessionId, visible: ReadonlySet<number>, query: string, view: MemoryView = { sessionId },
     excludeIds: ReadonlySet<MemoryId> = new Set(), maxBytes?: number, limit = 5, excludeTexts?: ReadonlySet<string>,
   ): string {
+    const resolvedView = this.resolve(view)
+    const nowMs = Date.now()
+    const { records, hasTemporalBounds } = this.listEffectiveInView(resolvedView)
+    const effective = hasTemporalBounds ? records.filter(item => isRecordValidAtTime(item, nowMs)) : records
+    const { isCodeDrifted, activeSlotProfile } = this.computeViewSlotAndDriftState(resolvedView, query, effective)
+    return this.renderRelevantContextInternal({
+      sessionId, visible, query, resolvedView, excludeIds,
+      ...(maxBytes === undefined ? {} : { maxBytes }),
+      limit,
+      ...(excludeTexts === undefined ? {} : { excludeTexts }),
+      effective, nowMs, isCodeDrifted, activeSlotProfile,
+    })
+  }
+
+  private renderRelevantContextInternal(params: {
+    readonly sessionId: SessionId
+    readonly visible: ReadonlySet<number>
+    readonly query: string
+    readonly resolvedView: MemoryView
+    readonly excludeIds: ReadonlySet<MemoryId>
+    readonly maxBytes?: number
+    readonly limit: number
+    readonly excludeTexts?: ReadonlySet<string>
+    readonly effective: readonly MemoryRecord[]
+    readonly nowMs: number
+    readonly isCodeDrifted: (record: MemoryRecord) => boolean
+    readonly activeSlotProfile: ActiveSlotProfile
+  }): string {
+    const {
+      sessionId, visible, query, resolvedView, excludeIds, maxBytes, limit, excludeTexts,
+      effective, nowMs, isCodeDrifted, activeSlotProfile,
+    } = params
+    const turnCompartment = classifyTurnCompartment(query, { hasWorkspace: resolvedView.workspaceId !== undefined })
     return this.recallEngine.renderRelevantContext({
       memories: this.memories, preferencesDoc: this.preferences,
       contentGeneration: this.contentGeneration, prefsGeneration: this.prefsGeneration,
-      maxBytesCap: this.maxBytes, sessionId, visible, query, resolvedView: this.resolve(view),
+      maxBytesCap: this.maxBytes, sessionId, visible, query, resolvedView,
       excludeIds, ...(maxBytes === undefined ? {} : { maxBytes }), limit,
       ...(excludeTexts === undefined ? {} : { excludeTexts }),
       usageTracker: this.usageTracker, runtimeDb: this.runtimeDb,
+      isCodeDrifted, activeSlotProfile, turnCompartment,
+      effective, nowMs,
     })
   }
 
   private renderStableContextInternal(
-    sessionId: SessionId, visible: ReadonlySet<number>, view: MemoryView = { sessionId }, maxBytes = this.maxBytes,
+    sessionId: SessionId,
+    visible: ReadonlySet<number>,
+    view: MemoryView = { sessionId },
+    maxBytes = this.maxBytes,
+    options?: { readonly query?: string },
+    precomputed?: {
+      readonly approvedRecords: readonly MemoryRecord[]
+      readonly isCodeDrifted: (record: MemoryRecord) => boolean
+      readonly activeSlotProfile: ActiveSlotProfile
+      readonly slotProfileKey: string
+      readonly codeDriftKey: string
+    },
   ): { readonly text: string; readonly coreIds: ReadonlySet<MemoryId> } {
     const resolvedView = this.resolve(view)
+    const approvedRecords = precomputed?.approvedRecords ?? this.listEffectiveInView(resolvedView).records
+    const { isCodeDrifted, activeSlotProfile, slotProfileKey, codeDriftKey } = precomputed ?? this.computeViewSlotAndDriftState(
+      resolvedView,
+      options?.query,
+      approvedRecords,
+    )
     return this.recallEngine.renderStableContextCached({
       memories: this.memories, recent: this.recent,
-      contentGeneration: this.stableContextGeneration, prefsGeneration: this.prefsGeneration,
+      stableContextGeneration: this.stableContextGeneration, prefsGeneration: this.prefsGeneration,
       sessionId, visible, resolvedView, maxBytes,
-      renderCore: budget => this.renderCoreContextInternal(sessionId, visible, resolvedView, budget),
+      slotProfileKey, codeDriftKey,
+      renderCore: budget => this.renderCoreContextInternal(sessionId, visible, resolvedView, budget, {
+        approvedRecords, isCodeDrifted, activeSlotProfile,
+      }),
       renderRecent: budget => this.renderRecent(sessionId, visible, resolvedView, budget),
     })
   }
@@ -1672,6 +2012,7 @@ export class MemoryStore {
    * @param visible - 当前表面消息仍在展示中的序号集合。
    * @param view - 当前工作区与会话可见视角。
    * @param maxBytes - 可选的总 UTF-8 字节预算，默认使用 `this.maxBytes`。
+   * @param options - 可选首轮查询上下文（供语言槽防火墙过滤冲突技术栈核心记忆）。
    * @returns 稳定态上下文块，无内容时返回空字符串。
    */
   renderStableContext(
@@ -1679,15 +2020,26 @@ export class MemoryStore {
     visible: ReadonlySet<number>,
     view: MemoryView = { sessionId },
     maxBytes = this.maxBytes,
+    options?: { readonly query?: string },
   ): string {
-    return this.renderStableContextInternal(sessionId, visible, view, maxBytes).text
+    return this.renderStableContextInternal(sessionId, visible, view, maxBytes, options).text
   }
 
   /**
    * 计算带结构拆分信息的稳定态上下文快照（供根会话 KV-Cache 冻结 `<core_memory>` 并记录已投影 ID 与摘要）。
+   * @param sessionId - 当前会话标识。
+   * @param visible - 当前表面消息仍在展示中的序号集合。
+   * @param view - 当前工作区与会话可见视角。
+   * @param maxBytes - 可选的总 UTF-8 字节预算。
+   * @param options - 可选首轮查询上下文（供 Turn-1 语言槽防火墙筛选活跃技术栈核心条目）。
+   * @returns 包含拆分后 `<recent_memory>`、`<core_memory>` 与命中 ID/摘要的快照对象。
    */
   renderStableContextSnapshot(
-    sessionId: SessionId, visible: ReadonlySet<number>, view: MemoryView = { sessionId }, maxBytes = this.maxBytes,
+    sessionId: SessionId,
+    visible: ReadonlySet<number>,
+    view: MemoryView = { sessionId },
+    maxBytes = this.maxBytes,
+    options?: { readonly query?: string },
   ): {
     readonly text: string
     readonly recentText: string
@@ -1697,12 +2049,22 @@ export class MemoryStore {
   } {
     if (maxBytes <= 0) return { text: '', recentText: '', coreText: '', coreIds: new Set(), coreSnippets: new Map() }
     const resolvedView = this.resolve(view)
-    const parts = computeStableContextParts({
-      maxBytes,
-      renderCore: budget => this.renderCoreContextInternal(sessionId, visible, resolvedView, budget),
+    const { records: approvedRecords } = this.listEffectiveInView(resolvedView)
+    const { isCodeDrifted, activeSlotProfile, slotProfileKey, codeDriftKey } = this.computeViewSlotAndDriftState(
+      resolvedView,
+      options?.query,
+      approvedRecords,
+    )
+    return this.recallEngine.renderStableContextSnapshotCached({
+      memories: this.memories, recent: this.recent,
+      stableContextGeneration: this.stableContextGeneration, prefsGeneration: this.prefsGeneration,
+      sessionId, visible, resolvedView, maxBytes,
+      slotProfileKey, codeDriftKey,
+      renderCore: budget => this.renderCoreContextInternal(sessionId, visible, resolvedView, budget, {
+        approvedRecords, isCodeDrifted, activeSlotProfile,
+      }),
       renderRecent: budget => this.renderRecent(sessionId, visible, resolvedView, budget),
     })
-    return { ...parts, coreSnippets: buildCoreSnippets(this.memories.records, parts.coreIds) }
   }
 
   /**
@@ -1715,8 +2077,10 @@ export class MemoryStore {
   ): string {
     if (maxBytes <= 0) return ''
     const resolvedView = this.resolve(view)
-    return renderStableWithFrozenCoreText({
-      frozenCoreText, maxBytes,
+    return this.recallEngine.renderStableWithFrozenCoreCached({
+      memories: this.memories, recent: this.recent,
+      stableContextGeneration: this.stableContextGeneration, prefsGeneration: this.prefsGeneration,
+      sessionId, visible, resolvedView, frozenCoreText, maxBytes,
       renderRecent: budget => this.renderRecent(sessionId, visible, resolvedView, budget),
       renderFallbackStable: budget => this.renderStableContextInternal(sessionId, visible, resolvedView, budget).text,
     })
@@ -1740,19 +2104,39 @@ export class MemoryStore {
 
   /**
    * 列出当前应纳入 `<core_memory>` 的有效核心条目摘要（供冻结期以轻量 `<memory_update>` 增量通知中途新增偏好，不击穿前缀缓存）。
+   * @param sessionId - 当前会话标识。
+   * @param visible - 当前表面消息仍在展示中的序号集合。
+   * @param view - 当前工作区与会话可见视角。
+   * @param maxBytes - 可选的总 UTF-8 字节预算。
+   * @param options - 可选查询上下文（供语言槽防火墙筛选匹配当前技术栈的候选条目）。
+   * @returns 活跃核心记忆候选摘要列表。
    */
   listActiveCoreCandidates(
-    sessionId: SessionId, visible: ReadonlySet<number>, view: MemoryView = { sessionId }, maxBytes = this.maxBytes,
+    sessionId: SessionId,
+    visible: ReadonlySet<number>,
+    view: MemoryView = { sessionId },
+    maxBytes = this.maxBytes,
+    options?: { readonly query?: string },
   ): readonly { readonly id: MemoryId; readonly category: MemoryCategory; readonly scope: MemoryScope['kind']; readonly text: string; readonly truncated: boolean }[] {
     if (maxBytes <= 0) return []
     const resolvedView = this.resolve(view)
+    const { records: approvedRecords } = this.listEffectiveInView(resolvedView)
+    const { isCodeDrifted, activeSlotProfile, slotProfileKey, codeDriftKey } = this.computeViewSlotAndDriftState(
+      resolvedView,
+      options?.query,
+      approvedRecords,
+    )
     // 与 renderStableContextSnapshot 采用完全一致的 <recent_memory> 剩余预算分配，防止首轮因预算口径差异误发 <memory_update>。
-    const { coreIds } = computeStableContextParts({
-      maxBytes,
-      renderCore: budget => this.renderCoreContextInternal(sessionId, visible, resolvedView, budget),
+    return this.recallEngine.listActiveCoreCandidatesCached({
+      memories: this.memories, recent: this.recent,
+      stableContextGeneration: this.stableContextGeneration, prefsGeneration: this.prefsGeneration,
+      sessionId, visible, resolvedView, maxBytes,
+      slotProfileKey, codeDriftKey,
+      renderCore: budget => this.renderCoreContextInternal(sessionId, visible, resolvedView, budget, {
+        approvedRecords, isCodeDrifted, activeSlotProfile,
+      }),
       renderRecent: budget => this.renderRecent(sessionId, visible, resolvedView, budget),
     })
-    return buildActiveCoreCandidates(this.memories.records, coreIds)
   }
 
   /**
@@ -1771,8 +2155,32 @@ export class MemoryStore {
     maxBytes?: number, limit = 3, stableMaxBytes = this.maxBytes,
   ): string {
     if (query.trim().length < 2) return ''
-    const { coreIds } = this.renderStableContextInternal(sessionId, visible, view, stableMaxBytes)
-    return this.renderRelevantContext(sessionId, visible, query, view, coreIds, maxBytes, limit)
+    const resolvedView = this.resolve(view)
+    const nowMs = Date.now()
+    const { records: approvedRecords, hasTemporalBounds } = this.listEffectiveInView(resolvedView)
+    const effective = hasTemporalBounds ? approvedRecords.filter(item => isRecordValidAtTime(item, nowMs)) : approvedRecords
+    const slotAndDrift = this.computeViewSlotAndDriftState(resolvedView, query, effective)
+    const { coreIds } = this.renderStableContextInternal(
+      sessionId,
+      visible,
+      resolvedView,
+      stableMaxBytes,
+      { query },
+      { approvedRecords, ...slotAndDrift },
+    )
+    return this.renderRelevantContextInternal({
+      sessionId,
+      visible,
+      query,
+      resolvedView,
+      excludeIds: coreIds,
+      ...(maxBytes === undefined ? {} : { maxBytes }),
+      limit,
+      effective,
+      nowMs,
+      isCodeDrifted: slotAndDrift.isCodeDrifted,
+      activeSlotProfile: slotAndDrift.activeSlotProfile,
+    })
   }
 
   /**
@@ -1803,6 +2211,22 @@ export class MemoryStore {
       : this.memories.records.filter(r => inScope(r.scope, resolvedView))
     const scopedRecords = rawScopedRecords.map(r => (liveIndex.isValid(r.id) ? this.usageTracker.overlayUsage(r) : r))
     const activeRecords = scopedRecords.filter(r => liveIndex.isValid(r.id))
+    const dirMtimeMemo = new Map<string, number>()
+    const findCodeDriftedPaths = (record: MemoryRecord): readonly string[] | undefined => {
+      if (record.scope.kind !== 'workspace') return undefined
+      const wsRoot = this.resolveWorkspaceRoot(record.scope.workspaceId)
+      if (wsRoot === undefined) return undefined
+      const status = this.livenessChecker.checkRecord(record, wsRoot, nowMs, dirMtimeMemo)
+      return status.state === 'drifted' ? status.missingPaths : undefined
+    }
+    const isCodeDrifted = (record: MemoryRecord): boolean => findCodeDriftedPaths(record) !== undefined
+    const wsRoot = resolvedView?.workspaceId === undefined ? undefined : this.resolveWorkspaceRoot(resolvedView.workspaceId)
+    const activeSlotProfile = resolvedView?.workspaceId === undefined
+      ? undefined
+      : resolveActiveSlotProfile({
+        ...(wsRoot === undefined ? {} : { workspaceRoot: wsRoot, manifestCache: this.manifestCache }),
+        workspaceRecords: activeRecords.filter(r => r.scope.kind === 'workspace' && !isCodeDrifted(r)),
+      })
     const { ids: coreIds } = renderCoreContextFromRecords({
       approvedRecords: activeRecords,
       preferences: this.preferences.items,
@@ -1810,6 +2234,9 @@ export class MemoryStore {
       sessionId: resolvedView?.sessionId ?? SessionId('owner-health-audit'),
       visible: new Set<number>(),
       now: nowMs,
+      utilityScoreOf: id => this.usageTracker.utilityScoreOf(id),
+      isCodeDrifted,
+      ...(activeSlotProfile === undefined ? {} : { activeSlotProfile }),
     })
     const topicBuckets = buildMemoryTopicDirectory({
       approvedRecords: activeRecords,
@@ -1822,6 +2249,7 @@ export class MemoryStore {
       coreIds,
       topicBuckets,
       nowMs,
+      findCodeDriftedPaths,
     })
     const flakyProcedures = this.usageTracker.listLowReliabilityProceduralItems(activeRecords)
     if (flakyProcedures.length === 0) return baseReport
@@ -1900,16 +2328,32 @@ export class MemoryStore {
    * @param signal - 取消信号。
    * @param excludeTexts - 可选的近期已召回正文去重集合。
    * @param overrideExcludeIds - 可选覆盖的已注入核心记忆 ID 排除集合。
+   * @param options - 可选异步召回行为开关（如已做过入口磁盘同步时传入 `skipSyncProbe: true`）。
    * @returns 有界的 `<recalled_memory>` 文本块与实际命中的记忆 ID 列表。
    */
   async renderRecalledContextAsyncDetailed(
     sessionId: SessionId, visible: ReadonlySet<number>, query: string, view: MemoryView = { sessionId },
     maxBytes?: number, limit = 3, stableMaxBytes = this.maxBytes, signal?: AbortSignal,
     excludeTexts?: ReadonlySet<string>, overrideExcludeIds?: ReadonlySet<MemoryId>,
+    options?: { readonly skipSyncProbe?: boolean },
   ): Promise<{ readonly text: string; readonly ids: readonly MemoryId[] }> {
-    const coreIds = overrideExcludeIds ?? this.renderStableContextInternal(sessionId, visible, view, stableMaxBytes).coreIds
+    const resolvedView = this.resolve(view)
+    const nowMs = Date.now()
+    const { records: approvedRecords, hasTemporalBounds } = this.listEffectiveInView(resolvedView)
+    const effective = hasTemporalBounds ? approvedRecords.filter(item => isRecordValidAtTime(item, nowMs)) : approvedRecords
+    const slotAndDrift = this.computeViewSlotAndDriftState(resolvedView, query, effective)
+    const { isCodeDrifted, activeSlotProfile } = slotAndDrift
+    const turnCompartment = classifyTurnCompartment(query, { hasWorkspace: resolvedView.workspaceId !== undefined })
+    const coreIds = overrideExcludeIds ?? this.renderStableContextInternal(
+      sessionId,
+      visible,
+      resolvedView,
+      stableMaxBytes,
+      { query },
+      { approvedRecords, ...slotAndDrift },
+    ).coreIds
     return this.recallEngine.renderRecalledContextAsyncDetailed({
-      sessionId, visible, query, view,
+      sessionId, visible, query, view: resolvedView,
       ...(maxBytes === undefined ? {} : { maxBytes }),
       maxBytesCap: this.maxBytes, limit,
       ...(signal === undefined ? {} : { signal }),
@@ -1918,17 +2362,25 @@ export class MemoryStore {
       embeddingMode: this.resolveEmbeddingFn().mode,
       preferences: this.preferences.items,
       usageTracker: this.usageTracker,
+      isCodeDrifted,
+      activeSlotProfile,
+      turnCompartment,
       renderLexicalFallback: (cleaned, excluded) =>
         this.recallEngine.renderRelevantContextDetailed({
           memories: this.memories, preferencesDoc: this.preferences,
           contentGeneration: this.contentGeneration, prefsGeneration: this.prefsGeneration,
-          maxBytesCap: this.maxBytes, sessionId, visible, query: cleaned, resolvedView: this.resolve(view),
+          maxBytesCap: this.maxBytes, sessionId, visible, query: cleaned, resolvedView,
           excludeIds: excluded, ...(maxBytes === undefined ? {} : { maxBytes }), limit,
           ...(excludeTexts === undefined ? {} : { excludeTexts }),
           usageTracker: this.usageTracker, runtimeDb: this.runtimeDb,
+          isCodeDrifted, activeSlotProfile, turnCompartment,
+          effective, nowMs,
         }),
       recallReadOnly: (cleaned, candidateLimit, combinedSignal) =>
-        this.recallDetailed(cleaned, view, undefined, candidateLimit, combinedSignal, { readOnly: true }),
+        this.recallDetailed(cleaned, resolvedView, undefined, candidateLimit, combinedSignal, {
+          readOnly: true,
+          ...(options?.skipSyncProbe === true ? { skipSyncProbe: true } : {}),
+        }),
     })
   }
 
@@ -2246,6 +2698,12 @@ export class MemoryStore {
 
   /**
    * 一等原子挪窝/重新归类/一键升格全局（完整保留 `factId`、创建时间与演化审计链）。
+   * @param id - 待迁移或更新的活跃记忆条目 ID。
+   * @param update - 可选的目标作用域、业务域、子类型、主题、掌握态或正文变更。
+   * @param view - 可选当前可见视图范围（传入时校验目标与新作用域可见性）。
+   * @param signal - 等待和原子提交开始前的取消信号。
+   * @param scopeOverlap - 可选官方成员关系重叠检查器（用于工作区与会话升格边界校验）。
+   * @returns 迁移提交后的最新活跃记忆记录副本。
    */
   async moveOrPromote(
     id: MemoryId,
@@ -2264,6 +2722,7 @@ export class MemoryStore {
       ...(view === undefined ? {} : { resolvedView: this.resolve(view) }),
       ...(scopeOverlap === undefined ? {} : { scopeOverlap }),
       anchorLabelForScope: scope => this.anchorLabelForScope(scope),
+      resolveWorkspaceRoot: wsId => this.resolveWorkspaceRoot(wsId),
     }), signal, undefined, 'MOVE')
     this.onMemoryChanged?.({ kind: 'correct', affectedIds: [id] })
     return updated
@@ -2410,6 +2869,9 @@ export class MemoryStore {
     this.cueBuffer?.close()
     this.recallEngine.clearAll()
     this.usageTracker.clear()
+    this.livenessChecker.invalidate()
+    this.manifestCache.invalidate()
+    this.workspaceRoots.clear()
     this.semanticIndex.close()
     this.runtimeDb.close()
     closeRuntimeDb(this.directory)
