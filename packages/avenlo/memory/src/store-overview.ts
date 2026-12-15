@@ -43,7 +43,7 @@ export type EmbeddingOverviewFields = Pick<
  * @param query - 待校验的原始查询对象。
  * @returns 所有字段类型和枚举值合法时返回 true。
  */
-export function validSearchQuery(query: unknown): boolean {
+function validSearchQuery(query: unknown): boolean {
   if (query === null || typeof query !== 'object') return false
   const { text, source, category, historyStatus, domain, mastery, filePath } = query as Record<string, unknown>
   return typeof text === 'string' && text.length <= 256 && ['all', 'conversation', 'manual'].some(value => value === source)
@@ -78,21 +78,35 @@ export function validateOverviewParams(
 }
 
 /**
- * 计算文档中所有未来到期的 active 记录的最早到期时间戳（用于内存缓存失效边界）。
+ * 计算文档中所有 active 记录未来时间边界（`expiresAt`、`validFrom`、`validTo`）的最早时间戳（用于内存缓存失效边界）。
  * @param document - 当前记忆文档快照。
  * @param now - 当前时间戳（毫秒）。
- * @returns 最早未来到期时间戳；无未来到期记录时返回 `Number.POSITIVE_INFINITY`。
+ * @returns 最早未来到期或生效切换时间戳；无未来时间边界时返回 `Number.POSITIVE_INFINITY`。
  */
 export function computeMinExpiresAt(document: MemoryDocument, now: number): number {
-  let minExpiresAt = Number.POSITIVE_INFINITY
+  let minBoundary = Number.POSITIVE_INFINITY
   for (const row of document.records) {
-    if (row.status !== 'active' || row.expiresAt === undefined) continue
-    const ts = Date.parse(row.expiresAt)
-    if (Number.isFinite(ts) && ts > now && ts < minExpiresAt) {
-      minExpiresAt = ts
+    if (row.status !== 'active') continue
+    if (row.expiresAt !== undefined) {
+      const ts = Date.parse(row.expiresAt)
+      if (Number.isFinite(ts) && ts > now && ts < minBoundary) {
+        minBoundary = ts
+      }
+    }
+    if (row.validTo !== undefined) {
+      const ts = Date.parse(row.validTo)
+      if (Number.isFinite(ts) && ts > now && ts < minBoundary) {
+        minBoundary = ts
+      }
+    }
+    if (row.validFrom !== undefined) {
+      const ts = Date.parse(row.validFrom)
+      if (Number.isFinite(ts) && ts > now && ts < minBoundary) {
+        minBoundary = ts
+      }
     }
   }
-  return minExpiresAt
+  return minBoundary
 }
 
 /**
@@ -132,7 +146,7 @@ export function buildEmbeddingOverviewFields(
  * @param document - 当前记忆文档快照。
  * @returns 接收演化条目并返回是否被依赖阻塞的只读谓词。
  */
-export function buildUndoBlockedPredicate(
+function buildUndoBlockedPredicate(
   document: MemoryDocument,
 ): (entry: MemoryDocument['evolutions'][number]) => boolean {
   const records = new Map(document.records.map(record => [record.id, record]))

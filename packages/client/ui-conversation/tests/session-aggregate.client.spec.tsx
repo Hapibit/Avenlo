@@ -10,7 +10,7 @@ import type {
 import type { SessionStatus, SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session/client'
 import type { GlobalStandardProps } from '@deepseek-ai/dsh-client-ui-slots'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
-import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import type { ContextFormed, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm/brand'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import {
@@ -47,6 +47,12 @@ import { resetSessionAggregateUiStoreForTests } from '../src/client/session-aggr
 import { ConversationSessionHeader } from '../src/client/skeleton/ConversationSession.tsx'
 import { SessionAggregateCard } from '../src/client/skeleton/SessionAggregateCard.tsx'
 import type { ConversationSessionHeaderSlotProps } from '../src/client/contract/slots.ts'
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'avenlo-memory': { kind: 'avenlo-memory' } & ContextFormed
+  }
+}
 
 const SID = 'session-agg-1' as SessionId
 const t = makeTranslate(zh, commonZh)
@@ -107,7 +113,7 @@ function makeEntry(input: TestEventInput): SessionEventLikeEntry {
   const time = 1_700_000_000_000
   switch (input.type) {
     case 'user/message': {
-      const source = { ...input.data.source } as unknown as UserMessage['source']
+      const source: UserMessage['source'] = { ...input.data.source }
       const event: SessionEvent<'user/message'> = {
         type: 'user/message',
         seq,

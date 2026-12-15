@@ -213,4 +213,71 @@ describe('DesktopMemoryHygieneController', () => {
         .toThrow(RangeError)
     }
   })
+
+  it('triggers hibernateHost on hide, idle trim, lock-screen, and suspend while deduplicating per hide cycle and containing errors', async () => {
+    const windowState = createFakeWindowState({ visible: false })
+    const hibernateReasons: string[] = []
+    let throwNextHibernate = false
+    let rejectNextHibernate = false
+    const hooks: DesktopMemoryHygieneHooks = {
+      ...windowState.hooks,
+      hibernateHost: (reason) => {
+        hibernateReasons.push(reason)
+        if (throwNextHibernate) {
+          throwNextHibernate = false
+          throw new Error('sync hibernate failure')
+        }
+        if (rejectNextHibernate) {
+          rejectNextHibernate = false
+          return Promise.reject(new Error('async hibernate failure'))
+        }
+        return Promise.resolve()
+      },
+    }
+
+    const unhandled: unknown[] = []
+    const onUnhandled = (err: unknown): void => { unhandled.push(err) }
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      const controller = new DesktopMemoryHygieneController(hooks, { idleTrimDelayMs: 2_000 })
+
+      // 1. Multiple hide events in one cycle fire 'hidden-or-minimized' only once, then 'idle' when trim timer fires.
+      controller.onHiddenOrMinimized()
+      controller.onHiddenOrMinimized()
+      expect(hibernateReasons).toEqual(['hidden-or-minimized'])
+      vi.advanceTimersByTime(2_000)
+      expect(hibernateReasons).toEqual(['hidden-or-minimized', 'idle'])
+
+      // 2. Restore resets cycle latch so next hide cycle triggers hibernateHost again.
+      windowState.visible = true
+      controller.onRestoredOrShown()
+      windowState.visible = false
+      throwNextHibernate = true
+      expect(() => { controller.onHiddenOrMinimized() }).not.toThrow()
+      expect(hibernateReasons).toEqual(['hidden-or-minimized', 'idle', 'hidden-or-minimized'])
+
+      // 3. System power pause events immediately throttle and trigger lock-screen / suspend hibernation.
+      rejectNextHibernate = true
+      controller.onSystemPowerPause('lock-screen')
+      await Promise.resolve()
+      await Promise.resolve()
+      controller.onSystemPowerPause('suspend')
+      expect(hibernateReasons).toEqual([
+        'hidden-or-minimized',
+        'idle',
+        'hidden-or-minimized',
+        'lock-screen',
+        'suspend',
+      ])
+      expect(windowState.setBackgroundThrottling).toHaveBeenLastCalledWith(true)
+      expect(unhandled).toEqual([])
+
+      // 4. Disposed controller ignores system power pause events.
+      controller.dispose()
+      controller.onSystemPowerPause('lock-screen')
+      expect(hibernateReasons).toHaveLength(5)
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+  })
 })

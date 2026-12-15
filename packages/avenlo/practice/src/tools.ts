@@ -27,6 +27,7 @@ import {
   isRawProcessTool,
   isTestFilePath,
   normalizeGlobList,
+  withPracticeFsProbeCache,
 } from './matcher.ts'
 import {
   evaluateOwnerTurnHandoffEvent,
@@ -1185,46 +1186,182 @@ export function createPracticeToolGuard(
       })
     }
 
-    for (const rawPath of targetPaths) {
-      const verdict = evaluatePathProtection(
-        rawPath,
-        workspaceRoot,
-        boundary.protectedGlobs,
-        boundary.allowGlobs,
-        callerCwd,
-      )
-      const targetLabel = verdict.matchedPath ?? rawPath
-      const resolved = resolveWorkspaceFileStatus(workspaceRoot, callerCwd, rawPath)
+    const candidateCache = new Map<string, ReturnType<typeof reconstructCandidateContent>>()
+    const getCandidate = (absPath: string, lexicalAbsPath?: string) => {
+      const key = `${absPath}\0${lexicalAbsPath ?? ''}`
+      let cached = candidateCache.get(key)
+      if (cached === undefined) {
+        cached = reconstructCandidateContent(exec.name, exec.arguments, absPath, lexicalAbsPath)
+        candidateCache.set(key, cached)
+      }
+      return cached
+    }
 
-      if (verdict.protected) {
-        if (
-          boundary.note !== PRACTICE_CORRUPT_NOTE
-          && (normalizedTool === 'avenlo_graph_write' || normalizedTool === 'avenlo_graph_patch')
-          && (verdict.matchedGlob === '**' || verdict.matchedGlob === '**/*')
-          && resolved !== undefined
-          && !resolved.throughSymlink
-          && resolved.absPath.toLowerCase().endsWith('.graph.json')
-        ) {
-          continue
+    const checkTargetPaths = (): ReturnType<ToolGuard> => {
+      for (const rawPath of targetPaths) {
+        const verdict = evaluatePathProtection(
+          rawPath,
+          workspaceRoot,
+          boundary.protectedGlobs,
+          boundary.allowGlobs,
+          callerCwd,
+        )
+        const targetLabel = verdict.matchedPath ?? rawPath
+        const resolved = resolveWorkspaceFileStatus(workspaceRoot, callerCwd, rawPath)
+
+        if (verdict.protected) {
+          if (
+            boundary.note !== PRACTICE_CORRUPT_NOTE
+            && (normalizedTool === 'avenlo_graph_write' || normalizedTool === 'avenlo_graph_patch')
+            && (verdict.matchedGlob === '**' || verdict.matchedGlob === '**/*')
+            && resolved !== undefined
+            && !resolved.throughSymlink
+            && resolved.absPath.toLowerCase().endsWith('.graph.json')
+          ) {
+            continue
+          }
+
+          let blockReason: PracticeBlockedDetail['reason'] = 'protected-file'
+          let slotIds: readonly string[] | undefined
+          let slotDetail: string | undefined
+
+          if (
+            !raw
+            && boundary.note !== PRACTICE_CORRUPT_NOTE
+            && resolved !== undefined
+            && !resolved.throughSymlink
+            && isTestFilePath(targetLabel)
+            && verdict.matchedGlob !== undefined
+            && /[*?{]/u.test(verdict.matchedGlob)
+          ) {
+            const candidate = getCandidate(resolved.absPath)
+            if (candidate.known) {
+              const weakening = detectTestWeakening(candidate.oldContent ?? '', candidate.newContent)
+              if (!weakening.weakened) continue
+              const msg = confirmPrompt.locale === 'en'
+                ? `Practice guard blocked test-weakening edit on "${targetLabel}": ${weakening.detail ?? 'cannot skip or remove assertions.'}`
+                : `自主实践保护已拦截削弱测试的修改「${targetLabel}」：${weakening.detail ?? '禁止跳过用例或删减断言。'}`
+              return appendBlockedMarker(msg, {
+                marker: 'avenlo-practice-blocked',
+                tool: exec.name,
+                path: targetLabel,
+                reason: 'test-weakening',
+                canRequestOneTimeAllow: false,
+              })
+            }
+          }
+
+          if (
+            !raw
+            && boundary.note !== PRACTICE_CORRUPT_NOTE
+            && resolved !== undefined
+            && !resolved.throughSymlink
+            && !isTestFilePath(targetLabel)
+            && controller.isProtectedTargetAllowedByTurnLease(rootSessionId, targetLabel, resolved.absPath)
+          ) {
+            continue
+          }
+
+          if (
+            !raw
+            && boundary.note !== PRACTICE_CORRUPT_NOTE
+            && resolved !== undefined
+            && !resolved.throughSymlink
+            && !isTestFilePath(targetLabel)
+          ) {
+            const candidate = getCandidate(resolved.absPath)
+            if (candidate.known) {
+              const slotCheck = validateProtectedFileEdit(candidate.oldContent, candidate.newContent, {
+                allowScaffold: true,
+                filePath: targetLabel,
+              })
+              if (slotCheck.valid) continue
+              blockReason = mapSlotReason(slotCheck.reason)
+              slotIds = slotCheck.slotIds
+              slotDetail = slotCheck.detail
+            }
+          }
+
+          const slotSuffix = slotDetail === undefined ? '' : ` (${slotDetail})`
+          if (confirmPrompt.locale === 'en') {
+            const allowHint = boundary.allowGlobs.length > 0
+              ? ` You may still edit allowed tests or peripheral files (${boundary.allowGlobs.join(', ')}).`
+              : ' You may still inspect code or edit unprotected peripheral and test files.'
+            const msg = `Practice boundary guard blocked "${exec.name}" on "${targetLabel}" (matched "${verdict.matchedGlob}")`
+              + `${slotSuffix}. ${confirmPrompt.text}${allowHint}`
+              + ' If the user assigns this edit to you, keep the protectedGlobs and use '
+              + 'avenlo_practice_boundary(action="protect") to request confirmation for only the needed allowGlobs.'
+            return appendBlockedMarker(msg, {
+              marker: 'avenlo-practice-blocked',
+              tool: exec.name,
+              path: targetLabel,
+              reason: blockReason,
+              ...(verdict.matchedGlob === undefined ? {} : { matchedGlob: verdict.matchedGlob }),
+              canRequestOneTimeAllow: !raw,
+              ...(slotIds === undefined ? {} : { slotIds }),
+            })
+          }
+          const allowHint = boundary.allowGlobs.length > 0
+            ? `你仍可编辑放行范围内的测试或外围文件（${boundary.allowGlobs.join(', ')}）。`
+            : '你仍可读取代码或编辑未受保护的外围与测试文件。'
+          const msg = `自主实践分工保护已拦截工具 "${exec.name}" 对「${targetLabel}」的操作`
+            + `（命中保护规则 "${verdict.matchedGlob}"）${slotSuffix}。`
+            + confirmPrompt.text
+            + `当前用户约定该核心部分由本人亲自编写；请改为解释关键思路、定位具体卡点或提供局部推导反馈。${allowHint}`
+            + '若用户委托你修改该文件，请保留现有 protectedGlobs，调用 avenlo_practice_boundary(action="protect")，'
+            + '只新增本次文件的 allowGlobs 并请求用户确认。'
+          return appendBlockedMarker(msg, {
+            marker: 'avenlo-practice-blocked',
+            tool: exec.name,
+            path: targetLabel,
+            reason: blockReason,
+            ...(verdict.matchedGlob === undefined ? {} : { matchedGlob: verdict.matchedGlob }),
+            canRequestOneTimeAllow: !raw,
+            ...(slotIds === undefined ? {} : { slotIds }),
+          })
         }
 
-        let blockReason: PracticeBlockedDetail['reason'] = 'protected-file'
-        let slotIds: readonly string[] | undefined
-        let slotDetail: string | undefined
+        const targetsTestFile = isTestFilePath(targetLabel)
+          || (resolved !== undefined && isTestFilePath(resolved.canonicalRelPath))
 
-        if (
-          !raw
-          && boundary.note !== PRACTICE_CORRUPT_NOTE
-          && resolved !== undefined
-          && !resolved.throughSymlink
-          && isTestFilePath(targetLabel)
-          && verdict.matchedGlob !== undefined
-          && /[*?{]/u.test(verdict.matchedGlob)
-        ) {
-          const candidate = reconstructCandidateContent(exec.name, exec.arguments, resolved.absPath)
-          if (candidate.known) {
-            const weakening = detectTestWeakening(candidate.oldContent ?? '', candidate.newContent)
-            if (!weakening.weakened) continue
+        if (!raw && targetsTestFile) {
+          if (resolved === undefined) {
+            const msg = confirmPrompt.locale === 'en'
+              ? `Practice guard blocked unverified mutation "${exec.name}" on test path "${targetLabel}": `
+                + 'target path could not be safely resolved inside the workspace.'
+              : `自主实践保护已拦截对测试路径「${targetLabel}」的不可验证修改 "${exec.name}"：无法在当前工作区内安全解析目标路径。`
+            return appendBlockedMarker(msg, {
+              marker: 'avenlo-practice-blocked',
+              tool: exec.name,
+              path: targetLabel,
+              reason: 'test-weakening',
+              canRequestOneTimeAllow: false,
+            })
+          }
+          const candidate = getCandidate(resolved.absPath, resolved.lexicalAbsPath)
+          if (!candidate.known) {
+            const normalizedTool = exec.name.trim().toLowerCase()
+            const requiresVerifiedContent = existsSync(resolved.absPath)
+              || resolved.throughSymlink
+              || normalizedTool === 'apply_patch'
+              || normalizedTool === 'patch'
+            if (requiresVerifiedContent) {
+              const msg = confirmPrompt.locale === 'en'
+                ? `Practice guard blocked unverified mutation "${exec.name}" on test file "${targetLabel}": `
+                  + 'use structured edit/write tools so test integrity can be verified.'
+                : `自主实践保护已拦截对测试文件「${targetLabel}」的不可验证修改 "${exec.name}"：请改用结构化编辑工具以便校验测试完整性。`
+              return appendBlockedMarker(msg, {
+                marker: 'avenlo-practice-blocked',
+                tool: exec.name,
+                path: targetLabel,
+                reason: 'test-weakening',
+                canRequestOneTimeAllow: false,
+              })
+            }
+            continue
+          }
+          const weakening = detectTestWeakening(candidate.oldContent ?? '', candidate.newContent)
+          if (weakening.weakened) {
             const msg = confirmPrompt.locale === 'en'
               ? `Practice guard blocked test-weakening edit on "${targetLabel}": ${weakening.detail ?? 'cannot skip or remove assertions.'}`
               : `自主实践保护已拦截削弱测试的修改「${targetLabel}」：${weakening.detail ?? '禁止跳过用例或删减断言。'}`
@@ -1237,131 +1374,11 @@ export function createPracticeToolGuard(
             })
           }
         }
-
-        if (
-          !raw
-          && boundary.note !== PRACTICE_CORRUPT_NOTE
-          && resolved !== undefined
-          && !resolved.throughSymlink
-          && !isTestFilePath(targetLabel)
-          && controller.isProtectedTargetAllowedByTurnLease(rootSessionId, targetLabel, resolved.absPath)
-        ) {
-          continue
-        }
-
-        if (
-          !raw
-          && boundary.note !== PRACTICE_CORRUPT_NOTE
-          && resolved !== undefined
-          && !resolved.throughSymlink
-          && !isTestFilePath(targetLabel)
-        ) {
-          const candidate = reconstructCandidateContent(exec.name, exec.arguments, resolved.absPath)
-          if (candidate.known) {
-            const slotCheck = validateProtectedFileEdit(candidate.oldContent, candidate.newContent, {
-              allowScaffold: true,
-              filePath: targetLabel,
-            })
-            if (slotCheck.valid) continue
-            blockReason = mapSlotReason(slotCheck.reason)
-            slotIds = slotCheck.slotIds
-            slotDetail = slotCheck.detail
-          }
-        }
-
-        const slotSuffix = slotDetail === undefined ? '' : ` (${slotDetail})`
-        if (confirmPrompt.locale === 'en') {
-          const allowHint = boundary.allowGlobs.length > 0
-            ? ` You may still edit allowed tests or peripheral files (${boundary.allowGlobs.join(', ')}).`
-            : ' You may still inspect code or edit unprotected peripheral and test files.'
-          const msg = `Practice boundary guard blocked "${exec.name}" on "${targetLabel}" (matched "${verdict.matchedGlob}")`
-            + `${slotSuffix}. ${confirmPrompt.text}${allowHint}`
-            + ' If the user assigns this edit to you, keep the protectedGlobs and use '
-            + 'avenlo_practice_boundary(action="protect") to request confirmation for only the needed allowGlobs.'
-          return appendBlockedMarker(msg, {
-            marker: 'avenlo-practice-blocked',
-            tool: exec.name,
-            path: targetLabel,
-            reason: blockReason,
-            ...(verdict.matchedGlob === undefined ? {} : { matchedGlob: verdict.matchedGlob }),
-            canRequestOneTimeAllow: !raw,
-            ...(slotIds === undefined ? {} : { slotIds }),
-          })
-        }
-        const allowHint = boundary.allowGlobs.length > 0
-          ? `你仍可编辑放行范围内的测试或外围文件（${boundary.allowGlobs.join(', ')}）。`
-          : '你仍可读取代码或编辑未受保护的外围与测试文件。'
-        const msg = `自主实践分工保护已拦截工具 "${exec.name}" 对「${targetLabel}」的操作`
-          + `（命中保护规则 "${verdict.matchedGlob}"）${slotSuffix}。`
-          + confirmPrompt.text
-          + `当前用户约定该核心部分由本人亲自编写；请改为解释关键思路、定位具体卡点或提供局部推导反馈。${allowHint}`
-          + '若用户委托你修改该文件，请保留现有 protectedGlobs，调用 avenlo_practice_boundary(action="protect")，'
-          + '只新增本次文件的 allowGlobs 并请求用户确认。'
-        return appendBlockedMarker(msg, {
-          marker: 'avenlo-practice-blocked',
-          tool: exec.name,
-          path: targetLabel,
-          reason: blockReason,
-          ...(verdict.matchedGlob === undefined ? {} : { matchedGlob: verdict.matchedGlob }),
-          canRequestOneTimeAllow: !raw,
-          ...(slotIds === undefined ? {} : { slotIds }),
-        })
       }
-
-      const targetsTestFile = isTestFilePath(targetLabel)
-        || (resolved !== undefined && isTestFilePath(resolved.canonicalRelPath))
-
-      if (!raw && targetsTestFile) {
-        if (resolved === undefined) {
-          const msg = confirmPrompt.locale === 'en'
-            ? `Practice guard blocked unverified mutation "${exec.name}" on test path "${targetLabel}": `
-              + 'target path could not be safely resolved inside the workspace.'
-            : `自主实践保护已拦截对测试路径「${targetLabel}」的不可验证修改 "${exec.name}"：无法在当前工作区内安全解析目标路径。`
-          return appendBlockedMarker(msg, {
-            marker: 'avenlo-practice-blocked',
-            tool: exec.name,
-            path: targetLabel,
-            reason: 'test-weakening',
-            canRequestOneTimeAllow: false,
-          })
-        }
-        const candidate = reconstructCandidateContent(exec.name, exec.arguments, resolved.absPath, resolved.lexicalAbsPath)
-        if (!candidate.known) {
-          const normalizedTool = exec.name.trim().toLowerCase()
-          const requiresVerifiedContent = existsSync(resolved.absPath)
-            || resolved.throughSymlink
-            || normalizedTool === 'apply_patch'
-            || normalizedTool === 'patch'
-          if (requiresVerifiedContent) {
-            const msg = confirmPrompt.locale === 'en'
-              ? `Practice guard blocked unverified mutation "${exec.name}" on test file "${targetLabel}": `
-                + 'use structured edit/write tools so test integrity can be verified.'
-              : `自主实践保护已拦截对测试文件「${targetLabel}」的不可验证修改 "${exec.name}"：请改用结构化编辑工具以便校验测试完整性。`
-            return appendBlockedMarker(msg, {
-              marker: 'avenlo-practice-blocked',
-              tool: exec.name,
-              path: targetLabel,
-              reason: 'test-weakening',
-              canRequestOneTimeAllow: false,
-            })
-          }
-          continue
-        }
-        const weakening = detectTestWeakening(candidate.oldContent ?? '', candidate.newContent)
-        if (weakening.weakened) {
-          const msg = confirmPrompt.locale === 'en'
-            ? `Practice guard blocked test-weakening edit on "${targetLabel}": ${weakening.detail ?? 'cannot skip or remove assertions.'}`
-            : `自主实践保护已拦截削弱测试的修改「${targetLabel}」：${weakening.detail ?? '禁止跳过用例或删减断言。'}`
-          return appendBlockedMarker(msg, {
-            marker: 'avenlo-practice-blocked',
-            tool: exec.name,
-            path: targetLabel,
-            reason: 'test-weakening',
-            canRequestOneTimeAllow: false,
-          })
-        }
-      }
+      return undefined
     }
+    const blocked = withPracticeFsProbeCache(checkTargetPaths)
+    if (blocked !== undefined) return blocked
 
     if (raw) {
       const msg = confirmPrompt.locale === 'en'

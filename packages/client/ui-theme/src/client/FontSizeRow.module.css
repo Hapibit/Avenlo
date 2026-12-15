@@ -33,6 +33,10 @@
   color: var(--dsw-alias-label-tertiary);
 }
 
+:global(body[data-ds-dark-theme]) .desc {
+  color: var(--dsw-alias-label-secondary);
+}
+
 /* Unified Apple input+unit+stepper control matching adjacent 36px General
    Settings dropdowns: single hairline-framed capsule holding value, px unit,
    compact stacked stepper arrows, and optional trailing disclosure trigger. */
@@ -46,7 +50,7 @@
   background: var(--dsw-alias-settings-input-fill, var(--dsw-alias-bg-layer-1));
   box-shadow:
     inset 0 0.5px 0 rgba(255, 255, 255, 0.72),
-    0 1px 2px rgba(15, 23, 42, 0.045);
+    0 1px 2px rgba(0, 0, 0, 0.045);
   overflow: hidden;
   transition:
     border-color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
@@ -124,9 +128,11 @@
     color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out);
 }
 
-.stepBtn:hover:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-hover);
-  color: var(--dsw-alias-state-business-primary);
+@media (hover: hover) and (pointer: fine) {
+  .stepBtn:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-state-business-primary);
+  }
 }
 
 .stepBtn:disabled {
@@ -161,10 +167,12 @@
     opacity var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out);
 }
 
-.expander:hover {
-  background: var(--dsw-alias-interactive-bg-hover);
-  color: var(--dsw-alias-label-primary);
-  opacity: 1;
+@media (hover: hover) and (pointer: fine) {
+  .expander:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
+    opacity: 1;
+  }
 }
 
 .expander[aria-expanded='true'] {
@@ -184,6 +192,33 @@
 
 .expander[aria-expanded='true'] svg {
   transform: rotate(180deg);
+}
+
+@media (max-width: 688px) {
+  .row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding: 14px 0;
+  }
+
+  .rowText {
+    padding-right: 0;
+  }
+
+  .control {
+    align-self: flex-start;
+    height: 40px;
+  }
+
+  .stepBtn {
+    width: 38px;
+    height: 38px;
+  }
+
+  .expander {
+    width: 38px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -170,8 +170,8 @@ async function uploadAndCite({ format, name, mimeType, source, location, coordin
   await openSettings(page, 'en')
   const settings = page.getByRole('dialog', { name: 'Settings', exact: true })
   await settings.getByRole('button', { name: 'Knowledge Base', exact: true }).click()
-  const select = settings.getByRole('combobox', { name: 'Select workspace', exact: true })
-  await expect.poll(() => select.inputValue()).toBe(workspace.id)
+  const select = settings.locator('#knowledge-workspace-select')
+  await expect.poll(() => select.getAttribute('data-selected-value')).toBe(workspace.id)
   const [chooser] = await Promise.all([
     page.waitForEvent('filechooser', { timeout: 8_000 }),
     settings.getByRole('button', { name: 'Upload files', exact: true }).click({ timeout: 8_000 }),
@@ -181,7 +181,7 @@ async function uploadAndCite({ format, name, mimeType, source, location, coordin
   await details.getByText(sourcePath, { exact: true }).waitFor({ timeout: 15_000 })
   await settings.getByText('Indexed and searchable in this workspace’s chats.', { exact: true }).waitFor()
   expect(await readFile(join(workspace.path, sourcePath))).toEqual(original)
-  await settings.getByRole('button', { name: 'Close', exact: true }).last().click()
+  await settings.getByRole('button', { name: 'Close settings', exact: true }).click()
 
   await ask()
   expect(adapter.searches).toMatchObject([
@@ -285,7 +285,7 @@ it.skipIf(webSnapshotMode() === 'record')(
     }
     const settings = await enterSettings()
     await sendFile(settings.getByRole('button', { name: 'Upload files', exact: true }), first)
-    await settings.getByRole('button', { name: 'Close', exact: true }).last().click()
+    await settings.getByRole('button', { name: 'Close settings', exact: true }).click()
     await ask(460)
     await expect.poll(() => citations.count()).toBe(1)
     const beforeRevision = await openPage(citations.first(), first)
@@ -294,7 +294,7 @@ it.skipIf(webSnapshotMode() === 'record')(
     const fileRow = updatedSettings.getByRole('region', { name: 'File details' }).getByRole('listitem').filter({ hasText: name })
     const replacement = await sendFile(fileRow.getByRole('button', { name: 'Update version', exact: true }), second)
     expect(replacement.get('expectedRevisionId')).toBe(beforeRevision)
-    await updatedSettings.getByRole('button', { name: 'Close', exact: true }).last().click()
+    await updatedSettings.getByRole('button', { name: 'Close settings', exact: true }).click()
     await ask(620)
     await expect.poll(() => citations.count()).toBe(2)
     expect(await openPage(citations.last(), second)).not.toBe(beforeRevision)

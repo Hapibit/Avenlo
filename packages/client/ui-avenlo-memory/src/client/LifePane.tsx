@@ -2,9 +2,11 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { Button, Checkbox, Modal, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { BodyOverview, LifeCommand, LifeOverview, LifeSettings } from '@deepseek-ai/dsh-avenlo-companion/types'
+import { ActionMenu } from './ActionMenu.tsx'
 import { HomeCard, HomeField } from './HomeCard.tsx'
 import {
   deriveLifeMilestones,
+  emotionTone,
   formatFriendlySessionLabel,
   localDay,
   reviewDay,
@@ -25,7 +27,6 @@ import {
 import { downloadTextFile } from './ui-helpers.ts'
 import type { CompanionRelationshipMilestone, CompanionRootSessionOption } from './types.ts'
 import css from './LifestylePanels.module.css'
-import heroCss from './CompanionLifeHero.module.css'
 import homeCss from './MemoryEntry.module.css'
 
 type DiaryDraft = {
@@ -188,7 +189,7 @@ export function LifePane({
     <HomeCard
       title={t('lifeDiaryReview')}
       extra={<>
-        <Tag tone="info">
+        <Tag tone="neutral">
           {t('lifeDiaryReviewCount')
             .replace('{diary}', () => String(life.diary.length))
             .replace('{reviews}', () => String(life.reviews.length))}
@@ -216,15 +217,21 @@ export function LifePane({
       <div className={css.diaryToolbar}>
         <div className={css.diaryDate}><TextField label={t('lifeDate')} type="date" value={date} disabled={disabled} onChange={setDate} /></div>
         <div className={css.toolbarActions}>
-          {onGenerate && <Button variant="primary" disabled={generationDisabled || !settings.diaryEnabled} onClick={() => { generate('diary') }}>{t('lifeGenerateDiary')}</Button>}
-          {onGenerate && ([['daily', 'lifeDaily'], ['weekly', 'lifeWeekly'], ['monthly', 'lifeMonthly']] as const).map(([kind, label]) =>
-            <Button key={kind} variant="outline" disabled={generationDisabled || !settings.reviewEnabled} onClick={() => { generate(kind) }}>{t(label)}</Button>)}
-        </div>
-      </div>
-      <div className={css.manualRow}>
-        <div className={css.quietActions}>
-          <Button size="sm" variant="outline" className={css.compactAction} disabled={disabled || !date} onClick={() => { setDiary({ date, text: '', moodLabel: '' }) }}>{t('lifeManualDiary')}</Button>
-          <Button size="sm" variant="outline" className={css.compactAction} disabled={disabled || !date} onClick={() => { setReview({ period: 'daily', date, text: '' }) }}>{t('lifeManualReview')}</Button>
+          {onGenerate && <Button variant="outline" className={css.writeDiary} disabled={generationDisabled || !settings.diaryEnabled} onClick={() => { generate('diary') }}>{t('lifeGenerateDiary')}</Button>}
+          <Button variant="outline" disabled={disabled || !date} onClick={() => { setDiary({ date, text: '', moodLabel: '' }) }}>{t('lifeManualDiary')}</Button>
+          <ActionMenu
+            label={t('lifeMore')}
+            disabled={disabled || !date}
+            actions={[
+              { id: 'manual', label: t('lifeManualReview'), run: () => { setReview({ period: 'daily', date, text: '' }) } },
+              ...onGenerate ? (['daily', 'weekly', 'monthly'] as const).map(kind => ({
+                id: kind,
+                label: t(reviewKeys[kind]),
+                disabled: generationDisabled || !settings.reviewEnabled,
+                run: () => { generate(kind) },
+              })) : [],
+            ]}
+          />
         </div>
       </div>
       {onGenerate && !canGenerate && <p className={css.inlineHint}>{t('lifeChooseSession')}</p>}
@@ -245,12 +252,14 @@ export function LifePane({
         </div>
       </div>}
       {life.diary.length === 0
-        ? <div className={css.emptyState}><p className={css.emptyTitle}>{t('lifeDiaryEmpty')}</p></div>
-        : <ol className={`${css.timeline} ${heroCss.timelineCardList}`}>{life.diary.map(entry => <li key={entry.id} className={`${css.timelineItem} ${heroCss.timelineCardNode}`}>
-          <article className={heroCss.timelineCard}>
-            <div className={`${css.timelineMeta} ${heroCss.timelineCardHeader}`}>
-              <small className={heroCss.timelineCardStamp}>{entry.date}{entry.moodLabel && ` · ${entry.moodLabel}`}{(entry.source === 'manual' || entry.source === 'owner-ui') && ` · ${t('lifeManual')}`}</small>
-              <div className={heroCss.timelineCardActions}>
+        ? <p className={css.emptyLine}>{t('lifeDiaryEmpty')}</p>
+        : <ol className={css.timeline}>{life.diary.map(entry => <li key={entry.id} className={css.timelineItem}>
+          <article>
+            <div className={css.timelineMeta}>
+              <small className={entry.moodLabel ? `${css.diaryMood} ${css[emotionTone(entry.moodLabel).mood]}` : undefined}>
+                {entry.date}{entry.moodLabel && ` · ${entry.moodLabel}`}{(entry.source === 'manual' || entry.source === 'owner-ui') && ` · ${t('lifeManual')}`}
+              </small>
+              <div className={css.reviewActions}>
                 <Button size="sm" variant="outline" className={css.compactAction} disabled={disabled} onClick={() => { setDiary({ date: entry.date, text: entry.text, moodLabel: entry.moodLabel, original: { id: entry.id, text: entry.text, date: entry.date, moodLabel: entry.moodLabel } }) }}>{t('lifeEditDiary')}</Button>
                 {removeLifeHistory !== undefined && <Button size="sm" variant="ghost" disabled={disabled} onClick={() => {
                   const { id, date, text, moodLabel, createdAt } = entry
@@ -258,7 +267,7 @@ export function LifePane({
                 }}>{t('lifeRemoveDiary')}</Button>}
               </div>
             </div>
-            <p className={`${css.entryText} ${heroCss.timelineCardBody}`}>{entry.text}</p>
+            <p className={css.entryText}>{entry.text}</p>
           </article>
         </li>)}</ol>}
       <div className={css.sectionHead}><h3>{t('lifeRecentReviews')}</h3></div>
@@ -279,7 +288,7 @@ export function LifePane({
         ? <p className={css.emptyLine}>{t('lifeReviewEmpty')}</p>
         : <ol className={css.reviewList}>{life.reviews.map(item => <li key={`${item.kind}-${item.key}`}>
           <article>
-            <div className={css.reviewMeta}>
+            <div className={css.reviewMeta} data-period={item.kind}>
               <Tag tone="neutral">{t(reviewKeys[item.kind])}</Tag><small className={css.reviewKey}>{item.key}</small>
               <div className={css.reviewActions}>
                 <Button size="sm" variant="outline" className={css.compactAction} disabled={disabled} onClick={() => { setReview({ period: item.kind, date: reviewDay(item.kind, item.key, date), text: item.text }) }}>{t('lifeEditReview')}</Button>
@@ -306,7 +315,7 @@ export function LifePane({
     </HomeCard>
     <HomeCard title={t('lifePromises')} extra={<Tag tone="neutral">{life.promises.filter(item => item.status === 'pending').length} {t('lifePending')}</Tag>}>
       <div className={css.composeRow}>
-        <div className={css.composeText}><TextField label={t('lifePromiseText')} value={promiseText} disabled={disabled} onChange={setPromiseText} /></div>
+        <div className={css.composeText}><TextField label={t('lifePromiseText')} placeholder={t('lifePromisePlaceholder')} value={promiseText} disabled={disabled} onChange={setPromiseText} /></div>
         <div className={css.composeDue}><TextField label={t('lifePromiseDue')} type="datetime-local" value={promiseDue} disabled={disabled} onChange={setPromiseDue} /></div>
         <Button variant="outline" disabled={disabled || !promiseText.trim() || (promiseDue !== '' && !Number.isFinite(new Date(promiseDue).getTime()))}
           title={!promiseText.trim() ? t('lifePromiseInputRequiredHint') : undefined}
@@ -330,30 +339,30 @@ export function LifePane({
     </HomeCard>
     <HomeCard
       title={t('lifeMilestonesTitle')}
-      extra={<Tag tone="info">{achievedMilestoneCount} / {resolvedMilestones.length}</Tag>}
+      extra={<Tag tone="neutral">{achievedMilestoneCount} / {resolvedMilestones.length}</Tag>}
     >
-      <ol className={`${css.timeline} ${heroCss.timelineCardList}`}>
+      <ol className={css.timeline}>
         {resolvedMilestones.map(milestone => (
           <li
             key={milestone.id}
-            className={`${css.timelineItem} ${heroCss.timelineCardNode}`}
+            className={css.timelineItem}
             data-achieved={milestone.achieved ? 'true' : 'false'}
           >
-            <article className={heroCss.timelineCard}>
-              <div className={heroCss.timelineCardHeader}>
-                <div className={heroCss.timelineCardTitleRow}>
+            <article>
+              <div className={css.timelineMeta}>
+                <div className={css.milestoneTitle}>
                   <Tag tone={milestone.achieved ? 'success' : 'neutral'}>
                     {t(milestone.achieved ? 'lifeMilestoneAchieved' : 'lifeMilestonePending')}
                   </Tag>
                   <strong>{milestone.title}</strong>
                 </div>
                 {milestone.achievedAt !== undefined && Number.isFinite(milestone.achievedAt) && milestone.achievedAt > 0 && (
-                  <small className={heroCss.timelineCardStamp}>
+                  <small>
                     {localDay(new Date(milestone.achievedAt))}
                   </small>
                 )}
               </div>
-              <p className={heroCss.timelineCardBody}>{milestone.detail}</p>
+              <p className={css.milestoneDetail}>{milestone.detail}</p>
             </article>
           </li>
         ))}
@@ -362,7 +371,7 @@ export function LifePane({
     <HomeCard
       title={t('lifeSettingsTitle')}
       extra={
-        <Tag tone={committedAutoEnabled ? 'info' : 'neutral'}>
+        <Tag tone={committedAutoEnabled ? 'success' : 'neutral'}>
           {t(committedAutoEnabled ? 'lifeAutoScheduleActiveBadge' : 'lifeManualOnly')}
         </Tag>
       }

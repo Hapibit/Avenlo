@@ -11,6 +11,7 @@ import {
   type AnyGraphNode, type GraphDocumentMeta, type GraphEdge, type GraphFile, type GraphType,
 } from './graph.ts'
 import { stableGraphEqual } from './merge.ts'
+import { friendlyGraphTitle } from './graph-tab-helpers.ts'
 import { buildSelectionState, selectionStateKey } from './selection-state.ts'
 import { selectionResult, waitForRetry, type GraphSelectionRemote } from './selection-remote.ts'
 import {
@@ -1264,7 +1265,7 @@ export class GraphSessionStore {
   private selectionState(): GraphSelectionState {
     const state = this.state
     return buildSelectionState({
-      name: state.fileName,
+      name: friendlyGraphTitle(state.documentMeta.name, state.fileName, state.workspaceFilePath, state.fileName),
       graphType: state.graphType,
       dirty: state.dirty,
       savedToFile: state.fileHandle !== undefined || state.workspaceFilePath !== undefined,

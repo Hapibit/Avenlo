@@ -52,7 +52,19 @@ function serve() {
     const scopedRecord = (event, data = {}) => record(event, { connection: connectionId, ...data })
     const call = createApplicationState(socket, scopedRecord, application, captureBroker, connectionId)
     input.on('line', line => {
-      const request = JSON.parse(line)
+      let request
+      try {
+        request = JSON.parse(line)
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        if (!connected) {
+          socket.write(JSON.stringify({ type: 'error', code: 'INVALID_JSON', message }) + '\n')
+          socket.destroy()
+        } else {
+          socket.write(JSON.stringify({ id: null, error: { code: 'INVALID_JSON', message } }) + '\n')
+        }
+        return
+      }
       if (!connected) {
         if (request.type !== 'hello' || request.protocol !== 1 || request.runtimeKey !== runtimeKey) {
           socket.destroy()
@@ -91,7 +103,11 @@ function serve() {
   })
   server.once('error', error => {
     if (error.code !== 'EADDRINUSE') process.exit(1)
-    process.send({ ready: true }, () => process.exit(0))
+    if (typeof process.send === 'function') {
+      process.send({ ready: true }, () => process.exit(0))
+    } else {
+      process.exit(0)
+    }
   })
   server.listen({ path: socketPath }, () => {
     started = true

@@ -4,9 +4,11 @@ import { Button, Checkbox, Input, Tag } from '@deepseek-ai/dsh-client-ui-primiti
 import type { DayPlan, DayPlanItem, LifeOverview, LifeSettings } from '@deepseek-ai/dsh-avenlo-companion/types'
 import { HomeCard } from './HomeCard.tsx'
 import {
+  emotionTone,
   formatScheduleHour,
   localDay,
   parseScheduleHour,
+  planMinute,
   shiftDay,
   validPlanItem,
   type LifestylePanelsProps,
@@ -19,7 +21,8 @@ import homeCss from './MemoryEntry.module.css'
 
 type PlanDraft = { expected: DayPlan | null; date: string; title: string; mood: string; items: DayPlanItem[] }
 
-function PlanCard({ title, day, date, kind, t, disabled, canGenerate, run, onGenerate }: {
+function PlanCard({ minute, title, day, date, kind, t, disabled, canGenerate, run, onGenerate }: {
+  minute?: number | undefined
   title: string
   day: DayPlan | null
   date: string
@@ -30,21 +33,37 @@ function PlanCard({ title, day, date, kind, t, disabled, canGenerate, run, onGen
   run: Run
   onGenerate: LifestylePanelsProps['onGenerate']
 }) {
+  const currentIndex = minute === undefined ? -1 : day?.items.findIndex((item) => {
+    const start = planMinute(item.start, false)
+    const end = planMinute(item.end, true)
+    return start !== null && end !== null && start <= minute && minute < end
+  })
+  const current = currentIndex === undefined ? undefined : day?.items[currentIndex]
   const badge = day
-    ? (day.dayType ? <Tag tone="info">{day.dayType}</Tag> : undefined)
+    ? (day.dayType ? <Tag className={css.dayType} tone="info">{day.dayType}</Tag> : undefined)
     : <Tag tone="neutral">{t('lifeNotSet')}</Tag>
   return <HomeCard title={title} {...(badge === undefined ? {} : { extra: badge })}>
     {day ? <>
       <div className={css.planHead}>
-        <p className={css.planTitle}>{day.title}{day.mood && <span className={css.planMood}>（{day.mood}）</span>}</p>
-        <p className={css.planMeta}>{day.date} · {day.items.length} {t('lifeSegments')}</p>
+        <p className={css.planTitle}>
+          {day.title}
+          {day.mood && <span className={`${css.planMood} ${css[emotionTone(day.mood).mood]}`}>（{day.mood}）</span>}
+        </p>
+        <p className={css.planMeta}>
+          {day.date} · {day.items.length} {t('lifeSegments')}
+          {current && <span className={css.currentLabel}>{t('lifeNowAt').replace('{activity}', () => current.activity)}</span>}
+        </p>
       </div>
       <ol className={css.planTimeline}>{day.items.map((item, index) => (
         // biome-ignore lint/suspicious/noArrayIndexKey: read-only timeline segments are ordered positionally.
-        <li key={`${item.start}-${item.end}-${index}`} className={css.planItem}>
-          <time className={css.planTime}>{item.start}–{item.end}</time>
+        <li key={`${item.start}-${item.end}-${index}`} className={css.planItem} aria-current={currentIndex === index ? 'time' : undefined}>
+          <time className={css.planTime}>{item.start.padStart(5, '0')}–{item.end.padStart(5, '0')}</time>
           <span className={css.planActivity}>
-            {item.activity}{item.location && `（${item.location}）`}{item.detail && `：${item.detail}`}{item.with && ` · ${item.with}`}
+            <strong>{item.activity}</strong>
+            {currentIndex === index && <span className={css.currentLabel}>{t('lifeNowMarker')}</span>}
+            {(item.location || item.detail || item.with) && (
+              <span className={css.planDetail}>{[item.location, item.detail, item.with].filter(Boolean).join(' · ')}</span>
+            )}
           </span>
         </li>
       ))}</ol>
@@ -85,7 +104,10 @@ function nextFreeScheduleSlot(
  * @param props - 生活快照、日期基线读取、生成能力开关、操作队列及提交回调。
  * @returns 日程子页面容器；当 `life` 尚未就绪时返回 `null`。
  */
-export function SchedulePane({ life, t, disabled, canGenerate, hasScheduler = false, run, onLife, onGenerate, readDayPlan, currentDay }: {
+export function SchedulePane({
+  active, life, t, disabled, canGenerate, hasScheduler = false, run, onLife, onGenerate, readDayPlan, currentDay,
+}: {
+  active: boolean
   readDayPlan: LifestylePanelsProps['readDayPlan']
   currentDay?: string | undefined
   life: LifeOverview | undefined
@@ -104,6 +126,23 @@ export function SchedulePane({ life, t, disabled, canGenerate, hasScheduler = fa
   const [blockDraft, setBlockDraft] = useState<{ previous: Blocks; rows: BlockRowDraft[] } | null>(null)
   const [settingsDraft, setSettingsDraft] = useState<Partial<LifeSettings>>({})
   const [plan, setPlan] = useState<PlanDraft | null>(null)
+  const [now, setNow] = useState(() => new Date())
+  useEffect(() => {
+    if (!active) return
+    let timer: number
+    const tick = () => {
+      window.clearTimeout(timer)
+      const time = new Date()
+      setNow(time)
+      timer = window.setTimeout(tick, 60_000 - time.getTime() % 60_000)
+    }
+    tick()
+    window.addEventListener('focus', tick)
+    return () => {
+      window.clearTimeout(timer)
+      window.removeEventListener('focus', tick)
+    }
+  }, [active])
   const previousDay = useRef(currentDay ?? localDay())
   useEffect(() => {
     if (currentDay && previousDay.current !== currentDay) {
@@ -157,12 +196,12 @@ export function SchedulePane({ life, t, disabled, canGenerate, hasScheduler = fa
   return <div className={css.pane}>
     {onGenerate && !canGenerate && <p className={css.inlineHint}>{t('lifeChooseSession')}</p>}
     <div className={css.planOverview}>
-      <PlanCard title={t('lifeToday')} day={life.today?.date === today ? life.today : null} date={today} kind="dayplan" t={t} disabled={disabled} canGenerate={canGenerate && settings.dayplanEnabled} run={run} onGenerate={onGenerate} />
+      <PlanCard minute={today === localDay(now) ? now.getHours() * 60 + now.getMinutes() : undefined} title={t('lifeToday')} day={life.today?.date === today ? life.today : null} date={today} kind="dayplan" t={t} disabled={disabled} canGenerate={canGenerate && settings.dayplanEnabled} run={run} onGenerate={onGenerate} />
       <PlanCard title={t('lifeTomorrow')} day={life.tomorrow?.date === tomorrow ? life.tomorrow : null} date={tomorrow} kind="tomorrow" t={t} disabled={disabled} canGenerate={canGenerate && settings.dayplanEnabled} run={run} onGenerate={onGenerate} />
     </div>
     <HomeCard
       title={t('lifeRoutine')}
-      extra={<Tag tone={autoActive ? 'info' : 'neutral'}>{t(autoActive ? 'lifeAutoScheduleActiveBadge' : 'lifeManualOnly')}</Tag>}
+      extra={<Tag tone={autoActive ? 'success' : 'neutral'}>{t(autoActive ? 'lifeAutoScheduleActiveBadge' : 'lifeManualOnly')}</Tag>}
     >
       <div className={css.toggleRow}>
         <Checkbox label={t('lifeScheduleEnabled')} checked={settings.scheduleEnabled} disabled={disabled} onChange={(value) => { setSetting('scheduleEnabled', value) }} />

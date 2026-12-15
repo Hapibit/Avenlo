@@ -10,7 +10,7 @@
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { lstat, mkdir, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises'
-import { dirname, join, relative, sep } from 'node:path'
+import { dirname, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -300,11 +300,15 @@ const SKIP_SCAN_DIRS = new Set([
 const MAX_PROTECTED_SNAPSHOT_FILES = 2000
 const MAX_SNAPSHOT_FILE_BYTES = 1_048_576
 const MAX_SNAPSHOT_TOTAL_BYTES = 33_554_432
+const SNAPSHOT_IO_CONCURRENCY = 16
 
 interface ProtectedFileSnapshotEntry {
   readonly absPath: string
   readonly bytes: Buffer | undefined
   readonly sha256: string
+  readonly mtimeMs: number
+  readonly ctimeMs: number
+  readonly size: number
 }
 
 function sha256Buffer(bytes: Buffer): string {
@@ -337,9 +341,98 @@ async function safeLstat(fullPath: string) {
   }
 }
 
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return []
+  const results = new Array<R>(items.length)
+  let nextIndex = 0
+  const limit = Math.max(1, Math.min(concurrency, items.length))
+  const runWorker = async () => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex
+      nextIndex += 1
+      const item = items[idx]
+      if (item === undefined) continue
+      results[idx] = await worker(item, idx)
+    }
+  }
+  await Promise.all(Array.from({ length: limit }, () => runWorker()))
+  return results
+}
+
+function buildDirectoryReachabilityPredicate(protectedGlobs: readonly string[]): (relDirPosix: string) => boolean {
+  if (protectedGlobs.length === 0) return () => false
+  const caseInsensitive = process.platform === 'win32'
+  const prefixes: string[][] = []
+  for (const rawGlob of protectedGlobs) {
+    const clean = rawGlob
+      .trim()
+      .replaceAll('\\', '/')
+      .replace(/^(?:\.\/)+/u, '')
+      .replace(/^\/+/u, '')
+      .replace(/\/+$/u, '')
+    if (clean.length === 0) return () => true
+    const segments = clean.split('/').filter(Boolean)
+    const staticSegments: string[] = []
+    for (const seg of segments) {
+      if (/[*?{}[\]!()]/u.test(seg)) break
+      staticSegments.push(caseInsensitive ? seg.toLowerCase() : seg)
+    }
+    if (staticSegments.length === 0) return () => true
+    prefixes.push(staticSegments)
+  }
+  return (relDirPosix: string): boolean => {
+    const dirSegments = relDirPosix.split('/').filter(Boolean)
+    const normalizedDir = caseInsensitive ? dirSegments.map(s => s.toLowerCase()) : dirSegments
+    for (const prefix of prefixes) {
+      const sharedLen = Math.min(normalizedDir.length, prefix.length)
+      let match = true
+      for (let i = 0; i < sharedLen; i += 1) {
+        if (normalizedDir[i] !== prefix[i]) {
+          match = false
+          break
+        }
+      }
+      if (match) return true
+    }
+    return false
+  }
+}
+
 interface ProtectedSnapshotResult {
   readonly entries: Map<string, ProtectedFileSnapshotEntry>
   readonly truncated: boolean
+}
+
+interface ProtectedCandidateFile {
+  readonly relPosix: string
+  readonly absPath: string
+}
+
+/** Read-only metrics captured from the latest workspace snapshot scan. */
+export interface PracticeSnapshotDiagnostics {
+  readonly dirsVisited: number
+  readonly lstatCount: number
+  readonly hashedFiles: number
+  readonly mtimeCacheHits: number
+}
+
+let lastSnapshotDiagnostics: PracticeSnapshotDiagnostics = {
+  dirsVisited: 0,
+  lstatCount: 0,
+  hashedFiles: 0,
+  mtimeCacheHits: 0,
+}
+
+/**
+ * Return read-only directory-pruning and `(mtimeMs, size)` hash-skip metrics from the last snapshot scan.
+ * @returns Latest snapshot scan directory, lstat, hash, and mtime-cache hit counters.
+ */
+export function getLastPracticeSnapshotStats(): PracticeSnapshotDiagnostics {
+  return lastSnapshotDiagnostics
 }
 
 async function snapshotProtectedFiles(
@@ -347,48 +440,138 @@ async function snapshotProtectedFiles(
   protectedGlobs: readonly string[],
   allowGlobs: readonly string[],
   captureBytes = true,
+  previousEntries?: ReadonlyMap<string, ProtectedFileSnapshotEntry>,
 ): Promise<ProtectedSnapshotResult> {
   const result = new Map<string, ProtectedFileSnapshotEntry>()
-  const stack: string[] = [workspaceRoot]
+  const canVisitDir = buildDirectoryReachabilityPredicate(protectedGlobs)
+  const candidates: ProtectedCandidateFile[] = []
+  let dirsVisited = 0
+  let lstatCount = 0
+  let hashedFiles = 0
+  let mtimeCacheHits = 0
   let truncated = false
-  let totalBufferedBytes = 0
-  while (stack.length > 0) {
-    const dir = stack.pop()
-    if (dir === undefined) break
-    const entries = await safeReadDirEntries(dir)
-    if (entries === undefined) continue
-    entries.sort((a, b) => a.name.localeCompare(b.name))
-    for (const entry of entries) {
-      const fullPath = join(dir, entry.name)
-      const stats = await safeLstat(fullPath)
-      if (stats === undefined) continue
-      if (stats.isSymbolicLink()) continue
-      if (stats.isDirectory()) {
-        if (!SKIP_SCAN_DIRS.has(entry.name)) stack.push(fullPath)
-        continue
+  let currentLevelDirs: Array<{ readonly abs: string; readonly relPrefix: string }> = [
+    { abs: workspaceRoot, relPrefix: '' },
+  ]
+
+  while (currentLevelDirs.length > 0 && !truncated) {
+    currentLevelDirs.sort((a, b) => a.relPrefix.localeCompare(b.relPrefix))
+    dirsVisited += currentLevelDirs.length
+    const listedDirs = await mapWithConcurrency(
+      currentLevelDirs,
+      SNAPSHOT_IO_CONCURRENCY,
+      async dirInfo => ({
+        dirInfo,
+        entries: await safeReadDirEntries(dirInfo.abs),
+      }),
+    )
+    const nextLevelDirs: Array<{ readonly abs: string; readonly relPrefix: string }> = []
+    for (const { dirInfo, entries } of listedDirs) {
+      if (entries === undefined) continue
+      entries.sort((a, b) => a.name.localeCompare(b.name))
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue
+        const fullPath = join(dirInfo.abs, entry.name)
+        const relPosix = dirInfo.relPrefix === '' ? entry.name : `${dirInfo.relPrefix}/${entry.name}`
+        let isDir = entry.isDirectory()
+        let isFile = entry.isFile()
+        if (!isDir && !isFile) {
+          lstatCount += 1
+          const fallbackStats = await safeLstat(fullPath)
+          if (fallbackStats === undefined || fallbackStats.isSymbolicLink()) continue
+          isDir = fallbackStats.isDirectory()
+          isFile = fallbackStats.isFile()
+        }
+        if (isDir) {
+          if (!SKIP_SCAN_DIRS.has(entry.name) && canVisitDir(relPosix)) {
+            nextLevelDirs.push({ abs: fullPath, relPrefix: relPosix })
+          }
+          continue
+        }
+        if (!isFile) continue
+        if (findMatchingGlob(relPosix, allowGlobs) !== undefined) continue
+        if (findMatchingGlob(relPosix, protectedGlobs) === undefined && !/[*?]/u.test(relPosix)) continue
+        const verdict = evaluatePathProtection(relPosix, workspaceRoot, protectedGlobs, allowGlobs)
+        if (!verdict.protected) continue
+        if (candidates.length >= MAX_PROTECTED_SNAPSHOT_FILES) {
+          truncated = true
+          break
+        }
+        candidates.push({ relPosix, absPath: fullPath })
       }
-      if (!stats.isFile()) continue
-      const relPosix = relative(workspaceRoot, fullPath).split(sep).join('/')
-      const verdict = evaluatePathProtection(relPosix, workspaceRoot, protectedGlobs, allowGlobs)
-      if (!verdict.protected) continue
-      if (result.size >= MAX_PROTECTED_SNAPSHOT_FILES) {
-        truncated = true
-        return { entries: result, truncated }
+      if (truncated) break
+    }
+    currentLevelDirs = nextLevelDirs
+  }
+
+  let totalBufferedBytes = 0
+  const snapshotted = await mapWithConcurrency(
+    candidates,
+    SNAPSHOT_IO_CONCURRENCY,
+    async (candidate): Promise<{ readonly relPosix: string; readonly entry: ProtectedFileSnapshotEntry } | undefined> => {
+      lstatCount += 1
+      const stats = await safeLstat(candidate.absPath)
+      if (stats === undefined || stats.isSymbolicLink() || !stats.isFile()) return undefined
+      const prev = !captureBytes ? previousEntries?.get(candidate.relPosix) : undefined
+      if (
+        prev !== undefined
+        && stats.mtimeMs === prev.mtimeMs
+        && stats.ctimeMs === prev.ctimeMs
+        && stats.size === prev.size
+      ) {
+        mtimeCacheHits += 1
+        return {
+          relPosix: candidate.relPosix,
+          entry: {
+            absPath: candidate.absPath,
+            bytes: undefined,
+            sha256: prev.sha256,
+            mtimeMs: stats.mtimeMs,
+            ctimeMs: stats.ctimeMs,
+            size: stats.size,
+          },
+        }
       }
       try {
         if (captureBytes && stats.size <= MAX_SNAPSHOT_FILE_BYTES && totalBufferedBytes + stats.size <= MAX_SNAPSHOT_TOTAL_BYTES) {
-          const bytes = await readFile(fullPath)
-          totalBufferedBytes += bytes.byteLength
-          result.set(relPosix, { absPath: fullPath, bytes, sha256: sha256Buffer(bytes) })
-        } else {
-          const sha256 = await sha256File(fullPath)
-          result.set(relPosix, { absPath: fullPath, bytes: undefined, sha256 })
+          totalBufferedBytes += stats.size
+          hashedFiles += 1
+          const bytes = await readFile(candidate.absPath)
+          return {
+            relPosix: candidate.relPosix,
+            entry: {
+              absPath: candidate.absPath,
+              bytes,
+              sha256: sha256Buffer(bytes),
+              mtimeMs: stats.mtimeMs,
+              ctimeMs: stats.ctimeMs,
+              size: stats.size,
+            },
+          }
+        }
+        hashedFiles += 1
+        const sha256 = await sha256File(candidate.absPath)
+        return {
+          relPosix: candidate.relPosix,
+          entry: {
+            absPath: candidate.absPath,
+            bytes: undefined,
+            sha256,
+            mtimeMs: stats.mtimeMs,
+            ctimeMs: stats.ctimeMs,
+            size: stats.size,
+          },
         }
       } catch {
-        continue
+        return undefined
       }
-    }
+    },
+  )
+
+  for (const item of snapshotted) {
+    if (item !== undefined) result.set(item.relPosix, item.entry)
   }
+  lastSnapshotDiagnostics = { dirsVisited, lstatCount, hashedFiles, mtimeCacheHits }
   return { entries: result, truncated }
 }
 
@@ -407,7 +590,7 @@ async function verifyAndRestoreProtectedFiles(
   allowGlobs: readonly string[],
   before: ProtectedSnapshotResult,
 ): Promise<ProtectedVerificationResult> {
-  const after = await snapshotProtectedFiles(workspaceRoot, protectedGlobs, allowGlobs, false)
+  const after = await snapshotProtectedFiles(workspaceRoot, protectedGlobs, allowGlobs, false, before.entries)
   const tampered: string[] = []
   let hasUnbufferedTamper = false
 

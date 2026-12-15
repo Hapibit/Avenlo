@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import { brandString, type Branded } from '@deepseek-ai/dsh-brand'
 import { installModelSelection, type ModelSelectionRef } from '@deepseek-ai/dsh-agent'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import {
@@ -27,6 +28,7 @@ import { agentPresetProjectionDefinition } from '../../../preset/agent-preset-re
 import * as JsonlSessionPersistence from '../../../session/session-persistence-jsonl/src/index.ts'
 import adaptiveRouting, {
   classifyStepComplexity,
+  isGuiAutomationToolName,
   resolveEffortForTier,
 } from '../src/adaptive-routing.ts'
 
@@ -876,7 +878,7 @@ describe('Adaptive reasoning-effort routing', () => {
 
     // Activate /plan -> even a short prompt elevates to 'xhigh' while keeping provider/model invariant.
     agent.session.append('command/run', {
-      commandId: 'cmd-plan-enter' as never,
+      commandId: brandString<Branded<'CommandId'>>('cmd-plan-enter'),
       name: 'plan',
       args: '',
       source: { kind: 'user' },
@@ -889,7 +891,7 @@ describe('Adaptive reasoning-effort routing', () => {
 
     // Leave /plan via /plan off -> short chat returns to 'low'.
     agent.session.append('command/run', {
-      commandId: 'cmd-plan-exit' as never,
+      commandId: brandString<Branded<'CommandId'>>('cmd-plan-exit'),
       name: 'plan',
       args: 'off',
       source: { kind: 'user' },
@@ -1799,5 +1801,285 @@ describe('Adaptive reasoning-effort routing', () => {
       distinctWriteTargets: 0,
       agentPreset: 'standard',
     }).tier).toBe('light')
+  })
+
+  it('exempts 8+ healthy GUI automation steps from heavy/max escalation while escalating on 2+ consecutive GUI errors', async () => {
+    expect(isGuiAutomationToolName('avenlo_observe_screen')).toBe(true)
+    expect(isGuiAutomationToolName('avenlo_observe_windows')).toBe(true)
+    expect(isGuiAutomationToolName('avenlo_observe_act')).toBe(true)
+    expect(isGuiAutomationToolName('browser_click')).toBe(true)
+    expect(isGuiAutomationToolName('cua_type')).toBe(true)
+    expect(isGuiAutomationToolName('bash')).toBe(false)
+    expect(isGuiAutomationToolName('edit')).toBe(false)
+
+    const guiTools10 = [
+      'avenlo_observe_windows',
+      'avenlo_observe_screen',
+      'avenlo_observe_act',
+      'browser_navigate',
+      'browser_click',
+      'cua_click',
+      'avenlo_observe_screen',
+      'avenlo_observe_act',
+      'browser_click',
+      'avenlo_observe_screen',
+    ]
+
+    for (const agentPreset of ['standard', 'minimal', 'super-agent', 'ptc', 'cordis'] as const) {
+      const healthyResult = classifyStepComplexity({
+        userText: '帮我打开桌面窗口并点击导出按钮',
+        step: 11,
+        turnToolNames: guiTools10,
+        turnErrorCount: 0,
+        lastStepToolNames: ['avenlo_observe_screen'],
+        lastStepHadError: false,
+        distinctWriteTargets: 0,
+        agentPreset,
+      })
+      expect(healthyResult.tier).not.toBe('heavy')
+      expect(healthyResult.escalateToMax).toBe(false)
+      expect(healthyResult.reason).not.toBe('deep-multi-step')
+    }
+
+    // Explicit escalation (deep architecture prompt or 2+ consecutive GUI errors) still escalates to heavy + max.
+    const twoConsecutiveGuiErrs = classifyStepComplexity({
+      userText: '帮我点击保存按钮',
+      step: 4,
+      turnToolNames: ['avenlo_observe_screen', 'avenlo_observe_act', 'avenlo_observe_act'],
+      turnErrorCount: 2,
+      lastStepToolNames: ['avenlo_observe_act'],
+      lastStepHadError: true,
+      distinctWriteTargets: 0,
+      consecutiveGuiErrors: 2,
+    })
+    expect(twoConsecutiveGuiErrs.tier).toBe('heavy')
+    expect(twoConsecutiveGuiErrs.escalateToMax).toBe(true)
+
+    const explicitGuiEscalation = classifyStepComplexity({
+      userText: '帮我点击保存按钮',
+      step: 9,
+      turnToolNames: guiTools10.slice(0, 8),
+      turnErrorCount: 0,
+      lastStepToolNames: ['avenlo_observe_act'],
+      lastStepHadError: false,
+      distinctWriteTargets: 0,
+      guiEscalated: true,
+    })
+    expect(explicitGuiEscalation.tier).toBe('heavy')
+    expect(explicitGuiEscalation.escalateToMax).toBe(true)
+
+    // End-to-end Cordis AgentLoop check: 10 healthy GUI steps stay off heavy/max ('high' baseline, never 'xhigh'/'max').
+    const ctx = new Context()
+    cleanups.push(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx, {
+      systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false },
+    })
+    installModelSelectionProjection(ctx)
+    const adapter = new MultiModelRoutingAdapter()
+    ctx.llm.registerAdapter(['deepseek'], adapter)
+    for (const toolName of ['avenlo_observe_windows', 'avenlo_observe_screen', 'avenlo_observe_act', 'browser_click', 'cua_click']) {
+      ctx.tools.register(defineContentToolFixture({
+        name: toolName,
+        description: `GUI tool ${toolName}`,
+        parameters: {},
+        async execute() { return [{ type: 'text', text: 'ok' }] },
+      }))
+    }
+    const loop = await mountAgentLoopTestHarness(ctx)
+    await ctx.plugin(adaptiveRouting)
+
+    const agent = await loop.create(SessionId('adaptive-gui-10steps'), {
+      provider: 'deepseek',
+      model: 'deepseek-flash',
+    })
+    let callIdx = 0
+    const scriptTools = [
+      'avenlo_observe_windows',
+      'avenlo_observe_screen',
+      'avenlo_observe_act',
+      'browser_click',
+      'cua_click',
+      'avenlo_observe_screen',
+      'avenlo_observe_act',
+      'browser_click',
+      'cua_click',
+      'avenlo_observe_screen',
+    ]
+    adapter.onRequest = () => {
+      const nextTool = scriptTools[callIdx]
+      callIdx += 1
+      if (nextTool !== undefined) {
+        return { kind: 'tool', name: nextTool, arguments: {} }
+      }
+      return { kind: 'text', text: 'completed' }
+    }
+
+    agent.followup(userMessage('帮我操作桌面软件并点一下导出'))
+    await agent.whenIdle()
+    expect(adapter.requests).toHaveLength(11)
+    for (let i = 1; i < adapter.requests.length; i += 1) {
+      expect(adapter.requests[i]!.reasoningEffort).toBe('low')
+    }
+
+    // Routine GUI continuation stays 'light' (reasoningEffort='low') even when userText contains
+    // engineering keywords ('优化' / '修改' / '报错'), while consecutiveGuiErrors >= 1 and avenlo_observe_ptc escalate to 'heavy'.
+    expect(isGuiAutomationToolName('avenlo_observe_ptc')).toBe(false)
+    for (const keywordPrompt of ['帮我点一下优化按钮', '在窗口里修改一下配置', '截图看看弹窗里的报错提示']) {
+      const guiCont = classifyStepComplexity({
+        userText: keywordPrompt,
+        step: 3,
+        turnToolNames: ['avenlo_observe_windows', 'avenlo_observe_screen'],
+        turnErrorCount: 0,
+        lastStepToolNames: ['avenlo_observe_screen'],
+        lastStepHadError: false,
+        distinctWriteTargets: 0,
+      })
+      expect(guiCont).toEqual({
+        tier: 'light',
+        escalateToMax: false,
+        reason: 'routine-gui-continuation',
+      })
+    }
+
+    const ptcEscalation = classifyStepComplexity({
+      userText: '批量填表并校验',
+      step: 2,
+      turnToolNames: ['avenlo_observe_ptc'],
+      turnErrorCount: 0,
+      lastStepToolNames: ['avenlo_observe_ptc'],
+      lastStepHadError: false,
+      distinctWriteTargets: 0,
+    })
+    expect(ptcEscalation).toMatchObject({
+      tier: 'heavy',
+      reason: 'heavy-orchestration-synthesis',
+    })
+
+    // Single GUI error (consecutiveGuiErrors >= 1) escalates immediately to heavy ('xhigh'),
+    // and 2nd consecutive GUI error escalates to 'max' (or 'xhigh' on 4-level fallback).
+    let failGui = false
+    const ctxErr = new Context()
+    cleanups.push(() => ctxErr.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctxErr, {
+      systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false },
+    })
+    installModelSelectionProjection(ctxErr)
+    const errAdapter = new MultiModelRoutingAdapter()
+    ctxErr.llm.registerAdapter(['deepseek'], errAdapter)
+    ctxErr.tools.register(defineContentToolFixture({
+      name: 'avenlo_observe_act',
+      description: 'GUI act',
+      parameters: {},
+      async execute() {
+        if (failGui) throw new Error('element not found')
+        return [{ type: 'text', text: 'ok' }]
+      },
+    }))
+    ctxErr.tools.register(defineContentToolFixture({
+      name: 'avenlo_observe_ptc',
+      description: 'GUI PTC',
+      parameters: {},
+      async execute() { return [{ type: 'text', text: 'ptc ok' }] },
+    }))
+    const loopErr = await mountAgentLoopTestHarness(ctxErr)
+    await ctxErr.plugin(adaptiveRouting)
+
+    const errAgent = await loopErr.create(SessionId('adaptive-gui-err-and-light'), {
+      provider: 'deepseek',
+      model: 'deepseek-flash',
+    })
+    let stepIdx = 0
+    errAdapter.onRequest = () => {
+      stepIdx += 1
+      if (stepIdx === 1) {
+        failGui = false
+        return { kind: 'tool', name: 'avenlo_observe_act', arguments: {} }
+      }
+      if (stepIdx === 2) {
+        failGui = true
+        return { kind: 'tool', name: 'avenlo_observe_act', arguments: {} }
+      }
+      if (stepIdx === 3) {
+        failGui = true
+        return { kind: 'tool', name: 'avenlo_observe_act', arguments: {} }
+      }
+      if (stepIdx === 4) {
+        failGui = false
+        return { kind: 'tool', name: 'avenlo_observe_ptc', arguments: {} }
+      }
+      return { kind: 'text', text: 'done' }
+    }
+
+    // Prompt has '修改' & '优化', yet step 2 (after healthy GUI step 1) MUST drop to 'low' ('light' tier),
+    // step 3 (after 1st GUI error: consecutiveGuiErrors=1) MUST jump immediately to 'xhigh' ('heavy'),
+    // and step 4 (after 2nd consecutive GUI error) MUST escalate to 'max'!
+    errAgent.followup(userMessage('在设置窗口里修改并优化一下参数'))
+    await errAgent.whenIdle()
+    expect(errAdapter.requests).toHaveLength(5)
+    expect(errAdapter.requests[1]?.reasoningEffort).toBe('low')
+    expect(errAdapter.requests[2]?.reasoningEffort).toBe('xhigh')
+    expect(errAdapter.requests[3]?.reasoningEffort).toBe('max')
+    expect(errAdapter.requests[4]?.reasoningEffort).toBe('max')
+
+    // Verify a healthy GUI step resets consecutiveGuiErrors to 0 inside AgentLoop:
+    // on a fresh user turn after Turn 1's errors, step 1 fails once -> step 2 succeeds (resets consecutiveGuiErrors=0),
+    // so step 3 fails again (consecutiveGuiErrors=1 -> 'xhigh') and a healthy followup resets cleanly to 'low'!
+    let recoveryStep = 0
+    const ctxRec = new Context()
+    cleanups.push(() => ctxRec.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctxRec, {
+      systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false },
+    })
+    installModelSelectionProjection(ctxRec)
+    const recAdapter = new MultiModelRoutingAdapter()
+    ctxRec.llm.registerAdapter(['deepseek'], recAdapter)
+    let failRec = false
+    ctxRec.tools.register(defineContentToolFixture({
+      name: 'avenlo_observe_act',
+      description: 'GUI act',
+      parameters: {},
+      async execute() {
+        if (failRec) throw new Error('transient miss')
+        return [{ type: 'text', text: 'ok' }]
+      },
+    }))
+    const loopRec = await mountAgentLoopTestHarness(ctxRec)
+    await ctxRec.plugin(adaptiveRouting)
+    const recAgent = await loopRec.create(SessionId('adaptive-gui-reset-err'), {
+      provider: 'deepseek',
+      model: 'deepseek-flash',
+    })
+    recAdapter.onRequest = () => {
+      recoveryStep += 1
+      if (recoveryStep === 1) {
+        failRec = true
+        return { kind: 'tool', name: 'avenlo_observe_act', arguments: {} }
+      }
+      if (recoveryStep === 2) {
+        failRec = false
+        return { kind: 'tool', name: 'avenlo_observe_act', arguments: {} }
+      }
+      if (recoveryStep === 3) {
+        failRec = true
+        return { kind: 'tool', name: 'avenlo_observe_act', arguments: {} }
+      }
+      return { kind: 'text', text: 'recovered' }
+    }
+    recAgent.followup(userMessage('点击刷新按钮'))
+    await recAgent.whenIdle()
+    expect(recAdapter.requests).toHaveLength(4)
+    expect(recAdapter.requests[1]?.reasoningEffort).toBe('xhigh') // 1st GUI error -> heavy ('xhigh')
+    expect(recAdapter.requests[2]?.reasoningEffort).toBe('high') // healthy GUI step -> tier 'medium' (baseline 'high' on deepseek-flash) & consecutiveGuiErrors=0!
+    // Next turn has turnErrorCount=0 & healthy followup -> returns to 'low'.
+    recAdapter.onRequest = () => {
+      if (recAdapter.requests.length === 5) {
+        failRec = false
+        return { kind: 'tool', name: 'avenlo_observe_act', arguments: {} }
+      }
+      return { kind: 'text', text: 'turn 2 ok' }
+    }
+    recAgent.followup(userMessage('继续点击完成'))
+    await recAgent.whenIdle()
+    expect(recAdapter.requests[5]?.reasoningEffort).toBe('low')
   })
 })

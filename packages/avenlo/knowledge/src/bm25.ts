@@ -118,6 +118,15 @@ const BILINGUAL_ENGINEERING_SYNONYMS: readonly CompiledBilingualSynonymEntry[] =
 }))
 
 const EXACT_INTENT_MEASUREMENT_PATTERN = /(?<![a-z0-9_.])\d+(?:\.\d+)?\s*(?:ms|kb|mb|gb|tb|kib|mib|gib|hz|khz|mhz|ghz|rps|px|%)\b/iu
+const FULLWIDTH_OR_COMPAT_RE = /[\uFF00-\uFFEF\u3000\u00A0\u2000-\u206F]/u
+const HAS_ASCII_LETTER_RE = /[A-Za-z]/u
+const HAS_HAN_CHAR_RE = /[\u4E00-\u9FFF]/u
+const HAS_DIGIT_RE = /\d/u
+const HAS_EN_CLAUSE_KEYWORD_RE = /(?:article|clause|section|chapter)/iu
+
+function fastNfkc(text: string): string {
+  return FULLWIDTH_OR_COMPAT_RE.test(text) ? text.normalize('NFKC') : text
+}
 
 /**
  * Extract compound technical identifiers (`err-504`, `v2.4.1-rc3`, `tsconfig.client.json`, `3.2.1`)
@@ -127,33 +136,39 @@ const EXACT_INTENT_MEASUREMENT_PATTERN = /(?<![a-z0-9_.])\d+(?:\.\d+)?\s*(?:ms|k
  */
 export function extractCompoundIdentifiers(normalizedText: string): string[] {
   const out: string[] = []
-  COMPOUND_ID_PATTERN.lastIndex = 0
-  for (const match of normalizedText.matchAll(COMPOUND_ID_PATTERN)) {
-    const raw = match[0].toLowerCase()
-    if (raw.length >= 3 && raw.length <= MAX_COMPOUND_LENGTH) {
-      out.push(raw)
-    }
-  }
-  CN_CLAUSE_PATTERN.lastIndex = 0
-  for (const match of normalizedText.matchAll(CN_CLAUSE_PATTERN)) {
-    const compact = match[0].replace(/\s+/gu, '')
-    if (compact.length >= 3 && compact.length <= MAX_COMPOUND_LENGTH) {
-      out.push(compact)
-    }
-    CN_CLAUSE_SINGLE_PATTERN.lastIndex = 0
-    const singles = [...match[0].matchAll(CN_CLAUSE_SINGLE_PATTERN)].map(m => m[0].replace(/\s+/gu, ''))
-    if (singles.length > 1) {
-      for (const single of singles) {
-        if (single.length >= 3) out.push(single)
+  if (normalizedText.includes('.') || normalizedText.includes('-') || normalizedText.includes('/')) {
+    COMPOUND_ID_PATTERN.lastIndex = 0
+    for (const match of normalizedText.matchAll(COMPOUND_ID_PATTERN)) {
+      const raw = match[0].toLowerCase()
+      if (raw.length >= 3 && raw.length <= MAX_COMPOUND_LENGTH) {
+        out.push(raw)
       }
     }
   }
-  EN_CLAUSE_PATTERN.lastIndex = 0
-  for (const match of normalizedText.matchAll(EN_CLAUSE_PATTERN)) {
-    const kind = match[1]?.toLowerCase()
-    const num = match[2]
-    if (kind !== undefined && num !== undefined) {
-      out.push(`${kind}:${num}`)
+  if (normalizedText.includes('第')) {
+    CN_CLAUSE_PATTERN.lastIndex = 0
+    for (const match of normalizedText.matchAll(CN_CLAUSE_PATTERN)) {
+      const compact = match[0].replace(/\s+/gu, '')
+      if (compact.length >= 3 && compact.length <= MAX_COMPOUND_LENGTH) {
+        out.push(compact)
+      }
+      CN_CLAUSE_SINGLE_PATTERN.lastIndex = 0
+      const singles = [...match[0].matchAll(CN_CLAUSE_SINGLE_PATTERN)].map(m => m[0].replace(/\s+/gu, ''))
+      if (singles.length > 1) {
+        for (const single of singles) {
+          if (single.length >= 3) out.push(single)
+        }
+      }
+    }
+  }
+  if (HAS_DIGIT_RE.test(normalizedText) && HAS_EN_CLAUSE_KEYWORD_RE.test(normalizedText)) {
+    EN_CLAUSE_PATTERN.lastIndex = 0
+    for (const match of normalizedText.matchAll(EN_CLAUSE_PATTERN)) {
+      const kind = match[1]?.toLowerCase()
+      const num = match[2]
+      if (kind !== undefined && num !== undefined) {
+        out.push(`${kind}:${num}`)
+      }
     }
   }
   return out
@@ -165,7 +180,42 @@ export function extractCompoundIdentifiers(normalizedText: string): string[] {
  * @returns `true` when TOC/outline terms are explicitly requested.
  */
 export function isTocQuery(query: string): boolean {
-  return TOC_QUERY_PATTERN.test(query.normalize('NFKC'))
+  return TOC_QUERY_PATTERN.test(fastNfkc(query))
+}
+
+/**
+ * Detect whether all `orderedTerms` appear in sequence within `maxSpan` characters in `lowerText`.
+ * @param lowerText - NFKC-normalized lowercase text.
+ * @param orderedTerms - Ordered query concepts or sub-terms.
+ * @param maxSpan - Maximum total character window from first to last term (defaults to `160`).
+ * @returns `true` when at least two ordered terms co-occur tightly in order.
+ */
+export function hasOrderedProximity(
+  lowerText: string,
+  orderedTerms: readonly string[],
+  maxSpan = 160,
+): boolean {
+  if (orderedTerms.length < 2) return false
+  const first = orderedTerms[0]
+  if (first === undefined) return false
+  let start = lowerText.indexOf(first)
+  while (start >= 0) {
+    let cursor = start + first.length
+    let ok = true
+    for (let i = 1; i < orderedTerms.length; i += 1) {
+      const term = orderedTerms[i]
+      if (term === undefined) continue
+      const next = lowerText.indexOf(term, cursor)
+      if (next < 0 || next - start > maxSpan) {
+        ok = false
+        break
+      }
+      cursor = next + term.length
+    }
+    if (ok) return true
+    start = lowerText.indexOf(first, start + 1)
+  }
+  return false
 }
 
 /**
@@ -176,6 +226,9 @@ export function isTocQuery(query: string): boolean {
  */
 export function isStructuralTocChunk(section: string | null | undefined, body: string): boolean {
   const hasSectionToc = typeof section === 'string' && TOC_TITLE_LINE_PATTERN.test(section.trim())
+  if (!hasSectionToc && !HAS_DIGIT_RE.test(body)) {
+    return false
+  }
   const lines = body.split('\n')
   let nonEmpty = 0
   let hasTocTitle = hasSectionToc
@@ -238,7 +291,7 @@ export function isStructuralTocChunk(section: string | null | undefined, body: s
  * @returns `true` when exact lexical matching should be prioritized.
  */
 export function detectExactQueryIntent(query: string): boolean {
-  const normalized = query.normalize('NFKC').trim()
+  const normalized = fastNfkc(query).trim()
   if (normalized.length === 0) return false
   if (EXACT_INTENT_QUOTED_PATTERN.test(normalized)) return true
   if (extractCompoundIdentifiers(normalized).length > 0) return true
@@ -255,8 +308,11 @@ export function detectExactQueryIntent(query: string): boolean {
  * @returns Unique cross-lingual expansion phrases not already verbatim in `query`.
  */
 export function expandBilingualEngineeringSynonyms(query: string): string[] {
-  const normalized = query.normalize('NFKC')
+  const normalized = fastNfkc(query)
   const lower = normalized.toLowerCase()
+  const hasCjk = HAS_HAN_CHAR_RE.test(normalized)
+  const hasAscii = HAS_ASCII_LETTER_RE.test(lower)
+  if (!hasCjk && !hasAscii) return []
   const expansions: string[] = []
   const seen = new Set<string>()
 
@@ -269,8 +325,8 @@ export function expandBilingualEngineeringSynonyms(query: string): string[] {
   }
 
   for (const entry of BILINGUAL_ENGINEERING_SYNONYMS) {
-    const matchedZh = entry.zh.some(term => normalized.includes(term))
-    const matchedEn = entry.enPatterns.some(pattern => pattern.test(lower))
+    const matchedZh = hasCjk && entry.zh.some(term => normalized.includes(term))
+    const matchedEn = hasAscii && entry.enPatterns.some(pattern => pattern.test(lower))
     if (matchedZh) {
       for (const enTerm of entry.en) addExpansion(enTerm)
     }
@@ -289,8 +345,10 @@ export function expandBilingualEngineeringSynonyms(query: string): string[] {
  * @returns Array of concept variant lists (all lowercase).
  */
 export function buildBilingualQueryConcepts(query: string): readonly (readonly string[])[] {
-  const normalized = query.normalize('NFKC')
+  const normalized = fastNfkc(query)
   const lower = normalized.toLowerCase()
+  const hasCjk = HAS_HAN_CHAR_RE.test(normalized)
+  const hasAscii = HAS_ASCII_LETTER_RE.test(lower)
   const concepts: string[][] = []
   const seenPrimary = new Set<string>()
 
@@ -312,8 +370,8 @@ export function buildBilingualQueryConcepts(query: string): readonly (readonly s
 
   const matchedSynEntries: CompiledBilingualSynonymEntry[] = []
   for (const entry of BILINGUAL_ENGINEERING_SYNONYMS) {
-    const matchedZh = entry.zh.some(term => normalized.includes(term))
-    const matchedEn = entry.enPatterns.some(pattern => pattern.test(lower))
+    const matchedZh = hasCjk && entry.zh.some(term => normalized.includes(term))
+    const matchedEn = hasAscii && entry.enPatterns.some(pattern => pattern.test(lower))
     if (matchedZh || matchedEn) {
       matchedSynEntries.push(entry)
       const allForms = [...entry.zh, ...entry.en]

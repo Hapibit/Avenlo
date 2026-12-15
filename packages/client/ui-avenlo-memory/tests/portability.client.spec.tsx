@@ -298,7 +298,7 @@ describe('MemoryEntry Markdown backup export button', () => {
   it('disables the export backup button when there are 0 active memories', () => {
     const view = makeMemoryPageView([])
     render(<MemoryEntry {...makeMemoryEntryProps(view)} />)
-    expect(screen.getByRole('button', { name: zh.memoryExportAction })).toHaveProperty('disabled', true)
+    expect(screen.getByRole('button', { name: zh.memoryExportMenu })).toHaveProperty('disabled', true)
   })
 
   it('downloads domain-grouped Markdown backup when active memories exist', async () => {
@@ -358,10 +358,12 @@ describe('MemoryEntry Markdown backup export button', () => {
     const view = makeMemoryPageView(records)
     render(<MemoryEntry {...makeMemoryEntryProps(view)} />)
 
-    const button = screen.getByRole('button', { name: zh.memoryExportAction })
+    const button = screen.getByRole('button', { name: zh.memoryExportMenu })
     expect(button).toHaveProperty('disabled', false)
 
     fireEvent.click(button)
+    expect(clickSpy).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('menuitem', { name: zh.memoryExportAction }))
     expect(clickSpy).toHaveBeenCalledTimes(1)
     expect(screen.getByRole('status').textContent).toContain(zh.memoryExported)
 
@@ -529,7 +531,8 @@ describe('MemoryEntry structured JSON backup export & safe draft import UI', () 
   it('disables Export JSON when 0 active memories while keeping Import Backup enabled', () => {
     const view = makeMemoryPageView([])
     render(<MemoryEntry {...makeMemoryEntryProps(view)} />)
-    expect(screen.getByRole('button', { name: zh.memoryExportJsonAction })).toHaveProperty('disabled', true)
+    expect(screen.getByRole('button', { name: zh.memoryExportMenu })).toHaveProperty('disabled', true)
+    expect(screen.queryByRole('button', { name: zh.memoryExportJsonAction })).toBeNull()
     expect(screen.getByRole('button', { name: zh.memoryImportAction })).toHaveProperty('disabled', false)
   })
 
@@ -553,7 +556,8 @@ describe('MemoryEntry structured JSON backup export & safe draft import UI', () 
       ])
       render(<MemoryEntry {...makeMemoryEntryProps(view)} />)
 
-      fireEvent.click(screen.getByRole('button', { name: zh.memoryExportJsonAction }))
+      fireEvent.click(screen.getByRole('button', { name: zh.memoryExportMenu }))
+      fireEvent.click(screen.getByRole('menuitem', { name: zh.memoryExportJsonAction }))
       expect(clickSpy).toHaveBeenCalledTimes(1)
       expect(capturedDownload).toMatch(/^avenlo-memories-\d{4}-\d{2}-\d{2}\.json$/u)
       expect(screen.getByRole('status').textContent).toContain(zh.memoryJsonExported)

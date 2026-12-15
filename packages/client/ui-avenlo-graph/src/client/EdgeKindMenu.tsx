@@ -4,11 +4,11 @@
  * dismissed on Escape or an outside press. Picking a row closes the menu first,
  * then reports the chosen relationship; the owner updates the edge data.
  */
-import { MenuSurface } from '@deepseek-ai/dsh-client-ui-primitives'
+import { isImeComposing, MenuSurface } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useEffect, useRef, type ReactNode } from 'react'
 import type * as React from 'react'
 import { createPortal } from 'react-dom'
-import { isImeComposing, moveMenuFocus } from './graph-tab-helpers.ts'
+import { moveMenuFocus } from './graph-tab-helpers.ts'
 import { EDGE_KINDS, type EdgeKind } from './graph.ts'
 import css from './EdgeKindMenu.module.css'
 

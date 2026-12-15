@@ -243,6 +243,8 @@ describe('store-overview: validation, RRF fusion & cross-workspace ranking', () 
     const past = new Date(BASE_NOW - 1000).toISOString()
     const near = new Date(BASE_NOW + 5000).toISOString()
     const far = new Date(BASE_NOW + 50_000).toISOString()
+    const soonerValidFrom = new Date(BASE_NOW + 2000).toISOString()
+    const soonerValidTo = new Date(BASE_NOW + 1500).toISOString()
     const doc = makeDoc({
       records: [
         makeRecord({ id: mid('e-past'), expiresAt: past }),
@@ -252,6 +254,20 @@ describe('store-overview: validation, RRF fusion & cross-workspace ranking', () 
       ],
     })
     expect(computeMinExpiresAt(doc, BASE_NOW)).toBe(Date.parse(near))
+    const biTemporalDoc = makeDoc({
+      records: [
+        makeRecord({ id: mid('bt-past'), validFrom: past, validTo: past }),
+        makeRecord({ id: mid('bt-deleted'), status: 'deleted', validFrom: soonerValidTo }),
+        makeRecord({ id: mid('bt-from'), validFrom: soonerValidFrom }),
+        makeRecord({ id: mid('bt-to'), validTo: soonerValidTo }),
+        makeRecord({ id: mid('bt-exp'), expiresAt: near }),
+      ],
+    })
+    expect(computeMinExpiresAt(biTemporalDoc, BASE_NOW)).toBe(Date.parse(soonerValidTo))
+    const validFromOnlyDoc = makeDoc({
+      records: [makeRecord({ id: mid('bt-from-only'), validFrom: soonerValidFrom })],
+    })
+    expect(computeMinExpiresAt(validFromOnlyDoc, BASE_NOW)).toBe(Date.parse(soonerValidFrom))
     expect(buildEmbeddingOverviewFields({ mode: 'lexical' }, 'lexical')).toEqual({
       recallMode: 'keyword',
       embeddingMode: 'lexical',

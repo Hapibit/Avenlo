@@ -671,11 +671,37 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     overlayCancelled = true
     try { window.webContents.send(PET_IPC.message, { type: 'overlay-cancel' } satisfies PetDesktopMessage) } catch { /* 窗口正在关闭。 */ }
   }
+  let cachedViewport: Rectangle | undefined
+  let inputSyncRevision = 0
+  let lastSyncedInputRevision = -1
+  let lastPolledCursorX = Number.NaN
+  let lastPolledCursorY = Number.NaN
+  let lastPolledInMagnetZone = false
+  const invalidateViewport = (): void => {
+    cachedViewport = undefined
+    inputSyncRevision += 1
+  }
+  const readCachedViewport = (): Rectangle => {
+    if (cachedViewport === undefined) {
+      cachedViewport = window.getContentBounds()
+    }
+    return cachedViewport
+  }
   // 真实光标兜底既用于移动后恢复身体命中，也用于外拖磁吸接收 drop 与浮层外的透明区域穿透。
   const syncInput = (): void => {
     if (!alive()) return
     const cursor = screen.getCursorScreenPoint()
-    const viewport = window.getContentBounds()
+    if (
+      cursor.x === lastPolledCursorX
+      && cursor.y === lastPolledCursorY
+      && lastSyncedInputRevision === inputSyncRevision
+      && !inputState.menuOpen
+      && externalDragStartedAt === undefined
+      && !lastPolledInMagnetZone
+    ) {
+      return
+    }
+    const viewport = readCachedViewport()
     const localX = cursor.x - viewport.x
     const localY = cursor.y - viewport.y
     const hasRegions = inputState.body !== undefined || inputState.rects !== undefined
@@ -697,8 +723,12 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
         && cursor.x < bounds.x + bounds.width * BODY_RIGHT + EXTERNAL_DRAG_MAGNET_MARGIN
         && cursor.y >= bounds.y + bounds.height * BODY_TOP - EXTERNAL_DRAG_MAGNET_MARGIN
         && cursor.y < bounds.y + bounds.height * BODY_BOTTOM + EXTERNAL_DRAG_MAGNET_MARGIN
-    const buttonDown = !inputState.dragging && isExternalDragButtonDown()
-    if (!buttonDown || !inMagnetZone) {
+    const buttonDown = inMagnetZone && !inputState.dragging && isExternalDragButtonDown()
+    lastPolledCursorX = cursor.x
+    lastPolledCursorY = cursor.y
+    lastSyncedInputRevision = inputSyncRevision
+    lastPolledInMagnetZone = inMagnetZone
+    if (!buttonDown) {
       externalDragStartedAt = undefined
       externalDragTimedOut = false
     } else if (!baseAccepts && !externalDragTimedOut) {
@@ -766,6 +796,10 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
   const onBlur = (): void => { cancelOverlay() }
   const preventNavigation = (event: { preventDefault(): void }): void => { event.preventDefault() }
   const petContents = window.webContents
+  const onShow = (): void => {
+    invalidateViewport()
+    syncPointerSchedule()
+  }
   const cleanup = (): void => {
     if (disposed) return
     disposed = true
@@ -775,8 +809,10 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     if (!window.isDestroyed()) {
       try {
         window.removeListener('ready-to-show', onReady)
-        window.removeListener('show', syncPointerSchedule)
+        window.removeListener('show', onShow)
         window.removeListener('hide', syncPointerSchedule)
+        window.removeListener('move', invalidateViewport)
+        window.removeListener('resize', invalidateViewport)
         window.removeListener('blur', onBlur)
         window.removeListener('closed', cleanup)
       } catch { /* Window already destroyed. */ }
@@ -790,8 +826,10 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     }
   }
   window.once('ready-to-show', onReady)
-  window.on('show', syncPointerSchedule)
+  window.on('show', onShow)
   window.on('hide', syncPointerSchedule)
+  window.on('move', invalidateViewport)
+  window.on('resize', invalidateViewport)
   window.on('blur', onBlur)
   window.once('closed', cleanup)
   petContents.on('will-navigate', preventNavigation)
@@ -826,6 +864,7 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
       }
     }
     bounds = effective
+    invalidateViewport()
     syncPointerSchedule()
     syncInput()
     return true
@@ -931,6 +970,7 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
       const wasOverlay = inputState.menuOpen
       const openedEditor = state.panelOpen === true && inputState.panelOpen !== true
       inputState = { ...state }
+      inputSyncRevision += 1
       if (state.menuOpen !== wasOverlay) { overlayOutsideSince = undefined; overlayCancelled = false }
       const needsFocus = state.menuOpen || state.panelOpen === true
       if (needsFocus !== focusable) {

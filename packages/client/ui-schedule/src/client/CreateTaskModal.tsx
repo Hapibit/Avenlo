@@ -89,6 +89,9 @@ export function CreateTaskModal({
   const [submitting, setSubmitting] = useState(false)
   const [errorKey, setErrorKey] = useState<TaskManagerKey | null>(null)
   const mounted = useRef(true)
+  const wasOpen = useRef(false)
+  const latestWorkspaces = useRef(workspaces)
+  latestWorkspaces.current = workspaces
 
   useEffect(() => {
     mounted.current = true
@@ -96,17 +99,19 @@ export function CreateTaskModal({
   }, [])
 
   useEffect(() => {
-    if (!open) return
+    const previouslyOpen = wasOpen.current
+    wasOpen.current = open
+    if (!open || previouslyOpen) return
     setTitle('')
     setPrompt('')
     setPreset('daily')
     setTime(DEFAULT_TIME)
     setWeekdays([1])
     setCron(DEFAULT_CRON)
-    setWorkspaceId(workspaces[0]?.workspaceId ?? '')
+    setWorkspaceId(latestWorkspaces.current[0]?.workspaceId ?? '')
     setSubmitting(false)
     setErrorKey(null)
-  }, [open, workspaces])
+  }, [open])
 
   const toggleWeekday = (day: Weekday): void => {
     setWeekdays((current) => {

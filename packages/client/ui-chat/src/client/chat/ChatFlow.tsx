@@ -1,5 +1,5 @@
 /** Ordered Chat rows, local echoes, and running status share the flow slot's parent. */
-import { memo } from 'react'
+import { memo, useMemo } from 'react'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import type { ChatFlowSlotProps } from '../contract/slots.ts'
 import { ChatNodeSeat } from './ChatNodeSeat.tsx'
@@ -24,24 +24,31 @@ export const ChatFlow = memo(function ChatFlow({
       ? location.turn.status === 'open' ? location.turn.start?.time : undefined
       : undefined
   })
-  const seatProps = {
-    nodeStore, useChatNode, useChatNodeBottom, useChatNodeProcess, usePresentation,
+  const rows = useMemo(() => {
+    const seatProps = {
+      nodeStore, useChatNode, useChatNodeBottom, useChatNodeProcess, usePresentation,
+      useStore, actions, renderSlot, t, useGroupAction, deferCollapse,
+      cwd, openFile, inspectCall, forkAt, resendPrompt, editPrompt, loadImage, fileMentions,
+    }
+    return entries.map((entry) => {
+      switch (entry.kind) {
+        case 'node':
+          return <ChatNodeSeat {...seatProps} key={chatRenderKey(entry)} nodeKey={entry.key}
+            {...entry.groupPart === undefined ? {} : { groupPart: entry.groupPart }} />
+        case 'group':
+          return <ChatGroupSeat {...seatProps} key={chatRenderKey(entry)} groupKey={entry.key}
+            useChatGroup={useChatGroup} useGroupHeaderAction={useGroupHeaderAction} />
+        default:
+          return assertNever(entry)
+      }
+    })
+  }, [
+    entries, nodeStore, useChatNode, useChatNodeBottom, useChatNodeProcess, usePresentation,
     useStore, actions, renderSlot, t, useGroupAction, deferCollapse,
     cwd, openFile, inspectCall, forkAt, resendPrompt, editPrompt, loadImage, fileMentions,
-  }
-  const rows = entries.map((entry) => {
-    switch (entry.kind) {
-      case 'node':
-        return <ChatNodeSeat {...seatProps} key={chatRenderKey(entry)} nodeKey={entry.key}
-          {...entry.groupPart === undefined ? {} : { groupPart: entry.groupPart }} />
-      case 'group':
-        return <ChatGroupSeat {...seatProps} key={chatRenderKey(entry)} groupKey={entry.key}
-          useChatGroup={useChatGroup} useGroupHeaderAction={useGroupHeaderAction} />
-      default:
-        return assertNever(entry)
-    }
-  })
-  const pendingRows = pendingInputs.map(item => 'requestId' in item ? (
+    useChatGroup, useGroupHeaderAction,
+  ])
+  const pendingRows = pendingInputs.length === 0 ? [] : pendingInputs.map(item => 'requestId' in item ? (
     <PendingSubmissionBubble key={item.requestId} submission={item}
       loadImage={loadImage} renderFactorySlot={renderFactorySlot} t={t} />
   ) : (
@@ -52,10 +59,14 @@ export const ChatFlow = memo(function ChatFlow({
   const node = tail?.kind === 'node' ? nodeStore.get(tail.key) : undefined
   // An empty opening control follows one local transcript echo, never steering.
   // All rows share this keyed list so inserting the control keeps the echo mounted.
+  let mergedRows = rows
   if (node?.kind === 'turn-process' && node.location.kind === 'turn'
     && node.location.turn.status === 'open' && node.location.turn.turn !== lastInputTurn) {
     const index = pendingInputs.findIndex(item => 'requestId' in item && item.placement === 'transcript')
-    if (index !== -1) rows.splice(rows.length - 1, 0, ...pendingRows.splice(index, 1))
+    if (index !== -1) {
+      mergedRows = rows.slice()
+      mergedRows.splice(mergedRows.length - 1, 0, ...pendingRows.splice(index, 1))
+    }
   }
-  return [...rows, ...pendingRows, ...running ? [<RunningStatus key="running" startTime={runningStartTime} t={t} />] : []]
+  return [...mergedRows, ...pendingRows, ...running ? [<RunningStatus key="running" startTime={runningStartTime} t={t} />] : []]
 })

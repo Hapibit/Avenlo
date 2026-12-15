@@ -4,8 +4,7 @@
  * manifest in `vendor/README.md`, the Python `pyproject.toml` files, the shared
  * Python distribution lock, and the pnpm patch list. npm metadata comes from the installed
  * store, so the tree must be installed. `--check` verifies the committed
- * artifact. Tier policy and ownership live in
- * `.agents/notes/implemented/process/2026-07-30-generated-third-party-notices.md`.
+ * artifact (`THIRD_PARTY_NOTICES.md`).
  */
 
 import { existsSync, globSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'

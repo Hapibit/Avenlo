@@ -22,9 +22,15 @@ import {
 } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, ImageBlock, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
+
+type OffloadTestMessageSource = Parameters<typeof createUserMessage>[0]['source']
+function makeOffloadSource(kind: string): OffloadTestMessageSource {
+  return { kind } as OffloadTestMessageSource
+}
 import * as offload from '../src/index.ts'
 import {
   Config,
+  DEFAULT_PROTECT_RECENT_OBSERVATION_STEPS,
   DEFAULT_PROTECT_RECENT_USER_TURNS,
   offloadAgedImages,
   resolveImageOffloadConfig,
@@ -123,7 +129,7 @@ function appendUserImageTurn(
   turn: number,
   names: readonly string[],
   options: {
-    readonly sourceKind?: string
+    readonly sourceKind?: 'user' | 'avenlo-pet' | 'avenlo-voice'
     readonly toolImageNames?: readonly string[]
   } = {},
 ): void {
@@ -131,7 +137,7 @@ function appendUserImageTurn(
   session.append('turn/start', { turn })
   session.append('user/message', createUserMessage({
     content: [{ type: 'text', text: `turn ${String(turn)}` }, ...names.map(name => image(name))],
-    source: { kind: sourceKind } as never,
+    source: makeOffloadSource(sourceKind),
   }), { surfaceOp: 'append' })
 
   if (options.toolImageNames !== undefined && options.toolImageNames.length > 0) {
@@ -191,22 +197,31 @@ async function createHarness(adapter: ScriptedAdapter, config?: ImageOffloadConf
 }
 
 describe('ImageOffloadConfig validation', () => {
-  it('defaults protectRecentUserTurns to 2 and disables proactive mode when maxRetainedImages is omitted', () => {
+  it('defaults protectRecentUserTurns and protectRecentObservationSteps to 2 and disables proactive mode when maxRetainedImages is omitted', () => {
     expect(DEFAULT_PROTECT_RECENT_USER_TURNS).toBe(2)
+    expect(DEFAULT_PROTECT_RECENT_OBSERVATION_STEPS).toBe(2)
     expect(resolveImageOffloadConfig(undefined)).toBeUndefined()
     expect(resolveImageOffloadConfig({})).toBeUndefined()
     expect(resolveImageOffloadConfig({ protectRecentUserTurns: 3 })).toBeUndefined()
+    expect(resolveImageOffloadConfig({ protectRecentObservationSteps: 1 })).toBeUndefined()
     expect(resolveImageOffloadConfig({ maxRetainedImages: 6 })).toEqual({
       maxRetainedImages: 6,
       protectRecentUserTurns: 2,
+      protectRecentObservationSteps: 2,
     })
-    expect(resolveImageOffloadConfig({ maxRetainedImages: 0, protectRecentUserTurns: 0 })).toEqual({
+    expect(resolveImageOffloadConfig({
       maxRetainedImages: 0,
       protectRecentUserTurns: 0,
+      protectRecentObservationSteps: 0,
+    })).toEqual({
+      maxRetainedImages: 0,
+      protectRecentUserTurns: 0,
+      protectRecentObservationSteps: 0,
     })
     expect(Config({ maxRetainedImages: 6 })).toEqual({
       maxRetainedImages: 6,
       protectRecentUserTurns: 2,
+      protectRecentObservationSteps: 2,
     })
   })
 
@@ -219,6 +234,12 @@ describe('ImageOffloadConfig validation', () => {
       { maxRetainedImages: 6, protectRecentUserTurns: -1 },
       { maxRetainedImages: 6, protectRecentUserTurns: 0.5 },
       { protectRecentUserTurns: -2 },
+      { maxRetainedImages: 6, protectRecentObservationSteps: -1 },
+      { maxRetainedImages: 6, protectRecentObservationSteps: 0.5 },
+      { protectRecentObservationSteps: -2 },
+      { maxRetainedImages: 6, offloadTargetImages: -1 },
+      { maxRetainedImages: 6, offloadTargetImages: 2.5 },
+      { offloadTargetImages: -2 },
     ]
 
     for (const bad of invalidConfigs) {
@@ -230,7 +251,8 @@ describe('ImageOffloadConfig validation', () => {
       await expect(ctx.plugin(offload, bad as ImageOffloadConfig)).rejects.toThrow()
     }
 
-    expect(() => resolveImageOffloadConfig({ maxImages: 6 } as never)).toThrow(/unknown key "maxImages"/)
+    const badUnknown: ImageOffloadConfig & { readonly maxImages: number } = { maxImages: 6 }
+    expect(() => resolveImageOffloadConfig(badUnknown)).toThrow(/unknown key "maxImages"/)
 
     const session = createProjectionSession('invalid-options')
     expect(() => offloadAgedImages(session, { maxRetainedImages: -1 })).toThrow(/maxRetainedImages .* non-negative integer/)
@@ -240,6 +262,18 @@ describe('ImageOffloadConfig validation', () => {
     )
     expect(() => offloadAgedImages(session, { maxRetainedImages: 2, protectRecentUserTurns: 1.25 })).toThrow(
       /protectRecentUserTurns .* non-negative integer/,
+    )
+    expect(() => offloadAgedImages(session, { maxRetainedImages: 2, protectRecentObservationSteps: -1 })).toThrow(
+      /protectRecentObservationSteps .* non-negative integer/,
+    )
+    expect(() => offloadAgedImages(session, { maxRetainedImages: 2, protectRecentObservationSteps: 1.25 })).toThrow(
+      /protectRecentObservationSteps .* non-negative integer/,
+    )
+    expect(() => offloadAgedImages(session, { maxRetainedImages: 6, offloadTargetImages: -1 })).toThrow(
+      /offloadTargetImages .* non-negative integer/,
+    )
+    expect(() => offloadAgedImages(session, { maxRetainedImages: 6, offloadTargetImages: 1.5 })).toThrow(
+      /offloadTargetImages .* non-negative integer/,
     )
   })
 })
@@ -268,21 +302,22 @@ describe('offloadAgedImages pure helper', () => {
     for (const kind of ['runtime-context', 'avenlo-memory', 'skill-invocation', 'job-completion'] as const) {
       session.append('user/message', createUserMessage({
         content: [{ type: 'text', text: `<${kind}>transient</${kind}>` }],
-        source: { kind } as never,
+        source: makeOffloadSource(kind),
       }), { surfaceOp: 'append' })
     }
 
-    // 9 live images total; maxRetainedImages = 6 => excess = 3.
-    // Turns 3 and 4 are protected (protectRecentUserTurns = 2 default), so all 3 images in Turn 1 offload.
+    // 9 live images total; maxRetainedImages = 6, protectRecentUserTurns = 2, protectRecentObservationSteps = 2.
+    // Default low-watermark offloadTargetImages = Math.min(2, 6) = 2 => batchCount = 9 - 2 = 7.
+    // Turns 3 and 4 are protected (4 images), so all 5 eligible images across Turns 1 & 2 offload in one batch.
     const count = offloadAgedImages(session, { maxRetainedImages: 6 })
-    expect(count).toBe(3)
+    expect(count).toBe(5)
     expect(offloadDecisions(session)).toHaveLength(1)
     expect(sessionImageStates(session)).toEqual([
       { name: 't1-user', offloaded: true },
       { name: 't1-shot-1', offloaded: true },
       { name: 't1-shot-2', offloaded: true },
-      { name: 't2-pet', offloaded: false },
-      { name: 't2-shot', offloaded: false },
+      { name: 't2-pet', offloaded: true },
+      { name: 't2-shot', offloaded: true },
       { name: 't3-voice', offloaded: false },
       { name: 't3-shot', offloaded: false },
       { name: 't4-user', offloaded: false },
@@ -295,8 +330,10 @@ describe('offloadAgedImages pure helper', () => {
     expect(projectedTexts.some(text => text.includes('t1-user'))).toBe(true)
     expect(projectedTexts.some(text => text.includes('t1-shot-1'))).toBe(true)
     expect(projectedTexts.some(text => text.includes('t1-shot-2'))).toBe(true)
+    expect(projectedTexts.some(text => text.includes('t2-pet'))).toBe(true)
+    expect(projectedTexts.some(text => text.includes('t2-shot'))).toBe(true)
     const remainingProjectedImages = projected.flatMap(msg => msg.content.filter(b => b.type === 'image'))
-    expect(remainingProjectedImages).toHaveLength(6)
+    expect(remainingProjectedImages).toHaveLength(4)
 
     // Fresh replay reproduces identical derived messages and offload state.
     const replayed = Session.create(session.id, session.snapshotEvents(), undefined, undefined, [imageOffloadProjection])
@@ -373,6 +410,141 @@ describe('offloadAgedImages pure helper', () => {
       { name: 'tool-turn-2', offloaded: true },
       { name: 'assistant-ignored-3', offloaded: false },
       { name: 'tool-turn-3', offloaded: false },
+    ])
+  })
+
+  it('offloads older screenshot steps inside a single user turn while protecting the latest protectRecentObservationSteps', () => {
+    const session = createProjectionSession('single-turn-20-gui-steps')
+    session.append('turn/start', { turn: 1 })
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: '请帮我完成 20 步桌面操作' }, image('user-ref-img')],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+
+    for (let step = 1; step <= 20; step += 1) {
+      const callId = ToolCallId(`gui-step-${String(step)}`)
+      session.append('step/start', { turn: 1, step })
+      session.append('assistant/message', {
+        turn: 1,
+        step,
+        stream: [],
+        message: createAssistantMessage({
+          content: [{ type: 'tool-call', id: callId, name: 'avenlo_observe_screen', arguments: '{}' }],
+          source: { provider: 'mock', model: 'mock' },
+        }),
+      }, { surfaceOp: 'append' })
+      session.append('tool/call', { turn: 1, step, callId, name: 'avenlo_observe_screen', arguments: '{}' })
+      session.append('tool/result', {
+        turn: 1,
+        step,
+        message: createToolResultMessage({
+          callId,
+          content: [image(`step-shot-${String(step)}`)],
+          isError: false,
+        }),
+      }, { surfaceOp: 'append' })
+      session.append('step/end', { turn: 1, step })
+    }
+
+    // 21 live images total (1 user + 20 observation steps) inside 1 user turn.
+    // Default protectRecentUserTurns = 2, protectRecentObservationSteps = 2, maxRetainedImages = 3:
+    // User ref image stays protected + last 2 observation steps (19, 20) stay protected => steps 1..18 offload!
+    const offloaded = offloadAgedImages(session, { maxRetainedImages: 3 })
+    expect(offloaded).toBe(18)
+
+    const states = sessionImageStates(session)
+    expect(states[0]).toEqual({ name: 'user-ref-img', offloaded: false })
+    for (let step = 1; step <= 18; step += 1) {
+      expect(states[step]).toEqual({ name: `step-shot-${String(step)}`, offloaded: true })
+    }
+    expect(states[19]).toEqual({ name: 'step-shot-19', offloaded: false })
+    expect(states[20]).toEqual({ name: 'step-shot-20', offloaded: false })
+
+    // Re-running is strictly idempotent.
+    expect(offloadAgedImages(session, { maxRetainedImages: 3 })).toBe(0)
+
+    // Reducing protectRecentObservationSteps to 1 offloads step 19 while keeping step 20 and user-ref-img live.
+    expect(offloadAgedImages(session, {
+      maxRetainedImages: 2,
+      protectRecentObservationSteps: 1,
+    })).toBe(1)
+    expect(sessionImageStates(session).filter(s => !s.offloaded).map(s => s.name)).toEqual([
+      'user-ref-img',
+      'step-shot-20',
+    ])
+  })
+
+  it('evicts in batches down to low-watermark offloadTargetImages (default 2) with zero KV-cache prefix thrash on subsequent steps', () => {
+    const session = createProjectionSession('low-watermark-no-thrash')
+    session.append('turn/start', { turn: 1 })
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: '连续操作 10 步' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+
+    const appendGuiStep = (step: number): void => {
+      const callId = ToolCallId(`lw-step-${String(step)}`)
+      session.append('step/start', { turn: 1, step })
+      session.append('assistant/message', {
+        turn: 1,
+        step,
+        stream: [],
+        message: createAssistantMessage({
+          content: [{ type: 'tool-call', id: callId, name: 'avenlo_observe_screen', arguments: '{}' }],
+          source: { provider: 'mock', model: 'mock' },
+        }),
+      }, { surfaceOp: 'append' })
+      session.append('tool/call', { turn: 1, step, callId, name: 'avenlo_observe_screen', arguments: '{}' })
+      session.append('tool/result', {
+        turn: 1,
+        step,
+        message: createToolResultMessage({
+          callId,
+          content: [image(`lw-${String(step)}`)],
+          isError: false,
+        }),
+      }, { surfaceOp: 'append' })
+      session.append('step/end', { turn: 1, step })
+    }
+
+    for (let step = 1; step <= 6; step += 1) {
+      appendGuiStep(step)
+      expect(offloadAgedImages(session, { maxRetainedImages: 6 })).toBe(0)
+    }
+    expect(offloadDecisions(session)).toHaveLength(0)
+
+    // Step 7 pushes live images to 7 > 6 => batch evicts 5 (steps 1..5) down to default target 2!
+    appendGuiStep(7)
+    expect(offloadAgedImages(session, { maxRetainedImages: 6 })).toBe(5)
+    expect(offloadDecisions(session)).toHaveLength(1)
+    expect(sessionImageStates(session).filter(s => !s.offloaded).map(s => s.name)).toEqual(['lw-6', 'lw-7'])
+
+    // Steps 8, 9, 10 stay <= 6 (3, 4, 5 live images) => ZERO image/offload events emitted (zero KV-cache prefix thrash)!
+    for (let step = 8; step <= 10; step += 1) {
+      appendGuiStep(step)
+      expect(offloadAgedImages(session, { maxRetainedImages: 6 })).toBe(0)
+    }
+    expect(offloadDecisions(session)).toHaveLength(1)
+    expect(sessionImageStates(session).filter(s => !s.offloaded).map(s => s.name)).toEqual([
+      'lw-6',
+      'lw-7',
+      'lw-8',
+      'lw-9',
+      'lw-10',
+    ])
+
+    // Explicit offloadTargetImages validation & custom target (e.g. target=3 on 5 live images with cap=4 -> evicts 2).
+    expect(() => resolveImageOffloadConfig({ maxRetainedImages: 6, offloadTargetImages: -1 })).toThrow(
+      /non-negative integer/,
+    )
+    expect(() => resolveImageOffloadConfig({ maxRetainedImages: 6, offloadTargetImages: 1.5 })).toThrow(
+      /non-negative integer/,
+    )
+    expect(offloadAgedImages(session, { maxRetainedImages: 4, offloadTargetImages: 3 })).toBe(2)
+    expect(sessionImageStates(session).filter(s => !s.offloaded).map(s => s.name)).toEqual([
+      'lw-8',
+      'lw-9',
+      'lw-10',
     ])
   })
 })
@@ -549,5 +721,62 @@ describe('proactive agent/pre-step integration', () => {
     } finally {
       deriveSpy.mockRestore()
     }
+  })
+
+  it('triggers agent/pre-step intra-turn observation offload end-to-end inside AgentLoop while keeping the 2 most recent observation steps live', async () => {
+    const adapter = new ScriptedAdapter([
+      textResponse('final summary'),
+    ])
+    const ctx = await createHarness(adapter, {
+      maxRetainedImages: 4,
+      offloadTargetImages: 2,
+      protectRecentUserTurns: 2,
+      protectRecentObservationSteps: 2,
+    })
+    const agent = await ctx.agentLoop.create(SessionId('e2e-intra-turn-obs-offload'), { provider: 'mock', model: 'mock' })
+    const session = agent.session
+
+    session.append('turn/start', { turn: 1 })
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: '观察并整理表格' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+
+    for (let step = 1; step <= 5; step += 1) {
+      const callId = ToolCallId(`call-obs-${step}`)
+      session.append('step/start', { turn: 1, step })
+      session.append('assistant/message', {
+        turn: 1,
+        step,
+        stream: [],
+        message: createAssistantMessage({
+          content: [{ type: 'tool-call', id: callId, name: 'avenlo_observe_screen', arguments: '{}' }],
+          source: { provider: 'mock', model: 'mock' },
+        }),
+      }, { surfaceOp: 'append' })
+      session.append('tool/result', {
+        turn: 1,
+        step,
+        message: createToolResultMessage({
+          callId,
+          content: [image(`obs-step-${step}`)],
+          isError: false,
+        }),
+      }, { surfaceOp: 'append' })
+      session.append('step/end', { turn: 1, step })
+    }
+
+    // Trigger a live AgentLoop continuation via steer/followup on step 6;
+    // agent/pre-step MUST batch-offload obs-step-1, obs-step-2, obs-step-3 (leaving protected 2 steps live).
+    agent.followup(createUserMessage({
+      content: [{ type: 'text', text: '继续汇报' }],
+      source: { kind: 'user' },
+    }))
+    await agent.whenIdle()
+
+    expect(adapter.requests).toHaveLength(1)
+    expect(offloadedImageNames(adapter.requests[0]!)).toEqual(['obs-step-1', 'obs-step-2', 'obs-step-3'])
+    expect(liveImageNames(adapter.requests[0]!)).toEqual(['obs-step-4', 'obs-step-5'])
+    expect(offloadDecisions(session)).toHaveLength(1)
   })
 })

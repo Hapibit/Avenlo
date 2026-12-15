@@ -49,3 +49,21 @@
 .chevron {
   flex: none;
 }
+
+@media (max-width: 688px) {
+  .row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding: 14px 0;
+  }
+
+  .rowText {
+    padding-right: 0;
+  }
+
+  .selector {
+    align-self: flex-start;
+    min-height: 38px;
+  }
+}

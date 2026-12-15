@@ -506,7 +506,9 @@ function layoutSubset(
   }
 
   const visited = new Set<string>()
-  const dagComponents: Array<{ readonly items: SubsetItem[]; readonly edges: typeof validEdges }> = []
+  const compOfItem = new Map<string, number>()
+  const dagItems: SubsetItem[][] = []
+  const dagEdges: Array<{ readonly source: string; readonly target: string }[]> = []
   const isolated: SubsetItem[] = []
 
   for (const item of items) {
@@ -516,26 +518,41 @@ function layoutSubset(
       isolated.push(item)
       continue
     }
+    const compIdx = dagItems.length
+    dagItems.push([])
+    dagEdges.push([])
     const queue = [item.id]
-    const compIds = new Set<string>()
+    let head = 0
     visited.add(item.id)
-    while (queue.length > 0) {
-      const current = queue.shift()
+    compOfItem.set(item.id, compIdx)
+    while (head < queue.length) {
+      const current = queue[head]
+      head += 1
       if (current === undefined) break
-      compIds.add(current)
       for (const next of adj.get(current) ?? []) {
         if (visited.has(next)) continue
         visited.add(next)
+        compOfItem.set(next, compIdx)
         queue.push(next)
       }
     }
-    const compItems = items.filter(candidate => compIds.has(candidate.id))
-    const compEdges = validEdges.filter(edge => compIds.has(edge.source) && compIds.has(edge.target))
-    dagComponents.push({ items: compItems, edges: compEdges })
   }
 
-  const placements: SubsetPlacement[] = dagComponents.map(comp =>
-    layoutConnectedComponent(comp.items, comp.edges, axis, gapX, gapY, options?.hints),
+  for (const item of items) {
+    const compIdx = compOfItem.get(item.id)
+    if (compIdx !== undefined) {
+      dagItems[compIdx]?.push(item)
+    }
+  }
+  for (const edge of validEdges) {
+    const compIdx = compOfItem.get(edge.source)
+    if (compIdx !== undefined && compOfItem.get(edge.target) === compIdx) {
+      dagEdges[compIdx]?.push(edge)
+    }
+  }
+
+  const placements: SubsetPlacement[] = dagItems.map((compItems, idx) =>
+    layoutConnectedComponent(compItems, dagEdges[idx] ?? [], axis, gapX, gapY, options?.hints),
   )
 
   const isoCols = options?.isolatedCols
@@ -555,7 +572,7 @@ function layoutSubset(
   placements.forEach((part, idx) => {
     const isLastIsolatedBeside = options?.stackIsolatedSide === 'right'
       && isolated.length > 0
-      && dagComponents.length > 0
+      && dagItems.length > 0
       && idx === placements.length - 1
     let dx = 0
     let dy = 0
@@ -567,7 +584,7 @@ function layoutSubset(
       dy = offsetY
       offsetY += Math.round(part.height + COMPONENT_GAP)
     } else {
-      const stackHorizontally = dagComponents.length > 1 || isLastIsolatedBeside
+      const stackHorizontally = dagItems.length > 1 || isLastIsolatedBeside
       if (stackHorizontally) {
         dx = offsetX
         dy = Math.round((maxHeight - part.height) / 2)
@@ -608,8 +625,17 @@ export function layoutCompoundGraph(
   if (graph.nodes.length === 0) return []
 
   const indexById = new Map(graph.nodes.map((node, index) => [node.id, index]))
-  const frames = graph.nodes.filter(node => node.kind === 'frame')
-  const frameById = new Map(frames.map(frame => [frame.id, frame]))
+  const defaultBoxById = new Map<string, BoxSize>()
+  const boxOf = (node: CompoundLayoutNodeInput): BoxSize => defaultBoxById.get(node.id) ?? defaultNodeBox(node)
+  const frames: CompoundLayoutNodeInput[] = []
+  const frameById = new Map<string, CompoundLayoutNodeInput>()
+  for (const node of graph.nodes) {
+    defaultBoxById.set(node.id, defaultNodeBox(node))
+    if (node.kind === 'frame') {
+      frames.push(node)
+      frameById.set(node.id, node)
+    }
+  }
   const direction = resolveLayoutDirection(options, graph.nodes, frames.length)
 
   const allowGeometricFallback = options?.ignoreGeometricContainment !== true
@@ -624,38 +650,93 @@ export function layoutCompoundGraph(
       continue
     }
     if (!allowGeometricFallback) continue
-    const nodeBox = defaultNodeBox(node)
+    const nodeBox = boxOf(node)
     const nodeArea = nodeBox.width * nodeBox.height
-    const enclosing = frames
-      .filter((frame) => {
-        if (frame.id === node.id) return false
-        const frameBox = defaultNodeBox(frame)
-        if (node.kind === 'frame' && frameBox.width * frameBox.height <= nodeArea) return false
-        return centerInsideFrame(node, frame) && !createsParentCycle(node.id, frame.id, parentOf)
-      })
-      .sort((a, b) => {
-        const boxA = defaultNodeBox(a)
-        const boxB = defaultNodeBox(b)
-        return boxA.width * boxA.height - boxB.width * boxB.height || a.id.localeCompare(b.id)
-      })
-    if (enclosing[0] !== undefined) parentOf.set(node.id, enclosing[0].id)
+    const enclosing: Array<{ readonly frame: CompoundLayoutNodeInput; readonly area: number }> = []
+    for (const frame of frames) {
+      if (frame.id === node.id) continue
+      const frameBox = boxOf(frame)
+      const frameArea = frameBox.width * frameBox.height
+      if (node.kind === 'frame' && frameArea <= nodeArea) continue
+      if (centerInsideFrame(node, frame) && !createsParentCycle(node.id, frame.id, parentOf)) {
+        enclosing.push({ frame, area: frameArea })
+      }
+    }
+    if (enclosing.length > 0) {
+      enclosing.sort((a, b) => a.area - b.area || a.frame.id.localeCompare(b.frame.id))
+      const best = enclosing[0]
+      if (best !== undefined) parentOf.set(node.id, best.frame.id)
+    }
   }
 
   const childrenByParent = new Map<string | undefined, CompoundLayoutNodeInput[]>()
   for (const node of graph.nodes) {
     const parentId = parentOf.get(node.id)
-    const list = childrenByParent.get(parentId) ?? []
+    let list = childrenByParent.get(parentId)
+    if (list === undefined) {
+      list = []
+      childrenByParent.set(parentId, list)
+    }
     list.push(node)
-    childrenByParent.set(parentId, list)
   }
 
-  const rootUnitOf = (id: string, scopeMembers: ReadonlySet<string>, scopeParentMap: ReadonlyMap<string, string>): string => {
-    let cursor: string | undefined = id
-    while (cursor !== undefined) {
-      if (scopeMembers.has(cursor)) return cursor
-      cursor = scopeParentMap.get(cursor)
+  const depthOf = new Map<string, number>()
+  const computeDepth = (id: string): number => {
+    const cached = depthOf.get(id)
+    if (cached !== undefined) return cached
+    const parent = parentOf.get(id)
+    const depth = parent === undefined ? 0 : computeDepth(parent) + 1
+    depthOf.set(id, depth)
+    return depth
+  }
+  for (const node of graph.nodes) computeDepth(node.id)
+
+  const scopeEdges = new Map<string | undefined, Array<{ readonly source: string; readonly target: string }>>()
+  const undirectedAdj = new Map<string, string[]>()
+  for (const edge of graph.edges) {
+    if (!indexById.has(edge.source) || !indexById.has(edge.target)) continue
+    let peerListA = undirectedAdj.get(edge.source)
+    if (peerListA === undefined) {
+      peerListA = []
+      undirectedAdj.set(edge.source, peerListA)
     }
-    return id
+    peerListA.push(edge.target)
+    if (edge.target !== edge.source) {
+      let peerListB = undirectedAdj.get(edge.target)
+      if (peerListB === undefined) {
+        peerListB = []
+        undirectedAdj.set(edge.target, peerListB)
+      }
+      peerListB.push(edge.source)
+    }
+
+    let a: string | undefined = edge.source
+    let b: string | undefined = edge.target
+    let da = depthOf.get(a) ?? 0
+    let db = depthOf.get(b) ?? 0
+    while (da > db && a !== undefined) {
+      a = parentOf.get(a)
+      da -= 1
+    }
+    while (db > da && b !== undefined) {
+      b = parentOf.get(b)
+      db -= 1
+    }
+    while (a !== undefined && b !== undefined && a !== b) {
+      const pa = parentOf.get(a)
+      const pb = parentOf.get(b)
+      if (pa === pb) {
+        let bucket = scopeEdges.get(pa)
+        if (bucket === undefined) {
+          bucket = []
+          scopeEdges.set(pa, bucket)
+        }
+        bucket.push({ source: a, target: b })
+        break
+      }
+      a = pa
+      b = pb
+    }
   }
 
   const topLevelNodes = childrenByParent.get(undefined) ?? []
@@ -679,12 +760,12 @@ export function layoutCompoundGraph(
           dy: Math.round(member.y - frame.y),
         })
       }
-      const collapsedBox = defaultNodeBox(frame)
+      const collapsedBox = boxOf(frame)
       frameBoxes.set(frame.id, collapsedBox)
       return collapsedBox
     }
     if (members.length === 0) {
-      const base = defaultNodeBox(frame)
+      const base = boxOf(frame)
       const size = {
         width: Math.max(FRAME_MIN_WIDTH, Math.round(base.width)),
         height: Math.max(FRAME_MIN_HEIGHT, Math.round(base.height)),
@@ -697,20 +778,14 @@ export function layoutCompoundGraph(
     for (const member of members) {
       memberSizes.set(
         member.id,
-        member.kind === 'frame' ? layoutFrameRecursive(member, crossHints) : defaultNodeBox(member),
+        member.kind === 'frame' ? layoutFrameRecursive(member, crossHints) : boxOf(member),
       )
     }
 
-    const scopeSet = new Set(members.map(member => member.id))
-    const innerEdges = graph.edges
-      .map(edge => ({
-        source: rootUnitOf(edge.source, scopeSet, parentOf),
-        target: rootUnitOf(edge.target, scopeSet, parentOf),
-      }))
-      .filter(edge => scopeSet.has(edge.source) && scopeSet.has(edge.target) && edge.source !== edge.target)
+    const innerEdges = scopeEdges.get(frame.id) ?? []
 
     const items: SubsetItem[] = members.map((member) => {
-      const box = memberSizes.get(member.id) ?? defaultNodeBox(member)
+      const box = memberSizes.get(member.id) ?? boxOf(member)
       return {
         id: member.id,
         index: indexById.get(member.id) ?? 0,
@@ -732,7 +807,7 @@ export function layoutCompoundGraph(
     let maxBottom = 0
     for (const member of members) {
       const pos = placed.positions.get(member.id) ?? { x: 0, y: 0 }
-      const box = memberSizes.get(member.id) ?? defaultNodeBox(member)
+      const box = memberSizes.get(member.id) ?? boxOf(member)
       const dx = FRAME_PAD_X + pos.x
       const dy = FRAME_PAD_TOP + pos.y
       relativeOffsets.set(member.id, { dx, dy })
@@ -747,15 +822,7 @@ export function layoutCompoundGraph(
     return size
   }
 
-  for (const topNode of topLevelNodes) {
-    if (topNode.kind === 'frame') layoutFrameRecursive(topNode)
-  }
-
-  const topSet = new Set(topLevelNodes.map(node => node.id))
-  const topUnitOf = (id: string): string => rootUnitOf(id, topSet, parentOf)
-  const macroEdges = graph.edges
-    .map(edge => ({ source: topUnitOf(edge.source), target: topUnitOf(edge.target) }))
-    .filter(edge => topSet.has(edge.source) && topSet.has(edge.target) && edge.source !== edge.target)
+  const macroEdges = scopeEdges.get(undefined) ?? []
 
   if (multiLayerTb) {
     // Refine horizontal alignment inside stacked frames using upstream/downstream neighbors' centers.
@@ -770,22 +837,27 @@ export function layoutCompoundGraph(
     const approxCenterX = new Map<string, number>()
     for (const frame of orderedTopFrames) {
       const frameHint = new Map<string, number>()
-      for (const member of childrenByParent.get(frame.id) ?? []) {
-        const peerXs: number[] = []
-        for (const edge of graph.edges) {
-          const peerId = edge.source === member.id ? edge.target : edge.target === member.id ? edge.source : undefined
-          if (peerId === undefined) continue
+      const members = childrenByParent.get(frame.id) ?? []
+      for (const member of members) {
+        const peers = undirectedAdj.get(member.id)
+        if (peers === undefined) continue
+        let sumX = 0
+        let count = 0
+        for (const peerId of peers) {
           const px = approxCenterX.get(peerId)
-          if (px !== undefined) peerXs.push(px)
+          if (px !== undefined) {
+            sumX += px
+            count += 1
+          }
         }
-        if (peerXs.length > 0) {
-          frameHint.set(member.id, peerXs.reduce((acc, v) => acc + v, 0) / peerXs.length)
+        if (count > 0) {
+          frameHint.set(member.id, sumX / count)
         }
       }
-      if (frameHint.size > 0) layoutFrameRecursive(frame, frameHint)
-      for (const member of childrenByParent.get(frame.id) ?? []) {
+      layoutFrameRecursive(frame, frameHint.size > 0 ? frameHint : undefined)
+      for (const member of members) {
         const rel = relativeOffsets.get(member.id)
-        const box = frameBoxes.get(member.id) ?? defaultNodeBox(member)
+        const box = frameBoxes.get(member.id) ?? boxOf(member)
         if (rel !== undefined) approxCenterX.set(member.id, rel.dx + box.width / 2)
       }
     }
@@ -805,7 +877,7 @@ export function layoutCompoundGraph(
         let maxMemberRight = Number.NEGATIVE_INFINITY
         for (const member of members) {
           const rel = relativeOffsets.get(member.id)
-          const mBox = frameBoxes.get(member.id) ?? defaultNodeBox(member)
+          const mBox = frameBoxes.get(member.id) ?? boxOf(member)
           if (rel === undefined) continue
           minMemberLeft = Math.min(minMemberLeft, rel.dx)
           maxMemberRight = Math.max(maxMemberRight, rel.dx + mBox.width)
@@ -821,10 +893,14 @@ export function layoutCompoundGraph(
       }
       frameBoxes.set(frame.id, { width: uniformWidth, height: box.height })
     }
+  } else {
+    for (const topNode of topLevelFrames) {
+      layoutFrameRecursive(topNode)
+    }
   }
 
   const macroItems: SubsetItem[] = topLevelNodes.map((node) => {
-    const box = frameBoxes.get(node.id) ?? defaultNodeBox(node)
+    const box = frameBoxes.get(node.id) ?? boxOf(node)
     return {
       id: node.id,
       index: indexById.get(node.id) ?? 0,

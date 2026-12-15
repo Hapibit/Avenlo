@@ -57,7 +57,7 @@ export function isVoiceDelegationSource(source: unknown): boolean {
  * @param source - Event source payload on a `user/message` event.
  * @returns True only for clean `{ kind: 'avenlo-pet', ... }` sources.
  */
-export function isPetDelegationSource(source: unknown): boolean {
+function isPetDelegationSource(source: unknown): boolean {
   if (!isPlainRecord(source)) return false
   if (source.kind !== 'avenlo-pet') return false
   if ('principal' in source && source.principal !== undefined) return false

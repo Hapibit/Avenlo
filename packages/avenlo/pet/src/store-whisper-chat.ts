@@ -66,7 +66,7 @@ export interface PetSilentNoticeEvent {
 }
 
 /** Per-session quick-chat turn correlation state for `avenlo-pet` inputs. */
-export interface ChatSessionState {
+interface ChatSessionState {
   lastSeq?: number
   pendingRequestIds: string[]
   activeTurn?: {
@@ -139,24 +139,38 @@ export class PetWhisperCoordinator<TRuntime extends WhisperRuntimeSlot> {
     }
   }
 
-  /** Read the most recent published whisper lines across all pets (bounded to at most 6). */
+  /**
+   * Read the most recent published whisper lines across all pets (bounded to at most 6).
+   * @param limit - Maximum number of recent whisper lines to return.
+   * @returns Most recent whisper lines in chronological order.
+   */
   recentWhisperLines(limit = 6): readonly string[] {
     return sliceRecentWhisperLines(this.recentWhispers, limit)
   }
 
-  /** Read the most recent published whisper lines scoped to a single Session. */
+  /**
+   * Read the most recent published whisper lines scoped to a single Session.
+   * @param session - Target root Session instance.
+   * @param limit - Maximum number of recent whisper lines to return.
+   * @returns Most recent whisper lines scoped to `session`.
+   */
   recentWhisperLinesFor(session: Session, limit = 6): readonly string[] {
     const scoped = this.recentWhispersBySession.get(session) ?? []
     return sliceRecentWhisperLines(scoped, limit)
   }
 
   /** Clear any active silent notice timer and payload on `runtime`. */
-  clearNotice(runtime: TRuntime): void {
+  private clearNotice(runtime: TRuntime): void {
     if (runtime.notice?.timer !== undefined) clearTimeout(runtime.notice.timer)
     delete runtime.notice
   }
 
-  /** Clear active whisper state on `runtime` and optionally remove its queued inbox input. */
+  /**
+   * Clear active whisper state on `runtime` and optionally remove its queued inbox input.
+   * @param runtime - Target live pet runtime.
+   * @param removal - Inbox removal mode (`'now'`, `'deferred'`, or `'none'`).
+   * @returns `true` when an active whisper request was cleared.
+   */
   clearWhisper(runtime: TRuntime, removal: 'now' | 'deferred' | 'none'): boolean {
     if (removal === 'deferred') this.clearNotice(runtime)
     const request = runtime.whisper
@@ -183,7 +197,17 @@ export class PetWhisperCoordinator<TRuntime extends WhisperRuntimeSlot> {
     request.timer.unref()
   }
 
-  /** Register a transient whisper lease for a live root Session before enqueuing input. */
+  /**
+   * Register a transient whisper lease for a live root Session before enqueuing input.
+   * @param petId - Target pet identifier.
+   * @param agent - Owning live root Agent instance.
+   * @param requestId - Unique whisper request identifier.
+   * @param message - Whisper user message payload matching `requestId`.
+   * @param expiresAt - Lease expiration timestamp in epoch milliseconds.
+   * @param signal - Cancellation signal for the whisper request.
+   * @param imageName - Optional meme image key from `MEME_DESCRIPTIONS`.
+   * @returns Opaque lease token bound to this whisper request.
+   */
   beginWhisperFor(
     petId: PetId,
     agent: Agent,
@@ -235,7 +259,15 @@ export class PetWhisperCoordinator<TRuntime extends WhisperRuntimeSlot> {
     return request.token
   }
 
-  /** Synchronously re-verify an unqueued whisper lease without notifying observers. */
+  /**
+   * Synchronously re-verify an unqueued whisper lease without notifying observers.
+   * @param petId - Target pet identifier.
+   * @param agent - Owning live root Agent instance.
+   * @param requestId - Whisper request identifier.
+   * @param message - Expected whisper user message payload.
+   * @param token - Lease token returned by {@link beginWhisperFor}.
+   * @returns `true` if the lease is still pending, valid, and unqueued.
+   */
   isWhisperPendingFor(
     petId: PetId,
     agent: Agent,
@@ -253,7 +285,16 @@ export class PetWhisperCoordinator<TRuntime extends WhisperRuntimeSlot> {
     return agents?.get(agent.id) === agent && agents.roots().includes(agent) && agent.id === agent.session.id
   }
 
-  /** Attach an independent AbortController to a still-pending transient whisper request. */
+  /**
+   * Attach an independent AbortController to a still-pending transient whisper request.
+   * @param petId - Target pet identifier.
+   * @param agent - Owning live root Agent instance.
+   * @param requestId - Whisper request identifier.
+   * @param message - Expected whisper user message payload.
+   * @param token - Lease token returned by {@link beginWhisperFor}.
+   * @param controller - Abort controller cancelled when the whisper lease is cleared.
+   * @returns `true` if the controller was attached to the matching pending lease.
+   */
   attachTransientWhisper(
     petId: PetId,
     agent: Agent,
@@ -269,7 +310,17 @@ export class PetWhisperCoordinator<TRuntime extends WhisperRuntimeSlot> {
     return true
   }
 
-  /** Publish transient whisper text onto a still-valid pending lease. */
+  /**
+   * Publish transient whisper text onto a still-valid pending lease.
+   * @param petId - Target pet identifier.
+   * @param agent - Owning live root Agent instance.
+   * @param requestId - Whisper request identifier.
+   * @param message - Expected whisper user message payload.
+   * @param token - Lease token returned by {@link beginWhisperFor}.
+   * @param output - Raw model or fallback whisper output text.
+   * @param avoidRepeat - When `true`, rejects output duplicating recent whispers.
+   * @returns `true` when the whisper output was validated and published.
+   */
   completeTransientWhisper(
     petId: PetId,
     agent: Agent,
@@ -303,18 +354,34 @@ export class PetWhisperCoordinator<TRuntime extends WhisperRuntimeSlot> {
     return true
   }
 
-  /** Read the previous published whisper text for `(petId, session)`. */
+  /**
+   * Read the previous published whisper text for `(petId, session)`.
+   * @param petId - Target pet identifier.
+   * @param session - Target Session instance.
+   * @returns Previous whisper text for `(petId, session)`, or `undefined`.
+   */
   previousWhisperText(petId: PetId, session: Session): string | undefined {
     return this.host.peekRuntime(petId)?.lastWhisperBySession.get(session)
   }
 
-  /** Discard an unfinished transient whisper safely even after deletion or store shutdown. */
+  /**
+   * Discard an unfinished transient whisper safely even after deletion or store shutdown.
+   * @param petId - Target pet identifier.
+   * @param requestId - Whisper request identifier.
+   * @param token - Lease token returned by {@link beginWhisperFor}.
+   */
   failTransientWhisper(petId: PetId, requestId: string, token: symbol): void {
     if (!this.host.isActive() || this.host.peekRuntime(petId) === undefined) return
     this.cancelWhisperFor(petId, requestId, token)
   }
 
-  /** Cancel a matching whisper request on `petId` and remove queued input if not yet claimed. */
+  /**
+   * Cancel a matching whisper request on `petId` and remove queued input if not yet claimed.
+   * @param petId - Target pet identifier.
+   * @param requestId - Whisper request identifier.
+   * @param token - Optional lease token to verify ownership before cancelling.
+   * @returns `true` if a matching active whisper was cancelled.
+   */
   cancelWhisperFor(petId: PetId, requestId: string, token?: symbol): boolean {
     const runtime = this.host.getRuntime(petId), request = runtime.whisper
     if (request === undefined || request.requestId !== text(requestId) || (token !== undefined && request.token !== token)) {
@@ -324,7 +391,14 @@ export class PetWhisperCoordinator<TRuntime extends WhisperRuntimeSlot> {
     return true
   }
 
-  /** Project a transient silent bubble onto enabled, ready pets without touching Session history or TTS. */
+  /**
+   * Project a transient silent bubble onto enabled, ready pets without touching Session history or TTS.
+   * @param sessionId - Target root Session ID, or `null` for owner-scoped notices.
+   * @param noticeText - Display text for the silent notice bubble.
+   * @param ttlMs - Lifetime in milliseconds before auto-clearing (default `6_000`).
+   * @param options - Optional interactive bubble metadata.
+   * @returns `true` if at least one ready pet displayed the notice.
+   */
   pushSilentNotice(
     sessionId: SessionId | null,
     noticeText: string,
@@ -388,14 +462,21 @@ export class PetWhisperCoordinator<TRuntime extends WhisperRuntimeSlot> {
     return projected
   }
 
-  /** Subscribe to silent notices delivered onto ready pets. */
+  /**
+   * Subscribe to silent notices delivered onto ready pets.
+   * @param listener - Callback invoked for each projected silent notice.
+   * @returns Unsubscribe disposer function.
+   */
   subscribeSilentNotices(listener: (notice: PetSilentNoticeEvent) => void): () => void {
     this.host.assertLive()
     this.silentNoticeObservers.add(listener)
     return () => { this.silentNoticeObservers.delete(listener) }
   }
 
-  /** Clear all active silent notices immediately across every pet runtime. */
+  /**
+   * Clear all active silent notices immediately across every pet runtime.
+   * @returns `true` if any active silent notice was cleared.
+   */
   clearSilentNotices(): boolean {
     if (!this.host.isActive()) return false
     let cleared = false
@@ -408,7 +489,11 @@ export class PetWhisperCoordinator<TRuntime extends WhisperRuntimeSlot> {
     return cleared
   }
 
-  /** Read the currently active whisper or silent-notice view for `runtime`. */
+  /**
+   * Read the currently active whisper or silent-notice view for `runtime`.
+   * @param runtime - Target live pet runtime.
+   * @returns Active unexpired whisper or notice view, or `null`.
+   */
   runtimeWhisper(runtime: TRuntime): PetWhisperView | null {
     const request = runtime.whisper
     if (request?.result !== undefined && request.expiresAt > Date.now() && request.generation === runtime.generation
@@ -423,12 +508,21 @@ export class PetWhisperCoordinator<TRuntime extends WhisperRuntimeSlot> {
     return null
   }
 
-  /** Read the unexpired whisper view for `petId`. */
+  /**
+   * Read the unexpired whisper view for `petId`.
+   * @param petId - Target pet identifier.
+   * @returns Active unexpired whisper or notice view, or `null`.
+   */
   whisperFor(petId: PetId): PetWhisperView | null {
     return this.runtimeWhisper(this.host.getRuntime(petId))
   }
 
-  /** Track attachment of an Agent turn to a pending whisper request. */
+  /**
+   * Track attachment of an Agent turn to a pending whisper request.
+   * @param agent - Agent claiming the queued whisper message.
+   * @param message - Claimed whisper user message.
+   * @param turn - Assigned Session turn number.
+   */
   observeWhisperClaim(agent: Agent, message: UserMessage, turn: number): void {
     if (!this.host.isActive()) return
     for (const runtime of this.host.values()) {
@@ -445,7 +539,11 @@ export class PetWhisperCoordinator<TRuntime extends WhisperRuntimeSlot> {
     }
   }
 
-  /** Discard pending whisper requests whose queued input was dropped or replaced. */
+  /**
+   * Discard pending whisper requests whose queued input was dropped or replaced.
+   * @param agent - Owning Agent instance.
+   * @param message - Discarded queued whisper user message.
+   */
   observeWhisperDiscard(agent: Agent, message: UserMessage): void {
     if (!this.host.isActive()) return
     for (const runtime of this.host.values()) {
@@ -456,7 +554,10 @@ export class PetWhisperCoordinator<TRuntime extends WhisperRuntimeSlot> {
     }
   }
 
-  /** Clear whisper state owned by a disposed Agent instance. */
+  /**
+   * Clear whisper state owned by a disposed Agent instance.
+   * @param agent - Disposed Agent instance.
+   */
   observeWhisperAgentDisposed(agent: Agent): void {
     if (!this.host.isActive()) return
     for (const runtime of this.host.values()) {
@@ -466,7 +567,11 @@ export class PetWhisperCoordinator<TRuntime extends WhisperRuntimeSlot> {
     }
   }
 
-  /** Advance matching whisper requests as Session events commit. */
+  /**
+   * Advance matching whisper requests as Session events commit.
+   * @param session - Target Session emitting `event`.
+   * @param event - Committed Session event.
+   */
   observeWhisperSessionEvent(session: Session, event: SessionEvent): void {
     if (!this.host.isActive() || !session.isOwnSeq(event.seq)) return
     for (const [petId, runtime] of this.host.entries()) {
@@ -546,7 +651,11 @@ export class PetChatStateTracker {
 
   constructor(private readonly host: PetChatStateHost) {}
 
-  /** Record an accepted `avenlo-pet` quick-chat input request so its turn reply can be echoed. */
+  /**
+   * Record an accepted `avenlo-pet` quick-chat input request so its turn reply can be echoed.
+   * @param sessionId - Owning root Session ID.
+   * @param requestId - Unique quick-chat request ID.
+   */
   trackChatInput(sessionId: SessionId, requestId: string): void {
     if (!this.host.isActive()) return
     const trimmed = requestId.trim()
@@ -559,7 +668,13 @@ export class PetChatStateTracker {
     }
   }
 
-  /** Record one Host-enqueued `avenlo-pet` message in memory for cross-plugin owner verification. */
+  /**
+   * Record one Host-enqueued `avenlo-pet` message in memory for cross-plugin owner verification.
+   * @param sessionId - Target Session ID.
+   * @param messageId - Enqueued message ID.
+   * @param requestId - Originating quick-chat request ID.
+   * @param textValue - Verified plain user text sent by the pet.
+   */
   recordVerifiedPetMessage(sessionId: string, messageId: string, requestId: string, textValue: string): void {
     if (!this.host.isActive()) return
     const sid = sessionId.trim()
@@ -591,7 +706,12 @@ export class PetChatStateTracker {
     }
   }
 
-  /** Look up verified non-empty text for a Host-enqueued `avenlo-pet` message within TTL. */
+  /**
+   * Look up verified non-empty text for a Host-enqueued `avenlo-pet` message within TTL.
+   * @param sessionId - Target Session ID.
+   * @param messageId - Enqueued message ID.
+   * @returns Verified message text within TTL, or `undefined`.
+   */
   verifiedPetTextForMessage(sessionId: string, messageId: string): string | undefined {
     if (!this.host.isActive()) return undefined
     const perSession = this.verifiedPetMessages.get(sessionId)
@@ -605,7 +725,13 @@ export class PetChatStateTracker {
     return entry.text
   }
 
-  /** Verify whether `(sessionId, messageId)` matches a Host-enqueued `avenlo-pet` user message. */
+  /**
+   * Verify whether `(sessionId, messageId)` matches a Host-enqueued `avenlo-pet` user message.
+   * @param sessionId - Target Session ID.
+   * @param messageId - Enqueued message ID.
+   * @param requestId - Optional expected request ID to match.
+   * @returns `true` if a matching unexpired verified pet message record exists.
+   */
   isVerifiedPetMessage(sessionId: string, messageId: string, requestId?: string): boolean {
     if (!this.host.isActive()) return false
     const perSession = this.verifiedPetMessages.get(sessionId)
@@ -620,12 +746,19 @@ export class PetChatStateTracker {
     return true
   }
 
-  /** Clear verified `avenlo-pet` records when its owning Session is disposed. */
+  /**
+   * Clear verified `avenlo-pet` records when its owning Session is disposed.
+   * @param sessionId - Disposed Session ID.
+   */
   clearVerifiedPetSession(sessionId: string): void {
     this.verifiedPetMessages.delete(sessionId)
   }
 
-  /** Publish an ephemeral or custom concise chat reply into the active `watchChatReplies` stream. */
+  /**
+   * Publish an ephemeral or custom concise chat reply into the active `watchChatReplies` stream.
+   * @param input - Reply request ID, optional Session/turn metadata, and raw reply text.
+   * @returns `true` if the reply was valid, deduplicated, and broadcast.
+   */
   publishChatReply(input: { requestId: string; sessionId?: string; turn?: number; text: string }): boolean {
     if (!this.host.isActive()) return false
     const requestId = input.requestId.trim()
@@ -652,14 +785,22 @@ export class PetChatStateTracker {
     return true
   }
 
-  /** Subscribe to completed quick-chat replies originating from `source.kind === 'avenlo-pet'`. */
+  /**
+   * Subscribe to completed quick-chat replies originating from `source.kind === 'avenlo-pet'`.
+   * @param listener - Callback invoked for each published reply view.
+   * @returns Unsubscribe disposer function.
+   */
   subscribeChatReplies(listener: (reply: PetChatReplyView) => void): () => void {
     this.host.assertLive()
     this.chatReplyObservers.add(listener)
     return () => { this.chatReplyObservers.delete(listener) }
   }
 
-  /** Stream completed quick-chat replies (`source.kind === 'avenlo-pet'`) until `signal` aborts. */
+  /**
+   * Stream completed quick-chat replies (`source.kind === 'avenlo-pet'`) until `signal` aborts.
+   * @param signal - Cancellation signal ending the async stream.
+   * @returns Async iterable yielding unexpired {@link PetChatReplyView} items.
+   */
   async *watchChatReplies(signal: AbortSignal): AsyncIterable<PetChatReplyView> {
     signal.throwIfAborted()
     this.host.assertLive()
@@ -702,7 +843,11 @@ export class PetChatStateTracker {
     }
   }
 
-  /** Observe Session lifecycle events to extract concise replies for `avenlo-pet` quick-chat turns. */
+  /**
+   * Observe Session lifecycle events to extract concise replies for `avenlo-pet` quick-chat turns.
+   * @param session - Target Session emitting `event`.
+   * @param event - Committed Session event.
+   */
   observeChatSessionEvent(session: Session, event: SessionEvent): void {
     if (!this.host.isActive()) return
     if (typeof session.isOwnSeq === 'function' && typeof event.seq === 'number' && !session.isOwnSeq(event.seq)) {

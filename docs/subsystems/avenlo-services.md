@@ -12,7 +12,7 @@ The Avenlo product packages expose their Host services and `avenlo/*` events thr
 - [Practice](../../packages/avenlo/practice/README.md)
 - [Voice](../../packages/avenlo/voice/README.md)
 
-Sibling Host packages without generated entries here own their contracts in their own READMEs: [Graph](../../packages/avenlo/graph/README.md) (exposing `avenlo_graph_read`, `avenlo_graph_write`, incremental 1–100-op `avenlo_graph_patch`, read-only node material reader `avenlo_graph_read_material`, and the owner-only `ctx.avenloGraphUi` Remote) and [Explain](../../packages/avenlo/explain/README.md).
+Sibling Host packages without generated entries here own their contracts in their own READMEs: [Graph](../../packages/avenlo/graph/README.md) (exposing `avenlo_graph_read`, `avenlo_graph_write`, incremental 1–100-op `avenlo_graph_patch`, read-only node material reader `avenlo_graph_read_material`, and the owner-only `ctx.avenloGraphUi` Remote) and [Explain](../../packages/avenlo/explain/README.md) (exposing root-Session `avenlo_explain_widget`, read-only sandboxed `avenlo_readonly_ptc` when `ctx.ptcRuntime` is mounted, and the `ctx.avenloToolDeferral` service with `avenlo_tools_search`).
 
 ## `KnowledgeFilePage`
 
@@ -1266,6 +1266,41 @@ Source: [`packages/avenlo/memory/src/types.ts`](../../packages/avenlo/memory/src
  * @returns 实时健康报告、本次新暂存合并草稿与幂等跳过计数。
  */
 @Remote async runOwnerDreamHygiene(signal: AbortSignal): Promise<MemoryDreamHygieneResult>
+
+/**
+ * 读取当前根会话的临时记忆滤镜模式与单条忽略清单（纯内存，不落盘）。
+ * @param agent - 当前选中的活跃根 Agent。
+ * @param signal - 请求取消信号。
+ * @returns 当前会话的临时记忆策略。
+ */
+@Remote getSessionPolicy(agent: Agent, signal: AbortSignal): Promise<SessionMemoryPolicy>
+
+/**
+ * 切换当前根会话的临时记忆滤镜模式（`'full'` 懂我 / `'workspace'` 仅本项目 / `'incognito'` 无痕）。
+ * @param agent - 当前选中的活跃根 Agent。
+ * @param lens - 目标记忆滤镜模式。
+ * @param signal - 请求取消信号。
+ * @returns 更新后的会话临时记忆策略。
+ */
+@Remote setSessionLens(agent: Agent, lens: SessionMemoryLens, signal: AbortSignal): Promise<SessionMemoryPolicy>
+
+/**
+ * 仅在当前会话临时忽略指定记忆条目（不删除或修改长期记忆库真源）。
+ * @param agent - 当前选中的活跃根 Agent。
+ * @param id - 需要本会话临时忽略的记忆 ID。
+ * @param signal - 请求取消信号。
+ * @returns 更新后的会话临时记忆策略。
+ */
+@Remote muteRecordForSession(agent: Agent, id: MemoryId, signal: AbortSignal): Promise<SessionMemoryPolicy>
+
+/**
+ * 恢复当前会话中被临时忽略的指定记忆条目。
+ * @param agent - 当前选中的活跃根 Agent。
+ * @param id - 需要恢复的记忆 ID。
+ * @param signal - 请求取消信号。
+ * @returns 更新后的会话临时记忆策略。
+ */
+@Remote unmuteRecordForSession(agent: Agent, id: MemoryId, signal: AbortSignal): Promise<SessionMemoryPolicy>
 ```
 
 Types: [Agent](core.md)
@@ -1326,6 +1361,59 @@ dispose?(): void
 
 Source: [`packages/avenlo/observation/src/types.ts`](../../packages/avenlo/observation/src/types.ts)
 
+<a id="ctxavenloobservationextensions--observationextensionregistry"></a>
+
+### `ctx.avenloObservationExtensions` — `ObservationExtensionRegistry`
+
+Disjoint extension registry mounted on Cordis Context (`ctx.avenloObservationExtensions`) by M2a.
+
+```ts cordis-catalog
+/**
+ * Register a Dual-Layer OCR provider for desktop screenshot text extraction.
+ * @param provider - OCR provider implementation.
+ * @returns Disposer callback unregistering the provider.
+ */
+registerOcrProvider(provider: OcrProvider): () => void
+
+/**
+ * Register a browser automation lane provider (CDP / Playwright).
+ * @param provider - Browser lane provider implementation.
+ * @returns Disposer callback unregistering the provider.
+ */
+registerBrowserLane(provider: BrowserLaneProvider): () => void
+
+/**
+ * Register a vision grounding fallback provider for pixel-level UI localization.
+ * @param provider - Vision grounder provider implementation.
+ * @returns Disposer callback unregistering the provider.
+ */
+registerVisionGrounder(provider: VisionGrounderProvider): () => void
+
+/**
+ * Register an L1 native application connector (DOM / IPC / Office COM / CDP).
+ * @param connector - L1 connector implementation.
+ * @returns Disposer callback unregistering the connector.
+ */
+registerL1Connector(connector: L1ConnectorProvider): () => void
+
+/**
+ * Register a platform-specific observation backend factory.
+ * @param platform - Target Node.js OS platform identifier.
+ * @param factory - Backend factory invoked for the specified platform.
+ * @returns Disposer callback unregistering the platform adapter.
+ */
+registerPlatformAdapter(platform: NodeJS.Platform, factory: PlatformBackendFactory): () => void
+
+/**
+ * Register an isolated desktop skill store for recipe persistence and replay.
+ * @param store - Isolated desktop skill store implementation.
+ * @returns Disposer callback unregistering the skill store.
+ */
+registerSkillStore(store: DesktopSkillStoreLike): () => void
+```
+
+Source: [`packages/avenlo/observation/src/types.ts`](../../packages/avenlo/observation/src/types.ts)
+
 <a id="ctxavenloobservationui--observationuiremote"></a>
 
 ### `ctx.avenloObservationUi` — `ObservationUiRemote`
@@ -1333,6 +1421,18 @@ Source: [`packages/avenlo/observation/src/types.ts`](../../packages/avenlo/obser
 Exposes live session consent status, change stream, global observation/control settings, L0 ambient sense toggle, and immediate revocation to the owner's header capsule and settings page.
 
 ```ts cordis-catalog
+/**
+ * Drop session tracking metadata once a root session tears down.
+ * @param sessionId - Root session identity being torn down.
+ */
+forgetSession(sessionId: SessionId): void
+
+/**
+ * Publish a CoDrive overlay phase transition (`background` / `spotlight` / `paused`) to Ghost Spotlight & Pet HUD subscribers.
+ * @param event - Sanitized CoDrive state frame.
+ */
+publishCoDriveState(event: CoDriveEvent): void
+
 /**
  * Read the current `observe` and `control` privacy status for a Session.
  * @param sessionId - Target Session identifier.
@@ -1395,6 +1495,16 @@ setAmbientEnabledFromPulse(enabled: boolean): DesktopPulseSnapshot | undefined
 @Remote async setAmbientEnabled(enabled: boolean, signal: AbortSignal): Promise<ObservationUiStatus>
 
 /**
+ * Owner-only update for Vision Grounder sidecar (`groundingEndpoint`, `groundingModel`) and
+ * Co-Driving / Ghost Spotlight toggles (`coDriveEnabled`, `spotlightEnabled`), persisted atomically
+ * to `$DSH_HOME/avenlo/observation/settings.json` before notifying `watchSettings` subscribers.
+ * @param patch - Partial feature settings patch.
+ * @param signal - Request cancellation signal.
+ * @returns Updated {@link ObservationSettingsView}.
+ */
+@Remote async setFeatureSettings( patch: ObservationFeatureSettingsPatch, signal: AbortSignal, ): Promise<ObservationSettingsView>
+
+/**
  * Immediately revoke all `observe` and `control` grants for a Session, abort any pending prompts,
  * and clear its `avenlo-observation` `pluginState` domain.
  * @param sessionId - Target Session identifier whose permissions are revoked.
@@ -1419,7 +1529,61 @@ setAmbientEnabledFromPulse(enabled: boolean): DesktopPulseSnapshot | undefined
  * @returns Completion once every tracked session's grants and states are cleared.
  */
 @Remote revokeAll(signal: AbortSignal): Promise<void>
+
+/**
+ * Owner-only stream delivering ephemeral RAM-only R2 confirmation prompts and highlighted PNG previews
+ * for `sessionId` to Web UI modals and Desktop Pet HUD.
+ * @param sessionId - Target Session identifier.
+ * @param signal - Stream cancellation signal.
+ * @returns Async iterable of active {@link R2ConfirmationPreview} frames or `null` when idle/cleared.
+ */
+@Remote({ mode: 'stream' }) watchR2Prompt(sessionId: string, signal: AbortSignal): AsyncIterable<R2ConfirmationPreview | null>
+
+/**
+ * Owner-only lookup returning an active ephemeral RAM-only R2 confirmation preview by token.
+ * @param sessionId - Target Session identifier.
+ * @param token - Correlation token embedded in `[r2-preview:<token>]`.
+ * @param signal - Request cancellation signal.
+ * @returns Ephemeral {@link R2ConfirmationPreview} or `null` if expired or purged.
+ */
+@Remote getR2Preview(sessionId: string, token: string, signal: AbortSignal): R2ConfirmationPreview | null
+
+/**
+ * Owner-only stream broadcasting CoDrive Spotlight/Pet state transitions (`background` | `spotlight` | `paused`).
+ * @param signal - Stream cancellation signal.
+ * @returns Async iterable of {@link CoDriveEvent} frames.
+ */
+@Remote({ mode: 'stream' }) watchCoDrive(signal: AbortSignal): AsyncIterable<CoDriveEvent>
+
+/**
+ * Owner-only `< 10 ms` CoDrive hardware takeover interrupt: bumps `controlGeneration++`,
+ * aborts pending worker/control execution, invokes modifier key/button release, and pauses Spotlight.
+ * @param input - Optional target session and interrupt reason (`'wm_input' | 'esc' | 'panic'`).
+ * @param signal - Request cancellation signal.
+ * @returns Interrupt receipt with elapsed milliseconds and modifier-release status.
+ */
+@Remote async interruptCoDrive( input: { readonly sessionId?: string; readonly reason?: 'wm_input' | 'esc' | 'panic' }, signal: AbortSignal, ): Promise<{ readonly interrupted: true; readonly elapsedMs: number; readonly releasedModifiers: boolean }>
+
+/**
+ * Owner-only WS mux stream endpoint for `< 10 ms` CoDrive hardware takeover interrupt:
+ * enforces owner principal via `this.control(signal)`, invokes {@link interruptCoDrive},
+ * and yields `{ interrupted: true }`.
+ * @param input - Optional target session and interrupt reason (`'wm_input' | 'esc' | 'panic'`).
+ * @param signal - Stream cancellation signal.
+ * @returns Single-frame async iterable confirming `{ interrupted: true }`.
+ */
+@Remote({ mode: 'stream' }) async *coDriveInterruptStream( input: { readonly sessionId?: string; readonly reason?: 'wm_input' | 'esc' | 'panic' }, signal: AbortSignal, ): AsyncIterable<{ readonly interrupted: true }>
+
+/**
+ * Owner-only idle worker hibernation hook disposing persistent OCR and CUA worker processes
+ * when no requests are active.
+ * @param signal - Request cancellation signal.
+ * @returns Confirmation object `{ hibernated: true }` once idle workers are disposed.
+ */
+@Remote async hibernate(signal: AbortSignal): Promise<{ readonly hibernated: true }>
 ```
+
+Types: [SessionId](core.md)
 
 Source: [`packages/avenlo/observation/src/remote.ts`](../../packages/avenlo/observation/src/remote.ts)
 

@@ -152,6 +152,8 @@ interface UnitCell {
   observedSeq: SessionSeqCursor
   /** `[previousView, currentView]`; undefined slots mean no cached comparison. */
   readonly views: [unknown, unknown]
+  /** Read-side cached schema-validated wire view keyed by exact `state` identity (`Object.is`). */
+  validatedView?: { readonly state: unknown; readonly value: unknown } | undefined
 }
 
 /**
@@ -177,6 +179,11 @@ function cursorBefore(offset: SessionLogOffset): SessionSeqCursor {
   return offset === 0 ? -1 : SessionSeq(offset - 1)
 }
 
+/** Return a detached clone for object/array wire values while keeping primitives zero-copy. */
+function detachViewValue<T>(value: T): T {
+  return typeof value === 'object' && value !== null ? structuredClone(value) : value
+}
+
 /**
  * `ctx.sessionProjections`: the projection unit table and its drive. The
  * service subscribes to `session/event` once; every committed event passes
@@ -198,6 +205,10 @@ function cursorBefore(offset: SessionLogOffset): SessionSeqCursor {
 export class SessionProjectionRegistry extends Service {
   private readonly registrations = new Map<string, Registration>()
   private readonly listeners = new Set<ProjectionChangeListener>()
+  private readonly checkpointViewCache = new WeakMap<
+    ErasedDefinition,
+    WeakMap<ProjectionCheckpointRow, { readonly ver: number; readonly val: unknown; readonly value: unknown }>
+  >()
 
   /**
    * Create and install the registry as `ctx.sessionProjections`.
@@ -457,13 +468,25 @@ export class SessionProjectionRegistry extends Service {
       if (selected !== undefined && !selected.has(def.key)) continue
       const row = checkpoint[def.key]
       if (row === undefined || row.ver !== def.stateVersion) continue
+      let perRow = this.checkpointViewCache.get(def)
+      if (perRow === undefined) {
+        perRow = new WeakMap()
+        this.checkpointViewCache.set(def, perRow)
+      }
+      const cached = perRow.get(row)
+      if (cached !== undefined && cached.ver === row.ver && Object.is(cached.val, row.val)) {
+        values[def.key] = detachViewValue(cached.value)
+        continue
+      }
       let state: unknown
       try {
         state = def.stateSchema.parse(row.val)
       } catch {
         continue
       }
-      values[def.key] = def.wire.viewSchema.parse(def.wire.view(state))
+      const value = def.wire.viewSchema.parse(def.wire.view(state))
+      perRow.set(row, { ver: row.ver, val: row.val, value })
+      values[def.key] = detachViewValue(value)
     }
     return values
   }
@@ -556,20 +579,22 @@ export class SessionProjectionRegistry extends Service {
     baseSeq: SessionLogOffset,
   ): ProjectionSnapshot {
     const endSeq: SessionSeqCursor = events.at(-1)?.seq ?? cursorBefore(baseSeq)
+    const wireCells: Array<{ readonly registration: Registration; readonly cell: UnitCell }> = []
     let complete = true
     for (const registration of this.registrations.values()) {
       const current = registration.cells.get(session)
-      if (current?.observedSeq !== endSeq) {
+      if (current === undefined || current.observedSeq !== endSeq) {
         complete = false
         break
+      }
+      if (registration.def.wire !== undefined) {
+        wireCells.push({ registration, cell: current })
       }
     }
     if (complete) {
       const values: Record<string, unknown> = {}
-      for (const registration of this.registrations.values()) {
-        if (registration.def.wire === undefined) continue
-        const current = registration.cells.get(session) as UnitCell
-        values[registration.def.key] = this.viewCell(registration, current)
+      for (const { registration, cell } of wireCells) {
+        values[registration.def.key] = this.viewCell(registration, cell)
       }
       return { asOfSeq: endSeq, values }
     }
@@ -580,18 +605,32 @@ export class SessionProjectionRegistry extends Service {
       session.header,
       session.inheritedEventCount,
     )
+    const snapshotValues: Record<string, unknown> = { ...restored.snapshot.values }
     for (const registration of this.registrations.values()) {
       const row = restored.checkpoint[registration.def.key]
       if (row === undefined) continue
       const current = registration.cells.get(session)
       if (current !== undefined && current.observedSeq > row.seq) continue
-      registration.cells.set(session, {
-        state: row.val,
-        observedSeq: row.seq,
-        views: [undefined, undefined],
-      })
+      const hasValidatedView = registration.def.wire !== undefined
+        && Object.hasOwn(snapshotValues, registration.def.key)
+      if (hasValidatedView) {
+        const cachedValue = snapshotValues[registration.def.key]
+        registration.cells.set(session, {
+          state: row.val,
+          observedSeq: row.seq,
+          views: [undefined, undefined],
+          validatedView: { state: row.val, value: cachedValue },
+        })
+        snapshotValues[registration.def.key] = detachViewValue(cachedValue)
+      } else {
+        registration.cells.set(session, {
+          state: row.val,
+          observedSeq: row.seq,
+          views: [undefined, undefined],
+        })
+      }
     }
-    return restored.snapshot
+    return { asOfSeq: restored.snapshot.asOfSeq, values: snapshotValues }
   }
 
   /** Materialize every registered unit cell at the Session's current cursor. */
@@ -647,6 +686,7 @@ export class SessionProjectionRegistry extends Service {
       if (!Object.is(next, cell.state)) {
         cell.views[0] = cell.views[1]
         cell.views[1] = undefined
+        cell.validatedView = undefined
       }
       cell.state = next
       cell.observedSeq = SessionSeq(seq)
@@ -684,14 +724,21 @@ export class SessionProjectionRegistry extends Service {
       cell.observedSeq = event.seq
       const wire = registration.def.wire
       if (changed && wire !== undefined) {
+        cell.validatedView = undefined
         const views = cell.views
         views[0] = views[1]
         if (this.listeners.size > 0) {
           views[1] = wire.view(next)
           if (!Object.is(views[0], views[1])) {
             const value = wire.viewSchema.parse(views[1])
+            cell.validatedView = { state: next, value }
             for (const listener of this.listeners) {
-              listener(session, registration.def.key as Extract<keyof SessionProjectionMap, string>, value, event.seq)
+              listener(
+                session,
+                registration.def.key as Extract<keyof SessionProjectionMap, string>,
+                detachViewValue(value),
+                event.seq,
+              )
             }
           }
         } else {
@@ -703,11 +750,17 @@ export class SessionProjectionRegistry extends Service {
     }
   }
 
-  /** Return one schema-validated wire value. */
+  /** Return one cached or freshly schema-validated detached wire value. */
   private viewCell(registration: Registration, cell: UnitCell): unknown {
     const wire = registration.def.wire
     if (wire === undefined) throw new Error(`session projection ${JSON.stringify(registration.def.key)} has no wire view`)
-    return wire.viewSchema.parse(wire.view(cell.state))
+    const cached = cell.validatedView
+    if (cached !== undefined && Object.is(cached.state, cell.state)) {
+      return detachViewValue(cached.value)
+    }
+    const value = wire.viewSchema.parse(wire.view(cell.state))
+    cell.validatedView = { state: cell.state, value }
+    return detachViewValue(value)
   }
 }
 

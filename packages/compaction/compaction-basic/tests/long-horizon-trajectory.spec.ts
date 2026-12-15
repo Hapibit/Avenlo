@@ -372,7 +372,7 @@ describe('1M-window token ceilings and emotional/technical anchor integrity', ()
         }
       })
 
-      let userText = `Turn ${turn}: inspect module packages/compaction/compaction-basic/src/module-${turn % 8}.ts`
+      let userText = `Turn ${turn}: inspect module workspace/src/module-${turn % 8}.ts`
       if (turn === 1) {
         userText = [
           '叫我阿哲，我今天要赶一个上线窗口有点焦虑和疲惫，希望你回答尽量简洁直击重点。',
@@ -416,7 +416,7 @@ describe('1M-window token ceilings and emotional/technical anchor integrity', ()
       // Realistic tool-call cadence: reads, stale reads after edits, duplicate config reads,
       // failing->passing tests, and spill outputs.
       const callId = ToolCallId(`call-${turn}`)
-      const targetModule = `packages/compaction/compaction-basic/src/module-${turn % 8}.ts`
+      const targetModule = `workspace/src/module-${turn % 8}.ts`
       let toolName = 'read_file'
       let toolArgs = JSON.stringify({ path: targetModule })
       let toolOutput = makeCodePayload(targetModule, turn, 4_800)
@@ -428,13 +428,13 @@ describe('1M-window token ceilings and emotional/technical anchor integrity', ()
         toolOutput = 'Edited packages/compaction/compaction-basic/src/config.ts cleanly.'
       } else if (turn === 12) {
         toolName = 'run_command'
-        toolArgs = JSON.stringify({ command: 'vitest run packages/compaction/compaction-basic/tests/old-suite.spec.ts' })
-        toolOutput = 'FAIL packages/compaction/compaction-basic/tests/old-suite.spec.ts\nAssertionError: stale threshold'
+        toolArgs = JSON.stringify({ command: 'vitest run workspace/tests/old-suite.spec.ts' })
+        toolOutput = 'FAIL workspace/tests/old-suite.spec.ts\nAssertionError: stale threshold'
         isError = true
       } else if (turn === 14) {
         toolName = 'run_command'
-        toolArgs = JSON.stringify({ command: 'vitest run packages/compaction/compaction-basic/tests/old-suite.spec.ts' })
-        toolOutput = 'PASS packages/compaction/compaction-basic/tests/old-suite.spec.ts (all tests passed)'
+        toolArgs = JSON.stringify({ command: 'vitest run workspace/tests/old-suite.spec.ts' })
+        toolOutput = 'PASS workspace/tests/old-suite.spec.ts (all tests passed)'
       } else if (turn % 15 === 0) {
         toolName = 'read_file'
         toolArgs = JSON.stringify({ path: 'packages/compaction/compaction-basic/src/types.ts' })
@@ -539,7 +539,7 @@ describe('1M-window token ceilings and emotional/technical anchor integrity', ()
     expect(serializedFinal).toContain('TargetPressureConfigError')
     expect(serializedFinal).toContain('error TS2375')
     expect(serializedFinal).toContain('/tmp/typecheck-spill-42.log')
-    expect(serializedFinal).not.toContain('FAIL packages/compaction/compaction-basic/tests/old-suite.spec.ts')
+    expect(serializedFinal).not.toContain('FAIL workspace/tests/old-suite.spec.ts')
     expect(serializedFinal).toContain('阿哲')
     expect(serializedFinal).toContain('一起庆祝')
   })

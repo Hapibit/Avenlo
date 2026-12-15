@@ -113,15 +113,8 @@ export interface PreparedReconcileItem {
   readonly added: boolean
 }
 
-/** Loaded collection, appearances, and exact serialized bytes produced by {@link loadOrInitializeCollectionOnDisk}. */
-export interface LoadedOpenCollection {
-  readonly collection: PetCollectionState
-  readonly appearances: Map<PetId, ValidatedAppearance | null>
-  readonly persistedBytes: Buffer
-}
-
 /** 以已验证的常驻形象登记阶段 1，保留独立的成长开关与形象修订。 */
-export function initializeStandingStage(
+function initializeStandingStage(
   state: PetState,
   appearance: Pick<ValidatedAppearance, 'id' | 'version'>,
 ): PetState {
@@ -130,21 +123,31 @@ export function initializeStandingStage(
 }
 
 /** Provision the built-in appearance and initial growth stage onto an untouched default pet state. */
-export function provisionBuiltin(state: PetState, appearance: ValidatedAppearance): PetState {
+function provisionBuiltin(state: PetState, appearance: ValidatedAppearance): PetState {
   return initializeStandingStage(updateState(state, {
     appearance: { id: appearance.id, version: appearance.version },
     enabled: true,
   }), appearance)
 }
 
-/** Replace `runtime.pending` while releasing any previously held candidate asset lease. */
+/**
+ * Replace `runtime.pending` while releasing any previously held candidate asset lease.
+ * @param runtime - Target live pet runtime.
+ * @param next - New pending appearance candidate, or `undefined` to clear.
+ */
 export function replacePending(runtime: PetRuntime, next?: Pending): void {
   const previous = runtime.pending
   runtime.pending = next
   previous?.releaseAsset()
 }
 
-/** Construct a fresh in-memory {@link PetRuntime} for a validated durable pet state. */
+/**
+ * Construct a fresh in-memory {@link PetRuntime} for a validated durable pet state.
+ * @param state - Validated persisted pet state.
+ * @param appearance - Loaded validated appearance, or `null` when unassigned.
+ * @param limits - Resolved bounded runtime limits.
+ * @returns Initialized runtime record ready for tracking.
+ */
 export function createPetRuntime(
   state: PetState,
   appearance: ValidatedAppearance | null,
@@ -170,7 +173,7 @@ export function createPetRuntime(
 }
 
 /** Load and deduplicate all validated appearances referenced by `collection`. */
-export async function loadCollectionAppearances(
+async function loadCollectionAppearances(
   collection: PetCollectionState,
   assets: PetAssets,
 ): Promise<Map<PetId, ValidatedAppearance | null>> {
@@ -193,6 +196,12 @@ export async function loadCollectionAppearances(
 /**
  * Load, migrate (format-1 -> format-2), or auto-provision the durable pet collection on disk
  * while holding the state file lock.
+ * @param path - Absolute path to the persisted collection JSON file.
+ * @param autoProvisionBuiltin - Whether to install and select the built-in appearance on fresh setups.
+ * @param limits - Resolved bounded collection and snapshot limits.
+ * @param assets - Appearance asset store used to load or install assets.
+ * @param signal - Cancellation signal for disk and asset I/O.
+ * @returns Loaded collection state, appearance map, serialized bytes, and disk commit callback.
  */
 export async function loadOrInitializeCollectionOnDisk(
   path: string,
@@ -281,7 +290,7 @@ export async function loadOrInitializeCollectionOnDisk(
 }
 
 /** Project the raw, unbudgeted {@link PetView} for one live pet runtime. */
-export function projectRawRuntimeView(
+function projectRawRuntimeView(
   runtime: PetRuntime,
   work: ReadonlyMap<string, PetWorkEntry>,
   now = Date.now(),
@@ -309,7 +318,14 @@ export function projectRawRuntimeView(
   }
 }
 
-/** Project one live pet runtime view fitted within `maxSnapshotBytes`. */
+/**
+ * Project one live pet runtime view fitted within `maxSnapshotBytes`.
+ * @param runtime - Target live pet runtime.
+ * @param work - Active session work entries keyed by session ID.
+ * @param maxSnapshotBytes - Configured maximum domain snapshot byte limit.
+ * @param now - Evaluation timestamp in epoch milliseconds.
+ * @returns Budget-fitted {@link PetView}.
+ */
 export function projectRuntimeView(
   runtime: PetRuntime,
   work: ReadonlyMap<string, PetWorkEntry>,
@@ -319,7 +335,16 @@ export function projectRuntimeView(
   return fitPetWorkBudget(projectRawRuntimeView(runtime, work, now), maxSnapshotBytes)
 }
 
-/** Project a prospective post-write view for budget verification before atomic commit. */
+/**
+ * Project a prospective post-write view for budget verification before atomic commit.
+ * @param runtime - Target live pet runtime.
+ * @param next - Prospective updated pet state.
+ * @param appearance - Prospective validated appearance, or `null`.
+ * @param work - Active session work entries keyed by session ID.
+ * @param maxSnapshotBytes - Configured maximum domain snapshot byte limit.
+ * @param now - Evaluation timestamp in epoch milliseconds.
+ * @returns Budget-fitted prospective {@link PetView}.
+ */
 export function projectCandidateView(
   runtime: PetRuntime,
   next: PetState,
@@ -341,7 +366,12 @@ export function projectCandidateView(
   }, maxSnapshotBytes)
 }
 
-/** Project an in-memory collection summary directly from live runtimes without touching disk. */
+/**
+ * Project an in-memory collection summary directly from live runtimes without touching disk.
+ * @param collectionRevision - Current collection revision counter.
+ * @param runtimes - Live pet runtimes keyed by pet ID.
+ * @returns Collection summary view for domain publishing.
+ */
 export function projectCachedCollectionView(
   collectionRevision: number,
   runtimes: ReadonlyMap<PetId, PetRuntime>,
@@ -360,7 +390,11 @@ export function projectCachedCollectionView(
   }
 }
 
-/** Read the primary pet's cached enabled flag and normalized desktop-interaction preferences. */
+/**
+ * Read the primary pet's cached enabled flag and normalized desktop-interaction preferences.
+ * @param runtimes - Live pet runtimes keyed by pet ID.
+ * @returns Cached enabled state and interaction config, or `undefined` when no pets exist.
+ */
 export function projectCachedDesktopInteraction(
   runtimes: ReadonlyMap<PetId, PetRuntime>,
 ): { readonly enabled: boolean; readonly config: PetDesktopInteractionConfig } | undefined {
@@ -372,7 +406,13 @@ export function projectCachedDesktopInteraction(
   }
 }
 
-/** Check whether any pet or growth stage in `collection` references `(id, version)`. */
+/**
+ * Check whether any pet or growth stage in `collection` references `(id, version)`.
+ * @param collection - Persisted pet collection state.
+ * @param id - Target appearance ID.
+ * @param version - Target appearance version.
+ * @returns `true` if any pet or growth stage references the appearance version.
+ */
 export function collectionReferencesAppearance(
   collection: PetCollectionState,
   id: string,
@@ -384,7 +424,12 @@ export function collectionReferencesAppearance(
   )
 }
 
-/** Build a reset cloned {@link PetState} from a template pet with offset placement. */
+/**
+ * Build a reset cloned {@link PetState} from a template pet with offset placement.
+ * @param template - Source template pet state.
+ * @param validName - Validated display name for the cloned pet.
+ * @returns Reset cloned pet state ready for collection persistence.
+ */
 export function buildClonedPetState(template: PetState, validName: string): PetState {
   const clone = structuredClone(template)
   clone.revision = 0
@@ -397,7 +442,39 @@ export function buildClonedPetState(template: PetState, validName: string): PetS
   return clone
 }
 
-/** Pre-validate state, write budget, and pending-appearance snapshot budget before installing an appearance. */
+/**
+ * Project a prospective pending-appearance view fitted within `maxSnapshotBytes` consistently with runtime views.
+ * @param params - Runtime, preview appearance, work entries, and snapshot budget options.
+ * @returns Budget-fitted {@link PetView} carrying the prospective pending appearance.
+ */
+export function projectPendingCandidateView(params: {
+  readonly runtime: PetRuntime
+  readonly preview: ValidatedAppearance
+  readonly appearanceRevision: number
+  readonly work: ReadonlyMap<string, PetWorkEntry>
+  readonly maxSnapshotBytes: number
+  readonly requestId?: string
+  readonly now?: number
+}): PetView {
+  const { runtime, preview, appearanceRevision, work, maxSnapshotBytes, requestId = '0'.repeat(36), now = Date.now() } = params
+  const base = projectRawRuntimeView(runtime, work, now)
+  const { state, appearance } = runtime
+  return fitPetWorkBudget({
+    ...base,
+    appearance: appearance && state.appearance
+      ? projectPublicAppearance(appearance, state.appearance.revision, false)
+      : null,
+    pendingAppearance: {
+      requestId,
+      ...projectPublicAppearance(preview, appearanceRevision),
+    },
+  }, maxSnapshotBytes)
+}
+
+/**
+ * Pre-validate state, write budget, and pending-appearance snapshot budget before installing an appearance.
+ * @param params - Current state, runtime, preview appearance, limits, and active work map.
+ */
 export function assertImportAppearanceCandidateBudget(params: {
   readonly current: PetState
   readonly runtime: PetRuntime
@@ -423,19 +500,26 @@ export function assertImportAppearanceCandidateBudget(params: {
   if (changing) {
     const selection = validated.appearance
     if (selection === null) throw new Error('pet: imported appearance selection required')
-    assertPetViewBudget({
-      ...projectRuntimeView(runtime, work, limits.maxSnapshotBytes),
-      pendingAppearance: {
-        requestId: '0'.repeat(36),
-        ...projectPublicAppearance(preview, selection.revision),
-      },
-    }, limits.maxSnapshotBytes)
+    assertPetViewBudget(
+      projectPendingCandidateView({
+        runtime,
+        preview,
+        appearanceRevision: selection.revision,
+        work,
+        maxSnapshotBytes: limits.maxSnapshotBytes,
+      }),
+      limits.maxSnapshotBytes,
+    )
   }
 }
 
 /**
  * Consume a live renderer gesture once, or a completed owner-requested feeding playback
  * on `runtime`, updating interaction timestamps and sleep state.
+ * @param runtime - Target live pet runtime.
+ * @param generation - Renderer generation expected by the caller.
+ * @param token - Monotonic sleep/gesture ordinal or completed feeding playback ID.
+ * @returns `true` when the interaction token was accepted and applied.
  */
 export function claimRuntimeUserInteraction(
   runtime: PetRuntime,
@@ -480,7 +564,11 @@ export function claimRuntimeUserInteraction(
   return true
 }
 
-/** Attach an optional one-shot startup greeting payload to a ready pet view. */
+/**
+ * Attach an optional one-shot startup greeting payload to a ready pet view.
+ * @param params - Base view, pet identity, greeting state trackers, and greeting options.
+ * @returns Updated {@link PetView} with startup greeting or explicit `null` when suppressed.
+ */
 export function applyStartupGreetingIfEligible(params: {
   readonly view: PetView
   readonly petId: PetId
@@ -522,6 +610,8 @@ export function applyStartupGreetingIfEligible(params: {
 /**
  * Validate an externally updated pet collection, load any changed appearances, and
  * verify view/collection byte budgets before mutating live runtimes.
+ * @param params - External collection read, current revision, runtimes, assets, limits, and guards.
+ * @returns Staged per-pet updates ready for atomic commit into live runtimes.
  */
 export async function prepareExternalReconcile(params: {
   readonly collection: PetCollectionRead
@@ -576,7 +666,11 @@ export async function prepareExternalReconcile(params: {
   }
 }
 
-/** Apply validated external reconcile removals and updates to live runtimes. */
+/**
+ * Apply validated external reconcile removals and updates to live runtimes.
+ * @param params - Committed collection, runtime map, staged changes, and whisper/invalidation callbacks.
+ * @returns Lists of removed and updated {@link PetRuntime} entries.
+ */
 export function applyExternalReconcile(params: {
   readonly collection: PetCollectionState
   readonly runtimes: Map<PetId, PetRuntime>
@@ -632,7 +726,10 @@ export class PetWorkTracker {
 
   constructor(private readonly host: PetWorkTrackerHost) {}
 
-  /** Read-only view of active work-state entries for view arbitration. */
+  /**
+   * Read-only view of active work-state entries for view arbitration.
+   * @returns Read-only map of active session work entries keyed by session ID.
+   */
   entries(): ReadonlyMap<string, PetWorkEntry> {
     return this.work
   }
@@ -671,7 +768,13 @@ export class PetWorkTracker {
     this.workExpiryTimer = timer
   }
 
-  /** Update or remove one root Session's work-state arbitration entry. */
+  /**
+   * Update or remove one root Session's work-state arbitration entry.
+   * @param sessionId - Owning root Session ID.
+   * @param state - Next work state, or `null` to clear the entry.
+   * @param task - Optional activity task label.
+   * @param title - Optional Session display title (clamped to 24 code points).
+   */
   setWork(sessionId: string, state: PetWorkState | null, task?: string | null, title?: string | null): void {
     this.host.assertLive()
     if (state === null) {
@@ -701,7 +804,11 @@ export class PetWorkTracker {
     this.host.onWorkChanged()
   }
 
-  /** Attach or clear the current todo task label on an existing active work entry. */
+  /**
+   * Attach or clear the current todo task label on an existing active work entry.
+   * @param sessionId - Owning root Session ID.
+   * @param task - Active to-do task label, or `null` to clear.
+   */
   setWorkTask(sessionId: string, task: string | null): void {
     this.host.assertLive()
     const entry = this.work.get(sessionId)
@@ -714,7 +821,11 @@ export class PetWorkTracker {
     this.host.onWorkChanged()
   }
 
-  /** Clear any cached work-state arbitration entry when a root Session is disposed. */
+  /**
+   * Clear any cached work-state arbitration entry when a root Session is disposed.
+   * @param sessionId - Disposed root Session ID.
+   * @returns `true` if an existing entry was removed.
+   */
   clearWork(sessionId: string): boolean {
     if (!this.host.isActive()) return false
     if (!this.work.delete(sessionId)) return false
@@ -739,12 +850,21 @@ const WATCHER_POLL_MS = 5000
 const STATE_READ_RETRY_MS = [25, 50, 100] as const
 const TRANSIENT_READ_ERRORS = new Set(['EACCES', 'EAGAIN', 'EBUSY', 'EMFILE', 'ENFILE', 'ENOENT', 'EPERM'])
 
-/** Check whether a filesystem error code represents a transient retryable read error. */
+/**
+ * Check whether a filesystem error code represents a transient retryable read error.
+ * @param error - Caught error value from file I/O.
+ * @returns `true` if the error code is a transient lock/open race code.
+ */
 export function isTransientReadError(error: unknown): boolean {
   return error instanceof Error && 'code' in error && typeof error.code === 'string' && TRANSIENT_READ_ERRORS.has(error.code)
 }
 
-/** Read raw pet state bytes with short bounded backoff for transient Windows/POSIX lock races. */
+/**
+ * Read raw pet state bytes with short bounded backoff for transient Windows/POSIX lock races.
+ * @param path - Absolute path to the persisted collection JSON file.
+ * @param signal - Cancellation signal aborting pending retries.
+ * @returns Raw file contents buffer.
+ */
 export async function readStateBytesWithRetry(path: string, signal: AbortSignal): Promise<Buffer> {
   let retries = 0
   while (true) {
@@ -820,7 +940,11 @@ export class PetFileWatcher {
   }
 }
 
-/** Cancel active playback/whisper/pending candidate and dispose playback resources for a removed pet. */
+/**
+ * Cancel active playback/whisper/pending candidate and dispose playback resources for a removed pet.
+ * @param runtime - Removed live pet runtime.
+ * @param clearWhisper - Callback to clear any active whisper request on `runtime`.
+ */
 export function teardownRemovedRuntime(
   runtime: PetRuntime,
   clearWhisper: (runtime: PetRuntime, removal: 'now' | 'deferred' | 'none') => void,
@@ -834,7 +958,12 @@ export function teardownRemovedRuntime(
   runtime.playback.dispose()
 }
 
-/** Resolve an optional pet identifier against live runtimes (`LEGACY_PET_ID` preferred). */
+/**
+ * Resolve an optional pet identifier against live runtimes (`LEGACY_PET_ID` preferred).
+ * @param runtimes - Live pet runtimes keyed by pet ID.
+ * @param petId - Optional caller-supplied pet ID.
+ * @returns Resolved {@link PetId}, or `undefined` when no pets exist.
+ */
 export function resolveOptionalRuntimePetId(
   runtimes: ReadonlyMap<PetId, PetRuntime>,
   petId: PetId | string | undefined,
@@ -843,7 +972,12 @@ export function resolveOptionalRuntimePetId(
   return runtimes.has(LEGACY_PET_ID) ? LEGACY_PET_ID : [...runtimes.keys()][0]
 }
 
-/** Resolve an optional pet identifier against a durable collection snapshot. */
+/**
+ * Resolve an optional pet identifier against a durable collection snapshot.
+ * @param collection - Persisted pet collection state.
+ * @param petId - Optional caller-supplied pet ID.
+ * @returns Resolved {@link PetId}, or `undefined` when the collection is empty.
+ */
 export function resolveCollectionTargetPetId(
   collection: PetCollectionState,
   petId: PetId | string | undefined,
@@ -854,7 +988,13 @@ export function resolveCollectionTargetPetId(
   return firstKey === undefined ? undefined : parsePetId(firstKey)
 }
 
-/** Build the updated {@link PetState} recording a surfaced digest timestamp, or `undefined` if already current. */
+/**
+ * Build the updated {@link PetState} recording a surfaced digest timestamp, or `undefined` if already current.
+ * @param current - Current persisted pet state.
+ * @param cleanId - Trimmed surfaced digest item identifier.
+ * @param atMs - Timestamp when the digest item surfaced, in epoch milliseconds.
+ * @returns Updated {@link PetState} with incremented revision, or `undefined` if unchanged.
+ */
 export function buildNextSurfacedDigestState(
   current: PetState,
   cleanId: string,
@@ -874,7 +1014,13 @@ export function buildNextSurfacedDigestState(
   return next
 }
 
-/** Apply or clear a sanitized transient mood label on the target runtime. */
+/**
+ * Apply or clear a sanitized transient mood label on the target runtime.
+ * @param runtimes - Live pet runtimes keyed by pet ID.
+ * @param petId - Target pet ID, or `undefined` for the primary pet.
+ * @param moodLabel - Transient mood label to apply, or `undefined` to clear.
+ * @returns Applied sanitized mood label, or `undefined` when cleared or pet missing.
+ */
 export function applyRuntimeMoodLabel(
   runtimes: ReadonlyMap<PetId, PetRuntime>,
   petId: PetId | string | undefined,
@@ -889,7 +1035,12 @@ export function applyRuntimeMoodLabel(
   return next
 }
 
-/** Check whether explicit user-initiated sleep is active on the target pet (or any pet when omitted). */
+/**
+ * Check whether explicit user-initiated sleep is active on the target pet (or any pet when omitted).
+ * @param runtimes - Live pet runtimes keyed by pet ID.
+ * @param petId - Optional target pet ID; checks all pets when omitted.
+ * @returns `true` when the target pet (or any pet) is in explicit user sleep.
+ */
 export function isRuntimeUserSleeping(
   runtimes: ReadonlyMap<PetId, PetRuntime>,
   petId?: PetId | string,
@@ -901,7 +1052,13 @@ export function isRuntimeUserSleeping(
   return false
 }
 
-/** Record an in-memory tactile gesture, treat, or sleep/wake transition on an enabled pet runtime. */
+/**
+ * Record an in-memory tactile gesture, treat, or sleep/wake transition on an enabled pet runtime.
+ * @param runtimes - Live pet runtimes keyed by pet ID.
+ * @param petId - Target pet ID, or `undefined` for the primary pet.
+ * @param action - Interactive tactile, feeding, or sleep/wake action name.
+ * @returns `true` if the target pet exists and is enabled.
+ */
 export function recordRuntimePetInteraction(
   runtimes: ReadonlyMap<PetId, PetRuntime>,
   petId: PetId | string | undefined,
@@ -917,7 +1074,13 @@ export function recordRuntimePetInteraction(
   return true
 }
 
-/** Resolve the action catalog for either the current or pending appearance of `runtime`. */
+/**
+ * Resolve the action catalog for either the current or pending appearance of `runtime`.
+ * @param runtime - Target live pet runtime.
+ * @param id - Appearance ID to inspect.
+ * @param version - Appearance version to inspect.
+ * @returns Action catalog for the matching current or pending appearance.
+ */
 export function projectCatalogForRuntime(runtime: PetRuntime, id: string, version: string): PetCatalog {
   const current = runtime.appearance
   const selected = runtime.state.appearance
@@ -931,7 +1094,11 @@ export function projectCatalogForRuntime(runtime: PetRuntime, id: string, versio
   throw new Error('pet: catalog appearance not current or pending')
 }
 
-/** Validate a growth stage transition request and build the next candidate {@link PetState}. */
+/**
+ * Validate a growth stage transition request and build the next candidate {@link PetState}.
+ * @param params - Runtime, current state, target stage, idempotency event ID, and limits.
+ * @returns Duplicate marker when already processed, or next candidate state.
+ */
 export function buildGrowthTransitionState(params: {
   readonly runtime: PetRuntime
   readonly current: PetState
@@ -956,7 +1123,11 @@ export function buildGrowthTransitionState(params: {
   return { duplicate: false, next }
 }
 
-/** Validate readiness/budget and create an accepted playback command record on `runtime`. */
+/**
+ * Validate readiness/budget and create an accepted playback command record on `runtime`.
+ * @param params - Runtime, identity, action name, command ID, work map, and snapshot budget.
+ * @returns Newly created accepted {@link PlaybackRecord}.
+ */
 export function dispatchRuntimePlayback(params: {
   readonly runtime: PetRuntime
   readonly petId: PetId
@@ -1003,7 +1174,13 @@ export function dispatchRuntimePlayback(params: {
   return record
 }
 
-/** Validate a renderer playback receipt against `runtime` and record it into `runtime.playback`. */
+/**
+ * Validate a renderer playback receipt against `runtime` and record it into `runtime.playback`.
+ * @param runtime - Target live pet runtime.
+ * @param petId - Expected pet ID owning `runtime`.
+ * @param receipt - Playback lifecycle receipt reported by the renderer.
+ * @returns Recorded {@link PlaybackOutcome} status.
+ */
 export function reportRuntimePlayback(runtime: PetRuntime, petId: PetId, receipt: PlaybackReport): PlaybackOutcome {
   if (receipt.petId !== petId) return 'identity-mismatch'
   const active = runtime.command
@@ -1017,7 +1194,11 @@ export function reportRuntimePlayback(runtime: PetRuntime, petId: PetId, receipt
   return runtime.playback.report(receipt)
 }
 
-/** Validate and stage a cloned pet collection root and runtime before atomic disk commit. */
+/**
+ * Validate and stage a cloned pet collection root and runtime before atomic disk commit.
+ * @param params - Collection read, template pet ID, validated name, expected revision, limits, assets, and work map.
+ * @returns New pet ID, committed collection snapshot, initialized runtime, and serialized JSON.
+ */
 export async function stageAddedPetCollection(params: {
   readonly collection: PetCollectionRead
   readonly templateId: PetId
@@ -1057,7 +1238,11 @@ export async function stageAddedPetCollection(params: {
   }
 }
 
-/** Validate and stage a pet-removal collection root before atomic disk commit. */
+/**
+ * Validate and stage a pet-removal collection root before atomic disk commit.
+ * @param params - Collection read, pet ID to remove, expected revision, and collection limits.
+ * @returns Committed collection snapshot and serialized JSON.
+ */
 export function stageRemovedPetCollection(params: {
   readonly collection: PetCollectionRead
   readonly petId: PetId

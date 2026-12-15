@@ -64,7 +64,7 @@ import type {
 import { memoryValidity } from './validity.ts'
 
 /** In-memory derived retrieval usage & feedback utility snapshot for one memory record. */
-export interface RetrievalStatSnapshot {
+interface RetrievalStatSnapshot {
   count: number
   lastRetrievedAt: string
   utilityScore: number
@@ -136,13 +136,13 @@ export class MemoryUsageTracker {
    * @returns Cloned record with overlaid usage counters.
    */
   overlayUsage(record: MemoryRecord): MemoryRecord {
-    const cloned = structuredClone(record)
     const stat = this.retrievalStatsCache.get(record.id)
-    if (stat !== undefined) {
-      cloned.useCount = Math.max(cloned.useCount, stat.count)
-      cloned.lastUsedAt = newerIsoTimestamp(cloned.lastUsedAt, stat.lastRetrievedAt)
+    if (stat === undefined) return { ...record }
+    return {
+      ...record,
+      useCount: Math.max(record.useCount, stat.count),
+      lastUsedAt: newerIsoTimestamp(record.lastUsedAt, stat.lastRetrievedAt),
     }
-    return cloned
   }
 
   /**
@@ -774,7 +774,7 @@ export function computeNextCommitSeq(
 
 /** Prepared mutation delta produced before writing `memories.json` in `MemoryStore.mutate`. */
 export interface PreparedMutationCommitDelta {
-  readonly beforeById: Map<MemoryId, ReturnType<typeof contentRevision>>
+  readonly beforeById: Map<MemoryId, MemoryRecord>
   readonly changedRecords: MemoryRecord[]
   readonly newActiveRecords: MemoryRecord[]
   readonly replacedOldIds: MemoryId[]
@@ -785,13 +785,97 @@ export interface PreparedMutationCommitDelta {
 }
 
 /**
+ * Compare two memory records for content-level changes ignoring mutable retrieval counters.
+ * @param prev - Previous memory record snapshot.
+ * @param next - Candidate next memory record snapshot.
+ * @returns `true` when all content, metadata, status, and scheduling fields match.
+ */
+function sameContentRevision(prev: MemoryRecord, next: MemoryRecord): boolean {
+  if (prev === next) return true
+  return prev.id === next.id
+    && prev.factId === next.factId
+    && prev.text === next.text
+    && prev.status === next.status
+    && prev.category === next.category
+    && prev.domain === next.domain
+    && prev.kind === next.kind
+    && prev.topic === next.topic
+    && prev.mastery === next.mastery
+    && prev.createdAt === next.createdAt
+    && prev.approvedBy === next.approvedBy
+    && prev.replaces === next.replaces
+    && prev.supersededBy === next.supersededBy
+    && prev.invalidatedBy === next.invalidatedBy
+    && prev.expiresAt === next.expiresAt
+    && prev.validFrom === next.validFrom
+    && prev.validTo === next.validTo
+    && prev.serialNo === next.serialNo
+    && prev.txId === next.txId
+    && prev.bodyRef === next.bodyRef
+    && prev.contextCondition === next.contextCondition
+    && prev.trustTier === next.trustTier
+    && prev.transferability === next.transferability
+    && prev.artifactRef === next.artifactRef
+    && prev.slotKey === next.slotKey
+    && (prev.scope === next.scope || isDeepStrictEqual(prev.scope, next.scope))
+    && (prev.source === next.source || isDeepStrictEqual(prev.source, next.source))
+    && (prev.tags === next.tags || isDeepStrictEqual(prev.tags, next.tags))
+    && (prev.globs === next.globs || isDeepStrictEqual(prev.globs, next.globs))
+    && (prev.facets === next.facets || isDeepStrictEqual(prev.facets, next.facets))
+    && (prev.anchoredPaths === next.anchoredPaths || isDeepStrictEqual(prev.anchoredPaths, next.anchoredPaths))
+    && (prev.derivedFrom === next.derivedFrom || isDeepStrictEqual(prev.derivedFrom, next.derivedFrom))
+    && (prev.historyFrom === next.historyFrom || isDeepStrictEqual(prev.historyFrom, next.historyFrom))
+    && (prev.fsrs === next.fsrs || isDeepStrictEqual(prev.fsrs, next.fsrs))
+    && (prev.proceduralSkill === next.proceduralSkill || isDeepStrictEqual(prev.proceduralSkill, next.proceduralSkill))
+    && (prev.beliefState === next.beliefState || isDeepStrictEqual(prev.beliefState, next.beliefState))
+}
+
+function sameJsonItemArray<T>(prev: readonly T[], next: readonly T[]): boolean {
+  if (prev === next) return true
+  if (prev.length !== next.length) return false
+  for (let i = 0; i < prev.length; i += 1) {
+    if (prev[i] !== next[i] && !isDeepStrictEqual(prev[i], next[i])) return false
+  }
+  return true
+}
+
+/**
+ * Compare two durable {@link MemoryDocument} snapshots ignoring mutable record usage fields
+ * (`useCount`, `lastUsedAt`) without allocating cloned arrays or objects.
+ * @param prev - Previous document snapshot.
+ * @param next - Candidate next document snapshot.
+ * @returns `true` if format, cautious flag, drafts, approvals, evolutions, or any record content changed.
+ */
+export function hasNonUsageMemoryDocumentChanges(prev: MemoryDocument, next: MemoryDocument): boolean {
+  if (prev === next) return false
+  if (
+    prev.format !== next.format
+    || prev.cautious !== next.cautious
+    || prev.records.length !== next.records.length
+    || !sameJsonItemArray(prev.drafts, next.drafts)
+    || !sameJsonItemArray(prev.approvals, next.approvals)
+    || !sameJsonItemArray(prev.evolutions, next.evolutions)
+  ) {
+    return true
+  }
+  for (let i = 0; i < prev.records.length; i += 1) {
+    const prevRow = prev.records[i]
+    const nextRow = next.records[i]
+    if (prevRow === undefined || nextRow === undefined || !sameContentRevision(prevRow, nextRow)) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
  * Assign monotonic serial numbers, transaction IDs, card body references, and stale-suspect flags
  * onto `next`, then overlay in-memory derived usage stats prior to atomic commit.
  * @param params - Pre-commit snapshot, candidate next document, watermarks, and tracker helpers.
  * @returns Prepared mutation commit delta.
  */
 export function prepareMutationCommitDelta(params: {
-  readonly before: MemoryDocument
+  readonly before: Pick<MemoryDocument, 'records'>
   readonly next: MemoryDocument
   readonly currentCommitSeq: number
   readonly diskHead: MemoryCommitHead | undefined
@@ -800,7 +884,8 @@ export function prepareMutationCommitDelta(params: {
   readonly anchorLabelForScope: (scope: MemoryScope) => string | undefined
 }): PreparedMutationCommitDelta {
   const { before, next, currentCommitSeq, diskHead, runtimeDb, usageTracker, anchorLabelForScope } = params
-  const beforeById = new Map(before.records.map(row => [row.id, contentRevision(row)]))
+  const beforeById = new Map<MemoryId, MemoryRecord>()
+  for (const row of before.records) beforeById.set(row.id, row)
   const changedRecords: MemoryRecord[] = []
   const changedIdSet = new Set<MemoryId>()
   const markChanged = (row: MemoryRecord): void => {
@@ -814,12 +899,15 @@ export function prepareMutationCommitDelta(params: {
   const derivedIds: MemoryId[] = []
   const nextCommitSeq = computeNextCommitSeq(currentCommitSeq, next, diskHead)
   const txId = `tx_${randomUUID().slice(0, 12)}`
-  const activeCount = next.records.filter(r => r.status === 'active').length
+  let activeCount = 0
+  for (const r of next.records) {
+    if (r.status === 'active') activeCount += 1
+  }
   const useTwoLevelBucket = activeCount > 500
 
   for (const row of next.records) {
     const prev = beforeById.get(row.id)
-    if (prev === undefined || !isDeepStrictEqual(prev, contentRevision(row))) {
+    if (prev === undefined || !sameContentRevision(prev, row)) {
       if (prev === undefined) {
         row.serialNo = nextCommitSeq
         row.txId = txId

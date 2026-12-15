@@ -36,11 +36,11 @@ Every package below exports a Cordis plugin that a bundle patch can name in a Lo
 | Package | Config | Description |
 |---|---|---|
 | `@deepseek-ai/dsh-avenlo-companion` | yes | Avenlo global persona, mood and canonical physiology with private life/body storage and owner UI Remotes |
-| `@deepseek-ai/dsh-avenlo-explain` | yes | Avenlo interactive explanation widget Host tool projecting validated offline HTML fragments into durable tool/result metadata |
-| `@deepseek-ai/dsh-avenlo-graph` | no | Avenlo graph file tools for reading and writing .graph.json inside the session cwd |
+| `@deepseek-ai/dsh-avenlo-explain` | yes | Avenlo interactive explanation widget and on-demand read-only PTC Host tools for root Agents |
+| `@deepseek-ai/dsh-avenlo-graph` | no | Avenlo graph file Host plugin providing .graph.json read/write/patch/material tools, isomorphic compound layout, and root-Session selection projection |
 | `@deepseek-ai/dsh-avenlo-memory` | yes | Avenlo scoped local memory, in-turn evolution and bounded recent notes |
-| `@deepseek-ai/dsh-avenlo-observation` | yes | Avenlo computer observation plugin with split observe vs control user consent and plugin-state projection |
-| `@deepseek-ai/dsh-avenlo-pet` | yes | Avenlo session-bound desktop pet settings, actions and confirmed appearance growth |
+| `@deepseek-ai/dsh-avenlo-observation` | yes | Avenlo computer observation plugin with split observe/control consent, L0 ambient pulse, UI Automation snapshots, @trycua/cua-driver integration, and settings/revocation Remote |
+| `@deepseek-ai/dsh-avenlo-pet` | yes | Avenlo session-bound desktop pet with reversible file organizer, desktop watcher, proactive/flow-break/inner-state schedulers, personal todos, whispers, and appearance growth |
 | `@deepseek-ai/dsh-avenlo-practice` | yes | Avenlo optional session-scoped practice boundary guard with root-to-subagent inheritance and plugin-state projection |
 | `@deepseek-ai/dsh-avenlo-voice` | yes | Avenlo realtime voice: Aliyun DashScope realtime provider and DSH session delegation. |
 
@@ -85,10 +85,11 @@ Every package below exports a Cordis plugin that a bundle patch can name in a Lo
 | `@deepseek-ai/dsh-client-ui-attachment` | no | Dynamic attachment presentation plugin for conversation input, message-image, and trajectory image slots |
 | `@deepseek-ai/dsh-client-ui-avenlo-explain` | no | Avenlo sandboxed interactive explanation widget tool card with offline CSP, theme bridge, and composer draft relay |
 | `@deepseek-ai/dsh-client-ui-avenlo-graph` | no | Avenlo right-side graph workbench with React Flow, file open/save, selection and undo |
-| `@deepseek-ai/dsh-client-ui-avenlo-knowledge` | no | Avenlo workspace knowledge controls in the session header and system settings |
-| `@deepseek-ai/dsh-client-ui-avenlo-memory` | no | Avenlo memory book with editing, scoped memories, evolution history and companion controls |
-| `@deepseek-ai/dsh-client-ui-avenlo-observation` | no | Avenlo computer observation privacy indicator capsule and one-click revocation control in the session header |
-| `@deepseek-ai/dsh-client-ui-avenlo-pet` | no | Avenlo pet owner controls and restricted desktop projection |
+| `@deepseek-ai/dsh-client-ui-avenlo-knowledge` | no | Avenlo workspace knowledge controls in the session header, chat citations, and system settings for default RAGLite multi-library, OCR/rerank/embedding, and optional Codfish/RAGFlow |
+| `@deepseek-ai/dsh-client-ui-avenlo-memory` | no | Avenlo memory book and companion workbench with health audit, FSRS study review, personal todos, backup portability, living dashboard, panic switch, and retrieval settings |
+| `@deepseek-ai/dsh-client-ui-avenlo-observation` | no | Avenlo computer observation header capsule, unified observation/ambient settings page, and session practice boundary capsule |
+| `@deepseek-ai/dsh-client-ui-avenlo-pet` | no | Avenlo desktop pet settings page, proactive/organizer controls, browser floating carrier, todo reminder scheduler, and native Electron bridge |
+| `@deepseek-ai/dsh-client-ui-avenlo-support` | no | Avenlo local sidebar launcher with settings, API key setup, help, feedback diagnostics, and about dialog |
 | `@deepseek-ai/dsh-client-ui-brand-official` | no | Official Avenlo brand occupants for the Web client's sidebar slots |
 | `@deepseek-ai/dsh-client-ui-chat` | no | Chat Conversation target, node definitions, renderers, and details surface |
 | `@deepseek-ai/dsh-client-ui-commands` | no | Client command surface: global directory cache, '/' source, three command UI kinds, popupSelect registry |
@@ -111,22 +112,22 @@ Every package below exports a Cordis plugin that a bundle patch can name in a Lo
 | `@deepseek-ai/dsh-client-ui-plugin-market` | no | Discover tab of the dsh web Plugins page: browse configured plugin market indexes and install their bundles |
 | `@deepseek-ai/dsh-client-ui-reference` | no | Unified Web @file and @session reference source |
 | `@deepseek-ai/dsh-client-ui-renderer` | no | Browser UI renderer: React slot bindings, ctx.uiRenderer, and the assembled application root |
-| `@deepseek-ai/dsh-client-ui-schedule` | no | Host task management page and Session reminder catalog |
+| `@deepseek-ai/dsh-client-ui-schedule` | no | Host automation task management page (create, pause/resume, run now) and Session reminder catalog |
 | `@deepseek-ai/dsh-client-ui-secret-mask` | no | Web display masking for recognized credentials in sent user text |
 | `@deepseek-ai/dsh-client-ui-session` | no | Session Controller adapter for React and session-scoped slots |
 | `@deepseek-ai/dsh-client-ui-settings` | no | Settings domain base plugin: shared configuration forms and the canonical settings slot-type contract |
 | `@deepseek-ai/dsh-client-ui-settings-account` | yes | Manage DeepSeek login and open Platform billing pages |
 | `@deepseek-ai/dsh-client-ui-settings-agent-loop` | no | Settings page of the agent loop on the dsh web client's Plugins page: the parallel tool-call cap of the agent-loop namespace |
-| `@deepseek-ai/dsh-client-ui-settings-general` | no | Settings ownerless-copy and product onboarding plugin: the General section, shell trigger/header chrome content, settings dictionaries, and the versioned welcome notice |
-| `@deepseek-ai/dsh-client-ui-settings-models` | yes | Models settings and shared product-onboarding dialogs over existing settings and credential joins |
+| `@deepseek-ai/dsh-client-ui-settings-general` | no | Settings shell and ownerless-copy plugin: the General section, shell trigger/header chrome content, settings dictionaries, and onboarding ledger projection |
+| `@deepseek-ai/dsh-client-ui-settings-models` | yes | Models settings and first-run credential onboarding over existing settings and credential joins |
 | `@deepseek-ai/dsh-client-ui-settings-plugin-inventory` | no | Read-only Cordis Loader inventory tab in Web Plugins settings |
 | `@deepseek-ai/dsh-client-ui-settings-plugins` | no | Built-in plugins settings section for the dsh web client: the Settings navigation entry and the tab chrome feature-owned tabs register into |
 | `@deepseek-ai/dsh-client-ui-settings-session-log` | no | General settings control for Session-log upload with DeepSeek API requests |
 | `@deepseek-ai/dsh-client-ui-settings-shell` | no | Settings page of the shell executor on the dsh web client's Plugins page: the command timeout and the per-stream output cap of the shell namespace |
 | `@deepseek-ai/dsh-client-ui-settings-subagent` | no | Settings page of Subagent delegation on the dsh web client's Plugins page: recursion depth, parallel capacity, and the models agents may choose for subagents |
-| `@deepseek-ai/dsh-client-ui-settings-web-search` | no | Settings page of the DeepSeek web-search provider on the dsh web client's Plugins page: its API key, endpoint, and per-request search budget |
+| `@deepseek-ai/dsh-client-ui-settings-web-search` | no | Settings page of the Avenlo web-search provider on the Plugins page: Search and Fetch API switch, API key, endpoint, and per-search limit |
 | `@deepseek-ai/dsh-client-ui-shortcuts` | no | Keyboard shortcut reference, recording, and local preference editing |
-| `@deepseek-ai/dsh-client-ui-sidebar` | no | Sidebar plugin: session multi-level tree, search, grouping, state dots |
+| `@deepseek-ai/dsh-client-ui-sidebar` | no | Two-pane sidebar shell plugin for Avenlo: persistent 56px icon rail and collapsible workspace drawer |
 | `@deepseek-ai/dsh-client-ui-sidebar-browser` | no | Sandboxed Web browser tabs for the right Sidebar |
 | `@deepseek-ai/dsh-client-ui-sidebar-documentpreview` | yes | Extensible Sidebar previews for Office documents, spreadsheets, Markdown, code, images, PDF, HTML, and plain text |
 | `@deepseek-ai/dsh-client-ui-sidebar-files` | no | Workspace file tree tab type for the right Sidebar: lazy directory listing over the workspaceFiles Remote namespace, opening files into the Sidebar |
@@ -134,7 +135,7 @@ Every package below exports a Cordis plugin that a bundle patch can name in a Lo
 | `@deepseek-ai/dsh-client-ui-sidebar-terminal` | no | Interactive shell tabs for the right Sidebar |
 | `@deepseek-ai/dsh-client-ui-skill` | no | Web skill references and the dedicated skill tool row |
 | `@deepseek-ai/dsh-client-ui-subagent` | no | Subagent conversation catalog, continuation routing UI, and '@' reference source |
-| `@deepseek-ai/dsh-client-ui-theme` | yes | Theme plugin: Host bootstrap for the pre-plugin palette; DOM-free ThemeRuntime for light/dark/system state; --dsw-* token styles and Appearance settings row |
+| `@deepseek-ai/dsh-client-ui-theme` | yes | Theme plugin: Host bootstrap for the pre-plugin palette; DOM-free ThemeRuntime for light/dark/system state; --dsw-* and --avenlo-* token styles and Appearance settings row |
 | `@deepseek-ai/dsh-client-ui-tool` | no | Client Tool call-tree renderer and keyed per-tool presentation slot |
 | `@deepseek-ai/dsh-client-ui-trajectory` | no | Trajectory event ledger with an interactive timing overview: pure-consumer plugin registering into the conversation ViewMap (no service) |
 | `@deepseek-ai/dsh-client-ui-user-questions` | no | Web ask_user_question composer takeover and plan-review presentation UI |
@@ -147,7 +148,7 @@ Every package below exports a Cordis plugin that a bundle patch can name in a Lo
 |---|---|---|
 | `@deepseek-ai/dsh-command-compact` | no | Human-facing slash command for explicit session compaction |
 | `@deepseek-ai/dsh-compaction-basic` | yes | Token-meter-driven compaction policy and LLM summarization backend for the DeepSeek Harness |
-| `@deepseek-ai/dsh-compaction-image-offload` | no | Durable image offload for image-capable routes: replace over-budget request images with placeholders and retry |
+| `@deepseek-ai/dsh-compaction-image-offload` | yes | Durable image offload for image-capable routes: proactively offload aged images before steps and reactively replace over-budget request images with placeholders |
 | `@deepseek-ai/dsh-compaction-tool-result-pruner` | yes | Replay-safe model-free head/middle/tail pruning for tool-result surface nodes |
 
 ## computer-use
@@ -301,7 +302,7 @@ Every package below exports a Cordis plugin that a bundle patch can name in a Lo
 | `@deepseek-ai/dsh-commands` | no | Plugin-owned human command registry for DeepSeek Harness UIs |
 | `@deepseek-ai/dsh-permission-presets` | yes | User-facing permission presets (ctx.permissionPresets) for the DeepSeek Harness: one product-level Permissions select bundling the sandbox-mode and approval-policy knobs, written through to their own session events |
 | `@deepseek-ai/dsh-tool-ask-user` | yes | Model-facing ask_user_question tool over the ctx.userQuestions seam |
-| `@deepseek-ai/dsh-user-approval` | yes | User-approval seam (ctx.approval) for the DeepSeek Harness: one-shot permission decisions dispatched to composed answerers over the approval/request waterfall, fail-closed by default |
+| `@deepseek-ai/dsh-user-approval` | yes | User-approval seam (ctx.approval) for the DeepSeek Harness: one-shot and session-scoped permission decisions with optional rejection feedback over the approval/request waterfall, fail-closed by default |
 | `@deepseek-ai/dsh-user-questions` | no | Abstract user-questions seam (ctx.userQuestions) for asking the human during agent runs |
 
 ## jobs
@@ -319,7 +320,7 @@ Every package below exports a Cordis plugin that a bundle patch can name in a Lo
 | `@deepseek-ai/dsh-llm` | no | Provider-neutral LLM service interface for the DeepSeek Harness |
 | `@deepseek-ai/dsh-llm-deepseek-account` | yes | DeepSeek account provider authentication and discovery |
 | `@deepseek-ai/dsh-llm-deepseek-api-key` | yes | DeepSeek api-key provider authentication and discovery |
-| `@deepseek-ai/dsh-llm-pi-ai` | yes | pi-ai-backed DeepSeek adapter for the DeepSeek Harness LLM seam (design-verification twin of dsh-llm-deepseek) |
+| `@deepseek-ai/dsh-llm-pi-ai` | yes | pi-ai-backed multi-provider LLM adapter for the DeepSeek Harness LLM seam (catalog providers and custom OpenAI/Anthropic-compatible gateways) |
 | `@deepseek-ai/dsh-llm-retry` | yes | Provider-routed LLM request retry policy for the DeepSeek Harness |
 | `@deepseek-ai/dsh-plugin-package-inventory-deepseek` | yes | Active Loader-backed plugin package inventory for official DeepSeek LLM API requests |
 | `@deepseek-ai/dsh-token-meter` | yes | Replay-aware token measurement service (ctx.tokenMeter) for the DeepSeek Harness |
@@ -388,7 +389,7 @@ Every package below exports a Cordis plugin that a bundle patch can name in a Lo
 | `@deepseek-ai/dsh-session-persistence-jsonl` | yes | JSONL durable session persistence backend for the DeepSeek Harness |
 | `@deepseek-ai/dsh-session-projection` | no | Session-projection seam: the merge-extensible projection type table, the provider contract, and the ctx.sessionProjections registry serving whole current values of log-derived per-session state |
 | `@deepseek-ai/dsh-session-projection-cache` | yes | Persisted projection cache (ctx.sessionProjectionCache): durable per-session checkpoint records on the session_projcache storage domain (per-record layout), throttled write-behind, and the cached listing read |
-| `@deepseek-ai/dsh-session-stats` | no | Whole-log conversation counts and wall times projection (sessionStats) for the DeepSeek Harness |
+| `@deepseek-ai/dsh-session-stats` | no | Whole-log conversation counts, wall times, and context-efficiency projections (sessionStats, sessionEfficiency) for the DeepSeek Harness |
 | `@deepseek-ai/dsh-session-telemetry-otel` | yes | Feedback-authorized Session logs over byte-bounded OpenTelemetry HTTP requests |
 | `@deepseek-ai/dsh-session-title` | yes | Log-backed session title service and provider registry for the DeepSeek Harness |
 | `@deepseek-ai/dsh-session-title-first-prompt-llm` | yes | First-message LLM provider plugin for DeepSeek Harness session titles |

@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-当较早的图片超出保留上限或模型路由的预算时，图片密集的会话仍可继续。配置 `maxRetainedImages` 后，主动的 `agent/pre-step` 监听器会调用 `offloadAgedImages`，卸载严格早于最近 `protectRecentUserTurns` 个用户发起轮次的最旧活跃输入图片；被动路径则在路由以 `IMAGE_OFFLOAD_REQUIRED` 拒绝请求时，卸载指定数量的最旧图片并重试，不消耗提供方重试预算。永久替换后的图片变为注明附件及其可用只读路径的文本，后续请求在切换路由、恢复和回放时都保留这一选择。token 计量随日志记录的选择更新，提供方缓存只能复用到第一条被修改的消息之前。
+当较早图片超出保留上限或模型路由预算时，图片密集的会话仍可继续。配置 `maxRetainedImages` 后，`agent/pre-step` 监听器调用 `offloadAgedImages` 卸载早于最近 `protectRecentUserTurns` 个用户发起轮次的最旧活跃图片；当路由返回 `IMAGE_OFFLOAD_REQUIRED` 时，则按请求数量被动卸载最旧图片并重试，不消耗提供方重试预算。被永久替换的图片变为注明附件及其可用只读路径的文本，并在切换路由、恢复和回放时保持生效。token 计量随日志记录更新，提供方缓存复用到第一条变更消息为止。
 
 ## 目录
 

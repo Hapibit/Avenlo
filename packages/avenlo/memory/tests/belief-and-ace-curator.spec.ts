@@ -3,8 +3,6 @@ import {
   computeBeliefConfidence,
   computeBeliefRecallMultiplier,
   createInitialBeliefState,
-  formatBeliefConditionCue,
-  isRefutedBeliefNeedingReverify,
   updateBeliefState,
 } from '../src/belief-engine.ts'
 import {
@@ -37,14 +35,14 @@ describe('Hindsight 4th-network 0-LLM Bayesian evolving belief engine', () => {
       condition: 'applies only to TypeScript monorepos, not Rust crates',
     })
     expect(conditioned.conditions).toEqual(['applies only to TypeScript monorepos, not Rust crates'])
-    expect(formatBeliefConditionCue(conditioned)).toContain('applies only to TypeScript monorepos')
 
     // Repeated refutations drop confidence below reverify threshold and reduce recall weight.
     let refuted = tentative
     for (let i = 0; i < 6; i += 1) {
       refuted = updateBeliefState(refuted, 'refute', { weight: 1.5 })
     }
-    expect(isRefutedBeliefNeedingReverify(refuted)).toBe(true)
+    expect(refuted.confidence).toBeLessThan(0.28)
+    expect(refuted.refutingEvidence).toBeGreaterThanOrEqual(3)
     expect(computeBeliefRecallMultiplier(refuted)).toBeLessThan(0.8)
 
     // Strict schema round-trip validation via parseBeliefState.

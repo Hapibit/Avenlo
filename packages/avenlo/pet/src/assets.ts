@@ -172,6 +172,7 @@ export class PetAssets {
   private readonly packageCache = new Map<string, {
     readonly mtimeMs: number
     readonly size: number
+    readonly fileStamps: readonly { readonly path: string; readonly mtimeMs: number; readonly size: number }[]
     readonly data: PackageData
     readonly appearance: ValidatedAppearance
   }>()
@@ -243,9 +244,24 @@ export class PetAssets {
       throw new Error('pet: unsafe asset manifest')
     }
     const cacheKey = `${id}\0${version}`
-    if (!verifyFiles) {
-      const cached = this.packageCache.get(cacheKey)
-      if (cached !== undefined && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+    const cached = this.packageCache.get(cacheKey)
+    if (cached !== undefined && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+      if (!verifyFiles) {
+        this.packageCache.delete(cacheKey)
+        this.packageCache.set(cacheKey, cached)
+        return { data: cached.data, appearance: cached.appearance }
+      }
+      const stampsMatch = (await Promise.all(cached.fileStamps.map(async (stamp) => {
+        try {
+          const st = await lstat(join(directory, stamp.path))
+          return st.isFile() && !st.isSymbolicLink() && st.mtimeMs === stamp.mtimeMs && st.size === stamp.size
+        } catch {
+          return false
+        }
+      }))).every(Boolean)
+      if (stampsMatch) {
+        this.packageCache.delete(cacheKey)
+        this.packageCache.set(cacheKey, cached)
         return { data: cached.data, appearance: cached.appearance }
       }
     }
@@ -263,16 +279,30 @@ export class PetAssets {
     }
     const appearance = this.validate(raw.manifest, directory, verifyFiles)
     if (appearance.id !== id || appearance.version !== version || appearance.actions.some(action => !files.some(file => file.path === action.file))) throw new Error('pet: corrupt asset identity')
-    if (verifyFiles) for (const file of files) {
-      const buffer = await readFile(join(directory, file.path))
-      if (buffer.length !== file.bytes || digest(buffer) !== file.digest) throw new Error('pet: asset digest mismatch')
+    const fileStamps: { readonly path: string; readonly mtimeMs: number; readonly size: number }[] = []
+    if (verifyFiles) {
+      const VERIFY_BATCH = 16
+      for (let offset = 0; offset < files.length; offset += VERIFY_BATCH) {
+        const batch = files.slice(offset, offset + VERIFY_BATCH)
+        const verified = await Promise.all(batch.map(async (file) => {
+          const filePath = join(directory, file.path)
+          const [fileStat, buffer] = await Promise.all([lstat(filePath), readFile(filePath)])
+          if (buffer.length !== file.bytes || digest(buffer) !== file.digest) throw new Error('pet: asset digest mismatch')
+          return { path: file.path, mtimeMs: fileStat.mtimeMs, size: fileStat.size }
+        }))
+        fileStamps.push(...verified)
+      }
+    } else if (cached !== undefined && cached.fileStamps.length === files.length) {
+      fileStamps.push(...cached.fileStamps)
     }
     const result = { data: { manifest: raw.manifest, files }, appearance }
-    if (this.packageCache.size >= 16) {
-      const oldest = this.packageCache.keys().next().value
-      if (oldest !== undefined) this.packageCache.delete(oldest)
+    if (fileStamps.length === files.length) {
+      if (this.packageCache.size >= 16) {
+        const oldest = this.packageCache.keys().next().value
+        if (oldest !== undefined) this.packageCache.delete(oldest)
+      }
+      this.packageCache.set(cacheKey, { mtimeMs: info.mtimeMs, size: info.size, fileStamps, ...result })
     }
-    this.packageCache.set(cacheKey, { mtimeMs: info.mtimeMs, size: info.size, ...result })
     return result
   }
   /**

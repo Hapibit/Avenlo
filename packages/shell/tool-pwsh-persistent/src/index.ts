@@ -57,6 +57,10 @@ interface PersistentShells {
 /**
  * Cap command output to `maxOutputChars` by retaining head (30%) and tail (70%)
  * without splitting UTF-16 surrogate pairs, inserting omission statistics between them.
+ * @param content - captured command output text to bound.
+ * @param maxOutputChars - maximum character budget for the returned text.
+ * @param incomplete - whether the scrollback prefix was already truncated before clipping.
+ * @returns bounded command output with omission stats or a scrollback-clipped note when applicable.
  */
 export function maybeTruncate(content: string, maxOutputChars: number, incomplete = false): string {
   if (maxOutputChars <= 0) return ''

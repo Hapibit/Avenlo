@@ -1460,6 +1460,30 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         parameters: [{ name: 'signal', description: '请求取消信号。' }],
         returns: '实时健康报告、本次新暂存合并草稿与幂等跳过计数。',
       },
+      {
+        signature: '@Remote getSessionPolicy(agent: Agent, signal: AbortSignal): Promise<SessionMemoryPolicy>',
+        description: '读取当前根会话的临时记忆滤镜模式与单条忽略清单（纯内存，不落盘）。',
+        parameters: [{ name: 'agent', description: '当前选中的活跃根 Agent。' }, { name: 'signal', description: '请求取消信号。' }],
+        returns: '当前会话的临时记忆策略。',
+      },
+      {
+        signature: '@Remote setSessionLens(agent: Agent, lens: SessionMemoryLens, signal: AbortSignal): Promise<SessionMemoryPolicy>',
+        description: '切换当前根会话的临时记忆滤镜模式（`\'full\'` 懂我 / `\'workspace\'` 仅本项目 / `\'incognito\'` 无痕）。',
+        parameters: [{ name: 'agent', description: '当前选中的活跃根 Agent。' }, { name: 'lens', description: '目标记忆滤镜模式。' }, { name: 'signal', description: '请求取消信号。' }],
+        returns: '更新后的会话临时记忆策略。',
+      },
+      {
+        signature: '@Remote muteRecordForSession(agent: Agent, id: MemoryId, signal: AbortSignal): Promise<SessionMemoryPolicy>',
+        description: '仅在当前会话临时忽略指定记忆条目（不删除或修改长期记忆库真源）。',
+        parameters: [{ name: 'agent', description: '当前选中的活跃根 Agent。' }, { name: 'id', description: '需要本会话临时忽略的记忆 ID。' }, { name: 'signal', description: '请求取消信号。' }],
+        returns: '更新后的会话临时记忆策略。',
+      },
+      {
+        signature: '@Remote unmuteRecordForSession(agent: Agent, id: MemoryId, signal: AbortSignal): Promise<SessionMemoryPolicy>',
+        description: '恢复当前会话中被临时忽略的指定记忆条目。',
+        parameters: [{ name: 'agent', description: '当前选中的活跃根 Agent。' }, { name: 'id', description: '需要恢复的记忆 ID。' }, { name: 'signal', description: '请求取消信号。' }],
+        returns: '更新后的会话临时记忆策略。',
+      },
     ],
   },
   {
@@ -1511,10 +1535,63 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
     ],
   },
   {
+    key: 'avenloObservationExtensions',
+    summary: 'Disjoint extension registry mounted on Cordis Context (`ctx.avenloObservationExtensions`) by M2a.',
+    description: 'Disjoint extension registry mounted on Cordis Context (`ctx.avenloObservationExtensions`) by M2a.',
+    methods: [
+      {
+        signature: 'registerOcrProvider(provider: OcrProvider): () => void',
+        description: 'Register a Dual-Layer OCR provider for desktop screenshot text extraction.',
+        parameters: [{ name: 'provider', description: 'OCR provider implementation.' }],
+        returns: 'Disposer callback unregistering the provider.',
+      },
+      {
+        signature: 'registerBrowserLane(provider: BrowserLaneProvider): () => void',
+        description: 'Register a browser automation lane provider (CDP / Playwright).',
+        parameters: [{ name: 'provider', description: 'Browser lane provider implementation.' }],
+        returns: 'Disposer callback unregistering the provider.',
+      },
+      {
+        signature: 'registerVisionGrounder(provider: VisionGrounderProvider): () => void',
+        description: 'Register a vision grounding fallback provider for pixel-level UI localization.',
+        parameters: [{ name: 'provider', description: 'Vision grounder provider implementation.' }],
+        returns: 'Disposer callback unregistering the provider.',
+      },
+      {
+        signature: 'registerL1Connector(connector: L1ConnectorProvider): () => void',
+        description: 'Register an L1 native application connector (DOM / IPC / Office COM / CDP).',
+        parameters: [{ name: 'connector', description: 'L1 connector implementation.' }],
+        returns: 'Disposer callback unregistering the connector.',
+      },
+      {
+        signature: 'registerPlatformAdapter(platform: NodeJS.Platform, factory: PlatformBackendFactory): () => void',
+        description: 'Register a platform-specific observation backend factory.',
+        parameters: [{ name: 'platform', description: 'Target Node.js OS platform identifier.' }, { name: 'factory', description: 'Backend factory invoked for the specified platform.' }],
+        returns: 'Disposer callback unregistering the platform adapter.',
+      },
+      {
+        signature: 'registerSkillStore(store: DesktopSkillStoreLike): () => void',
+        description: 'Register an isolated desktop skill store for recipe persistence and replay.',
+        parameters: [{ name: 'store', description: 'Isolated desktop skill store implementation.' }],
+        returns: 'Disposer callback unregistering the skill store.',
+      },
+    ],
+  },
+  {
     key: 'avenloObservationUi',
     summary: 'Exposes live session consent status, change stream, global observation/control settings, L0 ambient sense toggle, and immediate revocation to the owner\'s header capsule and settings page.',
     description: 'Exposes live session consent status, change stream, global observation/control settings, L0 ambient sense toggle, and immediate revocation to the owner\'s header capsule and settings page.',
     methods: [
+      {
+        signature: 'forgetSession(sessionId: SessionId): void',
+        description: 'Drop session tracking metadata once a root session tears down.',
+        parameters: [{ name: 'sessionId', description: 'Root session identity being torn down.' }],
+      },
+      {
+        signature: 'publishCoDriveState(event: CoDriveEvent): void',
+        description: 'Publish a CoDrive overlay phase transition (`background` / `spotlight` / `paused`) to Ghost Spotlight & Pet HUD subscribers.',
+        parameters: [{ name: 'event', description: 'Sanitized CoDrive state frame.' }],
+      },
       {
         signature: '@Remote status(sessionId: string, signal: AbortSignal): ObservationUiStatus',
         description: 'Read the current `observe` and `control` privacy status for a Session.',
@@ -1558,6 +1635,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'Updated global/ambient privacy status summary.',
       },
       {
+        signature: '@Remote async setFeatureSettings( patch: ObservationFeatureSettingsPatch, signal: AbortSignal, ): Promise<ObservationSettingsView>',
+        description: 'Owner-only update for Vision Grounder sidecar (`groundingEndpoint`, `groundingModel`) and Co-Driving / Ghost Spotlight toggles (`coDriveEnabled`, `spotlightEnabled`), persisted atomically to `$DSH_HOME/avenlo/observation/settings.json` before notifying `watchSettings` subscribers.',
+        parameters: [{ name: 'patch', description: 'Partial feature settings patch.' }, { name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Updated {@link ObservationSettingsView}.',
+      },
+      {
         signature: '@Remote revoke(sessionId: string, signal: AbortSignal): Promise<ObservationUiStatus>',
         description: 'Immediately revoke all `observe` and `control` grants for a Session, abort any pending prompts, and clear its `avenlo-observation` `pluginState` domain.',
         parameters: [{ name: 'sessionId', description: 'Target Session identifier whose permissions are revoked.' }, { name: 'signal', description: 'Request cancellation signal.' }],
@@ -1574,6 +1657,42 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Owner-only global panic revocation: clear `observe` and `control` permissions across ALL sessions (including background sessions) and wipe all `avenlo-observation` pluginState domains.',
         parameters: [{ name: 'signal', description: 'Request cancellation signal.' }],
         returns: 'Completion once every tracked session\'s grants and states are cleared.',
+      },
+      {
+        signature: '@Remote({ mode: \'stream\' }) watchR2Prompt(sessionId: string, signal: AbortSignal): AsyncIterable<R2ConfirmationPreview | null>',
+        description: 'Owner-only stream delivering ephemeral RAM-only R2 confirmation prompts and highlighted PNG previews for `sessionId` to Web UI modals and Desktop Pet HUD.',
+        parameters: [{ name: 'sessionId', description: 'Target Session identifier.' }, { name: 'signal', description: 'Stream cancellation signal.' }],
+        returns: 'Async iterable of active {@link R2ConfirmationPreview} frames or `null` when idle/cleared.',
+      },
+      {
+        signature: '@Remote getR2Preview(sessionId: string, token: string, signal: AbortSignal): R2ConfirmationPreview | null',
+        description: 'Owner-only lookup returning an active ephemeral RAM-only R2 confirmation preview by token.',
+        parameters: [{ name: 'sessionId', description: 'Target Session identifier.' }, { name: 'token', description: 'Correlation token embedded in `[r2-preview:<token>]`.' }, { name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Ephemeral {@link R2ConfirmationPreview} or `null` if expired or purged.',
+      },
+      {
+        signature: '@Remote({ mode: \'stream\' }) watchCoDrive(signal: AbortSignal): AsyncIterable<CoDriveEvent>',
+        description: 'Owner-only stream broadcasting CoDrive Spotlight/Pet state transitions (`background` | `spotlight` | `paused`).',
+        parameters: [{ name: 'signal', description: 'Stream cancellation signal.' }],
+        returns: 'Async iterable of {@link CoDriveEvent} frames.',
+      },
+      {
+        signature: '@Remote async interruptCoDrive( input: { readonly sessionId?: string; readonly reason?: \'wm_input\' | \'esc\' | \'panic\' }, signal: AbortSignal, ): Promise<{ readonly interrupted: true; readonly elapsedMs: number; readonly releasedModifiers: boolean }>',
+        description: 'Owner-only `< 10 ms` CoDrive hardware takeover interrupt: bumps `controlGeneration++`, aborts pending worker/control execution, invokes modifier key/button release, and pauses Spotlight.',
+        parameters: [{ name: 'input', description: 'Optional target session and interrupt reason (`\'wm_input\' | \'esc\' | \'panic\'`).' }, { name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Interrupt receipt with elapsed milliseconds and modifier-release status.',
+      },
+      {
+        signature: '@Remote({ mode: \'stream\' }) async *coDriveInterruptStream( input: { readonly sessionId?: string; readonly reason?: \'wm_input\' | \'esc\' | \'panic\' }, signal: AbortSignal, ): AsyncIterable<{ readonly interrupted: true }>',
+        description: 'Owner-only WS mux stream endpoint for `< 10 ms` CoDrive hardware takeover interrupt: enforces owner principal via `this.control(signal)`, invokes interruptCoDrive, and yields `{ interrupted: true }`.',
+        parameters: [{ name: 'input', description: 'Optional target session and interrupt reason (`\'wm_input\' | \'esc\' | \'panic\'`).' }, { name: 'signal', description: 'Stream cancellation signal.' }],
+        returns: 'Single-frame async iterable confirming `{ interrupted: true }`.',
+      },
+      {
+        signature: '@Remote async hibernate(signal: AbortSignal): Promise<{ readonly hibernated: true }>',
+        description: 'Owner-only idle worker hibernation hook disposing persistent OCR and CUA worker processes when no requests are active.',
+        parameters: [{ name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Confirmation object `{ hibernated: true }` once idle workers are disposed.',
       },
     ],
   },
@@ -3640,7 +3759,7 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
   {
     key: 'sandboxPolicy',
     summary: 'The sandbox-policy service (`ctx.sandboxPolicy`).',
-    description: 'The sandbox-policy service (`ctx.sandboxPolicy`). Owns the deployment default mode, fallback workspace root, and current request-time policy section. Tool layers call resolve for each execution so a session\'s mode log and immutable cwd travel together to every enforcing capability.',
+    description: 'The sandbox-policy service (`ctx.sandboxPolicy`). Owns the deployment default mode, fallback workspace root, and current request-time policy section. Structured file tools call resolveFilePolicy and raw process executors call resolve for each execution so a session\'s mode log and immutable cwd travel together to every enforcing capability.',
     methods: [
       {
         signature: 'readonly defaultMode: SandboxMode',
@@ -3687,6 +3806,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Resolve the complete policy for one capability call. An approved explicit mode outranks the session\'s last `sandbox/mode` event, which outranks the deployment default, while any matching restrictProcesses entry monotonically clamps the resolved mode to `\'read-only\'`. A session cwd is its workspace-write boundary; the configured root is the fallback for agentless calls and sessions without a cwd.',
         parameters: [{ name: 'request', description: 'optional session and approved mode override.' }],
         returns: 'the fully resolved per-call mode and absolute workspace root.',
+      },
+      {
+        signature: 'resolveFilePolicy(request: SandboxPolicyRequest = {}): SandboxExecutionPolicy',
+        description: 'Resolve the ordinary file-tool policy for one capability call without clamping by process-only restrictProcesses contributions. An approved explicit mode outranks the session\'s last `sandbox/mode` event, which outranks the deployment default.',
+        parameters: [{ name: 'request', description: 'optional session and approved mode override.' }],
+        returns: 'the file-tool execution policy and absolute workspace root.',
       },
       {
         signature: 'overrideOf(session: Session): SandboxMode | undefined',
@@ -5168,6 +5293,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         throws: ['when the session rejects a replacement; replacements committed earlier in the pass remain durable.'],
       },
       {
+        signature: 'foldSupersededObservationOutputs( session: Session, options: { readonly retainRecent?: number } = {}, ): PruneResult',
+        description: 'Fold superseded `avenlo_observe_screen` and `avenlo_observe_windows` payloads strictly in RAM (zero disk spilling, preserving `NO_SPILL_TOOL_PREFIXES`), retaining only the newest `retainRecent` (default `2`) verbatim observations per target/`windowId`. Non-text blocks (e.g., images managed by `compaction-image-offload`) remain intact.',
+        parameters: [{ name: 'session', description: 'session whose current surface is inspected and rewritten.' }, { name: 'options', description: 'optional count of newest observations to retain verbatim per target.' }],
+        returns: 'landed replacements in surface order and aggregate Unicode-code-point savings.',
+      },
+      {
         signature: 'pruneAgedToolResults(session: Session, options: AgedPruneOptions = {}): PruneResult',
         description: 'Progressively mask oversized tool results older than the most recent `protectRecentUserTurns` user turns using tighter aged character budgets, while keeping recent working context 100% verbatim. Aged errors whose canonical `(toolName, target)` or scoped check target is resolved by a later non-error execution on the surface use the compact `normalBudget`, while unresolved/open aged errors retain the tail-heavy `errorBudget`. Uses the exact same `compaction/prune` shadow-price and `surfaceOp: replace` protocol as pruneSession, preserving rich non-text blocks and Unicode code-point boundaries.',
         parameters: [{ name: 'session', description: 'session whose aged tool-result surface nodes are rewritten.' }, { name: 'options', description: 'optional overrides for recent-turn protection and aged budgets.' }],
@@ -5186,7 +5317,7 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'landed replacements in surface order and aggregate Unicode-code-point savings.',
       },
       {
-        signature: 'async foldSupersededSearches( session: Session, options: FoldSupersededSearchesOptions = {}, ): Promise<ToolResultPruneOutcome>',
+        signature: 'foldSupersededSearches( session: Session, options: FoldSupersededSearchesOptions = {}, ): Promise<ToolResultPruneOutcome>',
         description: 'Fold obsolete search and outline tool outputs (`grep`, `glob`, `avenlo_kb_search`, `avenlo_kb_outline`, `avenlo_memory_search`) strictly before `protectRecentUserTurns` when superseded by a newer identical query, a newer `avenlo_kb_outline` for the same `(path, library_id)`, or a later file mutation intersecting the search\'s scoped `path` or matched file paths.',
         parameters: [{ name: 'session', description: 'session whose current surface is inspected and rewritten.' }, { name: 'options', description: 'optional overrides for minimum search size and recent-turn protection.' }],
         returns: 'promise resolving to landed replacements and aggregate Unicode-code-point savings.',
@@ -5726,7 +5857,7 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       {
         signature: 'async create(path: string, title?: string): Promise<Workspace>',
         description: 'Create or reuse a workspace for an existing directory. The fully qualified path is canonicalized through `fs.realpath`; a relative, nonexistent, or non-directory path rejects. Repeated calls for the same canonical path return the existing entity without changing its title. A newly created workspace is prepended to the durable registry order. Different canonical paths may share a display title.',
-        parameters: [{ name: 'path', description: 'Existing directory to own, in a fully qualified path spelling.' }, { name: 'title', description: 'Display title used only when a new record is created.' }],
+        parameters: [{ name: 'path', description: 'Existing directory to own, in a fully qualified path spelling.' }, { name: 'title', description: 'Optional display title used only when a new record is created.' }],
         returns: 'the existing or newly durable workspace.',
       },
       {
@@ -6834,7 +6965,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'AgentPresetComposition',
-    declaration: 'export interface AgentPresetComposition {\n    readonly id: string;\n    readonly name?: string;\n    readonly isDefault: boolean;\n    readonly broken?: string;\n    readonly rows: readonly AgentPresetCompositionRow[];\n}',
+    declaration: 'export interface AgentPresetComposition {\n    readonly id: string;\n    readonly name?: string;\n    readonly isDefault: boolean;\n    readonly broken?: string;\n    readonly warnings?: readonly OptionalRowWarning[];\n    readonly rows: readonly AgentPresetCompositionRow[];\n}',
   },
   {
     name: 'AgentPresetCompositionRow',
@@ -7153,6 +7284,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type BrowserHttpRpcTicket = {\n    readonly [browserHttpRpcTicketBrand]: true;\n};',
   },
   {
+    name: 'BrowserLaneProvider',
+    declaration: 'export interface BrowserLaneProvider {\n    readonly id: string;\n    execute(request: BrowserLaneRequest, signal: AbortSignal): Promise<BrowserLaneResult>;\n    dispose?(): void;\n}',
+  },
+  {
+    name: 'BrowserLaneRequest',
+    declaration: 'export interface BrowserLaneRequest {\n    readonly toolName: \'page\' | \'get_browser_state\' | \'browser_prepare\' | \'browser_navigate\' | \'browser_click\' | \'browser_type\' | \'browser_dialog\' | \'browser_set_input_files\' | \'browser_download\' | \'browser_pointer\';\n    readonly args: Readonly<Record<string, unknown>>;\n    readonly sessionId?: string;\n    readonly profileAttachConfirmed?: boolean;\n}',
+  },
+  {
+    name: 'BrowserLaneResult',
+    declaration: 'export interface BrowserLaneResult {\n    readonly ok: boolean;\n    readonly text?: string;\n    readonly data?: Readonly<Record<string, unknown>>;\n    readonly requiresProfileConsent?: boolean;\n    readonly error?: string;\n}',
+  },
+  {
     name: 'BrowserUseProviderName',
     declaration: 'export type BrowserUseProviderName = Branded<\'BrowserUseProviderName\'>;',
   },
@@ -7183,6 +7326,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'ClientArtifactBaseline',
     declaration: 'export interface ClientArtifactBaseline {\n    readonly path: string;\n    readonly mtimeMs: number;\n    readonly ctimeMs: number;\n    readonly size: number;\n}',
+  },
+  {
+    name: 'CoDriveEvent',
+    declaration: 'export interface CoDriveEvent {\n    readonly active: boolean;\n    readonly sessionId: string;\n    readonly phase: CoDrivePhase;\n    readonly targetRect?: {\n        readonly x: number;\n        readonly y: number;\n        readonly w: number;\n        readonly h: number;\n    };\n    readonly label?: string;\n    readonly reason?: string;\n}',
+  },
+  {
+    name: 'CoDrivePhase',
+    declaration: 'export type CoDrivePhase = \'background\' | \'spotlight\' | \'paused\';',
   },
   {
     name: 'CollectedOutput',
@@ -7286,7 +7437,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'CompanionStyle',
-    declaration: 'export type CompanionStyle = {\n    length: \'short\' | \'normal\' | \'long\';\n    sass: number;\n    playfulness: number;\n    proactivity: number;\n    cute: number;\n    action: number;\n    swearLevel: \'off\' | \'light\' | \'mid\' | \'custom\';\n    swearWords: string[];\n    filler: boolean;\n    selfMock: boolean;\n    custom: string;\n};',
+    declaration: 'export type CompanionStyle = {\n    length: \'short\' | \'normal\' | \'long\';\n    sass: number;\n    playfulness: number;\n    proactivity: number;\n    cute: number;\n    action: number;\n    swearLevel: \'off\' | \'light\' | \'mid\' | \'custom\';\n    swearWords: string[];\n    filler: boolean;\n    selfMock: boolean;\n    custom: string;\n    userAddresses?: UserAddressEntry[];\n};',
   },
   {
     name: 'CompositionRowEnablement',
@@ -7525,6 +7676,22 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface CronScheduleRecord {\n    readonly id: ScheduleId;\n    readonly kind: \'cron\';\n    readonly title: string;\n    readonly prompt: string;\n    readonly expression: string;\n    readonly timeZone: string;\n    readonly scheduledAt: string;\n}',
   },
   {
+    name: 'CuaDriverInstance',
+    declaration: 'export interface CuaDriverInstance {\n    isAvailable(): boolean;\n    metadata(asyncOpts_?: {\n        readonly signal: AbortSignal;\n    }): Promise<{\n        readonly driverVersion: string;\n        readonly contractVersion: string;\n    }>;\n    listToolsJson(asyncOpts_?: {\n        readonly signal: AbortSignal;\n    }): Promise<string>;\n    listWindows(input: {\n        readonly pid?: number;\n        readonly onScreenOnly?: boolean;\n    }, asyncOpts_?: {\n        readonly signal: AbortSignal;\n    }): Promise<{\n        readonly windows: readonly CuaWindowInfo[];\n    }>;\n    getWindowState(input: {\n        readonly pid: number;\n        readonly windowId: bigint;\n        readonly query?: string;\n        readonly includeAccessibilityTree?: boolean;\n        readonly includeScreenshot?: boolean;\n        readonly maxElements?: number;\n        readonly maxDepth?: number;\n        readonly maxDimension?: number;\n    }, asyncOpts_?: {\n        readonly signal: AbortSignal;\n    }): Promise<CuaWindowState>;\n    click(input: {\n        readonly target: unknown;\n        readonly position: unknown;\n        readonly deliveryMode?: number;\n    }, asyncOpts_?: {\n        readonly signal: AbortSignal;\n    }): Promise<CuaActionResult>;\n    drag(input: {\n        readonly startX: number;\n        readonly startY: number;\n        readonly endX: number;\n        readonly endY: number;\n        readonly target?: unknown;\n    }, asyncOpts_?: {\n        readonly signal: AbortSignal;\n    }): Promise<{\n        readonl /* …truncated — full shape in source */',
+  },
+  {
+    name: 'CuaDriverModule',
+    declaration: 'export interface CuaDriverModule {\n    readonly CuaDriver: {\n        create(options: undefined): CuaDriverInstance;\n    };\n    readonly ActionTarget: {\n        readonly Window: {\n            new (inner: {\n                readonly pid: number;\n                readonly windowId: bigint;\n            }): unknown;\n        };\n        readonly Desktop: {\n            new (inner: {\n                readonly displayId: string;\n            }): unknown;\n        };\n    };\n    readonly ClickPosition: {\n        readonly Element: {\n            new (inner: {\n                readonly elementToken: string;\n            }): unknown;\n        };\n        readonly Coordinates: {\n            new (inner: {\n                readonly x: number;\n                readonly y: number;\n            }): unknown;\n        };\n    };\n    readonly InputDeliveryMode: {\n        readonly Background: number;\n        readonly Foreground: number;\n    };\n    readonly ScrollDirection?: {\n        readonly Up: number;\n        readonly Down: number;\n        readonly Left: number;\n        readonly Right: number;\n    };\n}',
+  },
+  {
+    name: 'CuaWindowElement',
+    declaration: 'export interface CuaWindowElement {\n    readonly elementIndex: bigint;\n    readonly role: string;\n    readonly depth: number;\n    readonly elementToken?: string;\n    readonly automationId?: string;\n    readonly automation_id?: string;\n    readonly label?: string;\n    readonly value?: string;\n    readonly valueDescription?: string;\n    readonly enabled?: boolean;\n    readonly selected?: boolean;\n    readonly inWebContent?: boolean;\n    readonly actions?: readonly string[];\n    readonly frame?: {\n        readonly x: number;\n        readonly y: number;\n        readonly width: number;\n        readonly height: number;\n    };\n}',
+  },
+  {
+    name: 'CuaWindowState',
+    declaration: 'export interface CuaWindowState {\n    readonly pid: number;\n    readonly windowId: bigint;\n    readonly snapshotId?: string;\n    readonly appName?: string;\n    readonly windowTitle?: string;\n    readonly elements?: readonly CuaWindowElement[];\n    readonly truncated?: boolean;\n    readonly truncationReason?: string;\n    readonly screenshotWidth?: number;\n    readonly screenshotHeight?: number;\n    readonly windowBounds?: {\n        readonly x: number;\n        readonly y: number;\n        readonly width: number;\n        readonly height: number;\n    };\n    readonly images: ReadonlyArray<{\n        readonly mimeType: string;\n        readonly dataBase64: string;\n    }>;\n}',
+  },
+  {
     name: 'CyclePhase',
     declaration: 'export type CyclePhase = \'period\' | \'follicular\' | \'ovulation\' | \'luteal\' | \'pms\';',
   },
@@ -7575,6 +7742,22 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'DesktopPulseSnapshot',
     declaration: 'export interface DesktopPulseSnapshot {\n    readonly enabled: boolean;\n    readonly category: AmbientActivityCategory;\n    readonly paused: boolean;\n    readonly pauseReason?: AmbientPauseReason;\n    readonly processTag?: string;\n    readonly idleMs: number;\n    readonly continuousCategoryMs: number;\n    readonly switchCount5m: number;\n    readonly ideTerminalPingPong5m: number;\n    readonly sampledAt: number;\n}',
+  },
+  {
+    name: 'DesktopSkillRecipe',
+    declaration: 'export interface DesktopSkillRecipe {\n    readonly id: string;\n    readonly name: string;\n    readonly description: string;\n    readonly parameters: readonly string[];\n    readonly steps: readonly DesktopSkillRecipeStep[];\n    readonly createdAt: string;\n    readonly updatedAt: string;\n}',
+  },
+  {
+    name: 'DesktopSkillRecipeStep',
+    declaration: 'export interface DesktopSkillRecipeStep {\n    readonly stepIndex: number;\n    readonly action: ObservationAtomicAction[\'kind\'];\n    readonly riskTier: ObservationRiskTier;\n    readonly targetSelector?: string;\n    readonly elementSelector?: {\n        readonly role?: string;\n        readonly name?: string;\n        readonly automationId?: string;\n    };\n    readonly textTemplate?: string;\n    readonly keys?: readonly string[];\n    readonly coords?: {\n        readonly x: number;\n        readonly y: number;\n    };\n    readonly expectedState?: Readonly<Record<string, unknown>>;\n}',
+  },
+  {
+    name: 'DesktopSkillReplayResult',
+    declaration: 'export interface DesktopSkillReplayResult {\n    readonly ok: boolean;\n    readonly skillId: string;\n    readonly completedSteps: number;\n    readonly totalSteps: number;\n    readonly elapsedMs: number;\n    readonly pendingR2StepIndex?: number;\n    readonly error?: string;\n}',
+  },
+  {
+    name: 'DesktopSkillStoreLike',
+    declaration: 'export interface DesktopSkillStoreLike {\n    listSkills(): Promise<readonly DesktopSkillRecipe[]>;\n    getSkill(skillId: string): Promise<DesktopSkillRecipe | null>;\n    saveSkill(recipe: DesktopSkillRecipe, confirmedByUser: boolean): Promise<DesktopSkillRecipe>;\n    deleteSkill(skillId: string): Promise<boolean>;\n    replaySkill?(skillId: string, params: Readonly<Record<string, string>>, signal: AbortSignal): Promise<DesktopSkillReplayResult>;\n}',
   },
   {
     name: 'DeveloperMessage',
@@ -7683,6 +7866,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'DshEnvironmentKey',
     declaration: 'export type DshEnvironmentKey = `${typeof DSH_ENV_PREFIX}${string}`;',
+  },
+  {
+    name: 'DualLayerOcrResult',
+    declaration: 'export interface DualLayerOcrResult {\n    readonly ok: boolean;\n    readonly engine?: OcrEngineKind;\n    readonly elapsedMs: number;\n    readonly fullText: string;\n    readonly lines: readonly OcrTextLine[];\n    readonly reason?: string;\n}',
   },
   {
     name: 'DuplicatePruneOptions',
@@ -8117,10 +8304,6 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface InvocationSourceLocation {\n    readonly file: string;\n    readonly line: number;\n    readonly column: number;\n}',
   },
   {
-    name: 'InvokeElementPattern',
-    declaration: 'export type InvokeElementPattern = \'invoke\' | \'toggle\' | \'select\' | \'expand\';',
-  },
-  {
     name: 'InvokeRemoteRequest',
     declaration: 'export interface InvokeRemoteRequest {\n    readonly namespace: string;\n    readonly method: string;\n    readonly args: Readonly<Record<string, unknown>>;\n    readonly uplink?: AsyncIterable<unknown>;\n    readonly uplinkWindow?: RemoteUplinkWindow | undefined;\n    readonly peer: PeerScope;\n    readonly signal?: AbortSignal;\n}',
   },
@@ -8353,6 +8536,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface KvUnitDescriptor {\n    readonly name: string;\n    readonly version: number;\n    readonly tables: readonly string[];\n    readonly hasGlobal: boolean;\n    readonly layout?: \'single\' | \'per-record\';\n    readonly compatibleVersions?: readonly number[];\n}',
   },
   {
+    name: 'L1ConnectorAction',
+    declaration: 'export interface L1ConnectorAction {\n    readonly connector: \'wincom\' | \'win11_mcp\';\n    readonly operation: string;\n    readonly target?: string;\n    readonly params: Readonly<Record<string, unknown>>;\n}',
+  },
+  {
+    name: 'L1ConnectorProvider',
+    declaration: 'export interface L1ConnectorProvider {\n    readonly id: string;\n    supports(action: L1ConnectorAction): boolean;\n    execute(action: L1ConnectorAction, signal: AbortSignal): Promise<L1ConnectorResult>;\n    dispose?(): void;\n}',
+  },
+  {
+    name: 'L1ConnectorResult',
+    declaration: 'export interface L1ConnectorResult {\n    readonly ok: boolean;\n    readonly handled: boolean;\n    readonly data?: Readonly<Record<string, unknown>>;\n    readonly error?: string;\n}',
+  },
+  {
     name: 'Layer1SavingsByPass',
     declaration: 'export interface Layer1SavingsByPass {\n    readonly dedupChars: number;\n    readonly staleReadChars: number;\n    readonly searchChars: number;\n    readonly agedMaskChars: number;\n}',
   },
@@ -8487,6 +8682,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'LocalizedText',
     declaration: 'export type LocalizedText = string | {\n    readonly en: string;\n    readonly [locale: string]: string;\n};',
+  },
+  {
+    name: 'LocalObservationBackendOptions',
+    declaration: 'export interface LocalObservationBackendOptions {\n    readonly platform?: NodeJS.Platform;\n    readonly enableControl?: boolean | (() => boolean);\n    readonly windowListLimit?: number;\n    readonly commandTimeoutMs?: number;\n    readonly screenshotTimeoutMs?: number;\n    readonly maxScreenshotDimension?: number;\n    readonly delegate?: ObservationBackend;\n    readonly idleTimeoutMs?: number;\n    readonly loadCuaDriver?: () => Promise<CuaDriverModule>;\n    readonly groundingEndpoint?: string;\n}',
   },
   {
     name: 'LogExporterOptions',
@@ -9046,15 +9245,31 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'ObservationAction',
-    declaration: 'export type ObservationAction = {\n    readonly kind: \'click\';\n    readonly target: string;\n    readonly x: number;\n    readonly y: number;\n    readonly button: MouseButton;\n    readonly coordinateSpace?: CoordinateSpace;\n} | {\n    readonly kind: \'double_click\';\n    readonly target: string;\n    readonly x: number;\n    readonly y: number;\n    readonly button?: MouseButton;\n    readonly coordinateSpace?: CoordinateSpace;\n} | {\n    readonly kind: \'scroll\';\n    readonly target: string;\n    readonly x?: number;\n    readonly y?: number;\n    readonly deltaX?: number;\n    readonly deltaY?: number;\n    readonly coordinateSpace?: CoordinateSpace;\n} | {\n    readonly kind: \'type_text\';\n    readonly target: string;\n    readonly text: string;\n} | {\n    readonly kind: \'press_key\';\n    readonly target: string;\n    readonly key: string;\n} | {\n    readonly kind: \'hotkey\';\n    readonly target: string;\n    readonly keys: readonly string[];\n} | {\n    readonly kind: \'invoke_element\';\n    readonly target?: string;\n    readonly automationId?: string;\n    readonly name?: string;\n    readonly controlType?: string;\n    readonly pattern?: InvokeElementPattern;\n};',
+    declaration: 'export type ObservationAction = ObservationAtomicAction | {\n    readonly kind: \'batch\';\n    readonly target: string;\n    readonly steps: readonly ObservationAtomicAction[];\n};',
   },
   {
     name: 'ObservationActionScalar',
     declaration: 'export type ObservationActionScalar = string | number | boolean | null;',
   },
   {
+    name: 'ObservationAtomicAction',
+    declaration: 'export type ObservationAtomicAction = {\n    readonly kind: \'click\';\n    readonly target: string;\n    readonly x: number;\n    readonly y: number;\n    readonly button: MouseButton;\n    readonly coordinateSpace?: CoordinateSpace;\n} | {\n    readonly kind: \'double_click\';\n    readonly target: string;\n    readonly x: number;\n    readonly y: number;\n    readonly button?: MouseButton;\n    readonly coordinateSpace?: CoordinateSpace;\n} | {\n    readonly kind: \'triple_click\';\n    readonly target: string;\n    readonly x: number;\n    readonly y: number;\n    readonly button?: MouseButton;\n    readonly coordinateSpace?: CoordinateSpace;\n} | {\n    readonly kind: \'hover\';\n    readonly target: string;\n    readonly x: number;\n    readonly y: number;\n    readonly coordinateSpace?: CoordinateSpace;\n} | {\n    readonly kind: \'drag\';\n    readonly target: string;\n    readonly x: number;\n    readonly y: number;\n    readonly toX: number;\n    readonly toY: number;\n    readonly button: MouseButton;\n    readonly coordinateSpace?: CoordinateSpace;\n} | {\n    readonly kind: \'scroll\';\n    readonly target: string;\n    readonly x?: number;\n    readonly y?: number;\n    readonly deltaX?: number;\n    readonly deltaY?: number;\n    readonly coordinateSpace?: CoordinateSpace;\n} | {\n    readonly kind: \'type_text\';\n    readonly target: string;\n    readonly text: string;\n} | {\n    readonly kind: \'press_key\';\n    readonly target: string;\n    readonly key: string;\n} | {\n    readonly kind: \'hotkey\';\n    readonly target: str /* …truncated — full shape in source */',
+  },
+  {
+    name: 'ObservationBackend',
+    declaration: 'export interface ObservationBackend {\n    listWindows(signal: AbortSignal): Promise<readonly ObservedWindow[]>;\n    inspectScreen(request: ScreenInspectionRequest, signal: AbortSignal): Promise<ScreenInspectionResult>;\n    performAction?: ((action: ObservationAction, signal: AbortSignal) => Promise<Readonly<Record<string, ObservationActionScalar>>>) | undefined;\n    senseForeground?(signal: AbortSignal): Promise<RawForegroundSenseSample | null>;\n    sampleWatchThumbnail?(request: {\n        readonly target?: string;\n        readonly includeFrame?: boolean;\n    }, signal: AbortSignal): Promise<RawWatchThumbnailSample | null>;\n    probeFocusedElement?(request: {\n        readonly target?: string;\n    }, signal: AbortSignal): Promise<FocusedElementProbe | null>;\n    dispose?(): void;\n}',
+  },
+  {
+    name: 'ObservationFeatureSettingsPatch',
+    declaration: 'export interface ObservationFeatureSettingsPatch {\n    readonly groundingEndpoint?: string;\n    readonly groundingModel?: string;\n    readonly coDriveEnabled?: boolean;\n    readonly spotlightEnabled?: boolean;\n}',
+  },
+  {
+    name: 'ObservationRiskTier',
+    declaration: 'export type ObservationRiskTier = \'R0\' | \'R1\' | \'R2\';',
+  },
+  {
     name: 'ObservationSettingsView',
-    declaration: 'export interface ObservationSettingsView {\n    readonly enableControl: boolean;\n    readonly ambientEnabled: boolean;\n    readonly ambientCategory: AmbientActivityCategory;\n    readonly ambientPaused: boolean;\n    readonly activeObserveSessions: number;\n    readonly activeControlSessions: number;\n}',
+    declaration: 'export interface ObservationSettingsView {\n    readonly enableControl: boolean;\n    readonly ambientEnabled: boolean;\n    readonly ambientCategory: AmbientActivityCategory;\n    readonly ambientPaused: boolean;\n    readonly activeObserveSessions: number;\n    readonly activeControlSessions: number;\n    readonly groundingEndpoint?: string;\n    readonly groundingModel?: string;\n    readonly coDriveEnabled?: boolean;\n    readonly spotlightEnabled?: boolean;\n}',
   },
   {
     name: 'ObservationUiStatus',
@@ -9062,7 +9277,19 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'ObservedWindow',
-    declaration: 'export interface ObservedWindow {\n    readonly id: number;\n    readonly processName: string;\n    readonly title: string;\n}',
+    declaration: 'export interface ObservedWindow {\n    readonly id: number;\n    readonly processName: string;\n    readonly title: string;\n    readonly windowId?: string;\n    readonly exePath?: string;\n    readonly displayId?: string;\n    readonly isForeground?: boolean;\n    readonly zIndex?: number;\n}',
+  },
+  {
+    name: 'OcrEngineKind',
+    declaration: 'export type OcrEngineKind = \'windows_media_ocr\' | \'paddle_ocr_v5_onnx\';',
+  },
+  {
+    name: 'OcrProvider',
+    declaration: 'export interface OcrProvider {\n    readonly id: string;\n    recognizePng(pngBytes: Uint8Array, signal: AbortSignal): Promise<DualLayerOcrResult>;\n    dispose?(): void;\n}',
+  },
+  {
+    name: 'OcrTextLine',
+    declaration: 'export interface OcrTextLine {\n    readonly id: string;\n    readonly text: string;\n    readonly bounds: {\n        readonly x: number;\n        readonly y: number;\n        readonly w: number;\n        readonly h: number;\n    };\n    readonly center: {\n        readonly x: number;\n        readonly y: number;\n    };\n    readonly confidence?: number;\n    readonly engine: OcrEngineKind;\n}',
   },
   {
     name: 'OfficeExtension',
@@ -9099,6 +9326,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'OneShotScheduleRecord',
     declaration: 'export type OneShotScheduleRecord = AfterScheduleRecord | AtScheduleRecord;',
+  },
+  {
+    name: 'OptionalRowFailureKind',
+    declaration: 'export type OptionalRowFailureKind = \'disabled-expr\' | \'never-started\' | \'activation-failed\' | \'missing-dependencies\' | \'leaked-service\';',
+  },
+  {
+    name: 'OptionalRowWarning',
+    declaration: 'export interface OptionalRowWarning {\n    readonly entryId: string;\n    readonly pluginName: string;\n    readonly kind: OptionalRowFailureKind;\n    readonly message: string;\n    readonly missingServices?: readonly string[];\n    readonly leakedServices?: readonly string[];\n}',
   },
   {
     name: 'OptionalSessionSeq',
@@ -9349,6 +9584,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface PlanProjection {\n    active: boolean;\n    pending: boolean;\n    effectiveActive?: boolean | undefined;\n    inheritedActive?: boolean | undefined;\n}',
   },
   {
+    name: 'PlatformBackendFactory',
+    declaration: 'export type PlatformBackendFactory = (options: LocalObservationBackendOptions) => ObservationBackend;',
+  },
+  {
     name: 'PlatformSession',
     declaration: 'export interface PlatformSession {\n    readonly origin: string;\n    readonly token: string;\n    readonly userId: AccountUserId | null;\n    readonly embeddedPageDist?: string;\n    readonly requestHeaders?: Readonly<Record<string, string>>;\n}',
   },
@@ -9486,11 +9725,15 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'PresetDefinition',
-    declaration: 'export interface PresetDefinition {\n    readonly id: string;\n    readonly name?: string;\n    readonly description?: string;\n    readonly order?: number;\n    readonly plugins: readonly (Omit<EntryOptions, \'id\' | \'disabled\'> & {\n        id?: string;\n        disabled?: EntryOptions[\'disabled\'] | JsExpr;\n    })[];\n}',
+    declaration: 'export interface PresetDefinition {\n    readonly id: string;\n    readonly name?: string;\n    readonly description?: string;\n    readonly order?: number;\n    readonly plugins: readonly PresetPluginRow[];\n}',
   },
   {
     name: 'PresetOption',
     declaration: 'export interface PresetOption {\n    value: string;\n    name: string;\n    description?: string;\n}',
+  },
+  {
+    name: 'PresetPluginRow',
+    declaration: 'export type PresetPluginRow = Omit<EntryOptions, \'id\' | \'disabled\'> & {\n    id?: string;\n    disabled?: EntryOptions[\'disabled\'] | JsExpr;\n    optional?: boolean;\n};',
   },
   {
     name: 'PresetSpec',
@@ -9671,6 +9914,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'QueueAction',
     declaration: 'export type QueueAction = {\n    readonly kind: \'edit\';\n    readonly content: readonly TextBlock[];\n} | {\n    readonly kind: \'remove\';\n} | {\n    readonly kind: \'steer\';\n};',
+  },
+  {
+    name: 'R2ConfirmationPreview',
+    declaration: 'export interface R2ConfirmationPreview {\n    readonly token: string;\n    readonly sessionId: string;\n    readonly actionSummary: string;\n    readonly targetLabel: string;\n    readonly windowId?: string;\n    readonly pid?: number;\n    readonly exePath?: string;\n    readonly controlName?: string;\n    readonly bounds?: {\n        readonly x: number;\n        readonly y: number;\n        readonly w: number;\n        readonly h: number;\n    };\n    readonly ocrOrUiaSnippet?: string;\n    readonly pngBase64?: string;\n    readonly expiresAt: number;\n}',
   },
   {
     name: 'RagflowConnectionState',
@@ -10066,11 +10313,11 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'ScreenInspectionRequest',
-    declaration: 'export interface ScreenInspectionRequest {\n    readonly target?: string;\n    readonly includeScreenshot?: boolean;\n    readonly includeUiTree?: boolean;\n    readonly maxDimension?: number;\n}',
+    declaration: 'export interface ScreenInspectionRequest {\n    readonly target?: string;\n    readonly includeScreenshot?: boolean;\n    readonly includeUiTree?: boolean;\n    readonly maxDimension?: number;\n    readonly uiQuery?: string;\n    readonly annotateSom?: boolean;\n    readonly zoomRegion?: {\n        readonly x: number;\n        readonly y: number;\n        readonly w: number;\n        readonly h: number;\n    };\n    readonly fromZoom?: boolean;\n}',
   },
   {
     name: 'ScreenInspectionResult',
-    declaration: 'export interface ScreenInspectionResult {\n    readonly target: string;\n    readonly windows?: readonly ObservedWindow[];\n    readonly activeWindow?: ObservedWindow;\n    readonly elementsSummary?: string;\n    readonly screenshotPng?: Uint8Array;\n    readonly screenshotWidth?: number;\n    readonly screenshotHeight?: number;\n    readonly uiTree?: UiTreeSnapshot;\n    readonly captureGeometry?: CaptureGeometry;\n}',
+    declaration: 'export interface ScreenInspectionResult {\n    readonly target: string;\n    readonly windows?: readonly ObservedWindow[];\n    readonly activeWindow?: ObservedWindow;\n    readonly elementsSummary?: string;\n    readonly screenshotPng?: Uint8Array;\n    readonly screenshotWidth?: number;\n    readonly screenshotHeight?: number;\n    readonly uiTree?: UiTreeSnapshot;\n    readonly captureGeometry?: CaptureGeometry;\n    readonly somAnnotated?: boolean;\n    readonly ocrLines?: readonly OcrTextLine[];\n    readonly capabilityNotice?: \'text_only_uia_ocr_boundary\';\n}',
   },
   {
     name: 'SearchFileMatches',
@@ -10379,6 +10626,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SessionLogSnapshot',
     declaration: 'export interface SessionLogSnapshot {\n    session: SessionHeader;\n    inheritedEventCount: SessionLogOffset;\n    events: SessionEvent[];\n}',
+  },
+  {
+    name: 'SessionMemoryLens',
+    declaration: 'export type SessionMemoryLens = \'full\' | \'workspace\' | \'incognito\';',
+  },
+  {
+    name: 'SessionMemoryPolicy',
+    declaration: 'export interface SessionMemoryPolicy {\n    readonly lens: SessionMemoryLens;\n    readonly mutedIds: readonly MemoryId[];\n}',
   },
   {
     name: 'SessionMessage',
@@ -11674,7 +11929,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'UiElementNode',
-    declaration: 'export interface UiElementNode {\n    readonly id: string;\n    readonly role: string;\n    readonly name: string;\n    readonly automationId?: string;\n    readonly patterns?: readonly string[];\n    readonly value?: string;\n    readonly bounds: {\n        readonly x: number;\n        readonly y: number;\n        readonly w: number;\n        readonly h: number;\n    };\n    readonly center: {\n        readonly x: number;\n        readonly y: number;\n    };\n    readonly enabled: boolean;\n    readonly isPassword?: true;\n}',
+    declaration: 'export interface UiElementNode {\n    readonly id: string;\n    readonly role: string;\n    readonly name: string;\n    readonly automationId?: string;\n    readonly patterns?: readonly string[];\n    readonly value?: string;\n    readonly bounds: {\n        readonly x: number;\n        readonly y: number;\n        readonly w: number;\n        readonly h: number;\n    };\n    readonly center?: {\n        readonly x: number;\n        readonly y: number;\n    };\n    readonly enabled?: boolean;\n    readonly isPassword?: true;\n    readonly elementToken?: string;\n    readonly snapshotId?: string;\n    readonly depth?: number;\n    readonly inWebContent?: boolean;\n}',
   },
   {
     name: 'UiElements',
@@ -11698,11 +11953,19 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'UiTreeSnapshot',
-    declaration: 'export interface UiTreeSnapshot {\n    readonly windowTitle: string;\n    readonly processName: string;\n    readonly pid: number;\n    readonly coordinateSpace: \'screen\';\n    readonly truncated: boolean;\n    readonly visitedCount: number;\n    readonly elapsedMs: number;\n    readonly elements: readonly UiElementNode[];\n    readonly omittedReason?: string;\n}',
+    declaration: 'export interface UiTreeSnapshot {\n    readonly windowTitle: string;\n    readonly processName: string;\n    readonly pid: number;\n    readonly windowId?: string;\n    readonly snapshotId?: string;\n    readonly coordinateSpace: \'screen\';\n    readonly truncated: boolean;\n    readonly visitedCount: number;\n    readonly elapsedMs: number;\n    readonly elements: readonly UiElementNode[];\n    readonly omittedReason?: string;\n}',
   },
   {
     name: 'UpdateTeamTaskRequest',
     declaration: 'export interface UpdateTeamTaskRequest {\n    readonly taskId: TeamTaskId;\n    readonly expectedRevision: number;\n    readonly action: TeamTaskAction;\n    readonly subject?: string;\n    readonly description?: string;\n    readonly blockedBy?: readonly TeamTaskId[];\n    readonly writeScopes?: readonly string[];\n    readonly owner?: string;\n}',
+  },
+  {
+    name: 'UserAddressEntry',
+    declaration: 'export type UserAddressEntry = {\n    readonly name: string;\n    readonly scene?: UserAddressScene;\n};',
+  },
+  {
+    name: 'UserAddressScene',
+    declaration: 'export type UserAddressScene = \'default\' | \'casual\' | \'focus\' | \'late_night\' | \'hype\';',
   },
   {
     name: 'UserMessage',
@@ -11711,6 +11974,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'VerifiedWebhookDelivery',
     declaration: 'export interface VerifiedWebhookDelivery<K extends string = string> {\n    readonly kind: K;\n    readonly source: WebhookSourceId;\n    readonly deliveryId: WebhookDeliveryId;\n    readonly event: WebhookEventOf<K>;\n    readonly receivedAt: number;\n}',
+  },
+  {
+    name: 'VisionGrounderProvider',
+    declaration: 'export interface VisionGrounderProvider {\n    readonly id: string;\n    isConfigured(): boolean;\n    locate(request: VisionGrounderRequest, signal: AbortSignal): Promise<VisionGrounderResult>;\n}',
+  },
+  {
+    name: 'VisionGrounderRequest',
+    declaration: 'export interface VisionGrounderRequest {\n    readonly pngBytes: Uint8Array;\n    readonly instruction: string;\n    readonly fromZoom?: {\n        readonly x: number;\n        readonly y: number;\n        readonly w: number;\n        readonly h: number;\n    };\n}',
+  },
+  {
+    name: 'VisionGrounderResult',
+    declaration: 'export interface VisionGrounderResult {\n    readonly ok: boolean;\n    readonly x?: number;\n    readonly y?: number;\n    readonly confidence?: number;\n    readonly fromZoom?: {\n        readonly x: number;\n        readonly y: number;\n        readonly w: number;\n        readonly h: number;\n    };\n    readonly reason?: string;\n}',
   },
   {
     name: 'VitalsDimension',

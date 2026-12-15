@@ -11,7 +11,7 @@ kind: "package-reference"
 
 ## 概述
 
-Avenlo 侧边栏采用双栏（`twoPane`）外壳布局，将左侧常驻 56px `.iconRail`（包含折叠开关、调用 `selectPanel(null)` 的主页圆形按钮、已固定的全局面板图标 `railPanels`（不含 `avenlo-companion`）、更多入口，以及底部固定的纯图标页脚操作与 Settings）与右侧可折叠 `.sidebarBody` 工作区抽屉（包含品牌行、New Session 操作、特色 `avenlo-companion` 行及 Workspace／Session 浏览器）组合在一起。它在隐藏空闲滚动条时避免浏览器行发生位移。New Session 优先使用显式选择的 Workspace，其次使用当前 Session 所属的 Workspace，再其次使用最近活跃的 Workspace；如果都不存在，则打开空白的 New Session 页面。部署可以替换品牌标记或名称，同时保留导航控件和轨道几何。
+Avenlo `twoPane` 侧边栏将左侧常驻 56px `.iconRail`（折叠开关、经 `selectPanel(null)` 返回的主页圆按钮、不含 `avenlo-companion` 的已固定 `railPanels`、更多入口与底部纯图标页脚/Settings）与右侧可折叠 `.sidebarBody` 抽屉（品牌行、New Session、特色 `avenlo-companion` 入口及 Workspace/Session 浏览器）组合在一起。空闲滚动条隐藏时不造成行位移。New Session 依次选用显式选定的、当前会话所属的或最近活跃的 Workspace，均无时打开空白页。部署可替换品牌标记或名称，同时保留导航控件与轨道几何。
 
 ## 目录
 

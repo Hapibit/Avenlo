@@ -85,8 +85,8 @@
 ## 下载安装（Windows x64 · `.msi`）
 
 - **发布页**：[Avenlo v1.0.0 Release](https://github.com/Hapibit/Avenlo/releases/tag/v1.0.0)
-- **Windows 完整版安装包**：[`Avenlo-1.0.0-win-x64.msi`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0.0-win-x64.msi)（`432.6 MiB`，Windows Installer `.msi`，开箱即用支持本地离线解析扫描件）
-  - SHA-256：`1ca1d63404cd082d96e3557821c8833969926252fa5354cffd18059524a40f60`
+- **Windows 完整版安装包**：[`Avenlo-1.0.0-win-x64.msi`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0.0-win-x64.msi)（`439.7 MiB`，Windows Installer `.msi`，开箱即用支持本地离线解析扫描件）
+  - SHA-256：`ffcdb70df710e52d5a4e911c29568855c2c43e3ad2ae63828cb52fc71558d668`
 - **官方宣传片**：[`Avenlo-1.0-Launch-Promo.mp4`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Launch-Promo.mp4)（`720p · 8.31 MB · 00:59`，电影级实拍运镜 × 实机动态交互）
   - SHA-256：`8937cbc2292a38c0c102ddca9160d548d4304575f1877d3327326f002bdadeda`
 

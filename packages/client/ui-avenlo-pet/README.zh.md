@@ -37,6 +37,8 @@ kind: "package-reference"
 
 ### 主动关怀、文件整理界面与客户端辅助模块
 
+台账按文件显示去向、状态和时间。打开「更多」可定位文件、重新归类或撤销收纳。撤销前可核对原路径，再确认还原。
+
 - **`PetProactiveSection`（`src/client/PetProactiveSection.tsx`）**：管理主动搭话开关、4 档相处氛围预设（`focus-silent`、`quiet-companion`、`normal-buddy`、`chatty-clingy`）、L0 桌面伴视、桌面监听/贴边探头/窗口伴随开关、每日轮次与 Token 用量账本、语音播报、自动碎碎念间隔及按住说话快捷键。
 - **`PetOrganizerLedgerSection`（`src/client/PetOrganizerLedgerSection.tsx`）**：可视化桌面文件整理历史账本，支持按状态（`all`、`moved`、`undone`）与关键字筛选，并对单条记录执行定位打开（`openOrganizedEntry`）、重新归类（`refileOrganizedEntry`）与撤销还原（`undoOrganizedEntry`）。
 - **`PetOrganizerRulesSection`（`src/client/PetOrganizerRulesSection.tsx`）**：自定义整理规则编辑器（排除模式、扩展名覆写、关键词覆写，每类上限 64 条并做 Windows 安全分类名校验），配套支持最多 200 条路径的预演面板（`previewOrganizeFiles`）。

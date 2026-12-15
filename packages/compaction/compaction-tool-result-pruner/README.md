@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-`dsh-compaction-tool-result-pruner` keeps oversized and redundant tool output from filling the context window without calling an LLM. It provides four replay-safe, shadow-priced passes: full over-budget head/tail trimming (`pruneSession`), age-aware progressive observation masking with tail-heavy error preservation (`pruneAgedToolResults`), lossless duplicate tool-result deduplication (`deduplicateRepeatedToolResults`), and stale file-read folding (`foldSupersededFileReads`, including `avenlo_graph_*` reads/mutations). `dsh-compaction-basic` runs the progressive masking passes below the hard compaction threshold once `progressiveMaskRatio` is reached, and runs full pruning before proactive folding, threshold compaction, or overflow recovery. The complete original result remains in the session log for exact replay and inspection. Character budgets only approximate token use; the token meter determines whether pressure was relieved.
+`dsh-compaction-tool-result-pruner` trims oversized and redundant tool output without calling an LLM via four replay-safe, shadow-priced passes: head/tail trimming (`pruneSession`), age-aware progressive masking with tail-heavy error retention (`pruneAgedToolResults`), lossless duplicate deduplication (`deduplicateRepeatedToolResults`), and stale read folding (`foldSupersededFileReads`, including `avenlo_graph_*`). `dsh-compaction-basic` triggers progressive masking once `progressiveMaskRatio` is reached and full pruning before proactive folding, threshold compaction, or overflow recovery. Full originals stay in the session log for exact replay, while the token meter—rather than character budgets—determines whether context pressure eased.
 
 ## Table of Contents
 

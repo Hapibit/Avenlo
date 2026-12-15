@@ -699,12 +699,14 @@ function isPurePunctuationOrCloser(trimmed: string): boolean {
   return /^[{}()[\];,]+$/u.test(trimmed)
 }
 
+const STRUCTURAL_DECLARATION_RE = new RegExp(
+  '^(?:import|package|from\\s+|use\\s+|using\\s+|'
+    + '(?:export\\s+(?:default\\s+)?)?(?:declare\\s+|abstract\\s+)?(?:type|interface|class|enum|struct|trait|impl|mod|namespace)\\b)',
+  'u',
+)
+
 function isStructuralDeclarationLine(trimmed: string): boolean {
-  return new RegExp(
-    '^(?:import|package|from\\s+|use\\s+|using\\s+|'
-      + '(?:export\\s+(?:default\\s+)?)?(?:declare\\s+|abstract\\s+)?(?:type|interface|class|enum|struct|trait|impl|mod|namespace)\\b)',
-    'u',
-  ).test(trimmed)
+  return STRUCTURAL_DECLARATION_RE.test(trimmed)
 }
 
 function isStubThrowOrPass(trimmed: string): boolean {

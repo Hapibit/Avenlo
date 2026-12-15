@@ -30,6 +30,14 @@ export interface ObservationSettingsDocument {
   readonly enableControl: boolean
   /** Whether L0 zero-token local ambient foreground rhythm sensing is enabled. */
   readonly ambientEnabled: boolean
+  /** Optional HTTP/OpenAI-vision-compatible Vision Grounder sidecar endpoint URL (disabled when omitted/empty). */
+  readonly groundingEndpoint?: string
+  /** Optional model identifier forwarded to the Vision Grounder sidecar. */
+  readonly groundingModel?: string
+  /** Optional preference enabling Ghost Spotlight / Desktop Pet Co-Driving lease (defaults to `true` when omitted). */
+  readonly coDriveEnabled?: boolean
+  /** Optional preference enabling Ghost Spotlight visual target highlight overlay (defaults to `true` when omitted). */
+  readonly spotlightEnabled?: boolean
 }
 
 /** Initial fallback values derived from validated plugin `Config` when `settings.json` is absent. */
@@ -38,6 +46,43 @@ export interface ObservationSettingsDefaults {
   readonly enableControl?: boolean
   /** Default `ambientEnabled` flag when no persisted settings file exists (`false`). */
   readonly ambientEnabled?: boolean
+  /** Default Vision Grounder sidecar endpoint URL. */
+  readonly groundingEndpoint?: string
+  /** Default Vision Grounder model name. */
+  readonly groundingModel?: string
+  /** Default Co-Driving preference. */
+  readonly coDriveEnabled?: boolean
+  /** Default Ghost Spotlight overlay preference. */
+  readonly spotlightEnabled?: boolean
+}
+
+/** Resolved runtime feature settings with explicit defaults applied for optional fields. */
+export interface ResolvedObservationFeatureSettings {
+  readonly enableControl: boolean
+  readonly ambientEnabled: boolean
+  readonly groundingEndpoint: string
+  readonly groundingModel: string
+  readonly coDriveEnabled: boolean
+  readonly spotlightEnabled: boolean
+}
+
+/**
+ * Resolve optional feature flags on {@link ObservationSettingsDocument} with safe defaults
+ * (`groundingEndpoint: ''`, `groundingModel: ''`, `coDriveEnabled: true`, `spotlightEnabled: true`).
+ * @param doc - Persisted or fallback settings document.
+ * @returns Fully populated feature settings view.
+ */
+export function resolveObservationFeatureSettings(
+  doc: ObservationSettingsDocument,
+): ResolvedObservationFeatureSettings {
+  return {
+    enableControl: doc.enableControl,
+    ambientEnabled: doc.ambientEnabled,
+    groundingEndpoint: doc.groundingEndpoint ?? '',
+    groundingModel: doc.groundingModel ?? '',
+    coDriveEnabled: doc.coDriveEnabled ?? true,
+    spotlightEnabled: doc.spotlightEnabled ?? true,
+  }
 }
 
 /** Filesystem path overrides accepted by {@link ObservationSettingsStore} and {@link resolveObservationSettingsPath}. */
@@ -120,9 +165,19 @@ export function resolveObservationSettingsPath(options: ObservationSettingsStore
   return join(resolvedRoot, 'avenlo', 'observation', 'settings.json')
 }
 
+function normalizeOptionalHttpUrl(raw: string): string | undefined {
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return undefined
+  const parsed = new URL(trimmed)
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('groundingEndpoint must use http or https protocol')
+  }
+  return parsed.toString()
+}
+
 /**
  * Strictly validate raw UTF-8 JSON content read from `settings.json`.
- * Rejects non-objects, unknown format versions, and non-boolean flags by returning `null`
+ * Rejects non-objects, unknown format versions, and invalid field types by returning `null`
  * so callers safely fall back to closed defaults.
  * @param raw - Raw UTF-8 text read from disk.
  * @returns Validated {@link ObservationSettingsDocument}, or `null` when malformed or invalid.
@@ -139,10 +194,41 @@ export function parseObservationSettingsJson(raw: string): ObservationSettingsDo
   if (typeof parsed.enableControl !== 'boolean' || typeof parsed.ambientEnabled !== 'boolean') {
     return null
   }
+
+  let groundingEndpoint: string | undefined
+  if (parsed.groundingEndpoint !== undefined) {
+    if (typeof parsed.groundingEndpoint !== 'string') return null
+    try {
+      groundingEndpoint = normalizeOptionalHttpUrl(parsed.groundingEndpoint)
+    } catch {
+      return null
+    }
+  }
+
+  let groundingModel: string | undefined
+  if (parsed.groundingModel !== undefined) {
+    if (typeof parsed.groundingModel !== 'string') return null
+    const trimmed = parsed.groundingModel.trim()
+    if (trimmed.length > 0) {
+      groundingModel = trimmed
+    }
+  }
+
+  if (parsed.coDriveEnabled !== undefined && typeof parsed.coDriveEnabled !== 'boolean') {
+    return null
+  }
+  if (parsed.spotlightEnabled !== undefined && typeof parsed.spotlightEnabled !== 'boolean') {
+    return null
+  }
+
   return {
     format: OBSERVATION_SETTINGS_FORMAT,
     enableControl: parsed.enableControl,
     ambientEnabled: parsed.ambientEnabled,
+    ...(groundingEndpoint === undefined ? {} : { groundingEndpoint }),
+    ...(groundingModel === undefined ? {} : { groundingModel }),
+    ...(typeof parsed.coDriveEnabled === 'boolean' ? { coDriveEnabled: parsed.coDriveEnabled } : {}),
+    ...(typeof parsed.spotlightEnabled === 'boolean' ? { spotlightEnabled: parsed.spotlightEnabled } : {}),
   }
 }
 
@@ -197,10 +283,25 @@ export class ObservationSettingsStore {
    * @returns Resolved {@link ObservationSettingsDocument}.
    */
   async load(defaults: ObservationSettingsDefaults = {}): Promise<ObservationSettingsDocument> {
+    let defaultEndpoint: string | undefined
+    if (defaults.groundingEndpoint !== undefined) {
+      try {
+        defaultEndpoint = normalizeOptionalHttpUrl(defaults.groundingEndpoint)
+      } catch {
+        defaultEndpoint = undefined
+      }
+    }
+    const defaultModel = defaults.groundingModel !== undefined && defaults.groundingModel.trim().length > 0
+      ? defaults.groundingModel.trim()
+      : undefined
     const fallbackOnMissing: ObservationSettingsDocument = {
       format: OBSERVATION_SETTINGS_FORMAT,
       enableControl: defaults.enableControl === true,
       ambientEnabled: defaults.ambientEnabled === true,
+      ...(defaultEndpoint === undefined ? {} : { groundingEndpoint: defaultEndpoint }),
+      ...(defaultModel === undefined ? {} : { groundingModel: defaultModel }),
+      ...(typeof defaults.coDriveEnabled === 'boolean' ? { coDriveEnabled: defaults.coDriveEnabled } : {}),
+      ...(typeof defaults.spotlightEnabled === 'boolean' ? { spotlightEnabled: defaults.spotlightEnabled } : {}),
     }
     const failClosed: ObservationSettingsDocument = {
       format: OBSERVATION_SETTINGS_FORMAT,
@@ -232,30 +333,47 @@ export class ObservationSettingsStore {
   }
 
   /**
-   * Atomically persist a complete `{ enableControl, ambientEnabled }` state with mode `0o600`.
-   * @param next - Desired boolean flags.
+   * Atomically persist a settings document state with mode `0o600`.
+   * @param next - Desired settings flags and optional feature configuration.
    * @returns Persisted {@link ObservationSettingsDocument}.
    */
   async save(
-    next: Pick<ObservationSettingsDocument, 'enableControl' | 'ambientEnabled'>,
+    next: Omit<ObservationSettingsDocument, 'format'>,
   ): Promise<ObservationSettingsDocument> {
     return this.update(next)
   }
 
   /**
-   * Atomically persist a partial `{ enableControl, ambientEnabled }` patch via `0o600` temp + rename
+   * Atomically persist a partial settings patch via `0o600` temp + rename
    * before committing the updated state into memory (strict persist-first).
-   * @param patch - Partial boolean update.
+   * @param patch - Partial settings update.
    * @returns Updated {@link ObservationSettingsDocument} after disk commit.
    */
   async update(
-    patch: Partial<Pick<ObservationSettingsDocument, 'enableControl' | 'ambientEnabled'>>,
+    patch: Partial<Omit<ObservationSettingsDocument, 'format'>>,
   ): Promise<ObservationSettingsDocument> {
     const runWrite = async (): Promise<ObservationSettingsDocument> => {
+      const nextEndpoint = patch.groundingEndpoint !== undefined
+        ? normalizeOptionalHttpUrl(patch.groundingEndpoint)
+        : this.cached.groundingEndpoint
+      const nextModel = patch.groundingModel !== undefined
+        ? (patch.groundingModel.trim().length > 0 ? patch.groundingModel.trim() : undefined)
+        : this.cached.groundingModel
+      const nextCoDrive = typeof patch.coDriveEnabled === 'boolean'
+        ? patch.coDriveEnabled
+        : this.cached.coDriveEnabled
+      const nextSpotlight = typeof patch.spotlightEnabled === 'boolean'
+        ? patch.spotlightEnabled
+        : this.cached.spotlightEnabled
+
       const doc: ObservationSettingsDocument = {
         format: OBSERVATION_SETTINGS_FORMAT,
         enableControl: typeof patch.enableControl === 'boolean' ? patch.enableControl : this.cached.enableControl,
         ambientEnabled: typeof patch.ambientEnabled === 'boolean' ? patch.ambientEnabled : this.cached.ambientEnabled,
+        ...(nextEndpoint === undefined ? {} : { groundingEndpoint: nextEndpoint }),
+        ...(nextModel === undefined ? {} : { groundingModel: nextModel }),
+        ...(nextCoDrive === undefined ? {} : { coDriveEnabled: nextCoDrive }),
+        ...(nextSpotlight === undefined ? {} : { spotlightEnabled: nextSpotlight }),
       }
       const payload = `${JSON.stringify(doc, null, 2)}\n`
       await writeSettingsFileAtomic(this.filePath(), payload)

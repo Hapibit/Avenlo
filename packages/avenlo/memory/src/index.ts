@@ -66,6 +66,7 @@ import {
   type MemoryPetDigestOptions,
   type MemoryRecallStrategy,
   type MemoryRemoteEmbeddingSettings,
+  type SessionMemoryLens,
 } from './types.ts'
 
 interface OptionalPlanModeService {
@@ -173,6 +174,8 @@ export type {
   ProceduralSkillSpec,
   RecentNoteInput,
   RecentWriter,
+  SessionMemoryLens,
+  SessionMemoryPolicy,
 } from './types.ts'
 export {
   MEMORY_BAILIAN_MODELS,
@@ -427,7 +430,27 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   let modelIndexWarmupInFlight = false
   let initialWarmupScheduled = false
   const failedModelIndexAttempts = new Map<string, ModelIndexRetryState>()
-  ctx.effect(() => () => {
+  const inFlightTasks = new Set<Promise<unknown>>()
+  const trackInFlight = <T>(task: Promise<T>): Promise<T> => {
+    const tracked = task.then(
+      () => {
+        inFlightTasks.delete(tracked)
+      },
+      () => {
+        inFlightTasks.delete(tracked)
+      },
+    )
+    inFlightTasks.add(tracked)
+    return task
+  }
+  const lifecycle: {
+    store?: MemoryStore
+    abortSessionControllers?: () => void
+    clearPluginState?: () => void
+  } = {}
+  const isLifetimeDisposed = (): boolean => lifetime.signal.aborted
+  let teardownPromise: Promise<void> | undefined
+  const abortTimersAndLifetime = (): void => {
     if (deferredAnchorTimer !== undefined) {
       clearTimeout(deferredAnchorTimer)
       deferredAnchorTimer = undefined
@@ -446,8 +469,33 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     for (const timer of compactionTimers.values()) clearTimeout(timer)
     compactionTimers.clear()
     pendingCompactionConsolidations.clear()
+    lifecycle.abortSessionControllers?.()
     lifetime.abort(new Error('avenlo-memory disposed'))
-  })
+  }
+  const runOrderedTeardown = (): Promise<void> => {
+    if (teardownPromise !== undefined) return teardownPromise
+    teardownPromise = (async () => {
+      // Cordis ctx.effect 按 LIFO 逆序卸载；收拢为统一幂等的四段式 teardown，严防倒序先关库再触发在途 finally 重开句柄：
+      // ① 立即中止 lifetime、定时器与会话级 AbortController，阻断新任务与新租约；
+      abortTimersAndLifetime()
+      // ② 排空全部已登记的插件级在途异步任务（consolidateCues / consolidateDream / 预热 / 恢复 / cue 写入）；
+      while (inFlightTasks.size > 0) {
+        await Promise.allSettled([...inFlightTasks])
+      }
+      // ③ 清理插件内存状态并刷盘、等待 Store 串行队列完全空闲；
+      lifecycle.clearPluginState?.()
+      if (lifecycle.store !== undefined) {
+        await lifecycle.store.flushDirtyUsageStats().catch(() => {})
+        await lifecycle.store.idle()
+        // ④ 最后关闭 Store 与 RuntimeDb 句柄池。
+        lifecycle.store.close()
+      }
+    })()
+    return teardownPromise
+  }
+  // 注册幂等兜底 effect：若插件在 apply() await 阶段被提前卸载，确保同样按有序 teardown 清理已打开的 store。
+  // 正常路径下末尾注册的 ctx.effect 会依据 Cordis LIFO 规则最先执行并完成全部四步。
+  ctx.effect(() => () => runOrderedTeardown())
   const readLaunchEnv = (envName: string): string | undefined => {
     const launchEnv: unknown = (ctx as { get(key: string): unknown }).get('launchEnvironment')
     if (typeof launchEnv !== 'object' || launchEnv === null) return undefined
@@ -507,6 +555,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     replaceGeneration: number
     workspaceId: string | undefined
     maxRecentBytes: number
+    lens: SessionMemoryLens
+    announcedLens: SessionMemoryLens
     frozenCoreText: string
     baselineCommitted: boolean
     hasUntrackedHistoryRecall: boolean
@@ -556,7 +606,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     vectorWarmupTimer = setTimeout(() => {
       vectorWarmupTimer = undefined
       if (lifetime.signal.aborted || store.getResolvedEmbedding().mode === 'lexical') return
-      void store.warmVectorsAsync(lifetime.signal, 32).catch(() => {})
+      void trackInFlight(store.warmVectorsAsync(lifetime.signal, 32).catch(() => {}))
     }, 1500)
     vectorWarmupTimer.unref()
   }
@@ -584,7 +634,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       const warmupCtrl = new AbortController()
       modelIndexWarmupCtrl = warmupCtrl
       const warmupSignal = AbortSignal.any([lifetime.signal, warmupCtrl.signal])
-      void enrichMemoryCardsWithModel({
+      void trackInFlight(enrichMemoryCardsWithModel({
         ctx,
         agent: idleRoot,
         store,
@@ -595,7 +645,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       }).catch(() => {}).finally(() => {
         if (modelIndexWarmupCtrl === warmupCtrl) modelIndexWarmupCtrl = undefined
         modelIndexWarmupInFlight = false
-      })
+      }))
     }, 3000)
     modelIndexWarmupTimer.unref()
   }
@@ -609,11 +659,11 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       store.registerWorkspaceRoot(ws.id, wsPath)
       if (anchoredWorkspacePaths.get(ws.id) === wsPath) continue
       anchoredWorkspacePaths.set(ws.id, wsPath)
-      void resolveWorkspaceAnchors(wsPath)
+      void trackInFlight(resolveWorkspaceAnchors(wsPath)
         .then((identity) => {
           if (!lifetime.signal.aborted) store.registerWorkspaceAnchor(ws.id, identity)
         })
-        .catch(() => {})
+        .catch(() => {}))
     }
   }
   const store = await MemoryStore.open(
@@ -696,6 +746,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       if (!lifetime.signal.aborted) refreshDigest()
     },
   )
+  lifecycle.store = store
+  lifetime.signal.throwIfAborted()
   store.setRecallStrategyResolver(getRecallStrategy)
   store.setWorkspaceRootResolver((wsId) => {
     const registry = ctx.get('workspaceRegistry')
@@ -736,7 +788,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   }
   ctx.on('internal/config', function (this: Fiber, _raw, next) {
     const raw: unknown = next()
-    if (this !== ctx.fiber) return raw
+    if (this !== ctx.fiber || lifetime.signal.aborted) return raw
     validateMemoryEmbeddingOptions(Config(raw as Parameters<typeof Config>[0]))
     store.notifyConfigChanged()
     scheduleVectorWarmup()
@@ -744,6 +796,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     return raw
   })
   ctx.on('loader/volatile-update', () => {
+    if (lifetime.signal.aborted) return
     store.notifyConfigChanged()
     scheduleVectorWarmup()
     scheduleModelIndexWarmup()
@@ -762,7 +815,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       const agent = agents?.list().find(candidate => candidate.session.id === sessionId)
       if (agent === undefined || !isLiveNonSubagentRoot(agents, agent)) return ''
       try {
-        const view = memoryView(ctx, agent.session.id)
+        const view = store.applySessionPolicyToView(memoryView(ctx, agent.session.id))
         const visibleSeqs = getVisibleSeqs(agent.session)
         const maxTotalChars = 1200
         const maxTotalBytes = 3600
@@ -845,7 +898,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     },
   })
   ctx.provide('avenloMemoryConsolidate', {
-    hasUnconsolidatedCues: (sessionId?: string) => store.getCueStatus(sessionId).count > 0,
+    hasUnconsolidatedCues: (sessionId?: string) => (lifetime.signal.aborted ? false : store.getCueStatus(sessionId).count > 0),
     needsHygieneConsolidation: (sessionId?: string) => {
       if (lifetime.signal.aborted) return false
       const view = sessionId !== undefined && sessionId.trim().length > 0 && !sessionId.startsWith('avenlo-pet:')
@@ -860,7 +913,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       const dreamDay = typeof dayOrSignal === 'string' ? dayOrSignal : undefined
       const callerSignal = typeof dayOrSignal === 'object' ? dayOrSignal : signal
       const combined = callerSignal === undefined ? lifetime.signal : AbortSignal.any([lifetime.signal, callerSignal])
-      return consolidateCues({
+      return trackInFlight(consolidateCues({
         ctx,
         store,
         sessionId,
@@ -869,17 +922,18 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         signal: combined,
         observe,
         recallStrategy: getRecallStrategy(),
-      })
+        trackBackgroundTask: trackInFlight,
+      }))
     },
     recordEphemeralCue: async (payload) => {
-      if (lifetime.signal.aborted) return undefined
-      const added = await store.recordEphemeralCue(payload, lifetime.signal)
-      if (added !== undefined) refreshDigest()
+      if (isLifetimeDisposed()) return undefined
+      const added = await trackInFlight(store.recordEphemeralCue(payload, lifetime.signal))
+      if (added !== undefined && !isLifetimeDisposed()) refreshDigest()
       return added
     },
-    listPendingPetSessionIds: () => store.listPendingPetSessionIds(),
+    listPendingPetSessionIds: () => (lifetime.signal.aborted ? [] : store.listPendingPetSessionIds()),
   })
-  new MemoryUiRemote(ctx, store, host, lifetime.signal, observe, getRecallStrategy)
+  new MemoryUiRemote(ctx, store, host, lifetime.signal, observe, getRecallStrategy, trackInFlight)
   const visibleSeqsCache = new WeakMap<
     Agent['session'],
     {
@@ -938,16 +992,21 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   ctx.systemPrompt.context({
     name: 'avenlo-memory:recent', order: 230, required: true, interpolate: false,
     text: (context) => {
+      if (lifetime.signal.aborted) return ''
       const agent = context.agent
       const agents = ctx.get('agents')
       if (agent === undefined || !isLiveNonSubagentRoot(agents, agent)) return ''
       syncRegisteredWorkspaceAnchors()
       const visibleSeqs = getVisibleSeqs(agent.session)
-      const view = memoryView(ctx, agent.session.id)
+      const view = store.applySessionPolicyToView(memoryView(ctx, agent.session.id))
+      const currentLens: SessionMemoryLens = view.lens ?? 'full'
       const maxRecentBytes = config.maxRecentBytes ?? 4096
       const replaceGeneration = agent.session.surface.replaceGeneration
       const workspaceKey = view.workspaceId === undefined ? undefined : String(view.workspaceId)
       const existing = rootCoreProjections.get(agent.session.id)
+      if (currentLens === 'incognito' && (existing === undefined || !existing.baselineCommitted)) {
+        return ''
+      }
       if (
         existing === undefined
         || !existing.baselineCommitted
@@ -978,6 +1037,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           replaceGeneration,
           workspaceId: workspaceKey,
           maxRecentBytes,
+          lens: currentLens,
+          announcedLens: currentLens,
           frozenCoreText: snap.coreText,
           baselineCommitted: hasCommittedCoreOnSurface(agent.session, snap.coreText),
           hasUntrackedHistoryRecall,
@@ -1148,7 +1209,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     syncRegisteredWorkspaceAnchors()
     const syncedOnEntry = await store.syncIfStaleOnDisk({ readOnly: true }).then(() => true, () => false)
     const visibleSeqs = getVisibleSeqs(agent.session)
-    const view = memoryView(ctx, agent.session.id)
+    const view = store.applySessionPolicyToView(memoryView(ctx, agent.session.id))
+    const currentLens: SessionMemoryLens = view.lens ?? 'full'
     const maxRecentBytes = config.maxRecentBytes ?? 4096
     let latestUserText = ''
     const priorUserTexts: string[] = []
@@ -1199,6 +1261,17 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     const MAX_CORE_UPDATE_DELTA = 6
     let invalidationBlock = ''
     let coreUpdateBlock = ''
+    let policyBlock = ''
+    if (rootProj !== undefined && rootProj.baselineCommitted && rootProj.announcedLens !== currentLens) {
+      rootProj.announcedLens = currentLens
+      if (currentLens === 'incognito') {
+        policyBlock = '<memory_policy>\n用户已将当前会话切换为「无痕模式」，本会话暂停引用长期记忆，请忽略前文注入的历史记忆。\n</memory_policy>'
+      } else if (currentLens === 'workspace') {
+        policyBlock = '<memory_policy>\n用户已将当前会话切换为「仅本项目模式」，本会话仅参考当前工作区与本会话记忆，请勿引用跨项目全局记忆。\n</memory_policy>'
+      } else {
+        policyBlock = '<memory_policy>\n用户已恢复当前会话的完整记忆模式，可正常参考适用范围内的长期记忆。\n</memory_policy>'
+      }
+    }
     const effectiveDeliveredIds = new Set<MemoryId>(rootProj?.deliveredCoreIds ?? [])
     const effectiveTruncatedIds = new Set<MemoryId>(rootProj?.truncatedCoreIds ?? [])
     const pendingRemovedIds: MemoryId[] = []
@@ -1233,6 +1306,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           verb = reason === 'undo' || reason === 'revert'
             ? `已撤回并恢复为：「${liveReplacement.snippet}」`
             : `已更正为：「${liveReplacement.snippet}」`
+        } else if (view.mutedIds?.has(id) === true) {
+          verb = '本会话已临时忽略'
         } else if (reason === 'undo' || reason === 'revert') {
           verb = '已撤回'
         } else if (reason === 'forget') {
@@ -1269,7 +1344,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     }
     let recalled = ''
     let studyDue = ''
-    if (latestUserText.length > 0 && !isTrivialPreRecallQuery(latestUserText)) {
+    if (currentLens !== 'incognito' && latestUserText.length > 0 && !isTrivialPreRecallQuery(latestUserText)) {
       const recallQuery = priorUserTexts.length > 0 && latestUserText.length < 180
         ? `${latestUserText} ${priorUserTexts.reverse().join(' ')}`.slice(0, 400)
         : latestUserText
@@ -1280,6 +1355,9 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       const nonTruncatedDelivered = new Set<MemoryId>()
       for (const id of effectiveDeliveredIds) {
         if (!effectiveTruncatedIds.has(id)) nonTruncatedDelivered.add(id)
+      }
+      if (view.mutedIds !== undefined) {
+        for (const mutedId of view.mutedIds) nonTruncatedDelivered.add(mutedId)
       }
       const excludedIds = nonTruncatedDelivered.size === 0 ? undefined : nonTruncatedDelivered
       const recalledOutcome = await store.renderRecalledContextAsyncDetailed(
@@ -1329,7 +1407,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         ? store.renderDueStudyContext(view, 3)
         : ''
     }
-    const injectedText = [invalidationBlock, coreUpdateBlock, recalled, studyDue].filter(Boolean).join('\n')
+    const injectedText = [policyBlock, invalidationBlock, coreUpdateBlock, recalled, studyDue].filter(Boolean).join('\n')
     if (injectedText.length === 0) return decision
     const injectedMessage = createUserMessage({
       content: [{ type: 'text', text: injectedText }],
@@ -1369,11 +1447,48 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     )
   }
   const stagedPedagogyDraftKeysBySession = new Map<SessionId, Set<string>>()
+  const appliedPedagogyEventKeysBySession = new Map<SessionId, Set<string>>()
   const pedagogyAbortBySession = new Map<SessionId, AbortController>()
   const MAX_SESSION_AUTONOMOUS_RECOVERY_DRAFTS = 2
   const autonomousRecoveryDraftsBySession = new Map<SessionId, number>()
   const autonomousRecoveryQueueBySession = new Map<SessionId, Promise<void>>()
   const autonomousRecoveryAbortBySession = new Map<SessionId, AbortController>()
+  lifecycle.abortSessionControllers = () => {
+    for (const ctrl of pedagogyAbortBySession.values()) {
+      ctrl.abort(new Error('memory plugin disposed'))
+    }
+    pedagogyAbortBySession.clear()
+    for (const ctrl of autonomousRecoveryAbortBySession.values()) {
+      ctrl.abort(new Error('memory plugin disposed'))
+    }
+    autonomousRecoveryAbortBySession.clear()
+  }
+  lifecycle.clearPluginState = () => {
+    digestSubscribers.clear()
+    pendingShadows.clear()
+    liveObservedEvents.clear()
+    overflowedObservedSessions.clear()
+    sessionRecallTexts.clear()
+    hydratedRecallSessions.clear()
+    rootCoreProjections.clear()
+    pendingRootDeltaCommits.clear()
+    lastZeroHitPreRecall.clear()
+    recentSearchHitsBySession.clear()
+    lastTurnRecalledIdsBySession.clear()
+    pendingTurnRecalledIdsBySession.clear()
+    turnHelpfulCandidates.clear()
+    turnAdoptionSignals.clear()
+    taintedSessions.clear()
+    causalTracker.clear()
+    pendingMutatingToolCalls.clear()
+    trustedRelayMsgIds.clear()
+    stagedPedagogyDraftKeysBySession.clear()
+    appliedPedagogyEventKeysBySession.clear()
+    autonomousRecoveryDraftsBySession.clear()
+    autonomousRecoveryQueueBySession.clear()
+    subagentProjections.clear()
+    anchoredWorkspacePaths.clear()
+  }
   ctx.on('avenlo/pedagogy-transfer-check', (rawPayload) => {
     if (lifetime.signal.aborted) return
     const parsed = parsePedagogyTransferCheckPayload(rawPayload)
@@ -1389,10 +1504,17 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       return
     }
     const suppressionKey = computePedagogySuppressionKey(parsed, view)
-    const sessionKeys = stagedPedagogyDraftKeysBySession.get(parsed.sessionId) ?? new Set<string>()
-    if (sessionKeys.has(suppressionKey)) return
-    sessionKeys.add(suppressionKey)
-    stagedPedagogyDraftKeysBySession.set(parsed.sessionId, sessionKeys)
+    const eventDedupeKey = `${suppressionKey}|${parsed.verifiedAt}|${parsed.outcome}`
+    const sessionDraftKeys = stagedPedagogyDraftKeysBySession.get(parsed.sessionId) ?? new Set<string>()
+    const sessionEventKeys = appliedPedagogyEventKeysBySession.get(parsed.sessionId) ?? new Set<string>()
+    if (sessionEventKeys.has(eventDedupeKey)) return
+    if (sessionEventKeys.size >= 256) {
+      const oldest = sessionEventKeys.values().next().value
+      if (oldest !== undefined) sessionEventKeys.delete(oldest)
+    }
+    sessionEventKeys.add(eventDedupeKey)
+    appliedPedagogyEventKeysBySession.set(parsed.sessionId, sessionEventKeys)
+    stagedPedagogyDraftKeysBySession.set(parsed.sessionId, sessionDraftKeys)
 
     let sessionAbort = pedagogyAbortBySession.get(parsed.sessionId)
     if (sessionAbort === undefined || sessionAbort.signal.aborted) {
@@ -1402,7 +1524,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     const guardAbort = sessionAbort
     const combinedSignal = AbortSignal.any([lifetime.signal, guardAbort.signal])
     const guardErrorPrefix = 'memory: pedagogy staging aborted'
-    void store.stagePedagogyTransferDraft(
+    void trackInFlight(store.applyPedagogyTransferCheck(
       parsed,
       view,
       combinedSignal,
@@ -1415,18 +1537,22 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           throw new Error(`${guardErrorPrefix} (live guard)`)
         }
       },
-    ).then((staged) => {
-      if (staged === undefined) {
-        sessionKeys.delete(suppressionKey)
+      { allowDraftStaging: !sessionDraftKeys.has(suppressionKey) },
+    ).then((outcome) => {
+      if (outcome.staged !== undefined) {
+        sessionDraftKeys.add(suppressionKey)
+      }
+      if (outcome.staged === undefined && outcome.reviewed === undefined) {
+        sessionEventKeys.delete(eventDedupeKey)
         return
       }
       if (!lifetime.signal.aborted) refreshDigest()
     }, (error: unknown) => {
-      sessionKeys.delete(suppressionKey)
+      sessionEventKeys.delete(eventDedupeKey)
       const isExpectedAbort = combinedSignal.aborted
         || (error instanceof Error && error.message.startsWith(guardErrorPrefix))
       if (!isExpectedAbort && !lifetime.signal.aborted) report(error)
-    })
+    }))
   }, { global: true })
   const hasRunningSiblingSubagents = (rootSessionId: SessionId, excludeAgent?: Agent): boolean => {
     const agents = ctx.get('agents')
@@ -1445,7 +1571,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     if (hasRunningSiblingSubagents(rootSessionId, excludeAgent)) return
     try {
       const rootView = memoryView(ctx, rootSessionId)
-      void store.settleSubagentProposals(rootSessionId, rootView, lifetime.signal).catch(report)
+      void trackInFlight(store.settleSubagentProposals(rootSessionId, rootView, lifetime.signal).catch(report))
     } catch {
       // Ignore if root workspace/session is temporarily unavailable or already disposed.
     }
@@ -1465,7 +1591,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     }
     const timer = setTimeout(() => {
       if (compactionTimers.get(sessionId) === timer) compactionTimers.delete(sessionId)
-      void runPendingCompactionConsolidation(sessionId)
+      if (!lifetime.signal.aborted) void trackInFlight(runPendingCompactionConsolidation(sessionId))
     }, delayMs)
     timer.unref()
     compactionTimers.set(sessionId, timer)
@@ -1506,7 +1632,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     }
     const isLifetimeAborted = (): boolean => lifetime.signal.aborted
     try {
-      const result = await consolidateCues({
+      const result = await trackInFlight(consolidateCues({
         ctx,
         store,
         sessionId,
@@ -1514,7 +1640,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         signal: lifetime.signal,
         observe,
         recallStrategy: getRecallStrategy(),
-      })
+        trackBackgroundTask: trackInFlight,
+      }))
       if (result.skippedReason === 'agent-busy' || result.skippedReason === 'in-flight') {
         retryOrDrop()
         return
@@ -1526,18 +1653,21 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     }
   }
   ctx.on('session/created', (session) => {
+    if (lifetime.signal.aborted) return
     if (ctx.get('sessionQuery') !== undefined) return
     if (!liveObservedEvents.has(session.id) && !overflowedObservedSessions.has(session.id)) {
       liveObservedEvents.set(session.id, [])
     }
   }, { global: true })
   ctx.on('session/disposed', (session) => {
+    if (lifetime.signal.aborted) return
     liveObservedEvents.delete(session.id)
     overflowedObservedSessions.delete(session.id)
     pendingShadows.delete(session.id)
     sessionRecallTexts.delete(session.id)
     hydratedRecallSessions.delete(session.id)
     rootCoreProjections.delete(session.id)
+    store.clearSessionPolicy(session.id)
     pendingRootDeltaCommits.delete(session.id)
     lastZeroHitPreRecall.delete(session.id)
     recentSearchHitsBySession.delete(session.id)
@@ -1547,6 +1677,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     turnAdoptionSignals.delete(session.id)
     taintedSessions.delete(session.id)
     stagedPedagogyDraftKeysBySession.delete(session.id)
+    appliedPedagogyEventKeysBySession.delete(session.id)
     autonomousRecoveryDraftsBySession.delete(session.id)
     autonomousRecoveryQueueBySession.delete(session.id)
     const pedagogyAbort = pedagogyAbortBySession.get(session.id)
@@ -1567,6 +1698,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     }
   }, { global: true })
   ctx.on('session/event', (session, event) => {
+    if (lifetime.signal.aborted) return
     if (ctx.get('sessionQuery') !== undefined) {
       if (liveObservedEvents.size > 0 || overflowedObservedSessions.size > 0) {
         liveObservedEvents.clear()
@@ -1590,7 +1722,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       for (const seq of event.data.shadowedSeqs) pending.add(seq)
       pendingShadows.set(session.id, pending)
       if (findLiveRootForSession(session.id) !== undefined) {
-        void store.noteCompactionCueSummary(session.id, event.data.shadowedSeqs).catch(report)
+        void trackInFlight(store.noteCompactionCueSummary(session.id, event.data.shadowedSeqs).catch(report))
         pendingCompactionConsolidations.set(session.id, { attempts: 0 })
       }
     } else if (event.type === 'user/message') {
@@ -1707,9 +1839,9 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           }
         }
         if (userText !== undefined && userText.length > 0) {
-          void store.recordUserCue(session.id, event.seq, userText).then((added) => {
-            if (added !== undefined) refreshDigest()
-          }, report)
+          void trackInFlight(store.recordUserCue(session.id, event.seq, userText).then((added) => {
+            if (added !== undefined && !lifetime.signal.aborted) refreshDigest()
+          }, report))
         }
       }
       const pending = pendingShadows.get(session.id)
@@ -1719,7 +1851,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       if (committed.size === 0) return
       for (const seq of committed) pending.delete(seq)
       if (pending.size === 0) pendingShadows.delete(session.id)
-      void store.recordShadowed(session.id, committed).catch(report)
+      void trackInFlight(store.recordShadowed(session.id, committed).catch(report))
     } else if (event.type === 'assistant/message') {
       const turnNum = event.data.turn
       let signal = turnAdoptionSignals.get(session.id)
@@ -1770,7 +1902,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       if (event.type !== 'tool/ptc-dispatch') {
         const liveRoot = findLiveRootForSession(session.id)
         if (liveRoot !== undefined && liveRoot.session.isOwnSeq(event.seq)) {
-          void store.recordToolCue(session.id, event.seq, event.data.name, event.data.arguments).catch(report)
+          void trackInFlight(store.recordToolCue(session.id, event.seq, event.data.name, event.data.arguments).catch(report))
         }
       }
     } else if (event.type === 'tool/result') {
@@ -1875,7 +2007,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
             }
           }
         }
-        void store.pruneRecent().catch(report)
+        void trackInFlight(store.pruneRecent().catch(report))
         const pendingRecalled = pendingTurnRecalledIdsBySession.get(session.id)
         pendingTurnRecalledIdsBySession.delete(session.id)
         if (pendingRecalled !== undefined && pendingRecalled.length > 0) {
@@ -1912,7 +2044,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
             const inheritedCount = liveRoot.session.inheritedEventCount
             const targetView = recoveryView
             const prevQueue = autonomousRecoveryQueueBySession.get(session.id) ?? Promise.resolve()
-            const nextTask = prevQueue.then(async () => {
+            const nextTask = trackInFlight(prevQueue.then(async () => {
               if (combinedSignal.aborted) return
               if ((autonomousRecoveryDraftsBySession.get(session.id) ?? 0) >= MAX_SESSION_AUTONOMOUS_RECOVERY_DRAFTS) return
               const observation = await observe(session.id, combinedSignal)
@@ -1993,7 +2125,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
                 || message.includes('来源记录不完整')
                 || message.includes('当前会话不可观察')
               if (!isExpectedSkip && !lifetime.signal.aborted) report(error)
-            })
+            }))
             autonomousRecoveryQueueBySession.set(session.id, nextTask.then(() => {}, () => {}))
           }
         }
@@ -2044,6 +2176,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       }, { recheckAtDispatch: true, recheckBeforeOutput: true })
       : () => {}
     const install = (agent: Agent) => {
+      if (lifetime.signal.aborted) return
       syncRegisteredWorkspaceAnchors()
       if (installed.has(agent)) return
       if (isLiveNonSubagentRoot(scope.agents, agent)) {
@@ -2151,35 +2284,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       subagentProjections.clear()
     })
   })
-  ctx.effect(() => async () => {
-    digestSubscribers.clear()
-    pendingShadows.clear()
-    liveObservedEvents.clear()
-    overflowedObservedSessions.clear()
-    rootCoreProjections.clear()
-    pendingRootDeltaCommits.clear()
-    lastZeroHitPreRecall.clear()
-    recentSearchHitsBySession.clear()
-    lastTurnRecalledIdsBySession.clear()
-    pendingTurnRecalledIdsBySession.clear()
-    turnHelpfulCandidates.clear()
-    turnAdoptionSignals.clear()
-    causalTracker.clear()
-    pendingMutatingToolCalls.clear()
-    trustedRelayMsgIds.clear()
-    stagedPedagogyDraftKeysBySession.clear()
-    autonomousRecoveryDraftsBySession.clear()
-    autonomousRecoveryQueueBySession.clear()
-    for (const ctrl of pedagogyAbortBySession.values()) {
-      ctrl.abort(new Error('memory plugin disposed'))
-    }
-    pedagogyAbortBySession.clear()
-    for (const ctrl of autonomousRecoveryAbortBySession.values()) {
-      ctrl.abort(new Error('memory plugin disposed'))
-    }
-    autonomousRecoveryAbortBySession.clear()
-    await store.flushDirtyUsageStats().catch(() => {})
-    await store.idle()
-    store.close()
-  })
+  // 注册在 apply() 末尾：Cordis 卸载按 LIFO 逆序执行，因此本 effect 最先执行，保证按
+  // ① abort lifetime/timers -> ② 排空 inFlightTasks -> ③ flush/idle -> ④ store.close() 严格收口。
+  ctx.effect(() => () => runOrderedTeardown())
 }

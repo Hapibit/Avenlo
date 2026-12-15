@@ -11,10 +11,10 @@ Use this skill before claiming any Avenlo host, client, or documentation change 
 
 1. Fast local check during iteration: `pnpm run control-avenlo -- doctor --quick --json`
 2. Full deterministic gate pass (invariants, 24-task offline eval, diff audit, docs, Cordis wiring, casts): `pnpm run control-avenlo -- doctor --json`
-3. Turn-1 schema overhead check (>=65% savings floor across 40 tools): `pnpm run control-avenlo -- overhead --json`
+3. Turn-1 schema overhead check (>=90% savings floor across >=69 tools, `standard`/`super-agent`): `pnpm run control-avenlo -- overhead --json`
 4. Protected-zone and marker diff audit (`packages/core/*`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`, workaround comments, unknown casts): `pnpm run control-avenlo -- diff-audit --json`
 5. Ephemeral `.dsh-build/avenlo-eval` inspection (dry-run by default; pass `--apply` only when cleaning): `pnpm run control-avenlo -- cleanup --json`
-6. Host and client typecheck plus production artifact build before delivery: `node --max-old-space-size=6144 ./node_modules/typescript/bin/tsc -b tsconfig.host.json`, `pnpm exec tsc -b tsconfig.client.json`, and `pnpm run build`
+6. Host and client typecheck plus production artifact build before delivery: `node --max-old-space-size=8192 ./node_modules/typescript/bin/tsc -b tsconfig.host.json`, `pnpm exec tsc -b tsconfig.client.json`, and `pnpm run build`
 
 ## Feature Map
 

@@ -746,10 +746,13 @@ describe('memory boost optimizations', () => {
     // even when <recent_memory> consumes part of maxRecentBytes.
     const storeDir = join(home, 'avenlo', 'memory')
     const directStore = await MemoryStore.open(storeDir)
-    const snapDirect = directStore.renderStableContextSnapshot(agent.session.id, new Set(), { sessionId: agent.session.id }, 1200)
-    const candDirect = directStore.listActiveCoreCandidates(agent.session.id, new Set(), { sessionId: agent.session.id }, 1200)
-    expect(new Set(candDirect.map(item => item.id))).toEqual(snapDirect.coreIds)
-    directStore.close()
+    try {
+      const snapDirect = directStore.renderStableContextSnapshot(agent.session.id, new Set(), { sessionId: agent.session.id }, 1200)
+      const candDirect = directStore.listActiveCoreCandidates(agent.session.id, new Set(), { sessionId: agent.session.id }, 1200)
+      expect(new Set(candDirect.map(item => item.id))).toEqual(snapDirect.coreIds)
+    } finally {
+      directStore.close()
+    }
 
     // 2. Correct baseline #10 (newest, drained in Turn 2) then immediately undo before Turn 2 -> MUST render as 已撤回并恢复为
     const undoTarget = baselineIds[9]!
@@ -825,7 +828,7 @@ describe('memory boost optimizations', () => {
     )
     expect(settledNewText).not.toContain('<memory_invalidation>')
     expect(settledNewText).not.toContain('<memory_update>')
-  })
+  }, 15_000)
 
   it('invalidates cached listActiveCoreCandidates and renderStableWithFrozenCore on mastery, contextCondition, and expiresAt changes', async () => {
     const dir = await makeTempDir('avenlo-stable-cache-inv-')

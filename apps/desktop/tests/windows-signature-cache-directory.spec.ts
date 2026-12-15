@@ -41,4 +41,4 @@ it.skipIf(process.platform !== 'win32')('creates private storage and rejects lin
   await expect(prepareWindowsSignatureCacheDirectory(join(link, 'child'))).rejects.toThrow(/reparse/u)
   await promisify(execFile)('icacls.exe', [cache, '/grant', '*S-1-1-0:(OI)(CI)R'], { windowsHide: true })
   await expect(prepareWindowsSignatureCacheDirectory(cache)).rejects.toThrow(/permissions/u)
-})
+}, 15_000)

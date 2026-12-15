@@ -25,8 +25,7 @@ const INITIAL_UI_STATE: SessionAggregateUiState = {
 
 const sessionAggregateUiStore = createSnapshotStore<SessionAggregateUiState>(INITIAL_UI_STATE)
 
-/** Resolve whether the aggregated card should currently be visible for a session. */
-export function isSessionAggregateCardOpen(
+function isSessionAggregateCardOpen(
   state: SessionAggregateUiState,
   sessionId: string | undefined,
   wide: boolean,
@@ -37,7 +36,12 @@ export function isSessionAggregateCardOpen(
   return state.narrowOpenBySession[sessionId] ?? false
 }
 
-/** Toggle the aggregated card open or closed for one Session. */
+/**
+ * Toggle the aggregated card open or closed for one Session.
+ * @param sessionId - Active Session identifier.
+ * @param wide - Whether the viewport uses the wide docked layout.
+ * @param sidebarRightOpen - Whether the full Right Sidebar currently covers the docked column.
+ */
 export function toggleSessionAggregateCard(
   sessionId: string,
   wide: boolean,
@@ -55,7 +59,12 @@ export function toggleSessionAggregateCard(
   setSessionAggregateCardOpen(sessionId, !open, wide)
 }
 
-/** Explicitly set the aggregated card open/closed preference for one Session. */
+/**
+ * Explicitly set the aggregated card open/closed preference for one Session.
+ * @param sessionId - Active Session identifier.
+ * @param open - Target visibility state.
+ * @param wide - Whether to update the wide-docked or narrow-popover preference map.
+ */
 export function setSessionAggregateCardOpen(sessionId: string, open: boolean, wide: boolean): void {
   const current = sessionAggregateUiStore.getSnapshot()
   if (wide) {
@@ -73,7 +82,13 @@ export function setSessionAggregateCardOpen(sessionId: string, open: boolean, wi
   })
 }
 
-/** Observe whether the aggregated card is open for the given Session and viewport posture. */
+/**
+ * Observe whether the aggregated card is open for the given Session and viewport posture.
+ * @param sessionId - Active Session identifier, or `undefined` before selection.
+ * @param wide - Whether the viewport uses the wide docked layout.
+ * @param sidebarRightOpen - Whether the full Right Sidebar is currently expanded.
+ * @returns True when the aggregated card should be visible.
+ */
 export function useSessionAggregateCardOpen(
   sessionId: string | undefined,
   wide: boolean,
@@ -106,7 +121,10 @@ function readViewportWide(): boolean {
   return true
 }
 
-/** Track whether the viewport can host the docked 288px right column (`>= 1240px`). */
+/**
+ * Track whether the viewport can host the docked 288px right column (`>= 1240px`).
+ * @returns True when the viewport meets {@link AGGREGATE_CARD_WIDE_BREAKPOINT}.
+ */
 export function useViewportWide(): boolean {
   const [wide, setWide] = useState<boolean>(readViewportWide)
   useEffect(() => {
@@ -161,14 +179,121 @@ function readSidebarRightOpenFromDom(sessionId: string | undefined): boolean {
   return false
 }
 
+function observeSidebarRightDom(
+  sessionId: string | undefined,
+  onSync: () => void,
+): () => void {
+  if (typeof MutationObserver === 'undefined') return () => {}
+  const observedCols = new Set<Element>()
+  const observedPanels = new Set<Element>()
+  const observedAncestors = new Set<Element>()
+  let colObserver: MutationObserver | null = null
+  let panelAttrObserver: MutationObserver | null = null
+  let rootObserver: MutationObserver | null = null
+
+  const syncTargets = (): void => {
+    const nextCols = new Set<Element>(document.querySelectorAll('[data-rightbar-col]'))
+    const nextPanels = new Set<Element>(document.querySelectorAll('[data-sidebar-right-panel]'))
+    const nextAncestors = new Set<Element>()
+    for (const panel of nextPanels) {
+      const sessionWrap = panel.closest('[data-sidebar-right-session]')
+      if (sessionWrap !== null) nextAncestors.add(sessionWrap)
+      const hiddenAncestor = panel.closest('[hidden]')
+      if (hiddenAncestor !== null) nextAncestors.add(hiddenAncestor)
+    }
+
+    let changed = nextCols.size !== observedCols.size
+      || nextPanels.size !== observedPanels.size
+      || nextAncestors.size !== observedAncestors.size
+    if (!changed) {
+      for (const el of nextCols) if (!observedCols.has(el)) { changed = true; break }
+    }
+    if (!changed) {
+      for (const el of nextPanels) if (!observedPanels.has(el)) { changed = true; break }
+    }
+    if (!changed) {
+      for (const el of nextAncestors) if (!observedAncestors.has(el)) { changed = true; break }
+    }
+    if (!changed) return
+
+    observedCols.clear()
+    for (const el of nextCols) observedCols.add(el)
+    observedPanels.clear()
+    for (const el of nextPanels) observedPanels.add(el)
+    observedAncestors.clear()
+    for (const el of nextAncestors) observedAncestors.add(el)
+
+    colObserver?.disconnect()
+    for (const col of observedCols) {
+      colObserver?.observe(col, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['data-sidebar-right-open', 'hidden'],
+      })
+    }
+
+    panelAttrObserver?.disconnect()
+    for (const panel of observedPanels) {
+      if (![...observedCols].some(col => col.contains(panel))) {
+        panelAttrObserver?.observe(panel, {
+          attributes: true,
+          attributeFilter: ['data-sidebar-right-open', 'hidden'],
+        })
+      }
+    }
+    for (const ancestor of observedAncestors) {
+      if (![...observedCols].some(col => col.contains(ancestor))) {
+        panelAttrObserver?.observe(ancestor, {
+          attributes: true,
+          attributeFilter: ['hidden'],
+        })
+      }
+    }
+  }
+
+  colObserver = new MutationObserver(() => {
+    syncTargets()
+    onSync()
+  })
+  panelAttrObserver = new MutationObserver(() => {
+    onSync()
+  })
+  // Watch only shallow children of document.body and the app frame (never subtree: true on body)
+  // so streaming markdown tokens never trigger sidebar DOM scans.
+  rootObserver = new MutationObserver(() => {
+    syncTargets()
+    onSync()
+  })
+  rootObserver.observe(document.body, { childList: true, subtree: false })
+  const appFrame = document.querySelector('[data-rightbar-collapsed], [data-rightbar-fullscreen]')
+    ?? document.body.firstElementChild
+  if (appFrame !== null && appFrame !== document.body) {
+    rootObserver.observe(appFrame, { childList: true, subtree: false })
+  }
+  syncTargets()
+
+  void sessionId
+  return () => {
+    colObserver.disconnect()
+    panelAttrObserver.disconnect()
+    rootObserver.disconnect()
+  }
+}
+
 /**
  * Observe whether the full Right Sidebar is currently expanded for the active Session.
- * Combines live CustomEvent notifications from `ui-sidebar-right` with a DOM MutationObserver fallback.
+ * Combines live CustomEvent notifications from `ui-sidebar-right` with a scoped DOM observer fallback.
+ * @param sessionId - Active Session identifier, or `undefined` before selection.
+ * @returns True when the full Right Sidebar is currently open for the Session.
  */
 export function useSidebarRightOpen(sessionId: string | undefined): boolean {
   const [open, setOpen] = useState<boolean>(() => readSidebarRightOpenFromDom(sessionId))
   useEffect(() => {
-    setOpen(readSidebarRightOpenFromDom(sessionId))
+    const syncFromDom = (): void => {
+      setOpen(readSidebarRightOpenFromDom(sessionId))
+    }
+    syncFromDom()
     if (typeof window === 'undefined' || typeof document === 'undefined') return
     const onState = (event: Event): void => {
       const detail = (event as CustomEvent<{ readonly sessionId?: unknown; readonly open?: unknown } | undefined>).detail
@@ -177,21 +302,10 @@ export function useSidebarRightOpen(sessionId: string | undefined): boolean {
       setOpen(detail.open)
     }
     window.addEventListener(AVENLO_SIDEBAR_RIGHT_STATE_EVENT, onState)
-    let observer: MutationObserver | null = null
-    if (typeof MutationObserver !== 'undefined') {
-      observer = new MutationObserver(() => {
-        setOpen(readSidebarRightOpenFromDom(sessionId))
-      })
-      observer.observe(document.body, {
-        subtree: true,
-        childList: true,
-        attributes: true,
-        attributeFilter: ['data-sidebar-right-open', 'hidden'],
-      })
-    }
+    const detachDomObserver = observeSidebarRightDom(sessionId, syncFromDom)
     return () => {
       window.removeEventListener(AVENLO_SIDEBAR_RIGHT_STATE_EVENT, onState)
-      observer?.disconnect()
+      detachDomObserver()
     }
   }, [sessionId])
   return open

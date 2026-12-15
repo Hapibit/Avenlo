@@ -27,7 +27,7 @@ kind: "package-reference"
 
 桌面 Mod+B 通过与控件共用的布局操作切换左侧栏。模态弹窗打开时此快捷键不可用；终端输入优先。
 
-本插件在 root slot 中组合侧边栏、主内容和右栏。侧边栏宽度为 264～420px，默认为 280px，收起后保留 56px 控制栏；窗口宽度低于 1024px 时自动收起，窄视口下手动展开会以浮动 `sidebarOverlay` 抽屉呈现（框架带 `data-sidebar-overlay`，侧栏容器带 `data-sidebar-drawer` 与 `.sidebarColOverlay`，宽度限制在 `264–min(viewport, 420)px` 且不显示拖拽手柄），同时保持网格轨道为 `collapsedWidth`，绝不挤压中栏。`sidebarOverlay` 打开期间，`.sidebarBackdrop`（`data-sidebar-backdrop`，遵循 `--dsh-frame-chrome-top`）遮罩主区域并在点击时关闭抽屉；按下无修饰键的 `Escape`（无可见弹窗或菜单时）、`OverlayAutoCloser` 监听到的路由变化（切换全局面板或当前 `mainView` 会话）、打开右侧面板，以及跨越 1024px 断点都会自动关闭该抽屉；macOS 桌面端还为抽屉绘制不透明背景并暂时禁用下方中栏的窗口拖拽。右侧面板首次打开时使用视口宽度的 45%，之后保留用户的像素宽度偏好，上限为 70%。为给中栏保留 400px，框架先将右侧面板缩减至 300px，再报告空间不足，使占用方将其关闭，最后才进一步压缩中栏。拖动没有过渡延迟；右侧手柄在关闭或全屏时不显示。
+本插件在 root slot 中组合侧边栏、主内容和右栏。侧边栏宽度为 264～420px，默认为 280px，宽于 688px 时收起保留 56px 控制栏；窗口宽度低于 1024px 时自动收起，在 688px 及以下（`SIDEBAR_MOBILE_DRAWER`，与 `SettingsRoot` 一致）彻底隐藏 56px 控制栏（`collapsedWidth = 0`、`data-mobile-rail-hidden`）并在左上角挂载 `shell.leading` 抽屉触发器，让移动端主工作区获得 100% 宽度。低于 1024px 手动展开侧边栏会以浮动 `sidebarOverlay` 抽屉呈现（框架带 `data-sidebar-overlay`，侧栏容器带 `data-sidebar-drawer` 与 `.sidebarColOverlay`，宽度限制在 `264–min(viewport, 420)px` 且不显示拖拽手柄），同时保持网格轨道为 `collapsedWidth`，绝不挤压中栏。`sidebarOverlay` 打开期间，`.sidebarBackdrop`（`data-sidebar-backdrop`，遵循 `--dsh-frame-chrome-top`）遮罩主区域并在点击时关闭抽屉；按下无修饰键的 `Escape`（无可见弹窗或菜单时）、`OverlayAutoCloser` 监听到的路由变化（切换全局面板或当前 `mainView` 会话）、打开右侧面板，以及跨越 1024px 断点都会自动关闭该抽屉；macOS 桌面端还为抽屉绘制不透明背景并暂时禁用下方中栏的窗口拖拽。右侧面板首次打开时使用视口宽度的 45%，之后保留用户的像素宽度偏好，上限为 70%。为给中栏保留 400px，框架先将右侧面板缩减至 300px，再报告空间不足，使占用方将其关闭，最后才进一步压缩中栏。拖动没有过渡延迟；右侧手柄在关闭或全屏时不显示。
 
 全局面板占据 root 作用域的 `main` keyed slot；`conversation` 是为会话界面保留的 key。`ctx.layout.selectPanel(id)` 选中已注册面板，`null` 则选中会话界面，但不改变当前会话。`MainPanel` 会将当前激活的 key 同步写入 `document.documentElement.dataset.avenloActivePanel`（即 `data-avenlo-active-panel`，取值为 `panelId ?? 'conversation'`，卸载时清理）。Plugins 页面是默认组合中的一个全局面板。
 
@@ -92,7 +92,7 @@ Windows Electron 的 `data-windows-titlebar` 标记在所有列上方预留顶�
 这些限制界定了当前布局行为。它们是当前包约束，不是通用窗口管理器对比或任务积压。
 
 - **面板几何是瞬时状态**——重新加载会恢复侧栏默认值并隐藏右侧面板；拖动设置的宽度是整个框架共用的一份偏好，而非每个会话各自的属性。
-- **极窄窗口**——右侧面板关闭后，中栏仍可能小于 400px；左侧 56px 控制栏仍会保留。
+- **极窄窗口**——右侧面板关闭后，中栏仍可能小于 400px；688px 及以下视口彻底隐藏左侧控制栏（`data-mobile-rail-hidden`），将全宽让给中栏并通过左上角 `shell.leading` 打开抽屉。
 - **轨道与面板仅在动画期间沿同一条曲线运动**——离散开合时框架设置 `data-animating`，其轨道过渡和占用方的滑入读取同一组时长与缓动变量；占用方若自用一套，挤压时面板边缘就会与会话界面的边缘脱开。拖拽和即时呈现切换不带过渡，因此该曲线不覆盖它们。
 - **挤压重排期间无滚动锚定**——布局变化可能移动读者的视口。
 

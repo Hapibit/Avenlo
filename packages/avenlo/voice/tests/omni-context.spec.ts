@@ -114,14 +114,14 @@ describe('omni startup context and direct short speech recovery', () => {
     const built = createTestAgent('recent-chat-s1', [
       {
         type: 'user/message',
-        seq: SessionSeq(1),
+        seq: SessionSeq(0),
         time: 1,
         surfaceOp: 'append',
         data: { id: MessageId('u1'), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '第一轮问题' }] },
       },
       {
         type: 'assistant/message',
-        seq: SessionSeq(2),
+        seq: SessionSeq(1),
         time: 2,
         surfaceOp: 'append',
         data: {
@@ -136,7 +136,7 @@ describe('omni startup context and direct short speech recovery', () => {
       },
       {
         type: 'assistant/message',
-        seq: SessionSeq(3),
+        seq: SessionSeq(2),
         time: 3,
         surfaceOp: 'append',
         data: {
@@ -151,14 +151,14 @@ describe('omni startup context and direct short speech recovery', () => {
       },
       {
         type: 'user/message',
-        seq: SessionSeq(4),
+        seq: SessionSeq(3),
         time: 4,
         surfaceOp: 'append',
         data: { id: MessageId('u2'), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: handoffText! }] },
       },
       {
         type: 'assistant/message',
-        seq: SessionSeq(5),
+        seq: SessionSeq(4),
         time: 5,
         surfaceOp: 'append',
         data: {

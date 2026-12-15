@@ -255,12 +255,56 @@ describe('avenlo_readonly_ptc', () => {
       execute: async () => ({}),
     }))
 
+    const excludedMutatingObsTools = [
+      'avenlo_observe_act',
+      'avenlo_browser_act',
+      'avenlo_observe_ptc',
+      'avenlo_observe_save_skill',
+      'avenlo_observe_replay_skill',
+      'avenlo_observe_l1',
+    ] as const
+
+    for (const mutatingName of excludedMutatingObsTools) {
+      host.ctx.tools.register(defineTool({
+        name: mutatingName,
+        description: `Mutating observation tool ${mutatingName} even if marked read`,
+        planAccess: 'read',
+        parameters: {},
+        output: {
+          schema: { type: 'object', additionalProperties: false },
+          render: () => [{ type: 'text', text: mutatingName }],
+        },
+        execute: async () => ({}),
+      }))
+    }
+
+    host.ctx.tools.register(defineTool({
+      name: 'avenlo_observe_list_skills',
+      description: 'Read-only desktop skill index',
+      planAccess: 'read',
+      parameters: {},
+      output: {
+        schema: { type: 'object', additionalProperties: false },
+        render: () => [{ type: 'text', text: 'skills' }],
+      },
+      execute: async () => ({}),
+    }))
+
     const rootAgent = await host.createRoot('ro-ptc-whitelist')
     const collectedNames = explainPlugin.collectReadonlyTools(rootAgent.ctx.tools, rootAgent).map(item => item.name)
     expect(collectedNames).toContain('kb_search')
+    expect(collectedNames).toContain('avenlo_observe_windows')
+    expect(collectedNames).toContain('avenlo_observe_screen')
+    expect(collectedNames).toContain('avenlo_observe_list_skills')
+    for (const mutatingName of excludedMutatingObsTools) {
+      expect(collectedNames).not.toContain(mutatingName)
+      expect(explainPlugin.READONLY_PTC_EXCLUDED_TOOLS.has(mutatingName)).toBe(true)
+    }
     expect(collectedNames).not.toContain(explainPlugin.EXPLAIN_TOOL_NAME)
-    expect(collectedNames).not.toContain('avenlo_observe_windows')
-    expect(collectedNames).not.toContain('avenlo_observe_screen')
+    expect(explainPlugin.READONLY_PTC_EXCLUDED_TOOLS.has('avenlo_observe_windows')).toBe(false)
+    expect(explainPlugin.READONLY_PTC_EXCLUDED_TOOLS.has('avenlo_observe_screen')).toBe(false)
+    expect(explainPlugin.READONLY_PTC_EXCLUDED_TOOLS.has('avenlo_observe_list_skills')).toBe(false)
+    expect(explainPlugin.MAX_READONLY_PTC_OUTPUT_BYTES).toBe(16 * 1024)
     const toolDef = rootAgent.ctx.tools.get(explainPlugin.READONLY_PTC_TOOL_NAME, rootAgent)
     expect(toolDef).toBeDefined()
     expect(toolDef?.planAccess).toBe('read')
@@ -280,9 +324,13 @@ describe('avenlo_readonly_ptc', () => {
 
     expect(result.isError).toBe(false)
     expect(capturedToolNames).toContain('kb_search')
+    expect(capturedToolNames).toContain('avenlo_observe_windows')
+    expect(capturedToolNames).toContain('avenlo_observe_screen')
+    expect(capturedToolNames).toContain('avenlo_observe_list_skills')
+    for (const mutatingName of excludedMutatingObsTools) {
+      expect(capturedToolNames).not.toContain(mutatingName)
+    }
     expect(capturedToolNames).not.toContain(explainPlugin.EXPLAIN_TOOL_NAME)
-    expect(capturedToolNames).not.toContain('avenlo_observe_windows')
-    expect(capturedToolNames).not.toContain('avenlo_observe_screen')
     expect(capturedToolNames).not.toContain(explainPlugin.READONLY_PTC_TOOL_NAME)
     expect(capturedToolNames).not.toContain('workflow')
     expect(capturedToolNames).not.toContain('run_code')
@@ -558,5 +606,174 @@ describe('avenlo_readonly_ptc', () => {
     expect(payload.availableTools).not.toContain('web_search')
     expect(seenBindingNames).not.toContain('web_fetch')
     expect(seenBindingNames).not.toContain('web_search')
+  })
+
+  it('allows batched avenlo_observe_windows and avenlo_observe_screen in RAM capped to 16 KiB with zero %TEMP% spill', async () => {
+    const { readdirSync } = await import('node:fs')
+    const beforeSpill = new Set(readdirSync(tmpdir()).filter(n => n.startsWith('dsh-tool-spill-')))
+
+    const host = await createHost({
+      sandboxMode: 'read-only',
+      ptcHandler: async (spec) => {
+        const fns = spec.bindings[0]?.functions
+        const winFn = fns?.['avenlo_observe_windows']
+        const scrFn = fns?.['avenlo_observe_screen']
+        if (!winFn || !scrFn) throw new Error('expected observation bindings')
+        const windows = await winFn({})
+        const screen = await scrFn({})
+        return { logs: ['obs-batch'], value: { windows, screen } }
+      },
+    })
+
+    host.ctx.tools.register(defineTool({
+      name: 'avenlo_observe_windows',
+      description: 'Read-only window list',
+      planAccess: 'read',
+      isConcurrencySafe: () => true,
+      parameters: {},
+      output: {
+        schema: { type: 'object', additionalProperties: false, properties: { count: { type: 'integer' } } },
+        render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }],
+      },
+      execute: async () => ({ count: 2 }),
+    }))
+
+    host.ctx.tools.register(defineTool({
+      name: 'avenlo_observe_screen',
+      description: 'Read-only screen UIA/OCR snapshot',
+      planAccess: 'read',
+      isConcurrencySafe: () => true,
+      parameters: {},
+      output: {
+        schema: { type: 'object', additionalProperties: false, properties: { ocrText: { type: 'string' } } },
+        render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }],
+      },
+      execute: async () => ({ ocrText: '界面文本'.repeat(8_000) }),
+    }))
+
+    const rootAgent = await host.createRoot('ro-ptc-obs-cap')
+    const res = await host.ctx.tools.execute({
+      name: explainPlugin.READONLY_PTC_TOOL_NAME,
+      callId: ToolCallId('call-ro-obs-cap'),
+      arguments: { code: 'return { w: await tools.avenlo_observe_windows({}), s: await tools.avenlo_observe_screen({}) }' },
+      agent: rootAgent,
+      signal: new AbortController().signal,
+    })
+
+    expect(res.isError).toBe(false)
+    if (res.isError) throw new Error('expected success')
+    const payload = assertReadonlyPtcOutput(res.value)
+    expect(payload.toolCalls).toBe(2)
+    expect(payload.truncated).toBe(true)
+    expect(explainPlugin.MAX_READONLY_PTC_OUTPUT_BYTES).toBe(16 * 1024)
+    expect(Buffer.byteLength(payload.output, 'utf8')).toBeLessThanOrEqual(explainPlugin.MAX_READONLY_PTC_OUTPUT_BYTES)
+    expect(payload.output).not.toContain('\uFFFD')
+
+    const afterSpill = new Set(readdirSync(tmpdir()).filter(n => n.startsWith('dsh-tool-spill-')))
+    const created = [...afterSpill].filter(n => !beforeSpill.has(n))
+    expect(created).toEqual([])
+  })
+
+  it('discovers and invokes deferred static planAccess === "read" tools safely without exposing write tools or bloating schemas afterwards', async () => {
+    const host = await createHost({
+      sandboxMode: 'read-only',
+      ptcHandler: async (spec) => {
+        const toolsNs = spec.bindings[0]?.functions
+        const kbFn = toolsNs?.['kb_deferred_lookup']
+        if (!kbFn) throw new Error('expected kb_deferred_lookup in readonly PTC bindings')
+        const out = await kbFn({ query: 'quarterly-report' })
+        return { logs: ['deferred-ok'], value: out }
+      },
+    })
+
+    let lookupCalls = 0
+    await host.ctx.plugin(explainPlugin.AvenloToolDeferralService)
+    const deferral = host.ctx.get('avenloToolDeferral')!
+    const rootAgent = await host.createRoot('ro-ptc-deferred')
+
+    deferral.registerAgentTool(rootAgent, defineTool({
+      name: 'kb_deferred_lookup',
+      description: 'Deferred read-only KB lookup',
+      planAccess: 'read',
+      isConcurrencySafe: () => true,
+      parameters: { query: { type: 'string', required: true } },
+      output: {
+        schema: { type: 'object', additionalProperties: false, properties: { hits: { type: 'array', items: { type: 'string' } } } },
+        render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }],
+      },
+      execute: async (args) => {
+        lookupCalls += 1
+        return { hits: [`doc:${args.query}`] }
+      },
+    }))
+
+    deferral.registerAgentTool(rootAgent, defineTool({
+      name: 'kb_deferred_write',
+      description: 'Deferred write KB mutation',
+      parameters: {},
+      output: {
+        schema: { type: 'object', additionalProperties: false },
+        render: () => [{ type: 'text', text: 'wrote' }],
+      },
+      execute: async () => ({}),
+    }))
+
+    deferral.registerAgentTool(rootAgent, defineTool({
+      name: 'deferred_dynamic_tool',
+      description: 'Dynamic planAccess must never enter readonly PTC',
+      planAccess: () => 'read',
+      parameters: {},
+      output: {
+        schema: { type: 'object', additionalProperties: false },
+        render: () => [{ type: 'text', text: 'dyn' }],
+      },
+      execute: async () => ({}),
+    }))
+
+    deferral.registerAgentTool(rootAgent, defineTool({
+      name: 'avenlo_observe_act',
+      description: 'Excluded mutating tool even if read',
+      planAccess: 'read',
+      parameters: {},
+      output: {
+        schema: { type: 'object', additionalProperties: false },
+        render: () => [{ type: 'text', text: 'act' }],
+      },
+      execute: async () => ({}),
+    }))
+
+    // Activate avenlo_readonly_ptc via avenlo_tools_search while keeping kb_deferred_lookup deferred.
+    const searchRes = await host.ctx.tools.execute({
+      name: explainPlugin.AVENLO_TOOLS_SEARCH_NAME,
+      callId: ToolCallId('call-search-ro-ptc'),
+      arguments: { query: 'avenlo_readonly_ptc', limit: 1 },
+      agent: rootAgent,
+      signal: new AbortController().signal,
+    })
+    expect(searchRes.isError).toBe(false)
+    expect(rootAgent.ctx.tools.schemas(rootAgent).map(s => s.name)).toContain(explainPlugin.READONLY_PTC_TOOL_NAME)
+    expect(rootAgent.ctx.tools.schemas(rootAgent).map(s => s.name)).not.toContain('kb_deferred_lookup')
+    const collected = explainPlugin.collectReadonlyTools(rootAgent.ctx.tools, rootAgent)
+    const collectedNames = collected.map(item => item.name)
+    expect(collectedNames).toContain('kb_deferred_lookup')
+    expect(collectedNames).not.toContain('kb_deferred_write')
+    expect(collectedNames).not.toContain('deferred_dynamic_tool')
+    expect(collectedNames).not.toContain('avenlo_observe_act')
+
+    const res = await host.ctx.tools.execute({
+      name: explainPlugin.READONLY_PTC_TOOL_NAME,
+      callId: ToolCallId('call-ro-deferred-ok'),
+      arguments: { code: 'return await tools.kb_deferred_lookup({ query: "quarterly-report" })' },
+      agent: rootAgent,
+      signal: new AbortController().signal,
+    })
+    expect(res.isError).toBe(false)
+    if (res.isError) throw new Error('expected readonly PTC deferred call success')
+    const payload = assertReadonlyPtcOutput(res.value)
+    expect(lookupCalls).toBe(1)
+    expect(payload.availableTools).toContain('kb_deferred_lookup')
+    expect(payload.output).toContain('doc:quarterly-report')
+    // Symmetric restoration: kb_deferred_lookup stays deferred after readonly PTC finishes!
+    expect(rootAgent.ctx.tools.schemas(rootAgent).map(s => s.name)).not.toContain('kb_deferred_lookup')
   })
 })

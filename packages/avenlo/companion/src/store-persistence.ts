@@ -18,15 +18,19 @@ import {
 import { HomeLifeStore } from './life-store.ts'
 import type { HomeSchedule, LifeCommand, LifeSettings } from './life.ts'
 import {
+  MAX_USER_ADDRESSES,
+  MAX_USER_ADDRESS_BYTES,
   applyMoodEvent,
   applyVitalsEvent,
   createCircadianVitals,
   createMood,
   createVitals,
   decayMood,
+  isUserAddressScene,
   mergeStyle,
   playfulnessFromSass,
   pruneGrowth,
+  sanitizeUserAddresses,
   sassFromPlayfulness,
   settleVitals,
   styleOf,
@@ -126,7 +130,7 @@ export function sanitizeLearningSourceDoc(
  * @param raw - 持久化文件中的 `learningHighlights` 原始值。
  * @returns 清洗后且不超过 {@link MAX_LEARNING_HIGHLIGHTS} 条的共学亮点列表。
  */
-export function sanitizeLearningHighlights(raw: unknown): CompanionLearningHighlight[] {
+function sanitizeLearningHighlights(raw: unknown): CompanionLearningHighlight[] {
   if (!Array.isArray(raw)) return []
   const result: CompanionLearningHighlight[] = []
   const seenTopics = new Set<string>()
@@ -212,7 +216,7 @@ export function applyBase(next: PersonaRecord, update: PersonaUpdate): void {
  * @param field - 用于错误信息的字段名称。
  * @param empty - 是否允许修剪后为空字符串。
  */
-export function bounded(text: string, bytes: number, field: string, empty = false): void {
+function bounded(text: string, bytes: number, field: string, empty = false): void {
   if ((!empty && text.trim().length === 0) || Buffer.byteLength(text) > bytes) throw new Error(`companion: ${field} exceeds UTF-8 byte limit or is empty`)
 }
 
@@ -220,7 +224,7 @@ export function bounded(text: string, bytes: number, field: string, empty = fals
  * @param value - 待校验未知值。
  * @returns 普通键值记录。
  */
-export function object(value: unknown): Record<string, unknown> {
+function object(value: unknown): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('companion: invalid JSON object')
   return value as Record<string, unknown>
 }
@@ -229,7 +233,7 @@ export function object(value: unknown): Record<string, unknown> {
  * @param value - 待校验未知值。
  * @returns 校验通过的字符串。
  */
-export function string(value: unknown): string { if (typeof value !== 'string') throw new Error('companion: invalid string'); return value }
+function string(value: unknown): string { if (typeof value !== 'string') throw new Error('companion: invalid string'); return value }
 
 /** 校验并收窄未知值为布尔值。
  * @param value - 待校验未知值。
@@ -241,7 +245,7 @@ export function boolean(value: unknown): boolean { if (typeof value !== 'boolean
  * @param value - 待校验未知值。
  * @returns 校验通过的有限数值。
  */
-export function number(value: unknown): number { if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error('companion: invalid number'); return value }
+function number(value: unknown): number { if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error('companion: invalid number'); return value }
 
 function isEnoent(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT'
@@ -267,10 +271,24 @@ export function parseStyle(value: unknown): CompanionStyle {
   if (!Number.isInteger(rawSass) || rawSass < 0 || rawSass > 2) throw new Error('companion: invalid durable style level')
   const playfulness = style.playfulness === undefined ? playfulnessFromSass(rawSass) : number(style.playfulness)
   const proactivity = style.proactivity === undefined ? 50 : number(style.proactivity)
+  let userAddresses: CompanionStyle['userAddresses']
+  if (style.userAddresses !== undefined) {
+    if (!Array.isArray(style.userAddresses)) throw new Error('companion: invalid userAddresses')
+    if (style.userAddresses.length > MAX_USER_ADDRESSES) throw new Error('companion: too many user addresses')
+    const rawEntries = style.userAddresses.map((entry) => {
+      const item = object(entry)
+      const name = string(item.name)
+      const scene = item.scene
+      if (scene !== undefined && !isUserAddressScene(scene)) throw new Error('companion: invalid user address scene')
+      return scene === undefined ? { name } : { name, scene }
+    })
+    userAddresses = sanitizeUserAddresses(rawEntries)
+  }
   return {
     length, sass: rawSass, playfulness, proactivity, cute: number(style.cute), action: number(style.action), swearLevel,
     swearWords: style.swearWords.map(string), filler: boolean(style.filler),
     selfMock: boolean(style.selfMock), custom: string(style.custom),
+    ...(userAddresses === undefined ? {} : { userAddresses }),
   }
 }
 
@@ -289,6 +307,18 @@ export function checkBase(record: Pick<PersonaRecord, 'name' | 'description' | '
   }
   if (record.style.swearWords.length > 12) throw new Error('companion: too many style words')
   for (const word of record.style.swearWords) bounded(word, 64, 'style word')
+  if (record.style.userAddresses !== undefined) {
+    if (!Array.isArray(record.style.userAddresses) || record.style.userAddresses.length > MAX_USER_ADDRESSES) {
+      throw new Error('companion: too many user addresses')
+    }
+    for (const entry of record.style.userAddresses) {
+      bounded(entry.name, MAX_USER_ADDRESS_BYTES, 'user address')
+      if (entry.scene !== undefined && !isUserAddressScene(entry.scene)) {
+        throw new Error('companion: invalid user address scene')
+      }
+      checkNoCredentialRetention([entry.name])
+    }
+  }
 }
 
 /** 校验完整人设记录的字段上限、成长条目唯一性与 JSON 字节上限。
@@ -359,8 +389,10 @@ export function assertSnapshotBudget(input: {
   const eligible = visibleGrowth(record.growth, record.growth.length, now)
   const growth = record.growthEnabled
     ? structuredClone(eligible
-      .sort((a, b) => Buffer.byteLength(JSON.stringify(b)) - Buffer.byteLength(JSON.stringify(a)))
-      .slice(0, maxVisible))
+      .map(entry => ({ entry, bytes: Buffer.byteLength(JSON.stringify(entry)) }))
+      .sort((a, b) => b.bytes - a.bytes)
+      .slice(0, maxVisible)
+      .map(item => item.entry))
     : []
 
   const paddedBytes = (value: unknown, numbers: readonly number[]): number => {
@@ -482,7 +514,7 @@ export async function readPersonaDocument(path: string): Promise<PersistedPerson
  * @param path - `persona.json` 文件路径。
  * @returns 已解析的 {@link PersonaRecord}，文件不存在时为 `undefined`。
  */
-export async function readPersona(path: string): Promise<PersonaRecord | undefined> {
+async function readPersona(path: string): Promise<PersonaRecord | undefined> {
   const doc = await readPersonaDocument(path)
   return doc?.persona
 }
@@ -641,7 +673,7 @@ export async function openCompanionEnvironment(
     await writeMood(moodPath, initial)
     return initial
   })
-  const schedule = life.overview(currentDay(initializeAt)).schedule
+  const schedule = life.currentSchedule()
   const vitalsPath = siblingStorePath(path, 'vitals.json')
   const vitals = await withCompanionFileLock(vitalsPath, async () => {
     const existing = await readVitals(vitalsPath)
@@ -652,7 +684,7 @@ export async function openCompanionEnvironment(
         && existing.current.thirst === 0.25
         && existing.current.sleepiness === 0.20
       if (isLegacyBaseline) {
-        const entrySchedule = life.overview(currentDay(existing.updatedAt)).schedule
+        const entrySchedule = life.currentSchedule()
         const aligned = createCircadianVitals(existing.updatedAt, entrySchedule)
         if (Math.abs(aligned.current.sleepiness - 0.20) >= 0.20) {
           await writeVitals(vitalsPath, aligned)

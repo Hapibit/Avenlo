@@ -89,6 +89,9 @@ function intentTokens(text: string): Set<string> {
 
 /**
  * Return true when two prospective commitment texts are normalized duplicates or high-overlap near-duplicates.
+ * @param aText - First candidate commitment text.
+ * @param bText - Second candidate commitment text.
+ * @returns `true` when the normalized texts match or share at least 72% bigram overlap.
  */
 export function isNearDuplicateIntent(aText: string, bText: string): boolean {
   const fpA = normalizeFingerprint(aText)

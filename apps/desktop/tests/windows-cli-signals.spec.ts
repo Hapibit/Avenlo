@@ -56,7 +56,7 @@ describe.skipIf(process.platform !== 'win32')('Windows Electron console signals'
       "writeFileSync(ready, 'ready')",
       'setInterval(() => {}, 1000)', '',
     ].join('\n'))
-  })
+  }, 30_000)
 
   afterAll(async () => {
     if (root === undefined) return

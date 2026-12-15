@@ -69,7 +69,7 @@ The backend is a document-per-row layout over one `node:sqlite` connection, desi
 ### Design concept
 
 - **Document per row.** Each unit table becomes a physical STRICT table `u_<unit>_<table> (key TEXT PRIMARY KEY, value TEXT)` whose `value` column holds the record's JSON text; the global singleton lives in a shared `unit_globals` table. One key update touches exactly one row — the reason to route a high-churn domain here.
-- **Single-statement atomicity.** Every write primitive is one prepared statement, so SQLite's per-statement atomicity satisfies the KV contract without explicit transactions; write ordering stays the caller's responsibility (the domain layer's write chain).
+- **Single-statement atomicity and explicit batch transactions.** Single-record write primitives execute as one prepared statement, so SQLite's per-statement atomicity satisfies the KV contract; `SqliteKvUnit` also exposes `putRecords` and `transaction` to wrap multi-record batches in a single `BEGIN IMMEDIATE` transaction (and savepoints when nested), while write ordering stays the caller's responsibility (the domain layer's write chain).
 - **Names validated before DDL.** Unit and table names must match `UNIT_NAME_RE` before they reach DDL, so no external input is ever interpolated into SQL identifiers.
 - **Versions fail loud.** The physical layout version lives in `PRAGMA user_version` (fresh databases stamp it last); unit format versions live in the `units` table. Any other stamped value rejects — no migrations.
 
@@ -83,7 +83,7 @@ Opening the database creates the parent as `0o700`, exclusively creates a missin
 |---|---|
 | [`src/index.ts`](src/index.ts) | Plugin entry: backend registration, `path`/`journalMode` config, unit table |
 | [`src/schema.ts`](src/schema.ts) | Open sequence, physical layout version, metadata tables, record table naming |
-| [`src/unit.ts`](src/unit.ts) | One opened unit: prepared statements, JSON value parse, close |
+| [`src/unit.ts`](src/unit.ts) | One opened unit: prepared statements, batch transactions (`putRecords`/`transaction`), JSON value parse, close |
 
 </details>
 

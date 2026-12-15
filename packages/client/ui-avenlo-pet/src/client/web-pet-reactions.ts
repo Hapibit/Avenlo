@@ -5,7 +5,7 @@ import type { PetFeedingTreat } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import type { PetActionMeta } from '@deepseek-ai/dsh-avenlo-pet/types'
 import { pickNonRepeating } from './schedule.ts'
 
-export const WEB_TAP_BUBBLE_LINES = [
+const WEB_TAP_BUBBLE_LINES = [
   '嗯哼～找我玩呀？',
   '在呢在呢，随时听你说！',
   '嘿嘿，手心暖暖的～',
@@ -16,14 +16,14 @@ export const WEB_TAP_BUBBLE_LINES = [
   '点点我就可以语音或打字聊哦～',
 ] as const
 
-export const WEB_HEAD_PAT_LINES = [
+const WEB_HEAD_PAT_LINES = [
   '嘿嘿，摸头充电成功～',
   '乖乖抬头等你夸夸！',
   '被轻轻拍脑袋好治愈呀～',
   '嗯哼～今天也很努力哦！',
 ] as const
 
-export const WEB_PETTING_LINES = [
+const WEB_PETTING_LINES = [
   '嘿嘿，好痒呀~',
   '被摸摸头了好安心',
   '呼噜噜～手心暖呼呼的真舒服',
@@ -32,24 +32,28 @@ export const WEB_PETTING_LINES = [
   '软乎乎地靠一会儿～',
 ] as const
 
+/** 挠小肚皮时的固定气泡台词。 */
 export const WEB_TICKLE_LINE = '噗哈哈，别挠小肚皮啦好痒呀～'
 
-export const WEB_PROTEST_LINES = [
+const WEB_PROTEST_LINES = [
   '唔！别老戳我脑门啦，再戳真生气咯！',
   '哼，手欠戳鱼是要付出代价的！',
   '喂喂！连戳这么多次，大肥鱼要敲桌子抗议啦！',
 ] as const
 
-export const WEB_DOCK_ACTION_LINES = [
+const WEB_DOCK_ACTION_LINES = [
   '换个姿势伸展一下～',
   '看我新摆的动作！',
   '活动活动尾巴更精神～',
   '这个姿势怎么样，帅不帅呀？',
 ] as const
 
+/** 进入休眠状态时的气泡台词。 */
 export const WEB_SLEEP_START_LINE = '先眯一会儿，有事随时戳醒我～'
+/** 从休眠唤醒时的气泡台词。 */
 export const WEB_WAKE_LINE = '伸个大懒腰～精神回来啦！'
 
+/** 按投喂零食种类索引的互动气泡台词。 */
 export const WEB_FEED_TREAT_LINES: Readonly<Record<PetFeedingTreat, string>> = {
   meal: '大口干饭香喷喷，元气恢复中～',
   drink: '咔嚓咔嚓～ 冰镇大西瓜超解渴！',
@@ -129,12 +133,20 @@ export interface WebPetReactionHelper {
   readonly reset: () => void
 }
 
-/** 判断外观目录是否包含三格小食盘细分动作（碗饭 / 冰西瓜 / Token）。 */
+/**
+ * 判断外观目录是否包含三格小食盘细分动作（碗饭 / 冰西瓜 / Token）。
+ * @param actions - 外观动作目录列表。
+ * @returns 是否包含三格细分投喂动作。
+ */
 export function hasMultiTreatCatalog(actions: readonly PetActionMeta[]): boolean {
   return actions.some(action => /吃西瓜|吃冰淇淋融化|吃Token/iu.test(action.name))
 }
 
-/** 判断外观目录是否包含完整触碰情绪回应片段（挠痒 / 傲娇生气 / 甩尾拍屏）。 */
+/**
+ * 判断外观目录是否包含完整触碰情绪回应片段（挠痒 / 傲娇生气 / 甩尾拍屏）。
+ * @param actions - 外观动作目录列表。
+ * @returns 是否包含完整触碰情绪回应动作。
+ */
 export function hasRichAffectCatalog(actions: readonly PetActionMeta[]): boolean {
   return actions.some(
     action => action.name === '点击回应-傲娇生气'
@@ -144,7 +156,10 @@ export function hasRichAffectCatalog(actions: readonly PetActionMeta[]): boolean
   )
 }
 
-/** 创建网页端桌宠互动台词与动作挑选器。 */
+/**
+ * 创建网页端桌宠互动台词与动作挑选器。
+ * @returns 带去重游标与节流状态的互动辅助实例。
+ */
 export function createWebPetReactionHelper(): WebPetReactionHelper {
   let tapCursor = 0
   let headPatCursor = 0

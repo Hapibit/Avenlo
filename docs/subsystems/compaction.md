@@ -70,6 +70,8 @@ interface CompactionResult {
   shadowedSeqs: SessionSeq[]
   /** Estimated token count of the shadowed content. */
   shadowedTokenCount: number
+  /** Estimated framed token count of the replacement summary checkpoint, when measured by the backend. */
+  summaryTokenCount?: number
 }
 ```
 
@@ -120,6 +122,8 @@ interface PrunedEntry {
   readonly charsBefore: number
   /** Replacement text size in Unicode code points. */
   readonly charsAfter: number
+  /** Absolute path to the spilled full output file when reversible disk offloading occurred. */
+  readonly spillPath?: string
 }
 ```
 
@@ -252,6 +256,17 @@ pruneContent(blocks: readonly ContentBlock[]): ContentBlock[] | null
 pruneSession(session: Session): PruneResult
 
 /**
+ * Fold superseded `avenlo_observe_screen` and `avenlo_observe_windows` payloads strictly in RAM
+ * (zero disk spilling, preserving `NO_SPILL_TOOL_PREFIXES`), retaining only the newest
+ * `retainRecent` (default `2`) verbatim observations per target/`windowId`.
+ * Non-text blocks (e.g., images managed by `compaction-image-offload`) remain intact.
+ * @param session - session whose current surface is inspected and rewritten.
+ * @param options - optional count of newest observations to retain verbatim per target.
+ * @returns landed replacements in surface order and aggregate Unicode-code-point savings.
+ */
+foldSupersededObservationOutputs( session: Session, options: { readonly retainRecent?: number } = {}, ): PruneResult
+
+/**
  * Progressively mask oversized tool results older than the most recent
  * `protectRecentUserTurns` user turns using tighter aged character budgets,
  * while keeping recent working context 100% verbatim. Aged errors whose
@@ -310,7 +325,7 @@ foldSupersededFileReads( session: Session, options: StaleReadPruneOptions = {}, 
  * @param options - optional overrides for minimum search size and recent-turn protection.
  * @returns promise resolving to landed replacements and aggregate Unicode-code-point savings.
  */
-async foldSupersededSearches( session: Session, options: FoldSupersededSearchesOptions = {}, ): Promise<ToolResultPruneOutcome>
+foldSupersededSearches( session: Session, options: FoldSupersededSearchesOptions = {}, ): Promise<ToolResultPruneOutcome>
 
 /**
  * Synchronously estimate total and per-pass Layer-1 Unicode-code-point savings

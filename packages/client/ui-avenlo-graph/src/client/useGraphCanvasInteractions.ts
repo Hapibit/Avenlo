@@ -1,5 +1,6 @@
 /** Keyboard shortcuts, clipboard paste routing, file drag-and-drop, frame-carry dragging, and responsive layout hooks for `GraphTab`. */
 import type { GraphAttachmentRef } from '@deepseek-ai/dsh-avenlo-graph/types'
+import { isImeComposing } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react'
 import type * as React from 'react'
 import { frameMembers } from './frames.ts'
@@ -9,7 +10,6 @@ import {
 } from './graph.ts'
 import {
   isEditableElementTarget,
-  isImeComposing,
   NARROW_WORKBENCH_MAX_PX,
   readEffectiveContainerWidth,
   readInspectorPreference,

@@ -2,19 +2,19 @@
 
 ## Entry Files
 
-- Dynamic tool deferral service and bilingual BM25 search (`avenlo_tools_search`): [`packages/avenlo/explain/src/tool-deferral.ts`](../../../../../packages/avenlo/explain/src/tool-deferral.ts)
-- Explain widget sanitizer and readonly PTC filter: [`sanitize.ts`](../../../../../packages/avenlo/explain/src/sanitize.ts), [`readonly-ptc.ts`](../../../../../packages/avenlo/explain/src/readonly-ptc.ts)
-- Structured graph patching: [`packages/avenlo/graph/src/patch.ts`](../../../../../packages/avenlo/graph/src/patch.ts)
-- Bundle wiring and TS path mapping: [`packages/bundle/web-app/cordis.patch.yml`](../../../../../packages/bundle/web-app/cordis.patch.yml), [`tsconfig.base.json`](../../../../../tsconfig.base.json)
+- Deferral & prewarm (`avenlo_tools_search`): [`packages/avenlo/explain/src/tool-deferral.ts`](../../../../../packages/avenlo/explain/src/tool-deferral.ts)
+- Widget sanitizer & readonly PTC: [`sanitize.ts`](../../../../../packages/avenlo/explain/src/sanitize.ts), [`readonly-ptc.ts`](../../../../../packages/avenlo/explain/src/readonly-ptc.ts)
+- Graph tools, patch, layout & Remote: [`packages/avenlo/graph/src/tools.ts`](../../../../../packages/avenlo/graph/src/tools.ts), [`patch.ts`](../../../../../packages/avenlo/graph/src/patch.ts), [`compound-layout.ts`](../../../../../packages/avenlo/graph/src/compound-layout.ts), [`remote.ts`](../../../../../packages/avenlo/graph/src/remote.ts)
 
 ## Verification Commands
 
-- Deferral and explain suites: `pnpm exec vitest run packages/avenlo/explain/tests/tool-deferral.spec.ts packages/avenlo/explain/tests/readonly-ptc.spec.ts`
+- Deferral & explain: `pnpm exec vitest run packages/avenlo/explain/tests/tool-deferral.spec.ts packages/avenlo/explain/tests/readonly-ptc.spec.ts packages/avenlo/explain/tests/real-preset-deferral.spec.ts`
 - Graph suite: `pnpm exec vitest run packages/avenlo/graph/tests`
-- Schema overhead gate: `pnpm run control-avenlo -- overhead --json`
+- Turn-1 schema floor (>=90%): `pnpm run control-avenlo -- overhead --json`
 
-## Invariants and Gotchas
+## Non-AST Traps
 
-- `AvenloToolDeferralService` activates tools dynamically into `agent.ctx.tools` (not `deferLoading: true`) so both DeepSeek native and `llm-pi-ai` adapters work without dropping promoted tools.
-- `avenlo_tools_search` stays included in `READONLY_PTC_EXCLUDED_TOOLS` so readonly PTC sessions omit it and never loop on tool promotion.
-- Any new subpath export mounted in `cordis.patch.yml` requires matching `package.json` exports and `tsconfig.base.json` paths (`verify-cordis-config`).
+- **Never set `deferLoading: true`**: `AvenloToolDeferralService` dynamically registers into `agent.ctx.tools` so DeepSeek native and `llm-pi-ai` adapters never strip promoted schemas; `avenlo_tools_search` must never claim to activate `mcp__*` `deferLoading: true` stubs.
+- **`strictEagerAllowlist: true` & prewarm TTL**: default `strictEagerAllowlist: true` overrides module `{ eager: true }` flags — only `DEFAULT_EAGER_AVENLO_TOOLS` (`avenlo_tools_search`, `avenlo_memory_search`) + `DEFAULT_EAGER_INHERITED_TOOLS` load Turn 1 unless `eagerTools` or `PLAIN_LANGUAGE_PREWARM_RULES` (`prewarmTtlTurns = 2`) promote them.
+- **PTC loop guard & Explain CSP**: keep `avenlo_tools_search` in `READONLY_PTC_EXCLUDED_TOOLS` (`runtime.supportsStrictReadOnlyProcess` required); `prepareExplainWidgetMeta` rejects external `http(s)` URLs and `<iframe>`/`<object>`/`<embed>` (128 KiB cap), keeping instructions in tool descriptions for KV-Cache stability.
+- **Graph hash & global fallback (`graph/src/tools.ts`, `remote.ts`)**: existing writes/patches require SHA-256 `expected_hash` under `withFileLock`; workspace-less sessions fall back to `$DSH_HOME/avenlo/graphs`, and `prepareEdit` tickets expire on Host Session replacement.

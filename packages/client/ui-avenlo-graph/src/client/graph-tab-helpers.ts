@@ -1,4 +1,5 @@
 /** Pure layout, geometry, tree-building, prompt-formatting, and graph-manipulation helpers for `GraphTab`. */
+import { isImeComposing, type ImeComposingEvent } from '@deepseek-ai/dsh-client-ui-primitives'
 import { defaultNodeBox, layoutCompoundGraph } from '@deepseek-ai/dsh-avenlo-graph/compound-layout'
 import type { GraphSummaryItem, GraphType } from '@deepseek-ai/dsh-avenlo-graph/types'
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
@@ -119,25 +120,6 @@ export function clampOverlayMenu(
 }
 
 /**
- * Check whether a keyboard event is part of an active IME composition session.
- * @param event - DOM or React keyboard event to inspect.
- * @returns True when `isComposing` is active or legacy IME `keyCode === 229` is reported.
- */
-export function isImeComposing(event: {
-  readonly isComposing?: boolean
-  readonly keyCode?: number
-  readonly nativeEvent?: {
-    readonly isComposing?: boolean
-    readonly keyCode?: number
-  }
-}): boolean {
-  return event.isComposing === true
-    || event.keyCode === 229
-    || event.nativeEvent?.isComposing === true
-    || event.nativeEvent?.keyCode === 229
-}
-
-/**
  * Handle roving `ArrowUp` / `ArrowDown` / `Home` / `End` focus movement across enabled items inside a menu surface.
  * @param container - Menu or listbox root element containing focusable button items.
  * @param event - Keyboard event to inspect and prevent default on when handled.
@@ -146,12 +128,9 @@ export function isImeComposing(event: {
  */
 export function moveMenuFocus(
   container: HTMLElement | null,
-  event: {
+  event: ImeComposingEvent & {
     readonly key: string
     readonly target: EventTarget | null
-    readonly isComposing?: boolean
-    readonly keyCode?: number
-    readonly nativeEvent?: { readonly isComposing?: boolean; readonly keyCode?: number }
     preventDefault: () => void
   },
   itemSelector = 'button:not(:disabled)',

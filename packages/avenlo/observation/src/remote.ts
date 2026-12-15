@@ -9,7 +9,15 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { ObservationConsentManager } from './consent.ts'
 import type { ObservationStateRegistry } from './state.ts'
-import type { DesktopPulseService, DesktopPulseSnapshot, ObservationSettingsView, ObservationUiStatus } from './types.ts'
+import type {
+  CoDriveEvent,
+  DesktopPulseService,
+  DesktopPulseSnapshot,
+  ObservationFeatureSettingsPatch,
+  ObservationSettingsView,
+  ObservationUiStatus,
+  R2ConfirmationPreview,
+} from './types.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -28,10 +36,23 @@ export interface ObservationUiRemoteOptions {
   readonly persistControlEnabled?: (enabled: boolean) => Promise<void>
   /** Persist `ambientEnabled` to `$DSH_HOME/avenlo/observation/settings.json`. */
   readonly persistAmbientEnabled?: (enabled: boolean) => Promise<void>
+  /** Read optional feature settings (`groundingEndpoint`, `groundingModel`, `coDriveEnabled`, `spotlightEnabled`). */
+  readonly getFeatureSettings?: () => ObservationFeatureSettingsPatch
+  /** Persist extended feature settings (`groundingEndpoint`, `groundingModel`, `coDriveEnabled`, `spotlightEnabled`). */
+  readonly persistFeatureSettings?: (
+    patch: ObservationFeatureSettingsPatch,
+  ) => Promise<ObservationFeatureSettingsPatch | void>
   /** Enumerate tracked root session identifiers for active session counts and global revocation. */
   readonly trackedSessions?: () => Iterable<SessionId>
   /** Invoked on global emergency revocation to clear cached screenshot geometry. */
   readonly onGlobalRevoke?: () => void
+  /** Invoked when the owner hibernates idle observation/OCR workers to reclaim RAM. */
+  readonly onHibernate?: () => Promise<void> | void
+  /** Invoked synchronously/immediately on CoDrive hardware interrupt (`< 10 ms`) to release modifiers. */
+  readonly onCoDriveInterrupt?: (info: {
+    readonly sessionId?: string
+    readonly reason: 'wm_input' | 'esc' | 'panic'
+  }) => Promise<boolean> | boolean
 }
 
 function sameStatus(left: ObservationUiStatus, right: ObservationUiStatus): boolean {
@@ -57,6 +78,30 @@ function sameSettingsView(left: ObservationSettingsView, right: ObservationSetti
     && left.ambientPaused === right.ambientPaused
     && left.activeObserveSessions === right.activeObserveSessions
     && left.activeControlSessions === right.activeControlSessions
+    && left.groundingEndpoint === right.groundingEndpoint
+    && left.groundingModel === right.groundingModel
+    && left.coDriveEnabled === right.coDriveEnabled
+    && left.spotlightEnabled === right.spotlightEnabled
+  )
+}
+
+function sameR2Preview(left: R2ConfirmationPreview | null, right: R2ConfirmationPreview | null): boolean {
+  if (left === right) return true
+  if (left === null || right === null) return false
+  return left.token === right.token && left.expiresAt === right.expiresAt && left.pngBase64 === right.pngBase64
+}
+
+function sameCoDriveEvent(left: CoDriveEvent, right: CoDriveEvent): boolean {
+  return (
+    left.active === right.active
+    && left.sessionId === right.sessionId
+    && left.phase === right.phase
+    && left.label === right.label
+    && left.reason === right.reason
+    && left.targetRect?.x === right.targetRect?.x
+    && left.targetRect?.y === right.targetRect?.y
+    && left.targetRect?.w === right.targetRect?.w
+    && left.targetRect?.h === right.targetRect?.h
   )
 }
 
@@ -113,11 +158,16 @@ async function* streamChanges<T>(
 export class ObservationUiRemote extends TypertRemoteService {
   private readonly seenSessions = new Set<SessionId>()
   private readonly settingsListeners = new Set<() => void>()
+  private readonly coDriveListeners = new Set<() => void>()
+  private coDriveState: CoDriveEvent = { active: false, sessionId: '', phase: 'paused' }
   private localControlEnabled = false
+  private localFeatureSettings: ObservationFeatureSettingsPatch = {}
   private controlToggleSeq = 0
   private ambientToggleSeq = 0
+  private featureUpdateSeq = 0
   private controlPersistChain: Promise<void> = Promise.resolve()
   private ambientPersistChain: Promise<void> = Promise.resolve()
+  private featurePersistChain: Promise<void> = Promise.resolve()
 
   private enqueueControlPersist<T>(task: () => Promise<T>): Promise<T> {
     const run = this.controlPersistChain.then(task, task)
@@ -131,8 +181,33 @@ export class ObservationUiRemote extends TypertRemoteService {
     return run
   }
 
+  private enqueueFeaturePersist<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.featurePersistChain.then(task, task)
+    this.featurePersistChain = run.then(() => undefined, () => undefined)
+    return run
+  }
+
   private notifySettingsChanged(): void {
     for (const listener of [...this.settingsListeners]) {
+      listener()
+    }
+  }
+
+  /**
+   * Drop session tracking metadata once a root session tears down.
+   * @param sessionId - Root session identity being torn down.
+   */
+  forgetSession(sessionId: SessionId): void {
+    this.seenSessions.delete(sessionId)
+  }
+
+  /**
+   * Publish a CoDrive overlay phase transition (`background` / `spotlight` / `paused`) to Ghost Spotlight & Pet HUD subscribers.
+   * @param event - Sanitized CoDrive state frame.
+   */
+  publishCoDriveState(event: CoDriveEvent): void {
+    this.coDriveState = event
+    for (const listener of [...this.coDriveListeners]) {
       listener()
     }
   }
@@ -209,6 +284,7 @@ export class ObservationUiRemote extends TypertRemoteService {
       ? this.options.isControlEnabled()
       : this.localControlEnabled
     const pulse = this.ambient?.current()
+    const features = this.options.getFeatureSettings?.() ?? this.localFeatureSettings
     return {
       enableControl,
       ambientEnabled: pulse?.enabled ?? false,
@@ -216,6 +292,10 @@ export class ObservationUiRemote extends TypertRemoteService {
       ambientPaused: pulse?.paused ?? true,
       activeObserveSessions,
       activeControlSessions,
+      ...(features.groundingEndpoint === undefined ? {} : { groundingEndpoint: features.groundingEndpoint }),
+      ...(features.groundingModel === undefined ? {} : { groundingModel: features.groundingModel }),
+      ...(features.coDriveEnabled === undefined ? {} : { coDriveEnabled: features.coDriveEnabled }),
+      ...(features.spotlightEnabled === undefined ? {} : { spotlightEnabled: features.spotlightEnabled }),
     }
   }
 
@@ -457,6 +537,53 @@ export class ObservationUiRemote extends TypertRemoteService {
   }
 
   /**
+   * Owner-only update for Vision Grounder sidecar (`groundingEndpoint`, `groundingModel`) and
+   * Co-Driving / Ghost Spotlight toggles (`coDriveEnabled`, `spotlightEnabled`), persisted atomically
+   * to `$DSH_HOME/avenlo/observation/settings.json` before notifying `watchSettings` subscribers.
+   * @param patch - Partial feature settings patch.
+   * @param signal - Request cancellation signal.
+   * @returns Updated {@link ObservationSettingsView}.
+   */
+  @Remote
+  async setFeatureSettings(
+    patch: ObservationFeatureSettingsPatch,
+    signal: AbortSignal,
+  ): Promise<ObservationSettingsView> {
+    const combined = this.control(signal)
+    const sanitizedPatch: ObservationFeatureSettingsPatch = {
+      ...(patch.groundingEndpoint === undefined ? {} : { groundingEndpoint: patch.groundingEndpoint.trim() }),
+      ...(patch.groundingModel === undefined ? {} : { groundingModel: patch.groundingModel.trim() }),
+      ...(typeof patch.coDriveEnabled === 'boolean' ? { coDriveEnabled: patch.coDriveEnabled } : {}),
+      ...(typeof patch.spotlightEnabled === 'boolean' ? { spotlightEnabled: patch.spotlightEnabled } : {}),
+    }
+    const seq = ++this.featureUpdateSeq
+    const persisted = await this.enqueueFeaturePersist(async () => {
+      if (seq !== this.featureUpdateSeq || combined.aborted) return undefined
+      return await this.options.persistFeatureSettings?.(sanitizedPatch)
+    })
+    combined.throwIfAborted()
+    if (seq !== this.featureUpdateSeq) {
+      return this.buildSettingsView()
+    }
+    const merged: ObservationFeatureSettingsPatch = persisted ?? {
+      ...this.localFeatureSettings,
+      ...sanitizedPatch,
+    }
+    this.localFeatureSettings = {
+      ...(merged.groundingEndpoint !== undefined && merged.groundingEndpoint.length > 0
+        ? { groundingEndpoint: merged.groundingEndpoint }
+        : {}),
+      ...(merged.groundingModel !== undefined && merged.groundingModel.length > 0
+        ? { groundingModel: merged.groundingModel }
+        : {}),
+      ...(typeof merged.coDriveEnabled === 'boolean' ? { coDriveEnabled: merged.coDriveEnabled } : {}),
+      ...(typeof merged.spotlightEnabled === 'boolean' ? { spotlightEnabled: merged.spotlightEnabled } : {}),
+    }
+    this.notifySettingsChanged()
+    return this.buildSettingsView()
+  }
+
+  /**
    * Immediately revoke all `observe` and `control` grants for a Session, abort any pending prompts,
    * and clear its `avenlo-observation` `pluginState` domain.
    * @param sessionId - Target Session identifier whose permissions are revoked.
@@ -508,6 +635,149 @@ export class ObservationUiRemote extends TypertRemoteService {
       this.revokeAllSynchronously()
       resolve()
     })
+  }
+
+  /**
+   * Owner-only stream delivering ephemeral RAM-only R2 confirmation prompts and highlighted PNG previews
+   * for `sessionId` to Web UI modals and Desktop Pet HUD.
+   * @param sessionId - Target Session identifier.
+   * @param signal - Stream cancellation signal.
+   * @returns Async iterable of active {@link R2ConfirmationPreview} frames or `null` when idle/cleared.
+   */
+  @Remote({ mode: 'stream' })
+  watchR2Prompt(sessionId: string, signal: AbortSignal): AsyncIterable<R2ConfirmationPreview | null> {
+    const combined = this.control(signal)
+    const trimmed = sessionId.trim()
+    if (trimmed.length === 0) {
+      throw new Error('observation: sessionId 不能为空。')
+    }
+    const id = SessionId(trimmed)
+    this.seenSessions.add(id)
+    return streamChanges(
+      combined,
+      () => this.consent.currentR2Preview(id),
+      sameR2Preview,
+      wake => this.consent.subscribeR2Prompt(id, wake),
+    )
+  }
+
+  /**
+   * Owner-only lookup returning an active ephemeral RAM-only R2 confirmation preview by token.
+   * @param sessionId - Target Session identifier.
+   * @param token - Correlation token embedded in `[r2-preview:<token>]`.
+   * @param signal - Request cancellation signal.
+   * @returns Ephemeral {@link R2ConfirmationPreview} or `null` if expired or purged.
+   */
+  @Remote
+  getR2Preview(sessionId: string, token: string, signal: AbortSignal): R2ConfirmationPreview | null {
+    this.control(signal)
+    const trimmedSession = sessionId.trim()
+    const trimmedToken = token.trim()
+    if (trimmedSession.length === 0 || trimmedToken.length === 0) {
+      return null
+    }
+    return this.consent.getR2Preview(SessionId(trimmedSession), trimmedToken)
+  }
+
+  /**
+   * Owner-only stream broadcasting CoDrive Spotlight/Pet state transitions (`background` | `spotlight` | `paused`).
+   * @param signal - Stream cancellation signal.
+   * @returns Async iterable of {@link CoDriveEvent} frames.
+   */
+  @Remote({ mode: 'stream' })
+  watchCoDrive(signal: AbortSignal): AsyncIterable<CoDriveEvent> {
+    const combined = this.control(signal)
+    return streamChanges(
+      combined,
+      () => this.coDriveState,
+      sameCoDriveEvent,
+      (wake) => {
+        this.coDriveListeners.add(wake)
+        return () => {
+          this.coDriveListeners.delete(wake)
+        }
+      },
+    )
+  }
+
+  /**
+   * Owner-only `< 10 ms` CoDrive hardware takeover interrupt: bumps `controlGeneration++`,
+   * aborts pending worker/control execution, invokes modifier key/button release, and pauses Spotlight.
+   * @param input - Optional target session and interrupt reason (`'wm_input' | 'esc' | 'panic'`).
+   * @param signal - Request cancellation signal.
+   * @returns Interrupt receipt with elapsed milliseconds and modifier-release status.
+   */
+  @Remote
+  async interruptCoDrive(
+    input: { readonly sessionId?: string; readonly reason?: 'wm_input' | 'esc' | 'panic' },
+    signal: AbortSignal,
+  ): Promise<{ readonly interrupted: true; readonly elapsedMs: number; readonly releasedModifiers: boolean }> {
+    this.control(signal)
+    const startedAt = performance.now()
+    const reason = input.reason ?? 'wm_input'
+    const targetSession = input.sessionId?.trim()
+    if (targetSession !== undefined && targetSession.length > 0) {
+      this.consent.revokeControlSession(SessionId(targetSession))
+    } else {
+      this.consent.revokeAllControlSessions()
+      for (const id of this.collectCandidateSessions()) {
+        this.consent.revokeControlSession(id)
+      }
+    }
+    this.publishCoDriveState({
+      active: false,
+      sessionId: targetSession ?? this.coDriveState.sessionId,
+      phase: 'paused',
+      reason,
+    })
+    let releasedModifiers = true
+    if (this.options.onCoDriveInterrupt !== undefined) {
+      try {
+        releasedModifiers = await this.options.onCoDriveInterrupt({
+          ...(targetSession !== undefined && targetSession.length > 0 ? { sessionId: targetSession } : {}),
+          reason,
+        })
+      } catch {
+        releasedModifiers = false
+      }
+    }
+    return {
+      interrupted: true,
+      elapsedMs: Number((performance.now() - startedAt).toFixed(2)),
+      releasedModifiers,
+    }
+  }
+
+  /**
+   * Owner-only WS mux stream endpoint for `< 10 ms` CoDrive hardware takeover interrupt:
+   * enforces owner principal via `this.control(signal)`, invokes {@link interruptCoDrive},
+   * and yields `{ interrupted: true }`.
+   * @param input - Optional target session and interrupt reason (`'wm_input' | 'esc' | 'panic'`).
+   * @param signal - Stream cancellation signal.
+   * @returns Single-frame async iterable confirming `{ interrupted: true }`.
+   */
+  @Remote({ mode: 'stream' })
+  async *coDriveInterruptStream(
+    input: { readonly sessionId?: string; readonly reason?: 'wm_input' | 'esc' | 'panic' },
+    signal: AbortSignal,
+  ): AsyncIterable<{ readonly interrupted: true }> {
+    const combined = this.control(signal)
+    await this.interruptCoDrive(input, combined)
+    yield { interrupted: true }
+  }
+
+  /**
+   * Owner-only idle worker hibernation hook disposing persistent OCR and CUA worker processes
+   * when no requests are active.
+   * @param signal - Request cancellation signal.
+   * @returns Confirmation object `{ hibernated: true }` once idle workers are disposed.
+   */
+  @Remote
+  async hibernate(signal: AbortSignal): Promise<{ readonly hibernated: true }> {
+    const combined = this.control(signal)
+    combined.throwIfAborted()
+    await this.options.onHibernate?.()
+    return { hibernated: true }
   }
 
   private revokeAllSynchronously(): void {

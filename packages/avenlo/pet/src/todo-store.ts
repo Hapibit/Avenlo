@@ -1,15 +1,29 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile } from 'node:fs/promises'
+import { mkdir, readFile, stat } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import { normalizeTodoDueAt, normalizeTodoText, parseTodoRecord, sortTodos, type TodoRecord } from './todo-types.ts'
 
 /** Editable fields accepted when updating a persisted to-do. */
 export interface TodoPatch { text?: string; dueAt?: number | null; done?: boolean }
+interface TodoFileStamp {
+  readonly dev: bigint
+  readonly ino: bigint
+  readonly size: bigint
+  readonly mtimeNs: bigint
+  readonly ctimeNs: bigint
+}
+
+function sameTodoStamp(a: TodoFileStamp | undefined, b: TodoFileStamp | undefined): boolean {
+  if (a === undefined || b === undefined) return false
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs
+}
+
 /** Owns revision-checked persistence of personal to-dos. */
 export class TodoStore {
   private readonly listeners = new Set<() => void>()
   private cached: TodoRecord[] = []
+  private cachedStamp: TodoFileStamp | undefined
   constructor(private readonly file: string, private readonly now: () => number = Date.now) {}
   /**
    * 订阅个人待办持久化变更；仅在真实写入成功后通知。
@@ -75,6 +89,22 @@ export class TodoStore {
       return todo
     })
   }
+  private async readStamp(): Promise<TodoFileStamp | undefined> {
+    try {
+      const info = await stat(this.file, { bigint: true })
+      return {
+        dev: info.dev,
+        ino: info.ino,
+        size: info.size,
+        mtimeNs: info.mtimeNs,
+        ctimeNs: info.ctimeNs,
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+      throw error
+    }
+  }
+
   private async transact<T>(fn: (list: TodoRecord[]) => { result: T; changed: boolean }, signal?: AbortSignal): Promise<T> {
     signal?.throwIfAborted()
     await mkdir(dirname(this.file), { recursive: true, mode: 0o700 })
@@ -86,9 +116,12 @@ export class TodoStore {
       if (changed) {
         await writeFileAtomic(this.file, JSON.stringify({ version: 1, todos: list }, null, 2) + '\n', { mode: 0o600, dirMode: 0o700 })
         this.cached = sortTodos(list).map(item => ({ ...item }))
+        this.cachedStamp = await this.readStamp()
         for (const listener of [...this.listeners]) {
           try { listener() } catch {}
         }
+      } else {
+        this.cachedStamp = await this.readStamp()
       }
       return result
     }, signal === undefined ? undefined : { signal })
@@ -98,7 +131,17 @@ export class TodoStore {
    * @param signal - Optional cancellation while acquiring the storage lock.
    * @returns Sorted copies of the confirmed records.
    */
-  list(signal?: AbortSignal): Promise<TodoRecord[]> {
+  async list(signal?: AbortSignal): Promise<TodoRecord[]> {
+    signal?.throwIfAborted()
+    const liveStamp = await this.readStamp()
+    if (liveStamp === undefined) {
+      this.cachedStamp = undefined
+      this.cached = []
+      return []
+    }
+    if (sameTodoStamp(this.cachedStamp, liveStamp)) {
+      return this.cached.map(item => ({ ...item }))
+    }
     return this.transact(list => ({ result: sortTodos(list).map(item => ({ ...item })), changed: false }), signal)
   }
   /**

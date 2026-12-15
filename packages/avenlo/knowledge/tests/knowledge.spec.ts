@@ -683,6 +683,7 @@ describe('avenlo workspace knowledge base plugin, store, and tools', () => {
     }
 
     // A corrupt SQLite file (plus orphaned WAL/SHM sidecars) leaves sources readable and cleans sidecars on repair.
+    await disposeAllKnowledgeWorkers()
     await writeFile(store.indexFilePath, '{ broken-corrupt-index !!!', 'utf8')
     await writeFile(`${store.indexFilePath}-wal`, 'corrupt-wal-bytes', 'utf8')
     await writeFile(`${store.indexFilePath}-shm`, 'corrupt-shm-bytes', 'utf8')

@@ -22,6 +22,7 @@
   font: inherit;
   font-size: 14px;
   cursor: pointer;
+  transition: background-color 140ms ease;
 }
 
 .trigger[data-collapsed='true'] {
@@ -33,8 +34,10 @@
   padding: 0;
 }
 
-.trigger:hover {
-  background: var(--dsw-alias-interactive-bg-hover);
+@media (hover: hover) and (pointer: fine) {
+  .trigger:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
 }
 
 .trigger:focus-visible {
@@ -81,17 +84,26 @@
 .sections {
   display: flex;
   flex-direction: column;
-  gap: 12px;
 }
 
 .sectionCard {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 12px 14px;
-  border-radius: var(--dsw-radius-md);
-  border: 0.5px solid var(--dsw-alias-border-l2);
-  background: var(--dsw-alias-bg-layer-1);
+  padding: 14px 0;
+  border: 0;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l1);
+  border-radius: 0;
+  background: transparent;
+}
+
+.sectionCard:first-child {
+  padding-top: 2px;
+}
+
+.sectionCard:last-child {
+  padding-bottom: 2px;
+  border-bottom: 0;
 }
 
 .sectionTitle {
@@ -135,9 +147,10 @@
   resize: vertical;
 }
 
-.textarea:focus {
-  outline: none;
-  border-color: var(--dsw-alias-brand-primary);
+.textarea:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+  border-color: var(--dsw-alias-state-business-primary);
 }
 
 .diagnosticsPreview {
@@ -172,4 +185,10 @@
   font-size: 13px;
   line-height: 20px;
   color: var(--dsw-alias-label-secondary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .trigger {
+    transition: opacity 120ms ease;
+  }
 }

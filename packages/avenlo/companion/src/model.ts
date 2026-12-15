@@ -6,8 +6,65 @@
  * Removed IO, private generation, automatic detection and mood histories;
  * neutral defaults and explicit current-state dimensions belong to Avenlo.
  */
-import type { CompanionStyle, GrowthTrait, MoodChange, MoodState, VitalsDimension, VitalsEvent, VitalsSnapshot, VitalsState } from './types.ts'
+import type { CompanionStyle, GrowthTrait, MoodChange, MoodDimension, MoodState, UserAddressEntry, UserAddressScene, VitalsDimension, VitalsEvent, VitalsSnapshot, VitalsState } from './types.ts'
 import { detachDanglingParents } from './persona-tree.ts'
+
+/** 用户自定义称呼池最大条数。 */
+export const MAX_USER_ADDRESSES = 8
+/** 单条用户称呼允许的最大 UTF-8 字节数。 */
+export const MAX_USER_ADDRESS_BYTES = 32
+/** 允许的用户称呼场景枚举。 */
+export const USER_ADDRESS_SCENES: readonly UserAddressScene[] = ['default', 'casual', 'focus', 'late_night', 'hype']
+/** 允许的搭子回复篇幅枚举。 */
+export const COMPANION_STYLE_LENGTHS: readonly CompanionStyle['length'][] = ['short', 'normal', 'long']
+/** 允许的搭子粗口程度枚举。 */
+export const COMPANION_STYLE_SWEAR_LEVELS: readonly CompanionStyle['swearLevel'][] = ['off', 'light', 'mid', 'custom']
+const USER_ADDRESS_SCENE_SET = new Set<string>(USER_ADDRESS_SCENES)
+const utf8Encoder = new TextEncoder()
+
+/**
+ * 判断未知值是否为合法的用户称呼场景标签。
+ * @param value - 待校验的未知场景值。
+ * @returns 若为受支持的 {@link UserAddressScene} 枚举值则返回 `true`。
+ */
+export function isUserAddressScene(value: unknown): value is UserAddressScene {
+  return typeof value === 'string' && USER_ADDRESS_SCENE_SET.has(value)
+}
+
+function stripAddressControlChars(value: string): string {
+  let out = ''
+  for (const ch of value) {
+    const code = ch.codePointAt(0) ?? 0
+    out += code <= 0x1f || code === 0x7f ? ' ' : ch
+  }
+  return out
+}
+
+/**
+ * 规整用户自定义称呼池：去控制字符、去首尾空白、按大小写无关去重并限制最多 8 条、每条不超过 32 UTF-8 字节；
+ * 空列表返回 `undefined` 以保持默认人设零冗余。
+ * @param input - 候选称呼条目列表。
+ * @returns 规整后的非空称呼池，或空集时的 `undefined`。
+ */
+export function sanitizeUserAddresses(input: readonly UserAddressEntry[] | undefined): UserAddressEntry[] | undefined {
+  if (input === undefined || input.length === 0) return undefined
+  const seen = new Set<string>()
+  const result: UserAddressEntry[] = []
+  for (const entry of input) {
+    if (result.length >= MAX_USER_ADDRESSES) break
+    if (typeof entry.name !== 'string') continue
+    const name = stripAddressControlChars(entry.name).replace(/\s+/gu, ' ').trim()
+    if (name.length === 0 || utf8Encoder.encode(name).byteLength > MAX_USER_ADDRESS_BYTES) continue
+    const dedupKey = name.toLocaleLowerCase()
+    if (seen.has(dedupKey)) continue
+    seen.add(dedupKey)
+    const scene = entry.scene !== undefined && entry.scene !== 'default' && isUserAddressScene(entry.scene)
+      ? entry.scene
+      : undefined
+    result.push(scene === undefined ? { name } : { name, scene })
+  }
+  return result.length > 0 ? result : undefined
+}
 
 function int02(value: number | undefined, fallback: number): number {
   const n = Number(value)
@@ -48,10 +105,12 @@ export function styleOf(input: Partial<CompanionStyle>): CompanionStyle {
   const sass = inputPlayfulness !== undefined ? sassFromPlayfulness(inputPlayfulness) : int02(input.sass, 0)
   const playfulness = inputPlayfulness !== undefined ? int0100(inputPlayfulness, playfulnessFromSass(sass)) : playfulnessFromSass(sass)
   const proactivity = int0100(input.proactivity, 50)
+  const userAddresses = sanitizeUserAddresses(input.userAddresses)
   return {
     length: input.length ?? 'normal', sass, playfulness, proactivity, cute: int02(input.cute, 0), action: int02(input.action, 0),
     swearLevel: input.swearLevel ?? 'off', swearWords: [...input.swearWords ?? []],
     filler: input.filler ?? false, selfMock: input.selfMock ?? false, custom: input.custom?.trim() ?? '',
+    ...(userAddresses === undefined ? {} : { userAddresses }),
   }
 }
 /** 在既有风格基线上合并局部更新，保持 playfulness 与 sass 双向一致且独立于 proactivity。
@@ -63,6 +122,9 @@ export function mergeStyle(base: CompanionStyle, patch: Partial<CompanionStyle>)
   const next: Partial<CompanionStyle> = { ...base, ...patch }
   if (patch.playfulness === undefined && patch.sass !== undefined) {
     delete next.playfulness
+  }
+  if (patch.userAddresses === undefined && base.userAddresses !== undefined) {
+    next.userAddresses = base.userAddresses
   }
   return styleOf(next)
 }
@@ -116,7 +178,37 @@ export function decayMood(mood: MoodState, now: number): MoodState {
   for (const key of ['energy', 'warmth', 'calm'] as const) current[key] = clamp01(baseline[key] + (current[key] - baseline[key]) * factor)
   const settled = dt >= 86_400_000
     || (Object.keys(current) as (keyof typeof current)[]).every(key => Math.abs(current[key] - baseline[key]) < 0.02)
-  return { ...structuredClone(mood), current, ...(settled && dt > 0 ? { label: '平静', reason: '模拟状态随时间回落，非用户情绪推断' } : {}) }
+  return {
+    ...mood,
+    current,
+    lastSource: mood.lastSource === null ? null : { ...mood.lastSource },
+    ...(settled && dt > 0 ? { label: '平静', reason: '模拟状态随时间回落，非用户情绪推断' } : {}),
+  }
+}
+
+/** 仅计算衰减后的模拟心情标签与三维数值（零结构克隆，供只读投影与 `moodLabel()` 使用）。
+ * @param mood - 持久心情事件值。
+ * @param now - 取样毫秒时间。
+ * @returns 已结算的心情标签与三维数值副本。
+ */
+export function settledMoodSummary(
+  mood: MoodState,
+  now: number,
+): { readonly label: string; readonly current: Record<MoodDimension, number> } {
+  const baseline = createMood(0).current
+  const dt = Math.min(Math.max(0, now - mood.updatedAt), 86_400_000)
+  const factor = 2 ** (-dt / 21_600_000)
+  const current = {
+    energy: clamp01(baseline.energy + (mood.current.energy - baseline.energy) * factor),
+    warmth: clamp01(baseline.warmth + (mood.current.warmth - baseline.warmth) * factor),
+    calm: clamp01(baseline.calm + (mood.current.calm - baseline.calm) * factor),
+  }
+  const settled = dt >= 86_400_000
+    || (Object.keys(current) as (keyof typeof current)[]).every(key => Math.abs(current[key] - baseline[key]) < 0.02)
+  return {
+    label: settled && dt > 0 ? '平静' : mood.label,
+    current,
+  }
 }
 /** 显式逻辑工具指令更新数值；不检测用户文本，不保存情绪历史。
  * @param mood - 原始事件后的模拟心情，读取回落不改其事件时间。
@@ -310,11 +402,11 @@ function vitalsPresentation(current: VitalsState['current']): Pick<VitalsSnapsho
  * @param schedule - 可选本地作息配置，默认 `{ wakeHour: 9, sleepHour: 1 }`。
  * @returns 带固定有界描述的模拟副本，不修改传入状态或心情。
  */
-export function settleVitals(
+export function settleCanonicalVitals(
   state: VitalsState,
   now = Date.now(),
   schedule: CircadianSchedule = DEFAULT_CIRCADIAN_SCHEDULE,
-): VitalsSnapshot {
+): VitalsState['current'] {
   const dt = Math.min(Math.max(0, now - state.updatedAt), 86_400_000)
   const effectiveNow = Math.max(state.updatedAt, now)
   const windowStart = effectiveNow - dt
@@ -341,12 +433,33 @@ export function settleVitals(
     hunger = follow(hunger, 0.42, hours - 6, 2)
     thirst = follow(thirst, 0.25, hours - 6, 2)
   }
-  const current = {
+  return {
     hunger,
     thirst,
     sleepiness: settleSleepiness(state.current.sleepiness, windowStart, effectiveNow, schedule),
   }
-  return { ...structuredClone(state), current, ...vitalsPresentation(current), simulated: true }
+}
+
+/**
+ * 按指定时间与作息节律结算模拟生理只读快照（不写盘或推进真实来源）。
+ * @param state - 持久生理状态。
+ * @param now - 可选计算时刻（Unix 毫秒），默认当前系统时间。
+ * @param schedule - 可选昼夜节律配置。
+ * @returns 结算后附带描述标签、体感提示与 `simulated: true` 的生理快照。
+ */
+export function settleVitals(
+  state: VitalsState,
+  now = Date.now(),
+  schedule: CircadianSchedule = DEFAULT_CIRCADIAN_SCHEDULE,
+): VitalsSnapshot {
+  const current = settleCanonicalVitals(state, now, schedule)
+  return {
+    ...state,
+    current,
+    lastSource: state.lastSource === null ? null : { ...state.lastSource },
+    ...vitalsPresentation(current),
+    simulated: true,
+  }
 }
 /** 显式事件只修改搭子模拟生理，不解析用户健康或闲聊正文。
  * 原件ate=-.22、drank=-.55、stayed_up=+.05；slept=-.35取原夜间醒来幅度，属Avenlo适配。

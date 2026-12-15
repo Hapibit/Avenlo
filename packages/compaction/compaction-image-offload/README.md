@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Image-heavy conversations continue when older images exceed a retention cap or a model route's budget. When `maxRetainedImages` is configured, a proactive `agent/pre-step` listener calls `offloadAgedImages` to offload the oldest live input images strictly before the most recent `protectRecentUserTurns` user-initiated turns; reactively, when a route rejects a request with `IMAGE_OFFLOAD_REQUIRED`, the plugin offloads the requested oldest count and retries without spending the provider retry budget. Permanently replaced images become text naming each attachment and its available read-only path, and later requests retain that choice across route changes, resume, and replay. Token accounting follows the logged selections, and provider cache reuse ends at the first changed message.
+Image-heavy conversations keep running when older images exceed a retention cap or route budget. With `maxRetainedImages` set, an `agent/pre-step` listener runs `offloadAgedImages` before the newest `protectRecentUserTurns` user-initiated turns; reactively, when a route returns `IMAGE_OFFLOAD_REQUIRED`, it offloads the requested oldest images and retries without spending the provider retry budget. Replaced images become text naming each attachment and its read-only path, persisting across route switches, resume, and replay. Token metering follows the logged selections, and provider cache reuse ends at the first modified message.
 
 ## Table of Contents
 

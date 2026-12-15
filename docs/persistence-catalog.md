@@ -343,7 +343,7 @@ Source: [`packages/core/session/src/types.ts:340`](../packages/core/session/src/
 'avenlo/tool-deferral': { deferredTools: number; activeTools?: number }
 ```
 
-Source: [`packages/avenlo/explain/src/tool-deferral.ts:32`](../packages/avenlo/explain/src/tool-deferral.ts)
+Source: [`packages/avenlo/explain/src/tool-deferral.ts:33`](../packages/avenlo/explain/src/tool-deferral.ts)
 
 ### `command/*`
 
@@ -5922,7 +5922,7 @@ Sources: [`packages/plan/plan-mode/src/index.ts:52`](../packages/plan/plan-mode/
 
 SHA-256: `ca4d782271911e4ac737853223220b4429b902a75b7daeeed3b8dadde47d9355`
 
-Sources: [`packages/avenlo/explain/src/tool-deferral.ts:32`](../packages/avenlo/explain/src/tool-deferral.ts)
+Sources: [`packages/avenlo/explain/src/tool-deferral.ts:33`](../packages/avenlo/explain/src/tool-deferral.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -6579,7 +6579,7 @@ Sources: [`packages/core/session/src/types.ts:203`](../packages/core/session/src
 
 SHA-256: `db732b2b4aa62e212459ea3d47a92c39c98627ee1254a7b936433fc1d10e7183`
 
-Sources: [`packages/avenlo/companion/src/generation.ts:364`](../packages/avenlo/companion/src/generation.ts)
+Sources: [`packages/avenlo/companion/src/generation.ts:365`](../packages/avenlo/companion/src/generation.ts)
 
 | Property | Presence | Type |
 |---|---|---|

@@ -1,6 +1,6 @@
 /** Proactive chat, companion vibe presets, voice broadcast, automatic whisper, and hotkey controls. */
 import { useEffect, useRef } from 'react'
-import { Button, Checkbox, Input } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Checkbox, Input, isImeComposing } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
 import type { PetOrganizeUserRules, PetProfile, PetView } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { NS, PetKey } from './locales.ts'
@@ -559,9 +559,7 @@ export function PetProactiveSection({
                     onChange={(event) => { setWarehouseDraft(event.target.value) }}
                     onBlur={commitWarehouseDraft}
                     onKeyDown={(event) => {
-                      const composing = warehouseComposingRef.current
-                        || event.nativeEvent.isComposing
-                        || Reflect.get(event.nativeEvent, 'keyCode') === 229
+                      const composing = warehouseComposingRef.current || isImeComposing(event)
                       if (event.key === 'Enter' && !composing) {
                         event.preventDefault()
                         commitWarehouseDraft()
@@ -693,9 +691,7 @@ export function PetProactiveSection({
                 onChange={(event) => { setWarehouseDraft(event.target.value) }}
                 onBlur={commitWarehouseDraft}
                 onKeyDown={(event) => {
-                  const composing = warehouseComposingRef.current
-                    || event.nativeEvent.isComposing
-                    || Reflect.get(event.nativeEvent, 'keyCode') === 229
+                  const composing = warehouseComposingRef.current || isImeComposing(event)
                   if (event.key === 'Enter' && !composing) {
                     event.preventDefault()
                     commitWarehouseDraft()

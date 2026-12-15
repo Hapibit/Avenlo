@@ -1,7 +1,27 @@
 /** 搭子零 Token 快层实时日常推演（只读纯计算，不推进状态或写盘）。 */
-import { builtinDayPlan, type DayPlan, type LifeOverview } from './life.ts'
+import { builtinDayPlan, type DayPlan, type DiaryEntry, type HomeSchedule, type PromiseItem } from './life.ts'
 import type { BodyOverview } from './body-state.ts'
 import type { CompanionAmbientNow, CompanionAmbientPromiseItem, CompanionAmbientTimelineItem } from './types.ts'
+
+/** `computeAmbientNow` 所需的最小生活切片输入（兼容完整 `LifeOverview` 与零全量克隆切片）。 */
+export interface AmbientLifeInput {
+  readonly today: DayPlan | null
+  readonly tomorrow?: DayPlan | null
+  readonly history?: readonly DayPlan[]
+  readonly schedule: HomeSchedule
+  readonly diary?: readonly DiaryEntry[]
+  readonly promises?: readonly PromiseItem[]
+  readonly latestDiaryMoodLabel?: string
+  readonly duePromises?: readonly CompanionAmbientPromiseItem[]
+}
+
+/** `computeAmbientNow` 所需的最小身体投影输入（兼容完整 `BodyOverview` 与轻量 `BodyCueSummary`）。 */
+export interface AmbientBodyInput {
+  readonly phase: BodyOverview['phase']
+  readonly symptoms: readonly string[]
+  readonly derived: BodyOverview['derived']
+  readonly physical: Pick<BodyOverview['physical'], 'sleepiness' | 'sleeping' | 'sleepMode'>
+}
 
 const defaultFallbackScene = '窗边书桌'
 
@@ -18,7 +38,7 @@ interface AmbientLifeCue {
   readonly diaryTone: 'need_soft' | 'upbeat' | ''
 }
 
-function quantizeBodySignals(body: BodyOverview): QuantizedBodyCue {
+function quantizeBodySignals(body: AmbientBodyInput): QuantizedBodyCue {
   const energy = body.derived.find(metric => metric.key === 'energy')?.value ?? 60
   const irritability = body.derived.find(metric => metric.key === 'irritability')?.value ?? 0
   return {
@@ -30,16 +50,28 @@ function quantizeBodySignals(body: BodyOverview): QuantizedBodyCue {
   }
 }
 
+function classifyDiaryTone(moodLabel: string): AmbientLifeCue['diaryTone'] {
+  if (/累|困|倦|低落|难受|烦|焦虑|疲/u.test(moodLabel)) return 'need_soft'
+  if (/开心|轻快|满足|期待|愉快|兴奋|明朗/u.test(moodLabel)) return 'upbeat'
+  return ''
+}
+
 function extractAmbientLifeCue(
-  overview: LifeOverview,
+  overview: AmbientLifeInput,
   day: string,
   duePromises: readonly CompanionAmbientPromiseItem[],
   sessionId?: string,
 ): AmbientLifeCue {
+  if (overview.latestDiaryMoodLabel !== undefined) {
+    return {
+      hasDuePromises: duePromises.length > 0,
+      diaryTone: classifyDiaryTone(overview.latestDiaryMoodLabel),
+    }
+  }
   let latestDiaryMood = ''
   let latestDiaryDate = ''
   let latestCreatedAt = -1
-  for (const entry of overview.diary) {
+  for (const entry of overview.diary ?? []) {
     if (!isLifeVisible(entry.source, entry.visibility, sessionId)) continue
     if (entry.date > day) continue
     if (entry.date > latestDiaryDate || (entry.date === latestDiaryDate && entry.createdAt > latestCreatedAt)) {
@@ -48,14 +80,9 @@ function extractAmbientLifeCue(
       latestCreatedAt = entry.createdAt
     }
   }
-  const diaryTone: AmbientLifeCue['diaryTone'] = /累|困|倦|低落|难受|烦|焦虑|疲/u.test(latestDiaryMood)
-    ? 'need_soft'
-    : /开心|轻快|满足|期待|愉快|兴奋|明朗/u.test(latestDiaryMood)
-      ? 'upbeat'
-      : ''
   return {
     hasDuePromises: duePromises.length > 0,
-    diaryTone,
+    diaryTone: classifyDiaryTone(latestDiaryMood),
   }
 }
 
@@ -197,7 +224,7 @@ function isNapText(text: string): boolean {
   return /小憩|午睡|午休/u.test(text)
 }
 
-function classifyResting(title: string, kind: CompanionAmbientTimelineItem['kind'], spanMinutes: number, minuteOfDay: number, body: BodyOverview): 'awake' | 'nap' | 'sleep' {
+function classifyResting(title: string, kind: CompanionAmbientTimelineItem['kind'], spanMinutes: number, minuteOfDay: number, body: AmbientBodyInput): 'awake' | 'nap' | 'sleep' {
   if (body.physical.sleeping) {
     return body.physical.sleepMode === 'nap' ? 'nap' : 'sleep'
   }
@@ -215,12 +242,12 @@ function isLifeVisible(source: string | undefined, visibility: 'companion-role' 
   return source === sessionId || source === 'owner-ui' || source === 'builtin-default' || source === 'companion-role' || visibility === 'companion-role'
 }
 
-function pickPlanForDay(overview: LifeOverview, day: string, sessionId?: string): DayPlan | null {
+function pickPlanForDay(overview: AmbientLifeInput, day: string, sessionId?: string): DayPlan | null {
   if (overview.today !== null && overview.today.date === day && overview.today.items.length > 0
     && isLifeVisible(overview.today.source, overview.today.visibility, sessionId)) return overview.today
-  if (overview.tomorrow !== null && overview.tomorrow.date === day && overview.tomorrow.items.length > 0
+  if (overview.tomorrow !== undefined && overview.tomorrow !== null && overview.tomorrow.date === day && overview.tomorrow.items.length > 0
     && isLifeVisible(overview.tomorrow.source, overview.tomorrow.visibility, sessionId)) return overview.tomorrow
-  const historical = overview.history.find(item => item.date === day && item.items.length > 0
+  const historical = overview.history?.find(item => item.date === day && item.items.length > 0
     && isLifeVisible(item.source, item.visibility, sessionId))
   return historical ?? null
 }
@@ -288,7 +315,7 @@ function varyTitle(
 }
 
 function synthesizeRoutineTimeline(
-  overview: LifeOverview,
+  overview: AmbientLifeInput,
   day: string,
   now: number,
   bodyCue: QuantizedBodyCue,
@@ -351,8 +378,11 @@ function synthesizeRoutineTimeline(
   }))
 }
 
-function buildDuePromises(overview: LifeOverview, day: string, endOfDayMs: number, sessionId?: string): CompanionAmbientPromiseItem[] {
-  return overview.promises
+function buildDuePromises(overview: AmbientLifeInput, day: string, endOfDayMs: number, sessionId?: string): CompanionAmbientPromiseItem[] {
+  if (overview.duePromises !== undefined) {
+    return [...overview.duePromises]
+  }
+  return (overview.promises ?? [])
     .filter(item => item.status === 'pending' && (item.dueAt === 0 || item.dueAt <= endOfDayMs)
       && (sessionId === undefined || item.source === 'owner-ui' || item.source === sessionId
         || item.conversation === sessionId || item.conversation === ''))
@@ -374,13 +404,18 @@ function clipSummary(value: string, maxChars = 190): string {
 /**
  * 纯只读推演搭子此刻的模拟日常状态、当前时间轴与临期约定。
  * 同时间段内保持输出稳定以维持模型提示前缀缓存；绝不推进物理时间或写入任何磁盘文件。
- * @param overview - 已读取的生活概览快照。
- * @param body - 同一时间点的模拟生理快照。
+ * @param overview - 已读取的生活概览快照或轻量日常切片。
+ * @param body - 同一时间点的模拟生理快照或轻量体感摘要。
  * @param now - 可选计算时间（Unix 毫秒），默认当前系统时间。
  * @param sessionId - 可选根会话标识；传入时按会话可见性过滤计划、作息与约定。
  * @returns 有界且标明 `simulated: true` 的此刻日常视图。
  */
-export function computeAmbientNow(overview: LifeOverview, body: BodyOverview, now = Date.now(), sessionId?: string): CompanionAmbientNow {
+export function computeAmbientNow(
+  overview: AmbientLifeInput,
+  body: AmbientBodyInput,
+  now = Date.now(),
+  sessionId?: string,
+): CompanionAmbientNow {
   const safeNow = Number.isFinite(now) ? now : Date.now()
   const date = new Date(safeNow)
   const day = localDay(safeNow)

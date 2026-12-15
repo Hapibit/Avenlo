@@ -1,11 +1,12 @@
 /** Independent named library shelf & multi-library workspace binding controls for RAGLite settings. */
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react'
 import type { KnowledgeLibrarySummary, WorkspaceLibraryBinding } from '@deepseek-ai/dsh-avenlo-knowledge/types'
-import { Button, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, isImeComposing } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
+import { remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import css from './KnowledgeSettingsPage.module.css'
 import { KnowledgeSelectMenu, type KnowledgeSelectOption } from './KnowledgeSelectMenu.tsx'
-import { formatKnowledgeError, isKnowledgeImeComposing, type NS } from './locales.ts'
+import { formatKnowledgeError, type NS } from './locales.ts'
 import type { KnowledgeLibraryActions } from './remote.ts'
 
 export interface KnowledgeLibraryManagerProps {
@@ -14,14 +15,31 @@ export interface KnowledgeLibraryManagerProps {
   readonly libraries: KnowledgeLibraryActions
   readonly selectedLibraryId: string | null
   readonly refreshToken: number
+  readonly deferLoad?: boolean
   readonly onSelectLibrary: (libraryId: string | null) => void
   readonly onBindingUpdated: (binding: WorkspaceLibraryBinding | null) => void
+  readonly onBindingFailed?: (workspaceId: string) => void
+  readonly onUnsupported?: () => void
   readonly onCatalogMutated?: () => void
   readonly t: PropsLocale<typeof NS>['t']
 }
 
-function isAborted(signal: AbortSignal): boolean {
-  return signal.aborted
+const LIBRARIES_UNSUPPORTED_CODE = 'knowledge/libraries-unsupported'
+
+function isLibrariesUnsupportedError(error: unknown): boolean {
+  const remote = remoteErrorOf(error)
+  if (remote !== undefined) {
+    if (remote.code === LIBRARIES_UNSUPPORTED_CODE) return true
+    if (remote.code !== 'gateway/internal') return false
+  } else if (typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string') {
+    return error.code === LIBRARIES_UNSUPPORTED_CODE
+  }
+  const raw = error instanceof Error
+    ? error.message
+    : typeof error === 'object' && error !== null && 'message' in error && typeof error.message === 'string'
+      ? error.message
+      : String(error)
+  return raw.includes('当前知识库后端不支持独立资料库管理')
 }
 
 /**
@@ -33,8 +51,11 @@ export function KnowledgeLibraryManager({
   libraries,
   selectedLibraryId,
   refreshToken,
+  deferLoad = false,
   onSelectLibrary,
   onBindingUpdated,
+  onBindingFailed,
+  onUnsupported,
   onCatalogMutated,
   t,
 }: KnowledgeLibraryManagerProps): JSX.Element {
@@ -45,6 +66,7 @@ export function KnowledgeLibraryManager({
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [retryCount, setRetryCount] = useState(0)
   const [newName, setNewName] = useState('')
   const [renamingId, setRenamingId] = useState<string | null>(null)
   const [renameText, setRenameText] = useState('')
@@ -56,6 +78,10 @@ export function KnowledgeLibraryManager({
   onSelectRef.current = onSelectLibrary
   const onBindingRef = useRef(onBindingUpdated)
   onBindingRef.current = onBindingUpdated
+  const onBindingFailedRef = useRef(onBindingFailed)
+  onBindingFailedRef.current = onBindingFailed
+  const onUnsupportedRef = useRef(onUnsupported)
+  onUnsupportedRef.current = onUnsupported
   const onMutatedRef = useRef(onCatalogMutated)
   onMutatedRef.current = onCatalogMutated
 
@@ -103,19 +129,29 @@ export function KnowledgeLibraryManager({
   }, [libraries, section, workspaceId])
 
   useEffect(() => {
+    if (deferLoad) return
     const controller = new AbortController()
+    let unsupported = false
     setLoading(true)
     void (async () => {
       try {
         await reload(controller.signal)
       } catch (err) {
-        if (!controller.signal.aborted) setError(formatKnowledgeError(err, t))
+        if (!controller.signal.aborted) {
+          if (isLibrariesUnsupportedError(err) && onUnsupportedRef.current !== undefined) {
+            unsupported = true
+            onUnsupportedRef.current()
+            return
+          }
+          setError(formatKnowledgeError(err, t))
+          if (section === 'binding' && workspaceId !== undefined) onBindingFailedRef.current?.(workspaceId)
+        }
       } finally {
-        if (!controller.signal.aborted) setLoading(false)
+        if (!controller.signal.aborted && !unsupported) setLoading(false)
       }
     })()
     return () => { controller.abort() }
-  }, [reload, refreshToken, t])
+  }, [deferLoad, reload, refreshToken, retryCount, section, t, workspaceId])
 
   const runAction = async (work: (signal: AbortSignal) => Promise<void>) => {
     if (opRequest.current !== undefined) return
@@ -151,8 +187,8 @@ export function KnowledgeLibraryManager({
       if (signal.aborted) return
       setBinding(updated)
       setCatalog(updated.libraries)
-      onBindingUpdated(updated)
-      if (checked && selectedLibraryId === null) onSelectLibrary(libraryId)
+      onBindingRef.current(updated)
+      if (checked && selectedRef.current === null) onSelectRef.current(libraryId)
     })
   }
 
@@ -163,8 +199,8 @@ export function KnowledgeLibraryManager({
       if (signal.aborted) return
       setBinding(updated)
       setCatalog(updated.libraries)
-      onBindingUpdated(updated)
-      onSelectLibrary(nextDefaultId)
+      onBindingRef.current(updated)
+      onSelectRef.current(nextDefaultId)
     })
   }
 
@@ -175,10 +211,12 @@ export function KnowledgeLibraryManager({
       const created = await libraries.createLibrary(trimmed, signal)
       if (signal.aborted) return
       setNewName('')
-      await reload(signal)
-      if (isAborted(signal)) return
-      onSelectLibrary(created.id)
-      onMutatedRef.current?.()
+      onSelectRef.current(created.id)
+      if (onMutatedRef.current !== undefined) {
+        onMutatedRef.current()
+      } else {
+        await reload(signal)
+      }
     })
   }
 
@@ -190,9 +228,11 @@ export function KnowledgeLibraryManager({
       if (signal.aborted) return
       setRenamingId(null)
       setRenameText('')
-      await reload(signal)
-      if (isAborted(signal)) return
-      onMutatedRef.current?.()
+      if (onMutatedRef.current !== undefined) {
+        onMutatedRef.current()
+      } else {
+        await reload(signal)
+      }
     })
   }
 
@@ -201,10 +241,12 @@ export function KnowledgeLibraryManager({
       await libraries.deleteLibrary(libraryId, signal)
       if (signal.aborted) return
       setConfirmDeleteId(null)
-      if (selectedLibraryId === libraryId) onSelectLibrary(null)
-      await reload(signal)
-      if (isAborted(signal)) return
-      onMutatedRef.current?.()
+      if (selectedRef.current === libraryId) onSelectRef.current(null)
+      if (onMutatedRef.current !== undefined) {
+        onMutatedRef.current()
+      } else {
+        await reload(signal)
+      }
     })
   }
 
@@ -221,7 +263,7 @@ export function KnowledgeLibraryManager({
 
   const manageOptions: readonly KnowledgeSelectOption[] = catalog.map(lib => ({
     value: lib.id,
-    label: `${displayLibraryName(lib.name)} (${t('libraryBadgeFiles', { files: lib.indexedFileCount, chunks: lib.totalChunks })})`,
+    label: displayLibraryName(lib.name),
   }))
   const inspected = catalog.find(item => item.id === selectedLibraryId) ?? null
 
@@ -246,7 +288,7 @@ export function KnowledgeLibraryManager({
                     />
                     <span className={css.libraryBindMeta}>
                       <span>{displayLibraryName(lib.name)}</span>
-                      <span className={css.hint}>{t('libraryBadgeFiles', { files: lib.indexedFileCount, chunks: lib.totalChunks })}</span>
+                      {lib.indexedFileCount > 0 && <span className={css.hint}>{t('libraryBadgeFiles', { files: lib.indexedFileCount, chunks: lib.totalChunks })}</span>}
                     </span>
                   </label>
                 </li>
@@ -277,11 +319,6 @@ export function KnowledgeLibraryManager({
               <h3>{t('librariesShelfTitle')}</h3>
               <p className={css.hint}>{t('libraryGlobalHint')}</p>
             </div>
-            {inspected !== null && (
-              <Tag tone="neutral" className={css.statusTag}>
-                {t('libraryBadgeFiles', { files: inspected.indexedFileCount, chunks: inspected.totalChunks })}
-              </Tag>
-            )}
           </div>
 
           {catalog.length === 0 && !loading && (
@@ -315,9 +352,9 @@ export function KnowledgeLibraryManager({
                   </Button>
                   {confirmDeleteId !== inspected.id && (
                     <Button
-                      variant="outline"
+                      variant="ghost"
                       size="sm"
-                      className={css.dangerButton}
+                      className={css.deleteLibrary}
                       disabled={busy}
                       onClick={() => { setConfirmDeleteId(inspected.id) }}
                     >
@@ -341,7 +378,7 @@ export function KnowledgeLibraryManager({
                 value={renameText}
                 onChange={(event) => { setRenameText(event.currentTarget.value) }}
                 onKeyDown={(event) => {
-                  if (isKnowledgeImeComposing(event)) return
+                  if (isImeComposing(event)) return
                   if (event.key === 'Enter' && !busy && renameText.trim() !== '') {
                     event.preventDefault()
                     handleRenameSubmit(inspected.id)
@@ -398,7 +435,7 @@ export function KnowledgeLibraryManager({
                 value={newName}
                 onChange={(event) => { setNewName(event.currentTarget.value) }}
                 onKeyDown={(event) => {
-                  if (isKnowledgeImeComposing(event)) return
+                  if (isImeComposing(event)) return
                   if (event.key === 'Enter' && !busy && newName.trim() !== '') {
                     event.preventDefault()
                     handleCreate()
@@ -426,7 +463,20 @@ export function KnowledgeLibraryManager({
       {error !== null && (
         <div className={css.feedback}>
           <p role="alert" className={css.error}>{error}</p>
-          <Button variant="ghost" size="sm" onClick={() => { setError(null) }}>{t('dismissError')}</Button>
+          <div className={css.actions}>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={busy || loading}
+              onClick={() => {
+                setError(null)
+                setRetryCount(value => value + 1)
+              }}
+            >
+              {t('retryStatus')}
+            </Button>
+            <Button variant="ghost" size="sm" onClick={() => { setError(null) }}>{t('dismissError')}</Button>
+          </div>
         </div>
       )}
     </section>

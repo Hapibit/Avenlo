@@ -1,9 +1,11 @@
 {
-  "AGENTS.md": 2080,
-  "docs/AGENTS.md": 1430,
+  "AGENTS.md": 600,
+  "DESIGN.md": 1850,
+  "docs/AGENTS.md": 520,
   "docs/architecture.md": 2410,
   "docs/cordis-primer.md": 600,
   "docs/testing.md": 1350,
-  "packages/AGENTS.md": 810,
-  "packages/README.md": 994
+  "packages/AGENTS.md": 320,
+  "packages/README.md": 994,
+  "packages/client/AGENTS.md": 620
 }

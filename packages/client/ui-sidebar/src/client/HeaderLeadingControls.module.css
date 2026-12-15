@@ -22,8 +22,44 @@
   background: transparent;
   color: var(--dsw-alias-label-secondary);
   cursor: pointer;
+  transition: background-color 140ms ease-out, color 140ms ease-out, transform 100ms ease-out;
 }
 
-.iconButton:hover {
-  background: var(--dsw-alias-interactive-bg-hover);
+@media (hover: hover) and (pointer: fine) {
+  .iconButton:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
+  }
+}
+
+.iconButton:active {
+  background: var(--dsw-alias-interactive-bg-active);
+  transform: scale(0.96);
+}
+
+.iconButton:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+
+@media (max-width: 688px) {
+  .controls {
+    gap: 4px;
+  }
+
+  .iconButton {
+    width: 40px;
+    height: 40px;
+    border-radius: var(--dsw-radius-md);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .iconButton {
+    transition: background-color 120ms ease-out, color 120ms ease-out;
+  }
+
+  .iconButton:active {
+    transform: none;
+  }
 }

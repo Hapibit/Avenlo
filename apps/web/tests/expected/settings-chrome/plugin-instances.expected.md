@@ -2,19 +2,20 @@
   - listitem:
     - button "子智能体控制工具, tool-subagent-control, 已启用":
       - strong: 子智能体控制工具
-      - text: 让 AI 向子智能体发送消息或中断其运行。
+      - text: 已启用 让 AI 向子智能体发送消息或中断其运行。
       - code: tool-subagent-control
   - listitem:
     - button "子智能体列表工具, tool-subagent-list-agents, 已启用":
       - strong: 子智能体列表工具
+      - text: 已启用 查看当前可用的子智能体列表与状态。
       - code: tool-subagent-list-agents
   - listitem:
     - button "子智能体委派工具, tool-subagent, 已启用":
       - strong: 子智能体委派工具
-      - text: 让 AI 将任务交给子智能体，并获取运行结果。
+      - text: 已启用 让智能体启动独立子智能体执行任务，并获取运行结果。
       - code: tool-subagent
   - listitem:
-    - button "子智能体委派工具, tool-subagent-fork, 已启用":
-      - strong: 子智能体委派工具
-      - text: 让 AI 将任务交给子智能体，并获取运行结果。
+    - button "子智能体分支委派工具（继承上下文）, tool-subagent-fork, 已启用":
+      - strong: 子智能体分支委派工具（继承上下文）
+      - text: 已启用 让智能体继承当前对话上下文创建分支子智能体执行任务，并获取运行结果。
       - code: tool-subagent-fork

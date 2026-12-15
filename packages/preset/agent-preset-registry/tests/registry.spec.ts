@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import { assembleContextFor } from '@deepseek-ai/dsh-agent'
 import { entryListProblem } from '../src/index.ts'
@@ -545,5 +545,73 @@ describe('lazy preset activation', () => {
 
     await expect(ctx.agentPresets.mount(createScope(ctx, {}).ctx, 'broken-lazy')).rejects.toThrow()
     expect((await ctx.agentPresets.resolve('broken-lazy')).broken).toEqual(expect.any(String))
+  })
+})
+
+describe('optional plugin entry fault isolation', () => {
+  it('validates boolean optional flags in entryListProblem', () => {
+    expect(entryListProblem([{ name: 'a', optional: true }])).toBeUndefined()
+    expect(entryListProblem([{ name: 'a', optional: false }])).toBeUndefined()
+    expect(entryListProblem([{ name: 'a', optional: 'yes' }])).toContain('optional flag must be a boolean')
+  })
+
+  it('keeps preset mountable for session creation when optional entries fail or lack deps after Host settles, while required entries fail-closed', async () => {
+    const ctx = await setup()
+    const warnSpy = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
+    onTestFinished(() => { warnSpy.mockRestore() })
+
+    await declare(ctx, {
+      id: 'standard',
+      plugins: [
+        { id: 'core', name: plugin('contribute'), config: { tool: 'standard' } },
+        { id: 'opt-missing', name: 'missing-optional-plugin-for-test', optional: true },
+        { id: 'opt-throws', name: plugin('throws'), config: { message: 'optional crashed' }, optional: true },
+        { id: 'opt-unmet', name: plugin('needs-missing'), optional: true },
+      ],
+    })
+    await declare(ctx, {
+      id: 'broken-required',
+      plugins: [
+        { id: 'opt-missing', name: 'missing-optional-plugin-for-test', optional: true },
+        { id: 'req-missing', name: plugin('needs-missing') },
+      ],
+    })
+
+    const resolved = await ctx.agentPresets.resolve('standard')
+    expect(resolved.broken).toBeUndefined()
+    expect(resolved.warnings?.map(w => ({ entryId: w.entryId, kind: w.kind }))).toEqual([
+      { entryId: 'opt-missing', kind: 'never-started' },
+      { entryId: 'opt-throws', kind: 'activation-failed' },
+      { entryId: 'opt-unmet', kind: 'missing-dependencies' },
+    ])
+
+    const agent = await agentOn(ctx, 'session-with-optional-warnings', 'standard')
+    expect(ctx.agentPresets.composedPreset(agent.ctx)).toBe('standard')
+    expect(ctx.tools.schemas(agent).map(row => row.name)).toEqual(['standard'])
+
+    const reqResolved = await ctx.agentPresets.resolve('broken-required')
+    expect(reqResolved.broken).toContain('waiting for serviceThatDoesNotExist')
+    await expect(ctx.agentPresets.mount(createScope(ctx, {}).ctx, 'broken-required')).rejects.toThrow('waiting for serviceThatDoesNotExist')
+  })
+
+  it('waits for slow Host provider so an optional row activates with zero warnings once supplied', async () => {
+    const ctx = await setup()
+    let release!: () => void
+    const paused = new Promise<void>((resolve) => { release = resolve })
+    let entered!: () => void
+    const started = new Promise<void>((resolve) => { entered = resolve })
+    ctx.loader.builtins.slowProvider = { async apply(host: Context) {
+      entered()
+      await paused
+      host.provide('serviceThatDoesNotExist', { label: 'late host' })
+    } }
+    const hostUpdate = ctx.loader.root.update([{ id: 'slow', name: 'cordis:slowProvider' }])
+    await started
+
+    await declare(ctx, { id: 'late-optional', plugins: [{ id: 'opt-late', name: plugin('needs-missing'), optional: true }] })
+    const resolving = ctx.agentPresets.resolve('late-optional')
+    release()
+    await hostUpdate
+    expect(await resolving).toEqual({ id: 'late-optional' })
   })
 })

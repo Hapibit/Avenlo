@@ -184,6 +184,19 @@ function makeBasePageView(pending: MemoryDraft[] = []): MemoryPageView {
 }
 
 describe('MemoryHealthPanel', () => {
+  it('withholds the score and grade until there are active memories', () => {
+    const report = makeHealthyReport()
+    const empty = { ...report, score: 100, summary: { ...report.summary, activeCount: 0, coreCoveredCount: 0 } }
+    render(<MemoryHealthPanel t={t} report={empty} loading={false} staging={false}
+      busy={false} stagedNotice={null} errorDetail={null} onRefresh={vi.fn()} />)
+    expect(screen.getByText(zh.healthEmpty)).toBeTruthy()
+    expect(screen.queryByRole('progressbar')).toBeNull()
+    expect(screen.queryByText(zh.healthGradeHealthy)).toBeNull()
+    expect(screen.queryByText(zh.healthKpiCoverage)).toBeNull()
+    expect(screen.getByRole('button', { name: zh.healthRefreshAction })).toBeTruthy()
+  })
+
+
   it('renders healthy, attention, and rot_risk states with native progress and semantic dl KPIs', () => {
     const healthy = makeHealthyReport()
     const { rerender, container } = render(
@@ -494,6 +507,7 @@ describe('MemoryHealthPanel', () => {
     expect(cssSource).toContain('@container (min-width: 520px)')
     expect(cssSource).toContain('appearance: none')
     expect(cssSource).toContain('@property --health-ring-value')
+    expect(cssSource).not.toContain('backdrop-filter')
     expect(cssSource).toContain('conic-gradient')
     expect(cssSource).toContain('background-clip: border-area')
     expect(cssSource).toContain('@supports not (background-clip: border-area)')
@@ -583,6 +597,10 @@ describe('MemoryHealthPanel', () => {
       expect(inspectHealth).toHaveBeenCalledTimes(1)
       expect(screen.getByText('74 / 100')).toBeTruthy()
     })
+
+    const search = screen.getByRole('searchbox', { name: zh.searchMemory })
+    const health = screen.getByRole('region', { name: zh.healthPanelAria })
+    expect(search.compareDocumentPosition(health) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
 
     // Click stage merge drafts -> runs runDreamHygiene, announces polite status, refreshes and shows dream-hygiene draft badge
     await act(async () => {

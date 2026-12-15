@@ -547,16 +547,34 @@ it('passes current Settings key labels to the launcher and removes them when unb
 })
 
 describe('SettingsRoot narrow-screen stylesheet contract', () => {
-  it('switches the panel to a top wrapping pill navigation bar without horizontal clipping at <=688px viewport', () => {
+  it('switches the panel to a single-row horizontal scrollable top nav strip at <=688px viewport', () => {
     const stylesheet = readFileSync(resolve(import.meta.dirname, '../src/client/SettingsRoot.module.css'), 'utf8')
     const mediaStart = stylesheet.indexOf('@media (max-width: 688px)')
     expect(mediaStart).toBeGreaterThan(-1)
     const block = stylesheet.slice(mediaStart)
     expect(block).toMatch(/\.panel\s*\{[^}]*flex-direction:\s*column;/)
     expect(block).toMatch(/\.nav\s*\{[^}]*width:\s*100%;[^}]*border-bottom:\s*0\.5px solid var\(--dsw-alias-border-l3\);/)
-    expect(block).toMatch(/\.navList\s*\{[^}]*flex-direction:\s*row;[^}]*flex-wrap:\s*wrap;/)
+    expect(block).toMatch(/\.navList\s*\{[^}]*flex-direction:\s*row;[^}]*flex-wrap:\s*nowrap;[^}]*overflow-x:\s*auto;/)
     expect(block).toMatch(/\.navCell\s*\{[^}]*white-space:\s*nowrap;/)
     expect(block).toMatch(/\.content\s*\{[^}]*width:\s*100%;[^}]*min-height:\s*0;[^}]*flex:\s*1;/)
+  })
+
+  it('adds a 36px right-edge fade mask with trailing buffer to .navList and -webkit-mask-image parity to .options at <=688px', () => {
+    const stylesheet = readFileSync(resolve(import.meta.dirname, '../src/client/SettingsRoot.module.css'), 'utf8')
+    const mediaStart = stylesheet.indexOf('@media (max-width: 688px)')
+    expect(mediaStart).toBeGreaterThan(-1)
+    const block = stylesheet.slice(mediaStart)
+    const navListRule = /\.navList\s*\{([^}]*)\}/.exec(block)?.[1] ?? ''
+    const optionsRule = /\.options\s*\{([^}]*)\}/.exec(block)?.[1] ?? ''
+    const navMask = 'linear-gradient(to right, var(--dsw-alias-label-primary) calc(100% - 36px), transparent 100%)'
+    const optionsMask = 'linear-gradient(to bottom, #000 0%, #000 calc(100% - 28px), transparent 100%)'
+    expect(navListRule).toContain('padding: 2px 40px 2px 14px;')
+    expect(navListRule).toContain(`-webkit-mask-image: ${navMask};`)
+    expect(navListRule).toContain('scroll-padding-inline: 14px 40px;')
+    expect(block).toMatch(/\.navCell\.active\s*\{[^}]*background: var\(--dsw-alias-interactive-bg-active\);[^}]*box-shadow: none;/)
+    expect(navListRule).toContain(`mask-image: ${navMask};`)
+    expect(optionsRule).toContain(`-webkit-mask-image: ${optionsMask};`)
+    expect(optionsRule).toContain(`mask-image: ${optionsMask};`)
   })
 
   it('assigns distinct 16x16 nav icons to avenlo-memory and avenlo-observation instead of the gear fallback', () => {

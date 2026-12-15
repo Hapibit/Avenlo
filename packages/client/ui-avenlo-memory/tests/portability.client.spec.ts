@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import type { CompanionStyle, LifeOverview, PersonaRecord } from '@deepseek-ai/dsh-avenlo-companion/types'
+import {
+  COMPANION_STYLE_LENGTHS as MODEL_STYLE_LENGTHS,
+  COMPANION_STYLE_SWEAR_LEVELS as MODEL_SWEAR_LEVELS,
+  MAX_USER_ADDRESSES as MODEL_MAX_USER_ADDRESSES,
+  MAX_USER_ADDRESS_BYTES as MODEL_MAX_USER_ADDRESS_BYTES,
+  USER_ADDRESS_SCENES as MODEL_USER_ADDRESS_SCENES,
+  isUserAddressScene as isModelUserAddressScene,
+  styleOf,
+} from '@deepseek-ai/dsh-avenlo-companion/src/model.ts'
+import { parseStyle } from '@deepseek-ai/dsh-avenlo-companion/src/store-persistence.ts'
 import type { MemoryId, MemoryPreference, MemoryRecord } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
@@ -7,10 +17,22 @@ import {
   COMPANION_CARD_FILE_EXTENSION,
   COMPANION_CARD_KIND,
   COMPANION_CARD_MAX_BYTES,
+  COMPANION_CARD_MAX_USER_ADDRESSES,
+  COMPANION_CARD_MAX_USER_ADDRESS_BYTES,
   COMPANION_CARD_SCHEMA_VERSION,
+  COMPANION_STYLE_LENGTHS,
+  COMPANION_STYLE_SWEAR_LEVELS,
+  USER_ADDRESS_SCENES,
   buildCompanionCardFilename,
+  isCompanionStyle,
+  isCompanionStyleLength,
+  isCompanionSwearLevel,
+  isPlainRecord,
+  isUserAddressScene,
   parseCompanionPersonaCard,
+  sassFromPlayfulness,
   serializeCompanionPersonaCard,
+  utf8ByteLength,
 } from '../src/client/companion-card.ts'
 import {
   buildCompanionJournalFilename,
@@ -312,6 +334,63 @@ describe('companion-card domain portability', () => {
     expect(longFilename.endsWith(COMPANION_CARD_FILE_EXTENSION)).toBe(true)
     const stem = longFilename.slice(0, -COMPANION_CARD_FILE_EXTENSION.length)
     expect(Array.from(stem).length).toBeLessThanOrEqual(64)
+  })
+
+  it('keeps client contract constants, enums, and bounds in exact parity with companion model.ts and store-persistence.ts', () => {
+    expect(COMPANION_CARD_MAX_USER_ADDRESSES).toBe(MODEL_MAX_USER_ADDRESSES)
+    expect(COMPANION_CARD_MAX_USER_ADDRESS_BYTES).toBe(MODEL_MAX_USER_ADDRESS_BYTES)
+    expect(USER_ADDRESS_SCENES).toEqual(MODEL_USER_ADDRESS_SCENES)
+    expect(COMPANION_STYLE_LENGTHS).toEqual(MODEL_STYLE_LENGTHS)
+    expect(COMPANION_STYLE_SWEAR_LEVELS).toEqual(MODEL_SWEAR_LEVELS)
+
+    for (const scene of USER_ADDRESS_SCENES) {
+      expect(isUserAddressScene(scene)).toBe(true)
+      expect(isModelUserAddressScene(scene)).toBe(true)
+    }
+    expect(isUserAddressScene('unknown')).toBe(false)
+    expect(isModelUserAddressScene('unknown')).toBe(false)
+    expect(isUserAddressScene(123)).toBe(false)
+
+    for (const length of COMPANION_STYLE_LENGTHS) {
+      expect(isCompanionStyleLength(length)).toBe(true)
+      expect(parseStyle(styleOf({ length })).length).toBe(length)
+    }
+    expect(isCompanionStyleLength('extra')).toBe(false)
+    expect(isCompanionStyleLength(null)).toBe(false)
+
+    for (const swearLevel of COMPANION_STYLE_SWEAR_LEVELS) {
+      expect(isCompanionSwearLevel(swearLevel)).toBe(true)
+      expect(parseStyle(styleOf({ swearLevel })).swearLevel).toBe(swearLevel)
+    }
+    expect(isCompanionSwearLevel('heavy')).toBe(false)
+    expect(isCompanionSwearLevel(false)).toBe(false)
+
+    expect(utf8ByteLength('阿陈')).toBe(6)
+    expect(sassFromPlayfulness(10)).toBe(0)
+    expect(sassFromPlayfulness(50)).toBe(1)
+    expect(sassFromPlayfulness(90)).toBe(2)
+  })
+
+  it('validates CompanionStyle draft structures including userAddresses and legacy omitted sliders', () => {
+    expect(isPlainRecord({})).toBe(true)
+    expect(isPlainRecord([])).toBe(false)
+    expect(isPlainRecord(null)).toBe(false)
+
+    expect(isCompanionStyle(null)).toBe(false)
+    expect(isCompanionStyle({
+      ...baseStyle(),
+      userAddresses: [{ name: '阿陈' }, { name: '夜猫子', scene: 'late_night' }],
+    })).toBe(true)
+
+    const legacyWithoutSliders = { ...baseStyle() } as Record<string, unknown>
+    delete legacyWithoutSliders.playfulness
+    delete legacyWithoutSliders.proactivity
+    expect(isCompanionStyle(legacyWithoutSliders)).toBe(true)
+
+    expect(isCompanionStyle({ ...baseStyle(), userAddresses: [{ name: '坏场景', scene: 'bad' }] })).toBe(false)
+    expect(isCompanionStyle({ ...baseStyle(), userAddresses: 'not-array' })).toBe(false)
+    expect(isCompanionStyle({ ...baseStyle(), swearWords: [123] })).toBe(false)
+    expect(isCompanionStyle({ ...baseStyle(), custom: 42 })).toBe(false)
   })
 })
 
@@ -808,7 +887,7 @@ describe('portability locale symmetry', () => {
       'personaCardErrorInvalidStyle',
       'personaCardErrorReadFailed',
       'memoryExportAction',
-      'memoryExportHint',
+      'memoryExportMenu',
       'memoryExported',
       'memoryExportFailed',
       'memoryBackupTitle',
@@ -833,7 +912,6 @@ describe('portability locale symmetry', () => {
       'lifeJournalMilestonesSection',
       'lifeJournalDue',
       'memoryExportJsonAction',
-      'memoryExportJsonHint',
       'memoryJsonExported',
       'memoryImportAction',
       'memoryImportHint',

@@ -644,6 +644,47 @@ function canWaitForSpokenHeader(leading: string): boolean {
 }
 
 const PARTIAL_IMPLICIT_BLOCK_AFTER_BLANK = /^[ \t]*(?:[#`~|*_]|来|参|资|引|相|延|S|s|R|r|L|l)/u
+const BLANK_LINE_RE = /\r?\n[ \t]*\r?\n/gu
+const LINE_BREAK_RE = /\r?\n/u
+const BARE_URL_START_STICKY_RE = /(?:https?:\/\/|www\.)/iuy
+const NON_PROSE_PREFIX_STICKY_RE = /(?:[ \t]*#{1,6}\s|[ \t]*>|[ \t]*(?:[-*+]\s|\d+[.)]\s)| {4}|\t)/uy
+const STREAMING_SOURCE_COLON_STICKY_RE = new RegExp(
+  '[ \\t]*(?:#{1,6}\\s*)?(?:\\*\\*|__)?(?:'
+  + '来源|参考(?:来源|资料|链接)|资料来源|引用来源|相关链接|延伸阅读|Sources?|References?|Links?'
+  + ')(?:\\*\\*|__)?\\s*[：:]',
+  'iuy',
+)
+
+function isAsciiWhitespaceCode(code: number): boolean {
+  return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d
+    || code === 0x0b || code === 0x0c || code === 0x00a0 || code === 0x3000
+}
+
+function isClosingQuoteOrBracketCode(code: number): boolean {
+  return code === 0x201d // ”
+    || code === 0x2019 // ’
+    || code === 0x22 // "
+    || code === 0x27 // '
+    || code === 0x29 // )
+    || code === 0xff09 // ）
+    || code === 0x5d // ]
+    || code === 0x3011 // 】
+}
+
+function isBareUrlStopCode(code: number): boolean {
+  return isAsciiWhitespaceCode(code)
+    || code === 0x3002 // 。
+    || code === 0xff01 // ！
+    || code === 0xff1f // ？
+    || code === 0xff1b // ；
+    || code === 0xff0c // ，
+    || code === 0x3001 // 、
+    || code === 0xff09 // ）
+    || code === 0x29 // )
+    || code === 0x3011 // 】
+    || code === 0x5d // ]
+    || code === 0x3e // >
+}
 
 function safeStreamingCut(body: string, from: number, mode: 'tag' | 'prefix'): number {
   let limit = body.length
@@ -652,18 +693,29 @@ function safeStreamingCut(body: string, from: number, mode: 'tag' | 'prefix'): n
     if (lastLt >= from && PARTIAL_CLOSE_SPOKEN_TAG.test(body.slice(lastLt))) {
       limit = lastLt
     }
-    const blankPattern = /\r?\n[ \t]*\r?\n/gu
-    for (const blank of body.slice(0, limit).matchAll(blankPattern)) {
+    BLANK_LINE_RE.lastIndex = 0
+    let blank: RegExpExecArray | null = BLANK_LINE_RE.exec(body)
+    while (blank !== null) {
       const blankIdx = blank.index
-      if (blankIdx < from) continue
-      const tailAfterBlank = body.slice(blankIdx + blank[0].length, limit)
-      if (!/\r?\n/u.test(tailAfterBlank) && PARTIAL_IMPLICIT_BLOCK_AFTER_BLANK.test(tailAfterBlank)) {
-        limit = Math.min(limit, blankIdx)
-        break
+      if (blankIdx >= limit) break
+      if (blankIdx >= from) {
+        const afterBlankStart = blankIdx + blank[0].length
+        if (afterBlankStart <= limit) {
+          const tailAfterBlank = body.slice(afterBlankStart, limit)
+          if (!LINE_BREAK_RE.test(tailAfterBlank) && PARTIAL_IMPLICIT_BLOCK_AFTER_BLANK.test(tailAfterBlank)) {
+            limit = Math.min(limit, blankIdx)
+            break
+          }
+        }
       }
+      blank = BLANK_LINE_RE.exec(body)
     }
   } else {
-    while (limit > from && (body[limit - 1] === '\r' || body[limit - 1] === '\n')) limit -= 1
+    while (limit > from) {
+      const prevCode = body.charCodeAt(limit - 1)
+      if (prevCode !== 0x0d && prevCode !== 0x0a) break
+      limit -= 1
+    }
   }
   let fence: '```' | '~~~' | undefined
   let inInlineCode = false
@@ -672,69 +724,111 @@ function safeStreamingCut(body: string, from: number, mode: 'tag' | 'prefix'): n
   let inBareUrl = false
   let lastSafe = from
   let lineStart = body.lastIndexOf('\n', Math.max(0, from - 1)) + 1
+  let linePipeIdx = body.indexOf('|', lineStart)
+  let linePrefixChecked = false
+  let lineNonProseEnd = -1
+  let lineSourceChecked = false
+  let lineSourceEnd = -1
   for (let i = from; i < limit; i += 1) {
-    const three = body.slice(i, i + 3)
-    if (three === '```' || three === '~~~') {
-      if (fence === undefined) fence = three
-      else if (fence === three) fence = undefined
+    const c0 = body.charCodeAt(i)
+    if (
+      i + 2 < limit
+      && ((c0 === 0x60 && body.charCodeAt(i + 1) === 0x60 && body.charCodeAt(i + 2) === 0x60)
+        || (c0 === 0x7e && body.charCodeAt(i + 1) === 0x7e && body.charCodeAt(i + 2) === 0x7e))
+    ) {
+      const nextFence: '```' | '~~~' = c0 === 0x60 ? '```' : '~~~'
+      if (fence === undefined) fence = nextFence
+      else if (fence === nextFence) fence = undefined
       i += 2
       continue
     }
     if (fence !== undefined) continue
-    const ch = body[i] ?? ''
-    if (ch === '\n') {
+    if (c0 === 0x0a) {
       inInlineCode = false
       inBareUrl = false
       lineStart = i + 1
+      if (linePipeIdx !== -1 && linePipeIdx < lineStart) {
+        linePipeIdx = body.indexOf('|', lineStart)
+      }
+      linePrefixChecked = false
+      lineNonProseEnd = -1
+      lineSourceChecked = false
+      lineSourceEnd = -1
       if (!inBracket && linkParenDepth === 0) lastSafe = i + 1
       continue
     }
-    if (ch === '`') {
+    if (c0 === 0x60) {
       inInlineCode = !inInlineCode
       continue
     }
     if (inInlineCode) continue
     if (!inBracket && linkParenDepth === 0 && !inBareUrl) {
-      const tail = body.slice(i)
-      if (/^(?:https?:\/\/|www\.)/iu.test(tail)) {
-        inBareUrl = true
-        continue
+      if (c0 === 0x68 || c0 === 0x48 || c0 === 0x77 || c0 === 0x57) {
+        BARE_URL_START_STICKY_RE.lastIndex = i
+        if (BARE_URL_START_STICKY_RE.test(body)) {
+          inBareUrl = true
+          continue
+        }
       }
     }
     if (inBareUrl) {
-      if (/[\s。！？；，、）)】\]>]/u.test(ch)) inBareUrl = false
+      if (isBareUrlStopCode(c0) || /\s/u.test(body.charAt(i))) inBareUrl = false
       else continue
     }
-    if (ch === '[' && linkParenDepth === 0) {
+    if (c0 === 0x5b && linkParenDepth === 0) {
       inBracket = true
       continue
     }
-    if (ch === ']' && inBracket) {
+    if (c0 === 0x5d && inBracket) {
       inBracket = false
-      if (body[i + 1] === '(') {
+      if (i + 1 < limit && body.charCodeAt(i + 1) === 0x28) {
         linkParenDepth = 1
         i += 1
       }
       continue
     }
     if (linkParenDepth > 0) {
-      if (ch === '(') linkParenDepth += 1
-      else if (ch === ')') linkParenDepth -= 1
+      if (c0 === 0x28) linkParenDepth += 1
+      else if (c0 === 0x29) linkParenDepth -= 1
       continue
     }
     if (inBracket) continue
-    const next = i + 1 < limit ? body[i + 1] ?? '' : ''
-    const isCjkStop = ch === '。' || ch === '！' || ch === '？' || ch === '；'
-    const linePrefix = body.slice(lineStart, i + 1)
-    const isAsciiCommaSpace = ch === ',' && next.length > 0 && /\s/u.test(next)
-    const isSafeSoftClause = (ch === '，' || ch === '：' || ch === '、' || isAsciiCommaSpace)
-      && !NON_PROSE_LINE.test(linePrefix)
-      && !STREAMING_SOURCE_COLON_HEADER.test(linePrefix)
-    const isAsciiStop = ((ch === '!' || ch === '?') && next !== '!' && next !== '?')
-      || (ch === '.' && next.length > 0 && /[\s”’"')）\]】]/u.test(next) && !isProtectedAbbreviationDot(body, i))
+    const hasNext = i + 1 < limit
+    const nextCode = hasNext ? body.charCodeAt(i + 1) : -1
+    const isCjkStop = c0 === 0x3002 || c0 === 0xff01 || c0 === 0xff1f || c0 === 0xff1b
+    let isSafeSoftClause = false
+    const isAsciiCommaSpace = c0 === 0x2c && hasNext && (isAsciiWhitespaceCode(nextCode) || /\s/u.test(body.charAt(i + 1)))
+    if (c0 === 0xff0c || c0 === 0xff1a || c0 === 0x3001 || isAsciiCommaSpace) {
+      if (!(linePipeIdx !== -1 && linePipeIdx <= i)) {
+        if (!linePrefixChecked) {
+          linePrefixChecked = true
+          NON_PROSE_PREFIX_STICKY_RE.lastIndex = lineStart
+          if (NON_PROSE_PREFIX_STICKY_RE.test(body)) {
+            lineNonProseEnd = NON_PROSE_PREFIX_STICKY_RE.lastIndex
+          }
+        }
+        const isNonProse = lineNonProseEnd !== -1 && lineNonProseEnd <= i + 1
+        if (!isNonProse) {
+          if (!lineSourceChecked) {
+            lineSourceChecked = true
+            STREAMING_SOURCE_COLON_STICKY_RE.lastIndex = lineStart
+            if (STREAMING_SOURCE_COLON_STICKY_RE.test(body)) {
+              lineSourceEnd = STREAMING_SOURCE_COLON_STICKY_RE.lastIndex
+            }
+          }
+          const isSourceHeader = lineSourceEnd !== -1 && lineSourceEnd <= i + 1
+          isSafeSoftClause = !isSourceHeader
+        }
+      }
+    }
+    const isDotSeparator = c0 === 0x2e
+      && hasNext
+      && (isAsciiWhitespaceCode(nextCode) || isClosingQuoteOrBracketCode(nextCode) || /\s/u.test(body.charAt(i + 1)))
+      && !isProtectedAbbreviationDot(body, i)
+    const isAsciiStop = ((c0 === 0x21 || c0 === 0x3f) && nextCode !== 0x21 && nextCode !== 0x3f) || isDotSeparator
     if (isCjkStop || isSafeSoftClause || isAsciiStop) {
       let end = i + 1
-      while (end < limit && /[”’"')）\]】]/u.test(body[end] ?? '')) end += 1
+      while (end < limit && isClosingQuoteOrBracketCode(body.charCodeAt(end))) end += 1
       lastSafe = end
       i = end - 1
     }

@@ -15,7 +15,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
-import { prepareBM25Tokens, type WeightedToken } from './bm25.ts'
+import { prepareBM25Tokens } from './bm25.ts'
 import { isProjectMemoryText, isStudyMemoryText } from './confirmation-policy.ts'
 import { memoryId, parseBeliefState } from './durable.ts'
 import { extractDeterministicSlotKey, extractEntityKeys } from './fsrs.ts'
@@ -67,6 +67,7 @@ function isStaleSuspectTargetKind(kind: MemoryRecord['kind']): boolean {
   return kind === 'pitfall' || kind === 'convention' || kind === 'experience'
 }
 
+/** 子代理通过 Outbox 提交至主会话待仲裁的记忆提案持久化记录。 */
 export interface SubagentProposalRecord {
   readonly proposalId: string
   readonly rootSessionId: string
@@ -80,6 +81,7 @@ export interface SubagentProposalRecord {
   readonly createdAt: string
 }
 
+/** 跨进程记忆后台巩固租约凭证，携带单调防僵尸写 fencing token。 */
 export interface ConsolidationLeaseReceipt {
   readonly scopeKey: string
   readonly fencingToken: number
@@ -227,6 +229,11 @@ function revisionHashOf(record: Pick<MemoryRecord, 'text' | 'domain' | 'kind' | 
 
 /**
  * 内存有界 2-hop 二分图 Personalized PageRank（HippoRAG 2 无损原文节点 + 轻量实体节点）。
+ * @param seedCardWeights - 初始种子记忆卡 ID 到先验权重的映射。
+ * @param cardToEntities - 记忆卡 ID 到关联实体键列表的邻接表。
+ * @param entityToCards - 实体键到关联记忆卡 ID 列表的反向邻接表。
+ * @param options - 阻尼系数、迭代轮数、最小得分阈值及卡片有效性过滤回调。
+ * @returns 达到阈值的扩散记忆卡 ID 到 PPR 得分的映射。
  */
 export function runBipartitePPR(
   seedCardWeights: ReadonlyMap<string, number>,
@@ -657,6 +664,7 @@ export interface RuntimeDbPersistenceError {
 export class MemoryRuntimeDb {
   private readonly dbPath: string
   private readonly idleCloseMs: number
+  private closed = false
   private graphCache: { cardToEntities: Map<string, string[]>; entityToCards: Map<string, string[]> } | undefined
   private lastPersistenceError: RuntimeDbPersistenceError | undefined
   private persistenceFailureCount = 0
@@ -678,12 +686,18 @@ export class MemoryRuntimeDb {
     }
   }
 
-  /** 返回最近一次 SQLite 持久化写失败诊断信息（无失败时返回 `undefined`）。 */
+  /**
+   * 返回最近一次 SQLite 持久化写失败诊断信息（无失败时返回 `undefined`）。
+   * @returns 最近一次持久化错误快照，无记录时返回 `undefined`。
+   */
   getLastPersistenceError(): RuntimeDbPersistenceError | undefined {
     return this.lastPersistenceError
   }
 
-  /** 返回本实例累计观察到的 SQLite 持久化写失败次数。 */
+  /**
+   * 返回本实例累计观察到的 SQLite 持久化写失败次数。
+   * @returns 累计持久化写失败次数。
+   */
   getPersistenceFailureCount(): number {
     return this.persistenceFailureCount
   }
@@ -693,11 +707,20 @@ export class MemoryRuntimeDb {
     this.lastPersistenceError = undefined
   }
 
+  /**
+   * 返回当前 `MemoryRuntimeDb` 实例是否已被不可逆关闭。
+   * @returns 已关闭时返回 `true`。
+   */
+  isClosed(): boolean {
+    return this.closed
+  }
+
   private withDb<T>(
     mode: 'readonly' | 'write-existing' | 'write-create',
     fn: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => T,
     operation = 'sqlite_op',
   ): T | undefined {
+    if (this.closed) return undefined
     let handle: PooledRuntimeDbHandle | undefined
     const openFailure: { hasError: boolean; error?: unknown } = { hasError: false }
     try {
@@ -716,7 +739,11 @@ export class MemoryRuntimeDb {
       if (mode !== 'readonly') {
         refreshHandleIdentity(activeHandle)
       }
-      if (runtimeDbHandlePool.get(activeHandle.key) === activeHandle) {
+      if (this.isClosed()) {
+        if (runtimeDbHandlePool.get(activeHandle.key) === activeHandle) {
+          disposePooledHandle(activeHandle, 'explicit')
+        }
+      } else if (runtimeDbHandlePool.get(activeHandle.key) === activeHandle) {
         scheduleIdleClose(activeHandle, this.idleCloseMs)
       }
       return result
@@ -731,8 +758,13 @@ export class MemoryRuntimeDb {
     }
   }
 
-  /** 执行 WAL 检查点并同步刷新池化句柄文件身份，避免本进程写入后被后续池查询误淘汰。 */
+  /**
+   * 执行 WAL 检查点并同步刷新池化句柄文件身份，避免本进程写入后被后续池查询误淘汰。
+   * @param mode - SQLite `PRAGMA wal_checkpoint` 模式，默认为 `PASSIVE`。
+   * @returns 检查点执行成功时返回 `true`。
+   */
   checkpointWal(mode: 'PASSIVE' | 'FULL' | 'RESTART' | 'TRUNCATE' = 'PASSIVE'): boolean {
+    if (this.closed) return false
     return this.withDb('write-existing', (db) => {
       db.exec(`PRAGMA wal_checkpoint(${mode})`)
       return true
@@ -743,14 +775,20 @@ export class MemoryRuntimeDb {
     allowRecovery: boolean,
     fn: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => T,
   ): T | undefined {
+    if (this.closed) return undefined
     const first = this.withDb('readonly', fn)
+    if (this.isClosed()) return undefined
     if (first !== undefined || !allowRecovery || !existsSync(this.dbPath)) return first
     // 非只读写路径遇到异常退出的脏 WAL（缺 -shm / SQLITE_READONLY_RECOVERY）时，允许以既有库读写打开触发 SQLite WAL 自动恢复。
     return this.withDb('write-existing', fn)
   }
 
-  /** 检查底层 SQLite 派生库是否缺失或处于空表冷启动态（用于删库后自动一键重建）。 */
+  /**
+   * 检查底层 SQLite 派生库是否缺失或处于空表冷启动态（用于删库后自动一键重建）。
+   * @returns 需要重建派生表索引时返回 `true`。
+   */
   needsRebuild(): boolean {
+    if (this.closed) return false
     if (!evictPooledHandleIfMissing(this.dbPath)) return true
     const count = this.withDb('readonly', (_db, prepare) => {
       const row = prepare('SELECT COUNT(*) AS cnt FROM card_tokens').get() as { cnt?: number } | undefined
@@ -764,16 +802,13 @@ export class MemoryRuntimeDb {
     this.graphCache = undefined
   }
 
-  /** 读取 SQLite 内核 `PRAGMA data_version`（只读零写盘）。 */
-  getDataVersion(): number {
-    return this.withDb('readonly', (_db, prepare) => {
-      const row = prepare('PRAGMA data_version').get() as { data_version?: number } | undefined
-      return typeof row?.data_version === 'number' ? row.data_version : 0
-    }) ?? 0
-  }
-
-  /** 区分“库未建/无值（返回 0）”与“只读打开脏 WAL 失败（返回 undefined）”的跨进程水位线读取。 */
+  /**
+   * 区分“库未建/无值（返回 0）”与“只读打开脏 WAL 失败（返回 undefined）”的跨进程水位线读取。
+   * @param allowRecovery - 只读打开脏 WAL 失败时是否允许以现有库读写模式触发自动恢复。
+   * @returns 读取到的 `commit_seq`；只读恢复受阻时返回 `undefined`。
+   */
   tryGetMetaCommitSeq(allowRecovery = false): number | undefined {
+    if (this.closed) return undefined
     if (!evictPooledHandleIfMissing(this.dbPath)) return 0
     return this.withReadOrRecover(allowRecovery, (_db, prepare) => {
       const row = prepare("SELECT value FROM meta WHERE key = 'commit_seq'").get() as { value?: string } | undefined
@@ -782,13 +817,21 @@ export class MemoryRuntimeDb {
     })
   }
 
-  /** 读取跨进程持久化的单调水位线 `meta.commit_seq`（严格只读，零磁盘写入）。 */
+  /**
+   * 读取跨进程持久化的单调水位线 `meta.commit_seq`（严格只读，零磁盘写入）。
+   * @returns 当前提交水位线序号，未初始化或读取失败时返回 `0`。
+   */
   getMetaCommitSeq(): number {
     return this.tryGetMetaCommitSeq(false) ?? 0
   }
 
-  /** 区分“库未建/空表（返回空串）”与“只读打开脏 WAL 失败（返回 undefined）”的模型别名版本指纹读取。 */
+  /**
+   * 区分“库未建/空表（返回空串）”与“只读打开脏 WAL 失败（返回 undefined）”的模型别名版本指纹读取。
+   * @param allowRecovery - 只读打开脏 WAL 失败时是否允许以现有库读写模式触发自动恢复。
+   * @returns 形如 `<updated_at>:<count>` 的版本指纹；只读受阻时返回 `undefined`。
+   */
   tryGetModelIndexRevision(allowRecovery = false): string | undefined {
+    if (this.closed) return undefined
     if (!evictPooledHandleIfMissing(this.dbPath)) return ''
     return this.withReadOrRecover(allowRecovery, (_db, prepare) => {
       const row = prepare("SELECT COALESCE(MAX(updated_at), '') || ':' || COUNT(*) AS rev FROM model_index").get() as { rev?: string } | undefined
@@ -796,15 +839,60 @@ export class MemoryRuntimeDb {
     })
   }
 
-  /** 读取 `model_index` 版本指纹（用于检测他进程异步更新双语别名后的只读同步，零写盘）。 */
+  /**
+   * 读取 `model_index` 版本指纹（用于检测他进程异步更新双语别名后的只读同步，零写盘）。
+   * @returns 当前 `model_index` 版本指纹字符串，未建库时返回空串。
+   */
   getModelIndexRevision(): string {
     return this.tryGetModelIndexRevision(false) ?? ''
   }
 
-  /** 同步单批活跃/变更卡片的预分词、二分图实体边、反链与槽位索引。 */
+  /** 增量同步内存二分图邻接表，避免单批写入/清除后整表清空重扫 `card_entity_edges`。 */
+  private applyGraphCacheDelta(cardEids: ReadonlyMap<string, readonly string[]>): void {
+    const cache = this.graphCache
+    if (cache === undefined) return
+    for (const [cardId, nextEids] of cardEids.entries()) {
+      const prevEids = cache.cardToEntities.get(cardId)
+      if (prevEids !== undefined) {
+        for (const eid of prevEids) {
+          const cards = cache.entityToCards.get(eid)
+          if (cards === undefined) continue
+          const idx = cards.indexOf(cardId)
+          if (idx >= 0) {
+            if (cards.length === 1) {
+              cache.entityToCards.delete(eid)
+            } else {
+              cards.splice(idx, 1)
+            }
+          }
+        }
+      }
+      if (nextEids.length === 0) {
+        cache.cardToEntities.delete(cardId)
+        continue
+      }
+      const dedupedEids = [...new Set(nextEids)]
+      cache.cardToEntities.set(cardId, dedupedEids)
+      for (const eid of dedupedEids) {
+        let cards = cache.entityToCards.get(eid)
+        if (cards === undefined) {
+          cards = [cardId]
+          cache.entityToCards.set(eid, cards)
+        } else if (!cards.includes(cardId)) {
+          cards.push(cardId)
+        }
+      }
+    }
+  }
+
+  /**
+   * 同步单批活跃/变更卡片的预分词、二分图实体边、反链与槽位索引。
+   * @param records - 待同步至 SQLite 派生索引表的记忆记录列表。
+   * @param commitSeq - 可选一并更新的 `meta.commit_seq` 提交水位线。
+   */
   syncRecords(records: readonly MemoryRecord[], commitSeq?: number): void {
     if (records.length === 0) return
-    this.graphCache = undefined
+    const updatedCardEids = new Map<string, string[]>()
     this.withDb('write-create', (db, prepare) => {
       try {
         db.exec('BEGIN IMMEDIATE')
@@ -834,6 +922,7 @@ export class MemoryRuntimeDb {
           if (row.status !== 'active') {
             delToken.run(row.id)
             delSlotByCard.run(row.id)
+            updatedCardEids.set(row.id, [])
             continue
           }
           const rev = revisionHashOf(row)
@@ -851,6 +940,7 @@ export class MemoryRuntimeDb {
           if (slotKey !== undefined) {
             upsertSlot.run(scopeKey, slotKey, row.id, row.serialNo ?? 0, row.lastUsedAt)
           }
+          const cardEids: string[] = []
           const entityKeys = extractEntityKeys({
             text: row.text,
             ...(row.topic === undefined ? {} : { topic: row.topic }),
@@ -860,6 +950,7 @@ export class MemoryRuntimeDb {
           })
           for (const ek of entityKeys) {
             const eid = `${scopeKey}|${ek}`
+            cardEids.push(eid)
             upsertEntity.run(eid, ek, scopeKey)
             upsertAlias.run(ek.replace(/^[a-z]+:/u, ''), eid, 'deterministic')
             upsertEdge.run(row.id, eid, ek.startsWith('slot:') || ek.startsWith('glob:') ? 1.4 : 1.0)
@@ -869,26 +960,32 @@ export class MemoryRuntimeDb {
             const clean = alias.trim().toLowerCase()
             if (clean.length < 2) continue
             const eid = `${scopeKey}|alias:${clean}`
+            cardEids.push(eid)
             upsertEntity.run(eid, `alias:${clean}`, scopeKey)
             upsertAlias.run(clean, eid, 'llm')
             upsertEdge.run(row.id, eid, 0.9)
           }
+          updatedCardEids.set(row.id, cardEids)
         }
         if (commitSeq !== undefined) {
           upsertMeta.run('commit_seq', String(commitSeq))
         }
         db.exec('COMMIT')
+        this.applyGraphCacheDelta(updatedCardEids)
       } catch (error) {
+        this.graphCache = undefined
         try { db.exec('ROLLBACK') } catch { /* ignore */ }
         this.recordPersistenceError('syncRecords', error)
       }
     }, 'syncRecords')
   }
 
-  /** 显式清除已失效/撤销卡片的全部派生边、分词、信念与槽位（不依赖 ON DELETE CASCADE）。 */
+  /**
+   * 显式清除已失效/撤销卡片的全部派生边、分词、信念与槽位（不依赖 ON DELETE CASCADE）。
+   * @param ids - 需要从派生索引表中彻底清除的记忆卡 ID 列表。
+   */
   purgeCards(ids: readonly MemoryId[]): void {
     if (ids.length === 0) return
-    this.graphCache = undefined
     this.withDb('write-existing', (db, prepare) => {
       try {
         db.exec('BEGIN IMMEDIATE')
@@ -911,7 +1008,13 @@ export class MemoryRuntimeDb {
           delBelief.run(id)
         }
         db.exec('COMMIT')
+        if (this.graphCache !== undefined) {
+          const purged = new Map<string, readonly string[]>()
+          for (const id of ids) purged.set(id, [])
+          this.applyGraphCacheDelta(purged)
+        }
       } catch (error) {
+        this.graphCache = undefined
         try { db.exec('ROLLBACK') } catch { /* ignore */ }
         this.recordPersistenceError('purgeCards', error)
       }
@@ -921,6 +1024,12 @@ export class MemoryRuntimeDb {
   /**
    * 双窗口循环震荡侦测（15 分钟 >=3 次翻转，或近 30 天内近 6 次有效变更出现 V1->V2->V1 循环）。
    * 返回 `true` 时冻结该槽位自动覆写权并转入 `drafts[]`，且绝不将已被冻结拒写的候选写入 `slot_history`。
+   * @param scopeKey - 记忆作用域字符串键。
+   * @param slotKey - 规范化后的互斥槽位键。
+   * @param text - 本次拟写入的槽位正文。
+   * @param previousText - 可选被替换前的旧槽位正文。
+   * @param nowMs - 参考时间戳（毫秒），默认取当前系统时间。
+   * @returns 触发防震荡熔断时返回 `true`。
    */
   recordSlotTransitionAndCheckOscillation(
     scopeKey: string,
@@ -1221,7 +1330,7 @@ export class MemoryRuntimeDb {
     visibleIds: ReadonlySet<string>,
     temporalFilter?: ((cardId: string) => boolean) | BipartitePprTemporalFilter,
   ): Map<string, number> {
-    if (seedCardWeights.size === 0 || visibleIds.size === 0) return new Map()
+    if (this.closed || seedCardWeights.size === 0 || visibleIds.size === 0) return new Map()
     if (this.graphCache === undefined) {
       const loaded = this.withDb('readonly', (_db, prepare) => {
         const cardToEntities = new Map<string, string[]>()
@@ -1278,7 +1387,12 @@ export class MemoryRuntimeDb {
     )
   }
 
-  /** 批量保存复合主键 `(card_id, model_fingerprint)` Float32 向量，并在同事务维护模型维度校验。 */
+  /**
+   * 批量保存复合主键 `(card_id, model_fingerprint)` Float32 向量，并在同事务维护模型维度校验。
+   * @param entries - 记忆卡 ID、内容修订号与归一化向量的批量条目。
+   * @param fingerprint - 当前嵌入模型空间指纹字符串。
+   * @returns 全部校验通过并成功提交写入时返回 `true`。
+   */
   saveVectors(entries: readonly { id: string; revision: string; vector: readonly number[] }[], fingerprint: string): boolean {
     if (entries.length === 0) return true
     const first = entries[0]
@@ -1309,7 +1423,12 @@ export class MemoryRuntimeDb {
     }, 'saveVectors') ?? false
   }
 
-  /** 批量加载指定模型指纹下匹配的向量（纯只读零写盘，兼容历史未哈希与新哈希指纹键）。 */
+  /**
+   * 批量加载指定模型指纹下匹配的向量（纯只读零写盘，兼容历史未哈希与新哈希指纹键）。
+   * @param candidates - 待检索向量的记忆卡 ID 与修订号列表。
+   * @param fingerprint - 目标嵌入模型空间指纹字符串。
+   * @returns 命中且修订与维度一致的记忆卡 ID 到向量数组的映射。
+   */
   loadVectorsBatch(
     candidates: readonly { id: string; revision: string }[],
     fingerprint: string,
@@ -1346,14 +1465,20 @@ export class MemoryRuntimeDb {
     return out
   }
 
-  /** 删除单条记忆在 `node_vectors` 中的派生向量（仅在派生库已存在时写入）。 */
+  /**
+   * 删除单条记忆在 `node_vectors` 中的派生向量（仅在派生库已存在时写入）。
+   * @param cardId - 待清理派生向量的记忆卡 ID。
+   */
   deleteVector(cardId: string): void {
     this.withDb('write-existing', (_db, prepare) => {
       prepare('DELETE FROM node_vectors WHERE card_id = ?').run(cardId)
     })
   }
 
-  /** 清空指定嵌入空间指纹下的全部派生向量（维度冲突或模型切换时调用）。 */
+  /**
+   * 清空指定嵌入空间指纹下的全部派生向量（维度冲突或模型切换时调用）。
+   * @param fingerprint - 需要清空的嵌入模型空间指纹字符串。
+   */
   resetVectorModel(fingerprint: string): void {
     const modelKey = hashString(fingerprint)
     const dimMetaKey = `vector_dim:${modelKey}`
@@ -1369,7 +1494,10 @@ export class MemoryRuntimeDb {
     })
   }
 
-  /** 写入/读取异步模型展开的语义别名、标签与摘要（DeepSeek-Only 零在线阻塞模型优先召回核心）。 */
+  /**
+   * 写入/读取异步模型展开的语义别名、标签与摘要（DeepSeek-Only 零在线阻塞模型优先召回核心）。
+   * @param entries - 待持久化的模型索引别名与标签条目列表。
+   */
   saveModelIndexEntries(entries: readonly MemoryIndexEntry[]): void {
     if (entries.length === 0) return
     this.withDb('write-create', (db, prepare) => {
@@ -1398,6 +1526,11 @@ export class MemoryRuntimeDb {
     }, 'saveModelIndexEntries')
   }
 
+  /**
+   * 读取 `model_index` 表中的模型补充摘要、别名与标签映射。
+   * @param allowRecovery - 只读打开脏 WAL 失败时是否允许以现有库读写模式触发自动恢复。
+   * @returns 记忆卡 ID 到模型索引条目的映射；只读恢复受阻时返回 `undefined`。
+   */
   tryLoadModelIndexMap(allowRecovery = false): Map<string, { summary: string; aliases: string[]; tags: string[]; enrichedBy: 'heuristic' | 'llm'; revisionHash: string }> | undefined {
     if (!evictPooledHandleIfMissing(this.dbPath)) return new Map()
     return this.withReadOrRecover(allowRecovery, (_db, prepare) => {
@@ -1423,21 +1556,20 @@ export class MemoryRuntimeDb {
     })
   }
 
+  /**
+   * 严格只读加载 `model_index` 映射，只读受阻时回退为空映射。
+   * @returns 记忆卡 ID 到模型补充别名/标签条目的映射。
+   */
   loadModelIndexMap(): Map<string, { summary: string; aliases: string[]; tags: string[]; enrichedBy: 'heuristic' | 'llm'; revisionHash: string }> {
     return this.tryLoadModelIndexMap(false)
       ?? new Map<string, { summary: string; aliases: string[]; tags: string[]; enrichedBy: 'heuristic' | 'llm'; revisionHash: string }>()
   }
 
-  /** 读取缓存的预分词结果（供 bm25.ts 加速）。 */
-  loadCachedTokens(cardId: string, revisionHash: string): WeightedToken[] | undefined {
-    return this.withDb('readonly', (_db, prepare) => {
-      const row = prepare('SELECT revision_hash, tokens_json FROM card_tokens WHERE card_id = ?').get(cardId) as { revision_hash: string; tokens_json: string } | undefined
-      if (row === undefined || row.revision_hash !== revisionHash) return undefined
-      return JSON.parse(row.tokens_json) as WeightedToken[]
-    })
-  }
-
-  /** 读取 `retrieval_stats` 派生使用统计（纯只读零写盘）。 */
+  /**
+   * 读取 `retrieval_stats` 派生使用统计（纯只读零写盘）。
+   * @param cardIds - 可选记忆卡 ID 过滤列表，省略时返回全表统计。
+   * @returns 记忆卡 ID 到检索次数、最近检索时间及效用分的映射。
+   */
   loadRetrievalStats(
     cardIds?: readonly MemoryId[],
   ): Map<MemoryId, { readonly count: number; readonly lastRetrievedAt: string; readonly utilityScore: number }> {
@@ -1487,6 +1619,9 @@ export class MemoryRuntimeDb {
   /**
    * 原子记录只读检索统计（解耦检索与 `memories.json` 整文件写锁），同时避免并发丢更新与历史计数重复叠加：
    * 插入时以 `baseUseCount + 1` 起步；冲突时按 `MAX(existing, baseUseCount) + 1` 原子自增，返回更新后统计快照。
+   * @param items - 命中的记忆卡 ID 或带基线使用次数的条目列表。
+   * @param nowIso - 本次检索时间戳（ISO 8601），默认取当前时间。
+   * @returns 更新后的记忆卡检索次数与最后检索时间映射。
    */
   recordRetrievalStats(
     items: readonly (MemoryId | { readonly id: MemoryId; readonly baseUseCount: number })[],
@@ -1529,7 +1664,12 @@ export class MemoryRuntimeDb {
     return out
   }
 
-  /** 调整单条或多条记忆在派生统计中的效用分（供 MemoHarness 反馈校准使用；不伪造最后检索时间）。 */
+  /**
+   * 调整单条或多条记忆在派生统计中的效用分（供 MemoHarness 反馈校准使用；不伪造最后检索时间）。
+   * @param cardIds - 需要调整效用分的记忆卡 ID 列表。
+   * @param delta - 效用分增量（正值奖励，负值惩罚）。
+   * @param floor - 负向惩罚允许触及的效用下限，默认 `-5.0`。
+   */
   updateRetrievalUtility(cardIds: readonly MemoryId[], delta: number, floor = -5.0): void {
     if (cardIds.length === 0 || !Number.isFinite(delta) || delta === 0) return
     const boundedFloor = Number.isFinite(floor) ? Math.max(-5.0, Math.min(0, floor)) : -5.0
@@ -1568,7 +1708,11 @@ export class MemoryRuntimeDb {
     }, 'updateRetrievalUtility')
   }
 
-  /** 读取 `belief_states` 表持久化的演化信念状态（纯只读零写盘；库或表缺失时返回空 `Map` 且不创建文件）。 */
+  /**
+   * 读取 `belief_states` 表持久化的演化信念状态（纯只读零写盘；库或表缺失时返回空 `Map` 且不创建文件）。
+   * @param cardIds - 可选记忆卡 ID 列表，省略时加载全部已持久化信念状态。
+   * @returns 记忆卡 ID 到规范化信念状态对象的映射。
+   */
   loadBeliefStates(cardIds?: readonly MemoryId[]): Map<MemoryId, MemoryBeliefState> {
     const out = new Map<MemoryId, MemoryBeliefState>()
     if (!evictPooledHandleIfMissing(this.dbPath)) return out
@@ -1610,7 +1754,13 @@ export class MemoryRuntimeDb {
     return out
   }
 
-  /** 写入或更新单条记忆的演化信念状态，返回是否成功持久落盘。 */
+  /**
+   * 写入或更新单条记忆的演化信念状态，返回是否成功持久落盘。
+   * @param cardId - 目标记忆卡 ID。
+   * @param belief - 待持久化的演化信念状态。
+   * @param updatedAt - 可选更新时间戳（ISO 8601）。
+   * @returns 写入提交成功时返回 `true`。
+   */
   upsertBeliefState(cardId: MemoryId, belief: MemoryBeliefState, updatedAt?: string): boolean {
     return this.upsertBeliefStatesBatch([{
       cardId,
@@ -1619,7 +1769,11 @@ export class MemoryRuntimeDb {
     }])
   }
 
-  /** 批量写入或更新多条记忆的演化信念状态，返回是否成功持久落盘。 */
+  /**
+   * 批量写入或更新多条记忆的演化信念状态，返回是否成功持久落盘。
+   * @param entries - 包含记忆卡 ID、信念状态及可选更新时间的批量条目。
+   * @returns 事务提交成功或列表为空时返回 `true`。
+   */
   upsertBeliefStatesBatch(
     entries: readonly { readonly cardId: MemoryId; readonly belief: MemoryBeliefState; readonly updatedAt?: string }[],
   ): boolean {
@@ -1659,7 +1813,11 @@ export class MemoryRuntimeDb {
     }, 'upsertBeliefStatesBatch') === true
   }
 
-  /** 读取 `meta` 表任意键（纯只读零写盘）。 */
+  /**
+   * 读取 `meta` 表任意键（纯只读零写盘）。
+   * @param key - 元数据表键名。
+   * @returns 对应的字符串值；键或数据库不存在时返回 `undefined`。
+   */
   getMetaValue(key: string): string | undefined {
     return this.withDb('readonly', (_db, prepare) => {
       const row = prepare('SELECT value FROM meta WHERE key = ?').get(key) as { value?: string } | undefined
@@ -1667,7 +1825,12 @@ export class MemoryRuntimeDb {
     })
   }
 
-  /** 写入 `meta` 表任意键（仅在允许落盘的非只读路径调用）。 */
+  /**
+   * 写入 `meta` 表任意键（仅在允许落盘的非只读路径调用）。
+   * @param key - 元数据表键名。
+   * @param value - 待持久化的字符串值。
+   * @returns 写入成功时返回 `true`。
+   */
   setMetaValue(key: string, value: string): boolean {
     return this.withDb('write-create', (_db, prepare) => {
       prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(key, value)
@@ -1677,6 +1840,11 @@ export class MemoryRuntimeDb {
 
   /**
    * 申请跨进程工作区/全局级后台巩固单飞租约（带单调递增 `fencing_token` 防慢 LLM 僵尸写）。
+   * @param scopeKey - 目标作用域唯一键。
+   * @param ownerId - 当前持锁实例标识。
+   * @param ttlMs - 租约有效时长（毫秒），默认 60000。
+   * @param nowMs - 参考时间戳（毫秒），默认取当前时间。
+   * @returns 获取成功时返回带 `fencingToken` 的租约凭证；被其他活跃持锁方占用时返回 `undefined`。
    */
   acquireConsolidationLease(scopeKey: string, ownerId: string, ttlMs = 60_000, nowMs = Date.now()): ConsolidationLeaseReceipt | undefined {
     return this.withDb('write-create', (db, prepare) => {
@@ -1706,7 +1874,12 @@ export class MemoryRuntimeDb {
     })
   }
 
-  /** 校验当前租约 `fencing_token` 仍有效且未被他进程抢占（提交写锁内必查，允许脏 WAL 自动恢复）。 */
+  /**
+   * 校验当前租约 `fencing_token` 仍有效且未被他进程抢占（提交写锁内必查，允许脏 WAL 自动恢复）。
+   * @param receipt - 待核验的巩固租约凭证。
+   * @param nowMs - 参考时间戳（毫秒），默认取当前时间。
+   * @returns 租约未过期且令牌与持有者均匹配时返回 `true`。
+   */
   isConsolidationLeaseValid(receipt: ConsolidationLeaseReceipt, nowMs = Date.now()): boolean {
     return this.withReadOrRecover(true, (_db, prepare) => {
       const row = prepare('SELECT fencing_token, owner_id, expires_at_ms FROM consolidation_leases WHERE scope_key = ?').get(receipt.scopeKey) as {
@@ -1721,15 +1894,23 @@ export class MemoryRuntimeDb {
     }) ?? false
   }
 
-  /** 释放已完成的巩固租约（仅释放匹配 fencing_token 的本方租约）。 */
+  /**
+   * 释放已完成的巩固租约（仅释放匹配 fencing_token 的本方租约；若库已关闭则安全跳过）。
+   * @param receipt - 待释放的巩固租约凭证。
+   */
   releaseConsolidationLease(receipt: ConsolidationLeaseReceipt): void {
+    if (this.closed) return
     this.withDb('write-existing', (_db, prepare) => {
       prepare('DELETE FROM consolidation_leases WHERE scope_key = ? AND fencing_token = ? AND owner_id = ?')
         .run(receipt.scopeKey, receipt.fencingToken, receipt.ownerId)
     })
   }
 
-  /** 子代理追加记忆提案至隔离提案箱 Outbox（严禁直写真源）；返回是否真正持久落盘。 */
+  /**
+   * 子代理追加记忆提案至隔离提案箱 Outbox（严禁直写真源）；返回是否真正持久落盘。
+   * @param record - 除状态外完整的子代理提案记录内容。
+   * @returns 成功写入 Outbox 表时返回 `true`。
+   */
   enqueueSubagentProposal(record: Omit<SubagentProposalRecord, 'status'>): boolean {
     return this.withDb('write-create', (_db, prepare) => {
       prepare(`
@@ -1751,7 +1932,11 @@ export class MemoryRuntimeDb {
     }) === true
   }
 
-  /** 列出主会话待结算的子代理提案（写路径前置读，允许脏 WAL 自动恢复）。 */
+  /**
+   * 列出主会话待结算的子代理提案（写路径前置读，允许脏 WAL 自动恢复）。
+   * @param rootSessionId - 主根会话 ID。
+   * @returns 按创建时间升序排列的 `pending` 状态子代理提案列表。
+   */
   listPendingSubagentProposals(rootSessionId: string): SubagentProposalRecord[] {
     return this.withReadOrRecover(true, (_db, prepare) => {
       const rows = prepare(
@@ -1783,37 +1968,44 @@ export class MemoryRuntimeDb {
     }) ?? []
   }
 
-  /** 标记子代理提案已结算/弃权/拒绝。 */
+  /**
+   * 标记子代理提案已结算/弃权/拒绝。
+   * @param proposalId - 子代理提案唯一 ID。
+   * @param status - 结算后的目标状态。
+   */
   markSubagentProposalStatus(proposalId: string, status: SubagentProposalRecord['status']): void {
     this.withDb('write-existing', (_db, prepare) => {
       prepare('UPDATE subagent_proposals SET status = ? WHERE proposal_id = ?').run(status, proposalId)
     })
   }
 
-  /** 返回当前实例对应的派生 SQLite 绝对文件路径。 */
+  /**
+   * 返回当前实例对应的派生 SQLite 绝对文件路径。
+   * @returns SQLite 运行时派生库文件绝对路径。
+   */
   getDbPath(): string {
     return this.dbPath
   }
 
   /** 同步关闭当前路径在进程连接池中的 SQLite 句柄并清空内存二分图缓存，确保 Windows 零残留文件锁。 */
   close(): void {
+    this.closed = true
     this.graphCache = undefined
     closeRuntimeDb(this.dbPath)
   }
 }
 
 /**
- * 创建基于 `memory-index.sqlite`（`node_vectors` Float32 BLOB）的统一派生向量缓存适配器，
- * 彻底停止新建或写入独立 `memory-vectors.sqlite`；若磁盘上已有历史 `memory-vectors.sqlite`，
- * 仅在未命中新表时只读兜底读取并在下次非只读写入时平滑迁入 `memory-index.sqlite`。
- * @param runtimeDb - 同一记忆目录的 `MemoryRuntimeDb` 实例。
- * @param legacyVectorPath - 可选旧版 `memory-vectors.sqlite` 路径，仅当已存在时只读兼容。
- * @returns 符合 {@link VectorCacheLike} 契约的向量缓存适配器。
+ * 基于 `MemoryRuntimeDb` 构建兼容只读回退旧向量库的 `VectorCacheLike` 适配器。
+ * @param runtimeDb - 承载当前向量持久化的 SQLite 运行时派生库。
+ * @param legacyVectorPath - 可选旧版独立向量库路径，用于迁移过渡期只读回退。
+ * @returns 遵循只读/写入与释放契约的向量缓存适配器实例。
  */
 export function createRuntimeVectorCache(runtimeDb: MemoryRuntimeDb, legacyVectorPath?: string): VectorCacheLike {
   let closed = false
+  const isDisposed = () => closed || runtimeDb.isClosed()
   const withLegacyReader = <T>(fn: (reader: VectorCache) => T): T | undefined => {
-    if (closed || legacyVectorPath === undefined || !existsSync(legacyVectorPath)) return undefined
+    if (isDisposed() || legacyVectorPath === undefined || !existsSync(legacyVectorPath)) return undefined
     // Open and immediately close a strictly read-only handle per legacy fallback load so Plan-mode
     // never mutates legacy SQLite files or creates -wal/-shm, and never conflicts with writers / Windows cleanup.
     const reader = new VectorCache(legacyVectorPath, { readOnly: true })
@@ -1824,7 +2016,7 @@ export function createRuntimeVectorCache(runtimeDb: MemoryRuntimeDb, legacyVecto
     }
   }
   const withLegacyWriter = (fn: (writer: VectorCache) => void): void => {
-    if (closed || legacyVectorPath === undefined || !existsSync(legacyVectorPath)) return
+    if (isDisposed() || legacyVectorPath === undefined || !existsSync(legacyVectorPath)) return
     const writer = new VectorCache(legacyVectorPath)
     try {
       fn(writer)
@@ -1834,7 +2026,7 @@ export function createRuntimeVectorCache(runtimeDb: MemoryRuntimeDb, legacyVecto
   }
   return {
     load(keys, fingerprint) {
-      if (closed || keys.length === 0) return new Map()
+      if (isDisposed() || keys.length === 0) return new Map()
       const loaded = runtimeDb.loadVectorsBatch(keys, fingerprint)
       if (loaded.size < keys.length) {
         const missed = keys.filter(item => !loaded.has(item.id))
@@ -1848,20 +2040,20 @@ export function createRuntimeVectorCache(runtimeDb: MemoryRuntimeDb, legacyVecto
       return loaded
     },
     saveEmbeddings(entries, fingerprint) {
-      if (closed) return false
+      if (isDisposed()) return false
       return runtimeDb.saveVectors(entries, fingerprint)
     },
     saveEmbedding(id, revision, fingerprint, vector) {
-      if (closed) return false
+      if (isDisposed()) return false
       return runtimeDb.saveVectors([{ id, revision, vector }], fingerprint)
     },
     deleteEmbedding(id) {
-      if (closed) return
+      if (isDisposed()) return
       runtimeDb.deleteVector(id)
       withLegacyWriter((writer) => { writer.deleteEmbedding(id) })
     },
     resetModel(fingerprint) {
-      if (closed) return
+      if (isDisposed()) return
       runtimeDb.resetVectorModel(fingerprint)
       withLegacyWriter((writer) => { writer.resetModel(fingerprint) })
     },

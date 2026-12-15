@@ -48,7 +48,7 @@ export class DesktopQuitConfirmation {
    * @returns true to quit now, false when the user cancelled.
    */
   confirm(): Promise<boolean> {
-    if (this.disposed) return Promise.resolve(false)
+    if (this.isDisposed()) return Promise.resolve(false)
     if (this.pending !== undefined) {
       this.options.focus()
       return this.pending
@@ -72,7 +72,7 @@ export class DesktopQuitConfirmation {
       console.warn('desktop quit: task inspection unavailable', error)
       return 'unknown' as const
     }))
-    if (this.disposed) return false
+    if (this.isDisposed()) return false
     if (prompt === undefined) return true
     const { messages } = this.options.locale()
     const windows = (this.options.platform ?? process.platform) === 'win32'
@@ -89,8 +89,12 @@ export class DesktopQuitConfirmation {
       cancelId: 1,
       noLink: true,
     })
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- A bypassing quit can dispose while the box is open.
-    if (this.disposed) return false
+    // A bypassing quit can dispose while the box is open.
+    if (this.isDisposed()) return false
     return result.response === 0
+  }
+
+  private isDisposed(): boolean {
+    return this.disposed
   }
 }

@@ -54,6 +54,11 @@ export interface CausalRollbackPlan {
   readonly restoreSourceRecords: readonly MemoryRecord[]
 }
 
+/**
+ * 将记忆作用域序列化为唯一字符串键。
+ * @param scope - 记忆作用域对象。
+ * @returns 形如 `global`、`workspace:<id>` 或 `session:<id>` 的作用域键。
+ */
 export function scopeKeyOf(scope: MemoryScope): string {
   if (scope.kind === 'global') return 'global'
   if (scope.kind === 'workspace') return `workspace:${scope.workspaceId}`
@@ -63,6 +68,10 @@ export function scopeKeyOf(scope: MemoryScope): string {
 /**
  * 计算审批影响闭包哈希（SHA-256 前 24 位），绑定完整传递影响范围（text、scope、replaces、merge、derivedFrom、affectedIds），
  * 防止审批后被传递副作用“洗白”（Approval Laundering, 2026）。
+ * @param proposal - 待审批或待提交的记忆变更提案片段。
+ * @param scope - 目标写入作用域。
+ * @param affectedIds - 受替换、合并或派生影响的关联记录 ID 列表。
+ * @returns 24 位十六进制影响闭包哈希。
  */
 export function computeEffectClosureHash(
   proposal: Pick<MemoryProposal, 'category' | 'text' | 'replaces' | 'merge' | 'derivedFrom' | 'domain' | 'kind' | 'slotKey'>,
@@ -84,7 +93,11 @@ export function computeEffectClosureHash(
   return createHash('sha256').update(payload, 'utf8').digest('hex').slice(0, 24)
 }
 
-/** 读取权威跨进程水位线；文件不存在时返回 commitSeq = 0。 */
+/**
+ * 读取权威跨进程水位线；文件不存在时返回 commitSeq = 0。
+ * @param directory - 记忆存储目录路径。
+ * @returns 解析到的提交头信息；目录不可读时返回 `undefined`。
+ */
 export async function readCommitHead(directory: string): Promise<MemoryCommitHead | undefined> {
   try {
     const raw = await readFile(join(directory, 'commit-head.json'), 'utf8')
@@ -118,7 +131,13 @@ async function needsLeadingNewline(filePath: string): Promise<boolean> {
   }
 }
 
-/** 原子推进跨进程水位线并按月分片追加不可变操作日志条目。 */
+/**
+ * 原子推进跨进程水位线并按月分片追加不可变操作日志条目。
+ * @param directory - 记忆存储目录路径。
+ * @param entry - 待追加的不可变操作日志条目。
+ * @param instanceId - 执行本次提交的实例标识。
+ * @returns 推进后的最新提交水位线头信息。
+ */
 export async function appendMemoryOpAndHead(
   directory: string,
   entry: MemoryOpEntry,
@@ -141,7 +160,12 @@ export async function appendMemoryOpAndHead(
   return head
 }
 
-/** 读取指定 commitSeq 之后的增量操作记录（兼容旧单文件与按月分片文件，供跨进程对账与回溯）。 */
+/**
+ * 读取指定 commitSeq 之后的增量操作记录（兼容旧单文件与按月分片文件，供跨进程对账与回溯）。
+ * @param directory - 记忆存储目录路径。
+ * @param afterCommitSeq - 起始提交序号阈值（仅返回严格大于该序号的条目）。
+ * @returns 按提交顺序排列的增量操作日志数组。
+ */
 export async function readMemoryOpsSince(directory: string, afterCommitSeq: number): Promise<MemoryOpEntry[]> {
   try {
     const safeAfter = Number.isFinite(afterCommitSeq) ? afterCommitSeq : 0
@@ -181,6 +205,9 @@ export async function readMemoryOpsSince(directory: string, afterCommitSeq: numb
  * 给定 Day 42 的出错事务 `targetTxId`（或目标记录 ID），仅从该版本出发沿 `replaces/historyFrom/derivedFrom`
  * 前向追踪受污染后代，绝不退回 `factId` 根误杀 Day 10 从 `R_day3` 合法派生的良性子记忆；
  * 且对同时依赖独立有效父节点的派生子项标 `needs_reverify` 而非销毁。
+ * @param records - 当前记忆账本中的所有记录（含历史记录）。
+ * @param targetTxIdOrRecordId - 待回滚的事务 ID 或记录 ID。
+ * @returns 计算出的前向因果回滚计划；未命中目标记录或事务时返回 `undefined`。
  */
 export function computeVersionCausalClosure(
   records: readonly MemoryRecord[],

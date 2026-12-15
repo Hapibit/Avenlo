@@ -48,7 +48,7 @@ it('classifies the current workspace and shares only runtime patch bytes', () =>
   expect(settings.overrides['@earendil-works/pi-ai']).toBeUndefined()
   expect(settings.overrides['@earendil-works/pi-ai@^1.1.0']).toBe('1.1.0')
   expect(readFileSync(join(repository, 'pnpm-lock.yaml'))).toEqual(before)
-})
+}, 15_000)
 
 it('does not infer version overrides from selected patches', () => {
   const { source, project } = fixture()

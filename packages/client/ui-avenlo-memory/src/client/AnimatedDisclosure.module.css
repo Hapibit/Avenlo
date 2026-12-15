@@ -48,7 +48,7 @@
   height: 14px;
   color: currentcolor;
   transform: rotate(-90deg);
-  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 240ms cubic-bezier(0.34, 1.4, 0.64, 1);
 }
 
 .root[data-open="true"] > .trigger .chevron {
@@ -71,14 +71,14 @@
   display: grid;
   grid-template-rows: 0fr;
   visibility: hidden;
-  transition: grid-template-rows 240ms cubic-bezier(0.22, 1, 0.36, 1),
-    visibility 0s linear 240ms;
+  transition: grid-template-rows 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0s linear 260ms;
 }
 
 .body[data-open="true"] {
   grid-template-rows: 1fr;
   visibility: visible;
-  transition: grid-template-rows 240ms cubic-bezier(0.22, 1, 0.36, 1),
+  transition: grid-template-rows 260ms cubic-bezier(0.22, 1, 0.36, 1),
     visibility 0s linear 0s;
 }
 
@@ -86,9 +86,9 @@
   min-height: 0;
   overflow: hidden;
   opacity: 0;
-  transform: translateY(-4px);
-  transition: opacity 180ms ease,
-    transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  transform: translateY(-6px);
+  transition: opacity 190ms ease,
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .body[data-open="true"] > .inner {

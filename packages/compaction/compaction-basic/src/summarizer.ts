@@ -1227,6 +1227,7 @@ function spanHasPriorCheckpoint(messages: readonly Message[]): boolean {
  * (ignoring static system prompts and allowing memory/companion read tools).
  * @param messages - Shadowed conversation messages (including optional system prompt).
  * @param foldMode - `'deep'` for full checkpoint consolidation (default) or `'granular'` for single completed subtask folding.
+ * @param focusInstruction - Optional user compaction focus directive preserved with highest priority.
  * @returns Compaction instruction string appended as the final user turn.
  */
 export function selectCompactionInstruction(

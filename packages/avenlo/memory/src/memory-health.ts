@@ -167,10 +167,11 @@ function formatPreviewText(text: string, maxChars = MAX_PREVIEW_CHARS): string {
   return `${cleaned.slice(0, maxChars - 1)}…`
 }
 
+const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+
 function truncateUtf8Bytes(text: string, maxBytes: number): string {
   if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
-  const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
-  const graphemes = Array.from(segmenter.segment(text), seg => seg.segment)
+  const graphemes = Array.from(GRAPHEME_SEGMENTER.segment(text), seg => seg.segment)
   let lo = 0
   let hi = graphemes.length
   let best = 0

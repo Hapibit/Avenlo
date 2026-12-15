@@ -15,7 +15,7 @@ import {
 } from './parsers.ts'
 import type { detectKnowledgeFormat, DocumentSliceRequest, parseDocumentBytes, readDocumentSlice } from './parsers.ts'
 import type {
-  CommittedKnowledgeSnapshot, publishKnowledgeSnapshot, readCommittedSnapshot, SqliteKnowledgeHit,
+  CommittedKnowledgeSnapshot, readCommittedSnapshot, SqliteKnowledgeHit,
 } from './codfish/index.ts'
 import { QueryEmbeddingCache } from './embedding-cache.ts'
 import { isKnowledgeVector } from './local-embedding.ts'
@@ -68,7 +68,15 @@ export interface WorkspaceKnowledgeBackend {
     expectedWorkspaceHash?: string,
     signal?: AbortSignal,
   ) => Promise<ReturnType<typeof readCommittedSnapshot>>
-  readonly publishKnowledgeSnapshot: typeof publishKnowledgeSnapshot
+  readonly publishKnowledgeSnapshot: (
+    indexPath: string,
+    document: KnowledgeIndexDocument,
+    changedPaths: readonly string[],
+    embeddings: ReadonlyMap<string, readonly (readonly number[])[]>,
+    beforeCommit: () => Promise<void>,
+    expectedGeneration?: number | null,
+    authorizedVectorReusePaths?: readonly string[],
+  ) => Promise<void>
   readonly pathsMissingEmbeddings?: (
     indexPath: string, workspaceHash: string, generation: number, modelKey: string,
   ) => readonly string[]
@@ -170,6 +178,92 @@ function hasIgnoredDirectorySegment(relativePath: string): boolean {
 
 function indexedWithoutText(file: Pick<KnowledgeFileEntry, 'format' | 'status' | 'chunks'> | undefined): boolean {
   return file !== undefined && file.format !== 'pdf' && file.status === 'indexed' && file.chunks.length === 0
+}
+
+function contentReuseKey(format: KnowledgeFileFormat, relativePath: string, sha256: string): string {
+  const isMarkdown = format === 'text' && /\.(?:md|markdown|mdx)$/iu.test(relativePath)
+  return `${format}\0${isMarkdown ? 'md' : 'plain'}\0${sha256}`
+}
+
+function canReusePdfDonor(
+  donor: KnowledgeFileEntry,
+  pdfOcr: KnowledgePdfOcr | undefined,
+  retryFailedOcr: boolean,
+): boolean {
+  if (donor.format !== 'pdf') return true
+  const hasBlankPages = donor.status === 'ocr_required'
+    || donor.blankPages !== undefined
+    || donor.ocrPages !== undefined
+  if (!hasBlankPages || pdfOcr === undefined) return true
+  if (donor.ocrKey !== pdfOcr.key) return false
+  if (retryFailedOcr && (donor.blankPages !== undefined || donor.diagnostic === OCR_REFRESH_INCOMPLETE)) {
+    return false
+  }
+  return true
+}
+
+function resolveReadFromIndexedEntry(
+  entry: KnowledgeFileEntry,
+  slice: DocumentSliceRequest,
+  chunkTargetChars: number,
+): {
+  readonly format: KnowledgeFileFormat
+  readonly page?: number
+  readonly ocr?: true
+  readonly sheet?: string
+  readonly startLine?: number
+  readonly endLine?: number
+  readonly content: string
+} | undefined {
+  if (entry.status !== 'indexed' || entry.chunks.length === 0) return undefined
+  if (entry.format === 'pdf' || entry.format === 'pptx') {
+    if (slice.startLine !== undefined || slice.endLine !== undefined || slice.sheet !== undefined) {
+      return undefined
+    }
+    const targetPage = slice.page ?? 1
+    if (!Number.isSafeInteger(targetPage) || targetPage < 1) return undefined
+    if (entry.blankPages?.includes(targetPage)) return undefined
+    const pageChunks = entry.chunks.filter(chunk => chunk.page === targetPage)
+    const only = pageChunks.length === 1 ? pageChunks[0] : undefined
+    if (only === undefined || only.text.trim().length === 0) return undefined
+    if (entry.format === 'pdf' && only.text.length > chunkTargetChars) return undefined
+    const isOcr = entry.ocrPages?.some(page => page.page === targetPage) === true
+    return {
+      format: entry.format,
+      page: targetPage,
+      ...(isOcr ? { ocr: true as const } : {}),
+      content: only.text,
+    }
+  }
+  if (entry.format === 'docx' || entry.format === 'xlsx' || entry.format === 'csv' || entry.format === 'tsv') {
+    if (slice.page !== undefined || slice.startLine === undefined || slice.endLine === undefined) {
+      return undefined
+    }
+    if (slice.sheet !== undefined && entry.format !== 'xlsx') return undefined
+    const targetStart = slice.startLine
+    const targetEnd = slice.endLine
+    const overlapping = entry.chunks.filter((chunk) => {
+      if (entry.format === 'xlsx' && slice.sheet !== undefined && chunk.section !== slice.sheet) return false
+      if (chunk.startLine === undefined || chunk.endLine === undefined) return false
+      return chunk.startLine <= targetEnd && chunk.endLine >= targetStart
+    })
+    const only = overlapping.length === 1 ? overlapping[0] : undefined
+    if (only === undefined || only.startLine !== targetStart || only.endLine !== targetEnd) {
+      return undefined
+    }
+    if (entry.format === 'xlsx' && slice.sheet === undefined) {
+      const sheetNames = new Set(entry.chunks.map(chunk => chunk.section).filter(Boolean))
+      if (sheetNames.size > 1) return undefined
+    }
+    return {
+      format: entry.format,
+      ...(slice.sheet !== undefined ? { sheet: slice.sheet } : {}),
+      startLine: targetStart,
+      endLine: targetEnd,
+      content: only.text,
+    }
+  }
+  return undefined
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -404,7 +498,27 @@ interface DiscoveredFile {
 
 interface WalkOutcome {
   readonly files: DiscoveredFile[]
+  readonly dirs: { readonly path: string; readonly mtimeMs: number }[]
   readonly oversizedSizes: Record<string, number>
+}
+
+interface AutoSyncCleanSnapshot {
+  readonly generation: number
+  readonly embeddingModel: string | undefined
+  readonly pdfOcrKey: string | undefined
+  readonly indexDev: bigint
+  readonly indexIno: bigint
+  readonly indexSize: bigint
+  readonly indexMtimeNs: bigint
+  readonly indexCtimeNs: bigint
+  readonly dirs: readonly { readonly path: string; readonly mtimeMs: number }[]
+  readonly files: readonly {
+    readonly path: string
+    readonly size: number
+    readonly mtimeMs: number
+    readonly ctimeMs: number
+  }[]
+  readonly oversizedCount: number
 }
 
 /** Options for {@link WorkspaceKnowledgeStore.sync}. */
@@ -469,6 +583,7 @@ export class WorkspaceKnowledgeStore {
   private readonly maxIndexedFiles: number
   private readonly queryEmbeddingCache = new QueryEmbeddingCache()
   private lastQueryEmbeddingModelKey: string | undefined
+  private autoSyncCleanSnapshot: AutoSyncCleanSnapshot | undefined
 
   /**
    * @param workspaceRoot - Canonicalized absolute path of the workspace directory.
@@ -653,6 +768,7 @@ export class WorkspaceKnowledgeStore {
 
   private async backupCorruptIndex(indexPath: string): Promise<void> {
     this.cachedIndex = null
+    await this.backend.closeIndex?.(indexPath)
     this.corruptBackupSeq += 1
     const suffix = this.corruptBackupSeq === 1
       ? String(Date.now())
@@ -676,18 +792,25 @@ export class WorkspaceKnowledgeStore {
   private async walkDirectory(
     dirAbsolutePath: string,
     signal?: AbortSignal,
-    budgetState: { count: number; oversizedSizes: Record<string, number> } = { count: 0, oversizedSizes: {} },
+    budgetState: {
+      count: number
+      oversizedSizes: Record<string, number>
+      dirs: { readonly path: string; readonly mtimeMs: number }[]
+    } = { count: 0, oversizedSizes: {}, dirs: [] },
   ): Promise<WalkOutcome> {
     signal?.throwIfAborted()
+    let dirStats: Stats
     let entries: Dirent[]
     try {
+      dirStats = await stat(dirAbsolutePath)
       entries = await readdir(dirAbsolutePath, { withFileTypes: true })
     } catch (error) {
       if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
-        return { files: [], oversizedSizes: budgetState.oversizedSizes }
+        return { files: [], dirs: budgetState.dirs, oversizedSizes: budgetState.oversizedSizes }
       }
       throw error
     }
+    budgetState.dirs.push({ path: dirAbsolutePath, mtimeMs: dirStats.mtimeMs })
 
     entries.sort((a, b) => a.name.localeCompare(b.name))
     const found: DiscoveredFile[] = []
@@ -727,7 +850,7 @@ export class WorkspaceKnowledgeStore {
       }
     }
 
-    return { files: found, oversizedSizes: budgetState.oversizedSizes }
+    return { files: found, dirs: budgetState.dirs, oversizedSizes: budgetState.oversizedSizes }
   }
 
   private async buildUpdatedEntry(
@@ -735,6 +858,7 @@ export class WorkspaceKnowledgeStore {
     previous: KnowledgeFileEntry | undefined,
     retryFailedOcr: boolean,
     signal?: AbortSignal,
+    contentDonors?: Map<string, KnowledgeFileEntry>,
   ): Promise<{ readonly entry: KnowledgeFileEntry; readonly disposition: 'added' | 'updated' | 'unchanged' }> {
     signal?.throwIfAborted()
     await assertRealpathInsideWorkspace(this.workspaceRoot, discovered.absolutePath)
@@ -777,6 +901,37 @@ export class WorkspaceKnowledgeStore {
           ctimeMs: liveStat.ctimeMs,
         },
         disposition: 'unchanged',
+      }
+    }
+
+    const detectedFormat = this.backend.detectKnowledgeFormat(discovered.relativePath)
+    if (!sameSource && detectedFormat !== undefined && contentDonors !== undefined) {
+      const donorKey = contentReuseKey(detectedFormat, discovered.relativePath, digest)
+      const donor = contentDonors.get(donorKey)
+      if (
+        donor !== undefined
+        && donor.status === 'indexed'
+        && !indexedWithoutText(donor)
+        && canReusePdfDonor(donor, pdfOcr, retryFailedOcr)
+      ) {
+        const reused: KnowledgeFileEntry = {
+          relativePath: discovered.relativePath,
+          format: donor.format,
+          size: liveStat.size,
+          mtimeMs: liveStat.mtimeMs,
+          ctimeMs: liveStat.ctimeMs,
+          sha256: digest,
+          status: donor.status,
+          ...(donor.diagnostic === undefined ? {} : { diagnostic: donor.diagnostic }),
+          ...(donor.blankPages === undefined ? {} : { blankPages: donor.blankPages }),
+          ...(donor.ocrKey === undefined ? {} : { ocrKey: donor.ocrKey }),
+          ...(donor.ocrPages === undefined ? {} : { ocrPages: donor.ocrPages }),
+          chunks: donor.chunks,
+        }
+        return {
+          entry: reused,
+          disposition: previous === undefined ? 'added' : 'updated',
+        }
       }
     }
 
@@ -988,6 +1143,7 @@ export class WorkspaceKnowledgeStore {
   private async runSync(options: KnowledgeSyncOptions = {}): Promise<KnowledgeSyncSummary> {
     const { paths, signal, validateWorkspace, retryFailedOcr = true } = options
     signal?.throwIfAborted()
+    this.autoSyncCleanSnapshot = undefined
 
     // Validate path confinement up front before acquiring the mutation queue or file lock.
     const resolvedTargets: { readonly absolutePath: string; readonly relativePath: string }[] = []
@@ -1038,10 +1194,24 @@ export class WorkspaceKnowledgeStore {
             ? previous.skippedLargeFiles ?? 0
             : previous.oversizedFiles.legacyCount ?? 0
 
+          const contentDonors = new Map<string, KnowledgeFileEntry>()
+          for (const prevEntry of Object.values(previous.files)) {
+            if (prevEntry.status === 'indexed' && !indexedWithoutText(prevEntry)) {
+              contentDonors.set(contentReuseKey(prevEntry.format, prevEntry.relativePath, prevEntry.sha256), prevEntry)
+            }
+          }
+          const registerDonor = (entry: KnowledgeFileEntry): void => {
+            if (entry.status === 'indexed' && !indexedWithoutText(entry)) {
+              contentDonors.set(contentReuseKey(entry.format, entry.relativePath, entry.sha256), entry)
+            }
+          }
+
           let nextFiles: Record<string, KnowledgeFileEntry>
+          let fullWalkOutcome: WalkOutcome | undefined
 
           if (resolvedTargets.length === 0 || healedFromCorrupt) {
             const walkOutcome = await this.walkDirectory(this.workspaceRoot, signal)
+            fullWalkOutcome = walkOutcome
             oversizedSizes = walkOutcome.oversizedSizes
             legacyOversizedCount = 0
             nextFiles = {}
@@ -1049,8 +1219,9 @@ export class WorkspaceKnowledgeStore {
             for (const item of walkOutcome.files) {
               seen.add(item.relativePath)
               const prevEntry = previous.files[item.relativePath]
-              const outcome = await this.buildUpdatedEntry(item, prevEntry, retryFailedOcr, signal)
+              const outcome = await this.buildUpdatedEntry(item, prevEntry, retryFailedOcr, signal, contentDonors)
               nextFiles[item.relativePath] = outcome.entry
+              registerDonor(outcome.entry)
               if (outcome.disposition === 'added') added.push(item.relativePath)
               else if (outcome.disposition === 'updated') updated.push(item.relativePath)
               else unchangedCount += 1
@@ -1110,8 +1281,9 @@ export class WorkspaceKnowledgeStore {
                     continue
                   }
                   const prevEntry = previous.files[item.relativePath]
-                  const outcome = await this.buildUpdatedEntry(item, prevEntry, retryFailedOcr, signal)
+                  const outcome = await this.buildUpdatedEntry(item, prevEntry, retryFailedOcr, signal, contentDonors)
                   nextFiles[item.relativePath] = outcome.entry
+                  registerDonor(outcome.entry)
                   if (outcome.disposition === 'added') added.push(item.relativePath)
                   else if (outcome.disposition === 'updated') updated.push(item.relativePath)
                   else unchangedCount += 1
@@ -1143,8 +1315,10 @@ export class WorkspaceKnowledgeStore {
                   prevEntry,
                   retryFailedOcr,
                   signal,
+                  contentDonors,
                 )
                 nextFiles[relPath] = outcome.entry
+                registerDonor(outcome.entry)
                 if (outcome.disposition === 'added') added.push(relPath)
                 else if (outcome.disposition === 'updated') updated.push(relPath)
                 else unchangedCount += 1
@@ -1164,6 +1338,14 @@ export class WorkspaceKnowledgeStore {
           const embeddingModelChanged = previous.embeddingModel !== embedding?.modelKey
           const contentChanged = added.length > 0 || updated.length > 0 || removed.length > 0 || oversizedChanged || embeddingModelChanged
           if (options.touch === false && hasCommittedIndex && !contentChanged && !healedFromCorrupt && previous.lastSyncedAt !== null) {
+            if (resolvedTargets.length === 0 && fullWalkOutcome !== undefined && previousGeneration !== null) {
+              await this.captureAutoSyncCleanSnapshot(
+                previousGeneration,
+                embedding?.modelKey,
+                fullWalkOutcome,
+                Object.keys(oversizedSizes).length,
+              )
+            }
             const diagnostics = collectDiagnostics(previous.files)
             return {
               workspaceRoot: this.workspaceRoot,
@@ -1215,17 +1397,63 @@ export class WorkspaceKnowledgeStore {
             || resolvedTargets.some(({ relativePath }) =>
               path === relativePath || path.startsWith(`${relativePath}/`),
             ))
+          const verifiedSqliteDonorChunks = new Map<string, number>()
+          if (previousGeneration !== null && !embeddingModelChanged && embedding !== undefined) {
+            const missingSet = new Set(missingPaths)
+            for (const prevEntry of Object.values(previous.files)) {
+              if (
+                prevEntry.status === 'indexed'
+                && prevEntry.chunks.length > 0
+                && !missingSet.has(prevEntry.relativePath)
+              ) {
+                verifiedSqliteDonorChunks.set(prevEntry.sha256, prevEntry.chunks.length)
+              }
+            }
+          }
           await validateWorkspace?.()
-          const { vectors: embeddings, bailianEmbeddingFailed } = await this.buildEmbeddings(
-            nextFiles, [...new Set([...changedPaths, ...retryPaths])], embedding, signal, validateWorkspace,
+          const { vectors: embeddings, authorizedVectorReusePaths, bailianEmbeddingFailed } = await this.buildEmbeddings(
+            nextFiles,
+            [...new Set([...changedPaths, ...retryPaths])],
+            embedding,
+            verifiedSqliteDonorChunks,
+            signal,
+            validateWorkspace,
           )
           await validateWorkspace?.()
           signal?.throwIfAborted()
-          const publishedPaths = [...new Set([...changedPaths, ...embeddings.keys()])]
-          await this.backend.publishKnowledgeSnapshot(this.sqliteIndexPath, nextDoc, publishedPaths, embeddings, async () => {
-            await validateWorkspace?.()
-            signal?.throwIfAborted()
-          }, previousGeneration)
+          const publishedPaths = [...new Set([...changedPaths, ...embeddings.keys(), ...authorizedVectorReusePaths])]
+          await this.backend.publishKnowledgeSnapshot(
+            this.sqliteIndexPath,
+            nextDoc,
+            publishedPaths,
+            embeddings,
+            async () => {
+              await validateWorkspace?.()
+              signal?.throwIfAborted()
+            },
+            previousGeneration,
+            authorizedVectorReusePaths,
+          )
+          const nextGeneration = (previousGeneration ?? 0) + 1
+          const committedStat = await stat(this.sqliteIndexPath, { bigint: true }).catch(() => undefined)
+          if (committedStat !== undefined) {
+            this.cachedIndex = {
+              doc: nextDoc,
+              snapshot: { generation: nextGeneration, document: '' },
+              file: committedStat,
+            }
+            if (resolvedTargets.length === 0 && fullWalkOutcome !== undefined && !healedFromCorrupt) {
+              await this.captureAutoSyncCleanSnapshot(
+                nextGeneration,
+                embedding?.modelKey,
+                fullWalkOutcome,
+                Object.keys(oversizedSizes).length,
+                committedStat,
+              )
+            }
+          } else {
+            this.cachedIndex = null
+          }
 
           const diagnostics = collectDiagnostics(nextFiles)
           for (const notify of this.statusListeners) notify()
@@ -1255,17 +1483,37 @@ export class WorkspaceKnowledgeStore {
     files: Readonly<Record<string, KnowledgeFileEntry>>,
     changedPaths: readonly string[],
     embedding: KnowledgeEmbeddingProvider | undefined,
+    verifiedSqliteDonorChunks: ReadonlyMap<string, number>,
     signal?: AbortSignal,
     validateWorkspace?: () => Promise<void>,
-  ): Promise<{ readonly vectors: ReadonlyMap<string, readonly (readonly number[])[]>; readonly bailianEmbeddingFailed?: true }> {
+  ): Promise<{
+    readonly vectors: ReadonlyMap<string, readonly (readonly number[])[]>
+    readonly authorizedVectorReusePaths: readonly string[]
+    readonly bailianEmbeddingFailed?: true
+  }> {
     const vectors = new Map<string, readonly (readonly number[])[]>()
-    if (embedding === undefined) return { vectors }
+    const authorizedVectorReusePaths: string[] = []
+    if (embedding === undefined) return { vectors, authorizedVectorReusePaths }
     const cloud = embedding.documentScope === 'knowledge-directory'
+    const batchVectorsByKey = new Map<string, readonly (readonly number[])[]>()
     try {
       for (const path of changedPaths) {
         const file = files[path]
         if (file?.status !== 'indexed') continue
         if (cloud && (!isKnowledgeOriginal(path) || !await this.isCurrentKnowledgeOriginal(path, file.sha256, signal))) continue
+        const key = contentReuseKey(file.format, path, file.sha256)
+        const cachedBatch = batchVectorsByKey.get(key)
+        if (cachedBatch !== undefined) {
+          vectors.set(path, cachedBatch)
+          continue
+        }
+        if (
+          file.chunks.length > 0
+          && verifiedSqliteDonorChunks.get(file.sha256) === file.chunks.length
+        ) {
+          authorizedVectorReusePaths.push(path)
+          continue
+        }
         const collected: (readonly number[])[] = []
         for (let index = 0; index < file.chunks.length; index += EMBEDDING_BATCH) {
           if (cloud) {
@@ -1279,13 +1527,14 @@ export class WorkspaceKnowledgeStore {
           collected.push(...batch)
         }
         vectors.set(path, collected)
+        batchVectorsByKey.set(key, collected)
       }
     } catch {
       signal?.throwIfAborted()
       // A failed file stays searchable by keywords and can be retried later.
-      return { vectors, ...(cloud ? { bailianEmbeddingFailed: true } : {}) }
+      return { vectors, authorizedVectorReusePaths, ...(cloud ? { bailianEmbeddingFailed: true } : {}) }
     }
-    return { vectors }
+    return { vectors, authorizedVectorReusePaths }
   }
 
   private async isCurrentKnowledgeOriginal(path: string, sha256: string, signal?: AbortSignal): Promise<boolean> {
@@ -1298,6 +1547,99 @@ export class WorkspaceKnowledgeStore {
       signal?.throwIfAborted()
       return false
     }
+  }
+
+  private async captureAutoSyncCleanSnapshot(
+    generation: number,
+    embeddingModel: string | undefined,
+    walkOutcome: WalkOutcome,
+    oversizedCount: number,
+    precomputedIndexStat?: BigIntStats,
+  ): Promise<void> {
+    if (oversizedCount > 0) {
+      this.autoSyncCleanSnapshot = undefined
+      return
+    }
+    const indexStat = precomputedIndexStat ?? await stat(this.sqliteIndexPath, { bigint: true }).catch(() => undefined)
+    if (indexStat === undefined) {
+      this.autoSyncCleanSnapshot = undefined
+      return
+    }
+    this.autoSyncCleanSnapshot = {
+      generation,
+      embeddingModel,
+      pdfOcrKey: this.currentPdfOcr()?.key,
+      indexDev: indexStat.dev,
+      indexIno: indexStat.ino,
+      indexSize: indexStat.size,
+      indexMtimeNs: indexStat.mtimeNs,
+      indexCtimeNs: indexStat.ctimeNs,
+      dirs: walkOutcome.dirs,
+      files: walkOutcome.files.map(item => ({
+        path: item.absolutePath,
+        size: item.stats.size,
+        mtimeMs: item.stats.mtimeMs,
+        ctimeMs: item.stats.ctimeMs,
+      })),
+      oversizedCount,
+    }
+  }
+
+  private async tryFastCleanAutoSync(
+    signal?: AbortSignal,
+    validateWorkspace?: () => Promise<void>,
+  ): Promise<CachedIndexState | null> {
+    const snap = this.autoSyncCleanSnapshot
+    const cached = this.cachedIndex
+    if (
+      snap === undefined
+      || cached === null
+      || this.autoSyncFlight !== null
+      || cached.snapshot === undefined
+      || cached.snapshot.generation !== snap.generation
+      || cached.doc.lastSyncedAt === null
+      || snap.embeddingModel !== this.currentEmbedding()?.modelKey
+      || snap.pdfOcrKey !== this.currentPdfOcr()?.key
+    ) {
+      return null
+    }
+    await validateWorkspace?.()
+    signal?.throwIfAborted()
+    const indexStat = await stat(this.sqliteIndexPath, { bigint: true }).catch(() => undefined)
+    if (
+      indexStat === undefined
+      || indexStat.dev !== snap.indexDev
+      || indexStat.ino !== snap.indexIno
+      || indexStat.size !== snap.indexSize
+      || indexStat.mtimeNs !== snap.indexMtimeNs
+      || indexStat.ctimeNs !== snap.indexCtimeNs
+    ) {
+      this.autoSyncCleanSnapshot = undefined
+      return null
+    }
+    try {
+      const dirChecks = await Promise.all(snap.dirs.map(async (dir) => {
+        const st = await stat(dir.path)
+        return st.isDirectory() && st.mtimeMs === dir.mtimeMs
+      }))
+      if (dirChecks.some(ok => !ok)) {
+        this.autoSyncCleanSnapshot = undefined
+        return null
+      }
+      const fileChecks = await Promise.all(snap.files.map(async (file) => {
+        const st = await stat(file.path)
+        return st.isFile() && st.size === file.size && st.mtimeMs === file.mtimeMs && st.ctimeMs === file.ctimeMs
+      }))
+      if (fileChecks.some(ok => !ok)) {
+        this.autoSyncCleanSnapshot = undefined
+        return null
+      }
+    } catch {
+      signal?.throwIfAborted()
+      this.autoSyncCleanSnapshot = undefined
+      return null
+    }
+    return cached
   }
 
   private ensureSingleFlightAutoSync(signal?: AbortSignal, validateWorkspace?: () => Promise<void>): Promise<KnowledgeSyncSummary> {
@@ -1354,17 +1696,22 @@ export class WorkspaceKnowledgeStore {
     let autoSynced = false
     let bailianEmbeddingFailed = false
     if (options.autoSync !== false) {
-      let hadCommittedIndex = false
-      try {
-        const before = await this.loadIndexState(signal)
-        hadCommittedIndex = before?.snapshot !== undefined && before.doc.lastSyncedAt !== null
-      } catch (error) {
-        if (!(error instanceof CorruptIndexError)) throw error
+      const cleanCached = await this.tryFastCleanAutoSync(signal, options.validateWorkspace)
+      if (cleanCached !== null) {
+        indexState = cleanCached
+      } else {
+        let hadCommittedIndex = false
+        try {
+          const before = this.cachedIndex ?? await this.loadIndexState(signal)
+          hadCommittedIndex = before?.snapshot !== undefined && before.doc.lastSyncedAt !== null
+        } catch (error) {
+          if (!(error instanceof CorruptIndexError)) throw error
+        }
+        const sync = await this.ensureSingleFlightAutoSync(signal, options.validateWorkspace)
+        bailianEmbeddingFailed = sync.bailianEmbeddingFailed === true
+        indexState = this.cachedIndex ?? await this.loadIndexState(signal)
+        autoSynced = !hadCommittedIndex
       }
-      const sync = await this.ensureSingleFlightAutoSync(signal, options.validateWorkspace)
-      bailianEmbeddingFailed = sync.bailianEmbeddingFailed === true
-      indexState = await this.loadIndexState(signal)
-      autoSynced = !hadCommittedIndex
     } else {
       try {
         indexState = await this.loadIndexState(signal)
@@ -1550,7 +1897,10 @@ export class WorkspaceKnowledgeStore {
     }
 
     const cachedOcrPages = stale ? undefined : indexedEntry?.ocrPages
-    const extracted = await this.backend.readDocumentSlice(confined.relativePath, bytes, slice, signal, cachedOcrPages)
+    const extracted = (!stale && indexedEntry !== undefined
+      ? resolveReadFromIndexedEntry(indexedEntry, slice, this.chunkTargetChars)
+      : undefined)
+      ?? await this.backend.readDocumentSlice(confined.relativePath, bytes, slice, signal, cachedOcrPages)
     return {
       path: confined.relativePath,
       format: extracted.format,

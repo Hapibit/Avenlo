@@ -980,6 +980,15 @@ const SERVICE_ROLES: ServiceRole[] = [
     note: 'Optional Host capability seam for read-only desktop window/screen inspection and Tier 2 input execution; defaults to the built-in local inspector when unmounted.',
   },
   {
+    key: 'avenloObservationExtensions',
+    pkg: 'avenlo-observation',
+    title: 'Avenlo observation extension registry',
+    mode: 'seam',
+    implementations: [],
+    consumers: ['avenlo-observation'],
+    note: 'Host capability registry for plugging OCR, browser lane, vision grounder, L1 connector, platform adapter, and desktop skill store providers.',
+  },
+  {
     key: 'avenloObservationUi',
     pkg: 'avenlo-observation',
     title: 'Avenlo observation UI remote',

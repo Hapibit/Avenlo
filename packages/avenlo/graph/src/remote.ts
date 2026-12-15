@@ -9,7 +9,7 @@ import type { FileAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-query'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
-import { isSafeRelativeSourcePath, parseGraphJson } from './graph-file.ts'
+import { isSafeRelativeSourcePath, prepareGraphObjectWrite } from './graph-file.ts'
 import {
   GRAPH_ATTACHMENT_EXTENSION_PATTERN,
   GRAPH_TYPES,
@@ -31,6 +31,7 @@ import {
   readValidatedWorkspaceGraph,
   resolveCanonicalInside,
   writeValidatedWorkspaceGraph,
+  type GraphReadCache,
 } from './tools.ts'
 
 declare module '@deepseek-ai/cordis' {
@@ -47,10 +48,53 @@ declare module '@deepseek-ai/cordis' {
 const MAX_LIST_DEPTH = 6
 const MAX_LIST_GRAPHS = 200
 const MAX_CHILD_GRAPH_BYTES = 2 * 1024 * 1024
+const MAX_SUMMARY_CACHE_ENTRIES = 512
+const MAX_READ_CACHE_ENTRIES = 128
+const GRAPH_SCAN_CONCURRENCY = 12
 const SKIP_SCAN_DIRS = new Set(['.git', 'node_modules', 'dist', '.next', '.vite', 'lib', 'coverage'])
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return []
+  const results = new Array<R>(items.length)
+  let nextIndex = 0
+  const limit = Math.max(1, Math.min(concurrency, items.length))
+  const runWorker = async () => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex
+      nextIndex += 1
+      const item = items[idx]
+      if (item === undefined) continue
+      results[idx] = await worker(item, idx)
+    }
+  }
+  await Promise.all(Array.from({ length: limit }, () => runWorker()))
+  return results
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function parseValidatedMutableGraph(rawText: string): Record<string, unknown> {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawText)
+  } catch (error) {
+    throw new Error(`图文件不是合法 JSON：${error instanceof Error ? error.message : String(error)}`)
+  }
+  prepareGraphObjectWrite(parsed, { fillMissingCoordinates: false, originalText: rawText })
+  if (!isPlainObject(parsed)) throw new Error('图文件顶层必须是对象。')
+  return parsed
+}
+
+function serializeValidatedGraphText(parsed: Record<string, unknown>): string {
+  const text = `${JSON.stringify(parsed, null, 2)}\n`
+  prepareGraphObjectWrite(parsed, { fillMissingCoordinates: false, originalText: text })
+  return text
 }
 
 async function withSortedFileLocks<T>(
@@ -155,6 +199,71 @@ const editMarker = /\[\[avenlo-graph-edit:([a-f0-9-]{36})\]\]/gu
 /** 用户图工作台与逻辑模型之间的选区及文件同步通道；不写 Session、不读其他插件状态。 */
 export class GraphUiRemote extends TypertRemoteService {
   private readonly editTickets = new WeakMap<Agent['session'], Map<string, EditTicket>>()
+  private readonly summaryCache = new Map<string, {
+    readonly mtimeMs: number
+    readonly ctimeMs: number
+    readonly size: number
+    readonly summary: Omit<GraphSummaryItem, 'filePath' | 'updatedAt'>
+  }>()
+  private readonly readPayloadCache = new Map<string, {
+    readonly mtimeMs: number
+    readonly ctimeMs: number
+    readonly size: number
+    readonly text: string
+    readonly sha256: string
+  }>()
+  private summaryCacheHits = 0
+  private summaryCacheMisses = 0
+  private readCacheHits = 0
+  private readCacheMisses = 0
+
+  /**
+   * Return read-only `(mtimeMs, size)` cache hit/miss diagnostics for unit tests.
+   * @returns Summary and read payload cache hit/miss counters.
+   */
+  getReadCacheStats(): {
+    readonly summaryHits: number
+    readonly summaryMisses: number
+    readonly readHits: number
+    readonly readMisses: number
+  } {
+    return {
+      summaryHits: this.summaryCacheHits,
+      summaryMisses: this.summaryCacheMisses,
+      readHits: this.readCacheHits,
+      readMisses: this.readCacheMisses,
+    }
+  }
+
+  private invalidateCachedPath(targetAbs: string): void {
+    this.summaryCache.delete(targetAbs)
+    this.readPayloadCache.delete(targetAbs)
+  }
+
+  private createReadCacheAdapter(): GraphReadCache {
+    return {
+      get: (target, mtimeMs, ctimeMs, size) => {
+        const hit = this.readPayloadCache.get(target)
+        if (hit !== undefined && hit.mtimeMs === mtimeMs && hit.ctimeMs === ctimeMs && hit.size === size) {
+          this.readCacheHits += 1
+          this.readPayloadCache.delete(target)
+          this.readPayloadCache.set(target, hit)
+          return { text: hit.text, sha256: hit.sha256 }
+        }
+        this.readCacheMisses += 1
+        return undefined
+      },
+      set: (target, mtimeMs, ctimeMs, size, text, sha256) => {
+        if (this.readPayloadCache.has(target)) this.readPayloadCache.delete(target)
+        while (this.readPayloadCache.size >= MAX_READ_CACHE_ENTRIES) {
+          const oldest = this.readPayloadCache.keys().next().value
+          if (oldest === undefined) break
+          this.readPayloadCache.delete(oldest)
+        }
+        this.readPayloadCache.set(target, { mtimeMs, ctimeMs, size, text, sha256 })
+      },
+    }
+  }
   /**
    * @param ctx - 原 Host fiber。
    * @param registry - 同一 Host 持有的会话级选区域。
@@ -270,6 +379,7 @@ export class GraphUiRemote extends TypertRemoteService {
         }
       },
       signal: combined,
+      cache: this.createReadCacheAdapter(),
     })
   }
 
@@ -431,33 +541,45 @@ export class GraphUiRemote extends TypertRemoteService {
     const directory = cwdOfAgent(rootAgent)
     const canonicalRoot = (await captureGraphWorkspace(directory)).directory
     const discovered: string[] = []
-    const queue: Array<{ readonly abs: string; readonly rel: string; readonly depth: number }> = [
+    let level: Array<{ readonly abs: string; readonly rel: string; readonly depth: number }> = [
       { abs: canonicalRoot, rel: '', depth: 0 },
     ]
-    while (queue.length > 0 && discovered.length < MAX_LIST_GRAPHS) {
+    while (level.length > 0 && discovered.length < MAX_LIST_GRAPHS) {
       combined.throwIfAborted()
-      const current = queue.shift()
-      if (current === undefined) break
-      const entries = await readdir(current.abs, { withFileTypes: true }).catch(() => undefined)
-      if (entries === undefined) continue
-      entries.sort((a, b) => a.name.localeCompare(b.name))
-      for (const entry of entries) {
+      const listed = await mapWithConcurrency(level, GRAPH_SCAN_CONCURRENCY, async current => ({
+        current,
+        entries: await readdir(current.abs, { withFileTypes: true }).catch(() => undefined),
+      }))
+      const nextLevel: Array<{ readonly abs: string; readonly rel: string; readonly depth: number }> = []
+      for (const { current, entries } of listed) {
         if (discovered.length >= MAX_LIST_GRAPHS) break
-        const full = join(current.abs, entry.name)
-        const stats = await lstat(full).catch(() => undefined)
-        if (stats === undefined) continue
-        if (stats.isSymbolicLink()) continue
-        const relPath = current.rel === '' ? entry.name : `${current.rel}/${entry.name}`
-        if (stats.isDirectory()) {
-          if (current.depth < MAX_LIST_DEPTH && !SKIP_SCAN_DIRS.has(entry.name)) {
-            queue.push({ abs: full, rel: relPath, depth: current.depth + 1 })
+        if (entries === undefined) continue
+        entries.sort((a, b) => a.name.localeCompare(b.name))
+        for (const entry of entries) {
+          if (discovered.length >= MAX_LIST_GRAPHS) break
+          if (entry.isSymbolicLink()) continue
+          const full = join(current.abs, entry.name)
+          let isDir = entry.isDirectory()
+          let isFile = entry.isFile()
+          if (!isDir && !isFile) {
+            const stats = await lstat(full).catch(() => undefined)
+            if (stats === undefined || stats.isSymbolicLink()) continue
+            isDir = stats.isDirectory()
+            isFile = stats.isFile()
           }
-          continue
-        }
-        if (stats.isFile() && /\.graph\.json$/iu.test(entry.name)) {
-          discovered.push(relPath)
+          const relPath = current.rel === '' ? entry.name : `${current.rel}/${entry.name}`
+          if (isDir) {
+            if (current.depth < MAX_LIST_DEPTH && !SKIP_SCAN_DIRS.has(entry.name)) {
+              nextLevel.push({ abs: full, rel: relPath, depth: current.depth + 1 })
+            }
+            continue
+          }
+          if (isFile && /\.graph\.json$/iu.test(entry.name)) {
+            discovered.push(relPath)
+          }
         }
       }
+      level = nextLevel
     }
     discovered.sort((a, b) => a.localeCompare(b))
     return discovered
@@ -477,58 +599,93 @@ export class GraphUiRemote extends TypertRemoteService {
     const scope = await captureGraphWorkspace(directory)
     const paths = await this.listGraphs(sessionId, combined)
     const allowedTypes: ReadonlySet<string> = new Set(GRAPH_TYPES)
-    const summaries: GraphSummaryItem[] = []
-    for (const relPath of paths) {
-      combined.throwIfAborted()
-      const targetAbs = await resolveCanonicalInside(scope.directory, relPath).catch(() => undefined)
-      if (targetAbs === undefined) continue
-      const stats = await lstat(targetAbs).catch(() => undefined)
-      if (stats === undefined || stats.isSymbolicLink() || !stats.isFile()) continue
-      const updatedAt = Number.isFinite(stats.mtimeMs) ? Math.round(stats.mtimeMs) : 0
-      if (stats.size > MAX_CHILD_GRAPH_BYTES) {
-        summaries.push({ filePath: relPath, nodeCount: 0, edgeCount: 0, updatedAt })
-        continue
-      }
-      const rawText = await readFile(targetAbs, { encoding: 'utf8', signal: combined }).catch(() => undefined)
-      if (rawText === undefined) {
-        summaries.push({ filePath: relPath, nodeCount: 0, edgeCount: 0, updatedAt })
-        continue
-      }
-      try {
-        const parsed: unknown = JSON.parse(rawText)
-        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          summaries.push({ filePath: relPath, nodeCount: 0, edgeCount: 0, updatedAt })
-          continue
+    const rawSummaries = await mapWithConcurrency(
+      paths,
+      GRAPH_SCAN_CONCURRENCY,
+      async (relPath): Promise<GraphSummaryItem | undefined> => {
+        combined.throwIfAborted()
+        const targetAbs = await resolveCanonicalInside(scope.directory, relPath).catch(() => undefined)
+        if (targetAbs === undefined) return undefined
+        const stats = await lstat(targetAbs).catch(() => undefined)
+        if (stats === undefined || stats.isSymbolicLink() || !stats.isFile()) return undefined
+        const mtimeMs = Number.isFinite(stats.mtimeMs) ? stats.mtimeMs : 0
+        const ctimeMs = Number.isFinite(stats.ctimeMs) ? stats.ctimeMs : 0
+        const updatedAt = Math.round(mtimeMs)
+        const cached = this.summaryCache.get(targetAbs)
+        if (
+          cached !== undefined
+          && cached.mtimeMs === mtimeMs
+          && cached.ctimeMs === ctimeMs
+          && cached.size === stats.size
+        ) {
+          this.summaryCacheHits += 1
+          this.summaryCache.delete(targetAbs)
+          this.summaryCache.set(targetAbs, cached)
+          return {
+            filePath: relPath,
+            ...cached.summary,
+            updatedAt,
+          }
         }
-        const record = parsed as Record<string, unknown>
-        const rawName = typeof record.name === 'string' ? record.name.trim() : ''
-        const graphType = typeof record.graphType === 'string' && allowedTypes.has(record.graphType)
-          ? (record.graphType as GraphType)
-          : undefined
-        const rawParentGraph = typeof record.parentGraph === 'string' ? record.parentGraph.trim() : ''
-        const parentGraph = rawParentGraph !== ''
-          && isSafeRelativeSourcePath(rawParentGraph)
-          && /\.graph\.json$|\.json$/iu.test(rawParentGraph)
-          ? rawParentGraph
-          : undefined
-        const rawParentNodeId = typeof record.parentNodeId === 'string' ? record.parentNodeId.trim() : ''
-        const parentNodeId = rawParentNodeId !== '' && rawParentNodeId.length <= 200 ? rawParentNodeId : undefined
-        const nodeCount = Array.isArray(record.nodes) ? record.nodes.length : 0
-        const edgeCount = Array.isArray(record.edges) ? record.edges.length : 0
-        summaries.push({
-          filePath: relPath,
-          ...(rawName !== '' ? { name: rawName } : {}),
-          ...(graphType !== undefined ? { graphType } : {}),
-          ...(parentGraph !== undefined ? { parentGraph } : {}),
-          ...(parentNodeId !== undefined ? { parentNodeId } : {}),
-          nodeCount,
-          edgeCount,
-          updatedAt,
+        this.summaryCacheMisses += 1
+        if (stats.size > MAX_CHILD_GRAPH_BYTES) {
+          return { filePath: relPath, nodeCount: 0, edgeCount: 0, updatedAt }
+        }
+        const rawText = await readFile(targetAbs, { encoding: 'utf8', signal: combined }).catch(() => undefined)
+        if (rawText === undefined) {
+          return { filePath: relPath, nodeCount: 0, edgeCount: 0, updatedAt }
+        }
+        let summaryBody: Omit<GraphSummaryItem, 'filePath' | 'updatedAt'> = { nodeCount: 0, edgeCount: 0 }
+        try {
+          const parsed: unknown = JSON.parse(rawText)
+          if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            const record = parsed as Record<string, unknown>
+            const rawName = typeof record.name === 'string' ? record.name.trim() : ''
+            const graphType = typeof record.graphType === 'string' && allowedTypes.has(record.graphType)
+              ? (record.graphType as GraphType)
+              : undefined
+            const rawParentGraph = typeof record.parentGraph === 'string' ? record.parentGraph.trim() : ''
+            const parentGraph = rawParentGraph !== ''
+              && isSafeRelativeSourcePath(rawParentGraph)
+              && /\.graph\.json$|\.json$/iu.test(rawParentGraph)
+              ? rawParentGraph
+              : undefined
+            const rawParentNodeId = typeof record.parentNodeId === 'string' ? record.parentNodeId.trim() : ''
+            const parentNodeId = rawParentNodeId !== '' && rawParentNodeId.length <= 200 ? rawParentNodeId : undefined
+            const nodeCount = Array.isArray(record.nodes) ? record.nodes.length : 0
+            const edgeCount = Array.isArray(record.edges) ? record.edges.length : 0
+            summaryBody = {
+              ...(rawName !== '' ? { name: rawName } : {}),
+              ...(graphType !== undefined ? { graphType } : {}),
+              ...(parentGraph !== undefined ? { parentGraph } : {}),
+              ...(parentNodeId !== undefined ? { parentNodeId } : {}),
+              nodeCount,
+              edgeCount,
+            }
+          }
+        } catch {
+          summaryBody = { nodeCount: 0, edgeCount: 0 }
+        }
+        if (this.summaryCache.has(targetAbs)) this.summaryCache.delete(targetAbs)
+        while (this.summaryCache.size >= MAX_SUMMARY_CACHE_ENTRIES) {
+          const oldest = this.summaryCache.keys().next().value
+          if (oldest === undefined) break
+          this.summaryCache.delete(oldest)
+        }
+        this.summaryCache.set(targetAbs, {
+          mtimeMs,
+          ctimeMs,
+          size: stats.size,
+          summary: summaryBody,
         })
-      } catch {
-        summaries.push({ filePath: relPath, nodeCount: 0, edgeCount: 0, updatedAt })
-      }
-    }
+        return {
+          filePath: relPath,
+          ...summaryBody,
+          updatedAt,
+        }
+      },
+    )
+    const summaries = rawSummaries.filter((item): item is GraphSummaryItem => item !== undefined)
     summaries.sort((a, b) => b.updatedAt - a.updatedAt || a.filePath.localeCompare(b.filePath))
     return summaries
   }
@@ -593,9 +750,8 @@ export class GraphUiRemote extends TypertRemoteService {
         }
         const parentRawText = parentBytes.toString('utf8')
         const childRawText = childBytes.toString('utf8')
-        parseGraphJson(parentRawText)
-        parseGraphJson(childRawText)
-        const parsedParent = JSON.parse(parentRawText) as Record<string, unknown>
+        const parsedParent = parseValidatedMutableGraph(parentRawText)
+        const parsedChild = parseValidatedMutableGraph(childRawText)
         const nodes = Array.isArray(parsedParent.nodes) ? (parsedParent.nodes as Array<Record<string, unknown>>) : []
         const targetNode = nodes.find(node => node.id === nodeId)
         if (targetNode === undefined) return undefined
@@ -604,7 +760,6 @@ export class GraphUiRemote extends TypertRemoteService {
 
         const parentSha = hashBytes(parentBytes)
         const oldChildSha = hashBytes(childBytes)
-        const parsedChild = JSON.parse(childRawText) as Record<string, unknown>
         if (parsedChild.parentGraph === parentRel && parsedChild.parentNodeId === nodeId) {
           return {
             parent: { filePath: parentRel, text: parentRawText, sha256: parentSha, workspaceId: scope.id },
@@ -613,12 +768,12 @@ export class GraphUiRemote extends TypertRemoteService {
         }
         parsedChild.parentGraph = parentRel
         parsedChild.parentNodeId = nodeId
-        const nextChildText = `${JSON.stringify(parsedChild, null, 2)}\n`
+        const nextChildText = serializeValidatedGraphText(parsedChild)
         if (Buffer.byteLength(nextChildText, 'utf8') > MAX_CHILD_GRAPH_BYTES) {
           throw new Error(`图文件 JSON 超过 2MB，拒绝写入：${probedExisting.childAbs}`)
         }
-        parseGraphJson(nextChildText)
         await writeFileAtomic(probedExisting.childAbs, nextChildText, { mode: 0o644 })
+        this.invalidateCachedPath(probedExisting.childAbs)
         const nextChildSha = hashBytes(Buffer.from(nextChildText, 'utf8'))
         this.advanceEditTicketHash(rootAgent.session, probedExisting.childRel, oldChildSha, nextChildSha)
         this.recordLinkedWrite(rootAgent.session, parentRel, probedExisting.childRel, nextChildSha, oldChildSha)
@@ -676,18 +831,16 @@ export class GraphUiRemote extends TypertRemoteService {
       }
       const oldParentHash = hashBytes(parentBytes)
       const parentRawText = parentBytes.toString('utf8')
-      parseGraphJson(parentRawText)
-      const parsedParent = JSON.parse(parentRawText) as Record<string, unknown>
+      const parsedParent = parseValidatedMutableGraph(parentRawText)
       const nodes = Array.isArray(parsedParent.nodes) ? (parsedParent.nodes as Array<Record<string, unknown>>) : []
       const targetNode = nodes.find(node => node.id === nodeId)
       if (targetNode === undefined) throw new Error(`graph: 父图中不存在节点 "${nodeId}"。`)
 
       targetNode.childGraph = normalizedChildRel
-      const nextParentText = `${JSON.stringify(parsedParent, null, 2)}\n`
+      const nextParentText = serializeValidatedGraphText(parsedParent)
       if (Buffer.byteLength(nextParentText, 'utf8') > MAX_CHILD_GRAPH_BYTES) {
         throw new Error(`图文件 JSON 超过 2MB，拒绝写入：${parentAbs}`)
       }
-      parseGraphJson(nextParentText)
       const childDoc = {
         format: 'avenlo-graph',
         version: 1,
@@ -697,11 +850,12 @@ export class GraphUiRemote extends TypertRemoteService {
         nodes: [],
         edges: [],
       }
-      const childText = `${JSON.stringify(childDoc, null, 2)}\n`
-      parseGraphJson(childText)
+      const childText = serializeValidatedGraphText(childDoc)
 
       await writeFileAtomic(childAbs, childText, { mode: 0o644 })
       await writeFileAtomic(parentAbs, nextParentText, { mode: 0o644 })
+      this.invalidateCachedPath(childAbs)
+      this.invalidateCachedPath(parentAbs)
 
       const parentSha = hashBytes(Buffer.from(nextParentText, 'utf8'))
       const childSha = hashBytes(Buffer.from(childText, 'utf8'))
@@ -898,6 +1052,11 @@ export class GraphUiRemote extends TypertRemoteService {
     if (expectedHash !== undefined) {
       this.advanceEditTicketHash(rootAgent.session, written.filePath, expectedHash, written.sha256)
     }
+    const scope = await captureGraphWorkspace(cwdOfAgent(rootAgent)).catch(() => undefined)
+    if (scope !== undefined) {
+      const targetAbs = await resolveCanonicalInside(scope.directory, written.filePath).catch(() => undefined)
+      if (targetAbs !== undefined) this.invalidateCachedPath(targetAbs)
+    }
     return written
   }
 
@@ -947,36 +1106,44 @@ export class GraphUiRemote extends TypertRemoteService {
     const linkedTargets: Array<{ readonly abs: string; readonly rel: string }> = []
     if (currentAbs !== targetAbs) {
       const candidates = await this.listGraphs(sessionId, combined)
-      for (const candidateRel of candidates) {
-        if (candidateRel === currentRel || candidateRel === targetRel) continue
-        const candidateAbs = await resolveCanonicalInside(scope.directory, candidateRel).catch(() => undefined)
-        if (candidateAbs === undefined || candidateAbs === currentAbs || candidateAbs === targetAbs) continue
-        const candidateStat = await lstat(candidateAbs).catch(() => undefined)
-        if (
-          candidateStat === undefined
-          || candidateStat.isSymbolicLink()
-          || !candidateStat.isFile()
-          || candidateStat.size > MAX_CHILD_GRAPH_BYTES
-        ) {
-          continue
-        }
-        const candidateRaw = await readFile(candidateAbs, { encoding: 'utf8', signal: combined }).catch(() => undefined)
-        if (candidateRaw === undefined) continue
-        try {
-          const parsedCandidate: unknown = JSON.parse(candidateRaw)
-          if (!isPlainObject(parsedCandidate)) continue
-          const referencesAsChild = typeof parsedCandidate.parentGraph === 'string'
-            && parsedCandidate.parentGraph.trim() === currentRel
-          const referencesAsParent = Array.isArray(parsedCandidate.nodes)
-            && parsedCandidate.nodes.some(
-              node => isPlainObject(node) && typeof node.childGraph === 'string' && node.childGraph.trim() === currentRel,
-            )
-          if (referencesAsChild || referencesAsParent) {
-            linkedTargets.push({ abs: candidateAbs, rel: candidateRel })
+      const discoveredLinks = await mapWithConcurrency(
+        candidates,
+        GRAPH_SCAN_CONCURRENCY,
+        async (candidateRel): Promise<{ readonly abs: string; readonly rel: string } | undefined> => {
+          if (candidateRel === currentRel || candidateRel === targetRel) return undefined
+          const candidateAbs = await resolveCanonicalInside(scope.directory, candidateRel).catch(() => undefined)
+          if (candidateAbs === undefined || candidateAbs === currentAbs || candidateAbs === targetAbs) return undefined
+          const candidateStat = await lstat(candidateAbs).catch(() => undefined)
+          if (
+            candidateStat === undefined
+            || candidateStat.isSymbolicLink()
+            || !candidateStat.isFile()
+            || candidateStat.size > MAX_CHILD_GRAPH_BYTES
+          ) {
+            return undefined
           }
-        } catch {
-          // Unparseable unrelated files are ignored during link discovery.
-        }
+          const candidateRaw = await readFile(candidateAbs, { encoding: 'utf8', signal: combined }).catch(() => undefined)
+          if (candidateRaw === undefined) return undefined
+          try {
+            const parsedCandidate: unknown = JSON.parse(candidateRaw)
+            if (!isPlainObject(parsedCandidate)) return undefined
+            const referencesAsChild = typeof parsedCandidate.parentGraph === 'string'
+              && parsedCandidate.parentGraph.trim() === currentRel
+            const referencesAsParent = Array.isArray(parsedCandidate.nodes)
+              && parsedCandidate.nodes.some(
+                node => isPlainObject(node) && typeof node.childGraph === 'string' && node.childGraph.trim() === currentRel,
+              )
+            if (referencesAsChild || referencesAsParent) {
+              return { abs: candidateAbs, rel: candidateRel }
+            }
+          } catch {
+            // Unparseable unrelated files are ignored during link discovery.
+          }
+          return undefined
+        },
+      )
+      for (const item of discoveredLinks) {
+        if (item !== undefined) linkedTargets.push(item)
       }
     }
 
@@ -1018,15 +1185,13 @@ export class GraphUiRemote extends TypertRemoteService {
       }
 
       const rawText = sourceBytes.toString('utf8')
-      parseGraphJson(rawText)
-      const parsed = JSON.parse(rawText) as Record<string, unknown>
+      const parsed = parseValidatedMutableGraph(rawText)
       parsed.name = trimmedName
-      const nextText = `${JSON.stringify(parsed, null, 2)}\n`
+      const nextText = serializeValidatedGraphText(parsed)
       const nextBytes = Buffer.from(nextText, 'utf8')
       if (nextBytes.byteLength > MAX_CHILD_GRAPH_BYTES) {
         throw new Error(`图文件 JSON 超过 2MB，拒绝写入：${targetRel}`)
       }
-      parseGraphJson(nextText)
       const nextSha = hashBytes(nextBytes)
 
       if (targetAbs !== currentAbs) {
@@ -1043,6 +1208,8 @@ export class GraphUiRemote extends TypertRemoteService {
         }
         await writeFileAtomic(targetAbs, nextText, { mode: 0o644 })
         await unlink(currentAbs)
+        this.invalidateCachedPath(currentAbs)
+        this.invalidateCachedPath(targetAbs)
 
         for (const linked of linkedTargets) {
           if ((await resolveCanonicalInside(scope.directory, linked.rel).catch(() => undefined)) !== linked.abs) {
@@ -1062,8 +1229,7 @@ export class GraphUiRemote extends TypertRemoteService {
           const oldLinkedSha = hashBytes(linkedBytes)
           const linkedRaw = linkedBytes.toString('utf8')
           try {
-            parseGraphJson(linkedRaw)
-            const linkedDoc = JSON.parse(linkedRaw) as Record<string, unknown>
+            const linkedDoc = parseValidatedMutableGraph(linkedRaw)
             let changed = false
             if (typeof linkedDoc.parentGraph === 'string' && linkedDoc.parentGraph.trim() === currentRel) {
               linkedDoc.parentGraph = targetRel
@@ -1078,10 +1244,10 @@ export class GraphUiRemote extends TypertRemoteService {
               }
             }
             if (!changed) continue
-            const nextLinkedText = `${JSON.stringify(linkedDoc, null, 2)}\n`
+            const nextLinkedText = serializeValidatedGraphText(linkedDoc)
             if (Buffer.byteLength(nextLinkedText, 'utf8') > MAX_CHILD_GRAPH_BYTES) continue
-            parseGraphJson(nextLinkedText)
             await writeFileAtomic(linked.abs, nextLinkedText, { mode: 0o644 })
+            this.invalidateCachedPath(linked.abs)
             const nextLinkedSha = hashBytes(Buffer.from(nextLinkedText, 'utf8'))
             this.advanceEditTicketHash(rootAgent.session, linked.rel, oldLinkedSha, nextLinkedSha)
           } catch {
@@ -1090,6 +1256,7 @@ export class GraphUiRemote extends TypertRemoteService {
         }
       } else {
         await writeFileAtomic(currentAbs, nextText, { mode: 0o644 })
+        this.invalidateCachedPath(currentAbs)
       }
 
       this.rebindEditTicket(rootAgent.session, currentRel, oldHash, targetRel, nextSha)

@@ -345,7 +345,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 'avenlo/tool-deferral': { deferredTools: number; activeTools?: number }
 ```
 
-来源：[`packages/avenlo/explain/src/tool-deferral.ts:32`](../packages/avenlo/explain/src/tool-deferral.ts)
+来源：[`packages/avenlo/explain/src/tool-deferral.ts:33`](../packages/avenlo/explain/src/tool-deferral.ts)
 
 ### `command/*`
 
@@ -5924,7 +5924,7 @@ SHA-256: `20a57544bbf204dacd1ae6beb2ab29444365c3c869f2afdf489dcdcbc3d9c8c5`
 
 SHA-256: `ca4d782271911e4ac737853223220b4429b902a75b7daeeed3b8dadde47d9355`
 
-来源：[`packages/avenlo/explain/src/tool-deferral.ts:32`](../packages/avenlo/explain/src/tool-deferral.ts)
+来源：[`packages/avenlo/explain/src/tool-deferral.ts:33`](../packages/avenlo/explain/src/tool-deferral.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -6581,7 +6581,7 @@ SHA-256: `0a30c3be336cdd4f8f34e66543a3d46d611c43986edd9b3ce6cbb9b721d3b5d3`
 
 SHA-256: `db732b2b4aa62e212459ea3d47a92c39c98627ee1254a7b936433fc1d10e7183`
 
-来源：[`packages/avenlo/companion/src/generation.ts:364`](../packages/avenlo/companion/src/generation.ts)
+来源：[`packages/avenlo/companion/src/generation.ts:365`](../packages/avenlo/companion/src/generation.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|

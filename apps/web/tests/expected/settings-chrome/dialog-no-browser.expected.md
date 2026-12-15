@@ -3,11 +3,15 @@
     - text: Settings
     - button "General"
     - button "Models"
-    - button "Built-in plugins"
     - button "Agent presets"
+    - button "Voice call"
+    - button "Pet"
+    - button "Computer Control"
+    - button "Knowledge Base"
+    - button "Long-term memory retrieval"
   - button "Open configuration file"
-  - button "Close"
-  - text: Permission Choose the default permission mode for new sessions
+  - button "Close settings": Close
+  - text: Permission mode Choose the default permission mode for new sessions
   - button "Workspace Write"
   - text: Language
   - button "English"
@@ -15,10 +19,10 @@
   - button "Light"
   - button "Dark"
   - button "System" [pressed]
-  - text: Font size Only affects conversation content 14
-  - button "Increase font size"
+  - text: Font size Only affects conversation content
   - button "Decrease font size"
-  - text: px
+  - text: 14 px
+  - button "Increase font size"
   - button "More font settings"
   - text: Work details Choose how much detail to show for tool calls
   - button "Detailed"
@@ -33,6 +37,4 @@
   - button "Queue"
   - text: Performance & usage Choose how much performance and usage information to show
   - button "Detailed"
-  - text: Upload Session Log when using the official model API Help improve DeepSeek models and products.
-  - switch "Upload Session Log when using the official model API"
   - text: "Current version: {{version}}"

@@ -247,6 +247,18 @@ export function registerCompanionTools(
         filler: { type: 'boolean', description: '是否使用语气词；省略保留当前值。' },
         self_mock: { type: 'boolean', description: '是否使用自嘲表达；省略保留当前值。' },
         custom_style: { type: 'string', description: '用户选择的额外表达风格。' },
+        user_addresses: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              name: { type: 'string', required: true, description: '用户希望被叫的称呼（1–32 UTF-8 字节）。' },
+              scene: { type: 'string', enum: ['default', 'casual', 'focus', 'late_night', 'hype'], description: '可选适用场景（default 日常 / casual 闲聊 / focus 专注 / late_night 深夜 / hype 开心）。' },
+            },
+          },
+          description: '用户自定的搭子称呼池（最多 8 个）；传空数组清除自定义称呼。',
+        },
       }, output,
       async execute(args, exec) {
         const signal = control(exec.agent, exec.signal)
@@ -262,6 +274,12 @@ export function registerCompanionTools(
           ...args.filler === undefined ? {} : { filler: args.filler },
           ...args.self_mock === undefined ? {} : { selfMock: args.self_mock },
           ...args.custom_style === undefined ? {} : { custom: args.custom_style },
+          ...args.user_addresses === undefined
+            ? {}
+            : {
+              userAddresses: args.user_addresses.map(item =>
+                item.scene === undefined ? { name: item.name } : { name: item.name, scene: item.scene }),
+            },
         }
         const decision = await host.updatePersona({
           ...args.name === undefined ? {} : { name: args.name },

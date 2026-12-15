@@ -10,7 +10,6 @@ import {
   ExplainStateSnapshotStore,
   extractExplainErrorReason,
   extractTeachingStyleFromEventDetail,
-  isExplainImeComposing,
   isExplainTeachingStyle,
   resolveCompanionPillKey,
   resolveQuickBreakdownPromptKey,
@@ -105,7 +104,7 @@ describe('explain-card-runtime pure helpers and message router', () => {
     }, 'Unknown')).toBe('Unknown')
   })
 
-  it('resolves companion pill keys, breakdown prompt keys, IME state, and overflow menu items', () => {
+  it('resolves companion pill keys, breakdown prompt keys, and overflow menu items', () => {
     expect(resolveCompanionPillKey('aha')).toBe('companionPillAha')
     expect(resolveCompanionPillKey('confused')).toBe('companionPillConfused')
     expect(resolveCompanionPillKey('explored')).toBe('companionPillExplored')
@@ -117,12 +116,6 @@ describe('explain-card-runtime pure helpers and message router', () => {
     expect(resolveQuickBreakdownPromptKey('trace', false)).toBe('quickBreakTracePrompt')
     expect(resolveQuickBreakdownPromptKey('analogy', true)).toBe('quickBreakAnalogyWithStatePrompt')
     expect(resolveQuickBreakdownPromptKey('analogy', false)).toBe('quickBreakAnalogyPrompt')
-
-    expect(isExplainImeComposing({ isComposing: true })).toBe(true)
-    expect(isExplainImeComposing({ keyCode: 229 })).toBe(true)
-    expect(isExplainImeComposing({ nativeEvent: { isComposing: true } })).toBe(true)
-    expect(isExplainImeComposing({ nativeEvent: { keyCode: 229 } })).toBe(true)
-    expect(isExplainImeComposing({ isComposing: false, keyCode: 13 })).toBe(false)
 
     const disabledExport = buildExplainDevMenuItems({
       t: formatZh,

@@ -127,6 +127,9 @@ it('locks Bailian-only TTS presets without key, keeps Whale Girl selectable, exp
 
   render(<LiveVoiceSettings {...stubSettingsProps} />)
   await screen.findByText(zh['settings.provider.keyMissing'])
+  expect(Array.from(document.querySelectorAll('[data-voice-card]'), card => card.getAttribute('data-voice-card')))
+    .toEqual(['connection', 'tts', 'realtime', 'microphone-tester'])
+  expect(screen.queryByText(zh['settings.connection.unready'])).toBeNull()
 
   // Standalone whale player card, manual clone buttons, radio dots, preview buttons, and volume sliders are gone.
   expect(document.querySelector('[data-voice-card="builtin-whale"]')).toBeNull()
@@ -146,15 +149,21 @@ it('locks Bailian-only TTS presets without key, keeps Whale Girl selectable, exp
   const ttsRadios = within(ttsCard).getAllByRole<HTMLButtonElement>('radio')
   expect(ttsRadios[0]?.textContent).toContain(zh['settings.whale.voiceName'])
   expect(ttsRadios[0]?.textContent).toContain(zh['settings.voice.defaultTag'])
+  expect(ttsRadios[0]?.textContent?.split(zh['settings.voice.defaultTag']).length).toBe(2)
   expect(ttsRadios[0]?.getAttribute('aria-checked')).toBe('true')
   expect(ttsRadios[0]?.disabled).toBe(false)
   expect(ttsRadios[1]?.textContent).toContain('龙安欢 V3')
   expect(ttsRadios[1]?.textContent).toContain(zh['settings.tts.requiresBailianKey'])
   expect(ttsRadios[1]?.disabled).toBe(true)
 
+  expect(realtimeCard.hasAttribute('open')).toBe(false)
+  fireEvent.click(within(realtimeCard).getByText(zh['settings.voice.cardTitle']))
+  expect(realtimeCard.hasAttribute('open')).toBe(true)
   const omniRadios = within(realtimeCard).getAllByRole('radio')
   expect(omniRadios[0]?.textContent).toContain(zh['settings.whale.voiceName'])
   expect(omniRadios[0]?.textContent).toContain(zh['settings.voice.defaultTag'])
+  expect(omniRadios[0]?.textContent?.split(zh['settings.voice.defaultTag']).length).toBe(2)
+  expect(omniRadios[0]?.textContent?.split(zh['settings.whale.voiceName']).length).toBe(2)
   expect(omniRadios[0]?.getAttribute('aria-checked')).toBe('true')
   expect(omniRadios[1]?.textContent).toContain('甜甜')
   expect(omniRadios[1]?.textContent).not.toContain(zh['settings.voice.defaultTag'])

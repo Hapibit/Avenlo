@@ -4,6 +4,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type * as React from 'react'
+import { isImeComposing } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { MaterialKind } from './graph.ts'
 import { MathInlineText } from './MathInlineText.tsx'
 import css from './GraphReader.module.css'
@@ -171,10 +172,8 @@ export function GraphReader({
   }, [draftDirty, material.id])
 
   useEffect(() => {
-    const isComposingEvent = (ev: { readonly isComposing?: boolean; readonly keyCode?: number }): boolean =>
-      ev.isComposing === true || ev.keyCode === 229
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.defaultPrevented || isComposingEvent(event)) return
+      if (event.defaultPrevented || isImeComposing(event)) return
       const panel = panelRef.current
       if (panel === null || panel.getClientRects().length === 0) return
       const scope = panel.closest('section') ?? panel

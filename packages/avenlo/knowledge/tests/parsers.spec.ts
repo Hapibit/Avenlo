@@ -790,6 +790,20 @@ describe('Office streaming unzip limits', () => {
     const csvController = new AbortController()
     setImmediate(() => { csvController.abort(abortReason) })
     await expect(extractCsvLines(largeCsvBytes, 'csv', undefined, csvController.signal)).rejects.toBe(abortReason)
+
+    const nonErrorCsvAbort = new AbortController()
+    await expect(extractCsvLines(
+      csvSmall,
+      'csv',
+      undefined,
+      nonErrorCsvAbort.signal,
+      (firstLine) => {
+        nonErrorCsvAbort.abort('csv string abort')
+        return firstLine + 100
+      },
+    )).rejects.toSatisfy(
+      (err: unknown) => err instanceof Error && err.name === 'AbortError' && err.message === 'csv string abort',
+    )
   })
 })
 

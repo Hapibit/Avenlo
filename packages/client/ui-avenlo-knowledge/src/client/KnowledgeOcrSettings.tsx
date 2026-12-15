@@ -95,6 +95,7 @@ export function KnowledgeOcrSettings({
   const [report, setReport] = useState<KnowledgeOcrInspectionResult | null>(null)
   const [diagnoseError, setDiagnoseError] = useState<string | null>(null)
   const [ocrStatus, setOcrStatus] = useState<KnowledgeLocalPdfOcrStatus | null>(null)
+  const [advancedOpen, setAdvancedOpen] = useState(false)
   const sectionRef = useRef<HTMLElement | null>(null)
   const activeInspect = useRef<AbortController | undefined>(undefined)
 
@@ -317,17 +318,28 @@ export function KnowledgeOcrSettings({
         onSave={ocr.save}
         onDiscard={() => {
           resetDiagnostics()
+          setAdvancedOpen(false)
           ocr.discard()
         }}
       >
         <div className={css.formStack}>
-          {bundledReady && !state.dirty ? (
+          {bundledReady ? (
             <>
               <p className={css.callout}>{t('ocrBundledHint')}</p>
               {diagnosticsNode}
-              <details className={css.advancedDisclosure}>
+              <details
+                className={css.advancedDisclosure}
+                open={advancedOpen || state.dirty}
+                onToggle={(event) => { setAdvancedOpen(event.currentTarget.open) }}
+              >
                 <summary className={css.advancedSummary}>{t('ocrAdvancedOverrideToggle')}</summary>
                 {fieldsNode}
+                {state.incomplete && <p className={css.error} role="status">{t('ocrIncomplete')}</p>}
+                {state.failed && (
+                  <div className={css.actions}>
+                    <Button variant="outline" size="sm" onClick={ocr.discard}>{t('ocrDiscard')}</Button>
+                  </div>
+                )}
               </details>
             </>
           ) : (
@@ -344,7 +356,7 @@ export function KnowledgeOcrSettings({
                 </div>
               )}
               <p className={availability === 'lite-unbundled' ? css.hint : css.callout}>
-                {t(bundledReady ? 'ocrBundledHint' : 'ocrHelpHint')}
+                {t('ocrHelpHint')}
               </p>
             </>
           )}

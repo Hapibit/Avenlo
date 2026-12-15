@@ -1,6 +1,6 @@
 /** Custom desktop file organizer rules editor (exclusions, extension/keyword overrides) and dry-run preview panel. */
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Button, Input } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Input, isImeComposing } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
 import type {
   PetOrganizePreviewItem,
@@ -166,10 +166,6 @@ function sameDraft(left: OrganizerRulesDraft, right: OrganizerRulesDraft): boole
     if (l?.keyword !== r?.keyword || l?.category !== r?.category) return false
   }
   return true
-}
-
-function isComposingKey(event: React.KeyboardEvent): boolean {
-  return event.nativeEvent.isComposing || Reflect.get(event.nativeEvent, 'keyCode') === 229
 }
 
 /**
@@ -407,7 +403,7 @@ export function PetOrganizerRulesSection({
             disabled={!ready}
             onChange={(event) => { setExcludeInput(event.target.value) }}
             onKeyDown={(event) => {
-              if (event.key === 'Enter' && !isComposingKey(event)) {
+              if (event.key === 'Enter' && !isImeComposing(event)) {
                 event.preventDefault()
                 handleAddExclude()
               }
@@ -469,7 +465,7 @@ export function PetOrganizerRulesSection({
             disabled={!ready}
             onChange={(event) => { setExtCategoryInput(event.target.value) }}
             onKeyDown={(event) => {
-              if (event.key === 'Enter' && !isComposingKey(event)) {
+              if (event.key === 'Enter' && !isImeComposing(event)) {
                 event.preventDefault()
                 handleAddExtension()
               }
@@ -534,7 +530,7 @@ export function PetOrganizerRulesSection({
             disabled={!ready}
             onChange={(event) => { setKeywordCategoryInput(event.target.value) }}
             onKeyDown={(event) => {
-              if (event.key === 'Enter' && !isComposingKey(event)) {
+              if (event.key === 'Enter' && !isImeComposing(event)) {
                 event.preventDefault()
                 handleAddKeyword()
               }

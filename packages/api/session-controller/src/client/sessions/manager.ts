@@ -80,6 +80,17 @@ type SessionListMutation =
   /** Local first-send flip: the sender clears blank without waiting for a host frame. */
   | { kind: 'engaged'; sessionId: SessionId }
 
+const DEFAULT_MAX_TERMINAL_SUBAGENT_STORES = 64
+const DEFAULT_TERMINAL_SUBAGENT_STORE_TTL_MS = 15 * 60 * 1000
+
+/** Tuning options for bounded retention of settled subagent projection caches. */
+export interface SessionManagerOptions {
+  /** Maximum number of settled durable subagent projection stores retained in memory (default: 64). */
+  readonly maxTerminalSubagentStores?: number
+  /** Idle TTL in ms before a settled durable subagent projection store is evicted (default: 15 minutes; 0 disables TTL). */
+  readonly terminalSubagentStoreTtlMs?: number
+}
+
 /** Instance cluster + frame entry + the session list. */
 export class SessionManager {
   private readonly sessions = new Map<SessionId, Session>()
@@ -99,6 +110,10 @@ export class SessionManager {
    *  is instantiated (list rows read the 'title' key), and an instantiated Session adopts the
    *  same store so history-baseline seeding and frames converge on one row set. */
   private readonly projectionStores = new Map<SessionId, ProjectionValueStore>()
+  /** Bounded LRU+TTL index of settled durable subagent stores eligible for eviction (`sessionId -> settledAtMs`). */
+  private readonly terminalSubagentStores = new Map<SessionId, number>()
+  private readonly maxTerminalSubagentStores: number
+  private readonly terminalSubagentStoreTtlMs: number
   private summaries: SessionSummary[] = []
   private listState: 'idle' | 'loading' | 'error' = 'idle'
   /** Arrival phase; the pending → ready edge fires on the first successful pull (see SessionListPhase). */
@@ -123,8 +138,19 @@ export class SessionManager {
     this.listSnapshotCache = this.buildListSnapshot()
   })
 
-  /** @param remote - generated Remote namespaces used by catalog and history readers. */
-  constructor(private readonly remote: SessionRemotes) {
+  /**
+   * @param remote - generated Remote namespaces used by catalog and history readers.
+   * @param options - optional cache-eviction bounds for settled durable subagent stores.
+   */
+  constructor(private readonly remote: SessionRemotes, options: SessionManagerOptions = {}) {
+    this.maxTerminalSubagentStores = Math.max(
+      0,
+      Math.trunc(options.maxTerminalSubagentStores ?? DEFAULT_MAX_TERMINAL_SUBAGENT_STORES),
+    )
+    this.terminalSubagentStoreTtlMs = Math.max(
+      0,
+      Math.trunc(options.terminalSubagentStoreTtlMs ?? DEFAULT_TERMINAL_SUBAGENT_STORE_TTL_MS),
+    )
     this.listSnapshotCache = this.buildListSnapshot()
   }
 
@@ -193,6 +219,12 @@ export class SessionManager {
     const session = this.sessions.get(sessionId)
     if (session !== expected) return Promise.resolve()
     this.sessions.delete(sessionId)
+    if (this.projectionStores.has(sessionId) && this.isDurableSubagentId(sessionId)) {
+      const summary = this.summaries.find(item => item.sessionId === sessionId)
+      if (summary === undefined || (!summary.running && !summary.agentAvailable)) {
+        this.touchTerminalSubagentStore(sessionId)
+      }
+    }
     this.addresses.delete(sessionId)
     this.pruneEngagement(sessionId, this.retainedIds(this.summaries))
     return this.startSessionDisposal(session)
@@ -207,6 +239,7 @@ export class SessionManager {
     this.listMutations = null
     this.listInflight = null
     this.engagedSessions.clear()
+    this.terminalSubagentStores.clear()
     const reads = [...this.projectionInflight.values()]
     for (const { controller } of reads) controller.abort()
     this.projectionInflight.clear()
@@ -242,6 +275,7 @@ export class SessionManager {
    * @returns the resident instance.
    */
   get(sessionId: SessionId): Session {
+    this.terminalSubagentStores.delete(sessionId)
     let session = this.sessions.get(sessionId)
     if (session === undefined) {
       session = this.createSession(sessionId)
@@ -340,6 +374,47 @@ export class SessionManager {
       this.projectionStores.set(sessionId, store)
     }
     return store
+  }
+
+  private isDurableSubagentId(sessionId: SessionId): boolean {
+    return this.subagentAddress(sessionId) !== undefined
+      || this.summaries.some(summary => summary.sessionId === sessionId && summary.origin === 'subagent')
+  }
+
+  private evictSubagentProjectionStore(sessionId: SessionId): void {
+    this.terminalSubagentStores.delete(sessionId)
+    const deleted = this.projectionStores.delete(sessionId)
+    this.projectionLoads.delete(sessionId)
+    this.controlSubagentCounts.delete(sessionId)
+    if (deleted) this.notifier.markDirty()
+  }
+
+  private touchTerminalSubagentStore(sessionId: SessionId, now = Date.now()): void {
+    if (this.sessions.has(sessionId) || this.projectionInflight.has(sessionId)) {
+      this.terminalSubagentStores.delete(sessionId)
+      return
+    }
+    if (!this.projectionStores.has(sessionId)) return
+    this.terminalSubagentStores.delete(sessionId)
+    this.terminalSubagentStores.set(sessionId, now)
+    this.evictTerminalSubagentStores(now)
+  }
+
+  private evictTerminalSubagentStores(now = Date.now()): void {
+    for (const [id, settledAt] of this.terminalSubagentStores) {
+      if (this.sessions.has(id) || this.projectionInflight.has(id) || !this.projectionStores.has(id)) {
+        this.terminalSubagentStores.delete(id)
+        continue
+      }
+      if (this.terminalSubagentStoreTtlMs > 0 && now - settledAt >= this.terminalSubagentStoreTtlMs) {
+        this.evictSubagentProjectionStore(id)
+      }
+    }
+    while (this.terminalSubagentStores.size > this.maxTerminalSubagentStores) {
+      const oldest = this.terminalSubagentStores.keys().next()
+      if (oldest.done) break
+      this.evictSubagentProjectionStore(oldest.value)
+    }
   }
 
   /**
@@ -460,7 +535,18 @@ export class SessionManager {
           // clears; how the present keys merge depends on the block's kind.
           for (const s of result.value.items) {
             if (s.projections !== undefined) this.applyListBlock(s.sessionId, s.projections)
+            if (
+              s.origin === 'subagent'
+              && !s.running
+              && !s.agentAvailable
+              && this.projectionStores.has(s.sessionId)
+              && !this.sessions.has(s.sessionId)
+              && !this.terminalSubagentStores.has(s.sessionId)
+            ) {
+              this.terminalSubagentStores.set(s.sessionId, Date.now())
+            }
           }
+          this.evictTerminalSubagentStores()
         } else {
           this.listState = 'error'
           this.listError = result.error
@@ -637,6 +723,9 @@ export class SessionManager {
    * @returns current values, or undefined before any projection store exists.
    */
   projectionValues(sessionId: SessionId): Readonly<Partial<SessionProjectionMap>> | undefined {
+    if (this.terminalSubagentStores.has(sessionId)) {
+      this.touchTerminalSubagentStore(sessionId)
+    }
     return this.projectionStores.get(sessionId)?.values()
   }
 
@@ -664,6 +753,9 @@ export class SessionManager {
       sessionSeqCursor(frame.seq),
       frame.revision,
     )
+    if (this.terminalSubagentStores.has(frame.sessionId)) {
+      this.touchTerminalSubagentStore(frame.sessionId)
+    }
     this.notifier.markDirty()
   }
 
@@ -675,16 +767,27 @@ export class SessionManager {
         this.controlSubagentCounts.set(sessionId as SessionId, normalized)
       }
     }
+    const summaryById = new Map(this.summaries.map(summary => [summary.sessionId, summary]))
     for (const [sessionId, block] of Object.entries(baseline.projections)) {
-      const store = this.projectionStore(sessionId as SessionId)
+      const typedId = sessionId as SessionId
+      const store = this.projectionStore(typedId)
       const asOfSeq = sessionSeqCursor(block.asOfSeq)
       store.seed({ ...block, asOfSeq })
-      if (!this.controlSubagentCounts.has(sessionId as SessionId)) {
-        this.controlSubagentCounts.set(sessionId as SessionId, 0)
+      if (!this.controlSubagentCounts.has(typedId)) {
+        this.controlSubagentCounts.set(typedId, 0)
+      }
+      const summary = summaryById.get(typedId)
+      if (
+        summary !== undefined
+        && summary.origin === 'subagent'
+        && !summary.running
+        && !summary.agentAvailable
+      ) {
+        this.touchTerminalSubagentStore(typedId)
       }
     }
     for (const [sessionId, session] of this.sessions) {
-      const summary = this.summaries.find(item => item.sessionId === sessionId)
+      const summary = summaryById.get(sessionId)
       session.handleActiveSubagentCount(this.effectiveSubagentCount(sessionId, summary))
     }
     this.notifier.markDirty()
@@ -709,6 +812,11 @@ export class SessionManager {
     session?.handleBlank(this.effectiveBlank(summary))
     session?.handleActiveSubagentCount(this.effectiveSubagentCount(summary.sessionId, summary))
     if (summary.projections !== undefined) this.applyListBlock(summary.sessionId, summary.projections)
+    if (summary.running || summary.agentAvailable) {
+      this.terminalSubagentStores.delete(summary.sessionId)
+    } else if (summary.origin === 'subagent' && this.projectionStores.has(summary.sessionId)) {
+      this.touchTerminalSubagentStore(summary.sessionId)
+    }
   }
 
   /**
@@ -740,8 +848,7 @@ export class SessionManager {
    * @param sessionId - removed Session identity.
    */
   handleSessionRemoved(sessionId: SessionId): void {
-    const durableSubagent = this.subagentAddress(sessionId) !== undefined
-      || this.summaries.some(summary => summary.sessionId === sessionId && summary.origin === 'subagent')
+    const durableSubagent = this.isDurableSubagentId(sessionId)
     this.recordMutation(durableSubagent
       ? { kind: 'status', sessionId, running: false, agentAvailable: false }
       : { kind: 'remove', sessionId })
@@ -752,6 +859,9 @@ export class SessionManager {
     const catalog = this.projectionStores.get(sessionId)?.values().subagentCatalog
     if (!durableSubagent && (catalog === undefined || catalog.length === 0)) {
       this.projectionStores.delete(sessionId)
+      this.terminalSubagentStores.delete(sessionId)
+    } else if (durableSubagent) {
+      this.touchTerminalSubagentStore(sessionId)
     }
     this.pruneEngagement(sessionId, this.retainedIds(this.summaries))
     this.projectionInflight.get(sessionId)?.controller.abort()
@@ -771,6 +881,7 @@ export class SessionManager {
    */
   handleSessionStatus(sessionId: SessionId, running: boolean): void {
     if (!this.disposed && running) this.engagedSessions.add(sessionId)
+    if (running) this.terminalSubagentStores.delete(sessionId)
     this.recordMutation({ kind: 'status', sessionId, running, agentAvailable: true })
     this.updateParentAvailability()
     this.sessions.get(sessionId)?.handleRunning(running)
@@ -802,6 +913,7 @@ export class SessionManager {
    */
   handleConnected(): void {
     for (const store of this.projectionStores.values()) store.clear()
+    this.terminalSubagentStores.clear()
     this.controlSubagentCounts.clear()
     for (const session of this.sessions.values()) session.handleActiveSubagentCount(0)
     this.listMutations = null

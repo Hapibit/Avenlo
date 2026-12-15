@@ -1,5 +1,5 @@
 ---
-description: "Avenlo 记忆簿与搭子工作台：涵盖记忆健康审计、FSRS 学习复习、个人待办、备份导入导出、首页仪表盘、全局紧急静默开关与检索设置。"
+description: "Avenlo 记忆簿与搭子工作台：涵盖记忆健康审计、FSRS 学习复习、个人待办、备份导入导出、首页摘要、全局紧急静默开关与检索设置。"
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-从左侧栏打开「搭子」即可进入首页仪表盘（`CompanionLifeHero`）、编辑人设与特质、管理个人待办（`PersonalTodos`）、查看记忆健康审计（`MemoryHealthPanel`）、发起 FSRS-6 学习复习（`StudyReviewModal`）、导入导出备份（`memory-export.ts`）或触发静默开关（`PanicSwitch`），均无需选定会话。会话头部「记忆簿」提供按范围搜索、更正、忘记、草稿审阅与历史记录，「设置 → 记忆」（`MemorySettingsPage`）管理检索模式与云端授权；搭子服务不可用时记忆仍独立可用。
+从左侧栏打开「搭子」即可查看首页摘要（`CompanionLifeHero`）、编辑人设与特质、管理个人待办（`PersonalTodos`）、查看记忆健康审计（`MemoryHealthPanel`）、发起 FSRS-6 学习复习（`StudyReviewModal`）、导入导出备份（`memory-export.ts`）或触发静默开关（`PanicSwitch`），均无需选定会话。会话头部「记忆簿」提供按范围搜索、更正、忘记、草稿审阅与历史记录，「设置 → 记忆」（`MemorySettingsPage`）管理检索模式与云端授权；搭子服务不可用时记忆仍独立可用。
 
 ## 目录
 
@@ -25,7 +25,7 @@ kind: "package-reference"
 <a id="use-this-package"></a>
 ## 使用本包
 
-在左侧“搭子”整页进入“生活”，再切换“当前身体状态”“日记 · 复盘”“作息”。默认显示直观的心情、身体感受和操作，递质、激素等指标在“查看详细指标”中展开；周期按角色需要配置，未设置不生成阶段。指标与周期配色沿用home@1.3.4，称呼不固定性别。`CompanionLifestyle`只保存tab/day/month/revision，用官方`avenlolifestyle` Resource读取同一Host；写入经已有Remote返回同一Store。换月、离开或卸载取消无限流，跨日更新默认日期与当前月份，手动浏览的历史月份保留。
+在左侧“搭子”整页进入“生活”，再切换“当前身体状态”“日记 · 复盘”“作息”。默认显示直观的心情、身体感受和操作，递质、激素等指标在“查看详细指标”中展开；周期按角色需要配置，未设置不生成阶段。身体指标使用中性色，睡眠状态保留实时标记。日记页直接提供搭子代写和手动写日记，「更多」收纳手动复盘和日、周、月复盘。作息页按本地时间标出今天正在进行的活动。`CompanionLifestyle`只保存tab/day/month/revision，用官方`avenlolifestyle` Resource读取同一Host；写入经已有Remote返回同一Store。换月、离开或卸载取消无限流，跨日更新默认日期与当前月份，手动浏览的历史月份保留。
 
 读取和直接编辑不要求Session。存在生成回调时，按钮使用用户已选定的原主会话和其逻辑模型；未选定时只禁用生成，不影响全局编辑。入队仅显示“已排队”，工具实际保存后由资源流显示产物；已有复盘、日程和作息的生成替换含义在界面说明。无生成回调时完全隐藏按钮和会话提示。界面采用DSH令牌与原生Menu的简洁设置页样式，不另建browser Store或模型。
 
@@ -37,13 +37,13 @@ kind: "package-reference"
 
 ### 健康审计、学习复习、迁移备份与全局控制
 
-- **`CompanionLifeHero`**：搭子首屏实时仪表盘，展示身份与体征储备、4 档相处氛围预设（`focus-silent`、`quiet-companion`、`normal-buddy`、`chatty-clingy`）、与讲解卡片双向联动的 `teachingStyle` 教学风格切换（`COMPANION_TEACHING_STYLE_CHANGED_EVENT`）、可折叠成长详情、每日简报/思绪摘要与快捷身体互动。
-- **`MemoryHealthPanel`**：记忆健康与 Auto-Dream 2.0 面板，呈现 0–100 健康圆环与评级、指标账本、重复聚类及幂等合并草稿暂存（`onStageHygiene`）、同槽/极性冲突的保留新值处理、抗腐化候选、第三层主题筛选桶，以及低可靠度程序性记忆（`flakyProcedures`）的一键复核入口。
+- **`CompanionLifeHero` 在首页显示搭子身份、今日简报和快捷操作。展开「状态、日程与成长」查看体征、日程和里程碑，展开「近况与学习」处理约定或继续学习。「陪伴偏好」保留四档相处氛围、与讲解卡片同步的教学风格、主动陪伴、语音和自动日记开关。
+- **`MemoryHealthPanel`**：搜索与筛选下方的记忆健康与 Auto-Dream 2.0 面板，没有有效记录时提示积累记忆，有记录后呈现 0–100 健康圆环与评级、指标账本、重复聚类及幂等合并草稿暂存（`onStageHygiene`）、同槽/极性冲突的保留新值处理、抗腐化候选、第三层主题筛选桶，以及低可靠度程序性记忆（`flakyProcedures`）的一键复核入口。
 - **`StudyReviewModal`**：FSRS-6 主动回忆自测弹窗，逐条展示待复习学习条目，先隐藏答案待主动揭晓后再记录 4 档评分（`1` Again、`2` Hard、`3` Good、`4` Easy）并提示掌握晋升。
 - **`PersonalTodos`**：与桌宠 Host（`avenloPetTodos`）共享同一数据源的个人待办面板（遵循 `TODO_TEXT_MAX` 长度限制），支持新建、到期时间与逾期标签、基于乐观锁版本的行内编辑、完成勾选及确认删除。
 - **迁移与导出（`memory-export.ts`、`companion-card.ts`、`companion-diary-export.ts`）**：纯前端长期记忆 Markdown 与 schema-v1 JSON 备份导入导出（`exportMemoriesToJson`、`parseMemoryBackupJson`、`deduplicateImportedMemories`，受 `256 KB` / `200` 条 / 单条 `4096` UTF-8 字节上限保护）、可分享搭子人设卡（`.avenlo-companion.json`，`64 KB` 上限，仅含身份与 `CompanionStyle`，严格排除私人记忆、心情、生理与日记），以及搭子日记/复盘/约定/里程碑 Markdown 手账导出（`exportCompanionJournalToMarkdown`）。
 - **`PanicSwitch`**：全局静默协调器（`createPanicController`）与底栏开关，联动搭子静默、挂断实时通话、全局撤销电脑观察授权与桌宠瞬态隐藏（`PANIC_TOGGLE_EVENT = 'avenlo:panic-toggle'`、`PANIC_HIDE_PET_EVENT = 'avenlo:panic-hide-pet'`，不改写 `pet.json` 持久开关），失败时展示可重试持久告警。
-- **`MemorySettingsPage`**：系统设置页（`settings.section`），配置长期记忆检索模式（`lexical`、`local`、`bailian`、`remote`）、`recallStrategy`（`model-first`、`embedding-only`、`lexical`）、分域云端授权、存储目录复制与按需向量预热（`warmVectors`）。
+- **`MemorySettingsPage`**：「检索」「授权」「存储」三组共用一个系统设置页（`settings.section`），配置长期记忆检索模式（`lexical`、`local`、`bailian`、`remote`）、`recallStrategy`（`model-first`、`embedding-only`、`lexical`）、分域云端授权、存储目录复制与按需向量预热（`warmVectors`）。
 
 -----
 
@@ -60,6 +60,8 @@ kind: "package-reference"
 client/mount.ts通过原Remote登记官方sidebar.panellist/main入口与有限avenloowner/avenlomemory资源。可选的搭子Remote缺失时，记忆页面仍然可用。全局主面板不使用SessionProvider、不伪造会话身份。管理可读权限不改变模型使用范围：「全部」展示用户库，记录仍保留global/workspace/session范围。主面板新增默认global，选择具体较窄目标沿用会话快捷入口。卸载撤回登记，部分挂载失败回滚。
 
 CompanionSettings移植home@1.3.4 PersonaTab与PersonaEvoCard的可编辑草稿、保存/取消和逐条增改/置顶/启停/删除；全局记忆流程参考SafetyTab memories及LearnTab操作。仅复用UI流程，[MIT归属](THIRD_PARTY_NOTICES.md)保留，排除home API、私有生成与整库文本覆盖。用户回调复用原Store，不成为模型工具。人设/成长草稿及CAS基线归MemoryEntry，切页和资源loading不丢输入；词表只在确认/保存时解析。
+
+桌面各页共用紧凑的二级导航。「导出」可选择供阅读的 Markdown 文档或可重新导入的 JSON 备份。「同步本地变更」会先预览修改，确认后再同步。个人待办把内容、截止时间和提交按钮放在同一条录入栏中。
 
 HomeCard/HomeField沿用原件Card/Field层级，设置页正文宽度最多960px，采用14px圆角、统一内边距及字号层级。页头在滚动时保留导航，名字/设定、口吻档位和生活表单按实际容器宽度切换列数，保存行与字段分组对齐。名字人设默认可编辑，表达区保留独立保存入口。共享DSH控件提供焦点和错误语义，HomeTabs支持方向键/Home/End。
 

@@ -98,8 +98,7 @@
   padding: 14px 16px;
   border: 0;
   border-radius: var(--dsw-radius-lg);
-  background: var(--dsw-specific-menu);
-  backdrop-filter: var(--dsw-menu-backdrop-filter);
+  background: var(--dsw-alias-bg-layer-1);
   --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
   box-shadow: var(--dsw-elevation-prominent);
   --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
@@ -126,7 +125,7 @@
 
 .heading {
   margin: 0;
-  font-weight: 600;
+  font-weight: 500;
   font-size: 13px;
   line-height: 20px;
   color: var(--dsw-alias-label-primary);
@@ -242,23 +241,23 @@
 .readinessPill {
   display: inline-flex;
   align-items: center;
-  height: 20px;
-  padding: 0 8px;
-  border-radius: 999px;
-  corner-shape: round;
-  border: 0.5px solid var(--dsw-alias-border-l3);
-  background: var(--dsw-alias-bg-module-platform);
+  gap: 5px;
+  padding-inline-end: 8px;
   color: var(--dsw-alias-label-secondary);
-  font-size: 11px;
-  line-height: 16px;
-  font-weight: 500;
-  white-space: nowrap;
+  font-size: 12px;
 }
 
-.readinessPillActive {
-  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 34%, var(--dsw-alias-border-l3));
-  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 10%, transparent);
-  color: var(--dsw-alias-state-business-primary);
+.readinessPill::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  corner-shape: round;
+  background: var(--dsw-alias-label-tertiary);
+}
+
+.readinessPillActive::before {
+  background: var(--dsw-alias-state-success-primary);
 }
 
 .quickLibrariesSection {
@@ -284,6 +283,8 @@
 }
 
 .quickLibraryRow {
+  min-height: 44px;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l1);
   display: flex;
   align-items: center;
   gap: 6px;
@@ -347,6 +348,21 @@
   min-width: 0;
 }
 
+.inlineSearch .searchForm:has(.compactFilters) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+}
+
+.inlineSearch .compactFilters {
+  grid-column: 1 / -1;
+  grid-row: 2;
+}
+
+.inlineSearch .searchActions {
+  grid-area: 1 / 2;
+}
+
 .searchActions {
   display: flex;
   justify-content: flex-start;
@@ -364,7 +380,7 @@
 }
 
 .ocrItem code {
-  font-family: var(--ds-font-family-code);
+  font-family: var(--dsw-font-markdown-code-font-family);
   font-size: 12px;
   color: var(--dsw-alias-label-primary);
 }
@@ -600,11 +616,11 @@
   padding: 0 6px;
   border-radius: 999px;
   corner-shape: round;
-  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent);
-  color: var(--dsw-alias-state-business-primary);
+  background: color-mix(in srgb, var(--avenlo-hue-iris) 11%, transparent);
+  color: color-mix(in srgb, var(--avenlo-hue-iris) 60%, var(--dsw-alias-label-primary));
   font-size: 11px;
   line-height: 16px;
-  font-weight: 600;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -629,9 +645,9 @@
 }
 
 .copyCitationBtn[data-copied='true'] {
-  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 42%, var(--dsw-alias-border-l3));
-  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent);
-  color: var(--dsw-alias-state-business-primary);
+  border-color: color-mix(in srgb, var(--avenlo-hue-jade) 42%, var(--dsw-alias-border-l3));
+  background: color-mix(in srgb, var(--avenlo-hue-jade) 10%, transparent);
+  color: color-mix(in srgb, var(--avenlo-hue-jade) 60%, var(--dsw-alias-label-primary));
 }
 
 .copyCitationBtn[data-failed='true'] {
@@ -656,10 +672,8 @@
 
 .excerptDrawer {
   margin: 6px 0 10px;
-  padding: 8px 10px;
-  border: 0.5px solid var(--dsw-alias-border-l3);
-  border-radius: var(--dsw-radius-md);
-  background: var(--dsw-alias-bg-layer-1);
+  padding-top: 8px;
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
 }
 
 .excerptMeta {
@@ -708,7 +722,7 @@
   border-radius: var(--dsw-radius-sm);
   background: var(--dsw-alias-bg-module-platform);
   color: var(--dsw-alias-label-primary);
-  font-family: var(--ds-font-family-code);
+  font-family: var(--dsw-font-markdown-code-font-family);
   font-size: 11px;
   line-height: 1.55;
   white-space: pre-wrap;
@@ -730,7 +744,7 @@
   border-radius: 3px;
   background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 26%, transparent);
   color: var(--dsw-alias-label-primary);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 @media (prefers-reduced-motion: reduce) {

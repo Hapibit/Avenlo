@@ -1,10 +1,12 @@
 .page {
+  background: var(--dsw-alias-settings-canvas-fill);
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
   gap: 12px;
   width: 100%;
   max-width: 720px;
+  padding-bottom: 24px;
   min-width: 0;
   container-type: inline-size;
   color: var(--dsw-alias-label-primary);
@@ -36,31 +38,50 @@
   color: var(--dsw-alias-label-primary);
 }
 
-.engineSection {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
+.disclosure,
+.secondarySection {
   min-width: 0;
-  margin-top: 6px;
-  padding-top: 14px;
-  border-top: 0.5px solid var(--dsw-alias-border-l2);
-}
-
-.engineSectionTitle {
-  color: var(--dsw-alias-label-secondary);
-  font-size: 13px;
-  font-weight: 500;
-  line-height: 20px;
+  padding: 0 16px 12px;
+  border: 0.5px solid var(--dsw-alias-settings-card-stroke);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: var(--avenlo-card-shadow);
 }
 
 .secondarySection {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  min-width: 0;
-  margin-top: 6px;
   padding-top: 14px;
-  border-top: 0.5px solid var(--dsw-alias-border-l2);
+}
+
+.disclosure:not([open]) {
+  padding-bottom: 0;
+}
+
+.disclosure > summary {
+  min-height: 44px;
+  line-height: 44px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.disclosure > summary:focus-visible {
+  outline: 2px solid var(--dsw-focus-ring-color);
+}
+
+.disclosure[open] > summary {
+  border-bottom: 0.5px solid var(--dsw-alias-border-l1);
+}
+
+.searchSection {
+  padding-top: 12px;
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
+}
+
+.fileCount {
+  margin-inline: 8px;
+  color: var(--dsw-alias-label-secondary);
 }
 
 .secondaryHeader {
@@ -86,10 +107,11 @@
   padding: 14px 16px;
   border: 0.5px solid var(--dsw-alias-settings-card-stroke);
   border-radius: var(--dsw-radius-lg);
-  background: var(--dsw-alias-settings-card-fill);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: var(--avenlo-card-shadow);
 }
 
-.engineSection .card,
+.disclosure .card,
 .secondarySection .card {
   padding: 12px 0 4px;
   border: 0;
@@ -99,12 +121,13 @@
   box-shadow: none;
 }
 
-.engineSection .card:first-of-type,
+.disclosure .card:first-of-type,
 .secondarySection .card:first-of-type {
   padding-top: 4px;
   border-top: 0;
 }
 
+.uploadSection h3,
 .card h3 {
   font-size: 14px;
   font-weight: 500;
@@ -290,10 +313,7 @@
   box-sizing: border-box;
   width: 100%;
   min-width: 0;
-  padding: 10px 14px;
-  border: 0;
-  border-radius: var(--dsw-radius-lg);
-  background: var(--dsw-alias-bg-module-platform);
+  padding: 2px 0;
   color: var(--dsw-alias-label-secondary);
   font-size: 12.5px;
   line-height: 1.65;
@@ -305,9 +325,9 @@
   display: flex;
   align-items: flex-start;
   gap: 10px;
-  min-height: 36px;
+  min-height: 44px;
   margin-inline: -8px;
-  padding: 7px 8px;
+  padding: 12px 8px;
   border-radius: var(--dsw-radius-md);
   font-size: 13.5px;
   line-height: 20px;
@@ -430,7 +450,7 @@
 .sectionDivider {
   height: 0;
   margin: 2px 0;
-  border-top: 0.5px solid var(--dsw-alias-border-l2);
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
 }
 
 .hintGroup {
@@ -495,10 +515,11 @@
   gap: 2px;
   width: 100%;
   min-width: 0;
-  padding: 8px 12px;
-  border: 0.5px solid var(--dsw-alias-border-l2);
-  border-radius: var(--dsw-radius-md);
-  background: var(--dsw-alias-bg-layer-1);
+  min-height: 44px;
+  padding: 8px 0;
+  border: 0;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l1);
+  background: transparent;
   color: inherit;
   font: inherit;
   text-align: start;
@@ -546,11 +567,13 @@
 }
 
 .fileList li {
+  box-sizing: border-box;
+  min-height: 44px;
   display: flex;
   flex-direction: column;
   gap: 4px;
   padding: 10px 0;
-  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
+  border-bottom: 0.5px solid var(--dsw-alias-border-l1);
   min-width: 0;
 }
 
@@ -560,7 +583,7 @@
 }
 
 .fileList code {
-  font-family: var(--ds-font-family-code);
+  font-family: var(--dsw-font-markdown-code-font-family);
   font-size: 13px;
   line-height: 1.6;
   overflow-wrap: anywhere;
@@ -603,19 +626,34 @@
   }
 }
 
+.libraryInlineActions .deleteLibrary {
+  color: var(--dsw-alias-label-secondary);
+}
+
+.deleteLibrary:is(:hover, :focus-visible):not(:disabled) {
+  color: var(--dsw-alias-state-error-primary);
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 8%, transparent);
+}
+
+.uploadSection {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 4px 0;
+}
+
 .dropZone {
   box-sizing: border-box;
   display: flex;
-  flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 6px;
   width: 100%;
-  min-height: 80px;
-  padding: 14px 16px;
+  min-height: 44px;
+  padding: 6px 0;
   border: 1px dashed var(--dsw-alias-settings-input-stroke);
   border-radius: var(--dsw-radius-md);
-  background: var(--dsw-alias-settings-card-fill);
+  background: transparent;
   color: var(--dsw-alias-label-primary);
   font: inherit;
   font-size: 13px;
@@ -628,14 +666,10 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 34px;
-  height: 34px;
-  border: 0;
-  border-radius: 50%;
-  corner-shape: round;
-  background: var(--dsw-alias-settings-card-fill);
+  flex: none;
+  width: 28px;
+  height: 28px;
   color: var(--dsw-alias-state-business-primary);
-  box-shadow: 0 1px 2px rgba(28, 22, 26, 0.06);
 }
 
 .dropZoneTitle {
@@ -679,12 +713,11 @@
 
 .overviewSummary {
   display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 12px 14px;
-  border: 0.5px solid var(--dsw-alias-border-l2);
-  border-radius: var(--dsw-radius-md);
-  background: var(--dsw-alias-settings-card-fill);
+  flex: 1 1 220px;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-width: 0;
 }
 
 .overviewPrimary {
@@ -695,10 +728,7 @@
 }
 
 .emptyWell {
-  padding: 16px;
-  border: 0.5px solid var(--dsw-alias-border-l2);
-  border-radius: var(--dsw-radius-md);
-  background: var(--dsw-alias-settings-card-fill);
+  padding: 12px 0;
   color: var(--dsw-alias-label-secondary);
   font-size: 13px;
   line-height: 1.5;
@@ -728,7 +758,7 @@
 
 .createStrip {
   padding-top: 12px;
-  border-top: 0.5px solid var(--dsw-alias-border-l2);
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
 }
 
 .itemActions {

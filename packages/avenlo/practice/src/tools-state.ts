@@ -99,6 +99,7 @@ function measureEnvelopeBytes(sessionId: SessionId, snapshot: PracticePluginStat
  * @param state - Active `'protected-core'` boundary state.
  * @param maxBytes - Configured byte ceiling (512 to 4096, default 4096).
  * @param turnLease - Optional active turn-scoped collaborative lease metadata.
+ * @param scaffolding - Optional active pedagogy scaffolding projection included when within byte budget.
  * @returns Bounded snapshot ready for `DomainHandle.write`.
  */
 export function fitPracticeSnapshot(
@@ -223,6 +224,7 @@ export class PracticeStateRegistry {
    * Project an active `'protected-core'` boundary into the session's `avenlo-practice` domain.
    * @param state - Active `'protected-core'` boundary state.
    * @param turnLease - Optional active turn-scoped collaborative lease metadata.
+   * @param scaffolding - Optional active pedagogy scaffolding projection included when within byte budget.
    * @returns Completion once the snapshot is written (or no-op when `pluginState` is absent).
    */
   async syncProtected(

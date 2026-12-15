@@ -14,11 +14,12 @@
 
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import { defineTool, RUN_CODE_NAME } from '@deepseek-ai/dsh-tools'
-import type { PostToolDecision, ToolDefinition, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
+import type { ParameterSchemaSpec, PostToolDecision, ToolDefinition, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import z from '@deepseek-ai/schemastery'
 
 declare module '@deepseek-ai/dsh-session/types' {
@@ -80,13 +81,13 @@ export const SHELL_FALLBACK_TOOLS: ReadonlySet<string> = new Set([
 ])
 
 /** Deferred tools automatically un-denied when an agent enters or resumes `/plan` mode. */
-export const PLAN_MODE_REQUIRED_TOOLS: readonly string[] = [
+const PLAN_MODE_REQUIRED_TOOLS: readonly string[] = [
   'exit_plan_mode',
   'ask_user_question',
 ]
 
 /** Deferred tools automatically un-denied when an agent has an active `/goal`. */
-export const GOAL_MODE_REQUIRED_TOOLS: readonly string[] = [
+const GOAL_MODE_REQUIRED_TOOLS: readonly string[] = [
   'get_goal',
   'create_goal',
   'update_goal',
@@ -108,7 +109,11 @@ const PLAIN_LANGUAGE_PREWARM_RULES: readonly PlainLanguagePrewarmRule[] = [
     tools: ['avenlo_explain_widget'],
   },
   {
-    pattern: /(?:知识库|上传的?文档|这份合同|这份手册|合同里|手册里|文档里|原文页码|核验原文|条款|规章制度|报销标准|workspace\s+doc|knowledge\s+base)/iu,
+    pattern: new RegExp([
+      String.raw`知识库|上传的?文档|这份合同|这份手册|合同里|手册里|文档里`,
+      String.raw`(?:查|看|翻|搜|找)(?:一下|看)?[^\n，。！？]{0,12}(?:手册|合同|制度|规章)`,
+      String.raw`原文页码|核验原文|条款|规章制度|报销(?:标准|上限|额度|规定|政策)|workspace\s+doc|knowledge\s+base`,
+    ].join('|'), 'iu'),
     tools: ['avenlo_kb_outline', 'avenlo_kb_search', 'avenlo_kb_read'],
   },
   {
@@ -128,6 +133,65 @@ const PLAIN_LANGUAGE_PREWARM_RULES: readonly PlainLanguagePrewarmRule[] = [
   {
     pattern: /(?:提醒我|设个?闹钟|定时任务|每天.{0,8}提醒|每周.{0,8}提醒|remind\s+me|schedule\s+(?:a\s+)?reminder)/iu,
     tools: ['schedule_create', 'schedule_list'],
+  },
+  {
+    pattern: new RegExp(
+      [
+        '看下?屏幕|看屏|截屏|截图|录屏',
+        '屏幕(?:上|里|现在|显示|内容|有什么|画面)',
+        '(?:查看|看看|列出|当前).{0,8}(?:桌面|窗口)',
+        '(?:桌面|窗口).{0,8}(?:有哪些|有什么|列表|打开|关闭|切换|最大化|最小化|截图|截屏)',
+        '点一下.{0,12}(?:按钮|确定|确认|保存|关闭|取消|打开|链接|菜单|坐标|图标)?',
+        '(?:帮我|请)?点击.{0,16}(?:一下|按钮|关闭|确定|确认|保存|取消|图标|链接|菜单|窗口|右上角|左下角)',
+        '帮我(?:操作|打开)|打开.{0,16}(?:软件|应用)',
+        '\\bscreenshot\\b',
+        '(?:check|see|read|capture|look\\s+at)\\s+(?:the\\s+|my\\s+)?screen\\b',
+        '\\bclick\\s+(?:the\\s+|on\\s+)?[a-z0-9_-]+',
+        '\\b(?:list|show|find|focus|activate|close)\\s+(?:the\\s+|all\\s+)?(?:open\\s+)?windows?\\b',
+        '\\bwindows?\\s+on\\s+(?:the\\s+)?desktop\\b',
+      ].join('|'),
+      'iu',
+    ),
+    tools: [
+      'avenlo_observe_windows',
+      'avenlo_observe_screen',
+      'avenlo_observe_act',
+      'avenlo_observe_replay_skill',
+      'avenlo_observe_ptc',
+      'avenlo_observe_list_skills',
+    ],
+  },
+  {
+    pattern: new RegExp(
+      [
+        '\\bExcel\\b',
+        '\\bWPS\\b',
+        'Microsoft\\s+Word',
+        'Word\\s*(?:文档|文件|排版|导出|打开|编辑|document|doc)',
+        '\\b(?:在|用|打开|编辑|修改).{0,6}Word\\b',
+        '表格|单元格|工作簿|导出\\s*PDF',
+        '\\b(?:spreadsheet|workbook)\\b',
+      ].join('|'),
+      'iu',
+    ),
+    tools: ['avenlo_observe_l1', 'avenlo_observe_windows'],
+  },
+  {
+    pattern: new RegExp(
+      [
+        '(?:用|打开|操作|在).{0,10}(?:浏览器|Chrome)',
+        '(?:Chrome|Microsoft\\s+Edge|浏览器).{0,12}(?:打开|访问|登录|点击|填写|操作|网页|页面|表单|下载)',
+        '网页.{0,12}(?:点击|填写|登录|下载|上传|打开|操作)',
+        '(?:填写|提交|自动).{0,8}表单',
+        '(?:用|打开|操作)\\s*Edge\\b',
+      ].join('|'),
+      'iu',
+    ),
+    tools: ['avenlo_browser_act', 'avenlo_observe_ptc'],
+  },
+  {
+    pattern: /(?:桌面技能|自动化技能|技能配方|技能列表|回放.{0,6}技能|桌面宏|录制的?宏|跑个?宏|再跑一遍|老办法|按上次|replay\s+skill|saved\s+skills?|list\s+skills?)/iu,
+    tools: ['avenlo_observe_replay_skill', 'avenlo_observe_list_skills'],
   },
 ]
 
@@ -182,7 +246,6 @@ const BUILTIN_DEFERRED_TOOL_META: Readonly<Record<string, BuiltinToolSearchMeta>
     category: 'knowledge',
     keywords: ['knowledge', 'kb', 'outline', 'toc', 'structure', '文档目录', '大纲', '章节结构'],
   },
-  // Schedule
   schedule_create: {
     category: 'schedule',
     keywords: ['schedule', 'reminder', 'cron', 'timer', 'alarm', '日程', '定时', '提醒', '闹钟', '周期任务'],
@@ -199,7 +262,6 @@ const BUILTIN_DEFERRED_TOOL_META: Readonly<Record<string, BuiltinToolSearchMeta>
     category: 'schedule',
     keywords: ['schedule', 'delete', 'cancel', 'remove', '删除提醒', '取消日程'],
   },
-  // Goal
   get_goal: {
     category: 'goal',
     keywords: ['goal', 'objective', 'status', '目标', '查看目标', '任务目标'],
@@ -212,12 +274,10 @@ const BUILTIN_DEFERRED_TOOL_META: Readonly<Record<string, BuiltinToolSearchMeta>
     category: 'goal',
     keywords: ['goal', 'update', 'progress', 'complete', '更新目标', '推进目标', '完成目标'],
   },
-  // Workflow
   workflow: {
     category: 'workflow',
     keywords: ['workflow', 'orchestrate', 'pipeline', 'batch', 'parallel', '工作流', '编排', '批量', '流水线'],
   },
-  // Delegation / Subagents
   subagent: {
     category: 'delegation',
     keywords: ['subagent', 'delegate', 'spawn', 'worker', 'child', '子代理', '委托', '分身', '派发任务'],
@@ -238,7 +298,6 @@ const BUILTIN_DEFERRED_TOOL_META: Readonly<Record<string, BuiltinToolSearchMeta>
     category: 'delegation',
     keywords: ['subagent', 'list', 'agents', 'status', '子代理列表', '查看代理'],
   },
-  // Web
   web_search: {
     category: 'web',
     keywords: ['web', 'search', 'internet', 'online', 'google', '搜索', '联网搜索', '网页搜索', '查资料'],
@@ -247,7 +306,6 @@ const BUILTIN_DEFERRED_TOOL_META: Readonly<Record<string, BuiltinToolSearchMeta>
     category: 'web',
     keywords: ['web', 'fetch', 'url', 'http', 'webpage', 'scrape', '抓取网页', '读取网页', '链接'],
   },
-  // Jobs
   job_output: {
     category: 'jobs',
     keywords: ['jobs', 'background', 'output', 'logs', 'stdout', '后台任务', '输出', '日志'],
@@ -260,17 +318,14 @@ const BUILTIN_DEFERRED_TOOL_META: Readonly<Record<string, BuiltinToolSearchMeta>
     category: 'jobs',
     keywords: ['jobs', 'background', 'kill', 'stop', 'terminate', '终止任务', '杀掉后台'],
   },
-  // Skill
   skill: {
     category: 'skill',
     keywords: ['skill', 'skills', 'playbook', 'guide', '技能', '加载技能', '能力包'],
   },
-  // Deliverables
   present: {
     category: 'deliverables',
     keywords: ['present', 'deliverable', 'artifact', 'file', 'deliver', '交付', '展示成果', '交付物', '呈递'],
   },
-  // General / Shell / Interaction / Planning / Media / Workspace
   pwsh: {
     category: 'general',
     keywords: ['pwsh', 'powershell', 'shell', 'terminal', 'command', 'exec', 'run', '命令行', '终端', '执行命令', '脚本'],
@@ -315,6 +370,16 @@ export interface DeferredToolRegisterOptions {
   readonly eager?: boolean
 }
 
+/** Default number of unused user turns before a non-pinned prewarmed tool automatically re-defers. */
+export const DEFAULT_PREWARM_TTL_TURNS = 2
+
+/** Read-only deferred tool snapshot exposed exclusively for strict read-only PTC binding discovery. */
+export interface DeferredReadonlyToolDescriptor {
+  readonly name: string
+  readonly definition: ToolDefinition
+  readonly schema: ToolSchema
+}
+
 /** Optional structural service contract exposed on `ctx.avenloToolDeferral`. */
 export interface AvenloToolDeferralContract {
   /**
@@ -329,22 +394,22 @@ export interface AvenloToolDeferralContract {
     definition: ToolDefinition,
     options?: DeferredToolRegisterOptions,
   ): () => void
+  /**
+   * Return unactivated deferred tools strictly declaring static `planAccess === 'read'` for `agent`.
+   * Never exposes write, `'interaction'`, dynamic `planAccess` function tools, or MCP tools.
+   */
+  listReadonlyDeferredTools?(agent: Agent): readonly DeferredReadonlyToolDescriptor[]
+  /**
+   * Temporarily scope-unmask one approved deferred `planAccess === 'read'` tool for `agent`,
+   * run `runner` through `ctx.tools.execute`, and restore deferral state symmetrically in `finally`.
+   */
+  invokeReadonlyDeferredTool?<T>(agent: Agent, toolName: string, runner: () => Promise<T>): Promise<T>
 }
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
     /** Optional Avenlo deferred-tool discovery and dynamic activation hub. */
-    avenloToolDeferral?: {
-      registerAgentTool(
-        agent: Agent,
-        definition: ToolDefinition,
-        options?: {
-          readonly category?: string
-          readonly keywords?: readonly string[]
-          readonly eager?: boolean
-        },
-      ): () => void
-    }
+    avenloToolDeferral?: AvenloToolDeferralContract
   }
 }
 
@@ -363,6 +428,8 @@ export interface AvenloToolDeferralConfig {
   deferInheritedTools?: boolean
   /** Maximum tools returned and promoted per `avenlo_tools_search` call (1..12, default `5`). */
   maxResultsPerSearch?: number
+  /** Idle user turns before non-pinned prewarmed tools step back into the deferred catalog (1..20, default `2`). */
+  prewarmTtlTurns?: number
 }
 
 /** Schemastery configuration schema for {@link AvenloToolDeferralService}. */
@@ -372,6 +439,7 @@ export const AvenloToolDeferralConfigSchema: z<AvenloToolDeferralConfig> = z.obj
   strictEagerAllowlist: z.boolean().default(true),
   deferInheritedTools: z.boolean().default(true),
   maxResultsPerSearch: z.number().step(1).min(1).max(12).default(5),
+  prewarmTtlTurns: z.number().step(1).min(1).max(20).default(DEFAULT_PREWARM_TTL_TURNS),
 })
 
 /** Indexed metadata for one deferred tool entry. */
@@ -409,10 +477,76 @@ export interface ToolDeferralSavingsReport {
 
 const HAN_RUN_RE = /[\p{Script_Extensions=Han}]+/gu
 const ASCII_TOKEN_RE = /[a-z0-9]+/gu
+const ASCII_TYPO_CANDIDATE_RE = /^[a-z]{4,}$/u
+const SEARCH_CONDITIONAL_STOPWORDS = new Set(['avenlo'])
+
+const SEARCH_SYNONYM_GROUPS: readonly (readonly string[])[] = [
+  ['截图', '截屏', '抓屏', '看屏', '屏幕', 'screenshot', 'screen', 'capture', 'snapshot'],
+  ['录屏', '录制', '宏', '回放', 'record', 'recording', 'replay', 'macro', 'skill'],
+  ['点击', '按一下', '单击', '双击', '操控', '控制', 'click', 'press', 'invoke', 'control'],
+  ['窗口', '应用窗口', 'window', 'windows'],
+  ['桌面', 'desktop', 'gui'],
+  ['记忆', '记住', '偏好', '纠错', 'memory', 'remember', 'preference', 'fact', 'correct', 'recall'],
+  ['知识库', '资料库', 'knowledge', 'kb', 'rag'],
+  ['文档', '正文', '大纲', '目录', 'doc', 'docs', 'document', 'documents', 'outline'],
+  ['待办', '任务清单', '清单', 'todo', 'checklist', 'task', 'tasks'],
+  ['画图', '作图', '绘图', '架构图', '流程图', '思维导图', '脑图', 'diagram', 'flowchart', 'mindmap', 'canvas', 'draw'],
+  ['图谱', '知识图谱', '关系图', '拓扑图', 'graph', 'topology', 'nodes', 'edges'],
+  ['语音', '音频', '朗读', '说话', '麦克风', '声音', 'voice', 'speech', 'audio', 'tts', 'asr'],
+  ['定时', '日程', '提醒', '闹钟', '周期任务', 'schedule', 'reminder', 'cron', 'timer', 'alarm'],
+  ['浏览器', '网页', '页面', 'browser', 'webpage', 'cdp'],
+  ['联网', '网络搜索', 'internet', 'online', 'web'],
+  ['图解', '演示', '实验台', '可视化', 'explain', 'widget', 'interactive', 'demo'],
+  ['命令行', '终端', '脚本', '命令', 'shell', 'terminal', 'command'],
+  ['子代理', '委托', '分身', '代理', 'subagent', 'delegate'],
+  ['工作流', '编排', '流水线', 'workflow', 'pipeline', 'orchestrate'],
+  ['搭子', '心情', '陪伴', 'companion', 'mood'],
+  ['桌宠', '宠物', 'pet'],
+]
+
+const SEARCH_SYNONYM_TOKEN_MAP = buildSearchSynonymTokenMap()
+
+function buildSearchSynonymTokenMap(): ReadonlyMap<string, readonly string[]> {
+  const map = new Map<string, Set<string>>()
+  const registerAlias = (key: string, expandedTokens: readonly string[]): void => {
+    let bucket = map.get(key)
+    if (bucket === undefined) {
+      bucket = new Set<string>()
+      map.set(key, bucket)
+    }
+    for (const tok of expandedTokens) {
+      if (tok !== key) bucket.add(tok)
+    }
+  }
+  for (const group of SEARCH_SYNONYM_GROUPS) {
+    const allGroupTokens = new Set<string>()
+    for (const phrase of group) {
+      const lower = phrase.trim().toLowerCase()
+      if (lower.length > 0) allGroupTokens.add(lower)
+      for (const tok of tokenizeToolSearchText(lower)) {
+        allGroupTokens.add(tok)
+      }
+    }
+    const expandedList = [...allGroupTokens]
+    for (const phrase of group) {
+      const lower = phrase.trim().toLowerCase()
+      if (lower.length > 0) registerAlias(lower, expandedList)
+      for (const tok of tokenizeToolSearchText(lower)) {
+        registerAlias(tok, expandedList)
+      }
+    }
+  }
+  const frozen = new Map<string, readonly string[]>()
+  for (const [k, v] of map) {
+    frozen.set(k, [...v])
+  }
+  return frozen
+}
 
 /**
- * Tokenize English words, snake_case/camelCase identifiers, and Chinese unigrams/bigrams
- * for zero-dependency local BM25 tool matching.
+ * Tokenize English words, snake_case/camelCase identifiers, and Chinese bigrams
+ * (emitting isolated single-Hanzi tokens only for 1-character Han runs to eliminate
+ * cross-domain false-positive matching) for local BM25 tool matching.
  * @param text - Raw query or tool metadata text.
  * @returns Normalized lowercase token array.
  */
@@ -425,14 +559,25 @@ export function tokenizeToolSearchText(text: string): string[] {
   const tokens: string[] = []
   for (const match of normalized.matchAll(ASCII_TOKEN_RE)) {
     const token = match[0]
-    if (token.length >= 2 || /^\d+$/.test(token)) tokens.push(token)
+    if (token.length >= 2 || /^\d+$/u.test(token)) tokens.push(token)
   }
   for (const match of normalized.matchAll(HAN_RUN_RE)) {
-    Array.from(match[0]).forEach((ch, i, chars) => {
-      tokens.push(ch)
-      const next = chars[i + 1]
-      if (next !== undefined) tokens.push(`${ch}${next}`)
-    })
+    const chars = Array.from(match[0])
+    if (chars.length === 1) {
+      const single = chars[0]
+      if (single !== undefined) tokens.push(single)
+      continue
+    }
+    for (let i = 0; i < chars.length - 1; i += 1) {
+      const left = chars[i]
+      const right = chars[i + 1]
+      if (left !== undefined && right !== undefined) {
+        tokens.push(`${left}${right}`)
+      }
+    }
+    if (chars.length >= 3 && chars.length <= 4) {
+      tokens.push(chars.join(''))
+    }
   }
   return tokens
 }
@@ -441,58 +586,61 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function summarizeToolParameters(parameters: unknown): string {
-  if (!isPlainRecord(parameters)) return '()'
+type ExtractedToolParameter =
+  | { readonly key: string; readonly structured: false }
+  | {
+    readonly key: string
+    readonly structured: true
+    readonly kind: string
+    readonly required: boolean
+    readonly description: string
+  }
+
+function extractToolParameterEntries(parameters: unknown, maxEntries: number): ExtractedToolParameter[] {
+  if (!isPlainRecord(parameters)) return []
   const rawProps = parameters['properties']
   const props = isPlainRecord(rawProps) ? rawProps : parameters
   const rawRequired = parameters['required']
   const requiredList = Array.isArray(rawRequired)
     ? new Set(rawRequired.filter((v): v is string => typeof v === 'string'))
     : new Set<string>()
-  const parts: string[] = []
+  const entries: ExtractedToolParameter[] = []
   for (const [key, raw] of Object.entries(props)) {
     if (key === 'type' || key === 'additionalProperties' || key === 'required' || key === 'properties') continue
     if (!isPlainRecord(raw)) {
-      parts.push(key)
-      continue
+      entries.push({ key, structured: false })
+    } else {
+      entries.push({
+        key,
+        structured: true,
+        kind: typeof raw['type'] === 'string' ? raw['type'] : 'any',
+        required: requiredList.has(key) || raw['required'] === true,
+        description: typeof raw['description'] === 'string' ? raw['description'].trim() : '',
+      })
     }
-    const kind = typeof raw['type'] === 'string' ? raw['type'] : 'any'
-    const isReq = requiredList.has(key) || raw['required'] === true
-    parts.push(`${key}${isReq ? '' : '?'}: ${kind}`)
-    if (parts.length >= 12) break
+    if (entries.length >= maxEntries) break
   }
+  return entries
+}
+
+function summarizeToolParameters(parameters: unknown): string {
+  const parts = extractToolParameterEntries(parameters, 12).map(entry => (
+    entry.structured ? `${entry.key}${entry.required ? '' : '?'}: ${entry.kind}` : entry.key
+  ))
   return `(${parts.join(', ')})`
 }
 
 const MAX_ACTIVATED_PARAM_SUMMARY_CHARS = 400
 
 function formatActivatedParameterSummary(parameters: unknown): string {
-  if (!isPlainRecord(parameters)) return '() (no parameters)'
-  const rawProps = parameters['properties']
-  const props = isPlainRecord(rawProps) ? rawProps : parameters
-  const rawRequired = parameters['required']
-  const requiredList = Array.isArray(rawRequired)
-    ? new Set(rawRequired.filter((v): v is string => typeof v === 'string'))
-    : new Set<string>()
-  const entries: string[] = []
-  for (const [key, raw] of Object.entries(props)) {
-    if (key === 'type' || key === 'additionalProperties' || key === 'required' || key === 'properties') continue
-    if (!isPlainRecord(raw)) {
-      entries.push(key)
-      continue
-    }
-    const kind = typeof raw['type'] === 'string' ? raw['type'] : 'any'
-    const isReq = requiredList.has(key) || raw['required'] === true
-    const rawDesc = typeof raw['description'] === 'string' ? raw['description'].trim() : ''
-    const shortDesc = rawDesc.length > 60 ? `${rawDesc.slice(0, 57)}...` : rawDesc
-    entries.push(
-      shortDesc.length > 0
-        ? `${key} (${kind}${isReq ? ', required' : ', optional'}): ${shortDesc}`
-        : `${key} (${kind}${isReq ? ', required' : ', optional'})`,
-    )
-    if (entries.length >= 10) break
-  }
-  if (entries.length === 0) return '() (no parameters)'
+  const extracted = extractToolParameterEntries(parameters, 10)
+  if (extracted.length === 0) return '() (no parameters)'
+  const entries = extracted.map((entry) => {
+    if (!entry.structured) return entry.key
+    const shortDesc = entry.description.length > 60 ? `${entry.description.slice(0, 57)}...` : entry.description
+    const qualifier = `${entry.kind}${entry.required ? ', required' : ', optional'}`
+    return shortDesc.length > 0 ? `${entry.key} (${qualifier}): ${shortDesc}` : `${entry.key} (${qualifier})`
+  })
   const joined = entries.join('; ')
   if (joined.length <= MAX_ACTIVATED_PARAM_SUMMARY_CHARS) return joined
   return `${joined.slice(0, MAX_ACTIVATED_PARAM_SUMMARY_CHARS - 3)}...`
@@ -565,8 +713,218 @@ function mergeSearchKeywords(name: string, explicit?: readonly string[]): readon
   return [...new Set([...explicit, ...builtin])]
 }
 
+interface CompiledIndexDoc {
+  readonly docIdx: number
+  readonly name: string
+  readonly lowerName: string
+  readonly shortName: string
+  readonly category: string
+  readonly lowerCategory: string
+  readonly description: string
+  readonly parametersSummary: string
+  readonly docLength: number
+}
+
+interface PostingEntry {
+  readonly docIdx: number
+  readonly tf: number
+}
+
+interface CompiledBm25Index {
+  readonly fingerprint: string
+  readonly docs: readonly CompiledIndexDoc[]
+  readonly avgDocLen: number
+  readonly postings: ReadonlyMap<string, readonly PostingEntry[]>
+  readonly idfByTerm: ReadonlyMap<string, number>
+  readonly asciiVocab: readonly string[]
+}
+
+const MAX_COMPILED_INDEX_CACHE_ENTRIES = 24
+const compiledIndexByFingerprint = new Map<string, CompiledBm25Index>()
+const compiledIndexByEntriesRef = new WeakMap<readonly IndexedDeferredTool[], CompiledBm25Index>()
+let compiledIndexCacheHits = 0
+let compiledIndexCacheMisses = 0
+
+/** Clear the cached compiled BM25 inverted index and reset cache counters (used in unit tests). */
+export function clearToolSearchIndexCache(): void {
+  compiledIndexByFingerprint.clear()
+  compiledIndexCacheHits = 0
+  compiledIndexCacheMisses = 0
+}
+
 /**
- * Rank deferred tool entries against a user/model query using weighted local BM25 + exact-name boosting.
+ * Return BM25 inverted-index cache hit/miss counters and live cache entry count.
+ * @returns Hit count, miss count, and live compiled-index cache entry count.
+ */
+export function getToolSearchIndexCacheStats(): {
+  readonly hits: number
+  readonly misses: number
+  readonly size: number
+} {
+  return {
+    hits: compiledIndexCacheHits,
+    misses: compiledIndexCacheMisses,
+    size: compiledIndexByFingerprint.size,
+  }
+}
+
+function computeCatalogFingerprint(entries: readonly IndexedDeferredTool[]): string {
+  return entries
+    .map(entry =>
+      `${entry.name}\0${entry.category}\0${entry.description}\0${entry.keywords.join('\u0001')}\0${entry.parametersSummary}`,
+    )
+    .join('\u0002')
+}
+
+function compileBm25Index(entries: readonly IndexedDeferredTool[], fingerprint: string): CompiledBm25Index {
+  const docs: CompiledIndexDoc[] = []
+  const postingsBuilder = new Map<string, PostingEntry[]>()
+  const asciiVocabSet = new Set<string>()
+  let totalDocLen = 0
+
+  for (let docIdx = 0; docIdx < entries.length; docIdx += 1) {
+    const entry = entries[docIdx]
+    if (entry === undefined) continue
+    const counts = new Map<string, number>()
+    const addWeighted = (text: string, weight: number): void => {
+      for (const tok of tokenizeToolSearchText(text)) {
+        counts.set(tok, (counts.get(tok) ?? 0) + weight)
+        if (ASCII_TYPO_CANDIDATE_RE.test(tok)) {
+          asciiVocabSet.add(tok)
+        }
+      }
+    }
+    addWeighted(entry.name, 5)
+    addWeighted(entry.category, 3)
+    for (const kw of entry.keywords) addWeighted(kw, 3)
+    addWeighted(entry.description, 1.5)
+    addWeighted(entry.parametersSummary, 1)
+
+    let length = 0
+    for (const tf of counts.values()) length += tf
+    const docLength = Math.max(1, length)
+    totalDocLen += docLength
+
+    const lowerName = entry.name.toLowerCase()
+    const shortName = lowerName.startsWith('avenlo_') ? lowerName.slice('avenlo_'.length) : lowerName
+    docs.push({
+      docIdx,
+      name: entry.name,
+      lowerName,
+      shortName,
+      category: entry.category,
+      lowerCategory: entry.category.toLowerCase(),
+      description: entry.description,
+      parametersSummary: entry.parametersSummary,
+      docLength,
+    })
+
+    for (const [term, tf] of counts) {
+      let bucket = postingsBuilder.get(term)
+      if (bucket === undefined) {
+        bucket = []
+        postingsBuilder.set(term, bucket)
+      }
+      bucket.push({ docIdx, tf })
+    }
+  }
+
+  const docCount = Math.max(1, docs.length)
+  const avgDocLen = totalDocLen / docCount
+  const postings = new Map<string, readonly PostingEntry[]>()
+  const idfByTerm = new Map<string, number>()
+  for (const [term, list] of postingsBuilder) {
+    postings.set(term, list)
+    const df = list.length
+    idfByTerm.set(term, Math.log(1 + (docCount - df + 0.5) / (df + 0.5)))
+  }
+
+  return {
+    fingerprint,
+    docs,
+    avgDocLen: Math.max(1, avgDocLen),
+    postings,
+    idfByTerm,
+    asciiVocab: [...asciiVocabSet],
+  }
+}
+
+function getOrCompileBm25Index(entries: readonly IndexedDeferredTool[]): CompiledBm25Index {
+  const fingerprint = computeCatalogFingerprint(entries)
+  const refCached = compiledIndexByEntriesRef.get(entries)
+  if (refCached !== undefined && refCached.fingerprint === fingerprint) {
+    compiledIndexCacheHits += 1
+    return refCached
+  }
+  const byFingerprint = compiledIndexByFingerprint.get(fingerprint)
+  if (byFingerprint !== undefined) {
+    compiledIndexCacheHits += 1
+    compiledIndexByFingerprint.delete(fingerprint)
+    compiledIndexByFingerprint.set(fingerprint, byFingerprint)
+    compiledIndexByEntriesRef.set(entries, byFingerprint)
+    return byFingerprint
+  }
+
+  compiledIndexCacheMisses += 1
+  const compiled = compileBm25Index(entries, fingerprint)
+  compiledIndexByFingerprint.set(fingerprint, compiled)
+  while (compiledIndexByFingerprint.size > MAX_COMPILED_INDEX_CACHE_ENTRIES) {
+    const oldest = compiledIndexByFingerprint.keys().next().value
+    if (oldest === undefined) break
+    compiledIndexByFingerprint.delete(oldest)
+  }
+  compiledIndexByEntriesRef.set(entries, compiled)
+  return compiled
+}
+
+function collectWeightedQueryTerms(
+  trimmedQuery: string,
+  directTokens: readonly string[],
+  index: CompiledBm25Index,
+): ReadonlyMap<string, number> {
+  const termWeights = new Map<string, number>()
+  const addWeight = (term: string, weight: number): void => {
+    const existing = termWeights.get(term)
+    if (existing === undefined || weight > existing) {
+      termWeights.set(term, weight)
+    }
+  }
+
+  const hasNonStopwordToken = directTokens.some(tok => !SEARCH_CONDITIONAL_STOPWORDS.has(tok))
+  for (const token of directTokens) {
+    if (hasNonStopwordToken && SEARCH_CONDITIONAL_STOPWORDS.has(token)) continue
+    addWeight(token, 1)
+    const synonyms = SEARCH_SYNONYM_TOKEN_MAP.get(token)
+    if (synonyms !== undefined) {
+      for (const syn of synonyms) {
+        addWeight(syn, 0.65)
+      }
+    }
+    if (!index.postings.has(token) && ASCII_TYPO_CANDIDATE_RE.test(token)) {
+      for (const vocabTok of index.asciiVocab) {
+        if (Math.abs(vocabTok.length - token.length) > 1) continue
+        if (boundedDamerauLevenshtein(token, vocabTok, 1) === 1) {
+          addWeight(vocabTok, 0.55)
+        }
+      }
+    }
+  }
+
+  for (const rawPart of trimmedQuery.split(/[\s_/:-]+/u)) {
+    if (rawPart.length === 0) continue
+    const rawSynonyms = SEARCH_SYNONYM_TOKEN_MAP.get(rawPart)
+    if (rawSynonyms !== undefined) {
+      for (const syn of rawSynonyms) {
+        addWeight(syn, 0.65)
+      }
+    }
+  }
+  return termWeights
+}
+
+/**
+ * Rank deferred tool entries against a user/model query using a cached compiled BM25 inverted index,
+ * bilingual CN/EN synonym expansion, ASCII edit-distance-<=1 typo tolerance, and exact-name boosting.
  * @param entries - Candidate deferred tool catalog entries.
  * @param query - Natural language or identifier query (Chinese/English).
  * @param options - Optional category filter and result limit.
@@ -577,84 +935,106 @@ export function searchDeferredTools(
   query: string,
   options: { readonly category?: string; readonly limit?: number } = {},
 ): DeferredToolSearchHit[] {
+  if (entries.length === 0) return []
   const limit = Math.max(1, Math.min(12, options.limit ?? 5))
   const categoryFilter = options.category?.trim().toLowerCase()
-  const scoped = categoryFilter !== undefined && categoryFilter.length > 0
-    ? entries.filter(entry => entry.category.toLowerCase() === categoryFilter)
-    : entries
-  if (scoped.length === 0) return []
+  const hasCategoryFilter = categoryFilter !== undefined && categoryFilter.length > 0
 
+  const index = getOrCompileBm25Index(entries)
   const trimmedQuery = query.trim().toLowerCase()
-  const queryTokens = [...new Set(tokenizeToolSearchText(trimmedQuery))]
-  if (queryTokens.length === 0) {
-    return scoped.slice(0, limit).map(entry => ({
-      name: entry.name,
-      category: entry.category,
-      description: entry.description,
-      parametersSummary: entry.parametersSummary,
-      score: 1,
-      activated: entry.activated,
-    }))
+  const directTokens = [...new Set(tokenizeToolSearchText(trimmedQuery))]
+  if (directTokens.length === 0) {
+    const out: DeferredToolSearchHit[] = []
+    for (const doc of index.docs) {
+      if (hasCategoryFilter && doc.lowerCategory !== categoryFilter) continue
+      const liveEntry = entries[doc.docIdx]
+      out.push({
+        name: doc.name,
+        category: doc.category,
+        description: doc.description,
+        parametersSummary: doc.parametersSummary,
+        score: 1,
+        activated: liveEntry?.activated ?? false,
+      })
+      if (out.length >= limit) break
+    }
+    return out
   }
 
-  const docTokenCounts = scoped.map((entry) => {
-    const counts = new Map<string, number>()
-    const addWeighted = (text: string, weight: number): void => {
-      for (const tok of tokenizeToolSearchText(text)) {
-        counts.set(tok, (counts.get(tok) ?? 0) + weight)
-      }
-    }
-    addWeighted(entry.name, 5)
-    addWeighted(entry.category, 3)
-    for (const kw of entry.keywords) addWeighted(kw, 3)
-    addWeighted(entry.description, 1.5)
-    addWeighted(entry.parametersSummary, 1)
-    let length = 0
-    for (const value of counts.values()) length += value
-    return { entry, counts, length: Math.max(1, length) }
-  })
-
-  const docCount = docTokenCounts.length
-  const avgDocLen = docTokenCounts.reduce((acc, item) => acc + item.length, 0) / Math.max(1, docCount)
-  const docFreq = new Map<string, number>()
-  for (const token of queryTokens) {
-    let df = 0
-    for (const doc of docTokenCounts) {
-      if (doc.counts.has(token)) df += 1
-    }
-    docFreq.set(token, df)
-  }
-
+  const termWeights = collectWeightedQueryTerms(trimmedQuery, directTokens, index)
+  const scoresByDoc = new Float64Array(index.docs.length)
   const k1 = 1.2
   const b = 0.75
-  const scored: DeferredToolSearchHit[] = []
-  for (const { entry, counts, length } of docTokenCounts) {
-    let score = 0
-    if (entry.name.toLowerCase() === trimmedQuery) score += 20
-    else if (trimmedQuery.length >= 3 && entry.name.toLowerCase().includes(trimmedQuery)) score += 8
-    for (const [token, df] of docFreq) {
-      const tf = counts.get(token) ?? 0
-      if (tf === 0) continue
-      const idf = Math.log(1 + (docCount - df + 0.5) / (df + 0.5))
-      score += idf * ((tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (length / Math.max(1, avgDocLen)))))
+
+  for (const [term, queryWeight] of termWeights) {
+    const postings = index.postings.get(term)
+    if (postings === undefined) continue
+    const idf = index.idfByTerm.get(term) ?? 0
+    if (idf <= 0) continue
+    for (const { docIdx, tf } of postings) {
+      const doc = index.docs[docIdx]
+      if (doc === undefined) continue
+      if (hasCategoryFilter && doc.lowerCategory !== categoryFilter) continue
+      const denom = tf + k1 * (1 - b + b * (doc.docLength / index.avgDocLen))
+      scoresByDoc[docIdx] = (scoresByDoc[docIdx] ?? 0) + queryWeight * idf * ((tf * (k1 + 1)) / denom)
     }
+  }
+
+  const scored: DeferredToolSearchHit[] = []
+  const isSingleAsciiQuery = ASCII_TYPO_CANDIDATE_RE.test(trimmedQuery.replaceAll('_', ''))
+  for (let docIdx = 0; docIdx < index.docs.length; docIdx += 1) {
+    const doc = index.docs[docIdx]
+    if (doc === undefined) continue
+    if (hasCategoryFilter && doc.lowerCategory !== categoryFilter) continue
+
+    let score = scoresByDoc[docIdx] ?? 0
+    if (doc.lowerName === trimmedQuery) {
+      score += 20
+    } else if (trimmedQuery.length >= 3 && doc.lowerName.includes(trimmedQuery)) {
+      score += 8
+    } else if (isSingleAsciiQuery && trimmedQuery.length >= 4) {
+      if (boundedDamerauLevenshtein(trimmedQuery, doc.lowerName, 1) === 1
+        || boundedDamerauLevenshtein(trimmedQuery, doc.shortName, 1) === 1) {
+        score += 6
+      }
+    }
+
     if (score > 0) {
+      const liveEntry = entries[docIdx]
       scored.push({
-        name: entry.name,
-        category: entry.category,
-        description: entry.description,
-        parametersSummary: entry.parametersSummary,
+        name: doc.name,
+        category: doc.category,
+        description: doc.description,
+        parametersSummary: doc.parametersSummary,
         score: Number(score.toFixed(4)),
-        activated: entry.activated,
+        activated: liveEntry?.activated ?? false,
       })
     }
   }
+
   scored.sort((aHit, bHit) => bHit.score - aHit.score || aHit.name.localeCompare(bHit.name))
   return scored.slice(0, limit)
 }
 
 const SEARCH_TOOL_DESCRIPTION =
   '检索并激活延迟工具（shell/提问/待办/记忆/知识库/画图/图解/PTC/实践/看屏/搭子/桌宠/日程/目标/工作流/子代理/联网/任务/技能/交付）。'
+
+const SEARCH_TOOL_PARAMETERS = {
+  query: {
+    type: 'string',
+    required: true,
+    description: '关键词或工具名（如 "pwsh"、"remember"、"定时"）。',
+  },
+  category: {
+    type: 'string',
+    enum: [...DEFERRED_TOOL_CATEGORIES],
+    description: '分类。',
+  },
+  limit: {
+    type: 'integer',
+    description: '上限（1–12，默认 5）。',
+  },
+} as const satisfies ParameterSchemaSpec
 
 const SEARCH_TOOL_SCHEMA_BYTES = Buffer.byteLength(
   JSON.stringify({
@@ -663,22 +1043,7 @@ const SEARCH_TOOL_SCHEMA_BYTES = Buffer.byteLength(
     parameters: {
       type: 'object',
       additionalProperties: false,
-      properties: {
-        query: {
-          type: 'string',
-          required: true,
-          description: '关键词或工具名（如 "pwsh"、"remember"、"定时"）。',
-        },
-        category: {
-          type: 'string',
-          enum: [...DEFERRED_TOOL_CATEGORIES],
-          description: '分类。',
-        },
-        limit: {
-          type: 'integer',
-          description: '上限（1–12，默认 5）。',
-        },
-      },
+      properties: SEARCH_TOOL_PARAMETERS,
     },
   }),
   'utf8',
@@ -748,6 +1113,7 @@ interface StoredDeferredEntry {
   readonly keywords: readonly string[]
   readonly parametersSummary: string
   activated: boolean
+  prewarmedAtTurn?: number | undefined
   activeDisposer?: (() => void) | undefined
 }
 
@@ -757,12 +1123,21 @@ interface AgentDeferralState {
   readonly nonRestrictableNames: Set<string>
   readonly deniedInheritedNames: Set<string>
   readonly searchActivatedNames: Set<string>
+  readonly tempReadonlyExposureCounts: Map<string, number>
+  userTurnCount: number
   disposeDeny?: (() => void) | undefined
   searchToolDisposer?: (() => void) | undefined
   lastPrewarmedMessageKey?: string | undefined
   lastEmittedDeferredTools?: number | undefined
   pendingDeferralReport: boolean
   reportFlushScheduled: boolean
+  cachedCatalog?: readonly IndexedDeferredTool[] | undefined
+  cachedNonMcpCatalog?: readonly IndexedDeferredTool[] | undefined
+}
+
+function invalidateDeferralCatalogCache(state: AgentDeferralState): void {
+  state.cachedCatalog = undefined
+  state.cachedNonMcpCatalog = undefined
 }
 
 function countDeferredEntries(state: AgentDeferralState): number {
@@ -787,6 +1162,10 @@ interface PlanModeGuardLookup {
 
 interface PresetServiceLookup {
   serviceFor?(agent: Agent, name: string): unknown
+}
+
+interface LlmModelInfoLookup {
+  resolveModelInfo?(provider: string, model: string): Promise<unknown>
 }
 
 function readSessionProjectionState(ctx: Context, session: Session, key: string): unknown {
@@ -837,35 +1216,31 @@ function isGoalModeActiveForAgent(ctx: Context, agent: Agent): boolean {
   return typeof current['phase'] === 'string' && current['phase'] !== 'complete'
 }
 
-function isPlanActivationEvent(event: SessionEvent): boolean {
-  const eventType = event.type as string
-  const data: unknown = event.data
-  if (!isPlainRecord(data)) return false
-  if (eventType === 'plan/mode') {
-    return data['active'] === true
-  }
-  if (eventType === 'command/run' && data['name'] === 'plan') {
-    const args = typeof data['args'] === 'string' ? data['args'] : ''
-    return args.trim().toLowerCase() !== 'off'
-  }
-  return false
-}
+type ModeEventAction = 'promote-plan' | 'promote-goal' | 'sync' | 'none'
 
-function isGoalActivationEvent(event: SessionEvent): boolean {
-  const eventType = event.type as string
+function classifyModeEvent(event: SessionEvent): ModeEventAction {
+  const type: string = event.type
   const data: unknown = event.data
-  if (!isPlainRecord(data)) return false
-  if (eventType === 'goal/change') {
-    const action = typeof data['action'] === 'string' ? data['action'] : ''
-    const phase = typeof data['phase'] === 'string' ? data['phase'] : ''
-    return action !== 'clear' && phase !== 'complete'
+  if (type === 'plan/mode') {
+    return isPlainRecord(data) && data['active'] === true ? 'promote-plan' : 'sync'
   }
-  if (eventType === 'command/run' && data['name'] === 'goal') {
+  if (type === 'goal/change') {
+    if (isPlainRecord(data)) {
+      const action = typeof data['action'] === 'string' ? data['action'] : ''
+      const phase = typeof data['phase'] === 'string' ? data['phase'] : ''
+      if (action !== 'clear' && phase !== 'complete') return 'promote-goal'
+    }
+    return 'sync'
+  }
+  if (type === 'command/run' && isPlainRecord(data)) {
     const args = typeof data['args'] === 'string' ? data['args'] : ''
     const trimmed = args.trim().toLowerCase()
-    return trimmed.length > 0 && trimmed !== 'clear' && trimmed !== 'pause'
+    if (data['name'] === 'plan' && trimmed !== 'off') return 'promote-plan'
+    if (data['name'] === 'goal' && trimmed.length > 0 && trimmed !== 'clear' && trimmed !== 'pause') {
+      return 'promote-goal'
+    }
   }
-  return false
+  return 'none'
 }
 
 function extractPlainUserText(content: unknown): string {
@@ -904,6 +1279,7 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
   private readonly eagerAvenloTools: ReadonlySet<string>
   private readonly eagerInheritedTools: ReadonlySet<string>
   private readonly maxResultsPerSearch: number
+  private readonly prewarmTtlTurns: number
   private readonly agentStates = new Map<Agent, AgentDeferralState>()
   private readonly reconcilingAgents = new WeakSet<Agent>()
   private readonly modelToolUpdateCache = new Map<string, boolean>()
@@ -928,9 +1304,27 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
       ...(config.eagerTools ?? []),
     ])
     this.maxResultsPerSearch = Math.max(1, Math.min(12, config.maxResultsPerSearch ?? 5))
+    this.prewarmTtlTurns = Math.max(1, Math.min(20, Math.trunc(config.prewarmTtlTurns ?? DEFAULT_PREWARM_TTL_TURNS)))
 
     ctx.on('tools/post-execute', async (exec, result, next): Promise<PostToolDecision> => {
       const downstream = await next()
+      if (
+        !this.disposed
+        && this.enabled
+        && exec.agent !== undefined
+        && !(result.isError && result.error.info?.code === 'UNKNOWN_TOOL')
+      ) {
+        const execState = this.agentStates.get(exec.agent)
+        const usedEntry = execState?.entries.get(exec.name)
+        if (
+          execState !== undefined
+          && usedEntry !== undefined
+          && usedEntry.activated
+          && usedEntry.prewarmedAtTurn !== undefined
+        ) {
+          usedEntry.prewarmedAtTurn = execState.userTurnCount
+        }
+      }
       return this.recoverUnknownDeferredToolCall(exec, result, downstream)
     }, { global: true })
     ctx.on('agent/created', ({ agent }) => {
@@ -974,7 +1368,7 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
     }, { global: true })
     ctx.on('session/event', (session, event) => {
       if (this.disposed || !this.enabled) return
-      if ((event.type as string) === 'avenlo/tool-deferral') return
+      if (event.type === 'avenlo/tool-deferral') return
       const agent = this.findRootAgentBySession(session)
       if (agent === undefined) return
       this.inSessionEventDepth += 1
@@ -989,13 +1383,18 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
             : `text:${text}`
           this.handlePlainLanguagePrewarm(agent, msgKey, text)
         }
-        if (isPlanActivationEvent(event)) {
-          this.promoteDeferredTools(agent, PLAN_MODE_REQUIRED_TOOLS)
-        }
-        if (isGoalActivationEvent(event)) {
-          this.promoteDeferredTools(agent, GOAL_MODE_REQUIRED_TOOLS)
-        } else if ((event.type as string) === 'goal/change' || (event.type as string) === 'plan/mode') {
-          this.syncModeRequiredTools(agent)
+        switch (classifyModeEvent(event)) {
+          case 'promote-plan':
+            this.promoteDeferredTools(agent, PLAN_MODE_REQUIRED_TOOLS)
+            break
+          case 'promote-goal':
+            this.promoteDeferredTools(agent, GOAL_MODE_REQUIRED_TOOLS)
+            break
+          case 'sync':
+            this.syncModeRequiredTools(agent)
+            break
+          case 'none':
+            break
         }
         const state = this.agentStates.get(agent)
         if (state !== undefined && state.pendingDeferralReport && agent.session.seq > 0) {
@@ -1085,6 +1484,7 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
       activated: false,
     }
     state.entries.set(definition.name, entry)
+    invalidateDeferralCatalogCache(state)
     this.runSelfToolMutation(() => {
       this.withReconcilingGuard(agent, () => {
         this.ensureSearchToolMounted(agent, state)
@@ -1102,6 +1502,7 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
       const current = state.entries.get(definition.name)
       if (current === entry) {
         state.entries.delete(definition.name)
+        invalidateDeferralCatalogCache(state)
         state.ownRegisteredNames.delete(definition.name)
         this.runSelfToolMutation(() => {
           this.withReconcilingGuard(agent, () => {
@@ -1138,17 +1539,159 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
    * @param agent - Target Agent scope.
    * @returns Read-only snapshot of indexed deferred entries.
    */
+  private getCachedCatalog(state: AgentDeferralState): readonly IndexedDeferredTool[] {
+    if (state.cachedCatalog === undefined) {
+      const built: IndexedDeferredTool[] = []
+      for (const entry of state.entries.values()) {
+        built.push({
+          name: entry.definition.name,
+          category: entry.category,
+          description: entry.definition.description,
+          keywords: entry.keywords,
+          parametersSummary: entry.parametersSummary,
+          activated: entry.activated,
+        })
+      }
+      state.cachedCatalog = built
+    }
+    return state.cachedCatalog
+  }
+
+  private getCachedNonMcpCatalog(state: AgentDeferralState): readonly IndexedDeferredTool[] {
+    if (state.cachedNonMcpCatalog === undefined) {
+      const all = this.getCachedCatalog(state)
+      let hasMcp = false
+      for (const item of all) {
+        if (item.name.startsWith('mcp__')) {
+          hasMcp = true
+          break
+        }
+      }
+      state.cachedNonMcpCatalog = hasMcp
+        ? all.filter(item => !item.name.startsWith('mcp__'))
+        : all
+    }
+    return state.cachedNonMcpCatalog
+  }
+
+  /**
+   * Return the cached deferred-tool catalog registered for `agent`.
+   * @param agent - Owning root Agent whose deferred catalog is queried.
+   * @returns Indexed deferred tool entries, or an empty list when unregistered.
+   */
   listDeferredTools(agent: Agent): readonly IndexedDeferredTool[] {
     const state = this.agentStates.get(agent)
     if (state === undefined) return []
-    return [...state.entries.values()].map(entry => ({
-      name: entry.definition.name,
-      category: entry.category,
-      description: entry.definition.description,
-      keywords: entry.keywords,
-      parametersSummary: entry.parametersSummary,
-      activated: entry.activated,
-    }))
+    return this.getCachedCatalog(state)
+  }
+
+  /**
+   * List unactivated deferred tools strictly declaring static `planAccess === 'read'` for `agent`.
+   * Used by `avenlo_readonly_ptc` to grant strict read-only PTC discovery without exposing write tools.
+   */
+  listReadonlyDeferredTools(agent: Agent): readonly DeferredReadonlyToolDescriptor[] {
+    if (this.disposed || !this.enabled || !this.isRootAgent(agent)) return []
+    const state = this.agentStates.get(agent)
+    if (state === undefined) return []
+    const out: DeferredReadonlyToolDescriptor[] = []
+    for (const entry of state.entries.values()) {
+      const def = entry.definition
+      if (entry.activated) continue
+      if (def.name.startsWith('mcp__')) continue
+      if (def.planAccess !== 'read') continue
+      let clonedParams: Record<string, unknown> = {}
+      try {
+        const parsed: unknown = JSON.parse(JSON.stringify(def.parameters))
+        if (isPlainRecord(parsed)) clonedParams = parsed
+      } catch {
+        clonedParams = {}
+      }
+      out.push({
+        name: def.name,
+        definition: def,
+        schema: {
+          name: def.name,
+          description: def.description,
+          parameters: clonedParams,
+        },
+      })
+    }
+    return out
+  }
+
+  /**
+   * Temporarily expose one approved `planAccess === 'read'` deferred tool on `agent` across `runner`,
+   * preserving `ctx.tools.execute` guard enforcement and restoring deferral state symmetrically in `finally`.
+   */
+  async invokeReadonlyDeferredTool<T>(
+    agent: Agent,
+    toolName: string,
+    runner: () => Promise<T>,
+  ): Promise<T> {
+    if (this.disposed || !this.enabled || !this.isRootAgent(agent)) {
+      throw new Error('avenlo_readonly_ptc: 当前 Agent 无有效的只读延迟工具上下文。')
+    }
+    const state = this.agentStates.get(agent)
+    const entry = state?.entries.get(toolName)
+    if (
+      state === undefined
+      || entry === undefined
+      || entry.definition.name.startsWith('mcp__')
+      || entry.definition.planAccess !== 'read'
+    ) {
+      throw new Error(`avenlo_readonly_ptc: 工具 "${toolName}" 不在已批准的只读延迟允许列表中。`)
+    }
+
+    const prevCount = state.tempReadonlyExposureCounts.get(toolName) ?? 0
+    state.tempReadonlyExposureCounts.set(toolName, prevCount + 1)
+
+    if (!entry.activated && prevCount === 0) {
+      this.runSelfToolMutation(() => {
+        this.withReconcilingGuard(agent, () => {
+          if (entry.source === 'registered') {
+            if (entry.activeDisposer === undefined) {
+              entry.activeDisposer = agent.ctx.tools.register(entry.definition)
+            }
+          } else if (state.deniedInheritedNames.delete(toolName)) {
+            this.syncDenyRestriction(agent, state)
+          }
+        })
+      })
+    }
+
+    try {
+      return await runner()
+    } finally {
+      this.restoreReadonlyExposure(agent, state, toolName, entry)
+    }
+  }
+
+  private restoreReadonlyExposure(
+    agent: Agent,
+    state: AgentDeferralState,
+    toolName: string,
+    entry: StoredDeferredEntry,
+  ): void {
+    const nextCount = Math.max(0, (state.tempReadonlyExposureCounts.get(toolName) ?? 1) - 1)
+    if (nextCount === 0) {
+      state.tempReadonlyExposureCounts.delete(toolName)
+    } else {
+      state.tempReadonlyExposureCounts.set(toolName, nextCount)
+    }
+    const stillTracked = this.agentStates.get(agent) === state && state.entries.get(toolName) === entry
+    if (nextCount === 0 && stillTracked && !entry.activated && !this.disposed) {
+      this.runSelfToolMutation(() => {
+        this.withReconcilingGuard(agent, () => {
+          if (entry.source === 'registered') {
+            entry.activeDisposer?.()
+            entry.activeDisposer = undefined
+          } else {
+            state.deniedInheritedNames.add(toolName)
+            this.syncDenyRestriction(agent, state)
+          }
+        })
+      })
+    }
   }
 
   private recoverUnknownDeferredToolCall(
@@ -1226,14 +1769,7 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
     const queryLower = rawName.trim().toLowerCase()
     if (queryLower.length === 0) return []
 
-    const indexed: IndexedDeferredTool[] = [...state.entries.values()].map(entry => ({
-      name: entry.definition.name,
-      category: entry.category,
-      description: entry.definition.description,
-      keywords: entry.keywords,
-      parametersSummary: entry.parametersSummary,
-      activated: entry.activated,
-    }))
+    const indexed = this.getCachedCatalog(state)
     if (indexed.length === 0) return []
 
     const ranked: { readonly hit: IndexedDeferredTool; readonly rank: number }[] = []
@@ -1353,13 +1889,12 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
     }
     const lookup: OptionalServiceLookup = this.ctx
     const llm = lookup.get('llm')
-    if (!isPlainRecord(llm) || typeof llm['resolveModelInfo'] !== 'function') {
-      return
-    }
-    const resolveModelInfo = llm['resolveModelInfo'] as (provider: string, model: string) => Promise<unknown>
+    if (!isPlainRecord(llm)) return
+    const modelInfoLookup: LlmModelInfoLookup = llm
+    if (typeof modelInfoLookup.resolveModelInfo !== 'function') return
     const task = (async () => {
       try {
-        const info = await resolveModelInfo.call(llm, route.provider, route.model)
+        const info = await modelInfoLookup.resolveModelInfo?.(route.provider, route.model)
         if (this.disposed) return
         const supported = isPlainRecord(info)
           && (info['toolUpdate'] === 'addition-only' || info['toolUpdate'] === 'in-history')
@@ -1374,21 +1909,94 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
     await task
   }
 
+  private isToolModePinned(agent: Agent, name: string): boolean {
+    if (PLAN_MODE_REQUIRED_TOOLS.includes(name) && isPlanModeActiveForAgent(this.ctx, agent)) {
+      return true
+    }
+    if (GOAL_MODE_REQUIRED_TOOLS.includes(name) && isGoalModeActiveForAgent(this.ctx, agent)) {
+      return true
+    }
+    return false
+  }
+
   private handlePlainLanguagePrewarm(agent: Agent, msgKey: string, text: string): void {
     const state = this.agentStates.get(agent)
     if (state === undefined) return
     if (state.lastPrewarmedMessageKey === msgKey) return
     state.lastPrewarmedMessageKey = msgKey
+    state.userTurnCount += 1
+    const currentTurn = state.userTurnCount
 
     const sessionRecord: unknown = agent.session
     const isTurn2Plus = isPlainRecord(sessionRecord) && typeof sessionRecord['requestHeader'] === 'function'
       && agent.session.requestHeader() !== undefined
-    if (isTurn2Plus && (this.isPtcMode(agent) || !this.supportsDynamicToolUpdate(agent))) {
-      return
+    const allowPrewarmThisTurn = !(isTurn2Plus && (this.isPtcMode(agent) || !this.supportsDynamicToolUpdate(agent)))
+    const prewarmTools = allowPrewarmThisTurn ? detectPlainLanguageToolPrewarm(text) : []
+    const matchedSet = new Set(prewarmTools)
+
+    const expiredNames: string[] = []
+    for (const [name, entry] of state.entries) {
+      if (!entry.activated || entry.prewarmedAtTurn === undefined) continue
+      if (state.searchActivatedNames.has(name) || this.isToolModePinned(agent, name)) {
+        entry.prewarmedAtTurn = undefined
+        continue
+      }
+      if (matchedSet.has(name)) {
+        entry.prewarmedAtTurn = currentTurn
+        continue
+      }
+      if (
+        currentTurn - entry.prewarmedAtTurn >= this.prewarmTtlTurns
+        && (state.tempReadonlyExposureCounts.get(name) ?? 0) === 0
+      ) {
+        expiredNames.push(name)
+      }
     }
-    const tools = detectPlainLanguageToolPrewarm(text)
-    if (tools.length > 0) {
-      this.promoteDeferredTools(agent, tools)
+
+    if (expiredNames.length > 0) {
+      this.demotePrewarmedTools(agent, expiredNames)
+    }
+
+    if (prewarmTools.length > 0) {
+      this.promoteDeferredTools(agent, prewarmTools, { pin: false, prewarmTurn: currentTurn })
+    }
+  }
+
+  private demotePrewarmedTools(agent: Agent, names: readonly string[]): void {
+    const state = this.agentStates.get(agent)
+    if (state === undefined) return
+    let inheritedMaskChanged = false
+    let demotedCount = 0
+
+    this.runSelfToolMutation(() => {
+      this.withReconcilingGuard(agent, () => {
+        for (const name of names) {
+          const entry = state.entries.get(name)
+          if (entry === undefined || !entry.activated) continue
+          if (state.searchActivatedNames.has(name) || this.isToolModePinned(agent, name)) continue
+          if (entry.source === 'registered') {
+            entry.activeDisposer?.()
+            entry.activeDisposer = undefined
+          } else {
+            state.deniedInheritedNames.add(name)
+            inheritedMaskChanged = true
+          }
+          entry.activated = false
+          entry.prewarmedAtTurn = undefined
+          demotedCount += 1
+        }
+        if (demotedCount > 0) {
+          invalidateDeferralCatalogCache(state)
+        }
+
+        if (inheritedMaskChanged) {
+          this.syncDenyRestriction(agent, state)
+        }
+      })
+    })
+
+    if (demotedCount > 0) {
+      this.scheduleDeferralReport(agent, state, this.inAgentCreatedDepth > 0 || this.inSessionEventDepth > 0)
     }
   }
 
@@ -1445,12 +2053,17 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
     }
   }
 
-  private promoteDeferredTools(agent: Agent, names: readonly string[]): {
+  private promoteDeferredTools(
+    agent: Agent,
+    names: readonly string[],
+    options: { readonly pin?: boolean; readonly prewarmTurn?: number } = {},
+  ): {
     readonly newlyActivated: string[]
     readonly alreadyActive: string[]
   } {
     const state = this.agentStates.get(agent)
     if (state === undefined) return { newlyActivated: [], alreadyActive: [] }
+    const pin = options.pin !== false
     const newlyActivated: string[] = []
     const alreadyActive: string[] = []
     let inheritedMaskChanged = false
@@ -1460,27 +2073,35 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
         for (const name of names) {
           const entry = state.entries.get(name)
           if (entry === undefined) continue
-          state.searchActivatedNames.add(name)
+          if (pin) {
+            state.searchActivatedNames.add(name)
+            entry.prewarmedAtTurn = undefined
+          }
           if (entry.activated) {
+            if (!pin && entry.prewarmedAtTurn !== undefined && options.prewarmTurn !== undefined) {
+              entry.prewarmedAtTurn = options.prewarmTurn
+            }
             alreadyActive.push(name)
             continue
           }
           if (entry.source === 'registered') {
-            entry.activeDisposer = agent.ctx.tools.register(entry.definition)
+            if (entry.activeDisposer === undefined) {
+              entry.activeDisposer = agent.ctx.tools.register(entry.definition)
+            }
           } else {
             state.deniedInheritedNames.delete(name)
             inheritedMaskChanged = true
           }
           entry.activated = true
+          invalidateDeferralCatalogCache(state)
+          if (!pin) {
+            entry.prewarmedAtTurn = options.prewarmTurn ?? state.userTurnCount
+          }
           newlyActivated.push(name)
         }
 
         if (inheritedMaskChanged) {
-          state.disposeDeny?.()
-          state.disposeDeny = undefined
-          if (state.deniedInheritedNames.size > 0) {
-            state.disposeDeny = agent.ctx.tools.restrict({ deny: [...state.deniedInheritedNames] })
-          }
+          this.syncDenyRestriction(agent, state)
         }
       })
     })
@@ -1540,52 +2161,76 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
     }
   }
 
+  private isInheritedToolExemptFromDeferral(
+    state: AgentDeferralState,
+    name: string,
+    hasReadEdit: boolean,
+  ): boolean {
+    if (
+      name === RUN_CODE_NAME
+      || name === AVENLO_TOOLS_SEARCH_NAME
+      || name.startsWith('mcp__')
+      || this.eagerInheritedTools.has(name)
+      || state.ownRegisteredNames.has(name)
+      || state.nonRestrictableNames.has(name)
+      || state.searchActivatedNames.has(name)
+      || (state.tempReadonlyExposureCounts.get(name) ?? 0) > 0
+    ) {
+      return true
+    }
+    const existingPrewarmEntry = state.entries.get(name)
+    if (existingPrewarmEntry?.activated && existingPrewarmEntry.prewarmedAtTurn !== undefined) {
+      return true
+    }
+    return !hasReadEdit && SHELL_FALLBACK_TOOLS.has(name)
+  }
+
+  private syncDenyRestriction(agent: Agent, state: AgentDeferralState): void {
+    state.disposeDeny?.()
+    state.disposeDeny = undefined
+    if (state.deniedInheritedNames.size > 0) {
+      state.disposeDeny = agent.ctx.tools.restrict({ deny: [...state.deniedInheritedNames] })
+    }
+  }
+
+  private collectVisibleDefs(agent: Agent): Map<string, ToolDefinition> {
+    const defs = new Map<string, ToolDefinition>()
+    for (const schema of agent.ctx.tools.schemas(agent)) {
+      const def = agent.ctx.tools.get(schema.name, agent)
+      /* v8 ignore next -- every visible schema resolves to its live ToolDefinition */
+      if (def !== undefined) defs.set(schema.name, def)
+    }
+    return defs
+  }
+
   private deferInheritedToolsForAgent(agent: Agent, forceRefresh = false): void {
     if (this.disposed || !this.enabled || !this.deferInheritedTools || !this.isRootAgent(agent)) return
     if (this.reconcilingAgents.has(agent)) return
 
     this.withReconcilingGuard(agent, () => {
       const state = this.ensureAgentState(agent)
-      const visibleSchemas = agent.ctx.tools.schemas(agent)
-      const liveVisibleDefs = new Map<string, ToolDefinition>()
-      for (const schema of visibleSchemas) {
-        const def = agent.ctx.tools.get(schema.name, agent)
-        /* v8 ignore next -- every visible schema resolves to its live ToolDefinition */
-        if (def !== undefined) liveVisibleDefs.set(schema.name, def)
-      }
+      const liveVisibleDefs = this.collectVisibleDefs(agent)
       const visibleReadEdit = (
         (liveVisibleDefs.has('read') || state.entries.has('read'))
         && (liveVisibleDefs.has('edit') || state.entries.has('edit'))
       )
       const newlyVisibleToDeny: string[] = []
       for (const name of liveVisibleDefs.keys()) {
-        if (name === RUN_CODE_NAME || name === AVENLO_TOOLS_SEARCH_NAME) continue
-        if (name.startsWith('mcp__')) continue
-        if (this.eagerInheritedTools.has(name)) continue
-        if (state.ownRegisteredNames.has(name)) continue
-        if (state.nonRestrictableNames.has(name)) continue
-        if (state.searchActivatedNames.has(name)) continue
-        if (!visibleReadEdit && SHELL_FALLBACK_TOOLS.has(name)) continue
+        if (this.isInheritedToolExemptFromDeferral(state, name, visibleReadEdit)) continue
         if (!state.deniedInheritedNames.has(name)) {
           newlyVisibleToDeny.push(name)
         }
       }
       const deniedBecomingExempt: string[] = []
       for (const name of state.deniedInheritedNames) {
-        if (
-          name === RUN_CODE_NAME
-          || name === AVENLO_TOOLS_SEARCH_NAME
-          || name.startsWith('mcp__')
-          || this.eagerInheritedTools.has(name)
-          || state.ownRegisteredNames.has(name)
-          || state.nonRestrictableNames.has(name)
-          || state.searchActivatedNames.has(name)
-          || (!visibleReadEdit && SHELL_FALLBACK_TOOLS.has(name))
-        ) {
+        if (this.isInheritedToolExemptFromDeferral(state, name, visibleReadEdit)) {
           deniedBecomingExempt.push(name)
         }
       }
-      if (!forceRefresh && newlyVisibleToDeny.length === 0 && deniedBecomingExempt.length === 0) {
+      const hasStaleShellEntries = !visibleReadEdit && [...SHELL_FALLBACK_TOOLS].some(
+        shellName => state.entries.get(shellName)?.source === 'inherited',
+      )
+      if (!forceRefresh && newlyVisibleToDeny.length === 0 && deniedBecomingExempt.length === 0 && !hasStaleShellEntries) {
         if (state.entries.size > 0) {
           this.runSelfToolMutation(() => {
             this.ensureSearchToolMounted(agent, state)
@@ -1608,16 +2253,12 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
         state.disposeDeny = undefined
       }
 
-      const liveDefs = new Map<string, ToolDefinition>()
-      for (const schema of agent.ctx.tools.schemas(agent)) {
-        const def = agent.ctx.tools.get(schema.name, agent)
-        /* v8 ignore next -- every visible schema resolves to its live ToolDefinition */
-        if (def !== undefined) liveDefs.set(schema.name, def)
-      }
+      const liveDefs = this.collectVisibleDefs(agent)
 
       for (const [name, entry] of state.entries) {
         if (entry.source === 'inherited' && (!liveDefs.has(name) || name.startsWith('mcp__'))) {
           state.entries.delete(name)
+          invalidateDeferralCatalogCache(state)
         }
       }
       for (const name of [...state.deniedInheritedNames]) {
@@ -1638,19 +2279,14 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
           const existing = state.entries.get(shellName)
           if (existing !== undefined && existing.source === 'inherited') {
             state.entries.delete(shellName)
+            invalidateDeferralCatalogCache(state)
           }
         }
       }
 
       const targetDeny: string[] = []
       for (const name of liveDefs.keys()) {
-        if (name === RUN_CODE_NAME || name === AVENLO_TOOLS_SEARCH_NAME) continue
-        if (name.startsWith('mcp__')) continue
-        if (this.eagerInheritedTools.has(name)) continue
-        if (state.ownRegisteredNames.has(name)) continue
-        if (state.nonRestrictableNames.has(name)) continue
-        if (state.searchActivatedNames.has(name)) continue
-        if (!hasDedicatedReadEdit && SHELL_FALLBACK_TOOLS.has(name)) continue
+        if (this.isInheritedToolExemptFromDeferral(state, name, hasDedicatedReadEdit)) continue
         targetDeny.push(name)
       }
 
@@ -1689,6 +2325,7 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
             parametersSummary: summarizeToolParameters(def.parameters),
             activated: false,
           })
+          invalidateDeferralCatalogCache(state)
         }
       }
 
@@ -1757,6 +2394,8 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
         nonRestrictableNames: new Set(),
         deniedInheritedNames: new Set(),
         searchActivatedNames: new Set(),
+        tempReadonlyExposureCounts: new Map(),
+        userTurnCount: 0,
         pendingDeferralReport: false,
         reportFlushScheduled: false,
       }
@@ -1795,22 +2434,7 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
       planAccess: 'read',
       isConcurrencySafe: () => true,
       timeoutMs: 10_000,
-      parameters: {
-        query: {
-          type: 'string',
-          required: true,
-          description: '关键词或工具名（如 "pwsh"、"remember"、"定时"）。',
-        },
-        category: {
-          type: 'string',
-          enum: [...DEFERRED_TOOL_CATEGORIES],
-          description: '分类。',
-        },
-        limit: {
-          type: 'integer',
-          description: '上限（1–12，默认 5）。',
-        },
-      },
+      parameters: SEARCH_TOOL_PARAMETERS,
       output: SEARCH_OUTPUT,
       execute: (args, exec) => {
         exec.signal.throwIfAborted()
@@ -1825,7 +2449,7 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
           throw new Error('avenlo_tools_search: live root agent required')
         }
         const effectiveLimit = Math.min(this.maxResultsPerSearch, Math.max(1, args.limit ?? this.maxResultsPerSearch))
-        const catalog = this.listDeferredTools(agent).filter(item => !item.name.startsWith('mcp__'))
+        const catalog = this.getCachedNonMcpCatalog(state)
         const hits = searchDeferredTools(catalog, args.query, {
           ...(args.category === undefined ? {} : { category: args.category }),
           limit: effectiveLimit,
@@ -1895,9 +2519,11 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
             }
           }
           state.entries.clear()
+          invalidateDeferralCatalogCache(state)
           state.ownRegisteredNames.clear()
           state.nonRestrictableNames.clear()
           state.searchActivatedNames.clear()
+          state.tempReadonlyExposureCounts.clear()
         }
       }
     })

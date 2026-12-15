@@ -343,7 +343,7 @@ export function registerMemoryTools(
         const signal = control(exec.agent, exec.signal)
         await store.syncIfStaleOnDisk({ readOnly: true }).catch(() => false)
         signal.throwIfAborted()
-        const view = memoryView(agent.ctx, agent.session.id)
+        const view = store.applySessionPolicyToView(memoryView(agent.ctx, agent.session.id))
         const report = store.inspectHealth(view)
         const filtered = args.domain === undefined
           ? report.topicBuckets
@@ -391,10 +391,21 @@ export function registerMemoryTools(
       async execute(args, exec) {
         const signal = control(exec.agent, exec.signal)
         const readOnly = agent.ctx.tools.isReadOnly(exec)
-        const view = memoryView(agent.ctx, agent.session.id)
+        const view = store.applySessionPolicyToView(memoryView(agent.ctx, agent.session.id))
         const requestedLimit = args.limit ?? 5
         if (!Number.isInteger(requestedLimit) || requestedLimit < 1 || requestedLimit > 20) {
           throw new Error('memory: limit 必须为 1 到 20 之间的整数。')
+        }
+        if (view.lens === 'incognito') {
+          return {
+            mode: 'keyword' as const,
+            records: [],
+            result: JSON.stringify({
+              records: [],
+              recallMode: store.recallMode(),
+              note: '当前会话已开启无痕模式，本会话不召回历史记忆。',
+            }),
+          }
         }
         const recallStrategy = recallOptions?.getRecallStrategy?.() ?? 'lexical'
         const hasSecondaryFilter = args.domain !== undefined
@@ -460,7 +471,7 @@ export function registerMemoryTools(
           ...(args.domain === undefined ? {} : { domain: args.domain }),
           recordIds: displayRecords.map(r => r.id),
         })
-        const crossWorkspaceReferences = args.cross_workspace === true
+        const crossWorkspaceReferences = args.cross_workspace === true && view.lens !== 'workspace'
           ? store.recallCrossWorkspace(args.query, view, Math.min(requestedLimit, 5)).map(({ record, sourceWorkspaceId }) => ({
             id: record.id,
             workspaceId: sourceWorkspaceId,

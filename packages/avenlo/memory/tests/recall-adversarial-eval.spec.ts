@@ -430,6 +430,22 @@ describe('Memory adversarial recall benchmark (Item 19)', () => {
         },
       ]
 
+      // Warm up BM25 index, stable-context cache, and recall paths before measuring steady-state p95 latency
+      store.search('__warmup_noop_probe__', undefined, 5, viewAlpha)
+      await store.recallDetailed('__warmup_noop_probe__', viewAlpha, undefined, 5, undefined, { readOnly: true })
+      await store.renderRecalledContextAsyncDetailed(
+        viewAlpha.sessionId,
+        new Set(),
+        '__warmup_noop_probe__',
+        viewAlpha,
+        2048,
+        5,
+        undefined,
+        undefined,
+        undefined,
+        new Set(),
+      )
+
       const latencies: number[] = []
       let mrrSum = 0
       let r1Sum = 0

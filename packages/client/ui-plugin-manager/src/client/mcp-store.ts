@@ -132,7 +132,7 @@ export function parseCliArgs(raw: string): string[] {
 }
 
 /** Initial state before the MCP panel is rendered. */
-export function initialMcpServersState(): McpServersState {
+function initialMcpServersState(): McpServersState {
   return {
     status: 'idle',
     refreshing: false,
@@ -176,7 +176,10 @@ export class McpServersController {
     this.ctx = ctx
   }
 
-  /** Read the current state snapshot. */
+  /**
+   * Read the current state snapshot.
+   * @returns Current MCP servers UI state snapshot.
+   */
   getSnapshot(): McpServersState {
     return this.store.getSnapshot()
   }
@@ -186,7 +189,10 @@ export class McpServersController {
     this.disposed = true
   }
 
-  /** Build the stable slot face passed to {@link McpServersPanel}. */
+  /**
+   * Build the stable slot face passed to {@link McpServersPanel}.
+   * @returns Slot face exposing reactive hook and mutation handlers.
+   */
   face(): McpServersFace {
     return {
       hooks: { mcpServers: this.store },
@@ -211,7 +217,10 @@ export class McpServersController {
     }
   }
 
-  /** Refresh server list from Host. */
+  /**
+   * Refresh server list from Host.
+   * @param isRefresh - Whether this load is a background refresh over an existing snapshot.
+   */
   async load(isRefresh = false): Promise<void> {
     if (this.isDisposed()) return
     const probe = this.probe()
@@ -253,15 +262,22 @@ export class McpServersController {
     }
   }
 
+  /** Open the Add MCP Server modal. */
   openAdd(): void {
     this.patch({ addOpen: true, addError: null })
   }
 
+  /** Close the Add MCP Server modal unless a create request is currently in flight. */
   closeAdd(): void {
     if (this.store.getSnapshot().adding) return
     this.patch({ addOpen: false, addError: null })
   }
 
+  /**
+   * Persist and mount a new managed MCP server via the Host probe.
+   * @param input - New server configuration payload.
+   * @returns True when the server was added and refreshed cleanly.
+   */
   async addServer(input: McpServerCreateInput): Promise<boolean> {
     const probe = this.probe()
     if (typeof probe?.mcpAddServer !== 'function') {
@@ -296,6 +312,11 @@ export class McpServersController {
     }
   }
 
+  /**
+   * Enable or disable a managed MCP server entry.
+   * @param serverName - Unique server namespace.
+   * @param enabled - Desired active state.
+   */
   async setEnabled(serverName: string, enabled: boolean): Promise<void> {
     const probe = this.probe()
     if (typeof probe?.mcpSetServerEnabled !== 'function') return
@@ -321,6 +342,10 @@ export class McpServersController {
     }
   }
 
+  /**
+   * Run a one-click reconnect and tool-discovery diagnostic for one server.
+   * @param serverName - Unique server namespace.
+   */
   async reconnect(serverName: string): Promise<void> {
     const probe = this.probe()
     if (typeof probe?.mcpReconnectServer !== 'function') return
@@ -376,15 +401,21 @@ export class McpServersController {
     }
   }
 
+  /**
+   * Open the delete confirmation modal for a managed server.
+   * @param server - Target server selected for removal.
+   */
   requestDelete(server: McpServerInfo): void {
     this.patch({ deleteTarget: server })
   }
 
+  /** Dismiss the delete confirmation modal unless removal is currently in flight. */
   cancelDelete(): void {
     if (this.store.getSnapshot().deleting) return
     this.patch({ deleteTarget: null })
   }
 
+  /** Remove the currently targeted managed MCP server from Host configuration. */
   async confirmDelete(): Promise<void> {
     const target = this.store.getSnapshot().deleteTarget
     const probe = this.probe()
@@ -417,6 +448,7 @@ export class McpServersController {
     }
   }
 
+  /** Clear the currently displayed toast notice. */
   dismissNotice(): void {
     this.patch({ notice: null })
   }

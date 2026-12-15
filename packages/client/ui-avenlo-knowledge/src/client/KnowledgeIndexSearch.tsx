@@ -1,7 +1,7 @@
 /** Test retrieval against an existing workspace index with optional path prefix and file-format filters. */
 import { Fragment, useEffect, useRef, useState } from 'react'
 import type * as React from 'react'
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, isImeComposing } from '@deepseek-ai/dsh-client-ui-primitives'
 import type {
   KnowledgeFileFormat,
   KnowledgeSearchFilter,
@@ -10,7 +10,7 @@ import type {
 } from '@deepseek-ai/dsh-avenlo-knowledge/types'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import css from './KnowledgeEntry.module.css'
-import { formatKnowledgeError, isKnowledgeImeComposing, type KnowledgeUiKey, type NS } from './locales.ts'
+import { formatKnowledgeError, type KnowledgeUiKey, type NS } from './locales.ts'
 import { KnowledgeCitations, type PrefillKnowledgeDraft, type RenderKnowledgeOriginal } from './KnowledgeCitations.tsx'
 import { verifiedPdfCitations } from './knowledge-citation.ts'
 import {
@@ -311,7 +311,7 @@ export function KnowledgeIndexSearch({
               setPathPrefix(event.currentTarget.value)
             }}
             onKeyDown={(event) => {
-              if (isKnowledgeImeComposing(event)) {
+              if (isImeComposing(event)) {
                 if (event.key === 'Enter' || event.key === 'Escape') {
                   event.preventDefault()
                   event.stopPropagation()
@@ -365,7 +365,7 @@ export function KnowledgeIndexSearch({
               setQuery(event.currentTarget.value)
             }}
             onKeyDown={(event) => {
-              if (isKnowledgeImeComposing(event)) {
+              if (isImeComposing(event)) {
                 if (event.key === 'Enter' || event.key === 'Escape') {
                   event.preventDefault()
                   event.stopPropagation()

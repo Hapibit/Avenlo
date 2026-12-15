@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
-import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import type { Message } from '@deepseek-ai/dsh-llm'
 import { parseRealtimeDelegation } from './handoff.js'
 import { hasToolCalls, textFromBlocks } from './text.js'
 
@@ -14,6 +14,7 @@ interface CompanionStyleLike {
   filler?: boolean
   selfMock?: boolean
   custom?: string
+  userAddresses?: unknown
 }
 
 interface CompanionSnapshotLike {
@@ -62,7 +63,41 @@ function text(value: unknown): string {
 
 /** User-authored persona text must not break the <companion> section. */
 function clean(value: unknown, max: number): string {
-  return text(value).replaceAll(/<\/?companion>/giu, '').replaceAll(/\s+/gu, ' ').slice(0, max)
+  return text(value).replaceAll(/<\/?companion>/giu, '').replaceAll(/\s+/gu, ' ').trim().slice(0, max)
+}
+
+const USER_ADDRESS_SCENE_LABELS: Readonly<Record<string, string>> = {
+  casual: '轻松闲聊',
+  focus: '专注做事',
+  late_night: '深夜',
+  hype: '开心庆祝',
+}
+
+const VOICE_CREDENTIAL_LIKE_RE = new RegExp([
+  String.raw`\b(?:gh[pousr]_[a-z0-9_]{20,}|github_pat_[a-z0-9_]{20,}|glpat-[a-z0-9_-]{16,}`,
+  String.raw`xox[baprs]-[a-z0-9-]{10,}|AIza[0-9a-z_-]{20,}|(?:sk|AKIA)[-_]?[a-z0-9_-]{12,})\b`,
+  String.raw`(?:api[ _-]?key|密钥|密码|口令|password|passphrase|token)\s*(?:是|为|[:=：])\s*\S+`,
+].join('|'), 'iu')
+
+function formatUserAddresses(raw: unknown): string {
+  if (!Array.isArray(raw) || raw.length === 0) return ''
+  const seen = new Set<string>()
+  const formatted: string[] = []
+  for (const entry of raw) {
+    if (!isRecord(entry)) continue
+    const safeName = clean(entry.name, 24)
+    if (safeName.length === 0 || VOICE_CREDENTIAL_LIKE_RE.test(safeName)) continue
+    const dedupKey = safeName.toLowerCase()
+    if (seen.has(dedupKey)) continue
+    seen.add(dedupKey)
+    const rawScene = typeof entry.scene === 'string' ? entry.scene.trim() : ''
+    const sceneLabel = Object.hasOwn(USER_ADDRESS_SCENE_LABELS, rawScene)
+      ? USER_ADDRESS_SCENE_LABELS[rawScene]
+      : undefined
+    formatted.push(sceneLabel === undefined ? `「${safeName}」` : `「${safeName}」（${sceneLabel}）`)
+    if (formatted.length >= 8) break
+  }
+  return formatted.join('、')
 }
 
 function styleLine(style: CompanionStyleLike | undefined): string {
@@ -82,6 +117,8 @@ function styleLine(style: CompanionStyleLike | undefined): string {
   if (style.selfMock === true) parts.push('self-mock=on')
   const custom = clean(style.custom, 200)
   if (custom.length > 0) parts.push(`custom=${custom}`)
+  const userAddresses = formatUserAddresses(style.userAddresses)
+  if (userAddresses.length > 0) parts.push(`userAddresses=${userAddresses}`)
   return parts.join('; ')
 }
 
@@ -392,18 +429,18 @@ function summarizeTurnText(value: string): string {
   return value.replaceAll(/<\/?recent_conversation>/giu, '').replaceAll(/\s+/gu, ' ').trim().slice(0, 160)
 }
 
-function extractTurnLine(event: SessionEvent): string | undefined {
-  if (event.type === 'user/message') {
-    const raw = textFromBlocks(event.data.content)
+function extractTurnLine(message: Message): string | undefined {
+  if (message.role === 'user') {
+    const raw = textFromBlocks(message.content)
     if (!raw) return undefined
     const envelopeIdx = raw.indexOf('<realtime_delegation>')
     const delegated = envelopeIdx >= 0 ? parseRealtimeDelegation(raw.slice(envelopeIdx)) : undefined
     const textValue = summarizeTurnText(delegated?.input ?? raw)
     return textValue ? `User: ${textValue}` : undefined
   }
-  if (event.type === 'assistant/message') {
-    if (hasToolCalls(event.data.message.content)) return undefined
-    const textValue = summarizeTurnText(textFromBlocks(event.data.message.content))
+  if (message.role === 'assistant') {
+    if (hasToolCalls(message.content)) return undefined
+    const textValue = summarizeTurnText(textFromBlocks(message.content))
     return textValue ? `Assistant: ${textValue}` : undefined
   }
   return undefined
@@ -418,21 +455,20 @@ function extractTurnLine(event: SessionEvent): string | undefined {
  */
 export function renderRecentConversationContext(ctx: Context, sessionId: string): string {
   if (typeof ctx.get !== 'function') return ''
-  let events: readonly SessionEvent[] = []
+  let messages: readonly Message[] = []
   try {
     const agents = ctx.get('agents')
     const agent = agents?.roots().find(candidate => candidate.session.id === sessionId)
     if (agent === undefined) return ''
-    // oxlint-disable-next-line typescript/no-deprecated -- Read-only voice startup snapshot reads recent turns.
-    events = agent.session.snapshotEvents()
+    messages = agent.session.deriveMessages()
   } catch {
     return ''
   }
   const selected: string[] = []
   let total = 0
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index]
-    const line = extractTurnLine(event)
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    const line = extractTurnLine(message)
     if (line === undefined) continue
     const sep = selected.length > 0 ? 1 : 0
     const nextTotal = total + sep + line.length

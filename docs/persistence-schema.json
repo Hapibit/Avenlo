@@ -26839,7 +26839,7 @@
       "digest": "ca4d782271911e4ac737853223220b4429b902a75b7daeeed3b8dadde47d9355",
       "names": [],
       "sources": [
-        "packages/avenlo/explain/src/tool-deferral.ts:32"
+        "packages/avenlo/explain/src/tool-deferral.ts:33"
       ]
     },
     {
@@ -27023,7 +27023,7 @@
       "digest": "db732b2b4aa62e212459ea3d47a92c39c98627ee1254a7b936433fc1d10e7183",
       "names": [],
       "sources": [
-        "packages/avenlo/companion/src/generation.ts:364"
+        "packages/avenlo/companion/src/generation.ts:365"
       ]
     },
     {

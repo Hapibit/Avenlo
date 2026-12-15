@@ -1,6 +1,7 @@
-/** Companion first-screen living dashboard: compact identity & vitals, collapsible growth details, mind digest, and flat controls. */
+/** Companion identity, daily briefing and on-demand details. */
 import type React from 'react'
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
 import type { BodyAction, CompanionSnapshot, PersonaRecord } from '@deepseek-ai/dsh-avenlo-companion/types'
 import { needsSensitiveConfirmation } from '@deepseek-ai/dsh-avenlo-memory/confirmation-policy'
@@ -30,9 +31,10 @@ import type {
   MemoryChangeSubscription,
   PersonalTodoActions,
 } from './types.ts'
-import { vitalReservePercent } from './lifestyle-helpers.ts'
+import { emotionTone, physicalVitalTone, vitalReservePercent } from './lifestyle-helpers.ts'
 import { formatFriendlyMemoryError } from './ui-helpers.ts'
 import css from './CompanionLifeHero.module.css'
+import lifeCss from './LifestylePanels.module.css'
 
 const DEFAULT_VOICE_HOTKEY = 'Alt+Space'
 
@@ -242,9 +244,7 @@ export interface CompanionLifeHeroProps {
 }
 
 /**
- * Render the calm first-screen companion dashboard: single-line identity & status,
- * low-saturation 4px monochromatic vitals, collapsible growth & milestone disclosure,
- * compact mind cues, and flat hairline-divided companion controls.
+ * Show daily actions first and keep reserves, learning and preferences in disclosures.
  * @param props - Companion snapshots, memory digest candidates, and optional Remote callbacks.
  * @returns Accessible `<section>` hero dashboard.
  */
@@ -271,7 +271,6 @@ export function CompanionLifeHero({
   onOpenTodos,
   onOpenMemory,
 }: CompanionLifeHeroProps): React.JSX.Element {
-  const controlId = useId()
   const [snapshot, setSnapshot] = useState<CompanionLifeHeroSnapshot | null>(initialSnapshot ?? null)
   const [budget, setBudget] = useState<CompanionProactiveBudget>(() => ({
     ...DEFAULT_HERO_BUDGET,
@@ -926,529 +925,525 @@ export function CompanionLifeHero({
 
   return (
     <section className={css.lifeHero} aria-label={t('heroDashboardTitle')} data-avenlo-life-hero="">
-      <header className={css.identityHeader}>
-        <div className={css.identityPrimary}>
-          <div className={css.nameRow}>
-            <h2 className={css.companionHeading}>{companionNameVal}</h2>
-            <span className={css.identityMeta} data-stage={stageId}>{identityMeta}</span>
-          </div>
-          <p
-            className={css.statusLine}
-            data-has-moment={activePetMoment !== undefined ? 'true' : undefined}
-            data-state={effectiveSilent ? 'silent' : 'alive'}
-          >
-            {statusLine}
-          </p>
-          {(actions?.actBody !== undefined || actions?.generateSilently !== undefined) && (
-            <div className={css.heroActionBar}>
-              {actions.actBody !== undefined && (
-                <div className={css.heroBodyActions}>
-                  <fieldset className={css.heroActionButtons} aria-label={t('lifeBodyActions')}>
-                    {([
-                      ['comfort', 'lifeComfort'],
-                      ['annoy', 'lifeAnnoy'],
-                      ['calm', 'lifeCalm'],
-                    ] as const).map(([action, labelKey]) => (
-                      <button
-                        key={action}
-                        type="button"
-                        className={css.heroActionBtn}
-                        data-active={activeBodyAction === action ? 'true' : undefined}
-                        disabled={busy}
-                        onClick={() => { triggerBodyAction(action) }}
-                      >
-                        {renderActionGlyph(action)}
-                        {t(labelKey)}
-                      </button>
-                    ))}
-                  </fieldset>
-                  <BodyActionFeedback feedback={bodyFeedback} t={t} className={css.heroActionFeedback} />
-                </div>
-              )}
-              {actions.generateSilently !== undefined && (
-                <div className={css.heroQuickTasks}>
-                  <button
-                    type="button"
-                    className={css.heroQuickActionBtn}
-                    disabled={busy}
-                    onClick={() => { triggerQuickTask('diary') }}
-                  >
-                    {renderActionGlyph('diary')}
-                    {t(quickTaskBusyKind === 'diary' ? 'heroWriteDiaryBusy' : 'heroWriteDiaryBtn')}
-                  </button>
-                  <button
-                    type="button"
-                    className={css.heroQuickActionBtn}
-                    disabled={busy}
-                    onClick={() => { triggerQuickTask('dayplan') }}
-                  >
-                    {renderActionGlyph('dayplan')}
-                    {t(quickTaskBusyKind === 'dayplan' ? 'heroPlanTodayBusy' : 'heroPlanTodayBtn')}
-                  </button>
-                  {quickTaskDoneKind !== null && quickTaskNotice !== null && (
-                    <span className={css.consolidateNote} role="status">
-                      {quickTaskNotice}
-                      {onOpenLifestyle !== undefined && (
-                        <button type="button" className={css.heroInlineLinkBtn} onClick={onOpenLifestyle}>
-                          {t('heroViewLifestyle')}
-                        </button>
-                      )}
-                    </span>
-                  )}
-                </div>
-              )}
+      <div className={css.today}>
+        <header className={css.identityHeader}>
+          <div className={css.identityPrimary}>
+            <div className={css.nameRow}>
+              <h2 className={css.companionHeading}>{companionNameVal}</h2>
+              <span className={css.identityMeta} data-stage={stageId}>{identityMeta}</span>
             </div>
-          )}
-        </div>
-
-        <div className={css.vitalsCompact}>
-          {([
-            ['satiety', 'heroVitalSatiety', satietyPct],
-            ['hydration', 'heroVitalHydration', hydrationPct],
-            ['energy', 'heroVitalEnergy', energyPct],
-          ] as const).map(([vitalId, vitalKey, pct]) => {
-            const vitalName = t(vitalKey)
-            return (
-              <div key={vitalId} className={css.vitalRow} data-vital={vitalId} data-level={vitalLevel(pct)}>
-                <span className={css.vitalLabel}>{vitalName}</span>
-                <span className={css.vitalTrack}>
-                  <meter
-                    className={css.srMeter}
-                    min={0}
-                    max={100}
-                    value={pct}
-                    aria-label={vitalName}
-                    aria-valuenow={pct}
-                  />
-                  <span
-                    className={css.vitalFill}
-                    style={{ transform: `scaleX(${pct / 100})` }}
-                    aria-hidden="true"
-                  />
-                </span>
-                <span className={css.vitalPct}>{pct}%</span>
-              </div>
-            )
-          })}
-        </div>
-      </header>
-
-      {(visibleBriefingItems.length > 0 || (dueStudyReviewCount > 0 && onOpenStudyReview !== undefined)) && (
-        <div className={css.briefingCluster}>
-          {visibleBriefingItems.length > 0 && (
-            <section className={css.briefingCard} aria-label={t('briefingTitle')} data-avenlo-daily-briefing="">
-              <div className={css.briefingHeader}>
-                <div className={css.briefingTitleGroup}>
-                  <span className={css.briefingHeading}>{t('briefingTitle')}</span>
-                  <span className={css.briefingCountBadge}>
-                    {t('briefingCount', { count: visibleBriefingItems.length })}
-                  </span>
-                </div>
-                {onOpenTodos !== undefined && (
-                  <button type="button" className={css.heroInlineLinkBtn} onClick={onOpenTodos}>
-                    {t('briefingOpenTodos')}
-                  </button>
+            <p
+              className={`${css.statusLine} ${lifeCss[emotionTone(rawMood).mood]}`}
+              data-has-moment={activePetMoment !== undefined ? 'true' : undefined}
+              data-state={effectiveSilent ? 'silent' : 'alive'}
+            >
+              {statusLine}
+            </p>
+            {(actions?.actBody !== undefined || actions?.generateSilently !== undefined) && (
+              <div className={css.heroActionBar}>
+                {actions.actBody !== undefined && (
+                  <div className={css.heroBodyActions}>
+                    <fieldset className={css.heroActionButtons} aria-label={t('lifeBodyActions')}>
+                      {([
+                        ['comfort', 'lifeComfort'],
+                        ['annoy', 'lifeAnnoy'],
+                        ['calm', 'lifeCalm'],
+                      ] as const).map(([action, labelKey]) => (
+                        <button
+                          key={action}
+                          type="button"
+                          className={css.heroActionBtn}
+                          data-primary={action === 'comfort' ? 'true' : undefined}
+                          data-active={activeBodyAction === action ? 'true' : undefined}
+                          disabled={busy}
+                          onClick={() => { triggerBodyAction(action) }}
+                        >
+                          {renderActionGlyph(action)}
+                          {t(labelKey)}
+                        </button>
+                      ))}
+                    </fieldset>
+                    <BodyActionFeedback feedback={bodyFeedback} t={t} className={css.heroActionFeedback} />
+                  </div>
+                )}
+                {actions.generateSilently !== undefined && (
+                  <div className={css.heroQuickTasks}>
+                    <button
+                      type="button"
+                      className={css.heroQuickActionBtn}
+                      disabled={busy}
+                      onClick={() => { triggerQuickTask('diary') }}
+                    >
+                      {renderActionGlyph('diary')}
+                      {t(quickTaskBusyKind === 'diary' ? 'heroWriteDiaryBusy' : 'heroWriteDiaryBtn')}
+                    </button>
+                    <button
+                      type="button"
+                      className={css.heroQuickActionBtn}
+                      disabled={busy}
+                      onClick={() => { triggerQuickTask('dayplan') }}
+                    >
+                      {renderActionGlyph('dayplan')}
+                      {t(quickTaskBusyKind === 'dayplan' ? 'heroPlanTodayBusy' : 'heroPlanTodayBtn')}
+                    </button>
+                    {quickTaskDoneKind !== null && quickTaskNotice !== null && (
+                      <span className={css.consolidateNote} role="status">
+                        {quickTaskNotice}
+                        {onOpenLifestyle !== undefined && (
+                          <button type="button" className={css.heroInlineLinkBtn} onClick={onOpenLifestyle}>
+                            {t('heroViewLifestyle')}
+                          </button>
+                        )}
+                      </span>
+                    )}
+                  </div>
                 )}
               </div>
-              <ul className={css.briefingList}>
-                {visibleBriefingItems.map((item) => {
-                  const completable = canCompleteBriefingItem(item)
-                  const jumpTarget = jumpForBriefingItem(item)
-                  const urgent = item.triggerCue === 'overdue' || item.triggerCue === 'due-soon'
+            )}
+          </div>
+        </header>
+
+        {(visibleBriefingItems.length > 0 || (dueStudyReviewCount > 0 && onOpenStudyReview !== undefined)) && (
+          <div className={css.briefingCluster}>
+            {visibleBriefingItems.length > 0 && (
+              <section className={css.briefingCard} aria-label={t('briefingTitle')} data-avenlo-daily-briefing="">
+                <div className={css.briefingHeader}>
+                  <div className={css.briefingTitleGroup}>
+                    <span className={css.briefingHeading}>{t('briefingTitle')}</span>
+                    <span className={css.briefingCountBadge}>
+                      {t('briefingCount', { count: visibleBriefingItems.length })}
+                    </span>
+                  </div>
+                  {onOpenTodos !== undefined && !visibleBriefingItems.some(item => jumpForBriefingItem(item)?.onClick === onOpenTodos) && (
+                    <button type="button" className={css.heroInlineLinkBtn} onClick={onOpenTodos}>
+                      {t('briefingOpenTodos')}
+                    </button>
+                  )}
+                </div>
+                <ul className={css.briefingList}>
+                  {visibleBriefingItems.map((item) => {
+                    const completable = canCompleteBriefingItem(item)
+                    const jumpTarget = jumpForBriefingItem(item)
+                    const urgent = item.triggerCue === 'overdue' || item.triggerCue === 'due-soon'
+                    return (
+                      <li key={item.id} className={css.briefingRow} data-source={item.source} data-cue={item.triggerCue}>
+                        {completable ? (
+                          <button
+                            type="button"
+                            className={css.briefingCheckBtn}
+                            aria-label={t('briefingCompleteAria', { text: item.text })}
+                            title={t('briefingCompleteAction')}
+                            disabled={busy}
+                            onClick={() => { completeBriefingItem(item) }}
+                          >
+                            <span className={css.briefingCheckRing} aria-hidden="true" />
+                          </button>
+                        ) : (
+                          <span className={css.briefingBullet} aria-hidden="true" />
+                        )}
+                        <span className={css.briefingSourceTag}>{t(BRIEFING_SOURCE_KEYS[item.source])}</span>
+                        <span className={css.briefingText}>{item.text}</span>
+                        <span className={css.briefingCuePill} data-urgent={urgent ? 'true' : undefined}>
+                          {t(BRIEFING_CUE_KEYS[item.triggerCue])}
+                        </span>
+                        {jumpTarget !== undefined && (
+                          <button
+                            type="button"
+                            className={css.briefingJumpBtn}
+                            aria-label={t('briefingJumpAria', { text: item.text })}
+                            onClick={jumpTarget.onClick}
+                          >
+                            {jumpTarget.label}
+                          </button>
+                        )}
+                      </li>
+                    )
+                  })}
+                </ul>
+              </section>
+            )}
+            {dueStudyReviewCount > 0 && onOpenStudyReview !== undefined && (
+              <div className={css.studyReviewStrip} data-avenlo-hero-study-review="">
+                <div className={css.studyReviewCopy}>
+                  <span className={css.studyReviewTitle}>
+                    {t('studyReviewEntryBtn', { count: dueStudyReviewCount })}
+                  </span>
+                  <span className={css.studyReviewHint}>{t('studyReviewEntryHint')}</span>
+                </div>
+                <button
+                  type="button"
+                  className={css.studyReviewActionBtn}
+                  disabled={busy}
+                  onClick={onOpenStudyReview}
+                >
+                  {t('studyReviewStartBtn')}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className={css.details}>
+        <div className={css.growthDetails} data-avenlo-growth-details="">
+          <AnimatedDisclosure
+            label={t('heroGrowthProgressSummary')}
+            summaryClassName={css.growthSummary ?? ''}
+            contentClassName={css.growthBody ?? ''}
+          >
+            <div className={css.vitalsCompact}>
+              {([
+                ['satiety', 'heroVitalSatiety', satietyPct],
+                ['hydration', 'heroVitalHydration', hydrationPct],
+                ['energy', 'heroVitalEnergy', energyPct],
+              ] as const).map(([vitalId, vitalKey, pct]) => {
+                const vitalName = t(vitalKey)
+                return (
+                  <div key={vitalId} className={css.vitalRow} data-vital={vitalId}
+                    data-level={vitalLevel(pct)} data-tone={physicalVitalTone(pct)}>
+                    <span className={css.vitalLabel}>{vitalName}</span>
+                    <span className={css.vitalTrack}>
+                      <meter
+                        className={css.srMeter}
+                        min={0}
+                        max={100}
+                        value={pct}
+                        aria-label={vitalName}
+                        aria-valuenow={pct}
+                      />
+                      <span
+                        className={css.vitalFill}
+                        style={{ transform: `scaleX(${pct / 100})` }}
+                        aria-hidden="true"
+                      />
+                    </span>
+                    <span className={css.vitalPct}>{pct}%</span>
+                  </div>
+                )
+              })}
+            </div>
+
+            {visibleRhythm.length > 0 && (
+              <div className={css.rhythmStrip} data-avenlo-rhythm-strip="">
+                <div className={css.rhythmHeader}>
+                  <span className={css.rhythmHeading}>{t('heroRhythmHeading')}</span>
+                  {onOpenLifestyle !== undefined && (
+                    <button type="button" className={css.heroInlineLinkBtn} onClick={onOpenLifestyle}>
+                      {t('heroRhythmOpenSchedule')}
+                    </button>
+                  )}
+                </div>
+                <ul className={css.rhythmList}>
+                  {visibleRhythm.map((slot, index) => (
+                    <li
+                      key={`${slot.start}-${slot.end}-${String(index)}`}
+                      className={css.rhythmSlot}
+                      data-active={slot.active ? 'true' : 'false'}
+                      data-kind={slot.kind}
+                      title={slot.location ? `${slot.start}–${slot.end} · ${slot.location}` : `${slot.start}–${slot.end}`}
+                    >
+                      <span className={css.rhythmTime}>{slot.start}</span>
+                      <span>{slot.cleanTitle}</span>
+                      {slot.active && <span className={css.rhythmNowTag}>{t('heroRhythmNow')}</span>}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            <div className={css.arcBox}>
+              <div className={css.arcMeta}>
+                <span>
+                  {nextStageName !== undefined && nextStageName.length > 0
+                    ? t('heroStageNext', { next: nextStageName, percent: progressPct })
+                    : t('heroStageMax', { percent: progressPct })}
+                </span>
+              </div>
+              <div className={css.arcTrack}>
+                <progress
+                  className={css.srProgress}
+                  max={100}
+                  value={progressPct}
+                  aria-label={t('heroRelationshipProgressAria')}
+                />
+                <span
+                  className={css.arcFill}
+                  style={{ transform: `scaleX(${progressPct / 100})` }}
+                  aria-hidden="true"
+                />
+              </div>
+            </div>
+
+            {visibleMilestones.length > 0 && (
+              <ul className={css.milestoneStrip} aria-label={t('heroMilestonesAria')}>
+                {visibleMilestones.map(milestone => (
+                  <li
+                    key={milestone.id}
+                    className={css.milestoneChip}
+                    data-achieved={milestone.achieved ? 'true' : 'false'}
+                    title={milestone.detail}
+                  >
+                    <span aria-hidden="true">{milestone.achieved ? '✓' : '·'}</span>
+                    <span>{milestone.title}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </AnimatedDisclosure>
+        </div>
+
+        <AnimatedDisclosure label={t('heroUpdates')} summaryClassName={css.growthSummary ?? ''}>
+          {mindItems.length === 0 ? (
+            <div className={css.mindCompactRow} data-avenlo-mind-empty="">
+              <div className={css.mindCompactCopy}>
+                {cueCount > 0 && (
+                  <span className={css.cueBadge}>{t('capsuleCueBadge', { count: cueCount })}</span>
+                )}
+                <span className={css.mindEmpty}>{t('heroMindEmpty')}</span>
+                {doneNotice !== null && <span className={css.consolidateNote}>{doneNotice}</span>}
+              </div>
+              <button
+                type="button"
+                className={css.consolidateBtn}
+                disabled={!canConsolidate}
+                title={activeSessionId === undefined ? t('heroConsolidateNeedSession') : undefined}
+                onClick={triggerConsolidateNow}
+              >
+                {t(consolidating ? 'capsuleConsolidatingBtn' : 'heroConsolidateCompactBtn')}
+              </button>
+            </div>
+          ) : (
+            <div className={css.mindSection} data-avenlo-mind-list="">
+              <div className={css.mindHeader}>
+                <div className={css.mindTitleGroup}>
+                  <h3 className={css.mindTitle}>{t('heroMindHeading')}</h3>
+                  {cueCount > 0 && (
+                    <span className={css.cueBadge}>{t('capsuleCueBadge', { count: cueCount })}</span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className={css.consolidateBtn}
+                  disabled={!canConsolidate}
+                  title={activeSessionId === undefined ? t('heroConsolidateNeedSession') : undefined}
+                  onClick={triggerConsolidateNow}
+                >
+                  {t(consolidating ? 'capsuleConsolidatingBtn' : 'heroConsolidateNowBtn')}
+                </button>
+              </div>
+              <ul className={css.mindList}>
+                {mindItems.map((item) => {
+                  const isPromise = item.kind === 'promise'
+                  const isDone = isPromise && completedPromiseIds.includes(item.id)
+                  const canCompletePromise = isPromise
+                    && actions?.applyLife !== undefined
+                    && (snapshot?.ambientNow.duePromises.some(
+                      promise => promise.id === item.id || `promise-${promise.id}` === item.id,
+                    ) ?? false)
                   return (
-                    <li key={item.id} className={css.briefingRow} data-source={item.source} data-cue={item.triggerCue}>
-                      {completable ? (
-                        <button
-                          type="button"
-                          className={css.briefingCheckBtn}
-                          aria-label={t('briefingCompleteAria', { text: item.text })}
-                          title={t('briefingCompleteAction')}
-                          disabled={busy}
-                          onClick={() => { completeBriefingItem(item) }}
-                        >
-                          <span className={css.briefingCheckRing} aria-hidden="true" />
-                        </button>
-                      ) : (
-                        <span className={css.briefingBullet} aria-hidden="true" />
-                      )}
-                      <span className={css.briefingSourceTag}>{t(BRIEFING_SOURCE_KEYS[item.source])}</span>
-                      <span className={css.briefingText}>{item.text}</span>
-                      <span className={css.briefingCuePill} data-urgent={urgent ? 'true' : undefined}>
-                        {t(BRIEFING_CUE_KEYS[item.triggerCue])}
-                      </span>
-                      {jumpTarget !== undefined && (
-                        <button
-                          type="button"
-                          className={css.briefingJumpBtn}
-                          aria-label={t('briefingJumpAria', { text: item.text })}
-                          onClick={jumpTarget.onClick}
-                        >
-                          {jumpTarget.label}
-                        </button>
-                      )}
+                    <li key={item.id} className={css.mindItem}>
+                      <span className={css.mindKind}>{t(DIGEST_KIND_KEYS[item.kind])}</span>
+                      <span className={css.mindBody}>{item.summary || item.text}</span>
+                      {canCompletePromise && (isDone
+                        ? <span className={css.mindPromiseDone}>{t('lifeDone')}</span>
+                        : (
+                          <button
+                            type="button"
+                            className={css.mindPromiseBtn}
+                            disabled={busy}
+                            onClick={() => { markPromiseDone(item) }}
+                          >
+                            {t('lifeMarkDone')}
+                          </button>
+                        ))}
                     </li>
                   )
                 })}
               </ul>
-            </section>
-          )}
-          {dueStudyReviewCount > 0 && onOpenStudyReview !== undefined && (
-            <div className={css.studyReviewStrip} data-avenlo-hero-study-review="">
-              <div className={css.studyReviewCopy}>
-                <span className={css.studyReviewTitle}>
-                  {t('studyReviewEntryBtn', { count: dueStudyReviewCount })}
-                </span>
-                <span className={css.studyReviewHint}>{t('studyReviewEntryHint')}</span>
-              </div>
-              <button
-                type="button"
-                className={css.studyReviewActionBtn}
-                disabled={busy}
-                onClick={onOpenStudyReview}
-              >
-                {t('studyReviewStartBtn')}
-              </button>
+              {doneNotice !== null && <p className={css.consolidateNote}>{doneNotice}</p>}
             </div>
           )}
-        </div>
-      )}
 
-      {visibleRhythm.length > 0 && (
-        <div className={css.rhythmStrip} data-avenlo-rhythm-strip="">
-          <div className={css.rhythmHeader}>
-            <span className={css.rhythmHeading}>{t('heroRhythmHeading')}</span>
-            {onOpenLifestyle !== undefined && (
-              <button type="button" className={css.heroInlineLinkBtn} onClick={onOpenLifestyle}>
-                {t('heroRhythmOpenSchedule')}
-              </button>
-            )}
-          </div>
-          <ul className={css.rhythmList}>
-            {visibleRhythm.map((slot, index) => (
-              <li
-                key={`${slot.start}-${slot.end}-${String(index)}`}
-                className={css.rhythmSlot}
-                data-active={slot.active ? 'true' : 'false'}
-                data-kind={slot.kind}
-                title={slot.location ? `${slot.start}–${slot.end} · ${slot.location}` : `${slot.start}–${slot.end}`}
-              >
-                <span className={css.rhythmTime}>{slot.start}</span>
-                <span>{slot.cleanTitle}</span>
-                {slot.active && <span className={css.rhythmNowTag}>{t('heroRhythmNow')}</span>}
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-
-      <div className={css.growthDetails} data-avenlo-growth-details="">
-        <AnimatedDisclosure
-          label={t('heroGrowthProgressSummary')}
-          summaryExtra={<span className={css.growthSummaryMeta}>{stageName} · {progressPct}%</span>}
-          summaryClassName={css.growthSummary ?? ''}
-          contentClassName={css.growthBody ?? ''}
-        >
-          <div className={css.arcBox}>
-            <div className={css.arcMeta}>
-              <span>
-                {nextStageName !== undefined && nextStageName.length > 0
-                  ? t('heroStageNext', { next: nextStageName, percent: progressPct })
-                  : t('heroStageMax', { percent: progressPct })}
-              </span>
-            </div>
-            <div className={css.arcTrack}>
-              <progress
-                className={css.srProgress}
-                max={100}
-                value={progressPct}
-                aria-label={t('heroRelationshipProgressAria')}
-              />
-              <span
-                className={css.arcFill}
-                style={{ transform: `scaleX(${progressPct / 100})` }}
-                aria-hidden="true"
-              />
-            </div>
-          </div>
-
-          {visibleMilestones.length > 0 && (
-            <ul className={css.milestoneStrip} aria-label={t('heroMilestonesAria')}>
-              {visibleMilestones.map(milestone => (
-                <li
-                  key={milestone.id}
-                  className={css.milestoneChip}
-                  data-achieved={milestone.achieved ? 'true' : 'false'}
-                  title={milestone.detail}
-                >
-                  <span aria-hidden="true">{milestone.achieved ? '✓' : '·'}</span>
-                  <span>{milestone.title}</span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </AnimatedDisclosure>
-      </div>
-
-      {mindItems.length === 0 ? (
-        <div className={css.mindCompactRow} data-avenlo-mind-empty="">
-          <div className={css.mindCompactCopy}>
-            {cueCount > 0 && (
-              <span className={css.cueBadge}>{t('capsuleCueBadge', { count: cueCount })}</span>
-            )}
-            <span className={css.mindEmpty}>{t('heroMindEmpty')}</span>
-            {doneNotice !== null && <span className={css.consolidateNote}>{doneNotice}</span>}
-          </div>
-          <button
-            type="button"
-            className={css.consolidateBtn}
-            disabled={!canConsolidate}
-            title={activeSessionId === undefined ? t('heroConsolidateNeedSession') : undefined}
-            onClick={triggerConsolidateNow}
-          >
-            {t(consolidating ? 'capsuleConsolidatingBtn' : 'heroConsolidateCompactBtn')}
-          </button>
-        </div>
-      ) : (
-        <div className={css.mindSection} data-avenlo-mind-list="">
-          <div className={css.mindHeader}>
-            <div className={css.mindTitleGroup}>
-              <h3 className={css.mindTitle}>{t('heroMindHeading')}</h3>
-              {cueCount > 0 && (
-                <span className={css.cueBadge}>{t('capsuleCueBadge', { count: cueCount })}</span>
-              )}
-            </div>
-            <button
-              type="button"
-              className={css.consolidateBtn}
-              disabled={!canConsolidate}
-              title={activeSessionId === undefined ? t('heroConsolidateNeedSession') : undefined}
-              onClick={triggerConsolidateNow}
-            >
-              {t(consolidating ? 'capsuleConsolidatingBtn' : 'heroConsolidateNowBtn')}
-            </button>
-          </div>
-          <ul className={css.mindList}>
-            {mindItems.map((item) => {
-              const isPromise = item.kind === 'promise'
-              const isDone = isPromise && completedPromiseIds.includes(item.id)
-              const canCompletePromise = isPromise
-                && actions?.applyLife !== undefined
-                && (snapshot?.ambientNow.duePromises.some(
-                  promise => promise.id === item.id || `promise-${promise.id}` === item.id,
-                ) ?? false)
-              return (
-                <li key={item.id} className={css.mindItem}>
-                  <span className={css.mindKind}>{t(DIGEST_KIND_KEYS[item.kind])}</span>
-                  <span className={css.mindBody}>{item.summary || item.text}</span>
-                  {canCompletePromise && (isDone
-                    ? <span className={css.mindPromiseDone}>{t('lifeDone')}</span>
-                    : (
+          {(snapshot?.recentLearningHighlights?.length ?? 0) > 0 && (
+            <div className={css.learningHighlightSection} data-avenlo-learning-highlights="">
+              <h3 className={css.mindTitle}>{t('heroLearningHighlightsHeading')}</h3>
+              <ul className={css.learningHighlightList}>
+                {(snapshot?.recentLearningHighlights ?? []).map((item) => {
+                  const targetSessionId = resolveLearningTargetSession(item)
+                  const canResumeItem = targetSessionId !== undefined && actions?.prefillSessionDraft !== undefined
+                  return (
+                    <li key={`${item.topic}-${String(item.at)}`} className={css.learningHighlightItem}>
                       <button
                         type="button"
-                        className={css.mindPromiseBtn}
-                        disabled={busy}
-                        onClick={() => { markPromiseDone(item) }}
+                        className={css.learningHighlightBtn}
+                        data-kind={item.kind}
+                        disabled={!canResumeItem}
+                        title={canResumeItem
+                          ? t('heroLearningResumeHint', { topic: item.topic })
+                          : t('heroLearningNeedSession')}
+                        onClick={() => { triggerLearningResume(item) }}
                       >
-                        {t('lifeMarkDone')}
+                        <span className={css.learningHighlightKind}>{t(LEARNING_KIND_KEYS[item.kind])}</span>
+                        <span>{item.title && !item.topic.includes(item.title) ? `${item.title} · ${item.topic}` : item.topic}</span>
                       </button>
-                    ))}
-                </li>
-              )
-            })}
-          </ul>
-          {doneNotice !== null && <p className={css.consolidateNote}>{doneNotice}</p>}
-        </div>
-      )}
-
-      {(snapshot?.recentLearningHighlights?.length ?? 0) > 0 && (
-        <div className={css.learningHighlightSection} data-avenlo-learning-highlights="">
-          <h3 className={css.mindTitle}>{t('heroLearningHighlightsHeading')}</h3>
-          <ul className={css.learningHighlightList}>
-            {(snapshot?.recentLearningHighlights ?? []).map((item) => {
-              const targetSessionId = resolveLearningTargetSession(item)
-              const canResumeItem = targetSessionId !== undefined && actions?.prefillSessionDraft !== undefined
-              return (
-                <li key={`${item.topic}-${String(item.at)}`} className={css.learningHighlightItem}>
-                  <button
-                    type="button"
-                    className={css.learningHighlightBtn}
-                    data-kind={item.kind}
-                    disabled={!canResumeItem}
-                    title={canResumeItem
-                      ? t('heroLearningResumeHint', { topic: item.topic })
-                      : t('heroLearningNeedSession')}
-                    onClick={() => { triggerLearningResume(item) }}
-                  >
-                    <span className={css.learningHighlightKind}>{t(LEARNING_KIND_KEYS[item.kind])}</span>
-                    <span>{item.title && !item.topic.includes(item.title) ? `${item.title} · ${item.topic}` : item.topic}</span>
-                  </button>
-                </li>
-              )
-            })}
-          </ul>
-          {learningResumeNotice !== null && (
-            <p className={css.consolidateNote} role="status">{learningResumeNotice}</p>
+                    </li>
+                  )
+                })}
+              </ul>
+              {learningResumeNotice !== null && (
+                <p className={css.consolidateNote} role="status">{learningResumeNotice}</p>
+              )}
+            </div>
           )}
-        </div>
-      )}
+        </AnimatedDisclosure>
 
-      <section className={css.settingList} aria-label={t('heroControlStripAria')}>
-        <div className={css.settingRow}>
-          <div className={css.settingCopy}>
-            <span className={css.settingName}>{t('heroVibeLabel')}</span>
-            <small className={css.vibeHint} data-avenlo-vibe-desc="">{t(VIBE_DESC_KEYS[displayVibePreset])}</small>
-          </div>
-          <fieldset className={css.vibeGroup} aria-label={t('capsuleVibeGroup')}>
-            {VIBE_ITEMS.map((option, index) => {
-              const selected = displayVibePreset === option.preset
-              return (
-                <button
-                  key={option.preset}
-                  ref={(node) => { vibeRefs.current[index] = node }}
-                  type="button"
-                  className={css.vibeOption}
-                  aria-pressed={selected}
+        <AnimatedDisclosure label={t('heroPreferences')} summaryClassName={css.growthSummary ?? ''}>
+          <section className={css.settingList} aria-label={t('heroControlStripAria')}>
+            <div className={css.settingRow}>
+              <div className={css.settingCopy}>
+                <span className={css.settingName}>{t('heroVibeLabel')}</span>
+                <small className={css.vibeHint} data-avenlo-vibe-desc="">{t(VIBE_DESC_KEYS[displayVibePreset])}</small>
+              </div>
+              <fieldset
+                className={css.vibeGroup}
+                aria-label={t('capsuleVibeGroup')}
+              >
+                {VIBE_ITEMS.map((option, index) => {
+                  const selected = displayVibePreset === option.preset
+                  return (
+                    <button
+                      key={option.preset}
+                      ref={(node) => { vibeRefs.current[index] = node }}
+                      type="button"
+                      className={css.vibeOption}
+                      aria-pressed={selected}
+                      disabled={busy}
+                      onClick={() => { selectVibe(option.preset) }}
+                      onKeyDown={(event) => {
+                        if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return
+                        event.preventDefault()
+                        const step = event.key === 'ArrowRight' ? 1 : -1
+                        const nextIdx = (index + step + VIBE_ITEMS.length) % VIBE_ITEMS.length
+                        vibeRefs.current[nextIdx]?.focus()
+                      }}
+                    >
+                      {t(option.key)}
+                    </button>
+                  )
+                })}
+              </fieldset>
+            </div>
+
+            <div className={css.settingRow}>
+              <div className={css.settingCopy}>
+                <span className={css.settingName}>{t('heroTeachingStyleLabel')}</span>
+                <small className={css.vibeHint} data-avenlo-teaching-desc="">{t(TEACHING_STYLE_DESC_KEYS[teachingStyle])}</small>
+              </div>
+              <fieldset
+                className={css.vibeGroup}
+                aria-label={t('heroTeachingStyleGroup')}
+                data-avenlo-teaching-style-group=""
+              >
+                {TEACHING_STYLE_ITEMS.map((option, index) => {
+                  const selected = teachingStyle === option.style
+                  return (
+                    <button
+                      key={option.style}
+                      ref={(node) => { teachingRefs.current[index] = node }}
+                      type="button"
+                      className={css.vibeOption}
+                      aria-pressed={selected}
+                      disabled={busy}
+                      onClick={() => { selectTeachingStyle(option.style) }}
+                      onKeyDown={(event) => {
+                        if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return
+                        event.preventDefault()
+                        const step = event.key === 'ArrowRight' ? 1 : -1
+                        const nextIdx = (index + step + TEACHING_STYLE_ITEMS.length) % TEACHING_STYLE_ITEMS.length
+                        teachingRefs.current[nextIdx]?.focus()
+                      }}
+                    >
+                      {t(option.key)}
+                    </button>
+                  )
+                })}
+              </fieldset>
+            </div>
+
+            <div className={css.settingRowToggle}>
+              <div className={css.settingCopy}>
+                <span className={css.settingName}>
+                  {t('capsuleProactiveToggle')}
+                </span>
+                <small className={css.settingSub}>{t('capsuleProactiveHint')}</small>
+              </div>
+              <Switch
+                label={t('capsuleProactiveToggle')}
+                checked={proactiveChecked}
+                disabled={busy || effectiveSilent}
+                onChange={toggleProactive}
+              />
+            </div>
+
+            <div className={css.settingRowToggle}>
+              <div className={css.settingCopy}>
+                <span className={css.settingName}>
+                  {t('capsuleVoiceToggle')}
+                </span>
+                <small className={css.settingSub}>{t('capsuleVoiceHint')}</small>
+              </div>
+              <Switch
+                label={t('capsuleVoiceToggle')}
+                checked={voiceChecked}
+                disabled={busy || effectiveSilent}
+                onChange={toggleVoiceEnabled}
+              />
+            </div>
+
+            <div className={css.settingRowToggle}>
+              <div className={css.settingCopy}>
+                <span className={css.settingName}>
+                  {t('heroVoiceHotkeyTitle')}
+                </span>
+                <small className={css.settingSub}>{t('heroVoiceHotkeyHint')}</small>
+              </div>
+              <div className={css.hotkeyAction}>
+                <kbd className={css.hotkeyKbd} data-enabled={hotkeyEnabled ? 'true' : 'false'}>
+                  {displayHotkey}
+                </kbd>
+                <Switch
+                  label={t('heroVoiceHotkeyTitle')}
+                  checked={hotkeyEnabled}
                   disabled={busy}
-                  onClick={() => { selectVibe(option.preset) }}
-                  onKeyDown={(event) => {
-                    if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return
-                    event.preventDefault()
-                    const step = event.key === 'ArrowRight' ? 1 : -1
-                    const nextIdx = (index + step + VIBE_ITEMS.length) % VIBE_ITEMS.length
-                    vibeRefs.current[nextIdx]?.focus()
-                  }}
-                >
-                  {t(option.key)}
-                </button>
-              )
-            })}
-          </fieldset>
-        </div>
+                  onChange={toggleVoiceHotkey}
+                />
+              </div>
+            </div>
 
-        <div className={css.settingRow}>
-          <div className={css.settingCopy}>
-            <span className={css.settingName}>{t('heroTeachingStyleLabel')}</span>
-            <small className={css.vibeHint} data-avenlo-teaching-desc="">{t(TEACHING_STYLE_DESC_KEYS[teachingStyle])}</small>
-          </div>
-          <fieldset className={css.vibeGroup} aria-label={t('heroTeachingStyleGroup')} data-avenlo-teaching-style-group="">
-            {TEACHING_STYLE_ITEMS.map((option, index) => {
-              const selected = teachingStyle === option.style
-              return (
-                <button
-                  key={option.style}
-                  ref={(node) => { teachingRefs.current[index] = node }}
-                  type="button"
-                  className={css.vibeOption}
-                  aria-pressed={selected}
-                  disabled={busy}
-                  onClick={() => { selectTeachingStyle(option.style) }}
-                  onKeyDown={(event) => {
-                    if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return
-                    event.preventDefault()
-                    const step = event.key === 'ArrowRight' ? 1 : -1
-                    const nextIdx = (index + step + TEACHING_STYLE_ITEMS.length) % TEACHING_STYLE_ITEMS.length
-                    teachingRefs.current[nextIdx]?.focus()
-                  }}
-                >
-                  {t(option.key)}
-                </button>
-              )
-            })}
-          </fieldset>
-        </div>
-
-        <div className={css.settingRowToggle}>
-          <div className={css.settingCopy}>
-            <span id={`${controlId}-proactive`} className={css.settingName}>
-              {t('capsuleProactiveToggle')}
-            </span>
-            <small className={css.settingSub}>{t('capsuleProactiveHint')}</small>
-          </div>
-          <button
-            type="button"
-            role="switch"
-            className={css.switchControl}
-            aria-checked={proactiveChecked}
-            aria-labelledby={`${controlId}-proactive`}
-            disabled={busy || effectiveSilent}
-            onClick={toggleProactive}
-          >
-            <span className={css.switchThumb} aria-hidden="true" />
-          </button>
-        </div>
-
-        <div className={css.settingRowToggle}>
-          <div className={css.settingCopy}>
-            <span id={`${controlId}-voice`} className={css.settingName}>
-              {t('capsuleVoiceToggle')}
-            </span>
-            <small className={css.settingSub}>{t('capsuleVoiceHint')}</small>
-          </div>
-          <button
-            type="button"
-            role="switch"
-            className={css.switchControl}
-            aria-checked={voiceChecked}
-            aria-labelledby={`${controlId}-voice`}
-            disabled={busy || effectiveSilent}
-            onClick={toggleVoiceEnabled}
-          >
-            <span className={css.switchThumb} aria-hidden="true" />
-          </button>
-        </div>
-
-        <div className={css.settingRowToggle}>
-          <div className={css.settingCopy}>
-            <span id={`${controlId}-hotkey`} className={css.settingName}>
-              {t('heroVoiceHotkeyTitle')}
-            </span>
-            <small className={css.settingSub}>{t('heroVoiceHotkeyHint')}</small>
-          </div>
-          <div className={css.hotkeyAction}>
-            <kbd className={css.hotkeyKbd} data-enabled={hotkeyEnabled ? 'true' : 'false'}>
-              {displayHotkey}
-            </kbd>
-            <button
-              type="button"
-              role="switch"
-              className={css.switchControl}
-              aria-checked={hotkeyEnabled}
-              aria-labelledby={`${controlId}-hotkey`}
-              disabled={busy}
-              onClick={toggleVoiceHotkey}
-            >
-              <span className={css.switchThumb} aria-hidden="true" />
-            </button>
-          </div>
-        </div>
-
-        <div className={css.settingRowToggle}>
-          <div className={css.settingCopy}>
-            <span id={`${controlId}-autodream`} className={css.settingName}>
-              {t(hasAutoScheduler ? 'heroAutoDreamToggle' : 'heroAutoDreamUnavailableTitle')}
-            </span>
-            <small className={css.settingSub}>
-              {!hasAutoScheduler
-                ? t('heroAutoDreamUnavailableHint')
-                : effectiveAutoScheduleOn
-                  ? t('heroAutoDreamHint', { hour: diaryHour })
-                  : t('heroAutoDreamOffHint')}
-            </small>
-          </div>
-          <button
-            type="button"
-            role="switch"
-            className={css.switchControl}
-            aria-checked={effectiveAutoScheduleOn}
-            aria-labelledby={`${controlId}-autodream`}
-            disabled={busy || !hasAutoScheduler}
-            title={!hasAutoScheduler ? t('heroAutoDreamUnavailableHint') : undefined}
-            onClick={toggleAutoDream}
-          >
-            <span className={css.switchThumb} aria-hidden="true" />
-          </button>
-        </div>
-      </section>
+            <div className={css.settingRowToggle}>
+              <div className={css.settingCopy}>
+                <span className={css.settingName}>
+                  {t(hasAutoScheduler ? 'heroAutoDreamToggle' : 'heroAutoDreamUnavailableTitle')}
+                </span>
+                <small className={css.settingSub}>
+                  {!hasAutoScheduler
+                    ? t('heroAutoDreamUnavailableHint')
+                    : effectiveAutoScheduleOn
+                      ? t('heroAutoDreamHint', { hour: diaryHour })
+                      : t('heroAutoDreamOffHint')}
+                </small>
+              </div>
+              <Switch
+                label={t(hasAutoScheduler ? 'heroAutoDreamToggle' : 'heroAutoDreamUnavailableTitle')}
+                checked={effectiveAutoScheduleOn}
+                disabled={busy || !hasAutoScheduler}
+                title={!hasAutoScheduler ? t('heroAutoDreamUnavailableHint') : undefined}
+                onChange={toggleAutoDream}
+              />
+            </div>
+          </section>
+        </AnimatedDisclosure>
+      </div>
 
       {errorNotice !== null && (
         <div className={css.errorNotice} role="alert">

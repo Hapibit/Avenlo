@@ -539,10 +539,15 @@ describe('PetPage & sections Track 4 fixes', () => {
     })
     const rendered = render(<PetPage {...props} />)
 
-    // 1. Editing pet name shows sticky unsaved bar with a single zh.save button (no duplicate card-head button)
+    const toggle = screen.getByRole('button', { name: viewState.enabled ? zh.hide : zh.show })
+    expect(toggle.closest('section')).toBe(screen.getByText(zh.configTitle).closest('section'))
+    const save = screen.getByRole('button', { name: zh.save })
+    expect(screen.getByText(zh.placementHint).compareDocumentPosition(save) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+
+    // Editing keeps the same save button in the footer.
     const nameInput = screen.getByRole<HTMLInputElement>('textbox', { name: zh.petName })
     fireEvent.change(nameInput, { target: { value: '大肥鱼二号' } })
-    expect(screen.getAllByRole('button', { name: zh.save })).toHaveLength(1)
+    expect(screen.getByRole('button', { name: zh.save })).toBe(save)
 
     // 2. Immediate setProactiveSettings bumps server revision; watch updates viewState & baseRevision syncs cleanly
     await act(async () => {

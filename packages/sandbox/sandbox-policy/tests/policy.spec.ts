@@ -162,6 +162,31 @@ describe('SandboxPolicyService', () => {
     expect(ctx.sandboxPolicy.resolve({ session: restricted }).mode).toBe('danger-full-access')
   })
 
+  it('keeps resolveFilePolicy() unclamped for ordinary file tools while resolve() clamps raw processes', async () => {
+    const ctx = await mounted({ mode: 'workspace-write', workspaceRoot: '/fallback' })
+    const restricted = session('sess-file-policy', '/projects/file-policy')
+    const release = ctx.sandboxPolicy.restrictProcesses(candidate => candidate.id === restricted.id)
+    try {
+      expect(ctx.sandboxPolicy.resolve({ session: restricted })).toEqual({
+        mode: 'read-only',
+        workspaceRoot: '/projects/file-policy',
+        sessionId: 'sess-file-policy',
+      })
+      expect(ctx.sandboxPolicy.resolveFilePolicy({ session: restricted })).toEqual({
+        mode: 'workspace-write',
+        workspaceRoot: '/projects/file-policy',
+        sessionId: 'sess-file-policy',
+      })
+      expect(ctx.sandboxPolicy.resolveFilePolicy({ session: restricted, mode: 'danger-full-access' })).toEqual({
+        mode: 'danger-full-access',
+        workspaceRoot: '/projects/file-policy',
+        sessionId: 'sess-file-policy',
+      })
+    } finally {
+      release()
+    }
+  })
+
   it('uses the configured root when a session has no cwd', async () => {
     const ctx = await mounted({ workspaceRoot: '/fallback' })
     expect(ctx.sandboxPolicy.resolve({ session: session('sess-no-cwd') }).workspaceRoot).toBe('/fallback')

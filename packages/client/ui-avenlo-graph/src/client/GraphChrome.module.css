@@ -12,10 +12,18 @@
   --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
   --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
   background: var(--dsw-specific-menu);
+  background-clip: padding-box;
   backdrop-filter: var(--dsw-menu-backdrop-filter);
   box-shadow: var(--dsw-elevation-prominent);
   color: var(--dsw-alias-label-primary);
   isolation: isolate;
+}
+
+@media (forced-colors: active) {
+  .selectionBar,
+  .zoomBar {
+    border: 1px solid CanvasText;
+  }
 }
 
 /* Bottom center, above the zoom cluster's row so the two never collide. */
@@ -94,11 +102,17 @@
 .askAction {
   width: auto;
   gap: 4px;
-  padding: 0 7px;
-  color: var(--dsw-alias-state-business-primary);
-  font-size: 11.5px;
-  font-weight: 600;
+  padding: 0 8px;
+  color: var(--dsw-alias-label-primary);
+  font-size: 12px;
+  font-weight: 500;
   white-space: nowrap;
+}
+
+.askActionPrimary {
+  background: color-mix(in oklab, var(--dsw-alias-state-business-primary) 11%, transparent);
+  color: var(--dsw-alias-state-business-primary);
+  font-weight: 600;
 }
 
 .askText {
@@ -121,6 +135,7 @@
 .action:active,
 .zoomButton:active {
   background: var(--dsw-alias-interactive-bg-active);
+  transform: scale(0.96);
 }
 
 .action:focus-visible,
@@ -138,6 +153,11 @@
   .zoomButton:hover {
     background: var(--dsw-alias-interactive-bg-hover);
     color: var(--dsw-alias-label-primary);
+  }
+
+  .askActionPrimary:hover {
+    background: color-mix(in oklab, var(--dsw-alias-state-business-primary) 17%, transparent);
+    color: var(--dsw-alias-state-business-primary);
   }
 
   .actionDanger:hover {
@@ -185,9 +205,9 @@
 
   .askAction {
     width: auto;
-    gap: 2px;
-    padding: 0 4px;
-    font-size: 10.5px;
+    gap: 3px;
+    padding: 0 5px;
+    font-size: 12px;
   }
 
   .arrangeGroup {

@@ -9,7 +9,7 @@ import {
   assertFixtureInventory, captureStableAria, compareOrRefreshGolden, launchWebScaffold,
   seedSession, watchConsole, webSnapshotMode,
 } from './scaffold.ts'
-import { openSettings, newEnglishPage, saveFailureShot, ZH_BROWSER_LOCALE } from './support.ts'
+import { newEnglishPage, saveFailureShot, ZH_BROWSER_LOCALE } from './support.ts'
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/plugins/fixture-live-client', import.meta.url))
 const EXPECTED = fileURLToPath(new URL('./expected/client-plugin-live', import.meta.url))
@@ -19,11 +19,11 @@ const SESSION_TITLE = 'Session action extension'
 
 async function openInventory(page: Page, url: string) {
   await page.goto(url, { waitUntil: 'load' })
-  await openSettings(page, 'zh')
-  const dialog = page.getByRole('dialog', { name: '设置' })
-  await dialog.getByRole('button', { name: '内置插件', exact: true }).click()
-  await dialog.getByRole('searchbox', { name: '搜索插件' }).waitFor()
-  return dialog
+  await page.getByRole('navigation', { name: '全局面板' }).getByRole('button', { name: '插件', exact: true }).click()
+  const panel = page.locator('[data-plugin-panel]')
+  await panel.getByRole('tab', { name: '内置', exact: true }).click()
+  await panel.getByRole('searchbox', { name: '搜索插件' }).waitFor()
+  return panel
 }
 
 it('places dynamic Session menu rows by order among the shipped ones and removes them with their fiber', async () => {
@@ -246,7 +246,7 @@ it('recovers an uncreated client entry with rebuilt factory code without navigat
   }
 })
 
-it('reports bootstrap rebuilds without remounting the settings page or navigating', async () => {
+it('reports bootstrap rebuilds without remounting the inventory or navigating', async () => {
   const scaffold = await launchWebScaffold()
   onTestFinished(() => scaffold.close())
   const host = scaffold.ctx.loader.ctx.fiber.uid

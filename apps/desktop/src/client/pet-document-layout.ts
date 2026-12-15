@@ -188,7 +188,10 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
     }, workBottom))
     const floorEdge = blockingControls.length > 0 ? bottomFloor : workBottom
     dom.status.style.left = ''
-    dom.status.style.maxWidth = `${Math.max(0, Math.min(dom.status.classList.contains('has-img') ? 210 : 410, maxX - minX))}px`
+    const hasImg = dom.status.classList.contains('has-img')
+    const hasActions = dom.status.classList.contains('has-actions')
+    const maxBubbleWidth = hasImg ? (hasActions ? 290 : 210) : 410
+    dom.status.style.maxWidth = `${Math.max(0, Math.min(maxBubbleWidth, maxX - minX))}px`
     dom.status.style.maxHeight = `${Math.max(0, floorEdge - minY)}px`
     const width = dom.status.offsetWidth
     const height = dom.status.offsetHeight

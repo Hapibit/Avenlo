@@ -1,10 +1,10 @@
 /** 个人待办界面，记录和写入均由桌宠 Host 持有。 */
 import { useEffect, useRef, useState } from 'react'
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, isImeComposing } from '@deepseek-ai/dsh-client-ui-primitives'
 import { TODO_TEXT_MAX } from '@deepseek-ai/dsh-avenlo-pet/todo-constraints'
 import type { MemoryKey } from './locales.ts'
 import type { PersonalTodo, PersonalTodoActions } from './types.ts'
-import { formatFriendlyMemoryError, isImeComposing } from './ui-helpers.ts'
+import { formatFriendlyMemoryError } from './ui-helpers.ts'
 import css from './PersonalTodos.module.css'
 
 interface Props { active: boolean; t: (key: MemoryKey) => string; actions?: PersonalTodoActions; refreshKey?: number }
@@ -36,8 +36,8 @@ function TodoRow({ item, t, busy, editing, confirmingDelete, onToggle, onEdit, o
     </label>
     <div className={css.rowMeta}>
       {dueAt !== null && due !== null && (
-        // biome-ignore lint/a11y/useAriaPropsSupportedByRole: preserves accessible due-date label on inline chip.
         <span
+          role="note"
           className={css.dueChip}
           data-overdue={!item.done && dueAt < Date.now()}
           aria-label={`${t('todoDue')}：${due}`}
@@ -71,9 +71,14 @@ export function PersonalTodos({ active, t, actions, refreshKey }: Props) {
   const shouldRebase = useRef(false)
   const editingRef = useRef<string | null>(null)
   editingRef.current = editing
+  const draftActive = editing !== null || text !== '' || due !== ''
+  const draftActiveRef = useRef(false)
+  draftActiveRef.current = draftActive
+  const pendingPollRef = useRef<AbortController | null>(null)
   const write = useRef<AbortController | null>(null)
-  // biome-ignore lint/correctness/useExhaustiveDependencies: revision/refreshKey trigger reloads; editing uses ref.
   useEffect(() => {
+    void revision
+    void refreshKey
     if (!active) return
     if (!actions || !actions.available()) { setState('unavailable'); return }
     if (write.current !== null) return
@@ -94,26 +99,35 @@ export function PersonalTodos({ active, t, actions, refreshKey }: Props) {
     }, () => { if (!controller.signal.aborted) setState('error') })
     return () => { controller.abort() }
   }, [active, actions, revision, refreshKey, t])
-  // biome-ignore lint/correctness/useExhaustiveDependencies: resets busy state and aborts in-flight write when actions changes.
   useEffect(() => {
+    void actions
     setBusy(false)
     return () => { write.current?.abort(); write.current = null }
   }, [actions])
-  // biome-ignore lint/correctness/useExhaustiveDependencies: restarts background poll cycle after revision or refreshKey updates.
   useEffect(() => {
-    if (!active || !actions || state !== 'ready' || busy || editing !== null || text !== '' || due !== '') return
-    let pending: AbortController | undefined
+    if (!draftActive) return
+    pendingPollRef.current?.abort()
+    pendingPollRef.current = null
+  }, [draftActive])
+  useEffect(() => {
+    void revision
+    void refreshKey
+    if (!active || !actions || state !== 'ready' || busy) return
     const timer = setInterval(() => {
-      if (document.hidden || pending !== undefined) return
+      if (document.hidden || pendingPollRef.current !== null || draftActiveRef.current) return
       const controller = new AbortController()
-      pending = controller
+      pendingPollRef.current = controller
       void actions.list(controller.signal).then((value) => {
-        if (!controller.signal.aborted && write.current === null) setItems(value)
-      }, () => { if (!controller.signal.aborted) setState('error') })
-        .finally(() => { if (pending === controller) pending = undefined })
+        if (!controller.signal.aborted && !draftActiveRef.current && write.current === null) setItems(value)
+      }, () => { if (!controller.signal.aborted && !draftActiveRef.current) setState('error') })
+        .finally(() => { if (pendingPollRef.current === controller) pendingPollRef.current = null })
     }, 5000)
-    return () => { clearInterval(timer); pending?.abort() }
-  }, [active, actions, state, busy, editing, text, due, revision, refreshKey])
+    return () => {
+      clearInterval(timer)
+      pendingPollRef.current?.abort()
+      pendingPollRef.current = null
+    }
+  }, [active, actions, state, busy, revision, refreshKey])
   const perform = async (task: (signal: AbortSignal) => Promise<void>, reset = false): Promise<void> => {
     if (!actions || write.current !== null) return
     const controller = new AbortController(); write.current = controller; setBusy(true); setWriteError(null)
@@ -155,7 +169,7 @@ export function PersonalTodos({ active, t, actions, refreshKey }: Props) {
   const dueAt = due ? new Date(due).getTime() : null
   const invalid = clean === '' || tooLong || (dueAt !== null && !Number.isFinite(dueAt)) || (editing !== null && editingVersion === null)
   const showDueInput = duePickerOpen || due !== '' || editing !== null
-  return <section className={css.card} aria-label={t('todoTab')}>
+  return <section className={css.workspace} aria-label={t('todoTab')}>
     <h2 className={css.srOnly}>{t('todoTab')}</h2>
     {(state === 'error' || writeError !== null) && <div className={css.alert} role="alert">
       <div><strong>{t('todoFailure')}</strong><p>{writeError ?? t('todoConflictHint')}</p></div>

@@ -337,6 +337,9 @@ describe('createBrowserPetCarrier', () => {
 
     const styleSheet = document.getElementById('avenlo-web-pet-styles')?.textContent ?? ''
     expect(styleSheet).toContain('--dsw-specific-menu')
+    const bubbleRule = styleSheet.match(/\.avenlo-web-pet-bubble\s*\{[^}]*\}/u)?.[0] ?? ''
+    expect(bubbleRule).toContain('background: var(--dsw-alias-bg-layer-1);')
+    expect(bubbleRule).toContain('border: 0.5px solid var(--dsw-alias-border-l2);')
     expect(styleSheet).toContain('body[data-ds-dark-theme]')
     expect(styleSheet).toContain('.avenlo-web-pet-bubble[data-visible="false"]')
     expect(styleSheet).toContain('visibility: hidden')
@@ -2173,12 +2176,12 @@ describe('createBrowserPetCarrier', () => {
       /body\[data-ds-dark-theme\]\s+\.avenlo-web-pet-hold,\s*body\[data-ds-dark-theme\]\s+\.avenlo-web-pet-video\s*\{[^}]*\}/u,
     )?.[0] ?? ''
     expect(darkVideoRule).toContain(
-      'filter: url(#avenlo-web-pet-alpha-clean-dark) drop-shadow(0 6px 14px rgba(5, 9, 20, 0.42));',
+      'filter: url(#avenlo-web-pet-alpha-clean-dark) drop-shadow(0 6px 14px rgba(0, 0, 0, 0.42));',
     )
     const darkSpeakingRule = styleSheet.match(
       /body\[data-ds-dark-theme\]\s+\.avenlo-web-pet-video\[data-speaking="true"\]\s*\{[^}]*\}/u,
     )?.[0] ?? ''
-    expect(darkSpeakingRule).toContain('url(#avenlo-web-pet-alpha-clean-dark) drop-shadow(0 6px 14px rgba(5, 9, 20, 0.42))')
+    expect(darkSpeakingRule).toContain('url(#avenlo-web-pet-alpha-clean-dark) drop-shadow(0 6px 14px rgba(0, 0, 0, 0.42))')
     expect(darkSpeakingRule).toContain('brightness(calc(1 + .12 * var(--pet-output-level, 0)))')
 
     const root = document.querySelector<HTMLElement>('[data-avenlo-web-pet="avenlo-pet"]')!
@@ -2568,7 +2571,7 @@ describe('createBrowserPetCarrier', () => {
       const { ownerToken } = await carrier.claimOwner({ expectedOwner: null })
       await carrier.open({ petId: 'avenlo-pet', generation: 1, visible: true, ownerToken })
 
-      // P0-1, P0-2, P1-3 CSS & dark alpha cutout filter assertions
+      // CSS & dark alpha cutout filter assertions
       const styleSheet = document.getElementById('avenlo-web-pet-styles')?.textContent ?? ''
       expect(styleSheet).toMatch(/\.avenlo-web-pet-root\s*\{[^}]*z-index:\s*860;/u)
       expect(styleSheet).toMatch(/\.avenlo-web-pet-fx-layer\s*\{[^}]*z-index:\s*855;/u)
@@ -2634,7 +2637,7 @@ describe('createBrowserPetCarrier', () => {
       expect(darkComposite?.getAttribute('in2')).toBe('tightAlpha')
       expect(darkComposite?.getAttribute('operator')).toBe('in')
 
-      // P0-1 shifted epicenter assertion on 6-click tail slap
+      // Shifted epicenter assertion on 6-click tail slap
       const presentPromise = carrier.present({
         petId: 'avenlo-pet',
         generation: 1,
@@ -2682,7 +2685,7 @@ describe('createBrowserPetCarrier', () => {
       expect(shatterCalls[0]?.x).toBeCloseTo(1000 - 200 * 0.44, 5)
       expect(shatterCalls[0]?.y).toBeCloseTo(600 - 200 * 0.06, 5)
 
-      // P1-1 tempered glass shatter geometry, tapered 0px crack wedges, facets, jagged crater, and 24 splinters
+      // Tempered glass shatter geometry, tapered 0px crack wedges, facets, jagged crater, and 24 splinters
       const web = stageFxMod.buildShatterWebState(912, 588, 1440, 900, 0)
       expect(web.maxRadius).toBeGreaterThanOrEqual(138)
       expect(web.maxRadius).toBeLessThanOrEqual(212)
@@ -2777,14 +2780,14 @@ describe('createBrowserPetCarrier', () => {
 
       stageFxMod.renderShatterWeb(renderCtx, web, 400, 1)
       expect(arcSpy).not.toHaveBeenCalled()
-      expect(fills).toContain('rgba(15, 23, 42, 0.380)')
+      expect(fills).toContain('rgba(31, 31, 35, 0.380)')
       expect(fills).toContain('rgba(96, 165, 250, 0.450)')
       expect(fills).toContain('rgba(255, 255, 255, 0.920)')
       expect(translates).toContainEqual({ x: 0.7, y: 0.7 })
       expect(translates).toContainEqual({ x: -0.45, y: -0.45 })
-      expect(gradientStops.some(stop => stop.startsWith('rgba(71, 108, 152, 0.130)'))).toBe(true)
+      expect(gradientStops.some(stop => stop.startsWith('rgba(88, 88, 94, 0.130)'))).toBe(true)
       expect(gradientStops.some(stop => stop.startsWith('rgba(255, 255, 255, 0.400)'))).toBe(true)
-      expect(strokes.some(stroke => stroke.startsWith('rgba(15, 23, 42, '))).toBe(true)
+      expect(strokes.some(stroke => stroke.startsWith('rgba(31, 31, 35, '))).toBe(true)
       expect(fills.some(fill => fill.startsWith('rgba(186, 230, 253, '))).toBe(true)
     } finally {
       Object.defineProperty(globalThis, 'matchMedia', { configurable: true, writable: true, value: prevMatchMedia })

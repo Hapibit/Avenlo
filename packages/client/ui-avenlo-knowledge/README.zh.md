@@ -29,6 +29,8 @@ kind: "package-reference"
 <a id="workspace-settings"></a>
 ## 工作区设置
 
+选库后可在索引状态下直接检索。上传入口常驻，展开文件明细可更新或移除文件，展开引擎设置可配置嵌入、OCR、精排或 RAGFlow。
+
 在「设置 → 知识库」（`KnowledgeSettingsPage`）中，默认 RAGLite 后端按功能拆分为以下模块：
 
 - **`KnowledgeLibraryManager`**：管理独立命名的 RAGLite 资料库（新建、重命名、删除、切换），并为当前工作区绑定 0..N 个资料库及指定默认写入库。

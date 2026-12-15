@@ -2,9 +2,9 @@
 import type React from 'react'
 import { useEffect, useId, useRef, useState, useSyncExternalStore, type CSSProperties, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
-import { useAnchoredPosition, useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives'
+import { isImeComposing, useAnchoredPosition, useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
-import type { MemoryId } from '@deepseek-ai/dsh-avenlo-memory/types'
+import type { MemoryId, SessionMemoryLens } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import {
   MemoryDigestCard,
@@ -15,7 +15,7 @@ import {
 import { StudyReviewModal } from './StudyReviewModal.tsx'
 import type { MemoryKey, NS } from './locales.ts'
 import type { CompanionTeachingStyle, MemoryDueStudyReviewItem } from './types.ts'
-import { formatFriendlyMemoryError, isImeComposing } from './ui-helpers.ts'
+import { formatFriendlyMemoryError } from './ui-helpers.ts'
 import css from './CompanionCapsule.module.css'
 
 /** Browser event synchronized bidirectionally across hero, capsule deck, and explanation cards when teaching style changes. */
@@ -57,6 +57,7 @@ export interface CompanionLiveExpression {
   readonly silent: boolean
   readonly moodLabel: string
   readonly pendingCount?: number | undefined
+  readonly sessionLens?: SessionMemoryLens | undefined
 }
 
 /** Optional live runtime hooks and Remote actions supplied to {@link CompanionCapsule} and {@link MemoryEntry}. */
@@ -72,7 +73,13 @@ export interface CompanionCapsuleRuntime {
     readonly dueStudyReviewCount?: number | undefined
     readonly proactive?: Partial<CompanionProactiveBudget> | undefined
     readonly teachingStyle?: CompanionTeachingStyle | undefined
+    readonly sessionLens?: SessionMemoryLens | undefined
   }>) | undefined
+  readonly setSessionLens?: ((
+    sessionId: SessionId,
+    lens: SessionMemoryLens,
+    signal: AbortSignal,
+  ) => Promise<void>) | undefined
   readonly listDueStudyReviews?: ((
     sessionId: SessionId | undefined,
     signal: AbortSignal,
@@ -143,6 +150,18 @@ const VIBE_DESC_KEYS: Readonly<Record<CompanionVibePreset, MemoryKey>> = {
   'chatty-clingy': 'capsuleVibeDescChattyClingy',
 }
 
+const MEMORY_LENS_OPTIONS: readonly { readonly lens: SessionMemoryLens; readonly key: MemoryKey }[] = [
+  { lens: 'full', key: 'capsuleMemoryLensFull' },
+  { lens: 'workspace', key: 'capsuleMemoryLensWorkspace' },
+  { lens: 'incognito', key: 'capsuleMemoryLensIncognito' },
+]
+
+const MEMORY_LENS_DESC_KEYS: Readonly<Record<SessionMemoryLens, MemoryKey>> = {
+  full: 'capsuleMemoryLensDescFull',
+  workspace: 'capsuleMemoryLensDescWorkspace',
+  incognito: 'capsuleMemoryLensDescIncognito',
+}
+
 const TEACHING_STYLE_OPTIONS: readonly { readonly style: CompanionTeachingStyle; readonly key: MemoryKey }[] = [
   { style: 'balanced', key: 'heroTeachingStyleBalanced' },
   { style: 'analogy-first', key: 'heroTeachingStyleAnalogy' },
@@ -164,6 +183,134 @@ const DEFAULT_BUDGET: CompanionProactiveBudget = {
   voiceHotkey: 'Alt+Space',
   dailyMaxTurns: 3,
   dailyMaxTokens: 1500,
+}
+
+const getDefaultExpression = (): CompanionLiveExpression => DEFAULT_EXPRESSION
+
+/** Props for the compact per-session memory lens switcher {@link SessionMemoryLensBar}. */
+export interface SessionMemoryLensBarProps {
+  readonly t: TranslateNS<typeof NS>
+  readonly sessionId: SessionId
+  readonly runtime: CompanionCapsuleRuntime
+  readonly onDataMutated?: (() => void) | undefined
+  readonly onError?: ((detail: string | null) => void) | undefined
+}
+
+/**
+ * Render the ephemeral per-session memory mode segmented bar (`懂我 / 仅本项目 / 无痕`).
+ * Shared between {@link CompanionCapsuleDeck} and the session Memory Popover opened from the aggregate card.
+ * @param props - Translator, target session id, capsule runtime, and optional mutation/error hooks.
+ * @returns Compact segmented bar with keyboard arrow navigation and live lens feedback.
+ */
+export function SessionMemoryLensBar({
+  t,
+  sessionId,
+  runtime,
+  onDataMutated,
+  onError,
+}: SessionMemoryLensBarProps): React.JSX.Element {
+  const liveExpr = useSyncExternalStore(
+    runtime.subscribeLiveExpression ?? subscribeNoop,
+    runtime.getLiveExpression ?? getDefaultExpression,
+    getDefaultExpression,
+  )
+  const [localLens, setLocalLens] = useState<SessionMemoryLens | undefined>(undefined)
+  const [busy, setBusy] = useState(false)
+  const [localError, setLocalError] = useState<string | null>(null)
+  const mountedRef = useRef(true)
+  const unmountControllerRef = useRef<AbortController | null>(null)
+  const lensRefs = useRef<(HTMLButtonElement | null)[]>([])
+
+  useEffect(() => {
+    mountedRef.current = true
+    const ctrl = new AbortController()
+    unmountControllerRef.current = ctrl
+    return () => {
+      mountedRef.current = false
+      ctrl.abort()
+      unmountControllerRef.current = null
+    }
+  }, [])
+
+  const activeLens: SessionMemoryLens = localLens ?? liveExpr.sessionLens ?? 'full'
+
+  const selectSessionLens = (nextLens: SessionMemoryLens): void => {
+    const opController = unmountControllerRef.current
+    if (
+      runtime.setSessionLens === undefined
+      || busy
+      || opController === null
+      || opController.signal.aborted
+      || !mountedRef.current
+    ) return
+    const previous = localLens
+    setLocalLens(nextLens)
+    setBusy(true)
+    setLocalError(null)
+    onError?.(null)
+    const setLensFn = runtime.setSessionLens
+    void setLensFn(sessionId, nextLens, opController.signal).then(
+      () => {
+        if (!opController.signal.aborted && mountedRef.current) {
+          if (runtime.subscribeLiveExpression !== undefined) setLocalLens(undefined)
+          onDataMutated?.()
+        }
+      },
+      (error: unknown) => {
+        if (!opController.signal.aborted && mountedRef.current) {
+          setLocalLens(previous)
+          const detail = formatFriendlyMemoryError(error, t('digestActionFailed'))
+          setLocalError(detail)
+          onError?.(detail)
+        }
+      },
+    ).finally(() => {
+      if (mountedRef.current) setBusy(false)
+    })
+  }
+
+  const activeLensIndex = Math.max(0, MEMORY_LENS_OPTIONS.findIndex(option => option.lens === activeLens))
+
+  return (
+    <div className={css.lensSection} data-avenlo-capsule-memory-lens="">
+      <span className={css.studyTitle}>{t('capsuleMemoryLensTitle')}</span>
+      <fieldset
+        className={css.lensRow}
+        aria-label={t('capsuleMemoryLensTitle')}
+        data-has-sliding-pill="true"
+        style={{ '--seg-index': activeLensIndex, '--seg-count': MEMORY_LENS_OPTIONS.length } as CSSProperties}
+      >
+        <span className={css.slidingPill} aria-hidden="true" />
+        {MEMORY_LENS_OPTIONS.map((option, index) => {
+          const active = activeLens === option.lens
+          return (
+            <button
+              key={option.lens}
+              ref={(node) => { lensRefs.current[index] = node }}
+              type="button"
+              className={css.vibePill}
+              aria-pressed={active}
+              disabled={busy}
+              onClick={() => { selectSessionLens(option.lens) }}
+              onKeyDown={(event) => {
+                if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return
+                event.preventDefault()
+                const delta = event.key === 'ArrowRight' ? 1 : -1
+                const nextIndex = (index + delta + MEMORY_LENS_OPTIONS.length) % MEMORY_LENS_OPTIONS.length
+                lensRefs.current[nextIndex]?.focus()
+              }}
+            >
+              {t(option.key)}
+            </button>
+          )
+        })}
+      </fieldset>
+      <p className={css.vibeDesc}>{t(MEMORY_LENS_DESC_KEYS[activeLens])}</p>
+      {onError === undefined && localError !== null && (
+        <p className={css.errorText} role="alert">{localError}</p>
+      )}
+    </div>
+  )
 }
 
 /**
@@ -203,6 +350,7 @@ export function CompanionCapsuleTrigger({
       : t('capsuleMoodFallback')
   const tooltip = busy ? t('busy') : t('capsuleStatusHeadline', { name: resolvedName, mood: fullMood })
   const totalBadge = badgeCount > 0 ? badgeCount : (liveExpr.pendingCount ?? 0)
+  const activeLens = liveExpr.sessionLens ?? 'full'
 
   return (
     <button
@@ -215,10 +363,16 @@ export function CompanionCapsuleTrigger({
       disabled={busy}
       title={tooltip}
       data-avenlo-companion-capsule={effectiveSilent ? 'silent' : 'alive'}
+      data-memory-lens={activeLens !== 'full' ? activeLens : undefined}
       onClick={onToggle}
     >
       <span className={css.breathDot} data-state={effectiveSilent ? 'silent' : 'alive'} aria-hidden="true" />
       <span className={css.moodLabel}>{shortLabel}</span>
+      {activeLens !== 'full' && (
+        <span className={css.lensTag} data-lens={activeLens}>
+          {t(activeLens === 'incognito' ? 'capsuleLensTagIncognito' : 'capsuleLensTagWorkspace')}
+        </span>
+      )}
       {totalBadge > 0 && (
         <span className={css.countBadge} title={t('capsuleBadgeAria', { count: totalBadge })}>
           {totalBadge > 99 ? '99+' : String(totalBadge)}
@@ -564,6 +718,9 @@ export function CompanionCapsuleDeck({
     ? t('capsuleMoodSilent')
     : (moodValue ?? '').trim() || t('capsuleMoodFallback')
 
+  const activeVibeIndex = Math.max(0, VIBE_OPTIONS.findIndex(option => option.preset === displayVibePreset))
+  const activeTeachingIndex = Math.max(0, TEACHING_STYLE_OPTIONS.findIndex(option => option.style === teachingStyle))
+
   return (
     <section className={css.deck} aria-label={t('capsuleTitle')} data-avenlo-companion-deck="">
       <div className={css.deckHeader}>
@@ -583,7 +740,13 @@ export function CompanionCapsuleDeck({
         </button>
       </div>
 
-      <fieldset className={css.vibeRow} aria-label={t('capsuleVibeGroup')}>
+      <fieldset
+        className={css.vibeRow}
+        aria-label={t('capsuleVibeGroup')}
+        data-has-sliding-pill="true"
+        style={{ '--seg-index': activeVibeIndex, '--seg-count': VIBE_OPTIONS.length } as CSSProperties}
+      >
+        <span className={css.slidingPill} aria-hidden="true" />
         {VIBE_OPTIONS.map((option, index) => {
           const active = displayVibePreset === option.preset
           return (
@@ -652,50 +815,69 @@ export function CompanionCapsuleDeck({
         </div>
       </div>
 
-      <div className={css.studySection} data-avenlo-capsule-study="">
-        <div className={css.studyHeader}>
-          <span className={css.studyTitle}>{t('capsuleStudySectionTitle')}</span>
-        </div>
-        <fieldset className={css.vibeRow} aria-label={t('heroTeachingStyleGroup')} data-avenlo-capsule-teaching-style="">
-          {TEACHING_STYLE_OPTIONS.map((option, index) => {
-            const active = teachingStyle === option.style
-            return (
+      {sessionId !== undefined && runtime?.setSessionLens !== undefined && (
+        <SessionMemoryLensBar
+          t={t}
+          sessionId={sessionId}
+          runtime={runtime}
+          onDataMutated={onDataMutated}
+          onError={setErrorDetail}
+        />
+      )}
+
+      <details className={css.studyDisclosure} data-avenlo-capsule-study="">
+        <summary className={css.studyDisclosureSummary}>
+          <span className={css.studyTitle}>{t('capsuleStudyDisclosureTitle')}</span>
+        </summary>
+        <div className={css.studyDisclosureBody}>
+          <fieldset
+            className={css.vibeRow}
+            aria-label={t('heroTeachingStyleGroup')}
+            data-avenlo-capsule-teaching-style=""
+            data-has-sliding-pill="true"
+            style={{ '--seg-index': activeTeachingIndex, '--seg-count': TEACHING_STYLE_OPTIONS.length } as CSSProperties}
+          >
+            <span className={css.slidingPill} aria-hidden="true" />
+            {TEACHING_STYLE_OPTIONS.map((option, index) => {
+              const active = teachingStyle === option.style
+              return (
+                <button
+                  key={option.style}
+                  ref={(node) => { teachingRefs.current[index] = node }}
+                  type="button"
+                  className={css.vibePill}
+                  aria-pressed={active}
+                  disabled={teachingStyleBusy}
+                  onClick={() => { selectTeachingStyle(option.style) }}
+                  onKeyDown={(event) => {
+                    if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return
+                    event.preventDefault()
+                    const delta = event.key === 'ArrowRight' ? 1 : -1
+                    const nextIndex = (index + delta + TEACHING_STYLE_OPTIONS.length) % TEACHING_STYLE_OPTIONS.length
+                    teachingRefs.current[nextIndex]?.focus()
+                  }}
+                >
+                  {t(option.key)}
+                </button>
+              )
+            })}
+          </fieldset>
+          <fieldset className={css.intentChipRow} aria-label={t('capsuleIntentGroupAria')} data-avenlo-capsule-study-intents="">
+            {STUDY_INTENT_CHIPS.map(chip => (
               <button
-                key={option.style}
-                ref={(node) => { teachingRefs.current[index] = node }}
+                key={chip.id}
                 type="button"
-                className={css.vibePill}
-                aria-pressed={active}
-                disabled={teachingStyleBusy}
-                onClick={() => { selectTeachingStyle(option.style) }}
-                onKeyDown={(event) => {
-                  if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return
-                  event.preventDefault()
-                  const delta = event.key === 'ArrowRight' ? 1 : -1
-                  const nextIndex = (index + delta + TEACHING_STYLE_OPTIONS.length) % TEACHING_STYLE_OPTIONS.length
-                  teachingRefs.current[nextIndex]?.focus()
-                }}
+                className={css.intentChip}
+                disabled={!canPrefillIntent}
+                title={canPrefillIntent ? undefined : t('heroLearningNeedSession')}
+                onClick={() => { triggerStudyIntent(chip.draftKey) }}
               >
-                {t(option.key)}
+                {t(chip.labelKey)}
               </button>
-            )
-          })}
-        </fieldset>
-        <fieldset className={css.intentChipRow} aria-label={t('capsuleIntentGroupAria')} data-avenlo-capsule-study-intents="">
-          {STUDY_INTENT_CHIPS.map(chip => (
-            <button
-              key={chip.id}
-              type="button"
-              className={css.intentChip}
-              disabled={!canPrefillIntent}
-              title={canPrefillIntent ? undefined : t('heroLearningNeedSession')}
-              onClick={() => { triggerStudyIntent(chip.draftKey) }}
-            >
-              {t(chip.labelKey)}
-            </button>
-          ))}
-        </fieldset>
-      </div>
+            ))}
+          </fieldset>
+        </div>
+      </details>
 
       <div className={css.budgetRow}>
         <div className={css.consolidateCluster}>

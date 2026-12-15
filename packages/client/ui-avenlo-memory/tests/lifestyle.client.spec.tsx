@@ -236,6 +236,16 @@ it('edits a dated diary and review, manages a promise with confirmation, and pre
   expect(props.onLife).toHaveBeenLastCalledWith({ kind: 'promise-remove', id: 'p-1' }, expect.any(AbortSignal))
 })
 
+it('keeps manual review available from More when generation is unavailable', () => {
+  const { onGenerate: _onGenerate, ...props } = fixture('life')
+  render(<LifestylePanels {...props} />)
+  fireEvent.click(screen.getByRole('button', { name: lifeZh.lifeMore }))
+  expect(screen.queryByRole('menuitem', { name: lifeZh.lifeDaily })).toBeNull()
+  fireEvent.click(screen.getByRole('menuitem', { name: lifeZh.lifeManualReview }))
+  expect(screen.getByRole('textbox', { name: lifeZh.lifeReviewText })).toBeTruthy()
+  expect(screen.getByRole('button', { name: lifeZh.lifeMore }).getAttribute('aria-expanded')).toBe('false')
+})
+
 it('requires generation readiness and reports quiet background completion rather than claiming queued chat prompts', async () => {
   const props = { ...fixture('life'), canGenerate: false }
   const view = render(<LifestylePanels {...props} />)
@@ -243,7 +253,10 @@ it('requires generation readiness and reports quiet background completion rather
   expect(screen.getByRole('button', { name: '现在写一篇' })).toHaveProperty('disabled', true)
   view.rerender(<LifestylePanels {...props} canGenerate />)
   fireEvent.change(screen.getByLabelText('日记和复盘日期'), { target: { value: '2026-11-10' } })
-  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '周复盘' })) })
+  expect(screen.queryByRole('button', { name: '周复盘' })).toBeNull()
+  expect(screen.getByPlaceholderText(lifeZh.lifePromisePlaceholder)).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: lifeZh.lifeMore }))
+  await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: '周复盘' })) })
   expect(props.onGenerate).toHaveBeenCalledWith('weekly', '2026-11-10', expect.any(AbortSignal))
   expect(screen.getByRole('status').textContent).toContain('已在后台静默构思并保存')
 })
@@ -251,7 +264,9 @@ it('requires generation readiness and reports quiet background completion rather
 it('shows today, tomorrow and recent plans, and saves routine settings without fabricating a result', async () => {
   const props = fixture('schedule')
   render(<LifestylePanels {...props} />)
-  expect(screen.getByText('整理草图（书桌）：选出一张')).toBeTruthy()
+  const segment = screen.getByText('整理草图').closest('li')!
+  expect(within(segment).getByText('书桌 · 选出一张')).toBeTruthy()
+  expect(within(segment).getByText('09:00–10:00')).toBeTruthy()
   expect(screen.getByText('昨天的计划')).toBeTruthy()
   fireEvent.change(screen.getByRole('spinbutton', { name: '几点醒' }), { target: { value: '8' } })
   fireEvent.change(screen.getByRole('textbox', { name: '当前作息说明' }), { target: { value: '今天醒得早' } })
@@ -410,6 +425,30 @@ it('keeps the intimacy slider native and saves the same full-range draft with a 
   expect(props.onBody).toHaveBeenCalledWith({ intimacy: 320 }, expect.any(AbortSignal))
   view.rerender(<LifestylePanels {...props} ready={false} />)
   expect(slider).toHaveProperty('disabled', true)
+})
+
+it('marks only today’s active segment, switches at the minute boundary and stops when hidden', () => {
+  vi.useFakeTimers()
+  try {
+    vi.setSystemTime(new Date(2026, 10, 13, 9, 59, 59))
+    const props = fixture('schedule')
+    const today = life.today!
+    const next = { ...today.items[0]!, start: '10:00', end: '11:00', activity: '读书' }
+    const plan = { ...today, items: [...today.items, next] }
+    const plans = { ...life, today: plan, tomorrow: { ...plan, date: '2026-11-14' } }
+    const view = render(<LifestylePanels {...props} life={plans} />)
+    const activeItem = () => screen.getByText(lifeZh.lifeNowMarker).closest('li')
+    expect(activeItem()?.getAttribute('aria-current')).toBe('time')
+    expect(activeItem()?.textContent).toContain('整理草图')
+    act(() => { vi.advanceTimersByTime(1000) })
+    expect(activeItem()?.textContent).toContain('读书')
+    act(() => { vi.advanceTimersByTime(3_600_000) })
+    expect(screen.queryByText(lifeZh.lifeNowMarker)).toBeNull()
+    view.rerender(<LifestylePanels {...props} life={plans} tab="body" />)
+    expect(vi.getTimerCount()).toBe(0)
+  } finally {
+    vi.useRealTimers()
+  }
 })
 
 it('renders schedule blocks unfolded in SchedulePane without native details elements', () => {

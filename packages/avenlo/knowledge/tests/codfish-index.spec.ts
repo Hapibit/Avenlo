@@ -3,11 +3,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as wait } from 'node:timers/promises'
-import { expect, test } from 'vitest'
+import { afterEach, expect, test } from 'vitest'
 import { detectKnowledgeFormat, parseDocumentBytes, readDocumentSlice } from '../src/codfish/import.ts'
 import { WorkspaceKnowledgeStore as CodfishWorkspaceStore } from '../src/codfish/backend.ts'
 import {
   activeKnowledgeWorkerCount,
+  closeCodfishDatabases,
   CodfishIndexIdentityError,
   disposeAllKnowledgeWorkers,
   disposeKnowledgeWorker,
@@ -25,6 +26,10 @@ import { WorkspaceKnowledgeStore } from '../src/store.ts'
 import type { KnowledgeFileEntry, KnowledgeIndexDocument, KnowledgePdfOcr } from '../src/types.ts'
 import { canonicalWorkspaceRoot, computeWorkspaceHash } from '../src/workspace.ts'
 import { buildTestPdf } from './fixtures.ts'
+
+afterEach(() => {
+  closeCodfishDatabases()
+})
 
 function file(relativePath: string, text: string, revision: string, section?: string): KnowledgeFileEntry {
   return {
@@ -120,6 +125,7 @@ test('imports and replaces a 9.8 MiB CSV through the Codfish workspace store wit
     }
   } finally {
     if (indexPathToDispose !== undefined) {
+      closeCodfishDatabases(indexPathToDispose)
       await disposeKnowledgeWorker(indexPathToDispose)
     }
     if (previousHome === undefined) delete process.env.DSH_HOME
@@ -170,6 +176,7 @@ test('ranks heading and filename matches with local Codfish scoring and confines
       db.close()
     }
   } finally {
+    closeCodfishDatabases()
     await rm(directory, { recursive: true, force: true })
   }
 })
@@ -229,6 +236,7 @@ test('keeps one committed workspace generation while it validates, and reopens r
       hits: [{ path: revised.relativePath, sha256: revised.sha256, index: 0 }],
     })
   } finally {
+    closeCodfishDatabases()
     await rm(directory, { recursive: true, force: true })
   }
 })
@@ -256,6 +264,7 @@ test('retains separate source citations and corpus counts for identical file con
       db.close()
     }
   } finally {
+    closeCodfishDatabases()
     await rm(directory, { recursive: true, force: true })
   }
 })
@@ -342,6 +351,7 @@ test('executes searchCodfishIndexAsync inside the resident worker pool instead o
     expect(result.hits).toMatchObject([{ path: entry.relativePath, sha256: entry.sha256 }])
     expect(activeKnowledgeWorkerCount()).toBe(1)
   } finally {
+    closeCodfishDatabases()
     await disposeKnowledgeWorker(indexPath)
     await rm(directory, { recursive: true, force: true })
   }
@@ -419,6 +429,7 @@ test('offloads snapshot and missing-embedding reads to the resident worker with 
       await store.close()
     }
   } finally {
+    closeCodfishDatabases()
     await disposeAllKnowledgeWorkers()
     if (previousHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previousHome
@@ -484,6 +495,7 @@ test('cooperatively cancels codfish-search via SharedArrayBuffer and keeps the r
     )).toThrow('pre-aborted worker call')
     expect(activeKnowledgeWorkerCount()).toBe(0)
   } finally {
+    closeCodfishDatabases()
     await disposeKnowledgeWorker(indexPath)
     await rm(directory, { recursive: true, force: true })
   }

@@ -1,5 +1,3 @@
-import { EventEmitter } from 'node:events'
-import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
@@ -9,248 +7,106 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import UserQuestions from '@deepseek-ai/dsh-user-questions'
 import type { AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
 import * as observation from '../src/index.ts'
-import type { PersistentPowerShellChild } from '../src/index.ts'
-
-class FakePowerShellProcess extends EventEmitter implements PersistentPowerShellChild {
-  readonly stdin = new PassThrough()
-  readonly stdout = new PassThrough()
-  readonly stderr = new PassThrough()
-  readonly receivedLines: string[] = []
-  killed = false
-  unrefCalled = 0
-  refCalled = 0
-  private buffer = ''
-  private readonly responder: (req: Record<string, unknown>, proc: FakePowerShellProcess) => void
-
-  constructor(responder: (req: Record<string, unknown>, proc: FakePowerShellProcess) => void) {
-    super()
-    this.responder = responder
-    this.stdin.setEncoding('utf8')
-    this.stdin.on('data', (chunk: string) => {
-      this.buffer += chunk
-      let idx = this.buffer.indexOf('\n')
-      while (idx >= 0) {
-        const line = this.buffer.slice(0, idx).trim()
-        this.buffer = this.buffer.slice(idx + 1)
-        if (line.length > 0) {
-          this.receivedLines.push(line)
-          const parsed = JSON.parse(line) as Record<string, unknown>
-          this.responder(parsed, this)
-        }
-        idx = this.buffer.indexOf('\n')
-      }
-    })
-  }
-
-  sendJsonLine(payload: Record<string, unknown>): void {
-    if (!this.killed) {
-      this.stdout.write(`${JSON.stringify(payload)}\n`)
-    }
-  }
-
-  crash(code = 1): void {
-    this.killed = true
-    this.emit('close', code, null)
-  }
-
-  kill(): boolean {
-    if (!this.killed) {
-      this.killed = true
-      this.emit('close', null, 'SIGTERM')
-    }
-    return true
-  }
-
-  ref(): void {
-    this.refCalled += 1
-  }
-
-  unref(): void {
-    this.unrefCalled += 1
-  }
-}
+import type { CuaDriverModule } from '../src/index.ts'
 
 afterEach(() => {
   vi.useRealTimers()
   vi.restoreAllMocks()
 })
 
-describe('PersistentPowerShellHost (A1)', () => {
-  it('compiles Win32 types once in bootstrap script and lazily reuses a single resident process across ops', async () => {
-    const script = observation.buildPersistentPowerShellBootstrapScript()
-    expect(script.match(/Add-Type -TypeDefinition/gu)).toHaveLength(1)
-    expect(script.match(/Add-Type -AssemblyName System\.Drawing/gu)).toHaveLength(1)
-    expect(script.match(/Add-Type -AssemblyName System\.Windows\.Forms/gu)).toHaveLength(1)
-
-    const spawned: FakePowerShellProcess[] = []
-    const host = new observation.PersistentPowerShellHost({
-      spawnProcess: () => {
-        const proc = new FakePowerShellProcess((req, self) => {
-          const id = String(req.id)
-          if (req.op === 'windows') {
-            self.sendJsonLine({
-              id,
-              ok: true,
-              stdout: JSON.stringify([{ Id: 101, ProcessName: 'Code', MainWindowTitle: 'Avenlo - VS Code' }]),
-            })
-          } else if (req.op === 'screen') {
-            self.sendJsonLine({
-              id,
-              ok: true,
-              stdout: JSON.stringify({ ok: false, error: 'headless fixture' }),
-            })
-          } else if (req.op === 'act') {
-            self.sendJsonLine({
-              id,
-              ok: true,
-              receipt: { performed: 'press_key', key: 'Enter' },
-            })
+describe('CuaDriver lazy local backend & lifecycle (M1b)', () => {
+  it('lazily loads CuaDriver once, reuses instance across calls, and disposes cleanly on backend & plugin unload', async () => {
+    let createCount = 0
+    let shutdownCount = 0
+    let destroyCount = 0
+    const fakeMod: CuaDriverModule = {
+      CuaDriver: {
+        create: () => {
+          createCount += 1
+          return {
+            isAvailable: () => true,
+            metadata: async () => ({ driverVersion: '0.28.0', contractVersion: '1' }),
+            listToolsJson: async () => '{"tools":[]}',
+            listWindows: async () => ({
+              windows: [
+                {
+                  windowId: 1001n,
+                  pid: 101,
+                  appName: 'Code',
+                  title: 'Avenlo - VS Code',
+                  bounds: { x: 0, y: 0, width: 1280, height: 720 },
+                  isOnScreen: true,
+                },
+              ],
+            }),
+            getWindowState: async input => ({
+              pid: input.pid,
+              windowId: input.windowId,
+              images: [],
+            }),
+            click: async () => ({ effect: 0, route: 0 }),
+            drag: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            typeText: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            pressKey: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            hotkey: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            scroll: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            moveCursor: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            callTool: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            shutdown: async () => { shutdownCount += 1 },
+            uniffiDestroy: () => { destroyCount += 1 },
           }
-        })
-        spawned.push(proc)
-        return proc
+        },
       },
+      ActionTarget: {
+        Window: class { constructor(readonly inner: { readonly pid: number; readonly windowId: bigint }) {} },
+        Desktop: class { constructor(readonly inner: { readonly displayId: string }) {} },
+      },
+      ClickPosition: {
+        Element: class { constructor(readonly inner: { readonly elementToken: string }) {} },
+        Coordinates: class { constructor(readonly inner: { readonly x: number; readonly y: number }) {} },
+      },
+      InputDeliveryMode: { Background: 0, Foreground: 1 },
+    }
+
+    const backend = observation.createLocalObservationBackend({
+      platform: 'win32',
+      enableControl: true,
+      loadCuaDriver: async () => fakeMod,
     })
 
-    // Lazy initialization: no child process until first execute call.
-    expect(host.isRunning()).toBe(false)
-    expect(spawned).toHaveLength(0)
+    // Lazy initialization: driver is not created until first observation/control call.
+    expect(createCount).toBe(0)
 
     const signal = new AbortController().signal
-    const winRes = await host.execute({ op: 'windows', limit: 20, scope: { kind: 'primary', label: 'screen' } }, 5000, signal)
-    expect(spawned).toHaveLength(1)
-    expect(host.isRunning()).toBe(true)
-    expect(observation.parsePowerShellWindowsJson(winRes.stdout ?? '')).toEqual([
-      { id: 101, processName: 'Code', title: 'Avenlo - VS Code' },
+    const windows = await backend.listWindows(signal)
+    expect(createCount).toBe(1)
+    expect(windows).toEqual([
+      {
+        id: 101,
+        processName: 'Code',
+        title: 'Avenlo - VS Code',
+        windowId: '1001',
+        isForeground: false,
+      },
     ])
 
-    const screenRes = await host.execute(
-      { op: 'screen', maxDimension: 1280, scope: { kind: 'primary', label: 'screen' } },
-      8000,
+    const screenRes = await backend.inspectScreen({ target: 'Code', includeScreenshot: true }, signal)
+    expect(createCount).toBe(1)
+    expect(screenRes.elementsSummary).toContain('未能采集屏幕图像')
+
+    const actRes = await backend.performAction!(
+      { kind: 'press_key', target: 'screen', key: 'Enter' },
       signal,
     )
-    expect(spawned).toHaveLength(1)
-    expect(observation.parsePowerShellScreenshotJson(screenRes.stdout ?? '')).toEqual({
-      ok: false,
-      reason: 'headless fixture',
-    })
+    expect(createCount).toBe(1)
+    expect(actRes).toEqual({ performed: 'press_key', key: 'Enter' })
 
-    const actRes = await host.execute(
-      { op: 'act', action: { kind: 'press_key', target: 'screen', key: 'Enter' } },
-      5000,
-      signal,
-    )
-    expect(spawned).toHaveLength(1)
-    expect(actRes.receipt).toEqual({ performed: 'press_key', key: 'Enter' })
-
-    host.dispose()
-    expect(host.isRunning()).toBe(false)
-    expect(spawned[0]?.killed).toBe(true)
-  })
-
-  it('recovers automatically after unexpected process exit, request timeout, or per-request AbortSignal', async () => {
-    const spawned: FakePowerShellProcess[] = []
-    let mode: 'crash' | 'hang' | 'ok' = 'crash'
-    const host = new observation.PersistentPowerShellHost({
-      spawnProcess: () => {
-        const proc = new FakePowerShellProcess((req, self) => {
-          if (mode === 'crash') {
-            self.crash(1)
-            return
-          }
-          if (mode === 'hang') {
-            return
-          }
-          self.sendJsonLine({
-            id: String(req.id),
-            ok: true,
-            stdout: JSON.stringify([{ Id: 200, ProcessName: 'Code', MainWindowTitle: 'Recovered Window' }]),
-          })
-        })
-        spawned.push(proc)
-        return proc
-      },
-    })
-
-    const signal = new AbortController().signal
-    // 1. Unexpected crash rejects in-flight call and next call respawns cleanly.
-    await expect(host.execute({ op: 'windows', limit: 10 }, 2000, signal)).rejects.toMatchObject({
-      code: 'BACKEND_FAILED',
-    })
-    expect(spawned).toHaveLength(1)
-
-    mode = 'ok'
-    const afterCrash = await host.execute({ op: 'windows', limit: 10 }, 2000, signal)
-    expect(spawned).toHaveLength(2)
-    expect(observation.parsePowerShellWindowsJson(afterCrash.stdout ?? '')[0]?.title).toBe('Recovered Window')
-
-    // 2. Per-request AbortSignal kills hung process while queued follower runs on a fresh process.
-    mode = 'hang'
-    const abortCtrl = new AbortController()
-    const hungCall = host.execute({ op: 'windows', limit: 10 }, 5000, abortCtrl.signal)
-    const queuedAbortCtrl = new AbortController()
-    const queuedAbortedCall = host.execute({ op: 'windows', limit: 10 }, 5000, queuedAbortCtrl.signal)
-
-    // Queued item cancelled before dispatch does not kill active process on its own.
-    queuedAbortCtrl.abort(new Error('queued cancel'))
-    await expect(queuedAbortedCall).rejects.toMatchObject({ code: 'ABORTED' })
-    expect(spawned[1]?.killed).toBe(false)
-
-    // Cancelling active hung request kills the stuck child process and respawns for subsequent work.
-    mode = 'ok'
-    const followerCall = host.execute({ op: 'windows', limit: 10 }, 5000, signal)
-    abortCtrl.abort(new Error('active cancel'))
-    await expect(hungCall).rejects.toMatchObject({ code: 'ABORTED' })
-    expect(spawned[1]?.killed).toBe(true)
-
-    const followerRes = await followerCall
-    expect(spawned).toHaveLength(3)
-    expect(observation.parsePowerShellWindowsJson(followerRes.stdout ?? '')[0]?.id).toBe(200)
-
-    // 3. Per-request timeout terminates hung process and allows recovery.
-    vi.useFakeTimers()
-    mode = 'hang'
-    const timedOut = host.execute({ op: 'windows', limit: 10 }, 500, signal)
-    const timeoutAssertion = expect(timedOut).rejects.toMatchObject({ code: 'BACKEND_FAILED' })
-    await vi.advanceTimersByTimeAsync(501)
-    await timeoutAssertion
-    expect(spawned[2]?.killed).toBe(true)
-
-    host.dispose()
-  })
-
-  it('recycles the resident process after 60_000ms of inactivity with unref and disposes on plugin unload', async () => {
-    vi.useFakeTimers()
-    const spawned: FakePowerShellProcess[] = []
-    const host = new observation.PersistentPowerShellHost({
-      spawnProcess: () => {
-        const proc = new FakePowerShellProcess((req, self) => {
-          self.sendJsonLine({ id: String(req.id), ok: true, stdout: '[]' })
-        })
-        spawned.push(proc)
-        return proc
-      },
-    })
-
-    await host.execute({ op: 'windows', limit: 5 }, 2000, new AbortController().signal)
-    expect(host.isRunning()).toBe(true)
-    expect((spawned[0]?.unrefCalled ?? 0)).toBeGreaterThan(0)
-
-    await vi.advanceTimersByTimeAsync(observation.DEFAULT_PERSISTENT_IDLE_MS - 1)
-    expect(host.isRunning()).toBe(true)
-
-    await vi.advanceTimersByTimeAsync(2)
-    expect(host.isRunning()).toBe(false)
-    expect(spawned[0]?.killed).toBe(true)
-
-    // Respawns seamlessly on subsequent demand after idle recycle.
-    await host.execute({ op: 'windows', limit: 5 }, 2000, new AbortController().signal)
-    expect(spawned).toHaveLength(2)
-    expect(host.isRunning()).toBe(true)
-    host.dispose()
+    backend.dispose?.()
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(shutdownCount).toBe(1)
+    expect(destroyCount).toBe(1)
 
     // Plugin fiber disposal invokes defaultBackend.dispose().
-    vi.useRealTimers()
     const ctx = new Context()
     await mountAgentLoopTestDependencies(ctx, {
       systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false },
@@ -263,6 +119,70 @@ describe('PersistentPowerShellHost (A1)', () => {
     await fiber.dispose()
     expect(disposeSpy).toHaveBeenCalledOnce()
     await ctx.fiber.dispose()
+  })
+
+  it('rejects aborted AbortSignal immediately and recovers cleanly across transient driver errors', async () => {
+    let failNextWindows = true
+    const backend = observation.createLocalObservationBackend({
+      platform: 'win32',
+      loadCuaDriver: async () => ({
+        CuaDriver: {
+          create: () => ({
+            isAvailable: () => true,
+            metadata: async () => ({ driverVersion: '0.28.0', contractVersion: '1' }),
+            listToolsJson: async () => '{"tools":[]}',
+            listWindows: async () => {
+              if (failNextWindows) {
+                throw new observation.ObservationError('BACKEND_FAILED', 'observation: transient driver error')
+              }
+              return {
+                windows: [
+                  {
+                    windowId: 200n,
+                    pid: 200,
+                    appName: 'Code',
+                    title: 'Recovered Window',
+                    bounds: { x: 0, y: 0, width: 800, height: 600 },
+                    isOnScreen: true,
+                  },
+                ],
+              }
+            },
+            getWindowState: async input => ({ pid: input.pid, windowId: input.windowId, images: [] }),
+            click: async () => ({ effect: 0, route: 0 }),
+            drag: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            typeText: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            pressKey: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            hotkey: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            scroll: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            moveCursor: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            callTool: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            shutdown: async () => {},
+          }),
+        },
+        ActionTarget: {
+          Window: class { constructor(readonly inner: { readonly pid: number; readonly windowId: bigint }) {} },
+          Desktop: class { constructor(readonly inner: { readonly displayId: string }) {} },
+        },
+        ClickPosition: {
+          Element: class { constructor(readonly inner: { readonly elementToken: string }) {} },
+          Coordinates: class { constructor(readonly inner: { readonly x: number; readonly y: number }) {} },
+        },
+        InputDeliveryMode: { Background: 0, Foreground: 1 },
+      }),
+    })
+
+    const aborted = new AbortController()
+    aborted.abort(new Error('pre-aborted'))
+    await expect(backend.listWindows(aborted.signal)).rejects.toMatchObject({ code: 'ABORTED' })
+
+    const sig = new AbortController().signal
+    await expect(backend.listWindows(sig)).rejects.toMatchObject({ code: 'BACKEND_FAILED' })
+
+    failNextWindows = false
+    const recovered = await backend.listWindows(sig)
+    expect(recovered[0]?.title).toBe('Recovered Window')
+    backend.dispose?.()
   })
 })
 
@@ -368,40 +288,55 @@ describe('Windows Tier 2 desktop control opt-in & SendKeys normalization', () =>
     expect(observation.normalizeWindowsSendKey('foo[bar]')).toBe('foo{[}bar{]}')
   })
 
-  it('includes normalized sendKey on PersistentPowerShellHost press_key commands and bracket escaping in Invoke-AvenloAct', async () => {
-    const script = observation.buildPersistentPowerShellBootstrapScript()
-    expect(script).toContain('([+^%~(){}\\[\\]])')
-    expect(script).toContain('$act.sendKey')
+  it('validates press_key inputs cleanly and dispatches valid keys through CuaDriver seam', async () => {
+    expect(observation.normalizeSinglePressKey('Enter')).toBe('{ENTER}')
+    expect(observation.normalizeSinglePressKey('+')).toBe('{+}')
 
-    const spawned: FakePowerShellProcess[] = []
-    const host = new observation.PersistentPowerShellHost({
-      spawnProcess: () => {
-        const proc = new FakePowerShellProcess((req, self) => {
-          self.sendJsonLine({
-            id: String(req.id),
-            ok: true,
-            receipt: { performed: 'press_key', key: 'Enter' },
-          })
-        })
-        spawned.push(proc)
-        return proc
-      },
+    const pressedKeys: string[] = []
+    const backend = observation.createLocalObservationBackend({
+      platform: 'win32',
+      enableControl: true,
+      loadCuaDriver: async () => ({
+        CuaDriver: {
+          create: () => ({
+            isAvailable: () => true,
+            metadata: async () => ({ driverVersion: '0.28.0', contractVersion: '1' }),
+            listToolsJson: async () => '{"tools":[]}',
+            listWindows: async () => ({ windows: [] }),
+            getWindowState: async () => ({ pid: 0, windowId: 0n, images: [] }),
+            click: async () => ({ effect: 0, route: 0 }),
+            drag: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            typeText: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            pressKey: async (input) => {
+              pressedKeys.push(input.key)
+              return { text: 'ok', rawJson: '{}', isError: false }
+            },
+            hotkey: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            scroll: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            moveCursor: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            callTool: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            shutdown: async () => {},
+          }),
+        },
+        ActionTarget: {
+          Window: class { constructor(readonly inner: { readonly pid: number; readonly windowId: bigint }) {} },
+          Desktop: class { constructor(readonly inner: { readonly displayId: string }) {} },
+        },
+        ClickPosition: {
+          Element: class { constructor(readonly inner: { readonly elementToken: string }) {} },
+          Coordinates: class { constructor(readonly inner: { readonly x: number; readonly y: number }) {} },
+        },
+        InputDeliveryMode: { Background: 0, Foreground: 1 },
+      }),
     })
 
-    const res = await host.execute(
-      { op: 'act', action: { kind: 'press_key', target: 'screen', key: 'Enter' } },
-      5000,
+    const res = await backend.performAction!(
+      { kind: 'press_key', target: 'screen', key: 'Enter' },
       new AbortController().signal,
     )
-    expect(res.receipt).toEqual({ performed: 'press_key', key: 'Enter' })
-    const sent = JSON.parse(spawned[0]!.receivedLines[0]!) as {
-      readonly op: string
-      readonly action: { readonly kind: string; readonly key: string; readonly sendKey?: string }
-    }
-    expect(sent.op).toBe('act')
-    expect(sent.action.key).toBe('Enter')
-    expect(sent.action.sendKey).toBe('{ENTER}')
-    host.dispose()
+    expect(res).toEqual({ performed: 'press_key', key: 'Enter' })
+    expect(pressedKeys).toEqual(['Enter'])
+    backend.dispose?.()
   })
 
   it('exposes performAction only when enableControl is true on win32 and preserves default read-only contract', () => {
@@ -445,7 +380,9 @@ describe('Windows Tier 2 desktop control opt-in & SendKeys normalization', () =>
 
       const loop = await mountAgentLoopTestHarness(ctx)
       const agent = await loop.create(SessionId('obs-ctrl-1'), { provider: 'mock', model: 'mock' })
-      expect(agent.ctx.tools.get('avenlo_observe_act', agent)).toBeDefined()
+      const actTool = agent.ctx.tools.get('avenlo_observe_act', agent)
+      expect(actTool?.name).toBe('avenlo_observe_act')
+      expect(actTool?.planAccess).toBeUndefined()
 
       const result = await ctx.tools.execute({
         name: 'avenlo_observe_act',
@@ -461,30 +398,20 @@ describe('Windows Tier 2 desktop control opt-in & SendKeys normalization', () =>
     }
   })
 
-  it('enforces PrimaryScreen.Bounds.Contains inside Invoke-AvenloAct click, double_click, and scroll branches when -not $hasTargetPid', () => {
-    const script = observation.buildPersistentPowerShellBootstrapScript()
-    const actStart = script.indexOf('function Invoke-AvenloAct')
-    expect(actStart).toBeGreaterThan(-1)
-    const actBody = script.slice(actStart)
-
-    const clickIdx = actBody.indexOf('if ($kind -eq "click")')
-    const dblClickIdx = actBody.indexOf('if ($kind -eq "double_click")')
-    const scrollIdx = actBody.indexOf('if ($kind -eq "scroll")')
-    const endIdx = actBody.indexOf('if ($kind -eq "type_text")')
-    expect(clickIdx).toBeGreaterThan(-1)
-    expect(dblClickIdx).toBeGreaterThan(clickIdx)
-    expect(scrollIdx).toBeGreaterThan(dblClickIdx)
-    expect(endIdx).toBeGreaterThan(scrollIdx)
-
-    const clickBranch = actBody.slice(clickIdx, dblClickIdx)
-    const dblClickBranch = actBody.slice(dblClickIdx, scrollIdx)
-    const scrollBranch = actBody.slice(scrollIdx, endIdx)
-    expect(clickBranch).toContain('if ($hasTargetPid)')
-    expect(clickBranch).toContain('[System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Contains($x, $y)')
-    expect(dblClickBranch).toContain('if ($hasTargetPid)')
-    expect(dblClickBranch).toContain('[System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Contains($x, $y)')
-    expect(scrollBranch).toContain('elseif ($hasCoords)')
-    expect(scrollBranch).toContain('[System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Contains($sx, $sy)')
+  it('clamps CaptureGeometry coordinates strictly inside captured bounds in mapImageCoordsToScreen', () => {
+    const geo: observation.CaptureGeometry = {
+      captureLeft: 100,
+      captureTop: 200,
+      cropWidth: 800,
+      cropHeight: 600,
+      outputWidth: 400,
+      outputHeight: 300,
+      capturedAt: '2026-12-11T12:00:00.000Z',
+    }
+    expect(observation.mapImageCoordsToScreen(0, 0, geo)).toEqual({ x: 100, y: 200 })
+    expect(observation.mapImageCoordsToScreen(400, 300, geo)).toEqual({ x: 899, y: 799 })
+    expect(() => observation.mapImageCoordsToScreen(401, 150, geo)).toThrow(observation.ObservationError)
+    expect(() => observation.mapImageCoordsToScreen(-1, 150, geo)).toThrow(observation.ObservationError)
   })
 
   it('rejects malformed or abusive SendKeys brace repeat counts outside 1..10 while allowing bounded repeats', async () => {
@@ -498,91 +425,137 @@ describe('Windows Tier 2 desktop control opt-in & SendKeys normalization', () =>
       expect(() => observation.normalizeWindowsSendKey(invalid)).toThrow(observation.ObservationError)
     }
 
-    const spawned: FakePowerShellProcess[] = []
-    const host = new observation.PersistentPowerShellHost({
-      spawnProcess: () => {
-        const proc = new FakePowerShellProcess(() => {})
-        spawned.push(proc)
-        return proc
-      },
+    const pressedKeys: string[] = []
+    const backend = observation.createLocalObservationBackend({
+      platform: 'win32',
+      enableControl: true,
+      loadCuaDriver: async () => ({
+        CuaDriver: {
+          create: () => ({
+            isAvailable: () => true,
+            metadata: async () => ({ driverVersion: '0.28.0', contractVersion: '1' }),
+            listToolsJson: async () => '{"tools":[]}',
+            listWindows: async () => ({ windows: [] }),
+            getWindowState: async () => ({ pid: 0, windowId: 0n, images: [] }),
+            click: async () => ({ effect: 0, route: 0 }),
+            drag: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            typeText: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            pressKey: async (input) => {
+              pressedKeys.push(input.key)
+              return { text: 'ok', rawJson: '{}', isError: false }
+            },
+            hotkey: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            scroll: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            moveCursor: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            callTool: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            shutdown: async () => {},
+          }),
+        },
+        ActionTarget: {
+          Window: class { constructor(readonly inner: { readonly pid: number; readonly windowId: bigint }) {} },
+          Desktop: class { constructor(readonly inner: { readonly displayId: string }) {} },
+        },
+        ClickPosition: {
+          Element: class { constructor(readonly inner: { readonly elementToken: string }) {} },
+          Coordinates: class { constructor(readonly inner: { readonly x: number; readonly y: number }) {} },
+        },
+        InputDeliveryMode: { Background: 0, Foreground: 1 },
+      }),
     })
     await expect(
-      host.execute(
-        {
-          op: 'act',
-          action: { kind: 'press_key', target: 'screen', key: '{ENTER 999999}' },
-        },
-        5000,
+      backend.performAction!(
+        { kind: 'press_key', target: 'screen', key: '{ENTER 999999}' },
         new AbortController().signal,
       ),
     ).rejects.toThrow(observation.ObservationError)
-    expect(spawned).toHaveLength(0)
-    host.dispose()
+    expect(pressedKeys).toHaveLength(0)
+    backend.dispose?.()
   })
 
-  it('recycles the persistent PowerShell host immediately after uia_timeout so leaked STA threads never persist across queries', async () => {
-    const spawned: FakePowerShellProcess[] = []
-    const host = new observation.PersistentPowerShellHost({
-      spawnProcess: () => {
-        const proc = new FakePowerShellProcess((req, self) => {
-          const id = String(req.id)
-          if (req.op === 'uia') {
-            self.sendJsonLine({
-              id,
-              ok: true,
-              stdout: JSON.stringify({
-                windowTitle: 'Slow Window',
-                processName: 'slow',
-                pid: 4242,
-                coordinateSpace: 'screen',
-                truncated: true,
-                visitedCount: 0,
-                elapsedMs: 2505,
-                elements: [],
-                omittedReason: 'uia_timeout',
-              }),
-            })
-            return
-          }
-          self.sendJsonLine({
-            id,
-            ok: true,
-            stdout: JSON.stringify([{ Id: 101, ProcessName: 'Code', MainWindowTitle: 'VS Code' }]),
-          })
-        })
-        spawned.push(proc)
-        return proc
-      },
+  it('parses uia_timeout diagnostics cleanly without losing snapshot metadata', () => {
+    const parsed = observation.parsePowerShellUiTreeJson(
+      JSON.stringify({
+        ok: false,
+        windowTitle: 'Slow Window',
+        processName: 'slow',
+        pid: 4242,
+        truncated: true,
+        visitedCount: 0,
+        elapsedMs: 2505,
+        omittedReason: 'uia_timeout',
+      }),
+    )
+    expect(parsed).toMatchObject({
+      windowTitle: 'Slow Window',
+      processName: 'slow',
+      pid: 4242,
+      truncated: true,
+      omittedReason: 'uia_timeout',
+      elements: [],
+    })
+  })
+
+  it('enforces matchesStableExePath normalization and fail-closed targetWindowHandle mismatch on performExtendedAction', async () => {
+    expect(observation.toStableWindowHandle({
+      id: 303,
+      processName: 'Code',
+      exePath: 'C:\\Program Files\\Microsoft VS Code\\Code.exe',
+      title: 'Workspace',
+      windowId: '3030',
+      isForeground: true,
+    })).toEqual({
+      windowId: '3030',
+      pid: 303,
+      exePath: 'C:\\Program Files\\Microsoft VS Code\\Code.exe',
+      processName: 'Code',
+      lastTitle: 'Workspace',
+      isForeground: true,
     })
 
-    const signal = new AbortController().signal
-    const uiaPromise = host.execute(
-      { op: 'uia', scope: { kind: 'primary', label: 'screen' } },
-      5000,
-      signal,
-    )
-    const queuedWindowsPromise = host.execute(
-      { op: 'windows', limit: 10, scope: { kind: 'primary', label: 'screen' } },
-      5000,
-      signal,
-    )
-
-    const [uiaResp, winResp] = await Promise.all([uiaPromise, queuedWindowsPromise])
-    expect(observation.parsePowerShellUiTreeJson(uiaResp.stdout ?? '').omittedReason).toBe('uia_timeout')
-    expect(JSON.parse(winResp.stdout ?? '[]')).toHaveLength(1)
-    expect(spawned).toHaveLength(2)
-    expect(spawned[0]?.killed).toBe(true)
-    expect(spawned[1]?.killed).toBe(false)
-
-    // Subsequent single uia_timeout without queued callers leaves host.isRunning() === false synchronously on resolution.
-    const soloTimeoutResp = await host.execute(
-      { op: 'uia', scope: { kind: 'primary', label: 'screen' } },
-      5000,
-      signal,
-    )
-    expect(observation.parsePowerShellUiTreeJson(soloTimeoutResp.stdout ?? '').omittedReason).toBe('uia_timeout')
-    expect(spawned[1]?.killed).toBe(true)
-    expect(host.isRunning()).toBe(false)
-    host.dispose()
+    const clickCalls: number[] = []
+    const backend = observation.createLocalObservationBackend({
+      platform: 'win32',
+      enableControl: true,
+      loadCuaDriver: async () => ({
+        CuaDriver: {
+          create: () => ({
+            isAvailable: () => true,
+            metadata: async () => ({ driverVersion: '0.28.0', contractVersion: '1' }),
+            listToolsJson: async () => '{"tools":[]}',
+            listWindows: async () => ({
+              windows: [{ windowId: 3030n, pid: 303, appName: 'Code', title: 'Workspace', bounds: { x: 0, y: 0, width: 800, height: 600 }, isOnScreen: true }],
+            }),
+            getWindowState: async input => ({ pid: input.pid, windowId: input.windowId, images: [] }),
+            click: async () => { clickCalls.push(1); return { effect: 0, route: 0 } },
+            drag: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            typeText: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            pressKey: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            hotkey: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            scroll: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            moveCursor: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            callTool: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            shutdown: async () => {},
+          }),
+        },
+        ActionTarget: {
+          Window: class { constructor(readonly inner: { readonly pid: number; readonly windowId: bigint }) {} },
+          Desktop: class { constructor(readonly inner: { readonly displayId: string }) {} },
+        },
+        ClickPosition: {
+          Element: class { constructor(readonly inner: { readonly elementToken: string }) {} },
+          Coordinates: class { constructor(readonly inner: { readonly x: number; readonly y: number }) {} },
+        },
+        InputDeliveryMode: { Background: 0, Foreground: 1 },
+      }),
+    })
+    await expect(
+      backend.performExtendedAction!(
+        { kind: 'click', target: 'Code', x: 10, y: 10, button: 'left' },
+        { targetWindowHandle: { windowId: '3030', pid: 303, exePath: 'notepad.exe', processName: 'Code', lastTitle: 'Workspace', isForeground: true } },
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({ code: 'INVALID_TARGET' })
+    expect(clickCalls).toHaveLength(0)
+    backend.dispose?.()
   })
 })

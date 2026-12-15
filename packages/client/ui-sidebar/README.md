@@ -11,7 +11,7 @@ Desktop product events use the optional [product analytics service](../product-a
 
 ## Summary
 
-The Avenlo sidebar uses a two-pane (`twoPane`) shell layout that pairs a persistent 56px left `.iconRail` — carrying the collapse toggle, a Home circle (`selectPanel(null)`), pinned global panel icons (`railPanels`, excluding `avenlo-companion`), the More launcher, and bottom-pinned icon-only footer actions and Settings — with a collapsible `.sidebarBody` workspace drawer holding the brand row, New Session action, featured `avenlo-companion` row, and Workspace/Session browser. It hides idle scrollbars without moving browser rows. New Session uses an explicitly selected Workspace, then the current Session's Workspace, then the most recently active Workspace; if none exists, it opens a blank New Session page. Deployments can replace the brand mark or name while retaining the navigation controls and rail geometry.
+The Avenlo `twoPane` sidebar pairs a persistent 56px `.iconRail` (collapse toggle, Home circle via `selectPanel(null)`, pinned `railPanels` excluding `avenlo-companion`, More launcher, and bottom-pinned footer and Settings icons) with a collapsible `.sidebarBody` drawer holding the brand row, New Session action, featured `avenlo-companion` entry, and Workspace/Session browser. Idle scrollbars hide without shifting rows. New Session targets an explicitly chosen Workspace, the current Session's Workspace, or the latest active Workspace, otherwise opening a blank New Session page. Deployments can replace the brand mark or name while preserving navigation controls and rail geometry.
 
 ## Table of Contents
 

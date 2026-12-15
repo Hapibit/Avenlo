@@ -1,9 +1,9 @@
 /** Pick the target Session and what the graph prompt asks the model to do. */
-import { MenuSurface } from '@deepseek-ai/dsh-client-ui-primitives'
+import { isImeComposing, MenuSurface } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useEffect, useRef, useState } from 'react'
 import type * as React from 'react'
 import { createPortal } from 'react-dom'
-import { isImeComposing, moveMenuFocus } from './graph-tab-helpers.ts'
+import { moveMenuFocus } from './graph-tab-helpers.ts'
 import css from './SendMenu.module.css'
 
 export type SendIntent = 'ask' | 'edit'

@@ -25,16 +25,13 @@ import {
   CompanionContextCache,
   buildExpressionSemanticFingerprint,
   buildTutoringSemanticFingerprint,
-  classifyMoodLevel,
   renderCompanionPersonaStaticSection,
   summarizeBodyCue,
 } from './kv-cache-shield.ts'
-import { computeRelationshipSummary } from './relationship.ts'
 import { registerCompanionTools } from './tools.ts'
 import { CompanionUiRemote } from './remote.ts'
 import { CompanionGenerationBridge } from './generation.ts'
 import { CompanionLifeScheduler } from './life-scheduler.ts'
-import { builtinLifeSource, initializationDay } from './life.ts'
 import {
   AttentionGate,
   type AmbientCalibrationSnapshot,
@@ -319,6 +316,8 @@ export function quantizeCompanionSnapshotForPluginState(snapshot: CompanionSnaps
 export type {
   PersonaRecord,
   CompanionStyle,
+  UserAddressEntry,
+  UserAddressScene,
   GrowthTrait,
   GrowthNodeLayer,
   GrowthStreamKind,
@@ -438,7 +437,27 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   })
   ctx.effect(() => async () => { await scheduler.dispose() })
   const contextCache = new CompanionContextCache()
-  ctx.effect(() => () => { contextCache.clear() })
+  const MAX_EXPRESSION_INPUT_CACHE_SESSIONS = 128
+  const expressionInputCache = new Map<SessionId, {
+    readonly persona: number
+    readonly mood: number
+    readonly life: number
+    readonly sharedMemoryCount: number
+    readonly desktopPulseKey: string
+    readonly timeBucket: number
+    readonly recentPetMomentExpiresAt: number | undefined
+    readonly fingerprint: ReturnType<typeof buildExpressionSemanticFingerprint>
+    readonly render: () => ReturnType<typeof renderExpressionContext>
+  }>()
+  const evictExpressionSession = (sessionId: SessionId): void => {
+    contextCache.evictSession(sessionId)
+    expressionInputCache.delete(sessionId)
+  }
+  const clearExpressionSessions = (): void => {
+    contextCache.clear()
+    expressionInputCache.clear()
+  }
+  ctx.effect(() => () => { clearExpressionSessions() })
   const sharedMemoryReader = createSharedMemoryCountReader(ctx)
   ctx.effect(() => () => { sharedMemoryReader.dispose() })
   const isLiveCompanionRoot = (agent: Agent | undefined): agent is Agent => {
@@ -495,30 +514,42 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       if (!isLiveCompanionRoot(agent)) return ''
       const now = Date.now()
       const sessionId = agent.session.id
-      const day = initializationDay(now)
-      const life = store.lifeOverview(day)
-      const customSchedule = life.schedule.source !== builtinLifeSource
-      const snapshot = store.snapshot(sessionId, now)
-      const recentPetMoment = store.getRecentPetMoment(now)
-      const desktopPulse = readSanitizedDesktopPulse(ctx)
-      const body = store.bodyOverview(day.slice(0, 7), day, now)
-      const sharedMemoryCount = sharedMemoryReader.read(now)
-      const relSummary = computeRelationshipSummary({ body, life, now, sharedMemoryCount })
-      const hasProgressedMilestone = relSummary.milestones.some(
-        item => item.achieved && item.id !== 'first-meeting',
-      )
-      const relationship = relSummary.stageId !== 'acquaintance' || hasProgressedMilestone
-        ? { stageLabel: relSummary.stageLabel, toneHint: relSummary.toneHint }
-        : undefined
-      const subjectiveInsights = !snapshot.silent ? store.activeSubjectiveInsights(3) : []
-      const ambient = store.ambientNow(sessionId, now, { life, body })
       const revisions = store.contextRevisions(sessionId)
-      const committedMood = store.committedMoodSnapshot()
-      const moodLabel = snapshot.moodEnabled === false ? '' : snapshot.mood.label.trim()
-      const moodLevel = classifyMoodLevel(
-        { label: snapshot.mood.label, current: committedMood.current },
-        snapshot.moodEnabled !== false,
-      )
+      const sharedMemoryCount = sharedMemoryReader.read(now)
+      const desktopPulse = readSanitizedDesktopPulse(ctx)
+      const desktopPulseKey = desktopPulse === undefined ? '' : `${desktopPulse.category}:${desktopPulse.continuousMinutes}`
+      const timeBucket = Math.floor(now / 15_000)
+      const cachedInputs = expressionInputCache.get(sessionId)
+      if (
+        cachedInputs !== undefined
+        && cachedInputs.persona === revisions.persona
+        && cachedInputs.mood === revisions.mood
+        && cachedInputs.life === revisions.life
+        && cachedInputs.sharedMemoryCount === sharedMemoryCount
+        && cachedInputs.desktopPulseKey === desktopPulseKey
+        && cachedInputs.timeBucket === timeBucket
+        && (cachedInputs.recentPetMomentExpiresAt === undefined || now < cachedInputs.recentPetMomentExpiresAt)
+      ) {
+        expressionInputCache.delete(sessionId)
+        expressionInputCache.set(sessionId, cachedInputs)
+        return contextCache.getOrRenderExpression(
+          sessionId,
+          cachedInputs.fingerprint,
+          now,
+          cachedInputs.render,
+        ).text
+      }
+      const {
+        snapshot,
+        customSchedule,
+        body,
+        ambient,
+        relationship,
+        recentPetMoment,
+        subjectiveInsights,
+        moodLevel,
+        moodLabel,
+      } = store.expressionSnapshotInputs(sessionId, now, sharedMemoryCount)
       const bodyCue = summarizeBodyCue(body)
       const fingerprint = buildExpressionSemanticFingerprint({
         personaRevision: revisions.persona,
@@ -533,32 +564,51 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         cute: snapshot.persona.style.cute,
         action: snapshot.persona.style.action,
         customStyle: snapshot.persona.style.custom,
+        ...(snapshot.persona.style.userAddresses !== undefined && snapshot.persona.style.userAddresses.length > 0
+          ? { userAddresses: snapshot.persona.style.userAddresses }
+          : {}),
         ...(bodyCue === undefined ? {} : { bodyCueKey: bodyCue.key }),
         customSchedule,
-        ...(relationship === undefined
-          ? {}
-          : { relationship: { stageId: relSummary.stageId, ...relationship } }),
+        ...(relationship === undefined ? {} : { relationship }),
         ...(recentPetMoment === undefined ? {} : { recentPetMoment }),
         ambient,
         ...(desktopPulse === undefined ? {} : { desktopPulse }),
         ...(subjectiveInsights.length > 0 ? { subjectiveInsights } : {}),
         ambientBucketMinutes: contextCache.ambientBucketMinutes,
       })
+      const render = () => renderExpressionContext(snapshot, {
+        ambient,
+        body,
+        customSchedule,
+        compactStaticProse: true,
+        ambientBucketMinutes: contextCache.ambientBucketMinutes,
+        ...(recentPetMoment === undefined ? {} : { recentPetMoment }),
+        ...(desktopPulse === undefined ? {} : { desktopPulse }),
+        ...(relationship === undefined ? {} : { relationship }),
+        ...(subjectiveInsights.length > 0 ? { subjectiveInsights } : {}),
+      })
+      expressionInputCache.delete(sessionId)
+      expressionInputCache.set(sessionId, {
+        persona: revisions.persona,
+        mood: revisions.mood,
+        life: revisions.life,
+        sharedMemoryCount,
+        desktopPulseKey,
+        timeBucket,
+        recentPetMomentExpiresAt: recentPetMoment?.expiresAt,
+        fingerprint,
+        render,
+      })
+      while (expressionInputCache.size > MAX_EXPRESSION_INPUT_CACHE_SESSIONS) {
+        const oldest = expressionInputCache.keys().next()
+        if (oldest.done) break
+        expressionInputCache.delete(oldest.value)
+      }
       return contextCache.getOrRenderExpression(
         sessionId,
         fingerprint,
         now,
-        () => renderExpressionContext(snapshot, {
-          ambient,
-          body,
-          customSchedule,
-          compactStaticProse: true,
-          ambientBucketMinutes: contextCache.ambientBucketMinutes,
-          ...(recentPetMoment === undefined ? {} : { recentPetMoment }),
-          ...(desktopPulse === undefined ? {} : { desktopPulse }),
-          ...(relationship === undefined ? {} : { relationship }),
-          ...(subjectiveInsights.length > 0 ? { subjectiveInsights } : {}),
-        }),
+        render,
       ).text
     },
   })
@@ -608,7 +658,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       handle.write(payload)
     }
     for (const [agent, posture] of postures) {
-      const value = store.snapshot(agent.session.id).posture
+      const value = store.postureFor(agent.session.id)
       if (value !== undefined) {
         const nextPostureJson = JSON.stringify(value)
         if (nextPostureJson !== postureSerialized.get(agent)) {
@@ -680,6 +730,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     },
     recentPetMoment: (now?: number) => store.getRecentPetMoment(now),
     anger: (now?: number) => store.currentAnger(now),
+    moodLabel: (now?: number) => store.settledMoodLabelForService(now),
     bodyOverview: (month: string, day: string, now?: number) => store.bodyOverview(month, day, now),
     lifeOverview: (day: string) => store.lifeOverview(day),
     async generateLifeSilently(kind, date, signal) {
@@ -770,30 +821,36 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   }, { global: true })
   await ctx.inject(['agents', 'tools'], async (scope) => {
     const installed = new Map<Agent, ReturnType<Context['inject']>>()
-    const install = (agent: Agent): ReturnType<Context['inject']> => {
+    const isScopeLiveRoot = (agent: Agent | undefined): agent is Agent =>
+      agent !== undefined
+      && scope.agents.get(agent.id) === agent
+      && scope.agents.roots().includes(agent)
+      && agent.session.header.origin !== 'subagent'
+    const install = (agent: Agent): ReturnType<Context['inject']> | undefined => {
+      if (!isScopeLiveRoot(agent)) return undefined
       const existing = installed.get(agent)
       if (existing !== undefined) return existing
-      if (!scope.agents.roots().includes(agent) || agent.session.header.origin === 'subagent') {
-        const noop = agent.ctx.inject([], () => {})
-        installed.set(agent, noop)
-        return noop
-      }
       const fiber = agent.ctx.inject(['tools'], async (owner) => {
         owner.effect(() => async () => {
           postures.get(agent)?.clear()
           postures.delete(agent)
           postureSerialized.delete(agent)
-          installed.delete(agent)
-          contextCache.evictSession(agent.session.id)
+          if (installed.get(agent) === fiber) {
+            installed.delete(agent)
+          }
+          evictExpressionSession(agent.session.id)
           await store.detachSession(agent.session.id)
         })
         await store.attachSession(agent.session.id)
+        owner.fiber.assertActive()
+        lifetime.signal.throwIfAborted()
+        if (!isScopeLiveRoot(agent) || installed.get(agent) !== fiber) {
+          return
+        }
         const posture = ctx.pluginState.register('avenlo-companion-posture', {
           scope: { kind: 'session', id: agent.session.id }, maxBytes: store.maxSnapshotBytes,
         })
         postures.set(agent, posture)
-        owner.fiber.assertActive()
-        lifetime.signal.throwIfAborted()
         publish()
         registerCompanionTools(owner, agent, store, publish, lifetime.signal, generation, (kind) => {
           emitCompanionUpdated(ctx, kind)
@@ -805,9 +862,20 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     scope.on('agent/created', async ({ agent }) => { await install(agent) })
     scope.on('agent/disposed', ({ agent }) => {
       const fiber = installed.get(agent)
-      if (fiber !== undefined) void Promise.resolve(fiber.dispose()).catch(() => {
-        scope.logger.warn('companion: failed to dispose the agent scope')
-      })
+      installed.delete(agent)
+      postures.get(agent)?.clear()
+      postures.delete(agent)
+      postureSerialized.delete(agent)
+      evictExpressionSession(agent.session.id)
+      void store.detachSession(agent.session.id).catch(() => {})
+      if (fiber !== undefined) {
+        void Promise.resolve(fiber.dispose()).catch(() => {
+          scope.logger.warn('companion: failed to dispose the agent scope')
+        })
+      }
+    })
+    scope.on('session/disposed', (session) => {
+      evictExpressionSession(session.id)
     })
     scope.effect(() => async () => {
       const fibers = [...installed.values()]
@@ -815,7 +883,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       await Promise.all(fibers.map(fiber => fiber.dispose()))
       postures.clear()
       postureSerialized.clear()
-      contextCache.clear()
+      clearExpressionSessions()
       await store.idle()
     })
     for (const agent of scope.agents.list()) await install(agent)

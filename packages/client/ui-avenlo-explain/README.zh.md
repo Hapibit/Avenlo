@@ -24,6 +24,8 @@ kind: "package-reference"
 <a id="sandbox-isolation-and-composer-bridge"></a>
 ## 沙箱隔离与输入框桥接
 
+在卡片页脚可以直接反馈理解情况或追问。普通视图和全屏实验台都可从「更多」进入「沉淀到图」和「动手练一下」。
+
 所有讲解微件固定使用 `sandbox="allow-scripts"`（严禁添加 `allow-same-origin`），并在文档头内嵌 `default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'`。宿主 `--dsw-alias-*` 令牌与亮暗色外观切换实时映射为 `:root` 上的 `--avenlo-explain-*` 变量；`ResizeObserver` 回报高度限制在 `MIN_FRAME_HEIGHT_PX`（120 px）至 `MAX_FRAME_HEIGHT_PX`（960 px）之间，防止撑破对话流。
 
 `frame-pool.ts`（`ExplainFrameLruPool` / `explainFramePool`）按单会话上限 `MAX_ACTIVE_FRAMES_PER_SESSION = 4` 与全局上限 `MAX_ACTIVE_FRAMES_GLOBAL = 10` 管理存活 `<iframe srcDoc>` 实例，结合 `EXPLAIN_VIEWPORT_ROOT_MARGIN = '400px 0px'` 预加载视口边界；处于视口内或全屏实验台钉选中的卡片永不逐出，离屏冷卡片则进入保高休眠态。`explain-card-runtime.ts` 持有共享的 `ExplainStateSnapshotStore`、追问与反馈速率门限、快捷拆解追问模式（`counterexample`、`trace`、`analogy`）、搭子教学风格双向同步（`EXPLAIN_TEACHING_STYLE_CHANGED_EVENT`）、探索反馈广播（`'avenlo/explain-reaction'`），以及供右侧图工作台消费的蒸馏到图事件（`EXPLAIN_DISTILL_GRAPH_EVENT` = `'avenlo-explain:distill-graph'` 与 `EXPLAIN_DISTILL_GRAPH_CLEAR_EVENT` = `'avenlo-explain:distill-graph-clear'`）。`export-standalone.ts` 提供纯离线单文件 HTML5 导出（`buildStandaloneExplainHtml`、`downloadStandaloneExplainHtml` 与过滤 Windows 保留设备名并回退 `avenlo-explainer.html` 的 `buildExplainExportFilename`，完整复用离线 CSP、主题令牌、数学运行时与可选初始状态快照）及源码剪贴板复制（`copyExplainWidgetSource`）。

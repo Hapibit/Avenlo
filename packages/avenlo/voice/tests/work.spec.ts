@@ -1,24 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
-import { livePhaseForSpeech, liveWorkRoute, openTurnNumber } from '../src/work.ts'
-
-function turnStart(turn: number): SessionEvent {
-  return {
-    type: 'turn/start',
-    seq: SessionSeq(0),
-    time: 0,
-    data: { turn },
-  }
-}
-
-function turnEnd(turn: number): SessionEvent {
-  return {
-    type: 'turn/end',
-    seq: SessionSeq(1),
-    time: 1,
-    data: { turn, reason: { kind: 'completed' } },
-  }
-}
+import { Context } from '@deepseek-ai/cordis'
+import { turnBoundaryProjectionDefinition } from '@deepseek-ai/dsh-agent-loop'
+import SessionStore from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { readOpenTurnNumber } from '../src/controller-helpers.ts'
+import { livePhaseForSpeech, liveWorkRoute } from '../src/work.ts'
+import { createTestAgent } from './test-doubles.ts'
 
 describe('liveWorkRoute', () => {
   it('queues a later turn while idle', () => {
@@ -30,17 +17,29 @@ describe('liveWorkRoute', () => {
   })
 })
 
-describe('openTurnNumber', () => {
-  it('is undefined on an empty log', () => {
-    expect(openTurnNumber([])).toBeUndefined()
-  })
+describe('readOpenTurnNumber', () => {
+  it('returns undefined when turnBoundary projection is absent or closed, and returns open turn when active', async () => {
+    const bareCtx = new Context()
+    const { agent: bareAgent } = createTestAgent('bare-open-turn')
+    expect(readOpenTurnNumber(bareCtx, bareAgent)).toBeUndefined()
 
-  it('clears after matching start then end', () => {
-    expect(openTurnNumber([turnStart(1), turnEnd(1)])).toBeUndefined()
-  })
+    const ctx = new Context()
+    try {
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(SessionProjectionRegistry)
+      ctx.sessionProjections.register(turnBoundaryProjectionDefinition)
+      const session = ctx.sessions.create()
+      const agent = { ...bareAgent, session, ctx }
 
-  it('returns the still-open turn', () => {
-    expect(openTurnNumber([turnStart(1)])).toBe(1)
+      expect(readOpenTurnNumber(ctx, agent)).toBeUndefined()
+      session.append('turn/start', { turn: 4 })
+      expect(readOpenTurnNumber(ctx, agent)).toBe(4)
+      expect(readOpenTurnNumber(undefined, agent)).toBe(4)
+      session.append('turn/end', { turn: 4, reason: { kind: 'completed' } })
+      expect(readOpenTurnNumber(ctx, agent)).toBeUndefined()
+    } finally {
+      await ctx.fiber.dispose()
+    }
   })
 })
 

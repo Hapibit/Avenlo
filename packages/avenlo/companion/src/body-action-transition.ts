@@ -142,7 +142,7 @@ export interface BodyActionCooldownInput {
   readonly bodyActionStreak: number
   readonly lastEffectiveSootheIntimacyAt: number
   readonly beforeBodyState: HomeBodyState
-  readonly beforeBodyOverview: BodyOverview
+  readonly beforeBodyOverview: Pick<BodyOverview, 'derived'>
 }
 
 /** 计算后的连击疲劳、饱和标记与是否允许本次安抚增加亲密度。 */
@@ -190,7 +190,7 @@ export function canPersistSootheIntimacy(input: {
   readonly now: number
   readonly lastEffectiveSootheIntimacyAt: number
   readonly beforeBodyState: HomeBodyState
-  readonly beforeBodyOverview: BodyOverview
+  readonly beforeBodyOverview: Pick<BodyOverview, 'derived'>
 }): boolean {
   const beforeIrritability = bodyMetricValue(input.beforeBodyOverview.derived, 'irritability')
   const hasEmotionalDistress = input.beforeBodyState.physiology.anger >= 0.15

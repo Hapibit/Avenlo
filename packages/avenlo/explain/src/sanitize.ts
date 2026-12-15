@@ -43,9 +43,99 @@ const URL_BEARING_ATTRS = new Set([
   'data',
   'srcset',
 ])
-const TAG_OPEN_START_RE = /^<([a-zA-Z][\w:-]*)(?=[\s/>]|$)/u
-const TAG_CLOSE_RE = new RegExp(`^</\\s*[a-zA-Z][\\w:-]*(?:[\\s/]${HTML5_TAG_ATTRS})?>`, 'u')
-const HTML_COMMENT_RE = /^<!--[\s\S]*?-->/u
+const CSS_URL_BEARING_ATTRS = new Set([
+  'style',
+  'fill',
+  'filter',
+  'mask',
+  'clip-path',
+  'stroke',
+  'marker',
+  'marker-start',
+  'marker-mid',
+  'marker-end',
+  'cursor',
+  'background',
+  'clip',
+  'list-style',
+  'content',
+])
+const SAFE_DATA_IMAGE_RASTER_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|bmp|x-icon|tiff)(?:[;,]|$)/iu
+const SAFE_DATA_MEDIA_RE = /^data:(?:image\/(?:png|jpeg|jpg|gif|webp|bmp|x-icon|tiff)|audio\/[a-z0-9.+-]+|video\/[a-z0-9.+-]+)(?:[;,]|$)/iu
+const SAFE_FRAGMENT_ID_RE = /^#[a-zA-Z_][\w:.-]*$/u
+const SAFE_MARKER_ID_RE = /^[a-zA-Z_][\w:.-]{0,63}$/u
+const SVG_LOCAL_REF_ONLY_TAGS = new Set([
+  'use',
+  'lineargradient',
+  'radialgradient',
+  'pattern',
+  'clippath',
+  'mask',
+  'filter',
+  'marker',
+  'textpath',
+  'tref',
+  'cursor',
+])
+const SVG_DISALLOWED_SMIL_TAGS = new Set([
+  'animate',
+  'set',
+  'animatetransform',
+  'animatemotion',
+  'animatecolor',
+  'mpath',
+])
+const SVG_MARKER_ALLOWED_CHILD_TAGS = new Set([
+  'path',
+  'circle',
+  'rect',
+  'line',
+  'polyline',
+  'polygon',
+  'ellipse',
+  'g',
+])
+const SVG_MARKER_ALLOWED_ATTRS = new Set([
+  'id',
+  'viewbox',
+  'refx',
+  'refy',
+  'markerwidth',
+  'markerheight',
+  'markerunits',
+  'orient',
+  'preserveaspectratio',
+  'overflow',
+  'class',
+  'fill',
+  'stroke',
+  'stroke-width',
+  'stroke-linecap',
+  'stroke-linejoin',
+  'stroke-dasharray',
+  'stroke-dashoffset',
+  'stroke-miterlimit',
+  'fill-opacity',
+  'stroke-opacity',
+  'fill-rule',
+  'clip-rule',
+  'opacity',
+  'color',
+  'transform',
+  'style',
+  'xml:space',
+])
+const SVG_SECURITY_FOREIGN_OBJECT_ERROR =
+  'explain: 讲解微件禁止包含 SVG foreignObject 标签，以防嵌入任意 HTML/脚本上下文。'
+const SVG_SECURITY_SMIL_ERROR =
+  'explain: 讲解微件禁止包含 SVG SMIL 动画变更标签（animate、set、animateTransform、animateMotion、mpath）。'
+const SVG_SECURITY_MARKER_ERROR =
+  'explain: SVG marker 标签存在非法嵌套、未闭合、未知资源属性或受限子元素，已被沙箱拦截。'
+const DANGEROUS_HREF_PROTOCOL_ERROR =
+  'explain: href/xlink:href 禁止使用外部网络 URL、脚本协议、file/blob 或非安全 data: 载荷；请仅使用 #锚点 或安全内联资源。'
+const TAG_OPEN_START_STICKY_RE = /<([a-zA-Z][\w:-]*)(?=[\s/>]|$)/uy
+const TAG_CLOSE_STICKY_RE = new RegExp(`<\\/\\s*([a-zA-Z][\\w:-]*)(?:[\\s/]${HTML5_TAG_ATTRS})?>`, 'uy')
+const HTML_COMMENT_STICKY_RE = /<!--[\s\S]*?-->/uy
 const RAW_END_SCRIPT_RE = /<\s*\/\s*script(?:[\s/][^>]*)?>/giu
 const RAW_END_STYLE_RE = /<\s*\/\s*style(?:[\s/][^>]*)?>/giu
 const NESTED_FRAME_OR_OBJECT_RE = /<\s*(?:iframe|frame|frameset|object|embed|applet)\b/iu
@@ -130,6 +220,12 @@ function decodeCssEscapes(raw: string): string {
     })
 }
 
+function stripNamespacePrefix(rawTagName: string): string {
+  const lower = rawTagName.toLowerCase()
+  const colonIdx = lower.lastIndexOf(':')
+  return colonIdx >= 0 ? lower.slice(colonIdx + 1) : lower
+}
+
 function rejectExternalCssResources(text: string): void {
   const withoutComments = decodeHtmlEntities(text).replace(/\u0000/gu, '').replace(/\/\*[\s\S]*?\*\//gu, '')
   const css = decodeCssEscapes(withoutComments)
@@ -141,9 +237,35 @@ function rejectExternalCssResources(text: string): void {
 }
 
 function isDangerousUriScheme(rawValue: string): boolean {
-  return /^(?:javascript|vbscript):|^data:(?:text\/html|image\/svg\+xml|application\/xhtml\+xml)(?:[;,]|$)/iu.test(
-    normalizedUrlCandidate(rawValue),
-  )
+  const compact = normalizedUrlCandidate(rawValue)
+  if (/^(?:javascript|vbscript):/iu.test(compact)) return true
+  if (/^data:(?:text\/html|image\/svg\+xml|application\/xhtml\+xml)(?:[;,]|$)/iu.test(compact)) return true
+  if (/^(?:file|filesystem|blob|ftp|ws|wss|ms-appx|chrome-extension|about|data):/iu.test(compact)) {
+    if (compact.toLowerCase().startsWith('data:')) {
+      return !SAFE_DATA_MEDIA_RE.test(compact)
+    }
+    return true
+  }
+  return false
+}
+
+function isAllowedHrefValue(tagName: string, rawValue: string): boolean {
+  const compact = normalizedUrlCandidate(rawValue)
+  if (compact.length === 0) return false
+  if (compact.startsWith('#')) {
+    return SAFE_FRAGMENT_ID_RE.test(compact)
+  }
+  const baseTag = stripNamespacePrefix(tagName)
+  if (SVG_LOCAL_REF_ONLY_TAGS.has(baseTag)) {
+    return false
+  }
+  if (baseTag === 'image' || baseTag === 'img' || baseTag === 'feimage') {
+    return SAFE_DATA_IMAGE_RASTER_RE.test(compact)
+  }
+  if (baseTag === 'a' || baseTag === 'area') {
+    return false
+  }
+  return SAFE_DATA_IMAGE_RASTER_RE.test(compact)
 }
 
 function extractSrcsetUrls(rawValue: string): string[] {
@@ -157,7 +279,7 @@ function extractSrcsetUrls(rawValue: string): string[] {
   return decoded === rawValue ? rawCandidates : [...rawCandidates, ...collect(decoded)]
 }
 
-function assertSafeUrlAttrValue(attrName: string, rawValue: string): void {
+function assertSafeUrlAttrValue(attrName: string, rawValue: string, tagName = ''): void {
   const candidates = attrName === 'srcset' ? extractSrcsetUrls(rawValue) : [rawValue]
   for (const candidate of candidates) {
     if (isExternalUrl(candidate)) {
@@ -165,6 +287,26 @@ function assertSafeUrlAttrValue(attrName: string, rawValue: string): void {
     }
     if (isDangerousUriScheme(candidate)) {
       throw new Error(DANGEROUS_URI_ERROR)
+    }
+    if ((attrName === 'href' || attrName === 'xlink:href') && !isAllowedHrefValue(tagName, candidate)) {
+      throw new Error(DANGEROUS_HREF_PROTOCOL_ERROR)
+    }
+  }
+}
+
+function validateSvgMarkerOpenTag(attrSource: string): void {
+  for (const attr of parseTagAttributes(attrSource)) {
+    const name = attr.name
+    if (EVENT_HANDLER_ATTR_RE.test(name)) continue
+    if (URL_BEARING_ATTRS.has(name)) {
+      throw new Error(SVG_SECURITY_MARKER_ERROR)
+    }
+    if (name === 'id' && attr.value.length > 0 && !SAFE_MARKER_ID_RE.test(attr.value.trim())) {
+      throw new Error(SVG_SECURITY_MARKER_ERROR)
+    }
+    const isDataOrAria = name.startsWith('data-') || name.startsWith('aria-')
+    if (!isDataOrAria && !SVG_MARKER_ALLOWED_ATTRS.has(name)) {
+      throw new Error(SVG_SECURITY_MARKER_ERROR)
     }
   }
 }
@@ -186,6 +328,22 @@ function hasExternalResourceUrl(html: string): boolean {
   return false
 }
 
+function isWhitespaceOnly(text: string, fromIndex: number): boolean {
+  for (let i = fromIndex; i < text.length; i += 1) {
+    if (!/\s/u.test(text.charAt(i))) return false
+  }
+  return true
+}
+
+function endsWithTrailingSlash(text: string): boolean {
+  for (let i = text.length - 1; i >= 0; i -= 1) {
+    const ch = text.charAt(i)
+    if (/\s/u.test(ch)) continue
+    return ch === '/'
+  }
+  return false
+}
+
 function stripDangerousTagAttributes(tagName: string, attrSource: string, hasClosingGt = true): string {
   const n = attrSource.length
   let i = 0
@@ -193,7 +351,7 @@ function stripDangerousTagAttributes(tagName: string, attrSource: string, hasClo
   while (i < n) {
     const wsStart = i
     while (i < n && /[\s/]/u.test(attrSource.charAt(i))) {
-      if (attrSource.charAt(i) === '/' && attrSource.slice(i + 1).trim() === '') {
+      if (attrSource.charAt(i) === '/' && isWhitespaceOnly(attrSource, i + 1)) {
         out += attrSource.slice(wsStart)
         return hasClosingGt ? `${out}>` : out
       }
@@ -233,10 +391,9 @@ function stripDangerousTagAttributes(tagName: string, attrSource: string, hasClo
     if (EVENT_HANDLER_ATTR_RE.test(rawName)) {
       continue
     }
-    if (lowerName === 'style' || lowerName === 'fill' || lowerName === 'filter'
-      || lowerName === 'mask' || lowerName === 'clip-path' || lowerName === 'stroke') rejectExternalCssResources(attrValue)
+    if (CSS_URL_BEARING_ATTRS.has(lowerName)) rejectExternalCssResources(attrValue)
     if (URL_BEARING_ATTRS.has(lowerName)) {
-      assertSafeUrlAttrValue(lowerName, attrValue)
+      assertSafeUrlAttrValue(lowerName, attrValue, tagName)
     }
     out += attrSource.slice(wsStart, attrEnd)
   }
@@ -271,50 +428,86 @@ function findTagClose(html: string, fromIndex: number): number {
 
 function stripUnsafeAttributesOutsideRawBlocks(html: string): string {
   let cursor = 0
-  let result = ''
+  const chunks: string[] = []
+  let insideMarker = false
   const n = html.length
   while (cursor < n) {
     const lt = html.indexOf('<', cursor)
     if (lt === -1) {
-      result += html.slice(cursor)
+      chunks.push(cursor === 0 ? html : html.slice(cursor))
       break
     }
     if (lt > cursor) {
-      result += html.slice(cursor, lt)
+      chunks.push(html.slice(cursor, lt))
     }
 
-    const tail = html.slice(lt)
-    const commentMatch = HTML_COMMENT_RE.exec(tail)
+    HTML_COMMENT_STICKY_RE.lastIndex = lt
+    const commentMatch = HTML_COMMENT_STICKY_RE.exec(html)
     if (commentMatch !== null) {
-      result += commentMatch[0]
-      cursor = lt + commentMatch[0].length
+      chunks.push(commentMatch[0])
+      cursor = HTML_COMMENT_STICKY_RE.lastIndex
       continue
     }
 
-    const closeTagMatch = TAG_CLOSE_RE.exec(tail)
+    TAG_CLOSE_STICKY_RE.lastIndex = lt
+    const closeTagMatch = TAG_CLOSE_STICKY_RE.exec(html)
     if (closeTagMatch !== null) {
-      result += closeTagMatch[0]
-      cursor = lt + closeTagMatch[0].length
+      const closeTagName = closeTagMatch[1]
+      if (closeTagName !== undefined) {
+        const closeBase = stripNamespacePrefix(closeTagName)
+        if (closeBase === 'marker') {
+          if (!insideMarker) {
+            throw new Error(SVG_SECURITY_MARKER_ERROR)
+          }
+          insideMarker = false
+        }
+      }
+      chunks.push(closeTagMatch[0])
+      cursor = TAG_CLOSE_STICKY_RE.lastIndex
       continue
     }
 
-    const openMatch = TAG_OPEN_START_RE.exec(tail)
+    TAG_OPEN_START_STICKY_RE.lastIndex = lt
+    const openMatch = TAG_OPEN_START_STICKY_RE.exec(html)
     if (openMatch === null) {
-      result += '<'
+      chunks.push('<')
       cursor = lt + 1
       continue
     }
 
     const tagName = openMatch[1] ?? ''
-    const attrStart = lt + openMatch[0].length
+    const baseTag = stripNamespacePrefix(tagName)
+    if (baseTag === 'foreignobject') {
+      throw new Error(SVG_SECURITY_FOREIGN_OBJECT_ERROR)
+    }
+    if (SVG_DISALLOWED_SMIL_TAGS.has(baseTag)) {
+      throw new Error(SVG_SECURITY_SMIL_ERROR)
+    }
+
+    const attrStart = TAG_OPEN_START_STICKY_RE.lastIndex
     const gt = findTagClose(html, attrStart)
     const hasClosingGt = gt !== -1
+    const attrEnd = hasClosingGt ? gt : n
     const tagEnd = hasClosingGt ? gt + 1 : n
-    const attrSource = html.slice(attrStart, hasClosingGt ? gt : n)
+    const attrSource = attrStart === attrEnd ? '' : html.slice(attrStart, attrEnd)
+    const isSelfClosing = hasClosingGt && attrSource.length > 0 && endsWithTrailingSlash(attrSource)
+
+    if (baseTag === 'marker') {
+      if (insideMarker || !hasClosingGt) {
+        throw new Error(SVG_SECURITY_MARKER_ERROR)
+      }
+      validateSvgMarkerOpenTag(attrSource)
+      if (!isSelfClosing) {
+        insideMarker = true
+      }
+    } else if (insideMarker && !SVG_MARKER_ALLOWED_CHILD_TAGS.has(baseTag)) {
+      throw new Error(SVG_SECURITY_MARKER_ERROR)
+    }
+
     const cleanedOpen = attrSource.length === 0
       ? (hasClosingGt ? `<${tagName}>` : `<${tagName}`)
       : stripDangerousTagAttributes(tagName, attrSource, hasClosingGt)
-    result += cleanedOpen
+    chunks.push(cleanedOpen)
 
     const lowerTag = tagName.toLowerCase()
     if (hasClosingGt && (lowerTag === 'script' || lowerTag === 'style')) {
@@ -324,12 +517,12 @@ function stripUnsafeAttributesOutsideRawBlocks(html: string): string {
       if (closeMatch !== null) {
         const body = html.slice(tagEnd, closeMatch.index)
         if (lowerTag === 'style') rejectExternalCssResources(body)
-        result += body + closeMatch[0]
+        chunks.push(body, closeMatch[0])
         cursor = closeMatch.index + closeMatch[0].length
       } else {
         const body = html.slice(tagEnd)
         if (lowerTag === 'style') rejectExternalCssResources(body)
-        result += body
+        chunks.push(body)
         cursor = n
       }
       continue
@@ -337,7 +530,10 @@ function stripUnsafeAttributesOutsideRawBlocks(html: string): string {
 
     cursor = tagEnd
   }
-  return result
+  if (insideMarker) {
+    throw new Error(SVG_SECURITY_MARKER_ERROR)
+  }
+  return chunks.join('')
 }
 
 function extractInlineFragment(rawHtml: string): string {

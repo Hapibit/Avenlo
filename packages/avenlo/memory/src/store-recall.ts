@@ -10,7 +10,8 @@ import { createBM25ScoredIndex, prepareBM25Tokens, type WeightedToken } from './
 import type { TurnCompartment } from './confirmation-policy.ts'
 import { memoryId, type MemoryDocument, type RecentDocument } from './durable.ts'
 import { embedTextsDetailed, type EmbeddingConfig, type ResolvedMemoryEmbedding } from './embedding.ts'
-import { visible as inScope } from './evolution.ts'
+import { recordVisible } from './evolution.ts'
+import { isSessionSource } from './store-evolution.ts'
 import { extractEntityKeys } from './fsrs.ts'
 import { preferenceScore, type MemoryPreferencesDocument } from './preferences.ts'
 import { inferRecallQueryDomain } from './retrieval-harness.ts'
@@ -49,6 +50,8 @@ import type {
   MemoryView,
 } from './types.ts'
 import { isRecordValidAtTime, memoryValidity } from './validity.ts'
+
+const EMPTY_SEQ_SET: ReadonlySet<number> = new Set()
 
 const BILINGUAL_RECALL_GLOSSARY: readonly (readonly [RegExp, readonly string[]])[] = [
   [/数据库/u, ['database', 'postgresql', 'sqlite', 'mysql']],
@@ -110,16 +113,25 @@ const RECALL_EXACT_IDENT_RE = new RegExp([
   String.raw`|第[一二三四五六七八九十百千万\d]+[章节条款项])`,
 ].join(''), 'gu')
 
+const FULLWIDTH_OR_COMPAT_RECALL_RE = /[\uFF00-\uFFEF\u3000\u00A0\u2000-\u206F]/u
+const HAS_HAN_RECALL_RE = /[\u4E00-\u9FFF]/u
+const HAS_ASCII_RECALL_RE = /[A-Za-z]/u
+
 /**
  * 构建有界的查询侧中英文技术同义扩展（最多追加 8 个未出现过的跨语言检索词）。
  */
-export function expandBilingualRecallQuery(query: string): string | undefined {
-  const norm = query.normalize('NFKC').trim()
+function expandBilingualRecallQuery(query: string): string | undefined {
+  const norm = (FULLWIDTH_OR_COMPAT_RECALL_RE.test(query) ? query.normalize('NFKC') : query).trim()
   if (norm.length === 0) return undefined
+  const hasCjk = HAS_HAN_RECALL_RE.test(norm)
+  const hasAscii = HAS_ASCII_RECALL_RE.test(norm)
+  if (!hasCjk && !hasAscii) return undefined
   const lower = norm.toLocaleLowerCase()
   const added: string[] = []
   const seen = new Set<string>()
-  for (const [pattern, expansions] of BILINGUAL_RECALL_GLOSSARY) {
+  for (const [idx, [pattern, expansions]] of BILINGUAL_RECALL_GLOSSARY.entries()) {
+    const isZhRule = (idx & 1) === 0
+    if (isZhRule ? !hasCjk : !hasAscii) continue
     if (!pattern.test(norm)) continue
     for (const token of expansions) {
       const tl = token.toLocaleLowerCase()
@@ -242,54 +254,12 @@ export function rerankProceduralCandidatesWithQValue(
 /** 视图级加权 BM25 索引有界 LRU 缓存最大条目数。 */
 export const MAX_BM25_CACHE = 16
 
-/** 视图级 BM25 索引缓存的只读命中/重建/失效统计快照。 */
+/** BM25 索引相关性比较使用的状态统计。 */
 export interface BM25CacheStats {
   readonly entries: number
   readonly hits: number
   readonly builds: number
   readonly invalidations: number
-}
-
-/** BM25 索引相关性比较使用的记录字段快照。 */
-export type BM25RecordFingerprint = Pick<
-  MemoryRecord,
-  | 'id'
-  | 'factId'
-  | 'text'
-  | 'topic'
-  | 'tags'
-  | 'status'
-  | 'category'
-  | 'domain'
-  | 'scope'
-  | 'expiresAt'
-  | 'derivedFrom'
-  | 'historyFrom'
-  | 'replaces'
->
-
-/**
- * 提取影响 BM25 词法索引、视图可见性与有效成员集合的记录字段指纹；
- * 刻意排除纯使用频次/最近使用时间（`useCount` / `lastUsedAt`）与 FSRS 复测排程，避免检索记账触发全库重建。
- * @param record - 待计算索引指纹的记忆记录。
- * @returns 仅含 BM25 索引与可见性相关字段的结构快照。
- */
-export function bm25RecordFingerprint(record: MemoryRecord): BM25RecordFingerprint {
-  return {
-    id: record.id,
-    factId: record.factId,
-    text: record.text,
-    ...(record.topic === undefined ? {} : { topic: record.topic }),
-    ...(record.tags === undefined ? {} : { tags: record.tags }),
-    status: record.status,
-    category: record.category,
-    ...(record.domain === undefined ? {} : { domain: record.domain }),
-    scope: record.scope,
-    ...(record.expiresAt === undefined ? {} : { expiresAt: record.expiresAt }),
-    ...(record.derivedFrom === undefined ? {} : { derivedFrom: record.derivedFrom }),
-    ...(record.historyFrom === undefined ? {} : { historyFrom: record.historyFrom }),
-    ...(record.replaces === undefined ? {} : { replaces: record.replaces }),
-  }
 }
 
 /**
@@ -320,12 +290,12 @@ export function hasBm25RelevantRecordChanges(
       || prev.validFrom !== next.validFrom
       || prev.validTo !== next.validTo
       || prev.replaces !== next.replaces
-      || !isDeepStrictEqual(prev.tags, next.tags)
-      || !isDeepStrictEqual(prev.anchoredPaths, next.anchoredPaths)
-      || !isDeepStrictEqual(prev.scope, next.scope)
-      || !isDeepStrictEqual(prev.derivedFrom, next.derivedFrom)
-      || !isDeepStrictEqual(prev.historyFrom, next.historyFrom)
-      || !isDeepStrictEqual(prev.proceduralSkill, next.proceduralSkill)
+      || (prev.tags !== next.tags && !isDeepStrictEqual(prev.tags, next.tags))
+      || (prev.anchoredPaths !== next.anchoredPaths && !isDeepStrictEqual(prev.anchoredPaths, next.anchoredPaths))
+      || (prev.scope !== next.scope && !isDeepStrictEqual(prev.scope, next.scope))
+      || (prev.derivedFrom !== next.derivedFrom && !isDeepStrictEqual(prev.derivedFrom, next.derivedFrom))
+      || (prev.historyFrom !== next.historyFrom && !isDeepStrictEqual(prev.historyFrom, next.historyFrom))
+      || (prev.proceduralSkill !== next.proceduralSkill && !isDeepStrictEqual(prev.proceduralSkill, next.proceduralSkill))
     ) {
       return true
     }
@@ -394,6 +364,11 @@ export interface ResolvedStoreRuntimeConfig {
 /**
  * Validate `MemoryLimits` recent bounds and optional static embedding settings,
  * returning the active embedding route resolver function.
+ * @param limits - Caller-configured item/byte caps and optional static embedding configuration.
+ * @param recentHardItems - Hard ceiling enforced on `limits.maxRecentItems`.
+ * @param recentHardBytes - Hard ceiling enforced on `limits.maxRecentBytes`.
+ * @param resolveEmbedding - Optional dynamic embedding resolver injected by host runtime.
+ * @returns Normalized limits, optional static embedding config, and runtime resolver callback.
  */
 export function resolveStoreLimitsAndEmbedding(
   limits: MemoryLimits,
@@ -451,6 +426,8 @@ export function resolveStoreLimitsAndEmbedding(
 /**
  * Select active, in-scope records matching `selectedIds` in rank order, optionally incrementing
  * `useCount` and `lastUsedAt` in place for format-1/expiry locked commits.
+ * @param params - Source document, ranked record IDs, active view, limit, and usage tracker options.
+ * @returns Filtered memory records in `selectedIds` order with usage overlay or in-place updates.
  */
 export function selectRecallRecordsFromDocument(params: {
   readonly document: MemoryDocument
@@ -460,14 +437,16 @@ export function selectRecallRecordsFromDocument(params: {
   readonly limit: number
   readonly updateUsageInPlace: boolean
   readonly usageTracker: MemoryUsageTracker
+  readonly byId?: ReadonlyMap<MemoryId, MemoryRecord>
 }): MemoryRecord[] {
   const { document, selectedIds, currentView, category, limit, updateUsageInPlace, usageTracker } = params
+  const byId = params.byId ?? new Map(document.records.map(candidate => [candidate.id, candidate]))
   const active = memoryValidity(document)
   const now = updateUsageInPlace ? new Date(Date.now()).toISOString() : undefined
   const records: MemoryRecord[] = []
   for (const id of selectedIds) {
-    const row = document.records.find(candidate => candidate.id === id)
-    if (row === undefined || !active(row.id) || !inScope(row.scope, currentView)) continue
+    const row = byId.get(id)
+    if (row === undefined || !active(row.id) || !recordVisible(row, currentView)) continue
     if (category !== undefined && row.category !== category) continue
     if (now !== undefined) {
       row.lastUsedAt = newerIsoTimestamp(usageTracker.effectiveLastUsedAtOf(row), now)
@@ -484,6 +463,8 @@ export function selectRecallRecordsFromDocument(params: {
 /**
  * Deduplicate and select active, in-scope records for `recordMatchedUsage`, optionally updating
  * usage counts in place when running on a legacy format-1 document.
+ * @param params - Source document, matched record IDs, view scope, timestamp, and usage tracker.
+ * @returns Deduplicated matching active records in scope.
  */
 export function selectMatchedRecordsByIds(params: {
   readonly document: MemoryDocument
@@ -492,16 +473,18 @@ export function selectMatchedRecordsByIds(params: {
   readonly updateUsageInPlace: boolean
   readonly nowIso?: string
   readonly usageTracker: MemoryUsageTracker
+  readonly byId?: ReadonlyMap<MemoryId, MemoryRecord>
 }): MemoryRecord[] {
   const { document, ids, currentView, updateUsageInPlace, nowIso, usageTracker } = params
+  const byId = params.byId ?? new Map(document.records.map(candidate => [candidate.id, candidate]))
   const active = memoryValidity(document)
   const matched: MemoryRecord[] = []
   const seen = new Set<MemoryId>()
   for (const id of ids) {
     if (seen.has(id)) continue
     seen.add(id)
-    const row = document.records.find(candidate => candidate.id === id)
-    if (row === undefined || !active(row.id) || !inScope(row.scope, currentView)) continue
+    const row = byId.get(id)
+    if (row === undefined || !active(row.id) || !recordVisible(row, currentView)) continue
     if (updateUsageInPlace && nowIso !== undefined) {
       row.lastUsedAt = newerIsoTimestamp(usageTracker.effectiveLastUsedAtOf(row), nowIso)
       row.useCount = usageTracker.effectiveUseCountOf(row) + 1
@@ -531,6 +514,8 @@ export class MemoryRecallEngine {
   private bm25CacheHits = 0
   private bm25CacheBuilds = 0
   private bm25CacheInvalidations = 0
+  private bm25QueryReuseHits = 0
+  private bm25QueryRawExecutions = 0
   private readonly stableContextCache = new Map<
     string,
     {
@@ -557,6 +542,21 @@ export class MemoryRecallEngine {
       readonly text: string
     }
   >()
+  private readonly effectiveViewCache = new Map<
+    string,
+    {
+      readonly docRef: MemoryDocument
+      readonly minExpiresAt: number
+      readonly records: MemoryRecord[]
+      readonly hasTemporalBounds: boolean
+      readonly byId: ReadonlyMap<MemoryId, MemoryRecord>
+      readonly visibleIdSet: ReadonlySet<string>
+    }
+  >()
+  private readonly diverseTokenCache = new WeakMap<
+    MemoryRecord,
+    { readonly text: string; readonly tokens: ReadonlySet<string> }
+  >()
   private cachedLiveIndex?: {
     readonly docRef: MemoryDocument
     readonly minExpiresAt: number
@@ -566,6 +566,49 @@ export class MemoryRecallEngine {
   private cachedPrefsDoc: MemoryPreferencesDocument | undefined = undefined
   private cachedPrefsGen: number | undefined = undefined
   private cachedPrefsMap: ReadonlyMap<string, MemoryPreference> | undefined = undefined
+  private stableReferencedSeqsIndex: {
+    readonly memoriesRef: MemoryDocument
+    readonly stableContextGeneration: number
+    readonly recentRef: RecentDocument
+    readonly bySession: Map<string, Set<number>>
+  } | undefined = undefined
+
+  private getReferencedSeqsForSession(
+    memories: MemoryDocument,
+    recent: RecentDocument,
+    stableContextGeneration: number,
+    sessionId: SessionId,
+  ): ReadonlySet<number> {
+    let idx = this.stableReferencedSeqsIndex
+    if (
+      idx === undefined
+      || idx.memoriesRef !== memories
+      || idx.stableContextGeneration !== stableContextGeneration
+      || idx.recentRef !== recent
+    ) {
+      const bySession = new Map<string, Set<number>>()
+      const addSeqs = (sid: string, seqs: readonly number[]): void => {
+        if (seqs.length === 0) return
+        let set = bySession.get(sid)
+        if (set === undefined) {
+          set = new Set<number>()
+          bySession.set(sid, set)
+        }
+        for (const seq of seqs) set.add(seq)
+      }
+      for (const note of recent.notes) {
+        addSeqs(note.source.sessionId, note.source.seqs)
+      }
+      for (const record of memories.records) {
+        if (isSessionSource(record.source)) {
+          addSeqs(record.source.sessionId, record.source.seqs)
+        }
+      }
+      idx = { memoriesRef: memories, stableContextGeneration, recentRef: recent, bySession }
+      this.stableReferencedSeqsIndex = idx
+    }
+    return idx.bySession.get(sessionId) ?? EMPTY_SEQ_SET
+  }
 
   private getPreferencesMap(
     preferencesDoc: MemoryPreferencesDocument,
@@ -588,7 +631,10 @@ export class MemoryRecallEngine {
     return map
   }
 
-  /** Hydrate cached model-index aliases/tags from SQLite on store open. */
+  /**
+   * Hydrate cached model-index aliases/tags from SQLite on store open.
+   * @param runtimeDb - SQLite runtime sidecar database for the memory store.
+   */
   hydrateModelIndex(runtimeDb: MemoryRuntimeDb): void {
     const hydratedModelIndex = runtimeDb.loadModelIndexMap()
     for (const [cardId, entry] of hydratedModelIndex.entries()) {
@@ -596,7 +642,12 @@ export class MemoryRecallEngine {
     }
   }
 
-  /** Reload cached model-index entries from SQLite during cross-process disk sync. */
+  /**
+   * Reload cached model-index entries from SQLite during cross-process disk sync.
+   * @param runtimeDb - SQLite runtime sidecar database to reload from.
+   * @param allowCreate - Whether missing sidecar database tables may be initialized on read.
+   * @returns `true` when model-index entries were reloaded successfully; otherwise `false`.
+   */
   reloadModelIndexFromDb(runtimeDb: MemoryRuntimeDb, allowCreate: boolean): boolean {
     const loadedModelIndex = runtimeDb.tryLoadModelIndexMap(allowCreate)
     if (loadedModelIndex === undefined) return false
@@ -619,9 +670,13 @@ export class MemoryRecallEngine {
     ].filter(Boolean).join(' ')
   }
 
-  /** Clear BM25 view cache and prune stale token entries after a committed store change. */
+  /**
+   * Clear BM25 view cache and prune stale token entries after a committed store change.
+   * @param memories - Latest committed memory document snapshot.
+   */
   onContentChanged(memories: MemoryDocument): void {
     this.bm25Cache.clear()
+    this.effectiveViewCache.clear()
     this.bm25CacheInvalidations += 1
     const activeTexts = new Map<MemoryId, string>()
     for (const row of memories.records) {
@@ -632,12 +687,18 @@ export class MemoryRecallEngine {
     }
   }
 
-  /** Return current BM25 cache keys in LRU order for read-only diagnostics and tests. */
+  /**
+   * Return current BM25 cache keys in LRU order for read-only diagnostics and tests.
+   * @returns Ordered list of active BM25 cache keys from oldest to most recently used.
+   */
   bm25CacheKeys(): readonly string[] {
     return [...this.bm25Cache.keys()]
   }
 
-  /** Return read-only BM25 cache hit/build/invalidation counters for diagnostics and tests. */
+  /**
+   * Return read-only BM25 cache hit/build/invalidation counters for diagnostics and tests.
+   * @returns Snapshot of BM25 cache entry count, hits, builds, and invalidations.
+   */
   getBM25CacheStats(): BM25CacheStats {
     return {
       entries: this.bm25Cache.size,
@@ -647,7 +708,23 @@ export class MemoryRecallEngine {
     }
   }
 
-  /** Build or reuse a validity index for `memories` valid until its next record expiry. */
+  /**
+   * Return read-only per-query BM25 scored-hit reuse vs raw scoring execution counts for diagnostics and tests.
+   * @returns Counts of cached query reuses and raw scoring evaluations.
+   */
+  getBM25QueryReuseStats(): { readonly hits: number; readonly rawExecutions: number } {
+    return {
+      hits: this.bm25QueryReuseHits,
+      rawExecutions: this.bm25QueryRawExecutions,
+    }
+  }
+
+  /**
+   * Build or reuse a validity index for `memories` valid until its next record expiry.
+   * @param memories - Memory document snapshot to index.
+   * @param now - Reference epoch milliseconds for expiry bounds checking.
+   * @returns Cached or newly built live validity and record lookup index.
+   */
   getLiveIndex(memories: MemoryDocument, now = Date.now()): LiveMemoryIndex {
     const cached = this.cachedLiveIndex
     if (cached !== undefined && cached.docRef === memories && now < cached.minExpiresAt) {
@@ -668,7 +745,75 @@ export class MemoryRecallEngine {
     return built
   }
 
-  /** Tokenize one record's text, topic, tags, and model-index aliases with content-keyed caching. */
+  /**
+   * Build or reuse filtered active records, ID map, and PPR visibility set for `resolvedView`.
+   * @param memories - Memory document snapshot.
+   * @param resolvedView - Effective session/workspace view and visibility lens.
+   * @param now - Reference epoch milliseconds for expiry filtering.
+   * @returns Visible active records, temporal flag, ID map, and visible ID set.
+   */
+  getEffectiveViewSnapshot(
+    memories: MemoryDocument,
+    resolvedView: MemoryView,
+    now = Date.now(),
+  ): {
+    readonly records: MemoryRecord[]
+    readonly hasTemporalBounds: boolean
+    readonly byId: ReadonlyMap<MemoryId, MemoryRecord>
+    readonly visibleIdSet: ReadonlySet<string>
+  } {
+    const policyKey = `${resolvedView.lens !== undefined && resolvedView.lens !== 'full' ? `|lens:${resolvedView.lens}` : ''}${resolvedView.mutedIds !== undefined && resolvedView.mutedIds.size > 0 ? `|muted:${[...resolvedView.mutedIds].sort().join(',')}` : ''}`
+    const viewKey = `${resolvedView.sessionId}|${resolvedView.workspaceId ?? ''}${policyKey}`
+    const cached = this.effectiveViewCache.get(viewKey)
+    if (cached !== undefined && cached.docRef === memories && now < cached.minExpiresAt) {
+      this.effectiveViewCache.delete(viewKey)
+      this.effectiveViewCache.set(viewKey, cached)
+      return cached
+    }
+    const { isValid } = this.getLiveIndex(memories, now)
+    const records: MemoryRecord[] = []
+    const byId = new Map<MemoryId, MemoryRecord>()
+    const visibleIdSet = new Set<string>()
+    let hasTemporalBounds = false
+    for (const record of memories.records) {
+      if (!isValid(record.id) || !recordVisible(record, resolvedView)) continue
+      if (record.validFrom !== undefined || record.validTo !== undefined) {
+        hasTemporalBounds = true
+      }
+      records.push(record)
+      byId.set(record.id, record)
+      visibleIdSet.add(record.id)
+    }
+    while (this.effectiveViewCache.size >= 16) {
+      const oldest = this.effectiveViewCache.keys().next().value
+      if (oldest === undefined) break
+      this.effectiveViewCache.delete(oldest)
+    }
+    const built = {
+      docRef: memories,
+      minExpiresAt: computeMinExpiresAt(memories, now),
+      records,
+      hasTemporalBounds,
+      byId,
+      visibleIdSet,
+    }
+    this.effectiveViewCache.set(viewKey, built)
+    return built
+  }
+
+  private diverseTokenSetFor(record: MemoryRecord): ReadonlySet<string> {
+    const cached = this.diverseTokenCache.get(record)
+    if (cached !== undefined && cached.text === record.text) return cached.tokens
+    const tokens = new Set(prepareBM25Tokens(record.text).map(tok => tok.term))
+    this.diverseTokenCache.set(record, { text: record.text, tokens })
+    return tokens
+  }
+
+  /**
+   * Tokenize one record's text, topic, tags, and model-index aliases with content-keyed caching.
+   * @param item - Memory record to tokenize.
+   * @returns Weighted lexical tokens derived from record fields and model aliases.
+   */
   tokensFor(item: MemoryRecord): readonly WeightedToken[] {
     const composed = this.composedTextFor(item)
     const cached = this.tokenCache.get(item.id)
@@ -678,7 +823,11 @@ export class MemoryRecallEngine {
     return tokens
   }
 
-  /** Build or hit the bounded LRU view-level BM25 search entry. */
+  /**
+   * Build or hit the bounded LRU view-level BM25 search entry.
+   * @param params - Document snapshot, effective records, preferences, generations, and view filter.
+   * @returns Cached binary and scored BM25 search functions for the active view.
+   */
   getBM25Entry(params: {
     readonly document: MemoryDocument
     readonly effective: readonly MemoryRecord[]
@@ -690,6 +839,7 @@ export class MemoryRecallEngine {
     readonly prefsGeneration: number
     readonly resolvedView?: MemoryView
     readonly category?: MemoryCategory
+    readonly nowMs?: number
   }): Pick<BM25CacheEntry, 'searchFn' | 'scoredSearchFn'> {
     const {
       document,
@@ -703,12 +853,15 @@ export class MemoryRecallEngine {
       resolvedView,
       category,
     } = params
-    const now = Date.now()
+    const now = params.nowMs ?? Date.now()
     const sameLiveStore = document === liveMemories && preferencesDoc === livePreferences
     const canUseViewCache = resolvedView !== undefined && sameLiveStore
+    const policyKey = resolvedView === undefined
+      ? ''
+      : `${resolvedView.lens !== undefined && resolvedView.lens !== 'full' ? `|lens:${resolvedView.lens}` : ''}${resolvedView.mutedIds !== undefined && resolvedView.mutedIds.size > 0 ? `|muted:${[...resolvedView.mutedIds].sort().join(',')}` : ''}`
     const cacheKey = resolvedView === undefined
       ? undefined
-      : `${resolvedView.sessionId}|${resolvedView.workspaceId ?? ''}|${category ?? '*'}`
+      : `${resolvedView.sessionId}|${resolvedView.workspaceId ?? ''}|${category ?? '*'}${policyKey}`
     const cached = canUseViewCache && cacheKey !== undefined ? this.bm25Cache.get(cacheKey) : undefined
     if (
       cached !== undefined
@@ -734,8 +887,24 @@ export class MemoryRecallEngine {
       tokens: this.tokensFor(item),
     }))
     const rawScored = createBM25ScoredIndex(indexDocs)
-    const scoredSearchFn = (q: string) =>
-      rawScored(q).map(row => ({ id: row.document.id, score: row.score, lexicalScore: row.lexicalScore }))
+    const queryHitsMemo = new Map<string, { readonly id: MemoryId; readonly score: number; readonly lexicalScore: number }[]>()
+    const scoredSearchFn = (q: string) => {
+      const cachedHits = queryHitsMemo.get(q)
+      if (cachedHits !== undefined) {
+        this.bm25QueryReuseHits += 1
+        queryHitsMemo.delete(q)
+        queryHitsMemo.set(q, cachedHits)
+        return cachedHits
+      }
+      this.bm25QueryRawExecutions += 1
+      const computed = rawScored(q).map(row => ({ id: row.document.id, score: row.score, lexicalScore: row.lexicalScore }))
+      if (queryHitsMemo.size >= 128) {
+        const oldestQuery = queryHitsMemo.keys().next().value
+        if (oldestQuery !== undefined) queryHitsMemo.delete(oldestQuery)
+      }
+      queryHitsMemo.set(q, computed)
+      return computed
+    }
     const searchFn = (q: string) => scoredSearchFn(q).map(row => row.id)
     const entry: BM25CacheEntry = {
       docRef: document,
@@ -758,7 +927,11 @@ export class MemoryRecallEngine {
     return entry
   }
 
-  /** Execute lexical + 2-hop bipartite PPR search over active records in `document`. */
+  /**
+   * Execute lexical + 2-hop bipartite PPR search over active records in `document`.
+   * @param params - Document snapshot, search query, limits, view filter, and runtime collaborators.
+   * @returns Top-ranked active memory records in scope up to the requested limit.
+   */
   findRecords(params: {
     readonly document: MemoryDocument
     readonly query: string
@@ -804,7 +977,7 @@ export class MemoryRecallEngine {
       return document.records.filter(
         item => isValid(item.id)
           && isRecordValidAtTime(item, nowMs)
-          && inScope(item.scope, resolvedView)
+          && recordVisible(item, resolvedView)
           && (category === undefined || item.category === category),
       )
     })()
@@ -835,6 +1008,7 @@ export class MemoryRecallEngine {
         prefsGeneration,
         ...(resolvedView === undefined ? {} : { resolvedView }),
         ...(category === undefined ? {} : { category }),
+        nowMs,
       }).searchFn,
       getScoredSearch: () => this.getBM25Entry({
         document,
@@ -847,6 +1021,7 @@ export class MemoryRecallEngine {
         prefsGeneration,
         ...(resolvedView === undefined ? {} : { resolvedView }),
         ...(category === undefined ? {} : { category }),
+        nowMs,
       }).scoredSearchFn,
       expandWithPpr: (seedWeights, visibleSet) => runtimeDb.expandWithBipartitePPR(
         seedWeights,
@@ -867,6 +1042,8 @@ export class MemoryRecallEngine {
   /**
    * Perform lock-free lexical + local/cloud SemanticIndex candidate recall and channel fusion
    * for `MemoryStore.recallDetailed`.
+   * @param params - Snapshot getters, query, view, embedding resolver, semantic index, and runtime DB.
+   * @returns Fused candidate IDs, execution flags, and diagnostics for downstream scoring.
    */
   async selectHybridRecallCandidates(params: {
     readonly snapshotDoc: MemoryDocument
@@ -912,7 +1089,7 @@ export class MemoryRecallEngine {
     const visibleCandidates = snapshotDoc.records.filter(
       item => activeAtRead(item.id)
         && isRecordValidAtTime(item, nowMs)
-        && inScope(item.scope, resolvedView)
+        && recordVisible(item, resolvedView)
         && (category === undefined || item.category === category),
     )
     const visibleById = new Map<MemoryId, MemoryRecord>(visibleCandidates.map(item => [item.id, item]))
@@ -972,7 +1149,7 @@ export class MemoryRecallEngine {
           const current = byId.get(targetId)
           return current !== undefined
             && isValid(targetId)
-            && inScope(current.scope, resolvedView)
+            && recordVisible(current, resolvedView)
             && semanticRevision(current) === revision
         },
       })
@@ -1104,6 +1281,8 @@ export class MemoryRecallEngine {
     readonly activeSlotProfile?: ActiveSlotProfile | undefined
     readonly turnCompartment?: TurnCompartment | undefined
     readonly effective?: readonly MemoryRecord[] | undefined
+    readonly effectiveById?: ReadonlyMap<MemoryId, MemoryRecord> | undefined
+    readonly visibleIdSet?: ReadonlySet<string> | undefined
     readonly nowMs?: number | undefined
   }): RecalledContextResult {
     const {
@@ -1135,15 +1314,25 @@ export class MemoryRecallEngine {
     if (budget <= 0) return empty
 
     const nowMs = params.nowMs ?? Date.now()
-    const effective = params.effective ?? (() => {
-      const { isValid } = this.getLiveIndex(memories, nowMs)
-      return memories.records.filter(
-        item => isValid(item.id) && isRecordValidAtTime(item, nowMs) && inScope(item.scope, resolvedView),
-      )
-    })()
+    let effective = params.effective
+    let effectiveById = params.effectiveById
+    let visibleIdSet = params.visibleIdSet
+    if (effective === undefined) {
+      const snapshot = this.getEffectiveViewSnapshot(memories, resolvedView, nowMs)
+      if (!snapshot.hasTemporalBounds) {
+        effective = snapshot.records
+        effectiveById ??= snapshot.byId
+        visibleIdSet ??= snapshot.visibleIdSet
+      } else {
+        effective = snapshot.records.filter(item => isRecordValidAtTime(item, nowMs))
+      }
+    }
     if (effective.length === 0) return empty
-    const effectiveById = new Map<string, MemoryRecord>()
-    for (const item of effective) effectiveById.set(item.id, item)
+    if (effectiveById === undefined) {
+      const builtById = new Map<MemoryId, MemoryRecord>()
+      for (const item of effective) builtById.set(item.id, item)
+      effectiveById = builtById
+    }
 
     const preferences = this.getPreferencesMap(preferencesDoc, prefsGeneration)
     const { scoredSearchFn } = this.getBM25Entry({
@@ -1156,6 +1345,7 @@ export class MemoryRecallEngine {
       contentGeneration,
       prefsGeneration,
       resolvedView,
+      nowMs,
     })
     const primaryHits = scoredSearchFn(cleaned)
     const expandedQuery = expandBilingualRecallQuery(cleaned)
@@ -1182,7 +1372,7 @@ export class MemoryRecallEngine {
         seedWeights,
         visibleSet,
         (cardId) => {
-          const rec = effectiveById.get(cardId)
+          const rec = effectiveById.get(memoryId(cardId))
           return rec !== undefined && isRecordValidAtTime(rec, nowMs)
         },
       ),
@@ -1206,6 +1396,9 @@ export class MemoryRecallEngine {
       ...(isCodeDrifted === undefined ? {} : { isCodeDrifted }),
       ...(activeSlotProfile === undefined ? {} : { activeSlotProfile }),
       ...(turnCompartment === undefined ? {} : { turnCompartment, query: cleaned, queryEntities }),
+      effectiveById,
+      ...(visibleIdSet === undefined ? {} : { visibleIdSet }),
+      tokenSetOf: record => this.diverseTokenSetFor(record),
     })
   }
 
@@ -1257,6 +1450,7 @@ export class MemoryRecallEngine {
       renderCore,
       renderRecent,
     } = params
+    const referencedSeqs = this.getReferencedSeqsForSession(memories, recent, stableContextGeneration, sessionId)
     const cacheKey = buildStableContextCacheKey({
       notes: recent.notes,
       records: memories.records,
@@ -1266,6 +1460,7 @@ export class MemoryRecallEngine {
       maxBytes,
       slotProfileKey,
       codeDriftKey,
+      referencedSeqs,
     })
     const now = Date.now()
     const cached = this.stableContextCache.get(cacheKey)
@@ -1280,7 +1475,17 @@ export class MemoryRecallEngine {
       this.stableContextCache.set(cacheKey, cached)
       return cached
     }
-    const parts = computeStableContextParts({ maxBytes, renderCore, renderRecent })
+    let lastCoreBudget: number | undefined
+    let lastCoreResult: { readonly text: string; readonly ids: ReadonlySet<MemoryId> } | undefined
+    const memoizedRenderCore = (budget: number) => {
+      const clamped = Math.min(budget, 4096)
+      if (lastCoreResult !== undefined && lastCoreBudget === clamped) return lastCoreResult
+      const res = renderCore(budget)
+      lastCoreBudget = clamped
+      lastCoreResult = res
+      return res
+    }
+    const parts = computeStableContextParts({ maxBytes, renderCore: memoizedRenderCore, renderRecent })
     while (this.stableContextCache.size >= 16) {
       const oldest = this.stableContextCache.keys().next().value
       if (oldest === undefined) break
@@ -1388,7 +1593,11 @@ export class MemoryRecallEngine {
     return entry.candidates
   }
 
-  /** Compute or serve cached frozen-core stable context (`<recent_memory>` + frozen `<core_memory>`). */
+  /**
+   * Compute or serve cached frozen-core stable context (`<recent_memory>` + frozen `<core_memory>`).
+   * @param params - Memory/recent snapshots, generations, view, frozen core block, and byte budget.
+   * @returns Rendered stable context text bounded by `maxBytes`.
+   */
   renderStableWithFrozenCoreCached(params: {
     readonly memories: MemoryDocument
     readonly recent: RecentDocument
@@ -1416,6 +1625,7 @@ export class MemoryRecallEngine {
       renderFallbackStable,
     } = params
     if (maxBytes <= 0) return ''
+    const referencedSeqs = this.getReferencedSeqsForSession(memories, recent, stableContextGeneration, sessionId)
     const cacheKey = buildStableContextCacheKey({
       notes: recent.notes,
       records: memories.records,
@@ -1423,6 +1633,7 @@ export class MemoryRecallEngine {
       resolvedView,
       visible,
       maxBytes,
+      referencedSeqs,
     })
     const now = Date.now()
     const cached = this.frozenStableContextCache.get(cacheKey)
@@ -1560,6 +1771,8 @@ export class MemoryRecallEngine {
   /**
    * Asynchronously render per-turn `<recalled_memory>` using read-only hybrid semantic recall
    * under a 1.5s timeout budget, falling back cleanly to local BM25.
+   * @param params - Session metadata, query, view, byte cap, exclusion set, and recall callbacks.
+   * @returns Rendered `<recalled_memory>` text block, or empty string when nothing qualifies.
    */
   async renderRecalledContextAsync(params: {
     readonly sessionId: SessionId
@@ -1598,7 +1811,11 @@ export class MemoryRecallEngine {
     return result.text
   }
 
-  /** Incrementally warm vector embeddings for active, authorized, unmastered records. */
+  /**
+   * Incrementally warm vector embeddings for active, authorized, unmastered records.
+   * @param params - Embedding config, memory getter, semantic index, usage tracker, signal, and cap.
+   * @returns Count of newly warmed vectors and whether warming was skipped.
+   */
   async warmVectorsAsync(params: {
     readonly resolved: ResolvedMemoryEmbedding
     readonly memories: () => MemoryDocument
@@ -1660,7 +1877,14 @@ export class MemoryRecallEngine {
     return { warmed, skipped: false }
   }
 
-  /** Save model-enriched bilingual aliases/tags, sync PPR entity edges, and clear BM25 cache. */
+  /**
+   * Save model-enriched bilingual aliases/tags, sync PPR entity edges, and clear BM25 cache.
+   * @param runtimeDb - SQLite runtime sidecar database to update.
+   * @param memories - Current memory document snapshot for finding active enriched cards.
+   * @param commitSeq - Current store commit sequence recorded alongside synced records.
+   * @param entries - Enriched model-index entries generated for active cards.
+   * @returns Next model-index revision string after persistence, or `undefined` when `entries` is empty.
+   */
   applyModelIndexEntries(
     runtimeDb: MemoryRuntimeDb,
     memories: MemoryDocument,
@@ -1687,13 +1911,15 @@ export class MemoryRecallEngine {
       runtimeDb.syncRecords(enrichedRecords, commitSeq > 0 ? commitSeq : undefined)
     }
     const nextRevision = runtimeDb.getModelIndexRevision()
-    runtimeDb.invalidateGraphCache()
     this.bm25Cache.clear()
     this.bm25CacheInvalidations += 1
     return nextRevision
   }
 
-  /** Remove purged card IDs from model-index and lexical token caches. */
+  /**
+   * Remove purged card IDs from model-index and lexical token caches.
+   * @param ids - Deleted or purged memory record IDs to evict from caches.
+   */
   purgeCardIds(ids: readonly MemoryId[]): void {
     for (const id of ids) {
       this.modelIndexCache.delete(id)
@@ -1707,5 +1933,6 @@ export class MemoryRecallEngine {
     this.stableContextCache.clear()
     this.frozenStableContextCache.clear()
     this.tokenCache.clear()
+    this.stableReferencedSeqsIndex = undefined
   }
 }

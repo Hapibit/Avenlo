@@ -101,12 +101,32 @@ async function harness(): Promise<Harness> {
   const compact = new StubCompactionEngine(ctx)
   const plugin = await ctx.plugin(commandCompact)
   const session = Session.create(SessionId('command-compact'))
-  const agent = {
-    session,
-    status: 'idle',
+  const inbox: Agent['inbox'] = {
+    nextTurn: [],
+    nextStep: [],
+    clear() {},
+    append() {},
+    prepend() {},
+    replace: () => false,
+    remove: () => false,
+    splice: () => [],
+  }
+  const agent: Agent = {
+    id: session.id,
     options: {},
-    reserveTurnAdmission: () => () => undefined,
-  } as unknown as Agent
+    session,
+    inbox,
+    status: 'idle',
+    ctx,
+    cancel() {},
+    whenIdle: () => Promise.resolve(),
+    runMaintenance: task => task(new AbortController().signal),
+    send() {},
+    followup() {},
+    steer() {},
+    inject() {},
+    tryGenerateEphemeral: async () => ({ kind: 'unavailable' }),
+  }
   return { ctx, compact, agent, plugin }
 }
 

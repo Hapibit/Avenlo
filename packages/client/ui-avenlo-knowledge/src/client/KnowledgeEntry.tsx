@@ -5,12 +5,12 @@ import { createPortal } from 'react-dom'
 import type { WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { KnowledgeLocalPdfOcrStatus, KnowledgeStatus, WorkspaceLibraryBinding } from '@deepseek-ai/dsh-avenlo-knowledge/types'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
-import { useAnchoredPosition, useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives'
+import { isImeComposing, useAnchoredPosition, useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { HostObservable, InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { EmbeddingSettingsState } from './embedding-settings.ts'
 import css from './KnowledgeEntry.module.css'
 import { KnowledgeIndexSearch } from './KnowledgeIndexSearch.tsx'
-import { formatKnowledgeError, isKnowledgeImeComposing, type KnowledgeUiKey, type NS } from './locales.ts'
+import { formatKnowledgeError, type KnowledgeUiKey, type NS } from './locales.ts'
 import type { OcrSettingsState } from './ocr-settings.ts'
 import type { KnowledgeEntryInjected } from './remote.ts'
 
@@ -54,8 +54,13 @@ export function KnowledgeEntry({
   uploadWorkspaceFile, libraries, openSettings, embeddingSettings, ocrSettings, localPdfOcrStatus, t, ...sessionActions
 }: KnowledgeEntryProps): React.JSX.Element {
   const workspace = useWorkspaces((snapshot) => {
-    const matches = snapshot.items.filter(item => item.sessionIds.includes(sessionId))
-    return matches.length === 1 ? matches[0] : undefined
+    let matched: WorkspaceView | undefined
+    for (const item of snapshot.items) {
+      if (!item.sessionIds.includes(sessionId)) continue
+      if (matched !== undefined) return undefined
+      matched = item
+    }
+    return matched
   })
   const cwd = useSessions((snapshot) => {
     const summary = snapshot.byId[sessionId]
@@ -66,9 +71,10 @@ export function KnowledgeEntry({
   // Workspace membership may survive a missing cwd, so corroborate it with the Session catalog.
   const useWorkspace = workspaceActions !== undefined && isRoot && workspace !== undefined && workspace.path === cwd
   const workspacePath = workspace !== undefined && (cwd === undefined || workspace.path === cwd) ? workspace.path : null
+  const entryKey = `${sessionId}\0${workspacePath ?? ''}\0${useWorkspace ? workspace.workspaceId : ''}`
   return (
     <WorkspaceKnowledgeEntry
-      key={JSON.stringify([sessionId, workspacePath, useWorkspace ? workspace.workspaceId : null])}
+      key={entryKey}
       {...(useWorkspace ? workspaceActions : sessionActions)}
       {...(subscribeReset === undefined ? {} : { subscribeReset })}
       {...(renderOriginal === undefined ? {} : { renderOriginal })}
@@ -249,7 +255,7 @@ function WorkspaceKnowledgeEntry({
   useEffect(() => {
     if (!open) return
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.defaultPrevented || event.key !== 'Escape' || isKnowledgeImeComposing(event)) return
+      if (event.defaultPrevented || event.key !== 'Escape' || isImeComposing(event)) return
       if (document.querySelector('dialog[open]') !== null) return
       event.preventDefault()
       event.stopPropagation()

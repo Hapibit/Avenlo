@@ -14,7 +14,7 @@ import {
   createClientTest, type ClientTestFixtures, webApp,
 } from '@deepseek-ai/dsh-client-test-runtime/src/assembly/index.ts'
 import type {} from '@deepseek-ai/dsh-session-title/client'
-import { SessionManager } from '../src/client/sessions/manager.ts'
+import { SessionManager, type SessionManagerOptions } from '../src/client/sessions/manager.ts'
 import { ClientSessions } from '../src/client/sessions/service.ts'
 import type { SessionRemotes } from '../src/client/sessions/remotes.ts'
 import { entries, plainTurn } from './event-script.client.ts'
@@ -43,10 +43,11 @@ function summary(sessionId: SessionId, over: SummaryOver = {}) {
 function makeManager(
   mock: RemoteMock,
   remote: ClientTestFixtures['remote'],
+  options?: SessionManagerOptions,
 ): SessionManager {
   mock.load(sessionWorld)
   // Cases using this helper never open a Session, so they do not need the broader Client Remote's $stream member.
-  return new SessionManager(remote as unknown as SessionRemotes)
+  return new SessionManager(remote as unknown as SessionRemotes, options)
 }
 
 describe('SessionManager instances', () => {
@@ -1611,5 +1612,65 @@ describe('running facts without UI reminders', () => {
     expect(entry).toMatchObject({ running: false })
     expect(entry).not.toHaveProperty('completed')
     expect(manager.getListSnapshot()).not.toHaveProperty('current')
+  })
+})
+
+describe('bounded terminal durableSubagent store eviction', () => {
+  it('evicts least-recently-used and TTL-expired terminal durableSubagent projection stores while retaining active ones', async ({ mock, remote }) => {
+    vi.useFakeTimers()
+    onTestFinished(() => { vi.useRealTimers() })
+    vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'))
+
+    const manager = makeManager(mock, remote, {
+      maxTerminalSubagentStores: 2,
+      terminalSubagentStoreTtlMs: 5_000,
+    })
+    onTestFinished(() => manager.dispose())
+
+    const subA = 'sub-term-a' as SessionId
+    const subB = 'sub-term-b' as SessionId
+    const subC = 'sub-term-c' as SessionId
+
+    remote.session.list.mockResolvedValueOnce(ok({
+      items: [
+        { ...summary(S1), projections: { kind: 'sequenced', asOfSeq: 1, values: { title: 'Root' } } },
+        { ...summary(subA, { parentSessionId: S1, origin: 'subagent', running: false, agentAvailable: false }),
+          projections: { kind: 'sequenced', asOfSeq: 1, values: { title: 'Sub A' } } },
+        { ...summary(subB, { parentSessionId: S1, origin: 'subagent', running: false, agentAvailable: false }),
+          projections: { kind: 'sequenced', asOfSeq: 1, values: { title: 'Sub B' } } },
+      ] as never[],
+    }))
+    await manager.refreshList()
+    expect(manager.projectionValues(subA)).toEqual({ title: 'Sub A' })
+    expect(manager.projectionValues(subB)).toEqual({ title: 'Sub B' })
+
+    // Touch subA so subB becomes the least-recently-used terminal store.
+    vi.advanceTimersByTime(100)
+    expect(manager.projectionValues(subA)).toEqual({ title: 'Sub A' })
+
+    // Adding a 3rd terminal durable subagent evicts LRU (subB) while keeping subA & subC and Root!
+    manager.handleSessionAdded({
+      ...summary(subC, { parentSessionId: S1, origin: 'subagent', running: true, agentAvailable: true }),
+      projections: { kind: 'sequenced', asOfSeq: 1, values: { title: 'Sub C' } },
+    })
+    manager.handleSessionRemoved(subC)
+    expect(manager.projectionValues(subB)).toBeUndefined()
+    expect(manager.projectionValues(subA)).toEqual({ title: 'Sub A' })
+    expect(manager.projectionValues(subC)).toEqual({ title: 'Sub C' })
+    expect(manager.projectionValues(S1)).toEqual({ title: 'Root' })
+
+    // Active resident subagent Session is pinned; idle subA expires after TTL when eviction runs on refreshList!
+    const resident = manager.get(subC)
+    vi.advanceTimersByTime(6_000)
+    remote.session.list.mockResolvedValueOnce(ok({
+      items: [
+        summary(S1),
+        summary(subA, { parentSessionId: S1, origin: 'subagent', running: false, agentAvailable: false }),
+        summary(subC, { parentSessionId: S1, origin: 'subagent', running: false, agentAvailable: false }),
+      ] as never[],
+    }))
+    await manager.refreshList()
+    expect(manager.projectionValues(subA)).toBeUndefined()
+    expect(resident.projections.get('title')).toBe('Sub C')
   })
 })

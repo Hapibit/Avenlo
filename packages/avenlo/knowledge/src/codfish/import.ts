@@ -13,9 +13,9 @@ import {
   extractPdfPages,
   extractPptxSlides,
   extractXlsxLines,
-  PDF_OCR_REQUIRED_DIAGNOSTIC,
   readSourceSlice,
   recognizeBlankPdfPages,
+  resolvePdfOutcomeStatusAndDiagnostic,
   yieldToEventLoop,
 } from '../parsers.ts'
 import type { KnowledgeChunk, KnowledgeFileFormat, KnowledgeOcrPage } from '../types.ts'
@@ -44,7 +44,10 @@ function decodeLineText(bytes: Uint8Array): string {
 
 async function parsePdf(bytes: Uint8Array, limit: number, options: ParseDocumentOptions): Promise<ParsedDocumentResult> {
   const { signal, pdfOcr } = options
-  const { numPages, pages, blankPages, outline } = await extractPdfPages(bytes, signal === undefined ? {} : { signal })
+  const { numPages, pages, blankPages, failedPages = [], outline } = await extractPdfPages(
+    bytes,
+    signal === undefined ? {} : { signal },
+  )
   const pageSections = buildPdfPageSectionMap(outline, numPages, pages)
   const ocr = pdfOcr !== undefined && blankPages.length > 0
     ? await recognizeBlankPdfPages(pdfOcr, bytes, blankPages, pages, signal)
@@ -60,14 +63,21 @@ async function parsePdf(bytes: Uint8Array, limit: number, options: ParseDocument
       signal?.throwIfAborted()
     }
   }
-  const needsOcr = numPages > 0 && chunks.length === 0
-  const diagnostic = ocr?.diagnostic ?? (needsOcr ? PDF_OCR_REQUIRED_DIAGNOSTIC : undefined)
+  const outcome = resolvePdfOutcomeStatusAndDiagnostic(
+    failedPages,
+    numPages,
+    chunks.length > 0,
+    unresolvedPages.length > 0,
+    ocr?.diagnostic,
+  )
   return {
     format: 'pdf',
-    status: needsOcr ? 'ocr_required' : 'indexed',
-    ...(diagnostic === undefined ? {} : { diagnostic }),
+    status: outcome.status,
+    ...(outcome.diagnostic === undefined ? {} : { diagnostic: outcome.diagnostic }),
     ...(unresolvedPages.length === 0 ? {} : { blankPages: unresolvedPages }),
-    ...(ocr === undefined || pdfOcr === undefined ? {} : { ocrKey: pdfOcr.key, ocrPages: ocr.ocrPages }),
+    ...(ocr === undefined || pdfOcr === undefined || outcome.status === 'error'
+      ? {}
+      : { ocrKey: pdfOcr.key, ocrPages: ocr.ocrPages }),
     chunks,
   }
 }

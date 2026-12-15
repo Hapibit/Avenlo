@@ -1,9 +1,10 @@
 /** Host桌宠的单一生命周期：先收口持久操作，再撤回工具、Remote和自有域。 */
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
+import { mkdir, readFile } from 'node:fs/promises'
+import { dirname } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
+import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-plugin-state'
@@ -300,7 +301,13 @@ function readCompanionInnerState(ctx: Context, store: PetStore): InnerStateSnaps
   }
 }
 
-function readCompanionAngerSnapshot(ctx: Context, store: PetStore): {
+/**
+ * 轻量读取搭子基础愤怒度（`anger()`）与心情标签（`moodLabel()`）；缺失轻量接口时仅回退 `snapshot()`，绝不触发整月 `bodyOverview` 重算。
+ * @param ctx - Host Cordis 上下文。
+ * @param store - 用于同步非空心情标签及读取用户入睡状态的桌宠 Store。
+ * @returns 规范化后的搭子愤怒与心情快照，或不可用时的 `undefined`。
+ */
+export function readCompanionAngerSnapshot(ctx: Context, store: PetStore): {
   readonly anger?: number
   readonly moodLabel?: string
   readonly userSleeping?: boolean
@@ -311,13 +318,6 @@ function readCompanionAngerSnapshot(ctx: Context, store: PetStore): {
     return userSleeping ? { userSleeping: true } : undefined
   }
   try {
-    const snap = typeof service.snapshot === 'function'
-      ? asRecord(service.snapshot.call(service))
-      : undefined
-    const rawMood = asRecord(snap?.mood)
-    const label = typeof rawMood?.label === 'string' && rawMood.label.trim().length > 0 ? rawMood.label.trim() : undefined
-    if (label !== undefined) store.applyMoodLabel(undefined, label)
-
     let rawAnger: number | undefined
     if (typeof service.anger === 'function') {
       const candidate: unknown = service.anger.call(service)
@@ -325,30 +325,32 @@ function readCompanionAngerSnapshot(ctx: Context, store: PetStore): {
         rawAnger = candidate
       }
     }
-    if (rawAnger === undefined) {
-      rawAnger = typeof snap?.anger === 'number' && Number.isFinite(snap.anger)
-        ? snap.anger
-        : typeof rawMood?.anger === 'number' && Number.isFinite(rawMood.anger)
-          ? rawMood.anger
-          : undefined
-    }
-    if (rawAnger === undefined && typeof service.bodyOverview === 'function') {
-      const now = Date.now()
-      const currentDate = new Date(now)
-      const pad = (value: number): string => String(value).padStart(2, '0')
-      const month = `${String(currentDate.getFullYear()).padStart(4, '0')}-${pad(currentDate.getMonth() + 1)}`
-      const today = `${month}-${pad(currentDate.getDate())}`
-      const body = asRecord(service.bodyOverview.call(service, month, today, now))
-      if (Array.isArray(body?.state)) {
-        for (const entry of body.state) {
-          const item = asRecord(entry)
-          if (item?.key === 'anger' && typeof item.value === 'number' && Number.isFinite(item.value)) {
-            rawAnger = Math.min(1, Math.max(0, item.value / 100))
-            break
-          }
-        }
+    let label: string | undefined
+    if (typeof service.moodLabel === 'function') {
+      const candidate: unknown = service.moodLabel.call(service)
+      if (typeof candidate === 'string' && candidate.trim().length > 0) {
+        label = candidate.trim()
       }
     }
+    if (rawAnger === undefined || typeof service.moodLabel !== 'function') {
+      const snap = typeof service.snapshot === 'function'
+        ? asRecord(service.snapshot.call(service))
+        : undefined
+      const rawMood = asRecord(snap?.mood)
+      if (label === undefined) {
+        label = typeof rawMood?.label === 'string' && rawMood.label.trim().length > 0
+          ? rawMood.label.trim()
+          : undefined
+      }
+      if (rawAnger === undefined) {
+        rawAnger = typeof snap?.anger === 'number' && Number.isFinite(snap.anger)
+          ? snap.anger
+          : typeof rawMood?.anger === 'number' && Number.isFinite(rawMood.anger)
+            ? rawMood.anger
+            : undefined
+      }
+    }
+    if (label !== undefined) store.applyMoodLabel(undefined, label)
     return {
       ...(rawAnger === undefined ? {} : { anger: rawAnger }),
       ...(label === undefined ? {} : { moodLabel: label }),
@@ -541,8 +543,20 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   // 同一effect中的资源逆序串行释放；独立fiber effects会并发卸载，不能承担提交收口顺序。
   await ctx.effect(async () => {
     const lifetime = new AbortController()
+    let feedbackWriteQueue: Promise<void> = Promise.resolve()
+    const flushFeedbackWrites = async (): Promise<void> => {
+      for (;;) {
+        const current = feedbackWriteQueue
+        await current
+        if (current === feedbackWriteQueue) break
+      }
+    }
     const store = await PetStore.open(dshHomePath('avenlo', 'pet', 'pet.json'), config)
-    ctx.effect(() => async () => { lifetime.abort(new Error('pet plugin disposed')); await store.close() })
+    ctx.effect(() => async () => {
+      lifetime.abort(new Error('pet plugin disposed'))
+      await flushFeedbackWrites()
+      await store.close()
+    })
     const domain = ctx.pluginState.register('avenlo-pet', { scope: { kind: 'global' }, maxBytes: store.limits.maxSnapshotBytes, rootsOnly: true })
     let lastJson: string | undefined
     const publish = () => {
@@ -671,7 +685,6 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         /* Missing or damaged derived feedback calibration file starts fresh. */
       }
     }
-    let feedbackWriteQueue: Promise<void> = Promise.resolve()
     const proactiveEngine = new ProactiveEngine({
       ctx,
       budget: proactiveBudget,
@@ -700,9 +713,19 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       ...(initialFeedbackState === undefined ? {} : { initialFeedbackState }),
       onFeedbackStateChanged: (nextState) => {
         if (lifetime.signal.aborted) return
+        const serialized = `${JSON.stringify(nextState, null, 2)}\n`
         feedbackWriteQueue = feedbackWriteQueue
-          .then(() => writeFileAtomic(feedbackStatePath, `${JSON.stringify(nextState, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 }))
-          .catch(() => {})
+          .then(async () => {
+            await mkdir(dirname(feedbackStatePath), { recursive: true, mode: 0o700 })
+            await withFileLock(
+              feedbackStatePath,
+              () => writeFileAtomic(feedbackStatePath, serialized, { mode: 0o600, dirMode: 0o700 }),
+              { waitMs: 5_000 },
+            )
+          })
+          .catch((error: unknown) => {
+            ctx.logger.warn(`pet: failed to persist proactive feedback state: ${error instanceof Error ? error.message : String(error)}`)
+          })
       },
     })
     const organizer = new PetFileOrganizer({
@@ -1036,6 +1059,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     const shutdown = async () => {
       offSessionDisposed()
       lifetime.abort(new Error('pet plugin disposed'))
+      await flushFeedbackWrites()
       await store.close()
       const fibers = [...installed.values()]; installed.clear()
       await Promise.all(fibers.map(fiber => fiber.dispose()))

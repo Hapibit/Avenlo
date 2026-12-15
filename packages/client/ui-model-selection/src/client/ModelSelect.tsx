@@ -241,15 +241,22 @@ export function ModelSelect(
   }, [showSearch])
 
   // Pane switches unmount the focused control; restore focus inside the popover
-  // so keyboard navigation remains available.
+  // once placement completes so Chromium does not discard focus on visibility:hidden.
   const paneFocus = useRef<'slider' | 'drill' | 'model-trigger' | null>(null)
   const previousShowSearch = useRef(showSearch)
+  const menuPlaced = menuLayout !== null
   useEffect(() => {
+    if (!open) {
+      previousShowSearch.current = showSearch
+      paneFocus.current = null
+      return
+    }
+    if (!menuPlaced) return
     const changedSearchMode = previousShowSearch.current !== showSearch
     previousShowSearch.current = showSearch
     const intent = paneFocus.current ?? (changedSearchMode && activePane === 'model' ? 'drill' : null)
     paneFocus.current = null
-    if (!open || intent === null) return
+    if (intent === null) return
     if (intent === 'slider') {
       sliderRef.current?.focus({ preventScroll: true })
       return
@@ -269,7 +276,7 @@ export function ModelSelect(
     // Rows a selection in flight disabled cannot take the keyboard; the
     // trigger does, so the card's keys still reach the menu.
     ;(target ?? triggerRef.current)?.focus()
-  }, [open, activePane, showSearch])
+  }, [open, menuPlaced, activePane, showSearch])
 
   useEffect(() => {
     const viewport = groupsRef.current

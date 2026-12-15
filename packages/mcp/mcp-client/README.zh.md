@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-`dsh-mcp-client` 让模型在控制提示词 token 开销的前提下使用外部 MCP（Model Context Protocol）服务器的工具与资源。每台服务器配置一条记录，工具使用如 `mcp__github__create_issue` 的名称。默认配置（`deferLoading: 'auto'`）下，工具数超过 8 个的服务器会把非固定工具延迟加载在本地 BM25 `search_tools`（`mcp__<serverName>__search_tools`）之后，并通过 `compactSchemas: true` 精简 JSON Schema、通过 `McpReadCache` 缓存短 TTL 的 `readOnlyHint: true` 只读调用、通过每世代 `McpResultStore` 与按需延迟注册的 `read_result` 工具承接超过 `maxResultChars` 的大输出。活跃连接会登记到根级 `McpRuntimeRegistry` 供界面检查与诊断。默认不启用任何服务器。随附 profile 已提供[共享资源发现与读取](../mcp-resources/README.zh.md)。服务器指令作为字面文本加入已记录的系统提示词；MCP 提示词模板不受支持。
+在受控提示词预算内接入外部 MCP 服务器，使模型可调用其工具（命名为 `mcp__<serverName>__<tool>`）。默认配置（`deferLoading: 'auto'`）下，超过 8 个工具的服务器将 schema 延迟至本地 BM25 `search_tools` 检索，默认精简 JSON Schema（`compactSchemas: true`）、通过 `McpReadCache` 缓存 `readOnlyHint` 调用、将超出 `maxResultChars` 的输出转存至 `McpResultStore`（经 `read_result` 读取），并将连接状态登记至 `McpRuntimeRegistry`。默认不启用服务器；随附 profile 已提供[共享资源访问](../mcp-resources/README.zh.md)。服务器指令按字面加入系统提示词，不支持 MCP 提示词模板。
 
 ## 目录
 

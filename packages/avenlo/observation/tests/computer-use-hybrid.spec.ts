@@ -1,6 +1,3 @@
-import { execFileSync } from 'node:child_process'
-import { EventEmitter } from 'node:events'
-import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
@@ -26,7 +23,6 @@ import type {
   CaptureGeometry,
   ObservationAction,
   ObservationBackend,
-  PersistentPowerShellChild,
   ScreenInspectionRequest,
   ScreenInspectionResult,
   UiElementNode,
@@ -35,51 +31,14 @@ import type {
 const VALID_PNG_BYTES = new Uint8Array([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
   0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+  0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+  0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41,
+  0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+  0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+  0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+  0x42, 0x60, 0x82,
 ])
-
-class FakeHybridPowerShell extends EventEmitter implements PersistentPowerShellChild {
-  readonly stdin = new PassThrough()
-  readonly stdout = new PassThrough()
-  readonly stderr = new PassThrough()
-  readonly received: Array<Record<string, unknown>> = []
-  killed = false
-  private remainder = ''
-  private readonly handler: (req: Record<string, unknown>, proc: FakeHybridPowerShell) => void
-
-  constructor(handler: (req: Record<string, unknown>, proc: FakeHybridPowerShell) => void) {
-    super()
-    this.handler = handler
-    this.stdin.setEncoding('utf8')
-    this.stdin.on('data', (chunk: string) => {
-      this.remainder += chunk
-      let idx = this.remainder.indexOf('\n')
-      while (idx >= 0) {
-        const line = this.remainder.slice(0, idx).trim()
-        this.remainder = this.remainder.slice(idx + 1)
-        if (line.length > 0) {
-          const parsed = JSON.parse(line) as Record<string, unknown>
-          this.received.push(parsed)
-          this.handler(parsed, this)
-        }
-        idx = this.remainder.indexOf('\n')
-      }
-    })
-  }
-
-  reply(payload: Record<string, unknown>): void {
-    if (!this.killed) {
-      this.stdout.write(`${JSON.stringify(payload)}\n`)
-    }
-  }
-
-  kill(): boolean {
-    if (!this.killed) {
-      this.killed = true
-      this.emit('close', null, 'SIGTERM')
-    }
-    return true
-  }
-}
 
 class ImageCapableMockAdapter extends LlmAdapter {
   override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
@@ -300,8 +259,11 @@ describe('Direction 6: Computer-Use Hybrid (UIA + Geometry + SendInput)', () => 
   })
 
   describe('parsePowerShellUiTreeJson & parsePowerShellScreenshotJson', () => {
-    it('enforces <= 60 cap, strips control chars, omits password values, and scrubs secret patterns', () => {
-      const elements = Array.from({ length: 75 }, (_, idx) => {
+    it('enforces <= MAX_UI_TREE_ELEMENTS (90) cap, strips control chars, omits password values, and scrubs secret patterns', () => {
+      expect(observation.MAX_UI_TREE_ELEMENTS).toBe(90)
+      expect(observation.MAX_UI_TREE_DEPTH).toBe(14)
+      expect(observation.MAX_UI_TREE_VISITED).toBe(1200)
+      const elements = Array.from({ length: 105 }, (_, idx) => {
         if (idx === 0) {
           return {
             id: 'pwd-field',
@@ -335,7 +297,7 @@ describe('Direction 6: Computer-Use Hybrid (UIA + Geometry + SendInput)', () => 
           }
         }
         if (idx === 3) {
-          // Tiny 1x1 element must be skipped and not count toward the 60 cap.
+          // Tiny 1x1 element must be skipped and not count toward the 90 cap.
           return {
             id: 'tiny-node',
             role: 'Button',
@@ -370,16 +332,16 @@ describe('Direction 6: Computer-Use Hybrid (UIA + Geometry + SendInput)', () => 
       expect(snapshot.coordinateSpace).toBe('screen')
       expect(snapshot.windowTitle).toBe('Avenlo Settings Window')
       expect(snapshot.processName).toBe('Avenlo')
-      expect(snapshot.elements).toHaveLength(60)
+      expect(snapshot.elements).toHaveLength(observation.MAX_UI_TREE_ELEMENTS)
       expect(snapshot.truncated).toBe(true)
       expect(snapshot.elements.some(el => el.id === 'tiny-node')).toBe(false)
 
       const pwdEl = snapshot.elements[0]
-      expect(pwdEl).toBeDefined()
-      expect(pwdEl?.isPassword).toBe(true)
-      expect(pwdEl !== undefined && 'value' in pwdEl).toBe(false)
-      expect(pwdEl?.name).toBe('PasswordInput Box')
-      expect(/\p{Cc}/u.test(pwdEl?.name ?? '')).toBe(false)
+      if (!pwdEl) throw new Error('expected password element at index 0')
+      expect(pwdEl.isPassword).toBe(true)
+      expect('value' in pwdEl).toBe(false)
+      expect(pwdEl.name).toBe('PasswordInput Box')
+      expect(/\p{Cc}/u.test(pwdEl.name)).toBe(false)
 
       const bearerEl = snapshot.elements[1]
       expect(bearerEl?.value).toContain('[REDACTED]')
@@ -560,144 +522,111 @@ describe('Direction 6: Computer-Use Hybrid (UIA + Geometry + SendInput)', () => 
     })
   })
 
-  describe('Bootstrap script invariants & FakePowerShell round-trips', () => {
-    it('enforces single Add-Type, STA Thread.Join(2500), SendInput layout, atomic hotkey, and IsProcessElevated', () => {
-      const script = observation.buildPersistentPowerShellBootstrapScript()
-      expect(script.match(/Add-Type -TypeDefinition/gu)).toHaveLength(1)
-      expect(script).toContain('Add-Type -AssemblyName UIAutomationClient')
-      expect(script).toContain('Add-Type -AssemblyName UIAutomationTypes')
-      expect(script).toContain('AutomationElement.FromHandle')
-      expect(script).not.toContain('RootElement')
-      expect(script).toContain('ApartmentState.STA')
-      expect(script).toContain('thread.Join(2500)')
-      expect(script).toContain('LayoutKind.Explicit')
-      expect(script).toContain('public struct MOUSEINPUT')
-      expect(script).toContain('public struct KEYBDINPUT')
-      expect(script).toContain('public struct HARDWAREINPUT')
-      expect(script).toContain('KEYEVENTF_UNICODE')
-      expect(script).not.toContain('Clipboard')
-      expect(script).toContain('IsProcessElevated')
-      expect(script).toContain('PROCESS_QUERY_LIMITED_INFORMATION')
-      expect(script).toContain('TokenElevation')
-
-      // Password check strictly precedes ValuePattern lookup in C# source.
-      const pwdCheckPos = script.indexOf('cur.IsPassword')
-      const valuePatternPos = script.indexOf('ValuePattern.Pattern')
-      expect(pwdCheckPos).toBeGreaterThan(0)
-      expect(valuePatternPos).toBeGreaterThan(pwdCheckPos)
-
-      // SendHotkey submits one atomic SendInput array of length n * 2.
-      const sendHotkeySlice = script.slice(script.indexOf('public static void SendHotkey'))
-      expect(sendHotkeySlice).toContain('new INPUT[n * 2]')
-      expect(sendHotkeySlice).toContain('SendInput((uint)inputs.Length, inputs, cbSize)')
-
-      if (process.platform === 'win32') {
-        const typeBootstrap = script.split('function Invoke-AvenloWindows')[0] ?? ''
-        const probeCmd = [
-          typeBootstrap,
-          '[Runtime.InteropServices.Marshal]::SizeOf([type][AvenloWin32Capture+INPUT])',
-        ].join('\n')
-        const rawSize = execFileSync(
-          'powershell.exe',
-          ['-NoProfile', '-NonInteractive', '-Command', probeCmd],
-          { encoding: 'utf8', windowsHide: true, timeout: 15_000 },
-        ).trim()
-        expect(Number(rawSize)).toBe(process.arch === 'ia32' ? 28 : 40)
-      }
-    })
-
-    it('round-trips uia, geometry screenshots, double_click, scroll, type_text, and hotkey over PersistentPowerShellHost', async () => {
-      const procs: FakeHybridPowerShell[] = []
-      const host = new observation.PersistentPowerShellHost({
-        spawnProcess: () => {
-          const proc = new FakeHybridPowerShell((req, self) => {
-            const id = String(req.id)
-            if (req.op === 'uia') {
-              self.reply({
-                id,
-                ok: true,
-                stdout: JSON.stringify({
-                  ok: true,
-                  windowTitle: 'Avenlo - VS Code',
-                  processName: 'Code',
-                  pid: 101,
-                  truncated: false,
-                  visitedCount: 12,
-                  elapsedMs: 18,
-                  elements: [
-                    {
-                      id: 'e1',
-                      role: 'button',
-                      name: 'Run',
-                      bounds: { x: 400, y: 80, w: 60, h: 28 },
-                      center: { x: 430, y: 94 },
-                      enabled: true,
-                    },
-                  ],
-                }),
-              })
-              return
-            }
-            if (req.op === 'act') {
-              const act = req.action as Record<string, unknown>
-              self.reply({
-                id,
-                ok: true,
-                receipt: { performed: String(act.kind) },
-              })
-            }
-          })
-          procs.push(proc)
-          return proc
-        },
+  describe('CuaDriver backend round-trips & secret scrubbing invariants', () => {
+    it('scrubs secrets and omits password values when mapping driver UIA trees and executing actions', async () => {
+      const dispatchedCalls: Array<{ readonly method: string; readonly payload: unknown }> = []
+      const backend = observation.createLocalObservationBackend({
+        platform: 'win32',
+        enableControl: true,
+        loadCuaDriver: async () => ({
+          CuaDriver: {
+            create: () => ({
+              isAvailable: () => true,
+              metadata: async () => ({ driverVersion: '0.28.0', contractVersion: '1' }),
+              listToolsJson: async () => '{"tools":[]}',
+              listWindows: async () => ({
+                windows: [
+                  {
+                    windowId: 101n,
+                    pid: 101,
+                    appName: 'Code',
+                    title: 'Avenlo - VS Code',
+                    bounds: { x: 100, y: 50, width: 1200, height: 800 },
+                    isOnScreen: true,
+                  },
+                ],
+              }),
+              getWindowState: async input => ({
+                pid: input.pid,
+                windowId: input.windowId,
+                snapshotId: 'snap-1',
+                windowTitle: 'Avenlo - VS Code',
+                appName: 'Code',
+                elements: [
+                  {
+                    elementIndex: 0n,
+                    role: 'Button',
+                    depth: 1,
+                    elementToken: 'tok-run',
+                    label: 'Run',
+                    frame: { x: 400, y: 80, width: 60, height: 28 },
+                    enabled: true,
+                  },
+                  {
+                    elementIndex: 1n,
+                    role: 'PasswordBox',
+                    depth: 1,
+                    elementToken: 'tok-pwd',
+                    label: 'Password',
+                    value: 'super-secret-value',
+                    frame: { x: 400, y: 120, width: 180, height: 28 },
+                    enabled: true,
+                  },
+                ],
+                screenshotWidth: 600,
+                screenshotHeight: 400,
+                windowBounds: { x: 100, y: 50, width: 1200, height: 800 },
+                images: [{ mimeType: 'image/png', dataBase64: Buffer.from(VALID_PNG_BYTES).toString('base64') }],
+              }),
+              click: async (input) => { dispatchedCalls.push({ method: 'click', payload: input }); return { effect: 0, route: 0 } },
+              drag: async (input) => { dispatchedCalls.push({ method: 'drag', payload: input }); return { text: 'ok', rawJson: '{}', isError: false } },
+              typeText: async (input) => { dispatchedCalls.push({ method: 'typeText', payload: input }); return { text: 'ok', rawJson: '{}', isError: false } },
+              pressKey: async (input) => { dispatchedCalls.push({ method: 'pressKey', payload: input }); return { text: 'ok', rawJson: '{}', isError: false } },
+              hotkey: async (input) => { dispatchedCalls.push({ method: 'hotkey', payload: input }); return { text: 'ok', rawJson: '{}', isError: false } },
+              scroll: async (input) => { dispatchedCalls.push({ method: 'scroll', payload: input }); return { text: 'ok', rawJson: '{}', isError: false } },
+              moveCursor: async (input) => { dispatchedCalls.push({ method: 'moveCursor', payload: input }); return { text: 'ok', rawJson: '{}', isError: false } },
+              callTool: async (name, args) => { dispatchedCalls.push({ method: name, payload: JSON.parse(args) }); return { text: 'ok', rawJson: '{}', isError: false } },
+              shutdown: async () => {},
+            }),
+          },
+          ActionTarget: {
+            Window: class { constructor(readonly inner: { readonly pid: number; readonly windowId: bigint }) {} },
+            Desktop: class { constructor(readonly inner: { readonly displayId: string }) {} },
+          },
+          ClickPosition: {
+            Element: class { constructor(readonly inner: { readonly elementToken: string }) {} },
+            Coordinates: class { constructor(readonly inner: { readonly x: number; readonly y: number }) {} },
+          },
+          InputDeliveryMode: { Background: 0, Foreground: 1 },
+        }),
       })
 
       const sig = new AbortController().signal
-      const uiaRes = await host.execute(
-        {
-          op: 'uia',
-          targetPid: 101,
-          scope: { kind: 'primary', label: 'screen' },
-          window: { title: 'Avenlo - VS Code', processName: 'Code' },
-        },
-        5000,
+      const inspected = await backend.inspectScreen(
+        { target: 'Code', includeUiTree: true, includeScreenshot: true },
         sig,
       )
-      const parsedTree = observation.parsePowerShellUiTreeJson(uiaRes.stdout ?? '')
-      expect(parsedTree.elements).toHaveLength(1)
-      expect(parsedTree.elements[0]?.center).toEqual({ x: 430, y: 94 })
+      expect(inspected.uiTree?.elements).toHaveLength(2)
+      expect(inspected.uiTree?.elements[0]?.center).toEqual({ x: 430, y: 94 })
+      expect(inspected.uiTree?.elements[1]?.isPassword).toBe(true)
+      expect(inspected.uiTree?.elements[1]?.value).toBeUndefined()
+      expect(inspected.captureGeometry).toMatchObject({
+        captureLeft: 100,
+        captureTop: 50,
+        cropWidth: 1200,
+        cropHeight: 800,
+        outputWidth: 600,
+        outputHeight: 400,
+      })
 
-      await host.execute(
-        { op: 'act', action: { kind: 'double_click', target: 'Code', x: 430, y: 94, button: 'left' } },
-        5000,
-        sig,
-      )
-      await host.execute(
-        { op: 'act', action: { kind: 'scroll', target: 'Code', x: 430, y: 200, deltaY: -3 } },
-        5000,
-        sig,
-      )
-      await host.execute(
-        { op: 'act', action: { kind: 'type_text', target: 'Code', text: '测试😀\t\r\n' } },
-        5000,
-        sig,
-      )
-      await host.execute(
-        { op: 'act', action: { kind: 'hotkey', target: 'Code', keys: ['Ctrl', 'Shift', 'P'] } },
-        5000,
-        sig,
-      )
+      await backend.performAction!({ kind: 'double_click', target: 'Code', x: 430, y: 94, button: 'left' }, sig)
+      await backend.performAction!({ kind: 'scroll', target: 'Code', x: 430, y: 200, deltaY: -3 }, sig)
+      await backend.performAction!({ kind: 'type_text', target: 'Code', text: '测试😀\t\r\n' }, sig)
+      await backend.performAction!({ kind: 'hotkey', target: 'Code', keys: ['Ctrl', 'Shift', 'P'] }, sig)
 
-      const firstProc = procs[0]
-      expect(firstProc).toBeDefined()
-      expect(firstProc?.received).toHaveLength(5)
-      const hotkeyWire = firstProc?.received[4]?.action as { readonly hotkeyVks?: unknown } | undefined
-      expect(hotkeyWire?.hotkeyVks).toEqual([
-        { vk: 0x11, extended: false },
-        { vk: 0x10, extended: false },
-        { vk: 0x50, extended: false },
-      ])
-      host.dispose()
+      expect(dispatchedCalls.map(c => c.method)).toEqual(['double_click', 'scroll', 'typeText', 'hotkey'])
+      expect(dispatchedCalls[3]?.payload).toMatchObject({ keys: ['Ctrl', 'Shift', 'P'] })
+      backend.dispose?.()
     })
   })
 
@@ -987,6 +916,22 @@ describe('Direction 6: Computer-Use Hybrid (UIA + Geometry + SendInput)', () => 
         await expect(
           actDef.execute({ action: 'hotkey', keys: ['Ctrl', 'S'] }, readOnlyRunCtx),
         ).rejects.toMatchObject({ code: 'CONTROL_DENIED' })
+
+        // Verify all remaining mutating observation tools also enforce Plan Mode CONTROL_DENIED.
+        for (const [toolName, toolArgs] of [
+          ['avenlo_browser_act', { tool_name: 'browser_click', args: { selector: '#ok' } }],
+          ['avenlo_observe_save_skill', { id: 'hyb-sk', name: 'sk', description: 'd', steps: [{ stepIndex: 0, action: 'wait', riskTier: 'R0' }] }],
+          ['avenlo_observe_replay_skill', { skill_id: 'hyb-sk' }],
+          ['avenlo_observe_l1', { connector: 'wincom', operation: 'write_range', params: { app: 'excel', range: 'A1', values: [[1]] } }],
+        ] as const) {
+          const mutDef = h.agent.ctx.tools.get(toolName, h.agent)
+          expect(mutDef?.planAccess).toBeUndefined()
+          if (mutDef !== undefined) {
+            await expect(
+              mutDef.execute(toolArgs, { ...readOnlyRunCtx, name: toolName, arguments: toolArgs }),
+            ).rejects.toMatchObject({ code: 'CONTROL_DENIED' })
+          }
+        }
       } finally {
         h.agent.ctx.tools.isReadOnly = origIsReadOnly
       }

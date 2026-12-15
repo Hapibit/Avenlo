@@ -194,6 +194,53 @@ export function inspectWindowsPathPrefix(rawPath: string): WindowsPathInspection
   return { normalizedPath, isUnsafeDevice, isUnc, hasNtfsAds }
 }
 
+type LstatResult = NonNullable<ReturnType<typeof lstatSync>>
+
+interface PracticeFsProbeCache {
+  readonly lstatCache: Map<string, { readonly ok: true; readonly stat: LstatResult } | { readonly ok: false; readonly error: unknown }>
+  readonly realpathCache: Map<string, { readonly ok: true; readonly path: string } | { readonly ok: false; readonly error: unknown }>
+  readonly realPathStateCache: Map<string, { readonly currentPath: string; readonly missingDepth: number; readonly loopOrError?: boolean }>
+}
+
+let activeFsProbeCache: PracticeFsProbeCache | undefined
+
+/**
+ * Run a synchronous guard check with a scoped FS stat/realpath cache that is discarded on exit.
+ * @param fn - Synchronous guard callback executed within the scoped probe cache.
+ * @returns Value returned by `fn`.
+ */
+export function withPracticeFsProbeCache<T>(fn: () => T): T {
+  if (activeFsProbeCache !== undefined) return fn()
+  activeFsProbeCache = {
+    lstatCache: new Map(),
+    realpathCache: new Map(),
+    realPathStateCache: new Map(),
+  }
+  try {
+    return fn()
+  } finally {
+    activeFsProbeCache = undefined
+  }
+}
+
+function cachedLstatSync(targetPath: string): LstatResult {
+  const cache = activeFsProbeCache
+  if (cache === undefined) return lstatSync(targetPath)
+  const existing = cache.lstatCache.get(targetPath)
+  if (existing !== undefined) {
+    if (existing.ok) return existing.stat
+    throw existing.error
+  }
+  try {
+    const stat = lstatSync(targetPath)
+    cache.lstatCache.set(targetPath, { ok: true, stat })
+    return stat
+  } catch (error) {
+    cache.lstatCache.set(targetPath, { ok: false, error })
+    throw error
+  }
+}
+
 /**
  * Resolve the canonical host path, using `realpathSync.native` on Windows to expand
  * 8.3 short filenames, actual case, and NTFS stream/extended prefixes consistently.
@@ -201,11 +248,26 @@ export function inspectWindowsPathPrefix(rawPath: string): WindowsPathInspection
  * @returns Canonical path with safe `\\?\` / `\\?\UNC\` extended prefixes stripped.
  */
 export function canonicalRealpathSync(targetPath: string): string {
-  const resolved = process.platform === 'win32' && typeof realpathSync.native === 'function'
-    ? realpathSync.native(targetPath)
-    : realpathSync(targetPath)
-  const inspected = inspectWindowsPathPrefix(resolved)
-  return inspected.isUnsafeDevice ? resolved : inspected.normalizedPath
+  const cache = activeFsProbeCache
+  if (cache !== undefined) {
+    const existing = cache.realpathCache.get(targetPath)
+    if (existing !== undefined) {
+      if (existing.ok) return existing.path
+      throw existing.error
+    }
+  }
+  try {
+    const resolved = process.platform === 'win32' && typeof realpathSync.native === 'function'
+      ? realpathSync.native(targetPath)
+      : realpathSync(targetPath)
+    const inspected = inspectWindowsPathPrefix(resolved)
+    const out = inspected.isUnsafeDevice ? resolved : inspected.normalizedPath
+    cache?.realpathCache.set(targetPath, { ok: true, path: out })
+    return out
+  } catch (error) {
+    cache?.realpathCache.set(targetPath, { ok: false, error })
+    throw error
+  }
 }
 
 /**
@@ -521,9 +583,9 @@ function walkSegmentsFromState(
     }
 
     const nextPath = join(currentPath, seg)
-    let stat: ReturnType<typeof lstatSync>
+    let stat: LstatResult
     try {
-      stat = lstatSync(nextPath)
+      stat = cachedLstatSync(nextPath)
     } catch (error: unknown) {
       const code = errnoCode(error)
       if (code === 'ENOENT' || code === 'ENOTDIR') {
@@ -696,12 +758,14 @@ function resolveRealPathState(targetPath: string): {
   readonly loopOrError?: boolean
 } {
   const resolvedTarget = resolve(targetPath)
+  const cached = activeFsProbeCache?.realPathStateCache.get(resolvedTarget)
+  if (cached !== undefined) return cached
   const { anchor, segments } = splitAnchorAndSegments(resolvedTarget, resolvedTarget)
   let currentPath = anchor
   let missingDepth = 0
 
   try {
-    const anchorStat = lstatSync(anchor)
+    const anchorStat = cachedLstatSync(anchor)
     if (!anchorStat.isSymbolicLink()) {
       currentPath = canonicalRealpathSync(anchor)
     }
@@ -710,7 +774,9 @@ function resolveRealPathState(targetPath: string): {
     if (code === 'ENOENT' || code === 'ENOTDIR') {
       missingDepth = Number.MAX_SAFE_INTEGER
     } else {
-      return { currentPath: resolvedTarget, missingDepth: 0, loopOrError: true }
+      const out = { currentPath: resolvedTarget, missingDepth: 0, loopOrError: true }
+      activeFsProbeCache?.realPathStateCache.set(resolvedTarget, out)
+      return out
     }
   }
 
@@ -721,11 +787,13 @@ function resolveRealPathState(targetPath: string): {
     new Set(),
     0,
   )
-  return {
+  const out = {
     currentPath: walked.currentPath,
     missingDepth: walked.missingDepth,
     ...(walked.loopOrError === true ? { loopOrError: true } : {}),
   }
+  activeFsProbeCache?.realPathStateCache.set(resolvedTarget, out)
+  return out
 }
 
 function resolveEffectiveBaseWalkSync(
@@ -1145,6 +1213,22 @@ export function evaluatePathProtection(
   allowGlobs: readonly string[],
   callerCwd?: string,
 ): PathProtectionVerdict {
+  return withPracticeFsProbeCache(() => evaluatePathProtectionUncached(
+    rawPath,
+    workspaceRoot,
+    protectedGlobs,
+    allowGlobs,
+    callerCwd,
+  ))
+}
+
+function evaluatePathProtectionUncached(
+  rawPath: string,
+  workspaceRoot: string,
+  protectedGlobs: readonly string[],
+  allowGlobs: readonly string[],
+  callerCwd?: string,
+): PathProtectionVerdict {
   const rawInspection = inspectWindowsPathPrefix(rawPath)
   if (rawInspection.isUnsafeDevice) {
     return {
@@ -1188,7 +1272,7 @@ export function evaluatePathProtection(
   let rootExists = false
   let rootBroken = false
   try {
-    lstatSync(baseRoot)
+    cachedLstatSync(baseRoot)
     rootExists = true
   } catch (error: unknown) {
     const code = errnoCode(error)
@@ -1606,11 +1690,22 @@ export function isTestFilePath(filePath: string): boolean {
   return false
 }
 
+const GLOBAL_PATTERN_CACHE = new WeakMap<readonly RegExp[], readonly RegExp[]>()
+
+function toGlobalPatterns(patterns: readonly RegExp[]): readonly RegExp[] {
+  const cached = GLOBAL_PATTERN_CACHE.get(patterns)
+  if (cached !== undefined) return cached
+  const compiled = patterns.map((pattern) => {
+    const flags = pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`
+    return new RegExp(pattern.source, flags)
+  })
+  GLOBAL_PATTERN_CACHE.set(patterns, compiled)
+  return compiled
+}
+
 function countPatternMatches(text: string, patterns: readonly RegExp[]): number {
   let total = 0
-  for (const pattern of patterns) {
-    const flags = pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`
-    const global = new RegExp(pattern.source, flags)
+  for (const global of toGlobalPatterns(patterns)) {
     const matches = text.match(global)
     if (matches !== null) total += matches.length
   }

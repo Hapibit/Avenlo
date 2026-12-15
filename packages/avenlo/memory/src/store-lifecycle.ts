@@ -173,7 +173,7 @@ export function trustRankOf(record: Pick<MemoryProposal, 'trustTier' | 'source'>
  * @param document - 待规范化的记忆文档。
  * @returns 记录已替换为 `contentRevision` 的文档视图对象。
  */
-export function stripUsage(document: MemoryDocument): Omit<MemoryDocument, 'records'> & {
+function stripUsage(document: MemoryDocument): Omit<MemoryDocument, 'records'> & {
   readonly records: ReturnType<typeof contentRevision>[]
 } {
   return {
@@ -453,26 +453,38 @@ export function applyUndoInDocument(params: {
   readonly overlap?: ((first: MemoryScope, second: MemoryScope) => boolean) | undefined
 }): MemoryRecord[] {
   const { document, id, resolvedView: view, owner = false, source, overlap } = params
+  const undoneSet = new Set(document.evolutions.flatMap(row => (row.undoOf === undefined ? [] : [row.undoOf])))
   const entry = document.evolutions.find(item => item.id === id)
-  if (entry === undefined || document.evolutions.some(row => row.undoOf === id)) throw new Error('memory: evolution 不存在或已撤销。')
+  if (entry === undefined || undoneSet.has(id)) throw new Error('memory: evolution 不存在或已撤销。')
   if (entry.kind === 'undo') throw new Error('memory: 请更正当前条目，不循环撤销撤销。')
-  const targets = entry.newIds.length > 0 ? entry.newIds.map(newId => document.records.find(row => row.id === newId)) : [entry.before[0]]
+  const recordById = new Map<MemoryId, MemoryRecord>(document.records.map(row => [row.id, row]))
+  const newIdSet = new Set(entry.newIds)
+  const targets = entry.newIds.length > 0 ? entry.newIds.map(newId => recordById.get(newId)) : [entry.before[0]]
   if (!targets.every(row => row !== undefined && (owner || inScope(row.scope, view)))) throw new Error('memory: 撤销目标当前不可见。')
-  for (const guard of entry.guards) {
-    const current = document.records.find(row => row.id === guard.id)
-    if (current === undefined || !isDeepStrictEqual(contentRevision(current), contentRevision(guard))) throw new Error('memory: 原条目已变化，不能撤销。')
-    if (document.records.some(row => row.factId === guard.factId && row.status === 'active' && !entry.newIds.includes(row.id))) throw new Error('memory: 事实已变化，不能撤销。')
+  const activeFactIds = new Map<MemoryId, MemoryRecord[]>()
+  for (const row of document.records) {
+    if (row.status === 'active') {
+      const list = activeFactIds.get(row.factId)
+      if (list === undefined) activeFactIds.set(row.factId, [row])
+      else list.push(row)
+    }
   }
+  for (const guard of entry.guards) {
+    const current = recordById.get(guard.id)
+    if (current === undefined || !isDeepStrictEqual(contentRevision(current), contentRevision(guard))) throw new Error('memory: 原条目已变化，不能撤销。')
+    if ((activeFactIds.get(guard.factId) ?? []).some(row => !newIdSet.has(row.id))) throw new Error('memory: 事实已变化，不能撤销。')
+  }
+  const guardById = new Map(entry.guards.map(row => [row.id, row]))
   const active = memoryValidity(document)
   if (entry.before.some((old) => {
-    const clearsExpiry = entry.kind === 'expire' && entry.guards.find(row => row.id === old.id)?.status === 'expired'
+    const clearsExpiry = entry.kind === 'expire' && guardById.get(old.id)?.status === 'expired'
     if (!clearsExpiry && old.expiresAt !== undefined && Date.parse(old.expiresAt) <= Date.now()) return false
     return document.records.some(row =>
-      !entry.newIds.includes(row.id) && active(row.id) && conflictsWith(row, old, old.scope, view, overlap))
+      !newIdSet.has(row.id) && active(row.id) && conflictsWith(row, old, old.scope, view, overlap))
   })) throw new Error('memory: 当前已有冲突的同类事实，不能撤销；请更正当前条目。')
   const current = entry.newIds.map((newId) => {
-    const row = document.records.find(candidate => candidate.id === newId)
-    if (row === undefined || !memoryValidity(document)(newId) || !(owner || inScope(row.scope, view))) throw new Error('memory: 演化结果已变化，不能撤销。')
+    const row = recordById.get(newId)
+    if (row === undefined || !active(newId) || !(owner || inScope(row.scope, view))) throw new Error('memory: 演化结果已变化，不能撤销。')
     return row
   })
   const beforeUndo = structuredClone(current)
@@ -495,7 +507,7 @@ export function applyUndoInDocument(params: {
       replaces: current[0]?.id ?? old.id,
       historyFrom: [old.id],
       ...(source === undefined ? {} : { source }),
-      ...(entry.kind === 'expire' && entry.guards.find(guardRow => guardRow.id === old.id)?.status === 'expired'
+      ...(entry.kind === 'expire' && guardById.get(old.id)?.status === 'expired'
         ? {} : old.expiresAt === undefined ? {} : { expiresAt: old.expiresAt }),
       ...(old.derivedFrom === undefined ? {} : { derivedFrom: old.derivedFrom.map(parent => ids.get(parent) ?? parent) }),
     }
@@ -584,7 +596,7 @@ export function applyRevertWriteInDocument(params: {
  * @param params - 基准文档、管理命令、计划标识、时间戳、重叠关系检查及统计回调。
  * @returns 预览后的目标文档、前后差异记录、是否需确认标记及成员关系重验回调。
  */
-export function prepareOwnerCommandInDocument(params: {
+function prepareOwnerCommandInDocument(params: {
   readonly expected: MemoryDocument
   readonly command: MemoryOwnerCommand
   readonly planId: string
@@ -736,7 +748,11 @@ export function prepareOwnerCommandInDocument(params: {
     requiresConfirmation = true
   } else if (command.kind === 'undo') {
     const restored = applyUndoInDocument({ document: next, id: command.id, owner: true, source, overlap })
-    before.push(...structuredClone(expected.records.filter(r => !next.records.some(n => n.id === r.id && isDeepStrictEqual(n, r)))))
+    const nextById = new Map(next.records.map(n => [n.id, n]))
+    before.push(...structuredClone(expected.records.filter((r) => {
+      const n = nextById.get(r.id)
+      return n === undefined || !isDeepStrictEqual(n, r)
+    })))
     after = structuredClone(restored)
     result = { restored }
     requiresConfirmation = true
@@ -757,9 +773,17 @@ export function prepareOwnerCommandInDocument(params: {
     const written = result.write.record ?? result.write.draft
     after = written === undefined ? [] : structuredClone([written])
   }
-  const changed = expected.records.filter(r => !next.records.some(n => n.id === r.id && isDeepStrictEqual(n, r)))
+  const finalNextById = new Map(next.records.map(n => [n.id, n]))
+  const changed = expected.records.filter((r) => {
+    const n = finalNextById.get(r.id)
+    return n === undefined || !isDeepStrictEqual(n, r)
+  })
+  const beforeSeenIds = new Set(before.map(old => old.id))
   for (const row of changed) {
-    if (!before.some(old => old.id === row.id)) before.push(structuredClone(row))
+    if (!beforeSeenIds.has(row.id)) {
+      beforeSeenIds.add(row.id)
+      before.push(structuredClone(row))
+    }
   }
   return { next, result, before, after, requiresConfirmation, validateRelations }
 }
@@ -1116,8 +1140,9 @@ export function applyStudyReviewInDocument(params: {
   readonly id: MemoryId
   readonly rating: 1 | 2 | 3 | 4
   readonly resolvedView?: MemoryView | undefined
+  readonly nowIso?: string | undefined
 }): { readonly record: MemoryRecord; readonly promotedToMastered: boolean } {
-  const { document, id, rating, resolvedView } = params
+  const { document, id, rating, resolvedView, nowIso: providedNowIso } = params
   const row = document.records.find(candidate => candidate.id === id && candidate.status === 'active')
   if (row === undefined || (resolvedView !== undefined && !inScope(row.scope, resolvedView))) {
     throw new Error('memory: 学习条目不存在或不可见。')
@@ -1125,7 +1150,7 @@ export function applyStudyReviewInDocument(params: {
   if (effectiveRecordDomain(row) !== 'study') {
     throw new Error('memory: 仅学习域条目支持 FSRS 复测推进。')
   }
-  const nowIso = new Date().toISOString()
+  const nowIso = providedNowIso ?? new Date().toISOString()
   const { fsrs, promotedToMastered } = advanceFsrsState(row.fsrs, rating, nowIso)
   row.fsrs = fsrs
   row.lastUsedAt = nowIso
@@ -1389,7 +1414,13 @@ export class MemoryReviewRegistry {
   private readonly reviewViews = new WeakMap<MemoryReview, MemoryView>()
   private readonly reviewClosureHashes = new WeakMap<MemoryReview, ReadonlyMap<MemoryId, string>>()
 
-  /** Capture and register a frozen snapshot of pending drafts visible in `resolvedView`. */
+  /**
+   * Capture and register a frozen snapshot of pending drafts visible in `resolvedView`.
+   * @param memories - Current memory document snapshot containing pending drafts and records.
+   * @param input - Single draft ID or list of draft IDs to review.
+   * @param resolvedView - Optional active session/workspace view used for visibility checks.
+   * @returns Newly minted frozen review handle bound to its closure hashes.
+   */
   createReview(memories: MemoryDocument, input: MemoryId | readonly MemoryId[], resolvedView?: MemoryView): MemoryReview {
     const ids = uniqueIds(input)
     const drafts = ids.map((id) => {
@@ -1417,7 +1448,12 @@ export class MemoryReviewRegistry {
     return review
   }
 
-  /** Validate `review` and `decision` before entering the write lock. */
+  /**
+   * Validate `review` and `decision` before entering the write lock.
+   * @param review - Frozen review handle returned by `createReview`.
+   * @param decision - Caller's approve/reject draft ID partitioning decision.
+   * @returns Expected draft snapshots and combined decided draft ID list.
+   */
   validateDecision(review: MemoryReview, decision: MemoryDecision): {
     readonly expected: readonly MemoryDraft[]
     readonly chosen: readonly MemoryId[]
@@ -1434,7 +1470,11 @@ export class MemoryReviewRegistry {
     return { expected, chosen }
   }
 
-  /** Apply an approved/rejected review decision onto `document` inside a locked mutation. */
+  /**
+   * Apply an approved/rejected review decision onto `document` inside a locked mutation.
+   * @param params - Target document, review handle, decision payload, pre-validated snapshot, and view resolver.
+   * @returns Normalized decision record, replacement flag, and replaced memory IDs.
+   */
   applyDecisionInDocument(params: {
     readonly document: MemoryDocument
     readonly review: MemoryReview
@@ -1491,7 +1531,10 @@ export class MemoryReviewRegistry {
     }
   }
 
-  /** Mark `review` consumed after commit completes. */
+  /**
+   * Mark `review` consumed after commit completes.
+   * @param review - Review handle whose cached snapshot state should be released.
+   */
   consume(review: MemoryReview): void {
     this.reviews.delete(review)
     this.reviewViews.delete(review)
@@ -1499,7 +1542,15 @@ export class MemoryReviewRegistry {
   }
 }
 
-/** Filter recent notes removing any entry referencing, sourced from, or copying `forgotten` records. */
+/**
+ * Filter recent notes removing any entry referencing, sourced from, or copying `forgotten` records.
+ * @param notes - Existing recent notes in store state.
+ * @param affected - Set of memory IDs forgotten or invalidated in the current operation.
+ * @param forgotten - Forgotten memory record snapshots used for source/text matching.
+ * @param memories - Current memory document passed to the note bounding helper.
+ * @param boundNotes - Store helper enforcing recent-note count and byte bounds.
+ * @returns Filtered and bounded recent-note list.
+ */
 export function filterRecentNotesForForgotten(
   notes: readonly RecentNote[],
   affected: ReadonlySet<MemoryId>,
@@ -1516,7 +1567,11 @@ export function filterRecentNotesForForgotten(
   )
 }
 
-/** Apply visibility checks, expected-snapshot checks, and forget/invalidation mutations onto `document`. */
+/**
+ * Apply visibility checks, expected-snapshot checks, and forget/invalidation mutations onto `document`.
+ * @param params - Mutable document, recent notes, target IDs, optional CAS snapshot, view filter, and note-bounding helper.
+ * @returns Affected memory IDs, forgotten record snapshots, and updated recent notes.
+ */
 export function applyForgetInDocument(params: {
   readonly document: MemoryDocument
   readonly recentNotes: readonly RecentNote[]
@@ -1530,16 +1585,17 @@ export function applyForgetInDocument(params: {
   readonly nextRecentNotes: RecentNote[]
 } {
   const { document, recentNotes, ids, expected, resolvedView, boundNotes } = params
+  const recordById = new Map(document.records.map(row => [row.id, row]))
   if (resolvedView !== undefined) {
     if (ids.some((id) => {
-      const row = document.records.find(item => item.id === id)
+      const row = recordById.get(id)
       return row === undefined || !inScope(row.scope, resolvedView)
     })) {
       throw new Error('memory: 忘记目标已不在当前可见范围。')
     }
   }
   if (expected !== undefined && expected.some((record) => {
-    const row = document.records.find(candidate => candidate.id === record.id)
+    const row = recordById.get(record.id)
     return row === undefined || !isDeepStrictEqual(contentRevision(row), contentRevision(record))
   })) {
     throw new Error('memory: 条目已变化，请重新确认忘记范围。')
@@ -1629,7 +1685,10 @@ export class OwnerPlanRegistry {
     return structuredClone({ id, requiresConfirmation, summary: command.kind, before, after, command })
   }
 
-  /** Discard a pending plan and detach its abort listener. */
+  /**
+   * Discard a pending plan and detach its abort listener.
+   * @param id - Pending owner plan identifier.
+   */
   cancel(id: string): void {
     const plan = this.plans.get(id)
     if (plan) {
@@ -1638,7 +1697,12 @@ export class OwnerPlanRegistry {
     }
   }
 
-  /** Look up and pre-validate a pending plan, returning combined signal and commit guards. */
+  /**
+   * Look up and pre-validate a pending plan, returning combined signal and commit guards.
+   * @param id - Pending owner plan identifier.
+   * @param signal - Caller abort signal combined with the plan's internal signal.
+   * @returns Plan metadata, combined abort signal, consumption callback, and CAS document check callback.
+   */
   beginCommit(id: string, signal: AbortSignal): {
     readonly plan: PendingOwnerPlan
     readonly combinedSignal: AbortSignal
@@ -1684,7 +1748,11 @@ export class OwnerPlanRegistry {
   }
 }
 
-/** Execute preview-confirmed local markdown card edit diffs with >50% bulk-delete fuse and secret refusal. */
+/**
+ * Execute preview-confirmed local markdown card edit diffs with >50% bulk-delete fuse and secret refusal.
+ * @param params - Current memory document, scanned edit diffs, and store forget/update callbacks.
+ * @returns Counts of updated, deleted, and skipped local card edits.
+ */
 export async function executeLocalCardEdits(params: {
   readonly memories: MemoryDocument
   readonly diffs: readonly MemoryCardEditDiff[]
@@ -1733,7 +1801,11 @@ export async function executeLocalCardEdits(params: {
   return { updated, deleted, skipped }
 }
 
-/** Execute a deterministic {@link SubagentSettlementPlan} with conflict fallback and poison-pill isolation. */
+/**
+ * Execute a deterministic {@link SubagentSettlementPlan} with conflict fallback and poison-pill isolation.
+ * @param params - Precomputed settlement plan, optional abort signal, and draft/commit/status callbacks.
+ * @returns Lists of direct-committed records, fallback staged drafts, and count of abstained proposals.
+ */
 export async function executeSubagentSettlementPlan(params: {
   readonly plan: SubagentSettlementPlan
   readonly signal?: AbortSignal

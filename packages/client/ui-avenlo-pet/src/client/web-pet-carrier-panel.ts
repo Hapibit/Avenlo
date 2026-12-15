@@ -1,4 +1,5 @@
 /** Dock quick menu, call control bar, chat input bar, and notice handlers for the Web pet carrier. */
+import { isImeComposing } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PetDesktopEvent, PetFeedingTreat } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import type { PetActionMeta } from '@deepseek-ai/dsh-avenlo-pet/types'
 import { selectFeedingActionsForTreat } from './schedule.ts'
@@ -550,7 +551,7 @@ export function createPetPanelController(host: WebPetPanelHost): WebPetPanelCont
     composing = false
   })
   chatInput.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && (composing || event.isComposing || Reflect.get(event, 'keyCode') === 229)) {
+    if (event.key === 'Enter' && (composing || isImeComposing(event))) {
       event.preventDefault()
     }
   })
@@ -562,7 +563,7 @@ export function createPetPanelController(host: WebPetPanelHost): WebPetPanelCont
   })
 
   chatBar.addEventListener('keydown', (event) => {
-    if (composing || event.isComposing || event.key === 'Process' || Reflect.get(event, 'keyCode') === 229) return
+    if (composing || isImeComposing(event) || event.key === 'Process') return
     if (event.key === 'Escape') {
       event.preventDefault()
       event.stopPropagation()

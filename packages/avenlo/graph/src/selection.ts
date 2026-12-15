@@ -16,7 +16,7 @@ export const GRAPH_SELECTION_DOMAIN = 'avenlo-graph-selection'
 /** 单会话选区上限；远低于 plugin-state 的 16 KiB 上限，避免把整张图塞进上下文。 */
 export const GRAPH_SELECTION_MAX_BYTES = 12 * 1024
 /** 单会话待消费的写盘通知队列容量上限，超出时丢弃最老条目并记录计数。 */
-export const MAX_WRITE_QUEUE = 32
+const MAX_WRITE_QUEUE = 32
 const MAX_ITEMS = 200
 const MAX_TEXT = 200
 const MAX_DESCRIPTION = 240
@@ -217,13 +217,13 @@ function normalizeWriteEvent(event: GraphFileWriteEvent): GraphFileWriteEvent {
 export class GraphSelectionRegistry {
   private readonly handles = new Map<string, DomainHandle>()
   private readonly revisions = new Map<string, number>()
-  private readonly observers = new Set<() => void>()
+  private readonly observersBySession = new Map<string, Set<() => void>>()
   private readonly writeQueues = new Map<string, QueuedWriteEntry[]>()
   private readonly writeSeqs = new Map<string, number>()
   private readonly writeStreams = new Map<string, string>()
   private readonly writeDroppedCounts = new Map<string, number>()
   private readonly writeRevisions = new Map<string, number>()
-  private readonly writeObservers = new Set<() => void>()
+  private readonly writeObserversBySession = new Map<string, Set<() => void>>()
 
   /** @param pluginState - 官方状态平面；域所有权跟随打开它的 Host fiber。 */
   constructor(private readonly pluginState: PluginStateApi) {}
@@ -257,6 +257,8 @@ export class GraphSelectionRegistry {
     this.writeDroppedCounts.delete(sessionId)
     if (handle === undefined) {
       this.bumpWrite(sessionId)
+      this.revisions.delete(sessionId)
+      this.writeRevisions.delete(sessionId)
       return
     }
     try { handle.clear() } catch (error: unknown) {
@@ -266,6 +268,8 @@ export class GraphSelectionRegistry {
       this.handles.delete(sessionId)
       this.bump(sessionId)
       this.bumpWrite(sessionId)
+      this.revisions.delete(sessionId)
+      this.writeRevisions.delete(sessionId)
     }
   }
 
@@ -424,25 +428,43 @@ export class GraphSelectionRegistry {
 
   private bump(sessionId: string): void {
     this.revisions.set(sessionId, (this.revisions.get(sessionId) ?? 0) + 1)
-    for (const notify of this.observers) notify()
+    const observers = this.observersBySession.get(sessionId)
+    if (observers !== undefined) {
+      for (const notify of [...observers]) notify()
+    }
   }
 
   private bumpWrite(sessionId: string): void {
     this.writeRevisions.set(sessionId, (this.writeRevisions.get(sessionId) ?? 0) + 1)
-    for (const notify of this.writeObservers) notify()
+    const observers = this.writeObserversBySession.get(sessionId)
+    if (observers !== undefined) {
+      for (const notify of [...observers]) notify()
+    }
   }
 
   private wait(sessionId: string, version: number, signal: AbortSignal): Promise<void> {
     signal.throwIfAborted()
     if (version !== (this.revisions.get(sessionId) ?? 0)) return Promise.resolve()
     return new Promise((resolve, reject) => {
-      const cleanup = (): void => { this.observers.delete(changed); signal.removeEventListener('abort', aborted) }
+      const cleanup = (): void => {
+        const bucket = this.observersBySession.get(sessionId)
+        if (bucket !== undefined) {
+          bucket.delete(changed)
+          if (bucket.size === 0) this.observersBySession.delete(sessionId)
+        }
+        signal.removeEventListener('abort', aborted)
+      }
       const changed = (): void => { cleanup(); resolve() }
       const aborted = (): void => {
         cleanup()
         reject(signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError'))
       }
-      this.observers.add(changed)
+      let bucket = this.observersBySession.get(sessionId)
+      if (bucket === undefined) {
+        bucket = new Set()
+        this.observersBySession.set(sessionId, bucket)
+      }
+      bucket.add(changed)
       signal.addEventListener('abort', aborted, { once: true })
     })
   }
@@ -451,13 +473,25 @@ export class GraphSelectionRegistry {
     signal.throwIfAborted()
     if (version !== (this.writeRevisions.get(sessionId) ?? 0)) return Promise.resolve()
     return new Promise((resolve, reject) => {
-      const cleanup = (): void => { this.writeObservers.delete(changed); signal.removeEventListener('abort', aborted) }
+      const cleanup = (): void => {
+        const bucket = this.writeObserversBySession.get(sessionId)
+        if (bucket !== undefined) {
+          bucket.delete(changed)
+          if (bucket.size === 0) this.writeObserversBySession.delete(sessionId)
+        }
+        signal.removeEventListener('abort', aborted)
+      }
       const changed = (): void => { cleanup(); resolve() }
       const aborted = (): void => {
         cleanup()
         reject(signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError'))
       }
-      this.writeObservers.add(changed)
+      let bucket = this.writeObserversBySession.get(sessionId)
+      if (bucket === undefined) {
+        bucket = new Set()
+        this.writeObserversBySession.set(sessionId, bucket)
+      }
+      bucket.add(changed)
       signal.addEventListener('abort', aborted, { once: true })
     })
   }

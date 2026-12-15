@@ -18,9 +18,12 @@ import { publicToolName, syncTools, type ToolBridgeOptions } from '../../../mcp/
 import * as explainPlugin from '../src/index.ts'
 import AvenloToolDeferralService, {
   AVENLO_TOOLS_SEARCH_NAME,
+  clearToolSearchIndexCache,
   DEFAULT_EAGER_AVENLO_TOOLS,
   DEFAULT_EAGER_INHERITED_TOOLS,
+  DEFAULT_PREWARM_TTL_TURNS,
   DEFERRED_TOOL_CATEGORIES,
+  getToolSearchIndexCacheStats,
   SHELL_FALLBACK_TOOLS,
   detectPlainLanguageToolPrewarm,
   measureToolDeferralSavings,
@@ -1621,6 +1624,383 @@ describe('AvenloToolDeferralService', () => {
       expect(ctxNative.tools.schemas(withUpdateAgent).map(s => s.name)).toContain('avenlo_memory_remember')
     } finally {
       await ctxNative.fiber.dispose()
+    }
+  })
+
+  it('pre-warms intent-tiered desktop/office/browser/skill tools on plain-language prompts with zero Turn-1 tax on coding/chat', async () => {
+    const expectedDesktop6 = [
+      'avenlo_observe_windows',
+      'avenlo_observe_screen',
+      'avenlo_observe_act',
+      'avenlo_observe_replay_skill',
+      'avenlo_observe_ptc',
+      'avenlo_observe_list_skills',
+    ]
+    for (const phrase of [
+      '看下屏幕现在显示什么',
+      '帮我截屏看一下报错',
+      '当前桌面有哪些窗口',
+      '点一下确定按钮',
+      '帮我点击右上角关闭',
+      '帮我操作一下微信',
+      '帮我打开记事本',
+      '打开记事本软件',
+      'check the screen and click the save button',
+      'list open windows on desktop',
+    ]) {
+      expect(detectPlainLanguageToolPrewarm(phrase)).toEqual(expectedDesktop6)
+    }
+
+    expect(detectPlainLanguageToolPrewarm('帮我编辑 Excel 工作簿里的单元格')).toEqual([
+      'avenlo_observe_l1',
+      'avenlo_observe_windows',
+    ])
+    expect(detectPlainLanguageToolPrewarm('用 Chrome 浏览器打开网页填写表单')).toEqual([
+      'avenlo_browser_act',
+      'avenlo_observe_ptc',
+    ])
+    expect(detectPlainLanguageToolPrewarm('再跑一遍上次录制的宏')).toEqual([
+      'avenlo_observe_replay_skill',
+      'avenlo_observe_list_skills',
+    ])
+
+    for (const nonDesktop of [
+      '帮我修改 src/utils.ts 里的 clamp 函数',
+      'explain how TypeScript mapped types work',
+      '早安，今天心情不错',
+    ]) {
+      expect(detectPlainLanguageToolPrewarm(nonDesktop)).toEqual([])
+    }
+
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    ctx.llm.registerAdapter(['mock'], new MockAdapter())
+    const makeObsTool = (name: string) => defineTool({
+      name,
+      description: `Observation tool ${name}`,
+      parameters: {},
+      output: simpleOutput,
+      execute: () => Promise.resolve({ ok: true }),
+    })
+    const allDesktopTools = [
+      ...expectedDesktop6,
+      'avenlo_observe_l1',
+      'avenlo_browser_act',
+    ]
+    for (const name of ['read', 'edit', ...allDesktopTools]) {
+      ctx.tools.register(makeObsTool(name))
+    }
+    const loop = await mountAgentLoopTestHarness(ctx)
+    await ctx.plugin(AvenloToolDeferralService)
+
+    try {
+      // Coding prompt: 0 Turn-1 desktop schema tax (all 8 desktop tools remain deferred).
+      const codingAgent = await loop.create(SessionId('obs-prewarm-coding'), { provider: 'mock', model: 'mock' })
+      codingAgent.session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: '帮我修改 src/utils.ts 里的 clamp 函数' }],
+        source: { kind: 'user' },
+      }), { surfaceOp: 'append' })
+      const codingNames = ctx.tools.schemas(codingAgent).map(s => s.name)
+      for (const toolName of allDesktopTools) {
+        expect(codingNames).not.toContain(toolName)
+      }
+
+      // Desktop plain-language prompt: all 6 desktop tools pre-warmed on Turn 0 while L1/browser stay deferred.
+      const agent = await loop.create(SessionId('obs-prewarm-root'), { provider: 'mock', model: 'mock' })
+      expect(ctx.tools.schemas(agent).map(s => s.name)).not.toContain('avenlo_observe_screen')
+
+      agent.session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: '看下屏幕上的窗口并点一下确定' }],
+        source: { kind: 'user' },
+      }), { surfaceOp: 'append' })
+
+      const activeNames = ctx.tools.schemas(agent).map(s => s.name)
+      for (const toolName of expectedDesktop6) {
+        expect(activeNames).toContain(toolName)
+      }
+      expect(activeNames).not.toContain('avenlo_observe_l1')
+      expect(activeNames).not.toContain('avenlo_browser_act')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('caches compiled BM25 inverted index, strengthens CN/EN synonyms & typo tolerance, suppresses 1-Hanzi noise, tightens prewarm, and decays prewarm TTL', async () => {
+    clearToolSearchIndexCache()
+    const baseCatalog = [
+      {
+        name: 'avenlo_observe_screen',
+        category: 'observation',
+        description: 'Inspect window UI tree and capture desktop window screenshot.',
+        keywords: ['screen', 'screenshot', '窗口', '截屏'],
+        parametersSummary: '(target?: string)',
+        activated: false,
+      },
+      {
+        name: 'avenlo_observe_replay_skill',
+        category: 'observation',
+        description: 'Replay a saved desktop macro recording.',
+        keywords: ['replay', 'macro', 'recording'],
+        parametersSummary: '(skill_id: string)',
+        activated: false,
+      },
+      {
+        name: 'avenlo_observe_act',
+        category: 'observation',
+        description: 'Click, drag, or invoke controls inside a desktop window.',
+        keywords: ['click', 'control', 'window'],
+        parametersSummary: '(action: string)',
+        activated: false,
+      },
+      {
+        name: 'avenlo_memory_remember',
+        category: 'memory',
+        description: 'Save durable user preference or long-term fact.',
+        keywords: ['memory', 'remember', '偏好'],
+        parametersSummary: '(fact: string)',
+        activated: false,
+      },
+      {
+        name: 'avenlo_kb_read',
+        category: 'knowledge',
+        description: 'Read document pages from indexed knowledge base.',
+        keywords: ['knowledge', 'document', '知识库', '文档'],
+        parametersSummary: '(doc_id: string)',
+        activated: false,
+      },
+      {
+        name: 'todo_write',
+        category: 'general',
+        description: 'Update task checklist items.',
+        keywords: ['todo', 'checklist', '待办'],
+        parametersSummary: '(items: array)',
+        activated: false,
+      },
+      {
+        name: 'avenlo_graph_write',
+        category: 'graph',
+        description: 'Write nodes and edges onto the visual architecture diagram canvas.',
+        keywords: ['graph', 'diagram', 'canvas', '图谱', '画图'],
+        parametersSummary: '(nodes: array)',
+        activated: false,
+      },
+      {
+        name: 'voice_speak',
+        category: 'companion',
+        description: 'Synthesize speech audio via microphone or TTS.',
+        keywords: ['voice', 'speech', 'audio', '语音'],
+        parametersSummary: '(text: string)',
+        activated: false,
+      },
+      {
+        name: 'unrelated_port_checker',
+        category: 'general',
+        description: 'Check TCP port binding and modal popup windowing flag.',
+        keywords: ['端口', '弹窗'],
+        parametersSummary: '(port: integer)',
+        activated: false,
+      },
+    ]
+
+    // 1. BM25 index cache hits on repeated queries & ignores activated toggle; invalidates on catalog change
+    const hit1 = searchDeferredTools(baseCatalog, '截图')
+    expect(hit1[0]?.name).toBe('avenlo_observe_screen')
+    const statsAfterFirst = getToolSearchIndexCacheStats()
+    expect(statsAfterFirst.misses).toBe(1)
+    expect(statsAfterFirst.hits).toBe(0)
+
+    const activatedCopy = baseCatalog.map((item, idx) => (idx === 0 ? { ...item, activated: true } : item))
+    expect(searchDeferredTools(activatedCopy, '截屏')[0]?.name).toBe('avenlo_observe_screen')
+    expect(searchDeferredTools(activatedCopy, '桌面')[0]?.category).toBe('observation')
+    const statsAfterCached = getToolSearchIndexCacheStats()
+    expect(statsAfterCached.misses).toBe(1)
+    expect(statsAfterCached.hits).toBe(2)
+
+    const modifiedCatalog = [
+      ...baseCatalog,
+      {
+        name: 'schedule_create',
+        category: 'schedule',
+        description: 'Schedule a cron reminder timer.',
+        keywords: ['schedule', '定时'],
+        parametersSummary: '(cron: string)',
+        activated: false,
+      },
+    ]
+    expect(searchDeferredTools(modifiedCatalog, 'schedul')[0]?.name).toBe('schedule_create')
+    expect(getToolSearchIndexCacheStats().misses).toBe(2)
+
+    // 2. CN/EN synonym dictionary & ASCII <=1 edit-distance typo tolerance & no 1-Hanzi noise
+    expect(searchDeferredTools(baseCatalog, '录屏')[0]?.name).toBe('avenlo_observe_replay_skill')
+    expect(searchDeferredTools(baseCatalog, '点击')[0]?.name).toBe('avenlo_observe_act')
+    expect(searchDeferredTools(baseCatalog, '窗口').map(h => h.name)).toContain('avenlo_observe_screen')
+    expect(searchDeferredTools(baseCatalog, '记忆')[0]?.name).toBe('avenlo_memory_remember')
+    expect(searchDeferredTools(baseCatalog, '知识库')[0]?.name).toBe('avenlo_kb_read')
+    expect(searchDeferredTools(baseCatalog, '文档')[0]?.name).toBe('avenlo_kb_read')
+    expect(searchDeferredTools(baseCatalog, '待办')[0]?.name).toBe('todo_write')
+    expect(searchDeferredTools(baseCatalog, '画图')[0]?.name).toBe('avenlo_graph_write')
+    expect(searchDeferredTools(baseCatalog, '图谱')[0]?.name).toBe('avenlo_graph_write')
+    expect(searchDeferredTools(baseCatalog, '语音')[0]?.name).toBe('voice_speak')
+
+    expect(searchDeferredTools(baseCatalog, 'screeshot')[0]?.name).toBe('avenlo_observe_screen')
+    expect(searchDeferredTools(baseCatalog, 'remmber')[0]?.name).toBe('avenlo_memory_remember')
+    expect(searchDeferredTools(baseCatalog, 'graphh')[0]?.name).toBe('avenlo_graph_write')
+    expect(searchDeferredTools(baseCatalog, 'zzzzqqqq')).toEqual([])
+
+    // Multi-Hanzi token '窗口' produces bigram '窗口' without 1-Hanzi '窗'/'口' matching '弹窗' or '端口'
+    expect(tokenizeToolSearchText('窗口')).toEqual(['窗口'])
+    expect(searchDeferredTools(baseCatalog, '窗口').map(h => h.name)).not.toContain('unrelated_port_checker')
+
+    // 3. Tightened prewarm prevents OS/coding false positives while keeping desktop/browser/office intents
+    for (const nonGui of [
+      'Windows 11 蓝屏怎么排查',
+      'check window.innerWidth inside Chrome DevTools',
+      'how to ignore desktop.ini in git',
+      '写一个 TypeScript 窗口滚动工具类',
+    ]) {
+      expect(detectPlainLanguageToolPrewarm(nonGui)).toEqual([])
+    }
+
+    // 4. Turn TTL backoff automatically re-defers unused non-pinned prewarmed tools after prewarmTtlTurns,
+    // refreshes TTL on execution, and NEVER demotes search-activated or /plan-pinned tools.
+    expect(DEFAULT_PREWARM_TTL_TURNS).toBe(2)
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    ctx.llm.registerAdapter(['mock'], new MockAdapter())
+    for (const name of [
+      'read',
+      'edit',
+      'avenlo_graph_read',
+      'avenlo_graph_write',
+      'avenlo_graph_patch',
+      'avenlo_memory_remember',
+      'avenlo_memory_correct',
+      'exit_plan_mode',
+    ]) {
+      ctx.tools.register(defineTool({
+        name,
+        description: `TTL test tool ${name}`,
+        parameters: {},
+        output: simpleOutput,
+        execute: () => Promise.resolve({ ok: true }),
+      }))
+    }
+    const loop = await mountAgentLoopTestHarness(ctx)
+    await ctx.plugin(AvenloToolDeferralService, { prewarmTtlTurns: 2 })
+
+    try {
+      const agent = await loop.create(SessionId('prewarm-ttl-root'), { provider: 'mock', model: 'mock' })
+      // Search-activate avenlo_memory_remember (pinned permanently).
+      await ctx.tools.execute({
+        callId: ToolCallId('ttl-search'),
+        name: AVENLO_TOOLS_SEARCH_NAME,
+        arguments: { query: 'avenlo_memory_remember' },
+        agent,
+        signal: new AbortController().signal,
+      })
+
+      // Turn 1: pre-warm graph tools via plain language.
+      agent.session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: '帮我画个架构图' }],
+        source: { kind: 'user' },
+      }), { surfaceOp: 'append' })
+      expect(ctx.tools.schemas(agent).map(s => s.name)).toContain('avenlo_graph_write')
+      expect(ctx.tools.schemas(agent).map(s => s.name)).toContain('avenlo_graph_read')
+
+      // Execute avenlo_graph_read on Turn 1; still kept on Turn 2, then Turn 2 uses avenlo_graph_read again (refreshing its TTL),
+      // while unused avenlo_graph_write expires cleanly after 2 idle turns (Turn 3) and search-pinned avenlo_memory_remember stays active!
+      agent.session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: '继续分析代码' }],
+        source: { kind: 'user' },
+      }), { surfaceOp: 'append' })
+      expect(ctx.tools.schemas(agent).map(s => s.name)).toContain('avenlo_graph_write')
+
+      await ctx.tools.execute({
+        callId: ToolCallId('ttl-use-read'),
+        name: 'avenlo_graph_read',
+        arguments: {},
+        agent,
+        signal: new AbortController().signal,
+      })
+
+      // Turn 3: 2 unused turns since Turn 1 for avenlo_graph_write -> demoted; avenlo_graph_read refreshed on Turn 2 -> kept;
+      // search-pinned avenlo_memory_remember -> kept!
+      agent.session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: '再改一版文档结构' }],
+        source: { kind: 'user' },
+      }), { surfaceOp: 'append' })
+      const namesTurn3 = ctx.tools.schemas(agent).map(s => s.name)
+      expect(namesTurn3).not.toContain('avenlo_graph_write')
+      expect(namesTurn3).not.toContain('avenlo_graph_patch')
+      expect(namesTurn3).toContain('avenlo_graph_read')
+      expect(namesTurn3).toContain('avenlo_memory_remember')
+
+      // Turn 4: 2 idle turns since Turn 2 use of avenlo_graph_read -> now demotes too!
+      agent.session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: '写个单测验证' }],
+        source: { kind: 'user' },
+      }), { surfaceOp: 'append' })
+      const namesTurn4 = ctx.tools.schemas(agent).map(s => s.name)
+      expect(namesTurn4).not.toContain('avenlo_graph_read')
+      expect(namesTurn4).toContain('avenlo_memory_remember')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('prewarms knowledge tools for named-manual lodging queries and hits WeakMap BM25 index cache across repeated tool searches', async () => {
+    const prewarmed = detectPlainLanguageToolPrewarm('查一下合成手册，每晚住宿报销上限是多少？')
+    expect(prewarmed).toContain('avenlo_kb_search')
+    expect(prewarmed).toContain('avenlo_kb_read')
+
+    clearToolSearchIndexCache()
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    ctx.llm.registerAdapter(['mock'], new MockAdapter())
+    const loop = await mountAgentLoopTestHarness(ctx)
+    await ctx.plugin(AvenloToolDeferralService)
+
+    try {
+      const deferral = ctx.get('avenloToolDeferral')
+      if (!(deferral instanceof AvenloToolDeferralService)) throw new Error('expected AvenloToolDeferralService')
+      const agent = await loop.create(SessionId('bm25-cache-root'), { provider: 'mock', model: 'mock' })
+      for (const name of ['avenlo_alpha_one', 'avenlo_alpha_two', 'avenlo_beta_three']) {
+        deferral.registerAgentTool(agent, defineTool({
+          name,
+          description: `Tool ${name} helper`,
+          parameters: {},
+          output: simpleOutput,
+          execute: () => Promise.resolve({ ok: true }),
+        }))
+      }
+
+      const listA = deferral.listDeferredTools(agent)
+      const listB = deferral.listDeferredTools(agent)
+      expect(listA).toBe(listB)
+
+      clearToolSearchIndexCache()
+      await ctx.tools.execute({
+        callId: ToolCallId('bm25-s1'),
+        name: AVENLO_TOOLS_SEARCH_NAME,
+        arguments: { query: 'nonexistent_probe_one' },
+        agent,
+        signal: new AbortController().signal,
+      })
+      const afterFirst = getToolSearchIndexCacheStats()
+      expect(afterFirst.misses).toBe(1)
+
+      await ctx.tools.execute({
+        callId: ToolCallId('bm25-s2'),
+        name: AVENLO_TOOLS_SEARCH_NAME,
+        arguments: { query: 'alpha' },
+        agent,
+        signal: new AbortController().signal,
+      })
+      const afterSecond = getToolSearchIndexCacheStats()
+      expect(afterSecond.hits).toBeGreaterThanOrEqual(1)
+      expect(afterSecond.misses).toBe(1)
+    } finally {
+      await ctx.fiber.dispose()
     }
   })
 })

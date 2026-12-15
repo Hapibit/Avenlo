@@ -93,15 +93,13 @@ function avenloHostPackageName(file: string): string | undefined {
 
 /**
  * Check plugin-state domain isolation, forbidden `MODEL_CONTEXT` access, and forbidden
- * `sessionController.prompt()` spoofing in one Avenlo source file.
+ * `sessionController.prompt()` spoofing using a pre-parsed `ts.SourceFile`.
  */
-export function findPluginStateViolations(
-  file: string,
-  source: string,
+function findPluginStateViolationsFromAst(
+  norm: string,
+  sf: ts.SourceFile,
   packageConstants: ReadonlyMap<string, string> = new Map(),
 ): AvenloInvariantViolation[] {
-  const norm = normalizePosix(file)
-  const sf = ts.createSourceFile(norm, source, ts.ScriptTarget.Latest, true)
   const localConstants = new Map<string, string>(packageConstants)
   collectStringConstants(sf, localConstants)
   const pkgName = avenloHostPackageName(norm)
@@ -180,6 +178,20 @@ export function findPluginStateViolations(
   return violations
 }
 
+/**
+ * Check plugin-state domain isolation, forbidden `MODEL_CONTEXT` access, and forbidden
+ * `sessionController.prompt()` spoofing in one Avenlo source file.
+ */
+export function findPluginStateViolations(
+  file: string,
+  source: string,
+  packageConstants: ReadonlyMap<string, string> = new Map(),
+): AvenloInvariantViolation[] {
+  const norm = normalizePosix(file)
+  const sf = ts.createSourceFile(norm, source, ts.ScriptTarget.Latest, true)
+  return findPluginStateViolationsFromAst(norm, sf, packageConstants)
+}
+
 function getObjectProperty(obj: ts.ObjectLiteralExpression, name: string): ts.Expression | undefined {
   for (const prop of obj.properties) {
     if (ts.isPropertyAssignment(prop)) {
@@ -204,13 +216,7 @@ function containsIdentifier(node: ts.Node, targetName: string): boolean {
   return found
 }
 
-/**
- * Verify every `systemPrompt.context({ ... })` call in Avenlo source uses `required: true` and
- * `interpolate: false`, and that `avenlo-companion:expression` never injects `avenloMemoryDigest`.
- */
-export function findProtectedContextViolations(file: string, source: string): AvenloInvariantViolation[] {
-  const norm = normalizePosix(file)
-  const sf = ts.createSourceFile(norm, source, ts.ScriptTarget.Latest, true)
+function findProtectedContextViolationsFromAst(norm: string, sf: ts.SourceFile): AvenloInvariantViolation[] {
   const violations: AvenloInvariantViolation[] = []
 
   const visit = (node: ts.Node): void => {
@@ -275,6 +281,16 @@ export function findProtectedContextViolations(file: string, source: string): Av
   return violations
 }
 
+/**
+ * Verify every `systemPrompt.context({ ... })` call in Avenlo source uses `required: true` and
+ * `interpolate: false`, and that `avenlo-companion:expression` never injects `avenloMemoryDigest`.
+ */
+export function findProtectedContextViolations(file: string, source: string): AvenloInvariantViolation[] {
+  const norm = normalizePosix(file)
+  const sf = ts.createSourceFile(norm, source, ts.ScriptTarget.Latest, true)
+  return findProtectedContextViolationsFromAst(norm, sf)
+}
+
 function hasRemoteDecorator(member: ts.MethodDeclaration, sf: ts.SourceFile): boolean {
   const decorators = ts.canHaveDecorators(member) ? ts.getDecorators(member) : undefined
   if (decorators === undefined) return false
@@ -327,18 +343,11 @@ function hasAuthExemptComment(sf: ts.SourceFile, source: string, node: ts.Node):
     || source.slice(Math.max(0, node.getStart(sf) - 200), node.getStart(sf)).includes(REMOTE_AUTH_EXEMPT_MARKER)
 }
 
-/**
- * Verify every `@Remote` method in an Avenlo class transitively reaches a `principal.kind` owner
- * authorization check within its class call graph (unless explicitly marked with
- * `avenlo-remote-auth-exempt:`).
- */
-export function findRemoteAuthViolations(file: string, source: string): {
+function findRemoteAuthViolationsFromAst(norm: string, sf: ts.SourceFile, source: string): {
   readonly remoteClasses: number
   readonly remoteMethods: number
   readonly violations: AvenloInvariantViolation[]
 } {
-  const norm = normalizePosix(file)
-  const sf = ts.createSourceFile(norm, source, ts.ScriptTarget.Latest, true)
   const violations: AvenloInvariantViolation[] = []
   let remoteClasses = 0
   let remoteMethods = 0
@@ -404,37 +413,52 @@ export function findRemoteAuthViolations(file: string, source: string): {
   return { remoteClasses, remoteMethods, violations }
 }
 
+/**
+ * Verify every `@Remote` method in an Avenlo class transitively reaches a `principal.kind` owner
+ * authorization check within its class call graph (unless explicitly marked with
+ * `avenlo-remote-auth-exempt:`).
+ */
+export function findRemoteAuthViolations(file: string, source: string): {
+  readonly remoteClasses: number
+  readonly remoteMethods: number
+  readonly violations: AvenloInvariantViolation[]
+} {
+  const norm = normalizePosix(file)
+  const sf = ts.createSourceFile(norm, source, ts.ScriptTarget.Latest, true)
+  return findRemoteAuthViolationsFromAst(norm, sf, source)
+}
+
 const WORKAROUND_MARKER_CASE_INSENSITIVE = /\b(?:WORKAROUND|TEMP\s+FIX)\b|\b(?:HACK|TEMPORARY)\s*:/i
 const WORKAROUND_MARKER_UPPERCASE = /\b(?:HACK|TEMPORARY)\b/
+const ESLINT_DISABLE_MARKER = /\beslint-disable(?:-next-line|-line)?\b/
 
 function matchWorkaroundMarker(commentText: string): string | undefined {
   return WORKAROUND_MARKER_CASE_INSENSITIVE.exec(commentText)?.[0]
     ?? WORKAROUND_MARKER_UPPERCASE.exec(commentText)?.[0]
 }
 
-/**
- * Reject `WORKAROUND`, `TEMP FIX`, `HACK` / `hack:`, or `TEMPORARY` / `temporary:` marker comments
- * inside Avenlo source files using the TypeScript lexical scanner (ignoring identifiers, string
- * literals, and normal lowercase prose such as "temporary lease").
- */
-export function findWorkaroundCommentViolations(file: string, source: string): AvenloInvariantViolation[] {
-  const norm = normalizePosix(file)
-  const sf = ts.createSourceFile(norm, source, ts.ScriptTarget.Latest, true)
-  const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, ts.LanguageVariant.Standard, source)
+function collectCommentViolations(
+  norm: string,
+  sf: ts.SourceFile,
+  source: string,
+  checkComment: (commentText: string) => Omit<AvenloInvariantViolation, 'file' | 'line'> | undefined,
+): AvenloInvariantViolation[] {
+  const variant = norm.endsWith('.tsx') || norm.endsWith('.jsx')
+    ? ts.LanguageVariant.JSX
+    : ts.LanguageVariant.Standard
+  const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, variant, source)
   const violations: AvenloInvariantViolation[] = []
 
   let token = scanner.scan()
   while (token !== ts.SyntaxKind.EndOfFileToken) {
     if (token === ts.SyntaxKind.SingleLineCommentTrivia || token === ts.SyntaxKind.MultiLineCommentTrivia) {
-      const commentText = scanner.getTokenText()
-      const marker = matchWorkaroundMarker(commentText)
-      if (marker !== undefined) {
-        const line = sf.getLineAndCharacterOfPosition(scanner.getTokenStart()).line + 1
+      const finding = checkComment(scanner.getTokenText())
+      if (finding !== undefined) {
         violations.push({
           file: norm,
-          line,
-          rule: 'no-workaround-comments',
-          what: `Avenlo source must not leave "${marker}" marker comments; fix root cause instead`,
+          line: sf.getLineAndCharacterOfPosition(scanner.getTokenStart()).line + 1,
+          rule: finding.rule,
+          what: finding.what,
         })
       }
     }
@@ -442,6 +466,58 @@ export function findWorkaroundCommentViolations(file: string, source: string): A
   }
 
   return violations
+}
+
+/**
+ * Reject banned bypass-marker or temporary-patch marker comments using a pre-parsed
+ * `ts.SourceFile` for position lookup.
+ */
+export function findWorkaroundCommentViolationsFromAst(norm: string, sf: ts.SourceFile, source: string): AvenloInvariantViolation[] {
+  return collectCommentViolations(norm, sf, source, (commentText) => {
+    const marker = matchWorkaroundMarker(commentText)
+    return marker === undefined
+      ? undefined
+      : {
+        rule: 'no-workaround-comments',
+        what: `Avenlo source must not leave "${marker}" marker comments; fix root cause instead`,
+      }
+  })
+}
+
+/**
+ * Reject banned bypass-marker or temporary-patch marker comments inside Avenlo source files
+ * using the TypeScript lexical scanner (ignoring identifiers, string literals, and normal
+ * lowercase prose such as "temporary lease").
+ */
+export function findWorkaroundCommentViolations(file: string, source: string): AvenloInvariantViolation[] {
+  const norm = normalizePosix(file)
+  const sf = ts.createSourceFile(norm, source, ts.ScriptTarget.Latest, true)
+  return findWorkaroundCommentViolationsFromAst(norm, sf, source)
+}
+
+/**
+ * Reject inert ESLint suppression directive comments using a pre-parsed `ts.SourceFile`
+ * for line lookup (repository lint uses oxlint, so ESLint directives are non-functional).
+ */
+export function findEslintDisableViolationsFromAst(norm: string, sf: ts.SourceFile, source: string): AvenloInvariantViolation[] {
+  return collectCommentViolations(norm, sf, source, (commentText) => {
+    const match = ESLINT_DISABLE_MARKER.exec(commentText)
+    return match === null
+      ? undefined
+      : {
+        rule: 'no-eslint-disable-comments',
+        what: `Avenlo source must not leave inert "${match[0]}" comment; repository uses oxlint and clean types instead`,
+      }
+  })
+}
+
+/**
+ * Reject inert ESLint suppression directive comments inside Avenlo and desktop source files.
+ */
+export function findEslintDisableViolations(file: string, source: string): AvenloInvariantViolation[] {
+  const norm = normalizePosix(file)
+  const sf = ts.createSourceFile(norm, source, ts.ScriptTarget.Latest, true)
+  return findEslintDisableViolationsFromAst(norm, sf, source)
 }
 
 function unwrapParens(expr: ts.Expression): ts.Expression {
@@ -453,11 +529,9 @@ function unwrapParens(expr: ts.Expression): ts.Expression {
 }
 
 /**
- * Permanently lock zero `as unknown as` type assertions across all Avenlo host and UI packages.
+ * Permanently lock zero `as unknown as` type assertions using a pre-parsed `ts.SourceFile`.
  */
-export function findUnknownCastViolations(file: string, source: string): AvenloInvariantViolation[] {
-  const norm = normalizePosix(file)
-  const sf = ts.createSourceFile(norm, source, ts.ScriptTarget.Latest, true)
+export function findUnknownCastViolationsFromAst(norm: string, sf: ts.SourceFile): AvenloInvariantViolation[] {
   const violations: AvenloInvariantViolation[] = []
 
   const visit = (node: ts.Node): void => {
@@ -479,14 +553,18 @@ export function findUnknownCastViolations(file: string, source: string): AvenloI
   return violations
 }
 
-const LOCAL_PATH_PATTERN = /[a-z]:\\(?:project|Users)\\/i
-
 /**
- * Reject imports from local-only `dsh-plugins` or hardcoded local machine paths in Avenlo source.
+ * Permanently lock zero `as unknown as` type assertions across all Avenlo host and UI packages.
  */
-export function findLocalLeakViolations(file: string, source: string): AvenloInvariantViolation[] {
+export function findUnknownCastViolations(file: string, source: string): AvenloInvariantViolation[] {
   const norm = normalizePosix(file)
   const sf = ts.createSourceFile(norm, source, ts.ScriptTarget.Latest, true)
+  return findUnknownCastViolationsFromAst(norm, sf)
+}
+
+const LOCAL_PATH_PATTERN = /[a-z]:\\(?:project|Users)\\/i
+
+function findLocalLeakViolationsFromAst(norm: string, sf: ts.SourceFile): AvenloInvariantViolation[] {
   const violations: AvenloInvariantViolation[] = []
 
   const visit = (node: ts.Node): void => {
@@ -514,15 +592,18 @@ export function findLocalLeakViolations(file: string, source: string): AvenloInv
   return violations
 }
 
-const ALLOWED_APPLY_BASE_METHODS = new Set(['previewPersona', 'updatePersona'])
-
 /**
- * Enforce companion base-persona CAS confirmation boundaries (`applyBase` only inside
- * `previewPersona`/`updatePersona`) and orphan-subagent guarding in `assertLiveRootSession`.
+ * Reject imports from local-only `dsh-plugins` or hardcoded local machine paths in Avenlo source.
  */
-export function findCompanionBoundaryViolations(file: string, source: string): AvenloInvariantViolation[] {
+export function findLocalLeakViolations(file: string, source: string): AvenloInvariantViolation[] {
   const norm = normalizePosix(file)
   const sf = ts.createSourceFile(norm, source, ts.ScriptTarget.Latest, true)
+  return findLocalLeakViolationsFromAst(norm, sf)
+}
+
+const ALLOWED_APPLY_BASE_METHODS = new Set(['previewPersona', 'updatePersona'])
+
+function findCompanionBoundaryViolationsFromAst(norm: string, sf: ts.SourceFile): AvenloInvariantViolation[] {
   const violations: AvenloInvariantViolation[] = []
 
   if (norm === 'packages/avenlo/companion/src/store.ts') {
@@ -572,6 +653,16 @@ export function findCompanionBoundaryViolations(file: string, source: string): A
   }
 
   return violations
+}
+
+/**
+ * Enforce companion base-persona CAS confirmation boundaries (`applyBase` only inside
+ * `previewPersona`/`updatePersona`) and orphan-subagent guarding in `assertLiveRootSession`.
+ */
+export function findCompanionBoundaryViolations(file: string, source: string): AvenloInvariantViolation[] {
+  const norm = normalizePosix(file)
+  const sf = ts.createSourceFile(norm, source, ts.ScriptTarget.Latest, true)
+  return findCompanionBoundaryViolationsFromAst(norm, sf)
 }
 
 /**
@@ -828,6 +919,9 @@ export function scanRepository(
 } {
   const hostFiles = globSync('packages/avenlo/*/src/**/*.ts', { cwd: dshRoot }).map(normalizePosix)
   const uiFiles = globSync('packages/client/ui-avenlo-*/src/**/*.{ts,tsx}', { cwd: dshRoot }).map(normalizePosix)
+  const desktopFiles = globSync('apps/desktop/src/**/*.{ts,tsx}', { cwd: dshRoot })
+    .map(normalizePosix)
+    .filter(file => !file.endsWith('.d.ts'))
 
   const hostPackages = new Set(hostFiles.map(f => f.split('/')[2]).filter(Boolean))
   const uiPackages = new Set(uiFiles.map(f => f.split('/')[2]).filter(Boolean))
@@ -837,38 +931,46 @@ export function scanRepository(
     )
   }
 
-  // Pre-collect string constants per Avenlo host package so cross-file domain constants resolve cleanly.
+  // Parse each Avenlo source file once and reuse its AST across every invariant pass.
   const constantsByPkg = new Map<string, Map<string, string>>()
-  const hostSources = new Map<string, string>()
+  const hostEntries: Array<{
+    readonly file: string
+    readonly src: string
+    readonly sf: ts.SourceFile
+    readonly pkg: string | undefined
+  }> = []
   for (const file of hostFiles) {
     const src = readFileSync(resolve(dshRoot, file), 'utf8')
-    hostSources.set(file, src)
+    const sf = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true)
     const pkg = avenloHostPackageName(file)
     if (pkg !== undefined) {
-      const map = constantsByPkg.get(pkg) ?? new Map<string, string>()
-      collectStringConstants(ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true), map)
-      constantsByPkg.set(pkg, map)
+      let map = constantsByPkg.get(pkg)
+      if (map === undefined) {
+        map = new Map<string, string>()
+        constantsByPkg.set(pkg, map)
+      }
+      collectStringConstants(sf, map)
     }
+    hostEntries.push({ file, src, sf, pkg })
   }
 
   const violations: AvenloInvariantViolation[] = []
   let remoteClasses = 0
   let remoteMethods = 0
 
-  for (const file of hostFiles) {
-    const src = hostSources.get(file) ?? ''
-    const pkg = avenloHostPackageName(file)
+  for (const { file, src, sf, pkg } of hostEntries) {
     const pkgConstants = pkg === undefined ? new Map<string, string>() : (constantsByPkg.get(pkg) ?? new Map<string, string>())
-    violations.push(...findPluginStateViolations(file, src, pkgConstants))
-    violations.push(...findProtectedContextViolations(file, src))
-    const remoteRes = findRemoteAuthViolations(file, src)
+    violations.push(...findPluginStateViolationsFromAst(file, sf, pkgConstants))
+    violations.push(...findProtectedContextViolationsFromAst(file, sf))
+    const remoteRes = findRemoteAuthViolationsFromAst(file, sf, src)
     remoteClasses += remoteRes.remoteClasses
     remoteMethods += remoteRes.remoteMethods
     violations.push(...remoteRes.violations)
-    violations.push(...findLocalLeakViolations(file, src))
-    violations.push(...findCompanionBoundaryViolations(file, src))
-    violations.push(...findWorkaroundCommentViolations(file, src))
-    violations.push(...findUnknownCastViolations(file, src))
+    violations.push(...findLocalLeakViolationsFromAst(file, sf))
+    violations.push(...findCompanionBoundaryViolationsFromAst(file, sf))
+    violations.push(...findWorkaroundCommentViolationsFromAst(file, sf, src))
+    violations.push(...findEslintDisableViolationsFromAst(file, sf, src))
+    violations.push(...findUnknownCastViolationsFromAst(file, sf))
   }
 
   if (remoteClasses < 7) {
@@ -877,10 +979,21 @@ export function scanRepository(
 
   for (const file of uiFiles) {
     const src = readFileSync(resolve(dshRoot, file), 'utf8')
-    violations.push(...findPluginStateViolations(file, src))
-    violations.push(...findLocalLeakViolations(file, src))
-    violations.push(...findWorkaroundCommentViolations(file, src))
-    violations.push(...findUnknownCastViolations(file, src))
+    const sf = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true)
+    violations.push(...findPluginStateViolationsFromAst(file, sf))
+    violations.push(...findLocalLeakViolationsFromAst(file, sf))
+    violations.push(...findWorkaroundCommentViolationsFromAst(file, sf, src))
+    violations.push(...findEslintDisableViolationsFromAst(file, sf, src))
+    violations.push(...findUnknownCastViolationsFromAst(file, sf))
+  }
+
+  for (const file of desktopFiles) {
+    const src = readFileSync(resolve(dshRoot, file), 'utf8')
+    const sf = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true)
+    violations.push(...findLocalLeakViolationsFromAst(file, sf))
+    violations.push(...findWorkaroundCommentViolationsFromAst(file, sf, src))
+    violations.push(...findEslintDisableViolationsFromAst(file, sf, src))
+    violations.push(...findUnknownCastViolationsFromAst(file, sf))
   }
 
   violations.push(...findCoreBaselineViolations(dshRoot))
@@ -899,7 +1012,7 @@ export function scanRepository(
   }
 
   return {
-    checkedFiles: hostFiles.length + uiFiles.length,
+    checkedFiles: hostFiles.length + uiFiles.length + desktopFiles.length,
     remoteClasses,
     remoteMethods,
     violations,

@@ -77,6 +77,8 @@ export interface ExtractedPdfPages {
   readonly pages: readonly string[]
   /** 1-based page numbers among the inspected pages that yielded zero non-whitespace characters. */
   readonly blankPages: readonly number[]
+  /** 1-based page numbers whose extraction failed and were skipped without failing healthy pages. */
+  readonly failedPages?: readonly number[]
   /** Native PDF bookmark outline mapped to 1-based page numbers when full document extraction runs. */
   readonly outline?: readonly KnowledgeOutlineEntry[]
 }
@@ -324,24 +326,70 @@ export async function extractPdfOutline(
 
 async function readSinglePdfPageText(doc: pdfjs.PDFDocumentProxy, pageNumber: number): Promise<string> {
   const page = await doc.getPage(pageNumber)
-  const content = await page.getTextContent()
-  const parts: string[] = []
-  let characters = 0
-  for (const item of content.items) {
-    if ('str' in item) {
-      characters += item.str.length + 1
-      if (characters > MAX_PDF_PAGE_CHARS) throw new Error('PDF 单页正文超过解析上限。')
-      parts.push(item.str)
-      parts.push(item.hasEOL ? '\n' : ' ')
+  try {
+    const content = await page.getTextContent()
+    const parts: string[] = []
+    let characters = 0
+    for (const item of content.items) {
+      if ('str' in item) {
+        characters += item.str.length + 1
+        if (characters > MAX_PDF_PAGE_CHARS) throw new Error('PDF 单页正文超过解析上限。')
+        parts.push(item.str)
+        parts.push(item.hasEOL ? '\n' : ' ')
+      }
+    }
+    return parts
+      .join('')
+      .split('\n')
+      .map(line => line.replace(/[ \t]+/g, ' ').trim())
+      .join('\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim()
+  } finally {
+    try {
+      page.cleanup()
+    } catch {
+      // Ignore secondary pdfjs page cleanup failures.
     }
   }
-  return parts
-    .join('')
-    .split('\n')
-    .map(line => line.replace(/[ \t]+/g, ' ').trim())
-    .join('\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim()
+}
+
+/**
+ * Format partial or total PDF page failure warnings together with OCR / blank-page diagnostics.
+ * @param failedPages - 1-based page numbers that failed extraction.
+ * @param numPages - Declared total page count of the PDF document.
+ * @param hasChunks - Whether at least one chunk was extracted from healthy or OCR pages.
+ * @param hasUnresolvedBlankPages - Whether blank scan pages remain unresolved.
+ * @param ocrDiagnostic - Optional OCR provider diagnostic.
+ * @returns Combined status (`'indexed' | 'ocr_required' | 'error'`) and human-readable diagnostic.
+ */
+export function resolvePdfOutcomeStatusAndDiagnostic(
+  failedPages: readonly number[],
+  numPages: number,
+  hasChunks: boolean,
+  hasUnresolvedBlankPages: boolean,
+  ocrDiagnostic?: string,
+): { readonly status: 'indexed' | 'ocr_required' | 'error'; readonly diagnostic?: string } {
+  const allPagesFailed = numPages > 0 && !hasChunks && !hasUnresolvedBlankPages && failedPages.length >= numPages
+  const pagePreview = failedPages.length <= 6
+    ? failedPages.join('、')
+    : `${failedPages.slice(0, 6).join('、')} 等共 ${String(failedPages.length)} 页`
+  if (allPagesFailed) {
+    return {
+      status: 'error',
+      diagnostic: `解析 PDF 失败：第 ${pagePreview} 页均解析异常，无可用正文。`,
+    }
+  }
+  const needsOcr = numPages > 0 && !hasChunks
+  const failWarning = failedPages.length > 0
+    ? `部分 PDF 页面解析失败已隔离跳过（第 ${pagePreview} 页），已保留其余可用页面内容。`
+    : undefined
+  const baseDiagnostic = ocrDiagnostic ?? (needsOcr ? PDF_OCR_REQUIRED_DIAGNOSTIC : undefined)
+  const combined = [baseDiagnostic, failWarning].filter((part): part is string => part !== undefined).join('；')
+  return {
+    status: needsOcr ? 'ocr_required' : 'indexed',
+    ...(combined.length > 0 ? { diagnostic: combined } : {}),
+  }
 }
 
 /**
@@ -384,10 +432,22 @@ export async function extractPdfPages(
     if (doc.numPages > maxPages) throw new Error(`PDF 超过全文索引页数上限（${maxPages} 页），仍可读取指定页。`)
     const pages: string[] = []
     const blankPages: number[] = []
+    const failedPages: number[] = []
     let textBytes = 0
     for (let pageNumber = 1; pageNumber <= doc.numPages; pageNumber += 1) {
       signal?.throwIfAborted()
-      const normalized = await wait(readSinglePdfPageText(doc, pageNumber))
+      let normalized: string
+      try {
+        normalized = await wait(readSinglePdfPageText(doc, pageNumber))
+      } catch (pageError: unknown) {
+        signal?.throwIfAborted()
+        if (pageError instanceof Error && pageError.name === 'PasswordException') {
+          throw pageError
+        }
+        failedPages.push(pageNumber)
+        pages.push('')
+        continue
+      }
       textBytes += Buffer.byteLength(normalized, 'utf8')
       if (textBytes > MAX_PDF_TEXT_BYTES) throw new Error('PDF 正文超过全文索引容量上限。')
       if (normalized.length === 0) {
@@ -396,7 +456,13 @@ export async function extractPdfPages(
       pages.push(normalized)
     }
     const outline = await extractPdfOutlineFromDoc(doc, wait, signal)
-    return { numPages: doc.numPages, pages, blankPages, outline }
+    return {
+      numPages: doc.numPages,
+      pages,
+      blankPages,
+      ...(failedPages.length === 0 ? {} : { failedPages }),
+      outline,
+    }
   } catch (error: unknown) {
     if (error instanceof Error && error.name === 'PasswordException') {
       throw new Error('PDF 已加密或需要密码，请解锁后重新读取或同步。', { cause: error })

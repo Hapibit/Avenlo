@@ -70,20 +70,18 @@ export class DesktopBackendController<Host extends DesktopBackendHost> {
       try {
         await previous?.cleanup
         delete attempt.cleanup
-        if (attempt.cancelled) return
+        if (this.isAttemptCancelled(attempt)) return
         await prepare()
         // stop() can cancel this attempt while preparation is pending.
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-        if (attempt.cancelled) return
+        if (this.isAttemptCancelled(attempt)) return
         const host = this.createHost((error) => { this.failed(attempt, error) })
         attempt.host = host
         await host.start()
         if (attempt.failure !== undefined) throw attempt.failure
         // stop() can cancel this attempt while the child starts.
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-        if (!attempt.cancelled) this.update({ phase: 'ready' })
+        if (!this.isAttemptCancelled(attempt)) this.update({ phase: 'ready' })
       } catch (error) {
-        const cancelled = attempt.cancelled
+        const cancelled = this.isAttemptCancelled(attempt)
         attempt.cancelled = true
         let failure = error
         try { await this.cleanup(attempt) } catch (cleanupError) {
@@ -126,6 +124,10 @@ export class DesktopBackendController<Host extends DesktopBackendHost> {
   close(): Promise<void> {
     this.closed = true
     return this.stop()
+  }
+
+  private isAttemptCancelled(attempt: Attempt<Host>): boolean {
+    return attempt.cancelled
   }
 
   private cleanup(attempt: Attempt<Host>): Promise<void> {

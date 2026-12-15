@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import BasicCompactionEngine, {
@@ -12,12 +15,14 @@ import {
   resolveConfig,
   resolveTargetPolicy,
 } from '@deepseek-ai/dsh-compaction-basic/src/config.ts'
-import { selectCompactableRange } from '@deepseek-ai/dsh-compaction-basic/src/region.ts'
+import { buildSummarizationInput, selectCompactableRange } from '@deepseek-ai/dsh-compaction-basic/src/region.ts'
 import type { SummarizationInput, SummaryResult } from '@deepseek-ai/dsh-compaction-basic/src/summarizer.ts'
 import LlmRuntime, {
   LlmAdapter,
+  ToolCallId,
   createMessage,
   createSystemMessage,
+  createToolResultMessage,
   createUserMessage,
   type LlmResolvedModelInfo,
   type StreamChunk,
@@ -26,6 +31,7 @@ import LlmRuntime, {
 import SessionStore, { Session, SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
+import ToolResultPruner from '@deepseek-ai/dsh-compaction-tool-result-pruner'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { imageOffloadProjection } from '@deepseek-ai/dsh-compaction-image-offload/projection'
 
@@ -842,5 +848,123 @@ describe('Dual-watermark zero-stall async pre-compaction', () => {
     expect(foldEngine.calls).toHaveLength(2)
     expect(foldEngine.calls[0]?.input.foldMode).toBe('granular')
     expect(foldEngine.calls[1]?.input.foldMode).toBeUndefined()
+  })
+
+  it('orders preCompactRatio strictly below proactiveFold.triggerRatio in all shipped Web presets while preserving 1M ceilings', () => {
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..')
+    for (const preset of ['standard', 'ptc', 'cordis', 'super-agent'] as const) {
+      const yaml = readFileSync(resolve(repoRoot, `packages/bundle/web-app/presets/${preset}.patch.yml`), 'utf8')
+      const preCompactMatch = /^\s+preCompactRatio:\s*([0-9.]+)\s*$/mu.exec(yaml)
+      const proactiveMatch = /^\s+proactiveFold:\s*\r?\n\s+enabled:\s*(true|false)\s*\r?\n\s+triggerRatio:\s*([0-9.]+)\s*$/mu.exec(yaml)
+      expect(preCompactMatch, `${preset} preCompactRatio`).not.toBeNull()
+      expect(proactiveMatch, `${preset} proactiveFold`).not.toBeNull()
+
+      const preCompactRatio = Number(preCompactMatch![1])
+      const proactiveEnabled = proactiveMatch![1] === 'true'
+      const triggerRatio = Number(proactiveMatch![2])
+      expect(proactiveEnabled).toBe(true)
+      expect(preCompactRatio).toBe(0.72)
+      expect(triggerRatio).toBe(0.85)
+      expect(preCompactRatio).toBeLessThan(triggerRatio)
+
+      expect(yaml).toContain('maxProgressiveMaskTokens: 48000')
+      expect(yaml).toContain('maxThresholdTokens: 96000')
+      expect(yaml).toContain('maxRetainTokens: 16384')
+    }
+  })
+
+  it('preserves KV prefix (no contentGeneration churn) and un-starves PreCompactionCache in [preCompactRatio, proactiveFold), and skips input rebuild on hit', async () => {
+    const { ctx } = createRuntime(10_000)
+    new ToolResultPruner(ctx, { thresholdChars: 500, headChars: 120, tailChars: 80 })
+    const engine = new DeferredCompactionEngine(ctx, {
+      auto: false,
+      headroomTokens: 0,
+      maxTokens: 2_048,
+      thresholdRatio: 0.8, // 8_000 tokens
+      retainTokens: 2_400,
+      preCompactRatio: 0.72, // 5_760 tokens
+      progressiveMaskRatio: 0.55, // 4_400 tokens
+      proactiveFold: {
+        enabled: true,
+        triggerRatio: 0.85, // 6_800 tokens
+        minSpanTokens: 500,
+        minToolCalls: 0,
+        retainRecentSubtasks: 1,
+      },
+    })
+
+    // Turn 1 includes a moderate 1,600-char (~400 token) tool result; total sits in [5_760, 6_800).
+    const session = Session.create(SessionId('precompact-kv-unstarved'))
+    session.append('turn/start', { turn: 1 })
+    session.append('system/message', {
+      turn: 1,
+      step: 1,
+      message: createSystemMessage('KV cache preservation system prompt.'),
+    }, { surfaceOp: 'append' })
+    session.append('request/header', {
+      header: { config: { provider: PROVIDER, model: MODEL } },
+      reason: 'initial',
+    })
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: `U1:${'u'.repeat(7_600)}` }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    const callId = ToolCallId('kv-call-1')
+    session.append('step/start', { turn: 1, step: 1 })
+    session.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      stream: [],
+      message: createMessage({
+        role: 'assistant',
+        content: [{ type: 'tool-call', id: callId, name: 'read_file', arguments: '{"path":"a.ts"}' }],
+        source: { kind: 'model', provider: PROVIDER, model: MODEL },
+      }),
+    }, { surfaceOp: 'append' })
+    session.append('tool/call', { turn: 1, step: 1, callId, name: 'read_file', arguments: '{"path":"a.ts"}' })
+    session.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: createToolResultMessage({
+        callId,
+        content: [{ type: 'text', text: 'LOG_DATA\n'.repeat(180) }],
+        isError: false,
+      }),
+    }, { surfaceOp: 'append' })
+    session.append('step/end', { turn: 1, step: 1 })
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    appendTurn(session, 2, 7_600, 1_200)
+    appendTurn(session, 3, 7_600, 1_200)
+    session.append('turn/start', { turn: 4 })
+
+    const tokensBefore = ctx.tokenMeter.measure(session).totalTokens
+    expect(tokensBefore).toBeGreaterThanOrEqual(5_760)
+    expect(tokensBefore).toBeLessThan(6_800)
+
+    // Progressive masking yields inside [preCompactRatio, proactiveFold) so contentGeneration stays 0 (no startsSeries=true)
+    // and PreCompactionCache warms cleanly without starvation!
+    const preResult = await engine.compactIfNeeded(mockAgent(session), 'pressure', SIGNAL)
+    expect(preResult).toBeNull()
+    expect(session.surface.contentGeneration).toBe(0)
+    expect(engine.calls).toHaveLength(1)
+
+    engine.calls[0]!.resolve(makeSummary('warm kv-preserved summary'))
+    await flushMicrotasks()
+
+    // Consuming a ready cache entry via compactRegion lazily skips buildSummarizationInput / deriveEventMessage.
+    const range = selectCompactableRange(session, ctx.tokenMeter.measure(session), 2_400)
+    expect(range).not.toBeNull()
+    const deriveSpy = vi.spyOn(session, 'deriveEventMessage')
+    onTestFinished(() => { deriveSpy.mockRestore() })
+
+    const regionResult = await engine.compactRegion(range!.start, range!.end, mockAgent(session), SIGNAL)
+    expect(engine.calls).toHaveLength(1)
+    expect(regionResult.summary).toEqual([{ type: 'text', text: 'warm kv-preserved summary' }])
+    expect(deriveSpy).not.toHaveBeenCalled()
+
+    // buildSummarizationInput excludes duplicate system head if system seq appears in shadowedSeqs.
+    const rebuilt = buildSummarizationInput(session, session.surface.nodes)
+    const systemCount = rebuilt.messages.filter(m => m.role === 'system').length
+    expect(systemCount).toBe(1)
   })
 })

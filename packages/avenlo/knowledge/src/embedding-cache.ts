@@ -5,6 +5,7 @@
  */
 
 import { addAbortListener } from 'node:events'
+import { toAbortError } from './abort-error.ts'
 import { isKnowledgeVector } from './local-embedding.ts'
 
 /** Default maximum number of query embeddings retained per cache instance. */
@@ -56,11 +57,6 @@ function toCompactUsableVector(raw: readonly number[] | undefined): Float32Array
     compact[index] = value
   }
   return nonZero ? compact : undefined
-}
-
-function toAbortRejection(signal: AbortSignal): unknown {
-  const reason: unknown = signal.reason
-  return reason instanceof Error ? reason : new DOMException('The operation was aborted.', 'AbortError')
 }
 
 /**
@@ -228,8 +224,7 @@ export class QueryEmbeddingCache {
       const cleanup = addAbortListener(signal, () => {
         if (finished) return
         finished = true
-        // oxlint-disable-next-line typescript/prefer-promise-reject-errors -- Preserve the exact cancellation reason.
-        reject(toAbortRejection(signal))
+        reject(toAbortError(signal))
       })
       work.then(
         (value) => {
@@ -252,7 +247,7 @@ export class QueryEmbeddingCache {
     flight.waiters += 1
     return new Promise<readonly number[] | undefined>((resolve, reject) => {
       let done = false
-      const releaseWaiter = (abortReason?: unknown): void => {
+      const releaseWaiter = (abortReason?: Error): void => {
         if (done) return
         done = true
         abortCleanup?.[Symbol.dispose]()
@@ -267,9 +262,8 @@ export class QueryEmbeddingCache {
       const abortCleanup = signal === undefined
         ? undefined
         : addAbortListener(signal, () => {
-          const reason = toAbortRejection(signal)
+          const reason = toAbortError(signal)
           releaseWaiter(reason)
-          // oxlint-disable-next-line typescript/prefer-promise-reject-errors -- Preserve the exact cancellation reason.
           reject(reason)
         })
       flight.promise.then(

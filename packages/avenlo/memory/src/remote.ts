@@ -9,7 +9,7 @@ import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import type { MemoryStore } from './store.ts'
 import type { MemoryHost } from './approval.ts'
-import type { MemoryCardEditDiff, MemoryCardScanReport, MemoryDecision, MemoryDomain, MemoryDraft, MemoryDreamHygieneResult, MemoryHealthReport, MemoryId, MemoryKind, MemoryMastery, MemoryOverview, MemoryRecallStrategy, MemoryScope, MemoryView, MemoryCategory, MemoryWriteResult, MemoryRevertResult, MemoryProposal, MemoryRecord, MemoryOwnerFilter, MemoryOwnerCommand, MemoryOwnerPlan, MemoryOwnerResult, MemoryOwnerQuery, MemoryLedgerReport, MemoryConsolidateTrigger, MemoryConsolidateResult, MemoryPetDigestItem } from './types.ts'
+import type { MemoryCardEditDiff, MemoryCardScanReport, MemoryDecision, MemoryDomain, MemoryDraft, MemoryDreamHygieneResult, MemoryHealthReport, MemoryId, MemoryKind, MemoryMastery, MemoryOverview, MemoryRecallStrategy, MemoryScope, MemoryView, MemoryCategory, MemoryWriteResult, MemoryRevertResult, MemoryProposal, MemoryRecord, MemoryOwnerFilter, MemoryOwnerCommand, MemoryOwnerPlan, MemoryOwnerResult, MemoryOwnerQuery, MemoryLedgerReport, MemoryConsolidateTrigger, MemoryConsolidateResult, MemoryPetDigestItem, SessionMemoryLens, SessionMemoryPolicy } from './types.ts'
 import { enrichMemoryCardsWithModel } from './llm-index.ts'
 import { memoryView } from './workspace.ts'
 import { isLiveNonSubagentRoot } from './subagent-bridge.ts'
@@ -29,36 +29,7 @@ export const MAX_BACKGROUND_REVIEW_CHARS = 4_096
 /** 后台记忆整理流式回退的单次超时上限（毫秒）。 */
 export const BACKGROUND_REVIEW_TIMEOUT_MS = 30_000
 /** 巩固 prompt 最大字符上限，确保低于 tryGenerateEphemeral 的 8000 字符门限。 */
-export const MAX_CONSOLIDATE_PROMPT_CHARS = 7_600
-/** 按 sessionId 隔离的进程内单飞锁，避免同会话并发巩固产生重复写盘。 */
-const PARSE_FAILURE_BACKOFF_MS = [5 * 60_000, 15 * 60_000, 30 * 60_000, 60 * 60_000] as const
-const MAX_BACKOFF_SESSIONS = 256
-const parseFailureBackoff = new Map<string, { readonly failures: number; readonly nextRetryAt: number }>()
-
-function recordParseFailureBackoff(sessionKey: string, now: number): void {
-  const prev = parseFailureBackoff.get(sessionKey)
-  const failures = (prev?.failures ?? 0) + 1
-  const delay = PARSE_FAILURE_BACKOFF_MS[Math.min(failures - 1, PARSE_FAILURE_BACKOFF_MS.length - 1)] ?? 60 * 60_000
-  parseFailureBackoff.delete(sessionKey)
-  if (parseFailureBackoff.size >= MAX_BACKOFF_SESSIONS) {
-    const oldest = parseFailureBackoff.keys().next().value
-    if (oldest !== undefined) parseFailureBackoff.delete(oldest)
-  }
-  parseFailureBackoff.set(sessionKey, { failures, nextRetryAt: now + delay })
-}
-
-function clearParseFailureBackoff(sessionKey: string): void {
-  parseFailureBackoff.delete(sessionKey)
-}
-
-function isParseFailureBackedOff(sessionKey: string, now: number): boolean {
-  const entry = parseFailureBackoff.get(sessionKey)
-  if (entry === undefined) return false
-  if (now >= entry.nextRetryAt) return false
-  return true
-}
-
-const inFlightConsolidations = new Set<string>()
+const MAX_CONSOLIDATE_PROMPT_CHARS = 7_600
 
 const pickLowReasoningEffort: ConfigureCall = (
   controls: Readonly<LlmCallControls>,
@@ -243,6 +214,7 @@ const MEMORY_REVIEW_INSTRUCTION = '请检查下面这些当前会话可见的长
   '只提出候选建议，不要编造用户事实，也不要要求删除用户没有明确要求删除的内容。' +
   '每条不超过 60 字，最多 5 条，按“- 建议：…”输出；没有需要整理的条目就输出“- 无”。'
 
+/** 会话记忆巩固提取器的系统级指令文本。 */
 export const CONSOLIDATE_INSTRUCTION = [
   '你是海马体记忆巩固提取器。请根据下面给出的当前会话真实用户原话片段，宁缺毋滥，提取 0 到 5 条值得长期或阶段性记住的候选记忆（没有高价值长期信息则直接输出 []）。',
   '严格要求：',
@@ -251,6 +223,7 @@ export const CONSOLIDATE_INSTRUCTION = [
   '3. 冲突覆盖与冗余合并优先以用户最新表述为准：若候选是对下方已有长期记忆的更正、偏好反转或状态更新，必须填写真实 replaces ID 替换旧记忆；若下方存在两条及以上高度重叠的碎片旧记忆可归并为一条更精炼的陈述，可填写 merge 数组（至少 2 个真实旧记忆 ID，且不可与 replaces 同时使用），避免新旧冲突或冗余碎片并存；每条 seqs 必须引用下方真实出现的 [seq=N] 序号。',
 ].join('\n')
 
+/** 桌宠自由聊全局记忆巩固提取器的系统级指令文本。 */
 export const PET_CONSOLIDATE_INSTRUCTION = [
   '你是海马体记忆巩固提取器。请根据下面给出的桌宠自由聊（avenlo-pet）真实用户原话片段，宁缺毋滥，提取 0 到 5 条值得长期或阶段性记住的候选记忆（没有高价值长期信息则直接输出 []）。',
   '严格要求：',
@@ -286,6 +259,7 @@ function toHygieneSummary(hygiene: MemoryDreamHygieneResult): NonNullable<Memory
   }
 }
 
+/** 远端巩固提取器返回的单条结构化候选记忆。 */
 export interface ExtractedConsolidationCandidate {
   readonly category: 'user_fact' | 'shared_experience'
   readonly text: string
@@ -296,6 +270,11 @@ export interface ExtractedConsolidationCandidate {
   readonly merge?: readonly string[]
 }
 
+/**
+ * 从巩固模型原始输出中提取并校验结构化候选记忆 JSON 数组。
+ * @param rawText - 远端模型返回的原始文本（允许包含 Markdown 代码围栏）。
+ * @returns 解析状态标记与清洗校验后的候选记忆列表。
+ */
 export function parseConsolidatedCandidates(rawText: string): {
   readonly ok: boolean
   readonly candidates: ExtractedConsolidationCandidate[]
@@ -405,9 +384,15 @@ export async function consolidateCues(options: {
   signal: AbortSignal
   observe?: ObserveSessionEvents
   recallStrategy?: MemoryRecallStrategy
+  trackBackgroundTask?: <T>(task: Promise<T>) => Promise<T>
 }): Promise<MemoryConsolidateResult> {
   const { ctx, store, trigger, signal } = options
   signal.throwIfAborted()
+  const runtimeDb = store.getRuntimeDb()
+  if (runtimeDb.isClosed()) {
+    return { committed: [], drafts: [], skippedReason: 'in-flight' }
+  }
+  const consolidation = store.getConsolidationRegistry()
   const trimmedSessionId = options.sessionId.trim()
   if (trimmedSessionId.length === 0) {
     return { committed: [], drafts: [], skippedReason: 'missing-session-id' }
@@ -442,8 +427,8 @@ export async function consolidateCues(options: {
   const targetSessionId = isPetSession ? SessionId(trimmedSessionId) : agent.session.id
   const unconsolidated = store.listUnconsolidatedCues(targetSessionId)
   if (trigger === 'manual') {
-    clearParseFailureBackoff(targetSessionId)
-  } else if (unconsolidated.length > 0 && isParseFailureBackedOff(targetSessionId, Date.now())) {
+    consolidation.clearParseFailure(targetSessionId)
+  } else if (unconsolidated.length > 0 && consolidation.isParseBackedOff(targetSessionId, Date.now())) {
     return { committed: [], drafts: [], skippedReason: 'parse-failed-backoff' }
   }
   if (unconsolidated.length === 0 && trigger !== 'dream') {
@@ -452,7 +437,7 @@ export async function consolidateCues(options: {
   if (agent.status !== 'idle' || agent.inbox.nextTurn.length + agent.inbox.nextStep.length > 0) {
     return { committed: [], drafts: [], skippedReason: 'agent-busy' }
   }
-  if (inFlightConsolidations.has(targetSessionId)) {
+  if (consolidation.isInFlight(targetSessionId)) {
     return { committed: [], drafts: [], skippedReason: 'in-flight' }
   }
   const prelimView = isPetSession ? { sessionId: targetSessionId } : memoryView(ctx, targetSessionId)
@@ -462,16 +447,16 @@ export async function consolidateCues(options: {
       ? `workspace:${prelimView.workspaceId}`
       : `session:${targetSessionId}`
   const leaseOwnerId = `${String(process.pid)}:${targetSessionId}:${randomUUID().slice(0, 8)}`
-  const lease = store.getRuntimeDb().acquireConsolidationLease(leaseScopeKey, leaseOwnerId, 60_000)
+  const lease = runtimeDb.acquireConsolidationLease(leaseScopeKey, leaseOwnerId, 60_000)
   if (lease === undefined) {
     return { committed: [], drafts: [], skippedReason: 'in-flight' }
   }
   const assertLeaseValid = () => {
-    if (!store.getRuntimeDb().isConsolidationLeaseValid(lease)) {
+    if (runtimeDb.isClosed() || !runtimeDb.isConsolidationLeaseValid(lease)) {
       throw new Error('memory: consolidation lease expired')
     }
   }
-  inFlightConsolidations.add(targetSessionId)
+  consolidation.enterFlight(targetSessionId)
   const baseCommitSeq = store.getCommitSeq()
   try {
     if (unconsolidated.length === 0 && trigger === 'dream') {
@@ -639,15 +624,15 @@ export async function consolidateCues(options: {
     if (rawResponse === undefined) {
       return { committed: [], drafts: [], skippedReason: 'llm-failed' }
     }
-    if (!store.getRuntimeDb().isConsolidationLeaseValid(lease)) {
+    if (runtimeDb.isClosed() || !runtimeDb.isConsolidationLeaseValid(lease)) {
       return { committed: [], drafts: [], skippedReason: 'in-flight' }
     }
     const parsed = parseConsolidatedCandidates(rawResponse)
     if (!parsed.ok) {
-      if (trigger !== 'manual') recordParseFailureBackoff(targetSessionId, Date.now())
+      if (trigger !== 'manual') consolidation.recordParseFailure(targetSessionId, Date.now())
       return { committed: [], drafts: [], skippedReason: 'parse-failed' }
     }
-    clearParseFailureBackoff(targetSessionId)
+    consolidation.clearParseFailure(targetSessionId)
     const committed: MemoryConsolidateResult['committed'] = []
     const drafts: MemoryConsolidateResult['drafts'] = []
     const vetoedCueSeqs = new Set<number>()
@@ -924,7 +909,7 @@ export async function consolidateCues(options: {
       )
     }
     let hygieneSummary: MemoryConsolidateResult['hygieneSummary']
-    if (trigger === 'dream' && !signal.aborted && store.getRuntimeDb().isConsolidationLeaseValid(lease)) {
+    if (trigger === 'dream' && !signal.aborted && !runtimeDb.isClosed() && runtimeDb.isConsolidationLeaseValid(lease)) {
       try {
         const hygiene = await store.runDreamHygiene({ view, signal, maxDrafts: 2, beforeCommit: assertLeaseValid })
         for (const staged of hygiene.stagedDrafts) {
@@ -939,18 +924,22 @@ export async function consolidateCues(options: {
         throw hygieneError
       }
     }
-    if (committed.length > 0 && !signal.aborted) {
+    if (committed.length > 0 && !signal.aborted && !runtimeDb.isClosed()) {
       if (options.recallStrategy === 'model-first') {
-        void enrichMemoryCardsWithModel({ ctx, agent, store, view, signal, maxBatch: 8 }).catch(() => {})
+        const task = enrichMemoryCardsWithModel({ ctx, agent, store, view, signal, maxBatch: 8 }).catch(() => {})
+        void options.trackBackgroundTask?.(task)
       }
       if (store.getResolvedEmbedding().mode !== 'lexical') {
-        void store.warmVectorsAsync(signal, 32).catch(() => {})
+        const task = store.warmVectorsAsync(signal, 32).catch(() => {})
+        void options.trackBackgroundTask?.(task)
       }
     }
     return { committed, drafts, ...(hygieneSummary === undefined ? {} : { hygieneSummary }) }
   } finally {
-    inFlightConsolidations.delete(targetSessionId)
-    store.getRuntimeDb().releaseConsolidationLease(lease)
+    consolidation.leaveFlight(targetSessionId)
+    if (!runtimeDb.isClosed()) {
+      runtimeDb.releaseConsolidationLease(lease)
+    }
   }
 }
 
@@ -982,6 +971,7 @@ export class MemoryUiRemote extends TypertRemoteService {
     private readonly lifetime: AbortSignal,
     private readonly observe?: ObserveSessionEvents,
     private readonly getRecallStrategy?: () => MemoryRecallStrategy,
+    private readonly trackBackgroundTask?: <T>(task: Promise<T>) => Promise<T>,
   ) {
     super(ctx, 'avenloMemoryUi', { namespace: 'avenloMemory' })
   }
@@ -1435,15 +1425,20 @@ export class MemoryUiRemote extends TypertRemoteService {
   }> {
     const combined = this.resolveOwnerSignal(signal)
     const effectiveTrigger = trigger === 'compaction' ? 'compaction' : 'manual'
-    const primary = await consolidateSessionCues({
-      ctx: this.ctx,
-      store: this.store,
-      sessionId,
-      trigger: effectiveTrigger,
-      signal: combined,
-      ...(this.observe === undefined ? {} : { observe: this.observe }),
-      ...(this.getRecallStrategy === undefined ? {} : { recallStrategy: this.getRecallStrategy() }),
-    })
+    const runTrackedConsolidation = (targetId: string, observeFn?: ObserveSessionEvents) => {
+      const task = consolidateSessionCues({
+        ctx: this.ctx,
+        store: this.store,
+        sessionId: targetId,
+        trigger: effectiveTrigger,
+        signal: combined,
+        ...(observeFn === undefined ? {} : { observe: observeFn }),
+        ...(this.getRecallStrategy === undefined ? {} : { recallStrategy: this.getRecallStrategy() }),
+        ...(this.trackBackgroundTask === undefined ? {} : { trackBackgroundTask: this.trackBackgroundTask }),
+      })
+      return this.trackBackgroundTask === undefined ? task : this.trackBackgroundTask(task)
+    }
+    const primary = await runTrackedConsolidation(sessionId, this.observe)
     if (isPetEphemeralSession(sessionId.trim()) || combined.aborted) {
       return primary
     }
@@ -1456,14 +1451,7 @@ export class MemoryUiRemote extends TypertRemoteService {
     let petConsolidatedAny = false
     for (const petSessionId of petSessionIds) {
       if (isSignalAborted(combined)) break
-      const petResult = await consolidateSessionCues({
-        ctx: this.ctx,
-        store: this.store,
-        sessionId: petSessionId,
-        trigger: effectiveTrigger,
-        signal: combined,
-        ...(this.getRecallStrategy === undefined ? {} : { recallStrategy: this.getRecallStrategy() }),
-      })
+      const petResult = await runTrackedConsolidation(petSessionId)
       if (petResult.committed.length > 0 || petResult.drafts.length > 0) {
         petConsolidatedAny = true
         committed.push(...petResult.committed)
@@ -1869,6 +1857,57 @@ export class MemoryUiRemote extends TypertRemoteService {
     await this.store.syncIfStaleOnDisk().catch(() => false)
     combined.throwIfAborted()
     return this.store.runDreamHygiene({ signal: combined })
+  }
+
+  /**
+   * 读取当前根会话的临时记忆滤镜模式与单条忽略清单（纯内存，不落盘）。
+   * @param agent - 当前选中的活跃根 Agent。
+   * @param signal - 请求取消信号。
+   * @returns 当前会话的临时记忆策略。
+   */
+  @Remote
+  getSessionPolicy(agent: Agent, signal: AbortSignal): Promise<SessionMemoryPolicy> {
+    const { view } = this.control(agent, signal)
+    return Promise.resolve(this.store.getSessionPolicy(view.sessionId))
+  }
+
+  /**
+   * 切换当前根会话的临时记忆滤镜模式（`'full'` 懂我 / `'workspace'` 仅本项目 / `'incognito'` 无痕）。
+   * @param agent - 当前选中的活跃根 Agent。
+   * @param lens - 目标记忆滤镜模式。
+   * @param signal - 请求取消信号。
+   * @returns 更新后的会话临时记忆策略。
+   */
+  @Remote
+  setSessionLens(agent: Agent, lens: SessionMemoryLens, signal: AbortSignal): Promise<SessionMemoryPolicy> {
+    const { view } = this.control(agent, signal)
+    return Promise.resolve(this.store.setSessionLens(view.sessionId, lens))
+  }
+
+  /**
+   * 仅在当前会话临时忽略指定记忆条目（不删除或修改长期记忆库真源）。
+   * @param agent - 当前选中的活跃根 Agent。
+   * @param id - 需要本会话临时忽略的记忆 ID。
+   * @param signal - 请求取消信号。
+   * @returns 更新后的会话临时记忆策略。
+   */
+  @Remote
+  muteRecordForSession(agent: Agent, id: MemoryId, signal: AbortSignal): Promise<SessionMemoryPolicy> {
+    const { view } = this.control(agent, signal)
+    return Promise.resolve(this.store.muteRecordForSession(view.sessionId, id))
+  }
+
+  /**
+   * 恢复当前会话中被临时忽略的指定记忆条目。
+   * @param agent - 当前选中的活跃根 Agent。
+   * @param id - 需要恢复的记忆 ID。
+   * @param signal - 请求取消信号。
+   * @returns 更新后的会话临时记忆策略。
+   */
+  @Remote
+  unmuteRecordForSession(agent: Agent, id: MemoryId, signal: AbortSignal): Promise<SessionMemoryPolicy> {
+    const { view } = this.control(agent, signal)
+    return Promise.resolve(this.store.unmuteRecordForSession(view.sessionId, id))
   }
 }
 

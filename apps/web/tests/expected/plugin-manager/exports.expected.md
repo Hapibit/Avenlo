@@ -2,7 +2,7 @@
 - button "卸载 @fixture/bundle": 卸载
 - switch "启用 @fixture/bundle"
 - heading "@fixture/bundle" [level=3]
-- text: v0.0.1
+- text: v0.0.1 已停用
 - paragraph:
   - code: "@fixture/bundle"
 - paragraph: Registry description for the fixture bundle.

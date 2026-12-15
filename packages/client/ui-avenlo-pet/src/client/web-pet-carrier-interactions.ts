@@ -1,4 +1,5 @@
 /** Per-slot pointer drag/slingshot physics, tactile hitbox/affect escalation, keyboard, and file-drop handlers. */
+import { isImeComposing } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PetDesktopEvent, PetDroppedInlineImage } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import type { PetActionMeta } from '@deepseek-ai/dsh-avenlo-pet/types'
 import { chooseClick, chooseDrag } from './schedule.ts'
@@ -689,7 +690,7 @@ export function bindSlotStageInteractions(host: WebPetSlotInteractionHost): WebP
   stage.addEventListener('pointermove', handlePointerMoveEvent)
 
   hitbox.addEventListener('keydown', (event) => {
-    if (event.isComposing || event.key === 'Process' || Reflect.get(event, 'keyCode') === 229) return
+    if (isImeComposing(event) || event.key === 'Process') return
     if (event.key !== 'Enter' && event.key !== ' ') return
     event.preventDefault()
     event.stopPropagation()

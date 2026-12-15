@@ -1,11 +1,12 @@
 /** Open verified workspace citations from a settled Tool result or the settings search. */
 import { useEffect, useId, useMemo, useRef, useState, type JSX } from 'react'
+import { isImeComposing } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { HostObservable, InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ToolCallBlock, ToolChatData } from '@deepseek-ai/dsh-client-ui-chat/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-documentpreview/client'
 import type { Context } from '@deepseek-ai/cordis'
 import { fetchKnowledgeOriginal, verifiedPdfCitations, type KnowledgeCitation } from './knowledge-citation.ts'
-import { formatKnowledgeError, isKnowledgeImeComposing, type NS } from './locales.ts'
+import { formatKnowledgeError, type NS } from './locales.ts'
 import css from './KnowledgeCitations.module.css'
 
 /** Render one physical page from a Host-verified original. */
@@ -33,7 +34,7 @@ type TurnCitationProps = Pick<PropsRuntime<'conversation.chat.turnTail'>,
 const EMPTY_ROWS: readonly ToolChatData[] = []
 
 function citationKey({ workspaceId, libraryId, path, sha256, revisionId, page }: KnowledgeCitation): string {
-  return JSON.stringify([workspaceId, libraryId ?? '', path, sha256, revisionId, page])
+  return `${workspaceId}\0${libraryId ?? ''}\0${path}\0${sha256}\0${revisionId}\0${page}`
 }
 
 /**
@@ -48,9 +49,13 @@ export function KnowledgeTurnCitations({
   const removed = useSession(state => state.removed)
   const workspaceId = useWorkspaces((state) => {
     if (state.error !== null) return undefined
-    const workspaces = state.items.filter(item => item.sessionIds.includes(sessionId))
-    if (workspaces.length > 1) return undefined
-    return workspaces.length === 1 ? workspaces[0]?.workspaceId : ''
+    let matchedId: string | undefined
+    for (const item of state.items) {
+      if (!item.sessionIds.includes(sessionId)) continue
+      if (matchedId !== undefined) return undefined
+      matchedId = item.workspaceId
+    }
+    return matchedId ?? ''
   })
   const closing = turn.data.get('turn-tail')?.closing
   const rows = useChat((snapshot) => {
@@ -59,7 +64,7 @@ export function KnowledgeTurnCitations({
     return snapshot.nodes.turnDataSource(turn.turn, 'tool-call').getSnapshot()
   })
   const citations = useMemo(() => citationsInAnswer(rows, seq, workspaceId), [rows, seq, workspaceId])
-  return <KnowledgeCitations key={JSON.stringify([sessionId, workspaceId, turn.turn])} citations={citations} sessionId={sessionId}
+  return <KnowledgeCitations key={`${sessionId}\0${workspaceId ?? ''}\0${turn.turn}`} citations={citations} sessionId={sessionId}
     t={t} renderOriginal={renderOriginal} {...(prefillDraft === undefined ? {} : { prefillDraft })} />
 }
 
@@ -239,7 +244,7 @@ function OriginalPage({ citation, sessionId, renderOriginal, t, close, prefillDr
       }
     }}
     onKeyDown={(event) => {
-      if (event.key === 'Escape' && !isKnowledgeImeComposing(event)) {
+      if (event.key === 'Escape' && !isImeComposing(event)) {
         event.stopPropagation()
         return
       }

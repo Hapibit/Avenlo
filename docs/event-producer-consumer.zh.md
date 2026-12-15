@@ -32,33 +32,33 @@
 | `app-boot/config-reload` | `emit` | [`packages/boot/app-boot/src/index.ts:54`](../packages/boot/app-boot/src/index.ts) | [`app-boot`](../packages/boot/app-boot) (`emit`) | [`settings`](../packages/settings/settings) |
 | `approval/request` | `waterfall` | [`packages/interaction/user-approval/src/types.ts:109`](../packages/interaction/user-approval/src/types.ts) | [`user-approval`](../packages/interaction/user-approval) (`waterfall`) | [`acp`](../packages/acp/acp), `remotes` |
 | `authorization/settled` | `emit` | [`packages/credentials/authorization/src/index.ts:57`](../packages/credentials/authorization/src/index.ts) | [`authorization`](../packages/credentials/authorization) (`events.dispatch`) | - |
-| `avenlo/attention-escalation-changed` | `emit` | [`packages/avenlo/companion/src/index.ts:122`](../packages/avenlo/companion/src/index.ts) | `companion` (`emit`) | `companion` |
-| `avenlo/companion-life-generated` | `emit` | [`packages/avenlo/companion/src/index.ts:110`](../packages/avenlo/companion/src/index.ts) | `companion` (`emit`) | `pet`, `voice` |
-| `avenlo/companion-life-generated` | `emit` | [`packages/avenlo/pet/src/index.ts:43`](../packages/avenlo/pet/src/index.ts) | `companion` (`emit`) | `pet`, `voice` |
+| `avenlo/attention-escalation-changed` | `emit` | [`packages/avenlo/companion/src/index.ts:119`](../packages/avenlo/companion/src/index.ts) | `companion` (`emit`) | `companion` |
+| `avenlo/companion-life-generated` | `emit` | [`packages/avenlo/companion/src/index.ts:107`](../packages/avenlo/companion/src/index.ts) | `companion` (`emit`) | `pet`, `voice` |
+| `avenlo/companion-life-generated` | `emit` | [`packages/avenlo/pet/src/index.ts:44`](../packages/avenlo/pet/src/index.ts) | `companion` (`emit`) | `pet`, `voice` |
 | `avenlo/companion-life-generated` | `emit` | [`packages/avenlo/voice/src/index.ts:142`](../packages/avenlo/voice/src/index.ts) | `companion` (`emit`) | `pet`, `voice` |
-| `avenlo/companion-updated` | `emit` | [`packages/avenlo/companion/src/index.ts:116`](../packages/avenlo/companion/src/index.ts) | `companion` (`emit`) | `voice` |
+| `avenlo/companion-updated` | `emit` | [`packages/avenlo/companion/src/index.ts:113`](../packages/avenlo/companion/src/index.ts) | `companion` (`emit`) | `voice` |
 | `avenlo/companion-updated` | `emit` | [`packages/avenlo/voice/src/index.ts:136`](../packages/avenlo/voice/src/index.ts) | `companion` (`emit`) | `voice` |
 | `avenlo/knowledge-revision-changed` | `emit` | [`packages/avenlo/knowledge/src/events.ts:23`](../packages/avenlo/knowledge/src/events.ts) | `knowledge` (`emit`) | `practice` |
 | `avenlo/knowledge-revision-changed` | `emit` | [`packages/avenlo/practice/src/mandate.ts:41`](../packages/avenlo/practice/src/mandate.ts) | `knowledge` (`emit`) | `practice` |
-| `avenlo/memory-changed` | `emit` | [`packages/avenlo/companion/src/index.ts:135`](../packages/avenlo/companion/src/index.ts) | `memory` (`emit`) | `companion`, `voice` |
-| `avenlo/memory-changed` | `emit` | [`packages/avenlo/memory/src/index.ts:112`](../packages/avenlo/memory/src/index.ts) | `memory` (`emit`) | `companion`, `voice` |
+| `avenlo/memory-changed` | `emit` | [`packages/avenlo/companion/src/index.ts:132`](../packages/avenlo/companion/src/index.ts) | `memory` (`emit`) | `companion`, `voice` |
+| `avenlo/memory-changed` | `emit` | [`packages/avenlo/memory/src/index.ts:113`](../packages/avenlo/memory/src/index.ts) | `memory` (`emit`) | `companion`, `voice` |
 | `avenlo/memory-changed` | `emit` | [`packages/avenlo/voice/src/index.ts:124`](../packages/avenlo/voice/src/index.ts) | `memory` (`emit`) | `companion`, `voice` |
-| `avenlo/memory-updated` | `emit` | [`packages/avenlo/memory/src/index.ts:121`](../packages/avenlo/memory/src/index.ts) | `memory` (`emit`) | `voice` |
+| `avenlo/memory-updated` | `emit` | [`packages/avenlo/memory/src/index.ts:122`](../packages/avenlo/memory/src/index.ts) | `memory` (`emit`) | `voice` |
 | `avenlo/memory-updated` | `emit` | [`packages/avenlo/voice/src/index.ts:130`](../packages/avenlo/voice/src/index.ts) | `memory` (`emit`) | `voice` |
-| `avenlo/observation-consent-changed` | `emit` | [`packages/avenlo/observation/src/index.ts:181`](../packages/avenlo/observation/src/index.ts) | `observation` (`emit`) | `practice` |
+| `avenlo/observation-consent-changed` | `emit` | [`packages/avenlo/observation/src/index.ts:287`](../packages/avenlo/observation/src/index.ts) | `observation` (`emit`) | `practice` |
 | `avenlo/observation-consent-changed` | `emit` | [`packages/avenlo/practice/src/mandate.ts:31`](../packages/avenlo/practice/src/mandate.ts) | `observation` (`emit`) | `practice` |
-| `avenlo/panic-silent` | `emit` | [`packages/avenlo/companion/src/index.ts:98`](../packages/avenlo/companion/src/index.ts) | `companion` (`emit`) | `companion`, `observation`, `pet`, `practice`, `voice` |
-| `avenlo/panic-silent` | `emit` | [`packages/avenlo/observation/src/index.ts:168`](../packages/avenlo/observation/src/index.ts) | `companion` (`emit`) | `companion`, `observation`, `pet`, `practice`, `voice` |
-| `avenlo/panic-silent` | `emit` | [`packages/avenlo/pet/src/index.ts:31`](../packages/avenlo/pet/src/index.ts) | `companion` (`emit`) | `companion`, `observation`, `pet`, `practice`, `voice` |
+| `avenlo/panic-silent` | `emit` | [`packages/avenlo/companion/src/index.ts:95`](../packages/avenlo/companion/src/index.ts) | `companion` (`emit`) | `companion`, `observation`, `pet`, `practice`, `voice` |
+| `avenlo/panic-silent` | `emit` | [`packages/avenlo/observation/src/index.ts:274`](../packages/avenlo/observation/src/index.ts) | `companion` (`emit`) | `companion`, `observation`, `pet`, `practice`, `voice` |
+| `avenlo/panic-silent` | `emit` | [`packages/avenlo/pet/src/index.ts:32`](../packages/avenlo/pet/src/index.ts) | `companion` (`emit`) | `companion`, `observation`, `pet`, `practice`, `voice` |
 | `avenlo/panic-silent` | `emit` | [`packages/avenlo/practice/src/mandate.ts:51`](../packages/avenlo/practice/src/mandate.ts) | `companion` (`emit`) | `companion`, `observation`, `pet`, `practice`, `voice` |
 | `avenlo/panic-silent` | `emit` | [`packages/avenlo/voice/src/index.ts:112`](../packages/avenlo/voice/src/index.ts) | `companion` (`emit`) | `companion`, `observation`, `pet`, `practice`, `voice` |
-| `avenlo/pedagogy-transfer-check` | `emit` | [`packages/avenlo/memory/src/index.ts:135`](../packages/avenlo/memory/src/index.ts) | `practice` (`emit`) | `memory` |
+| `avenlo/pedagogy-transfer-check` | `emit` | [`packages/avenlo/memory/src/index.ts:136`](../packages/avenlo/memory/src/index.ts) | `practice` (`emit`) | `memory` |
 | `avenlo/pedagogy-transfer-check` | `emit` | [`packages/avenlo/practice/src/index.ts:163`](../packages/avenlo/practice/src/index.ts) | `practice` (`emit`) | `memory` |
 | `avenlo/practice-boundary-changed` | `emit` | [`packages/avenlo/practice/src/mandate.ts:25`](../packages/avenlo/practice/src/mandate.ts) | `practice` (`emit`) | `practice` |
 | `avenlo/practice-verified` | `emit` | [`packages/avenlo/practice/src/index.ts:155`](../packages/avenlo/practice/src/index.ts) | `practice` (`emit`) | - |
-| `avenlo/silent-changed` | `emit` | [`packages/avenlo/companion/src/index.ts:104`](../packages/avenlo/companion/src/index.ts) | `companion` (`emit`) | `companion`, `observation`, `pet`, `practice`, `voice` |
-| `avenlo/silent-changed` | `emit` | [`packages/avenlo/observation/src/index.ts:174`](../packages/avenlo/observation/src/index.ts) | `companion` (`emit`) | `companion`, `observation`, `pet`, `practice`, `voice` |
-| `avenlo/silent-changed` | `emit` | [`packages/avenlo/pet/src/index.ts:37`](../packages/avenlo/pet/src/index.ts) | `companion` (`emit`) | `companion`, `observation`, `pet`, `practice`, `voice` |
+| `avenlo/silent-changed` | `emit` | [`packages/avenlo/companion/src/index.ts:101`](../packages/avenlo/companion/src/index.ts) | `companion` (`emit`) | `companion`, `observation`, `pet`, `practice`, `voice` |
+| `avenlo/silent-changed` | `emit` | [`packages/avenlo/observation/src/index.ts:280`](../packages/avenlo/observation/src/index.ts) | `companion` (`emit`) | `companion`, `observation`, `pet`, `practice`, `voice` |
+| `avenlo/silent-changed` | `emit` | [`packages/avenlo/pet/src/index.ts:38`](../packages/avenlo/pet/src/index.ts) | `companion` (`emit`) | `companion`, `observation`, `pet`, `practice`, `voice` |
 | `avenlo/silent-changed` | `emit` | [`packages/avenlo/practice/src/mandate.ts:57`](../packages/avenlo/practice/src/mandate.ts) | `companion` (`emit`) | `companion`, `observation`, `pet`, `practice`, `voice` |
 | `avenlo/silent-changed` | `emit` | [`packages/avenlo/voice/src/index.ts:118`](../packages/avenlo/voice/src/index.ts) | `companion` (`emit`) | `companion`, `observation`, `pet`, `practice`, `voice` |
 | `commands/change` | `emit` | [`packages/interaction/commands/src/types.ts:89`](../packages/interaction/commands/src/types.ts) | [`commands`](../packages/interaction/commands) (`events.dispatch`) | `remotes` |
@@ -90,7 +90,7 @@
 | `hmr/reload` | `emit` | [`packages/boot/hmr/src/index.ts:40`](../packages/boot/hmr/src/index.ts) | [`hmr`](../packages/boot/hmr) (`emit`) | - |
 | `llm/adapters-updated` | `emit` | [`packages/llm/llm/src/types.ts:23`](../packages/llm/llm/src/types.ts) | [`llm`](../packages/llm/llm) (`events.dispatch`) | [`acp`](../packages/acp/acp), `companion`, `explain`, `remotes`, [`token-meter`](../packages/llm/token-meter) |
 | `llm/stream` | `waterfall` | [`packages/llm/llm/src/index.ts:75`](../packages/llm/llm/src/index.ts) | [`llm`](../packages/llm/llm) (`waterfall`) | [`llm-replay`](../packages/test-support/llm-replay), [`session-checkpoint-policy`](../packages/session/session-checkpoint-policy), [`session-title`](../packages/session/session-title) |
-| `loader/volatile-update` | `emit` | [`packages/avenlo/memory/src/index.ts:127`](../packages/avenlo/memory/src/index.ts) | - | [`cua`](../packages/experimental/cua), [`llm-deepseek`](../packages/llm/llm-deepseek), [`llm-deepseek-api-key`](../packages/llm/llm-deepseek-api-key), [`llm-pi-ai`](../packages/llm/llm-pi-ai), `memory`, [`plugin-market`](../packages/boot/plugin-market), `product-analytics`, `speech-to-text` |
+| `loader/volatile-update` | `emit` | [`packages/avenlo/memory/src/index.ts:128`](../packages/avenlo/memory/src/index.ts) | - | [`cua`](../packages/experimental/cua), [`llm-deepseek`](../packages/llm/llm-deepseek), [`llm-deepseek-api-key`](../packages/llm/llm-deepseek-api-key), [`llm-pi-ai`](../packages/llm/llm-pi-ai), `memory`, [`plugin-market`](../packages/boot/plugin-market), `product-analytics`, `speech-to-text` |
 | `permission-presets/catalog-changed` | `emit` | [`packages/interaction/permission-presets/src/types.ts:48`](../packages/interaction/permission-presets/src/types.ts) | [`permission-presets`](../packages/interaction/permission-presets) (`events.dispatch`) | `remotes` |
 | `plugin-manager/changed` | `emit` | [`packages/boot/plugin-manager/src/types.ts:269`](../packages/boot/plugin-manager/src/types.ts) | [`plugin-manager`](../packages/boot/plugin-manager) (`emit`) | `remotes` |
 | `plugin-manager/install-log` | `emit` | [`packages/boot/plugin-manager/src/types.ts:275`](../packages/boot/plugin-manager/src/types.ts) | [`plugin-manager`](../packages/boot/plugin-manager) (`emit`) | `remotes` |

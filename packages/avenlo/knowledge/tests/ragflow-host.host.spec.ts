@@ -102,6 +102,8 @@ it('requires a self-managed RAGFlow endpoint and binding before persisting an up
   await expect(ownerRemote.ragflowRuntimeStatus(signal)).resolves.toEqual(expectedRuntime)
   await expect(ownerRemote.ragflowRuntimeStart(signal)).resolves.toEqual(expectedRuntime)
   await expect(ownerRemote.ragflowRuntimeStop(signal)).resolves.toEqual(expectedRuntime)
+  await expect(ownerRemote.listLibraries(signal))
+    .rejects.toMatchObject({ isDSHRemoteError: true, code: 'knowledge/libraries-unsupported' })
   await expect(upload(fixtureName, fixtureText)).resolves.toMatchObject({
     ok: false, error: { code: 'knowledge/ragflow-unavailable' },
   })

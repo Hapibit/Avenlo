@@ -1,8 +1,7 @@
 /** Accessible keyboard shortcuts cheatsheet modal for the Avenlo Graph Workbench. */
-import { Modal } from '@deepseek-ai/dsh-client-ui-primitives'
+import { isImeComposing, Modal } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useEffect } from 'react'
 import type * as React from 'react'
-import { isImeComposing } from './graph-tab-helpers.ts'
 import type { GraphKey } from './locales.ts'
 import css from './GraphTab.module.css'
 

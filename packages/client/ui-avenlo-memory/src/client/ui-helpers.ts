@@ -1,20 +1,4 @@
-/** Shared IME composition guard and user-friendly error formatting helpers for memory & companion UI. */
-
-/**
- * Detect whether a keyboard event occurred during an active IME composition session.
- * @param event React or native keyboard event.
- * @returns True when composing (`isComposing` or legacy `keyCode === 229`).
- */
-export function isImeComposing(event: {
-  readonly isComposing?: boolean | undefined
-  readonly keyCode?: number | undefined
-  readonly nativeEvent?: { readonly isComposing?: boolean | undefined; readonly keyCode?: number | undefined } | undefined
-}): boolean {
-  return event.isComposing === true
-    || event.nativeEvent?.isComposing === true
-    || event.keyCode === 229
-    || event.nativeEvent?.keyCode === 229
-}
+/** User-friendly error formatting and browser file upload/download helpers for memory & companion UI. */
 
 /**
  * Map raw transport/abort exceptions to localized user-facing copy while preserving domain messages.

@@ -2213,6 +2213,13 @@ importers:
       '@deepseek-ai/dsh-user-questions':
         specifier: workspace:*
         version: link:../../interaction/user-questions
+    optionalDependencies:
+      '@trycua/cua-driver':
+        specifier: 0.28.0
+        version: 0.28.0
+      koffi:
+        specifier: 3.1.1
+        version: 3.1.1
 
   packages/avenlo/pet:
     dependencies:
@@ -4727,6 +4734,9 @@ importers:
       '@deepseek-ai/dsh-client-ui-input-trigger':
         specifier: workspace:*
         version: link:../ui-input-trigger
+      '@deepseek-ai/dsh-client-ui-layout':
+        specifier: workspace:*
+        version: link:../ui-layout
       '@deepseek-ai/dsh-client-ui-primitives':
         specifier: workspace:*
         version: link:../ui-primitives

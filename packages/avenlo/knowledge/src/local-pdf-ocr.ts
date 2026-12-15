@@ -4,6 +4,7 @@ import { addAbortListener } from 'node:events'
 import { existsSync } from 'node:fs'
 import { isAbsolute, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { toAbortError } from './abort-error.ts'
 import { MAX_PDF_INDEX_PAGES, MAX_PDF_PAGE_CHARS, MAX_PDF_TEXT_BYTES } from './parsers.ts'
 import type {
   KnowledgeLocalPdfOcrStatus,
@@ -316,11 +317,11 @@ interface ActiveOcrRequest {
   readonly requestedPages: readonly number[]
   readonly worker: WorkerSlot
   settled: boolean
-  pendingError?: { readonly value: unknown }
+  pendingError?: { readonly value: Error }
   readonly timeout: ReturnType<typeof setTimeout>
   abort: Disposable | undefined
   readonly resolve: (pages: readonly KnowledgeOcrPage[]) => void
-  readonly reject: (reason: unknown) => void
+  readonly reject: (reason: Error) => void
 }
 
 interface QueuedOcrRequest {
@@ -329,7 +330,7 @@ interface QueuedOcrRequest {
   readonly pages: readonly number[]
   readonly signal: AbortSignal | undefined
   readonly resolve: (pages: readonly KnowledgeOcrPage[]) => void
-  readonly reject: (reason: unknown) => void
+  readonly reject: (reason: Error) => void
   abort: Disposable | undefined
 }
 
@@ -399,7 +400,7 @@ export class PersistentLocalPdfOcrHost {
   private loopPromise: Promise<void> | undefined
   private disposed = false
   private disposePromise: Promise<void> | undefined
-  private preparingReject: ((reason: unknown) => void) | undefined
+  private preparingReject: ((reason: Error) => void) | undefined
 
   constructor(options: PersistentLocalPdfOcrHostOptions = {}) {
     this.idleTimeoutMs = Math.max(1, Math.trunc(options.idleTimeoutMs ?? OCR_IDLE_TIMEOUT_MS))
@@ -461,9 +462,7 @@ export class PersistentLocalPdfOcrHost {
           this.waiting.splice(index, 1)
           queued.abort?.[Symbol.dispose]()
           queued.abort = undefined
-          const reason: unknown = signal.reason
-          // oxlint-disable-next-line typescript/prefer-promise-reject-errors -- Preserve the exact cancellation reason.
-          reject(reason)
+          reject(toAbortError(signal))
         })
       }
       this.waiting.push(queued)
@@ -666,7 +665,7 @@ export class PersistentLocalPdfOcrHost {
 
   private settleActive(
     active: ActiveOcrRequest,
-    outcome: { readonly ok: true; readonly pages: readonly KnowledgeOcrPage[] } | { readonly ok: false; readonly error: unknown },
+    outcome: { readonly ok: true; readonly pages: readonly KnowledgeOcrPage[] } | { readonly ok: false; readonly error: Error },
   ): void {
     if (active.settled) return
     active.settled = true
@@ -682,7 +681,7 @@ export class PersistentLocalPdfOcrHost {
     }
   }
 
-  private failAndKillActive(active: ActiveOcrRequest, error: unknown): void {
+  private failAndKillActive(active: ActiveOcrRequest, error: Error): void {
     if (active.pendingError === undefined) {
       active.pendingError = { value: error }
     }
@@ -730,7 +729,7 @@ export class PersistentLocalPdfOcrHost {
       const pages = readRecognizedPages(message.pages, active.requestedPages)
       this.settleActive(active, { ok: true, pages })
     } catch (error) {
-      this.failAndKillActive(active, error)
+      this.failAndKillActive(active, error instanceof Error ? error : new Error(String(error)))
     }
   }
 
@@ -795,8 +794,7 @@ export class PersistentLocalPdfOcrHost {
       item.abort?.[Symbol.dispose]()
       item.abort = undefined
       if (item.signal?.aborted) {
-        const reason: unknown = item.signal.reason
-        item.reject(reason)
+        item.reject(toAbortError(item.signal))
         continue
       }
       await this.executeQueued(item)
@@ -806,7 +804,7 @@ export class PersistentLocalPdfOcrHost {
   private async executeQueued(item: QueuedOcrRequest): Promise<void> {
     const configKey = `${item.config.runtimeDirectory}\0${item.config.modelDirectory}`
     const itemState = { settled: false }
-    const rejectItem = (reason: unknown): void => {
+    const rejectItem = (reason: Error): void => {
       if (itemState.settled) return
       itemState.settled = true
       item.reject(reason)
@@ -819,7 +817,7 @@ export class PersistentLocalPdfOcrHost {
       const abortDuringShutdown = item.signal === undefined
         ? undefined
         : addAbortListener(item.signal, () => {
-          rejectItem(item.signal?.reason)
+          rejectItem(toAbortError(item.signal))
         })
       this.preparingReject = rejectItem
       try {
@@ -838,8 +836,7 @@ export class PersistentLocalPdfOcrHost {
       return
     }
     if (item.signal?.aborted) {
-      const reason: unknown = item.signal.reason
-      rejectItem(reason)
+      rejectItem(toAbortError(item.signal))
       return
     }
 
@@ -860,8 +857,7 @@ export class PersistentLocalPdfOcrHost {
     }
 
     if (item.signal?.aborted) {
-      const reason: unknown = item.signal.reason
-      rejectItem(reason)
+      rejectItem(toAbortError(item.signal))
       return
     }
 
@@ -892,7 +888,7 @@ export class PersistentLocalPdfOcrHost {
       this.activeRequest = active
       if (item.signal !== undefined) {
         active.abort = addAbortListener(item.signal, () => {
-          this.failAndKillActive(active, item.signal?.reason)
+          this.failAndKillActive(active, toAbortError(item.signal))
         })
       }
       if (active.settled) return
@@ -1035,9 +1031,7 @@ export async function inspectLocalPdfOcr(
       child.kill('SIGKILL')
       finish(() => {
         if (callerAborted) {
-          const reason: unknown = signal?.reason
-          // oxlint-disable-next-line typescript/prefer-promise-reject-errors -- Preserve the exact cancellation reason.
-          reject(reason)
+          reject(toAbortError(signal))
           return
         }
         resolve({ ready: false, items: defaultSkippedChecklist(), failureReason: 'subprocess_crashed' })
@@ -1052,9 +1046,7 @@ export async function inspectLocalPdfOcr(
     child.once('close', (code) => {
       finish(() => {
         if (callerAborted) {
-          const reason: unknown = signal?.reason
-          // oxlint-disable-next-line typescript/prefer-promise-reject-errors -- Preserve the exact cancellation reason.
-          reject(reason)
+          reject(toAbortError(signal))
           return
         }
         const normalized = code === 0 ? normalizeInspectionReport(rawReply) : undefined

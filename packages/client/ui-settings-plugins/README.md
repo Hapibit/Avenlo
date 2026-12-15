@@ -1,5 +1,5 @@
 ---
-description: "Built-in plugins settings section for the dsh web client: the Settings navigation entry and the tab chrome that feature-owned tabs register into."
+description: "Compatibility entry for profiles that load the former Plugins settings section."
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Use the **Built-in plugins** settings section to inspect the plugins this deployment ships. The section is a shell: it owns the navigation entry and the tab row, and every tab in it is registered by another plugin — the read-only inventory ships one. Configuring a built-in plugin happens on the sidebar's Plugins page, where each official plugin's own companion package registers its page.
+Existing profiles can continue loading this package. Open **Plugins → Built-in** to inspect the inventory.
 
 ## Table of Contents
 
@@ -25,9 +25,9 @@ Use the **Built-in plugins** settings section to inspect the plugins this deploy
 <a id="use-this-package"></a>
 ## Use this package
 
-Open **Built-in plugins** in Settings. [ui-settings-plugin-inventory](../ui-settings-plugin-inventory/README.md) contributes the inventory as the section's one tab, shown as the page itself; a second registered tab turns the row into tabs. A deployment whose composition contributes no tab shows the section's empty line.
+[ui-settings-plugin-inventory](../ui-settings-plugin-inventory/README.md) contributes the read-only list to the Plugins page.
 
-To contribute a tab, register into `settings.plugins.tab` with an `id`, an `order`, and a localized `label`; the section renders the entries in order and mounts a tab on its first selection. Feature copy stays in the registering plugin's dictionary.
+Contribute new tabs to `plugins.tab` with an `id`, an `order` and a localized `label`.
 
 -----
 
@@ -37,7 +37,7 @@ To contribute a tab, register into `settings.plugins.tab` with an `id`, an `orde
 <details>
 <summary>Implementation internals — click to expand</summary>
 
-The section declares `settings.plugins.tab`, a root list slot whose labels become ordered tabs; a lone contribution renders as the page itself, and a tab stays mounted after its first selection so search and the inventory snapshot survive switching. The section's `inject` projects the slot's ledger into ordered rows whose labels follow the active locale, cached until the ledger version or the locale revision moves. The Host half is an empty `apply`, present only so the package holds a Loader row the client module system serves the browser half for.
+The host entry is inert. The client retains the legacy types and dictionaries and contributes no `settings.section` entry.
 
 </details>
 
@@ -56,7 +56,7 @@ The section declares `settings.plugins.tab`, a root list slot whose labels becom
 <a id="model-experience"></a>
 ## Model Experience
 
-None, as the package is a browser-side settings surface that registers no model surface.
+None. The compatibility entry has no model-facing behavior.
 
 #### KV Cache effect
 
@@ -66,7 +66,7 @@ None; this package neither assembles nor sends a provider request.
 
 <a id="known-limitations-and-deferred-work"></a>
 
-- **The section has no tab of its own** — it renders its empty line until a feature plugin registers one; the shell cannot fill the section alone.
+- The legacy `settings.plugins.tab` slot has no runtime owner. Migrate contributions to `plugins.tab`.
 
 <a id="dev-note"></a>
 ### Dev Note

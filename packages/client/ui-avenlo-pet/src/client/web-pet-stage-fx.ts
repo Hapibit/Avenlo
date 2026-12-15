@@ -30,7 +30,7 @@ export interface WebPetStageFxHandle {
   soothe(fadeMs?: number): void
   /** 更新或清除双击弹弓拉射的虚线皮筋与反向瞄准指示线。 */
   setSlingshotLine(input: WebPetSlingshotLineInput | null): void
-  /** 在指定视口坐标周围绽放一组粉色爱心微粒。 */
+  /** 在指定视口坐标周围绽放一组爱心微粒。 */
   burstHearts(x: number, y: number, count?: number): void
   /** 在指定视口坐标周围绽放一组星光微粒。 */
   burstSparkles(x: number, y: number, count?: number): void
@@ -730,7 +730,7 @@ export function renderShatterWeb(
     ctx.restore()
   }
 
-  // 2. 5–6 块半透明三角 / 四边形折射玻璃切面（斜向冷灰蓝→纯白渐变，浅暗双背景均通透立体）
+  // 2. 5–6 块半透明三角 / 四边形折射玻璃切面（斜向中性灰→纯白渐变，浅暗双背景均通透立体）
   const facetReveal = clamp((spreadRatio - 0.14) / 0.45, 0, 1) * webAlpha
   if (facetReveal > 0.01) {
     ctx.save()
@@ -743,7 +743,7 @@ export function renderShatterWeb(
           facet.gradEnd.x,
           facet.gradEnd.y,
         )
-        grad.addColorStop(0, `rgba(71, 108, 152, ${(0.13 * facetReveal).toFixed(3)})`)
+        grad.addColorStop(0, `rgba(88, 88, 94, ${(0.13 * facetReveal).toFixed(3)})`)
         grad.addColorStop(0.52, `rgba(186, 230, 253, ${(0.1 * facetReveal).toFixed(3)})`)
         grad.addColorStop(1, `rgba(255, 255, 255, ${(0.4 * facetReveal).toFixed(3)})`)
         ctx.fillStyle = grad
@@ -779,7 +779,7 @@ export function renderShatterWeb(
     ctx.restore()
   }
 
-  drawCrackPass(`rgba(15, 23, 42, ${(0.38 * webAlpha).toFixed(3)})`, 2.45, 1.28, 0.98, 0.7, 0.7)
+  drawCrackPass(`rgba(31, 31, 35, ${(0.38 * webAlpha).toFixed(3)})`, 2.45, 1.28, 0.98, 0.7, 0.7)
   drawCrackPass(`rgba(96, 165, 250, ${(0.45 * webAlpha).toFixed(3)})`, 2.25, 1.16, 0.88, -0.45, -0.45)
   drawCrackPass(`rgba(255, 255, 255, ${(0.92 * webAlpha).toFixed(3)})`, 1.6, 0.84, 0.62, 0, 0)
 
@@ -787,7 +787,7 @@ export function renderShatterWeb(
   ctx.save()
   ctx.translate(0.65, 0.65)
   if (traceClosedPolygon(ctx, state.craterCore)) {
-    ctx.fillStyle = `rgba(15, 23, 42, ${(0.32 * webAlpha).toFixed(3)})`
+    ctx.fillStyle = `rgba(31, 31, 35, ${(0.32 * webAlpha).toFixed(3)})`
     ctx.fill()
   }
   ctx.restore()
@@ -801,7 +801,7 @@ export function renderShatterWeb(
         state.cx + 10,
         state.cy + 10,
       )
-      craterGrad.addColorStop(0, `rgba(71, 108, 152, ${(0.28 * webAlpha).toFixed(3)})`)
+      craterGrad.addColorStop(0, `rgba(88, 88, 94, ${(0.28 * webAlpha).toFixed(3)})`)
       craterGrad.addColorStop(0.48, `rgba(186, 230, 253, ${(0.58 * webAlpha).toFixed(3)})`)
       craterGrad.addColorStop(1, `rgba(255, 255, 255, ${(0.88 * webAlpha).toFixed(3)})`)
       ctx.fillStyle = craterGrad
@@ -817,7 +817,7 @@ export function renderShatterWeb(
   if (traceClosedPolygon(ctx, state.craterInner)) {
     ctx.fillStyle = `rgba(255, 255, 255, ${(0.94 * webAlpha).toFixed(3)})`
     ctx.fill()
-    ctx.strokeStyle = `rgba(15, 23, 42, ${(0.34 * webAlpha).toFixed(3)})`
+    ctx.strokeStyle = `rgba(31, 31, 35, ${(0.34 * webAlpha).toFixed(3)})`
     ctx.lineWidth = 0.75
     ctx.stroke()
   }
@@ -840,7 +840,7 @@ export function renderShatterWeb(
         ctx.fillStyle = `rgba(186, 230, 253, ${(alpha * 0.42).toFixed(3)})`
         ctx.fill()
         ctx.lineJoin = 'miter'
-        ctx.strokeStyle = `rgba(15, 23, 42, ${(alpha * 0.28).toFixed(3)})`
+        ctx.strokeStyle = `rgba(31, 31, 35, ${(alpha * 0.28).toFixed(3)})`
         ctx.lineWidth = 1.0
         ctx.stroke()
       }
@@ -1029,7 +1029,7 @@ export function createWebPetStageFx(): WebPetStageFxHandle {
     const alpha = Math.min(0.62, 0.28 + clampedPower * 0.14)
     ctx.save()
     ctx.globalAlpha = alpha
-    ctx.strokeStyle = 'rgba(219, 39, 119, 1)'
+    ctx.strokeStyle = doc.body.hasAttribute('data-ds-dark-theme') ? '#3094ff' : '#0071e3'
     ctx.lineWidth = Math.min(3.4, 1.6 + clampedPower * 0.7)
     ctx.lineCap = 'round'
     ctx.setLineDash([6, 5])

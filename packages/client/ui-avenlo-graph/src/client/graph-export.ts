@@ -1,5 +1,25 @@
-/** Pure offline graph exporters (Markdown outline, Mermaid flowchart, standalone SVG) and Windows-safe filenames. */
-import { formatSourceRef, type FrameColor, type GraphEdgeRecord, type GraphNodeRecord, type GraphSourceRef, type GraphType } from './graph.ts'
+/** Pure offline graph exporters (Markdown, Mermaid, SVG), canvas SVG/PNG export, and Windows-safe download helpers. */
+import {
+  buildGraphEdgeRoutingHints,
+  computeOrthogonalEdgePath,
+  parallelEdgeSlot,
+  resolveEdgeAnchors,
+  routeEdge,
+  type EdgeRoutingMode,
+  type GraphNodeHintBox,
+} from './edge-path.ts'
+import {
+  formatSourceRef,
+  isFrameNode,
+  isMaterialNode,
+  type AnyGraphNode,
+  type FrameColor,
+  type GraphEdge,
+  type GraphEdgeRecord,
+  type GraphNodeRecord,
+  type GraphSourceRef,
+  type GraphType,
+} from './graph.ts'
 
 /** Supported offline export formats for an Avenlo graph document. */
 export type GraphExportFormat = 'markdown' | 'mermaid' | 'svg'
@@ -20,9 +40,17 @@ export interface GraphExportDocument {
 /** Options controlling standalone offline SVG generation. */
 export interface GraphSvgExportOptions {
   /** Color theme applied to the rendered SVG surface and cards; defaults to `'light'`. */
-  readonly theme?: GraphExportSvgTheme
+  readonly theme?: GraphExportSvgTheme | undefined
   /** Outer canvas margin in SVG user units; defaults to `48`. */
-  readonly padding?: number
+  readonly padding?: number | undefined
+}
+
+/** Options controlling live canvas SVG/PNG image export. */
+export interface GraphExportOptions {
+  /** Graph title used for the accessible `<title>` element and suggested download filename. */
+  readonly title?: string | undefined
+  /** Active canvas edge routing mode; defaults to `'orthogonal'`. */
+  readonly routingMode?: EdgeRoutingMode | undefined
 }
 
 /** Structured offline export payload keyed by {@link GraphExportFormat}. */
@@ -105,10 +133,11 @@ const MAX_FILENAME_STEM_CODEPOINTS = 80
 
 const WINDOWS_RESERVED_BASENAME = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$/iu
 
-const EXPORT_EXTENSION_BY_FORMAT: Readonly<Record<GraphExportFormat, '.md' | '.mmd' | '.svg'>> = {
+const EXPORT_EXTENSION_BY_FORMAT: Readonly<Record<GraphExportFormat | 'png', '.md' | '.mmd' | '.svg' | '.png'>> = {
   markdown: '.md',
   mermaid: '.mmd',
   svg: '.svg',
+  png: '.png',
 }
 
 const FRAME_ACCENT_HEX: Readonly<Record<FrameColor, string>> = {
@@ -120,32 +149,33 @@ const FRAME_ACCENT_HEX: Readonly<Record<FrameColor, string>> = {
   rose: '#E11D48',
 }
 
+// Standalone SVGs cannot resolve the application theme variables.
 const SVG_PALETTES: Readonly<Record<GraphExportSvgTheme, SvgPalette>> = {
   light: {
-    canvasBg: '#F8FAFC',
+    canvasBg: '#F5F6F8',
     cardBg: '#FFFFFF',
-    cardBorder: '#CBD5E1',
+    cardBorder: '#D2D2D7',
     noteBg: '#FFFBEB',
     noteBorder: '#D97706',
-    ink: '#0F172A',
-    muted: '#475569',
-    edgeStroke: '#2563EB',
+    ink: '#1D1D1F',
+    muted: '#48484C',
+    edgeStroke: '#0071E3',
     pillBg: '#FFFFFF',
-    pillBorder: '#CBD5E1',
+    pillBorder: '#D2D2D7',
     frameFillOpacity: '0.08',
     frameStrokeOpacity: '0.45',
   },
   dark: {
-    canvasBg: '#0F172A',
-    cardBg: '#1E293B',
-    cardBorder: '#475569',
+    canvasBg: '#161618',
+    cardBg: '#1F1F23',
+    cardBorder: '#48484C',
     noteBg: '#292524',
     noteBorder: '#F59E0B',
-    ink: '#F8FAFC',
-    muted: '#94A3B8',
-    edgeStroke: '#60A5FA',
-    pillBg: '#1E293B',
-    pillBorder: '#475569',
+    ink: '#F5F5F7',
+    muted: '#C7C7CC',
+    edgeStroke: '#3094FF',
+    pillBg: '#1F1F23',
+    pillBorder: '#48484C',
     frameFillOpacity: '0.14',
     frameStrokeOpacity: '0.55',
   },
@@ -628,15 +658,6 @@ function formatMarkdownNodeBullet(
 }
 
 /**
- * Determine whether a graph document contains zero nodes and zero frames.
- * @param doc - Graph document to inspect.
- * @returns `true` when there is nothing exportable on the canvas.
- */
-export function isGraphExportEmpty(doc: GraphExportDocument): boolean {
-  return doc.nodes.length === 0
-}
-
-/**
  * Export an Avenlo graph document into a clean, readable Markdown outline grouped by frames,
  * preserving node `sources` citations as Markdown footnotes and `childGraph` / `parentGraph` hierarchy metadata.
  * @param doc - Graph document containing nodes, frames, and edges.
@@ -822,6 +843,212 @@ export function exportGraphToMermaid(doc: GraphExportDocument): string {
   return `${lines.join('\n')}\n`
 }
 
+function canvasBoxOfNode(node: AnyGraphNode): Box {
+  if (isFrameNode(node)) {
+    return {
+      x: node.position.x,
+      y: node.position.y,
+      width: node.measured?.width ?? node.width ?? 520,
+      height: node.measured?.height ?? node.height ?? DEFAULT_FRAME_HEIGHT,
+    }
+  }
+  const fallbackW = isMaterialNode(node) ? DEFAULT_MATERIAL_WIDTH : DEFAULT_CARD_WIDTH
+  const fallbackH = isMaterialNode(node) ? DEFAULT_MATERIAL_HEIGHT : DEFAULT_CARD_HEIGHT
+  return {
+    x: node.position.x,
+    y: node.position.y,
+    width: node.measured?.width ?? node.width ?? fallbackW,
+    height: node.measured?.height ?? node.height ?? fallbackH,
+  }
+}
+
+function readThemeVar(style: CSSStyleDeclaration | undefined, name: string, fallback: string): string {
+  const value = style?.getPropertyValue(name).trim()
+  return value !== undefined && value !== '' ? value : fallback
+}
+
+function readCanvasSvgPalette(): SvgPalette {
+  const docStyle = typeof document !== 'undefined' && typeof getComputedStyle === 'function'
+    ? getComputedStyle(document.documentElement)
+    : undefined
+  const base = SVG_PALETTES.light
+  return {
+    canvasBg: readThemeVar(docStyle, '--dsw-alias-bg-base', base.canvasBg),
+    cardBg: readThemeVar(docStyle, '--dsw-alias-bg-layer-1', base.cardBg),
+    cardBorder: readThemeVar(docStyle, '--dsw-alias-border-l3', base.cardBorder),
+    noteBg: readThemeVar(docStyle, '--dsw-alias-bg-layer-1', base.cardBg),
+    noteBorder: readThemeVar(docStyle, '--dsw-alias-state-warn-primary', base.noteBorder),
+    ink: readThemeVar(docStyle, '--dsw-alias-label-primary', base.ink),
+    muted: readThemeVar(docStyle, '--dsw-alias-label-secondary', base.muted),
+    edgeStroke: readThemeVar(docStyle, '--dsw-alias-state-business-primary', base.edgeStroke),
+    pillBg: readThemeVar(docStyle, '--dsw-alias-bg-layer-1', base.pillBg),
+    pillBorder: readThemeVar(docStyle, '--dsw-alias-border-l3', base.pillBorder),
+    frameFillOpacity: '0.06',
+    frameStrokeOpacity: '0.38',
+  }
+}
+
+interface SvgFrameItem {
+  readonly id: string
+  readonly label: string
+  readonly color: FrameColor
+  readonly box: Box
+}
+
+interface SvgNodeItem {
+  readonly id: string
+  readonly title: string
+  readonly body: string
+  readonly isNote: boolean
+  readonly box: Box
+}
+
+interface SvgEdgeItem {
+  readonly id: string
+  readonly path: string
+  readonly midX: number
+  readonly midY: number
+  readonly label: string
+  readonly dashed: boolean
+}
+
+interface SvgScene {
+  readonly title: string
+  readonly palette: SvgPalette
+  readonly padding: number
+  readonly minHeight: number
+  readonly boxes: readonly Box[]
+  readonly frames: readonly SvgFrameItem[]
+  readonly edges: readonly SvgEdgeItem[]
+  readonly nodes: readonly SvgNodeItem[]
+}
+
+function renderSvgScene(scene: SvgScene): string {
+  const { palette } = scene
+  let viewX = 0
+  let viewY = 0
+  let width = EMPTY_SVG_WIDTH
+  let height = EMPTY_SVG_HEIGHT
+
+  if (scene.boxes.length > 0) {
+    let minX = Number.POSITIVE_INFINITY
+    let minY = Number.POSITIVE_INFINITY
+    let maxX = Number.NEGATIVE_INFINITY
+    let maxY = Number.NEGATIVE_INFINITY
+    for (const box of scene.boxes) {
+      minX = Math.min(minX, box.x)
+      minY = Math.min(minY, box.y)
+      maxX = Math.max(maxX, box.x + box.width)
+      maxY = Math.max(maxY, box.y + box.height)
+    }
+    if (Number.isFinite(minX) && Number.isFinite(minY) && Number.isFinite(maxX) && Number.isFinite(maxY)) {
+      viewX = Math.floor(minX - scene.padding)
+      viewY = Math.floor(minY - scene.padding)
+      width = Math.max(320, Math.ceil(maxX - minX + scene.padding * 2))
+      height = Math.max(scene.minHeight, Math.ceil(maxY - minY + scene.padding * 2))
+    }
+  }
+
+  const frameElements = scene.frames.map((frame) => {
+    const { box } = frame
+    const accent = FRAME_ACCENT_HEX[frame.color]
+    const maxUnits = Math.max(10, Math.floor((box.width - 42) / 7.2))
+    const frameLine = wrapSvgLines(frame.label || frame.id, maxUnits, 1)[0] ?? frame.id
+    return [
+      `  <g data-frame-id="${escapeXml(frame.id)}">`,
+      `    <rect x="${roundCoord(box.x)}" y="${roundCoord(box.y)}" width="${roundCoord(box.width)}" height="${roundCoord(box.height)}" rx="14" fill="${accent}" fill-opacity="${palette.frameFillOpacity}" stroke="${accent}" stroke-opacity="${palette.frameStrokeOpacity}" stroke-width="1.25"/>`,
+      `    <circle cx="${roundCoord(box.x + 18)}" cy="${roundCoord(box.y + 20)}" r="4.5" fill="${accent}"/>`,
+      `    <text x="${roundCoord(box.x + 30)}" y="${roundCoord(box.y + 24.5)}" fill="${escapeXml(palette.ink)}" font-size="13.5" font-weight="600">${escapeXml(frameLine)}</text>`,
+      '  </g>',
+    ].join('\n')
+  })
+
+  const edgeElements = scene.edges.map((edge) => {
+    const dashed = edge.dashed ? ' stroke-dasharray="6 4"' : ''
+    const cleanEdgeName = normalizeInline(edge.label)
+    const pillMarkup = cleanEdgeName === ''
+      ? []
+      : (() => {
+        const display = wrapSvgLines(cleanEdgeName, 24, 1)[0] ?? cleanEdgeName
+        const approxUnits = Array.from(display).reduce(
+          (sum, ch) => sum + (/[\u2E80-\u9FFF\uFF00-\uFFEF]/u.test(ch) ? 1.8 : 1),
+          0,
+        )
+        const pillW = Math.max(44, Math.min(200, Math.ceil(approxUnits * 7.2 + 20)))
+        const pillH = 22
+        return [
+          `    <rect x="${roundCoord(edge.midX - pillW / 2)}" y="${roundCoord(edge.midY - pillH / 2)}" width="${roundCoord(pillW)}" height="${String(pillH)}" rx="11" fill="${escapeXml(palette.pillBg)}" stroke="${escapeXml(palette.pillBorder)}" stroke-width="0.9"/>`,
+          `    <text x="${roundCoord(edge.midX)}" y="${roundCoord(edge.midY + 4)}" text-anchor="middle" fill="${escapeXml(palette.muted)}" font-size="11" font-weight="500">${escapeXml(display)}</text>`,
+        ]
+      })()
+    return [
+      `  <g data-edge-id="${escapeXml(edge.id)}">`,
+      `    <path d="${escapeXml(edge.path)}" fill="none" stroke="${escapeXml(palette.edgeStroke)}" stroke-width="1.75" marker-end="url(#avenlo-graph-arrow)"${dashed}/>`,
+      ...pillMarkup,
+      '  </g>',
+    ].join('\n')
+  })
+
+  const nodeElements = scene.nodes.map((node) => {
+    const { box, isNote } = node
+    const cardFill = isNote ? palette.noteBg : palette.cardBg
+    const cardStroke = isNote ? palette.noteBorder : palette.cardBorder
+    const strokeWidth = isNote ? '1.4' : '1.1'
+    const headingUnits = Math.max(10, Math.floor((box.width - 28) / 7.2))
+    const bodyUnits = Math.max(12, Math.floor((box.width - 28) / 6.4))
+    const headingLines = wrapSvgLines(node.title || node.id, headingUnits, 2)
+    const effectiveHeadingLines = headingLines.length > 0 ? headingLines : [node.id]
+    const bodyLines = wrapSvgLines(node.body, bodyUnits, 3)
+
+    const headingLineHeight = 18
+    const bodyLineHeight = 15.5
+    const gapBetween = bodyLines.length > 0 ? 6 : 0
+    const blockHeight = effectiveHeadingLines.length * headingLineHeight
+      + gapBetween
+      + bodyLines.length * bodyLineHeight
+    const blockTop = box.y + Math.max(14, (box.height - blockHeight) / 2)
+    const firstHeadingBaseline = blockTop + 13.5
+    const cx = box.x + box.width / 2
+
+    const headingTspans = effectiveHeadingLines
+      .map((line, index) => `<tspan x="${roundCoord(cx)}" dy="${index === 0 ? '0' : String(headingLineHeight)}">${escapeXml(line)}</tspan>`)
+      .join('')
+    const bodyBaseline = firstHeadingBaseline + (effectiveHeadingLines.length - 1) * headingLineHeight + gapBetween + 14
+    const bodyMarkup = bodyLines.length === 0
+      ? []
+      : [
+        `    <text x="${roundCoord(cx)}" y="${roundCoord(bodyBaseline)}" text-anchor="middle" fill="${escapeXml(palette.muted)}" font-size="11.5">${bodyLines
+          .map((line, index) => `<tspan x="${roundCoord(cx)}" dy="${index === 0 ? '0' : String(bodyLineHeight)}">${escapeXml(line)}</tspan>`)
+          .join('')}</text>`,
+      ]
+
+    return [
+      `  <g data-node-id="${escapeXml(node.id)}">`,
+      `    <rect x="${roundCoord(box.x)}" y="${roundCoord(box.y)}" width="${roundCoord(box.width)}" height="${roundCoord(box.height)}" rx="12" fill="${escapeXml(cardFill)}" stroke="${escapeXml(cardStroke)}" stroke-width="${strokeWidth}"/>`,
+      `    <text x="${roundCoord(cx)}" y="${roundCoord(firstHeadingBaseline)}" text-anchor="middle" fill="${escapeXml(palette.ink)}" font-size="13.5" font-weight="600">${headingTspans}</text>`,
+      ...bodyMarkup,
+      '  </g>',
+    ].join('\n')
+  })
+
+  const docTitleLines = scene.title === '' ? [] : [`  <title>${escapeXml(scene.title)}</title>`]
+
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${String(width)}" height="${String(height)}" viewBox="${String(viewX)} ${String(viewY)} ${String(width)} ${String(height)}" font-family="system-ui,-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif">`,
+    ...docTitleLines,
+    '  <defs>',
+    `    <marker id="avenlo-graph-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="${escapeXml(palette.edgeStroke)}"/></marker>`,
+    '  </defs>',
+    `  <rect x="${String(viewX)}" y="${String(viewY)}" width="${String(width)}" height="${String(height)}" fill="${escapeXml(palette.canvasBg)}"/>`,
+    ...frameElements,
+    ...edgeElements,
+    ...nodeElements,
+    '</svg>',
+    '',
+  ].join('\n')
+}
+
 /**
  * Export an Avenlo graph document into a self-contained, 100% offline vector SVG document.
  * Computes a padded bounding box across all frames and nodes, escapes all XML content,
@@ -843,161 +1070,268 @@ export function exportGraphToSvg(
 
   const boxById = new Map<string, Box>(doc.nodes.map(node => [node.id, boxOfNode(node)]))
 
-  let viewX = 0
-  let viewY = 0
-  let width = EMPTY_SVG_WIDTH
-  let height = EMPTY_SVG_HEIGHT
-
-  if (boxById.size > 0) {
-    let minX = Number.POSITIVE_INFINITY
-    let minY = Number.POSITIVE_INFINITY
-    let maxX = Number.NEGATIVE_INFINITY
-    let maxY = Number.NEGATIVE_INFINITY
-    for (const box of boxById.values()) {
-      minX = Math.min(minX, box.x)
-      minY = Math.min(minY, box.y)
-      maxX = Math.max(maxX, box.x + box.width)
-      maxY = Math.max(maxY, box.y + box.height)
-    }
-    if (Number.isFinite(minX) && Number.isFinite(minY) && Number.isFinite(maxX) && Number.isFinite(maxY)) {
-      viewX = Math.floor(minX - padding)
-      viewY = Math.floor(minY - padding)
-      width = Math.max(320, Math.ceil(maxX - minX + padding * 2))
-      height = Math.max(200, Math.ceil(maxY - minY + padding * 2))
-    }
-  }
-
   // Paint outer frames before nested frames by sorting area descending.
-  const frames = doc.nodes
+  const frames: SvgFrameItem[] = doc.nodes
     .filter(isFrameRecord)
     .sort((left, right) => {
       const leftBox = boxById.get(left.id)
       const rightBox = boxById.get(right.id)
       return (rightBox === undefined ? 0 : rectArea(rightBox)) - (leftBox === undefined ? 0 : rectArea(leftBox))
     })
-  const nonFrames = doc.nodes.filter(node => !isFrameRecord(node))
+    .flatMap((frame) => {
+      const box = boxById.get(frame.id)
+      return box === undefined ? [] : [{ id: frame.id, label: frame.label, color: frame.color ?? 'gray', box }]
+    })
 
-  const frameElements = frames.map((frame) => {
-    const box = boxById.get(frame.id)
-    if (box === undefined) return ''
-    const accent = FRAME_ACCENT_HEX[frame.color ?? 'gray']
-    const maxUnits = Math.max(10, Math.floor((box.width - 42) / 7.2))
-    const frameLine = wrapSvgLines(frame.label || frame.id, maxUnits, 1)[0] ?? frame.id
-    return [
-      `  <g data-frame-id="${escapeXml(frame.id)}">`,
-      `    <rect x="${roundCoord(box.x)}" y="${roundCoord(box.y)}" width="${roundCoord(box.width)}" height="${roundCoord(box.height)}" rx="14" fill="${accent}" fill-opacity="${palette.frameFillOpacity}" stroke="${accent}" stroke-opacity="${palette.frameStrokeOpacity}" stroke-width="1.25"/>`,
-      `    <circle cx="${roundCoord(box.x + 18)}" cy="${roundCoord(box.y + 20)}" r="4.5" fill="${accent}"/>`,
-      `    <text x="${roundCoord(box.x + 30)}" y="${roundCoord(box.y + 24.5)}" fill="${palette.ink}" font-size="13.5" font-weight="600">${escapeXml(frameLine)}</text>`,
-      '  </g>',
-    ].join('\n')
-  }).filter(chunk => chunk !== '')
+  const nodes: SvgNodeItem[] = doc.nodes
+    .filter(node => !isFrameRecord(node))
+    .flatMap((node) => {
+      const box = boxById.get(node.id)
+      if (box === undefined) return []
+      return [{
+        id: node.id,
+        title: node.label || node.id,
+        body: extractNodeBody(node),
+        isNote: node.kind === 'note',
+        box,
+      }]
+    })
 
-  const edgeElements = doc.edges.map((edge) => {
+  const edges: SvgEdgeItem[] = doc.edges.flatMap((edge) => {
     const srcBox = boxById.get(edge.source)
     const tgtBox = boxById.get(edge.target)
-    if (srcBox === undefined || tgtBox === undefined) return ''
+    if (srcBox === undefined || tgtBox === undefined) return []
     const curve = computeEdgeCurve(srcBox, tgtBox, edge.source === edge.target)
-    const dashed = edge.edgeKind === 'dependency' ? ' stroke-dasharray="6 4"' : ''
-    const cleanEdgeName = normalizeInline(edge.label)
-    const pillMarkup = cleanEdgeName === ''
-      ? []
-      : (() => {
-        const display = wrapSvgLines(cleanEdgeName, 24, 1)[0] ?? cleanEdgeName
-        const approxUnits = Array.from(display).reduce(
-          (sum, ch) => sum + (/[\u2E80-\u9FFF\uFF00-\uFFEF]/u.test(ch) ? 1.8 : 1),
-          0,
-        )
-        const pillW = Math.max(44, Math.min(200, Math.ceil(approxUnits * 7.2 + 20)))
-        const pillH = 22
-        return [
-          `    <rect x="${roundCoord(curve.midX - pillW / 2)}" y="${roundCoord(curve.midY - pillH / 2)}" width="${roundCoord(pillW)}" height="${String(pillH)}" rx="11" fill="${palette.pillBg}" stroke="${palette.pillBorder}" stroke-width="0.9"/>`,
-          `    <text x="${roundCoord(curve.midX)}" y="${roundCoord(curve.midY + 4)}" text-anchor="middle" fill="${palette.muted}" font-size="11" font-weight="500">${escapeXml(display)}</text>`,
-        ]
-      })()
-    return [
-      `  <g data-edge-id="${escapeXml(edge.id)}">`,
-      `    <path d="${curve.path}" fill="none" stroke="${palette.edgeStroke}" stroke-width="1.75" marker-end="url(#avenlo-graph-arrow)"${dashed}/>`,
-      ...pillMarkup,
-      '  </g>',
-    ].join('\n')
-  }).filter(chunk => chunk !== '')
+    return [{
+      id: edge.id,
+      path: curve.path,
+      midX: curve.midX,
+      midY: curve.midY,
+      label: edge.label ?? '',
+      dashed: edge.edgeKind === 'dependency',
+    }]
+  })
 
-  const nodeElements = nonFrames.map((node) => {
-    const box = boxById.get(node.id)
-    if (box === undefined) return ''
-    const isNote = node.kind === 'note'
-    const cardFill = isNote ? palette.noteBg : palette.cardBg
-    const cardStroke = isNote ? palette.noteBorder : palette.cardBorder
-    const strokeWidth = isNote ? '1.4' : '1.1'
-    const headingUnits = Math.max(10, Math.floor((box.width - 28) / 7.2))
-    const bodyUnits = Math.max(12, Math.floor((box.width - 28) / 6.4))
-    const headingLines = wrapSvgLines(node.label || node.id, headingUnits, 2)
-    const effectiveHeadingLines = headingLines.length > 0 ? headingLines : [node.id]
-    const bodyLines = wrapSvgLines(extractNodeBody(node), bodyUnits, 3)
-
-    const headingLineHeight = 18
-    const bodyLineHeight = 15.5
-    const gapBetween = bodyLines.length > 0 ? 6 : 0
-    const blockHeight = effectiveHeadingLines.length * headingLineHeight
-      + gapBetween
-      + bodyLines.length * bodyLineHeight
-    const blockTop = box.y + Math.max(14, (box.height - blockHeight) / 2)
-    const firstHeadingBaseline = blockTop + 13.5
-    const cx = box.x + box.width / 2
-
-    const headingTspans = effectiveHeadingLines
-      .map((line, index) => `<tspan x="${roundCoord(cx)}" dy="${index === 0 ? '0' : String(headingLineHeight)}">${escapeXml(line)}</tspan>`)
-      .join('')
-    const bodyBaseline = firstHeadingBaseline + (effectiveHeadingLines.length - 1) * headingLineHeight + gapBetween + 14
-    const bodyMarkup = bodyLines.length === 0
-      ? []
-      : [
-        `    <text x="${roundCoord(cx)}" y="${roundCoord(bodyBaseline)}" text-anchor="middle" fill="${palette.muted}" font-size="11.5">${bodyLines
-          .map((line, index) => `<tspan x="${roundCoord(cx)}" dy="${index === 0 ? '0' : String(bodyLineHeight)}">${escapeXml(line)}</tspan>`)
-          .join('')}</text>`,
-      ]
-
-    return [
-      `  <g data-node-id="${escapeXml(node.id)}">`,
-      `    <rect x="${roundCoord(box.x)}" y="${roundCoord(box.y)}" width="${roundCoord(box.width)}" height="${roundCoord(box.height)}" rx="12" fill="${cardFill}" stroke="${cardStroke}" stroke-width="${strokeWidth}"/>`,
-      `    <text x="${roundCoord(cx)}" y="${roundCoord(firstHeadingBaseline)}" text-anchor="middle" fill="${palette.ink}" font-size="13.5" font-weight="600">${headingTspans}</text>`,
-      ...bodyMarkup,
-      '  </g>',
-    ].join('\n')
-  }).filter(chunk => chunk !== '')
-
-  const cleanDocName = normalizeInline(doc.name)
-  const docTitleLines = cleanDocName === '' ? [] : [`  <title>${escapeXml(cleanDocName)}</title>`]
-
-  return [
-    '<?xml version="1.0" encoding="UTF-8"?>',
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${String(width)}" height="${String(height)}" viewBox="${String(viewX)} ${String(viewY)} ${String(width)} ${String(height)}" font-family="system-ui,-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif">`,
-    ...docTitleLines,
-    '  <defs>',
-    `    <marker id="avenlo-graph-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="${palette.edgeStroke}"/></marker>`,
-    '  </defs>',
-    `  <rect x="${String(viewX)}" y="${String(viewY)}" width="${String(width)}" height="${String(height)}" fill="${palette.canvasBg}"/>`,
-    ...frameElements,
-    ...edgeElements,
-    ...nodeElements,
-    '</svg>',
-    '',
-  ].join('\n')
+  return renderSvgScene({
+    title: normalizeInline(doc.name),
+    palette,
+    padding,
+    minHeight: 200,
+    boxes: [...boxById.values()],
+    frames,
+    edges,
+    nodes,
+  })
 }
 
 /**
- * Build a Windows-safe export filename for the given graph title and {@link GraphExportFormat}.
+ * Render live React Flow canvas nodes and edges into a standalone SVG string matching active theme variables
+ * and edge routing mode while respecting collapsed/hidden visibility.
+ * @param nodes - Current canvas React Flow nodes.
+ * @param edges - Current canvas React Flow edges.
+ * @param options - Optional export title and edge routing mode.
+ * @returns Complete standalone `.svg` XML document string.
+ */
+export function buildGraphSvgString(
+  nodes: readonly AnyGraphNode[],
+  edges: readonly GraphEdge[],
+  options?: GraphExportOptions,
+): string {
+  const visibleNodes = nodes.filter(node => node.hidden !== true)
+  const visibleEdges = edges.filter(edge => edge.hidden !== true)
+  const boxById = new Map<string, Box>(visibleNodes.map(node => [node.id, canvasBoxOfNode(node)]))
+  const routingMode = options?.routingMode ?? 'orthogonal'
+
+  const frames: SvgFrameItem[] = visibleNodes
+    .filter(isFrameNode)
+    .flatMap((frame) => {
+      const box = boxById.get(frame.id)
+      return box === undefined ? [] : [{ id: frame.id, label: frame.data.label, color: frame.data.color, box }]
+    })
+
+  const nonFrames = visibleNodes.filter(node => !isFrameNode(node))
+  const nonFrameBoxes = nonFrames.flatMap((node) => {
+    const box = boxById.get(node.id)
+    return box === undefined ? [] : [{ id: node.id, box }]
+  })
+
+  const hintNodes = new Map<string, GraphNodeHintBox>()
+  for (const node of visibleNodes) {
+    const box = boxById.get(node.id)
+    if (box === undefined) continue
+    hintNodes.set(node.id, { id: node.id, ...box, isFrame: isFrameNode(node) })
+  }
+  const hintEdges = visibleEdges.map(edge => ({
+    id: edge.id,
+    source: edge.source,
+    target: edge.target,
+    label: typeof edge.label === 'string' ? edge.label : undefined,
+    hidden: edge.hidden,
+  }))
+  const edgeHints = buildGraphEdgeRoutingHints({ edges: hintEdges, nodes: hintNodes, routingMode })
+
+  const svgEdges: SvgEdgeItem[] = visibleEdges.flatMap((edge) => {
+    const srcBox = boxById.get(edge.source)
+    const tgtBox = boxById.get(edge.target)
+    if (srcBox === undefined || tgtBox === undefined) return []
+    const rawLabel = typeof edge.label === 'string' ? edge.label : ''
+    if (edge.source === edge.target) {
+      const selfCurve = computeEdgeCurve(srcBox, tgtBox, true)
+      return [{
+        id: edge.id,
+        path: selfCurve.path,
+        midX: selfCurve.midX,
+        midY: selfCurve.midY,
+        label: rawLabel,
+        dashed: edge.data?.kind === 'dependency',
+      }]
+    }
+    const anchors = resolveEdgeAnchors(srcBox, tgtBox)
+    const obstacles = nonFrameBoxes
+      .filter(item => item.id !== edge.source && item.id !== edge.target)
+      .map(item => item.box)
+    const hint = edgeHints.get(edge.id)
+    const parallelOffset = parallelEdgeSlot(visibleEdges, edge.id, edge.source, edge.target)
+    const params = {
+      ...anchors,
+      sourceWidth: srcBox.width,
+      targetWidth: tgtBox.width,
+      obstacles,
+      endpointBoxes: [srcBox, tgtBox],
+      parallelOffset,
+      busOffset: hint?.busOffset,
+      avoidLabelBoxes: hint?.avoidLabelBoxes,
+      labelSize: hint?.labelSize,
+    }
+    const [path, midX, midY] = routingMode === 'smooth'
+      ? routeEdge(params)
+      : computeOrthogonalEdgePath(params)
+    return [{
+      id: edge.id,
+      path,
+      midX,
+      midY,
+      label: rawLabel,
+      dashed: edge.data?.kind === 'dependency',
+    }]
+  })
+
+  const svgNodes: SvgNodeItem[] = nonFrames.flatMap((node) => {
+    const box = boxById.get(node.id)
+    if (box === undefined) return []
+    const body = isMaterialNode(node)
+      ? (node.data.content ?? node.data.fileName ?? '')
+      : (node.data.description ?? '')
+    return [{
+      id: node.id,
+      title: node.data.label || node.id,
+      body,
+      isNote: isMaterialNode(node) && node.data.material === 'note',
+      box,
+    }]
+  })
+
+  return renderSvgScene({
+    title: normalizeInline(options?.title),
+    palette: readCanvasSvgPalette(),
+    padding: DEFAULT_SVG_PADDING,
+    minHeight: 240,
+    boxes: [...boxById.values()],
+    frames,
+    edges: svgEdges,
+    nodes: svgNodes,
+  })
+}
+
+/**
+ * Trigger a browser download for a generated Blob and release its object URL afterwards.
+ * @param blob - Binary or text Blob payload to save.
+ * @param filename - Suggested download filename.
+ * @param revokeDelayMs - Delay in milliseconds before revoking the temporary object URL; defaults to `1000`.
+ */
+export function triggerBlobDownload(blob: Blob, filename: string, revokeDelayMs = 1000): void {
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  link.click()
+  window.setTimeout(() => { URL.revokeObjectURL(url) }, revokeDelayMs)
+}
+
+/**
+ * Export live canvas nodes and edges as a `.svg` vector file and trigger a browser download.
+ * @param nodes - Current canvas React Flow nodes.
+ * @param edges - Current canvas React Flow edges.
+ * @param options - Optional export title and edge routing mode.
+ */
+export function downloadGraphSvg(
+  nodes: readonly AnyGraphNode[],
+  edges: readonly GraphEdge[],
+  options?: GraphExportOptions,
+): void {
+  const svg = buildGraphSvgString(nodes, edges, options)
+  const blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' })
+  triggerBlobDownload(blob, buildGraphExportFilename(options?.title, 'svg'))
+}
+
+/**
+ * Rasterize live canvas nodes and edges via an offscreen 2x `<canvas>` into a `.png` image and trigger download.
+ * @param nodes - Current canvas React Flow nodes.
+ * @param edges - Current canvas React Flow edges.
+ * @param options - Optional export title and edge routing mode.
+ * @returns Resolves once the PNG Blob download has been triggered.
+ */
+export async function downloadGraphPng(
+  nodes: readonly AnyGraphNode[],
+  edges: readonly GraphEdge[],
+  options?: GraphExportOptions,
+): Promise<void> {
+  const svg = buildGraphSvgString(nodes, edges, options)
+  const match = /viewBox="[^ ]+ [^ ]+ (\d+) (\d+)"/.exec(svg)
+  const w = match?.[1] === undefined ? 1200 : Number(match[1])
+  const h = match?.[2] === undefined ? 800 : Number(match[2])
+  const scale = 2
+  const svgBlob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' })
+  const url = URL.createObjectURL(svgBlob)
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image()
+      el.onload = () => { resolve(el) }
+      el.onerror = () => { reject(new Error('Failed to load SVG into image element for PNG export')) }
+      el.src = url
+    })
+    const canvas = document.createElement('canvas')
+    canvas.width = w * scale
+    canvas.height = h * scale
+    const ctx = canvas.getContext('2d')
+    if (ctx === null) throw new Error('Canvas 2D context unavailable')
+    ctx.scale(scale, scale)
+    ctx.drawImage(img, 0, 0, w, h)
+    const pngBlob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob((blob) => {
+        if (blob === null) reject(new Error('Canvas toBlob returned null'))
+        else resolve(blob)
+      }, 'image/png')
+    })
+    triggerBlobDownload(pngBlob, buildGraphExportFilename(options?.title, 'png'))
+  } finally {
+    URL.revokeObjectURL(url)
+  }
+}
+
+/**
+ * Build a Windows-safe export filename for the given graph title and target export format.
  * Strips control characters, Windows-illegal characters (`<>:"/\\|?*`), trailing dots/spaces,
  * and neutralizes Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`).
  * @param title - Raw graph title or filename stem.
- * @param format - Target offline export format.
- * @returns Sanitized filename with matching extension (`.md`, `.mmd`, or `.svg`).
+ * @param format - Target offline or image export format (`'markdown'`, `'mermaid'`, `'svg'`, or `'png'`).
+ * @returns Sanitized filename with matching extension (`.md`, `.mmd`, `.svg`, or `.png`).
  */
-export function buildGraphExportFilename(title: string | undefined, format: GraphExportFormat): string {
+export function buildGraphExportFilename(title: string | undefined, format: GraphExportFormat | 'png'): string {
   const extension = EXPORT_EXTENSION_BY_FORMAT[format]
   let stem = (title ?? '').trim()
   // Strip known graph/export suffixes so repeated exports do not stack extensions.
-  stem = stem.replace(/(?:\.graph\.json|\.json|\.md|\.mmd|\.svg)+$/iu, '')
+  stem = stem.replace(/(?:\.graph\.json|\.json|\.md|\.mmd|\.svg|\.png)+$/iu, '')
   // Strip ASCII control characters and Windows-illegal filename characters.
   stem = stem.replace(/[\u0000-\u001F\u007F<>:"/\\|?*]+/gu, '-')
   // Collapse whitespace around dashes and repeated dashes.

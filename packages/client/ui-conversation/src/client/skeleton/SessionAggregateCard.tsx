@@ -84,8 +84,23 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+const EMPTY_CATALOG: readonly RawSubagentCatalogEntry[] = []
+const EMPTY_CHILD_SUMMARIES: ReadonlyMap<SessionId, ChildSummarySlice> = new Map()
+const EMPTY_SESSION_IDS: readonly SessionId[] = []
+const EMPTY_RUNNING_ENTRIES: ReadonlyMap<SessionId, boolean> = new Map()
+
+interface ChildSummarySlice {
+  readonly running?: boolean | undefined
+  readonly displayTitle?: string | undefined
+  readonly title?: string | undefined
+  readonly timing?: RawSubagentTiming | undefined
+  readonly tokens?: number | undefined
+}
+
 function parseSubagentCatalog(values: unknown): readonly RawSubagentCatalogEntry[] {
-  if (!isRecord(values) || !Array.isArray(values.subagentCatalog)) return []
+  if (!isRecord(values) || !Array.isArray(values.subagentCatalog) || values.subagentCatalog.length === 0) {
+    return EMPTY_CATALOG
+  }
   const result: RawSubagentCatalogEntry[] = []
   for (const item of values.subagentCatalog) {
     if (!isRecord(item) || typeof item.id !== 'string') continue
@@ -95,7 +110,139 @@ function parseSubagentCatalog(values: unknown): readonly RawSubagentCatalogEntry
     const label = typeof item.label === 'string' && item.label.trim().length > 0 ? item.label : undefined
     result.push({ id: item.id as SessionId, mode, label })
   }
-  return result
+  return result.length === 0 ? EMPTY_CATALOG : result
+}
+
+function equalCatalogEntries(
+  left: readonly RawSubagentCatalogEntry[],
+  right: readonly RawSubagentCatalogEntry[],
+): boolean {
+  if (left === right) return true
+  if (left.length !== right.length) return false
+  for (let i = 0; i < left.length; i += 1) {
+    const a = left[i]
+    const b = right[i]
+    if (a === undefined || b === undefined || a.id !== b.id || a.mode !== b.mode || a.label !== b.label) return false
+  }
+  return true
+}
+
+function pickChildSummaries(
+  values: unknown,
+  byId: SessionListState['byId'],
+): ReadonlyMap<SessionId, ChildSummarySlice> {
+  const entries = parseSubagentCatalog(values)
+  if (entries.length === 0) return EMPTY_CHILD_SUMMARIES
+  const map = new Map<SessionId, ChildSummarySlice>()
+  for (const entry of entries) {
+    const summary = byId[entry.id]
+    if (summary === undefined) continue
+    map.set(entry.id, {
+      running: summary.running,
+      displayTitle: summary.displayTitle,
+      title: summary.title,
+      timing: readSubagentTiming(summary),
+      tokens: readTokenTotal(summary),
+    })
+  }
+  return map
+}
+
+function equalChildSummaries(
+  left: ReadonlyMap<SessionId, ChildSummarySlice>,
+  right: ReadonlyMap<SessionId, ChildSummarySlice>,
+): boolean {
+  if (left === right) return true
+  if (left.size !== right.size) return false
+  for (const [id, a] of left) {
+    const b = right.get(id)
+    if (
+      b === undefined
+      || a.running !== b.running
+      || a.displayTitle !== b.displayTitle
+      || a.title !== b.title
+      || a.tokens !== b.tokens
+      || a.timing?.settledMs !== b.timing?.settledMs
+      || a.timing?.lastTurnCompleted !== b.timing?.lastTurnCompleted
+      || a.timing?.active?.since !== b.timing?.active?.since
+      || a.timing?.active?.through !== b.timing?.active?.through
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+/** Select ordered child subagent IDs from one Session's projection values. */
+export function selectSubagentCatalogIds(values: unknown): readonly SessionId[] {
+  const entries = parseSubagentCatalog(values)
+  if (entries.length === 0) return EMPTY_SESSION_IDS
+  return entries.map(entry => entry.id)
+}
+
+/** Select child subagent IDs currently marked running in `SessionListState.byId`. */
+export function selectChildByIdRunning(
+  values: unknown,
+  byId: SessionListState['byId'],
+): readonly SessionId[] {
+  const entries = parseSubagentCatalog(values)
+  if (entries.length === 0) return EMPTY_SESSION_IDS
+  const running: SessionId[] = []
+  for (const entry of entries) {
+    if (byId[entry.id]?.running === true) running.push(entry.id)
+  }
+  return running.length === 0 ? EMPTY_SESSION_IDS : running
+}
+
+/** Compare two SessionId lists element-wise for selector stability. */
+export function equalSessionIds(left: readonly SessionId[], right: readonly SessionId[]): boolean {
+  if (left === right) return true
+  if (left.length !== right.length) return false
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false
+  }
+  return true
+}
+
+/** Extract only `running` booleans from the live session-status snapshot. */
+export function selectSessionRunningEntries(statuses: SessionStatusSnapshot): ReadonlyMap<SessionId, boolean> {
+  if (statuses.size === 0) return EMPTY_RUNNING_ENTRIES
+  const map = new Map<SessionId, boolean>()
+  for (const [id, entry] of statuses) {
+    if (entry.running !== undefined) map.set(id, entry.running)
+  }
+  return map.size === 0 ? EMPTY_RUNNING_ENTRIES : map
+}
+
+/** Compare two session-running maps by entry keys and booleans. */
+export function equalSessionRunningEntries(
+  left: ReadonlyMap<SessionId, boolean>,
+  right: ReadonlyMap<SessionId, boolean>,
+): boolean {
+  if (left === right) return true
+  if (left.size !== right.size) return false
+  for (const [id, val] of left) {
+    if (right.get(id) !== val) return false
+  }
+  return true
+}
+
+/** Count currently running subagents from narrowed catalog, fallback, and live status slices. */
+export function countRunningSubagentsFromSlices(
+  catalogIds: readonly SessionId[],
+  byIdRunningIds: readonly SessionId[],
+  runningStatuses: ReadonlyMap<SessionId, boolean>,
+): number {
+  if (catalogIds.length === 0) return 0
+  const fallbackSet = byIdRunningIds.length === 0 ? null : new Set(byIdRunningIds)
+  let count = 0
+  for (const id of catalogIds) {
+    const live = runningStatuses.get(id)
+    if (live !== undefined ? live : (fallbackSet?.has(id) === true)) {
+      count += 1
+    }
+  }
+  return count
 }
 
 function readSubagentTiming(summary: SessionSummary | undefined): RawSubagentTiming | undefined {
@@ -139,14 +286,11 @@ function readDurationMs(timing: RawSubagentTiming | undefined, running: boolean)
   return timing.settledMs
 }
 
-/** Derive live subagent status counts and ordered child list for one Session. */
-export function extractSubagentSummary(
-  sessionId: SessionId,
-  projectionsBySession: SessionListState['projectionsBySession'],
-  byId: SessionListState['byId'],
-  statuses: SessionStatusSnapshot,
+function buildSubagentSummaryFromSlices(
+  entries: readonly RawSubagentCatalogEntry[],
+  childSummaries: ReadonlyMap<SessionId, ChildSummarySlice>,
+  runningStatuses: ReadonlyMap<SessionId, boolean>,
 ): AggregateSubagentSummary {
-  const entries = parseSubagentCatalog(projectionsBySession[sessionId]?.values)
   if (entries.length === 0) {
     return { runningCount: 0, completedCount: 0, errorCount: 0, items: [] }
   }
@@ -154,9 +298,10 @@ export function extractSubagentSummary(
   const completedItems: AggregateSubagentItem[] = []
   const errorItems: AggregateSubagentItem[] = []
   for (const entry of entries) {
-    const summary = byId[entry.id]
-    const running = (statuses.get(entry.id)?.running ?? summary?.running) === true
-    const timing = readSubagentTiming(summary)
+    const summary = childSummaries.get(entry.id)
+    const liveRunning = runningStatuses.get(entry.id)
+    const running = (liveRunning !== undefined ? liveRunning : summary?.running) === true
+    const timing = summary?.timing
     const status: AggregateSubagentItem['status'] = running
       ? 'running'
       : (entry.mode !== 'external' && timing?.lastTurnCompleted === false ? 'error' : 'completed')
@@ -171,7 +316,7 @@ export function extractSubagentSummary(
       ...(description === undefined ? {} : { description }),
       mode: entry.mode,
       status,
-      tokens: readTokenTotal(summary),
+      tokens: summary?.tokens,
       durationMs: readDurationMs(timing, running),
     }
     if (status === 'running') runningItems.push(item)
@@ -184,6 +329,25 @@ export function extractSubagentSummary(
     errorCount: errorItems.length,
     items: [...runningItems, ...completedItems, ...errorItems],
   }
+}
+
+/** Derive live subagent status counts and ordered child list for one Session. */
+export function extractSubagentSummary(
+  sessionId: SessionId,
+  projectionsBySession: SessionListState['projectionsBySession'],
+  byId: SessionListState['byId'],
+  statuses: SessionStatusSnapshot,
+): AggregateSubagentSummary {
+  const values = projectionsBySession[sessionId]?.values
+  const entries = parseSubagentCatalog(values)
+  if (entries.length === 0) {
+    return { runningCount: 0, completedCount: 0, errorCount: 0, items: [] }
+  }
+  return buildSubagentSummaryFromSlices(
+    entries,
+    pickChildSummaries(values, byId),
+    selectSessionRunningEntries(statuses),
+  )
 }
 
 /** Count currently running direct child subagents for a Session. */
@@ -442,15 +606,21 @@ export function SessionAggregateCard({
   const aggregate = useConversation(
     snapshot => readSessionAggregateSnapshot(snapshot.views) ?? EMPTY_SESSION_AGGREGATE_SNAPSHOT,
   ) ?? EMPTY_SESSION_AGGREGATE_SNAPSHOT
-  const projections = useSessions(state => state.projectionsBySession)
-  const byId = useSessions(state => state.byId)
+  const catalogEntries = useSessions(
+    state => parseSubagentCatalog(state.projectionsBySession[sessionId]?.values),
+    equalCatalogEntries,
+  )
+  const childSummaries = useSessions(
+    state => pickChildSummaries(state.projectionsBySession[sessionId]?.values, state.byId),
+    equalChildSummaries,
+  )
   const cwd = useSessions(state => state.byId[sessionId]?.cwd)
-  const statuses = useSessionStatus(value => value)
+  const runningStatuses = useSessionStatus(selectSessionRunningEntries, equalSessionRunningEntries)
   const knowledgeFileCount = useKnowledgeFileCount(sessionId)
 
   const subagents = useMemo(
-    () => extractSubagentSummary(sessionId, projections, byId, statuses),
-    [sessionId, projections, byId, statuses],
+    () => buildSubagentSummaryFromSlices(catalogEntries, childSummaries, runningStatuses),
+    [catalogEntries, childSummaries, runningStatuses],
   )
 
   const [subagentsExpanded, setSubagentsExpanded] = useState(false)

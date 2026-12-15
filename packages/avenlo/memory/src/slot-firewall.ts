@@ -82,6 +82,8 @@ export interface ResolveActiveSlotProfileParams {
   readonly manifestCache?: WorkspaceManifestCache
   /** Active workspace-scoped records in the current view (P2). */
   readonly workspaceRecords?: readonly Pick<MemoryRecord, 'scope' | 'text' | 'topic' | 'tags' | 'slotKey'>[]
+  /** Optional pre-aggregated P2 workspace slot map bypassing per-record extraction loops. */
+  readonly precomputedWorkspaceSlots?: ReadonlyMap<CanonicalTechSlot, ReadonlySet<string>>
 }
 
 const MAX_PACKAGE_JSON_BYTES = 64 * 1024
@@ -199,7 +201,12 @@ const EN_NEGATED_PHRASE_RE = new RegExp(
   'giu',
 )
 
+const NEGATION_OR_MIGRATION_HINT_RE =
+  /(?:从|把|将|禁|切|勿|停|弃|避|不|别|never|not|avoid|stop|deprecat|forbid|ban|migrat|switch|move|replac|instead|rather)/iu
+const FULLWIDTH_OR_COMPAT_SLOT_RE = /[\uFF00-\uFFEF\u3000\u00A0\u2000-\u206F]/u
+
 function stripNegatedRecordMentions(text: string): string {
+  if (!NEGATION_OR_MIGRATION_HINT_RE.test(text)) return text
   return text
     .replace(ZH_MIGRATION_FROM_RE, ' ')
     .replace(EN_MIGRATION_FROM_RE, ' ')
@@ -278,7 +285,7 @@ function computeSlotsFromText(
     options?.topic ?? '',
     ...(options?.tags ?? []),
   ].filter(part => part.trim().length > 0).join(' ')
-  const normalized = rawCombined.normalize('NFKC')
+  const normalized = FULLWIDTH_OR_COMPAT_SLOT_RE.test(rawCombined) ? rawCombined.normalize('NFKC') : rawCombined
   const effectiveText = mode === 'record' ? stripNegatedRecordMentions(normalized) : normalized
   const result = new Map<CanonicalTechSlot, Set<string>>()
 
@@ -371,9 +378,23 @@ export function extractSlotsFromText(
   return cloneSlotMap(extractSlotsFromTextCachedReadonly(text, options))
 }
 
+/**
+ * Compute readonly slot extraction directly from text + metadata without defensive copying,
+ * intended for coordinator-owned caches (`WeakMap<MemoryRecord, ...>`).
+ * @param text - Record or query text.
+ * @param options - Extraction mode and structured fields.
+ * @returns Readonly map of canonical slots to normalized values.
+ */
+export function extractSlotsFromTextReadonly(
+  text: string,
+  options?: SlotExtractionOptions,
+): ReadonlyMap<CanonicalTechSlot, ReadonlySet<string>> {
+  return extractSlotsFromTextCachedReadonly(text, options)
+}
+
 interface ManifestCacheEntry {
   readonly slots: ReadonlyMap<CanonicalTechSlot, ReadonlySet<string>>
-  readonly checkedAtMs: number
+  checkedAtMs: number
   readonly dirMtimeMs: number
   readonly pkgMtimeMs: number | undefined
 }
@@ -577,10 +598,12 @@ export class WorkspaceManifestCache {
     const cached = this.entries.get(resolvedRoot)
     if (
       cached !== undefined
-      && nowMs - cached.checkedAtMs < this.ttlMs
       && cached.dirMtimeMs === dirMtimeMs
       && cached.pkgMtimeMs === pkgMtimeMs
     ) {
+      if (nowMs - cached.checkedAtMs >= this.ttlMs) {
+        cached.checkedAtMs = nowMs
+      }
       this.entries.delete(resolvedRoot)
       this.entries.set(resolvedRoot, cached)
       return cached.slots
@@ -637,11 +660,11 @@ export function resolveActiveSlotProfile(params: ResolveActiveSlotProfileParams)
   // P0: Current user query
   const queryText = params.query?.trim() ?? ''
   if (queryText.length > 0) {
-    const allQueryMentions = extractSlotsFromText(queryText, { mode: 'query' })
+    const allQueryMentions = extractSlotsFromTextCachedReadonly(queryText, { mode: 'query' })
     for (const [slot, values] of allQueryMentions.entries()) {
       if (values.size > 0) mentionedValues.set(slot, values)
     }
-    const positiveQuerySlots = extractSlotsFromText(queryText, { mode: 'record' })
+    const positiveQuerySlots = extractSlotsFromTextCachedReadonly(queryText, { mode: 'record' })
     for (const [slot, values] of positiveQuerySlots.entries()) {
       if (values.size > 0) {
         slots.set(slot, { values, source: 'P0_QUERY' })
@@ -661,7 +684,13 @@ export function resolveActiveSlotProfile(params: ResolveActiveSlotProfileParams)
   }
 
   // P2: Active workspace-scoped records in current view
-  if (params.workspaceRecords !== undefined && params.workspaceRecords.length > 0) {
+  if (params.precomputedWorkspaceSlots !== undefined) {
+    for (const [slot, values] of params.precomputedWorkspaceSlots.entries()) {
+      if (!slots.has(slot) && values.size > 0) {
+        slots.set(slot, { values, source: 'P2_WORKSPACE_MEMORY' })
+      }
+    }
+  } else if (params.workspaceRecords !== undefined && params.workspaceRecords.length > 0) {
     const wsAggregated = new Map<CanonicalTechSlot, Set<string>>()
     for (const record of params.workspaceRecords) {
       if (record.scope.kind !== 'workspace') continue
@@ -702,6 +731,9 @@ export function evaluateSlotFirewall(
   }
   if (record.scope.kind !== 'global') {
     return { action: 'allow', reason: 'non-global-scope' }
+  }
+  if (activeProfile.slots.size === 0) {
+    return { action: 'allow', reason: 'no-active-lock' }
   }
   const recordSlots = extractSlotsFromTextCachedReadonly(record.text, {
     mode: 'record',

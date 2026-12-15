@@ -3,8 +3,8 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write docs/subsystems/avenlo-services.md
 /avenlo-product-services:
-  en: acfb37403c5ee6f5
-  zh: d4b244295a468fdf
+  en: 17175b17a24b7eb0
+  zh: 3e0ffbd8930c05ae
 /avenlo-product-services/knowledgefilepage:
   en: 03e4d53ccf9fadaf
   zh: 65b1f1d3705e1c87

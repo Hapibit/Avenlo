@@ -1,7 +1,6 @@
 /**
- * Build the dsh executables and development Node carrier for the Python runtime wheel. The fixed
- * `@yao-pkg/pkg --sea` route, deploy flags, and artifact layout are owned by
- * .agents/notes/implemented/architecture/2026-07-10-single-file-executable-sdk-runtime-distribution.md.
+ * Build the dsh executables and development Node carrier for the Python runtime wheel using
+ * the fixed `@yao-pkg/pkg --sea` route, deploy flags, and artifact layout.
  * The staged closure is symlink-free, and whole-tree assets cover Cordis's
  * runtime imports that pkg cannot discover statically.
  */
@@ -232,7 +231,7 @@ class BuildCli {
       '  --dry-run              print every command and config patch without executing.',
       '  --help                 print this help.',
       '',
-      'Build route: @yao-pkg/pkg --sea (root devDependency, pnpm-patched); see .agents/notes/implemented/architecture/2026-07-10-single-file-executable-sdk-runtime-distribution.md.',
+      'Build route: @yao-pkg/pkg --sea (root devDependency, pnpm-patched).',
       `Stages the node carrier in ${PYTHON_RUNTIME_DIR}/${PYTHON_NODE_SUBDIR} and writes executables to ${OUT_DIR}/.`,
     ].join('\n')
   }

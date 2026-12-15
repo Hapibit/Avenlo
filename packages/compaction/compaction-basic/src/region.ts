@@ -46,7 +46,7 @@ interface SurfaceSelection {
   readonly shadowedSeqs: readonly SessionSeq[]
 }
 
-/** A selection with its priced snapshot and the replay input built from it. */
+/** A selection with its priced snapshot and optional replay metadata built lazily on cache miss. */
 interface PreparedCompaction extends SurfaceSelection {
   readonly measurement: TokenMeasurement
   readonly selectedNodes: TokenMeasurement['nodes']
@@ -55,7 +55,9 @@ interface PreparedCompaction extends SurfaceSelection {
   readonly shadowedRouteTokenCount: number
   /** Route-priced token total across the shadowed non-system span passed for adaptive output capping. */
   readonly spanTokens: number
-  readonly input: SummarizationInput
+  readonly foldMode?: CompactionFoldMode
+  readonly focusInstruction?: string
+  readonly input?: SummarizationInput
 }
 
 type SummarizedCompaction = PreparedCompaction & SummaryResult & {
@@ -83,6 +85,13 @@ interface CompactionEntryState {
   readonly unmatchedCompactionStart: SessionEvent<'compaction/start'> | undefined
   readonly latestEndSeedSeq: SessionSeq | undefined
 }
+
+interface EntryStateCursor {
+  readonly seq: number
+  readonly state: CompactionEntryState
+}
+
+const entryStateCacheBySession = new WeakMap<Session, EntryStateCursor>()
 
 /**
  * Rejects a summary whose replacement boundaries are no longer the ones it was
@@ -397,6 +406,7 @@ function prepareCompaction(
     && systemHead(session, selection.shadowedSeqs[0]) !== undefined
   const spanNodes = firstIsSystem ? selectedNodes.slice(1) : selectedNodes
   const spanTokens = spanNodes.reduce((total, node) => total + node.tokens, 0)
+  const trimmedFocus = focusInstruction?.trim()
   return {
     ...selection,
     measurement,
@@ -408,7 +418,8 @@ function prepareCompaction(
     shadowedTokenCount: selectedNodes.reduce((total, node) => total + node.heuristicTokens, 0),
     shadowedRouteTokenCount: selectedNodes.reduce((total, node) => total + node.tokens, 0),
     spanTokens,
-    input: buildSummarizationInput(session, selection.shadowedSeqs, foldMode, focusInstruction),
+    ...foldMode === undefined ? {} : { foldMode },
+    ...trimmedFocus !== undefined && trimmedFocus.length > 0 ? { focusInstruction: trimmedFocus } : {},
   }
 }
 
@@ -423,13 +434,13 @@ async function summarizeCompaction(
   signal?: AbortSignal,
 ): Promise<SummarizedCompaction> {
   let summaryResult: SummaryResult | undefined
-  if (dependencies.consumePreCompaction !== undefined && prepared.input.focusInstruction === undefined) {
+  if (dependencies.consumePreCompaction !== undefined && prepared.focusInstruction === undefined) {
     signal?.throwIfAborted()
     const cached = await dependencies.consumePreCompaction(
       agent.session,
       { start: prepared.start, end: prepared.end, shadowedSeqs: prepared.shadowedSeqs },
       agent,
-      prepared.input.foldMode,
+      prepared.foldMode,
       signal,
     )
     if (cached !== null) {
@@ -439,8 +450,14 @@ async function summarizeCompaction(
   if (summaryResult === undefined) {
     for (;;) {
       signal?.throwIfAborted()
+      const input = prepared.input ?? buildSummarizationInput(
+        agent.session,
+        prepared.shadowedSeqs,
+        prepared.foldMode,
+        prepared.focusInstruction,
+      )
       try {
-        summaryResult = await dependencies.summarize(prepared.input, agent, signal, prepared.spanTokens)
+        summaryResult = await dependencies.summarize(input, agent, signal, prepared.spanTokens)
         break
       } catch (error: unknown) {
         if (signal?.aborted === true) throw error
@@ -450,8 +467,8 @@ async function summarizeCompaction(
           dependencies,
           agent.session,
           validateSurfaceRegion(agent.session, prepared.start, prepared.end),
-          prepared.input.foldMode,
-          prepared.input.focusInstruction,
+          prepared.foldMode,
+          prepared.focusInstruction,
         )
       }
     }
@@ -614,6 +631,7 @@ function isRuntimeContextEvent(event: SessionEvent): boolean {
  * @param session - session supplying the surface head, request header, and per-node projection.
  * @param shadowedSeqs - the surface-node seqs, in order, being compacted.
  * @param foldMode - optional granularity mode (`'granular'` or `'deep'`) for subtask folding.
+ * @param focusInstruction - optional user compaction focus directive preserved with highest priority.
  * @returns the replayed conversation prefix to condense.
  */
 export function buildSummarizationInput(
@@ -623,16 +641,15 @@ export function buildSummarizationInput(
   focusInstruction?: string,
 ): SummarizationInput {
   const header = session.requestHeader()
-  // shadowedSeqs are current surface seqs, so the surface has a node 0.
-  // oxlint-disable-next-line typescript/no-non-null-assertion
-  const head = systemHead(session, session.surface.nodes[0]!)
+  const firstSurfaceSeq = session.surface.nodes[0]
+  const head = firstSurfaceSeq === undefined ? undefined : systemHead(session, firstSurfaceSeq)
   const system = head === undefined ? null : session.deriveEventMessage(head)
   const regionMessages = shadowedSeqs
     // shadowedSeqs are current surface seqs, so each is a valid log index.
     // Existing Session history read; migration deferred.
     // oxlint-disable-next-line typescript/no-non-null-assertion, typescript/no-deprecated
     .map(seq => session.eventAt(seq)!)
-    .filter(event => !isRuntimeContextEvent(event))
+    .filter(event => event.seq !== head?.seq && !isRuntimeContextEvent(event))
     .map(event => session.deriveEventMessage(event))
     .filter((message): message is Message => message !== null)
   const trimmedFocus = focusInstruction?.trim()
@@ -644,21 +661,33 @@ export function buildSummarizationInput(
   }
 }
 
-/** Inspect open-turn, unmatched-compaction, and latest seed-boundary state independently. */
+/** Inspect open-turn, unmatched-compaction, and latest seed-boundary state incrementally. */
 function inspectCompactionEntryState(session: Session): CompactionEntryState {
+  const currentSeq = session.seq
+  const cached = entryStateCacheBySession.get(session)
+  if (cached !== undefined && cached.seq === currentSeq) {
+    return cached.state
+  }
+
+  const stopSeq = cached !== undefined && cached.seq < currentSeq ? cached.seq : 0
   let openTurn: number | null = null
   let openTurnStateKnown = false
   let unmatchedCompactionStart: SessionEvent<'compaction/start'> | undefined
   let compactionEntryStateKnown = false
   let latestEndSeedSeq: SessionSeq | undefined
-  for (let seq = session.seq - 1; seq >= 0; seq -= 1) {
+
+  for (let seq = currentSeq - 1; seq >= stopSeq; seq -= 1) {
     // Existing Session history read; migration deferred.
     // oxlint-disable-next-line typescript/no-non-null-assertion, typescript/no-deprecated
     const event = session.eventAt(SessionSeq(seq))!
-    if (latestEndSeedSeq === undefined && event.type === 'session/end-seed') {
-      latestEndSeedSeq = event.seq
-    }
-    if (!compactionEntryStateKnown) {
+    if (event.type === 'session/end-seed') {
+      if (latestEndSeedSeq === undefined) {
+        latestEndSeedSeq = event.seq
+      }
+      if (!compactionEntryStateKnown) {
+        compactionEntryStateKnown = true
+      }
+    } else if (!compactionEntryStateKnown) {
       if (event.type === 'compaction/start') {
         unmatchedCompactionStart = event
         compactionEntryStateKnown = true
@@ -674,9 +703,22 @@ function inspectCompactionEntryState(session: Session): CompactionEntryState {
         openTurnStateKnown = true
       }
     }
-    if (openTurnStateKnown
-      && compactionEntryStateKnown
-      && latestEndSeedSeq !== undefined) break
+    if (openTurnStateKnown && compactionEntryStateKnown) break
   }
-  return { openTurn, unmatchedCompactionStart, latestEndSeedSeq }
+
+  if (stopSeq > 0 && cached !== undefined) {
+    if (!openTurnStateKnown) {
+      openTurn = cached.state.openTurn
+    }
+    if (!compactionEntryStateKnown) {
+      unmatchedCompactionStart = cached.state.unmatchedCompactionStart
+    }
+    if (latestEndSeedSeq === undefined) {
+      latestEndSeedSeq = cached.state.latestEndSeedSeq
+    }
+  }
+
+  const state: CompactionEntryState = { openTurn, unmatchedCompactionStart, latestEndSeedSeq }
+  entryStateCacheBySession.set(session, { seq: currentSeq, state })
+  return state
 }

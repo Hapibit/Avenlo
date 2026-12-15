@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-`dsh-mcp-client` lets the model use tools and resources from external Model Context Protocol (MCP) servers while keeping prompt-token overhead bounded. Configure one server per entry; its tools use names such as `mcp__github__create_issue`. By default (`deferLoading: 'auto'`), servers exposing more than 8 tools defer non-eager tool schemas behind a local BM25 `search_tools` tool (`mcp__<serverName>__search_tools`), compact JSON Schemas (`compactSchemas: true`), memoize short-TTL `readOnlyHint: true` calls (`McpReadCache`), and spill oversized outputs over `maxResultChars` into a per-generation `McpResultStore` readable via a lazily registered `read_result` tool. Live connections register into the root-scoped `McpRuntimeRegistry` for UI inspection and diagnostics. No server is enabled by default. Shipped profiles already provide [shared resource discovery and reading](../mcp-resources/README.md). Server instructions join the logged system prompt as literal text; MCP prompt templates are unsupported.
+Connect external MCP servers so the model can invoke their tools (named `mcp__<serverName>__<tool>`) within bounded prompt budgets. By default (`deferLoading: 'auto'`), servers with over 8 tools defer schemas behind a local BM25 `search_tools` tool, compact JSON Schemas (`compactSchemas: true`), cache `readOnlyHint` calls (`McpReadCache`), and spill outputs past `maxResultChars` into `McpResultStore` (`read_result`), while registering telemetry on `McpRuntimeRegistry`. No server starts by default; shipped profiles include [shared resource access](../mcp-resources/README.md). Server instructions enter the system prompt literally; MCP prompt templates are unsupported.
 
 ## Table of Contents
 

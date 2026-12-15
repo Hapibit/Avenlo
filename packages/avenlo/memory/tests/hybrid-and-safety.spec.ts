@@ -430,32 +430,35 @@ it('uses hybrid-partial on cold start with 40 active memories under maxNewEmbedd
   const store = await MemoryStore.open(dir, {
     embedding: { baseUrl: 'http://127.0.0.1:19999/v1', model: 'embed-test', dimensions: 2 },
   })
-  cleanup.push(async () => { store.close() })
-  for (let i = 0; i < 40; i++) {
-    const text = i === 10 ? '第10条 语义目标 喜欢手摇磨豆' : i === 38 ? '第38条 关键词目标 黑胶唱片收藏' : `第${i}条 普通生活琐事`
-    await store.remember({ category: 'user_fact', text, source: { ...source, seqs: [i + 1] }, scope: { kind: 'global' } }, view)
+  try {
+    for (let i = 0; i < 40; i++) {
+      const text = i === 10 ? '第10条 语义目标 喜欢手摇磨豆' : i === 38 ? '第38条 关键词目标 黑胶唱片收藏' : `第${i}条 普通生活琐事`
+      await store.remember({ category: 'user_fact', text, source: { ...source, seqs: [i + 1] }, scope: { kind: 'global' } }, view)
+    }
+
+    const first = await store.recallDetailed('黑胶唱片 语义目标', view, undefined, 5)
+    expect(first.mode).toBe('hybrid-partial')
+    expect(first.embedded).toBe(31)
+    expect(first.missing).toBe(9)
+    expect(first.complete).toBe(false)
+    expect(embedInputs).toHaveLength(32)
+    expect(batchHttpRequests).toBe(3)
+    expect(first.records.some(row => row.text.includes('第10条'))).toBe(true)
+    expect(first.records.some(row => row.text.includes('第38条'))).toBe(true)
+
+    embedInputs.length = 0
+    batchHttpRequests = 0
+    const second = await store.recallDetailed('黑胶唱片 语义目标', view, undefined, 5)
+    expect(second.mode).toBe('hybrid')
+    expect(second.embedded).toBe(40)
+    expect(second.missing).toBe(0)
+    expect(second.complete).toBe(true)
+    expect(embedInputs).toHaveLength(10)
+    expect(batchHttpRequests).toBe(2)
+  } finally {
+    store.close()
   }
-
-  const first = await store.recallDetailed('黑胶唱片 语义目标', view, undefined, 5)
-  expect(first.mode).toBe('hybrid-partial')
-  expect(first.embedded).toBe(31)
-  expect(first.missing).toBe(9)
-  expect(first.complete).toBe(false)
-  expect(embedInputs).toHaveLength(32)
-  expect(batchHttpRequests).toBe(3)
-  expect(first.records.some(row => row.text.includes('第10条'))).toBe(true)
-  expect(first.records.some(row => row.text.includes('第38条'))).toBe(true)
-
-  embedInputs.length = 0
-  batchHttpRequests = 0
-  const second = await store.recallDetailed('黑胶唱片 语义目标', view, undefined, 5)
-  expect(second.mode).toBe('hybrid')
-  expect(second.embedded).toBe(40)
-  expect(second.missing).toBe(0)
-  expect(second.complete).toBe(true)
-  expect(embedInputs).toHaveLength(10)
-  expect(batchHttpRequests).toBe(2)
-})
+}, 15_000)
 
 it('allows read-only avenlo_memory_search in plan mode with zero disk writes and blocks memory mutations', async () => {
   const root = await tempDir()

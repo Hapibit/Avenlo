@@ -28,19 +28,19 @@ export const name = 'avenlo-adaptive-routing'
 export const inject = ['agents', 'llm']
 
 /** Host-only session-projection key folded over `0 .. session.seq - 1` (including resumed seeds). */
-export const ADAPTIVE_ROUTING_PROJECTION_KEY = 'avenloAdaptiveRouting'
+const ADAPTIVE_ROUTING_PROJECTION_KEY = 'avenloAdaptiveRouting'
 
 /** Default reasoning-effort preference order for `'light'` steps (5-level -> `'low'`, 2-level -> `'off'`). */
-export const DEFAULT_LIGHT_EFFORT_ORDER: readonly string[] = ['low', 'minimal', 'off']
+const DEFAULT_LIGHT_EFFORT_ORDER: readonly string[] = ['low', 'minimal', 'off']
 
 /** Default reasoning-effort preference order for `'medium'` steps when no baseline effort exists. */
-export const DEFAULT_MEDIUM_EFFORT_ORDER: readonly string[] = ['medium', 'high', 'low']
+const DEFAULT_MEDIUM_EFFORT_ORDER: readonly string[] = ['medium', 'high', 'low']
 
 /** Default reasoning-effort preference order for `'heavy'` steps (5-level -> `'xhigh'`, 2-level -> `'high'`). */
-export const DEFAULT_HEAVY_EFFORT_ORDER: readonly string[] = ['xhigh', 'high']
+const DEFAULT_HEAVY_EFFORT_ORDER: readonly string[] = ['xhigh', 'high']
 
 /** Escalated reasoning-effort preference order for severe multi-failure / deep-architecture `'heavy'` steps. */
-export const DEFAULT_MAX_EFFORT_ORDER: readonly string[] = ['max', 'xhigh', 'high']
+const DEFAULT_MAX_EFFORT_ORDER: readonly string[] = ['max', 'xhigh', 'high']
 
 const MAX_TRACKED_SESSIONS = 256
 
@@ -69,6 +69,12 @@ export interface StepComplexityInput {
   readonly activeGoal?: boolean
   /** Resolved active agent preset (`standard`, `minimal`, `super-agent`, `ptc`, `cordis`), if any. */
   readonly agentPreset?: string | undefined
+  /** Count of error-free GUI automation steps already completed in the active turn. */
+  readonly healthyGuiStepCount?: number
+  /** Count of consecutive failed GUI automation steps leading into the current step. */
+  readonly consecutiveGuiErrors?: number
+  /** Explicit escalation signal overriding GUI step-count exemption. */
+  readonly guiEscalated?: boolean
 }
 
 /** Result of deterministic step-complexity classification. */
@@ -152,11 +158,31 @@ const HEAVY_ORCHESTRATION_TOOLS: ReadonlySet<string> = new Set([
   'workflow_run',
   'tool_workflow',
   'avenlo_readonly_ptc',
+  'avenlo_observe_ptc',
 ])
 
 const MINIMAL_EXTRA_LIGHT_TOOLS: ReadonlySet<string> = new Set(['pwsh', 'bash'])
 const CORDIS_INSPECT_TOOLS: ReadonlySet<string> = new Set(['cordis_inspect_list', 'cordis_inspect_query'])
 const CORDIS_PATH_HINT_RE = /(?:cordis|patch\.yml)/iu
+const GUI_AUTOMATION_TOOL_PREFIXES: readonly string[] = [
+  'avenlo_observe_',
+  'avenlo_browser_',
+  'avenlo_cua_',
+  'browser_',
+  'cua_',
+]
+
+/**
+ * Determine whether `toolName` is a routine GUI automation/observation tool whose healthy
+ * multi-step loops should not trigger code-reasoning `deepStepThreshold`/`max` escalation.
+ * `avenlo_observe_ptc` is excluded because it performs multi-step TypeScript code synthesis.
+ * @param toolName - Invoked tool name to classify.
+ * @returns `true` when `toolName` matches a routine GUI/browser/CUA observation or control prefix.
+ */
+export function isGuiAutomationToolName(toolName: string): boolean {
+  if (toolName === 'avenlo_observe_ptc') return false
+  return GUI_AUTOMATION_TOOL_PREFIXES.some(prefix => toolName.startsWith(prefix))
+}
 
 const STACK_TRACE_OR_ERROR_RE = new RegExp(
   [
@@ -312,30 +338,54 @@ export function classifyStepComplexity(input: StepComplexityInput): StepComplexi
   const hasAnyOrchestrationTool = input.lastStepToolNames.some(isHeavyOrchestrationTool)
     || input.turnToolNames.some(isHeavyOrchestrationTool)
 
+  const consecutiveGuiErrors = input.consecutiveGuiErrors ?? (
+    input.lastStepHadError
+      && input.lastStepToolNames.length > 0
+      && input.lastStepToolNames.every(isGuiAutomationToolName)
+      ? input.turnErrorCount
+      : 0
+  )
+  const guiEscalationTriggered = input.guiEscalated === true || consecutiveGuiErrors >= 2
+  const guiCallsInTurn = input.turnToolNames.filter(isGuiAutomationToolName).length
+  const rawHealthyGuiSteps = input.healthyGuiStepCount
+    ?? (!input.lastStepHadError && input.turnErrorCount === 0
+      ? Math.min(Math.max(0, input.step - 1), guiCallsInTurn)
+      : 0)
+  const healthyGuiSteps = guiEscalationTriggered
+    ? 0
+    : Math.min(Math.max(0, input.step - 1), Math.max(0, rawHealthyGuiSteps))
+  const isGuiTurn = guiCallsInTurn > 0 || input.lastStepToolNames.some(isGuiAutomationToolName)
+  const searchSetupSteps = isGuiTurn && !guiEscalationTriggered && !input.lastStepHadError && input.turnErrorCount === 0
+    ? input.turnToolNames.filter(toolName => toolName === 'avenlo_tools_search').length
+    : 0
+  const effectiveStep = Math.max(1, input.step - healthyGuiSteps - searchSetupSteps)
+
   let escalateToMax: boolean
   if (preset === 'minimal') {
     escalateToMax = input.turnErrorCount >= 2
       || input.distinctWriteTargets >= 3
-      || input.step >= 8
+      || effectiveStep >= 8
       || hasDeepArch
   } else if (preset === 'super-agent') {
     escalateToMax = input.turnErrorCount >= 2
       || input.distinctWriteTargets >= 2
-      || input.step >= 4
+      || effectiveStep >= 4
       || hasDeepArch
       || (hasAnyOrchestrationTool && input.step >= 3)
       || (hasStackTrace && input.turnErrorCount >= 1)
   } else {
     escalateToMax = input.turnErrorCount >= 2
       || input.distinctWriteTargets >= 3
-      || input.step >= 6
+      || effectiveStep >= 6
       || hasDeepArch
-      || (hasStackTrace && (input.turnErrorCount >= 1 || input.step >= 4))
+      || (hasStackTrace && (input.turnErrorCount >= 1 || effectiveStep >= 4))
   }
 
-  // 1. Active failure recovery, error, stack trace, deep architecture, /plan, and heavy keywords -> always heavy.
   if (input.turnErrorCount >= 2) {
     return { tier: 'heavy', escalateToMax: true, reason: 'repeated-tool-errors' }
+  }
+  if (consecutiveGuiErrors >= 2) {
+    return { tier: 'heavy', escalateToMax: true, reason: 'consecutive-gui-errors' }
   }
   if (preset === 'super-agent' && input.turnErrorCount >= 1) {
     return { tier: 'heavy', escalateToMax, reason: 'super-agent-tool-error' }
@@ -356,7 +406,7 @@ export function classifyStepComplexity(input: StepComplexityInput): StepComplexi
     }
   }
   const deepStepThreshold = preset === 'minimal' ? 7 : preset === 'super-agent' ? 3 : 5
-  if (input.step >= deepStepThreshold) {
+  if (effectiveStep >= deepStepThreshold) {
     return {
       tier: 'heavy',
       escalateToMax,
@@ -380,6 +430,22 @@ export function classifyStepComplexity(input: StepComplexityInput): StepComplexi
       reason: 'plan-mode-active',
     }
   }
+
+  // Error-free routine GUI continuation steps stay 'light' ('low' thinking effort),
+  // shielded from false HEAVY_ENGINEERING_KEYWORD_RE ('修改'/'优化'/'报错') hijacks.
+  // (`input.lastStepHadError` is already guaranteed `false` by the earlier guard.)
+  if (
+    !isInitialStep
+    && consecutiveGuiErrors === 0
+    && input.turnErrorCount === 0
+    && !guiEscalationTriggered
+    && input.distinctWriteTargets === 0
+    && input.lastStepToolNames.length > 0
+    && input.lastStepToolNames.every(isGuiAutomationToolName)
+  ) {
+    return { tier: 'light', escalateToMax: false, reason: 'routine-gui-continuation' }
+  }
+
   if (hasHeavyEngineering) {
     return {
       tier: 'heavy',
@@ -388,7 +454,6 @@ export function classifyStepComplexity(input: StepComplexityInput): StepComplexi
     }
   }
 
-  // 2. Pure companion / greeting -> always light across ALL presets (evaluated before technical path/length escalation).
   if (
     isInitialStep
     && !hasCodeFence
@@ -402,8 +467,6 @@ export function classifyStepComplexity(input: StepComplexityInput): StepComplexi
     return { tier: 'light', escalateToMax: false, reason: 'companionship-or-greeting' }
   }
 
-  // 2b. High-stakes non-code decisions, trade-offs, pitfall critiques, and plain-language deep tasks
-  // (never silently downgraded to 'light' just because the user wrote a short everyday sentence).
   if (preset !== 'minimal' && hasHighStakesDecision) {
     return {
       tier: 'heavy',
@@ -419,7 +482,6 @@ export function classifyStepComplexity(input: StepComplexityInput): StepComplexi
     }
   }
 
-  // 3. Preset-specific orchestration, technical, and multi-step batch rules.
   if (preset === 'super-agent' ? hasAnyOrchestrationTool : input.lastStepToolNames.some(isHeavyOrchestrationTool)) {
     return {
       tier: 'heavy',
@@ -461,7 +523,6 @@ export function classifyStepComplexity(input: StepComplexityInput): StepComplexi
     return { tier: 'heavy', escalateToMax, reason: 'dense-technical-prompt' }
   }
 
-  // 4. Minimal cost-saving routing for bounded Q&A and shell continuations (`pwsh` / `bash`).
   if (preset === 'minimal') {
     if (input.activeGoal === true) {
       return { tier: 'medium', escalateToMax: false, reason: 'active-goal-floor' }
@@ -487,7 +548,6 @@ export function classifyStepComplexity(input: StepComplexityInput): StepComplexi
     return { tier: 'medium', escalateToMax: false, reason: 'minimal-moderate-task' }
   }
 
-  // 5. Post-tool continuation (`LIGHTWEIGHT_TOOLS` and `ptc` 1-step `run_code` light lookup).
   if (!isInitialStep && input.turnErrorCount === 0 && input.distinctWriteTargets === 0) {
     const stepTools = input.lastStepToolNames.length > 0 ? input.lastStepToolNames : input.turnToolNames
     if (promptTier === 'light' && stepTools.length > 0) {
@@ -512,7 +572,6 @@ export function classifyStepComplexity(input: StepComplexityInput): StepComplexi
     return { tier: 'medium', escalateToMax: false, reason: 'read-then-edit-or-synthesis' }
   }
 
-  // 6. Initial short non-technical lookup Q&A.
   if (isInitialStep && promptTier === 'light') {
     if (input.activeGoal === true) {
       return { tier: 'medium', escalateToMax: false, reason: 'active-goal-floor' }
@@ -605,6 +664,8 @@ const adaptiveRoutingProjectionSchema = zod.object({
   lastStepToolNames: zod.array(zod.string()),
   lastStepHadError: zod.boolean(),
   writeTargets: zod.array(zod.string()),
+  healthyGuiStepCount: zod.number().int().nonnegative().default(0),
+  consecutiveGuiErrors: zod.number().int().nonnegative().default(0),
 })
 
 type AdaptiveRoutingProjectionState = zod.infer<typeof adaptiveRoutingProjectionSchema>
@@ -625,6 +686,8 @@ function initProjectionState(): AdaptiveRoutingProjectionState {
     lastStepToolNames: [],
     lastStepHadError: false,
     writeTargets: [],
+    healthyGuiStepCount: 0,
+    consecutiveGuiErrors: 0,
   }
 }
 
@@ -703,6 +766,8 @@ function applyProjectionEvent(
         lastStepToolNames: [],
         lastStepHadError: false,
         writeTargets: [],
+        healthyGuiStepCount: 0,
+        consecutiveGuiErrors: 0,
       }
     case 'user/message': {
       if (event.data.source.kind !== 'user') return state
@@ -732,14 +797,28 @@ function applyProjectionEvent(
         turnErrorCount: state.turnErrorCount + 1,
         currentStepHadError: true,
       }
-    case 'step/end':
+    case 'step/end': {
+      const stepHadOnlyGuiTools = state.currentStepToolNames.length > 0
+        && state.currentStepToolNames.every(isGuiAutomationToolName)
+      const stepHadAnyGuiTool = state.currentStepToolNames.some(isGuiAutomationToolName)
+      const healthyGuiStepCount = stepHadOnlyGuiTools && !state.currentStepHadError
+        ? state.healthyGuiStepCount + 1
+        : state.healthyGuiStepCount
+      const consecutiveGuiErrors = !state.currentStepHadError
+        ? 0
+        : stepHadAnyGuiTool
+          ? state.consecutiveGuiErrors + 1
+          : state.consecutiveGuiErrors
       return {
         ...state,
         lastStepToolNames: state.currentStepToolNames,
         lastStepHadError: state.currentStepHadError,
         currentStepToolNames: [],
         currentStepHadError: false,
+        healthyGuiStepCount,
+        consecutiveGuiErrors,
       }
+    }
     default:
       return state
   }
@@ -941,7 +1020,7 @@ export function apply(ctx: Context, rawConfig: Config = {}): void {
     if (typeof service.register !== 'function') return
     const unregister = service.register({
       key: ADAPTIVE_ROUTING_PROJECTION_KEY,
-      stateVersion: 1,
+      stateVersion: 2,
       stateSchema: adaptiveRoutingProjectionSchema,
       init: initProjectionState,
       apply: applyProjectionEvent,
@@ -1156,6 +1235,8 @@ export function apply(ctx: Context, rawConfig: Config = {}): void {
       planModeActive,
       activeGoal,
       agentPreset,
+      healthyGuiStepCount: inActiveProjectedTurn ? projected.healthyGuiStepCount : 0,
+      consecutiveGuiErrors: inActiveProjectedTurn ? projected.consecutiveGuiErrors : 0,
     })
 
     const chosenEffort = resolveEffortForTier(
@@ -1181,4 +1262,5 @@ export function apply(ctx: Context, rawConfig: Config = {}): void {
   })
 }
 
+/** Cordis plugin definition for `@deepseek-ai/dsh-avenlo-companion/adaptive-routing`. */
 export default { name, inject, Config, apply }

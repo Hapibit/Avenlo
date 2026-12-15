@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { appendFile, mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
-import { userInfo } from 'node:os'
+import { tmpdir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 
@@ -18,7 +18,7 @@ export async function startFixtureHost(helperPath) {
   const marker = `\n// Fixture host: ${JSON.stringify(helperPath)}\n`
   if (!source.includes(marker)) await appendFile(helperPath, marker)
   const runtimeKey = createHash('sha256').update(await readFile(helperPath)).digest('hex')
-  const directory = `/tmp/dsh-cua-${userInfo().uid}`
+  const directory = join(tmpdir(), `dsh-cua-${userInfo().uid}`)
   await mkdir(directory, { recursive: true, mode: 0o700 })
   const children = new Set()
   const sockets = new Set()

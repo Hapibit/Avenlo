@@ -193,7 +193,7 @@ Source: [`packages/sandbox/sandbox/src/index.ts`](../../packages/sandbox/sandbox
 
 ### `ctx.sandboxPolicy` — `SandboxPolicyService`
 
-The sandbox-policy service (`ctx.sandboxPolicy`). Owns the deployment default mode, fallback workspace root, and current request-time policy section. Tool layers call resolve for each execution so a session's mode log and immutable cwd travel together to every enforcing capability.
+The sandbox-policy service (`ctx.sandboxPolicy`). Owns the deployment default mode, fallback workspace root, and current request-time policy section. Structured file tools call resolveFilePolicy and raw process executors call resolve for each execution so a session's mode log and immutable cwd travel together to every enforcing capability.
 
 ```ts cordis-catalog
 /**
@@ -243,6 +243,16 @@ hasUnrestrictedProcess(owner: SessionId): boolean
  * @returns the fully resolved per-call mode and absolute workspace root.
  */
 resolve(request: SandboxPolicyRequest = {}): SandboxExecutionPolicy
+
+/**
+ * Resolve the ordinary file-tool policy for one capability call without clamping
+ * by process-only {@link restrictProcesses} contributions. An approved explicit
+ * mode outranks the session's last `sandbox/mode` event, which outranks the
+ * deployment default.
+ * @param request - optional session and approved mode override.
+ * @returns the file-tool execution policy and absolute workspace root.
+ */
+resolveFilePolicy(request: SandboxPolicyRequest = {}): SandboxExecutionPolicy
 
 /**
  * Read the session override without applying the deployment default.

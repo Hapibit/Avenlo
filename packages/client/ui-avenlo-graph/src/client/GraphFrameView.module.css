@@ -9,7 +9,7 @@
   border: 1px solid color-mix(in srgb, var(--frame-color, var(--tdag-ink)) 26%, transparent);
   border-radius: var(--dsw-radius-lg);
   background: color-mix(in srgb, var(--frame-color, var(--tdag-ink)) 4%, transparent);
-  transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
 }
 
 .frameCollapsed {
@@ -41,7 +41,7 @@
   border-radius: 999px;
   corner-shape: round;
   background: color-mix(in srgb, var(--tdag-accent) 14%, var(--tdag-card));
-  color: var(--tdag-accent);
+  color: color-mix(in srgb, var(--tdag-accent) 50%, var(--tdag-ink));
   font: inherit;
   font-size: 12px;
   font-weight: 600;
@@ -71,28 +71,28 @@
 }
 
 .frameViolet {
-  --frame-color: var(--tdag-accent);
-  --frame-dot: var(--tdag-accent);
+  --frame-color: var(--avenlo-hue-violet);
+  --frame-dot: var(--frame-color);
 }
 
 .frameAmber {
-  --frame-color: var(--dsw-alias-state-warn-primary, #d97706);
-  --frame-dot: var(--dsw-alias-state-warn-primary, #d97706);
+  --frame-color: var(--avenlo-hue-amber);
+  --frame-dot: var(--frame-color);
 }
 
 .frameGreen {
-  --frame-color: var(--dsw-alias-state-success-primary, #059669);
-  --frame-dot: var(--dsw-alias-state-success-primary, #059669);
+  --frame-color: var(--avenlo-hue-jade);
+  --frame-dot: var(--frame-color);
 }
 
 .frameSky {
-  --frame-color: var(--dsw-alias-state-business-primary, #0284c7);
-  --frame-dot: var(--dsw-alias-state-business-primary, #0284c7);
+  --frame-color: var(--avenlo-hue-sky);
+  --frame-dot: var(--frame-color);
 }
 
 .frameRose {
-  --frame-color: var(--dsw-alias-state-error-primary, #e11d48);
-  --frame-dot: var(--dsw-alias-state-error-primary, #e11d48);
+  --frame-color: var(--avenlo-hue-blush);
+  --frame-dot: var(--frame-color);
 }
 
 .titleBar {
@@ -119,7 +119,12 @@
   font: inherit;
   font-size: 14px;
   font-weight: 600;
-  outline: none;
+  border-radius: 4px;
+}
+
+.titleInput:focus-visible {
+  outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
 }
 
 .titleInput::placeholder {

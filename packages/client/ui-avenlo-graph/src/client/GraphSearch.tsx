@@ -3,7 +3,7 @@
  */
 import { useEffect, useRef, type KeyboardEvent } from 'react'
 import type * as React from 'react'
-import { isImeComposing } from './graph-tab-helpers.ts'
+import { isImeComposing } from '@deepseek-ai/dsh-client-ui-primitives'
 import css from './GraphSearch.module.css'
 
 export interface GraphSearchLabels {

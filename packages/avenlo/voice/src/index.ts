@@ -785,14 +785,15 @@ export function apply(ctx: Context, config: Config = {}): void {
     },
     resolveVoice: async (config, signal) => {
       const stored = await readStoredProviderConfig()
+      let resolved: Awaited<ReturnType<typeof resolveAliyunConfigFor>> | undefined
+      const getResolvedConfig = async () => resolved ??= await resolveAliyunConfigFor(ctx, process.env, stored)
       if (stored.ttsVoiceId === undefined) {
-        const resolved = await resolveAliyunConfigFor(ctx, process.env, stored)
-        const whaleVoice = await resolveBuiltinWhaleTtsVoiceForPlayback(resolved, stored, signal)
+        const whaleVoice = await resolveBuiltinWhaleTtsVoiceForPlayback(await getResolvedConfig(), stored, signal)
         if (whaleVoice !== undefined) return whaleVoice
       }
       const voice = resolveTtsVoiceInRegion(aliyunEndpointRegion(config.baseUrl), stored.ttsVoiceId)
       if (!ALIYUN_TTS_SYSTEM_VOICES.some(item => item === voice)
-        && await queryAliyunTtsVoiceCached(await resolveAliyunConfigFor(ctx, process.env, stored), voice, signal) !== 'OK') {
+        && await queryAliyunTtsVoiceCached(await getResolvedConfig(), voice, signal) !== 'OK') {
         throw voiceConnectionError('VOICE_UNAVAILABLE')
       }
       return voice

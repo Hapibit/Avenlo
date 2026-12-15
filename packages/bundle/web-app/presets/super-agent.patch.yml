@@ -121,7 +121,7 @@
                   preCompactRatio: 0.72
                   proactiveFold:
                     enabled: true
-                    triggerRatio: 0.65
+                    triggerRatio: 0.85
                     minSpanTokens: 4096
                     minToolCalls: 4
                     retainRecentSubtasks: 2

@@ -26,20 +26,6 @@ export interface TodoRecord {
   lastRemindedAt: number | null
 }
 
-/** 待办文件版本：形状变更时递增，读取侧据此决定要不要迁移。 */
-export const TODO_FILE_VERSION = 1
-
-/** 正文上限（码点数）：够写清一件事，又不至于把气泡与面板撑爆。 */
-
-/** 请求体上限（字节）：待办读写只接受短正文，防止一次塞进整本书。 */
-export const TODO_BODY_MAX_BYTES = 16 * 1024
-
-/** 落盘文件的根。 */
-export interface TodoFile {
-  version: number
-  todos: TodoRecord[]
-}
-
 /** 到期时刻的校验结论：ok=false 表示显式给了非法值，调用方回 bad-request。 */
 export type DueAtParse = { ok: true; value: number | null } | { ok: false }
 
@@ -99,35 +85,6 @@ export function parseTodoRecord(raw: unknown): TodoRecord | null {
   const lastRemindedAt =
     typeof record.lastRemindedAt === 'number' && Number.isFinite(record.lastRemindedAt) ? record.lastRemindedAt : null
   return { id: record.id, text, dueAt: due.value, done, createdAt, updatedAt, completedAt, lastRemindedAt }
-}
-
-/**
- * 读整个文件：根不是对象、`todos` 不是数组都按空清单处理；重复 id 只留第一条。
- *
- * @param raw - `JSON.parse` 的结果。
- * @returns 已校验的记录列表（保持文件顺序，排序交给调用方）。
- */
-export function parseTodoFile(raw: unknown): TodoRecord[] {
-  const root = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
-  const list = Array.isArray(root.todos) ? root.todos : []
-  const out: TodoRecord[] = []
-  const seen = new Set<string>()
-  for (const item of list) {
-    const todo = parseTodoRecord(item)
-    if (todo === null || seen.has(todo.id)) continue
-    seen.add(todo.id)
-    out.push(todo)
-  }
-  return out
-}
-
-/**
- * 复制一条记录：消费端拿到的是副本，改它不会污染缓存。
- * @param todo Authoritative to-do record for this operation.
- * @returns An independent copy of the to-do record.
- */
-export function cloneTodo(todo: TodoRecord): TodoRecord {
-  return { ...todo }
 }
 
 /**

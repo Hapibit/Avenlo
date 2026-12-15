@@ -20,14 +20,9 @@ import type {
   CompanionSnapshot,
   CompanionStyle,
   CompanionTeachingStyle,
+  UserAddressEntry,
+  UserAddressScene,
 } from './types.ts'
-
-/** 独立于长期人设正文的实时表达控制投影（全局静默、调皮度与主动度）。 */
-export interface CompanionExpressionState {
-  silent: boolean
-  playfulness: number
-  proactivity: number
-}
 
 const BASE_TUTORING_AFFECT_LINES = [
   '学习探索与情绪陪伴指引（仅限本主会话，严禁出题、测验、打分或考核）：',
@@ -237,12 +232,35 @@ export type ExpressionSnapshotInput = Pick<CompanionSnapshot, 'silent' | 'proact
   readonly body?: ExpressionBodyCueInput | undefined
   readonly persona: {
     readonly style: Pick<CompanionStyle, 'playfulness' | 'proactivity'>
-      & Partial<Pick<CompanionStyle, 'length' | 'cute' | 'action' | 'custom' | 'filler' | 'selfMock'>>
+      & Partial<Pick<CompanionStyle, 'length' | 'cute' | 'action' | 'custom' | 'filler' | 'selfMock' | 'userAddresses'>>
   }
 }
 
 const DEFAULT_PERSONA_STYLE_CUSTOM = '用自然的中文交流，多用短句，日常回复简短，认真话题按需要展开。轻松时可以小小吐槽，带一点俏皮和自嘲。认真做事时表达清晰，说清楚依据和下一步。称呼跟随用户明确表达的喜好。'
 const NEUTRAL_MOOD_LEVEL = '平静|e:mid|w:low|c:mid'
+
+const USER_ADDRESS_SCENE_HINTS: Readonly<Record<UserAddressScene, string>> = {
+  default: '日常',
+  casual: '轻松闲聊',
+  focus: '专注做事',
+  late_night: '深夜',
+  hype: '开心庆祝',
+}
+
+function formatUserAddressCues(entries: readonly UserAddressEntry[] | undefined): string | undefined {
+  if (entries === undefined || entries.length === 0) return undefined
+  const formatted: string[] = []
+  for (const entry of entries.slice(0, 8)) {
+    const trimmed = entry.name.trim()
+    if (trimmed.length === 0 || !safeRoleText([trimmed])) continue
+    const safeName = clip(trimmed, 24)
+    const sceneLabel = entry.scene !== undefined && entry.scene !== 'default'
+      ? USER_ADDRESS_SCENE_HINTS[entry.scene]
+      : undefined
+    formatted.push(sceneLabel === undefined ? `「${safeName}」` : `「${safeName}」（${sceneLabel}）`)
+  }
+  return formatted.length > 0 ? formatted.join('、') : undefined
+}
 
 function isNeutralStyleBaseline(style: {
   readonly playfulness: number
@@ -251,7 +269,9 @@ function isNeutralStyleBaseline(style: {
   readonly cute: number | undefined
   readonly action: number | undefined
   readonly customStyle: string
+  readonly userAddressSummary: string | undefined
 }): boolean {
+  if (style.userAddressSummary !== undefined) return false
   if (style.proactivity !== 50 || (style.action ?? 0) !== 0) return false
   const isStyleOfOrMinimal = (style.styleLength === undefined || style.styleLength === 'normal')
     && (style.cute === undefined || style.cute === 0)
@@ -295,6 +315,7 @@ function buildStyleCues(params: {
   readonly cute: number | undefined
   readonly action: number | undefined
   readonly customStyle: string
+  readonly userAddressSummary: string | undefined
   readonly isDefaultStyle: boolean
   readonly mood: { readonly isNeutral: boolean; readonly label: string; readonly level: string }
   readonly bodyCue: ReturnType<typeof summarizeBodyCue>
@@ -307,6 +328,7 @@ function buildStyleCues(params: {
     cute,
     action,
     customStyle,
+    userAddressSummary,
     isDefaultStyle,
     mood,
     bodyCue,
@@ -368,6 +390,10 @@ function buildStyleCues(params: {
     cues.push(`偏好口吻：${clip(customStyle, 160)}`)
   }
 
+  if (userAddressSummary !== undefined) {
+    cues.push(`用户自定称呼池（按当前场景自然低频穿插，不必每句都叫，专注排障时可省略）：${userAddressSummary}`)
+  }
+
   if (!mood.isNeutral) {
     const tierPart = mood.level.split('|').slice(1).join('/')
     cues.push(`此刻心境（${mood.label}，${tierPart}）：自然流露该情绪底色，不编造原因或耽误正事`)
@@ -417,6 +443,7 @@ export function renderExpressionContext(
   const cute = snapshot.persona.style.cute
   const action = snapshot.persona.style.action
   const customStyle = snapshot.persona.style.custom?.trim() ?? ''
+  const userAddressSummary = formatUserAddressCues(snapshot.persona.style.userAddresses)
   const isDefaultStyle = isNeutralStyleBaseline({
     playfulness,
     proactivity,
@@ -424,6 +451,7 @@ export function renderExpressionContext(
     cute,
     action,
     customStyle,
+    userAddressSummary,
   })
   const mood = classifyExpressionMood(snapshot)
   const bodyCue = summarizeBodyCue(options?.body ?? snapshot.body)
@@ -474,6 +502,7 @@ export function renderExpressionContext(
     cute,
     action,
     customStyle,
+    userAddressSummary,
     isDefaultStyle,
     mood,
     bodyCue,
@@ -959,10 +988,10 @@ export function renderTaskContexts(views: readonly TaskContextView[], maxBytes =
     return { request: view.request, capturedAt: view.capturedAt, bodyRef: index, ...(view.life === undefined ? {} : { life: view.life }) }
   })
   const encode = (value: object): string => JSON.stringify(value)
-  const fits = (value: object): boolean => Buffer.byteLength(encode(value), 'utf8') <= maxBytes
+  const byteLen = (json: string): number => Buffer.byteLength(json, 'utf8')
   const readMore = '使用 avenlo_companion_life 的 date、period、offset、limit 查询；作息时段复用 offset、limit，单日日程用 date、itemOffset、itemLimit 续读。近期计划按 recentPlansReadMore.dates 逐日读取；身体说明可用 avenlo_companion_body 的 get 读取。'
-  const full = { truncated: false, bodies, tasks, readMore }
-  if (fits(full)) return encode(full)
+  const fullJson = encode({ truncated: false, bodies, tasks, readMore })
+  if (byteLen(fullJson) <= maxBytes) return fullJson
 
   const bodyFields = ['phase', 'hormones', 'forecast', 'state', 'physical', 'neurotransmitters', 'derived', 'symptoms', 'flow', 'pain', 'dream'] as const
   const reducedBodies: (RenderedBody | Extract<BodyProjection, { enabled: false }>)[] = bodies.map(body => body.enabled ? {
@@ -989,36 +1018,73 @@ export function renderTaskContexts(views: readonly TaskContextView[], maxBytes =
   })
   const reducedTasks = skeletonTasks.map(task => ({ ...task }))
   const result = { truncated: true, bodies: reducedBodies, tasks: reducedTasks, readMore }
-  if (!fits(result)) {
+  const wrapperBytes = byteLen(encode({ truncated: true, bodies: [], tasks: [], readMore }))
+  const bodyBytes = reducedBodies.map(body => byteLen(encode(body)))
+  const taskBytes = reducedTasks.map(task => byteLen(encode(task)))
+  let totalBodyBytes = (bodyBytes.length > 1 ? bodyBytes.length - 1 : 0)
+  for (const size of bodyBytes) totalBodyBytes += size
+  let totalTaskBytes = (taskBytes.length > 1 ? taskBytes.length - 1 : 0)
+  for (const size of taskBytes) totalTaskBytes += size
+  const fits = (): boolean => wrapperBytes + totalBodyBytes + totalTaskBytes <= maxBytes
+  const setBodyBytes = (index: number, next: number): void => {
+    totalBodyBytes += next - (bodyBytes[index] ?? 0)
+    bodyBytes[index] = next
+  }
+  const updateBodyBytes = (index: number): void => {
+    const body = reducedBodies[index]
+    if (body !== undefined) setBodyBytes(index, byteLen(encode(body)))
+  }
+  const setTaskBytes = (index: number, next: number): void => {
+    totalTaskBytes += next - (taskBytes[index] ?? 0)
+    taskBytes[index] = next
+  }
+  const updateTaskBytes = (index: number): void => {
+    const task = reducedTasks[index]
+    if (task !== undefined) setTaskBytes(index, byteLen(encode(task)))
+  }
+
+  if (!fits()) {
     for (let index = 0; index < reducedTasks.length; index++) {
       const original = views[index]?.life, task = reducedTasks[index]
       if (original !== undefined && task !== undefined) {
         task.life = { query: original.query, truncated: true, nextOffset: original.query.offset }
+        updateTaskBytes(index)
       }
     }
   }
-  if (!fits(result)) {
-    for (const body of reducedBodies) {
-      if (!body.enabled) continue
+  if (!fits()) {
+    for (let index = 0; index < reducedBodies.length; index++) {
+      const body = reducedBodies[index]
+      if (body === undefined || !body.enabled) continue
       for (const field of ['extraPrompt', 'alwaysPrompt', 'note'] as const) {
-        if (fits(result)) break
-        if (body.config[field] !== '') { body.config[field] = ''; body.truncatedDescriptions.push(field) }
+        if (fits()) break
+        if (body.config[field] !== '') {
+          body.config[field] = ''
+          body.truncatedDescriptions.push(field)
+          updateBodyBytes(index)
+        }
       }
     }
   }
-  if (!fits(result)) throw new Error('companion context: budget cannot contain task identities')
+  if (!fits()) throw new Error('companion context: budget cannot contain task identities')
 
   // 空骨架也可能超预算。缩到查询后，逐个尝试恢复完整资料，再恢复可续填的骨架。
   for (let index = 0; index < reducedTasks.length; index++) {
     const task = reducedTasks[index], original = views[index]?.life
     if (task === undefined || original === undefined || task.life === undefined || 'diary' in task.life) continue
     const compact = task.life
+    const compactBytes = taskBytes[index] ?? 0
     task.life = original
-    if (fits(result)) continue
+    updateTaskBytes(index)
+    if (fits()) continue
     const skeleton = skeletonTasks[index]?.life
     if (skeleton === undefined) delete task.life
     else task.life = skeleton
-    if (!fits(result)) task.life = compact
+    updateTaskBytes(index)
+    if (!fits()) {
+      task.life = compact
+      setTaskBytes(index, compactBytes)
+    }
   }
 
   for (let index = 0; index < reducedBodies.length; index++) {
@@ -1026,14 +1092,17 @@ export function renderTaskContexts(views: readonly TaskContextView[], maxBytes =
     const original = bodies[index]
     if (target?.enabled !== true || original?.enabled !== true) continue
     for (const field of bodyFields) {
+      const prevBytes = bodyBytes[index] ?? 0
       const position = target.truncatedFields.indexOf(field)
       target[field] = original[field]
       if (position >= 0) target.truncatedFields.splice(position, 1)
-      if (!fits(result)) {
+      updateBodyBytes(index)
+      if (!fits()) {
         const { [field]: _omitted, ...withoutField } = target
         target = withoutField
         reducedBodies[index] = target
         if (position >= 0) target.truncatedFields.splice(position, 0, field)
+        setBodyBytes(index, prevBytes)
       }
     }
   }
@@ -1043,17 +1112,20 @@ export function renderTaskContexts(views: readonly TaskContextView[], maxBytes =
     for (const field of ['schedule', 'today', 'tomorrow', 'coverage'] as const) {
       const position = target.truncatedFields.indexOf(field)
       if (position < 0) continue
+      const prevBytes = taskBytes[index] ?? 0
       if (field === 'coverage') target.coverage = original.coverage
       else if (field === 'schedule') target.schedule = original.schedule
       else if (field === 'today') target.today = original.today
       else target.tomorrow = original.tomorrow
       target.truncatedFields.splice(position, 1)
-      if (!fits(result)) {
+      updateTaskBytes(index)
+      if (!fits()) {
         if (field === 'coverage') delete target.coverage
         else if (field === 'schedule') target.schedule = null
         else if (field === 'today') target.today = null
         else target.tomorrow = null
         target.truncatedFields.splice(position, 0, field)
+        setTaskBytes(index, prevBytes)
       }
     }
   }
@@ -1066,13 +1138,20 @@ export function renderTaskContexts(views: readonly TaskContextView[], maxBytes =
       for (const field of ['diary', 'reviews', 'promises', 'dayplans', 'recentPlans'] as const) {
         const sourcePage = original[field], targetPage = target[field], key = `${index}:${field}`
         if (sourcePage === undefined || targetPage === undefined || item >= sourcePage.items.length || blocked.has(key)) continue
+        const prevBytes = taskBytes[index] ?? 0
+        const prevHasMore = targetPage.hasMore
+        const prevMore = targetPage.more
+        const prevNextOffset = targetPage.nextOffset
+        const prevTruncated = targetPage.truncated
         addPageItem(targetPage, sourcePage, item)
-        if (!fits(result)) {
+        updateTaskBytes(index)
+        if (!fits()) {
           targetPage.items.pop()
-          targetPage.hasMore = targetPage.offset + targetPage.items.length < targetPage.count
-          targetPage.more = targetPage.hasMore
-          targetPage.nextOffset = targetPage.hasMore ? targetPage.offset + targetPage.items.length : null
-          targetPage.truncated = true
+          targetPage.hasMore = prevHasMore
+          targetPage.more = prevMore
+          targetPage.nextOffset = prevNextOffset
+          targetPage.truncated = prevTruncated
+          setTaskBytes(index, prevBytes)
           blocked.add(key)
         }
       }

@@ -3,7 +3,11 @@
  * Copyright (c) 2026 CodfishYao (yaohaolin.cn). MIT.
  */
 
-import { yieldToEventLoop } from '../parsers.ts'
+function yieldToEventLoop(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    setImmediate(resolve)
+  })
+}
 
 const DECODE_CHUNK_BYTES = 256 * 1024
 
@@ -51,7 +55,7 @@ export function decodeSourceText(bytes: Uint8Array): string {
   if (hasDisallowedControlChar(text)) {
     throw new Error('文本包含二进制控制字符。')
   }
-  return text
+  return text.startsWith('\uFEFF') ? text.slice(1) : text
 }
 
 async function decodeStreamParts(
@@ -115,5 +119,6 @@ export async function decodeSourceTextAsync(bytes: Uint8Array, signal?: AbortSig
     }
   }
   signal?.throwIfAborted()
-  return parts.length === 1 ? (parts[0] ?? '') : parts.join('')
+  const full = parts.length === 1 ? (parts[0] ?? '') : parts.join('')
+  return full.startsWith('\uFEFF') ? full.slice(1) : full
 }

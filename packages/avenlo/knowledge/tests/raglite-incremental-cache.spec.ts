@@ -829,4 +829,95 @@ describe('RAGLite incremental dense vector matrix & prepared statement caching',
     })
     await expect(rm(isolatedDir, { recursive: true })).resolves.toBeUndefined()
   })
+
+  it('never drops SQL fallback candidates when chunkCache evicts via 16MB FIFO or rejects a >16MB single chunk', () => {
+    const dbPath = join(tempDir, 'chunk-cache-eviction', 'raglite-sqlite-v1.sqlite')
+    // 200-char repeating word -> ~401-char hex token -> ~2,412 estimatedBytes per token; 2,000 tokens ≈ 4.8 MB/chunk.
+    const fillerWord = 'k'.repeat(200)
+    const mediumPad = `${fillerWord} `.repeat(2_000)
+    const docs = Array.from({ length: 5 }, (_, idx) =>
+      makeDoc(`fifo-doc-${idx}`, 'v1', [
+        { section: `Sec ${idx}`, text: `needle_fifo_p1_alpha token_${idx} ${mediumPad}` },
+      ]),
+    )
+    for (const doc of docs) {
+      executeRagliteReplace({ dbPath, source: doc })
+    }
+
+    // 5 chunks * ~4.8MB ≈ 24MB > 16MB MAX_CHUNK_CACHE_BYTES:
+    // ensureCorpusIndex aborts at ~3rd chunk (corpusOversized=true) and SQL fallback fetches remaining chunks,
+    // triggering FIFO eviction in chunkCache; query-local Map must retain and score all 5 candidates.
+    const fifoRes = executeRagliteSearch({
+      dbPath,
+      query: 'needle_fifo_p1_alpha',
+      active: docs,
+      limit: 10,
+    })
+    expect(fifoRes.hits.map(hit => hit.path).sort()).toEqual(docs.map(d => d.path).sort())
+
+    // Single chunk > 16MB (7,500 * 2,412 ≈ 18.1 MB): storeChunkInCache refuses insertion completely,
+    // yet query-local Map must still score and return it.
+    const hugePad = `${fillerWord} `.repeat(7_500)
+    const hugeDoc = makeDoc('oversize-single-doc', 'v1', [
+      { section: 'Oversize', text: `zxq_oversize_uniq_beta ${hugePad}` },
+    ])
+    executeRagliteReplace({ dbPath, source: hugeDoc })
+    const hugeRes = executeRagliteSearch({
+      dbPath,
+      query: 'zxq_oversize_uniq_beta',
+      active: [...docs, hugeDoc],
+      limit: 5,
+    })
+    expect(hugeRes.hits.map(hit => hit.path)).toEqual([hugeDoc.path])
+  })
+
+  it('aligns corpusIndex parent-section neighbor traversal direction (ASC LIMIT 1) with SQL fallback', () => {
+    const smallDbPath = join(tempDir, 'parent-asc-corpus', 'raglite-sqlite-v1.sqlite')
+    const oversizedDbPath = join(tempDir, 'parent-asc-sql', 'raglite-sqlite-v1.sqlite')
+    const doc = makeDoc('hierarchy-doc', 'v1', [
+      {
+        section: 'Chapter 1',
+        startLine: 1,
+        endLine: 2,
+        text: 'Intro earliest section chunk zero.',
+      },
+      {
+        section: 'Chapter 1',
+        startLine: 3,
+        endLine: 4,
+        text: 'Middle section chunk one.',
+      },
+      {
+        section: 'Chapter 1 > Subsection A',
+        startLine: 10,
+        endLine: 11,
+        text: 'Detail clause zxq_anchor_987.',
+      },
+    ])
+
+    executeRagliteReplace({ dbPath: smallDbPath, source: doc })
+    executeRagliteReplace({ dbPath: oversizedDbPath, source: doc })
+    const fillerWord = 'z'.repeat(200)
+    const hugeDoc = makeDoc('force-sql-fallback', 'v1', [
+      { section: 'Filler', text: `unrelated_filler_token ${`${fillerWord} `.repeat(7_500)}` },
+    ])
+    executeRagliteReplace({ dbPath: oversizedDbPath, source: hugeDoc })
+
+    const corpusRes = executeRagliteSearch({
+      dbPath: smallDbPath,
+      query: 'zxq_anchor_987',
+      active: [doc],
+      limit: 5,
+    })
+    const sqlRes = executeRagliteSearch({
+      dbPath: oversizedDbPath,
+      query: 'zxq_anchor_987',
+      active: [doc, hugeDoc],
+      limit: 5,
+    })
+
+    expect(corpusRes.supportingHits).toHaveLength(1)
+    expect(corpusRes.supportingHits?.[0]?.snippet).toContain('Intro earliest section chunk zero.')
+    expect(sqlRes.supportingHits).toEqual(corpusRes.supportingHits)
+  })
 })

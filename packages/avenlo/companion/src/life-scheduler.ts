@@ -2,8 +2,9 @@
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { isAgentModelAvailable } from './generation.ts'
+import { CompanionGenerationFailure, isAgentModelAvailable } from './generation.ts'
 import type { CompanionGenerationBridge } from './generation.ts'
+import type { LifeSchedulerSnapshot } from './life-store.ts'
 import { builtinLifeSource, normalizeAutoScheduleSettings, periodKey } from './life.ts'
 import type { LifeSettings } from './life.ts'
 import type { CompanionStore } from './store.ts'
@@ -389,7 +390,7 @@ function isVoiceServiceActive(voice: unknown, sessionId?: string): boolean {
  * @param sessionId - 可选目标会话标识，缺省时检查全局通话状态。
  * @returns 当任一语音服务处于通话或播报活跃状态时返回 `true`。
  */
-export function isVoiceCallActive(ctx: Context, sessionId?: string): boolean {
+function isVoiceCallActive(ctx: Context, sessionId?: string): boolean {
   return isVoiceServiceActive(getOptionalService(ctx, 'avenloVoicePresence'), sessionId)
     || isVoiceServiceActive(getOptionalService(ctx, 'avenloVoice'), sessionId)
 }
@@ -399,7 +400,7 @@ export function isVoiceCallActive(ctx: Context, sessionId?: string): boolean {
  * @param ctx - 当前 Cordis 上下文。
  * @returns 命中免打扰或会议状态时返回 `true`，未安装、普通未启用或常规活动时返回 `false`。
  */
-export function isDesktopDndActive(ctx: Context): boolean {
+function isDesktopDndActive(ctx: Context): boolean {
   const pulse = getOptionalService(ctx, 'avenloDesktopPulse')
   if (!isRecord(pulse) || typeof pulse['current'] !== 'function') return false
   try {
@@ -473,6 +474,10 @@ export class CompanionLifeScheduler {
   private readonly lastDreamDayBySession = new Map<string, string>()
   private readonly dreamRetryBySession = new Map<
     string,
+    { readonly day: string; readonly attempts: number; readonly nextRetryAt: number }
+  >()
+  private readonly slotFailureCooldowns = new Map<
+    CompanionScheduleSlot,
     { readonly day: string; readonly attempts: number; readonly nextRetryAt: number }
   >()
   private lastPrunedDay = ''
@@ -754,8 +759,7 @@ export class CompanionLifeScheduler {
   private resolveDreamSessionId(sessionId: string): string {
     const trimmed = sessionId.trim()
     if (trimmed.length > 0) return trimmed
-    const today = localDay(Date.now())
-    const { autoScheduleSessionId } = normalizeAutoScheduleSettings(this.store.lifeOverview(today).settings)
+    const { autoScheduleSessionId } = normalizeAutoScheduleSettings(this.store.lifeSettings())
     return this.resolvePreferredAgent(autoScheduleSessionId)?.session.id ?? ''
   }
 
@@ -764,6 +768,7 @@ export class CompanionLifeScheduler {
       return
     }
     this.suppressedConfigError = undefined
+    this.slotFailureCooldowns.clear()
     const schedule = resolveScheduleService(this.ctx)
     if (schedule === undefined) {
       this.tracked.clear()
@@ -800,7 +805,7 @@ export class CompanionLifeScheduler {
         return { executed: false, slot, reason: 'disposed' }
       }
       const today = localDay(safeNow)
-      const settings = this.store.lifeOverview(today).settings
+      const settings = this.store.lifeSettings()
       const { autoScheduleEnabled, autoScheduleSessionId } = normalizeAutoScheduleSettings(settings)
       if (!autoScheduleEnabled || !isSlotEnabled(slot, settings)) {
         return { executed: false, slot, reason: 'disabled' }
@@ -860,7 +865,7 @@ export class CompanionLifeScheduler {
         this.activeSlotGenerating.set(slotKey, generatingPromise)
         let generatedOk = false
         try {
-          const currentSettings = this.store.lifeOverview(today).settings
+          const currentSettings = this.store.lifeSettings()
           const currentAuto = normalizeAutoScheduleSettings(currentSettings)
           if (!currentAuto.autoScheduleEnabled || !isSlotEnabled(slot, currentSettings)) {
             return { executed: false, slot, reason: 'disabled' }
@@ -889,7 +894,7 @@ export class CompanionLifeScheduler {
           if (this.store.silent()) {
             return { executed: false, slot, reason: 'silent' }
           }
-          const recheckSettings = this.store.lifeOverview(today).settings
+          const recheckSettings = this.store.lifeSettings()
           const recheckAuto = normalizeAutoScheduleSettings(recheckSettings)
           if (!recheckAuto.autoScheduleEnabled || !isSlotEnabled(slot, recheckSettings)) {
             return { executed: false, slot, reason: 'disabled' }
@@ -912,6 +917,7 @@ export class CompanionLifeScheduler {
             scheduled: true,
           })
           generatedOk = true
+          this.slotFailureCooldowns.delete(slot)
           this.notifyPublished()
           return { executed: true, slot }
         } finally {
@@ -978,6 +984,11 @@ export class CompanionLifeScheduler {
     }
     for (const [sid, entry] of this.dreamRetryBySession) {
       if (entry.day !== today) this.dreamRetryBySession.delete(sid)
+    }
+    for (const [slotKey, entry] of this.slotFailureCooldowns) {
+      if (entry.day !== today || now >= entry.nextRetryAt) {
+        this.slotFailureCooldowns.delete(slotKey)
+      }
     }
     const tomorrow = nextLocalDay(now)
     const weeklyKey = periodKey('weekly', today)
@@ -1090,8 +1101,9 @@ export class CompanionLifeScheduler {
   private async executeSilentBackgroundCheck(safeNow: number, generatedKeys: Set<string>): Promise<void> {
     if (this.isInactive()) return
     const today = localDay(safeNow)
+    const tomorrow = nextLocalDay(safeNow)
     this.pruneDailyState(today, safeNow)
-    const overview = this.store.lifeOverview(today)
+    const overview = this.store.lifeSchedulerSnapshot(today, tomorrow)
     const settings = overview.settings
     const { autoScheduleEnabled, autoScheduleSessionId } = normalizeAutoScheduleSettings(settings)
     if (
@@ -1134,15 +1146,31 @@ export class CompanionLifeScheduler {
     const isoWeekday = toIsoWeekday(weekday)
     const dayOfMonth = localDate.getDate()
 
-    type LatestLifeOverview = ReturnType<CompanionStore['lifeOverview']>
+    type SlotOutcome = 'proceed' | 'abort-config' | 'abort-budget'
+    const recordSlotFailureCooldown = (slot: CompanionScheduleSlot): void => {
+      const prev = this.slotFailureCooldowns.get(slot)
+      const attempts = prev !== undefined && prev.day === today ? prev.attempts + 1 : 1
+      const backoffMs = attempts === 1
+        ? 5 * 60_000
+        : attempts === 2
+          ? 15 * 60_000
+          : attempts === 3
+            ? 30 * 60_000
+            : 60 * 60_000
+      this.slotFailureCooldowns.set(slot, { day: today, attempts, nextRetryAt: safeNow + backoffMs })
+    }
     const maybeSilent = async (
       slot: CompanionScheduleSlot,
       marker: string,
       kind: CompanionGenerationKind,
       targetDate: string,
-      isStillDue: (latestOverview: LatestLifeOverview, latestSettings: LifeSettings) => boolean,
-    ): Promise<boolean> => {
-      if (this.silentTriggeredSlots.has(marker)) return false
+      isStillDue: (latestOverview: LifeSchedulerSnapshot, latestSettings: LifeSettings) => boolean,
+    ): Promise<SlotOutcome> => {
+      if (this.silentTriggeredSlots.has(marker)) return 'proceed'
+      const cooldown = this.slotFailureCooldowns.get(slot)
+      if (cooldown !== undefined && cooldown.day === today && safeNow < cooldown.nextRetryAt) {
+        return 'proceed'
+      }
       const slotKey = `${slot}:${targetDate}`
       const inflightTrigger = this.activeSlotGenerating.get(slotKey)
       if (inflightTrigger !== undefined) {
@@ -1151,9 +1179,9 @@ export class CompanionLifeScheduler {
           this.silentTriggeredSlots.add(marker)
           generatedKeys.add(slotKey)
         }
-        return false
+        return 'proceed'
       }
-      const latestOverview = this.store.lifeOverview(today)
+      const latestOverview = this.store.lifeSchedulerSnapshot(today, tomorrow)
       const latestSettings = latestOverview.settings
       const latestAuto = normalizeAutoScheduleSettings(latestSettings)
       if (
@@ -1166,11 +1194,11 @@ export class CompanionLifeScheduler {
         || isVoiceCallActive(this.ctx)
         || !isStillDue(latestOverview, latestSettings)
       ) {
-        return false
+        return 'proceed'
       }
       const latestAgent = this.resolvePreferredAgent(latestAuto.autoScheduleSessionId)
       if (latestAgent !== undefined && isVoiceCallActive(this.ctx, latestAgent.session.id)) {
-        return false
+        return 'proceed'
       }
       const latestModelKey = readSilentModelKey(this.ctx, latestAgent)
       if (
@@ -1178,7 +1206,7 @@ export class CompanionLifeScheduler {
         && this.suppressedConfigError.day === today
         && this.suppressedConfigError.modelKey === latestModelKey
       ) {
-        return true
+        return 'abort-config'
       }
       this.silentTriggeredSlots.add(marker)
       let settleGenerating: ((succeeded: boolean) => void) | undefined
@@ -1194,9 +1222,10 @@ export class CompanionLifeScheduler {
           scheduled: true,
         })
         generatedOk = true
+        this.slotFailureCooldowns.delete(slot)
         generatedKeys.add(slotKey)
         this.notifyPublished()
-        return false
+        return 'proceed'
       } catch (error: unknown) {
         this.silentTriggeredSlots.delete(marker)
         const issue = extractConfigCredentialError(error)
@@ -1207,9 +1236,15 @@ export class CompanionLifeScheduler {
             modelKey: latestModelKey,
             signature: issue.signature,
           }
-          return true
+          return 'abort-config'
         }
-        return false
+        if (error instanceof CompanionGenerationFailure && error.code === 'DAILY_BUDGET_EXCEEDED') {
+          return 'abort-budget'
+        }
+        if (!this.isInactive()) {
+          recordSlotFailureCooldown(slot)
+        }
+        return 'proceed'
       } finally {
         if (this.activeSlotGenerating.get(slotKey) === generatingPromise) {
           this.activeSlotGenerating.delete(slotKey)
@@ -1218,7 +1253,7 @@ export class CompanionLifeScheduler {
       }
     }
 
-    const isScheduleDue = (currentOverview: LatestLifeOverview, currentSettings: LifeSettings): boolean => {
+    const isScheduleDue = (currentOverview: LifeSchedulerSnapshot, currentSettings: LifeSettings): boolean => {
       const rawHours = Number.isFinite(currentSettings.scheduleEvolveHours) ? currentSettings.scheduleEvolveHours : 24
       const evolveHours = Math.min(168, Math.max(4, Math.trunc(rawHours)))
       const rawWake = Number.isFinite(currentOverview.schedule.wakeHour) ? currentOverview.schedule.wakeHour : 9
@@ -1235,62 +1270,63 @@ export class CompanionLifeScheduler {
       return hour >= wakeHour && (lastScheduleAt === 0 || safeNow - lastScheduleAt >= evolveHours * 3_600_000)
     }
 
-    if (settings.scheduleEnabled && isScheduleDue(overview, settings)) {
-      const rawHours = Number.isFinite(settings.scheduleEvolveHours) ? settings.scheduleEvolveHours : 24
-      const evolveHours = Math.min(168, Math.max(4, Math.trunc(rawHours)))
-      const marker = evolveHours < 24
-        ? `schedule:${today}:${String(Math.floor(hour / evolveHours))}`
-        : `schedule:${today}`
-      if (await maybeSilent('schedule', marker, 'schedule', today, isScheduleDue)) return
+    const dayplanDate = settings.dayplanHour >= 12 ? tomorrow : today
+    const isDayplanDue = (currentOverview: LifeSchedulerSnapshot, currentSettings: LifeSettings): boolean => {
+      if (hour < currentSettings.dayplanHour) return false
+      const targetDayplanDate = currentSettings.dayplanHour >= 12 ? tomorrow : today
+      if (targetDayplanDate !== dayplanDate) return false
+      const existingPlan = currentSettings.dayplanHour >= 12 ? currentOverview.tomorrow : currentOverview.today
+      return existingPlan === null
+        || existingPlan.date !== dayplanDate
+        || existingPlan.source === builtinLifeSource
     }
-
-    if (settings.dayplanEnabled && hour >= settings.dayplanHour) {
-      const dayplanDate = settings.dayplanHour >= 12 ? nextLocalDay(safeNow) : today
-      const isDayplanDue = (currentOverview: LatestLifeOverview, currentSettings: LifeSettings): boolean => {
-        if (hour < currentSettings.dayplanHour) return false
-        const targetDayplanDate = currentSettings.dayplanHour >= 12 ? nextLocalDay(safeNow) : today
-        if (targetDayplanDate !== dayplanDate) return false
-        const existingPlan = currentSettings.dayplanHour >= 12 ? currentOverview.tomorrow : currentOverview.today
-        return existingPlan === null
-          || existingPlan.date !== dayplanDate
-          || existingPlan.source === builtinLifeSource
-      }
-      if (isDayplanDue(overview, settings)) {
-        if (await maybeSilent('dayplan', `dayplan:${dayplanDate}`, 'dayplan', dayplanDate, isDayplanDue)) return
-      }
-    }
-
-    const isDiaryDue = (currentOverview: LatestLifeOverview, currentSettings: LifeSettings): boolean => (
-      hour >= currentSettings.diaryHour && !currentOverview.diary.some(item => item.date === today)
+    const isDiaryDue = (_currentOverview: LifeSchedulerSnapshot, currentSettings: LifeSettings): boolean => (
+      hour >= currentSettings.diaryHour && !_currentOverview.hasDiaryForDate(today)
     )
-    if (settings.diaryEnabled && isDiaryDue(overview, settings)) {
-      if (await maybeSilent('diary', `diary:${today}`, 'diary', today, isDiaryDue)) return
-    }
-
     const weeklyKey = periodKey('weekly', today)
-    const isWeeklyReviewDue = (currentOverview: LatestLifeOverview, currentSettings: LifeSettings): boolean => {
+    const isWeeklyReviewDue = (currentOverview: LifeSchedulerSnapshot, currentSettings: LifeSettings): boolean => {
       const targetIsoWeekday = toIsoWeekday(currentSettings.reviewWeeklyDay)
       const windowReached = isoWeekday > targetIsoWeekday
         || (isoWeekday === targetIsoWeekday && hour >= currentSettings.diaryHour)
-      return windowReached && !currentOverview.reviews.some(item => item.kind === 'weekly' && item.key === weeklyKey)
+      return windowReached && !currentOverview.hasReview('weekly', weeklyKey)
     }
-    if (settings.reviewEnabled && isWeeklyReviewDue(overview, settings)) {
-      if (await maybeSilent('review-weekly', `review-weekly:${weeklyKey}`, 'weekly', today, isWeeklyReviewDue)) return
-    }
-
     const monthlyKey = periodKey('monthly', today)
-    const isMonthlyReviewDue = (currentOverview: LatestLifeOverview, currentSettings: LifeSettings): boolean => {
+    const isMonthlyReviewDue = (currentOverview: LifeSchedulerSnapshot, currentSettings: LifeSettings): boolean => {
       const windowReached = dayOfMonth > currentSettings.reviewMonthlyDay
         || (dayOfMonth === currentSettings.reviewMonthlyDay && hour >= currentSettings.diaryHour)
-      return windowReached && !currentOverview.reviews.some(item => item.kind === 'monthly' && item.key === monthlyKey)
+      return windowReached && !currentOverview.hasReview('monthly', monthlyKey)
     }
-    if (settings.reviewEnabled && isMonthlyReviewDue(overview, settings)) {
-      if (await maybeSilent('review-monthly', `review-monthly:${monthlyKey}`, 'monthly', today, isMonthlyReviewDue)) return
+
+    const rawScheduleHours = Number.isFinite(settings.scheduleEvolveHours) ? settings.scheduleEvolveHours : 24
+    const scheduleEvolveHours = Math.min(168, Math.max(4, Math.trunc(rawScheduleHours)))
+    const scheduleMarker = scheduleEvolveHours < 24
+      ? `schedule:${today}:${String(Math.floor(hour / scheduleEvolveHours))}`
+      : `schedule:${today}`
+
+    const slotCandidates: readonly {
+      readonly slot: CompanionScheduleSlot
+      readonly enabled: boolean
+      readonly marker: string
+      readonly kind: CompanionGenerationKind
+      readonly targetDate: string
+      readonly isDue: (snap: LifeSchedulerSnapshot, currentSettings: LifeSettings) => boolean
+    }[] = [
+      { slot: 'schedule', enabled: settings.scheduleEnabled, marker: scheduleMarker, kind: 'schedule', targetDate: today, isDue: isScheduleDue },
+      { slot: 'dayplan', enabled: settings.dayplanEnabled && hour >= settings.dayplanHour, marker: `dayplan:${dayplanDate}`, kind: 'dayplan', targetDate: dayplanDate, isDue: isDayplanDue },
+      { slot: 'diary', enabled: settings.diaryEnabled, marker: `diary:${today}`, kind: 'diary', targetDate: today, isDue: isDiaryDue },
+      { slot: 'review-weekly', enabled: settings.reviewEnabled, marker: `review-weekly:${weeklyKey}`, kind: 'weekly', targetDate: today, isDue: isWeeklyReviewDue },
+      { slot: 'review-monthly', enabled: settings.reviewEnabled, marker: `review-monthly:${monthlyKey}`, kind: 'monthly', targetDate: today, isDue: isMonthlyReviewDue },
+    ]
+
+    for (const candidate of slotCandidates) {
+      if (!candidate.enabled || !candidate.isDue(overview, settings)) continue
+      const outcome = await maybeSilent(candidate.slot, candidate.marker, candidate.kind, candidate.targetDate, candidate.isDue)
+      if (outcome === 'abort-config') return
+      if (outcome === 'abort-budget') break
     }
 
     // 解耦日记与睡前巩固重试：若当日已过 diaryHour 且尚未巩固过（即使日记已存在），独立检查并触发或排队做梦巩固。
-    const postOverview = this.store.lifeOverview(today)
-    const postSettings = postOverview.settings
+    const postSettings = this.store.lifeSettings()
     const postAuto = normalizeAutoScheduleSettings(postSettings)
     if (
       !this.isInactive()
@@ -1359,6 +1395,7 @@ export class CompanionLifeScheduler {
     this.disposed = true
     this.suppressedConfigError = undefined
     this.warnedConfigSignatures.clear()
+    this.slotFailureCooldowns.clear()
     if (this.silentTimer !== undefined) {
       clearInterval(this.silentTimer)
       this.silentTimer = undefined
@@ -1391,8 +1428,7 @@ export class CompanionLifeScheduler {
           this.tracked.clear()
           return
         }
-        const today = localDay(Date.now())
-        const sessionId = normalizeAutoScheduleSettings(this.store.lifeOverview(today).settings).autoScheduleSessionId
+        const sessionId = normalizeAutoScheduleSettings(this.store.lifeSettings()).autoScheduleSessionId
         try {
           await this.removeAllManaged(schedule, sessionId)
         } catch {

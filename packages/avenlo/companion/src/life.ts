@@ -118,21 +118,6 @@ export function normalizeAutoScheduleSettings(
   }
 }
 
-/**
- * 校验并归一化可选的教学风格偏好，非法或缺失时回落 `'balanced'`。
- * @param settings - 包含可选 `teachingStyle` 字段的生活设置片段。
- * @returns 合法的 {@link CompanionTeachingStyle} 枚举值。
- */
-export function normalizeTeachingStyle(
-  settings: Pick<LifeSettings, 'teachingStyle'>,
-): import('./types.ts').CompanionTeachingStyle {
-  const raw = settings.teachingStyle
-  if (raw === 'analogy-first' || raw === 'hands-on-lab' || raw === 'concise-direct' || raw === 'balanced') {
-    return raw
-  }
-  return 'balanced'
-}
-
 /** 返回健康、规律的默认作息副本（早 8 点起床、晚 23 点休息）。
  * @returns 全新的作息与时段数组，可独立编辑。
  */

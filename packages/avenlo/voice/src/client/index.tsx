@@ -29,6 +29,99 @@ const NS = 'liveVoice'
 export const name = 'avenlo-voice-client'
 export const inject = ['slots', 'locale']
 
+interface ActiveRootClient {
+  readonly owner: LiveVoiceOwner
+}
+
+const activeRootClients = new WeakMap<object, ActiveRootClient>()
+
+function resolveRootKey(ctx: ClientContext): object {
+  const candidate = (ctx as { readonly root?: unknown }).root
+  return typeof candidate === 'object' && candidate !== null ? candidate : ctx
+}
+
+function isFiberDisposed(ctx: ClientContext): boolean {
+  const fiber = (ctx as { readonly fiber?: { readonly uid?: unknown } }).fiber
+  return fiber !== undefined && fiber.uid === null
+}
+
+function safeEffect(
+  ctx: ClientContext,
+  factory: () => void | (() => void),
+  label: string,
+): void {
+  if (typeof ctx.effect !== 'function') return
+  try {
+    ctx.effect(() => {
+      try {
+        const disposer = factory()
+        return typeof disposer === 'function' ? disposer : () => {}
+      } catch {
+        return () => {}
+      }
+    }, label)
+  } catch {
+    // Isolate effect attachment failures during degraded host teardown/boot.
+  }
+}
+
+function safeProvide(ctx: ClientContext, key: 'avenloVoice' | 'composerVoiceControls', value: unknown): void {
+  if (typeof ctx.provide !== 'function') return
+  try {
+    if (typeof ctx.get === 'function' && ctx.get(key) !== undefined) return
+    ctx.provide(key, value)
+  } catch {
+    // Ignore duplicate or raced service registration during fast reload.
+  }
+}
+
+interface OptionalLocaleContract {
+  register(ns: string, dict: { readonly zh: Record<string, string>; readonly en: Record<string, string> }): () => void
+  bind?(ns: string): (key: LiveVoiceKey) => string
+}
+
+function hasLocaleContract(ctx: ClientContext): ctx is ClientContext & { readonly locale: OptionalLocaleContract } {
+  const candidate = (ctx as { readonly locale?: unknown }).locale
+  return typeof candidate === 'object'
+    && candidate !== null
+    && 'register' in candidate
+    && typeof candidate.register === 'function'
+}
+
+interface OptionalSlotRegistry {
+  inject(name: string, applySlot: () => () => void): unknown
+  register(spec: unknown, component: unknown): () => void
+}
+
+function hasSlotRegistry(ctx: ClientContext): ctx is ClientContext & { readonly slots: OptionalSlotRegistry } {
+  const candidate = (ctx as { readonly slots?: unknown }).slots
+  return typeof candidate === 'object'
+    && candidate !== null
+    && 'inject' in candidate
+    && typeof candidate.inject === 'function'
+    && 'register' in candidate
+    && typeof candidate.register === 'function'
+}
+
+function safeSlotInject(
+  slots: OptionalSlotRegistry,
+  slotName: string,
+  registerCell: () => () => void,
+): void {
+  try {
+    slots.inject(slotName, () => {
+      try {
+        const disposer = registerCell()
+        return typeof disposer === 'function' ? disposer : () => {}
+      } catch {
+        return () => {}
+      }
+    })
+  } catch {
+    // Isolate missing or duplicate slot registrations so client boot never enters FAILED.
+  }
+}
+
 declare module '@deepseek-ai/cordis' {
   interface Context {
     avenloVoice: LiveVoiceControl
@@ -87,13 +180,54 @@ function isLiveCommandUiContract(value: unknown): value is LiveCommandUiContract
     && typeof value.decorate === 'function'
 }
 
+function isDynamicCommandUiInjector(value: unknown): value is DynamicCommandUiInjector {
+  return typeof value === 'object'
+    && value !== null
+    && 'inject' in value
+    && typeof value.inject === 'function'
+}
+
 export function apply(ctx: ClientContext): void {
-  ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'avenlo-voice: dictionaries')
+  if (isFiberDisposed(ctx)) return
+  const rootKey = resolveRootKey(ctx)
+  if (activeRootClients.has(rootKey)) return
+
   const owner = new LiveVoiceOwner()
-  ctx.effect(() => () => { owner.dispose() }, 'avenlo-voice: activity cleanup')
+  const activeEntry: ActiveRootClient = { owner }
+  activeRootClients.set(rootKey, activeEntry)
+  let disposed = false
+
+  safeEffect(ctx, () => () => {
+    disposed = true
+    if (activeRootClients.get(rootKey) === activeEntry) {
+      activeRootClients.delete(rootKey)
+    }
+    try {
+      owner.dispose()
+    } catch {
+      // Best-effort voice session cleanup on teardown.
+    }
+  }, 'avenlo-voice: activity cleanup')
+
+  if (hasLocaleContract(ctx)) {
+    const locale = ctx.locale
+    safeEffect(ctx, () => locale.register(NS, { zh, en }), 'avenlo-voice: dictionaries')
+  }
+
+  const translateLabel = (key: LiveVoiceKey): string => {
+    try {
+      if (hasLocaleContract(ctx) && typeof ctx.locale.bind === 'function') {
+        return ctx.locale.bind(NS)(key)
+      }
+    } catch {
+      // Fall back to the static translation key when locale binding is unavailable.
+    }
+    return key
+  }
+
   const sessionOf = (sessionId: string): LiveClientSession => owner.sessionOf(sessionId)
   // 产品入口（桌宠通话）复用同一实例；Session 绑定与切换页面无关。
-  ctx.provide('avenloVoice', owner)
+  safeProvide(ctx, 'avenloVoice', owner)
   const activeCalls = () => [...owner.values()].filter(session => session.snapshot.phase !== 'idle')
   const composerVoiceControls: ComposerVoiceControls = {
     isActive(sessionId) {
@@ -114,83 +248,104 @@ export function apply(ctx: ClientContext): void {
       if (session !== undefined && session.snapshot.phase !== 'idle') return session.stop()
     },
   }
-  ctx.provide('composerVoiceControls', composerVoiceControls)
+  safeProvide(ctx, 'composerVoiceControls', composerVoiceControls)
 
-  ctx.effect(() => {
+  safeEffect(ctx, () => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined
     const onKey = (event: KeyboardEvent): void => {
-      if (event.defaultPrevented || event.isComposing) return
-      if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && event.key.toLowerCase() === 'l') {
-        const sessionId = currentSessionId(owner, ctx)
-        if (!sessionId) return
-        event.preventDefault()
-        void sessionOf(sessionId).toggle()
-        return
-      }
-      if (event.key !== 'Escape' || isTypingTarget(event.target) || hasOpenModal()) return
-      const selectedId = currentSessionId(owner, ctx)
-      const preferred = selectedId !== undefined ? owner.get(selectedId) : undefined
-      const calls = activeCalls()
-      const live = preferred !== undefined && preferred.snapshot.phase !== 'idle'
-        ? preferred
-        : calls.length === 1 ? calls[0] : undefined
-      if (live) {
-        event.preventDefault()
-        void live.stop()
-      } else if (preferred?.snapshot.error) {
-        event.preventDefault()
-        preferred.dismissError()
+      try {
+        if (event.defaultPrevented || event.isComposing) return
+        if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && event.key.toLowerCase() === 'l') {
+          const sessionId = currentSessionId(owner, ctx)
+          if (!sessionId) return
+          event.preventDefault()
+          void sessionOf(sessionId).toggle()
+          return
+        }
+        if (event.key !== 'Escape' || isTypingTarget(event.target) || hasOpenModal()) return
+        const selectedId = currentSessionId(owner, ctx)
+        const preferred = selectedId !== undefined ? owner.get(selectedId) : undefined
+        const calls = activeCalls()
+        const live = preferred !== undefined && preferred.snapshot.phase !== 'idle'
+          ? preferred
+          : calls.length === 1 ? calls[0] : undefined
+        if (live) {
+          event.preventDefault()
+          void live.stop()
+        } else if (preferred?.snapshot.error) {
+          event.preventDefault()
+          preferred.dismissError()
+        }
+      } catch {
+        // Guard keyboard shortcuts against unexpected DOM or state errors.
       }
     }
     window.addEventListener('keydown', onKey)
     return () => { window.removeEventListener('keydown', onKey) }
   }, 'avenlo-voice: keys')
 
-  ctx.slots.inject('settings.section', () => ctx.slots.register({
-    name: 'settings.section',
-    id: 'avenlo-voice',
-    order: 35,
-    label: () => ctx.locale.bind(NS)('settings.page.nav'),
-    locale: NS,
-  }, LiveVoiceSettings))
+  if (hasSlotRegistry(ctx)) {
+    const slots = ctx.slots
+    safeSlotInject(slots, 'settings.section', () => slots.register({
+      name: 'settings.section',
+      id: 'avenlo-voice',
+      order: 35,
+      label: () => translateLabel('settings.page.nav'),
+      locale: NS,
+    }, LiveVoiceSettings))
 
-  // Avenlo: mount voice mic button beside send in conversation.input.right (aligned with prototype).
-  ctx.slots.inject('conversation.input.right', () => ctx.slots.register({
-    name: 'conversation.input.right',
-    id: 'live',
-    order: 30,
-    label: () => ctx.locale.bind(NS)('chip'),
-    locale: NS,
-    inject: () => ({ liveOf: sessionOf }),
-  }, LiveChip))
+    // Avenlo: mount voice mic button beside send in conversation.input.right (aligned with prototype).
+    safeSlotInject(slots, 'conversation.input.right', () => slots.register({
+      name: 'conversation.input.right',
+      id: 'live',
+      order: 30,
+      label: () => translateLabel('chip'),
+      locale: NS,
+      inject: () => ({ liveOf: sessionOf }),
+    }, LiveChip))
 
-  ctx.slots.inject('conversation.chat.commandview', () => ctx.slots.register({
-    name: 'conversation.chat.commandview',
-    key: LIVE_SAY_COMMAND,
-    locale: NS,
-  }, LiveSay))
+    safeSlotInject(slots, 'conversation.chat.commandview', () => slots.register({
+      name: 'conversation.chat.commandview',
+      key: LIVE_SAY_COMMAND,
+      locale: NS,
+    }, LiveSay))
 
-  ctx.slots.inject('conversation.chat.commandview', () => ctx.slots.register({
-    name: 'conversation.chat.commandview',
-    key: LIVE_HEAR_COMMAND,
-    locale: NS,
-  }, LiveHear))
+    safeSlotInject(slots, 'conversation.chat.commandview', () => slots.register({
+      name: 'conversation.chat.commandview',
+      key: LIVE_HEAR_COMMAND,
+      locale: NS,
+    }, LiveHear))
+  }
 
   // Bare `/live` (menu pick, bare Enter, or Cmd/Ctrl+K palette) directly toggles the active voice call;
   // argued `/live 帮助` / `/live help` still routes to the Host help handler.
-  const injector: DynamicCommandUiInjector = ctx
-  injector.inject(['commandUi'], (scope: ClientContext) => {
-    const lookup: OptionalCommandUiLookup = scope
-    const commandUi = lookup.get('commandUi')
-    if (!isLiveCommandUiContract(commandUi)) return
-    scope.effect(() => commandUi.decorate({
-      name: 'live',
-      available: session => session.sessionId.length > 0,
-      ui: {
-        kind: 'action',
-        run: (session) => { void sessionOf(session.sessionId).toggle() },
-      },
-    }), 'avenlo-voice: /live decoration')
-  })
+  if (isDynamicCommandUiInjector(ctx)) {
+    try {
+      ctx.inject(['commandUi'], (scope: ClientContext) => {
+        if (disposed || isFiberDisposed(scope)) return
+        const lookup: OptionalCommandUiLookup = scope
+        const commandUi = lookup.get('commandUi')
+        if (!isLiveCommandUiContract(commandUi)) return
+        safeEffect(scope, () => {
+          try {
+            const disposer = commandUi.decorate({
+              name: 'live',
+              available: session => session.sessionId.length > 0,
+              ui: {
+                kind: 'action',
+                run: (session) => { void sessionOf(session.sessionId).toggle() },
+              },
+            })
+            return typeof disposer === 'function' ? disposer : () => {}
+          } catch {
+            return () => {}
+          }
+        }, 'avenlo-voice: /live decoration')
+      })
+    } catch {
+      // Ignore optional commandUi injection failures if host runtime is shutting down.
+    }
+  }
 }
 
 /**
@@ -201,29 +356,43 @@ export function apply(ctx: ClientContext): void {
  * @returns 当前解析出的 Session 身份；无匹配时返回 `undefined`。
  */
 export function currentSessionId(owner: LiveVoiceOwner, ctx?: ClientContext): string | undefined {
-  const sessions = typeof ctx?.get === 'function' ? ctx.get('sessions') : undefined
-  const byId = sessions?.list.getSnapshot().byId
-  if (byId !== undefined) {
-    const main = Object.values(byId).find(row => (row.retainedBy.mainView ?? 0) > 0)?.id
-    if (main) return String(main)
+  try {
+    const sessions = typeof ctx?.get === 'function' ? ctx.get('sessions') : undefined
+    const byId = sessions?.list.getSnapshot().byId
+    if (byId !== undefined) {
+      const main = Object.values(byId).find(row => (row.retainedBy.mainView ?? 0) > 0)?.id
+      if (main) return String(main)
+    }
+  } catch {
+    // Ignore transient sessions snapshot errors and fall back to URL / DOM.
   }
-  const path = window.location.pathname
-  const match = path.match(/\/sessions\/([^/]+)/)
-  if (match?.[1]) return decodeURIComponent(match[1])
-  const selected = document.querySelector('[data-session-id]')
-  const fromDom = selected?.getAttribute('data-session-id')
-  if (fromDom) return fromDom
+  if (typeof window !== 'undefined' && typeof window.location.pathname === 'string') {
+    const match = window.location.pathname.match(/\/sessions\/([^/]+)/)
+    if (match?.[1]) {
+      try {
+        return decodeURIComponent(match[1])
+      } catch {
+        return match[1]
+      }
+    }
+  }
+  if (typeof document !== 'undefined') {
+    const selected = document.querySelector('[data-session-id]')
+    const fromDom = selected?.getAttribute('data-session-id')
+    if (fromDom) return fromDom
+  }
   return owner.activeSessionId()
 }
 
 function hasOpenModal(): boolean {
+  if (typeof document === 'undefined') return false
   return document.querySelector(
     '[role="dialog"], [aria-modal="true"], dialog[open], [role="menu"], [role="listbox"], details[open]',
   ) !== null
 }
 
 function isTypingTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false
+  if (typeof HTMLElement === 'undefined' || !(target instanceof HTMLElement)) return false
   return target.isContentEditable
     || target.closest('input, textarea, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]') !== null
 }

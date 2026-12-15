@@ -2,7 +2,7 @@
 - button "Uninstall @fixture/bundle": Uninstall
 - switch "Enable @fixture/bundle"
 - heading "@fixture/bundle" [level=3]
-- text: v0.0.1
+- text: v0.0.1 Disabled
 - paragraph:
   - code: "@fixture/bundle"
 - paragraph: Registry description for the fixture bundle.

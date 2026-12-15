@@ -7,6 +7,7 @@
  */
 
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -113,7 +114,7 @@ export type {
  * @param props - Keyed Chat node or Tool view props, Session input hooks/actions, localized copy, and injected handlers.
  * @returns Sandboxed explanation widget card.
  */
-export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Element {
+export const ExplainWidgetCard = memo(function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Element {
   const {
     sessionId,
     t,
@@ -149,6 +150,7 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
   const [inlineAskError, setInlineAskError] = useState<string | null>(null)
   const [teachingStyle, setTeachingStyleState] = useState<ExplainTeachingStyle>('balanced')
   const [teachingStyleBusy, setTeachingStyleBusy] = useState(false)
+  const [teachingStyleError, setTeachingStyleError] = useState<string | null>(null)
   const [styleReplayOffer, setStyleReplayOffer] = useState<ExplainTeachingStyle | null>(null)
 
   const cardRef = useRef<HTMLDivElement | null>(null)
@@ -338,6 +340,7 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
     setInlineAskError(null)
     setStyleReplayOffer(null)
     setTeachingStyleBusy(false)
+    setTeachingStyleError(null)
     setLiveState(explainStateSnapshotStore.getSnapshot(`${String(sessionId)}:${callId}`)?.summary ?? '')
     clearTransientReceiptTimer()
     teachingStyleSeqRef.current += 1
@@ -489,25 +492,30 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
     }
   }, [frameBridge, isMounted])
 
-  if (call.phase !== 'result' || call.isError || settledMeta === null || srcDoc === null) {
-    return <ExplainPhaseStatusCard call={call} t={t} />
-  }
+  const hasSettledCard = call.phase === 'result' && !call.isError && settledMeta !== null && srcDoc !== null
 
-  const effectiveHeight = measuredHeight ?? clampFrameHeight(settledMeta.preferredHeight ?? DEFAULT_FRAME_HEIGHT_PX)
+  const createCurrentCardGuard = useCallback((
+    startSessionId: SessionId,
+    startCallId: string,
+  ): (() => boolean) => () => (
+    activeCardRef.current.mounted
+    && activeCardRef.current.sessionId === startSessionId
+    && activeCardRef.current.callId === startCallId
+  ), [])
 
-  const handleOpenLab = (): void => {
+  const handleOpenLab = useCallback((): void => {
     activateFrame(true)
     setIsLabExpanded(true)
-  }
+  }, [activateFrame])
 
-  const handleResumeSlept = (): void => {
+  const handleResumeSlept = useCallback((): void => {
     pendingWakeMeasureRef.current = true
     pendingLoadMeasureRef.current = true
     pendingWakeRestoreRef.current = true
     activateFrame(isLabExpandedRef.current)
-  }
+  }, [activateFrame])
 
-  const handleReset = (): void => {
+  const handleReset = useCallback((): void => {
     if (!resetConfirming) {
       clearResetConfirmTimer()
       setResetConfirming(true)
@@ -530,21 +538,26 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
     setLiveState('')
     setRecentReaction(null)
     setStyleReplayOffer(null)
+    setTeachingStyleError(null)
     setPendingSend(null)
     setSendBusy(false)
     setSendError(null)
     setInlineAskError(null)
     setResetNonce(n => n + 1)
     showTransientReceipt('receiptResetWidget')
-  }
+  }, [
+    resetConfirming, clearResetConfirmTimer, frameBridge, activateFrame,
+    notifyDistillCleared, sessionId, showTransientReceipt,
+  ])
 
-  const handleRequestFix = (): void => {
+  const handleRequestFix = useCallback((): void => {
+    if (settledMeta === null) return
     notifyDistillCleared(sessionId)
     setSendError(null)
     setPendingSend(buildExplainFixPrompt(settledMeta, runtimeErrors))
-  }
+  }, [notifyDistillCleared, runtimeErrors, sessionId, settledMeta])
 
-  const handleFrameLoad = (): void => {
+  const handleFrameLoad = useCallback((): void => {
     const latestMsg = createExplainThemeMessage(latestThemeRef.current)
     const latestJson = JSON.stringify(latestMsg)
     if (latestJson !== lastSyncedThemeJsonRef.current) {
@@ -559,28 +572,19 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
     pendingWakeRestoreRef.current = false
     postMeasureToFrame()
     pendingLoadMeasureRef.current = false
-  }
+  }, [frameBridge, postExpandToFrame, postMeasureToFrame])
 
-  const createCurrentCardGuard = (
-    startSessionId: SessionId,
-    startCallId: string,
-  ): (() => boolean) => () => (
-    activeCardRef.current.mounted
-    && activeCardRef.current.sessionId === startSessionId
-    && activeCardRef.current.callId === startCallId
-  )
-
-  const writeDraftToSession = (promptText: string, suppressHostFocus: boolean): void => {
+  const writeDraftToSession = useCallback((promptText: string, suppressHostFocus: boolean): void => {
     writeExplainDraftToSession({
       promptText,
       suppressHostFocus,
-      resolveConversationTarget,
+      resolveConversationTarget: latestActionsRef.current.resolveConversationTarget,
       readFallbackDraft: () => latestDraftRef.current,
-      setFallbackDraft: (text) => { inputActions.setDraft(text) },
+      setFallbackDraft: (text) => { latestActionsRef.current.inputActions.setDraft(text) },
     })
-  }
+  }, [])
 
-  const handleConfirmSend = async (): Promise<void> => {
+  const handleConfirmSend = useCallback(async (): Promise<void> => {
     if (pendingSend === null || sendBusy || confirmSendLockRef.current) return
     confirmSendLockRef.current = true
     const promptText = pendingSend
@@ -592,10 +596,10 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
         rawPrompt: promptText,
         t,
         sendPrompt,
-        resolveConversationTarget,
+        resolveConversationTarget: latestActionsRef.current.resolveConversationTarget,
         readFallbackDraft: () => latestDraftRef.current,
-        setFallbackDraft: (text) => { inputActions.setDraft(text) },
-        submitFallbackDraft: () => { inputActions.submit() },
+        setFallbackDraft: (text) => { latestActionsRef.current.inputActions.setDraft(text) },
+        submitFallbackDraft: () => { latestActionsRef.current.inputActions.submit() },
         onSuccess: () => {
           setPendingSend(null)
           notifyDistillCleared(sessionId)
@@ -609,9 +613,9 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
         setSendBusy(false)
       }
     }
-  }
+  }, [pendingSend, sendBusy, createCurrentCardGuard, sessionId, callId, t, sendPrompt, notifyDistillCleared])
 
-  const handleFillDraftInstead = (): void => {
+  const handleFillDraftInstead = useCallback((): void => {
     if (pendingSend === null || sendBusy) return
     if (isLabExpanded) {
       setInlineAskError(null)
@@ -623,16 +627,17 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
     setPendingSend(null)
     setSendError(null)
     notifyDistillCleared(sessionId)
-  }
+  }, [pendingSend, sendBusy, isLabExpanded, writeDraftToSession, notifyDistillCleared, sessionId])
 
-  const handleCancelSend = (): void => {
+  const handleCancelSend = useCallback((): void => {
     if (sendBusy) return
     setPendingSend(null)
     setSendError(null)
     notifyDistillCleared(sessionId)
-  }
+  }, [sendBusy, notifyDistillCleared, sessionId])
 
-  const emitHostReaction = (kind: ExplainReactionKind): void => {
+  const emitHostReaction = useCallback((kind: ExplainReactionKind): void => {
+    if (settledMeta === null) return
     const now = Date.now()
     const detailText = liveState.length > 0
       ? liveState.slice(0, MAX_EXPLAIN_REACTION_DETAIL_CHARS).trim()
@@ -647,10 +652,10 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
       timestamp: now,
     }
     setRecentReaction(kind)
-    emitExplainReactionEvent(payload, onReaction)
-  }
+    emitExplainReactionEvent(payload, latestActionsRef.current.onReaction)
+  }, [callId, liveState, sessionId, settledMeta])
 
-  const prefillFollowUpDraft = (promptText: string, receipt: ExplainUiKey): void => {
+  const prefillFollowUpDraft = useCallback((promptText: string, receipt: ExplainUiKey): void => {
     if (isLabExpanded) {
       setInlineAskError(null)
       setInlineAskOpen(true)
@@ -661,49 +666,54 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
     }
     writeDraftToSession(promptText, false)
     setFooterReceipt(receipt)
-  }
+  }, [isLabExpanded, writeDraftToSession])
 
-  const handleActionAha = (): void => {
+  const handleActionAha = useCallback((): void => {
     emitHostReaction('aha')
     setFooterReceipt('receiptAha')
-  }
+  }, [emitHostReaction])
 
-  const handleActionBoundaryVariant = (): void => {
+  const handleActionBoundaryVariant = useCallback((): void => {
+    if (settledMeta === null) return
     const variantPrompt = liveState.length > 0
       ? t('ahaBoundaryVariantWithStatePrompt', { title: settledMeta.title, state: liveState })
       : t('ahaBoundaryVariantPrompt', { title: settledMeta.title })
     prefillFollowUpDraft(variantPrompt, 'receiptBoundaryVariant')
-  }
+  }, [liveState, prefillFollowUpDraft, settledMeta, t])
 
-  const handleActionRememberBreakthrough = (): void => {
+  const handleActionRememberBreakthrough = useCallback((): void => {
+    if (settledMeta === null) return
     const rememberPrompt = liveState.length > 0
       ? t('ahaRememberBreakthroughWithStatePrompt', { title: settledMeta.title, state: liveState })
       : t('ahaRememberBreakthroughPrompt', { title: settledMeta.title })
     prefillFollowUpDraft(rememberPrompt, 'receiptRememberBreakthrough')
-  }
+  }, [liveState, prefillFollowUpDraft, settledMeta, t])
 
-  const handleActionPractice = (): void => {
+  const handleActionPractice = useCallback((): void => {
+    if (settledMeta === null) return
     const practicePrompt = liveState.length > 0
       ? t('practiceWithStatePrompt', { title: settledMeta.title, state: liveState })
       : t('practicePrompt', { title: settledMeta.title })
     prefillFollowUpDraft(practicePrompt, 'receiptPractice')
-  }
+  }, [liveState, prefillFollowUpDraft, settledMeta, t])
 
-  const handleReplayWithTeachingStyle = (styleLabel: string): void => {
+  const handleReplayWithTeachingStyle = useCallback((styleLabel: string): void => {
+    if (settledMeta === null) return
     const replayPrompt = liveState.length > 0
       ? t('styleReplayWithStatePrompt', { title: settledMeta.title, state: liveState, style: styleLabel })
       : t('styleReplayPrompt', { title: settledMeta.title, style: styleLabel })
     setStyleReplayOffer(null)
     prefillFollowUpDraft(replayPrompt, 'receiptStyleReplay')
-  }
+  }, [liveState, prefillFollowUpDraft, settledMeta, t])
 
-  const handleSelectTeachingStyle = (nextStyle: ExplainTeachingStyle): void => {
+  const handleSelectTeachingStyle = useCallback((nextStyle: ExplainTeachingStyle): void => {
     if (setTeachingStyle === undefined || teachingStyleBusy || teachingStyleLockRef.current || nextStyle === teachingStyle) return
     teachingStyleLockRef.current = true
     const guardCard = createCurrentCardGuard(sessionId, callId)
     const requestSeq = teachingStyleSeqRef.current + 1
     teachingStyleSeqRef.current = requestSeq
     setTeachingStyleBusy(true)
+    setTeachingStyleError(null)
     void Promise.resolve(setTeachingStyle(nextStyle))
       .then(() => {
         if (!guardCard() || teachingStyleSeqRef.current !== requestSeq) return
@@ -715,8 +725,12 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
           }))
         }
       })
-      .catch(() => {
-        // Switching teaching style degrades silently when companion remote is unavailable.
+      .catch((error: unknown) => {
+        if (!guardCard() || teachingStyleSeqRef.current !== requestSeq) return
+        const reason = error instanceof Error && error.message.trim().length > 0
+          ? error.message.trim()
+          : t('unknownFailure')
+        setTeachingStyleError(t('sendFailed', { reason }))
       })
       .finally(() => {
         if (teachingStyleSeqRef.current === requestSeq) {
@@ -726,9 +740,10 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
           setTeachingStyleBusy(false)
         }
       })
-  }
+  }, [callId, createCurrentCardGuard, sessionId, setTeachingStyle, t, teachingStyle, teachingStyleBusy])
 
-  const handleActionConfused = (triggerEl?: HTMLElement | null): void => {
+  const handleActionConfused = useCallback((triggerEl?: HTMLElement | null): void => {
+    if (settledMeta === null) return
     if (triggerEl !== undefined && triggerEl !== null) {
       lastAskTriggerRef.current = triggerEl
     }
@@ -741,9 +756,10 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
     inlineAskDraftSeqRef.current += 1
     setInlineAskText(followUp)
     setFooterReceipt('receiptConfused')
-  }
+  }, [emitHostReaction, liveState, settledMeta, t])
 
-  const handleActionAskState = (triggerEl?: HTMLElement | null): void => {
+  const handleActionAskState = useCallback((triggerEl?: HTMLElement | null): void => {
+    if (settledMeta === null) return
     if (triggerEl !== undefined && triggerEl !== null) {
       lastAskTriggerRef.current = triggerEl
     }
@@ -755,9 +771,10 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
     inlineAskDraftSeqRef.current += 1
     setInlineAskText(askPrefix)
     setFooterReceipt('receiptAsk')
-  }
+  }, [liveState, settledMeta, t])
 
-  const handleActionDistillGraph = (): void => {
+  const handleActionDistillGraph = useCallback((): void => {
+    if (settledMeta === null) return
     const distillPrompt = liveState.length > 0
       ? t('distillWithStatePrompt', { title: settledMeta.title, state: liveState })
       : t('distillPlainPrompt', { title: settledMeta.title })
@@ -773,9 +790,10 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
     }
     setSendError(null)
     setPendingSend(distillPrompt)
-  }
+  }, [liveState, sessionId, settledMeta, t])
 
-  const applyQuickBreakdownPrompt = (mode: ExplainQuickBreakdownMode): void => {
+  const applyQuickBreakdownPrompt = useCallback((mode: ExplainQuickBreakdownMode): void => {
+    if (settledMeta === null) return
     const templateKey = resolveQuickBreakdownPromptKey(mode, liveState.length > 0)
     const nextPrompt = t(templateKey, {
       title: settledMeta.title,
@@ -786,9 +804,9 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
     inlineAskDraftSeqRef.current += 1
     setInlineAskText(nextPrompt)
     inlineAskInputRef.current?.focus()
-  }
+  }, [liveState, settledMeta, t])
 
-  const handleInlineAskSend = async (): Promise<void> => {
+  const handleInlineAskSend = useCallback(async (): Promise<void> => {
     if (inlineAskBusy || inlineAskSendLockRef.current || sanitizeFollowUpPrompt(inlineAskText) === null) return
     inlineAskSendLockRef.current = true
     const isStillCurrent = createCurrentCardGuard(sessionId, callId)
@@ -801,10 +819,10 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
         rawPrompt: textToSend,
         t,
         sendPrompt,
-        resolveConversationTarget,
+        resolveConversationTarget: latestActionsRef.current.resolveConversationTarget,
         readFallbackDraft: () => latestDraftRef.current,
-        setFallbackDraft: (text) => { inputActions.setDraft(text) },
-        submitFallbackDraft: () => { inputActions.submit() },
+        setFallbackDraft: (text) => { latestActionsRef.current.inputActions.setDraft(text) },
+        submitFallbackDraft: () => { latestActionsRef.current.inputActions.submit() },
         onSuccess: () => {
           if (inlineAskDraftSeqRef.current === sentSeq) {
             setInlineAskText('')
@@ -821,18 +839,18 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
         setInlineAskBusy(false)
       }
     }
-  }
+  }, [callId, createCurrentCardGuard, inlineAskBusy, inlineAskText, sendPrompt, sessionId, t])
 
-  const handleInlineAskPutDraft = (): void => {
+  const handleInlineAskPutDraft = useCallback((): void => {
     const cleaned = sanitizeFollowUpPrompt(inlineAskText)
     if (inlineAskBusy || cleaned === null) return
     writeDraftToSession(cleaned, isLabExpanded)
     setInlineAskOpen(false)
     setInlineAskError(null)
     setFooterReceipt('receiptAsk')
-  }
+  }, [inlineAskBusy, inlineAskText, isLabExpanded, writeDraftToSession])
 
-  const handleCloseInlineAsk = (): void => {
+  const handleCloseInlineAsk = useCallback((): void => {
     if (inlineAskBusy) return
     setInlineAskOpen(false)
     setInlineAskError(null)
@@ -840,9 +858,10 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
     if (trigger !== null && trigger.isConnected) {
       trigger.focus({ preventScroll: true })
     }
-  }
+  }, [inlineAskBusy])
 
-  const handleToggleCompanionAsk = (triggerEl: HTMLButtonElement): void => {
+  const handleToggleCompanionAsk = useCallback((triggerEl: HTMLButtonElement): void => {
+    if (settledMeta === null) return
     lastAskTriggerRef.current = triggerEl
     if (!inlineAskOpen && inlineAskText.trim().length === 0) {
       const prefix = liveState.length > 0
@@ -853,12 +872,15 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
     }
     setInlineAskError(null)
     setInlineAskOpen(open => !open)
-  }
+  }, [inlineAskOpen, inlineAskText, liveState, settledMeta, t])
 
-  const hasExportableHtml = canExportExplainWidgetHtml(settledMeta.html)
+  const hasExportableHtml = useMemo(
+    () => (settledMeta === null ? false : canExportExplainWidgetHtml(settledMeta.html)),
+    [settledMeta],
+  )
 
-  const handleExportStandaloneHtml = (): void => {
-    if (!hasExportableHtml) return
+  const handleExportStandaloneHtml = useCallback((): void => {
+    if (!hasExportableHtml || settledMeta === null) return
     const currentSnapshot = frameBridge.getSnapshot()
     const outcome = downloadStandaloneExplainHtml({
       title: settledMeta.title,
@@ -867,17 +889,17 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
       ...(currentSnapshot === null ? {} : { initialSnapshot: currentSnapshot }),
     })
     showTransientReceipt(outcome.status === 'downloaded' ? 'receiptExportHtml' : 'receiptExportFailed')
-  }
+  }, [frameBridge, hasExportableHtml, settledMeta, showTransientReceipt])
 
-  const handleCopyWidgetSource = async (): Promise<void> => {
-    if (!hasExportableHtml) return
+  const handleCopyWidgetSource = useCallback(async (): Promise<void> => {
+    if (!hasExportableHtml || settledMeta === null) return
     const isStillCurrent = createCurrentCardGuard(sessionId, callId)
     const outcome = await copyExplainWidgetSource(settledMeta.html)
     if (!isStillCurrent()) return
     showTransientReceipt(outcome.status === 'copied' ? 'receiptCopySource' : 'receiptCopyFailed')
-  }
+  }, [callId, createCurrentCardGuard, hasExportableHtml, sessionId, settledMeta, showTransientReceipt])
 
-  const handleSelectDevMenuItem = (id: string): void => {
+  const handleSelectDevMenuItem = useCallback((id: string): void => {
     setDevMenuOpen(false)
     switch (id) {
       case 'export-html':
@@ -893,26 +915,26 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
         inspect?.()
         break
     }
-  }
+  }, [handleCopyWidgetSource, handleExportStandaloneHtml, inspect])
 
-  const devMenuItems = buildExplainDevMenuItems({
+  const devMenuItems = useMemo(() => buildExplainDevMenuItems({
     t,
     hasExportableHtml,
     showSource,
     hasInspect: inspect !== undefined,
-  })
+  }), [t, hasExportableHtml, showSource, inspect])
 
   const companionPillLabel = t(resolveCompanionPillKey(recentReaction))
 
-  const stageThemeVars = isLabExpanded
+  const stageThemeVars = useMemo<React.CSSProperties | undefined>(() => (isLabExpanded
     ? ({
       '--avenlo-explain-bg': themePayload.tokens['--avenlo-explain-bg'],
       '--avenlo-explain-fg': themePayload.tokens['--avenlo-explain-fg'],
       '--avenlo-explain-border': themePayload.tokens['--avenlo-explain-border'],
     } as React.CSSProperties)
-    : undefined
+    : undefined), [isLabExpanded, themePayload])
 
-  const teachingStyleProps: ExplainTeachingStyleSwitcherProps = {
+  const teachingStyleProps = useMemo<ExplainTeachingStyleSwitcherProps>(() => ({
     t,
     enabled: setTeachingStyle !== undefined,
     teachingStyle,
@@ -921,9 +943,9 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
     onQueueStyleFocus: (group, style) => {
       pendingTeachingStyleFocusRef.current = { group, style }
     },
-  }
+  }), [t, setTeachingStyle, teachingStyle, teachingStyleBusy, handleSelectTeachingStyle])
 
-  const exploreBarProps: ExplainExploreBarProps = {
+  const exploreBarProps = useMemo<ExplainExploreBarProps>(() => ({
     t,
     recentReaction,
     liveState,
@@ -935,9 +957,13 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
     onActionPractice: handleActionPractice,
     onActionBoundaryVariant: handleActionBoundaryVariant,
     onActionRememberBreakthrough: handleActionRememberBreakthrough,
-  }
+  }), [
+    t, recentReaction, liveState, footerReceipt, handleActionAha, handleActionConfused,
+    handleActionAskState, handleActionDistillGraph, handleActionPractice,
+    handleActionBoundaryVariant, handleActionRememberBreakthrough,
+  ])
 
-  const inlineAskBarProps: ExplainInlineAskBarProps = {
+  const inlineAskBarProps = useMemo<ExplainInlineAskBarProps>(() => ({
     t,
     inlineAskInputRef,
     inlineAskText,
@@ -951,9 +977,12 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
     onSend: () => { void handleInlineAskSend() },
     onPutDraft: handleInlineAskPutDraft,
     onClose: handleCloseInlineAsk,
-  }
+  }), [
+    t, inlineAskText, inlineAskBusy, inlineAskError, applyQuickBreakdownPrompt,
+    handleInlineAskSend, handleInlineAskPutDraft, handleCloseInlineAsk,
+  ])
 
-  const confirmRegionProps: ExplainConfirmRegionProps = {
+  const confirmRegionProps = useMemo<ExplainConfirmRegionProps>(() => ({
     t,
     pendingSend,
     sendBusy,
@@ -961,7 +990,19 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
     onConfirmSend: () => { void handleConfirmSend() },
     onFillDraftInstead: handleFillDraftInstead,
     onCancelSend: handleCancelSend,
+  }), [t, pendingSend, sendBusy, sendError, handleConfirmSend, handleFillDraftInstead, handleCancelSend])
+
+  const toggleDevMenu = useCallback((): void => { setDevMenuOpen(open => !open) }, [])
+  const closeDevMenu = useCallback((): void => { setDevMenuOpen(false) }, [])
+  const dismissStyleReplay = useCallback((): void => { setStyleReplayOffer(null) }, [])
+  const dismissRuntimeErrors = useCallback((): void => { setRuntimeErrors([]) }, [])
+  const dismissTeachingStyleError = useCallback((): void => { setTeachingStyleError(null) }, [])
+
+  if (!hasSettledCard) {
+    return <ExplainPhaseStatusCard call={call} t={t} />
   }
+
+  const effectiveHeight = measuredHeight ?? clampFrameHeight(settledMeta.preferredHeight ?? DEFAULT_FRAME_HEIGHT_PX)
 
   return (
     <div ref={cardRef} className={css.card} data-avenlo-explain-card="ready">
@@ -977,18 +1018,35 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
         resetConfirming={resetConfirming}
         onReset={handleReset}
         devMenuOpen={devMenuOpen}
-        onToggleDevMenu={() => { setDevMenuOpen(open => !open) }}
-        onCloseDevMenu={() => { setDevMenuOpen(false) }}
+        onToggleDevMenu={toggleDevMenu}
+        onCloseDevMenu={closeDevMenu}
         devMenuItems={devMenuItems}
         onSelectDevMenuItem={handleSelectDevMenuItem}
       />
+
+      {teachingStyleError !== null && (
+        <div className={css.runtimeErrorBar} role="alert" data-avenlo-explain-style-error="">
+          <span className={css.runtimeErrorDetail} title={teachingStyleError}>
+            {teachingStyleError}
+          </span>
+          <button
+            type="button"
+            className={css.iconActionBtn}
+            aria-label={t('dismissError')}
+            onClick={dismissTeachingStyleError}
+            data-avenlo-explain-style-error-dismiss=""
+          >
+            ×
+          </button>
+        </div>
+      )}
 
       {!isLabExpanded && (
         <ExplainStyleReplayBanner
           t={t}
           styleReplayOffer={styleReplayOffer}
           onReplayWithStyle={handleReplayWithTeachingStyle}
-          onDismiss={() => { setStyleReplayOffer(null) }}
+          onDismiss={dismissStyleReplay}
         />
       )}
 
@@ -997,7 +1055,7 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
           t={t}
           runtimeErrors={runtimeErrors}
           onRequestFix={handleRequestFix}
-          onDismissErrors={() => { setRuntimeErrors([]) }}
+          onDismissErrors={dismissRuntimeErrors}
         />
       )}
 
@@ -1032,7 +1090,7 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
         onCloseLab={closeLab}
         styleReplayOffer={styleReplayOffer}
         onReplayWithStyle={handleReplayWithTeachingStyle}
-        onDismissStyleReplay={() => { setStyleReplayOffer(null) }}
+        onDismissStyleReplay={dismissStyleReplay}
         exploreBarProps={exploreBarProps}
         inlineAskOpen={inlineAskOpen}
         inlineAskBarProps={inlineAskBarProps}
@@ -1046,4 +1104,4 @@ export function ExplainWidgetCard(props: ExplainWidgetCardProps): React.JSX.Elem
       {showSource && <ExplainSourcePane t={t} html={settledMeta.html} />}
     </div>
   )
-}
+})

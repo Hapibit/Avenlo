@@ -7,6 +7,9 @@ import type { ImageOffloadTarget } from './projection.ts'
 /** Default number of recent user-initiated turns protected during proactive offloading. */
 export const DEFAULT_PROTECT_RECENT_USER_TURNS = 2
 
+/** Default number of recent observation tool-result steps protected during intra-turn proactive offloading. */
+export const DEFAULT_PROTECT_RECENT_OBSERVATION_STEPS = 2
+
 /** Configuration for proactive aged-image offloading in `compaction-image-offload`. */
 export interface ImageOffloadConfig {
   /**
@@ -20,6 +23,17 @@ export interface ImageOffloadConfig {
    * offloading (`integer >= 0`). Defaults to `2` when `maxRetainedImages` is configured.
    */
   readonly protectRecentUserTurns?: number
+  /**
+   * Number of most recent observation tool-result steps whose images remain protected
+   * inside the current user-turn window (`integer >= 0`). Defaults to `2` when `maxRetainedImages` is configured.
+   */
+  readonly protectRecentObservationSteps?: number
+  /**
+   * Low-watermark target image count retained after a batch proactive offload (`integer >= 0`).
+   * When omitted (`undefined`), defaults to `Math.min(protectRecentObservationSteps, maxRetainedImages)`
+   * whenever `maxRetainedImages > protectRecentObservationSteps`, evicting in batches instead of 1-by-1.
+   */
+  readonly offloadTargetImages?: number
 }
 
 /** Options controlling one proactive aged-image offloading pass. */
@@ -28,6 +42,10 @@ export interface OffloadAgedImagesOptions {
   readonly maxRetainedImages: number
   /** Number of most recent user-initiated turns protected from offloading (`integer >= 0`; defaults to `2`). */
   readonly protectRecentUserTurns?: number
+  /** Number of most recent observation tool-result steps protected intra-turn (`integer >= 0`; defaults to `2`). */
+  readonly protectRecentObservationSteps?: number
+  /** Low-watermark target image count retained after batch offloading (`integer >= 0`). */
+  readonly offloadTargetImages?: number
 }
 
 /** Validated proactive aged-image offloading budget. */
@@ -36,6 +54,10 @@ export interface ResolvedProactiveImageOffloadConfig {
   readonly maxRetainedImages: number
   /** Number of most recent user-initiated turns protected from proactive offloading. */
   readonly protectRecentUserTurns: number
+  /** Number of most recent observation tool-result steps protected intra-turn. */
+  readonly protectRecentObservationSteps: number
+  /** Explicit low-watermark target image count when configured. */
+  readonly offloadTargetImages?: number
 }
 
 /** Explicit whitelist of user-authored / user-scheduled turn origins that open a user turn. */
@@ -50,6 +72,8 @@ const USER_TURN_SOURCE_KINDS: ReadonlySet<string> = new Set([
 const CONFIG_KEYS: ReadonlySet<string> = new Set([
   'maxRetainedImages',
   'protectRecentUserTurns',
+  'protectRecentObservationSteps',
+  'offloadTargetImages',
 ])
 
 function assertNonNegativeInteger(scope: string, name: string, value: number): void {
@@ -62,7 +86,7 @@ function assertAllowedKeys(scope: string, record: object): void {
   for (const key of Object.keys(record)) {
     if (!CONFIG_KEYS.has(key)) {
       throw new Error(
-        `${scope}: unknown key "${key}" (allowed: maxRetainedImages, protectRecentUserTurns)`,
+        `${scope}: unknown key "${key}" (allowed: maxRetainedImages, protectRecentUserTurns, protectRecentObservationSteps, offloadTargetImages)`,
       )
     }
   }
@@ -81,11 +105,24 @@ export function resolveImageOffloadConfig(
   if (config.protectRecentUserTurns !== undefined) {
     assertNonNegativeInteger('ImageOffloadConfig', 'protectRecentUserTurns', config.protectRecentUserTurns)
   }
+  if (config.protectRecentObservationSteps !== undefined) {
+    assertNonNegativeInteger(
+      'ImageOffloadConfig',
+      'protectRecentObservationSteps',
+      config.protectRecentObservationSteps,
+    )
+  }
+  if (config.offloadTargetImages !== undefined) {
+    assertNonNegativeInteger('ImageOffloadConfig', 'offloadTargetImages', config.offloadTargetImages)
+  }
   if (config.maxRetainedImages === undefined) return undefined
   assertNonNegativeInteger('ImageOffloadConfig', 'maxRetainedImages', config.maxRetainedImages)
   return {
     maxRetainedImages: config.maxRetainedImages,
     protectRecentUserTurns: config.protectRecentUserTurns ?? DEFAULT_PROTECT_RECENT_USER_TURNS,
+    protectRecentObservationSteps:
+      config.protectRecentObservationSteps ?? DEFAULT_PROTECT_RECENT_OBSERVATION_STEPS,
+    ...(config.offloadTargetImages === undefined ? {} : { offloadTargetImages: config.offloadTargetImages }),
   }
 }
 
@@ -185,10 +222,24 @@ export function offloadAgedImages(
   assertNonNegativeInteger('OffloadAgedImagesOptions', 'maxRetainedImages', options.maxRetainedImages)
   const protectRecentUserTurns = options.protectRecentUserTurns ?? DEFAULT_PROTECT_RECENT_USER_TURNS
   assertNonNegativeInteger('OffloadAgedImagesOptions', 'protectRecentUserTurns', protectRecentUserTurns)
+  if (options.protectRecentObservationSteps !== undefined) {
+    assertNonNegativeInteger(
+      'OffloadAgedImagesOptions',
+      'protectRecentObservationSteps',
+      options.protectRecentObservationSteps,
+    )
+  }
+  if (options.offloadTargetImages !== undefined) {
+    assertNonNegativeInteger('OffloadAgedImagesOptions', 'offloadTargetImages', options.offloadTargetImages)
+  }
+  const protectRecentObservationSteps = options.protectRecentObservationSteps
+    ?? (protectRecentUserTurns === 0 ? 0 : DEFAULT_PROTECT_RECENT_OBSERVATION_STEPS)
 
   const surfaceNodes = [...session.surface.nodes]
   const userTurnStartIndices: number[] = []
   const fallbackTurnStartIndices: number[] = []
+  const observationStepImageIndices: number[] = []
+  const liveImageNodes: Array<{ readonly idx: number; readonly seq: SessionSeq; readonly isObservationStep: boolean }> = []
   let lastFallbackTurn: number | undefined
   let totalLiveImages = 0
 
@@ -207,13 +258,24 @@ export function offloadAgedImages(
       if (USER_TURN_SOURCE_KINDS.has(source.kind)) {
         userTurnStartIndices.push(idx)
       }
-      totalLiveImages += countLiveInputImages(session, event)
+      const live = countLiveInputImages(session, event)
+      if (live > 0) {
+        totalLiveImages += live
+        liveImageNodes.push({ idx, seq, isObservationStep: false })
+      }
     } else if (event.type === 'tool/result') {
       if (event.data.turn !== lastFallbackTurn) {
         lastFallbackTurn = event.data.turn
         fallbackTurnStartIndices.push(idx)
       }
-      totalLiveImages += countLiveInputImages(session, event)
+      if (hasRawImageBlock(event)) {
+        observationStepImageIndices.push(idx)
+      }
+      const live = countLiveInputImages(session, event)
+      if (live > 0) {
+        totalLiveImages += live
+        liveImageNodes.push({ idx, seq, isObservationStep: true })
+      }
     } else if (event.type === 'assistant/message') {
       if (event.data.turn !== lastFallbackTurn) {
         lastFallbackTurn = event.data.turn
@@ -228,20 +290,43 @@ export function offloadAgedImages(
     ? userTurnStartIndices
     : fallbackTurnStartIndices
 
-  let protectedFromIdx: number
+  let turnProtectedFromIdx: number
   if (protectRecentUserTurns === 0) {
-    protectedFromIdx = surfaceNodes.length
+    turnProtectedFromIdx = surfaceNodes.length
   } else if (turnStartIndices.length < protectRecentUserTurns) {
-    return 0
+    turnProtectedFromIdx = 0
   } else {
     const boundaryIdx = turnStartIndices[turnStartIndices.length - protectRecentUserTurns]
     /* v8 ignore next -- length guard above guarantees an in-bounds index. */
-    if (boundaryIdx === undefined) return 0
-    protectedFromIdx = boundaryIdx
+    turnProtectedFromIdx = boundaryIdx ?? 0
   }
 
-  if (protectedFromIdx === 0) return 0
+  let obsProtectedFromIdx: number
+  if (protectRecentObservationSteps === 0) {
+    obsProtectedFromIdx = surfaceNodes.length
+  } else if (observationStepImageIndices.length <= protectRecentObservationSteps) {
+    obsProtectedFromIdx = 0
+  } else {
+    const obsBoundaryIdx = observationStepImageIndices[
+      observationStepImageIndices.length - protectRecentObservationSteps
+    ]
+    /* v8 ignore next -- length guard above guarantees an in-bounds index. */
+    obsProtectedFromIdx = obsBoundaryIdx ?? 0
+  }
 
-  const excess = totalLiveImages - options.maxRetainedImages
-  return offloadOldestImageOccurrences(session, surfaceNodes.slice(0, protectedFromIdx), excess)
+  const eligibleSeqs: SessionSeq[] = []
+  for (const node of liveImageNodes) {
+    if (node.idx < turnProtectedFromIdx || (node.isObservationStep && node.idx < obsProtectedFromIdx)) {
+      eligibleSeqs.push(node.seq)
+    }
+  }
+  if (eligibleSeqs.length === 0) return 0
+
+  const defaultTarget = protectRecentObservationSteps > 0
+    && options.maxRetainedImages > protectRecentObservationSteps
+    ? Math.min(protectRecentObservationSteps, options.maxRetainedImages)
+    : options.maxRetainedImages
+  const target = Math.min(options.offloadTargetImages ?? defaultTarget, options.maxRetainedImages)
+  const batchCount = totalLiveImages - target
+  return offloadOldestImageOccurrences(session, eligibleSeqs, batchCount)
 }

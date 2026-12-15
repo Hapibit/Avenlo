@@ -749,6 +749,17 @@ export class MemoryCodeLivenessChecker {
     this.lastPerRootMap = undefined
   }
 
+  /**
+   * 返回工作区根目录解析缓存的当前条目数量（用于容量边界诊断与验证）。
+   * @returns `realRootCache` 与 `resolvedRootCache` 的当前条目数。
+   */
+  getRootCacheSizes(): { readonly realRootCacheSize: number; readonly resolvedRootCacheSize: number } {
+    return {
+      realRootCacheSize: this.realRootCache.size,
+      resolvedRootCacheSize: this.resolvedRootCache.size,
+    }
+  }
+
   private checkPathExists(
     resolvedRoot: string,
     relPath: string,

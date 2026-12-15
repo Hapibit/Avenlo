@@ -1021,7 +1021,7 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
                     markerEnd: { type: MarkerType.ArrowClosed, width: 18, height: 18 },
                   }}
                 >
-                  <Background variant={BackgroundVariant.Dots} gap={24} size={1} />
+                  <Background variant={BackgroundVariant.Dots} gap={24} size={1.4} />
                   <MiniMap position="bottom-left" pannable zoomable style={{ width: 148, height: 100 }} />
                 </ReactFlow>
               </EdgeRoutingContext.Provider>

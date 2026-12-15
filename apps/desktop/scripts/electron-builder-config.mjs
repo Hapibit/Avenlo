@@ -81,6 +81,9 @@ export function createElectronBuilderConfig(
   const unpack = ['**/*.{node,dylib,dll,so,exe}', '**/*.so.*', '**/spawn-helper', '**/@vscode/ripgrep-*/bin/rg',
     '**/node_modules/@deepseek-ai/dsh-avenlo-knowledge/lib/index-worker.js',
     '**/node_modules/@deepseek-ai/dsh-avenlo-knowledge/assets/local-pdf-ocr.mjs',
+    '**/node_modules/@trycua/cua-driver/**/*',
+    '**/node_modules/@trycua/cua-driver-*/**/*',
+    '**/node_modules/@ubjs/**/*',
     `**/node_modules/@deepseek-ai/libreoffice-kit-${resolvedPlatform}-${resolvedArch}/**/*`]
   const windowsSigner = packagesWindows && !unsigned
     ? createWindowsTokenSigner({

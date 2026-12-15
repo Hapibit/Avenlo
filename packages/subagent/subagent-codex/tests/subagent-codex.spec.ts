@@ -45,22 +45,28 @@ vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>()
   return {
     ...actual,
-    writeFileSync(
+    write(
       fd: number,
-      value: string | Uint8Array,
+      buffer: NodeJS.ArrayBufferView,
+      offset: number,
+      length: number,
+      position: number | null,
+      callback: (err: NodeJS.ErrnoException | null, written: number, buffer: NodeJS.ArrayBufferView) => void,
     ): void {
       if (fd === 2 && hostStderrWrite.capture) {
-        if (hostStderrWrite.failNext) {
-          hostStderrWrite.failNext = false
-          throw Object.assign(new Error('host stderr broke'), { code: 'EIO' })
-        }
-        const bytes = typeof value === 'string'
-          ? Buffer.from(value)
-          : Buffer.from(value.buffer, value.byteOffset, value.byteLength)
-        hostStderrWrite.chunks.push(bytes)
+        queueMicrotask(() => {
+          if (hostStderrWrite.failNext) {
+            hostStderrWrite.failNext = false
+            callback(Object.assign(new Error('host stderr broke'), { code: 'EIO' }), 0, buffer)
+            return
+          }
+          const slice = Buffer.from(buffer.buffer, buffer.byteOffset + offset, length)
+          hostStderrWrite.chunks.push(slice)
+          callback(null, length, buffer)
+        })
         return
       }
-      actual.writeFileSync(fd, value)
+      actual.write(fd, buffer, offset, length, position, callback)
     },
   }
 })

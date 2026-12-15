@@ -1,4 +1,4 @@
-/** Read-only Host plugin inventory registered into Web Settings. */
+/** Read-only Host plugin inventory registered into the Plugins page. */
 
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-modules/client'
@@ -26,10 +26,10 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 /** Dictionary namespace owned by this plugin. */
 export const NS = 'settings.pluginInventory'
 
-/** Services required by the Settings registration and generated Remote face. */
+/** Services required by the tab registration and generated Remote face. */
 export const inject = ['slots', 'locale', 'remote', 'remote.pluginInventory', 'modules']
 
-/** Contribute the lazy inventory tab to the Plugins settings section. */
+/** Contribute the lazy inventory tab to the Plugins page. */
 export function apply(ctx: ClientContext): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'ui-settings-plugin-inventory: dictionaries')
 
@@ -53,10 +53,10 @@ export function apply(ctx: ClientContext): void {
     retryClient: () => { void ctx.modules.entries.retry().catch((error: unknown) => { ctx.logger.error(error) }) },
   })
 
-  ctx.slots.inject('settings.plugins.tab', () => ctx.slots.register({
-    name: 'settings.plugins.tab',
-    id: 'all',
-    order: 10,
+  ctx.slots.inject('plugins.tab', () => ctx.slots.register({
+    name: 'plugins.tab',
+    id: 'built-in',
+    order: -20,
     label: () => t('tab'),
     locale: NS,
     inject: injected,

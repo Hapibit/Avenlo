@@ -11,6 +11,7 @@
  */
 
 import { accessSync, constants, statSync } from 'node:fs'
+import { access, stat } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SubagentCapabilities, SubagentResult, SubagentRun, SubagentStopReason } from './types.ts'
@@ -81,10 +82,27 @@ export function assertPositiveFinite(prefix: string, name: string, value: number
 function isEnterableDirectory(path: string): boolean {
   try {
     if (!statSync(path).isDirectory()) return false
-    accessSync(path, constants.X_OK)
+    if (process.platform !== 'win32') {
+      accessSync(path, constants.X_OK)
+    }
     return true
   } catch {
     // statSync/accessSync throw only filesystem access errors here
+    // (ENOENT/EACCES/ENOTDIR/…), and every one of them means the path cannot
+    // serve as the child's cwd.
+    return false
+  }
+}
+
+async function isEnterableDirectoryAsync(path: string): Promise<boolean> {
+  try {
+    if (!(await stat(path)).isDirectory()) return false
+    if (process.platform !== 'win32') {
+      await access(path, constants.X_OK)
+    }
+    return true
+  } catch {
+    // stat/access throw only filesystem access errors here
     // (ENOENT/EACCES/ENOTDIR/…), and every one of them means the path cannot
     // serve as the child's cwd.
     return false
@@ -106,6 +124,23 @@ export function assertUsableCwd(prefix: string, label: string, cwd: string): str
     throw new Error(`${prefix}: ${label} must be an absolute path: ${cwd}`)
   }
   if (!isEnterableDirectory(cwd)) {
+    throw new Error(`${prefix}: ${label} is not an accessible directory: ${cwd}`)
+  }
+  return cwd
+}
+
+/**
+ * Non-blocking async variant of {@link assertUsableCwd} using `node:fs/promises`.
+ * @param prefix - the consuming plugin's diagnostic prefix.
+ * @param label - which source supplied the value, for the diagnostic.
+ * @param cwd - the candidate working directory.
+ * @returns `cwd`, validated.
+ */
+export async function assertUsableCwdAsync(prefix: string, label: string, cwd: string): Promise<string> {
+  if (!isAbsolute(cwd)) {
+    throw new Error(`${prefix}: ${label} must be an absolute path: ${cwd}`)
+  }
+  if (!(await isEnterableDirectoryAsync(cwd))) {
     throw new Error(`${prefix}: ${label} is not an accessible directory: ${cwd}`)
   }
   return cwd

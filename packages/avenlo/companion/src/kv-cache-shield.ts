@@ -12,6 +12,7 @@ import type {
   CompanionRelationshipSummary,
   CompanionStyle,
   CompanionTeachingStyle,
+  UserAddressEntry,
   MoodState,
 } from './types.ts'
 
@@ -416,6 +417,8 @@ export interface ExpressionFingerprintInput {
   readonly action?: number | undefined
   /** 可选自定义表达口吻文本。 */
   readonly customStyle?: string | undefined
+  /** 可选用户自定义称呼池。 */
+  readonly userAddresses?: readonly UserAddressEntry[] | undefined
   /** 可选显式心情标签（与 `moodLevel` 协同触发即时失效）。 */
   readonly moodLabel?: string | undefined
   /** 可选量化后的模拟体感提示指纹键（平稳基线时为 `'none'` 或省略）。 */
@@ -491,6 +494,13 @@ export function buildExpressionSemanticFingerprint(
     ? 'default'
     : `${input.relationship.stageId ?? ''}|${input.relationship.stageLabel.trim()}|${input.relationship.toneHint.trim()}`
 
+  const canonicalAddresses = (input.userAddresses ?? [])
+    .map(entry => ({
+      name: entry.name.trim(),
+      ...(entry.scene === undefined || entry.scene === 'default' ? {} : { scene: entry.scene }),
+    }))
+    .filter(entry => entry.name.length > 0)
+
   const urgentKey = canonicalJsonStringify({
     action: input.action ?? 0,
     bodyCueKey: input.bodyCueKey?.trim() || 'none',
@@ -511,6 +521,7 @@ export function buildExpressionSemanticFingerprint(
     silent: input.silent,
     styleLength: input.styleLength ?? 'normal',
     subjectiveInsights: input.silent ? [] : canonicalizeStringSet(input.subjectiveInsights),
+    ...(canonicalAddresses.length === 0 ? {} : { userAddresses: canonicalAddresses }),
   })
 
   const ambientKey = canonicalJsonStringify({

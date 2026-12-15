@@ -1,11 +1,9 @@
-/* The tab's own width, not the window's, decides the card columns below. */
 .section {
   container: plugin-inventory / inline-size;
   display: flex;
   flex-direction: column;
   gap: 14px;
   width: 100%;
-  max-width: 760px;
   color: var(--dsw-alias-label-primary);
 }
 
@@ -87,51 +85,30 @@
 }
 
 .cards {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
   margin: 0;
   padding: 0;
   list-style: none;
-}
-
-/* Cards stretch to their grid row's height. The button fills a stretched card:
-   the title row and description stay at the top, in line with the other card's,
-   and the spare height sits above the entry id chip or at the bottom. */
-.card {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  overflow: hidden;
-  border: 0.5px solid var(--dsw-alias-settings-card-stroke);
+  background: var(--dsw-alias-bg-layer-1);
+  border: 0.5px solid var(--dsw-alias-border-l2);
   border-radius: var(--dsw-radius-xl);
-  background: var(--dsw-alias-settings-card-fill);
+  overflow: hidden;
 }
 
-.card[data-open='true'] {
-  border-color: var(--dsw-alias-border-l3);
-}
-
-/* The other card in an expanded card's row keeps its own height instead of
-   stretching alongside the details. The selectors assume the two columns
-   `.cards` declares, where each row starts at an odd position, and must change
-   with that count; in one column the matched card sits alone in its row. */
-.card:nth-child(odd)[data-open='true'] + .card,
-.card:nth-child(odd):has(+ .card[data-open='true']) {
-  align-self: start;
+.card + .card,
+.skeletonCard + .skeletonCard {
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
 }
 
 .cardContent {
   box-sizing: border-box;
   display: flex;
-  flex: 1 1 auto;
   flex-direction: column;
   align-items: stretch;
   gap: 2px;
   width: 100%;
   min-height: 52px;
   border: 0;
-  padding: 12px 14px;
+  padding: 12px 16px;
   background: transparent;
   color: inherit;
   font: inherit;
@@ -157,14 +134,10 @@
   min-width: 0;
 }
 
-.cardTitle,
-.cardIdentity {
+.cardTitle {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.cardTitle {
   flex: 1;
   min-width: 0;
   font-size: 14px;
@@ -179,6 +152,7 @@
   color: var(--dsw-alias-label-tertiary);
   font-size: 12px;
   line-height: 18px;
+  overflow-wrap: anywhere;
   text-wrap: pretty;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
@@ -188,47 +162,24 @@
   display: block;
 }
 
-/* The entry id is metadata, not prose: a code chip in the card's bottom-left
-   corner whose left edge lines up with the title. */
-.cardMeta {
-  display: flex;
-  margin-top: auto;
-  padding-top: 6px;
-}
-
-/* The Loader entry id keeps one size in the card chip and the row it expands into;
-   the collapsed chip stays on the quieter label tier, while the expanded row carries
-   the card's primary value. */
-.cardIdentity,
 .entryValue {
-  font-family: var(--ds-font-family-code);
+  font-family: var(--dsw-font-markdown-code-font-family);
   font-size: 12px;
   line-height: 18px;
 }
 
-.cardIdentity {
-  display: block;
-  box-sizing: border-box;
-  max-width: 100%;
-  border-radius: var(--dsw-radius-xs);
-  padding: 1px 6px;
-  background: var(--dsw-alias-bg-module-platform);
-  color: var(--dsw-alias-label-secondary);
-}
-
 .cardTrailing {
   display: inline-flex;
+  font-size: 12px;
+  line-height: 18px;
   flex: none;
   align-items: center;
   gap: 8px;
   color: var(--dsw-alias-label-tertiary);
 }
 
-/* Accessible-name and layout wrapper: StateDot is aria-hidden and carries no
-   name, and the row needs the phase to stay on one flex line. */
-.phaseDot {
+.statusWithDot > [role='img'] {
   display: inline-flex;
-  flex: none;
 }
 
 .group {
@@ -252,6 +203,7 @@
 }
 
 .headerEnd {
+  min-width: 0;
   margin-left: auto;
 }
 
@@ -293,7 +245,7 @@
   display: flex;
   flex-wrap: wrap;
   row-gap: 4px;
-  margin: -6px 0 0 20px;
+  margin: -6px 0 0;
   color: var(--dsw-alias-label-tertiary);
   font-size: 12px;
   line-height: 18px;
@@ -302,6 +254,7 @@
 
 /* The preset switcher trigger mirrors the General-settings selector pill. */
 .switcher {
+  max-width: 100%;
   display: inline-flex;
   flex: none;
   align-items: center;
@@ -379,17 +332,11 @@
   cursor: pointer;
 }
 
-/* Loading placeholder in the cards grid, sized like a card with one description
-   line; its bars pulse through the shared skeleton token as the input-trigger
-   menu's pending rows do. */
 .skeletonCard {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  border: 0.5px solid var(--dsw-alias-settings-card-stroke);
-  border-radius: var(--dsw-radius-xl);
-  padding: 15px 14px;
-  background: var(--dsw-alias-settings-card-fill);
+  padding: 15px 16px;
 }
 
 .skeletonBar {
@@ -404,8 +351,8 @@
   height: 12px;
 }
 
-.card[data-failed='true'] {
-  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 45%, transparent);
+.card[data-failed='true'] .cardTrailing {
+  color: var(--dsw-alias-state-error-primary);
 }
 
 .chevron {
@@ -419,8 +366,7 @@
 
 .cardDetails {
   border-top: 0.5px solid var(--dsw-alias-border-l2);
-  padding: 10px 14px 12px;
-  background: var(--dsw-alias-bg-module-platform);
+  padding: 10px 16px 12px;
 }
 
 .entryValue {
@@ -467,7 +413,7 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .chevron {
-    transition: transform 140ms var(--ds-ease-in-out);
+    transition: transform 140ms var(--dsw-ease-out);
   }
 
   .skeletonBar {
@@ -482,7 +428,7 @@
 }
 
 @container plugin-inventory (max-width: 520px) {
-  .cards {
-    grid-template-columns: minmax(0, 1fr);
+  .groupTitleRow {
+    flex-wrap: wrap;
   }
 }

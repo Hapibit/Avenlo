@@ -1,8 +1,9 @@
 /** Runs the public MuPDF.js and PaddleOcrService APIs in a disposable Node process. */
 import { createHash } from 'node:crypto'
-import { open, readFile, realpath } from 'node:fs/promises'
+import { open, readFile, realpath, stat } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, isAbsolute, join, relative, sep } from 'node:path'
+import { createInterface } from 'node:readline'
 import { pathToFileURL } from 'node:url'
 
 const MAX_RENDER_EDGE = 2600
@@ -31,7 +32,19 @@ function sanitizeVersion(raw) {
   return typeof raw === 'string' && /^[A-Za-z0-9._+-]{1,64}$/u.test(raw) ? raw : undefined
 }
 
+const verifiedPackageCache = new Map()
+const verifiedModelMetaCache = new Map()
+
 async function inspectPackageEntry(resolver, name, expectedVersion, modulesDirectory) {
+  const cacheKey = `${modulesDirectory}\0${name}\0${expectedVersion}`
+  const cached = verifiedPackageCache.get(cacheKey)
+  if (cached !== undefined) {
+    const pkgStat = await stat(cached.packageJsonPath).catch(() => null)
+    if (pkgStat !== null && pkgStat.mtimeMs === cached.mtimeMs && pkgStat.size === cached.size) {
+      return { status: 'ok', entry: cached.entry, actual: expectedVersion }
+    }
+    verifiedPackageCache.delete(cacheKey)
+  }
   try {
     const entry = await realpath(resolver.resolve(name))
     const within = relative(modulesDirectory, entry)
@@ -39,11 +52,21 @@ async function inspectPackageEntry(resolver, name, expectedVersion, modulesDirec
       return { status: 'missing' }
     }
     for (let directory = dirname(entry); directory !== modulesDirectory; directory = dirname(directory)) {
-      const manifest = await readFile(join(directory, 'package.json'), 'utf8').catch(() => '{}')
+      const packageJsonPath = join(directory, 'package.json')
+      const manifest = await readFile(packageJsonPath, 'utf8').catch(() => '{}')
       const metadata = JSON.parse(manifest)
       if (metadata.name !== name) continue
       const actual = sanitizeVersion(metadata.version)
       if (metadata.version === expectedVersion) {
+        const pkgStat = await stat(packageJsonPath).catch(() => null)
+        if (pkgStat !== null) {
+          verifiedPackageCache.set(cacheKey, {
+            entry,
+            packageJsonPath,
+            mtimeMs: pkgStat.mtimeMs,
+            size: pkgStat.size,
+          })
+        }
         return { status: 'ok', entry, actual: expectedVersion }
       }
       return {
@@ -65,10 +88,11 @@ async function resolveLocal(require, name, version, modulesDirectory) {
 
 async function readModel(directory, [name, size, sha256Allowlist]) {
   const invalid = () => new ProvisioningError(`restore the verified ${name} in the configured model directory.`)
-  const file = await open(join(directory, name), 'r').catch(() => { throw invalid() })
+  const modelPath = join(directory, name)
+  const file = await open(modelPath, 'r').catch(() => { throw invalid() })
   try {
-    const stat = await file.stat()
-    if (!stat.isFile() || stat.size !== size) throw invalid()
+    const fileStat = await file.stat()
+    if (!fileStat.isFile() || fileStat.size !== size) throw invalid()
     const bytes = new Uint8Array(size)
     let position = 0
     while (position < size) {
@@ -77,7 +101,26 @@ async function readModel(directory, [name, size, sha256Allowlist]) {
       position += bytesRead
     }
     const tail = await file.read(new Uint8Array(1), 0, 1, size)
-    if (tail.bytesRead !== 0 || !sha256Allowlist.includes(createHash('sha256').update(bytes).digest('hex'))) throw invalid()
+    if (tail.bytesRead !== 0) throw invalid()
+    const cachedMeta = verifiedModelMetaCache.get(modelPath)
+    if (
+      cachedMeta !== undefined
+      && cachedMeta.size === fileStat.size
+      && cachedMeta.mtimeMs === fileStat.mtimeMs
+      && sha256Allowlist.includes(cachedMeta.sha256)
+    ) {
+      return bytes.buffer
+    }
+    const sha256 = createHash('sha256').update(bytes).digest('hex')
+    if (!sha256Allowlist.includes(sha256)) {
+      verifiedModelMetaCache.delete(modelPath)
+      throw invalid()
+    }
+    verifiedModelMetaCache.set(modelPath, {
+      size: fileStat.size,
+      mtimeMs: fileStat.mtimeMs,
+      sha256,
+    })
     return bytes.buffer
   } finally {
     await file.close()
@@ -232,12 +275,212 @@ function renderPage(mupdf, document, pageNumber) {
   }
 }
 
-async function verifyAndLoadRuntime(runtimeDirectory) {
+const MAX_PNG_BYTES = 20 * 1024 * 1024
+const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+
+function hasPngSignature(bytes) {
+  if (!bytes || bytes.byteLength < PNG_MAGIC.length) return false
+  for (let i = 0; i < PNG_MAGIC.length; i += 1) {
+    if (bytes[i] !== PNG_MAGIC[i]) return false
+  }
+  return true
+}
+
+function resolveBundledDirectoriesFromEnv(sourceEnv = process.env) {
+  const rawRoot = sourceEnv.AVENLO_BUNDLED_OCR_DIR
+  if (typeof rawRoot !== 'string' || /[\r\n\t\0]/u.test(rawRoot)) return undefined
+  const root = rawRoot.trim()
+  if (root.length === 0 || !isAbsolute(root)) return undefined
+  return {
+    runtimeDirectory: join(root, 'runtime'),
+    modelDirectory: join(root, 'models'),
+  }
+}
+
+function resolvePngOcrDirectories(request) {
+  const reqRuntime = typeof request.runtimeDirectory === 'string' && request.runtimeDirectory.trim().length > 0
+    ? request.runtimeDirectory.trim()
+    : undefined
+  const reqModel = typeof request.modelDirectory === 'string' && request.modelDirectory.trim().length > 0
+    ? request.modelDirectory.trim()
+    : undefined
+  if (reqRuntime !== undefined && reqModel !== undefined) {
+    return { runtimeDirectory: reqRuntime, modelDirectory: reqModel }
+  }
+  const bundled = resolveBundledDirectoriesFromEnv()
+  if (bundled !== undefined) {
+    return {
+      runtimeDirectory: reqRuntime ?? bundled.runtimeDirectory,
+      modelDirectory: reqModel ?? bundled.modelDirectory,
+    }
+  }
+  throw new ProvisioningError('AVENLO_BUNDLED_OCR_DIR or runtime/model directories are missing.')
+}
+
+function decodePngPayload(request) {
+  let bytes
+  if (typeof request.pngBase64 === 'string' && request.pngBase64.trim().length > 0) {
+    const clean = request.pngBase64.replace(/\s+/gu, '')
+    if (!/^[A-Za-z0-9+/]+=*$/u.test(clean)) {
+      throw new Error('Invalid base64 PNG payload.')
+    }
+    bytes = Buffer.from(clean, 'base64')
+  } else if (request.bytes instanceof Uint8Array) {
+    bytes = request.bytes
+  } else if (
+    request.bytes
+    && typeof request.bytes === 'object'
+    && request.bytes.type === 'Buffer'
+    && Array.isArray(request.bytes.data)
+  ) {
+    bytes = Uint8Array.from(request.bytes.data)
+  } else if (typeof request.bytes === 'string' && request.bytes.trim().length > 0) {
+    bytes = Buffer.from(request.bytes.replace(/\s+/gu, ''), 'base64')
+  } else {
+    throw new Error('Missing PNG payload.')
+  }
+  if (bytes.byteLength === 0 || bytes.byteLength > MAX_PNG_BYTES) {
+    throw new Error('PNG payload size is out of bounds.')
+  }
+  if (!hasPngSignature(bytes)) {
+    throw new Error('Payload is not a valid PNG image.')
+  }
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+}
+
+function normalizeOcrBox(rawBox) {
+  if (!rawBox || typeof rawBox !== 'object') {
+    return { x: 0, y: 0, w: 0, h: 0 }
+  }
+  if (Array.isArray(rawBox) && rawBox.length > 0) {
+    let minX = Number.POSITIVE_INFINITY
+    let minY = Number.POSITIVE_INFINITY
+    let maxX = Number.NEGATIVE_INFINITY
+    let maxY = Number.NEGATIVE_INFINITY
+    for (const pt of rawBox) {
+      const px = Array.isArray(pt) ? pt[0] : pt?.x
+      const py = Array.isArray(pt) ? pt[1] : pt?.y
+      if (typeof px === 'number' && Number.isFinite(px) && typeof py === 'number' && Number.isFinite(py)) {
+        if (px < minX) minX = px
+        if (py < minY) minY = py
+        if (px > maxX) maxX = px
+        if (py > maxY) maxY = py
+      }
+    }
+    if (Number.isFinite(minX) && Number.isFinite(minY) && Number.isFinite(maxX) && Number.isFinite(maxY)) {
+      return {
+        x: Math.round(minX),
+        y: Math.round(minY),
+        w: Math.max(0, Math.round(maxX - minX)),
+        h: Math.max(0, Math.round(maxY - minY)),
+      }
+    }
+    return { x: 0, y: 0, w: 0, h: 0 }
+  }
+  const x = typeof rawBox.x === 'number' && Number.isFinite(rawBox.x) ? Math.round(rawBox.x) : 0
+  const y = typeof rawBox.y === 'number' && Number.isFinite(rawBox.y) ? Math.round(rawBox.y) : 0
+  const rawW = rawBox.width ?? rawBox.w
+  const rawH = rawBox.height ?? rawBox.h
+  const w = typeof rawW === 'number' && Number.isFinite(rawW) ? Math.max(0, Math.round(rawW)) : 0
+  const h = typeof rawH === 'number' && Number.isFinite(rawH) ? Math.max(0, Math.round(rawH)) : 0
+  return { x, y, w, h }
+}
+
+function mergeOcrBoxes(boxes) {
+  let minX = Number.POSITIVE_INFINITY
+  let minY = Number.POSITIVE_INFINITY
+  let maxX = Number.NEGATIVE_INFINITY
+  let maxY = Number.NEGATIVE_INFINITY
+  for (const box of boxes) {
+    if (box.w <= 0 || box.h <= 0) continue
+    if (box.x < minX) minX = box.x
+    if (box.y < minY) minY = box.y
+    if (box.x + box.w > maxX) maxX = box.x + box.w
+    if (box.y + box.h > maxY) maxY = box.y + box.h
+  }
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) {
+    return { x: 0, y: 0, w: 0, h: 0 }
+  }
+  return {
+    x: Math.round(minX),
+    y: Math.round(minY),
+    w: Math.max(0, Math.round(maxX - minX)),
+    h: Math.max(0, Math.round(maxY - minY)),
+  }
+}
+
+function extractPaddleLines(recognized) {
+  const lines = []
+  const rawLines = Array.isArray(recognized?.lines)
+    ? recognized.lines
+    : (Array.isArray(recognized?.results) ? recognized.results : [])
+
+  for (const entry of rawLines) {
+    if (Array.isArray(entry)) {
+      const parts = []
+      const boxes = []
+      let confSum = 0
+      let confCount = 0
+      for (const item of entry) {
+        if (!item || typeof item !== 'object') continue
+        const text = typeof item.text === 'string' ? item.text.trim() : ''
+        if (text.length > 0) parts.push(text)
+        boxes.push(normalizeOcrBox(item.box ?? item.bbox ?? item.bounds))
+        const conf = typeof item.confidence === 'number'
+          ? item.confidence
+          : (typeof item.score === 'number' ? item.score : undefined)
+        if (conf !== undefined && Number.isFinite(conf)) {
+          confSum += conf
+          confCount += 1
+        }
+      }
+      const joined = parts.join(' ').trim()
+      if (joined.length === 0) continue
+      lines.push({
+        text: joined,
+        bounds: mergeOcrBoxes(boxes),
+        ...(confCount > 0 ? { confidence: Math.round((confSum / confCount) * 1000) / 1000 } : {}),
+      })
+      continue
+    }
+
+    if (entry && typeof entry === 'object') {
+      const text = typeof entry.text === 'string' ? entry.text.trim() : ''
+      if (text.length === 0) continue
+      const bounds = normalizeOcrBox(entry.box ?? entry.bbox ?? entry.bounds)
+      const conf = typeof entry.confidence === 'number'
+        ? entry.confidence
+        : (typeof entry.score === 'number' ? entry.score : undefined)
+      lines.push({
+        text,
+        bounds,
+        ...(conf !== undefined && Number.isFinite(conf) ? { confidence: Math.round(conf * 1000) / 1000 } : {}),
+      })
+    }
+  }
+
+  const rawText = typeof recognized?.text === 'string' ? recognized.text.trim() : ''
+  const fullText = rawText.length > 0 ? rawText : lines.map(line => line.text).join('\n')
+  if (lines.length === 0 && fullText.length > 0) {
+    for (const rawLine of fullText.split(/\r?\n/u)) {
+      const trimmed = rawLine.trim()
+      if (trimmed.length > 0) {
+        lines.push({ text: trimmed, bounds: { x: 0, y: 0, w: 0, h: 0 } })
+      }
+    }
+  }
+  return { fullText, lines }
+}
+
+async function verifyAndLoadRuntime(runtimeDirectory, options = {}) {
+  const requireMupdf = options.requireMupdf !== false
   const modulesDirectory = await realpath(join(runtimeDirectory, 'node_modules')).catch(() => {
     throw new ProvisioningError('provision the pinned packages in node_modules inside the configured runtime directory.')
   })
   const require = createRequire(join(runtimeDirectory, 'package.json'))
-  const mupdfEntry = await resolveLocal(require, 'mupdf', '1.28.0', modulesDirectory)
+  const mupdfEntry = requireMupdf
+    ? await resolveLocal(require, 'mupdf', '1.28.0', modulesDirectory)
+    : undefined
   const paddleEntry = await resolveLocal(require, 'ppu-paddle-ocr', '6.4.0', modulesDirectory)
   const paddleRequire = createRequire(paddleEntry)
   const onnxEntry = await resolveLocal(paddleRequire, 'onnxruntime-node', '1.31.1', modulesDirectory)
@@ -248,7 +491,7 @@ async function verifyAndLoadRuntime(runtimeDirectory) {
     resolveLocal(ocvRequire, '@napi-rs/canvas', '1.0.6', modulesDirectory),
     resolveLocal(ocvRequire, '@techstark/opencv-js', '5.0.0-release.1', modulesDirectory),
   ])
-  const mupdf = await import(pathToFileURL(mupdfEntry).href)
+  const mupdf = mupdfEntry !== undefined ? await import(pathToFileURL(mupdfEntry).href) : null
   return { mupdf, paddleEntry }
 }
 
@@ -349,16 +592,23 @@ if (process.argv.includes('--persistent')) {
     }
   }
 
-  const ensurePersistentEngine = async (runtimeDirectory, modelDirectory) => {
+  const ensurePersistentEngine = async (runtimeDirectory, modelDirectory, options = {}) => {
+    const requireMupdf = options.requireMupdf !== false
     if (
       cachedEngine !== null
       && cachedEngine.runtimeDirectory === runtimeDirectory
       && cachedEngine.modelDirectory === modelDirectory
     ) {
+      if (!requireMupdf || cachedEngine.mupdf !== null) {
+        return cachedEngine
+      }
+      const { mupdf } = await verifyAndLoadRuntime(runtimeDirectory, { requireMupdf: true })
+      if (shuttingDown) throw new Error('Worker is shutting down.')
+      cachedEngine.mupdf = mupdf
       return cachedEngine
     }
     await destroyCachedEngine()
-    const { mupdf, paddleEntry } = await verifyAndLoadRuntime(runtimeDirectory)
+    const { mupdf, paddleEntry } = await verifyAndLoadRuntime(runtimeDirectory, { requireMupdf })
     if (shuttingDown) throw new Error('Worker is shutting down.')
     const service = await createInitializedPaddleService(paddleEntry, modelDirectory)
     if (shuttingDown) {
@@ -376,50 +626,128 @@ if (process.argv.includes('--persistent')) {
     process.exit(exitCode)
   }
 
-  process.once('disconnect', () => {
-    requestQueue = requestQueue.then(
-      () => shutdownPersistentWorker(0),
-      () => shutdownPersistentWorker(0),
-    )
-  })
-
-  process.on('message', (request) => {
-    requestQueue = requestQueue.then(async () => {
-      if (shuttingDown || !request || typeof request !== 'object') return
-      if (request.op === 'shutdown') {
-        await shutdownPersistentWorker(0)
+  const handlePersistentRequest = async (request, replyFn) => {
+    if (shuttingDown || !request || typeof request !== 'object') return
+    if (request.op === 'shutdown') {
+      await shutdownPersistentWorker(0)
+      return
+    }
+    if (request.op === 'recognize_png') {
+      const { id } = request
+      let pngBuffer
+      try {
+        pngBuffer = decodePngPayload(request)
+      } catch (error) {
+        if (!shuttingDown) {
+          await replyFn({
+            id,
+            ok: false,
+            reason: 'invalid_png',
+            failure: error instanceof Error ? error.message : 'Invalid PNG payload.',
+          })
+        }
         return
       }
-      if (request.op !== 'recognize') return
-      const { id, runtimeDirectory, modelDirectory, bytes, pages, maxPageChars, maxTextBytes } = request
       try {
-        const engine = await ensurePersistentEngine(runtimeDirectory, modelDirectory)
-        const results = await recognizeDocumentWithService(engine.mupdf, engine.service, {
-          bytes,
-          pages,
-          maxPageChars,
-          maxTextBytes,
-        })
+        const { runtimeDirectory, modelDirectory } = resolvePngOcrDirectories(request)
+        const engine = await ensurePersistentEngine(runtimeDirectory, modelDirectory, { requireMupdf: false })
+        const recognized = await engine.service.recognize(pngBuffer, { noCache: true })
+        const extracted = extractPaddleLines(recognized)
         if (!shuttingDown) {
-          await sendIpcMessage({ id, ok: true, pages: results })
+          await replyFn({
+            id,
+            ok: true,
+            fullText: extracted.fullText,
+            lines: extracted.lines,
+          })
         }
       } catch (error) {
         if (!shuttingDown) {
-          const failure = error instanceof ProvisioningError
-            ? error.message
-            : (error instanceof Error && error.message === 'Requested page is outside the PDF.'
-                ? error.message
-                : 'PDF recognition failed.')
-          await sendIpcMessage({
+          const isMissing = error instanceof ProvisioningError
+          await replyFn({
             id,
             ok: false,
-            failure,
+            reason: isMissing ? 'ocr_runtime_missing' : 'ocr_recognition_failed',
+            failure: isMissing ? error.message : 'PNG recognition failed.',
             ...(cachedEngine === null ? { engineUninitialized: true } : {}),
           })
         }
       }
+      return
+    }
+    if (request.op !== 'recognize') return
+    const { id, runtimeDirectory, modelDirectory, bytes, pages, maxPageChars, maxTextBytes } = request
+    try {
+      const engine = await ensurePersistentEngine(runtimeDirectory, modelDirectory, { requireMupdf: true })
+      const results = await recognizeDocumentWithService(engine.mupdf, engine.service, {
+        bytes,
+        pages,
+        maxPageChars,
+        maxTextBytes,
+      })
+      if (!shuttingDown) {
+        await replyFn({ id, ok: true, pages: results })
+      }
+    } catch (error) {
+      if (!shuttingDown) {
+        const failure = error instanceof ProvisioningError
+          ? error.message
+          : (error instanceof Error && error.message === 'Requested page is outside the PDF.'
+              ? error.message
+              : 'PDF recognition failed.')
+        await replyFn({
+          id,
+          ok: false,
+          failure,
+          ...(cachedEngine === null ? { engineUninitialized: true } : {}),
+        })
+      }
+    }
+  }
+
+  const sendNdjsonMessage = (payload) => {
+    return new Promise((resolve) => {
+      try {
+        process.stdout.write(`${JSON.stringify(payload)}\n`, () => { resolve(true) })
+      } catch {
+        resolve(false)
+      }
     })
-  })
+  }
+
+  if (typeof process.send === 'function') {
+    process.once('disconnect', () => {
+      requestQueue = requestQueue.then(
+        () => shutdownPersistentWorker(0),
+        () => shutdownPersistentWorker(0),
+      )
+    })
+
+    process.on('message', (request) => {
+      requestQueue = requestQueue.then(() => handlePersistentRequest(request, sendIpcMessage))
+    })
+  }
+
+  if (typeof process.send !== 'function' || process.argv.includes('--ndjson')) {
+    const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
+    rl.on('line', (line) => {
+      const trimmed = line.trim()
+      if (trimmed.length === 0) return
+      let parsed
+      try {
+        parsed = JSON.parse(trimmed)
+      } catch {
+        return
+      }
+      requestQueue = requestQueue.then(() => handlePersistentRequest(parsed, sendNdjsonMessage))
+    })
+    rl.once('close', () => {
+      requestQueue = requestQueue.then(
+        () => shutdownPersistentWorker(0),
+        () => shutdownPersistentWorker(0),
+      )
+    })
+  }
 } else {
   process.once('disconnect', () => { process.exit(1) })
   process.once('message', async (request) => {

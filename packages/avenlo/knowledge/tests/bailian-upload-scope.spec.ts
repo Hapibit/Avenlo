@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { codfishBackend } from '../src/codfish/backend.ts'
+import { closeCodfishDatabases, disposeAllKnowledgeWorkers } from '../src/codfish/index.ts'
 import { WorkspaceKnowledgeStore } from '../src/store.ts'
 import { computeWorkspaceHash } from '../src/workspace.ts'
 
@@ -15,6 +16,8 @@ it('limits cloud embedding to the authorized knowledge directory across uploads,
     if (!healthy) throw new Error('synthetic service failure')
     return texts.map(() => [1, 0])
   })
+  let first: WorkspaceKnowledgeStore | undefined
+  let reopened: WorkspaceKnowledgeStore | undefined
   try {
     const directory = join(root, 'workspace')
     await mkdir(join(directory, '.avenlo', 'knowledge'), { recursive: true })
@@ -22,7 +25,7 @@ it('limits cloud embedding to the authorized knowledge directory across uploads,
     await writeFile(join(workspace, 'secret.md'), 'project-only-secret')
     const createStore = () => new WorkspaceKnowledgeStore(workspace, computeWorkspaceHash(workspace), codfishBackend, {},
       () => ({ modelKey, documentScope: 'knowledge-directory', embed }))
-    const first = createStore()
+    first = createStore()
     await first.sync()
     expect(embed).not.toHaveBeenCalled()
     await first.search('project-only-secret')
@@ -38,7 +41,7 @@ it('limits cloud embedding to the authorized knowledge directory across uploads,
     expect(embed).toHaveBeenCalledExactlyOnceWith(['owner document alpha'], expect.any(AbortSignal))
 
     modelKey = 'test-cloud-model-b'
-    const reopened = createStore()
+    reopened = createStore()
     embed.mockClear()
     healthy = false
     expect(await reopened.sync()).toMatchObject({ bailianEmbeddingFailed: true })
@@ -65,6 +68,10 @@ it('limits cloud embedding to the authorized knowledge directory across uploads,
     })
     expect(fallback).toMatchObject({ file: { status: 'indexed' }, bailianEmbeddingFailed: true })
   } finally {
+    await first?.close()
+    await reopened?.close()
+    closeCodfishDatabases()
+    await disposeAllKnowledgeWorkers()
     vi.unstubAllEnvs()
     await rm(root, { recursive: true, force: true })
   }

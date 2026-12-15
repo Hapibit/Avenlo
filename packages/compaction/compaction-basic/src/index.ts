@@ -528,10 +528,15 @@ export class BasicCompactionEngine extends CompactionEngine {
         : undefined
       const atOrAboveProactive = proactiveThreshold !== undefined && measurement.totalTokens >= proactiveThreshold
 
+      let ranDedupInPass = false
+      let ranFoldReadsInPass = false
+      let ranFoldSearchesInPass = false
+
       // Pre-threshold 0-LLM progressive observation masking: below proactiveThreshold,
-      // apply a bounded KV-cache hysteresis ROI floor so small savings do not thrash
-      // the provider prefix cache every turn; at/above proactiveThreshold, run Layer-1
-      // unconditionally before Layer-2 folding.
+      // apply a bounded KV-cache hysteresis ROI floor and yield to any live
+      // PreCompactionCache entry unless savings push safely back below the pre-compact
+      // floor, avoiding gratuitous contentGeneration bumps (`startsSeries=true`) and
+      // background cache invalidation; at/above proactiveThreshold, run Layer-1 before Layer-2.
       if (
         prune !== undefined
         && spec.progressiveMaskTokens > 0
@@ -541,8 +546,25 @@ export class BasicCompactionEngine extends CompactionEngine {
           24576,
           Math.max(1024, Math.floor(spec.progressiveMaskTokens * 0.12 * 4)),
         )
+        const inPreCompactBand = spec.preCompactTokens > 0
+          && (this.preCompactionCache.has(agent.session) || measurement.totalTokens >= spec.preCompactTokens)
         const estimatedSavings = atOrAboveProactive ? undefined : prune.estimateLayer1Savings?.(agent.session)
-        if (estimatedSavings === undefined || estimatedSavings.totalCharsSaved >= minReclaimableChars) {
+        const approxSavedTokens = estimatedSavings === undefined
+          ? 0
+          : Math.ceil(estimatedSavings.totalCharsSaved / 3)
+        const preCompactFloor = spec.preCompactTokens > 0
+          ? Math.floor(spec.preCompactTokens * 0.9)
+          : 0
+        const yieldsToWarmPreCompaction = inPreCompactBand
+          && !atOrAboveProactive
+          && estimatedSavings !== undefined
+          && measurement.totalTokens - approxSavedTokens >= preCompactFloor
+
+        if (
+          !yieldsToWarmPreCompaction
+          && (estimatedSavings === undefined || estimatedSavings.totalCharsSaved >= minReclaimableChars)
+        ) {
+          ranDedupInPass = true
           if (this._deduplicateToolResults(
             prune,
             agent.session,
@@ -551,27 +573,27 @@ export class BasicCompactionEngine extends CompactionEngine {
           )) {
             measurement = meter.measure(agent.session)
           }
-          if (
-            measurement.totalTokens >= spec.progressiveMaskTokens
-            && this._foldSupersededFileReads(
+          if (measurement.totalTokens >= spec.progressiveMaskTokens) {
+            ranFoldReadsInPass = true
+            if (this._foldSupersededFileReads(
               prune,
               agent.session,
               'below full compaction threshold',
               targetKey,
-            )
-          ) {
-            measurement = meter.measure(agent.session)
+            )) {
+              measurement = meter.measure(agent.session)
+            }
           }
-          if (
-            measurement.totalTokens >= spec.progressiveMaskTokens
-            && await this._foldSupersededSearches(
+          if (measurement.totalTokens >= spec.progressiveMaskTokens) {
+            ranFoldSearchesInPass = true
+            if (await this._foldSupersededSearches(
               prune,
               agent.session,
               'below full compaction threshold',
               targetKey,
-            )
-          ) {
-            measurement = meter.measure(agent.session)
+            )) {
+              measurement = meter.measure(agent.session)
+            }
           }
           if (measurement.totalTokens >= spec.progressiveMaskTokens) {
             const masked = prune.pruneAgedToolResults(agent.session)
@@ -588,50 +610,8 @@ export class BasicCompactionEngine extends CompactionEngine {
       }
       if (proactive !== undefined && proactive.enabled && proactiveThreshold !== undefined) {
         let eligibleForProactive = measurement.totalTokens >= proactiveThreshold
-        // Run zero-cost tool-result deduplication, stale file-read folding, superseded
-        // search folding, and pruning before paying an auxiliary LLM call for proactive AgentFold.
-        if (eligibleForProactive && prune !== undefined) {
-          if (this._deduplicateToolResults(
-            prune,
-            agent.session,
-            'before proactive subtask fold',
-            targetKey,
-          )) {
-            measurement = meter.measure(agent.session)
-            eligibleForProactive = measurement.totalTokens >= proactiveThreshold
-          }
-          if (
-            eligibleForProactive
-            && this._foldSupersededFileReads(
-              prune,
-              agent.session,
-              'before proactive subtask fold',
-              targetKey,
-            )
-          ) {
-            measurement = meter.measure(agent.session)
-            eligibleForProactive = measurement.totalTokens >= proactiveThreshold
-          }
-          if (
-            eligibleForProactive
-            && await this._foldSupersededSearches(
-              prune,
-              agent.session,
-              'before proactive subtask fold',
-              targetKey,
-            )
-          ) {
-            measurement = meter.measure(agent.session)
-            eligibleForProactive = measurement.totalTokens >= proactiveThreshold
-          }
-          if (eligibleForProactive && prune.pruneSession(agent.session).pruned.length > 0) {
-            measurement = meter.measure(agent.session)
-            this.preCompactionCache.invalidateIfSuperseded(agent.session, targetKey)
-            eligibleForProactive = measurement.totalTokens >= proactiveThreshold
-          }
-        }
-        if (eligibleForProactive) {
-          const selection = selectProactiveFoldRange(agent.session, measurement, {
+        const pickProactiveSelection = (): ProactiveFoldSelection | null => (
+          selectProactiveFoldRange(agent.session, measurement, {
             // AgentFold protects active recent context by subtask boundary (`retainRecentSubtasks`)
             // so a short new user turn can immediately fold the heavy completed subtask before it.
             retainTokens: 0,
@@ -644,7 +624,60 @@ export class BasicCompactionEngine extends CompactionEngine {
             minBatches: 6,
             retainRecentSteps: 3,
           })
-          if (selection !== null) {
+        )
+        // Run zero-cost deduplication, stale-read folding, and superseded-search folding
+        // once (skipping passes already run above) before checking proactive AgentFold.
+        if (eligibleForProactive && prune !== undefined) {
+          if (!ranDedupInPass && this._deduplicateToolResults(
+            prune,
+            agent.session,
+            'before proactive subtask fold',
+            targetKey,
+          )) {
+            measurement = meter.measure(agent.session)
+            eligibleForProactive = measurement.totalTokens >= proactiveThreshold
+          }
+          if (
+            eligibleForProactive
+            && !ranFoldReadsInPass
+            && this._foldSupersededFileReads(
+              prune,
+              agent.session,
+              'before proactive subtask fold',
+              targetKey,
+            )
+          ) {
+            measurement = meter.measure(agent.session)
+            eligibleForProactive = measurement.totalTokens >= proactiveThreshold
+          }
+          if (
+            eligibleForProactive
+            && !ranFoldSearchesInPass
+            && await this._foldSupersededSearches(
+              prune,
+              agent.session,
+              'before proactive subtask fold',
+              targetKey,
+            )
+          ) {
+            measurement = meter.measure(agent.session)
+            eligibleForProactive = measurement.totalTokens >= proactiveThreshold
+          }
+        }
+        if (eligibleForProactive) {
+          let selection = pickProactiveSelection()
+          if (selection !== null && prune !== undefined) {
+            const prePruneSkipKey = `${selection.start}:${selection.end}:${agent.session.surface.replaceGeneration}:${agent.session.surface.contentGeneration}`
+            if (this.skippedProactiveSpans.get(agent.session)?.has(prePruneSkipKey) !== true) {
+              if (prune.pruneSession(agent.session).pruned.length > 0) {
+                measurement = meter.measure(agent.session)
+                this.preCompactionCache.invalidateIfSuperseded(agent.session, targetKey)
+                eligibleForProactive = measurement.totalTokens >= proactiveThreshold
+                selection = eligibleForProactive ? pickProactiveSelection() : null
+              }
+            }
+          }
+          if (eligibleForProactive && selection !== null) {
             const skipKey = `${selection.start}:${selection.end}:${agent.session.surface.replaceGeneration}:${agent.session.surface.contentGeneration}`
             const skipped = this.skippedProactiveSpans.get(agent.session)
             if (skipped?.has(skipKey) !== true) {
@@ -1025,7 +1058,6 @@ export class BasicCompactionEngine extends CompactionEngine {
       }, () => false),
       consumePreCompaction: (session, selection, owner, foldMode, abort) => {
         if (foldMode === 'granular') {
-          this.preCompactionCache.invalidate(session)
           return Promise.resolve(null)
         }
         const key = buildPreCompactionKey(

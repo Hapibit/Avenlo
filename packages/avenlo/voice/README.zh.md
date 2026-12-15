@@ -49,6 +49,8 @@ dsh plugin --profile <name> remove @deepseek-ai/dsh-avenlo-voice
 
 ### 你得到什么
 
+语音设置按连接、可用音色、麦克风测试的顺序排列。保存 API Key 后，各分组位置保持不变。
+
 宿主优先读取语音独立凭据 `avenlo-voice/aliyun`。使用百炼官方端点时，也可复用模型设置保存的 `DASHSCOPE_API_KEY` 命名凭据。进程环境变量可作后备。其他设置保存在 `$DSH_HOME/avenlo-voice/config.json`。已有的 `dsh-livevoice/aliyun` 凭据和浏览器 `dsh-livevoice.voice` 偏好迁移到新名称，旧会话交接记录仍可读取。
 
 通话支持阿里云百炼「独立流式识别」（`asr-tts`，默认，`qwen-audio-3.1-asr-flash-streaming`）、阿里云「Omni 实时识别」（`omni`，Qwen-Omni 实时连接）以及「OpenAI 兼容」本机或远端 HTTP ASR+TTS（`src/provider/openai-compatible.ts`，基于 16 kHz PCM16 RMS VAD、`/audio/transcriptions` 与 `/audio/speech`，本机环回免密钥、远端 HTTPS 校验 API Key）。所有提供方均以 `{ kind: 'user', form: 'voice-final' }` 将最终转写交给绑定的 DSH 会话，并除 `/live` 斜杠命令外，通过 `conversation.chat.commandview` 上的 `avenlo-voice-hear`（`/hear`，`LiveHear`）与 `avenlo-voice`（`/say`，`LiveSay`）命令视图呈现听写与播报记录。会话决定答案及所需工具。完成本轮后，当前配置的 TTS 播报一次明确标记的 `<spoken>` 口述答案，普通纯文本短答可直接播报。长答缺少标记时，宿主把定稿原句编号，同一会话模型可通过一次无工具请求选择。选择无法核对时，通话显示本轮仅有文字回复。完整答案和出处留在文字对话中。

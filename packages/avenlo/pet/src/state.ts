@@ -17,9 +17,9 @@ import type {
 } from './types.ts'
 
 /** 桌宠近期已播报记忆摘要的最多保留条数。 */
-export const MAX_SURFACED_DIGEST_IDS = 64
+const MAX_SURFACED_DIGEST_IDS = 64
 /** 桌宠近期已播报记忆摘要记录的持久保留窗口（14 天）。 */
-export const SURFACED_DIGEST_RETENTION_MS = 14 * 24 * 60 * 60_000
+const SURFACED_DIGEST_RETENTION_MS = 14 * 24 * 60 * 60_000
 
 /**
  * 裁剪并规范化 `digest.id -> surfacedAtMs` 冷却记录（按时间降序最多保留 64 条，可选过滤超过 14 天的旧项）。
@@ -160,7 +160,7 @@ export function desktopInteractionSettings(
 }
 
 /** 默认桌宠语音快捷键组合。 */
-export const DEFAULT_PET_VOICE_HOTKEY = 'Alt+Space'
+const DEFAULT_PET_VOICE_HOTKEY = 'Alt+Space'
 
 /**
  * 校验并规范化桌宠按住说话全局快捷键字符串。

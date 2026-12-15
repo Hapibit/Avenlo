@@ -33,7 +33,7 @@ import { sessionResolveOptions } from '../src/session-cwd.ts'
 import ApprovalService from '@deepseek-ai/dsh-user-approval'
 import type { SandboxExecutionPolicy, SandboxMode } from '@deepseek-ai/dsh-sandbox'
 import SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy'
-import { SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, Session, SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 
 const testToolSignal = new AbortController().signal
@@ -1089,6 +1089,30 @@ describe('sandbox escalation API (write/edit)', () => {
     const result = await call(ctx, 'write', { file_path: 'a.txt', content: 'x', sandbox_permissions: 'workspace-write', justification: 'why' }, escalationAgent())
     expect(result.isError).toBe(true)
     expect(text(result)).toContain('not available in this composition')
+  })
+
+  it('uses resolveFilePolicy so process-only restrictProcesses does not clamp file tools to read-only', async () => {
+    const { ctx, fs } = await setupConfining()
+    const realSession = Session.create(SessionId('sess-file-policy-tool-fs'), undefined, {
+      version: SESSION_FORMAT_VERSION,
+      id: SessionId('sess-file-policy-tool-fs'),
+      createdAt: 0,
+      isSeeded: false,
+      cwd: '/session-project',
+    })
+    const release = ctx.sandboxPolicy.restrictProcesses(candidate => candidate.id === realSession.id)
+    try {
+      expect(ctx.sandboxPolicy.resolve({ session: realSession }).mode).toBe('read-only')
+      const result = await call(ctx, 'write', { file_path: 'a.txt', content: 'x' }, { id: realSession.id, session: realSession })
+      expect(result.isError).toBe(false)
+      expect(fs.stamped).toEqual([{
+        mode: 'workspace-write',
+        workspaceRoot: '/session-project',
+        sessionId: realSession.id,
+      }])
+    } finally {
+      release()
+    }
   })
 })
 

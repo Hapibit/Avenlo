@@ -50,6 +50,9 @@ function snapshotToJson(snapshot: ObservationSnapshot): DomainJsonValue {
   if (snapshot.windows !== undefined) {
     record.windows = snapshot.windows.map(windowToJson)
   }
+  if (snapshot.windowCount !== undefined) {
+    record.windowCount = snapshot.windowCount
+  }
   if (snapshot.activeWindow !== undefined) {
     record.activeWindow = windowToJson(snapshot.activeWindow)
   }
@@ -81,6 +84,8 @@ export interface ObservationSnapshotInput {
   readonly target: string
   /** Optional visible windows list. */
   readonly windows?: readonly ObservedWindow[]
+  /** Optional compact visible window count replacing duplicated window arrays in `pluginState`. */
+  readonly windowCount?: number
   /** Optional matched or foreground window. */
   readonly activeWindow?: ObservedWindow
   /** Optional UI text or elements summary. */
@@ -114,10 +119,15 @@ export function fitObservationSnapshot(
     ? undefined
     : truncateCodepoints(input.elementsSummary.trim(), 4096)
 
+  const windowCount = input.windowCount !== undefined && Number.isFinite(input.windowCount) && input.windowCount >= 0
+    ? Math.trunc(input.windowCount)
+    : undefined
+
   const build = (): ObservationSnapshot => ({
     observedAt: input.observedAt,
     target,
     ...(windows === undefined ? {} : { windows }),
+    ...(windowCount === undefined ? {} : { windowCount }),
     ...(activeWindow === undefined ? {} : { activeWindow }),
     ...(elementsSummary === undefined ? {} : { elementsSummary }),
     ...(screenshotAttachmentId === undefined ? {} : { screenshotAttachmentId }),
@@ -262,6 +272,7 @@ export class ObservationStateRegistry {
       }
       await entry.fiber.dispose()
       while (entry.fiber.inertia !== undefined) await entry.fiber.inertia
+      this.generations.delete(sessionId)
     })
   }
 
@@ -332,6 +343,9 @@ export class ObservationStateRegistry {
     this.disposed = true
     const sessionIds = new Set<SessionId>([...this.entries.keys(), ...this.queues.keys()])
     await Promise.all([...sessionIds].map(sessionId => this.detach(sessionId)))
+    this.generations.clear()
+    this.latestSnapshots.clear()
+    this.lastSerialized.clear()
   }
 
   private bumpGeneration(sessionId: SessionId): void {

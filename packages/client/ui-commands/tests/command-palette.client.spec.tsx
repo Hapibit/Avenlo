@@ -62,7 +62,7 @@ function createFakeAdapter(overrides: Partial<CommandPaletteSnapshot> = {}) {
     activeSessionId: sid('sess-1'),
     activePanelId: null,
     mainPanels: new Set(['conversation', 'avenlo-companion', 'schedules', 'avenlo-graph-panel', 'plugins']),
-    settingsSections: new Set(['general', 'models', 'avenlo-voice', 'avenlo-pet', 'avenlo-knowledge', 'avenlo-memory', 'mcp-servers']),
+    settingsSections: new Set(['general', 'models', 'avenlo-voice', 'avenlo-pet', 'avenlo-knowledge', 'avenlo-memory']),
     hasSettingsShell: true,
     hasNewSession: true,
     hasPluginMcpEntry: true,
@@ -103,7 +103,35 @@ function createFakeAdapter(overrides: Partial<CommandPaletteSnapshot> = {}) {
   return { adapter, actions, store }
 }
 
+function isPaletteAdapter(value: unknown): value is CommandPaletteAdapter {
+  return typeof value === 'object'
+    && value !== null
+    && 'getSnapshot' in value
+    && typeof value.getSnapshot === 'function'
+    && 'subscribe' in value
+    && typeof value.subscribe === 'function'
+    && 'actions' in value
+    && typeof value.actions === 'object'
+    && value.actions !== null
+}
+
 describe('CommandPalette', () => {
+  it('opens plugin navigation directly and ignores obsolete Settings entries', () => {
+    const { adapter, actions, store } = createFakeAdapter()
+    render(<CommandPalette palette={adapter} t={t} />)
+    const open = (): void => { fireEvent.keyDown(document.body, { key: 'k', ctrlKey: true }) }
+    open()
+    fireEvent.click(screen.getByText(zh['palette.nav.plugins']))
+    expect(actions.openPanel).toHaveBeenCalledWith('plugins')
+    open()
+    fireEvent.click(screen.getByText(zh['palette.nav.mcpServers']))
+    expect(actions.openMcpServers).toHaveBeenCalledOnce()
+    expect(actions.openSettings).not.toHaveBeenCalled()
+    store.set({ ...store.getSnapshot(), hasPluginMcpEntry: false, settingsSections: new Set(['mcp-servers']) })
+    open()
+    expect(screen.queryByText(zh['palette.nav.mcpServers'])).toBeNull()
+  })
+
   it('opens and toggles closed on Cmd+K and Ctrl+K, and closes on Escape or backdrop click', () => {
     const { adapter } = createFakeAdapter()
     render(<CommandPalette palette={adapter} t={t} />)
@@ -375,5 +403,123 @@ describe('CommandPalette', () => {
 
     await fiber.dispose()
     expect(ctx.slots.entries('shell.overlay')).toHaveLength(0)
+  })
+
+  it('dynamically tracks late-mounted optional services, disposes temporary settings stores, and logs failures', async () => {
+    const ctx = new Context()
+    ctx.provide('inputTriggers', {
+      registerSource: () => () => {},
+    })
+    const sessions = new TestSessions(async (action) => { await action() }, ctx)
+    onTestFinished(async () => {
+      await sessions.disposeScopes()
+      await ctx.fiber.dispose()
+    })
+    ctx.provide('sessions', sessions)
+    const commandsRemote = { list: () => Promise.resolve({ ok: true as const, value: [] }) }
+    ctx.provide('remote', { commands: commandsRemote, $on: () => () => {} })
+    ctx.provide('remote.commands', commandsRemote)
+    await ctx.plugin(SlotRegistry).await()
+    const disposeSettings = vi.fn()
+    const openSection = vi.fn()
+    const closeSettings = vi.fn()
+    ctx.slots.register({
+      name: 'root',
+      children: {
+        'conversation.input.overlay': { kind: 'list', scope: 'session' },
+        'shell.overlay': { kind: 'list', scope: 'root' },
+        'main': { kind: 'keyed', scope: 'root' },
+        'sidebar.settings': { kind: 'single', scope: 'root' },
+        'settings.section': { kind: 'list', scope: 'root' },
+      },
+    } as never, (() => null) as never)
+    ctx.slots.register({
+      name: 'sidebar.settings',
+      store: { create: () => ({ actions: { openSection, close: closeSettings }, dispose: disposeSettings }) },
+    } as never, (() => null) as never)
+
+    const locale = new LocaleRuntime(ctx)
+    ctx.provide('locale', locale)
+    const fiber = ctx.plugin({ inject: [...inject], apply })
+    await fiber.await()
+
+    const rawInjected = ctx.slots.entries('shell.overlay')[0]!.inject!()
+    const candidate = rawInjected['palette']
+    if (!isPaletteAdapter(candidate)) throw new Error('expected CommandPaletteAdapter')
+    const injected: CommandPaletteInjected = { palette: candidate }
+    const palette = injected.palette
+    const changes = vi.fn()
+    const unsub = palette.subscribe(changes)
+    onTestFinished(unsub)
+
+    expect(palette.getSnapshot().activePanelId).toBeNull()
+    expect(palette.getSnapshot().workspaces).toEqual([])
+    expect(palette.getSnapshot().hasNewSession).toBe(false)
+    expect(palette.getSnapshot().themePreference).toBeUndefined()
+    expect(palette.getSnapshot().hasPluginMcpEntry).toBe(false)
+
+    // Late-mount optional services after subscribe().
+    const panelInfo = createSnapshotStore<{ activePanelId: string | null }>({ activePanelId: 'schedules' })
+    const disposeLayout = ctx.provide('layout', { panelInfo, selectPanel: vi.fn() })
+    expect(palette.getSnapshot().activePanelId).toBe('schedules')
+    panelInfo.set({ activePanelId: 'avenlo-companion' })
+    expect(palette.getSnapshot().activePanelId).toBe('avenlo-companion')
+
+    const workspacesStore = createSnapshotStore({
+      items: [{ workspaceId: 'ws-late', title: 'Late WS', directory: '/late', sessionIds: [] }],
+      archivedSessionIds: [],
+    })
+    const disposeWorkspaces = ctx.provide('workspaces', { list: workspacesStore })
+    expect(palette.getSnapshot().workspaces.map(w => w.workspaceId)).toEqual(['ws-late'])
+
+    const openWorkspace = vi.fn(async () => { throw new Error('workspace open failed') })
+    ctx.provide('uiWorkspace', { startSession: vi.fn(), openSession: vi.fn(), openWorkspace })
+    expect(palette.getSnapshot().hasNewSession).toBe(true)
+
+    let themePref = 'dark'
+    const setTheme = vi.fn((next: string) => {
+      if (next === 'light') throw new Error('theme rejected')
+      themePref = next
+      Reflect.apply(Reflect.get(ctx, 'emit') as (event: string) => void, ctx, ['theme/change'])
+    })
+    ctx.provide('theme', { getTheme: () => ({ preference: themePref }), setTheme })
+    expect(palette.getSnapshot().themePreference).toBe('dark')
+    setTheme('system')
+    expect(palette.getSnapshot().themePreference).toBe('system')
+
+    const navigation = { openList: vi.fn(), openMcp: vi.fn() }
+    ctx.provide('pluginNavigation', navigation)
+    palette.actions.openPanel('plugins')
+    palette.actions.openMcpServers()
+    expect(navigation.openList).toHaveBeenCalledOnce()
+    expect(navigation.openMcp).toHaveBeenCalledOnce()
+    expect(closeSettings).toHaveBeenCalledTimes(2)
+    expect(openSection).not.toHaveBeenCalled()
+    expect(palette.getSnapshot().hasPluginMcpEntry).toBe(true)
+
+    // openSettings disposes temporary store instance returned by store.create().
+    disposeSettings.mockClear()
+    palette.actions.openSettings('models')
+    expect(openSection).toHaveBeenCalledWith('models')
+    expect(disposeSettings).toHaveBeenCalledOnce()
+
+    // openWorkspace and setTheme log failures instead of swallowing silently.
+    const warnSpy = vi.spyOn(ctx.logger, 'warn')
+    palette.actions.openWorkspace('ws-late')
+    await vi.waitFor(() => {
+      expect(warnSpy).toHaveBeenCalled()
+    })
+    const warnCallsBeforeTheme = warnSpy.mock.calls.length
+    palette.actions.setTheme('light')
+    expect(warnSpy.mock.calls.length).toBeGreaterThan(warnCallsBeforeTheme)
+
+    // Disposing late-mounted services unsubscribes and resets snapshot fields.
+    disposeLayout()
+    disposeWorkspaces()
+    expect(palette.getSnapshot().activePanelId).toBeNull()
+    expect(palette.getSnapshot().workspaces).toEqual([])
+    expect(changes).toHaveBeenCalled()
+
+    await fiber.dispose()
   })
 })

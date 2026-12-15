@@ -1564,6 +1564,16 @@ html, body, #pet-root { margin: 0; width: 100%; height: 100%; background: transp
   max-width: calc(100vw - 16px);
   padding: 8px;
 }
+.pet-bubble.has-img.has-actions {
+  width: min(84vw, 290px);
+  align-items: stretch;
+  gap: 8px;
+  padding: 10px 11px;
+}
+.pet-bubble.has-img.has-actions .pet-bubble-img {
+  max-height: 150px;
+  border: 1px solid rgba(239, 68, 68, 0.35);
+}
 .pet-bubble-img {
   display: block;
   width: auto;

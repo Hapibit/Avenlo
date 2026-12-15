@@ -90,6 +90,11 @@ export default defineConfig([
               fileName: 'index.html',
               source: await readFile(new URL('./src/client/pet.html', import.meta.url)),
             })
+            this.emitFile({
+              type: 'asset',
+              fileName: 'spotlight.html',
+              source: await readFile(new URL('./src/client/spotlight.html', import.meta.url)),
+            })
           },
         }],
         root: fileURLToPath(new URL('.', import.meta.url)),
@@ -101,10 +106,13 @@ export default defineConfig([
           assetsInlineLimit: 0,
           cssCodeSplit: false,
           rollupOptions: {
-            input: fileURLToPath(new URL('./src/client/pet.ts', import.meta.url)),
+            input: {
+              pet: fileURLToPath(new URL('./src/client/pet.ts', import.meta.url)),
+              spotlight: fileURLToPath(new URL('./src/client/spotlight.ts', import.meta.url)),
+            },
             output: {
               format: 'es',
-              entryFileNames: 'pet.js',
+              entryFileNames: '[name].js',
               chunkFileNames: 'chunks/[name]-[hash].js',
               assetFileNames: (assetInfo) => {
                 const names = assetInfo.names

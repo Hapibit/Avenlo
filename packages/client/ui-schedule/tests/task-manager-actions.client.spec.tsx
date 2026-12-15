@@ -9,6 +9,7 @@ import type { ScheduleCatalogEntry, ScheduleId } from '@deepseek-ai/dsh-schedule
 import type { SessionListState } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { WorkspaceSnapshot } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import { TaskManagerPage, type TaskManagerPageProps } from '../src/client/TaskManagerPage.tsx'
+import { CreateTaskModal } from '../src/client/CreateTaskModal.tsx'
 import type { CatalogSnapshot } from '../src/client/catalog-source.ts'
 import { en, zh } from '../src/client/task-manager-locales.ts'
 
@@ -177,12 +178,13 @@ describe('TaskManagerPage visual create, pause/resume, and run-now', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: en['create.submit'] }))
 
     await waitFor(() => {
-      expect(h.onCreateTask).toHaveBeenCalledWith(expect.objectContaining({
-        title: 'Nightly lint',
-        prompt: 'Run pnpm lint',
-        workspaceId: WS_ID,
-        daily: expect.objectContaining({ time: '21:30:00' }) as unknown,
-      }))
+      expect(h.onCreateTask).toHaveBeenCalledTimes(1)
+    })
+    expect(h.onCreateTask.mock.calls[0]?.[0]).toMatchObject({
+      title: 'Nightly lint',
+      prompt: 'Run pnpm lint',
+      workspaceId: WS_ID,
+      daily: { time: '21:30:00' },
     })
     await waitFor(() => {
       expect(screen.queryByRole('dialog', { name: en['create.title'] })).toBeNull()
@@ -205,10 +207,11 @@ describe('TaskManagerPage visual create, pause/resume, and run-now', () => {
     fireEvent.change(within(dialog).getByLabelText(en['create.cron']), { target: { value: '15 8 * * 1-5' } })
     fireEvent.click(within(dialog).getByRole('button', { name: en['create.submit'] }))
     await waitFor(() => {
-      expect(h.onCreateTask).toHaveBeenCalledWith(expect.objectContaining({
-        title: 'Cron job',
-        cron: expect.objectContaining({ expression: '15 8 * * 1-5' }) as unknown,
-      }))
+      expect(h.onCreateTask).toHaveBeenCalledTimes(1)
+    })
+    expect(h.onCreateTask.mock.calls[0]?.[0]).toMatchObject({
+      title: 'Cron job',
+      cron: { expression: '15 8 * * 1-5' },
     })
   })
 
@@ -253,5 +256,106 @@ describe('TaskManagerPage visual create, pause/resume, and run-now', () => {
       expect(h.onRunNow).toHaveBeenCalledTimes(2)
     })
     expect(await within(detail).findByText(en['action.runNow.done'])).toBeTruthy()
+  })
+
+  it('preserves CreateTaskModal draft inputs when workspaces refresh while open and resets only on reopen', () => {
+    const tModal = makeTranslate(en)
+    const ws1: WorkspaceSnapshot['items'][number] = {
+      workspaceId: WS_ID,
+      path: '/repo/avenlo',
+      title: 'Avenlo Repo',
+      sessionIds: [SID],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    }
+    const ws2Id = 'ws-second' as WorkspaceId
+    const ws2: WorkspaceSnapshot['items'][number] = {
+      workspaceId: ws2Id,
+      path: '/repo/docs',
+      title: 'Docs Repo',
+      sessionIds: [],
+      createdAt: '2026-01-02T00:00:00.000Z',
+      updatedAt: '2026-01-02T00:00:00.000Z',
+    }
+    const onClose = vi.fn()
+    const onCreateTask = vi.fn<NonNullable<TaskManagerPageProps['onCreateTask']>>(async () => ({
+      ok: true,
+      value: { created: false, code: 'invalid_rule', message: 'Invalid cron rule' },
+    }))
+
+    const { rerender } = render(
+      <CreateTaskModal
+        open={false}
+        workspaces={[ws1, ws2]}
+        onClose={onClose}
+        onCreateTask={onCreateTask}
+        t={tModal}
+      />,
+    )
+
+    rerender(
+      <CreateTaskModal
+        open
+        workspaces={[ws1, ws2]}
+        onClose={onClose}
+        onCreateTask={onCreateTask}
+        t={tModal}
+      />,
+    )
+
+    const dialog = screen.getByRole('dialog', { name: en['create.title'] })
+    const titleInput = within(dialog).getByLabelText<HTMLInputElement>(en['create.name'])
+    const promptInput = within(dialog).getByLabelText<HTMLTextAreaElement>(en['create.prompt'])
+    const workspaceSelect = within(dialog).getByLabelText<HTMLSelectElement>(en['create.workspace'])
+
+    fireEvent.change(titleInput, { target: { value: 'Keep my draft title' } })
+    fireEvent.change(promptInput, { target: { value: 'Keep my draft prompt' } })
+    fireEvent.click(within(dialog).getByRole('button', { name: en['create.preset.cron'] }))
+    const cronInput = within(dialog).getByLabelText<HTMLInputElement>(en['create.cron'])
+    fireEvent.change(cronInput, { target: { value: '30 14 * * 1' } })
+    fireEvent.change(workspaceSelect, { target: { value: ws2Id } })
+
+    // Refresh workspaces with a brand-new array reference while modal remains open.
+    rerender(
+      <CreateTaskModal
+        open
+        workspaces={[{ ...ws1 }, { ...ws2 }]}
+        onClose={onClose}
+        onCreateTask={onCreateTask}
+        t={tModal}
+      />,
+    )
+
+    expect(within(dialog).getByLabelText<HTMLInputElement>(en['create.name']).value).toBe('Keep my draft title')
+    expect(within(dialog).getByLabelText<HTMLTextAreaElement>(en['create.prompt']).value).toBe('Keep my draft prompt')
+    expect(within(dialog).getByLabelText<HTMLInputElement>(en['create.cron']).value).toBe('30 14 * * 1')
+    expect(within(dialog).getByLabelText<HTMLSelectElement>(en['create.workspace']).value).toBe(ws2Id)
+
+    // Closing and reopening (open: false -> true) resets all draft fields cleanly.
+    rerender(
+      <CreateTaskModal
+        open={false}
+        workspaces={[{ ...ws1 }, { ...ws2 }]}
+        onClose={onClose}
+        onCreateTask={onCreateTask}
+        t={tModal}
+      />,
+    )
+    rerender(
+      <CreateTaskModal
+        open
+        workspaces={[{ ...ws1 }, { ...ws2 }]}
+        onClose={onClose}
+        onCreateTask={onCreateTask}
+        t={tModal}
+      />,
+    )
+
+    const reopened = screen.getByRole('dialog', { name: en['create.title'] })
+    expect(within(reopened).getByLabelText<HTMLInputElement>(en['create.name']).value).toBe('')
+    expect(within(reopened).getByLabelText<HTMLTextAreaElement>(en['create.prompt']).value).toBe('')
+    expect(within(reopened).getByLabelText<HTMLSelectElement>(en['create.workspace']).value).toBe(WS_ID)
+    fireEvent.click(within(reopened).getByRole('button', { name: en['create.preset.cron'] }))
+    expect(within(reopened).getByLabelText<HTMLInputElement>(en['create.cron']).value).toBe('0 9 * * 1-5')
   })
 })

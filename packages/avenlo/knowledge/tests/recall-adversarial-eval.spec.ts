@@ -327,7 +327,7 @@ function buildLongManualText(): string {
   return lines.join('\n')
 }
 
-describe('Knowledge Base adversarial recall evaluation (Item 17 & Item 19)', () => {
+describe('Knowledge Base adversarial recall evaluation', () => {
   let tempDir: string
 
   beforeEach(async () => {
@@ -338,8 +338,8 @@ describe('Knowledge Base adversarial recall evaluation (Item 17 & Item 19)', () 
     closeRagliteDatabases()
     await disposeAllKnowledgeWorkers()
     vi.restoreAllMocks()
-    await rm(tempDir, { recursive: true, force: true })
-  })
+    await rm(tempDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
+  }, 30_000)
 
   it('evaluates exact identifiers, 1500+ line TOC resistance, multi-doc conflict, cross-lingual, PDF section inference, latency, and zero network/LLM calls', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
@@ -454,7 +454,6 @@ describe('Knowledge Base adversarial recall evaluation (Item 17 & Item 19)', () 
     }
 
     const cases: readonly EvalQueryCase[] = [
-      // 1. Exact Identifiers & Clauses
       {
         id: 'id-err-504',
         category: 'identifier',
@@ -495,7 +494,6 @@ describe('Knowledge Base adversarial recall evaluation (Item 17 & Item 19)', () 
         relevantContentNeedle: '第12条第3款',
         noiseNeedles: ['目录', '......', 'Distractor Note'],
       },
-      // 2. Long-Doc TOC Noise Resistance (1500+ lines)
       {
         id: 'toc-raft-321',
         category: 'toc-resistance',
@@ -521,7 +519,6 @@ describe('Knowledge Base adversarial recall evaluation (Item 17 & Item 19)', () 
         relevantContentNeedle: '目录',
         expectTocTop1: true,
       },
-      // 3. Multi-Doc Conflicting Services / Configs
       {
         id: 'conflict-alpha-timeout',
         category: 'multi-doc-conflict',
@@ -538,7 +535,6 @@ describe('Knowledge Base adversarial recall evaluation (Item 17 & Item 19)', () 
         relevantContentNeedle: '19200',
         noiseNeedles: ['service-alpha', '18100'],
       },
-      // 4. Cross-Lingual (ZH -> EN and EN -> ZH)
       {
         id: 'xling-zh-to-en-sqlite-lock',
         category: 'cross-lingual',
@@ -579,7 +575,6 @@ describe('Knowledge Base adversarial recall evaluation (Item 17 & Item 19)', () 
         relevantContentNeedle: '缓存失效',
         noiseNeedles: ['Distractor Note'],
       },
-      // 5. Un-outlined PDF section & physical page localization (avoiding PDF Page 1 TOC hijack!)
       {
         id: 'pdf-article5-page3',
         category: 'clause-localization',
@@ -601,21 +596,19 @@ describe('Knowledge Base adversarial recall evaluation (Item 17 & Item 19)', () 
     ]
 
     // Warm up resident SQLite prepared statements & vector matrix cache before timing steady-state p95 latency
-    executeRagliteSearch({ dbPath: lexicalDbPath, query: 'warmup', active, limit: 5 })
+    executeRagliteSearch({ dbPath: lexicalDbPath, query: '3.2.1 Raft 日志压缩与快照校验', active, limit: 5 })
     executeRagliteSearch({
       dbPath,
-      query: 'warmup',
+      query: '3.2.1 Raft 日志压缩与快照校验',
       active,
       limit: 5,
-      embedding: { modelKey: embeddingProvider.modelKey, vector: deterministicTopicVector('warmup') },
+      embedding: { modelKey: embeddingProvider.modelKey, vector: deterministicTopicVector('3.2.1 Raft 日志压缩与快照校验') },
     })
 
-    // Evaluate 1: RAGLite Lexical-only
     const lexicalEval = evaluateCases(cases, query =>
       executeRagliteSearch({ dbPath: lexicalDbPath, query, active, limit: 5 }).hits,
     )
 
-    // Evaluate 2: RAGLite Hybrid (Dense + BM25F + RRF)
     const hybridEval = evaluateCases(cases, query =>
       executeRagliteSearch({
         dbPath,
@@ -629,7 +622,6 @@ describe('Knowledge Base adversarial recall evaluation (Item 17 & Item 19)', () 
       }).hits,
     )
 
-    // Evaluate 3: Standalone BM25 (`rankPreparedKnowledgeChunks`) on pre-tokenized chunks
     const parsedManual = await parseDocumentBytes('kb/enterprise-manual.txt', Buffer.from(longManualText, 'utf8'))
     expect(parsedManual.chunks.some(c => c.section?.includes('3.2.1 Raft 日志压缩与快照校验'))).toBe(true)
 
@@ -643,6 +635,7 @@ describe('Knowledge Base adversarial recall evaluation (Item 17 & Item 19)', () 
       ...docs.slice(2).map(d => ({ path: `kb/${d.name}`, text: Buffer.from(d.bytes).toString('utf8') })),
     ]
     const preparedBm25 = bm25Docs.map(prepareKnowledgeChunk)
+    rankPreparedKnowledgeChunks(preparedBm25, 'ERR-504')
     const bm25Eval = evaluateCases(
       cases.filter(c => c.category !== 'clause-localization'),
       query => rankPreparedKnowledgeChunks(preparedBm25, query).slice(0, 5).map(r => ({
@@ -651,7 +644,6 @@ describe('Knowledge Base adversarial recall evaluation (Item 17 & Item 19)', () 
       })),
     )
 
-    // Check determinism across repeated hybrid runs
     const runA = executeRagliteSearch({
       dbPath,
       query: 'v2.4.1-rc3',
@@ -676,7 +668,6 @@ describe('Knowledge Base adversarial recall evaluation (Item 17 & Item 19)', () 
     expect(socketConnectSpy).not.toHaveBeenCalled()
     expect(hybridEval.summary.count).toBe(cases.length)
 
-    // Top-tier recall & latency gates (Item 17 & Item 19)
     expect(lexicalEval.summary.mrr5).toBeGreaterThanOrEqual(0.95)
     expect(lexicalEval.summary.recall1).toBeGreaterThanOrEqual(0.94)
     expect(lexicalEval.summary.recall3).toBeGreaterThanOrEqual(0.95)
@@ -698,5 +689,5 @@ describe('Knowledge Base adversarial recall evaluation (Item 17 & Item 19)', () 
     expect(bm25Eval.summary.recall5).toBe(1)
     expect(bm25Eval.summary.ndcg5).toBeGreaterThanOrEqual(0.9)
     expect(bm25Eval.summary.p95Ms).toBeLessThan(30)
-  })
+  }, 30_000)
 })

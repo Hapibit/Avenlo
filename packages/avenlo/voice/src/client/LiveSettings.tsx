@@ -1233,37 +1233,82 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
     }
   }
 
+  const connectionSection = (
+    <LiveSettingsConnectionSection
+      t={props.t}
+      provider={provider}
+      apiKeyInputRef={apiKeyInputRef}
+      loading={initialLoading}
+      disabled={controlsDisabled}
+      keyState={keyState}
+      hasKey={aliyunHasKey}
+      {...(providerSettings?.keyHint === undefined ? {} : { keyHint: providerSettings.keyHint })}
+      region={region}
+      workspaceId={workspaceId}
+      baseUrl={baseUrl}
+      apiKey={apiKey}
+      openaiBaseUrl={openaiBaseUrl}
+      openaiAsrModel={openaiAsrModel}
+      openaiTtsModel={openaiTtsModel}
+      openaiTtsVoice={openaiTtsVoice}
+      openaiApiKey={openaiApiKey}
+      openaiHasKey={providerSettings?.openaiHasKey === true}
+      {...(providerSettings?.openaiKeyHint === undefined ? {} : { openaiKeyHint: providerSettings.openaiKeyHint })}
+      providerError={providerError}
+      providerNotice={providerNotice}
+      savingProvider={savingProvider}
+      testingOpenaiPreview={testingOpenaiPreview}
+      openaiPreviewBadge={openaiPreviewBadge}
+      scanningLocalVoice={scanningLocalVoice}
+      localVoiceCandidates={localVoiceCandidates}
+      localVoiceScanDone={localVoiceScanDone}
+      localVoiceScanError={localVoiceScanError}
+      onProviderChange={onProviderChange}
+      onRegionChange={onRegionChange}
+      onWorkspaceIdChange={onWorkspaceIdChange}
+      onBaseUrlChange={onBaseUrlChange}
+      onApiKeyChange={onApiKeyChange}
+      onOpenaiBaseUrlChange={onOpenaiBaseUrlChange}
+      onOpenaiAsrModelChange={onOpenaiAsrModelChange}
+      onOpenaiTtsModelChange={onOpenaiTtsModelChange}
+      onOpenaiTtsVoiceChange={onOpenaiTtsVoiceChange}
+      onOpenaiApiKeyChange={onOpenaiApiKeyChange}
+      onScanLocalVoice={() => { void onScanLocalVoice() }}
+      onApplyLocalVoiceCandidate={onApplyLocalVoiceCandidate}
+      onClearOpenaiApiKey={() => { void onClearOpenaiApiKey() }}
+      onTestOpenaiPreview={() => { void onTestOpenaiPreview() }}
+      onSaveProvider={() => { void onSaveProvider() }}
+    />
+  )
+
   return (
-    <div className={css.settingsPage}>
+    <div className={css.settingsPage} data-needs-key={provider === 'aliyun' && aliyunNeedsApiKey ? '' : undefined}>
       <header className={css.pageHeader}>
         <h2 className={css.pageTitle}>{props.t('settings.page.title')}</h2>
-        <div className={css.connectionReadiness} role="status">
-          {providerSettings !== undefined ? (
-            <>
+        {!needsApiKey && (
+          <div className={css.connectionReadiness} role="status">
+            {providerSettings !== undefined ? (
+              <>
+                <span
+                  className={css.badge}
+                  data-tone={(providerSettings.ready ?? providerSettings.hasKey) ? 'success' : 'warn'}
+                >
+                  {props.t((providerSettings.ready ?? providerSettings.hasKey)
+                    ? 'settings.connection.ready'
+                    : 'settings.connection.unready')}
+                </span>
+                {connectionMessage(providerSettings.errorCode)}
+              </>
+            ) : (
               <span
                 className={css.badge}
-                data-tone={(providerSettings.ready ?? providerSettings.hasKey) ? 'success' : 'warn'}
+                data-tone={loadError.length > 0 ? 'error' : 'neutral'}
               >
-                {props.t((providerSettings.ready ?? providerSettings.hasKey)
-                  ? 'settings.connection.ready'
-                  : 'settings.connection.unready')}
+                {props.t(loadError.length > 0 ? 'settings.connection.loadFailedBadge' : 'settings.connection.loading')}
               </span>
-              {connectionMessage(providerSettings.errorCode)}
-              {needsApiKey && (
-                <button type="button" className={css.quickConnectBtn} onClick={focusApiKeyInput}>
-                  {props.t('settings.connection.goConfigure')}
-                </button>
-              )}
-            </>
-          ) : (
-            <span
-              className={css.badge}
-              data-tone={loadError.length > 0 ? 'error' : 'neutral'}
-            >
-              {props.t(loadError.length > 0 ? 'settings.connection.loadFailedBadge' : 'settings.connection.loading')}
-            </span>
-          )}
-        </div>
+            )}
+          </div>
+        )}
       </header>
 
       {providerSettings === undefined && loadError.length > 0 ? (
@@ -1280,6 +1325,8 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
           {providerSettings?.migrationWarning !== undefined && providerSettings.migrationWarning.length > 0 && (
             <div className={css.connectionNotice} role="status">{providerSettings.migrationWarning}</div>
           )}
+
+          {connectionSection}
 
           {provider !== 'openai-compatible' && (
             <>
@@ -1329,6 +1376,7 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
               />
 
               <LiveOmniVoiceSection
+                needsApiKey={aliyunNeedsApiKey}
                 t={props.t}
                 loading={initialLoading}
                 transportMode={transportMode}
@@ -1367,52 +1415,6 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
               />
             </>
           )}
-
-          <LiveSettingsConnectionSection
-            t={props.t}
-            provider={provider}
-            apiKeyInputRef={apiKeyInputRef}
-            loading={initialLoading}
-            disabled={controlsDisabled}
-            keyState={keyState}
-            hasKey={aliyunHasKey}
-            {...(providerSettings?.keyHint === undefined ? {} : { keyHint: providerSettings.keyHint })}
-            region={region}
-            workspaceId={workspaceId}
-            baseUrl={baseUrl}
-            apiKey={apiKey}
-            openaiBaseUrl={openaiBaseUrl}
-            openaiAsrModel={openaiAsrModel}
-            openaiTtsModel={openaiTtsModel}
-            openaiTtsVoice={openaiTtsVoice}
-            openaiApiKey={openaiApiKey}
-            openaiHasKey={providerSettings?.openaiHasKey === true}
-            {...(providerSettings?.openaiKeyHint === undefined ? {} : { openaiKeyHint: providerSettings.openaiKeyHint })}
-            providerError={providerError}
-            providerNotice={providerNotice}
-            savingProvider={savingProvider}
-            testingOpenaiPreview={testingOpenaiPreview}
-            openaiPreviewBadge={openaiPreviewBadge}
-            scanningLocalVoice={scanningLocalVoice}
-            localVoiceCandidates={localVoiceCandidates}
-            localVoiceScanDone={localVoiceScanDone}
-            localVoiceScanError={localVoiceScanError}
-            onProviderChange={onProviderChange}
-            onRegionChange={onRegionChange}
-            onWorkspaceIdChange={onWorkspaceIdChange}
-            onBaseUrlChange={onBaseUrlChange}
-            onApiKeyChange={onApiKeyChange}
-            onOpenaiBaseUrlChange={onOpenaiBaseUrlChange}
-            onOpenaiAsrModelChange={onOpenaiAsrModelChange}
-            onOpenaiTtsModelChange={onOpenaiTtsModelChange}
-            onOpenaiTtsVoiceChange={onOpenaiTtsVoiceChange}
-            onOpenaiApiKeyChange={onOpenaiApiKeyChange}
-            onScanLocalVoice={() => { void onScanLocalVoice() }}
-            onApplyLocalVoiceCandidate={onApplyLocalVoiceCandidate}
-            onClearOpenaiApiKey={() => { void onClearOpenaiApiKey() }}
-            onTestOpenaiPreview={() => { void onTestOpenaiPreview() }}
-            onSaveProvider={() => { void onSaveProvider() }}
-          />
 
           <LiveMicrophoneTester t={props.t} />
         </>

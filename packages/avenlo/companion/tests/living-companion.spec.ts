@@ -11,6 +11,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import type { PeerId, Principal, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import { TestSessionQueryEngine } from '../../../session-query/session-query/tests/test-service.ts'
 import * as companion from '../src/index.ts'
+import { HomeBodyStore } from '../src/body-store.ts'
 import { bucketTutoringMinutes, renderTutoringAffectContext } from '../src/context.ts'
 import { CompanionStore, LEARNING_HIGHLIGHTS_DEBOUNCE_MS, RECENT_PET_MOMENT_TTL_MS } from '../src/store.ts'
 
@@ -1090,5 +1091,25 @@ describe('avenlo-companion living companion extensions', () => {
 
     expect(runtimeContextText(adapter.requests[0]!)).toContain('<companion_expression>')
     expect(runtimeContextText(adapter.requests[1]!)).not.toContain('<companion_expression>')
+  })
+
+  it('increments lifeRevision on recordPetInteraction and restores bodyRollback if recordInteractionCount fails', async () => {
+    const dir = await makeTempDir()
+    const store = await CompanionStore.open(join(dir, 'persona.json'))
+    const sig = new AbortController().signal
+    const sessionId = SessionId('pet-rollback-root')
+    await store.attachSession(sessionId)
+
+    const revBefore = store.contextRevisions(sessionId)
+    expect(await store.recordPetInteraction(sessionId, 'soothe', () => true, sig)).toBe(true)
+    const revAfterSuccess = store.contextRevisions(sessionId)
+    expect(revAfterSuccess.life).toBe(revBefore.life + 1)
+    expect(revAfterSuccess.mood).toBeGreaterThan(revBefore.mood)
+
+    const restoreSpy = vi.spyOn(HomeBodyStore.prototype, 'restoreRollbackState')
+    vi.spyOn(HomeBodyStore.prototype, 'recordInteractionCount').mockRejectedValueOnce(new Error('disk error'))
+    await expect(store.recordPetInteraction(sessionId, 'tail-slap', () => true, sig)).rejects.toThrow('disk error')
+    expect(restoreSpy).toHaveBeenCalledTimes(1)
+    expect(store.contextRevisions(sessionId).life).toBe(revAfterSuccess.life)
   })
 })

@@ -14,9 +14,42 @@ import type {
   PetWorkSessionItem,
 } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import type { PetDropMode } from './pet-drop-files.ts'
+import type { PetCoDrivePhase } from './pet-behavior-brain.ts'
 import type { Behavior, Motion } from './pet-motion-runner.ts'
 import type { ScorePopupMount } from './pet-motion/index.ts'
 import type { PetTodoPanel } from './pet-todo.ts'
+
+/** R2 高风险操作确认卡片载荷（仅驻留内存，不落盘）。 */
+export interface PetR2ConfirmPayload {
+  readonly token: string
+  readonly eventId?: string
+  readonly sessionId: string
+  readonly actionSummary: string
+  readonly targetLabel: string
+  readonly detail?: string
+  readonly previewDataUrl?: string
+  readonly approveOnceLabel?: string
+  readonly approveSessionLabel?: string
+  readonly denyLabel?: string
+}
+
+/** 主进程经 `PET_IPC.message` 推送的协同操作与 R2 确认消息。 */
+export type DesktopPetHudMessage =
+  | {
+    readonly type: 'co-drive'
+    readonly generation: number
+    readonly active: boolean
+    readonly phase: PetCoDrivePhase
+    readonly nx?: number
+    readonly ny?: number
+    readonly label?: string
+    readonly reason?: string
+  }
+  | {
+    readonly type: 'r2-confirm'
+    readonly generation: number
+    readonly payload: PetR2ConfirmPayload | null
+  }
 
 /** 文档内的媒体超时与可替换播放器；不改变 Host 或原生桥接口。 */
 export interface PetDocumentOptions {
@@ -225,6 +258,8 @@ export interface PetDocumentState {
   edgePeekWindowX: number | undefined
   taskGuard: { activeTaskId: string | undefined; priority: 'foreground' | 'background' | undefined }
   windowSupervisorEnabled: boolean
+  coDrivePhase: PetCoDrivePhase | undefined
+  activeR2Token: string | undefined
 }
 
 /** 简单形象默认的空闲动作驻留时间（毫秒）。 */
@@ -357,6 +392,8 @@ export function createInitialPetDocumentState(): PetDocumentState {
     edgePeekWindowX: undefined,
     taskGuard: { activeTaskId: undefined, priority: undefined },
     windowSupervisorEnabled: false,
+    coDrivePhase: undefined,
+    activeR2Token: undefined,
   }
 }
 

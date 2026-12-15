@@ -1,6 +1,6 @@
 {
   "name": "@deepseek-ai/dsh-avenlo-observation",
-  "description": "Avenlo computer observation plugin with split observe/control consent, L0 ambient pulse, UI Automation snapshots, persistent Win32 PowerShell host, and settings/revocation Remote",
+  "description": "Avenlo computer observation plugin with split observe/control consent, L0 ambient pulse, UI Automation snapshots, @trycua/cua-driver integration, and settings/revocation Remote",
   "version": "0.2.1-rc.5",
   "type": "module",
   "main": "lib/index.js",
@@ -36,6 +36,10 @@
   "dependencies": {
     "@deepseek-ai/schemastery": "workspace:~",
     "zod": "4.4.3"
+  },
+  "optionalDependencies": {
+    "@trycua/cua-driver": "0.28.0",
+    "koffi": "3.1.1"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "workspace:~",

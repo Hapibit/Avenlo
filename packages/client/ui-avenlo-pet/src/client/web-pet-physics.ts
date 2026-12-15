@@ -7,62 +7,38 @@ import type { PetMovement, PetPhysics } from '@deepseek-ai/dsh-avenlo-pet/types'
 
 /** 指针移动超过该阈值（px）后进入拖拽态。 */
 export const DRAG_THRESHOLD = 5
-/** 拖拽结束后短暂抑制点击触发的时长（ms）。 */
-export const JUST_DRAGGED_MS = 100
 /** 双击第二下按住进入弹弓模式的最大按下间隔（ms）。 */
 export const SLINGSHOT_DOUBLE_MS = 300
-/** 拖拽弹簧刚度（与原版 dsh-pet `SPRING_K` 一致）。 */
-export const SPRING_K = 200
-/** 拖拽弹簧阻尼（与原版 dsh-pet `SPRING_C` 一致，过阻尼不回弹抖动）。 */
-export const SPRING_C = 30
-/** 走位距离换算基准宽度（px）。 */
-export const PET_REF_WIDTH = 462
-/** 拖拽轨迹采样保留窗口（ms）。 */
-export const TRAIL_KEEP_MS = 200
-/** 释放初速估算采样窗口（ms）。 */
-export const RELEASE_WINDOW_MS = 150
-/** 松手前停顿超过该时长即温柔放下（ms）。 */
-export const RELEASE_STALE_MS = 150
-/** 有效采样窗口下限（ms）。 */
-export const MIN_SPAN_MS = 20
-/** 分段采样最小间隔（ms），避免高回报率鼠标抖动。 */
-export const SEG_MIN_DT_MS = 8
+const SPRING_K = 200
+const SPRING_C = 30
+const PET_REF_WIDTH = 462
+const TRAIL_KEEP_MS = 200
+const RELEASE_WINDOW_MS = 150
+const RELEASE_STALE_MS = 150
+const MIN_SPAN_MS = 20
+const SEG_MIN_DT_MS = 8
 /** 低于此速度视为温柔放下而非抛掷（px/s）。 */
 export const DEAD_ZONE_SPEED = 320
-/** 甩出速度软上限（px/s）。 */
-export const MAX_THROW_SPEED = 3600
-/** 峰值速度混合权重。 */
-export const PEAK_WEIGHT = 0.5
-/** 末段加速度参考值（px/s²）。 */
-export const ACCEL_REF = 8000
-/** 末段加速度最大增益比例。 */
-export const ACCEL_GAIN_MAX = 0.6
+const MAX_THROW_SPEED = 3600
+const PEAK_WEIGHT = 0.5
+const ACCEL_REF = 8000
+const ACCEL_GAIN_MAX = 0.6
 /** 单帧积分最大 dt（s）。 */
 export const MAX_STEP_DT = 0.05
 /** 碰边默认挤压比例。 */
 export const SQ_SQUASH = 0.55
 /** 挤压回弹动画时长（ms）。 */
 export const SQ_DURATION_MS = 220
-/** 轻落冲击速度下限（px/s）。 */
-export const SQ_SOFT_SPEED = 300
-/** 重砸冲击速度上限（px/s）。 */
-export const SQ_HARD_SPEED = 1500
-/** 最大挤压幅度。 */
-export const SQ_MAX_SQUASH = 0.55
-/** 1 倍力度锚点初速（px/s）。 */
-export const THROW_SPEED_ANCHOR = 1200
-/** 弹弓 1 倍力度参考拉距（相对宠物宽度）。 */
-export const SLINGSHOT_REF_RATIO = 0.6
-/** 积分单子步最大允许位移（px）。 */
-export const SUBSTEP_PX = 8
-/** 单帧最大子步数。 */
-export const SUBSTEP_MAX = 64
-/** 法向速度低于该值则贴边静止（px/s）。 */
-export const REST_NORMAL = 40
-/** 切向速度低于该值则认为已静止（px/s）。 */
-export const REST_TANGENT = 15
-/** 判静止法向容差（px/s）。 */
-export const REST_NORMAL_EPS = 1
+const SQ_SOFT_SPEED = 300
+const SQ_HARD_SPEED = 1500
+const SQ_MAX_SQUASH = 0.55
+const THROW_SPEED_ANCHOR = 1200
+const SLINGSHOT_REF_RATIO = 0.6
+const SUBSTEP_PX = 8
+const SUBSTEP_MAX = 64
+const REST_NORMAL = 40
+const REST_TANGENT = 15
+const REST_NORMAL_EPS = 1
 /** 空中接住飞行宠物触发计分的最低速率（px/s）。 */
 export const SCORE_MIN_SPEED = 400
 const SCORE_SPEED_PER_POINT = 100
@@ -136,7 +112,11 @@ const CONTACT_NORMALS: Readonly<Record<WebContactEdge, { readonly nx: number; re
   floor: { nx: 0, ny: -1 },
 }
 
-/** 将 `PetPhysics` 映射为抛掷物理参数。 */
+/**
+ * 将 `PetPhysics` 映射为抛掷物理参数。
+ * @param physics - 宠物配置中的原始物理参数。
+ * @returns 归一化且带边界兜底的抛掷物理参数。
+ */
 export function toWebPhysicsParams(physics: PetPhysics = DEFAULT_WEB_PHYSICS): WebPhysicsParams {
   return {
     gravity: Number.isFinite(physics.gravity) && physics.gravity >= 0 ? physics.gravity : DEFAULT_WEB_PHYSICS.gravity,
@@ -150,6 +130,12 @@ export function toWebPhysicsParams(physics: PetPhysics = DEFAULT_WEB_PHYSICS): W
 /**
  * 过阻尼弹簧单轴速度步进（移植自原版 `dsh-pet/src/shared/physics/spring.ts`）：
  * 调用方随后 `x += v * dt`，形成丝滑有分量的跟手拖曳手感。
+ * @param velocity - 当前轴向速度（px/s）。
+ * @param current - 当前轴向坐标（px）。
+ * @param target - 目标轴向坐标（px）。
+ * @param dt - 帧时间步长（s）。
+ * @param power - 力度倍率（默认 1）。
+ * @returns 更新后的轴向速度（px/s）。
  */
 export function springStep(
   velocity: number,
@@ -162,13 +148,17 @@ export function springStep(
   return velocity + ((target - current) * SPRING_K - velocity * SPRING_C) * safePower * dt
 }
 
-/** 软钳速：单调递增且渐近不超过 `MAX_THROW_SPEED`。 */
-export function softClampSpeed(speed: number): number {
+function softClampSpeed(speed: number): number {
   if (speed <= 0) return 0
   return MAX_THROW_SPEED * (1 - Math.exp(-speed / MAX_THROW_SPEED))
 }
 
-/** 剔除保留窗口外的旧拖拽轨迹采样。 */
+/**
+ * 剔除保留窗口外的旧拖拽轨迹采样。
+ * @param trail - 按时间升序排列的指针轨迹采样数组。
+ * @param now - 当前时间戳（ms）。
+ * @returns 保留时间窗内的轨迹采样数组。
+ */
 export function trimDragTrail(trail: readonly WebDragSample[], now: number): WebDragSample[] {
   const cutoff = now - TRAIL_KEEP_MS
   let index = 0
@@ -179,19 +169,35 @@ export function trimDragTrail(trail: readonly WebDragSample[], now: number): Web
   return index === 0 ? [...trail] : trail.slice(index)
 }
 
-/** 弹弓拉距换算力度倍率。 */
+/**
+ * 弹弓拉距换算力度倍率。
+ * @param dist - 指针拉离锚点的距离（px）。
+ * @param size - 宠物舞台宽度（px）。
+ * @returns 相对标准拉距的力度倍率。
+ */
 export function slingshotPower(dist: number, size: number): number {
   const ref = size > 0 ? size * SLINGSHOT_REF_RATIO : 0
   if (!(ref > 0) || !(dist > 0) || !Number.isFinite(dist)) return 0
   return dist / ref
 }
 
-/** 弹弓拉向量（起点→松手点）换算反向发射角（度）。 */
+/**
+ * 弹弓拉向量（起点→松手点）换算反向发射角（度）。
+ * @param pullX - 拉动水平分量（px）。
+ * @param pullY - 拉动垂直分量（px）。
+ * @returns 反向弹射发射角（度）。
+ */
 export function pullAngle(pullX: number, pullY: number): number {
   return (Math.atan2(pullY, -pullX) * 180) / Math.PI
 }
 
-/** 弹弓发射初速（px/s）。 */
+/**
+ * 弹弓发射初速（px/s）。
+ * @param angleDeg - 发射角（度）。
+ * @param power - 弹弓拉距倍率。
+ * @param throwPower - 用户配置的抛掷力度倍率。
+ * @returns 初速度二维向量（px/s）。
+ */
 export function slingshotVelocity(angleDeg: number, power: number, throwPower = 1): { vx: number; vy: number } {
   const speed = THROW_SPEED_ANCHOR * Math.max(0, power) * Math.max(0, throwPower)
   if (speed === 0) return { vx: 0, vy: 0 }
@@ -199,7 +205,13 @@ export function slingshotVelocity(angleDeg: number, power: number, throwPower = 
   return { vx: Math.cos(rad) * speed, vy: -Math.sin(rad) * speed }
 }
 
-/** 由拖拽轨迹估算松手抛掷初速；低于死区或停顿过久返回 `null`（温柔放下）。 */
+/**
+ * 由拖拽轨迹估算松手抛掷初速；低于死区或停顿过久返回 `null`（温柔放下）。
+ * @param trail - 指针拖拽轨迹采样列表。
+ * @param now - 松手时刻时间戳（ms）。
+ * @param physics - 归一化后的抛掷物理参数。
+ * @returns 初速度向量（px/s），或低于死区时返回 `null`。
+ */
 export function estimateReleaseVelocity(
   trail: readonly WebDragSample[],
   now: number,
@@ -280,14 +292,27 @@ function isRestingOnContacts(
   })
 }
 
-/** 按单步最大位移拆分子步数，防高速穿墙。 */
+/**
+ * 按单步最大位移拆分子步数，防高速穿墙。
+ * @param vx - 当前水平速度（px/s）。
+ * @param vy - 当前垂直速度（px/s）。
+ * @param dt - 帧时间步长（s）。
+ * @returns 拆分后的子步数量。
+ */
 export function throwSubsteps(vx: number, vy: number, dt: number): number {
   const disp = Math.hypot(vx, vy) * Math.min(Math.max(dt, 0), MAX_STEP_DT)
   if (!(disp > SUBSTEP_PX)) return 1
   return Math.min(SUBSTEP_MAX, Math.ceil(disp / SUBSTEP_PX))
 }
 
-/** 视口单步重力与四边碰撞反弹积分。 */
+/**
+ * 视口单步重力与四边碰撞反弹积分。
+ * @param state - 当前位置与速度状态。
+ * @param dtRaw - 原始帧时间步长（s）。
+ * @param bounds - 允许活动的视口包围盒范围。
+ * @param physics - 归一化物理参数。
+ * @returns 本步推进后的位置、速度、碰撞面与静止判定。
+ */
 export function throwStep(
   state: WebThrowState,
   dtRaw: number,
@@ -341,13 +366,22 @@ export function throwStep(
   return { x, y, vx, vy, bounced, atRest: isRestingOnContacts(contacts, { vx, vy }), hit, contacts }
 }
 
-/** 撞击速度映射为挤压幅度（落在 `[SQ_MAX_SQUASH, 0.8]`）。 */
+/**
+ * 撞击速度映射为挤压幅度（落在 `[SQ_MAX_SQUASH, 0.8]`）。
+ * @param impactSpeed - 法向撞击速度（px/s）。
+ * @returns 目标挤压比例。
+ */
 export function landingSquash(impactSpeed: number): number {
   const t = Math.min(Math.max((Math.abs(impactSpeed) - SQ_SOFT_SPEED) / (SQ_HARD_SPEED - SQ_SOFT_SPEED), 0), 1)
   return Math.min(0.8, 1 - t * (1 - SQ_MAX_SQUASH))
 }
 
-/** Q 弹挤压回弹曲线（`u ∈ [0, 1]`）。 */
+/**
+ * Q 弹挤压回弹曲线（`u ∈ [0, 1]`）。
+ * @param u - 归一化动画进度 `[0, 1]`。
+ * @param squash - 最深挤压缩放比例。
+ * @returns 当前进度对应的轴向缩放系数。
+ */
 export function squashScale(u: number, squash: number = SQ_SQUASH): number {
   if (u < 0.45) {
     const p = u / 0.45
@@ -360,13 +394,28 @@ export function squashScale(u: number, squash: number = SQ_SQUASH): number {
   return Math.min(1.12, squash + (1 - squash) * Math.max(f, 0))
 }
 
-/** 空中接住飞行宠物时的得分换算（速度越快、体型越小分越高，至少 1 分）。 */
+/**
+ * 空中接住飞行宠物时的得分换算（速度越快、体型越小分越高，至少 1 分）。
+ * @param speed - 接住瞬间宠物的飞行速率（px/s）。
+ * @param size - 宠物舞台宽度（px）。
+ * @returns 此次接住获得的得分。
+ */
 export function clickScore(speed: number, size: number): number {
   if (speed <= 0 || size <= 0) return 0
   return Math.max(1, Math.round((speed / SCORE_SPEED_PER_POINT) * (PET_REF_WIDTH / size)))
 }
 
-/** 计算网页视口内的抛掷碰撞活动边界（自动抵消根容器内气泡/底栏偏移，确保宠物躯体紧贴四边反弹）。 */
+/**
+ * 计算网页视口内的抛掷碰撞活动边界（自动抵消根容器内气泡/底栏偏移，确保宠物躯体紧贴四边反弹）。
+ * @param stageWidth - 宠物舞台宽度（px）。
+ * @param stageHeight - 宠物舞台高度（px）。
+ * @param viewportWidth - 浏览器视口宽度（px）。
+ * @param viewportHeight - 浏览器视口高度（px）。
+ * @param compactMobile - 是否处于紧凑移动端视口。
+ * @param stageOffsetLeft - 舞台相对根容器的左边距偏移（px）。
+ * @param stageOffsetTop - 舞台相对根容器的上边距偏移（px）。
+ * @returns 视口抛掷包围盒范围。
+ */
 export function computeWebThrowBounds(
   stageWidth: number,
   stageHeight: number,
@@ -386,7 +435,11 @@ export function computeWebThrowBounds(
   return { minX, minY, maxX, maxY }
 }
 
-/** 规划网页端桌宠一次水平走位的目标坐标；若面向边已贴墙则自动折返。 */
+/**
+ * 规划网页端桌宠一次水平走位的目标坐标；若面向边已贴墙则自动折返。
+ * @param input - 当前位置、朝向、舞台/视口尺寸及走位配置。
+ * @returns 走位目标坐标与方向；空间不足时返回 `null`。
+ */
 export function planWebWalkTarget(input: {
   readonly currentX: number
   readonly facing: 'left' | 'right'

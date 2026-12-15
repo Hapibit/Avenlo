@@ -333,6 +333,8 @@ function isSafeRecoveryText(value: string): boolean {
  * - 仅接收含 `recoveredFromTools` 且可蒸馏为 `failure_recovery` 技能卡的核验候选；
  * - 校验凭据、拒绝保存指令、UTF-8 长度及同范围草稿/活跃记录去重；
  * - 绝不直接写入活跃记忆，始终以 `T2_CONSOLIDATED` + `draftReason: 'tool-derived'` 暂存。
+ * @param params - 工具恢复候选、当前视图以及已有草稿和活跃记录列表。
+ * @returns 通过校验与去重后的草稿提案；无需暂存或被拦截时返回 `undefined`。
  */
 export function buildAutonomousRecoveryProposal(params: {
   readonly candidate: ExperienceCandidate

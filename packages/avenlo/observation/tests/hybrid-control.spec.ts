@@ -1,5 +1,3 @@
-import { EventEmitter } from 'node:events'
-import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
@@ -7,7 +5,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
 import PluginState from '@deepseek-ai/dsh-plugin-state'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import type { ToolDefinition, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import UserQuestions from '@deepseek-ai/dsh-user-questions'
@@ -184,62 +182,68 @@ describe('Phase 2B: UIA AutomationId/Pattern semantic invoke, postActionDiff, an
       expect(pwdField?.patterns).toEqual(['Value'])
     })
 
-    it('includes automationId, patterns, invoke_element, and focus_probe handlers in the Win32 bootstrap script', () => {
-      const script = observation.buildPersistentPowerShellBootstrapScript()
-      expect(script).toContain('cur.AutomationId')
-      expect(script).toContain('InvokePattern.Pattern')
-      expect(script).toContain('TogglePattern.Pattern')
-      expect(script).toContain('SelectionItemPattern.Pattern')
-      expect(script).toContain('ExpandCollapsePattern.Pattern')
-      expect(script).toContain('$kind -eq "invoke_element"')
-      expect(script).toContain('$op -eq "focus_probe"')
-      expect(script).toContain('if ($curInfo.IsPassword) { continue }')
+    it('enforces ALLOWED_UIA_PATTERNS whitelist and scrubs focus probe secrets', () => {
+      expect(observation.ALLOWED_UIA_PATTERNS).toEqual([
+        'Invoke',
+        'Toggle',
+        'SelectionItem',
+        'ExpandCollapse',
+        'Value',
+      ])
+      const probe = observation.parseFocusProbeJson(
+        JSON.stringify({
+          ok: true,
+          activeWindow: 'Settings Bearer sk-live-secret-1234567890',
+          focusedElement: 'edit:Token api_key=my-secret-key',
+        }),
+      )
+      expect(probe).toEqual({
+        activeWindow: 'Settings [REDACTED]',
+        focusedElement: 'edit:Token [REDACTED]',
+      })
+      expect(observation.parseFocusProbeJson(JSON.stringify({ ok: false }))).toBeNull()
     })
 
-    it('rejects non-primary screen targets for control and scrubs secret tokens from Win32 invoke_element receipts', async () => {
-      const receivedCommands: Array<Record<string, unknown>> = []
-      const stdin = new PassThrough()
-      const stdout = new PassThrough()
-      stdin.setEncoding('utf8')
-      let buffer = ''
-      stdin.on('data', (chunk: string) => {
-        buffer += chunk
-        const lines = buffer.split('\n')
-        buffer = lines.pop() ?? ''
-        for (const raw of lines) {
-          const trimmed = raw.trim()
-          if (trimmed.length === 0) continue
-          const parsed = JSON.parse(trimmed) as Record<string, unknown>
-          receivedCommands.push(parsed)
-          stdout.write(`${JSON.stringify({
-            id: parsed.id,
-            ok: true,
-            receipt: {
-              performed: 'invoke_element',
-              pattern: 'invoke',
-              role: 'button',
-              name: 'Submit Bearer sk-live-secret-1234567890abcdef',
-              automationId: 'api_key=super-secret-value',
-            },
-          })}\n`)
-        }
-      })
-
-      const fakeChild = Object.assign(new EventEmitter(), {
-        stdin,
-        stdout,
-        kill: () => true,
-      })
-      const persistentHost = new observation.PersistentPowerShellHost({
-        spawnProcess: () => fakeChild,
-      })
+    it('rejects non-primary screen targets for control and dispatches invoke_element via CuaDriver loader seam', async () => {
+      const receivedToolCalls: Array<{ readonly name: string; readonly args: string }> = []
       const backend = observation.createLocalObservationBackend({
         platform: 'win32',
         enableControl: true,
-        persistentHost,
+        loadCuaDriver: async () => ({
+          CuaDriver: {
+            create: () => ({
+              isAvailable: () => true,
+              metadata: async () => ({ driverVersion: '0.28.0', contractVersion: '1' }),
+              listToolsJson: async () => '{"tools":[]}',
+              listWindows: async () => ({ windows: [] }),
+              getWindowState: async () => ({ pid: 0, windowId: 0n, images: [] }),
+              click: async () => ({ effect: 0, route: 0 }),
+              drag: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+              typeText: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+              pressKey: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+              hotkey: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+              scroll: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+              moveCursor: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+              callTool: async (name, args) => {
+                receivedToolCalls.push({ name, args })
+                return { text: 'ok', rawJson: '{}', isError: false }
+              },
+              shutdown: async () => {},
+            }),
+          },
+          ActionTarget: {
+            Window: class { constructor(readonly inner: { readonly pid: number; readonly windowId: bigint }) {} },
+            Desktop: class { constructor(readonly inner: { readonly displayId: string }) {} },
+          },
+          ClickPosition: {
+            Element: class { constructor(readonly inner: { readonly elementToken: string }) {} },
+            Coordinates: class { constructor(readonly inner: { readonly x: number; readonly y: number }) {} },
+          },
+          InputDeliveryMode: { Background: 0, Foreground: 1 },
+        }),
       })
       try {
-        expect(backend.performAction).toBeDefined()
+        expect(typeof backend.performAction).toBe('function')
         await expect(backend.performAction?.(
           { kind: 'invoke_element', target: 'screen:2', automationId: 'btnSave' },
           new AbortController().signal,
@@ -248,17 +252,18 @@ describe('Phase 2B: UIA AutomationId/Pattern semantic invoke, postActionDiff, an
           { kind: 'invoke_element', target: 'screen:all', automationId: 'btnSave' },
           new AbortController().signal,
         )).rejects.toThrow(/仅支持只读观察/)
-        expect(receivedCommands).toHaveLength(0)
+        expect(receivedToolCalls).toHaveLength(0)
 
         const receipt = await backend.performAction?.(
           { kind: 'invoke_element', target: 'screen', automationId: 'btnSave' },
           new AbortController().signal,
         )
-        expect(receivedCommands).toHaveLength(1)
-        expect(receipt?.name).toBe('Submit [REDACTED]')
-        expect(receipt?.automationId).toBe('[REDACTED]')
+        expect(receivedToolCalls).toHaveLength(1)
+        expect(receivedToolCalls[0]?.name).toBe('invoke_element')
+        expect(JSON.parse(receivedToolCalls[0]!.args)).toMatchObject({ automationId: 'btnSave' })
+        expect(receipt?.performed).toBe('invoke_element')
       } finally {
-        persistentHost.dispose()
+        backend.dispose?.()
       }
     })
   })
@@ -349,11 +354,11 @@ describe('Phase 2B: UIA AutomationId/Pattern semantic invoke, postActionDiff, an
       // 3. Revocation mid-prompt (turn/end aborted) MUST block invoke_element even if user clicks allow!
       h.setSelectAnswer(async () => {
         h.ctx.emit('session/event', h.agent.session, {
-          seq: 99,
+          seq: SessionSeq(99),
           type: 'turn/end',
-          timestamp: Date.now(),
-          data: { turn: 1, reason: { kind: 'aborted' } },
-        } as never)
+          time: Date.now(),
+          data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'legacy' } } },
+        })
         return observation.CONTROL_ALLOW_ONCE_LABEL
       })
       const revokedRes = await h.execTool('avenlo_observe_act', {
@@ -542,7 +547,7 @@ describe('Phase 2B: UIA AutomationId/Pattern semantic invoke, postActionDiff, an
   })
 
   describe('optional ctx.avenloToolDeferral integration', () => {
-    it('registers all 4 observation tools as deferred with expected Chinese/English keywords when ctx.avenloToolDeferral is mounted', async () => {
+    it('registers all 9 observation tools as deferred with expected Chinese/English keywords when ctx.avenloToolDeferral is mounted', async () => {
       const deferredCalls: Array<{
         readonly agent: Agent
         readonly definition: ToolDefinition
@@ -571,6 +576,11 @@ describe('Phase 2B: UIA AutomationId/Pattern semantic invoke, postActionDiff, an
         'avenlo_observe_screen',
         'avenlo_observe_clear',
         'avenlo_observe_act',
+        'avenlo_browser_act',
+        'avenlo_observe_list_skills',
+        'avenlo_observe_save_skill',
+        'avenlo_observe_replay_skill',
+        'avenlo_observe_l1',
       ])
       for (const entry of deferredCalls) {
         expect(entry.agent).toBe(h.agent)

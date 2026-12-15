@@ -122,8 +122,8 @@
 .callAction {
   display: inline-grid;
   place-items: center;
-  min-width: 28px;
-  height: 28px;
+  min-width: 32px;
+  height: 32px;
   padding: 0 5px;
   border: 0;
   border-radius: 999px;
@@ -178,8 +178,8 @@
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
-  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-border-l2) 70%, transparent);
-  background: color-mix(in srgb, var(--dsw-alias-label-secondary) 8%, transparent);
+  border: 0;
+  background: transparent;
   color: var(--dsw-alias-label-secondary);
   cursor: default;
 }

@@ -96,6 +96,7 @@ export function LifestylePanels({
     </div>
     <div className={css.paneWrap} hidden={tab !== 'schedule'}>
       <SchedulePane
+        active={active && tab === 'schedule'}
         readDayPlan={readDayPlan}
         life={life}
         t={t}

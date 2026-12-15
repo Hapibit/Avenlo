@@ -17,21 +17,25 @@ import type {
 } from './contract/conversation.ts'
 import { en } from './locales.ts'
 
-/** View target and Definition kind for the per-Session context aggregate card. */
+/** View target for the per-Session context aggregate card. */
 export const SESSION_AGGREGATE_TARGET = 'session-aggregate'
-export const SESSION_AGGREGATE_KIND = 'session-aggregate'
+const SESSION_AGGREGATE_KIND = 'session-aggregate'
 
-/** CustomEvent names bridging the aggregate card with existing feature plugins. */
+/** CustomEvent name dispatched to open the memory workbench for an aggregate entry. */
 export const AVENLO_OPEN_MEMORY_ENTRY_EVENT = 'avenlo:open-memory-entry'
+/** CustomEvent name dispatched to open the knowledge workbench for an aggregate entry. */
 export const AVENLO_OPEN_KNOWLEDGE_ENTRY_EVENT = 'avenlo:open-knowledge-entry'
+/** CustomEvent name publishing live workspace knowledge file counts per Session. */
 export const AVENLO_KNOWLEDGE_STATUS_EVENT = 'avenlo:knowledge-status'
-export const AVENLO_TRIGGER_SESSION_EXPORT_EVENT = 'avenlo:trigger-session-export'
-export const AVENLO_TRIGGER_SESSION_FEEDBACK_EVENT = 'avenlo:trigger-session-feedback'
-export const AVENLO_OPEN_GRAPH_TAB_EVENT = 'avenlo:open-graph-tab'
+/** CustomEvent name dispatched to open the Subagent aside list from the aggregate card. */
 export const AVENLO_OPEN_SUBAGENT_ASIDE_EVENT = 'avenlo:open-subagent-aside'
+/** CustomEvent name dispatched to open the main Subagent view from the aggregate card. */
 export const AVENLO_OPEN_SUBAGENT_MAIN_EVENT = 'avenlo:open-subagent-main'
+/** CustomEvent name dispatched to open the right-sidebar Files panel from the aggregate card. */
 export const AVENLO_OPEN_RIGHTBAR_FILES_EVENT = 'avenlo:open-rightbar-files'
+/** CustomEvent name dispatched to collapse the Right Sidebar when opening the aggregate card. */
 export const AVENLO_CLOSE_RIGHTBAR_EVENT = 'avenlo:close-rightbar'
+/** CustomEvent name broadcasting Right Sidebar expansion state changes per Session. */
 export const AVENLO_SIDEBAR_RIGHT_STATE_EVENT = 'avenlo:sidebar-right-state'
 
 /** One deduplicated file output produced or presented during the Session. */
@@ -140,8 +144,7 @@ function nonEmptyString(value: unknown): string | null {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null
 }
 
-/** Extract the final file segment from a POSIX or Windows path. */
-export function basenameOfPath(rawPath: string): string {
+function basenameOfPath(rawPath: string): string {
   const normalized = rawPath.replace(/\\/gu, '/').replace(/\/+$/u, '')
   const index = normalized.lastIndexOf('/')
   return index >= 0 ? normalized.slice(index + 1) : normalized
@@ -755,7 +758,10 @@ function handleKnowledgeStatusEvent(event: Event): void {
   })
 }
 
-/** Install a reference-counted window listener for `avenlo:knowledge-status`. */
+/**
+ * Install a reference-counted window listener for `avenlo:knowledge-status`.
+ * @returns Disposer releasing this caller's listener reference.
+ */
 export function installKnowledgeStatusBridge(): () => void {
   if (typeof window === 'undefined') return () => {}
   knowledgeListenerRefCount += 1
@@ -777,7 +783,11 @@ export function installKnowledgeStatusBridge(): () => void {
   }
 }
 
-/** Read the live indexed knowledge file count for one Session. */
+/**
+ * Read the live indexed knowledge file count for one Session.
+ * @param sessionId - Target Session identifier.
+ * @returns Latest indexed file count reported for `sessionId`.
+ */
 export function useKnowledgeFileCount(sessionId: string): number {
   useEffect(() => installKnowledgeStatusBridge(), [])
   return useSyncExternalStore(

@@ -631,7 +631,7 @@ describe('M6b SOTA anchored compaction, hysteresis gate, marathon fold, and adap
       }),
       createToolResultMessage({
         callId: ToolCallId('tc-run-test'),
-        content: [{ type: 'text', text: 'FAIL packages/compaction/compaction-basic/tests/broken.spec.ts\nAssertionError: mismatch' }],
+        content: [{ type: 'text', text: 'FAIL workspace/tests/broken.spec.ts\nAssertionError: mismatch' }],
         isError: true,
       }),
       createToolResultMessage({
@@ -655,7 +655,7 @@ describe('M6b SOTA anchored compaction, hysteresis gate, marathon fold, and adap
       }),
       createToolResultMessage({
         callId: ToolCallId('tc-read'),
-        content: [{ type: 'text', text: 'PASS packages/compaction/compaction-basic/tests/broken.spec.ts\nall tests passed' }],
+        content: [{ type: 'text', text: 'PASS workspace/tests/broken.spec.ts\nall tests passed' }],
         isError: false,
       }),
       createToolResultMessage({

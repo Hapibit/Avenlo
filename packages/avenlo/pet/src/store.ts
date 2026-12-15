@@ -1,6 +1,6 @@
 /** 唯一桌宠拥有者；format2集合与候选切形各有提交时刻。 */
 import { randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { mkdir } from 'node:fs/promises'
 import { dirname, isAbsolute, join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -32,7 +32,6 @@ import {
   assertPetWriteBudget,
   buildCollectionSummary,
   mergeProactiveProfile,
-  projectPublicAppearance,
   validateProactiveSettingsPatch,
   type PetSilentNoticeOptions,
   type ProactiveSettingsPatch,
@@ -62,6 +61,7 @@ import {
   projectCachedCollectionView,
   projectCachedDesktopInteraction,
   projectCandidateView,
+  projectPendingCandidateView,
   projectCatalogForRuntime,
   projectRuntimeView,
   readStateBytesWithRetry,
@@ -104,6 +104,7 @@ export class PetStore {
   private refreshAgain = false
   private refreshFailure: Error | undefined
   private persistedBytes: Buffer
+  private persistedStat: { readonly mtimeMs: number; readonly size: number } | undefined
   /** Validated capacity and size limits for this store instance. */
   readonly limits: PetLimits
 
@@ -187,10 +188,40 @@ export class PetStore {
   }
   private markRefreshFailure(error: unknown): void {
     const firstFailure = this.refreshFailure === undefined
+    this.persistedStat = undefined
     this.refreshFailure = new Error('pet: external synchronization failed', { cause: error })
     if (!firstFailure) return
     for (const runtime of this.runtimes.values()) this.notify(runtime.observers)
     this.notify(this.observers)
+  }
+  private recordPersistedStat(expectedBytes: Buffer = this.persistedBytes): void {
+    if (this.refreshFailure !== undefined) {
+      this.persistedStat = undefined
+      return
+    }
+    try {
+      const info = statSync(this.path)
+      if (info.size === expectedBytes.length) {
+        this.persistedStat = { mtimeMs: info.mtimeMs, size: info.size }
+        return
+      }
+    } catch {
+      // Fall back to uncached disk read on next check when stat fails.
+    }
+    this.persistedStat = undefined
+  }
+  private hasMatchingPersistedStat(): boolean {
+    if (this.refreshFailure !== undefined || this.persistedStat === undefined) return false
+    try {
+      const info = statSync(this.path)
+      if (info.mtimeMs === this.persistedStat.mtimeMs && info.size === this.persistedStat.size) {
+        return true
+      }
+    } catch {
+      // Clear cached stat so caller proceeds with synchronous disk read / recovery.
+    }
+    this.persistedStat = undefined
+    return false
   }
   private requestRefresh(): void {
     if (this.disposed || this.closing) return
@@ -218,8 +249,13 @@ export class PetStore {
   }
   private needsPetRefresh(petId: PetId): boolean {
     this.live()
+    if (this.hasMatchingPersistedStat()) return false
     const bytes = this.currentBytes()
-    if (bytes.equals(this.persistedBytes)) return false
+    if (bytes.equals(this.persistedBytes)) {
+      this.recordPersistedStat()
+      return false
+    }
+    this.persistedStat = undefined
     this.requestRefresh()
     let collection: PetCollectionRead
     try { collection = parseCollection(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)), this.limits) }
@@ -230,11 +266,14 @@ export class PetStore {
   }
   private requireFreshCollection(): void {
     this.live()
+    if (this.hasMatchingPersistedStat()) return
     const bytes = this.currentBytes()
     if (!bytes.equals(this.persistedBytes)) {
+      this.persistedStat = undefined
       this.requestRefresh()
       throw new Error('pet: external collection state stale; refresh pending')
     }
+    this.recordPersistedStat()
   }
   private runtime(petId: PetId): PetRuntime {
     this.live()
@@ -701,10 +740,16 @@ export class PetStore {
   async readCollectionView(signal: AbortSignal): Promise<PetCollectionView> {
     signal.throwIfAborted()
     this.live()
+    if (this.hasMatchingPersistedStat()) return buildCollectionSummary(this.collection)
     if (this.refreshFailure === undefined) {
       try {
-        if (readFileSync(this.path).equals(this.persistedBytes)) return buildCollectionSummary(this.collection)
+        if (readFileSync(this.path).equals(this.persistedBytes)) {
+          this.recordPersistedStat()
+          return buildCollectionSummary(this.collection)
+        }
+        this.persistedStat = undefined
       } catch (error) {
+        this.persistedStat = undefined
         if (!isTransientReadError(error)) throw error
       }
     }
@@ -732,6 +777,7 @@ export class PetStore {
         await writeFileAtomic(this.path, staged.serialized, { mode: 0o600, dirMode: 0o700 })
       } catch (error) { staged.runtime.playback.dispose(); throw error }
       this.persistedBytes = Buffer.from(staged.serialized)
+      this.recordPersistedStat()
       this.collection = staged.committed.state
       this.runtimes.set(staged.petId, staged.runtime)
       this.changedCollection()
@@ -757,6 +803,7 @@ export class PetStore {
       try {
         await writeFileAtomic(this.path, staged.serialized, { mode: 0o600, dirMode: 0o700 })
         this.persistedBytes = Buffer.from(staged.serialized)
+        this.recordPersistedStat()
         this.collection = staged.committed.state
         teardownRemovedRuntime(runtime, (rt, removal) => { this.whispers.clearWhisper(rt, removal) })
         this.runtimes.delete(id)
@@ -768,7 +815,11 @@ export class PetStore {
     })
   }
   private async reconcile(collection: PetCollectionRead, bytes: Buffer, signal: AbortSignal): Promise<void> {
-    if (bytes.equals(this.persistedBytes)) { this.refreshFailure = undefined; return }
+    if (bytes.equals(this.persistedBytes)) {
+      this.refreshFailure = undefined
+      this.recordPersistedStat()
+      return
+    }
     const changed = await prepareExternalReconcile({
       collection,
       currentCollectionRevision: this.collection.revision,
@@ -782,6 +833,7 @@ export class PetStore {
     this.collection = collection.state
     this.persistedBytes = Buffer.from(bytes)
     this.refreshFailure = undefined
+    this.recordPersistedStat()
     const { removedRuntimes, updatedRuntimes } = applyExternalReconcile({
       collection: collection.state,
       runtimes: this.runtimes,
@@ -843,6 +895,7 @@ export class PetStore {
     try {
       await writeFileAtomic(this.path, serialized, { mode: 0o600, dirMode: 0o700 })
       this.persistedBytes = Buffer.from(serialized)
+      this.recordPersistedStat()
       // Inspect the transaction after I/O, not a boolean captured before a possible detach.
       const invalidates = preparedLease === undefined
         ? runtime.pending !== undefined || runtime.state.boundSessionId !== valid.boundSessionId || runtime.state.enabled !== valid.enabled
@@ -869,9 +922,14 @@ export class PetStore {
     const selection = valid.appearance
     if (appearance === null || selection === null) throw new Error('pet: changed appearance selection required')
     const requestId = randomUUID()
-    this.assertBudget({ ...this.runtimeView(runtime), pendingAppearance: {
-      requestId, ...projectPublicAppearance(appearance, selection.revision),
-    } })
+    this.assertBudget(projectPendingCandidateView({
+      runtime,
+      preview: appearance,
+      appearanceRevision: selection.revision,
+      work: this.workTracker.entries(),
+      maxSnapshotBytes: this.limits.maxSnapshotBytes,
+      requestId,
+    }))
     const releaseAsset = await this.assets.holdCandidate(appearance.id, appearance.version)
     if (signal.aborted || this.disposed || this.closing) {
       releaseAsset()
@@ -1458,6 +1516,7 @@ export class PetStore {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    this.persistedStat = undefined
     this.workTracker.dispose()
     this.fileWatcher.stop()
     this.syncAbort.abort(new Error('pet store disposed'))

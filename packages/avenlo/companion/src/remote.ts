@@ -6,7 +6,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import type { CompanionStore } from './store.ts'
 import type { PersonaRecord, PersonaUpdate, CompanionSnapshot, GrowthId, GrowthUpdate, PersonaBaseline, GrowthEvolutionResult, GrowthEvolutionScope } from './types.ts'
 import { checkGrowthRetention } from './growth-retention.ts'
-import { initializationDay, normalizeAutoScheduleSettings } from './life.ts'
+import { normalizeAutoScheduleSettings } from './life.ts'
 import type { DayPlan, LifeCommand, LifeOverview } from './life.ts'
 import type { CompanionLifeScheduler } from './life-scheduler.ts'
 import type { BodyAction, BodyOverview, BodyUpdate } from './body-state.ts'
@@ -125,8 +125,7 @@ export class CompanionUiRemote extends TypertRemoteService {
     let previous: { silent: boolean; moodLabel: string } | undefined
     while (!combined.aborted) {
       const version = this.revision
-      const state = this.store.snapshot()
-      const current = { silent: state.silent || state.proactivity === 0, moodLabel: state.moodEnabled === false ? '' : state.mood.label }
+      const current = this.store.expressionStatus()
       if (previous?.silent !== current.silent || previous.moodLabel !== current.moodLabel) {
         previous = current
         yield current
@@ -315,7 +314,7 @@ export class CompanionUiRemote extends TypertRemoteService {
   async applyLife(command: LifeCommand, signal: AbortSignal): Promise<void> {
     const combined = this.globalControl(signal)
     if (command.kind === 'settings' && command.settings.autoScheduleEnabled === true) {
-      const current = this.store.lifeOverview(initializationDay(Date.now())).settings
+      const current = this.store.lifeSettings()
       const targetId = command.settings.autoScheduleSessionId === undefined
         ? current.autoScheduleSessionId
         : command.settings.autoScheduleSessionId
@@ -370,7 +369,7 @@ export class CompanionUiRemote extends TypertRemoteService {
     await this.scheduler?.sync(combined)
     this.publish()
     return normalizeAutoScheduleSettings(
-      this.store.lifeOverview(initializationDay(Date.now())).settings,
+      this.store.lifeSettings(),
     )
   }
 

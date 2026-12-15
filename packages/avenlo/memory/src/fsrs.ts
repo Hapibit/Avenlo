@@ -6,7 +6,7 @@ import { isStudyMemoryText } from './confirmation-policy.ts'
 import type { MemoryFsrsState, MemoryKind, MemoryRecord } from './types.ts'
 
 /** FSRS-6 默认 21 参数（w0–w20，含 w20 个性化幂律衰减指数）。 */
-export const FSRS6_DEFAULT_WEIGHTS: readonly number[] = [
+const FSRS6_DEFAULT_WEIGHTS: readonly number[] = [
   0.212, 1.2931, 2.3065, 8.2956,
   6.4133, 0.8334, 3.0194, 0.001,
   1.8722, 0.1666, 0.796, 1.4835,
@@ -16,16 +16,20 @@ export const FSRS6_DEFAULT_WEIGHTS: readonly number[] = [
 ] as const
 
 /** 默认目标保持率阈值；人类可提取率跌破此值时复习紧迫度上升。 */
-export const FSRS_DEFAULT_TARGET_RETENTION = 0.85
+const FSRS_DEFAULT_TARGET_RETENTION = 0.85
 /** 晋升 verified_mastered 的最低跨间隔复测次数与稳定性门槛（天）。 */
-export const FSRS_MASTERY_MIN_VERIFIED_INTERVALS = 2
-export const FSRS_MASTERY_MIN_STABILITY_DAYS = 21
+const FSRS_MASTERY_MIN_VERIFIED_INTERVALS = 2
+const FSRS_MASTERY_MIN_STABILITY_DAYS = 21
 const MIN_SPACED_INTERVAL_MS = 20 * 3_600_000
 
 const clamp = (value: number, min: number, max: number): number => Math.min(max, Math.max(min, value))
 
 /**
  * 计算 FSRS-6 幂律可提取率 R(t, S) ∈ [0, 1]（t = S 时 R = 0.9）。
+ * @param state - 学习记忆的 FSRS 状态。
+ * @param nowMs - 评估时刻（Unix 毫秒时间戳）。
+ * @param decayExponent - 幂律衰减指数 w20。
+ * @returns `[0, 1]` 范围内的可提取率。
  */
 export function computeFsrsRetrievability(
   state: MemoryFsrsState,
@@ -43,6 +47,10 @@ export function computeFsrsRetrievability(
 
 /**
  * 计算学习域复习紧迫度（随 R(t) 下跌单调上升）；未达到期阈值前保持温和，跌破后显著抬升。
+ * @param state - 学习记忆的 FSRS 状态。
+ * @param nowMs - 评估时刻（Unix 毫秒时间戳）。
+ * @param targetRetention - 目标保持率阈值（默认 `0.85`）。
+ * @returns `[0, 2]` 范围内的复习紧迫度分值。
  */
 export function computeStudyReviewUrgency(
   state: MemoryFsrsState,
@@ -72,6 +80,9 @@ function invertFsrsIntervalDays(
 
 /**
  * 创建学习域新错题/薄弱点的初始 FSRS-6 状态（基于 w0–w5 初始化 D/S，首次复习至少 24 小时后验证，杜绝“当下懂了=已掌握”）。
+ * @param nowIso - 建卡时刻的 ISO 时间戳。
+ * @param weak - 是否按薄弱点/错题（rating=1）初始化。
+ * @returns 初始化的 FSRS-6 状态对象。
  */
 export function createInitialFsrsState(nowIso = new Date().toISOString(), weak = true): MemoryFsrsState {
   const w = FSRS6_DEFAULT_WEIGHTS
@@ -101,6 +112,11 @@ export function createInitialFsrsState(nowIso = new Date().toISOString(), weak =
  * 按 4 档评分（1=Again 错/忘, 2=Hard 提示后对, 3=Good 独立做对, 4=Easy 迅速变式做对）推进完整 21 参数 FSRS-6 DSR 状态，
  * 并按目标保持率 0.85 反解下次复习间隔。
  * 仅当经历 >=2 次跨间隔（>=20h）独立成功复测且稳定性 >=21 天时才允许晋升 `mastered`。
+ * @param previous - 先前 FSRS-6 状态；冷启动时为 `undefined`。
+ * @param rating - 本次复测自评等级（`1`–`4`）。
+ * @param nowIso - 复测时刻的 ISO 时间戳。
+ * @param targetRetention - 目标保持率阈值（默认 `0.85`）。
+ * @returns 更新后的 FSRS 状态及是否满足 `mastered` 晋升条件标志。
  */
 export function advanceFsrsState(
   previous: MemoryFsrsState | undefined,
@@ -221,6 +237,14 @@ function stripNegatedSlotClauses(norm: string): string {
   return kept.join('，')
 }
 
+/**
+ * 0-Token 确定性工程互斥槽位键抽取（严格限定项目域，按子服务/前后端分层/运行时语言细分槽位，
+ * 杜绝跨服务端口、前后端框架、多语言版本或学习笔记之间静默误覆盖）。
+ * @param text - 记忆正文。
+ * @param domain - 可选领域标签（`daily` / `study` 直接跳过）。
+ * @param kind - 可选记忆种类（错题/避坑/纠偏等非选型类型直接跳过）。
+ * @returns 规范互斥槽位键，不匹配选型声明时返回 `undefined`。
+ */
 export function extractDeterministicSlotKey(text: string, domain?: string, kind?: string): string | undefined {
   if (domain === 'daily' || domain === 'study') return undefined
   if (kind === 'mistake' || kind === 'weak_concept' || kind === 'reference' || kind === 'pitfall' || kind === 'feedback') return undefined
@@ -343,6 +367,8 @@ const ZH_TECH_COMPOUND_RE = new RegExp([
 
 /**
  * 0-Token 确定性提取卡片关联的规范实体键（供 HippoRAG 2 无损二分图 2-hop PPR 与 `card_entity_refs` 失效反链扫描）。
+ * @param input - 待抽取实体的正文与可选元数据。
+ * @returns 去重且至多 24 个规范实体键数组。
  */
 export function extractEntityKeys(input: {
   readonly text: string
@@ -398,6 +424,8 @@ export function extractEntityKeys(input: {
 
 /**
  * 判定工作区记忆是否属于安全可跨项目迁移的通用技术经验（白名单公共技术词 + 工作区私有标识拒绝表）。
+ * @param input - 记忆正文、种类与当前工作区保密/标签上下文。
+ * @returns `'portable'` 或 `'workspace_bound'`。
  */
 export function classifyTransferability(input: {
   readonly text: string
@@ -422,7 +450,11 @@ export function classifyTransferability(input: {
   return 'portable'
 }
 
-/** 判断一条记录是否属于学习域需 FSRS-6 复习追踪的薄弱/错题条目。 */
+/**
+ * 判断一条记录是否属于学习域需 FSRS-6 复习追踪的薄弱/错题条目。
+ * @param record - 待判定的记忆记录字段切片。
+ * @returns 属于尚未掌握的学习域错题/薄弱点时返回 `true`。
+ */
 export function isFsrsTrackedStudyRecord(record: Pick<MemoryRecord, 'domain' | 'kind' | 'mastery'>): boolean {
   return record.domain === 'study'
     && (record.kind === 'mistake' || record.kind === 'weak_concept')

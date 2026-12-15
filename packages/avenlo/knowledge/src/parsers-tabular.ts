@@ -5,6 +5,8 @@
 
 import { Readable } from 'node:stream'
 import Papa from 'papaparse'
+import { toAbortError } from './abort-error.ts'
+import { decodeSourceText, decodeSourceTextAsync } from './codfish/decode.ts'
 
 /** Batch cadence for yielding back to the Node.js event loop during line/row loops. */
 export const YIELD_ROW_BATCH = 500
@@ -38,31 +40,25 @@ export function yieldToEventLoop(): Promise<void> {
 }
 
 /**
- * Decode UTF-8 bytes tolerantly and strip an optional leading BOM.
- * @param bytes - Raw file bytes.
- * @returns Decoded UTF-8 text without a leading U+FEFF BOM.
- */
-export function decodeUtf8(bytes: Uint8Array): string {
-  const decoded = new TextDecoder('utf-8', { fatal: false }).decode(bytes)
-  return decoded.startsWith('\uFEFF') ? decoded.slice(1) : decoded
-}
-
-/**
  * Stream-parse CSV or TSV bytes into numbered rows, recording the first non-empty row as `tableHeader` for continuation chunks.
  * @param bytes - Complete CSV/TSV file bytes.
  * @param format - Delimiter format (`'csv'` or `'tsv'`).
  * @param decodeText - Optional byte-to-string text decoder.
  * @param signal - Optional cancellation signal interrupting decoding and streaming parse chunks.
+ * @param maxLine - Optional maximum parsed line count or resolver returning the stop line from `firstLine`.
  * @returns Ordered 1-based non-empty rows.
  */
 export async function extractCsvLines(
   bytes: Uint8Array,
   format: 'csv' | 'tsv',
-  decodeText: (bytes: Uint8Array) => string | Promise<string> = decodeUtf8,
+  decodeText?: (bytes: Uint8Array) => string | Promise<string>,
   signal?: AbortSignal,
+  maxLine?: number | ((firstLine: number) => number),
 ): Promise<NumberedLine[]> {
   signal?.throwIfAborted()
-  const rawText = await decodeText(bytes)
+  const rawText = decodeText === undefined
+    ? await decodeSourceTextAsync(bytes, signal)
+    : await decodeText(bytes)
   signal?.throwIfAborted()
   if (rawText.length === 0) return []
   await yieldToEventLoop()
@@ -71,10 +67,13 @@ export async function extractCsvLines(
   const lines: NumberedLine[] = []
   let rowIndex = 0
   let csvTableHeader: string | undefined
+  let resolvedMaxLine: number | undefined
+  let earlyStopped = false
+  const isEarlyStopped = (): boolean => earlyStopped
 
   async function* chunkSource(): AsyncGenerator<string> {
     let offset = 0
-    while (offset < rawText.length) {
+    while (offset < rawText.length && !isEarlyStopped()) {
       signal?.throwIfAborted()
       let end = Math.min(rawText.length, offset + CSV_STREAM_CHUNK_CHARS)
       // Keep CR+LF pairs and UTF-16 surrogate pairs intact across chunk boundaries.
@@ -89,6 +88,7 @@ export async function extractCsvLines(
       }
       yield rawText.slice(offset, end).replace(/\r\n/g, '\n')
       offset = end
+      if (isEarlyStopped()) break
       await yieldToEventLoop()
       signal?.throwIfAborted()
     }
@@ -107,11 +107,10 @@ export async function extractCsvLines(
     }
 
     const onAbort = (): void => {
-      activeParser?.abort()
-      stream.destroy()
       finish(() => {
-        // oxlint-disable-next-line typescript/prefer-promise-reject-errors -- Preserve exact AbortSignal reason.
-        reject(signal?.reason)
+        activeParser?.abort()
+        stream.destroy()
+        reject(toAbortError(signal))
       })
     }
 
@@ -128,6 +127,10 @@ export async function extractCsvLines(
       skipEmptyLines: false,
       step(result, parser) {
         activeParser = parser
+        if (earlyStopped) {
+          parser.abort()
+          return
+        }
         if (settled || signal?.aborted === true) {
           parser.abort()
           return
@@ -150,9 +153,23 @@ export async function extractCsvLines(
               text: rowText,
             })
           }
+          if (resolvedMaxLine === undefined && maxLine !== undefined) {
+            resolvedMaxLine = typeof maxLine === 'function' ? maxLine(rowIndex) : maxLine
+          }
+          if (resolvedMaxLine !== undefined && rowIndex >= resolvedMaxLine) {
+            earlyStopped = true
+            parser.abort()
+            stream.destroy()
+            finish(resolve)
+          }
         }
       },
       complete() {
+        if (settled) return
+        if (earlyStopped) {
+          finish(resolve)
+          return
+        }
         if (signal?.aborted) {
           onAbort()
           return
@@ -160,10 +177,13 @@ export async function extractCsvLines(
         finish(resolve)
       },
       error(error: Error) {
+        if (earlyStopped) {
+          finish(resolve)
+          return
+        }
         finish(() => {
           if (signal?.aborted) {
-            // oxlint-disable-next-line typescript/prefer-promise-reject-errors -- Preserve exact AbortSignal reason.
-            reject(signal.reason)
+            reject(toAbortError(signal))
             return
           }
           reject(error)
@@ -421,15 +441,66 @@ export function annotateMarkdownLines(rawLines: readonly NumberedLine[], maxChar
 }
 
 /**
- * Split UTF-8 text into 1-based numbered lines without mutating line contents.
- * @param bytes - Complete UTF-8 text file bytes.
- * @param decodeText - Optional byte-to-string decoder.
+ * Decode text bytes with UTF-8 + GB18030 fallback and split into 1-based numbered lines without mutating line contents.
+ * @param bytes - Complete text file bytes.
+ * @param decodeText - Optional byte-to-string decoder (defaults to {@link decodeSourceText}).
  * @returns Ordered 1-based lines.
  */
-export function extractPlainTextLines(bytes: Uint8Array, decodeText = decodeUtf8): NumberedLine[] {
+export function extractPlainTextLines(
+  bytes: Uint8Array,
+  decodeText: (bytes: Uint8Array) => string = decodeSourceText,
+): NumberedLine[] {
   const raw = decodeText(bytes)
   return raw.split(/\r?\n/).map((line, idx) => ({
     lineNumber: idx + 1,
     text: line,
   }))
+}
+
+/**
+ * Slice a bounded 1-based line range directly from text bytes without splitting lines beyond `endLine`.
+ * @param bytes - Complete text file bytes.
+ * @param startLine - Optional 1-based start line (defaults to `1`).
+ * @param endLine - Optional 1-based end line (defaults to bounded window).
+ * @param decodeText - Optional byte-to-string decoder (defaults to {@link decodeSourceText}).
+ * @returns Resolved 1-based range and joined content.
+ */
+export function slicePlainTextLines(
+  bytes: Uint8Array,
+  startLine?: number,
+  endLine?: number,
+  decodeText: (bytes: Uint8Array) => string = decodeSourceText,
+): { readonly startLine: number; readonly endLine: number; readonly content: string } {
+  const raw = decodeText(bytes)
+  const resolvedStart = startLine === undefined ? 1 : Math.max(1, startLine)
+  const resolvedEnd = endLine === undefined
+    ? (startLine === undefined ? resolvedStart + 199 : resolvedStart + 49)
+    : Math.max(resolvedStart, endLine)
+
+  const selected: string[] = []
+  let lineNumber = 0
+  let pos = 0
+  let lastLineNumber = 0
+
+  while (true) {
+    lineNumber += 1
+    lastLineNumber = lineNumber
+    const lf = raw.indexOf('\n', pos)
+    const hasNext = lf !== -1
+    const rawEnd = hasNext ? lf : raw.length
+    const lineEnd = rawEnd > pos && raw.charCodeAt(rawEnd - 1) === 0x0d ? rawEnd - 1 : rawEnd
+    if (lineNumber >= resolvedStart && lineNumber <= resolvedEnd) {
+      selected.push(raw.slice(pos, lineEnd))
+    }
+    if (!hasNext || lineNumber >= resolvedEnd) {
+      break
+    }
+    pos = lf + 1
+  }
+
+  return {
+    startLine: resolvedStart,
+    endLine: Math.min(resolvedEnd, lastLineNumber),
+    content: selected.join('\n'),
+  }
 }

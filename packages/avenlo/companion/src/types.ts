@@ -26,6 +26,13 @@ export type GrowthNodeLayer = 'evidence' | 'pattern' | 'trait'
 export type GrowthStreamKind = 'trait' | 'subjective_insight'
 /** 绑定客观记忆后的溯源状态（正常、源记忆已变动待复核、或源记忆遗忘后自动降权）。 */
 export type GrowthEvidenceStatus = 'grounded' | 'needs_review' | 'demoted'
+/** 用户偏好的搭子称呼适用场景（缺省或 `'default'` 表示日常通用）。 */
+export type UserAddressScene = 'default' | 'casual' | 'focus' | 'late_night' | 'hype'
+/** 用户自定义的单条搭子称呼偏好条目。 */
+export type UserAddressEntry = {
+  readonly name: string
+  readonly scene?: UserAddressScene
+}
 /** 只影响表达的人设风格设置。 */
 export type CompanionStyle = {
   length: 'short' | 'normal' | 'long'
@@ -39,6 +46,8 @@ export type CompanionStyle = {
   filler: boolean
   selfMock: boolean
   custom: string
+  /** 可选的用户自定义称呼池（1–8 条，默认省略/空集按需开启，不预置土味称呼）。 */
+  userAddresses?: UserAddressEntry[]
 }
 /** 可查看、更正、撤销的模拟附录（支持 DualMem 主观洞察流与 PersonaTree 三层溯源树），不是事实记忆。 */
 export type GrowthTrait = {
@@ -303,6 +312,12 @@ export interface CompanionService {
    * @returns `0..1` 区间的基础生理愤怒值，或不可用时的 `undefined`。
    */
   anger?(now?: number): number | undefined
+  /**
+   * 纯只读读取当前已结算的模拟心情标签（关闭心情时返回空串）。
+   * @param now - 可选计算时刻（Unix 毫秒），默认当前系统时间。
+   * @returns 当前有效心情标签；关闭模拟心情时为空串。
+   */
+  moodLabel?(now?: number): string
   /**
    * 纯只读读取搭子模拟身体与周期状态总览（不写盘）。
    * @param month - 目标日历月份 `YYYY-MM`。

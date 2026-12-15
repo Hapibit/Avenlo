@@ -389,4 +389,33 @@ describe('AttentionGate', () => {
     clock += 25 * 60_000
     expect(activeGate.canEmitAmbient('c5', clock, { maxDailyNotices: 12 })).toBe(false)
   })
+
+  it('bounds lastAmbientByCategory (64) and escalationsByBucket (256) under unbounded churn', () => {
+    const clock = Date.UTC(2026, 3, 12, 10, 0, 0)
+    const gate = new AttentionGate({
+      now: () => clock,
+      maxDailyNotices: 200,
+      minGapMs: 0,
+      categoryCooldownMs: 60_000,
+      readProactivity: () => 80,
+    })
+
+    for (let i = 0; i < 100; i += 1) {
+      gate.recordAmbientEmitted(`cat-${i}`, clock)
+    }
+    // cat-0 was evicted once size exceeded 64, whereas cat-99 remains in cooldown.
+    expect(gate.canEmitAmbient('cat-0', clock + 1_000)).toBe(true)
+    expect(gate.canEmitAmbient('cat-99', clock + 1_000)).toBe(false)
+
+    for (let i = 0; i < 300; i += 1) {
+      gate.raiseEscalation({
+        sessionId: `sess-bound-${i}`,
+        kind: 'notice',
+        title: `Title ${i}`,
+      })
+    }
+    // Bucket cap is 256: oldest buckets evicted, newest preserved.
+    expect(gate.listEscalations('sess-bound-0')).toEqual([])
+    expect(gate.listEscalations('sess-bound-299')).toHaveLength(1)
+  })
 })

@@ -612,7 +612,13 @@ export class AttentionGate implements AttentionGateService {
     this.lastAmbientAt = nowMs
     const normalizedCategory = category.trim()
     if (normalizedCategory.length > 0) {
+      this.lastAmbientByCategory.delete(normalizedCategory)
       this.lastAmbientByCategory.set(normalizedCategory, nowMs)
+      while (this.lastAmbientByCategory.size > 64) {
+        const oldest = this.lastAmbientByCategory.keys().next()
+        if (oldest.done) break
+        this.lastAmbientByCategory.delete(oldest.value)
+      }
     }
   }
 
@@ -695,6 +701,14 @@ export class AttentionGate implements AttentionGateService {
     let bucket = this.escalationsByBucket.get(bucketKey)
     if (bucket === undefined) {
       bucket = []
+      while (this.escalationsByBucket.size >= 256) {
+        const oldest = this.escalationsByBucket.keys().next()
+        if (oldest.done) break
+        this.escalationsByBucket.delete(oldest.value)
+      }
+      this.escalationsByBucket.set(bucketKey, bucket)
+    } else {
+      this.escalationsByBucket.delete(bucketKey)
       this.escalationsByBucket.set(bucketKey, bucket)
     }
 

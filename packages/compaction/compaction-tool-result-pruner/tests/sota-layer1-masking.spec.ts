@@ -1,4 +1,4 @@
-import { describe, expect, it, onTestFinished } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import {
   ToolCallId,
@@ -863,5 +863,104 @@ describe('M6a Layer-1 observation masking and stale read/search folding', () => 
     expect(estimateMs).toBeLessThan(100)
     expect(searchPassMs).toBeLessThan(25)
     expect(agedPassMs).toBeLessThan(25)
+  })
+})
+
+describe('Structure-aware JSON/line pruning and single-pass Layer-1 optimization', () => {
+  it('outputs 100% valid JSON within budget for oversized JSON objects and arrays while preserving priority keys and spill locators', () => {
+    const { pruner } = createPruner({ thresholdChars: 600, headChars: 240, tailChars: 140 })
+
+    const bigObject = {
+      status: 'error',
+      error: 'Build exited with status 1',
+      path: 'packages/core/kernel.ts',
+      summary: 'A'.repeat(240),
+      notice: 'Full tool output saved at: /tmp/avenlo-spill/build-out.log',
+      items: Array.from({ length: 40 }, (_, i) => ({ id: i, payload: 'X'.repeat(60) })),
+      ...Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`extra_${i}`, `val_${'Y'.repeat(40)}`])),
+    }
+    const prunedObj = pruner.pruneContent([{ type: 'text', text: JSON.stringify(bigObject, null, 2) }])
+    expect(prunedObj).not.toBeNull()
+    const objText = prunedObj!.map(b => (b.type === 'text' ? b.text : '')).join('')
+    expect(codePointLength(objText)).toBeLessThanOrEqual(600)
+    const parsedObj = JSON.parse(objText) as Record<string, unknown>
+    expect(parsedObj['status']).toBe('error')
+    expect(parsedObj['error']).toBe('Build exited with status 1')
+    expect(parsedObj['path']).toBe('packages/core/kernel.ts')
+    expect(JSON.stringify(parsedObj)).toContain('/tmp/avenlo-spill/build-out.log')
+
+    const bigArray = Array.from({ length: 120 }, (_, i) => ({
+      index: i,
+      status: i === 119 ? 'failed' : 'ok',
+      msg: `line-${i}-${'Z'.repeat(30)}`,
+    }))
+    const prunedArr = pruner.pruneContent([{ type: 'text', text: JSON.stringify(bigArray) }])
+    expect(prunedArr).not.toBeNull()
+    const arrText = prunedArr!.map(b => (b.type === 'text' ? b.text : '')).join('')
+    expect(codePointLength(arrText)).toBeLessThanOrEqual(600)
+    expect(arrText).not.toContain('\uFFFD')
+    const parsedArr: unknown = JSON.parse(arrText)
+    expect(typeof parsedArr).toBe('object')
+    expect(parsedArr).not.toBeNull()
+  })
+
+  it('aligns multiline code/log pruning at newline boundaries without tearing lines or UTF-16 surrogate pairs', () => {
+    const { pruner } = createPruner({ thresholdChars: 220, headChars: 80, tailChars: 70 })
+    const lines = [
+      '001: import { Context } from "@deepseek-ai/cordis" 😀',
+      '002: export function computeKernelBudget() {',
+      ...Array.from({ length: 30 }, (_, i) => `0${String(i + 3).padStart(2, '0')}: const item_${i} = "${'😀'.repeat(8)}"`),
+      '033:   return { ok: true }',
+      '034: }',
+    ]
+    const inputText = lines.join('\n')
+    const pruned = pruner.pruneContent([{ type: 'text', text: inputText }])
+    expect(pruned).not.toBeNull()
+    const out = pruned!.map(b => (b.type === 'text' ? b.text : '')).join('')
+    expect(codePointLength(out)).toBeLessThanOrEqual(220)
+    expect(out).not.toContain('\uFFFD')
+    expect(out).toContain(PRUNE_MARKER)
+
+    const [headPart, tailPart] = out.split(PRUNE_MARKER)
+    expect(headPart).toBeDefined()
+    expect(tailPart).toBeDefined()
+    for (const keptLine of [...headPart!.split('\n'), ...tailPart!.split('\n')]) {
+      expect(lines).toContain(keptLine)
+    }
+  })
+
+  it('reuses cached Layer-1 surface snapshot and SHA-256 digests without rescanning unchanged nodes', async () => {
+    const { pruner } = createPruner({ thresholdChars: 400, headChars: 120, tailChars: 80 })
+    const session = Session.create(SessionId('single-pass-layer1-cache'))
+    const payload = 'R'.repeat(600)
+    appendTurn(session, 1, [
+      { call: 'dup-1', toolName: 'read_file', assistantArgs: '{"path":"a.ts"}', content: [{ type: 'text', text: payload }] },
+      { call: 'dup-2', toolName: 'read_file', assistantArgs: '{"path":"a.ts"}', content: [{ type: 'text', text: payload }] },
+      { call: 'grep-1', toolName: 'grep', assistantArgs: '{"pattern":"fn","path":"src"}', content: [{ type: 'text', text: `src/a.ts\n1: ${'G'.repeat(500)}` }] },
+    ])
+    appendTurn(session, 2, [
+      { call: 'grep-2', toolName: 'grep', assistantArgs: '{"pattern":"fn","path":"src"}', content: [{ type: 'text', text: `src/a.ts\n2: ${'H'.repeat(500)}` }] },
+    ])
+    appendTurn(session, 3, [])
+    appendTurn(session, 4, [])
+
+    const eventAtSpy = vi.spyOn(session, 'eventAt')
+    onTestFinished(() => { eventAtSpy.mockRestore() })
+
+    const firstEstimate = pruner.estimateLayer1Savings(session)
+    const callsAfterFirst = eventAtSpy.mock.calls.length
+    expect(callsAfterFirst).toBeGreaterThan(0)
+    expect(firstEstimate.totalCharsSaved).toBeGreaterThan(0)
+
+    const secondEstimate = pruner.estimateLayer1Savings(session)
+    expect(secondEstimate).toEqual(firstEstimate)
+    expect(eventAtSpy.mock.calls.length).toBe(callsAfterFirst)
+
+    const dedupRes = pruner.deduplicateRepeatedToolResults(session)
+    const searchRes = await pruner.foldSupersededSearches(session, { protectRecentUserTurns: 1 })
+    expect(dedupRes.pruned).toHaveLength(1)
+    expect(searchRes.pruned).toHaveLength(1)
+    const thirdEstimate = pruner.estimateLayer1Savings(session)
+    expect(thirdEstimate.totalCharsSaved).toBeLessThan(firstEstimate.totalCharsSaved)
   })
 })

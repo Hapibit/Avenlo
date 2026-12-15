@@ -11,7 +11,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-resources/client'
-import type { MemoryDreamHygieneResult, MemoryHealthReport, MemoryId, MemoryRecord } from '@deepseek-ai/dsh-avenlo-memory/types'
+import type { MemoryDreamHygieneResult, MemoryHealthReport, MemoryId, MemoryRecord, SessionMemoryLens } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type {
   CompanionAmbientNow,
   CompanionAmbientPromiseItem,
@@ -192,38 +192,102 @@ interface LiveExpressionSnapshot {
   readonly silent: boolean
   readonly moodLabel: string
   readonly pendingCount?: number | undefined
+  readonly sessionLens?: SessionMemoryLens | undefined
 }
 
 interface LiveExpressionPatch {
   readonly silent?: boolean | undefined
   readonly moodLabel?: string | undefined
   readonly pendingCount?: number | undefined
+  readonly sessionLens?: SessionMemoryLens | undefined
 }
 
 interface LiveExpressionTracker {
-  getSnapshot(): LiveExpressionSnapshot
-  update(patch: LiveExpressionPatch): void
+  getSnapshot(sessionId?: string): LiveExpressionSnapshot
+  update(patch: LiveExpressionPatch, sessionId?: string): void
   subscribe(listener: () => void): () => void
 }
 
 function createLiveExpressionTracker(): LiveExpressionTracker {
-  let state: LiveExpressionSnapshot = {
+  let silent = false
+  let moodLabel = ''
+  let defaultPendingCount: number | undefined
+  let defaultSnapshot: LiveExpressionSnapshot = {
     silent: false,
     moodLabel: '',
   }
+  const pendingBySession = new Map<string, number>()
+  const lensBySession = new Map<string, SessionMemoryLens>()
+  const snapshotsBySession = new Map<string, LiveExpressionSnapshot>()
   const listeners = new Set<() => void>()
+
+  const buildSnapshot = (sessionId?: string): LiveExpressionSnapshot => {
+    const pendingCount = sessionId === undefined ? defaultPendingCount : pendingBySession.get(sessionId)
+    const sessionLens = sessionId === undefined ? undefined : lensBySession.get(sessionId)
+    return {
+      silent,
+      moodLabel,
+      ...(pendingCount === undefined ? {} : { pendingCount }),
+      ...(sessionLens === undefined ? {} : { sessionLens }),
+    }
+  }
+
   return {
-    getSnapshot: () => state,
-    update(patch) {
-      const nextSilent = patch.silent ?? state.silent
-      const nextMood = patch.moodLabel ?? state.moodLabel
-      const nextPending = patch.pendingCount ?? state.pendingCount
-      if (nextSilent === state.silent && nextMood === state.moodLabel && nextPending === state.pendingCount) return
-      state = {
-        silent: nextSilent,
-        moodLabel: nextMood,
-        ...(nextPending === undefined ? {} : { pendingCount: nextPending }),
+    getSnapshot(sessionId) {
+      if (sessionId === undefined) return defaultSnapshot
+      const cached = snapshotsBySession.get(sessionId)
+      if (cached !== undefined) return cached
+      const next = buildSnapshot(sessionId)
+      snapshotsBySession.set(sessionId, next)
+      if (snapshotsBySession.size > 64) {
+        const oldest = snapshotsBySession.keys().next()
+        if (!oldest.done) snapshotsBySession.delete(oldest.value)
       }
+      return next
+    },
+    update(patch, sessionId) {
+      let changed = false
+      if (patch.silent !== undefined && patch.silent !== silent) {
+        silent = patch.silent
+        changed = true
+      }
+      if (patch.moodLabel !== undefined && patch.moodLabel !== moodLabel) {
+        moodLabel = patch.moodLabel
+        changed = true
+      }
+      if (changed) {
+        defaultSnapshot = buildSnapshot()
+        snapshotsBySession.clear()
+      }
+      if (patch.pendingCount !== undefined) {
+        if (sessionId === undefined) {
+          if (patch.pendingCount !== defaultPendingCount) {
+            defaultPendingCount = patch.pendingCount
+            defaultSnapshot = buildSnapshot()
+            changed = true
+          }
+        } else if (pendingBySession.get(sessionId) !== patch.pendingCount) {
+          pendingBySession.set(sessionId, patch.pendingCount)
+          if (pendingBySession.size > 64) {
+            const oldest = pendingBySession.keys().next()
+            if (!oldest.done) pendingBySession.delete(oldest.value)
+          }
+          snapshotsBySession.delete(sessionId)
+          changed = true
+        }
+      }
+      if (patch.sessionLens !== undefined && sessionId !== undefined) {
+        if (lensBySession.get(sessionId) !== patch.sessionLens) {
+          lensBySession.set(sessionId, patch.sessionLens)
+          if (lensBySession.size > 64) {
+            const oldest = lensBySession.keys().next()
+            if (!oldest.done) lensBySession.delete(oldest.value)
+          }
+          snapshotsBySession.delete(sessionId)
+          changed = true
+        }
+      }
+      if (!changed) return
       for (const listener of listeners) listener()
     },
     subscribe(listener) {
@@ -384,19 +448,29 @@ function registerUi(ctx: Context): void {
     const memoryRemote = ctx.remote.avenloMemory as MemoryRemoteWithRevert
     replyValue(await memoryRemote.revertWrite(sessionId, memoryId as MemoryId, signal))
   }
+  const muteMemoryForSession = async (sessionId: SessionId, memoryId: string, signal: AbortSignal): Promise<void> => {
+    const muteFn = getOptionalMethod(ctx.remote.avenloMemory, 'muteRecordForSession')
+    if (muteFn === undefined) return
+    unwrapDynamicReply(await Promise.resolve(muteFn.call(ctx.remote.avenloMemory, sessionId, memoryId as MemoryId, signal)))
+  }
+  const openMemoryPanel = (sessionId: SessionId): void => {
+    if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('avenlo:open-memory-entry', { detail: { sessionId, open: true } }))
+    }
+  }
   const slotInject = Reflect.get(ctx.slots, 'inject')
   const slotRegister = Reflect.get(ctx.slots, 'register')
   if (typeof slotInject === 'function' && typeof slotRegister === 'function') {
     const injectToolView: unknown = Reflect.apply(slotInject, ctx.slots, [
       'tool.call.toolview',
       function* () {
-        for (const key of ['avenlo_memory_remember', 'avenlo_memory_correct', 'avenlo_memory_forget']) {
+        for (const key of ['avenlo_memory_search', 'avenlo_memory_remember', 'avenlo_memory_correct', 'avenlo_memory_forget']) {
           yield Reflect.apply(slotRegister, ctx.slots, [
             {
               name: 'tool.call.toolview',
               key,
               locale: NS,
-              inject: (sessionId: SessionId) => ({ t, undoMemoryWrite, sessionId }),
+              inject: (sessionId: SessionId) => ({ t, undoMemoryWrite, muteMemoryForSession, openMemoryPanel, sessionId }),
             },
             MemoryToolChip,
           ])
@@ -747,7 +821,7 @@ function createCapsuleRuntime(
   }
 
   return {
-    getLiveExpression: () => liveExpression.getSnapshot(),
+    getLiveExpression: () => liveExpression.getSnapshot(sessionId),
     subscribeLiveExpression: listener => liveExpression.subscribe(listener),
     async readCapsuleStatus(targetSessionId, signal) {
       const effectiveSession = targetSessionId ?? sessionId
@@ -757,7 +831,7 @@ function createCapsuleRuntime(
         readProactiveBudgetFromRemotes(ctx, effectiveSession, signal),
         readDueStudyReviewsFromRemote(memoryRemote, effectiveSession, 10, signal),
       ])
-      liveExpression.update({ pendingCount: (cueStatus?.count ?? 0) + pendingDraftsCount })
+      liveExpression.update({ pendingCount: (cueStatus?.count ?? 0) + pendingDraftsCount }, effectiveSession)
       let teachingStyle: CompanionTeachingStyle | undefined
       const companion = optionalCompanion(ctx)
       const readHero = companion === undefined ? undefined : getOptionalMethod(companion, 'getLifeHeroSnapshot')
@@ -771,13 +845,36 @@ function createCapsuleRuntime(
           // 教学风格读取失败时静默回退默认档位，不阻断胶囊面板。
         }
       }
+      let sessionLens: SessionMemoryLens | undefined
+      const getPolicyFn = getOptionalMethod(memoryRemote, 'getSessionPolicy')
+      if (getPolicyFn !== undefined) {
+        try {
+          const rawPolicy = unwrapDynamicReply(await Promise.resolve(getPolicyFn.call(memoryRemote, effectiveSession, signal)))
+          if (isObjectRecord(rawPolicy)) {
+            const rawLens = rawPolicy.lens
+            if (rawLens === 'full' || rawLens === 'workspace' || rawLens === 'incognito') {
+              sessionLens = rawLens
+              liveExpression.update({ sessionLens: rawLens }, effectiveSession)
+            }
+          }
+        } catch {
+          // Optional session lens read degrades silently when unavailable.
+        }
+      }
       return {
         ...(cueStatus === undefined ? {} : { cueStatus }),
         pendingDraftsCount,
         dueStudyReviewCount: dueReviews.length,
         proactive,
         ...(teachingStyle === undefined ? {} : { teachingStyle }),
+        ...(sessionLens === undefined ? {} : { sessionLens }),
       }
+    },
+    async setSessionLens(targetSessionId, lens, signal) {
+      const setLensFn = getOptionalMethod(memoryRemote, 'setSessionLens')
+      if (setLensFn === undefined) return
+      unwrapDynamicReply(await Promise.resolve(setLensFn.call(memoryRemote, targetSessionId, lens, signal)))
+      liveExpression.update({ sessionLens: lens }, targetSessionId)
     },
     listDueStudyReviews: (targetSessionId, signal) =>
       readDueStudyReviewsFromRemote(memoryRemote, targetSessionId ?? sessionId, 10, signal),
@@ -812,7 +909,7 @@ function createCapsuleRuntime(
         )
       }
       const remainingDrafts = await readPendingDraftCountFromRemote(memoryRemote, effectiveSession, signal)
-      liveExpression.update({ pendingCount: remainingDrafts })
+      liveExpression.update({ pendingCount: remainingDrafts }, effectiveSession)
     },
     approveDraft: (id, signal) => reviewDraftSingle(id, true, signal),
     rejectDraft: (id, signal) => reviewDraftSingle(id, false, signal),
@@ -1174,7 +1271,7 @@ async function readCueStatusFromRemote(
         shouldPrompt: rawCue.shouldPrompt === true,
         ...(typeof rawCue.lastDreamDay === 'string' ? { lastDreamDay: rawCue.lastDreamDay } : {}),
       }
-      liveExpression?.update({ pendingCount: rawCue.count })
+      liveExpression?.update({ pendingCount: rawCue.count }, sessionId)
       return cueStatus
     }
   } catch (err) {
@@ -1480,6 +1577,14 @@ function normalizeBriefingKey(text: string): string {
   return text.normalize('NFKC').toLocaleLowerCase().replaceAll(/[\p{P}\p{S}\s]+/gu, '')
 }
 
+/**
+ * Read daily briefing items from the pet Remote when available, falling back to
+ * local aggregation across personal todos, companion life hero promises, and memory promises.
+ * @param ctx - Client Cordis context.
+ * @param sessionId - Optional active Session id used to scope remote reads.
+ * @param signal - Abort signal cancelling in-flight remote calls.
+ * @returns Deduplicated briefing items ordered by priority.
+ */
 export async function readDailyBriefingFromRemotes(
   ctx: Context,
   sessionId: string | undefined,
@@ -1729,7 +1834,7 @@ async function runConsolidateNowOnRemote(
             reason: typeof row.reason === 'string' ? row.reason : '',
           }))
         : []
-      liveExpression?.update({ pendingCount: drafts.length })
+      liveExpression?.update({ pendingCount: drafts.length }, targetSessionId)
       return {
         committed,
         drafts,

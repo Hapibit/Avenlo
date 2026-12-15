@@ -40,7 +40,7 @@ import {
 import { briefLiveDelegation, renderWorkerHandoff, type TranscriptLine } from './handoff.js'
 import { PLUGIN_ID } from './ids.js'
 import type { LiveConnectionCode } from './kinds.js'
-import { livePhaseForSpeech, liveWorkRoute, openTurnNumber } from './work.js'
+import { livePhaseForSpeech, liveWorkRoute } from './work.js'
 import { type LiveUiEvent } from './events.js'
 import { LiveVoiceError } from './failure.js'
 import {
@@ -83,6 +83,7 @@ import {
   joinVoiceSegments,
   openVoiceDomain,
   PTT_COMMIT_FRAME_PREFIX,
+  readOpenTurnNumber,
   readSafePulseTag,
   recentTranscript,
   replayLiveUiSnapshot,
@@ -617,10 +618,14 @@ class LiveCallSession {
   private readonly hostCtx: Context | undefined
   private readonly listeners = new Set<(event: LiveUiEvent) => void>()
   private readonly offAgent: () => void
-  private sendChain: Promise<void> = Promise.resolve()
+  private readonly sendQueue: LiveClientMessage[] = []
+  private sendQueueHead = 0
+  private sendDrainPromise: Promise<void> | undefined
   private readonly instructionRefresher: InstructionRefreshCoordinator
   private lastDomainJson: string | undefined
-  private audioChain: Promise<void> = Promise.resolve()
+  private readonly audioQueue: Buffer[] = []
+  private audioQueueHead = 0
+  private audioDrainPromise: Promise<void> | undefined
   private audioSocket: AudioSocket | undefined
   private detachAudioSocket: (() => void) | undefined
   private closed = false
@@ -769,8 +774,7 @@ class LiveCallSession {
         }
       }
     }
-    // oxlint-disable-next-line typescript/no-deprecated -- Existing voice admission still derives the open turn from the Session log.
-    this.preexistingTurn = this.provider.sessionOwned ? openTurnNumber(this.agent.session.snapshotEvents()) : undefined
+    this.preexistingTurn = this.provider.sessionOwned ? readOpenTurnNumber(this.hostCtx, this.agent) : undefined
     const offs = [
       this.agent.ctx.on('session/event', (session: Session, event: SessionEvent) => {
         if (session.id !== this.agent.session.id) return
@@ -969,7 +973,11 @@ class LiveCallSession {
       this.restoreDowngradedReasoningIfNeeded()
     }
     const attempt = (async () => {
-      await drainWithTimeout(this.sendChain, SEND_CHAIN_CLOSE_TIMEOUT_MS)
+      await drainWithTimeout(this.sendDrainPromise ?? Promise.resolve(), SEND_CHAIN_CLOSE_TIMEOUT_MS)
+      this.sendQueue.length = 0
+      this.sendQueueHead = 0
+      this.audioQueue.length = 0
+      this.audioQueueHead = 0
       this.abort.abort()
       const socket = this.audioSocket
       this.detachAudio()
@@ -1118,14 +1126,14 @@ class LiveCallSession {
       if (classifyVoiceUtterance(pending.final.text) === 'greeting' && pending.delegation !== undefined) {
         if (!this.provider.sessionOwned) this.recordOmniTranscript(pending.final.text)
         if (pending.delegation.segmentId !== undefined && pending.delegation.segmentId !== pending.final.id) {
-          this.fallbackVoiceItems.add(pending.delegation.segmentId)
+          addToBoundedSet(this.fallbackVoiceItems, pending.delegation.segmentId, 256)
         }
         this.acceptDelegation(pending.delegation.id, pending.delegation.text, pending.delegation.segmentId)
       } else {
         this.acceptFinalTranscript(pending.final.id, pending.final.text, pending.final.observedAt)
       }
     } else if (pending.delegation !== undefined) {
-      if (pending.delegation.segmentId !== undefined) this.fallbackVoiceItems.add(pending.delegation.segmentId)
+      if (pending.delegation.segmentId !== undefined) addToBoundedSet(this.fallbackVoiceItems, pending.delegation.segmentId, 256)
       this.acceptDelegation(pending.delegation.id, pending.delegation.text, pending.delegation.segmentId)
     }
   }
@@ -1148,12 +1156,38 @@ class LiveCallSession {
   }
 
   private queueAudio(pcm16: Buffer): void {
+    if (this.closed || this.closing) return
+    if (this.audioQueue.length - this.audioQueueHead >= 512) {
+      this.audioQueueHead += 1
+    }
+    this.audioQueue.push(pcm16)
+    if (this.audioDrainPromise !== undefined) return
     const provider = this.provider
-    this.audioChain = this.audioChain
-      .then(async () => {
-        if (!this.closed && !this.closing) await provider.sendAudio(pcm16)
-      })
-      .catch((error: unknown) => { this.fail(error instanceof Error ? error.message : String(error)) })
+    const run = async (): Promise<void> => {
+      try {
+        while (this.audioQueueHead < this.audioQueue.length) {
+          const chunk = this.audioQueue[this.audioQueueHead]
+          this.audioQueueHead += 1
+          if (this.audioQueueHead > 64 && this.audioQueueHead * 2 >= this.audioQueue.length) {
+            this.audioQueue.splice(0, this.audioQueueHead)
+            this.audioQueueHead = 0
+          }
+          if (!this.closed && !this.closing) {
+            await provider.sendAudio(chunk)
+          }
+        }
+      } catch (error: unknown) {
+        this.fail(error instanceof Error ? error.message : String(error))
+      } finally {
+        this.audioQueue.length = 0
+        this.audioQueueHead = 0
+        if (this.audioDrainPromise === drain) {
+          this.audioDrainPromise = undefined
+        }
+      }
+    }
+    const drain = run()
+    this.audioDrainPromise = drain
   }
 
   handleLiveEvent(event: LiveServerEvent): void {
@@ -1237,7 +1271,7 @@ class LiveCallSession {
 
   private handleDelegation(event: Extract<LiveServerEvent, { type: 'delegation.created' }>): void {
     if (this.seenDelegationIds.has(event.item.id)) return
-    this.seenDelegationIds.add(event.item.id)
+    addToBoundedSet(this.seenDelegationIds, event.item.id, 256)
     let request = ''
     for (const content of event.item.content) {
       request += `${request ? '\n' : ''}${content.text}`
@@ -1275,7 +1309,7 @@ class LiveCallSession {
     if (messageId !== undefined) {
       utterance.dispatchedMessageId = messageId
       if (segmentId !== undefined) {
-        this.fallbackDelegationMessageBySegment.set(segmentId, messageId)
+        setInBoundedMap(this.fallbackDelegationMessageBySegment, segmentId, messageId, 256)
       }
     }
   }
@@ -1309,8 +1343,7 @@ class LiveCallSession {
     const trace = existingTrace ?? this.traces.createTrace()
     this.traces.byMessageId.set(messageId, trace)
     const route = liveWorkRoute(this.agent.status) === 'steer'
-      // oxlint-disable-next-line typescript/no-deprecated -- Existing voice steering still checks the open turn from the Session log.
-      && openTurnNumber(this.agent.session.snapshotEvents()) !== undefined
+      && readOpenTurnNumber(this.hostCtx, this.agent) !== undefined
       ? 'steer'
       : 'followup'
     const receipt = this.receiptLog.create({
@@ -1355,7 +1388,7 @@ class LiveCallSession {
     this.syncSilentState()
     if (event.type === 'tool/result') {
       if (this.delegations.active || this.traces.bySessionTurn.has(event.data.turn)) {
-        this.sessionTurnsWithTools.add(event.data.turn)
+        addToBoundedSet(this.sessionTurnsWithTools, event.data.turn, 256)
         const trace = this.traces.bySessionTurn.get(event.data.turn)
         if (trace !== undefined) trace.lastToolEndAt = Date.now()
       }
@@ -1379,7 +1412,7 @@ class LiveCallSession {
     if (event.type === 'assistant/message') {
       const text = textFromBlocks(event.data.message.content)
       if (hasToolCalls(event.data.message.content)) {
-        this.sessionTurnsWithTools.add(event.data.turn)
+        addToBoundedSet(this.sessionTurnsWithTools, event.data.turn, 256)
         this.fanout(this.delegations.commentaryAudience(event.data.turn), text, 'commentary')
       } else {
         if (this.sessionTurnsWithTools.has(event.data.turn)) {
@@ -1425,7 +1458,7 @@ class LiveCallSession {
     if (seen.has(id)) return
     const content = text.trim()
     if (!content) return
-    seen.add(id)
+    addToBoundedSet(seen, id, 256)
     if (this.fallbackVoiceItems.delete(id)) {
       const fallbackMessageId = this.fallbackDelegationMessageBySegment.get(id)
       if (fallbackMessageId !== undefined) {
@@ -1588,14 +1621,14 @@ class LiveCallSession {
       return
     }
     if (event.type === 'tool/result') {
-      this.sessionTurnsWithTools.add(event.data.turn)
+      addToBoundedSet(this.sessionTurnsWithTools, event.data.turn, 256)
       const trace = this.traces.bySessionTurn.get(event.data.turn)
       if (trace !== undefined) trace.lastToolEndAt = Date.now()
       return
     }
     if (event.type === 'assistant/message') {
       const toolCalls = hasToolCalls(event.data.message.content)
-      if (toolCalls) this.sessionTurnsWithTools.add(event.data.turn)
+      if (toolCalls) addToBoundedSet(this.sessionTurnsWithTools, event.data.turn, 256)
       const text = toolCalls ? '' : textFromBlocks(event.data.message.content).trim()
       if (!toolCalls && text && this.sessionTurnsWithTools.has(event.data.turn)) {
         this.traces.markToolsDone(this.traces.bySessionTurn.get(event.data.turn))
@@ -1761,13 +1794,35 @@ class LiveCallSession {
   }
 
   private queueSend(message: LiveClientMessage): void {
-    const provider = this.provider
     if (this.closed) return
-    this.sendChain = this.sendChain
-      .then(async () => {
-        if (!this.closed) await provider.send(message)
-      })
-      .catch((error: unknown) => { this.fail(error instanceof Error ? error.message : String(error)) })
+    this.sendQueue.push(message)
+    if (this.sendDrainPromise !== undefined) return
+    const provider = this.provider
+    const run = async (): Promise<void> => {
+      try {
+        while (this.sendQueueHead < this.sendQueue.length) {
+          const next = this.sendQueue[this.sendQueueHead]
+          this.sendQueueHead += 1
+          if (this.sendQueueHead > 64 && this.sendQueueHead * 2 >= this.sendQueue.length) {
+            this.sendQueue.splice(0, this.sendQueueHead)
+            this.sendQueueHead = 0
+          }
+          if (!this.closed) {
+            await provider.send(next)
+          }
+        }
+      } catch (error: unknown) {
+        this.fail(error instanceof Error ? error.message : String(error))
+      } finally {
+        this.sendQueue.length = 0
+        this.sendQueueHead = 0
+        if (this.sendDrainPromise === drain) {
+          this.sendDrainPromise = undefined
+        }
+      }
+    }
+    const drain = run()
+    this.sendDrainPromise = drain
   }
 
   private settleOwnedIdlePhase(): void {

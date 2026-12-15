@@ -16,6 +16,7 @@ import {
   settleRunResult,
   subprocessRunHandle,
 } from '../src/index.ts'
+import { assertUsableCwdAsync } from '../src/out-of-process.ts'
 
 describe('NO_START_CAPABILITIES', () => {
   it('advertises nothing and is frozen (shared by every out-of-process backend)', () => {
@@ -69,6 +70,14 @@ describe('child cwd resolution', () => {
       chmodSync(tmp, 0o700)
       rmSync(tmp, { recursive: true, force: true })
     }
+  })
+
+  it('validates cwd asynchronously via assertUsableCwdAsync', async () => {
+    await expect(assertUsableCwdAsync('p', 'config cwd', tmpdir())).resolves.toBe(tmpdir())
+    await expect(assertUsableCwdAsync('p', 'config cwd', 'relative/path')).rejects.toThrow('must be an absolute path')
+    await expect(
+      assertUsableCwdAsync('p', 'config cwd', join(tmpdir(), 'dsh-no-such-dir-xyz')),
+    ).rejects.toThrow('not an accessible directory')
   })
 
 

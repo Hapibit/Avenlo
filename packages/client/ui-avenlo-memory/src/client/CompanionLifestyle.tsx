@@ -249,13 +249,11 @@ export function CompanionLifestyle({
       </div>}
       {lateNotice !== null && <p className={css.note} role={lateNotice.kind === 'error' ? 'alert' : 'status'}>{lateNotice.text}</p>}
     </section>}
-    <div className={css.subtabs}>
-      <HomeTabs label={t('companionNavigation')} value={tab} onChange={setTab} items={[
-        { value: 'body', label: t('lifeBodyNow'), id: `${tabId}-body`, panelId: `${tabId}-body-panel` },
-        { value: 'life', label: t('lifeDiaryReview'), id: `${tabId}-life`, panelId: `${tabId}-life-panel` },
-        { value: 'schedule', label: t('lifeRoutine'), id: `${tabId}-schedule`, panelId: `${tabId}-schedule-panel` },
-      ]} />
-    </div>
+    <HomeTabs label={t('companionNavigation')} value={tab} onChange={setTab} items={[
+      { value: 'body', label: t('lifeBodyNow'), id: `${tabId}-body`, panelId: `${tabId}-body-panel` },
+      { value: 'life', label: t('lifeDiaryReview'), id: `${tabId}-life`, panelId: `${tabId}-life-panel` },
+      { value: 'schedule', label: t('lifeRoutine'), id: `${tabId}-schedule`, panelId: `${tabId}-schedule-panel` },
+    ]} />
     <div role="tabpanel" id={`${tabId}-${tab}-panel`} aria-labelledby={`${tabId}-${tab}`}>
       <LifestylePanels
         active={active}

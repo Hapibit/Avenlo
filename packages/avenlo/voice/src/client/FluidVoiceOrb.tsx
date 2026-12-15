@@ -242,6 +242,7 @@ export function FluidVoiceOrb({
     let smoothed = 0
     let hasRendered = false
     let pendingReducedRedraw = false
+    let darkTheme = isDarkVoiceTheme()
     const startAt = performance.now()
     const harmonicSteps = size <= 28 ? 32 : 96
     const isHidden = (): boolean => typeof document !== 'undefined' && document.hidden
@@ -291,7 +292,7 @@ export function FluidVoiceOrb({
       }
       smoothed = reducedMotion ? targetEnergy : smoothed + (targetEnergy - smoothed) * 0.14
 
-      const palette = selectOrbPalette(curPhase)
+      const palette = selectOrbPalette(curPhase, darkTheme)
       const cx = size / 2
       const cy = size / 2
       const sphereR = size * 0.36 * (1 + smoothed * 0.08)
@@ -429,6 +430,7 @@ export function FluidVoiceOrb({
     }
     const themeObserver = typeof MutationObserver === 'function' && typeof document !== 'undefined'
       ? new MutationObserver(() => {
+        darkTheme = isDarkVoiceTheme()
         if (reducedMotion) requestReducedRedraw()
       })
       : undefined
@@ -441,6 +443,7 @@ export function FluidVoiceOrb({
       ? window.matchMedia('(prefers-color-scheme: dark)')
       : undefined
     const onColorSchemeChange = (): void => {
+      darkTheme = isDarkVoiceTheme()
       if (reducedMotion) requestReducedRedraw()
     }
     if (colorSchemeQuery !== undefined && typeof colorSchemeQuery.addEventListener === 'function') {

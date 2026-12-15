@@ -13,10 +13,12 @@ import {
   type PendingDistillContext,
 } from './distill-context.ts'
 import type { EdgeRoutingMode } from './edge-path.ts'
-import { downloadGraphPng, downloadGraphSvg } from './export-image.ts'
 import { formatSourceRef, fromGraph, isMaterialNode, type GraphSourceRef } from './graph.ts'
 import {
   buildGraphExportArtifact,
+  downloadGraphPng,
+  downloadGraphSvg,
+  triggerBlobDownload,
   type GraphExportAction,
   type GraphExportSvgTheme,
 } from './graph-export.ts'
@@ -83,23 +85,24 @@ export interface GraphSessionActionsController {
  * @param params - Session context, graph store, remote bridge, and shared action lock.
  * @returns Pending distillation state and memoized action handlers.
  */
-export function useGraphSessionActions({
-  sessionId,
-  store,
-  fileName,
-  displayTitle,
-  routingMode,
-  selection,
-  t,
-  rpcSignal,
-  flushSave,
-  selectOnly,
-  parentGraphPath,
-  parentNodeId,
-  sendTargetId,
-  sendTargetTitle,
-  sessionActionLockRef,
-}: UseGraphSessionActionsParams): GraphSessionActionsController {
+export function useGraphSessionActions(params: UseGraphSessionActionsParams): GraphSessionActionsController {
+  const {
+    sessionId,
+    store,
+    fileName,
+    displayTitle,
+    routingMode,
+    selection,
+    t,
+    rpcSignal,
+    flushSave,
+    selectOnly,
+    parentGraphPath,
+    parentNodeId,
+    sendTargetId,
+    sendTargetTitle,
+    sessionActionLockRef,
+  } = params
   const lastCoEditNoticeAtRef = useRef<number>(0)
   const exportStatusTimerRef = useRef<number | undefined>(undefined)
 
@@ -186,7 +189,12 @@ export function useGraphSessionActions({
   }, [])
 
   const snapshotSelectionState = useCallback((current = store.getState()) => buildSelectionState({
-    name: current.fileName,
+    name: friendlyGraphTitle(
+      current.documentMeta.name,
+      current.fileName,
+      current.workspaceFilePath,
+      t('sessionGraphFallback'),
+    ),
     graphType: current.graphType,
     dirty: current.dirty,
     savedToFile: current.fileHandle !== undefined || current.workspaceFilePath !== undefined,
@@ -196,7 +204,7 @@ export function useGraphSessionActions({
     parentNodeId: current.documentMeta.parentNodeId ?? parentNodeId,
     nodes: current.nodes,
     edges: current.edges,
-  }), [parentGraphPath, parentNodeId, store])
+  }), [parentGraphPath, parentNodeId, store, t])
 
   const sendGraphToSession = useCallback(async (intent: SendIntent) => {
     if (sessionActionLockRef.current) return
@@ -577,16 +585,6 @@ export function useGraphSessionActions({
     }
   }, [store])
 
-  const triggerTextDownload = useCallback((content: string, mimeType: string, filename: string): void => {
-    const blob = new Blob([content], { type: mimeType })
-    const url = URL.createObjectURL(blob)
-    const anchor = document.createElement('a')
-    anchor.href = url
-    anchor.download = filename
-    anchor.click()
-    window.setTimeout(() => { URL.revokeObjectURL(url) }, 1000)
-  }, [])
-
   const handleExportAction = useCallback(async (action: GraphExportAction): Promise<void> => {
     const doc = buildGraphExportDocument(store.getState(), displayTitle)
     if (doc.nodes.length === 0) return
@@ -610,12 +608,12 @@ export function useGraphSessionActions({
       const artifact = action.format === 'svg'
         ? buildGraphExportArtifact(doc, 'svg', { theme })
         : buildGraphExportArtifact(doc, 'markdown')
-      triggerTextDownload(artifact.content, artifact.mimeType, artifact.filename)
+      triggerBlobDownload(new Blob([artifact.content], { type: artifact.mimeType }), artifact.filename)
       showBriefExportStatus(action.format === 'svg' ? 'exportedSvg' : 'exportedMarkdown')
     } catch {
       store.setStatus({ key: action.kind === 'copy' ? 'exportCopyFailed' : 'exportGraphFailed' })
     }
-  }, [displayTitle, showBriefExportStatus, store, triggerTextDownload])
+  }, [displayTitle, showBriefExportStatus, store])
 
   const handleExportSvg = useCallback(() => {
     try {

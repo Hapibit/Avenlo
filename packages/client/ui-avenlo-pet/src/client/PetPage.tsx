@@ -1,5 +1,5 @@
 /** Settings-section entry for the pet owner's controls. */
-import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import { Button, Checkbox, Input } from '@deepseek-ai/dsh-client-ui-primitives'
@@ -188,7 +188,11 @@ export function PetPage({
   }, [])
 
   const currentRevision = data?.revision ?? null
-  const currentProfileSnapshot = data === undefined ? null : JSON.stringify(data.profile)
+  const currentProfile = data?.profile
+  const currentProfileSnapshot = useMemo(
+    () => (currentProfile === undefined ? null : JSON.stringify(currentProfile)),
+    [currentProfile],
+  )
   const profileDraft = profileEdit ?? data?.profile ?? null
   const fieldId = useId()
   const greetingHelpId = useId()
@@ -381,15 +385,9 @@ export function PetPage({
     return saved.revision
   }
 
+  const validProfile = validPetName && validSizePx && validNumericProfile && validAutomaticInterval && greetingLineError === undefined
   const saveProfile = (): void => {
-    const canSaveProfile = profileDraft !== null
-      && data !== undefined
-      && validPetName
-      && validSizePx
-      && validNumericProfile
-      && validAutomaticInterval
-      && greetingLineError === undefined
-    if (!canSaveProfile) return
+    if (profileDraft === null || data === undefined || !validProfile) return
     const profile: PetProfile = {
       ...profileDraft,
       name: profileDraft.name.trim(),
@@ -584,7 +582,7 @@ export function PetPage({
             aria-label={`${t('selectPet')} ${pet.name}`}
             onClick={() => { choosePet(pet.petId) }}
           >
-            {t('petTabLabel', { name: pet.name, width: pet.placement.width })}
+            {t('petTabLabel', { name: pet.name })}
           </button>)}
           <button
             type="button"
@@ -674,95 +672,35 @@ export function PetPage({
       <p className={css.hint}>{t('profileConflictHint')}</p>
     )}
     {data !== undefined && <>
-      {hasUnsavedChanges && (
-        <section aria-label={t('unsavedChangesTitle')} className={css.unsavedBar}>
-          <span className={css.hint}>{t('unsavedChangesTitle')}</span>
-          <div className={css.toolbar}>
-            <Button
-              size="sm"
-              variant="primary"
-              disabled={
-                !ready
-                || !validPetName
-                || !validSizePx
-                || !validNumericProfile
-                || !validAutomaticInterval
-                || greetingLineError !== undefined
-              }
-              title={
-                (!validPetName || !validSizePx || !validNumericProfile || !validAutomaticInterval || greetingLineError !== undefined)
-                  ? t('disabledHintFixInvalidFields')
-                  : undefined
-              }
-              onClick={saveProfile}
-            >
-              {t('save')}
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={!ready}
-              onClick={() => {
-                setFollowCompanion(false)
-                setProfileEdit(null)
-                setSizePxTextDraft(null)
-                setNumericProfileDrafts({})
-                setGridDrafts({})
-                setProfileBaseRevision(null)
-                setProfileBaseSnapshot(null)
-                setIntervalEdit(null)
-              }}
-            >
-              {t('discardChanges')}
-            </Button>
-          </div>
-        </section>
-      )}
-      <PetAppearanceSummaryCard
-        data={data}
-        ready={ready}
-        desktopAvailable={desktopAvailable}
-        t={t}
-        onToggleEnabled={() => { void update({ enabled: !data.enabled }) }}
-      />
+      <PetAppearanceSummaryCard data={data} t={t} />
 
       <section className={css.card}>
         <div className={css.cardHead}>
           <div className={css.cardTitleGroup}>
             <h2>{t('configTitle')}</h2>
           </div>
-          {!hasUnsavedChanges && (
-            <div className={css.cardActions}>
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={
-                  !ready
-                  || profileDraft === null
-                  || !validPetName
-                  || !validSizePx
-                  || !validNumericProfile
-                  || !validAutomaticInterval
-                  || greetingLineError !== undefined
-                }
-                title={
-                  (!validPetName || !validSizePx || !validNumericProfile || !validAutomaticInterval || greetingLineError !== undefined)
-                    ? t('disabledHintFixInvalidFields')
-                    : undefined
-                }
-                onClick={saveProfile}
-              >
-                {t('save')}
-              </Button>
-            </div>
-          )}
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={!ready || !desktopAvailable || (data.appearance === null && data.pendingAppearance === null)}
+            title={
+              !desktopAvailable
+                ? t('disabledHintDesktopOnly')
+                : (data.appearance === null && data.pendingAppearance === null)
+                  ? t('disabledHintNeedsAppearance')
+                  : undefined
+            }
+            onClick={() => { void update({ enabled: !data.enabled }) }}
+          >
+            {t(data.enabled ? 'hide' : 'show')}
+          </Button>
         </div>
         {collection === undefined && <><div className={css.kindTabs}>
           <span className={css.kindTabActive}>{t('builtin')}</span>
         </div>
         <div className={css.petTabs}>
           <span className={css.tabsLabel}>{t('petList')}</span>
-          <span className={css.petTabActive}>{t('petTabLabel', { name: data.profile.name, width: data.placement.width })}</span>
+          <span className={css.petTabActive}>{t('petTabLabel', { name: data.profile.name })}</span>
         </div></>}
         {profileDraft !== null && <>
           <div className={css.topRow}>
@@ -799,13 +737,14 @@ export function PetPage({
                     <button
                       type="button"
                       className={css.inlineLinkBtn}
-                      disabled={!ready}
+                      disabled={!ready || parsedSizePx === DEFAULT_PET_SIZE_PX}
                       onClick={() => { setSizePxText(String(DEFAULT_PET_SIZE_PX)) }}
                     >
                       {t('restoreDefaultSize')}
                     </button>
                   </div>
                   <Input
+                    className={css.pixelInput ?? ''}
                     id={`pet-size-${petId}`}
                     type="number"
                     min={1}
@@ -852,6 +791,7 @@ export function PetPage({
               <label htmlFor={`${fieldId}-offset-x`} className={css.field}>
                 <span className={css.fieldLabel}>{t('offsetX')}</span>
                 <Input
+                  className={css.pixelInput ?? ''}
                   id={`${fieldId}-offset-x`}
                   type="number"
                   aria-invalid={!validOffsetX || undefined}
@@ -865,6 +805,7 @@ export function PetPage({
               <label htmlFor={`${fieldId}-offset-y`} className={css.field}>
                 <span className={css.fieldLabel}>{t('offsetY')}</span>
                 <Input
+                  className={css.pixelInput ?? ''}
                   id={`${fieldId}-offset-y`}
                   type="number"
                   aria-invalid={!validOffsetY || undefined}
@@ -1139,6 +1080,40 @@ export function PetPage({
           </div>
         </div>
       </details>
+
+      <section className={css.saveBar} aria-label={hasUnsavedChanges ? t('unsavedChangesTitle') : undefined}>
+        {hasUnsavedChanges && (
+          <>
+            <span className={css.hint}>{t('unsavedChangesTitle')}</span>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={!ready}
+              onClick={() => {
+                setFollowCompanion(false)
+                setProfileEdit(null)
+                setSizePxTextDraft(null)
+                setNumericProfileDrafts({})
+                setGridDrafts({})
+                setProfileBaseRevision(null)
+                setProfileBaseSnapshot(null)
+                setIntervalEdit(null)
+              }}
+            >
+              {t('discardChanges')}
+            </Button>
+          </>
+        )}
+        <Button
+          variant="primary"
+          className={css.saveProfile}
+          disabled={!ready || profileDraft === null || !validProfile}
+          title={validProfile ? undefined : t('disabledHintFixInvalidFields')}
+          onClick={saveProfile}
+        >
+          {t('save')}
+        </Button>
+      </section>
     </>}
   </main></div>
 }

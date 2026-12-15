@@ -85,7 +85,6 @@ export const stateLabels: Record<string, LifeKey> = {
   dominance: 'lifeDominance',
 }
 
-// home@1.3.4 BodyTab.vBar (1051–1064): keep the source's indicator palette.
 /** 生理递质与情绪衍生指标对应的进度条色板映射。 */
 export const metricTones: Record<string, MeterTone> = {
   dopamine: 'blue',
@@ -132,6 +131,11 @@ export function vitalReservePercent(raw: number): number {
   return Math.round((1 - clampVitalUnit(raw)) * 100)
 }
 
+/** 活力是情绪衍生指标，告警阈值独立于饱腹度、水分和精力等身体储备。 */
+export function energyTone(percent: number): MeterTone {
+  return percent < 25 ? 'rose' : percent < 45 ? 'amber' : 'green'
+}
+
 /**
  * 将正向身体储备百分比（饱腹度、水分、精力）映射为统一的语义进度条色调。
  * @param percent - 0–100 的正向储备百分比，数值越高状态越好。
@@ -158,35 +162,62 @@ export function stressTone(value: number): MeterTone {
 /**
  * 按情绪标签语义映射展示 Tag 色调，避免受排序变动影响外观。
  * @param label - 宿主返回的情绪文本标签。
- * @returns 对应的语义 Tag 色调。
+ * @returns 通用 Tag 状态与更细的情绪分组，供体征和日记共用。
  */
-export function emotionTone(label: string): 'info' | 'success' | 'warning' | 'neutral' {
+export function emotionTone(label: string): {
+  tone: 'info' | 'success' | 'warning' | 'neutral'
+  mood: 'calm' | 'safe' | 'happy' | 'warm' | 'sleepy' | 'tender' | 'tense' | 'subdued' | 'unknown'
+} {
   switch (label.trim().toLowerCase()) {
     case '平静':
+    case '轻松':
     case 'calm':
     case 'peaceful':
-      return 'info'
+      return { tone: 'info', mood: 'calm' }
     case '安心':
     case 'safe':
     case 'reassured':
-      return 'success'
+      return { tone: 'success', mood: 'safe' }
     case '幸福':
     case 'happy':
     case 'happiness':
     case '满足':
     case 'content':
     case 'satisfied':
-    case '温暖':
-    case 'warm':
+    case '开心':
     case '愉悦':
     case 'cheerful':
+      return { tone: 'warning', mood: 'happy' }
+    case '温暖':
+    case 'warm':
+    case '兴奋':
+      return { tone: 'warning', mood: 'warm' }
     case '困倦':
     case '疲惫':
     case 'sleepy':
     case 'tired':
-      return 'warning'
+    case '累坏':
+      return { tone: 'warning', mood: 'sleepy' }
+    case '心动':
+    case '害羞':
+      return { tone: 'info', mood: 'tender' }
+    case '焦虑':
+    case '惊慌':
+    case '恼火':
+    case '饿怒':
+    case '生气':
+    case '担心':
+    case '吃醋':
+      return { tone: 'warning', mood: 'tense' }
+    case '委屈':
+    case '低落':
+    case '想哭':
+    case '害怕':
+    case '恐惧':
+    case '冷战':
+      return { tone: 'neutral', mood: 'subdued' }
     default:
-      return 'neutral'
+      return { tone: 'neutral', mood: 'unknown' }
   }
 }
 

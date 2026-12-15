@@ -456,12 +456,9 @@ describe('M1: recordRetrievalFeedback preserves record.beliefState & single-scan
       }
       expect(checker.checkRecord(rec, r).state).toBe('live')
     }
-    const internal = checker as unknown as {
-      readonly realRootCache: Map<string, string | null>
-      readonly resolvedRootCache: Map<string, string>
-    }
-    expect(internal.realRootCache.size).toBeLessThanOrEqual(2)
-    expect(internal.resolvedRootCache.size).toBeLessThanOrEqual(2)
+    const { realRootCacheSize, resolvedRootCacheSize } = checker.getRootCacheSizes()
+    expect(realRootCacheSize).toBeLessThanOrEqual(2)
+    expect(resolvedRootCacheSize).toBeLessThanOrEqual(2)
   })
 })
 

@@ -1,16 +1,28 @@
 /** 零 Token 本地确定性关系成长阶段推演与共同里程碑计算。 */
 import { readBodyInteractionCounts, type BodyOverview } from './body-state.ts'
-import { builtinLifeSource, type DiaryEntry, type LifeOverview, type PromiseItem } from './life.ts'
+import { builtinLifeSource, type DiaryEntry, type LifeOverview, type PromiseItem, type Review } from './life.ts'
 import type {
   CompanionRelationshipMilestone,
   CompanionRelationshipStageId,
   CompanionRelationshipSummary,
 } from './types.ts'
 
+/** 关系成长阶段计算所需的轻量生活计量摘要，避免全量深克隆日记与日计划历史。 */
+export interface RelationshipLifeDigest {
+  readonly authenticDiaryCount: number
+  readonly firstDiary?: { readonly date: string; readonly createdAt: number }
+  readonly earliestDiaryDayIndex?: number
+  readonly promisesCount: number
+  readonly promisesKeptCount: number
+  readonly firstKeptPromiseAt?: number
+  readonly earliestPromiseCreatedAt?: number
+  readonly reviewsCount: number
+}
+
 /** 计算搭子关系成长摘要与里程碑所需的只读本地输入。 */
 export interface RelationshipSummaryInput {
-  readonly body: BodyOverview
-  readonly life: LifeOverview
+  readonly body: Pick<BodyOverview, 'config' | 'day'>
+  readonly life: Pick<LifeOverview, 'diary' | 'promises' | 'reviews'> | RelationshipLifeDigest
   readonly now?: number
   /** 可选：跨会话长期记忆摘要条数，用于让高频深度协作的用户也能自然推进关系阶段。 */
   readonly sharedMemoryCount?: number
@@ -112,27 +124,88 @@ function resolveTodayDayIndex(bodyDay: string, explicitNow: number | undefined):
   return dayIndexFromTimestamp(Date.now()) ?? 0
 }
 
-function authenticDiaries(diary: readonly DiaryEntry[]): DiaryEntry[] {
-  return diary.filter(entry => entry.source !== builtinLifeSource && entry.text.trim().length > 0)
+function isRelationshipLifeDigest(
+  life: Pick<LifeOverview, 'diary' | 'promises' | 'reviews'> | RelationshipLifeDigest,
+): life is RelationshipLifeDigest {
+  return 'authenticDiaryCount' in life
 }
 
-function resolveCompanionDays(
+/**
+ * 纯内存聚合关系成长所需的日记/约定/复盘只读计量摘要，不拷贝正文或历史日程。
+ * @param life - 日记、约定与复盘只读列表或记录映射。
+ * @returns 用于 {@link computeRelationshipSummary} 的紧凑计量摘要。
+ */
+export function summarizeRelationshipLife(life: {
+  readonly diary: readonly DiaryEntry[]
+  readonly promises: readonly PromiseItem[]
+  readonly reviews: readonly Review[] | Readonly<Record<string, Review>>
+}): RelationshipLifeDigest {
+  let authenticDiaryCount = 0
+  let firstDiary: { readonly date: string; readonly createdAt: number } | undefined
+  let earliestDiaryDayIndex: number | undefined
+  for (const entry of life.diary) {
+    if (entry.source === builtinLifeSource || entry.text.trim().length === 0) continue
+    authenticDiaryCount += 1
+    if (
+      firstDiary === undefined
+      || entry.date.localeCompare(firstDiary.date) < 0
+      || (entry.date === firstDiary.date && entry.createdAt < firstDiary.createdAt)
+    ) {
+      firstDiary = { date: entry.date, createdAt: entry.createdAt }
+    }
+    const dayIdx = dayIndexFromDateKey(entry.date)
+      ?? (entry.createdAt > 0 ? dayIndexFromTimestamp(entry.createdAt) : null)
+    if (dayIdx !== null && (earliestDiaryDayIndex === undefined || dayIdx < earliestDiaryDayIndex)) {
+      earliestDiaryDayIndex = dayIdx
+    }
+  }
+
+  let promisesKeptCount = 0
+  let firstKeptPromiseAt: number | undefined
+  let earliestPromiseCreatedAt: number | undefined
+  for (const item of life.promises) {
+    const createdAt = positiveTimestamp(item.createdAt)
+    if (createdAt !== undefined && (earliestPromiseCreatedAt === undefined || createdAt < earliestPromiseCreatedAt)) {
+      earliestPromiseCreatedAt = createdAt
+    }
+    if (item.status === 'done') {
+      promisesKeptCount += 1
+      const at = positiveTimestamp(item.doneAt > 0 ? item.doneAt : item.createdAt)
+      if (at !== undefined && (firstKeptPromiseAt === undefined || at < firstKeptPromiseAt)) {
+        firstKeptPromiseAt = at
+      }
+    }
+  }
+
+  const reviewsCount = Array.isArray(life.reviews)
+    ? life.reviews.length
+    : Object.keys(life.reviews).length
+
+  return {
+    authenticDiaryCount,
+    ...(firstDiary === undefined ? {} : { firstDiary }),
+    ...(earliestDiaryDayIndex === undefined ? {} : { earliestDiaryDayIndex }),
+    promisesCount: life.promises.length,
+    promisesKeptCount,
+    ...(firstKeptPromiseAt === undefined ? {} : { firstKeptPromiseAt }),
+    ...(earliestPromiseCreatedAt === undefined ? {} : { earliestPromiseCreatedAt }),
+    reviewsCount,
+  }
+}
+
+function resolveCompanionDaysFromDigest(
   firstMetAt: number,
-  diaries: readonly DiaryEntry[],
+  earliestDiaryDayIndex: number | undefined,
   todayIndex: number,
 ): number {
-  const candidates: number[] = []
+  let earliest = earliestDiaryDayIndex
   if (firstMetAt > 0) {
     const metIndex = dayIndexFromTimestamp(firstMetAt)
-    if (metIndex !== null) candidates.push(metIndex)
+    if (metIndex !== null && (earliest === undefined || metIndex < earliest)) {
+      earliest = metIndex
+    }
   }
-  for (const entry of diaries) {
-    const entryIndex = dayIndexFromDateKey(entry.date)
-      ?? (entry.createdAt > 0 ? dayIndexFromTimestamp(entry.createdAt) : null)
-    if (entryIndex !== null) candidates.push(entryIndex)
-  }
-  if (candidates.length === 0) return 1
-  const earliest = Math.min(...candidates)
+  if (earliest === undefined) return 1
   return Math.max(1, todayIndex - earliest + 1)
 }
 
@@ -176,14 +249,13 @@ function buildMilestone(
 export function computeRelationshipSummary(input: RelationshipSummaryInput): CompanionRelationshipSummary {
   const counts = readBodyInteractionCounts(input.body.config)
   const intimacy = clampBounded(input.body.config.intimacy, 0, MAX_INTIMACY)
-  const diaries = authenticDiaries(input.life.diary)
-  const diaryCount = diaries.length
-  const keptPromises = input.life.promises.filter((item): item is PromiseItem => item.status === 'done')
-  const promisesKept = keptPromises.length
+  const digest = isRelationshipLifeDigest(input.life) ? input.life : summarizeRelationshipLife(input.life)
+  const diaryCount = digest.authenticDiaryCount
+  const promisesKept = digest.promisesKeptCount
   const gentleCount = counts.petCount + counts.sootheCount + counts.treatCount
 
   const todayIndex = resolveTodayDayIndex(input.body.day, input.now)
-  const companionDays = resolveCompanionDays(counts.firstMetAt, diaries, todayIndex)
+  const companionDays = resolveCompanionDaysFromDigest(counts.firstMetAt, digest.earliestDiaryDayIndex, todayIndex)
   const elapsedDays = Math.max(0, companionDays - 1)
 
   const sharedMemoryCount = typeof input.sharedMemoryCount === 'number' && Number.isFinite(input.sharedMemoryCount)
@@ -220,22 +292,19 @@ export function computeRelationshipSummary(input: RelationshipSummaryInput): Com
       100,
     )
 
-  const sortedDiaries = [...diaries].sort((a, b) => a.date.localeCompare(b.date) || a.createdAt - b.createdAt)
-  const firstDiary = sortedDiaries[0]
-  const firstPromiseAt = earliestTimestamp(
-    keptPromises.map(item => (item.doneAt > 0 ? item.doneAt : item.createdAt)),
-  )
+  const firstDiary = digest.firstDiary
+  const firstPromiseAt = digest.firstKeptPromiseAt
   const firstActivityAt = earliestTimestamp([
     counts.firstMetAt,
     firstDiary?.createdAt,
-    ...input.life.promises.map(item => item.createdAt),
+    digest.earliestPromiseCreatedAt,
   ])
   const hasSharedFootprint = intimacy > 0
     || gentleCount > 0
     || counts.tailSlapCount > 0
     || diaryCount > 0
-    || input.life.promises.length > 0
-    || input.life.reviews.length > 0
+    || digest.promisesCount > 0
+    || digest.reviewsCount > 0
     || companionDays >= 2
     || sharedMemoryCount > 0
 

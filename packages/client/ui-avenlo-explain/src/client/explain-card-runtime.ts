@@ -3,7 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExter
 import type * as React from 'react'
 import type {} from '@deepseek-ai/dsh-client-ui-chat/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
-import type { MenuEntry } from '@deepseek-ai/dsh-client-ui-primitives'
+import { isImeComposing, type MenuEntry } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ToolCallViewProps } from '@deepseek-ai/dsh-client-ui-tool/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
@@ -418,22 +418,6 @@ export function deriveReactionTopic(liveState: string, widgetTitle: string): str
 }
 
 /**
- * Check whether a keyboard event belongs to an active IME composition sequence.
- * @param event - DOM or React keyboard event.
- * @returns `true` when IME composition is in progress.
- */
-export function isExplainImeComposing(event: {
-  readonly isComposing?: boolean
-  readonly keyCode?: number
-  readonly nativeEvent?: { readonly isComposing?: boolean; readonly keyCode?: number }
-}): boolean {
-  return event.isComposing === true
-    || event.keyCode === 229
-    || event.nativeEvent?.isComposing === true
-    || event.nativeEvent?.keyCode === 229
-}
-
-/**
  * Extract a validated {@link ExplainTeachingStyle} from a `CustomEvent` detail payload.
  * @param detail - Raw event detail value.
  * @returns Valid teaching style or `undefined`.
@@ -649,19 +633,20 @@ export interface UseExplainLabModalParams {
  * `Escape` layer unwinding, focus restoration, and `Tab` focus trap for the fullscreen lab modal.
  * @param params - Modal visibility state, stage/dialog/button refs, and iframe/dismiss callbacks.
  */
-export function useExplainLabModal({
-  isMounted,
-  isLabExpanded,
-  labModalTitle,
-  t,
-  stagePopoverRef,
-  labDialogRef,
-  expandBtnRef,
-  postExpandToFrame,
-  postMeasureToFrame,
-  dismissLabLayer,
-  onCloseLab,
-}: UseExplainLabModalParams): void {
+export function useExplainLabModal(params: UseExplainLabModalParams): void {
+  const {
+    isMounted,
+    isLabExpanded,
+    labModalTitle,
+    t,
+    stagePopoverRef,
+    labDialogRef,
+    expandBtnRef,
+    postExpandToFrame,
+    postMeasureToFrame,
+    dismissLabLayer,
+    onCloseLab,
+  } = params
   const wasLabExpandedRef = useRef(false)
 
   useLayoutEffect(() => {
@@ -722,7 +707,7 @@ export function useExplainLabModal({
       }
     }
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.defaultPrevented || isExplainImeComposing(event)) return
+      if (event.defaultPrevented || isImeComposing(event)) return
       if (event.key === 'Escape') {
         event.preventDefault()
         event.stopPropagation()
@@ -784,16 +769,17 @@ export interface ExplainFrameLifecycleState {
  * @param params - Pool instance, keys, card container ref, fullscreen flag, and eviction callback.
  * @returns Viewport/mount/sleep flags and an imperative `activateFrame` helper.
  */
-export function useExplainFrameLifecycle({
-  enabled,
-  pool,
-  poolKey,
-  sessionId,
-  cardRef,
-  isLabExpanded,
-  onBeforeEvict,
-  onEvictedCollapse,
-}: UseExplainFrameLifecycleParams): ExplainFrameLifecycleState {
+export function useExplainFrameLifecycle(params: UseExplainFrameLifecycleParams): ExplainFrameLifecycleState {
+  const {
+    enabled,
+    pool,
+    poolKey,
+    sessionId,
+    cardRef,
+    isLabExpanded,
+    onBeforeEvict,
+    onEvictedCollapse,
+  } = params
   const [inViewport, setInViewport] = useState(() => typeof IntersectionObserver !== 'function')
   const [isMounted, setIsMounted] = useState(false)
   const [isSlept, setIsSlept] = useState(false)
@@ -930,30 +916,31 @@ export interface ExplainFrameBridgeHandle {
  * @param params - Active frame metadata, refs, and state update callbacks.
  * @returns Snapshot inspection and restoration handle ({@link ExplainFrameBridgeHandle}).
  */
-export function useExplainFrameBridge({
-  enabled,
-  isMounted,
-  poolKey,
-  frameToken,
-  sessionId,
-  callId,
-  iframeRef,
-  isLabExpandedRef,
-  settledNameRef,
-  latestDraftRef,
-  latestActionsRef,
-  inlineAskDraftSeqRef,
-  dismissLabLayer,
-  notifyDistillCleared,
-  onHeightUpdate,
-  onLiveStateChange,
-  onResetRuntimeErrors,
-  onAppendRuntimeError,
-  onRecentReaction,
-  onPendingSend,
-  onAppendInlineAsk,
-  snapshotStore = explainStateSnapshotStore,
-}: UseExplainFrameBridgeParams): ExplainFrameBridgeHandle {
+export function useExplainFrameBridge(params: UseExplainFrameBridgeParams): ExplainFrameBridgeHandle {
+  const {
+    enabled,
+    isMounted,
+    poolKey,
+    frameToken,
+    sessionId,
+    callId,
+    iframeRef,
+    isLabExpandedRef,
+    settledNameRef,
+    latestDraftRef,
+    latestActionsRef,
+    inlineAskDraftSeqRef,
+    dismissLabLayer,
+    notifyDistillCleared,
+    onHeightUpdate,
+    onLiveStateChange,
+    onResetRuntimeErrors,
+    onAppendRuntimeError,
+    onRecentReaction,
+    onPendingSend,
+    onAppendInlineAsk,
+    snapshotStore = explainStateSnapshotStore,
+  } = params
   const rateGateRef = useRef<PromptRateGate | null>(null)
   rateGateRef.current ??= new PromptRateGate()
   const reactionGateRef = useRef<ReactionRateGate | null>(null)

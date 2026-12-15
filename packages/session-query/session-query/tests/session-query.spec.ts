@@ -117,6 +117,11 @@ class TestPersistence extends SessionPersistence {
   static entries = new Map<SessionIdType, { meta: SessionHeader; events: SessionEvent[] }>()
   static listFailure: unknown
   static listOverride: ((signal?: AbortSignal) => Promise<SessionPersistenceSnapshot[]>) | undefined
+  static statFailure: unknown
+  static statOverride: ((
+    id: SessionIdType,
+    signal?: AbortSignal,
+  ) => Promise<SessionPersistenceSnapshot | undefined>) | undefined
   static readFailure: unknown
   static readEffect: (() => void) | undefined
   static readOverride: ((
@@ -124,22 +129,30 @@ class TestPersistence extends SessionPersistence {
     signal?: AbortSignal,
   ) => Promise<{ meta: SessionHeader; events: SessionEvent[] }>) | undefined
   static afterList: (() => void) | undefined
+  static afterStat: (() => void) | undefined
   static listCalls = 0
+  static statCalls: SessionIdType[] = []
   static readCalls: SessionIdType[] = []
   static listSignals: Array<AbortSignal | undefined> = []
+  static statSignals: Array<AbortSignal | undefined> = []
   static readSignals: Array<AbortSignal | undefined> = []
 
   static reset(entries: readonly { meta: SessionHeader; events: SessionEvent[] }[] = []): void {
     this.entries = new Map(entries.map(entry => [entry.meta.id, structuredClone(entry)]))
     this.listFailure = undefined
     this.listOverride = undefined
+    this.statFailure = undefined
+    this.statOverride = undefined
     this.readFailure = undefined
     this.readEffect = undefined
     this.readOverride = undefined
     this.afterList = undefined
+    this.afterStat = undefined
     this.listCalls = 0
+    this.statCalls = []
     this.readCalls = []
     this.listSignals = []
+    this.statSignals = []
     this.readSignals = []
   }
 
@@ -157,10 +170,17 @@ class TestPersistence extends SessionPersistence {
     return Promise.resolve(new TestHandle(id, structuredClone(entry.meta), access))
   }
 
-  stat(id: SessionIdType): Promise<SessionPersistenceSnapshot | undefined> {
+  stat(id: SessionIdType, options?: { signal?: AbortSignal }): Promise<SessionPersistenceSnapshot | undefined> {
+    TestPersistence.statCalls.push(id)
+    TestPersistence.statSignals.push(options?.signal)
+    if (TestPersistence.statOverride !== undefined) return TestPersistence.statOverride(id, options?.signal)
+    if (TestPersistence.statFailure !== undefined) return rejectUnknown(TestPersistence.statFailure)
     const entry = TestPersistence.entries.get(id)
-    if (entry === undefined) return Promise.resolve(undefined)
-    return Promise.resolve({ header: structuredClone(entry.meta), revision: entryRevision(entry) })
+    const snapshot = entry === undefined
+      ? undefined
+      : { header: structuredClone(entry.meta), revision: entryRevision(entry) }
+    TestPersistence.afterStat?.()
+    return Promise.resolve(snapshot)
   }
 
   list(options?: { signal?: AbortSignal }): Promise<readonly SessionPersistenceSnapshot[]> {
@@ -326,22 +346,23 @@ describe.each(cancellableExactReads)('$name cancellation', ({ inspects, run }) =
 
     await expect(run(ctx, persisted.id, controller.signal)).rejects.toBe(reason)
     expect(TestPersistence.listCalls).toBe(0)
+    expect(TestPersistence.statCalls).toEqual([])
     expect(TestPersistence.readCalls).toEqual([])
   })
 
-  it('forwards in-flight list cancellation and waits for cleanup before rejecting', async () => {
-    const persisted = header('cancelled-exact-list')
+  it('forwards in-flight preflight cancellation and waits for cleanup before rejecting', async () => {
+    const persisted = header('cancelled-exact-preflight')
     TestPersistence.reset([{ meta: persisted, events: eventLog() }])
     const ctx = await liveContext()
     await ctx.plugin(TestPersistence)
     const controller = new AbortController()
-    const reason = new Error('exact read list cancelled in flight')
+    const reason = new Error('exact read preflight cancelled in flight')
     const started = Promise.withResolvers<undefined>()
     const abortObserved = Promise.withResolvers<undefined>()
     const cleanup = Promise.withResolvers<undefined>()
     let active = false
-    TestPersistence.listOverride = async (signal) => {
-      if (signal === undefined) throw new Error('expected exact-read listing signal')
+    const cancelAware = async (signal?: AbortSignal) => {
+      if (signal === undefined) throw new Error('expected exact-read preflight signal')
       active = true
       const aborted = new Promise<void>((resolve) => {
         signal.addEventListener('abort', () => { resolve() }, { once: true })
@@ -352,7 +373,15 @@ describe.each(cancellableExactReads)('$name cancellation', ({ inspects, run }) =
       await cleanup.promise
       active = false
       signal.throwIfAborted()
-      return []
+      return undefined
+    }
+    if (inspects) {
+      TestPersistence.statOverride = (_id, signal) => cancelAware(signal)
+    } else {
+      TestPersistence.listOverride = async (signal) => {
+        await cancelAware(signal)
+        return []
+      }
     }
 
     const pending = run(ctx, persisted.id, controller.signal)
@@ -367,7 +396,12 @@ describe.each(cancellableExactReads)('$name cancellation', ({ inspects, run }) =
 
     expect(settled).toBe(false)
     expect(active).toBe(true)
-    expect(TestPersistence.listSignals).toEqual([controller.signal])
+    if (inspects) {
+      expect(TestPersistence.statSignals).toEqual([controller.signal])
+      expect(TestPersistence.listCalls).toBe(0)
+    } else {
+      expect(TestPersistence.listSignals).toEqual([controller.signal])
+    }
     expect(TestPersistence.readCalls).toEqual([])
 
     cleanup.resolve(undefined)
@@ -415,7 +449,12 @@ describe.each(cancellableExactReads)('$name cancellation', ({ inspects, run }) =
 
     expect(settled).toBe(false)
     expect(active).toBe(true)
-    expect(TestPersistence.listSignals).toEqual([controller.signal])
+    if (inspects) {
+      expect(TestPersistence.statSignals).toEqual([controller.signal])
+      expect(TestPersistence.listCalls).toBe(0)
+    } else {
+      expect(TestPersistence.listSignals).toEqual([controller.signal])
+    }
     expect(TestPersistence.readSignals).toEqual(inspects ? [controller.signal] : [])
 
     release.resolve(undefined)
@@ -465,7 +504,8 @@ describe.each(cancellableExactReads.filter(read => read.inspects))(
 
       expect(settled).toBe(false)
       expect(active).toBe(true)
-      expect(TestPersistence.listSignals).toEqual([controller.signal])
+      expect(TestPersistence.statSignals).toEqual([controller.signal])
+      expect(TestPersistence.listCalls).toBe(0)
       expect(TestPersistence.readSignals).toEqual([controller.signal])
 
       cleanup.resolve(undefined)
@@ -1197,6 +1237,7 @@ describe('session-query exact reads', () => {
     )
     await ctx.plugin(TestPersistence)
     TestPersistence.listFailure = new Error('list unavailable')
+    TestPersistence.statFailure = new Error('stat unavailable')
     TestPersistence.readFailure = new Error('inspect unavailable')
     const signal = new AbortController().signal
 
@@ -1206,6 +1247,7 @@ describe('session-query exact reads', () => {
     await expect(ctx.sessionQuery.readEvent({ sessionId: live.id, seq: SessionSeq(1) }, signal))
       .resolves.toMatchObject({ target: { seq: SessionSeq(1) } })
     expect(TestPersistence.listSignals).toEqual([])
+    expect(TestPersistence.statSignals).toEqual([])
     expect(TestPersistence.readSignals).toEqual([])
     await expect(ctx.sessionQuery.listSessions()).rejects.toThrow(expectCode('SESSION_QUERY_PERSISTENCE_FAILED'))
     await expect(ctx.sessionQuery.listEvents(SessionId('durable'))).rejects.toThrow(expectCode('SESSION_QUERY_PERSISTENCE_FAILED'))
@@ -1244,13 +1286,14 @@ describe('session-query exact reads', () => {
       .rejects.toThrow(expectCode('SESSION_QUERY_PERSISTENCE_FAILED'))
     TestPersistence.readFailure = undefined
     const durableEntry = TestPersistence.entries.get(durable.id)!
-    durableEntry.meta = { ...durableEntry.meta, cwd: '/changed-after-list' }
-    TestPersistence.afterList = () => {
-      const listedEntry = TestPersistence.entries.get(durable.id)!
-      listedEntry.meta = { ...listedEntry.meta, cwd: '/changed-during-read' }
+    durableEntry.meta = { ...durableEntry.meta, cwd: '/changed-after-stat' }
+    TestPersistence.afterStat = () => {
+      const stattedEntry = TestPersistence.entries.get(durable.id)!
+      stattedEntry.meta = { ...stattedEntry.meta, cwd: '/changed-during-read' }
     }
     await expect(ctx.sessionQuery.listEvents(durable.id))
       .rejects.toThrow(expectCode('SESSION_QUERY_SOURCE_CONFLICT'))
+    expect(TestPersistence.listCalls).toBe(0)
   })
 
   it('turns persisted malformed surfaces and direct invalid config into typed errors', async () => {

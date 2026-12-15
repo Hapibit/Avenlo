@@ -25,16 +25,18 @@ import {
   PDF_OCR_REQUIRED_DIAGNOSTIC,
   readPdfSlice,
   recognizeBlankPdfPages,
+  resolvePdfOutcomeStatusAndDiagnostic,
 } from './parsers-pdf.ts'
 import type { DetectVisualDensePdfPageOptions, ExtractedPdfPages, ExtractPdfPagesOptions } from './parsers-pdf.ts'
 import { isStructuralTocChunk } from './bm25.ts'
+import { decodeSourceText, decodeSourceTextAsync } from './codfish/decode.ts'
 import {
   annotateMarkdownLines,
   annotatePlainTextHeadings,
-  decodeUtf8,
   detectHeuristicHeadingLine,
   extractCsvLines,
   extractPlainTextLines,
+  slicePlainTextLines,
   TEXT_EXTENSIONS,
   yieldToEventLoop,
 } from './parsers-tabular.ts'
@@ -67,6 +69,7 @@ export {
   MAX_PDF_TEXT_BYTES,
   PDF_OCR_REQUIRED_DIAGNOSTIC,
   recognizeBlankPdfPages,
+  resolvePdfOutcomeStatusAndDiagnostic,
   yieldToEventLoop,
 }
 export type { DetectVisualDensePdfPageOptions, ExtractedPdfPages, ExtractPdfPagesOptions, NumberedLine }
@@ -714,7 +717,7 @@ export async function parseDocumentBytes(
     switch (format) {
       case 'pdf': {
         const pdfOpts = options.signal === undefined ? {} : { signal: options.signal }
-        const { numPages, pages, blankPages, outline } = await extractPdfPages(bytes, pdfOpts)
+        const { numPages, pages, blankPages, failedPages = [], outline } = await extractPdfPages(bytes, pdfOpts)
         const pageSections = buildPdfPageSectionMap(outline, numPages, pages)
         const provider = options.pdfOcr
         const ocr = provider !== undefined && blankPages.length > 0
@@ -727,14 +730,21 @@ export async function parseDocumentBytes(
           const page = idx + 1
           chunks.push(...chunkPageText(recognized.get(page) ?? pageText, page, targetChars, pageSections.get(page)))
         })
-        const needsOcr = numPages > 0 && chunks.length === 0
-        const diagnostic = ocr?.diagnostic ?? (needsOcr ? PDF_OCR_REQUIRED_DIAGNOSTIC : undefined)
+        const outcome = resolvePdfOutcomeStatusAndDiagnostic(
+          failedPages,
+          numPages,
+          chunks.length > 0,
+          unresolvedPages.length > 0,
+          ocr?.diagnostic,
+        )
         return {
           format: 'pdf',
-          status: needsOcr ? 'ocr_required' : 'indexed',
-          ...(diagnostic === undefined ? {} : { diagnostic }),
+          status: outcome.status,
+          ...(outcome.diagnostic === undefined ? {} : { diagnostic: outcome.diagnostic }),
           ...(unresolvedPages.length > 0 ? { blankPages: unresolvedPages } : {}),
-          ...(ocr === undefined || provider === undefined ? {} : { ocrKey: provider.key, ocrPages: ocr.ocrPages }),
+          ...(ocr === undefined || provider === undefined || outcome.status === 'error'
+            ? {}
+            : { ocrKey: provider.key, ocrPages: ocr.ocrPages }),
           chunks,
         }
       }
@@ -767,7 +777,12 @@ export async function parseDocumentBytes(
       }
       case 'csv':
       case 'tsv': {
-        const lines = await extractCsvLines(bytes, format, decodeUtf8, options.signal)
+        const lines = await extractCsvLines(
+          bytes,
+          format,
+          raw => decodeSourceTextAsync(raw, options.signal),
+          options.signal,
+        )
         return {
           format,
           status: 'indexed',
@@ -775,16 +790,19 @@ export async function parseDocumentBytes(
         }
       }
       case 'text': {
-        const rawLines = extractPlainTextLines(bytes)
+        const decoded = await decodeSourceTextAsync(bytes, options.signal)
+        const linesRaw = decoded.split(/\r?\n/).map((line, idx) => ({ lineNumber: idx + 1, text: line }))
         const isMarkdown = /\.(?:md|markdown|mdx)$/iu.test(relativePath)
-        let lines = isMarkdown ? annotateMarkdownLines(rawLines, Math.max(200, targetChars)) : rawLines
+        let lines: readonly { readonly lineNumber: number; readonly text: string; readonly section?: string }[] = isMarkdown
+          ? annotateMarkdownLines(linesRaw, Math.max(200, targetChars))
+          : linesRaw
         if (!isMarkdown || !lines.some(line => line.section !== undefined)) {
           lines = annotatePlainTextHeadings(lines)
         }
         return {
           format: 'text',
           status: 'indexed',
-          chunks: await chunkNumberedLines(lines, targetChars, true),
+          chunks: await chunkNumberedLines(lines, targetChars, true, options.signal),
         }
       }
     }
@@ -864,12 +882,18 @@ export async function readSourceSlice(
   slice: DocumentSliceRequest,
   signal?: AbortSignal,
   ocrPages?: readonly KnowledgeOcrPage[],
-  decodeText = decodeUtf8,
+  decodeText: (bytes: Uint8Array) => string | Promise<string> = decodeSourceText,
 ): Promise<DocumentSliceOutput> {
   signal?.throwIfAborted()
   if (slice.sheet !== undefined && format !== 'xlsx') {
     throw new Error(`knowledge: sheet 仅适用于 XLSX 表格：${relativePath}`)
   }
+
+  const maxLine = slice.endLine !== undefined
+    ? Math.max(slice.startLine === undefined ? 1 : Math.max(1, slice.startLine), slice.endLine)
+    : (slice.startLine !== undefined
+      ? Math.max(1, slice.startLine) + 49
+      : (firstLine: number) => firstLine + 199)
 
   switch (format) {
     case 'pdf':
@@ -877,11 +901,11 @@ export async function readSourceSlice(
     case 'pptx':
       return readPptxSlice(relativePath, bytes, slice.page, signal)
     case 'docx': {
-      const lines = await extractDocxLines(bytes, signal)
+      const lines = await extractDocxLines(bytes, signal, maxLine)
       return { format: 'docx', ...sliceLinesByRange(lines, slice.startLine, slice.endLine) }
     }
     case 'xlsx': {
-      const { lines, sheet } = await extractScopedXlsxLines(relativePath, bytes, slice.sheet, signal)
+      const { lines, sheet } = await extractScopedXlsxLines(relativePath, bytes, slice.sheet, signal, maxLine)
       return {
         format: 'xlsx',
         ...(sheet === undefined ? {} : { sheet }),
@@ -890,12 +914,21 @@ export async function readSourceSlice(
     }
     case 'csv':
     case 'tsv': {
-      const lines = await extractCsvLines(bytes, format, decodeText, signal)
+      const lines = await extractCsvLines(bytes, format, decodeText, signal, maxLine)
       return { format, ...sliceLinesByRange(lines, slice.startLine, slice.endLine) }
     }
     case 'text': {
-      const lines = extractPlainTextLines(bytes, decodeText)
-      return { format: 'text', ...sliceLinesByRange(lines, slice.startLine, slice.endLine) }
+      const textDecoder = (raw: Uint8Array): string => {
+        const decoded = decodeText(raw)
+        if (typeof decoded !== 'string') {
+          throw new Error('knowledge: 文本切片解码器必须同步返回字符串。')
+        }
+        return decoded
+      }
+      return {
+        format: 'text',
+        ...slicePlainTextLines(bytes, slice.startLine, slice.endLine, textDecoder),
+      }
     }
   }
 }

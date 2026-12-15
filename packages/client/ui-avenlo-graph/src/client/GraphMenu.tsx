@@ -5,11 +5,11 @@
  * press. Pure presentation: the owner runs every action and decides whether a
  * confirmation is needed.
  */
-import { MenuSurface } from '@deepseek-ai/dsh-client-ui-primitives'
+import { isImeComposing, MenuSurface } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useEffect, useRef } from 'react'
 import type * as React from 'react'
 import { createPortal } from 'react-dom'
-import { isImeComposing, moveMenuFocus } from './graph-tab-helpers.ts'
+import { moveMenuFocus } from './graph-tab-helpers.ts'
 import css from './GraphMenu.module.css'
 
 export interface NodeMenuProps {

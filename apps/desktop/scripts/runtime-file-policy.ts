@@ -1,5 +1,18 @@
 /** Desktop-only omissions from already installed production npm packages. */
 
+function expectedCuaDriverSubpackage(target: { platform: NodeJS.Platform; arch: string }): string {
+  switch (target.platform) {
+    case 'win32':
+      return `@trycua/cua-driver-win32-${target.arch}-msvc`
+    case 'darwin':
+      return `@trycua/cua-driver-darwin-${target.arch}`
+    case 'linux':
+      return `@trycua/cua-driver-linux-${target.arch}-gnu`
+    default:
+      return `@trycua/cua-driver-${target.platform}-${target.arch}`
+  }
+}
+
 /**
  * Identify build, diagnostic and other-platform files omitted from the immutable Desktop runtime.
  * Unrecognized assets and target runtime binaries are retained. Paths name the copied
@@ -24,6 +37,9 @@ export function desktopRuntimeFileExclusion(
   const nameParts = packageParts[0]?.startsWith('@') ? 2 : 1
   const name = packageParts.slice(0, nameParts).join('/')
   const entry = packageParts.slice(nameParts).join('/')
+  if (name.startsWith('@trycua/cua-driver-')) {
+    if (name !== expectedCuaDriverSubpackage(target)) return 'cua-driver other platform'
+  }
   if (name.startsWith('@deepseek-ai/libreoffice-kit-')) {
     if (name !== `@deepseek-ai/libreoffice-kit-${officeEngine}`) return 'LibreOffice other platform'
   }

@@ -59,9 +59,12 @@ export const AUTO_SPILL_DIR_PREFIX = 'dsh-tool-spill-'
 /** Default age cutoff (24 hours) for sweeping orphaned ephemeral auto-spill directories. */
 export const DEFAULT_AUTO_SPILL_TTL_MS = 24 * 60 * 60 * 1000
 
-/** Default tool names and prefixes protected from aged observation masking (memory, goal, todo, plan, search). */
+/** Default tool names and prefixes protected from aged observation masking (memory, goal, todo, plan, search, GUI observation). */
 export const DEFAULT_PROTECTED_AGED_TOOL_NAMES: readonly string[] = deepFreeze([
   'avenlo_memory_*',
+  'avenlo_observe_*',
+  'avenlo_browser_*',
+  'avenlo_cua_*',
   'get_goal',
   'create_goal',
   'update_goal',
@@ -69,6 +72,28 @@ export const DEFAULT_PROTECTED_AGED_TOOL_NAMES: readonly string[] = deepFreeze([
   'exit_plan_mode',
   'avenlo_tools_search',
 ])
+
+/** Tool-name prefixes whose payloads MUST remain RAM-only and NEVER spill to disk. */
+export const NO_SPILL_TOOL_PREFIXES: readonly string[] = deepFreeze([
+  'avenlo_observe_',
+  'avenlo_browser_',
+  'avenlo_cua_',
+  'avenlo_readonly_ptc',
+])
+
+/**
+ * Determine whether `toolName` belongs to a RAM-only GUI observation/control family
+ * that must never spill pruned content to disk (`dsh-tool-spill-*`).
+ * @param toolName - tool name resolved from the corresponding `tool/call`.
+ * @returns `true` when disk spilling is strictly forbidden for this tool.
+ */
+export function isNoSpillToolName(toolName: string | undefined): boolean {
+  if (toolName === undefined || toolName.length === 0) return false
+  for (const prefix of NO_SPILL_TOOL_PREFIXES) {
+    if (toolName.startsWith(prefix)) return true
+  }
+  return false
+}
 
 const CONFIG_KEYS: ReadonlySet<string> = new Set([
   'thresholdChars',

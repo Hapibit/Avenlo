@@ -91,6 +91,13 @@ kind: "package-group"
 | [`ui-directory-picker-browse/`](ui-directory-picker-browse/README.zh.md) | 面向工作区目录流程的应用内目录浏览界面 | — |
 | [`ui-directory-picker-native/`](ui-directory-picker-native/README.zh.md) | 驱动本地 Desktop 或 Host OS 选择器的原生目录选择界面 | — |
 | [`ui-open-in-app/`](ui-open-in-app/README.zh.md) | 在已安装应用中打开工作区目录的会话标题栏拆分按钮，以及文档预览里用默认应用打开单个文件的控件 | — |
+| [`ui-avenlo-memory/`](ui-avenlo-memory/README.zh.md) | 呈现搭子生活仪表盘、人设特质编辑、记忆簿、健康审计、FSRS-6 复习、个人待办与全局静默开关 | — |
+| [`ui-avenlo-observation/`](ui-avenlo-observation/README.zh.md) | 挂载电脑观察隐私胶囊、实践边界胶囊及观察与环境感知设置页 | — |
+| [`ui-avenlo-knowledge/`](ui-avenlo-knowledge/README.zh.md) | 提供会话顶栏知识库浮层、回答 PDF 引文与 RAGLite/Codfish/RAGFlow 设置 | — |
+| [`ui-avenlo-pet/`](ui-avenlo-pet/README.zh.md) | 管理桌宠设置、主动关怀与文件整理控件、浏览器悬浮载体及原生 Electron 桥接 | — |
+| [`ui-avenlo-graph/`](ui-avenlo-graph/README.zh.md) | 提供右侧栏与主面板 React Flow `.graph.json` 图工作台及会话选区同步 | — |
+| [`ui-avenlo-explain/`](ui-avenlo-explain/README.zh.md) | 渲染沙箱化交互式讲解卡片（`avenlo-explain`）与工具行回执（`avenlo_explain_widget`） | — |
+| [`ui-avenlo-support/`](ui-avenlo-support/README.zh.md) | 用纯本地设置、API Key 引导、帮助、剪贴板反馈与关于菜单替代 `settings.launcher` 账号入口 | — |
 
 -----
 

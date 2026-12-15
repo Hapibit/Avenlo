@@ -3,7 +3,7 @@ import { Duplex } from 'node:stream'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry, { agentEvents } from '@deepseek-ai/dsh-agent'
 import type { Agent, AgentStatus } from '@deepseek-ai/dsh-agent'
-import AgentLoop from '@deepseek-ai/dsh-agent-loop'
+import AgentLoop, { turnBoundaryProjectionDefinition } from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import GoalService from '@deepseek-ai/dsh-goal'
 import * as goalDriver from '@deepseek-ai/dsh-goal-round-driver'
@@ -30,7 +30,7 @@ async function fixture(
   openTurn = false, sessionOwned = true, options: { streaming?: boolean; hostCtx?: Context; turnSettleMs?: number } = {},
 ) {
   const initialEvents: SessionEvent[] = openTurn
-    ? [{ type: 'turn/start', seq: SessionSeq(1), time: 1, data: { turn: 7 } }]
+    ? [{ type: 'turn/start', seq: SessionSeq(0), time: 1, data: { turn: 7 } }]
     : []
   const built = createTestAgent('session', initialEvents)
   const { agent, ctx, session, followup } = built
@@ -1110,6 +1110,7 @@ describe('voice goal prompt admission', () => {
     const ctx = new Context()
     await ctx.plugin(SessionStore)
     await ctx.plugin(SessionProjectionRegistry)
+    ctx.sessionProjections.register(turnBoundaryProjectionDefinition)
     await ctx.plugin(AgentRegistry)
     await ctx.plugin(GoalService)
     const sessionId = 'voice-enqueue-fail'

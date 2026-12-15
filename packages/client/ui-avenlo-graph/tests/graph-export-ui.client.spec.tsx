@@ -4,6 +4,7 @@ import { act, type ComponentProps } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { GraphCanvas } from '../src/client/GraphTab.tsx'
+import { downloadGraphPng, downloadGraphSvg } from '../src/client/graph-export.ts'
 import type { GraphFile } from '../src/client/graph.ts'
 import { en, zh, type GraphKey } from '../src/client/locales.ts'
 import { getGraphSessionStore, resetGraphSessionStores } from '../src/client/session-store.ts'
@@ -251,7 +252,7 @@ describe('GraphCanvas offline Export menu UI', () => {
     expect(downloads[1]).toBe('Auth-Login-Flow-v1.svg')
     expect(blobs[1]?.type).toBe('image/svg+xml;charset=utf-8')
     const svgText = await readBlobText(blobs[1]!)
-    expect(svgText).toContain('fill="#0F172A"')
+    expect(svgText).toContain('fill="#161618"')
     const parsed = new DOMParser().parseFromString(svgText, 'image/svg+xml')
     expect(parsed.querySelector('parsererror')).toBeNull()
     expect(parsed.documentElement.tagName.toLowerCase()).toBe('svg')
@@ -317,5 +318,51 @@ describe('GraphCanvas offline Export menu UI', () => {
       await Promise.resolve()
     })
     expect(writeText).toHaveBeenCalledTimes(1)
+  })
+
+  it('downloads canvas SVG and 2x rasterized PNG with sanitized filenames and revokes object URLs', async () => {
+    vi.useFakeTimers()
+    const createdBlobs: Blob[] = []
+    const downloads: string[] = []
+    const createObjectURL = vi.fn((blob: Blob) => {
+      createdBlobs.push(blob)
+      return `blob:canvas-${String(createdBlobs.length)}`
+    })
+    const revokeObjectURL = vi.fn()
+    vi.stubGlobal('URL', Object.assign(URL, { createObjectURL, revokeObjectURL }))
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      downloads.push(this.download)
+    })
+
+    const nodes = [
+      { id: 'n1', type: 'graph' as const, position: { x: 0, y: 0 }, data: { label: 'Node A' } },
+    ]
+    downloadGraphSvg(nodes, [], { title: 'CON' })
+    expect(downloads[0]).toBe('CON-graph.svg')
+    expect(createdBlobs[0]?.type).toBe('image/svg+xml;charset=utf-8')
+
+    const drawImage = vi.fn()
+    const scale = vi.fn()
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ scale, drawImage } as never)
+    vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation((cb) => {
+      cb(new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }))
+    })
+    class FakeImage {
+      onload: (() => void) | null = null
+      onerror: (() => void) | null = null
+      set src(_value: string) {
+        queueMicrotask(() => { this.onload?.() })
+      }
+    }
+    vi.stubGlobal('Image', FakeImage)
+
+    await downloadGraphPng(nodes, [], { title: 'API: Flow*' })
+    expect(downloads[1]).toBe('API-Flow.png')
+    expect(createdBlobs[2]?.type).toBe('image/png')
+    expect(scale).toHaveBeenCalledWith(2, 2)
+    expect(drawImage).toHaveBeenCalledTimes(1)
+    vi.advanceTimersByTime(1000)
+    expect(revokeObjectURL).toHaveBeenCalled()
+    vi.unstubAllGlobals()
   })
 })

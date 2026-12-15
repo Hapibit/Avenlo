@@ -514,6 +514,10 @@ const GENERIC_REPLACEMENT_STOP_UNITS = new Set([
 /**
  * 校验拟更正的旧记忆是否与当前用户原话或新正文存在实质主题关联，
  * 防止模型用毫不相干的原话（如“我在写代码”）或跨语任意文本传入无关 `replaces` ID 静默覆写高危长期记忆（如“对花生过敏”）。
+ * @param sourceText - 当前回合关联的真实用户原话。
+ * @param proposed - 拟写入的新记忆正文。
+ * @param oldRecord - 待替换的旧活跃记忆记录。
+ * @returns 存在实质主题或实体关联时返回 `true`。
  */
 export function isRelatedReplacementTarget(sourceText: string, proposed: string, oldRecord: MemoryRecord): boolean {
   if (sameFact(sourceText, oldRecord) || sameFact(proposed, oldRecord)) return true
@@ -537,6 +541,9 @@ const DENIAL_BOILERPLATE_RE = /(?:请|帮我|算了|刚才|刚刚|之前|那条|
 /**
  * 判断跨中间回合出现的后续拒写句是否明确点名了某个较早候选记忆的主题
  * （如“别记我喜欢喝乌龙茶”命中“平时喜欢喝乌龙茶”，而泛指的“算了刚才那条别记”仅作用于紧邻前一条）。
+ * @param denialText - 用户拒写原话文本。
+ * @param candidateText - 较早候选记忆的正文文本。
+ * @returns 拒写句显式命中候选记忆主题词时返回 `true`。
  */
 export function denialTargetsCandidate(denialText: string, candidateText: string): boolean {
   const cleanedDenial = denialText.replaceAll(DENIAL_BOILERPLATE_RE, ' ').trim()

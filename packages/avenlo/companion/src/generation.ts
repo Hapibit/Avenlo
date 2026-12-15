@@ -6,7 +6,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ConfigureCall, LlmCallControls, LlmResolvedModelInfo, ReasoningEffortId, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
-import { lifeReadAnchor, projectBodyForModel, projectLifeForModel, renderTaskContexts } from './context.ts'
+import { lifeReadAnchor, projectBodyForModel, projectLifeForModel, renderTaskContexts, resolveLifeRange } from './context.ts'
 import type { LifeReadQuery, TaskContextRequest, TaskContextView } from './context.ts'
 import { calendarDate, normalizeDayPlanItems, normalizeScheduleBlocks, periodKey } from './life.ts'
 import type { DayPlan, DayPlanItem, DiaryEntry, HomeSchedule, LifeCommand, Review } from './life.ts'
@@ -200,7 +200,9 @@ function clipBoundedText(value: unknown, maxChars: number, fallback = ''): strin
   return Array.from(trimmed).slice(0, maxChars).join('')
 }
 
-class CompanionGenerationFailure extends Error {
+/** 结构化后端静默生成失败错误，携带可读消息与机器判别错误码。 */
+export class CompanionGenerationFailure extends Error {
+  /** 可选机器判别错误码。 */
   readonly code?: string
   constructor(message: string, code?: string) {
     super(message)
@@ -435,22 +437,7 @@ const GROWTH_EVOLUTION_INSTRUCTION = '这是我在搭子设置中主动发起的
   '没有值得追加的变化就直接说明没有变化。只有工具返回成功后，才能说已写入成长附录。'
 
 function snapshot(store: CompanionStore, kind: CompanionGenerationKind, date: string): GenerationExpected {
-  // lifeOverview also reads the next day; the last representable date needs the preceding anchor.
-  const anchor = date === '9999-12-31' ? '9999-12-30' : date
-  const overview = store.lifeOverview(anchor)
-  switch (kind) {
-    case 'diary': return { kind: 'diary', date, entries: overview.diary.filter(entry => entry.date === date) }
-    case 'daily':
-    case 'weekly':
-    case 'monthly': {
-      const key = periodKey(kind, date)
-      return { kind: 'review', period: kind, key, value: overview.reviews.find(review => review.kind === kind && review.key === key) ?? null }
-    }
-    case 'dayplan':
-    case 'tomorrow': return { kind: 'dayplan', date, value: (anchor === date ? overview.today : overview.tomorrow) }
-    case 'schedule': return { kind: 'schedule', value: overview.schedule }
-    default: throw new Error('companion: 未知的角色生成类型。')
-  }
+  return store.lifeTargetExpected(kind, date)
 }
 
 function targetKey(expected: GenerationExpected): string {
@@ -509,7 +496,7 @@ function lifeQuery(entry: PendingGeneration): LifeReadQuery {
 
 function sameTarget(entry: PendingGeneration, command: LifeCommand, store: CompanionStore): boolean {
   if (entry.kind === 'diary' && command.kind === 'diary-edit') {
-    return command.date === entry.date || store.lifeOverview(entry.date === '9999-12-31' ? '9999-12-30' : entry.date).diary.some(item => item.id === command.id && item.date === entry.date)
+    return command.date === entry.date || store.hasDiaryEntryForDate(command.id, entry.date)
   }
   if ((entry.kind === 'daily' || entry.kind === 'weekly' || entry.kind === 'monthly') && command.kind === 'review') {
     return entry.kind === command.period && periodKey(command.period, command.date) === periodKey(entry.kind, entry.date)
@@ -595,7 +582,11 @@ export class CompanionGenerationBridge {
       }, { global: true }))
       this.listeners.push(ctx.on('agent/disposed', ({ agent }) => {
         for (const [id, entry] of this.pending) if (entry.agent === agent) this.discard(id, entry)
-        this.trials.get(agent)?.abort()
+        const trial = this.trials.get(agent)
+        if (trial !== undefined) {
+          this.trials.delete(agent)
+          trial.abort()
+        }
       }, { global: true }))
       this.listeners.push(ctx.on('session/event', (session, event) => {
         if (event.type === 'turn/start') {
@@ -836,7 +827,12 @@ export class CompanionGenerationBridge {
       const expected = snapshot(this.store, kind, date)
       const persona = this.store.persona()
       const current = this.store.snapshot()
-      const overview = this.store.lifeOverview(date)
+      const overview = this.store.lifeOverviewSlice(date, {
+        historyLimit: 4,
+        historyTo: date,
+        diaryLimit: 3,
+        includeReviews: false,
+      })
       const dayMeta = weekdayLabel(date)
       const memoryDigest = readOptionalMemoryDigest(this.ctx, Date.now(), kind)
       const recentDiaries = overview.diary.slice(-3).map(entry => `${entry.date}(${entry.moodLabel || '日常'}): ${entry.text.slice(0, 120)}`)
@@ -906,14 +902,14 @@ export class CompanionGenerationBridge {
       const antiRepetitionBlock = antiRepetitionParts.length > 0 ? `\n${antiRepetitionParts.join('\n')}` : ''
 
       const todayKey = localDay(Date.now())
-      const bodyOverview = this.store.bodyOverview(todayKey.slice(0, 7), todayKey)
-      const derivedMetric = (key: string): number | undefined => bodyOverview.derived.find(metric => metric.key === key)?.value
+      const bodyCue = this.store.bodyCueSummary(todayKey)
+      const derivedMetric = (key: string): number | undefined => bodyCue.derived.find(metric => metric.key === key)?.value
       const bodyEnergy = derivedMetric('energy')
       const bodyValence = derivedMetric('valence')
       const bodyIrritability = derivedMetric('irritability')
       const bodySummaryParts = [
-        bodyOverview.config.enabled && bodyOverview.phase !== null ? `周期阶段 ${bodyOverview.phase}` : '',
-        bodyOverview.config.enabled && bodyOverview.symptoms.length > 0 ? `体感 ${bodyOverview.symptoms.slice(0, 3).join('、')}` : '',
+        bodyCue.config.enabled && bodyCue.phase !== null ? `周期阶段 ${bodyCue.phase}` : '',
+        bodyCue.config.enabled && bodyCue.symptoms.length > 0 ? `体感 ${bodyCue.symptoms.slice(0, 3).join('、')}` : '',
         bodyEnergy !== undefined ? `精力 ${bodyEnergy}%` : '',
         bodyValence !== undefined ? `愉悦度 ${bodyValence}%` : '',
         bodyIrritability !== undefined && bodyIrritability >= 50 ? `易怒 ${bodyIrritability}%` : '',
@@ -1202,16 +1198,30 @@ export class CompanionGenerationBridge {
     }
     if (active.length === 0) return ''
     const today = localDay(now)
-    const capturedAt = new Date(Math.floor(now / 60_000) * 60_000).toISOString()
-    const body = projectBodyForModel(this.store.bodyOverview(today.slice(0, 7), today), capturedAt)
+    const hourAnchor = new Date(now)
+    hourAnchor.setMinutes(0, 0, 0)
+    const hourAnchorMs = hourAnchor.getTime()
+    const capturedAt = hourAnchor.toISOString()
+    const body = projectBodyForModel(this.store.bodyOverview(today.slice(0, 7), today, hourAnchorMs), capturedAt)
     const views: TaskContextView[] = active.map(([requestId, entry]) => {
       const request: TaskContextRequest = {
         requestId, purpose: 'generation', kind: entry.kind, date: entry.date, authorization: entry.authorization,
         writeGuide: writeGuide(entry.kind, entry.date, requestId),
       }
       const query = lifeQuery(entry)
+      const anchor = lifeReadAnchor(today, query)
+      const range = query.period === undefined ? null : resolveLifeRange(entry.date, query.period)
+      const fromDate = calendarDate(range?.from ?? anchor)
+      fromDate.setUTCDate(fromDate.getUTCDate() - 7)
+      const historyFrom = fromDate.getUTCFullYear() < 1
+        ? '0001-01-01'
+        : `${String(fromDate.getUTCFullYear()).padStart(4, '0')}-${String(fromDate.getUTCMonth() + 1).padStart(2, '0')}-${String(fromDate.getUTCDate()).padStart(2, '0')}`
       const life = projectLifeForModel(
-        this.store.lifeOverview(lifeReadAnchor(today, query)), agent.session.id, today, query, { generationKind: entry.kind },
+        this.store.lifeOverviewSlice(anchor, { historyFrom, historyTo: anchor }),
+        agent.session.id,
+        today,
+        query,
+        { generationKind: entry.kind },
       )
       return { request, capturedAt, body, life }
     })

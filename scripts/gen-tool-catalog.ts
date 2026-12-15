@@ -2,8 +2,7 @@
  * Generate `docs/tool-catalog.md` from schemas collected by booting each tool
  * plugin. Runtime registration is the source of truth for computed schemas;
  * the manifest is checked against every on-disk `tool-*` package. `--check`
- * verifies the committed artifact. The original decision is recorded in
- * `.agents/notes/archived/process/2026-07-02-tool-schema-catalog.md`.
+ * verifies the committed artifact.
  */
 
 import { globSync, readFileSync, writeFileSync } from 'node:fs'
@@ -12,9 +11,10 @@ import { Context } from '@deepseek-ai/cordis'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
-import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { Agent, Inbox } from '@deepseek-ai/dsh-agent'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SqliteSessionQueryEngine from '@deepseek-ai/dsh-session-query-sqlite'
 import GoalService from '@deepseek-ai/dsh-goal'
@@ -65,7 +65,8 @@ import * as ToolSessionQuery from '@deepseek-ai/dsh-tool-session-query'
 import * as ToolJobs from '@deepseek-ai/dsh-tool-jobs'
 import BrowserUseRegistry from '@deepseek-ai/dsh-browser-use'
 import * as StagehandBrowserTools from '@deepseek-ai/dsh-experimental-browser-use-stagehand-native'
-import type TeamService from '@deepseek-ai/dsh-experimental-agent-team'
+import { TeamId } from '@deepseek-ai/dsh-experimental-agent-team'
+import type { default as TeamService, TeamMembership } from '@deepseek-ai/dsh-experimental-agent-team'
 import * as ToolTeam from '@deepseek-ai/dsh-experimental-tool-agent-team'
 import * as ToolTodo from '@deepseek-ai/dsh-tool-todo'
 import type PluginManager from '@deepseek-ai/dsh-plugin-manager'
@@ -134,6 +135,98 @@ function registerCatalogSubagentProvider(ctx: Context, name: string): void {
     prepareContinuable: () => Promise.reject(new Error('tool-catalog provider cannot prepare a child')),
   }
   ctx.subagents.registerProvider(provider)
+}
+
+/** Public TeamService surface required to mount Agent-scoped Team tools without live persistence. */
+type CatalogTeamService = Pick<
+  TeamService,
+  | 'tryMembership'
+  | 'membership'
+  | 'listMembers'
+  | 'spawnTeammate'
+  | 'sendMessage'
+  | 'createTask'
+  | 'getTask'
+  | 'listTasks'
+  | 'updateTask'
+  | 'waitForChange'
+  | 'interrupt'
+>
+
+/**
+ * Build a minimal live Agent for schema harvesting of Agent-scoped tool plugins.
+ * Execution methods fail closed because schema harvest never drives a turn.
+ */
+function createCatalogAgent(inner: Context, session: Session): Agent {
+  const unavailable = (method: string): never => {
+    throw new Error(`gen-tool-catalog: Agent.${method} is unavailable during schema harvest`)
+  }
+  const inbox: Inbox = {
+    nextTurn: [],
+    nextStep: [],
+    clear: () => { unavailable('inbox.clear') },
+    append: () => { unavailable('inbox.append') },
+    prepend: () => { unavailable('inbox.prepend') },
+    replace: () => unavailable('inbox.replace'),
+    remove: () => unavailable('inbox.remove'),
+    splice: () => unavailable('inbox.splice'),
+  }
+  const scopeSlot: { ctx?: Context } = {}
+  const agent: Agent = {
+    id: session.id,
+    session,
+    options: {},
+    status: 'idle',
+    inbox,
+    get ctx() {
+      if (scopeSlot.ctx === undefined) {
+        throw new Error('gen-tool-catalog: catalog agent scope is not initialized')
+      }
+      return scopeSlot.ctx
+    },
+    tryGenerateEphemeral: () => Promise.resolve({ kind: 'unavailable' }),
+    cancel: () => { unavailable('cancel') },
+    whenIdle: () => Promise.resolve(),
+    runMaintenance: () => Promise.reject(new Error('gen-tool-catalog: Agent.runMaintenance is unavailable during schema harvest')),
+    send: () => { unavailable('send') },
+    followup: () => { unavailable('followup') },
+    steer: () => { unavailable('steer') },
+    inject: () => { unavailable('inject') },
+  }
+  scopeSlot.ctx = createScope(inner, agent).ctx
+  return agent
+}
+
+/**
+ * Build a minimal TeamService seam for schema harvesting of `@deepseek-ai/dsh-experimental-tool-agent-team`.
+ * Membership resolves for the synthetic catalog Lead; execution methods fail closed.
+ */
+function createCatalogTeamService(getAgent: () => Agent, session: Session): TeamService {
+  const unavailable = (method: string): never => {
+    throw new Error(`gen-tool-catalog: TeamService.${method} is unavailable during schema harvest`)
+  }
+  const membership: TeamMembership = {
+    get root() { return getAgent() },
+    id: TeamId(session.id),
+    role: 'lead',
+    name: 'lead',
+  }
+  const service: CatalogTeamService = {
+    tryMembership: (candidate: Agent) => candidate === getAgent() ? membership : undefined,
+    membership: () => membership,
+    listMembers: () => unavailable('listMembers'),
+    spawnTeammate: () => Promise.reject(new Error('gen-tool-catalog: TeamService.spawnTeammate is unavailable during schema harvest')),
+    sendMessage: () => Promise.reject(new Error('gen-tool-catalog: TeamService.sendMessage is unavailable during schema harvest')),
+    createTask: () => Promise.reject(new Error('gen-tool-catalog: TeamService.createTask is unavailable during schema harvest')),
+    getTask: () => unavailable('getTask'),
+    listTasks: () => unavailable('listTasks'),
+    updateTask: () => Promise.reject(new Error('gen-tool-catalog: TeamService.updateTask is unavailable during schema harvest')),
+    waitForChange: () => Promise.reject(new Error('gen-tool-catalog: TeamService.waitForChange is unavailable during schema harvest')),
+    interrupt: () => unavailable('interrupt'),
+  }
+  // Downcast from the type-checked public service surface: TeamService declares
+  // private runtime fields that schema harvesting never instantiates.
+  return service as TeamService
 }
 
 /** Minted child-scope keys for packages whose tools are never global. */
@@ -582,29 +675,20 @@ const TOOL_PACKAGES: ToolPackage[] = [
       await ctx.plugin(AgentRegistry)
       await ctx.plugin(SessionStore)
       const session = ctx.sessions.create(SessionId('tool-catalog-team-lead'))
-      let agent!: Agent
-      const membership = {
-        get root() { return agent },
-        id: session.id,
-        role: 'lead' as const,
-        name: 'lead',
+      let agent: Agent | undefined
+      const requireAgent = (): Agent => {
+        if (agent === undefined) {
+          throw new Error('gen-tool-catalog: catalog team lead agent is not initialized')
+        }
+        return agent
       }
-      ctx.provide('agentTeams', {
-        tryMembership: (candidate: Agent) => candidate === agent ? membership : undefined,
-        membership: () => membership,
-      } as unknown as TeamService)
+      ctx.provide('agentTeams', createCatalogTeamService(requireAgent, session))
       await ctx.plugin(Object.assign(async (inner: Context) => {
-        agent = {
-          id: session.id,
-          session,
-          options: {},
-          status: 'idle',
-        } as unknown as Agent
-        Object.assign(agent, { ctx: createScope(inner, agent).ctx })
+        agent = createCatalogAgent(inner, session)
         await inner.agents.register(agent)
       }, { inject: ['tools', 'systemPrompt', 'agents', 'agentTeams'] }))
       await ctx.plugin(ToolTeam)
-      catalogChildScopes.set(ctx, agent)
+      catalogChildScopes.set(ctx, requireAgent())
     },
     scope: ctx => catalogChildScopes.get(ctx) as Agent,
     note:

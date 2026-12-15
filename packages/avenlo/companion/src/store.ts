@@ -1,7 +1,7 @@
 /** 持久全局人设、心情与独立模拟生理；根会话表达姿态由本实例拥有。 */
 import { isDeepStrictEqual } from 'node:util'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { computeAmbientNow } from './ambient.ts'
+import { computeAmbientNow, type AmbientBodyInput, type AmbientLifeInput } from './ambient.ts'
 import {
   buildBodyActionTransition,
   bodyMetricValue,
@@ -13,13 +13,16 @@ import {
   VIBE_PRESET_SPECS,
   type AffectBodyAction,
 } from './body-action-transition.ts'
-import type { BodyAction, BodyOverview, BodyUpdate } from './body-state.ts'
+import type { BodyAction, BodyCueSummary, BodyOverview, BodyUpdate, CanonicalVitals } from './body-state.ts'
 import type { HomeBodyStore } from './body-store.ts'
+import type { ExpressionSnapshotInput } from './context.ts'
+import type { GenerationExpected } from './generation.ts'
 import { checkNoCredentialRetention } from './growth-retention.ts'
-import type { HomeLifeStore } from './life-store.ts'
-import { normalizeAutoScheduleSettings } from './life.ts'
-import type { DayPlan, LifeCommand, LifeOverview } from './life.ts'
-import { createMood, decayMood, settleVitals } from './model.ts'
+import { classifyMoodLevel } from './kv-cache-shield.ts'
+import type { HomeLifeStore, LifeOverviewSliceOptions, LifeSchedulerSnapshot } from './life-store.ts'
+import { builtinLifeSource, initializationDay, normalizeAutoScheduleSettings } from './life.ts'
+import type { DayPlan, LifeCommand, LifeOverview, LifeSettings } from './life.ts'
+import { createMood, decayMood, settleCanonicalVitals, settledMoodSummary, settleVitals } from './model.ts'
 import {
   buildPersonaTree,
   detachDanglingParents,
@@ -63,12 +66,15 @@ import type {
   BodyActionOutcome,
   CompanionAmbientNow,
   CompanionExtendedPetAction,
+  CompanionGenerationKind,
   CompanionLearningHighlight,
   CompanionLearningReactionKind,
   CompanionLearningSignal,
   CompanionLifeHeroSnapshot,
   CompanionLimits,
   CompanionRecentPetMoment,
+  CompanionRelationshipSummary,
+  CompanionTeachingStyle,
   CompanionVibePreset,
   GrowthId,
   GrowthInput,
@@ -90,9 +96,9 @@ export { MAX_LEARNING_HIGHLIGHTS } from './store-persistence.ts'
 /** 纯内存桌宠瞬态互动情绪余韵保留时长（10 分钟）。 */
 export const RECENT_PET_MOMENT_TTL_MS = 10 * 60_000
 /** 纯内存会话级学习探索反馈信号保留时长（20 分钟）。 */
-export const LEARNING_SIGNAL_TTL_MS = 20 * 60_000
+const LEARNING_SIGNAL_TTL_MS = 20 * 60_000
 /** 每个存活根会话最多保留的近期学习探索微轨迹条数。 */
-export const MAX_LEARNING_TRAIL_ENTRIES = 5
+const MAX_LEARNING_TRAIL_ENTRIES = 5
 /** 高频学习信号触发 `persona.json` 落盘的去抖合并窗口（毫秒）。 */
 export const LEARNING_HIGHLIGHTS_DEBOUNCE_MS = 200
 const LEARNING_TRAIL_DEDUP_MS = 5_000
@@ -357,6 +363,143 @@ export class CompanionStore {
       current: { ...this.mood.current },
     }
   }
+  private settledCanonicalVitals(safeNow: number): CanonicalVitals {
+    return settleCanonicalVitals(this.vitals, safeNow, this.life.currentSchedule())
+  }
+  private settledMoodValues(safeNow: number): ReturnType<typeof settledMoodSummary> {
+    return settledMoodSummary(this.mood, safeNow)
+  }
+  private settledMoodLabel(safeNow: number): string {
+    return this.settledMoodValues(safeNow).label
+  }
+
+  /**
+   * 只读读取已结算的模拟心情标签（心情关闭时返回空串，零克隆）。
+   * @param now - 可选计算时刻（Unix 毫秒），默认当前系统时间。
+   * @returns 当前有效心情标签，关闭心情时为空串。
+   */
+  settledMoodLabelForService(now = Date.now()): string {
+    if (!this.moodEnabled()) return ''
+    const safeNow = Number.isFinite(now) ? now : Date.now()
+    return this.settledMoodLabel(safeNow)
+  }
+
+  /**
+   * 只读读取指定已附加根会话的短时姿态副本（跳过完整快照与成长克隆）。
+   * @param session - 目标根会话标识。
+   * @returns 对应的短时姿态副本，未设定时为 `undefined`。
+   */
+  postureFor(session: SessionId): SessionPosture | undefined {
+    const posture = this.postures.get(session)
+    return posture === undefined ? undefined : structuredClone(posture)
+  }
+
+  /**
+   * 仅获取表达流所需的全局静默状态与已结算心情标签，避免全量 snapshot 克隆。
+   * @param now - 可选计算时刻（Unix 毫秒），默认当前系统时间。
+   * @returns 当前静默标记与已结算心情标签。
+   */
+  expressionStatus(now = Date.now()): { readonly silent: boolean; readonly moodLabel: string } {
+    const safeNow = Number.isFinite(now) ? now : Date.now()
+    return {
+      silent: this.record.silent || this.proactivity() === 0,
+      moodLabel: !this.moodEnabled() ? '' : this.settledMoodLabel(safeNow),
+    }
+  }
+
+  /**
+   * 聚合 `avenlo-companion:expression` 所需的轻量零全量历史/零日历快照输入。
+   * @param sessionId - 目标根会话标识。
+   * @param now - 可选计算时刻（Unix 毫秒），默认当前系统时间。
+   * @param sharedMemoryCount - 可选共享客观记忆条数，供关系阶段判定使用。
+   * @returns 供表达提示渲染与缓存指纹计算使用的聚合输入。
+   */
+  expressionSnapshotInputs(
+    sessionId: SessionId,
+    now = Date.now(),
+    sharedMemoryCount?: number,
+  ): {
+    readonly snapshot: ExpressionSnapshotInput
+    readonly customSchedule: boolean
+    readonly body: BodyCueSummary
+    readonly ambient: CompanionAmbientNow
+    readonly relationship?: {
+      readonly stageId: CompanionRelationshipSummary['stageId']
+      readonly stageLabel: string
+      readonly toneHint: string
+    }
+    readonly recentPetMoment?: CompanionRecentPetMoment
+    readonly subjectiveInsights: readonly string[]
+    readonly moodLevel: string
+    readonly moodLabel: string
+  } {
+    const safeNow = Number.isFinite(now) ? now : Date.now()
+    const day = initializationDay(safeNow)
+    const schedule = this.life.currentSchedule()
+    const customSchedule = schedule.source !== builtinLifeSource
+    const moodEnabled = this.moodEnabled()
+    const proactivity = this.proactivity()
+    const canonical = this.settledCanonicalVitals(safeNow)
+    const moodSettled = this.settledMoodValues(safeNow)
+    const moodLabel = !moodEnabled ? '' : moodSettled.label.trim()
+    const moodLevel = classifyMoodLevel(
+      { label: moodSettled.label, current: { ...this.mood.current } },
+      moodEnabled,
+    )
+    const body = this.body.cueSummary(day, canonical, schedule, safeNow)
+    const ambient = computeAmbientNow(
+      this.life.ambientInput(day, safeNow, sessionId),
+      body,
+      safeNow,
+      sessionId,
+    )
+    const recentPetMoment = this.getRecentPetMoment(safeNow)
+    const relSummary = computeRelationshipSummary({
+      body,
+      life: this.life.relationshipDigest(),
+      now: safeNow,
+      ...(sharedMemoryCount === undefined ? {} : { sharedMemoryCount }),
+    })
+    const hasProgressedMilestone = relSummary.milestones.some(
+      item => item.achieved && item.id !== 'first-meeting',
+    )
+    const relationship = relSummary.stageId !== 'acquaintance' || hasProgressedMilestone
+      ? { stageId: relSummary.stageId, stageLabel: relSummary.stageLabel, toneHint: relSummary.toneHint }
+      : undefined
+    const subjectiveInsights = !this.record.silent ? this.activeSubjectiveInsights(3) : []
+    const style = this.record.style
+    const snapshot: ExpressionSnapshotInput = {
+      silent: this.record.silent,
+      proactivity,
+      moodEnabled,
+      mood: { label: moodSettled.label, current: moodSettled.current },
+      persona: {
+        style: {
+          playfulness: style.playfulness,
+          proactivity: style.proactivity,
+          length: style.length,
+          cute: style.cute,
+          action: style.action,
+          custom: style.custom,
+          ...(style.userAddresses !== undefined && style.userAddresses.length > 0
+            ? { userAddresses: style.userAddresses.map(entry => ({ ...entry })) }
+            : {}),
+        },
+      },
+    }
+    return {
+      snapshot,
+      customSchedule,
+      body,
+      ambient,
+      ...(relationship === undefined ? {} : { relationship }),
+      ...(recentPetMoment === undefined ? {} : { recentPetMoment }),
+      subjectiveInsights,
+      moodLevel,
+      moodLabel,
+    }
+  }
+
   /** 全局投影不含姿态；指定会话时另附该会话的只读姿态。
    * @param session - 真实根 Session 身份；省略快照参数时只返回全局域。
    * @param now - 可选只读取样毫秒时间，默认当前时间。
@@ -433,7 +576,7 @@ export class CompanionStore {
       session,
       change,
       isSessionAttached: target => this.postures.has(target),
-      scheduleAt: now => this.life.overview(currentDay(now)).schedule,
+      scheduleAt: () => this.life.currentSchedule(),
       nextEventNumber: persisted => this.nextEventNumber(persisted),
       assertBudget: (stored, now) => { this.assertSnapshot(this.record, decayMood(this.mood, now), stored) },
       signal,
@@ -443,7 +586,7 @@ export class CompanionStore {
     this.eventNo = eventNo
     this.moodRevision += 1
     if (meal !== undefined && this.body.enabled()) {
-      await this.body.meal(meal.beforeHunger, meal.current, meal.now, this.life.overview(currentDay(meal.now)).schedule)
+      await this.body.meal(meal.beforeHunger, meal.current, meal.now, this.life.currentSchedule())
     }
   }
 
@@ -707,36 +850,59 @@ export class CompanionStore {
         if (!live()) throw new Error('companion: root Session changed during the Pet action')
       }
       const sourceSession = session ?? undefined
-      if (spec.kind === 'mood') {
-        await this.commitMood(sourceSession, spec.mood, signal, checkLive)
-        if (spec.bodyReaction !== undefined && this.body.enabled()) {
-          const day = currentDay(now)
-          const schedule = this.life.overview(day).schedule
-          const canonical = this.snapshot(undefined, now).vitals.current
-          const isComfortSoothe = spec.bodyReaction.action === 'comfort' && spec.bodyReaction.persistSoothe
-          const persistSoothe = isComfortSoothe
-            ? canPersistSootheIntimacy({
-              now,
-              lastEffectiveSootheIntimacyAt: this.lastEffectiveSootheIntimacyAt,
-              beforeBodyState: this.body.snapshot(canonical, schedule, now),
-              beforeBodyOverview: this.body.overview(day.slice(0, 7), day, canonical, schedule, now),
-            })
-            : false
-          await this.body.act(spec.bodyReaction.action, signal, canonical, schedule, persistSoothe)
-          if (isComfortSoothe && persistSoothe) {
-            this.lastEffectiveSootheIntimacyAt = now
+      const needsBodyRollback = this.body.enabled()
+        && (spec.kind !== 'mood' || spec.bodyReaction !== undefined || spec.counterKind !== undefined)
+      const bodyRollback = needsBodyRollback ? await this.body.captureRollbackState() : undefined
+      try {
+        if (spec.kind === 'mood') {
+          await this.commitMood(sourceSession, spec.mood, signal, checkLive)
+          if (spec.bodyReaction !== undefined && this.body.enabled()) {
+            const day = currentDay(now)
+            const schedule = this.life.currentSchedule()
+            const canonical = this.settledCanonicalVitals(now)
+            const isComfortSoothe = spec.bodyReaction.action === 'comfort' && spec.bodyReaction.persistSoothe
+            const persistSoothe = isComfortSoothe
+              ? canPersistSootheIntimacy({
+                now,
+                lastEffectiveSootheIntimacyAt: this.lastEffectiveSootheIntimacyAt,
+                beforeBodyState: this.body.snapshot(canonical, schedule, now),
+                beforeBodyOverview: this.body.cueSummary(day, canonical, schedule, now),
+              })
+              : false
+            await this.body.act(spec.bodyReaction.action, signal, canonical, schedule, persistSoothe)
+            if (isComfortSoothe && persistSoothe) {
+              this.lastEffectiveSootheIntimacyAt = now
+            }
+          }
+        } else {
+          await this.commitVitals(sourceSession, { event: spec.event }, signal, checkLive)
+        }
+        if (spec.counterKind !== undefined) {
+          await this.body.recordInteractionCount(spec.counterKind, signal)
+        }
+      } catch (error) {
+        if (bodyRollback !== undefined) {
+          try {
+            await this.body.restoreRollbackState(bodyRollback)
+          } catch (rollbackError) {
+            try {
+              await this.body.resyncFromDisk()
+            } catch (resyncError) {
+              console.warn('companion: body rollback and disk resync failed after pet interaction failure', {
+                rollbackError,
+                resyncError,
+              })
+            }
+            console.warn('companion: failed to restore body rollback state after pet interaction failure; resynced from disk', rollbackError)
           }
         }
-      } else {
-        await this.commitVitals(sourceSession, { event: spec.event }, signal, checkLive)
-      }
-      if (spec.counterKind !== undefined) {
-        await this.body.recordInteractionCount(spec.counterKind, signal)
+        throw error
       }
       if (action === 'petting') {
         this.lastPettingAt = now
       }
       this.recordRecentMoment(action, now, spec.summary)
+      this.lifeRevision += 1
       return true
     }, signal)
   }
@@ -895,6 +1061,9 @@ export class CompanionStore {
    * 响应 `avenlo/memory-changed` 事件：当绑定客观事实被遗忘/更正/撤销/撤回时，
    * 自动降权或标待复核依赖该证据的 DualMem 主观洞察与 PersonaTree 节点（并向上传播至父节点）。
    * 若当前没有任何成长条目绑定 `evidenceMemoryIds`，直接零磁盘 I/O 短路返回。
+   * @param impact - 客观记忆变更事件及可选受影响记忆 ID 列表。
+   * @param options - 可选记忆存在性校验回调与取消信号。
+   * @returns 本次变更、降权与标待复核的成长条目 ID 集合。
    */
   async reconcileMemoryChange(
     impact: MemoryChangeImpact,
@@ -954,16 +1123,28 @@ export class CompanionStore {
       return outcome
     }, options?.signal)
   }
-  /** 纯只读构建 PersonaTree 三层成长树与 DualMem 主观洞察流总览。 */
+  /**
+   * 纯只读构建 PersonaTree 三层成长树与 DualMem 主观洞察流总览。
+   * @returns 当前人设成长树的层级投影视图。
+   */
   personaTree(): PersonaTreeView {
     return buildPersonaTree(this.record.growth)
   }
-  /** 纯只读按查询主题下钻 PersonaTree，拉取匹配特质/主观洞察及其支撑证据节点。 */
+  /**
+   * 纯只读按查询主题下钻 PersonaTree，拉取匹配特质/主观洞察及其支撑证据节点。
+   * @param query - 检索主题文本。
+   * @param maxNodes - 最多返回的主匹配节点数。
+   * @returns 匹配节点、支撑证据链及去重合并列表。
+   */
   queryPersonaTree(query: string, maxNodes = 6): PersonaTreeQueryResult {
     if (!this.record.growthEnabled) return { matched: [], supporting: [], combined: [] }
     return queryPersonaTree(this.record.growth, query, { maxNodes })
   }
-  /** 提取当前启用且未被源记忆降权的 DualMem 主观洞察短句（去重后供表达上下文投影）。 */
+  /**
+   * 提取当前启用且未被源记忆降权的 DualMem 主观洞察短句（去重后供表达上下文投影）。
+   * @param maxItems - 最多返回的主观洞察条数。
+   * @returns 去重且处于有效状态的洞察文本列表。
+   */
   activeSubjectiveInsights(maxItems = 3): readonly string[] {
     if (!this.record.growthEnabled || maxItems <= 0) return []
     return selectActiveSubjectiveInsights(this.record.growth, maxItems)
@@ -992,6 +1173,54 @@ export class CompanionStore {
    */
   lifeOverview(day: string): LifeOverview { return this.life.overview(day) }
 
+  /**
+   * 按需切片读取模拟生活记录，避免在后台生成/任务上下文中克隆多年日计划历史。
+   * @param day - 目标本地公历日期键 `YYYY-MM-DD`。
+   * @param options - 切片过滤选项（跳过日计划或跳过日记列表等）。
+   * @returns 仅含所需字段的生活概览视图。
+   */
+  lifeOverviewSlice(day: string, options: LifeOverviewSliceOptions): LifeOverview {
+    return this.life.overview(day, options)
+  }
+
+  /**
+   * 只读获取当前生活设置副本，避免通过 `lifeOverview` 克隆整库。
+   * @returns 当前生活设置对象副本。
+   */
+  lifeSettings(): LifeSettings {
+    return { ...this.life.currentSettings() }
+  }
+
+  /**
+   * 仅克隆指定生成目标的当前持久版本，供授权/乐观锁校验使用。
+   * @param kind - 生活产物生成类别。
+   * @param date - 目标日期键 `YYYY-MM-DD`。
+   * @returns 用于持久化比对的期望基线快照。
+   */
+  lifeTargetExpected(kind: CompanionGenerationKind, date: string): GenerationExpected {
+    return this.life.targetExpected(kind, date)
+  }
+
+  /**
+   * 检查指定 ID 与日期的日记条目是否存在，避免克隆全量历史。
+   * @param id - 日记条目 ID。
+   * @param date - 目标日期键 `YYYY-MM-DD`。
+   * @returns 存在匹配条目时返回 `true`。
+   */
+  hasDiaryEntryForDate(id: string, date: string): boolean {
+    return this.life.hasDiaryEntry(id, date)
+  }
+
+  /**
+   * 读取自主调度器所需的轻量只读存在性与设置快照。
+   * @param day - 今日公历日期键 `YYYY-MM-DD`。
+   * @param tomorrowDay - 明日计划检查日期键 `YYYY-MM-DD`，不检查时传 `null`。
+   * @returns 轻量调度状态快照。
+   */
+  lifeSchedulerSnapshot(day: string, tomorrowDay: string | null): LifeSchedulerSnapshot {
+    return this.life.schedulerSlice(day, tomorrowDay)
+  }
+
   /** Read the owner's effective simulated mood setting.
    * @returns Whether the owner permits simulated mood changes and projection.
    */
@@ -1019,13 +1248,23 @@ export class CompanionStore {
     const safeNow = Number.isFinite(now) ? now : Date.now()
     const schedule = this.life.currentSchedule()
     const settings = this.life.currentSettings()
-    const snapshot = this.snapshot(undefined, safeNow)
-    const body = this.body.overview(month, day, snapshot.vitals.current, schedule, safeNow)
+    const body = this.body.overview(month, day, this.settledCanonicalVitals(safeNow), schedule, safeNow)
     return {
       ...body,
       moodEnabled: settings.moodEnabled,
-      ...(settings.moodEnabled && body.config.enabled ? { moodLabel: snapshot.mood.label } : {}),
+      ...(settings.moodEnabled && body.config.enabled ? { moodLabel: this.settledMoodLabel(safeNow) } : {}),
     }
+  }
+
+  /**
+   * 轻量投影指定日期的模拟体感摘要，跳过整月周期日历与激素曲线计算。
+   * @param day - 目标本地公历日期键 `YYYY-MM-DD`。
+   * @param now - 可选计算时刻（Unix 毫秒），默认当前系统时间。
+   * @returns 紧凑身体体感摘要。
+   */
+  bodyCueSummary(day: string, now = Date.now()): BodyCueSummary {
+    const safeNow = Number.isFinite(now) ? now : Date.now()
+    return this.body.cueSummary(day, this.settledCanonicalVitals(safeNow), this.life.currentSchedule(), safeNow)
   }
 
   /**
@@ -1036,8 +1275,7 @@ export class CompanionStore {
   currentAnger(now = Date.now()): number {
     const safeNow = Number.isFinite(now) ? now : Date.now()
     const schedule = this.life.currentSchedule()
-    const canonical = this.snapshot(undefined, safeNow).vitals.current
-    return this.body.snapshot(canonical, schedule, safeNow).physiology.anger
+    return this.body.currentAnger(this.settledCanonicalVitals(safeNow), schedule, safeNow)
   }
 
   /**
@@ -1050,12 +1288,13 @@ export class CompanionStore {
   ambientNow(
     sessionId?: string,
     now = Date.now(),
-    precomputed?: { readonly life?: LifeOverview; readonly body?: BodyOverview },
+    precomputed?: { readonly life?: AmbientLifeInput | LifeOverview; readonly body?: AmbientBodyInput | BodyOverview },
   ): CompanionAmbientNow {
     const safeNow = Number.isFinite(now) ? now : Date.now()
     const day = currentDay(safeNow)
-    const life = precomputed?.life ?? this.life.overview(day)
-    const body = precomputed?.body ?? this.bodyOverview(day.slice(0, 7), day, safeNow)
+    const schedule = this.life.currentSchedule()
+    const life = precomputed?.life ?? this.life.ambientInput(day, safeNow, sessionId)
+    const body = precomputed?.body ?? this.body.cueSummary(day, this.settledCanonicalVitals(safeNow), schedule, safeNow)
     return computeAmbientNow(life, body, safeNow, sessionId)
   }
 
@@ -1068,14 +1307,12 @@ export class CompanionStore {
   relationshipSummary(
     now = Date.now(),
     sharedMemoryCount?: number,
-  ): import('./types.ts').CompanionRelationshipSummary {
+  ): CompanionRelationshipSummary {
     const safeNow = Number.isFinite(now) ? now : Date.now()
     const day = currentDay(safeNow)
-    const life = this.life.overview(day)
-    const body = this.bodyOverview(day.slice(0, 7), day, safeNow)
     return computeRelationshipSummary({
-      body,
-      life,
+      body: { config: this.body.configSnapshot(), day },
+      life: this.life.relationshipDigest(),
       now: safeNow,
       ...(sharedMemoryCount === undefined ? {} : { sharedMemoryCount }),
     })
@@ -1095,35 +1332,42 @@ export class CompanionStore {
   ): CompanionLifeHeroSnapshot {
     const safeNow = Number.isFinite(now) ? now : Date.now()
     const day = currentDay(safeNow)
-    const life = this.life.overview(day)
-    const snapshot = this.snapshot(undefined, safeNow)
-    const body = this.bodyOverview(day.slice(0, 7), day, safeNow)
-    const ambientNow = computeAmbientNow(life, body, safeNow, sessionId)
+    const settings = this.life.currentSettings()
+    const schedule = this.life.currentSchedule()
+    const vitals = settleVitals(this.vitals, safeNow, schedule)
+    const moodLabel = settings.moodEnabled ? this.settledMoodLabel(safeNow) : ''
+    const body = this.body.cueSummary(day, vitals.current, schedule, safeNow)
+    const ambientNow = computeAmbientNow(
+      this.life.ambientInput(day, safeNow, sessionId),
+      body,
+      safeNow,
+      sessionId,
+    )
     const recentPetMoment = this.getRecentPetMoment(safeNow)
     const relationship = computeRelationshipSummary({
       body,
-      life,
+      life: this.life.relationshipDigest(),
       now: safeNow,
       ...(sharedMemoryCount === undefined ? {} : { sharedMemoryCount }),
     })
-    const { autoScheduleEnabled } = normalizeAutoScheduleSettings(life.settings)
-    const teachingStyle = life.settings.teachingStyle ?? 'balanced'
+    const { autoScheduleEnabled } = normalizeAutoScheduleSettings(settings)
+    const teachingStyle = settings.teachingStyle ?? 'balanced'
     const highlights = this.learningHighlights.map(cloneLearningHighlight)
     return {
-      name: snapshot.persona.name,
-      silent: snapshot.silent,
-      moodLabel: snapshot.moodEnabled === false ? '' : snapshot.mood.label,
+      name: this.record.name,
+      silent: this.record.silent,
+      moodLabel,
       vitals: {
-        hunger: snapshot.vitals.current.hunger,
-        thirst: snapshot.vitals.current.thirst,
-        sleepiness: snapshot.vitals.current.sleepiness,
-        label: snapshot.vitals.label,
+        hunger: vitals.current.hunger,
+        thirst: vitals.current.thirst,
+        sleepiness: vitals.current.sleepiness,
+        label: vitals.label,
       },
       ambientNow,
       ...(recentPetMoment === undefined ? {} : { recentPetMoment }),
       relationship,
       autoScheduleEnabled,
-      diaryHour: life.settings.diaryHour,
+      diaryHour: settings.diaryHour,
       vibePreset: this.vibePreset ?? 'normal-buddy',
       teachingStyle,
       ...(highlights.length > 0 ? { recentLearningHighlights: highlights } : {}),
@@ -1134,8 +1378,8 @@ export class CompanionStore {
    * 读取当前持久化的用户教学风格偏好（默认 `'balanced'`）。
    * @returns 当前生效的教学风格枚举值。
    */
-  getTeachingStyle(): import('./types.ts').CompanionTeachingStyle {
-    return this.life.overview(currentDay()).settings.teachingStyle ?? 'balanced'
+  getTeachingStyle(): CompanionTeachingStyle {
+    return this.life.currentSettings().teachingStyle ?? 'balanced'
   }
 
   /**
@@ -1143,7 +1387,7 @@ export class CompanionStore {
    * @param style - 用户明确选择的教学风格枚举值。
    * @param signal - 可选的持久化前取消信号。
    */
-  setTeachingStyle(style: import('./types.ts').CompanionTeachingStyle, signal?: AbortSignal): Promise<void> {
+  setTeachingStyle(style: CompanionTeachingStyle, signal?: AbortSignal): Promise<void> {
     const validStyles: ReadonlySet<string> = new Set([
       'balanced', 'analogy-first', 'hands-on-lab', 'concise-direct',
     ])
@@ -1160,7 +1404,7 @@ export class CompanionStore {
    */
   applyLife(command: LifeCommand, source: Parameters<HomeLifeStore['apply']>[1], signal: AbortSignal): Promise<void> {
     return this.serialize(async () => {
-      assertLifeCommandAllowed(command, source, () => this.life.overview(currentDay()).settings)
+      assertLifeCommandAllowed(command, source, () => this.life.currentSettings())
       await this.life.apply(command, source, signal)
       this.lifeRevision += 1
     }, signal)
@@ -1188,18 +1432,19 @@ export class CompanionStore {
   actBody(action: BodyAction, day: string, signal: AbortSignal, session?: SessionId): Promise<BodyActionOutcome> {
     return this.serialize(async () => {
       const now = Date.now()
-      const life = this.life.overview(day)
+      const settings = this.life.currentSettings()
+      const schedule = this.life.currentSchedule()
       const beforeSnapshot = this.snapshot(undefined, now)
       const month = day.slice(0, 7)
-      const beforeBodyOverview = this.body.overview(month, day, beforeSnapshot.vitals.current, life.schedule, now)
-      if (!life.settings.moodEnabled || !this.moodEnabled() || !beforeBodyOverview.config.enabled || !this.body.enabled()) {
+      const beforeBodyOverview = this.body.overview(month, day, beforeSnapshot.vitals.current, schedule, now)
+      if (!settings.moodEnabled || !this.moodEnabled() || !beforeBodyOverview.config.enabled || !this.body.enabled()) {
         throw new Error('companion: simulated body or mood is disabled')
       }
       if (session !== undefined && !this.postures.has(session)) {
         throw new Error('companion: root Session is not attached')
       }
       if (action === 'reroll') {
-        await this.body.act(action, signal, beforeSnapshot.vitals.current, life.schedule)
+        await this.body.act(action, signal, beforeSnapshot.vitals.current, schedule)
         this.lifeRevision += 1
         return createRerollOutcome(beforeSnapshot.mood.label)
       }
@@ -1208,7 +1453,7 @@ export class CompanionStore {
       }
 
       const validateMoodPreconditions = async () => {
-        if (!this.moodEnabled() || !this.life.overview(day).settings.moodEnabled) {
+        if (!this.moodEnabled() || !this.life.currentSettings().moodEnabled) {
           throw new Error('companion: mood is disabled')
         }
         if (session !== undefined && !this.postures.has(session)) {
@@ -1222,7 +1467,7 @@ export class CompanionStore {
       }
 
       await validateMoodPreconditions()
-      const beforeBodyState = this.body.snapshot(beforeSnapshot.vitals.current, life.schedule, now)
+      const beforeBodyState = this.body.snapshot(beforeSnapshot.vitals.current, schedule, now)
       const pacing = evaluateBodyActionCooldown({
         action,
         now,
@@ -1235,7 +1480,7 @@ export class CompanionStore {
       })
 
       const bodyRollback = await this.body.captureRollbackState()
-      await this.body.act(action, signal, beforeSnapshot.vitals.current, life.schedule, {
+      await this.body.act(action, signal, beforeSnapshot.vitals.current, schedule, {
         persistSoothe: pacing.persistSoothe,
         fatigue: pacing.fatigue,
         beforeWrite: validateMoodPreconditions,
@@ -1247,7 +1492,7 @@ export class CompanionStore {
       try {
         const afterBodyState = this.body.snapshot()
         afterNow = Math.max(now, afterBodyState.physiology.lastUpdate)
-        afterBodyOverview = this.body.overview(month, day, beforeSnapshot.vitals.current, life.schedule, afterNow)
+        afterBodyOverview = this.body.overview(month, day, beforeSnapshot.vitals.current, schedule, afterNow)
         const afterIrritability = bodyMetricValue(afterBodyOverview.derived, 'irritability')
 
         transition = buildBodyActionTransition({

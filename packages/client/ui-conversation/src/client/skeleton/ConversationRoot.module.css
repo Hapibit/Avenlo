@@ -53,13 +53,17 @@
   margin-left: auto;
 }
 
-/* Only the macOS titlebar needs reserved drag space before a Session exists. */
-:global(html:not([data-platform='darwin'])) .headerSessionless {
-  padding-top: 0;
-}
+/* Only the desktop macOS titlebar needs reserved drag space before a Session
+   exists; mobile viewports (<= 688px) always reserve header clearance for the
+   floating leadingSeat. */
+@media (min-width: 689px) {
+  :global(html:not([data-platform='darwin'])) .headerSessionless {
+    padding-top: 0;
+  }
 
-:global(html:not([data-platform='darwin'])) .headerSessionless .titleRow {
-  min-height: 0;
+  :global(html:not([data-platform='darwin'])) .headerSessionless .titleRow {
+    min-height: 0;
+  }
 }
 
 /* macOS hiddenInset titlebar: the header block owns the window drag over its
@@ -636,8 +640,8 @@ button.crumb:hover {
   overflow-y: auto;
   /* Reserved unconditionally: the composer seat rides this box's content box in
      Chat and its padding box under a view's composer overlay, so an `auto`
-     gutter moves the input card sideways by the bar's width whenever the two
-     differ ([decision](../../../../../../.agents/notes/archived/bug-fix/2026-08-04-composer-tab-gutter-reservation.md)). */
+     gutter would move the input card sideways by the bar's width whenever the
+     two differ. */
   scrollbar-gutter: stable;
 }
 
@@ -707,8 +711,7 @@ button.crumb:hover {
   /* The view owns its own scrollers (the trajectory ledger scrolls inside the
      view), so this box never scrolls here; reserving a gutter would only
      narrow the view's content by the bar's width. Chat keeps the reservation
-     on the same element, so the seat below compensates with the bar's width
-     ([decision](../../../../../../.agents/notes/archived/bug-fix/2026-08-04-composer-tab-gutter-reservation.md)). */
+     on the same element, so the seat below compensates with the bar's width. */
   scrollbar-gutter: auto;
 }
 
@@ -726,8 +729,7 @@ button.crumb:hover {
      tabs. Reads ui-theme's --dsh-scrollbar-width, which mirrors the WebKit
      bar's layout width. Chat reserves the engine-resolved width, so on an
      engine where the resolved width differs from this fixed 8px the card
-     drifts by half the difference — accepted residual risk, recorded in
-     ([decision](../../../../../../.agents/notes/archived/bug-fix/2026-08-12-composer-overlay-seat-width-compensation.md)). */
+     drifts by half the difference (accepted residual risk). */
   right: var(--dsh-scrollbar-width);
   bottom: 0;
   left: 0;
@@ -762,6 +764,12 @@ button.crumb:hover {
   padding: 0 16px 0 20px;
 }
 
+@media (max-width: 640px) {
+  .heroWorkspaceRow {
+    padding: 0 12px;
+  }
+}
+
 /* Plugin options share the row, pushed to its right edge. */
 .heroOptions {
   display: flex;
@@ -777,11 +785,15 @@ button.crumb:hover {
 }
 
 /* Hero: the composer sits inside the session scroll body; center there so
-   the tree seat matches active (sticky footer) without a Root remount. */
+   the tree seat matches active (sticky footer) without a Root remount.
+   Release the right-edge scrollbar reservation while empty so the hero
+   headline and input card stay optically centered on narrow viewports. */
 .root[data-phase='hero'] .scrollBody,
 .embeddedBody[data-content-phase='hero'] .scrollBody {
   justify-content: center;
+  margin-right: 0;
   overflow-y: auto;
+  scrollbar-gutter: auto;
 }
 
 /* Settling (session replaying, hero/docked unknown): keep the composer seat
@@ -789,4 +801,31 @@ button.crumb:hover {
 .root[data-phase='settling'] .composerSeat,
 .embeddedBody[data-content-phase='settling'] .composerSeat {
   visibility: hidden;
+}
+
+@media (max-width: 688px) {
+  .header {
+    padding: 8px 12px 0;
+  }
+
+  .headerSessionless {
+    min-height: 48px;
+    padding-top: 8px;
+  }
+
+  .headerCorner {
+    margin-right: 0;
+  }
+
+  .aggregateToggle,
+  .headerCorner button {
+    width: 40px;
+    height: 40px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tab::after {
+    transition: none;
+  }
 }

@@ -103,7 +103,7 @@ export interface CorpusStats {
  * @param total - Count of chunks in the corpus.
  * @returns Inverse document frequency with Codfish smoothing.
  */
-export function idf(df: number, total: number): number {
+function idf(df: number, total: number): number {
   return Math.log((total + 1) / (df + 0.5)) + 1
 }
 

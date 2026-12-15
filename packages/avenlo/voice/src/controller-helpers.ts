@@ -17,7 +17,7 @@ import type { LivePhase, LiveServerEvent, LiveUsageMetric, LiveUsageSource } fro
 import type { VoiceProviderEvents, VoiceProviderKind } from './provider/types.js'
 import type { LiveTaskReceipt } from './receipts.js'
 import type { LiveTranscript } from './transcript.js'
-import { liveWorkRoute, openTurnNumber } from './work.js'
+import { liveWorkRoute } from './work.js'
 
 /** 绑定到会话的实时语音插件状态域名称。 */
 export const VOICE_STATE_DOMAIN = 'avenlo-voice'
@@ -310,6 +310,25 @@ export function readSafePulseTag(hostCtx: Context | undefined): string | undefin
 }
 
 /**
+ * 从宿主或 Agent 上下文的 `sessionProjections`（`turnBoundary`）读取当前未闭合回合号。
+ * @param hostCtx - 可选宿主 Cordis 上下文。
+ * @param agent - 当前绑定的 Agent 实例。
+ * @returns 存在未闭合回合时返回其回合号，否则返回 `undefined`。
+ */
+export function readOpenTurnNumber(hostCtx: Context | undefined, agent: Agent): number | undefined {
+  const hostBoundary = typeof hostCtx?.get === 'function'
+    ? hostCtx.get('sessionProjections')?.stateOf(agent.session, 'turnBoundary')
+    : undefined
+  const boundary = hostBoundary ?? (
+    typeof agent.ctx.get === 'function'
+      ? agent.ctx.get('sessionProjections')?.stateOf(agent.session, 'turnBoundary')
+      : undefined
+  )
+  if (boundary === undefined || boundary.openTurnStartSeq === null) return undefined
+  return boundary.lastTurn
+}
+
+/**
  * 异步读取已授权的桌面观察关键帧并附加到处于 steer 状态的当前会话回合。
  * @param input - 宿主上下文、会话 ID、取消信号、目标 Agent 与当前活跃判定回调。
  */
@@ -348,8 +367,7 @@ export function attachConsentedWatchFramesAsync(input: {
       content: blocks,
       source: { kind: PLUGIN_ID },
     })
-    // oxlint-disable-next-line typescript/no-deprecated -- Matches existing open-turn routing check in controller.ts.
-    if (liveWorkRoute(input.agent.status) === 'steer' && openTurnNumber(input.agent.session.snapshotEvents()) !== undefined) {
+    if (liveWorkRoute(input.agent.status) === 'steer' && readOpenTurnNumber(input.hostCtx, input.agent) !== undefined) {
       input.agent.steer(ctxMsg)
     }
   }).catch(() => {
@@ -819,8 +837,7 @@ export function admitAndEnqueueVoiceMessage(input: {
   let committed = false
   try {
     ticket = admission?.stage(input.agent, input.message)
-    // oxlint-disable-next-line typescript/no-deprecated -- Existing direct ASR steering still checks the open turn from the Session log.
-    if (liveWorkRoute(input.agent.status) === 'steer' && openTurnNumber(input.agent.session.snapshotEvents()) !== undefined) {
+    if (liveWorkRoute(input.agent.status) === 'steer' && readOpenTurnNumber(input.hostCtx, input.agent) !== undefined) {
       input.agent.steer(input.message)
     } else {
       input.agent.followup(input.message)

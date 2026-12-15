@@ -71,7 +71,7 @@ function PresetVoiceCard(props: {
       aria-checked={props.selected}
       tabIndex={props.tabIndex}
       disabled={props.radioDisabled}
-      className={props.selected ? `${css.voiceCard} ${css.voiceCardActive}` : css.voiceCard}
+      className={css.voiceCard}
       data-selected={props.selected ? '' : undefined}
       onClick={props.onSelect}
     >
@@ -267,6 +267,7 @@ function CustomVoiceDeleteModal(props: {
 
 /** `LiveOmniVoiceSection` 组件入参。 */
 export interface LiveOmniVoiceSectionProps {
+  readonly needsApiKey: boolean
   readonly t: VoiceTranslateFn
   readonly loading?: boolean
   readonly transportMode?: TransportMode
@@ -313,6 +314,109 @@ export function LiveOmniVoiceSection(props: LiveOmniVoiceSectionProps) {
 
   const defaultVoiceId = defaultVoice?.value ?? QWEN_OMNI_DEFAULT_VOICE
 
+  const controls = props.loading === true ? (
+    <div className={css.skeletonBlock} aria-hidden="true" />
+  ) : (
+    <>
+      {props.transportControl}
+
+      {isOmniInactive && (
+        <p className={css.infoNote} role="status">
+          {props.t('settings.voice.omniInactiveInAsrTts')}
+        </p>
+      )}
+
+      <div
+        className={css.voiceGrid}
+        role="radiogroup"
+        aria-label={props.t('settings.voice.pick')}
+        data-inactive={isOmniInactive ? '' : undefined}
+        onKeyDown={handleRadioGroupKeyDown}
+      >
+        <PresetVoiceCard
+          selected={whaleOmniSelected}
+          tabIndex={whaleOmniSelected || !hasSelectedOmni ? 0 : -1}
+          radioDisabled={locked}
+          name={props.t('settings.whale.voiceName')}
+          desc={`${props.t('settings.voice.defaultTag')} · ${props.t('settings.whale.voiceDesc')}`}
+          onSelect={() => { props.onSelectVoice('') }}
+        />
+
+        <PresetVoiceCard
+          selected={props.voiceId === defaultVoiceId}
+          tabIndex={props.voiceId === defaultVoiceId ? 0 : -1}
+          radioDisabled={locked}
+          name={defaultVoice?.name ?? props.t('settings.provider.voiceDefaultName')}
+          desc={props.t('settings.voice.desc.Tina')}
+          onSelect={() => { props.onSelectVoice(defaultVoiceId) }}
+        />
+
+        {curatedOmniVoices.map((option) => {
+          const desc = Object.hasOwn(CURATED_OMNI_DESC_KEYS, option.value)
+            ? props.t(CURATED_OMNI_DESC_KEYS[option.value as keyof typeof CURATED_OMNI_DESC_KEYS])
+            : option.description.replaceAll("'", '')
+          const selected = props.voiceId === option.value
+          return (
+            <PresetVoiceCard
+              key={option.value}
+              selected={selected}
+              tabIndex={selected ? 0 : -1}
+              radioDisabled={locked}
+              name={option.name}
+              desc={desc}
+              onSelect={() => { props.onSelectVoice(option.value) }}
+            />
+          )
+        })}
+
+        {props.omniCustomVoices.map((voice) => {
+          const selected = props.voiceId === voice.id
+          return (
+            <CustomVoiceCard
+              key={voice.id}
+              t={props.t}
+              voice={voice}
+              selected={selected}
+              tabIndex={selected ? 0 : -1}
+              radioDisabled={locked}
+              desc={props.t('settings.voice.myVoiceTag')}
+              deleteDisabled={locked || props.deletingVoiceIds.has(voice.id)}
+              onSelect={() => { props.onSelectVoice(voice.id) }}
+              onDelete={() => { props.onRequestRemoveCustomVoice(voice) }}
+              onRenameChange={(name) => { props.onRenameCustomVoice(voice.id, name) }}
+              onRenameCommit={() => { props.onSaveCustomVoiceRename(voice.id) }}
+            />
+          )
+        })}
+      </div>
+
+      {props.omniVoiceNotice !== undefined && props.omniVoiceNotice.length > 0 && (
+        <div className={css.ttsFeedback}>
+          <span className={css.statusText} role="status">{props.omniVoiceNotice}</span>
+        </div>
+      )}
+      {props.omniVoiceError.length > 0 && <div className={css.formError} role="alert">{props.omniVoiceError}</div>}
+      <CustomVoiceDeleteModal
+        t={props.t}
+        voice={props.omniVoiceToRemove}
+        deletingVoiceIds={props.deletingVoiceIds}
+        onCancel={props.onCancelRemoveCustomVoice}
+        onConfirm={props.onConfirmRemoveCustomVoice}
+      />
+
+      {props.cloneDrawer}
+    </>
+  )
+
+  if (props.needsApiKey && isOmniInactive) {
+    return (
+      <details className={css.realtimeDrawer} data-voice-card="realtime">
+        <summary className={css.sectionTitle}>{props.t('settings.voice.cardTitle')}</summary>
+        <div className={css.realtimeControls}>{controls}</div>
+      </details>
+    )
+  }
+
   return (
     <section className={css.section} data-voice-card="realtime" aria-busy={props.loading === true ? 'true' : undefined}>
       <div className={css.sectionHead}>
@@ -326,99 +430,7 @@ export function LiveOmniVoiceSection(props: LiveOmniVoiceSectionProps) {
         )}
       </div>
 
-      {props.loading === true ? (
-        <div className={css.skeletonBlock} aria-hidden="true" />
-      ) : (
-        <>
-          {props.transportControl}
-
-          {isOmniInactive && (
-            <p className={css.infoNote} role="status">
-              {props.t('settings.voice.omniInactiveInAsrTts')}
-            </p>
-          )}
-
-          <div
-            className={css.voiceGrid}
-            role="radiogroup"
-            aria-label={props.t('settings.voice.pick')}
-            data-inactive={isOmniInactive ? '' : undefined}
-            onKeyDown={handleRadioGroupKeyDown}
-          >
-            <PresetVoiceCard
-              selected={whaleOmniSelected}
-              tabIndex={whaleOmniSelected || !hasSelectedOmni ? 0 : -1}
-              radioDisabled={locked}
-              name={props.t('settings.whale.voiceName')}
-              desc={`${props.t('settings.voice.defaultTag')} · ${props.t('settings.whale.voiceDesc')}`}
-              onSelect={() => { props.onSelectVoice('') }}
-            />
-
-            <PresetVoiceCard
-              selected={props.voiceId === defaultVoiceId}
-              tabIndex={props.voiceId === defaultVoiceId ? 0 : -1}
-              radioDisabled={locked}
-              name={defaultVoice?.name ?? props.t('settings.provider.voiceDefaultName')}
-              desc={props.t('settings.voice.desc.Tina')}
-              onSelect={() => { props.onSelectVoice(defaultVoiceId) }}
-            />
-
-            {curatedOmniVoices.map((option) => {
-              const desc = Object.hasOwn(CURATED_OMNI_DESC_KEYS, option.value)
-                ? props.t(CURATED_OMNI_DESC_KEYS[option.value as keyof typeof CURATED_OMNI_DESC_KEYS])
-                : option.description.replaceAll("'", '')
-              const selected = props.voiceId === option.value
-              return (
-                <PresetVoiceCard
-                  key={option.value}
-                  selected={selected}
-                  tabIndex={selected ? 0 : -1}
-                  radioDisabled={locked}
-                  name={option.name}
-                  desc={desc}
-                  onSelect={() => { props.onSelectVoice(option.value) }}
-                />
-              )
-            })}
-
-            {props.omniCustomVoices.map((voice) => {
-              const selected = props.voiceId === voice.id
-              return (
-                <CustomVoiceCard
-                  key={voice.id}
-                  t={props.t}
-                  voice={voice}
-                  selected={selected}
-                  tabIndex={selected ? 0 : -1}
-                  radioDisabled={locked}
-                  desc={props.t('settings.voice.myVoiceTag')}
-                  deleteDisabled={locked || props.deletingVoiceIds.has(voice.id)}
-                  onSelect={() => { props.onSelectVoice(voice.id) }}
-                  onDelete={() => { props.onRequestRemoveCustomVoice(voice) }}
-                  onRenameChange={(name) => { props.onRenameCustomVoice(voice.id, name) }}
-                  onRenameCommit={() => { props.onSaveCustomVoiceRename(voice.id) }}
-                />
-              )
-            })}
-          </div>
-
-          {props.omniVoiceNotice !== undefined && props.omniVoiceNotice.length > 0 && (
-            <div className={css.ttsFeedback}>
-              <span className={css.statusText} role="status">{props.omniVoiceNotice}</span>
-            </div>
-          )}
-          {props.omniVoiceError.length > 0 && <div className={css.formError} role="alert">{props.omniVoiceError}</div>}
-          <CustomVoiceDeleteModal
-            t={props.t}
-            voice={props.omniVoiceToRemove}
-            deletingVoiceIds={props.deletingVoiceIds}
-            onCancel={props.onCancelRemoveCustomVoice}
-            onConfirm={props.onConfirmRemoveCustomVoice}
-          />
-
-          {props.cloneDrawer}
-        </>
-      )}
+      {controls}
     </section>
   )
 }
@@ -531,6 +543,16 @@ export function LiveTtsVoiceSection(props: LiveTtsVoiceSectionProps) {
           <div className={css.sectionTitle}>{props.t('settings.tts.cardTitle')}</div>
           <div className={css.sectionHint}>{props.t('settings.tts.cardHint')}</div>
         </div>
+        {props.loading !== true && props.onClearVoiceCache !== undefined && (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={locked || props.clearingCache === true}
+            onClick={props.onClearVoiceCache}
+          >
+            {props.t(props.clearingCache === true ? 'settings.tts.clearingCache' : 'settings.tts.clearCache')}
+          </Button>
+        )}
       </div>
 
       {props.loading === true ? (
@@ -614,16 +636,6 @@ export function LiveTtsVoiceSection(props: LiveTtsVoiceSectionProps) {
           <div className={css.subBlock} data-voice-speech-rate="">
             <div className={css.fieldLabelRow}>
               <span className={css.fieldLabel}>{props.t('settings.tts.speechRate')}</span>
-              {props.onClearVoiceCache !== undefined && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={locked || props.clearingCache === true}
-                  onClick={props.onClearVoiceCache}
-                >
-                  {props.t(props.clearingCache === true ? 'settings.tts.clearingCache' : 'settings.tts.clearCache')}
-                </Button>
-              )}
             </div>
             <SegmentedControl
               id="live-tts-speech-rate"

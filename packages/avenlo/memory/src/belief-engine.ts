@@ -14,10 +14,10 @@ import { refuseSecrets } from './evolution.ts'
 import type { MemoryBeliefState, MemoryKind, MemoryTrustTier } from './types.ts'
 
 /** Neutral Beta prior alpha parameter (`Beta(2, 2)` -> neutral mean `0.50`). */
-export const BELIEF_PRIOR_ALPHA = 2
+const BELIEF_PRIOR_ALPHA = 2
 
 /** Neutral Beta prior beta parameter (`Beta(2, 2)` -> neutral mean `0.50`). */
-export const BELIEF_PRIOR_BETA = 2
+const BELIEF_PRIOR_BETA = 2
 
 /** Lower bound for posterior belief confidence. */
 export const BELIEF_MIN_CONFIDENCE = 0.05
@@ -30,9 +30,6 @@ export const BELIEF_MAX_CONDITIONS = 6
 
 /** Maximum UTF-8 bytes per individual belief condition clause. */
 export const BELIEF_MAX_CONDITION_BYTES = 120
-
-/** Refuted-belief reverify threshold: confidence below this with `>= 3` refutations flags re-verification. */
-export const BELIEF_REVERIFY_CONFIDENCE_THRESHOLD = 0.28
 
 /**
  * Compute Beta-Binomial posterior confidence in `[0.05, 0.99]` from supporting and refuting evidence.
@@ -187,28 +184,4 @@ export function computeBeliefRecallMultiplier(belief: MemoryBeliefState | undefi
   }
   const t = (0.5 - c) / (0.5 - BELIEF_MIN_CONFIDENCE)
   return Math.round((1 - t * 0.35) * 10_000) / 10_000
-}
-
-/**
- * Determine whether a belief has accumulated sufficient refuting evidence to warrant re-verification.
- * @param belief - optional belief state.
- * @returns `true` when confidence dropped below `0.28` with at least 3 refuting observations.
- */
-export function isRefutedBeliefNeedingReverify(belief: MemoryBeliefState | undefined): boolean {
-  if (belief === undefined) return false
-  return belief.confidence < BELIEF_REVERIFY_CONFIDENCE_THRESHOLD && belief.refutingEvidence >= 3
-}
-
-/**
- * Format a compact human/model cue summarizing belief confidence and applicability conditions.
- * @param belief - optional belief state.
- * @returns concise cue string, or `undefined` when no belief state is present.
- */
-export function formatBeliefConditionCue(belief: MemoryBeliefState | undefined): string | undefined {
-  if (belief === undefined) return undefined
-  const pct = Math.round(belief.confidence * 100)
-  const condPart = belief.conditions !== undefined && belief.conditions.length > 0
-    ? `; conditions: ${belief.conditions.join(' | ')}`
-    : ''
-  return `[belief confidence=${pct}% (+${belief.supportingEvidence}/-${belief.refutingEvidence})${condPart}]`
 }

@@ -90,8 +90,22 @@ export interface MemorySubagentProposalSource {
 export type MemorySource = MemorySessionSource | MemoryOwnerSource | MemorySubagentProposalSource
 /** 事实可见范围；WorkspaceId 来自官方成员关系。 */
 export type MemoryScope = { kind: 'global' } | { kind: 'workspace'; workspaceId: WorkspaceId } | { kind: 'session'; sessionId: SessionId }
+/** 会话级临时记忆滤镜模式：全量懂我、仅限当前项目、或无痕不注入。 */
+export type SessionMemoryLens = 'full' | 'workspace' | 'incognito'
+/** 当前根会话的纯内存临时记忆策略（不落盘、会话关闭自动清空）。 */
+export interface SessionMemoryPolicy {
+  readonly lens: SessionMemoryLens
+  readonly mutedIds: readonly MemoryId[]
+}
 /** 当前操作的真实会话/工作区；模型不得提供这两项身份。 */
-export interface MemoryView { sessionId: SessionId; workspaceId?: WorkspaceId }
+export interface MemoryView {
+  sessionId: SessionId
+  workspaceId?: WorkspaceId
+  /** 可选会话级临时记忆滤镜（仅作用于 AI 召回与提示词投影，默认 `'full'`）。 */
+  readonly lens?: SessionMemoryLens | undefined
+  /** 可选当前会话临时忽略的记忆条目 ID 集合（仅本次会话生效，不删除持久真源）。 */
+  readonly mutedIds?: ReadonlySet<MemoryId> | undefined
+}
 /** Hindsight 第四层认识论网络：0-LLM 贝叶斯演化信念状态（带置信度、正反证据与适用条件）。 */
 export interface MemoryBeliefState {
   /** 经 Beta-Binomial 平滑计算的后验置信度（严格界定在 `[0.05, 0.99]`）。 */

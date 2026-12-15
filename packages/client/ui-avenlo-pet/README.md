@@ -37,6 +37,8 @@ Appearance imports and growth stage application prepare a hidden candidate. Nati
 
 ### Proactive controls, file organizer UI, and client helpers
 
+The ledger shows each file’s destination, status and time. Use **More** to reveal the file, change its category or undo the move. Check the original path before confirming an undo.
+
 - **`PetProactiveSection` (`src/client/PetProactiveSection.tsx`)**: Manages proactive chat toggles, the 4-tier vibe preset selector (`focus-silent`, `quiet-companion`, `normal-buddy`, `chatty-clingy`), L0 ambient sight, desktop watcher / edge-peek / window-supervisor switches, daily turn/token usage ledger, voice broadcast, automatic whisper intervals, and push-to-talk hotkey settings.
 - **`PetOrganizerLedgerSection` (`src/client/PetOrganizerLedgerSection.tsx`)**: Visual desktop file organizer history ledger supporting status (`all`, `moved`, `undone`) and search filtering plus per-entry reveal (`openOrganizedEntry`), refile (`refileOrganizedEntry`), and undo (`undoOrganizedEntry`).
 - **`PetOrganizerRulesSection` (`src/client/PetOrganizerRulesSection.tsx`)**: Custom organizer rules editor (exclusion patterns, extension overrides, keyword overrides up to 64 rules per collection with Windows-safe category validation) paired with a dry-run preview panel (`previewOrganizeFiles`, up to 200 candidate paths).

@@ -2,6 +2,7 @@
 import { FiberState } from '@deepseek-ai/cordis'
 import { isJsExpr, type EntryTree } from '@deepseek-ai/cordis-plugin-loader'
 import { entryListProblem } from './definition.ts'
+import type { OptionalRowWarning } from './mount.ts'
 
 /**
  * Effective enablement of one composition row: a literal or evaluated
@@ -44,6 +45,8 @@ export interface AgentPresetComposition {
   readonly isDefault: boolean
   /** Why this preset's rows cannot be read; absent when {@link rows} answers. */
   readonly broken?: string
+  /** Structured warnings for isolated optional plugin rows; omitted when empty. */
+  readonly warnings?: readonly OptionalRowWarning[]
   /** Composition rows in composition order; empty when the preset is broken. */
   readonly rows: readonly AgentPresetCompositionRow[]
 }
@@ -72,7 +75,14 @@ export interface AgentPresetInspection {
 export function activeCompositionModules(tree: EntryTree): AgentPresetInspection['modules'] {
   const modules: Array<AgentPresetInspection['modules'][number]> = []
   for (const entry of tree.entries()) {
-    if (entry.options.group || entry.disabled || entry.fiber?.state !== FiberState.ACTIVE) continue
+    if (entry.options.group || entry.fiber?.state !== FiberState.ACTIVE) continue
+    let disabled = false
+    try {
+      disabled = entry.disabled
+    } catch {
+      continue
+    }
+    if (disabled) continue
     const ownerTree = entry.parent.tree
     const baseUrl = ownerTree.ctx.baseUrl
     modules.push({
@@ -193,10 +203,16 @@ export function mountedCompositionRows(tree: EntryTree): AgentPresetCompositionR
   const prefix = owner === undefined ? '' : `${owner.id}:`
   for (const entry of tree.entries()) {
     if (entry.options.group) continue
+    let enabled: CompositionRowEnablement
+    try {
+      enabled = !entry.disabled
+    } catch {
+      enabled = 'conditional'
+    }
     found.push({
       entryId: entry.id.slice(prefix.length),
       moduleName: entry.options.name,
-      enabled: !entry.disabled,
+      enabled,
       ...isJsExpr(entry.options.disabled) ? { condition: entry.options.disabled.__jsExpr } : {},
       ...entry.fiber === undefined ? {} : { fiberState: entry.fiber.state },
     })

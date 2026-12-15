@@ -146,7 +146,7 @@ export const pickLowReasoningEffort: ConfigureCall = (
  * @param hour - Local hour in `[0, 23]`.
  * @returns Chinese period label (e.g. `'清晨'`, `'上午'`, `'深夜'`).
  */
-export function formatChinesePeriod(hour: number): string {
+function formatChinesePeriod(hour: number): string {
   if (hour >= 5 && hour < 8) return '清晨'
   if (hour >= 8 && hour < 12) return '上午'
   if (hour >= 12 && hour < 14) return '中午'
@@ -161,7 +161,7 @@ export function formatChinesePeriod(hour: number): string {
  * @param elapsedMs - Non-negative elapsed duration in milliseconds.
  * @returns Human-readable Chinese elapsed phrase (e.g. `'刚刚'`, `'约 15 分钟前'`).
  */
-export function formatElapsedChinese(elapsedMs: number): string {
+function formatElapsedChinese(elapsedMs: number): string {
   const safeMs = Math.max(0, elapsedMs)
   if (safeMs < 90_000) return '刚刚'
   const minutes = Math.round(safeMs / 60_000)

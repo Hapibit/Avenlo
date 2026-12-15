@@ -295,7 +295,8 @@ export function SelectionToolbar(props: SelectionToolbarProps): React.JSX.Elemen
       {onAskSelection !== undefined && labels.askSelection !== undefined && (
         <button
           type="button"
-          className={`${css.action} ${css.askAction ?? ''}`}
+          className={`${css.action} ${css.askAction ?? ''} ${css.askActionPrimary ?? ''}`}
+          data-primary-action=""
           title={labels.askSelection}
           aria-label={labels.askSelection}
           onClick={onAskSelection}

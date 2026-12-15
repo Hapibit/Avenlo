@@ -675,7 +675,7 @@ export class SpokenPlaybackCoordinator {
         : `Partial worker response; turn ended ${input.reasonKind}, not successfully completed.\n\n${distilled}`
       const logicalKey = `${input.turn}:${normalizeForCompare(result.text)}`
       if (hasPlayback(result.liveId) && !input.spokenLogicalResults.has(logicalKey)) {
-        input.spokenLogicalResults.add(logicalKey)
+        addToBoundedSet(input.spokenLogicalResults, logicalKey, 256)
         if (input.trace !== undefined && input.trace.summaryReadyAt === undefined) {
           const readyAt = Date.now()
           input.trace.summaryReadyAt = readyAt

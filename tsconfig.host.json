@@ -153,7 +153,7 @@
     "apps/web/tests/bailian-budget.ts",
     "apps/web/tests/avenlo-ragflow-bundle.e2e.ts",
     "apps/web/tests/avenlo-bailian-knowledge.e2e.ts",
-    "apps/web/tests/avenlo-wave-upgrade.e2e.ts",
+    "apps/web/tests/avenlo-integrated-workflows.e2e.ts",
     "apps/web/tests/avenlo-visual-audit.e2e.ts",
     "apps/web/tests/avenlo-live-eval.e2e.ts",
     "apps/web/tests/avenlo-live-eval-harness-metrics.ts",

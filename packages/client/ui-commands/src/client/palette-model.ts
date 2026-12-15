@@ -285,7 +285,7 @@ export function buildPaletteItems(
       run: () => { actions.openPanel('plugins') },
     })
   }
-  if (snapshot.hasPluginMcpEntry || snapshot.settingsSections.has('mcp-servers')) {
+  if (snapshot.hasPluginMcpEntry) {
     items.push({
       id: 'nav:mcp-servers',
       category: 'navigation',
@@ -599,8 +599,10 @@ interface RuntimePluginNavigationService {
 interface RuntimeSettingsStoreInstance {
   readonly actions?: {
     open?(): void
+    close?(): void
     openSection?(id: string): void
   }
+  dispose?(): void
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -632,6 +634,7 @@ function isRuntimeThemeService(value: unknown): value is RuntimeThemeService {
 
 function isRuntimePluginNavigationService(value: unknown): value is RuntimePluginNavigationService {
   return isObject(value) && typeof value.openList === 'function'
+    && (value.openMcp === undefined || typeof value.openMcp === 'function')
 }
 
 interface RuntimeSlotEntry {
@@ -647,8 +650,17 @@ function isRuntimeSlotEntry(value: unknown): value is RuntimeSlotEntry {
   return isObject(value) && isObject(value.options)
 }
 
+const OPTIONAL_PALETTE_SERVICES: ReadonlySet<string> = new Set([
+  'layout',
+  'workspaces',
+  'uiWorkspace',
+  'theme',
+  'pluginNavigation',
+])
+
 function readContextService(ctx: ClientContext, name: string): unknown {
-  return (ctx as unknown as { readonly get: (service: string) => unknown }).get(name)
+  const value: unknown = ctx.get(name)
+  return value
 }
 
 function readLayoutService(ctx: ClientContext): RuntimeLayoutService | undefined {
@@ -678,19 +690,30 @@ function readPluginNavigationService(ctx: ClientContext): RuntimePluginNavigatio
 
 function readSlotEntries(ctx: ClientContext, slotName: string): readonly RuntimeSlotEntry[] {
   const slots = readContextService(ctx, 'slots')
-  if (!isObject(slots) || typeof slots.entries !== 'function') return []
-  const registry = slots as { readonly entries: (name: string) => unknown }
-  const result: unknown = registry.entries(slotName)
+  if (!isObject(slots)) return []
+  const entriesFn: unknown = Reflect.get(slots, 'entries')
+  if (typeof entriesFn !== 'function') return []
+  const result: unknown = Reflect.apply(entriesFn, slots, [slotName])
   if (!isUnknownArray(result)) return []
   return result.filter(isRuntimeSlotEntry)
 }
 
 function subscribeSlot(ctx: ClientContext, slotName: string, listener: () => void): () => void {
   const slots = readContextService(ctx, 'slots')
-  if (!isObject(slots) || typeof slots.subscribe !== 'function') return () => {}
-  const registry = slots as { readonly subscribe: (name: string, fn: () => void) => unknown }
-  const dispose: unknown = registry.subscribe(slotName, listener)
-  return typeof dispose === 'function' ? dispose as () => void : () => {}
+  if (!isObject(slots)) return () => {}
+  const subscribeFn: unknown = Reflect.get(slots, 'subscribe')
+  if (typeof subscribeFn !== 'function') return () => {}
+  const dispose: unknown = Reflect.apply(subscribeFn, slots, [slotName, listener])
+  if (typeof dispose !== 'function') return () => {}
+  return () => { Reflect.apply(dispose, undefined, []) }
+}
+
+function subscribeThemeChange(ctx: ClientContext, listener: () => void): () => void {
+  const onFn: unknown = Reflect.get(ctx, 'on')
+  if (typeof onFn !== 'function') return () => {}
+  const dispose: unknown = Reflect.apply(onFn, ctx, ['theme/change', listener])
+  if (typeof dispose !== 'function') return () => {}
+  return () => { Reflect.apply(dispose, undefined, []) }
 }
 
 function isThemePreference(value: string): value is PaletteThemePreference {
@@ -732,11 +755,6 @@ export function createPaletteAdapter(
       if (typeof entry.options.id === 'string') settingsSections.add(entry.options.id)
     }
 
-    const pluginTabs = new Set<string>()
-    for (const entry of readSlotEntries(ctx, 'plugins.tab')) {
-      if (typeof entry.options.id === 'string') pluginTabs.add(entry.options.id)
-    }
-
     const settingsEntries = readSlotEntries(ctx, 'sidebar.settings')
     const hasSettingsShell = settingsEntries.length > 0
 
@@ -763,7 +781,7 @@ export function createPaletteAdapter(
       settingsSections,
       hasSettingsShell,
       hasNewSession: uiWorkspace !== undefined,
-      hasPluginMcpEntry: pluginTabs.has('mcp-servers') || readPluginNavigationService(ctx)?.openMcp !== undefined,
+      hasPluginMcpEntry: readPluginNavigationService(ctx)?.openMcp !== undefined,
       workspaces,
       sessions: allSessions,
       archivedSessionIds,
@@ -782,20 +800,60 @@ export function createPaletteAdapter(
   }
 
   const startWatching = (): void => {
+    cached = compute()
+    let offLayout: (() => void) | undefined
+    let boundLayout: RuntimeLayoutService | undefined
+    let offWorkspaces: (() => void) | undefined
+    let boundWorkspaces: RuntimeWorkspacesService | undefined
+
+    const syncLayout = (): void => {
+      const next = readLayoutService(ctx)
+      if (next === boundLayout) return
+      offLayout?.()
+      offLayout = undefined
+      boundLayout = next
+      if (next !== undefined) offLayout = next.panelInfo.subscribe(refresh)
+    }
+
+    const syncWorkspaces = (): void => {
+      const next = readWorkspacesService(ctx)
+      if (next === boundWorkspaces) return
+      offWorkspaces?.()
+      offWorkspaces = undefined
+      boundWorkspaces = next
+      if (next !== undefined) offWorkspaces = next.list.subscribe(refresh)
+    }
+
+    syncLayout()
+    syncWorkspaces()
+
     const disposers: Array<() => void> = [
       sessions.list.subscribe(refresh),
       commandUi.subscribePalette(refresh),
       subscribeSlot(ctx, 'main', refresh),
       subscribeSlot(ctx, 'settings.section', refresh),
       subscribeSlot(ctx, 'sidebar.settings', refresh),
-      subscribeSlot(ctx, 'plugins.tab', refresh),
+      subscribeThemeChange(ctx, refresh),
+      ctx.on('internal/service', (name) => {
+        if (name === 'layout') {
+          syncLayout()
+          refresh()
+        } else if (name === 'workspaces') {
+          syncWorkspaces()
+          refresh()
+        } else if (OPTIONAL_PALETTE_SERVICES.has(name)) {
+          refresh()
+        }
+      }),
+      () => {
+        offLayout?.()
+        offLayout = undefined
+        boundLayout = undefined
+        offWorkspaces?.()
+        offWorkspaces = undefined
+        boundWorkspaces = undefined
+      },
     ]
-    const layout = readLayoutService(ctx)
-    if (layout !== undefined) disposers.push(layout.panelInfo.subscribe(refresh))
-    const workspacesService = readWorkspacesService(ctx)
-    if (workspacesService !== undefined) disposers.push(workspacesService.list.subscribe(refresh))
-    const offTheme = (ctx.on as (event: string, listener: () => void) => () => void)('theme/change', refresh)
-    disposers.push(offTheme)
     activeDisposers = disposers
   }
 
@@ -804,20 +862,45 @@ export function createPaletteAdapter(
     activeDisposers = []
   }
 
+  ctx.effect(() => stopWatching, 'ui-commands: palette watchers')
+
   const openSettings = (sectionId?: string): void => {
     const entry = readSlotEntries(ctx, 'sidebar.settings')[0]
     const instance = entry?.store?.create?.()
-    if (sectionId !== undefined && typeof instance?.actions?.openSection === 'function') {
-      instance.actions.openSection(sectionId)
-      return
+    if (instance === undefined) return
+    try {
+      if (sectionId !== undefined && typeof instance.actions?.openSection === 'function') {
+        instance.actions.openSection(sectionId)
+        return
+      }
+      if (typeof instance.actions?.open === 'function') {
+        instance.actions.open()
+      }
+    } finally {
+      if (typeof instance.dispose === 'function') {
+        instance.dispose()
+      }
     }
-    if (typeof instance?.actions?.open === 'function') {
-      instance.actions.open()
+  }
+
+  const closeSettings = (): void => {
+    const entry = readSlotEntries(ctx, 'sidebar.settings')[0]
+    const instance = entry?.store?.create?.()
+    if (instance === undefined) return
+    try {
+      if (typeof instance.actions?.close === 'function') {
+        instance.actions.close()
+      }
+    } finally {
+      if (typeof instance.dispose === 'function') {
+        instance.dispose()
+      }
     }
   }
 
   const actions: CommandPaletteActions = {
     startSession: (workspaceId) => {
+      closeSettings()
       const uiWorkspace = readUiWorkspaceService(ctx)
       if (uiWorkspace !== undefined) {
         uiWorkspace.startSession(workspaceId)
@@ -826,6 +909,7 @@ export function createPaletteAdapter(
       readLayoutService(ctx)?.selectPanel(null)
     },
     openPanel: (panelId) => {
+      closeSettings()
       const layout = readLayoutService(ctx)
       if (layout === undefined) return
       if (panelId === 'plugins') {
@@ -837,42 +921,34 @@ export function createPaletteAdapter(
       }
       try {
         layout.selectPanel(panelId)
-      } catch {
-        // Panel may have been unregistered concurrently; fail safely.
+      } catch (error: unknown) {
+        ctx.logger.warn('command palette: selectPanel(%s) failed', panelId ?? 'null')
+        ctx.logger.warn(error)
       }
     },
     openMcpServers: () => {
-      const pluginNav = readPluginNavigationService(ctx)
-      if (pluginNav?.openMcp !== undefined) {
-        pluginNav.openMcp()
-        return
-      }
-      const settingsSections = new Set(
-        readSlotEntries(ctx, 'settings.section')
-          .map(entry => entry.options.id)
-          .filter((id): id is string => typeof id === 'string'),
-      )
-      if (settingsSections.has('mcp-servers')) {
-        openSettings('mcp-servers')
-        return
-      }
-      if (pluginNav !== undefined) {
-        pluginNav.openList()
-      }
+      closeSettings()
+      readPluginNavigationService(ctx)?.openMcp?.()
     },
     openSettings,
     openWorkspace: (workspaceId) => {
+      closeSettings()
       const uiWorkspace = readUiWorkspaceService(ctx)
       if (uiWorkspace === undefined) return
       readLayoutService(ctx)?.selectPanel(null)
-      void uiWorkspace.openWorkspace(workspaceId).catch(() => {})
+      void uiWorkspace.openWorkspace(workspaceId).catch((error: unknown) => {
+        ctx.logger.warn('command palette: openWorkspace(%s) failed', workspaceId)
+        ctx.logger.warn(error)
+      })
     },
     openSession: (sessionId) => {
+      closeSettings()
       const uiWorkspace = readUiWorkspaceService(ctx)
       readLayoutService(ctx)?.selectPanel(null)
       uiWorkspace?.openSession(sessionId)
     },
     invokeCommand: (sessionId, name) => {
+      closeSettings()
       readLayoutService(ctx)?.selectPanel(null)
       return commandUi.invokeFromPalette(sessionId, name)
     },
@@ -881,8 +957,9 @@ export function createPaletteAdapter(
       if (theme === undefined) return
       try {
         theme.setTheme(preference)
-      } catch {
-        // Unknown theme preference; fail safely.
+      } catch (error: unknown) {
+        ctx.logger.warn('command palette: setTheme(%s) failed', preference)
+        ctx.logger.warn(error)
       }
     },
   }

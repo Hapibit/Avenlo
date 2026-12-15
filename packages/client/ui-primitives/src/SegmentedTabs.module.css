@@ -5,7 +5,7 @@
   border-radius: var(--dsw-radius-lg);
   background: var(--dsw-alias-settings-well-fill, var(--dsw-alias-bg-module-platform));
   box-shadow:
-    inset 0 1px 2px rgba(15, 23, 42, 0.05),
+    inset 0 1px 2px rgba(0, 0, 0, 0.05),
     inset 0 0 0 0.5px var(--dsw-alias-border-l1);
 }
 
@@ -16,19 +16,10 @@
   border: 0;
   border-radius: var(--dsw-radius-md);
   background: var(--dsw-alias-settings-segment-active, var(--dsw-alias-bg-layer-3));
-  box-shadow:
-    0 1px 3px rgba(67, 56, 202, 0.14),
-    0 2px 8px -2px rgba(79, 70, 229, 0.12),
-    0 0 0 0.5px rgba(79, 70, 229, 0.24);
+  box-shadow: var(--dsw-elevation-stroke), var(--dsw-shadow-lv1);
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l2);
   transition: transform var(--dsw-duration-base, 210ms) var(--dsw-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
   pointer-events: none;
-}
-
-:global(body[data-ds-dark-theme]) .indicator {
-  box-shadow:
-    0 2px 6px rgba(0, 0, 0, 0.44),
-    inset 0 0.5px 0 rgba(255, 255, 255, 0.12),
-    0 0 0 0.5px rgba(145, 155, 255, 0.30);
 }
 
 .tab {

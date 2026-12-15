@@ -7,7 +7,10 @@ import { withCompanionFileLock } from './storage-locks.ts'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { builtinDayPlan, builtinLifeSource, builtinSchedule, calendarDate, defaultLifeSettings, defaultSchedule, initializationDay, nextCalendarDay, normalizeDayPlanItems, periodKey } from './life.ts'
 import type { DayPlan, DiaryEntry, HomeSchedule, LifeCommand, LifeHistoryTarget, LifeOverview, LifeSettings, PromiseItem, Review } from './life.ts'
+import type { AmbientLifeInput } from './ambient.ts'
+import { summarizeRelationshipLife, type RelationshipLifeDigest } from './relationship.ts'
 import type { GenerationExpected } from './generation.ts'
+import type { CompanionAmbientPromiseItem, CompanionGenerationKind } from './types.ts'
 
 type DiaryDocument = { version: 1; entries: DiaryEntry[]; reviews: Record<string, Review> } & Record<string, unknown>
 type PromiseDocument = { version: 1; items: PromiseItem[] } & Record<string, unknown>
@@ -338,6 +341,34 @@ async function initializeLife(directory: string, now: number): Promise<void> {
   })
 }
 
+/** `HomeLifeStore.overview` 的按需切片筛选选项，用于避免热点轮询或局部渲染时全量深克隆历史。 */
+export interface LifeOverviewSliceOptions {
+  readonly includeHistory?: boolean
+  readonly historyLimit?: number
+  readonly historyFrom?: string
+  readonly historyTo?: string
+  readonly includeDiary?: boolean
+  readonly diaryLimit?: number
+  readonly includeReviews?: boolean
+}
+
+/** 自主调度器所需的轻量只读生活检查快照，避免全量深克隆日记与多年日计划。 */
+export interface LifeSchedulerSnapshot {
+  readonly settings: LifeSettings
+  readonly schedule: Pick<HomeSchedule, 'wakeHour' | 'sleepHour' | 'evolvedAt' | 'updatedAt'> & {
+    readonly source?: string | undefined
+  }
+  readonly today: { readonly date: string; readonly source: string | undefined } | null
+  readonly tomorrow: { readonly date: string; readonly source: string | undefined } | null
+  hasDiaryForDate(date: string): boolean
+  hasReview(kind: 'weekly' | 'monthly', key: string): boolean
+}
+
+function localDayKey(ms: number): string {
+  const date = new Date(ms)
+  return `${String(date.getFullYear()).padStart(4, '0')}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+}
+
 /** 由 CompanionStore 持有的原件日记、承诺、作息与逐日日程；无独立服务或后台任务。 */
 export class HomeLifeStore {
   private pending: Promise<void> = Promise.resolve()
@@ -367,24 +398,196 @@ export class HomeLifeStore {
       promises ?? { version: 1, items: [] }, schedule ?? defaultSchedule(), plans)
   }
 
-  /** 返回可以独立修改的生活快照。
+  /** 返回可以独立修改的生活快照；传入切片选项时仅克隆必要历史与日记切片。
    * @param day - 查看的本地日历键。
-   * @returns 该日、次日、此前历史和全局生活记录的副本。
+   * @param options - 可选历史、日记和复盘裁剪参数。
+   * @returns 该日、次日、筛选后的历史和生活记录副本。
    */
-  overview(day: string): LifeOverview {
+  overview(day: string, options?: LifeOverviewSliceOptions): LifeOverview {
     calendarDate(day)
     const tomorrow = day === '9999-12-31' ? null : nextCalendarDay(day)
-    const history = [...this.plans.values()].filter(plan => plan.date < day).sort((a, b) => b.date.localeCompare(a.date))
+    let history: DayPlan[] = []
+    if (options?.includeHistory !== false) {
+      for (const plan of this.plans.values()) {
+        if (plan.date >= day) continue
+        if (options?.historyFrom !== undefined && plan.date < options.historyFrom) continue
+        if (options?.historyTo !== undefined && plan.date > options.historyTo) continue
+        history.push(plan)
+      }
+      history.sort((a, b) => b.date.localeCompare(a.date))
+      if (options?.historyLimit !== undefined) {
+        const limit = Math.max(0, Math.trunc(options.historyLimit))
+        if (history.length > limit) history = history.slice(0, limit)
+      }
+    }
+    let diary: DiaryEntry[] = []
+    if (options?.includeDiary !== false) {
+      if (options?.diaryLimit === undefined) {
+        diary = this.diary.entries
+      } else {
+        const limit = Math.max(0, Math.trunc(options.diaryLimit))
+        diary = limit === 0 ? [] : this.diary.entries.slice(-limit)
+      }
+    }
+    const reviews: Review[] = options?.includeReviews === false
+      ? []
+      : Object.values(this.diary.reviews).sort((a, b) => b.createdAt - a.createdAt)
     return structuredClone({
       settings: this.settings,
-      diary: this.diary.entries,
-      reviews: Object.values(this.diary.reviews).sort((a, b) => b.createdAt - a.createdAt),
+      diary,
+      reviews,
       promises: this.promises.items,
       schedule: this.schedule,
       today: this.plans.get(day) ?? null,
       tomorrow: (tomorrow === null ? null : this.plans.get(tomorrow)) ?? null,
       history,
     })
+  }
+
+  /** 构建仅供只读 `computeAmbientNow` 消费的轻量生活输入，零深克隆与全量历史排序。
+   * @param day - 当前本地日历日 YYYY-MM-DD。
+   * @param now - 取样毫秒时间戳。
+   * @param sessionId - 可选根会话标识。
+   * @returns 只读实时日常计算输入。
+   */
+  ambientInput(day: string, now: number, sessionId?: string): AmbientLifeInput {
+    calendarDate(day)
+    const safeNow = Number.isFinite(now) ? now : Date.now()
+    const date = new Date(safeNow)
+    const endOfDayMs = new Date(date.getFullYear(), date.getMonth(), date.getDate(), 23, 59, 59, 999).getTime()
+
+    let latestDiaryMoodLabel = ''
+    let latestDiaryDate = ''
+    let latestCreatedAt = -1
+    for (const entry of this.diary.entries) {
+      if (
+        sessionId !== undefined
+        && entry.source !== sessionId
+        && entry.source !== 'owner-ui'
+        && entry.source !== builtinLifeSource
+        && entry.source !== 'companion-role'
+        && entry.visibility !== 'companion-role'
+      ) {
+        continue
+      }
+      if (entry.date > day) continue
+      if (entry.date > latestDiaryDate || (entry.date === latestDiaryDate && entry.createdAt > latestCreatedAt)) {
+        latestDiaryDate = entry.date
+        latestDiaryMoodLabel = entry.moodLabel
+        latestCreatedAt = entry.createdAt
+      }
+    }
+
+    const duePromises: CompanionAmbientPromiseItem[] = this.promises.items
+      .filter(item =>
+        item.status === 'pending'
+        && (item.dueAt === 0 || item.dueAt <= endOfDayMs)
+        && (sessionId === undefined || item.source === 'owner-ui' || item.source === sessionId
+          || item.conversation === sessionId || item.conversation === ''))
+      .sort((a, b) => (a.dueAt === 0 ? Number.MAX_SAFE_INTEGER : a.dueAt)
+        - (b.dueAt === 0 ? Number.MAX_SAFE_INTEGER : b.dueAt) || a.createdAt - b.createdAt)
+      .slice(0, 2)
+      .map(item => ({
+        id: item.id,
+        text: item.text.slice(0, 80),
+        targetDate: item.dueAt > 0 ? localDayKey(item.dueAt) : day,
+      }))
+
+    return {
+      today: this.plans.get(day) ?? null,
+      schedule: this.schedule,
+      latestDiaryMoodLabel,
+      duePromises,
+    }
+  }
+
+  /**
+   * 纯内存聚合关系成长所需计量摘要，不拷贝日记正文或日计划历史。
+   * @returns 关系演进所需的日记、约定与复盘聚合摘要。
+   */
+  relationshipDigest(): RelationshipLifeDigest {
+    return summarizeRelationshipLife({
+      diary: this.diary.entries,
+      promises: this.promises.items,
+      reviews: this.diary.reviews,
+    })
+  }
+
+  /**
+   * 读取自主后台检查所需的轻量存在性与设置快照，跳过全量克隆。
+   * @param day - 当前本地公历日期键 `YYYY-MM-DD`。
+   * @param tomorrowDay - 明日计划预查日期键 `YYYY-MM-DD`，不检查时传 `null`。
+   * @returns 供后台调度判定使用的只读轻量切片。
+   */
+  schedulerSlice(day: string, tomorrowDay: string | null): LifeSchedulerSnapshot {
+    const todayPlan = this.plans.get(day)
+    const tomorrowPlan = tomorrowDay === null ? undefined : this.plans.get(tomorrowDay)
+    return {
+      settings: { ...this.settings },
+      schedule: {
+        wakeHour: this.schedule.wakeHour,
+        sleepHour: this.schedule.sleepHour,
+        ...(this.schedule.source === undefined ? {} : { source: this.schedule.source }),
+        evolvedAt: this.schedule.evolvedAt,
+        updatedAt: this.schedule.updatedAt,
+      },
+      today: todayPlan === undefined ? null : { date: todayPlan.date, source: todayPlan.source },
+      tomorrow: tomorrowPlan === undefined ? null : { date: tomorrowPlan.date, source: tomorrowPlan.source },
+      hasDiaryForDate: (targetDate: string) => this.diary.entries.some(entry => entry.date === targetDate),
+      hasReview: (kind: 'weekly' | 'monthly', key: string) => this.diary.reviews[`${kind}:${key}`] !== undefined,
+    }
+  }
+
+  /**
+   * 检查指定 ID 与日期的日记条目是否存在（避免克隆全量历史）。
+   * @param id - 目标日记条目 ID。
+   * @param date - 目标本地日期 `YYYY-MM-DD`。
+   * @returns 存在对应日期与 ID 的条目时返回 `true`。
+   */
+  hasDiaryEntry(id: string, date: string): boolean {
+    return this.diary.entries.some(entry => entry.id === id && entry.date === date)
+  }
+
+  /**
+   * 仅克隆指定生成目标的当前持久版本，供单次授权对比。
+   * @param kind - 生活产物生成类别。
+   * @param date - 目标日期键 `YYYY-MM-DD`。
+   * @returns 用于并发防覆盖比对的期望基线快照。
+   */
+  targetExpected(kind: CompanionGenerationKind, date: string): GenerationExpected {
+    switch (kind) {
+      case 'diary':
+        return structuredClone({
+          kind: 'diary',
+          date,
+          entries: this.diary.entries.filter(entry => entry.date === date),
+        })
+      case 'daily':
+      case 'weekly':
+      case 'monthly': {
+        const key = periodKey(kind, date)
+        return structuredClone({
+          kind: 'review',
+          period: kind,
+          key,
+          value: this.diary.reviews[`${kind}:${key}`] ?? null,
+        })
+      }
+      case 'dayplan':
+      case 'tomorrow':
+        return structuredClone({
+          kind: 'dayplan',
+          date,
+          value: this.plans.get(date) ?? null,
+        })
+      case 'schedule':
+        return structuredClone({
+          kind: 'schedule',
+          value: this.schedule,
+        })
+      default:
+        throw new Error('companion: 未知的角色生成类型。')
+    }
   }
 
   /** Read the owner's last loaded simulated mood setting.

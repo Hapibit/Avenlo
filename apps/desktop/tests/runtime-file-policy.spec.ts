@@ -159,3 +159,45 @@ it.each([
     expect(omitted === undefined).toBe(candidate === engine)
   }
 })
+
+it.each([
+  ['win32', 'x64', 'win32-x64-msvc'],
+  ['win32', 'arm64', 'win32-arm64-msvc'],
+  ['darwin', 'arm64', 'darwin-arm64'],
+  ['darwin', 'x64', 'darwin-x64'],
+  ['linux', 'x64', 'linux-x64-gnu'],
+  ['linux', 'arm64', 'linux-arm64-gnu'],
+] as const)('retains only the matching @trycua/cua-driver-* native binary for %s/%s', (platform, arch, expectedSuffix) => {
+  const allSuffixes = [
+    'win32-x64-msvc',
+    'win32-arm64-msvc',
+    'darwin-arm64',
+    'darwin-x64',
+    'linux-x64-gnu',
+    'linux-arm64-gnu',
+  ]
+  for (const candidate of allSuffixes) {
+    const directPath = `node_modules/@trycua/cua-driver-${candidate}/cua_driver.${candidate}.node`
+    const nestedDriverPath = `@trycua/cua-driver/node_modules/@trycua/cua-driver-${candidate}/index.node`
+    const nestedPackagePath = `packages/avenlo/observation/node_modules/@trycua/cua-driver-${candidate}/cua.node`
+    for (const relPath of [directPath, nestedDriverPath, nestedPackagePath]) {
+      const omitted = desktopRuntimeFileExclusion(relPath, { platform, arch }, 'wasm')
+      expect(omitted === undefined).toBe(candidate === expectedSuffix)
+    }
+    expect(
+      desktopRuntimeFileExclusion(
+        `node_modules/.pnpm/@trycua+cua-driver-${candidate}@0.28.0/index.node`,
+        { platform, arch },
+        'wasm',
+      ),
+    ).toBe('package-manager metadata')
+  }
+  expect(desktopRuntimeFileExclusion('node_modules/@trycua/cua-driver/dist/index.js', { platform, arch }, 'wasm')).toBeUndefined()
+  expect(
+    desktopRuntimeFileExclusion(
+      'packages/avenlo/observation/node_modules/@trycua/cua-driver/index.js',
+      { platform, arch },
+      'wasm',
+    ),
+  ).toBeUndefined()
+})

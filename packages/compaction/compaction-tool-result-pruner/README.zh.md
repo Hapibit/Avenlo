@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-`dsh-compaction-tool-result-pruner` 在不调用 LLM 的前提下防止超大与冗余工具输出填满上下文窗口。它提供四类可安全回放、带影子价格的剪枝遍：全量超预算头尾修剪（`pruneSession`）、带尾部偏重错误保留的按轮龄渐进式遮蔽（`pruneAgedToolResults`）、无损重复工具结果去重（`deduplicateRepeatedToolResults`），以及过期文件读取折叠（`foldSupersededFileReads`，覆盖 `avenlo_graph_*` 读写工具）。`dsh-compaction-basic` 在低于硬压缩阈值但达到 `progressiveMaskRatio` 时即运行渐进式遮蔽，在主动折叠、硬阈值压缩或溢出恢复前运行完整剪枝。完整原始结果仍保留在会话日志中供精确回放与检查。字符预算只能近似 token 用量，压力是否缓解以 token meter 为准。
+`dsh-compaction-tool-result-pruner` 在不调用 LLM 的前提下通过四类可安全回放、带影子价格的遍修剪超大与冗余工具输出：超预算头尾修剪（`pruneSession`）、带尾部偏重错误保留的渐进式遮蔽（`pruneAgedToolResults`）、无损重复去重（`deduplicateRepeatedToolResults`）以及过期读取折叠（`foldSupersededFileReads`，含 `avenlo_graph_*`）。`dsh-compaction-basic` 在达到 `progressiveMaskRatio` 时触发渐进式遮蔽，并在主动折叠、硬阈值压缩或溢出恢复前运行完整剪枝。完整原文仍保留在会话日志中，压力是否缓解以 token meter 而非字符预算为准。
 
 ## 目录
 

@@ -310,7 +310,7 @@ describe('McpServersPanel UI & interactions', () => {
     await waitFor(() => { expect(screen.getByText(zh.mcpEmptyTitle)).toBeTruthy() })
 
     // Open Add modal
-    fireEvent.click(screen.getAllByRole('button', { name: zh.mcpAddServer })[0]!)
+    fireEvent.click(screen.getByRole('button', { name: zh.mcpAddServer }))
     const dialog = await screen.findByRole('dialog', { name: zh.mcpAddTitle })
 
     // Submit empty -> validation error
@@ -398,7 +398,7 @@ describe('McpServersPanel UI & interactions', () => {
     })
   })
 
-  it('registers plugins.tab, settings.section, and pluginNavigation.openMcp() through apply(ctx)', async () => {
+  it('registers MCP only in plugins.tab and opens it through pluginNavigation.openMcp()', async () => {
     const b = await createBench([])
     b.slots.register({
       name: 'root',
@@ -420,8 +420,8 @@ describe('McpServersPanel UI & interactions', () => {
 
     const settingsSections = b.slots.entries('settings.section')
     const mcpSection = settingsSections.find(entry => entry.options.id === 'mcp-servers')
-    expect(mcpSection).toBeTruthy()
-    expect(resolveSlotLabel(mcpSection?.options.label)).toBe(zh.mcpSettingsNav)
+    expect(mcpSection).toBeUndefined()
+    expect(mcpTab?.options.order).toBe(-10)
 
     // Lazy loading: registering slots does not trigger unsolicited RPC before panel mount
     expect(b.mocks.mcpListServers).not.toHaveBeenCalled()

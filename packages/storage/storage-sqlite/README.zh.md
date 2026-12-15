@@ -69,7 +69,7 @@ kind: "package-reference"
 ### 设计理念
 
 - **每行一份文档。** 每个单元表都变成一张物理 STRICT 表 `u_<unit>_<table> (key TEXT PRIMARY KEY, value TEXT)`，其 `value` 列保存记录的 JSON 文本；全局单例存放在共享的 `unit_globals` 表中。一个键的更新恰好触碰一行——这就是把高频变更领域路由到这里的原因。
-- **单语句原子性。** 每个写入原语都是一条预处理语句，因此 SQLite 的逐语句原子性无需显式事务即可满足 KV 约定；写入顺序仍由调用方负责（领域层的写入链）。
+- **单语句原子性与显式批量事务。** 单条记录写入原语都是一条预处理语句，通过 SQLite 的逐语句原子性满足 KV 约定；同时 `SqliteKvUnit` 提供 `putRecords` 与 `transaction` 原语，将多记录批量写入包装在单个 `BEGIN IMMEDIATE` 事务（嵌套时使用 savepoint）中原子提交，而写入顺序仍由调用方负责（领域层的写入链）。
 - **名称在 DDL 之前校验。** 单元名与表名在进入 DDL 之前必须匹配 `UNIT_NAME_RE`，因此任何外部输入都不会被插值进 SQL 标识符。
 - **版本明确报错。** 物理布局版本存放在 `PRAGMA user_version`（全新数据库最后盖戳）；单元格式版本存放在 `units` 表中。任何其他已标记值都会被拒绝——不做迁移。
 
@@ -83,7 +83,7 @@ kind: "package-reference"
 |---|---|
 | [`src/index.ts`](src/index.ts) | 插件入口：后端注册、`path`／`journalMode` 配置、单元表 |
 | [`src/schema.ts`](src/schema.ts) | 打开顺序、物理布局版本、元数据表、记录表命名 |
-| [`src/unit.ts`](src/unit.ts) | 一个已打开单元：预处理语句、JSON 值解析、关闭 |
+| [`src/unit.ts`](src/unit.ts) | 一个已打开单元：预处理语句、批量事务（`putRecords`／`transaction`）、JSON 值解析、关闭 |
 
 </details>
 

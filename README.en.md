@@ -85,8 +85,8 @@ Chat, co-edited graphs, interactive explainers, a private knowledge base, and re
 ## Download (Windows x64 · `.msi`)
 
 - **Release Page**: [Avenlo v1.0.0 Release](https://github.com/Hapibit/Avenlo/releases/tag/v1.0.0)
-- **Windows Full Installer**: [`Avenlo-1.0.0-win-x64.msi`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0.0-win-x64.msi) (`432.6 MiB`, Windows Installer `.msi` with bundled offline scanned-PDF OCR)
-  - SHA-256: `1ca1d63404cd082d96e3557821c8833969926252fa5354cffd18059524a40f60`
+- **Windows Full Installer**: [`Avenlo-1.0.0-win-x64.msi`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0.0-win-x64.msi) (`439.7 MiB`, Windows Installer `.msi` with bundled offline scanned-PDF OCR)
+  - SHA-256: `ffcdb70df710e52d5a4e911c29568855c2c43e3ad2ae63828cb52fc71558d668`
 - **Official Launch Film**: [`Avenlo-1.0-Launch-Promo.mp4`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Launch-Promo.mp4) (`720p · 8.31 MB · 00:59`, cinematic hardware shots & live desktop demos)
   - SHA-256: `8937cbc2292a38c0c102ddca9160d548d4304575f1877d3327326f002bdadeda`
 

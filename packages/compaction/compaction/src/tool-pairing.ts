@@ -16,7 +16,7 @@ interface BalanceCache {
    * N + 1 cuts, entry `i` being the cut before sequence `i` and the final entry
    * the cut after the surface tail.
    */
-  cutBalanced: readonly boolean[]
+  cutBalanced: boolean[]
   /** Current surface position of each event seq, indexing {@link cutBalanced}. */
   indexBySeq: Map<SessionSeq, number>
   /** In-progress tool-call count after the processed surface tail. */
@@ -44,12 +44,13 @@ function extendCache(
   seqs: readonly SessionSeq[],
 ): BalanceCache {
   const processed = cache.cutBalanced.length - 1
-  const tail = seqs.slice(processed)
   // Validate the unseen tail before mutating the live cache, so a corrupt
   // append cannot leave a partially advanced state behind.
   const pendingCuts: boolean[] = []
   let inProgressToolCalls = cache.inProgressToolCalls
-  for (const seq of tail) {
+  for (let i = processed; i < seqs.length; i += 1) {
+    // oxlint-disable-next-line typescript/no-non-null-assertion -- index bounded by seqs.length.
+    const seq = seqs[i]!
     // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
     const event = session.eventAt(seq)
     if (event === undefined || event.seq !== seq) {
@@ -62,8 +63,13 @@ function extendCache(
     pendingCuts.push(inProgressToolCalls === 0)
   }
 
-  tail.forEach((seq, offset) => cache.indexBySeq.set(seq, processed + offset))
-  cache.cutBalanced = cache.cutBalanced.concat(pendingCuts)
+  for (let offset = 0; offset < pendingCuts.length; offset += 1) {
+    // oxlint-disable-next-line typescript/no-non-null-assertion -- bounded by pendingCuts length.
+    cache.indexBySeq.set(seqs[processed + offset]!, processed + offset)
+  }
+  for (const cut of pendingCuts) {
+    cache.cutBalanced.push(cut)
+  }
   cache.inProgressToolCalls = inProgressToolCalls
   return cache
 }

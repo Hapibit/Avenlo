@@ -34,7 +34,7 @@ function props(
     presetName,
     resolveText,
     useClientSync: bindSnapshotSelector(createSnapshotStore<ClientEntryState>({ syncing: false, failures: [] })),
-    retryClient: vi.fn(),
+    retryClient: () => {},
   } as PluginInventorySettingsTabProps
 }
 
@@ -133,6 +133,8 @@ describe('PluginInventorySettingsTab', () => {
       for (const fromManifest of [false, true]) {
         const entryId = `include:short-${String(index)}-${String(fromManifest)}`
         const card = screen.getByRole('button', { name: `${title}, ${entryId}, Enabled` })
+        expect(card.querySelector('code')).toBeNull()
+        expect(card.textContent).not.toContain(entryId.slice('include:'.length))
         if (fromManifest) {
           expect(document.getElementById(card.getAttribute('aria-describedby')!)?.textContent).toBe('Package description.')
         }
@@ -330,13 +332,12 @@ describe('PluginInventorySettingsTab', () => {
     // The preset group starts open with its rows while the larger global plane stays folded.
     expect(presetToggle().getAttribute('aria-expanded')).toBe('true')
     expect(screen.getAllByRole('listitem')).toHaveLength(6)
-    // Only the states that depart from plainly enabled carry a tag.
-    expect(screen.queryByText(en.enabledTag)).toBeNull()
+    // Enabled, disabled and exceptional states all have visible text.
+    expect(screen.getAllByText(en.enabledTag)).toHaveLength(3)
     expect(screen.getByText(en.conditionalTag)).toBeTruthy()
     expect(screen.getByText(en.disabledTag)).toBeTruthy()
     expect(screen.getByText(en.failedTag)).toBeTruthy()
-    // A settled row carries no phase dot: an active fiber and a row with no live
-    // fiber both render without one.
+    // Settled statuses need no additional phase announcement.
     expect(screen.queryByRole('img', { name: en.active })).toBeNull()
     expect(screen.queryByRole('img', { name: en.unobserved })).toBeNull()
 
@@ -363,7 +364,7 @@ describe('PluginInventorySettingsTab', () => {
     expect(screen.getByText(en.moduleLabel).nextElementSibling?.textContent).toBe('@fixture/anonymous')
   })
 
-  it('marks a live phase with a dot on an untagged enabled row', async () => {
+  it('pairs each transitional phase with a dot and keeps settled statuses visible', async () => {
     await renderReady({
       entries: [
         { entryId: 'booting', moduleName: '@fixture/booting', enabled: true, fiberPhase: 'loading' },
@@ -383,7 +384,7 @@ describe('PluginInventorySettingsTab', () => {
 
     fireEvent.click(globalToggle())
     expect(screen.getAllByRole('listitem')).toHaveLength(6)
-    expect(screen.queryByText(en.enabledTag)).toBeNull()
+    expect(screen.getAllByText(en.enabledTag)).toHaveLength(3)
     expect(screen.getByRole('img', { name: en.loadingPhase })).toBeTruthy()
     expect(screen.getByRole('img', { name: en.pending })).toBeTruthy()
     expect(screen.getByRole('img', { name: en.unloading })).toBeTruthy()
@@ -391,7 +392,7 @@ describe('PluginInventorySettingsTab', () => {
     expect(screen.queryByRole('img', { name: en.unobserved })).toBeNull()
   })
 
-  it('distinguishes collapsed same-module rows by stable entry id', async () => {
+  it('keeps entry ids searchable and accessible while showing them only in expanded facts', async () => {
     const longId = 'include:agent-presets:tool-subagent-secondary-with-a-complete-stable-identity'
     const subtitle = 'agent-presets:tool-subagent-secondary-with-a-complete-stable-identity'
     await renderReady({
@@ -410,20 +411,25 @@ describe('PluginInventorySettingsTab', () => {
       .getAttribute('aria-expanded')).toBe('false')
     const secondary = screen.getByRole('button', { name: `tool-subagent, ${longId}, Disabled` })
     expect(secondary.getAttribute('aria-expanded')).toBe('false')
-    expect(secondary.children).toHaveLength(2)
-    expect(secondary.children[0]?.textContent).toContain('tool-subagent')
-    expect(secondary.children[0]?.textContent).toContain('Disabled')
-    expect(secondary.children[1]?.textContent).toBe(subtitle)
-    expect(screen.getByTitle(longId).textContent).toBe(subtitle)
+    expect(secondary.textContent).toContain('tool-subagent')
+    expect(secondary.textContent).toContain('Disabled')
+    expect(secondary.textContent).not.toContain(subtitle)
+    expect(screen.queryByTitle(longId)).toBeNull()
 
     fireEvent.change(screen.getByRole('searchbox', { name: en.search }), { target: { value: 'include:agent-presets:tool-subagent-secondary' } })
     expect(screen.queryByRole('button', { name: 'tool-subagent, tool-subagent-primary, Enabled' })).toBeNull()
     const filteredSecondary = screen.getByRole('button', { name: `tool-subagent, ${longId}, Disabled` })
     fireEvent.click(filteredSecondary)
     expect(filteredSecondary.getAttribute('aria-expanded')).toBe('true')
+    fireEvent.change(screen.getByRole('searchbox', { name: en.search }), { target: { value: '' } })
+    expect(screen.getByRole('button', { name: 'tool-subagent, tool-subagent-primary, Enabled' })
+      .getAttribute('aria-expanded')).toBe('false')
+    expect(screen.getByText(longId).closest('li')).toBe(filteredSecondary.closest('li'))
+    fireEvent.click(filteredSecondary)
+    expect(screen.queryByText(longId)).toBeNull()
   })
 
-  it('shows the entry id only where it adds to the title', async () => {
+  it('disambiguates accessible names without repeating entry ids in collapsed rows', async () => {
     await renderReady({
       entries: [
         { entryId: 'timer' as PluginEntryId, moduleName: 'cordis:timer', enabled: true, fiberPhase: 'active' },
@@ -437,9 +443,10 @@ describe('PluginInventorySettingsTab', () => {
     expect(screen.getByRole('button', { name: 'timer, Enabled' }).querySelector('code')).toBeNull()
     // A composition id that matches the title once its include: marker drops is left out the same way.
     expect(screen.getByRole('button', { name: 'hmr, Enabled' }).querySelector('code')).toBeNull()
-    const typert = screen.getByRole('button', { name: 'typert-registry, typert, Enabled' }).querySelector('code')
-    expect(typert?.textContent).toBe('typert')
-    expect(typert?.getAttribute('title')).toBe('typert')
+    const typert = screen.getByRole('button', { name: 'typert-registry, typert, Enabled' })
+    expect(typert.querySelector('code')).toBeNull()
+    fireEvent.click(typert)
+    expect(screen.getByText('typert').closest('li')).toBe(typert.closest('li'))
   })
 
   it('expands the global plane with failures first and preset-provided rows inline', async () => {
@@ -465,7 +472,7 @@ describe('PluginInventorySettingsTab', () => {
     fireEvent.click(screen.getByRole('button', { name: 'telemetry, Failed' }))
     expect(screen.getByText('Failed to start')).toBeTruthy()
 
-    // An enabled entry with no live fiber says so in its details, dot-free.
+    // An enabled entry with no live fiber says so in its details.
     fireEvent.click(screen.getByRole('button', { name: 'unobserved-name, unobserved, Enabled' }))
     expect(screen.getByText('Not running')).toBeTruthy()
 

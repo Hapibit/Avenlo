@@ -16,7 +16,7 @@ export const MAX_CUE_BUFFER_ITEMS = 64
 export const CUE_PROMPT_THRESHOLD = 4
 
 /** 桌宠自由聊等无主虚拟会话的隔离前缀。 */
-export const PET_EPHEMERAL_SESSION_PREFIX = 'avenlo-pet:'
+const PET_EPHEMERAL_SESSION_PREFIX = 'avenlo-pet:'
 
 /**
  * 判断会话标识是否属于桌宠自由聊等无主虚拟会话（`avenlo-pet:<petId>`）。

@@ -11,7 +11,7 @@ import { pickLowReasoningEffort, readCompanionAmbient, resolveModelSelection } f
  * @param agent - Target live root Agent.
  * @returns `true` if either inbox queue is non-empty.
  */
-export function hasPendingInbox(agent: Agent): boolean {
+function hasPendingInbox(agent: Agent): boolean {
   return agent.inbox.nextTurn.length > 0 || agent.inbox.nextStep.length > 0
 }
 

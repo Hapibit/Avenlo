@@ -86,12 +86,6 @@ it('shares settings card materials and control sizes in both palettes', async ()
     await compareOrRefreshGolden(join(EXPECTED, 'account.expected.md'),
       await captureStableAria(page, 'section[aria-label="账号与余额"]', scaffold.workspaceCwd), webSnapshotMode())
 
-    await dialog.getByRole('button', { name: '内置插件', exact: true }).click()
-    await dialog.getByRole('button', { name: /^全局/ }).click()
-    const plugin = dialog.locator('[data-plugin-scope="global"] [data-plugin-entry]').first()
-    await plugin.waitFor()
-    expect(await appearance(plugin)).toMatchObject(material)
-
     await dialog.getByRole('button', { name: 'Agent 预设', exact: true }).click()
     const preset = dialog.locator('li').first()
     await preset.waitFor()
@@ -107,5 +101,45 @@ it('shares settings card materials and control sizes in both palettes', async ()
     await compareOrRefreshGolden(join(EXPECTED, `${palette}.expected.md`),
       JSON.stringify({ card: material, selector, usage, topUp, save }, null, 2), webSnapshotMode())
     await dialog.getByRole('button', { name: '取消', exact: true }).click()
+  }
+})
+
+it('uses one solid surface per built-in plugin group in both palettes', async () => {
+  const scaffold = await launchWebScaffold({})
+  onTestFinished(() => scaffold.close())
+  const browser = await chromium.launch()
+  onTestFinished(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, locale: ZH_BROWSER_LOCALE })
+  await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme })
+    await openSettings(page, 'zh')
+    const dialog = page.getByRole('dialog', { name: '设置', exact: true })
+    await dialog.waitFor()
+    expect(await dialog.getByRole('button', { name: /^(内置插件|MCP 工具服务)$/ }).count()).toBe(0)
+    await expect.poll(() => page.evaluate(() => document.body.hasAttribute('data-ds-dark-theme'))).toBe(colorScheme === 'dark')
+    await dialog.getByRole('button', { name: '关闭设置', exact: true }).click()
+    await page.getByRole('navigation', { name: '全局面板' }).getByRole('button', { name: '插件', exact: true }).click()
+    const panel = page.locator('[data-plugin-panel]')
+    await panel.getByRole('tab', { name: '内置', exact: true }).click()
+    const group = panel.locator('[data-plugin-scope="global"]')
+    const toggle = group.getByRole('button', { name: /^全局/ })
+    if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click()
+    const list = group.getByRole('list')
+    await list.waitFor()
+    const surface = await appearance(list)
+    const layer = await list.evaluate((node) => {
+      // Compiled theme tokens may be hex, while computed backgrounds serialize as RGB.
+      const probe = document.createElement('span')
+      probe.style.backgroundColor = 'var(--dsw-alias-bg-layer-1)'
+      node.append(probe)
+      const fill = getComputedStyle(probe).backgroundColor
+      probe.remove()
+      return fill
+    })
+    expect(surface.fill).toBe(layer)
+    expect(surface.fill).not.toBe('rgba(0, 0, 0, 0)')
+    expect((await appearance(list.getByRole('listitem').first())).fill).toBe('rgba(0, 0, 0, 0)')
+    await panel.getByRole('tab', { name: '已安装' }).click()
   }
 })

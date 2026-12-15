@@ -2,11 +2,12 @@
  * Opt-in top-level desktop directory watcher and readonly Windows desktop icon
  * coordinate resolver (`IShellWindows` -> `IFolderView::GetItemPosition`).
  */
-import { execFile } from 'node:child_process'
+import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { watch, type FSWatcher } from 'node:fs'
 import { lstat, readdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, isAbsolute, join, normalize } from 'node:path'
+import { createInterface, type Interface as ReadlineInterface } from 'node:readline'
 import { promisify } from 'node:util'
 import { classifySniffedFile, isRestrictedOrganizerPath, sniffLocalFile } from './file-organizer.ts'
 import type { PetFileSniffResult } from './types.ts'
@@ -16,6 +17,9 @@ const execFileAsync = promisify(execFile)
 const DESKTOP_WATCH_SETTLE_MS = 450
 const DESKTOP_RECONCILE_MS = 5_000
 const ICON_LOCATE_TIMEOUT_MS = 4_000
+const ICON_WORKER_STARTUP_TIMEOUT_MS = 8_000
+const ICON_WORKER_IDLE_MS = 15_000
+const ICON_SNAPSHOT_TTL_MS = 350
 const DESKTOP_DIR_QUERY_TIMEOUT_MS = 1_500
 const MAX_DISCOVERY_CACHE = 256
 const MAX_WRITE_SETTLE_RETRIES = 5
@@ -49,7 +53,7 @@ export function parseWindowsUserShellDesktopOutput(
  * @param signal - Optional cancellation signal for the registry lookup subprocess.
  * @returns Resolved absolute Desktop directory path.
  */
-export async function resolveDefaultDesktopDir(signal?: AbortSignal): Promise<string> {
+async function resolveDefaultDesktopDir(signal?: AbortSignal): Promise<string> {
   const fallback = join(homedir(), 'Desktop')
   if (process.platform !== 'win32') return fallback
   try {
@@ -75,12 +79,11 @@ export interface DesktopDiscoveryPayload {
   readonly iconDip?: { readonly x: number; readonly y: number }
 }
 
-const WIN32_ICON_LOCATOR_SCRIPT = `
+const WIN32_ICON_PROBE_PREAMBLE = `
 $ErrorActionPreference = 'Stop'
-$TargetName = $env:DSH_DESKTOP_ICON_NAME
-if ([string]::IsNullOrWhiteSpace($TargetName)) { exit 0 }
 Add-Type -TypeDefinition @"
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -177,24 +180,24 @@ public static class DshDesktopShell {
     return buf.ToString();
   }
 
-  public static string LocateDesktopIcon(string fileName) {
+  public static string[] SnapshotDesktopIcons() {
     var shellWindowsType = Type.GetTypeFromCLSID(new Guid("9BA05972-F6A8-11CF-A442-00A0C90A8F39"));
     var sw = (IShellWindows)Activator.CreateInstance(shellWindowsType);
     object loc = 0;
     object root = null;
     int hwnd = 0;
     var disp = sw.FindWindowSW(ref loc, ref root, 8 /* SWC_DESKTOP */, out hwnd, 1 /* SWFO_NEEDDISPATCH */);
-    if (disp == null) return "";
+    if (disp == null) return new string[0];
     var sp = (IServiceProvider)disp;
     var sidTop = new Guid("4C96BE40-915C-11CF-99D3-00AA004AE837");
     var iidSB = typeof(IShellBrowser).GUID;
     object sbObj;
     sp.QueryService(ref sidTop, ref iidSB, out sbObj);
-    if (sbObj == null) return "";
+    if (sbObj == null) return new string[0];
     var sb = (IShellBrowser)sbObj;
     object svObj;
     sb.QueryActiveShellView(out svObj);
-    if (svObj == null) return "";
+    if (svObj == null) return new string[0];
     var sv = (IShellView)svObj;
     IntPtr defViewHwnd = IntPtr.Zero;
     sv.GetWindow(out defViewHwnd);
@@ -204,12 +207,15 @@ public static class DshDesktopShell {
     var iidSF = typeof(IShellFolder).GUID;
     object sfObj;
     fv.GetFolder(ref iidSF, out sfObj);
-    if (sfObj == null) return "";
+    if (sfObj == null) return new string[0];
     var sf = (IShellFolder)sfObj;
     int count = 0;
     fv.ItemCount(0, out count);
+    var rows = new List<string>(count);
     IntPtr strRetMem = Marshal.AllocCoTaskMem(272);
     var buf = new StringBuilder(1024);
+    uint dpi = GetDpiForWindow(listHwnd);
+    double scale = dpi > 0 ? dpi / 96.0 : 1.0;
     try {
       for (int i = 0; i < count; i++) {
         IntPtr pidl = IntPtr.Zero;
@@ -219,15 +225,14 @@ public static class DshDesktopShell {
           string parsing = ReadPidlName(sf, pidl, 0x8000 /* SHGDN_FORPARSING */, strRetMem, buf);
           string leaf = parsing.Length > 0 ? Path.GetFileName(parsing) : "";
           string display = ReadPidlName(sf, pidl, 0x0001 /* SHGDN_INFOLDER */, strRetMem, buf);
-          if (string.Equals(leaf, fileName, StringComparison.OrdinalIgnoreCase)
-              || string.Equals(display, fileName, StringComparison.OrdinalIgnoreCase)) {
-            POINT pt;
-            fv.GetItemPosition(pidl, out pt);
-            ClientToScreen(listHwnd, ref pt);
-            uint dpi = GetDpiForWindow(listHwnd);
-            double scale = dpi > 0 ? dpi / 96.0 : 1.0;
-            return ((int)Math.Round(pt.X / scale)) + "," + ((int)Math.Round(pt.Y / scale));
-          }
+          POINT pt;
+          fv.GetItemPosition(pidl, out pt);
+          ClientToScreen(listHwnd, ref pt);
+          int x = (int)Math.Round(pt.X / scale);
+          int y = (int)Math.Round(pt.Y / scale);
+          string leafB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(leaf));
+          string dispB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(display));
+          rows.Add(leafB64 + "\\t" + dispB64 + "\\t" + x + "\\t" + y);
         } finally {
           if (pidl != IntPtr.Zero) ILFree(pidl);
         }
@@ -235,18 +240,374 @@ public static class DshDesktopShell {
     } finally {
       Marshal.FreeCoTaskMem(strRetMem);
     }
-    return "";
+    return rows.ToArray();
   }
 }
 "@
-Write-Output ([DshDesktopShell]::LocateDesktopIcon($TargetName))
+[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+[Console]::Out.WriteLine("__DSH_READY__")
+[Console]::Out.Flush()
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  if ($line -eq "__EXIT__") { break }
+  try {
+    foreach ($entry in [DshDesktopShell]::SnapshotDesktopIcons()) {
+      [Console]::Out.WriteLine($entry)
+    }
+  } catch {
+  }
+  [Console]::Out.WriteLine("__DSH_END__")
+  [Console]::Out.Flush()
+}
 `
 
+type IconMap = Map<string, { readonly x: number; readonly y: number }>
+
+type SnapshotReadResult =
+  | { readonly kind: 'ok'; readonly lines: string[] }
+  | { readonly kind: 'aborted' }
+  | { readonly kind: 'timeout' }
+  | { readonly kind: 'error' }
+
 /**
- * Resolve screen DIP coordinates of a Windows desktop icon using readonly `IShellWindows` -> `IFolderView`,
- * returning `undefined` cleanly on non-Windows hosts or lookup misses.
+ * Race `promise` against an optional `AbortSignal`, returning `abortedValue` on cancellation
+ * while attaching a noop rejection handler to the losing promise so late rejections never escape.
+ * @param promise - Underlying asynchronous operation to race.
+ * @param signal - Optional cancellation signal.
+ * @param abortedValue - Fallback value returned when cancelled.
+ * @returns Resolved value from `promise`, or `abortedValue` if cancelled first.
+ */
+export async function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  abortedValue: T,
+): Promise<T> {
+  if (signal === undefined) return promise
+  if (signal.aborted) {
+    void promise.catch(() => undefined)
+    return abortedValue
+  }
+  let onAbort: (() => void) | undefined
+  const abortPromise = new Promise<T>((resolve) => {
+    onAbort = () => {
+      void promise.catch(() => undefined)
+      resolve(abortedValue)
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+  try {
+    return await Promise.race([promise, abortPromise])
+  } finally {
+    if (onAbort !== undefined) signal.removeEventListener('abort', onAbort)
+  }
+}
+
+/** Options for constructing {@link Win32DesktopIconProbe}. */
+export interface Win32DesktopIconProbeOptions {
+  readonly spawnWorker?: () => ChildProcess
+  readonly locateTimeoutMs?: number
+  readonly startupTimeoutMs?: number
+  readonly idleMs?: number
+  readonly snapshotTtlMs?: number
+}
+
+/** Persistent Windows desktop icon coordinate probe backed by a reusable subprocess worker. */
+export class Win32DesktopIconProbe {
+  private readonly spawnWorker: () => ChildProcess
+  private readonly locateTimeoutMs: number
+  private readonly startupTimeoutMs: number
+  private readonly idleMs: number
+  private readonly snapshotTtlMs: number
+  private child: ChildProcess | undefined
+  private rl: ReadlineInterface | undefined
+  private readyPromise: Promise<boolean> | undefined
+  private queue: Promise<unknown> = Promise.resolve()
+  private idleTimer: ReturnType<typeof setTimeout> | undefined
+  private cachedSnapshot: { readonly capturedAt: number; readonly icons: IconMap } | undefined
+  private pendingLines: string[] | undefined
+  private pendingDone: ((result: SnapshotReadResult) => void) | undefined
+
+  private generation = 0
+  private abortStartup: (() => void) | undefined
+
+  constructor(options: Win32DesktopIconProbeOptions = {}) {
+    this.spawnWorker = options.spawnWorker ?? (() => spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '-'], {
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'ignore'],
+    }))
+    this.locateTimeoutMs = options.locateTimeoutMs ?? ICON_LOCATE_TIMEOUT_MS
+    this.startupTimeoutMs = options.startupTimeoutMs ?? ICON_WORKER_STARTUP_TIMEOUT_MS
+    this.idleMs = options.idleMs ?? ICON_WORKER_IDLE_MS
+    this.snapshotTtlMs = options.snapshotTtlMs ?? ICON_SNAPSHOT_TTL_MS
+  }
+
+  private resetIdleTimer(): void {
+    if (this.idleTimer !== undefined) clearTimeout(this.idleTimer)
+    this.idleTimer = setTimeout(() => {
+      this.dispose()
+    }, this.idleMs)
+    this.idleTimer.unref()
+  }
+
+  private ensureWorker(expectedGen: number): Promise<boolean> {
+    if (this.generation !== expectedGen) return Promise.resolve(false)
+    if (this.readyPromise !== undefined) return this.readyPromise
+    const promise = new Promise<boolean>((resolve) => {
+      let settled = false
+      let spawned: ChildProcess | undefined
+      let childAssigned = false
+      let startupTimer: ReturnType<typeof setTimeout> | undefined
+      const finish = (ok: boolean): void => {
+        if (settled) return
+        settled = true
+        if (startupTimer !== undefined) clearTimeout(startupTimer)
+        if (this.abortStartup === cancelStartup) {
+          this.abortStartup = undefined
+        }
+        if (ok) {
+          if (spawned !== undefined && this.child === spawned && this.generation === expectedGen) {
+            this.resetIdleTimer()
+          }
+        } else if (spawned !== undefined) {
+          if (this.child === spawned) {
+            this.teardownWorker()
+          } else if (!childAssigned) {
+            try {
+              if (!spawned.killed) spawned.kill()
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+        resolve(ok)
+      }
+      const cancelStartup = (): void => { finish(false) }
+
+      try {
+        this.abortStartup = cancelStartup
+        startupTimer = setTimeout(() => { finish(false) }, this.startupTimeoutMs)
+        startupTimer.unref()
+
+        spawned = this.spawnWorker()
+        const child = spawned
+        child.stdin?.on('error', () => {
+          if (this.child === child) {
+            finish(false)
+            this.teardownWorker()
+          }
+        })
+        child.stdout?.on('error', () => {
+          if (this.child === child) {
+            finish(false)
+            this.teardownWorker()
+          }
+        })
+        child.unref()
+        if (this.generation !== expectedGen) {
+          finish(false)
+          return
+        }
+        this.child = child
+        childAssigned = true
+        const stdout = child.stdout
+        const stdin = child.stdin
+        if (stdout === null || stdin === null || stdin.destroyed) {
+          finish(false)
+          return
+        }
+        const rl = createInterface({ input: stdout, crlfDelay: Infinity })
+        this.rl = rl
+        rl.on('line', (line) => {
+          if (this.rl !== rl || this.child !== child) return
+          if (!settled) {
+            if (line === '__DSH_READY__') finish(true)
+            return
+          }
+          if (line === '__DSH_END__') {
+            const resolveBatch = this.pendingDone
+            const collected = this.pendingLines ?? []
+            this.pendingDone = undefined
+            this.pendingLines = undefined
+            resolveBatch?.({ kind: 'ok', lines: collected })
+            return
+          }
+          this.pendingLines?.push(line)
+        })
+        child.on('error', () => {
+          finish(false)
+          if (this.child === child) this.teardownWorker()
+        })
+        child.on('exit', () => {
+          finish(false)
+          if (this.child === child) this.teardownWorker()
+        })
+        stdin.write(`${WIN32_ICON_PROBE_PREAMBLE}\n`, (err) => {
+          if (err !== null && err !== undefined && this.child === child) {
+            finish(false)
+            this.teardownWorker()
+          }
+        })
+      } catch {
+        finish(false)
+      }
+    })
+    if (this.child !== undefined && this.generation === expectedGen) {
+      this.readyPromise = promise
+    }
+    return promise
+  }
+
+  private parseSnapshotLines(lines: readonly string[]): IconMap {
+    const map: IconMap = new Map()
+    for (const line of lines) {
+      const parts = line.split('\t')
+      if (parts.length !== 4) continue
+      const [leafB64, dispB64, rawX, rawY] = parts
+      const x = Number(rawX)
+      const y = Number(rawY)
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue
+      const coord = { x: Math.round(x), y: Math.round(y) }
+      if (leafB64) {
+        const leaf = Buffer.from(leafB64, 'base64').toString('utf8').toLowerCase()
+        if (leaf.length > 0 && !map.has(leaf)) map.set(leaf, coord)
+      }
+      if (dispB64) {
+        const display = Buffer.from(dispB64, 'base64').toString('utf8').toLowerCase()
+        if (display.length > 0 && !map.has(display)) map.set(display, coord)
+      }
+    }
+    return map
+  }
+
+  /**
+   * Resolve screen DIP coordinates for a desktop icon, reusing a short-lived burst snapshot
+   * and resetting the worker process if an in-flight snapshot times out, aborts, or fails.
+   * @param fileName - Leaf file name or display label of the desktop icon.
+   * @param signal - Optional cancellation signal aborting the lookup wait.
+   * @returns Screen DIP `{ x, y }` coordinates when found, else `undefined`.
+   */
+  async locate(fileName: string, signal?: AbortSignal): Promise<{ readonly x: number; readonly y: number } | undefined> {
+    if (signal?.aborted) return undefined
+    const targetLower = fileName.trim().toLowerCase()
+    if (!targetLower) return undefined
+    const enqueuedGen = this.generation
+
+    const run = async (): Promise<{ readonly x: number; readonly y: number } | undefined> => {
+      if (signal?.aborted || this.generation !== enqueuedGen) return undefined
+      const now = Date.now()
+      if (this.cachedSnapshot !== undefined && now - this.cachedSnapshot.capturedAt <= this.snapshotTtlMs) {
+        const hit = this.cachedSnapshot.icons.get(targetLower)
+        if (hit !== undefined) {
+          this.resetIdleTimer()
+          return hit
+        }
+      }
+      const ready = await raceWithAbort(this.ensureWorker(enqueuedGen), signal, false)
+      const activeChild = this.child
+      if (!ready || this.generation !== enqueuedGen || signal?.aborted || activeChild === undefined) {
+        return undefined
+      }
+      const stdin = activeChild.stdin
+      if (stdin === null || stdin.destroyed) {
+        this.teardownWorker()
+        return undefined
+      }
+      this.resetIdleTimer()
+      const result = await new Promise<SnapshotReadResult>((resolve) => {
+        let done = false
+        const finish = (out: SnapshotReadResult): void => {
+          if (done) return
+          done = true
+          clearTimeout(timer)
+          signal?.removeEventListener('abort', onAbort)
+          if (this.pendingDone === finish) {
+            this.pendingDone = undefined
+            this.pendingLines = undefined
+          }
+          if (out.kind !== 'ok' && this.child === activeChild) {
+            this.teardownWorker()
+          }
+          resolve(out)
+        }
+        const onAbort = (): void => { finish({ kind: 'aborted' }) }
+        const timer = setTimeout(() => { finish({ kind: 'timeout' }) }, this.locateTimeoutMs)
+        timer.unref()
+        signal?.addEventListener('abort', onAbort, { once: true })
+        this.pendingLines = []
+        this.pendingDone = finish
+        try {
+          stdin.write('__SNAP__\n', (err) => {
+            if (err !== null && err !== undefined) finish({ kind: 'error' })
+          })
+        } catch {
+          finish({ kind: 'error' })
+        }
+      })
+      if (result.kind !== 'ok' || signal?.aborted || this.generation !== enqueuedGen) {
+        return undefined
+      }
+      const icons = this.parseSnapshotLines(result.lines)
+      this.cachedSnapshot = { capturedAt: Date.now(), icons }
+      return icons.get(targetLower)
+    }
+
+    const task = this.queue.then(run, run)
+    this.queue = task.then(() => undefined, () => undefined)
+    return raceWithAbort(task, signal, undefined)
+  }
+
+  private teardownWorker(): void {
+    if (this.idleTimer !== undefined) {
+      clearTimeout(this.idleTimer)
+      this.idleTimer = undefined
+    }
+    const resolveBatch = this.pendingDone
+    this.pendingDone = undefined
+    this.pendingLines = undefined
+    const abortStart = this.abortStartup
+    this.abortStartup = undefined
+    const rl = this.rl
+    this.rl = undefined
+    const child = this.child
+    this.child = undefined
+    this.readyPromise = undefined
+
+    resolveBatch?.({ kind: 'error' })
+    abortStart?.()
+    if (rl !== undefined) {
+      rl.removeAllListeners('line')
+      rl.close()
+    }
+    if (child !== undefined) {
+      try {
+        if (child.stdin !== null && !child.stdin.destroyed) child.stdin.end('__EXIT__\n')
+      } catch {
+        /* ignore */
+      }
+      try {
+        if (!child.killed) child.kill()
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  /** Stop the active worker, invalidate queued lookups, and clear cached snapshots. */
+  dispose(): void {
+    this.generation += 1
+    this.cachedSnapshot = undefined
+    this.teardownWorker()
+  }
+}
+
+const win32IconProbe = new Win32DesktopIconProbe()
+let activeWatcherCount = 0
+
+/**
+ * Resolve screen DIP coordinates of a Windows desktop icon using a persistent `IShellWindows` -> `IFolderView`
+ * PowerShell worker with burst snapshot caching, returning `undefined` cleanly on non-Windows hosts or misses.
  * @param fileName - Leaf file name or display label of the desktop icon.
- * @param signal - Optional cancellation signal aborting the locator subprocess.
+ * @param signal - Optional cancellation signal aborting the lookup wait.
  * @returns Screen DIP `{ x, y }` coordinates when found, else `undefined`.
  */
 export async function locateDesktopIconDip(
@@ -255,22 +616,7 @@ export async function locateDesktopIconDip(
 ): Promise<{ readonly x: number; readonly y: number } | undefined> {
   if (process.platform !== 'win32' || !fileName.trim()) return undefined
   try {
-    const { stdout } = await execFileAsync(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', WIN32_ICON_LOCATOR_SCRIPT],
-      {
-        timeout: ICON_LOCATE_TIMEOUT_MS,
-        signal,
-        windowsHide: true,
-        env: { ...process.env, DSH_DESKTOP_ICON_NAME: fileName },
-      },
-    )
-    const parts = stdout.trim().split(',')
-    if (parts.length !== 2) return undefined
-    const x = Number(parts[0])
-    const y = Number(parts[1])
-    if (!Number.isFinite(x) || !Number.isFinite(y)) return undefined
-    return { x: Math.round(x), y: Math.round(y) }
+    return await win32IconProbe.locate(fileName, signal)
   } catch {
     return undefined
   }
@@ -314,6 +660,7 @@ export class DesktopFileWatcher {
     this.settleMs = options.settleMs ?? DESKTOP_WATCH_SETTLE_MS
     this.reconcileMs = options.reconcileMs ?? DESKTOP_RECONCILE_MS
     this.locateIcon = options.locateIconDip ?? locateDesktopIconDip
+    activeWatcherCount += 1
   }
 
   private enqueueLocateIcon(
@@ -527,5 +874,9 @@ export class DesktopFileWatcher {
     this.stopWatching()
     this.baselineNames.clear()
     this.seenSignatures.clear()
+    activeWatcherCount = Math.max(0, activeWatcherCount - 1)
+    if (activeWatcherCount === 0) {
+      win32IconProbe.dispose()
+    }
   }
 }

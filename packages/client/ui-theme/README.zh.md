@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-`dsh-client-ui-theme` 让 Web GUI 用户在设置中选择 `light`、`dark` 或 `system`，并分别设置正文、代码与终端的字体和字号。每个已认证浏览器都把这些值存入 `ui-theme` 设置命名空间，默认由 Host 设置提供方持久化到当前用户设置 profile patch 中。插件通过 `prefers-color-scheme` 解析 `system` 并发布不可变的 `ThemeSnapshot`；ui-layout 把每份快照应用到文档。本包还提供 `--dsw-*` 与 `--avenlo-*` token 样式表，并注入同步引导，使所选调色板、字号与字体在外壳加载前生效。第三方主题可通过 `ctx.theme` 注册别名 token 覆盖。
+`dsh-client-ui-theme` 让 Web GUI 用户在设置中选择 `light`、`dark` 或 `system` 外观，并分别配置正文、代码与终端的字体和字号。已认证浏览器将这些值持久化在当前用户配置下的 `ui-theme` Host 设置命名空间中。插件通过 `prefers-color-scheme` 解析 `system`、向 ui-layout 发布不可变的 `ThemeSnapshot`，并提供 `--dsw-*` / `--avenlo-*` 样式表与同步引导，使配色和排版在外壳加载前生效。第三方主题可通过 `ctx.theme` 注册别名 token 覆盖。
 
 ## 目录
 
@@ -59,11 +59,37 @@ Desktop 的固定快捷键 `Cmd`/`Ctrl` + `+`（或 `=`）和 `Cmd`/`Ctrl` + `-`
 
 ### 样式表
 
+方案 A 采用清透瓷白与柔和石墨灰。设置页沿用工作区的导航色和画布色。深色模式下，分段控件底槽比画布暗，聊天气泡、工具提示和对话输入区共用较亮的 `--dsw-alias-bg-layer-2`。
+
+| 界面元素 | 变量 | 浅色 | 深色 |
+| --- | --- | --- | --- |
+| 侧栏与设置导航 | `--dsw-specific-sidebar-fill` | `#F8F9FB` | `#1C1D20` |
+| 导航选中行 | `--dsw-specific-sidebar-nav-item-active` | `#ECEFF4` | `#2E3036` |
+| 对话画布 | `--dsw-alias-bg-base` | `#FFFFFF` | `#252629` |
+| 文档、图谱、搭子、插件和设置画布 | `--dsw-alias-bg-document-preview` | `#FAFBFD` | `#252629` |
+| 卡片与图谱节点 | `--dsw-alias-bg-layer-1` | `#FFFFFF` | `#303135` |
+| 分段控件底槽 | `--dsw-alias-settings-well-fill` | `#F0F2F5` | `#202124` |
+| 分段选中项 | `--dsw-alias-settings-segment-active` | `#FFFFFF` | `#414348` |
+| 表单输入框 | `--dsw-alias-settings-input-fill` | `#FFFFFF` | `#28292D` |
+| 对话输入区 | `--dsw-specific-input-major` | `#FFFFFF` | `#35363A` |
+| 聊天气泡 | `--dsw-specific-bubble` | `#F0F2F5` | `#35363A` |
+| 体征轨道 | `--avenlo-meter-track` | `#F0F2F5` | `#3E3F43` |
+| 图谱网点 | `--avenlo-graph-dot` | `rgba(41, 60, 82, 0.15)` | `rgba(255, 255, 255, 0.10)` |
+| 卡片描边与分隔线 | `--dsw-alias-border-l1` | `rgba(20, 30, 45, 0.07)` | `rgba(255, 255, 255, 0.07)` |
+| 卡片阴影 | `--avenlo-card-shadow` | `0 2px 8px rgba(20, 30, 45, 0.045)` | `0 1px 2px rgba(0, 0, 0, 0.18)` |
+| 输入框描边 | `--dsw-alias-settings-input-stroke` | `rgba(20, 30, 45, 0.13)` | `rgba(255, 255, 255, 0.14)` |
+| 弹窗遮罩 | `--dsw-alias-bg-mask-1` | `rgba(20, 30, 45, 0.22)` | `rgba(0, 0, 0, 0.38)` |
+| 菜单 | `--dsw-menu-surface-fill` | `rgba(255, 255, 255, 0.96)` | `rgba(67, 69, 74, 0.45)` |
+| 主按钮 | `--dsw-alias-button-primary-fill` | `#0071E3` | `#0070E0` |
+| 主按钮悬停 | `--dsw-alias-button-primary-hover` | `#005FC4` | `#0074E6` |
+
+一级卡片使用 0.5px 的 `--dsw-alias-settings-card-stroke` 描边和 `--avenlo-card-shadow` 阴影。卡内分区只用分隔线。使用 `--dsw-elevation-*` 的浮层由阴影绘制细线，保留 `border: 0`。表单输入框描边为 0.5px。两种模式的主按钮文字均为白色。
+
 `base.css` 持有共享圆角尺度、字体 token、字距 tracking token（`--dsw-tracking-display: -0.025em`、`--dsw-tracking-heading: -0.015em`、`--dsw-tracking-ui: -0.006em`）、动效缓动与时长尺度（`--dsw-ease-*`、`--dsw-duration-*`）以及设置卡片与开关材质别名。`--dsh-font-family-text-default`（以 `'Inter'` 领衔）与 `--dsh-font-family-code-default` 在 `:root` 上保存内置字体栈；在 `body` 上，`--dsw-font-family` 与 `--ds-font-family-code` 把 `--dsh-font-family-text` 与 `--dsh-font-family-code` 排在这些字体栈之前，未设置的列表解析为内置字体栈（重复一次，字体匹配会忽略重复项）。材质别名在 `body` 上随当前色板解析。组件圆角选择遵循 [Web 样式参考](../../../docs/web-styling.zh.md#corner-radii-and-settings-cards)。
 
-`src/styles/` 下有八张样式表，由 ui-theme 的动态客户端 entry 依次导入：`base.css`、`corner-shape.css`、`design-platform.css`、`focus.css`、`onboarding.css`、`scrollbar.css`、`gradient-shadow-text.css` 与 `shiki.css`。客户端 bundle 将其编译并注入为插件持有的全局样式，因此卸载与 HMR（热模块替换）会随 ui-theme 一同移除。`scrollbar.css` 消费 `--dsw-alias-scrollbar-*` token，必须排在声明这些 token 的 `design-platform.css` 之后。状态标记使用各自的语义状态 token。`--dsw-alias-bg-document-selection` 使用鸢尾紫选区底色（浅色模式为 24% 不透明度的 `rgb(79, 70, 229)`，深色模式为 36% 不透明度的 `rgb(129, 140, 248)`），供保留文档原色的选区使用。`design-platform.css` 还为浅色与深色主题声明了 `--avenlo-*` 精选点缀色阶（`--avenlo-hue-iris`/`jade`/`coral`/`amber`/`sky`/`violet`）、画布／极光表面 token（`--avenlo-bg-canvas-gradient`、`--avenlo-bg-hero-aurora`、`--avenlo-bg-sidebar-gradient`、`--avenlo-mesh-stage`）与具名漫射渐变（`--avenlo-gradient-primary`/`primary-hover`/`primary-soft`/`bubble`/`effort`/`effort-max`/`mint`/`sunset`/`berry`/`nebula`/`ocean`），以及代码差异底色别名、静态透明度色阶和文件对比所用的 `--dsw-alias-file-diff-*` 代码区、行号区和标记配色；`shiki.css` 负责语法颜色。
+`src/styles/` 下有八张样式表，由 ui-theme 的动态客户端 entry 依次导入：`base.css`、`corner-shape.css`、`design-platform.css`、`focus.css`、`onboarding.css`、`scrollbar.css`、`gradient-shadow-text.css` 与 `shiki.css`。客户端 bundle 将其编译并注入为插件持有的全局样式，因此卸载与 HMR（热模块替换）会随 ui-theme 一同移除。`scrollbar.css` 消费 `--dsw-alias-scrollbar-*` token，必须排在声明这些 token 的 `design-platform.css` 之后。状态标记使用各自的语义状态 token。`--dsw-alias-bg-document-selection` 使用系统蓝作为选区底色，浅色模式下不透明度为 20%，深色模式下为 32%。`design-platform.css` 还为浅色与深色主题声明了 `--avenlo-*` 精选点缀色阶（`--avenlo-hue-iris`/`jade`/`coral`/`amber`/`sky`/`violet`/`mint`/`sage`/`blush`/`copper`/`slate`/`tangerine`）、画布／极光表面 token（`--avenlo-bg-canvas-gradient`、`--avenlo-bg-hero-aurora`、`--avenlo-bg-sidebar-gradient`、`--avenlo-mesh-stage`）与具名填充色与渐变（`--avenlo-gradient-primary`/`primary-hover`/`primary-soft`/`bubble`/`effort`/`effort-max`/`mint`/`sunset`/`berry`/`nebula`/`ocean`），以及代码差异底色别名、静态透明度色阶和文件对比所用的 `--dsw-alias-file-diff-*` 代码区、行号区和标记配色；`shiki.css` 负责语法颜色。
 
-[`focus.css`](src/styles/focus.css) 提供 `:focus-visible` 兜底：通过 `var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary))` 声明焦点环颜色，并通过 `--dsw-focus-ring-width` 声明标准宽度，但不声明轮廓样式——因此禁用轮廓的控件仍然不绘制，而没有自有焦点环的控件保持标准几何，而不是落到 Chromium 的 `auto 1px`。主题将 `--dsw-alias-state-business-primary` 解析为浅色模式的蓝紫鸢尾色 `rgb(79, 70, 229)`（`#4F46E5`）与深色模式的 `rgb(145, 155, 255)`（`#919BFF`）。组件轮廓与焦点环阴影使用同一颜色表达式，包括后代和伪元素上的环。`--dsw-focus-ring-width`（2px）是标准宽度；密集表格与工具栏可以保留 1px，offset 仍由组件决定。
+[`focus.css`](src/styles/focus.css) 提供 `:focus-visible` 兜底：通过 `var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary))` 声明焦点环颜色，并通过 `--dsw-focus-ring-width` 声明标准宽度，但不声明轮廓样式——因此禁用轮廓的控件仍然不绘制，而没有自有焦点环的控件保持标准几何，而不是落到 Chromium 的 `auto 1px`。主题将 `--dsw-alias-state-business-primary` 解析为系统蓝，浅色模式下为 `#0071E3`，深色模式下为 `#3094FF`。组件轮廓与焦点环阴影使用同一颜色表达式，包括后代和伪元素上的环。`--dsw-focus-ring-width`（2px）是标准宽度；密集表格与工具栏可以保留 1px，offset 仍由组件决定。
 
 指针模态下，`html[data-input-modality='pointer'] body :focus-visible:not(:read-write)` 将焦点环颜色设为透明。后代与伪元素继承该值；规则不清除 `box-shadow`，因此 elevation 阴影与选中态边框独立于焦点环可见性。匹配 `:read-write` 的可编辑文本控件在点击时保留自身焦点反馈。[输入模态](../ui-primitives/README.zh.md#input-modality)决定何时恢复键盘焦点样式；它不移动 DOM 焦点。
 
@@ -73,7 +99,7 @@ Desktop 的固定快捷键 `Cmd`/`Ctrl` + `+`（或 `=`）和 `Cmd`/`Ctrl` + `-`
 
 系统提示使用 `--dsw-alias-toast-bg` 和 `--dsw-alias-toast-label`，在各调用方之间统一背景与文字颜色。文档预览配对使用 `--dsw-alias-bg-document-preview` 与 `--dsw-alias-label-document-preview`，使底色与状态文字遵循相同主题。Tooltip 键帽使用 `--dsw-alias-tooltip-key-bg`，由各主题的 tooltip 背景派生稍浅的填充。开关滑块读取 `--dsw-alias-switch-thumb`：浅色模式为纯白，深色模式为 neutral-bluish 400，使关闭态滑块比轨道更亮，同时避免纯白在暗色下过亮。
 
-`--dsw-alias-label-shimmer` 为共享文字扫光提供叠加色：浅色配色使用 28% alpha 的黑色，深色配色使用 42% alpha 的白色。`--dsw-alias-label-deep-diving` 和 `--dsw-alias-label-deep-diving-shimmer` 提供鸢尾色运行状态文本与扫光（浅色模式为 `rgb(79, 70, 229)`／`rgb(129, 140, 248)`，深色模式为 `rgb(139, 148, 252)`／`rgb(184, 190, 255)`）。
+`--dsw-alias-label-shimmer` 为共享文字扫光提供叠加色：浅色配色使用 28% alpha 的黑色，深色配色使用 42% alpha 的白色。`--dsw-alias-label-deep-diving` 和 `--dsw-alias-label-deep-diving-shimmer` 提供蓝色运行状态文本与扫光。
 
 `--dsw-alias-turn-trigger-*` token 分别定义深浅主题下轮次触发通知的常态和悬停底色。 深色提示使用更亮的交互层色，使静止卡片与文本记录背景保持区分。
 
@@ -81,11 +107,11 @@ Desktop 的固定快捷键 `Cmd`/`Ctrl` + `+`（或 `=`）和 `Cmd`/`Ctrl` + `-`
 
 `corner-shape.css` 平滑所有圆角：在 `@supports (corner-shape: superellipse(1.5))` 内定义 `--dsw-corner-shape`，并通过通配选择器应用到所有元素及其 `::before`/`::after`，因此不支持 `corner-shape` 的引擎保持普通圆弧。正圆形状——`border-radius: 50%` 的圆与胶囊半径——因超级椭圆会使其变形，须在所属组件样式表中把 `corner-shape: round` 与半径声明配对；corner-shape 样式表 spec 跨全部包样式表强制这一配对。
 
-`gradient-shadow-text.css` 从 `--dsh-content-font-size` 派生 `--dsh-content-font-delta`，并以该增量移动 Markdown 标题与基础文本阶梯。它同时派生低一档变量 `--dsh-content-font-size-secondary`（设置 ≤14 时为设置值 −1，>14 时为设置值 −2；默认设置下为 13 px）及配套的 `--dsh-content-font-delta-secondary`，供表格变体与比正文低一档的流内行使用。紧凑的小号文本变体保持固定字号。代码变体（`--dsw-font-markdown-code`、`-code-block`、`-code-block-small`）按 `--dsh-code-font-delta`（`--dsh-code-font-size` 与 11 px 之差）调整字号与行高。阶梯之外，用户气泡与 composer 草稿直接读取正文字号变量对，流内行的标题及摘要读取低一档变量对。该表还同时为浅色模式（接触阴影叠加蓝紫环境漫射）与 `body[data-ds-dark-theme]` 深色模式（深邃午夜阴影 `rgba(2, 6, 20, 0.34–0.64)`，其中 `lv3` 带极淡 `rgba(255, 255, 255, 0.08)` 亮边）定义阴影阶（`--dsw-shadow-lv1`、`--dsw-shadow-lv1-blur`、`--dsw-shadow-lv2`、`--dsw-shadow-lv3`），提供深浅色 `--dsw-linear-gradient-think` 与 `--dsw-linear-think-select` 渐变、半透明菜单使用的 `--dsw-menu-backdrop-filter` 与 elevation token：`--dsw-elevation-stroke` 经可重绑的 `--dsw-elevation-stroke-color` 画 0.5 px 发丝描边，`--dsw-elevation-panel`/`--dsw-elevation-prominent`/`--dsw-elevation-soft`（composer 专用的更大模糊、更低透明度档）在描边之上叠两层极淡柔光，因此高层级表面设 `border: 0`，不会产生占布局的轮廓；派生 token 逐元素重声明，使表面对描边色的重绑真实生效。绘制 `--dsw-specific-menu` 的高层级表面还会应用 `backdrop-filter: var(--dsw-menu-backdrop-filter)`（[样式参考](../../../docs/web-styling.zh.md#component-rules)）。 深色菜单使用不透明度为 45% 的灰色底与 `border-l3` 描边；浅色菜单保留 `border-l1` 描边。
+`gradient-shadow-text.css` 从 `--dsh-content-font-size` 派生 `--dsh-content-font-delta`，并以该增量移动 Markdown 标题与基础文本阶梯。它同时派生低一档变量 `--dsh-content-font-size-secondary`（设置 ≤14 时为设置值 −1，>14 时为设置值 −2；默认设置下为 13 px）及配套的 `--dsh-content-font-delta-secondary`，供表格变体与比正文低一档的流内行使用。紧凑的小号文本变体保持固定字号。代码变体（`--dsw-font-markdown-code`、`-code-block`、`-code-block-small`）按 `--dsh-code-font-delta`（`--dsh-code-font-size` 与 11 px 之差）调整字号与行高。阶梯之外，用户气泡与 composer 草稿直接读取正文字号变量对，流内行的标题及摘要读取低一档变量对。该表还同时为浅色模式（中性接触阴影与环境阴影）与 `body[data-ds-dark-theme]` 深色模式（不透明度为 34%–64% 的黑色阴影，其中 `lv3` 带极淡 `rgba(255, 255, 255, 0.08)` 亮边）定义阴影阶（`--dsw-shadow-lv1`、`--dsw-shadow-lv1-blur`、`--dsw-shadow-lv2`、`--dsw-shadow-lv3`），提供深浅色 `--dsw-linear-gradient-think` 与 `--dsw-linear-think-select` 渐变、半透明菜单使用的 `--dsw-menu-backdrop-filter` 与 elevation token：`--dsw-elevation-stroke` 经可重绑的 `--dsw-elevation-stroke-color` 画 0.5 px 发丝描边，`--dsw-elevation-panel`/`--dsw-elevation-prominent`/`--dsw-elevation-soft`（composer 专用的更大模糊、更低透明度档）在描边之上叠两层极淡柔光，因此高层级表面设 `border: 0`，不会产生占布局的轮廓；派生 token 逐元素重声明，使表面对描边色的重绑真实生效。绘制 `--dsw-specific-menu` 的高层级表面还会应用 `backdrop-filter: var(--dsw-menu-backdrop-filter)`（[样式参考](../../../docs/web-styling.zh.md#component-rules)）。 深色菜单使用不透明度为 45% 的灰色底与 `border-l3` 描边；浅色菜单保留 `border-l1` 描边。
 
 `brand-font.css` 引用随包提供的 `montserrat-regular.woff2` / `montserrat-light.woff2` / `montserrat-medium.woff2`，其中包含 Montserrat Regular、Light 和 Medium 字体，SIL Open Font License 与样式表和 WOFF2 一同随包保存在 `lib/styles/`。`--dsw-font-family-brand` 为品牌文字选择该字体，普通界面仍使用系统字体栈。源文件来自 Google Fonts 的 Montserrat 发布。Web 入口导入包的 `./brand-font.css` 导出，由 Vite 输出并解析字体资源，Web 构建也包含其许可。Web 应用（包括 Desktop 引导）可离线加载字体；原生凭证欢迎页保留系统字体。
 
-`onboarding.css` 管理引导强调色、以紫色/蓝色/青色命名的渐变，以及卡片、复选框和次要操作的浅色与暗黑配色。卡片阴影的偏移与模糊尺寸由业务组件管理。
+`onboarding.css` 管理引导强调色、蓝色与青色渐变（原紫色令牌沿用蓝色渐变），以及卡片、复选框和次要操作的浅色与暗黑配色。卡片阴影的偏移与模糊尺寸由业务组件管理。
 
 ### 滚动条重新绑定
 

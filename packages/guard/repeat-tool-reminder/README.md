@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-This package provides advisory loop-hygiene, edit-thrash, resource-pressure, and pre-completion verification nudges for autonomous agent turns. On `tools/post-execute`, it detects consecutive identical tool calls, 2-step `A -> B -> A -> B` oscillations, same-tool and optional cross-tool consecutive error streaks, and per-turn same-file edit thrashing. It also optionally emits coarse `[Context Meter]` pressure notices (`>= 72%` and `>= 88%`) on `agent/pre-step` and a Freehand-compliant pre-completion verification steer on `agent/turn-stopping`. All nudges are advisory and never veto a tool call. State is tracked per agent and cleared by a new user message. The `dsh` base bundle enables the package with exact-repeat thresholds `[3, 5, 8]` and file-edit thresholds `[4, 7]`.
+Use this package for advisory loop-hygiene, edit-thrash, context-pressure, and pre-completion verification nudges without vetoing tool calls. On `tools/post-execute`, it flags consecutive identical calls, `A->B->A->B` oscillations, same-tool or cross-tool error streaks, and per-turn same-file edit thrashing. It also optionally injects `[Context Meter]` notices (`>=72%`, `>=88%`) on `agent/pre-step` and a Freehand-compliant verification steer on `agent/turn-stopping`. Per-agent state resets on each user message; `dsh` base enables repeat thresholds `[3, 5, 8]` and edit thresholds `[4, 7]`.
 
 ## Table of Contents
 

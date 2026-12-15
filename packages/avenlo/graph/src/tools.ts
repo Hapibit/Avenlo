@@ -25,7 +25,14 @@ declare module '@deepseek-ai/cordis' {
     }
   }
 }
-import { isSafeRelativeSourcePath, parseGraphJson, prepareGraphToolWrite, resolveInside } from './graph-file.ts'
+import {
+  isSafeRelativeSourcePath,
+  parseGraphJson,
+  prepareGraphObjectWrite,
+  prepareGraphToolWrite,
+  resolveInside,
+  type GraphRecord,
+} from './graph-file.ts'
 import { applyGraphPatch } from './patch.ts'
 import type { PreparedGraphEdit } from './remote.ts'
 import {
@@ -74,7 +81,7 @@ const TEXT_MATERIAL_EXTS: ReadonlySet<string> = new Set(['.txt', '.md', '.csv', 
  * @param agent - Agent whose Session owns the graph.
  * @returns An absolute directory, or undefined when no workspace or explicit directory is active.
  */
-export function graphWorkingDirectory(agent: Agent): string | undefined {
+function graphWorkingDirectory(agent: Agent): string | undefined {
   const cwd = agent.session.header.cwd
   const directory = agent.ctx.get('workingDirectory')
   const current = directory?.get(agent.session)
@@ -289,15 +296,36 @@ async function assertTargetDoesNotExist(target: string): Promise<void> {
   throw new Error(`目标文件已存在，请先使用 avenlo_graph_read 读取并携带 expected_hash：${target}`)
 }
 
+/** Read-through `(mtimeMs, ctimeMs, size)` cache adapter for validated workspace graph files. */
+export interface GraphReadCache {
+  get(target: string, mtimeMs: number, ctimeMs: number, size: number): { readonly text: string; readonly sha256: string } | undefined
+  set(target: string, mtimeMs: number, ctimeMs: number, size: number, text: string, sha256: string): void
+}
+
 /** 读取会话 cwd 内的图文件原文与字节哈希；不存在或超限都报错。 */
-async function readGraphFile(target: string, signal?: AbortSignal): Promise<{ text: string; hash: string }> {
+async function readGraphFile(
+  target: string,
+  signal?: AbortSignal,
+  cache?: GraphReadCache,
+): Promise<{ text: string; hash: string; mtimeMs: number; ctimeMs: number; size: number; fromCache: boolean }> {
   const info = await stat(target).catch((error: unknown) => {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error(`图文件不存在：${target}`)
     throw error
   })
   if (info.size > maxReadBytes) throw new Error(`图文件超过 2MB，拒绝读取：${target}`)
+  const cached = cache?.get(target, info.mtimeMs, info.ctimeMs, info.size)
+  if (cached !== undefined) {
+    return { text: cached.text, hash: cached.sha256, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs, size: info.size, fromCache: true }
+  }
   const bytes = await readFile(target, signal === undefined ? undefined : { signal })
-  return { text: bytes.toString('utf8'), hash: hashBytes(bytes) }
+  return {
+    text: bytes.toString('utf8'),
+    hash: hashBytes(bytes),
+    mtimeMs: info.mtimeMs,
+    ctimeMs: info.ctimeMs,
+    size: info.size,
+    fromCache: false,
+  }
 }
 
 /**
@@ -311,6 +339,7 @@ export async function readValidatedWorkspaceGraph(cwd: string, rawPath: string, 
   readonly currentCwd: () => string
   readonly verifyTarget?: (filePath: string, scope: GraphWorkspace) => void
   readonly signal?: AbortSignal
+  readonly cache?: GraphReadCache
 }): Promise<GraphWorkspaceFilePayload> {
   const signal = binding?.signal
   signal?.throwIfAborted()
@@ -321,9 +350,12 @@ export async function readValidatedWorkspaceGraph(cwd: string, rawPath: string, 
   const filePath = relativePosixPath(scope.directory, target)
   binding?.verifyTarget?.(filePath, scope)
   signal?.throwIfAborted()
-  const { text, hash } = await readGraphFile(target, signal)
+  const { text, hash, mtimeMs, ctimeMs, size, fromCache } = await readGraphFile(target, signal, binding?.cache)
   signal?.throwIfAborted()
-  parseGraphJson(text)
+  if (!fromCache) {
+    parseGraphJson(text)
+    binding?.cache?.set(target, mtimeMs, ctimeMs, size, text, hash)
+  }
   if (binding !== undefined) {
     await assertLiveWorkspace(scope, binding.currentCwd)
     binding.verifyTarget?.(filePath, scope)
@@ -393,6 +425,7 @@ async function writeGraphInWorkspace(
     readonly expectedId?: string
     readonly currentCwd: () => string
     readonly verifyTarget?: (filePath: string, scope: GraphWorkspace) => void
+    readonly prevalidated?: { readonly graph: GraphRecord; readonly text: string }
   },
 ): Promise<GraphWorkspaceFilePayload & { readonly workspaceId: string; readonly nodeCount: number; readonly edgeCount: number }> {
   assertGraphFileExtension(rawPath)
@@ -406,7 +439,7 @@ async function writeGraphInWorkspace(
   const filePath = relativePosixPath(scope.directory, target)
   binding?.verifyTarget?.(filePath, scope)
   if (Buffer.byteLength(text, 'utf8') > maxWriteBytes) throw new Error(`图文件 JSON 超过 2MB，拒绝写入：${target}`)
-  const payload = modelWrite ? prepareGraphToolWrite(text) : { graph: parseGraphJson(text), text }
+  const payload = binding?.prevalidated ?? (modelWrite ? prepareGraphToolWrite(text) : { graph: parseGraphJson(text), text })
   const payloadBytes = Buffer.from(payload.text, 'utf8')
   if (payloadBytes.byteLength > maxWriteBytes) throw new Error(`图文件 JSON 超过 2MB，拒绝写入：${target}`)
   if (expectedHash !== undefined) await assertExpectedHash(target, expectedHash)
@@ -1021,10 +1054,12 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
     edit: PreparedGraphEdit | undefined,
     signal: AbortSignal | undefined,
     openInCanvas?: boolean,
+    prevalidated?: { readonly graph: GraphRecord; readonly text: string },
   ) => {
     const written = await writeGraphInWorkspace(directory, rawPath, text, expectedHash, signal, true, {
       currentCwd: () => cwdOfAgent(agent),
       verifyTarget: (filePath, scope) => { verifyWriteScope(edit, filePath, scope, expectedHash) },
+      ...(prevalidated === undefined ? {} : { prevalidated }),
     })
     recordObservedHash(written.filePath, written.sha256, written.workspaceId)
     await options?.onWrite?.({
@@ -1073,12 +1108,10 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
     let parsedRawChild: unknown
     try {
       parsedRawChild = JSON.parse(rawJson)
-    } catch {
-      prepareGraphToolWrite(rawJson)
-      throw new Error('图文件不是合法 JSON。')
+    } catch (error) {
+      throw new Error(`图文件不是合法 JSON：${error instanceof Error ? error.message : String(error)}`)
     }
     if (!isPlainJsonRecord(parsedRawChild)) {
-      prepareGraphToolWrite(rawJson)
       throw new Error('图文件顶层必须是对象。')
     }
 
@@ -1094,7 +1127,7 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
       parentGraph: parentRel,
       parentNodeId: trimmedNodeId,
     }
-    const childPayload = prepareGraphToolWrite(`${JSON.stringify(enrichedChild)}\n`)
+    const childPayload = prepareGraphObjectWrite(enrichedChild, { fillMissingCoordinates: true })
     const childBytes = Buffer.from(childPayload.text, 'utf8')
     if (childBytes.byteLength > maxWriteBytes) {
       throw new Error(`图文件 JSON 超过 2MB，拒绝写入：${childAbs}`)
@@ -1417,8 +1450,17 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
             `expected_hash 校验失败：图文件自读取后已被修改（当前 hash ${loaded.sha256}），请重新调用 avenlo_graph_read：${loaded.filePath}`,
           )
         }
-        const patched = applyGraphPatch(loaded.text, args.ops)
-        const written = await commitGraphWrite(directory, args.path, patched.text, args.expected_hash, edit, execCtx.signal)
+        const patched = applyGraphPatch(loaded.text, args.ops, { skipInitialValidation: true })
+        const written = await commitGraphWrite(
+          directory,
+          args.path,
+          patched.text,
+          args.expected_hash,
+          edit,
+          execCtx.signal,
+          undefined,
+          { graph: patched.graph, text: patched.text },
+        )
         const pruned = patched.prunedEdgeCount > 0 ? `，清理 ${patched.prunedEdgeCount} 条关联边` : ''
         return {
           result: `已应用 ${patched.appliedCount} 步补丁到 ${written.filePath}${pruned}（现含 ${written.nodeCount} 节点、${written.edgeCount} 边）`,

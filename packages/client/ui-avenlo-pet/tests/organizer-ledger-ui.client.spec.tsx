@@ -34,6 +34,15 @@ function isPetPageInjected(value: unknown): value is PetPageInjected {
   return typeof Reflect.get(value, 'selectPet') === 'function' && hooks !== null && typeof hooks === 'object'
 }
 
+function ledgerTrigger(row: HTMLElement): HTMLElement {
+  return within(row).getByRole('button', { name: translate('organizerLedgerMoreLabel', { fileName: '差旅发票.pdf' }) })
+}
+
+function selectAction(row: HTMLElement, name: string): void {
+  fireEvent.click(ledgerTrigger(row))
+  fireEvent.click(screen.getByRole('menuitem', { name }))
+}
+
 function sampleEntries(): readonly PetOrganizedEntry[] {
   return [
     {
@@ -158,14 +167,21 @@ describe('PetOrganizerLedgerSection visual history ledger UI', () => {
     expect(within(movedRow).getByTitle('D:\\Desktop\\Work\\2026\\差旅发票.pdf')).toBeTruthy()
     expect(within(movedRow).getByTitle('D:\\Warehouse\\财务票据\\差旅发票.pdf')).toBeTruthy()
     expect(movedRow.querySelector('time')?.getAttribute('dateTime')).toBe('2026-12-07T05:10:00.000Z')
-    expect(within(movedRow).getByRole('button', { name: zh.organizerLedgerActionReveal })).toBeTruthy()
-    expect(within(movedRow).getByRole('button', { name: zh.organizerLedgerActionRefile })).toBeTruthy()
-    expect(within(movedRow).getByRole('button', { name: zh.organizerLedgerActionUndo })).toBeTruthy()
+    const trigger = ledgerTrigger(movedRow)
+    expect(within(movedRow).getAllByRole('button')).toHaveLength(1)
+    fireEvent.click(trigger)
+    expect(trigger.getAttribute('aria-expanded')).toBe('true')
+    for (const name of [zh.organizerLedgerActionReveal, zh.organizerLedgerActionRefile, zh.organizerLedgerActionUndo]) {
+      expect(screen.getByRole('menuitem', { name })).toBeTruthy()
+    }
+    fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' })
+    expect(trigger.getAttribute('aria-expanded')).toBe('false')
+    expect(document.activeElement).toBe(trigger)
 
     // Undone rows show status badge without warehouse actions
     const undoneRow = ledger.querySelector('[data-ledger-entry-id="org-3"]') as HTMLElement
     expect(undoneRow.textContent).toContain(zh.organizerLedgerStatusUndone)
-    expect(within(undoneRow).queryByRole('button', { name: zh.organizerLedgerActionUndo })).toBeNull()
+    expect(within(undoneRow).queryByRole('button')).toBeNull()
 
     // Status pill filtering: 已收纳
     const filterGroup = within(ledger).getByRole('group', { name: zh.organizerLedgerStatusFilterLabel })
@@ -217,7 +233,7 @@ describe('PetOrganizerLedgerSection visual history ledger UI', () => {
     })
   })
 
-  it('reveals in Explorer, refiles category via inline picker, and updates status in place on one-click undo', async () => {
+  it('reveals in Explorer, refiles category via inline picker, and updates status in place on confirmed undo', async () => {
     const initial = sampleEntries().slice(0, 1)
     const entry = initial[0]!
     const listOrganizedEntries = vi.fn<NonNullable<PetPageProps['listOrganizedEntries']>>(async () => initial)
@@ -264,16 +280,14 @@ describe('PetOrganizerLedgerSection visual history ledger UI', () => {
     const row = ledger.querySelector('[data-ledger-entry-id="org-1"]') as HTMLElement
 
     // 1. Reveal in Explorer
-    await act(async () => {
-      fireEvent.click(within(row).getByRole('button', { name: zh.organizerLedgerActionReveal }))
-    })
+    selectAction(row, zh.organizerLedgerActionReveal)
     await waitFor(() => {
       expect(openOrganizedEntry).toHaveBeenCalledWith({ entryId: 'org-1' }, expect.any(AbortSignal))
       expect(within(ledger).getByRole('status').textContent).toContain('差旅发票.pdf')
     })
 
     // 2. Inline category refile picker -> select 文档 -> confirm
-    fireEvent.click(within(row).getByRole('button', { name: zh.organizerLedgerActionRefile }))
+    selectAction(row, zh.organizerLedgerActionRefile)
     const picker = row.querySelector('[data-ledger-refile-picker="org-1"]') as HTMLElement
     expect(picker).not.toBeNull()
 
@@ -306,24 +320,20 @@ describe('PetOrganizerLedgerSection visual history ledger UI', () => {
     })
 
     // 3. Two-step inline undo confirmation prevents accidental file moves
-    await act(async () => {
-      fireEvent.click(within(row).getByRole('button', { name: zh.organizerLedgerActionUndo }))
-    })
+    selectAction(row, zh.organizerLedgerActionUndo)
     expect(undoOrganizedEntry).not.toHaveBeenCalled()
     const confirmUndoBtn = within(row).getByRole('button', { name: zh.organizerLedgerActionUndoConfirm })
     expect(confirmUndoBtn.hasAttribute('data-danger-confirm')).toBe(true)
 
-    // Cancelling resets back to the initial undo button without calling RPC
+    // Cancelling resets back to the closed menu without calling RPC
     await act(async () => {
       fireEvent.click(within(row).getByRole('button', { name: zh.cancel }))
     })
     expect(undoOrganizedEntry).not.toHaveBeenCalled()
-    expect(within(row).getByRole('button', { name: zh.organizerLedgerActionUndo })).toBeTruthy()
+    expect(ledgerTrigger(row).getAttribute('aria-expanded')).toBe('false')
 
     // Confirming executes undo and updates status to undone
-    await act(async () => {
-      fireEvent.click(within(row).getByRole('button', { name: zh.organizerLedgerActionUndo }))
-    })
+    selectAction(row, zh.organizerLedgerActionUndo)
     await act(async () => {
       fireEvent.click(within(row).getByRole('button', { name: zh.organizerLedgerActionUndoConfirm }))
     })
@@ -331,7 +341,7 @@ describe('PetOrganizerLedgerSection visual history ledger UI', () => {
       expect(undoOrganizedEntry).toHaveBeenCalledWith({ entryId: 'org-1' }, expect.any(AbortSignal))
       expect(row.getAttribute('data-ledger-status')).toBe('undone')
       expect(row.textContent).toContain(zh.organizerLedgerStatusUndone)
-      expect(within(row).queryByRole('button', { name: zh.organizerLedgerActionUndo })).toBeNull()
+      expect(within(row).queryByRole('button')).toBeNull()
       expect(within(ledger).getByRole('status').textContent).toContain('差旅发票.pdf')
     })
   })
@@ -361,9 +371,7 @@ describe('PetOrganizerLedgerSection visual history ledger UI', () => {
     await waitFor(() => {
       expect(errorLedger.querySelector('[data-ledger-entry-id="org-1"]')).not.toBeNull()
     })
-    await act(async () => {
-      fireEvent.click(within(errorLedger).getByRole('button', { name: zh.organizerLedgerActionReveal }))
-    })
+    selectAction(errorLedger, zh.organizerLedgerActionReveal)
     await waitFor(() => {
       expect(within(errorLedger).getByRole('alert').textContent).toContain('目标文件已不存在')
     })

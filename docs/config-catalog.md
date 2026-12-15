@@ -139,7 +139,7 @@ export type Config = PresetDefinition
 
 - `inject`: `loader` · `sessionProjections`
 - `refs`: `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/preset/agent-preset-registry/src/index.ts:52`](../packages/preset/agent-preset-registry/src/index.ts)
+- `source`: [`packages/preset/agent-preset-registry/src/index.ts:68`](../packages/preset/agent-preset-registry/src/index.ts)
 
 ```ts config-catalog
 type RegistryConfig = Config & {
@@ -393,7 +393,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-avenlo-companion`
 
 - `inject`: `pluginState` · `systemPrompt`
-- `source`: [`packages/avenlo/companion/src/index.ts:350`](../packages/avenlo/companion/src/index.ts)
+- `source`: [`packages/avenlo/companion/src/index.ts:349`](../packages/avenlo/companion/src/index.ts)
 
 ```ts config-catalog
 /** Companion部署可配置的状态和成长上限。 */
@@ -422,7 +422,7 @@ export type CompanionLimits = {
 
 ## `@deepseek-ai/dsh-avenlo-explain`
 
-- `source`: [`packages/avenlo/explain/src/index.ts:122`](../packages/avenlo/explain/src/index.ts)
+- `source`: [`packages/avenlo/explain/src/index.ts:134`](../packages/avenlo/explain/src/index.ts)
 
 ```ts config-catalog
 /** Validated deployment configuration for `@deepseek-ai/dsh-avenlo-explain`. */
@@ -442,7 +442,7 @@ export interface ExplainLimits {
 ## `@deepseek-ai/dsh-avenlo-memory`
 
 - `inject`: `systemPrompt`
-- `source`: [`packages/avenlo/memory/src/index.ts:368`](../packages/avenlo/memory/src/index.ts)
+- `source`: [`packages/avenlo/memory/src/index.ts:371`](../packages/avenlo/memory/src/index.ts)
 
 ```ts config-catalog
 /**
@@ -563,7 +563,7 @@ export type MemoryBailianModel = typeof MEMORY_BAILIAN_MODELS[number]
 ## `@deepseek-ai/dsh-avenlo-observation`
 
 - `inject`: `pluginState`
-- `source`: [`packages/avenlo/observation/src/index.ts:312`](../packages/avenlo/observation/src/index.ts)
+- `source`: [`packages/avenlo/observation/src/index.ts:516`](../packages/avenlo/observation/src/index.ts)
 
 ```ts config-catalog
 /** Validated deployment configuration for `@deepseek-ai/dsh-avenlo-observation`. */
@@ -1070,7 +1070,7 @@ export interface ProactiveFoldConfig {
 ## `@deepseek-ai/dsh-compaction-image-offload`
 
 - `inject`: `agents` · `sessions`
-- `source`: [`packages/compaction/compaction-image-offload/src/image-offload.ts:11`](../packages/compaction/compaction-image-offload/src/image-offload.ts)
+- `source`: [`packages/compaction/compaction-image-offload/src/image-offload.ts:14`](../packages/compaction/compaction-image-offload/src/image-offload.ts)
 
 ```ts config-catalog
 /** Configuration for proactive aged-image offloading in `compaction-image-offload`. */
@@ -1086,6 +1086,17 @@ export interface ImageOffloadConfig {
    * offloading (`integer >= 0`). Defaults to `2` when `maxRetainedImages` is configured.
    */
   readonly protectRecentUserTurns?: number
+  /**
+   * Number of most recent observation tool-result steps whose images remain protected
+   * inside the current user-turn window (`integer >= 0`). Defaults to `2` when `maxRetainedImages` is configured.
+   */
+  readonly protectRecentObservationSteps?: number
+  /**
+   * Low-watermark target image count retained after a batch proactive offload (`integer >= 0`).
+   * When omitted (`undefined`), defaults to `Math.min(protectRecentObservationSteps, maxRetainedImages)`
+   * whenever `maxRetainedImages > protectRecentObservationSteps`, evicting in batches instead of 1-by-1.
+   */
+  readonly offloadTargetImages?: number
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-compaction-image-offload -->
@@ -3341,7 +3352,7 @@ export interface Config {
 
 - `inject`: `sessions`
 - `refs`: [`SessionQueryConfig`](../packages/session-query/session-query/src/index.ts)
-- `source`: [`packages/session-query/session-query-sqlite/src/index.ts:92`](../packages/session-query/session-query-sqlite/src/index.ts)
+- `source`: [`packages/session-query/session-query-sqlite/src/index.ts:94`](../packages/session-query/session-query-sqlite/src/index.ts)
 
 ```ts config-catalog
 /** Combined session-query configuration backed by SQLite full-text search. */
@@ -4204,7 +4215,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-tool-bash-persistent`
 
 - `inject`: `tools` · `terminals` · `workingDirectory`
-- `source`: [`packages/shell/tool-bash-persistent/src/index.ts:466`](../packages/shell/tool-bash-persistent/src/index.ts)
+- `source`: [`packages/shell/tool-bash-persistent/src/index.ts:470`](../packages/shell/tool-bash-persistent/src/index.ts)
 
 ```ts config-catalog
 /** Configuration for the persistent Bash tool. */
@@ -4416,7 +4427,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-tool-pwsh-persistent`
 
 - `inject`: `tools` · `terminals` · `workingDirectory`
-- `source`: [`packages/shell/tool-pwsh-persistent/src/index.ts:479`](../packages/shell/tool-pwsh-persistent/src/index.ts)
+- `source`: [`packages/shell/tool-pwsh-persistent/src/index.ts:483`](../packages/shell/tool-pwsh-persistent/src/index.ts)
 
 ```ts config-catalog
 /** Configuration for the persistent pwsh tool. */

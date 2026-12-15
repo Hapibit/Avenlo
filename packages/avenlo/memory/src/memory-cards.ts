@@ -36,7 +36,13 @@ export interface WorkspaceAnchorIdentity {
   readonly primaryAnchor: string
 }
 
-/** 跨平台安全文件/目录段清洗（NFC、过滤 Windows 非法字符与保留设备名、<=48 字符）。 */
+/**
+ * 跨平台安全文件/目录段清洗（NFC、过滤 Windows 非法字符与保留设备名、<=48 字符）。
+ * @param raw - 原始路径段文本。
+ * @param fallback - 清洗后为空时的回退名称。
+ * @param maxLength - 输出路径段的最大字符长度。
+ * @returns 可安全用于各平台文件系统的路径段字符串。
+ */
 export function sanitizePathSegment(raw: string, fallback = 'item', maxLength = 42): string {
   const cleaned = raw
     .normalize('NFC')
@@ -54,7 +60,11 @@ export function sanitizePathSegment(raw: string, fallback = 'item', maxLength = 
   return candidate
 }
 
-/** 计算正文标准化 SHA-256（前 24 位），用于受控 CAS 外部编辑检测。 */
+/**
+ * 计算正文标准化 SHA-256（前 24 位），用于受控 CAS 外部编辑检测。
+ * @param text - 待计算摘要的卡片正文文本。
+ * @returns 24 位小写十六进制内容摘要。
+ */
 export function computeBodySha256(text: string): string {
   const normalized = text.replaceAll('\r\n', '\n').trim()
   return createHash('sha256').update(normalized, 'utf8').digest('hex').slice(0, 24)
@@ -70,6 +80,8 @@ function stripOriginCredentials(rawUrl: string): string {
  * 零 `git` CLI 依赖的纯 Node.js 工作区多锚定解析：
  * 解析目录的 `realpath`、`sha256(realpath).slice(0,24)`，以及 `.git` 目录或 worktree 指针文件
  * (`gitdir:` -> `commondir` + `config` 中的脱敏 `origin` URL)。
+ * @param rawRoot - 工作区根目录原始路径。
+ * @returns 包含规范路径、哈希与脱敏远端仓库标识的锚定信息。
  */
 export async function resolveWorkspaceAnchors(rawRoot: string): Promise<WorkspaceAnchorIdentity> {
   const resolved = resolve(rawRoot)
@@ -140,7 +152,12 @@ export async function resolveWorkspaceAnchors(rawRoot: string): Promise<Workspac
   }
 }
 
-/** 为单条记录计算确定性相对卡片路径（活跃卡位于 `cards/`，历史失效卡位于 `history/`；超 500 活跃卡支持两级前缀分桶）。 */
+/**
+ * 为单条记录计算确定性相对卡片路径（活跃卡位于 `cards/`，历史失效卡位于 `history/`；超 500 活跃卡支持两级前缀分桶）。
+ * @param record - 目标记忆记录。
+ * @param options - 可选工作区显示标签与两级分桶开关。
+ * @returns 相对于记忆物化根目录的正斜杠卡片路径。
+ */
 export function computeCardRelativePath(
   record: MemoryRecord,
   options?: { readonly workspaceAnchorLabel?: string; readonly useTwoLevelBucket?: boolean },
@@ -179,7 +196,7 @@ function extractUserNotes(existingContent: string | undefined): string | undefin
 }
 
 /** 渲染带不可变 Frontmatter 的标准明文 Markdown 卡片，保留已有的用户手写备注区。 */
-export function renderMemoryCardMarkdown(record: MemoryRecord, existingContent?: string): string {
+function renderMemoryCardMarkdown(record: MemoryRecord, existingContent?: string): string {
   const yamlQuote = (v: string) => JSON.stringify(v)
   const lines = [
     '---',
@@ -212,7 +229,7 @@ export function renderMemoryCardMarkdown(record: MemoryRecord, existingContent?:
 }
 
 /** 从磁盘 Markdown 卡片提取正文（剥离 YAML Frontmatter 与 user-notes 区块）。 */
-export function parseCardBodyFromMarkdown(markdown: string): { readonly id?: string; readonly body: string } {
+function parseCardBodyFromMarkdown(markdown: string): { readonly id?: string; readonly body: string } {
   const normalized = markdown.replaceAll('\r\n', '\n')
   let id: string | undefined
   let rest = normalized
@@ -232,6 +249,10 @@ export function parseCardBodyFromMarkdown(markdown: string): { readonly id?: str
 /**
  * 同步原子物化受影响的明文卡片与只读根 `files/INDEX.md`（硬顶 <= 120 行）及学科/工作区只读子索引。
  * 失效/删除/替换卡片强制迁移至 `history/` 并清理原活跃 `cards/` 路径，绝不残留或反覆写活跃目录。
+ * @param memoryDir - 记忆存储根目录路径。
+ * @param allRecords - 当前记忆文档中的全部记录快照。
+ * @param touchedIds - 可选本次变更涉及的记录 ID 集合，未提供时全量对账。
+ * @param workspaceAnchors - 可选预解析的工作区锚定信息映射。
  */
 export async function syncMaterializedCards(
   memoryDir: string,
@@ -376,6 +397,9 @@ async function listMarkdownFiles(dir: string): Promise<string[]> {
 /**
  * 受控 CAS 扫描外部编辑器对 `files/cards/*.md` 的修改，返回只读 Diff 预览（绝不静默覆盖账本）：
  * 强忽略 Frontmatter 中 trustTier/scope 等权限字段篡改，逐条执行 `refuseSecrets`，并对 >50% 删除触发熔断。
+ * @param memoryDir - 记忆存储根目录路径。
+ * @param activeRecords - 当前账本中的全部活跃记忆记录。
+ * @returns 包含安全更新、删除提案与被拦截或熔断项的扫描报告。
  */
 export async function scanLocalCardEdits(
   memoryDir: string,

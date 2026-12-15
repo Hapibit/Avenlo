@@ -8,7 +8,7 @@ import { existsSync, mkdirSync } from 'node:fs'
 import { copyFile, lstat, mkdir, open, rename, stat, unlink } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, normalize, sep } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import type {
   PetFileSniffResult,
   PetListOrganizedEntriesRequest,
@@ -711,6 +711,7 @@ function rowToEntry(row: StoredRow): PetOrganizedEntry {
  */
 export class PetFileOrganizer {
   private db: DatabaseSync | undefined
+  private readonly stmtCache = new Map<string, StatementSync>()
   private opQueue: Promise<unknown> = Promise.resolve()
   private readonly fallbackWarehouseDir: string
   private readonly openExplorer: (filePath: string) => void
@@ -726,33 +727,53 @@ export class PetFileOrganizer {
     return run
   }
 
+  private prepareCached(db: DatabaseSync, sql: string): StatementSync {
+    if (db !== this.db) {
+      return db.prepare(sql)
+    }
+    let stmt = this.stmtCache.get(sql)
+    if (stmt === undefined) {
+      stmt = db.prepare(sql)
+      this.stmtCache.set(sql, stmt)
+    }
+    return stmt
+  }
+
   private ensureDb(): DatabaseSync {
     if (this.db !== undefined) return this.db
     if (this.options.dbPath !== ':memory:') {
       mkdirSync(dirname(this.options.dbPath), { recursive: true })
     }
     const db = new DatabaseSync(this.options.dbPath)
-    db.exec(`
-      PRAGMA busy_timeout = 5000;
-      PRAGMA journal_mode = WAL;
-      CREATE TABLE IF NOT EXISTS organized_entries (
-        entry_id TEXT PRIMARY KEY,
-        pet_id TEXT NOT NULL,
-        source_path TEXT NOT NULL,
-        target_path TEXT NOT NULL,
-        file_name TEXT NOT NULL,
-        category TEXT NOT NULL,
-        reason TEXT NOT NULL,
-        dev TEXT NOT NULL,
-        ino TEXT NOT NULL,
-        size INTEGER NOT NULL,
-        mtime_ms REAL NOT NULL,
-        status TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_organized_updated ON organized_entries(updated_at DESC);
-    `)
+    try {
+      db.exec(`
+        PRAGMA busy_timeout = 5000;
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE IF NOT EXISTS organized_entries (
+          entry_id TEXT PRIMARY KEY,
+          pet_id TEXT NOT NULL,
+          source_path TEXT NOT NULL,
+          target_path TEXT NOT NULL,
+          file_name TEXT NOT NULL,
+          category TEXT NOT NULL,
+          reason TEXT NOT NULL,
+          dev TEXT NOT NULL,
+          ino TEXT NOT NULL,
+          size INTEGER NOT NULL,
+          mtime_ms REAL NOT NULL,
+          status TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_organized_updated ON organized_entries(updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_organized_updated_order ON organized_entries(updated_at DESC, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_organized_status_updated ON organized_entries(status, updated_at DESC, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_organized_pet_status_updated ON organized_entries(pet_id, status, updated_at DESC, created_at DESC);
+      `)
+    } catch (err) {
+      try { db.close() } catch { /* already closed */ }
+      throw err
+    }
     this.db = db
     return db
   }
@@ -863,6 +884,12 @@ export class PetFileOrganizer {
       const failed: Array<{ readonly path: string; readonly reason: string }> = []
       const seenBatchPaths = new Set<string>()
       const petId = options.petId?.trim() || 'avenlo-pet'
+      const pendingInserts: Array<{
+        readonly entry: PetOrganizedEntry
+        readonly finalId: ReturnType<typeof captureIdentity>
+        readonly candidate: string
+        readonly destPath: string
+      }> = []
 
       for (const rawPath of rawPaths) {
         options.signal?.throwIfAborted()
@@ -897,22 +924,51 @@ export class PetFileOrganizer {
           createdAt: now,
           updatedAt: now,
         }
+        pendingInserts.push({ entry, finalId, candidate, destPath })
+      }
+
+      if (pendingInserts.length > 0) {
+        const insertStmt = this.prepareCached(db, `
+          INSERT INTO organized_entries
+            (entry_id, pet_id, source_path, target_path, file_name, category, reason, dev, ino, size, mtime_ms, status, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        let batchCommitted = false
         try {
-          db.prepare(`
-            INSERT INTO organized_entries
-              (entry_id, pet_id, source_path, target_path, file_name, category, reason, dev, ino, size, mtime_ms, status, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          `).run(
-            entry.entryId, entry.petId, entry.sourcePath, entry.targetPath, entry.fileName,
-            entry.category, entry.reason, finalId.dev, finalId.ino, finalId.size, finalId.mtimeMs,
-            entry.status, entry.createdAt, entry.updatedAt,
-          )
-        } catch (dbErr) {
-          await safeMoveFile(destPath, dirname(candidate), basename(candidate)).catch(() => {})
-          failed.push({ path: candidate, reason: dbErr instanceof Error ? dbErr.message : '写入归档账本失败' })
-          continue
+          db.exec('BEGIN IMMEDIATE')
+          for (const item of pendingInserts) {
+            const { entry, finalId } = item
+            insertStmt.run(
+              entry.entryId, entry.petId, entry.sourcePath, entry.targetPath, entry.fileName,
+              entry.category, entry.reason, finalId.dev, finalId.ino, finalId.size, finalId.mtimeMs,
+              entry.status, entry.createdAt, entry.updatedAt,
+            )
+          }
+          db.exec('COMMIT')
+          batchCommitted = true
+          for (const item of pendingInserts) {
+            entries.push(item.entry)
+          }
+        } catch {
+          try { db.exec('ROLLBACK') } catch { /* already rolled back */ }
         }
-        entries.push(entry)
+
+        if (!batchCommitted) {
+          for (const item of pendingInserts) {
+            const { entry, finalId, candidate, destPath } = item
+            try {
+              insertStmt.run(
+                entry.entryId, entry.petId, entry.sourcePath, entry.targetPath, entry.fileName,
+                entry.category, entry.reason, finalId.dev, finalId.ino, finalId.size, finalId.mtimeMs,
+                entry.status, entry.createdAt, entry.updatedAt,
+              )
+              entries.push(entry)
+            } catch (dbErr) {
+              await safeMoveFile(destPath, dirname(candidate), basename(candidate)).catch(() => {})
+              failed.push({ path: candidate, reason: dbErr instanceof Error ? dbErr.message : '写入归档账本失败' })
+            }
+          }
+        }
       }
 
       const primaryEntry = entries[0]
@@ -945,7 +1001,7 @@ export class PetFileOrganizer {
       options.signal?.throwIfAborted()
       const cleanCategory = sanitizeCategoryName(newCategory)
       const db = this.ensureDb()
-      const row = parseOptionalStoredRow(db.prepare('SELECT * FROM organized_entries WHERE entry_id = ?').get(entryId))
+      const row = parseOptionalStoredRow(this.prepareCached(db, 'SELECT * FROM organized_entries WHERE entry_id = ?').get(entryId))
       if (row === undefined) throw new Error('pet: 未找到该归档记录')
       if (row.status === 'undone') throw new Error('pet: 该文件已撤回原位，无法改放')
 
@@ -963,7 +1019,7 @@ export class PetFileOrganizer {
         : row.target_path
       const now = Date.now()
       try {
-        db.prepare(`
+        this.prepareCached(db, `
           UPDATE organized_entries
           SET target_path = ?, file_name = ?, category = ?, status = 'refiled', updated_at = ?
           WHERE entry_id = ?
@@ -974,7 +1030,7 @@ export class PetFileOrganizer {
         }
         throw dbErr
       }
-      const updated = parseStoredRow(db.prepare('SELECT * FROM organized_entries WHERE entry_id = ?').get(entryId))
+      const updated = parseStoredRow(this.prepareCached(db, 'SELECT * FROM organized_entries WHERE entry_id = ?').get(entryId))
       return rowToEntry(updated)
     })
   }
@@ -989,7 +1045,7 @@ export class PetFileOrganizer {
     return this.withLock(async () => {
       signal?.throwIfAborted()
       const db = this.ensureDb()
-      const row = parseOptionalStoredRow(db.prepare('SELECT * FROM organized_entries WHERE entry_id = ?').get(entryId))
+      const row = parseOptionalStoredRow(this.prepareCached(db, 'SELECT * FROM organized_entries WHERE entry_id = ?').get(entryId))
       if (row === undefined) throw new Error('pet: 未找到该归档记录')
       if (row.status === 'undone') return rowToEntry(row)
 
@@ -1000,7 +1056,7 @@ export class PetFileOrganizer {
       const restoredPath = await safeMoveFile(row.target_path, dirname(row.source_path), basename(row.source_path))
       const now = Date.now()
       try {
-        db.prepare(`
+        this.prepareCached(db, `
           UPDATE organized_entries
           SET target_path = ?, file_name = ?, status = 'undone', updated_at = ?
           WHERE entry_id = ?
@@ -1009,7 +1065,7 @@ export class PetFileOrganizer {
         await safeMoveFile(restoredPath, dirname(row.target_path), basename(row.target_path)).catch(() => {})
         throw dbErr
       }
-      const updated = parseStoredRow(db.prepare('SELECT * FROM organized_entries WHERE entry_id = ?').get(entryId))
+      const updated = parseStoredRow(this.prepareCached(db, 'SELECT * FROM organized_entries WHERE entry_id = ?').get(entryId))
       return rowToEntry(updated)
     })
   }
@@ -1024,7 +1080,7 @@ export class PetFileOrganizer {
     return this.withLock(async () => {
       signal?.throwIfAborted()
       const db = this.ensureDb()
-      const row = parseOptionalStoredRow(db.prepare('SELECT * FROM organized_entries WHERE entry_id = ?').get(entryId))
+      const row = parseOptionalStoredRow(this.prepareCached(db, 'SELECT * FROM organized_entries WHERE entry_id = ?').get(entryId))
       if (row === undefined) throw new Error('pet: 未找到该归档记录')
       const currentStat = await lstat(row.target_path).catch(() => undefined)
       if (currentStat === undefined || !currentStat.isFile()) {
@@ -1043,7 +1099,7 @@ export class PetFileOrganizer {
   listRecentEntries(limit = 20): readonly PetOrganizedEntry[] {
     const db = this.ensureDb()
     const safeLimit = Math.max(1, Math.min(50, Math.trunc(limit)))
-    const rows = db.prepare('SELECT * FROM organized_entries ORDER BY updated_at DESC LIMIT ?').all(safeLimit).map(parseStoredRow)
+    const rows = this.prepareCached(db, 'SELECT * FROM organized_entries ORDER BY updated_at DESC LIMIT ?').all(safeLimit).map(parseStoredRow)
     return rows.map(rowToEntry)
   }
 
@@ -1108,6 +1164,7 @@ export class PetFileOrganizer {
 
   /** Close underlying SQLite database handle cleanly on plugin unload. */
   close(): void {
+    this.stmtCache.clear()
     if (this.db !== undefined) {
       try { this.db.close() } catch { /* already closed */ }
       this.db = undefined

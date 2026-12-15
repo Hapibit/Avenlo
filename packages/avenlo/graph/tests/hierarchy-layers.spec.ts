@@ -539,4 +539,81 @@ describe('Multi-layer hierarchical graph schema, remote RPCs, and atomic child w
       await fixture.ctx.fiber.dispose()
     }
   })
+
+  it('caches listGraphSummaries and readGraph by (path, mtimeMs, size) and invalidates when modified on disk', async () => {
+    const rootId = 'graph-cache-root' as SessionId
+    const fixture = createHostFixture(cwd, rootId)
+    await fixture.ctx.plugin(avenloGraph)
+    const signal = new AbortController().signal
+    const remote = fixture.ownerRemote(signal)
+
+    try {
+      await mkdir(join(cwd, '.avenlo', 'graphs'), { recursive: true })
+      for (let i = 0; i < 24; i += 1) {
+        await writeFile(
+          join(cwd, `.avenlo/graphs/g-${String(i).padStart(2, '0')}.graph.json`),
+          `${JSON.stringify({
+            format: 'avenlo-graph',
+            version: 1,
+            name: `图-${String(i)}`,
+            graphType: 'architecture',
+            nodes: [{ id: 'a', label: 'Node A', x: 0, y: 0 }],
+            edges: [],
+          })}\n`,
+          'utf8',
+        )
+      }
+
+      const firstSummaries = await remote.listGraphSummaries(rootId, signal)
+      expect(firstSummaries).toHaveLength(24)
+      const afterFirstList = remote.getReadCacheStats()
+      expect(afterFirstList.summaryMisses).toBe(24)
+      expect(afterFirstList.summaryHits).toBe(0)
+
+      const secondSummaries = await remote.listGraphSummaries(rootId, signal)
+      expect(secondSummaries).toHaveLength(24)
+      const afterSecondList = remote.getReadCacheStats()
+      expect(afterSecondList.summaryHits).toBe(24)
+      expect(afterSecondList.summaryMisses).toBe(24)
+
+      // Modify 1 graph on disk -> only that entry misses while the remaining 23 hit cache
+      const modifiedRel = '.avenlo/graphs/g-00.graph.json'
+      await writeFile(
+        join(cwd, modifiedRel),
+        `${JSON.stringify({
+          format: 'avenlo-graph',
+          version: 1,
+          name: '图-0-已更新',
+          graphType: 'architecture',
+          nodes: [
+            { id: 'a', label: 'Node A', x: 0, y: 0 },
+            { id: 'b', label: 'Node B', x: 420, y: 0 },
+          ],
+          edges: [{ id: 'e1', source: 'a', target: 'b' }],
+        })}\n`,
+        'utf8',
+      )
+
+      const thirdSummaries = await remote.listGraphSummaries(rootId, signal)
+      expect(thirdSummaries.find(item => item.filePath === modifiedRel)).toMatchObject({
+        name: '图-0-已更新',
+        nodeCount: 2,
+        edgeCount: 1,
+      })
+      const afterThirdList = remote.getReadCacheStats()
+      expect(afterThirdList.summaryHits).toBe(47)
+      expect(afterThirdList.summaryMisses).toBe(25)
+
+      // readGraph also hits (path, mtimeMs, size) cache on unchanged reads
+      const firstRead = await remote.readGraph(rootId, modifiedRel, signal)
+      const secondRead = await remote.readGraph(rootId, modifiedRel, signal)
+      expect(secondRead.sha256).toBe(firstRead.sha256)
+      expect(secondRead.text).toBe(firstRead.text)
+      const afterReads = remote.getReadCacheStats()
+      expect(afterReads.readMisses).toBe(1)
+      expect(afterReads.readHits).toBe(1)
+    } finally {
+      await fixture.ctx.fiber.dispose()
+    }
+  })
 })

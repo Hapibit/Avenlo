@@ -311,6 +311,7 @@ flowchart LR
   pkg_avenlo_observation["avenlo-observation"]
   svc_avenloDesktopPulse["ctx.avenloDesktopPulse<br/>Avenlo ambient desktop pulse"]
   svc_avenloObservationBackend["ctx.avenloObservationBackend<br/>Avenlo desktop observation backend"]
+  svc_avenloObservationExtensions["ctx.avenloObservationExtensions<br/>Avenlo observation extension registry"]
   svc_avenloObservationUi["ctx.avenloObservationUi<br/>Avenlo observation UI remote"]
   svc_avenloPracticeUi["ctx.avenloPracticeUi<br/>Avenlo practice UI remote"]
   pkg_plugin_state["plugin-state"]
@@ -344,6 +345,7 @@ flowchart LR
   pkg_avenlo_memory --> svc_avenloMemoryUi
   pkg_avenlo_observation --> svc_avenloDesktopPulse
   pkg_avenlo_observation --> svc_avenloObservationBackend
+  pkg_avenlo_observation --> svc_avenloObservationExtensions
   pkg_avenlo_observation --> svc_avenloObservationUi
   pkg_avenlo_pet --> svc_avenloPetUi
   pkg_avenlo_practice --> svc_avenloPracticeUi
@@ -513,6 +515,7 @@ flowchart LR
   svc_avenloMemoryDigest --> pkg_avenlo_pet
   svc_avenloMemoryDigest --> pkg_client_ui_avenlo_memory
   svc_avenloObservationBackend --> pkg_avenlo_observation
+  svc_avenloObservationExtensions --> pkg_avenlo_observation
   svc_browserUse --> pkg_experimental_browser_use_chrome_devtools_mcp
   svc_browserUse --> pkg_experimental_browser_use_playwright_mcp
   svc_browserUse --> pkg_experimental_browser_use_stagehand_native
@@ -771,6 +774,7 @@ flowchart LR
 | `ctx.avenloMemoryUi` | `core` | [`avenlo-memory`](../packages/avenlo/memory) | - | - | - | Host UI service for the human memory book, review, scope filters, ledger verification, and corrections; the package README owns the contract. |
 | `ctx.avenloDesktopPulse` | `core` | [`avenlo-observation`](../packages/avenlo/observation) | - | [`avenlo-companion`](../packages/avenlo/companion), [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-voice`](../packages/avenlo/voice) | - | Privacy-filtered L0 foreground rhythm sensor providing sanitized activity category and focus duration without retaining raw private window titles. |
 | `ctx.avenloObservationBackend` | `seam` | [`avenlo-observation`](../packages/avenlo/observation) | - | [`avenlo-observation`](../packages/avenlo/observation) | - | Optional Host capability seam for read-only desktop window/screen inspection and Tier 2 input execution; defaults to the built-in local inspector when unmounted. |
+| `ctx.avenloObservationExtensions` | `seam` | [`avenlo-observation`](../packages/avenlo/observation) | - | [`avenlo-observation`](../packages/avenlo/observation) | - | Host capability registry for plugging OCR, browser lane, vision grounder, L1 connector, platform adapter, and desktop skill store providers. |
 | `ctx.avenloObservationUi` | `core` | [`avenlo-observation`](../packages/avenlo/observation) | - | - | - | Host UI service for per-session computer observation and control privacy indicators and instant revocation; the package README owns the contract. |
 | `ctx.avenloPracticeUi` | `core` | [`avenlo-practice`](../packages/avenlo/practice) | - | - | - | Owner-only Host UI service that streams the open root Session practice boundary and confirms release of the visible version through the Practice controller. |
 | `ctx.pluginState` | `core` | [`plugin-state`](../packages/core/plugin-state) | - | [`avenlo-companion`](../packages/avenlo/companion), [`avenlo-graph`](../packages/avenlo/graph), [`avenlo-observation`](../packages/avenlo/observation), [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-practice`](../packages/avenlo/practice), [`avenlo-voice`](../packages/avenlo/voice) | - | Fiber-owned domain handles over the shared plugin-state store; consumers receive only their own domain and cannot enumerate or read other domains. |

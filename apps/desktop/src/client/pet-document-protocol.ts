@@ -45,6 +45,7 @@ import {
   PET_LABELS,
   reasonCode,
   resolveWalkClip,
+  type DesktopPetHudMessage,
   type PetDocumentDom,
   type PetDocumentState,
   type Shape,
@@ -121,7 +122,7 @@ export interface PetProtocolHost {
 /** 桌宠协议命令执行与消息接收句柄。 */
 export interface PetProtocolHandler {
   readonly execute: (command: PetDesktopCommand) => void
-  readonly receive: (message: PetDesktopMessage) => void
+  readonly receive: (message: PetDesktopMessage | DesktopPetHudMessage) => void
 }
 
 function handleExecuteCommand(host: PetProtocolHost, command: PetDesktopCommand): void {
@@ -1149,7 +1150,7 @@ export function createPetProtocolHandler(host: PetProtocolHost): PetProtocolHand
     handleExecuteCommand(host, command)
   }
 
-  const receive = (message: PetDesktopMessage): void => {
+  const receive = (message: PetDesktopMessage | DesktopPetHudMessage): void => {
     if (state.disposed) return
     switch (message.type) {
       case 'init': host.initialize(message.generation, message.layout, message.identity); break
@@ -1233,6 +1234,102 @@ export function createPetProtocolHandler(host: PetProtocolHost): PetProtocolHand
       case 'command': execute(message.command); break
       case 'notice': handleNoticeMessage(host, message); break
       case 'visibility': handleVisibilityMessage(host, message.visible); break
+      case 'co-drive': {
+        if (message.generation !== state.generation) break
+        const interrupted = message.phase === 'paused' && (message.reason === 'wm_input' || message.reason === 'esc')
+        state.coDrivePhase = message.active ? message.phase : (interrupted ? 'paused' : undefined)
+        if (state.coDrivePhase !== undefined) container.dataset.coDrivePhase = state.coDrivePhase
+        else delete container.dataset.coDrivePhase
+        if (
+          message.nx !== undefined
+          && message.ny !== undefined
+          && Number.isFinite(message.nx)
+          && Number.isFinite(message.ny)
+          && !container.hidden
+          && !doc.hidden
+          && container.dataset.panicHidden !== 'true'
+        ) {
+          const nx = Math.max(-1, Math.min(1, message.nx))
+          const ny = Math.max(-1, Math.min(1, message.ny))
+          livingRig.setCursorTarget(nx, ny)
+          const metrics = layoutCtrl.getAnchorMetrics()
+          stageFx.setGazeHighlight({
+            anchorCenterX: metrics.centerX,
+            anchorCenterY: metrics.centerY,
+            anchorWidth: metrics.width,
+            anchorHeight: metrics.height,
+            nx,
+            ny,
+          })
+        } else if (!message.active) {
+          livingRig.setCursorTarget(0, 0)
+          stageFx.setGazeHighlight(null)
+        }
+        host.syncLivingRigState()
+        break
+      }
+      case 'r2-confirm': {
+        if (message.generation !== state.generation) break
+        const payload = message.payload
+        if (payload === null) {
+          if (state.activeR2Token !== undefined) {
+            state.activeR2Token = undefined
+            if (state.coDrivePhase === 'escalate_prompt') {
+              state.coDrivePhase = undefined
+              delete container.dataset.coDrivePhase
+            }
+            bubbleView.setStatus('')
+            host.syncLivingRigState()
+          }
+          break
+        }
+        state.activeR2Token = payload.token
+        state.coDrivePhase = 'escalate_prompt'
+        container.dataset.coDrivePhase = 'escalate_prompt'
+        host.syncLivingRigState()
+        const safeImage = typeof payload.previewDataUrl === 'string'
+          && /^data:image\/png;base64,[A-Za-z0-9+/=]+$/u.test(payload.previewDataUrl)
+          ? payload.previewDataUrl
+          : undefined
+        const detailLine = [payload.targetLabel, payload.detail]
+          .filter((part): part is string => typeof part === 'string' && part.trim().length > 0)
+          .join(' · ')
+          .slice(0, 220)
+        bubbleView.setStatus(
+          payload.actionSummary.slice(0, 256),
+          120_000,
+          safeImage,
+          detailLine || undefined,
+          {
+            noticeId: `r2-confirm:${payload.token}`,
+            sessionId: payload.sessionId,
+            priority: 'interactive',
+            capsule: { tone: 'dark', label: 'R2 高风险确认' },
+            actions: [
+              {
+                id: 'r2-approve-once',
+                label: payload.approveOnceLabel ?? '仅此一次允许',
+                primary: true,
+                sessionId: payload.sessionId,
+                draft: payload.token,
+              },
+              {
+                id: 'r2-approve-session',
+                label: payload.approveSessionLabel ?? '本会话内允许',
+                sessionId: payload.sessionId,
+                draft: payload.token,
+              },
+              {
+                id: 'r2-deny',
+                label: payload.denyLabel ?? '拒绝',
+                sessionId: payload.sessionId,
+                draft: payload.token,
+              },
+            ],
+          },
+        )
+        break
+      }
       default: bubbleView.setStatus(PET_LABELS.unknownMessage, 6000)
     }
   }

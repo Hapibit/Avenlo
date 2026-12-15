@@ -18,7 +18,7 @@
   background: var(--tdag-card);
   color: var(--tdag-ink);
   box-shadow: var(--tdag-shadow);
-  transition: border-color 0.2s ease, box-shadow 0.2s ease, transform 0.2s ease;
+  transition: border-color 0.2s ease, transform 0.2s ease;
 }
 
 /* Notes wear subtle warn wash over the card. */
@@ -254,8 +254,8 @@
 }
 
 :global(.react-flow__node):hover .sourceHandle,
-:global(.react-flow__node):focus-within .sourceHandle,
-:global(.react-flow__node.selected) .sourceHandle,
+:global(.react-flow__node):focus-visible .sourceHandle,
+:global(.react-flow__node):has(:focus-visible) .sourceHandle,
 .sourceHandle:global(.connectingfrom) {
   opacity: 1;
 }

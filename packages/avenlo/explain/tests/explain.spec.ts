@@ -349,8 +349,38 @@ describe('@deepseek-ai/dsh-avenlo-explain', () => {
     { label: 'HTML5 raw </head/x> followed by external <form action>', html: '<head><style>.x{}</style></head/x><body><form action="https://evil.example/post"><button>Go</button></form></body>', expected: '离线沙箱' },
     { label: 'external style after unquoted-quote </style x=a"b>', html: '<style>body{color:red}</style x=a"b><div style=background:url(https://evil.example/x.png)>x</div>', expected: '离线沙箱' },
     { label: 'external style/formaction after bare-quote </script ">', html: '<script>1</script "><div onclick=alert(1) style=background:url(https://evil.example/leak)><button formaction=https://evil.example/steal>Go</button>', expected: '离线沙箱' },
+    { label: '<foreignObject> arbitrary HTML breakout', html: '<svg viewBox="0 0 100 100"><foreignObject width="100" height="100"><body><a href="https://evil.example">phish</a></body></foreignObject></svg>', expected: 'foreignObject' },
+    { label: 'SMIL <animate> attribute injection', html: '<svg viewBox="0 0 100 100"><a><animate attributeName="href" to="javascript:alert(1)"/><text y="20">Click</text></a></svg>', expected: 'animate' },
+    { label: 'SMIL <set> attribute mutation', html: '<svg viewBox="0 0 100 100"><set attributeName="onbegin" to="alert(1)"/></svg>', expected: 'set' },
+    { label: 'SMIL <animateTransform>', html: '<svg viewBox="0 0 100 100"><rect width="10" height="10"><animateTransform attributeName="transform" type="rotate" from="0" to="360"/></rect></svg>', expected: 'animate' },
+    { label: 'SMIL <animateMotion> with <mpath>', html: '<svg viewBox="0 0 100 100"><circle r="5"><animateMotion><mpath href="https://evil.example/path.svg#p"/></animateMotion></circle></svg>', expected: 'animate' },
+    { label: 'namespace-prefixed <svg:animate>', html: '<svg viewBox="0 0 100 100"><svg:animate attributeName="fill" to="red"/></svg>', expected: 'animate' },
+    { label: 'nested <marker> structure violation', html: '<svg viewBox="0 0 10 10"><defs><marker id="m1"><marker id="m2"></marker></marker></defs></svg>', expected: 'marker' },
+    { label: '<marker> with dangerous href', html: '<svg viewBox="0 0 10 10"><defs><marker id="m1" href="https://evil.example/m.svg#x"><path d="M0,0"/></marker></defs></svg>', expected: 'marker' },
+    { label: '<marker> with disallowed child tag <script>', html: '<svg viewBox="0 0 10 10"><defs><marker id="m1"><script>alert(1)</script></marker></defs></svg>', expected: 'marker' },
+    { label: 'marker-end external url()', html: '<svg viewBox="0 0 10 10"><line x1="0" y1="0" x2="10" y2="10" marker-end="url(https://evil.example/marker.svg#arrow)"/></svg>', expected: '离线沙箱' },
+    { label: 'marker-start javascript url()', html: '<svg viewBox="0 0 10 10"><path d="M0,0 L10,10" style="marker-start:url(javascript:alert(1))"/></svg>', expected: 'javascript:' },
+    { label: '<use href> external SVG reference', html: '<svg viewBox="0 0 10 10"><use href="https://evil.example/sprite.svg#icon"/></svg>', expected: '离线沙箱' },
+    { label: '<image xlink:href> svg data URI', html: '<svg viewBox="0 0 10 10"><image xlink:href="data:image/svg+xml,<svg/>" width="10" height="10"/></svg>', expected: 'image/svg+xml' },
+    { label: '<linearGradient href> blob scheme', html: '<svg viewBox="0 0 10 10"><defs><linearGradient id="g" href="blob:https://evil.example/123"/></defs></svg>', expected: 'javascript:' },
   ])('blocks $label', ({ html, expected }) => {
     expect(() => explainPlugin.prepareExplainWidgetMeta({ title: 'Blocked Vector', html })).toThrow(expected)
+  })
+
+  it('allows legitimate inline <marker id="arrow"> + marker-end="url(#arrow)" and benign raster <image>', () => {
+    const cleaned = explainPlugin.prepareExplainWidgetMeta({
+      title: 'Safe Flowchart Markers',
+      html: [
+        '<svg viewBox="0 0 120 60">',
+        '<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>',
+        '<line x1="10" y1="30" x2="90" y2="30" stroke="#333" marker-end="url(#arrow)"/>',
+        '<image href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=" x="0" y="0" width="10" height="10"/>',
+        '</svg>',
+      ].join(''),
+    })
+    expect(cleaned.html).toContain('<marker id="arrow"')
+    expect(cleaned.html).toContain('marker-end="url(#arrow)"')
+    expect(cleaned.html).toContain('data:image/png;base64,')
   })
 
   it('preserves safe #anchor links, benign data:image/* URIs, and legitimate offline interactive widget <script> contracts', async () => {

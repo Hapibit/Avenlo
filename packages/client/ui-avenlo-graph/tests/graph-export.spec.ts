@@ -2,14 +2,14 @@ import { describe, expect, it } from 'vitest'
 import {
   buildGraphExportArtifact,
   buildGraphExportFilename,
+  buildGraphSvgString,
   exportGraphToMarkdown,
   exportGraphToMermaid,
   exportGraphToSvg,
-  isGraphExportEmpty,
   type GraphExportDocument,
   type GraphExportFormat,
 } from '../src/client/graph-export.ts'
-import type { GraphFile } from '../src/client/graph.ts'
+import type { AnyGraphNode, GraphEdge, GraphFile } from '../src/client/graph.ts'
 
 const layeredDoc: GraphFile = {
   format: 'avenlo-graph',
@@ -113,7 +113,6 @@ describe('graph-export domain module', () => {
     expect(md).toBe('# Simple Flow\n\n- **Step A**: First step\n- **Step B**\n')
 
     const emptyDoc: GraphExportDocument = { nodes: [], edges: [] }
-    expect(isGraphExportEmpty(emptyDoc)).toBe(true)
     expect(exportGraphToMarkdown(emptyDoc)).toBe('# Untitled Graph\n')
   })
 
@@ -234,8 +233,8 @@ describe('graph-export domain module', () => {
     expect(strippedXmlns).not.toMatch(/https?:\/\//i)
     expect(strippedXmlns).not.toContain('@import')
     // Distinct light vs dark backgrounds
-    expect(lightSvg).toContain('fill="#F8FAFC"')
-    expect(darkSvg).toContain('fill="#0F172A"')
+    expect(lightSvg).toContain('fill="#F5F6F8"')
+    expect(darkSvg).toContain('fill="#161618"')
   })
 
   it('handles empty graphs and non-finite coordinates without producing NaN viewBox values in SVG', () => {
@@ -351,5 +350,38 @@ describe('graph-export domain module', () => {
     expect(mmd).toContain('%% [^1]: [KB] DDIA 第3章 (books/ddia.pdf p.76)')
     expect(mmd).toContain('%% [^2]: [FILE] WAL 实现 (src/wal/writer.ts:42)')
     expect(mmd).toContain('%% [^3]: [URL] RocksDB Wiki (https://github.com/facebook/rocksdb/wiki)')
+  })
+
+  it('builds live canvas SVG with smooth routing, self-loops, hidden filtering, and Windows-safe .png filenames', () => {
+    expect(buildGraphExportFilename('API: <Flow>.png', 'png')).toBe('API-Flow.png')
+    expect(buildGraphExportFilename('CON', 'png')).toBe('CON-graph.png')
+
+    const rfNodes: AnyGraphNode[] = [
+      { id: 'f1', type: 'frame', position: { x: 0, y: 0 }, data: { label: 'Zone', color: 'sky', carry: false } },
+      { id: 'n1', type: 'graph', position: { x: 20, y: 40 }, data: { label: 'Start', description: 'Entry' } },
+      {
+        id: 'n2',
+        type: 'material',
+        position: { x: 340, y: 40 },
+        data: { label: 'Note', material: 'note', content: 'Memo text' },
+      },
+      { id: 'n-hidden', type: 'graph', position: { x: 900, y: 900 }, hidden: true, data: { label: 'HiddenCard' } },
+    ]
+    const rfEdges: GraphEdge[] = [
+      { id: 'e1', source: 'n1', target: 'n2', label: 'next', data: { kind: 'dependency' } },
+      { id: 'e-self', source: 'n1', target: 'n1', label: 'loop' },
+      { id: 'e-hidden', source: 'n1', target: 'n-hidden', hidden: true, label: 'HiddenEdge' },
+    ]
+    const smoothSvg = buildGraphSvgString(rfNodes, rfEdges, { title: 'Live Canvas', routingMode: 'smooth' })
+    expect(smoothSvg).toContain('<title>Live Canvas</title>')
+    expect(smoothSvg).toContain('Start')
+    expect(smoothSvg).toContain('Memo text')
+    expect(smoothSvg).toContain('stroke-dasharray="6 4"')
+    expect(smoothSvg).toContain('loop')
+    expect(smoothSvg).not.toContain('HiddenCard')
+    expect(smoothSvg).not.toContain('HiddenEdge')
+
+    const emptyCanvasSvg = buildGraphSvgString([], [])
+    expect(emptyCanvasSvg).toContain('viewBox="0 0 480 280"')
   })
 })

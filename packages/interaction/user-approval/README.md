@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Use this package to require an explicit decision before a sensitive tool action proceeds. The `ask` policy sends each request to the deployment's human or machine answerers; `never` rejects it without prompting. Missing or failed answerers return `unavailable`, so the action fails closed. Answerers can grant one shot (`allowed-once`), grant matching requests in memory for the current session (`allowed-session`), or reject with optional user `feedback` forwarded to the model. Every request and outcome is recorded in the requesting session's audit log. The model sees the resulting tool outcome, current policy, and any injected rejection feedback, but not the human permission UI or audit events.
+Require an explicit decision before sensitive tool actions proceed. Under `ask`, requests route to human or machine answerers; under `never`, requests reject without prompting. Missing or failing answerers return `unavailable`, failing closed. Answerers grant one call (`allowed-once`), cache matching requests in memory for the session (`allowed-session`), or reject with optional `feedback`. Every request and outcome enters the session audit log; the model sees only the tool outcome, effective policy, and rejection feedback, never the permission UI or audit events.
 
 ## Table of Contents
 

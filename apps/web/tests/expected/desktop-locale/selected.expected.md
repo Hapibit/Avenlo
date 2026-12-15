@@ -3,7 +3,6 @@
     - text: Settings
     - button "General"
     - button "Models"
-    - button "Built-in plugins"
     - button "Agent presets"
   - button "Open configuration file"
   - button "Close"

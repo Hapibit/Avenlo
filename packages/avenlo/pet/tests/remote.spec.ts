@@ -903,7 +903,7 @@ it('persists voiceEnabled and voiceHotkey in proactive settings and runs sendEph
     at: firstCuePayload?.at,
   })
 
-  // P0-5: cue reporting failures (sync throw or async rejection) must never break ephemeral chat replies
+  // Cue reporting failures (sync throw or async rejection) must never break ephemeral chat replies
   cueSpy.mockImplementationOnce(() => { throw new Error('sync cue failure') })
   const thirdReply = await owner.sendEphemeralChat({ text: '第三句测试', requestId: 'eph-3' }, signal)
   expect(thirdReply).toEqual({ ok: true, reply: '刚才不是才聊到这儿嘛，喝口水歇歇呀。' })
@@ -1587,9 +1587,7 @@ it('persists sanitized organizeRules across reload and enforces owner guard + ze
   // 1. Owner authorization & input bounds on previewOrganizeFiles
   await expect(guest.previewOrganizeFiles({ paths: [psdFile] }, signal)).rejects.toThrow(/owner|拥有者/)
   await expect(bare.previewOrganizeFiles({ paths: [psdFile] }, signal)).rejects.toThrow(/owner|拥有者/)
-  const malformedPathsRequest: { paths: readonly string[] } = {
-    paths: 'not-an-array' as unknown as readonly string[],
-  }
+  const malformedPathsRequest = JSON.parse('{"paths":"not-an-array"}') as { paths: readonly string[] }
   await expect(
     owner.previewOrganizeFiles(malformedPathsRequest, signal),
   ).rejects.toThrow(/array/)
@@ -1845,9 +1843,7 @@ it('enforces owner auth, zero-mutation empty reads, status/category filtering, a
   expect(await owner.listOrganizedEntries({ limit: Number.POSITIVE_INFINITY }, signal)).toHaveLength(200)
 
   // 8. Invalid status filter fails closed
-  const invalidStatusRequest: { status?: 'moved' | 'undone' | 'all' } = {
-    status: 'bogus' as unknown as 'moved' | 'undone' | 'all',
-  }
+  const invalidStatusRequest = JSON.parse('{"status":"bogus"}') as { status?: 'moved' | 'undone' | 'all' }
   await expect(owner.listOrganizedEntries(invalidStatusRequest, signal)).rejects.toThrow(/status/)
 
   // 9. Cold read-only query from a fresh PetFileOrganizer instance reads existing DB without mutating it

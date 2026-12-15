@@ -743,6 +743,7 @@ function reconstructPatchContent(
  * @param toolName - Invoked mutation tool name.
  * @param args - Raw tool arguments.
  * @param absPath - Resolved workspace-contained absolute target path.
+ * @param lexicalAbsPath - Optional lexical absolute path matching the raw target path prior to symlink resolution.
  * @returns Reconstructed `oldContent` and `newContent` when deterministic, otherwise `{ known: false }`.
  */
 export function reconstructCandidateContent(

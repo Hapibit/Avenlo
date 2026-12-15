@@ -32,8 +32,12 @@ export const READONLY_PTC_EXCLUDED_TOOLS: ReadonlySet<string> = new Set([
   'workflow',
   'web_fetch',
   'web_search',
-  'avenlo_observe_windows',
-  'avenlo_observe_screen',
+  'avenlo_observe_act',
+  'avenlo_browser_act',
+  'avenlo_observe_ptc',
+  'avenlo_observe_save_skill',
+  'avenlo_observe_replay_skill',
+  'avenlo_observe_l1',
   'avenlo_explain_widget',
   'avenlo_tools_search',
 ])
@@ -180,12 +184,31 @@ function peekSandboxPolicyService(ctx: Context): SandboxPolicyServiceLike | unde
   return candidate as SandboxPolicyServiceLike
 }
 
-function peekWorkingDirectoryService(ctx: Context): WorkingDirectoryServiceLike | undefined {
-  const candidate = getOptionalService(ctx, 'workingDirectory')
+interface DeferredReadonlyToolEntryLike {
+  readonly name: string
+  readonly definition: ToolDefinition
+  readonly schema: ReturnType<ToolRuntime['schemas']>[number]
+}
+
+interface ToolDeferralReadonlyLookup {
+  listReadonlyDeferredTools?(agent: Agent): readonly DeferredReadonlyToolEntryLike[]
+  invokeReadonlyDeferredTool?<T>(agent: Agent, toolName: string, runner: () => Promise<T>): Promise<T>
+}
+
+/** Read-only tool descriptor collected from active or deferred Agent tools for `avenlo_readonly_ptc`. */
+export interface CollectedReadonlyTool {
+  readonly name: string
+  readonly definition: ToolDefinition
+  readonly schema: ReturnType<ToolRuntime['schemas']>[number]
+  readonly deferred?: boolean
+}
+
+function peekToolDeferralReadonly(ctx: Context): ToolDeferralReadonlyLookup | undefined {
+  const candidate = getOptionalService(ctx, 'avenloToolDeferral')
   if (typeof candidate !== 'object' || candidate === null) return undefined
   const record = candidate as Record<string, unknown>
-  if (typeof record['ensure'] !== 'function') return undefined
-  return candidate as WorkingDirectoryServiceLike
+  if (typeof record['listReadonlyDeferredTools'] !== 'function') return undefined
+  return candidate
 }
 
 /**
@@ -236,8 +259,17 @@ export function truncateUtf8Bytes(text: string, maxBytes: number): Utf8Truncatio
   }
 }
 
+function peekWorkingDirectoryService(ctx: Context): WorkingDirectoryServiceLike | undefined {
+  const candidate = getOptionalService(ctx, 'workingDirectory')
+  if (typeof candidate !== 'object' || candidate === null) return undefined
+  const record = candidate as Record<string, unknown>
+  if (typeof record['ensure'] !== 'function') return undefined
+  return candidate as WorkingDirectoryServiceLike
+}
+
 /**
- * Collect the strict read-only tool allowlist visible to `agent`.
+ * Collect the strict read-only tool allowlist visible to `agent`, including approved
+ * deferred read-only tools registered on `ctx.avenloToolDeferral` (never exposing write tools).
  * Only tools with static `planAccess === 'read'` outside {@link READONLY_PTC_EXCLUDED_TOOLS} are admitted.
  * @param tools - Tool runtime registry.
  * @param agent - Calling agent scope, if any.
@@ -246,18 +278,33 @@ export function truncateUtf8Bytes(text: string, maxBytes: number): Utf8Truncatio
 export function collectReadonlyTools(
   tools: ToolRuntime,
   agent: Agent | undefined,
-): Array<{ readonly name: string; readonly definition: ToolDefinition; readonly schema: ReturnType<ToolRuntime['schemas']>[number] }> {
-  const admitted: Array<{
-    readonly name: string
-    readonly definition: ToolDefinition
-    readonly schema: ReturnType<ToolRuntime['schemas']>[number]
-  }> = []
+): CollectedReadonlyTool[] {
+  const admitted: CollectedReadonlyTool[] = []
+  const seenNames = new Set<string>()
   for (const schema of tools.schemas(agent)) {
     if (READONLY_PTC_EXCLUDED_TOOLS.has(schema.name)) continue
     const definition = tools.get(schema.name, agent)
     if (definition === undefined) continue
     if (definition.planAccess !== 'read') continue
+    seenNames.add(schema.name)
     admitted.push({ name: schema.name, definition, schema })
+  }
+  if (agent !== undefined) {
+    const deferral = peekToolDeferralReadonly(agent.ctx)
+    const deferredEntries = deferral?.listReadonlyDeferredTools?.(agent) ?? []
+    for (const entry of deferredEntries) {
+      if (seenNames.has(entry.name)) continue
+      if (READONLY_PTC_EXCLUDED_TOOLS.has(entry.name)) continue
+      if (entry.name.startsWith('mcp__')) continue
+      if (entry.definition.planAccess !== 'read') continue
+      seenNames.add(entry.name)
+      admitted.push({
+        name: entry.name,
+        definition: entry.definition,
+        schema: entry.schema,
+        deferred: true,
+      })
+    }
   }
   return admitted
 }
@@ -341,7 +388,10 @@ export function registerReadonlyPtcTool(
   options: ReadonlyPtcOptions = {},
 ): () => void {
   const maxCodeBytes = options.maxCodeBytes ?? MAX_READONLY_PTC_CODE_BYTES
-  const maxOutputBytes = options.maxOutputBytes ?? MAX_READONLY_PTC_OUTPUT_BYTES
+  const maxOutputBytes = Math.min(
+    options.maxOutputBytes ?? MAX_READONLY_PTC_OUTPUT_BYTES,
+    MAX_READONLY_PTC_OUTPUT_BYTES,
+  )
   const maxToolCalls = options.maxToolCalls ?? MAX_READONLY_PTC_TOOL_CALLS
   const timeoutMs = options.timeoutMs ?? READONLY_PTC_TIMEOUT_MS
 
@@ -431,6 +481,7 @@ export function registerReadonlyPtcTool(
       }
 
       const tools = agent.ctx.tools
+      const deferralLookup = peekToolDeferralReadonly(agent.ctx)
       const readonlyTools = collectReadonlyTools(tools, exec.agent)
       const availableTools = readonlyTools.map(entry => entry.name)
 
@@ -466,7 +517,12 @@ export function registerReadonlyPtcTool(
             parent: exec.token,
             signal: runController.signal,
           }
-          const subResult = await tools.execute(subInput)
+          const subResult = entry.deferred === true
+            && exec.agent !== undefined
+            && tools.get(toolName, exec.agent) === undefined
+            && typeof deferralLookup?.invokeReadonlyDeferredTool === 'function'
+            ? await deferralLookup.invokeReadonlyDeferredTool(exec.agent, toolName, () => tools.execute(subInput))
+            : await tools.execute(subInput)
           for (const deferred of subResult.additionalContexts ?? []) {
             exec.deferContext(deferred)
           }

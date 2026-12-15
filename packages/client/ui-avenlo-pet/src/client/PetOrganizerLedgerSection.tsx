@@ -1,6 +1,6 @@
 /** Visual desktop file organizer history ledger with status/search filtering and reveal/refile/undo actions. */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Button, Input } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Input, Menu, StateDot } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
 import type { PetOrganizedEntry } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { NS, PetKey } from './locales.ts'
@@ -55,17 +55,56 @@ function statusBadgeKey(status: PetOrganizedEntry['status']): PetKey {
   return 'organizerLedgerStatusMoved'
 }
 
-function statusBadgeClass(status: PetOrganizedEntry['status']): string | undefined {
-  if (status === 'undone') return css.organizerBadgeSkip
-  if (status === 'refiled') return css.organizerBadgeRefiled
-  return css.organizerBadgeMove
+function LedgerMenu({ fileName, disabled, canReveal, canRefile, canUndo, onSelect, t }: {
+  readonly fileName: string
+  readonly disabled: boolean
+  readonly canReveal: boolean
+  readonly canRefile: boolean
+  readonly canUndo: boolean
+  readonly onSelect: (action: EntryBusyKind) => void
+  readonly t: TranslateNS<typeof NS>
+}): React.JSX.Element {
+  const [open, setOpen] = useState(false)
+  useEffect(() => {
+    if (disabled) setOpen(false)
+  }, [disabled])
+  return (
+    <Menu
+      open={open && !disabled}
+      portal
+      autoFocus
+      align="end"
+      selection="fill"
+      onClose={() => { setOpen(false) }}
+      onSelect={(action) => {
+        setOpen(false)
+        if (action === 'reveal' || action === 'refile' || action === 'undo') onSelect(action)
+      }}
+      items={[
+        { id: 'reveal', label: t('organizerLedgerActionReveal'), disabled: !canReveal },
+        { id: 'refile', label: t('organizerLedgerActionRefile'), disabled: !canRefile },
+        { id: 'undo', label: t('organizerLedgerActionUndo'), disabled: !canUndo, danger: true },
+      ]}
+      anchor={(
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={disabled}
+          aria-label={t('organizerLedgerMoreLabel', { fileName })}
+          aria-expanded={open && !disabled}
+          aria-haspopup="menu"
+          onClick={() => { setOpen(value => !value) }}
+        >
+          {t('organizerLedgerMore')}
+        </Button>
+      )}
+    />
+  )
 }
 
-function formatCompactPath(rawPath: string): string {
-  const separator = rawPath.includes('\\') ? '\\' : '/'
-  const segments = rawPath.split(/[\\/]+/u).filter(part => part.length > 0)
-  if (segments.length <= 3 || rawPath.length <= 40) return rawPath
-  return `…${separator}${segments.slice(-2).join(separator)}`
+function destinationFolder(entry: PetOrganizedEntry): string {
+  const folders = entry.targetPath.split(/[\\/]/u).slice(0, -1)
+  return folders.at(-1) || entry.category
 }
 
 function formatLedgerTimestamp(timestamp: number): {
@@ -117,8 +156,8 @@ function extractErrorDetail(error: unknown): string | undefined {
 
 /**
  * Renders the visual desktop file organizer history ledger with status filter pills,
- * instant filename/category filtering, refresh, and per-entry Explorer reveal, inline category refiling,
- * and one-click undo restore actions.
+ * instant filename/category filtering, refresh, and a per-file menu for Explorer reveal, category changes,
+ * and a two-step undo confirmation.
  * @param props Active pet identity, warehouse folder, translator, and optional organizer ledger callbacks.
  * @returns Organizer history ledger panel.
  */
@@ -565,11 +604,26 @@ export function PetOrganizerLedgerSection({
                       data-ledger-status={entry.status}
                     >
                       <div className={css.organizerLedgerItemHead}>
-                        <span className={css.organizerLedgerFileName} title={entry.fileName}>
-                          {entry.fileName}
-                        </span>
-                        <span className={css.organizerBadgeCustom}>{entry.category}</span>
-                        <span className={statusBadgeClass(entry.status)}>
+                        <div className={css.organizerLedgerIdentity}>
+                          <span
+                            className={css.organizerLedgerFileName}
+                            role="group"
+                            title={entry.sourcePath}
+                            aria-label={t('organizerLedgerSourcePathAria', { path: entry.sourcePath })}
+                          >
+                            {entry.fileName}
+                          </span>
+                          <span
+                            className={css.organizerLedgerDestination}
+                            role="group"
+                            title={entry.targetPath}
+                            aria-label={t('organizerLedgerTargetPathAria', { path: entry.targetPath })}
+                          >
+                            {destinationFolder(entry)}
+                          </span>
+                        </div>
+                        <span className={css.organizerLedgerStatus}>
+                          <StateDot state={isActiveMoved ? 'done' : 'idle'} size={7} />
                           {t(statusBadgeKey(entry.status))}
                         </span>
                         {timestamp !== null && (
@@ -581,86 +635,50 @@ export function PetOrganizerLedgerSection({
                             {timestamp.short}
                           </time>
                         )}
-                      </div>
-
-                      <div className={css.organizerLedgerPaths}>
-                        <code
-                          className={css.organizerLedgerPathChip}
-                          title={entry.sourcePath}
-                          aria-label={t('organizerLedgerSourcePathAria', { path: entry.sourcePath })}
-                        >
-                          {formatCompactPath(entry.sourcePath)}
-                        </code>
-                        <span className={css.organizerLedgerPathArrow} aria-hidden="true">→</span>
-                        <code
-                          className={css.organizerLedgerPathChip}
-                          title={entry.targetPath}
-                          aria-label={t('organizerLedgerTargetPathAria', { path: entry.targetPath })}
-                        >
-                          {formatCompactPath(entry.targetPath)}
-                        </code>
-                      </div>
-
-                      {isActiveMoved && (
-                        <div className={css.organizerLedgerActions}>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={!ready || isRowBusy || openOrganizedEntry === undefined}
-                            title={openOrganizedEntry === undefined ? t('disabledHintDesktopOnly') : undefined}
-                            onClick={() => { void handleReveal(entry) }}
-                          >
-                            {t('organizerLedgerActionReveal')}
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={!ready || isRowBusy || refileOrganizedEntry === undefined}
-                            title={refileOrganizedEntry === undefined ? t('disabledHintDesktopOnly') : undefined}
-                            aria-expanded={isPickerOpen}
-                            onClick={() => { handleToggleRefile(entry) }}
-                          >
-                            {t('organizerLedgerActionRefile')}
-                          </Button>
-                          {confirmingUndoEntryId === entry.entryId ? (
-                            <>
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                className={css.dangerButton}
-                                data-danger-confirm=""
-                                disabled={!ready || isRowBusy || undoOrganizedEntry === undefined}
-                                title={undoOrganizedEntry === undefined ? t('disabledHintDesktopOnly') : undefined}
-                                onClick={() => { void handleUndo(entry) }}
-                              >
-                                {t('organizerLedgerActionUndoConfirm')}
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                disabled={isRowBusy}
-                                onClick={() => { setConfirmingUndoEntryId(null) }}
-                              >
-                                {t('cancel')}
-                              </Button>
-                            </>
-                          ) : (
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              disabled={!ready || isRowBusy || undoOrganizedEntry === undefined}
-                              title={undoOrganizedEntry === undefined ? t('disabledHintDesktopOnly') : undefined}
-                              onClick={() => {
+                        {isActiveMoved && (
+                          <LedgerMenu
+                            t={t}
+                            fileName={entry.fileName}
+                            disabled={!ready || isRowBusy}
+                            canReveal={openOrganizedEntry !== undefined}
+                            canRefile={refileOrganizedEntry !== undefined}
+                            canUndo={undoOrganizedEntry !== undefined}
+                            onSelect={(action) => {
+                              if (action === 'reveal') {
+                                void handleReveal(entry)
+                              } else if (action === 'refile') {
+                                handleToggleRefile(entry)
+                              } else {
+                                setRefilingEntryId(null)
+                                setRefileCategory('')
                                 setConfirmingUndoEntryId(entry.entryId)
-                                if (refilingEntryId === entry.entryId) {
-                                  setRefilingEntryId(null)
-                                  setRefileCategory('')
-                                }
-                              }}
-                            >
-                              {t('organizerLedgerActionUndo')}
-                            </Button>
-                          )}
+                              }
+                            }}
+                          />
+                        )}
+                      </div>
+
+                      {isActiveMoved && confirmingUndoEntryId === entry.entryId && (
+                        <div className={css.organizerLedgerActions} role="group" aria-label={t('organizerLedgerActionUndo')}>
+                          <span className={css.hint}>{t('organizerLedgerSourcePathAria', { path: entry.sourcePath })}</span>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className={css.dangerButton}
+                            data-danger-confirm=""
+                            disabled={!ready || isRowBusy || undoOrganizedEntry === undefined}
+                            onClick={() => { void handleUndo(entry) }}
+                          >
+                            {t('organizerLedgerActionUndoConfirm')}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={isRowBusy}
+                            onClick={() => { setConfirmingUndoEntryId(null) }}
+                          >
+                            {t('cancel')}
+                          </Button>
                         </div>
                       )}
 

@@ -62,14 +62,19 @@ const HAN_SYNONYMS: Readonly<Record<string, readonly string[]>> = {
   积分: ['微积分'],
 }
 
+const FULLWIDTH_OR_COMPAT_RE = /[\uFF00-\uFFEF\u3000\u00A0\u2000-\u206F]/u
+const HAS_MATH_OR_CODE_SYM_RE = /[α-ωΑ-Ω∫∑∏√∞≤≥≠≈]|=>|->|::/u
+
 function tokenizeWeighted(rawText: string, isQuery: boolean): WeightedToken[] {
-  const text = rawText.normalize('NFKC')
+  const text = FULLWIDTH_OR_COMPAT_RE.test(rawText) ? rawText.normalize('NFKC') : rawText
   const tokens: WeightedToken[] = []
-  const normalized = text
-    .replace(/c\+\+/giu, ' cpp cplusplus ')
-    .replace(/c#/giu, ' csharp ')
-    .replace(/f#/giu, ' fsharp ')
-    .replace(/\.net\b/giu, ' dotnet ')
+  const normalized = (text.includes('+') || text.includes('#') || text.includes('.'))
+    ? text
+      .replace(/c\+\+/giu, ' cpp cplusplus ')
+      .replace(/c#/giu, ' csharp ')
+      .replace(/f#/giu, ' fsharp ')
+      .replace(/\.net\b/giu, ' dotnet ')
+    : text
 
   for (const rawRun of normalized.match(/[A-Za-z0-9_.+-]+/gu) ?? []) {
     const cleaned = rawRun.replace(/^[.+-]+|[.+-]+$/gu, '')
@@ -100,8 +105,10 @@ function tokenizeWeighted(rawText: string, isQuery: boolean): WeightedToken[] {
   }
 
   // 保留数学希腊字母与关键运算/代码符号，支持高数/算法/C++/Rust 精确检索。
-  for (const sym of text.match(/[α-ωΑ-Ω∫∑∏√∞≤≥≠≈]|=>|->|::/gu) ?? []) {
-    tokens.push({ term: `sym:${sym}`, weight: 0.9 })
+  if (HAS_MATH_OR_CODE_SYM_RE.test(text)) {
+    for (const sym of text.match(/[α-ωΑ-Ω∫∑∏√∞≤≥≠≈]|=>|->|::/gu) ?? []) {
+      tokens.push({ term: `sym:${sym}`, weight: 0.9 })
+    }
   }
 
   for (const run of text.match(/\p{Script_Extensions=Han}+/gu) ?? []) {
@@ -151,6 +158,8 @@ const B = 0.75 // Mneme length normalization
 
 /**
  * 按调用方提供的当前快照建立带原始得分的加权 BM25 检索器（供 MemGAS 得分比/熵门控与 2-hop PPR 融合使用）。
+ * @param documents - 参与倒排索引构建的加权文档集合。
+ * @returns 接收查询字符串并返回按综合得分降序排列结果的检索函数。
  */
 export function createBM25ScoredIndex<T extends { content: string; boost?: number; tokens?: readonly WeightedToken[] }>(
   documents: readonly T[],

@@ -14,12 +14,17 @@ export interface DesktopClearCodeCachesOptions {
   readonly urls?: string[]
 }
 
+/** Reason for requesting Host worker hibernation (`avenloObservation/hibernate`). */
+export type DesktopHibernateReason = 'hidden-or-minimized' | 'idle' | 'lock-screen' | 'suspend'
+
 /** Minimal typed Electron window/session hooks required by {@link DesktopMemoryHygieneController}. */
 export interface DesktopMemoryHygieneHooks {
   /** Enable or disable Chromium background throttling on the primary `webContents`. */
   readonly setBackgroundThrottling: (allowed: boolean) => void
   /** Best-effort non-destructive V8 code-cache trim on the renderer session. */
   readonly clearCodeCaches: (options: DesktopClearCodeCachesOptions) => Promise<void> | void
+  /** Optional best-effort Host worker hibernation signal (e.g. `avenloObservation/hibernate`). */
+  readonly hibernateHost?: (reason: DesktopHibernateReason) => Promise<void> | void
   /** Whether the window is currently visible. */
   readonly isVisible: () => boolean
   /** Whether the window is currently minimized. */
@@ -45,6 +50,7 @@ export class DesktopMemoryHygieneController {
   private readonly idleTrimDelayMs: number
   private timer: ReturnType<typeof setTimeout> | undefined
   private trimmedInCurrentCycle = false
+  private hibernatedInCurrentCycle = false
   private disposed = false
 
   /**
@@ -89,6 +95,10 @@ export class DesktopMemoryHygieneController {
       return
     }
     this.safeSetBackgroundThrottling(true)
+    if (!this.hibernatedInCurrentCycle) {
+      this.hibernatedInCurrentCycle = true
+      this.safeHibernateHost('hidden-or-minimized')
+    }
     if (this.trimmedInCurrentCycle || this.timer !== undefined) return
 
     const scheduled = setTimeout(() => {
@@ -101,12 +111,24 @@ export class DesktopMemoryHygieneController {
   }
 
   /**
+   * Handle OS screen lock or system suspend: immediately enforce background throttling
+   * and notify the Host to hibernate idle observation/OCR workers.
+   */
+  onSystemPowerPause(reason: 'lock-screen' | 'suspend'): void {
+    if (this.disposed || this.safeIsDestroyed()) return
+    this.safeSetBackgroundThrottling(true)
+    this.hibernatedInCurrentCycle = true
+    this.safeHibernateHost(reason)
+  }
+
+  /**
    * Handle the window becoming restored or shown: cancel any pending trim timer
    * immediately and reset the per-hide-cycle trim latch for active foreground scheduling.
    */
   onRestoredOrShown(): void {
     this.clearTimer()
     this.trimmedInCurrentCycle = false
+    this.hibernatedInCurrentCycle = false
   }
 
   /** Permanently cancel any armed trim timer and turn subsequent callbacks into no-ops. */
@@ -145,10 +167,23 @@ export class DesktopMemoryHygieneController {
     }
   }
 
+  private safeHibernateHost(reason: DesktopHibernateReason): void {
+    if (this.hooks.hibernateHost === undefined) return
+    try {
+      const pending = this.hooks.hibernateHost(reason)
+      if (pending !== undefined) {
+        void Promise.resolve(pending).catch(() => undefined)
+      }
+    } catch {
+      // Host hibernation is best-effort and must never surface fatal errors.
+    }
+  }
+
   private runIdleTrim(): void {
     if (this.disposed || this.trimmedInCurrentCycle || this.safeIsDestroyed()) return
     if (!this.isBackgrounded()) return
     this.trimmedInCurrentCycle = true
+    this.safeHibernateHost('idle')
     try {
       const pending = this.hooks.clearCodeCaches({})
       if (pending !== undefined) {

@@ -2,6 +2,7 @@ import type { ProductEventMap, ProductEvent } from '@deepseek-ai/dsh-client-prod
 import { WINDOWS_TITLEBAR_HEIGHT } from './windows-layout.ts'
 /** Electron shell: desktop project ownership, custom protocol, windows, and lifecycle. */
 
+import { randomUUID } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -60,8 +61,14 @@ import { DesktopQuitConfirmation } from './quit-confirmation.ts'
 import { createDesktopLoginItemController } from './login-item.ts'
 import { DesktopTray } from './tray.ts'
 import { installDesktopPet } from './pet-desktop.ts'
+import {
+  createGhostSpotlight,
+  createObservationCoDriveBridge,
+  type ObservationCoDriveBridge,
+} from './ghost-spotlight.ts'
+import { createWmInputLease } from './wm-input-lease.ts'
 import { createStartupTimer, runConcurrentStartupChecks } from './startup-bootstrap.ts'
-import { DesktopMemoryHygieneController } from './memory-hygiene.ts'
+import { DesktopMemoryHygieneController, type DesktopHibernateReason } from './memory-hygiene.ts'
 
 let pendingPrimaryFocus = false
 let focusPrimaryWindow = (): void => { pendingPrimaryFocus = true }
@@ -419,9 +426,47 @@ async function main(): Promise<void> {
   const applicationUrl = `${SCHEME}://app/`
   let hostUrl: string | undefined
   let hostCookie: string | undefined
+  let hibernateAcceptsReason = true
+  const hibernateObservationWorkers = async (reason: DesktopHibernateReason): Promise<void> => {
+    const activeUrl = hostUrl
+    const activeCookie = hostCookie
+    if (quitting || shuttingDown || backend.host === undefined || activeUrl === undefined || activeCookie === undefined) {
+      return
+    }
+    const endpoint = new URL('/api/avenloObservation/hibernate', new URL(activeUrl).origin).href
+    const sendRpc = async (args: Record<string, unknown>): Promise<Response> => net.fetch(endpoint, {
+      method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(3_000),
+      headers: {
+        'content-type': 'application/json',
+        cookie: activeCookie,
+      },
+      body: JSON.stringify({
+        type: 'client-request',
+        rpcId: randomUUID(),
+        method: 'avenloObservation/hibernate',
+        payload: { args },
+      }),
+    })
+    try {
+      const firstArgs = hibernateAcceptsReason ? { reason } : {}
+      const response = await sendRpc(firstArgs)
+      if (!response.ok && hibernateAcceptsReason) {
+        const bodyText = await response.text().catch(() => '')
+        if (bodyText.includes('gateway/arguments-invalid')) {
+          hibernateAcceptsReason = false
+          await sendRpc({})
+        }
+      }
+    } catch {
+      // Guarded best-effort RPC: older Hosts may not expose avenloObservation/hibernate.
+    }
+  }
   const browserGuests = new DesktopBrowserGuests(() => hostUrl)
   let injections: readonly unknown[] = []
   let welcomeBackend: DesktopWelcomeBackend | undefined
+  const coDriveBridgeRef: { current: ObservationCoDriveBridge | undefined } = { current: undefined }
   let pendingLocalePreference: Promise<string | null> | undefined
   let reportedStartupTiming = false
   let reportedLaunch = false
@@ -490,9 +535,13 @@ async function main(): Promise<void> {
         welcomeBackend = checks.welcome
         analyticsEnabled = checks.analyticsEnabled
         pendingLocalePreference = checks.localePreferencePromise
+        if (process.env.VITEST === undefined || process.env.DSH_TEST_ENABLE_CODRIVE_BRIDGE === '1') {
+          coDriveBridgeRef.current?.connect(ready.url, checks.hostCookie)
+        }
         if (!reportedLaunch) { reportedLaunch = true; void track('desktop_app_launch', {}) }
       },
       stop: async () => {
+        coDriveBridgeRef.current?.disconnect()
         checksAbort.abort()
         pendingLocalePreference = undefined
         analyticsEnabled = false
@@ -649,8 +698,8 @@ async function main(): Promise<void> {
     // A confirmation on a hidden window would go unseen, so it waits for the next show; the mandatory
     // flow keeps its own taskbar and Dock attention instead.
     if (!isMandatory()) await windowShown()
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- A quit can begin while the show is awaited.
-    if (quitting) return state
+    // A quit can begin while the show is awaited.
+    if (isQuitting()) return state
     return updates.install(version)
   }
   const windowShown = (): Promise<void> => new Promise((resolve) => {
@@ -703,6 +752,12 @@ async function main(): Promise<void> {
       }
     }
   }
+  const spotlight = createGhostSpotlight()
+  const wmInputLease = createWmInputLease({
+    onInterrupt: (event) => {
+      coDriveBridgeRef.current?.handleWmInputInterrupt(event)
+    },
+  })
   const pet = installDesktopPet({
     primary: () => mainWindow,
     preloadPath: fileURLToPath(new URL('./preload-pet.cjs', import.meta.url)),
@@ -711,9 +766,19 @@ async function main(): Promise<void> {
     maxTotalAssetBytes: 128 * 1024 * 1024,
     onSetVoiceHotkey: applyVoiceHotkey,
     onVisibilityChange: () => { tray?.relabel() },
+    onR2Decision: (decision) => {
+      void coDriveBridgeRef.current?.handleR2Decision(decision)
+    },
   })
-  dismissPetForRecovery = () => { unregisterVoiceHotkey(); pet.dispose() }
-  app.on('will-quit', () => { unregisterVoiceHotkey(); pet.dispose() })
+  const coDriveBridge = createObservationCoDriveBridge({
+    spotlight,
+    wmInputLease,
+    pet,
+    fetchFn: (input, init) => net.fetch(input, init),
+  })
+  coDriveBridgeRef.current = coDriveBridge
+  dismissPetForRecovery = () => { unregisterVoiceHotkey(); coDriveBridge.dispose(); pet.dispose() }
+  app.on('will-quit', () => { unregisterVoiceHotkey(); coDriveBridge.dispose(); pet.dispose() })
   app.on('before-quit', () => { unregisterVoiceHotkey() })
 
   protocol.handle(SCHEME, (request) => {
@@ -993,11 +1058,31 @@ async function main(): Promise<void> {
     void updateSchedule.check().catch((error: unknown) => { console.error(error) })
   }
   powerMonitor.on('resume', automaticCheck)
+  const onLockScreen = (): void => {
+    if (quitting || shuttingDown) return
+    if (mainWindowMemoryHygiene !== undefined) {
+      mainWindowMemoryHygiene.onSystemPowerPause('lock-screen')
+    } else {
+      void hibernateObservationWorkers('lock-screen')
+    }
+  }
+  const onSuspend = (): void => {
+    if (quitting || shuttingDown) return
+    if (mainWindowMemoryHygiene !== undefined) {
+      mainWindowMemoryHygiene.onSystemPowerPause('suspend')
+    } else {
+      void hibernateObservationWorkers('suspend')
+    }
+  }
+  powerMonitor.on('lock-screen', onLockScreen)
+  powerMonitor.on('suspend', onSuspend)
   app.on('will-quit', () => {
     mainWindowMemoryHygiene?.dispose()
     mainWindowMemoryHygiene = undefined
     updateSchedule.dispose()
     powerMonitor.off('resume', automaticCheck)
+    powerMonitor.off('lock-screen', onLockScreen)
+    powerMonitor.off('suspend', onSuspend)
     updates.dispose()
   })
 
@@ -1165,6 +1250,7 @@ async function main(): Promise<void> {
           await contents.session.clearCodeCaches(options)
         }
       },
+      hibernateHost: reason => hibernateObservationWorkers(reason),
       isVisible: () => {
         const target: Partial<Pick<BrowserWindow, 'isVisible'>> = window
         return !window.isDestroyed() && (typeof target.isVisible === 'function' ? target.isVisible() : true)
@@ -1225,6 +1311,16 @@ async function main(): Promise<void> {
     })
     return window
   }
+  const openedDevTools = new WeakSet<object>()
+  const openDevToolsOnce = (window: BrowserWindow): void => {
+    if (openedDevTools.has(window.webContents)) return
+    if (typeof window.webContents.isDevToolsOpened === 'function' && window.webContents.isDevToolsOpened()) {
+      openedDevTools.add(window.webContents)
+      return
+    }
+    openedDevTools.add(window.webContents)
+    window.webContents.openDevTools({ mode: 'detach' })
+  }
   const enterWorkspace = async ({ activate = true }: { activate?: boolean } = {}): Promise<void> => {
     if (quitting) return
     const window = mainWindow ?? createMainWindow()
@@ -1240,7 +1336,7 @@ async function main(): Promise<void> {
       window.focus()
     }
     if (activate && development && process.env.DSH_DESKTOP_OPEN_DEVTOOLS !== '0') {
-      window.webContents.openDevTools({ mode: 'detach' })
+      openDevToolsOnce(window)
     }
   }
   const openInitialWindow = async (): Promise<void> => {
@@ -1302,6 +1398,7 @@ async function main(): Promise<void> {
     mainWindowMemoryHygiene = undefined
     if (mainWindow !== undefined && !mainWindow.isDestroyed()) mainWindow.hide()
     unregisterVoiceHotkey()
+    coDriveBridge.dispose()
     pet.dispose()
     updateSchedule.dispose()
     updateDialog.dispose()
@@ -1319,6 +1416,7 @@ async function main(): Promise<void> {
       mainWindowMemoryHygiene = undefined
       updateJournal?.action('quit-requested')
       unregisterVoiceHotkey()
+      coDriveBridge.dispose()
       pet.dispose()
       tray?.dispose()
       updateDialog.dispose()
@@ -1387,7 +1485,7 @@ async function main(): Promise<void> {
   if (isQuitting()) return
   const window = currentMainWindow()
   if (window !== undefined && development && process.env.DSH_DESKTOP_OPEN_DEVTOOLS !== '0') {
-    window.webContents.openDevTools({ mode: 'detach' })
+    openDevToolsOnce(window)
   }
   publishUpdate(updateState)
 }

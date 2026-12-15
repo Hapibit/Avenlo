@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import Loader from '@deepseek-ai/cordis-plugin-loader'
+import Loader, { type ModuleJob, type ModuleLoaderV2 } from '@deepseek-ai/cordis-plugin-loader'
 import Include from '@deepseek-ai/cordis-plugin-include'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import CommandRuntime from '@deepseek-ai/dsh-commands'
@@ -79,6 +79,52 @@ afterEach(async () => {
   root = undefined
 })
 
+function createStubLoadCache(): ModuleLoaderV2['loadCache'] {
+  const store = new Map<string, Record<string, ModuleJob>>()
+  const cache: ModuleLoaderV2['loadCache'] = {
+    get size() { return store.size },
+    clear: () => { store.clear() },
+    delete: key => store.delete(key),
+    forEach: (callbackfn, thisArg) => { store.forEach(callbackfn, thisArg) },
+    entries: () => store.entries(),
+    keys: () => store.keys(),
+    values: () => store.values(),
+    [Symbol.iterator]: () => store[Symbol.iterator](),
+    [Symbol.toStringTag]: 'Map',
+    get(url: string, type = 'default'): ModuleJob | undefined {
+      return store.get(url)?.[type]
+    },
+    set(url: string, type = 'default', job?: ModuleJob) {
+      let bucket = store.get(url)
+      if (bucket === undefined) {
+        bucket = {}
+        store.set(url, bucket)
+      }
+      if (job !== undefined) bucket[type] = job
+      return cache
+    },
+    has(url: string, type = 'default'): boolean {
+      return store.get(url)?.[type] !== undefined
+    },
+  }
+  return cache
+}
+
+function createStubModuleLoader(modules: ReadonlyMap<string, unknown>): ModuleLoaderV2 {
+  return {
+    version: 'v2',
+    loadCache: createStubLoadCache(),
+    async import(specifier: string) {
+      if (!modules.has(specifier)) throw new Error(`unexpected Loader import: ${specifier}`)
+      return modules.get(specifier)
+    },
+    register() {},
+    getOrCreateModuleJob: () => Promise.reject(new Error('unexpected getOrCreateModuleJob in stub')),
+    resolveSync: () => { throw new Error('unexpected resolveSync in stub') },
+    load: () => Promise.reject(new Error('unexpected load in stub')),
+  }
+}
+
 describe('command-compact real Loader composition', () => {
   it('discovers and executes /compact through the assembled command plane', async () => {
     root = await mkdtemp(join(tmpdir(), 'dsh-command-compact-loader-'))
@@ -99,13 +145,7 @@ describe('command-compact real Loader composition', () => {
       ['@test/compact-backend', LoaderCompactionEngine],
       ['@deepseek-ai/dsh-command-compact', commandCompact],
     ])
-    context.loader.internal = {
-      version: 'v2',
-      async import(specifier: string) {
-        if (!modules.has(specifier)) throw new Error(`unexpected Loader import: ${specifier}`)
-        return modules.get(specifier)
-      },
-    } as unknown as NonNullable<typeof context.loader.internal>
+    context.loader.internal = createStubModuleLoader(modules)
     await context.loader.create({
       name: 'cordis:include',
       config: { path: pathToFileURL(configPath).href },
@@ -113,12 +153,32 @@ describe('command-compact real Loader composition', () => {
     await context.loader.await()
 
     const session = Session.create(SessionId('loader-command-compact'))
-    const agent = {
-      session,
-      status: 'idle',
+    const inbox: Agent['inbox'] = {
+      nextTurn: [],
+      nextStep: [],
+      clear() {},
+      append() {},
+      prepend() {},
+      replace: () => false,
+      remove: () => false,
+      splice: () => [],
+    }
+    const agent: Agent = {
+      id: session.id,
       options: {},
-      reserveTurnAdmission: () => () => undefined,
-    } as unknown as Agent
+      session,
+      inbox,
+      status: 'idle',
+      ctx: context,
+      cancel() {},
+      whenIdle: () => Promise.resolve(),
+      runMaintenance: task => task(new AbortController().signal),
+      send() {},
+      followup() {},
+      steer() {},
+      inject() {},
+      tryGenerateEphemeral: async () => ({ kind: 'unavailable' }),
+    }
     expect(context.commands.list(agent)).toContainEqual({
       definitionId: '@deepseek-ai/dsh-command-compact',
       name: 'compact',

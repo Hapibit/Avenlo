@@ -120,7 +120,11 @@ function isLiveRegistry(value: unknown): value is LiveRegistryLike {
     && typeof value.reconnect === 'function'
 }
 
-/** Redact embedded credentials and sensitive query parameters from a URL. */
+/**
+ * Redact embedded credentials and sensitive query parameters from a URL.
+ * @param rawUrl - Raw MCP server URL string.
+ * @returns Redacted URL safe for client inspection.
+ */
 export function redactMcpUrl(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl)
@@ -137,7 +141,11 @@ export function redactMcpUrl(rawUrl: string): string {
   }
 }
 
-/** Sanitize diagnostic errors to prevent secret leakage into client payloads. */
+/**
+ * Sanitize diagnostic errors to prevent secret leakage into client payloads.
+ * @param error - Caught error value or diagnostic text.
+ * @returns Bounded single-line diagnostic string with secrets redacted.
+ */
 export function sanitizeDiagnosticError(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error)
   const compact = raw.replace(/\s+/gu, ' ').trim()
@@ -228,6 +236,8 @@ function entryIdFor(serverName: string): string {
  * Serialize managed MCP server entries as a valid YAML 1.2 block sequence snippet
  * wrapped in comment markers. Every string value is JSON-quoted so special YAML
  * characters can never break `cordis.patch.yml` parsing.
+ * @param servers - Managed server records to serialize.
+ * @returns Managed YAML block string, or an empty string when `servers` is empty.
  */
 export function renderManagedMcpYaml(servers: readonly PersistedMcpServer[]): string {
   if (servers.length === 0) return ''
@@ -281,6 +291,8 @@ function parseJsonScalar(raw: string): unknown {
 /**
  * Parse the managed MCP server block from `cordis.patch.yml` text.
  * Leaves all user-authored YAML outside the block untouched.
+ * @param content - Full `cordis.patch.yml` file text.
+ * @returns Parsed managed server entries.
  */
 export function parseManagedMcpYaml(content: string): PersistedMcpServer[] {
   const start = content.indexOf(BLOCK_START)
@@ -398,6 +410,9 @@ export function parseManagedMcpYaml(content: string): PersistedMcpServer[] {
 /**
  * Splice the managed MCP YAML block into an existing `cordis.patch.yml` string
  * without corrupting user comments, `!!js` expressions, or empty `[]` files.
+ * @param existing - Existing `cordis.patch.yml` text.
+ * @param servers - Managed server entries to persist.
+ * @returns Updated `cordis.patch.yml` text ending with a newline.
  */
 export function spliceManagedMcpYaml(existing: string, servers: readonly PersistedMcpServer[]): string {
   const block = renderManagedMcpYaml(servers)
@@ -591,6 +606,8 @@ export interface ExternalMcpPatchOverride {
  * Parse unmanaged `@deepseek-ai/dsh-mcp-client` entries and patch overrides
  * authored anywhere outside the managed marker block in `cordis.patch.yml`
  * (for example, written by AI tools or via "Open config file").
+ * @param content - Full `cordis.patch.yml` file text.
+ * @returns Parsed unmanaged server entries and external patch overrides.
  */
 export function parseExternalMcpYaml(content: string): {
   readonly entries: PersistedMcpServer[]
@@ -997,7 +1014,10 @@ export class McpServerHostController {
     return run
   }
 
-  /** List all configured and live MCP servers with secret-free metadata. */
+  /**
+   * List all configured and live MCP servers with secret-free metadata.
+   * @returns Writability state, target patch path, and redacted server snapshots.
+   */
   async listServers(): Promise<McpServerListResult> {
     const patchPath = this.patchPath()
     const homePatchPath = this.homePatchPath(patchPath)
@@ -1068,7 +1088,11 @@ export class McpServerHostController {
     }
   }
 
-  /** Validate and persist a new managed MCP server into `cordis.patch.yml`. */
+  /**
+   * Validate and persist a new managed MCP server into `cordis.patch.yml`.
+   * @param input - New server configuration payload.
+   * @returns Mutation outcome with redacted server view on success.
+   */
   async addServer(input: McpServerCreateInput): Promise<McpServerMutationResult> {
     const validated = validateCreateInput(input)
     if (!validated.ok) return validated
@@ -1094,7 +1118,12 @@ export class McpServerHostController {
     })
   }
 
-  /** Enable or disable a managed MCP server in `cordis.patch.yml`. */
+  /**
+   * Enable or disable a managed MCP server in `cordis.patch.yml`.
+   * @param serverName - Unique server namespace.
+   * @param enabled - Desired active state.
+   * @returns Mutation outcome with updated redacted server snapshot on success.
+   */
   async setServerEnabled(serverName: string, enabled: boolean): Promise<McpServerMutationResult> {
     const patchPath = this.patchPath()
     if (patchPath === null) {
@@ -1132,7 +1161,11 @@ export class McpServerHostController {
     })
   }
 
-  /** Delete a managed MCP server from `cordis.patch.yml`. */
+  /**
+   * Delete a managed MCP server from `cordis.patch.yml`.
+   * @param serverName - Unique server namespace.
+   * @returns Mutation outcome indicating whether removal succeeded.
+   */
   async removeServer(serverName: string): Promise<McpServerMutationResult> {
     const patchPath = this.patchPath()
     if (patchPath === null) {
@@ -1156,6 +1189,8 @@ export class McpServerHostController {
    * Run a one-click reconnect and tool-list refresh for one MCP server.
    * Delegates to the live `mcp-client` handle when mounted; reconciles HMR first
    * if the server was freshly added by AI or manual config editing.
+   * @param serverName - Unique server namespace.
+   * @returns Measured latency, resulting status, discovered tools, and sanitized error.
    */
   async reconnectServer(serverName: string): Promise<McpServerDiagnosticResult> {
     const list = await this.listServers()

@@ -613,6 +613,40 @@ export function LiveSettingsConnectionSection(props: LiveSettingsConnectionSecti
   const keyBadgeText = isOpenAi ? openaiKeyBadgeText : aliyunKeyBadgeText
   const keyBadgePositive = isOpenAi ? (props.openaiHasKey || openaiLocalNoKey) : props.hasKey
 
+  const advancedFields = (
+    <div className={css.formGrid}>
+      <div className={css.field}>
+        <span id="live-connection-region-label" className={css.fieldLabel}>
+          {props.t('settings.connection.region')}
+        </span>
+        <VoiceSelectMenu
+          id="live-connection-region"
+          labelId="live-connection-region-label"
+          label={props.t('settings.connection.region')}
+          value={props.region}
+          options={regionOptions}
+          disabled={locked}
+          onChange={props.onRegionChange}
+        />
+      </div>
+      <div className={css.field}>
+        <label htmlFor="live-connection-url" className={css.fieldLabel}>
+          {props.t('settings.tts.apiUrl')}
+        </label>
+        <Input
+          id="live-connection-url"
+          aria-label={props.t('settings.tts.apiUrl')}
+          type="url"
+          spellCheck={false}
+          disabled={locked}
+          value={props.baseUrl}
+          onChange={(event) => { props.onBaseUrlChange(event.target.value) }}
+        />
+        <p className={css.fieldHint}>{props.t('settings.tts.apiUrlHint')}</p>
+      </div>
+    </div>
+  )
+
   return (
     <section className={css.section} data-voice-card="connection" aria-busy={props.loading === true ? 'true' : undefined}>
       <div className={css.sectionHead}>
@@ -807,20 +841,6 @@ export function LiveSettingsConnectionSection(props: LiveSettingsConnectionSecti
             <>
               <div className={css.formGrid}>
                 <div className={css.field}>
-                  <span id="live-connection-region-label" className={css.fieldLabel}>
-                    {props.t('settings.connection.region')}
-                  </span>
-                  <VoiceSelectMenu
-                    id="live-connection-region"
-                    labelId="live-connection-region-label"
-                    label={props.t('settings.connection.region')}
-                    value={props.region}
-                    options={regionOptions}
-                    disabled={locked}
-                    onChange={props.onRegionChange}
-                  />
-                </div>
-                <div className={css.field}>
                   <label htmlFor="live-connection-workspace" className={css.fieldLabel}>
                     {props.t('settings.connection.workspace')}
                   </label>
@@ -834,24 +854,6 @@ export function LiveSettingsConnectionSection(props: LiveSettingsConnectionSecti
                     onChange={(event) => { props.onWorkspaceIdChange(event.target.value) }}
                   />
                 </div>
-              </div>
-
-              <div className={css.formGrid}>
-                <div className={css.field}>
-                  <label htmlFor="live-connection-url" className={css.fieldLabel}>
-                    {props.t('settings.tts.apiUrl')}
-                  </label>
-                  <Input
-                    id="live-connection-url"
-                    aria-label={props.t('settings.tts.apiUrl')}
-                    type="url"
-                    spellCheck={false}
-                    disabled={locked}
-                    value={props.baseUrl}
-                    onChange={(event) => { props.onBaseUrlChange(event.target.value) }}
-                  />
-                  <p className={css.fieldHint}>{props.t('settings.tts.apiUrlHint')}</p>
-                </div>
                 <div className={css.field}>
                   <label htmlFor="live-connection-key" className={css.fieldLabel}>
                     {props.t('settings.provider.apiKey')}
@@ -861,7 +863,7 @@ export function LiveSettingsConnectionSection(props: LiveSettingsConnectionSecti
                     id="live-connection-key"
                     aria-label={props.t('settings.provider.apiKey')}
                     autoComplete="new-password"
-                    placeholder={props.t('settings.connection.placeholder')}
+                    placeholder={props.t(props.hasKey ? 'settings.connection.placeholder' : 'settings.connection.placeholderEmpty')}
                     type="password"
                     disabled={locked}
                     value={props.apiKey}
@@ -869,6 +871,12 @@ export function LiveSettingsConnectionSection(props: LiveSettingsConnectionSecti
                   />
                 </div>
               </div>
+              {props.hasKey ? advancedFields : (
+                <details className={css.studioDrawer}>
+                  <summary>{props.t('settings.provider.advanced')}</summary>
+                  {advancedFields}
+                </details>
+              )}
             </>
           )}
 

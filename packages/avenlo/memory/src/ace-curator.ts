@@ -18,7 +18,7 @@ import { refuseSecrets } from './evolution.ts'
 import type { MemoryBeliefState, MemoryRecord, ProceduralSkillSpec } from './types.ts'
 
 /** Maximum UTF-8 bytes allowed for an ACE-curated merged memory string. */
-export const MAX_ACE_MERGED_BYTES = 4096
+const MAX_ACE_MERGED_BYTES = 4096
 
 /** One structured ACE delta curation operation applied during merge/consolidation. */
 export interface AceDeltaOp {

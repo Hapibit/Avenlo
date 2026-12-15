@@ -148,12 +148,18 @@ const SEMANTIC_EXACT_IDENT_RE = new RegExp([
   String.raw`|第[一二三四五六七八九十百千万\d]+[章节条款项])`,
 ].join(''), 'gu')
 
+const BACKTICK_TRIM_RE = /^`|`$/gu
+const REGEX_ESCAPE_RE = /[.*+?^${}()|[\]\\]/gu
+const ASCII_EXACT_IDENT_RE = /^[a-z0-9_.-]+$/u
+const MAX_COMPILED_IDENT_REGEXES = 256
+const compiledIdentRegexCache = new Map<string, RegExp>()
+
 function extractSemanticExactIdents(query: string): string[] {
   const matches = query.normalize('NFKC').match(SEMANTIC_EXACT_IDENT_RE) ?? []
   const out: string[] = []
   const seen = new Set<string>()
   for (const raw of matches) {
-    const clean = raw.replace(/^`|`$/gu, '').trim().toLowerCase()
+    const clean = raw.replace(BACKTICK_TRIM_RE, '').trim().toLowerCase()
     if (clean.length < 2 || seen.has(clean)) continue
     seen.add(clean)
     out.push(clean)
@@ -162,12 +168,30 @@ function extractSemanticExactIdents(query: string): string[] {
 }
 
 function escapeSemanticRegex(raw: string): string {
-  return raw.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+  return raw.replace(REGEX_ESCAPE_RE, '\\$&')
 }
 
-function containsExactSemanticIdent(textLower: string, ident: string): boolean {
-  if (/^[a-z0-9_.-]+$/u.test(ident)) {
-    return new RegExp(`(?<![a-z0-9_-])${escapeSemanticRegex(ident)}(?![a-z0-9_-])`, 'u').test(textLower)
+function compileExactSemanticIdentMatcher(ident: string): RegExp | undefined {
+  if (!ASCII_EXACT_IDENT_RE.test(ident)) return undefined
+  const cached = compiledIdentRegexCache.get(ident)
+  if (cached !== undefined) {
+    compiledIdentRegexCache.delete(ident)
+    compiledIdentRegexCache.set(ident, cached)
+    return cached
+  }
+  const compiled = new RegExp(`(?<![a-z0-9_-])${escapeSemanticRegex(ident)}(?![a-z0-9_-])`, 'u')
+  if (compiledIdentRegexCache.size >= MAX_COMPILED_IDENT_REGEXES) {
+    const oldest = compiledIdentRegexCache.keys().next().value
+    if (oldest !== undefined) compiledIdentRegexCache.delete(oldest)
+  }
+  compiledIdentRegexCache.set(ident, compiled)
+  return compiled
+}
+
+function containsExactSemanticIdent(textLower: string, ident: string, precompiled?: RegExp): boolean {
+  const re = precompiled ?? compileExactSemanticIdentMatcher(ident)
+  if (re !== undefined) {
+    return re.test(textLower)
   }
   return textLower.includes(ident)
 }
@@ -676,7 +700,8 @@ export class SemanticIndex {
       .map(row => row.id)
 
     const exactIdents = extractSemanticExactIdents(query)
-    const hasExactIdents = exactIdents.length > 0
+    const exactMatchers = exactIdents.map(ident => ({ ident, re: compileExactSemanticIdentMatcher(ident) }))
+    const hasExactIdents = exactMatchers.length > 0
     const keywordWeight = hasExactIdents ? 1.45 : 1.0
     const vectorWeight = hasExactIdents ? 0.85 : 1.0
 
@@ -696,11 +721,11 @@ export class SemanticIndex {
         if (candidate === undefined) continue
         const textLower = candidate.text.normalize('NFKC').toLowerCase()
         let hits = 0
-        for (const ident of exactIdents) {
-          if (containsExactSemanticIdent(textLower, ident)) hits += 1
+        for (const { ident, re } of exactMatchers) {
+          if (containsExactSemanticIdent(textLower, ident, re)) hits += 1
         }
         if (hits > 0) {
-          scores.set(id, currentScore + 0.025 * (hits / exactIdents.length))
+          scores.set(id, currentScore + 0.025 * (hits / exactMatchers.length))
         }
       }
     }
@@ -724,6 +749,9 @@ export class SemanticIndex {
   /**
    * 后台非阻塞预热未缓存的活跃记忆向量并直接写入持久化 `VectorCache`，
    * 使后续 `pre-step`（`readOnly: true`）只需嵌入 1 条查询向量即可秒级完成混合召回。
+   * @param candidates - 待检查或预热向量的活跃记忆候选列表。
+   * @param options - 嵌入指纹、批量嵌入函数、中止信号、现行检查回调及单轮上限配置。
+   * @returns 本次新嵌入并写入缓存的向量条数。
    */
   async warm(
     candidates: readonly SemanticCandidate[],

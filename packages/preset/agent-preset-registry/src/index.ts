@@ -13,12 +13,28 @@ import type { AgentPresetDocument, AgentPresetRoster } from './types.ts'
 import { entryListProblem, type PresetDefinition } from './definition.ts'
 import type { AgentPreset, Config } from './preset.ts'
 import { agentPresetProjectionDefinition } from './session.ts'
-import { auditRows, leakedServices, mountPreset, serviceForMount, type PresetMount } from './mount.ts'
+import {
+  auditRows,
+  formatOptionalRowWarning,
+  leakedServices,
+  mountPreset,
+  serviceForMount,
+  type OptionalRowWarning,
+  type PresetMount,
+} from './mount.ts'
 import { activeCompositionModules, definitionComposition, mountedCompositionRows, type AgentPresetComposition, type AgentPresetInspection } from './composition-inventory.ts'
 
 export { agentPresetProjectionDefinition } from './session.ts'
-export { entryListProblem, type PresetDefinition } from './definition.ts'
-export { auditRows, leakedServices, type PresetMount, type RowAudit } from './mount.ts'
+export { entryListProblem, type PresetDefinition, type PresetPluginRow } from './definition.ts'
+export {
+  auditRows,
+  leakedServices,
+  type AuditRowsOptions,
+  type OptionalRowFailureKind,
+  type OptionalRowWarning,
+  type PresetMount,
+  type RowAudit,
+} from './mount.ts'
 export type { AgentPresetInspection } from './composition-inventory.ts'
 export type { AgentPreset, Config } from './preset.ts'
 
@@ -72,6 +88,7 @@ export class AgentPresetRegistry extends TypertRemoteService {
   private readonly switches = new Map<string, Promise<unknown>>()
   private readonly inFlightActivations = new Map<string, Promise<PresetGeneration | undefined>>()
   private readonly inFlightOwners = new WeakMap<Promise<PresetGeneration | undefined>, Definition>()
+  private readonly warnedOptionalEntries = new WeakMap<PresetMount, Set<string>>()
 
   constructor(ctx: Context, public config: RegistryConfig) {
     super(ctx, 'agentPresets')
@@ -155,6 +172,9 @@ export class AgentPresetRegistry extends TypertRemoteService {
       if (problem !== undefined) throw new Error(problem)
       const context = scope.ctx.extend({ baseUrl: record.context.baseUrl })
       const mount = await mountPreset(context, record.config.id, record.config.plugins)
+      if (mount.warnings !== undefined && mount.warnings.length > 0) {
+        this.warnedOptionalEntries.set(mount, new Set(mount.warnings.map(warning => warning.entryId)))
+      }
       const generation: Generation = { scope, key, mount, users: 0, retired: false }
       context.effect(() => {
         this.generations.set(key, generation)
@@ -179,7 +199,10 @@ export class AgentPresetRegistry extends TypertRemoteService {
    * @param record - the definition to audit.
    * @returns one line per unusable row, or undefined when the definition is usable.
    */
-  private async diagnostic(record: Definition, options: { readonly activate?: boolean } = {}): Promise<string | undefined> {
+  private async diagnostic(
+    record: Definition,
+    options: { readonly activate?: boolean } = {},
+  ): Promise<{ readonly broken?: string; readonly warnings?: readonly OptionalRowWarning[] }> {
     if (options.activate !== false) {
       await this.ensureActivated(record)
     } else {
@@ -188,19 +211,39 @@ export class AgentPresetRegistry extends TypertRemoteService {
         await record.ready
       }
       if (record.generation === undefined) {
-        return record.broken ?? entryListProblem(record.config.plugins)
+        const broken = record.broken ?? entryListProblem(record.config.plugins)
+        return broken === undefined ? {} : { broken }
       }
     }
     await record.ready
-    if (record.generation === undefined) return record.broken
-    const tree = record.generation.mount.tree
+    if (record.generation === undefined) {
+      return record.broken === undefined ? {} : { broken: record.broken }
+    }
+    const mount = record.generation.mount
+    const tree = mount.tree
     let audit = await auditRows(tree)
     if (audit.pending.length > 0) {
       await this.owner.loader.await()
-      audit = await auditRows(tree)
+      audit = await auditRows(tree, { isolatePendingOptional: true })
+    }
+    if (audit.warnings !== undefined && audit.warnings.length > 0) {
+      let seen = this.warnedOptionalEntries.get(mount)
+      if (seen === undefined) {
+        seen = new Set<string>()
+        this.warnedOptionalEntries.set(mount, seen)
+      }
+      for (const warning of audit.warnings) {
+        if (seen.has(warning.entryId)) continue
+        seen.add(warning.entryId)
+        this.owner.logger.warn(formatOptionalRowWarning(record.config.id, warning))
+      }
     }
     const lines = [...audit.failed, ...audit.pending]
-    return lines.length === 0 ? undefined : lines.join('\n')
+    const broken = lines.length === 0 ? undefined : lines.join('\n')
+    return {
+      ...(broken === undefined ? {} : { broken }),
+      ...(audit.warnings === undefined || audit.warnings.length === 0 ? {} : { warnings: audit.warnings }),
+    }
   }
 
   private async collect(generation: Generation): Promise<void> {
@@ -235,13 +278,14 @@ export class AgentPresetRegistry extends TypertRemoteService {
   async list(): Promise<AgentPreset[]> {
     const activate = !this.isLazy()
     const rows = await Promise.all([...this.definitions.values()].map(async (record) => {
-      const broken = await this.diagnostic(record, { activate })
+      const diag = await this.diagnostic(record, { activate })
       return {
         id: record.config.id,
         ...(record.config.name === undefined ? {} : { name: record.config.name }),
         ...(record.config.description === undefined ? {} : { description: record.config.description }),
         ...(record.config.order === undefined ? {} : { order: record.config.order }),
-        ...(broken === undefined ? {} : { broken }),
+        ...(diag.broken === undefined ? {} : { broken: diag.broken }),
+        ...(diag.warnings === undefined ? {} : { warnings: diag.warnings }),
       }
     }))
     return rows.sort((a, b) => (a.order ?? Infinity) - (b.order ?? Infinity) || a.id.localeCompare(b.id))
@@ -265,8 +309,12 @@ export class AgentPresetRegistry extends TypertRemoteService {
     const record = this.definitions.get(wanted)
     if (record === undefined) throw new RemoteError('agent-preset/not-found', `Unknown agent preset: ${wanted}`,
       { agentPreset: wanted, available: [...this.definitions.keys()] })
-    const broken = await this.diagnostic(record, { activate: !this.isLazy() })
-    return { id: wanted, ...(broken === undefined ? {} : { broken }) }
+    const diag = await this.diagnostic(record, { activate: !this.isLazy() })
+    return {
+      id: wanted,
+      ...(diag.broken === undefined ? {} : { broken: diag.broken }),
+      ...(diag.warnings === undefined ? {} : { warnings: diag.warnings }),
+    }
   }
 
   /** Read one declaration's child plugin list as YAML, for viewing only.
@@ -294,11 +342,11 @@ export class AgentPresetRegistry extends TypertRemoteService {
       const record = this.definitions.get(wanted)
       if (record === undefined) throw new RemoteError('agent-preset/not-found', `Unknown agent preset: ${wanted}`,
         { agentPreset: wanted, available: [...this.definitions.keys()] })
-      const broken = await this.diagnostic(record, { activate: true })
+      const diag = await this.diagnostic(record, { activate: true })
       if (this.definitions.get(wanted) !== record) continue
       const generation = record.generation
-      if (broken !== undefined || generation === undefined) {
-        const reason = broken as string
+      if (diag.broken !== undefined || generation === undefined) {
+        const reason = diag.broken as string
         throw new RemoteError('agent-preset/invalid', reason, { agentPreset: wanted, reason })
       }
       generation.users++
@@ -447,12 +495,13 @@ export class AgentPresetRegistry extends TypertRemoteService {
     const activate = !this.isLazy()
     return Promise.all([...this.definitions.values()].map(async (record) => {
       const { id, name, description } = record.config
-      const broken = await this.diagnostic(record, { activate })
+      const diag = await this.diagnostic(record, { activate })
       const read = definitionComposition(record.config.plugins, () => { throw new Error('Inactive definition') })
-      const effectiveBroken = broken ?? ('broken' in read ? read.broken : undefined)
+      const effectiveBroken = diag.broken ?? ('broken' in read ? read.broken : undefined)
       return { id, ...(name === undefined ? {} : { name }), ...(description === undefined ? {} : { description }),
         isDefault: id === this.defaultId,
         ...(effectiveBroken === undefined ? {} : { broken: effectiveBroken }),
+        ...(diag.warnings === undefined ? {} : { warnings: diag.warnings }),
         rows: record.generation === undefined ? ('rows' in read ? read.rows : []) : mountedCompositionRows(record.generation.mount.tree) }
     }))
   }

@@ -1,7 +1,7 @@
-import { execFile } from 'node:child_process'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { deflateSync } from 'node:zlib'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
@@ -23,6 +23,7 @@ import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import type { ToolExecutionResult, ToolExecutionToken, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import UserQuestions from '@deepseek-ai/dsh-user-questions'
 import type { AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
+import type { PeerId } from '@deepseek-ai/dsh-typert-protocol'
 import * as observation from '../src/index.ts'
 import type {
   ObservationAction,
@@ -35,6 +36,62 @@ import type {
 interface QueuedToolCall {
   readonly name: string
   readonly arguments: Record<string, unknown>
+}
+
+const VALID_1X1_PNG = new Uint8Array([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+  0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+  0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+  0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41,
+  0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+  0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+  0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+  0x42, 0x60, 0x82,
+])
+
+function makeTestPng(shade: number): Uint8Array {
+  const magic = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  const crc = (bytes: Uint8Array): number => {
+    let c = 0xffffffff
+    for (let i = 0; i < bytes.length; i += 1) {
+      c ^= bytes[i] ?? 0
+      for (let k = 0; k < 8; k += 1) {
+        c = (c & 1) !== 0 ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1)
+      }
+    }
+    return (c ^ 0xffffffff) >>> 0
+  }
+  const chunk = (type: string, data: Uint8Array): Uint8Array => {
+    const out = new Uint8Array(12 + data.length)
+    const view = new DataView(out.buffer)
+    view.setUint32(0, data.length, false)
+    out[4] = type.charCodeAt(0)
+    out[5] = type.charCodeAt(1)
+    out[6] = type.charCodeAt(2)
+    out[7] = type.charCodeAt(3)
+    out.set(data, 8)
+    view.setUint32(8 + data.length, crc(out.subarray(4, 8 + data.length)), false)
+    return out
+  }
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(1, 0)
+  ihdr.writeUInt32BE(1, 4)
+  ihdr[8] = 8
+  ihdr[9] = 6
+  const raw = Buffer.from([0, shade, shade, shade, 255])
+  return Buffer.concat([magic, chunk('IHDR', ihdr), chunk('IDAT', deflateSync(raw)), chunk('IEND', new Uint8Array(0))])
+}
+function isValidPngBuffer(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 67) return false
+  const magic = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+  for (let i = 0; i < magic.length; i += 1) {
+    if (bytes[i] !== magic[i]) return false
+  }
+  const hasIhdr = bytes[12] === 0x49 && bytes[13] === 0x48 && bytes[14] === 0x44 && bytes[15] === 0x52
+  const tail = Buffer.from(bytes.subarray(bytes.byteLength - 12))
+  const hasIend = tail[4] === 0x49 && tail[5] === 0x45 && tail[6] === 0x4e && tail[7] === 0x44
+  return hasIhdr && hasIend
 }
 
 class RecordingAdapter extends LlmAdapter {
@@ -118,9 +175,14 @@ class MemoryPngAttachmentStore extends AttachmentStore {
     this.saveError = options.saveError
   }
 
-  override async validateImage(_input: SaveImageAttachment): Promise<void> {}
+  override async validateImage(input: SaveImageAttachment): Promise<void> {
+    if (!isValidPngBuffer(input.data)) {
+      throw new AttachmentError('expected structurally valid PNG with IHDR/IEND', 'INVALID_IMAGE')
+    }
+  }
 
   override async saveImage(input: SaveImageAttachment): Promise<ImageAttachmentRef> {
+    await this.validateImage(input)
     if (this.saveError !== undefined) {
       throw this.saveError
     }
@@ -137,7 +199,7 @@ class MemoryPngAttachmentStore extends AttachmentStore {
   }
 
   override async readImage(ref: ImageAttachmentRef): Promise<StoredImageAttachment> {
-    return { ref, data: new Uint8Array([137, 80, 78, 71]) }
+    return { ref, data: new Uint8Array(VALID_1X1_PNG) }
   }
 }
 
@@ -307,7 +369,7 @@ async function createHarness(options: HarnessOptions = {}) {
 
 describe('@deepseek-ai/dsh-avenlo-observation', () => {
   it('writes avenlo-observation into pluginState on observe consent and retains it across compaction-basic compactNow', async () => {
-    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])
+    const pngBytes = new Uint8Array(VALID_1X1_PNG)
     const backend: ObservationBackend = {
       async listWindows() {
         return [
@@ -608,13 +670,58 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
     expect('performAction' in actionEnabledBackend).toBe(true)
     expect(typeof actionEnabledBackend.performAction).toBe('function')
 
-    // Unit verify local backend parsing for single-object & array PowerShell JSON and non-win32 fallback
+    // Unit verify local backend CuaDriver window mapping and non-win32 fallback
     const singleProcessBackend = observation.createLocalObservationBackend({
       platform: 'win32',
-      execPowerShell: async () => JSON.stringify({ Id: 42, ProcessName: 'explorer', MainWindowTitle: 'File Explorer' }),
+      loadCuaDriver: async () => ({
+        CuaDriver: {
+          create: () => ({
+            isAvailable: () => true,
+            metadata: async () => ({ driverVersion: '0.28.0', contractVersion: '1' }),
+            listToolsJson: async () => '{"tools":[]}',
+            listWindows: async () => ({
+              windows: [
+                {
+                  windowId: 420n,
+                  pid: 42,
+                  appName: 'explorer',
+                  title: 'File Explorer',
+                  bounds: { x: 0, y: 0, width: 800, height: 600 },
+                  isOnScreen: true,
+                },
+              ],
+            }),
+            getWindowState: async input => ({ pid: input.pid, windowId: input.windowId, images: [] }),
+            click: async () => ({ effect: 0, route: 0 }),
+            drag: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            typeText: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            pressKey: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            hotkey: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            scroll: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            moveCursor: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            callTool: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            shutdown: async () => {},
+          }),
+        },
+        ActionTarget: {
+          Window: class { constructor(readonly inner: { readonly pid: number; readonly windowId: bigint }) {} },
+          Desktop: class { constructor(readonly inner: { readonly displayId: string }) {} },
+        },
+        ClickPosition: {
+          Element: class { constructor(readonly inner: { readonly elementToken: string }) {} },
+          Coordinates: class { constructor(readonly inner: { readonly x: number; readonly y: number }) {} },
+        },
+        InputDeliveryMode: { Background: 0, Foreground: 1 },
+      }),
     })
     expect(await singleProcessBackend.listWindows(new AbortController().signal)).toEqual([
-      { id: 42, processName: 'explorer', title: 'File Explorer' },
+      {
+        id: 42,
+        processName: 'explorer',
+        title: 'File Explorer',
+        windowId: '420',
+        isForeground: false,
+      },
     ])
 
     const linuxBackend = observation.createLocalObservationBackend({ platform: 'linux' })
@@ -622,26 +729,98 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
   })
 
   it('confines single-window observe consent so unconsented window titles never leak into tool output or pluginState', async () => {
-    const rawWindowsJson = JSON.stringify([
-      { Id: 101, ProcessName: 'Code', MainWindowTitle: 'Avenlo - Visual Studio Code' },
-      { Id: 202, ProcessName: 'chrome', MainWindowTitle: 'Secret Personal Banking' },
-      { Id: 303, ProcessName: 'KeePass', MainWindowTitle: 'Master Password Vault' },
-    ])
     const localBackend = observation.createLocalObservationBackend({
       platform: 'win32',
-      execPowerShell: async () => rawWindowsJson,
+      loadCuaDriver: async () => ({
+        CuaDriver: {
+          create: () => ({
+            isAvailable: () => true,
+            metadata: async () => ({ driverVersion: '0.28.0', contractVersion: '1' }),
+            listToolsJson: async () => '{"tools":[]}',
+            listWindows: async () => ({
+              windows: [
+                {
+                  windowId: 1010n,
+                  pid: 101,
+                  appName: 'Code',
+                  title: 'Avenlo - Visual Studio Code',
+                  bounds: { x: 0, y: 0, width: 1200, height: 800 },
+                  isOnScreen: true,
+                },
+                {
+                  windowId: 2020n,
+                  pid: 202,
+                  appName: 'chrome',
+                  title: 'Secret Personal Banking',
+                  bounds: { x: 0, y: 0, width: 1200, height: 800 },
+                  isOnScreen: true,
+                },
+                {
+                  windowId: 3030n,
+                  pid: 303,
+                  appName: 'KeePass',
+                  title: 'Master Password Vault',
+                  bounds: { x: 0, y: 0, width: 800, height: 600 },
+                  isOnScreen: true,
+                },
+              ],
+            }),
+            getWindowState: async input => ({ pid: input.pid, windowId: input.windowId, images: [] }),
+            click: async () => ({ effect: 0, route: 0 }),
+            drag: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            typeText: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            pressKey: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            hotkey: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            scroll: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            moveCursor: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            callTool: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            shutdown: async () => {},
+          }),
+        },
+        ActionTarget: {
+          Window: class { constructor(readonly inner: { readonly pid: number; readonly windowId: bigint }) {} },
+          Desktop: class { constructor(readonly inner: { readonly displayId: string }) {} },
+        },
+        ClickPosition: {
+          Element: class { constructor(readonly inner: { readonly elementToken: string }) {} },
+          Coordinates: class { constructor(readonly inner: { readonly x: number; readonly y: number }) {} },
+        },
+        InputDeliveryMode: { Background: 0, Foreground: 1 },
+      }),
     })
     const signal = new AbortController().signal
 
     const byName = await localBackend.inspectScreen({ target: 'code' }, signal)
-    expect(byName.windows).toEqual([{ id: 101, processName: 'Code', title: 'Avenlo - Visual Studio Code' }])
-    expect(byName.activeWindow).toEqual({ id: 101, processName: 'Code', title: 'Avenlo - Visual Studio Code' })
+    expect(byName.windows).toEqual([
+      {
+        id: 101,
+        processName: 'Code',
+        title: 'Avenlo - Visual Studio Code',
+        windowId: '1010',
+        isForeground: false,
+      },
+    ])
+    expect(byName.activeWindow).toEqual({
+      id: 101,
+      processName: 'Code',
+      title: 'Avenlo - Visual Studio Code',
+      windowId: '1010',
+      isForeground: false,
+    })
     expect(byName.elementsSummary).toContain('Avenlo - Visual Studio Code')
     expect(byName.elementsSummary).not.toContain('Secret Personal Banking')
     expect(byName.elementsSummary).not.toContain('Master Password Vault')
 
     const byId = await localBackend.inspectScreen({ target: '202' }, signal)
-    expect(byId.windows).toEqual([{ id: 202, processName: 'chrome', title: 'Secret Personal Banking' }])
+    expect(byId.windows).toEqual([
+      {
+        id: 202,
+        processName: 'chrome',
+        title: 'Secret Personal Banking',
+        windowId: '2020',
+        isForeground: false,
+      },
+    ])
     expect(byId.elementsSummary).toContain('Secret Personal Banking')
     expect(byId.elementsSummary).not.toContain('Avenlo - Visual Studio Code')
     expect(byId.elementsSummary).not.toContain('Master Password Vault')
@@ -920,57 +1099,123 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
   })
 
   it('keeps primary, all-display, and numbered-display query scopes explicit', async () => {
-    const queries: string[] = []
-    const windows = [{ Id: 88, ProcessName: 'Editor', MainWindowTitle: 'Work' }]
     const backend = observation.createLocalObservationBackend({
       platform: 'win32',
-      execPowerShell: async (query) => {
-        queries.push(query)
-        return query.includes('AvenloWin32Capture')
-          ? JSON.stringify({ ok: false, error: 'fixture screenshot not captured' })
-          : JSON.stringify(windows)
-      },
+      loadCuaDriver: async () => ({
+        CuaDriver: {
+          create: () => ({
+            isAvailable: () => true,
+            metadata: async () => ({ driverVersion: '0.28.0', contractVersion: '1' }),
+            listToolsJson: async () => '{"tools":[]}',
+            listWindows: async () => ({
+              windows: [
+                {
+                  windowId: 880n,
+                  pid: 88,
+                  appName: 'Editor',
+                  title: 'Work',
+                  bounds: { x: 0, y: 0, width: 1200, height: 800 },
+                  isOnScreen: true,
+                },
+              ],
+            }),
+            getWindowState: async () => {
+              throw new Error('fixture screenshot not captured')
+            },
+            click: async () => ({ effect: 0, route: 0 }),
+            drag: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            typeText: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            pressKey: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            hotkey: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            scroll: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            moveCursor: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            callTool: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            shutdown: async () => {},
+          }),
+        },
+        ActionTarget: {
+          Window: class { constructor(readonly inner: { readonly pid: number; readonly windowId: bigint }) {} },
+          Desktop: class { constructor(readonly inner: { readonly displayId: string }) {} },
+        },
+        ClickPosition: {
+          Element: class { constructor(readonly inner: { readonly elementToken: string }) {} },
+          Coordinates: class { constructor(readonly inner: { readonly x: number; readonly y: number }) {} },
+        },
+        InputDeliveryMode: { Background: 0, Foreground: 1 },
+      }),
     })
     const signal = new AbortController().signal
     const primary = await backend.inspectScreen({ target: 'screen' }, signal)
     expect(primary.target).toBe('screen')
-    expect(queries[0]).toContain('Screen]::FromHandle')
-    expect(queries[0]).toContain('.Primary')
-    expect(queries[1]).toContain('Screen]::PrimaryScreen')
-    expect(queries[1]).not.toContain('SystemInformation]::VirtualScreen')
+    expect(primary.elementsSummary).toContain('Work')
 
     const all = await backend.inspectScreen({ target: 'SCREEN:ALL' }, signal)
     expect(all.target).toBe('screen:all')
-    expect(queries[3]).toContain('SystemInformation]::VirtualScreen')
-    expect(queries[3]).not.toContain('Screen]::PrimaryScreen')
-    expect(queries[3]).toContain('$left = $bounds.X; $top = $bounds.Y')
+    expect(all.elementsSummary).toContain('Work')
 
     const secondary = await backend.inspectScreen({ target: 'screen:2' }, signal)
     expect(secondary.target).toBe('screen:2')
-    expect(queries[4]).toContain('DISPLAY2')
-    expect(queries[5]).toContain('DISPLAY2')
-    expect(queries[5]).not.toContain('Screen]::PrimaryScreen')
     expect(secondary.elementsSummary).toContain('fixture screenshot not captured')
   })
 
-  it('attempts PrintWindow with DWM clipping and returns only the requested window metadata on failure', async () => {
-    const queries: string[] = []
+  it('degrades cleanly on window capture failure and returns only the requested window metadata', async () => {
+    const requestedWindowIds: bigint[] = []
     const backend = observation.createLocalObservationBackend({
       platform: 'win32',
-      execPowerShell: async (query) => {
-        queries.push(query)
-        return query.includes('AvenloWin32Capture')
-          ? JSON.stringify({ ok: false, error: 'window capture unsupported by fixture' })
-          : JSON.stringify([
-            { Id: 42, ProcessName: 'code', MainWindowTitle: 'Target Workspace' },
-            { Id: 54, ProcessName: 'overlay', MainWindowTitle: 'Private Overlay' },
-          ])
-      },
+      loadCuaDriver: async () => ({
+        CuaDriver: {
+          create: () => ({
+            isAvailable: () => true,
+            metadata: async () => ({ driverVersion: '0.28.0', contractVersion: '1' }),
+            listToolsJson: async () => '{"tools":[]}',
+            listWindows: async () => ({
+              windows: [
+                {
+                  windowId: 420n,
+                  pid: 42,
+                  appName: 'code',
+                  title: 'Target Workspace',
+                  bounds: { x: 0, y: 0, width: 1200, height: 800 },
+                  isOnScreen: true,
+                },
+                {
+                  windowId: 540n,
+                  pid: 54,
+                  appName: 'overlay',
+                  title: 'Private Overlay',
+                  bounds: { x: 0, y: 0, width: 800, height: 600 },
+                  isOnScreen: true,
+                },
+              ],
+            }),
+            getWindowState: async (input) => {
+              requestedWindowIds.push(input.windowId)
+              throw new Error('window capture unsupported by fixture')
+            },
+            click: async () => ({ effect: 0, route: 0 }),
+            drag: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            typeText: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            pressKey: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            hotkey: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            scroll: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            moveCursor: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            callTool: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            shutdown: async () => {},
+          }),
+        },
+        ActionTarget: {
+          Window: class { constructor(readonly inner: { readonly pid: number; readonly windowId: bigint }) {} },
+          Desktop: class { constructor(readonly inner: { readonly displayId: string }) {} },
+        },
+        ClickPosition: {
+          Element: class { constructor(readonly inner: { readonly elementToken: string }) {} },
+          Coordinates: class { constructor(readonly inner: { readonly x: number; readonly y: number }) {} },
+        },
+        InputDeliveryMode: { Background: 0, Foreground: 1 },
+      }),
     })
     const captured = await backend.inspectScreen({ target: 'Target Workspace' }, new AbortController().signal)
-    expect(queries[1]).toContain('::PrintWindow(')
-    expect(queries[1]).toContain('::DwmGetWindowAttribute(')
-    expect(queries[1]).not.toContain('CopyFromScreen')
+    expect(requestedWindowIds).toEqual([420n])
     expect(captured.screenshotPng).toBeUndefined()
     expect(captured.windows?.map(window => window.title)).toEqual(['Target Workspace'])
     expect(captured.elementsSummary).toContain('window capture unsupported by fixture')
@@ -1005,40 +1250,74 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
   })
 
   it('captures decoded PNG bytes + dimensions on win32 inspectScreen, tolerates headless/corrupt output, and serves ObservationUiRemote', async () => {
-    const validPngBytes = Buffer.from([
-      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
-      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
-    ])
-    const screenshotStdout = JSON.stringify({
-      ok: true,
-      width: 1920,
-      height: 1080,
-      pngBase64: validPngBytes.toString('base64'),
-    })
-    const windowsStdout = JSON.stringify([
-      { Id: 512, ProcessName: 'Code', MainWindowTitle: 'Avenlo Workspace' },
-    ])
+    const validPngBytes = Buffer.from(VALID_1X1_PNG)
 
-    let callIdx = 0
+    let stateCallCount = 0
     const winBackend = observation.createLocalObservationBackend({
       platform: 'win32',
-      execPowerShell: async (cmd) => {
-        callIdx += 1
-        return cmd.includes('AvenloWin32Capture') ? screenshotStdout : windowsStdout
-      },
+      loadCuaDriver: async () => ({
+        CuaDriver: {
+          create: () => ({
+            isAvailable: () => true,
+            metadata: async () => ({ driverVersion: '0.28.0', contractVersion: '1' }),
+            listToolsJson: async () => '{"tools":[]}',
+            listWindows: async () => ({
+              windows: [
+                {
+                  windowId: 5120n,
+                  pid: 512,
+                  appName: 'Code',
+                  title: 'Avenlo Workspace',
+                  bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+                  isOnScreen: true,
+                },
+              ],
+            }),
+            getWindowState: async (input) => {
+              stateCallCount += 1
+              return {
+                pid: input.pid,
+                windowId: input.windowId,
+                screenshotWidth: 1920,
+                screenshotHeight: 1080,
+                images: [{ mimeType: 'image/png', dataBase64: validPngBytes.toString('base64') }],
+              }
+            },
+            click: async () => ({ effect: 0, route: 0 }),
+            drag: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            typeText: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            pressKey: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            hotkey: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            scroll: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            moveCursor: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            callTool: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            shutdown: async () => {},
+          }),
+        },
+        ActionTarget: {
+          Window: class { constructor(readonly inner: { readonly pid: number; readonly windowId: bigint }) {} },
+          Desktop: class { constructor(readonly inner: { readonly displayId: string }) {} },
+        },
+        ClickPosition: {
+          Element: class { constructor(readonly inner: { readonly elementToken: string }) {} },
+          Coordinates: class { constructor(readonly inner: { readonly x: number; readonly y: number }) {} },
+        },
+        InputDeliveryMode: { Background: 0, Foreground: 1 },
+      }),
     })
     const signal = new AbortController().signal
     const captured = await winBackend.inspectScreen({ target: 'Code' }, signal)
-    expect(callIdx).toBe(2)
+    expect(stateCallCount).toBe(1)
     expect(captured.screenshotWidth).toBe(1920)
     expect(captured.screenshotHeight).toBe(1080)
     expect(captured.screenshotPng).toBeInstanceOf(Uint8Array)
     expect(Array.from(captured.screenshotPng!.slice(0, 8))).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
     expect(captured.elementsSummary).toContain('1920x1080 PNG')
 
-    // Explicit `includeScreenshot: false` skips the screenshot PowerShell subprocess
+    // Explicit `includeScreenshot: false` skips the screenshot capture call
     const skippedShot = await winBackend.inspectScreen({ target: 'Code', includeScreenshot: false }, signal)
     expect(skippedShot.screenshotPng).toBeUndefined()
+    expect(stateCallCount).toBe(1)
 
     // Corrupt / non-PNG / oversized / headless outputs degrade cleanly without throwing
     expect(observation.parsePowerShellScreenshotJson('').ok).toBe(false)
@@ -1075,7 +1354,7 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
       request: { namespace: 'avenloObservation', method: 'status', args: {} },
       service: 'avenloObservationUi',
       peer: {
-        id: 'obs-peer' as never,
+        id: 'obs-peer' as PeerId,
         ctx: h.ctx,
         principal,
         interactions: 'none',
@@ -1122,31 +1401,56 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
     expect(frames.at(-1)?.active).toBe(false)
   })
 
-  it('immediately aborts in-flight backend subprocesses and promises with ABORTED on revoke or turn abort', async () => {
+  it('immediately aborts in-flight backend calls and promises with ABORTED on revoke or turn abort', async () => {
     let observedSignal: AbortSignal | undefined
-    let childExited = false
-    const childStarted = Promise.withResolvers<boolean>()
+    let abortedHandlerCalled = false
+    const callStarted = Promise.withResolvers<boolean>()
 
     const backend = observation.createLocalObservationBackend({
       platform: 'win32',
-      execPowerShell: (_command, _timeoutMs, signal) => {
-        observedSignal = signal
-        return new Promise<string>((resolve, reject) => {
-          const child = execFile(
-            process.execPath,
-            ['-e', 'setTimeout(() => {}, 30000)'],
-            { signal, windowsHide: true },
-            (error, stdout) => {
-              childExited = true
-              if (error !== null) reject(error instanceof Error ? error : new Error('child process failed'))
-              else resolve(stdout)
+      loadCuaDriver: async () => ({
+        CuaDriver: {
+          create: () => ({
+            isAvailable: () => true,
+            metadata: async () => ({ driverVersion: '0.28.0', contractVersion: '1' }),
+            listToolsJson: async () => '{"tools":[]}',
+            listWindows: async (_input, asyncOpts) => {
+              observedSignal = asyncOpts?.signal
+              callStarted.resolve(true)
+              return new Promise((_resolve, reject) => {
+                if (asyncOpts?.signal.aborted) {
+                  abortedHandlerCalled = true
+                  reject(observation.toAbortedObservationError(asyncOpts.signal.reason))
+                  return
+                }
+                asyncOpts?.signal.addEventListener('abort', () => {
+                  abortedHandlerCalled = true
+                  reject(observation.toAbortedObservationError(asyncOpts.signal.reason))
+                }, { once: true })
+              })
             },
-          )
-          if (child.pid !== undefined) {
-            childStarted.resolve(true)
-          }
-        })
-      },
+            getWindowState: async input => ({ pid: input.pid, windowId: input.windowId, images: [] }),
+            click: async () => ({ effect: 0, route: 0 }),
+            drag: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            typeText: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            pressKey: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            hotkey: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            scroll: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            moveCursor: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            callTool: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            shutdown: async () => {},
+          }),
+        },
+        ActionTarget: {
+          Window: class { constructor(readonly inner: { readonly pid: number; readonly windowId: bigint }) {} },
+          Desktop: class { constructor(readonly inner: { readonly displayId: string }) {} },
+        },
+        ClickPosition: {
+          Element: class { constructor(readonly inner: { readonly elementToken: string }) {} },
+          Coordinates: class { constructor(readonly inner: { readonly x: number; readonly y: number }) {} },
+        },
+        InputDeliveryMode: { Background: 0, Foreground: 1 },
+      }),
     })
 
     const h = await createHarness({ backend })
@@ -1157,7 +1461,7 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
         request: { namespace: 'avenloObservation', method: 'revoke', args: {} },
         service: 'avenloObservationUi',
         peer: {
-          id: 'obs-abort-peer' as never,
+          id: 'obs-abort-peer' as PeerId,
           ctx: h.ctx,
           principal: { kind: 'owner' },
           interactions: 'none',
@@ -1172,7 +1476,7 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
     })
 
     const pendingScreen = h.executeDirect('avenlo_observe_screen', { target: 'screen' })
-    await childStarted.promise
+    await callStarted.promise
     expect(observedSignal?.aborted).toBe(false)
 
     const startedAt = Date.now()
@@ -1184,10 +1488,7 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
     })
     expect(Date.now() - startedAt).toBeLessThan(2000)
     expect(observedSignal?.aborted).toBe(true)
-
-    // Allow child exit callback microtask/process teardown to settle cleanly
-    await new Promise(resolve => setTimeout(resolve, 100))
-    expect(childExited).toBe(true)
+    expect(abortedHandlerCalled).toBe(true)
 
     // Verify turn/end (aborted) also immediately aborts an in-flight performAction with ABORTED
     let controlSignalSeen: AbortSignal | undefined
@@ -1221,18 +1522,22 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
   })
 
   it('delivers both text and image blocks to image-capable routes while keeping pluginState ID-only and <= 8192 bytes', async () => {
-    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])
+    const pngBytes = makeTestPng(120)
+    const pngBytesTurn2 = makeTestPng(220)
+    let shotSeq = 0
     const backend: ObservationBackend = {
       async listWindows() {
         return [{ id: 101, processName: 'Code', title: 'Avenlo Editor' }]
       },
       async inspectScreen(request) {
+        shotSeq += 1
+        const frame = shotSeq === 1 ? pngBytes : pngBytesTurn2
         return {
           target: request.target ?? 'screen',
           windows: [{ id: 101, processName: 'Code', title: 'Avenlo Editor' }],
           activeWindow: { id: 101, processName: 'Code', title: 'Avenlo Editor' },
           elementsSummary: 'Visual screen ready',
-          ...(request.includeScreenshot ? { screenshotPng: pngBytes, screenshotWidth: 1280, screenshotHeight: 720 } : {}),
+          ...(request.includeScreenshot ? { screenshotPng: frame, screenshotWidth: 1280, screenshotHeight: 720 } : {}),
         }
       },
     }
@@ -1268,15 +1573,15 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
     expect(h.adapter.conversation).toHaveLength(2)
     const nextRequest = h.adapter.conversation[1]!
     const toolMessage = nextRequest.messages.find(message => message.role === 'tool')
-    expect(toolMessage).toBeDefined()
-    expect(toolMessage?.content.some(block => block.type === 'text')).toBe(true)
-    const imageBlock = toolMessage?.content.find(block => block.type === 'image')
+    if (!toolMessage) throw new Error('expected tool message in nextRequest.messages')
+    expect(toolMessage.content.some(block => block.type === 'text')).toBe(true)
+    const imageBlock = toolMessage.content.find(block => block.type === 'image')
     expect(imageBlock).toMatchObject({
       type: 'image',
       attachment: {
         attachmentId: 'png-attachment-2',
         mediaType: 'image/png',
-        bytes: pngBytes.byteLength,
+        bytes: pngBytesTurn2.byteLength,
         width: 1280,
         height: 720,
       },
@@ -1295,7 +1600,17 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
     ['text-only model', ['text'] as const],
     ['undeclared-modality model', 'undeclared' as const],
   ])('omits image block and sets model_not_image_capable for %s without UNSUPPORTED_CONTENT', async (_label, inputModalities) => {
-    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])
+    const pngBytes = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+      0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+      0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+      0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41,
+      0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+      0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+      0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+      0x42, 0x60, 0x82,
+    ])
     const backend: ObservationBackend = {
       async listWindows() {
         return [{ id: 102, processName: 'Code', title: 'Text Mode Editor' }]
@@ -1345,7 +1660,17 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
   })
 
   it('degrades smoothly to text-only snapshot with screenshotOmittedReason when byte limits are exceeded or saveImage throws AttachmentError', async () => {
-    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])
+    const pngBytes = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+      0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+      0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+      0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41,
+      0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+      0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+      0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+      0x42, 0x60, 0x82,
+    ])
     const backend: ObservationBackend = {
       async listWindows() {
         return [{ id: 103, processName: 'Code', title: 'Oversized Window' }]
@@ -1373,7 +1698,7 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
     expect(resMaxImage.content[0]?.type).toBe('text')
     const snapMaxImage = parseSnapshot(resMaxImage)
     expect(snapMaxImage.screenshotAttachmentId).toBeUndefined()
-    expect(snapMaxImage.screenshotOmittedReason).toBeTruthy()
+    expect(snapMaxImage.screenshotOmittedReason).toBe('screenshot_exceeds_max_image_bytes')
     expect(hMaxImage.attachmentStore?.saved ?? []).toHaveLength(0)
     const stateMaxImage = extractObservationPluginState(
       renderContextSnapshot(await hMaxImage.ctx.systemPrompt.assemble({ agent: hMaxImage.agent })),
@@ -1393,7 +1718,7 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
     expect(resMaxMsg.content[0]?.type).toBe('text')
     const snapMaxMsg = parseSnapshot(resMaxMsg)
     expect(snapMaxMsg.screenshotAttachmentId).toBeUndefined()
-    expect(snapMaxMsg.screenshotOmittedReason).toBeTruthy()
+    expect(snapMaxMsg.screenshotOmittedReason).toBe('screenshot_exceeds_max_message_image_bytes')
     expect(hMaxMsg.attachmentStore?.saved ?? []).toHaveLength(0)
     const stateMaxMsg = extractObservationPluginState(
       renderContextSnapshot(await hMaxMsg.ctx.systemPrompt.assemble({ agent: hMaxMsg.agent })),
@@ -1504,19 +1829,23 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
     // A transient handle.write failure must not poison ObservationStateRegistry's dedup cache.
     const ctxRetry = new Context()
     cleanups.push(() => ctxRetry.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctxRetry, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
+    await ctxRetry.plugin(PluginState)
     let obsWrites = 0
     let obsStored: unknown
-    ctxRetry.provide('pluginState', {
-      register: () => ({
-        write: (value: unknown) => {
+    const origRegister = ctxRetry.pluginState.register.bind(ctxRetry.pluginState)
+    vi.spyOn(ctxRetry.pluginState, 'register').mockImplementation((domain, opts) => {
+      const realHandle = origRegister(domain, opts)
+      return {
+        ...realHandle,
+        write: (value) => {
           obsWrites += 1
           if (obsWrites === 1) throw new Error('transient obs write error')
           obsStored = value
+          realHandle.write(value)
         },
-        read: () => obsStored as never,
-        clear: () => { obsStored = undefined },
-      }),
-    } as never)
+      }
+    })
     const obsStates = new observation.ObservationStateRegistry(ctxRetry)
     cleanups.push(() => obsStates.dispose())
     const retrySid = SessionId('obs-retry-session')

@@ -54,8 +54,8 @@
   en: 65537e2bd19b1863
   zh: 65537e2bd19b1863
 /session-persistence-event-catalog/events/avenlo/avenlo-tool-deferral-log-only:
-  en: e32fd6e37e9b9ea8
-  zh: 179d0b2557437194
+  en: cd2563d73a8b3f28
+  zh: 79dfe21ee20256de
 /session-persistence-event-catalog/events/command:
   en: 2cecb5b0ee955732
   zh: 2cecb5b0ee955732
@@ -1443,8 +1443,8 @@
   en: 9463157e4f60b53d
   zh: a55108ac3e99d01e
 /session-persistence-event-catalog/resolved-persistence-types/activetools-deferredtools:
-  en: 711d0582413e8b8a
-  zh: bce2571a8ee9b920
+  en: 8e71c47eecb7a717
+  zh: cf72fb87696e1548
 /session-persistence-event-catalog/resolved-persistence-types/agentpreset:
   en: 1afbe8196f161601
   zh: a320a36a8928817c
@@ -1578,8 +1578,8 @@
   en: 15531ef4653f5541
   zh: 6d73815c49abed22
 /session-persistence-event-catalog/resolved-persistence-types/kind-avenlo-companion-generation:
-  en: 9e425c54fbeb6950
-  zh: 538662e0240d770d
+  en: 0cb2c8a26d93c6ab
+  zh: 42b6d5b730ae018d
 /session-persistence-event-catalog/resolved-persistence-types/kind-avenlo-memory:
   en: 79a3f986a9e208fe
   zh: 21a6cc252ba7c01c

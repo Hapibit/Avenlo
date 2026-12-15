@@ -56,6 +56,61 @@ export interface ClientDeclarations {
   readonly malformed: string[]
 }
 
+/** Package and runtime-specifier summary extracted in a single AST pass. */
+export interface FileUseSummary {
+  readonly allPackages: Set<string>
+  readonly runtimePackages: Set<string>
+  readonly runtimeSpecifiers: Set<string>
+}
+
+/**
+ * Collect all package uses, runtime package uses, and runtime specifiers from a parsed AST in one pass.
+ * @param sourceFile - Parsed TypeScript AST to inspect.
+ * @returns Combined package and runtime-specifier sets.
+ */
+export function collectFileUseSummary(sourceFile: ts.SourceFile): FileUseSummary {
+  const allPackages = new Set<string>()
+  const runtimePackages = new Set<string>()
+  const runtimeSpecifiers = new Set<string>()
+
+  const add = (specifier: ts.Expression | undefined, runtime: boolean): void => {
+    if (specifier === undefined || !ts.isStringLiteralLike(specifier)) return
+    if (!isBareSpecifier(specifier.text)) return
+    const pkg = packageNameOf(specifier.text)
+    allPackages.add(pkg)
+    if (runtime) {
+      runtimePackages.add(pkg)
+      runtimeSpecifiers.add(specifier.text)
+    }
+  }
+
+  const visit = (node: ts.Node): void => {
+    if (ts.isImportDeclaration(node)) {
+      add(node.moduleSpecifier, importCarriesRuntimeValue(node))
+    } else if (ts.isExportDeclaration(node)) {
+      add(node.moduleSpecifier, exportCarriesRuntimeValue(node))
+    } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
+      add(node.moduleReference.expression, !node.isTypeOnly)
+    } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) {
+      add(node.argument.literal, false)
+    } else if (ts.isCallExpression(node)
+      && (node.expression.kind === ts.SyntaxKind.ImportKeyword
+        || ts.isIdentifier(node.expression) && node.expression.text === 'require')) {
+      add(node.arguments[0], true)
+    } else if (ts.isModuleDeclaration(node) && ts.isStringLiteral(node.name)) {
+      add(node.name, false)
+    } else if (ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node) || ts.isJsxFragment(node)) {
+      allPackages.add('react')
+      runtimePackages.add('react')
+      runtimeSpecifiers.add('react')
+    }
+    ts.forEachChild(node, visit)
+  }
+
+  visit(sourceFile)
+  return { allPackages, runtimePackages, runtimeSpecifiers }
+}
+
 /**
  * Collect bare packages referenced by one production source file.
  * @param path - File path used to select TypeScript's parser mode.
@@ -98,6 +153,19 @@ export function collectRuntimeSourceSpecifiers(path: string, source: string): Se
 export function collectLocalSourceSpecifiers(path: string, source: string): Set<string> {
   const sourceFile = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true)
   return collectSourceFileUses(sourceFile, false, 'local')
+}
+
+/**
+ * Collect local module specifiers retained at runtime from a pre-parsed TypeScript AST.
+ * @param sourceFile - Parsed TypeScript AST to inspect.
+ * @param includeRootRelative - Include absolute paths, such as Vite's Web-root imports.
+ * @returns Local imports, exports, and requires that survive compilation.
+ */
+export function collectRuntimeLocalSourceSpecifiersFromAst(
+  sourceFile: ts.SourceFile,
+  includeRootRelative = false,
+): Set<string> {
+  return collectSourceFileUses(sourceFile, true, 'local', includeRootRelative)
 }
 
 /**
@@ -174,17 +242,27 @@ function collectSourceFileUses(
   return uses
 }
 
+interface ClientDeclarationsWithManifests extends ClientDeclarations {
+  readonly clientManifests: ReadonlyMap<string, Manifest>
+}
+
+function readClientDeclarationsWithManifests(root: string): ClientDeclarationsWithManifests {
+  const malformed: string[] = []
+  const clientManifests = new Map<string, Manifest>()
+  const declarations = globSync(MANIFEST_GLOBS, { cwd: root })
+    .map(normalizePath)
+    .sort()
+    .flatMap(path => readDeclaration(root, path, malformed, clientManifests) ?? [])
+  return { declarations, malformed, clientManifests }
+}
+
 /**
  * Read browser-module declarations from workspace manifests.
  * @param root - Absolute repository root.
  * @returns Declarations and malformed dsh.client fields.
  */
 export function readClientDeclarations(root: string): ClientDeclarations {
-  const malformed: string[] = []
-  const declarations = globSync(MANIFEST_GLOBS, { cwd: root })
-    .map(normalizePath)
-    .sort()
-    .flatMap(path => readDeclaration(root, path, malformed) ?? [])
+  const { declarations, malformed } = readClientDeclarationsWithManifests(root)
   return { declarations, malformed }
 }
 
@@ -452,9 +530,13 @@ function readDeclaration(
   root: string,
   manifestPath: string,
   malformed: string[],
+  clientManifests?: Map<string, Manifest>,
 ): ClientDeclaration | undefined {
   const manifest = JSON.parse(readFileSync(resolve(root, manifestPath), 'utf8')) as Manifest
   if (typeof manifest.name !== 'string') return undefined
+  if (clientManifests !== undefined && manifestPath.startsWith('packages/client/')) {
+    clientManifests.set(manifestPath, manifest)
+  }
   const dsh = isRecord(manifest.dsh) ? manifest.dsh : undefined
   const rawClient = dsh?.client
   if (rawClient === undefined) {
@@ -503,20 +585,20 @@ async function readStaticLinkedRoster(root: string): Promise<Set<string>> {
     throw new Error(GATE + ': ' + STATIC_PRESET_SOURCE + ' exports no isStaticLinkedConfig')
   }
   const predicate = preset.isStaticLinkedConfig as (configs: readonly unknown[]) => boolean
-  const roster = new Set<string>()
-  for (const configPath of globSync(CONFIG_GLOB, { cwd: root }).map(normalizePath).sort()) {
+  const configPaths = globSync(CONFIG_GLOB, { cwd: root }).map(normalizePath).sort()
+  const names = await Promise.all(configPaths.map(async (configPath): Promise<string | undefined> => {
     const loaded = await import(pathToFileURL(resolve(root, configPath)).href) as { default?: unknown }
-    if (typeof loaded.default !== 'function') continue
+    if (typeof loaded.default !== 'function') return undefined
     const configs = (loaded.default as (input: { env: Record<string, string> }) => unknown)({
       env: { DSH_BUILD_FACE: 'client' },
     })
-    if (!Array.isArray(configs) || !predicate(configs)) continue
+    if (!Array.isArray(configs) || !predicate(configs)) return undefined
     const manifest = JSON.parse(
       readFileSync(resolve(root, configPath.replace(/tsdown\.config\.ts$/, 'package.json')), 'utf8'),
     ) as Manifest
-    if (typeof manifest.name === 'string') roster.add(manifest.name)
-  }
-  return roster
+    return typeof manifest.name === 'string' ? manifest.name : undefined
+  }))
+  return new Set(names.filter(name => name !== undefined))
 }
 
 function unwrapExpression(expression: ts.Expression): ts.Expression {
@@ -558,40 +640,70 @@ function readStringLiteralArray(root: string, sourcePath: string, name: string):
   throw new Error(GATE + ': ' + sourcePath + ' declares no ' + name)
 }
 
+function sortUseLocations(map: Map<string, Set<string>>): Record<string, readonly string[]> {
+  return Object.fromEntries(
+    [...map].sort(([left], [right]) => left.localeCompare(right))
+      .map(([name, locations]) => [name, [...locations].sort()]),
+  )
+}
+
+function recordUseLocation(target: Map<string, Set<string>>, key: string, file: string): void {
+  let locations = target.get(key)
+  if (locations === undefined) {
+    locations = new Set<string>()
+    target.set(key, locations)
+  }
+  locations.add(file)
+}
+
 async function readFacts(root: string): Promise<ClientPackageFacts> {
-  const { declarations: bareDeclarations, malformed } = readClientDeclarations(root)
-  const staticLinkedPackages = await readStaticLinkedRoster(root)
+  const [{ declarations: bareDeclarations, malformed, clientManifests }, staticLinkedPackages] = await Promise.all([
+    Promise.resolve(readClientDeclarationsWithManifests(root)),
+    readStaticLinkedRoster(root),
+  ])
   const project = new TypeScriptProject(root, 'client')
-  const sourceFiles = project.sourceFiles()
-  const declarations = bareDeclarations.map((declaration): ClientDeclaration => {
-    const runtimeSourceUses = new Map<string, Set<string>>()
-    const runtimeSourceSpecifiers = new Map<string, Set<string>>()
-    const sourcePrefix = dirname(declaration.manifest) + '/src/'
-    for (const sourceFile of sourceFiles) {
-      if (sourceFile.isDeclarationFile) continue
-      const file = project.relativePath(sourceFile)
-      if (!file.startsWith(sourcePrefix)) continue
-      for (const name of collectSourceFileUses(sourceFile, true, 'package')) {
-        const locations = runtimeSourceUses.get(name) ?? new Set<string>()
-        locations.add(file)
-        runtimeSourceUses.set(name, locations)
-      }
-      for (const specifier of collectSourceFileUses(sourceFile, true, 'specifier')) {
-        const locations = runtimeSourceSpecifiers.get(specifier) ?? new Set<string>()
-        locations.add(file)
-        runtimeSourceSpecifiers.set(specifier, locations)
-      }
+
+  interface PackageBucket {
+    readonly isClientPackage: boolean
+    readonly sourceUses: Map<string, Set<string>>
+    readonly runtimeSourceUses: Map<string, Set<string>>
+    readonly runtimeSourceSpecifiers: Map<string, Set<string>>
+  }
+
+  const bucketsByDir = new Map<string, PackageBucket>()
+  for (const declaration of bareDeclarations) {
+    const dir = dirname(declaration.manifest)
+    bucketsByDir.set(dir, {
+      isClientPackage: declaration.manifest.startsWith('packages/client/'),
+      sourceUses: new Map(),
+      runtimeSourceUses: new Map(),
+      runtimeSourceSpecifiers: new Map(),
+    })
+  }
+
+  // Single-pass scan across loaded client program source files instead of O((D + P) * F) nested loops.
+  for (const sourceFile of project.sourceFiles()) {
+    if (sourceFile.isDeclarationFile) continue
+    const file = project.relativePath(sourceFile)
+    const srcIndex = file.indexOf('/src/')
+    if (srcIndex <= 0) continue
+    const bucket = bucketsByDir.get(file.slice(0, srcIndex))
+    if (bucket === undefined) continue
+    const summary = collectFileUseSummary(sourceFile)
+    for (const name of summary.runtimePackages) recordUseLocation(bucket.runtimeSourceUses, name, file)
+    for (const specifier of summary.runtimeSpecifiers) recordUseLocation(bucket.runtimeSourceSpecifiers, specifier, file)
+    if (bucket.isClientPackage) {
+      for (const name of summary.allPackages) recordUseLocation(bucket.sourceUses, name, file)
     }
+  }
+
+  const declarations = bareDeclarations.map((declaration): ClientDeclaration => {
+    const bucket = bucketsByDir.get(dirname(declaration.manifest))
+    if (bucket === undefined) return declaration
     return {
       ...declaration,
-      runtimeSourceUses: Object.fromEntries(
-        [...runtimeSourceUses].sort(([left], [right]) => left.localeCompare(right))
-          .map(([name, locations]) => [name, [...locations].sort()]),
-      ),
-      runtimeSourceSpecifiers: Object.fromEntries(
-        [...runtimeSourceSpecifiers].sort(([left], [right]) => left.localeCompare(right))
-          .map(([specifier, locations]) => [specifier, [...locations].sort()]),
-      ),
+      runtimeSourceUses: sortUseLocations(bucket.runtimeSourceUses),
+      runtimeSourceSpecifiers: sortUseLocations(bucket.runtimeSourceSpecifiers),
     }
   })
   const byManifest = new Map(declarations.map(entry => [entry.manifest, entry]))
@@ -600,38 +712,15 @@ async function readFacts(root: string): Promise<ClientPackageFacts> {
   for (const manifestPath of globSync(CLIENT_MANIFEST_GLOB, { cwd: root }).map(normalizePath).sort()) {
     const declaration = byManifest.get(manifestPath)
     if (declaration === undefined) throw new Error(GATE + ': no declaration facts for ' + manifestPath)
-    const manifest = JSON.parse(readFileSync(resolve(root, manifestPath), 'utf8')) as Manifest
+    const manifest = clientManifests.get(manifestPath)
+      ?? JSON.parse(readFileSync(resolve(root, manifestPath), 'utf8')) as Manifest
     if (typeof manifest.name !== 'string') throw new Error(GATE + ': ' + manifestPath + ' has no package name')
-    const sourceUses = new Map<string, Set<string>>()
-    const runtimeSourceUses = new Map<string, Set<string>>()
-    const packageDirectory = dirname(manifestPath)
-    const sourcePrefix = packageDirectory + '/src/'
-    for (const sourceFile of sourceFiles) {
-      if (sourceFile.isDeclarationFile) continue
-      const file = project.relativePath(sourceFile)
-      if (!file.startsWith(sourcePrefix)) continue
-      for (const name of collectSourceFileUses(sourceFile, false, 'package')) {
-        const locations = sourceUses.get(name) ?? new Set<string>()
-        locations.add(file)
-        sourceUses.set(name, locations)
-      }
-      for (const name of collectSourceFileUses(sourceFile, true, 'package')) {
-        const locations = runtimeSourceUses.get(name) ?? new Set<string>()
-        locations.add(file)
-        runtimeSourceUses.set(name, locations)
-      }
-    }
+    const bucket = bucketsByDir.get(dirname(manifestPath))
     packages.push({
       ...declaration,
       staticLinked: staticLinkedPackages.has(declaration.name),
-      sourceUses: Object.fromEntries(
-        [...sourceUses].sort(([left], [right]) => left.localeCompare(right))
-          .map(([name, locations]) => [name, [...locations].sort()]),
-      ),
-      runtimeSourceUses: Object.fromEntries(
-        [...runtimeSourceUses].sort(([left], [right]) => left.localeCompare(right))
-          .map(([name, locations]) => [name, [...locations].sort()]),
-      ),
+      sourceUses: bucket === undefined ? {} : sortUseLocations(bucket.sourceUses),
+      runtimeSourceUses: declaration.runtimeSourceUses,
       dependencies: manifest.dependencies ?? {},
       peerDependencies: manifest.peerDependencies ?? {},
       devDependencies: manifest.devDependencies ?? {},

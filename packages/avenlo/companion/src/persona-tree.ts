@@ -16,7 +16,7 @@ import type {
 } from './types.ts'
 
 /** Maximum number of objective `avenlo-memory` IDs bound to a single growth/insight node. */
-export const MAX_EVIDENCE_MEMORY_IDS = 8
+const MAX_EVIDENCE_MEMORY_IDS = 8
 
 /** Directed node inside a PersonaTree view (`trait` -> `pattern` -> `evidence`). */
 export interface PersonaTreeNode {
@@ -62,30 +62,42 @@ const VALID_LAYERS: ReadonlySet<string> = new Set(['evidence', 'pattern', 'trait
 const VALID_STREAMS: ReadonlySet<string> = new Set(['trait', 'subjective_insight'])
 const VALID_EVIDENCE_STATUSES: ReadonlySet<string> = new Set(['grounded', 'needs_review', 'demoted'])
 
-/** Validate whether a raw value is a legal {@link GrowthNodeLayer}. */
+/**
+ * Validate whether a raw value is a legal {@link GrowthNodeLayer}.
+ * @param value - Unknown candidate value to check.
+ * @returns `true` when `value` is `'evidence'`, `'pattern'`, or `'trait'`.
+ */
 export function isValidGrowthLayer(value: unknown): value is GrowthNodeLayer {
   return typeof value === 'string' && VALID_LAYERS.has(value)
 }
 
-/** Validate whether a raw value is a legal {@link GrowthStreamKind}. */
+/**
+ * Validate whether a raw value is a legal {@link GrowthStreamKind}.
+ * @param value - Unknown candidate value to check.
+ * @returns `true` when `value` is `'trait'` or `'subjective_insight'`.
+ */
 export function isValidGrowthStream(value: unknown): value is GrowthStreamKind {
   return typeof value === 'string' && VALID_STREAMS.has(value)
 }
 
-/** Validate whether a raw value is a legal {@link GrowthEvidenceStatus}. */
+/**
+ * Validate whether a raw value is a legal {@link GrowthEvidenceStatus}.
+ * @param value - Unknown candidate value to check.
+ * @returns `true` when `value` is `'grounded'`, `'needs_review'`, or `'demoted'`.
+ */
 export function isValidEvidenceStatus(value: unknown): value is GrowthEvidenceStatus {
   return typeof value === 'string' && VALID_EVIDENCE_STATUSES.has(value)
 }
 
 /** Infer the effective PersonaTree layer for a growth node, defaulting legacy flat items to `'trait'`. */
-export function inferGrowthLayer(item: Pick<GrowthTrait, 'layer' | 'parentId' | 'evidenceMemoryIds'>): GrowthNodeLayer {
+function inferGrowthLayer(item: Pick<GrowthTrait, 'layer' | 'parentId' | 'evidenceMemoryIds'>): GrowthNodeLayer {
   if (item.layer !== undefined) return item.layer
   if (item.parentId !== undefined) return 'pattern'
   return 'trait'
 }
 
 /** Infer the DualMem stream kind, defaulting legacy items to `'trait'`. */
-export function inferGrowthStream(item: Pick<GrowthTrait, 'stream'>): GrowthStreamKind {
+function inferGrowthStream(item: Pick<GrowthTrait, 'stream'>): GrowthStreamKind {
   return item.stream ?? 'trait'
 }
 
@@ -442,6 +454,10 @@ export function queryPersonaTree(
  *   (`evidenceStatus = 'demoted'`, weight clamped to `<= 0.5` so unpinned entries leave `visibleGrowth`).
  * - On `correct` / `undo` or partial `forget`: marks `evidenceStatus = 'needs_review'` and reduces weight.
  * - Propagates `needs_review` upward along `parentId` ancestors in PersonaTree so derived traits stay honest.
+ * @param traits - Current persisted growth/insight nodes.
+ * @param impact - Committed memory invalidation event descriptor.
+ * @param options - Optional existence predicate and timestamp override.
+ * @returns Updated node list together with changed, demoted, and flagged node IDs.
  */
 export function reconcileGrowthWithMemoryChange(
   traits: readonly GrowthTrait[],

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -12,6 +13,7 @@ import {
   executeRagliteReplace,
   executeRagliteSearch,
   RAGLITE_SCHEMA_VERSION,
+  RagliteSchemaError,
   stripPathBasenameStem,
 } from '../src/raglite/sqlite-index.ts'
 import { createNodeRagliteEngine, RagliteWorkspaceStore } from '../src/raglite/store.ts'
@@ -525,5 +527,180 @@ describe('RAGLite BM25F 3-field FTS5, isomorphic tokenizer, and v1->v2 vector-pr
     const versionSearch = executeRagliteSearch({ dbPath, query: '3.2', active, limit: 5 })
     expect(versionSearch.hits[0]?.path).toBe(versionTarget)
     expect((versionSearch.hits[0]?.score ?? 0) > (versionSearch.hits[1]?.score ?? 0)).toBe(true)
+  })
+
+  it('rejects foreign application_id, non-empty appId=0, and higher user_version=99 without mutating database headers or tables', () => {
+    const dummyActive = [{ path: 'doc.md', sha256: sha256Hex('doc.md') }]
+
+    // 1. Higher-version RAGLite database (user_version = 99 > RAGLITE_SCHEMA_VERSION)
+    const highVerPath = join(tempDir, 'higher-version.sqlite')
+    const highDb = new DatabaseSync(highVerPath)
+    highDb.exec(`
+      PRAGMA application_id = ${RAGLITE_APPLICATION_ID};
+      PRAGMA user_version = 99;
+      CREATE TABLE future_raglite_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT;
+      INSERT INTO future_raglite_meta (k, v) VALUES ('format', 'v99');
+    `)
+    highDb.close()
+
+    expect(() => executeRagliteSearch({ dbPath: highVerPath, query: 'test', active: dummyActive, limit: 5 })).toThrow(RagliteSchemaError)
+    expect(() => executeRagliteReplace({
+      dbPath: highVerPath,
+      source: {
+        path: 'doc.md',
+        sha256: sha256Hex('doc.md'),
+        format: 'text',
+        chunks: [{ startLine: 1, endLine: 1, section: 's', text: 'hello' }],
+      },
+    })).toThrow(RagliteSchemaError)
+    const verifyHigh = new DatabaseSync(highVerPath, { readOnly: true })
+    try {
+      expect(verifyHigh.prepare('PRAGMA application_id').get()?.application_id).toBe(RAGLITE_APPLICATION_ID)
+      expect(verifyHigh.prepare('PRAGMA user_version').get()?.user_version).toBe(99)
+      const tables = verifyHigh.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all().map(r => r.name)
+      expect(tables).toEqual(['future_raglite_meta'])
+    } finally {
+      verifyHigh.close()
+    }
+    expect(existsSync(`${highVerPath}-wal`)).toBe(false)
+
+    // 2. Foreign application_id (e.g. Codfish or arbitrary third-party SQLite app id)
+    const foreignAppPath = join(tempDir, 'foreign-appid.sqlite')
+    const foreignAppId = 0x434f4446
+    const foreignDb = new DatabaseSync(foreignAppPath)
+    foreignDb.exec(`
+      PRAGMA application_id = ${foreignAppId};
+      PRAGMA user_version = 2;
+      CREATE TABLE app_records (id INTEGER PRIMARY KEY, payload TEXT NOT NULL) STRICT;
+    `)
+    foreignDb.close()
+
+    expect(() => executeRagliteSearch({ dbPath: foreignAppPath, query: 'test', active: dummyActive, limit: 5 })).toThrow(RagliteSchemaError)
+    expect(() => executeRagliteReplace({
+      dbPath: foreignAppPath,
+      source: {
+        path: 'doc.md',
+        sha256: sha256Hex('doc.md'),
+        format: 'text',
+        chunks: [{ startLine: 1, endLine: 1, section: 's', text: 'hello' }],
+      },
+    })).toThrow(RagliteSchemaError)
+    const verifyForeign = new DatabaseSync(foreignAppPath, { readOnly: true })
+    try {
+      expect(verifyForeign.prepare('PRAGMA application_id').get()?.application_id).toBe(foreignAppId)
+      expect(verifyForeign.prepare('PRAGMA user_version').get()?.user_version).toBe(2)
+      const tables = verifyForeign.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all().map(r => r.name)
+      expect(tables).toEqual(['app_records'])
+    } finally {
+      verifyForeign.close()
+    }
+    expect(existsSync(`${foreignAppPath}-wal`)).toBe(false)
+
+    // 3. Populated non-empty SQLite database with application_id = 0 & user_version = 0
+    const populatedZeroPath = join(tempDir, 'populated-zero-appid.sqlite')
+    const zeroDb = new DatabaseSync(populatedZeroPath)
+    zeroDb.exec(`
+      CREATE TABLE user_notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+      INSERT INTO user_notes (body) VALUES ('preserve me untouched');
+    `)
+    zeroDb.close()
+
+    expect(() => executeRagliteSearch({ dbPath: populatedZeroPath, query: 'preserve', active: dummyActive, limit: 5 })).toThrow(RagliteSchemaError)
+    expect(() => executeRagliteReplace({
+      dbPath: populatedZeroPath,
+      source: {
+        path: 'doc.md',
+        sha256: sha256Hex('doc.md'),
+        format: 'text',
+        chunks: [{ startLine: 1, endLine: 1, section: 's', text: 'hello' }],
+      },
+    })).toThrow(RagliteSchemaError)
+    const verifyZero = new DatabaseSync(populatedZeroPath, { readOnly: true })
+    try {
+      expect(verifyZero.prepare('PRAGMA application_id').get()?.application_id).toBe(0)
+      expect(verifyZero.prepare('PRAGMA user_version').get()?.user_version).toBe(0)
+      const tables = verifyZero.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all().map(r => r.name)
+      expect(tables).toEqual(['user_notes'])
+      expect(verifyZero.prepare('SELECT body FROM user_notes').get()?.body).toBe('preserve me untouched')
+    } finally {
+      verifyZero.close()
+    }
+    expect(existsSync(`${populatedZeroPath}-wal`)).toBe(false)
+  })
+
+  it('upgrades schema v2 monotonically to RAGLITE_SCHEMA_VERSION v3', () => {
+    const dbPath = join(tempDir, 'raglite-v2-to-v3.sqlite')
+    const docPath = '.avenlo/knowledge/RateLimiterV2.md'
+    const sha = sha256Hex(docPath)
+    const docId = sha256Hex(`${docPath}\0${sha}`)
+    const chunkId = sha256Hex(`${docId}-0`)
+
+    const v2Db = new DatabaseSync(dbPath)
+    try {
+      v2Db.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA application_id = ${RAGLITE_APPLICATION_ID};
+        PRAGMA user_version = 2;
+        CREATE TABLE raglite_documents (
+          doc_id TEXT PRIMARY KEY,
+          path TEXT NOT NULL,
+          sha256 TEXT NOT NULL,
+          format TEXT NOT NULL,
+          chunk_hash TEXT NOT NULL,
+          UNIQUE (path, sha256)
+        ) STRICT;
+        CREATE TABLE raglite_chunks (
+          rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+          chunk_id TEXT NOT NULL UNIQUE,
+          doc_id TEXT NOT NULL,
+          chunk_index INTEGER NOT NULL,
+          section TEXT,
+          table_header TEXT,
+          body TEXT NOT NULL,
+          page INTEGER,
+          start_line INTEGER,
+          end_line INTEGER,
+          path_tokens TEXT NOT NULL DEFAULT '',
+          section_tokens TEXT NOT NULL DEFAULT '',
+          search_tokens TEXT NOT NULL
+        ) STRICT;
+        CREATE VIRTUAL TABLE raglite_chunks_fts USING fts5(
+          path_tokens,
+          section_tokens,
+          search_tokens,
+          content='raglite_chunks',
+          content_rowid='rowid',
+          tokenize='unicode61',
+          detail='column'
+        );
+      `)
+      v2Db.prepare(`
+        INSERT INTO raglite_documents (doc_id, path, sha256, format, chunk_hash)
+        VALUES (?, ?, ?, 'text', ?)
+      `).run(docId, docPath, sha, sha256Hex('v2'))
+      v2Db.prepare(`
+        INSERT INTO raglite_chunks (
+          rowid, chunk_id, doc_id, chunk_index, section, table_header, body, path_tokens, section_tokens, search_tokens
+        ) VALUES (1, ?, ?, 0, 'V2限流', NULL, 'RateLimiterV2 token bucket settings', 'legacy', 'legacy', 'legacy')
+      `).run(chunkId, docId)
+    } finally {
+      v2Db.close()
+    }
+
+    const res = executeRagliteSearch({
+      dbPath,
+      query: 'rate limiter v2',
+      active: [{ path: docPath, sha256: sha }],
+      limit: 5,
+    })
+    expect(res.hits[0]?.path).toBe(docPath)
+
+    closeRagliteDatabases(dbPath)
+    const verifyDb = new DatabaseSync(dbPath, { readOnly: true })
+    try {
+      expect(verifyDb.prepare('PRAGMA user_version').get()?.user_version).toBe(RAGLITE_SCHEMA_VERSION)
+    } finally {
+      verifyDb.close()
+    }
   })
 })
