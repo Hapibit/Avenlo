@@ -23,8 +23,7 @@
  * (`comboReference(...)`, `artifact.url.slice(1)`) is not traced:
  * `packages/client/modules/tests/node-half.client.spec.ts` owns the regression
  * signal for composed graph rows, batch descriptors, and the source-map trailer.
- *
- * Rationale: .agents/notes/implemented/architecture/2026-09-14-web-document-relative-app-routes.md.
+ * See `docs/subsystems/web-client.md`.
  */
 
 import { existsSync, globSync, readFileSync } from 'node:fs'

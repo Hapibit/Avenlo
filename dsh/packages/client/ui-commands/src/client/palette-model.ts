@@ -153,7 +153,7 @@ function scoreToken(token: string, candidate: string): number {
     let last = -1
     let matched = true
     for (let i = 0; i < token.length; i += 1) {
-      const found = word.indexOf(token[i]!, pos)
+      const found = word.indexOf(token.charAt(i), pos)
       if (found === -1) { matched = false; break }
       if (last !== -1 && found > last + 1) gaps += found - last - 1
       last = found
@@ -190,9 +190,8 @@ export function scorePaletteItem(item: PaletteItem, rawQuery: string): number {
   for (const token of tokens) {
     const stripped = token.startsWith('/') && token.length > 1 ? token.slice(1) : token
     let best = 0
-    for (let i = 0; i < fields.length; i += 1) {
+    for (const [i, field] of fields.entries()) {
       const weight = i === 0 ? 1.25 : i === 1 ? 1.15 : 1
-      const field = fields[i]!
       const direct = scoreToken(token, field)
       const withoutSlash = stripped !== token ? scoreToken(stripped, field) : 0
       const score = Math.max(direct, withoutSlash) * weight
@@ -286,7 +285,7 @@ export function buildPaletteItems(
       run: () => { actions.openPanel('plugins') },
     })
   }
-  if (snapshot.hasPluginMcpEntry || snapshot.settingsSections.has('mcp-servers')) {
+  if (snapshot.hasPluginMcpEntry) {
     items.push({
       id: 'nav:mcp-servers',
       category: 'navigation',
@@ -402,7 +401,7 @@ export function buildPaletteItems(
     .slice(0, MAX_RECENT_SESSIONS)
 
   for (const row of recentSessions) {
-    const rawTitle = (row.displayTitle ?? row.title ?? '').trim()
+    const rawTitle = row.displayTitle.trim()
     const title = rawTitle !== '' ? rawTitle : t('palette.session.untitled')
     const ownerWorkspace = workspaceBySession.get(row.id)
     const isCurrent = row.id === snapshot.activeSessionId && snapshot.activePanelId === null
@@ -502,8 +501,14 @@ export function groupPaletteItems(
   t: TranslateNS<'command'>,
 ): readonly PaletteGroup[] {
   const trimmed = query.trim()
-  const buckets = new Map<PaletteCategory, PaletteItem[]>()
-  for (const category of CATEGORY_ORDER) buckets.set(category, [])
+  const buckets: Record<PaletteCategory, PaletteItem[]> = {
+    quick: [],
+    navigation: [],
+    workspaces: [],
+    sessions: [],
+    commands: [],
+    theme: [],
+  }
 
   const groupBestScore = new Map<PaletteCategory, number>()
 
@@ -512,10 +517,10 @@ export function groupPaletteItems(
       .filter(item => item.quickOrder !== undefined)
       .sort((a, b) => (a.quickOrder ?? 999) - (b.quickOrder ?? 999))
     const quickIds = new Set(quick.map(item => item.id))
-    buckets.get('quick')!.push(...quick)
+    buckets.quick.push(...quick)
     for (const item of items) {
       if (quickIds.has(item.id)) continue
-      buckets.get(item.category)!.push(item)
+      buckets[item.category].push(item)
     }
   } else {
     const scored = items
@@ -523,7 +528,7 @@ export function groupPaletteItems(
       .filter(entry => entry.score > 0)
       .sort((left, right) => right.score - left.score || left.index - right.index)
     for (const entry of scored) {
-      buckets.get(entry.item.category)!.push(entry.item)
+      buckets[entry.item.category].push(entry.item)
       const prev = groupBestScore.get(entry.item.category) ?? 0
       if (entry.score > prev) groupBestScore.set(entry.item.category, entry.score)
     }
@@ -536,7 +541,7 @@ export function groupPaletteItems(
 
   const groups: PaletteGroup[] = []
   for (const category of orderedCategories) {
-    const list = buckets.get(category)!
+    const list = buckets[category]
     if (list.length === 0) continue
     groups.push({
       id: category,
@@ -566,7 +571,7 @@ interface RuntimeWorkspaceSnapshot {
     readonly name?: string
     readonly directory?: string
     readonly path?: string
-    readonly sessionIds: readonly SessionId[]
+    readonly sessionIds?: readonly SessionId[] | undefined
   }[]
   readonly archivedSessionIds: readonly SessionId[]
 }
@@ -594,8 +599,10 @@ interface RuntimePluginNavigationService {
 interface RuntimeSettingsStoreInstance {
   readonly actions?: {
     open?(): void
+    close?(): void
     openSection?(id: string): void
   }
+  dispose?(): void
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -627,48 +634,86 @@ function isRuntimeThemeService(value: unknown): value is RuntimeThemeService {
 
 function isRuntimePluginNavigationService(value: unknown): value is RuntimePluginNavigationService {
   return isObject(value) && typeof value.openList === 'function'
+    && (value.openMcp === undefined || typeof value.openMcp === 'function')
+}
+
+interface RuntimeSlotEntry {
+  readonly options: { readonly id?: string; readonly key?: string }
+  readonly store?: { readonly create?: () => RuntimeSettingsStoreInstance }
+}
+
+function isUnknownArray(value: unknown): value is readonly unknown[] {
+  return Array.isArray(value)
+}
+
+function isRuntimeSlotEntry(value: unknown): value is RuntimeSlotEntry {
+  return isObject(value) && isObject(value.options)
+}
+
+const OPTIONAL_PALETTE_SERVICES: ReadonlySet<string> = new Set([
+  'layout',
+  'workspaces',
+  'uiWorkspace',
+  'theme',
+  'pluginNavigation',
+])
+
+function readContextService(ctx: ClientContext, name: string): unknown {
+  const value: unknown = ctx.get(name)
+  return value
 }
 
 function readLayoutService(ctx: ClientContext): RuntimeLayoutService | undefined {
-  const value: unknown = ctx.get('layout' as never)
+  const value = readContextService(ctx, 'layout')
   return isRuntimeLayoutService(value) ? value : undefined
 }
 
 function readWorkspacesService(ctx: ClientContext): RuntimeWorkspacesService | undefined {
-  const value: unknown = ctx.get('workspaces' as never)
+  const value = readContextService(ctx, 'workspaces')
   return isRuntimeWorkspacesService(value) ? value : undefined
 }
 
 function readUiWorkspaceService(ctx: ClientContext): RuntimeUiWorkspaceService | undefined {
-  const value: unknown = ctx.get('uiWorkspace' as never)
+  const value = readContextService(ctx, 'uiWorkspace')
   return isRuntimeUiWorkspaceService(value) ? value : undefined
 }
 
 function readThemeService(ctx: ClientContext): RuntimeThemeService | undefined {
-  const value: unknown = ctx.get('theme' as never)
+  const value = readContextService(ctx, 'theme')
   return isRuntimeThemeService(value) ? value : undefined
 }
 
 function readPluginNavigationService(ctx: ClientContext): RuntimePluginNavigationService | undefined {
-  const value: unknown = ctx.get('pluginNavigation' as never)
+  const value = readContextService(ctx, 'pluginNavigation')
   return isRuntimePluginNavigationService(value) ? value : undefined
 }
 
-function readSlotEntries(ctx: ClientContext, slotName: string): readonly {
-  readonly options: { readonly id?: string; readonly key?: string }
-  readonly store?: { create?: () => RuntimeSettingsStoreInstance }
-}[] {
-  const slots: unknown = ctx.get('slots' as never)
-  if (!isObject(slots) || typeof slots.entries !== 'function') return []
-  const result: unknown = (slots.entries as (name: string) => unknown)(slotName)
-  return Array.isArray(result) ? result : []
+function readSlotEntries(ctx: ClientContext, slotName: string): readonly RuntimeSlotEntry[] {
+  const slots = readContextService(ctx, 'slots')
+  if (!isObject(slots)) return []
+  const entriesFn: unknown = Reflect.get(slots, 'entries')
+  if (typeof entriesFn !== 'function') return []
+  const result: unknown = Reflect.apply(entriesFn, slots, [slotName])
+  if (!isUnknownArray(result)) return []
+  return result.filter(isRuntimeSlotEntry)
 }
 
 function subscribeSlot(ctx: ClientContext, slotName: string, listener: () => void): () => void {
-  const slots: unknown = ctx.get('slots' as never)
-  if (!isObject(slots) || typeof slots.subscribe !== 'function') return () => {}
-  const dispose: unknown = (slots.subscribe as (name: string, fn: () => void) => unknown)(slotName, listener)
-  return typeof dispose === 'function' ? dispose as () => void : () => {}
+  const slots = readContextService(ctx, 'slots')
+  if (!isObject(slots)) return () => {}
+  const subscribeFn: unknown = Reflect.get(slots, 'subscribe')
+  if (typeof subscribeFn !== 'function') return () => {}
+  const dispose: unknown = Reflect.apply(subscribeFn, slots, [slotName, listener])
+  if (typeof dispose !== 'function') return () => {}
+  return () => { Reflect.apply(dispose, undefined, []) }
+}
+
+function subscribeThemeChange(ctx: ClientContext, listener: () => void): () => void {
+  const onFn: unknown = Reflect.get(ctx, 'on')
+  if (typeof onFn !== 'function') return () => {}
+  const dispose: unknown = Reflect.apply(onFn, ctx, ['theme/change', listener])
+  if (typeof dispose !== 'function') return () => {}
+  return () => { Reflect.apply(dispose, undefined, []) }
 }
 
 function isThemePreference(value: string): value is PaletteThemePreference {
@@ -710,11 +755,6 @@ export function createPaletteAdapter(
       if (typeof entry.options.id === 'string') settingsSections.add(entry.options.id)
     }
 
-    const pluginTabs = new Set<string>()
-    for (const entry of readSlotEntries(ctx, 'plugins.tab')) {
-      if (typeof entry.options.id === 'string') pluginTabs.add(entry.options.id)
-    }
-
     const settingsEntries = readSlotEntries(ctx, 'sidebar.settings')
     const hasSettingsShell = settingsEntries.length > 0
 
@@ -741,7 +781,7 @@ export function createPaletteAdapter(
       settingsSections,
       hasSettingsShell,
       hasNewSession: uiWorkspace !== undefined,
-      hasPluginMcpEntry: pluginTabs.has('mcp-servers') || readPluginNavigationService(ctx)?.openMcp !== undefined,
+      hasPluginMcpEntry: readPluginNavigationService(ctx)?.openMcp !== undefined,
       workspaces,
       sessions: allSessions,
       archivedSessionIds,
@@ -760,20 +800,60 @@ export function createPaletteAdapter(
   }
 
   const startWatching = (): void => {
+    cached = compute()
+    let offLayout: (() => void) | undefined
+    let boundLayout: RuntimeLayoutService | undefined
+    let offWorkspaces: (() => void) | undefined
+    let boundWorkspaces: RuntimeWorkspacesService | undefined
+
+    const syncLayout = (): void => {
+      const next = readLayoutService(ctx)
+      if (next === boundLayout) return
+      offLayout?.()
+      offLayout = undefined
+      boundLayout = next
+      if (next !== undefined) offLayout = next.panelInfo.subscribe(refresh)
+    }
+
+    const syncWorkspaces = (): void => {
+      const next = readWorkspacesService(ctx)
+      if (next === boundWorkspaces) return
+      offWorkspaces?.()
+      offWorkspaces = undefined
+      boundWorkspaces = next
+      if (next !== undefined) offWorkspaces = next.list.subscribe(refresh)
+    }
+
+    syncLayout()
+    syncWorkspaces()
+
     const disposers: Array<() => void> = [
       sessions.list.subscribe(refresh),
       commandUi.subscribePalette(refresh),
       subscribeSlot(ctx, 'main', refresh),
       subscribeSlot(ctx, 'settings.section', refresh),
       subscribeSlot(ctx, 'sidebar.settings', refresh),
-      subscribeSlot(ctx, 'plugins.tab', refresh),
+      subscribeThemeChange(ctx, refresh),
+      ctx.on('internal/service', (name) => {
+        if (name === 'layout') {
+          syncLayout()
+          refresh()
+        } else if (name === 'workspaces') {
+          syncWorkspaces()
+          refresh()
+        } else if (OPTIONAL_PALETTE_SERVICES.has(name)) {
+          refresh()
+        }
+      }),
+      () => {
+        offLayout?.()
+        offLayout = undefined
+        boundLayout = undefined
+        offWorkspaces?.()
+        offWorkspaces = undefined
+        boundWorkspaces = undefined
+      },
     ]
-    const layout = readLayoutService(ctx)
-    if (layout !== undefined) disposers.push(layout.panelInfo.subscribe(refresh))
-    const workspacesService = readWorkspacesService(ctx)
-    if (workspacesService !== undefined) disposers.push(workspacesService.list.subscribe(refresh))
-    const offTheme = (ctx.on as (event: string, listener: () => void) => () => void)('theme/change', refresh)
-    disposers.push(offTheme)
     activeDisposers = disposers
   }
 
@@ -782,20 +862,45 @@ export function createPaletteAdapter(
     activeDisposers = []
   }
 
+  ctx.effect(() => stopWatching, 'ui-commands: palette watchers')
+
   const openSettings = (sectionId?: string): void => {
     const entry = readSlotEntries(ctx, 'sidebar.settings')[0]
     const instance = entry?.store?.create?.()
-    if (sectionId !== undefined && typeof instance?.actions?.openSection === 'function') {
-      instance.actions.openSection(sectionId)
-      return
+    if (instance === undefined) return
+    try {
+      if (sectionId !== undefined && typeof instance.actions?.openSection === 'function') {
+        instance.actions.openSection(sectionId)
+        return
+      }
+      if (typeof instance.actions?.open === 'function') {
+        instance.actions.open()
+      }
+    } finally {
+      if (typeof instance.dispose === 'function') {
+        instance.dispose()
+      }
     }
-    if (typeof instance?.actions?.open === 'function') {
-      instance.actions.open()
+  }
+
+  const closeSettings = (): void => {
+    const entry = readSlotEntries(ctx, 'sidebar.settings')[0]
+    const instance = entry?.store?.create?.()
+    if (instance === undefined) return
+    try {
+      if (typeof instance.actions?.close === 'function') {
+        instance.actions.close()
+      }
+    } finally {
+      if (typeof instance.dispose === 'function') {
+        instance.dispose()
+      }
     }
   }
 
   const actions: CommandPaletteActions = {
     startSession: (workspaceId) => {
+      closeSettings()
       const uiWorkspace = readUiWorkspaceService(ctx)
       if (uiWorkspace !== undefined) {
         uiWorkspace.startSession(workspaceId)
@@ -804,6 +909,7 @@ export function createPaletteAdapter(
       readLayoutService(ctx)?.selectPanel(null)
     },
     openPanel: (panelId) => {
+      closeSettings()
       const layout = readLayoutService(ctx)
       if (layout === undefined) return
       if (panelId === 'plugins') {
@@ -815,42 +921,34 @@ export function createPaletteAdapter(
       }
       try {
         layout.selectPanel(panelId)
-      } catch {
-        // Panel may have been unregistered concurrently; fail safely.
+      } catch (error: unknown) {
+        ctx.logger.warn('command palette: selectPanel(%s) failed', panelId ?? 'null')
+        ctx.logger.warn(error)
       }
     },
     openMcpServers: () => {
-      const pluginNav = readPluginNavigationService(ctx)
-      if (pluginNav?.openMcp !== undefined) {
-        pluginNav.openMcp()
-        return
-      }
-      const settingsSections = new Set(
-        readSlotEntries(ctx, 'settings.section')
-          .map(entry => entry.options.id)
-          .filter((id): id is string => typeof id === 'string'),
-      )
-      if (settingsSections.has('mcp-servers')) {
-        openSettings('mcp-servers')
-        return
-      }
-      if (pluginNav !== undefined) {
-        pluginNav.openList()
-      }
+      closeSettings()
+      readPluginNavigationService(ctx)?.openMcp?.()
     },
     openSettings,
     openWorkspace: (workspaceId) => {
+      closeSettings()
       const uiWorkspace = readUiWorkspaceService(ctx)
       if (uiWorkspace === undefined) return
       readLayoutService(ctx)?.selectPanel(null)
-      void uiWorkspace.openWorkspace(workspaceId).catch(() => {})
+      void uiWorkspace.openWorkspace(workspaceId).catch((error: unknown) => {
+        ctx.logger.warn('command palette: openWorkspace(%s) failed', workspaceId)
+        ctx.logger.warn(error)
+      })
     },
     openSession: (sessionId) => {
+      closeSettings()
       const uiWorkspace = readUiWorkspaceService(ctx)
       readLayoutService(ctx)?.selectPanel(null)
       uiWorkspace?.openSession(sessionId)
     },
     invokeCommand: (sessionId, name) => {
+      closeSettings()
       readLayoutService(ctx)?.selectPanel(null)
       return commandUi.invokeFromPalette(sessionId, name)
     },
@@ -859,8 +957,9 @@ export function createPaletteAdapter(
       if (theme === undefined) return
       try {
         theme.setTheme(preference)
-      } catch {
-        // Unknown theme preference; fail safely.
+      } catch (error: unknown) {
+        ctx.logger.warn('command palette: setTheme(%s) failed', preference)
+        ctx.logger.warn(error)
       }
     },
   }

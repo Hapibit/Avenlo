@@ -257,16 +257,17 @@ export function MemoryHealthPanel({
     }
   }
 
+  const empty = report?.summary.activeCount === 0
   const score = report === null ? 0 : clampScore(report.score)
   const controlsDisabled = loading || staging || busy
   const flakyProcedures = report?.flakyProcedures ?? []
   const attentionAndRotTotal = report === null
     ? 0
     : report.summary.attentionCount + report.summary.rotCandidateCount + flakyProcedures.length
-  const canStageHygiene = report !== null
+  const canStageHygiene = !empty && report !== null
     && report.summary.duplicateClusterCount > 0
     && onStageHygiene !== undefined
-  const hasDiagnostics = report !== null && (
+  const hasDiagnostics = !empty && report !== null && (
     report.duplicates.length > 0
     || report.contradictions.length > 0
     || report.needsAttention.length > 0
@@ -286,13 +287,13 @@ export function MemoryHealthPanel({
     <section
       className={css.healthPanel}
       data-avenlo-memory-health=""
-      data-grade={report?.grade}
+      data-grade={empty ? undefined : report?.grade}
       data-compact={compact ? 'true' : undefined}
       aria-label={t('healthPanelAria')}
     >
       <div className={css.heroBar} data-multi-action={canStageHygiene ? 'true' : undefined}>
         <div className={css.scoreCluster}>
-          {report !== null && (
+          {report !== null && !empty && (
             <div className={css.ringWrap} data-grade={report.grade}>
               <progress
                 className={css.healthMeter}
@@ -308,7 +309,8 @@ export function MemoryHealthPanel({
           )}
           <div className={css.scoreMeta}>
             <h3 className={css.title}>{t('healthPanelTitle')}</h3>
-            {report !== null && (
+            {empty && <span className={css.emptyHint}>{t('healthEmpty')}</span>}
+            {report !== null && !empty && (
               <div className={css.subMetaRow}>
                 <span className={css.gradeBadge} data-grade={report.grade}>
                   <span className={css.gradeDot} aria-hidden="true" />
@@ -323,7 +325,7 @@ export function MemoryHealthPanel({
           </div>
         </div>
 
-        {report !== null && (
+        {report !== null && !empty && (
           <dl className={css.kpiStrip}>
             <div
               className={css.kpiItem}

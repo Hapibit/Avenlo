@@ -6,7 +6,6 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
 import z from '@deepseek-ai/schemastery'
 import {
@@ -22,6 +21,7 @@ import {
   truncateUtf8Bytes,
 } from './readonly-ptc.ts'
 import type {
+  CollectedReadonlyTool,
   ReadonlyPtcBindingFunction,
   ReadonlyPtcBindingNamespace,
   ReadonlyPtcJsonValue,
@@ -42,7 +42,13 @@ import {
   AVENLO_TOOLS_SEARCH_NAME,
   AvenloToolDeferralConfigSchema,
   DEFAULT_EAGER_AVENLO_TOOLS,
+  DEFAULT_EAGER_INHERITED_TOOLS,
+  DEFAULT_PREWARM_TTL_TURNS,
+  DEFERRED_TOOL_CATEGORIES,
   default as AvenloToolDeferralService,
+  clearToolSearchIndexCache,
+  detectPlainLanguageToolPrewarm,
+  getToolSearchIndexCacheStats,
   measureToolDeferralSavings,
   searchDeferredTools,
   tokenizeToolSearchText,
@@ -50,6 +56,7 @@ import {
 import type {
   AvenloToolDeferralConfig,
   AvenloToolDeferralContract,
+  DeferredReadonlyToolDescriptor,
   DeferredToolRegisterOptions,
   DeferredToolSearchHit,
   IndexedDeferredTool,
@@ -69,6 +76,9 @@ export {
   AvenloToolDeferralConfigSchema,
   AvenloToolDeferralService,
   DEFAULT_EAGER_AVENLO_TOOLS,
+  DEFAULT_EAGER_INHERITED_TOOLS,
+  DEFAULT_PREWARM_TTL_TURNS,
+  DEFERRED_TOOL_CATEGORIES,
   DEFAULT_MAX_WIDGET_BYTES,
   EXPLAIN_META_KIND,
   EXPLAIN_TOOL_NAME,
@@ -80,7 +90,10 @@ export {
   READONLY_PTC_EXCLUDED_TOOLS,
   READONLY_PTC_TIMEOUT_MS,
   READONLY_PTC_TOOL_NAME,
+  clearToolSearchIndexCache,
   collectReadonlyTools,
+  detectPlainLanguageToolPrewarm,
+  getToolSearchIndexCacheStats,
   measureToolDeferralSavings,
   peekPtcRuntime,
   prepareExplainWidgetMeta,
@@ -93,6 +106,8 @@ export {
 export type {
   AvenloToolDeferralConfig,
   AvenloToolDeferralContract,
+  CollectedReadonlyTool,
+  DeferredReadonlyToolDescriptor,
   DeferredToolRegisterOptions,
   DeferredToolSearchHit,
   ExplainLimits,
@@ -126,11 +141,6 @@ export const Config: z<Config> = z.object({
 /** Cordis plugin name. */
 export const name = 'avenlo-explain'
 
-const INLINE_EXPLANATIONS_GUIDE = [
-  '当讲解涉及多变量交互、状态流转、算法推演或公式直觉（且非极简直答场景）时，调用 avenlo_explain_widget 构建自包含（无外链/CDN）自由交互探索实验台（带默认参数、滑块/步进器）；禁止强行插入测验，仅在已获准记忆内构造类比并严禁臆测背景。',
-  '容器自适应且禁写 height: 100vh; overflow-y: auto 内部滚动陷阱，配色遵循 --avenlo-explain-{fg,bg,surface,muted,border,primary,primary-fg} 与 [data-ds-dark-theme]，禁止在微件底部重复手写通用反馈或追问按钮；回传走 window.avenloExplain.{setState,fillPrompt,sendPrompt,reportReaction}（explored/aha/confused）与 window.avenloMath。',
-].join('\n')
-
 /**
  * Mount `avenlo_explain_widget` on all live and newly created root Agents.
  * @param ctx - Host plugin fiber context.
@@ -143,29 +153,6 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   })
 
   const maxWidgetBytes = config.maxWidgetBytes ?? DEFAULT_MAX_WIDGET_BYTES
-
-  ctx.inject(['systemPrompt'], (scope) => {
-    scope.on('system-prompt/assemble', async (_assembly, _context, next) => {
-      const assembly = await next()
-      if (!assembly.tools.some(tool => tool.name === EXPLAIN_TOOL_NAME)) return assembly
-      if (assembly.sections.some(section => section.name === 'avenlo:inline-explanations')) return assembly
-      const section = {
-        name: 'avenlo:inline-explanations',
-        interpolate: false,
-        text: INLINE_EXPLANATIONS_GUIDE,
-      }
-      const nextSections = [...assembly.sections]
-      const insertAt = nextSections.findIndex(
-        item => item.name === 'avenlo:editable-graphs' || item.name === 'avenlo:voice-spoken',
-      )
-      if (insertAt === -1) nextSections.push(section)
-      else nextSections.splice(insertAt, 0, section)
-      return {
-        ...assembly,
-        sections: nextSections,
-      }
-    })
-  })
 
   await ctx.inject(['agents', 'tools'], (scope) => {
     const installed = new Map<Agent, () => void>()

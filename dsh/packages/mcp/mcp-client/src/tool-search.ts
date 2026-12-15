@@ -270,6 +270,28 @@ interface IndexedToolDocument {
   readonly docLength: number
 }
 
+/** Precomputed inverted-index posting for one term in one document. */
+interface TermPosting {
+  readonly doc: IndexedToolDocument
+  readonly tf: number
+}
+
+/** Binary search lower bound for prefix lookup over a sorted vocabulary array. */
+function lowerBound(vocab: readonly string[], target: string): number {
+  let lo = 0
+  let hi = vocab.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    // oxlint-disable-next-line typescript/no-non-null-assertion -- mid is strictly within [lo, hi).
+    if (vocab[mid]! < target) {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  return lo
+}
+
 /** Add weighted tokens from one field into a document's term-frequency map. */
 function accumulateFieldTokens(termFreqs: Map<string, number>, tokens: readonly string[], weight: number): number {
   let addedWeight = 0
@@ -287,7 +309,11 @@ function accumulateFieldTokens(termFreqs: Map<string, number>, tokens: readonly 
  */
 export class McpToolSearchIndex {
   private readonly docs: IndexedToolDocument[]
-  private readonly docFreq: Map<string, number>
+  private readonly postings: Map<string, TermPosting[]>
+  private readonly sortedVocab: string[]
+  private readonly idfByTerm: Map<string, number>
+  private readonly docsByLowerName: Map<string, IndexedToolDocument[]>
+  private readonly docsByPublicName: Map<string, IndexedToolDocument[]>
   private readonly avgDocLength: number
   /** Total number of tools indexed. */
   readonly size: number
@@ -304,8 +330,10 @@ export class McpToolSearchIndex {
    * @returns `true` if the tool transitioned from deferred to active.
    */
   markActivated(publicName: string): boolean {
-    for (const doc of this.docs) {
-      if (doc.entry.publicName === publicName && doc.entry.deferred) {
+    const matched = this.docsByPublicName.get(publicName)
+    if (matched === undefined) return false
+    for (const doc of matched) {
+      if (doc.entry.deferred) {
         doc.entry.deferred = false
         this._deferredCount = Math.max(0, this._deferredCount - 1)
         return true
@@ -321,8 +349,17 @@ export class McpToolSearchIndex {
   constructor(entries: readonly McpToolIndexEntry[]) {
     const docs: IndexedToolDocument[] = []
     const docFreq = new Map<string, number>()
+    const postings = new Map<string, TermPosting[]>()
+    const docsByLowerName = new Map<string, IndexedToolDocument[]>()
+    const docsByPublicName = new Map<string, IndexedToolDocument[]>()
     let totalDocLength = 0
     let deferredCount = 0
+
+    const pushMap = (map: Map<string, IndexedToolDocument[]>, key: string, doc: IndexedToolDocument): void => {
+      const bucket = map.get(key)
+      if (bucket === undefined) map.set(key, [doc])
+      else bucket.push(doc)
+    }
 
     for (const entry of entries) {
       if (entry.deferred) deferredCount += 1
@@ -335,22 +372,44 @@ export class McpToolSearchIndex {
       }
       docLength += accumulateFieldTokens(termFreqs, tokenizeToolText(entry.description), WEIGHT_DESCRIPTION)
 
-      for (const term of termFreqs.keys()) {
-        docFreq.set(term, (docFreq.get(term) ?? 0) + 1)
-      }
       totalDocLength += docLength
-      docs.push({
+      const rawNameLower = entry.rawName.toLowerCase()
+      const publicNameLower = entry.publicName.toLowerCase()
+      const doc: IndexedToolDocument = {
         entry,
         parameters: summarizeInputSchemaParameters(entry.inputSchema),
-        rawNameLower: entry.rawName.toLowerCase(),
-        publicNameLower: entry.publicName.toLowerCase(),
+        rawNameLower,
+        publicNameLower,
         termFreqs,
         docLength,
-      })
+      }
+      docs.push(doc)
+      pushMap(docsByPublicName, entry.publicName, doc)
+      pushMap(docsByLowerName, rawNameLower, doc)
+      if (publicNameLower !== rawNameLower) {
+        pushMap(docsByLowerName, publicNameLower, doc)
+      }
+
+      for (const [term, tf] of termFreqs) {
+        docFreq.set(term, (docFreq.get(term) ?? 0) + 1)
+        const list = postings.get(term)
+        if (list === undefined) postings.set(term, [{ doc, tf }])
+        else list.push({ doc, tf })
+      }
+    }
+
+    const corpusSize = docs.length
+    const idfByTerm = new Map<string, number>()
+    for (const [term, df] of docFreq) {
+      idfByTerm.set(term, Math.log(1 + (corpusSize - df + 0.5) / (df + 0.5)))
     }
 
     this.docs = docs
-    this.docFreq = docFreq
+    this.postings = postings
+    this.sortedVocab = [...docFreq.keys()].sort()
+    this.idfByTerm = idfByTerm
+    this.docsByLowerName = docsByLowerName
+    this.docsByPublicName = docsByPublicName
     this.size = docs.length
     this._deferredCount = deferredCount
     this.avgDocLength = docs.length > 0 && totalDocLength > 0 ? totalDocLength / docs.length : 1
@@ -358,7 +417,8 @@ export class McpToolSearchIndex {
 
   /**
    * Rank indexed tools against a keyword query using smoothed Okapi BM25 with
-   * field weighting, exact-name boosting, and ASCII prefix fallback.
+   * field weighting, exact-name boosting, and O(log V + hits) sorted-vocabulary
+   * ASCII prefix matching.
    * @param query - Free-text keyword query in English, Chinese, or identifier form.
    * @param options - Optional top-K limit and deferred-only filter.
    * @returns Up to `limit` matching tools sorted from highest to lowest relevance.
@@ -369,12 +429,13 @@ export class McpToolSearchIndex {
       ? DEFAULT_SEARCH_TOP_K
       : Math.max(1, Math.min(MAX_SEARCH_TOP_K, Math.trunc(rawLimit)))
     const deferredOnly = options?.deferredOnly === true
-    const candidates = deferredOnly ? this.docs.filter(doc => doc.entry.deferred) : this.docs
-    if (candidates.length === 0) return []
+    if (this.docs.length === 0) return []
+    if (deferredOnly && this._deferredCount === 0) return []
 
     const trimmed = query.trim()
     if (trimmed.length === 0) {
-      return [...candidates]
+      const candidates = deferredOnly ? this.docs.filter(doc => doc.entry.deferred) : [...this.docs]
+      return candidates
         .sort((a, b) => {
           if (a.entry.deferred !== b.entry.deferred) return a.entry.deferred ? -1 : 1
           return a.entry.rawName.localeCompare(b.entry.rawName)
@@ -393,40 +454,80 @@ export class McpToolSearchIndex {
     const queryTerms = [...new Set(tokenizeToolText(trimmed))]
     if (queryTerms.length === 0) return []
     const normalizedQuery = trimmed.toLowerCase()
-    const corpusSize = this.docs.length
+
+    const docScores = new Map<IndexedToolDocument, number>()
+    const lengthNormByDoc = new Map<IndexedToolDocument, number>()
+    const getLengthNorm = (doc: IndexedToolDocument): number => {
+      let norm = lengthNormByDoc.get(doc)
+      if (norm === undefined) {
+        norm = BM25_K1 * (1 - BM25_B + BM25_B * (doc.docLength / this.avgDocLength))
+        lengthNormByDoc.set(doc, norm)
+      }
+      return norm
+    }
+
+    for (const term of queryTerms) {
+      const isPrefixEligible = term.length >= 3 && ASCII_WORD_PATTERN.test(term)
+      const exactPostings = this.postings.get(term)
+      let exactMatchedDocs: Set<IndexedToolDocument> | undefined
+      if (exactPostings !== undefined) {
+        const idf = this.idfByTerm.get(term) ?? 0
+        for (const posting of exactPostings) {
+          const doc = posting.doc
+          if (deferredOnly && !doc.entry.deferred) continue
+          const lengthNorm = getLengthNorm(doc)
+          const contrib = idf * ((posting.tf * (BM25_K1 + 1)) / (posting.tf + lengthNorm))
+          docScores.set(doc, (docScores.get(doc) ?? 0) + contrib)
+          if (isPrefixEligible) {
+            exactMatchedDocs ??= new Set()
+            exactMatchedDocs.add(doc)
+          }
+        }
+      }
+
+      if (isPrefixEligible) {
+        const bestPrefixByDoc = new Map<IndexedToolDocument, number>()
+        const startIdx = lowerBound(this.sortedVocab, term)
+        for (let i = startIdx; i < this.sortedVocab.length; i += 1) {
+          // oxlint-disable-next-line typescript/no-non-null-assertion -- bounded by loop condition.
+          const docTerm = this.sortedVocab[i]!
+          if (!docTerm.startsWith(term)) break
+          if (docTerm === term) continue
+          const idf = this.idfByTerm.get(docTerm) ?? 0
+          const termPostings = this.postings.get(docTerm)
+          if (termPostings === undefined) continue
+          for (const posting of termPostings) {
+            const doc = posting.doc
+            if (deferredOnly && !doc.entry.deferred) continue
+            if (exactMatchedDocs?.has(doc) === true) continue
+            const lengthNorm = getLengthNorm(doc)
+            const partial = PREFIX_MATCH_WEIGHT * idf * ((posting.tf * (BM25_K1 + 1)) / (posting.tf + lengthNorm))
+            const prevBest = bestPrefixByDoc.get(doc) ?? 0
+            if (partial > prevBest) {
+              bestPrefixByDoc.set(doc, partial)
+            }
+          }
+        }
+        for (const [doc, bestPrefix] of bestPrefixByDoc) {
+          if (bestPrefix > 0) {
+            docScores.set(doc, (docScores.get(doc) ?? 0) + bestPrefix)
+          }
+        }
+      }
+    }
+
+    const exactNameMatches = this.docsByLowerName.get(normalizedQuery)
+    if (exactNameMatches !== undefined) {
+      for (const doc of exactNameMatches) {
+        if (deferredOnly && !doc.entry.deferred) continue
+        docScores.set(doc, (docScores.get(doc) ?? 0) + EXACT_NAME_BOOST)
+      }
+    }
 
     const scored: { doc: IndexedToolDocument; score: number }[] = []
-    for (const doc of candidates) {
-      let score = 0
-      const lengthNorm = BM25_K1 * (1 - BM25_B + BM25_B * (doc.docLength / this.avgDocLength))
-
-      for (const term of queryTerms) {
-        const exactTf = doc.termFreqs.get(term)
-        if (exactTf !== undefined && exactTf > 0) {
-          const df = this.docFreq.get(term) ?? 0
-          const idf = Math.log(1 + (corpusSize - df + 0.5) / (df + 0.5))
-          score += idf * ((exactTf * (BM25_K1 + 1)) / (exactTf + lengthNorm))
-          continue
-        }
-        if (term.length >= 3 && ASCII_WORD_PATTERN.test(term)) {
-          let bestPrefix = 0
-          for (const [docTerm, docTf] of doc.termFreqs) {
-            if (!docTerm.startsWith(term)) continue
-            const df = this.docFreq.get(docTerm) ?? 1
-            const idf = Math.log(1 + (corpusSize - df + 0.5) / (df + 0.5))
-            const partial = PREFIX_MATCH_WEIGHT * idf * ((docTf * (BM25_K1 + 1)) / (docTf + lengthNorm))
-            if (partial > bestPrefix) bestPrefix = partial
-          }
-          score += bestPrefix
-        }
-      }
-
-      if (doc.rawNameLower === normalizedQuery || doc.publicNameLower === normalizedQuery) {
-        score += EXACT_NAME_BOOST
-      }
-
-      if (score > 0) {
-        scored.push({ doc, score: Math.round(score * 10_000) / 10_000 })
+    for (const [doc, rawScore] of docScores) {
+      if (rawScore > 0) {
+        scored.push({ doc, score: Math.round(rawScore * 10_000) / 10_000 })
       }
     }
 

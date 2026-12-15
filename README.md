@@ -1,51 +1,118 @@
-# Avenlo 1.0
+<div align="center">
 
-**Avenlo** 是基于 [DeepSeek Harness (`0.2.1-rc.5`)](https://github.com/deepseek-ai/deepseek-harness) 构建的开源桌面 AI 搭子。文字对话、实时语音、2D 桌宠、图工作台、本地知识库、长期记忆、屏幕观察、交互式离线讲解与自主实践全部复用原生 Session 与插件架构。
+<img src="dsh/apps/desktop/resources/icon.svg" width="84" height="84" alt="Avenlo" />
 
-## 下载安装（Windows x64）
+# Avenlo
 
-最新 Windows 桌面安装包已发布在 GitHub Releases：
+**懂你、陪你，但不替你思考的开源 AI 伙伴。**
+
+对话、共编图谱、交互实验、私有知识库与可撤销记忆原生贯通——所有数据留在你的硬盘，所有边界由你掌控。
+
+[下载 Windows 安装包 (v1.0.0)](https://github.com/Hapibit/Avenlo/releases/tag/v1.0.0) ·
+[宣传视频](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Launch-Promo.mp4) ·
+[界面预览](#桌面界面预览) ·
+[核心功能](#核心功能) ·
+[从源码构建](#从源码构建) ·
+[架构文档](dsh/docs/subsystems/avenlo-services.zh.md)
+
+简体中文 | [English](README.en.md)
+
+<br />
+
+<a href="https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Launch-Promo.mp4">
+  <img src="dsh/docs/assets/showcase/promo-cover.jpg" width="100%" alt="观看 Avenlo 1.0 官方宣传片 (00:59)" />
+</a>
+
+<sub>点击封面观看 / 下载全新电影级官方宣传片（00:59 · AI 实拍运镜 × Windows 旗舰实机动态交互 × 中文旁白与商用配乐）</sub>
+
+</div>
+
+---
+
+## 桌面界面预览
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="dsh/docs/assets/showcase/explain-practice-light.png" alt="交互式图解与防代写实践保护（浅色）" />
+      <br />
+      <sub><b>交互式图解 &amp; 实践保护</b> · 对话内直接调参理解原理，核心代码留给你亲手写</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="dsh/docs/assets/showcase/graph-workbench-dark.png" alt="边聊边画的图工作台（深色）" />
+      <br />
+      <sub><b>边聊边画的图工作台</b> · 左侧对话、右侧实时共编架构与知识脉络</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="dsh/docs/assets/showcase/companion-light.png" alt="AI 搭子性格心情与生活节律（浅色）" />
+      <br />
+      <sub><b>有性格与作息的 AI 搭子</b> · 自由定制说话风格、相处氛围与日常节律</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="dsh/docs/assets/showcase/memory-control-dark.png" alt="双时态长期记忆与健康控制台（深色）" />
+      <br />
+      <sub><b>双时态长期记忆</b> · 洞悉每一次思想演进，敏感更新先审阅确认，随时更正或一键撤回</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 核心功能
+
+- **交互式图解 & 防代写实践**
+  遇到难懂的算法或原理，不再刷屏干讲文字，直接在对话里生成纯离线可调参的交互实验；开启「实践保护」框出核心目录后，防代写硬锁与 4 阶诊断式脚手架实时协同——按卡点渐进引导、绝不替写关键代码。
+
+- **边聊边画的图工作台**
+  对话右侧直接展开画布，随聊随画架构图、流程图与知识脉络；点选任意节点就能接着追问，和 AI 一起把复杂想法理顺。
+
+- **你的本地知识库**
+  论文、扫描版 PDF、Word / Excel / PPT、笔记和代码拖进来就能直接问答；支持提取 PDF 原生目录先定位章节再跳页精读，内置结构化切分、中英双语自适应 BM25 + 向量 RRF 融合召回与数值/条款引文核验，每条回答都能准确回到原页出处。
+
+- **双时态长期记忆与 AI 搭子**
+  记住你的习惯、项目脉络和容易遗忘的知识点；内置双时态有效时间窗、P1 工作区技术栈防火墙、SQLite 演化信念持久化、ACE 反坍塌合并策展与 2 跳依赖冲突标疑（`stale_suspect`），1,000+ 活跃记忆毫秒级精准召回且敏感更新先确认再保存，随时一键修改或撤回。AI 搭子支持 7 日多场景日常作息轮换与统一性格/关系阶段表达，说话风格与相处氛围自由定制。
+
+- **看屏协助 & 实时语音**
+  Windows 下支持 UI Automation 语义控件触发与动作后视觉/焦点双校验，自动跳过密码控件并对回执脱敏；「只看不动」和「帮你操作」严格分级授权，顶部一键即可收回权限；按快捷键就能直接语音开聊，和文字对话无缝衔接。
+
+- **工具按需加载、长上下文压缩与桌面伴侣**
+  首轮仅常驻 7 项核心工具，其余 62 项领域与扩展工具经双语检索按需激活（首轮 Schema 负载降低 90.3%）；内置可逆落盘卸载与零前缀缓存失效的尾部任务锚点，超长多轮任务高保真不失忆。支持自定义 2D 桌面伴侣与一键理桌——只移动、不删除，随时一键还原。
+
+---
+
+## 下载安装（Windows x64 · `.msi`）
 
 - **发布页**：[Avenlo v1.0.0 Release](https://github.com/Hapibit/Avenlo/releases/tag/v1.0.0)
-- **安装包直链**：[Avenlo-1.0-Setup.exe](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Setup.exe)
-- **文件大小**：`430.7 MiB`（`451,617,295` 字节，无签名 NSIS 安装包，支持自选安装目录，内置 CPU 版 PP-OCRv5 本地 PDF 识别运行时）
-- **SHA-256**：`7cb2a39ce41f918b9060dddcae2da1de70039da96274841e78af00a1fc95347e`
+- **Windows 完整版安装包**：[`Avenlo-1.0.0-win-x64.msi`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0.0-win-x64.msi)（`439.7 MiB`，Windows Installer `.msi`，开箱即用支持本地离线解析扫描件）
+  - SHA-256：`ffcdb70df710e52d5a4e911c29568855c2c43e3ad2ae63828cb52fc71558d668`
+- **官方宣传片**：[`Avenlo-1.0-Launch-Promo.mp4`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Launch-Promo.mp4)（`720p · 8.31 MB · 00:59`，电影级实拍运镜 × 实机动态交互）
+  - SHA-256：`8937cbc2292a38c0c102ddca9160d548d4304575f1877d3327326f002bdadeda`
 
-> 首次打开若触发 Windows SmartScreen 提示，核对上述 SHA-256 一致后选择「仍要运行」即可。安装完成后可在左侧底部支持菜单中配置 DeepSeek 或阿里云百炼 API Key。
+> 开源安装包未签名，若触发 Windows SmartScreen 提示，核对 SHA-256 一致后选择「仍要运行」即可。打开应用后在左下角「设置」中填入 DeepSeek 或阿里云百炼 API Key 即可开始使用。
 
-## 核心能力
+---
 
-| 模块 | 能力说明 | 宿主源码 (`dsh/packages/avenlo/`) | 客户端界面 (`dsh/packages/client/`) |
-| --- | --- | --- | --- |
-| **搭子人格与心情** | 基础人设、独立调皮/主动度、成长树、模拟心情与日常作息 | [`companion`](dsh/packages/avenlo/companion/README.zh.md) | [`ui-avenlo-memory`](dsh/packages/client/ui-avenlo-memory/README.zh.md) |
-| **长期记忆（Mneme）** | 三类来源隔离、海马体线索缓冲、有界后台巩固与三域零网络隐私短路 | [`memory`](dsh/packages/avenlo/memory/README.zh.md) | [`ui-avenlo-memory`](dsh/packages/client/ui-avenlo-memory/README.zh.md) |
-| **2D 桌宠与文件整理** | 多宠形象与成长、动作播报、可逆本地文件整理器（0 Token）、贴边探出与梗图气泡 | [`pet`](dsh/packages/avenlo/pet/README.zh.md) | [`ui-avenlo-pet`](dsh/packages/client/ui-avenlo-pet/README.zh.md) |
-| **实时语音** | 绑定原会话的 `asr-tts` 流式口播（CosyVoice）与 `omni` 真双工语音通话 | [`voice`](dsh/packages/avenlo/voice/README.zh.md) | 原生输入栏集成 |
-| **图工作台** | 右侧 React Flow 画布，支持多图切换、附件引用、版本校验与用户/AI 共编 | [`graph`](dsh/packages/avenlo/graph/README.zh.md) | [`ui-avenlo-graph`](dsh/packages/client/ui-avenlo-graph/README.zh.md) |
-| **工作区知识库** | 默认内置纯本地跨平台 `node:sqlite` RAGLite（FTS5 + 向量 RRF + 内置 PP-OCRv5），另提供 `codfish` 与远端 `ragflow` 入口 | [`knowledge`](dsh/packages/avenlo/knowledge/README.zh.md) | [`ui-avenlo-knowledge`](dsh/packages/client/ui-avenlo-knowledge/README.zh.md) |
-| **屏幕观察** | 按授权只读观察桌面内容，严格区分界面所见、推测与操作权限 | [`observation`](dsh/packages/avenlo/observation/README.zh.md) | [`ui-avenlo-observation`](dsh/packages/client/ui-avenlo-observation/README.zh.md) |
-| **交互式离线讲解** | 在所属对话中直接生成并展示纯离线交互式图解微件 | [`explain`](dsh/packages/avenlo/explain/README.zh.md) | [`ui-avenlo-explain`](dsh/packages/client/ui-avenlo-explain/README.zh.md) |
-| **自主实践防代写** | 按用户指定目录与分工边界搭建脚手架并实施主/子 Agent 继承守卫 | [`practice`](dsh/packages/avenlo/practice/README.zh.md) | 内置工具守卫 |
-| **本地支持入口** | 纯本地设置、API Key 配置引导、使用帮助与离线诊断反馈复制（零外网请求） | — | [`ui-avenlo-support`](dsh/packages/client/ui-avenlo-support/README.zh.md) |
+## 从源码构建
 
-## 从源码构建与验证
-
-全部源码与工作区配置位于 [`dsh/`](dsh/)（环境要求：Node `^22.19.0 || >=24.0.0`、`pnpm@11.28.5`）：
+环境要求：Node `^22.19.0 || >=24.0.0`、`pnpm@11.28.5`。
 
 ```bash
 cd dsh
 pnpm install --frozen-lockfile
-
-# 架构、状态域隔离、@Remote 权限与文档链接门禁
-pnpm run verify-avenlo-invariants
-
-# 类型检查与单元测试
-pnpm run typecheck
-pnpm exec vitest run packages/avenlo/<pkg>
-
-# 顺序构建（Windows 请勿并行执行 build:lib 与 build:web）
-pnpm run build:lib
-pnpm run build:web
+pnpm run control-avenlo -- doctor
+pnpm run build
 ```
 
-更多子系统接口与开发说明见 [Avenlo 服务目录](dsh/docs/subsystems/avenlo-services.zh.md) 与 [DSH 中文开发说明](dsh/docs/development.zh.md)。
+详细模块接口与技术架构见 [Avenlo 服务目录](dsh/docs/subsystems/avenlo-services.zh.md) 与 [开发指南](dsh/docs/development.zh.md)。
+
+---
+
+## 致谢
+
+- **Google Antigravity（反重力）** — 核心工程协作、架构设计与自动化验证驱动。
+- [DeepSeek Harness (`0.2.1-rc.5`)](https://github.com/deepseek-ai/deepseek-harness)（DSH）— 底层原生 Session 与插件架构底座。
+- [PC2005-cloud/dsh-pet](https://github.com/PC2005-cloud/dsh-pet)（代码 MIT；示范角色动画遵循 CC BY-NC-SA 4.0，原作 **溟月 / 上善无形**，形象设计 **ZipZipPipe**）— 桌宠播放与待办参考及内置示范素材。
+- [dsh-dafeiyu-home](dsh/packages/avenlo/companion/THIRD_PARTY_NOTICES.md)（MIT，xingzhu）— 搭子风格、情感与作息模型参考。
+- [@nagi-ovo/dsh-visualize](https://github.com/Nagi-ovo/dsh-visualize)（BSD-3-Clause）— 对话内可视化卡片设计参考。

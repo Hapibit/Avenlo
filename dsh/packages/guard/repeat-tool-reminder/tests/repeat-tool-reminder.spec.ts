@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { createUserMessage, ToolCallId  } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, HarnessError, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { defineContentToolFixture } from '@deepseek-ai/dsh-tools'
@@ -600,5 +600,205 @@ describe('same-tool consecutive error detection (result.isError === true)', () =
     expect(found).toHaveLength(1)
     expect(found[0]!.text).toContain('repeating the exact same tool call')
     expect(found[0]!.source).toEqual(guardSource('flaky', 3))
+  })
+})
+
+describe('invalid-call streak recovery (=== 2)', () => {
+  it('emits standard avenlo_tools_search guidance after 2 consecutive UNKNOWN_TOOL calls when avenlo_tools_search is visible', async () => {
+    const ctx = await harness()
+    ctx.tools.register(defineContentToolFixture({
+      name: 'avenlo_tools_search',
+      description: 'search deferred tools',
+      parameters: {},
+      async execute() { return [{ type: 'text', text: 'ok' }] },
+    }))
+    const adapter = new MockAdapter([
+      toolCallResponse('u1', 'ghost_tool', { q: 1 }),
+      toolCallResponse('u2', 'phantom_tool', { q: 2 }),
+      textResponse('checking visible tools'),
+    ])
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const agent = await ctx.agentLoop.create(SessionId('invalid-unknown-std'), { provider: 'mock', model: 'mock' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    const found = reminders(agent)
+    expect(found).toHaveLength(1)
+    expect(found[0]!.text).toContain('UNKNOWN_TOOL')
+    expect(found[0]!.text).toContain('avenlo_tools_search')
+    expect(found[0]!.text).not.toContain('run_code')
+    expect(found[0]!.source).toEqual({
+      kind: 'repeat-tool-reminder',
+      form: 'notice',
+      summary: 'phantom_tool invalid × 2',
+    })
+  })
+
+  it('omits avenlo_tools_search when unmounted or denied (minimal / restricted)', async () => {
+    // Case 1: unmounted (like minimal without deferral)
+    const ctxUnmounted = await harness()
+    ctxUnmounted.llm.registerAdapter(['mock'], new MockAdapter([
+      toolCallResponse('m1', 'ghost_tool', { q: 1 }),
+      toolCallResponse('m2', 'phantom_tool', { q: 2 }),
+      textResponse('checking visible tools'),
+    ]))
+    const agentUnmounted = await ctxUnmounted.agentLoop.create(SessionId('invalid-unknown-minimal'), { provider: 'mock', model: 'mock' })
+    agentUnmounted.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctxUnmounted, agentUnmounted)
+
+    const foundUnmounted = reminders(agentUnmounted)
+    expect(foundUnmounted).toHaveLength(1)
+    expect(foundUnmounted[0]!.text).toContain('UNKNOWN_TOOL')
+    expect(foundUnmounted[0]!.text).not.toContain('avenlo_tools_search')
+
+    // Case 2: globally registered but denied on this agent
+    const ctxDenied = await harness()
+    ctxDenied.tools.register(defineContentToolFixture({
+      name: 'avenlo_tools_search',
+      description: 'search deferred tools',
+      parameters: {},
+      async execute() { return [{ type: 'text', text: 'ok' }] },
+    }))
+    ctxDenied.llm.registerAdapter(['mock'], new MockAdapter([
+      toolCallResponse('d1', 'ghost_tool', { q: 1 }),
+      toolCallResponse('d2', 'phantom_tool', { q: 2 }),
+      textResponse('checking visible tools'),
+    ]))
+    const agentDenied = await ctxDenied.agentLoop.create(SessionId('invalid-unknown-denied'), { provider: 'mock', model: 'mock' })
+    agentDenied.ctx.tools.restrict({ deny: ['avenlo_tools_search'] })
+    agentDenied.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctxDenied, agentDenied)
+
+    const foundDenied = reminders(agentDenied)
+    expect(foundDenied).toHaveLength(1)
+    expect(foundDenied[0]!.text).toContain('UNKNOWN_TOOL')
+    expect(foundDenied[0]!.text).not.toContain('avenlo_tools_search')
+  })
+
+  it('emits await tools.avenlo_tools_search(...) inside run_code when run_code is active (ptc mode)', async () => {
+    const ctx = await harness()
+    ctx.provide('ptcRuntime')
+    ctx.set('ptcRuntime' as never, {
+      language: 'typescript',
+      isolation: 'test',
+      resolve: (req: Record<string, unknown>) => req,
+      run: async () => ({ logs: [] }),
+    } as never)
+    ctx.tools.register(defineContentToolFixture({
+      name: 'avenlo_tools_search',
+      description: 'search deferred tools',
+      parameters: {},
+      async execute() { return [{ type: 'text', text: 'ok' }] },
+    }))
+    ctx.llm.registerAdapter(['mock'], new MockAdapter([
+      toolCallResponse('p1', 'ghost_tool', { q: 1 }),
+      toolCallResponse('p2', 'phantom_tool', { q: 2 }),
+      textResponse('calling inside run_code'),
+    ]))
+    const agent = await ctx.agentLoop.create(SessionId('invalid-unknown-ptc'), { provider: 'mock', model: 'mock' })
+    agent.ctx.tools.presentAs('ptc')
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    const found = reminders(agent)
+    expect(found).toHaveLength(1)
+    expect(found[0]!.text).toContain('UNKNOWN_TOOL')
+    expect(found[0]!.text).toContain('await tools.avenlo_tools_search(...)')
+    expect(found[0]!.text).toContain('run_code')
+
+    // When avenlo_tools_search is absent in PTC mode, omit avenlo_tools_search and point to run_code SDK
+    ctx.llm.registerAdapter(['mock-no-search'], new MockAdapter([
+      toolCallResponse('p3', 'ghost_tool', { q: 1 }),
+      toolCallResponse('p4', 'phantom_tool', { q: 2 }),
+      textResponse('calling inside run_code'),
+    ]))
+    const agentPtcNoSearch = await ctx.agentLoop.create(SessionId('invalid-unknown-ptc-no-search'), { provider: 'mock-no-search', model: 'mock' })
+    agentPtcNoSearch.ctx.tools.presentAs('ptc')
+    agentPtcNoSearch.ctx.tools.restrict({ deny: ['avenlo_tools_search'] })
+    agentPtcNoSearch.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agentPtcNoSearch)
+
+    const foundPtcNoSearch = reminders(agentPtcNoSearch)
+    expect(foundPtcNoSearch).toHaveLength(1)
+    expect(foundPtcNoSearch[0]!.text).toContain('run_code')
+    expect(foundPtcNoSearch[0]!.text).not.toContain('avenlo_tools_search')
+  })
+
+  it('emits schema guidance after 2 consecutive INVALID_ARGS errors and resets on success', async () => {
+    const ctx = await harness()
+    ctx.tools.register(defineContentToolFixture({
+      name: 'typed_tool',
+      description: 'requires a string path',
+      parameters: {
+        path: { type: 'string', required: true, description: 'file path' },
+      },
+      async execute({ path }) {
+        return [{ type: 'text', text: `ok:${path}` }]
+      },
+    }))
+    const adapter = new MockAdapter([
+      toolCallResponse('a1', 'typed_tool', { wrong: 1 }), // INVALID_ARGS #1
+      toolCallResponse('a2', 'typed_tool', { path: 'src/a.ts' }), // success -> reset streak
+      toolCallResponse('a3', 'typed_tool', { wrong: 2 }), // INVALID_ARGS #1
+      toolCallResponse('a4', 'typed_tool', { path: 123 }), // INVALID_ARGS #2 -> remind!
+      textResponse('fixed'),
+    ])
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const agent = await ctx.agentLoop.create(SessionId('invalid-args'), { provider: 'mock', model: 'mock' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    const found = reminders(agent)
+    expect(found).toHaveLength(1)
+    expect(found[0]!.text).toContain('INVALID_ARGS')
+    expect(found[0]!.text).toContain('required schema field names')
+    expect(found[0]!.source).toEqual({
+      kind: 'repeat-tool-reminder',
+      form: 'notice',
+      summary: 'typed_tool invalid × 2',
+    })
+  })
+
+  it('covers TOOL_ARGS_INVALID and JSON_SCHEMA_INVALID and breaks streak on non-schema runtime errors', async () => {
+    const ctx = await harness()
+    ctx.tools.register(defineContentToolFixture({
+      name: 'custom_err',
+      description: 'throws configurable errors',
+      parameters: {},
+      async execute(args: unknown) {
+        const mode = (args as { mode?: string })?.mode
+        if (mode === 'tool_args') throw new HarnessError('bad args', 'TOOL_ARGS_INVALID')
+        if (mode === 'json_schema') throw new HarnessError('bad schema', 'JSON_SCHEMA_INVALID')
+        throw new Error('plain runtime failure')
+      },
+    }))
+    ctx.tools.register(defineContentToolFixture({
+      name: 'runtime_err',
+      description: 'throws plain runtime error',
+      parameters: {},
+      async execute() {
+        throw new Error('plain runtime failure')
+      },
+    }))
+    const adapter = new MockAdapter([
+      toolCallResponse('e1', 'custom_err', { mode: 'tool_args' }),
+      toolCallResponse('e2', 'runtime_err', {}), // breaks invalid-call streak and resets same-tool error count
+      toolCallResponse('e3', 'custom_err', { mode: 'tool_args' }), // streak = 1
+      toolCallResponse('e4', 'custom_err', { mode: 'json_schema' }), // streak = 2 -> remind!
+      textResponse('done'),
+    ])
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const agent = await ctx.agentLoop.create(SessionId('invalid-custom-codes'), { provider: 'mock', model: 'mock' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    const found = reminders(agent)
+    expect(found).toHaveLength(1)
+    expect(found[0]!.text).toContain('JSON_SCHEMA_INVALID')
+    expect(found[0]!.source).toEqual({
+      kind: 'repeat-tool-reminder',
+      form: 'notice',
+      summary: 'custom_err invalid × 2',
+    })
   })
 })

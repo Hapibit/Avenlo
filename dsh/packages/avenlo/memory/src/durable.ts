@@ -2,8 +2,15 @@
 import { readFile } from 'node:fs/promises'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
+import {
+  BELIEF_MAX_CONDITION_BYTES,
+  BELIEF_MAX_CONDITIONS,
+  BELIEF_MAX_CONFIDENCE,
+  BELIEF_MIN_CONFIDENCE,
+} from './belief-engine.ts'
 import type {
   ApprovalRecord,
+  MemoryBeliefState,
   MemoryCategory,
   MemoryContextCondition,
   MemoryDomain,
@@ -201,6 +208,48 @@ export function parseProceduralSkillSpec(value: unknown): ProceduralSkillSpec {
     outcome,
   }
 }
+
+/**
+ * 严格校验并规范化 Hindsight 风格 0-LLM 演化信念状态（置信度、正反证据与适用条件）。
+ * @param value - 来自提案或持久 JSON 的待校验信念状态对象。
+ * @returns 校验通过的有界 {@link MemoryBeliefState} 副本。
+ */
+export function parseBeliefState(value: unknown): MemoryBeliefState {
+  const raw = object(value)
+  if (
+    typeof raw.confidence !== 'number'
+    || !Number.isFinite(raw.confidence)
+    || raw.confidence < BELIEF_MIN_CONFIDENCE
+    || raw.confidence > BELIEF_MAX_CONFIDENCE
+  ) {
+    throw new Error('memory: invalid beliefState.confidence')
+  }
+  if (
+    typeof raw.supportingEvidence !== 'number'
+    || !Number.isFinite(raw.supportingEvidence)
+    || raw.supportingEvidence < 0
+  ) {
+    throw new Error('memory: invalid beliefState.supportingEvidence')
+  }
+  if (
+    typeof raw.refutingEvidence !== 'number'
+    || !Number.isFinite(raw.refutingEvidence)
+    || raw.refutingEvidence < 0
+  ) {
+    throw new Error('memory: invalid beliefState.refutingEvidence')
+  }
+  const conditions = raw.conditions === undefined
+    ? undefined
+    : boundedStringList(raw.conditions, BELIEF_MAX_CONDITIONS, BELIEF_MAX_CONDITION_BYTES)
+  const updatedAt = raw.updatedAt === undefined ? undefined : timestamp(raw.updatedAt)
+  return {
+    confidence: Math.round(raw.confidence * 10_000) / 10_000,
+    supportingEvidence: Math.round(raw.supportingEvidence * 100) / 100,
+    refutingEvidence: Math.round(raw.refutingEvidence * 100) / 100,
+    ...(conditions === undefined || conditions.length === 0 ? {} : { conditions }),
+    ...(updatedAt === undefined ? {} : { updatedAt }),
+  }
+}
 const VALID_DRAFT_REASONS = new Set([
   'sensitive', 'conflict', 'scope-upgrade', 'unverified-paraphrase', 'cautious',
   'concurrent-conflict', 'subagent-proposal', 'oscillation-frozen', 'tool-derived', 'dream-hygiene',
@@ -224,6 +273,7 @@ function draft(value: unknown): MemoryDraft {
     ...raw.mastery === undefined ? {} : { mastery: mastery(raw.mastery) },
     ...raw.tags === undefined ? {} : { tags: boundedStringList(raw.tags, 16, 64) },
     ...raw.globs === undefined ? {} : { globs: boundedStringList(raw.globs, 16, 128) },
+    ...raw.anchoredPaths === undefined ? {} : { anchoredPaths: boundedStringList(raw.anchoredPaths, 16, 256) },
     ...raw.artifactRef === undefined ? {} : { artifactRef: boundedString(raw.artifactRef, 512) },
     ...raw.facets === undefined ? {} : { facets: boundedStringList(raw.facets, 12, 64) },
     ...raw.contextCondition === undefined ? {} : { contextCondition: contextCondition(raw.contextCondition) },
@@ -234,6 +284,7 @@ function draft(value: unknown): MemoryDraft {
     ...raw.bodySha256 === undefined ? {} : { bodySha256: boundedString(raw.bodySha256, 64) },
     ...raw.fsrs === undefined ? {} : { fsrs: fsrsState(raw.fsrs) },
     ...raw.proceduralSkill === undefined ? {} : { proceduralSkill: parseProceduralSkillSpec(raw.proceduralSkill) },
+    ...raw.beliefState === undefined ? {} : { beliefState: parseBeliefState(raw.beliefState) },
     ...draftReason === undefined ? {} : { draftReason },
     ...raw.effectClosureHash === undefined ? {} : { effectClosureHash: boundedString(raw.effectClosureHash, 64) },
     ...raw.conflictPeerIds === undefined ? {} : { conflictPeerIds: ids(raw.conflictPeerIds) },

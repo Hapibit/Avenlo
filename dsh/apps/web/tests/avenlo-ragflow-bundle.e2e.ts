@@ -32,7 +32,7 @@ it('offers the shipped RAGFlow switch offline on an old profile and keeps it ava
       expect(await selected()).toMatchObject({ enabled: true, removable: false })
     }
     expect(scaffold.ctx.profileContext.startedBundles.filter(name => name !== SCAFFOLD_DEFAULTS_BUNDLE))
-      .toEqual(['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'])
+      .toEqual(['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@agents-anywhere/dsh-bridge-next'])
     expect(await selected()).toMatchObject({ enabled: false, availability: 'installation', installed: false, official: false })
     await expect.poll(entries).toEqual([])
     const page = await newEnglishPage(browser)
@@ -53,7 +53,7 @@ it('offers the shipped RAGFlow switch offline on an old profile and keeps it ava
     await openSettings(page, 'en')
     const settings = page.getByRole('dialog', { name: 'Settings', exact: true })
     await settings.getByRole('button', { name: 'Knowledge Base', exact: true }).waitFor()
-    await settings.getByRole('button', { name: 'Close', exact: true }).last().click()
+    await settings.getByRole('button', { name: 'Close settings', exact: true }).click()
 
     const directory = join(scaffold.workspaceCwd, '.avenlo', 'knowledge')
     await mkdir(directory, { recursive: true })

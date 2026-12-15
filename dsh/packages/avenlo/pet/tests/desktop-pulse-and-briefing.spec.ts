@@ -49,6 +49,8 @@ describe('avenlo-pet daily briefing and L0 desktop pulse co-working posture', ()
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
 
     const now = Date.now()
+    const nowDate = new Date(now)
+    const today = `${String(nowDate.getFullYear()).padStart(4, '0')}-${String(nowDate.getMonth() + 1).padStart(2, '0')}-${String(nowDate.getDate()).padStart(2, '0')}`
     const todos = new TodoStore(join(dir, 'todos.json'))
     const sig = new AbortController().signal
     const openTodo = await todos.create({ text: '提交周报并同步进度', dueAt: now + 30 * 60_000 }, sig)
@@ -58,8 +60,8 @@ describe('avenlo-pet daily briefing and L0 desktop pulse co-working posture', ()
     ctx.provide('avenloCompanion' as never, {
       ambientNow: () => ({
         duePromises: [
-          { id: 'p-dup', text: '提交周报并同步进度', targetDate: '2026-12-08' },
-          { id: 'p-unique', text: '晚上一起复盘算法笔记', targetDate: '2026-12-08' },
+          { id: 'p-dup', text: '提交周报并同步进度', targetDate: today },
+          { id: 'p-unique', text: '晚上一起复盘算法笔记', targetDate: today },
         ],
       }),
     } as never)
@@ -96,6 +98,43 @@ describe('avenlo-pet daily briefing and L0 desktop pulse co-working posture', ()
     })
     expect(items.some(item => item.text.includes('已完成'))).toBe(false)
     expect(items.some(item => item.text.includes('乌龙茶'))).toBe(false)
+  })
+
+  it('reads all pending promises with raw dueAt from companion lifeOverview instead of truncated ambientNow', async () => {
+    const dir = await createTempDir()
+    const ctx = new Context()
+    cleanups.push(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+
+    const now = Date.now()
+    const sig = new AbortController().signal
+    const todos = new TodoStore(join(dir, 'todos-life.json'))
+
+    ctx.provide('avenloCompanion' as never, {
+      lifeOverview: () => ({
+        promises: [
+          { id: 'lp-1', text: '约定一：检查发布清单', status: 'pending', dueAt: now - 60_000 },
+          { id: 'lp-2', text: '约定二：整理错题复盘', status: 'pending', dueAt: now + 30 * 60_000 },
+          { id: 'lp-3', text: '约定三：周五代码评审', status: 'pending', dueAt: now + 48 * 60 * 60_000 },
+          { id: 'lp-4', text: '已完成旧约定', status: 'done', dueAt: now - 120_000 },
+        ],
+      }),
+      ambientNow: () => ({
+        duePromises: [{ id: 'trunc-only', text: '被截断视图条目' }],
+      }),
+    } as never)
+
+    const store = await PetStore.open(join(dir, 'pet-life.json'))
+    cleanups.push(() => store.close())
+    const lifetime = new AbortController()
+    cleanups.push(async () => { lifetime.abort() })
+    new PetUiRemote(ctx, store, lifetime.signal, todos)
+
+    const items = await ownerRemoteFor(ctx).getDailyBriefing({ maxItems: 6 }, sig)
+    expect(items.map(item => item.rawId)).toEqual(['lp-1', 'lp-2', 'lp-3'])
+    expect(items[0]).toMatchObject({ rawId: 'lp-1', triggerCue: 'overdue', dueAt: now - 60_000 })
+    expect(items[1]).toMatchObject({ rawId: 'lp-2', triggerCue: 'due-soon', dueAt: now + 30 * 60_000 })
+    expect(items[2]).toMatchObject({ rawId: 'lp-3', triggerCue: 'idle-gentle', dueAt: now + 48 * 60 * 60_000 })
   })
 
   it('maps L0 desktop rhythm pulse categories cleanly in deriveDesktopPulseWorkPosture', () => {

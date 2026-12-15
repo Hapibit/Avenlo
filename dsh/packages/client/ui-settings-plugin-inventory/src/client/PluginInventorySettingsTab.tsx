@@ -8,9 +8,8 @@ import {
   IconSearchOutlineRegular,
   Menu,
   StateDot,
-  Tag,
 } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { StateDotState, TagTone } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { StateDotState } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { PluginInventoryLocaleKey } from './locales.ts'
 import css from './PluginInventorySettingsTab.module.css'
@@ -37,9 +36,9 @@ export interface PluginInventorySettingsTabInjected {
 }
 type PluginFiberPhase = PluginInventoryEntry['fiberPhase']
 
-/** Full component props assembled by the Settings slot renderer. */
+/** The inventory needs no installation or package navigation callbacks from its tab owner. */
 export type PluginInventorySettingsTabProps =
-  PropsRuntime<'settings.plugins.tab'>
+  Omit<PropsRuntime<'plugins.tab'>, 'install' | 'openPackage'>
   & PropsLocale<'settings.pluginInventory'>
   & InjectFace<PluginInventorySettingsTabInjected>
 
@@ -58,7 +57,7 @@ const PHASE_KEYS = {
   unloading: 'unloading',
 } satisfies Record<Exclude<PluginFiberPhase, null>, PluginInventoryLocaleKey>
 
-/** Placeholder cards the loading skeleton lays out in the cards grid. */
+/** Rows in the loading skeleton. */
 const SKELETON_CARDS = [0, 1, 2, 3] as const
 
 /** Localized accessible label for one root Fiber phase. */
@@ -66,7 +65,7 @@ function phaseLabel(phase: PluginFiberPhase, t: Translate): string {
   return phase === null ? t('unobserved') : t(PHASE_KEYS[phase])
 }
 
-/** Compact technical names for Settings without changing their module identity. */
+/** Compact technical names for the inventory without changing their module identity. */
 function moduleShortName(moduleName: string): string {
   const unscoped = moduleName.startsWith('@') ? moduleName.slice(moduleName.indexOf('/') + 1) : moduleName
   return unscoped
@@ -80,17 +79,17 @@ function entrySubtitle(entryId: string): string {
   return entryId.replace(/^include:/, '')
 }
 
-/** Whether a card shows its entry id: the id exists and, without its `include:` marker, differs from the title. */
+/** Whether a card needs an accessible disambiguator: the id exists and, without its `include:` marker, differs from the title. */
 function idAddsToTitle(entryId: string | null, title: string): entryId is string {
   return entryId !== null && entrySubtitle(entryId) !== title
 }
 
-/** Accessible card name: the title, the complete entry id when the card shows one, then the enablement state. */
+/** Accessible card name: the title, the complete entry id when needed to distinguish similar entries, then the enablement state. */
 function cardLabel(title: string, entryId: string | null, state: string): string {
   return idAddsToTitle(entryId, title) ? `${title}, ${entryId}, ${state}` : `${title}, ${state}`
 }
 
-/** Preserve translated titles and shorten literal package or module name fallbacks in Settings. */
+/** Preserve translated titles and shorten literal package or module name fallbacks in the inventory. */
 function pluginText(
   row: PluginInventoryEntry | AgentPresetRow,
   resolveText: PluginInventorySettingsTabInjected['resolveText'],
@@ -184,11 +183,6 @@ function PluginCard({
           </span>
         </span>
         {description === undefined ? null : <span className={css.cardDescription} id={descriptionId}>{description}</span>}
-        {idAddsToTitle(entryId, title) ? (
-          <span className={css.cardMeta}>
-            <code className={css.cardIdentity} title={entryId}>{entrySubtitle(entryId)}</code>
-          </span>
-        ) : null}
       </button>
       {metadataError === undefined ? null : <p className={css.brokenNote} role="status" data-package-meta-error>{metadataError}</p>}
       {open ? <div className={css.cardDetails} id={detailId}>{children}</div> : null}
@@ -222,49 +216,31 @@ function CardFacts({ moduleName, moduleLabel, entryId, facts }: {
   )
 }
 
-/* `pending` is the only dotted phase with no work under way. `loading` and
- * `unloading` are both live transitions the Host is running — an async
- * disposer can hold `unloading` for a while — so both animate. `active` and
- * `failed` carry no dot: a settled enabled row needs no marker, and a failed
- * row has the failure tag. */
-const PHASE_DOT_STATES = {
-  pending: 'idle',
-  loading: 'ongoing',
-  unloading: 'ongoing',
-} as const satisfies Partial<Record<NonNullable<PluginFiberPhase>, StateDotState>>
-
-/** A live root-fiber phase the row marks with a dot. */
-type DotPhase = keyof typeof PHASE_DOT_STATES
-
-/** Whether a live root-fiber phase carries a dot of its own. */
-function showsPhaseDot(phase: PluginFiberPhase): phase is DotPhase {
-  return phase === 'pending' || phase === 'loading' || phase === 'unloading'
-}
-
-/** Status dot naming a live root-fiber phase; rows without a dotted phase show none. */
-function PhaseDot({ phase, t }: { readonly phase: DotPhase; readonly t: Translate }): ReactNode {
-  const status = phaseLabel(phase, t)
-  /* StateDot is aria-hidden, so the phase name lives on this wrapper. */
-  return (
-    <span className={css.phaseDot} role="img" aria-label={status} title={status}>
-      <StateDot state={PHASE_DOT_STATES[phase]} />
-    </span>
-  )
-}
-
-/** Enablement states one inventory row can report. */
-type EnablementKind = 'enabled' | 'disabled' | 'conditional' | 'preset' | 'failed'
-
-const TAG_TONES = {
-  disabled: 'neutral',
+/** One visible status per row. In-flight phases take precedence over enablement. */
+const ENABLEMENT_DOTS = {
+  enabled: 'done',
+  disabled: 'idle',
   conditional: 'warning',
-  preset: 'info',
-  failed: 'danger',
-} as const satisfies Record<Exclude<EnablementKind, 'enabled'>, TagTone>
+  preset: 'idle',
+  failed: 'error',
+} satisfies Record<string, StateDotState>
 
-/** Enablement tag for the states that depart from the default; a plainly enabled row carries none. */
-function StateTag({ kind, label }: { readonly kind: EnablementKind; readonly label: string }): ReactNode {
-  return kind === 'enabled' ? null : <Tag tone={TAG_TONES[kind]}>{label}</Tag>
+function InventoryStatus({ kind, label, phase, t }: {
+  readonly kind: keyof typeof ENABLEMENT_DOTS
+  readonly label: string
+  readonly phase: PluginFiberPhase
+  readonly t: Translate
+}): ReactNode {
+  if (kind === 'enabled' && (phase === 'pending' || phase === 'loading' || phase === 'unloading')) {
+    const status = phaseLabel(phase, t)
+    return (
+      <span className={css.statusWithDot}>
+        <span role="img" aria-label={status}><StateDot state={phase === 'pending' ? 'idle' : 'ongoing'} /></span>
+        {status}
+      </span>
+    )
+  }
+  return <span className={css.statusWithDot}><StateDot state={ENABLEMENT_DOTS[kind]} />{label}</span>
 }
 
 /** Render the read-only plugin inventory: agent presets first, then the global plane. */
@@ -324,7 +300,9 @@ export function PluginInventorySettingsTab(
   const filteredFailed = failedEntries.filter(entryMatch)
   const filteredRegular = regularEntries.filter(entryMatch)
   const globalCount = filteredFailed.length + filteredRegular.length
-  const selectedRows = selected === undefined ? [] : selected.rows.filter(rowMatch)
+  // Filtering must preserve the source index, including for anonymous preset rows.
+  const selectedRows = selected === undefined ? [] : selected.rows.flatMap((row, index) =>
+    rowMatch(row) ? [{ row, index }] : [])
   const otherPresetMatches = searching
     ? presets.filter(preset => preset !== selected && preset.rows.some(rowMatch))
     : []
@@ -367,14 +345,7 @@ export function PluginInventorySettingsTab(
         expanded={expanded}
         onToggle={toggleRow}
         ariaLabel={cardLabel(title, row.entryId, stateText)}
-        trailing={(
-          <>
-            {row.enabled === true && showsPhaseDot(row.fiberPhase)
-              ? <PhaseDot phase={row.fiberPhase} t={t} />
-              : null}
-            <StateTag kind={kind} label={stateText} />
-          </>
-        )}
+        trailing={<InventoryStatus kind={kind} label={stateText} phase={row.fiberPhase} t={t} />}
       >
         <CardFacts
           moduleName={row.moduleName}
@@ -416,14 +387,7 @@ export function PluginInventorySettingsTab(
         expanded={expanded}
         onToggle={toggleRow}
         ariaLabel={cardLabel(title, entry.entryId, stateText)}
-        trailing={(
-          <>
-            {entry.enabled && showsPhaseDot(entry.fiberPhase)
-              ? <PhaseDot phase={entry.fiberPhase} t={t} />
-              : null}
-            <StateTag kind={kind} label={stateText} />
-          </>
-        )}
+        trailing={<InventoryStatus kind={kind} label={stateText} phase={entry.fiberPhase} t={t} />}
       >
         <CardFacts
           moduleName={entry.moduleName}
@@ -504,8 +468,8 @@ export function PluginInventorySettingsTab(
                   aria-controls={`${sectionId}-preset`}
                   onClick={() => { setPresetOpen(!presetEffectiveOpen) }}
                 >
-                  <IconChevronDownOutlineRegular className={css.chevron} size={12} aria-hidden="true" />
                   <span className={css.groupTitle}>{t('presetTitle')}</span>
+                  <IconChevronDownOutlineRegular className={css.chevron} size={12} aria-hidden="true" />
                 </button>
                 <div className={css.headerEnd}>
                   <Menu
@@ -543,7 +507,7 @@ export function PluginInventorySettingsTab(
                   ) : null}
                   {selectedRows.length > 0 ? (
                     <ul className={css.cards}>
-                      {selectedRows.map((row, index) => presetRowCard(selected, row, index))}
+                      {selectedRows.map(({ row, index }) => presetRowCard(selected, row, index))}
                     </ul>
                   ) : null}
                   {otherMatchCount > 0 ? (
@@ -576,8 +540,8 @@ export function PluginInventorySettingsTab(
                   aria-controls={`${sectionId}-global`}
                   onClick={() => { setGlobalOpen(!globalEffectiveOpen) }}
                 >
-                  <IconChevronDownOutlineRegular className={css.chevron} size={12} aria-hidden="true" />
                   <span className={css.groupTitle}>{t('globalTitle')}</span>
+                  <IconChevronDownOutlineRegular className={css.chevron} size={12} aria-hidden="true" />
                 </button>
               </div>
               <p className={css.groupSub}>{t('globalSubtitle')}</p>

@@ -12,11 +12,11 @@ Avenlo 产品包通过一份生成的 Cordis 参考暴露各自的 Host 服务�
 - [实践](../../packages/avenlo/practice/README.zh.md)
 - [实时语音](../../packages/avenlo/voice/README.zh.md)
 
-未在本页生成条目的同级 Host 包各自在 README 中维护约定：[图](../../packages/avenlo/graph/README.zh.md)与[交互式讲解](../../packages/avenlo/explain/README.zh.md)。
+未在本页生成条目的同级 Host 包各自在 README 中维护约定：[图](../../packages/avenlo/graph/README.zh.md)（提供 `avenlo_graph_read`、`avenlo_graph_write`、支持 1–100 步结构化增量补丁的 `avenlo_graph_patch`、只读节点资料读取工具 `avenlo_graph_read_material`，以及面向拥有者的 `ctx.avenloGraphUi` Remote）与[交互式讲解](../../packages/avenlo/explain/README.zh.md)（提供根 Session 的 `avenlo_explain_widget`、挂载 `ctx.ptcRuntime` 时可用的只读沙箱 `avenlo_readonly_ptc`，以及附带 `avenlo_tools_search` 的 `ctx.avenloToolDeferral` 服务）。
 
 ## `KnowledgeFilePage`
 
-`workspaceFiles` 接受 1 到 100 的分页大小，从已登记工作区的已提交索引读取明细。`total` 统计已知路径，包括超限文件。`offset` 从零开始，`items` 按路径升序提供文件元数据。
+`workspaceFiles` 接受 1 到 100 的分页大小，从已登记工作区的已提交索引读取明细。`total` 统计已知路径，包括超限文件。`offset` 从零开始，`items` 在本地索引中按路径升序提供文件元数据，在 RAGFlow 数据集中则按服务端返回顺序提供。
 
 `undocumentedOversizedCount` 记录没有保留文件路径的旧扫描计数，可能与后来局部扫描发现的文件重叠。每条明细提供提取或超限状态，也可包含 PDF 中无法提取正文的页码。页码从 1 开始。
 
@@ -539,6 +539,22 @@ Exposes index inspection and synchronization to the owner through Session and wo
 @Remote async ragflowRuntimeStop(signal: AbortSignal): Promise<RagflowRuntimeStatus>
 
 /**
+ * Probe loopback Ollama and LM Studio endpoints for ready local embedding models.
+ * @param signal - Request cancellation signal.
+ * @returns Per-target probe outcomes in default target order.
+ */
+@Remote async discoverLocalEmbeddings(signal: AbortSignal): Promise<readonly LocalEmbeddingProbeOutcome[]>
+
+/**
+ * Test connectivity and vector dimensions for a local loopback or remote HTTPS embedding endpoint.
+ * Automatically resolves stored Bailian credentials when testing an official DashScope HTTPS host without an explicit key.
+ * @param request - Target provider hint, endpoint URL, model identifier, and optional API key.
+ * @param signal - Request cancellation signal.
+ * @returns Discriminated probe result with dimensions and latency, or a secret-redacted error message.
+ */
+@Remote async testEmbeddingConnection( request: EmbeddingProbeRequest, signal: AbortSignal, ): Promise<EmbeddingProbeResult>
+
+/**
  * Read the effective source (`custom`, `bundled`, or `none`) and built-in desktop availability
  * of local CPU PP-OCRv5 runtime and model directories.
  * @param signal - Request cancellation signal.
@@ -655,6 +671,16 @@ Exposes index inspection and synchronization to the owner through Session and wo
 async importLocalFileForSession( sessionId: string, filePath: string, name: string, signal: AbortSignal, ): Promise<KnowledgeUploadResult>
 
 /**
+ * Read a bounded knowledge-base passage for a Host sibling plugin (e.g. `avenlo_graph_read_material` resolving `kb` sources).
+ * Attempts direct `store.read` by path/page/line first, falling back to a bounded index search when exact path lookup misses.
+ * @param sessionId - Live or historical root Session identifier.
+ * @param request - Target knowledge source coordinates (`path`, `label`, `page`, `line`, `maxChars`).
+ * @param signal - Optional cancellation signal.
+ * @returns Structured excerpt result with `found: true` and bounded content, or `found: false` when unavailable.
+ */
+async readSourceForSession( sessionId: string, request: { readonly path?: string readonly label?: string readonly page?: number readonly line?: number readonly maxChars?: number }, signal?: AbortSignal, ): Promise<{ readonly found: boolean readonly path?: string readonly content?: string readonly page?: number readonly startLine?: number readonly endLine?: number readonly section?: string readonly libraryName?: string readonly truncated?: boolean readonly reason?: string }>
+
+/**
  * List all standalone RAGLite libraries, automatically adopting any legacy workspace directories.
  * @param signal - Request cancellation signal.
  * @returns Sorted independent library summaries with attachment metadata.
@@ -769,6 +795,14 @@ Source: [`packages/avenlo/knowledge/src/remote.ts`](../../packages/avenlo/knowle
  * @returns 存在未巩固线索时返回 true。
  */
 hasUnconsolidatedCues(sessionId?: string): boolean
+
+/**
+ * 零模型调用检查当前记忆库是否存在可由 Auto-Dream 自动暂存合并草稿的重复聚类。
+ * 即使对话期间未产生被动线索（例如全部通过工具显式保存），仍可按需触发睡前整理。
+ * @param sessionId - 可选目标会话标识。
+ * @returns 存在待整理重复聚类且尚未积满 `dream-hygiene` 草稿时返回 true。
+ */
+needsHygieneConsolidation?(sessionId?: string): boolean
 
 /**
  * 在睡前日记完成后按每日最多一次的门控顺带巩固记忆线索。
@@ -1124,6 +1158,14 @@ Source: [`packages/avenlo/memory/src/types.ts`](../../packages/avenlo/memory/src
 @Remote listDueStudyReviews( agent: Agent, limit: number | undefined, signal: AbortSignal, ): Promise<{ readonly record: MemoryRecord; readonly urgency: number }[]>
 
 /**
+ * Owner 全局视角列出所有已到期或濒临遗忘的学习复习条目。
+ * @param limit - 最多返回的复习条目数，默认 10。
+ * @param signal - 请求取消信号。
+ * @returns 按紧急度排序的到期学习条目列表。
+ */
+@Remote listOwnerDueStudyReviews( limit: number | undefined, signal: AbortSignal, ): Promise<{ readonly record: MemoryRecord; readonly urgency: number }[]>
+
+/**
  * 按事务 ID 或出错版本 ID 执行前向版本级因果闭包外科回滚。
  * @param agent - 当前选中的活跃根 Agent。
  * @param targetTxIdOrRecordId - 目标事务 ID 或被污染的记忆版本 ID。
@@ -1156,6 +1198,22 @@ Source: [`packages/avenlo/memory/src/types.ts`](../../packages/avenlo/memory/src
 @Remote commitLocalCardEdits( diffs: MemoryCardEditDiff[], signal: AbortSignal, ): Promise<{ readonly updated: number; readonly deleted: number; readonly skipped: number }>
 
 /**
+ * 读取当前根会话待确认的新整理记忆建议数量与脱敏预览。
+ * @param agent - 当前选中的活跃根 Agent。
+ * @param signal - 请求取消信号。
+ * @returns 待处理数量与前 6 条预览文本。
+ */
+@Remote listPendingSubagentProposals( agent: Agent, signal: AbortSignal, ): Promise<{ readonly count: number; readonly previews: readonly { readonly id: string; readonly text: string }[] }>
+
+/**
+ * 忽略当前根会话待处理的记忆建议，不再弹出确认条。
+ * @param agent - 当前选中的活跃根 Agent。
+ * @param signal - 请求取消信号。
+ * @returns 本次忽略的条目数量。
+ */
+@Remote dismissSubagentProposals( agent: Agent, signal: AbortSignal, ): Promise<{ readonly dismissed: number }>
+
+/**
  * 手动结算当前根会话待处理的子代理提案箱 Outbox。
  * @param agent - 当前选中的活跃根 Agent。
  * @param signal - 请求取消信号。
@@ -1178,6 +1236,71 @@ Source: [`packages/avenlo/memory/src/types.ts`](../../packages/avenlo/memory/src
  * @returns 预热条数与是否跳过的状态。
  */
 @Remote warmVectors(signal: AbortSignal): Promise<{ readonly warmed: number; readonly skipped: boolean }>
+
+/**
+ * 会话侧只读记忆健康与抗腐化审计（零模型调用，仅审计当前会话可见范围）。
+ * @param agent - 当前选中的活跃根 Agent。
+ * @param signal - 请求取消信号。
+ * @returns 当前会话可见范围的记忆健康审计报告。
+ */
+@Remote async inspectHealth(agent: Agent, signal: AbortSignal): Promise<MemoryHealthReport>
+
+/**
+ * Owner 全局视角只读记忆健康与抗腐化审计（零模型调用，覆盖全库范围）。
+ * @param signal - 请求取消信号。
+ * @returns 全库记忆健康审计报告。
+ */
+@Remote async inspectOwnerHealth(signal: AbortSignal): Promise<MemoryHealthReport>
+
+/**
+ * 会话侧执行 Auto-Dream 2.0 安全维护：为重复聚类幂等暂存人工可审阅合并草稿，绝不静默删改记忆。
+ * @param agent - 当前选中的活跃根 Agent。
+ * @param signal - 请求取消信号。
+ * @returns 实时健康报告、本次新暂存合并草稿与幂等跳过计数。
+ */
+@Remote async runDreamHygiene(agent: Agent, signal: AbortSignal): Promise<MemoryDreamHygieneResult>
+
+/**
+ * Owner 全局视角执行 Auto-Dream 2.0 安全维护：为全库重复聚类幂等暂存人工可审阅合并草稿。
+ * @param signal - 请求取消信号。
+ * @returns 实时健康报告、本次新暂存合并草稿与幂等跳过计数。
+ */
+@Remote async runOwnerDreamHygiene(signal: AbortSignal): Promise<MemoryDreamHygieneResult>
+
+/**
+ * 读取当前根会话的临时记忆滤镜模式与单条忽略清单（纯内存，不落盘）。
+ * @param agent - 当前选中的活跃根 Agent。
+ * @param signal - 请求取消信号。
+ * @returns 当前会话的临时记忆策略。
+ */
+@Remote getSessionPolicy(agent: Agent, signal: AbortSignal): Promise<SessionMemoryPolicy>
+
+/**
+ * 切换当前根会话的临时记忆滤镜模式（`'full'` 懂我 / `'workspace'` 仅本项目 / `'incognito'` 无痕）。
+ * @param agent - 当前选中的活跃根 Agent。
+ * @param lens - 目标记忆滤镜模式。
+ * @param signal - 请求取消信号。
+ * @returns 更新后的会话临时记忆策略。
+ */
+@Remote setSessionLens(agent: Agent, lens: SessionMemoryLens, signal: AbortSignal): Promise<SessionMemoryPolicy>
+
+/**
+ * 仅在当前会话临时忽略指定记忆条目（不删除或修改长期记忆库真源）。
+ * @param agent - 当前选中的活跃根 Agent。
+ * @param id - 需要本会话临时忽略的记忆 ID。
+ * @param signal - 请求取消信号。
+ * @returns 更新后的会话临时记忆策略。
+ */
+@Remote muteRecordForSession(agent: Agent, id: MemoryId, signal: AbortSignal): Promise<SessionMemoryPolicy>
+
+/**
+ * 恢复当前会话中被临时忽略的指定记忆条目。
+ * @param agent - 当前选中的活跃根 Agent。
+ * @param id - 需要恢复的记忆 ID。
+ * @param signal - 请求取消信号。
+ * @returns 更新后的会话临时记忆策略。
+ */
+@Remote unmuteRecordForSession(agent: Agent, id: MemoryId, signal: AbortSignal): Promise<SessionMemoryPolicy>
 ```
 
 Types: [Agent](core.zh.md)
@@ -1222,9 +1345,71 @@ senseForeground?(signal: AbortSignal): Promise<RawForegroundSenseSample | null>
 sampleWatchThumbnail?( request: { readonly target?: string; readonly includeFrame?: boolean }, signal: AbortSignal, ): Promise<RawWatchThumbnailSample | null>
 
 /**
+ * Probe the active window and focused UI Automation element without reading password values
+ * (used for lightweight post-action self-verification).
+ * @param request - Optional consented target filter.
+ * @param signal - Cancellation signal bounding the probe.
+ * @returns Sanitized active window and focused element descriptor, or `null` when unsupported.
+ */
+probeFocusedElement?( request: { readonly target?: string }, signal: AbortSignal, ): Promise<FocusedElementProbe | null>
+
+/**
  * Release any persistent helper subprocesses or idle timers owned by the backend.
  */
 dispose?(): void
+```
+
+Source: [`packages/avenlo/observation/src/types.ts`](../../packages/avenlo/observation/src/types.ts)
+
+<a id="ctxavenloobservationextensions--observationextensionregistry"></a>
+
+### `ctx.avenloObservationExtensions` — `ObservationExtensionRegistry`
+
+Disjoint extension registry mounted on Cordis Context (`ctx.avenloObservationExtensions`) by M2a.
+
+```ts cordis-catalog
+/**
+ * Register a Dual-Layer OCR provider for desktop screenshot text extraction.
+ * @param provider - OCR provider implementation.
+ * @returns Disposer callback unregistering the provider.
+ */
+registerOcrProvider(provider: OcrProvider): () => void
+
+/**
+ * Register a browser automation lane provider (CDP / Playwright).
+ * @param provider - Browser lane provider implementation.
+ * @returns Disposer callback unregistering the provider.
+ */
+registerBrowserLane(provider: BrowserLaneProvider): () => void
+
+/**
+ * Register a vision grounding fallback provider for pixel-level UI localization.
+ * @param provider - Vision grounder provider implementation.
+ * @returns Disposer callback unregistering the provider.
+ */
+registerVisionGrounder(provider: VisionGrounderProvider): () => void
+
+/**
+ * Register an L1 native application connector (DOM / IPC / Office COM / CDP).
+ * @param connector - L1 connector implementation.
+ * @returns Disposer callback unregistering the connector.
+ */
+registerL1Connector(connector: L1ConnectorProvider): () => void
+
+/**
+ * Register a platform-specific observation backend factory.
+ * @param platform - Target Node.js OS platform identifier.
+ * @param factory - Backend factory invoked for the specified platform.
+ * @returns Disposer callback unregistering the platform adapter.
+ */
+registerPlatformAdapter(platform: NodeJS.Platform, factory: PlatformBackendFactory): () => void
+
+/**
+ * Register an isolated desktop skill store for recipe persistence and replay.
+ * @param store - Isolated desktop skill store implementation.
+ * @returns Disposer callback unregistering the skill store.
+ */
+registerSkillStore(store: DesktopSkillStoreLike): () => void
 ```
 
 Source: [`packages/avenlo/observation/src/types.ts`](../../packages/avenlo/observation/src/types.ts)
@@ -1236,6 +1421,18 @@ Source: [`packages/avenlo/observation/src/types.ts`](../../packages/avenlo/obser
 Exposes live session consent status, change stream, global observation/control settings, L0 ambient sense toggle, and immediate revocation to the owner's header capsule and settings page.
 
 ```ts cordis-catalog
+/**
+ * Drop session tracking metadata once a root session tears down.
+ * @param sessionId - Root session identity being torn down.
+ */
+forgetSession(sessionId: SessionId): void
+
+/**
+ * Publish a CoDrive overlay phase transition (`background` / `spotlight` / `paused`) to Ghost Spotlight & Pet HUD subscribers.
+ * @param event - Sanitized CoDrive state frame.
+ */
+publishCoDriveState(event: CoDriveEvent): void
+
 /**
  * Read the current `observe` and `control` privacy status for a Session.
  * @param sessionId - Target Session identifier.
@@ -1298,6 +1495,16 @@ setAmbientEnabledFromPulse(enabled: boolean): DesktopPulseSnapshot | undefined
 @Remote async setAmbientEnabled(enabled: boolean, signal: AbortSignal): Promise<ObservationUiStatus>
 
 /**
+ * Owner-only update for Vision Grounder sidecar (`groundingEndpoint`, `groundingModel`) and
+ * Co-Driving / Ghost Spotlight toggles (`coDriveEnabled`, `spotlightEnabled`), persisted atomically
+ * to `$DSH_HOME/avenlo/observation/settings.json` before notifying `watchSettings` subscribers.
+ * @param patch - Partial feature settings patch.
+ * @param signal - Request cancellation signal.
+ * @returns Updated {@link ObservationSettingsView}.
+ */
+@Remote async setFeatureSettings( patch: ObservationFeatureSettingsPatch, signal: AbortSignal, ): Promise<ObservationSettingsView>
+
+/**
  * Immediately revoke all `observe` and `control` grants for a Session, abort any pending prompts,
  * and clear its `avenlo-observation` `pluginState` domain.
  * @param sessionId - Target Session identifier whose permissions are revoked.
@@ -1322,7 +1529,61 @@ setAmbientEnabledFromPulse(enabled: boolean): DesktopPulseSnapshot | undefined
  * @returns Completion once every tracked session's grants and states are cleared.
  */
 @Remote revokeAll(signal: AbortSignal): Promise<void>
+
+/**
+ * Owner-only stream delivering ephemeral RAM-only R2 confirmation prompts and highlighted PNG previews
+ * for `sessionId` to Web UI modals and Desktop Pet HUD.
+ * @param sessionId - Target Session identifier.
+ * @param signal - Stream cancellation signal.
+ * @returns Async iterable of active {@link R2ConfirmationPreview} frames or `null` when idle/cleared.
+ */
+@Remote({ mode: 'stream' }) watchR2Prompt(sessionId: string, signal: AbortSignal): AsyncIterable<R2ConfirmationPreview | null>
+
+/**
+ * Owner-only lookup returning an active ephemeral RAM-only R2 confirmation preview by token.
+ * @param sessionId - Target Session identifier.
+ * @param token - Correlation token embedded in `[r2-preview:<token>]`.
+ * @param signal - Request cancellation signal.
+ * @returns Ephemeral {@link R2ConfirmationPreview} or `null` if expired or purged.
+ */
+@Remote getR2Preview(sessionId: string, token: string, signal: AbortSignal): R2ConfirmationPreview | null
+
+/**
+ * Owner-only stream broadcasting CoDrive Spotlight/Pet state transitions (`background` | `spotlight` | `paused`).
+ * @param signal - Stream cancellation signal.
+ * @returns Async iterable of {@link CoDriveEvent} frames.
+ */
+@Remote({ mode: 'stream' }) watchCoDrive(signal: AbortSignal): AsyncIterable<CoDriveEvent>
+
+/**
+ * Owner-only `< 10 ms` CoDrive hardware takeover interrupt: bumps `controlGeneration++`,
+ * aborts pending worker/control execution, invokes modifier key/button release, and pauses Spotlight.
+ * @param input - Optional target session and interrupt reason (`'wm_input' | 'esc' | 'panic'`).
+ * @param signal - Request cancellation signal.
+ * @returns Interrupt receipt with elapsed milliseconds and modifier-release status.
+ */
+@Remote async interruptCoDrive( input: { readonly sessionId?: string; readonly reason?: 'wm_input' | 'esc' | 'panic' }, signal: AbortSignal, ): Promise<{ readonly interrupted: true; readonly elapsedMs: number; readonly releasedModifiers: boolean }>
+
+/**
+ * Owner-only WS mux stream endpoint for `< 10 ms` CoDrive hardware takeover interrupt:
+ * enforces owner principal via `this.control(signal)`, invokes {@link interruptCoDrive},
+ * and yields `{ interrupted: true }`.
+ * @param input - Optional target session and interrupt reason (`'wm_input' | 'esc' | 'panic'`).
+ * @param signal - Stream cancellation signal.
+ * @returns Single-frame async iterable confirming `{ interrupted: true }`.
+ */
+@Remote({ mode: 'stream' }) async *coDriveInterruptStream( input: { readonly sessionId?: string; readonly reason?: 'wm_input' | 'esc' | 'panic' }, signal: AbortSignal, ): AsyncIterable<{ readonly interrupted: true }>
+
+/**
+ * Owner-only idle worker hibernation hook disposing persistent OCR and CUA worker processes
+ * when no requests are active.
+ * @param signal - Request cancellation signal.
+ * @returns Confirmation object `{ hibernated: true }` once idle workers are disposed.
+ */
+@Remote async hibernate(signal: AbortSignal): Promise<{ readonly hibernated: true }>
 ```
+
+Types: [SessionId](core.zh.md)
 
 Source: [`packages/avenlo/observation/src/remote.ts`](../../packages/avenlo/observation/src/remote.ts)
 
@@ -1339,6 +1600,14 @@ Source: [`packages/avenlo/observation/src/remote.ts`](../../packages/avenlo/obse
  * @returns 当前待办快照。
  */
 @Remote async listTodos(signal: AbortSignal): Promise<TodoRecord[]>
+
+/**
+ * 跨源聚合「今日简报」待兑现条目（个人待办 + 搭子承诺 + 记忆约定），已完成待办自动过滤并按紧急度去重排序。
+ * @param request 可选会话身份与返回条数上限（1..10，默认 6）。
+ * @param signal 当前界面请求取消信号。
+ * @returns 去重后的今日待兑现条目列表，附带一键勾选所需的原始主键与版本号。
+ */
+@Remote async getDailyBriefing( request: { readonly sessionId?: string; readonly maxItems?: number } | undefined, signal: AbortSignal, ): Promise<readonly DailyBriefingItem[]>
 
 /**
  * 新建个人待办。
@@ -1660,7 +1929,7 @@ Source: [`packages/avenlo/observation/src/remote.ts`](../../packages/avenlo/obse
  * @param signal - Request cancellation signal.
  * @returns Persisted proactive settings and usage counters.
  */
-@Remote getProactiveSettings( request: { petId?: string }, signal: AbortSignal, ): { enabled: boolean vibePreset: PetVibePreset ambientSightEnabled: boolean voiceEnabled: boolean voiceHotkey: string desktopWatchEnabled: boolean warehouseDir: string edgePeekEnabled: boolean windowSupervisorEnabled: boolean dailyTurnsUsed: number dailyTokensUsed: number dailyMaxTurns: number dailyMaxTokens: number }
+@Remote getProactiveSettings( request: { petId?: string }, signal: AbortSignal, ): { enabled: boolean vibePreset: PetVibePreset ambientSightEnabled: boolean voiceEnabled: boolean voiceHotkey: string desktopWatchEnabled: boolean warehouseDir: string organizeRules: NormalizedOrganizeUserRules edgePeekEnabled: boolean windowSupervisorEnabled: boolean dailyTurnsUsed: number dailyTokensUsed: number dailyMaxTurns: number dailyMaxTokens: number }
 
 /**
  * Update proactive chat vibe preset, opt-in flag, optional ceilings, voice settings, and ambient sight toggle,
@@ -1669,7 +1938,7 @@ Source: [`packages/avenlo/observation/src/remote.ts`](../../packages/avenlo/obse
  * @param signal - Request cancellation signal.
  * @returns Updated proactive state and daily usage counters.
  */
-@Remote async setProactiveSettings( request: { petId?: string enabled?: boolean vibePreset?: PetVibePreset ambientSightEnabled?: boolean voiceEnabled?: boolean voiceHotkey?: string dailyMaxTurns?: number dailyMaxTokens?: number desktopWatchEnabled?: boolean warehouseDir?: string edgePeekEnabled?: boolean windowSupervisorEnabled?: boolean }, signal: AbortSignal, ): Promise<{ ok: boolean enabled: boolean vibePreset: PetVibePreset ambientSightEnabled: boolean voiceEnabled: boolean voiceHotkey: string desktopWatchEnabled: boolean warehouseDir: string edgePeekEnabled: boolean windowSupervisorEnabled: boolean dailyTurnsUsed: number dailyTokensUsed: number dailyMaxTurns: number dailyMaxTokens: number }>
+@Remote async setProactiveSettings( request: { petId?: string enabled?: boolean vibePreset?: PetVibePreset ambientSightEnabled?: boolean voiceEnabled?: boolean voiceHotkey?: string dailyMaxTurns?: number dailyMaxTokens?: number desktopWatchEnabled?: boolean warehouseDir?: string organizeRules?: PetOrganizeUserRules edgePeekEnabled?: boolean windowSupervisorEnabled?: boolean }, signal: AbortSignal, ): Promise<{ ok: boolean enabled: boolean vibePreset: PetVibePreset ambientSightEnabled: boolean voiceEnabled: boolean voiceHotkey: string desktopWatchEnabled: boolean warehouseDir: string organizeRules: NormalizedOrganizeUserRules edgePeekEnabled: boolean windowSupervisorEnabled: boolean dailyTurnsUsed: number dailyTokensUsed: number dailyMaxTurns: number dailyMaxTokens: number }>
 
 /**
  * Record user feedback on a desktop proactive bubble (such as explicit `dismissed`)
@@ -1692,11 +1961,20 @@ Source: [`packages/avenlo/observation/src/remote.ts`](../../packages/avenlo/obse
 /**
  * Organize dropped or newly discovered local files into semantic folders with reversible `node:sqlite` ledger tracking.
  * Bypasses LLM sessions (`0` tokens) and never deletes original files.
- * @param request - Target pet identifier, absolute local file paths, and optional custom warehouse folder.
+ * @param request - Target pet identifier, absolute local file paths, and optional custom warehouse folder or organizer rules override.
  * @param signal - Request cancellation signal.
  * @returns Batch organization result containing moved ledger entries and per-file failure reasons.
  */
-@Remote async organizeFiles( request: { petId?: string; paths: readonly string[]; warehouseDir?: string }, signal: AbortSignal, ): Promise<PetOrganizeBatchResult>
+@Remote async organizeFiles( request: { petId?: string; paths: readonly string[]; warehouseDir?: string; rules?: PetOrganizeUserRules }, signal: AbortSignal, ): Promise<PetOrganizeBatchResult>
+
+/**
+ * Preview planned file organization moves and skips without creating folders, opening SQLite, or mutating disk.
+ * Uses the pet's saved warehouse folder and custom organizer rules unless overridden in `request`.
+ * @param request - Target pet identifier, candidate absolute local file paths (max 200), and optional warehouse/rule overrides.
+ * @param signal - Request cancellation signal.
+ * @returns Read-only list of discriminated dry-run preview outcomes (`move` or `skip`).
+ */
+@Remote async previewOrganizeFiles( request: { petId?: string; paths: readonly string[]; warehouseDir?: string; rules?: PetOrganizeUserRules }, signal: AbortSignal, ): Promise<readonly PetOrganizePreviewItem[]>
 
 /**
  * Move an organized ledger entry to another category folder without losing the original source path.
@@ -1728,6 +2006,15 @@ Source: [`packages/avenlo/observation/src/remote.ts`](../../packages/avenlo/obse
  * @returns Read-only list of built-in category labels.
  */
 @Remote listOrganizeCategories(signal: AbortSignal): readonly string[]
+
+/**
+ * Query organized file ledger entries newest-first with optional status, category, and limit filters
+ * without creating or mutating SQLite or disk state.
+ * @param request - Optional filter criteria (`limit` clamped to `1..200`, `status`, and `category`).
+ * @param signal - Request cancellation signal.
+ * @returns Read-only newest-first list of matching organized ledger entries.
+ */
+@Remote listOrganizedEntries( request: { limit?: number; status?: 'moved' | 'undone' | 'all'; category?: string } | undefined, signal: AbortSignal, ): Promise<readonly PetOrganizedEntry[]>
 
 /** 以owner会话受理该宠动作请求，返回动作记录。
  * @param petId 目标宠物。
@@ -1909,6 +2196,24 @@ Projects only the current root's protection data and routes release through exis
  * @returns Parsed slot summary for UI or diagnostics.
  */
 @Remote async inspectSlots(sessionId: string, filePath: string, signal: AbortSignal): Promise<SlotInspectionSummary>
+
+/**
+ * Immediately revoke any active temporary AI turn lease on the root Session while keeping
+ * the current `'protected-core'` boundary intact.
+ * @param sessionId - Exact live root Session selected by the owner.
+ * @param signal - Cancellation signal.
+ * @returns Updated practice protection status with `turnLease` cleared.
+ */
+@Remote async revokeTurnLease(sessionId: string, signal: AbortSignal): Promise<PracticeUiStatus>
+
+/**
+ * Scan protected workspace files for pending human collaboration slots (`TODO(human)` and
+ * `AVENLO:HUMAN-*`) within strict file-count and byte bounds.
+ * @param sessionId - Exact live root Session selected by the owner.
+ * @param signal - Cancellation signal.
+ * @returns Sorted list of protected files containing pending human slots or malformed markers.
+ */
+@Remote async listProtectedSlots(sessionId: string, signal: AbortSignal): Promise<SlotInspectionSummary[]>
 ```
 
 Source: [`packages/avenlo/practice/src/remote.ts`](../../packages/avenlo/practice/src/remote.ts)
@@ -2262,6 +2567,44 @@ Source: [`packages/avenlo/practice/src/mandate.ts`](../../packages/avenlo/practi
 
 Source: [`packages/avenlo/voice/src/index.ts`](../../packages/avenlo/voice/src/index.ts)
 
+<a id="avenlopedagogy-transfer-check--emit"></a>
+
+#### `avenlo/pedagogy-transfer-check` — emit
+
+Read-only pedagogy transfer-check signal emitted by `avenlo-practice` when `'protected-core'` verification settles; consumed fail-closed to stage reviewable study drafts without mutating active memories directly.
+
+```ts cordis-catalog
+/**
+ * Read-only pedagogy transfer-check signal emitted by `avenlo-practice` when `'protected-core'`
+ * verification settles; consumed fail-closed to stage reviewable study drafts without mutating
+ * active memories directly.
+ * @param payload - Read-only transfer-check settlement event.
+ * @mode emit
+ */
+'avenlo/pedagogy-transfer-check'(payload: PedagogyTransferCheckInput): void
+```
+
+Source: [`packages/avenlo/memory/src/index.ts`](../../packages/avenlo/memory/src/index.ts)
+
+<a id="avenlopedagogy-transfer-check--emit"></a>
+
+#### `avenlo/pedagogy-transfer-check` — emit
+
+Read-only pedagogical transfer-check and FSRS-6 review rating signal broadcast after `avenlo/practice-verified` settles under `'protected-core'`. Never writes directly into `memory` or `graph` stores.
+
+```ts cordis-catalog
+/**
+ * Read-only pedagogical transfer-check and FSRS-6 review rating signal broadcast after
+ * `avenlo/practice-verified` settles under `'protected-core'`. Never writes directly
+ * into `memory` or `graph` stores.
+ * @param payload - Suggested FSRS-6 rating (`again`/`hard`/`good`/`easy`) and protected topic summary.
+ * @mode emit
+ */
+'avenlo/pedagogy-transfer-check'(payload: PedagogyTransferCheckEvent): void
+```
+
+Source: [`packages/avenlo/practice/src/index.ts`](../../packages/avenlo/practice/src/index.ts)
+
 <a id="avenlopractice-boundary-changed--emit"></a>
 
 #### `avenlo/practice-boundary-changed` — emit
@@ -2278,6 +2621,24 @@ Broadcast after a root Session's practice boundary (`protect`, `relax`, `grantAl
 ```
 
 Source: [`packages/avenlo/practice/src/mandate.ts`](../../packages/avenlo/practice/src/mandate.ts)
+
+<a id="avenlopractice-verified--emit"></a>
+
+#### `avenlo/practice-verified` — emit
+
+Broadcast structured verification results after a whitelisted test run settles under `'protected-core'` practice protection (on both pass and failure).
+
+```ts cordis-catalog
+/**
+ * Broadcast structured verification results after a whitelisted test run settles
+ * under `'protected-core'` practice protection (on both pass and failure).
+ * @param payload - Verified paths, slot completion snapshot, and pass/fail verdict.
+ * @mode emit
+ */
+'avenlo/practice-verified'(payload: PracticeVerifiedEvent): void
+```
+
+Source: [`packages/avenlo/practice/src/index.ts`](../../packages/avenlo/practice/src/index.ts)
 
 <a id="avenlosilent-changed--emit"></a>
 

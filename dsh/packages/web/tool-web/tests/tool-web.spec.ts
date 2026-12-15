@@ -276,6 +276,115 @@ describe('fetch formatting', () => {
     expect(renderHtml(table)).toBe('| A   |\n| --- |\n| B   |')
   })
 
+  it('drops inline svg elements while preserving img references to svg files', () => {
+    const html = [
+      '<main>',
+      '<h1>Architecture</h1>',
+      '<p>Lead <svg viewBox="0 0 24 24"><title>Icon</title><desc>Decorative</desc><path d="M0 0h24"/><text>Badge</text></svg> text.</p>',
+      '<p><img src="https://a.test/diagram.svg" alt="Architecture diagram"></p>',
+      '</main>',
+    ].join('')
+    const rendered = renderHtml(html)
+    expect(rendered).toContain('# Architecture')
+    expect(rendered).toContain('Lead')
+    expect(rendered).toContain('text.')
+    expect(rendered).toContain('![Architecture diagram](https://a.test/diagram.svg)')
+    expect(rendered).not.toContain('Icon')
+    expect(rendered).not.toContain('Decorative')
+    expect(rendered).not.toContain('Badge')
+  })
+
+  it('drops pure outer chrome and preserves header titles without dropping main or article bodies', () => {
+    const html = [
+      '<header><nav><a href="/">Home</a><a href="/pricing">Pricing</a></nav><h1>Site Masthead</h1></header>',
+      '<div role="NAVIGATION"><a href="/docs">Docs</a></div>',
+      '<main><h2>Main Article</h2><p>Core body paragraph.</p></main>',
+      '<aside><h2>Outer Sidebar</h2><p>Promotional widget</p></aside>',
+      '<footer><p>Copyright 2026 Acme</p></footer>',
+      '<div role="contentinfo"><a href="/terms">Terms</a></div>',
+      '<div role="complementary"><p>Cookie banner</p></div>',
+    ].join('')
+    const rendered = renderHtml(html)
+    expect(rendered).toBe('# Site Masthead\n\n## Main Article\n\nCore body paragraph.')
+  })
+
+  it('never drops main/article landmarks or chrome elements wrapping main/article content', () => {
+    expect(renderHtml('<main role="navigation"><p>Main with nav role</p></main>'))
+      .toBe('Main with nav role')
+    expect(renderHtml('<article role="complementary"><p>Article with complementary role</p></article>'))
+      .toBe('Article with complementary role')
+    expect(renderHtml('<div role="main"><p>Role main</p></div><div role="navigation main"><p>Multi-role main</p></div>'))
+      .toBe('Role main\n\nMulti-role main')
+    expect(renderHtml('<div role="article"><p>Role article</p></div>'))
+      .toBe('Role article')
+    expect(renderHtml('<nav><main><h1>Wrapped Main</h1><p>Body inside nav</p></main></nav>'))
+      .toBe('# Wrapped Main\n\nBody inside nav')
+    expect(renderHtml('<footer><article><p>Body inside footer</p></article></footer>'))
+      .toBe('Body inside footer')
+    expect(renderHtml('<aside><div role="main"><p>Body inside aside</p></div></aside>'))
+      .toBe('Body inside aside')
+    expect(renderHtml('<div role="complementary"><div role="article"><p>Body inside complementary</p></div></div>'))
+      .toBe('Body inside complementary')
+    expect(renderHtml('<main hidden><p>Hidden main</p></main><main><p>Visible main</p></main>'))
+      .toBe('Visible main')
+  })
+
+  it('applies inside-main/article guards for footer, aside, nav, and header', () => {
+    const longProse = 'Benchmark measurements ran across isolated workers with warmed caches and steady thermal headroom to confirm deterministic latency reductions across every tested scenario. '.repeat(2)
+    const linkHeavyNoise = `<a href="/a">${'Related link title '.repeat(20)}</a><svg><text>${'SVG noise '.repeat(25)}</text></svg><span hidden>${'Hidden '.repeat(40)}</span>`
+    const html = [
+      '<article>',
+      '<header><h1>Article Headline</h1><p>By Editorial Staff</p></header>',
+      '<nav aria-label="Breadcrumb"><a href="/">Home</a> / <a href="/eng">Engineering</a></nav>',
+      '<div role="navigation"><h2>On this page</h2><ul><li><a href="#s1">Section 1</a></li></ul></div>',
+      '<nav><p>In-nav explanatory paragraph kept.</p></nav>',
+      '<nav><pre>in-nav-code()</pre></nav>',
+      '<p>Primary article content.</p>',
+      '<footer><p>Author bio kept.</p></footer>',
+      '<footer><a href="/share">Share</a> · <a href="/top">Back to top</a></footer>',
+      '<aside><pre>const kept = true</pre></aside>',
+      '<aside><h2>Callout Heading</h2><span>Short note</span></aside>',
+      '<aside><h3>Sub-callout</h3><span>More details</span></aside>',
+      `<aside><div>${longProse}</div></aside>`,
+      `<div role="complementary">${linkHeavyNoise}</div>`,
+      '</article>',
+    ].join('')
+    const rendered = renderHtml(html)
+    expect(rendered).toContain('# Article Headline')
+    expect(rendered).toContain('By Editorial Staff')
+    expect(rendered).toContain('In-nav explanatory paragraph kept.')
+    expect(rendered).toContain('in-nav-code()')
+    expect(rendered).toContain('Primary article content.')
+    expect(rendered).toContain('Author bio kept.')
+    expect(rendered).toContain('const kept = true')
+    expect(rendered).toContain('## Callout Heading')
+    expect(rendered).toContain('### Sub-callout')
+    expect(rendered).toContain('Benchmark measurements ran across isolated workers')
+    expect(rendered).not.toContain('Breadcrumb')
+    expect(rendered).not.toContain('Home')
+    expect(rendered).not.toContain('On this page')
+    expect(rendered).not.toContain('Share')
+    expect(rendered).not.toContain('Back to top')
+    expect(rendered).not.toContain('Related link title')
+    expect(rendered).not.toContain('SVG noise')
+    expect(rendered).not.toContain('Hidden')
+  })
+
+  it('reduces page chrome and svg noise while preserving full article body', () => {
+    const articleBody = 'Detailed implementation notes describing deterministic filtering rules and body preservation invariants across real web documentation pages.'
+    const noiseLinks = Array.from({ length: 20 }, (_, i) => `<a href="/nav-${i}">Navigation Item ${i}</a>`).join(' ')
+    const inlineIcons = Array.from({ length: 10 }, (_, i) => `<svg viewBox="0 0 16 16"><title>Icon ${i}</title><path d="M0 0h16"/></svg>`).join('')
+    const noisyPage = [
+      `<header><nav>${noiseLinks}${inlineIcons}</nav></header>`,
+      `<aside><h2>Table of Contents</h2><ul><li><a href="#x">Sidebar Link</a></li></ul>${inlineIcons}</aside>`,
+      `<main><article><h1>Release Notes</h1><p>${articleBody}</p><img src="https://a.test/flow.svg" alt="Flow"></article></main>`,
+      `<footer><p>All rights reserved 2026</p>${noiseLinks}</footer>`,
+    ].join('')
+    const rendered = renderHtml(noisyPage)
+    expect(rendered).toBe(`# Release Notes\n\n${articleBody}\n\n![Flow](https://a.test/flow.svg)`)
+    expect(rendered.length).toBeLessThan(noisyPage.length / 4)
+  })
+
   it('omits deeply nested html without attempting conversion', () => {
     // Unclosed-tag nesting makes the synchronous conversion superlinear
     // (seconds at 20k levels, during which the cooperative timeout cannot

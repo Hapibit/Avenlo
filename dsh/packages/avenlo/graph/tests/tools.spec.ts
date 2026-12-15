@@ -3,11 +3,18 @@ import { mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:f
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { Agent } from '@deepseek-ai/dsh-agent'
+import { Context } from '@deepseek-ai/cordis'
+import type { Agent, AgentRegistry } from '@deepseek-ai/dsh-agent'
+import type { DomainHandle, DomainOptions, PluginStateApi } from '@deepseek-ai/dsh-plugin-state'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import { parseGraphJson } from '../src/graph-file.ts'
+import * as avenloGraph from '../src/index.ts'
 import {
+  captureGraphWorkspace,
+  clipUtf8Buffer,
   cwdOfAgent,
   defaultGlobalGraphDirectory,
+  hashBytes,
   registerGraphTools,
   resolveCanonicalInside,
   writeGraphAtomically,
@@ -20,6 +27,7 @@ const temporaryNames = (names: string[]): string[] => names.filter(name => name.
 interface RegisteredTool {
   name: string
   description: string
+  parameters?: { properties?: Record<string, { description?: string }> }
   planAccess?: 'read'
   isConcurrencySafe?: (args: unknown) => boolean
   timeoutMs?: number
@@ -81,7 +89,12 @@ describe('avenlo graph tools', () => {
     })).toBe(true)
     expect(fake.tools.find(tool => tool.name === 'avenlo_graph_read_material')?.timeoutMs).toBe(30_000)
     expect(fake.tools.find(tool => tool.name === 'avenlo_graph_write')?.planAccess).toBeUndefined()
-    expect(fake.tools.find(tool => tool.name === 'avenlo_graph_patch')?.planAccess).toBeUndefined()
+    const patchDef = fake.tools.find(tool => tool.name === 'avenlo_graph_patch')
+    expect(patchDef?.planAccess).toBeUndefined()
+    const opsDescription = patchDef?.parameters?.properties?.['ops']?.description
+    expect(opsDescription).toContain('例：[{"op":"add_node"')
+    expect(opsDescription).toContain('"add_edge"')
+    expect(opsDescription).toContain('"update_node"')
     dispose()
     expect(fake.disposed).toBe(4)
   })
@@ -514,7 +527,7 @@ describe('avenlo graph tools', () => {
           y: 0,
           sources: [
             { kind: 'kb', label: 'RFC 5681 节选', path: 'docs/tcp.pdf', page: 7 },
-            { kind: 'kb', label: '不存在的资料', path: 'docs/missing.md' },
+            { kind: 'kb', label: '不存在的资料', path: 'kb/missing.md' },
           ],
         },
       ],
@@ -553,7 +566,7 @@ describe('avenlo graph tools', () => {
     expect(parsedWithKb.sources[1]).toMatchObject({
       kind: 'kb',
       label: '不存在的资料',
-      path: 'docs/missing.md',
+      path: 'kb/missing.md',
       missing: true,
       reason: 'not-found',
     })
@@ -565,5 +578,238 @@ describe('avenlo graph tools', () => {
     const rawNoKb = await readMaterialNoKb.execute({ path: 'kb-linked.graph.json', node_id: 'n-kb' }) as { result: string }
     const parsedNoKb = JSON.parse(rawNoKb.result) as { sources: Array<Record<string, unknown>> }
     expect(parsedNoKb.sources[0]).toMatchObject({ kind: 'kb', path: 'docs/tcp.pdf', available: false })
+  })
+
+  it('resolves root session ID across depth >= 2 subagents in avenlo_graph_read_material', async () => {
+    const graphDoc = JSON.stringify({
+      format: 'avenlo-graph',
+      version: 1,
+      nodes: [
+        {
+          id: 'n-deep',
+          label: '多层子代理溯源',
+          x: 0,
+          y: 0,
+          sources: [{ kind: 'kb', label: '深层引用', path: 'kb/deep.pdf', page: 2 }],
+        },
+      ],
+      edges: [],
+    })
+    await writeFile(join(cwd, 'deep-kb.graph.json'), graphDoc, 'utf8')
+
+    // 1. Live depth-2 / depth-3 chain through avenloGraph plugin (resolveRootSessionId)
+    const ctx = new Context()
+    const pluginState: PluginStateApi = {
+      register(_domain: string, _options: DomainOptions = {}): DomainHandle {
+        return { write: () => {}, read: () => undefined, clear: () => {} }
+      },
+    }
+    const readSourceForSession = vi.fn(async (_sessionId: string) => ({
+      found: true,
+      path: 'kb/deep.pdf',
+      page: 2,
+      content: '根会话知识库内容',
+    }))
+
+    const rootId = 'root-session' as SessionId
+    const sub1Id = 'subagent-depth-1' as SessionId
+    const sub2Id = 'subagent-depth-2' as SessionId
+    const sub3Id = 'subagent-depth-3' as SessionId
+    const toolsByAgent = new Map<SessionId, RegisteredTool[]>()
+    const makeAgent = (id: SessionId, parentSession?: SessionId): Agent => {
+      const registered: RegisteredTool[] = []
+      toolsByAgent.set(id, registered)
+      return {
+        id,
+        session: {
+          id,
+          header: {
+            cwd,
+            ...(parentSession === undefined ? {} : { origin: 'subagent', parentSession }),
+          },
+        },
+        ctx: {
+          get: (name: string) => (name === 'avenloKnowledgeUi' ? { readSourceForSession } : undefined),
+          tools: {
+            register: (def: RegisteredTool) => {
+              registered.push(def)
+              return () => {}
+            },
+          },
+        },
+      } as never
+    }
+    const rootAgent = makeAgent(rootId)
+    const sub1Agent = makeAgent(sub1Id, rootId)
+    const sub2Agent = makeAgent(sub2Id, sub1Id)
+    const sub3Agent = makeAgent(sub3Id, sub2Id)
+    const live = new Map<SessionId, Agent>([
+      [rootId, rootAgent],
+      [sub1Id, sub1Agent],
+      [sub2Id, sub2Agent],
+      [sub3Id, sub3Agent],
+    ])
+    const agents: AgentRegistry = {
+      list: () => [...live.values()],
+      roots: () => [rootAgent],
+      get: (id: SessionId) => live.get(id),
+      isOwnedBy: () => false,
+    } as never
+    ctx.provide('pluginState', pluginState)
+    ctx.provide('agents', agents)
+    ctx.provide('tools', {} as never)
+
+    await ctx.plugin(avenloGraph)
+    try {
+      const sub2ReadMaterial = toolsByAgent.get(sub2Id)?.find(t => t.name === 'avenlo_graph_read_material')
+      const sub3ReadMaterial = toolsByAgent.get(sub3Id)?.find(t => t.name === 'avenlo_graph_read_material')
+      expect(sub2ReadMaterial).toBeDefined()
+      expect(sub3ReadMaterial).toBeDefined()
+
+      await sub2ReadMaterial!.execute({ path: 'deep-kb.graph.json', node_id: 'n-deep' })
+      await sub3ReadMaterial!.execute({ path: 'deep-kb.graph.json', node_id: 'n-deep' })
+      expect(readSourceForSession).toHaveBeenCalledTimes(2)
+      expect(readSourceForSession.mock.calls[0]?.[0]).toBe(rootId)
+      expect(readSourceForSession.mock.calls[1]?.[0]).toBe(rootId)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+
+    // 2. Standalone registerGraphTools fallback when intermediate sub1 is only present in sessions registry
+    readSourceForSession.mockClear()
+    const standaloneTools: RegisteredTool[] = []
+    const standaloneSub2 = {
+      id: sub2Id,
+      session: { id: sub2Id, header: { cwd, origin: 'subagent', parentSession: sub1Id } },
+      ctx: {
+        get: (name: string) => {
+          if (name === 'avenloKnowledgeUi') return { readSourceForSession }
+          if (name === 'sessions') {
+            return {
+              get: (sid: string) => {
+                if (sid === sub1Id) return { header: { origin: 'subagent', parentSession: rootId } }
+                if (sid === rootId) return { header: {} }
+                return undefined
+              },
+            }
+          }
+          return undefined
+        },
+        tools: {
+          register: (def: RegisteredTool) => {
+            standaloneTools.push(def)
+            return () => {}
+          },
+        },
+      },
+    } as never
+    registerGraphTools(standaloneSub2)
+    const fallbackReadMaterial = standaloneTools.find(t => t.name === 'avenlo_graph_read_material')!
+    const fallbackRes = await fallbackReadMaterial.execute({ path: 'deep-kb.graph.json', node_id: 'n-deep' }) as { result: string }
+    expect(readSourceForSession).toHaveBeenCalledTimes(1)
+    expect(readSourceForSession.mock.calls[0]?.[0]).toBe(rootId)
+    expect(JSON.parse(fallbackRes.result)).toMatchObject({
+      sources: [{ kind: 'kb', content: '根会话知识库内容' }],
+    })
+  })
+
+  it('clips UTF-8 multi-byte CJK and emoji boundaries without emitting U+FFFD across kb, file, and attachment excerpts', async () => {
+    // Direct clipUtf8Buffer boundary matrix: 1-byte ASCII, 2-byte é, 3-byte 中, 4-byte 🚀
+    const sample = Buffer.from('Aé中🚀B', 'utf8') // bytes: [A(1), é(2), 中(3), 🚀(4), B(1)] = 11 bytes
+    expect(clipUtf8Buffer(sample, 0).toString('utf8')).toBe('')
+    expect(clipUtf8Buffer(sample, 1).toString('utf8')).toBe('A')
+    expect(clipUtf8Buffer(sample, 2).toString('utf8')).toBe('A')
+    expect(clipUtf8Buffer(sample, 3).toString('utf8')).toBe('Aé')
+    expect(clipUtf8Buffer(sample, 4).toString('utf8')).toBe('Aé')
+    expect(clipUtf8Buffer(sample, 5).toString('utf8')).toBe('Aé')
+    expect(clipUtf8Buffer(sample, 6).toString('utf8')).toBe('Aé中')
+    expect(clipUtf8Buffer(sample, 7).toString('utf8')).toBe('Aé中')
+    expect(clipUtf8Buffer(sample, 8).toString('utf8')).toBe('Aé中')
+    expect(clipUtf8Buffer(sample, 9).toString('utf8')).toBe('Aé中')
+    expect(clipUtf8Buffer(sample, 10).toString('utf8')).toBe('Aé中🚀')
+    expect(clipUtf8Buffer(sample, 11).toString('utf8')).toBe('Aé中🚀B')
+
+    const scope = await captureGraphWorkspace(cwd)
+    // Construct file > 64 KiB whose byte 65536 lands inside a 4-byte emoji (🚀) after CJK prefix
+    const maxFileBytes = 64 * 1024
+    const filePayload = `${'a'.repeat(maxFileBytes - 2)}🚀中文尾注`
+    await writeFile(join(cwd, 'utf8-boundary.txt'), filePayload, 'utf8')
+
+    // Construct attachment > 128 KiB split across chunks mid-codepoint
+    const maxAttachmentBytes = 128 * 1024
+    const attachmentPayload = Buffer.from(`${'x'.repeat(maxAttachmentBytes - 1)}汉🚀结尾`, 'utf8')
+    const attUuid = '33333333-2222-4333-8444-555555555555'
+    const attObjectName = `avenlo-graph-${scope.id}-${attUuid}.txt`
+
+    // Construct KB content > 64 KiB whose byte 65536 lands inside a 3-byte CJK character
+    const kbLongContent = `${'b'.repeat(maxFileBytes - 1)}汉字边界测试`
+
+    const graphDoc = JSON.stringify({
+      format: 'avenlo-graph',
+      version: 1,
+      nodes: [
+        {
+          id: 'n-utf8',
+          label: 'UTF-8 边界测试',
+          x: 0,
+          y: 0,
+          attachment: {
+            attachmentId: `sha256:${hashBytes(attachmentPayload)}`,
+            name: 'utf8-att.txt',
+            objectName: attObjectName,
+            bytes: attachmentPayload.byteLength,
+          },
+          sources: [
+            { kind: 'kb', label: 'KB 多字节边界', path: 'kb/utf8.md' },
+            { kind: 'file', label: '本地多字节边界', path: 'utf8-boundary.txt' },
+          ],
+        },
+      ],
+      edges: [],
+    })
+    await writeFile(join(cwd, 'utf8-clip.graph.json'), graphDoc, 'utf8')
+
+    const readSourceForSession = vi.fn(async () => ({
+      found: true,
+      path: 'kb/utf8.md',
+      content: kbLongContent,
+    }))
+    const attachments = {
+      async *readFileStream() {
+        // Yield in chunks so multi-byte characters straddle chunk boundaries and hit maxTextBytes mid-char
+        const splitAt = maxAttachmentBytes - 2
+        yield attachmentPayload.subarray(0, splitAt)
+        yield attachmentPayload.subarray(splitAt)
+      },
+    }
+    const fake = fakeAgent(cwd, undefined, {
+      avenloKnowledgeUi: { readSourceForSession },
+      attachments,
+    })
+    registerGraphTools(fake.agent)
+    const readMaterial = fake.tools.find(tool => tool.name === 'avenlo_graph_read_material')!
+    const raw = await readMaterial.execute({ path: 'utf8-clip.graph.json', node_id: 'n-utf8' }) as { result: string }
+    const parsed = JSON.parse(raw.result) as {
+      attachment: { content: string; truncated: boolean }
+      sources: Array<{ kind: string; content: string; truncated: boolean }>
+    }
+
+    const kbSource = parsed.sources.find(s => s.kind === 'kb')!
+    const fileSource = parsed.sources.find(s => s.kind === 'file')!
+
+    expect(kbSource.truncated).toBe(true)
+    expect(kbSource.content).not.toContain('\uFFFD')
+    expect(Buffer.byteLength(kbSource.content, 'utf8')).toBeLessThanOrEqual(maxFileBytes)
+    expect(kbSource.content).toBe('b'.repeat(maxFileBytes - 1))
+
+    expect(fileSource.truncated).toBe(true)
+    expect(fileSource.content).not.toContain('\uFFFD')
+    expect(Buffer.byteLength(fileSource.content, 'utf8')).toBeLessThanOrEqual(maxFileBytes)
+    expect(fileSource.content).toBe('a'.repeat(maxFileBytes - 2))
+
+    expect(parsed.attachment.truncated).toBe(true)
+    expect(parsed.attachment.content).not.toContain('\uFFFD')
+    expect(Buffer.byteLength(parsed.attachment.content, 'utf8')).toBeLessThanOrEqual(maxAttachmentBytes)
+    expect(parsed.attachment.content).toBe('x'.repeat(maxAttachmentBytes - 1))
   })
 })

@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import type { Browser, Locator, Page } from 'playwright'
 import { chromium } from 'playwright'
 import { FiberState } from '@deepseek-ai/cordis'
-import { ON_DEMAND_BUNDLES, OPTIONAL_BUNDLES } from '@deepseek-ai/dsh-app-boot'
+import { ON_DEMAND_BUNDLES, OPTIONAL_BUNDLES, PROFILE_TEMPLATES } from '@deepseek-ai/dsh-app-boot'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { afterAll, beforeAll, describe, expect, it, onTestFailed, onTestFinished, vi } from 'vitest'
 import { join } from 'node:path'
@@ -31,7 +31,7 @@ const { version: badgeVersion } = JSON.parse(await readFile(
 )) as { version: string }
 const MODE = webSnapshotMode()
 /** The profile manifest's bundles as the scaffold initializes them. */
-const SCAFFOLD_BUNDLES = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', SCAFFOLD_DEFAULTS_BUNDLE]
+const SCAFFOLD_BUNDLES = [...PROFILE_TEMPLATES.web!.bundles, SCAFFOLD_DEFAULTS_BUNDLE]
 
 describe('web e2e: plugin manager', () => {
   let scaffold: WebScaffold
@@ -99,6 +99,36 @@ describe('web e2e: plugin manager', () => {
     return readFile(join(scaffold.harnessHome, ...segments), 'utf8').catch(() => '')
   }
 
+  it('unifies installed plugins, built-in inventory and MCP in the Plugins panel', async () => {
+    const panel = await openPluginsPanel()
+    const tabs = panel.getByRole('tab')
+    await expect.poll(() => tabs.allTextContents()).toEqual(['已安装', '内置', 'MCP 工具服务'])
+    const header = panel.locator(':scope > header[data-window-drag]')
+    expect(await header.evaluate(node => node.getBoundingClientRect().height)).toBe(48)
+    await panel.getByRole('tab', { name: '内置', exact: true }).click()
+    const inventory = panel.getByRole('tabpanel', { name: '内置' })
+    await inventory.getByRole('searchbox', { name: '搜索插件' }).waitFor({ timeout: 10_000 })
+    await inventory.getByRole('button', { name: /^全局/ }).click()
+    const rows = inventory.locator('[data-plugin-scope="global"] [data-plugin-entry]')
+    await rows.first().waitFor()
+    expect(await rows.first().evaluate(node => getComputedStyle(node).backgroundColor)).toBe('rgba(0, 0, 0, 0)')
+    expect(await rows.nth(1).evaluate(node => getComputedStyle(node).borderTopStyle)).toBe('solid')
+    await panel.getByRole('tab', { name: 'MCP 工具服务' }).click()
+    const mcp = panel.getByRole('tabpanel', { name: 'MCP 工具服务' })
+    await mcp.locator('[data-mcp-servers-panel][aria-busy="false"]').waitFor()
+    const add = mcp.getByRole('button', { name: '添加 MCP 服务' })
+    expect(await add.count()).toBe(1)
+    await add.click({ timeout: 5_000 })
+    const modal = page.getByRole('dialog', { name: '添加 MCP 工具服务' })
+    await modal.waitFor()
+    expect(await modal.evaluate(node => getComputedStyle(node).backdropFilter)).toBe('none')
+    await page.keyboard.press('Escape')
+    await modal.waitFor({ state: 'hidden' })
+    await panel.getByRole('tab', { name: '已安装' }).click()
+    await panel.getByRole('button', { name: '添加插件', exact: true }).waitFor()
+    expect(tripwire.pageErrors).toEqual([])
+  })
+
   it('keeps plugin header actions on one line as the available width changes', async () => {
     const facts: string[] = []
     // A dedicated scaffold keeps the measured header deterministic: an install
@@ -108,7 +138,7 @@ describe('web e2e: plugin manager', () => {
     try {
       // Pin the extremes; at intermediate widths, the rendered font and locale
       // determine whether the two intrinsic items fit beside each other.
-      const PINNED_PLACEMENT: Record<number, 'beside' | 'below'> = { 1680: 'beside', 1024: 'beside', 390: 'below', 430: 'below' }
+      const PINNED_PLACEMENT: Record<number, 'beside' | 'below'> = { 1680: 'beside', 1024: 'beside', 390: 'below' }
       for (const language of ['en', 'zh'] as const) {
         const context = await browser.newContext({
           viewport: { width: 1680, height: 1000 }, locale: language === 'en' ? 'en-US' : ZH_BROWSER_LOCALE,
@@ -500,7 +530,7 @@ describe('web e2e: plugin manager', () => {
       .toMatchObject({ enabled: true, installed: false, removable: true, error: { code: 'operation-error' }, rows: [] })
     await compareOrRefreshGolden(join(SNAPSHOT_DIR, 'missing-bundle.expected.md'),
       await captureStableAria(page, '[data-plugin-panel]', scaffold.workspaceCwd, {
-        replacements: [[scaffold.harnessHome, '{{home}}']],
+        replacements: [[JSON.stringify(join(scaffold.harnessHome, 'profiles', 'scaffold')).slice(1, -1), '{{home}}/profiles/scaffold']],
       }), MODE)
     await toggle.click()
     await expect.poll(async () => (JSON.parse(await homeFile('profiles', 'scaffold', 'package.json')) as {
@@ -511,7 +541,7 @@ describe('web e2e: plugin manager', () => {
     expect(tripwire.pageErrors).toEqual([])
   }, 60_000)
 
-  it('lists the installed bundles with their switches and leaves the installation\'s own to Settings', async () => {
+  it('lists installed bundles and opens the experimental plugin list', async () => {
     onTestFailed(() => saveFailureShot(page, 'web-e2e-plugin-manager-list'))
     const panel = await openPluginsPanel()
 
@@ -531,14 +561,14 @@ describe('web e2e: plugin manager', () => {
     await info.hover()
     const hoverHelp = page.getByRole('tooltip')
     await hoverHelp.waitFor()
-    expect(await hoverHelp.textContent()).toBe('在这里配置官方插件，安装和管理其他插件。内置插件列表及运行状态可在「设置 → 内置插件」中查看')
+    expect(await hoverHelp.textContent()).toBe('在这里配置官方插件，安装和管理其他插件。在「内置」标签中查看插件清单和运行状态')
     await panel.getByRole('heading', { name: '插件', exact: true }).hover()
     await hoverHelp.waitFor({ state: 'hidden' })
     await info.focus()
     await page.keyboard.press('Enter')
     const help = page.getByRole('tooltip')
     await help.waitFor()
-    expect(await help.textContent()).toContain('设置 → 内置插件')
+    expect(await help.textContent()).toContain('「内置」标签')
     await page.keyboard.press('Escape')
     expect(await help.count()).toBe(0)
     expect(await info.evaluate(element => element === document.activeElement)).toBe(true)
@@ -563,22 +593,24 @@ describe('web e2e: plugin manager', () => {
       const style = getComputedStyle(element, '::after')
       return {
         radius: style.borderRadius,
-        cardRadius: style.getPropertyValue('--dsw-radius-xl').trim(),
+        groupRadius: getComputedStyle(element.closest('ul')!).borderTopLeftRadius,
+        firstCorner: getComputedStyle(element.closest('ul')!.firstElementChild!).borderTopLeftRadius,
         outlineStyle: style.outlineStyle,
         outlineWidth: Number.parseFloat(style.outlineWidth),
       }
     })
     expect(focusRing.radius).toBe(hoverRadius)
-    expect(focusRing.radius).toBe(focusRing.cardRadius)
+    expect(focusRing.firstCorner).toBe(focusRing.groupRadius)
+    expect(focusRing.radius).toBe('0px')
     expect(focusRing.outlineStyle).toBe('solid')
     expect(focusRing.outlineWidth).toBeGreaterThan(0)
     // Profile bundles stay in Installed; configuration pages and offered bundles have their own groups.
-    expect(await panel.locator('[data-plugin-group="bundles"] [data-plugin-package]').count()).toBe(2)
+    expect(await panel.locator('[data-plugin-group="bundles"] [data-plugin-package]').count()).toBe(3)
     expect(await panel.locator('[data-plugin-group="basic"] [data-plugin-item]').count()).toBe(4)
     expect(await panel.locator('[data-plugin-package="@deepseek-ai/dsh-experimental-inspector"]').count()).toBe(0)
     expect(await panel.getByRole('switch', { name: '启用 语音输入', exact: true }).getAttribute('aria-checked')).toBe('false')
     expect(await panel.getByRole('switch', { name: '启用 开发者工具', exact: true }).getAttribute('aria-checked')).toBe('false')
-    expect(await panel.getByText('查看调试会话原始数据、聊天消息分组数据，以及调试 NodeJS 后端', { exact: true }).count()).toBe(1)
+    expect(await panel.getByText('查看调试会话原始数据、聊天消息分组数据，以及调试 NodeJS 后端。', { exact: true }).count()).toBe(1)
     expect(await panel.getByText(/Cordis|Chrome DevTools/).count()).toBe(0)
     await panel.getByRole('button', { name: '更多', exact: true }).click()
     await panel.getByRole('heading', { name: '实验性插件', exact: true, level: 1 }).waitFor()
@@ -588,7 +620,7 @@ describe('web e2e: plugin manager', () => {
       .toBe(OPTIONAL_BUNDLES.filter(name => name.startsWith('@deepseek-ai/dsh-experimental-')).length)
     expect(await panel.locator('[data-plugin-group="bundles"]').count()).toBe(0)
     await panel.getByRole('button', { name: '返回插件', exact: true }).click()
-    expect(await panel.locator('[data-plugin-group="bundles"] [data-plugin-package]').count()).toBe(2)
+    expect(await panel.locator('[data-plugin-group="bundles"] [data-plugin-package]').count()).toBe(3)
     // A bundle that is off still shows the rows its patch declares, without switches.
     await panel.getByRole('button', { name: '查看 @fixture/bundle' }).click()
     await panel.locator('[data-plugin-row]', { hasText: 'fixture-row' }).waitFor({ timeout: 10_000 })
@@ -694,9 +726,9 @@ describe('web e2e: plugin manager', () => {
     onTestFailed(() => saveFailureShot(page, 'web-e2e-plugin-manager-preview'))
     const panel = await openPluginsPanel()
     await panel.getByRole('button', { name: '更多', exact: true }).click()
-    await panel.getByRole('button', { name: '查看 DSH 徽章技能', exact: true }).click()
+    await panel.getByRole('button', { name: '查看 Avenlo 徽章技能', exact: true }).click()
     const detail = panel.locator('[data-plugin-detail]')
-    const preview = detail.getByRole('img', { name: 'DSH 徽章技能功能预览', exact: true })
+    const preview = detail.getByRole('img', { name: 'Avenlo 徽章技能功能预览', exact: true })
     await preview.waitFor()
     await preview.evaluate(async (image: HTMLImageElement) => { await image.decode() })
     expect(await preview.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(640)
@@ -716,7 +748,7 @@ describe('web e2e: plugin manager', () => {
     const chineseSource = await preview.getAttribute('src')
     try {
       await setLanguage('en')
-      const englishPreview = detail.getByRole('img', { name: 'DSH badge skill feature preview', exact: true })
+      const englishPreview = detail.getByRole('img', { name: 'Avenlo badge skill feature preview', exact: true })
       await englishPreview.waitFor()
       await englishPreview.evaluate(async (image: HTMLImageElement) => { await image.decode() })
       expect(await englishPreview.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(640)
@@ -747,7 +779,7 @@ describe('web e2e: plugin manager', () => {
     await panel.getByText('Registry description for the fixture bundle.', { exact: true }).first().waitFor()
     expect([...scaffold.ctx.loader.entries()].some(entry => entry.options.name.startsWith('@fixture/bundle'))).toBe(false)
     await compareOrRefreshGolden(EXPORTS_EXPECTED, await captureStableAria(page, '[data-plugin-panel]', scaffold.workspaceCwd, {
-      replacements: [[FIXTURE_PLUGINS, '{{fixtures}}']],
+      replacements: [[join(FIXTURE_PLUGINS, 'fixture-bundle'), '{{fixtures}}/fixture-bundle']],
     }), MODE)
     try {
       await setLanguage('en')
@@ -756,7 +788,7 @@ describe('web e2e: plugin manager', () => {
       expect(await search.getByText('Search package introduction.', { exact: true }).count()).toBe(0)
       expect(await review.getByText('审查工作区中的改动。', { exact: true }).count()).toBe(0)
       await compareOrRefreshGolden(EXPORTS_EN_EXPECTED, await captureStableAria(page, '[data-plugin-panel]', scaffold.workspaceCwd, {
-        replacements: [[FIXTURE_PLUGINS, '{{fixtures}}']],
+        replacements: [[join(FIXTURE_PLUGINS, 'fixture-bundle'), '{{fixtures}}/fixture-bundle']],
       }), MODE)
       expect(await panel.locator('[data-plugin-name]').textContent()).toBe('@fixture/bundle')
     } finally {

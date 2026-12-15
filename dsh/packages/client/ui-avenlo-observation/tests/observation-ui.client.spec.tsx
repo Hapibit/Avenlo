@@ -298,6 +298,9 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-observation', () => {
     // One-click Stop button revokes grants and hides the capsule immediately
     const stopBtn = controlCapsule!.querySelector('button')
     expect(stopBtn).not.toBeNull()
+    expect(stopBtn?.textContent).toBe(zh.stopButton)
+    expect(stopBtn?.title).toBe(zh.stopTitle)
+    expect(controlCapsule?.getAttribute('role')).toBe('status')
     await act(async () => {
       stopBtn!.click()
     })

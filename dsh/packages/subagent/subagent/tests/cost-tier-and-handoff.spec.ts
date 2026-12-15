@@ -12,6 +12,7 @@ import {
   resolveTierAgentOptions,
   type SubagentTierRoutes,
 } from '../src/index.ts'
+import { clampReasoningEffort } from '../src/cost-tier.ts'
 import { createSettlementMessage } from '../src/continuation-messages.ts'
 
 function parentAgent(options: AgentOptions): Agent {
@@ -106,11 +107,21 @@ describe('resolveTierAgentOptions', () => {
     })
   })
 
-  it('does not inject reasoningEffort on non-reasoning parents or upgrade off/minimal efforts on light tier', () => {
+  it('resolves concrete tier efforts when parentEffort is undefined, preserves off/minimal/low on light, and strips effort for non-reasoning supportedEfforts', () => {
+    expect(resolveTierAgentOptions({
+      provider: 'alpha',
+      model: 'flagship',
+    }, 'light')).toEqual({
+      provider: 'alpha',
+      model: 'flagship',
+      reasoningEffort: 'low',
+      maxTokens: DEFAULT_LIGHT_TIER_MAX_TOKENS,
+    })
+
     expect(resolveTierAgentOptions({
       provider: 'alpha',
       model: 'non-reasoning',
-    }, 'light')).toEqual({
+    }, 'light', undefined, [])).toEqual({
       provider: 'alpha',
       model: 'non-reasoning',
       maxTokens: DEFAULT_LIGHT_TIER_MAX_TOKENS,
@@ -125,7 +136,7 @@ describe('resolveTierAgentOptions', () => {
     }
   })
 
-  it('downgrades high/xhigh/max effort to medium on standard tier and preserves balanced or lower efforts', () => {
+  it('downgrades high/xhigh/max effort to medium on standard tier, resolves medium when parentEffort is undefined, and preserves lower efforts', () => {
     for (const highEffort of ['high', 'xhigh', 'max'] as const) {
       expect(resolveTierAgentOptions({
         provider: 'alpha',
@@ -152,8 +163,17 @@ describe('resolveTierAgentOptions', () => {
 
     expect(resolveTierAgentOptions({
       provider: 'alpha',
-      model: 'non-reasoning',
+      model: 'flagship',
     }, 'standard')).toEqual({
+      provider: 'alpha',
+      model: 'flagship',
+      reasoningEffort: 'medium',
+    })
+
+    expect(resolveTierAgentOptions({
+      provider: 'alpha',
+      model: 'non-reasoning',
+    }, 'standard', undefined, [])).toEqual({
       provider: 'alpha',
       model: 'non-reasoning',
     })
@@ -200,6 +220,83 @@ describe('resolveTierAgentOptions', () => {
       reasoningEffort: 'max',
       maxTokens: 65_536,
     })
+
+    // When supportedEfforts are known on a route-changed tierRoutes entry without effort,
+    // light/standard still apply clamped tier defaults instead of inheriting model default high.
+    expect(resolveTierAgentOptions(flagshipParent, 'light', tierRoutes, ['off', 'high'])).toEqual({
+      provider: 'beta',
+      model: 'flash-lite',
+      reasoningEffort: 'off',
+      maxTokens: 2_048,
+    })
+    expect(resolveTierAgentOptions(flagshipParent, 'light', tierRoutes, [])).toEqual({
+      provider: 'beta',
+      model: 'flash-lite',
+      maxTokens: 2_048,
+    })
+  })
+
+  it('clamps synthesized tier efforts against DeepSeek and Qwen supportedEfforts without upward escalation', () => {
+    const deepseekEfforts = ['off', 'low', 'high', 'xhigh', 'max']
+    const qwenEfforts = ['off', 'high']
+
+    // parentEffort === undefined on DeepSeek: light -> low, standard -> low (medium clamped down), heavy -> undefined
+    expect(resolveTierAgentOptions({ provider: 'deepseek-official', model: 'deepseek-chat' }, 'light', undefined, deepseekEfforts).reasoningEffort)
+      .toBe('low')
+    expect(resolveTierAgentOptions({ provider: 'deepseek-official', model: 'deepseek-chat' }, 'standard', undefined, deepseekEfforts).reasoningEffort)
+      .toBe('low')
+    expect(resolveTierAgentOptions({ provider: 'deepseek-official', model: 'deepseek-chat' }, 'heavy', undefined, deepseekEfforts).reasoningEffort)
+      .toBeUndefined()
+
+    // parentEffort === 'high' on DeepSeek: standard downgrades high -> medium -> clamps to low
+    expect(resolveTierAgentOptions({
+      provider: 'deepseek-official',
+      model: 'deepseek-chat',
+      reasoningEffort: ReasoningEffortId('high'),
+    }, 'standard', undefined, deepseekEfforts).reasoningEffort).toBe('low')
+
+    // parentEffort === undefined on Qwen: light -> off, standard -> off, heavy -> undefined
+    expect(resolveTierAgentOptions({ provider: 'aliyun-bailian', model: 'qwen-plus' }, 'light', undefined, qwenEfforts).reasoningEffort)
+      .toBe('off')
+    expect(resolveTierAgentOptions({ provider: 'aliyun-bailian', model: 'qwen-plus' }, 'standard', undefined, qwenEfforts).reasoningEffort)
+      .toBe('off')
+    expect(resolveTierAgentOptions({ provider: 'aliyun-bailian', model: 'qwen-plus' }, 'heavy', undefined, qwenEfforts).reasoningEffort)
+      .toBeUndefined()
+  })
+})
+
+describe('clampReasoningEffort', () => {
+  it('selects the exact match or closest supported effort <= target without escalating upward', () => {
+    const deepseek = ['off', 'low', 'high', 'xhigh', 'max']
+    expect(clampReasoningEffort('low', deepseek)).toBe('low')
+    expect(clampReasoningEffort('medium', deepseek)).toBe('low')
+    expect(clampReasoningEffort('minimal', deepseek)).toBe('off')
+    expect(clampReasoningEffort('high', deepseek)).toBe('high')
+    expect(clampReasoningEffort('xhigh', deepseek)).toBe('xhigh')
+    expect(clampReasoningEffort('max', deepseek)).toBe('max')
+
+    const qwen = ['off', 'high']
+    expect(clampReasoningEffort('low', qwen)).toBe('off')
+    expect(clampReasoningEffort('medium', qwen)).toBe('off')
+    expect(clampReasoningEffort('minimal', qwen)).toBe('off')
+    expect(clampReasoningEffort('off', qwen)).toBe('off')
+    expect(clampReasoningEffort('high', qwen)).toBe('high')
+    expect(clampReasoningEffort('xhigh', qwen)).toBe('high')
+  })
+
+  it('handles missing off, high-only, unordered, descriptor objects, empty, and custom efforts', () => {
+    expect(clampReasoningEffort('medium', ['low', 'high'])).toBe('low')
+    expect(clampReasoningEffort('off', ['low', 'high'])).toBe('low')
+    expect(clampReasoningEffort('low', ['high', 'xhigh'])).toBe('high')
+    expect(clampReasoningEffort('medium', ['high', 'off', 'low'])).toBe('low')
+    expect(clampReasoningEffort('medium', [
+      { id: ReasoningEffortId('off') },
+      { id: ReasoningEffortId('low') },
+      { id: ReasoningEffortId('high') },
+    ])).toBe('low')
+    expect(clampReasoningEffort('low', [])).toBeUndefined()
+    expect(clampReasoningEffort('custom-tier', ['off', 'low', 'high'])).toBeUndefined()
+    expect(clampReasoningEffort('custom-tier', ['off', 'custom-tier'])).toBe('custom-tier')
   })
 })
 

@@ -59,7 +59,7 @@ async function awaitWithinBudget<T>(
       promise,
       new Promise<undefined>((resolve) => {
         timer = setTimeout(() => { resolve(undefined) }, timeoutMs)
-        timer.unref?.()
+        timer.unref()
         if (signal !== undefined) {
           onAbort = () => { resolve(undefined) }
           signal.addEventListener('abort', onAbort, { once: true })
@@ -87,7 +87,7 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
       if (signal !== undefined && onAbort !== undefined) signal.removeEventListener('abort', onAbort)
       resolve(true)
     }, ms)
-    timer.unref?.()
+    timer.unref()
     if (signal !== undefined) {
       onAbort = () => {
         clearTimeout(timer)
@@ -122,8 +122,8 @@ function cancelWarmupPoll(key: string): void {
 }
 
 function scheduleWarmupReadinessPoll(config: AliyunConfig, voiceId: string, stepIndex = 0): void {
-  if (process.env.VITEST === 'true') return
-  const delay = WARMUP_POLL_DELAYS_MS[stepIndex]
+  if (process.env.VITEST === 'true' || stepIndex < 0) return
+  const delay = WARMUP_POLL_DELAYS_MS.at(stepIndex)
   if (delay === undefined) return
   const key = enrollDedupKey('tts', config)
   cancelWarmupPoll(key)
@@ -149,7 +149,7 @@ function scheduleWarmupReadinessPoll(config: AliyunConfig, voiceId: string, step
       }
     })
   }, delay)
-  timer.unref?.()
+  timer.unref()
   warmupPollTimers.set(key, timer)
 }
 

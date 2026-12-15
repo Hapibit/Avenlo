@@ -29,11 +29,11 @@ import type {
 } from './types.ts'
 
 /** Maximum code points kept in a silent bubble notice line. */
-export const SILENT_NOTICE_MAX_CHARS = 140
+const SILENT_NOTICE_MAX_CHARS = 140
 /** Maximum UTF-8 byte length allowed for a silent bubble notice line. */
-export const SILENT_NOTICE_MAX_BYTES = 512
+const SILENT_NOTICE_MAX_BYTES = 512
 /** Maximum number of recent whisper lines retained in memory per scope. */
-export const MAX_RECENT_WHISPERS = 6
+const MAX_RECENT_WHISPERS = 6
 /** Fallback quick-chat notice shown when a turn is blocked before completion. */
 export const BLOCKED_CHAT_REPLY_TEXT = '本轮消息未通过前置检查，点开主窗可查看详情或重试。'
 
@@ -103,7 +103,7 @@ export function hasAsciiControl(value: string): boolean {
  * @param keepNewlines - When `true`, preserves `\n` (`0x0a`) for line splitting.
  * @returns Sanitized text free of ASCII control characters.
  */
-export function sanitizeReplyText(value: string, keepNewlines: boolean): string {
+function sanitizeReplyText(value: string, keepNewlines: boolean): string {
   let out = ''
   for (const ch of value) {
     const code = ch.codePointAt(0) ?? 0
@@ -138,7 +138,7 @@ export function truncateCodePoints(value: string, maxPoints: number): string {
  * @param maxBytes - Maximum UTF-8 bytes (defaults to {@link SILENT_NOTICE_MAX_BYTES}).
  * @returns Display-ready text guaranteed to fit both limits.
  */
-export function fitSilentNoticeText(
+function fitSilentNoticeText(
   value: string,
   maxChars = SILENT_NOTICE_MAX_CHARS,
   maxBytes = SILENT_NOTICE_MAX_BYTES,
@@ -216,7 +216,7 @@ function isReadonlyArray(value: unknown): value is readonly unknown[] {
  * @param actions - Optional candidate bubble actions list.
  * @returns Validated copy of actions, or `undefined` when omitted or any action fails validation.
  */
-export function sanitizeBubbleActions(
+function sanitizeBubbleActions(
   actions: readonly PetBubbleAction[] | undefined,
 ): PetBubbleAction[] | undefined {
   if (actions === undefined) return undefined
@@ -419,7 +419,7 @@ export function isValidWhisperOutputText(output: string | undefined): output is 
  * @param view - Candidate single-pet view snapshot.
  * @returns Worst-case UTF-8 JSON payload size in bytes.
  */
-export function measurePetViewBudgetBytes(view: PetView): number {
+function measurePetViewBudgetBytes(view: PetView): number {
   const value: PetView = {
     ...view,
     renderer: { generation: Number.MAX_SAFE_INTEGER, ready: false },

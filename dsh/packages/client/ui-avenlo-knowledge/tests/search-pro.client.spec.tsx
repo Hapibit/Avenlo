@@ -377,6 +377,8 @@ describe('KnowledgeIndexSearch Search Pro UI', () => {
     await act(async () => {
       root!.render(
         <KnowledgeIndexSearch
+          inline
+          compactFilters
           targetId="ws-preview"
           sessionId="sess-kb-preview"
           search={search}
@@ -387,6 +389,9 @@ describe('KnowledgeIndexSearch Search Pro UI', () => {
     })
 
     const input = container.querySelector<HTMLInputElement>('input[type="search"]')!
+    const filters = input.form?.querySelector('details')
+    expect(filters?.open).toBe(false)
+    expect(input.closest('details')).toBeNull()
     await act(async () => { setInputValue(input, 'scheduleRetry') })
     await act(async () => {
       input.form?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))

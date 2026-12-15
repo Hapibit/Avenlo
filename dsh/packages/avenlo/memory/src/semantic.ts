@@ -140,6 +140,62 @@ export function dotNormalizedFloat32Vectors(a: Float32Array, b: Float32Array): n
   return dot
 }
 
+const SEMANTIC_EXACT_IDENT_RE = new RegExp([
+  String.raw`(?:[A-Z]{2,}[_-][A-Z0-9_-]{1,24}`,
+  String.raw`|\bv?\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?\b`,
+  String.raw`|[A-Za-z0-9_.-]+\.(?:json|ts|tsx|js|jsx|yml|yaml|toml|md|sql|rs|go|py)`,
+  String.raw`|` + '`[^`]{2,40}`' + String.raw``,
+  String.raw`|第[一二三四五六七八九十百千万\d]+[章节条款项])`,
+].join(''), 'gu')
+
+const BACKTICK_TRIM_RE = /^`|`$/gu
+const REGEX_ESCAPE_RE = /[.*+?^${}()|[\]\\]/gu
+const ASCII_EXACT_IDENT_RE = /^[a-z0-9_.-]+$/u
+const MAX_COMPILED_IDENT_REGEXES = 256
+const compiledIdentRegexCache = new Map<string, RegExp>()
+
+function extractSemanticExactIdents(query: string): string[] {
+  const matches = query.normalize('NFKC').match(SEMANTIC_EXACT_IDENT_RE) ?? []
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const raw of matches) {
+    const clean = raw.replace(BACKTICK_TRIM_RE, '').trim().toLowerCase()
+    if (clean.length < 2 || seen.has(clean)) continue
+    seen.add(clean)
+    out.push(clean)
+  }
+  return out
+}
+
+function escapeSemanticRegex(raw: string): string {
+  return raw.replace(REGEX_ESCAPE_RE, '\\$&')
+}
+
+function compileExactSemanticIdentMatcher(ident: string): RegExp | undefined {
+  if (!ASCII_EXACT_IDENT_RE.test(ident)) return undefined
+  const cached = compiledIdentRegexCache.get(ident)
+  if (cached !== undefined) {
+    compiledIdentRegexCache.delete(ident)
+    compiledIdentRegexCache.set(ident, cached)
+    return cached
+  }
+  const compiled = new RegExp(`(?<![a-z0-9_-])${escapeSemanticRegex(ident)}(?![a-z0-9_-])`, 'u')
+  if (compiledIdentRegexCache.size >= MAX_COMPILED_IDENT_REGEXES) {
+    const oldest = compiledIdentRegexCache.keys().next().value
+    if (oldest !== undefined) compiledIdentRegexCache.delete(oldest)
+  }
+  compiledIdentRegexCache.set(ident, compiled)
+  return compiled
+}
+
+function containsExactSemanticIdent(textLower: string, ident: string, precompiled?: RegExp): boolean {
+  const re = precompiled ?? compileExactSemanticIdentMatcher(ident)
+  if (re !== undefined) {
+    return re.test(textLower)
+  }
+  return textLower.includes(ident)
+}
+
 function isAbortError(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'name' in error && error.name === 'AbortError'
 }
@@ -616,6 +672,7 @@ export class SemanticIndex {
 
     const eligible = new Set(rows.map(candidate => candidate.id))
     const keywordRank = [...new Set(keywordIds.filter(id => eligible.has(id)))]
+    const keywordSet = new Set(keywordRank)
     const vectorCandidates: { id: string; vector: Float32Array }[] = []
     for (const candidate of rows) {
       const entry = this.entries.get(candidate.id)
@@ -630,21 +687,48 @@ export class SemanticIndex {
     }
     const threshold = options.minSimilarity ?? MIN_COSINE_SIMILARITY
     const activeQueryUnit = queryUnit
-    const vectorRank = vectorCandidates
+    const scoredVectorRows = vectorCandidates
       .map(entry => ({ id: entry.id, score: dotNormalizedFloat32Vectors(activeQueryUnit, entry.vector) }))
       .filter(row => Number.isFinite(row.score) && row.score >= threshold)
       .sort((a, b) => b.score - a.score)
+    const topCosine = scoredVectorRows[0]?.score ?? 0
+    const semanticOnlyFloor = options.minSimilarity === undefined && topCosine >= 0.65
+      ? Math.max(threshold, topCosine * 0.50, topCosine - 0.42)
+      : threshold
+    const vectorRank = scoredVectorRows
+      .filter(row => keywordSet.has(row.id) || row.score >= semanticOnlyFloor)
       .map(row => row.id)
+
+    const exactIdents = extractSemanticExactIdents(query)
+    const exactMatchers = exactIdents.map(ident => ({ ident, re: compileExactSemanticIdentMatcher(ident) }))
+    const hasExactIdents = exactMatchers.length > 0
+    const keywordWeight = hasExactIdents ? 1.45 : 1.0
+    const vectorWeight = hasExactIdents ? 0.85 : 1.0
+
     // 原件 fuseRecall 的 k=60、关键词先入表以及稳定同分顺序。
     const scores = new Map<string, number>()
-    const addList = (list: readonly string[]) => {
+    const addList = (list: readonly string[], weight: number) => {
       list.forEach((id, rank) => {
-        scores.set(id, (scores.get(id) ?? 0) + 1 / (60 + rank + 1))
+        scores.set(id, (scores.get(id) ?? 0) + weight / (60 + rank + 1))
       })
     }
-    addList(keywordRank)
-    addList(vectorRank)
+    addList(keywordRank, keywordWeight)
+    addList(vectorRank, vectorWeight)
     const byId = new Map(rows.map(candidate => [candidate.id, candidate]))
+    if (hasExactIdents) {
+      for (const [id, currentScore] of scores.entries()) {
+        const candidate = byId.get(id)
+        if (candidate === undefined) continue
+        const textLower = candidate.text.normalize('NFKC').toLowerCase()
+        let hits = 0
+        for (const { ident, re } of exactMatchers) {
+          if (containsExactSemanticIdent(textLower, ident, re)) hits += 1
+        }
+        if (hits > 0) {
+          scores.set(id, currentScore + 0.025 * (hits / exactMatchers.length))
+        }
+      }
+    }
     const ids = [...scores.entries()]
       .sort((a, b) => b[1] - a[1])
       .map(([id]) => id)
@@ -665,6 +749,9 @@ export class SemanticIndex {
   /**
    * 后台非阻塞预热未缓存的活跃记忆向量并直接写入持久化 `VectorCache`，
    * 使后续 `pre-step`（`readOnly: true`）只需嵌入 1 条查询向量即可秒级完成混合召回。
+   * @param candidates - 待检查或预热向量的活跃记忆候选列表。
+   * @param options - 嵌入指纹、批量嵌入函数、中止信号、现行检查回调及单轮上限配置。
+   * @returns 本次新嵌入并写入缓存的向量条数。
    */
   async warm(
     candidates: readonly SemanticCandidate[],

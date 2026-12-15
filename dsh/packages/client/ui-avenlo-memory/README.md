@@ -1,5 +1,5 @@
 ---
-description: "Avenlo memory book with scoped editing, evolution history and companion controls."
+description: "Avenlo memory book and companion workbench with health audit, FSRS study review, personal todos, backup portability, daily overview, global panic switch, and retrieval settings."
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Open Companion from the left sidebar to edit persona and traits or manage memory without choosing a Session. Use the Session-header Memory book for scoped views. Memory keeps working independently of the companion service. Search, filter, correct, forget, and review cautious drafts. History separates record changes from evolutions. Settings growth uses the selected main Session and reports traits saved by its existing growth tool. The memory review action returns suggestions.
+Open Companion from the left sidebar to access the daily overview (`CompanionLifeHero`), edit persona and traits, manage personal todos (`PersonalTodos`), inspect memory health (`MemoryHealthPanel`), run FSRS-6 study review (`StudyReviewModal`), export/import backups (`memory-export.ts`), or trigger the silence switch (`PanicSwitch`) without choosing a Session. Use the Session-header Memory book for scoped search, correction, forgetting, draft review, and history, and Settings → Memory (`MemorySettingsPage`) for retrieval modes and cloud consent; Memory works independently of the companion service.
 
 ## Table of Contents
 
@@ -25,7 +25,7 @@ Open Companion from the left sidebar to edit persona and traits or manage memory
 <a id="use-this-package"></a>
 ## Use this package
 
-On the full Companion page, open Life and switch between Current body state, Diary/review and Routine. The default view shows readable moods, body feelings and actions; transmitter and hormone indicators expand under View detailed indicators. Cycles are optional for the character and have no phase until configured. Indicator and cycle colors follow home@1.3.4, without fixed gendered labels. `CompanionLifestyle` stores only tab/day/month/revision and uses the official `avenlolifestyle` Resource to read the same Host. Writes use existing Remotes and the same Store. Month changes, leaving the page and unmount cancel the infinite stream. Midnight updates the default date/month while retaining a deliberately browsed historical month.
+On the full Companion page, open Life and switch between Current body state, Diary/review and Routine. The default view shows readable moods, body feelings and actions; transmitter and hormone indicators expand under View detailed indicators. Cycles are optional for the character and have no phase until configured. The body panel uses neutral meters and keeps a live sleep indicator. Diary and manual writing stay visible. More holds manual and generated reviews. Routine marks the current segment of today’s plan using local time. `CompanionLifestyle` stores only tab/day/month/revision and uses the official `avenlolifestyle` Resource to read the same Host. Writes use existing Remotes and the same Store. Month changes, leaving the page and unmount cancel the infinite stream. Midnight updates the default date/month while retaining a deliberately browsed historical month.
 
 Reading and direct editing need no Session. When a generation callback exists, actions use the user's selected original main conversation and its logical model. Without a selection only generation is disabled. A queue receipt displays “Queued”; committed artifacts arrive through the resource stream. The UI states the replacement effect for existing reviews, plans and routines. Without a generation callback, both buttons and selection prompts are hidden. The settings presentation uses DSH tokens and its native Menu, without another browser Store or model.
 
@@ -34,6 +34,16 @@ Style trials use the root Session selected when the owner clicks. The `enqueueSt
 The main page uses authenticated owner RPC without an Agent. Ordinary memory writes save directly; sensitive or guarded operations display a Host-authored exact preview and submit only its one-use plan ID. Persona saving displays before/after values and checks the original base under the Store lock. Success, cancellation and failure remain distinct. No model prompt or extra model call is sent. Session shortcuts retain their original Agent lookup and official question path.
 
 Current facts, history and evolution have independent page numbers and bounds, with twenty rows per page. Navigating history never moves the current-fact page. Pending pages contain eight rows and recent notes retain the Host bound. A failed action retains the old displayed facts and reports an error for retry; cautious writes explicitly report a retained draft. The growth switch and cautious-mode switch belong only to this human entry, not model tools.
+
+### Health audit, study review, portability, and controls
+
+- **`CompanionLifeHero` shows identity, the daily briefing and quick actions. Expand Vitals, schedule and growth for reserves and milestones, or Updates and learning to complete promises and resume study. Companion preferences includes four vibe presets, teaching style synced with explanation cards, proactive chat, voice and automatic diary controls.
+- **`MemoryHealthPanel`** follows search and filters. With no active records, it explains when the first score will appear. Otherwise it shows the 0–100 health ring and grade, KPI ledger, duplicate clusters with idempotent merge-draft staging (`onStageHygiene`), slot/polarity contradictions with keep-newer resolution, anti-rot candidates, Layer-3 topic filter buckets, and low-reliability procedural entries (`flakyProcedures`) with direct reverify actions.
+- **`StudyReviewModal`**: Active-recall self-test modal stepping through due FSRS-6 study items one by one with masked answers until revealed and recording 4-level recall ratings (`1` Again, `2` Hard, `3` Good, `4` Easy) with mastery promotion notices.
+- **`PersonalTodos`**: Shared personal to-do list backed by the desktop pet Host (`avenloPetTodos`, enforcing `TODO_TEXT_MAX`), supporting item creation, due-date chips with overdue indicators, optimistic-version inline editing, completion toggles, and confirmed deletion.
+- **Portability (`memory-export.ts`, `companion-card.ts`, `companion-diary-export.ts`)**: Pure client-side long-term memory Markdown and schema-v1 JSON export/import (`exportMemoriesToJson`, `parseMemoryBackupJson`, `deduplicateImportedMemories`, capped at `256 KB` / `200` items / `4096` UTF-8 bytes per body), shareable companion persona card export/import (`.avenlo-companion.json`, `64 KB` cap, strictly identity and `CompanionStyle` with private memories/mood/vitals/diaries excluded), and Markdown journal export (`exportCompanionJournalToMarkdown` for diaries, reviews, promises, and achieved milestones).
+- **`PanicSwitch`**: Global silence coordinator (`createPanicController`) and footer control synchronizing companion silence, live voice teardown, global computer observation revocation, and transient pet hiding (`PANIC_TOGGLE_EVENT = 'avenlo:panic-toggle'`, `PANIC_HIDE_PET_EVENT = 'avenlo:panic-hide-pet'`, without mutating durable `pet.json` toggles) with persistent retry alerts on failure.
+- **`MemorySettingsPage`**: Retrieval, Authorization and Storage groups in the system settings section (`settings.section`) configuring long-term memory retrieval modes (`lexical`, `local`, `bailian`, `remote`), `recallStrategy` (`model-first`, `embedding-only`, `lexical`), per-scope cloud authorization, storage directory display/copy, and on-demand vector warming (`warmVectors`).
 
 -----
 
@@ -50,6 +60,8 @@ The Life panel appears only in its selected tab; its hidden rule overrides the p
 client/mount.ts registers official sidebar.panellist/main entries and finite avenloowner/avenlomemory resources over the original Remotes. The memory page remains available when the optional companion Remote is absent. The global main panel has no SessionProvider or fabricated Session identity. Owner read permissions do not change model usage scopes; selecting All shows the user's library while records retain global/workspace/session scope. Global entry creation defaults to global; scoped target selection remains the Session shortcut. Unload withdraws registrations and partial mounting rolls back.
 
 CompanionSettings adapts home@1.3.4 PersonaTab and PersonaEvoCard editable drafts, save/cancel and per-entry add/edit/pin/enable/delete actions. The global memory flow also references SafetyTab memories and LearnTab actions. Only the UI flow is reused: [MIT attribution](THIRD_PARTY_NOTICES.md) is retained; the home API, private generation and whole-library text replacement are excluded. Human-only callbacks use the existing Store and never become model tools. Persona/trait drafts and their CAS baseline belong to MemoryEntry, surviving tab and resource-loading transitions. Raw word-list text is parsed only for confirmation/saving.
+
+The desktop tabs share compact secondary navigation. Export offers a readable Markdown document or a JSON backup for import. Sync local changes previews edits before applying them. Personal Todos groups text, due date and submission in a single entry bar.
 
 HomeCard/HomeField retain the reference Card/Field hierarchy. Settings content is capped at 960px, with 14px corners, consistent padding and a clear type hierarchy. The header keeps navigation visible while scrolling. Name/description fields, style choices and lifestyle forms change column count with their container width, and save rows align with their field groups. Persona fields are directly editable, and expression controls retain a dedicated save action. Shared DSH controls supply focus and error semantics, while HomeTabs supports arrow/Home/End navigation.
 
@@ -92,7 +104,7 @@ Presentation and local edit drafts do not enter model requests. Subsequent Host 
 <a id="known-limitations-and-deferred-work"></a>
 
 - The finite memory resources still require reopening or Refresh. The “她” tab subscribes to commits from the same Host; month changes and unmount release its stream. Cross-process hot updates are not provided. Historical Session logs and already-sent remote contexts are not erased.
-- Semantic search, voice, graph, observation and pet UI are outside this package. Global management can retain an existing scope or confirm promoting it to global; choosing a different concrete workspace/Session remains the context shortcut.
+- Voice, graph, observation and pet UI belong to their own packages (`MemorySettingsPage` covers memory retrieval modes and cloud consent only). Global management can retain an existing scope or confirm promoting it to global; choosing a different concrete workspace/Session remains the context shortcut.
 - Component, resource and Host tests are distinct from real-browser, device and installer acceptance.
 
 <a id="dev-note"></a>

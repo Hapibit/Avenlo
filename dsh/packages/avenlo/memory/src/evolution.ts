@@ -11,7 +11,23 @@ import type { MemoryScope, MemoryView, MemoryRecord, MemoryEvolution } from './t
  * @returns 当前视图是否可用此范围。
  */
 export function visible(scope: MemoryScope, view?: MemoryView): boolean {
+  if (view?.lens === 'incognito') return false
+  if (view?.lens === 'workspace') {
+    return scope.kind === 'session'
+      ? scope.sessionId === view.sessionId
+      : scope.kind === 'workspace' && scope.workspaceId === view.workspaceId
+  }
   return scope.kind === 'global' || (view !== undefined && (scope.kind === 'session' ? scope.sessionId === view.sessionId : scope.workspaceId === view.workspaceId))
+}
+/**
+ * 结合会话临时忽略清单判断单条记忆是否对当前视图可见。
+ * @param record - 待校验可见性的记忆记录摘要。
+ * @param view - 当前会话与忽略规则视图。
+ * @returns 当前视图可见且未被临时忽略时返回 `true`。
+ */
+export function recordVisible(record: Pick<MemoryRecord, 'id' | 'scope'>, view?: MemoryView): boolean {
+  if (view?.mutedIds?.has(record.id) === true) return false
+  return visible(record.scope, view)
 }
 /** 稳定长期事实默认全局；临时/到期默认本会话，明确项目语境在已加入工作区时限工作区，未绑定工作区时留在本会话。
  * @param text - 待匹配或保留的完整正文；不在此截断。
@@ -167,9 +183,22 @@ export function sameFact(text: string, record: Pick<MemoryRecord, 'text'>): bool
  */
 export function audit(document: MemoryDocument, kind: MemoryEvolution['kind'], before: readonly MemoryRecord[], after: readonly MemoryRecord[], summary: string, undoOf?: string): MemoryEvolution {
   const oldIds = before.map(row => row.id)
-  const entry: MemoryEvolution = { id: randomUUID(), at: new Date(Date.now()).toISOString(), kind, oldIds, newIds: after.map(row => row.id),
-    summary: summary.slice(0, 1024), before: structuredClone([...before]),
-    guards: structuredClone(document.records.filter(row => oldIds.includes(row.id))), ...(undoOf === undefined ? {} : { undoOf }) }
+  const oldIdSet = new Set(oldIds)
+  const guards: MemoryRecord[] = []
+  for (const row of document.records) {
+    if (oldIdSet.has(row.id)) guards.push(structuredClone(row))
+  }
+  const entry: MemoryEvolution = {
+    id: randomUUID(),
+    at: new Date(Date.now()).toISOString(),
+    kind,
+    oldIds,
+    newIds: after.map(row => row.id),
+    summary: summary.slice(0, 1024),
+    before: before.map(row => structuredClone(row)),
+    guards,
+    ...(undoOf === undefined ? {} : { undoOf }),
+  }
   document.evolutions.push(entry)
   return entry
 }

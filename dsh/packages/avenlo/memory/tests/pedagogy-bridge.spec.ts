@@ -12,6 +12,7 @@ import {
   buildPedagogyTransferProposal,
   parsePedagogyTransferCheckPayload,
   PEDAGOGY_TRANSFER_TAG,
+  planPedagogyTransferOutcome,
   type PedagogyTransferCheckInput,
 } from '../src/pedagogy-bridge.ts'
 import { MemoryStore } from '../src/store.ts'
@@ -435,5 +436,157 @@ describe('avenlo-memory cross-fiber pedagogy-transfer-check runtime bridge', () 
     } finally {
       probe.close()
     }
+  })
+
+  it('accepts valid partial_pass events and calls recordStudyReview on matched active study cards across partial_pass, clean_pass, and failed', async () => {
+    const validPartial = parsePedagogyTransferCheckPayload(makeTransferEvent({
+      passed: true,
+      outcome: 'partial_pass',
+      allHumanSlotsCompleted: false,
+      remainingHumanSlotCount: 1,
+      consecutiveFailures: 0,
+      suggestedFsrsRating: 2,
+      suggestedFsrsLabel: 'hard',
+      shouldScheduleTransferCheck: false,
+    }))
+    expect(validPartial).toBeDefined()
+    expect(validPartial?.outcome).toBe('partial_pass')
+    expect(validPartial?.suggestedFsrsRating).toBe(2)
+
+    // Still reject partial_pass with inconsistent rating or remainingHumanSlotCount === 0
+    expect(parsePedagogyTransferCheckPayload(makeTransferEvent({
+      passed: true,
+      outcome: 'partial_pass',
+      allHumanSlotsCompleted: false,
+      remainingHumanSlotCount: 1,
+      consecutiveFailures: 0,
+      suggestedFsrsRating: 4,
+      shouldScheduleTransferCheck: false,
+    }))).toBeUndefined()
+
+    const root = await mkdtemp(join(tmpdir(), 'avenlo-pedagogy-fsrs-loop-'))
+    cleanups.push(async () => { await rm(root, { recursive: true, force: true }) })
+    vi.stubEnv('DSH_HOME', root)
+    const memDir = join(root, 'avenlo', 'memory')
+
+    const ctx = new Context()
+    cleanups.push(async () => { await ctx.fiber.dispose() })
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    await ctx.plugin(UserQuestions)
+    await ctx.plugin(memory)
+    const loop = await mountAgentLoopTestHarness(ctx)
+    const sessionId = SessionId('pedagogy-fsrs-loop-root')
+    await loop.create(sessionId, { provider: 'mock', model: 'mock' })
+
+    // Seed an active study card matching src/algo/binary-search.ts
+    const writerStore = await MemoryStore.open(memDir)
+    let studyCardId: MemoryId
+    try {
+      const remembered = await writerStore.remember({
+        category: 'user_fact',
+        domain: 'study',
+        kind: 'weak_concept',
+        topic: 'binary-search',
+        mastery: 'reviewing',
+        globs: ['src/algo/binary-search.ts'],
+        text: '二分查找闭区间边界与不变量练习',
+        scope: { kind: 'session', sessionId },
+        source: { sessionId, seqs: [1], detail: 'study note', nature: 'reported' },
+      }, { sessionId })
+      expect(remembered.record).toBeDefined()
+      studyCardId = remembered.record!.id
+      expect(remembered.record!.fsrs?.reps ?? 0).toBe(0)
+
+      // Pure unit check on planPedagogyTransferOutcome
+      if (validPartial !== undefined) {
+        const planned = planPedagogyTransferOutcome({
+          payload: { ...validPartial, sessionId },
+          view: { sessionId },
+          existingDrafts: [],
+          existingActiveRecords: [remembered.record!],
+        })
+        expect(planned).toMatchObject({ kind: 'review', recordId: studyCardId, rating: 2 })
+      }
+    } finally {
+      writerStore.close()
+    }
+
+    const reviewSpy = vi.spyOn(MemoryStore.prototype, 'recordStudyReview')
+
+    // 1. Emit partial_pass -> must invoke recordStudyReview(studyCardId, 2)
+    ctx.emit('avenlo/pedagogy-transfer-check', makeTransferEvent({
+      sessionId,
+      passed: true,
+      outcome: 'partial_pass',
+      allHumanSlotsCompleted: false,
+      remainingHumanSlotCount: 1,
+      consecutiveFailures: 0,
+      suggestedFsrsRating: 2,
+      suggestedFsrsLabel: 'hard',
+      shouldScheduleTransferCheck: false,
+      verifiedAt: '2026-12-10T10:00:00.000Z',
+    }))
+
+    await vi.waitFor(async () => {
+      expect(reviewSpy).toHaveBeenCalledWith(studyCardId, 2, expect.anything(), expect.anything(), expect.anything())
+      const probe = await MemoryStore.open(memDir)
+      try {
+        expect(probe.get(studyCardId, { sessionId })?.fsrs?.reps).toBe(1)
+      } finally {
+        probe.close()
+      }
+    })
+
+    // 2. Emit clean_pass at a subsequent verifiedAt -> invokes recordStudyReview(studyCardId, 4)
+    ctx.emit('avenlo/pedagogy-transfer-check', makeTransferEvent({
+      sessionId,
+      passed: true,
+      outcome: 'clean_pass',
+      allHumanSlotsCompleted: true,
+      remainingHumanSlotCount: 0,
+      consecutiveFailures: 0,
+      suggestedFsrsRating: 4,
+      suggestedFsrsLabel: 'easy',
+      hintsUsed: 0,
+      shouldScheduleTransferCheck: true,
+      verifiedAt: '2026-12-11T10:00:00.000Z',
+    }))
+
+    await vi.waitFor(async () => {
+      expect(reviewSpy).toHaveBeenCalledWith(studyCardId, 4, expect.anything(), expect.anything(), expect.anything())
+      const probe = await MemoryStore.open(memDir)
+      try {
+        const updated = probe.get(studyCardId, { sessionId })
+        expect(updated?.fsrs?.reps).toBe(2)
+        expect(probe.drafts()).toHaveLength(0)
+      } finally {
+        probe.close()
+      }
+    })
+
+    // 3. Mastered cards must not be downgraded by partial_pass(rating=2)
+    const masteredCard: MemoryRecord = {
+      id: 'mem-mastered-study' as MemoryId,
+      factId: 'mem-mastered-study' as MemoryId,
+      status: 'active',
+      category: 'user_fact',
+      domain: 'study',
+      kind: 'weak_concept',
+      topic: 'binary-search',
+      mastery: 'mastered',
+      text: '二分查找已掌握卡片',
+      scope: { kind: 'session', sessionId },
+      source: { sessionId, seqs: [2], detail: 'mastered', nature: 'reported' },
+      createdAt: '2026-12-01T00:00:00.000Z',
+      lastUsedAt: '2026-12-05T00:00:00.000Z',
+      useCount: 3,
+      approvedBy: 'user',
+    }
+    expect(planPedagogyTransferOutcome({
+      payload: { ...validPartial!, sessionId },
+      view: { sessionId },
+      existingDrafts: [],
+      existingActiveRecords: [masteredCard],
+    })).toBeUndefined()
   })
 })

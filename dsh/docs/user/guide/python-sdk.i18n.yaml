@@ -3,8 +3,8 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write docs/user/guide/python-sdk.md
 /get-started-with-the-python-sdk:
-  en: 97975036927be6e3
-  zh: fe37c7bf8844277a
+  en: b1fe781216ce06e7
+  zh: 707aa5d8a31f2f0a
 /get-started-with-the-python-sdk/prerequisites:
   en: b5a921f7d6c4a420
   zh: ef51283857d18c64
@@ -12,8 +12,8 @@
   en: c2b15716ea155625
   zh: 0879be26f0afc452
 /get-started-with-the-python-sdk/run-the-checked-in-example:
-  en: 74e1866caf573e6a
-  zh: 7f034b6f81decf9d
+  en: 956e6d2dab914f16
+  zh: a1de5a3ed22bae19
 /get-started-with-the-python-sdk/use-the-sdk-in-your-program:
   en: d1e350be0ba38196
   zh: 893220ee7b12b12f
@@ -24,5 +24,5 @@
   en: 450d54b6e9e38469
   zh: f0dc06a08c073571
 /get-started-with-the-python-sdk/understand-the-minimal-profile:
-  en: 8ed0bfd3cc9cc967
-  zh: a52dab4cb3dd09ea
+  en: 0c9bcc32e96420e7
+  zh: 3d3c5268db1fd865

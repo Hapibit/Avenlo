@@ -16,7 +16,7 @@ import type {
 } from './types.ts'
 
 /** Maximum number of objective `avenlo-memory` IDs bound to a single growth/insight node. */
-export const MAX_EVIDENCE_MEMORY_IDS = 8
+const MAX_EVIDENCE_MEMORY_IDS = 8
 
 /** Directed node inside a PersonaTree view (`trait` -> `pattern` -> `evidence`). */
 export interface PersonaTreeNode {
@@ -62,30 +62,42 @@ const VALID_LAYERS: ReadonlySet<string> = new Set(['evidence', 'pattern', 'trait
 const VALID_STREAMS: ReadonlySet<string> = new Set(['trait', 'subjective_insight'])
 const VALID_EVIDENCE_STATUSES: ReadonlySet<string> = new Set(['grounded', 'needs_review', 'demoted'])
 
-/** Validate whether a raw value is a legal {@link GrowthNodeLayer}. */
+/**
+ * Validate whether a raw value is a legal {@link GrowthNodeLayer}.
+ * @param value - Unknown candidate value to check.
+ * @returns `true` when `value` is `'evidence'`, `'pattern'`, or `'trait'`.
+ */
 export function isValidGrowthLayer(value: unknown): value is GrowthNodeLayer {
   return typeof value === 'string' && VALID_LAYERS.has(value)
 }
 
-/** Validate whether a raw value is a legal {@link GrowthStreamKind}. */
+/**
+ * Validate whether a raw value is a legal {@link GrowthStreamKind}.
+ * @param value - Unknown candidate value to check.
+ * @returns `true` when `value` is `'trait'` or `'subjective_insight'`.
+ */
 export function isValidGrowthStream(value: unknown): value is GrowthStreamKind {
   return typeof value === 'string' && VALID_STREAMS.has(value)
 }
 
-/** Validate whether a raw value is a legal {@link GrowthEvidenceStatus}. */
+/**
+ * Validate whether a raw value is a legal {@link GrowthEvidenceStatus}.
+ * @param value - Unknown candidate value to check.
+ * @returns `true` when `value` is `'grounded'`, `'needs_review'`, or `'demoted'`.
+ */
 export function isValidEvidenceStatus(value: unknown): value is GrowthEvidenceStatus {
   return typeof value === 'string' && VALID_EVIDENCE_STATUSES.has(value)
 }
 
 /** Infer the effective PersonaTree layer for a growth node, defaulting legacy flat items to `'trait'`. */
-export function inferGrowthLayer(item: Pick<GrowthTrait, 'layer' | 'parentId' | 'evidenceMemoryIds'>): GrowthNodeLayer {
+function inferGrowthLayer(item: Pick<GrowthTrait, 'layer' | 'parentId' | 'evidenceMemoryIds'>): GrowthNodeLayer {
   if (item.layer !== undefined) return item.layer
   if (item.parentId !== undefined) return 'pattern'
   return 'trait'
 }
 
 /** Infer the DualMem stream kind, defaulting legacy items to `'trait'`. */
-export function inferGrowthStream(item: Pick<GrowthTrait, 'stream'>): GrowthStreamKind {
+function inferGrowthStream(item: Pick<GrowthTrait, 'stream'>): GrowthStreamKind {
   return item.stream ?? 'trait'
 }
 
@@ -153,6 +165,91 @@ export function detachDanglingParents(traits: readonly GrowthTrait[]): GrowthTra
     delete next.parentId
     return next
   })
+}
+
+function normalizeInsightTextKey(text: string): string {
+  return text.normalize('NFKC').toLocaleLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '')
+}
+
+function insightBigrams(normalized: string): Set<string> {
+  const chars = Array.from(normalized)
+  const grams = new Set<string>()
+  for (let i = 0; i < chars.length - 1; i += 1) {
+    grams.add(`${chars[i]}${chars[i + 1]}`)
+  }
+  return grams
+}
+
+function isNearDuplicateInsight(
+  candidateNorm: string,
+  candidateGrams: ReadonlySet<string>,
+  accepted: readonly { readonly norm: string; readonly grams: ReadonlySet<string> }[],
+): boolean {
+  for (const prev of accepted) {
+    if (prev.norm === candidateNorm) return true
+    const shorter = candidateNorm.length <= prev.norm.length ? candidateNorm : prev.norm
+    const longer = candidateNorm.length <= prev.norm.length ? prev.norm : candidateNorm
+    const minLen = Array.from(shorter).length
+    const maxLen = Array.from(longer).length
+    if (minLen >= 6 && longer.includes(shorter) && minLen / Math.max(1, maxLen) >= 0.7) {
+      return true
+    }
+    const minGrams = Math.min(candidateGrams.size, prev.grams.size)
+    if (minGrams < 4) continue
+    let overlap = 0
+    for (const gram of candidateGrams) {
+      if (prev.grams.has(gram)) overlap += 1
+    }
+    const union = candidateGrams.size + prev.grams.size - overlap
+    if ((union > 0 && overlap / union >= 0.65) || overlap / minGrams >= 0.78) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * 确定性筛选当前启用且未被源记忆遗忘降权的 DualMem 主观洞察短句：
+ * 先按置顶、权重与更新时间降序排列，再对高度重合/近义重复的洞察文本去重，最后截断至 `maxItems`。
+ * @param items - 持久化成长与洞察条目列表。
+ * @param maxItems - 最多返回的去重洞察条数（默认 3）。
+ * @returns 去重且排序稳定的主观洞察短句列表。
+ */
+export function selectActiveSubjectiveInsights(
+  items: readonly GrowthTrait[],
+  maxItems = 3,
+): readonly string[] {
+  const limit = Number.isFinite(maxItems) ? Math.max(0, Math.trunc(maxItems)) : 0
+  if (limit <= 0 || items.length === 0) return []
+  const eligible = items
+    .filter(item =>
+      item.enabled
+      && inferGrowthStream(item) === 'subjective_insight'
+      && item.evidenceStatus !== 'demoted'
+      && (item.pinned || item.weight >= 1)
+      && item.text.trim().length > 0,
+    )
+    .sort((a, b) =>
+      Number(b.pinned) - Number(a.pinned)
+      || b.weight - a.weight
+      || b.updatedAt - a.updatedAt
+      || (a.text < b.text ? -1 : a.text > b.text ? 1 : 0)
+      || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+    )
+
+  const selected: string[] = []
+  const accepted: { readonly norm: string; readonly grams: ReadonlySet<string> }[] = []
+  for (const item of eligible) {
+    if (selected.length >= limit) break
+    const text = item.text.trim()
+    const norm = normalizeInsightTextKey(text)
+    if (norm.length === 0) continue
+    const grams = insightBigrams(norm)
+    if (isNearDuplicateInsight(norm, grams, accepted)) continue
+    accepted.push({ norm, grams })
+    selected.push(text)
+  }
+  return selected
 }
 
 /**
@@ -357,6 +454,10 @@ export function queryPersonaTree(
  *   (`evidenceStatus = 'demoted'`, weight clamped to `<= 0.5` so unpinned entries leave `visibleGrowth`).
  * - On `correct` / `undo` or partial `forget`: marks `evidenceStatus = 'needs_review'` and reduces weight.
  * - Propagates `needs_review` upward along `parentId` ancestors in PersonaTree so derived traits stay honest.
+ * @param traits - Current persisted growth/insight nodes.
+ * @param impact - Committed memory invalidation event descriptor.
+ * @param options - Optional existence predicate and timestamp override.
+ * @returns Updated node list together with changed, demoted, and flagged node IDs.
  */
 export function reconcileGrowthWithMemoryChange(
   traits: readonly GrowthTrait[],

@@ -9,13 +9,14 @@ import { refuseDeniedWrite } from './authority.ts'
 import { isPetEphemeralSession } from './cues.ts'
 import { literal as normalized, refuseSecrets } from './evolution.ts'
 import { advanceFsrsState, createInitialFsrsState } from './fsrs.ts'
-import type { MemoryDraft, MemoryProposal, MemoryRecord, MemoryScope, MemoryView } from './types.ts'
+import { effectiveRecordDomain } from './store-evolution.ts'
+import type { MemoryDraft, MemoryId, MemoryProposal, MemoryRecord, MemoryScope, MemoryView } from './types.ts'
 
 /** Tag marking study drafts/records originated by practice transfer-check events. */
 export const PEDAGOGY_TRANSFER_TAG = 'practice-transfer-check'
 
 /** Leave headroom under `MemoryStore`'s 256-draft ceiling for owner-initiated drafts. */
-export const MAX_AUTO_STAGED_PENDING_DRAFTS = 240
+const MAX_AUTO_STAGED_PENDING_DRAFTS = 240
 
 const MAX_PROTECTED_PATHS = 8
 const MAX_INCOMING_LIST_ITEMS = 256
@@ -57,12 +58,12 @@ export interface PedagogyTransferCheckInput {
   readonly shouldScheduleTransferCheck: boolean
 }
 
-/** Validated, secret-checked transfer-check event ready for locked proposal planning. */
+/** Validated, secret-checked transfer-check event ready for locked proposal or FSRS review planning. */
 export interface ParsedPedagogyTransferCheck {
   readonly sessionId: SessionId
   readonly verifiedAt: string
   readonly passed: boolean
-  readonly outcome: 'clean_pass' | 'assisted_pass' | 'failed'
+  readonly outcome: 'clean_pass' | 'assisted_pass' | 'partial_pass' | 'failed'
   readonly suggestedFsrsRating: 1 | 2 | 3 | 4
   readonly hintsUsed: number
   readonly consecutiveFailures: number
@@ -76,6 +77,19 @@ export interface PlannedPedagogyTransferDraft {
   readonly proposal: MemoryProposal
   readonly draftReason: 'tool-derived'
 }
+
+/** Planned direct FSRS study-review update or reviewable replacement/new study draft. */
+export type PlannedPedagogyTransferOutcome =
+  | {
+    readonly kind: 'review'
+    readonly recordId: MemoryId
+    readonly rating: 1 | 2 | 3 | 4
+    readonly dedupeKey: string
+  }
+  | {
+    readonly kind: 'draft'
+    readonly draft: PlannedPedagogyTransferDraft
+  }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -182,6 +196,9 @@ function parseNonNegativeInt(value: unknown, fallback = -1): number {
  * Compute the session-level suppression key for a validated transfer-check event in `view`.
  * Prevents re-staging the exact same `(scope, topic, outcomeBucket)` within the same session
  * after a user dismisses or confirms it.
+ * @param payload - Validated transfer-check event payload.
+ * @param view - Current session and optional workspace scope view.
+ * @returns Deterministic session suppression key string.
  */
 export function computePedagogySuppressionKey(
   payload: ParsedPedagogyTransferCheck,
@@ -199,10 +216,11 @@ export function computePedagogySuppressionKey(
  * Validate an untrusted `'avenlo/pedagogy-transfer-check'` payload fail-closed.
  * Enforces full pass/fail invariants and scans all untrusted strings for secrets or denied-write
  * markers before any bounding or truncation.
+ * @param raw - Untrusted incoming pedagogy transfer-check payload.
+ * @returns Normalized payload when valid; otherwise `undefined`.
  */
 export function parsePedagogyTransferCheckPayload(raw: unknown): ParsedPedagogyTransferCheck | undefined {
   if (!isPlainObject(raw)) return undefined
-  if (raw['shouldScheduleTransferCheck'] !== true) return undefined
 
   const rawSessionId = typeof raw['sessionId'] === 'string' ? raw['sessionId'].trim() : ''
   if (rawSessionId.length === 0 || rawSessionId.length > MAX_SESSION_ID_CHARS || isPetEphemeralSession(rawSessionId)) {
@@ -229,18 +247,38 @@ export function parsePedagogyTransferCheckPayload(raw: unknown): ParsedPedagogyT
   }
 
   if (passed) {
-    if (
-      (outcome !== 'clean_pass' && outcome !== 'assisted_pass')
-      || !allHumanSlotsCompleted
-      || consecutiveFailures !== 0
-      || remainingHumanSlotCount !== 0
-      || raw['failureReason'] !== undefined
-      || rawRating === 1
-    ) {
+    if (outcome === 'partial_pass') {
+      if (
+        typeof raw['shouldScheduleTransferCheck'] !== 'boolean'
+        || allHumanSlotsCompleted
+        || consecutiveFailures !== 0
+        || remainingHumanSlotCount === 0
+        || raw['failureReason'] !== undefined
+        || rawRating !== 2
+      ) {
+        return undefined
+      }
+    } else if (outcome === 'clean_pass' || outcome === 'assisted_pass') {
+      if (
+        raw['shouldScheduleTransferCheck'] !== true
+        || !allHumanSlotsCompleted
+        || consecutiveFailures !== 0
+        || remainingHumanSlotCount !== 0
+        || raw['failureReason'] !== undefined
+        || rawRating === 1
+      ) {
+        return undefined
+      }
+    } else {
       return undefined
     }
   } else {
-    if (outcome !== 'failed' || consecutiveFailures < 2 || rawRating !== 1) {
+    if (
+      raw['shouldScheduleTransferCheck'] !== true
+      || outcome !== 'failed'
+      || consecutiveFailures < 2
+      || rawRating !== 1
+    ) {
       return undefined
     }
   }
@@ -316,10 +354,171 @@ export function parsePedagogyTransferCheckPayload(raw: unknown): ParsedPedagogyT
   }
 }
 
+function normalizeComparePath(value: string): string {
+  return value.replaceAll('\\', '/').replace(/^(?:\.\/)+/u, '').replace(/^\/+/u, '').toLowerCase()
+}
+
+function globMatchesRelativePath(pattern: string, targetPath: string): boolean {
+  const cleanPattern = normalizeComparePath(pattern).replace(/\/+$/u, '')
+  const cleanTarget = normalizeComparePath(targetPath)
+  if (cleanPattern.length === 0 || cleanTarget.length === 0) return false
+  if (cleanPattern === cleanTarget) return true
+  if (!/[*?]/u.test(cleanPattern)) return false
+  let regexBody = ''
+  let i = 0
+  while (i < cleanPattern.length) {
+    const ch = cleanPattern.charAt(i)
+    if (ch === '*') {
+      if (cleanPattern[i + 1] === '*') {
+        const prevSlash = i === 0 || cleanPattern[i - 1] === '/'
+        if (prevSlash && cleanPattern[i + 2] === '/') {
+          regexBody += '(?:.+/)?'
+          i += 3
+          continue
+        }
+        regexBody += '.*'
+        i += 2
+        continue
+      }
+      regexBody += '[^/]*'
+      i += 1
+      continue
+    }
+    if (ch === '?') {
+      regexBody += '[^/]'
+      i += 1
+      continue
+    }
+    regexBody += /[.+^$()|[\]\\{}]/u.test(ch) ? `\\${ch}` : ch
+    i += 1
+  }
+  return new RegExp(`^${regexBody}$`, 'u').test(cleanTarget)
+}
+
+function recordMatchesProtectedPaths(
+  record: Pick<MemoryRecord, 'globs' | 'anchoredPaths'>,
+  protectedPaths: readonly string[],
+): boolean {
+  if (protectedPaths.length === 0) return false
+  for (const anchored of record.anchoredPaths ?? []) {
+    const cleanAnchored = normalizeComparePath(anchored)
+    if (protectedPaths.some(p => normalizeComparePath(p) === cleanAnchored)) return true
+  }
+  for (const glob of record.globs ?? []) {
+    if (protectedPaths.some(p => globMatchesRelativePath(glob, p))) return true
+  }
+  return false
+}
+
+/**
+ * Find the highest-priority active study record matching a validated transfer-check event in `view`.
+ * Ranks tagged practice records first, then exact topic matches, then anchored path / glob matches.
+ */
+function findMatchingPedagogyStudyRecord(params: {
+  readonly payload: ParsedPedagogyTransferCheck
+  readonly view: MemoryView
+  readonly existingActiveRecords: readonly MemoryRecord[]
+}): MemoryRecord | undefined {
+  const { payload, view, existingActiveRecords } = params
+  const scope: MemoryScope = view.workspaceId !== undefined
+    ? { kind: 'workspace', workspaceId: view.workspaceId }
+    : { kind: 'session', sessionId: payload.sessionId }
+  const topicLower = extractTopicStem(payload.protectedPaths).toLowerCase()
+  let bestRecord: MemoryRecord | undefined
+  let bestTier = Number.POSITIVE_INFINITY
+
+  for (const row of existingActiveRecords) {
+    if (row.status !== 'active' || effectiveRecordDomain(row) !== 'study') continue
+    const inTargetScope = sameScope(row.scope, scope)
+    const rowTopicLower = (row.topic ?? '').trim().toLowerCase()
+    const hasTag = row.tags?.includes(PEDAGOGY_TRANSFER_TAG) === true
+    const sameTopic = rowTopicLower.length > 0 && rowTopicLower === topicLower
+    const pathMatch = recordMatchesProtectedPaths(row, payload.protectedPaths)
+
+    let tier = Number.POSITIVE_INFINITY
+    if (inTargetScope && hasTag && sameTopic) tier = 1
+    else if (inTargetScope && sameTopic) tier = 2
+    else if (sameTopic) tier = 3
+    else if (inTargetScope && pathMatch) tier = 4
+    else if (pathMatch) tier = 5
+
+    if (tier < bestTier) {
+      bestTier = tier
+      bestRecord = row
+    } else if (
+      tier === bestTier
+      && bestRecord !== undefined
+      && (row.lastUsedAt.localeCompare(bestRecord.lastUsedAt) > 0
+        || (row.lastUsedAt === bestRecord.lastUsedAt && row.createdAt.localeCompare(bestRecord.createdAt) > 0))
+    ) {
+      bestRecord = row
+    }
+  }
+  return bestRecord
+}
+
+/**
+ * Plan either a direct FSRS `recordStudyReview` update on a matched active study card or a
+ * deduplicated, UTF-8 byte-safe, reviewable study draft from a validated transfer-check event.
+ * @param params - Validated payload, scope view, existing drafts, and active study records.
+ * @returns Planned review update or staged draft outcome, or `undefined` when suppressed/unactionable.
+ */
+export function planPedagogyTransferOutcome(params: {
+  readonly payload: ParsedPedagogyTransferCheck
+  readonly view: MemoryView
+  readonly existingDrafts: readonly MemoryDraft[]
+  readonly existingActiveRecords: readonly MemoryRecord[]
+}): PlannedPedagogyTransferOutcome | undefined {
+  const { payload, view, existingDrafts, existingActiveRecords } = params
+  const scope: MemoryScope = view.workspaceId !== undefined
+    ? { kind: 'workspace', workspaceId: view.workspaceId }
+    : { kind: 'session', sessionId: payload.sessionId }
+  const topicLower = extractTopicStem(payload.protectedPaths).toLowerCase()
+  const matchedRecord = findMatchingPedagogyStudyRecord({ payload, view, existingActiveRecords })
+
+  if (payload.outcome === 'partial_pass') {
+    if (matchedRecord === undefined) return undefined
+    if (existingDrafts.some(draft => draft.replaces === matchedRecord.id)) return undefined
+    if (matchedRecord.mastery === 'mastered') return undefined
+    return {
+      kind: 'review',
+      recordId: matchedRecord.id,
+      rating: payload.suggestedFsrsRating,
+      dedupeKey: `${scopeKeyOf(scope)}|${topicLower}|review|${matchedRecord.id}`,
+    }
+  }
+
+  if (matchedRecord !== undefined) {
+    if (existingDrafts.some(draft => draft.replaces === matchedRecord.id)) return undefined
+    const isExactTaggedPractice = matchedRecord.tags?.includes(PEDAGOGY_TRANSFER_TAG) === true
+      && (matchedRecord.topic ?? '').trim().toLowerCase() === topicLower
+      && sameScope(matchedRecord.scope, scope)
+    const outcomeBucket: 'failed' | 'passed' = payload.passed ? 'passed' : 'failed'
+    if (isExactTaggedPractice && outcomeBucketOfRecord(matchedRecord) !== outcomeBucket) {
+      const planned = buildPedagogyTransferProposal({ payload, view, existingDrafts, existingActiveRecords })
+      return planned === undefined ? undefined : { kind: 'draft', draft: planned }
+    }
+    if (matchedRecord.mastery === 'mastered' && payload.passed && payload.suggestedFsrsRating < 3) {
+      return undefined
+    }
+    return {
+      kind: 'review',
+      recordId: matchedRecord.id,
+      rating: payload.suggestedFsrsRating,
+      dedupeKey: `${scopeKeyOf(scope)}|${topicLower}|review|${matchedRecord.id}`,
+    }
+  }
+
+  const planned = buildPedagogyTransferProposal({ payload, view, existingDrafts, existingActiveRecords })
+  return planned === undefined ? undefined : { kind: 'draft', draft: planned }
+}
+
 /**
  * Plan a deduplicated, UTF-8 byte-safe, reviewable study draft from a validated transfer-check event.
  * Enforces at most one pending practice draft per `(scope, topic)` and never downgrades an already
  * `mastered` study record on subsequent pass events.
+ * @param params - Validated payload, scope view, existing drafts, and active study records.
+ * @returns Draft proposal payload when a new study draft should be staged; otherwise `undefined`.
  */
 export function buildPedagogyTransferProposal(params: {
   readonly payload: ParsedPedagogyTransferCheck
@@ -328,6 +527,7 @@ export function buildPedagogyTransferProposal(params: {
   readonly existingActiveRecords: readonly MemoryRecord[]
 }): PlannedPedagogyTransferDraft | undefined {
   const { payload, view, existingDrafts, existingActiveRecords } = params
+  if (payload.outcome === 'partial_pass') return undefined
   if (existingDrafts.length >= MAX_AUTO_STAGED_PENDING_DRAFTS) return undefined
 
   const scope: MemoryScope = view.workspaceId !== undefined

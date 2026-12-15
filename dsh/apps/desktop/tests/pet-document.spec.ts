@@ -8,7 +8,10 @@ import type {
   PetPlayer, PetPlayerOptions, PetPlayerReceipt, PetPlayerAppearance, PetPlayerCommand,
 } from '@deepseek-ai/dsh-client-ui-avenlo-pet/player'
 import { mountPetDocument } from '../src/client/pet-document.ts'
+import { createPetBubbleTimerController } from '../src/client/pet-bubble-controller.ts'
+import { createPetBubbleViewController } from '../src/client/pet-bubble-view.ts'
 import { createPetChatOverlayController } from '../src/client/pet-chat-overlay.ts'
+import { createPetTactileReactionHelper } from '../src/client/pet-tactile-reactions.ts'
 import { createPetTodoPanel } from '../src/client/pet-todo.ts'
 import { createPetVoicePackPlayer } from '../src/client/pet-voice-pack.ts'
 import { PET_MEMES } from '../src/client/memes.ts'
@@ -5169,4 +5172,79 @@ it('includes above-composer chatLog in blockingControls and preserves non-empty 
   })
   expect(chatLog.classList.contains('is-above')).toBe(true)
   expect(Number.parseFloat(status.style.maxHeight)).toBeLessThan(560)
+})
+
+it('renders validActions, refile-organized picker, and voice-reply hold even when detail is present without image', () => {
+  vi.useFakeTimers()
+  try {
+    const status = document.createElement('div')
+    status.className = 'pet-bubble'
+    document.body.append(status)
+    const reported: unknown[] = []
+    let pttNotice = false
+    const bubbleTimer = createPetBubbleTimerController(() => {})
+    const bubbleView = createPetBubbleViewController({
+      document,
+      view: window,
+      status,
+      bubbleTimer,
+      tactileReactions: createPetTactileReactionHelper(),
+      isDisposed: () => false,
+      getGeneration: () => 1,
+      isControlsMounted: () => false,
+      isCallSpeaking: () => false,
+      isCallRequested: () => false,
+      isPttFailureNoticeActive: () => pttNotice,
+      setPttFailureNoticeActive: (next) => { pttNotice = next },
+      setChipPttCapturing: () => {},
+      onResetBubbleMeta: () => {},
+      layoutStatus: () => {},
+      requestInputSync: () => {},
+      openComposerFromBubble: () => {},
+      report: (event) => { reported.push(event) },
+    })
+    cleanups.push(() => {
+      bubbleTimer.clearTimer()
+      status.remove()
+    })
+
+    bubbleView.setStatus('已归档「合同.pdf」', 8000, undefined, '文档 · 合同归档', {
+      noticeId: 'org-detail-1',
+      priority: 'interactive',
+      actions: [
+        { id: 'refile-organized', label: '换个分类', draft: 'entry-42' },
+        { id: 'voice-reply', label: '按住回复' },
+      ],
+    })
+    expect(status.classList.contains('has-actions')).toBe(true)
+    expect(status.classList.contains('has-img')).toBe(false)
+    expect(status.querySelector('.pet-bubble-detail')?.textContent).toBe('文档 · 合同归档')
+    expect(status.querySelectorAll('.pet-bubble-chip')).toHaveLength(2)
+
+    const voiceChip = status.querySelector<HTMLButtonElement>('[data-pet-bubble-action="voice-reply"]')!
+    voiceChip.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }))
+    vi.advanceTimersByTime(200)
+    expect(reported).toContainEqual({ type: 'ptt-voice', generation: 1, active: true })
+    window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, button: 0 }))
+    expect(reported).toContainEqual({ type: 'ptt-voice', generation: 1, active: false })
+
+    bubbleView.setStatus('已归档「合同.pdf」', 8000, undefined, '文档 · 合同归档', {
+      noticeId: 'org-detail-2',
+      priority: 'interactive',
+      actions: [{ id: 'refile-organized', label: '换个分类', draft: 'entry-42' }],
+    })
+    status.querySelector<HTMLButtonElement>('[data-pet-bubble-action="refile-organized"]')!.click()
+    const picker = status.querySelector<HTMLElement>('[data-pet-refile-picker]')
+    expect(picker).not.toBeNull()
+    picker!.querySelector<HTMLButtonElement>('[data-pet-refile-category="工作项目"]')!.click()
+    expect(reported.at(-1)).toEqual({
+      type: 'bubble-action',
+      generation: 1,
+      actionId: 'refile-organized',
+      noticeId: 'org-detail-2',
+      draft: 'entry-42|工作项目',
+    })
+  } finally {
+    vi.useRealTimers()
+  }
 })

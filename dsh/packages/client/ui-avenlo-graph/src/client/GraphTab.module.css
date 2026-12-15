@@ -1,4 +1,4 @@
-/* Avenlo Graph Co-Authoring Workbench: unified cool-neutral DSH Light/Dark semantic tokens. */
+/* Avenlo Graph Co-Authoring Workbench: unified neutral DSH Light/Dark semantic tokens. */
 .root {
   position: relative;
   display: flex;
@@ -7,38 +7,31 @@
   height: 100%;
   min-height: 0;
   color: var(--dsw-alias-label-primary);
-  background: var(--dsw-alias-bg-base);
+  background: var(--tdag-canvas);
 
   --tdag-surface: var(--dsw-alias-bg-layer-1);
-  --tdag-canvas: var(--dsw-alias-bg-module-platform);
-  --tdag-card: var(--dsw-alias-bg-base);
+  --tdag-canvas: var(--dsw-alias-bg-document-preview);
+  --tdag-card: var(--dsw-alias-bg-layer-1);
   --tdag-wash: var(--dsw-alias-interactive-bg-hover);
   --tdag-line: var(--dsw-alias-border-l2);
   --tdag-line-strong: var(--dsw-alias-border-l4);
-  --tdag-field-line: var(--dsw-alias-border-l4);
+  --tdag-field-line: var(--dsw-alias-settings-input-stroke);
   --tdag-ink: var(--dsw-alias-label-primary);
   --tdag-ink-muted: var(--dsw-alias-label-secondary);
   --tdag-ink-faint: var(--dsw-alias-label-tertiary);
   --tdag-accent: var(--dsw-alias-state-business-primary);
-  --tdag-accent-strong: color-mix(in srgb, var(--dsw-alias-state-business-primary) 86%, var(--dsw-alias-label-primary));
+  --tdag-accent-strong: color-mix(in oklab, var(--dsw-alias-state-business-primary) 86%, var(--dsw-alias-label-primary));
   --tdag-warm: var(--dsw-alias-state-warn-primary);
   --tdag-watch: var(--dsw-alias-state-error-primary);
-  --tdag-canvas-dot: var(--dsw-alias-border-l3);
-  --tdag-shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
-  --tdag-shadow-hover: 0 6px 18px rgba(15, 23, 42, 0.09), 0 2px 4px rgba(15, 23, 42, 0.04);
+  --tdag-shadow: var(--avenlo-card-shadow);
+  --tdag-shadow-hover: 0 2px 6px color-mix(in srgb, var(--dsw-alias-label-primary) 9%, transparent);
 }
 
 :global(body[data-ds-dark-theme]) .root {
-  --tdag-surface: var(--dsw-alias-bg-layer-1);
-  --tdag-canvas: var(--dsw-alias-bg-base);
-  --tdag-card: var(--dsw-alias-bg-layer-2);
-  --tdag-wash: var(--dsw-alias-interactive-bg-hover);
-  --tdag-canvas-dot: var(--dsw-alias-border-l3);
-  --tdag-shadow: 0 2px 8px rgba(0, 0, 0, 0.28), 0 1px 2px rgba(0, 0, 0, 0.2);
-  --tdag-shadow-hover: 0 8px 22px rgba(0, 0, 0, 0.44), 0 2px 6px rgba(0, 0, 0, 0.24);
+  --tdag-line: var(--dsw-alias-border-l3);
 }
 
-/* Single-row floating toolbar (~38px) that stays compact down to 340px sidebars. */
+/* Single-row floating toolbar (40px) with crisp 28px icon hit targets. */
 .toolbar {
   position: absolute;
   top: 8px;
@@ -50,15 +43,15 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  height: 38px;
+  height: 40px;
   box-sizing: border-box;
   padding: 4px 6px 4px 12px;
   border: 0;
-  --dsw-elevation-stroke-color: var(--dsw-alias-border-l2);
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
   border-radius: var(--dsw-radius-md);
-  background: var(--dsw-specific-menu);
-  backdrop-filter: var(--dsw-menu-backdrop-filter);
-  box-shadow: var(--dsw-elevation-soft);
+  background: var(--dsw-alias-bg-layer-1);
+  background-clip: padding-box;
+  box-shadow: var(--dsw-elevation-stroke), var(--avenlo-card-shadow);
 }
 
 /* Unified top floating banner stack below the toolbar: breadcrumb + distill merge banner. */
@@ -86,8 +79,7 @@
   border: 0;
   --dsw-elevation-stroke-color: color-mix(in srgb, var(--tdag-accent) 34%, var(--dsw-alias-border-l2));
   border-radius: var(--dsw-radius-md);
-  background: var(--dsw-specific-menu);
-  backdrop-filter: var(--dsw-menu-backdrop-filter);
+  background: var(--dsw-alias-bg-layer-1);
   box-shadow: var(--dsw-elevation-panel);
   font-size: 12px;
 }
@@ -226,7 +218,7 @@
   overflow-y: auto;
   border: 0;
   --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
-  box-shadow: var(--dsw-elevation-prominent);
+  box-shadow: var(--dsw-elevation-panel);
   color: var(--dsw-alias-label-primary);
   font-size: 13px;
   line-height: 18px;
@@ -391,11 +383,10 @@
   scrollbar-width: none;
   padding: 4px 10px 4px 6px;
   border: 0;
-  --dsw-elevation-stroke-color: var(--dsw-alias-border-l2);
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
   border-radius: var(--dsw-radius-md);
-  background: var(--dsw-specific-menu);
-  backdrop-filter: var(--dsw-menu-backdrop-filter);
-  box-shadow: var(--dsw-elevation-soft);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: var(--dsw-elevation-stroke), var(--avenlo-card-shadow);
   color: var(--tdag-ink-muted);
   white-space: nowrap;
   font-size: 12px;
@@ -469,7 +460,7 @@
   display: flex;
   flex: 0 1 auto;
   align-items: center;
-  gap: 1px;
+  gap: 2px;
   min-width: 0;
   max-width: 100%;
   overflow-x: auto;
@@ -479,29 +470,29 @@
 .actions::-webkit-scrollbar { display: none; }
 
 .actions[data-overflow-left]:not([data-overflow-right]) {
-  mask-image: linear-gradient(to right, transparent, #000 16px);
+  mask-image: linear-gradient(to right, transparent, var(--dsw-alias-label-primary) 16px);
 }
 
 .actions[data-overflow-right]:not([data-overflow-left]) {
-  mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent);
+  mask-image: linear-gradient(to right, var(--dsw-alias-label-primary) calc(100% - 16px), transparent);
 }
 
 .actions[data-overflow-left][data-overflow-right] {
-  mask-image: linear-gradient(to right, transparent, #000 16px, #000 calc(100% - 16px), transparent);
+  mask-image: linear-gradient(to right, transparent, var(--dsw-alias-label-primary) 16px, var(--dsw-alias-label-primary) calc(100% - 16px), transparent);
 }
 
 .pinnedActions {
   display: flex;
   flex: none;
   align-items: center;
-  gap: 1px;
+  gap: 2px;
 }
 
 .toolbarDivider {
   flex: none;
   width: 0.5px;
   height: 15px;
-  margin: 0 2px;
+  margin: 0 3px;
   background: var(--dsw-alias-border-l2);
 }
 
@@ -511,8 +502,8 @@
   flex: none;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
+  width: 28px;
+  height: 28px;
   padding: 0;
   border: 0;
   border-radius: var(--dsw-radius-sm);
@@ -555,7 +546,7 @@
 
 .actions button.layoutSplitCaret {
   width: 15px;
-  height: 26px;
+  height: 28px;
   margin-inline-start: -2px;
   border-radius: var(--dsw-radius-xs);
   color: var(--dsw-alias-label-tertiary);
@@ -595,7 +586,7 @@
   overflow-y: auto;
   border: 0;
   --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
-  box-shadow: var(--dsw-elevation-prominent);
+  box-shadow: var(--dsw-elevation-panel);
   color: var(--dsw-alias-label-primary);
   font-size: 13px;
   line-height: 20px;
@@ -756,7 +747,7 @@
 }
 
 .canvas :global(.react-flow__background pattern circle) {
-  fill: var(--tdag-canvas-dot);
+  fill: var(--avenlo-graph-dot);
 }
 
 .canvas :global(.react-flow__edge-path) {
@@ -783,10 +774,10 @@
 
 .canvas :global(.react-flow__controls) {
   border: 0;
-  --dsw-elevation-stroke-color: var(--dsw-alias-border-l2);
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
   border-radius: var(--dsw-radius-md);
   overflow: hidden;
-  box-shadow: var(--dsw-elevation-soft);
+  box-shadow: var(--dsw-elevation-stroke), var(--avenlo-card-shadow);
 }
 
 .canvas :global(.react-flow__controls-button) {
@@ -800,11 +791,11 @@
   left: 12px;
   margin: 0;
   border: 0;
-  --dsw-elevation-stroke-color: var(--dsw-alias-border-l2);
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
   border-radius: var(--dsw-radius-md);
   overflow: hidden;
   background: var(--tdag-card);
-  box-shadow: var(--dsw-elevation-soft);
+  box-shadow: var(--dsw-elevation-stroke), var(--avenlo-card-shadow);
 }
 
 .canvas :global(.react-flow__attribution) {
@@ -897,11 +888,10 @@
   width: min(520px, 100%);
   padding: 10px 12px;
   border: 0;
-  --dsw-elevation-stroke-color: var(--dsw-alias-border-l2);
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
   border-radius: var(--dsw-radius-lg);
-  background: var(--dsw-specific-menu);
-  backdrop-filter: var(--dsw-menu-backdrop-filter);
-  box-shadow: var(--dsw-elevation-soft);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: var(--dsw-elevation-stroke), var(--avenlo-card-shadow);
 }
 
 .emptyTemplateHeading {
@@ -1045,16 +1035,12 @@
   overscroll-behavior: contain;
   padding: 12px 14px 16px;
   border: 0;
-  --dsw-elevation-stroke-color: var(--dsw-alias-border-l2);
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
   border-radius: var(--dsw-radius-lg);
-  background: var(--dsw-alias-bg-layer-2);
+  background: var(--dsw-alias-bg-layer-1);
   box-shadow: var(--dsw-elevation-panel);
   --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
   --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
-}
-
-:global(body:not([data-ds-dark-theme])) .inspector {
-  background: var(--dsw-alias-bg-base);
 }
 
 @container (max-width: 540px) {
@@ -1100,10 +1086,15 @@
   white-space: nowrap;
 }
 
+.inspector[data-collapsed] .inspectorTitleText {
+  color: var(--dsw-alias-label-secondary);
+  font-weight: 500;
+}
+
 .inspectorSummaryInfo {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
   flex: 1 1 auto;
 }
@@ -1136,8 +1127,8 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-weight: 500;
-  color: var(--dsw-alias-label-secondary);
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary);
 }
 
 .inspectorEditBtn {
@@ -1147,17 +1138,17 @@
   gap: 4px;
   flex: none;
   height: 24px;
-  padding: 0 8px;
-  border: 0.5px solid var(--dsw-alias-border-l3);
+  padding: 0 6px;
+  border: 0;
   border-radius: var(--dsw-radius-xs);
   background: transparent;
-  color: var(--dsw-alias-label-secondary);
+  color: var(--dsw-alias-state-business-primary);
   font-size: 12px;
   font-weight: 500;
   line-height: 18px;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+  transition: background-color 120ms ease, color 120ms ease;
 }
 
 .inspectorEditBtn:focus-visible {
@@ -1280,10 +1271,10 @@
 .inspectorBody > label > textarea {
   width: 100%;
   box-sizing: border-box;
-  border: 0.5px solid var(--dsw-alias-border-l4);
+  border: 0.5px solid var(--dsw-alias-settings-input-stroke);
   border-radius: var(--dsw-radius-md);
   padding: 6px 9px;
-  background: var(--dsw-alias-bg-layer-1);
+  background: var(--dsw-alias-settings-input-fill);
   color: var(--dsw-alias-label-primary);
   font: inherit;
   font-size: 13px;
@@ -1332,7 +1323,7 @@
   padding: 3px;
   border: 0;
   border-radius: var(--dsw-radius-md);
-  background: var(--dsw-alias-interactive-bg-hover);
+  background: var(--dsw-alias-settings-well-fill);
 }
 
 .certaintyOption {
@@ -1353,16 +1344,16 @@
   overflow: hidden;
   text-overflow: ellipsis;
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
+  transition: background-color 120ms ease, color 120ms ease;
 }
 
 .certaintyOptionActive {
   border: 0;
-  background: var(--dsw-alias-bg-layer-1);
-  --dsw-elevation-stroke-color: var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-settings-segment-active);
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
   color: var(--dsw-alias-label-primary);
   font-weight: 600;
-  box-shadow: var(--dsw-elevation-soft);
+  box-shadow: var(--dsw-elevation-stroke);
 }
 
 .certaintyOptionActive[data-certainty-value='verified'] {
@@ -1552,24 +1543,36 @@
 }
 
 .footer {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 2px 10px;
-  padding: 6px 14px;
-  border-top: 0.5px solid var(--dsw-alias-border-l2);
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  z-index: 20;
+  box-sizing: border-box;
+  display: inline-flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 176px);
+  height: 32px;
+  padding: 0 11px;
+  border: 0;
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-md);
   color: var(--dsw-alias-label-secondary);
   font-size: 12px;
   line-height: 18px;
   font-variant-numeric: tabular-nums;
-  background: var(--dsw-alias-bg-base);
+  background: var(--dsw-alias-bg-layer-1);
+  background-clip: padding-box;
+  box-shadow: var(--dsw-elevation-stroke), var(--avenlo-card-shadow);
 }
 
 .footer > span:first-child {
   flex: 1 1 auto;
   min-width: 0;
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .dirty {
@@ -1586,7 +1589,7 @@
   background: transparent;
   color: var(--dsw-alias-state-business-primary);
   font: inherit;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   line-height: 16px;
   cursor: pointer;
@@ -1685,13 +1688,9 @@
   border-radius: 999px;
   corner-shape: round;
   background: transparent;
-  color: rgb(104, 104, 110);
+  color: var(--dsw-alias-label-secondary);
   cursor: pointer;
   transition: background-color 120ms ease, color 120ms ease;
-}
-
-:global(body[data-ds-dark-theme]) .trigger {
-  color: rgba(224, 228, 238, 0.86);
 }
 
 .trigger:active {
@@ -1723,7 +1722,7 @@
   width: min(360px, calc(100% - 24px));
   padding: 14px 16px;
   border: 0;
-  --dsw-elevation-stroke-color: var(--dsw-alias-border-l2);
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
   border-radius: var(--dsw-radius-lg);
   background: var(--tdag-card);
   box-shadow: var(--dsw-elevation-panel);
@@ -1751,8 +1750,8 @@
   padding: 5px 12px;
   border: 0;
   border-radius: var(--dsw-radius-sm);
-  background: var(--dsw-alias-state-business-primary);
-  color: var(--dsw-alias-label-primary-inverted);
+  background: var(--dsw-alias-button-primary-fill);
+  color: var(--dsw-alias-label-primary-foreground);
   font: inherit;
   font-size: 12px;
   font-weight: 600;
@@ -1831,13 +1830,8 @@
   }
 
   .trigger:hover {
-    background: rgb(240, 240, 242);
-    color: rgb(13, 13, 13);
-  }
-
-  :global(body[data-ds-dark-theme]) .trigger:hover {
-    background: rgba(255, 255, 255, 0.09);
-    color: rgb(255, 255, 255);
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
   }
 
   .guide button:hover {

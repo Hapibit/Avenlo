@@ -4,11 +4,11 @@
  * it, and dismissed on Escape or an outside press. Picking a row closes the
  * menu first, then reports the chosen shape; the owner creates the node.
  */
-import { MenuSurface } from '@deepseek-ai/dsh-client-ui-primitives'
+import { isImeComposing, MenuSurface } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useEffect, useRef, type ReactNode } from 'react'
 import type * as React from 'react'
 import { createPortal } from 'react-dom'
-import { isImeComposing, moveMenuFocus } from './graph-tab-helpers.ts'
+import { moveMenuFocus } from './graph-tab-helpers.ts'
 import { NODE_SHAPES, type NodeShape } from './graph.ts'
 import css from './ShapeMenu.module.css'
 

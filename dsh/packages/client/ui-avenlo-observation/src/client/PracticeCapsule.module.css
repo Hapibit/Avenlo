@@ -365,7 +365,7 @@
   border: 0.5px solid var(--dsw-alias-button-info-fill);
   border-radius: var(--dsw-radius-sm);
   background: var(--dsw-alias-button-info-fill);
-  color: var(--dsw-alias-label-primary-inverted);
+  color: var(--dsw-alias-label-primary-foreground);
   font: inherit;
   cursor: pointer;
   transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;

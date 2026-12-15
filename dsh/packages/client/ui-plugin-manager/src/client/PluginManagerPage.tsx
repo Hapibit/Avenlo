@@ -15,9 +15,9 @@ import {
   Button, IconCheckCircleFillRegular, IconChevronDownOutlineRegular, IconChevronLeftOutlineMedium,
   IconChevronRightOutlineRegular, IconCloseOutlineMedium,
   IconDownloadOutlineRegular, IconInfoOutlineRegular, IconPlusOutlineRegular, IconRefreshOutlineRegular, IconTrashOutlineRegular,
-  IconWarningOutlineRegular, Input, Menu, MenuItemButton, Modal, pointerModality,
+  IconWarningOutlineRegular, Input, isImeComposing, Menu, MenuItemButton, Modal, pointerModality,
   PluginArtworkDefault, PluginArtworkLoop, PluginArtworkSearch, PluginArtworkSubagent, PluginArtworkTerminal,
-  SegmentedTabs, StateDot, Switch, Tag, TerminalBlock, Toast, Tooltip, useAnchoredPosition, useDismissOnOutsidePointer,
+  SegmentedTabs, StateDot, Switch, TerminalBlock, Toast, Tooltip, useAnchoredPosition, useDismissOnOutsidePointer,
   type IconProps, type StateDotState, type TerminalBlockLabels,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { InjectFace, PropsLocale, PropsRenderSlots, PropsRuntime, PropsStore } from '@deepseek-ai/dsh-client-ui-slots'
@@ -221,8 +221,8 @@ interface RowConfigure {
 /** Rows beyond this count get a filter box above the list. */
 const ROW_FILTER_THRESHOLD = 10
 
-/** The size the 36-viewBox plugin artwork renders at inside a card's 48px frame. */
-const CARD_ARTWORK_SIZE = 36
+/** The size the 36-viewBox plugin artwork renders at inside a card's 40px frame. */
+const CARD_ARTWORK_SIZE = 30
 
 /** The size the artwork renders at inside a row's 40px frame. */
 const ROW_ARTWORK_SIZE = 30
@@ -538,6 +538,30 @@ function updateAvailable(pkg: PackageView): boolean {
     || ((target.spec.startsWith('link:') || pkg.source?.startsWith('link:') === true) && pkg.source !== target.spec)
 }
 
+/** Shared package status for the installed list and its detail view. */
+function PackageStatus({ pkg, beta, t }: {
+  readonly pkg: PackageView
+  readonly beta: boolean
+  readonly t: Translate
+}): ReactNode {
+  const missing = pkg.availability === 'missing'
+  const problem = packageStatus(pkg) === 'problem'
+  return (
+    <>
+      {beta ? <span className={css.statusTag}>{t('statusBeta')}</span> : null}
+      {problem ? <span className={css.statusTag}><StateDot state="error" />{t('statusProblem')}</span> : null}
+      {missing ? <span className={css.statusTag}><StateDot state="idle" />{t(pkg.installed ? 'statusMissingFiles' : 'statusNotInstalled')}</span> : null}
+      {!problem && !missing ? (
+        <span className={css.statusTag}>
+          <StateDot state={pkg.enabled ? 'done' : 'idle'} />
+          {t(pkg.enabled ? 'statusEnabled' : 'statusDisabled')}
+        </span>
+      ) : null}
+      {updateAvailable(pkg) ? <span className={css.statusTag}>{t('statusUpdateAvailable')}</span> : null}
+    </>
+  )
+}
+
 /** One package as a card that opens its page: its name, its one-liner, its tags, and its bundle switch. */
 function PackageCard({ pkg, t, resolveText, busy, highlighted, onOpen, onSetEnabled }: {
   readonly pkg: PackageView
@@ -562,14 +586,7 @@ function PackageCard({ pkg, t, resolveText, busy, highlighted, onOpen, onSetEnab
         t={t}
         onOpen={onOpen}
         icon={<PackageArtwork key={pkg.meta?.icon} src={pkg.meta?.icon} />}
-        tags={(
-          <>
-            {beta ? <Tag className={css.statusTag} tone="info">{t('statusBeta')}</Tag> : null}
-            {status === 'problem' ? <Tag className={css.statusTag} tone="danger">{t('statusProblem')}</Tag> : null}
-            {pkg.availability === 'missing' ? <Tag className={css.statusTag}>{t(pkg.installed ? 'statusMissingFiles' : 'statusNotInstalled')}</Tag> : null}
-            {updateAvailable(pkg) ? <Tag className={css.statusTag} tone="info">{t('statusUpdateAvailable')}</Tag> : null}
-          </>
-        )}
+        tags={<PackageStatus pkg={pkg} beta={beta} t={t} />}
         description={description}
         end={<EnableSwitch pkg={pkg} title={title} t={t} busy={busy} onSetEnabled={onSetEnabled} />}
       />
@@ -726,7 +743,6 @@ function PackageDetail({
   readonly onSetRowEnabled: (row: PackageRow, enabled: boolean) => void
 }): ReactNode {
   const { title, description, beta } = packageText(pkg, resolveText)
-  const status = packageStatus(pkg)
   const previews = BUNDLE_PREVIEWS.get(pkg.name)
   const preview = previews === undefined ? undefined : resolveText(previews)
   const subject: PluginsSubject = { kind: 'bundle', pkg: packageRef(pkg) }
@@ -768,11 +784,8 @@ function PackageDetail({
       <div className={css.detailMain}>
         <div className={css.titleRow}>
           <h3 className={css.detailTitle}>{title}</h3>
-          {pkg.version === undefined ? null : <Tag className={css.versionTag} tone="neutral">{t('versionTag', { version: pkg.version })}</Tag>}
-          {beta ? <Tag className={css.statusTag} tone="info">{t('statusBeta')}</Tag> : null}
-          {status === 'problem' ? <Tag className={css.statusTag} tone="danger">{t('statusProblem')}</Tag> : null}
-          {pkg.availability === 'missing' ? <Tag className={css.statusTag}>{t(pkg.installed ? 'statusMissingFiles' : 'statusNotInstalled')}</Tag> : null}
-          {updateAvailable(pkg) ? <Tag className={css.statusTag} tone="info">{t('statusUpdateAvailable')}</Tag> : null}
+          {pkg.version === undefined ? null : <span className={css.versionTag}>{t('versionTag', { version: pkg.version })}</span>}
+          <PackageStatus pkg={pkg} beta={beta} t={t} />
           {renderSlot('plugins.detail.badge', { subject })}
         </div>
         <p className={css.detailName}><code data-plugin-name>{pkg.name}</code></p>
@@ -982,7 +995,7 @@ function useInstallComposition(active: boolean) {
     onCompositionStart: () => { composition.current.active = true },
     onCompositionEnd: () => { composition.current = { active: false, until: Date.now() + 10 } },
     onBlur: () => { composition.current = { active: false, until: 0 } },
-    isComposing: (event: KeyboardEvent) => event.isComposing || Reflect.get(event, 'keyCode') === 229
+    isComposing: (event: KeyboardEvent) => isImeComposing(event)
       || composition.current.active || Date.now() < composition.current.until,
   }
 }
@@ -1238,7 +1251,7 @@ function InstallDialog({
                 data-install-registry
                 aria-label={t('registryLegend')}
                 onKeyDown={(event) => {
-                  if (event.key !== 'Tab' || event.ctrlKey || event.altKey || event.metaKey || event.nativeEvent.isComposing) return
+                  if (event.key !== 'Tab' || event.ctrlKey || event.altKey || event.metaKey || isImeComposing(event)) return
                   event.preventDefault()
                   event.stopPropagation()
                   const radio = event.currentTarget.querySelector<HTMLInputElement>('input[type="radio"]:checked')

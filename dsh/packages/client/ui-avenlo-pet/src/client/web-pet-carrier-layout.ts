@@ -199,6 +199,8 @@ export function createWebPetLayoutController(
   let rightbarResizeObserver: ResizeObserver | undefined
   let domMutationObserver: MutationObserver | undefined
   let attrMutationObserver: MutationObserver | undefined
+  let observedRightbarCol: Element | null = null
+  let observedShallowSignature = ''
 
   const findRightbarElements = (): {
     frame: HTMLElement | null
@@ -347,6 +349,7 @@ export function createWebPetLayoutController(
       : resolveRightEdgeOffset(size, slot.home.offsetX, rightbarWidth, leftSidebarWidth)
     const dodgeOffset = isLeft ? 0 : Math.max(0, effectiveRight - baseRight)
     let squeezedByRightbar = false
+    let splitCompact = false
     if (!isLeft && !isTop && rightbarWidth > 0 && typeof document !== 'undefined' && typeof window !== 'undefined') {
       const composer = document.querySelector<HTMLElement>('[data-composer-card]')
       if (composer !== null) {
@@ -359,6 +362,8 @@ export function createWebPetLayoutController(
           const canRelocateLeftCleanly = leftSidebarWidth <= 0 || effectiveLeft + footprintW <= rect.left - 8
           if (overlapsComposer && canRelocateLeftCleanly) {
             squeezedByRightbar = true
+          } else if (overlapsComposer) {
+            splitCompact = true
           }
         }
       }
@@ -369,8 +374,14 @@ export function createWebPetLayoutController(
     } else {
       delete slot.root.dataset.rightbarRelocated
     }
+    if (splitCompact) {
+      slot.root.dataset.splitCompact = 'true'
+    } else {
+      delete slot.root.dataset.splitCompact
+    }
     delete slot.root.dataset.rightbarSqueezed
-    const effectiveHorizontal = effectiveIsLeft ? effectiveLeft : effectiveRight
+    const compactRight = splitCompact ? Math.min(effectiveRight, Math.round(rightbarWidth) + 16) : effectiveRight
+    const effectiveHorizontal = effectiveIsLeft ? effectiveLeft : compactRight
     const effectiveHome = squeezedByRightbar ? { ...slot.home, anchor: 'bottom-left' as const } : slot.home
     const effectiveBottom = isTop ? 0 : resolveBottomAvoidanceOffset(size, effectiveHome, effectiveIsLeft, effectiveHorizontal)
     if (!isTop) {
@@ -379,7 +390,7 @@ export function createWebPetLayoutController(
       const footprintW = isCompactMobileViewport() ? size : Math.max(size, DOCK_FOOTPRINT_WIDTH)
       slot.bounds = {
         ...slot.bounds,
-        x: effectiveIsLeft ? effectiveLeft : vw - footprintW - effectiveRight,
+        x: effectiveIsLeft ? effectiveLeft : vw - footprintW - compactRight,
         y: Math.max(12, vh - (size + 44) - effectiveBottom),
       }
     }
@@ -387,7 +398,7 @@ export function createWebPetLayoutController(
     slot.root.dataset.anchorX = effectiveIsLeft ? 'left' : 'right'
     slot.root.dataset.anchorY = isTop ? 'top' : 'bottom'
     slot.root.style.left = effectiveIsLeft ? `${String(effectiveLeft)}px` : 'auto'
-    slot.root.style.right = effectiveIsLeft ? 'auto' : `${String(effectiveRight)}px`
+    slot.root.style.right = effectiveIsLeft ? 'auto' : `${String(compactRight)}px`
     slot.root.style.top = isTop ? `${String(clampTopOffset(slot.home.offsetY))}px` : 'auto'
     slot.root.style.bottom = isTop ? 'auto' : `${String(effectiveBottom)}px`
   }
@@ -484,6 +495,31 @@ export function createWebPetLayoutController(
         }
       }
     }
+
+    if (domMutationObserver !== undefined && typeof document !== 'undefined') {
+      const shallowContainers = new Set<Element>([document.body])
+      const firstRoot = document.body.firstElementChild
+      if (firstRoot !== null) shallowContainers.add(firstRoot)
+      if (frame !== null) shallowContainers.add(frame)
+      if (leftFrame !== null) shallowContainers.add(leftFrame)
+      const nextSig = `${String(shallowContainers.size)}:${col === null ? '0' : '1'}`
+      if (observedRightbarCol !== col || observedShallowSignature !== nextSig) {
+        observedRightbarCol = col
+        observedShallowSignature = nextSig
+        domMutationObserver.disconnect()
+        for (const container of shallowContainers) {
+          domMutationObserver.observe(container, { childList: true, subtree: false })
+        }
+        if (col !== null) {
+          domMutationObserver.observe(col, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['data-sidebar-right-open', 'data-sidebar-right-panel', 'hidden'],
+          })
+        }
+      }
+    }
   }
 
   if (typeof window.ResizeObserver === 'function') {
@@ -522,20 +558,6 @@ export function createWebPetLayoutController(
       if (!relevant) return
       syncRightbarObservers()
       onLayoutChange()
-    })
-    domMutationObserver.observe(document.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: [
-        'data-sidebar-collapsed',
-        'data-sidebar-overlay',
-        'data-rightbar-collapsed',
-        'data-rightbar-fullscreen',
-        'data-sidebar-right-open',
-        'data-sidebar-right-panel',
-        'hidden',
-      ],
     })
   }
   syncRightbarObservers()

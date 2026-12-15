@@ -64,11 +64,28 @@ export interface Config {
    */
   preCompletionVerify?: boolean
   /**
+   * When `true`, inspects `agent/turn-stopping` and steers at most once per turn when
+   * `preCompletionVerify` did not steer and the turn recovered after `>= 2` tool errors.
+   * Defaults to `false`.
+   */
+  selfCritiqueOnRecovery?: boolean
+  /**
    * When `true`, injects a coarse, cache-safe 1-line resource meter notice at most once per
    * pressure tier (`>= 72%`, `>= 88%` of `contextWindow`) per compaction generation.
    * Defaults to `false`.
    */
   contextPressureMeter?: boolean
+  /**
+   * When `true`, appends a compact (`<= 150` tokens) tail `<task_anchor>` recency recitation
+   * on long-horizon turns (`step >= tailAnchorStepInterval`) or immediately after compaction
+   * whenever active goal, unfinished todos, or unverified edits exist — without mutating prefix.
+   * Defaults to `false`.
+   */
+  tailTaskAnchor?: boolean
+  /**
+   * Step interval for emitting tail `<task_anchor>` recitations within a single turn (integer `>= 2`, default `6`).
+   */
+  tailAnchorStepInterval?: number
 }
 
 export const Config: z<Config> = z.object({
@@ -79,7 +96,10 @@ export const Config: z<Config> = z.object({
   crossToolErrorThresholds: z.array(z.number()).default([]),
   fileEditThresholds: z.array(z.number()).default([4, 7]),
   preCompletionVerify: z.boolean().default(false),
+  selfCritiqueOnRecovery: z.boolean().default(false),
   contextPressureMeter: z.boolean().default(false),
+  tailTaskAnchor: z.boolean().default(false),
+  tailAnchorStepInterval: z.number().default(6),
 })
 
 /**
@@ -141,6 +161,73 @@ function fileEditThrashReminder(displayPath: string, count: number): string {
     + 'instead of making incremental patch-on-patch edits.'
 }
 
+const INVALID_CALL_CODES: ReadonlySet<string> = new Set([
+  'UNKNOWN_TOOL',
+  'INVALID_ARGS',
+  'TOOL_ARGS_INVALID',
+  'JSON_SCHEMA_INVALID',
+])
+
+interface ToolSearchVisibility {
+  readonly hasToolsSearch: boolean
+  readonly isPtcMode: boolean
+}
+
+/** Crisp recovery guidance after 2 consecutive invalid-tool or schema-argument errors. */
+function invalidCallStreakReminder(
+  toolName: string,
+  errorCode: string,
+  visibility: ToolSearchVisibility,
+): string {
+  if (errorCode === 'UNKNOWN_TOOL') {
+    const header = `Repeated invalid tool call ("${toolName}" failed with UNKNOWN_TOOL twice in a row). `
+    if (visibility.hasToolsSearch && visibility.isPtcMode) {
+      return `${header}Stop guessing tool names: inspect the declared \`tools.*\` SDK or call \`await tools.avenlo_tools_search(...)\` inside \`run_code\` to discover and activate the right tool (never call SDK tools directly outside \`run_code\`).`
+    }
+    if (visibility.hasToolsSearch) {
+      return `${header}Stop guessing tool names: inspect your currently visible tools or call \`avenlo_tools_search\` to discover and activate the right tool before retrying.`
+    }
+    if (visibility.isPtcMode) {
+      return `${header}Stop guessing tool names: inspect the declared \`tools.*\` SDK inside \`run_code\` and call an available tool through \`run_code\` (never call SDK tools directly outside \`run_code\`).`
+    }
+    return `${header}Stop guessing tool names: inspect your currently visible tools and their parameters directly before retrying.`
+  }
+  return `Repeated invalid tool arguments ("${toolName}" failed with ${errorCode} twice in a row). `
+    + 'Stop retrying with guessed parameters: verify the exact required schema field names, types, and formats before calling again.'
+}
+
+const SHELL_READ_NUDGE_MESSAGE =
+  'Dedicated `read` tool tip: a dedicated `read` tool (and file/search tools) is visible in this session. '
+  + 'Prefer `read` / `glob` / `grep` over shell `cat`/`Get-Content`/`grep`/`ls` for plain file reading, listing, and searching.'
+
+function buildSelfCritiqueOnRecoveryMessage(ctx: Context, agent: Agent): string {
+  const hasDedicatedRead = isToolVisible(ctx, agent, 'read')
+  const hasMemoryRemember = isToolVisible(ctx, agent, 'avenlo_memory_remember')
+  const hasToolsSearch = isToolVisible(ctx, agent, 'avenlo_tools_search')
+  const isPtcMode = isToolVisible(ctx, agent, 'run_code')
+  const verifyPart =
+    'Self-critique gate (post-error recovery): before concluding, briefly verify that: '
+    + `(1) edge cases, untested assumptions, and the original end-state goal actually pass real verification (${hasDedicatedRead ? '`read`, test, or lint output' : 'inspection, test, or lint output'})`
+
+  if (isPtcMode) {
+    if (hasMemoryRemember) {
+      return `${verifyPart}, and (2) if this recovery exposed a non-trivial, durable root-cause pitfall or workspace convention, capture it concisely via \`await tools.avenlo_memory_remember(...)\` inside \`run_code\` (skip trivial or one-off errors).`
+    }
+    if (hasToolsSearch) {
+      return `${verifyPart}, and (2) if this recovery exposed a non-trivial, durable root-cause pitfall or workspace convention, discover \`avenlo_memory_remember\` via \`await tools.avenlo_tools_search(...)\` inside \`run_code\` and capture it concisely with \`await tools.avenlo_memory_remember(...)\` (skip trivial or one-off errors).`
+    }
+    return `${verifyPart}.`
+  }
+
+  if (hasMemoryRemember) {
+    return `${verifyPart}, and (2) if this recovery exposed a non-trivial, durable root-cause pitfall or workspace convention, capture it concisely with \`avenlo_memory_remember\` (skip trivial or one-off errors).`
+  }
+  if (hasToolsSearch) {
+    return `${verifyPart}, and (2) if this recovery exposed a non-trivial, durable root-cause pitfall or workspace convention, discover \`avenlo_memory_remember\` via \`avenlo_tools_search\` and capture it concisely (skip trivial or one-off errors).`
+  }
+  return `${verifyPart}.`
+}
+
 const FILE_MUTATION_TOOLS: ReadonlySet<string> = new Set([
   'edit',
   'write',
@@ -164,6 +251,141 @@ interface CompactionBudgetLike {
 
 interface OptionalPresetLookup {
   serviceFor?(agent: Agent, name: string): unknown
+}
+
+interface ToolRegistryLike {
+  get(name: string, scope?: Agent): unknown
+}
+
+function readOptionalToolRegistry(holder: Context | undefined): ToolRegistryLike | undefined {
+  if (holder === undefined) return undefined
+  const getter: unknown = Reflect.get(holder, 'get')
+  if (typeof getter !== 'function') return undefined
+  const service: unknown = Reflect.apply(getter, holder, ['tools'])
+  if (typeof service !== 'object' || service === null) return undefined
+  const getFn: unknown = Reflect.get(service, 'get')
+  return typeof getFn === 'function' ? service as ToolRegistryLike : undefined
+}
+
+function isToolVisible(ctx: Context, agent: Agent, toolName: string): boolean {
+  const registry = readOptionalToolRegistry(agent.ctx) ?? readOptionalToolRegistry(ctx)
+  if (registry === undefined) return false
+  return registry.get(toolName, agent) !== undefined
+}
+
+function isDedicatedReadVisible(ctx: Context, agent: Agent): boolean {
+  return isToolVisible(ctx, agent, 'read')
+}
+
+const PLAIN_READ_SHELL_COMMANDS: ReadonlySet<string> = new Set([
+  'cat',
+  'get-content',
+  'gc',
+  'type',
+  'head',
+  'tail',
+  'grep',
+  'rg',
+  'select-string',
+  'sls',
+  'ls',
+  'dir',
+  'get-childitem',
+  'gci',
+])
+
+const EXCLUDED_SHELL_COMMANDS: ReadonlySet<string> = new Set([
+  'git',
+  'pnpm',
+  'npm',
+  'yarn',
+  'bun',
+  'npx',
+  'pnpx',
+  'vitest',
+  'jest',
+  'pytest',
+  'cargo',
+  'tsc',
+  'tsx',
+  'oxlint',
+  'eslint',
+  'prettier',
+  'node',
+  'python',
+  'python3',
+  'pwsh',
+  'powershell',
+  'bash',
+  'sh',
+  'rm',
+  'mv',
+  'cp',
+  'mkdir',
+  'touch',
+  'chmod',
+  'chown',
+  'tee',
+  'xargs',
+  'curl',
+  'wget',
+  'make',
+  'cmake',
+  'docker',
+  'kubectl',
+  'sed',
+  'awk',
+  'set-content',
+  'add-content',
+  'out-file',
+  'remove-item',
+  'move-item',
+  'copy-item',
+  'new-item',
+  'invoke-webrequest',
+  'iwr',
+])
+
+function stripQuotedText(input: string): string {
+  return input
+    .replaceAll(/\\["'\\]/g, ' ')
+    .replaceAll(/"[^"]*"/g, ' ')
+    .replaceAll(/'[^']*'/g, ' ')
+}
+
+function isPlainShellReadOrListCommand(args: unknown): boolean {
+  if (typeof args !== 'object' || args === null || Array.isArray(args)) return false
+  const record = args as Record<string, unknown>
+  const raw = typeof record['command'] === 'string'
+    ? record['command']
+    : typeof record['cmd'] === 'string'
+      ? record['cmd']
+      : ''
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return false
+  if (/[\r\n]/u.test(trimmed)) return false
+
+  const unquoted = stripQuotedText(trimmed)
+  const withoutStdMerge = unquoted.replaceAll(/(?:^|\s)[12]?&?>&[12](?=\s|$)/gu, ' ')
+  if (/[`<>]/u.test(withoutStdMerge) || withoutStdMerge.includes('$(')) return false
+
+  const segments = unquoted
+    .split(/&&|\|\||[;|]/u)
+    .map(segment => segment.trim())
+    .filter(segment => segment.length > 0)
+  if (segments.length === 0) return false
+
+  let firstCmd: string | undefined
+  for (const segment of segments) {
+    const match = /^([A-Za-z0-9_.-]+)/u.exec(segment)
+    if (match === null) return false
+    const cmd = (match[1] ?? '').toLowerCase()
+    if (EXCLUDED_SHELL_COMMANDS.has(cmd)) return false
+    if (firstCmd === undefined) {
+      firstCmd = cmd
+    }
+  }
+  return firstCmd !== undefined && PLAIN_READ_SHELL_COMMANDS.has(firstCmd)
 }
 
 function readOptionalTokenMeter(ctx: Context): TokenMeterLike | undefined {
@@ -326,9 +548,118 @@ interface AgentState {
   lastVerifyFailed: string | undefined
   /** Whether the turn-stopping pre-completion verification nudge already fired in this turn. */
   preCompletionSteered: boolean
+  /** Consecutive invalid-tool or schema-argument error streak within the current turn. */
+  consecutiveSchemaOrUnknownErrors: number
+  /** Whether the at-most-once-per-turn shell-vs-dedicated-`read` nudge has fired this turn. */
+  shellReadNudgedThisTurn: boolean
+  /** Total failed tool calls (including downstream blocks) observed in the current turn. */
+  turnErrorCount: number
+  /** Whether a non-blocked successful call occurred after `turnErrorCount >= 2` in the current turn. */
+  turnRecoveredAfterError: boolean
+  /** Whether the turn-stopping recovery self-critique steer has already fired this turn. */
+  selfCritiqueSteered: boolean
   /** Highest context pressure tier (`0 | 1 | 2`) emitted for the current compaction generation. */
   meterGen: number
   meterTier: 0 | 1 | 2
+  /** Last compaction `replaceGeneration` observed by tail `<task_anchor>` recitation. */
+  anchorGen: number
+  /** Last turn step number where a tail `<task_anchor>` was emitted (0 if none yet in this turn). */
+  lastAnchoredStep: number
+}
+
+function createEmptyAgentState(meterGen: number, meterTier: 0 | 1 | 2, anchorGen = meterGen): AgentState {
+  return {
+    lastKey: '',
+    repeatCount: 0,
+    recentCalls: [],
+    oscillationRun: 0,
+    errorTool: undefined,
+    errorCount: 0,
+    anyErrorStreak: 0,
+    recentErrorTools: [],
+    fileEditCounts: new Map(),
+    mutatedPathsSinceCheck: new Map(),
+    lastVerifyFailed: undefined,
+    preCompletionSteered: false,
+    consecutiveSchemaOrUnknownErrors: 0,
+    shellReadNudgedThisTurn: false,
+    turnErrorCount: 0,
+    turnRecoveredAfterError: false,
+    selfCritiqueSteered: false,
+    meterGen,
+    meterTier,
+    anchorGen,
+    lastAnchoredStep: 0,
+  }
+}
+
+interface SessionProjectionStateReader {
+  stateOf?(session: Agent['session'], key: string): unknown
+}
+
+function readOptionalSessionProjection(ctx: Context, agent: Agent, key: string): unknown {
+  const readService = (holder: Context): unknown => {
+    const getter: unknown = Reflect.get(holder, 'get')
+    return typeof getter === 'function' ? Reflect.apply(getter, holder, ['sessionProjections']) : undefined
+  }
+  const candidate = readService(agent.ctx) ?? readService(ctx)
+  if (typeof candidate !== 'object' || candidate === null) return undefined
+  const reader = candidate as SessionProjectionStateReader
+  return typeof reader.stateOf === 'function' ? reader.stateOf(agent.session, key) : undefined
+}
+
+function clipAnchorText(raw: string, maxChars: number): string {
+  const collapsed = raw.replace(/\s+/gu, ' ').trim()
+  return collapsed.length <= maxChars ? collapsed : `${collapsed.slice(0, maxChars - 1)}…`
+}
+
+function buildTailTaskAnchorText(ctx: Context, agent: Agent, state: AgentState | undefined): string | undefined {
+  const lines: string[] = []
+  const rawGoal = readOptionalSessionProjection(ctx, agent, 'goal')
+  if (typeof rawGoal === 'object' && rawGoal !== null) {
+    const current: unknown = Reflect.get(rawGoal, 'current')
+    if (typeof current === 'object' && current !== null) {
+      const goalObj: unknown = Reflect.get(current, 'goal')
+      const target = typeof goalObj === 'object' && goalObj !== null ? goalObj : current
+      const phase: unknown = Reflect.get(target, 'phase')
+      const objective: unknown = Reflect.get(target, 'objective')
+      if (typeof phase === 'string' && phase !== 'complete' && typeof objective === 'string' && objective.trim().length > 0) {
+        lines.push(`Goal (${phase}): ${clipAnchorText(objective, 130)}`)
+      }
+    }
+  }
+
+  const rawTodos = readOptionalSessionProjection(ctx, agent, 'todos')
+  if (Array.isArray(rawTodos) && rawTodos.length > 0) {
+    let completed = 0
+    const openItems: string[] = []
+    for (const item of rawTodos) {
+      if (typeof item !== 'object' || item === null) continue
+      const status: unknown = Reflect.get(item, 'status')
+      const content: unknown = Reflect.get(item, 'content')
+      if (status === 'completed') {
+        completed += 1
+      } else if ((status === 'in_progress' || status === 'pending') && typeof content === 'string' && content.trim().length > 0) {
+        if (openItems.length < 3) {
+          openItems.push(`[${status}] ${clipAnchorText(content, 64)}`)
+        }
+      }
+    }
+    if (openItems.length > 0) {
+      lines.push(`Todos (${completed}/${rawTodos.length} done): ${openItems.join('; ')}`)
+    }
+  }
+
+  if (state !== undefined && state.mutatedPathsSinceCheck.size > 0) {
+    const paths = [...state.mutatedPathsSinceCheck.values()].slice(0, 4).join(', ')
+    const failSuffix = state.lastVerifyFailed !== undefined ? ` (last check failed: ${state.lastVerifyFailed})` : ''
+    lines.push(`Unverified edits: ${paths}${failSuffix}`)
+  } else if (state?.lastVerifyFailed !== undefined) {
+    lines.push(`Last verification failed: ${state.lastVerifyFailed}`)
+  }
+
+  if (lines.length === 0) return undefined
+  return `<task_anchor>\n${lines.join('\n')}\nStay focused on the next incomplete step and verify with real output before concluding.\n</task_anchor>`
 }
 
 /**
@@ -348,7 +679,13 @@ export function apply(ctx: Context, config: Config): void {
   const fileEditThresholds = validateOptionalThresholds(config.fileEditThresholds ?? [4, 7], 'fileEditThresholds')
   const fileEditThresholdSet = new Set(fileEditThresholds)
   const preCompletionVerify = config.preCompletionVerify === true
+  const selfCritiqueOnRecovery = config.selfCritiqueOnRecovery === true
   const contextPressureMeter = config.contextPressureMeter === true
+  const tailTaskAnchor = config.tailTaskAnchor === true
+  const tailAnchorStepInterval = config.tailAnchorStepInterval ?? 6
+  if (!Number.isInteger(tailAnchorStepInterval) || tailAnchorStepInterval < 2) {
+    throw new Error(`repeat-tool-reminder: invalid tailAnchorStepInterval ${tailAnchorStepInterval} — must be an integer >= 2`)
+  }
   const includePatterns = (config.include as string[]).map(wildcardToRegExp)
   const excludePatterns = (config.exclude as string[]).map(wildcardToRegExp)
   const argumentsPreviewChars = config.argumentsPreviewChars as number
@@ -401,17 +738,26 @@ export function apply(ctx: Context, config: Config): void {
       oscillationRun = prev !== undefined && prev.oscillationRun >= 3 ? prev.oscillationRun + 1 : 3
     }
 
-    // 3. Update same-tool & cross-tool consecutive error counts.
+    // 3. Update same-tool, cross-tool, and invalid-call consecutive error counts.
     let errorTool: string | undefined
     let errorCount = 0
     let anyErrorStreak = 0
     const recentErrorTools = prev ? [...prev.recentErrorTools] : []
+    const errorCode = result.error?.info?.code ?? ''
+    let consecutiveSchemaOrUnknownErrors = prev?.consecutiveSchemaOrUnknownErrors ?? 0
+    let turnErrorCount = prev?.turnErrorCount ?? 0
+    let turnRecoveredAfterError = prev?.turnRecoveredAfterError ?? false
     if (result.isError) {
       errorTool = exec.name
       errorCount = prev !== undefined && prev.errorTool === exec.name ? prev.errorCount + 1 : 1
       anyErrorStreak = (prev?.anyErrorStreak ?? 0) + 1
       recentErrorTools.push(exec.name)
       if (recentErrorTools.length > 5) recentErrorTools.shift()
+      consecutiveSchemaOrUnknownErrors = INVALID_CALL_CODES.has(errorCode)
+        ? consecutiveSchemaOrUnknownErrors + 1
+        : 0
+      turnErrorCount += 1
+      turnRecoveredAfterError = false
     } else {
       recentErrorTools.length = 0
     }
@@ -458,8 +804,15 @@ export function apply(ctx: Context, config: Config): void {
       mutatedPathsSinceCheck,
       lastVerifyFailed,
       preCompletionSteered: prev?.preCompletionSteered ?? false,
+      consecutiveSchemaOrUnknownErrors,
+      shellReadNudgedThisTurn: prev?.shellReadNudgedThisTurn ?? false,
+      turnErrorCount,
+      turnRecoveredAfterError,
+      selfCritiqueSteered: prev?.selfCritiqueSteered ?? false,
       meterGen: prev?.meterGen ?? exec.agent.session.surface.replaceGeneration,
       meterTier: prev?.meterTier ?? 0,
+      anchorGen: prev?.anchorGen ?? exec.agent.session.surface.replaceGeneration,
+      lastAnchoredStep: prev?.lastAnchoredStep ?? 0,
     })
 
     // Priority 1: existing exact consecutive-repeat reminder (never stacked with other reminders).
@@ -507,23 +860,75 @@ export function apply(ctx: Context, config: Config): void {
       })
     }
 
+    // Priority 6: repeated invalid-call streak (`=== 2` for unknown tool or schema/arg error).
+    if (result.isError && consecutiveSchemaOrUnknownErrors === 2) {
+      const visibility: ToolSearchVisibility = {
+        hasToolsSearch: isToolVisible(ctx, exec.agent, 'avenlo_tools_search'),
+        isPtcMode: isToolVisible(ctx, exec.agent, 'run_code'),
+      }
+      return createUserMessage({
+        content: [{ type: 'text', text: invalidCallStreakReminder(exec.name, errorCode, visibility) }],
+        source: { ...REMINDER_SOURCE, form: 'notice', summary: `${exec.name} invalid × 2` },
+      })
+    }
+
     return undefined
   }
 
   // Observe-and-enrich, never veto: count first (state advances regardless of
   // the downstream outcome), DELEGATE so a later listener can still block or
-  // replace, then fold the reminder onto whatever came back — additionalContexts
-  // rides both decision variants, so a blocked call still gets the nudge.
+  // replace, update post-downstream recovery/shell-read state, then fold any
+  // reminders onto whatever came back — additionalContexts rides both decision
+  // variants, while block decisions suppress recovery confirmation and shell nudges.
   ctx.on('tools/post-execute', async (exec, result, next): Promise<PostToolDecision> => {
     const reminder = observe(exec, result)
     const downstream = await next()
-    if (!reminder) return downstream
+    let shellNotice: UserMessage | undefined
+    if (exec.agent !== undefined && tracked(exec.name)) {
+      const state = states.get(exec.agent)
+      if (state !== undefined) {
+        if (downstream.kind === 'block') {
+          if (!result.isError) {
+            state.turnErrorCount += 1
+            state.consecutiveSchemaOrUnknownErrors = 0
+          }
+          state.turnRecoveredAfterError = false
+        } else if (!result.isError) {
+          state.consecutiveSchemaOrUnknownErrors = 0
+          if (state.turnErrorCount >= 2) {
+            state.turnRecoveredAfterError = true
+          }
+          if (
+            !state.shellReadNudgedThisTurn
+            && (exec.name === 'pwsh' || exec.name === 'bash')
+            && isDedicatedReadVisible(ctx, exec.agent)
+            && isPlainShellReadOrListCommand(exec.arguments)
+          ) {
+            state.shellReadNudgedThisTurn = true
+            shellNotice = createUserMessage({
+              content: [{ type: 'text', text: SHELL_READ_NUDGE_MESSAGE }],
+              source: { ...REMINDER_SOURCE, form: 'notice', summary: 'prefer-dedicated-read-tool' },
+            })
+          }
+        }
+      }
+    }
+    if (reminder === undefined && shellNotice === undefined) return downstream
     if (downstream.kind === 'block') {
-      return { kind: 'block', feedback: downstream.feedback, additionalContexts: prependContext(reminder, downstream.additionalContexts) }
+      return reminder !== undefined
+        ? { kind: 'block', feedback: downstream.feedback, additionalContexts: prependContext(reminder, downstream.additionalContexts) }
+        : downstream
+    }
+    let additionalContexts: UserMessage[] = [...downstream.additionalContexts ?? []]
+    if (reminder !== undefined) {
+      additionalContexts = prependContext(reminder, additionalContexts)
+    }
+    if (shellNotice !== undefined) {
+      additionalContexts.push(shellNotice)
     }
     return {
       ...downstream,
-      additionalContexts: prependContext(reminder, downstream.additionalContexts),
+      additionalContexts,
     }
   })
 
@@ -534,38 +939,42 @@ export function apply(ctx: Context, config: Config): void {
   ctx.on('agent/pre-step', async ({ agent, messages, step, signal }, next): Promise<PreStepDecision> => {
     const isFreshUserInput = messages.some(message => message.source.kind === 'user')
     const prevMeter = states.get(agent)
+    const preNextGen = agent.session.surface.replaceGeneration
     if (isFreshUserInput) {
-      if (prevMeter !== undefined && contextPressureMeter) {
-        states.set(agent, {
-          lastKey: '',
-          repeatCount: 0,
-          recentCalls: [],
-          oscillationRun: 0,
-          errorTool: undefined,
-          errorCount: 0,
-          anyErrorStreak: 0,
-          recentErrorTools: [],
-          fileEditCounts: new Map(),
-          mutatedPathsSinceCheck: new Map(),
-          lastVerifyFailed: undefined,
-          preCompletionSteered: false,
-          meterGen: prevMeter.meterGen,
-          meterTier: prevMeter.meterTier,
-        })
+      if (step > 1 && prevMeter !== undefined) {
+        // Mid-run steer (`step > 1`): reset only repeat, oscillation, and consecutive-error
+        // streak counters while preserving per-turn edit/verify tracking and meter/anchor state.
+        prevMeter.lastKey = ''
+        prevMeter.repeatCount = 0
+        prevMeter.recentCalls.length = 0
+        prevMeter.oscillationRun = 0
+        prevMeter.errorTool = undefined
+        prevMeter.errorCount = 0
+        prevMeter.anyErrorStreak = 0
+        prevMeter.recentErrorTools.length = 0
+        prevMeter.consecutiveSchemaOrUnknownErrors = 0
+      } else if (prevMeter !== undefined && (contextPressureMeter || tailTaskAnchor)) {
+        states.set(agent, createEmptyAgentState(prevMeter.meterGen, prevMeter.meterTier, prevMeter.anchorGen))
       } else {
         states.delete(agent)
       }
     } else if (step === 1 && prevMeter !== undefined) {
       // Non-user turn starters (pet/voice/goal/schedule) begin a fresh turn: reset per-turn
-      // edit-thrashing and pre-completion verification state without disturbing cross-turn repeat history.
+      // edit-thrashing, recovery, and pre-completion state without disturbing cross-turn repeat history.
       prevMeter.fileEditCounts.clear()
       prevMeter.mutatedPathsSinceCheck.clear()
       prevMeter.lastVerifyFailed = undefined
       prevMeter.preCompletionSteered = false
+      prevMeter.consecutiveSchemaOrUnknownErrors = 0
+      prevMeter.shellReadNudgedThisTurn = false
+      prevMeter.turnErrorCount = 0
+      prevMeter.turnRecoveredAfterError = false
+      prevMeter.selfCritiqueSteered = false
+      prevMeter.lastAnchoredStep = 0
     }
     const decision = await next()
     if (
-      !contextPressureMeter
+      (!contextPressureMeter && !tailTaskAnchor)
       || decision.kind !== 'enter'
       || signal.aborted
       || (decision.messages.length === 0 && (step === 1 || messages.length > 0))
@@ -573,84 +982,114 @@ export function apply(ctx: Context, config: Config): void {
       return decision
     }
 
-    const meter = readOptionalTokenMeter(agent.ctx) ?? readOptionalTokenMeter(ctx)
-    const contextWindow = agent.session.requestContext()?.contextWindow
-    if (meter === undefined || contextWindow === undefined || !Number.isFinite(contextWindow) || contextWindow <= 0) {
-      return decision
-    }
-    const usedTokens = meter.measure(agent.session).totalTokens
-    const compactionBudget = readOptionalCompactionBudget(ctx, agent)
-    const effectiveBudget = compactionBudget !== undefined
-      ? Math.min(compactionBudget, contextWindow)
-      : contextWindow
-    const ratio = usedTokens / effectiveBudget
-    const tier: 0 | 1 | 2 = ratio >= 0.88 ? 2 : ratio >= 0.72 ? 1 : 0
-    if (tier === 0) return decision
-
+    const appendedNotices: UserMessage[] = []
     const currentGen = agent.session.surface.replaceGeneration
-    const cur = states.get(agent)
-    const prevTier = cur !== undefined && cur.meterGen === currentGen ? cur.meterTier : 0
-    if (tier <= prevTier) return decision
 
-    if (cur !== undefined) {
-      cur.meterGen = currentGen
-      cur.meterTier = tier
-    } else {
-      states.set(agent, {
-        lastKey: '',
-        repeatCount: 0,
-        recentCalls: [],
-        oscillationRun: 0,
-        errorTool: undefined,
-        errorCount: 0,
-        anyErrorStreak: 0,
-        recentErrorTools: [],
-        fileEditCounts: new Map(),
-        mutatedPathsSinceCheck: new Map(),
-        lastVerifyFailed: undefined,
-        preCompletionSteered: false,
-        meterGen: currentGen,
-        meterTier: tier,
-      })
+    if (contextPressureMeter) {
+      const meter = readOptionalTokenMeter(agent.ctx) ?? readOptionalTokenMeter(ctx)
+      const contextWindow = agent.session.requestContext()?.contextWindow
+      if (meter !== undefined && contextWindow !== undefined && Number.isFinite(contextWindow) && contextWindow > 0) {
+        const usedTokens = meter.measure(agent.session).totalTokens
+        const compactionBudget = readOptionalCompactionBudget(ctx, agent)
+        const effectiveBudget = compactionBudget !== undefined
+          ? Math.min(compactionBudget, contextWindow)
+          : contextWindow
+        const ratio = usedTokens / effectiveBudget
+        const tier: 0 | 1 | 2 = ratio >= 0.88 ? 2 : ratio >= 0.72 ? 1 : 0
+        if (tier > 0) {
+          const cur = states.get(agent)
+          const prevTier = cur !== undefined && cur.meterGen === currentGen ? cur.meterTier : 0
+          if (tier > prevTier) {
+            if (cur !== undefined) {
+              cur.meterGen = currentGen
+              cur.meterTier = tier
+            } else {
+              states.set(agent, createEmptyAgentState(currentGen, tier, preNextGen))
+            }
+            const pct = Math.min(99, Math.round(ratio * 100))
+            const usedK = Math.round(usedTokens / 1000)
+            const budgetK = Math.round(effectiveBudget / 1000)
+            const winK = Math.round(contextWindow / 1000)
+            const budgetLabel = effectiveBudget < contextWindow
+              ? `compaction budget used (~${usedK}k/${budgetK}k tokens; window ${winK}k)`
+              : `context window used (~${usedK}k/${winK}k tokens)`
+            const noticeText = tier === 2
+              ? `[Context Meter] ${pct}% of ${budgetLabel}. Wrap up the current step cleanly, run only targeted checks, and avoid large file dumps before compaction.`
+              : `[Context Meter] ${pct}% of ${budgetLabel}. Prefer scoped reads and batched checks to preserve context headroom.`
+            appendedNotices.push(createUserMessage({
+              content: [{ type: 'text', text: noticeText }],
+              source: { ...REMINDER_SOURCE, form: 'notice', summary: `context ${pct}%` },
+            }))
+          }
+        }
+      }
     }
 
-    const pct = Math.min(99, Math.round(ratio * 100))
-    const usedK = Math.round(usedTokens / 1000)
-    const budgetK = Math.round(effectiveBudget / 1000)
-    const winK = Math.round(contextWindow / 1000)
-    const budgetLabel = effectiveBudget < contextWindow
-      ? `compaction budget used (~${usedK}k/${budgetK}k tokens; window ${winK}k)`
-      : `context window used (~${usedK}k/${winK}k tokens)`
-    const noticeText = tier === 2
-      ? `[Context Meter] ${pct}% of ${budgetLabel}. Wrap up the current step cleanly, run only targeted checks, and avoid large file dumps before compaction.`
-      : `[Context Meter] ${pct}% of ${budgetLabel}. Prefer scoped reads and batched checks to preserve context headroom.`
-    const notice = createUserMessage({
-      content: [{ type: 'text', text: noticeText }],
-      source: { ...REMINDER_SOURCE, form: 'notice', summary: `context ${pct}%` },
-    })
+    if (tailTaskAnchor) {
+      let cur = states.get(agent)
+      if (cur === undefined) {
+        cur = createEmptyAgentState(preNextGen, 0, preNextGen)
+        states.set(agent, cur)
+      }
+      const postCompaction = currentGen > cur.anchorGen
+      const hitStepCadence = step >= tailAnchorStepInterval
+        && (cur.lastAnchoredStep === 0 || step - cur.lastAnchoredStep >= tailAnchorStepInterval)
+      if (postCompaction || hitStepCadence) {
+        const anchorText = buildTailTaskAnchorText(ctx, agent, cur)
+        cur.anchorGen = currentGen
+        if (anchorText !== undefined) {
+          cur.lastAnchoredStep = step
+          appendedNotices.push(createUserMessage({
+            content: [{ type: 'text', text: anchorText }],
+            source: { ...REMINDER_SOURCE, form: 'notice', summary: postCompaction ? 'post-compaction task anchor' : `task anchor step ${step}` },
+          }))
+        }
+      }
+    }
+
+    if (appendedNotices.length === 0) return decision
     return {
       ...decision,
-      messages: [...decision.messages, notice],
+      messages: [...decision.messages, ...appendedNotices],
     }
   })
 
-  // Optional Freehand-compliant Pre-Completion Verification Gate: fires AT MOST ONCE per turn,
-  // strictly when mutating file/graph edits occurred without a subsequent passing check.
-  if (preCompletionVerify) {
+  // Optional Freehand-compliant Pre-Completion Verification & Recovery Self-Critique Gates:
+  // each fires AT MOST ONCE per turn, and self-critique is suppressed whenever pre-completion already steered.
+  if (preCompletionVerify || selfCritiqueOnRecovery) {
     ctx.on('agent/turn-stopping', ({ agent, signal }) => {
       if (signal.aborted) return
       const state = states.get(agent)
-      if (state === undefined || state.preCompletionSteered) return
-      if (state.mutatedPathsSinceCheck.size === 0 && state.lastVerifyFailed === undefined) return
-      state.preCompletionSteered = true
-      const paths = [...state.mutatedPathsSinceCheck.values()].slice(0, 6).join(', ')
-      const text = state.lastVerifyFailed !== undefined
-        ? `Pre-completion verification: the latest check (${state.lastVerifyFailed}) failed after modifying ${paths || 'workspace files'}. Run a passing verification check or explicitly report the remaining failure before concluding.`
-        : `Pre-completion verification: you modified ${paths || 'workspace files'} in this turn without running a verification check (test, typecheck, build, or read-back) after the last edit. Run a targeted check or explicitly state what remains unverified before concluding.`
-      agent.steer(createUserMessage({
-        content: [{ type: 'text', text }],
-        source: { ...REMINDER_SOURCE, form: 'notice', summary: 'pre-completion verification' },
-      }))
+      if (state === undefined) return
+      if (
+        preCompletionVerify
+        && !state.preCompletionSteered
+        && (state.mutatedPathsSinceCheck.size > 0 || state.lastVerifyFailed !== undefined)
+      ) {
+        state.preCompletionSteered = true
+        const paths = [...state.mutatedPathsSinceCheck.values()].slice(0, 6).join(', ')
+        const text = state.lastVerifyFailed !== undefined
+          ? `Pre-completion verification: the latest check (${state.lastVerifyFailed}) failed after modifying ${paths || 'workspace files'}. Run a passing verification check or explicitly report the remaining failure before concluding.`
+          : `Pre-completion verification: you modified ${paths || 'workspace files'} in this turn without running a verification check (test, typecheck, build, or read-back) after the last edit. Run a targeted check or explicitly state what remains unverified before concluding.`
+        agent.steer(createUserMessage({
+          content: [{ type: 'text', text }],
+          source: { ...REMINDER_SOURCE, form: 'notice', summary: 'pre-completion verification' },
+        }))
+        return
+      }
+      if (
+        selfCritiqueOnRecovery
+        && !state.preCompletionSteered
+        && !state.selfCritiqueSteered
+        && state.turnErrorCount >= 2
+        && state.turnRecoveredAfterError
+      ) {
+        state.selfCritiqueSteered = true
+        agent.steer(createUserMessage({
+          content: [{ type: 'text', text: buildSelfCritiqueOnRecoveryMessage(ctx, agent) }],
+          source: { ...REMINDER_SOURCE, form: 'notice', summary: 'recovery-self-critique' },
+        }))
+      }
     })
   }
 }

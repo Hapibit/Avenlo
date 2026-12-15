@@ -3,44 +3,44 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/client/ui-plan/README.md
 /:
-  en: 1d5e0e4466f12e0f
-  zh: 14072627e89bc20b
+  en: 52db9ab89af336b2
+  zh: e0487b814e74681e
 /deepseek-ai-dsh-client-ui-plan:
   en: f46ee364440007a7
   zh: 9c22512041f3c3cb
 /deepseek-ai-dsh-client-ui-plan/summary:
-  en: 958c2c8bf80759a0
-  zh: 57ffbbfa1bcbdff4
+  en: 66bca96c2f186840
+  zh: 4848eedf791be4a1
 /deepseek-ai-dsh-client-ui-plan/table-of-contents:
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
 /deepseek-ai-dsh-client-ui-plan/use-this-package:
-  en: a601a3266523473b
-  zh: 9bac0234a7897b0e
+  en: 71437dc15ad4ec4a
+  zh: 3a73480256a02ed8
 /deepseek-ai-dsh-client-ui-plan/use-this-package/what-the-chip-shows:
-  en: 1622db30d5378225
-  zh: 819c9cdb59d010a8
+  en: af84d59748a97616
+  zh: 9dbf3c6469255231
 /deepseek-ai-dsh-client-ui-plan/use-this-package/reading-submitted-plans:
-  en: 1d2fecc23c658516
-  zh: 24a894dc2bbb1b78
+  en: 9ba42de67c3989aa
+  zh: 74ed0fe785b246e4
 /deepseek-ai-dsh-client-ui-plan/use-this-package/failures:
-  en: a13078ade4ef3b9d
-  zh: 2c8b3e8b62ad5652
+  en: c14b819fc8fc32f6
+  zh: f2c36fd8bad1cfc0
 /deepseek-ai-dsh-client-ui-plan/understand-the-implementation:
-  en: 31edfe487dfa0c08
-  zh: c687a5fa5391415a
+  en: 6db11525298a49ce
+  zh: e4c0f8a30bd24ce4
 /deepseek-ai-dsh-client-ui-plan/further-exploration:
   en: 59f62ef6269abf82
   zh: c8b4ee607be1e432
 /deepseek-ai-dsh-client-ui-plan/model-experience:
-  en: 7258ebe3500a48fa
-  zh: 033220a5061618bc
+  en: bb1f5240c26aa071
+  zh: 67e52362d1336928
 /deepseek-ai-dsh-client-ui-plan/model-experience/kv-cache-effect:
-  en: 0eeecf007103b9ba
-  zh: 4a105d4b5ec85547
+  en: 7fc2942fa9c4b87b
+  zh: 28eee5dad010cc0d
 /deepseek-ai-dsh-client-ui-plan/known-limitations-and-deferred-work:
-  en: f74784ddad90a7e1
-  zh: 638ce5a243e6b5cc
+  en: 143438869ab9a025
+  zh: 8e96429a24adbda8
 /deepseek-ai-dsh-client-ui-plan/known-limitations-and-deferred-work/dev-note:
   en: e67f633dc6fe7773
   zh: 3bb0c20c93f16f98

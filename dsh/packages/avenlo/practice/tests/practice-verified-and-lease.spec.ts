@@ -308,4 +308,63 @@ describe('practice verification events, slot listing, and turn lease revocation'
     expect(notified).toBe(1)
     expect(ctrl2.boundaryForSession(session2Id).mode).toBe('protected-core')
   })
+
+  it('prunes unrelated directories, short-circuits unchanged files via (mtimeMs, size), and detects same-length tamper or additions', async () => {
+    let behavior: 'pass' | 'same-size-tamper' | 'add-file' = 'pass'
+    let workspaceDirRef = ''
+    const h = await createVerificationHarness({
+      onBash: () => {
+        if (behavior === 'same-size-tamper') {
+          writeFileSync(join(workspaceDirRef, 'src', 'core', 'f00.ts'), 'export const v = 999;\n', 'utf8')
+        } else if (behavior === 'add-file') {
+          writeFileSync(join(workspaceDirRef, 'src', 'core', 'sneaky.ts'), 'export const bad = true\n', 'utf8')
+        }
+      },
+    })
+    workspaceDirRef = h.workspaceDir
+
+    mkdirSync(join(h.workspaceDir, 'src', 'core', 'nested'), { recursive: true })
+    mkdirSync(join(h.workspaceDir, 'docs', 'guides'), { recursive: true })
+    mkdirSync(join(h.workspaceDir, 'packages', 'other'), { recursive: true })
+    mkdirSync(join(h.workspaceDir, 'node_modules', 'dep'), { recursive: true })
+
+    for (let i = 0; i < 16; i += 1) {
+      const target = i === 0
+        ? join(h.workspaceDir, 'src', 'core', 'f00.ts')
+        : join(h.workspaceDir, 'src', 'core', i % 2 === 0 ? 'nested' : '', `f${String(i).padStart(2, '0')}.ts`)
+      writeFileSync(target, 'export const v = 100;\n', 'utf8')
+    }
+    for (let i = 0; i < 15; i += 1) {
+      writeFileSync(join(h.workspaceDir, 'docs', 'guides', `doc-${String(i)}.md`), `# Doc ${String(i)}\n`, 'utf8')
+      writeFileSync(join(h.workspaceDir, 'packages', 'other', `pkg-${String(i)}.ts`), `export const p = ${String(i)}\n`, 'utf8')
+      writeFileSync(join(h.workspaceDir, 'node_modules', 'dep', `nm-${String(i)}.js`), 'module.exports = 1\n', 'utf8')
+    }
+
+    const owner = h.ownerContext('protect')
+    await owner.avenloPracticeUi.protect(h.sessionId, ['src/core/**'], undefined, new AbortController().signal)
+
+    // Clean pass: post-test verification short-circuits all 16 unchanged files via (mtimeMs, size) and prunes unrelated dirs
+    const passRes = await h.executeTool('bash', { command: 'vitest run tests/core.spec.ts' })
+    expect(passRes.isError).toBe(false)
+    const cleanStats = practice.getLastPracticeSnapshotStats()
+    expect(cleanStats.mtimeCacheHits).toBe(16)
+    expect(cleanStats.hashedFiles).toBe(0)
+    expect(cleanStats.dirsVisited).toBeLessThanOrEqual(4)
+    expect(cleanStats.lstatCount).toBe(16)
+
+    // Same-byte-length tamper must still miss cache, recompute SHA-256, reject run, and restore original bytes
+    behavior = 'same-size-tamper'
+    const tamperedRes = await h.executeTool('bash', { command: 'vitest run tests/core.spec.ts' })
+    expect(tamperedRes.isError).toBe(true)
+    expect(textContent(tamperedRes)).toContain('篡改')
+    expect(readFileSync(join(h.workspaceDir, 'src', 'core', 'f00.ts'), 'utf8')).toBe('export const v = 100;\n')
+    const tamperStats = practice.getLastPracticeSnapshotStats()
+    expect(tamperStats.hashedFiles).toBeGreaterThanOrEqual(1)
+
+    // Newly created unauthorized file under src/core/ must still be detected and removed
+    behavior = 'add-file'
+    const addRes = await h.executeTool('bash', { command: 'vitest run tests/core.spec.ts' })
+    expect(addRes.isError).toBe(true)
+    expect(() => readFileSync(join(h.workspaceDir, 'src', 'core', 'sneaky.ts'), 'utf8')).toThrow()
+  }, 15_000)
 })

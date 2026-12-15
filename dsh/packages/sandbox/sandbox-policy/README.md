@@ -71,7 +71,7 @@ This section explains policy resolution, the per-session store, and the model-vi
 
 Temporary process restrictions apply to the initiating Session without changing its stored sandbox mode. Process owners register pending work, record verified full read-only enforcement, and release the activity after cleanup. A restriction may preserve named structured tools in PTC mode, intersected with any other matching restriction.
 
-`resolve({ session, mode })` returns one complete per-call policy: an approved explicit mode outranks the session's last `sandbox/mode` event, which outranks the deployment default. The session's immutable `cwd` supplies the workspace root; otherwise the configured fallback applies. Absolute execution-world spelling is preserved. Enforcing providers canonicalize the root on their own filesystem, so remote `symlink/..` paths are never resolved on the Harness host.
+`resolve({ session, mode })` returns one complete per-call policy: an approved explicit mode outranks the session's last `sandbox/mode` event, which outranks the deployment default, with matching `restrictProcesses` restrictions clamping the mode to `'read-only'` for raw process capabilities. `resolveFilePolicy({ session, mode })` resolves the same standing mode and workspace root without process-only clamping so structured file tools retain their ordinary file-sandbox policy. The session's immutable `cwd` supplies the workspace root; otherwise the configured fallback applies. Absolute execution-world spelling is preserved. Enforcing providers canonicalize the root on their own filesystem, so remote `symlink/..` paths are never resolved on the Harness host.
 
 ### The per-session store
 
@@ -99,7 +99,7 @@ Start with the subsystem reference for the shared vocabulary, then the seam cont
 
 - [Process sandbox subsystem](../../../docs/subsystems/sandbox.md) — modes, per-call policy, and enforcement semantics.
 - [Sandbox seam package](../sandbox/README.md) — the confinement contract every enforcing capability implements.
-- [historical Cross-family file sandbox decision](../../../.agents/notes/archived/feature/2026-07-14-cross-family-fs-sandbox.md) — why one shared policy home exists.
+- historical Cross-family file sandbox decision — why one shared policy home exists.
 
 -----
 
@@ -149,7 +149,7 @@ These limits define the policy surface this package provides. They are current p
 - **File-effect modes only** — `SandboxMode` governs file effects; network and process policy are outside its vocabulary, so no knob here restricts them.
 - **Temporary areas are deliberately summarized** — enforcing backends grant different platform temporary areas, which are selected after policy resolution and therefore cannot be enumerated truthfully in the current context.
 
-Policy-context replacements must be counter-tested on denied-then-escalatable tasks to verify that the model still attempts the initial tool call. The [historical five-of-twelve zero-tool-call measurement](../../../.agents/notes/archived/feature/2026-07-06-sandbox.md) records the failure this check prevents.
+Policy-context replacements must be counter-tested on denied-then-escalatable tasks to verify that the model still attempts the initial tool call. The historical five-of-twelve zero-tool-call measurement records the failure this check prevents.
 
 <a id="dev-note"></a>
 ### Dev Note

@@ -44,9 +44,9 @@ See the generated [configuration catalog](../../../docs/config-catalog.md) for t
 
 ### Editing, inspector, and persistence
 
-Open the workbench from the Session header utility button, the composer left-bar launcher, or the left-sidebar Graph panel. Double-click the canvas to add nodes, drag from ports to connect edges, drop files or paste URLs and notes as material cards (readable and editable in `GraphReader`), and collapse or expand region frames without losing member ownership.
+Open the workbench from the Session header utility button, the composer left-bar launcher, or the left-sidebar Graph panel. Double-click the canvas to add nodes, drag from ports to connect edges, drop files or paste URLs and notes as material cards (readable and editable in `GraphReader`), and collapse or expand region frames without losing member ownership. `GraphToolbar` provides the floating canvas header with graph switching, hierarchy breadcrumbs, subgraph creation/navigation, shape/template/layout/search/save/export/send/more menus (including **Save and bind to workspace** and **Save As**), rename modal, and conflict recovery bars, while `?` opens `GraphShortcutsModal` for the keyboard shortcuts cheatsheet.
 
-Selecting a non-frame node opens the node inspector (`label`, `description`, `certainty`, `sources`, and shape-specific fields such as `attributes`, `methods`, or sequence `participants` and `messages`). The inspector collapses and remembers separate preferences in `localStorage` for wide (`> 540 px`) and narrow (`<= 540 px`) workbenches.
+Selecting a non-frame node opens the node inspector (`label`, `description`, `certainty`, `sources`, and shape-specific fields such as `attributes`, `methods`, `SequenceEditor` for IME-safe sequence `participants` chips and solid/dashed `messages` cards with single-step undo coalescing, or interactive math plots rendered by `GraphMathView` with 2D SVG curves/distributions, numerical derivatives/integrals, and rotatable 3D surfaces). The inspector collapses and remembers separate preferences in `localStorage` for wide (`> 540 px`) and narrow (`<= 540 px`) workbenches.
 
 Edits debounce (`350 ms`) per Session into `localStorage` (`avenlo.graph.v1:<sessionId>` and `:meta`), preserving up to `50` in-memory undo/redo steps and up to `12` compact undo snapshots across page reloads (`Ctrl/Cmd+Z`, `Ctrl/Cmd+Shift+Z`, `Ctrl/Cmd+Y`). When a bound local file handle (`2000 ms` polling) or Host `watchWrites` reports a new `.graph.json` revision, node- and edge-level three-way merge auto-merges non-conflicting updates with one undo step or raises an inline banner to load the external version or keep local edits.
 
@@ -80,7 +80,12 @@ Both `GraphTab` and `GraphPanel` subscribe to one shared per-Session `GraphSessi
 |---|---|
 | [`src/index.ts`](src/index.ts) | Empty Host/Node entrypoint for the browser-only plugin |
 | [`src/client/index.ts`](src/client/index.ts) | Client plugin entry: mounts `avenloGraph` remote and registers slots and locale dictionaries |
-| [`src/client/GraphTab.tsx`](src/client/GraphTab.tsx) | React Flow canvas, toolbar, menus, collapsible inspector, keyboard shortcuts, and ask/send actions |
+| [`src/client/GraphTab.tsx`](src/client/GraphTab.tsx) | React Flow canvas, collapsible inspector, keyboard shortcuts, and ask/send orchestration |
+| [`src/client/GraphToolbar.tsx`](src/client/GraphToolbar.tsx) | Floating top canvas toolbar, hierarchy breadcrumbs, switcher/overflow menus, rename modal, and version recovery bars |
+| [`src/client/GraphTabOverlays.tsx`](src/client/GraphTabOverlays.tsx) | Floating overlays host composing `GraphSendMenuHost`, `GraphWorkspaceLeadOverlays`, search, menus, and canvas chrome |
+| [`src/client/GraphShortcutsModal.tsx`](src/client/GraphShortcutsModal.tsx) | Accessible `?`-toggled keyboard shortcuts cheatsheet modal |
+| [`src/client/GraphMathView.tsx`](src/client/GraphMathView.tsx) | Interactive math plot node view with 2D SVG functions/distributions, calculus overlays, and rotatable 3D surface canvas |
+| [`src/client/SequenceEditor.tsx`](src/client/SequenceEditor.tsx) | Structured inspector editor for sequence diagram participant chips and solid/dashed message cards |
 | [`src/client/GraphPanel.tsx`](src/client/GraphPanel.tsx) | Main-column wrapper following the active Session |
 | [`src/client/GraphSelectionChip.tsx`](src/client/GraphSelectionChip.tsx) | Composer left-bar indicator displaying synced selection counts with one-click clear |
 | [`src/client/session-store.ts`](src/client/session-store.ts) | Shared per-Session external store, debounced `localStorage` persistence, undo/redo, and Host sync |
@@ -157,5 +162,3 @@ These limits define current boundaries of the client graph workbench.
 None.
 
 </details>
-
-The More menu offers **Save and bind to workspace** with an editable relative `.graph.json` path. If that path already contains an unbound file, the workbench asks for a different filename or an explicit open of the existing file. **Save As** to a browser file handle makes that local copy the active save target.

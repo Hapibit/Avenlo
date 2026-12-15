@@ -338,9 +338,11 @@ describe('Multi-layer hierarchical graph schema, remote RPCs, and atomic child w
     const remote = fixture.ownerRemote(signal)
 
     try {
+      const readTool = fixture.tools.find(tool => tool.name === 'avenlo_graph_read')
+      const readMaterialTool = fixture.tools.find(tool => tool.name === 'avenlo_graph_read_material')
       const writeTool = fixture.tools.find(tool => tool.name === 'avenlo_graph_write')
       const patchTool = fixture.tools.find(tool => tool.name === 'avenlo_graph_patch')
-      if (writeTool === undefined || patchTool === undefined) {
+      if (readTool === undefined || readMaterialTool === undefined || writeTool === undefined || patchTool === undefined) {
         throw new Error('Missing expected graph tools')
       }
 
@@ -446,6 +448,63 @@ describe('Multi-layer hierarchical graph schema, remote RPCs, and atomic child w
         ops: [{ op: 'update_node', id: 'cli', patch: { description: 'REST 客户端' } }],
       })
 
+      // Newly created linked child subgraph is tracked in the active edit ticket
+      // for same-turn read, material read, patch, write, and grandchild creation!
+      const childRead = await readTool.execute({ path: childPath }) as { result: string; hash: string }
+      expect(childRead.hash).toBe(hashBytes(Buffer.from(committedChildText, 'utf8')))
+
+      const childMaterial = await readMaterialTool.execute({ path: childPath, node_id: 'grpc' }) as { result: string }
+      expect(JSON.parse(childMaterial.result)).toMatchObject({ graphPath: childPath, nodeId: 'grpc', label: 'gRPC API' })
+
+      const patchedChild = await patchTool.execute({
+        path: childPath,
+        expected_hash: childRead.hash,
+        ops: [{ op: 'update_node', id: 'grpc', patch: { description: '同轮增量更新' } }],
+      }) as { result: string; hash: string }
+      expect(patchedChild.hash).not.toBe(childRead.hash)
+
+      // Full rewrite of the linked child via avenlo_graph_write also works with the updated hash
+      const rewrittenChildDoc = {
+        ...JSON.parse(committedChildText) as Record<string, unknown>,
+        name: 'Containerd 内部架构 v2',
+      }
+      await writeTool.execute({
+        path: childPath,
+        expected_hash: patchedChild.hash,
+        json: JSON.stringify(rewrittenChildDoc),
+      })
+      const childAfterWrite = await readTool.execute({ path: childPath }) as { result: string; hash: string }
+      expect(JSON.parse(childAfterWrite.result)).toMatchObject({ name: 'Containerd 内部架构 v2' })
+      expect(childAfterWrite.hash).not.toBe(patchedChild.hash)
+
+      // Stale hash on the linked child is rejected while the updated hash succeeds
+      await expect(patchTool.execute({
+        path: childPath,
+        expected_hash: childRead.hash,
+        ops: [{ op: 'update_node', id: 'grpc', patch: { description: 'stale' } }],
+      })).rejects.toThrow(/版本/)
+
+      const grandchildPath = '.avenlo/graphs/docker-containerd-grpc.graph.json'
+      await writeTool.execute({
+        path: grandchildPath,
+        parent_path: childPath,
+        parent_node_id: 'grpc',
+        open_in_canvas: false,
+        json: JSON.stringify({
+          format: 'avenlo-graph',
+          version: 1,
+          name: 'gRPC 传输细节',
+          nodes: [{ id: 'mux', label: 'HTTP/2 多路复用' }],
+          edges: [],
+        }),
+      })
+      const grandchildRead = await readTool.execute({ path: grandchildPath }) as { result: string; hash: string }
+      expect(JSON.parse(grandchildRead.result)).toMatchObject({ parentGraph: childPath, parentNodeId: 'grpc' })
+
+      // Unrelated graphs remain strictly blocked even after linked children are tracked
+      await expect(readTool.execute({ path: '.avenlo/graphs/unrelated.graph.json' })).rejects.toThrow(/原图/)
+      await expect(readMaterialTool.execute({ path: '.avenlo/graphs/unrelated.graph.json', node_id: 'n1' })).rejects.toThrow(/原图/)
+
       const frame1 = await writeIter.next()
       const frame2 = await writeIter.next()
       const observedEvents = [frame1.value, frame2.value]
@@ -459,25 +518,102 @@ describe('Multi-layer hierarchical graph schema, remote RPCs, and atomic child w
     }
   })
 
-  it('keeps editable-graphs system prompt strictly < 280 chars while guiding multi-layer subgraphs', async () => {
-    const ctx = new Context()
-    await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: false })
-    ctx.provide('pluginState', new FakePluginState())
-    await ctx.plugin(avenloGraph)
+  it('guides multi-layer subgraphs via tool descriptions without mutating systemPrompt sections', async () => {
+    const fixture = createHostFixture(cwd, 'hierarchy-prompt-root' as SessionId)
+    await fixture.ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: false })
+    await fixture.ctx.plugin(avenloGraph)
     try {
-      const provide = ctx.systemPrompt.tools(() => ({
-        schemas: [{ name: 'avenlo_graph_write', description: '', parameters: {} }],
+      const beforeRendered = renderPrompt(await fixture.ctx.systemPrompt.assemble({ agent: fixture.agent }))
+      const provide = fixture.ctx.systemPrompt.tools(() => ({
+        schemas: fixture.tools.map(tool => ({ name: tool.name, description: tool.description, parameters: {} })),
       }))
-      const assembled = await ctx.systemPrompt.assemble({})
-      const section = assembled.sections.find(item => item.name === 'avenlo:editable-graphs')
-      expect(section).toBeDefined()
-      expect((section?.text ?? '').length).toBeLessThan(280)
-      const prompt = renderPrompt(assembled)
-      expect(prompt).toContain('parent_path')
-      expect(prompt).toContain('parent_node_id')
+      const assembled = await fixture.ctx.systemPrompt.assemble({ agent: fixture.agent })
+      expect(assembled.sections.some(item => item.name === 'avenlo:editable-graphs')).toBe(false)
+      expect(renderPrompt(assembled)).toBe(beforeRendered)
+      const writeSchema = assembled.tools.find(tool => tool.name === 'avenlo_graph_write')
+      expect(writeSchema?.description).toContain('parent_path')
+      expect(writeSchema?.description).toContain('parent_node_id')
+      expect(writeSchema?.description).toContain('open_in_canvas')
       provide()
     } finally {
-      await ctx.fiber.dispose()
+      await fixture.ctx.fiber.dispose()
+    }
+  })
+
+  it('caches listGraphSummaries and readGraph by (path, mtimeMs, size) and invalidates when modified on disk', async () => {
+    const rootId = 'graph-cache-root' as SessionId
+    const fixture = createHostFixture(cwd, rootId)
+    await fixture.ctx.plugin(avenloGraph)
+    const signal = new AbortController().signal
+    const remote = fixture.ownerRemote(signal)
+
+    try {
+      await mkdir(join(cwd, '.avenlo', 'graphs'), { recursive: true })
+      for (let i = 0; i < 24; i += 1) {
+        await writeFile(
+          join(cwd, `.avenlo/graphs/g-${String(i).padStart(2, '0')}.graph.json`),
+          `${JSON.stringify({
+            format: 'avenlo-graph',
+            version: 1,
+            name: `图-${String(i)}`,
+            graphType: 'architecture',
+            nodes: [{ id: 'a', label: 'Node A', x: 0, y: 0 }],
+            edges: [],
+          })}\n`,
+          'utf8',
+        )
+      }
+
+      const firstSummaries = await remote.listGraphSummaries(rootId, signal)
+      expect(firstSummaries).toHaveLength(24)
+      const afterFirstList = remote.getReadCacheStats()
+      expect(afterFirstList.summaryMisses).toBe(24)
+      expect(afterFirstList.summaryHits).toBe(0)
+
+      const secondSummaries = await remote.listGraphSummaries(rootId, signal)
+      expect(secondSummaries).toHaveLength(24)
+      const afterSecondList = remote.getReadCacheStats()
+      expect(afterSecondList.summaryHits).toBe(24)
+      expect(afterSecondList.summaryMisses).toBe(24)
+
+      // Modify 1 graph on disk -> only that entry misses while the remaining 23 hit cache
+      const modifiedRel = '.avenlo/graphs/g-00.graph.json'
+      await writeFile(
+        join(cwd, modifiedRel),
+        `${JSON.stringify({
+          format: 'avenlo-graph',
+          version: 1,
+          name: '图-0-已更新',
+          graphType: 'architecture',
+          nodes: [
+            { id: 'a', label: 'Node A', x: 0, y: 0 },
+            { id: 'b', label: 'Node B', x: 420, y: 0 },
+          ],
+          edges: [{ id: 'e1', source: 'a', target: 'b' }],
+        })}\n`,
+        'utf8',
+      )
+
+      const thirdSummaries = await remote.listGraphSummaries(rootId, signal)
+      expect(thirdSummaries.find(item => item.filePath === modifiedRel)).toMatchObject({
+        name: '图-0-已更新',
+        nodeCount: 2,
+        edgeCount: 1,
+      })
+      const afterThirdList = remote.getReadCacheStats()
+      expect(afterThirdList.summaryHits).toBe(47)
+      expect(afterThirdList.summaryMisses).toBe(25)
+
+      // readGraph also hits (path, mtimeMs, size) cache on unchanged reads
+      const firstRead = await remote.readGraph(rootId, modifiedRel, signal)
+      const secondRead = await remote.readGraph(rootId, modifiedRel, signal)
+      expect(secondRead.sha256).toBe(firstRead.sha256)
+      expect(secondRead.text).toBe(firstRead.text)
+      const afterReads = remote.getReadCacheStats()
+      expect(afterReads.readMisses).toBe(1)
+      expect(afterReads.readHits).toBe(1)
+    } finally {
+      await fixture.ctx.fiber.dispose()
     }
   })
 })

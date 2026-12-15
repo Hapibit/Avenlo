@@ -10,13 +10,13 @@ import type { NS } from './locales.ts'
 import css from './MemoryEntry.module.css'
 import settings from './CompanionSettings.module.css'
 import { HomeCard } from './HomeCard.tsx'
-import { physicalVitalTone, vitalReservePercent, type MeterTone } from './lifestyle-helpers.ts'
+import { energyTone, physicalVitalTone, vitalReservePercent, type MeterTone } from './lifestyle-helpers.ts'
 
 type Translate = PropsLocale<typeof NS>['t']
 
 function StateBar({ label, value, metric, tone }: { label: string; value: number; metric: string; tone?: MeterTone }): React.JSX.Element {
   const percent = Math.round(Math.max(0, Math.min(100, value * 100)))
-  return <div className={css.stateRow} data-metric={metric} data-tone={tone}>
+  return <div className={css.stateRow} data-metric={metric} data-tone={metric === 'energy' ? energyTone(percent) : tone}>
     <span>{label}</span>
     <span className={css.stateTrack}>
       <meter

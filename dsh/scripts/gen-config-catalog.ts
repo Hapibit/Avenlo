@@ -922,7 +922,7 @@ const TEXT: Record<Locale, {
     ],
     seam: [
       '## Seam packages (not directly loadable)',
-      'Abstract service classes — a deployment loads a concrete implementation package instead ([capability seams](../.agents/notes/implemented/architecture/2026-06-13-capability-seams.md)).',
+      'Abstract service classes — a deployment loads a concrete implementation package instead.',
     ],
     library: [
       '## Library packages (no plugin entry)',
@@ -947,7 +947,7 @@ const TEXT: Record<Locale, {
     ],
     seam: [
       '## Seam 包（不可直接加载）',
-      '抽象服务类——部署时应改为加载具体的实现包（参见[能力 seam](../.agents/notes/implemented/architecture/2026-06-13-capability-seams.md)）。',
+      '抽象服务类——部署时应改为加载具体的实现包。',
     ],
     library: [
       '## 库包（无插件入口）',

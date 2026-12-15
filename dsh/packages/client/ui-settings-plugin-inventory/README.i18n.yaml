@@ -3,41 +3,41 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/client/ui-settings-plugin-inventory/README.md
 /:
-  en: 9121298d88fe8ea6
-  zh: 5da705491f951d0e
+  en: 32a8abb21f21ba58
+  zh: f4a4474f10dcff7f
 /deepseek-ai-dsh-client-ui-settings-plugin-inventory:
   en: 463eecf002ec0f54
   zh: b8dc6003ddccd14a
 /deepseek-ai-dsh-client-ui-settings-plugin-inventory/summary:
-  en: f52353cf99816eb8
-  zh: e172c1751289882f
+  en: ee00d0db66db184d
+  zh: 5692e516f90c5337
 /deepseek-ai-dsh-client-ui-settings-plugin-inventory/table-of-contents:
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
 /deepseek-ai-dsh-client-ui-settings-plugin-inventory/use-this-package:
-  en: 67637808e7940157
-  zh: d4d0716ea4d33e4a
+  en: 388404444bd3369d
+  zh: f50cf220e021fcf3
 /deepseek-ai-dsh-client-ui-settings-plugin-inventory/use-this-package/reading-a-card:
-  en: bb000df9983be741
-  zh: d54ee50bafd136fb
+  en: 3160eb8d436378c4
+  zh: 7d3b9fd363f2fbe2
 /deepseek-ai-dsh-client-ui-settings-plugin-inventory/use-this-package/the-preset-switcher:
   en: 84e5938329199a22
   zh: 6f5cfaac56433e8b
 /deepseek-ai-dsh-client-ui-settings-plugin-inventory/use-this-package/retrying-a-failed-read:
-  en: 673c7574e14078be
-  zh: b093e897f0341973
+  en: b197c18cfbbb0610
+  zh: 69d344d010920879
 /deepseek-ai-dsh-client-ui-settings-plugin-inventory/understand-the-implementation:
   en: cab883d26642c932
   zh: 54e7321bd781b400
 /deepseek-ai-dsh-client-ui-settings-plugin-inventory/understand-the-implementation/registration:
-  en: e4792880c5916ce0
-  zh: 4c8171a446dd153f
+  en: 721814eb27887fff
+  zh: 030e09fd2580b14f
 /deepseek-ai-dsh-client-ui-settings-plugin-inventory/understand-the-implementation/rendering:
   en: 779146e3d3732803
   zh: 0dfafa328dfeda75
 /deepseek-ai-dsh-client-ui-settings-plugin-inventory/further-exploration:
-  en: ae3819f0c5da95bd
-  zh: 40972ab96d5c95e2
+  en: 3d0dbd9a3bc9ae3c
+  zh: 67555a7cfe27a8f2
 /deepseek-ai-dsh-client-ui-settings-plugin-inventory/model-experience:
   en: 69fb187ac2361233
   zh: d4d3ec4ed3e3d98d

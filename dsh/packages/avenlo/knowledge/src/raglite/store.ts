@@ -13,7 +13,7 @@ import { RERANK_TIMEOUT_MS, type KnowledgeRerankProvider } from '../rerank.ts'
 import { DEFAULT_MAX_FILE_BYTES } from '../store.ts'
 import type { KnowledgeSearchOptions, KnowledgeSyncOptions } from '../store.ts'
 import type {
-  KnowledgeFileDetail, KnowledgeFileFormat, KnowledgeFilePage, KnowledgeOutlineResult, KnowledgePdfOcr,
+  KnowledgeChunk, KnowledgeFileDetail, KnowledgeFileFormat, KnowledgeFilePage, KnowledgeOutlineResult, KnowledgePdfOcr,
   KnowledgeReadResult, KnowledgeSearchHit, KnowledgeSearchResponse, KnowledgeStatus, KnowledgeSyncSummary,
   KnowledgeUploadReceipt,
 } from '../types.ts'
@@ -26,7 +26,10 @@ import {
 } from './originals.ts'
 import type { StoredOriginal } from './originals.ts'
 import {
+  computeRagliteChunkHash,
+  type RagliteCheckRevisionResult,
   type RagliteEncodedSegment,
+  type RagliteReadSliceResult,
   type RagliteRevisionRef,
   type RagliteSourcePayload,
   type RagliteWorkerSearchResult,
@@ -80,6 +83,31 @@ export interface RagliteEngine {
   ): Promise<RagliteEngineSearchOutcome>
   /** Reclaim an inactive revision. */
   remove?(path: string, sha256: string, signal?: AbortSignal): Promise<void>
+  /** Check whether chunks and embeddings for a revision (or SHA donor) are already persisted. */
+  checkRevision?(
+    path: string,
+    sha256: string,
+    chunkHash?: string,
+    vectorModel?: string,
+    expectedSegments?: number,
+    allowShaVectorReuse?: boolean,
+    signal?: AbortSignal,
+  ): Promise<RagliteCheckRevisionResult>
+  /** Load cached chunks for an indexed revision or content-identical SHA-256 donor. */
+  readChunks?(
+    path: string,
+    sha256: string,
+    format?: KnowledgeFileFormat,
+    markdownPath?: boolean,
+    signal?: AbortSignal,
+  ): Promise<readonly KnowledgeChunk[] | null>
+  /** Read an exact single-chunk slice from SQLite without re-parsing the original package. */
+  readSlice?(
+    path: string,
+    sha256: string,
+    slice: DocumentSliceRequest,
+    signal?: AbortSignal,
+  ): Promise<RagliteReadSliceResult>
   /** Dispose any resident worker resources associated with this workspace index. */
   close?(): Promise<void> | void
 }
@@ -172,12 +200,69 @@ export function createNodeRagliteEngine(
     return encoded
   }
 
+  async function checkRevision(
+    path: string,
+    sha256: string,
+    chunkHash?: string,
+    vectorModel?: string,
+    expectedSegments?: number,
+    allowShaVectorReuse?: boolean,
+    signal?: AbortSignal,
+  ): Promise<RagliteCheckRevisionResult> {
+    assertOpen()
+    signal?.throwIfAborted()
+    return runSqliteWorkerTask(
+      dbPath,
+      {
+        kind: 'raglite-check-revision',
+        request: {
+          dbPath,
+          path,
+          sha256,
+          ...(chunkHash === undefined ? {} : { chunkHash }),
+          ...(vectorModel === undefined ? {} : { vectorModel }),
+          ...(expectedSegments === undefined ? {} : { expectedSegments }),
+          ...(allowShaVectorReuse === undefined ? {} : { allowShaVectorReuse }),
+        },
+      },
+      signal === undefined ? undefined : { signal },
+    )
+  }
+
   async function replaceWithMode(source: RagliteSourcePayload, signal?: AbortSignal): Promise<string | undefined> {
     assertOpen()
     signal?.throwIfAborted()
     const provider = currentEmbedding()
-    if (provider !== undefined && documentAllowedForScope(provider.documentScope, source.path) && source.chunks.length > 0) {
+    const canEmbed = provider !== undefined
+      && documentAllowedForScope(provider.documentScope, source.path)
+      && source.chunks.length > 0
+    const chunkHash = computeRagliteChunkHash(source.chunks)
+    const revState = await checkRevision(
+      source.path,
+      source.sha256,
+      chunkHash,
+      canEmbed ? provider.modelKey : undefined,
+      source.chunks.length,
+      canEmbed,
+      signal,
+    )
+    if (revState.hasChunks && (!canEmbed || revState.hasVectors)) {
+      return canEmbed ? provider.modelKey : undefined
+    }
+    if (canEmbed) {
       try {
+        if (revState.hasReusableShaVectors) {
+          assertOpen()
+          const cloned = await runSqliteWorkerTask(
+            dbPath,
+            {
+              kind: 'raglite-replace',
+              request: { dbPath, source, vectorModel: provider.modelKey, reuseShaVectors: true },
+            },
+            signal === undefined ? undefined : { signal },
+          )
+          if (cloned.committedVectors) return provider.modelKey
+        }
         const segments = await prepareSegments(source, provider, signal)
         if (segments !== undefined && segments.length > 0) {
           assertOpen()
@@ -194,6 +279,7 @@ export function createNodeRagliteEngine(
         // Fall back to committing the FTS5 keyword index so retrieval stays available.
       }
     }
+    if (revState.hasChunks) return undefined
     assertOpen()
     await runSqliteWorkerTask(
       dbPath,
@@ -393,6 +479,45 @@ export function createNodeRagliteEngine(
       await runSqliteWorkerTask(
         dbPath,
         { kind: 'raglite-remove', request: { dbPath, path, sha256 } },
+        signal === undefined ? undefined : { signal },
+      )
+    },
+    checkRevision,
+    async readChunks(path, sha256, format, markdownPath, signal) {
+      assertOpen()
+      signal?.throwIfAborted()
+      return await runSqliteWorkerTask(
+        dbPath,
+        {
+          kind: 'raglite-read-chunks',
+          request: {
+            dbPath,
+            path,
+            sha256,
+            ...(format === undefined ? {} : { format }),
+            ...(markdownPath === undefined ? {} : { markdownPath }),
+          },
+        },
+        signal === undefined ? undefined : { signal },
+      )
+    },
+    async readSlice(path, sha256, slice, signal) {
+      assertOpen()
+      signal?.throwIfAborted()
+      return await runSqliteWorkerTask(
+        dbPath,
+        {
+          kind: 'raglite-read-slice',
+          request: {
+            dbPath,
+            path,
+            sha256,
+            ...(slice.page === undefined ? {} : { page: slice.page }),
+            ...(slice.sheet === undefined ? {} : { sheet: slice.sheet }),
+            ...(slice.startLine === undefined ? {} : { startLine: slice.startLine }),
+            ...(slice.endLine === undefined ? {} : { endLine: slice.endLine }),
+          },
+        },
         signal === undefined ? undefined : { signal },
       )
     },
@@ -793,7 +918,7 @@ export class RagliteWorkspaceStore implements WorkspaceKnowledgeAccess {
           retained = true
         }
         if (source.pendingIndex) {
-          source = await this.indexSource(source, signal, validateWorkspace, reportIncomplete)
+          source = await this.indexSource(source, signal, validateWorkspace, reportIncomplete, manifest.files, false)
           manifest.lastSyncedAt = new Date().toISOString()
           await validateWorkspace()
           signal.throwIfAborted()
@@ -836,20 +961,69 @@ export class RagliteWorkspaceStore implements WorkspaceKnowledgeAccess {
   }
 
   private async indexSource(
-    source: Source, signal?: AbortSignal, validate?: () => Promise<void>, reportIncomplete?: (error: unknown) => void,
+    source: Source,
+    signal?: AbortSignal,
+    validate?: () => Promise<void>,
+    reportIncomplete?: (error: unknown) => void,
+    existingFiles?: readonly Source[],
+    retryOcr = true,
   ): Promise<Source> {
     const { path, current, format } = source
     signal?.throwIfAborted()
     await validate?.()
-    let parsed: ParsedDocumentResult
+    let parsed: ParsedDocumentResult | undefined
+    const ocr = this.currentPdfOcr()
+    const isMarkdown = /\.(?:md|markdown|mdx)$/iu.test(path)
+    const canReusePdf = (candidate: Source): boolean => {
+      if (candidate.format !== 'pdf') return true
+      const hasBlank = candidate.status === 'ocr_required'
+        || (candidate.blankPages !== undefined && candidate.blankPages.length > 0)
+        || candidate.diagnostic === OCR_INCOMPLETE
+      if (!hasBlank || ocr === undefined) return true
+      return candidate.ocrKey === ocr.key && !retryOcr
+    }
+
     try {
-      const ocr = this.currentPdfOcr()
-      const bytes = await readStoredOriginal(this.directory, path, current, this.maxFileBytes, signal)
-      parsed = await parseDocumentBytes(path, bytes, {
-        ...(signal === undefined ? {} : { signal }),
-        ...(this.options.chunkTargetChars === undefined ? {} : { chunkTargetChars: this.options.chunkTargetChars }),
-        ...(ocr === undefined ? {} : { pdfOcr: ocr }),
-      })
+      if (this.engine.readChunks !== undefined) {
+        const selfReusable = source.status === 'indexed'
+          && !source.pendingIndex
+          && source.chunkCount > 0
+          && !retryOcr
+        const donor = selfReusable
+          ? source
+          : existingFiles?.find(candidate =>
+            candidate !== source
+            && candidate.status === 'indexed'
+            && candidate.chunkCount > 0
+            && candidate.format === format
+            && candidate.current.sha256 === current.sha256
+            && (format !== 'text' || /\.(?:md|markdown|mdx)$/iu.test(candidate.path) === isMarkdown)
+            && canReusePdf(candidate),
+          )
+        if (donor !== undefined) {
+          await checkStoredOriginal(this.directory, path, current, signal)
+          const cachedChunks = await this.engine.readChunks(donor.path, donor.current.sha256, format, isMarkdown, signal)
+          if (cachedChunks !== null && cachedChunks.length > 0) {
+            parsed = {
+              format,
+              status: 'indexed',
+              ...(donor.diagnostic === undefined ? {} : { diagnostic: donor.diagnostic }),
+              ...(donor.blankPages === undefined ? {} : { blankPages: donor.blankPages }),
+              ...(donor.ocrKey === undefined ? {} : { ocrKey: donor.ocrKey }),
+              ...(donor.ocrPages === undefined ? {} : { ocrPages: donor.ocrPages }),
+              chunks: cachedChunks,
+            }
+          }
+        }
+      }
+      if (parsed === undefined) {
+        const bytes = await readStoredOriginal(this.directory, path, current, this.maxFileBytes, signal)
+        parsed = await parseDocumentBytes(path, bytes, {
+          ...(signal === undefined ? {} : { signal }),
+          ...(this.options.chunkTargetChars === undefined ? {} : { chunkTargetChars: this.options.chunkTargetChars }),
+          ...(ocr === undefined ? {} : { pdfOcr: ocr }),
+        })
+      }
     } catch (error) {
       signal?.throwIfAborted()
       reportIncomplete?.(error)
@@ -927,7 +1101,7 @@ export class RagliteWorkspaceStore implements WorkspaceKnowledgeAccess {
         const retryOcr = ocr !== undefined && (source.ocrKey !== ocr.key || options.retryFailedOcr !== false)
           && (source.status === 'ocr_required' || !!source.blankPages?.length || source.diagnostic === OCR_INCOMPLETE)
         if (source.pendingIndex || source.status === 'error' || retryOcr || this.needsVectors(source)) {
-          this.replaceSource(manifest, await this.indexSource(source, signal, validateWorkspace))
+          this.replaceSource(manifest, await this.indexSource(source, signal, validateWorkspace, undefined, manifest.files, retryOcr))
           const changed = source.previousSha256 === undefined && source.pendingIndex && source.status !== 'indexed' ? added : updated
           changed.push(source.path)
         } else {
@@ -1119,12 +1293,43 @@ export class RagliteWorkspaceStore implements WorkspaceKnowledgeAccess {
     const batchKey = readBatch === undefined
       ? undefined
       : `${this.directory}\0${path}\0${source.current.slot}\0${source.current.sha256}`
-    let bytes = batchKey === undefined ? undefined : readBatch?.originals.get(batchKey)
-    if (bytes === undefined) {
-      bytes = await readStoredOriginal(this.directory, path, source.current, this.maxFileBytes, signal)
-      if (batchKey !== undefined) readBatch?.originals.set(batchKey, bytes)
+    let parsed: Awaited<ReturnType<typeof readDocumentSlice>> | undefined
+    if (
+      this.engine.readSlice !== undefined
+      && source.format !== 'text'
+      && (slice.page !== undefined || (slice.startLine !== undefined && slice.endLine !== undefined))
+    ) {
+      if (batchKey === undefined || !readBatch?.originals.has(batchKey)) {
+        await checkStoredOriginal(this.directory, path, source.current, signal)
+      }
+      const cached = await this.engine.readSlice(path, source.current.sha256, slice, signal)
+      const targetChunkChars = this.options.chunkTargetChars ?? 1_000
+      const pageAllowed = cached.page === undefined
+        || (source.blankPages?.includes(cached.page) !== true
+          && (source.format !== 'pdf' || (cached.content?.length ?? 0) <= targetChunkChars))
+      if (cached.hit && cached.content !== undefined && pageAllowed) {
+        const isOcr = source.format === 'pdf'
+          && cached.page !== undefined
+          && source.ocrPages?.some(page => page.page === cached.page) === true
+        parsed = {
+          format: source.format,
+          ...(cached.page === undefined ? {} : { page: cached.page }),
+          ...(isOcr ? { ocr: true as const } : {}),
+          ...(cached.sheet === undefined ? {} : { sheet: cached.sheet }),
+          ...(cached.startLine === undefined ? {} : { startLine: cached.startLine }),
+          ...(cached.endLine === undefined ? {} : { endLine: cached.endLine }),
+          content: cached.content,
+        }
+      }
     }
-    const parsed = await readDocumentSlice(path, bytes, slice, signal, source.ocrPages)
+    if (parsed === undefined) {
+      let bytes = batchKey === undefined ? undefined : readBatch?.originals.get(batchKey)
+      if (bytes === undefined) {
+        bytes = await readStoredOriginal(this.directory, path, source.current, this.maxFileBytes, signal)
+        if (batchKey !== undefined) readBatch?.originals.set(batchKey, bytes)
+      }
+      parsed = await readDocumentSlice(path, bytes, slice, signal, source.ocrPages)
+    }
     const latest = (await this.load()).files.find(file => file.path === path)
     signal?.throwIfAborted()
     if (latest === undefined) throw new UnavailableOriginalError()

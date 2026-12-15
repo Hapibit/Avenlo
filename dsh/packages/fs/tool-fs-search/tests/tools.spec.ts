@@ -18,7 +18,7 @@ import { join, sep } from 'node:path'
 import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
 import SystemPrompt, { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime, { TOOL_ABORTED_BEFORE_DISPATCH, type ToolExecution, type ToolExecutionToken } from '@deepseek-ai/dsh-tools'
+import ToolRuntime, { TOOL_ABORTED_BEFORE_DISPATCH, assertSupportedJsonSchema, type ToolExecution, type ToolExecutionToken } from '@deepseek-ai/dsh-tools'
 import { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import type { SubprocessCollectedOutputs, SubprocessHandle, SubprocessOutcome, SubprocessOutputRead, SubprocessOutputReader, SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
@@ -27,9 +27,13 @@ import { SpillLocator, SpillStore } from '@deepseek-ai/dsh-spill'
 import type { SaveTextSpill, SpillRef } from '@deepseek-ai/dsh-spill'
 import * as ToolFsSearch from '@deepseek-ai/dsh-tool-fs-search'
 import {
+  GLOB_DEFAULT_DIR_EXCLUDES,
+  GLOB_VCS_EXCLUDES,
   buildGlobCommand,
   buildGrepCommand,
   formatGrepMatches,
+  parseGrepCounts,
+  parseGrepFiles,
   parseGrepMatches,
   presentGlobCall,
   presentGlobResult,
@@ -41,6 +45,8 @@ import {
   sampleAcrossTopLevel,
   toWorkdirRelative,
 } from '@deepseek-ai/dsh-tool-fs-search'
+import { retainGrepMatches } from '../src/search-core.ts'
+import { grepSearchMeta } from '../src/presentation.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -242,6 +248,14 @@ function matchLine(path: string, lineNumber: number, lineText: string): string {
   return JSON.stringify({ type: 'match', data: { path: { text: path }, lines: { text: lineText }, line_number: lineNumber, absolute_offset: 0, submatches: [] } })
 }
 
+/** One rg --json context record line. */
+function contextLine(path: string, lineNumber: number, lineText: string): string {
+  return JSON.stringify({ type: 'context', data: { path: { text: path }, lines: { text: lineText }, line_number: lineNumber, absolute_offset: 0, submatches: [] } })
+}
+
+const DEFAULT_GLOB_VCS_GLOBS = GLOB_VCS_EXCLUDES.flatMap(name => [`--glob=!**/${name}`, `--glob=!**/${name}/**`])
+const DEFAULT_GLOB_DIR_GLOBS = GLOB_DEFAULT_DIR_EXCLUDES.flatMap(name => [`--glob=!**/${name}`, `--glob=!**/${name}/**`])
+
 describe('registration', () => {
   it('keeps over-cap searches read-only without writing a spill', async () => {
     const { ctx, subprocess, spill } = await setup({ config: { globMaxResults: 1, grepMaxMatches: 1 }, spill: true })
@@ -353,31 +367,130 @@ describe('config validation', () => {
 })
 
 describe('command construction (plain argv)', () => {
-  it('glob: fixed rg --files argv with the pattern and paired VCS excludes', () => {
+  it('glob: fixed rg --files argv with the pattern, paired VCS excludes, and default dir excludes', () => {
     expect(buildGlobCommand({ pattern: '**/*.ts' })).toEqual([
       '--files',
       '--glob=**/*.ts',
       '--sort=modified',
       '--no-ignore',
       '--hidden',
-      '--glob=!**/.git', '--glob=!**/.git/**',
-      '--glob=!**/.svn', '--glob=!**/.svn/**',
-      '--glob=!**/.hg', '--glob=!**/.hg/**',
-      '--glob=!**/.bzr', '--glob=!**/.bzr/**',
-      '--glob=!**/.jj', '--glob=!**/.jj/**',
-      '--glob=!**/.sl', '--glob=!**/.sl/**',
+      ...DEFAULT_GLOB_VCS_GLOBS,
+      ...DEFAULT_GLOB_DIR_GLOBS,
     ])
   })
 
   it('glob: the search root rides behind -- as a plain element', () => {
-    expect(buildGlobCommand({ pattern: '*.md', path: 'docs dir' })).toEqual(['--files', '--glob=*.md', '--sort=modified', '--no-ignore', '--hidden',
-      '--glob=!**/.git', '--glob=!**/.git/**',
-      '--glob=!**/.svn', '--glob=!**/.svn/**',
-      '--glob=!**/.hg', '--glob=!**/.hg/**',
-      '--glob=!**/.bzr', '--glob=!**/.bzr/**',
-      '--glob=!**/.jj', '--glob=!**/.jj/**',
-      '--glob=!**/.sl', '--glob=!**/.sl/**',
-      '--', 'docs dir'])
+    expect(buildGlobCommand({ pattern: '*.md', path: 'docs dir' })).toEqual([
+      '--files',
+      '--glob=*.md',
+      '--sort=modified',
+      '--no-ignore',
+      '--hidden',
+      ...DEFAULT_GLOB_VCS_GLOBS,
+      ...DEFAULT_GLOB_DIR_GLOBS,
+      '--',
+      'docs dir',
+    ])
+  })
+
+  it('glob: exports expected default dir excludes without excluding vendor or bin', () => {
+    expect(GLOB_DEFAULT_DIR_EXCLUDES).toContain('node_modules')
+    expect(GLOB_DEFAULT_DIR_EXCLUDES).toContain('dist')
+    expect(GLOB_DEFAULT_DIR_EXCLUDES).toContain('.dsh-build')
+    expect(GLOB_DEFAULT_DIR_EXCLUDES).toContain('target')
+    expect(GLOB_DEFAULT_DIR_EXCLUDES).toContain('.venv')
+    expect(GLOB_DEFAULT_DIR_EXCLUDES).not.toContain('vendor')
+    expect(GLOB_DEFAULT_DIR_EXCLUDES).not.toContain('bin')
+  })
+
+  it('glob: auto-allows only the explicitly targeted default excluded dir via path or pattern', () => {
+    const withDistPath = buildGlobCommand({ pattern: '**/*.ts', path: './dist' })
+    expect(withDistPath).not.toContain('--glob=!**/dist')
+    expect(withDistPath).not.toContain('--glob=!**/dist/**')
+    expect(withDistPath).toContain('--glob=!**/node_modules')
+    expect(withDistPath).toContain('--glob=!**/.dsh-build')
+
+    const withNestedWinPath = buildGlobCommand({ pattern: '*.ts', path: 'packages\\foo\\node_modules\\pkg' })
+    expect(withNestedWinPath).not.toContain('--glob=!**/node_modules')
+    expect(withNestedWinPath).not.toContain('--glob=!**/node_modules/**')
+    expect(withNestedWinPath).toContain('--glob=!**/dist')
+
+    const withDshBuildPattern = buildGlobCommand({ pattern: '.dsh-build/**/*.js' })
+    expect(withDshBuildPattern).not.toContain('--glob=!**/.dsh-build')
+    expect(withDshBuildPattern).not.toContain('--glob=!**/.dsh-build/**')
+    expect(withDshBuildPattern).toContain('--glob=!**/node_modules')
+
+    const withBracePattern = buildGlobCommand({ pattern: 'packages/{a,b}/{dist,build}/**/*.ts' })
+    expect(withBracePattern).not.toContain('--glob=!**/dist')
+    expect(withBracePattern).not.toContain('--glob=!**/build')
+    expect(withBracePattern).toContain('--glob=!**/out')
+
+    const withNestedBracePattern = buildGlobCommand({ pattern: '{packages/{a,dist},apps}/**/*.ts' })
+    expect(withNestedBracePattern).not.toContain('--glob=!**/dist')
+    expect(withNestedBracePattern).toContain('--glob=!**/build')
+
+    const withPrefixedDotSlash = buildGlobCommand({ pattern: './.venv/lib/**' })
+    expect(withPrefixedDotSlash).not.toContain('--glob=!**/.venv')
+
+    const withLeadingSlashPattern = buildGlobCommand({ pattern: '/coverage/**/*.json' })
+    expect(withLeadingSlashPattern).not.toContain('--glob=!**/coverage')
+
+    // VCS excludes remain airtight even when explicitly targeted via path or pattern.
+    const withGitTarget = buildGlobCommand({ pattern: '.git/**', path: '.git' })
+    expect(withGitTarget).toContain('--glob=!**/.git')
+    expect(withGitTarget).toContain('--glob=!**/.git/**')
+  })
+
+  it('glob: keeps exclusions active for wildcard/substring globs and bounded brace/unclosed patterns', () => {
+    for (const pattern of ['**/*', '*.ts', '*modules*/**', 'dist*/*.js', 'dist?/*.js', '[d]ist/*.js', '{dist']) {
+      const argv = buildGlobCommand({ pattern })
+      expect(argv).toContain('--glob=!**/node_modules')
+      expect(argv).toContain('--glob=!**/dist')
+    }
+    // Deeply nested brace alternations exceeding MAX_BRACE_EXPANSIONS stay bounded.
+    const hugeBrace = '{a,b}/{c,d}/{e,f}/{g,h}/{i,j}/{k,l}/{m,n}/{o,p}/{q,r}/**/*.ts'
+    expect(buildGlobCommand({ pattern: hugeBrace })).toContain('--glob=!**/dist')
+  })
+
+  it('glob: resolves . and .. traversal segments before checking explicit targets', () => {
+    for (const args of [
+      { pattern: '**/*', path: 'node_modules/../src' },
+      { pattern: '**/*', path: 'src/node_modules/..' },
+      { pattern: '**/*', path: '/node_modules/../../src' },
+      { pattern: '{node_modules/../src,src}/**' },
+      { pattern: 'src/node_modules/../**' },
+    ]) {
+      const argv = buildGlobCommand(args)
+      expect(argv).toContain('--glob=!**/node_modules')
+      expect(argv).toContain('--glob=!**/node_modules/**')
+    }
+
+    for (const args of [
+      { pattern: '**/*', path: '../node_modules/foo' },
+      { pattern: '../../node_modules/**' },
+      { pattern: '../node_modules/**' },
+    ]) {
+      const argv = buildGlobCommand(args)
+      expect(argv).not.toContain('--glob=!**/node_modules')
+      expect(argv).not.toContain('--glob=!**/node_modules/**')
+    }
+  })
+
+  it('glob: matches input.path case-insensitively on win32 and case-sensitively on POSIX', () => {
+    const originalPlatform = process.platform
+    try {
+      Reflect.defineProperty(process, 'platform', { configurable: true, enumerable: true, value: 'win32' })
+      const winArgv = buildGlobCommand({ pattern: '*.rs', path: 'C:\\repo\\TARGET\\debug' })
+      expect(winArgv).not.toContain('--glob=!**/target')
+      expect(winArgv).not.toContain('--glob=!**/target/**')
+
+      Reflect.defineProperty(process, 'platform', { configurable: true, enumerable: true, value: 'linux' })
+      const linuxArgv = buildGlobCommand({ pattern: '*.rs', path: '/repo/TARGET/debug' })
+      expect(linuxArgv).toContain('--glob=!**/target')
+      expect(linuxArgv).toContain('--glob=!**/target/**')
+    } finally {
+      Reflect.defineProperty(process, 'platform', { configurable: true, enumerable: true, value: originalPlatform })
+    }
   })
 
   it('grep: fixed rg --json argv with the pattern in --regexp= form', () => {
@@ -387,6 +500,33 @@ describe('command construction (plain argv)', () => {
   it('grep: include in --glob= form, path behind --, both plain elements', () => {
     expect(buildGrepCommand({ pattern: 'x', path: '-leading-dash', include: '*.{ts,tsx}' }))
       .toEqual(['--json', '--regexp=x', '--glob=*.{ts,tsx}', '--', '-leading-dash'])
+  })
+
+  it('grep: builds argv safely for output_mode, case_insensitive, fixed_strings, and context_lines', () => {
+    expect(buildGrepCommand({
+      pattern: '--flag',
+      output_mode: 'content',
+      case_insensitive: true,
+      fixed_strings: true,
+      context_lines: 3,
+      include: '*.ts',
+      path: '-dir',
+    })).toEqual([
+      '--json',
+      '--context=3',
+      '--ignore-case',
+      '--fixed-strings',
+      '--regexp=--flag',
+      '--glob=*.ts',
+      '--',
+      '-dir',
+    ])
+
+    expect(buildGrepCommand({ pattern: 'foo', output_mode: 'files_with_matches', case_insensitive: true }))
+      .toEqual(['--files-with-matches', '--null', '--ignore-case', '--regexp=foo'])
+
+    expect(buildGrepCommand({ pattern: 'a.b', output_mode: 'count', fixed_strings: true, path: 'src' }))
+      .toEqual(['--count', '--with-filename', '--fixed-strings', '--regexp=a.b', '--', 'src'])
   })
 
   it.each([
@@ -775,14 +915,19 @@ describe('glob results', () => {
     subprocess.handler = () => runResult('sub/a.ts\n')
     const result = await call(ctx, 'glob', { pattern: '*.ts', path: 'sub' })
     expect(result.isError).toBe(false)
-    expect(subprocess.spawns[0]?.argv).toEqual([rgPath, '--no-config', '--files', '--glob=*.ts', '--sort=modified', '--no-ignore', '--hidden',
-      '--glob=!**/.git', '--glob=!**/.git/**',
-      '--glob=!**/.svn', '--glob=!**/.svn/**',
-      '--glob=!**/.hg', '--glob=!**/.hg/**',
-      '--glob=!**/.bzr', '--glob=!**/.bzr/**',
-      '--glob=!**/.jj', '--glob=!**/.jj/**',
-      '--glob=!**/.sl', '--glob=!**/.sl/**',
-      '--', 'sub'])
+    expect(subprocess.spawns[0]?.argv).toEqual([
+      rgPath,
+      '--no-config',
+      '--files',
+      '--glob=*.ts',
+      '--sort=modified',
+      '--no-ignore',
+      '--hidden',
+      ...DEFAULT_GLOB_VCS_GLOBS,
+      ...DEFAULT_GLOB_DIR_GLOBS,
+      '--',
+      'sub',
+    ])
   })
 
   it('caps at globMaxResults and saves the FULL sorted list through spillStore', async () => {
@@ -1097,6 +1242,209 @@ describe('grep results', () => {
     const result = await call(ctx, 'grep', { pattern: '  ', include: '*.{ts,tsx}' })
     expect(result.isError).toBe(false)
   })
+
+  it('declares a valid oneOf output schema and all 4 new optional parameters', async () => {
+    const { ctx } = await setup()
+    const grepTool = ctx.tools.get('grep')
+    expect(grepTool).toBeDefined()
+    assertSupportedJsonSchema(grepTool!.output.schema)
+    const schema = ctx.tools.schemas().find(s => s.name === 'grep')
+    expect(Object.keys(schema!.parameters.properties as object).sort()).toEqual([
+      'case_insensitive',
+      'context_lines',
+      'fixed_strings',
+      'include',
+      'output_mode',
+      'path',
+      'pattern',
+    ])
+  })
+
+  it('validates context_lines bounds and rejects context_lines > 0 outside content mode', async () => {
+    const { ctx } = await setup()
+    expect(text(await call(ctx, 'grep', { pattern: 'x', context_lines: -1 }))).toContain('integer between 0 and 20')
+    expect(text(await call(ctx, 'grep', { pattern: 'x', context_lines: 21 }))).toContain('integer between 0 and 20')
+    expect(text(await call(ctx, 'grep', { pattern: 'x', context_lines: 1.5 }))).toContain('integer')
+    expect(text(await call(ctx, 'grep', { pattern: 'x', output_mode: 'files_with_matches', context_lines: 1 })))
+      .toContain('only supported when output_mode is "content"')
+    expect(text(await call(ctx, 'grep', { pattern: 'x', output_mode: 'count', context_lines: 2 })))
+      .toContain('only supported when output_mode is "content"')
+  })
+
+  it('renders context lines, separates non-contiguous hunks with --, and omits isContext from meta', async () => {
+    const { ctx, subprocess } = await setup({ config: { grepMaxMatches: 10 } })
+    subprocess.handler = () => runResult([
+      contextLine('a.ts', 1, 'before one\n'),
+      matchLine('a.ts', 2, 'hit one\n'),
+      contextLine('a.ts', 3, 'after one\n'),
+      contextLine('a.ts', 9, 'before two\n'),
+      matchLine('a.ts', 10, 'hit two\n'),
+      contextLine('a.ts', 11, 'after two\n'),
+      '',
+    ].join('\n'))
+    const result = await call(ctx, 'grep', { pattern: 'hit', context_lines: 1 })
+    if (result.isError) throw new Error('expected grep success')
+    expect(result.value).toEqual({
+      matches: [
+        { path: 'a.ts', lineNumber: 1, line: 'before one', isContext: true },
+        { path: 'a.ts', lineNumber: 2, line: 'hit one' },
+        { path: 'a.ts', lineNumber: 3, line: 'after one', isContext: true },
+        { path: 'a.ts', lineNumber: 9, line: 'before two', isContext: true },
+        { path: 'a.ts', lineNumber: 10, line: 'hit two' },
+        { path: 'a.ts', lineNumber: 11, line: 'after two', isContext: true },
+      ],
+    })
+    expect(text(result)).toBe([
+      'Found 2 matches',
+      '',
+      'a.ts',
+      'Line 1- before one',
+      'Line 2: hit one',
+      'Line 3- after one',
+      '--',
+      'Line 9- before two',
+      'Line 10: hit two',
+      'Line 11- after two',
+    ].join('\n'))
+    expect(result.meta).toEqual({
+      shape: 'matches',
+      files: [{ path: 'a.ts', matches: [{ lineNumber: 2, line: 'hit one' }, { lineNumber: 10, line: 'hit two' }] }],
+      truncated: false,
+      total: 2,
+    })
+  })
+
+  it('counts only matched lines against grepMaxMatches and retains adjacent context without starving matches', async () => {
+    const { ctx, subprocess, spill } = await setup({ config: { grepMaxMatches: 1 }, spill: true })
+    subprocess.handler = () => runResult([
+      contextLine('a.ts', 1, 'before one\n'),
+      matchLine('a.ts', 2, 'hit one\n'),
+      contextLine('a.ts', 3, 'after one\n'),
+      contextLine('a.ts', 9, 'before two\n'),
+      matchLine('a.ts', 10, 'hit two\n'),
+      contextLine('b.ts', 1, 'other before\n'),
+      matchLine('b.ts', 2, 'other hit\n'),
+      '',
+    ].join('\n'))
+    const result = await call(ctx, 'grep', { pattern: 'hit', context_lines: 1 }, { agent: agent('/w') })
+    if (result.isError) throw new Error('expected grep success')
+    expect(text(result)).toBe([
+      'Found 1 of 3 matches',
+      '',
+      'a.ts',
+      'Line 1- before one',
+      'Line 2: hit one',
+      'Line 3- after one',
+      '',
+      '(Full grep result stored at: /spill/grep-results.txt. Use the fake retrieval hint.)',
+    ].join('\n'))
+    expect(spill?.saves[0]?.content).toContain('Found 3 matches')
+    expect(spill?.saves[0]?.content).toContain('Line 10: hit two')
+  })
+
+  it('retains bounded overlapping context lines cleanly when retainGrepMatches is truncated', () => {
+    const items = [
+      { path: 'a.ts', lineNumber: 1, line: 'c1', isContext: true },
+      { path: 'a.ts', lineNumber: 2, line: 'm1' },
+      { path: 'a.ts', lineNumber: 3, line: 'c2', isContext: true },
+      { path: 'a.ts', lineNumber: 4, line: 'c3', isContext: true },
+      { path: 'a.ts', lineNumber: 5, line: 'm2' },
+      { path: 'a.ts', lineNumber: 6, line: 'c4', isContext: true },
+    ]
+    expect(retainGrepMatches(items, 1, 200, 1)).toEqual({
+      items: [
+        { path: 'a.ts', lineNumber: 1, line: 'c1', isContext: true },
+        { path: 'a.ts', lineNumber: 2, line: 'm1' },
+        { path: 'a.ts', lineNumber: 3, line: 'c2', isContext: true },
+      ],
+      truncated: true,
+      seen: 2,
+      kept: 1,
+      omitted: { kind: 'exact', count: 1 },
+    })
+    // Also verify retainGrepMatches with omitted contextLines and meta projection ignoring isContext.
+    const withoutRadius = retainGrepMatches(items, 1, 200)
+    expect(withoutRadius.kept).toBe(1)
+    expect(grepSearchMeta(withoutRadius, 10_000)).toEqual({
+      shape: 'matches',
+      files: [{ path: 'a.ts', matches: [{ lineNumber: 2, line: 'm1' }] }],
+      truncated: true,
+      total: 2,
+    })
+  })
+
+  it('supports output_mode: files_with_matches with NUL parsing, capping, spill, and paths presentation', async () => {
+    const { ctx, subprocess, spill } = await setup({ config: { grepMaxMatches: 2 }, spill: true })
+    subprocess.handler = () => runResult('', { exitCode: 1 })
+    expect(text(await call(ctx, 'grep', { pattern: 'nope', output_mode: 'files_with_matches' }))).toBe('No matches found')
+
+    subprocess.handler = () => runResult('/w/src/a.ts\0')
+    const single = await call(ctx, 'grep', { pattern: 'x', output_mode: 'files_with_matches' }, { agent: agent('/w') })
+    if (single.isError) throw new Error('expected single file success')
+    expect(single.value).toEqual({ files: [join('src', 'a.ts')] })
+    expect(text(single)).toBe(`Found 1 file\n\n${join('src', 'a.ts')}`)
+    expect(presentGrepResult({ pattern: 'x', output_mode: 'files_with_matches' }, single)).toEqual({
+      card: 'search',
+      shape: 'paths',
+      paths: [join('src', 'a.ts')],
+      truncated: false,
+      total: 1,
+    })
+
+    subprocess.handler = () => runResult('a.ts\0spaced dir/b.ts\0c.ts\0')
+    const capped = await call(ctx, 'grep', { pattern: 'x', output_mode: 'files_with_matches' }, { agent: agent('/w') })
+    if (capped.isError) throw new Error('expected capped files success')
+    expect(text(capped)).toBe(
+      'Found 2 of 3 files\n\na.ts\nspaced dir/b.ts\n\n(Full grep result stored at: /spill/grep-results.txt. Use the fake retrieval hint.)',
+    )
+    expect(spill?.saves[0]?.content).toBe('Found 3 files\n\na.ts\nspaced dir/b.ts\nc.ts')
+    expect(parseGrepFiles('a.ts\0\0b.ts\0')).toEqual(['a.ts', 'b.ts'])
+  })
+
+  it('supports output_mode: count with Windows drive safety, capping, spill, and paths presentation', async () => {
+    const { ctx, subprocess, spill } = await setup({ config: { grepMaxMatches: 2 }, spill: true })
+    subprocess.handler = () => runResult('', { exitCode: 1 })
+    expect(text(await call(ctx, 'grep', { pattern: 'nope', output_mode: 'count' }))).toBe('No matches found')
+
+    subprocess.handler = () => runResult('a.ts:1\r\n')
+    const single = await call(ctx, 'grep', { pattern: 'x', output_mode: 'count' }, { agent: agent('/w') })
+    if (single.isError) throw new Error('expected single count success')
+    expect(single.value).toEqual({ counts: [{ path: 'a.ts', count: 1 }] })
+    expect(text(single)).toBe('Found 1 match across 1 file\n\na.ts: 1')
+    expect(presentGrepResult({ pattern: 'x', output_mode: 'count' }, single)).toEqual({
+      card: 'search',
+      shape: 'paths',
+      paths: ['a.ts: 1'],
+      truncated: false,
+      total: 1,
+    })
+
+    subprocess.handler = () => runResult('a.ts:2\nb.ts:3\nc.ts:4\n')
+    const capped = await call(ctx, 'grep', { pattern: 'x', output_mode: 'count' }, { agent: agent('/w') })
+    if (capped.isError) throw new Error('expected capped counts success')
+    expect(text(capped)).toBe(
+      'Found 5 of 9 matches across 2 of 3 files\n\na.ts: 2\nb.ts: 3\n\n(Full grep result stored at: /spill/grep-results.txt. Use the fake retrieval hint.)',
+    )
+    expect(spill?.saves[0]?.content).toBe('Found 9 matches across 3 files\n\na.ts: 2\nb.ts: 3\nc.ts: 4')
+
+    expect(parseGrepCounts('C:\\repo\\src\\a.ts:12\r\nD:\\other\\b:file.ts:3\n')).toEqual([
+      { path: 'C:\\repo\\src\\a.ts', count: 12 },
+      { path: 'D:\\other\\b:file.ts', count: 3 },
+    ])
+  })
+
+  it.each([
+    ['missing colon', 'a.ts 3'],
+    ['colon at start', ':3'],
+    ['non-numeric count', 'a.ts:abc'],
+    ['unsafe integer count', 'a.ts:99999999999999999999'],
+  ])('rejects malformed --count line (%s) as SEARCH_FAILED', async (_label, stdout) => {
+    const { ctx, subprocess } = await setup()
+    subprocess.handler = () => runResult(`${stdout}\n`)
+    const result = await call(ctx, 'grep', { pattern: 'x', output_mode: 'count' })
+    expect(result.isError).toBe(true)
+    expect(result.error).toMatchObject({ info: { name: 'SearchError', code: 'SEARCH_FAILED' } })
+  })
 })
 
 describe('rg --json transport failures (SEARCH_FAILED)', () => {
@@ -1203,15 +1551,19 @@ describe('presentation', () => {
     })
   })
 
-  it('presentResult returns undefined for a failed result and for the other tool’s meta shape', () => {
+  it('presentResult handles both matches and paths shapes for grep, rejects error/malformed/other-tool shapes', () => {
     const errorResult = { content: [{ type: 'text' as const, text: 'boom' }], isError: true }
     expect(presentGrepResult({ pattern: 'x' }, errorResult)).toBeUndefined()
     expect(presentGlobResult({ pattern: '*' }, errorResult)).toBeUndefined()
-    // A grep result carrying a paths-shaped meta (and vice versa) is not this
-    // tool's shape: each presenter narrows to its own shape and otherwise falls back.
     const pathsResult = { content: [], isError: false, meta: { shape: 'paths', paths: ['a.ts'], truncated: false, total: 1 } }
     const matchesResult = { content: [], isError: false, meta: { shape: 'matches', files: [], truncated: false, total: 0 } }
-    expect(presentGrepResult({ pattern: 'x' }, pathsResult)).toBeUndefined()
+    expect(presentGrepResult({ pattern: 'x', output_mode: 'files_with_matches' }, pathsResult)).toEqual({
+      card: 'search',
+      shape: 'paths',
+      paths: ['a.ts'],
+      truncated: false,
+      total: 1,
+    })
     expect(presentGlobResult({ pattern: '*' }, matchesResult)).toBeUndefined()
   })
 

@@ -105,9 +105,9 @@ export class SessionCorpus {
     }
     const persistence = this._persistence
     if (persistence === undefined) throw notFound(sessionId)
-    const listed = (await listPersisted(persistence, signal)).find(snapshot => snapshot.header.id === sessionId)
+    const statted = await statPersisted(persistence, sessionId, signal)
     signal?.throwIfAborted()
-    if (listed === undefined) throw notFound(sessionId)
+    if (statted === undefined) throw notFound(sessionId)
     const loaded = await inspectPersisted(persistence, sessionId, signal)
     signal?.throwIfAborted()
     const attached = this._ctx.sessions.get(sessionId)
@@ -116,7 +116,7 @@ export class SessionCorpus {
       signal?.throwIfAborted()
       return snapshot
     }
-    assertSessionHeadersCompatible(loaded.header, listed.header)
+    assertSessionHeadersCompatible(loaded.header, statted.header)
     const snapshot = {
       header: structuredClone(loaded.header),
       inheritedEventCount: loaded.inheritedEventCount,
@@ -259,6 +259,23 @@ function orderedResults<Value>(
   resolved: ReadonlyMap<SessionId, LogicalProjectionResult<Value>>,
 ): LogicalProjectionResult<Value>[] {
   return ids.map(sessionId => resolved.get(sessionId) as LogicalProjectionResult<Value>)
+}
+
+async function statPersisted(
+  persistence: SessionPersistence,
+  sessionId: SessionId,
+  signal?: AbortSignal,
+): Promise<SessionPersistenceSnapshot | undefined> {
+  try {
+    return await persistence.stat(sessionId, signal === undefined ? undefined : { signal })
+  } catch (error: unknown) {
+    if (signal?.aborted) signal.throwIfAborted()
+    throw new SessionQueryError(
+      `session persistence stat failed: ${errorMessage(error)}`,
+      'SESSION_QUERY_PERSISTENCE_FAILED',
+      { cause: error },
+    )
+  }
 }
 
 async function listPersisted(

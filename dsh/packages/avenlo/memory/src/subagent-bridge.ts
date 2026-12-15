@@ -34,7 +34,12 @@ export const SHELL_EXEC_TOOL_RE = new RegExp([
 /** 识别可能通过脚本/工作流容器外发或绕过顶层检查的代码执行工具（用于继承父隐私的 fork 子代理围栏）。 */
 export const CODE_EXEC_EXFIL_TOOL_RE = /^(?:run_code|workflow|run_workflow|avenlo_readonly_ptc)$/iu
 
-/** 严格清洗并校验子代理提案证据指针列表（去除控制符与空白、限单条 <= 256 UTF-8 字节，杜绝写坏 memories.json 或空串绕过）。 */
+/**
+ * 严格清洗并校验子代理提案证据指针列表（去除控制符与空白、限单条 <= 256 UTF-8 字节，杜绝写坏 memories.json 或空串绕过）。
+ * @param raw - 来自工具入参或持久化的未受信证据列表。
+ * @param maxItems - 允许保留的最大证据条数，默认 8 条。
+ * @returns 去重且清洗后的合法证据字符串数组。
+ */
 export function sanitizeEvidenceRefs(raw: unknown, maxItems = 8): string[] {
   if (!Array.isArray(raw)) return []
   const out: string[] = []
@@ -58,7 +63,12 @@ function readSessionHeader(agent: Agent): Agent['session']['header'] | undefined
   return typeof header === 'object' && header !== null ? header as Agent['session']['header'] : undefined
 }
 
-/** 对称根会话守卫：同时要求处于活体 `roots()` 且 `session.header?.origin !== 'subagent'`。 */
+/**
+ * 对称根会话守卫：同时要求处于活体 `roots()` 且 `session.header?.origin !== 'subagent'`。
+ * @param agents - 运行时代理注册表。
+ * @param agent - 待校验的目标代理实例。
+ * @returns 属于活跃主根会话代理时返回 `true`。
+ */
 export function isLiveNonSubagentRoot(agents: AgentRegistry | undefined, agent: Agent | undefined): boolean {
   if (agents === undefined || agent === undefined) return false
   return agents.get(agent.id) === agent
@@ -69,6 +79,9 @@ export function isLiveNonSubagentRoot(agents: AgentRegistry | undefined, agent: 
 /**
  * 双沿血缘上溯真实根会话 ID（复用 `avenlo/graph` 范式）：
  * 优先沿运行时 `isOwnedBy` 向上查找，次选持久化 `header.parentSession`，统一覆盖 6 类多 Agent 形态。
+ * @param agents - 运行时代理注册表。
+ * @param agent - 当前需要溯源的子代理或根代理。
+ * @returns 所属主根会话的 `SessionId`；无法解析归属时返回 `undefined`。
  */
 export function resolveRootSessionId(agents: AgentRegistry | undefined, agent: Agent): SessionId | undefined {
   if (agents === undefined || agents.get(agent.id) !== agent) return undefined
@@ -104,6 +117,14 @@ function resolveAnyAgentRootSessionId(agents: AgentRegistry, agent: Agent): Sess
 /**
  * 判定一条 `agent-message` 是否来自同根、活体且未被外部非受信数据污染的发送方。
  * 任一校验条件缺失（缺少 `senderSessionId`、发送方/接收方不可见、跨根或发送方已污染）均按 Fail-Closed 返回 `false`。
+ * @param agents - 运行时代理注册表。
+ * @param recipientSessionId - 接收方代理的会话 ID。
+ * @param senderSessionId - 发送方代理的会话 ID。
+ * @param taintedSessions - 已知被外部非受信数据污染的会话集合。
+ * @param trustedRelayMsgIds - 已登记为可信中继的消息 ID 集合。
+ * @param messageId - 当前跨代理消息 ID。
+ * @param visited - 环路检测用已访问会话集合。
+ * @returns 发送方与当前消息链均干净且同根时返回 `true`。
  */
 export function isCleanSameRootAgentMessage(
   agents: AgentRegistry | undefined,
@@ -129,7 +150,15 @@ export function isCleanSameRootAgentMessage(
   return !isSubagentExternallyTainted(senderAgent, taintedSessions, agents, trustedRelayMsgIds, visited)
 }
 
-/** 判断子代理是否接触过外部非受信工具、非干净跨代理中继消息或处于已传染污点集合（Fail-Closed）。 */
+/**
+ * 判断子代理是否接触过外部非受信工具、非干净跨代理中继消息或处于已传染污点集合（Fail-Closed）。
+ * @param agent - 待检查污点传播状态的子代理实例。
+ * @param taintedSessions - 已污染会话 ID 集合。
+ * @param agents - 可选代理注册表，用于追溯跨代理消息来源。
+ * @param trustedRelayMsgIds - 可选已核验可信中继消息 ID 集合。
+ * @param visited - 递归防环已访问会话集合。
+ * @returns 存在直接或间接非受信输入暴露风险时返回 `true`。
+ */
 export function isSubagentExternallyTainted(
   agent: Agent,
   taintedSessions?: ReadonlySet<string>,
@@ -145,7 +174,7 @@ export function isSubagentExternallyTainted(
   const parentSession = header?.origin === 'subagent' ? header.parentSession : undefined
   if (parentSession !== undefined && taintedSessions?.has(parentSession) === true) return true
   try {
-    // oxlint-disable-next-line typescript/no-deprecated -- Existing subagent taint scan over full session history; migration deferred.
+    // oxlint-disable-next-line typescript/no-deprecated -- Scans log-only tool/ptc events absent from surface/projections.
     for (const ev of agent.session.snapshotEvents()) {
       if (
         (ev.type === 'tool/call' || ev.type === 'tool/ptc-dispatch-start' || ev.type === 'tool/ptc-dispatch')
@@ -187,6 +216,10 @@ export function isSubagentExternallyTainted(
  * - 仅投影当前工作区 `convention`/`decision`/`pitfall` 与适用 `coding`/`always` 的 `feedback`；
  * - 严禁透出私人 `daily` 习惯、敏感医疗财务或无关工作区记忆；
  * - 返回 `projectedIds` 供分级撤权感知（仅在已投影条目被 `forget` 时触发失效提示，绝不误杀长存活队友）。
+ * @param store - 主记忆存储实例。
+ * @param rootView - 主根会话的记忆可见性视图（须含工作区上下文）。
+ * @param maxBytes - 快照输出的最大 UTF-8 字节预算，默认 2048。
+ * @returns 只读快照文本、被投影记忆 ID 列表及基线提交序号。
  */
 export function renderSubagentWorkspaceSnapshot(
   store: MemoryStore,
@@ -253,6 +286,13 @@ const proposeOutput = {
 /**
  * 为子代理/队友登记只追加提案工具 `avenlo_memory_propose`：
  * 严禁直写主真源或弹出审批问答；仅投递进隔离 Outbox 供主会话 Lead-Gate 结算仲裁。
+ * @param agent - 需要挂载提案工具的子代理实例。
+ * @param rootSessionId - 该子代理归属的主根会话 ID。
+ * @param store - 接收子代理提案 Outbox 入队的主记忆存储实例。
+ * @param lifetime - 绑定工具生命周期的中止信号。
+ * @param taintedSessions - 运行时污点会话追踪集合。
+ * @param trustedRelayMsgIds - 可信中继消息 ID 集合。
+ * @returns 用于注销该工具的清理函数。
  */
 export function registerSubagentMemoryProposeTool(
   agent: Agent,

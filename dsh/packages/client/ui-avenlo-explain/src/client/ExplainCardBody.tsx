@@ -3,10 +3,11 @@
  * send confirmation region, and source pane for `ExplainWidgetCard`.
  */
 import type * as React from 'react'
+import { useState } from 'react'
+import { isImeComposing, Menu } from '@deepseek-ai/dsh-client-ui-primitives'
 import { sanitizeFollowUpPrompt } from './bridge.ts'
 import {
   extractExplainErrorReason,
-  isExplainImeComposing,
   type ExplainQuickBreakdownMode,
   type ExplainTeachingStyle,
   type ExplainTranslate,
@@ -138,7 +139,7 @@ export function ExplainInlineAskBar({
           disabled={inlineAskBusy}
           onChange={(ev) => { onTextChange(ev.target.value) }}
           onKeyDown={(ev) => {
-            if (isExplainImeComposing(ev)) return
+            if (isImeComposing(ev)) return
             if (ev.key === 'Escape') {
               ev.preventDefault()
               ev.stopPropagation()
@@ -250,6 +251,7 @@ export function ExplainConfirmRegion({
 
 /** Props for {@link ExplainExploreBar}. */
 export interface ExplainExploreBarProps {
+  readonly expanded?: boolean
   readonly t: ExplainTranslate
   readonly recentReaction: ExplainReactionKind | null
   readonly liveState: string
@@ -269,6 +271,7 @@ export interface ExplainExploreBarProps {
  * @returns Exploration footer `<section>` element.
  */
 export function ExplainExploreBar({
+  expanded = false,
   t,
   recentReaction,
   liveState,
@@ -281,6 +284,7 @@ export function ExplainExploreBar({
   onActionBoundaryVariant,
   onActionRememberBreakthrough,
 }: ExplainExploreBarProps): React.JSX.Element {
+  const [moreOpen, setMoreOpen] = useState(false)
   return (
     <section className={css.exploreBar} aria-label={t('exploreBarLabel')} data-avenlo-explain-footer="">
       <div className={css.exploreActions}>
@@ -323,31 +327,37 @@ export function ExplainExploreBar({
           </svg>
           {t('actionAskState')}
         </button>
-        <button
-          type="button"
-          className={css.exploreChip}
-          data-avenlo-explain-action="graph"
-          onClick={onActionDistillGraph}
-        >
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-            <rect x="3" y="3" width="7" height="7" rx="1.5" />
-            <rect x="14" y="14" width="7" height="7" rx="1.5" />
-            <path d="M10 6.5h4a2 2 0 0 1 2 2V14" />
-          </svg>
-          {t('actionDistillGraph')}
-        </button>
-        <button
-          type="button"
-          className={css.exploreChip}
-          data-avenlo-explain-action="practice"
-          onClick={onActionPractice}
-        >
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-            <path d="m14.7 6.3 3 3L8 19l-4 1 1-4Z" />
-            <path d="m12.5 8.5 3 3" />
-          </svg>
-          {t('actionPractice')}
-        </button>
+        <Menu
+          open={moreOpen}
+          onClose={() => { setMoreOpen(false) }}
+          autoFocus
+          compact
+          align="end"
+          side="top"
+          portal={!expanded}
+          selection="fill"
+          items={[
+            { id: 'graph', label: t('actionDistillGraph') },
+            { id: 'practice', label: t('actionPractice') },
+          ]}
+          onSelect={(id) => {
+            setMoreOpen(false)
+            if (id === 'graph') onActionDistillGraph()
+            if (id === 'practice') onActionPractice()
+          }}
+          anchor={(
+            <button
+              type="button"
+              className={css.exploreChip}
+              data-avenlo-explain-action="more"
+              aria-haspopup="menu"
+              aria-expanded={moreOpen}
+              onClick={() => { setMoreOpen(value => !value) }}
+            >
+              {t('exploreMore')}
+            </button>
+          )}
+        />
       </div>
       {(liveState.length > 0 || footerReceipt !== null) && (
         <div className={css.exploreMeta}>
@@ -530,7 +540,7 @@ export function ExplainCardStage({
             />
             {isLabExpanded && (
               <>
-                <ExplainExploreBar {...exploreBarProps} />
+                <ExplainExploreBar {...exploreBarProps} expanded />
                 {inlineAskOpen && <ExplainInlineAskBar {...inlineAskBarProps} />}
                 <ExplainConfirmRegion {...confirmRegionProps} />
               </>

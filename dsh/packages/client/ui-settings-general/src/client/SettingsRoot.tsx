@@ -155,7 +155,12 @@ function SettingsPanel({ rows, renderSlot, activeId, closeLabel, onSelect, onClo
   const titleId = useId()
 
   const panel = useRef<HTMLDivElement>(null)
+  const optionsRef = useRef<HTMLDivElement>(null)
   useModalLayer(panel, true, onClose)
+
+  useLayoutEffect(() => {
+    if (optionsRef.current !== null) optionsRef.current.scrollTop = 0
+  }, [active])
 
   // Portalled beside #root like the Modal primitive: a covering surface mounted
   // inside the root would precede the columns' chrome in document order, so a
@@ -198,7 +203,7 @@ function SettingsPanel({ rows, renderSlot, activeId, closeLabel, onSelect, onClo
               <span className={css.hiddenLabel}>{renderSlot('settings.close', {})}</span>
             </button>
           </div>
-          <div className={css.options}>
+          <div ref={optionsRef} className={css.options}>
             {active !== undefined && renderSlot('settings.section', {
               close: onClose,
               openSection: (id) => { if (rows.some(row => row.id === id)) onSelect(id) },

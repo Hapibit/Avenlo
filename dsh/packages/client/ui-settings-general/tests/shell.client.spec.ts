@@ -38,12 +38,12 @@ const CHILD_NAMES = Object.keys(CHILD_SPECS) as Array<keyof typeof CHILD_SPECS>
 
 /**
  * Section ids the web-app roster registers, in nav order: this package, then
- * ui-settings-models, ui-settings-plugins, ui-agent-preset, avenlo-voice,
- * ui-avenlo-pet, ui-avenlo-observation, and ui-avenlo-memory. A plugin adding a section changes this list.
+ * ui-settings-models, ui-agent-preset, avenlo-voice,
+ * ui-avenlo-pet, ui-avenlo-observation,
+ * and ui-avenlo-memory. A plugin adding a section changes this list.
  */
-// Avenlo: updated to reflect active web-app sections (ui-settings-account disabled; observation + memory enabled).
 const PRODUCT_SECTIONS: readonly string[] = [
-  'general', 'models', 'plugins', 'agent-presets', 'avenlo-voice', 'avenlo-pet', 'avenlo-observation', 'avenlo-memory',
+  'general', 'models', 'agent-presets', 'avenlo-voice', 'avenlo-pet', 'avenlo-observation', 'avenlo-memory',
 ]
 /** Onboarding steps the web-app roster registers, in coordinator order; comes from ui-settings-models. */
 // Avenlo: welcome-notice was removed in API-key-only onboarding.
@@ -86,6 +86,7 @@ describe('ui-settings-general shell', () => {
   it('occupies sidebar.settings, declared by ui-sidebar, and declares every child slot', async ({ start }) => {
     const c = await start()
     expect(c.ctx.slots.entries('sidebar.settings').map(entry => entry.component)).toEqual([SettingsRoot])
+    expect(c.ctx.slots.entries('plugins.tab').map(entry => entry.options.id).slice(0, 2)).toEqual(['built-in', 'mcp-servers'])
     for (const name of CHILD_NAMES) expect(c.ctx.slots.spec(name)).toEqual(CHILD_SPECS[name])
   }, COLD_BOOT_TIMEOUT_MS)
 

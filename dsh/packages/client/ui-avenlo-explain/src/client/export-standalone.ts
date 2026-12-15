@@ -4,6 +4,7 @@
  * @module @deepseek-ai/dsh-client-ui-avenlo-explain/client/export-standalone
  */
 
+import { writeClipboard } from '@deepseek-ai/dsh-client-ui-primitives'
 import { sanitizeExplainStateSnapshot } from './bridge.ts'
 import {
   buildExplainThemeTokens,
@@ -524,36 +525,9 @@ export function downloadStandaloneExplainHtml(options: BuildStandaloneExplainHtm
   return { status: 'downloaded', filename, bytes: blob.size }
 }
 
-function copyViaExecCommand(sourceHtml: string): boolean {
-  if (typeof document === 'undefined') return false
-  /* oxlint-disable typescript/no-deprecated */
-  const exec = typeof document.execCommand === 'function'
-    ? document.execCommand.bind(document)
-    : undefined
-  if (exec === undefined) return false
-  const bodyEl = document.querySelector('body')
-  if (bodyEl === null) return false
-  const area = document.createElement('textarea')
-  area.value = sourceHtml
-  area.setAttribute('readonly', '')
-  area.style.position = 'fixed'
-  area.style.left = '-9999px'
-  area.style.top = '0'
-  bodyEl.appendChild(area)
-  area.select()
-  try {
-    return exec('copy')
-  } catch {
-    return false
-  } finally {
-    area.remove()
-  }
-  /* oxlint-enable typescript/no-deprecated */
-}
-
 /**
- * Copy a widget's raw HTML source via `navigator.clipboard.writeText`, falling back gracefully to
- * `document.execCommand('copy')` when the async Clipboard API is unavailable or rejected.
+ * Copy a widget's raw HTML source via `writeClipboard` (`navigator.clipboard.writeText` with
+ * `document.execCommand('copy')` fallback).
  * @param html - Raw widget HTML fragment to place on the clipboard.
  * @returns Discriminated {@link ExplainCopySourceOutcome} reporting copy method or failure reason.
  */
@@ -561,24 +535,19 @@ export async function copyExplainWidgetSource(html: string): Promise<ExplainCopy
   if (!canExportExplainWidgetHtml(html)) {
     return { status: 'failed', reason: 'empty-html' }
   }
-  let hadAsyncClipboard = false
-  if (typeof navigator !== 'undefined') {
-    /* oxlint-disable-next-line typescript/no-unnecessary-condition */
-    if (typeof navigator.clipboard?.writeText === 'function') {
-      hadAsyncClipboard = true
-      try {
-        await navigator.clipboard.writeText(html)
-        return { status: 'copied', method: 'clipboard', chars: html.length }
-      } catch {
-        // Fall through to execCommand fallback before reporting clipboard failure.
-      }
-    }
+  if (typeof document === 'undefined' || typeof navigator === 'undefined') {
+    return { status: 'failed', reason: 'clipboard-unavailable' }
   }
-  if (copyViaExecCommand(html)) {
-    return { status: 'copied', method: 'exec-command', chars: html.length }
+  const clipboard: unknown = Reflect.get(navigator, 'clipboard')
+  const hasAsyncClipboard = typeof clipboard === 'object'
+    && clipboard !== null
+    && typeof Reflect.get(clipboard, 'writeText') === 'function'
+  const copied = await writeClipboard(html)
+  if (copied) {
+    return { status: 'copied', method: hasAsyncClipboard ? 'clipboard' : 'exec-command', chars: html.length }
   }
   return {
     status: 'failed',
-    reason: hadAsyncClipboard ? 'clipboard-denied' : 'clipboard-unavailable',
+    reason: hasAsyncClipboard ? 'clipboard-denied' : 'clipboard-unavailable',
   }
 }

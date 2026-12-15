@@ -71,6 +71,24 @@ it('shows failed Omni renames and removes a cloned voice only after confirmation
   expect(writes[1]).toEqual({ customVoices: [] })
 })
 
+it('keeps workspace and key visible while folding editable endpoints until a key is configured', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ ...settings, hasKey: false }))))
+  render(<LiveVoiceSettings {...stubSettingsProps} />)
+  const summary = await screen.findByText(zh['settings.provider.advanced'])
+  const advanced = summary.closest('details')!
+  expect(advanced.open).toBe(false)
+  expect(screen.getByLabelText(zh['settings.connection.workspace']).closest('details')).toBeNull()
+  expect(screen.getByLabelText(zh['settings.provider.apiKey']).closest('details')).toBeNull()
+  fireEvent.click(summary)
+  expect(advanced.open).toBe(true)
+  const url = within(advanced).getByLabelText<HTMLInputElement>(zh['settings.tts.apiUrl'])
+  expect(advanced.querySelector('#live-connection-region')).toBeTruthy()
+  fireEvent.change(url, { target: { value: 'https://dashscope-intl.aliyuncs.com' } })
+  fireEvent.click(summary)
+  fireEvent.click(summary)
+  expect(url.value).toBe('https://dashscope-intl.aliyuncs.com')
+})
+
 it('shows the active connection prerequisite in the settings header', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
     ...settings, hasKey: true, transportMode: 'omni', ready: false, errorCode: 'WORKSPACE_ID_REQUIRED',
@@ -87,6 +105,8 @@ it('shows the Classic narration fallback in a saved Singapore setup without V3 v
   }))))
   render(<LiveVoiceSettings {...stubSettingsProps} />)
   await screen.findByText('API Key 已配置。')
+  expect(Array.from(document.querySelectorAll('[data-voice-card]'), card => card.getAttribute('data-voice-card')))
+    .toEqual(['connection', 'tts', 'realtime', 'microphone-tester'])
   const narration = within(screen.getByRole('radiogroup', { name: zh['settings.tts.voice'] }))
   const classic = narration.getByRole('radio', { name: /龙安欢（经典）/u })
   expect(classic.getAttribute('aria-checked')).toBe('true')

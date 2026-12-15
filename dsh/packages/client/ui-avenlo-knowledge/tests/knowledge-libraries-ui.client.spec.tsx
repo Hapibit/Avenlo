@@ -5,6 +5,7 @@ import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { KnowledgeFileDetail, KnowledgeLibrarySummary, WorkspaceLibraryBinding } from '@deepseek-ai/dsh-avenlo-knowledge/types'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
+import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import { act, useSyncExternalStore, type ComponentProps } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
@@ -280,6 +281,19 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
       await vi.waitFor(() => {
         expect(container.textContent).toContain(zh.fileVectorized)
       })
+      const search = container.querySelector<HTMLInputElement>('input[type="search"]')
+      const files = [...container.querySelectorAll('summary')].find(el => el.textContent?.includes(zh.fileDetails))
+      const engines = [...container.querySelectorAll('summary')].find(el => el.textContent === zh.engineSectionHeading)
+      assert(search && files && engines)
+      expect(search.closest('details')).toBeNull()
+      expect(search.compareDocumentPosition(files) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+      expect(files.closest('details')?.open).toBe(false)
+      expect(engines.closest('details')?.open).toBe(false)
+      await setInputValue(search, 'needle')
+      await act(async () => { search.form?.requestSubmit() })
+      expect(vi.mocked(libraries.searchLibrary).mock.calls[0]?.slice(0, 2)).toEqual([lib1Id, 'needle'])
+      await act(async () => { files.click() })
+      expect(files.closest('details')?.open).toBe(true)
       // Vector badges + backfill banner for 1 lexical-only file in local vector mode.
       expect(container.textContent).toContain(zh.fileLexicalOnly)
       expect(container.textContent).toContain(formatZh('embeddingBackfillHint', { count: 1 }))
@@ -291,14 +305,16 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
       expect(container.textContent?.split(zh.workspaceScopeSectionHint).length).toBe(2)
 
       // Toggle second library checkbox ON.
-      const checkboxes = [...container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')]
+      const checkboxes = [...container.querySelectorAll<HTMLInputElement>('section[aria-label="' + zh.libraryAttachedTitle + '"] input[type="checkbox"]')]
       expect(checkboxes.length).toBeGreaterThanOrEqual(2)
       const secondBox = checkboxes[1]
       assert(secondBox)
       await act(async () => { secondBox.click() })
       expect(setWorkspaceLibraries).toHaveBeenCalledWith('ws-alpha', [lib1Id, lib2Id], lib1Id, expect.anything())
 
-      // Create new library -> rename -> delete.
+      // Create new library -> rename -> delete (each mutation triggers exactly 1 shelf listLibraries reload).
+      const listLibrariesMock = libraries.listLibraries
+      const callsBeforeMutations = vi.mocked(listLibrariesMock).mock.calls.length
       const newInput = container.querySelector<HTMLInputElement>(`input[placeholder="${zh.libraryNewPlaceholder}"]`)
       assert(newInput)
       await setInputValue(newInput, '新建测试库')
@@ -306,6 +322,10 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
       assert(createBtn)
       await act(async () => { createBtn.click() })
       expect(createLibrary).toHaveBeenCalledWith('新建测试库', expect.anything())
+      expect(container.querySelector('#knowledge-manage-library-select')?.textContent).toBe('新建测试库')
+      expect(container.textContent).not.toContain('0 份文档')
+      expect(container.textContent).not.toContain('已索引 0 个文档')
+      expect(vi.mocked(listLibrariesMock)).toHaveBeenCalledTimes(callsBeforeMutations + 1)
 
       const renameBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent === zh.libraryRenameButton)
       assert(renameBtn)
@@ -317,6 +337,7 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
       assert(saveRenameBtn)
       await act(async () => { saveRenameBtn.click() })
       expect(renameLibrary).toHaveBeenCalledWith(lib3Id, '重命名后库', expect.anything())
+      expect(vi.mocked(listLibrariesMock)).toHaveBeenCalledTimes(callsBeforeMutations + 2)
 
       const deleteBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent === zh.libraryDeleteButton)
       assert(deleteBtn)
@@ -325,6 +346,7 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
       assert(confirmDeleteBtn)
       await act(async () => { confirmDeleteBtn.click() })
       expect(deleteLibrary).toHaveBeenCalledWith(lib3Id, expect.anything())
+      expect(vi.mocked(listLibrariesMock)).toHaveBeenCalledTimes(callsBeforeMutations + 3)
     } finally {
       embedding.dispose()
     }
@@ -429,7 +451,7 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
       expect(container.textContent).toContain(zh.libraryGlobalHint)
       expect(container.textContent).toContain(zh.uploadHelp)
       expect(container.textContent).toContain(zh.workspaceScopeSectionHint)
-      expect(container.querySelector('input[type="file"][aria-label="上传资料"]')).not.toBeNull()
+      expect(container.querySelector('input[type="file"][aria-label="上传文档"]')).not.toBeNull()
       const shelfIndex = container.innerHTML.indexOf(zh.librariesShelfTitle)
       const uploadIndex = container.innerHTML.indexOf(zh.uploadTitle)
       const scopeIndex = container.innerHTML.indexOf(zh.workspaceScopeSectionTitle)
@@ -1166,6 +1188,720 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
       await vi.waitFor(() => {
         expect(document.body.querySelector('[role="dialog"]')?.textContent).toContain(zh.uploadIndexedGlobal)
       })
+    } finally {
+      embedding.dispose()
+    }
+  })
+
+  it('degrades to WorkspaceSelection on structured knowledge/libraries-unsupported error and recovers on reset or engine change', async () => {
+    const libId = '11111111-1111-4111-8111-111111111111'
+    const sessionId = SessionId('unsupported-backend-session')
+    const unsupportedError = new RemoteError('knowledge/libraries-unsupported', 'Codfish backend does not support libraries', {})
+    const catalog: readonly KnowledgeLibrarySummary[] = [{
+      id: libId,
+      name: '恢复后的资料库',
+      fileCount: 1,
+      indexedFileCount: 1,
+      totalChunks: 2,
+      lastSyncedAt: '2026-12-01T00:00:00.000Z',
+      attachedWorkspaceIds: ['ws-alpha'],
+    }]
+
+    let supported = false
+    const resetListeners = new Set<() => void>()
+    const subscribeReset = (listener: () => void) => {
+      resetListeners.add(listener)
+      return () => { resetListeners.delete(listener) }
+    }
+    const workspaceStatus = vi.fn(async () => ({
+      workspaceRoot: '/repo/alpha',
+      workspaceHash: 'codfish-hash',
+      indexedFileCount: 1,
+      ocrRequiredFiles: [],
+      errorFiles: [],
+      skippedLargeFiles: 0,
+      totalChunks: 2,
+      lastSyncedAt: '2026-12-01T00:00:00.000Z',
+    }))
+    const workspaceFiles = vi.fn(async () => ({
+      total: 1,
+      offset: 0,
+      undocumentedOversizedCount: 0,
+      items: [{
+        path: 'codfish-fallback.md',
+        format: 'text' as const,
+        size: 64,
+        status: 'indexed' as const,
+        chunkCount: 2,
+      }],
+    }))
+    const libraries: KnowledgeLibraryActions = {
+      listLibraries: vi.fn(async () => {
+        if (!supported) throw unsupportedError
+        return catalog
+      }),
+      createLibrary: vi.fn(),
+      renameLibrary: vi.fn(),
+      deleteLibrary: vi.fn(),
+      workspaceLibraries: vi.fn(async (wsId: string): Promise<WorkspaceLibraryBinding> => {
+        if (!supported) throw unsupportedError
+        return { workspaceId: wsId, attachedLibraryIds: [libId], defaultLibraryId: libId, libraries: catalog }
+      }),
+      setWorkspaceLibraries: vi.fn(),
+      libraryStatus: vi.fn(async () => ({
+        workspaceRoot: '',
+        workspaceHash: 'raglite-hash',
+        indexedFileCount: 1,
+        ocrRequiredFiles: [],
+        errorFiles: [],
+        skippedLargeFiles: 0,
+        totalChunks: 2,
+        lastSyncedAt: '2026-12-01T00:00:00.000Z',
+        raglite: true as const,
+      })),
+      libraryFiles: vi.fn(async () => ({
+        total: 1,
+        offset: 0,
+        undocumentedOversizedCount: 0,
+        items: [{
+          path: '.avenlo/knowledge/recovered.md',
+          format: 'text' as const,
+          size: 48,
+          status: 'indexed' as const,
+          chunkCount: 2,
+          libraryId: libId,
+          libraryName: '恢复后的资料库',
+        }],
+      })),
+      syncLibrary: vi.fn(),
+      searchLibrary: vi.fn(),
+      removeLibraryOriginal: vi.fn(),
+    }
+
+    const profileStore = createSnapshotStore({
+      status: 'ready' as const,
+      value: {
+        embeddingMode: 'lexical',
+        ragflow: { endpoint: 'http://127.0.0.1:9380', workspaceDatasets: { 'ws-alpha': 'ds-alpha' } },
+      } satisfies KnowledgeProfileConfig,
+      base: {},
+      user: { embeddingMode: 'lexical' },
+      writable: true,
+      revision: 1,
+    })
+    const profile: ConfigForm<KnowledgeProfileConfig> = {
+      getSnapshot: () => profileStore.getSnapshot(),
+      subscribe: listener => profileStore.subscribe(listener),
+      mutate: vi.fn(async () => {
+        const snap = profileStore.getSnapshot()
+        profileStore.set({ ...snap, revision: (snap.revision ?? 0) + 1 })
+        return true
+      }),
+      set: vi.fn(),
+      unset: vi.fn(),
+    }
+    let ragflowConnActive = false
+    const ragflow = {
+      profile,
+      connection: vi.fn(async () => ({
+        active: ragflowConnActive,
+        endpoint: 'http://127.0.0.1:9380',
+        keyConfigured: true,
+      })),
+      setKey: vi.fn(async () => true),
+      create: vi.fn(async () => 'ds-new'),
+    }
+    const embedding = createEmbeddingSettings(profile)
+    root = createRoot(container)
+    try {
+      await act(async () => {
+        root?.render(
+          <KnowledgeSettings
+            t={formatZh}
+            useSettingsSession={select => select(sessionId)}
+            useWorkspaces={select => select(workspacesFor(sessionId, '/repo/alpha', 'ws-alpha'))}
+            libraries={libraries}
+            ragflow={ragflow}
+            subscribeReset={subscribeReset}
+            workspaceStatus={workspaceStatus}
+            workspaceFiles={workspaceFiles}
+            uploadWorkspaceFile={vi.fn()}
+            syncWorkspace={vi.fn()}
+            searchWorkspaceIndex={vi.fn()}
+            embedding={embedding.actions}
+            useEmbeddingSettings={selector => selector(useSyncExternalStore(
+              listener => embedding.store.subscribe(listener),
+              () => embedding.store.getSnapshot(),
+            ))}
+          />,
+        )
+      })
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain('codfish-fallback.md')
+      })
+      expect(workspaceStatus).toHaveBeenCalledWith('ws-alpha', expect.any(AbortSignal))
+      expect(container.textContent).not.toContain(zh.librariesShelfTitle)
+
+      // 1. Recovery via subscribeReset once backend switches to RAGLite.
+      supported = true
+      await act(async () => {
+        for (const listener of resetListeners) listener()
+      })
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain(zh.librariesShelfTitle)
+        expect(container.textContent).toContain('.avenlo/knowledge/recovered.md')
+      })
+
+      // 2. Recovery via engine settings change (onBackendChanged from RagflowSettings) while degraded in WorkspaceSelection.
+      supported = false
+      ragflowConnActive = true
+      await act(async () => {
+        root?.render(
+          <KnowledgeSettings
+            t={formatZh}
+            useSettingsSession={select => select(sessionId)}
+            useWorkspaces={select => select(workspacesFor(sessionId, '/repo/alpha', 'ws-alpha'))}
+            libraries={libraries}
+            ragflow={{ ...ragflow }}
+            subscribeReset={subscribeReset}
+            workspaceStatus={workspaceStatus}
+            workspaceFiles={workspaceFiles}
+            uploadWorkspaceFile={vi.fn()}
+            syncWorkspace={vi.fn()}
+            searchWorkspaceIndex={vi.fn()}
+            embedding={embedding.actions}
+            useEmbeddingSettings={selector => selector(useSyncExternalStore(
+              listener => embedding.store.subscribe(listener),
+              () => embedding.store.getSnapshot(),
+            ))}
+          />,
+        )
+      })
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain(zh.ragflowDisableButton)
+      })
+      supported = true
+      ragflowConnActive = false
+      const disableBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent === zh.ragflowDisableButton)
+      assert(disableBtn)
+      await act(async () => { disableBtn.click() })
+      const confirmDisableBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent === zh.ragflowDisableConfirm)
+      assert(confirmDisableBtn)
+      await act(async () => { confirmDisableBtn.click() })
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain(zh.librariesShelfTitle)
+        expect(container.textContent).toContain('.avenlo/knowledge/recovered.md')
+      })
+    } finally {
+      embedding.dispose()
+    }
+  })
+
+  it('defers shelf listLibraries until workspaceLibraries resolves so listLibraries[0] never hijacks defaultLibraryId', async () => {
+    const firstLibId = '11111111-1111-4111-8111-111111111111'
+    const defaultLibId = '22222222-2222-4222-8222-222222222222'
+    const sessionId = SessionId('defer-shelf-session')
+    const catalog: readonly KnowledgeLibrarySummary[] = [
+      {
+        id: firstLibId,
+        name: '全局第一库',
+        fileCount: 1,
+        indexedFileCount: 1,
+        totalChunks: 1,
+        lastSyncedAt: '2026-12-01T00:00:00.000Z',
+        attachedWorkspaceIds: [],
+      },
+      {
+        id: defaultLibId,
+        name: '工作区默认库',
+        fileCount: 2,
+        indexedFileCount: 2,
+        totalChunks: 4,
+        lastSyncedAt: '2026-12-01T00:00:00.000Z',
+        attachedWorkspaceIds: ['ws-alpha'],
+      },
+    ]
+
+    const bindingDeferred = Promise.withResolvers<WorkspaceLibraryBinding>()
+    const listLibraries = vi.fn(async () => catalog)
+    const workspaceLibraries = vi.fn(() => bindingDeferred.promise)
+    const libraryStatus = vi.fn(async (libraryId: string) => ({
+      workspaceRoot: '',
+      workspaceHash: 'hash-' + libraryId.slice(0, 8),
+      indexedFileCount: libraryId === defaultLibId ? 2 : 1,
+      ocrRequiredFiles: [],
+      errorFiles: [],
+      skippedLargeFiles: 0,
+      totalChunks: libraryId === defaultLibId ? 4 : 1,
+      lastSyncedAt: '2026-12-01T00:00:00.000Z',
+      raglite: true as const,
+    }))
+    const libraryFiles = vi.fn(async (libraryId: string) => ({
+      total: 1,
+      offset: 0,
+      undocumentedOversizedCount: 0,
+      items: [{
+        path: libraryId === defaultLibId ? '.avenlo/knowledge/default-doc.md' : '.avenlo/knowledge/first-doc.md',
+        format: 'text' as const,
+        size: 32,
+        status: 'indexed' as const,
+        chunkCount: 1,
+        libraryId,
+      }],
+    }))
+    const libraries: KnowledgeLibraryActions = {
+      listLibraries,
+      createLibrary: vi.fn(),
+      renameLibrary: vi.fn(),
+      deleteLibrary: vi.fn(),
+      workspaceLibraries,
+      setWorkspaceLibraries: vi.fn(),
+      libraryStatus,
+      libraryFiles,
+      syncLibrary: vi.fn(),
+      searchLibrary: vi.fn(),
+      removeLibraryOriginal: vi.fn(),
+    }
+
+    const profileStore = createSnapshotStore({
+      status: 'ready' as const,
+      value: { embeddingMode: 'lexical' } satisfies KnowledgeProfileConfig,
+      base: {},
+      user: { embeddingMode: 'lexical' },
+      writable: true,
+      revision: 1,
+    })
+    const profile: ConfigForm<KnowledgeProfileConfig> = {
+      getSnapshot: () => profileStore.getSnapshot(),
+      subscribe: listener => profileStore.subscribe(listener),
+      mutate: vi.fn().mockResolvedValue(true),
+      set: vi.fn(),
+      unset: vi.fn(),
+    }
+    const embedding = createEmbeddingSettings(profile)
+    const pendingWorkspaces: WorkspaceState = {
+      items: [],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+      state: 'idle',
+      phase: 'pending',
+      error: null,
+    }
+    const readyWorkspaces = workspacesFor(sessionId, '/repo/alpha', 'ws-alpha')
+    root = createRoot(container)
+    const renderWith = (wsState: WorkspaceState) => act(async () => {
+      root?.render(
+        <KnowledgeSettings
+          t={formatZh}
+          useSettingsSession={select => select(sessionId)}
+          useWorkspaces={select => select(wsState)}
+          libraries={libraries}
+          workspaceStatus={vi.fn()}
+          workspaceFiles={vi.fn()}
+          uploadWorkspaceFile={vi.fn()}
+          syncWorkspace={vi.fn()}
+          searchWorkspaceIndex={vi.fn()}
+          embedding={embedding.actions}
+          useEmbeddingSettings={selector => selector(useSyncExternalStore(
+            listener => embedding.store.subscribe(listener),
+            () => embedding.store.getSnapshot(),
+          ))}
+        />,
+      )
+    })
+
+    try {
+      // Phase 1: workspaces still loading -> shelf MUST NOT call listLibraries yet.
+      await renderWith(pendingWorkspaces)
+      expect(listLibraries).not.toHaveBeenCalled()
+      expect(workspaceLibraries).not.toHaveBeenCalled()
+
+      // Phase 2: workspaces ready -> synchronously derives effectiveWorkspaceId without 1-frame lag, still defers listLibraries.
+      await renderWith(readyWorkspaces)
+      expect(workspaceLibraries).toHaveBeenCalledWith('ws-alpha', expect.any(AbortSignal))
+      expect(listLibraries).not.toHaveBeenCalled()
+
+      // Phase 3: workspaceLibraries resolves with defaultLibraryId !== listLibraries[0].id -> shelf unlocks and keeps defaultLibraryId.
+      await act(async () => {
+        bindingDeferred.resolve({
+          workspaceId: 'ws-alpha',
+          attachedLibraryIds: [defaultLibId],
+          defaultLibraryId: defaultLibId,
+          libraries: catalog,
+        })
+      })
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain('.avenlo/knowledge/default-doc.md')
+      })
+      expect(listLibraries).toHaveBeenCalledTimes(1)
+      const manageSelect = container.querySelector<HTMLButtonElement>('#knowledge-manage-library-select')
+      assert(manageSelect)
+      expect(manageSelect.getAttribute('data-selected-value')).toBe(defaultLibId)
+      expect(libraryStatus).toHaveBeenCalledWith(defaultLibId, expect.any(AbortSignal))
+      expect(libraryStatus).not.toHaveBeenCalledWith(firstLibId, expect.any(AbortSignal))
+    } finally {
+      embedding.dispose()
+    }
+  })
+
+  it('unlocks global shelf on workspaceLibraries network error and restores binding via explicit retry button', async () => {
+    const lib1Id = '11111111-1111-4111-8111-111111111111'
+    const lib2Id = '22222222-2222-4222-8222-222222222222'
+    const sessionId = SessionId('binding-retry-session')
+    const catalog: readonly KnowledgeLibrarySummary[] = [
+      {
+        id: lib1Id,
+        name: '共享文档库',
+        fileCount: 1,
+        indexedFileCount: 1,
+        totalChunks: 2,
+        lastSyncedAt: '2026-12-01T00:00:00.000Z',
+        attachedWorkspaceIds: [],
+      },
+      {
+        id: lib2Id,
+        name: '专项知识库',
+        fileCount: 1,
+        indexedFileCount: 1,
+        totalChunks: 3,
+        lastSyncedAt: '2026-12-01T00:00:00.000Z',
+        attachedWorkspaceIds: ['ws-alpha'],
+      },
+    ]
+
+    const listLibraries = vi.fn(async () => catalog)
+    const workspaceLibraries = vi.fn<KnowledgeLibraryActions['workspaceLibraries']>()
+      .mockRejectedValueOnce(new Error('Failed to fetch'))
+      .mockResolvedValueOnce({
+        workspaceId: 'ws-alpha',
+        attachedLibraryIds: [lib2Id],
+        defaultLibraryId: lib2Id,
+        libraries: catalog,
+      })
+    const libraries: KnowledgeLibraryActions = {
+      listLibraries,
+      createLibrary: vi.fn(),
+      renameLibrary: vi.fn(),
+      deleteLibrary: vi.fn(),
+      workspaceLibraries,
+      setWorkspaceLibraries: vi.fn(),
+      libraryStatus: vi.fn(async () => ({
+        workspaceRoot: '',
+        workspaceHash: 'hash-global',
+        indexedFileCount: 1,
+        ocrRequiredFiles: [],
+        errorFiles: [],
+        skippedLargeFiles: 0,
+        totalChunks: 2,
+        lastSyncedAt: '2026-12-01T00:00:00.000Z',
+        raglite: true as const,
+      })),
+      libraryFiles: vi.fn(async () => ({
+        total: 1,
+        offset: 0,
+        undocumentedOversizedCount: 0,
+        items: [{
+          path: '.avenlo/knowledge/global-shelf.md',
+          format: 'text' as const,
+          size: 40,
+          status: 'indexed' as const,
+          chunkCount: 2,
+          libraryId: lib1Id,
+        }],
+      })),
+      syncLibrary: vi.fn(),
+      searchLibrary: vi.fn(),
+      removeLibraryOriginal: vi.fn(),
+    }
+
+    const profileStore = createSnapshotStore({
+      status: 'ready' as const,
+      value: { embeddingMode: 'lexical' } satisfies KnowledgeProfileConfig,
+      base: {},
+      user: { embeddingMode: 'lexical' },
+      writable: true,
+      revision: 1,
+    })
+    const profile: ConfigForm<KnowledgeProfileConfig> = {
+      getSnapshot: () => profileStore.getSnapshot(),
+      subscribe: listener => profileStore.subscribe(listener),
+      mutate: vi.fn().mockResolvedValue(true),
+      set: vi.fn(),
+      unset: vi.fn(),
+    }
+    const embedding = createEmbeddingSettings(profile)
+    root = createRoot(container)
+    try {
+      await act(async () => {
+        root?.render(
+          <KnowledgeSettings
+            t={formatZh}
+            useSettingsSession={select => select(sessionId)}
+            useWorkspaces={select => select(workspacesFor(sessionId, '/repo/alpha', 'ws-alpha'))}
+            libraries={libraries}
+            workspaceStatus={vi.fn()}
+            workspaceFiles={vi.fn()}
+            uploadWorkspaceFile={vi.fn()}
+            syncWorkspace={vi.fn()}
+            searchWorkspaceIndex={vi.fn()}
+            embedding={embedding.actions}
+            useEmbeddingSettings={selector => selector(useSyncExternalStore(
+              listener => embedding.store.subscribe(listener),
+              () => embedding.store.getSnapshot(),
+            ))}
+          />,
+        )
+      })
+      // Network failure unlocks shelf so global library remains accessible while showing retry button in binding card.
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain('.avenlo/knowledge/global-shelf.md')
+      })
+      expect(listLibraries).toHaveBeenCalledTimes(1)
+      expect(workspaceLibraries).toHaveBeenCalledTimes(1)
+      const bindingSection = container.querySelector(`section[aria-label="${zh.libraryAttachedTitle}"]`)
+      assert(bindingSection)
+      expect(bindingSection.querySelector('[role="alert"]')?.textContent).toContain('Failed to fetch')
+      const retryBtn = [...bindingSection.querySelectorAll('button')].find(btn => btn.textContent === zh.retryStatus)
+      assert(retryBtn)
+
+      // Clicking retry restores workspace binding cleanly.
+      await act(async () => { retryBtn.click() })
+      await vi.waitFor(() => {
+        expect(bindingSection.querySelector('[role="alert"]')).toBeNull()
+        expect(bindingSection.querySelector('#knowledge-default-library-select')?.getAttribute('data-selected-value')).toBe(lib2Id)
+      })
+      expect(workspaceLibraries).toHaveBeenCalledTimes(2)
+    } finally {
+      embedding.dispose()
+    }
+  })
+
+  it('keeps controlled workspace identity unified across WorkspaceScopeSection remounts (ragflowActive toggle and reset)', async () => {
+    const wsAlpha = brandString<WorkspaceId>('ws-alpha')
+    const wsBeta = brandString<WorkspaceId>('ws-beta')
+    const sessAlpha = SessionId('sess-alpha-controlled')
+    const libId = '11111111-1111-4111-8111-111111111111'
+    const twoWorkspaces: WorkspaceState = {
+      items: [
+        { workspaceId: wsAlpha, path: '/repo/alpha', title: 'Alpha Repo', sessionIds: [sessAlpha], createdAt: '', updatedAt: '' },
+        { workspaceId: wsBeta, path: '/repo/beta', title: 'Beta Repo', sessionIds: [], createdAt: '', updatedAt: '' },
+      ],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+      state: 'idle',
+      phase: 'ready',
+      error: null,
+    }
+    const catalog: readonly KnowledgeLibrarySummary[] = [{
+      id: libId,
+      name: '共享规范库',
+      fileCount: 1,
+      indexedFileCount: 1,
+      totalChunks: 2,
+      lastSyncedAt: '2026-12-01T00:00:00.000Z',
+      attachedWorkspaceIds: [wsAlpha, wsBeta],
+    }]
+    const resetListeners = new Set<() => void>()
+    const subscribeReset = (listener: () => void) => {
+      resetListeners.add(listener)
+      return () => { resetListeners.delete(listener) }
+    }
+    const syncLibrary = vi.fn(async () => ({
+      workspaceRoot: '',
+      workspaceHash: 'h',
+      added: [],
+      updated: [],
+      removed: [],
+      unchangedCount: 1,
+      ocrRequired: [],
+      errors: [],
+      skippedLargeFiles: 0,
+      indexedFileCount: 1,
+      totalChunks: 2,
+      syncedAt: '2026-12-01T01:00:00.000Z',
+    }))
+    const workspaceLibraries = vi.fn(async (wsId: string): Promise<WorkspaceLibraryBinding> => ({
+      workspaceId: wsId,
+      attachedLibraryIds: [libId],
+      defaultLibraryId: libId,
+      libraries: catalog,
+    }))
+    const workspaceStatus = vi.fn(async (wsId: string) => ({
+      workspaceRoot: wsId === wsBeta ? '/repo/beta' : '/repo/alpha',
+      workspaceHash: `hash-${wsId}`,
+      indexedFileCount: 1,
+      ocrRequiredFiles: [],
+      errorFiles: [],
+      skippedLargeFiles: 0,
+      totalChunks: 2,
+      lastSyncedAt: '2026-12-01T00:00:00.000Z',
+    }))
+    const libraries: KnowledgeLibraryActions = {
+      listLibraries: vi.fn(async () => catalog),
+      createLibrary: vi.fn(),
+      renameLibrary: vi.fn(),
+      deleteLibrary: vi.fn(),
+      workspaceLibraries,
+      setWorkspaceLibraries: vi.fn(),
+      libraryStatus: vi.fn(async () => ({
+        workspaceRoot: '',
+        workspaceHash: 'hash-lib',
+        indexedFileCount: 1,
+        ocrRequiredFiles: [],
+        errorFiles: [],
+        skippedLargeFiles: 0,
+        totalChunks: 2,
+        lastSyncedAt: '2026-12-01T00:00:00.000Z',
+        raglite: true as const,
+      })),
+      libraryFiles: vi.fn(async () => ({
+        total: 1,
+        offset: 0,
+        undocumentedOversizedCount: 0,
+        items: [{
+          path: '.avenlo/knowledge/shared-doc.md',
+          format: 'text' as const,
+          size: 48,
+          status: 'indexed' as const,
+          chunkCount: 2,
+          libraryId: libId,
+        }],
+      })),
+      syncLibrary,
+      searchLibrary: vi.fn(),
+      removeLibraryOriginal: vi.fn(),
+    }
+
+    // Only ws-beta is Bailian-authorized, so embeddingBackfillHint proves LibraryDetails tracks ws-beta.
+    const profileStore = createSnapshotStore({
+      status: 'ready' as const,
+      value: {
+        embeddingMode: 'bailian',
+        bailianEmbedding: { region: 'beijing', model: 'text-embedding-v4', workspaceIds: [wsBeta] },
+        ragflow: {
+          endpoint: 'http://127.0.0.1:9380',
+          workspaceDatasets: { [wsAlpha]: 'ds-alpha', [wsBeta]: 'ds-beta' },
+        },
+      } satisfies KnowledgeProfileConfig,
+      base: {},
+      user: {
+        embeddingMode: 'bailian',
+        bailianEmbedding: { region: 'beijing', model: 'text-embedding-v4', workspaceIds: [wsBeta] },
+      },
+      writable: true,
+      revision: 1,
+    })
+    const profile: ConfigForm<KnowledgeProfileConfig> = {
+      getSnapshot: () => profileStore.getSnapshot(),
+      subscribe: listener => profileStore.subscribe(listener),
+      mutate: vi.fn(async () => {
+        const snap = profileStore.getSnapshot()
+        profileStore.set({ ...snap, revision: (snap.revision ?? 0) + 1 })
+        return true
+      }),
+      set: vi.fn(),
+      unset: vi.fn(),
+    }
+    const ragflow = {
+      profile,
+      connection: vi.fn(async () => ({
+        active: true,
+        endpoint: 'http://127.0.0.1:9380',
+        keyConfigured: true,
+      })),
+      setKey: vi.fn(async () => true),
+      create: vi.fn(async () => 'ds-created'),
+    }
+    const embedding = createEmbeddingSettings(profile)
+    const backfillHint = formatZh('embeddingBackfillHint', { count: 1 })
+    root = createRoot(container)
+    try {
+      await act(async () => {
+        root?.render(
+          <KnowledgeSettings
+            t={formatZh}
+            useSettingsSession={select => select(sessAlpha)}
+            useWorkspaces={select => select(twoWorkspaces)}
+            libraries={libraries}
+            ragflow={ragflow}
+            subscribeReset={subscribeReset}
+            workspaceStatus={workspaceStatus}
+            workspaceFiles={vi.fn(async () => ({ total: 0, offset: 0, undocumentedOversizedCount: 0, items: [] }))}
+            uploadWorkspaceFile={vi.fn()}
+            syncWorkspace={vi.fn()}
+            searchWorkspaceIndex={vi.fn()}
+            embedding={embedding.actions}
+            useEmbeddingSettings={selector => selector(useSyncExternalStore(
+              listener => embedding.store.subscribe(listener),
+              () => embedding.store.getSnapshot(),
+            ))}
+          />,
+        )
+      })
+      // Disable active RAGFlow once so WorkspaceScopeSection mounts and reconnect button stays available.
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain(zh.ragflowDisableButton)
+      })
+      const clickButton = async (label: string) => {
+        const btn = [...container.querySelectorAll('button')].find(item => item.textContent === label)
+        assert(btn, `Expected button "${label}"`)
+        await act(async () => { btn.click() })
+      }
+      await clickButton(zh.ragflowDisableButton)
+      await clickButton(zh.ragflowDisableConfirm)
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain('.avenlo/knowledge/shared-doc.md')
+      })
+      expect(container.querySelector('#knowledge-workspace-select')?.getAttribute('data-selected-value')).toBe(wsAlpha)
+      expect(container.textContent).not.toContain(backfillHint)
+
+      // Switch workspace dropdown from ws-alpha -> ws-beta.
+      const wsSelect = container.querySelector<HTMLButtonElement>('#knowledge-workspace-select')
+      assert(wsSelect)
+      await act(async () => { wsSelect.click() })
+      const betaOption = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')]
+        .find(item => item.textContent?.trim() === 'Beta Repo')
+      assert(betaOption)
+      await act(async () => { betaOption.click() })
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain(backfillHint)
+      })
+      expect(container.querySelector('#knowledge-workspace-select')?.getAttribute('data-selected-value')).toBe(wsBeta)
+
+      // Unmount WorkspaceScopeSection via ragflowActive = true (Reconnect RAGFlow).
+      await clickButton(zh.ragflowReconnectButton)
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain(zh.ragflowDisableButton)
+      })
+      expect(container.querySelector('#knowledge-workspace-select')?.getAttribute('data-selected-value')).toBe(wsBeta)
+      expect(workspaceStatus).toHaveBeenLastCalledWith(wsBeta, expect.any(AbortSignal))
+      const ragflowSection = container.querySelector(`section[aria-label="${zh.ragflowTitle}"]`)
+      assert(ragflowSection)
+      const ragflowDatasetInput = ragflowSection.querySelector<HTMLInputElement>('input[type="text"]')
+      expect(ragflowDatasetInput?.value).toBe('ds-beta')
+
+      // Remount WorkspaceScopeSection via ragflowActive = false (Disable RAGFlow again).
+      workspaceLibraries.mockClear()
+      await clickButton(zh.ragflowDisableButton)
+      await clickButton(zh.ragflowDisableConfirm)
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain(zh.librariesShelfTitle)
+        expect(container.textContent).toContain(backfillHint)
+      })
+      expect(container.querySelector('#knowledge-workspace-select')?.getAttribute('data-selected-value')).toBe(wsBeta)
+      expect(workspaceLibraries).toHaveBeenCalledWith(wsBeta, expect.any(AbortSignal))
+      expect(workspaceLibraries).not.toHaveBeenCalledWith(wsAlpha, expect.any(AbortSignal))
+
+      // Trigger reset and verify LibraryDetails sync + workspace selector still stay bound to ws-beta.
+      await act(async () => {
+        for (const listener of resetListeners) listener()
+      })
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain(backfillHint)
+      })
+      expect(container.querySelector('#knowledge-workspace-select')?.getAttribute('data-selected-value')).toBe(wsBeta)
+      await clickButton(zh.syncButton)
+      expect(syncLibrary).toHaveBeenCalledWith(libId, wsBeta, expect.any(AbortSignal))
     } finally {
       embedding.dispose()
     }

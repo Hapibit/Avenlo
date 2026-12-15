@@ -3,7 +3,7 @@ import type { Agent, Inbox, InboxState } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { SessionControlController } from '../src/control.ts'
 import type { SessionControlFrame } from '../src/types.ts'
 import {
@@ -44,6 +44,14 @@ function message(text: string, source: 'user' | 'plugin' = 'user') {
     content: [{ type: 'text', text }],
     source: source === 'user' ? { kind: 'user' } : { kind: 'fixture' },
   })
+}
+
+function readNextTurnLength(frame: SessionControlFrame | undefined): number {
+  if (frame?.type !== 'projection' || frame.key !== 'inbox') return -1
+  const val = frame.value
+  if (typeof val !== 'object' || val === null || Array.isArray(val)) return -1
+  const nextTurn = (val as Readonly<Record<string, unknown>>)['next-turn']
+  return Array.isArray(nextTurn) ? nextTurn.length : -1
 }
 
 describe('Session control Inbox projection', () => {
@@ -418,6 +426,131 @@ describe('Session control Inbox projection', () => {
       activeSubagentCount: 0,
     })
     expect(list.summaryFor(root.session).activeSubagentCount).toBeUndefined()
+
+    abort.abort()
+  })
+
+  it('coalesces per-key frames above coalesceThreshold, bounds queue at highWaterMark, and preserves small-burst FIFO', async () => {
+    const { ctx, inbox } = await harness()
+    const control = new SessionControlController(ctx, { coalesceThreshold: 4, highWaterMark: 5 })
+    const abort = new AbortController()
+    const iterator = control.control(abort.signal)[Symbol.asyncIterator]()
+    const opened = await iterator.next()
+    expect(opened.value).toMatchObject({ type: 'baseline' })
+
+    // 1. Small burst below coalesceThreshold (3 frames) preserves FIFO!
+    const m1 = message('fifo-1')
+    const m2 = message('fifo-2')
+    const m3 = message('fifo-3')
+    inbox.append('next-turn', m1)
+    inbox.append('next-turn', m2)
+    inbox.append('next-turn', m3)
+    const smallBurst: SessionControlFrame[] = []
+    for (let i = 0; i < 3; i += 1) {
+      const next = await iterator.next()
+      if (!next.done) smallBurst.push(next.value)
+    }
+    expect(smallBurst).toHaveLength(3)
+    expect(smallBurst.map(readNextTurnLength)).toEqual([1, 2, 3])
+
+    // 2. Burst above coalesceThreshold coalesces repeated frames for the same (sessionId, key) to latest state.
+    for (let i = 0; i < 10; i += 1) {
+      inbox.append('next-turn', message(`coalesce-${i}`))
+    }
+    const coalescedFrames: SessionControlFrame[] = []
+    // With coalesceThreshold = 4, only the first 4 buffered frames keep distinct slots; the 5th..10th coalesce onto slot #4!
+    for (let i = 0; i < 4; i += 1) {
+      const next = await iterator.next()
+      if (!next.done) coalescedFrames.push(next.value)
+    }
+    expect(coalescedFrames).toHaveLength(4)
+    const lastCoalesced = coalescedFrames.at(-1)
+    expect(lastCoalesced).toMatchObject({ type: 'projection', key: 'inbox' })
+    expect(readNextTurnLength(lastCoalesced)).toBe(13)
+
+    // 3. Flood distinct session keys beyond highWaterMark (5): bounds queued buffer and drops oldest keys.
+    for (let i = 0; i < 8; i += 1) {
+      const extraSession = ctx.sessions.create(SessionId(`hwm-session-${i}`))
+      extraSession.append('agent/inbox/spliced', {
+        target: 'next-turn',
+        start: 0,
+        inserted: [message(`hwm-${i}`)],
+      })
+    }
+    const afterHwm: SessionControlFrame[] = []
+    for (let i = 0; i < 5; i += 1) {
+      const next = await iterator.next()
+      if (!next.done) afterHwm.push(next.value)
+    }
+    expect(afterHwm.map(f => (f.type === 'projection' ? f.sessionId : ''))).toEqual([
+      'hwm-session-3',
+      'hwm-session-4',
+      'hwm-session-5',
+      'hwm-session-6',
+      'hwm-session-7',
+    ])
+
+    abort.abort()
+  })
+
+  it('targets single-session lifecycle/plan refreshes without O(N) scanning over unrelated cold sessions', async () => {
+    const { ctx, control, agent: root } = await harness()
+    const coldSessions = Array.from({ length: 20 }, (_, i) => ctx.sessions.create(SessionId(`cold-${i}`)))
+    const planListeners = new Set<() => void>()
+    ctx.sessionProjections.register({
+      key: 'plan',
+      stateVersion: 1,
+      stateSchema: { parse: (v: unknown) => v } as never,
+      init: () => ({ active: false, wanted: null, running: null, activeAtLastHeader: null }),
+      apply: state => state,
+      wire: {
+        viewSchema: { parse: (v: unknown) => v } as never,
+        view: state => ({ active: state.active, pending: false }),
+      },
+    })
+    let rootPlanActive = false
+    ;(ctx as { provide(name: string, value: object): void }).provide('planMode', {
+      subscribe(listener: () => void) {
+        planListeners.add(listener)
+        return () => { planListeners.delete(listener) }
+      },
+      effectiveProjection(target: Agent, base?: { active: boolean; pending: boolean }) {
+        const ownActive = target === root ? rootPlanActive : (base?.active ?? false)
+        return { active: ownActive, pending: false, effectiveActive: ownActive, inheritedActive: false }
+      },
+    })
+
+    const abort = new AbortController()
+    const iterator = control.control(abort.signal)[Symbol.asyncIterator]()
+    const opened = await iterator.next()
+    expect(opened.value).toMatchObject({ type: 'baseline' })
+
+    const cachedSnapshotSpy = vi.spyOn(ctx.sessionProjections, 'cachedSnapshot')
+    const snapshotSpy = vi.spyOn(ctx.sessionProjections, 'snapshot')
+    onTestFinished(() => {
+      cachedSnapshotSpy.mockRestore()
+      snapshotSpy.mockRestore()
+    })
+
+    // Fire planMode subscriber + single-session events; cold sessions must NOT be scanned.
+    rootPlanActive = true
+    for (const listener of planListeners) listener()
+    const frame = await iterator.next()
+    expect(frame.value).toMatchObject({
+      type: 'projection',
+      sessionId: root.id,
+      key: 'plan',
+      value: { effectiveActive: true },
+    })
+
+    root.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    const inspectedIds = new Set([
+      ...cachedSnapshotSpy.mock.calls.map(([s]) => s.id),
+      ...snapshotSpy.mock.calls.map(([s]) => s.id),
+    ])
+    for (const cold of coldSessions) {
+      expect(inspectedIds.has(cold.id)).toBe(false)
+    }
 
     abort.abort()
   })

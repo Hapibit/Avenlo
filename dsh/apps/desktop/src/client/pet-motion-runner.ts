@@ -531,13 +531,27 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
     return true
   }
 
+  const videoListCache = new WeakMap<object, readonly HTMLVideoElement[]>()
   const resolveActiveVideo = (shape: TShape): HTMLVideoElement | null => {
-    const videos = Array.from(shape.element.querySelectorAll<HTMLVideoElement>('video'))
-    return videos.find(element => !element.classList.contains('is-front') && element.currentSrc !== '')
-      ?? videos.find(element => element.currentSrc !== '')
-      ?? videos.find(element => element.classList.contains('is-front'))
-      ?? videos[0]
-      ?? null
+    let videos = videoListCache.get(shape)
+    if (videos === undefined || videos.length === 0 || videos.some(el => !el.isConnected)) {
+      videos = Array.from(shape.element.querySelectorAll<HTMLVideoElement>('video'))
+      videoListCache.set(shape, videos)
+    }
+    let fallbackFront: HTMLVideoElement | null = null
+    let fallbackAnySrc: HTMLVideoElement | null = null
+    let first: HTMLVideoElement | null = null
+    for (let i = 0; i < videos.length; i += 1) {
+      const element = videos[i]
+      if (element === undefined) continue
+      if (first === null) first = element
+      const hasSrc = element.currentSrc !== ''
+      const isFront = element.classList.contains('is-front')
+      if (!isFront && hasSrc) return element
+      if (fallbackAnySrc === null && hasSrc) fallbackAnySrc = element
+      if (fallbackFront === null && isFront) fallbackFront = element
+    }
+    return fallbackAnySrc ?? fallbackFront ?? first
   }
 
   const startMove = (shape: TShape, movement: PetMovement): void => {

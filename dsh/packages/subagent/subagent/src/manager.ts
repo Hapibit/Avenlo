@@ -8,6 +8,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { isAbsolute, resolve } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import type {} from '@deepseek-ai/dsh-plan-mode'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
@@ -16,7 +17,7 @@ import type { Agent, AgentOptions, CreateAgentOptions } from '@deepseek-ai/dsh-a
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { ReasoningEffortId, contentHasImage, createUserMessage, errorChain } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, MessageId, MessageSource } from '@deepseek-ai/dsh-llm'
-import { SessionLogOffset } from '@deepseek-ai/dsh-session'
+import { SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionId, SessionEvent, UserMessage } from '@deepseek-ai/dsh-session'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import type { SessionObservation, SessionQueryEngine } from '@deepseek-ai/dsh-session-query'
@@ -195,9 +196,10 @@ function observeStopWait<T>(wait: Promise<T>): Promise<T> {
 export class SubagentManager {
   private readonly feedbackDeliveries = new Map<UserMessage, {
     agent: Agent
-    fromSeq: number
-    nextTurn: readonly UserMessage[]
-    nextStep: readonly UserMessage[]
+    nextSeq: number
+    pending: { 'next-turn': UserMessage[]; 'next-step': UserMessage[] }
+    firstInsertion: UserMessage | undefined
+    canceled: boolean
   }>()
 
   /**
@@ -211,28 +213,44 @@ export class SubagentManager {
     for (const [original, window] of this.feedbackDeliveries) {
       if (window.agent !== agent) continue
       if (original === message) return true
-      // Session append detaches the message; accept only its exact committed insertion snapshot.
-      // oxlint-disable-next-line typescript/no-deprecated -- map the producer window to the durable insertion identity.
-      const events = agent.session.snapshotEvents().slice(window.fromSeq)
-      const canonical = JSON.stringify(original)
-      const pending = { 'next-turn': [...window.nextTurn], 'next-step': [...window.nextStep] }
-      let firstInsertion: UserMessage | undefined
-      let canceled = false
-      for (const event of events) {
-        if (event.type !== 'agent/inbox/spliced') continue
+      if (message.id !== original.id) continue
+      // Session append detaches the message; advance incrementally over committed splices via eventAt.
+      const currentSeq = agent.session.seq
+      for (let seq = window.nextSeq; seq < currentSeq; seq += 1) {
+        // oxlint-disable-next-line typescript/no-deprecated -- map the producer window to the durable insertion identity.
+        const event = agent.session.eventAt(SessionSeq(seq))
+        if (event?.type !== 'agent/inbox/spliced') continue
         const splice = event.data
-        const removed = pending[splice.target].splice(splice.start, splice.removedCount ?? 0, ...splice.inserted)
-        if (firstInsertion !== undefined && removed.includes(firstInsertion) && splice.outcome === 'canceled') canceled = true
-        firstInsertion ??= splice.inserted.find(item => JSON.stringify(item) === canonical)
+        const removed = window.pending[splice.target].splice(
+          splice.start,
+          splice.removedCount ?? 0,
+          ...splice.inserted,
+        )
+        if (
+          window.firstInsertion !== undefined
+          && removed.includes(window.firstInsertion)
+          && splice.outcome === 'canceled'
+        ) {
+          window.canceled = true
+        }
+        window.firstInsertion ??= splice.inserted.find(
+          item => item.id === original.id && isDeepStrictEqual(item, original),
+        )
       }
-      if (firstInsertion === message && !canceled) return true
+      window.nextSeq = currentSeq
+      if (window.firstInsertion === message && !window.canceled) return true
     }
     return false
   }
 
   private deliverFeedback(parent: Agent, message: UserMessage, deliver: () => void): void {
-    this.feedbackDeliveries.set(message, { agent: parent, fromSeq: parent.session.seq,
-      nextTurn: [...parent.inbox.nextTurn], nextStep: [...parent.inbox.nextStep] })
+    this.feedbackDeliveries.set(message, {
+      agent: parent,
+      nextSeq: parent.session.seq,
+      pending: { 'next-turn': [...parent.inbox.nextTurn], 'next-step': [...parent.inbox.nextStep] },
+      firstInsertion: undefined,
+      canceled: false,
+    })
     try { deliver() } finally { this.feedbackDeliveries.delete(message) }
   }
 

@@ -80,7 +80,7 @@ function collapseControlWhitespace(text: string): string {
  * @param raw - Raw library name supplied by the owner UI or workspace metadata.
  * @returns Trimmed, control-character-free library name within the character limit.
  */
-export function normalizeLibraryName(raw: string): string {
+function normalizeLibraryName(raw: string): string {
   const collapsed = collapseControlWhitespace(raw)
   if (collapsed.length === 0 || collapsed.length > MAX_LIBRARY_NAME_CHARS) {
     throw new Error(`knowledge: 资料库名称须为 1–${MAX_LIBRARY_NAME_CHARS} 个字符。`)

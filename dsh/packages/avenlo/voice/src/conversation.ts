@@ -18,7 +18,7 @@ export function presentFinalTranscript(
   if (!text) return true
   const name = input.role === 'user' ? LIVE_HEAR_COMMAND : LIVE_SAY_COMMAND
   if (input.role === 'assistant' && input.backendWorking === true) return true
-  // oxlint-disable-next-line typescript/no-deprecated -- Existing transcript deduplication inspects prior voice command records.
+  // oxlint-disable-next-line typescript/no-deprecated -- Log-only command/run dedup lacks surface/projection API.
   if (isDuplicateLiveCommand(session.snapshotEvents(), name, text)) return true
   appendLiveCommand({ session, name, text })
   return true

@@ -58,6 +58,8 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
   interface RemoteErrorDetailsMap {
     /** The owner action refers to a publication that has since changed. */
     'knowledge/version-conflict': Record<string, never>
+    /** The active knowledge backend does not support standalone library management. */
+    'knowledge/libraries-unsupported': Record<string, never>
   }
 }
 
@@ -1102,7 +1104,7 @@ export class KnowledgeUiRemote extends TypertRemoteService {
   private requireLibraries() {
     const libraries = this.manager.libraries
     if (libraries === undefined) {
-      throw new Error('knowledge: 当前知识库后端不支持独立资料库管理。')
+      throw new RemoteError('knowledge/libraries-unsupported', 'knowledge: 当前知识库后端不支持独立资料库管理。', {})
     }
     return libraries
   }

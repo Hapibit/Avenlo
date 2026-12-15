@@ -263,7 +263,6 @@
 
 ```json
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "properties": {
     "pageId": {
@@ -290,7 +289,6 @@
 
 ```json
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "properties": {
     "pageId": {
@@ -359,7 +357,6 @@
 
 ```json
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "properties": {
     "pageId": {
@@ -386,7 +383,6 @@
 
 ```json
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "properties": {
     "pageId": {
@@ -413,7 +409,6 @@
 
 ```json
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "properties": {
     "pageId": {
@@ -440,7 +435,6 @@
 
 ```json
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "oneOf": [
     {
       "type": "object",
@@ -1018,7 +1012,7 @@ pwsh 工具是 Windows 组合中 bash 执行器 seam 的 PowerShell 方言消费
     },
     "old_string": {
       "type": "string",
-      "description": "Literal text to replace."
+      "description": "Literal text to replace. On FS_EDIT_NOT_FOUND, use the returned CRLF, whitespace, and nearest-line diagnostics to adjust old_string directly instead of re-reading."
     },
     "new_string": {
       "type": "string",
@@ -1148,7 +1142,7 @@ pwsh 工具是 Windows 组合中 bash 执行器 seam 的 PowerShell 方言消费
 
 ### `grep`
 
-使用 ripgrep 正则表达式搜索文件内容。返回带行号的匹配行，并按文件分组。最多返回 250 条匹配；更大的结果会报告完整匹配列表的保存位置。
+使用 ripgrep 搜索文件（最多返回 250 条结果；溢出时执行 spill）。
 
 ```json
 {
@@ -1156,15 +1150,36 @@ pwsh 工具是 Windows 组合中 bash 执行器 seam 的 PowerShell 方言消费
   "properties": {
     "pattern": {
       "type": "string",
-      "description": "Regular expression to search for (ripgrep syntax)."
+      "description": "Regex or literal pattern."
     },
     "path": {
       "type": "string",
-      "description": "File or directory to search. Defaults to the session workspace; a relative path resolves against it."
+      "description": "Search path."
     },
     "include": {
       "type": "string",
-      "description": "One glob filter for which files to search (e.g. \"*.ts\", \"*.{js,jsx}\"). Not a list; negation is not supported."
+      "description": "Glob filter (e.g. \"*.ts\")."
+    },
+    "output_mode": {
+      "type": "string",
+      "description": "Output mode.",
+      "enum": [
+        "content",
+        "files_with_matches",
+        "count"
+      ]
+    },
+    "case_insensitive": {
+      "type": "boolean",
+      "description": "Ignore case."
+    },
+    "fixed_strings": {
+      "type": "boolean",
+      "description": "Literal match."
+    },
+    "context_lines": {
+      "type": "integer",
+      "description": "Context lines 0-20."
     }
   },
   "required": [
@@ -2103,7 +2118,7 @@ lsp 工具将提供方选择和语言服务器子进程置于 ctx.lsp 之后，�
 
 ### `subagent`
 
-将一项自包含任务委派给 subagent（在自身上下文中工作的独立 agent），用它卸载聚焦且独立的工作，例如研究、限定范围的实现或分析，以免消耗当前对话的上下文。subagent 会返回结果，但不会返回中间步骤。请提供完整、独立的提示词，因为它看不到当前对话。此工具启动独立管理的 subagent 并立即返回其 id。运行时会在任务结束时通知你。子代理通过 `send_message` 汇报结果；你可以使用 `send_message` 在运行时引导它，或在结束后继续对话。
+将一项自包含任务委派给 subagent（在自身上下文中工作），用它卸载聚焦的研究、限定范围的实现或分析，以免消耗当前对话的上下文。它只返回最终结果，而不返回中间步骤。启动受托管的 subagent 并立即返回其 id；运行时会在完成时通知你。使用 `send_message` 接收结果、在运行时引导它，或在完成后继续对话。
 
 ```json
 {
@@ -2111,11 +2126,11 @@ lsp 工具将提供方选择和语言服务器子进程置于 ctx.lsp 之后，�
   "properties": {
     "cwd": {
       "type": "string",
-      "description": "Initial child working directory. Relative paths use your current directory; omitted inherits it. Later directory changes in either agent are independent."
+      "description": "Initial working directory (relative paths resolve from yours; omitted inherits it). Independent thereafter."
     },
     "description": {
       "type": "string",
-      "description": "A short (3-5 word) description of the delegated task, for display."
+      "description": "Short (3-5 word) display label for the delegated task."
     },
     "prompt": {
       "type": "string",

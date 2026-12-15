@@ -44,12 +44,14 @@ function windowToJson(item: ObservedWindow): DomainJsonValue {
 
 function snapshotToJson(snapshot: ObservationSnapshot): DomainJsonValue {
   const record: { [key: string]: DomainJsonValue } = {
-    observedAt: snapshot.observedAt,
     target: snapshot.target,
     epistemicNote: snapshot.epistemicNote,
   }
   if (snapshot.windows !== undefined) {
     record.windows = snapshot.windows.map(windowToJson)
+  }
+  if (snapshot.windowCount !== undefined) {
+    record.windowCount = snapshot.windowCount
   }
   if (snapshot.activeWindow !== undefined) {
     record.activeWindow = windowToJson(snapshot.activeWindow)
@@ -82,6 +84,8 @@ export interface ObservationSnapshotInput {
   readonly target: string
   /** Optional visible windows list. */
   readonly windows?: readonly ObservedWindow[]
+  /** Optional compact visible window count replacing duplicated window arrays in `pluginState`. */
+  readonly windowCount?: number
   /** Optional matched or foreground window. */
   readonly activeWindow?: ObservedWindow
   /** Optional UI text or elements summary. */
@@ -115,10 +119,15 @@ export function fitObservationSnapshot(
     ? undefined
     : truncateCodepoints(input.elementsSummary.trim(), 4096)
 
+  const windowCount = input.windowCount !== undefined && Number.isFinite(input.windowCount) && input.windowCount >= 0
+    ? Math.trunc(input.windowCount)
+    : undefined
+
   const build = (): ObservationSnapshot => ({
     observedAt: input.observedAt,
     target,
     ...(windows === undefined ? {} : { windows }),
+    ...(windowCount === undefined ? {} : { windowCount }),
     ...(activeWindow === undefined ? {} : { activeWindow }),
     ...(elementsSummary === undefined ? {} : { elementsSummary }),
     ...(screenshotAttachmentId === undefined ? {} : { screenshotAttachmentId }),
@@ -162,6 +171,7 @@ interface SessionDomainEntry {
 export class ObservationStateRegistry {
   private readonly entries = new Map<SessionId, SessionDomainEntry>()
   private readonly latestSnapshots = new Map<SessionId, ObservationSnapshot>()
+  private readonly lastSerialized = new Map<SessionId, string>()
   private readonly queues = new Map<SessionId, Promise<void>>()
   private readonly generations = new Map<SessionId, number>()
   private disposed = false
@@ -239,6 +249,7 @@ export class ObservationStateRegistry {
   async detach(sessionId: SessionId): Promise<void> {
     this.bumpGeneration(sessionId)
     this.latestSnapshots.delete(sessionId)
+    this.lastSerialized.delete(sessionId)
     const immediate = this.entries.get(sessionId)
     if (immediate !== undefined) {
       try {
@@ -261,6 +272,7 @@ export class ObservationStateRegistry {
       }
       await entry.fiber.dispose()
       while (entry.fiber.inertia !== undefined) await entry.fiber.inertia
+      this.generations.delete(sessionId)
     })
   }
 
@@ -271,6 +283,7 @@ export class ObservationStateRegistry {
   clear(sessionId: SessionId): void {
     this.bumpGeneration(sessionId)
     this.latestSnapshots.delete(sessionId)
+    this.lastSerialized.delete(sessionId)
     const entry = this.entries.get(sessionId)
     if (entry !== undefined) {
       try {
@@ -311,7 +324,12 @@ export class ObservationStateRegistry {
       throw new ObservationError('CALLER_NOT_LIVE', 'observation: 当前根会话未挂载观察状态域或已关闭')
     }
     const snapshot = fitObservationSnapshot(sessionId, input, this.maxBytes)
-    entry.handle.write(snapshotToJson(snapshot))
+    const payload = snapshotToJson(snapshot)
+    const serialized = JSON.stringify(payload)
+    if (this.lastSerialized.get(sessionId) !== serialized) {
+      entry.handle.write(payload)
+      this.lastSerialized.set(sessionId, serialized)
+    }
     this.latestSnapshots.set(sessionId, snapshot)
     this.onChanged?.(sessionId)
     return snapshot
@@ -325,6 +343,9 @@ export class ObservationStateRegistry {
     this.disposed = true
     const sessionIds = new Set<SessionId>([...this.entries.keys(), ...this.queues.keys()])
     await Promise.all([...sessionIds].map(sessionId => this.detach(sessionId)))
+    this.generations.clear()
+    this.latestSnapshots.clear()
+    this.lastSerialized.clear()
   }
 
   private bumpGeneration(sessionId: SessionId): void {

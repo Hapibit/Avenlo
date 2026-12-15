@@ -1877,4 +1877,79 @@ describe('SQLite schema, cancellation, and real persistence integration', () => 
     await searchB.dispose()
     await persistenceB.dispose()
   })
+
+  it('indexes doc_map cleanly, tracks live append deltas without full rescan, and lists persistence once on unchanged repeats', async () => {
+    const path = await temporaryPath('incremental-doc-map.db')
+    const durable = header('durable-inc')
+    const victim = header('durable-victim')
+    TestPersistence.reset([
+      { meta: durable, events: messageEvents('durable 😀 needle', 1) },
+      { meta: victim, events: messageEvents('victim needle', 2) },
+    ])
+    const ctx = await liveContext({ path })
+    const persistence = await ctx.plugin(TestPersistence)
+    const live = ctx.sessions.create(SessionId('live-inc'), { seed: messageEvents('initial live 😀 needle', 1) })
+
+    try {
+      const initialSearch = await ctx.sessionQuery.searchSessions({ query: 'needle' })
+      expect(initialSearch.items.map(item => item.header.id).sort()).toEqual(
+        [durable.id, live.id, victim.id].sort(),
+      )
+      const listCallsAfterFirst = TestPersistence.listSignals.length
+
+      // Unchanged repeat search performs only 1 persistence.list() instead of 2.
+      const repeatSearch = await ctx.sessionQuery.searchSessions({ query: 'needle' })
+      expect(repeatSearch.items).toHaveLength(3)
+      expect(TestPersistence.listSignals.length - listCallsAfterFirst).toBe(1)
+
+      // Unchanged live session skips snapshotEvents() entirely on subsequent searches.
+      const snapshotSpy = vi.spyOn(live, 'snapshotEvents')
+      await ctx.sessionQuery.searchEvents({ sessionId: live.id, query: 'needle' })
+      expect(snapshotSpy).not.toHaveBeenCalled()
+
+      // Append-only delta reads only the newly appended slice [2, 3) (seq 0 seed + seq 1 end-seed).
+      live.append(
+        'user/message',
+        createUserMessage({ content: [{ type: 'text', text: 'delta tail token' }], source: { kind: 'user' } }),
+        { surfaceOp: 'append' },
+      )
+      await expect(ctx.sessionQuery.searchEvents({ sessionId: live.id, query: 'delta tail' })).resolves.toMatchObject({
+        items: [{ sessionId: live.id, seq: SessionSeq(2) }],
+      })
+      expect(snapshotSpy).toHaveBeenCalledWith(2, 3)
+      snapshotSpy.mockRestore()
+
+      // Replacement bumps replaceGeneration and reclassifies shadowed events accurately.
+      live.append(
+        'user/message',
+        createUserMessage({ content: [{ type: 'text', text: 'replaced summary' }], source: { kind: 'test' } }),
+        { surfaceOp: { op: 'replace', startSeq: SessionSeq(0), endSeq: SessionSeq(2) }, sourceEventSeqs: [SessionSeq(0), SessionSeq(2)] },
+      )
+      await expect(ctx.sessionQuery.searchEvents({
+        sessionId: live.id,
+        query: 'delta tail',
+        filters: [{ kind: 'surface', values: ['shadowed'] }],
+      })).resolves.toMatchObject({ items: [{ seq: SessionSeq(2), surface: 'shadowed' }] })
+
+      // Deleting a persisted session removes its doc_map and persisted_docs rows cleanly.
+      TestPersistence.entries.delete(victim.id)
+      await expect(ctx.sessionQuery.searchSessions({ query: 'victim' })).resolves.toEqual({ items: [] })
+    } finally {
+      await persistence.dispose()
+      await (ctx.sessionQuery as SqliteSessionQueryEngine).close()
+    }
+
+    const db = new DatabaseSync(path)
+    try {
+      expect(db.prepare('SELECT COUNT(*) AS count FROM doc_map WHERE session_id = ?').get(victim.id))
+        .toEqual({ count: 0 })
+      expect(db.prepare('SELECT COUNT(*) AS count FROM persisted_docs WHERE session_id = ?').get(victim.id))
+        .toEqual({ count: 0 })
+      // Emoji surrogate pair counts as 1 code point, matching Array.from(text).length.
+      expect(db.prepare('SELECT codepoint_length FROM persisted_docs WHERE session_id = ?').get(durable.id))
+        .toEqual({ codepoint_length: Array.from('durable 😀 needle').length })
+    } finally {
+      db.close()
+    }
+  })
 })

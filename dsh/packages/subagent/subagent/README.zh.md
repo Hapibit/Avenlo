@@ -66,6 +66,14 @@ kind: "package-reference"
 
 进程内 spawn 接受独立的 `agentPreset`；fork 与外部后端拒绝此选项。省略选择时，本地子级加入父方当前的 preset 代际。显式 id 挂载当前可用代际，即使该 id 与父方相同。通过 [`dsh-tool-subagent`](../tool-subagent/README.zh.md#selecting-a-child-preset) 配置模型可选项，并在 [preset 组装](../../preset/agent-preset-registry/README.zh.md)中配置 persona 与工具。冷恢复保留历史子级 descriptor 记录的 persona 和工具限制。
 
+### 成本分档、运行护栏与有界父级回传
+
+本地子级运行支持三档执行成本路由、失控循环护栏以及有界结算载荷：
+
+- **成本分档（`SUBAGENT_COST_TIERS`，[`src/cost-tier.ts`](src/cost-tier.ts)）**——支持 `'light'`、`'standard'`、`'heavy'` 三档。`resolveTierAgentOptions()` 基于父级已解析路由与可选 `SubagentTierRoutes` 调整子级 `agentOptions`：`light` 将推理强度降至 `'low'` 并把 `maxTokens` 上限收束在 `DEFAULT_LIGHT_TIER_MAX_TOKENS`（`4,096`）；`standard` 将 `'high'` / `'xhigh'` / `'max'` 降档至 `'medium'`；`heavy` 保留父级完整路由与强度。若某分档切换了模型路由但未显式指定分档强度，会清除父级路由自有强度以免跨提供方冲突。
+- **运行护栏（`SubagentRunGuard`，[`src/guardrails.ts`](src/guardrails.ts)）**——`attachSubagentGuardrail()` 通过 `maxSteps`（按分档默认 `DEFAULT_MAX_STEPS_BY_TIER`：`light: 16`、`standard: 32`、`heavy: 64`）和 `maxIdenticalToolRepeats`（默认 `6`，按 `canonicalToolCallKey()` 判定）约束本地子代理失控循环，经 `agent/pre-step`、`session/event`（`tool/call`）与 `tools/pre-execute` 平稳中止子级运行而不拖垮父级。
+- **有界父级回传（`DEFAULT_SUBAGENT_RESULT_MAX_CHARS`，[`src/parent-result.ts`](src/parent-result.ts)）**——父级结算通知经 `boundSubagentResultBlocks()` / `boundSubagentResultText()`（默认上限 `16,000` 字符）做 UTF-16 代理对安全的首尾截断，中间插入 `[... <omitted> chars omitted ...]` 标记，防止超长子级输出撑爆父级上下文与 KV Cache。
+
 ### 消息、中断与发现
 
 每个确切在线 Agent 都可以对直接可继续 child 使用 `sendMessage()`；驻留的可继续 child 还可以对自己的直接 parent 使用它。正在工作的目标通过 Steer 在最近 step 接收 Agent 消息；空闲目标启动轮次，且只有直接 child 可以冷恢复。parent 也可以随时中断正在运行的后代或列举自己的子级。浏览器发出的继续执行 prompt 会独立选择 Queue 或 Steer，并且可以携带图片部分：Host 先通过附件存储完成整批图片的准入与持久化，子级 inbox 才接受这条消息；当子级声明的模型不接受图片输入时拒绝投递。 直接子级发现读取 parent 自有的 `subagentCatalog` projection。`listChildren(parentSessionId, signal?)` 持有一次优先实时来源的 Session 观察，异步返回目录，不读取子级日志。它转发取消信号，并在物化后释放观察。物化以 O(D) 时间保留 D 条事实的父日志事件顺序。外部条目是叶节点，不需要观察子 Session。后代发现按父事件顺序递归读取子级目录，每个可达 Session 观察一次。无法读取目录的分支会被跳过，并返回诊断；两条路径都不加载或恢复子级 Agent。
@@ -105,6 +113,9 @@ kind: "package-reference"
 | [`src/descriptor.ts`](src/descriptor.ts) | 版本化的 `subagent/descriptor` 会话事件词汇 |
 | [`src/catalog.ts`](src/catalog.ts) | parent 自有的 `subagent/catalog` 事件与分块 host projection |
 | [`src/child-agent.ts`](src/child-agent.ts) | 子级组装、委派策略、深度辅助函数 |
+| [`src/cost-tier.ts`](src/cost-tier.ts) | `SUBAGENT_COST_TIERS`（`light`/`standard`/`heavy`）、分档路由解析与推理强度/`maxTokens` 上限 |
+| [`src/guardrails.ts`](src/guardrails.ts) | `SubagentRunGuard`：按分档 `maxSteps`（`16`/`32`/`64`）与 `maxIdenticalToolRepeats`（`6`）失控保护 |
+| [`src/parent-result.ts`](src/parent-result.ts) | `DEFAULT_SUBAGENT_RESULT_MAX_CHARS`（`16,000`）代理对安全的父级回传首尾截断 |
 | [`src/list-children.ts`](src/list-children.ts) | 直接与递归的 parent 目录读取 |
 | [`src/control.ts`](src/control.ts) | 浏览器控制请求校验与稳定失败分码 |
 | [`src/control-types.ts`](src/control-types.ts) | client-safe 的目录行、控制面请求、回执与失败 |
@@ -149,8 +160,6 @@ kind: "package-reference"
 当包级约定不够用时阅读以下页面。它们从共享 seam 逐步进入后端、面向模型的工具与设计决策。
 
 - [Subagent 子系统](../../../docs/subsystems/subagent.zh.md)——服务约定、提供方约定与终态结果语义。
-- [历史Subagent 能力 seam](../../../.agents/notes/archived/feature/2026-06-21-subagent-capability-seam.md)——委派能力家族的设计记录。
-- [可继续的 subagent](../../../.agents/notes/implemented/feature/2026-07-28-continuable-subagent-conversations.zh.md)——接受后续轮次的持久子级。
 - [进程内 spawn 后端](../subagent-spawn-in-process/README.zh.md)——最容易组合的提供方。
 - [Auto review](../../experimental/auto-review/README.zh.md)——只有进程内 DSH 子级继承的当前会话授权模式。
 - [进程外 ACP 后端](../subagent-acp/README.zh.md)——经 Agent Client Protocol 拥有自有运行时的子级。
@@ -166,7 +175,7 @@ kind: "package-reference"
 
 #### 模型看到什么
 
-父级投递发送包含子级最终输出中非空文本块的 user-role 状态通知，不受 `send_message` 是否可用或是否调用影响。外部通知还说明不支持后续消息。推理及其他非文本块被排除。每条父级通知都会以 `Structured result: <JSON>` 附带可用的结构化输出，并以独立文本块附带提供方安全诊断。收尾文本为空时，通知使用 `It left no closing message.`。调用方投递不发送通知；清理成功时 SDK 生命周期通知保留完整子级输出。
+父级投递发送包含子级最终输出中非空文本块的 user-role 状态通知（经 `boundSubagentResultBlocks()` 限制在 `DEFAULT_SUBAGENT_RESULT_MAX_CHARS` = `16,000` 字符以内），不受 `send_message` 是否可用或是否调用影响。外部通知还说明不支持后续消息。推理及其他非文本块被排除。每条父级通知都会以 `Structured result: <JSON>` 附带可用的结构化输出，并以独立文本块附带提供方安全诊断。收尾文本为空时，通知使用 `It left no closing message.`。调用方投递不发送通知；清理成功时 SDK 生命周期通知保留完整子级输出。
 
 #### Token 影响
 

@@ -22,11 +22,13 @@ import { reminderText } from './todo-policy.ts'
 import {
   createReminderTargets,
   installReminderAudioUnlock,
+  isBrowserColdStartAutoplayBlocked,
   playReminderPcm,
   playReminderPcmStream,
   resetReminderAudioContext,
   startTodoReminderClient,
 } from './todo-reminder-client.ts'
+import { isAutoplayBlockedError } from './desktop-bridge-speech.ts'
 import type { ReminderLease, ReminderVersion } from '@deepseek-ai/dsh-avenlo-pet/types'
 import { PetPage, PET_PANEL_ID } from './PetPage.tsx'
 import { NS, zh, en } from './locales.ts'
@@ -1068,6 +1070,9 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
     }
     try {
       combined.throwIfAborted()
+      if (isStartup && isBrowserColdStartAutoplayBlocked()) {
+        throw new Error('Audio context did not start')
+      }
       const streamSynth = remote.synthesizeSpeechStream
       const unarySynth = remote.synthesizeSpeech
       if (streamSynth === undefined && unarySynth === undefined) throw new Error(t('whisperBroadcastFailed'))
@@ -1139,9 +1144,13 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
       }
       if (isStartup) {
         markStartupConsumed()
-        onStage?.(stage === 'synthesis' ? 'synthesisFailed' : 'playbackFailed')
-        console.error(`[avenlo-pet] startup speech ${stage} failed`)
-        console.warn(`[avenlo-pet] startup failure kind: ${error instanceof Error ? error.name : typeof error}`)
+        if (isAutoplayBlockedError(error)) {
+          onStage?.('skipped')
+        } else {
+          onStage?.(stage === 'synthesis' ? 'synthesisFailed' : 'playbackFailed')
+          console.error(`[avenlo-pet] startup speech ${stage} failed`)
+          console.warn(`[avenlo-pet] startup failure kind: ${error instanceof Error ? error.name : typeof error}`)
+        }
       }
       throw error
     } finally {

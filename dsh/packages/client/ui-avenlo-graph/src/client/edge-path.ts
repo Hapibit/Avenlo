@@ -79,11 +79,15 @@ export interface GraphEdgeHintInput {
   readonly hidden?: boolean | undefined
 }
 
-/** Per-edge bus lane and label-avoidance hint produced by {@link buildGraphEdgeRoutingHints}. */
+/** Per-edge bus lane, parallel slot, and label-avoidance hint produced by {@link buildGraphEdgeRoutingHints}. */
 export interface GraphEdgeRoutingHint {
   readonly busOffset: number
+  readonly parallelOffset: number
   readonly avoidLabelBoxes: readonly EdgeRouteBox[]
   readonly labelSize: { readonly width: number; readonly height: number }
+  /** Precomputed `[path, labelX, labelY]` and its `[sx, sy, tx, ty]` anchors when routed with canonical node-box anchors. */
+  readonly routedPath?: readonly [path: string, labelX: number, labelY: number] | undefined
+  readonly routedAnchors?: readonly [sourceX: number, sourceY: number, targetX: number, targetY: number] | undefined
 }
 
 /**
@@ -111,11 +115,11 @@ export function estimateEdgeLabelSize(label: string): {
 } {
   let units = 0
   for (const ch of label) {
-    units += ch.charCodeAt(0) > 0x7f ? 12.5 : 7.2
+    units += ch.charCodeAt(0) > 0x7f ? 12 : 7.0
   }
   return {
-    width: Math.min(200, Math.max(44, Math.ceil(units) + 22)),
-    height: 26,
+    width: Math.min(196, Math.max(40, Math.ceil(units) + 16)),
+    height: 24,
   }
 }
 
@@ -540,6 +544,106 @@ function boxClearanceDistance(
   return dx === 0 && dy === 0 ? 0 : Math.hypot(dx, dy)
 }
 
+interface LabelCandidate {
+  readonly pt: Pt
+  readonly penalty: number
+  readonly offLine?: boolean
+}
+
+function evaluateOrthoLabelCandidate(
+  cand: LabelCandidate,
+  pts: readonly Pt[],
+  halfW: number,
+  halfH: number,
+  labelPadX: number,
+  labelPadY: number,
+  avoidNodeBoxes: readonly EdgeRouteBox[],
+  avoidLabelBoxes: readonly EdgeRouteBox[],
+): { readonly score: number; readonly clear: boolean } {
+  let nodeHits = 0
+  let labelHits = 0
+  let minNodeMargin = 80
+  let minMargin = 80
+  for (const box of avoidNodeBoxes) {
+    const dist = boxClearanceDistance(cand.pt, halfW, halfH, box)
+    if (dist === 0) nodeHits += 1
+    if (dist < minNodeMargin) minNodeMargin = dist
+    if (dist < minMargin) minMargin = dist
+  }
+  for (const lbox of avoidLabelBoxes) {
+    const dist = boxClearanceDistance(cand.pt, halfW + labelPadX, halfH + labelPadY, lbox)
+    if (dist === 0) labelHits += 1
+    if (dist < minMargin) minMargin = dist
+  }
+  let cornerPenalty = 0
+  for (let i = 1; i < pts.length - 1; i++) {
+    const corner = pts[i]
+    if (corner !== undefined && Math.hypot(cand.pt.x - corner.x, cand.pt.y - corner.y) < 18) {
+      cornerPenalty = 8
+      break
+    }
+  }
+  const marginBonus = cand.offLine === true ? Math.min(minMargin, 10) : Math.min(minMargin, 48)
+  const score = -labelHits * 20_000
+    - nodeHits * 10_000
+    + marginBonus
+    - cand.penalty
+    - cornerPenalty
+  return {
+    score,
+    clear: nodeHits === 0 && labelHits === 0 && minNodeMargin >= 2,
+  }
+}
+
+function appendHorizontalAvoidanceCandidates(
+  out: LabelCandidate[],
+  anchor: Pt,
+  halfW: number,
+  halfH: number,
+  labelPadX: number,
+  avoidNodeBoxes: readonly EdgeRouteBox[],
+): void {
+  const lineOffset = Math.ceil(halfH) + 6
+  const verticalGap = 5
+  const stackStep = Math.ceil(halfH * 2) + 6
+  const blockingBoxes: EdgeRouteBox[] = []
+  for (const box of avoidNodeBoxes) {
+    if (boxClearanceDistance(anchor, halfW + labelPadX, halfH, box) === 0) {
+      blockingBoxes.push(box)
+    }
+  }
+  const pushY = (y: number, basePenalty: number): void => {
+    const distPenalty = Math.min(2.5, Math.abs(y - anchor.y) * 0.015)
+    out.push({
+      pt: { x: anchor.x, y },
+      penalty: basePenalty + distPenalty,
+      offLine: true,
+    })
+  }
+  const lineAboveY = anchor.y - lineOffset
+  const lineBelowY = anchor.y + lineOffset
+  pushY(lineAboveY, 2)
+  pushY(lineBelowY, 2.5)
+  if (blockingBoxes.length > 0) {
+    let minBlockTop = Number.POSITIVE_INFINITY
+    let maxBlockBottom = Number.NEGATIVE_INFINITY
+    for (const box of blockingBoxes) {
+      if (box.y < minBlockTop) minBlockTop = box.y
+      const bottom = box.y + box.height
+      if (bottom > maxBlockBottom) maxBlockBottom = bottom
+    }
+    const clearAboveY = Math.min(lineAboveY, minBlockTop - halfH - verticalGap)
+    const clearBelowY = Math.max(lineBelowY, maxBlockBottom + halfH + verticalGap)
+    if (clearAboveY < lineAboveY - 0.5) pushY(clearAboveY, 2)
+    if (clearBelowY > lineBelowY + 0.5) pushY(clearBelowY, 2.5)
+    pushY(clearAboveY - stackStep, 5)
+    pushY(clearBelowY + stackStep, 5.5)
+  } else {
+    pushY(lineAboveY - stackStep, 5)
+    pushY(lineBelowY + stackStep, 5.5)
+  }
+}
+
 function pickClearOrthoLabelPoint(
   pts: readonly Pt[],
   labelFraction: number,
@@ -555,7 +659,7 @@ function pickClearOrthoLabelPoint(
   const labelPadX = 8
   const labelPadY = 6
   const fractions = [labelFraction, 0.5, 0.42, 0.58, 0.34, 0.66, 0.26, 0.74, 0.18, 0.82, 0.12, 0.88]
-  const candidates: Array<{ readonly pt: Pt; readonly penalty: number }> = fractions.map(fraction => ({
+  const candidates: LabelCandidate[] = fractions.map(fraction => ({
     pt: sampleOrthoPolyline(pts, fraction),
     penalty: Math.abs(fraction - labelFraction) * 14,
   }))
@@ -578,36 +682,63 @@ function pickClearOrthoLabelPoint(
   }
   let best = candidates[0]
   let bestScore = Number.NEGATIVE_INFINITY
+  let bestClear = false
   for (const cand of candidates) {
-    let nodeHits = 0
-    let labelHits = 0
-    let minMargin = 80
-    for (const box of avoidNodeBoxes) {
-      const dist = boxClearanceDistance(cand.pt, halfW, halfH, box)
-      if (dist === 0) nodeHits += 1
-      if (dist < minMargin) minMargin = dist
+    const evaluated = evaluateOrthoLabelCandidate(
+      cand,
+      pts,
+      halfW,
+      halfH,
+      labelPadX,
+      labelPadY,
+      avoidNodeBoxes,
+      avoidLabelBoxes,
+    )
+    if (evaluated.score > bestScore) {
+      bestScore = evaluated.score
+      best = cand
+      bestClear = evaluated.clear
     }
-    for (const lbox of avoidLabelBoxes) {
-      const dist = boxClearanceDistance(cand.pt, halfW + labelPadX, halfH + labelPadY, lbox)
-      if (dist === 0) labelHits += 1
-      if (dist < minMargin) minMargin = dist
-    }
-    let cornerPenalty = 0
-    for (let i = 1; i < pts.length - 1; i++) {
-      const corner = pts[i]
-      if (corner !== undefined && Math.hypot(cand.pt.x - corner.x, cand.pt.y - corner.y) < 18) {
-        cornerPenalty = 8
-        break
+  }
+  if (!bestClear) {
+    const anchors: Pt[] = []
+    const pushAnchor = (pt: Pt): void => {
+      if (!anchors.some(existing => Math.hypot(existing.x - pt.x, existing.y - pt.y) < 1)) {
+        anchors.push(pt)
       }
     }
-    const score = -labelHits * 20_000
-      - nodeHits * 10_000
-      + Math.min(minMargin, 48)
-      - cand.penalty
-      - cornerPenalty
-    if (score > bestScore) {
-      bestScore = score
-      best = cand
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i]
+      const b = pts[i + 1]
+      if (a === undefined || b === undefined) continue
+      if (Math.abs(b.y - a.y) < 0.5 && Math.abs(b.x - a.x) >= 1) {
+        pushAnchor({ x: (a.x + b.x) / 2, y: a.y })
+      }
+    }
+    const first = pts[0]
+    const last = pts.at(-1)
+    if (first !== undefined && last !== undefined && Math.abs(last.x - first.x) >= Math.abs(last.y - first.y)) {
+      pushAnchor(sampleOrthoPolyline(pts, labelFraction))
+    }
+    const offLineCandidates: LabelCandidate[] = []
+    for (const anchor of anchors) {
+      appendHorizontalAvoidanceCandidates(offLineCandidates, anchor, halfW, halfH, labelPadX, avoidNodeBoxes)
+    }
+    for (const cand of offLineCandidates) {
+      const evaluated = evaluateOrthoLabelCandidate(
+        cand,
+        pts,
+        halfW,
+        halfH,
+        labelPadX,
+        labelPadY,
+        avoidNodeBoxes,
+        avoidLabelBoxes,
+      )
+      if (evaluated.score > bestScore) {
+        bestScore = evaluated.score
+        best = cand
+      }
     }
   }
   return best?.pt ?? sampleOrthoPolyline(pts, labelFraction)
@@ -627,7 +758,13 @@ interface ResolvedHintEdge {
   readonly distance: number
 }
 
-function resolveHintAnchors(
+/**
+ * Pick canonical source and target side anchors for an edge connecting two node boxes.
+ * @param srcBox - Source node bounding box in flow coordinates.
+ * @param tgtBox - Target node bounding box in flow coordinates.
+ * @returns Source/target coordinates and anchor handles.
+ */
+export function resolveEdgeAnchors(
   srcBox: EdgeRouteBox,
   tgtBox: EdgeRouteBox,
 ): {
@@ -684,28 +821,197 @@ function resolveHintAnchors(
   }
 }
 
+const SPATIAL_CELL_SIZE = 256
+const MAX_GRID_CELLS_PER_BOX = 64
+const EMPTY_ROUTE_BOXES: readonly EdgeRouteBox[] = []
+
+function spatialCellKey(cx: number, cy: number): number {
+  return (cx + 32_768) * 65_536 + (cy + 32_768)
+}
+
+interface SpatialGridEntry<T> {
+  readonly index: number
+  readonly x1: number
+  readonly y1: number
+  readonly x2: number
+  readonly y2: number
+  readonly value: T
+}
+
+class SpatialBoxGrid<T> {
+  private readonly cells = new Map<number, SpatialGridEntry<T>[]>()
+  private readonly oversized: SpatialGridEntry<T>[] = []
+  private readonly stamps: number[] = []
+  private nextStamp = 1
+
+  insert(box: EdgeRouteBox, value: T): void {
+    const x1 = box.x
+    const y1 = box.y
+    const x2 = box.x + box.width
+    const y2 = box.y + box.height
+    const entry: SpatialGridEntry<T> = {
+      index: this.stamps.length,
+      x1,
+      y1,
+      x2,
+      y2,
+      value,
+    }
+    this.stamps.push(0)
+    const minCx = Math.floor(x1 / SPATIAL_CELL_SIZE)
+    const maxCx = Math.floor(x2 / SPATIAL_CELL_SIZE)
+    const minCy = Math.floor(y1 / SPATIAL_CELL_SIZE)
+    const maxCy = Math.floor(y2 / SPATIAL_CELL_SIZE)
+    const span = (maxCx - minCx + 1) * (maxCy - minCy + 1)
+    if (span <= 0 || span > MAX_GRID_CELLS_PER_BOX) {
+      this.oversized.push(entry)
+      return
+    }
+    for (let cx = minCx; cx <= maxCx; cx++) {
+      for (let cy = minCy; cy <= maxCy; cy++) {
+        const key = spatialCellKey(cx, cy)
+        let bucket = this.cells.get(key)
+        if (bucket === undefined) {
+          bucket = [entry]
+          this.cells.set(key, bucket)
+        } else {
+          bucket.push(entry)
+        }
+      }
+    }
+  }
+
+  query(minX: number, minY: number, maxX: number, maxY: number, filter?: (value: T) => boolean): T[] {
+    if (this.stamps.length === 0) return []
+    const stamp = this.nextStamp++
+    const out: T[] = []
+    for (const entry of this.oversized) {
+      if (entry.x2 <= minX || entry.x1 >= maxX || entry.y2 <= minY || entry.y1 >= maxY) continue
+      if (filter !== undefined && !filter(entry.value)) continue
+      out.push(entry.value)
+    }
+    const minCx = Math.floor(minX / SPATIAL_CELL_SIZE)
+    const maxCx = Math.floor(maxX / SPATIAL_CELL_SIZE)
+    const minCy = Math.floor(minY / SPATIAL_CELL_SIZE)
+    const maxCy = Math.floor(maxY / SPATIAL_CELL_SIZE)
+    for (let cx = minCx; cx <= maxCx; cx++) {
+      for (let cy = minCy; cy <= maxCy; cy++) {
+        const bucket = this.cells.get(spatialCellKey(cx, cy))
+        if (bucket === undefined) continue
+        for (const entry of bucket) {
+          if (this.stamps[entry.index] === stamp) continue
+          this.stamps[entry.index] = stamp
+          if (entry.x2 <= minX || entry.x1 >= maxX || entry.y2 <= minY || entry.y1 >= maxY) continue
+          if (filter !== undefined && !filter(entry.value)) continue
+          out.push(entry.value)
+        }
+      }
+    }
+    return out
+  }
+}
+
+interface IndexedNodeBox {
+  readonly id: string
+  readonly box: EdgeRouteBox
+}
+
+/** Spatial index over non-frame graph nodes enabling amortized O(1) obstacle queries per edge. */
+export interface GraphNodeSpatialIndex {
+  queryObstacles(
+    sourceX: number,
+    sourceY: number,
+    targetX: number,
+    targetY: number,
+    sourceId: string,
+    targetId: string,
+    routingMode: EdgeRoutingMode,
+    parallelOffset: number,
+  ): readonly EdgeRouteBox[]
+}
+
+/**
+ * Build a 2D spatial index over non-frame graph nodes in O(N) time.
+ * @param nodes - Graph node boxes keyed by node id.
+ * @returns Queryable spatial obstacle index.
+ */
+export function createGraphNodeSpatialIndex(
+  nodes: ReadonlyMap<string, GraphNodeHintBox>,
+): GraphNodeSpatialIndex {
+  const grid = new SpatialBoxGrid<IndexedNodeBox>()
+  for (const node of nodes.values()) {
+    if (node.isFrame === true) continue
+    const box: EdgeRouteBox = { x: node.x, y: node.y, width: node.width, height: node.height }
+    grid.insert(box, { id: node.id, box })
+  }
+  return {
+    queryObstacles(sourceX, sourceY, targetX, targetY, sourceId, targetId, routingMode, parallelOffset) {
+      const dist = routingMode === 'smooth' ? Math.hypot(targetX - sourceX, targetY - sourceY) : 0
+      const pad = routingMode === 'smooth'
+        ? Math.max(160, dist * 0.65 + Math.abs(parallelOffset) * PARALLEL_CONTROL_STEP + MARGIN + 80)
+        : 260 + Math.abs(parallelOffset) * ORTHO_PARALLEL_STEP
+      const minX = Math.min(sourceX, targetX) - pad
+      const minY = Math.min(sourceY, targetY) - pad
+      const maxX = Math.max(sourceX, targetX) + pad
+      const maxY = Math.max(sourceY, targetY) + pad
+      const hits = grid.query(minX, minY, maxX, maxY, entry => entry.id !== sourceId && entry.id !== targetId)
+      if (hits.length === 0) return EMPTY_ROUTE_BOXES
+      return hits.map(entry => entry.box)
+    },
+  }
+}
+
+function computeParallelOffsetMap(edges: readonly GraphEdgeHintInput[]): ReadonlyMap<string, number> {
+  const byPair = new Map<string, GraphEdgeHintInput[]>()
+  for (const edge of edges) {
+    const a = edge.source <= edge.target ? edge.source : edge.target
+    const b = edge.source <= edge.target ? edge.target : edge.source
+    const key = `${a}\0${b}`
+    let bucket = byPair.get(key)
+    if (bucket === undefined) {
+      bucket = [edge]
+      byPair.set(key, bucket)
+    } else {
+      bucket.push(edge)
+    }
+  }
+  const offsets = new Map<string, number>()
+  for (const bucket of byPair.values()) {
+    if (bucket.length <= 1) {
+      const only = bucket[0]
+      if (only !== undefined) offsets.set(only.id, 0)
+      continue
+    }
+    bucket.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    const half = (bucket.length - 1) / 2
+    for (let i = 0; i < bucket.length; i++) {
+      const entry = bucket[i]
+      if (entry !== undefined) offsets.set(entry.id, i - half)
+    }
+  }
+  return offsets
+}
+
 /**
  * Compute graph-wide gutter bus lane offsets and collision-free label placement hints for
- * every visible edge on the canvas so fan-out labels and parallel bus legs stay separated.
+ * every visible edge on the canvas in O(E + N) amortized time using Map-indexed sibling
+ * grouping and 2D spatial grids for obstacle and peer-label avoidance.
  * @param input - Visible/hidden edges, measured node boxes, and active edge routing mode.
- * @returns Read-only map keyed by edge id with precomputed bus offsets and peer label boxes.
+ * @param nodeIndex - Optional prebuilt spatial node index for reuse across callers.
+ * @returns Read-only map keyed by edge id with precomputed bus offsets, parallel slots, and peer label boxes.
  */
-export function buildGraphEdgeRoutingHints(input: {
-  readonly edges: readonly GraphEdgeHintInput[]
-  readonly nodes: ReadonlyMap<string, GraphNodeHintBox>
-  readonly routingMode: EdgeRoutingMode
-}): ReadonlyMap<string, GraphEdgeRoutingHint> {
+export function buildGraphEdgeRoutingHints(
+  input: {
+    readonly edges: readonly GraphEdgeHintInput[]
+    readonly nodes: ReadonlyMap<string, GraphNodeHintBox>
+    readonly routingMode: EdgeRoutingMode
+  },
+  nodeIndex: GraphNodeSpatialIndex = createGraphNodeSpatialIndex(input.nodes),
+): ReadonlyMap<string, GraphEdgeRoutingHint> {
   const visibleEdges = input.edges.filter(
     edge => edge.hidden !== true && input.nodes.has(edge.source) && input.nodes.has(edge.target),
   )
-  const nonFrameNodes: Array<{ readonly id: string; readonly box: EdgeRouteBox }> = []
-  for (const node of input.nodes.values()) {
-    if (node.isFrame === true) continue
-    nonFrameNodes.push({
-      id: node.id,
-      box: { x: node.x, y: node.y, width: node.width, height: node.height },
-    })
-  }
+  const parallelOffsets = computeParallelOffsetMap(visibleEdges)
 
   const resolved: ResolvedHintEdge[] = []
   for (const edge of visibleEdges) {
@@ -724,8 +1030,8 @@ export function buildGraphEdgeRoutingHints(input: {
       width: tgtNode.width,
       height: tgtNode.height,
     }
-    const anchors = resolveHintAnchors(srcBox, tgtBox)
-    const parallelOffset = parallelEdgeSlot(visibleEdges, edge.id, edge.source, edge.target)
+    const anchors = resolveEdgeAnchors(srcBox, tgtBox)
+    const parallelOffset = parallelOffsets.get(edge.id) ?? 0
     resolved.push({
       edge,
       srcBox,
@@ -778,24 +1084,39 @@ export function buildGraphEdgeRoutingHints(input: {
     return a.edge.id < b.edge.id ? -1 : a.edge.id > b.edge.id ? 1 : 0
   })
 
-  const placedLabelBoxes: EdgeRouteBox[] = []
+  const labelGrid = new SpatialBoxGrid<EdgeRouteBox>()
   const hints = new Map<string, GraphEdgeRoutingHint>()
   for (const item of ordered) {
     const busOffset = busOffsetByEdge.get(item.edge.id) ?? 0
     const rawLabel = (item.edge.label ?? '').trim()
     const labelSize = estimateEdgeLabelSize(rawLabel)
-    const priorBoxes = placedLabelBoxes.slice()
-    hints.set(item.edge.id, {
-      busOffset,
-      avoidLabelBoxes: priorBoxes,
-      labelSize,
-    })
-    if (rawLabel === '') continue
-    const obstacles: EdgeRouteBox[] = []
-    for (const nodeEntry of nonFrameNodes) {
-      if (nodeEntry.id === item.edge.source || nodeEntry.id === item.edge.target) continue
-      obstacles.push(nodeEntry.box)
+    if (rawLabel === '') {
+      hints.set(item.edge.id, {
+        busOffset,
+        parallelOffset: item.parallelOffset,
+        avoidLabelBoxes: EMPTY_ROUTE_BOXES,
+        labelSize,
+      })
+      continue
     }
+    const labelPad = 240 + Math.abs(item.parallelOffset) * ORTHO_PARALLEL_STEP
+    const nearbyLabels = labelGrid.query(
+      Math.min(item.sourceX, item.targetX) - labelPad,
+      Math.min(item.sourceY, item.targetY) - labelPad,
+      Math.max(item.sourceX, item.targetX) + labelPad,
+      Math.max(item.sourceY, item.targetY) + labelPad,
+    )
+    const avoidLabelBoxes = nearbyLabels.length === 0 ? EMPTY_ROUTE_BOXES : nearbyLabels
+    const obstacles = nodeIndex.queryObstacles(
+      item.sourceX,
+      item.sourceY,
+      item.targetX,
+      item.targetY,
+      item.edge.source,
+      item.edge.target,
+      input.routingMode,
+      item.parallelOffset,
+    )
     const routeParams: RouteEdgeParams = {
       sourceX: item.sourceX,
       sourceY: item.sourceY,
@@ -809,18 +1130,28 @@ export function buildGraphEdgeRoutingHints(input: {
       endpointBoxes: [item.srcBox, item.tgtBox],
       parallelOffset: item.parallelOffset,
       busOffset,
-      avoidLabelBoxes: priorBoxes,
+      avoidLabelBoxes,
       labelSize,
     }
-    const [, labelX, labelY] = input.routingMode === 'smooth'
+    const routed = input.routingMode === 'smooth'
       ? routeEdge(routeParams)
       : computeOrthogonalEdgePath(routeParams)
-    placedLabelBoxes.push({
+    const [, labelX, labelY] = routed
+    hints.set(item.edge.id, {
+      busOffset,
+      parallelOffset: item.parallelOffset,
+      avoidLabelBoxes,
+      labelSize,
+      routedPath: routed,
+      routedAnchors: [item.sourceX, item.sourceY, item.targetX, item.targetY],
+    })
+    const labelBox: EdgeRouteBox = {
       x: labelX - labelSize.width / 2,
       y: labelY - labelSize.height / 2,
       width: labelSize.width,
       height: labelSize.height,
-    })
+    }
+    labelGrid.insert(labelBox, labelBox)
   }
   return hints
 }

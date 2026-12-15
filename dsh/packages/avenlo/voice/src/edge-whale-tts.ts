@@ -105,21 +105,21 @@ export function floatChannelsToPcm16Le(
   targetSampleRate = EDGE_WHALE_SAMPLE_RATE,
 ): Buffer {
   const count = Math.max(0, Math.trunc(samplesDecoded))
-  const firstChannel = channelData[0]
+  const firstChannel = channelData.at(0)
   if (count === 0 || firstChannel === undefined || firstChannel.length === 0) {
     return Buffer.alloc(0)
   }
   const usableCount = Math.min(count, firstChannel.length)
   const channels = channelData.filter(ch => ch.length >= usableCount)
   const channelCount = channels.length
-  if (channelCount === 0) return Buffer.alloc(0)
+  const first = channels.at(0)
+  if (channelCount === 0 || first === undefined) return Buffer.alloc(0)
 
   const readMono = (index: number): number => {
-    const first = channels[0]
-    if (channelCount === 1) return first?.[index] ?? 0
+    if (channelCount === 1) return first.at(index) ?? 0
     let sum = 0
-    for (let ch = 0; ch < channelCount; ch += 1) {
-      sum += channels[ch]?.[index] ?? 0
+    for (const channel of channels) {
+      sum += channel.at(index) ?? 0
     }
     return sum / channelCount
   }
@@ -156,7 +156,7 @@ async function* defaultStreamEdgeMp3(input: {
   readonly signal: AbortSignal
   readonly timeoutMs: number
 }): AsyncIterable<Uint8Array> {
-  const mod = (await import('@andresaya/edge-tts')) as EdgeTtsModule & { default?: EdgeTtsModule }
+  const mod = (await import('@andresaya/edge-tts')) as Partial<EdgeTtsModule> & { default?: Partial<EdgeTtsModule> }
   const EdgeTTS = mod.EdgeTTS ?? mod.default?.EdgeTTS
   if (typeof EdgeTTS !== 'function') {
     throw new Error('Edge TTS dependency did not export EdgeTTS')
@@ -174,7 +174,7 @@ async function* defaultStreamEdgeMp3(input: {
 }
 
 async function defaultCreateMp3Decoder(): Promise<StreamingMp3Decoder> {
-  const mod = (await import('mpg123-decoder')) as Mpg123DecoderModule & { default?: Mpg123DecoderModule }
+  const mod = (await import('mpg123-decoder')) as Partial<Mpg123DecoderModule> & { default?: Partial<Mpg123DecoderModule> }
   const MPEGDecoder = mod.MPEGDecoder ?? mod.default?.MPEGDecoder
   if (typeof MPEGDecoder !== 'function') {
     throw new Error('MP3 decoder dependency did not export MPEGDecoder')
@@ -200,7 +200,7 @@ function waitAbortable(ms: number, signal: AbortSignal): Promise<void> {
       signal.removeEventListener('abort', onAbort)
       resolve()
     }, ms)
-    timer.unref?.()
+    timer.unref()
     signal.addEventListener('abort', onAbort, { once: true })
   })
 }
@@ -238,14 +238,19 @@ export async function* synthesizeEdgeWhaleSpeechStream(
 
   const deadline = Date.now() + timeoutMs
   const timeoutController = new AbortController()
-  let timedOut = false
+  const timeoutState = { timedOut: false }
   const timer = setTimeout(() => {
-    timedOut = true
+    timeoutState.timedOut = true
     timeoutController.abort(new Error('Edge Whale Girl TTS timed out'))
   }, timeoutMs)
-  timer.unref?.()
+  timer.unref()
 
   const combinedSignal = AbortSignal.any([signal, timeoutController.signal])
+  const throwIfAborted = (): void => {
+    if (combinedSignal.aborted) {
+      throw normalizeAbortError(combinedSignal, timeoutState.timedOut)
+    }
+  }
   const voice = options.voice ?? EDGE_WHALE_VOICE_ID
   const rate = options.rate ?? formatEdgeSpeechRate(options.speechRate)
   const outputFormat = options.outputFormat ?? EDGE_WHALE_OUTPUT_FORMAT
@@ -255,14 +260,14 @@ export async function* synthesizeEdgeWhaleSpeechStream(
   try {
     let lastError: Error | undefined
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      if (combinedSignal.aborted) throw normalizeAbortError(combinedSignal, timedOut)
+      throwIfAborted()
       let decoder: StreamingMp3Decoder | undefined
       let totalPcmBytes = 0
       let emittedAny = false
       try {
         decoder = await decoderFactory()
         await decoder.ready
-        if (combinedSignal.aborted) throw normalizeAbortError(combinedSignal, timedOut)
+        throwIfAborted()
 
         const remainingMs = Math.max(1_000, deadline - Date.now())
         const mp3Stream = mp3StreamFactory({
@@ -275,7 +280,7 @@ export async function* synthesizeEdgeWhaleSpeechStream(
         })
 
         for await (const rawChunk of mp3Stream) {
-          if (combinedSignal.aborted) throw normalizeAbortError(combinedSignal, timedOut)
+          throwIfAborted()
           if (rawChunk.byteLength === 0) continue
           const mp3Bytes = rawChunk instanceof Uint8Array ? rawChunk : new Uint8Array(rawChunk)
           const decoded = decoder.decode(mp3Bytes)
@@ -290,13 +295,13 @@ export async function* synthesizeEdgeWhaleSpeechStream(
           yield pcmChunk
         }
 
-        if (combinedSignal.aborted) throw normalizeAbortError(combinedSignal, timedOut)
+        throwIfAborted()
         if (totalPcmBytes === 0 || totalPcmBytes % 2 !== 0) {
           throw new Error('Edge Whale Girl TTS returned empty or invalid audio')
         }
         return
       } catch (error) {
-        if (combinedSignal.aborted) throw normalizeAbortError(combinedSignal, timedOut)
+        throwIfAborted()
         const normalized = error instanceof Error ? error : new Error(String(error))
         if (emittedAny || normalized.message === 'Reminder audio too large') {
           throw normalized

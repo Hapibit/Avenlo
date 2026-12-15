@@ -64,7 +64,7 @@ export interface RagflowPage<T> {
 }
 
 /** Machine-readable failures exposed to the knowledge Host. */
-export type RagflowErrorKind = 'configuration' | 'cancelled' | 'timeout' | 'network' | 'http' | 'api'
+type RagflowErrorKind = 'configuration' | 'cancelled' | 'timeout' | 'network' | 'http' | 'api'
   | 'protocol' | 'limit' | 'unavailable'
 
 const ERROR_MESSAGES: Record<RagflowErrorKind, string> = {
@@ -80,7 +80,7 @@ const ERROR_MESSAGES: Record<RagflowErrorKind, string> = {
 }
 
 /** Safe failure without server response text, credentials or request payloads. */
-export class RagflowError extends Error {
+class RagflowError extends Error {
   /** Numeric RAGFlow application error code when `kind === 'api'`. */
   readonly code?: number
   /** HTTP response status code when `kind === 'http'`. */

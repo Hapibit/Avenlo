@@ -394,6 +394,50 @@ function interpolate(
   return result + text.slice(last)
 }
 
+const CLONE_BAILOUT = Symbol('system-prompt.clone-bailout')
+
+/** Fast recursive plain-JSON clone returning mutable copies; bails out to structuredClone on exotic graphs. */
+function clonePlainJsonValue(value: unknown, depth: number): unknown {
+  if (value === null || typeof value !== 'object') return value
+  if (depth > 64) return CLONE_BAILOUT
+  if (Array.isArray(value)) {
+    if (Object.getPrototypeOf(value) !== Array.prototype) return CLONE_BAILOUT
+    const length = value.length
+    if (Object.keys(value).length !== length) return CLONE_BAILOUT
+    const out = new Array<unknown>(length)
+    for (let i = 0; i < length; i += 1) {
+      if (!Object.hasOwn(value, i)) return CLONE_BAILOUT
+      const cloned = clonePlainJsonValue(value[i], depth + 1)
+      if (cloned === CLONE_BAILOUT) return CLONE_BAILOUT
+      out[i] = cloned
+    }
+    return out
+  }
+  const proto: unknown = Object.getPrototypeOf(value)
+  if (proto !== Object.prototype && proto !== null) return CLONE_BAILOUT
+  const keys = Object.keys(value)
+  const out: Record<string, unknown> = {}
+  const record = value as Record<string, unknown>
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i] as string
+    const prop = record[key]
+    if (typeof prop === 'function' || typeof prop === 'symbol') return CLONE_BAILOUT
+    const cloned = clonePlainJsonValue(prop, depth + 1)
+    if (cloned === CLONE_BAILOUT) return CLONE_BAILOUT
+    if (key === '__proto__') {
+      Object.defineProperty(out, key, { value: cloned, enumerable: true, configurable: true, writable: true })
+    } else {
+      out[key] = cloned
+    }
+  }
+  return out
+}
+
+function cloneToolParameters(parameters: Record<string, unknown>): Record<string, unknown> {
+  const cloned = clonePlainJsonValue(parameters, 0)
+  return cloned === CLONE_BAILOUT ? structuredClone(parameters) : cloned as Record<string, unknown>
+}
+
 /** Resolve one registered runtime fact without assembling sections or tools. */
 function resolveContext(entry: PromptContext, context: AssembleContext): AssembledContext {
   return {
@@ -460,6 +504,7 @@ export class SystemPrompt extends Service {
   )
   private readonly toolOrder: string[] | undefined
   private readonly registeredContextSources = new WeakMap<PromptAssembly, ReadonlySet<string>>()
+  private activeSuppressors = 0
 
   constructor(ctx: Context, config: Config) {
     super(ctx, 'systemPrompt')
@@ -549,7 +594,14 @@ export class SystemPrompt extends Service {
   suppressRuntimeContext(): () => void {
     return this.layers.effect(
       this.ctx,
-      layer => layer.runtimeContextSuppressors.append(true),
+      (layer) => {
+        const undo = layer.runtimeContextSuppressors.append(true)
+        this.activeSuppressors += 1
+        return () => {
+          undo()
+          this.activeSuppressors -= 1
+        }
+      },
       { label: 'systemPrompt.suppressRuntimeContext()' },
     )
   }
@@ -602,9 +654,14 @@ export class SystemPrompt extends Service {
    */
   refreshContext(assembly: PromptAssembly, context: AssembleContext = {}): PromptAssembly {
     const providers = this.layers.merge(context.scope, layer => layer.contexts)
-    const suppressed = !this.layers.global.runtimeContextSuppressors.isEmpty()
+    const suppressed = this.activeSuppressors > 0 && (
+      !this.layers.global.runtimeContextSuppressors.isEmpty()
       || this.layers.chainLayers(context.scope).some(layer => !layer.runtimeContextSuppressors.isEmpty())
-    const required = new Map([...providers].filter(([, entry]) => entry.required === true))
+    )
+    const required = new Map<string, PromptContext>()
+    for (const [name, entry] of providers) {
+      if (entry.required === true) required.set(name, entry)
+    }
     const previouslyRegistered = this.registeredContextSources.get(assembly)
     const contexts: AssembledContext[] = []
     for (const accepted of assembly.contexts) {
@@ -630,6 +687,19 @@ export class SystemPrompt extends Service {
     providers: ReadonlyMap<string, PromptContext>,
     previous?: ReadonlySet<string>,
   ): PromptAssembly {
+    if (previous !== undefined) {
+      let allKnown = true
+      for (const name of providers.keys()) {
+        if (!previous.has(name)) {
+          allKnown = false
+          break
+        }
+      }
+      if (allKnown) {
+        this.registeredContextSources.set(assembly, previous)
+        return assembly
+      }
+    }
     const names = new Set<string>(previous)
     for (const name of providers.keys()) names.add(name)
     this.registeredContextSources.set(assembly, names)
@@ -652,8 +722,10 @@ export class SystemPrompt extends Service {
     await this.ctx.serial(scopeTarget(this, scope), 'system-prompt/pre-assemble', context)
     context.signal?.throwIfAborted()
     const scopeLayers = this.layers.chainLayers(scope)
-    const runtimeContextSuppressed = !this.layers.global.runtimeContextSuppressors.isEmpty()
+    const runtimeContextSuppressed = this.activeSuppressors > 0 && (
+      !this.layers.global.runtimeContextSuppressors.isEmpty()
       || scopeLayers.some(layer => !layer.runtimeContextSuppressors.isEmpty())
+    )
     // Scoped variables shadow globals.
     const variables: Record<string, string | undefined> = {}
     for (const [name, provider] of this.layers.global.variables.entries()) {
@@ -677,15 +749,27 @@ export class SystemPrompt extends Service {
     const knownNames = new Set<string>()
     for (const provider of providers) {
       const result = provider(context)
-      const schemas = result.schemas.map(({ name, description, parameters, deferLoading }): ToolSchema => ({
-        name,
-        description,
-        parameters: structuredClone(parameters),
-        ...deferLoading === true ? { deferLoading } : {},
-      }))
-      const acceptedKnownNames = result.knownNames ?? schemas.map(tool => tool.name)
-      collected.push(...schemas)
-      for (const name of acceptedKnownNames) knownNames.add(name)
+      if (result.knownNames !== undefined) {
+        for (const name of result.knownNames) knownNames.add(name)
+        for (const { name, description, parameters, deferLoading } of result.schemas) {
+          collected.push({
+            name,
+            description,
+            parameters: cloneToolParameters(parameters),
+            ...deferLoading === true ? { deferLoading } : {},
+          })
+        }
+      } else {
+        for (const { name, description, parameters, deferLoading } of result.schemas) {
+          knownNames.add(name)
+          collected.push({
+            name,
+            description,
+            parameters: cloneToolParameters(parameters),
+            ...deferLoading === true ? { deferLoading } : {},
+          })
+        }
+      }
     }
     const sectionDefinitions = [...sectionByName.values()].sort(comparePromptSections)
     const completeSections = sectionDefinitions.filter(section => section.complete === true)

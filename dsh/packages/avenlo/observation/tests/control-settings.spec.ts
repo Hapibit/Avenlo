@@ -1,8 +1,6 @@
-import { EventEmitter } from 'node:events'
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { PassThrough } from 'node:stream'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
@@ -15,9 +13,9 @@ import UserQuestions from '@deepseek-ai/dsh-user-questions'
 import type { AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
 import * as observation from '../src/index.ts'
 import type {
+  CuaDriverModule,
   DesktopPulseService,
   ObservationBackend,
-  PersistentPowerShellChild,
 } from '../src/index.ts'
 import { ObservationConsentManager } from '../src/consent.ts'
 import { ObservationUiRemote } from '../src/remote.ts'
@@ -30,48 +28,74 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
   }
 }
 
-class FakePowerShellProcess extends EventEmitter implements PersistentPowerShellChild {
-  readonly stdin = new PassThrough()
-  readonly stdout = new PassThrough()
-  readonly stderr = new PassThrough()
-  readonly receivedLines: string[] = []
-  killed = false
-  private buffer = ''
-  private readonly responder: (req: Record<string, unknown>, proc: FakePowerShellProcess) => void
-
-  constructor(responder: (req: Record<string, unknown>, proc: FakePowerShellProcess) => void) {
-    super()
-    this.responder = responder
-    this.stdin.setEncoding('utf8')
-    this.stdin.on('data', (chunk: string) => {
-      this.buffer += chunk
-      let idx = this.buffer.indexOf('\n')
-      while (idx >= 0) {
-        const line = this.buffer.slice(0, idx).trim()
-        this.buffer = this.buffer.slice(idx + 1)
-        if (line.length > 0) {
-          this.receivedLines.push(line)
-          const parsed = JSON.parse(line) as Record<string, unknown>
-          this.responder(parsed, this)
+function createFakeCuaModule(options: {
+  readonly onClick?: () => Promise<void>
+  readonly onGetWindowState?: (input: { readonly maxDimension?: number }) => void
+} = {}): { readonly mod: CuaDriverModule; readonly driverCalls: string[]; readonly loadCount: () => number } {
+  const driverCalls: string[] = []
+  let loads = 0
+  const mod: CuaDriverModule = {
+    CuaDriver: {
+      create: () => {
+        loads += 1
+        return {
+          isAvailable: () => true,
+          metadata: async () => ({ driverVersion: '0.28.0', contractVersion: '1' }),
+          listToolsJson: async () => '{"tools":[]}',
+          listWindows: async () => ({
+            windows: [
+              {
+                windowId: 1001n,
+                pid: 101,
+                appName: 'Code',
+                title: 'Code',
+                bounds: { x: 0, y: 0, width: 800, height: 600 },
+                isOnScreen: true,
+              },
+              {
+                windowId: 2002n,
+                pid: 202,
+                appName: 'cmd',
+                title: 'AdminCmd',
+                bounds: { x: 0, y: 0, width: 800, height: 600 },
+                isOnScreen: true,
+              },
+            ],
+          }),
+          getWindowState: async (input) => {
+            options.onGetWindowState?.(input)
+            return { pid: input.pid, windowId: input.windowId, images: [] }
+          },
+          click: async () => {
+            driverCalls.push('click')
+            await options.onClick?.()
+            return { effect: 0, route: 0 }
+          },
+          drag: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+          typeText: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+          pressKey: async () => {
+            driverCalls.push('pressKey')
+            return { text: 'ok', rawJson: '{}', isError: false }
+          },
+          hotkey: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+          scroll: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+          moveCursor: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+          callTool: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+          shutdown: async () => {},
         }
-        idx = this.buffer.indexOf('\n')
-      }
-    })
+      },
+    },
+    ActionTarget: {
+      Window: class { constructor(readonly inner: { readonly pid: number; readonly windowId: bigint }) {} },
+      Desktop: class { constructor(readonly inner: { readonly displayId: string }) {} },
+    },
+    ClickPosition: {
+      Element: class { constructor(readonly inner: { readonly elementToken: string }) {} },
+      Coordinates: class { constructor(readonly inner: { readonly x: number; readonly y: number }) {} },
+    },
+    InputDeliveryMode: { Background: 0, Foreground: 1 },
   }
-
-  sendJsonLine(payload: Record<string, unknown>): void {
-    if (!this.killed) {
-      this.stdout.write(`${JSON.stringify(payload)}\n`)
-    }
-  }
-
-  kill(): boolean {
-    if (!this.killed) {
-      this.killed = true
-      this.emit('close', null, 'SIGTERM')
-    }
-    return true
-  }
+  return { mod, driverCalls, loadCount: () => loads }
 }
 
 function asPrincipal(ctx: Context, principal: Principal) {
@@ -190,75 +214,48 @@ describe('ObservationSettingsStore, hot-toggled enableControl, and ObservationUi
     }
   })
 
-  it('hot-toggles performAction on win32 PersistentPowerShellHost without recreating backend while preserving elevation refusal', async () => {
+  it('hot-toggles performAction on win32 local backend without recreating backend while preserving elevation refusal', async () => {
     let controlEnabled = false
     let simulateElevatedTarget = false
-    const spawned: FakePowerShellProcess[] = []
-    const host = new observation.PersistentPowerShellHost({
-      spawnProcess: () => {
-        const proc = new FakePowerShellProcess((req, self) => {
-          const id = String(req.id)
-          if (req.op === 'act') {
-            if (simulateElevatedTarget) {
-              self.sendJsonLine({
-                id,
-                ok: false,
-                error: '目标窗口处于管理员提权模式（UIPI 阻止输入注入）',
-              })
-              return
-            }
-            self.sendJsonLine({
-              id,
-              ok: true,
-              receipt: { performed: 'click', x: 200, y: 120 },
-            })
-            return
-          }
-          if (req.op === 'windows') {
-            self.sendJsonLine({
-              id,
-              ok: true,
-              stdout: JSON.stringify([
-                { Id: 101, ProcessName: 'Code', MainWindowTitle: 'Code' },
-                { Id: 202, ProcessName: 'cmd', MainWindowTitle: 'AdminCmd' },
-              ]),
-            })
-            return
-          }
-          self.sendJsonLine({ id, ok: true, stdout: '[]' })
-        })
-        spawned.push(proc)
-        return proc
+    const fake = createFakeCuaModule({
+      onClick: async () => {
+        if (simulateElevatedTarget) {
+          throw new observation.ObservationError(
+            'BACKEND_FAILED',
+            '目标窗口处于管理员提权模式（UIPI 阻止输入注入）',
+          )
+        }
       },
     })
 
     const backend = observation.createLocalObservationBackend({
       platform: 'win32',
       enableControl: () => controlEnabled,
-      persistentHost: host,
+      loadCuaDriver: async () => fake.mod,
     })
     cleanups.push(async () => { backend.dispose?.() })
 
     expect(typeof backend.performAction).toBe('function')
     const sig = new AbortController().signal
 
-    // Initially false: immediately throws ACTION_DRIVER_UNAVAILABLE without spawning PowerShell.
+    // Initially false: immediately throws ACTION_DRIVER_UNAVAILABLE without loading CuaDriver.
     await expect(
       backend.performAction!({ kind: 'click', target: 'Code', x: 200, y: 120, button: 'left' }, sig),
     ).rejects.toMatchObject({
       code: 'ACTION_DRIVER_UNAVAILABLE',
       message: observation.READ_ONLY_ACTION_ERROR_MESSAGE,
     })
-    expect(spawned).toHaveLength(0)
+    expect(fake.loadCount()).toBe(0)
 
-    // Hot-enable without recreating backend -> dispatches to persistent host!
+    // Hot-enable without recreating backend -> dispatches to CuaDriver!
     controlEnabled = true
     const receipt = await backend.performAction!(
       { kind: 'click', target: 'Code', x: 200, y: 120, button: 'left' },
       sig,
     )
     expect(receipt).toEqual({ performed: 'click', x: 200, y: 120 })
-    expect(spawned).toHaveLength(1)
+    expect(fake.loadCount()).toBe(1)
+    expect(fake.driverCalls).toEqual(['click'])
 
     // Missing/foreign window target is rejected before input dispatch.
     await expect(
@@ -267,7 +264,7 @@ describe('ObservationSettingsStore, hot-toggled enableControl, and ObservationUi
       code: 'INVALID_TARGET',
     })
 
-    // Elevated / UIPI target is still rejected when control is enabled.
+    // Elevated / UIPI target error propagates cleanly when control is enabled.
     simulateElevatedTarget = true
     await expect(
       backend.performAction!({ kind: 'click', target: 'AdminCmd', x: 50, y: 50, button: 'left' }, sig),
@@ -276,8 +273,8 @@ describe('ObservationSettingsStore, hot-toggled enableControl, and ObservationUi
     })
     simulateElevatedTarget = false
 
-    // Hot-disable again -> immediately blocks without dispatching to PowerShell.
-    const linesBeforeDisable = spawned[0]!.receivedLines.length
+    // Hot-disable again -> immediately blocks without dispatching to CuaDriver.
+    const callsBeforeDisable = fake.driverCalls.length
     controlEnabled = false
     await expect(
       backend.performAction!({ kind: 'press_key', target: 'Code', key: 'Enter' }, sig),
@@ -285,7 +282,7 @@ describe('ObservationSettingsStore, hot-toggled enableControl, and ObservationUi
       code: 'ACTION_DRIVER_UNAVAILABLE',
       message: observation.READ_ONLY_ACTION_ERROR_MESSAGE,
     })
-    expect(spawned[0]!.receivedLines).toHaveLength(linesBeforeDisable)
+    expect(fake.driverCalls).toHaveLength(callsBeforeDisable)
   })
 
   it('wires boot persistence, live tool hot-toggle, synchronous control revocation on disable, and revokeAllGlobal', async () => {
@@ -368,8 +365,8 @@ describe('ObservationSettingsStore, hot-toggled enableControl, and ObservationUi
     //    and Tier-2 userQuestions consent remains strictly mandatory!
     const enabledView = await remote.setControlEnabled(true, sig)
     expect(enabledView.enableControl).toBe(true)
-    expect(agent1.ctx.tools.get('avenlo_observe_act', agent1)).toBeDefined()
-    expect(agent2.ctx.tools.get('avenlo_observe_act', agent2)).toBeDefined()
+    expect(agent1.ctx.tools.get('avenlo_observe_act', agent1)?.name).toBe('avenlo_observe_act')
+    expect(agent2.ctx.tools.get('avenlo_observe_act', agent2)?.name).toBe('avenlo_observe_act')
 
     // Grant Tier-1 observe on both sessions + Tier-2 control on both sessions.
     nextChoice = observation.OBSERVE_ALLOW_SESSION_LABEL
@@ -731,25 +728,47 @@ describe('ObservationSettingsStore, hot-toggled enableControl, and ObservationUi
     expect(persistedAmbientHistory.at(-1)).toBe(false)
 
     // Strongly typed ScreenInspectionRequest.maxDimension forwards cleanly to local backend.
-    const capturedCommands: Array<Record<string, unknown>> = []
-    const host = new observation.PersistentPowerShellHost({
-      spawnProcess: () => new FakePowerShellProcess((req, self) => {
-        capturedCommands.push(req)
-        const id = String(req.id)
-        if (req.op === 'windows') {
-          self.sendJsonLine({ id, ok: true, stdout: '[]' })
-          return
-        }
-        self.sendJsonLine({ id, ok: true, stdout: JSON.stringify({ ok: false, reason: 'no_desktop' }) })
-      }),
+    const capturedMaxDims: Array<number | undefined> = []
+    const fake = createFakeCuaModule({
+      onGetWindowState: (input) => {
+        capturedMaxDims.push(input.maxDimension)
+      },
     })
     const backend = observation.createLocalObservationBackend({
       platform: 'win32',
-      persistentHost: host,
+      loadCuaDriver: async () => fake.mod,
     })
     cleanups.push(async () => { backend.dispose?.() })
     await backend.inspectScreen({ target: 'screen', includeScreenshot: true, maxDimension: 960 }, sig)
-    const screenReq = capturedCommands.find(cmd => cmd.op === 'screen')
-    expect(screenReq?.maxDimension).toBe(960)
+    expect(capturedMaxDims).toEqual([960])
+  })
+
+  it('wires default createLocalObservationBackend control gating live via remote.setControlEnabled hot-toggle', async () => {
+    if (process.platform !== 'win32') return
+    const tempHome = await mkdtemp(join(tmpdir(), 'avenlo-ctrl-local-hot-'))
+    cleanups.push(async () => rm(tempHome, { recursive: true, force: true }))
+    const prevHome = process.env.DSH_HOME
+    process.env.DSH_HOME = tempHome
+    cleanups.push(async () => {
+      if (prevHome === undefined) Reflect.deleteProperty(process.env, 'DSH_HOME')
+      else process.env.DSH_HOME = prevHome
+    })
+
+    const ctx = new Context()
+    cleanups.push(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
+    await ctx.plugin(PluginState)
+    await ctx.plugin(UserQuestions)
+    await ctx.plugin(observation, { enableControl: false })
+
+    const backend = ctx.get('avenloObservationBackend')
+    expect(backend?.performAction).toBeUndefined()
+
+    const { remote, sig } = asPrincipal(ctx, { kind: 'owner' })
+    await remote.setControlEnabled(true, sig)
+    expect(typeof ctx.get('avenloObservationBackend')?.performAction).toBe('function')
+
+    await remote.setControlEnabled(false, sig)
+    expect(ctx.get('avenloObservationBackend')?.performAction).toBeUndefined()
   })
 })

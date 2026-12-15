@@ -75,7 +75,7 @@ class MutationPolicy {
   }
 
   resolve(exec: ToolRunContext): SandboxExecutionPolicy | undefined {
-    return this.policy?.resolve({
+    return this.policy?.resolveFilePolicy({
       ...exec.agent === undefined ? {} : { session: exec.agent.session },
     })
   }

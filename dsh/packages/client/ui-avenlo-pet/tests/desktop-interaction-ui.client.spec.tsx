@@ -176,7 +176,7 @@ describe('PetProactiveSection desktop interaction & organizer warehouse settings
     // Desktop-only sections start collapsed in Web carrier mode for denoising and carry desktop-only badges
     const desktopOnlyNodes = [...document.querySelectorAll<HTMLDetailsElement>('details[data-pet-desktop-only="true"]')]
     expect(desktopOnlyNodes.length).toBeGreaterThanOrEqual(2)
-    expect(desktopOnlyNodes.every(el => el.open === false)).toBe(true)
+    expect(desktopOnlyNodes.every(el => ! el.open)).toBe(true)
     expect(screen.getAllByText(zh.webDesktopOnlyBadge).length).toBeGreaterThanOrEqual(2)
 
     // Expanding the desktop interaction disclosure reveals the lightweight desktop sensing toggle

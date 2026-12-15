@@ -4,6 +4,7 @@ import type { Viewport } from '@xyflow/react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type * as React from 'react'
 import { fromGraph, isMaterialNode, nextGraphId, parseGraph } from './graph.ts'
+import { triggerBlobDownload } from './graph-export.ts'
 import {
   AUTO_SAVE_DEBOUNCE_MS,
   buildGraphHierarchyTree,
@@ -97,22 +98,23 @@ export interface GraphWorkspaceSyncController {
  * @param params - Session store, remote bridge, viewport reader, and navigation callbacks.
  * @returns Reactive persistence/navigation state and command handlers.
  */
-export function useGraphWorkspaceSync({
-  sessionId,
-  store,
-  sessionState,
-  selection,
-  t,
-  getViewport,
-  currentSessionTitle,
-  parentGraphPath,
-  parentNodeId,
-  linkedGraph,
-  sessionActionLockRef,
-  uploadInputRef,
-  guardReplace,
-  onClearReader,
-}: UseGraphWorkspaceSyncParams): GraphWorkspaceSyncController {
+export function useGraphWorkspaceSync(params: UseGraphWorkspaceSyncParams): GraphWorkspaceSyncController {
+  const {
+    sessionId,
+    store,
+    sessionState,
+    selection,
+    t,
+    getViewport,
+    currentSessionTitle,
+    parentGraphPath,
+    parentNodeId,
+    linkedGraph,
+    sessionActionLockRef,
+    uploadInputRef,
+    guardReplace,
+    onClearReader,
+  } = params
   const { nodes, edges, fileName, dirty, externalText, status: statusNotice } = sessionState
 
   const [autoSaveSaving, setAutoSaveSaving] = useState(false)
@@ -547,13 +549,10 @@ export function useGraphWorkspaceSync({
   }, [guardReplace, onClearReader, store, t])
 
   const writeBlob = useCallback((text: string, currentName: string) => {
-    const blob = new Blob([text], { type: 'application/json' })
-    const url = URL.createObjectURL(blob)
-    const anchor = document.createElement('a')
-    anchor.href = url
-    anchor.download = currentName.endsWith('.json') ? currentName : `${currentName.replace(/\.graph$/u, '')}.graph.json`
-    anchor.click()
-    window.setTimeout(() => { URL.revokeObjectURL(url) }, 1000)
+    const filename = currentName.endsWith('.json')
+      ? currentName
+      : `${currentName.replace(/\.graph$/u, '')}.graph.json`
+    triggerBlobDownload(new Blob([text], { type: 'application/json' }), filename)
   }, [])
 
   const save = useCallback(async (saveAs = false) => {

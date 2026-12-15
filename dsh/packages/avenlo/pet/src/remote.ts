@@ -259,43 +259,73 @@ export class PetUiRemote extends TypertRemoteService {
       todoById.set(todo.id, todo)
     }
 
-    const companionPromises: (string | { readonly id?: string; readonly text: string; readonly targetDate?: string; readonly dueAt?: number })[] = []
+    const companionPromises: (
+      | string
+      | { readonly id?: string; readonly text: string; readonly targetDate?: string; readonly dueAt?: number }
+    )[] = []
     const companionPromiseIds = new Set<string>()
     const companionSvc = record(readOptionalService(this.ctx, 'avenloCompanion'))
-    if (companionSvc !== undefined && typeof companionSvc.ambientNow === 'function') {
+    if (companionSvc !== undefined) {
       try {
-        const cleanSession = typeof request?.sessionId === 'string' && request.sessionId.trim().length > 0
-          ? request.sessionId.trim()
-          : undefined
-        const ambientRaw = record(
-          cleanSession === undefined
-            ? companionSvc.ambientNow.call(companionSvc)
-            : companionSvc.ambientNow.call(companionSvc, cleanSession),
-        )
-        if (Array.isArray(ambientRaw?.duePromises)) {
-          for (const entry of ambientRaw.duePromises) {
-            if (typeof entry === 'string') {
-              const trimmed = entry.trim()
-              if (trimmed.length > 0) companionPromises.push(trimmed)
-              continue
+        let loadedFromLifeOverview = false
+        if (typeof companionSvc.lifeOverview === 'function') {
+          const nowDate = new Date(nowMs)
+          const todayDay = `${String(nowDate.getFullYear()).padStart(4, '0')}-${String(nowDate.getMonth() + 1).padStart(2, '0')}-${String(nowDate.getDate()).padStart(2, '0')}`
+          const lifeRaw = record(companionSvc.lifeOverview.call(companionSvc, todayDay))
+          if (Array.isArray(lifeRaw?.promises)) {
+            loadedFromLifeOverview = true
+            for (const entry of lifeRaw.promises) {
+              const item = record(entry)
+              if (item === undefined || item.status !== 'pending') continue
+              const text = typeof item.text === 'string' ? item.text.trim() : ''
+              if (text.length === 0) continue
+              const id = typeof item.id === 'string' && item.id.trim().length > 0 ? item.id.trim() : undefined
+              const dueAt = typeof item.dueAt === 'number' && Number.isFinite(item.dueAt) && item.dueAt > 0
+                ? item.dueAt
+                : undefined
+              if (id !== undefined) companionPromiseIds.add(id)
+              companionPromises.push({
+                ...(id === undefined ? {} : { id }),
+                text,
+                ...(dueAt === undefined ? {} : { dueAt }),
+              })
             }
-            const item = record(entry)
-            const text = typeof item?.text === 'string' ? item.text.trim() : ''
-            if (text.length === 0) continue
-            const id = typeof item?.id === 'string' && item.id.trim().length > 0 ? item.id.trim() : undefined
-            const targetDate = typeof item?.targetDate === 'string' && item.targetDate.trim().length > 0
-              ? item.targetDate.trim()
-              : undefined
-            const dueAt = typeof item?.dueAt === 'number' && Number.isFinite(item.dueAt) && item.dueAt > 0
-              ? item.dueAt
-              : undefined
-            if (id !== undefined) companionPromiseIds.add(id)
-            companionPromises.push({
-              ...(id === undefined ? {} : { id }),
-              text,
-              ...(targetDate === undefined ? {} : { targetDate }),
-              ...(dueAt === undefined ? {} : { dueAt }),
-            })
+          }
+        }
+        if (!loadedFromLifeOverview && typeof companionSvc.ambientNow === 'function') {
+          const cleanSession = typeof request?.sessionId === 'string' && request.sessionId.trim().length > 0
+            ? request.sessionId.trim()
+            : undefined
+          const ambientRaw = record(
+            cleanSession === undefined
+              ? companionSvc.ambientNow.call(companionSvc)
+              : companionSvc.ambientNow.call(companionSvc, cleanSession),
+          )
+          if (Array.isArray(ambientRaw?.duePromises)) {
+            for (const entry of ambientRaw.duePromises) {
+              if (typeof entry === 'string') {
+                const trimmed = entry.trim()
+                if (trimmed.length > 0) companionPromises.push(trimmed)
+                continue
+              }
+              const item = record(entry)
+              const text = typeof item?.text === 'string' ? item.text.trim() : ''
+              if (text.length === 0) continue
+              const id = typeof item?.id === 'string' && item.id.trim().length > 0 ? item.id.trim() : undefined
+              const targetDate = typeof item?.targetDate === 'string' && item.targetDate.trim().length > 0
+                ? item.targetDate.trim()
+                : undefined
+              const dueAt = typeof item?.dueAt === 'number' && Number.isFinite(item.dueAt) && item.dueAt > 0
+                ? item.dueAt
+                : undefined
+              if (id !== undefined) companionPromiseIds.add(id)
+              companionPromises.push({
+                ...(id === undefined ? {} : { id }),
+                text,
+                ...(targetDate === undefined ? {} : { targetDate }),
+                ...(dueAt === undefined ? {} : { dueAt }),
+              })
+            }
           }
         }
       } catch (error) {
@@ -1628,16 +1658,19 @@ export class PetUiRemote extends TypertRemoteService {
    * @returns Read-only newest-first list of matching organized ledger entries.
    */
   @Remote
-  async listOrganizedEntries(
+  listOrganizedEntries(
     request: { limit?: number; status?: 'moved' | 'undone' | 'all'; category?: string } | undefined,
     signal: AbortSignal,
   ): Promise<readonly PetOrganizedEntry[]> {
-    const combined = this.owner(signal)
-    combined.throwIfAborted()
-    if (request !== undefined && (typeof request !== 'object' || request === null || Array.isArray(request))) {
-      throw new Error('pet: invalid listOrganizedEntries request')
-    }
-    return this.resolveOrganizer().listEntries(request)
+    return new Promise((resolve) => {
+      const combined = this.owner(signal)
+      combined.throwIfAborted()
+      const rawRequest: unknown = request
+      if (rawRequest !== undefined && (typeof rawRequest !== 'object' || rawRequest === null || Array.isArray(rawRequest))) {
+        throw new Error('pet: invalid listOrganizedEntries request')
+      }
+      resolve(this.resolveOrganizer().listEntries(request))
+    })
   }
 
   /** 以owner会话受理该宠动作请求，返回动作记录。

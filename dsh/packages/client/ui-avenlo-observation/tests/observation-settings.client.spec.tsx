@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { Context, Service } from '@deepseek-ai/cordis'
 import observationRemote from '@deepseek-ai/dsh-avenlo-observation/remote'
 import practiceRemote from '@deepseek-ai/dsh-avenlo-practice/remote'
-import type { ObservationSettingsView, ObservationUiStatus } from '@deepseek-ai/dsh-avenlo-observation/types'
+import type { ObservationSettingsView, ObservationUiStatus, R2ConfirmationPreview } from '@deepseek-ai/dsh-avenlo-observation/types'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { resolveSlotLabel } from '@deepseek-ai/dsh-client-ui-slots'
@@ -42,7 +42,7 @@ function formatZh(key: ObservationUiKey, params?: Readonly<Record<string, unknow
   return text
 }
 
-function createPushStream(initial: ObservationUiStatus): RemoteStreamHandle<ObservationUiStatus, never> {
+function createPushStream<T>(initial: T): RemoteStreamHandle<T, never> {
   let yielded = false
   return {
     send(_item: never): void {},
@@ -64,7 +64,12 @@ function assertSettingsInjected(value: unknown): asserts value is ObservationSet
   assert('revokeAllGlobal' in value && typeof value.revokeAllGlobal === 'function')
 }
 
-function assertCapsuleInjected(value: unknown): asserts value is ObservationCapsuleInjected {
+function assertCapsuleInjected(value: unknown): asserts value is ObservationCapsuleInjected & {
+  readonly watchR2Prompt?: CapsuleProps['watchR2Prompt']
+  readonly getR2Preview?: CapsuleProps['getR2Preview']
+  readonly onR2Decision?: CapsuleProps['onR2Decision']
+  readonly subscribeR2Token?: CapsuleProps['subscribeR2Token']
+} {
   assert(typeof value === 'object' && value !== null)
   assert('status' in value && typeof value.status === 'function')
   assert('watch' in value && typeof value.watch === 'function')
@@ -126,6 +131,22 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
       ok: true,
       value: baseSettings,
     }))
+    const setFeatureSettingsMock = vi.fn(async (patch: Record<string, unknown>): Promise<RemoteResult<ObservationSettingsView>> => ({
+      ok: true,
+      value: { ...baseSettings, ...patch },
+    }))
+    const watchR2PromptMock = vi.fn((): RemoteStreamHandle<R2ConfirmationPreview | null, never> => ({
+      send(): void {},
+      end(): void {},
+      dispose(): void {},
+      async *[Symbol.asyncIterator]() {
+        yield null
+      },
+    }))
+    const getR2PreviewMock = vi.fn(async (): Promise<RemoteResult<R2ConfirmationPreview | null>> => ({
+      ok: true,
+      value: null,
+    }))
 
     class AvenloObservationNamespace extends Service {
       readonly status = vi.fn(async (): Promise<RemoteResult<ObservationUiStatus>> => ({ ok: true, value: idleStatus }))
@@ -134,6 +155,9 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
       readonly getSettings = getSettingsMock
       readonly setControlEnabled = setControlMock
       readonly setAmbientEnabled = setAmbientMock
+      readonly setFeatureSettings = setFeatureSettingsMock
+      readonly watchR2Prompt = watchR2PromptMock
+      readonly getR2Preview = getR2PreviewMock
       readonly revokeAllGlobal = revokeAllGlobalMock
       constructor(owner: Context) {
         super(owner, 'remote.avenloObservation')
@@ -174,7 +198,12 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
         'conversation.session.header.utilities': { kind: 'list', scope: 'session' },
         'settings.section': { kind: 'list', scope: 'root' },
       },
-    } as never, () => null)
+    }, ({ renderSlot }) => (
+      <>
+        {renderSlot('conversation.session.header.utilities', {})}
+        {renderSlot('settings.section', { close: () => {} })}
+      </>
+    ))
 
     try {
       const fiber = ctx.plugin(observationUi)
@@ -200,6 +229,22 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
       assertSettingsInjected(settingsInjected)
       expect((await settingsInjected.setControlEnabled(true)).enableControl).toBe(true)
       expect(setControlMock).toHaveBeenCalledWith(true, undefined)
+      const extendedInjected = settingsInjected as ObservationSettingsInjected & {
+        setFeatureSettings?: (patch: Record<string, unknown>, signal?: AbortSignal) => Promise<ObservationSettingsView>
+        watchR2Prompt?: (sessionId: string, signal?: AbortSignal) => AsyncIterable<R2ConfirmationPreview | null>
+        getR2Preview?: (sessionId: string, token: string, signal?: AbortSignal) => Promise<R2ConfirmationPreview | null>
+      }
+      expect(typeof extendedInjected.setFeatureSettings).toBe('function')
+      expect(typeof extendedInjected.watchR2Prompt).toBe('function')
+      expect(typeof extendedInjected.getR2Preview).toBe('function')
+      expect((await extendedInjected.setFeatureSettings!({ coDriveEnabled: false })).coDriveEnabled).toBe(false)
+      expect(setFeatureSettingsMock).toHaveBeenCalledWith({ coDriveEnabled: false }, undefined)
+      const watchIter = extendedInjected.watchR2Prompt!('sess-1')[Symbol.asyncIterator]()
+      const watchedFrame = await watchIter.next()
+      expect(watchedFrame.value).toBeNull()
+      expect(watchR2PromptMock).toHaveBeenCalledWith('sess-1', undefined)
+      expect(await extendedInjected.getR2Preview!('sess-1', 'tok-1')).toBeNull()
+      expect(getR2PreviewMock).toHaveBeenCalledWith('sess-1', 'tok-1', undefined)
 
       // ObservationCapsule stays completely hidden (null) when active !== true even if ambientEnabled is true
       const capsuleEntry = ctx.slots.entries('conversation.session.header.utilities')
@@ -503,7 +548,7 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
       .mockImplementationOnce(() => initialDeferred.promise)
       .mockRejectedValueOnce(new Error('retry test temporary error'))
       .mockResolvedValueOnce(authoritativeAfterFail)
-    const watchSettings = vi.fn((): RemoteStreamHandle<ObservationSettingsView, never> => createPushStream(pushedFrame as never) as never)
+    const watchSettings = vi.fn((): RemoteStreamHandle<ObservationSettingsView, never> => createPushStream(pushedFrame))
     const setControlEnabled = vi.fn().mockRejectedValue(new Error('persist failed'))
 
     root = createRoot(container)
@@ -667,5 +712,519 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
     })
     expect(disposed).toHaveBeenCalled()
     expect(watchSettings).toHaveBeenCalledTimes(2)
+  })
+
+  it('renders Vision Grounder, Co-Driving/Spotlight controls, and live R2 highlighted PNG modal preview', async () => {
+    const base: ObservationSettingsView = {
+      enableControl: true,
+      ambientEnabled: false,
+      ambientCategory: 'blind',
+      ambientPaused: true,
+      activeObserveSessions: 1,
+      activeControlSessions: 1,
+    }
+    let featureState = {
+      ...base,
+      groundingEndpoint: 'http://127.0.0.1:8000/v1/chat/completions',
+      groundingModel: 'UI-TARS-1.5-7B',
+      coDriveEnabled: true,
+      spotlightEnabled: true,
+    }
+    const setFeatureSettings = vi.fn(async (patch: Partial<ObservationSettingsView>) => {
+      featureState = { ...featureState, ...patch }
+      return { ...featureState }
+    })
+
+    const r2Queue: Array<R2ConfirmationPreview | null> = []
+    let wakeR2: (() => void) | null = null
+    let closedR2 = false
+    const watchR2Prompt = vi.fn(() => ({
+      dispose(): void { closedR2 = true; wakeR2?.() },
+      async *[Symbol.asyncIterator]() {
+        while (!closedR2) {
+          if (r2Queue.length === 0) {
+            await new Promise<void>((resolve) => { wakeR2 = resolve })
+            wakeR2 = null
+            continue
+          }
+          const next = r2Queue.shift()
+          if (next !== undefined) yield next
+        }
+      },
+    }))
+    const onR2Decision = vi.fn()
+
+    root = createRoot(container)
+    await act(async () => {
+      root!.render(
+        <ObservationSettingsPage
+          t={formatZh as SettingsProps['t']}
+          getSettings={async () => ({ ...featureState })}
+          setControlEnabled={async () => ({ ...featureState })}
+          revokeAllGlobal={async () => ({ ...featureState })}
+          setFeatureSettings={setFeatureSettings}
+          r2SessionId="sess-r2-ui"
+          watchR2Prompt={watchR2Prompt}
+          onR2Decision={onR2Decision}
+        />,
+      )
+    })
+
+    const coDriveCard = container.querySelector('[data-avenlo-settings-card="codrive"]')
+    const coDriveSwitches = coDriveCard?.querySelectorAll<HTMLButtonElement>('button[role="switch"]')
+    const coDriveSwitch = coDriveSwitches?.[0]
+    const spotlightSwitch = coDriveSwitches?.[1]
+    const endpointInput = container.querySelector<HTMLInputElement>('[data-avenlo-grounding-endpoint]')
+    const modelInput = container.querySelector<HTMLInputElement>('[data-avenlo-grounding-model]')
+    const saveBtn = container.querySelector<HTMLButtonElement>('[data-avenlo-grounding-save]')
+    assert(coDriveSwitch && spotlightSwitch && endpointInput && modelInput && saveBtn)
+
+    expect(coDriveSwitch.getAttribute('aria-checked')).toBe('true')
+    expect(spotlightSwitch.getAttribute('aria-checked')).toBe('true')
+    expect(endpointInput.value).toBe('http://127.0.0.1:8000/v1/chat/completions')
+    expect(modelInput.value).toBe('UI-TARS-1.5-7B')
+
+    await act(async () => { coDriveSwitch.click() })
+    expect(setFeatureSettings).toHaveBeenCalledWith({ coDriveEnabled: false }, expect.any(AbortSignal))
+    expect(coDriveSwitch.getAttribute('aria-checked')).toBe('false')
+
+    await act(async () => { spotlightSwitch.click() })
+    expect(setFeatureSettings).toHaveBeenCalledWith({ spotlightEnabled: false }, expect.any(AbortSignal))
+    expect(spotlightSwitch.getAttribute('aria-checked')).toBe('false')
+
+    const valueDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')
+    const setInputValue: unknown = valueDesc !== undefined ? Reflect.get(valueDesc, 'set') : undefined
+    assert(typeof setInputValue === 'function')
+    await act(async () => {
+      Reflect.apply(setInputValue as (this: HTMLInputElement, val: string) => void, endpointInput, ['  http://127.0.0.1:9001/v1/chat/completions  '])
+      endpointInput.dispatchEvent(new Event('input', { bubbles: true }))
+      Reflect.apply(setInputValue as (this: HTMLInputElement, val: string) => void, modelInput, ['  UI-TARS-2-7B '])
+      modelInput.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    // <input type="url" /> natively strips leading/trailing ASCII whitespace on value assignment.
+    expect(endpointInput.value).toBe('http://127.0.0.1:9001/v1/chat/completions')
+    expect(modelInput.value).toBe('  UI-TARS-2-7B ')
+
+    await act(async () => { saveBtn.click() })
+    expect(setFeatureSettings).toHaveBeenCalledWith(
+      {
+        groundingEndpoint: 'http://127.0.0.1:9001/v1/chat/completions',
+        groundingModel: 'UI-TARS-2-7B',
+      },
+      expect.any(AbortSignal),
+    )
+
+    // Push an active R2 confirmation preview frame with highlighted PNG bytes.
+    const validPngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    const fakePngBase64 = validPngBytes.toString('base64')
+    await act(async () => {
+      r2Queue.push({
+        token: 'r2-tok-1',
+        sessionId: 'sess-r2-ui',
+        actionSummary: 'click「发送」',
+        targetLabel: 'WeChat',
+        controlName: '发送',
+        windowId: '999',
+        pid: 4242,
+        pngBase64: fakePngBase64,
+        expiresAt: Date.now() + 60_000,
+      })
+      wakeR2?.()
+      await Promise.resolve()
+    })
+
+    const modal = document.body.querySelector('[data-avenlo-r2-modal]')
+    expect(modal).not.toBeNull()
+    expect(modal?.querySelector('[data-avenlo-r2-summary]')?.textContent).toContain('click「发送」')
+    const previewImg = modal?.querySelector<HTMLImageElement>('[data-avenlo-r2-preview-img]')
+    expect(previewImg?.getAttribute('src')).toBe(`data:image/png;base64,${fakePngBase64}`)
+
+    const allowOnceBtn = modal?.querySelector<HTMLButtonElement>('[data-avenlo-r2-allow-once]')
+    const allowSessionBtn = modal?.querySelector<HTMLButtonElement>('[data-avenlo-r2-allow-session]')
+    const denyBtn = modal?.querySelector<HTMLButtonElement>('[data-avenlo-r2-deny]')
+    assert(allowOnceBtn && allowSessionBtn && denyBtn)
+
+    await act(async () => { allowOnceBtn.click() })
+    expect(onR2Decision).toHaveBeenCalledWith('allow-once', expect.objectContaining({ token: 'r2-tok-1' }))
+
+    await act(async () => { allowSessionBtn.click() })
+    expect(onR2Decision).toHaveBeenCalledWith('allow-session', expect.objectContaining({ token: 'r2-tok-1' }))
+
+    await act(async () => { denyBtn.click() })
+    expect(onR2Decision).toHaveBeenCalledWith('deny', expect.objectContaining({ token: 'r2-tok-1' }))
+
+    // Expired R2 preview (expiresAt <= Date.now()) clears any active modal instead of rendering stale consent UI.
+    await act(async () => {
+      r2Queue.push({
+        token: 'r2-tok-expired',
+        sessionId: 'sess-r2-ui',
+        actionSummary: 'expired action',
+        targetLabel: 'WeChat',
+        expiresAt: Date.now() - 1_000,
+      })
+      wakeR2?.()
+      await Promise.resolve()
+    })
+    expect(document.body.querySelector('[data-avenlo-r2-modal]')).toBeNull()
+
+    // Explicit r2PreviewToken + getR2Preview fallback loads active preview modal and dismisses when that token expires.
+    const resetListeners: Array<() => void> = []
+    let expiredTokens = false
+    const getR2Preview = vi.fn(async (_sessionId: string, token: string) => (
+      !expiredTokens && token === 'r2-tok-fallback'
+        ? {
+          token: 'r2-tok-fallback',
+          sessionId: 'sess-r2-ui',
+          actionSummary: 'fallback「删除」',
+          targetLabel: 'Notes',
+          pngBase64: fakePngBase64,
+          expiresAt: Date.now() + 60_000,
+        }
+        : {
+          token,
+          sessionId: 'sess-r2-ui',
+          actionSummary: 'expired fallback',
+          targetLabel: 'Notes',
+          expiresAt: Date.now() - 5_000,
+        }
+    ))
+    await act(async () => {
+      root!.render(
+        <ObservationSettingsPage
+          t={formatZh as SettingsProps['t']}
+          getSettings={async () => ({ ...featureState })}
+          setControlEnabled={async () => ({ ...featureState })}
+          revokeAllGlobal={async () => ({ ...featureState })}
+          r2SessionId="sess-r2-ui"
+          r2PreviewToken="r2-tok-fallback"
+          getR2Preview={getR2Preview}
+          onR2Decision={onR2Decision}
+        />,
+      )
+    })
+    await vi.waitFor(() => {
+      expect(getR2Preview).toHaveBeenCalledWith('sess-r2-ui', 'r2-tok-fallback', expect.any(AbortSignal))
+      expect(document.body.querySelector('[data-avenlo-r2-summary]')?.textContent).toContain('fallback「删除」')
+    })
+
+    expiredTokens = true
+    await act(async () => {
+      root!.render(
+        <ObservationSettingsPage
+          t={formatZh as SettingsProps['t']}
+          getSettings={async () => ({ ...featureState })}
+          setControlEnabled={async () => ({ ...featureState })}
+          revokeAllGlobal={async () => ({ ...featureState })}
+          r2SessionId="sess-r2-ui"
+          r2PreviewToken="r2-tok-fallback"
+          subscribeReset={(cb) => {
+            resetListeners.push(cb)
+            return () => {}
+          }}
+          getR2Preview={getR2Preview}
+          onR2Decision={onR2Decision}
+        />,
+      )
+    })
+    await act(async () => {
+      for (const listener of resetListeners) listener()
+    })
+  })
+
+  it('renders ObservationCapsule live session R2 highlighted PNG modal and settles all 3 buttons via pendingInteraction.answer', async () => {
+    const ctx = new Context()
+    const sessionId = SessionId('sess-capsule-r2')
+    const answerSpy = vi.fn(async (_answer: unknown) => {})
+    const activeStatus: ObservationUiStatus = {
+      active: true,
+      observeTargets: ['WeChat'],
+      controlTargets: ['WeChat'],
+      lastTarget: 'WeChat',
+      updatedAt: '2026-12-12T00:00:00Z',
+    }
+    const baseSettings: ObservationSettingsView = {
+      enableControl: true,
+      ambientEnabled: false,
+      ambientCategory: 'blind',
+      ambientPaused: true,
+      activeObserveSessions: 1,
+      activeControlSessions: 1,
+    }
+    const capsulePngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+    const r2Frame: R2ConfirmationPreview = {
+      token: 'cap-tok-1',
+      sessionId,
+      actionSummary: '点击「发送」',
+      targetLabel: 'WeChat',
+      pngBase64: capsulePngBase64,
+      expiresAt: Date.now() + 60_000,
+    }
+
+    const r2PromptStream: RemoteStreamHandle<R2ConfirmationPreview | null, never> = {
+      send(): void {},
+      end(): void {},
+      dispose(): void {},
+      async *[Symbol.asyncIterator]() {
+        yield r2Frame
+      },
+    }
+
+    class AvenloObservationNamespace extends Service {
+      readonly status = vi.fn(async (): Promise<RemoteResult<ObservationUiStatus>> => ({ ok: true, value: activeStatus }))
+      readonly watch = vi.fn(() => createPushStream(activeStatus))
+      readonly revoke = vi.fn(async (): Promise<RemoteResult<ObservationUiStatus>> => ({ ok: true, value: activeStatus }))
+      readonly getSettings = vi.fn(async (): Promise<RemoteResult<ObservationSettingsView>> => ({ ok: true, value: baseSettings }))
+      readonly setControlEnabled = vi.fn(async (): Promise<RemoteResult<ObservationSettingsView>> => ({ ok: true, value: baseSettings }))
+      readonly setAmbientEnabled = vi.fn(async (): Promise<RemoteResult<ObservationUiStatus>> => ({ ok: true, value: activeStatus }))
+      readonly setFeatureSettings = vi.fn(async (): Promise<RemoteResult<ObservationSettingsView>> => ({ ok: true, value: baseSettings }))
+      readonly watchR2Prompt = vi.fn(() => r2PromptStream)
+      readonly getR2Preview = vi.fn(async (): Promise<RemoteResult<R2ConfirmationPreview | null>> => ({ ok: true, value: r2Frame }))
+      readonly revokeAllGlobal = vi.fn(async (): Promise<RemoteResult<ObservationSettingsView>> => ({ ok: true, value: baseSettings }))
+      constructor(owner: Context) {
+        super(owner, 'remote.avenloObservation')
+      }
+    }
+
+    class AvenloPracticeNamespace extends Service {
+      constructor(owner: Context) { super(owner, 'remote.avenloPractice') }
+      readonly watchStatus = async function* () { yield { active: false, protectedGlobs: [], updatedAt: null } }
+      readonly clear = async () => ({ ok: true, value: { active: false, protectedGlobs: [], updatedAt: null } })
+    }
+
+    class RemoteService extends Service {
+      constructor() { super(ctx, 'remote') }
+      async $mount(contribution: TypertRemoteContribution) {
+        const isPractice = contribution.package === practiceRemote.package
+        const subFiber = ctx.plugin({
+          name: isPractice ? 'remote.avenloPractice' : 'remote.avenloObservation',
+          apply(subCtx) {
+            if (isPractice) new AvenloPracticeNamespace(subCtx)
+            else new AvenloObservationNamespace(subCtx)
+          },
+        })
+        await subFiber
+        return async () => { await subFiber.dispose() }
+      }
+    }
+
+    new RemoteService()
+    const statusMap = new Map<SessionId, { readonly pendingInteraction: Record<string, unknown> }>([
+      [
+        sessionId,
+        {
+          pendingInteraction: {
+            sessionId,
+            questions: [
+              {
+                id: 'avenlo-control-r2-consent',
+                detail: '[r2-preview:cap-tok-1]',
+                options: [
+                  { label: '允许本次操作 (Allow Once)' },
+                  { label: '允许本会话 (Allow Session)' },
+                  { label: '拒绝 (Deny)' },
+                ],
+              },
+            ],
+            answer: answerSpy,
+          },
+        },
+      ],
+    ])
+    class UiSessionService extends Service {
+      readonly sessionStatus = {
+        getSnapshot: () => statusMap,
+        subscribe: () => () => {},
+      }
+      constructor() { super(ctx, 'uiSession') }
+    }
+    new UiSessionService()
+    ctx.provide('locale', new LocaleRuntime(ctx))
+    await ctx.plugin(SlotRegistry)
+    ctx.slots.register({
+      name: 'root',
+      children: {
+        'conversation.session.header.utilities': { kind: 'list', scope: 'session' },
+        'settings.section': { kind: 'list', scope: 'root' },
+      },
+    }, ({ renderSlot }) => (
+      <>
+        {renderSlot('conversation.session.header.utilities', {})}
+        {renderSlot('settings.section', { close: () => {} })}
+      </>
+    ))
+
+    const fiber = ctx.plugin(observationUi)
+    try {
+      await fiber
+      await vi.waitFor(() => {
+        const entries = ctx.slots.entries('conversation.session.header.utilities')
+        expect(entries.some(e => e.component === ObservationCapsule)).toBe(true)
+      })
+      const capsuleEntry = ctx.slots.entries('conversation.session.header.utilities')
+        .find(e => e.component === ObservationCapsule)!
+      const injected: unknown = Reflect.apply(capsuleEntry.inject!, undefined, [])
+      assertCapsuleInjected(injected)
+      expect(typeof injected.watchR2Prompt).toBe('function')
+      expect(typeof injected.getR2Preview).toBe('function')
+      expect(typeof injected.onR2Decision).toBe('function')
+
+      root = createRoot(container)
+      for (const [btnAttr, expectedLabel] of [
+        ['[data-avenlo-r2-allow-once]', '允许本次操作 (Allow Once)'],
+        ['[data-avenlo-r2-allow-session]', '允许本会话 (Allow Session)'],
+        ['[data-avenlo-r2-deny]', '拒绝 (Deny)'],
+      ] as const) {
+        await act(async () => {
+          root!.render(
+            <ObservationCapsule
+              sessionId={sessionId}
+              t={formatZh as CapsuleProps['t']}
+              status={injected.status}
+              watch={injected.watch}
+              revoke={injected.revoke}
+              {...(injected.watchR2Prompt === undefined ? {} : { watchR2Prompt: injected.watchR2Prompt })}
+              {...(injected.getR2Preview === undefined ? {} : { getR2Preview: injected.getR2Preview })}
+              {...(injected.onR2Decision === undefined ? {} : { onR2Decision: injected.onR2Decision })}
+              {...(injected.subscribeR2Token === undefined ? {} : { subscribeR2Token: injected.subscribeR2Token })}
+            />,
+          )
+        })
+        await vi.waitFor(() => {
+          const modal = document.body.querySelector('[data-avenlo-r2-modal]')
+          expect(modal).not.toBeNull()
+          const img = modal!.querySelector('[data-avenlo-r2-preview-img]')
+          expect(img?.getAttribute('src')).toBe(`data:image/png;base64,${capsulePngBase64}`)
+        })
+        const btn = document.body.querySelector<HTMLButtonElement>(btnAttr)
+        expect(btn).not.toBeNull()
+        await act(async () => {
+          btn!.click()
+        })
+        expect(answerSpy).toHaveBeenLastCalledWith({
+          answers: [{ id: 'avenlo-control-r2-consent', selected: [expectedLabel] }],
+        })
+        await act(async () => {
+          root!.render(<div />)
+        })
+      }
+    } finally {
+      await fiber.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('visually dims dependent coDrive/spotlight controls with prerequisite hint when enableControl is off while keeping them configurable', async () => {
+    let state = {
+      enableControl: false,
+      ambientEnabled: false,
+      ambientCategory: 'blind' as const,
+      ambientPaused: true,
+      activeObserveSessions: 0,
+      activeControlSessions: 0,
+      coDriveEnabled: true,
+      spotlightEnabled: true,
+    }
+    const setControlEnabled = vi.fn(async (enabled: boolean) => {
+      state = { ...state, enableControl: enabled }
+      return { ...state }
+    })
+    const setFeatureSettings = vi.fn(async (patch: Partial<typeof state>) => {
+      state = { ...state, ...patch }
+      return { ...state }
+    })
+
+    root = createRoot(container)
+    await act(async () => {
+      root!.render(
+        <ObservationSettingsPage
+          t={formatZh as SettingsProps['t']}
+          getSettings={async () => ({ ...state })}
+          setControlEnabled={setControlEnabled}
+          revokeAllGlobal={async () => ({ ...state })}
+          setFeatureSettings={setFeatureSettings}
+        />,
+      )
+    })
+
+    const coDriveCard = container.querySelector('[data-avenlo-settings-card="codrive"]')
+    expect(coDriveCard?.getAttribute('data-control-inactive')).toBe('true')
+    expect(coDriveCard?.querySelector('[data-avenlo-codrive-inactive-hint]')?.textContent)
+      .toBe(zh.settingsCoDriveRequiresControl)
+
+    // Pre-configuration remains allowed even when master control switch is off
+    const coDriveSwitches = coDriveCard?.querySelectorAll<HTMLButtonElement>('button[role="switch"]')
+    const coDriveSwitch = coDriveSwitches?.[0]
+    assert(coDriveSwitch)
+    expect(coDriveSwitch.disabled).toBe(false)
+    await act(async () => { coDriveSwitch.click() })
+    expect(setFeatureSettings).toHaveBeenCalledWith({ coDriveEnabled: false }, expect.any(AbortSignal))
+
+    // Enabling master control clears inactive dim and prerequisite hint
+    const controlSwitch = container.querySelector('[data-avenlo-settings-card="control"] button[role="switch"]')
+    assert(controlSwitch instanceof HTMLButtonElement)
+    await act(async () => { controlSwitch.click() })
+    expect(coDriveCard?.getAttribute('data-control-inactive')).toBeNull()
+    expect(coDriveCard?.querySelector('[data-avenlo-codrive-inactive-hint]')).toBeNull()
+  })
+
+  it('keeps grounding details open when clearing endpoint draft so user can retype or save empty', async () => {
+    const setFeatureSettings = vi.fn(async (patch: { groundingEndpoint?: string; groundingModel?: string }) => ({
+      enableControl: true,
+      ambientEnabled: false,
+      ambientCategory: 'blind' as const,
+      ambientPaused: true,
+      activeObserveSessions: 0,
+      activeControlSessions: 0,
+      groundingEndpoint: patch.groundingEndpoint ?? '',
+      groundingModel: patch.groundingModel ?? '',
+    }))
+    root = createRoot(container)
+    await act(async () => {
+      root!.render(
+        <ObservationSettingsPage
+          t={formatZh as SettingsProps['t']}
+          getSettings={async () => ({
+            enableControl: true,
+            ambientEnabled: false,
+            ambientCategory: 'blind' as const,
+            ambientPaused: true,
+            activeObserveSessions: 0,
+            activeControlSessions: 0,
+            groundingEndpoint: 'http://127.0.0.1:8000/v1',
+            groundingModel: '',
+          })}
+          setControlEnabled={vi.fn(async () => ({
+            enableControl: true,
+            ambientEnabled: false,
+            ambientCategory: 'blind' as const,
+            ambientPaused: true,
+            activeObserveSessions: 0,
+            activeControlSessions: 0,
+          }))}
+          revokeAllGlobal={vi.fn(async () => ({
+            enableControl: true,
+            ambientEnabled: false,
+            ambientCategory: 'blind' as const,
+            ambientPaused: true,
+            activeObserveSessions: 0,
+            activeControlSessions: 0,
+          }))}
+          setFeatureSettings={setFeatureSettings}
+        />,
+      )
+    })
+
+    const groundingCard = container.querySelector('[data-avenlo-settings-card="grounding"]')
+    const details = groundingCard?.querySelector('details')
+    const endpointInput = groundingCard?.querySelector<HTMLInputElement>('[data-avenlo-grounding-endpoint]')
+    assert(details && endpointInput)
+    expect(details.open).toBe(true)
+
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(endpointInput, '')
+      endpointInput.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    expect(details.open).toBe(true)
+    expect(groundingCard?.querySelector('[data-avenlo-grounding-save]')).not.toBeNull()
   })
 })

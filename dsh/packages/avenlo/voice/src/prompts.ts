@@ -54,15 +54,6 @@ MUST preserve one-assistant continuity under bound Session logical model authori
 </critical>
 `
 
-/** 注入逻辑模型静态系统提示词的 `avenlo:voice-spoken` 段名称。 */
-export const VOICE_SPOKEN_SECTION_NAME = 'avenlo:voice-spoken'
-
-/** 注入逻辑模型静态系统提示词的 2 行精简中文 `<spoken>` 口播契约。 */
-export const VOICE_SPOKEN_SYSTEM_SECTION = [
-  '仅当 `<current_plugin_state>` 含活跃 `session-owned` `avenlo-voice` 时生效：禁止在调工具的中间步输出 `<spoken>`。',
-  '最终回答步用 `<spoken>...</spoken>` 包裹 1–3 句简洁纯口语结论（禁括号动作与颜文字），完整详文、代码表格与引文留于标签外。',
-].join('\n')
-
 /** 投影到会话级 `avenlo-voice` 状态域的实时口播摘要规则。 */
 export const VOICE_SESSION_SUMMARY_GUIDANCE = [
   '当前处于实时语音通话：调工具中间步禁输 `<spoken>`；最终步须以 `<spoken>1–3句纯口语结论</spoken>` 开头（≤220字，直说核实结论与时间/地点/名称/数值，禁标题、列表、表格、代码、原始 URL、括号动作或颜文字；',

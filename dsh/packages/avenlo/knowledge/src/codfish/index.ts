@@ -5,30 +5,243 @@
  * @module @deepseek-ai/dsh-avenlo-knowledge/src/codfish/index
  */
 
-import { existsSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import { resolve as resolvePath, sep as nativeSep } from 'node:path'
 import { basename, extname } from 'node:path/posix'
-import { DatabaseSync } from 'node:sqlite'
+import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import type {
+  RagliteCheckRevisionResult,
+  RagliteCheckRevisionWorkerRequest,
   RagliteNeighborsWorkerRequest,
+  RagliteReadChunksWorkerRequest,
+  RagliteReadSliceResult,
+  RagliteReadSliceWorkerRequest,
   RagliteRemoveWorkerRequest,
   RagliteReplaceWorkerRequest,
   RagliteSearchWorkerRequest,
   RagliteWorkerSearchResult,
 } from '../raglite/sqlite-index.ts'
 import type { KnowledgeChunk, KnowledgeIndexDocument, KnowledgeSearchHit } from '../types.ts'
-import { rankCodfishChunks, throwIfWorkerAborted, WorkerTaskAbortedError } from './search.ts'
+import {
+  getCodfishCorpusCacheStats,
+  invalidateCodfishCorpusCache,
+  rankCodfishChunks,
+  throwIfWorkerAborted,
+  WorkerTaskAbortedError,
+} from './search.ts'
 import { normalizeVector, termFrequency, terms } from './tokenize.ts'
 
 export { WorkerTaskAbortedError } from './search.ts'
 
 const APPLICATION_ID = 0x41564346
-const SCHEMA_VERSION = 1
+const SCHEMA_VERSION = 2
 const ENGINE = 'CodfishYao/dsh-knowledge-base-local@1.2.6'
 const MAX_RESIDENT_WORKERS = 4
 const WORKER_IDLE_TIMEOUT_MS = 15_000
+const MAX_OPEN_READ_DBS = 16
+const MAX_STATEMENTS_PER_DB = 32
+
+interface CodfishFileSignature {
+  readonly dev: bigint
+  readonly ino: bigint
+  readonly size: bigint
+  readonly mtimeNs: bigint
+  readonly ctimeNs: bigint
+}
+
+interface OpenCodfishReadDatabase {
+  readonly db: DatabaseSync
+  readonly statements: Map<string, StatementSync>
+  signature?: CodfishFileSignature | undefined
+}
+
+const openCodfishReadDatabases = new Map<string, OpenCodfishReadDatabase>()
+let codfishDbOpenCount = 0
+
+function readCodfishFileSignature(indexPath: string): CodfishFileSignature | undefined {
+  const stats = statSync(indexPath, { bigint: true, throwIfNoEntry: false })
+  if (stats === undefined) return undefined
+  return {
+    dev: stats.dev,
+    ino: stats.ino,
+    size: stats.size,
+    mtimeNs: stats.mtimeNs,
+    ctimeNs: stats.ctimeNs,
+  }
+}
+
+function sameFileSignature(a: CodfishFileSignature | undefined, b: CodfishFileSignature | undefined): boolean {
+  if (a === undefined || b === undefined) return false
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs
+}
+
+function prepareCodfishCached(db: DatabaseSync, statements: Map<string, StatementSync>, sql: string): StatementSync {
+  const cached = statements.get(sql)
+  if (cached !== undefined) {
+    statements.delete(sql)
+    statements.set(sql, cached)
+    return cached
+  }
+  const stmt = db.prepare(sql)
+  if (statements.size >= MAX_STATEMENTS_PER_DB) {
+    const oldestSql = statements.keys().next().value
+    if (oldestSql !== undefined) statements.delete(oldestSql)
+  }
+  statements.set(sql, stmt)
+  return stmt
+}
+
+function disposeCodfishReadHandle(handle: OpenCodfishReadDatabase): void {
+  handle.statements.clear()
+  try {
+    handle.db.close()
+  } catch {
+    // Handle might already be closed or invalidated.
+  }
+}
+
+function discardCodfishDb(indexPath: string): void {
+  const resolved = resolvePath(indexPath)
+  invalidateCodfishCorpusCache(resolved)
+  const existing = openCodfishReadDatabases.get(resolved)
+  if (existing === undefined) return
+  openCodfishReadDatabases.delete(resolved)
+  disposeCodfishReadHandle(existing)
+}
+
+/**
+ * Close and release cached read-only Codfish SQLite handles, prepared statements, and parsed corpus caches.
+ * @param indexPath - Optional database path to close; omitted closes all retained handles.
+ */
+export function closeCodfishDatabases(indexPath?: string): void {
+  if (indexPath !== undefined) {
+    discardCodfishDb(indexPath)
+    return
+  }
+  invalidateCodfishCorpusCache()
+  for (const [key, handle] of [...openCodfishReadDatabases.entries()]) {
+    openCodfishReadDatabases.delete(key)
+    disposeCodfishReadHandle(handle)
+  }
+}
+
+/**
+ * Snapshot read-only Codfish handle pool, statement cache, and parsed corpus cache telemetry.
+ * @param indexPath - Optional database path filter.
+ * @returns Handle pool, statement cache, and corpus cache counters.
+ */
+export function getCodfishCacheStats(indexPath?: string): {
+  readonly openHandles: number
+  readonly preparedStatements: number
+  readonly dbOpens: number
+  readonly corpusEntries: number
+  readonly corpusChunks: number
+  readonly corpusBytes: number
+  readonly corpusLoads: number
+  readonly corpusHits: number
+  readonly corpusInvalidations: number
+} {
+  const corpusStats = getCodfishCorpusCacheStats(indexPath)
+  if (indexPath === undefined) {
+    let preparedStatements = 0
+    for (const handle of openCodfishReadDatabases.values()) {
+      preparedStatements += handle.statements.size
+    }
+    return {
+      openHandles: openCodfishReadDatabases.size,
+      preparedStatements,
+      dbOpens: codfishDbOpenCount,
+      ...corpusStats,
+    }
+  }
+  const resolved = resolvePath(indexPath)
+  const handle = openCodfishReadDatabases.get(resolved)
+  return {
+    openHandles: handle === undefined ? 0 : 1,
+    preparedStatements: handle?.statements.size ?? 0,
+    dbOpens: codfishDbOpenCount,
+    ...corpusStats,
+  }
+}
+
+function openCodfishReadDb(indexPath: string): OpenCodfishReadDatabase {
+  const resolved = resolvePath(indexPath)
+  const currentSig = readCodfishFileSignature(resolved)
+  const existing = openCodfishReadDatabases.get(resolved)
+  if (existing !== undefined) {
+    if (sameFileSignature(existing.signature, currentSig)) {
+      openCodfishReadDatabases.delete(resolved)
+      openCodfishReadDatabases.set(resolved, existing)
+      return existing
+    }
+    discardCodfishDb(resolved)
+  }
+
+  const db = new DatabaseSync(resolved, { readOnly: true })
+  codfishDbOpenCount += 1
+  try {
+    db.exec('PRAGMA busy_timeout = 5000;')
+  } catch (error) {
+    try {
+      db.close()
+    } catch {
+      // Ignore secondary cleanup error.
+    }
+    throw error
+  }
+  for (const [oldestKey, oldestHandle] of [...openCodfishReadDatabases.entries()]) {
+    if (openCodfishReadDatabases.size < MAX_OPEN_READ_DBS) break
+    openCodfishReadDatabases.delete(oldestKey)
+    invalidateCodfishCorpusCache(oldestKey)
+    disposeCodfishReadHandle(oldestHandle)
+  }
+  const handle: OpenCodfishReadDatabase = {
+    db,
+    statements: new Map(),
+    signature: readCodfishFileSignature(resolved) ?? currentSig,
+  }
+  openCodfishReadDatabases.set(resolved, handle)
+  return handle
+}
+
+function withCodfishReadDb<T>(
+  indexPath: string,
+  cancelBuffer: SharedArrayBuffer | undefined,
+  run: (
+    db: DatabaseSync,
+    prepare: (sql: string) => StatementSync,
+    dataVersion: number,
+  ) => T,
+): T {
+  throwIfWorkerAborted(cancelBuffer)
+  const resolved = resolvePath(indexPath)
+  const handle = openCodfishReadDb(resolved)
+  const prepare = (sql: string): StatementSync => prepareCodfishCached(handle.db, handle.statements, sql)
+  try {
+    handle.db.exec('BEGIN')
+    try {
+      const dvRow = prepare('PRAGMA data_version').get()
+      const dataVersion = typeof dvRow?.data_version === 'number' ? dvRow.data_version : 0
+      return run(handle.db, prepare, dataVersion)
+    } finally {
+      try {
+        handle.db.exec('ROLLBACK')
+      } catch {
+        // Ignore rollback failure if connection is already closing or invalid.
+      }
+    }
+  } catch (error) {
+    if (!(error instanceof WorkerTaskAbortedError)) {
+      discardCodfishDb(resolved)
+    }
+    if (error instanceof Error && 'errcode' in error && (error.errcode === 11 || error.errcode === 26)) {
+      throw new CodfishIndexIdentityError({ cause: error })
+    }
+    throw error
+  }
+}
 
 /** An index whose engine, schema version, or workspace identity could not be accepted. */
 export class CodfishIndexIdentityError extends Error {
@@ -38,13 +251,16 @@ export class CodfishIndexIdentityError extends Error {
   }
 }
 
-function hasCodfishSchema(db: DatabaseSync): boolean {
+function hasCodfishSchema(
+  db: DatabaseSync,
+  prepare: (sql: string) => StatementSync = sql => db.prepare(sql),
+): boolean {
   try {
-    const appId = db.prepare('PRAGMA application_id').get()?.application_id
-    const version = db.prepare('PRAGMA user_version').get()?.user_version
-    if (appId === APPLICATION_ID && version === SCHEMA_VERSION) return true
+    const appId = prepare('PRAGMA application_id').get()?.application_id
+    const version = prepare('PRAGMA user_version').get()?.user_version
+    if (appId === APPLICATION_ID && (version === 1 || version === SCHEMA_VERSION)) return true
     if (appId === 0 && version === 0
-      && db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get() === undefined) return false
+      && prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get() === undefined) return false
   } catch (error) {
     if (error instanceof Error && 'errcode' in error && (error.errcode === 11 || error.errcode === 26)) {
       throw new CodfishIndexIdentityError({ cause: error })
@@ -72,6 +288,7 @@ function createCodfishTables(db: DatabaseSync): void {
       title TEXT NOT NULL,
       heading TEXT NOT NULL,
       body TEXT NOT NULL,
+      raw_text TEXT,
       term_frequency TEXT NOT NULL CHECK (json_valid(term_frequency)),
       unique_terms INTEGER NOT NULL,
       model_vector BLOB,
@@ -103,15 +320,76 @@ interface WorkspaceState {
   readonly workspaceKey: string
   readonly revision: number
   readonly embeddingModel: string | null
+  readonly schemaVersion: number
 }
 
-function readWorkspace(db: DatabaseSync, expectedWorkspaceHash?: string): WorkspaceState | undefined {
-  if (!hasCodfishSchema(db)) return undefined
-  const row = db.prepare('SELECT engine, workspace_key, revision, embedding_model FROM codfish_index_state WHERE id = 1').get()
+function readWorkspace(
+  db: DatabaseSync,
+  expectedWorkspaceHash?: string,
+  prepare: (sql: string) => StatementSync = sql => db.prepare(sql),
+): WorkspaceState | undefined {
+  if (!hasCodfishSchema(db, prepare)) return undefined
+  const versionRaw = prepare('PRAGMA user_version').get()?.user_version
+  const schemaVersion = typeof versionRaw === 'number' ? versionRaw : 1
+  const row = prepare('SELECT engine, workspace_key, revision, embedding_model FROM codfish_index_state WHERE id = 1').get()
   if (row?.engine !== ENGINE || typeof row.workspace_key !== 'string' || typeof row.revision !== 'number'
     || (row.embedding_model !== null && typeof row.embedding_model !== 'string')) throw new CodfishIndexIdentityError()
   if (expectedWorkspaceHash !== undefined && row.workspace_key !== expectedWorkspaceHash) throw new CodfishIndexIdentityError()
-  return { workspaceKey: row.workspace_key, revision: row.revision, embeddingModel: row.embedding_model }
+  return { workspaceKey: row.workspace_key, revision: row.revision, embeddingModel: row.embedding_model, schemaVersion }
+}
+
+function compactSnapshotJson(document: KnowledgeIndexDocument): string {
+  const compactFiles: Record<string, KnowledgeIndexDocument['files'][string]> = {}
+  for (const [filePath, entry] of Object.entries(document.files)) {
+    if (entry.status === 'indexed' && entry.chunks.length > 0) {
+      compactFiles[filePath] = {
+        ...entry,
+        chunks: entry.chunks.map(chunk => ({
+          ...(chunk.page === undefined ? {} : { page: chunk.page }),
+          ...(chunk.section === undefined ? {} : { section: chunk.section }),
+          ...(chunk.tableHeader === undefined ? {} : { tableHeader: chunk.tableHeader }),
+          ...(chunk.startLine === undefined ? {} : { startLine: chunk.startLine }),
+          ...(chunk.endLine === undefined ? {} : { endLine: chunk.endLine }),
+          text: '',
+        })),
+      }
+    } else {
+      compactFiles[filePath] = entry
+    }
+  }
+  return JSON.stringify({ ...document, files: compactFiles, __compactText: true })
+}
+
+function hydrateCompactSnapshotJson(
+  workspaceKey: string,
+  rawSnapshotJson: string,
+  prepare: (sql: string) => StatementSync,
+): string {
+  if (!rawSnapshotJson.includes('"__compactText":true')) {
+    return rawSnapshotJson
+  }
+  const parsed: unknown = JSON.parse(rawSnapshotJson)
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return rawSnapshotJson
+  }
+  const obj = parsed as Record<string, unknown>
+  if (obj['__compactText'] !== true || typeof obj['files'] !== 'object' || obj['files'] === null) {
+    return rawSnapshotJson
+  }
+  const files = obj['files'] as Record<string, { chunks?: { text?: string }[] }>
+  const rows = prepare(
+    'SELECT source_path, chunk_number, raw_text FROM codfish_chunks WHERE workspace_key = ? AND raw_text IS NOT NULL',
+  ).iterate(workspaceKey)
+  for (const row of rows) {
+    if (typeof row.source_path !== 'string' || typeof row.chunk_number !== 'number' || typeof row.raw_text !== 'string') continue
+    const entry = files[row.source_path]
+    const chunk = entry?.chunks?.[row.chunk_number]
+    if (chunk !== undefined) {
+      chunk.text = row.raw_text
+    }
+  }
+  Reflect.deleteProperty(obj, '__compactText')
+  return JSON.stringify(obj)
 }
 
 /** Identifies the Avenlo snapshot published alongside Codfish term and vector data. */
@@ -152,23 +430,18 @@ export function readCommittedSnapshotWorker(
   request: CodfishReadSnapshotWorkerRequest,
 ): CodfishReadSnapshotWorkerResult {
   const { indexPath, expectedGeneration, expectedWorkspaceHash, cancelBuffer } = request
-  throwIfWorkerAborted(cancelBuffer)
-  const db = new DatabaseSync(indexPath, { readOnly: true })
-  try {
-    db.exec('PRAGMA busy_timeout = 5000;')
-    db.exec('BEGIN')
-    const state = readWorkspace(db, expectedWorkspaceHash)
+  return withCodfishReadDb(indexPath, cancelBuffer, (db, prepare) => {
+    const state = readWorkspace(db, expectedWorkspaceHash, prepare)
     if (state === undefined) return { status: 'missing' }
     if (expectedGeneration !== undefined && expectedGeneration === state.revision) {
       return { status: 'unchanged' }
     }
     throwIfWorkerAborted(cancelBuffer)
-    const document = db.prepare('SELECT snapshot_json FROM codfish_index_state WHERE id = 1').get()?.snapshot_json
-    if (typeof document !== 'string') throw new Error('knowledge: Codfish 工作区索引快照缺失。')
+    const rawDoc = prepare('SELECT snapshot_json FROM codfish_index_state WHERE id = 1').get()?.snapshot_json
+    if (typeof rawDoc !== 'string') throw new Error('knowledge: Codfish 工作区索引快照缺失。')
+    const document = hydrateCompactSnapshotJson(state.workspaceKey, rawDoc, prepare)
     return { status: 'snapshot', snapshot: { generation: state.revision, document } }
-  } finally {
-    db.close()
-  }
+  })
 }
 
 /**
@@ -250,15 +523,11 @@ export function pathsMissingEmbeddings(
   modelKey: string,
   cancelBuffer?: SharedArrayBuffer,
 ): readonly string[] {
-  throwIfWorkerAborted(cancelBuffer)
-  const db = new DatabaseSync(indexPath, { readOnly: true })
-  try {
-    db.exec('PRAGMA busy_timeout = 5000;')
-    db.exec('BEGIN')
-    const state = readWorkspace(db, workspaceHash)
+  return withCodfishReadDb(indexPath, cancelBuffer, (db, prepare) => {
+    const state = readWorkspace(db, workspaceHash, prepare)
     if (state?.revision !== generation || state.embeddingModel !== modelKey) return []
     throwIfWorkerAborted(cancelBuffer)
-    const rows = db.prepare(`
+    const rows = prepare(`
       SELECT DISTINCT source_path FROM codfish_chunks
       WHERE workspace_key = ? AND model_vector IS NULL ORDER BY source_path
     `).iterate(workspaceHash)
@@ -271,9 +540,7 @@ export function pathsMissingEmbeddings(
       missing.push(row.source_path)
     }
     return missing
-  } finally {
-    db.close()
-  }
+  })
 }
 
 /**
@@ -340,13 +607,9 @@ export interface PublicationRequest {
   readonly document: KnowledgeIndexDocument
   readonly changedPaths: readonly string[]
   readonly embeddings: ReadonlyMap<string, readonly (readonly number[])[]>
+  readonly authorizedVectorReusePaths?: readonly string[]
   readonly expectedGeneration: number | null | undefined
 }
-
-/** Result reported after the worker has closed the SQLite connection. */
-export type PublicationResult =
-  | { readonly status: 'committed' | 'denied' }
-  | { readonly status: 'failed'; readonly error: Error; readonly identity: boolean }
 
 /** Worker payload for ranking Codfish chunks without blocking the Host main thread. */
 export interface CodfishSearchWorkerRequest {
@@ -370,9 +633,12 @@ export type SqliteWorkerTaskPayload =
   | { readonly kind: 'raglite-search'; readonly request: RagliteSearchWorkerRequest }
   | { readonly kind: 'raglite-neighbors'; readonly request: RagliteNeighborsWorkerRequest }
   | { readonly kind: 'raglite-remove'; readonly request: RagliteRemoveWorkerRequest }
+  | { readonly kind: 'raglite-check-revision'; readonly request: RagliteCheckRevisionWorkerRequest }
+  | { readonly kind: 'raglite-read-chunks'; readonly request: RagliteReadChunksWorkerRequest }
+  | { readonly kind: 'raglite-read-slice'; readonly request: RagliteReadSliceWorkerRequest }
 
 /** Envelope sent from Host to resident worker thread. */
-export type SqliteWorkerRequestMessage =
+type SqliteWorkerRequestMessage =
   | ({ readonly id: number } & SqliteWorkerTaskPayload)
   | { readonly type: 'decision'; readonly id: number; readonly allow: boolean }
   | { readonly type: 'close' }
@@ -403,6 +669,9 @@ export interface SqliteWorkerTaskResultMap {
   'raglite-search': RagliteWorkerSearchResult
   'raglite-neighbors': readonly KnowledgeSearchHit[]
   'raglite-remove': null
+  'raglite-check-revision': RagliteCheckRevisionResult
+  'raglite-read-chunks': readonly KnowledgeChunk[] | null
+  'raglite-read-slice': RagliteReadSliceResult
 }
 
 function publicationEntry(): URL {
@@ -490,6 +759,9 @@ function withCancelBuffer(
     case 'codfish-publish':
     case 'raglite-replace':
     case 'raglite-remove':
+    case 'raglite-check-revision':
+    case 'raglite-read-chunks':
+    case 'raglite-read-slice':
       return payload
   }
 }
@@ -885,6 +1157,7 @@ export function activeKnowledgeWorkerCount(): number {
  * @param embeddings - Prepared vectors from the generation's expressly configured local model, when present.
  * @param beforeCommit - Authorization and liveness check. Rejection rolls back the whole generation.
  * @param expectedGeneration - Prior revision, null for first publication, or undefined to omit the revision check.
+ * @param authorizedVectorReusePaths - Optional normalized paths authorized to reuse previously committed embeddings.
  */
 export async function publishKnowledgeSnapshot(
   indexPath: string,
@@ -893,6 +1166,7 @@ export async function publishKnowledgeSnapshot(
   embeddings: ReadonlyMap<string, readonly (readonly number[])[]>,
   beforeCommit: () => Promise<void>,
   expectedGeneration?: number | null,
+  authorizedVectorReusePaths?: readonly string[],
 ): Promise<void> {
   const request: PublicationRequest = {
     purpose: PUBLICATION_WORKER_PURPOSE,
@@ -900,6 +1174,9 @@ export async function publishKnowledgeSnapshot(
     document,
     changedPaths,
     embeddings,
+    ...(authorizedVectorReusePaths === undefined || authorizedVectorReusePaths.length === 0
+      ? {}
+      : { authorizedVectorReusePaths }),
     expectedGeneration,
   }
   await runSqliteWorkerTask(indexPath, { kind: 'codfish-publish', request }, { onValidate: beforeCommit })
@@ -916,6 +1193,7 @@ export async function writeWorkspaceSnapshot(
   allowCommit: () => Promise<boolean>,
 ): Promise<boolean> {
   const { indexPath, document, changedPaths, embeddings, expectedGeneration } = request
+  discardCodfishDb(indexPath)
   const db = new DatabaseSync(indexPath)
   try {
     if (!hasCodfishSchema(db)) db.exec('PRAGMA journal_mode = WAL')
@@ -927,28 +1205,74 @@ export async function writeWorkspaceSnapshot(
     if (expectedGeneration !== undefined && expectedGeneration !== (state?.revision ?? null)) {
       throw new Error('knowledge: Codfish 工作区索引已由其他操作更新，请重试。')
     }
-    if (state === undefined) createCodfishTables(db)
+    if (state === undefined) {
+      createCodfishTables(db)
+    } else if (state.schemaVersion === 1) {
+      db.exec('ALTER TABLE codfish_chunks ADD COLUMN raw_text TEXT;')
+      const backfillStmt = db.prepare(
+        'UPDATE codfish_chunks SET raw_text = ? WHERE workspace_key = ? AND source_path = ? AND chunk_number = ? AND raw_text IS NULL',
+      )
+      for (const [filePath, entry] of Object.entries(document.files)) {
+        if (entry.status !== 'indexed') continue
+        for (const [index, source] of entry.chunks.entries()) {
+          backfillStmt.run(source.text, workspaceKey, filePath, index)
+        }
+      }
+      db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`)
+    }
     if (state !== undefined && state.embeddingModel !== embeddingModel) {
       db.prepare('UPDATE codfish_chunks SET model_vector = NULL WHERE workspace_key = ? AND model_vector IS NOT NULL')
         .run(workspaceKey)
     }
+    const authorizedReuseSet = new Set(request.authorizedVectorReusePaths ?? [])
+    const existingVectorsBySha = new Map<string, Map<number, Uint8Array>>()
+    const selectShaVectors = db.prepare(`
+      SELECT chunk_number, model_vector FROM codfish_chunks
+      WHERE workspace_key = ? AND source_sha = ? AND model_vector IS NOT NULL
+      ORDER BY chunk_number
+    `)
     const remove = db.prepare('DELETE FROM codfish_chunks WHERE workspace_key = ? AND source_path = ?')
     const insert = db.prepare(`
       INSERT INTO codfish_chunks (workspace_key, source_path, chunk_number, source_sha,
-        title, heading, body, term_frequency, unique_terms, model_vector)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        title, heading, body, raw_text, term_frequency, unique_terms, model_vector)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
     const paths = state === undefined ? Object.keys(document.files) : changedPaths
     for (const path of paths) {
-      remove.run(workspaceKey, path)
       const entry = Object.hasOwn(document.files, path) ? document.files[path] : undefined
+      let cachedShaVecs: Map<number, Uint8Array> | undefined
+      if (
+        entry?.status === 'indexed'
+        && embeddingModel !== null
+        && (state === undefined || state.embeddingModel === embeddingModel)
+        && !embeddings.has(path)
+        && authorizedReuseSet.has(path)
+      ) {
+        cachedShaVecs = existingVectorsBySha.get(entry.sha256)
+        if (cachedShaVecs === undefined) {
+          cachedShaVecs = new Map<number, Uint8Array>()
+          for (const row of selectShaVectors.iterate(workspaceKey, entry.sha256)) {
+            if (typeof row.chunk_number === 'number' && row.model_vector instanceof Uint8Array) {
+              cachedShaVecs.set(row.chunk_number, new Uint8Array(row.model_vector))
+            }
+          }
+          existingVectorsBySha.set(entry.sha256, cachedShaVecs)
+        }
+      }
+      remove.run(workspaceKey, path)
       if (entry?.status !== 'indexed') continue
       const title = basename(path, extname(path)).normalize('NFKC').toLowerCase()
       const vectors = embeddingModel === null ? undefined : embeddings.get(path)
+      const canCloneShaVecs = vectors === undefined
+        && cachedShaVecs !== undefined
+        && cachedShaVecs.size === entry.chunks.length
       for (const [index, source] of entry.chunks.entries()) {
         const chunk = buildChunkIndex(source, vectors?.[index])
+        const modelVector = canCloneShaVecs && cachedShaVecs !== undefined
+          ? (cachedShaVecs.get(index) ?? null)
+          : chunk.modelVector
         insert.run(workspaceKey, path, index, entry.sha256, title, chunk.heading, chunk.body,
-          chunk.frequencies, chunk.uniqueTerms, chunk.modelVector)
+          source.text, chunk.frequencies, chunk.uniqueTerms, modelVector)
       }
     }
     db.prepare(`
@@ -956,9 +1280,10 @@ export async function writeWorkspaceSnapshot(
       VALUES (1, ?, ?, ?, ?, ?)
       ON CONFLICT (id) DO UPDATE SET revision = excluded.revision,
         snapshot_json = excluded.snapshot_json, embedding_model = excluded.embedding_model
-    `).run(ENGINE, workspaceKey, (state?.revision ?? 0) + 1, JSON.stringify(document), embeddingModel)
+    `).run(ENGINE, workspaceKey, (state?.revision ?? 0) + 1, compactSnapshotJson(document), embeddingModel)
     if (!await allowCommit()) return false
     db.exec('COMMIT')
+    invalidateCodfishCorpusCache(indexPath)
     return true
   } finally {
     // Closing rolls back any still-active transaction, including rejected authorization.
@@ -1007,17 +1332,17 @@ export function searchCodfishIndex(
   const normalized = query.trim().normalize('NFKC').toLowerCase()
   const eligible = normalized.length > 0 && limit > 0 && Number.isSafeInteger(limit)
   if (!eligible && expectedWorkspaceHash === undefined) return { hits: [], total: 0, retrievalMode: 'lexical' }
-  const db = new DatabaseSync(indexPath, { readOnly: true })
-  try {
-    db.exec('PRAGMA busy_timeout = 5000;')
-    db.exec('BEGIN')
-    const state = readWorkspace(db, expectedWorkspaceHash)
+  return withCodfishReadDb(indexPath, cancelBuffer, (db, prepare, dataVersion) => {
+    const state = readWorkspace(db, expectedWorkspaceHash, prepare)
     if (!eligible || state?.revision !== generation) return { hits: [], total: 0, retrievalMode: 'lexical' }
     const vectors = state.embeddingModel === null ? undefined : queryVector
-    return rankCodfishChunks(db, state.workspaceKey, normalized, limit, pathPrefix, vectors, cancelBuffer)
-  } finally {
-    db.close()
-  }
+    return rankCodfishChunks(db, state.workspaceKey, normalized, limit, pathPrefix, vectors, cancelBuffer, {
+      indexPath,
+      revision: state.revision,
+      dataVersion,
+      prepare,
+    })
+  })
 }
 
 /**

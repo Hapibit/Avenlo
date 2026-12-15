@@ -453,12 +453,12 @@ describe('Structured compaction checkpoint anchor preservation', () => {
       }),
       createToolResultMessage({
         callId: ToolCallId('tc-test-1'),
-        content: [{ type: 'text', text: 'FAIL packages/compaction/compaction-basic/tests/old.spec.ts\nAssertionError: expected 1 to be 2' }],
+        content: [{ type: 'text', text: 'FAIL workspace/tests/old.spec.ts\nAssertionError: expected 1 to be 2' }],
         isError: true,
       }),
       createToolResultMessage({
         callId: ToolCallId('tc-test-2'),
-        content: [{ type: 'text', text: 'PASS packages/compaction/compaction-basic/tests/old.spec.ts' }],
+        content: [{ type: 'text', text: 'PASS workspace/tests/old.spec.ts' }],
         isError: false,
       }),
       createToolResultMessage({
@@ -479,7 +479,7 @@ describe('Structured compaction checkpoint anchor preservation', () => {
 
     // Resolved FAIL for old.spec.ts is cleared by PASS, while still-open TS2375 error remains!
     expect(anchors.openErrors.some(err => err.includes('error TS2375'))).toBe(true)
-    expect(anchors.openErrors.some(err => err.includes('FAIL packages/compaction/compaction-basic/tests/old.spec.ts'))).toBe(false)
+    expect(anchors.openErrors.some(err => err.includes('FAIL workspace/tests/old.spec.ts'))).toBe(false)
 
     expect(anchors.constraintsAndDecisions.some(c => c.includes('never introduce as unknown casts'))).toBe(true)
     expect(anchors.constraintsAndDecisions.some(c => c.includes('务必保持向后兼容'))).toBe(true)

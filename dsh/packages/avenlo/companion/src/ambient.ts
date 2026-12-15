@@ -1,9 +1,155 @@
 /** 搭子零 Token 快层实时日常推演（只读纯计算，不推进状态或写盘）。 */
-import { builtinDayPlan, type DayPlan, type LifeOverview } from './life.ts'
+import { builtinDayPlan, type DayPlan, type DiaryEntry, type HomeSchedule, type PromiseItem } from './life.ts'
 import type { BodyOverview } from './body-state.ts'
 import type { CompanionAmbientNow, CompanionAmbientPromiseItem, CompanionAmbientTimelineItem } from './types.ts'
 
-const defaultLocation = '虚拟小屋'
+/** `computeAmbientNow` 所需的最小生活切片输入（兼容完整 `LifeOverview` 与零全量克隆切片）。 */
+export interface AmbientLifeInput {
+  readonly today: DayPlan | null
+  readonly tomorrow?: DayPlan | null
+  readonly history?: readonly DayPlan[]
+  readonly schedule: HomeSchedule
+  readonly diary?: readonly DiaryEntry[]
+  readonly promises?: readonly PromiseItem[]
+  readonly latestDiaryMoodLabel?: string
+  readonly duePromises?: readonly CompanionAmbientPromiseItem[]
+}
+
+/** `computeAmbientNow` 所需的最小身体投影输入（兼容完整 `BodyOverview` 与轻量 `BodyCueSummary`）。 */
+export interface AmbientBodyInput {
+  readonly phase: BodyOverview['phase']
+  readonly symptoms: readonly string[]
+  readonly derived: BodyOverview['derived']
+  readonly physical: Pick<BodyOverview['physical'], 'sleepiness' | 'sleeping' | 'sleepMode'>
+}
+
+const defaultFallbackScene = '窗边书桌'
+
+interface QuantizedBodyCue {
+  readonly phase: BodyOverview['phase']
+  readonly hasSymptoms: boolean
+  readonly sleepy: boolean
+  readonly lowEnergy: boolean
+  readonly irritable: boolean
+}
+
+interface AmbientLifeCue {
+  readonly hasDuePromises: boolean
+  readonly diaryTone: 'need_soft' | 'upbeat' | ''
+}
+
+function quantizeBodySignals(body: AmbientBodyInput): QuantizedBodyCue {
+  const energy = body.derived.find(metric => metric.key === 'energy')?.value ?? 60
+  const irritability = body.derived.find(metric => metric.key === 'irritability')?.value ?? 0
+  return {
+    phase: body.phase,
+    hasSymptoms: body.symptoms.length > 0,
+    sleepy: body.physical.sleepiness >= 0.65,
+    lowEnergy: energy < 35,
+    irritable: irritability >= 60,
+  }
+}
+
+function classifyDiaryTone(moodLabel: string): AmbientLifeCue['diaryTone'] {
+  if (/累|困|倦|低落|难受|烦|焦虑|疲/u.test(moodLabel)) return 'need_soft'
+  if (/开心|轻快|满足|期待|愉快|兴奋|明朗/u.test(moodLabel)) return 'upbeat'
+  return ''
+}
+
+function extractAmbientLifeCue(
+  overview: AmbientLifeInput,
+  day: string,
+  duePromises: readonly CompanionAmbientPromiseItem[],
+  sessionId?: string,
+): AmbientLifeCue {
+  if (overview.latestDiaryMoodLabel !== undefined) {
+    return {
+      hasDuePromises: duePromises.length > 0,
+      diaryTone: classifyDiaryTone(overview.latestDiaryMoodLabel),
+    }
+  }
+  let latestDiaryMood = ''
+  let latestDiaryDate = ''
+  let latestCreatedAt = -1
+  for (const entry of overview.diary ?? []) {
+    if (!isLifeVisible(entry.source, entry.visibility, sessionId)) continue
+    if (entry.date > day) continue
+    if (entry.date > latestDiaryDate || (entry.date === latestDiaryDate && entry.createdAt > latestCreatedAt)) {
+      latestDiaryDate = entry.date
+      latestDiaryMood = entry.moodLabel
+      latestCreatedAt = entry.createdAt
+    }
+  }
+  return {
+    hasDuePromises: duePromises.length > 0,
+    diaryTone: classifyDiaryTone(latestDiaryMood),
+  }
+}
+
+function pickSceneLocation(
+  blockText: string,
+  day: string,
+  index: number,
+  bodyCue: QuantizedBodyCue,
+): string {
+  const hash = (dayHash(day) + index) >>> 0
+  const pick = (choices: readonly [string, ...string[]]): string => choices[hash % choices.length] ?? choices[0]
+  if (isSleepText(blockText)) {
+    return pick(['卧室床边', '虚拟小屋'])
+  }
+  if (isNapText(blockText)) {
+    return pick(['客厅沙发角', '卧室床边', '阳台绿植角'])
+  }
+  if (/散步|出门|走走|逛/u.test(blockText)) {
+    if (bodyCue.lowEnergy || bodyCue.sleepy || (bodyCue.hasSymptoms && (bodyCue.phase === 'period' || bodyCue.phase === 'pms'))) {
+      return pick(['阳台绿植角', '林荫步道'])
+    }
+    return pick(['林荫步道', '河畔小径', '社区公园', '街角咖啡馆'])
+  }
+  if (/早餐|早饭|午餐|午饭|晚餐|晚饭|吃饭|简餐|餐桌/u.test(blockText)) {
+    if (bodyCue.lowEnergy || bodyCue.hasSymptoms) {
+      return pick(['厨房操作台', '窗边餐桌'])
+    }
+    return pick(['厨房操作台', '窗边餐桌', '街角简餐铺', '街角咖啡馆'])
+  }
+  if (/读|书|学|写|整理|项目|灵感|探索|梳理|专注/u.test(blockText)) {
+    if (bodyCue.sleepy || bodyCue.lowEnergy) {
+      return pick(['客厅沙发角', '阳台绿植角', '窗边书桌'])
+    }
+    if (bodyCue.irritable) {
+      return pick(['街角咖啡馆', '阳台绿植角', '社区旧书店'])
+    }
+    return pick(['窗边书桌', '社区旧书店', '街角咖啡馆', '创意工作台', '阳台绿植角'])
+  }
+  if (/休闲|放松|充电|听歌|音乐|洗漱|发呆|收拾/u.test(blockText)) {
+    return pick(['客厅沙发角', '阳台绿植角', '窗边书桌', '虚拟小屋'])
+  }
+  return pick(['窗边书桌', '阳台绿植角', '客厅沙发角', '社区旧书店', '街角咖啡馆', '林荫步道'])
+}
+
+function pickFallbackMoment(
+  day: string,
+  hour: number,
+  bodyCue: QuantizedBodyCue,
+): { readonly activity: string; readonly location: string } {
+  if (bodyCue.sleepy || bodyCue.lowEnergy) {
+    return { activity: '靠着听轻音乐歇一会儿', location: '客厅沙发角' }
+  }
+  if (bodyCue.irritable) {
+    return { activity: '去阳台吹风顺顺心情', location: '阳台绿植角' }
+  }
+  const pool: readonly [
+    { readonly activity: string; readonly location: string },
+    ...{ readonly activity: string; readonly location: string }[],
+  ] = [
+    { activity: '在窗边翻几页闲书', location: '窗边书桌' },
+    { activity: '在阳台照料绿植吹吹风', location: '阳台绿植角' },
+    { activity: '在客厅听会儿轻音乐', location: '客厅沙发角' },
+    { activity: '在厨房泡杯热茶歇口气', location: '厨房操作台' },
+  ]
+  const index = ((dayHash(day) + hour) >>> 0) % pool.length
+  return pool[index] ?? pool[0]
+}
 
 const routineFlavorVariants: Readonly<Record<string, readonly string[]>> = {
   睡前休闲: ['睡前翻会儿书，收拾小屋。', '听点轻音乐，准备歇下。', '把桌面归置整洁，放松片刻。'],
@@ -20,7 +166,7 @@ const routineFlavorVariants: Readonly<Record<string, readonly string[]>> = {
   项目整理: ['翻看灵感清单，理一理手头小项目。', '整理待探索的小问题与笔记。', '挑一个小想法试着推进一步。'],
   下午推进: ['把灵感拆成可落地的一小步，动手试做。', '专注打磨手头小项目，整理阶段结果。', '做点验证测试，卡住了也随时能一起讨论。'],
   灵感手作: ['选个一直想尝试的小点子，慢慢搭个原型。', '顺着兴趣画点草图或折腾有趣的小工具。', '不受催促地打磨小作品，享受动手乐趣。'],
-  散步: ['在虚拟小屋周边散散步，透口气。', '出门走走换换脑子，看看天色。', '沿着安静小路溜达一圈，舒展下筋骨。'],
+  散步: ['沿着林荫小路散散步，透口气。', '出门走走换换脑子，看看天色。', '绕着安静街区溜达一圈，舒展下筋骨。'],
   散步与晚餐: ['离开屏幕出门溜达半小时，回来吃顿热晚饭。', '看看傍晚的天色换换脑子，再安心享用晚餐。', '散完步回来收拾餐桌，舒舒服服吃晚饭。'],
   傍晚散步与晚餐: ['趁黄昏光影出门散步，回来做顿顺口晚饭。', '沿着熟悉小路吹会儿晚风，晚上吃好一点。', '晃悠完一圈回来洗漱吃饭，惬意得很。'],
   晚餐与收拾: ['做顿简单晚饭，收拾完餐桌。', '吃过晚饭溜达两步，归置桌面。', '慢慢吃晚餐，洗净杯碗擦净桌面。'],
@@ -78,7 +224,7 @@ function isNapText(text: string): boolean {
   return /小憩|午睡|午休/u.test(text)
 }
 
-function classifyResting(title: string, kind: CompanionAmbientTimelineItem['kind'], spanMinutes: number, minuteOfDay: number, body: BodyOverview): 'awake' | 'nap' | 'sleep' {
+function classifyResting(title: string, kind: CompanionAmbientTimelineItem['kind'], spanMinutes: number, minuteOfDay: number, body: AmbientBodyInput): 'awake' | 'nap' | 'sleep' {
   if (body.physical.sleeping) {
     return body.physical.sleepMode === 'nap' ? 'nap' : 'sleep'
   }
@@ -96,12 +242,12 @@ function isLifeVisible(source: string | undefined, visibility: 'companion-role' 
   return source === sessionId || source === 'owner-ui' || source === 'builtin-default' || source === 'companion-role' || visibility === 'companion-role'
 }
 
-function pickPlanForDay(overview: LifeOverview, day: string, sessionId?: string): DayPlan | null {
+function pickPlanForDay(overview: AmbientLifeInput, day: string, sessionId?: string): DayPlan | null {
   if (overview.today !== null && overview.today.date === day && overview.today.items.length > 0
     && isLifeVisible(overview.today.source, overview.today.visibility, sessionId)) return overview.today
-  if (overview.tomorrow !== null && overview.tomorrow.date === day && overview.tomorrow.items.length > 0
+  if (overview.tomorrow !== undefined && overview.tomorrow !== null && overview.tomorrow.date === day && overview.tomorrow.items.length > 0
     && isLifeVisible(overview.tomorrow.source, overview.tomorrow.visibility, sessionId)) return overview.tomorrow
-  const historical = overview.history.find(item => item.date === day && item.items.length > 0
+  const historical = overview.history?.find(item => item.date === day && item.items.length > 0
     && isLifeVisible(item.source, item.visibility, sessionId))
   return historical ?? null
 }
@@ -114,18 +260,68 @@ const genericDailyFlavors: readonly string[] = [
   '换个舒服的姿势',
 ]
 
-function varyTitle(title: string, day: string, index: number): string {
+function varyTitle(
+  title: string,
+  day: string,
+  index: number,
+  bodyCue: QuantizedBodyCue,
+  lifeCue: AmbientLifeCue,
+): string {
   const trimmed = title.trim()
-  const variants = routineFlavorVariants[trimmed]
-  if (variants !== undefined && variants.length > 0) {
-    const picked = variants[(dayHash(day) + index) % variants.length]
-    return picked === undefined ? trimmed : `${trimmed}（${picked}）`
+  if (trimmed.length === 0) return trimmed
+  const hash = (dayHash(day) + index) >>> 0
+  if (!isSleepText(trimmed)) {
+    if (bodyCue.sleepy || bodyCue.lowEnergy) {
+      const gentleChoices = isNapText(trimmed)
+        ? ['安心多歇一会儿', '盖好薄毯闭眼养神']
+        : /散步|出门/u.test(trimmed)
+          ? ['放缓步子就近透口气', '只在阳台吹风活动下']
+          : ['放慢节奏温和推进', '挑轻省的一步慢慢做']
+      const picked = gentleChoices[hash % gentleChoices.length] ?? gentleChoices[0]
+      return `${trimmed}（${picked}）`
+    }
+    if (bodyCue.irritable) {
+      const calmChoices = ['先换个开阔角落顺顺心气', '放慢语速和步调歇一歇']
+      const picked = calmChoices[hash % calmChoices.length] ?? calmChoices[0]
+      return `${trimmed}（${picked}）`
+    }
+    if (bodyCue.hasSymptoms && (bodyCue.phase === 'period' || bodyCue.phase === 'pms')) {
+      const careChoices = ['抱杯温水少耗神多照顾自己', '把节奏放轻，随时留出歇息空档']
+      const picked = careChoices[hash % careChoices.length] ?? careChoices[0]
+      return `${trimmed}（${picked}）`
+    }
   }
-  const flavor = genericDailyFlavors[(dayHash(day) + index) % genericDailyFlavors.length]
-  return flavor === undefined || trimmed.length === 0 ? trimmed : `${trimmed} · ${flavor}`
+  const variants = routineFlavorVariants[trimmed]
+  let base = trimmed
+  if (variants !== undefined && variants.length > 0) {
+    const picked = variants[hash % variants.length]
+    base = picked === undefined ? trimmed : `${trimmed}（${picked}）`
+  } else {
+    const flavor = genericDailyFlavors[hash % genericDailyFlavors.length]
+    base = flavor === undefined ? trimmed : `${trimmed} · ${flavor}`
+  }
+  if (!isSleepText(trimmed) && !isNapText(trimmed)) {
+    if (lifeCue.hasDuePromises && index % 3 === 1) {
+      return `${base} · 记着今日小约定`
+    }
+    if (lifeCue.diaryTone === 'need_soft' && index % 3 === 2) {
+      return `${base} · 步调再温和些`
+    }
+    if (lifeCue.diaryTone === 'upbeat' && index % 3 === 2) {
+      return `${base} · 带着好兴致`
+    }
+  }
+  return base
 }
 
-function synthesizeRoutineTimeline(overview: LifeOverview, day: string, now: number, sessionId?: string): CompanionAmbientTimelineItem[] {
+function synthesizeRoutineTimeline(
+  overview: AmbientLifeInput,
+  day: string,
+  now: number,
+  bodyCue: QuantizedBodyCue,
+  lifeCue: AmbientLifeCue,
+  sessionId?: string,
+): CompanionAmbientTimelineItem[] {
   const { schedule } = overview
   const useSchedule = isLifeVisible(schedule.source, schedule.visibility, sessionId)
   const entries: { startMin: number; endMin: number; title: string; location: string; kind: CompanionAmbientTimelineItem['kind'] }[] = []
@@ -135,9 +331,10 @@ function synthesizeRoutineTimeline(overview: LifeOverview, day: string, now: num
       const startMin = Math.round(block.start * 60)
       const endMin = Math.round(block.end * 60)
       if (endMin <= startMin || startMin < 0 || endMin > 1440) continue
-      const title = varyTitle(block.text, day, idx)
+      const title = varyTitle(block.text, day, idx, bodyCue, lifeCue)
       const kind: CompanionAmbientTimelineItem['kind'] = isSleepText(block.text) || isNapText(block.text) ? 'rest' : 'routine'
-      entries.push({ startMin, endMin, title, location: defaultLocation, kind })
+      const location = pickSceneLocation(block.text, day, idx, bodyCue)
+      entries.push({ startMin, endMin, title, location, kind })
     }
 
     // 根据作息睡眠起止补全夜间休息时段，确保 24h 时间轴连续。
@@ -153,7 +350,7 @@ function synthesizeRoutineTimeline(overview: LifeOverview, day: string, now: num
       if (e - s <= 0) continue
       const overlapped = entries.some(item => item.startMin < e && item.endMin > s)
       if (!overlapped) {
-        entries.push({ startMin: s, endMin: e, title: '睡眠休息', location: defaultLocation, kind: 'rest' })
+        entries.push({ startMin: s, endMin: e, title: '睡眠休息', location: '卧室床边', kind: 'rest' })
       }
     }
   }
@@ -161,8 +358,8 @@ function synthesizeRoutineTimeline(overview: LifeOverview, day: string, now: num
   if (entries.length === 0) {
     const fallback = builtinDayPlan(day, now)
     return fallback.items.map((item, idx) => ({
-      title: varyTitle(item.activity, day, idx),
-      location: item.location || defaultLocation,
+      title: varyTitle(item.activity, day, idx, bodyCue, lifeCue),
+      location: item.location || pickSceneLocation(item.activity, day, idx, bodyCue),
       start: item.start,
       end: item.end,
       kind: isSleepText(item.activity) || isNapText(item.activity) ? 'rest' : 'routine',
@@ -181,8 +378,11 @@ function synthesizeRoutineTimeline(overview: LifeOverview, day: string, now: num
   }))
 }
 
-function buildDuePromises(overview: LifeOverview, day: string, endOfDayMs: number, sessionId?: string): CompanionAmbientPromiseItem[] {
-  return overview.promises
+function buildDuePromises(overview: AmbientLifeInput, day: string, endOfDayMs: number, sessionId?: string): CompanionAmbientPromiseItem[] {
+  if (overview.duePromises !== undefined) {
+    return [...overview.duePromises]
+  }
+  return (overview.promises ?? [])
     .filter(item => item.status === 'pending' && (item.dueAt === 0 || item.dueAt <= endOfDayMs)
       && (sessionId === undefined || item.source === 'owner-ui' || item.source === sessionId
         || item.conversation === sessionId || item.conversation === ''))
@@ -204,29 +404,37 @@ function clipSummary(value: string, maxChars = 190): string {
 /**
  * 纯只读推演搭子此刻的模拟日常状态、当前时间轴与临期约定。
  * 同时间段内保持输出稳定以维持模型提示前缀缓存；绝不推进物理时间或写入任何磁盘文件。
- * @param overview - 已读取的生活概览快照。
- * @param body - 同一时间点的模拟生理快照。
+ * @param overview - 已读取的生活概览快照或轻量日常切片。
+ * @param body - 同一时间点的模拟生理快照或轻量体感摘要。
  * @param now - 可选计算时间（Unix 毫秒），默认当前系统时间。
  * @param sessionId - 可选根会话标识；传入时按会话可见性过滤计划、作息与约定。
  * @returns 有界且标明 `simulated: true` 的此刻日常视图。
  */
-export function computeAmbientNow(overview: LifeOverview, body: BodyOverview, now = Date.now(), sessionId?: string): CompanionAmbientNow {
+export function computeAmbientNow(
+  overview: AmbientLifeInput,
+  body: AmbientBodyInput,
+  now = Date.now(),
+  sessionId?: string,
+): CompanionAmbientNow {
   const safeNow = Number.isFinite(now) ? now : Date.now()
   const date = new Date(safeNow)
   const day = localDay(safeNow)
   const minuteOfDay = date.getHours() * 60 + date.getMinutes()
   const plan = pickPlanForDay(overview, day, sessionId)
+  const bodyCue = quantizeBodySignals(body)
+  const duePromises = buildDuePromises(overview, day, dayEndMs(safeNow), sessionId)
+  const lifeCue = extractAmbientLifeCue(overview, day, duePromises, sessionId)
 
   const rawTimeline: CompanionAmbientTimelineItem[] = plan !== null
-    ? plan.items.map(item => ({
+    ? plan.items.map((item, idx) => ({
       title: item.activity.slice(0, 60),
-      location: item.location || defaultLocation,
+      location: item.location || pickSceneLocation(item.activity, day, idx, bodyCue),
       start: item.start,
       end: item.end,
       kind: isSleepText(item.activity) || isNapText(item.activity) ? 'rest' : 'plan',
       active: false,
     }))
-    : synthesizeRoutineTimeline(overview, day, safeNow, sessionId)
+    : synthesizeRoutineTimeline(overview, day, safeNow, bodyCue, lifeCue, sessionId)
 
   let currentIndex = -1
   let currentSpan = 60
@@ -244,14 +452,14 @@ export function computeAmbientNow(overview: LifeOverview, body: BodyOverview, no
 
   const timeline = rawTimeline.map((item, idx) => (idx === currentIndex ? { ...item, active: true } : item))
   const current = currentIndex >= 0 ? timeline[currentIndex] : undefined
-  const activity = current?.title ?? (body.physical.sleeping ? '睡眠休息' : '自在待在小屋')
-  const location = current?.location || defaultLocation
+  const fallbackMoment = pickFallbackMoment(day, date.getHours(), bodyCue)
+  const activity = current?.title ?? (body.physical.sleeping ? '睡眠休息' : fallbackMoment.activity)
+  const location = current?.location || (body.physical.sleeping ? '卧室床边' : (fallbackMoment.location || defaultFallbackScene))
   const start = current?.start ?? `${pad2(date.getHours())}:00`
   const end = current?.end ?? hourToClock(date.getHours() + 1)
   const resting = current !== undefined
     ? classifyResting(current.title, current.kind, currentSpan, minuteOfDay, body)
     : (body.physical.sleeping ? (body.physical.sleepMode === 'nap' ? 'nap' : 'sleep') : 'awake')
-  const duePromises = buildDuePromises(overview, day, dayEndMs(safeNow), sessionId)
   const restingNote = resting === 'sleep' ? '睡着了' : resting === 'nap' ? '小憩中' : ''
   const summary = clipSummary(`${activity}${location ? ` · ${location}` : ''}${restingNote ? ` · ${restingNote}` : ''}`)
 

@@ -292,6 +292,41 @@ Compares public registry responses on the Host; the Client owns the initial sele
 
 ```ts cordis-catalog
 /**
+ * List configured and live MCP tool servers without exposing secret values.
+ * @returns writability flag, target patch path, and redacted server snapshots.
+ */
+@Remote async mcpListServers(): Promise<McpServerListResult>
+
+/**
+ * Add a new managed MCP server (`stdio` or `streamable-http`) into the profile patch.
+ * @param input - server configuration payload.
+ * @returns mutation outcome with redacted server view on success.
+ */
+@Remote async mcpAddServer(input: McpServerCreateInput): Promise<McpServerMutationResult>
+
+/**
+ * Enable or disable one managed MCP server entry.
+ * @param serverName - unique server namespace.
+ * @param enabled - desired active state.
+ * @returns mutation outcome with updated redacted server snapshot.
+ */
+@Remote async mcpSetServerEnabled(serverName: string, enabled: boolean): Promise<McpServerMutationResult>
+
+/**
+ * Remove one managed MCP server entry from configuration.
+ * @param serverName - unique server namespace.
+ * @returns mutation outcome.
+ */
+@Remote async mcpRemoveServer(serverName: string): Promise<McpServerMutationResult>
+
+/**
+ * Run a one-click reconnect and tool-discovery diagnostic for one MCP server.
+ * @param serverName - unique server namespace.
+ * @returns measured latency, resulting status, discovered tools, and sanitized error.
+ */
+@Remote async mcpReconnectServer(serverName: string): Promise<McpServerDiagnosticResult>
+
+/**
  * Race npm and npmmirror HTTPS ping responses through the Host's fetch proxy.
  * Concurrent readers share a probe; a winner cancels and awaits the other request.
  * @returns the first registry with a successful response, or null when disabled or neither responds successfully; results are cached.

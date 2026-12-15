@@ -13,7 +13,11 @@ import type { MemoryEmbeddingMode, MemoryIndexEntry, MemoryRecallStrategy, Memor
 
 const BAILIAN_RERANK_URL = 'https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank'
 
-/** 计算单条活跃记忆的索引版本哈希（与 `runtime-db.ts` 保持一致）。 */
+/**
+ * 计算单条活跃记忆的索引版本哈希（与 `runtime-db.ts` 保持一致）。
+ * @param record - 用于生成内容与元信息修订摘要的记忆记录片段。
+ * @returns 确定性十六进制修订哈希字符串。
+ */
 export function computeRecordRevisionHash(
   record: Pick<MemoryRecord, 'text' | 'domain' | 'kind' | 'topic' | 'tags' | 'globs' | 'mastery'>,
 ): string {
@@ -147,16 +151,19 @@ async function runBoundedEphemeralText(
   }
 }
 
-/**
- * 写入/巩固后后台异步调用对话模型为尚未索引的活跃记忆生成双语同义词别名、标签与压缩摘要，
- * 写回 `model_index` 后立即提升 `pre-step` 本地 BM25 + 2-hop PPR 召回精度（零在线额外延迟）。
- */
+/** 后台模型索引构建失败后的指数退避重试状态。 */
 export interface ModelIndexRetryState {
   readonly revisionHash: string
   readonly attempts: number
   readonly nextRetryAt: number
 }
 
+/**
+ * 写入/巩固后后台异步调用对话模型为尚未索引的活跃记忆生成双语同义词别名、标签与压缩摘要，
+ * 写回 `model_index` 后立即提升 `pre-step` 本地 BM25 + 2-hop PPR 召回精度（零在线额外延迟）。
+ * @param options - 上下文、代理、记忆存储、视图、中止信号及批大小/退避映射配置。
+ * @returns 本次成功补充并写入 `model_index` 的记忆卡片计数。
+ */
 export async function enrichMemoryCardsWithModel(options: {
   readonly ctx: Context
   readonly agent: Agent
@@ -282,6 +289,8 @@ export async function enrichMemoryCardsWithModel(options: {
  * 按需工具召回精排（仅用于 `avenlo_memory_search`，绝不阻塞 `pre-step`）：
  * - 百炼云端已授权时优先调用 `gte-rerank-v2` Cross-Encoder 精排（严格遵守记忆三域授权）；
  * - DeepSeek-Only / `model-first` 模式下执行有界 Listwise 语义精排（严格 2.5s 超时平滑回退原序）。
+ * @param options - 查询词、候选记录、数量上限、召回/嵌入策略与密钥读取配置。
+ * @returns 截断至 `limit` 的精排结果列表及实际命中的精排通道标识。
  */
 export async function rerankRecallCandidates(options: {
   readonly ctx: Context

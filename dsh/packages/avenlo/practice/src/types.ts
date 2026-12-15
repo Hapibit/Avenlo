@@ -74,8 +74,6 @@ export interface PracticeScaffoldingProjection {
 export interface PracticePluginStateSnapshot {
   /** Active mode discriminator. */
   readonly mode: 'protected-core'
-  /** ISO-8601 UTC timestamp of the active boundary update. */
-  readonly updatedAt: string
   /** Protected workspace-relative glob patterns. */
   readonly protectedGlobs: readonly string[]
   /** Allowed workspace-relative glob patterns evaluated before `protectedGlobs`. */
@@ -84,8 +82,8 @@ export interface PracticePluginStateSnapshot {
   readonly truncatedAllowCount?: number
   /** Number of protected globs omitted when shrinking snapshot to fit byte ceiling. */
   readonly truncatedProtectedCount?: number
-  /** Active temporary turn-scoped lease metadata when granted. */
-  readonly turnLease?: { readonly active: boolean; readonly expiresAt: number }
+  /** Active temporary turn-scoped lease indicator (exact expiry is enforced host-side). */
+  readonly turnLease?: { readonly active: true }
   /** Optional short summary of the agreed division of work. */
   readonly note?: string
   /** Live 4-tier diagnostic scaffolding state updated from practice verification outcomes. */

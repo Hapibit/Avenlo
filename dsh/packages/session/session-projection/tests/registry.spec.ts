@@ -790,4 +790,129 @@ describe('SessionProjectionRegistry drive', () => {
     })
     expect(() => ctx.sessionProjections.snapshot(session)).toThrow()
   })
+
+  it('caches validated views per state/checkpoint version with zero redundant Zod parses on hot reads', async () => {
+    const { ctx, session } = await harness()
+    const stateSchema = z.object({ marks: z.array(z.string()) }).nullable()
+    const viewSchema = z.object({ marks: z.array(z.string()) })
+    const stateParseSpy = vi.spyOn(stateSchema, 'parse')
+    const viewParseSpy = vi.spyOn(viewSchema, 'parse')
+
+    ctx.sessionProjections.register({
+      key: 'test/marks',
+      stateSchema,
+      init: () => null,
+      apply: (state, event) => (event.type === 'test/mark' ? event.data : state),
+      wire: {
+        viewSchema,
+        view: state => state ?? { marks: [] },
+      },
+      stateVersion: 1,
+    })
+
+    for (let i = 0; i < 25; i += 1) {
+      expect(ctx.sessionProjections.snapshot(session).values['test/marks']).toEqual({ marks: [] })
+      expect(ctx.sessionProjections.cachedSnapshot(session)?.values['test/marks']).toEqual({ marks: [] })
+    }
+    expect(viewParseSpy).toHaveBeenCalledTimes(1)
+
+    mark(session, ['hot-read'])
+    for (let i = 0; i < 25; i += 1) {
+      expect(ctx.sessionProjections.snapshot(session).values['test/marks']).toEqual({ marks: ['hot-read'] })
+    }
+    expect(viewParseSpy).toHaveBeenCalledTimes(2)
+
+    const events = session.snapshotEvents()
+    const restoredSession = Session.create(SessionId('projection-hot-hydrate'), events)
+    const { checkpoint } = ctx.sessionProjections.restore(
+      {},
+      events,
+      SessionLogOffset(0),
+      restoredSession.header,
+      SessionLogOffset(0),
+    )
+    const hydrated = ctx.sessionProjections.hydrate(restoredSession, checkpoint, [], SessionLogOffset(events.length))
+    expect(hydrated.values['test/marks']).toEqual({ marks: ['hot-read'] })
+    const parsesAfterHydrate = stateParseSpy.mock.calls.length
+    const viewParsesAfterHydrate = viewParseSpy.mock.calls.length
+    const rehydrated = ctx.sessionProjections.hydrate(restoredSession, checkpoint, [], SessionLogOffset(events.length))
+    expect(rehydrated.values['test/marks']).toEqual({ marks: ['hot-read'] })
+    rehydrated.values['test/marks']?.marks.push('MUTATED_REHYDRATED')
+    for (let i = 0; i < 25; i += 1) {
+      expect(ctx.sessionProjections.snapshot(restoredSession).values['test/marks']).toEqual({ marks: ['hot-read'] })
+      expect(ctx.sessionProjections.cachedSnapshot(restoredSession)?.values['test/marks']).toEqual({ marks: ['hot-read'] })
+    }
+    expect(stateParseSpy).toHaveBeenCalledTimes(parsesAfterHydrate)
+    expect(viewParseSpy).toHaveBeenCalledTimes(viewParsesAfterHydrate)
+
+    const rowObj = { ver: 1, seq: SessionSeq(0), val: { marks: ['ckpt'] } }
+    const ckptParsesStart = stateParseSpy.mock.calls.length
+    const ckptViewParsesStart = viewParseSpy.mock.calls.length
+    for (let i = 0; i < 25; i += 1) {
+      expect(ctx.sessionProjections.viewCheckpoint({ 'test/marks': rowObj })).toEqual({
+        'test/marks': { marks: ['ckpt'] },
+      })
+    }
+    expect(stateParseSpy).toHaveBeenCalledTimes(ckptParsesStart + 1)
+    expect(viewParseSpy).toHaveBeenCalledTimes(ckptViewParsesStart + 1)
+
+    const changedRow = { ver: 1, seq: SessionSeq(1), val: { marks: ['ckpt-v2'] } }
+    expect(ctx.sessionProjections.viewCheckpoint({ 'test/marks': changedRow })).toEqual({
+      'test/marks': { marks: ['ckpt-v2'] },
+    })
+    expect(stateParseSpy).toHaveBeenCalledTimes(ckptParsesStart + 2)
+    expect(viewParseSpy).toHaveBeenCalledTimes(ckptViewParsesStart + 2)
+  })
+
+  it('returns detached views from snapshot, cachedSnapshot, onChanged, hydrate, and viewCheckpoint without polluting caches', async () => {
+    const { ctx, session } = await harness()
+    ctx.sessionProjections.register(marksUnit())
+
+    const listenerValues: MarksView[] = []
+    ctx.sessionProjections.onChanged((_session, key, value) => {
+      if (key === 'test/marks') {
+        const view = value as MarksView
+        listenerValues.push({ marks: [...view.marks] })
+        view.marks.push('MUTATED_BY_LISTENER_1')
+      }
+    })
+    ctx.sessionProjections.onChanged((_session, key, value) => {
+      if (key === 'test/marks') {
+        const view = value as MarksView
+        listenerValues.push({ marks: [...view.marks] })
+        view.marks.push('MUTATED_BY_LISTENER_2')
+      }
+    })
+
+    mark(session, ['a', 'b'])
+    expect(listenerValues).toEqual([{ marks: ['a', 'b'] }, { marks: ['a', 'b'] }])
+
+    const snap = ctx.sessionProjections.snapshot(session)
+    expect(snap.values['test/marks']).toEqual({ marks: ['a', 'b'] })
+    snap.values['test/marks']?.marks.pop()
+    expect(ctx.sessionProjections.snapshot(session).values['test/marks']).toEqual({ marks: ['a', 'b'] })
+
+    const cached = ctx.sessionProjections.cachedSnapshot(session)
+    expect(cached?.values['test/marks']).toEqual({ marks: ['a', 'b'] })
+    cached?.values['test/marks']?.marks.push('MUTATED_CACHED')
+    expect(ctx.sessionProjections.cachedSnapshot(session)?.values['test/marks']).toEqual({ marks: ['a', 'b'] })
+
+    const events = session.snapshotEvents()
+    const restoredSession = Session.create(SessionId('projection-detached-hydrate'), events)
+    const { checkpoint } = ctx.sessionProjections.restore(
+      {},
+      events,
+      SessionLogOffset(0),
+      restoredSession.header,
+      SessionLogOffset(0),
+    )
+    const hydrated = ctx.sessionProjections.hydrate(restoredSession, checkpoint, [], SessionLogOffset(events.length))
+    hydrated.values['test/marks']?.marks.push('MUTATED_HYDRATED')
+    expect(ctx.sessionProjections.snapshot(restoredSession).values['test/marks']).toEqual({ marks: ['a', 'b'] })
+
+    const rowObj = { ver: 1, seq: SessionSeq(0), val: { marks: ['ckpt'] } }
+    const firstCheckpointView = ctx.sessionProjections.viewCheckpoint({ 'test/marks': rowObj })
+    firstCheckpointView['test/marks']?.marks.push('MUTATED_CKPT_VIEW')
+    expect(ctx.sessionProjections.viewCheckpoint({ 'test/marks': rowObj })['test/marks']).toEqual({ marks: ['ckpt'] })
+  })
 })

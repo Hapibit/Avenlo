@@ -253,11 +253,12 @@ describe('UX enhancements: speech chunking, autoplay detection, web carrier ergo
       stage.dispatchEvent(dropEvent)
       await Promise.resolve()
       await Promise.resolve()
-      expect(events).toContainEqual(expect.objectContaining({
-        type: 'drop-files',
-        mode: 'ask',
-        inlineText: expect.stringContaining('hello from dropped note'),
-      }))
+      const dropEventPayload = events.find(
+        (ev): ev is Extract<PetDesktopEvent, { type: 'drop-files' }> => ev.type === 'drop-files',
+      )
+      expect(dropEventPayload).toBeDefined()
+      expect(dropEventPayload?.mode).toBe('ask')
+      expect(dropEventPayload?.inlineText).toContain('hello from dropped note')
     } finally {
       Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: prevWidth })
       Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: prevHeight })

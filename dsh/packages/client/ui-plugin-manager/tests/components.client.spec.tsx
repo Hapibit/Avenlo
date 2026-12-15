@@ -642,6 +642,8 @@ describe('PluginManagerPage', () => {
     expect(screen.getByRole('switch', { name: en.enableToggle.replace('{name}', '@acme/dsh-tool') })).toHaveProperty('disabled', false)
     expect(screen.getByText('A sidebar.')).toBeTruthy()
     expect(screen.getAllByText(en.statusProblem)).toHaveLength(2)
+    expect(within(cards[1]!).getByText(en.statusEnabled)).toBeTruthy()
+    expect(within(cards[4]!).getByText(en.statusDisabled)).toBeTruthy()
     // The switch acts on the bundle; a bundle the Host cannot read stays off, a protected one stays as it is.
     fireEvent.click(screen.getByRole('switch', { name: en.enableToggle.replace('{name}', 'dsh-better-sidebar') }))
     expect(actions.setEnabled).toHaveBeenCalledWith('dsh-better-sidebar', false)
@@ -760,7 +762,7 @@ describe('PluginManagerPage', () => {
     const image = () => document.querySelector<HTMLImageElement>('[data-plugin-package] img, [data-plugin-detail] img')!
     expect(image().getAttribute('src')).toBe(icon)
     expect(image().getAttribute('alt')).toBe('')
-    expect(image().width).toBe(36)
+    expect(image().width).toBe(30)
     fireEvent.error(image())
     expect(document.querySelector('[data-plugin-package] img')).toBeNull()
     expect(document.querySelector('[data-plugin-package] svg')).not.toBeNull()
@@ -781,7 +783,7 @@ describe('PluginManagerPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Configure dsh-better-sidebar' }))
     const detailImage = document.querySelector<HTMLImageElement>('[data-plugin-row-detail] img')!
     expect(detailImage.getAttribute('src')).toBe(icon)
-    expect(detailImage.width).toBe(36)
+    expect(detailImage.width).toBe(30)
   })
 
   it('shows a known bundle preview in its details before activation, follows the UI language, and survives decode failure', () => {

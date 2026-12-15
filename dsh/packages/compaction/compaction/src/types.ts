@@ -90,6 +90,12 @@ declare module '@deepseek-ai/dsh-session/types' {
   }
 }
 
+/** Optional parameters forwarded from a manual `/compact` invocation. */
+export interface ManualCompactionOptions {
+  /** Optional user-supplied focus directive prioritizing specific facts, code, or agreements to retain. */
+  readonly focus?: string
+}
+
 /** Result of a successful compaction operation. */
 export interface CompactionResult {
   /** Stable identity shared by this compaction's complete durable lifecycle. */
@@ -117,4 +123,6 @@ export interface CompactionResult {
   shadowedSeqs: SessionSeq[]
   /** Estimated token count of the shadowed content. */
   shadowedTokenCount: number
+  /** Estimated framed token count of the replacement summary checkpoint, when measured by the backend. */
+  summaryTokenCount?: number
 }

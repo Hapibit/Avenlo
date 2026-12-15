@@ -1,5 +1,5 @@
 ---
-description: "Avenlo 绑定根会话的桌面宠物设置、动作、个人待办、碎碎念与已确认外观成长。"
+description: "Avenlo 绑定根会话的桌面宠物，含可逆文件整理、桌面监听、主动关怀/心流保护/内态调度、个人待办、碎碎念与已确认外观成长。"
 kind: "package-reference"
 ---
 
@@ -62,7 +62,14 @@ owner输入直接复用已有live根会话；未激活的已有Session通过可�
 
 用户显式触发并完成的睡觉、唤醒与白饭（`baifan`）动作可更新当前所选活跃根会话的搭子模拟状态。切换会话后，桌宠桥会丢弃旧手势。桌宠核对渲染代次和动作身份，搭子按现有情绪与生理开关决定是否写入。启动、空闲动画或模型请求的白饭动作不会触发更新。
 
-自有`avenlo-pet`域发布有界、不含路径的集合摘要；owner流分别提供集合和单宠视图，持久revision不是帧号。卸载关闭文件监听、中止操作，等待已接受的写入后释放运行态。`sendInput`以`avenlo-pet`来源向所选原根会话排队followup，不伪造用户作者。碎碎念使用短期逐宠请求身份；隐藏、删除、取消或过期后不能发布候选。生成候选不证明原生窗口已经显示。
+自有`avenlo-pet`域发布有界、不含路径的集合摘要；owner流分别提供集合和单宠视图，持久revision不是帧号。卸载关闭文件监听、中止操作，等待已接受的写入后释放运行态。`sendInput`以`avenlo-pet`来源向所选原根会话排队followup，不伪造用户作者；Host 侧只读纯内存服务 `ctx.avenloPetPresence`（`src/index.ts`，按 `sessionId`、`messageId`、`requestId` 零落盘核验 `isVerifiedPetMessage` 与 `verifiedPetTextForMessage`）供同级插件（`avenlo-memory`、`avenlo-practice`）确认真实的桌宠拥有者输入。碎碎念使用短期逐宠请求身份；隐藏、删除、取消或过期后不能发布候选。生成候选不证明原生窗口已经显示。
+
+### 文件整理器、桌面监听与主动关怀调度
+
+- **可逆文件整理器与自定义规则（`src/file-organizer.ts` 中的 `PetFileOrganizer`、`src/file-organizer-rules.ts`）**：纯 TypeScript、零 Python 的仅移动归档器，基于 `node:sqlite` 可撤销账本将文件归档至 `$HOME/Documents/Avenlo大肥鱼仓库` 的 16 类内置语义目录（8 KiB 头部嗅探、单文件上限 512 MiB、绝不自动删除，自动跳过凭据/密钥文件、`.ssh`/`.gnupg`/`.aws`/`.kube` 与浏览器未完成下载）。`file-organizer-rules.ts` 提供零 I/O、免疫 ReDoS（不从用户输入编译正则）的规则引擎（`MAX_ORGANIZE_USER_RULES = 64`），支持 `excludePatterns`、`extensionOverrides`、`keywordOverrides`、`sanitizeCategoryName` 及预演结构 `PetOrganizePreviewItem`。
+- **桌面文件监听（`src/desktop-watcher.ts` 中的 `DesktopFileWatcher`）**：按需开启的顶层桌面目录监听，优先解析 Windows `User Shell Folders\Desktop`（兼容 OneDrive/KnownFolder 重定向），待新常规文件落盘稳定后经 `PetFileOrganizer` 分类，并通过只读 `IShellWindows` -> `IFolderView::GetItemPosition` 解析 Windows 桌面图标坐标。
+- **双层主动关怀引擎（`src/proactive-engine.ts` 中的 `ProactiveEngine`）**：结合 Tier A 零 Token 提醒（深夜久战催睡与超过 3 小时未互动轻戳）与 Tier B 有界 LLM 破冰（`maxTokens <= 512`、允许 `[SKIP]`、零未经请求的语音外放：每日首次打开、次日摘要续聊、深夜熬夜提醒、离开归来欢迎、专注切视频调侃、IDE-终端卡壳关怀、日程切换与日间问候）。严格遵守 4 档 `PetVibePreset`、微停顿让行、自然抖动、90 秒热聊保护、隐私盲区屏蔽及 `<10 ms` `panic-silent` 急停，并将 Pro-Memory 反馈自校准与已完结一次性意图持久化于 `$DSH_HOME/avenlo/pet/proactive-feedback.json`。
+- **心流保护与内态提醒调度（`src/flow-break.ts` 中的 `FlowBreakTracker`、`src/inner-state-notices.ts` 中的 `InnerStateNoticeScheduler`）**：`FlowBreakTracker` 是纯内存心流休息提醒追踪器，仅依据根会话时间戳与可选 `avenloDesktopPulse` 外部 IDE/文档持续专注时长（`>= 50 分钟`）触发，绝不读取对话正文、不落盘、不唤醒 TTS；`InnerStateNoticeScheduler` 依据搭子模拟生理阈值（`HUNGER_THRESHOLD = 0.56`、`THIRST_THRESHOLD = 0.55`、`SLEEPINESS_THRESHOLD = 0.72`，并尊重显式 `userSleeping`）与日记就绪信号，在共享的 `ProactiveNoticeBudget` / `avenloAttentionGate` 预算内弹出无声气泡。
 
 碎碎念使用所属根会话的临时生成入口，近期文字只用于本次请求，不写入会话历史；当前长期记忆读取关闭，避免跨Host撤权后使用旧缓存。输入、取消或会话变化使候选失效。自动触发默认关闭，开启后要求模型支持临时生成：Client侧`desktop-bridge.ts`（`@deepseek-ai/dsh-client-ui-avenlo-pet`）持有可配置随机间隔定时器，并在窗口可见、未睡眠、非静默且已选定当前Session时触发请求；Host侧`pet/remote.ts`（`PetUiRemote.requestAutomaticWhisper`）核验owner权限、非静默与live根会话，`AutomaticWhisperLease`负责同机文件租约协调与单飞提交，本包不保留独立定时器调度器。
 

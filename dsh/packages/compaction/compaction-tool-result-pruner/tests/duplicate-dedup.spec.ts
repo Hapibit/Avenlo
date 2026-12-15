@@ -316,4 +316,65 @@ describe('ToolResultPruner.deduplicateRepeatedToolResults', () => {
     expect(session.surface.replaceGeneration).toBe(genAfterFirst)
     expect(session.snapshotEvents()).toHaveLength(eventCountAfterFirst)
   })
+
+  it('maintains deduplication and stale-read folding accuracy across incremental multi-turn session.seq growth', () => {
+    const { pruner } = createPruner()
+    const session = Session.create(SessionId('incremental-seq-growth'))
+    const dupBody = 'D'.repeat(700)
+    const readV1 = 'R1\n'.repeat(300)
+    const readV2 = 'R2\n'.repeat(300)
+
+    const appendReadTurn = (turn: number, call: string, filePath: string, body: string): SessionSeq => {
+      const callId = ToolCallId(call)
+      session.append('turn/start', { turn })
+      session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: `Turn ${turn}` }],
+        source: { kind: 'user' },
+      }), { surfaceOp: 'append' })
+      session.append('step/start', { turn, step: 1 })
+      session.append('assistant/message', {
+        stream: [],
+        turn,
+        step: 1,
+        message: createMessage({
+          role: 'assistant',
+          content: [{ type: 'tool-call', id: callId, name: 'read_file', arguments: JSON.stringify({ path: filePath }) }],
+          source: { kind: 'model', provider: MODEL, model: MODEL },
+        }),
+      }, { surfaceOp: 'append' })
+      const res = session.append('tool/result', {
+        turn,
+        step: 1,
+        message: createToolResultMessage({ callId, content: [{ type: 'text', text: body }], isError: false }),
+      }, { surfaceOp: 'append' })
+      session.append('step/end', { turn, step: 1 })
+      session.append('turn/end', { turn, reason: { kind: 'completed' } })
+      return res.seq
+    }
+
+    const dup1 = appendToolTurn(session, 1, 'dup-a', 'grep_search', [{ type: 'text', text: dupBody }])
+    const dup2 = appendToolTurn(session, 2, 'dup-b', 'grep_search', [{ type: 'text', text: dupBody }])
+    const readSeq1 = appendReadTurn(3, 'read-a', '/repo/app.ts', readV1)
+
+    const pass1Dedup = pruner.deduplicateRepeatedToolResults(session)
+    const pass1Stale = pruner.foldSupersededFileReads(session)
+    expect(pass1Dedup.pruned.map(entry => entry.callId)).toEqual([ToolCallId('dup-a')])
+    expect(pass1Stale.pruned).toEqual([])
+    expect(session.surface.nodes).not.toContain(dup1)
+    expect(session.surface.nodes).toContain(dup2)
+    expect(session.surface.nodes).toContain(readSeq1)
+
+    // Incremental growth: add another identical grep_search result and a newer read of /repo/app.ts.
+    const dup3 = appendToolTurn(session, 4, 'dup-c', 'grep_search', [{ type: 'text', text: dupBody }])
+    const readSeq2 = appendReadTurn(5, 'read-b', '/repo/app.ts', readV2)
+
+    const pass2Dedup = pruner.deduplicateRepeatedToolResults(session)
+    const pass2Stale = pruner.foldSupersededFileReads(session)
+    expect(pass2Dedup.pruned.map(entry => entry.callId)).toEqual([ToolCallId('dup-b')])
+    expect(pass2Stale.pruned.map(entry => entry.callId)).toEqual([ToolCallId('read-a')])
+    expect(session.surface.nodes).not.toContain(dup2)
+    expect(session.surface.nodes).toContain(dup3)
+    expect(session.surface.nodes).not.toContain(readSeq1)
+    expect(session.surface.nodes).toContain(readSeq2)
+  })
 })

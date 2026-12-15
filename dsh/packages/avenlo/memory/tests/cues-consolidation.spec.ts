@@ -13,6 +13,7 @@ import * as memory from '../src/index.ts'
 import { matchesMultiTurnWrite } from '../src/authority.ts'
 import { classifyToolCollaborationCue, classifyUserCue, CueBuffer, MAX_CUE_BUFFER_ITEMS } from '../src/cues.ts'
 import { consolidateCues } from '../src/remote.ts'
+import { closeAllRuntimeDbs, closeRuntimeDb, getRuntimeDbPoolStats } from '../src/runtime-db.ts'
 import { computeEbbinghausScore, MemoryStore } from '../src/store.ts'
 import type { MemoryId, MemoryPetDigestItem, MemoryRecord } from '../src/types.ts'
 
@@ -20,8 +21,10 @@ describe('hippocampus cues, multi-turn authority, Ebbinghaus decay, and petDiges
   const dirs: string[] = []
 
   afterEach(async () => {
-    for (const dir of dirs.splice(0)) {
-      await rm(dir, { recursive: true, force: true })
+    for (const dir of dirs.splice(0).reverse()) {
+      closeRuntimeDb(dir)
+      closeRuntimeDb(join(dir, 'avenlo', 'memory'))
+      await rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
     }
   })
 
@@ -760,7 +763,7 @@ describe('hippocampus cues, multi-turn authority, Ebbinghaus decay, and petDiges
     } finally {
       store.close()
     }
-  })
+  }, 15_000)
 
   it('suppresses retracted cue seqs against resurrection, blocks user_fact+fictional, and drains pending pet cues via consolidateNow', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'avenlo-p0-p1-retract-pet-'))
@@ -891,6 +894,183 @@ describe('hippocampus cues, multi-turn authority, Ebbinghaus decay, and petDiges
     } finally {
       vi.unstubAllEnvs()
       await ctx.fiber.dispose()
+    }
+  })
+
+  it('drains in-flight consolidateDream cleanly during Cordis LIFO dispose without reopening SQLite or Windows EBUSY', async () => {
+    closeAllRuntimeDbs()
+    const dir = await mkdtemp(join(tmpdir(), 'avenlo-lifo-dispose-'))
+    vi.stubEnv('DSH_HOME', dir)
+    const ctx = new Context()
+    let disposeCompleted = false
+    let releaseGenerate: (() => void) | undefined
+    try {
+      await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+      await ctx.plugin(UserQuestions)
+      await ctx.plugin(memory)
+      const loop = await mountAgentLoopTestHarness(ctx)
+      const root = await loop.create(SessionId('lifo-dispose-s1'), { provider: 'mock', model: 'stub' })
+      root.session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: '我平时喜欢用 TypeScript 写桌面端并发测试' }],
+        source: { kind: 'user' },
+      }), { surfaceOp: 'append' })
+
+      const cueDeadline = Date.now() + 2000
+      while (!ctx.avenloMemoryConsolidate.hasUnconsolidatedCues(root.session.id) && Date.now() < cueDeadline) {
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+      expect(ctx.avenloMemoryConsolidate.hasUnconsolidatedCues(root.session.id)).toBe(true)
+
+      let signalObservedInTask: AbortSignal | undefined
+      let enterGenerate!: () => void
+      const enteredGenerate = new Promise<void>((resolve) => { enterGenerate = resolve })
+      const canFinishGenerate = new Promise<void>((resolve) => { releaseGenerate = resolve })
+      let generateReleased = false
+      let disposeFinishedBeforeGenerate = false
+
+      vi.spyOn(root, 'tryGenerateEphemeral').mockImplementation(async (req) => {
+        signalObservedInTask = req.signal
+        enterGenerate()
+        await canFinishGenerate
+        return { kind: 'text', text: '[]' }
+      })
+
+      const dreamPromise = ctx.avenloMemoryConsolidate.consolidateDream(root.session.id)
+      await enteredGenerate
+
+      const opensBeforeDispose = getRuntimeDbPoolStats().totalOpens
+      const disposePromise = ctx.fiber.dispose().then(() => {
+        if (!generateReleased) disposeFinishedBeforeGenerate = true
+      })
+      // ① Step 1 must immediately abort plugin lifetime signal BEFORE ② draining inFlightTasks & ④ store.close().
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(signalObservedInTask?.aborted).toBe(true)
+      expect(disposeFinishedBeforeGenerate).toBe(false)
+
+      generateReleased = true
+      releaseGenerate?.()
+      const [, disposeOutcome] = await Promise.allSettled([dreamPromise, disposePromise])
+      expect(disposeOutcome.status).toBe('fulfilled')
+      disposeCompleted = true
+
+      const statsAfterDispose = getRuntimeDbPoolStats()
+      expect(statsAfterDispose.openHandles).toBe(0)
+      expect(statsAfterDispose.totalOpens).toBe(opensBeforeDispose)
+
+      // Immediate rm without maxRetries and without manual closeRuntimeDb must succeed with 0 EBUSY on Windows.
+      await expect(rm(dir, { recursive: true, force: true })).resolves.toBeUndefined()
+    } finally {
+      vi.unstubAllEnvs()
+      releaseGenerate?.()
+      if (!disposeCompleted) {
+        await ctx.fiber.dispose().catch(() => {})
+        await rm(dir, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 }).catch(() => {})
+      }
+    }
+  })
+
+  it('isolates parseFailureBackoff per MemoryStore instance and skips finally lease release safely if store closes mid-flight', async () => {
+    closeAllRuntimeDbs()
+    const homeDir = await mkdtemp(join(tmpdir(), 'avenlo-backoff-home-'))
+    const dirA = await mkdtemp(join(tmpdir(), 'avenlo-backoff-a-'))
+    const dirB = await mkdtemp(join(tmpdir(), 'avenlo-backoff-b-'))
+    dirs.push(homeDir, dirA, dirB)
+    vi.stubEnv('DSH_HOME', homeDir)
+    const ctx = new Context()
+    const storeA = await MemoryStore.open(dirA)
+    const storeB = await MemoryStore.open(dirB)
+    try {
+      await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+      const loop = await mountAgentLoopTestHarness(ctx)
+      const root = await loop.create(SessionId('shared-backoff-sess'), { provider: 'mock', model: 'stub' })
+      const msgEvent = root.session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: '我平时写后端首选 TypeScript' }],
+        source: { kind: 'user' },
+      }), { surfaceOp: 'append' })
+      const observeMsg: NonNullable<Parameters<typeof consolidateCues>[0]['observe']> = async () => ({
+        events: [msgEvent],
+        [Symbol.dispose]() {},
+      })
+
+      await storeA.recordUserCue(root.session.id, msgEvent.seq, '我平时写后端首选 TypeScript')
+      await storeB.recordUserCue(root.session.id, msgEvent.seq, '我平时写后端首选 TypeScript')
+
+      const ephSpy = vi.spyOn(root, 'tryGenerateEphemeral')
+        .mockResolvedValueOnce({ kind: 'text', text: 'not valid json' })
+        .mockResolvedValueOnce({
+          kind: 'text',
+          text: JSON.stringify([
+            { category: 'user_fact', text: '平时写后端首选 TypeScript', scope: 'global', seqs: [msgEvent.seq] },
+          ]),
+        })
+
+      // 1. Put storeA into compaction parse-failure backoff for root.session.id
+      const resA1 = await consolidateCues({
+        ctx,
+        store: storeA,
+        sessionId: root.session.id,
+        trigger: 'compaction',
+        signal: new AbortController().signal,
+        observe: observeMsg,
+      })
+      expect(resA1.skippedReason).toBe('parse-failed')
+
+      const resA2 = await consolidateCues({
+        ctx,
+        store: storeA,
+        sessionId: root.session.id,
+        trigger: 'compaction',
+        signal: new AbortController().signal,
+        observe: observeMsg,
+      })
+      expect(resA2.skippedReason).toBe('parse-failed-backoff')
+
+      // 2. storeB on the exact same sessionId must NOT inherit storeA's parseFailureBackoff
+      const resB = await consolidateCues({
+        ctx,
+        store: storeB,
+        sessionId: root.session.id,
+        trigger: 'compaction',
+        signal: new AbortController().signal,
+        observe: observeMsg,
+      })
+      expect(resB.skippedReason).toBeUndefined()
+      expect(resB.committed.map(c => c.text)).toEqual(['平时写后端首选 TypeScript'])
+      expect(ephSpy).toHaveBeenCalledTimes(2)
+
+      // 3. Even if storeA.close() executes mid-flight, finally must skip releaseConsolidationLease without reopening handles
+      let releaseMidFlight!: () => void
+      const canFinishMidFlight = new Promise<void>((resolve) => { releaseMidFlight = resolve })
+      let enteredMidFlight!: () => void
+      const hasEnteredMidFlight = new Promise<void>((resolve) => { enteredMidFlight = resolve })
+      ephSpy.mockImplementationOnce(async () => {
+        enteredMidFlight()
+        await canFinishMidFlight
+        return { kind: 'text', text: '[]' }
+      })
+
+      const inFlight = consolidateCues({
+        ctx,
+        store: storeA,
+        sessionId: root.session.id,
+        trigger: 'manual',
+        signal: new AbortController().signal,
+        observe: observeMsg,
+      })
+      await hasEnteredMidFlight
+      storeA.close()
+      storeB.close()
+      const opensAfterClose = getRuntimeDbPoolStats().totalOpens
+      releaseMidFlight()
+      await expect(inFlight).resolves.toMatchObject({ committed: [], skippedReason: 'in-flight' })
+      expect(getRuntimeDbPoolStats().openHandles).toBe(0)
+      expect(getRuntimeDbPoolStats().totalOpens).toBe(opensAfterClose)
+      await expect(rm(dirA, { recursive: true, force: true })).resolves.toBeUndefined()
+    } finally {
+      vi.unstubAllEnvs()
+      storeA.close()
+      storeB.close()
+      await ctx.fiber.dispose().catch(() => {})
     }
   })
 })

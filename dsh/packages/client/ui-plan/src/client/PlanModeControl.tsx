@@ -43,7 +43,6 @@ export function PlanChip({ useProjection, locked, enterPlanMode, exitPlanMode, t
   const toggle = (): void => {
     const action: 'enter' | 'exit' = effectiveTarget ? 'exit' : 'enter'
     const run = effectiveTarget ? exitPlanMode : enterPlanMode
-    if (run === undefined) return
     setToggling(true)
     setError(null)
     void run().then((failure) => {
@@ -57,7 +56,7 @@ export function PlanChip({ useProjection, locked, enterPlanMode, exitPlanMode, t
     })
   }
 
-  const disabled = locked || toggling || (effectiveTarget ? inheritedOnly : enterPlanMode === undefined)
+  const disabled = locked || toggling || (effectiveTarget && inheritedOnly)
   const ariaLabel = effectiveTarget
     ? t(inheritedOnly ? 'chip.inherited.aria' : 'chip.on.aria')
     : t('chip.off.aria')

@@ -1,4 +1,5 @@
 /** Dock quick menu, call control bar, chat input bar, and notice handlers for the Web pet carrier. */
+import { isImeComposing } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PetDesktopEvent, PetFeedingTreat } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import type { PetActionMeta } from '@deepseek-ai/dsh-avenlo-pet/types'
 import { selectFeedingActionsForTreat } from './schedule.ts'
@@ -241,20 +242,21 @@ export function createPetPanelController(host: WebPetPanelHost): WebPetPanelCont
     host.root.dataset.dockOpen = 'true'
   }
 
-  let actionButtonRef: HTMLButtonElement | undefined
+  const actionButtonRef: { current: HTMLButtonElement | undefined } = { current: undefined }
   const actionPickerCtrl = createPetActionPicker({
     copy,
     root: host.root,
     getActions: () => host.slotState.active?.catalog.actions ?? [],
     isSleeping: () => host.slotState.sleeping,
     isVisible: () => host.slotState.visible,
-    onPlayNamed: (actionName) => host.playNamedAction(actionName),
+    onPlayNamed: actionName => host.playNamedAction(actionName),
     onPlayRandom: () => host.playRandomAction(),
     onOpenChange: (open) => {
-      if (actionButtonRef !== undefined) {
-        actionButtonRef.setAttribute('aria-expanded', String(open))
-        if (open) actionButtonRef.dataset.active = 'true'
-        else delete actionButtonRef.dataset.active
+      const actionBtn = actionButtonRef.current
+      if (actionBtn !== undefined) {
+        actionBtn.setAttribute('aria-expanded', String(open))
+        if (open) actionBtn.dataset.active = 'true'
+        else delete actionBtn.dataset.active
       }
       if (open) openDock()
       else scheduleCloseDock(350)
@@ -503,7 +505,7 @@ export function createPetPanelController(host: WebPetPanelHost): WebPetPanelCont
       requestId: randomUUID(),
     })
   }, true, 500)
-  actionButtonRef = addDockButton(copy.webQuickAction, () => {
+  const actionButton = addDockButton(copy.webQuickAction, () => {
     closeFeedTray()
     if ((host.slotState.active?.catalog.actions.length ?? 0) === 0) {
       host.playRandomAction()
@@ -511,9 +513,10 @@ export function createPetPanelController(host: WebPetPanelHost): WebPetPanelCont
     }
     actionPickerCtrl.toggle()
   })
-  actionButtonRef.dataset.petActions = ''
-  actionButtonRef.setAttribute('aria-haspopup', 'dialog')
-  actionButtonRef.setAttribute('aria-expanded', 'false')
+  actionButtonRef.current = actionButton
+  actionButton.dataset.petActions = ''
+  actionButton.setAttribute('aria-haspopup', 'dialog')
+  actionButton.setAttribute('aria-expanded', 'false')
   addDockButton(copy.webQuickHide, () => {
     closeFeedTray()
     actionPickerCtrl.close()
@@ -548,7 +551,7 @@ export function createPetPanelController(host: WebPetPanelHost): WebPetPanelCont
     composing = false
   })
   chatInput.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && (composing || event.isComposing || Reflect.get(event, 'keyCode') === 229)) {
+    if (event.key === 'Enter' && (composing || isImeComposing(event))) {
       event.preventDefault()
     }
   })
@@ -560,7 +563,7 @@ export function createPetPanelController(host: WebPetPanelHost): WebPetPanelCont
   })
 
   chatBar.addEventListener('keydown', (event) => {
-    if (composing || event.isComposing || event.key === 'Process' || Reflect.get(event, 'keyCode') === 229) return
+    if (composing || isImeComposing(event) || event.key === 'Process') return
     if (event.key === 'Escape') {
       event.preventDefault()
       event.stopPropagation()

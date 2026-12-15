@@ -289,7 +289,7 @@ export function CommandPalette({ palette, t }: CommandPaletteProps): ReactNode {
               <p className={css.emptyHint}>{t('palette.emptyHint')}</p>
             </div>
           ) : (
-            groups.map((group) => (
+            groups.map(group => (
               <section key={group.id} className={css.group} data-palette-group={group.id}>
                 <div className={css.groupHeading}>{group.heading}</div>
                 <ul className={css.groupList}>

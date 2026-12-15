@@ -196,8 +196,8 @@ describe('Avenlo Layer-1 Offline Comprehensive Eval (18 Scenarios)', () => {
       const a1Calls = agent.session.snapshotEvents().filter(e => e.type === 'tool/call').map(e => e.data.name)
       expect(a1Calls).toEqual(['read', 'edit'])
       expect(await readFile(targetA, 'utf8')).toContain('42')
-      expect(seenPrompts[0]).toContain('Never propose changes to unread files')
-      expect(seenPrompts[0]).toContain('Issue independent read-only tool calls in parallel')
+      expect(seenPrompts[0]).toContain('Inspect relevant files, callers, and targets before editing')
+      expect(seenPrompts[0]).toContain('Batch independent read-only calls in parallel')
 
       // A2: parallel read-only tool calls in a single assistant message (>=2)
       scenario = 'A2'

@@ -202,7 +202,7 @@ export function KnowledgeUpload({
   }
 
   return (
-    <section className={css.card} aria-label={t('uploadTitle')}>
+    <section className={css.uploadSection} aria-label={t('uploadTitle')}>
       <div className={css.cardHeader}>
         <h3>{t('uploadTitle')}</h3>
         <input

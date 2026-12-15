@@ -9,18 +9,44 @@
   cursor: pointer;
   user-select: none;
   color: var(--dsw-alias-label-secondary);
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: background-color 120ms ease, color 120ms ease, box-shadow 120ms ease, transform 110ms ease;
 }
 
-.projectRow:hover,
-.sessionRow:hover {
-  background: var(--dsw-specific-sidebar-nav-item-hover);
-  color: var(--dsw-alias-label-primary);
+@media (hover: hover) and (pointer: fine) {
+  .projectRow:hover,
+  .sessionRow:hover {
+    background: var(--dsw-specific-sidebar-nav-item-hover);
+    color: var(--dsw-alias-label-primary);
+  }
+}
+
+.projectRow:active,
+.sessionRow:active {
+  transform: scale(0.99);
 }
 
 .sessionRow.selected {
   background: var(--dsw-specific-sidebar-nav-item-active);
   color: var(--dsw-alias-label-primary);
+  font-weight: 500;
+}
+
+@media (forced-colors: active) {
+  .sessionRow.selected {
+    outline: 1px solid Highlight;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .projectRow,
+  .sessionRow {
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .projectRow:active,
+  .sessionRow:active {
+    transform: none;
+  }
 }
 
 .searchResultRow {
@@ -44,7 +70,7 @@
 }
 
 .searchResultRow.selected {
-  background: var(--dsw-alias-interactive-bg-hover);
+  background: var(--dsw-specific-sidebar-nav-item-active);
 }
 
 .searchResultHeading {
@@ -138,10 +164,15 @@
   white-space: nowrap;
 }
 
-.folderActive {
-  color: var(--dsw-alias-state-business-primary);
+.folder {
+  color: var(--dsw-alias-menu-icon);
 }
 
+/* A retained session can still own a folder behind a non-conversation panel. */
+:global(:root[data-avenlo-active-panel="conversation"]) .folderActive,
+.projectRow:hover .chevron {
+  color: var(--dsw-alias-state-business-primary);
+}
 
 /* Project leading slot: folder by default, expand arrow on row hover. */
 .projectRow .chevron { display: none; }

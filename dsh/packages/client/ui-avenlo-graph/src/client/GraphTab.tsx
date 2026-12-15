@@ -529,7 +529,11 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
     const node = store.getState().nodes.find(item => item.id === id)
     if (node === undefined) return
     const text = [node.data.label, node.data.description].filter(part => part !== undefined && part !== '').join('\n\n')
-    void navigator.clipboard.writeText(text)
+    const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined
+    if (typeof clipboard?.writeText !== 'function') return
+    void Promise.resolve(clipboard.writeText(text)).catch(() => {
+      // Ignore clipboard permission denials in restricted browser contexts.
+    })
   }, [store])
 
   const arrangeSelection = useCallback((mode: 'left' | 'top' | 'distribute') => {
@@ -1017,7 +1021,7 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
                     markerEnd: { type: MarkerType.ArrowClosed, width: 18, height: 18 },
                   }}
                 >
-                  <Background variant={BackgroundVariant.Dots} gap={24} size={1} />
+                  <Background variant={BackgroundVariant.Dots} gap={24} size={1.4} />
                   <MiniMap position="bottom-left" pannable zoomable style={{ width: 148, height: 100 }} />
                 </ReactFlow>
               </EdgeRoutingContext.Provider>

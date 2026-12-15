@@ -9,6 +9,7 @@ import type { KvUnitDescriptor } from '@deepseek-ai/dsh-storage'
 import { runKvBackendContract } from '../../storage/tests/contract.ts'
 import * as StorageSqlite from '../src/index.ts'
 import { Config, SqliteStorageBackend, STORAGE_SQLITE_SCHEMA_VERSION } from '../src/index.ts'
+import { SqliteKvUnit } from '../src/unit.ts'
 
 /** Mirror the loader: resolve schemastery defaults before construction. */
 function backendAt(path: string): SqliteStorageBackend {
@@ -284,6 +285,66 @@ describe('sqlite backend specifics', () => {
     await expect(damaged.loadAll()).rejects.toMatchObject({
       name: 'StorageError',
       code: 'malformed-medium',
+    })
+    await reopened.close()
+  })
+
+  it('batches putRecords and multi-operation transactions atomically with rollback on failure', async () => {
+    const path = await freshDbPath()
+    const backend = backendAt(path)
+    const opened = await backend.kv.open(DESCRIPTOR)
+    expect(opened).toBeInstanceOf(SqliteKvUnit)
+    if (!(opened instanceof SqliteKvUnit)) throw new Error('expected SqliteKvUnit')
+    const unit = opened
+
+    // Empty iterable is a valid no-op, and undeclared tables reject.
+    await unit.putRecords('records', [])
+    await expect(unit.putRecords('undeclared', [['k', 1]])).rejects.toThrow(/declared no table/)
+
+    await unit.putRecords('records', new Map([
+      ['k1', { v: 1 }],
+      ['k2', { v: 2 }],
+    ]))
+
+    // Failed putRecords rolls back the entire batch atomically.
+    const hostile = { toJSON: () => { throw new Error('boom') } }
+    await expect(unit.putRecords('records', [
+      ['k1', { v: 'partial' }],
+      ['k3', hostile],
+    ])).rejects.toThrow('boom')
+    expect((await unit.loadAll()).tables['records']).toEqual({
+      k1: { v: 1 },
+      k2: { v: 2 },
+    })
+
+    // transaction() combines puts, deletes, globals, and nested savepoints atomically.
+    const txResult = await unit.transaction((tx) => {
+      tx.putRecord('records', 'k3', { v: 3 })
+      tx.deleteRecord('records', 'k2')
+      tx.setGlobal({ generation: 42 })
+      return 'committed'
+    })
+    expect(txResult).toBe('committed')
+
+    // Async callback in transaction() is rejected and rolled back.
+    await expect(unit.transaction(async (tx) => {
+      tx.putRecord('records', 'k4', { v: 4 })
+    })).rejects.toThrow(/must be synchronous/)
+
+    // Throwing inside transaction() rolls back all mutations in the batch.
+    await expect(unit.transaction((tx) => {
+      tx.putRecord('records', 'k1', { v: 999 })
+      tx.setGlobal({ generation: 999 })
+      throw new Error('abort batch')
+    })).rejects.toThrow('abort batch')
+
+    await backend.close()
+
+    const reopened = backendAt(path)
+    const unit2 = await reopened.kv.open(DESCRIPTOR)
+    expect(await unit2.loadAll()).toEqual({
+      tables: { records: { k1: { v: 1 }, k3: { v: 3 } } },
+      global: { generation: 42 },
     })
     await reopened.close()
   })

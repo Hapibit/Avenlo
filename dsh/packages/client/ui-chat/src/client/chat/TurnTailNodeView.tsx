@@ -37,10 +37,8 @@ export const TurnTailNodeView = memo(function TurnTailNodeView({
   const detailed = usePerformanceUsage(mode => mode) === 'detailed'
   const forkAllowed = useAccess('session/fork')
   const promptAllowed = useAccess('session/prompt')
-  const running = useSession !== undefined ? useSession(snapshot => snapshot.running) : false
-  const archived = useWorkspaces !== undefined && sessionId !== undefined
-    ? useWorkspaces(snapshot => snapshot.archivedSessionIds.includes(sessionId))
-    : false
+  const running = useSession(snapshot => snapshot.running)
+  const archived = useWorkspaces(snapshot => snapshot.archivedSessionIds.includes(sessionId))
   const data = node.data
   const hasLaterChatNode = useChat(snapshot =>
     (lastContent(snapshot, data.turn, true)?.anchorSeq ?? -1) > (data.closing?.finalNode.seq ?? data.seq))

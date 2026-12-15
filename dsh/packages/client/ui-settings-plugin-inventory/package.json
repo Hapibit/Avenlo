@@ -1,6 +1,6 @@
 {
   "name": "@deepseek-ai/dsh-client-ui-settings-plugin-inventory",
-  "description": "Read-only Cordis Loader inventory tab in Web Plugins settings",
+  "description": "Read-only Cordis Loader inventory on the Built-in tab of the Plugins page",
   "version": "0.2.1-rc.5",
   "publishConfig": {
     "access": "public"

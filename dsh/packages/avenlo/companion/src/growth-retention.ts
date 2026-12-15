@@ -1,3 +1,12 @@
+const CREDENTIAL_TOKEN_RE = new RegExp([
+  String.raw`\b(?:gh[pousr]_[a-z0-9_]{20,}|github_pat_[a-z0-9_]{20,}|glpat-[a-z0-9_-]{16,}`,
+  String.raw`xox[baprs]-[a-z0-9-]{10,}|AIza[0-9a-z_-]{20,}|(?:sk|AKIA)[-_]?[a-z0-9_-]{12,})\b`,
+  String.raw`eyJ[a-z0-9_-]{8,}\.eyJ[a-z0-9_-]{8,}(?:\.[a-z0-9_-]+)?`,
+  String.raw`-----BEGIN [A-Z ]*PRIVATE KEY-----`,
+].join('|'), 'iu')
+const CREDENTIAL_SECRET_RE = /(?:api[ _-]?key|密钥|密码|口令|password|passphrase|token)\s*(?:是|为|[:=：])\s*\S+/iu
+const CREDENTIAL_IDENTIFIER_RE = /(?:身份证|证件号|银行卡|银行账号)[^\n]{0,10}\d{6,}|\b\d{17}[\dx]\b|\b\d{16,19}\b/iu
+
 /**
  * 拒绝与凭据、证件或银行卡号匹配的文本，错误不会包含输入原文。
  * @param texts - 同一产物的所有文本字段；合并检查跨字段内容。
@@ -5,15 +14,7 @@
  */
 export function checkNoCredentialRetention(texts: readonly string[]): void {
   const combined = texts.join('\n')
-  const token = new RegExp([
-    String.raw`\b(?:gh[pousr]_[a-z0-9_]{20,}|github_pat_[a-z0-9_]{20,}|glpat-[a-z0-9_-]{16,}`,
-    String.raw`xox[baprs]-[a-z0-9-]{10,}|AIza[0-9a-z_-]{20,}|(?:sk|AKIA)[-_]?[a-z0-9_-]{12,})\b`,
-    String.raw`eyJ[a-z0-9_-]{8,}\.eyJ[a-z0-9_-]{8,}(?:\.[a-z0-9_-]+)?`,
-    String.raw`-----BEGIN [A-Z ]*PRIVATE KEY-----`,
-  ].join('|'), 'iu')
-  const credential = /(?:api[ _-]?key|密钥|密码|口令|password|passphrase|token)\s*(?:是|为|[:=：])\s*\S+/iu
-  const identifier = /(?:身份证|证件号|银行卡|银行账号)[^\n]{0,10}\d{6,}|\b\d{17}[\dx]\b|\b\d{16,19}\b/iu
-  if (token.test(combined) || credential.test(combined) || identifier.test(combined)) {
+  if (CREDENTIAL_TOKEN_RE.test(combined) || CREDENTIAL_SECRET_RE.test(combined) || CREDENTIAL_IDENTIFIER_RE.test(combined)) {
     throw new Error('companion: 凭据、证件或银行卡资料不能作为角色内容保留。')
   }
 }

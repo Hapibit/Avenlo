@@ -6,6 +6,7 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import { structuredPatch } from 'diff'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { DiffCallView, DiffResultView, ToolResult } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-fs'
@@ -56,16 +57,48 @@ export function parseEditArgs(args: { file_path: string; old_string: string; new
   }
 }
 
+const MAX_RECEIPT_RANGES = 5
+
+/**
+ * Format one zero-context patch hunk into a 1-based line-range receipt in `after`.
+ * Pure deletions (`newLines === 0`) report `at line ${newStart}` because `structuredPatch`
+ * keeps `newStart` as the 1-based position in `after` where the deleted lines stood.
+ */
+function formatHunkRange(hunk: { newStart: number; newLines: number }): string {
+  if (hunk.newLines === 0) return `at line ${hunk.newStart}`
+  if (hunk.newLines === 1) return `line ${hunk.newStart}`
+  return `lines ${hunk.newStart}–${hunk.newStart + hunk.newLines - 1}`
+}
+
+/**
+ * Summarize the 1-based modified line range(s) in `after` for an edit receipt.
+ * Returns `undefined` when `before` and `after` are identical (e.g. a normalized no-op),
+ * and caps display at the first 5 hunks with a `+N more` suffix.
+ * @param before - LF-normalized file content before the edit.
+ * @param after - LF-normalized file content after the edit.
+ * @returns concise line-range summary, or `undefined` when no lines changed.
+ */
+export function summarizeEditedLineRanges(before: string, after: string): string | undefined {
+  const patch = structuredPatch('', '', before, after, undefined, undefined, { context: 0 })
+  if (patch.hunks.length === 0) return undefined
+  const ranges = patch.hunks.map(formatHunkRange)
+  if (ranges.length <= MAX_RECEIPT_RANGES) return ranges.join(', ')
+  const omitted = ranges.length - MAX_RECEIPT_RANGES
+  return `${ranges.slice(0, MAX_RECEIPT_RANGES).join(', ')}, +${omitted} more`
+}
+
 /**
  * Format an edit success (single-match or replace-all) as a Claude-style model-facing message.
  * @param displayPath - the backend-resolved path shown to the model.
  * @param replaceAll - selects the all-occurrences wording over the single-replacement one.
+ * @param lineRangeSummary - optional 1-based modified line-range summary appended in parentheses.
  * @returns the confirmation sentence the model sees as the tool result.
  */
-export function formatEditOutput(displayPath: string, replaceAll: boolean): string {
+export function formatEditOutput(displayPath: string, replaceAll: boolean, lineRangeSummary?: string): string {
+  const rangeSuffix = lineRangeSummary !== undefined && lineRangeSummary.length > 0 ? ` (${lineRangeSummary})` : ''
   return replaceAll
-    ? `The file ${displayPath} has been updated. All occurrences were successfully replaced.`
-    : `The file ${displayPath} has been updated successfully.`
+    ? `The file ${displayPath} has been updated. All occurrences were successfully replaced${rangeSuffix}.`
+    : `The file ${displayPath} has been updated successfully${rangeSuffix}.`
 }
 
 /**
@@ -91,7 +124,11 @@ export function applyEditTool(ctx: Context, sandbox: FsSandboxController): void 
         description: 'Path to edit, resolved by the filesystem backend. '
           + 'Provide `file_path` before `old_string` and `new_string` in the arguments.',
       },
-      old_string: { type: 'string', required: true, description: 'Literal text to replace.' },
+      old_string: {
+        type: 'string',
+        required: true,
+        description: 'Literal text to replace. On FS_EDIT_NOT_FOUND, use the returned CRLF, whitespace, and nearest-line diagnostics to adjust old_string directly instead of re-reading.',
+      },
       new_string: { type: 'string', required: true, description: 'Literal replacement text. Use an empty string to delete the match.' },
       replace_all: { type: 'boolean', description: 'Replace all matches. Defaults to false; when false, old_string must appear exactly once.' },
       ...sandbox.escalationModes.length > 0 ? sandbox.schemaFields() : {},
@@ -108,7 +145,7 @@ export function applyEditTool(ctx: Context, sandbox: FsSandboxController): void 
       },
       render: (args, value) => [{
         type: 'text',
-        text: formatEditOutput(value.path, args.replace_all ?? false),
+        text: formatEditOutput(value.path, args.replace_all ?? false, summarizeEditedLineRanges(value.before, value.after)),
       }],
       presentationMeta: (_args, value) => ({
         path: value.path,

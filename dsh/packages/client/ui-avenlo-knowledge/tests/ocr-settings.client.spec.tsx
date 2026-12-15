@@ -352,10 +352,30 @@ describe('<KnowledgeOcrSettings />', () => {
       const disclosure = container.querySelector('details')
       assert(disclosure)
       expect(disclosure.open).toBe(false)
-      expect(disclosure.querySelector('#knowledge-ocr-runtime-directory')).not.toBeNull()
-      await act(async () => { disclosure.open = true })
+      const runtimeInputBefore = disclosure.querySelector<HTMLInputElement>('#knowledge-ocr-runtime-directory')
+      assert(runtimeInputBefore)
+      await act(async () => {
+        disclosure.open = true
+        disclosure.dispatchEvent(new Event('toggle'))
+      })
       expect(disclosure.open).toBe(true)
       expect(disclosure.querySelector('#knowledge-ocr-model-directory')).not.toBeNull()
+
+      // Typing the first character must not unmount/remount the input out of <details>.
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(runtimeInputBefore, 'D')
+        runtimeInputBefore.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+      expect(container.querySelector('#knowledge-ocr-runtime-directory')).toBe(runtimeInputBefore)
+      expect(container.querySelector('details')?.open).toBe(true)
+
+      // Backspacing to empty keeps the disclosure open while user is still editing.
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(runtimeInputBefore, '')
+        runtimeInputBefore.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+      expect(container.querySelector('#knowledge-ocr-runtime-directory')).toBe(runtimeInputBefore)
+      expect(container.querySelector('details')?.open).toBe(true)
 
       const inspectButton = [...container.querySelectorAll('button')].find(btn => btn.textContent === zh.ocrDiagnoseButton)
       assert(inspectButton)

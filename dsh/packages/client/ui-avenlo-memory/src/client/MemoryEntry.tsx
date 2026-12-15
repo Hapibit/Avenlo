@@ -5,9 +5,13 @@ import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type React from 'react'
 import { useDeferredValue, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
-import { Button, IconChevronDownOutlineRegular, IconRefreshOutlineRegular, Menu, Modal, Tag, useAnchoredPosition, useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives'
+import {
+  Button, IconChevronDownOutlineRegular, IconRefreshOutlineRegular, IconSearchOutlineRegular, Input,
+  isDarwinDesktop, isImeComposing, StateDot,
+  Menu, Modal, Tag, useAnchoredPosition, useDismissOnOutsidePointer,
+} from '@deepseek-ai/dsh-client-ui-primitives'
 import type { MemoryDraft, MemoryHealthReport, MemoryId, MemoryRecord } from '@deepseek-ai/dsh-avenlo-memory/types'
-import type { CompanionStyle, GrowthId } from '@deepseek-ai/dsh-avenlo-companion/types'
+import type { GrowthId } from '@deepseek-ai/dsh-avenlo-companion/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {
   CompanionAttentionEscalation,
@@ -27,10 +31,11 @@ import { memoryAddress, ownerMemoryAddress } from './resource.ts'
 import { NS, type MemoryKey } from './locales.ts'
 import { MemoryRecordRow, formatMemoryTime } from './MemoryRecordRow.tsx'
 import { defaultScopeKind, needsSensitiveConfirmation } from '@deepseek-ai/dsh-avenlo-memory/confirmation-policy'
+import { isCompanionStyle, isPlainRecord } from './companion-card.ts'
 import { CompanionSettings, personaBaseOf, samePersonaIdentity, samePersonaStyle } from './CompanionSettings.tsx'
 import { CompanionLifeHero } from './CompanionLifeHero.tsx'
 import { CompanionPromises } from './CompanionPromises.tsx'
-import { formatFriendlyMemoryError, isImeComposing, downloadTextFile, readUploadedTextFile } from './ui-helpers.ts'
+import { formatFriendlyMemoryError, downloadTextFile, readUploadedTextFile } from './ui-helpers.ts'
 import {
   MAX_MEMORY_BACKUP_BYTES,
   buildMemoryBackupFilename,
@@ -45,11 +50,13 @@ import {
 } from './memory-export.ts'
 import { PersonalTodos } from './PersonalTodos.tsx'
 import { CompanionLifestyle } from './CompanionLifestyle.tsx'
+import { ActionMenu } from './ActionMenu.tsx'
 import { HomeTabs } from './HomeCard.tsx'
 import { AnimatedDisclosure } from './AnimatedDisclosure.tsx'
 import { MemoryHealthPanel } from './MemoryHealthPanel.tsx'
 import { StudyReviewModal } from './StudyReviewModal.tsx'
-import { CompanionCapsuleTrigger, type CompanionCapsuleRuntime } from './CompanionCapsule.tsx'
+import { CompanionCapsuleTrigger, SessionMemoryLensBar, type CompanionCapsuleRuntime } from './CompanionCapsule.tsx'
+import { LiquidGlassSurface } from './LiquidGlassSurface.tsx'
 import css from './MemoryEntry.module.css'
 import management from './MemoryManagement.module.css'
 
@@ -62,38 +69,26 @@ interface StoredCompanionDrafts {
   trait: string
   traitEdit: CompanionEditDrafts['traitEdit']
 }
-function isRecord(value: unknown): value is Record<string, unknown> { return typeof value === 'object' && value !== null && !Array.isArray(value) }
-function isCompanionStyle(value: unknown): value is CompanionStyle {
-  if (!isRecord(value)) return false
-  const words = value.swearWords
-  return (value.length === 'short' || value.length === 'normal' || value.length === 'long')
-    && typeof value.sass === 'number' && typeof value.cute === 'number' && typeof value.action === 'number'
-    && (value.playfulness === undefined || typeof value.playfulness === 'number')
-    && (value.proactivity === undefined || typeof value.proactivity === 'number')
-    && (value.swearLevel === 'off' || value.swearLevel === 'light' || value.swearLevel === 'mid' || value.swearLevel === 'custom')
-    && Array.isArray(words) && words.every((word: unknown) => typeof word === 'string')
-    && typeof value.filler === 'boolean' && typeof value.selfMock === 'boolean' && typeof value.custom === 'string'
-}
 function isPersonaBase(value: unknown): value is CompanionPersonaBase {
-  return isRecord(value) && typeof value.name === 'string' && typeof value.description === 'string' && isCompanionStyle(value.style)
+  return isPlainRecord(value) && typeof value.name === 'string' && typeof value.description === 'string' && isCompanionStyle(value.style)
 }
 function storedIdentity(value: unknown): CompanionIdentityDraft | null {
-  if (!isRecord(value) || !isPersonaBase(value.expected) || !isRecord(value.value)) return null
+  if (!isPlainRecord(value) || !isPersonaBase(value.expected) || !isPlainRecord(value.value)) return null
   const draft = value.value
   if (typeof draft.name !== 'string' || typeof draft.description !== 'string') return null
   return { expected: value.expected, value: { name: draft.name, description: draft.description } }
 }
 function storedStyle(value: unknown): CompanionStyleDraft | null {
-  if (!isRecord(value) || !isPersonaBase(value.expected) || !isCompanionStyle(value.value) || typeof value.words !== 'string') return null
+  if (!isPlainRecord(value) || !isPersonaBase(value.expected) || !isCompanionStyle(value.value) || typeof value.words !== 'string') return null
   return { expected: value.expected, value: value.value, words: value.words }
 }
 function storedTraitEdit(value: unknown): CompanionEditDrafts['traitEdit'] | undefined {
   if (value === null) return null
-  if (!isRecord(value) || typeof value.id !== 'string' || typeof value.text !== 'string') return undefined
+  if (!isPlainRecord(value) || typeof value.id !== 'string' || typeof value.text !== 'string') return undefined
   return { id: value.id as GrowthId, text: value.text }
 }
 function storedDrafts(value: unknown): StoredCompanionDrafts | null {
-  if (!isRecord(value) || value.version !== 1) return null
+  if (!isPlainRecord(value) || value.version !== 1) return null
   const identity = value.identity === null ? null : storedIdentity(value.identity)
   const style = value.style === null ? null : storedStyle(value.style)
   const traitEdit = storedTraitEdit(value.traitEdit)
@@ -258,6 +253,20 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   const [confirmingRollback, setConfirmingRollback] = useState<{ id: string; key: string } | null>(null)
   const [confirmingObsolete, setConfirmingObsolete] = useState<{ id: MemoryId; key: string } | null>(null)
   const [requestedTab, setTab] = useState<'current' | 'history' | 'companion' | 'lifestyle' | 'todo'>(page ? 'companion' : 'current')
+  const [tabNavDir, setTabNavDir] = useState<'none' | 'forward' | 'backward'>('none')
+  const tabOrder = ['current', 'history', 'companion', 'lifestyle', 'todo'] as const
+  const prevTabIndexRef = useRef<number>(tabOrder.indexOf(page ? 'companion' : 'current'))
+  const selectTab = (next: 'current' | 'history' | 'companion' | 'lifestyle' | 'todo'): void => {
+    const nextIdx = tabOrder.indexOf(next)
+    const prevIdx = prevTabIndexRef.current
+    if (nextIdx >= 0 && nextIdx !== prevIdx) {
+      setTabNavDir(nextIdx > prevIdx ? 'forward' : 'backward')
+      prevTabIndexRef.current = nextIdx
+    } else {
+      setTabNavDir('none')
+    }
+    setTab(next)
+  }
   const [lifestyleRequest, setLifestyleRequest] = useState<CompanionLifestyleTabRequest | undefined>(undefined)
   const tabId = useId()
   const [newText, setNewText] = useState('')
@@ -538,7 +547,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   const [externalPosition, setExternalPosition] = useState<CSSProperties | null>(null)
   const [memoryOnlyPopover, setMemoryOnlyPopover] = useState(false)
   const lastDismissedAt = useRef(0)
-  const position = useAnchoredPosition({ open: open && !page, anchorRef: triggerRef, panelRef, side: 'bottom', gap: 5, margin: 16 })
+  const position = useAnchoredPosition({ open: open && !page, anchorRef: triggerRef, panelRef, side: 'bottom', gap: 8, margin: 16 })
   useDismissOnOutsidePointer(rootRef, open && !page && importPreview === null && !studyReviewOpen, (next) => {
     if (!next) {
       lastDismissedAt.current = Date.now()
@@ -566,17 +575,21 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
       if (detail?.open === undefined && Date.now() - lastDismissedAt.current < 180) return
       const vw = window.innerWidth
       const vh = window.innerHeight
-      const width = Math.min(400, Math.max(240, vw - 32))
+      const width = Math.min(372, Math.max(260, vw - 32))
       const rect = detail?.anchorRect
       const left = rect !== undefined && typeof rect.left === 'number'
         ? (rect.left - width - 12 >= 16 ? rect.left - width - 12 : Math.min(Math.max(16, rect.left - width + 32), vw - width - 16))
         : Math.max(16, vw - width - 312)
-      const preferredTop = rect !== undefined && typeof rect.top === 'number' ? Math.max(88, rect.top - 140) : 88
-      const top = Math.max(56, Math.min(preferredTop, Math.max(56, vh - 560)))
-      const maxHeight = Math.min(600, Math.max(260, vh - top - 20))
+      // Reserve bottom clearance (~24% viewport, 176..220px) so the fixed glass card stays cleanly above the composer.
+      const composerClearance = Math.min(220, Math.max(176, Math.round(vh * 0.24)))
+      const maxCardHeight = Math.min(520, Math.max(260, vh - 60 - composerClearance))
+      const preferredTop = rect !== undefined && typeof rect.top === 'number' ? Math.max(60, rect.top - 104) : 60
+      const top = Math.max(60, Math.min(preferredTop, Math.max(60, vh - composerClearance - maxCardHeight)))
+      const maxHeight = Math.min(maxCardHeight, Math.max(260, vh - top - composerClearance))
       const wantAdd = detail?.mode === 'add'
       setExternalPosition({ left, top, maxHeight })
       setMemoryOnlyPopover(true)
+      setMobileFiltersOpen(false)
       setTab('current')
       if (wantAdd) {
         setManualOpen(true)
@@ -589,6 +602,12 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
     window.addEventListener('avenlo:open-memory-entry', onOpenMemory)
     return () => { window.removeEventListener('avenlo:open-memory-entry', onOpenMemory) }
   }, [owner, page, reviewSessionId])
+  useEffect(() => {
+    if (page) return
+    setRequestedOpen(false)
+    setExternalPosition(null)
+    setMemoryOnlyPopover(false)
+  }, [page, reviewSessionId])
   useEffect(() => {
     if (open && !page) panelRef.current?.focus()
   }, [open, page])
@@ -868,22 +887,28 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   }
   const hidden: CSSProperties = { visibility: 'hidden', left: 0, top: 0 }
   const heading = page && (hasCompanion || data === undefined) ? t('companionNavigation') : t('title')
-  const recallBadge: { readonly label: string; readonly tone?: 'info' } | null =
+  const recallBadge: { readonly label: string; readonly warning?: boolean } | null =
     data === undefined || (page && tab !== 'current' && tab !== 'history')
       ? null
       : data.embeddingMode === 'bailian'
         ? data.bailianAuthorized === false
-          ? { label: t('memoryBadgeBailianNoScope') }
-          : { label: t('memoryBadgeBailian'), tone: 'info' }
+          ? { label: t('memoryBadgeBailianNoScope'), warning: true }
+          : { label: t('memoryBadgeBailian') }
         : data.embeddingMode === 'remote'
           ? data.remoteAuthorized === false
-            ? { label: t('memoryBadgeRemoteNoScope') }
-            : { label: t('memoryBadgeRemote'), tone: 'info' }
+            ? { label: t('memoryBadgeRemoteNoScope'), warning: true }
+            : { label: t('memoryBadgeRemote') }
           : data.embeddingMode === 'local' || data.recallMode === 'hybrid-configured'
-            ? { label: t('memoryBadgeLocal'), tone: 'info' }
+            ? { label: t('memoryBadgeLocal') }
             : data.embeddingMode === 'lexical' || data.recallMode === 'keyword'
               ? { label: t('memoryBadgeLexical') }
               : null
+  const recallStatus = recallBadge !== null && (
+    <span className={css.recallStatus}>
+      <StateDot state={recallBadge.warning ? 'warning' : 'done'} size={7} />
+      {recallBadge.label}
+    </span>
+  )
   const pageSubtitle = tab === 'todo'
     ? t('heroTodoDescription')
     : tab === 'companion' || tab === 'lifestyle' || data === undefined
@@ -937,9 +962,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
               <div className={css.homeTitleRow}>
                 <h1>{heading}</h1>
                 {!owner && <Tag tone="info">{t('global')}</Tag>}
-                {recallBadge !== null && (
-                  <Tag {...(recallBadge.tone === undefined ? {} : { tone: recallBadge.tone })}>{recallBadge.label}</Tag>
-                )}
+                {recallStatus}
               </div>
               <div className={css.homeHeaderActions}>
                 <Button size="sm" variant="outline" className={css.refreshButton} data-spinning={refreshSpin || resource.status !== 'live' ? 'true' : undefined} onClick={triggerRefresh}>
@@ -953,31 +976,58 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
         </header>
         <div className={css.homeNavBar}>
           <div className={css.homeNavInner}>
-            <HomeTabs className={css.studioTabs} label={t('title')} value={tab} onChange={(value) => { setTab(value); setFeedback(null); setImportReceipt(null); setActionFailed(null); setSourceMenuOpen(false) }} items={[
-              { value: 'current', label: t('currentTab'), id: `${tabId}-current`, panelId: `${tabId}-current-panel` },
-              { value: 'history', label: t('historyTab'), id: `${tabId}-history`, panelId: `${tabId}-history-panel` },
-              ...hasCompanion ? [{ value: 'companion' as const, label: t('companionTab'), id: `${tabId}-companion`, panelId: `${tabId}-companion-panel` }] : [],
-              ...owner && hasCompanion ? [{ value: 'lifestyle' as const, label: t('lifeLifestyleTab'), id: `${tabId}-lifestyle`, panelId: `${tabId}-lifestyle-panel` }] : [],
-              ...owner ? [{ value: 'todo' as const, label: t('todoTab'), id: `${tabId}-todo`, panelId: `${tabId}-todo-panel` }] : [],
-            ]} />
+            <HomeTabs
+              className={css.studioTabs}
+              label={t('title')}
+              value={tab}
+              onChange={(value) => {
+                selectTab(value); setFeedback(null); setImportReceipt(null); setActionFailed(null); setSourceMenuOpen(false)
+              }}
+              items={[
+                { value: 'current', label: t('currentTab'), id: `${tabId}-current`, panelId: `${tabId}-current-panel` },
+                { value: 'history', label: t('historyTab'), id: `${tabId}-history`, panelId: `${tabId}-history-panel` },
+                ...hasCompanion
+                  ? [{ value: 'companion' as const, label: t('companionTab'), id: `${tabId}-companion`, panelId: `${tabId}-companion-panel` }]
+                  : [],
+                ...owner && hasCompanion
+                  ? [{
+                    value: 'lifestyle' as const,
+                    label: t('lifeLifestyleTab'),
+                    id: `${tabId}-lifestyle`,
+                    panelId: `${tabId}-lifestyle-panel`,
+                  }]
+                  : [],
+                ...owner ? [{ value: 'todo' as const, label: t('todoTab'), id: `${tabId}-todo`, panelId: `${tabId}-todo-panel` }] : [],
+              ]}
+            />
           </div>
         </div>
       </> : <header className={css.header}>
         <div className={css.headerTop}>
           <div className={css.headerTitleGroup}>
             <strong>{t('title')}</strong>
-            {recallBadge !== null && <Tag {...(recallBadge.tone === undefined ? {} : { tone: recallBadge.tone })}>{recallBadge.label}</Tag>}
+            {recallStatus}
           </div>
           <div className={css.homeHeaderActions}>
-            <Button size="sm" variant="outline" onClick={() => { setRevision(value => value + 1) }}>{t('refresh')}</Button>
-            <Button size="sm" variant="outline" onClick={() => { setRequestedOpen(false); setMemoryOnlyPopover(false); triggerRef.current?.focus() }}>{t('close')}</Button>
+            <Button size="sm" variant="ghost" onClick={() => { setRevision(value => value + 1) }}>{t('refresh')}</Button>
+            <Button size="sm" variant="ghost" onClick={() => { setRequestedOpen(false); setMemoryOnlyPopover(false); triggerRef.current?.focus() }}>{t('close')}</Button>
           </div>
         </div>
-        <HomeTabs className={css.compactTabs} label={t('title')} value={tab} onChange={(value) => { setTab(value); setFeedback(null); setImportReceipt(null); setActionFailed(null); setSourceMenuOpen(false) }} items={[
-          { value: 'current', label: t('currentTab'), id: `${tabId}-current`, panelId: `${tabId}-current-panel` },
-          { value: 'history', label: t('historyTab'), id: `${tabId}-history`, panelId: `${tabId}-history-panel` },
-          ...!memoryOnlyPopover && hasCompanion ? [{ value: 'companion' as const, label: t('companionTab'), id: `${tabId}-companion`, panelId: `${tabId}-companion-panel` }] : [],
-        ]} />
+        <HomeTabs
+          className={css.compactTabs}
+          label={t('title')}
+          value={tab}
+          onChange={(value) => {
+            selectTab(value); setFeedback(null); setImportReceipt(null); setActionFailed(null); setSourceMenuOpen(false)
+          }}
+          items={[
+            { value: 'current', label: t('currentTab'), id: `${tabId}-current`, panelId: `${tabId}-current-panel` },
+            { value: 'history', label: t('historyTab'), id: `${tabId}-history`, panelId: `${tabId}-history-panel` },
+            ...!memoryOnlyPopover && hasCompanion
+              ? [{ value: 'companion' as const, label: t('companionTab'), id: `${tabId}-companion`, panelId: `${tabId}-companion-panel` }]
+              : [],
+          ]}
+        />
       </header>}
       <div className={page ? css.homeContent : undefined}>
         {page && escalationStrip}
@@ -987,7 +1037,93 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
             <button type="button" className={css.inlineActionButton} onClick={() => { setActionFailed(null) }}>{t('close')}</button>
           </div>
         )}
-        {tab === 'current' && data !== undefined && inspectHealth !== undefined && (
+        {!page && !owner && memoryOnlyPopover && tab === 'current'
+          && reviewSessionId !== undefined && capsuleRuntime?.setSessionLens !== undefined && (
+          <SessionMemoryLensBar
+            t={t}
+            sessionId={reviewSessionId}
+            runtime={capsuleRuntime}
+            onDataMutated={() => { setRevision(value => value + 1) }}
+          />
+        )}
+        {tab === 'current' && <div className={`${css.memoryTools} ${page ? css.toolsSurface : ''}`}>
+          <div className={css.homeSearch}>
+            <div className={css.searchField}>
+              <Input
+                ref={searchInputRef}
+                className={css.searchInput ?? ''}
+                icon={<IconSearchOutlineRegular size={16} />}
+                type="search"
+                aria-keyshortcuts={page ? 'Control+k Meta+k' : undefined}
+                aria-label={t('searchMemory')}
+                placeholder={t('searchMemory')}
+                maxLength={256}
+                value={searchText}
+                onChange={(event) => {
+                  setSearchText(event.currentTarget.value); resetListPages()
+                }}
+              />
+              {page && searchText.length === 0 && (
+                <kbd className={css.searchShortcut} aria-hidden="true">
+                  {t(isDarwinDesktop() ? 'searchShortcutHint' : 'searchShortcutCtrl')}
+                </kbd>
+              )}
+            </div>
+            {owner && <div className={css.sourceField}>
+              <Menu open={sourceMenuOpen} onClose={() => { setSourceMenuOpen(false) }} selectedId={sourceFilter} portal minWidthFromAnchor
+                className={css.sourceMenu} items={[
+                  { id: 'all', label: t('sourceAll') }, { id: 'conversation', label: t('sourceConversation') }, { id: 'manual', label: t('sourceManual') },
+                ]} onSelect={(id) => {
+                  if (id === 'all' || id === 'conversation' || id === 'manual') { setSourceFilter(id); resetListPages() }
+                  setSourceMenuOpen(false)
+                }} anchor={<button className={css.sourceTrigger} type="button" aria-label={t('memorySource')}
+                  aria-describedby={`${tabId}-source-value`} aria-haspopup="menu" aria-expanded={sourceMenuOpen} onClick={() => { setSourceMenuOpen(value => !value) }}>
+                  <span id={`${tabId}-source-value`}>{t(sourceFilter === 'all' ? 'sourceAll' : sourceFilter === 'conversation' ? 'sourceConversation' : 'sourceManual')}</span>
+                  <IconChevronDownOutlineRegular size={14} />
+                </button>} />
+            </div>}
+            <button
+              type="button"
+              className={css.mobileFilterToggle}
+              aria-expanded={mobileFiltersOpen}
+              onClick={() => { setMobileFiltersOpen(value => !value) }}
+            >
+              <span>{t('mobileFiltersLabel')}</span>
+              {(domainFilter !== 'all' || categoryFilter !== 'all' || scopeFilter !== 'all') && (
+                <span className={css.mobileFilterDot} aria-hidden="true" />
+              )}
+            </button>
+            <div className={css.filterMetaInline}>
+              {data !== undefined && <span>{t('resultCount', { count: data.approvedTotal })}</span>}
+              {historyFiltered && data !== undefined && data.approved.length > 0
+              && <button type="button" className={css.filterClear} onClick={clearFilters}>{t('clearFilters')}</button>}
+            </div>
+          </div>
+          <div
+            className={css.filterRibbonCollapse}
+            data-mobile-open={mobileFiltersOpen ? 'true' : 'false'}
+            data-popover-open={page || mobileFiltersOpen ? 'true' : 'false'}
+          >
+            <div className={css.filterRibbonInner}>
+              <div className={css.filterRibbon}>
+                <fieldset className={css.segmentedGroup} aria-label={t('filterDomain')}>
+                  {DOMAIN_FILTERS.map(domain => <button key={domain} type="button" className={css.filterChip} aria-pressed={domainFilter === domain}
+                    onClick={() => { setDomainFilter(domain); resetListPages() }}>{t(DOMAIN_FILTER_LABELS[domain])}</button>)}
+                </fieldset>
+                <fieldset className={css.segmentedGroup} aria-label={t('memoryCategory')}>
+                  {CATEGORY_FILTERS.map(category => <button key={category} type="button" className={css.filterChip} aria-pressed={categoryFilter === category}
+                    onClick={() => { setCategoryFilter(category); resetListPages() }}>{category === 'all' ? t('filterCategoryAll') : t(category)}</button>)}
+                </fieldset>
+                <fieldset className={css.segmentedGroup} aria-label={t('memoryFilter')}>
+                  {SCOPE_FILTERS.map(scope => <button key={scope} type="button" className={css.filterChip} aria-pressed={scopeFilter === scope}
+                    onClick={() => { setScopeFilter(scope); resetListPages() }}>{t(SCOPE_FILTER_LABELS[scope])}</button>)}
+                </fieldset>
+              </div>
+            </div>
+          </div>
+        </div>}
+
+        {page && tab === 'current' && data !== undefined && inspectHealth !== undefined && (
           <MemoryHealthPanel
             t={t}
             report={healthReport}
@@ -1013,7 +1149,6 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
               setSearchText(query)
               resetListPages()
             }}
-            {...(!page ? { compact: true } : {})}
           />
         )}
         {tab === 'current' && dueStudyReviews.length > 0 && recordStudyReview !== undefined && (
@@ -1084,68 +1219,6 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
             </div>
           </section>
         )}
-        {tab === 'current' && <div className={`${css.memoryTools} ${page ? css.toolsSurface : ''}`}>
-          <div className={css.homeSearch}>
-            <label className={css.searchField}>
-              <input
-                ref={searchInputRef}
-                className={css.textInput}
-                type="search"
-                aria-label={t('searchMemory')}
-                placeholder={t('searchMemory')}
-                maxLength={256}
-                value={searchText}
-                onChange={(event) => {
-                  setSearchText(event.currentTarget.value); resetListPages()
-                }}
-              />
-            </label>
-            {owner && <div className={css.sourceField}>
-              <Menu open={sourceMenuOpen} onClose={() => { setSourceMenuOpen(false) }} selectedId={sourceFilter} portal minWidthFromAnchor
-                className={css.sourceMenu} items={[
-                  { id: 'all', label: t('sourceAll') }, { id: 'conversation', label: t('sourceConversation') }, { id: 'manual', label: t('sourceManual') },
-                ]} onSelect={(id) => {
-                  if (id === 'all' || id === 'conversation' || id === 'manual') { setSourceFilter(id); resetListPages() }
-                  setSourceMenuOpen(false)
-                }} anchor={<button className={css.sourceTrigger} type="button" aria-label={t('memorySource')}
-                  aria-describedby={`${tabId}-source-value`} aria-haspopup="menu" aria-expanded={sourceMenuOpen} onClick={() => { setSourceMenuOpen(value => !value) }}>
-                  <span id={`${tabId}-source-value`}>{t(sourceFilter === 'all' ? 'sourceAll' : sourceFilter === 'conversation' ? 'sourceConversation' : 'sourceManual')}</span>
-                  <IconChevronDownOutlineRegular size={14} />
-                </button>} />
-            </div>}
-            <button
-              type="button"
-              className={css.mobileFilterToggle}
-              aria-expanded={mobileFiltersOpen}
-              onClick={() => { setMobileFiltersOpen(value => !value) }}
-            >
-              <span>{t('mobileFiltersLabel')}</span>
-              {(domainFilter !== 'all' || categoryFilter !== 'all' || scopeFilter !== 'all') && (
-                <span className={css.mobileFilterDot} aria-hidden="true" />
-              )}
-            </button>
-            <div className={css.filterMetaInline}>
-              {data !== undefined && <span>{t('resultCount', { count: data.approvedTotal })}</span>}
-              {historyFiltered && data !== undefined && data.approved.length > 0
-              && <button type="button" className={css.filterClear} onClick={clearFilters}>{t('clearFilters')}</button>}
-            </div>
-          </div>
-          <div className={css.filterRibbon} data-mobile-open={mobileFiltersOpen ? 'true' : 'false'}>
-            <fieldset className={css.segmentedGroup} aria-label={t('filterDomain')}>
-              {DOMAIN_FILTERS.map(domain => <button key={domain} type="button" className={css.filterChip} aria-pressed={domainFilter === domain}
-                onClick={() => { setDomainFilter(domain); resetListPages() }}>{t(DOMAIN_FILTER_LABELS[domain])}</button>)}
-            </fieldset>
-            <fieldset className={css.segmentedGroup} aria-label={t('memoryCategory')}>
-              {CATEGORY_FILTERS.map(category => <button key={category} type="button" className={css.filterChip} aria-pressed={categoryFilter === category}
-                onClick={() => { setCategoryFilter(category); resetListPages() }}>{category === 'all' ? t('filterCategoryAll') : t(category)}</button>)}
-            </fieldset>
-            <fieldset className={css.segmentedGroup} aria-label={t('memoryFilter')}>
-              {SCOPE_FILTERS.map(scope => <button key={scope} type="button" className={css.filterChip} aria-pressed={scopeFilter === scope}
-                onClick={() => { setScopeFilter(scope); resetListPages() }}>{t(SCOPE_FILTER_LABELS[scope])}</button>)}
-            </fieldset>
-          </div>
-        </div>}
-
         {feedback && (
           <p className={css.feedback} role="status">
             {feedback === 'memoryImported' && importReceipt !== null
@@ -1163,7 +1236,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
           </p>
         )}
         {data === undefined && resource.status !== 'failed' && <p className={css.statusLine} role="status">{t('loading')}</p>}
-        {data !== undefined && tab !== 'lifestyle' && tab !== 'todo' && <div role="tabpanel" id={`${tabId}-${tab}-panel`} aria-labelledby={`${tabId}-${tab}`}>
+        {data !== undefined && tab !== 'lifestyle' && tab !== 'todo' && <div key={tab} role="tabpanel" id={`${tabId}-${tab}-panel`} aria-labelledby={`${tabId}-${tab}`} data-nav-dir={tabNavDir}>
           {tab === 'current' && (() => {
             const manualForm = (
               <form className={`${css.composerForm} ${management.manualForm}`} onSubmit={(event) => {
@@ -1384,27 +1457,15 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
                 >
                   {recentContent}
                 </AnimatedDisclosure>}
-              <div className={css.portabilityBar}>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className={css.portabilityButton}
-                  title={t('memoryExportHint')}
+              {page && <div className={css.portabilityBar}>
+                <ActionMenu
+                  label={t('memoryExportMenu')}
                   disabled={!ready || exportableRecords.length === 0}
-                  onClick={exportMemoriesBackup}
-                >
-                  {t('memoryExportAction')}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className={css.portabilityButton}
-                  title={t('memoryExportJsonHint')}
-                  disabled={!ready || exportableRecords.length === 0}
-                  onClick={exportMemoriesJsonBackup}
-                >
-                  {t('memoryExportJsonAction')}
-                </Button>
+                  actions={[
+                    { id: 'document', label: t('memoryExportAction'), run: exportMemoriesBackup },
+                    { id: 'backup', label: t('memoryExportJsonAction'), run: exportMemoriesJsonBackup },
+                  ]}
+                />
                 <Button
                   size="sm"
                   variant="ghost"
@@ -1424,7 +1485,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
                   aria-label={t('memoryImportInputAria')}
                   onChange={(event) => { void handleImportMemoryFile(event) }}
                 />
-              </div>
+              </div>}
             </>
           })()}
           {tab === 'history' && (!owner && data.historyTotal === 0 && data.evolutionTotal === 0 && !historyFiltered
@@ -1433,6 +1494,13 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
               <p className={management.emptyHint}>{t('emptyHistoryHint')}</p>
             </div>
             : <div className={css.historyGroups}>
+              <HomeTabs label={t('historyTab')} value={historySection} onChange={(value) => {
+                setHistorySection(value)
+                if (value === 'evolutions' && historyStatusFilter !== 'all') { setHistoryStatusFilter('all'); resetListPages() }
+              }} items={[
+                { value: 'changes', label: `${t('changesTab')} ${data.historyTotal}`, id: `${tabId}-changes`, panelId: `${tabId}-changes-panel` },
+                { value: 'evolutions', label: `${t('evolutionTab')} ${data.evolutionTotal}`, id: `${tabId}-evolutions`, panelId: `${tabId}-evolutions-panel` },
+              ]} />
               {owner && <div className={`${css.memoryTools} ${page ? css.toolsSurface : ''}`}>
                 <div className={css.homeSearch}>
                   <label className={css.searchField}><input className={css.textInput} type="search" aria-label={t('searchMemory')} placeholder={t('searchMemory')} maxLength={256} value={searchText} onChange={(event) => {
@@ -1509,30 +1577,26 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
                 </section>}
                 {historySection === 'changes' && <div className={css.filterRow}>
                   <span className={css.filterLabel}>{t('historyStatus')}</span>
-                  <fieldset className={css.chipGroup} aria-label={t('historyStatus')}>
+                  <fieldset className={css.segmentedGroup} aria-label={t('historyStatus')}>
                     {HISTORY_STATUS_FILTERS.map(status => <button key={status} type="button" className={css.filterChip} aria-pressed={historyStatusFilter === status}
                       onClick={() => { setHistoryStatusFilter(status); resetListPages() }}>{t(HISTORY_STATUS_LABELS[status])}</button>)}
                   </fieldset>
                 </div>}
-                <div className={css.filterMeta}>
+                {historyFiltered && <div className={css.filterMeta}>
                   <span>{t('resultCount', { count: historySection === 'changes' ? data.historyTotal : data.evolutionTotal })}</span>
-                  {historyFiltered && (historySection === 'changes' ? data.history.length > 0 : data.evolutions.length > 0)
+                  {(historySection === 'changes' ? data.history.length > 0 : data.evolutions.length > 0)
                   && <button type="button" className={css.filterClear} onClick={clearFilters}>{t('clearFilters')}</button>}
-                </div>
+                </div>}
               </div>}
-              <HomeTabs className={`${css.compactTabs} ${css.historyTabs}`} label={t('historyTab')} value={historySection} onChange={(value) => {
-                setHistorySection(value)
-                if (value === 'evolutions' && historyStatusFilter !== 'all') { setHistoryStatusFilter('all'); resetListPages() }
-              }} items={[
-                { value: 'changes', label: `${t('changesTab')} ${data.historyTotal}`, id: `${tabId}-changes`, panelId: `${tabId}-changes-panel` },
-                { value: 'evolutions', label: `${t('evolutionTab')} ${data.evolutionTotal}`, id: `${tabId}-evolutions`, panelId: `${tabId}-evolutions-panel` },
-              ]} />
               {historySection === 'changes'
                 ? <section role="tabpanel" id={`${tabId}-changes-panel`} aria-labelledby={`${tabId}-changes`} className={`${css.memorySection} ${page ? css.sheetSection : ''}`}>
                   <div className={management.sectionHeading}><h3 className={management.sectionTitle}>{t('history')}</h3></div>
                   {data.history.length === 0 ? (historyFiltered
                     ? <FilteredEmpty t={t} onClear={clearFilters} />
-                    : <small className={management.emptyHint}>{t('historyEmpty')}</small>) : <ul className={`${css.list} ${management.timeline}`}>
+                    : <div className={css.historyEmpty}>
+                      <p className={management.emptyTitle}>{t('historyEmpty')}</p>
+                      <p className={management.emptyHint}>{t('emptyHistoryHint')}</p>
+                    </div>) : <ul className={`${css.list} ${management.timeline}`}>
                     {data.history.map(record => <li key={record.id} className={management.timelineItem} data-status={record.status}>
                       <p className={management.timelineText}>{record.text}</p>
                       <div className={management.historyMeta}>
@@ -1629,14 +1693,14 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
                 {...(subscribeChanges === undefined ? {} : { subscribeChanges })}
                 refreshToken={revision}
                 onDataMutated={() => { setRevision(value => value + 1) }}
-                onOpenMemory={() => { setTab('current') }}
+                onOpenMemory={() => { selectTab('current') }}
                 {...(owner ? {
                   onOpenLifestyle: () => {
-                    setTab('lifestyle')
+                    selectTab('lifestyle')
                     setLifestyleRequest(previous => ({ tab: 'life', token: (previous?.token ?? 0) + 1 }))
                   },
                   onOpenTodos: () => {
-                    setTab('todo')
+                    selectTab('todo')
                   },
                 } : {})}
               />
@@ -1655,14 +1719,35 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
               } }} />
           </>}
         </div>}
-        {page && owner && <div hidden={tab !== 'lifestyle'} role="tabpanel" id={`${tabId}-lifestyle-panel`} aria-labelledby={`${tabId}-lifestyle`}><CompanionLifestyle active={tab === 'lifestyle' && data !== undefined} useResource={useResource} t={t}
-          refreshKey={revision}
-          requestedTab={lifestyleRequest}
-          {...props.actionSessionId !== undefined ? { actionSessionId: props.actionSessionId } : {}}
-          {...props.sessionOptions === undefined ? {} : { sessionOptions: props.sessionOptions }}
-          {...companionActions === undefined ? {} : { companionActions }} /></div>}
-        {page && owner && <div hidden={tab !== 'todo'} role="tabpanel" id={`${tabId}-todo-panel`} aria-labelledby={`${tabId}-todo`}><PersonalTodos active={tab === 'todo'} t={t} refreshKey={revision}
-          {...props.todoActions === undefined ? {} : { actions: props.todoActions }} /><CompanionPromises active={tab === 'todo'} useResource={useResource} t={t} companionActions={companionActions} /></div>}
+        {page && owner && (
+          <div
+            hidden={tab !== 'lifestyle'}
+            role="tabpanel"
+            id={`${tabId}-lifestyle-panel`}
+            aria-labelledby={`${tabId}-lifestyle`}
+            data-nav-dir={tab === 'lifestyle' ? tabNavDir : undefined}
+          >
+            <CompanionLifestyle active={tab === 'lifestyle' && data !== undefined} useResource={useResource} t={t}
+              refreshKey={revision}
+              requestedTab={lifestyleRequest}
+              {...props.actionSessionId !== undefined ? { actionSessionId: props.actionSessionId } : {}}
+              {...props.sessionOptions === undefined ? {} : { sessionOptions: props.sessionOptions }}
+              {...companionActions === undefined ? {} : { companionActions }} />
+          </div>
+        )}
+        {page && owner && (
+          <div
+            hidden={tab !== 'todo'}
+            role="tabpanel"
+            id={`${tabId}-todo-panel`}
+            aria-labelledby={`${tabId}-todo`}
+            data-nav-dir={tab === 'todo' ? tabNavDir : undefined}
+          >
+            <PersonalTodos active={tab === 'todo'} t={t} refreshKey={revision}
+              {...props.todoActions === undefined ? {} : { actions: props.todoActions }} />
+            <CompanionPromises active={tab === 'todo'} useResource={useResource} t={t} companionActions={companionActions} />
+          </div>
+        )}
         {!owner && <p className={css.hint}>{t('hint')}</p>}
         <Modal
           open={importPreview !== null}
@@ -1754,9 +1839,38 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
       </div>
     </>
   ) : null
+  const popoverFooter = !page && capsuleRuntime?.openStudio !== undefined ? (
+    <div className={css.popoverFooter}>
+      <button
+        type="button"
+        className={css.popoverStudioLink}
+        onClick={() => {
+          capsuleRuntime.openStudio?.()
+          setRequestedOpen(false)
+          setMemoryOnlyPopover(false)
+        }}
+      >
+        <span>{t('capsuleOpenStudio')}</span>
+        <span aria-hidden="true">›</span>
+      </button>
+    </div>
+  ) : null
   const panel = panelBody === null ? null : page
     ? <section ref={panelRef} data-avenlo-companion-page="" className={[css.panel, css.page].join(' ')} aria-label={heading}>{panelBody}</section>
-    : <div ref={panelRef} className={css.panel} role="dialog" aria-label={heading} tabIndex={-1} style={externalPosition ?? position ?? hidden}>{panelBody}</div>
+    : (
+      <LiquidGlassSurface
+        panelRef={panelRef}
+        position="fixed"
+        className={css.panel}
+        role="dialog"
+        aria-label={heading}
+        tabIndex={-1}
+        style={externalPosition ?? position ?? hidden}
+        footer={popoverFooter}
+      >
+        {panelBody}
+      </LiquidGlassSurface>
+    )
   if (page) return panel
   const headerBadgeCount = hasCapsuleStatusReader
     ? liveCapsuleBadge

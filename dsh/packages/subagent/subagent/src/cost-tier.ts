@@ -45,6 +45,69 @@ export const DEFAULT_LIGHT_TIER_MAX_TOKENS = 4_096
 const LOW_OR_OFF_EFFORTS: ReadonlySet<string> = new Set(['off', 'none', 'minimal', 'low'])
 const HIGH_EFFORTS: ReadonlySet<string> = new Set(['high', 'xhigh', 'max'])
 
+const REASONING_EFFORT_RANK: Readonly<Record<string, number>> = {
+  off: 0,
+  none: 0,
+  minimal: 1,
+  low: 2,
+  medium: 3,
+  high: 4,
+  xhigh: 5,
+  max: 6,
+}
+
+/** Supported effort descriptor accepted by {@link clampReasoningEffort}. */
+export type SupportedReasoningEffort = string | { readonly id: ReasoningEffortId }
+
+/**
+ * Clamp a target reasoning effort against one model's supported effort list,
+ * selecting the exact match or the closest supported effort less than or equal
+ * to `targetEffort` so cost-saving tiers never escalate upward.
+ *
+ * When no supported effort is less than or equal to a known `targetEffort`, falls
+ * back to `'off'` if supported, otherwise the lowest-ranked supported effort.
+ * Returns `undefined` when `supportedEfforts` is empty or `targetEffort` has an
+ * unrecognized non-standard rank without an exact match.
+ *
+ * @param targetEffort - desired reasoning effort id.
+ * @param supportedEfforts - model-supported effort ids or descriptors.
+ * @returns clamped supported effort id, or `undefined` when non-reasoning or unmappable.
+ */
+export function clampReasoningEffort(
+  targetEffort: ReasoningEffortId | string,
+  supportedEfforts: readonly SupportedReasoningEffort[],
+): ReasoningEffortId | undefined {
+  if (supportedEfforts.length === 0) return undefined
+  const ids = supportedEfforts.map(entry => typeof entry === 'string' ? entry : entry.id)
+  if (ids.includes(targetEffort)) return ReasoningEffortId(targetEffort)
+
+  const targetRank = REASONING_EFFORT_RANK[targetEffort]
+  if (targetRank === undefined) return undefined
+
+  let bestId: string | undefined
+  let bestRank = -Infinity
+  let lowestId: string | undefined
+  let lowestRank = Infinity
+
+  for (const id of ids) {
+    const rank = REASONING_EFFORT_RANK[id]
+    if (rank === undefined) continue
+    if (rank <= targetRank && rank > bestRank) {
+      bestRank = rank
+      bestId = id
+    }
+    if (rank < lowestRank) {
+      lowestRank = rank
+      lowestId = id
+    }
+  }
+
+  if (bestId !== undefined) return ReasoningEffortId(bestId)
+  if (ids.includes('off')) return ReasoningEffortId('off')
+  if (lowestId !== undefined) return ReasoningEffortId(lowestId)
+  return ids[0] === undefined ? undefined : ReasoningEffortId(ids[0])
+}
+
 /**
  * Runtime type guard for untrusted model or configuration cost-tier strings.
  * @param value - candidate value from a tool or configuration boundary.
@@ -60,21 +123,25 @@ export function isSubagentCostTier(value: unknown): value is SubagentCostTier {
  * When `tier` is omitted, parent options are returned unchanged as a detached copy.
  * When `tier` is provided, matching `tierRoutes[tier]` fields override inherited
  * values; changing the provider/model route without specifying a tier effort clears
- * the parent's route-owned reasoning effort so the selected model resolves its own
- * default. Without an overriding tier route, `light` downgrades higher reasoning
- * efforts to `'low'` (when an effort is present) and caps `maxTokens` conservatively,
- * `standard` downgrades `'high'`/`'xhigh'`/`'max'` to `'medium'`, and `heavy` preserves
- * the parent's full route and reasoning effort.
+ * the parent's route-owned reasoning effort when `supportedEfforts` is omitted, or
+ * applies the tier's default clamped against `supportedEfforts` when provided.
+ * Without an overriding tier route, `light` defaults to `'low'` (keeping `'off'`/`'none'`/`'minimal'`/`'low'`
+ * if already lower), `standard` defaults to `'medium'` (keeping lower parent efforts),
+ * and `heavy` preserves the parent's full route and reasoning effort. Whenever
+ * `supportedEfforts` is supplied, synthesized/inherited tier efforts are clamped
+ * via {@link clampReasoningEffort} without escalating upward.
  *
  * @param parentOptions - inherited parent or baseline `AgentOptions`.
  * @param tier - optional task cost tier (`'light'`, `'standard'`, or `'heavy'`).
  * @param tierRoutes - optional per-tier route overrides.
+ * @param supportedEfforts - optional target-model supported efforts used to clamp non-explicit tier efforts.
  * @returns detached `AgentOptions` with tier routing applied.
  */
 export function resolveTierAgentOptions(
   parentOptions: Readonly<AgentOptions>,
   tier: SubagentCostTier | undefined,
   tierRoutes?: SubagentTierRoutes,
+  supportedEfforts?: readonly SupportedReasoningEffort[],
 ): AgentOptions {
   const inherited: AgentOptions = {
     ...parentOptions.provider !== undefined ? { provider: parentOptions.provider } : {},
@@ -93,9 +160,19 @@ export function resolveTierAgentOptions(
   if (route?.reasoningEffort !== undefined) {
     reasoningEffort = route.reasoningEffort
   } else if (routeChanged) {
-    reasoningEffort = undefined
+    if (supportedEfforts !== undefined) {
+      const targetEffort = defaultTierReasoningEffort(tier, undefined)
+      reasoningEffort = targetEffort === undefined
+        ? undefined
+        : clampReasoningEffort(targetEffort, supportedEfforts)
+    } else {
+      reasoningEffort = undefined
+    }
   } else {
-    reasoningEffort = defaultTierReasoningEffort(tier, parentOptions.reasoningEffort)
+    const targetEffort = defaultTierReasoningEffort(tier, parentOptions.reasoningEffort)
+    reasoningEffort = targetEffort === undefined || supportedEfforts === undefined
+      ? targetEffort
+      : clampReasoningEffort(targetEffort, supportedEfforts)
   }
 
   let maxTokens: number | undefined
@@ -121,11 +198,12 @@ function defaultTierReasoningEffort(
   tier: SubagentCostTier,
   parentEffort: ReasoningEffortId | undefined,
 ): ReasoningEffortId | undefined {
-  if (parentEffort === undefined) return undefined
   switch (tier) {
     case 'light':
+      if (parentEffort === undefined) return ReasoningEffortId('low')
       return LOW_OR_OFF_EFFORTS.has(parentEffort) ? parentEffort : ReasoningEffortId('low')
     case 'standard':
+      if (parentEffort === undefined) return ReasoningEffortId('medium')
       return HIGH_EFFORTS.has(parentEffort) ? ReasoningEffortId('medium') : parentEffort
     case 'heavy':
       return parentEffort

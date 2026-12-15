@@ -84,6 +84,43 @@ export function toAbortedObservationError(reason?: unknown): ObservationError {
   return new ObservationError('ABORTED', message, reason === undefined ? undefined : { cause: reason })
 }
 
+/** Explicit 3-tier execution risk contract layered over ConsentTier ('observe' | 'control'). */
+export type ObservationRiskTier = 'R0' | 'R1' | 'R2'
+
+/** Structured risk classification rule mapping an action or boundary to consent & delivery requirements. */
+export type ObservationRiskRule =
+  | { readonly tier: 'R0'; readonly consentRequired: 'observe'; readonly reason: 'readonly_inspection' }
+  | {
+    readonly tier: 'R1'
+    readonly consentRequired: 'control'
+    readonly deliveryPreference: 'background' | 'foreground'
+    readonly reason: 'reversible_window_mutation'
+  }
+  | {
+    readonly tier: 'R2'
+    readonly consentRequired: 'control'
+    readonly requiresExplicitPrompt: true
+    readonly reason: 'irreversible_or_privileged_boundary'
+  }
+
+/** Stable OS window handle preventing PID-reuse and dynamic-title mismatches. */
+export interface StableWindowHandle {
+  /** Native OS window handle serialized as decimal string (preserving 64-bit precision). */
+  readonly windowId: string
+  /** Owning operating-system process identifier. */
+  readonly pid: number
+  /** Verified executable path owning the window. */
+  readonly exePath: string
+  /** Executable or process name without command-line arguments. */
+  readonly processName: string
+  /** Most recently observed window title (informational only). */
+  readonly lastTitle: string
+  /** Optional display identifier hosting the window. */
+  readonly displayId?: string
+  /** Whether this window is currently the OS foreground window. */
+  readonly isForeground: boolean
+}
+
 /** Visible desktop window metadata returned by read-only window enumeration. */
 export interface ObservedWindow {
   /** Operating-system process identifier owning the window. */
@@ -92,6 +129,16 @@ export interface ObservedWindow {
   readonly processName: string
   /** Visible main window title at observation time. */
   readonly title: string
+  /** Optional native window handle serialized as decimal string. */
+  readonly windowId?: string
+  /** Optional verified executable path owning the window. */
+  readonly exePath?: string
+  /** Optional display identifier hosting the window. */
+  readonly displayId?: string
+  /** Whether this window is currently in the OS foreground. */
+  readonly isForeground?: boolean
+  /** Optional OS window stacking order (higher values are closer to the front). */
+  readonly zIndex?: number
 }
 
 /** Bounded JSON snapshot projected into the session's `avenlo-observation` `pluginState` domain. */
@@ -102,14 +149,18 @@ export interface ObservationSnapshot {
   readonly target: string
   /** Bounded list of visible windows captured during the observation, when present. */
   readonly windows?: readonly ObservedWindow[]
+  /** Count of visible windows detected during the observation (replaces bulky duplicated lists in `pluginState`). */
+  readonly windowCount?: number
   /** Matched or foreground window metadata, when identified. */
   readonly activeWindow?: ObservedWindow
   /** Bounded textual UI/window summary, when available. */
   readonly elementsSummary?: string
-  /** Content-addressed attachment identifier when a PNG screenshot was persisted via `ctx.attachments`. */
+  /** Content-addressed attachment identifier when a screenshot was persisted via `ctx.attachments`. */
   readonly screenshotAttachmentId?: string
   /** Diagnostic reason recorded when a requested or captured screenshot was omitted from image output. */
   readonly screenshotOmittedReason?: string
+  /** Deterministic capability notice emitted when non-vision UIA + OCR encounters dense unlabeled canvas regions. */
+  readonly capabilityNotice?: 'text_only_uia_ocr_boundary'
   /** Fixed epistemic guard reminding the logical model not to infer emotion, blockage, or correctness. */
   readonly epistemicNote: typeof EPISTEMIC_NOTE
 }
@@ -169,15 +220,26 @@ export interface UiElementNode {
     readonly w: number
     readonly h: number
   }
-  /** Precomputed center point in physical `'screen'` coordinates. */
-  readonly center: {
+  /**
+   * Precomputed center point in physical `'screen'` coordinates.
+   * Present on in-memory cached nodes; may be omitted in compact serialized model output.
+   */
+  readonly center?: {
     readonly x: number
     readonly y: number
   }
-  /** Whether the control currently accepts user interaction. */
-  readonly enabled: boolean
+  /** Whether the control currently accepts user interaction (defaults to `true` when omitted in compact output). */
+  readonly enabled?: boolean
   /** Present and `true` when UI Automation reports a password-protected field (`value` is never read or emitted). */
   readonly isPassword?: true
+  /** Optional live driver element token bound to `snapshotId`. */
+  readonly elementToken?: string
+  /** Optional snapshot identifier invalidating stale element tokens after re-observation. */
+  readonly snapshotId?: string
+  /** Optional UIA/DOM tree depth reported by the driver. */
+  readonly depth?: number
+  /** `true` when the element originates inside Chromium/WebView2 web content. */
+  readonly inWebContent?: boolean
 }
 
 /** Bounded UI Automation control-tree snapshot confined to a single consented window. */
@@ -188,6 +250,10 @@ export interface UiTreeSnapshot {
   readonly processName: string
   /** Operating-system process identifier owning the inspected window. */
   readonly pid: number
+  /** Optional native window handle serialized as decimal string. */
+  readonly windowId?: string
+  /** Optional driver snapshot identifier associated with element tokens. */
+  readonly snapshotId?: string
   /** Coordinate space of every element's `bounds` and `center` (`'screen'`). */
   readonly coordinateSpace: 'screen'
   /** `true` when depth, visited-node, element-count, or timeout ceilings stopped traversal early. */
@@ -196,7 +262,7 @@ export interface UiTreeSnapshot {
   readonly visitedCount: number
   /** Wall-clock milliseconds spent collecting the UI Automation snapshot. */
   readonly elapsedMs: number
-  /** Bounded list of at most 60 visible, non-tiny UI Automation elements. */
+  /** Bounded list of at most 90 visible, non-tiny UI Automation elements. */
   readonly elements: readonly UiElementNode[]
   /** Optional diagnostic reason when UI tree collection degraded, timed out, or skipped an out-of-scope window. */
   readonly omittedReason?: string
@@ -234,6 +300,19 @@ export interface ScreenInspectionRequest {
   readonly includeUiTree?: boolean
   /** Optional maximum pixel width or height for proportional screenshot downscaling (clamped to backend limits). */
   readonly maxDimension?: number
+  /** Optional UI Automation keyword or role filter (`<= 80` characters) prioritizing matching controls. */
+  readonly uiQuery?: string
+  /** When `true` alongside `includeScreenshot` and `includeUiTree`, draws Set-of-Mark labels onto the PNG. */
+  readonly annotateSom?: boolean
+  /** Optional cropped zoom inspection rectangle in screen coordinates. */
+  readonly zoomRegion?: {
+    readonly x: number
+    readonly y: number
+    readonly w: number
+    readonly h: number
+  }
+  /** Optional flag indicating coordinates originate from a prior zoom crop. */
+  readonly fromZoom?: boolean
 }
 
 /** Raw read-only inspection payload returned by an `ObservationBackend` before attachment persistence. */
@@ -256,6 +335,12 @@ export interface ScreenInspectionResult {
   readonly uiTree?: UiTreeSnapshot
   /** Optional capture crop/downscale geometry enabling deterministic `'image'` -> `'screen'` coordinate mapping. */
   readonly captureGeometry?: CaptureGeometry
+  /** `true` when Set-of-Mark (`e1`, `e2`, ...) bounding boxes and labels were drawn onto `screenshotPng`. */
+  readonly somAnnotated?: boolean
+  /** Optional OCR text lines fused into the observation snapshot. */
+  readonly ocrLines?: readonly OcrTextLine[]
+  /** Deterministic capability notice emitted when non-vision UIA + OCR encounters dense unlabeled canvas regions. */
+  readonly capabilityNotice?: 'text_only_uia_ocr_boundary'
 }
 
 /** Mouse button choices supported by `click` and `double_click` desktop control actions. */
@@ -269,8 +354,8 @@ export interface HotkeyVirtualKey {
   readonly extended: boolean
 }
 
-/** Validated Tier 2 desktop input action dispatched only after explicit `control` consent. */
-export type ObservationAction =
+/** Validated atomic Tier 2 desktop input action (eligible inside `batch` or as a single call). */
+export type ObservationAtomicAction =
   | {
     readonly kind: 'click'
     readonly target: string
@@ -285,6 +370,31 @@ export type ObservationAction =
     readonly x: number
     readonly y: number
     readonly button?: MouseButton
+    readonly coordinateSpace?: CoordinateSpace
+  }
+  | {
+    readonly kind: 'triple_click'
+    readonly target: string
+    readonly x: number
+    readonly y: number
+    readonly button?: MouseButton
+    readonly coordinateSpace?: CoordinateSpace
+  }
+  | {
+    readonly kind: 'hover'
+    readonly target: string
+    readonly x: number
+    readonly y: number
+    readonly coordinateSpace?: CoordinateSpace
+  }
+  | {
+    readonly kind: 'drag'
+    readonly target: string
+    readonly x: number
+    readonly y: number
+    readonly toX: number
+    readonly toY: number
+    readonly button: MouseButton
     readonly coordinateSpace?: CoordinateSpace
   }
   | {
@@ -319,6 +429,58 @@ export type ObservationAction =
     readonly controlType?: string
     readonly pattern?: InvokeElementPattern
   }
+  | {
+    readonly kind: 'set_value'
+    readonly target?: string
+    readonly automationId?: string
+    readonly name?: string
+    readonly controlType?: string
+    readonly text: string
+  }
+  | {
+    readonly kind: 'wait'
+    readonly target: string
+    readonly durationMs: number
+  }
+
+/** Validated Tier 2 desktop input action dispatched only after explicit `control` consent. */
+export type ObservationAction =
+  | ObservationAtomicAction
+  | {
+    readonly kind: 'batch'
+    readonly target: string
+    readonly steps: readonly ObservationAtomicAction[]
+  }
+
+/** Per-step execution receipt recorded during an atomic `batch` control sequence. */
+export interface BatchStepReceipt {
+  /** Zero-based step index within the `batch` array. */
+  readonly stepIndex: number
+  /** Atomic action kind executed at this step. */
+  readonly action: ObservationAtomicAction['kind']
+  /** Backend completion marker returned for this step. */
+  readonly performed: ObservationActionScalar
+  /** Effective coordinate space resolved for this step. */
+  readonly coordinateSpace: CoordinateSpace
+  /** Original caller coordinates when applicable. */
+  readonly inputCoords?: { readonly x: number; readonly y: number }
+  /** Final dispatched desktop coordinates when applicable. */
+  readonly screenCoords?: { readonly x: number; readonly y: number }
+  /** Resolved `element_id` when this step used cached UIA targeting. */
+  readonly resolvedElementId?: string
+}
+
+/** Diagnostic failure detail emitted when a `batch` sequence halts early on a failing step. */
+export interface BatchFailedStep {
+  /** Zero-based index of the step that failed. */
+  readonly stepIndex: number
+  /** Atomic action kind that failed. */
+  readonly action: ObservationAtomicAction['kind']
+  /** Machine-readable failure classification. */
+  readonly code: ObservationErrorCode
+  /** Localized diagnostic describing why the step failed. */
+  readonly error: string
+}
 
 /** JSON-serializable scalar values returned by an action-capable backend. */
 export type ObservationActionScalar = string | number | boolean | null
@@ -333,13 +495,40 @@ export interface ObservationControlReceipt {
   readonly inputCoords?: { readonly x: number; readonly y: number }
   /** Final physical desktop coordinates dispatched to the OS driver when the action carries `(x, y)`. */
   readonly screenCoords?: { readonly x: number; readonly y: number }
+  /** Original drag end coordinates supplied by the caller when `action` is `'drag'`. */
+  readonly toInputCoords?: { readonly x: number; readonly y: number }
+  /** Final dispatched drag end physical desktop coordinates when `action` is `'drag'`. */
+  readonly toScreenCoords?: { readonly x: number; readonly y: number }
+  /** Resolved cached UIA element identifier when `element_id` was supplied. */
+  readonly resolvedElementId?: string
+  /** Whether every step in a `batch` sequence completed without error. */
+  readonly batchSucceeded?: boolean
+  /** Total steps requested when `action` is `'batch'`. */
+  readonly totalSteps?: number
+  /** Count of steps that completed successfully when `action` is `'batch'`. */
+  readonly completedCount?: number
+  /** Ordered per-step execution receipts when `action` is `'batch'`. */
+  readonly completedSteps?: readonly BatchStepReceipt[]
+  /** Details of the failing step when a `batch` sequence halted early. */
+  readonly failedStep?: BatchFailedStep
   /** Optional lightweight post-action visual/UIA self-verification receipt. */
   readonly postActionDiff?: PostActionDiff
+  /** Actionable root-cause diagnostic when a non-`wait` action produced `postActionDiff.changed === false`. */
+  readonly diagnosticHint?: string
+  /** Input delivery mode used for this action (`'background'` or `'foreground'`). */
+  readonly deliveryMode?: 'background' | 'foreground'
+  /** Structured escalation detail when background delivery was refused without hijacking focus. */
+  readonly escalation?: { readonly target: string; readonly reason: string }
+  /** Risk classification tier applied to this action (`'R0' | 'R1' | 'R2'`). */
+  readonly riskTier?: ObservationRiskTier
   /** Additional scalar receipt fields reported by the underlying backend driver. */
   readonly [key: string]:
     | ObservationActionScalar
     | { readonly x: number; readonly y: number }
+    | { readonly target: string; readonly reason: string }
     | PostActionDiff
+    | readonly BatchStepReceipt[]
+    | BatchFailedStep
     | undefined
 }
 
@@ -565,24 +754,478 @@ export interface DesktopPulseService {
 export interface LocalObservationBackendOptions {
   /** Host platform override; defaults to `process.platform`. */
   readonly platform?: NodeJS.Platform
-  /** Enable Windows `performAction` dispatch through the resident host (`boolean` or live hot-toggle predicate, default `false`). */
+  /** Enable Windows `performAction` dispatch through the local driver (`boolean` or live hot-toggle predicate, default `false`). */
   readonly enableControl?: boolean | (() => boolean)
-  /** Maximum windows returned by the PowerShell query on `win32` (default 30). */
+  /** Maximum windows returned by the OS query (default 30). */
   readonly windowListLimit?: number
-  /** Timeout in milliseconds for the local PowerShell window query (default 5000). */
+  /** Timeout in milliseconds for local OS inspection queries (default 5000). */
   readonly commandTimeoutMs?: number
-  /** Timeout in milliseconds for the local PowerShell PNG screenshot capture on `win32` (default 8000). */
+  /** Timeout in milliseconds for PNG screenshot capture (default 8000). */
   readonly screenshotTimeoutMs?: number
-  /** Maximum pixel width or height for captured screenshots on `win32` (default 4096). */
+  /** Maximum pixel width or height for captured screenshots (default 4096). */
   readonly maxScreenshotDimension?: number
   /** Optional provider delegate supplying custom inspection or `performAction` support. */
   readonly delegate?: ObservationBackend
-  /** Optional PowerShell runner override used by deterministic unit tests. */
-  readonly execPowerShell?: (command: string, timeoutMs: number, signal: AbortSignal) => Promise<string>
-  /** Optional alias for {@link execPowerShell} command injection in unit tests. */
-  readonly execCommand?: (command: string, timeoutMs: number, signal: AbortSignal) => Promise<string>
-  /** Idle recycle timeout in milliseconds for the persistent PowerShell host (default 60000). */
+  /** Idle recycle timeout in milliseconds for a resident worker process (default 60000). */
   readonly idleTimeoutMs?: number
+  /** Optional `@trycua/cua-driver` loader seam used by deterministic unit tests. */
+  readonly loadCuaDriver?: () => Promise<CuaDriverModule>
+  /** Optional HTTP endpoint for Vision Grounder sidecar grounding. */
+  readonly groundingEndpoint?: string
+}
+
+/** Local OCR engine backend identifiers. */
+export type OcrEngineKind = 'windows_media_ocr' | 'paddle_ocr_v5_onnx'
+
+/** Single recognized OCR text line with bounding box in screenshot/window coordinates. */
+export interface OcrTextLine {
+  /** Synthetic OCR node identifier (`'ocr_1'`, `'ocr_2'`, ...). */
+  readonly id: string
+  /** Sanitized recognized text string. */
+  readonly text: string
+  /** Bounding box in pixels. */
+  readonly bounds: {
+    readonly x: number
+    readonly y: number
+    readonly w: number
+    readonly h: number
+  }
+  /** Center point in pixels. */
+  readonly center: {
+    readonly x: number
+    readonly y: number
+  }
+  /** Optional recognizer confidence score in `[0..1]`. */
+  readonly confidence?: number
+  /** OCR engine that produced this line. */
+  readonly engine: OcrEngineKind
+}
+
+/** Result returned by {@link OcrProvider.recognizePng}. */
+export interface DualLayerOcrResult {
+  /** `true` when an OCR layer ran and produced valid output. */
+  readonly ok: boolean
+  /** Engine that satisfied the recognition request. */
+  readonly engine?: OcrEngineKind
+  /** Elapsed recognition wall-clock time in milliseconds. */
+  readonly elapsedMs: number
+  /** Full recognized text joined across lines. */
+  readonly fullText: string
+  /** Individual recognized lines with bounding geometry. */
+  readonly lines: readonly OcrTextLine[]
+  /** Diagnostic reason when `ok` is `false`. */
+  readonly reason?: string
+}
+
+/** Pluggable dual-layer local OCR provider mounted via {@link ObservationExtensionRegistry}. */
+export interface OcrProvider {
+  readonly id: string
+  recognizePng(pngBytes: Uint8Array, signal: AbortSignal): Promise<DualLayerOcrResult>
+  dispose?(): void
+}
+
+/** Request dispatched to the CDP browser lane. */
+export interface BrowserLaneRequest {
+  readonly toolName:
+    | 'page'
+    | 'get_browser_state'
+    | 'browser_prepare'
+    | 'browser_navigate'
+    | 'browser_click'
+    | 'browser_type'
+    | 'browser_dialog'
+    | 'browser_set_input_files'
+    | 'browser_download'
+    | 'browser_pointer'
+  readonly args: Readonly<Record<string, unknown>>
+  readonly sessionId?: string
+  readonly profileAttachConfirmed?: boolean
+}
+
+/** Structured response emitted by {@link BrowserLaneProvider.execute}. */
+export interface BrowserLaneResult {
+  readonly ok: boolean
+  readonly text?: string
+  readonly data?: Readonly<Record<string, unknown>>
+  readonly requiresProfileConsent?: boolean
+  readonly error?: string
+}
+
+/** Pluggable CDP browser-lane provider mounted via {@link ObservationExtensionRegistry}. */
+export interface BrowserLaneProvider {
+  readonly id: string
+  execute(request: BrowserLaneRequest, signal: AbortSignal): Promise<BrowserLaneResult>
+  dispose?(): void
+}
+
+/** Request sent to a Vision Grounder sidecar to locate an element inside a cropped RAM PNG. */
+export interface VisionGrounderRequest {
+  readonly pngBytes: Uint8Array
+  readonly instruction: string
+  readonly fromZoom?: {
+    readonly x: number
+    readonly y: number
+    readonly w: number
+    readonly h: number
+  }
+}
+
+/** Coordinate localization result returned by {@link VisionGrounderProvider.locate}. */
+export interface VisionGrounderResult {
+  readonly ok: boolean
+  readonly x?: number
+  readonly y?: number
+  readonly confidence?: number
+  readonly fromZoom?: {
+    readonly x: number
+    readonly y: number
+    readonly w: number
+    readonly h: number
+  }
+  readonly reason?: string
+}
+
+/** Pluggable Vision Grounder sidecar mounted via {@link ObservationExtensionRegistry}. */
+export interface VisionGrounderProvider {
+  readonly id: string
+  isConfigured(): boolean
+  locate(request: VisionGrounderRequest, signal: AbortSignal): Promise<VisionGrounderResult>
+}
+
+/** Structured L1 connector operation targeting WinCOM or Windows 11 MCP before GUI fallback. */
+export interface L1ConnectorAction {
+  readonly connector: 'wincom' | 'win11_mcp'
+  readonly operation: string
+  readonly target?: string
+  readonly params: Readonly<Record<string, unknown>>
+}
+
+/** Result returned by {@link L1ConnectorProvider.execute}. */
+export interface L1ConnectorResult {
+  readonly ok: boolean
+  readonly handled: boolean
+  readonly data?: Readonly<Record<string, unknown>>
+  readonly error?: string
+}
+
+/** Pluggable L1 OS/office connector mounted via {@link ObservationExtensionRegistry}. */
+export interface L1ConnectorProvider {
+  readonly id: string
+  supports(action: L1ConnectorAction): boolean
+  execute(action: L1ConnectorAction, signal: AbortSignal): Promise<L1ConnectorResult>
+  dispose?(): void
+}
+
+/** Factory constructing a platform-specific {@link ObservationBackend}. */
+export type PlatformBackendFactory = (options: LocalObservationBackendOptions) => ObservationBackend
+
+/** Single parameterized desktop skill step stored in {@link DesktopSkillRecipe}. */
+export interface DesktopSkillRecipeStep {
+  readonly stepIndex: number
+  readonly action: ObservationAtomicAction['kind']
+  readonly riskTier: ObservationRiskTier
+  readonly targetSelector?: string
+  readonly elementSelector?: {
+    readonly role?: string
+    readonly name?: string
+    readonly automationId?: string
+  }
+  readonly textTemplate?: string
+  readonly keys?: readonly string[]
+  readonly coords?: { readonly x: number; readonly y: number }
+  readonly expectedState?: Readonly<Record<string, unknown>>
+}
+
+/** User-confirmed parameterized desktop workflow recipe stored outside `avenlo/memory`. */
+export interface DesktopSkillRecipe {
+  readonly id: string
+  readonly name: string
+  readonly description: string
+  readonly parameters: readonly string[]
+  readonly steps: readonly DesktopSkillRecipeStep[]
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+/** Execution summary returned when replaying a {@link DesktopSkillRecipe}. */
+export interface DesktopSkillReplayResult {
+  readonly ok: boolean
+  readonly skillId: string
+  readonly completedSteps: number
+  readonly totalSteps: number
+  readonly elapsedMs: number
+  readonly pendingR2StepIndex?: number
+  readonly error?: string
+}
+
+/** Isolated skill store interface avoiding cross-domain pollution with `avenlo/memory`. */
+export interface DesktopSkillStoreLike {
+  listSkills(): Promise<readonly DesktopSkillRecipe[]>
+  getSkill(skillId: string): Promise<DesktopSkillRecipe | null>
+  saveSkill(recipe: DesktopSkillRecipe, confirmedByUser: boolean): Promise<DesktopSkillRecipe>
+  deleteSkill(skillId: string): Promise<boolean>
+  replaySkill?(
+    skillId: string,
+    params: Readonly<Record<string, string>>,
+    signal: AbortSignal,
+  ): Promise<DesktopSkillReplayResult>
+}
+
+/** Disjoint extension registry mounted on Cordis Context (`ctx.avenloObservationExtensions`) by M2a. */
+export interface ObservationExtensionRegistry {
+  /**
+   * Register a Dual-Layer OCR provider for desktop screenshot text extraction.
+   * @param provider - OCR provider implementation.
+   * @returns Disposer callback unregistering the provider.
+   */
+  registerOcrProvider(provider: OcrProvider): () => void
+  /**
+   * Register a browser automation lane provider (CDP / Playwright).
+   * @param provider - Browser lane provider implementation.
+   * @returns Disposer callback unregistering the provider.
+   */
+  registerBrowserLane(provider: BrowserLaneProvider): () => void
+  /**
+   * Register a vision grounding fallback provider for pixel-level UI localization.
+   * @param provider - Vision grounder provider implementation.
+   * @returns Disposer callback unregistering the provider.
+   */
+  registerVisionGrounder(provider: VisionGrounderProvider): () => void
+  /**
+   * Register an L1 native application connector (DOM / IPC / Office COM / CDP).
+   * @param connector - L1 connector implementation.
+   * @returns Disposer callback unregistering the connector.
+   */
+  registerL1Connector(connector: L1ConnectorProvider): () => void
+  /**
+   * Register a platform-specific observation backend factory.
+   * @param platform - Target Node.js OS platform identifier.
+   * @param factory - Backend factory invoked for the specified platform.
+   * @returns Disposer callback unregistering the platform adapter.
+   */
+  registerPlatformAdapter(platform: NodeJS.Platform, factory: PlatformBackendFactory): () => void
+  /**
+   * Register an isolated desktop skill store for recipe persistence and replay.
+   * @param store - Isolated desktop skill store implementation.
+   * @returns Disposer callback unregistering the skill store.
+   */
+  registerSkillStore(store: DesktopSkillStoreLike): () => void
+}
+
+/** Ephemeral RAM-only highlighted screenshot preview attached to R2 confirmation prompts. */
+export interface R2ConfirmationPreview {
+  readonly token: string
+  readonly sessionId: string
+  readonly actionSummary: string
+  readonly targetLabel: string
+  readonly windowId?: string
+  readonly pid?: number
+  readonly exePath?: string
+  readonly controlName?: string
+  readonly bounds?: {
+    readonly x: number
+    readonly y: number
+    readonly w: number
+    readonly h: number
+  }
+  readonly ocrOrUiaSnippet?: string
+  readonly pngBase64?: string
+  readonly expiresAt: number
+}
+
+/** Co-driving overlay phase synchronized between Host, Ghost Spotlight, and Pet HUD. */
+export type CoDrivePhase = 'background' | 'spotlight' | 'paused'
+
+/** Stream event emitted by `ObservationUiRemote.watchCoDrive()`. */
+export interface CoDriveEvent {
+  readonly active: boolean
+  readonly sessionId: string
+  readonly phase: CoDrivePhase
+  readonly targetRect?: {
+    readonly x: number
+    readonly y: number
+    readonly w: number
+    readonly h: number
+  }
+  readonly label?: string
+  readonly reason?: string
+}
+
+/** Structural `@trycua/cua-driver@0.28.0` window metadata contract. */
+export interface CuaWindowInfo {
+  readonly windowId: bigint
+  readonly pid?: number
+  readonly appName: string
+  readonly title: string
+  readonly bounds: {
+    readonly x: number
+    readonly y: number
+    readonly width: number
+    readonly height: number
+  }
+  readonly isOnScreen: boolean
+  readonly zIndex?: bigint
+  readonly layer?: number
+  readonly minimized?: boolean
+}
+
+/** Structural `@trycua/cua-driver@0.28.0` UIA/AX element node contract. */
+export interface CuaWindowElement {
+  readonly elementIndex: bigint
+  readonly role: string
+  readonly depth: number
+  readonly elementToken?: string
+  readonly automationId?: string
+  readonly automation_id?: string
+  readonly label?: string
+  readonly value?: string
+  readonly valueDescription?: string
+  readonly enabled?: boolean
+  readonly selected?: boolean
+  readonly inWebContent?: boolean
+  readonly actions?: readonly string[]
+  readonly frame?: {
+    readonly x: number
+    readonly y: number
+    readonly width: number
+    readonly height: number
+  }
+}
+
+/** Structural `@trycua/cua-driver@0.28.0` window state snapshot contract. */
+export interface CuaWindowState {
+  readonly pid: number
+  readonly windowId: bigint
+  readonly snapshotId?: string
+  readonly appName?: string
+  readonly windowTitle?: string
+  readonly elements?: readonly CuaWindowElement[]
+  readonly truncated?: boolean
+  readonly truncationReason?: string
+  readonly screenshotWidth?: number
+  readonly screenshotHeight?: number
+  readonly windowBounds?: {
+    readonly x: number
+    readonly y: number
+    readonly width: number
+    readonly height: number
+  }
+  readonly images: ReadonlyArray<{ readonly mimeType: string; readonly dataBase64: string }>
+}
+
+/** Structural `@trycua/cua-driver@0.28.0` action delivery result contract. */
+export interface CuaActionResult {
+  readonly effect: number
+  readonly route: number
+  readonly delivery?: { readonly mode: number; readonly deliveredCount?: number }
+  readonly escalation?: { readonly target: number; readonly reason: number }
+}
+
+/** Structural `@trycua/cua-driver@0.28.0` driver instance contract. */
+export interface CuaDriverInstance {
+  isAvailable(): boolean
+  metadata(asyncOpts_?: { readonly signal: AbortSignal }): Promise<{
+    readonly driverVersion: string
+    readonly contractVersion: string
+  }>
+  listToolsJson(asyncOpts_?: { readonly signal: AbortSignal }): Promise<string>
+  listWindows(
+    input: { readonly pid?: number; readonly onScreenOnly?: boolean },
+    asyncOpts_?: { readonly signal: AbortSignal },
+  ): Promise<{ readonly windows: readonly CuaWindowInfo[] }>
+  getWindowState(
+    input: {
+      readonly pid: number
+      readonly windowId: bigint
+      readonly query?: string
+      readonly includeAccessibilityTree?: boolean
+      readonly includeScreenshot?: boolean
+      readonly maxElements?: number
+      readonly maxDepth?: number
+      readonly maxDimension?: number
+    },
+    asyncOpts_?: { readonly signal: AbortSignal },
+  ): Promise<CuaWindowState>
+  click(
+    input: { readonly target: unknown; readonly position: unknown; readonly deliveryMode?: number },
+    asyncOpts_?: { readonly signal: AbortSignal },
+  ): Promise<CuaActionResult>
+  drag(
+    input: {
+      readonly startX: number
+      readonly startY: number
+      readonly endX: number
+      readonly endY: number
+      readonly target?: unknown
+    },
+    asyncOpts_?: { readonly signal: AbortSignal },
+  ): Promise<{ readonly text: string; readonly rawJson: string; readonly isError: boolean }>
+  typeText(
+    input: { readonly text: string; readonly target?: unknown },
+    asyncOpts_?: { readonly signal: AbortSignal },
+  ): Promise<{ readonly text: string; readonly rawJson: string; readonly isError: boolean }>
+  pressKey(
+    input: { readonly key: string; readonly modifiers?: string[]; readonly target?: unknown },
+    asyncOpts_?: { readonly signal: AbortSignal },
+  ): Promise<{ readonly text: string; readonly rawJson: string; readonly isError: boolean }>
+  hotkey(
+    input: { readonly keys: string[]; readonly target?: unknown },
+    asyncOpts_?: { readonly signal: AbortSignal },
+  ): Promise<{ readonly text: string; readonly rawJson: string; readonly isError: boolean }>
+  scroll(
+    input: {
+      readonly x: number
+      readonly y: number
+      readonly direction: number
+      readonly amount?: bigint
+      readonly target?: unknown
+    },
+    asyncOpts_?: { readonly signal: AbortSignal },
+  ): Promise<{ readonly text: string; readonly rawJson: string; readonly isError: boolean }>
+  moveCursor(
+    input: { readonly x: number; readonly y: number; readonly target?: unknown },
+    asyncOpts_?: { readonly signal: AbortSignal },
+  ): Promise<{ readonly text: string; readonly rawJson: string; readonly isError: boolean }>
+  callTool(
+    name: string,
+    argumentsJson: string,
+    asyncOpts_?: { readonly signal: AbortSignal },
+  ): Promise<{ readonly text: string; readonly rawJson: string; readonly isError: boolean }>
+  shutdown(asyncOpts_?: { readonly signal: AbortSignal }): Promise<void>
+  uniffiDestroy?(): void
+}
+
+/** Structural `@trycua/cua-driver@0.28.0` module surface loaded lazily by `cua-driver-loader.ts`. */
+export interface CuaDriverModule {
+  readonly CuaDriver: {
+    create(options: undefined): CuaDriverInstance
+  }
+  readonly ActionTarget: {
+    readonly Window: {
+      new (inner: { readonly pid: number; readonly windowId: bigint }): unknown
+    }
+    readonly Desktop: {
+      new (inner: { readonly displayId: string }): unknown
+    }
+  }
+  readonly ClickPosition: {
+    readonly Element: {
+      new (inner: { readonly elementToken: string }): unknown
+    }
+    readonly Coordinates: {
+      new (inner: { readonly x: number; readonly y: number }): unknown
+    }
+  }
+  readonly InputDeliveryMode: {
+    readonly Background: number
+    readonly Foreground: number
+  }
+  readonly ScrollDirection?: {
+    readonly Up: number
+    readonly Down: number
+    readonly Left: number
+    readonly Right: number
+  }
 }
 
 /** Owner-facing global computer observation and Tier-2 control settings view exposed via `ObservationUiRemote`. */
@@ -599,6 +1242,26 @@ export interface ObservationSettingsView {
   readonly activeObserveSessions: number
   /** Count of root sessions currently holding active Tier-2 `control` grants or in-flight leases. */
   readonly activeControlSessions: number
+  /** Optional HTTP/OpenAI-vision-compatible Vision Grounder sidecar endpoint URL. */
+  readonly groundingEndpoint?: string
+  /** Optional model identifier forwarded to the Vision Grounder sidecar. */
+  readonly groundingModel?: string
+  /** Optional preference enabling Ghost Spotlight / Desktop Pet Co-Driving lease. */
+  readonly coDriveEnabled?: boolean
+  /** Optional preference enabling Ghost Spotlight visual target highlight overlay. */
+  readonly spotlightEnabled?: boolean
+}
+
+/** Partial feature settings update accepted by `ObservationUiRemote.setFeatureSettings`. */
+export interface ObservationFeatureSettingsPatch {
+  /** Optional HTTP/OpenAI-vision-compatible Vision Grounder sidecar endpoint URL (empty string clears). */
+  readonly groundingEndpoint?: string
+  /** Optional model identifier forwarded to the Vision Grounder sidecar (empty string clears). */
+  readonly groundingModel?: string
+  /** Optional preference enabling Ghost Spotlight / Desktop Pet Co-Driving lease. */
+  readonly coDriveEnabled?: boolean
+  /** Optional preference enabling Ghost Spotlight visual target highlight overlay. */
+  readonly spotlightEnabled?: boolean
 }
 
 /** Live session privacy and consent summary exposed to the owner's header capsule via `ObservationUiRemote`. */

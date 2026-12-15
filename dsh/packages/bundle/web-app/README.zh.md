@@ -7,9 +7,9 @@ kind: "package-bundle"
 
 [English](README.md) | 中文
 
-桌面埋点遵循[产品采集策略](../../client/product-analytics/README.zh.md)及其动态应用配置，不包含 Web 使用情况。
+在本工作区中，`desktop-product-telemetry` 与 `product-analytics` 默认均声明为 `disabled: true`（仅使用 API Key，无外发遥测）。当在叠加层重新启用时，桌面埋点遵循[产品采集策略](../../client/product-analytics/README.zh.md)及其动态应用配置，不包含 Web 使用情况。
 
-桌面埋点每 30 秒调度未满批次，exporter 超时为 15 秒，processor 超时为 20 秒。退出时允许 2 秒排空，随后取消待完成的请求和重试等待，避免埋点阻止 Host 退出。尚未发送完成的事件可能丢失。
+启用后，桌面埋点每 30 秒调度未满批次，exporter 超时为 15 秒，processor 超时为 20 秒，退出时允许 2 秒排空并随后取消待完成的请求与重试等待，避免埋点阻止 Host 退出（尚未发送完成的事件可能丢失）。
 
 ## 概述
 
@@ -40,13 +40,13 @@ dsh --profile web --no-open --port 8080
 
 启动后你会看到 `dsh web:` 行，其根 URL 携带新的进程 token。除非 `--no-open` 或 SSH 会话抑制，否则默认浏览器会打开该 URL、取得签名 cookie，再重定向到不含认证参数的同一目录。页面加载且你可以与 agent 对话，就说明成功了。两种可预期的失败：前端未构建时，启动会以构建提示停止（checkout 中运行 `pnpm run build`）；浏览器无法打开时，stderr 会打印不含凭据的诊断，但服务器会继续运行——请自行打开已打印的启动 URL。
 
-**设置 → 模型**显示 **DeepSeek**，使用 `DEEPSEEK_API_KEY`。默认模型为 `deepseek-official` / `deepseek-flash`（DeepSeek-V4.1-Flash）。[DeepSeek 插件](../../llm/llm-deepseek/README.zh.md#endpoint-and-wire-format)使用 Messages API。
+**设置 → 模型**显示 **DeepSeek**，使用 `DEEPSEEK_API_KEY`（默认 `deepseek-official` / `deepseek-flash`，即 DeepSeek-V4.1-Flash），以及预配置的 `llm-pi-ai` 提供方 `aliyun-bailian`（`阿里云百炼`，`api: openai-completions`，`apiKeyEnv: DASHSCOPE_API_KEY`，`baseURL: https://dashscope.aliyuncs.com/compatible-mode/v1`，`defaultMaxTokens: 32768`，`thinkingFormat: qwen`），包含 `qwen-plus`、`qwen-flash` 与 `qwen-vl-max`。[DeepSeek 插件](../../llm/llm-deepseek/README.zh.md#endpoint-and-wire-format)使用 Messages API。
 
 已保存的模型选择覆盖组合默认值。设置卡接受兼容 Messages 的 API 地址与凭据引用。
 
 ### 配置
 
-`minimal` agent preset 使用持久 Shell、`read_image` 工具和固定 persona，支持自动历史压缩以及会话空闲时的 `/compact` 命令。它复用 Host token meter，并拥有隔离的压缩后端。[压缩配置与保留策略](../../compaction/compaction-basic/README.zh.md#use-this-package) 沿用现有后端。图片读取复用 Host 文件系统和附件存储，要求模型支持图片输入；不加载文本读取、写入和编辑工具。
+`minimal` agent preset 使用持久 Shell、`read_image` 工具和固定 persona，支持自动历史压缩以及会话空闲时的 `/compact` 命令。它复用 Host token meter，并拥有隔离的压缩后端。在随附的全部五个 preset（`standard`、`ptc`、`minimal`、`cordis` 与 `super-agent`）中，`compaction-basic` 均配置 `preCompactRatio: 0.72`，并为 `aliyun-bailian`（`qwen-plus`、`qwen-flash`，`headroomTokens: 32768`）与 `deepseek-official`（`deepseek-flash`、`deepseek-v4-flash`，`headroomTokens: 65536`）配置 `thresholdRatio: 0.2`、`progressiveMaskRatio: 0.14`、`retainTokens: 24576`、`maxTokens: 16384` 的模型策略。[压缩配置与保留策略](../../compaction/compaction-basic/README.zh.md#use-this-package) 沿用现有后端。图片读取复用 Host 文件系统和附件存储，要求模型支持图片输入；`minimal` 中不加载文本读取、写入和编辑工具。
 
 `--host` 与 `--port` 配置监听器；`--tls-cert` 与 `--tls-key` 让它直接提供 HTTPS；`--public-url` 指定 GUI 在剥离前缀的代理之后对外公告的公开 HTTP(S) 根，`--trusted-host` 则添加更多被接受的 authority。这些都在[监听、信任与公开部署](#public-deployments)中说明，而这些 flag 设置的 `tls` 字段记录在[载体的配置](../../../docs/subsystems/web-server.zh.md#config)中：
 
@@ -57,7 +57,9 @@ dsh --profile web --no-open --port 8080
 | `surfaceContext` | `true` | 把 `DSH_WEB_URL` 暴露给 agent 的 shell 命令 |
 | `publicUrl` | 未设置 | 对外公告的 HTTP(S) 应用根；否则公告绑定地址 URL |
 
-生成的[配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-web-app)列出了本运行时插件接受的字段及其 JSDoc。随发行版交付的组合插入 `schedule` 服务行与 `ui-schedule` 任务页面行，时钟读数与四个提醒工具则属于 `standard`、`cordis` 与 `ptc` 三个 preset。这三个 preset 的 `tool-subagent` 与 `tool-subagent-fork` 两行都 deny 这四个工具，因此被委派子 agent 的作用域不会列出它们。
+生成的[配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-web-app)列出了本运行时插件接受的字段及其 JSDoc。随发行版交付的组合插入 `schedule` 服务行与 `ui-schedule` 任务页面行，时钟读数与四个提醒工具则属于 `standard`、`ptc`、`cordis` 与 `super-agent` 四个 preset（被委派调用方由 `@deepseek-ai/dsh-tool-schedule` 拒绝）。在这四个 preset 中，`tool-subagent` 同时启用 `costTierRouting: true` 与 `modelSelectionSettings: true`，且 `tool-subagent-control`、`tool-subagent-list-agents`、`tool-subagent` 与 `tool-subagent-fork` 均受 `disabled: !!js "Boolean(ctx.get('agentTeams'))"` 门控。
+
+本工作区的 Web 组合还挂载了 14 个 Avenlo 宿主与 UI 插件（`avenlo-memory`、`avenlo-graph`、`avenlo-companion`、`avenlo-voice`、`avenlo-pet`、`avenlo-observation`、`avenlo-explain`、`avenlo-practice`，以及 `ui-avenlo-memory`、`ui-avenlo-pet`、`ui-avenlo-graph`、`ui-avenlo-observation`、`ui-avenlo-explain`、`ui-avenlo-support`），通过 `DSH_HARNESS_DEV_CONTEXT=1` 门控 `harness-dev-context`，并默认将 `desktop-product-telemetry`、`product-analytics`、`ui-settings-account`、`account-controller`、`ui-deepseek-model-label-1017` 与 `ui-settings-session-log` 设为 `disabled: true`。
 
 <a id="public-deployments"></a>
 ### 监听、信任与公开部署
@@ -88,7 +90,7 @@ dsh --profile web --no-open --host "$(hostname -i | awk '{print $1}')" --public-
 
 ### 按会话的 agent 设置
 
-每个浏览器会话选择一个随发行版交付的 preset（默认 `standard`）。随包预设直接在原有 persona prefix 中维护工作指令，包括意图理解、授权内执行、完整修改、证据及有效人格/记忆的归属。预设前缀会覆盖部署前缀；不会强制替换用户已保存的覆盖配置或运行中的预设代次。Agent 预设设置页可更改默认项并编辑预设的子插件；保存结果持久化到 `$DSH_HOME/profiles/web/cordis.patch.yml`。只有 Host 提供可编辑的 profile 时，Creator 的插件管理工具才会启用。
+每个浏览器会话从五个随发行版交付的 preset 中选择其一（默认 `standard`，另有 `ptc`、`minimal`、`cordis` 与 `super-agent`）。部署级 `system-prompt` 携带 Avenlo `personaPrefix`，随包预设也直接在原有 persona prefix 中维护工作指令，包括意图理解、授权内执行、完整修改、证据、工作区知识库规则及有效人格/记忆的归属（`super-agent` 另增路由/工作节点分工与长程闭环纪律）。预设前缀会覆盖部署前缀；不会强制替换用户已保存的覆盖配置或运行中的预设代次。Agent 预设设置页可更改默认项并编辑预设的子插件；保存结果持久化到 `$DSH_HOME/profiles/web/cordis.patch.yml`。只有 Host 提供可编辑的 profile 时，Creator 的插件管理工具才会启用。
 
 -----
 
@@ -98,11 +100,11 @@ dsh --profile web --no-open --host "$(hostname -i | awk '{print $1}')" --public-
 <details>
 <summary>实现细节——点击展开</summary>
 
-此 bundle 由一层五个文件的补丁和一个运行时胶水插件组成：`cordis.patch.yml` 承载宿主行和 preset 注册表，每个 `presets/<id>.patch.yml` 插入一条随发行版交付的 preset 声明，按 `dsh.bundle.patch` 列出的顺序应用。存储栈与投影缓存来自 `dsh-base`；Web 叠加层的工作区和消息反馈条目消费共享的 `storageDomain` 服务。补丁重述 base 有意省略的界面专用值，插入 Web 专用宿主条目和浏览器插件列表，再将 Agent 层移到预设后面。胶水插件负责 dist 服务、公告应用 URL、明文 HTTP 暴露警告、bash 变量和就绪通知。`office-to-pdf` 条目为宿主消费者挂载一个延迟创建引擎的 [Office 转换提供方](../../document/office-to-pdf/README.zh.md)，使用此 bundle 的 Desktop 组合也共享该提供方。 转换服务的 Remote 方法负责预览读取授权，Document Preview 负责 Office 查看器和客户端缓存。
+此 bundle 由一层六个文件的补丁和一个运行时胶水插件组成：`cordis.patch.yml` 承载宿主行和 preset 注册表，每个 `presets/<id>.patch.yml`（`standard`、`ptc`、`minimal`、`cordis`、`super-agent`）插入一条随发行版交付的 preset 声明，按 `dsh.bundle.patch` 列出的顺序应用。存储栈与投影缓存来自 `dsh-base`；Web 叠加层的工作区和消息反馈条目消费共享的 `storageDomain` 服务。补丁重述 base 有意省略的界面专用值（包括 Avenlo `personaPrefix` 与预配置的 `llm-pi-ai` `aliyun-bailian` 提供方），插入 Web 专用宿主条目（包括 14 个 Avenlo 宿主/UI 插件及默认禁用的埋点/账号/1017 徽标/会话日志条目）和浏览器插件列表，再将 Agent 层移到预设后面。胶水插件负责 dist 服务、公告应用 URL、明文 HTTP 暴露警告、bash 变量和就绪通知。`office-to-pdf` 条目为宿主消费者挂载一个延迟创建引擎的 [Office 转换提供方](../../document/office-to-pdf/README.zh.md)，使用此 bundle 的 Desktop 组合也共享该提供方。 转换服务的 Remote 方法负责预览读取授权，Document Preview 负责 Office 查看器和客户端缓存。
 
 ### patch 语义
 
-patch 会替换目标行的整个 `config`，因此每个 Web 行都重述自己拥有的每个键：基础行上的 persona 前缀模板、`DSH_TOOLS_MODE` PTC mode 开关与 `session-query-sqlite` 值，随后 `insert` 添加 Web 宿主行、传输层与浏览器名录。`webserver`、`web-runtime` 与 `connection` 行都注入 `webStartup` 提供方并直接读取本次调用的取值；Connection 的被接受 authority 全部来自 `ctx.webStartup.trustedHosts`，Host/Origin 栅栏则独立于该列表接受监听器的绑定 IP。base 以进程级挂载的按 agent 工具行在这里被禁用，由 preset 名录接管；每项宿主层与 preset 层归属决策的理由以行内注释写在 patch 里。
+patch 会替换目标行的整个 `config`，因此每个 Web 行都重述自己拥有的每个键：基础行上的 Avenlo persona 前缀模板、`DSH_TOOLS_MODE` PTC mode 开关、`session-query-sqlite` 值与预配置的 `llm-pi-ai` `aliyun-bailian` 提供方，随后 `insert` 添加 Web 宿主行（其中 `harness-dev-context` 受 `DSH_HARNESS_DEV_CONTEXT=1` 门控，六条埋点/账号/徽标/会话日志条目默认禁用）、传输层与浏览器名录。`webserver`、`web-runtime` 与 `connection` 行都注入 `webStartup` 提供方并直接读取本次调用的取值；Connection 的被接受 authority 全部来自 `ctx.webStartup.trustedHosts`，Host/Origin 栅栏则独立于该列表接受监听器的绑定 IP。base 以进程级挂载的按 agent 工具行在这里被禁用，由五个 preset 组成的名录接管（包含 `compaction-basic` 的 `preCompactRatio: 0.72` 与 `progressiveMaskRatio: 0.14` 策略、`tool-subagent` 的 `costTierRouting: true`，以及子 agent 条目上的 `agentTeams` 门控）；每项宿主层与 preset 层归属决策的理由以行内注释写在 patch 里。
 
 ### 公告应用 URL
 
@@ -120,7 +122,7 @@ URL 行与浏览器交接都是就绪信号：监督方一观察到该行就发�
 | [`src/public-url.ts`](src/public-url.ts) | 公告根的校验与尾斜杠归一化；供本地导入的叶子模块，不属于包 API |
 | [`src/startup.ts`](src/startup.ts) | `web-startup` 提供方：`--host`、`--port`、`--tls-cert`、`--tls-key`、`--public-url`、`--trusted-host`、`--no-open`、`--help` |
 | [`cordis.patch.yml`](cordis.patch.yml) | Web patch：重述的基础值、Web 宿主行、浏览器名录、preset 注册表 |
-| [`presets/`](presets) | 每个随发行版交付的 preset（`standard`、`ptc`、`minimal`、`cordis`）各一条 `@deepseek-ai/dsh-agent-preset` 声明，各自一个补丁文件 |
+| [`presets/`](presets) | 每个随发行版交付的 preset（`standard`、`ptc`、`minimal`、`cordis`、`super-agent`）各一条 `@deepseek-ai/dsh-agent-preset` 声明，各自一个补丁文件（连同 `cordis.patch.yml` 共 6 个补丁文件） |
 | [`tests/web-app.spec.ts`](tests/web-app.spec.ts) | dist index 锚定、公告 URL 发布与警告、bash 变量、就绪宣告发布 |
 | [`tests/startup.spec.ts`](tests/startup.spec.ts) | 在真实 Loader 树上的命令行解析 |
 | [`tests/public-url.spec.ts`](tests/public-url.spec.ts) | 公告根的解析与归一化 |
@@ -150,7 +152,7 @@ URL 行与浏览器交接都是就绪信号：监督方一观察到该行就发�
 
 #### 模型看到什么
 
-当 `surfaceContext` 为 true 时，`DSH_WEB_URL` 连同描述出现在受管 bash 环境中，每次调用时解析为上文「监听、信任与公开部署」定义的公告应用 URL。为 false 时不注册该变量。GUI 定位、实现 checkout 与当前 GUI URL 由本 bundle 挂载的 [`dsh-harness-dev-context`](../../context/harness-dev-context/README.zh.md) 行提供。
+当 `surfaceContext` 为 true 时，`DSH_WEB_URL` 连同描述出现在受管 bash 环境中，每次调用时解析为上文「监听、信任与公开部署」定义的公告应用 URL。为 false 时不注册该变量。GUI 定位、实现 checkout 与当前 GUI URL 仅在设置 `DSH_HARNESS_DEV_CONTEXT=1` 启用 [`dsh-harness-dev-context`](../../context/harness-dev-context/README.zh.md) 行时提供（本工作区默认禁用）。
 
 #### Token 影响
 
@@ -181,8 +183,6 @@ URL 行与浏览器交接都是就绪信号：监督方一观察到该行就发�
 <details>
 <summary>维护者的工作上下文——点击展开</summary>
 
-无。
+在本工作区中，`account-controller`、`ui-settings-account`、`desktop-product-telemetry`、`product-analytics`、`ui-deepseek-model-label-1017` 与 `ui-settings-session-log` 在 `cordis.patch.yml` 中默认均声明为 `disabled: true`；`ui-avenlo-support` 替代了 DeepSeek 账号入口。
 
 </details>
-
-Web 组合包含账号 Remote 控制器和账号设置页面。

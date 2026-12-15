@@ -603,7 +603,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
       .find(item => item.textContent?.trim() === 'ws-beta')
     assert(betaOption)
     await act(async () => { betaOption.click() })
-    const picker = container.querySelector<HTMLInputElement>('input[type="file"][aria-label="上传资料"]')
+    const picker = container.querySelector<HTMLInputElement>('input[type="file"][aria-label="上传文档"]')
     assert(picker)
     const files = ['research.md', 'scanned.pdf', 'saved.pdf', 'mixed.pdf', 'interrupted.pdf', 'duplicate.md']
       .map(name => new File(['contents'], name))

@@ -1290,10 +1290,12 @@ describe('desktop bridge ephemeral voice and single-pet call safety', () => {
       }
     }
 
-    f.remote.requestWhisper = vi.fn(async (_sid, reqId) => ({ queued: true as const, requestId: reqId }))
-    f.remote.cancelWhisper = vi.fn(async () => true)
+    f.remote.requestWhisper = vi.fn<NonNullable<PetBridgeRemote['requestWhisper']>>(
+      async (_sid, reqId) => ({ queued: true as const, requestId: reqId }),
+    )
+    f.remote.cancelWhisper = vi.fn<NonNullable<PetBridgeRemote['cancelWhisper']>>(async () => true)
     const origOpen = f.desktop.open
-    f.desktop.open = vi.fn(async (req) => {
+    f.desktop.open = vi.fn<PetDesktopApi['open']>(async (req) => {
       const res = await origOpen(req)
       f.emit({ type: 'ready', petId: 'avenlo-pet', ownerToken: 'owner-quiet-test', generation: req.generation })
       f.emit({ type: 'sleep-state', petId: 'avenlo-pet', ownerToken: 'owner-quiet-test', generation: req.generation, sleeping: false })

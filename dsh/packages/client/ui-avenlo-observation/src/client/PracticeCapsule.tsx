@@ -3,7 +3,7 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { PracticeUiStatus, SlotInspectionSummary } from '@deepseek-ai/dsh-avenlo-practice/types'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
-import { useAnchoredPosition, useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives'
+import { isImeComposing, useAnchoredPosition, useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives'
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type { HostObservable, InjectFace, PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { NS } from './locales.ts'
@@ -60,20 +60,6 @@ function formatLeaseRemaining(remainingMs: number): string {
   const minutes = Math.floor(totalSeconds / 60)
   const seconds = totalSeconds % 60
   return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
-}
-
-function isPracticeImeComposing(event: {
-  readonly isComposing?: boolean
-  readonly keyCode?: number
-  readonly nativeEvent?: {
-    readonly isComposing?: boolean
-    readonly keyCode?: number
-  }
-}): boolean {
-  return event.isComposing === true
-    || event.keyCode === 229
-    || event.nativeEvent?.isComposing === true
-    || event.nativeEvent?.keyCode === 229
 }
 
 function ShieldGlyph({ active, size = 16 }: { readonly active: boolean; readonly size?: number }): React.JSX.Element {
@@ -382,7 +368,7 @@ export function PracticeCapsule({
   useEffect(() => {
     if (!open || picking) return
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape' || isPracticeImeComposing(event)) return
+      if (event.key !== 'Escape' || isImeComposing(event)) return
       event.preventDefault()
       event.stopPropagation()
       closeCapsule()
@@ -735,7 +721,7 @@ export function PracticeCapsule({
                   disabled={!status.connected || busy || expected === null}
                   onChange={(event) => { setInlineAllowPath(event.currentTarget.value) }}
                   onKeyDown={(event) => {
-                    if (event.key === 'Enter' && !isPracticeImeComposing(event)) {
+                    if (event.key === 'Enter' && !isImeComposing(event)) {
                       event.preventDefault()
                       void grantInlineAllow()
                     }
@@ -832,7 +818,7 @@ export function PracticeCapsule({
                 disabled={busy || !status.connected}
                 onChange={(event) => { setAllowPaths(event.currentTarget.value) }}
                 onKeyDown={(event) => {
-                  if (event.key === 'Enter' && !isPracticeImeComposing(event)) {
+                  if (event.key === 'Enter' && !isImeComposing(event)) {
                     event.preventDefault()
                     void startProtection()
                   }
@@ -888,7 +874,7 @@ export function PracticeCapsule({
         setOpen(event.currentTarget.open)
       }}
       onKeyDown={(event) => {
-        if (event.key === 'Escape' && !isPracticeImeComposing(event) && detailsRef.current?.open === true && !picking) {
+        if (event.key === 'Escape' && !isImeComposing(event) && detailsRef.current?.open === true && !picking) {
           event.preventDefault()
           event.stopPropagation()
           closeCapsule()

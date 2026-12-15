@@ -1,7 +1,7 @@
 /** Structured editor for a sequence node: participant chips and 2-row compact message cards. */
 import { useRef, useState } from 'react'
 import type * as React from 'react'
-import { isImeComposing } from './graph-tab-helpers.ts'
+import { isImeComposing } from '@deepseek-ai/dsh-client-ui-primitives'
 import { parseMessages, type SequenceMessage } from './sequence.ts'
 import css from './SequenceEditor.module.css'
 

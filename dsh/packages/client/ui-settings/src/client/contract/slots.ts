@@ -11,6 +11,33 @@
 
 import type {} from '@deepseek-ai/dsh-client-ui-slots'
 
+/** An exact version a tab asks the Plugins page to install, with the text the install dialog shows for it. */
+export interface PluginTabInstall {
+  /** The install spec, such as `name@version` or a pinned `git+https` URL. */
+  readonly spec: string
+  /** The registry to ask first for this install only; absent keeps the dialog's registry choice. */
+  readonly registry?: string
+  /** Display name of the plugin, already localized. */
+  readonly title: string
+  /** The version being installed. */
+  readonly version: string
+}
+
+/** Owner props of a page tab another plugin contributes, such as Discover. */
+export interface PluginTabProps {
+  /**
+   * Install an exact version the person already confirmed: the page's install dialog opens at its check and progress
+   * screens, without the spec form, and names the plugin and version above the spec.
+   * @param target - the spec, optional registry, and display text.
+   */
+  readonly install: (target: PluginTabInstall) => void
+  /**
+   * Switch to the Installed tab and open a bundle's page.
+   * @param packageName - npm package name of the bundle.
+   */
+  readonly openPackage: (packageName: string) => void
+}
+
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface SlotMap {
     /** Optional sidebar account launcher; opens the shell-owned settings panel. */
@@ -56,13 +83,12 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
      */
     'settings.section': { kind: 'list'; scope: 'root'; owner: SettingsSectionOwnerProps }
     /**
-     * One page inside the Plugins settings section. The section owner renders
-     * localized entry labels as tabs and mounts each contribution inside its
-     * corresponding tab panel. Options: `id` (tab key), `order` (tab order),
-     * and `label` (registrant-localized tab text). Declared at runtime by the
-     * feature that owns the Plugins section; the type lives here so inventory
-     * and configuration plugins collaborate without depending on one another.
+     * Tabs after the page's own Installed tab, such as Discover: `label` names the tab and `order` places it. The
+     * page renders the selected entry under its header and tabs; the entry draws its own content and installs
+     * through the owner's `install`.
      */
+    'plugins.tab': { kind: 'list'; scope: 'root'; owner: PluginTabProps }
+    /** Legacy owner props retained for the unmounted Settings section. */
     'settings.plugins.tab': { kind: 'list'; scope: 'root'; owner: SettingsPluginsTabOwnerProps }
     /**
      * Root-scoped onboarding steps contributed by settings features. The

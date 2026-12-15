@@ -61,6 +61,15 @@ type EmbeddingProps = Pick<
 >
 type RerankProps = Pick<KnowledgeSettingsProps, 'rerank' | 'useRerankSettings'>
 type OcrProps = Pick<KnowledgeSettingsProps, 'ocr' | 'useOcrSettings' | 'inspectLocalPdfOcr' | 'localPdfOcrStatus'>
+type WorkspaceBindingState =
+  | { readonly kind: 'idle' }
+  | { readonly kind: 'ready'; readonly workspaceId: string; readonly binding: WorkspaceLibraryBinding }
+  | { readonly kind: 'failed'; readonly workspaceId: string }
+
+interface ManualWorkspaceSelection {
+  readonly forDefaultId: string
+  readonly workspaceId: string
+}
 
 const PAGE_SIZE = 25
 const FILE_STATUS_LABEL: Record<KnowledgeFileDetail['status'], KnowledgeUiKey> = {
@@ -83,6 +92,14 @@ const FILE_STATUS_DOT: Record<KnowledgeFileDetail['status'], StateDotState> = {
   pending: 'ongoing',
   processing: 'ongoing',
   cancelled: 'warning',
+}
+
+function indexState(status: KnowledgeStatus, syncing: boolean, error: string | null): StateDotState {
+  if (syncing) return 'ongoing'
+  if (error !== null || status.errorFiles.length > 0) return 'error'
+  if (status.ocrRequiredFiles.length > 0 || status.skippedLargeFiles > 0
+    || (status.ragflow !== undefined && status.ragflow.state !== 'ready')) return 'warning'
+  return status.indexedFileCount > 0 || status.lastSyncedAt !== null ? 'done' : 'idle'
 }
 
 function formatSyncTime(iso: string): string {
@@ -126,24 +143,62 @@ export function KnowledgeSettings({
   const embeddingMode = useEmbeddingSettings(snapshot => snapshot.savedMode ?? snapshot.mode)
   const authorizedWorkspaceIds = useEmbeddingSettings(snapshot => snapshot.savedWorkspaceIds ?? snapshot.workspaceIds)
   const [ragflowActive, setRagflowActive] = useState(false)
+  const [librariesUnsupported, setLibrariesUnsupported] = useState(false)
   const [backendRevision, setBackendRevision] = useState(0)
   const [selectedLibraryId, setSelectedLibraryId] = useState<string | null>(null)
-  const [binding, setBinding] = useState<WorkspaceLibraryBinding | null>(null)
+  const [bindingState, setBindingState] = useState<WorkspaceBindingState>({ kind: 'idle' })
   const [libraryRefresh, setLibraryRefresh] = useState(0)
+  const [manualSelection, setManualSelection] = useState<ManualWorkspaceSelection | null>(null)
   const current = sessionId === undefined ? undefined : workspaces.find(workspace => workspace.sessionIds.some(id => id === sessionId))
-  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>(current?.workspaceId ?? '')
-  const prevDefaultIdRef = useRef<string>(current?.workspaceId ?? '')
   const currentWorkspaceId = current?.workspaceId ?? ''
+  const manualWorkspaceId = manualSelection !== null && manualSelection.forDefaultId === currentWorkspaceId
+    ? manualSelection.workspaceId
+    : undefined
+  const activeWorkspace = manualWorkspaceId !== undefined
+    ? (manualWorkspaceId === '' ? undefined : workspaces.find(item => item.workspaceId === manualWorkspaceId) ?? current)
+    : current
+  const effectiveWorkspaceId = activeWorkspace?.workspaceId ?? ''
   useEffect(() => {
-    if (prevDefaultIdRef.current !== currentWorkspaceId) {
-      prevDefaultIdRef.current = currentWorkspaceId
-      setActiveWorkspaceId(currentWorkspaceId)
-      setBinding(null)
-    }
+    setLibrariesUnsupported(false)
+    setBindingState(prev => (prev.kind === 'idle' ? prev : { kind: 'idle' }))
+  }, [actions.libraries, backendRevision, ragflowActive])
+  useEffect(() => {
+    setManualSelection(prev => (prev !== null && prev.forDefaultId !== currentWorkspaceId ? null : prev))
   }, [currentWorkspaceId])
   const bumpLibraries = useCallback(() => { setLibraryRefresh(value => value + 1) }, [])
+  const markLibrariesUnsupported = useCallback(() => { setLibrariesUnsupported(true) }, [])
+  const markBindingFailed = useCallback((workspaceId: string) => {
+    setBindingState({ kind: 'failed', workspaceId })
+  }, [])
+  const handleSelectWorkspace = useCallback((nextWorkspaceId: string) => {
+    setManualSelection({ forDefaultId: currentWorkspaceId, workspaceId: nextWorkspaceId })
+    if (nextWorkspaceId !== effectiveWorkspaceId) {
+      setBindingState(prev => (prev.kind === 'idle' ? prev : { kind: 'idle' }))
+    }
+  }, [currentWorkspaceId, effectiveWorkspaceId])
+  const handleBackendChanged = useCallback(() => {
+    setBackendRevision(value => value + 1)
+    setLibrariesUnsupported(false)
+    setBindingState(prev => (prev.kind === 'idle' ? prev : { kind: 'idle' }))
+  }, [])
+  const handleBindingUpdated = useCallback((next: WorkspaceLibraryBinding | null) => {
+    if (next === null) {
+      setBindingState(prev => (prev.kind === 'idle' ? prev : { kind: 'idle' }))
+      return
+    }
+    setBindingState({ kind: 'ready', workspaceId: next.workspaceId, binding: next })
+    setSelectedLibraryId((currentSelected) => {
+      if (currentSelected !== null && next.libraries.some(lib => lib.id === currentSelected)) return currentSelected
+      return next.defaultLibraryId ?? next.attachedLibraryIds[0] ?? next.libraries[0]?.id ?? null
+    })
+  }, [])
   const noopBinding = useCallback((_next: WorkspaceLibraryBinding | null) => {}, [])
-  useEffect(() => actions.subscribeReset?.(bumpLibraries), [actions.subscribeReset, bumpLibraries])
+  const handleReset = useCallback(() => {
+    setLibrariesUnsupported(false)
+    setBindingState(prev => (prev.kind === 'idle' ? prev : { kind: 'idle' }))
+    bumpLibraries()
+  }, [bumpLibraries])
+  useEffect(() => actions.subscribeReset?.(handleReset), [actions.subscribeReset, handleReset])
 
   const rerankProps: RerankProps = rerank !== undefined && useRerankSettings !== undefined ? { rerank, useRerankSettings } : {}
   const ocrProps: OcrProps = ocr !== undefined && useOcrSettings !== undefined
@@ -155,8 +210,12 @@ export function KnowledgeSettings({
     }
     : {}
   const { t } = actions
-  const libs = ragflowActive ? undefined : actions.libraries
-  const activeWorkspace = workspaces.find(item => item.workspaceId === activeWorkspaceId)
+  const libs = ragflowActive || librariesUnsupported ? undefined : actions.libraries
+  const binding = bindingState.kind === 'ready' && bindingState.workspaceId === effectiveWorkspaceId
+    ? bindingState.binding
+    : null
+  const deferShelfLoad = (workspacePhase !== 'ready' && workspaceError === null)
+    || (effectiveWorkspaceId !== '' && (bindingState.kind === 'idle' || bindingState.workspaceId !== effectiveWorkspaceId))
   const attachedWorkspaceId = selectedLibraryId !== null
     && activeWorkspace !== undefined
     && (binding?.attachedLibraryIds.includes(selectedLibraryId) ?? false)
@@ -176,8 +235,10 @@ export function KnowledgeSettings({
             libraries={libs}
             selectedLibraryId={selectedLibraryId}
             refreshToken={libraryRefresh}
+            deferLoad={deferShelfLoad}
             onSelectLibrary={setSelectedLibraryId}
             onBindingUpdated={noopBinding}
+            onUnsupported={markLibrariesUnsupported}
             onCatalogMutated={bumpLibraries}
             t={t}
           />
@@ -203,15 +264,16 @@ export function KnowledgeSettings({
             </div>
             {workspaces.length > 0 ? (
               <WorkspaceScopeSection
-                key={currentWorkspaceId}
-                defaultId={currentWorkspaceId}
+                selectedWorkspaceId={effectiveWorkspaceId}
                 workspaces={workspaces}
                 libraries={libs}
                 selectedLibraryId={selectedLibraryId}
                 libraryRefresh={libraryRefresh}
                 onSelectLibrary={setSelectedLibraryId}
-                onBindingUpdated={setBinding}
-                onWorkspaceIdChange={setActiveWorkspaceId}
+                onBindingUpdated={handleBindingUpdated}
+                onBindingFailed={markBindingFailed}
+                onUnsupported={markLibrariesUnsupported}
+                onSelectWorkspace={handleSelectWorkspace}
                 onCatalogMutated={bumpLibraries}
                 t={t}
               />
@@ -221,133 +283,134 @@ export function KnowledgeSettings({
               )
             )}
           </section>
-          <div className={css.engineSection}>
-            <h3 className={css.engineSectionTitle}>{t('engineSectionHeading')}</h3>
-            <RagflowSettings
-              controls={actions.ragflow}
-              {...(activeWorkspace === undefined ? {} : { workspaceId: activeWorkspace.workspaceId })}
-              t={t}
-              onActiveChange={setRagflowActive}
-              onChanged={() => { setBackendRevision(value => value + 1) }}
-            >
-              <KnowledgeEmbeddingSettings
-                embedding={embedding}
-                useEmbeddingSettings={useEmbeddingSettings}
-                {...(discoverLocalEmbeddings === undefined ? {} : { discoverLocalEmbeddings })}
-                {...(testEmbeddingConnection === undefined ? {} : { testEmbeddingConnection })}
-                t={t}
-                {...(activeWorkspace === undefined ? {} : { workspace: activeWorkspace })}
-              />
-              {rerank !== undefined && useRerankSettings !== undefined && (
-                <KnowledgeRerankSettings
-                  rerank={rerank}
-                  useRerankSettings={useRerankSettings}
-                  t={t}
-                  {...(activeWorkspace === undefined ? {} : { workspace: activeWorkspace })}
-                />
-              )}
-              {ocr !== undefined && useOcrSettings !== undefined && (
-                <KnowledgeOcrSettings
-                  ocr={ocr}
-                  useOcrSettings={useOcrSettings}
-                  {...(inspectLocalPdfOcr === undefined ? {} : { inspectOcr: inspectLocalPdfOcr })}
-                  {...(localPdfOcrStatus === undefined ? {} : { fetchOcrStatus: localPdfOcrStatus })}
-                  t={t}
-                />
-              )}
-            </RagflowSettings>
-          </div>
         </>
       ) : workspaces.length > 0 ? (
         <WorkspaceSelection
-          key={currentWorkspaceId}
-          defaultId={currentWorkspaceId}
+          selectedWorkspaceId={effectiveWorkspaceId}
           workspaces={workspaces}
+          backendRevision={backendRevision}
           embeddingMode={embeddingMode}
           authorizedWorkspaceIds={authorizedWorkspaceIds}
-          embedding={embedding}
-          useEmbeddingSettings={useEmbeddingSettings}
-          {...(discoverLocalEmbeddings === undefined ? {} : { discoverLocalEmbeddings })}
-          {...(testEmbeddingConnection === undefined ? {} : { testEmbeddingConnection })}
-          onRagflowActiveChange={setRagflowActive}
-          {...rerankProps}
-          {...ocrProps}
+          onSelectWorkspace={handleSelectWorkspace}
           {...actions}
         />
       ) : (
-        <>
-          {workspaceError === null && (
-            <p role="status" className={css.callout}>{t(workspacePhase === 'ready' ? 'openWorkspaceHelp' : 'loadingWorkspaces')}</p>
-          )}
-          <div className={css.engineSection}>
-            <h3 className={css.engineSectionTitle}>{t('engineSectionHeading')}</h3>
-            <RagflowSettings
-              controls={actions.ragflow}
-              t={t}
-              onActiveChange={setRagflowActive}
-              onChanged={() => { setBackendRevision(value => value + 1) }}
-            >
-              <KnowledgeEmbeddingSettings
-                embedding={embedding}
-                useEmbeddingSettings={useEmbeddingSettings}
-                {...(discoverLocalEmbeddings === undefined ? {} : { discoverLocalEmbeddings })}
-                {...(testEmbeddingConnection === undefined ? {} : { testEmbeddingConnection })}
-                t={t}
-              />
-              {rerank !== undefined && useRerankSettings !== undefined && (
-                <KnowledgeRerankSettings rerank={rerank} useRerankSettings={useRerankSettings} t={t} />
-              )}
-              {ocr !== undefined && useOcrSettings !== undefined && (
-                <KnowledgeOcrSettings
-                  ocr={ocr}
-                  useOcrSettings={useOcrSettings}
-                  {...(inspectLocalPdfOcr === undefined ? {} : { inspectOcr: inspectLocalPdfOcr })}
-                  {...(localPdfOcrStatus === undefined ? {} : { fetchOcrStatus: localPdfOcrStatus })}
-                  t={t}
-                />
-              )}
-            </RagflowSettings>
-          </div>
-        </>
+        workspaceError === null && (
+          <p role="status" className={css.callout}>{t(workspacePhase === 'ready' ? 'openWorkspaceHelp' : 'loadingWorkspaces')}</p>
+        )
       )}
+      <EngineSettingsSection
+        ragflow={actions.ragflow}
+        {...(activeWorkspace === undefined ? {} : { workspace: activeWorkspace })}
+        embedding={embedding}
+        useEmbeddingSettings={useEmbeddingSettings}
+        {...(discoverLocalEmbeddings === undefined ? {} : { discoverLocalEmbeddings })}
+        {...(testEmbeddingConnection === undefined ? {} : { testEmbeddingConnection })}
+        {...rerankProps}
+        {...ocrProps}
+        onRagflowActiveChange={setRagflowActive}
+        onBackendChanged={handleBackendChanged}
+        t={t}
+      />
     </section>
   )
 }
 
+function EngineSettingsSection({
+  ragflow,
+  workspace,
+  embedding,
+  useEmbeddingSettings,
+  discoverLocalEmbeddings,
+  testEmbeddingConnection,
+  rerank,
+  useRerankSettings,
+  ocr,
+  useOcrSettings,
+  inspectLocalPdfOcr,
+  localPdfOcrStatus,
+  onRagflowActiveChange,
+  onBackendChanged,
+  t,
+}: EmbeddingProps & RerankProps & OcrProps & {
+  readonly ragflow?: SelectedProps['ragflow']
+  readonly workspace?: WorkspaceView
+  readonly onRagflowActiveChange: (active: boolean) => void
+  readonly onBackendChanged: () => void
+  readonly t: Translator
+}): React.JSX.Element {
+  return (
+    <details className={css.disclosure}>
+      <summary>{t('engineSectionHeading')}</summary>
+      <RagflowSettings
+        controls={ragflow}
+        {...(workspace === undefined ? {} : { workspaceId: workspace.workspaceId })}
+        t={t}
+        onActiveChange={onRagflowActiveChange}
+        onChanged={onBackendChanged}
+      >
+        <KnowledgeEmbeddingSettings
+          embedding={embedding}
+          useEmbeddingSettings={useEmbeddingSettings}
+          {...(discoverLocalEmbeddings === undefined ? {} : { discoverLocalEmbeddings })}
+          {...(testEmbeddingConnection === undefined ? {} : { testEmbeddingConnection })}
+          t={t}
+          {...(workspace === undefined ? {} : { workspace })}
+        />
+        {rerank !== undefined && useRerankSettings !== undefined && (
+          <KnowledgeRerankSettings
+            rerank={rerank}
+            useRerankSettings={useRerankSettings}
+            t={t}
+            {...(workspace === undefined ? {} : { workspace })}
+          />
+        )}
+        {ocr !== undefined && useOcrSettings !== undefined && (
+          <KnowledgeOcrSettings
+            ocr={ocr}
+            useOcrSettings={useOcrSettings}
+            {...(inspectLocalPdfOcr === undefined ? {} : { inspectOcr: inspectLocalPdfOcr })}
+            {...(localPdfOcrStatus === undefined ? {} : { fetchOcrStatus: localPdfOcrStatus })}
+            t={t}
+          />
+        )}
+      </RagflowSettings>
+    </details>
+  )
+}
+
 function WorkspaceScopeSection({
-  defaultId,
+  selectedWorkspaceId,
   workspaces,
   libraries,
   selectedLibraryId,
   libraryRefresh,
   onSelectLibrary,
   onBindingUpdated,
-  onWorkspaceIdChange,
+  onBindingFailed,
+  onUnsupported,
+  onSelectWorkspace,
   onCatalogMutated,
   t,
 }: {
-  readonly defaultId: string
+  readonly selectedWorkspaceId: string
   readonly workspaces: readonly WorkspaceView[]
   readonly libraries: KnowledgeLibraryActions
   readonly selectedLibraryId: string | null
   readonly libraryRefresh: number
   readonly onSelectLibrary: (libraryId: string | null) => void
   readonly onBindingUpdated: (binding: WorkspaceLibraryBinding | null) => void
-  readonly onWorkspaceIdChange: (workspaceId: string) => void
+  readonly onBindingFailed: (workspaceId: string) => void
+  readonly onUnsupported: () => void
+  readonly onSelectWorkspace: (workspaceId: string) => void
   readonly onCatalogMutated?: () => void
   readonly t: Translator
 }): React.JSX.Element {
-  const [selection, setSelection] = useState(defaultId)
-  const workspace = workspaces.find(item => item.workspaceId === selection)
+  const workspace = workspaces.find(item => item.workspaceId === selectedWorkspaceId)
   const workspaceOptions: readonly KnowledgeSelectOption[] = [
     { value: '', label: t('registeredWorkspaces') },
     ...workspaces.map(item => ({ value: item.workspaceId, label: item.title })),
   ]
-  const pick = (next: string) => {
-    setSelection(next)
-    onBindingUpdated(null)
-    onWorkspaceIdChange(next)
-  }
 
   return (
     <>
@@ -357,13 +420,13 @@ function WorkspaceScopeSection({
           label={t('selectWorkspace')}
           value={workspace?.workspaceId ?? ''}
           options={workspaceOptions}
-          onChange={pick}
+          onChange={onSelectWorkspace}
         />
         {workspace === undefined ? (
           <ul className={css.workspaceList}>
             {workspaces.map(item => (
               <li key={item.workspaceId}>
-                <button type="button" className={css.workspaceButton} onClick={() => { pick(item.workspaceId) }}>
+                <button type="button" className={css.workspaceButton} onClick={() => { onSelectWorkspace(item.workspaceId) }}>
                   <span className={css.workspaceTitle}>{item.title}</span>
                   <PathLabel path={item.path} className={css.workspacePath} />
                 </button>
@@ -387,6 +450,8 @@ function WorkspaceScopeSection({
           refreshToken={libraryRefresh}
           onSelectLibrary={onSelectLibrary}
           onBindingUpdated={onBindingUpdated}
+          onBindingFailed={onBindingFailed}
+          onUnsupported={onUnsupported}
           {...(onCatalogMutated === undefined ? {} : { onCatalogMutated })}
           t={t}
         />
@@ -396,32 +461,22 @@ function WorkspaceScopeSection({
 }
 
 function WorkspaceSelection({
-  defaultId,
+  selectedWorkspaceId,
   workspaces,
+  backendRevision,
   embeddingMode,
   authorizedWorkspaceIds,
-  embedding,
-  useEmbeddingSettings,
-  discoverLocalEmbeddings,
-  testEmbeddingConnection,
-  rerank,
-  useRerankSettings,
-  ocr,
-  useOcrSettings,
-  inspectLocalPdfOcr,
-  localPdfOcrStatus,
-  onRagflowActiveChange,
+  onSelectWorkspace,
   ...actions
-}: SelectedProps & EmbeddingProps & RerankProps & OcrProps & {
-  readonly defaultId: string
+}: SelectedProps & {
+  readonly selectedWorkspaceId: string
   readonly workspaces: readonly WorkspaceView[]
+  readonly backendRevision: number
   readonly embeddingMode: EmbeddingSettingsState['mode']
   readonly authorizedWorkspaceIds: readonly string[]
-  readonly onRagflowActiveChange: (active: boolean) => void
+  readonly onSelectWorkspace: (workspaceId: string) => void
 }): React.JSX.Element {
-  const [selection, setSelection] = useState(defaultId)
-  const [backendRevision, setBackendRevision] = useState(0)
-  const workspace = workspaces.find(item => item.workspaceId === selection)
+  const workspace = workspaces.find(item => item.workspaceId === selectedWorkspaceId)
   const { t } = actions
   const workspaceOptions: readonly KnowledgeSelectOption[] = [
     { value: '', label: t('registeredWorkspaces') },
@@ -436,13 +491,13 @@ function WorkspaceSelection({
           label={t('selectWorkspace')}
           value={workspace?.workspaceId ?? ''}
           options={workspaceOptions}
-          onChange={(next) => { setSelection(next) }}
+          onChange={onSelectWorkspace}
         />
         {workspace === undefined ? (
           <ul className={css.workspaceList}>
             {workspaces.map(item => (
               <li key={item.workspaceId}>
-                <button type="button" className={css.workspaceButton} onClick={() => { setSelection(item.workspaceId) }}>
+                <button type="button" className={css.workspaceButton} onClick={() => { onSelectWorkspace(item.workspaceId) }}>
                   <span className={css.workspaceTitle}>{item.title}</span>
                   <PathLabel path={item.path} className={css.workspacePath} />
                 </button>
@@ -465,38 +520,6 @@ function WorkspaceSelection({
           {...actions}
         />
       )}
-      <div className={css.engineSection}>
-        <h3 className={css.engineSectionTitle}>{t('engineSectionHeading')}</h3>
-        <RagflowSettings controls={actions.ragflow} workspaceId={workspace?.workspaceId} t={t}
-          onActiveChange={onRagflowActiveChange}
-          onChanged={() => { setBackendRevision(value => value + 1) }}>
-          <KnowledgeEmbeddingSettings
-            embedding={embedding}
-            useEmbeddingSettings={useEmbeddingSettings}
-            {...(discoverLocalEmbeddings === undefined ? {} : { discoverLocalEmbeddings })}
-            {...(testEmbeddingConnection === undefined ? {} : { testEmbeddingConnection })}
-            t={t}
-            {...(workspace === undefined ? {} : { workspace })}
-          />
-          {rerank !== undefined && useRerankSettings !== undefined && (
-            <KnowledgeRerankSettings
-              rerank={rerank}
-              useRerankSettings={useRerankSettings}
-              t={t}
-              {...(workspace === undefined ? {} : { workspace })}
-            />
-          )}
-          {ocr !== undefined && useOcrSettings !== undefined && (
-            <KnowledgeOcrSettings
-              ocr={ocr}
-              useOcrSettings={useOcrSettings}
-              {...(inspectLocalPdfOcr === undefined ? {} : { inspectOcr: inspectLocalPdfOcr })}
-              {...(localPdfOcrStatus === undefined ? {} : { fetchOcrStatus: localPdfOcrStatus })}
-              t={t}
-            />
-          )}
-        </RagflowSettings>
-      </div>
     </>
   )
 }
@@ -565,7 +588,6 @@ function LibraryDetails({
   const [summary, setSummary] = useState<KnowledgeSyncSummary | null>(null)
   const [syncError, setSyncError] = useState<string | null>(null)
   const [loadedItems, setLoadedItems] = useState<readonly KnowledgeFileDetail[]>([])
-  const [searchExpanded, setSearchExpanded] = useState(false)
   const syncRequest = useRef<AbortController | undefined>(undefined)
   const retry = useCallback(() => { setRefresh(value => value + 1) }, [])
   const refreshAfterUpload = useCallback(() => {
@@ -639,29 +661,39 @@ function LibraryDetails({
 
   return (
     <>
-      <KnowledgeUpload
-        workspaceId={workspaceId ?? ''}
-        libraryId={libraryId}
-        uploadWorkspaceFile={uploadWorkspaceFile}
-        resolveExistingFile={resolveExistingFile}
-        onSettled={refreshAfterUpload}
-        t={t}
-      />
       <section className={css.card} aria-label={t('indexOverview')}>
         <div className={css.cardHeader}>
           <h3>{t('indexOverview')}</h3>
+          {status !== null && (
+            <div className={css.overviewSummary} role="status">
+              <StateDot state={indexState(status, syncing, statusError)} size={8} />
+              {status.indexedFileCount > 0 && (
+                <p className={css.overviewPrimary}>{t('indexedSummary', { files: status.indexedFileCount, chunks: status.totalChunks })}</p>
+              )}
+              <p className={css.hint}>{status.lastSyncedAt === null ? t('neverSynced') : t('lastSyncedLabel', { time: formatSyncTime(status.lastSyncedAt) })}</p>
+              {status.ocrRequiredFiles.length > 0 && <p className={css.hint}>{t('ocrSectionTitle', { count: status.ocrRequiredFiles.length })}</p>}
+              {status.errorFiles.length > 0 && <p className={css.hint}>{t('indexErrors', { count: status.errorFiles.length })}</p>}
+              {status.skippedLargeFiles > 0 && <p className={css.hint}>{t('skippedLargeLabel', { count: status.skippedLargeFiles })}</p>}
+            </div>
+          )}
           <Button variant="outline" size="sm" disabled={syncing || !accessible} onClick={() => { void sync() }}>
             {t(syncing ? 'syncingButton' : 'syncButton')}
           </Button>
         </div>
-        {status !== null && (
-          <div className={css.overviewSummary}>
-            <p className={css.overviewPrimary}>{t('indexedSummary', { files: status.indexedFileCount, chunks: status.totalChunks })}</p>
-            <p className={css.hint}>{status.lastSyncedAt === null ? t('neverSynced') : t('lastSyncedLabel', { time: formatSyncTime(status.lastSyncedAt) })}</p>
-            {status.ocrRequiredFiles.length > 0 && <p className={css.hint}>{t('ocrSectionTitle', { count: status.ocrRequiredFiles.length })}</p>}
-            {status.errorFiles.length > 0 && <p className={css.hint}>{t('indexErrors', { count: status.errorFiles.length })}</p>}
-            {status.skippedLargeFiles > 0 && <p className={css.hint}>{t('skippedLargeLabel', { count: status.skippedLargeFiles })}</p>}
-          </div>
+        {accessible && (
+          <section className={css.searchSection} aria-label={t('searchIndex')}>
+            <KnowledgeIndexSearch
+              key={fileRefresh}
+              targetId={libraryId}
+              targetLibraryId={libraryId}
+              citationWorkspaceId={workspaceId ?? ''}
+              search={searchLib}
+              t={t}
+              inline
+              compactFilters
+              {...(renderOriginal === undefined ? {} : { renderOriginal })}
+            />
+          </section>
         )}
         {status === null && statusError === null && <p role="status" className={css.hint}>{t('loadingIndex')}</p>}
         {statusError !== null && <div className={css.feedback}>
@@ -680,6 +712,14 @@ function LibraryDetails({
           </div>
         )}
       </section>
+      <KnowledgeUpload
+        workspaceId={workspaceId ?? ''}
+        libraryId={libraryId}
+        uploadWorkspaceFile={uploadWorkspaceFile}
+        resolveExistingFile={resolveExistingFile}
+        onSettled={refreshAfterUpload}
+        t={t}
+      />
       {accessible && (
         <FileDetails
           revision={`${status.lastSyncedAt ?? ''}:${fileRefresh}`}
@@ -698,28 +738,6 @@ function LibraryDetails({
             onSettled: refreshAfterUpload,
           }}
         />
-      )}
-      {accessible && (status.lastSyncedAt !== null || status.indexedFileCount > 0) && (
-        <section className={css.card} aria-label={t('searchIndex')}>
-          <div className={css.cardHeader}>
-            <h3>{t('searchIndex')}</h3>
-            <Button variant="outline" size="sm" onClick={() => { setSearchExpanded(value => !value) }}>
-              {t(searchExpanded ? 'searchIndexCollapse' : 'searchIndexExpand')}
-            </Button>
-          </div>
-          {searchExpanded && (
-            <KnowledgeIndexSearch
-              key={fileRefresh}
-              targetId={libraryId}
-              targetLibraryId={libraryId}
-              citationWorkspaceId={workspaceId ?? ''}
-              search={searchLib}
-              t={t}
-              inline
-              {...(renderOriginal === undefined ? {} : { renderOriginal })}
-            />
-          )}
-        </section>
       )}
     </>
   )
@@ -823,30 +841,43 @@ function WorkspaceDetails({
   })
   return (
     <>
-      {(accessible || (statusLoaded && status === null && statusError === null)) &&
-        <KnowledgeUpload workspaceId={workspaceId} uploadWorkspaceFile={uploadWorkspaceFile}
-          resolveExistingFile={resolveExistingFile} onSettled={refreshAfterUpload} t={t} />}
       <section className={css.card} aria-label={t('indexOverview')}>
         <div className={css.cardHeader}>
           <h3>{t('indexOverview')}</h3>
+          {status !== null && (
+            <div className={css.overviewSummary} role="status">
+              <StateDot state={indexState(status, syncing, statusError)} size={8} />
+              {remote === undefined ? <>
+                <p className={css.hint}>{t('indexedSummary', { files: status.indexedFileCount, chunks: status.totalChunks })}</p>
+                <p className={css.hint}>{status.lastSyncedAt === null ? t('neverSynced') : t('lastSyncedLabel', { time: formatSyncTime(status.lastSyncedAt) })}</p>
+              </> : remote.state === 'ready' ? <>
+                <p className={css.hint}>{t('ragflowCounts', { files: remote.documentCount ?? 0, parsed: remote.parsedDocumentCount ?? 0, chunks: status.totalChunks })}</p>
+                {remote.embeddingModel && <p className={css.hint}>{t('ragflowModel', { model: remote.embeddingModel })}</p>}
+                {remote.embeddingProvider === 'other' && <p className={css.hint}>{t('ragflowOtherModel')}</p>}
+              </> : <p role="status" className={css.hint}>{t(remote.state === 'unconfigured' ? 'ragflowUnconfigured' : remote.state === 'unbound' ? 'ragflowUnbound' : 'ragflowUnavailable')}</p>}
+              {status.ocrRequiredFiles.length > 0 && <p className={css.hint}>{t('ocrSectionTitle', { count: status.ocrRequiredFiles.length })}</p>}
+              {status.errorFiles.length > 0 && <p className={css.hint}>{t('indexErrors', { count: status.errorFiles.length })}</p>}
+              {status.skippedLargeFiles > 0 && <p className={css.hint}>{t('skippedLargeLabel', { count: status.skippedLargeFiles })}</p>}
+            </div>
+          )}
           <Button variant="outline" size="sm" disabled={syncing || !accessible} onClick={() => { void sync() }}>
             {t(syncing ? 'syncingButton' : 'syncButton')}
           </Button>
         </div>
-        {status !== null && (
-          <div className={css.hintGroup}>
-            {remote === undefined ? <>
-              <p className={css.hint}>{t('indexedSummary', { files: status.indexedFileCount, chunks: status.totalChunks })}</p>
-              <p className={css.hint}>{status.lastSyncedAt === null ? t('neverSynced') : t('lastSyncedLabel', { time: formatSyncTime(status.lastSyncedAt) })}</p>
-            </> : remote.state === 'ready' ? <>
-              <p className={css.hint}>{t('ragflowCounts', { files: remote.documentCount ?? 0, parsed: remote.parsedDocumentCount ?? 0, chunks: status.totalChunks })}</p>
-              {remote.embeddingModel && <p className={css.hint}>{t('ragflowModel', { model: remote.embeddingModel })}</p>}
-              {remote.embeddingProvider === 'other' && <p className={css.hint}>{t('ragflowOtherModel')}</p>}
-            </> : <p role="status" className={css.hint}>{t(remote.state === 'unconfigured' ? 'ragflowUnconfigured' : remote.state === 'unbound' ? 'ragflowUnbound' : 'ragflowUnavailable')}</p>}
-            {status.ocrRequiredFiles.length > 0 && <p className={css.hint}>{t('ocrSectionTitle', { count: status.ocrRequiredFiles.length })}</p>}
-            {status.errorFiles.length > 0 && <p className={css.hint}>{t('indexErrors', { count: status.errorFiles.length })}</p>}
-            {status.skippedLargeFiles > 0 && <p className={css.hint}>{t('skippedLargeLabel', { count: status.skippedLargeFiles })}</p>}
-          </div>
+        {accessible && (remote?.state === 'ready' || status.lastSyncedAt !== null) && (
+          <section className={css.searchSection} aria-label={t('searchIndex')}>
+            <KnowledgeIndexSearch
+              key={raglite ? fileRefresh : undefined}
+              targetId={workspaceId}
+              search={searchWorkspaceIndex}
+              t={t}
+              inline
+              compactFilters
+              hidePathPrefix={remote !== undefined}
+              {...(!raglite || statusError !== null || renderOriginal === undefined
+                ? {} : { renderOriginal })}
+            />
+          </section>
         )}
         {status === null && statusError === null && <p role="status" className={css.hint}>{t('loadingIndex')}</p>}
         {statusError !== null && <div className={css.feedback}>
@@ -865,6 +896,9 @@ function WorkspaceDetails({
           </div>
         )}
       </section>
+      {(accessible || (statusLoaded && status === null && statusError === null)) &&
+        <KnowledgeUpload workspaceId={workspaceId} uploadWorkspaceFile={uploadWorkspaceFile}
+          resolveExistingFile={resolveExistingFile} onSettled={refreshAfterUpload} t={t} />}
       {accessible && (
         <FileDetails
           revision={`${status.lastSyncedAt ?? ''}:${remote?.documentCount ?? ''}:${remote?.fileRevision ?? ''}:${remote?.parsedDocumentCount ?? ''}:${fileRefresh}`}
@@ -880,21 +914,6 @@ function WorkspaceDetails({
             ? { uploadWorkspaceFile, removeWorkspaceOriginal, onSettled: refreshAfterUpload }
             : undefined}
         />
-      )}
-      {accessible && (remote?.state === 'ready' || status.lastSyncedAt !== null) && (
-        <section className={css.card} aria-label={t('searchIndex')}>
-          <h3>{t('searchIndex')}</h3>
-          <KnowledgeIndexSearch
-            key={raglite ? fileRefresh : undefined}
-            targetId={workspaceId}
-            search={searchWorkspaceIndex}
-            t={t}
-            inline
-            hidePathPrefix={remote !== undefined}
-            {...(!raglite || statusError !== null || renderOriginal === undefined
-              ? {} : { renderOriginal })}
-          />
-        </section>
       )}
     </>
   )
@@ -919,6 +938,7 @@ function FileDetails({
   const [offset, setOffset] = useState(0)
   const [loaded, setLoaded] = useState<KnowledgeFilePage | null>(null)
   const [failed, setFailed] = useState<string | null>(null)
+  const [loading, setLoading] = useState(true)
   const [refresh, setRefresh] = useState(0)
   const onItemsLoadedRef = useRef(onItemsLoaded)
   onItemsLoadedRef.current = onItemsLoaded
@@ -926,6 +946,7 @@ function FileDetails({
 
   useEffect(() => {
     const request = new AbortController()
+    setLoading(true)
     void (async () => {
       try {
         const result = await loadFiles(offset, PAGE_SIZE, request.signal)
@@ -944,6 +965,8 @@ function FileDetails({
         }
       } catch (error) {
         if (!request.signal.aborted) setFailed(formatKnowledgeError(error, t))
+      } finally {
+        if (!request.signal.aborted) setLoading(false)
       }
     })()
     return () => { request.abort() }
@@ -959,8 +982,13 @@ function FileDetails({
     : page.items.filter(item => item.status === 'indexed' && item.embeddingModelKey === undefined).length
 
   return (
-    <section className={css.card} aria-label={t('fileDetails')}>
-      <h3>{t('fileDetails')}</h3>
+    <details className={css.disclosure} aria-label={t('fileDetails')}>
+      <summary>
+        {t('fileDetails')}
+        {page !== null && page.total > 0 && <span className={css.fileCount}>{page.total}</span>}
+        {failed !== null && <StateDot state="error" size={8} />}
+        {missingVectorCount > 0 && <StateDot state="warning" size={8} />}
+      </summary>
       {failed !== null ? (
         <div className={css.feedback}>
           <p role="alert" className={css.error}>{failed}</p>
@@ -969,10 +997,20 @@ function FileDetails({
               setFailed(null)
               setRefresh(value => value + 1)
             }}>{t('retryStatus')}</Button>
-            <Button variant="ghost" size="sm" onClick={() => { setFailed(null) }}>{t('dismissError')}</Button>
+            {page !== null && (
+              <Button variant="ghost" size="sm" onClick={() => { setFailed(null) }}>{t('dismissError')}</Button>
+            )}
           </div>
         </div>
-      ) : page === null && <p role="status" className={css.hint}>{t('loadingFiles')}</p>}
+      ) : page === null && (
+        loading ? (
+          <p role="status" className={css.hint}>{t('loadingFiles')}</p>
+        ) : (
+          <div className={css.actions}>
+            <Button variant="outline" size="sm" onClick={() => { setRefresh(value => value + 1) }}>{t('retryStatus')}</Button>
+          </div>
+        )
+      )}
       {page !== null && (
         <>
           {page.undocumentedOversizedCount > 0 && (
@@ -1015,7 +1053,7 @@ function FileDetails({
           )}
         </>
       )}
-    </section>
+    </details>
   )
 }
 

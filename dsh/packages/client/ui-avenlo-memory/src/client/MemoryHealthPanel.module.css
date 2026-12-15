@@ -9,9 +9,9 @@
 .healthPanel {
   box-sizing: border-box;
   container-type: inline-size;
-  --health-ink-1: var(--avenlo-ink-1, var(--dsw-alias-label-primary));
-  --health-ink-2: var(--avenlo-ink-2, var(--dsw-alias-label-secondary));
-  --health-ink-3: var(--avenlo-ink-3, var(--dsw-alias-label-tertiary));
+  --health-ink-1: var(--dsw-alias-label-primary);
+  --health-ink-2: var(--dsw-alias-label-secondary);
+  --health-ink-3: var(--dsw-alias-label-tertiary);
   --health-success-ink: color-mix(in srgb, var(--dsw-alias-state-success-primary) 54%, var(--dsw-alias-label-primary));
   --health-warn-ink: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 62%, var(--dsw-alias-label-primary));
   --health-error-ink: color-mix(in srgb, var(--dsw-alias-state-error-primary) 72%, var(--dsw-alias-label-primary));
@@ -20,17 +20,18 @@
   gap: 0;
   min-width: 0;
   margin-bottom: 16px;
-  border: 0.5px solid var(--companion-sheet-stroke, var(--dsw-alias-border-l2));
+  border: 0.5px solid var(--dsw-alias-settings-card-stroke);
   border-radius: var(--dsw-radius-lg);
-  background: var(--companion-sheet-bg, var(--dsw-alias-bg-layer-1));
-  backdrop-filter: blur(18px);
-  box-shadow: var(--companion-sheet-shadow, none);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: var(--avenlo-card-shadow);
   color: var(--health-ink-1);
   overflow: clip;
 }
 
-.healthPanel[data-compact="true"] {
-  backdrop-filter: none;
+.emptyHint {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+  line-height: 1.6;
 }
 
 /* Unified architectural telemetry bar: score ring + full-width borderless ledger + quiet refresh */
@@ -161,7 +162,7 @@
   color: var(--health-ink-1);
   font-size: 13.5px;
   line-height: 1;
-  font-weight: 650;
+  font-weight: 500;
   letter-spacing: -0.03em;
   font-variant-numeric: tabular-nums;
 }
@@ -182,7 +183,7 @@
   color: var(--health-ink-1);
   font-size: 13.5px;
   line-height: 1.3;
-  font-weight: 600;
+  font-weight: 500;
   letter-spacing: -0.01em;
   white-space: nowrap;
 }
@@ -310,9 +311,8 @@
   font-size: 12px;
   line-height: 1.35;
   font-weight: 450;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
 }
 
 .kpiValue {
@@ -323,7 +323,7 @@
   color: var(--health-ink-1);
   font-size: 16px;
   line-height: 1.3;
-  font-weight: 600;
+  font-weight: 500;
   letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
 }
@@ -383,7 +383,7 @@
 }
 
 .kpiTrigger:focus-visible::after {
-  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-brand-primary));
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color);
   outline-offset: -1px;
 }
 
@@ -402,9 +402,8 @@
   align-items: center;
   justify-content: center;
   gap: 5px;
-  height: 30px;
-  padding: 0 10px;
-  margin-right: -10px;
+  min-height: 36px;
+  padding: 0 8px;
   border: 0;
   border-radius: var(--dsw-radius-sm);
   background: transparent;
@@ -423,7 +422,7 @@
 }
 
 .refreshAction:focus-visible {
-  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-brand-primary));
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color);
   outline-offset: 2px;
 }
 
@@ -463,9 +462,9 @@
 .statusBanner {
   margin: 0 22px 12px;
   padding: 8px 12px;
-  border-left: 2px solid var(--dsw-alias-state-success-primary);
-  border-radius: 0 var(--dsw-radius-sm) var(--dsw-radius-sm) 0;
-  background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 8%, var(--companion-sheet-well, var(--dsw-alias-bg-layer-2)));
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 8%, var(--dsw-alias-bg-layer-2));
   color: var(--health-success-ink);
   font-size: 12.5px;
   line-height: 1.5;
@@ -475,9 +474,9 @@
 .errorBanner {
   margin: 0 22px 12px;
   padding: 8px 12px;
-  border-left: 2px solid var(--dsw-alias-state-error-primary);
-  border-radius: 0 var(--dsw-radius-sm) var(--dsw-radius-sm) 0;
-  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 8%, var(--companion-sheet-well, var(--dsw-alias-bg-layer-2)));
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 8%, var(--dsw-alias-bg-layer-2));
   color: var(--health-error-ink);
   font-size: 12.5px;
   line-height: 1.5;
@@ -506,6 +505,8 @@
 }
 
 .accordionSummary {
+  min-height: 44px;
+  box-sizing: border-box;
   list-style: none;
   display: flex;
   align-items: center;
@@ -514,7 +515,7 @@
   color: var(--health-ink-2);
   font-size: 12.5px;
   line-height: 1.4;
-  font-weight: 600;
+  font-weight: 500;
   cursor: pointer;
   user-select: none;
 }
@@ -626,7 +627,7 @@
 }
 
 .metaTone {
-  font-weight: 600;
+  font-weight: 500;
   color: var(--health-ink-1);
 }
 
@@ -645,7 +646,7 @@
 .metaSignal {
   padding: 1px 7px;
   border-radius: var(--dsw-radius-xs);
-  background: color-mix(in srgb, var(--avenlo-hue-coral, var(--dsw-alias-state-error-primary)) 9%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 9%, transparent);
   color: var(--health-error-ink);
   font-size: 12px;
   font-weight: 500;
@@ -679,15 +680,14 @@
   flex-direction: column;
   gap: 3px;
   padding: 10px 14px;
-  border-radius: var(--dsw-radius-md);
-  background: var(--companion-sheet-well, var(--dsw-alias-bg-layer-2));
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
 }
 
 .mergedPreviewLabel {
   color: var(--health-ink-3);
   font-size: 11.5px;
   line-height: 1.35;
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .mergedPreviewText {
@@ -704,8 +704,7 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 0;
-  border-radius: var(--dsw-radius-md);
-  background: var(--companion-sheet-well, var(--dsw-alias-bg-layer-2));
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
   overflow: clip;
 }
 
@@ -725,25 +724,20 @@
   font-weight: 450;
 }
 
-.compareCellNewer {
-  background: color-mix(in srgb, var(--avenlo-hue-jade, var(--dsw-alias-state-success-primary)) 6.5%, var(--companion-sheet-bg, var(--dsw-alias-bg-layer-1)));
-  border-left: 2px solid color-mix(in srgb, var(--avenlo-hue-jade, var(--dsw-alias-state-success-primary)) 58%, transparent);
-}
-
 .compareCellNewer .compareLabel {
   color: var(--health-success-ink);
 }
 
 .compareCellNewer .compareText {
   color: var(--health-ink-1);
-  font-weight: 550;
+  font-weight: 500;
 }
 
 .compareLabel {
   color: var(--health-ink-3);
   font-size: 11.5px;
   line-height: 1.35;
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .compareText,
@@ -778,9 +772,9 @@
   justify-content: center;
   min-height: 28px;
   padding: 0 11px;
-  border: 0.5px solid var(--companion-sheet-stroke, var(--dsw-alias-border-l2));
+  border: 0.5px solid var(--dsw-alias-border-l2);
   border-radius: var(--dsw-radius-md);
-  background: var(--companion-sheet-bg, var(--dsw-alias-bg-layer-1));
+  background: var(--dsw-alias-bg-layer-1);
   color: var(--health-ink-1);
   font: inherit;
   font-size: 12px;
@@ -792,13 +786,13 @@
 
 .inlineActionPrimary {
   border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, var(--dsw-alias-label-primary)) 32%, transparent);
-  background: color-mix(in srgb, var(--dsw-alias-brand-primary, var(--dsw-alias-label-primary)) 10%, var(--companion-sheet-bg, var(--dsw-alias-bg-layer-1)));
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary, var(--dsw-alias-label-primary)) 10%, var(--dsw-alias-bg-layer-1));
   color: var(--dsw-alias-brand-primary, var(--health-ink-1));
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .inlineActionDanger {
-  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 42%, var(--dsw-alias-border-l2));
+  border-color: var(--dsw-alias-border-l2);
   color: var(--health-error-ink);
 }
 
@@ -826,9 +820,9 @@
   gap: 7px;
   max-width: 100%;
   padding: 5px 11px;
-  border: 0.5px solid var(--companion-sheet-stroke, var(--dsw-alias-border-l2));
+  border: 0.5px solid var(--dsw-alias-border-l2);
   border-radius: var(--dsw-radius-sm);
-  background: var(--companion-sheet-well, var(--dsw-alias-bg-layer-2));
+  background: var(--dsw-alias-bg-layer-2);
   color: var(--health-ink-1);
   font: inherit;
   font-size: 12.5px;
@@ -843,19 +837,19 @@
   height: 6px;
   border-radius: 50%;
   corner-shape: round;
-  background: var(--avenlo-hue-iris, var(--dsw-alias-label-tertiary));
+  background: var(--dsw-alias-label-tertiary);
 }
 
 .topicDot[data-domain="daily"] {
-  background: var(--avenlo-hue-amber, var(--dsw-alias-state-warn-primary));
+  background: var(--dsw-alias-state-warn-primary);
 }
 
 .topicDot[data-domain="project"] {
-  background: var(--avenlo-hue-iris, var(--dsw-alias-label-secondary));
+  background: var(--dsw-alias-label-secondary);
 }
 
 .topicDot[data-domain="study"] {
-  background: var(--avenlo-hue-jade, var(--dsw-alias-state-success-primary));
+  background: var(--dsw-alias-state-success-primary);
 }
 
 .topicChipStatic {
@@ -881,7 +875,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-@container (max-width: 719px) {
+@container (max-width: 899px) {
   .heroBar {
     padding: 13px 16px;
     gap: 12px 12px;
@@ -933,16 +927,20 @@
   }
 
   .compareCellOlder {
+    border-right: 0.5px solid var(--dsw-alias-border-l2);
     border-bottom: 0;
   }
 }
 
-@container (min-width: 720px) {
+@container (min-width: 900px) {
   .heroBar {
     display: grid;
     grid-template-columns: auto minmax(0, 1fr) auto;
-    align-items: center;
     gap: 24px;
+  }
+
+  .heroBar:has(.emptyHint) {
+    grid-template-columns: minmax(0, 1fr) auto;
   }
 
   .kpiStrip {
@@ -1013,7 +1011,7 @@
   }
 
   .inlineActionPrimary:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--dsw-alias-brand-primary, var(--dsw-alias-label-primary)) 16%, var(--companion-sheet-bg, var(--dsw-alias-bg-layer-1)));
+    background: color-mix(in srgb, var(--dsw-alias-brand-primary, var(--dsw-alias-label-primary)) 16%, var(--dsw-alias-bg-layer-1));
     border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, var(--dsw-alias-label-primary)) 46%, transparent);
     color: var(--dsw-alias-brand-primary, var(--health-ink-1));
   }

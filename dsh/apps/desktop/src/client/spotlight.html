@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'">
+  <title>Avenlo Ghost Spotlight</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      background: transparent;
+      overflow: hidden;
+      pointer-events: none;
+      user-select: none;
+      font-family: "Microsoft YaHei UI", "Segoe UI", "PingFang SC", system-ui, sans-serif;
+    }
+    #spotlight-root {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+    #spotlight-root[data-visible="false"] {
+      opacity: 0;
+    }
+    .spotlight-badge {
+      position: absolute;
+      top: 4px;
+      left: 12px;
+      max-width: calc(100% - 24px);
+      height: 22px;
+      padding: 0 10px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.88);
+      border: 1px solid rgba(56, 189, 248, 0.55);
+      color: #f8fafc;
+      font-size: 11.5px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      box-shadow: 0 4px 14px rgba(15, 23, 42, 0.28);
+    }
+    .spotlight-badge[hidden] {
+      display: none;
+    }
+    .spotlight-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      flex: none;
+      background: #38bdf8;
+      box-shadow: 0 0 8px rgba(56, 189, 248, 0.9);
+      animation: spotlightDotPulse 1.4s ease-in-out infinite;
+    }
+    .spotlight-frame {
+      position: absolute;
+      top: 32px;
+      left: 12px;
+      right: 12px;
+      bottom: 12px;
+      border-radius: 10px;
+      border: 2px solid rgba(56, 189, 248, 0.92);
+      box-shadow:
+        0 0 0 2px rgba(14, 165, 233, 0.22),
+        0 0 18px rgba(56, 189, 248, 0.42),
+        inset 0 0 12px rgba(56, 189, 248, 0.14);
+      animation: spotlightFramePulse 1.6s ease-in-out infinite;
+    }
+    #spotlight-root[data-phase="paused"] .spotlight-frame {
+      border-color: rgba(245, 158, 11, 0.92);
+      box-shadow:
+        0 0 0 2px rgba(245, 158, 11, 0.2),
+        0 0 14px rgba(245, 158, 11, 0.35);
+      animation: none;
+    }
+    #spotlight-root[data-phase="paused"] .spotlight-badge {
+      border-color: rgba(245, 158, 11, 0.65);
+    }
+    #spotlight-root[data-phase="paused"] .spotlight-dot {
+      background: #f59e0b;
+      box-shadow: 0 0 6px rgba(245, 158, 11, 0.85);
+      animation: none;
+    }
+    @keyframes spotlightFramePulse {
+      0%, 100% {
+        box-shadow:
+          0 0 0 2px rgba(14, 165, 233, 0.22),
+          0 0 16px rgba(56, 189, 248, 0.38),
+          inset 0 0 10px rgba(56, 189, 248, 0.12);
+      }
+      50% {
+        box-shadow:
+          0 0 0 4px rgba(56, 189, 248, 0.3),
+          0 0 24px rgba(56, 189, 248, 0.6),
+          inset 0 0 16px rgba(56, 189, 248, 0.2);
+      }
+    }
+    @keyframes spotlightDotPulse {
+      0%, 100% { opacity: 0.72; transform: scale(0.92); }
+      50% { opacity: 1; transform: scale(1.1); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .spotlight-frame,
+      .spotlight-dot {
+        animation: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div id="spotlight-root" data-phase="spotlight" data-visible="false" aria-hidden="true">
+    <div id="spotlight-badge" class="spotlight-badge" hidden>
+      <span class="spotlight-dot"></span>
+      <span id="spotlight-label">Avenlo 协同操作中</span>
+    </div>
+    <div id="spotlight-frame" class="spotlight-frame"></div>
+  </div>
+  <script type="module" src="./spotlight.js"></script>
+</body>
+</html>

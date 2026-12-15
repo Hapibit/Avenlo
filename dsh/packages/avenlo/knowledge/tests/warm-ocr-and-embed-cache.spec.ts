@@ -280,6 +280,13 @@ describe('PersistentLocalPdfOcrHost', () => {
       await expect(activeJob).rejects.toBe(activeReason)
       expect(factory.workers[0]?.killSignals).toEqual(['SIGKILL'])
 
+      const stringAbortCtrl = new AbortController()
+      const stringAbortedQueued = host.recognize(configA, pdfBytes, [2], stringAbortCtrl.signal)
+      stringAbortCtrl.abort('queued string abort')
+      await expect(stringAbortedQueued).rejects.toSatisfy(
+        (err: unknown) => err instanceof Error && err.name === 'AbortError' && err.message === 'queued string abort',
+      )
+
       // Surviving queued job spawns worker #2 cleanly.
       await vi.waitFor(() => {
         expect(factory.workers).toHaveLength(2)
@@ -585,6 +592,18 @@ describe('QueryEmbeddingCache and knowledge store query caching', () => {
     })
     expect(upstreamCalls).toBe(3)
     expect(fresh).toEqual([0, 1])
+
+    const stringCtrl = new AbortController()
+    const oversizedReq = cache.getOrFetch(
+      'm1',
+      'z'.repeat(8_193),
+      () => new Promise<number[]>(() => {}),
+      stringCtrl.signal,
+    )
+    stringCtrl.abort('cache string abort')
+    await expect(oversizedReq).rejects.toSatisfy(
+      (err: unknown) => err instanceof Error && err.name === 'AbortError' && err.message === 'cache string abort',
+    )
   })
 
   it('enforces TTL expiration, LRU eviction order, and never caches failures or invalid vectors', async () => {

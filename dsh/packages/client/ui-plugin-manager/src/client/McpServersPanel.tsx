@@ -1,8 +1,4 @@
-/**
- * Graphical MCP tool server manager and one-click diagnostics view.
- * Renders cleanly both inside the Plugins page tab (`plugins.tab`) and as a
- * standalone Settings section (`settings.section`).
- */
+/** MCP tool server management and diagnostics for the Plugins page. */
 
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import clsx from 'clsx'
@@ -42,10 +38,7 @@ import css from './McpServersPanel.module.css'
 type Translate = (key: PluginManagerLocaleKey, params?: Record<string, string>) => string
 
 /** Props injected by slot rendering into the MCP management panel. */
-export type McpServersPanelProps = InjectFace<McpServersFace> & PropsLocale<'pluginManager'> & {
-  /** Compact spacing variant when hosted inside the Settings modal column. */
-  readonly variant?: 'tab' | 'settings'
-}
+export type McpServersPanelProps = InjectFace<McpServersFace> & PropsLocale<'pluginManager'>
 
 interface KvDraftRow {
   readonly id: number
@@ -223,7 +216,7 @@ function ServerCard({
           <p className={css.toolsEmpty}>{t('mcpToolsEmpty')}</p>
         ) : (
           <ul className={css.toolsList}>
-            {server.tools.map((tool) => (
+            {server.tools.map(tool => (
               <li key={tool.publicName} className={css.toolItem}>
                 <span className={css.toolName}>{tool.name}</span>
                 <p className={css.toolDesc}>
@@ -279,16 +272,16 @@ function AddServerModal({
   }, [open])
 
   const addKvRow = (): void => {
-    setKvRows((rows) => [...rows, { id: nextRowId, key: '', value: '' }])
-    setNextRowId((id) => id + 1)
+    setKvRows(rows => [...rows, { id: nextRowId, key: '', value: '' }])
+    setNextRowId(id => id + 1)
   }
 
   const updateKvRow = (id: number, field: 'key' | 'value', nextValue: string): void => {
-    setKvRows((rows) => rows.map((row) => (row.id === id ? { ...row, [field]: nextValue } : row)))
+    setKvRows(rows => rows.map(row => (row.id === id ? { ...row, [field]: nextValue } : row)))
   }
 
   const removeKvRow = (id: number): void => {
-    setKvRows((rows) => rows.filter((row) => row.id !== id))
+    setKvRows(rows => rows.filter(row => row.id !== id))
   }
 
   const handleSubmit = async (event: FormEvent): Promise<void> => {
@@ -367,7 +360,7 @@ function AddServerModal({
       title={t('mcpAddTitle')}
       description={t('mcpAddDescription')}
       closeLabel={t('close')}
-      className={clsx(css.glassModal)}
+      className={clsx(css.modal)}
       contentClassName={clsx(css.modalScroll)}
       footer={(
         <div className={css.modalFooter}>
@@ -544,7 +537,6 @@ export function McpServersPanel({
   confirmDelete,
   dismissNotice,
   t,
-  variant = 'tab',
 }: McpServersPanelProps): ReactNode {
   const state = useMcpServers(current => current)
   const initialStatusRef = useRef(state.status)
@@ -575,13 +567,13 @@ export function McpServersPanel({
     }
   }, [refresh])
 
-  const connectedCount = state.servers.filter((server) => server.status === 'connected').length
+  const connectedCount = state.servers.filter(server => server.status === 'connected').length
   const totalTools = state.servers.reduce((acc, server) => acc + server.toolCount, 0)
   const canAdd = state.status === 'ready' && state.writable
 
   return (
     <section
-      className={clsx(css.panel, variant === 'settings' && css.panelSettings)}
+      className={css.panel}
       data-mcp-servers-panel
       aria-busy={state.status === 'loading' || state.refreshing}
     >
@@ -592,17 +584,20 @@ export function McpServersPanel({
         </div>
         <div className={css.actions}>
           <Button
-            variant="outline"
+            variant="ghost"
             size="sm"
+            className={css.refresh}
+            aria-label={t('mcpRefresh')}
             disabled={state.status === 'loading' || state.refreshing || state.status === 'unavailable'}
             icon={state.refreshing ? <StateDot state="ongoing" size={14} /> : <IconRefreshOutlineRegular size={13} />}
             onClick={refresh}
           >
-            {t('mcpRefresh')}
+            <span className={css.refreshLabel}>{t('mcpRefresh')}</span>
           </Button>
           <Button
             variant="primary"
             size="sm"
+            className={css.addServer}
             disabled={!canAdd}
             icon={<IconPlusOutlineRegular size={13} />}
             onClick={openAdd}
@@ -672,23 +667,13 @@ export function McpServersPanel({
               <span>{t('mcpEmptyExampleRemote')}</span>
             </div>
           </div>
-          {canAdd && (
-            <Button
-              variant="primary"
-              size="sm"
-              icon={<IconPlusOutlineRegular size={13} />}
-              onClick={openAdd}
-            >
-              {t('mcpAddServer')}
-            </Button>
-          )}
           <p className={css.syncHint}>{t('mcpSyncConfigHint')}</p>
         </div>
       )}
 
       {state.status === 'ready' && state.servers.length > 0 && (
         <ul className={css.list}>
-          {state.servers.map((server) => (
+          {state.servers.map(server => (
             <ServerCard
               key={server.id}
               server={server}
@@ -720,7 +705,7 @@ export function McpServersPanel({
         title={state.deleteTarget !== null ? t('mcpDeleteConfirmTitle', { name: state.deleteTarget.serverName }) : ''}
         description={t('mcpDeleteConfirmDescription')}
         closeLabel={t('close')}
-        className={clsx(css.glassModal, css.confirmModal)}
+        className={clsx(css.modal, css.confirmModal)}
         footer={(
           <div className={css.modalFooter}>
             <Button variant="outline" size="sm" disabled={state.deleting} onClick={cancelDelete}>
@@ -749,9 +734,4 @@ export function McpServersPanel({
       )}
     </section>
   )
-}
-
-/** Settings-hosted wrapper passing compact settings spacing to {@link McpServersPanel}. */
-export function McpServersSettingsSection(props: McpServersPanelProps): ReactNode {
-  return <McpServersPanel {...props} variant="settings" />
 }

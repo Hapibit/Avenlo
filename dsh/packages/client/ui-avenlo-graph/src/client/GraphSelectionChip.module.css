@@ -1,19 +1,29 @@
 /* 输入区图选区提示：紧凑胶囊，宽度封顶避免挤压输入区。 */
 .chip {
+  box-sizing: border-box;
   display: inline-flex;
   min-width: 0;
-  max-width: min(100%, 220px);
+  max-width: min(100%, 164px);
+  height: 26px;
   align-items: center;
-  gap: 5px;
-  padding: 2px 4px 2px 8px;
-  border: 0.5px solid var(--dsw-alias-border-l3);
+  gap: 4px;
+  padding: 0 4px 0 8px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
   border-radius: 999px;
   corner-shape: round;
   background: var(--dsw-alias-bg-layer-1);
+  background-clip: padding-box;
   color: var(--dsw-alias-label-secondary);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   line-height: 18px;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+@media (forced-colors: active) {
+  .chip {
+    border: 1px solid CanvasText;
+  }
 }
 
 .dot {
@@ -32,6 +42,18 @@
   gap: 4px;
   overflow: hidden;
   white-space: nowrap;
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
 }
 
 .name {
@@ -88,9 +110,15 @@
   }
 }
 
-@container (max-width: 760px) {
+@container (min-width: 520px) {
   .chip {
-    max-width: 152px;
+    max-width: min(100%, 240px);
+  }
+}
+
+@container (max-width: 340px) {
+  .chip {
+    max-width: 140px;
   }
 
   .counts {

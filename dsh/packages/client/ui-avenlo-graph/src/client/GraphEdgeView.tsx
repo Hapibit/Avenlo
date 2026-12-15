@@ -13,15 +13,16 @@ import {
 import {
   buildGraphEdgeRoutingHints,
   computeOrthogonalEdgePath,
+  createGraphNodeSpatialIndex,
   DEFAULT_NODE_HEIGHT,
   DEFAULT_NODE_WIDTH,
-  parallelEdgeSlot,
   routeEdge,
   shouldRouteVertically,
   type EdgeRouteBox,
   type EdgeRoutingMode,
   type GraphEdgeRoutingHint,
   type GraphNodeHintBox,
+  type GraphNodeSpatialIndex,
 } from './edge-path.ts'
 import { GraphCanvasActions, GraphFlowHighlightContext } from './canvas-actions.ts'
 import type { GraphEdge } from './graph.ts'
@@ -32,54 +33,81 @@ import css from './GraphEdgeView.module.css'
 /** 画布边路由模式上下文；默认使用正交圆角折线。 */
 export const EdgeRoutingContext = createContext<EdgeRoutingMode>('orthogonal')
 
-interface CachedEdgeHints {
-  readonly nodeLookup: ReadonlyMap<string, InternalNode>
-  readonly layoutSignature: string
+interface CachedNodeGeometry {
+  readonly x: number
+  readonly y: number
+  readonly width: number
+  readonly height: number
+  readonly isFrame: boolean
+}
+
+interface CachedEdgeRouting {
+  nodeLookup: ReadonlyMap<string, InternalNode>
+  readonly nodeGeometry: Map<string, CachedNodeGeometry>
   readonly routingMode: EdgeRoutingMode
+  readonly nodeIndex: GraphNodeSpatialIndex
   readonly hints: ReadonlyMap<string, GraphEdgeRoutingHint>
 }
 
-const edgeHintsCache = new WeakMap<readonly Edge[], CachedEdgeHints>()
+const edgeHintsCache = new WeakMap<readonly Edge[], CachedEdgeRouting>()
 
-function computeLayoutSignature(nodeLookup: ReadonlyMap<string, InternalNode>): string {
-  const parts: string[] = []
+function matchesNodeGeometry(
+  nodeLookup: ReadonlyMap<string, InternalNode>,
+  cachedGeometry: ReadonlyMap<string, CachedNodeGeometry>,
+): boolean {
+  if (nodeLookup.size !== cachedGeometry.size) return false
   for (const node of nodeLookup.values()) {
+    const prev = cachedGeometry.get(node.id)
+    if (prev === undefined) return false
     const pos = node.internals.positionAbsolute
-    const w = node.measured.width ?? node.width ?? DEFAULT_NODE_WIDTH
-    const h = node.measured.height ?? node.height ?? DEFAULT_NODE_HEIGHT
-    parts.push(`${node.id}:${Math.round(pos.x)},${Math.round(pos.y)},${Math.round(w)},${Math.round(h)}`)
+    const isFrame = node.type === 'frame'
+    const w = node.measured.width ?? node.width ?? (isFrame ? DEFAULT_NODE_WIDTH : 220)
+    const h = node.measured.height ?? node.height ?? (isFrame ? DEFAULT_NODE_HEIGHT : 96)
+    if (
+      Math.round(pos.x) !== Math.round(prev.x)
+      || Math.round(pos.y) !== Math.round(prev.y)
+      || Math.round(w) !== Math.round(prev.width)
+      || Math.round(h) !== Math.round(prev.height)
+      || isFrame !== prev.isFrame
+    ) {
+      return false
+    }
   }
-  return parts.join(';')
+  return true
 }
 
-function getCachedEdgeRoutingHints(
+function getCachedEdgeRouting(
   edges: readonly Edge[],
   nodeLookup: ReadonlyMap<string, InternalNode>,
   routingMode: EdgeRoutingMode,
-): ReadonlyMap<string, GraphEdgeRoutingHint> {
-  const layoutSignature = computeLayoutSignature(nodeLookup)
+): CachedEdgeRouting {
   const cached = edgeHintsCache.get(edges)
-  if (
-    cached !== undefined
-    && cached.nodeLookup === nodeLookup
-    && cached.layoutSignature === layoutSignature
-    && cached.routingMode === routingMode
-  ) {
-    return cached.hints
+  if (cached !== undefined && cached.routingMode === routingMode) {
+    if (cached.nodeLookup === nodeLookup) return cached
+    if (matchesNodeGeometry(nodeLookup, cached.nodeGeometry)) {
+      cached.nodeLookup = nodeLookup
+      return cached
+    }
   }
   const nodes = new Map<string, GraphNodeHintBox>()
+  const nodeGeometry = new Map<string, CachedNodeGeometry>()
   for (const node of nodeLookup.values()) {
     const pos = node.internals.positionAbsolute
     const isFrame = node.type === 'frame'
-    nodes.set(node.id, {
+    const width = node.measured.width ?? node.width ?? (isFrame ? DEFAULT_NODE_WIDTH : 220)
+    const height = node.measured.height ?? node.height ?? (isFrame ? DEFAULT_NODE_HEIGHT : 96)
+    const box: GraphNodeHintBox = {
       id: node.id,
       x: pos.x,
       y: pos.y,
-      width: node.measured.width ?? node.width ?? (isFrame ? DEFAULT_NODE_WIDTH : 220),
-      height: node.measured.height ?? node.height ?? (isFrame ? DEFAULT_NODE_HEIGHT : 96),
+      width,
+      height,
       isFrame,
-    })
+    }
+    nodes.set(node.id, box)
+    nodeGeometry.set(node.id, { x: pos.x, y: pos.y, width, height, isFrame })
   }
+  const nodeIndex = createGraphNodeSpatialIndex(nodes)
   const hintEdges = edges.map(edge => ({
     id: edge.id,
     source: edge.source,
@@ -93,9 +121,10 @@ function getCachedEdgeRoutingHints(
         : undefined,
     hidden: edge.hidden === true,
   }))
-  const hints = buildGraphEdgeRoutingHints({ edges: hintEdges, nodes, routingMode })
-  edgeHintsCache.set(edges, { nodeLookup, layoutSignature, routingMode, hints })
-  return hints
+  const hints = buildGraphEdgeRoutingHints({ edges: hintEdges, nodes, routingMode }, nodeIndex)
+  const entry: CachedEdgeRouting = { nodeLookup, nodeGeometry, routingMode, nodeIndex, hints }
+  edgeHintsCache.set(edges, entry)
+  return entry
 }
 
 /** Localized accessibility getters for edges, installed at plugin startup. */
@@ -155,58 +184,37 @@ export const GraphEdgeView = memo(function GraphEdgeView({
   }
   const nodeLookup = useStore(state => state.nodeLookup)
   const edges = useStore(state => state.edges)
-  const parallelOffset = useStore((state) => {
-    let siblings = 0
-    for (const edge of state.edges) {
-      if (edge.hidden) continue
-      if (
-        (edge.source === source && edge.target === target)
-        || (edge.source === target && edge.target === source)
-      ) {
-        siblings += 1
-      }
-    }
-    if (siblings <= 1) return 0
-    return parallelEdgeSlot(
-      state.edges.filter(edge => !edge.hidden),
-      id,
-      source,
-      target,
-    )
-  })
   const [path, labelX, labelY] = useMemo(() => {
-    const obstacles: EdgeRouteBox[] = []
+    const routing = getCachedEdgeRouting(edges, nodeLookup, routingMode)
+    const hint = routing.hints.get(id)
+    const parallelOffset = hint?.parallelOffset ?? 0
+    const sourceNode = nodeLookup.get(source)
+    const targetNode = nodeLookup.get(target)
+    const sourceWidth = sourceNode?.measured.width
+    const targetWidth = targetNode?.measured.width
     const endpointBoxes: EdgeRouteBox[] = []
-    let sourceWidth: number | undefined
-    let targetWidth: number | undefined
+    if (sourceNode !== undefined) {
+      endpointBoxes.push({
+        x: sourceNode.internals.positionAbsolute.x,
+        y: sourceNode.internals.positionAbsolute.y,
+        width: sourceNode.measured.width ?? DEFAULT_NODE_WIDTH,
+        height: sourceNode.measured.height ?? DEFAULT_NODE_HEIGHT,
+      })
+    }
+    if (targetNode !== undefined && targetNode !== sourceNode) {
+      endpointBoxes.push({
+        x: targetNode.internals.positionAbsolute.x,
+        y: targetNode.internals.positionAbsolute.y,
+        width: targetNode.measured.width ?? DEFAULT_NODE_WIDTH,
+        height: targetNode.measured.height ?? DEFAULT_NODE_HEIGHT,
+      })
+    }
     let effSourceX = sourceX
     let effSourceY = sourceY
     let effTargetX = targetX
     let effTargetY = targetY
     let effSourcePos = sourcePosition
     let effTargetPos = targetPosition
-    for (const node of nodeLookup.values()) {
-      if (node.id === source || node.id === target) {
-        if (node.id === source) sourceWidth = node.measured.width
-        if (node.id === target) targetWidth = node.measured.width
-        endpointBoxes.push({
-          x: node.internals.positionAbsolute.x,
-          y: node.internals.positionAbsolute.y,
-          width: node.measured.width ?? DEFAULT_NODE_WIDTH,
-          height: node.measured.height ?? DEFAULT_NODE_HEIGHT,
-        })
-        continue
-      }
-      if (node.type === 'frame') continue
-      obstacles.push({
-        x: node.internals.positionAbsolute.x,
-        y: node.internals.positionAbsolute.y,
-        width: node.measured.width ?? DEFAULT_NODE_WIDTH,
-        height: node.measured.height ?? DEFAULT_NODE_HEIGHT,
-      })
-    }
-    const sourceNode = nodeLookup.get(source)
-    const targetNode = nodeLookup.get(target)
     if (
       (sourceHandleId === null || sourceHandleId === undefined)
       && (targetHandleId === null || targetHandleId === undefined)
@@ -242,7 +250,28 @@ export const GraphEdgeView = memo(function GraphEdgeView({
         }
       }
     }
-    const hint = getCachedEdgeRoutingHints(edges, nodeLookup, routingMode).get(id)
+    if (
+      hint?.routedPath !== undefined
+      && hint.routedAnchors !== undefined
+      && (sourceHandleId === null || sourceHandleId === undefined)
+      && (targetHandleId === null || targetHandleId === undefined)
+      && Math.abs(effSourceX - hint.routedAnchors[0]) < 0.5
+      && Math.abs(effSourceY - hint.routedAnchors[1]) < 0.5
+      && Math.abs(effTargetX - hint.routedAnchors[2]) < 0.5
+      && Math.abs(effTargetY - hint.routedAnchors[3]) < 0.5
+    ) {
+      return hint.routedPath
+    }
+    const obstacles = routing.nodeIndex.queryObstacles(
+      effSourceX,
+      effSourceY,
+      effTargetX,
+      effTargetY,
+      source,
+      target,
+      routingMode,
+      parallelOffset,
+    )
     const params = {
       sourceX: effSourceX,
       sourceY: effSourceY,
@@ -263,7 +292,7 @@ export const GraphEdgeView = memo(function GraphEdgeView({
   }, [
     edges, id, nodeLookup, source, target, sourceHandleId, targetHandleId,
     sourceX, sourceY, sourcePosition, targetX, targetY, targetPosition,
-    parallelOffset, routingMode,
+    routingMode,
   ])
   const hasLabel = label !== undefined && label !== null && label !== ''
   const showLabelPill = hasLabel && zoomTier === 'work'

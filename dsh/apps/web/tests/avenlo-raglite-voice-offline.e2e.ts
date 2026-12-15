@@ -116,7 +116,7 @@ class OfflineVoiceModel extends LlmAdapter {
   readonly reads: KnowledgeReadResult[] = []
   override async listModels(provider: string) { return [{ provider, id: MODEL, name: MODEL }] }
 
-  override async *stream({ messages }: GenerateOptions): AsyncIterable<StreamChunk> {
+  override async *stream({ messages, tools }: GenerateOptions): AsyncIterable<StreamChunk> {
     const read = toolPayload(messages, READ)
     if (read !== undefined) {
       const original = JSON.parse(read) as KnowledgeReadResult
@@ -134,6 +134,9 @@ class OfflineVoiceModel extends LlmAdapter {
     if (search === undefined) {
       const user = messages.findLast(message => message.role === 'user' && message.source?.kind === 'user')
       if (user?.content[0]?.type !== 'text' || user.content[0].text !== QUESTION) throw new Error('Voice input did not reach this Session')
+      if (tools !== undefined && (!tools.some(tool => tool.name === 'avenlo_kb_search') || !tools.some(tool => tool.name === 'avenlo_kb_read'))) {
+        throw new Error(`Expected prewarmed KB tools for voice question, got: ${tools.map(tool => tool.name).join(', ')}`)
+      }
       yield* call(SEARCH, 'avenlo_kb_search', { query: QUERY })
       return
     }

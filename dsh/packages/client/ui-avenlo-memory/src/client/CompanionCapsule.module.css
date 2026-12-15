@@ -103,12 +103,32 @@
   padding: 0 5px;
   border-radius: 999px;
   corner-shape: round;
-  background: var(--dsw-static-deepseek-500, #3b66f5);
-  color: var(--dsw-static-neutral-00, #ffffff);
+  background: var(--dsw-alias-state-business-primary);
+  color: var(--dsw-static-neutral-00);
   font-size: 12px;
   font-weight: 600;
   line-height: 1;
   font-variant-numeric: tabular-nums;
+}
+
+.lensTag {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  corner-shape: round;
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent);
+  color: var(--dsw-alias-state-business-primary);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.lensTag[data-lens="incognito"] {
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 14%, transparent);
+  color: var(--dsw-alias-state-warn-primary);
 }
 
 .popover {
@@ -120,18 +140,28 @@
   max-height: min(660px, calc(100vh - 96px));
   overflow: auto;
   padding: 16px;
-  border: 0;
-  --dsw-elevation-stroke-color: var(--dsw-alias-border-l2);
+  border: 0.5px solid var(--dsw-alias-border-l2);
   --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
   --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
   border-radius: var(--dsw-radius-lg);
-  background: var(--dsw-specific-menu);
-  backdrop-filter: var(--dsw-menu-backdrop-filter);
+  background: var(--dsw-alias-bg-layer-1);
   color: var(--dsw-alias-label-primary);
-  box-shadow: var(--dsw-elevation-prominent);
   font: inherit;
   font-size: 13px;
   line-height: 1.55;
+  transform-origin: top right;
+  animation: capsulePopoverEnter 170ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes capsulePopoverEnter {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }
 
 .deck {
@@ -200,6 +230,7 @@
 }
 
 .vibeRow {
+  position: relative;
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 4px;
@@ -208,10 +239,28 @@
   border: 0;
   min-inline-size: 0;
   border-radius: var(--dsw-radius-md);
-  background: color-mix(in srgb, var(--dsw-alias-label-primary) 5.5%, transparent);
+  background: var(--dsw-alias-settings-well-fill);
+}
+
+.slidingPill {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 3px;
+  z-index: 0;
+  pointer-events: none;
+  width: calc((100% - 6px - (var(--seg-count, 4) - 1) * 4px) / var(--seg-count, 4));
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-settings-segment-active);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--dsw-alias-label-primary) 10%, transparent),
+    0 0 0 0.5px var(--dsw-alias-border-l1);
+  transform: translate3d(calc(var(--seg-index, 0) * (100% + 4px)), 0, 0);
+  transition: transform 260ms cubic-bezier(0.34, 1.38, 0.64, 1);
 }
 
 .vibePill {
+  position: relative;
+  z-index: 1;
   box-sizing: border-box;
   min-height: 30px;
   padding: 4px 6px;
@@ -229,17 +278,17 @@
 }
 
 .vibePill[aria-pressed="true"] {
-  background: var(--dsw-alias-bg-layer-1);
+  background: var(--dsw-alias-settings-segment-active);
   color: var(--dsw-alias-label-primary);
   font-weight: 600;
   box-shadow: 0 1px 2px color-mix(in srgb, var(--dsw-alias-label-primary) 10%, transparent),
-    0 0 0 0.5px var(--dsw-alias-border-l2);
+    0 0 0 0.5px var(--dsw-alias-border-l1);
 }
 
-:global(body[data-ds-dark-theme]) .vibePill[aria-pressed="true"] {
-  background: var(--dsw-alias-bg-layer-3);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35),
-    inset 0 0.5px 0 rgba(255, 255, 255, 0.08);
+.vibeRow[data-has-sliding-pill="true"] .vibePill[aria-pressed="true"],
+.lensRow[data-has-sliding-pill="true"] .vibePill[aria-pressed="true"] {
+  background: transparent;
+  box-shadow: none;
 }
 
 .vibeDesc {
@@ -553,11 +602,100 @@
   }
 }
 
+.lensSection {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 0 9px;
+  margin-bottom: 8px;
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
+  border-bottom: 0.5px solid var(--dsw-alias-border-l1);
+}
+
+.lensRow {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  margin: 0;
+  padding: 3px;
+  border: 0;
+  min-inline-size: 0;
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-settings-well-fill);
+}
+
+.studyDisclosure {
+  padding-top: 8px;
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
+}
+
+.studyDisclosureSummary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 28px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.studyDisclosureSummary::-webkit-details-marker {
+  display: none;
+}
+
+.studyDisclosureSummary::after {
+  content: '';
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid var(--dsw-alias-label-tertiary);
+  border-bottom: 1.5px solid var(--dsw-alias-label-tertiary);
+  transform: rotate(-45deg);
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.studyDisclosure[open] > .studyDisclosureSummary::after {
+  transform: rotate(45deg);
+}
+
+.studyDisclosureSummary:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+  border-radius: var(--dsw-radius-sm);
+}
+
+.studyDisclosure::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+.studyDisclosure:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .studyDisclosure::details-content {
+    transition: block-size 200ms cubic-bezier(0.22, 1, 0.36, 1), content-visibility 200ms allow-discrete;
+  }
+}
+
+.studyDisclosureBody {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .breathDot {
+  .breathDot,
+  .popover {
     animation: none;
   }
 
+  .slidingPill,
+  .studyDisclosureSummary::after,
   .capsuleTrigger,
   .vibePill,
   .studioBtn,

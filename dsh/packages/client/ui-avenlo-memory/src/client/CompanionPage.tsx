@@ -90,7 +90,23 @@ export function CompanionPage({
   const [preview, setPreview] = useState<MemoryOwnerPlan | null>(null)
   const rejectingDrafts = preview?.command.kind === 'review' && preview.command.approveIds.length === 0 && preview.command.rejectIds.length > 0
   const pending = useRef<{ answer: (accepted: boolean) => void } | null>(null)
+  const pageHostRef = useRef<HTMLDivElement | null>(null)
   useEffect(() => () => { pending.current?.answer(false); pending.current = null }, [])
+  useEffect(() => {
+    const host = pageHostRef.current
+    if (host === null) return undefined
+    let scrolled = false
+    const onScroll = (): void => {
+      const next = host.scrollTop > 8
+      if (next === scrolled) return
+      scrolled = next
+      if (next) host.setAttribute('data-scrolled', 'true')
+      else host.removeAttribute('data-scrolled')
+    }
+    onScroll()
+    host.addEventListener('scroll', onScroll, { passive: true })
+    return () => { host.removeEventListener('scroll', onScroll) }
+  }, [])
   const decide = (accepted: boolean) => {
     const item = pending.current
     if (item === null) return
@@ -140,7 +156,7 @@ export function CompanionPage({
     ...(getPetDigest === undefined ? {} : { getPetDigest }),
     ...(getDailyBriefing === undefined ? {} : { getDailyBriefing }),
   }), [getLifeHeroSnapshot, getProactiveBudget, setProactiveBudget, consolidateNow, getCueStatus, getPetDigest, getDailyBriefing])
-  return <div className={css.pageHost}><main className={css.pageBody}>
+  return <div ref={pageHostRef} className={css.pageHost}><main className={css.pageBody}>
     <MemoryEntry t={t} useResource={useResource} view="owner" presentation="page"
       {...Object.keys(heroActions).length === 0 ? {} : { heroActions }}
       {...companionActions === undefined ? {} : {

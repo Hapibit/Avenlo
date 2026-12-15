@@ -106,8 +106,8 @@ const HOST_THEME_TOKENS: readonly (readonly [string, string])[] = [
   ['surface', '--dsw-alias-bg-base'],
   ['muted', '--dsw-alias-label-secondary'],
   ['border', '--dsw-alias-border-l2'],
-  ['primary', '--dsw-alias-brand-primary-new-colorprimary-new-color'],
-  ['primary-fg', '--dsw-alias-label-primary-inverted'],
+  ['primary', '--dsw-alias-button-primary-fill'],
+  ['primary-fg', '--dsw-alias-label-primary-foreground'],
 ]
 
 /** Resolved host theme variables and color scheme injected into a widget document. */

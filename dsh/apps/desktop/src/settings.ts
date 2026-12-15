@@ -1,7 +1,4 @@
-/**
- * Local Electron shell settings, loaded once per process independently of the Host.
- * Ownership: .agents/notes/implemented/architecture/2026-10-08-desktop-shell-configuration.md.
- */
+/** Local Electron shell settings, loaded once per process independently of the Host. */
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -49,8 +46,7 @@ export function readDesktopSettings(userData: string): DesktopSettings {
     try {
       console.warn(`desktop settings: ${path}: using defaults because settings could not be loaded`, error)
     } catch (_logError) {
-      // Diagnostic output is best effort; its failure must not make optional settings fatal.
-      // TODO: Persist settings diagnostics when console output is unavailable, without blocking startup.
+      // Diagnostic output is best effort; startup continues with defaults when console output is unavailable.
     }
     return defaults
   }

@@ -3,20 +3,26 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/client/ui-avenlo-observation/README.md
 /:
-  en: f19f9d35cb6a87a8
-  zh: 63e68e1b235b11d3
+  en: 11835a4c38dcb840
+  zh: 0873cdba9c7911e4
 /deepseek-ai-dsh-client-ui-avenlo-observation:
   en: fea29526231c10a1
   zh: 632f4d36bc7d6a23
 /deepseek-ai-dsh-client-ui-avenlo-observation/summary:
-  en: d9a9024f7b0f4562
-  zh: 41778734c08ae283
+  en: 0de281181588fc2e
+  zh: b10bf7bd9722e70b
 /deepseek-ai-dsh-client-ui-avenlo-observation/table-of-contents:
-  en: 78bf79e3f0e0202a
-  zh: 5d975d6826d3d0b4
+  en: 380a1094a7ebc720
+  zh: ef8db3c19daeaf4e
 /deepseek-ai-dsh-client-ui-avenlo-observation/live-stream-and-instant-revocation:
-  en: 54a2f9000ff849ec
-  zh: 4d07a87a4d438b38
+  en: 766d76118eb7f3b6
+  zh: 37c8a90b9f1e4854
+/deepseek-ai-dsh-client-ui-avenlo-observation/observation-settings-page:
+  en: b2059f631e939590
+  zh: bcb7ba7e83222974
+/deepseek-ai-dsh-client-ui-avenlo-observation/practice-boundary-capsule:
+  en: a68b942c23b28e85
+  zh: dc6017dd70ef2ad4
 /deepseek-ai-dsh-client-ui-avenlo-observation/model-experience:
   en: 215e7ba838619b7b
   zh: a311da3843709f90

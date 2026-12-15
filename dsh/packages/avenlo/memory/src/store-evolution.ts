@@ -275,7 +275,7 @@ export function invalidate(document: MemoryDocument, id: MemoryId, replacement?:
  * @param label - 告警文本中使用的实体类别标签。
  * @param issues - 收集问题的可变输出数组。
  */
-export function duplicateIdIssues(ids: readonly string[], label: string, issues: string[]): void {
+function duplicateIdIssues(ids: readonly string[], label: string, issues: string[]): void {
   const counts = new Map<string, number>()
   for (const id of ids) counts.set(id, (counts.get(id) ?? 0) + 1)
   for (const [id, count] of counts) if (count > 1) issues.push(`${label} ID 重复：${id}（${count} 次）`)

@@ -298,4 +298,49 @@ describe('voice client shortcuts and session resolution', () => {
     }
     expect(mute).not.toHaveBeenCalled()
   })
+
+  it('decorates bare /live via commandUi so /live directly toggles realtime voice calls', async () => {
+    const decorated: {
+      readonly name: string
+      available(session: { readonly sessionId: string }): boolean
+      readonly ui: { readonly kind: string; run(session: { readonly sessionId: string }): void }
+    }[] = []
+    let disposedCount = 0
+    const ctx = new ClientContext()
+    const localeKey: string = 'locale'
+    const slotsKey: string = 'slots'
+    const commandUiKey: string = 'commandUi'
+    ctx.provide(localeKey, {
+      register: () => () => {},
+      bind: () => (key: string) => key,
+    })
+    ctx.provide(slotsKey, {
+      inject: (_name: string, applySlot: () => () => void) => applySlot(),
+      register: () => () => {},
+    })
+    ctx.provide(commandUiKey, {
+      decorate: (spec: (typeof decorated)[number]) => {
+        decorated.push(spec)
+        return () => { disposedCount += 1 }
+      },
+    })
+    const fiber = ctx.plugin({ name: 'avenlo-voice-client', inject: ['slots', 'locale'], apply })
+    await fiber.await()
+
+    const control = ctx.get('avenloVoice')
+    if (control === undefined) throw new Error('expected avenloVoice service')
+    expect(decorated).toHaveLength(1)
+    const liveSpec = decorated[0]
+    expect(liveSpec?.name).toBe('live')
+    expect(liveSpec?.ui.kind).toBe('action')
+    expect(liveSpec?.available({ sessionId: '' })).toBe(false)
+    expect(liveSpec?.available({ sessionId: 'session-live-1' })).toBe(true)
+
+    const toggle = vi.spyOn(control.sessionOf('session-live-1'), 'toggle').mockResolvedValue()
+    liveSpec?.ui.run({ sessionId: 'session-live-1' })
+    expect(toggle).toHaveBeenCalledTimes(1)
+
+    await ctx.fiber.dispose()
+    expect(disposedCount).toBe(1)
+  })
 })

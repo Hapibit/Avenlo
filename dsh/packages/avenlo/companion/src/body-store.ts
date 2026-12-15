@@ -12,12 +12,13 @@ import {
   builtinBodyState,
   circadianBodyPhysiology,
   initialBodyState,
+  projectBodyCueSummary,
   projectBodyState,
   rerollBodyState,
   settlePhysiology,
   validateBodyInputs,
 } from './body-state.ts'
-import type { BodyAction, BodyInteractionKind, BodyOverview, BodyPhysiology, BodySchedule, BodyUpdate, CanonicalVitals, DailyBody, HomeBodyConfig, HomeBodyState } from './body-state.ts'
+import type { BodyAction, BodyCueSummary, BodyInteractionKind, BodyOverview, BodyPhysiology, BodySchedule, BodyUpdate, CanonicalVitals, DailyBody, HomeBodyConfig, HomeBodyState } from './body-state.ts'
 
 const counterFields = ['petCount', 'sootheCount', 'treatCount', 'tailSlapCount'] as const
 const configFields = [
@@ -239,6 +240,48 @@ export class HomeBodyStore {
    * @returns 当前用户是否开启模拟身体。
    */
   enabled(): boolean { return this.state.config.enabled }
+
+  /** 只读获取当前身体设置浅副本，跳过递质结算与整态深克隆。
+   * @returns 当前身体配置浅副本。
+   */
+  configSnapshot(): HomeBodyConfig {
+    return { ...this.state.config }
+  }
+
+  /** 轻量结算当前基础生理愤怒值（0..1），避免整态克隆或整月周期计算。
+   * @param canonical - CompanionStore 当前的饥、渴、困值。
+   * @param schedule - 主人设置的本地时区作息。
+   * @param now - 本次只读取样的毫秒时间，默认当前时间。
+   * @returns 结算后的 `anger` 数值（`0..1`）。
+   */
+  currentAnger(canonical: CanonicalVitals, schedule?: BodySchedule, now = Date.now()): number {
+    const safeNow = Number.isFinite(now) && now >= 0 ? now : Date.now()
+    validateBodyInputs(canonical, schedule)
+    const base = this.physiologyExists
+      ? this.state.physiology
+      : circadianBodyPhysiology(canonical, safeNow, schedule)
+    return settlePhysiology(base, canonical, safeNow, schedule).anger
+  }
+
+  /** 轻量投影表达/日常轮询所需体感摘要，跳过整月周期日历与激素预测重算。
+   * @param day - 当前日历日期 YYYY-MM-DD。
+   * @param canonical - CompanionStore 当前的饥、渴、困值。
+   * @param schedule - 主人设置的本地时区作息。
+   * @param now - 本次只读取样的毫秒时间，默认当前时间。
+   * @returns 轻量模拟体感摘要。
+   */
+  cueSummary(
+    day: string,
+    canonical: CanonicalVitals,
+    schedule?: BodySchedule,
+    now = Date.now(),
+  ): BodyCueSummary {
+    const safeNow = Number.isFinite(now) && now >= 0 ? now : Date.now()
+    const source = this.physiologyExists
+      ? this.state
+      : { ...this.state, physiology: circadianBodyPhysiology(canonical, safeNow, schedule) }
+    return projectBodyCueSummary(source, day, canonical, safeNow, schedule)
+  }
 
   /** 读取脱离内部引用的身体与递质状态副本；传入规范生理值时返回结算至 `now` 的模拟递质（不写盘）。
    * @param canonical - 可选当前规范饥、渴、困值。

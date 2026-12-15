@@ -1,5 +1,5 @@
 ---
-description: "面向客户端与维护者的全日志会话计数与墙钟时间说明，用于选择、组合或排查 sessionStats 投影单元。"
+description: "面向客户端与维护者的全日志会话计数、墙钟时间与上下文效率说明，用于选择、组合或排查 sessionStats 与 sessionEfficiency 投影单元。"
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-本包通过公开的 `sessionStats` 值，为客户端提供全会话轮次与步骤计数，以及 LLM、工具、首 token 和解码墙钟时间。这些数字来自完整的持久日志，因此分页与压缩不会改变它们。当客户端必须在重新加载或缩减历史记录后显示一致的会话统计时，请使用本包。全会话统计不可用时，客户端可改用窗口口径计数。
+本包通过公开的 `sessionStats` 值，为客户端提供全会话轮次与步骤计数以及 LLM、工具、首 token 和解码墙钟时间，同时通过 `sessionEfficiency` 提供全会话上下文节省与工具延迟加载指标。两项投影均来自完整的持久日志，因此分页与压缩不会改变累计计数（而工具延迟加载反映最近一次 `request/header` 快照）。当客户端必须在重新加载或缩减历史记录后显示一致的会话统计与效率指标时，请使用本包。全会话统计不可用时，客户端可改用窗口口径计数。
 
 ## 目录
 
@@ -46,11 +46,23 @@ kind: "package-reference"
 | `ttftMs` / `ttftSteps` | 首 token 延迟之和及其承载步数 |
 | `decodeMs` / `decodeTokens` | 上报用量的步的解码墙钟时间与提供方输出 token 之和 |
 
-每个字段在首个贡献事件之前均为 0；已装配的注册表恒提供该键，因此客户端读取值本身，而非键的存在性。客户端通过投影 seam 的快照与变更流渲染全日志数字；参考消费者是 Web 聊天统计条，其窗口折叠以相同字段名充当无单元时的回退。
+每个 `sessionStats` 字段在首个贡献事件之前均为 0；已装配的注册表恒提供 `sessionStats` 与 `sessionEfficiency` 两个键，因此客户端读取值本身，而非键的存在性。客户端通过投影 seam 的快照与变更流渲染全日志数字；参考消费者是 Web 聊天统计条，其窗口折叠以与 `sessionStats` 相同的字段名充当无单元时的回退。
+
+`sessionEfficiency`（`SessionEfficiencyProjection`）跟踪全日志 harness 上下文节省与最近一次请求的工具延迟加载情况：
+
+| 字段 | 含义 |
+|---|---|
+| `prunedTokens` | 无模型工具结果剪枝与去重（`compaction/prune`）累计遮蔽的启发式 token 数 |
+| `prunedCount` | 本会话中落地的无模型 `compaction/prune` 替换次数 |
+| `compactedTokens` | 摘要压缩（`compaction/summary`）累计遮蔽的启发式 token 数 |
+| `compactionCount` | 本会话中落地的摘要压缩（`compaction/summary`）次数 |
+| `offloadedImages` | 卸载为持久占位符（`image/offload`）的累计输入图片出现次数 |
+| `deferredTools` | 最近一次 `request/header` 快照中声明的延迟加载工具数（`deferLoading: true`） |
+| `totalTools` | 最近一次 `request/header` 快照中声明的工具总数 |
 
 ### 失败与恢复
 
-没有投影注册表时单元是惰性的：`inject` 使 fiber 保持挂起，不注册任何内容，因此其他装配缺少 `sessionStats` 键。卸载插件会移除该键，因为注册是挂载 fiber 上的 effect。被崩溃打断的步在会话重新加载后计入，届时崩溃恢复补写合成的 `step/end`。
+没有投影注册表时两个单元均为惰性：`inject` 使 fiber 保持挂起，不注册任何内容，因此其他装配缺少 `sessionStats` 与 `sessionEfficiency` 键。卸载插件会移除这两个键，因为注册是挂载 fiber 上的 effect。被崩溃打断的步在会话重新加载后计入，届时崩溃恢复补写合成的 `step/end`。
 
 -----
 
@@ -70,20 +82,22 @@ kind: "package-reference"
 
 | 文件 | 职责 |
 |---|---|
-| [`src/index.ts`](src/index.ts) | 插件入口：`inject`、在挂载 fiber 上注册单元 |
-| [`src/projection.ts`](src/projection.ts) | 折叠：状态形状、逐事件转换、wire 视图 |
-| [`src/types.ts`](src/types.ts) | `sessionStats` 投影键声明与字段类型的唯一归属 |
+| [`src/index.ts`](src/index.ts) | 插件入口：`inject`、在挂载 fiber 上注册 `sessionStats` 与 `sessionEfficiency` |
+| [`src/projection.ts`](src/projection.ts) | `sessionStats` 折叠：状态形状、逐事件转换、wire 视图 |
+| [`src/efficiency-projection.ts`](src/efficiency-projection.ts) | 针对 `compaction/prune`、`compaction/summary`、`image/offload` 与 `request/header` 的 `sessionEfficiency` 折叠（零压缩／图片插件依赖） |
+| [`src/types.ts`](src/types.ts) | `sessionStats` 与 `sessionEfficiency` 投影键声明及字段类型的唯一归属 |
 
 ### 数据模型
 
-折叠状态保存八个总计外加进行中的边界：`lastTurn`（最近一次被计数 `step/end` 的轮次）、`openStep`（打开步的边界事实，由其 `assistant/message` 关闭）与 `pendingCalls`（按 callId 记录的工具分发时间）。wire 视图是严格子集——八个总计——因此持久缓存的状态 schema 以边界字段扩展视图 schema。
+`sessionStats` 折叠状态保存八个总计外加进行中的边界：`lastTurn`（最近一次被计数 `step/end` 的轮次）、`openStep`（打开步的边界事实，由其 `assistant/message` 关闭）与 `pendingCalls`（按 callId 记录的工具分发时间）。其 wire 视图是严格子集——八个总计——因此持久缓存的状态 schema 以边界字段扩展视图 schema。`sessionEfficiency` 的折叠状态与七字段 wire 视图（`SessionEfficiencyProjection`）完全一致，在 `stateVersion: 1` 下通过严格 `zod` schema 校验。
 
 ### 折叠规则
 
-- 不相关事件返回同一状态引用；注册表的 `Object.is` 门禁保持变更流安静。
+- 不相关事件（或未变化的 `request/header` 工具计数）返回同一状态引用；注册表的 `Object.is` 门禁保持变更流安静。
 - 首 token 延迟记录首个非空 delta chunk，并在步内 `llm/retry` 后保留。
 - 解码时间与 token 只在同时携带首 token 与有效提供方用量报告的步上累加；与窗口折叠守卫节点用量一样忽略畸形用量。
 - 工具时间按 callId 配对 `tool/call` → `tool/result`；未解决的调用在 `turn/end` 时丢弃，因为结果总在其轮内落地，而撞上 `Object` 原型名的 callId 读作未匹配。
+- `sessionEfficiency` 通过结构化校验 `compaction/prune`（`shadowedTokenCount`）、`compaction/summary`（`shadowedTokenCount`）、`image/offload`（`targets[].imageIndexes`）与 `request/header`（`header.tools[].deferLoading`）保持与运行时压缩及图片卸载包解耦，并安全忽略畸形载荷。
 
 </details>
 
@@ -103,7 +117,7 @@ kind: "package-reference"
 <a id="model-experience"></a>
 ## 模型体验
 
-无，因为 sessionStats 单元把已写入日志的步边界折叠成面向客户端的读模型，不注册任何面向模型的内容。
+无，因为 `sessionStats` 与 `sessionEfficiency` 单元仅把已写入日志的会话事件折叠成面向客户端的读模型，不注册任何面向模型的内容。
 
 #### KV Cache 影响
 
@@ -119,7 +133,7 @@ kind: "package-reference"
 - **步数统计的是已发生的工作，而非可见输出**——在产生任何可见内容前就失败的步仍以 `step/end` 关闭并计入；被崩溃打断的步在会话重新加载后计入，届时崩溃恢复补写合成的 `step/end`。
 - **被取消的步计数但不计时**——没有组装出 assistant 消息，其部分流式时间不进入任何墙钟数字；反之 max-tokens 的 usage 宿主消息贡献 surface 上看不到的模型时间。
 - **计数是日志口径，不是 surface 口径**——消息后来被压缩掉的步仍然计入；数字描述整个会话，而非当前模型可见 surface。
-- **仅在组合了投影注册表时挂载**——其他装配不提供 `sessionStats` 键，其消费者回退到窗口口径计数。
+- **仅在组合了投影注册表时挂载**——其他装配不提供 `sessionStats` 或 `sessionEfficiency` 键，其消费者回退到窗口口径计数。
 
 <a id="dev-note"></a>
 ### 开发备注

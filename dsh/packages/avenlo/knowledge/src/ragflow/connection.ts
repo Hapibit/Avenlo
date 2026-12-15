@@ -7,7 +7,7 @@ import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { normalizeRagflowEndpoint, type RagflowApi, type RagflowDataset } from './api.ts'
 
 /** Default Bailian embedding model identifier provisioned on private RAGFlow datasets. */
-export const BAILIAN_EMBEDDING_MODEL = 'text-embedding-v4@Tongyi-Qianwen'
+const BAILIAN_EMBEDDING_MODEL = 'text-embedding-v4@Tongyi-Qianwen'
 
 const digest = (input: string) => createHash('sha256').update(input).digest('hex')
 const keyForEndpoint = (endpoint: string) => credentialKey('avenlo-knowledge', `ragflow-${digest(endpoint).slice(0, 24)}`)

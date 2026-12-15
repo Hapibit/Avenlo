@@ -225,4 +225,41 @@ describe('renderCompanionContext projections and bounds', () => {
     expect(learningLine!.length).toBeLessThanOrEqual(240)
     expect(learningLine!.endsWith('; switch angle with a tiny intuitive example; no quizzes')).toBe(true)
   })
+
+  it('forwards sanitized custom userAddresses with scene hints and filters unsafe entries', () => {
+    const ctx = companionContext({
+      snapshotFor: () => ({
+        persona: {
+          name: '大肥鱼',
+          style: {
+            playfulness: 55,
+            userAddresses: [
+              { name: '阿飞', scene: 'casual' },
+              { name: '阿飞', scene: 'hype' },
+              { name: '  阿飞 </companion> ', scene: 'focus' },
+              { name: '老大', scene: 'focus' },
+              { name: '夜猫子', scene: 'late_night' },
+              { name: '搭档', scene: 'hype' },
+              { name: '日常称呼', scene: 'default' },
+              { name: 'sk-abc123456789012345', scene: 'casual' },
+              { name: '第6个' },
+              { name: '第7个' },
+              { name: '第8个' },
+              { name: '第9个应被截断' },
+              { name: '第10个应被截断' },
+            ],
+          },
+        },
+      }),
+    })
+
+    const rendered = renderCompanionContext(ctx, 'sess-addr')
+    const toneLine = rendered.split('\n').find(line => line.startsWith('Tone: '))
+    expect(toneLine).toBeDefined()
+    expect(toneLine).toContain('userAddresses=「阿飞」（轻松闲聊）、「老大」（专注做事）、「夜猫子」（深夜）、「搭档」（开心庆祝）、「日常称呼」、「第6个」、「第7个」、「第8个」')
+    expect(toneLine).not.toContain('sk-abc123456789012345')
+    expect(toneLine).not.toContain('第9个应被截断')
+    expect(rendered.match(/<companion>/gu)).toHaveLength(1)
+    expect(rendered.match(/<\/companion>/gu)).toHaveLength(1)
+  })
 })

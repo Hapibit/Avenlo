@@ -524,4 +524,67 @@ describe('per-record layout', () => {
     expect(await unit6.loadAll()).toEqual({ tables: { t: {} }, global: null })
     await backend6.close()
   })
+
+  it('coalesces same-tick microtask writes in both single and per-record layouts and rolls back coalesced batches', async () => {
+    const root = await freshRoot()
+    const backend = new JsonStorageBackend(root)
+    const single = await backend.kv.open({ name: 'coalesce_single', version: 1, tables: ['t'], hasGlobal: true })
+
+    await Promise.all([
+      single.putRecord('t', 'k1', { v: 1 }),
+      single.putRecord('t', 'k1', { v: 2 }),
+      single.putRecord('t', 'k2', { v: 3 }),
+      single.setGlobal({ g: 1 }),
+      single.deleteRecord('t', 'k2'),
+    ])
+    expect(await single.loadAll()).toEqual({
+      tables: { t: { k1: { v: 2 } } },
+      global: { g: 1 },
+    })
+
+    // A failed coalesced batch rolls back every mutation in reverse order.
+    const singlePath = join(root, 'coalesce_single.json')
+    const singleBackup = join(root, 'coalesce_single.bak.json')
+    await rename(singlePath, singleBackup)
+    await mkdir(singlePath)
+    await expect(Promise.all([
+      single.putRecord('t', 'k1', { v: 99 }),
+      single.putRecord('t', 'k3', { v: 100 }),
+      single.setGlobal({ g: 99 }),
+    ])).rejects.toThrow()
+    await rm(singlePath, { recursive: true })
+    await rename(singleBackup, singlePath)
+    expect(await single.loadAll()).toEqual({
+      tables: { t: { k1: { v: 2 } } },
+      global: { g: 1 },
+    })
+
+    // Per-record layout coalesces same-path microtask writes without EPERM rename races.
+    const perRec = await backend.kv.open({
+      name: 'coalesce_per_record',
+      version: 1,
+      layout: 'per-record',
+      tables: ['t'],
+      hasGlobal: true,
+    })
+    await Promise.all([
+      ...Array.from({ length: 40 }, (_, i) => perRec.putRecord('t', `hot-${i % 4}`, { step: i })),
+      perRec.putRecord('t', 'ephemeral', { temp: true }),
+      perRec.deleteRecord('t', 'ephemeral'),
+      perRec.setGlobal({ g: 1 }),
+      perRec.setGlobal({ g: 2 }),
+    ])
+    expect(await perRec.loadAll()).toEqual({
+      tables: {
+        t: {
+          'hot-0': { step: 36 },
+          'hot-1': { step: 37 },
+          'hot-2': { step: 38 },
+          'hot-3': { step: 39 },
+        },
+      },
+      global: { g: 2 },
+    })
+    await backend.close()
+  })
 })

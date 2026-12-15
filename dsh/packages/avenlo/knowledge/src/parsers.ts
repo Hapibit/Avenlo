@@ -25,13 +25,18 @@ import {
   PDF_OCR_REQUIRED_DIAGNOSTIC,
   readPdfSlice,
   recognizeBlankPdfPages,
+  resolvePdfOutcomeStatusAndDiagnostic,
 } from './parsers-pdf.ts'
 import type { DetectVisualDensePdfPageOptions, ExtractedPdfPages, ExtractPdfPagesOptions } from './parsers-pdf.ts'
+import { isStructuralTocChunk } from './bm25.ts'
+import { decodeSourceText, decodeSourceTextAsync } from './codfish/decode.ts'
 import {
   annotateMarkdownLines,
-  decodeUtf8,
+  annotatePlainTextHeadings,
+  detectHeuristicHeadingLine,
   extractCsvLines,
   extractPlainTextLines,
+  slicePlainTextLines,
   TEXT_EXTENSIONS,
   yieldToEventLoop,
 } from './parsers-tabular.ts'
@@ -64,6 +69,7 @@ export {
   MAX_PDF_TEXT_BYTES,
   PDF_OCR_REQUIRED_DIAGNOSTIC,
   recognizeBlankPdfPages,
+  resolvePdfOutcomeStatusAndDiagnostic,
   yieldToEventLoop,
 }
 export type { DetectVisualDensePdfPageOptions, ExtractedPdfPages, ExtractPdfPagesOptions, NumberedLine }
@@ -407,26 +413,60 @@ function chunkPageText(pageText: string, pageNumber: number, targetChars: number
   return chunks
 }
 
+function inferPdfHeuristicOutline(pages: readonly string[]): readonly KnowledgeOutlineEntry[] {
+  const inferred: KnowledgeOutlineEntry[] = []
+  for (let pageIdx = 0; pageIdx < pages.length; pageIdx += 1) {
+    const pageText = pages[pageIdx]
+    if (pageText === undefined || pageText.trim().length === 0) continue
+    if (isStructuralTocChunk(undefined, pageText)) continue
+    const lines = pageText.split('\n')
+    let matchedOnPage = 0
+    for (let i = 0; i < lines.length && matchedOnPage < 3; i += 1) {
+      const line = lines[i]
+      if (line === undefined) continue
+      const heading = detectHeuristicHeadingLine(line)
+      if (heading !== undefined) {
+        inferred.push({
+          title: heading.title,
+          level: heading.level,
+          page: pageIdx + 1,
+        })
+        matchedOnPage += 1
+      }
+    }
+  }
+  return inferred
+}
+
 /**
- * Map a native PDF outline tree to 1-based page-range section breadcrumbs so downstream chunking
- * populates `KnowledgeChunk.section` and unlocks BM25F section-field boosting.
+ * Map a native PDF outline tree (falling back to heuristic chapter/section heading inference when `/Outlines`
+ * is absent) to 1-based page-range section breadcrumbs so downstream chunking populates `KnowledgeChunk.section`
+ * and unlocks BM25F section-field boosting.
  * @param outline - Native PDF outline entries extracted via `doc.getOutline()`.
  * @param numPages - Total page count of the PDF document.
+ * @param pages - Optional extracted per-page texts used for heuristic heading inference when `outline` is empty.
  * @returns Map from 1-based page number to active section breadcrumb string.
  */
 export function buildPdfPageSectionMap(
   outline: readonly KnowledgeOutlineEntry[] | undefined,
   numPages: number,
+  pages?: readonly string[],
 ): ReadonlyMap<number, string> {
   const result = new Map<number, string>()
-  if (outline === undefined || outline.length === 0 || !Number.isSafeInteger(numPages) || numPages <= 0) {
+  if (!Number.isSafeInteger(numPages) || numPages <= 0) {
+    return result
+  }
+  const effectiveOutline = outline !== undefined && outline.length > 0
+    ? outline
+    : (pages !== undefined && pages.length > 0 ? inferPdfHeuristicOutline(pages) : [])
+  if (effectiveOutline.length === 0) {
     return result
   }
 
   const stack: Array<{ readonly level: number; readonly title: string }> = []
   const pageAnchors = new Map<number, string[]>()
 
-  for (const entry of outline) {
+  for (const entry of effectiveOutline) {
     const title = entry.title.trim()
     if (title.length === 0) continue
     const level = Math.max(1, Math.min(MAX_PDF_OUTLINE_DEPTH, Math.trunc(entry.level)))
@@ -597,7 +637,9 @@ export async function extractDocumentOutline(
       break
     case 'text': {
       const isMarkdown = /\.(?:md|markdown|mdx)$/iu.test(relativePath)
-      allEntries = isMarkdown ? extractMarkdownOutline(extractPlainTextLines(bytes)) : []
+      allEntries = isMarkdown
+        ? extractMarkdownOutline(extractPlainTextLines(bytes))
+        : extractDocxOutline(annotatePlainTextHeadings(extractPlainTextLines(bytes)))
       break
     }
     case 'pptx': {
@@ -675,8 +717,8 @@ export async function parseDocumentBytes(
     switch (format) {
       case 'pdf': {
         const pdfOpts = options.signal === undefined ? {} : { signal: options.signal }
-        const { numPages, pages, blankPages, outline } = await extractPdfPages(bytes, pdfOpts)
-        const pageSections = buildPdfPageSectionMap(outline, numPages)
+        const { numPages, pages, blankPages, failedPages = [], outline } = await extractPdfPages(bytes, pdfOpts)
+        const pageSections = buildPdfPageSectionMap(outline, numPages, pages)
         const provider = options.pdfOcr
         const ocr = provider !== undefined && blankPages.length > 0
           ? await recognizeBlankPdfPages(provider, bytes, blankPages, pages, options.signal)
@@ -688,14 +730,21 @@ export async function parseDocumentBytes(
           const page = idx + 1
           chunks.push(...chunkPageText(recognized.get(page) ?? pageText, page, targetChars, pageSections.get(page)))
         })
-        const needsOcr = numPages > 0 && chunks.length === 0
-        const diagnostic = ocr?.diagnostic ?? (needsOcr ? PDF_OCR_REQUIRED_DIAGNOSTIC : undefined)
+        const outcome = resolvePdfOutcomeStatusAndDiagnostic(
+          failedPages,
+          numPages,
+          chunks.length > 0,
+          unresolvedPages.length > 0,
+          ocr?.diagnostic,
+        )
         return {
           format: 'pdf',
-          status: needsOcr ? 'ocr_required' : 'indexed',
-          ...(diagnostic === undefined ? {} : { diagnostic }),
+          status: outcome.status,
+          ...(outcome.diagnostic === undefined ? {} : { diagnostic: outcome.diagnostic }),
           ...(unresolvedPages.length > 0 ? { blankPages: unresolvedPages } : {}),
-          ...(ocr === undefined || provider === undefined ? {} : { ocrKey: provider.key, ocrPages: ocr.ocrPages }),
+          ...(ocr === undefined || provider === undefined || outcome.status === 'error'
+            ? {}
+            : { ocrKey: provider.key, ocrPages: ocr.ocrPages }),
           chunks,
         }
       }
@@ -728,7 +777,12 @@ export async function parseDocumentBytes(
       }
       case 'csv':
       case 'tsv': {
-        const lines = await extractCsvLines(bytes, format, decodeUtf8, options.signal)
+        const lines = await extractCsvLines(
+          bytes,
+          format,
+          raw => decodeSourceTextAsync(raw, options.signal),
+          options.signal,
+        )
         return {
           format,
           status: 'indexed',
@@ -736,13 +790,19 @@ export async function parseDocumentBytes(
         }
       }
       case 'text': {
-        const rawLines = extractPlainTextLines(bytes)
+        const decoded = await decodeSourceTextAsync(bytes, options.signal)
+        const linesRaw = decoded.split(/\r?\n/).map((line, idx) => ({ lineNumber: idx + 1, text: line }))
         const isMarkdown = /\.(?:md|markdown|mdx)$/iu.test(relativePath)
-        const lines = isMarkdown ? annotateMarkdownLines(rawLines, Math.max(200, targetChars)) : rawLines
+        let lines: readonly { readonly lineNumber: number; readonly text: string; readonly section?: string }[] = isMarkdown
+          ? annotateMarkdownLines(linesRaw, Math.max(200, targetChars))
+          : linesRaw
+        if (!isMarkdown || !lines.some(line => line.section !== undefined)) {
+          lines = annotatePlainTextHeadings(lines)
+        }
         return {
           format: 'text',
           status: 'indexed',
-          chunks: await chunkNumberedLines(lines, targetChars, true),
+          chunks: await chunkNumberedLines(lines, targetChars, true, options.signal),
         }
       }
     }
@@ -822,12 +882,18 @@ export async function readSourceSlice(
   slice: DocumentSliceRequest,
   signal?: AbortSignal,
   ocrPages?: readonly KnowledgeOcrPage[],
-  decodeText = decodeUtf8,
+  decodeText: (bytes: Uint8Array) => string | Promise<string> = decodeSourceText,
 ): Promise<DocumentSliceOutput> {
   signal?.throwIfAborted()
   if (slice.sheet !== undefined && format !== 'xlsx') {
     throw new Error(`knowledge: sheet 仅适用于 XLSX 表格：${relativePath}`)
   }
+
+  const maxLine = slice.endLine !== undefined
+    ? Math.max(slice.startLine === undefined ? 1 : Math.max(1, slice.startLine), slice.endLine)
+    : (slice.startLine !== undefined
+      ? Math.max(1, slice.startLine) + 49
+      : (firstLine: number) => firstLine + 199)
 
   switch (format) {
     case 'pdf':
@@ -835,11 +901,11 @@ export async function readSourceSlice(
     case 'pptx':
       return readPptxSlice(relativePath, bytes, slice.page, signal)
     case 'docx': {
-      const lines = await extractDocxLines(bytes, signal)
+      const lines = await extractDocxLines(bytes, signal, maxLine)
       return { format: 'docx', ...sliceLinesByRange(lines, slice.startLine, slice.endLine) }
     }
     case 'xlsx': {
-      const { lines, sheet } = await extractScopedXlsxLines(relativePath, bytes, slice.sheet, signal)
+      const { lines, sheet } = await extractScopedXlsxLines(relativePath, bytes, slice.sheet, signal, maxLine)
       return {
         format: 'xlsx',
         ...(sheet === undefined ? {} : { sheet }),
@@ -848,12 +914,21 @@ export async function readSourceSlice(
     }
     case 'csv':
     case 'tsv': {
-      const lines = await extractCsvLines(bytes, format, decodeText, signal)
+      const lines = await extractCsvLines(bytes, format, decodeText, signal, maxLine)
       return { format, ...sliceLinesByRange(lines, slice.startLine, slice.endLine) }
     }
     case 'text': {
-      const lines = extractPlainTextLines(bytes, decodeText)
-      return { format: 'text', ...sliceLinesByRange(lines, slice.startLine, slice.endLine) }
+      const textDecoder = (raw: Uint8Array): string => {
+        const decoded = decodeText(raw)
+        if (typeof decoded !== 'string') {
+          throw new Error('knowledge: 文本切片解码器必须同步返回字符串。')
+        }
+        return decoded
+      }
+      return {
+        format: 'text',
+        ...slicePlainTextLines(bytes, slice.startLine, slice.endLine, textDecoder),
+      }
     }
   }
 }

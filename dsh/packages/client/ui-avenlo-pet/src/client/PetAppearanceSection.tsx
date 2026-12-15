@@ -593,43 +593,20 @@ export function usePetAppearanceController({
 }
 
 /**
- * Summary card displaying current appearance id, active growth stage, and show/hide toggle.
- * @param props Active pet view, availability flags, locale translator, and update callback.
+ * Summary card displaying current appearance id and active growth stage.
+ * @param props Active pet view and locale translator.
  * @returns Appearance summary card element.
  */
 export function PetAppearanceSummaryCard({
   data,
-  ready,
-  desktopAvailable,
   t,
-  onToggleEnabled,
 }: {
   readonly data: PetView
-  readonly ready: boolean
-  readonly desktopAvailable: boolean
   readonly t: TranslateNS<typeof NS>
-  readonly onToggleEnabled: () => void
 }): React.JSX.Element {
   return <section className={css.card}>
     <div className={css.cardHead}>
       <div className={css.cardTitleGroup}><h2>{t('appearance')}</h2></div>
-      <div className={css.cardActions}>
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={!ready || !desktopAvailable || (data.appearance === null && data.pendingAppearance === null)}
-          title={
-            !desktopAvailable
-              ? t('disabledHintDesktopOnly')
-              : (data.appearance === null && data.pendingAppearance === null)
-                ? t('disabledHintNeedsAppearance')
-                : undefined
-          }
-          onClick={onToggleEnabled}
-        >
-          {t(data.enabled ? 'hide' : 'show')}
-        </Button>
-      </div>
     </div>
     <dl className={css.summary}>
       <div className={css.summaryItem}>

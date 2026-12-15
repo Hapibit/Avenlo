@@ -72,7 +72,7 @@ async function fixture(withQuery = true) {
   const root = await mkdtemp(join(tmpdir(), 'avenlo-lifestyle-loop-'))
   cleanup.push(async () => {
     if (!resolve(root).startsWith(resolve(tmpdir()) + sep + 'avenlo-lifestyle-loop-')) throw new Error('unexpected cleanup path')
-    await rm(root, { recursive: true, force: true })
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   })
   // 已有生活配置、尚无日程的旧资料，保留空目标创建和工具防护场景。
   await writeFile(join(root, 'life-settings.json'), JSON.stringify(defaultLifeSettings()))
@@ -87,7 +87,7 @@ async function fixture(withQuery = true) {
   await store.attachSession(a.session.id)
   await store.attachSession(b.session.id)
   const lifetime = new AbortController(), bridge = new CompanionGenerationBridge(ctx, store, lifetime.signal)
-  cleanup.push(async () => { bridge.dispose() })
+  cleanup.push(async () => { lifetime.abort(); bridge.dispose() })
   let publications = 0, serial = 0
   const unregisterA = registerLifestyleTools(a.ctx, a, store, () => { publications++ }, lifetime.signal, bridge)
   const unregisterB = registerLifestyleTools(b.ctx, b, store, () => { publications++ }, lifetime.signal, bridge)

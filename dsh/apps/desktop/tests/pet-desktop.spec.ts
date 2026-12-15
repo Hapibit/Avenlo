@@ -212,7 +212,11 @@ it('validates and forwards home settings through the restricted behavior command
   }
 })
 
-function install(onSetVoiceHotkey?: (hotkey: string) => void, onVisibilityChange?: () => void) {
+function install(
+  onSetVoiceHotkey?: (hotkey: string) => void,
+  onVisibilityChange?: () => void,
+  onR2Decision?: (event: unknown) => void,
+) {
   // 测试只提供被 broker 使用的 BrowserWindow 方法，不启动 Electron。
   ipc.create.mockReturnValueOnce(primary)
   const primaryWindow = new BrowserWindow({ show: false })
@@ -222,7 +226,8 @@ function install(onSetVoiceHotkey?: (hotkey: string) => void, onVisibilityChange
     maxAssetBytes: 1024,
     maxTotalAssetBytes: 2048,
     ...(onSetVoiceHotkey === undefined ? {} : { onSetVoiceHotkey }),
-    ...(onVisibilityChange === undefined ? {} : { onVisibilityChange }) })
+    ...(onVisibilityChange === undefined ? {} : { onVisibilityChange }),
+    ...(onR2Decision === undefined ? {} : { onR2Decision }) })
   dispose = () => { installed.dispose() }
   return installed
 }
@@ -2044,4 +2049,142 @@ it('reports and toggles live pet window visibility while notifying onVisibilityC
   expect(broker.isVisible()).toBe(false)
   expect(broker.toggleVisibility()).toBe(false)
   expect(onVisibilityChange).toHaveBeenCalledTimes(4)
+})
+
+it('publishes CoDrive gaze/notices, sanitizes & replays pending R2 confirmations on ready, and routes r2-confirm bubble-actions', async () => {
+  const decisions: unknown[] = []
+  const broker = install(undefined, undefined, (ev) => { decisions.push(ev) })
+
+  const validPng = `data:image/png;base64,${Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64')}`
+  // Queued before renderer is ready: presentR2Confirm returns false now, then replays once ready() completes.
+  expect(broker.presentR2Confirm({
+    token: 'tok-queued',
+    eventId: 'ev-queued',
+    sessionId: 'sess-queued',
+    actionSummary: '  点击\u0007「提交」 ',
+    targetLabel: 'WeChat',
+    detail: '风险操作',
+    previewDataUrl: validPng,
+  })).toBe(false)
+
+  const win = await opened(1)
+  expect(win.webContents.send).toHaveBeenCalledWith(PET_IPC.message, {
+    type: 'r2-confirm',
+    generation: 1,
+    payload: {
+      token: 'tok-queued',
+      eventId: 'ev-queued',
+      sessionId: 'sess-queued',
+      actionSummary: '点击 「提交」',
+      targetLabel: 'WeChat',
+      detail: '风险操作',
+      previewDataUrl: validPng,
+    },
+  })
+
+  // Unsafe previewDataUrl (javascript: / data:text/html) is stripped on host before reaching renderer.
+  win.webContents.send.mockClear()
+  expect(broker.presentR2Confirm({
+    token: 'tok-unsafe',
+    eventId: 'ev-unsafe',
+    sessionId: 'sess-2',
+    actionSummary: '运行危险命令',
+    targetLabel: 'Terminal',
+    previewDataUrl: 'javascript:alert(1)',
+  })).toBe(true)
+  expect(win.webContents.send).toHaveBeenCalledWith(PET_IPC.message, {
+    type: 'r2-confirm',
+    generation: 1,
+    payload: {
+      token: 'tok-unsafe',
+      eventId: 'ev-unsafe',
+      sessionId: 'sess-2',
+      actionSummary: '运行危险命令',
+      targetLabel: 'Terminal',
+    },
+  })
+
+  // publishCoDrive computes normalized gaze (nx, ny) toward targetRect and emits dark HUD notice when hudText is present.
+  win.webContents.send.mockClear()
+  expect(broker.publishCoDrive({
+    active: true,
+    sessionId: 'sess-2',
+    phase: 'spotlight',
+    targetRect: { x: 1600, y: 200, w: 120, h: 60 },
+    label: '点击发送',
+    hudText: '接管执行中',
+  })).toBe(true)
+  const sentMessages: readonly unknown[] = win.webContents.send.mock.calls.map(call => call[1])
+  const coDriveMsg = sentMessages.find((msg): msg is Record<string, unknown> => (
+    typeof msg === 'object' && msg !== null && Reflect.get(msg, 'type') === 'co-drive'
+  ))
+  expect(coDriveMsg).toMatchObject({
+    type: 'co-drive',
+    generation: 1,
+    active: true,
+    phase: 'spotlight',
+    label: '点击发送',
+  })
+  expect(Number.isFinite(coDriveMsg?.nx)).toBe(true)
+  expect(Number.isFinite(coDriveMsg?.ny)).toBe(true)
+  // Default bottom-right pet is centered right/below (1660, 230), so normalized vector points left & up.
+  expect(coDriveMsg?.nx).toBeLessThan(0)
+  expect(coDriveMsg?.nx).toBeGreaterThanOrEqual(-1)
+  expect(coDriveMsg?.ny).toBeLessThan(0)
+  expect(coDriveMsg?.ny).toBeGreaterThanOrEqual(-1)
+  expect(win.webContents.send).toHaveBeenCalledWith(PET_IPC.message, {
+    type: 'notice',
+    generation: 1,
+    text: '接管执行中',
+    capsule: { tone: 'dark', label: '接管控制' },
+    reaction: 'confused',
+  })
+  win.webContents.send.mockClear()
+  expect(broker.publishCoDrive({
+    active: true,
+    sessionId: 'sess-2',
+    phase: 'spotlight',
+    targetRect: { x: 1860, y: 1020, w: 40, h: 40 },
+    label: '右下角目标',
+  })).toBe(true)
+  const rightDownMessages: readonly unknown[] = win.webContents.send.mock.calls.map(call => call[1])
+  const rightDownMsg = rightDownMessages.find(
+    (msg): msg is Record<string, unknown> => typeof msg === 'object' && msg !== null && Reflect.get(msg, 'type') === 'co-drive',
+  )
+  expect(Number.isFinite(rightDownMsg?.nx)).toBe(true)
+  expect(Number.isFinite(rightDownMsg?.ny)).toBe(true)
+  expect(rightDownMsg?.nx).toBeGreaterThan(0)
+  expect(rightDownMsg?.nx).toBeLessThanOrEqual(1)
+  expect(rightDownMsg?.ny).toBeGreaterThan(0)
+  expect(rightDownMsg?.ny).toBeLessThanOrEqual(1)
+
+  // Renderer bubble-action for r2-confirm: routes all 3 decisions to onR2Decision instead of primary webContents.
+  for (const [actionId, expectedDecision] of [
+    ['r2-approve-once', 'allow-once'],
+    ['r2-approve-session', 'allow-session'],
+    ['r2-deny', 'deny'],
+  ] as const) {
+    await invoke(PET_IPC.rendererReport, win, {
+      type: 'bubble-action',
+      generation: 1,
+      actionId,
+      noticeId: 'r2-confirm:tok-unsafe',
+      sessionId: 'sess-2',
+    })
+    expect(decisions.at(-1)).toEqual({
+      token: 'tok-unsafe',
+      ...(actionId === 'r2-approve-once' ? { eventId: 'ev-unsafe' } : {}),
+      sessionId: 'sess-2',
+      decision: expectedDecision,
+    })
+  }
+
+  // presentR2Confirm(null) explicitly clears the active R2 HUD prompt on live renderers.
+  win.webContents.send.mockClear()
+  expect(broker.presentR2Confirm(null)).toBe(true)
+  expect(win.webContents.send).toHaveBeenCalledWith(PET_IPC.message, {
+    type: 'r2-confirm',
+    generation: 1,
+    payload: null,
+  })
 })

@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import { memoryId } from '../src/durable.ts'
@@ -203,8 +203,8 @@ describe('Track E1: runtime-db persistent handle pool & prepared statement cache
     expect(statsAfterIdentity.identityEvictions - statsBeforeIdentity.identityEvictions).toBe(1)
     expect(statsAfterIdentity.totalOpens - statsBeforeIdentity.totalOpens).toBe(1)
 
-    // 2. External DB file deletion & full recreation recovery
-    runtimeDb.close()
+    // 2. External DB file deletion & full recreation recovery (evict pooled handle without closing MemoryRuntimeDb instance)
+    closeRuntimeDb(dbPath)
     await rm(dbPath, { force: true })
     await rm(`${dbPath}-wal`, { force: true })
     await rm(`${dbPath}-shm`, { force: true })
@@ -401,5 +401,370 @@ describe('Track E1: selective BM25 cache preservation vs content/visibility inva
     expect(afterStats.hits).toBeGreaterThan(beforeStats.hits)
 
     store.close()
+  })
+
+  it('invalidates bm25Cache across bi-temporal validFrom/validTo swap at constant effective.length and on zero-write early returns', async () => {
+    // 1. Bi-temporal handoff: Record A expires at T (validTo=T) while Record B activates at T (validFrom=T),
+    // keeping effective.length === 1 across the boundary.
+    const btDir = await makeTempDir()
+    const sid = SessionId('bt-cache-s1')
+    const view: MemoryView = { sessionId: sid }
+    const t0 = Date.parse('2026-12-10T10:00:00.000Z')
+    const tBoundary = Date.parse('2026-12-10T10:05:00.000Z')
+    const isoBoundary = new Date(tBoundary).toISOString()
+    const recA: MemoryRecord = {
+      ...makeActiveRecord('bt-a', 'alpha_bitemporal 阶段方案甲', sid),
+      validTo: isoBoundary,
+    }
+    const recB: MemoryRecord = {
+      ...makeActiveRecord('bt-b', 'alpha_bitemporal 阶段方案乙', sid),
+      validFrom: isoBoundary,
+    }
+    await writeFile(
+      join(btDir, 'memories.json'),
+      `${JSON.stringify({ format: 2, drafts: [], records: [recA, recB], approvals: [], evolutions: [], cautious: false }, null, 2)}\n`,
+      'utf8',
+    )
+
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(t0)
+      const btStore = await MemoryStore.open(btDir)
+      try {
+        expect(btStore.search('alpha_bitemporal', undefined, 5, view).map(r => r.id)).toEqual([recA.id])
+        // Advance to exact boundary T: effective.length stays 1, but cache MUST invalidate and return recB.
+        vi.setSystemTime(tBoundary)
+        expect(btStore.search('alpha_bitemporal', undefined, 5, view).map(r => r.id)).toEqual([recB.id])
+      } finally {
+        btStore.close()
+      }
+    } finally {
+      vi.useRealTimers()
+    }
+
+    // 2. settleExpirations zero-write early return (settled.size === 0 after another instance wrote disk)
+    // MUST bump generations/invalidate bm25Cache when memories or preferences changed.
+    const settleDir = await makeTempDir()
+    const expTime = new Date(Date.now() + 30).toISOString()
+    const expRec = { ...makeActiveRecord('settle-exp', '过期临时条目', sid), expiresAt: expTime }
+    const keepRec = makeActiveRecord('settle-keep', '星云观测台甲', sid)
+    await writeFile(
+      join(settleDir, 'memories.json'),
+      `${JSON.stringify({ format: 2, drafts: [], records: [expRec, keepRec], approvals: [], evolutions: [], cautious: false }, null, 2)}\n`,
+      'utf8',
+    )
+    const storeA = await MemoryStore.open(settleDir)
+    const storeB = await MemoryStore.open(settleDir)
+    try {
+      expect(storeA.search('星云观测台甲', undefined, 5, view).map(r => r.id)).toEqual([keepRec.id])
+      await new Promise(resolveDelay => setTimeout(resolveDelay, 50))
+      // storeB settles the expiration and updates the active record text while keeping activeCount identical.
+      await storeB.settleExpirations(view)
+      await storeB.correct({
+        replaces: keepRec.id,
+        category: 'user_fact',
+        text: '珊瑚礁生态乙',
+        scope: { kind: 'global' },
+        source: { sessionId: sid, seqs: [2], detail: 'external-update', nature: 'reported' },
+      }, view)
+      // storeA enters settleExpirations (sees hasExpiredActiveRecord in its stale in-memory snapshot),
+      // hits settled.size === 0 early return on disk, and MUST invalidate bm25Cache!
+      await storeA.settleExpirations(view)
+      expect(storeA.search('星云观测台甲', undefined, 5, view)).toEqual([])
+      expect(storeA.search('珊瑚礁生态乙', undefined, 5, view).map(r => r.text)).toEqual(['珊瑚礁生态乙'])
+    } finally {
+      storeA.close()
+      storeB.close()
+    }
+
+    // 3. commitLegacyUsageWrite zero-write early return (settled.size === 0 && matched.length === 0)
+    // MUST invalidate bm25Cache when disk preferences OR records changed.
+    const legacyDir = await makeTempDir()
+    const legacyOld = makeActiveRecord('leg-old', '量子纠缠态甲', sid)
+    const legacyTie = makeActiveRecord('leg-tie', '量子纠缠态甲', sid)
+    const legacyNew = makeActiveRecord('leg-new', '深海火山口乙', sid)
+    await writeFile(
+      join(legacyDir, 'memories.json'),
+      `${JSON.stringify({ format: 1, drafts: [], records: [legacyOld, legacyTie], approvals: [], evolutions: [], cautious: false }, null, 2)}\n`,
+      'utf8',
+    )
+    const legStore = await MemoryStore.open(legacyDir)
+    try {
+      expect(legStore.search('量子纠缠态甲', undefined, 5, view).map(r => r.id)).toEqual([legacyOld.id, legacyTie.id])
+      // 3a. Only preferences file changes on disk (memories.json unchanged): early return MUST bump prefsGeneration/clear bm25Cache.
+      await writeFile(
+        join(legacyDir, 'memory-preferences.json'),
+        `${JSON.stringify({ version: 1, items: [{ factId: legacyTie.factId, pinned: true, importance: 90, updatedAt: new Date().toISOString() }] }, null, 2)}\n`,
+        'utf8',
+      )
+      expect(await legStore.recordMatchedUsage([memoryId('nonexistent-legacy-id')], view)).toEqual([])
+      expect(legStore.search('量子纠缠态甲', undefined, 5, view).map(r => r.id)).toEqual([legacyTie.id, legacyOld.id])
+
+      // 3b. External writer replaces format-1 records on disk (activeCount stays 2 -> 1).
+      await writeFile(
+        join(legacyDir, 'memories.json'),
+        `${JSON.stringify({ format: 1, drafts: [], records: [legacyNew], approvals: [], evolutions: [], cautious: false }, null, 2)}\n`,
+        'utf8',
+      )
+      expect(await legStore.recordMatchedUsage([memoryId('nonexistent-legacy-id')], view)).toEqual([])
+      expect(legStore.search('量子纠缠态甲', undefined, 5, view)).toEqual([])
+      expect(legStore.search('深海火山口乙', undefined, 5, view).map(r => r.id)).toEqual([legacyNew.id])
+    } finally {
+      legStore.close()
+    }
+  })
+})
+
+describe('Architecture upgrades: O(1) index, reduced write clones, incremental graphCache, and BM25 hit reuse', () => {
+  it('uses O(1) idMap/prefByFactId lookups and skips deep-cloning historical evolutions on writes', async () => {
+    const dir = await makeTempDir()
+    const store = await MemoryStore.open(dir)
+    const view: MemoryView = { sessionId: SessionId('arch-o1-sess') }
+
+    let current = (await store.remember({
+      category: 'user_fact',
+      text: '偏好配置版本 0',
+      scope: { kind: 'global' },
+      source: { sessionId: view.sessionId, seqs: [1], detail: 'seed', nature: 'reported' },
+    }, view)).record!
+    for (let i = 1; i <= 5; i += 1) {
+      current = (await store.correct({
+        replaces: current.id,
+        category: 'user_fact',
+        text: `偏好配置版本 ${String(i)}`,
+        scope: { kind: 'global' },
+        source: { sessionId: view.sessionId, seqs: [i + 1], detail: 'correct', nature: 'reported' },
+      }, view)).record!
+    }
+    await store.setOwnerPreference(current.id, { pinned: true }, null, new AbortController().signal, view)
+    expect(store.isPinned(current.id)).toBe(true)
+
+    const findSpy = vi.spyOn(Array.prototype, 'find')
+    try {
+      expect(store.isPinned(current.id)).toBe(true)
+      store.recordRetrievalFeedback({ kind: 'hit_helpful', recordIds: [current.id] })
+      expect(findSpy).not.toHaveBeenCalled()
+    } finally {
+      findSpy.mockRestore()
+    }
+
+    // Defensive immutability on returned copies
+    const copy = store.get(current.id, view)!
+    copy.text = 'mutated-externally'
+    expect(store.get(current.id, view)?.text).toBe('偏好配置版本 5')
+
+    // Propose & remember should NOT structuredClone the entire MemoryDocument with evolutions[]
+    const cloneSpy = vi.spyOn(globalThis, 'structuredClone')
+    try {
+      await store.propose({
+        category: 'user_fact',
+        text: '待审批新草稿不克隆历史演化',
+        scope: { kind: 'global' },
+        source: { sessionId: view.sessionId, seqs: [10], detail: 'draft', nature: 'reported' },
+      }, undefined, view)
+      const clonedDocs = cloneSpy.mock.calls.filter(([arg]) =>
+        typeof arg === 'object' && arg !== null && 'records' in arg && 'evolutions' in arg && 'approvals' in arg,
+      )
+      expect(clonedDocs).toHaveLength(0)
+
+      await store.remember({
+        category: 'user_fact',
+        text: '独立新事实写入不克隆整包 evolutions',
+        scope: { kind: 'global' },
+        source: { sessionId: view.sessionId, seqs: [11], detail: 'new', nature: 'reported' },
+      }, view)
+      const clonedFullDocsAfterWrite = cloneSpy.mock.calls.filter(([arg]) =>
+        typeof arg === 'object' && arg !== null && 'records' in arg && 'evolutions' in arg && 'approvals' in arg,
+      )
+      expect(clonedFullDocsAfterWrite).toHaveLength(0)
+    } finally {
+      cloneSpy.mockRestore()
+    }
+
+    store.close()
+  })
+
+  it('maintains graphCache incrementally across syncRecords, applyModelIndexEntries, and purgeCards with zero full-table rescans', async () => {
+    const dir = await makeTempDir()
+    const store = await MemoryStore.open(dir)
+    const view: MemoryView = { sessionId: SessionId('arch-graph-cache') }
+    const rA = (await store.remember({
+      category: 'user_fact',
+      text: '算法模块 src/core/solver.ts 使用单调栈优化复杂度',
+      topic: 'solver-core',
+      globs: ['src/core/solver.ts'],
+      scope: { kind: 'global' },
+      source: { sessionId: view.sessionId, seqs: [1], detail: 'seed-a', nature: 'reported' },
+    }, view)).record!
+    const rB = (await store.remember({
+      category: 'user_fact',
+      text: '单元测试覆盖 src/core/solver.ts 全部边界',
+      topic: 'solver-tests',
+      globs: ['src/core/solver.ts'],
+      scope: { kind: 'global' },
+      source: { sessionId: view.sessionId, seqs: [2], detail: 'seed-b', nature: 'reported' },
+    }, view)).record!
+
+    const db = store.getRuntimeDb()
+    const visible = new Set<string>([rA.id, rB.id])
+    const warmScores = db.expandWithBipartitePPR(new Map([[rA.id, 1.0]]), visible)
+    expect(warmScores.get(rB.id)).toBeGreaterThan(0)
+
+    const prepareSpy = vi.spyOn(DatabaseSync.prototype, 'prepare')
+    try {
+      // Adding rC via remember() -> syncRecords() updates graphCache incrementally without rescanning card_entity_edges
+      const rC = (await store.remember({
+        category: 'user_fact',
+        text: '性能压测确认 src/core/solver.ts 零回溯退化',
+        topic: 'solver-perf',
+        globs: ['src/core/solver.ts'],
+        scope: { kind: 'global' },
+        source: { sessionId: view.sessionId, seqs: [3], detail: 'seed-c', nature: 'reported' },
+      }, view)).record!
+
+      // Adding an unrelated card rD linked only via LLM model-index alias also stays incremental
+      const rD = (await store.remember({
+        category: 'user_fact',
+        text: '独立注意事项：注意栈溢出检查',
+        topic: 'stack-guard',
+        scope: { kind: 'global' },
+        source: { sessionId: view.sessionId, seqs: [4], detail: 'seed-d', nature: 'reported' },
+      }, view)).record!
+      store.applyModelIndexEntries([
+        {
+          id: rA.id,
+          revisionHash: 'rev-a-alias',
+          domain: 'project',
+          kind: 'convention',
+          summary: 'solver',
+          aliases: ['shared-alias-bridge'],
+          tags: [],
+          enrichedBy: 'llm',
+          updatedAt: '2026-12-12T00:00:00.000Z',
+        },
+        {
+          id: rD.id,
+          revisionHash: 'rev-d-alias',
+          domain: 'project',
+          kind: 'convention',
+          summary: 'guard',
+          aliases: ['shared-alias-bridge'],
+          tags: [],
+          enrichedBy: 'llm',
+          updatedAt: '2026-12-12T00:00:00.000Z',
+        },
+      ])
+
+      const nextVisible = new Set<string>([rA.id, rB.id, rC.id, rD.id])
+      const afterSyncScores = db.expandWithBipartitePPR(new Map([[rA.id, 1.0]]), nextVisible)
+      expect(afterSyncScores.get(rC.id)).toBeGreaterThan(0)
+      expect(afterSyncScores.get(rD.id)).toBeGreaterThan(0)
+
+      // Purging rB removes its incident edges incrementally from graphCache
+      await store.forget(rB.id, undefined, undefined, view)
+      const afterForgetScores = db.expandWithBipartitePPR(new Map([[rA.id, 1.0]]), nextVisible)
+      expect(afterForgetScores.has(rB.id)).toBe(false)
+      expect(afterForgetScores.get(rC.id)).toBeGreaterThan(0)
+
+      const edgeFullScans = prepareSpy.mock.calls.filter(([sql]) =>
+        typeof sql === 'string' && sql.includes('SELECT card_id, eid FROM card_entity_edges'),
+      )
+      expect(edgeFullScans).toHaveLength(0)
+    } finally {
+      prepareSpy.mockRestore()
+    }
+    store.close()
+  })
+
+  it('reuses computed BM25 scored hits across hybrid-to-lexical fallback without double BM25 scoring', async () => {
+    const dir = await makeTempDir()
+    const store = await MemoryStore.open(
+      dir,
+      {},
+      undefined,
+      undefined,
+      undefined,
+      () => ({
+        mode: 'local',
+        fingerprint: 'failing-local-embed',
+        embedBatch: async () => {
+          throw new Error('offline embedding')
+        },
+      }),
+    )
+    const view: MemoryView = { sessionId: SessionId('bm25-reuse-sess') }
+    const saved = (await store.remember({
+      category: 'user_fact',
+      text: '项目规范：SQLite 索引重建必须保持增量缓存避免全表扫描',
+      scope: { kind: 'global' },
+      source: { sessionId: view.sessionId, seqs: [1], detail: 'rule', nature: 'reported' },
+    }, view)).record!
+    await store.remember({
+      category: 'user_fact',
+      text: '日常记录：今天天气晴朗适合去公园散步',
+      scope: { kind: 'global' },
+      source: { sessionId: view.sessionId, seqs: [2], detail: 'daily', nature: 'reported' },
+    }, view)
+
+    const beforeReuse = store.getBM25QueryReuseStats()
+    const recalled = await store.renderRecalledContextAsyncDetailed(
+      view.sessionId,
+      new Set(),
+      'SQLite 索引增量缓存全表扫描',
+      view,
+      2048,
+      3,
+      undefined,
+      undefined,
+      undefined,
+      new Set(),
+    )
+    const afterReuse = store.getBM25QueryReuseStats()
+
+    expect(recalled.ids).toEqual([saved.id])
+    expect(recalled.text).toContain('增量缓存')
+    expect(afterReuse.hits - beforeReuse.hits).toBeGreaterThanOrEqual(1)
+    expect(afterReuse.rawExecutions - beforeReuse.rawExecutions).toBeLessThanOrEqual(2)
+    store.close()
+  })
+
+  it('refuses RuntimeDb reopen after store.close() and deletes temp dir on Windows with zero EBUSY', async () => {
+    closeAllRuntimeDbs()
+    const dir = await makeTempDir()
+    const store = await MemoryStore.open(dir)
+    const view: MemoryView = { sessionId: SessionId('close-guard-sess') }
+    const saved = (await store.remember({
+      category: 'user_fact',
+      text: '关闭保护测试：store.close 后禁止重新打开 SQLite 连接池句柄',
+      scope: { kind: 'global' },
+      source: { sessionId: view.sessionId, seqs: [1], detail: 'guard', nature: 'reported' },
+    }, view)).record!
+    const db = store.getRuntimeDb()
+    const lease = db.acquireConsolidationLease('session:close-guard', 'owner-1', 60_000)
+    expect(lease).toBeDefined()
+    if (lease === undefined) throw new Error('expected active consolidation lease')
+    expect(db.isClosed()).toBe(false)
+
+    await store.idle()
+    store.close()
+    expect(db.isClosed()).toBe(true)
+
+    const statsAfterClose = getRuntimeDbPoolStats()
+    expect(statsAfterClose.openHandles).toBe(0)
+    const opensBeforeClosedCalls = statsAfterClose.totalOpens
+
+    expect(() => { db.releaseConsolidationLease(lease) }).not.toThrow()
+    expect(db.isConsolidationLeaseValid(lease)).toBe(false)
+    expect(db.acquireConsolidationLease('session:close-guard-2', 'owner-2', 60_000)).toBeUndefined()
+    expect(db.needsRebuild()).toBe(false)
+    expect(db.checkpointWal()).toBe(false)
+    expect(db.expandWithBipartitePPR(new Map([[saved.id, 1.0]]), new Set([saved.id])).size).toBe(0)
+    expect(db.listPendingSubagentProposals(view.sessionId)).toEqual([])
+
+    const statsAfterClosedCalls = getRuntimeDbPoolStats()
+    expect(statsAfterClosedCalls.openHandles).toBe(0)
+    expect(statsAfterClosedCalls.totalOpens).toBe(opensBeforeClosedCalls)
+
+    await expect(rm(dir, { recursive: true, force: true })).resolves.toBeUndefined()
   })
 })

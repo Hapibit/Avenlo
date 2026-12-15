@@ -58,6 +58,18 @@ type CardProps = ComponentProps<typeof ExplainWidgetCard>
 
 const emptySessionStatus: SessionStatusSnapshot = new Map()
 
+function footerAction(container: HTMLElement, label: string): HTMLButtonElement {
+  const trigger = container.querySelector<HTMLButtonElement>('[data-avenlo-explain-action="more"]')
+  expect(trigger?.getAttribute('aria-expanded')).toBe('false')
+  expect(trigger?.textContent).toBe(zh.exploreMore)
+  act(() => { trigger?.click() })
+  expect(trigger?.getAttribute('aria-expanded')).toBe('true')
+  const matches = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'))
+    .filter(item => item.textContent === label)
+  expect(matches).toHaveLength(1)
+  return matches[0]!
+}
+
 function unboundSlotHook(): never { throw new Error('Explain widget fixture has no backing source for this Slot hook') }
 
 const standard: GlobalStandardProps = {
@@ -1986,7 +1998,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
     await act(async () => { fillDraftBtn?.click() })
     expect(liveDraft).toBe('关于实验台「红黑树插入实验台」（当前状态：第 4 步 · 序列=[10,20,30,15], 双红冲突待左旋）：')
 
-    const graphBtn = container.querySelector<HTMLButtonElement>('[data-avenlo-explain-action="graph"]')
+    const graphBtn = footerAction(container, zh.actionDistillGraph)
     await act(async () => { graphBtn?.click() })
     const inlineConfirm = container.querySelector('[data-avenlo-explain-confirm]')
     expect(inlineConfirm?.textContent).toContain('avenlo_graph_patch')
@@ -2001,6 +2013,12 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
     expect(expandedStage?.querySelector('[data-avenlo-explain-companion-pill="aha"]')?.textContent)
       .toBe(zh.companionPillAha)
     // Confirm bar moved inside fullscreen stage!
+    expect(expandedStage?.querySelector('[data-avenlo-explain-confirm]')).not.toBeNull()
+
+    const practiceItem = footerAction(container, zh.actionPractice)
+    expect(expandedStage?.contains(practiceItem)).toBe(true)
+    act(() => { practiceItem.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })) })
+    expect(expandedStage?.querySelector('[role="menu"]')).toBeNull()
     expect(expandedStage?.querySelector('[data-avenlo-explain-confirm]')).not.toBeNull()
 
     // Click "🤔 这步没看懂" inside fullscreen -> emits confused reaction with title+detail, updates companion pill, opens inline quick-ask bar!
@@ -2362,7 +2380,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
     const onDistill = (event: Event): void => { distillSpy((event as CustomEvent).detail) }
     window.addEventListener('avenlo-explain:distill-graph', onDistill)
     try {
-      const distillBtn = Array.from(container.querySelectorAll('button')).find(btn => btn.textContent?.includes(zh.actionDistillGraph))
+      const distillBtn = footerAction(container, zh.actionDistillGraph)
       expect(distillBtn).toBeDefined()
       act(() => { distillBtn?.click() })
       expect(distillSpy).toHaveBeenCalledTimes(1)
@@ -2578,12 +2596,12 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
 
       const ahaNext = container.querySelector('[data-avenlo-explain-aha-next]')
       expect(ahaNext).not.toBeNull()
-      // No duplicate "沉淀到图" button inside receiptAha strip; footer retains the single distill button
+      // No duplicate "沉淀到图" button inside receiptAha strip; the action is only in More
       expect(container.querySelector('[data-avenlo-explain-aha-action="distill"]')).toBeNull()
       const allDistillButtons = Array.from(container.querySelectorAll<HTMLButtonElement>('button'))
         .filter(btn => btn.textContent === zh.actionDistillGraph)
-      expect(allDistillButtons).toHaveLength(1)
-      const distillFooterBtn = container.querySelector<HTMLButtonElement>('[data-avenlo-explain-action="graph"]')
+      expect(allDistillButtons).toHaveLength(0)
+      const distillFooterBtn = footerAction(container, zh.actionDistillGraph)
       const boundaryQuickBtn = container.querySelector<HTMLButtonElement>('[data-avenlo-explain-aha-action="boundary"]')
       expect(distillFooterBtn?.textContent).toBe(zh.actionDistillGraph)
       expect(boundaryQuickBtn?.textContent).toBe(zh.ahaNextBoundaryVariant)
@@ -2681,7 +2699,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
       expect(conciseBtn?.getAttribute('aria-checked')).toBe('true')
 
       // 2. Clicking "沉淀到图" then cancelling emits avenlo-explain:distill-graph-clear
-      const distillBtn = container.querySelector<HTMLButtonElement>('[data-avenlo-explain-action="graph"]')
+      const distillBtn = footerAction(container, zh.actionDistillGraph)
       act(() => { distillBtn?.click() })
       expect(container.querySelector('[data-avenlo-explain-confirm]')).not.toBeNull()
 
@@ -2693,7 +2711,8 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
       expect((clearedEvents[0]?.detail as { sessionId?: string } | undefined)?.sessionId).toBe('sess-sync-distill')
 
       // 3. Re-opening distill confirm and receiving avenlo-explain:distill-graph-clear from GraphTab dismisses the confirm bar
-      act(() => { distillBtn?.click() })
+      const reopened = footerAction(container, zh.actionDistillGraph)
+      act(() => { reopened.click() })
       expect(container.querySelector('[data-avenlo-explain-confirm]')).not.toBeNull()
       act(() => {
         window.dispatchEvent(new CustomEvent(explainUi.EXPLAIN_DISTILL_GRAPH_CLEAR_EVENT, {
@@ -3142,7 +3161,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
 
     // 2. Footer "动手练一下" pre-fills avenlo_practice_boundary draft with title + liveState without auto-sending
     hostDraft = ''
-    const practiceBtn = container.querySelector<HTMLButtonElement>('[data-avenlo-explain-action="practice"]')
+    const practiceBtn = footerAction(container, zh.actionPractice)
     expect(practiceBtn).not.toBeNull()
     expect(practiceBtn?.textContent).toBe(zh.actionPractice)
     act(() => { practiceBtn?.click() })

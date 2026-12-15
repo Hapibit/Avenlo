@@ -18,23 +18,23 @@
   en: b40fa08b8ad55cca
   zh: f8765a6f199c8c7b
 /deepseek-ai-dsh-compaction-basic/use-this-package/what-you-get:
-  en: eb8e340061f72b98
-  zh: 327a51037b2d1adf
+  en: e7057c12e9bf4101
+  zh: c4026e9f369f8711
 /deepseek-ai-dsh-compaction-basic/use-this-package/smallest-working-composition:
   en: 4cb73d7a57908948
   zh: 7ba2ddc4c76e4957
 /deepseek-ai-dsh-compaction-basic/use-this-package/tuning-when-condensation-starts:
-  en: 3446c54c062d7e34
-  zh: fb502c941e508ae0
+  en: 10492077b586f721
+  zh: 6c0056f26e8a7251
 /deepseek-ai-dsh-compaction-basic/use-this-package/what-happens-when-condensation-runs:
   en: c872a8ef069596f0
   zh: b3a48e309ae830d4
 /deepseek-ai-dsh-compaction-basic/use-this-package/on-demand-condensation-with-compact:
   en: 4c5067e4c57ca708
   zh: 1c0e70319b9b2112
-/deepseek-ai-dsh-compaction-basic/use-this-package/trimming-oversized-tool-outputs:
-  en: 1d6a74c0dc874dc8
-  zh: bcfa95549308c030
+/deepseek-ai-dsh-compaction-basic/use-this-package/progressive-masking-background-pre-compaction-and-agentfold:
+  en: ed01365992366c16
+  zh: 5ff4806326bbe602
 /deepseek-ai-dsh-compaction-basic/understand-the-implementation:
   en: deb655b3b1860576
   zh: 79f56e41a9dfe01f
@@ -54,8 +54,8 @@
   en: 246736aa86d3013d
   zh: 35e261927ba0699c
 /deepseek-ai-dsh-compaction-basic/understand-the-implementation/source-map:
-  en: 3f1d7a55b790e623
-  zh: 39e878c0785a885c
+  en: 052be5ca643d6391
+  zh: fadf8994ed809b6e
 /deepseek-ai-dsh-compaction-basic/further-exploration:
   en: 84b5b81eb9b5965d
   zh: 7000af0fa502fcc1

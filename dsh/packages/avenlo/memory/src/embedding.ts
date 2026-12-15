@@ -184,6 +184,8 @@ export function resolveBailianMemoryEmbedding(
 /**
  * 校验并规范化通用 OpenAI 兼容远端嵌入设置（支持 SiliconFlow / OpenAI / 智谱 / Jina / 局域网代理等）。
  * 默认三域授权全关，绝不未经显式勾选外发记忆正文。
+ * @param raw - 原始或部分配置的远端嵌入设置。
+ * @returns 完成默认值填充与边界约束的完整远端嵌入设置。
  */
 export function resolveRemoteMemoryEmbedding(
   raw: Partial<MemoryRemoteEmbeddingSettings> | undefined,
@@ -239,6 +241,11 @@ export function resolveRemoteMemoryEmbedding(
 
 /**
  * 只读解析通用远端嵌入 API Key：优先显式 apiKey → `credentialRef(apiKeyEnv)` → `env[apiKeyEnv]`。
+ * @param settings - 远端嵌入配置（含内联 Key 与环境变量名）。
+ * @param credentials - 可选凭据提供器，用于按名称解析受管密钥。
+ * @param env - 进程环境变量映射，默认为 `process.env`。
+ * @param readLaunchEnv - 可选启动环境变量回退读取器。
+ * @returns 解析到的明文 API Key；未配置时返回 `undefined`。
  */
 export async function readRemoteEmbeddingKey(
   settings: Pick<MemoryRemoteEmbeddingSettings, 'apiKey' | 'apiKeyEnv'>,

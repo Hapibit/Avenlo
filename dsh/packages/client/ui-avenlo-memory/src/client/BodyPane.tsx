@@ -8,6 +8,7 @@ import { HomeCard, HomeField } from './HomeCard.tsx'
 import { AnimatedDisclosure } from './AnimatedDisclosure.tsx'
 import {
   emotionTone,
+  energyTone,
   metricTones,
   phaseKeys,
   physicalVitalTone,
@@ -86,14 +87,16 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
           body.moodLabel === undefined
             ? body.emotionCandidates
             : [...new Set([body.moodLabel, ...body.emotionCandidates].map(item => item.trim()).filter(Boolean))].slice(0, 3)
-        ).map(label => <Tag key={label} className={css.emotionTag} tone={emotionTone(label)}>{label}</Tag>)}</div>
+        ).map((label) => {
+          const { tone, mood } = emotionTone(label)
+          return <Tag key={label} className={css[mood]} tone={tone}>{label}</Tag>
+        })}</div>
         <div className={css.bodyMetaStrip}>
           <span className={css.statusPill} data-sleeping={body.physical.sleeping ? 'true' : 'false'}>
             <span className={css.statusDot} aria-hidden="true" />
             {body.day} · {t(body.physical.sleeping ? 'lifeSleeping' : 'lifeAwake')}
           </span>
           <span className={css.tempPill}>
-            <span className={css.tempDot} aria-hidden="true" />
             <span>{t('lifeTemperature')}</span>
             <strong>{t('lifeTemperatureCelsius').replace('{value}', () => String(body.physical.coreTemp))}</strong>
           </span>
@@ -101,15 +104,15 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
       </div>
       {displayNote && <p className={css.stateNote}>{displayNote}</p>}
       <div className={css.bodyVitalsGrid}>
-        <div className={css.vitalZone}>
+        {body.derived.length > 0 && <div className={css.vitalZone}>
           <h3>{t('lifeDerivedGroup')}</h3>
           {body.derived.map((metric) => {
             const label = stateLabels[metric.key]
             let tone: MeterTone | undefined
             let alert = false
             if (metric.key === 'energy') {
-              tone = metric.value < 25 ? 'rose' : metric.value < 45 ? 'amber' : 'green'
-              alert = metric.value < 25
+              tone = energyTone(metric.value)
+              alert = tone === 'rose'
             } else if (metric.key === 'irritability' || metric.key === 'loneliness') {
               tone = stressTone(metric.value)
               alert = metric.value > 70
@@ -123,7 +126,7 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
             return <Meter key={metric.key} metricKey={metric.key} label={label === undefined ? metric.label : t(label)}
               value={metric.value} tone={tone} alert={alert} />
           })}
-        </div>
+        </div>}
         <div className={css.bodyRightCol}>
           <div className={css.vitalZone}>
             <h3>{t('lifePhysicalGroup')}</h3>
@@ -139,7 +142,6 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
                   key={action}
                   variant="outline"
                   className={css.careBtn}
-                  data-action={action}
                   disabled={disabled}
                   onClick={() => {
                     run(async (signal) => {
@@ -219,7 +221,7 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
             <div><h3>{t('lifeEmotionDetails')}</h3>{body.state.map(metric => <Meter key={metric.key} metricKey={metric.key} label={metric.label} value={metric.value} tone={metricTones[metric.key]} />)}</div>
             {body.hormones && <div className={css.hormoneGroup}>
               <h3>{t('lifeHormones')}</h3>
-              <Meter label={t('lifeEstrogen')} value={body.hormones.estrogen} />
+              <Meter tone="pink" label={t('lifeEstrogen')} value={body.hormones.estrogen} />
               <Meter label={t('lifeProgesterone')} value={body.hormones.progesterone} tone="amber" />
               <Meter label={t('lifeLh')} value={body.hormones.lh} tone="green" />
             </div>}

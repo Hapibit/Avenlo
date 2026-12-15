@@ -13,7 +13,6 @@
  * {@link END_OF_LINE_COLUMN} keeps the line-end meaning and keys identically in
  * every blob, so the merge attributes the coverage one process would have.
  *
- * @see ../.agents/notes/implemented/bug-fix/2026-09-13-partitioned-coverage-location-canonicalization.md
  * @module
  */
 

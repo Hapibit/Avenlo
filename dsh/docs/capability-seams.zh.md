@@ -299,17 +299,22 @@ flowchart LR
   pkg_avenlo_pet["avenlo-pet"]
   svc_avenloPetUi["ctx.avenloPetUi<br/>Avenlo pet UI remote"]
   pkg_avenlo_companion["avenlo-companion"]
-  svc_avenloCompanion["ctx.avenloCompanion<br/>Avenlo companion state service"]
-  pkg_avenlo_voice["avenlo-voice"]
+  svc_avenloAttentionGate["ctx.avenloAttentionGate<br/>Avenlo dual-channel attention gate"]
+  pkg_avenlo_practice["avenlo-practice"]
   svc_avenloCompanionUi["ctx.avenloCompanionUi<br/>Avenlo companion UI remote"]
   pkg_avenlo_knowledge["avenlo-knowledge"]
   svc_avenloKnowledgeUi["ctx.avenloKnowledgeUi<br/>Avenlo knowledge UI remote"]
   pkg_avenlo_memory["avenlo-memory"]
+  svc_avenloMemoryConsolidate["ctx.avenloMemoryConsolidate<br/>Avenlo memory consolidation service"]
+  pkg_avenlo_voice["avenlo-voice"]
+  svc_avenloMemoryDigest["ctx.avenloMemoryDigest<br/>Avenlo memory digest service"]
+  pkg_client_ui_avenlo_memory["client-ui-avenlo-memory"]
   svc_avenloMemoryUi["ctx.avenloMemoryUi<br/>Avenlo memory UI remote"]
   pkg_avenlo_observation["avenlo-observation"]
+  svc_avenloDesktopPulse["ctx.avenloDesktopPulse<br/>Avenlo ambient desktop pulse"]
   svc_avenloObservationBackend["ctx.avenloObservationBackend<br/>Avenlo desktop observation backend"]
+  svc_avenloObservationExtensions["ctx.avenloObservationExtensions<br/>Avenlo observation extension registry"]
   svc_avenloObservationUi["ctx.avenloObservationUi<br/>Avenlo observation UI remote"]
-  pkg_avenlo_practice["avenlo-practice"]
   svc_avenloPracticeUi["ctx.avenloPracticeUi<br/>Avenlo practice UI remote"]
   pkg_plugin_state["plugin-state"]
   svc_pluginState["ctx.pluginState<br/>Plugin state domains"]
@@ -334,11 +339,15 @@ flowchart LR
   pkg_attachment --> svc_attachments
   pkg_attachment_local --> svc_attachments
   pkg_authorization --> svc_authorization
-  pkg_avenlo_companion --> svc_avenloCompanion
+  pkg_avenlo_companion --> svc_avenloAttentionGate
   pkg_avenlo_companion --> svc_avenloCompanionUi
   pkg_avenlo_knowledge --> svc_avenloKnowledgeUi
+  pkg_avenlo_memory --> svc_avenloMemoryConsolidate
+  pkg_avenlo_memory --> svc_avenloMemoryDigest
   pkg_avenlo_memory --> svc_avenloMemoryUi
+  pkg_avenlo_observation --> svc_avenloDesktopPulse
   pkg_avenlo_observation --> svc_avenloObservationBackend
+  pkg_avenlo_observation --> svc_avenloObservationExtensions
   pkg_avenlo_observation --> svc_avenloObservationUi
   pkg_avenlo_pet --> svc_avenloPetUi
   pkg_avenlo_practice --> svc_avenloPracticeUi
@@ -496,9 +505,19 @@ flowchart LR
   svc_attachments --> pkg_llm_pi_ai
   svc_attachments --> pkg_tool_fs
   svc_authorization --> pkg_llm_pi_ai
-  svc_avenloCompanion --> pkg_avenlo_pet
-  svc_avenloCompanion --> pkg_avenlo_voice
+  svc_avenloAttentionGate --> pkg_avenlo_pet
+  svc_avenloAttentionGate --> pkg_avenlo_practice
+  svc_avenloDesktopPulse --> pkg_avenlo_companion
+  svc_avenloDesktopPulse --> pkg_avenlo_pet
+  svc_avenloDesktopPulse --> pkg_avenlo_voice
+  svc_avenloMemoryConsolidate --> pkg_avenlo_companion
+  svc_avenloMemoryConsolidate --> pkg_avenlo_pet
+  svc_avenloMemoryConsolidate --> pkg_avenlo_voice
+  svc_avenloMemoryDigest --> pkg_avenlo_companion
+  svc_avenloMemoryDigest --> pkg_avenlo_pet
+  svc_avenloMemoryDigest --> pkg_client_ui_avenlo_memory
   svc_avenloObservationBackend --> pkg_avenlo_observation
+  svc_avenloObservationExtensions --> pkg_avenlo_observation
   svc_browserUse --> pkg_experimental_browser_use_chrome_devtools_mcp
   svc_browserUse --> pkg_experimental_browser_use_playwright_mcp
   svc_browserUse --> pkg_experimental_browser_use_stagehand_native
@@ -749,11 +768,15 @@ flowchart LR
 | `ctx.dynamicCordisRunner` | `core` | [`cordis-host-runner`](../packages/extensions/cordis-host-runner) | - | [`tool-cordis`](../packages/extensions/tool-cordis) | - | 拥有内存定义注册表、Host 半的 vm 沙箱和 request-run 往返流程；浏览器页面通过其 Remote 命名空间在线访问同一服务。 |
 | `ctx.cordisInspect` | `core` | [`cordis-host-runner`](../packages/extensions/cordis-host-runner) | - | [`tool-cordis`](../packages/extensions/tool-cordis) | - | 注册 Host inspect 提供方、镜像 Client 提供方 manifest，并通过动态 Cordis 传输路由 Client 查询。 |
 | `ctx.avenloPetUi` | `core` | [`avenlo-pet`](../packages/avenlo/pet) | - | - | - | 负责桌宠配置、外观、动作播放、个人待办与回原 Session 动作的 Host UI 服务；约定由包 README 维护。 |
-| `ctx.avenloCompanion` | `core` | [`avenlo-companion`](../packages/avenlo/companion) | - | [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-voice`](../packages/avenlo/voice) | - | 同进程 Host 服务，提供搭子快照、静默状态和主动度。模拟心情及身体均开启时，接受当前活动根 Session 中已核验的桌宠动作。 |
+| `ctx.avenloAttentionGate` | `core` | [`avenlo-companion`](../packages/avenlo/companion) | - | [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-practice`](../packages/avenlo/practice) | - | 双通道注意力门控，在全局静默与冷却预算下将低优先级陪伴环境提示与结构化升级告警隔离。 |
 | `ctx.avenloCompanionUi` | `core` | [`avenlo-companion`](../packages/avenlo/companion) | - | - | - | 负责搭子人设、模拟心情与身体、成长、生活作息及回原 Session 生成动作的 Host UI 服务；约定由包 README 维护。 |
 | `ctx.avenloKnowledgeUi` | `core` | [`avenlo-knowledge`](../packages/avenlo/knowledge) | - | - | - | 负责工作区文件夹知识库状态读取与手动增量同步的 Host UI 服务；约定由包 README 维护。 |
+| `ctx.avenloMemoryConsolidate` | `core` | [`avenlo-memory`](../packages/avenlo/memory) | - | [`avenlo-companion`](../packages/avenlo/companion), [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-voice`](../packages/avenlo/voice) | - | Host 记忆巩固与瞬态线索记录服务，支持轮次后线索沉淀与做梦（Dream）巩固。 |
+| `ctx.avenloMemoryDigest` | `core` | [`avenlo-memory`](../packages/avenlo/memory) | - | [`avenlo-companion`](../packages/avenlo/companion), [`avenlo-pet`](../packages/avenlo/pet), [`client-ui-avenlo-memory`](../packages/client/ui-avenlo-memory) | - | 只读 Host 记忆摘要与主题汇总服务，供搭子产物生成、桌宠主动简报和记忆界面消费。 |
 | `ctx.avenloMemoryUi` | `core` | [`avenlo-memory`](../packages/avenlo/memory) | - | - | - | 负责人工记忆簿查看、审阅、范围筛选、账本核验与更正的 Host UI 服务；约定由包 README 维护。 |
+| `ctx.avenloDesktopPulse` | `core` | [`avenlo-observation`](../packages/avenlo/observation) | - | [`avenlo-companion`](../packages/avenlo/companion), [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-voice`](../packages/avenlo/voice) | - | 经隐私过滤的 L0 前台节律传感器，提供脱敏后的活动类别与专注时长，不保留原始隐私窗口标题。 |
 | `ctx.avenloObservationBackend` | `seam` | [`avenlo-observation`](../packages/avenlo/observation) | - | [`avenlo-observation`](../packages/avenlo/observation) | - | 负责只读桌面窗口／屏幕探查与二阶输入执行的可选 Host 能力 seam；未挂载时默认回退到内置本地探查器。 |
+| `ctx.avenloObservationExtensions` | `seam` | [`avenlo-observation`](../packages/avenlo/observation) | - | [`avenlo-observation`](../packages/avenlo/observation) | - | 用于挂载 OCR、浏览器通道、视觉定位器、L1 连接器、平台适配器与桌面技能存储提供方的 Host 能力注册表。 |
 | `ctx.avenloObservationUi` | `core` | [`avenlo-observation`](../packages/avenlo/observation) | - | - | - | 负责逐会话电脑观察与控制隐私指示及即时撤销的 Host UI 服务；约定由包 README 维护。 |
 | `ctx.avenloPracticeUi` | `core` | [`avenlo-practice`](../packages/avenlo/practice) | - | - | - | 仅拥有者可用的 Host UI 服务，持续提供已打开根 Session 的实践边界，并通过实践控制器确认解除当前展示的版本。 |
 | `ctx.pluginState` | `core` | [`plugin-state`](../packages/core/plugin-state) | - | [`avenlo-companion`](../packages/avenlo/companion), [`avenlo-graph`](../packages/avenlo/graph), [`avenlo-observation`](../packages/avenlo/observation), [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-practice`](../packages/avenlo/practice), [`avenlo-voice`](../packages/avenlo/voice) | - | 基于共享插件状态存储的 fiber 属主域句柄；消费方仅获取自身域，不能枚举或读取其他域。 |

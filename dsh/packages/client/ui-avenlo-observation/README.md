@@ -1,5 +1,5 @@
 ---
-description: "Avenlo computer observation privacy indicator capsule and one-click revocation control in the session header."
+description: "Avenlo computer observation header capsule, unified observation/ambient settings page, and session practice boundary capsule."
 kind: "package-reference"
 ---
 
@@ -9,11 +9,13 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-`@deepseek-ai/dsh-client-ui-avenlo-observation` mounts a real-time privacy status capsule and one-click revocation button in `conversation.session.header.utilities`. Whenever the active Session holds `observe` or `control` grants, the capsule highlights the active target tier and lets the user revoke all desktop permissions immediately.
+`@deepseek-ai/dsh-client-ui-avenlo-observation` mounts `ObservationCapsule` and `PracticeCapsule` in `conversation.session.header.utilities` plus `ObservationSettingsPage` in `settings.section` (`id: 'avenlo-observation'`, order `48`). Whenever the active Session holds `observe` or `control` grants, `ObservationCapsule` highlights the active target tier and lets the user revoke all desktop permissions immediately; `ObservationSettingsPage` manages global Tier-2 control, L0 ambient sensing, and global revocation, while `PracticeCapsule` manages the root Session's practice division-of-work boundary.
 
 ## Table of Contents
 
 - [Live stream and instant revocation](#live-stream-and-instant-revocation)
+- [Observation settings page](#observation-settings-page)
+- [Practice boundary capsule](#practice-boundary-capsule)
 - [Model Experience](#model-experience)
 - [Known Limitations and Deferred Work](#known-limitations-and-deferred-work)
 - [Dev Note](#dev-note)
@@ -23,11 +25,19 @@ English | [中文](README.zh.md)
 <a id="live-stream-and-instant-revocation"></a>
 ## Live stream and instant revocation
 
-The plugin mounts `@deepseek-ai/dsh-avenlo-observation/remote` and accesses `remote.avenloObservation` inside `ctx.inject(['remote.avenloObservation'])`. `ObservationCapsule` subscribes to `watch(sessionId)` so read-only observation (`Observing: <target>`) and elevated input control (`Control enabled: <target>`) render with distinct visual urgency, hiding automatically when no permissions are active. Clicking Stop invokes `revoke(sessionId)` to clear in-memory grants, abort pending confirmation prompts, and wipe the Session's `avenlo-observation` `pluginState` domain.
+The plugin mounts `@deepseek-ai/dsh-avenlo-observation/remote` via `mountObservationUi` (`src/client/mount.ts`) and accesses `remote.avenloObservation` inside `ctx.inject(['remote.avenloObservation'])`. `ObservationCapsule` subscribes to `watch(sessionId)` so read-only observation (`Observing: <target>`) and elevated input control (`Control enabled: <target>`) render with distinct visual urgency, hiding automatically when no permissions are active. Clicking Stop invokes `revoke(sessionId)` to clear in-memory grants, abort pending confirmation prompts, and wipe the Session's `avenlo-observation` `pluginState` domain.
+
+<a id="observation-settings-page"></a>
+## Observation settings page
+
+`ObservationSettingsPage` (`src/client/ObservationSettingsPage.tsx`) mounts under `settings.section` (`OBSERVATION_SETTINGS_SECTION_ID = 'avenlo-observation'`, order `48`) and consumes `getSettings`, `watchSettings`, `setControlEnabled`, `setAmbientEnabled`, and `revokeAllGlobal` (refreshing on `connection/reset`). Owners can hot-toggle global Tier-2 desktop mouse/keyboard control (`avenlo_observe_act`), toggle L0 zero-token ambient foreground rhythm sensing with a live classified scene indicator (`coding`, `terminal`, `browser`, `video`, `docs`, `chat`, `meeting`, `game`, `idle`, `blind`, `dnd`, `other`), inspect active observe/control session counts, and trigger global one-click revocation across all sessions.
+
+<a id="practice-boundary-capsule"></a>
+## Practice boundary capsule
+
+`mountPracticeUi` (`src/client/mount.ts`) mounts `@deepseek-ai/dsh-avenlo-practice/remote` and registers `PracticeCapsule` (`src/client/PracticeCapsule.tsx`) in `conversation.session.header.utilities`. Subscribing to the root Session's live `PracticeUiStatus` stream with bounded reconnect backoff, the owner can pick a directory via the composed `conversation.session.header.directoryFlow` picker or enter workspace-relative `protectedGlobs` and `allowGlobs` (with local path-protection preview via `practice-path-preview.ts`), inspect collaboration slots (`inspectSlots` / `listProtectedSlots`), grant an individual allow path (`grantAllowPath`), monitor or revoke an active turn handoff lease (`revokeTurnLease`), and request confirmed release (`clear` / `clearDirect`). Switching Sessions cancels outgoing subscriptions and pending requests.
 
 -----
-
-The same header slot hosts the practice capsule. The owner can select a folder through the composed DSH directory picker or enter workspace-relative paths, then confirm to activate protection. The capsule shows the committed protected paths for the selected root Session. Requesting release opens the existing confirmation card. Switching Sessions cancels the outgoing subscription and confirmation request.
 
 <a id="model-experience"></a>
 ## Model Experience

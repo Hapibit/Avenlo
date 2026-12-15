@@ -550,7 +550,10 @@ export class ProactiveEngine {
     }
   }
 
-  /** Export a bounded, serializable snapshot of Pro-Memory calibration and retired intents. */
+  /**
+   * Export a bounded, serializable snapshot of Pro-Memory calibration and retired intents.
+   * @returns Serializable feedback state version 1 snapshot.
+   */
   exportFeedbackState(): ProactiveFeedbackState {
     const calibration: ProactiveCalibrationSnapshot[] = []
     for (const kind of this.localCalibrationByKind.keys()) {
@@ -564,7 +567,7 @@ export class ProactiveEngine {
   }
 
   /** Restore persisted Pro-Memory feedback calibration and retired intents across restarts. */
-  hydrateFeedbackState(state: ProactiveFeedbackState): void {
+  private hydrateFeedbackState(state: ProactiveFeedbackState): void {
     const version: number = state.version
     if (version !== 1) return
     for (const snap of state.calibration) {

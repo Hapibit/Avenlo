@@ -59,12 +59,23 @@ interface MeasurementAnchor {
   readonly usage: TokenUsage | undefined
 }
 
+interface MeasurementCacheEntry {
+  readonly consumedEvents: SessionLogOffsetType
+  readonly contentGeneration: number
+  readonly effectiveHeader: EpochHeader | undefined
+  readonly usedSessionHeader: boolean
+  readonly llm: LlmRuntime | undefined
+  readonly llmTopologyVersion: number
+  readonly measurement: TokenMeasurement
+}
+
 interface ReplayState {
   consumedEvents: SessionLogOffsetType
   header: EpochHeader | undefined
   surface: MeterSurfaceNode[]
   stepStart: { turn: number; step: number } | undefined
   anchor: MeasurementAnchor | undefined
+  cachedMeasurement: MeasurementCacheEntry | undefined
 }
 
 /** Sum disjoint provider usage buckets without double-counting reasoning output. */
@@ -106,6 +117,7 @@ export class TokenMeter extends Service {
   static inject = ['sessionProjections']
 
   private readonly states = new WeakMap<Session, ReplayState>()
+  private llmTopologyVersion = 0
 
   constructor(ctx: Context, config: TokenMeterConfig = {}) {
     super(ctx, 'tokenMeter')
@@ -119,6 +131,9 @@ export class TokenMeter extends Service {
     // read latency without creating state for sessions no consumer has read.
     ctx.on('session/event', (session) => {
       if (this.states.has(session)) this._sync(session)
+    })
+    ctx.on('llm/adapters-updated', () => {
+      this.llmTopologyVersion += 1
     })
   }
 
@@ -145,49 +160,76 @@ export class TokenMeter extends Service {
    */
   measure(session: Session, requestHeader?: EpochHeader): TokenMeasurement {
     const state = this._sync(session)
-    const header = requestHeader === undefined
+    const contentGeneration = session.surface.contentGeneration
+    const llm = this.ctx.get('llm')
+    const cached = state.cachedMeasurement
+    const effectiveHeader = requestHeader === undefined
       ? state.header
       : canonicalHeader(requestHeader)
-    const pricing = this._routeImagePricing(header)
+    if (
+      cached !== undefined
+      && cached.consumedEvents === state.consumedEvents
+      && cached.contentGeneration === contentGeneration
+      && cached.llm === llm
+      && cached.llmTopologyVersion === this.llmTopologyVersion
+      && (
+        (requestHeader === undefined && cached.usedSessionHeader)
+        || optionalHeaderEquals(cached.effectiveHeader, effectiveHeader)
+      )
+    ) {
+      return cached.measurement
+    }
+
+    const pricing = this._routeImagePricing(effectiveHeader)
     const fileText = this._fileRequestText()
     const surface = priceSurface(state.surface, pricing, fileText)
     const anchor = state.anchor
 
     let baseline: TokenMeasurementBaseline
     let surfaceDeltaTokens: number
-    if (anchor !== undefined && optionalHeaderEquals(anchor.header, header)) {
+    if (anchor !== undefined && optionalHeaderEquals(anchor.header, effectiveHeader)) {
       // Matching headers share one route, so the anchored snapshot reprices
       // under the same pricing as the current surface and the signed delta
       // compares like with like.
       const anchorSurfaceTokens = priceSurface(anchor.nodes, pricing, fileText).surfaceTokens
         + anchor.assistantTokens
-      const estimatedAnchorTokens = estimateToolsTokens(header) + anchorSurfaceTokens
+      const estimatedAnchorTokens = estimateToolsTokens(effectiveHeader) + anchorSurfaceTokens
       const usage = anchor.usage
       // Signed heuristic deltas remain conservative only from an anchor
       // that is at least as large as the matching full heuristic price.
       baseline = usage !== undefined && usageTokens(usage) >= estimatedAnchorTokens
-        ? { kind: 'usage', tokens: usageTokens(usage), usage }
+        ? { kind: 'usage', tokens: usageTokens(usage), usage: { ...usage } }
         : { kind: 'estimated', tokens: estimatedAnchorTokens }
       surfaceDeltaTokens = surface.surfaceTokens - anchorSurfaceTokens
-    } else if (header === undefined && surface.surfaceTokens === 0) {
+    } else if (effectiveHeader === undefined && surface.surfaceTokens === 0) {
       baseline = { kind: 'none', tokens: 0 }
       surfaceDeltaTokens = 0
     } else {
       baseline = {
         kind: 'estimated',
-        tokens: estimateToolsTokens(header) + surface.surfaceTokens,
+        tokens: estimateToolsTokens(effectiveHeader) + surface.surfaceTokens,
       }
       surfaceDeltaTokens = 0
     }
 
-    return deepFreeze(structuredClone({
+    const measurement = deepFreeze({
       logRevision: state.consumedEvents,
       baseline,
       surfaceDeltaTokens,
       totalTokens: Math.max(0, baseline.tokens + surfaceDeltaTokens),
       surfaceTokens: surface.surfaceTokens,
       nodes: surface.nodes,
-    }))
+    })
+    state.cachedMeasurement = {
+      consumedEvents: state.consumedEvents,
+      contentGeneration,
+      effectiveHeader: requestHeader === undefined ? state.header : structuredClone(effectiveHeader),
+      usedSessionHeader: requestHeader === undefined,
+      llm,
+      llmTopologyVersion: this.llmTopologyVersion,
+      measurement,
+    }
+    return measurement
   }
 
   /** Resolve the routed model's image pricing, when the llm service and route declare one. */
@@ -225,6 +267,7 @@ export class TokenMeter extends Service {
         surface: [],
         stepStart: undefined,
         anchor: undefined,
+        cachedMeasurement: undefined,
       }
       this.states.set(session, state)
     }
@@ -235,6 +278,7 @@ export class TokenMeter extends Service {
       const event = session.eventAt(SessionSeq(state.consumedEvents))!
       this._foldEvent(state, event, session)
       state.consumedEvents = SessionLogOffset(state.consumedEvents + 1)
+      state.cachedMeasurement = undefined
     }
     return state
   }

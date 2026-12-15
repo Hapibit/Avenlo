@@ -82,32 +82,45 @@ describe('avenlo-graph root session isolation and remote validation', () => {
     await rm(cwd, { recursive: true, force: true })
   })
 
-  it('guides editable graphs only when the workspace-write tool is actually offered', async () => {
+  it('keeps systemPrompt byte-identical when avenlo_graph_write activates and carries full rules on tool descriptions', async () => {
     const ctx = new Context()
     await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: false })
     ctx.provide('pluginState', new FakePluginState())
+    const rootId = 'graph-schema-guide-root' as SessionId
+    const entry = createFakeAgent(rootId, cwd)
+    const agents: AgentRegistry = {
+      list: () => [entry.agent], roots: () => [entry.agent],
+      get: (id: SessionId) => id === rootId ? entry.agent : undefined, isOwnedBy: () => false,
+    } as never
+    ctx.provide('agents', agents)
+    ctx.provide('tools', {} as never)
     const fiber = ctx.plugin(avenloGraph)
     await fiber
     try {
       const schemas = [{ name: 'avenlo_graph_read', description: '', parameters: {} }]
       const provide = ctx.systemPrompt.tools(() => ({ schemas }))
-      expect(renderPrompt(await ctx.systemPrompt.assemble({}))).not.toContain('.avenlo/graphs/<name>.graph.json')
+      const before = await ctx.systemPrompt.assemble({ agent: entry.agent })
+      const beforeRendered = renderPrompt(before)
       schemas.push({ name: 'avenlo_graph_write', description: '', parameters: {} })
-      const assembled = await ctx.systemPrompt.assemble({})
-      const editableSection = assembled.sections.find(section => section.name === 'avenlo:editable-graphs')
-      expect(editableSection).toBeDefined()
-      expect(editableSection!.text.length).toBeLessThan(280)
-      const prompt = renderPrompt(assembled)
-      expect(prompt).toContain('avenlo_graph_write')
-      expect(prompt).toContain('.avenlo/graphs/<name>.graph.json')
-      expect(prompt).toContain('Mermaid')
-      expect(prompt).toContain('SVG')
-      expect(prompt).toContain('avenlo-graph-selection.graph.filePath')
-      expect(prompt).toContain('avenlo_graph_read')
-      expect(prompt).toContain('expected_hash')
-      expect(prompt).toContain('dirty: true')
-      expect(prompt).toContain('选区只决定修改范围')
-      expect(prompt).toContain('没有选中项仍修改同一文件')
+      const after = await ctx.systemPrompt.assemble({ agent: entry.agent })
+      expect(after.sections.some(section => section.name === 'avenlo:editable-graphs')).toBe(false)
+      expect(renderPrompt(after)).toBe(beforeRendered)
+
+      const writeDesc = entry.tools.find(tool => tool.name === 'avenlo_graph_write')?.description ?? ''
+      const patchDesc = entry.tools.find(tool => tool.name === 'avenlo_graph_patch')?.description ?? ''
+      expect(writeDesc).toContain('avenlo_graph_patch')
+      expect(writeDesc).toContain('.avenlo/graphs/<topic>.graph.json')
+      expect(writeDesc).toContain('Mermaid')
+      expect(writeDesc).toContain('SVG')
+      expect(writeDesc).toContain('avenlo-graph-selection.graph.filePath')
+      expect(writeDesc).toContain('avenlo_graph_read')
+      expect(writeDesc).toContain('expected_hash')
+      expect(writeDesc).toContain('dirty: true')
+      expect(writeDesc).toContain('选区只决定修改范围')
+      expect(writeDesc).toContain('没有选中项仍修改同一文件')
+      expect(patchDesc).toContain('avenlo-graph-selection.graph.filePath')
+      expect(patchDesc).toContain('dirty: true')
+      expect(patchDesc).toContain('Mermaid')
       provide()
     } finally { await ctx.fiber.dispose() }
   })
@@ -166,9 +179,9 @@ describe('avenlo-graph root session isolation and remote validation', () => {
         'avenlo_graph_read_material',
         'avenlo_graph_write',
       ])
-      for (const tool of assembly.tools) {
-        expect(tool.description).not.toContain('选区只决定修改范围')
-        expect(tool.description).not.toContain('没有选中项仍修改同一文件')
+      for (const tool of assembly.tools.filter(t => t.name === 'avenlo_graph_write' || t.name === 'avenlo_graph_patch')) {
+        expect(tool.description).toContain('选区只决定修改范围')
+        expect(tool.description).toContain('没有选中项仍修改同一文件')
       }
       const read = entry.tools.find(tool => tool.name === 'avenlo_graph_read')!
       const write = entry.tools.find(tool => tool.name === 'avenlo_graph_write')!

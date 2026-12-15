@@ -4,6 +4,8 @@
  * @module @deepseek-ai/dsh-avenlo-knowledge/src/codfish/tokenize
  */
 
+import { extractCompoundIdentifiers } from '../bm25.ts'
+
 const CJK_CHAR = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]/u
 const LATIN_CHAR = /[a-z0-9_+.#]/i
 
@@ -59,6 +61,21 @@ export function terms(text: string): string[] {
     }
     at++
   }
+  const seenLatin = new Set(out)
+  for (const compound of extractCompoundIdentifiers(source)) {
+    if (!seenLatin.has(compound)) {
+      seenLatin.add(compound)
+      out.push(compound)
+    }
+    if (compound.includes('.') || compound.includes('-') || compound.includes('/')) {
+      for (const part of compound.split(/[.\-/]/u)) {
+        if (part.length >= 2 && !EN_STOP.has(part) && !seenLatin.has(part)) {
+          seenLatin.add(part)
+          out.push(part)
+        }
+      }
+    }
+  }
   return out
 }
 
@@ -86,7 +103,7 @@ export interface CorpusStats {
  * @param total - Count of chunks in the corpus.
  * @returns Inverse document frequency with Codfish smoothing.
  */
-export function idf(df: number, total: number): number {
+function idf(df: number, total: number): number {
   return Math.log((total + 1) / (df + 0.5)) + 1
 }
 

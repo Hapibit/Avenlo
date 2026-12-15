@@ -17,6 +17,7 @@ import type {} from '@deepseek-ai/dsh-compaction'
 import type { PreStepDecision, RequestErrorAction } from '@deepseek-ai/dsh-agent'
 import { IMAGE_OFFLOAD_REQUIRED_CODE, LlmError } from '@deepseek-ai/dsh-llm'
 import {
+  DEFAULT_PROTECT_RECENT_OBSERVATION_STEPS,
   DEFAULT_PROTECT_RECENT_USER_TURNS,
   offloadAgedImages,
   offloadOldestImages,
@@ -26,6 +27,7 @@ import type { ImageOffloadConfig } from './image-offload.ts'
 import { imageOffloadProjection } from './projection.ts'
 
 export {
+  DEFAULT_PROTECT_RECENT_OBSERVATION_STEPS,
   DEFAULT_PROTECT_RECENT_USER_TURNS,
   offloadAgedImages,
   resolveImageOffloadConfig,
@@ -41,7 +43,9 @@ export const inject = ['agents', 'sessions']
 
 export const Config: z<ImageOffloadConfig> = z.object({
   maxRetainedImages: z.number().step(1).min(0),
+  offloadTargetImages: z.number().step(1).min(0),
   protectRecentUserTurns: z.number().step(1).min(0).default(DEFAULT_PROTECT_RECENT_USER_TURNS),
+  protectRecentObservationSteps: z.number().step(1).min(0).default(DEFAULT_PROTECT_RECENT_OBSERVATION_STEPS),
 })
 
 /**
@@ -63,7 +67,8 @@ export function apply(ctx: Context, config: ImageOffloadConfig = {}): void {
             ctx.logger.info(
               `proactive image offload: offloaded ${String(offloaded)} aged image(s) `
               + `(maxRetainedImages=${String(proactive.maxRetainedImages)}, `
-              + `protectRecentUserTurns=${String(proactive.protectRecentUserTurns)})`,
+              + `protectRecentUserTurns=${String(proactive.protectRecentUserTurns)}, `
+              + `protectRecentObservationSteps=${String(proactive.protectRecentObservationSteps)})`,
             )
           }
         } catch (error: unknown) {

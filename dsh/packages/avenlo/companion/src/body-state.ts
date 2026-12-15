@@ -69,6 +69,23 @@ export interface BodyOverview {
   dream: boolean
 }
 
+/** 轻量只读模拟体感摘要（跳过整月周期日历、激素曲线与未来预测计算，供表达式/日常轮询热路径使用）。 */
+export interface BodyCueSummary {
+  readonly config: HomeBodyConfig
+  readonly day: string
+  readonly phase: CyclePhase | null
+  readonly derived: BodyMetric[]
+  readonly physical: {
+    readonly hunger: number
+    readonly thirst: number
+    readonly sleepiness: number
+    readonly sleeping: boolean
+    readonly sleepMode: string
+  }
+  readonly symptoms: string[]
+  readonly pain: number
+}
+
 /** 保留原件每日字段；未设置周期起点时不生成周期体验。 */
 export interface DailyBody {
   flow: number
@@ -531,6 +548,46 @@ export function projectBodyState(
       sleeping: p.sleeping, sleepMode: p.sleepMode,
     },
     ...selected, dream,
+  }
+}
+
+/**
+ * 轻量投影当前模拟体感线索（仅含周期阶段、症状、疼痛、衍生指标与睡眠/饥渴困三维，跳过 42 天日历与激素预测）。
+ * @param source - 已持有的身体设置、每日记录和独立模拟递质。
+ * @param day - 当前日期，格式 YYYY-MM-DD。
+ * @param canonical - 当前唯一的饥、渴、困值。
+ * @param now - 当前毫秒时间，决定昼夜漂移。
+ * @param schedule - 可选的作息时间。
+ * @returns 轻量只读体感摘要。
+ */
+export function projectBodyCueSummary(
+  source: HomeBodyState,
+  day: string,
+  canonical: CanonicalVitals,
+  now: number,
+  schedule: BodySchedule = defaultSchedule,
+): BodyCueSummary {
+  validateBodyInputs(canonical, schedule)
+  if (!Number.isFinite(now) || now < 0) throw new Error('companion: invalid body time')
+  const config = { ...source.config }
+  if (source.daily.extraPromptDate && source.daily.extraPromptDate !== day) config.extraPrompt = ''
+  const n = cycleDay(config, day)
+  const phase = n ? phaseOf(n, config) : null
+  const selected = !phase
+    ? { symptoms: [], flow: 0, pain: 0 }
+    : source.daily.symptomDate === day
+      ? { symptoms: [...source.daily.symptoms], flow: source.daily.flow, pain: source.daily.pain }
+      : rollSymptoms(config, day, dailyRandom(`${day}|${config.cycleStart}|${config.cycleDays}|${config.periodDays}|${config.jitter}`))
+  const p = settlePhysiology(source.physiology, canonical, now, schedule)
+  const current = affect(p, canonical)
+  return {
+    config,
+    day,
+    phase,
+    derived: current.derived,
+    physical: { ...canonical, sleeping: p.sleeping, sleepMode: p.sleepMode },
+    symptoms: selected.symptoms,
+    pain: selected.pain,
   }
 }
 

@@ -17,9 +17,8 @@ import {
   type PackageDependencyPolicy,
 } from './package-dependency-policy.ts'
 import {
-  collectRuntimeLocalSourceSpecifiers,
-  collectRuntimeSourcePackageUses,
-  collectSourcePackageUses,
+  collectFileUseSummary,
+  collectRuntimeLocalSourceSpecifiersFromAst,
 } from './verify-client-packages.ts'
 
 const GATE = 'verify-package-dependencies'
@@ -227,11 +226,46 @@ interface RuntimeSourceExportUse {
   readonly sourceLine: string
 }
 
-/** Collect exact runtime exports imported or re-exported by one source file. */
-export function collectRuntimeSourceExportUses(path: string, source: string): RuntimeSourceExportUse[] {
-  const sourceFile = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true)
+interface CachedSourceFile {
+  readonly source: string
+  readonly sourceFile: ts.SourceFile
+  lines?: readonly string[]
+}
+
+interface DependencyScanCache {
+  readonly sources: Map<string, CachedSourceFile>
+  readonly resolvedLocals: Map<string, string | undefined>
+}
+
+function createDependencyScanCache(): DependencyScanCache {
+  return {
+    sources: new Map(),
+    resolvedLocals: new Map(),
+  }
+}
+
+function readCachedSource(absPath: string, cache: DependencyScanCache): CachedSourceFile {
+  const normalized = normalize(absPath)
+  let entry = cache.sources.get(normalized)
+  if (entry === undefined) {
+    const source = readFileSync(normalized, 'utf8')
+    const sourceFile = ts.createSourceFile(normalized, source, ts.ScriptTarget.Latest, true)
+    entry = { source, sourceFile }
+    cache.sources.set(normalized, entry)
+  }
+  return entry
+}
+
+function sourceLinesOf(entry: CachedSourceFile): readonly string[] {
+  entry.lines ??= entry.source.split(/\r?\n/u)
+  return entry.lines
+}
+
+function collectRuntimeSourceExportUsesFromAst(
+  sourceFile: ts.SourceFile,
+  sourceLines: readonly string[],
+): RuntimeSourceExportUse[] {
   const uses = new Map<string, RuntimeSourceExportUse>()
-  const sourceLines = source.split(/\r?\n/u)
   const lazyRequireBindings = new Set<string>()
   const lazyRequireNamespaces = new Set<string>()
   for (const statement of sourceFile.statements) {
@@ -328,12 +362,24 @@ export function collectRuntimeSourceExportUses(path: string, source: string): Ru
     || left.column - right.column)
 }
 
-function resolveLocal(importer: string, specifier: string): string | undefined {
+/** Collect exact runtime exports imported or re-exported by one source file. */
+export function collectRuntimeSourceExportUses(path: string, source: string): RuntimeSourceExportUse[] {
+  const sourceFile = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true)
+  return collectRuntimeSourceExportUsesFromAst(sourceFile, source.split(/\r?\n/u))
+}
+
+function resolveLocal(importer: string, specifier: string, cache?: DependencyScanCache): string | undefined {
+  const key = cache === undefined ? undefined : `${importer}\0${specifier}`
+  if (cache !== undefined && key !== undefined && cache.resolvedLocals.has(key)) {
+    return cache.resolvedLocals.get(key)
+  }
   const raw = resolve(dirname(importer), specifier)
   const candidates = extname(raw) === ''
     ? [`${raw}.ts`, `${raw}.tsx`, `${raw}.mts`, `${raw}.cts`, join(raw, 'index.ts'), join(raw, 'index.tsx')]
     : [raw, raw.replace(/\.js$/, '.ts'), raw.replace(/\.jsx?$/, '.tsx'), raw.replace(/\.mjs$/, '.mts'), raw.replace(/\.cjs$/, '.cts')]
-  return candidates.find(candidate => existsSync(candidate))
+  const found = candidates.find(candidate => existsSync(candidate))
+  if (cache !== undefined && key !== undefined) cache.resolvedLocals.set(key, found)
+  return found
 }
 
 function nodeExportTargets(value: unknown): string[] {
@@ -355,7 +401,7 @@ function hasGeneratedHostExport(pkg: WorkspacePackageManifest): boolean {
 function generatedHostSources(root: string, packages: readonly WorkspacePackageManifest[]): ReadonlyMap<string, string> {
   const selected = packages.filter(hasGeneratedHostExport)
   if (selected.length === 0) return new Map()
-  const artifacts = new WorkspaceTypertGenerator(root).generate(selected.map(pkg => pkg.name), ['host'])
+  const artifacts = new WorkspaceTypertGenerator(root, { checkDiagnostics: false }).generate(selected.map(pkg => pkg.name), ['host'])
   const sources = new Map(artifacts.map(artifact => [artifact.package, artifact.js]))
   for (const pkg of selected) {
     if (!sources.has(pkg.name)) throw new Error(`${pkg.manifestPath}: declared Host Typert export has no generated module`)
@@ -470,6 +516,7 @@ function readHostRuntimeUses(
   root: string,
   pkg: WorkspacePackageManifest,
   hostBuildEntries: readonly string[],
+  scanCache: DependencyScanCache,
   generatedHostSource?: string,
 ): {
   packageUses: Map<string, string[]>
@@ -478,8 +525,8 @@ function readHostRuntimeUses(
   const packageUses = new Map<string, string[]>()
   const exportUses = new Map<string, HostRuntimeExportUse>()
   const seen = new Set<string>()
-  const collect = (displayPath: string, source: string): void => {
-    for (const use of collectRuntimeSourceExportUses(displayPath, source)) {
+  const collectAst = (displayPath: string, sourceFile: ts.SourceFile, lines: readonly string[]): void => {
+    for (const use of collectRuntimeSourceExportUsesFromAst(sourceFile, lines)) {
       const name = packageNameOf(use.specifier)
       if (name === undefined) continue
       addUse(packageUses, name, displayPath)
@@ -491,17 +538,21 @@ function readHostRuntimeUses(
     const normalized = normalize(path)
     if (seen.has(normalized)) return
     seen.add(normalized)
-    const source = readFileSync(normalized, 'utf8')
+    const entry = readCachedSource(normalized, scanCache)
     const displayPath = normalizePath(relative(root, normalized))
-    collect(displayPath, source)
-    for (const specifier of collectRuntimeLocalSourceSpecifiers(normalized, source)) {
-      const target = resolveLocal(normalized, specifier)
+    collectAst(displayPath, entry.sourceFile, sourceLinesOf(entry))
+    for (const specifier of collectRuntimeLocalSourceSpecifiersFromAst(entry.sourceFile)) {
+      const target = resolveLocal(normalized, specifier, scanCache)
       if (target !== undefined) visit(target)
     }
   }
   for (const entry of [...hostSourceEntries(root, pkg), ...hostBuildEntries]) visit(entry)
   const generated = generatedHostSource ?? generatedHostSources(root, [pkg]).get(pkg.name)
-  if (generated !== undefined) collect(`${normalizePath(pkg.dir)}/lib/typert.host.js`, generated)
+  if (generated !== undefined) {
+    const displayPath = `${normalizePath(pkg.dir)}/lib/typert.host.js`
+    const generatedSf = ts.createSourceFile(displayPath, generated, ts.ScriptTarget.Latest, true)
+    collectAst(displayPath, generatedSf, generated.split(/\r?\n/u))
+  }
   return {
     packageUses,
     exportUses: [...exportUses.values()].sort((left, right) =>
@@ -514,24 +565,27 @@ function readHostRuntimeUses(
   }
 }
 
-function readAllSourceUses(root: string, pkg: WorkspacePackageManifest): Map<string, string[]> {
+function readAllSourceUses(
+  root: string,
+  pkg: WorkspacePackageManifest,
+  scanCache: DependencyScanCache,
+): Map<string, string[]> {
   const uses = new Map<string, string[]>()
-  for (const sourcePath of globSync('src/**/*.{ts,tsx,mts,cts}', { cwd: resolve(root, pkg.dir) }).sort()) {
-    const source = readFileSync(resolve(root, pkg.dir, sourcePath), 'utf8')
+  const pkgRoot = resolve(root, pkg.dir)
+  for (const sourcePath of globSync('src/**/*.{ts,tsx,mts,cts}', { cwd: pkgRoot }).sort()) {
+    const entry = readCachedSource(resolve(pkgRoot, sourcePath), scanCache)
     const displayPath = `${pkg.dir}/${normalizePath(sourcePath)}`
-    let runtimeUses: Set<string> | undefined
-    for (const specifier of collectSourcePackageUses(sourcePath, source)) {
+    const summary = collectFileUseSummary(entry.sourceFile)
+    for (const specifier of summary.allPackages) {
       const name = packageNameOf(specifier)
       if (name === undefined) continue
       const typesName = `@types/${name.replace(/^@/, '').replace('/', '__')}`
       if (!ROOT_TYPE_PACKAGES.has(typesName)
         && declaredSections(pkg.manifest, name).length === 0
-        && declaredSections(pkg.manifest, typesName).length > 0) {
-        runtimeUses ??= collectRuntimeSourcePackageUses(sourcePath, source)
-        if (!runtimeUses.has(name)) {
-          addUse(uses, typesName, displayPath)
-          continue
-        }
+        && declaredSections(pkg.manifest, typesName).length > 0
+        && !summary.runtimePackages.has(name)) {
+        addUse(uses, typesName, displayPath)
+        continue
       }
       addUse(uses, name, displayPath)
     }
@@ -539,31 +593,22 @@ function readAllSourceUses(root: string, pkg: WorkspacePackageManifest): Map<str
   return uses
 }
 
-/**
- * Read authored and generated source usage for one already-classified package.
- * @param root - Repository containing source files and face tsconfigs.
- * @param pkg - Package manifest and directory.
- * @param role - Selected dependency policy role.
- * @param workspaceNames - Workspace package identities.
- * @param policy - Reviewed Host exports, required services, and development-only relationships.
- * @param generatedHostSource - Host module already emitted in memory by a batched Typert pass.
- * @returns Source-derived dependency facts without writing build artifacts; Host roles include the build entries
- * {@link readHostBuildEntries} reads from the package's tsdown config.
- */
-export async function readPackageDependencyFacts(
+function collectPackageDependencyFactsSync(
   root: string,
   pkg: WorkspacePackageManifest,
   role: PackageDependencyRole,
   workspaceNames: ReadonlySet<string>,
-  policy: PackageDependencyPolicy = PACKAGE_DEPENDENCY_POLICY,
+  policy: PackageDependencyPolicy,
+  hostBuildEntries: readonly string[],
+  scanCache: DependencyScanCache,
   generatedHostSource?: string,
-): Promise<PackageDependencyFacts> {
+): PackageDependencyFacts {
   const inject = pkg.manifest.dsh?.client?.inject ?? []
   const hostRuntime = role === 'client-only'
     ? { packageUses: new Map<string, string[]>(), exportUses: [] }
-    : readHostRuntimeUses(root, pkg, await readHostBuildEntries(root, pkg), generatedHostSource)
+    : readHostRuntimeUses(root, pkg, hostBuildEntries, scanCache, generatedHostSource)
   const servicePeers = policy.requiredServicePeers?.[pkg.name] ?? []
-  const allSourceUses = readAllSourceUses(root, pkg)
+  const allSourceUses = readAllSourceUses(root, pkg, scanCache)
   for (const name of servicePeers) {
     if (!workspaceNames.has(name) || !allSourceUses.has(name)) {
       throw new Error(`${pkg.manifestPath}: requiredServicePeers must name a referenced workspace package: ${name}`)
@@ -590,6 +635,38 @@ export async function readPackageDependencyFacts(
   }
 }
 
+/**
+ * Read authored and generated source usage for one already-classified package.
+ * @param root - Repository containing source files and face tsconfigs.
+ * @param pkg - Package manifest and directory.
+ * @param role - Selected dependency policy role.
+ * @param workspaceNames - Workspace package identities.
+ * @param policy - Reviewed Host exports, required services, and development-only relationships.
+ * @param generatedHostSource - Host module already emitted in memory by a batched Typert pass.
+ * @returns Source-derived dependency facts without writing build artifacts; Host roles include the build entries
+ * {@link readHostBuildEntries} reads from the package's tsdown config.
+ */
+export async function readPackageDependencyFacts(
+  root: string,
+  pkg: WorkspacePackageManifest,
+  role: PackageDependencyRole,
+  workspaceNames: ReadonlySet<string>,
+  policy: PackageDependencyPolicy = PACKAGE_DEPENDENCY_POLICY,
+  generatedHostSource?: string,
+): Promise<PackageDependencyFacts> {
+  const hostBuildEntries = role === 'client-only' ? [] : await readHostBuildEntries(root, pkg)
+  return collectPackageDependencyFactsSync(
+    root,
+    pkg,
+    role,
+    workspaceNames,
+    policy,
+    hostBuildEntries,
+    createDependencyScanCache(),
+    generatedHostSource,
+  )
+}
+
 /** Validate reviewed Host export classifications against current source facts. */
 export function collectHostDependencyExportPolicyViolations(
   facts: readonly PackageDependencyFacts[],
@@ -597,7 +674,12 @@ export function collectHostDependencyExportPolicyViolations(
   policy: Pick<PackageDependencyPolicy, 'duplicateSafePackages' | 'peerRequiredHostExports' | 'safeHostDependencyExports'>,
 ): string[] {
   const violations: string[] = []
-  const allRuntimeUses = facts.flatMap(fact => fact.hostRuntimeExportUses)
+  const runtimeUseKeys = new Set<string>()
+  for (const fact of facts) {
+    for (const use of fact.hostRuntimeExportUses) {
+      runtimeUseKeys.add(`${use.specifier}\0${use.exportName}`)
+    }
+  }
   const duplicateSafePackages = new Set(policy.duplicateSafePackages ?? [])
   for (const packageName of duplicates(policy.duplicateSafePackages ?? [])) {
     violations.push(`duplicateSafePackages lists ${packageName} more than once`)
@@ -630,7 +712,7 @@ export function collectHostDependencyExportPolicyViolations(
           violations.push(`${field} cannot classify unbounded ${specifier} export ${exportName}`)
           continue
         }
-        if (!allRuntimeUses.some(use => use.specifier === specifier && use.exportName === exportName)) {
+        if (!runtimeUseKeys.has(`${specifier}\0${exportName}`)) {
           violations.push(`${field} lists unused ${specifier} export ${exportName}`)
         }
         if (field === 'safeHostDependencyExports'
@@ -657,6 +739,53 @@ export function collectHostDependencyExportPolicyViolations(
   return violations.sort()
 }
 
+async function readPackageDependencyStateInternal(
+  root: string,
+  policy: PackageDependencyPolicy = PACKAGE_DEPENDENCY_POLICY,
+): Promise<{ readonly state: PackageDependencyState; readonly allPackages: readonly WorkspacePackageManifest[] }> {
+  const packages = readWorkspacePackageManifests(root)
+  const workspaceNames = new Set(packages.all.map(pkg => pkg.name))
+  const discovered = discoverPackageDependencyScope(packages.policy, policy)
+  const hostSelected = discovered.selected.filter(pkg => pkg.role !== 'client-only')
+  const [hostBuildEntryList, generated] = await Promise.all([
+    Promise.all(hostSelected.map(async pkg => [pkg.manifestPath, await readHostBuildEntries(root, pkg)] as const)),
+    Promise.resolve(generatedHostSources(root, hostSelected)),
+  ])
+  const hostBuildEntriesByManifest = new Map(hostBuildEntryList)
+  const scanCache = createDependencyScanCache()
+  const facts: PackageDependencyFacts[] = []
+  for (const pkg of discovered.selected) {
+    const entries = pkg.role === 'client-only' ? [] : (hostBuildEntriesByManifest.get(pkg.manifestPath) ?? [])
+    facts.push(collectPackageDependencyFactsSync(
+      root,
+      pkg,
+      pkg.role,
+      workspaceNames,
+      policy,
+      entries,
+      scanCache,
+      generated.get(pkg.name),
+    ))
+  }
+  const selectedNames = new Set(facts.map(fact => fact.manifest.name))
+  return {
+    allPackages: packages.all,
+    state: {
+      facts,
+      packages: packages.policy,
+      policyViolations: [
+        ...discovered.violations,
+        ...collectHostDependencyExportPolicyViolations(facts, workspaceNames, policy),
+        ...(['configurationOnlyDevDependencies', 'requiredServicePeers'] as const).flatMap(field =>
+          Object.keys(policy[field] ?? {})
+            .filter(name => !selectedNames.has(name))
+            .map(name => `${field} names unmanaged package ${name}`)),
+      ].sort(),
+      workspaceNames,
+    },
+  }
+}
+
 /**
  * Read every package covered by the current dependency policy.
  * @param root - Repository containing the workspace manifests, sources, and package build configs.
@@ -667,28 +796,7 @@ export async function readPackageDependencyState(
   root: string,
   policy: PackageDependencyPolicy = PACKAGE_DEPENDENCY_POLICY,
 ): Promise<PackageDependencyState> {
-  const packages = readWorkspacePackageManifests(root)
-  const workspaceNames = new Set(packages.all.map(pkg => pkg.name))
-  const discovered = discoverPackageDependencyScope(packages.policy, policy)
-  const generated = generatedHostSources(root, discovered.selected.filter(pkg => pkg.role !== 'client-only'))
-  const facts: PackageDependencyFacts[] = []
-  for (const pkg of discovered.selected) {
-    facts.push(await readPackageDependencyFacts(root, pkg, pkg.role, workspaceNames, policy, generated.get(pkg.name)))
-  }
-  const selectedNames = new Set(facts.map(fact => fact.manifest.name))
-  return {
-    facts,
-    packages: packages.policy,
-    policyViolations: [
-      ...discovered.violations,
-      ...collectHostDependencyExportPolicyViolations(facts, workspaceNames, policy),
-      ...(['configurationOnlyDevDependencies', 'requiredServicePeers'] as const).flatMap(field =>
-        Object.keys(policy[field] ?? {})
-          .filter(name => !selectedNames.has(name))
-          .map(name => `${field} names unmanaged package ${name}`)),
-    ].sort(),
-    workspaceNames,
-  }
+  return (await readPackageDependencyStateInternal(root, policy)).state
 }
 
 /** Derive the required npm section for each relationship owned by the policy. */
@@ -699,12 +807,14 @@ export function expectedPackageDependencies(
   const add = (name: string, sectionName: ExpectedPackageDependency['section'], origin: string): void => {
     if (name === facts.manifest.name || name === CORDIS) return
     const current = expected.get(name)
-    const section = current?.section === 'peer-dev' || sectionName === 'peer-dev'
-      ? 'peer-dev'
-      : current?.section === 'dependencies' || sectionName === 'dependencies'
-        ? 'dependencies'
-        : 'devDependencies'
-    expected.set(name, { section, origins: new Set([...(current?.origins ?? []), origin]) })
+    if (current === undefined) {
+      expected.set(name, { section: sectionName, origins: new Set([origin]) })
+      return
+    }
+    if (sectionName === 'peer-dev' || (sectionName === 'dependencies' && current.section === 'devDependencies')) {
+      current.section = sectionName
+    }
+    current.origins.add(origin)
   }
 
   expected.set(CORDIS, { section: 'peer-dev', origins: new Set(['shared Cordis runtime']) })
@@ -993,7 +1103,7 @@ function refreshPnpmLockfile(root: string): void {
 
 async function main(): Promise<void> {
   const root = resolve(import.meta.dirname, '..')
-  let state = await readPackageDependencyState(root)
+  let { state, allPackages } = await readPackageDependencyStateInternal(root)
   const fix = process.argv.includes('--fix')
   if (fix) {
     if (state.policyViolations.length > 0) {
@@ -1006,14 +1116,14 @@ async function main(): Promise<void> {
       console.log(
         `${GATE}: refreshed pnpm-lock.yaml and wrote ${String(graphChanges.length)} module-graph artifact(s).`,
       )
-      state = await readPackageDependencyState(root)
+      ;({ state, allPackages } = await readPackageDependencyStateInternal(root))
     }
   }
   const violations = [
     ...collectPackageDependencyViolations(state),
     ...collectRootTypePackageViolations(
       JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8')) as PackageDependencyManifest,
-      readWorkspacePackageManifests(root).all,
+      allPackages,
     ),
   ].sort()
   if (violations.length > 0) {

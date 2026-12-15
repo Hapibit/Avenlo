@@ -3,8 +3,7 @@
  * Fetch API providers in this package. Credential resolution, the dispatch
  * call, and the cancellation helpers deliberately repeat
  * `dsh-web-search-deepseek`, so neither plugin depends on the other; the
- * `jscpd:ignore` regions mark those repeats
- * ([rationale](../../../../.agents/notes/implemented/feature/2026-10-15-deepseek-search-fetch-api.md)).
+ * `jscpd:ignore` regions mark those repeats.
  * @module @deepseek-ai/dsh-web-deepseek-api/transport
  */
 import type { Context } from '@deepseek-ai/cordis'

@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { runInNewContext } from 'node:vm'
 import { describe, expect, it, vi } from 'vitest'
 import type { ExplainRuntimeError } from '../src/client/bridge.ts'
 import {
@@ -9,7 +10,6 @@ import {
   ExplainStateSnapshotStore,
   extractExplainErrorReason,
   extractTeachingStyleFromEventDetail,
-  isExplainImeComposing,
   isExplainTeachingStyle,
   resolveCompanionPillKey,
   resolveQuickBreakdownPromptKey,
@@ -104,7 +104,7 @@ describe('explain-card-runtime pure helpers and message router', () => {
     }, 'Unknown')).toBe('Unknown')
   })
 
-  it('resolves companion pill keys, breakdown prompt keys, IME state, and overflow menu items', () => {
+  it('resolves companion pill keys, breakdown prompt keys, and overflow menu items', () => {
     expect(resolveCompanionPillKey('aha')).toBe('companionPillAha')
     expect(resolveCompanionPillKey('confused')).toBe('companionPillConfused')
     expect(resolveCompanionPillKey('explored')).toBe('companionPillExplored')
@@ -116,12 +116,6 @@ describe('explain-card-runtime pure helpers and message router', () => {
     expect(resolveQuickBreakdownPromptKey('trace', false)).toBe('quickBreakTracePrompt')
     expect(resolveQuickBreakdownPromptKey('analogy', true)).toBe('quickBreakAnalogyWithStatePrompt')
     expect(resolveQuickBreakdownPromptKey('analogy', false)).toBe('quickBreakAnalogyPrompt')
-
-    expect(isExplainImeComposing({ isComposing: true })).toBe(true)
-    expect(isExplainImeComposing({ keyCode: 229 })).toBe(true)
-    expect(isExplainImeComposing({ nativeEvent: { isComposing: true } })).toBe(true)
-    expect(isExplainImeComposing({ nativeEvent: { keyCode: 229 } })).toBe(true)
-    expect(isExplainImeComposing({ isComposing: false, keyCode: 13 })).toBe(false)
 
     const disabledExport = buildExplainDevMenuItems({
       t: formatZh,
@@ -221,34 +215,20 @@ describe('explain-card-runtime pure helpers and message router', () => {
         return true
       },
     }
-    const execBridge = new Function('window', 'parent', 'document', 'navigator', 'Event', 'CustomEvent', bridgeCode) as (
-      win: typeof fakeWin,
-      par: typeof fakeParent,
-      docObj: {
-        readyState: string
-        documentElement: HTMLElement
-        body: HTMLElement
-        addEventListener: () => void
-        currentScript: null
-      },
-      nav: { userActivation: { isActive: boolean } },
-      evCtor: typeof Event,
-      customEvCtor: typeof CustomEvent,
-    ) => void
-    execBridge(
-      fakeWin,
-      fakeParent,
-      {
+    runInNewContext(bridgeCode, {
+      window: fakeWin,
+      parent: fakeParent,
+      document: {
         readyState: 'complete',
         documentElement: document.createElement('html'),
         body: fakeBody,
         addEventListener: () => {},
         currentScript: null,
       },
-      { userActivation: { isActive: false } },
+      navigator: { userActivation: { isActive: false } },
       Event,
       CustomEvent,
-    )
+    })
 
     // 1. Capture state snapshot via setState + DOM controls
     gainInput.value = '7'
@@ -297,11 +277,10 @@ describe('explain-card-runtime pure helpers and message router', () => {
       }),
       currentScript: null,
     }
-    const execShell = new Function('window', 'document', relayCode) as (
-      win: typeof shellWin,
-      docObj: typeof shellFakeDoc,
-    ) => void
-    execShell(shellWin, shellFakeDoc)
+    runInNewContext(relayCode, {
+      window: shellWin,
+      document: shellFakeDoc,
+    })
     const restoreMsg = { type: EXPLAIN_RESTORE_STATE_WIRE_KIND, snapshot: captured }
     shellMsgHandlers[0]?.({ source: shellParent, data: restoreMsg })
     expect(innerWin.postMessage).toHaveBeenCalledTimes(1)

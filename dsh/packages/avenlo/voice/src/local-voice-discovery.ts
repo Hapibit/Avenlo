@@ -297,9 +297,8 @@ function asrPriorityTier(model: string): number {
   for (const excluded of EXCLUDED_MODEL_PATTERNS) {
     if (excluded.test(normalized)) return -1
   }
-  for (let tier = 0; tier < ASR_PRIORITY_PATTERNS.length; tier += 1) {
-    const pattern = ASR_PRIORITY_PATTERNS[tier]
-    if (pattern !== undefined && pattern.test(normalized)) return tier
+  for (const [tier, pattern] of ASR_PRIORITY_PATTERNS.entries()) {
+    if (pattern.test(normalized)) return tier
   }
   return -1
 }
@@ -310,9 +309,8 @@ function ttsPriorityTier(model: string, isAsr: boolean): number {
   for (const excluded of EXCLUDED_MODEL_PATTERNS) {
     if (excluded.test(normalized)) return -1
   }
-  for (let tier = 0; tier < STRONG_TTS_PATTERNS.length; tier += 1) {
-    const pattern = STRONG_TTS_PATTERNS[tier]
-    if (pattern !== undefined && pattern.test(normalized)) return tier
+  for (const [tier, pattern] of STRONG_TTS_PATTERNS.entries()) {
+    if (pattern.test(normalized)) return tier
   }
   if (!isAsr && GENERIC_SPEECH_TTS_PATTERN.test(normalized)) {
     return STRONG_TTS_PATTERNS.length
@@ -363,8 +361,8 @@ export function classifyLocalVoiceModels(models: readonly string[]): ClassifiedL
 
   const asrModels = asrScored.map(item => item.model)
   const ttsModels = ttsScored.map(item => item.model)
-  const recommendedAsrModel = asrModels[0]
-  const recommendedTtsModel = ttsModels[0]
+  const recommendedAsrModel = asrModels.at(0)
+  const recommendedTtsModel = ttsModels.at(0)
 
   return {
     asrModels,
@@ -414,7 +412,7 @@ async function readBoundedJson(
         const step = await reader.read()
         if (step.done) break
         const value = step.value
-        if (value === undefined || value.byteLength === 0) continue
+        if (value.byteLength === 0) continue
         total += value.byteLength
         if (total > maxBytes) {
           await reader.cancel().catch(() => {})
@@ -454,9 +452,11 @@ async function readBoundedJson(
 
   if (typeof response.json === 'function') {
     const parsed: unknown = await response.json()
-    const serialized = JSON.stringify(parsed)
-    if (serialized !== undefined && Buffer.byteLength(serialized, 'utf8') > maxBytes) {
-      throw new Error(`Discovery response exceeded ${maxBytes} bytes`)
+    if (parsed !== undefined) {
+      const serialized = JSON.stringify(parsed)
+      if (Buffer.byteLength(serialized, 'utf8') > maxBytes) {
+        throw new Error(`Discovery response exceeded ${maxBytes} bytes`)
+      }
     }
     return parsed
   }
@@ -473,13 +473,11 @@ async function probeTarget(
 ): Promise<LocalVoiceProbeOutcome> {
   callerSignal?.throwIfAborted()
   const timeoutController = new AbortController()
-  let timedOut = false
   let timer: ReturnType<typeof setTimeout> | undefined
   let onCallerAbort: (() => void) | undefined
 
   const abortRace = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
-      timedOut = true
       const timeoutError = new Error(`Timed out after ${timeoutMs}ms`)
       timeoutController.abort(timeoutError)
       reject(timeoutError)
@@ -557,7 +555,7 @@ async function probeTarget(
     if (callerSignal?.aborted) {
       callerSignal.throwIfAborted()
     }
-    if (timedOut) {
+    if (timeoutController.signal.aborted) {
       return {
         status: 'unreachable',
         baseUrl: target.baseUrl,

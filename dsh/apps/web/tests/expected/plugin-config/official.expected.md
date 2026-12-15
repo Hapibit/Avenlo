@@ -5,44 +5,55 @@
 - group "添加插件":
   - button "添加插件"
   - button "选择添加插件方式"
-- heading "内置插件配置" [level=3]
-- list:
-  - listitem:
-    - button "查看 子智能体": 子智能体
-    - text: 设置子智能体的递归层级、数量和模型。
-  - listitem:
-    - button "查看 网页搜索": 网页搜索
-    - text: 设置 DeepSeek 的搜索提供方。
-  - listitem:
-    - button "查看 Agent 循环": Agent 循环
-    - text: 控制 Agent 派发工具调用的方式。
-  - listitem:
-    - button "查看 终端": 终端
-    - text: 限制每条命令最多能跑多久、最多输出多少内容。
-- heading "实验性插件" [level=3]
-- button "更多"
-- list:
-  - listitem:
-    - button "查看 智能体团队": 智能体团队
-    - text: 实验性 启用团队协作、团队工具、成员列表和共享任务看板。
-    - switch "启用 智能体团队"
-  - listitem:
-    - button "查看 语音输入": 语音输入
-    - text: 实验性 在本机使用 SenseVoice 转写录音，首次使用需安装依赖。
-    - switch "启用 语音输入"
-  - listitem:
-    - button "查看 自动授权审查": 自动授权审查
-    - text: 实验性 提供自动审查权限模式，由模型在每次工具调用前判断是否授权。
-    - switch "启用 自动授权审查"
-  - listitem:
-    - button "查看 开发者工具": 开发者工具
-    - text: 实验性 查看调试会话原始数据、聊天消息分组数据，以及调试 NodeJS 后端
-    - switch "启用 开发者工具"
-- heading "已安装插件" [level=3]
-- list:
-  - listitem:
-    - button "查看 @fixture/live-client": "@fixture/live-client"
-    - switch "启用 @fixture/live-client"
-  - listitem:
-    - button "查看 dsh-web-scaffold-defaults": dsh-web-scaffold-defaults
-    - switch "启用 dsh-web-scaffold-defaults" [checked]
+- tablist "插件视图":
+  - tab "已安装" [selected]
+  - tab "内置"
+  - tab "MCP 工具服务"
+- tabpanel "已安装":
+  - heading "内置插件配置" [level=3]
+  - list:
+    - listitem:
+      - button "查看 子智能体": 子智能体
+      - text: 设置子智能体的递归层级、数量和模型。
+    - listitem:
+      - button "查看 网页搜索": 网页搜索
+      - text: 配置 Avenlo 的网页搜索服务。
+    - listitem:
+      - button "查看 Agent 循环": Agent 循环
+      - text: 控制 Agent 派发工具调用的方式。
+    - listitem:
+      - button "查看 终端": 终端
+      - text: 限制每条命令最多能跑多久、最多输出多少内容。
+  - heading "实验性插件" [level=3]
+  - button "更多"
+  - list:
+    - listitem:
+      - button "查看 智能体团队": 智能体团队
+      - text: 实验性 已停用 启用团队协作、团队工具、成员列表和共享任务看板。
+      - switch "启用 智能体团队"
+    - listitem:
+      - button "查看 语音输入": 语音输入
+      - text: 实验性 已停用 在本机使用 SenseVoice 转写录音，首次使用需安装依赖。
+      - switch "启用 语音输入"
+    - listitem:
+      - button "查看 自动授权审查": 自动授权审查
+      - text: 实验性 已停用 提供自动审查权限模式，由模型在每次工具调用前判断是否授权。
+      - switch "启用 自动授权审查"
+    - listitem:
+      - button "查看 开发者工具": 开发者工具
+      - text: 实验性 已停用 查看调试会话原始数据、聊天消息分组数据，以及调试 NodeJS 后端。
+      - switch "启用 开发者工具"
+  - heading "已安装插件" [level=3]
+  - list:
+    - listitem:
+      - button "查看 Avenlo 工作区知识库": Avenlo 工作区知识库
+      - text: 已启用 按工作区维护本地 SQLite FTS5 与词向量索引、不可变原件与物理页引文，并支持 Codfish 或纯远端 RAGFlow 接入。
+      - switch "启用 Avenlo 工作区知识库" [checked]
+    - listitem:
+      - button "查看 @fixture/live-client": "@fixture/live-client"
+      - text: 已停用
+      - switch "启用 @fixture/live-client"
+    - listitem:
+      - button "查看 dsh-web-scaffold-defaults": dsh-web-scaffold-defaults
+      - text: 已启用
+      - switch "启用 dsh-web-scaffold-defaults" [checked]

@@ -47,7 +47,9 @@ kind: "package-bundle"
 
 ### 你得到什么
 
-开箱即用，基于本核心构建的每个 profile 都提供：DeepSeek 模型连接（提供方与模型可配置，你还可以在设置中启用额外提供方）、完整工具集——文件编辑、shell 命令、web 搜索、公开 HTTP(S) 抓取、subagent、任务与目标跟踪——可跨重启存活的持久会话，以及默认权限策略：把文件写入限制在工作区内，危险操作前征询许可。Web 抓取无需逐次审批，其提供方会拒绝非公开目的地址。反馈保存在会话日志中。[OTel 会话上传](../../session/session-telemetry-otel/README.zh.md)对所有用户默认使用 `FEEDBACK_ONLY`，包括 `deepseek-official`：新的文本反馈、消息评分、编辑与撤回会释放截至该事件的完整规范会话日志前缀，包含上下文。后续记录等待下一次显式反馈；发送已授权批次无需进一步交互或模型调用。`DISABLED` 阻止 OTel 捕获。默认开启的 [DeepSeek 会话日志贡献器](../../session/session-log-deepseek/README.zh.md)仍是独立的请求路径。
+开箱即用，基于本核心构建的每个 profile 都提供：DeepSeek 模型连接（提供方与模型可配置，你还可以在设置中启用额外提供方）、完整工具集——文件编辑、shell 命令、web 搜索、公开 HTTP(S) 抓取、subagent、任务与目标跟踪——可跨重启存活的持久会话，以及默认权限策略：把文件写入限制在工作区内，危险操作前征询许可。Web 抓取无需逐次审批，其提供方会拒绝非公开目的地址。反馈保存在会话日志中。在本工作区中，`session-log-deepseek`、`deepseek-account`、`session-telemetry-otel` 与 `llm-deepseek-account` 默认均声明为 `disabled: true`（仅使用 API Key，不发送外发遥测）。当后续补丁层重新启用它们时，[OTel 会话上传](../../session/session-telemetry-otel/README.zh.md)对所有用户（包括 `deepseek-official`）默认使用 `FEEDBACK_ONLY`——在新的文本反馈、消息评分、编辑或撤回时释放截至该事件的完整规范前缀，而 `DISABLED` 阻止捕获——[DeepSeek 会话日志贡献器](../../session/session-log-deepseek/README.zh.md)则走独立的请求路径。
+
+基础层还默认启用了 `plugin-state`（`@deepseek-ai/dsh-plugin-state`）、`teaching-policy`（`@deepseek-ai/dsh-system-prompt/teaching-policy`）、`tool-subagent` 上的 `costTierRouting: true`、`image-offload` 上的主动旧图卸载（`maxRetainedImages: 6`、`protectRecentUserTurns: 2`，同时保留被动 `IMAGE_OFFLOAD_REQUIRED` 恢复），以及 `repeat-tool-reminder` 的扩展护栏（`thresholds: [3, 5, 8]`、`crossToolErrorThresholds: [3, 5, 8]`、`fileEditThresholds: [4, 7]`、`preCompletionVerify: true`、`contextPressureMeter: true`、`argumentsPreviewChars: 500`）。
 
 `subagent` 与 `subagent_fork` 都创建受管理的子任务，并立即返回 child id。使用 `send_message` 可引导活跃子任务，或在完成后继续其对话。[委派工具行为](../../subagent/tool-subagent/README.zh.md)说明了结果交付和后端能力。
 
@@ -109,7 +111,7 @@ patch 在自身上按平台门控两个 shell 栈：`bash-sandbox` 与 `tool-bas
 - [app-boot 的 profile 章节](../../boot/app-boot/README.zh.md)——profile 如何解析、分层与定制。
 - [组合包索引](../README.zh.md)——基于本核心构建的表层。
 - [生成组合图](../../../apps/cli/composition.md)——随发行版交付的每个 profile 使用的确切插件集合。
-- [Profile 组合包设计笔记](../../../.agents/notes/implemented/architecture/2026-08-05-profile-plugin-bundles.zh.md)——profile 与组合包的组合设计。
+- Profile 组合包设计笔记——profile 与组合包的组合设计。
 - [Codex 与 Claude Code 提供方组合包](../../subagent/README.zh.md)——可叠加安装的可选提供方组合包。
 
 -----
@@ -141,8 +143,6 @@ patch 在自身上按平台门控两个 shell 栈：`bash-sandbox` 与 `tool-bas
 <details>
 <summary>维护者的工作上下文——点击展开</summary>
 
-无。
+基础组合挂载 `authorization` 与 `credentials`，而 `deepseek-account`、`llm-deepseek-account`、`session-log-deepseek` 与 `session-telemetry-otel` 在本工作区中默认均声明为 `disabled: true`（仅使用 API Key，无外发遥测）。在叠加层重新启用后，平台账号提供者只在显式登录尝试期间打开回调监听器。
 
 </details>
-
-基础组合在凭证服务旁挂载授权服务和平台账号提供者。提供者只在显式登录尝试期间打开回调监听器。

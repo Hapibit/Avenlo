@@ -10,7 +10,64 @@ export const PET_IPC = {
   reminderAttention: 'dsh:pet:reminder-attention',
   setVoiceHotkey: 'dsh:pet:set-voice-hotkey',
   focusMainWindow: 'dsh:pet:focus-main-window',
+  coDrive: 'dsh:pet:co-drive',
+  r2Confirm: 'dsh:pet:r2-confirm',
+  r2Decision: 'dsh:pet:r2-decision',
   rendererReady: 'dsh:pet:renderer-ready', rendererReport: 'dsh:pet:renderer-report',
   rendererInput: 'dsh:pet:renderer-input', rendererMove: 'dsh:pet:renderer-move',
   message: 'dsh:pet:message',
 } as const
+
+/** Co-driving phase surfaced on Pet HUD and Ghost Spotlight. */
+export type PetCoDrivePhase = 'background' | 'spotlight' | 'paused' | 'escalate_prompt'
+
+/** Co-driving HUD update forwarded from Electron main process to `DesktopPetBroker`. */
+export interface PetCoDriveHudEvent {
+  readonly active: boolean
+  readonly sessionId: string
+  readonly phase: PetCoDrivePhase
+  readonly targetRect?: { readonly x: number; readonly y: number; readonly w: number; readonly h: number }
+  readonly label?: string
+  readonly reason?: string
+  readonly hudText?: string
+}
+
+/** R2 high-risk confirmation payload rendered on Pet HUD with highlighted target PNG. */
+export interface PetR2ConfirmPayload {
+  readonly token: string
+  readonly eventId?: string
+  readonly sessionId: string
+  readonly actionSummary: string
+  readonly targetLabel: string
+  readonly detail?: string
+  readonly previewDataUrl?: string
+  readonly approveOnceLabel?: string
+  readonly approveSessionLabel?: string
+  readonly denyLabel?: string
+}
+
+/** Decision emitted from Pet HUD when the user approves or denies an R2 confirmation card. */
+export interface PetR2DecisionEvent {
+  readonly token: string
+  readonly eventId?: string
+  readonly sessionId: string
+  readonly decision: 'allow-once' | 'allow-session' | 'deny'
+}
+
+/** Additional main-to-pet HUD messages routed over `PET_IPC.message`. */
+export type DesktopPetHudMessage =
+  | {
+    readonly type: 'co-drive'
+    readonly generation: number
+    readonly active: boolean
+    readonly phase: PetCoDrivePhase
+    readonly nx?: number
+    readonly ny?: number
+    readonly label?: string
+    readonly reason?: string
+  }
+  | {
+    readonly type: 'r2-confirm'
+    readonly generation: number
+    readonly payload: PetR2ConfirmPayload | null
+  }

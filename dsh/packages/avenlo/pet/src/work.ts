@@ -6,11 +6,9 @@ export type PetWorkState = (typeof PET_WORK_STATES)[number]
 /** 终止态在无新事件时的展示时长；之后回落到其他会话或空闲。 */
 export const WORK_TERMINAL_KEEP_MS = 60_000
 /** 任务详情只取一行，避免撑爆气泡；按码点截断。 */
-export const WORK_TASK_MAX = 40
+const WORK_TASK_MAX = 40
 /** 并行会话工作字幕最多保留的活跃会话条数。 */
-export const WORK_SESSIONS_MAX = 8
-/** 单条会话标题在工作字幕中的最大码点长度。 */
-export const WORK_TITLE_MAX = 24
+const WORK_SESSIONS_MAX = 8
 
 const priority: Record<PetWorkState, number> = {
   waiting: 60, error: 50, working: 40, thinking: 30, result: 25, success: 20,

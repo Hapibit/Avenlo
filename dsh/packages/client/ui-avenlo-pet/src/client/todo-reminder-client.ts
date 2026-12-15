@@ -164,6 +164,17 @@ function isBrowserAudioUnlockTarget(): boolean {
 }
 
 /**
+ * Whether the current browser environment has not yet received any user activation gesture
+ * and is therefore subject to Chromium autoplay restrictions.
+ * @returns True when running in a non-Electron browser before the user has interacted with the page.
+ */
+export function isBrowserColdStartAutoplayBlocked(): boolean {
+  if (!isBrowserAudioUnlockTarget() || typeof navigator === 'undefined') return false
+  const activation: unknown = Reflect.get(navigator, 'userActivation')
+  return typeof activation === 'object' && activation !== null && Reflect.get(activation, 'hasBeenActive') === false
+}
+
+/**
  * 在非 Electron 浏览器环境中绑定一次性用户手势监听器，预热共享 `AudioContext` 避免后续自动播报被挂起。
  * @returns 清理函数，用于卸载监听。
  */
@@ -241,6 +252,10 @@ export async function playReminderPcm(
       analyzer.connect(context.destination)
     }
     await new Promise<void>((resolve, reject) => {
+      if (context.state !== 'running' && isBrowserColdStartAutoplayBlocked()) {
+        reject(new Error('Audio context did not start'))
+        return
+      }
       const cleanup = () => { clearTimeout(timer); signal.removeEventListener('abort', abort) }
       const fail = (error: unknown) => { cleanup(); reject(reminderError(error)) }
       const abort = () => { fail(signal.reason) }
@@ -355,25 +370,29 @@ export async function playReminderPcmStream(
       reject(reminderError(error))
     }
     abortResumeHandler = () => { failResume(signal.reason) }
-    resumeTimer = setTimeout(() => { failResume(new Error('Audio context resume timed out')) }, 8000)
-    signal.addEventListener('abort', abortResumeHandler, { once: true })
-    if (signal.aborted) {
-      abortResumeHandler()
-      return
-    }
-    void Promise.resolve().then(() => {
-      signal.throwIfAborted()
-      return context.resume()
-    }).then(() => {
-      if (resumeSettled) return
-      resumeSettled = true
-      cleanupResume()
-      if (context.state !== 'running') {
-        reject(new Error('Audio context did not start'))
+    if (context.state !== 'running' && isBrowserColdStartAutoplayBlocked()) {
+      failResume(new Error('Audio context did not start'))
+    } else {
+      resumeTimer = setTimeout(() => { failResume(new Error('Audio context resume timed out')) }, 8000)
+      signal.addEventListener('abort', abortResumeHandler, { once: true })
+      if (signal.aborted) {
+        abortResumeHandler()
         return
       }
-      resolve()
-    }, failResume)
+      void Promise.resolve().then(() => {
+        signal.throwIfAborted()
+        return context.resume()
+      }).then(() => {
+        if (resumeSettled) return
+        resumeSettled = true
+        cleanupResume()
+        if (context.state !== 'running') {
+          reject(new Error('Audio context did not start'))
+          return
+        }
+        resolve()
+      }, failResume)
+    }
   })
   void resumeWork.catch(() => {})
 

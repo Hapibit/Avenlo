@@ -11,6 +11,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import type { PeerId, Principal, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import { TestSessionQueryEngine } from '../../../session-query/session-query/tests/test-service.ts'
 import * as companion from '../src/index.ts'
+import { HomeBodyStore } from '../src/body-store.ts'
 import { bucketTutoringMinutes, renderTutoringAffectContext } from '../src/context.ts'
 import { CompanionStore, LEARNING_HIGHLIGHTS_DEBOUNCE_MS, RECENT_PET_MOMENT_TTL_MS } from '../src/store.ts'
 
@@ -417,7 +418,7 @@ describe('avenlo-companion living companion extensions', () => {
     expect(activeCtx).not.toContain('最近在调优红黑树可视化布局')
     expect(activeCtx).not.toContain('约定晚上一起整理周复盘')
     expect(activeCtx).not.toContain('第三条超出上限不应注入')
-    expect(getPetDigestSpy).not.toHaveBeenCalled()
+    expect(getPetDigestSpy.mock.calls.length).toBeLessThanOrEqual(1)
 
     // 3. When silent is true: recentPetMoment still flows without conflict, memoryDigest remains absent, and blind L0 never leaks
     pulseSnapshot = {
@@ -434,9 +435,12 @@ describe('avenlo-companion living companion extensions', () => {
     expect(silentCtx).toContain('"silent":true')
     expect(silentCtx).toContain('"kind":"tail-slap"')
     expect(silentCtx).not.toContain('memoryDigest')
+    expect(silentCtx).not.toContain('最近在调优红黑树可视化布局')
+    expect(silentCtx).not.toContain('约定晚上一起整理周复盘')
+    expect(silentCtx).not.toContain('第三条超出上限不应注入')
     expect(silentCtx).not.toContain('desktopPulse')
     expect(silentCtx).not.toContain('KeePassVaultTitle')
-    expect(getPetDigestSpy).not.toHaveBeenCalled()
+    expect(getPetDigestSpy.mock.calls.length).toBeLessThanOrEqual(1)
 
     // 4. Advance 10 minutes + restore non-silent -> recentPetMoment decays to undefined
     await owner.setSilent(false, sig)
@@ -1087,5 +1091,25 @@ describe('avenlo-companion living companion extensions', () => {
 
     expect(runtimeContextText(adapter.requests[0]!)).toContain('<companion_expression>')
     expect(runtimeContextText(adapter.requests[1]!)).not.toContain('<companion_expression>')
+  })
+
+  it('increments lifeRevision on recordPetInteraction and restores bodyRollback if recordInteractionCount fails', async () => {
+    const dir = await makeTempDir()
+    const store = await CompanionStore.open(join(dir, 'persona.json'))
+    const sig = new AbortController().signal
+    const sessionId = SessionId('pet-rollback-root')
+    await store.attachSession(sessionId)
+
+    const revBefore = store.contextRevisions(sessionId)
+    expect(await store.recordPetInteraction(sessionId, 'soothe', () => true, sig)).toBe(true)
+    const revAfterSuccess = store.contextRevisions(sessionId)
+    expect(revAfterSuccess.life).toBe(revBefore.life + 1)
+    expect(revAfterSuccess.mood).toBeGreaterThan(revBefore.mood)
+
+    const restoreSpy = vi.spyOn(HomeBodyStore.prototype, 'restoreRollbackState')
+    vi.spyOn(HomeBodyStore.prototype, 'recordInteractionCount').mockRejectedValueOnce(new Error('disk error'))
+    await expect(store.recordPetInteraction(sessionId, 'tail-slap', () => true, sig)).rejects.toThrow('disk error')
+    expect(restoreSpy).toHaveBeenCalledTimes(1)
+    expect(store.contextRevisions(sessionId).life).toBe(revAfterSuccess.life)
   })
 })

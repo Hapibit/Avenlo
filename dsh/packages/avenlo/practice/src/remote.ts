@@ -4,7 +4,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
-import { evaluatePathProtection } from './matcher.ts'
+import { evaluatePathProtection, compileGlob } from './matcher.ts'
 import { inspectFileSlots } from './slots.ts'
 import { resolveOwningRootAgent, resolvePracticeWorkspaceRoot, type PracticeBoundaryController } from './tools.ts'
 import type { PracticeBoundaryState, PracticeUiStatus, SlotInspectionSummary } from './types.ts'
@@ -18,6 +18,62 @@ const SLOT_SCAN_SKIP_DIRS = new Set([
 const MAX_SLOT_SCAN_FILES = 200
 const MAX_SLOT_SCAN_RESULTS = 50
 const MAX_SLOT_SCAN_FILE_BYTES = 262_144
+interface ProtectedDirPrefixRule {
+  readonly dirPrefix: string
+  readonly allowsNestedBelowPrefix: boolean
+}
+
+function buildProtectedDirPrefixRules(protectedGlobs: readonly string[]): readonly ProtectedDirPrefixRule[] {
+  const caseInsensitive = process.platform === 'win32'
+  const rules: ProtectedDirPrefixRule[] = []
+  for (const rawGlob of protectedGlobs) {
+    const clean = rawGlob.trim().replaceAll('\\', '/')
+      .replace(/^(?:\.\/)+/u, '')
+      .replace(/^\/+/u, '')
+    if (clean.length === 0) continue
+    const segments = clean.split('/').filter(Boolean)
+    let firstWildcard = -1
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i]
+      if (seg !== undefined && /[*?{}]/u.test(seg)) {
+        firstWildcard = i
+        break
+      }
+    }
+    const literalSegments = firstWildcard === -1
+      ? segments.slice(0, -1)
+      : segments.slice(0, firstWildcard)
+    const dirPrefixRaw = literalSegments.join('/')
+    const dirPrefix = caseInsensitive ? dirPrefixRaw.toLowerCase() : dirPrefixRaw
+    const remainder = firstWildcard === -1 ? '' : segments.slice(firstWildcard).join('/')
+    const allowsNestedBelowPrefix = remainder.includes('**')
+      || remainder.includes('/')
+      || remainder.includes('{')
+    rules.push({ dirPrefix, allowsNestedBelowPrefix })
+  }
+  return rules
+}
+
+function shouldDescendProtectedDir(
+  relDirPosix: string,
+  rules: readonly ProtectedDirPrefixRule[],
+): boolean {
+  if (rules.length === 0) return false
+  const candidate = process.platform === 'win32' ? relDirPosix.toLowerCase() : relDirPosix
+  for (const rule of rules) {
+    if (rule.dirPrefix.length === 0) {
+      if (rule.allowsNestedBelowPrefix) return true
+      continue
+    }
+    if (rule.dirPrefix === candidate || rule.dirPrefix.startsWith(`${candidate}/`)) {
+      return true
+    }
+    if (rule.allowsNestedBelowPrefix && candidate.startsWith(`${rule.dirPrefix}/`)) {
+      return true
+    }
+  }
+  return false
+}
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -326,16 +382,35 @@ export class PracticeUiRemote extends TypertRemoteService {
     } catch {
       return []
     }
+    const protectedCompiled = state.protectedGlobs.map(glob => compileGlob(glob))
+    const allowCompiled = state.allowGlobs.map(glob => compileGlob(glob))
+    const dirRules = buildProtectedDirPrefixRules(state.protectedGlobs)
+    const isRelProtected = (relPosix: string): boolean => {
+      const clean = relPosix.replaceAll('\\', '/')
+        .replace(/^(?:\.\/)+/u, '')
+        .replace(/^\/+/u, '')
+      if (clean.length === 0) return false
+      if (/[*?{}]/u.test(clean)) {
+        return evaluatePathProtection(clean, canonicalRoot, state.protectedGlobs, state.allowGlobs).protected
+      }
+      for (const allowRe of allowCompiled) {
+        if (allowRe.test(clean)) return false
+      }
+      for (const protRe of protectedCompiled) {
+        if (protRe.test(clean)) return true
+      }
+      return false
+    }
     const summaries: SlotInspectionSummary[] = []
-    const stack: string[] = [canonicalRoot]
+    const stack: Array<{ readonly absDir: string; readonly relDir: string }> = [{ absDir: canonicalRoot, relDir: '' }]
     let scannedFiles = 0
     while (stack.length > 0 && scannedFiles < MAX_SLOT_SCAN_FILES && summaries.length < MAX_SLOT_SCAN_RESULTS) {
       combined.throwIfAborted()
-      const dir = stack.pop()
-      if (dir === undefined) break
+      const current = stack.pop()
+      if (current === undefined) break
       let entries
       try {
-        entries = await readdir(dir, { withFileTypes: true })
+        entries = await readdir(current.absDir, { withFileTypes: true })
       } catch {
         continue
       }
@@ -343,7 +418,44 @@ export class PracticeUiRemote extends TypertRemoteService {
       for (const entry of entries) {
         if (scannedFiles >= MAX_SLOT_SCAN_FILES || summaries.length >= MAX_SLOT_SCAN_RESULTS) break
         combined.throwIfAborted()
-        const fullPath = join(dir, entry.name)
+        if (entry.isSymbolicLink()) continue
+        const fullPath = join(current.absDir, entry.name)
+        const relPosix = current.relDir.length === 0 ? entry.name : `${current.relDir}/${entry.name}`
+        if (entry.isDirectory()) {
+          if (!SLOT_SCAN_SKIP_DIRS.has(entry.name) && shouldDescendProtectedDir(relPosix, dirRules)) {
+            stack.push({ absDir: fullPath, relDir: relPosix })
+          }
+          continue
+        }
+        if (entry.isFile()) {
+          if (!isRelProtected(relPosix)) continue
+          let stats
+          try {
+            stats = await lstat(fullPath)
+          } catch {
+            continue
+          }
+          if (stats.isSymbolicLink() || !stats.isFile() || stats.size > MAX_SLOT_SCAN_FILE_BYTES) continue
+          scannedFiles += 1
+          let bytes: Buffer
+          try {
+            bytes = await readFile(fullPath)
+          } catch {
+            continue
+          }
+          if (bytes.includes(0)) continue
+          const inspection = inspectFileSlots(bytes.toString('utf8'))
+          if (inspection.humanSlots.length > 0 || inspection.malformed.length > 0) {
+            summaries.push({
+              filePath: relPosix,
+              hasMarkers: inspection.hasMarkers,
+              humanSlotIds: inspection.humanSlots.map(slot => slot.id),
+              aiSlotIds: inspection.aiSlots.map(slot => slot.id),
+              malformed: inspection.malformed,
+            })
+          }
+          continue
+        }
         let stats
         try {
           stats = await lstat(fullPath)
@@ -352,13 +464,13 @@ export class PracticeUiRemote extends TypertRemoteService {
         }
         if (stats.isSymbolicLink()) continue
         if (stats.isDirectory()) {
-          if (!SLOT_SCAN_SKIP_DIRS.has(entry.name)) stack.push(fullPath)
+          if (!SLOT_SCAN_SKIP_DIRS.has(entry.name) && shouldDescendProtectedDir(relPosix, dirRules)) {
+            stack.push({ absDir: fullPath, relDir: relPosix })
+          }
           continue
         }
         if (!stats.isFile() || stats.size > MAX_SLOT_SCAN_FILE_BYTES) continue
-        const relPosix = relative(canonicalRoot, fullPath).split(sep).join('/')
-        const verdict = evaluatePathProtection(relPosix, canonicalRoot, state.protectedGlobs, state.allowGlobs)
-        if (!verdict.protected) continue
+        if (!isRelProtected(relPosix)) continue
         scannedFiles += 1
         let bytes: Buffer
         try {

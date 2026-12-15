@@ -11,6 +11,7 @@ import { CompanionLifeHero } from '../src/client/CompanionLifeHero.tsx'
 import { MemoryEntry } from '../src/client/MemoryEntry.tsx'
 import { en, type NS, zh } from '../src/client/locales.ts'
 import {
+  readDailyBriefingFromRemotes,
   readProactiveBudgetFromRemotes,
   writeProactiveBudgetToRemotes,
 } from '../src/client/mount.ts'
@@ -391,6 +392,50 @@ describe('Daily briefing, active-recall study review, memory suggestions, and pe
       voiceHotkey: 'Ctrl+Alt+Space',
     })
 
+    await ctx.fiber.dispose()
+  })
+
+  it('sorts fallback briefing items by priority before slicing to 6 and classifies >24h todos as idle-gentle', async () => {
+    const ctx = new Context()
+    const now = Date.now()
+    const todos = [
+      ...Array.from({ length: 6 }, (_, index) => ({
+        id: `undated-${String(index + 1)}`,
+        text: `普通待办 ${String(index + 1)}`,
+        done: false,
+        dueAt: null,
+        createdAt: now - 10_000,
+        updatedAt: now - 10_000,
+      })),
+      {
+        id: 'future-far',
+        text: '三天后的长期事项',
+        done: false,
+        dueAt: now + 72 * 60 * 60_000,
+        createdAt: now - 5_000,
+        updatedAt: now - 5_000,
+      },
+      {
+        id: 'urgent-overdue',
+        text: '已经逾期的关键任务',
+        done: false,
+        dueAt: now - 5 * 60_000,
+        createdAt: now - 2_000,
+        updatedAt: now - 2_000,
+      },
+    ]
+    ctx.provide('remote.avenloPet' as never, {
+      listTodos: vi.fn(async () => ({ ok: true, value: todos })),
+      addTodo: vi.fn(async () => ({ ok: true, value: undefined })),
+      updateTodo: vi.fn(async () => ({ ok: true, value: {} })),
+      removeTodo: vi.fn(async () => ({ ok: true, value: 1 })),
+    } as never)
+
+    const items = await readDailyBriefingFromRemotes(ctx, undefined, new AbortController().signal)
+    expect(items).toHaveLength(6)
+    expect(items[0]).toMatchObject({ rawId: 'urgent-overdue', triggerCue: 'overdue', priority: 103 })
+    expect(items[1]).toMatchObject({ rawId: 'future-far', triggerCue: 'idle-gentle', priority: 43 })
+    expect(items[2]).toMatchObject({ triggerCue: 'idle-gentle', priority: 33 })
     await ctx.fiber.dispose()
   })
 })

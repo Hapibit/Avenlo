@@ -241,6 +241,48 @@ describe('default deployment (with dsh-fs-observation-policy)', () => {
       const result = await call('edit', { file_path: 'a.txt', old_string: 'two', new_string: 'three' })
       expect(result.isError).toBe(false)
       expect(await readFile(join(dir, 'a.txt'), 'utf8')).toBe('one three')
+      expect(text(result)).toBe(`The file ${join(dir, 'a.txt')} has been updated successfully (line 1).`)
+    })
+
+    it('reports modified line-range receipts for multi-line, deletion, and CRLF-normalized no-op edits', async () => {
+      await writeFile(join(dir, 'multi.txt'), 'l1\nl2\nl3\nl4\n')
+      await call('read', { file_path: 'multi.txt' })
+      const multi = await call('edit', { file_path: 'multi.txt', old_string: 'l2\nl3', new_string: 'L2\nL3' })
+      expect(multi.isError).toBe(false)
+      expect(text(multi)).toBe(`The file ${join(dir, 'multi.txt')} has been updated successfully (lines 2–3).`)
+
+      const del1 = await call('edit', { file_path: 'multi.txt', old_string: 'l1\n', new_string: '' })
+      expect(del1.isError).toBe(false)
+      expect(text(del1)).toBe(`The file ${join(dir, 'multi.txt')} has been updated successfully (at line 1).`)
+
+      await writeFile(join(dir, 'crlf.txt'), 'alpha\r\nbeta\r\n')
+      await call('read', { file_path: 'crlf.txt' })
+      const noop = await call('edit', { file_path: 'crlf.txt', old_string: 'alpha\r\nbeta', new_string: 'alpha\nbeta' })
+      expect(noop.isError).toBe(false)
+      expect(text(noop)).toBe(`The file ${join(dir, 'crlf.txt')} has been updated successfully.`)
+    })
+
+    it('surfaces self-correcting FS_EDIT_NOT_FOUND diagnostics for CRLF, lone CR, indentation, and nearest lines', async () => {
+      await writeFile(join(dir, 'crlf.txt'), '  const value = 1\r\n  const other = 2\r\n')
+      await call('read', { file_path: 'crlf.txt' })
+      const wsFail = await call('edit', { file_path: 'crlf.txt', old_string: 'const value = 1\nconst other = 2', new_string: 'const value = 2\nconst other = 2' })
+      expect(wsFail.isError).toBe(true)
+      expect(wsFail.error).toMatchObject({ info: { code: 'FS_EDIT_NOT_FOUND' } })
+      expect(text(wsFail)).toContain('Indentation or whitespace mismatch at lines 1–2')
+      expect(text(wsFail)).toContain('(file uses CRLF line endings)')
+
+      const nearFail = await call('edit', { file_path: 'crlf.txt', old_string: 'const value = 99', new_string: 'const value = 2' })
+      expect(nearFail.isError).toBe(true)
+      expect(nearFail.error).toMatchObject({ info: { code: 'FS_EDIT_NOT_FOUND' } })
+      expect(text(nearFail)).toContain('Nearest similar content near line 1')
+      expect(text(nearFail)).toContain('(file uses CRLF line endings)')
+
+      await writeFile(join(dir, 'lone-cr.txt'), 'alpha\rbeta\rgamma')
+      await call('read', { file_path: 'lone-cr.txt' })
+      const crFail = await call('edit', { file_path: 'lone-cr.txt', old_string: 'alpha\nbeta', new_string: 'ALPHA\nBETA' })
+      expect(crFail.isError).toBe(true)
+      expect(crFail.error).toMatchObject({ info: { code: 'FS_EDIT_NOT_FOUND' } })
+      expect(text(crFail)).toContain('lone \\r line endings prevented a literal match at lines 1–2')
     })
   })
 

@@ -2,9 +2,11 @@ import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import BasicCompactionEngine, {
   detectSubtaskSpans,
+  selectMarathonPrefixFoldRange,
   selectProactiveFoldRange,
   type BasicCompactionConfig,
 } from '@deepseek-ai/dsh-compaction-basic'
+import { imageOffloadProjection } from '@deepseek-ai/dsh-compaction-image-offload/projection'
 import { resolveConfig } from '@deepseek-ai/dsh-compaction-basic/src/config.ts'
 import { selectCompactionInstruction, type SummarizationInput, type SummaryResult } from '@deepseek-ai/dsh-compaction-basic/src/summarizer.ts'
 import { compactCheckpointSource, CompactionId } from '@deepseek-ai/dsh-compaction'
@@ -597,5 +599,147 @@ describe('AgentFold subtask-granularity proactive context folding', () => {
     ]
     expect(selectCompactionInstruction(engMessages, 'deep')).toMatch(/spilled|persisted tool outputs/i)
     expect(selectCompactionInstruction(engMessages, 'granular')).toMatch(/spilled|persisted tool outputs/i)
+  })
+
+  it('folds marathon prefix on the latest span when spans.length >= 2 and keys proactive skip backoff with contentGeneration', async () => {
+    const ctx = createRuntime(6_000)
+    const session = Session.create(SessionId('agentfold-multi-span-marathon'))
+    appendToolHeavySubtask(session, 1, 'intro', 0, 10)
+
+    session.append('turn/start', { turn: 2 })
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'Turn 2 marathon work across 7 steps.' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+
+    const turn2ToolSeqs: number[] = []
+    for (let step = 1; step <= 7; step += 1) {
+      const callId = ToolCallId(`multi-marathon-${step}`)
+      session.append('step/start', { turn: 2, step })
+      session.append('assistant/message', {
+        turn: 2,
+        step,
+        stream: [],
+        message: createMessage({
+          role: 'assistant',
+          content: [{ type: 'tool-call', id: callId, name: 'read_file', arguments: JSON.stringify({ path: `src/mm-${step}.ts` }) }],
+          source: { kind: 'model', provider: MODEL, model: MODEL },
+        }),
+      }, { surfaceOp: 'append' })
+      session.append('tool/call', { turn: 2, step, callId, name: 'read_file', arguments: '{}' })
+      const res = session.append('tool/result', {
+        turn: 2,
+        step,
+        message: createToolResultMessage({
+          callId,
+          content: [{ type: 'text', text: `MM-${step}: ` + 'M'.repeat(2_000) }],
+          isError: false,
+        }),
+      }, { surfaceOp: 'append' })
+      session.append('step/end', { turn: 2, step })
+      turn2ToolSeqs.push(Number(res.seq))
+    }
+
+    const measurement = ctx.tokenMeter.measure(session)
+    const spans = detectSubtaskSpans(session, measurement)
+    expect(spans).toHaveLength(2)
+
+    const marathonRange = selectMarathonPrefixFoldRange(session, measurement, {
+      minSpanTokens: 500,
+      minBatches: 6,
+      retainRecentSteps: 3,
+      retainTokens: 0,
+    })
+    expect(marathonRange).not.toBeNull()
+    expect(marathonRange?.start).toBe(spans[1]!.start)
+    expect(marathonRange?.mode).toBe('granular')
+
+    const engine = new SpyCompactionEngine(ctx, {
+      auto: false,
+      headroomTokens: 0,
+      maxTokens: 1_024,
+      thresholdRatio: 0.9,
+      progressiveMaskRatio: 0,
+      proactiveFold: { enabled: true, triggerRatio: 0.55, minSpanTokens: 500, minToolCalls: 2, retainRecentSubtasks: 2 },
+    })
+    const folded = await engine.compactIfNeeded(mockAgent(session, 'running'), 'pressure', SIGNAL)
+    expect(folded).not.toBeNull()
+    const surfaceText = session.surface.nodes.map(seq => JSON.stringify(session.eventAt(seq))).join('\n')
+    expect(surfaceText).toContain('Subtask intro')
+    const surfaceNums = session.surface.nodes.map(seq => Number(seq))
+    for (const kept of turn2ToolSeqs.slice(4)) {
+      expect(surfaceNums).toContain(kept)
+    }
+
+    // contentGeneration bump after a failed proactive fold invalidates skipKey so retry is not permanently suppressed.
+    class ToggleSummaryEngine extends BasicCompactionEngine {
+      calls = 0
+      oversized = true
+      protected override async summarize(): Promise<SummaryResult> {
+        this.calls += 1
+        return {
+          summary: [{ type: 'text', text: this.oversized ? 'huge '.repeat(500) : 'tiny summary' }],
+          provider: MODEL,
+          model: MODEL,
+        }
+      }
+    }
+    const genCtx = createRuntime(1_500)
+    const genSession = Session.create(SessionId('agentfold-content-gen-skip'), undefined, undefined, undefined, [imageOffloadProjection])
+    genSession.append('turn/start', { turn: 1 })
+    genSession.append('system/message', {
+      turn: 1,
+      step: 1,
+      message: createSystemMessage('System instructions.'),
+    }, { surfaceOp: 'append' })
+    genSession.append('request/header', {
+      header: { config: { provider: MODEL, model: MODEL } },
+      reason: 'initial',
+    })
+    const imgUser = genSession.append('user/message', createUserMessage({
+      content: [
+        { type: 'text', text: `Subtask 1 ${'payload '.repeat(140)}` },
+        { type: 'image', attachment: { attachmentId: `sha256:${'b'.repeat(64)}` as never, mediaType: 'image/png', bytes: 1, width: 1, height: 1 } },
+      ],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    genSession.append('step/start', { turn: 1, step: 1 })
+    genSession.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      stream: [],
+      message: createMessage({
+        role: 'assistant',
+        content: [{ type: 'text', text: 'Done subtask 1.' }],
+        source: { kind: 'model', provider: MODEL, model: MODEL },
+      }),
+    }, { surfaceOp: 'append' })
+    genSession.append('step/end', { turn: 1, step: 1 })
+    genSession.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    genSession.append('turn/start', { turn: 2 })
+    genSession.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'Subtask 2 active' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+
+    const toggleEngine = new ToggleSummaryEngine(genCtx, {
+      auto: false,
+      headroomTokens: 0,
+      maxTokens: 1_024,
+      thresholdRatio: 0.9,
+      progressiveMaskRatio: 0,
+      proactiveFold: { enabled: true, triggerRatio: 0.25, minSpanTokens: 100, minToolCalls: 0, retainRecentSubtasks: 1 },
+    })
+    expect(await toggleEngine.compactIfNeeded(mockAgent(genSession, 'running'), 'pressure', SIGNAL)).toBeNull()
+    expect(toggleEngine.calls).toBe(1)
+    // Same replaceGeneration & contentGeneration -> skipped.
+    expect(await toggleEngine.compactIfNeeded(mockAgent(genSession, 'running'), 'pressure', SIGNAL)).toBeNull()
+    expect(toggleEngine.calls).toBe(1)
+    // image/offload bumps contentGeneration without changing replaceGeneration -> skipKey changes, retry runs!
+    genSession.append('image/offload', { targets: [{ seq: imgUser.seq, imageIndexes: [0] }] })
+    toggleEngine.oversized = false
+    const retried = await toggleEngine.compactIfNeeded(mockAgent(genSession, 'running'), 'pressure', SIGNAL)
+    expect(retried).not.toBeNull()
+    expect(toggleEngine.calls).toBe(2)
   })
 })

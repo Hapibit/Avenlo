@@ -7,8 +7,14 @@ import type {
 } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import type { PlaybackIdentity, PetPlaybackReceipt } from '@deepseek-ai/dsh-avenlo-pet/types'
 import { assertDesktopSender } from './ipc.ts'
-import { createPetWindow, petDisplayLayout, type PetWindowHandle } from './pet-window.ts'
-import { PET_IPC } from './pet-ipc.ts'
+import { convertPhysicalRectToDip, createPetWindow, petDisplayLayout, type PetWindowHandle } from './pet-window.ts'
+import {
+  PET_IPC,
+  type DesktopPetHudMessage,
+  type PetCoDriveHudEvent,
+  type PetR2ConfirmPayload,
+  type PetR2DecisionEvent,
+} from './pet-ipc.ts'
 export { PET_IPC } from './pet-ipc.ts'
 import {
   ALLOWED_NOTICE_ACTION_HINTS,
@@ -78,6 +84,8 @@ export interface DesktopPetOptions {
   onSetVoiceHotkey?(hotkey: string): void
   /** Optional callback fired whenever aggregate desktop pet window visibility changes. */
   onVisibilityChange?(): void
+  /** Optional callback invoked when the user clicks Approve/Deny on an R2 confirmation card on Pet HUD. */
+  onR2Decision?(decision: PetR2DecisionEvent): void
 }
 
 interface CachedPetAsset {
@@ -94,6 +102,10 @@ export interface DesktopPetBroker {
   isVisible(): boolean
   /** Toggle visibility across live desktop pet windows; returns `true` when at least one window was toggled. */
   toggleVisibility(): boolean
+  /** Push CoDrive gaze/phase & interrupt HUD state to live desktop pet windows. */
+  publishCoDrive(event: PetCoDriveHudEvent): boolean
+  /** Render or dismiss an R2 high-risk confirmation card on live desktop pet windows. */
+  presentR2Confirm(payload: PetR2ConfirmPayload | null): boolean
 }
 
 interface ReadyWaiter { resolve(): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
@@ -169,6 +181,7 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
   let nativeReminder: { requestId: string; cancel(): void } | undefined
   const nativeReminderSeen = new Map<string, number>()
   let lastReportedVisible = false
+  let pendingR2Confirm: PetR2ConfirmPayload | null = null
   const liveLeases = (): Lease[] => [...leases.values()].filter(
     lease => !lease.handle.window.isDestroyed() && !lease.owner.isDestroyed(),
   )
@@ -216,6 +229,43 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
   const send = (lease: Lease, message: PetDesktopMessage): void => {
     if (leases.get(lease.petId) !== lease || lease.handle.window.isDestroyed()) throw new Error('pet window closed')
     lease.handle.window.webContents.send(PET_IPC.message, message)
+  }
+  const sendHud = (lease: Lease, message: DesktopPetHudMessage): void => {
+    if (leases.get(lease.petId) !== lease || lease.handle.window.isDestroyed()) throw new Error('pet window closed')
+    lease.handle.window.webContents.send(PET_IPC.message, message)
+  }
+  const computeCoDriveGaze = (
+    lease: Lease,
+    targetRect?: { readonly x: number; readonly y: number; readonly w: number; readonly h: number },
+  ): { readonly nx: number; readonly ny: number } | undefined => {
+    if (targetRect === undefined || !Number.isFinite(targetRect.w) || !Number.isFinite(targetRect.h)
+      || targetRect.w <= 0 || targetRect.h <= 0) return undefined
+    const dipTarget = convertPhysicalRectToDip(
+      {
+        left: targetRect.x,
+        top: targetRect.y,
+        right: targetRect.x + targetRect.w,
+        bottom: targetRect.y + targetRect.h,
+      },
+      screen,
+      lease.handle.window,
+    )
+    const petBounds = lease.handle.getLayout().bounds
+    const petCx = petBounds.x + petBounds.width / 2
+    const petCy = petBounds.y + petBounds.height / 2
+    const targetCx = dipTarget.x + dipTarget.width / 2
+    const targetCy = dipTarget.y + dipTarget.height / 2
+    const dx = targetCx - petCx
+    const dy = targetCy - petCy
+    const dist = Math.hypot(dx, dy)
+    if (dist <= 0.5) return { nx: 0, ny: 0 }
+    const refSpan = Math.max(180, Math.max(petBounds.width, petBounds.height) * 1.4)
+    const mag = Math.min(1, dist / refSpan)
+    const round4 = (value: number): number => Math.round(value * 10_000) / 10_000
+    return {
+      nx: round4(Math.max(-1, Math.min(1, (dx / dist) * mag))),
+      ny: round4(Math.max(-1, Math.min(1, (dy / dist) * mag))),
+    }
   }
   const computePrimarySide = (owner: BrowserWindow, petBounds: PetDesktopBounds): 'left' | 'right' | 'center' | undefined => {
     if (owner.isDestroyed() || typeof owner.getBounds !== 'function') return undefined
@@ -374,6 +424,11 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
     if (leases.get(lease.petId) !== lease || !lease.loaded || !lease.rendererReady) return
     settle(lease)
     if (!lease.readyAnnounced) { lease.readyAnnounced = true; notify(lease, { type: 'ready', generation: lease.generation }) }
+    if (pendingR2Confirm !== null) {
+      try {
+        sendHud(lease, { type: 'r2-confirm', generation: lease.generation, payload: pendingR2Confirm })
+      } catch (_hudErr) { /* Window closing during delivery. */ }
+    }
   }
   const rendererIdentity = (lease: Lease) => lease.ownerEpoch === undefined ? {} : { identity: { petId: lease.petId,
     ownerEpoch: lease.ownerEpoch } }
@@ -857,16 +912,24 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
       if (value.role !== 'idle' && value.role !== 'action' && value.role !== 'speaking') throw new TypeError('invalid pet asset role')
       if (value.mime !== 'video/webm' && value.mime !== 'video/quicktime') throw new TypeError('invalid pet asset MIME')
       const bytes = parsePetAssetBytes(value, options.maxAssetBytes, transfer.bytes, options.maxTotalAssetBytes)
-      if (typeof value.digest !== 'string' || !/^[a-f0-9]{64}$/u.test(value.digest)
-        || createHash('sha256').update(bytes).digest('hex') !== value.digest) throw new TypeError('pet asset digest mismatch')
+      if (typeof value.digest !== 'string' || !/^[a-f0-9]{64}$/u.test(value.digest)) {
+        throw new TypeError('pet asset digest mismatch')
+      }
       const catalog = transfer.header.catalog as { actions: unknown[] }
       if (transfer.assets.length >= catalog.actions.length) throw new TypeError('too many pet assets')
       const existingCached = transfer.cached.get(value.digest)
-      if (existingCached !== undefined && existingCached.mime !== value.mime) {
-        throw new TypeError('pet asset MIME conflict for identical digest')
-      }
-      if (existingCached === undefined) {
-        transfer.cached.set(value.digest, { bytes: Buffer.from(bytes), mime: value.mime })
+      if (existingCached !== undefined) {
+        if (existingCached.mime !== value.mime) {
+          throw new TypeError('pet asset MIME conflict for identical digest')
+        }
+        if (!bytes.equals(existingCached.bytes)) {
+          throw new TypeError('pet asset digest mismatch')
+        }
+      } else {
+        if (createHash('sha256').update(bytes).digest('hex') !== value.digest) {
+          throw new TypeError('pet asset digest mismatch')
+        }
+        transfer.cached.set(value.digest, { bytes, mime: value.mime })
       }
       transfer.assets.push({ name, role: value.role, mime: value.mime, dataBase64: '', digest: value.digest })
       transfer.bytes += bytes.length
@@ -901,8 +964,9 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
         if (leases.get(lease.petId) !== lease || lease.candidate !== candidate) throw new Error('pet appearance preparation replaced')
         const { assets, ...appearance } = candidate
         send(lease, { type: 'appearance-begin', appearance })
+        const assetUrlPrefix = `dsh-app://pet/assets/${encodeURIComponent(lease.petId)}/${String(candidate.generation)}/`
         for (const asset of assets) {
-          const assetUrl = `dsh-app://pet/assets/${encodeURIComponent(lease.petId)}/${String(candidate.generation)}/${asset.digest}`
+          const assetUrl = `${assetUrlPrefix}${asset.digest}`
           await new Promise<void>((resolve, reject) => {
             const timer = setTimeout(() => {
               lease.assetAck = undefined
@@ -1235,6 +1299,28 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
         const noticeId = input.noticeId === undefined ? undefined : text(input.noticeId, 'noticeId', 128)
         const sessionId = input.sessionId === undefined ? undefined : text(input.sessionId, 'sessionId', 128)
         const draft = input.draft === undefined ? undefined : text(input.draft, 'draft', 512)
+        if (
+          noticeId !== undefined
+          && noticeId.startsWith('r2-confirm:')
+          && (actionId === 'r2-approve-once' || actionId === 'r2-approve-session' || actionId === 'r2-deny')
+        ) {
+          const token = noticeId.slice('r2-confirm:'.length)
+          const decision: PetR2DecisionEvent['decision'] = actionId === 'r2-approve-once'
+            ? 'allow-once'
+            : actionId === 'r2-approve-session'
+              ? 'allow-session'
+              : 'deny'
+          const matchedEventId = pendingR2Confirm?.token === token ? pendingR2Confirm.eventId : undefined
+          const resolvedSession = sessionId ?? (pendingR2Confirm?.token === token ? pendingR2Confirm.sessionId : '')
+          if (pendingR2Confirm?.token === token) pendingR2Confirm = null
+          options.onR2Decision?.({
+            token,
+            ...(matchedEventId === undefined ? {} : { eventId: matchedEventId }),
+            sessionId: resolvedSession,
+            decision,
+          })
+          return
+        }
         notify(lease, {
           type: 'bubble-action',
           generation: lease.generation,
@@ -1459,9 +1545,75 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
       notify(target, { type: 'global-voice-toggle', generation: target.generation })
       return true
     },
+    publishCoDrive(event: PetCoDriveHudEvent): boolean {
+      if (disposed) return false
+      const active = liveLeases().filter(lease => lease.loaded && lease.rendererReady)
+      if (active.length === 0) return false
+      let delivered = false
+      const label = event.label === undefined ? undefined : sanitizeWorkText(event.label, 80)
+      const reason = event.reason === undefined ? undefined : sanitizeWorkText(event.reason, 48)
+      const hudText = event.hudText === undefined ? undefined : sanitizeWorkText(event.hudText, 256)
+      for (const lease of active) {
+        const gaze = computeCoDriveGaze(lease, event.targetRect)
+        try {
+          sendHud(lease, {
+            type: 'co-drive',
+            generation: lease.generation,
+            active: event.active,
+            phase: event.phase,
+            ...(gaze === undefined ? {} : { nx: gaze.nx, ny: gaze.ny }),
+            ...(label ? { label } : {}),
+            ...(reason ? { reason } : {}),
+          })
+          if (hudText) {
+            send(lease, {
+              type: 'notice',
+              generation: lease.generation,
+              text: hudText,
+              capsule: { tone: 'dark', label: '接管控制' },
+              reaction: 'confused',
+            })
+          }
+          delivered = true
+        } catch (_hudErr) { /* Window closing during delivery. */ }
+      }
+      return delivered
+    },
+    presentR2Confirm(payload: PetR2ConfirmPayload | null): boolean {
+      if (disposed) return false
+      const sanitized: PetR2ConfirmPayload | null = payload === null
+        ? null
+        : {
+          token: text(payload.token, 'r2 token', 256),
+          ...(payload.eventId === undefined ? {} : { eventId: text(payload.eventId, 'r2 eventId', 256) }),
+          sessionId: text(payload.sessionId, 'r2 sessionId', 256),
+          actionSummary: sanitizeWorkText(payload.actionSummary, 200) || '高风险 R2 操作确认',
+          targetLabel: sanitizeWorkText(payload.targetLabel, 128),
+          ...(payload.detail === undefined ? {} : { detail: sanitizeWorkText(payload.detail, 220) }),
+          ...(typeof payload.previewDataUrl === 'string'
+            && /^data:image\/png;base64,[A-Za-z0-9+/=]+$/u.test(payload.previewDataUrl)
+            ? { previewDataUrl: payload.previewDataUrl }
+            : {}),
+          ...(payload.approveOnceLabel === undefined ? {} : { approveOnceLabel: sanitizeWorkText(payload.approveOnceLabel, 48) }),
+          ...(payload.approveSessionLabel === undefined ? {} : { approveSessionLabel: sanitizeWorkText(payload.approveSessionLabel, 48) }),
+          ...(payload.denyLabel === undefined ? {} : { denyLabel: sanitizeWorkText(payload.denyLabel, 48) }),
+        }
+      pendingR2Confirm = sanitized
+      const active = liveLeases().filter(lease => lease.loaded && lease.rendererReady)
+      if (active.length === 0) return false
+      let delivered = false
+      for (const lease of active) {
+        try {
+          sendHud(lease, { type: 'r2-confirm', generation: lease.generation, payload: sanitized })
+          delivered = true
+        } catch (_r2Err) { /* Window closing during delivery. */ }
+      }
+      return delivered
+    },
     dispose() {
       if (disposed) return
       disposed = true
+      pendingR2Confirm = null
       nativeReminder?.cancel()
       nativeReminderSeen.clear()
       screen.removeListener('display-added', onDisplayChange)

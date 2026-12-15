@@ -21,7 +21,7 @@ import type {} from '@deepseek-ai/dsh-api-remotes/client'
 // through the owning package's client-safe types subpath).
 import type {} from '@deepseek-ai/dsh-plugin-manager/types'
 import { PluginManagerPage } from './PluginManagerPage.tsx'
-import { McpServersPanel, McpServersSettingsSection } from './McpServersPanel.tsx'
+import { McpServersPanel } from './McpServersPanel.tsx'
 import { PluginRefreshToast, type PluginRefreshToastFace } from './PluginRefreshToast.tsx'
 import { PluginsPanelIcon } from './PluginsPanelIcon.tsx'
 import { configLedgerSource } from './config-ledger.ts'
@@ -165,19 +165,11 @@ export function apply(ctx: ClientContext): void {
   ctx.slots.inject('plugins.tab', () => ctx.slots.register({
     name: 'plugins.tab',
     id: 'mcp-servers',
-    order: 5,
+    order: -10,
     label: () => t('mcpTabLabel'),
     locale: NS,
     inject: () => mcpFace,
   }, McpServersPanel))
-  ctx.slots.inject('settings.section', () => ctx.slots.register({
-    name: 'settings.section',
-    id: 'mcp-servers',
-    order: 38,
-    label: () => t('mcpSettingsNav'),
-    locale: NS,
-    inject: () => mcpFace,
-  }, McpServersSettingsSection))
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
     name: 'sidebar.panellist',
     id: PANEL_ID,

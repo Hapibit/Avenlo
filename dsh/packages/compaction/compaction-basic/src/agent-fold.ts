@@ -89,6 +89,18 @@ export interface SelectProactiveFoldOptions {
   readonly preferredMode?: CompactionFoldMode
 }
 
+/** Selection options for single-span marathon prefix folding via {@link selectMarathonPrefixFoldRange}. */
+export interface SelectMarathonFoldOptions {
+  /** Minimum recent tail budget retained verbatim (`0` relies only on `retainRecentSteps`). */
+  readonly retainTokens?: number
+  /** Minimum priced tokens in the folded prefix to qualify for folding. */
+  readonly minSpanTokens?: number
+  /** Minimum balanced assistant-tool-call batches required before marathon prefix folding activates. Defaults to `6`. */
+  readonly minBatches?: number
+  /** Number of trailing balanced assistant-tool-call batches kept verbatim. Defaults to `3`. */
+  readonly retainRecentSteps?: number
+}
+
 /** Selected proactive subtask fold range ready for {@link compactSurfaceRegion}. */
 export interface ProactiveFoldSelection {
   readonly mode: CompactionFoldMode
@@ -390,4 +402,110 @@ export function selectProactiveFoldRange(
   }
 
   return null
+}
+
+/**
+ * Select a tool-pairing-balanced prefix within the latest long-running subtask span (`spans.at(-1)`)
+ * when at least `minBatches` balanced assistant-tool-call batches exist, folding from `span.start`
+ * while keeping `minSpanTokens`, `retainTokens`, and the trailing `retainRecentSteps` balanced batches verbatim.
+ * @param session - Session supplying authoritative current surface positions.
+ * @param measurement - Unified token measurement matching `session.surface.nodes`.
+ * @param options - Marathon batch thresholds and trailing step-retention settings.
+ * @returns Selected marathon prefix fold range (`'deep'` when continuing a prior checkpoint, `'granular'` otherwise), or `null`.
+ */
+export function selectMarathonPrefixFoldRange(
+  session: Session,
+  measurement: TokenMeasurement,
+  options: SelectMarathonFoldOptions = {},
+): ProactiveFoldSelection | null {
+  const spans = detectSubtaskSpans(session, measurement)
+  if (spans.length === 0) return null
+
+  const span = spans.at(-1)
+  if (span === undefined) return null
+  const minSpanTokens = Math.max(1, Math.trunc(options.minSpanTokens ?? DEFAULT_PROACTIVE_FOLD_CONFIG.minSpanTokens))
+  const retainRecentSteps = Math.max(1, Math.trunc(options.retainRecentSteps ?? 3))
+  const minBatches = Math.max(retainRecentSteps + 1, Math.trunc(options.minBatches ?? 6))
+  const retainTokens = Math.max(0, Math.trunc(options.retainTokens ?? 0))
+
+  const surfaceNodes = session.surface.nodes
+  const pricedNodes = measurement.nodes
+  const batches: { readonly startIdx: number; readonly endIdx: number; readonly toolCallCount: number }[] = []
+
+  let idx = span.startIdx
+  while (idx <= span.endIdx) {
+    // oxlint-disable-next-line typescript/no-non-null-assertion
+    const seq = surfaceNodes[idx]!
+    // oxlint-disable-next-line typescript/no-non-null-assertion, typescript/no-deprecated
+    const event = session.eventAt(seq)!
+    const toolCallCount = countToolCallsInEvent(event)
+    if (toolCallCount > 0 && toolPairingBalancedBefore(session, seq)) {
+      let batchEndIdx = -1
+      for (let j = idx; j <= span.endIdx; j += 1) {
+        // oxlint-disable-next-line typescript/no-non-null-assertion
+        if (toolPairingBalancedAfter(session, surfaceNodes[j]!)) {
+          batchEndIdx = j
+          break
+        }
+      }
+      if (batchEndIdx !== -1) {
+        batches.push({ startIdx: idx, endIdx: batchEndIdx, toolCallCount })
+        idx = batchEndIdx + 1
+        continue
+      }
+    }
+    idx += 1
+  }
+
+  if (batches.length < minBatches) return null
+
+  let keepFromIdx = pricedNodes.length
+  if (retainTokens > 0) {
+    let accumulated = 0
+    for (let nodeIdx = pricedNodes.length - 1; nodeIdx >= 0; nodeIdx -= 1) {
+      // oxlint-disable-next-line typescript/no-non-null-assertion
+      accumulated += pricedNodes[nodeIdx]!.tokens
+      keepFromIdx = nodeIdx
+      if (accumulated >= retainTokens) break
+    }
+  }
+
+  let foldBatchEnd = batches.length - retainRecentSteps - 1
+  while (foldBatchEnd >= 0) {
+    // oxlint-disable-next-line typescript/no-non-null-assertion
+    if (batches[foldBatchEnd]!.endIdx < keepFromIdx) break
+    foldBatchEnd -= 1
+  }
+  if (foldBatchEnd < 0) return null
+
+  // oxlint-disable-next-line typescript/no-non-null-assertion
+  const lastFoldedBatch = batches[foldBatchEnd]!
+  const start = span.start
+  // oxlint-disable-next-line typescript/no-non-null-assertion
+  const end = surfaceNodes[lastFoldedBatch.endIdx]!
+  if (!toolPairingBalancedBefore(session, start) || !toolPairingBalancedAfter(session, end)) {
+    return null
+  }
+
+  let estimatedTokens = 0
+  for (let nodeIdx = span.startIdx; nodeIdx <= lastFoldedBatch.endIdx; nodeIdx += 1) {
+    // oxlint-disable-next-line typescript/no-non-null-assertion
+    estimatedTokens += pricedNodes[nodeIdx]!.tokens
+  }
+  if (estimatedTokens < minSpanTokens) return null
+
+  let foldedToolCalls = 0
+  for (let b = 0; b <= foldBatchEnd; b += 1) {
+    // oxlint-disable-next-line typescript/no-non-null-assertion
+    foldedToolCalls += batches[b]!.toolCallCount
+  }
+
+  return {
+    mode: span.hasCheckpoint ? 'deep' : 'granular',
+    start,
+    end,
+    estimatedTokens,
+    toolCallCount: foldedToolCalls,
+    spanCount: 1,
+  }
 }

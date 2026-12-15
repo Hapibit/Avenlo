@@ -17,7 +17,14 @@ import {
   useViewportWide,
 } from '../session-aggregate-ui-store.ts'
 import { DefaultConversationViews } from './DefaultConversationViews.tsx'
-import { countRunningSubagents } from './SessionAggregateCard.tsx'
+import {
+  countRunningSubagentsFromSlices,
+  equalSessionIds,
+  equalSessionRunningEntries,
+  selectChildByIdRunning,
+  selectSessionRunningEntries,
+  selectSubagentCatalogIds,
+} from './SessionAggregateCard.tsx'
 import css from './ConversationRoot.module.css'
 
 /** Full props composed from the strict session body contract. */
@@ -157,15 +164,21 @@ export function ConversationSessionHeader({
   const selectedId = useStore(s => s.view)
   const active = resolveActiveView(tabs, selectedId)
   const ancestry = useSessions(s => deriveAncestry(s, sessionId), equalBreadcrumbs)
-  const projections = useSessions(s => s.projectionsBySession)
-  const summaries = useSessions(s => s.byId)
-  const statuses = useSessionStatus(value => value)
+  const subagentCatalogIds = useSessions(
+    s => selectSubagentCatalogIds(s.projectionsBySession[sessionId]?.values),
+    equalSessionIds,
+  )
+  const childByIdRunningIds = useSessions(
+    s => selectChildByIdRunning(s.projectionsBySession[sessionId]?.values, s.byId),
+    equalSessionIds,
+  )
+  const runningStatuses = useSessionStatus(selectSessionRunningEntries, equalSessionRunningEntries)
   const wide = useViewportWide()
   const sidebarRightOpen = useSidebarRightOpen(sessionId)
   const aggregateOpen = useSessionAggregateCardOpen(sessionId, wide, sidebarRightOpen)
   const runningSubagents = useMemo(
-    () => countRunningSubagents(sessionId, projections, summaries, statuses),
-    [sessionId, projections, summaries, statuses],
+    () => countRunningSubagentsFromSlices(subagentCatalogIds, childByIdRunningIds, runningStatuses),
+    [subagentCatalogIds, childByIdRunningIds, runningStatuses],
   )
   const unpinned = useEntryPins(ids => ids)
   const hasEntryActions = useEntryActions(registered => registered)

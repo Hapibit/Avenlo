@@ -41,7 +41,8 @@ export interface SessionStatsProjection {
 /**
  * Whole-log harness efficiency and context-savings figures folded from the
  * durable session log. Counts stay monotonic across paging and compaction,
- * while tool deferral reflects the latest `request/header` snapshot.
+ * while tool deferral combines the latest `request/header` snapshot with
+ * policy-deferred counts from `avenlo/tool-deferral`.
  */
 export interface SessionEfficiencyProjection {
   /** Cumulative heuristic tokens shadowed by model-free tool-result pruning and deduplication (`compaction/prune`). */
@@ -54,10 +55,25 @@ export interface SessionEfficiencyProjection {
   compactionCount: number
   /** Cumulative input-image occurrences offloaded to durable placeholders (`image/offload`). */
   offloadedImages: number
-  /** Deferred tools (`deferLoading: true`) advertised in the latest `request/header` snapshot. */
+  /** Deferred tools (`deferLoading: true`) advertised in the latest `request/header` snapshot plus policy-deferred tools. */
   deferredTools: number
-  /** Total tools advertised in the latest `request/header` snapshot. */
+  /** Total tools advertised in the latest `request/header` snapshot plus policy-deferred tools. */
   totalTools: number
+}
+
+/**
+ * Host fold state for `sessionEfficiency`, extending the 7-field wire view
+ * with the latest `request/header` and `avenlo/tool-deferral` components so
+ * header updates and policy-deferral events compose cleanly in any order
+ * without overwriting or double-counting.
+ */
+export interface SessionEfficiencyState extends SessionEfficiencyProjection {
+  /** Deferred tools (`deferLoading: true`) declared in the latest `request/header` snapshot. */
+  readonly headerDeferredTools?: number
+  /** Total tools declared in the latest `request/header` snapshot. */
+  readonly headerTotalTools?: number
+  /** Policy-deferred tool count reported by the latest `avenlo/tool-deferral` event. */
+  readonly policyDeferredTools?: number
 }
 
 declare module '@deepseek-ai/dsh-session-projection/types' {

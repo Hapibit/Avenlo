@@ -736,15 +736,23 @@ export const GraphNodeView = memo(function GraphNodeView({ id, data, selected, d
     )
   }
 
+  const compactCard = !collapsed
+    && (sources === undefined || sources.length === 0)
+    && certainty === undefined
+    && childGraph === undefined
+    && description === ''
+    && data.mathPlot === undefined
+
   return (
-    <div className={`${css.node}${certaintySurfaceClass(certainty)}${selected ? ` ${css.selected}` : ''}`} data-graph-node={label}>
+    <div className={`${css.node}${compactCard ? ` ${css.nodeCompact}` : ''}${certaintySurfaceClass(certainty)}${selected ? ` ${css.selected}` : ''}`} data-graph-node={label}>
       <Handle type="target" position={Position.Left} className={css.targetHandle ?? ''} />
-      <div className={`drag-handle ${css.header}${dragging ? ` ${css.dragging}` : ''}`}>
-        <div className={css.headerLeft}>
+      {compactCard ? (
+        <div className={`drag-handle ${css.compactHeader}${dragging ? ` ${css.dragging}` : ''}`}>
           <span className={`${css.statusDot ?? ''}${certaintyDotClass(certainty)}`} aria-hidden="true" />
+          <div className={`${css.question} ${css.compactQuestion}`}><MathInlineText text={label} /></div>
           <button
             type="button"
-            className={`nodrag nopan ${css.collapse}${collapsed ? ` ${css.collapseActive}` : ''}`}
+            className={`nodrag nopan ${css.collapse}`}
             aria-label={collapseLabel}
             aria-expanded={!collapsed}
             title={collapseLabel}
@@ -756,26 +764,47 @@ export const GraphNodeView = memo(function GraphNodeView({ id, data, selected, d
             <Chevron collapsed={collapsed} />
           </button>
         </div>
-        <NodeMetaStrip
-          nodeId={id}
-          sources={sources}
-          certainty={certainty}
-          childGraph={childGraph}
-          onOpenChildGraph={onOpenChildGraph}
-          floating
-        />
-      </div>
-      {collapsed ? (
-        <div className={css.collapsed}>
-          <div className={css.collapsedQuestion} title={label}>{label.length > 80 ? `${label.slice(0, 80)}…` : label}</div>
-          {description !== '' && <div className={css.collapsedDescription} title={description}>{description}</div>}
-        </div>
       ) : (
-        <div className={css.body}>
-          <div className={css.question}><MathInlineText text={label} /></div>
-          {description !== '' && <div className={css.description}><MathInlineText text={description} /></div>}
-          {data.mathPlot !== undefined && <GraphMathView spec={data.mathPlot} />}
-        </div>
+        <>
+          <div className={`drag-handle ${css.header}${dragging ? ` ${css.dragging}` : ''}`}>
+            <div className={css.headerLeft}>
+              <span className={`${css.statusDot ?? ''}${certaintyDotClass(certainty)}`} aria-hidden="true" />
+              <button
+                type="button"
+                className={`nodrag nopan ${css.collapse}${collapsed ? ` ${css.collapseActive}` : ''}`}
+                aria-label={collapseLabel}
+                aria-expanded={!collapsed}
+                title={collapseLabel}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  actions?.patchNode(id, { collapsed: !collapsed })
+                }}
+              >
+                <Chevron collapsed={collapsed} />
+              </button>
+            </div>
+            <NodeMetaStrip
+              nodeId={id}
+              sources={sources}
+              certainty={certainty}
+              childGraph={childGraph}
+              onOpenChildGraph={onOpenChildGraph}
+              floating
+            />
+          </div>
+          {collapsed ? (
+            <div className={css.collapsed}>
+              <div className={css.collapsedQuestion} title={label}>{label.length > 80 ? `${label.slice(0, 80)}…` : label}</div>
+              {description !== '' && <div className={css.collapsedDescription} title={description}>{description}</div>}
+            </div>
+          ) : (
+            <div className={css.body}>
+              <div className={css.question}><MathInlineText text={label} /></div>
+              {description !== '' && <div className={css.description}><MathInlineText text={description} /></div>}
+              {data.mathPlot !== undefined && <GraphMathView spec={data.mathPlot} />}
+            </div>
+          )}
+        </>
       )}
       <Handle type="source" position={Position.Right} className={css.sourceHandle ?? ''} />
       <VerticalHandles />

@@ -7,7 +7,7 @@ import Group from '@deepseek-ai/cordis-plugin-group'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import { getDshRuntimeVersion, type ProfileContext } from '@deepseek-ai/dsh-app-boot'
 import { createScope } from '@deepseek-ai/dsh-scope'
-import { expect, it, onTestFinished } from 'vitest'
+import { expect, it, onTestFinished, vi } from 'vitest'
 import { harness, declare } from './harness.ts'
 import { auditRows, mountPreset, type PresetMount } from '../src/mount.ts'
 import { activeCompositionModules, mountedCompositionRows } from '../src/composition-inventory.ts'
@@ -150,4 +150,60 @@ it('mounts a profile-denied row disabled and the same row active once exempted',
   expect(loadedWhileDenied).toEqual([false])
   expect(mountedCompositionRows(mounts[1]!.tree)[0]!.enabled).toBe(true)
   expect(existsSync(loaded)).toBe(true)
+})
+
+it('isolates failing optional rows and optional groups into structured warnings while keeping required rows fail-closed', async () => {
+  const ctx = await harness()
+  onTestFinished(() => ctx.fiber.dispose())
+  const warnSpy = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
+  onTestFinished(() => { warnSpy.mockRestore() })
+
+  ctx.loader.builtins.good = { apply() {} }
+  ctx.loader.builtins.optThrows = () => { throw new Error('optional boom') }
+  ctx.loader.builtins.optLeaks = { apply(child: Context) { child.provide('leakedOptService', { ok: true }) } }
+
+  let isolatedMount!: PresetMount
+  let cleanMount!: PresetMount
+  const scopes: ReturnType<typeof createScope>[] = []
+  onTestFinished(async () => { for (const scope of scopes) await scope.dispose() })
+
+  await ctx.plugin({ inject: ['loader'], async apply(owner: Context) {
+    const isolatedScope = createScope(owner, {})
+    scopes.push(isolatedScope)
+    isolatedMount = await mountPreset(isolatedScope.ctx, 'with-optional-failures', [
+      { id: 'core', name: 'cordis:good' },
+      { id: 'opt-missing', name: 'cordis:doesNotExist', optional: true },
+      { id: 'opt-group', name: 'cordis:group', group: true, optional: true, config: [
+        { id: 'opt-group-throws', name: 'cordis:optThrows' },
+      ] },
+      { id: 'opt-leaks', name: 'cordis:optLeaks', optional: true },
+      { id: 'opt-bad-expr', name: 'cordis:good', optional: true, disabled: { __jsExpr: '(() => { throw new Error("expr boom") })()' } },
+    ])
+
+    const cleanScope = createScope(owner, {})
+    scopes.push(cleanScope)
+    cleanMount = await mountPreset(cleanScope.ctx, 'clean', [
+      { id: 'core', name: 'cordis:good' },
+    ])
+
+    const failScope = createScope(owner, {})
+    scopes.push(failScope)
+    await expect(mountPreset(failScope.ctx, 'required-fails', [
+      { id: 'req-missing', name: 'cordis:doesNotExist' },
+      { id: 'opt-missing', name: 'cordis:doesNotExist', optional: true },
+    ])).rejects.toThrow('req-missing')
+  } })
+
+  expect(cleanMount.warnings).toBeUndefined()
+  expect(await auditRows(cleanMount.tree)).toEqual({ failed: [], pending: [] })
+
+  expect(isolatedMount.warnings?.map(w => ({ entryId: w.entryId, kind: w.kind }))).toEqual([
+    { entryId: 'opt-missing', kind: 'never-started' },
+    { entryId: 'opt-bad-expr', kind: 'disabled-expr' },
+    { entryId: 'opt-group-throws', kind: 'activation-failed' },
+    { entryId: 'opt-leaks', kind: 'leaked-service' },
+  ])
+  expect(ctx.get('leakedOptService')).toBeUndefined()
+  expect(activeCompositionModules(isolatedMount.tree).map(m => m.moduleName)).toEqual(['cordis:good'])
+  expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('isolated optional plugin'))
 })

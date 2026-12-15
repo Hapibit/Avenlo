@@ -1,9 +1,9 @@
 /** Picker that starts a canvas from one of the layered or diagram templates. */
-import { MenuSurface } from '@deepseek-ai/dsh-client-ui-primitives'
+import { isImeComposing, MenuSurface } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useEffect, useRef } from 'react'
 import type * as React from 'react'
 import { createPortal } from 'react-dom'
-import { isImeComposing, moveMenuFocus } from './graph-tab-helpers.ts'
+import { moveMenuFocus } from './graph-tab-helpers.ts'
 import { DIAGRAM_TEMPLATES, LAYERED_DIAGRAM_TEMPLATES, type DiagramTemplateId } from './templates.ts'
 import css from './TemplateMenu.module.css'
 

@@ -31,8 +31,8 @@ describe('remediateFsError', () => {
     expect(remedied.map(error => error.cause)).toEqual(sources)
   })
 
-  it('leaves other FsError codes untouched', () => {
-    const original = new FsError('no match anywhere', 'FS_EDIT_NOT_FOUND')
+  it('leaves other FsError codes untouched, including rich FS_EDIT_NOT_FOUND diagnostics', () => {
+    const original = new FsError('Indentation or whitespace mismatch at line 2 in "x": line 2 has 2 spaces leading whitespace (expected none)', 'FS_EDIT_NOT_FOUND')
     expect(remediateFsError(original, 'x')).toBe(original)
   })
 

@@ -1,17 +1,16 @@
 /* Plugin manager page: a centred column with its header, notices, and the package cards. */
 
 .page {
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 32px;
+  gap: 16px;
   box-sizing: border-box;
   height: 100%;
   overflow: auto;
-  /* Inline and bottom insets only: the 28px top inset belongs to the head row
-     (`.pageHead`, `.detailTop`). macOS window dragging is owned by a row's own box,
-     so an inset above that box leaves a top strip no drag region covers. */
-  padding: 0 clamp(24px, 4vw, 48px) 48px;
+  padding: 0 clamp(16px, 4vw, 48px) 48px;
+  background: var(--dsw-alias-bg-document-preview);
   color: var(--dsw-alias-label-primary);
 }
 
@@ -20,32 +19,41 @@
   max-width: 960px;
 }
 
-.pageHead {
+/* The header owns the entire drag strip, including the macOS safe inset. */
+.pageHead,
+.detailTop,
+.moreHead {
   display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
+  flex: none;
+  align-items: center;
   box-sizing: border-box;
-  /* The page's former top inset: the row starts at the window's top edge, so the whole
-     strip above the page content drags the window. */
-  padding-top: 28px;
+  min-height: 48px;
+  padding-block: 8px;
 }
 
-/* macOS hiddenInset titlebar: the frame's top clearance keeps the head below
-   the window's top strip in both sidebar states so it never jumps, and the head
-   owns the window drag over its own box — clearance included — so this page's
-   top strip drags without a frame band. */
-:global([data-platform='darwin']) .pageHead {
-  padding-top: calc(28px + var(--dsh-frame-top-clearance, 0px));
+:global([data-platform='darwin']) .pageHead,
+:global([data-platform='darwin']) .detailTop,
+:global([data-platform='darwin']) .moreHead {
+  min-height: calc(48px + var(--dsh-frame-top-clearance, 0px));
+  padding-top: calc(8px + var(--dsh-frame-top-clearance, 0px));
+}
+
+.pageHead {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px 16px;
 }
 
 .pageHeading {
+  display: flex;
+  align-items: center;
+  gap: 12px;
   min-width: 0;
   max-width: 100%;
 }
 
 .pageTitle {
+  flex: none;
   margin: 0;
   font-size: 20px;
   font-weight: 500;
@@ -53,13 +61,20 @@
 }
 
 .pageIntro {
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 4px;
-  margin: 4px 0 0;
+  margin: 0;
   font-size: 13px;
   line-height: 20px;
   color: var(--dsw-alias-label-secondary);
+}
+
+.pageIntro > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .infoButton {
@@ -191,10 +206,12 @@
   color: var(--dsw-alias-label-secondary);
 }
 
-/* Center the status label geometrically: beside larger titles the capsule's line-box offset shows. */
-.statusTag {
-  height: 20px;
-  padding: 0 7px;
+.statusTag,
+.versionTag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--dsw-alias-label-secondary);
   font-size: 12px;
   line-height: 18px;
 }
@@ -231,20 +248,30 @@
   margin: 0;
   padding: 0;
   list-style: none;
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: var(--avenlo-card-shadow);
+  border: 0.5px solid var(--dsw-alias-settings-card-stroke);
+  border-radius: var(--dsw-radius-xl);
 }
 
-.cards {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+.card + .card {
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
+}
+
+.card:first-child,
+.card:first-child .cardOpen::after {
+  border-start-start-radius: var(--dsw-radius-xl);
+  border-start-end-radius: var(--dsw-radius-xl);
+}
+
+.card:last-child,
+.card:last-child .cardOpen::after {
+  border-end-start-radius: var(--dsw-radius-xl);
+  border-end-end-radius: var(--dsw-radius-xl);
 }
 
 .card {
   min-width: 0;
-  /* The hover surface reaches 8px past the content on both sides while the
-     row's content stays aligned with the page header. */
-  margin: 0 -8px;
-  border-radius: var(--dsw-radius-xl);
   /* The page itself scrolls on the base surface. Anything that scrolls inside
      a card draws the l2 thumb (ui-theme styles/scrollbar.css rebinding contract). */
   --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
@@ -254,8 +281,8 @@
 .cardHead {
   display: flex;
   align-items: center;
-  gap: 14px;
-  padding: 8px;
+  gap: 12px;
+  padding: 12px 16px;
 }
 
 .cardIcon {
@@ -263,8 +290,8 @@
   flex: none;
   align-items: center;
   justify-content: center;
-  width: 48px;
-  height: 48px;
+  width: 40px;
+  height: 40px;
   /* The same hairline frame as the component rows below. */
   border: 0.5px solid var(--dsw-alias-border-l3);
   border-radius: var(--dsw-radius-lg);
@@ -332,7 +359,6 @@
   content: '';
   position: absolute;
   inset: 0;
-  border-radius: var(--dsw-radius-xl);
 }
 
 .cardOpen:focus-visible {
@@ -591,10 +617,10 @@
 .installField input[type='text'] {
   height: 40px;
   padding: 0 14px;
-  border: 0.5px solid var(--dsw-alias-border-l4);
+  border: 0.5px solid var(--dsw-alias-settings-input-stroke);
   border-radius: var(--dsw-radius-md);
   outline: none;
-  background: var(--dsw-alias-bg-layer-3);
+  background: var(--dsw-alias-settings-input-fill);
   font: inherit;
   font-size: 13px;
   color: var(--dsw-alias-label-primary);
@@ -732,7 +758,7 @@
 }
 
 .guideExample code {
-  font-family: var(--ds-font-family-code);
+  font-family: var(--dsw-font-markdown-code-font-family);
 }
 
 .guideExampleLabel {
@@ -866,9 +892,9 @@ label.registryOption {
   height: 32px;
   margin-left: 26px;
   padding: 0 10px;
-  border: 0.5px solid var(--dsw-alias-border-l4);
+  border: 0.5px solid var(--dsw-alias-settings-input-stroke);
   border-radius: var(--dsw-radius-md);
-  background: var(--dsw-alias-bg-layer-3);
+  background: var(--dsw-alias-settings-input-fill);
   font: inherit;
   font-size: 13px;
   color: var(--dsw-alias-label-primary);
@@ -1020,7 +1046,7 @@ label.registryOption {
 
 .subjectSpec {
   margin: 0;
-  font-family: var(--ds-font-family-code);
+  font-family: var(--dsw-font-markdown-code-font-family);
   font-size: 12px;
   line-height: 18px;
   color: var(--dsw-alias-label-tertiary);
@@ -1171,7 +1197,7 @@ label.registryOption {
   padding: 2px 8px;
   border-radius: var(--dsw-radius-sm);
   background: var(--dsw-alias-bg-layer-3);
-  font-family: var(--ds-font-family-code);
+  font-family: var(--dsw-font-markdown-code-font-family);
   font-size: 12px;
   color: var(--dsw-alias-label-primary);
 }
@@ -1210,21 +1236,10 @@ label.registryOption {
    same drag ownership: it marks itself `data-window-drag`, so this row's own box
    is the window's draggable geometry. The detail container below stays
    content: marking it would drag the window over its text and form labels. */
-.detailTop,
-.moreHead {
-  display: flex;
-  /* The same 28px top inset `.pageHead` carries, so the row starts at the window's
-     top edge and the strip above the detail content drags the window. */
-  padding-top: 28px;
-}
-
 .detailTop {
   flex-direction: column;
-}
-
-:global([data-platform='darwin']) .detailTop,
-:global([data-platform='darwin']) .moreHead {
-  padding-top: calc(28px + var(--dsh-frame-top-clearance, 0px));
+  align-items: stretch;
+  justify-content: center;
 }
 
 .crumb {
@@ -1302,7 +1317,7 @@ label.registryOption {
 }
 
 .detailName code {
-  font-family: var(--ds-font-family-code);
+  font-family: var(--dsw-font-markdown-code-font-family);
 }
 
 /* The unknown-package note under the name block. */
@@ -1366,7 +1381,7 @@ label.registryOption {
   gap: 16px;
   min-height: 44px;
   padding: 8px 2px;
-  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
+  border-bottom: 0.5px solid var(--dsw-alias-border-l1);
 }
 
 .facts dt {
@@ -1390,7 +1405,7 @@ label.registryOption {
   border-radius: 4px;
   background: var(--dsw-alias-bg-module-platform);
   box-decoration-break: clone;
-  font-family: var(--ds-font-family-code);
+  font-family: var(--dsw-font-markdown-code-font-family);
   font-size: 12px;
 }
 
@@ -1400,18 +1415,19 @@ label.registryOption {
   color: var(--dsw-alias-label-tertiary);
 }
 
-/* Rows sit on the page ground, one hairline apart, so they read on a white page too. */
 .rows {
-  display: flex;
-  flex-direction: column;
   margin: 0;
   padding: 0;
   list-style: none;
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: var(--avenlo-card-shadow);
+  border: 0.5px solid var(--dsw-alias-settings-card-stroke);
+  border-radius: var(--dsw-radius-xl);
 }
 
 .row {
-  padding: 12px 2px;
-  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
+  padding: 12px 16px;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l1);
 }
 
 .row:last-child {
@@ -1458,7 +1474,7 @@ label.registryOption {
 }
 
 .rowModule {
-  font-family: var(--ds-font-family-code);
+  font-family: var(--dsw-font-markdown-code-font-family);
   font-size: 12px;
   line-height: 18px;
   color: var(--dsw-alias-label-tertiary);
@@ -1522,27 +1538,122 @@ label.registryOption {
   display: none;
 }
 
-/* Installed and contributed tabs under the page header, aligned with the title; the negative margin halves
-   the page's 32px row gap, so the tabs read as part of the header. */
+/* Keep the right-hand actions in the same header strip across tabs. */
+.page:has([data-mcp-servers-panel]) .pageHead {
+  padding-inline-end: 260px;
+}
+
 .pageTabs {
+  flex: none;
   display: flex;
-  margin-top: -16px;
+  overflow-x: auto;
+  padding-block: 2px;
+  margin-top: -10px;
 }
 
 .pageTabList {
-  width: fit-content;
+  flex: none;
+  width: max-content;
   min-width: 240px;
 }
 
-/* The Installed groups keep the page's row gap inside their tab panel. */
 .installedPanel {
   display: flex;
   flex-direction: column;
-  gap: 32px;
+  gap: 24px;
 }
 
 .tabPanel {
   display: flex;
   flex-direction: column;
   gap: 24px;
+}
+
+.pageTabs .pageTabList {
+  background: var(--dsw-alias-settings-well-fill);
+}
+
+.pageTabList > [aria-hidden='true'] {
+  background: var(--dsw-alias-settings-segment-active);
+  box-shadow: inset 0 0 0 0.5px var(--dsw-alias-border-l1);
+}
+
+.pageTabList > [role='tab'][aria-selected='true'] {
+  color: var(--dsw-alias-label-primary);
+  background: transparent;
+  font-weight: 500;
+}
+
+.toolbar :is(.addButton, .addPrimary, .addMore) {
+  background: var(--dsw-alias-button-primary-fill);
+  color: var(--dsw-alias-label-primary-foreground);
+  box-shadow: none;
+  font-weight: 500;
+}
+
+.toolbar :is(.addButton, .addPrimary, .addMore):disabled {
+  opacity: 0.54;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .toolbar :is(.addButton, .addPrimary, .addMore):hover:not(:disabled) {
+    background: var(--dsw-alias-button-primary-hover);
+    box-shadow: none;
+  }
+}
+
+@media (max-width: 688px) {
+  .pageHead,
+  .moreHead,
+  .detailTop {
+    padding-inline-start: max(0px, calc(var(--dsh-frame-leading-clearance, 108px) - clamp(16px, 4vw, 48px)));
+  }
+
+  .pageHead {
+    min-height: 56px;
+    column-gap: 8px;
+  }
+
+  .pageHeading,
+  .toolbar {
+    gap: 6px;
+  }
+
+  .pageIntro > span:first-child {
+    display: none;
+  }
+
+  .toolbar .iconButton,
+  .toolbar .addMore {
+    width: 40px;
+  }
+
+  .toolbar :is(.iconButton, .addButton, .addPrimary, .addMore) {
+    min-height: 40px;
+  }
+
+  .page:has([data-mcp-servers-panel]) .pageHead {
+    padding-inline-end: 184px;
+  }
+}
+
+@media (max-width: 379px) {
+  .pageHead {
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: center;
+  }
+
+  .pageHeading {
+    min-height: 40px;
+  }
+
+  .toolbar {
+    align-self: flex-end;
+  }
+
+  .page:has([data-mcp-servers-panel]) .pageHead {
+    padding-inline-end: 0;
+    padding-bottom: 56px;
+  }
 }

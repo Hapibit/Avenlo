@@ -21,6 +21,10 @@ export const SIDEBAR_COLLAPSED = 56
  * LG breakpoint); a manual toggle below it opens the sidebar as an overlay
  * drawer without squeezing the center column (stores.ts narrowExpanded). */
 export const SIDEBAR_AUTO_COLLAPSE = 1024
+/** Viewport width at or below which the collapsed 56px rail hides completely
+ * in favor of the top-left `shell.leading` drawer toggle so mobile gets 100%
+ * horizontal width. Matches `SettingsRoot` narrow-screen breakpoint. */
+export const SIDEBAR_MOBILE_DRAWER = 688
 /** Right column drag clamp floor. */
 export const RIGHTBAR_MIN = 300
 /** Maximum normal right panel width as a fraction of the frame. */

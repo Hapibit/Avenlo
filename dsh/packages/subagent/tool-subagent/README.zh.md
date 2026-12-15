@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-使用本包可为 agent 提供具名工具，把工作委派给配置的后端。每次调用都会启动受管理的 activation 并返回子任务 id；运行时负责完成通知与清理。本地子任务支持消息和恢复，外部后端执行一次任务，并通过完成通知返回最终回答。受支持的后端可以公开获准的子级 LLM 路由。每个实例可选择子级 preset 和深度限制。
+使用本包可为 agent 提供具名工具，把工作委派给配置的后端。每次调用都会启动受管理的 activation 并返回子任务 id；运行时负责完成通知与清理。本地子任务支持消息和恢复，外部后端执行一次任务，并通过完成通知返回最终回答。受支持的后端可以公开获准的子级 LLM 路由与成本分档路由（`light`/`standard`/`heavy`）。每个实例可选择子级 preset、深度限制与步数／重复护栏，并声明 `planAccess: 'delegation'` 以参与计划模式门控。
 
 ## 目录
 
@@ -48,9 +48,13 @@ kind: "package-reference"
 | `toolName` | `subagent` | 面向模型的工具名称；每个已加载实例必须不同 |
 | `modelSelectionSettings` | `false` | 为每个顶层 Session 读取宿主的精确路由授权偏好；常驻 preset 观察匹配 Session，直接 Agent setup 则显式传入其 Session；要求提供方支持 `agentOptions` |
 | `agentOptions` | — | 配置的子级 `provider`、`model`、适配器所有的 `reasoningEffort` 与正整数 `maxTokens` 默认值；要求提供方支持 `agentOptions`，并会覆盖提供方持有的路由默认值 |
+| `costTierRouting` | `false` | 暴露面向模型的可选 `tier`（`light`、`standard`、`heavy`）参数，将子任务路由到相称的推理／token／步数预算或 `tierRoutes`；配置 `tierRoutes` 时自动启用；要求提供方支持 `agentOptions` |
+| `tierRoutes` | — | 可选的按档位（`light`、`standard`、`heavy`）子级路由覆盖（`provider`、`model`、`reasoningEffort`、`maxTokens`）；提供后自动启用 `tier`，要求提供方支持 `agentOptions` |
 | `agentPreset` | — | 独立子级 preset 的默认 id；要求进程内 spawn |
 | `allowedAgentPresets` | — | 非空 preset-id 白名单，作为模型可选的 `agent_preset` 枚举；与 `agentPreset` 同时配置时必须包含后者 |
 | `maxDepth` | Host 设置（`1`） | 绝对委派深度上限（`0` 禁止委派）；`'provider-managed'` 不向进程外提供方发送上限 |
+| `maxSteps` | 档位默认／不限 | 可选的每次委派子级激活最大 agent 步数，触发本地护栏后中止轮次；省略时按档位路由使用 `defaultMaxStepsForTier(tier)`（`light: 16`、`standard: 32`、`heavy: 64`），未分档时保持不限 |
+| `maxIdenticalToolRepeats` | `6`（运行时默认） | 可选的连续相同 `(toolName, canonicalArgs)` 工具调用次数上限，超限时由本地循环熔断器中止轮次 |
 
 生成的[配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-tool-subagent)是每个受支持字段及其 JSDoc 的穷尽式真源。
 
@@ -60,7 +64,7 @@ kind: "package-reference"
 
 所有后端的完成通知都会附带最终回答。本地 Spawn 和 Fork 子任务还可以发送消息，在活跃期间通过 `send_message` 接受更多工作，或在结束后恢复。Codex、Claude Code、ACP 与 DSH SDK 后端不接受后续消息。
 
-`maxDepth` 限制递归深度（`0` 禁止委派）；省略时，每次委派读取 Host 当前的 `subagent.maxDepth` 设置，初始值为 `1`。数值深度要求提供方具备 `depthLimit` 能力；`'provider-managed'` 把预算留给进程外提供方。工具在达到上限时仍然可见；每次尝试启动都会检查调用 agent 的当前深度，被拒绝时返回出错的工具结果。
+`maxDepth` 限制递归深度（`0` 禁止委派）；省略时，每次委派读取 Host 当前的 `subagent.maxDepth` 设置，初始值为 `1`。数值深度要求提供方具备 `depthLimit` 能力；`'provider-managed'` 把预算留给进程外提供方。工具在达到上限时仍然可见；每次尝试启动都会检查调用 agent 的当前深度，被拒绝时返回出错的工具结果。本地激活还遵循 `maxSteps`（省略时对分档委派回退至 `defaultMaxStepsForTier(tier)`：`light` 为 `16`、`standard` 为 `32`、`heavy` 为 `64`，未分档时不限）与 `maxIdenticalToolRepeats`（`@deepseek-ai/dsh-subagent` 中默认为 `6`）。工具声明 `planAccess: 'delegation'` 并通过 `registerPlanningDelegation` 注册，使计划模式仅在底层提供方支持只读规划时放行委派。
 
 <a id="selecting-a-child-preset"></a>
 ### 选择子级 preset
@@ -77,6 +81,8 @@ kind: "package-reference"
 
 一次调用需同时提供 `provider` 与 `model`；当配置值、父 agent 值或提供方持有的默认值能提供路由时，也可只提供推理等级。静态的 `provider.agentRouteDefaults` 在存在时构成提供方／模型基线；工具配置与模型字段会在路由相关强度合并和确切路由预检前覆盖它。没有这些默认值的提供方会使用父 agent 最新已记录请求中的兼容值，再使用父级首次请求前的创建选项，并保留配置的 `maxTokens`。更改路由但未显式提供推理等级时，会清除继承的路由自有等级，使所选模型解析自己的默认值。实时 LLM 适配器在创建子 agent 前校验有效路由。目录成员资格只提供建议，因此适配器接受时，模型可以使用未列出的 id。
 
+对支持 `agentOptions` 的提供方设置 `costTierRouting: true` 或提供 `tierRoutes`，即可公开可选的 `tier`（`light`、`standard`、`heavy`）参数。`light` 用于只读搜索、提取或盘点（除非 `tierRoutes.light` 覆盖，否则将更高推理强度降级为 `low` 并将 `maxTokens` 限制在 `4096`），`standard` 用于有界实现（将 `high`/`xhigh`/`max` 降级为 `medium`），`heavy` 保留父级完整路由与推理预算；启用模型选择时，显式的 `provider`/`model`/`reasoning_effort` 参数会覆盖档位结果；若合成的档位推理强度被实时适配器以 `UNSUPPORTED_REASONING_EFFORT` 拒绝，预检会回退到基线推理强度重新校验。当 Session 模型选择策略激活时，分档委派仍须解析到允许的路由。Host 工作流可通过 `SubagentModelSelectionConfig.captureFor(agent)` 捕获当前 Agent 已安装的作用域内选择授权，而不重新采样全局设置。
+
 -----
 
 <a id="understand-the-implementation"></a>
@@ -89,7 +95,7 @@ kind: "package-reference"
 
 ### 设计理念
 
-一个实例就是一个提供方加一个工具名称。插件镜像提供方生命周期：具名提供方出现时注册工具，提供方离开时释放工具，因此同级加载顺序与 HMR 替换不会让工具悬空。直接 Agent setup 显式传入尚未发布的 Session，并在发布前等待安装完成。启用模型选择或 preset 选择的常驻 preset 通过 `agent/created` 接收每个匹配 Agent，校验 preset 引用，从其 Session 选择适用的模型策略，并等待通过其 Context 发起的安装；安装失败会拒绝创建。提供方无法执行的数值型 `maxDepth` 或已配置 LLM 选择会在挂载时失败，而不是在首次委派时失败。每个工具作用域内最多一个实例可以拥有模型选择，因为 `list_subagent_models` 使用全局名称。
+一个实例就是一个提供方加一个工具名称。插件镜像提供方生命周期：具名提供方出现时注册工具（携带 `planAccess: 'delegation'` 并调用 `registerPlanningDelegation`），提供方离开时释放工具，因此同级加载顺序与 HMR 替换不会让工具悬空。直接 Agent setup 显式传入尚未发布的 Session，并在发布前等待安装完成。启用模型选择或 preset 选择的常驻 preset 通过 `agent/created` 接收每个匹配 Agent，校验 preset 引用，从其 Session 选择适用的模型策略，通过 `registerScopedSelection` 绑定（供下游经 `captureFor(agent)` 读取），并等待通过其 Context 发起的安装；安装失败会拒绝创建。提供方无法执行的数值型 `maxDepth`、已配置 LLM 选择或成本分档路由（`costTierRouting`/`tierRoutes`）会在挂载时失败，而不是在首次委派时失败。每个工具作用域内最多一个实例可以拥有模型选择，因为 `list_subagent_models` 使用全局名称。
 
 ### Activation 所有权
 
@@ -109,8 +115,8 @@ kind: "package-reference"
 |---|---|
 | [`src/index.ts`](src/index.ts) | 工具注册、提供方生命周期镜像、activation 请求 |
 | [`src/preset-selection.ts`](src/preset-selection.ts) | 配置的 preset 校验、模型白名单与描述引导 |
-| [`src/model-selection.ts`](src/model-selection.ts) | 请求／配置合并与实时 LLM 路由预检 |
-| [`src/model-selection-settings.ts`](src/model-selection-settings.ts) | Host 自有启用设置与作用域内的 Session 策略捕获 |
+| [`src/model-selection.ts`](src/model-selection.ts) | 请求／配置／档位合并（`resolveDelegationTier`、`tierBaselineAgentOptions`、`assertValidTierRoutes`）与实时 LLM 路由预检 |
+| [`src/model-selection-settings.ts`](src/model-selection-settings.ts) | Host 自有启用设置与作用域内的 Session 策略捕获（`registerScopedSelection`、`captureFor()`） |
 | [`src/model-selection-state.ts`](src/model-selection-state.ts) | 记录并继承已读取决定的 Session 事件 |
 | [`src/list-models.ts`](src/list-models.ts) | `list_subagent_models` 运行时发现工具 |
 
@@ -127,7 +133,7 @@ kind: "package-reference"
 - [dsh-tool-subagent-control](../tool-subagent-control/README.zh.md)——可继续子 agent 的消息、中断与列表工具。
 - [生成工具目录](../../../docs/tool-catalog.zh.md#deepseek-aidsh-tool-subagent)——默认 schema 与后端相关的措辞。
 - [生成配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-tool-subagent)——每个受支持配置字段。
-- [历史模型选择 subagent 路由](../../../.agents/notes/archived/feature/2026-08-18-model-selected-subagent-routes.md)——选择策略、继承、发现与 fork 限制。
+- 历史模型选择 subagent 路由——选择策略、继承、发现与 fork 限制。
 
 -----
 
@@ -138,11 +144,11 @@ kind: "package-reference"
 
 #### 模型看到什么
 
-提供方存在时，以配置的工具名称公开生成的默认 [`subagent` schema](../../../docs/tool-catalog.zh.md#deepseek-aidsh-tool-subagent)。启用的 Session 策略会添加 `provider`、`model`、`reasoning_effort` 和路由指引；后端必须支持 `agentOptions`。`allowedAgentPresets` 增加 `agent_preset` 枚举和来自 preset 显示描述的引导。上下文继承和继续执行能力决定任务与后续消息的描述。工具限制会同时移除 schema 及其 `tool:<toolName>` 指引 section。
+提供方存在时，以配置的工具名称公开生成的默认 [`subagent` schema](../../../docs/tool-catalog.zh.md#deepseek-aidsh-tool-subagent)，并标记 `planAccess: 'delegation'`。启用 `costTierRouting` 或 `tierRoutes` 会添加可选的 `tier` 枚举（`light`、`standard`、`heavy`）。启用的 Session 策略会添加 `provider`、`model`、`reasoning_effort` 和路由指引；后端必须支持 `agentOptions`。`allowedAgentPresets` 增加 `agent_preset` 枚举和来自 preset 显示描述的引导。上下文继承和继续执行能力决定任务与后续消息的描述。工具限制会同时移除 schema 及其 `tool:<toolName>` 指引 section。
 
 #### Token 影响
 
-每个父级请求支付固定的 schema 成本；LLM 选择增加三个参数，preset 选择增加一个枚举参数和 preset 描述。每个工具实例增加一个 schema 和一个简短的系统提示词 section。
+每个父级请求支付固定的 schema 成本；成本分档路由增加一个 `tier` 枚举参数，LLM 选择增加三个参数，preset 选择增加一个枚举参数和 preset 描述。每个工具实例增加一个 schema 和一个简短的系统提示词 section。
 
 #### KV Cache 影响
 

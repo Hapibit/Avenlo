@@ -401,10 +401,11 @@ export function registerLiveVoiceRoutes(
           })
           return
         }
-        const [microphone, aliyun, resolvedConfig] = await Promise.all([
+        const keyState = await resolveAliyunKeyState(webCtx)
+        const resolvedConfig = await resolveAliyunConfigFor(webCtx, process.env, stored, keyState.apiKey ?? null)
+        const [microphone, aliyun] = await Promise.all([
           describeHostMicrophone(),
-          aliyunProviderState(webCtx, stored),
-          resolveAliyunConfigFor(webCtx, process.env, stored),
+          aliyunProviderState(webCtx, stored, { resolvedConfig, keyState }),
         ])
         const usesOmni = (stored.transportMode ?? DEFAULT_LIVE_TRANSPORT) === 'omni'
         const enrolledWhaleTts = stored.ttsVoiceId === undefined
@@ -438,9 +439,10 @@ export function registerLiveVoiceRoutes(
           const rejection = voiceRequestRejection(webCtx, req)
           if (rejection !== undefined) {  json(res, rejection, { error: admissionError(rejection) }); return }
           const stored = await readStoredProviderConfig()
-          const [provider, resolvedConfig, openaiProvider] = await Promise.all([
-            aliyunProviderState(webCtx, stored),
-            resolveAliyunConfigFor(webCtx, process.env, stored),
+          const keyState = await resolveAliyunKeyState(webCtx)
+          const resolvedConfig = await resolveAliyunConfigFor(webCtx, process.env, stored, keyState.apiKey ?? null)
+          const [provider, openaiProvider] = await Promise.all([
+            aliyunProviderState(webCtx, stored, { resolvedConfig, keyState }),
             openAiCompatibleProviderState(webCtx, stored),
           ])
           json(res, 200, settingsBody(provider, stored, resolvedConfig, openaiProvider))
@@ -780,9 +782,10 @@ export function registerLiveVoiceRoutes(
           console.error('[avenlo-voice] failed to write provider settings')
           json(res, 500, { error: 'failed to write provider settings', keyUpdated, settingsSaved: false }); return
         }
-        const [provider, resolvedConfig, openaiProvider] = await Promise.all([
-          aliyunProviderState(webCtx, saved),
-          resolveAliyunConfigFor(webCtx, process.env, saved),
+        const keyState = await resolveAliyunKeyState(webCtx)
+        const resolvedConfig = await resolveAliyunConfigFor(webCtx, process.env, saved, keyState.apiKey ?? null)
+        const [provider, openaiProvider] = await Promise.all([
+          aliyunProviderState(webCtx, saved, { resolvedConfig, keyState }),
           openAiCompatibleProviderState(webCtx, saved),
         ])
         invalidateAliyunTtsVoiceCache()
@@ -1383,11 +1386,17 @@ async function openAiCompatibleProviderState(
   }
 }
 
-async function aliyunProviderState(ctx: Context, stored: StoredProviderConfig): Promise<AliyunProviderState> {
-  const [config, keyState] = await Promise.all([
-    resolveAliyunConfigFor(ctx, process.env, stored),
-    resolveAliyunKeyState(ctx),
-  ])
+async function aliyunProviderState(
+  ctx: Context,
+  stored: StoredProviderConfig,
+  preResolved?: {
+    readonly resolvedConfig?: Awaited<ReturnType<typeof resolveAliyunConfigFor>>
+    readonly keyState?: Awaited<ReturnType<typeof resolveAliyunKeyState>>
+  },
+): Promise<AliyunProviderState> {
+  const keyState = preResolved?.keyState ?? await resolveAliyunKeyState(ctx)
+  const config = preResolved?.resolvedConfig
+    ?? await resolveAliyunConfigFor(ctx, process.env, stored, keyState.apiKey ?? null)
   const usesOmni = (stored.transportMode ?? DEFAULT_LIVE_TRANSPORT) === 'omni'
   const model = usesOmni ? config.model : ALIYUN_TTS_VOICE_MODEL
   const hasKey = config.apiKey.length > 0

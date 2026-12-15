@@ -6,8 +6,8 @@
   en: af2e4e5296596e8f
   zh: 70c0b5ac93209d00
 /deepseek-ai-dsh-web-app:
-  en: a85684740ecd278a
-  zh: 7c54099b9edccf01
+  en: 93dacf4a57b3d07f
+  zh: a7458d3b281ddeda
 /deepseek-ai-dsh-web-app/summary:
   en: 0a2a9876194543e5
   zh: ff472776a44ae260
@@ -18,11 +18,11 @@
   en: 3bd37b85139d2fa7
   zh: ba86c807eb83866e
 /deepseek-ai-dsh-web-app/use-this-package/starting-the-web-gui:
-  en: e3cac911f080d8ef
-  zh: 60749e9f5c39c1bc
+  en: 32f278dee09ad63f
+  zh: 21e4f573ed55f5c4
 /deepseek-ai-dsh-web-app/use-this-package/configuration:
-  en: b1787804544f2587
-  zh: ce09d2c248ffd999
+  en: 1715803f4eb7d4cb
+  zh: 971d31ba2e7e55a7
 /deepseek-ai-dsh-web-app/use-this-package/listening-trust-and-public-deployments:
   en: e6ddea1d2fc40501
   zh: ff08b6fa3fc24136
@@ -30,14 +30,14 @@
   en: df205a26b6d49168
   zh: e46ed7cf9e06248a
 /deepseek-ai-dsh-web-app/use-this-package/per-session-agent-setup:
-  en: d38fbf5cc1da85b8
-  zh: b630cf76c1f1d70b
+  en: 7975782777896c8e
+  zh: 481926be919091c1
 /deepseek-ai-dsh-web-app/understand-the-implementation:
-  en: 323742a00cfe67b2
-  zh: eff5245a82fc16e7
+  en: 7922b647c8106342
+  zh: 24112e8032ef33be
 /deepseek-ai-dsh-web-app/understand-the-implementation/patch-semantics:
-  en: 8a2554b3d17daa1f
-  zh: 66f18946791cabb6
+  en: 942068d90abd999d
+  zh: 1627de12f1052798
 /deepseek-ai-dsh-web-app/understand-the-implementation/advertised-application-url:
   en: 0b22e03e28d41420
   zh: fd45a97dd4336c25
@@ -45,8 +45,8 @@
   en: 973128fd346869df
   zh: 54e6792f9f82a192
 /deepseek-ai-dsh-web-app/understand-the-implementation/source-map:
-  en: 58800b6f2142c34f
-  zh: 10bf512b16db1cb8
+  en: 50b50b9b5447c5de
+  zh: 30f0d00ee5d0ee05
 /deepseek-ai-dsh-web-app/further-exploration:
   en: f81694f7424e2988
   zh: 6643f9227039e228
@@ -57,8 +57,8 @@
   en: 623bf8a0bf05599d
   zh: 398ded2e7b20c1ea
 /deepseek-ai-dsh-web-app/model-experience/web-runtime-variable/what-the-model-sees:
-  en: ebaddc153ad7a835
-  zh: 21aa60f73d14f26c
+  en: 1670c8c2f9911728
+  zh: a3354ae5a2913f30
 /deepseek-ai-dsh-web-app/model-experience/web-runtime-variable/token-effect:
   en: 449fbfa3986f98f0
   zh: a7d66333594ab2dd
@@ -69,5 +69,5 @@
   en: 635c1336e2f4e821
   zh: caabdecb02e2df14
 /deepseek-ai-dsh-web-app/known-limitations-and-deferred-work/dev-note:
-  en: 3f81b4f3beb74a0d
-  zh: 2e377ca40822d093
+  en: fcb71573775896b1
+  zh: 4bcf0008f6ad421b

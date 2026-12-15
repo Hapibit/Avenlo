@@ -384,6 +384,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
       : (state.noticeThinkActive ? 'thinking' : 'idle')
     livingRig.setBehaviorContext?.({
       workState: effectiveWorkState,
+      ...(state.coDrivePhase === undefined ? {} : { coDrivePhase: state.coDrivePhase }),
       listening: state.listeningRigActive || !dom.composer.hidden,
       speaking: shape?.callSpeaking === true || state.lastSpeechLevel > 0.02,
       resting: state.companionState?.resting,

@@ -19,17 +19,16 @@
   font-weight: 500;
   line-height: 20px;
   cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, transform 110ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.chip:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .chipIdle {
   background: transparent;
-  color: var(--dsw-alias-label-secondary);
-}
-
-.chipIdle:hover:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-hover);
-  color: var(--dsw-alias-label-primary);
+  color: var(--dsw-alias-label-primary-dimmed);
 }
 
 .chipActive {
@@ -37,12 +36,29 @@
   color: var(--dsw-alias-state-business-primary);
 }
 
-.chipActive:hover:not(:disabled) {
-  background: color-mix(
-    in srgb,
-    var(--dsw-alias-state-business-tertiary),
-    var(--dsw-alias-state-business-primary) 6%
-  );
+@media (hover: hover) and (pointer: fine) {
+  .chipIdle:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
+  }
+
+  .chipActive:hover:not(:disabled) {
+    background: color-mix(
+      in oklab,
+      var(--dsw-alias-state-business-tertiary),
+      var(--dsw-alias-state-business-primary) 6%
+    );
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chip {
+    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+
+  .chip:active:not(:disabled) {
+    transform: none;
+  }
 }
 
 .chip:focus-visible {

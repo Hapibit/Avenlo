@@ -7,9 +7,9 @@ kind: "package-bundle"
 
 English | [中文](README.zh.md)
 
-Desktop analytics follows the [product collection policy](../../client/product-analytics/README.md), including its live application setting. Web usage is excluded.
+In this workspace, `desktop-product-telemetry` and `product-analytics` are declared with `disabled: true` by default (API-key only, no outbound telemetry). When re-enabled in an overlay, desktop analytics follows the [product collection policy](../../client/product-analytics/README.md), including its live application setting; web usage is excluded.
 
-Desktop analytics schedules partial batches every 30 seconds, with a 15-second exporter timeout and a 20-second processor timeout. Shutdown allows 2 seconds to drain, then cancels pending requests and retry waits so telemetry does not keep the Host alive. Pending events may be lost on exit.
+When enabled, desktop analytics schedules partial batches every 30 seconds, with a 15-second exporter timeout, a 20-second processor timeout, and a 2-second shutdown drain before cancelling pending requests and retry waits so telemetry does not keep the Host alive (pending events may be lost on exit).
 
 ## Summary
 
@@ -40,13 +40,13 @@ dsh --profile web --no-open --port 8080
 
 After startup you see a `dsh web:` line whose root URL carries a fresh process token. Unless `--no-open` or an SSH session suppresses it, the default browser opens that URL, receives a signed cookie, and redirects to the same directory without the token. You know it worked when the page loads and you can chat with the agent. Two failures to expect: if the frontend is not built, startup stops with a build hint (`pnpm run build` in a checkout); if the browser cannot be opened, a credential-free diagnostic prints to stderr while the server keeps running — open the printed startup URL yourself.
 
-**Settings → Models** displays **DeepSeek**, using `DEEPSEEK_API_KEY`. The default is `deepseek-official` / `deepseek-flash` (DeepSeek-V4.1-Flash). The [DeepSeek plugin](../../llm/llm-deepseek/README.md#endpoint-and-wire-format) uses the Messages API.
+**Settings → Models** displays **DeepSeek**, using `DEEPSEEK_API_KEY` (default `deepseek-official` / `deepseek-flash`, DeepSeek-V4.1-Flash), and the preconfigured `llm-pi-ai` provider `aliyun-bailian` (`阿里云百炼`, `api: openai-completions`, `apiKeyEnv: DASHSCOPE_API_KEY`, `baseURL: https://dashscope.aliyuncs.com/compatible-mode/v1`, `defaultMaxTokens: 32768`, `thinkingFormat: qwen`) with `qwen-plus`, `qwen-flash`, and `qwen-vl-max`. The [DeepSeek plugin](../../llm/llm-deepseek/README.md#endpoint-and-wire-format) uses the Messages API.
 
 Saved model selections override the composition default. The settings card accepts a Messages-compatible API address and a credential reference.
 
 ### Configuration
 
-The `minimal` agent preset uses a persistent shell, the `read_image` tool, and a fixed persona, with automatic history compaction and the idle-session `/compact` command. It shares the Host token meter and owns an isolated compaction backend. [Compaction configuration and retention](../../compaction/compaction-basic/README.md#use-this-package) follow the existing backend. Image reads reuse the Host filesystem and attachment store and require an image-capable model; text read, write, and edit tools remain excluded.
+The `minimal` agent preset uses a persistent shell, the `read_image` tool, and a fixed persona, with automatic history compaction and the idle-session `/compact` command. It shares the Host token meter and owns an isolated compaction backend. Across all five shipped presets (`standard`, `ptc`, `minimal`, `cordis`, and `super-agent`), `compaction-basic` sets `preCompactRatio: 0.72` and per-model policies with `thresholdRatio: 0.2`, `progressiveMaskRatio: 0.14`, `retainTokens: 24576`, and `maxTokens: 16384` for `aliyun-bailian` (`qwen-plus`, `qwen-flash`, `headroomTokens: 32768`) and `deepseek-official` (`deepseek-flash`, `deepseek-v4-flash`, `headroomTokens: 65536`). [Compaction configuration and retention](../../compaction/compaction-basic/README.md#use-this-package) follow the existing backend. Image reads reuse the Host filesystem and attachment store and require an image-capable model; text read, write, and edit tools remain excluded in `minimal`.
 
 `--host` and `--port` configure the listener; `--tls-cert` and `--tls-key` make it serve HTTPS; `--public-url` names the advertised public HTTP(S) root the GUI is reached at behind a prefix-stripping proxy, and `--trusted-host` adds further accepted authorities. All are described under [Listening, trust, and public deployments](#public-deployments), and the `tls` field those flags set is documented with the [carrier's config](../../../docs/subsystems/web-server.md#config):
 
@@ -57,7 +57,9 @@ The `minimal` agent preset uses a persistent shell, the `read_image` tool, and a
 | `surfaceContext` | `true` | Expose `DSH_WEB_URL` to the agent's shell commands |
 | `publicUrl` | Unset | Advertised HTTP(S) application root; otherwise announce the bind-address URL |
 
-The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-web-app) lists this runtime plugin's accepted fields and their JSDoc. The shipped composition inserts the `schedule` service row and the `ui-schedule` task page row, while the clock reading and the four reminder tools belong to the `standard`, `cordis`, and `ptc` presets. The `tool-subagent` and `tool-subagent-fork` rows in those presets deny the four tools, so a delegated child's scope never lists them.
+The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-web-app) lists this runtime plugin's accepted fields and their JSDoc. The shipped composition inserts the `schedule` service row and the `ui-schedule` task page row, while the clock reading and the four reminder tools belong to the `standard`, `ptc`, `cordis`, and `super-agent` presets (delegated callers are refused by `@deepseek-ai/dsh-tool-schedule`). In those four presets, `tool-subagent` enables `costTierRouting: true` alongside `modelSelectionSettings: true`, and `tool-subagent-control`, `tool-subagent-list-agents`, `tool-subagent`, and `tool-subagent-fork` are gated by `disabled: !!js "Boolean(ctx.get('agentTeams'))"`.
+
+This workspace's Web composition also mounts 14 Avenlo host and UI plugins (`avenlo-memory`, `avenlo-graph`, `avenlo-companion`, `avenlo-voice`, `avenlo-pet`, `avenlo-observation`, `avenlo-explain`, `avenlo-practice`, plus `ui-avenlo-memory`, `ui-avenlo-pet`, `ui-avenlo-graph`, `ui-avenlo-observation`, `ui-avenlo-explain`, and `ui-avenlo-support`), gates `harness-dev-context` behind `DSH_HARNESS_DEV_CONTEXT=1`, and sets `disabled: true` by default on `desktop-product-telemetry`, `product-analytics`, `ui-settings-account`, `account-controller`, `ui-deepseek-model-label-1017`, and `ui-settings-session-log`.
 
 <a id="public-deployments"></a>
 ### Listening, trust, and public deployments
@@ -88,7 +90,7 @@ When you launch `dsh --profile web` over SSH, the URL line still prints but the 
 
 ### Per-session agent setup
 
-Each browser session selects a shipped preset (`standard` by default). Shipped presets now carry their working instructions directly in the existing persona prefix: intent, authorized execution, complete changes, evidence and effective personality/memory ownership. Preset prefixes shadow the deployment prefix; saved user overrides and live preset generations are not forcibly replaced. The Agent presets settings page changes the default and edits preset child plugins; saves persist in `$DSH_HOME/profiles/web/cordis.patch.yml`. Creator's plugin-management tool is enabled only when the Host provides an editable profile.
+Each browser session selects one of five shipped presets (`standard` by default, alongside `ptc`, `minimal`, `cordis`, and `super-agent`). The deployment `system-prompt` carries the Avenlo `personaPrefix`, and shipped presets carry their working instructions directly in the existing persona prefix: intent, authorized execution, complete changes, evidence, workspace knowledge rules, and effective personality/memory ownership (`super-agent` adds router/worker delegation and long-horizon operating discipline). Preset prefixes shadow the deployment prefix; saved user overrides and live preset generations are not forcibly replaced. The Agent presets settings page changes the default and edits preset child plugins; saves persist in `$DSH_HOME/profiles/web/cordis.patch.yml`. Creator's plugin-management tool is enabled only when the Host provides an editable profile.
 
 -----
 
@@ -98,11 +100,11 @@ Each browser session selects a shipped preset (`standard` by default). Shipped p
 <details>
 <summary>Implementation internals — click to expand</summary>
 
-The bundle is one patch layer of five files plus one runtime glue plugin: `cordis.patch.yml` carries the host rows and the preset registry, and each `presets/<id>.patch.yml` inserts one shipped preset declaration, applied in the order `dsh.bundle.patch` lists them. The storage stack and projection cache come from `dsh-base`; the web overlay's workspace and message-feedback rows consume that shared `storageDomain` service. The patch restates the surface-specific values the base deliberately omits, inserts the web-only host rows and browser roster, then moves the agent plane behind presets. The glue plugin owns dist serving, the advertised application URL, the plain-HTTP exposure warning, the bash variable, and the readiness announcements. The `office-to-pdf` row mounts one lazy [Office conversion provider](../../document/office-to-pdf/README.md) for Host consumers, including Desktop compositions using this bundle. The conversion service's Remote methods authorize preview reads, while Document Preview owns the Office viewer and Client cache.
+The bundle is one patch layer of six files plus one runtime glue plugin: `cordis.patch.yml` carries the host rows and the preset registry, and each `presets/<id>.patch.yml` (`standard`, `ptc`, `minimal`, `cordis`, `super-agent`) inserts one shipped preset declaration, applied in the order `dsh.bundle.patch` lists them. The storage stack and projection cache come from `dsh-base`; the web overlay's workspace and message-feedback rows consume that shared `storageDomain` service. The patch restates the surface-specific values the base deliberately omits (including the Avenlo `personaPrefix` and preconfigured `llm-pi-ai` `aliyun-bailian` provider), inserts the web-only host rows (including the 14 Avenlo host/UI plugins and disabled telemetry/account/1017-badge/session-log rows) and browser roster, then moves the agent plane behind presets. The glue plugin owns dist serving, the advertised application URL, the plain-HTTP exposure warning, the bash variable, and the readiness announcements. The `office-to-pdf` row mounts one lazy [Office conversion provider](../../document/office-to-pdf/README.md) for Host consumers, including Desktop compositions using this bundle. The conversion service's Remote methods authorize preview reads, while Document Preview owns the Office viewer and Client cache.
 
 ### Patch semantics
 
-A patch replaces the targeted row's whole `config`, so each web row restates every key it owns: the persona prefix template, the `DSH_TOOLS_MODE` PTC mode opt-in, and the `session-query-sqlite` values on the base rows, then `insert` adds the web host rows, transport, and browser roster. The `webserver`, `web-runtime`, and `connection` rows inject the `webStartup` provider and read their invocation values directly; Connection composes its accepted authorities from `ctx.webStartup.trustedHosts`, and the Host/Origin fence accepts the listener's bind IP independently of that list. The per-agent tool rows the base mounts process-wide are disabled here and the preset roster takes over; the reasoning for each host-plane versus preset-plane decision is inline in the patch.
+A patch replaces the targeted row's whole `config`, so each web row restates every key it owns: the Avenlo persona prefix template, the `DSH_TOOLS_MODE` PTC mode opt-in, the `session-query-sqlite` values, and the preconfigured `llm-pi-ai` `aliyun-bailian` provider on the base rows, then `insert` adds the web host rows (with `harness-dev-context` gated by `DSH_HARNESS_DEV_CONTEXT=1` and six telemetry/account/label/session-log rows disabled by default), transport, and browser roster. The `webserver`, `web-runtime`, and `connection` rows inject the `webStartup` provider and read their invocation values directly; Connection composes its accepted authorities from `ctx.webStartup.trustedHosts`, and the Host/Origin fence accepts the listener's bind IP independently of that list. The per-agent tool rows the base mounts process-wide are disabled here and the five-preset roster takes over (with `compaction-basic` `preCompactRatio: 0.72` + `progressiveMaskRatio: 0.14` policies, `tool-subagent` `costTierRouting: true`, and `agentTeams` gating on subagent rows); the reasoning for each host-plane versus preset-plane decision is inline in the patch.
 
 ### Advertised application URL
 
@@ -120,7 +122,7 @@ The URL line and browser handoff are readiness signals: supervisors RPC as soon 
 | [`src/public-url.ts`](src/public-url.ts) | Advertised-root validation and trailing-slash normalization; a leaf module for local imports, not package API |
 | [`src/startup.ts`](src/startup.ts) | The `web-startup` provider: `--host`, `--port`, `--tls-cert`, `--tls-key`, `--public-url`, `--trusted-host`, `--no-open`, `--help` |
 | [`cordis.patch.yml`](cordis.patch.yml) | The web patch: restated base values, web host rows, browser roster, preset registry |
-| [`presets/`](presets) | One `@deepseek-ai/dsh-agent-preset` declaration per shipped preset (`standard`, `ptc`, `minimal`, `cordis`), each its own patch file |
+| [`presets/`](presets) | One `@deepseek-ai/dsh-agent-preset` declaration per shipped preset (`standard`, `ptc`, `minimal`, `cordis`, `super-agent`), each its own patch file (6 patch files total with `cordis.patch.yml`) |
 | [`tests/web-app.spec.ts`](tests/web-app.spec.ts) | Dist index anchoring, advertised-URL publication and warnings, bash variable, readiness publication |
 | [`tests/startup.spec.ts`](tests/startup.spec.ts) | Command-line parsing over a real Loader tree |
 | [`tests/public-url.spec.ts`](tests/public-url.spec.ts) | Advertised-root parsing and normalization |
@@ -150,7 +152,7 @@ Read these pages when you want to go deeper into the shared core, the browser re
 
 #### What the model sees
 
-When `surfaceContext` is true, `DSH_WEB_URL` appears in the managed bash environment with its description, resolved per invocation as the advertised application URL defined under Listening, trust, and public deployments above. When it is false, the variable is not registered. The GUI orientation, the implementation checkout, and the current GUI URL come from the [`dsh-harness-dev-context`](../../context/harness-dev-context/README.md) row this bundle mounts.
+When `surfaceContext` is true, `DSH_WEB_URL` appears in the managed bash environment with its description, resolved per invocation as the advertised application URL defined under Listening, trust, and public deployments above. When it is false, the variable is not registered. The GUI orientation, the implementation checkout, and the current GUI URL come from the [`dsh-harness-dev-context`](../../context/harness-dev-context/README.md) row when enabled via `DSH_HARNESS_DEV_CONTEXT=1` (disabled by default in this workspace).
 
 #### Token effect
 
@@ -181,8 +183,6 @@ These limits tell you what to expect in unusual setups — a source checkout, SS
 <details>
 <summary>Working context for maintainers — click to expand</summary>
 
-None.
+In this workspace, `account-controller`, `ui-settings-account`, `desktop-product-telemetry`, `product-analytics`, `ui-deepseek-model-label-1017`, and `ui-settings-session-log` are declared in `cordis.patch.yml` with `disabled: true` by default; `ui-avenlo-support` replaces the DeepSeek account launcher.
 
 </details>
-
-The Web composition includes the account Remote controller and Account settings section.

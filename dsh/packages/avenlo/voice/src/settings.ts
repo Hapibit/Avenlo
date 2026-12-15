@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { chmod, lstat, mkdir, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -267,17 +267,44 @@ function objectBody(value: unknown): Record<string, unknown> | undefined {
     : undefined
 }
 
-/**
- * 读取本地持久化语音配置，保留已保存音色与工作空间设置。
- * @returns 校验清洗后的配置对象。
- */
-export async function readStoredProviderConfig(): Promise<StoredProviderConfig> {
-  let raw: unknown
-  try {
-    raw = JSON.parse(await readFile(providerConfigPath(), 'utf8'))
-  } catch {
-    return {}
+const MAX_PROVIDER_CONFIG_CACHE_ENTRIES = 32
+
+interface ProviderConfigCacheEntry {
+  readonly mtimeMs: number
+  readonly size: number
+  readonly config: StoredProviderConfig
+}
+
+const providerConfigCache = new Map<string, ProviderConfigCacheEntry>()
+
+function normalizeConfigCacheKey(filePath: string): string {
+  const resolved = resolve(filePath)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+function touchProviderConfigCache(key: string, entry: ProviderConfigCacheEntry): void {
+  providerConfigCache.delete(key)
+  providerConfigCache.set(key, entry)
+}
+
+function setProviderConfigCache(key: string, entry: ProviderConfigCacheEntry): void {
+  if (providerConfigCache.has(key)) {
+    providerConfigCache.delete(key)
   }
+  providerConfigCache.set(key, entry)
+  while (providerConfigCache.size > MAX_PROVIDER_CONFIG_CACHE_ENTRIES) {
+    const oldestKey = providerConfigCache.keys().next().value
+    if (oldestKey === undefined) break
+    providerConfigCache.delete(oldestKey)
+  }
+}
+
+/** 清空进程内语音配置读取缓存（用于测试隔离或显式失效）。 */
+export function clearProviderConfigCache(): void {
+  providerConfigCache.clear()
+}
+
+function sanitizeStoredProviderConfig(raw: unknown): StoredProviderConfig {
   const record = objectBody(raw)
   if (record === undefined) return {}
   const config: StoredProviderConfig = {}
@@ -397,6 +424,51 @@ export async function readStoredProviderConfig(): Promise<StoredProviderConfig> 
     }
   }
   return config
+}
+
+async function readStoredProviderConfigFromDisk(file: string, key: string): Promise<StoredProviderConfig> {
+  let raw: unknown
+  try {
+    raw = JSON.parse(await readFile(file, 'utf8'))
+  } catch {
+    providerConfigCache.delete(key)
+    return {}
+  }
+  const config = sanitizeStoredProviderConfig(raw)
+  try {
+    const info = await stat(file)
+    setProviderConfigCache(key, { mtimeMs: info.mtimeMs, size: info.size, config })
+  } catch {
+    providerConfigCache.delete(key)
+  }
+  return structuredClone(config)
+}
+
+/**
+ * 读取本地持久化语音配置，保留已保存音色与工作空间设置。
+ * 使用 `(mtimeMs, size)` 内存缓存消除高频语音请求重复读盘解析 JSON。
+ * @returns 校验清洗后的配置对象。
+ */
+export async function readStoredProviderConfig(): Promise<StoredProviderConfig> {
+  const file = providerConfigPath()
+  const key = normalizeConfigCacheKey(file)
+  let info: { readonly mtimeMs: number; readonly size: number }
+  try {
+    info = await stat(file)
+  } catch {
+    providerConfigCache.delete(key)
+    return {}
+  }
+  const cached = providerConfigCache.get(key)
+  if (
+    cached !== undefined
+    && cached.mtimeMs === info.mtimeMs
+    && cached.size === info.size
+  ) {
+    touchProviderConfigCache(key, cached)
+    return structuredClone(cached.config)
+  }
+  return readStoredProviderConfigFromDisk(file, key)
 }
 
 const WINDOWS_TRANSIENT_RENAME_ERRORS: ReadonlySet<string> = new Set(['EACCES', 'EBUSY', 'EPERM'])
@@ -519,15 +591,26 @@ async function withProviderConfigLock<T>(file: string, operation: () => Promise<
  */
 export async function writeProviderConfig(config: StoredProviderConfig): Promise<void> {
   const file = providerConfigPath()
+  const key = normalizeConfigCacheKey(file)
   await mkdir(dirname(file), { recursive: true, mode: 0o700 })
   const temp = `${file}.${String(process.pid)}.${randomUUID()}.tmp`
+  const serialized = `${JSON.stringify(config, null, 2)}\n`
   try {
-    await writeFile(temp, `${JSON.stringify(config, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
+    await writeFile(temp, serialized, { encoding: 'utf8', mode: 0o600 })
     await renameWithWindowsRetry(temp, file)
     await chmod(file, 0o600).catch(() => {
       // Windows has no POSIX mode bits; the atomic write still owns the value.
     })
+    try {
+      const parsed: unknown = JSON.parse(serialized)
+      const normalized = sanitizeStoredProviderConfig(parsed)
+      const info = await stat(file)
+      setProviderConfigCache(key, { mtimeMs: info.mtimeMs, size: info.size, config: normalized })
+    } catch {
+      providerConfigCache.delete(key)
+    }
   } catch (error) {
+    providerConfigCache.delete(key)
     await unlink(temp).catch(() => {
       // The temp file may never have been created; cleanup is best effort.
     })
@@ -544,9 +627,10 @@ export function mutateStoredProviderConfig(
   mutator: (current: StoredProviderConfig) => StoredProviderConfig | void | Promise<StoredProviderConfig | void>,
 ): Promise<StoredProviderConfig> {
   const file = providerConfigPath()
+  const key = normalizeConfigCacheKey(file)
   const previous = providerConfigQueues.get(file) ?? Promise.resolve()
   const run = previous.then(() => withProviderConfigLock(file, async () => {
-    const draft = structuredClone(await readStoredProviderConfig())
+    const draft = structuredClone(await readStoredProviderConfigFromDisk(file, key))
     const result = await mutator(draft)
     const next = result === undefined ? draft : result
     await writeProviderConfig(next)
@@ -744,10 +828,13 @@ export async function resolveAliyunConfigFor(
   ctx: Context,
   env: NodeJS.ProcessEnv = process.env,
   candidate?: StoredProviderConfig,
+  resolvedKeyOverride?: string | null,
 ): Promise<AliyunConfig> {
   const base = resolveAliyunConfig(env)
   const stored = candidate ?? await readStoredProviderConfig()
-  const storedKey = await readAliyunKey(ctx)
+  const storedKey = resolvedKeyOverride === undefined
+    ? await readAliyunKey(ctx)
+    : (resolvedKeyOverride === null ? undefined : resolvedKeyOverride)
   const region = resolveConfiguredAliyunRegion(stored, base.region)
   const workspaceId = stored.workspaceId ?? base.workspaceId
   const workspaceBase = workspaceId === undefined

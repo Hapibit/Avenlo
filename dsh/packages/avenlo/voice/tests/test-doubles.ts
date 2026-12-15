@@ -1,8 +1,9 @@
 import { IncomingMessage, ServerResponse } from 'node:http'
 import { Socket } from 'node:net'
 import { Context } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
-import { Session, SessionId, type SessionEvent, type UserMessage } from '@deepseek-ai/dsh-session'
+import type { Agent, TurnBoundaryProjection } from '@deepseek-ai/dsh-agent'
+import { turnBoundaryProjectionDefinition } from '@deepseek-ai/dsh-agent-loop'
+import { Session, SessionId, SessionSeq, type SessionEvent, type UserMessage } from '@deepseek-ai/dsh-session'
 import { vi } from 'vitest'
 import { LiveCallRegistry } from '../src/controller.ts'
 import type { VoiceProvider, VoiceProviderEvents, VoiceProviderSession } from '../src/provider/types.ts'
@@ -38,8 +39,24 @@ export function createFakeAliyunProvider(overrides: {
 export function createTestAgent(id = 'fixture-session', initialEvents: SessionEvent[] = []) {
   const ctx = new Context()
   const events: SessionEvent[] = [...initialEvents]
-  const session = Object.assign(Session.create(SessionId(id)), {
+  const seed = initialEvents.length > 0
+    ? initialEvents.map((event, index) => ({ ...event, seq: SessionSeq(index) }))
+    : undefined
+  const session = Object.assign(Session.create(SessionId(id), seed), {
     snapshotEvents: () => events,
+  })
+  let turnBoundary: TurnBoundaryProjection = turnBoundaryProjectionDefinition.init()
+  const applyTurnBoundary = (event: SessionEvent): void => {
+    turnBoundary = turnBoundaryProjectionDefinition.apply(turnBoundary, event)
+  }
+  for (const event of seed ?? []) applyTurnBoundary(event)
+  ctx.on('session/event', (targetSession, event) => {
+    if (targetSession === session) applyTurnBoundary(event)
+  })
+  const projectionsKey: string = 'sessionProjections'
+  ctx.provide(projectionsKey, {
+    stateOf: (targetSession: Session, key: string) =>
+      targetSession === session && key === 'turnBoundary' ? turnBoundary : undefined,
   })
   const followup = vi.fn<(message: UserMessage) => void>()
   const steer = vi.fn<(message: UserMessage) => void>()

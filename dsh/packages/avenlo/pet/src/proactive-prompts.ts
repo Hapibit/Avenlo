@@ -203,9 +203,6 @@ export const AMBIENT_CHECKIN_FALLBACK_LINES_BY_TIER: Readonly<Record<CompanionVo
   ],
 }
 
-/** Default (`playful`) daytime check-in fallback lines. */
-export const AMBIENT_CHECKIN_FALLBACK_LINES = AMBIENT_CHECKIN_FALLBACK_LINES_BY_TIER.playful
-
 /**
  * Retrieve the zero-token ambient check-in fallback lines for the requested companion voice tier.
  * @param tier - Companion voice style tier (defaults to `'playful'`).
@@ -222,7 +219,7 @@ export function getAmbientCheckinFallbackLines(
  * @param value - Raw text string.
  * @returns Single-line trimmed text string.
  */
-export function stripPromptControls(value: string): string {
+function stripPromptControls(value: string): string {
   return stripAsciiControls(value).replace(/\s+/gu, ' ').trim()
 }
 

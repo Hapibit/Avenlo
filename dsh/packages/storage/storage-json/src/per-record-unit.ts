@@ -186,16 +186,32 @@ async function readRecord(path: string, versions: readonly number[]): Promise<un
   }
 }
 
+type RecordWriteOp =
+  | { readonly kind: 'put'; readonly value: unknown }
+  | { readonly kind: 'delete' }
+
+interface PendingRecordOp {
+  readonly path: string
+  op: RecordWriteOp
+  readonly promise: Promise<void>
+  readonly resolve: () => void
+  readonly reject: (error: unknown) => void
+}
+
 /**
  * One opened `per-record`-layout unit. Stateless by design: the directory is
  * the medium, the domain layer owns the live memory, and each method here is
- * a single durable file operation. Write ordering belongs to the caller (the
- * domain layer's write chain), exactly like the `single`-layout unit.
+ * a durable file operation (with per-path microtask write coalescing). Write
+ * ordering belongs to the caller (the domain layer's write chain), exactly like
+ * the `single`-layout unit.
  */
 export class PerRecordJsonUnit implements KvUnit {
   private closed = false
   /** In-flight durable writes; close() drains them before releasing the unit. */
   private readonly inFlight = new Set<Promise<void>>()
+  private readonly ensuredDirs = new Set<string>()
+  private readonly pendingOps = new Map<string, PendingRecordOp>()
+  private readonly pathChains = new Map<string, Promise<void>>()
 
   constructor(
     private readonly descriptor: KvUnitDescriptor,
@@ -218,14 +234,14 @@ export class PerRecordJsonUnit implements KvUnit {
   async putRecord(table: string, key: string, value: unknown): Promise<void> {
     this.assertOpen()
     assertSafeKey(this.descriptor.name, key)
-    await this.tracked(this.writeDocument(join(this.tableDir(table), `${key}.json`), value))
+    await this.enqueuePathWrite(join(this.tableDir(table), `${key}.json`), { kind: 'put', value })
   }
 
   /** Durably delete one record. Idempotent: a missing key is a no-op. */
   async deleteRecord(table: string, key: string): Promise<void> {
     this.assertOpen()
     assertSafeKey(this.descriptor.name, key)
-    await this.tracked(rm(join(this.tableDir(table), `${key}.json`), { force: true }))
+    await this.enqueuePathWrite(join(this.tableDir(table), `${key}.json`), { kind: 'delete' })
   }
 
   /**
@@ -240,7 +256,13 @@ export class PerRecordJsonUnit implements KvUnit {
     assertSafeKey(this.descriptor.name, key)
     const path = join(this.tableDir(table), `${key}.json`)
     const moved = `${path}.bak.${backupStamp(new Date())}`
-    await this.tracked(rename(path, moved))
+    const pending = this.pendingOps.get(path)
+    if (pending !== undefined) await pending.promise.catch(() => {})
+    const run = (): Promise<void> => rename(path, moved)
+    const previous = this.pathChains.get(path) ?? Promise.resolve()
+    const op = previous.then(run, run)
+    this.trackPathChain(path, op)
+    await this.tracked(op)
     return moved
   }
 
@@ -250,7 +272,7 @@ export class PerRecordJsonUnit implements KvUnit {
     if (!this.descriptor.hasGlobal) {
       throw new Error(`unit '${this.descriptor.name}' does not declare a global slot`)
     }
-    await this.tracked(this.writeDocument(join(this.dir, 'global.json'), value))
+    await this.enqueuePathWrite(join(this.dir, 'global.json'), { kind: 'put', value })
   }
 
   /* jscpd:ignore-start -- the two unit classes are standalone; the drain/guard lifecycle mirrors the shared KvUnit contract */
@@ -280,12 +302,73 @@ export class PerRecordJsonUnit implements KvUnit {
     return join(this.dir, table)
   }
 
+  /** Coalesce same-path writes scheduled within one microtask turn and serialize disk updates per path. */
+  private enqueuePathWrite(path: string, op: RecordWriteOp): Promise<void> {
+    const existing = this.pendingOps.get(path)
+    if (existing !== undefined) {
+      existing.op = op
+      return existing.promise
+    }
+    const { promise, resolve, reject } = Promise.withResolvers<void>()
+    const pending: PendingRecordOp = { path, op, promise, resolve, reject }
+    this.pendingOps.set(path, pending)
+    void this.tracked(promise)
+    queueMicrotask(() => {
+      this.flushPathWrite(pending)
+    })
+    return promise
+  }
+
+  private flushPathWrite(pending: PendingRecordOp): void {
+    if (this.pendingOps.get(pending.path) === pending) {
+      this.pendingOps.delete(pending.path)
+    }
+    const execute = async (): Promise<void> => {
+      try {
+        if (pending.op.kind === 'put') {
+          await this.writeDocument(pending.path, pending.op.value)
+        } else {
+          await rm(pending.path, { force: true })
+        }
+        pending.resolve()
+      } catch (error: unknown) {
+        pending.reject(error)
+      }
+    }
+    const previous = this.pathChains.get(pending.path) ?? Promise.resolve()
+    const next = previous.then(execute, execute)
+    this.trackPathChain(pending.path, next)
+  }
+
+  private trackPathChain(path: string, promise: Promise<void>): void {
+    this.pathChains.set(path, promise)
+    void promise.catch(() => {}).finally(() => {
+      if (this.pathChains.get(path) === promise) {
+        this.pathChains.delete(path)
+      }
+    })
+  }
+
   /** Durably replace one document, creating its parent directory. */
-  private writeDocument(path: string, value: unknown): Promise<void> {
-    return (async () => {
-      await mkdir(dirname(path), { recursive: true, mode: 0o700 })
-      await writeAtomic(path, serializeRecord(this.descriptor.version, value))
-    })()
+  private async writeDocument(path: string, value: unknown): Promise<void> {
+    const dir = dirname(path)
+    if (!this.ensuredDirs.has(dir)) {
+      await mkdir(dir, { recursive: true, mode: 0o700 })
+      this.ensuredDirs.add(dir)
+    }
+    const serialized = serializeRecord(this.descriptor.version, value)
+    try {
+      await writeAtomic(path, serialized)
+    } catch (error: unknown) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        this.ensuredDirs.delete(dir)
+        await mkdir(dir, { recursive: true, mode: 0o700 })
+        this.ensuredDirs.add(dir)
+        await writeAtomic(path, serialized)
+        return
+      }
+      throw error
+    }
   }
 
   /** Track one durable write so close() drains it. */

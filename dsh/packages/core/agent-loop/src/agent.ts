@@ -27,9 +27,11 @@ import type {
   MessageId,
   PreparedLlmCall,
   ReasoningEffortId,
+  ToolSchema,
 } from '@deepseek-ai/dsh-llm'
 import {
   LlmError,
+  callConfigEquals,
   createAssistantMessage,
   createDeveloperMessage,
   errorChain,
@@ -39,7 +41,7 @@ import { assertNever, deepFreeze } from '@deepseek-ai/dsh-util-values'
 import type { Scope } from '@deepseek-ai/dsh-scope'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import type { EpochHeader, RequestContext, Session, SessionId, SessionSeq, TurnEndReason, UserMessage } from '@deepseek-ai/dsh-session'
-import { canonicalHeader, headerEquals, ToolCallRecovery } from '@deepseek-ai/dsh-session'
+import { canonicalHeader, ToolCallRecovery } from '@deepseek-ai/dsh-session'
 import { joinContextSections, renderContextSections, renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import type { PromptAssembly } from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-session-projection'
@@ -170,6 +172,14 @@ export class ReactLoopAgent implements Agent {
   private readonly systemPrompt: SystemPromptProjection
   /** Identities fully frozen by this loop; weak references do not retain replaced history. */
   private readonly frozenMessages = new WeakSet<Message>()
+  /** Cached per-tool JSON strings for the latest logged baseline header. */
+  private cachedBaselineHeader: EpochHeader | undefined
+  private cachedBaselineToolJsons: readonly string[] = []
+  private cachedToolsCheck: {
+    readonly baseline: EpochHeader
+    readonly tools: readonly ToolSchema[]
+    readonly changed: boolean
+  } | undefined
 
   constructor(
     private loopCtx: Context,
@@ -533,11 +543,51 @@ export class ReactLoopAgent implements Agent {
     return { ...decision, assembly }
   }
 
+  /** Canonical JSON strings for the latest logged header's tools, cached by frozen baseline identity. */
+  private baselineToolJsons(baseline: EpochHeader): readonly string[] {
+    if (this.cachedBaselineHeader !== baseline) {
+      this.cachedBaselineHeader = baseline
+      this.cachedBaselineToolJsons = (baseline.tools ?? []).map(tool => JSON.stringify(tool))
+    }
+    return this.cachedBaselineToolJsons
+  }
+
+  /** Whether `tools` matches `baseline.tools`, memoized per `(baseline, tools)` array identity. */
+  private toolsMatchBaseline(baseline: EpochHeader, tools: readonly ToolSchema[]): boolean {
+    if (this.cachedToolsCheck?.baseline === baseline && this.cachedToolsCheck.tools === tools) {
+      return !this.cachedToolsCheck.changed
+    }
+    const expected = this.baselineToolJsons(baseline)
+    if (tools.length !== expected.length) {
+      this.cachedToolsCheck = { baseline, tools, changed: true }
+      return false
+    }
+    let changed = false
+    for (let i = 0; i < tools.length; i += 1) {
+      if (JSON.stringify(tools[i]) !== expected[i]) {
+        changed = true
+        break
+      }
+    }
+    this.cachedToolsCheck = { baseline, tools, changed }
+    return !changed
+  }
+
   /** Whether the assembled tool schemas differ from the logged request header's. */
   private toolsChanged(tools: PromptAssembly['tools']): boolean {
     const baseline = this.session.requestHeader()
     if (baseline === undefined) return false
-    return !headerEquals(baseline, canonicalHeader({ ...baseline, tools: [...tools] }))
+    return !this.toolsMatchBaseline(baseline, tools)
+  }
+
+  /** Compare a newly constructed canonical header against the logged baseline reusing cached tool signatures. */
+  private headerMatchesBaseline(baseline: EpochHeader, header: EpochHeader, tools: readonly ToolSchema[]): boolean {
+    if (
+      !callConfigEquals(baseline.config, header.config)
+      || baseline.adapterDefaults?.reasoningEffort !== header.adapterDefaults?.reasoningEffort
+      || baseline.adapterDefaults?.maxTokens !== header.adapterDefaults?.maxTokens
+    ) return false
+    return this.toolsMatchBaseline(baseline, tools)
   }
 
   /** Open one turn before claiming its first proposed step. */
@@ -902,7 +952,7 @@ export class ReactLoopAgent implements Agent {
         ...startsSeries ? { startsSeries: true } : {},
       }).seq
       this.requestHeaderLogged = true
-    } else if (baseline === undefined || !headerEquals(baseline, header)) {
+    } else if (baseline === undefined || !this.headerMatchesBaseline(baseline, header, tools)) {
       headerSeq = this.session.append('request/header', {
         header,
         reason: 'change',

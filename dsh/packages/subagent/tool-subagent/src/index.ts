@@ -165,11 +165,10 @@ function providerWording(inheritsConversation: boolean): { description: string; 
   if (inheritsConversation) {
     return {
       description:
-        'Delegate a task to a subagent that inherits this conversation: a child agent seeded with all '
-        + 'completed turns so far (it does not see the current in-flight turn). Use this when the subtask '
-        + 'builds on this conversation\'s context — a follow-up analysis, '
-        + 'a review, a continuation — without consuming this conversation\'s context for the work itself. '
-        + 'You receive its result, not its intermediate steps.',
+        'Delegate a task to a subagent that inherits this conversation: seeded with all '
+        + 'completed turns so far (it does not see the current in-flight turn). Use for follow-up analysis, '
+        + 'review, or continuation building on prior turns without consuming this conversation\'s context. '
+        + 'It returns only its final result, not intermediate steps.',
       promptDescription:
         'The task for the subagent. It already sees this conversation\'s completed turns, but not the current in-flight turn. '
         + 'Explicitly include this turn\'s requirements and corrections, task boundaries, and expected results and evidence; '
@@ -178,10 +177,9 @@ function providerWording(inheritsConversation: boolean): { description: string; 
   }
   return {
     description:
-      'Delegate a self-contained task to a subagent (a separate agent that works in its own context) '
-      + 'to offload focused, independent work — research, a scoped '
-      + 'implementation, an analysis — so it does not consume this conversation\'s context. The subagent '
-      + 'returns its result, not its intermediate steps.',
+      'Delegate a self-contained task to a subagent (works in its own context) '
+      + 'to offload focused research, scoped implementation, or analysis without consuming this conversation\'s context. '
+      + 'It returns only its final result, not intermediate steps.',
     promptDescription:
       'The complete, self-contained task for the subagent. It does not share this conversation\'s context, '
       + 'so include the task objective, necessary facts, current constraints and corrections, task boundaries, '
@@ -267,8 +265,8 @@ export async function apply(ctx: Context, config: Config, session?: Session): Pr
       const wording = providerWording(subagentProvider.inheritsParentContext)
       const providerRouteDefaults = subagentProvider.agentRouteDefaults
       const selectionDescription = providerRouteDefaults !== undefined
-        ? ' Child LLM selection is optional. Omit `provider`, `model`, and `reasoning_effort` to use configured child defaults and this provider\'s route defaults. Supply `provider` and `model` together after using `list_subagent_models` to inspect advertised routes and efforts. Changing the effective route without naming an effort uses the selected model\'s default effort.'
-        : ' Child LLM selection is optional. Omit `provider`, `model`, and `reasoning_effort` to use configured child defaults and inherit compatible missing values from the parent Agent. Supply `provider` and `model` together after using `list_subagent_models` to inspect advertised routes and efforts. Changing the effective route without naming an effort uses the selected model\'s default effort.'
+        ? ' Child LLM selection is optional: omit `provider`, `model`, and `reasoning_effort` to use child defaults and this provider\'s route defaults, or call `list_subagent_models` first and pass `provider` + `model` together (unspecified effort uses the model default).'
+        : ' Child LLM selection is optional: omit `provider`, `model`, and `reasoning_effort` to use child defaults or inherit parent values, or call `list_subagent_models` first and pass `provider` + `model` together (unspecified effort uses the model default).'
       const choiceDescription = !modelSelectionEnabled
         ? ''
         : selectionDescription
@@ -279,20 +277,20 @@ export async function apply(ctx: Context, config: Config, session?: Session): Pr
         name: toolName,
         planAccess: 'delegation',
         description: wording.description
-          + ' This tool starts an independently managed subagent and immediately returns its id. The runtime notifies you when it finishes.'
+          + ' Starts a managed subagent and immediately returns its id; the runtime notifies you on completion.'
           + (subagentProvider.prepareContinuable !== undefined
-            ? ' The child reports results with `send_message`; use `send_message` to steer it while running or continue its conversation after it finishes.'
-            : ' The completion notice includes its final answer. This backend does not accept follow-up messages.')
+            ? ' Use `send_message` to receive results, steer it while running, or continue it after completion.'
+            : ' Completion includes its final answer; follow-up messages are not supported.')
           + choiceDescription,
         parameters: {
           cwd: {
             type: 'string',
-            description: 'Initial child working directory. Relative paths use your current directory; omitted inherits it. Later directory changes in either agent are independent.',
+            description: 'Initial working directory (relative paths resolve from yours; omitted inherits it). Independent thereafter.',
           },
           description: {
             type: 'string',
             required: true,
-            description: 'A short (3-5 word) description of the delegated task, for display.',
+            description: 'Short (3-5 word) display label for the delegated task.',
           },
           prompt: {
             type: 'string',
@@ -311,9 +309,8 @@ export async function apply(ctx: Context, config: Config, session?: Session): Pr
               type: 'string' as const,
               enum: [...SUBAGENT_COST_TIERS],
               description:
-                'Optional task cost tier for the child agent. Use "light" for read-only search, extraction, or inventory; '
-                + '"standard" for scoped implementation; "heavy" for complex debugging or blind review. '
-                + 'Omit to inherit the default route.',
+                'Optional cost tier: "light" for read-only search/extraction, "standard" for scoped implementation, '
+                + '"heavy" for complex debugging/blind review. Omit for default route.',
             },
           } : {},
           ...modelSelectionEnabled ? {
@@ -362,8 +359,8 @@ export async function apply(ctx: Context, config: Config, session?: Session): Pr
           const modelRequest = args as DelegationModelRequest
           const parentOptions = parentAgentOptionsForDelegation(parent)
           let requestedChildAgentOptions: AgentOptions | undefined
-          let synthesizedTierEffort = false
-          let tierBaselineEffort: AgentOptions['reasoningEffort']
+          let tierBaseline: AgentOptions | undefined
+          let tierCanClampEffort = false
           if (tier === undefined) {
             const hasExplicitOrConfiguredRoute = hasDelegationModelRequest(modelRequest)
               || hasConfiguredLlmSelection(config.agentOptions)
@@ -378,19 +375,22 @@ export async function apply(ctx: Context, config: Config, session?: Session): Pr
             )
           } else {
             const baseline = tierBaselineAgentOptions(parentOptions, providerRouteDefaults, config.agentOptions)
+            tierBaseline = baseline
             const tierResolved = resolveTierAgentOptions(baseline, tier, config.tierRoutes)
-            tierBaselineEffort = baseline.reasoningEffort
             requestedChildAgentOptions = requestedAgentOptions(
               parentOptions,
               tierResolved,
               modelRequest,
               modelSelectionEnabled,
             )
-            synthesizedTierEffort = modelRequest.reasoning_effort === undefined
+            const explicitCallerRouteChangeWithoutEffort = modelRequest.provider !== undefined
+              && modelRequest.reasoning_effort === undefined
+            tierCanClampEffort = (tier === 'light' || tier === 'standard')
+              && modelRequest.reasoning_effort === undefined
+              && !explicitCallerRouteChangeWithoutEffort
               && config.tierRoutes?.[tier]?.reasoningEffort === undefined
-              && requestedChildAgentOptions?.reasoningEffort !== undefined
-              && requestedChildAgentOptions.reasoningEffort === tierResolved.reasoningEffort
-              && tierResolved.reasoningEffort !== baseline.reasoningEffort
+              && (config.agentOptions?.reasoningEffort === undefined
+                || tierResolved.reasoningEffort !== config.agentOptions.reasoningEffort)
           }
           assertAllowedModelSelection(
             modelSelectionPolicy,
@@ -407,32 +407,78 @@ export async function apply(ctx: Context, config: Config, session?: Session): Pr
             if (llm === undefined) {
               throw new Error('cannot resolve the selected child LLM route because the `llm` service is unavailable')
             }
+            const effectiveProvider = requestedChildAgentOptions?.provider ?? parentOptions.provider
+            const effectiveModel = requestedChildAgentOptions?.model ?? parentOptions.model
+            let resolvedSupportedEfforts: readonly { readonly id: ReasoningEffortId }[] | undefined
+            if (
+              tier !== undefined
+              && tierBaseline !== undefined
+              && tierCanClampEffort
+              && effectiveProvider !== undefined
+              && effectiveModel !== undefined
+            ) {
+              const modelInfo = await llm.resolveModelInfo(effectiveProvider, effectiveModel, exec.signal)
+              resolvedSupportedEfforts = modelInfo.reasoning?.efforts ?? []
+              const clampedTierResolved = resolveTierAgentOptions(
+                tierBaseline,
+                tier,
+                config.tierRoutes,
+                resolvedSupportedEfforts,
+              )
+              requestedChildAgentOptions = requestedAgentOptions(
+                parentOptions,
+                clampedTierResolved,
+                modelRequest,
+                modelSelectionEnabled,
+              )
+            }
+            const inheritParentEffort = providerRouteDefaults === undefined
+              && !(tierCanClampEffort && requestedChildAgentOptions?.reasoningEffort === undefined)
             try {
               await preflightChildLlmRoute(
                 llm,
                 parentOptions,
                 requestedChildAgentOptions,
                 exec.signal,
-                providerRouteDefaults === undefined,
+                inheritParentEffort,
               )
             } catch (error: unknown) {
               if (
-                synthesizedTierEffort
-                && requestedChildAgentOptions !== undefined
+                tier !== undefined
+                && tierBaseline !== undefined
+                && tierCanClampEffort
+                && effectiveProvider !== undefined
+                && effectiveModel !== undefined
                 && error instanceof LlmError
                 && error.code === 'UNSUPPORTED_REASONING_EFFORT'
               ) {
-                const { reasoningEffort: _unsupported, ...withoutSynthesized } = requestedChildAgentOptions
-                requestedChildAgentOptions = {
-                  ...withoutSynthesized,
-                  ...tierBaselineEffort !== undefined ? { reasoningEffort: tierBaselineEffort } : {},
-                }
+                const rejectedEffort = requestedChildAgentOptions?.reasoningEffort
+                const baseEfforts = resolvedSupportedEfforts
+                  ?? (await llm.resolveModelInfo(effectiveProvider, effectiveModel, exec.signal)).reasoning?.efforts
+                  ?? []
+                const filteredEfforts = rejectedEffort === undefined
+                  ? baseEfforts
+                  : baseEfforts.filter(effort => effort.id !== rejectedEffort)
+                const clampedTierResolved = resolveTierAgentOptions(
+                  tierBaseline,
+                  tier,
+                  config.tierRoutes,
+                  filteredEfforts,
+                )
+                requestedChildAgentOptions = requestedAgentOptions(
+                  parentOptions,
+                  clampedTierResolved,
+                  modelRequest,
+                  modelSelectionEnabled,
+                )
+                const retryInheritParentEffort = providerRouteDefaults === undefined
+                  && requestedChildAgentOptions?.reasoningEffort !== undefined
                 await preflightChildLlmRoute(
                   llm,
                   parentOptions,
                   requestedChildAgentOptions,
                   exec.signal,
-                  providerRouteDefaults === undefined,
+                  retryInheritParentEffort,
                 )
               } else {
                 throw error
@@ -444,7 +490,10 @@ export async function apply(ctx: Context, config: Config, session?: Session): Pr
           }
           exec.signal.throwIfAborted()
           const maxDepth = runtimeCtx.subagents.resolveMaxDepth(config.maxDepth)
-          const maxSteps = config.maxSteps ?? defaultMaxStepsForTier(tier)
+          const tierSteps = defaultMaxStepsForTier(tier)
+          const maxSteps = config.maxSteps !== undefined && tierSteps !== undefined
+            ? Math.min(config.maxSteps, tierSteps)
+            : (config.maxSteps ?? tierSteps)
           const maxIdenticalToolRepeats = config.maxIdenticalToolRepeats
           const request = {
             ...args.cwd === undefined ? {} : { cwd: args.cwd },

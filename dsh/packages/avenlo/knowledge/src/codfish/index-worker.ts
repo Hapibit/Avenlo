@@ -3,12 +3,16 @@
 import { type MessagePort, parentPort, workerData } from 'node:worker_threads'
 import {
   closeRagliteDatabases,
+  executeRagliteCheckRevision,
   executeRagliteNeighbors,
+  executeRagliteReadChunks,
+  executeRagliteReadSlice,
   executeRagliteRemove,
   executeRagliteReplace,
   executeRagliteSearch,
 } from '../raglite/sqlite-index.ts'
 import {
+  closeCodfishDatabases,
   CodfishIndexIdentityError,
   pathsMissingEmbeddings,
   PUBLICATION_WORKER_PURPOSE,
@@ -38,6 +42,9 @@ function isTaskEnvelope(value: unknown): value is TaskEnvelope {
     || value.kind === 'raglite-search'
     || value.kind === 'raglite-neighbors'
     || value.kind === 'raglite-remove'
+    || value.kind === 'raglite-check-revision'
+    || value.kind === 'raglite-read-chunks'
+    || value.kind === 'raglite-read-slice'
 }
 
 function isCloseMessage(value: unknown): value is { readonly type: 'close' } {
@@ -129,6 +136,15 @@ async function handleTask(port: MessagePort, task: TaskEnvelope): Promise<void> 
       case 'raglite-remove':
         value = executeRagliteRemove(task.request)
         break
+      case 'raglite-check-revision':
+        value = executeRagliteCheckRevision(task.request)
+        break
+      case 'raglite-read-chunks':
+        value = executeRagliteReadChunks(task.request)
+        break
+      case 'raglite-read-slice':
+        value = executeRagliteReadSlice(task.request)
+        break
     }
     port.postMessage({ type: 'result', id: task.id, ok: true, value } satisfies SqliteWorkerReplyMessage)
   } catch (error) {
@@ -161,10 +177,12 @@ let chain: Promise<void> = Promise.resolve()
 port.on('message', (message: unknown) => {
   if (isCloseMessage(message)) {
     chain = chain.then(() => {
+      closeCodfishDatabases()
       closeRagliteDatabases()
       port.close()
       process.exit(0)
     }).catch(() => {
+      closeCodfishDatabases()
       closeRagliteDatabases()
       port.close()
       process.exit(1)

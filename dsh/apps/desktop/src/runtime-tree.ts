@@ -36,11 +36,35 @@ export interface DesktopRuntimeDescriptor {
   readonly files: readonly DesktopRuntimeFile[]
 }
 
+/** Unvalidated release metadata preserved as read from disk before compatibility verification. */
+export interface UnverifiedDesktopRelease extends Readonly<Record<string, unknown>> {
+  readonly version: string
+  readonly nodeVersion: string
+  readonly pnpmVersion: string
+}
+
+/** Unvalidated runtime descriptor read from disk before compatibility and integrity checks. */
+export interface UnverifiedDesktopRuntimeDescriptor {
+  readonly schemaVersion: unknown
+  readonly release: UnverifiedDesktopRelease
+  readonly platform: string
+  readonly arch: string
+  readonly sharedPackages: readonly DesktopSharedPackage[]
+  readonly files: readonly DesktopRuntimeFile[]
+}
+
 const PACKAGE_NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/[a-z0-9][a-z0-9._~-]*|[a-z0-9][a-z0-9._~-]*)$/u
 const readRuntimeFile = promisify(readFile)
 
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isUnverifiedRelease(value: unknown): value is UnverifiedDesktopRelease {
+  return record(value)
+    && typeof value.version === 'string'
+    && typeof value.nodeVersion === 'string'
+    && typeof value.pnpmVersion === 'string'
 }
 
 /**
@@ -122,9 +146,10 @@ async function inventoryRuntimeForVerification(root: string): Promise<DesktopRun
  * @returns Descriptor written beside the production packages.
  */
 export function writeDesktopRuntime(
-  root: string, release: DesktopRelease, sharedNames: readonly string[],
+  root: string, release: DesktopRelease | UnverifiedDesktopRelease, sharedNames: readonly string[],
   target: { platform: NodeJS.Platform; arch: string } = process,
 ): DesktopRuntimeDescriptor {
+  const verifiedRelease = parseDesktopRelease(release)
   const sharedPackages = [...new Set(sharedNames)].sort().map((name) => {
     if (!PACKAGE_NAME.test(name)) throw new Error(`desktop runtime: invalid shared package ${name}`)
     const path = `node_modules/${name}`
@@ -135,7 +160,7 @@ export function writeDesktopRuntime(
     return { name, version: manifest.version, path }
   })
   const descriptor: DesktopRuntimeDescriptor = {
-    schemaVersion: 1, release, platform: target.platform, arch: target.arch,
+    schemaVersion: 1, release: verifiedRelease, platform: target.platform, arch: target.arch,
     sharedPackages, files: inventoryDesktopRuntime(root),
   }
   writeFileSync(join(root, DESKTOP_RUNTIME_FILE), `${JSON.stringify(descriptor, undefined, 2)}\n`)
@@ -147,17 +172,16 @@ export function writeDesktopRuntime(
  * @param root - Current application's runtime resources.
  * @returns Runtime metadata whose release compatibility is verified during packaging.
  */
-export function readDesktopRuntime(root: string): DesktopRuntimeDescriptor {
+export function readDesktopRuntime(root: string): UnverifiedDesktopRuntimeDescriptor {
   const value: unknown = JSON.parse(readFileSync(join(root, DESKTOP_RUNTIME_FILE), 'utf8'))
   if (!record(value) || typeof value.platform !== 'string' || typeof value.arch !== 'string'
     || !Array.isArray(value.sharedPackages) || !Array.isArray(value.files)) {
     throw new Error('desktop runtime: invalid descriptor')
   }
-  if (!record(value.release) || typeof value.release.version !== 'string'
-    || typeof value.release.nodeVersion !== 'string' || typeof value.release.pnpmVersion !== 'string') {
+  if (!isUnverifiedRelease(value.release)) {
     throw new Error('desktop runtime: invalid release fields')
   }
-  const release = value.release as unknown as DesktopRelease
+  const release = value.release
   const sharedPackages = value.sharedPackages.map((entry: unknown): DesktopSharedPackage => {
     if (!record(entry) || typeof entry.name !== 'string' || !PACKAGE_NAME.test(entry.name)
       || typeof entry.version !== 'string' || valid(entry.version) === null || entry.path !== `node_modules/${entry.name}`) {
@@ -174,7 +198,7 @@ export function readDesktopRuntime(root: string): DesktopRuntimeDescriptor {
       throw new Error(`desktop runtime: missing or mismatched ${name}`)
     }
   }
-  return { schemaVersion: value.schemaVersion as 1, release, platform: value.platform as NodeJS.Platform,
+  return { schemaVersion: value.schemaVersion, release, platform: value.platform,
     arch: value.arch, sharedPackages, files }
 }
 
@@ -190,8 +214,6 @@ export async function verifyDesktopRuntime(
   root: string, expectedVersion: string, target: { platform: NodeJS.Platform; arch: string } = process,
 ): Promise<DesktopRuntimeDescriptor> {
   const descriptor = readDesktopRuntime(root)
-  // readDesktopRuntime preserves the disk schema value without validating release compatibility.
-  // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
   if (descriptor.schemaVersion !== 1 || descriptor.platform !== target.platform || descriptor.arch !== target.arch) {
     throw new Error('desktop runtime: invalid descriptor or incompatible platform/architecture')
   }
@@ -210,5 +232,12 @@ export async function verifyDesktopRuntime(
   if (JSON.stringify(comparable(descriptor.files)) !== JSON.stringify(comparable(actual))) {
     throw new Error('desktop runtime: integrity verification failed')
   }
-  return descriptor
+  return {
+    schemaVersion: 1,
+    release,
+    platform: target.platform,
+    arch: descriptor.arch,
+    sharedPackages: descriptor.sharedPackages,
+    files: descriptor.files,
+  }
 }

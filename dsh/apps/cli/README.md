@@ -51,7 +51,7 @@ The [CLI behavior reference](reference/README.md) owns exact layer precedence, f
 
 ## Optional overlays
 
-`config/examples/` ships opt-in overlays for GitHub review webhooks, memory MCP servers, and runtime Cordis tools. They are never part of a default profile; the [user guides](../../docs/user/guide/index.md) and [developer practice guides](../../docs/user/develop/practice/index.md) own setup and safety instructions.
+`config/examples/` currently ships opt-in memory MCP server overlays under `config/examples/mcp-memory/` (`engram.cordis.yml`, `mcp-reference-memory.cordis.yml`, `memorix.cordis.yml`). They are never part of a default profile; the [MCP memory guide](../../docs/user/guide/mcp-memory.md) and [user guides](../../docs/user/guide/index.md) own setup and safety instructions.
 
 ## Development
 

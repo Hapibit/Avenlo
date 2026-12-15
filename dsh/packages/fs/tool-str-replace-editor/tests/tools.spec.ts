@@ -605,6 +605,53 @@ describe('tool-str-replace-editor', () => {
     expect(ownerless.error).toMatchObject({ info: { code: 'FS_SANDBOX_DENIED' } })
   })
 
+  it('preserves the session file policy via resolveFilePolicy while restrictProcesses clamps raw processes', async () => {
+    const { ctx, root, owner } = await setup({}, { sandboxMode: 'workspace-write' })
+    const file = join(root, 'allowed.txt')
+    const seenPolicies: (Parameters<typeof ctx.fs.writeText>[4])[] = []
+    const writeText = ctx.fs.writeText.bind(ctx.fs)
+    ctx.fs.writeText = (target, content, expected, signal, policy) => {
+      seenPolicies.push(policy)
+      return writeText(target, content, expected, signal, policy)
+    }
+
+    const release = ctx.sandboxPolicy.restrictProcesses(candidate => candidate.id === owner.session.id)
+    try {
+      expect(ctx.sandboxPolicy.resolve({ session: owner.session }).mode).toBe('read-only')
+
+      const created = await call(ctx, owner, {
+        command: 'create',
+        path: file,
+        file_text: 'one\ntwo\n',
+      })
+      expect(created.isError).toBe(false)
+
+      const replaced = await call(ctx, owner, {
+        command: 'str_replace',
+        path: file,
+        old_str: 'two',
+        new_str: 'TWO',
+      })
+      expect(replaced.isError).toBe(false)
+
+      const inserted = await call(ctx, owner, {
+        command: 'insert',
+        path: file,
+        insert_line: 1,
+        new_str: 'middle',
+      })
+      expect(inserted.isError).toBe(false)
+      expect(await readFile(file, 'utf8')).toBe('one\nmiddle\nTWO\n')
+      expect(seenPolicies).toEqual([
+        { mode: 'workspace-write', workspaceRoot: root, sessionId: owner.session.id },
+        { mode: 'workspace-write', workspaceRoot: root, sessionId: owner.session.id },
+        { mode: 'workspace-write', workspaceRoot: root, sessionId: owner.session.id },
+      ])
+    } finally {
+      release()
+    }
+  })
+
   it('preserves tabs outside the edited region', async () => {
     const { ctx, root, owner } = await setup()
     const path = join(root, 'Makefile')

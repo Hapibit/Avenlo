@@ -9,8 +9,11 @@ import type { PetChatAffectMood, PetCompanionState, PetMacroPosture, PetRigPoseF
 
 export type PetBrainWorkState = 'idle' | 'thinking' | 'working' | 'result' | 'waiting' | 'success' | 'error'
 
+export type PetCoDrivePhase = 'background' | 'spotlight' | 'paused' | 'escalate_prompt'
+
 export interface PetBehaviorContext {
   readonly workState?: PetBrainWorkState | undefined
+  readonly coDrivePhase?: PetCoDrivePhase | undefined
   readonly listening?: boolean | undefined
   readonly speaking?: boolean | undefined
   readonly resting?: PetCompanionState['resting'] | undefined
@@ -105,7 +108,10 @@ function deriveMacroPosture(ctx: PetBehaviorContext): PetMacroPosture {
   if (ctx.sulking === true || (ctx.anger ?? 0) >= 0.55 || ctx.chatAffect === 'angry') return 'sulking'
   if (ctx.speaking === true) return 'speaking'
   if (ctx.listening === true) return 'listening'
+  if (ctx.coDrivePhase === 'escalate_prompt') return 'empathizing'
+  if (ctx.coDrivePhase === 'spotlight' || ctx.coDrivePhase === 'background') return 'thinking'
   if (ctx.workState === 'thinking' || ctx.workState === 'working') return 'thinking'
+  if (ctx.coDrivePhase === 'paused') return 'empathizing'
   if (ctx.chatAffect === 'happy' || ctx.reaction === 'aha' || ctx.workState === 'success') return 'celebrating'
   if (ctx.chatAffect === 'shy' || ctx.reaction === 'confused' || ctx.workState === 'waiting') return 'empathizing'
   return 'idle'
@@ -320,7 +326,7 @@ export function createPetBehaviorBrain(options?: PetBehaviorBrainOptions): PetBe
     }
 
     const avertAlpha = dampAlpha(dtMs, AVERT_TAU_MS)
-    const targetAvert = posture === 'thinking' ? 1 : 0
+    const targetAvert = posture === 'thinking' && context.coDrivePhase !== 'spotlight' ? 1 : 0
     avertBlend += (targetAvert - avertBlend) * avertAlpha
 
     const desiredEyeX = clamp(cursorTargetX + microX + avertBlend * 0.22, -1, 1)

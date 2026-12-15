@@ -162,23 +162,23 @@ describe('applyBundledOcrMode', () => {
 describe('verifyPackagedBundledOcr', () => {
   it('requires runtime/ocr/{runtime,models} for win-x64 bundled packages', () => {
     const resourcesRuntime = createTempDir('desktop-smoke-bundled-')
-    expect(() => verifyPackagedBundledOcr(resourcesRuntime, 'win-x64', 'bundled'))
+    expect(() => { verifyPackagedBundledOcr(resourcesRuntime, 'win-x64', 'bundled') })
       .toThrow(/missing OCR directory/u)
 
     mkdirSync(join(resourcesRuntime, 'ocr', 'runtime'), { recursive: true })
-    expect(() => verifyPackagedBundledOcr(resourcesRuntime, 'win-x64', 'bundled'))
+    expect(() => { verifyPackagedBundledOcr(resourcesRuntime, 'win-x64', 'bundled') })
       .toThrow(/missing OCR directory.*models/u)
 
     mkdirSync(join(resourcesRuntime, 'ocr', 'models'), { recursive: true })
-    expect(() => verifyPackagedBundledOcr(resourcesRuntime, 'win-x64', 'bundled')).not.toThrow()
+    expect(() => { verifyPackagedBundledOcr(resourcesRuntime, 'win-x64', 'bundled') }).not.toThrow()
   })
 
   it('accepts absent runtime/ocr and rejects leaked runtime/ocr for win-x64 lite packages', () => {
     const resourcesRuntime = createTempDir('desktop-smoke-lite-')
-    expect(() => verifyPackagedBundledOcr(resourcesRuntime, 'win-x64', 'lite')).not.toThrow()
+    expect(() => { verifyPackagedBundledOcr(resourcesRuntime, 'win-x64', 'lite') }).not.toThrow()
 
     mkdirSync(join(resourcesRuntime, 'ocr', 'runtime'), { recursive: true })
-    expect(() => verifyPackagedBundledOcr(resourcesRuntime, 'win-x64', 'lite'))
+    expect(() => { verifyPackagedBundledOcr(resourcesRuntime, 'win-x64', 'lite') })
       .toThrow(/lite win-x64 package must not contain bundled OCR directory/u)
   })
 
@@ -186,8 +186,8 @@ describe('verifyPackagedBundledOcr', () => {
     'does not require bundled OCR on %s',
     (target) => {
       const resourcesRuntime = createTempDir(`desktop-smoke-${target}-`)
-      expect(() => verifyPackagedBundledOcr(resourcesRuntime, target, 'bundled')).not.toThrow()
-      expect(() => verifyPackagedBundledOcr(resourcesRuntime, target, 'lite')).not.toThrow()
+      expect(() => { verifyPackagedBundledOcr(resourcesRuntime, target, 'bundled') }).not.toThrow()
+      expect(() => { verifyPackagedBundledOcr(resourcesRuntime, target, 'lite') }).not.toThrow()
     },
   )
 })

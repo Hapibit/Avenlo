@@ -5,7 +5,7 @@
  * Only shareable identity (`name`, `description`) and `CompanionStyle` are ever serialized;
  * private memories, mood history, vitals, diaries, growth traits, and session IDs are excluded.
  */
-import type { CompanionStyle, PersonaRecord } from '@deepseek-ai/dsh-avenlo-companion/types'
+import type { CompanionStyle, PersonaRecord, UserAddressEntry, UserAddressScene } from '@deepseek-ai/dsh-avenlo-companion/types'
 
 /** Current version tag for portable companion persona cards. */
 export const COMPANION_CARD_SCHEMA_VERSION = 1 as const
@@ -34,12 +34,29 @@ export const COMPANION_CARD_MAX_SWEAR_WORD_LENGTH = 64
 /** Portable companion persona card filename extension. */
 export const COMPANION_CARD_FILE_EXTENSION = '.avenlo-companion.json'
 
-const VALID_STYLE_LENGTHS = new Set<CompanionStyle['length']>(['short', 'normal', 'long'])
-const VALID_SWEAR_LEVELS = new Set<CompanionStyle['swearLevel']>(['off', 'light', 'mid', 'custom'])
+/** Maximum count of `style.userAddresses` entries, matching Host persistence invariants. */
+export const COMPANION_CARD_MAX_USER_ADDRESSES = 8
+
+/** Maximum UTF-8 byte length of one `style.userAddresses` name, matching Host persistence invariants. */
+export const COMPANION_CARD_MAX_USER_ADDRESS_BYTES = 32
+
+/** Ordered user address scene options, matching Host persistence invariants. */
+export const USER_ADDRESS_SCENES: readonly UserAddressScene[] = ['default', 'casual', 'focus', 'late_night', 'hype']
+
+/** Allowed companion expression length modes, matching Host schema invariants. */
+export const COMPANION_STYLE_LENGTHS: readonly CompanionStyle['length'][] = ['short', 'normal', 'long']
+
+/** Allowed companion swear policy levels, matching Host schema invariants. */
+export const COMPANION_STYLE_SWEAR_LEVELS: readonly CompanionStyle['swearLevel'][] = ['off', 'light', 'mid', 'custom']
+
+const VALID_STYLE_LENGTHS = new Set<string>(COMPANION_STYLE_LENGTHS)
+const VALID_SWEAR_LEVELS = new Set<string>(COMPANION_STYLE_SWEAR_LEVELS)
+const VALID_USER_ADDRESS_SCENES = new Set<string>(USER_ADDRESS_SCENES)
 const WINDOWS_RESERVED_BASENAMES = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/iu
 const MAX_FILENAME_STEM_CHARS = 64
 const MAX_EXPORTED_AT_LENGTH = 64
 const DEFAULT_FILENAME_STEM = 'companion'
+const UTF8_ENCODER = new TextEncoder()
 
 /** Shareable identity fields carried by a version 1 companion persona card. */
 export interface CompanionPersonaCardIdentity {
@@ -75,16 +92,79 @@ export type CompanionPersonaCardParseResult =
   | { readonly ok: true; readonly card: CompanionPersonaCardV1 }
   | { readonly ok: false; readonly reason: CompanionPersonaCardParseErrorReason }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
+/**
+ * Check whether an unknown value is a non-null plain object record (excluding arrays).
+ * @param value - Unknown value to inspect.
+ * @returns `true` when `value` is a non-array object record.
+ */
+export function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * Check whether an unknown value is a supported {@link CompanionStyle} length mode.
+ * @param value - Unknown length field value.
+ * @returns `true` when `value` belongs to {@link COMPANION_STYLE_LENGTHS}.
+ */
+export function isCompanionStyleLength(value: unknown): value is CompanionStyle['length'] {
+  return typeof value === 'string' && VALID_STYLE_LENGTHS.has(value)
+}
+
+/**
+ * Check whether an unknown value is a supported {@link CompanionStyle} swear level.
+ * @param value - Unknown swear level field value.
+ * @returns `true` when `value` belongs to {@link COMPANION_STYLE_SWEAR_LEVELS}.
+ */
+export function isCompanionSwearLevel(value: unknown): value is CompanionStyle['swearLevel'] {
+  return typeof value === 'string' && VALID_SWEAR_LEVELS.has(value)
+}
+
+/**
+ * Check whether an unknown value is a supported {@link UserAddressScene}.
+ * @param value - Unknown scene tag value.
+ * @returns `true` when `value` belongs to {@link USER_ADDRESS_SCENES}.
+ */
+export function isUserAddressScene(value: unknown): value is UserAddressScene {
+  return typeof value === 'string' && VALID_USER_ADDRESS_SCENES.has(value)
 }
 
 function clampInteger(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, Math.round(value)))
 }
 
-function deriveSassFromPlayfulness(playfulness: number): 0 | 1 | 2 {
+/**
+ * Derive legacy-compatible sass band (`0 | 1 | 2`) from 0..100 playfulness.
+ * @param playfulness - Playfulness integer in 0..100.
+ * @returns Legacy sass band 0, 1, or 2.
+ */
+export function sassFromPlayfulness(playfulness: number): 0 | 1 | 2 {
   return playfulness < 33 ? 0 : playfulness < 67 ? 1 : 2
+}
+
+/**
+ * Validate the structural shape of a cached or draft {@link CompanionStyle} payload.
+ * Allows omitted `playfulness` / `proactivity` fields for compatibility with legacy session drafts.
+ * @param value - Unknown value parsed from session storage or draft state.
+ * @returns `true` when `value` satisfies the structural `CompanionStyle` contract.
+ */
+export function isCompanionStyle(value: unknown): value is CompanionStyle {
+  if (!isPlainRecord(value)) return false
+  const words = value.swearWords
+  const addresses = value.userAddresses
+  const validAddresses = addresses === undefined || (
+    Array.isArray(addresses) && addresses.every((entry: unknown) =>
+      isPlainRecord(entry)
+      && typeof entry.name === 'string'
+      && (entry.scene === undefined || isUserAddressScene(entry.scene)))
+  )
+  return isCompanionStyleLength(value.length)
+    && typeof value.sass === 'number' && typeof value.cute === 'number' && typeof value.action === 'number'
+    && (value.playfulness === undefined || typeof value.playfulness === 'number')
+    && (value.proactivity === undefined || typeof value.proactivity === 'number')
+    && isCompanionSwearLevel(value.swearLevel)
+    && Array.isArray(words) && words.every((word: unknown) => typeof word === 'string')
+    && validAddresses
+    && typeof value.filler === 'boolean' && typeof value.selfMock === 'boolean' && typeof value.custom === 'string'
 }
 
 function playfulnessFromLegacySass(sass: number): number {
@@ -113,8 +193,8 @@ function normalizeStyleForExport(style: CompanionStyle): CompanionStyle {
     : 50
   const cute = typeof style.cute === 'number' && Number.isFinite(style.cute) ? clampInteger(style.cute, 0, 2) : 0
   const action = typeof style.action === 'number' && Number.isFinite(style.action) ? clampInteger(style.action, 0, 2) : 0
-  const length: CompanionStyle['length'] = VALID_STYLE_LENGTHS.has(style.length) ? style.length : 'normal'
-  const swearLevel: CompanionStyle['swearLevel'] = VALID_SWEAR_LEVELS.has(style.swearLevel) ? style.swearLevel : 'off'
+  const length: CompanionStyle['length'] = isCompanionStyleLength(style.length) ? style.length : 'normal'
+  const swearLevel: CompanionStyle['swearLevel'] = isCompanionSwearLevel(style.swearLevel) ? style.swearLevel : 'off'
   const swearWords = Array.isArray(style.swearWords)
     ? style.swearWords
       .filter((word): word is string => typeof word === 'string')
@@ -123,9 +203,11 @@ function normalizeStyleForExport(style: CompanionStyle): CompanionStyle {
       .slice(0, COMPANION_CARD_MAX_SWEAR_WORDS)
     : []
 
+  const userAddresses = normalizeUserAddressesForExport(style.userAddresses)
+
   return {
     length,
-    sass: deriveSassFromPlayfulness(playfulness),
+    sass: sassFromPlayfulness(playfulness),
     playfulness,
     proactivity,
     cute,
@@ -135,11 +217,36 @@ function normalizeStyleForExport(style: CompanionStyle): CompanionStyle {
     filler: style.filler,
     selfMock: style.selfMock,
     custom: typeof style.custom === 'string' ? style.custom : '',
+    ...(userAddresses === undefined ? {} : { userAddresses }),
   }
 }
 
-function utf8ByteLength(value: string): number {
-  return new TextEncoder().encode(value).byteLength
+function normalizeUserAddressesForExport(entries: readonly UserAddressEntry[] | undefined): UserAddressEntry[] | undefined {
+  if (entries === undefined || entries.length === 0) return undefined
+  const seen = new Set<string>()
+  const out: UserAddressEntry[] = []
+  for (const item of entries) {
+    if (out.length >= COMPANION_CARD_MAX_USER_ADDRESSES) break
+    const name = stripControlChars(item.name).replace(/\s+/gu, ' ').trim()
+    if (name.length === 0 || utf8ByteLength(name) > COMPANION_CARD_MAX_USER_ADDRESS_BYTES) continue
+    const key = name.toLocaleLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    const scene = item.scene !== undefined && item.scene !== 'default' && isUserAddressScene(item.scene)
+      ? item.scene
+      : undefined
+    out.push(scene === undefined ? { name } : { name, scene })
+  }
+  return out.length > 0 ? out : undefined
+}
+
+/**
+ * Measure the UTF-8 byte length of a string using the shared encoder.
+ * @param value - Text string to measure.
+ * @returns Exact UTF-8 encoded byte length.
+ */
+export function utf8ByteLength(value: string): number {
+  return UTF8_ENCODER.encode(value).byteLength
 }
 
 function containsNul(value: string): boolean {
@@ -256,12 +363,12 @@ export function parseCompanionPersonaCard(rawText: string): CompanionPersonaCard
   const rawStyle = parsed.style
 
   const length = rawStyle.length
-  if (length !== 'short' && length !== 'normal' && length !== 'long') {
+  if (!isCompanionStyleLength(length)) {
     return { ok: false, reason: 'invalid-style' }
   }
 
   const swearLevel = rawStyle.swearLevel
-  if (swearLevel !== 'off' && swearLevel !== 'light' && swearLevel !== 'mid' && swearLevel !== 'custom') {
+  if (!isCompanionSwearLevel(swearLevel)) {
     return { ok: false, reason: 'invalid-style' }
   }
 
@@ -296,6 +403,33 @@ export function parseCompanionPersonaCard(rawText: string): CompanionPersonaCard
     return { ok: false, reason: 'invalid-style' }
   }
 
+  let validatedAddresses: UserAddressEntry[] | undefined
+  if (rawStyle.userAddresses !== undefined) {
+    if (!Array.isArray(rawStyle.userAddresses) || rawStyle.userAddresses.length > COMPANION_CARD_MAX_USER_ADDRESSES) {
+      return { ok: false, reason: 'invalid-style' }
+    }
+    const seenAddresses = new Set<string>()
+    const parsedAddresses: UserAddressEntry[] = []
+    for (const item of rawStyle.userAddresses) {
+      if (!isPlainRecord(item) || typeof item.name !== 'string' || containsNul(item.name)) {
+        return { ok: false, reason: 'invalid-style' }
+      }
+      const name = stripControlChars(item.name).replace(/\s+/gu, ' ').trim()
+      if (name.length === 0 || utf8ByteLength(name) > COMPANION_CARD_MAX_USER_ADDRESS_BYTES) {
+        return { ok: false, reason: 'invalid-style' }
+      }
+      if (item.scene !== undefined && !isUserAddressScene(item.scene)) {
+        return { ok: false, reason: 'invalid-style' }
+      }
+      const dedupKey = name.toLocaleLowerCase()
+      if (seenAddresses.has(dedupKey)) continue
+      seenAddresses.add(dedupKey)
+      const scene = item.scene !== undefined && item.scene !== 'default' ? item.scene : undefined
+      parsedAddresses.push(scene === undefined ? { name } : { name, scene })
+    }
+    if (parsedAddresses.length > 0) validatedAddresses = parsedAddresses
+  }
+
   const rawPlayfulness = rawStyle.playfulness
   const rawSass = rawStyle.sass
   if (rawPlayfulness !== undefined && (typeof rawPlayfulness !== 'number' || !Number.isFinite(rawPlayfulness))) {
@@ -316,7 +450,7 @@ export function parseCompanionPersonaCard(rawText: string): CompanionPersonaCard
   } else {
     return { ok: false, reason: 'invalid-style' }
   }
-  const sass = deriveSassFromPlayfulness(playfulness)
+  const sass = sassFromPlayfulness(playfulness)
 
   const rawProactivity = rawStyle.proactivity
   const rawCute = rawStyle.cute
@@ -349,6 +483,7 @@ export function parseCompanionPersonaCard(rawText: string): CompanionPersonaCard
       filler: rawStyle.filler,
       selfMock: rawStyle.selfMock,
       custom: rawStyle.custom,
+      ...(validatedAddresses === undefined ? {} : { userAddresses: validatedAddresses }),
     },
   }
 

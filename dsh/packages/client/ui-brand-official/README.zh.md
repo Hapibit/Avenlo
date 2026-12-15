@@ -1,5 +1,5 @@
 ---
-description: "面向侧栏的官方 DeepSeek Harness 品牌填充，仅在官方构建中生效；供选择或替换品牌呈现的用户与维护者阅读。"
+description: "面向侧栏的官方 Avenlo 品牌填充，在插件挂载时无条件注册；供选择或替换品牌呈现的用户与维护者阅读。"
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-本包让以 `official` profile 构建的客户端在侧栏显示 DeepSeek Harness 标志与名称。其他构建 profile 保留外壳的鱼形标志与本地构建标签，会话首屏则始终使用动画鱼。品牌为 DeepSeek Harness 的部署应选择本包；使用其他品牌的部署应提供替代品牌包。本包不保留运行时状态，也不影响模型请求。
+只要挂载本包，它就会无条件在侧栏渲染 Avenlo 几何标志（`FishLogo`）与 `'Avenlo'` 字标，替代侧栏外壳的回退标志与本地构建标签。会话首屏则保留 `dsh-client-ui-conversation` 的回退呈现。采用 Avenlo 品牌的部署应选择本包；使用其他品牌的部署应提供替代品牌包。本包不保留运行时状态，也不影响模型请求。
 
 ## 目录
 
@@ -25,11 +25,11 @@ kind: "package-reference"
 <a id="use-this-package"></a>
 ## 使用本包
 
-在采用 DeepSeek 自有品牌的部署中，将本插件挂载到浏览器插件名单，然后以 `official` profile 构建客户端，让填充得以注册。
+在采用 Avenlo 品牌的部署中，将本插件挂载到浏览器插件名单；两个侧栏品牌填充会无条件注册，不受构建 profile 门控。
 
-### 选择 profile
+### 无条件注册
 
-`DSH_CLIENT_BUILD_PROFILE` 决定渲染哪个品牌。`official` 构建在侧栏显示官方标志与名称；任何其他取值都让外壳回退——鱼形标志与本地构建标签——保持原样。会话首屏无论 profile 如何都显示来自 `dsh-client-ui-conversation` 的动画首屏鱼，因为这个回退本身就是官方标志。两种情况下插件都会照常加载并通过校验；只有注册受 profile 门控。
+[`src/client/index.ts`](src/client/index.ts) 只要检测到侧栏品牌 slot 声明就会注册两个填充，不检查 `DSH_CLIENT_BUILD_PROFILE`。[`src/client/Brand.tsx`](src/client/Brand.tsx) 将 `OfficialBrandMark` 通过来自 `@deepseek-ai/dsh-client-ui-primitives` 的 `FishLogo`（遵循宿主传入的 `size`）渲染进 `sidebar.brand.mark`，并将 `OfficialBrandName` 使用来自 [`src/client/locales.ts`](src/client/locales.ts) 的 `'Avenlo'` 字标（`en` 与 `zh` 均将 `'brand.name'` 映射为 `'Avenlo'`）渲染进 `sidebar.brand.name`。会话首屏（`conversation.hero.brand.mark`）保留声明方 `dsh-client-ui-conversation` 的回退，因此本包不在该 slot 注册内容。
 
 ### 替换品牌
 
@@ -43,7 +43,7 @@ kind: "package-reference"
 <details>
 <summary>实现细节——点击展开</summary>
 
-两个填充作为一组声明感知的注册安装：嵌套的 `ctx.slots.inject()` 调用等待侧栏声明，因此无论本行在声明者之前还是之后激活，这组注册都能工作；声明消失时两个填充一并撤回，HMR 期间也不会留下残缺的品牌混合。浏览器半部是 [`src/client/index.ts`](src/client/index.ts)；node 半部是一个空 Loader 座位。浏览器标题是构建环境的事（`DSH_CLIENT_TITLE`），不在 slot 系统之内。
+两个填充作为一组声明感知的注册安装：嵌套的 `ctx.slots.inject()` 调用等待 `sidebar.brand.mark` 与 `sidebar.brand.name` 声明，因此无论本行在声明者之前还是之后激活，这组注册都能工作；声明消失时两个填充一并撤回，HMR 期间也不会留下残缺的品牌混合。浏览器半部是 [`src/client/index.ts`](src/client/index.ts)（组合 [`src/client/Brand.tsx`](src/client/Brand.tsx) 与 [`src/client/locales.ts`](src/client/locales.ts)）；node 半部是一个空 Loader 座位。浏览器标题是构建环境的事（`DSH_CLIENT_TITLE`），不在 slot 系统之内。
 
 </details>
 

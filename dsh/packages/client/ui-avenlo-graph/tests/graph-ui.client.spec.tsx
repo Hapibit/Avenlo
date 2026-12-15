@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import type { GraphSelectionState } from '@deepseek-ai/dsh-avenlo-graph/types'
 import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session/client'
 import type { GlobalStandardProps, SessionStandardProps } from '@deepseek-ai/dsh-client-ui-slots'
@@ -166,6 +168,12 @@ describe('GraphReader, GraphTab, and GraphPanel UI behavior', () => {
     setSessionDrafter(undefined)
     vi.restoreAllMocks()
     vi.useRealTimers()
+  })
+
+  it('keeps a solid canvas behind the shared graph in both themes', () => {
+    const styles = readFileSync(resolve(import.meta.dirname, '../src/client/GraphTab.module.css'), 'utf8')
+    expect(styles).not.toMatch(/radial-gradient|backdrop-filter/u)
+    expect(styles).toContain('--xy-background-color: var(--tdag-canvas)')
   })
 
   it('renders an anchor in GraphReader only for http(s) links and blocks javascript:/data: schemes', () => {

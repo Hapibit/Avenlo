@@ -13,11 +13,11 @@ export const NEGLECTED_THRESHOLD_MS = 3 * HOUR_MS
 /** Continuous late-night focus duration (40 minutes) before sleep nudges engage. */
 export const LATE_NIGHT_GRIND_MS = 40 * MINUTE_MS
 /** Post-interaction hot-chat window (90 seconds) suppressing unsolicited daytime check-ins. */
-export const HOT_CHAT_WINDOW_MS = 90_000
+const HOT_CHAT_WINDOW_MS = 90_000
 /** Lower idle bound (3 seconds) defining active mid-keystroke typing hold-off. */
-export const MICRO_PAUSE_MIN_IDLE_MS = 3_000
+const MICRO_PAUSE_MIN_IDLE_MS = 3_000
 /** Upper idle bound (45 seconds) for presence-dependent moments. */
-export const MICRO_PAUSE_MAX_IDLE_MS = 45_000
+const MICRO_PAUSE_MAX_IDLE_MS = 45_000
 
 /** Cooldown and cadence thresholds associated with one `PetVibePreset`. */
 export interface VibePolicy {

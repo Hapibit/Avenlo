@@ -6,8 +6,8 @@
  */
 
 import { createHash } from 'node:crypto'
-import type { ContentBlock, Message } from '@deepseek-ai/dsh-llm'
-import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
+import type { ContentBlock, Message, ToolSchema } from '@deepseek-ai/dsh-llm'
+import { deriveEventMessage, type Session, type SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SummaryResult } from './summarizer.ts'
 
 /** Default idle retention in milliseconds for ready background pre-compaction summaries. */
@@ -48,7 +48,10 @@ interface PreCompactionEntry {
   status: PreCompactionStatus
   result?: SummaryResult | undefined
   ttlTimer?: ReturnType<typeof setTimeout> | undefined
+  verifiedContentGeneration?: number | undefined
 }
+
+const toolsDigestCache = new WeakMap<readonly ToolSchema[], string>()
 
 function blockSignature(block: ContentBlock): string {
   switch (block.type) {
@@ -140,6 +143,10 @@ function stableJsonStringify(value: unknown): string {
 export function computeToolsDigest(session: Session): string {
   const tools = session.requestHeader()?.tools
   if (tools === undefined || tools.length === 0) return 'no-tools'
+  if (Object.isFrozen(tools)) {
+    const cached = toolsDigestCache.get(tools)
+    if (cached !== undefined) return cached
+  }
   const hash = createHash('sha256')
   for (const tool of tools) {
     hash.update(JSON.stringify(tool.name))
@@ -151,13 +158,17 @@ export function computeToolsDigest(session: Session): string {
     hash.update(stableJsonStringify(tool.parameters))
     hash.update('\n')
   }
-  return hash.digest('hex')
+  const digest = hash.digest('hex')
+  if (Object.isFrozen(tools)) {
+    toolsDigestCache.set(tools, digest)
+  }
+  return digest
 }
 
 /**
  * Compute a fast deterministic digest over the exact seqs, message roles, block
  * types, and content lengths in `[start, end]` (plus any leading system head).
- * @param session - session supplying the current derived surface messages.
+ * @param session - session supplying the surface events and projection state.
  * @param shadowedSeqs - ordered surface node seqs covering `[start, end]`.
  * @returns deterministic SHA-256 hex digest.
  */
@@ -165,23 +176,32 @@ export function computeRangeDigest(
   session: Session,
   shadowedSeqs: readonly SessionSeq[],
 ): string {
-  const derivedBySeq = new Map<SessionSeq, Message>()
-  for (const entry of session.deriveSurfaceMessages()) {
-    derivedBySeq.set(entry.seq, entry.message)
+  const hash = createHash('sha256')
+  const useSurfaceProjection = session.surface.contentGeneration > 0
+  const deriveMessage = (event: ReturnType<Session['eventAt']>): Message | null => {
+    if (event === undefined) return null
+    return useSurfaceProjection ? session.deriveEventMessage(event) : deriveEventMessage(event)
   }
 
-  const hash = createHash('sha256')
   const headSeq = session.surface.nodes[0]
+  let headMessage: Message | null | undefined
   if (headSeq !== undefined) {
-    const headMessage = derivedBySeq.get(headSeq)
-    if (headMessage !== undefined && headMessage.role === 'system') {
+    // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
+    headMessage = deriveMessage(session.eventAt(headSeq))
+    if (headMessage !== null && headMessage.role === 'system') {
       hash.update(`head:${String(headSeq)}|${messageSignature(headMessage)}\n`)
     }
   }
 
   for (const seq of shadowedSeqs) {
-    const message = derivedBySeq.get(seq)
-    if (message === undefined) {
+    let message: Message | null
+    if (seq === headSeq && headMessage !== undefined) {
+      message = headMessage
+    } else {
+      // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
+      message = deriveMessage(session.eventAt(seq))
+    }
+    if (message === null) {
       hash.update(`${String(seq)}|empty\n`)
     } else {
       hash.update(`${String(seq)}|${messageSignature(message)}\n`)
@@ -471,11 +491,17 @@ export class PreCompactionCache {
       return true
     }
 
+    const currentContentGeneration = session.surface.contentGeneration
+    if (entry.verifiedContentGeneration === currentContentGeneration) {
+      return false
+    }
+
     const currentDigest = computeRangeDigest(session, nodes.slice(startIdx, endIdx + 1))
     if (currentDigest !== entry.key.rangeDigest) {
       this.invalidateEntry(session, entry)
       return true
     }
+    entry.verifiedContentGeneration = currentContentGeneration
     return false
   }
 

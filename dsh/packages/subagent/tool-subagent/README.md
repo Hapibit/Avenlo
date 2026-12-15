@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Use this package to give an agent a named tool that delegates work to a configured backend. Every call starts a managed activation and returns a child id; the runtime owns completion notices and cleanup. Local children support messages and restoration, while external backends execute one task and return their final answer through the completion notice. Supported backends can expose approved child LLM routes. Each instance can select a child preset and depth limit.
+Use this package to give an agent a named tool that delegates work to a configured backend. Every call starts a managed activation and returns a child id; the runtime owns completion notices and cleanup. Local children support messages and restoration, while external backends execute one task and return their final answer through the completion notice. Supported backends can expose approved child LLM routes and cost-tier routing (`light`/`standard`/`heavy`). Each instance can select a child preset, depth limit, and step/repeat guardrails, and declares `planAccess: 'delegation'` for Plan Mode gating.
 
 ## Table of Contents
 
@@ -48,9 +48,13 @@ Load the subagent service, an in-process or remote backend, and this tool; then 
 | `toolName` | `subagent` | Model-facing tool name; distinct for every loaded instance |
 | `modelSelectionSettings` | `false` | Sample the Host's exact-route authorization preference for each top-level Session; a standing preset observes matching Sessions, while direct Agent setup passes its Session explicitly; requires provider `agentOptions` support |
 | `agentOptions` | — | Configured child `provider`, `model`, adapter-owned `reasoningEffort`, and positive `maxTokens` defaults; requires provider `agentOptions` support and overlays any provider-owned route defaults |
+| `costTierRouting` | `false` | Expose the optional model-facing `tier` (`light`, `standard`, `heavy`) parameter to route subtasks to proportionate reasoning/token/step budgets or `tierRoutes`; automatically enabled when `tierRoutes` is set; requires provider `agentOptions` support |
+| `tierRoutes` | — | Optional per-tier (`light`, `standard`, `heavy`) child route overrides (`provider`, `model`, `reasoningEffort`, `maxTokens`); supplying this enables `tier` and requires provider `agentOptions` support |
 | `agentPreset` | — | Default independent child preset id; requires in-process spawn |
 | `allowedAgentPresets` | — | Non-empty preset-id allowlist exposed as the model's optional `agent_preset` enum; must include `agentPreset` when both are set |
 | `maxDepth` | Host setting (`1`) | Absolute delegation-depth cap (`0` forbids delegation); `'provider-managed'` sends no cap to an out-of-process provider |
+| `maxSteps` | Tier default / unbounded | Optional maximum agent steps per delegated child activation before the local guardrail halts the turn; omitted uses `defaultMaxStepsForTier(tier)` (`light: 16`, `standard: 32`, `heavy: 64`) when tier-routed, or stays unbounded |
+| `maxIdenticalToolRepeats` | `6` (runtime default) | Optional maximum consecutive identical `(toolName, canonicalArgs)` tool invocations permitted before the local loop circuit breaker halts the turn |
 
 The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-tool-subagent) is the exhaustive source for every accepted field and its JSDoc.
 
@@ -60,7 +64,7 @@ Every call returns `started subagent <childId>` after the runtime accepts the ch
 
 Every backend’s completion notice carries its final answer. Local Spawn and Fork children can also send messages, accept more work through `send_message` while active, or resume after settling. Codex, Claude Code, ACP, and DSH SDK backends do not accept follow-up messages.
 
-`maxDepth` caps recursion (`0` forbids delegation); omission reads the current Host `subagent.maxDepth` setting, initially `1`, at each delegation. A numeric depth requires a provider with the `depthLimit` capability; `'provider-managed'` leaves the budget to an out-of-process provider. The tool stays visible at the cap; each attempted start checks the calling agent's current depth and rejects with an errored result.
+`maxDepth` caps recursion (`0` forbids delegation); omission reads the current Host `subagent.maxDepth` setting, initially `1`, at each delegation. A numeric depth requires a provider with the `depthLimit` capability; `'provider-managed'` leaves the budget to an out-of-process provider. The tool stays visible at the cap; each attempted start checks the calling agent's current depth and rejects with an errored result. Local activations also honor `maxSteps` (falling back to `defaultMaxStepsForTier(tier)`: `16` for `light`, `32` for `standard`, `64` for `heavy`, or unbounded when untiered) and `maxIdenticalToolRepeats` (default `6` in `@deepseek-ai/dsh-subagent`). The tool sets `planAccess: 'delegation'` and registers with `registerPlanningDelegation` so Plan Mode allows read-only delegation only when the backing provider supports read-only planning.
 
 <a id="selecting-a-child-preset"></a>
 ### Selecting a child preset
@@ -77,6 +81,8 @@ Set `modelSelectionSettings: true` to sample the Host's `subagent-model-selectio
 
 A call supplies `provider` and `model` together, or supplies only an effort when configured, parent, or provider-owned defaults provide the route. Static `provider.agentRouteDefaults`, when present, form the provider/model baseline; tool configuration and model fields overlay it before route-aware effort merging and exact-route preflight. Providers without these defaults use compatible values from the parent's latest logged request, then the parent's creation options before its first request, while retaining the configured `maxTokens`. Changing the route without an explicit effort clears the inherited route-owned effort, so the selected model resolves its default. The live LLM adapter validates the effective route before child creation. Catalog membership remains advisory, so a model can use an unlisted id when its adapter accepts it.
 
+Set `costTierRouting: true` or supply `tierRoutes` (for a provider supporting `agentOptions`) to expose the optional `tier` (`light`, `standard`, `heavy`) parameter. `light` targets read-only search, extraction, or inventory (downgrading higher reasoning efforts to `low` and capping `maxTokens` at `4096` unless `tierRoutes.light` overrides them), `standard` targets scoped implementation (downgrading `high`/`xhigh`/`max` to `medium`), and `heavy` preserves the parent's full route and reasoning budget; explicit `provider`/`model`/`reasoning_effort` arguments overlay the tier result when model selection is enabled, and if a synthesized tier effort is rejected with `UNSUPPORTED_REASONING_EFFORT`, preflight retries with the baseline effort. When a Session model-selection policy is active, tier-routed calls must still resolve to an allowed route. Host workflows can capture an Agent's active scoped selection policy via `SubagentModelSelectionConfig.captureFor(agent)` without re-sampling global settings.
+
 -----
 
 <a id="understand-the-implementation"></a>
@@ -89,7 +95,7 @@ This section explains how the tool mirrors provider lifecycle and settles runs; 
 
 ### Design concept
 
-One instance is one provider plus one tool name. The plugin mirrors provider lifecycle: it registers the tool when the named provider appears and disposes it when the provider leaves, so sibling load order and HMR replacement cannot strand a dangling tool. Direct Agent setup passes its unpublished Session explicitly and awaits installation before publication. A standing preset with model or preset selection receives each matching Agent through `agent/created`, validates preset references, selects any model policy from its Session, and awaits installation through its Context; installation failure rejects creation. A numeric `maxDepth` or configured LLM selection the provider cannot enforce fails the mount instead of the first delegation. At most one instance in a tool scope may own model selection because `list_subagent_models` has a global name.
+One instance is one provider plus one tool name. The plugin mirrors provider lifecycle: it registers the tool (with `planAccess: 'delegation'` and `registerPlanningDelegation`) when the named provider appears and disposes it when the provider leaves, so sibling load order and HMR replacement cannot strand a dangling tool. Direct Agent setup passes its unpublished Session explicitly and awaits installation before publication. A standing preset with model or preset selection receives each matching Agent through `agent/created`, validates preset references, selects any model policy from its Session, binds it via `registerScopedSelection` (readable downstream through `captureFor(agent)`), and awaits installation through its Context; installation failure rejects creation. A numeric `maxDepth`, configured LLM selection, or cost-tier routing (`costTierRouting`/`tierRoutes`) the provider cannot enforce fails the mount instead of the first delegation. At most one instance in a tool scope may own model selection because `list_subagent_models` has a global name.
 
 ### Activation ownership
 
@@ -109,8 +115,8 @@ The tool's description derives from `provider.inheritsParentContext`. A fresh ch
 |---|---|
 | [`src/index.ts`](src/index.ts) | Tool registration, provider lifecycle mirroring, activation requests |
 | [`src/preset-selection.ts`](src/preset-selection.ts) | Configured preset validation, model allowlist, and description guidance |
-| [`src/model-selection.ts`](src/model-selection.ts) | Request/config merge and live LLM route preflight |
-| [`src/model-selection-settings.ts`](src/model-selection-settings.ts) | Host-owned opt-in setting and scoped Session policy capture |
+| [`src/model-selection.ts`](src/model-selection.ts) | Request/config/tier merge (`resolveDelegationTier`, `tierBaselineAgentOptions`, `assertValidTierRoutes`) and live LLM route preflight |
+| [`src/model-selection-settings.ts`](src/model-selection-settings.ts) | Host-owned opt-in setting and scoped Session policy capture (`registerScopedSelection`, `captureFor()`) |
 | [`src/model-selection-state.ts`](src/model-selection-state.ts) | Session event that records and inherits the sampled decision |
 | [`src/list-models.ts`](src/list-models.ts) | `list_subagent_models` runtime discovery tool |
 
@@ -127,7 +133,7 @@ Read these pages when the package-level contract is not enough; they move from t
 - [dsh-tool-subagent-control](../tool-subagent-control/README.md) — messaging, interrupt, and listing tools for continuable children.
 - [Generated tool catalog](../../../docs/tool-catalog.md#deepseek-aidsh-tool-subagent) — the default schema and backend-specific wording.
 - [Generated configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-tool-subagent) — every accepted config field.
-- [Historical model-selected subagent routes](../../../.agents/notes/archived/feature/2026-08-18-model-selected-subagent-routes.md) — selection policy, inheritance, discovery, and the fork restriction.
+- Historical model-selected subagent routes — selection policy, inheritance, discovery, and the fork restriction.
 
 -----
 
@@ -138,11 +144,11 @@ Read these pages when the package-level contract is not enough; they move from t
 
 #### What the model sees
 
-The generated default [`subagent` schema](../../../docs/tool-catalog.md#deepseek-aidsh-tool-subagent) appears under the configured tool name while its provider exists. An enabled Session policy adds `provider`, `model`, and `reasoning_effort` plus route guidance; the backend must support `agentOptions`. `allowedAgentPresets` adds the `agent_preset` enum and guidance from the presets' display descriptions. Context inheritance and continuation support determine the task and follow-up descriptions. A tool restriction removes both the schema and its `tool:<toolName>` guidance section.
+The generated default [`subagent` schema](../../../docs/tool-catalog.md#deepseek-aidsh-tool-subagent) appears under the configured tool name while its provider exists, tagged `planAccess: 'delegation'`. Enabling `costTierRouting` or `tierRoutes` adds the optional `tier` enum (`light`, `standard`, `heavy`). An enabled Session policy adds `provider`, `model`, and `reasoning_effort` plus route guidance; the backend must support `agentOptions`. `allowedAgentPresets` adds the `agent_preset` enum and guidance from the presets' display descriptions. Context inheritance and continuation support determine the task and follow-up descriptions. A tool restriction removes both the schema and its `tool:<toolName>` guidance section.
 
 #### Token effect
 
-Fixed schema cost per parent request; LLM selection adds three parameters, while preset selection adds one enum parameter and preset descriptions. Each tool instance adds one schema and one short system-prompt section.
+Fixed schema cost per parent request; cost-tier routing adds one `tier` enum parameter, LLM selection adds three parameters, and preset selection adds one enum parameter and preset descriptions. Each tool instance adds one schema and one short system-prompt section.
 
 #### KV Cache effect
 

@@ -18,7 +18,7 @@ function sassLabel(sass: number): string {
 
 const styleLabels: Record<keyof CompanionStyle, string> = {
   length: '回复长度', sass: '调皮档位', playfulness: '调皮程度', proactivity: '主动程度', cute: '可爱表达', action: '文字动作',
-  swearLevel: '粗口级别', swearWords: '词表', filler: '语气词', selfMock: '自嘲', custom: '自定义口吻',
+  swearLevel: '粗口级别', swearWords: '词表', filler: '语气词', selfMock: '自嘲', custom: '自定义口吻', userAddresses: '对我的称呼',
 }
 
 /** 预览、确认与提交绑定同一份基础设定，不能靠模型自称用户同意。 */

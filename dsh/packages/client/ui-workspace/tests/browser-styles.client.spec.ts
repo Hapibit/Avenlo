@@ -100,8 +100,8 @@ describe('WorkspaceBrowser.module.css list', () => {
     expect(declarations('.fade')?.get('height')).toBe('24px')
     expect(declarations('.sessionOverflowButton')?.get('height')).toBe('28px')
     expect(declarations('.searchExpanded')?.get('height')).toBe('30px')
-    expect(rowDeclarations('.projectRow')?.get('height')).toBe('34px')
-    expect(rowDeclarations('.sessionRow')?.get('height')).toBe('32px')
+    expect(rowDeclarations('.projectRow')?.get('height')).toBe('30px')
+    expect(rowDeclarations('.sessionRow')?.get('height')).toBe('29px')
     // One leading status cell for every session row, grouped or flat: the cell
     // hosts either the row's status dot or the leading seat, and it reserves its
     // own box, so the title's one shared margin below needs no per-view override.
@@ -109,8 +109,16 @@ describe('WorkspaceBrowser.module.css list', () => {
     expect(rowDeclarations('.slot')?.get('height')).toBe('20px')
     expect(rowDeclarations('.sessionRow .title')?.get('margin')).toBe('0 6px 0 4px')
     expect(rowDeclarations('.searchResultRow')?.get('min-height')).toBe('48px')
-    expect(rowDeclarations('.sessionRow.selected')?.get('background'))
-      .toBe('var(--dsw-alias-interactive-bg-hover)')
+  })
+
+  it('keeps idle folders neutral and marks the current workspace and selected rows', () => {
+    expect(rowDeclarations('.folder')?.get('color')).toBe('var(--dsw-alias-menu-icon)')
+    const activeFolder = ':global(:root[data-avenlo-active-panel="conversation"]) .folderActive'
+    expect(rowDeclarations(activeFolder)?.get('color')).toBe('var(--dsw-alias-state-business-primary)')
+    expect(rowDeclarations('.projectRow:hover .chevron')?.get('color')).toBe('var(--dsw-alias-state-business-primary)')
+    for (const selector of ['.sessionRow.selected', '.searchResultRow.selected']) {
+      expect(rowDeclarations(selector)?.get('background')).toBe('var(--dsw-specific-sidebar-nav-item-active)')
+    }
   })
 
   it('marquees a clipped session title on row hover', () => {

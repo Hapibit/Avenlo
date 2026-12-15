@@ -1,9 +1,10 @@
 /** Shipped Web and browser/Host with a controlled answer model and optional live RAGFlow. */
 import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import type { IncomingMessage } from 'node:http'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { chromium, type Locator, type Page } from 'playwright'
 import { expect, it, onTestFinished, vi } from 'vitest'
@@ -191,11 +192,36 @@ class CitationModel extends LlmAdapter {
   }
 }
 
+async function createRagflowBundle(): Promise<string> {
+  const dir = await mkdtemp(join(await realpath(tmpdir()), 'avenlo-ragflow-e2e-bundle-'))
+  onTestFinished(() => rm(dir, { recursive: true, force: true }))
+  await writeFile(join(dir, 'package.json'), JSON.stringify({
+    name: 'avenlo-ragflow-e2e-bundle',
+    version: '1.0.0',
+    dsh: { bundle: { patch: './cordis.patch.yml' } },
+  }))
+  await writeFile(join(dir, 'cordis.patch.yml'), [
+    '- insert:',
+    '    - id: avenlo-knowledge',
+    "      name: '@deepseek-ai/dsh-avenlo-knowledge/ragflow'",
+    '    - id: ui-avenlo-knowledge',
+    "      name: '@deepseek-ai/dsh-client-ui-avenlo-knowledge'",
+    '',
+  ].join('\n'))
+  return dir
+}
+
 async function openRagflowConversation() {
   vi.stubEnv('RAGFLOW_BASE_URL', '')
   vi.stubEnv('RAGFLOW_API_KEY', '')
   onTestFinished(() => { vi.unstubAllEnvs() })
-  const scaffold = await launchWebScaffold({ firstUse: true, deepSeekMissingCredential: true })
+  const ragflowBundleDir = await createRagflowBundle()
+  const scaffold = await launchWebScaffold({
+    firstUse: true,
+    deepSeekMissingCredential: true,
+    knowledgeBackend: 'disabled',
+    profile: { packages: [{ dir: ragflowBundleDir, enabled: true }] },
+  })
   onTestFinished(() => scaffold.close())
   const adapter = new CitationModel()
   scaffold.ctx.effect(() => scaffold.ctx.llm.registerAdapter([PROVIDER], adapter))
@@ -284,7 +310,7 @@ it.skipIf(webSnapshotMode() === 'record')('uploads to RAGFlow and cites the pars
     { method: 'POST', path: documentsPath }, { method: 'POST', path: `${datasetPath}/chunks` },
   ])
 
-  await settings.getByRole('button', { name: 'Close', exact: true }).last().click()
+  await settings.getByRole('button', { name: 'Close settings', exact: true }).click()
   await ask()
   expect(adapter.searches).toMatchObject([{ hits: [{ path: NAME, source, page: 2 }], autoSynced: false }])
   expect(adapter.searches[0]?.hits[0]).not.toHaveProperty('sha256')
@@ -399,7 +425,7 @@ it.runIf(process.env.AVENLO_RAGFLOW_LIVE === '1')('uploads, retrieves and cites 
   const counts = await browserCounts.innerText()
   const documentPage = await api.pageDocuments(datasetId, 1, originals.length + 1)
   expect(documentPage.total).toBe(originals.length)
-  await settings.getByRole('button', { name: 'Close', exact: true }).last().click()
+  await settings.getByRole('button', { name: 'Close settings', exact: true }).click()
   const verified = []
   for (const [index, original] of originals.entries()) {
     const { name, buffer, fact, code, question } = original

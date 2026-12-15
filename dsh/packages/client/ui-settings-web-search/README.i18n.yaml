@@ -3,20 +3,20 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/client/ui-settings-web-search/README.md
 /:
-  en: 88147277504a84c5
-  zh: 7262e02458f31515
+  en: 4b6e725a65cf5a64
+  zh: a6a33c7be8ecb021
 /deepseek-ai-dsh-client-ui-settings-web-search:
   en: 968c0f6ba2415331
   zh: aaf9e2aa22eafc98
 /deepseek-ai-dsh-client-ui-settings-web-search/summary:
-  en: f0f8d6a8f0f74de3
-  zh: 1926ea7e173eea51
+  en: b5376e6338b3b74d
+  zh: 6314f8ca7b59559c
 /deepseek-ai-dsh-client-ui-settings-web-search/table-of-contents:
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
 /deepseek-ai-dsh-client-ui-settings-web-search/use-this-package:
-  en: ba0053e60d4a5e9e
-  zh: 1e79aad162155e9c
+  en: 61ca6387f65781ad
+  zh: f391cdae86840eae
 /deepseek-ai-dsh-client-ui-settings-web-search/understand-the-implementation:
   en: 4695da9b39a614a3
   zh: 5ebe668df937e12e

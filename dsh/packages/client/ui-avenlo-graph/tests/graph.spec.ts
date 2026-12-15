@@ -574,4 +574,107 @@ describe('Avenlo graph file', () => {
       }
     }
   })
+
+  it('lifts horizontal edge labels vertically out of endpoint boxes when the horizontal gap is narrower than the label', () => {
+    const overlaps = (
+      a: { x: number; y: number; width: number; height: number },
+      b: { x: number; y: number; width: number; height: number },
+    ): boolean => a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
+
+    const src = { x: 0, y: 100, width: 172, height: 62 }
+    const tgt = { x: 220, y: 100, width: 172, height: 62 } // 48px clear gap
+    const labelSize = { width: 68, height: 26 }
+
+    const [, lx, ly] = computeOrthogonalEdgePath({
+      sourceX: src.x + src.width,
+      sourceY: src.y + src.height / 2,
+      sourcePosition: Position.Right,
+      targetX: tgt.x,
+      targetY: tgt.y + tgt.height / 2,
+      targetPosition: Position.Left,
+      sourceWidth: src.width,
+      targetWidth: tgt.width,
+      endpointBoxes: [src, tgt],
+      labelSize,
+    })
+    const labelBox = {
+      x: lx - labelSize.width / 2,
+      y: ly - labelSize.height / 2,
+      width: labelSize.width,
+      height: labelSize.height,
+    }
+    expect(overlaps(labelBox, src)).toBe(false)
+    expect(overlaps(labelBox, tgt)).toBe(false)
+    expect(labelBox.y + labelBox.height).toBeLessThanOrEqual(src.y - 8)
+
+    // When an obstacle blocks the space above the narrow gap, fall back symmetrically below.
+    const upperObstacle = { x: 140, y: 20, width: 120, height: 72 }
+    const [, lxBelow, lyBelow] = computeOrthogonalEdgePath({
+      sourceX: src.x + src.width,
+      sourceY: src.y + src.height / 2,
+      sourcePosition: Position.Right,
+      targetX: tgt.x,
+      targetY: tgt.y + tgt.height / 2,
+      targetPosition: Position.Left,
+      sourceWidth: src.width,
+      targetWidth: tgt.width,
+      obstacles: [upperObstacle],
+      endpointBoxes: [src, tgt],
+      labelSize,
+    })
+    const belowBox = {
+      x: lxBelow - labelSize.width / 2,
+      y: lyBelow - labelSize.height / 2,
+      width: labelSize.width,
+      height: labelSize.height,
+    }
+    expect(overlaps(belowBox, src)).toBe(false)
+    expect(overlaps(belowBox, tgt)).toBe(false)
+    expect(overlaps(belowBox, upperObstacle)).toBe(false)
+    expect(belowBox.y).toBeGreaterThanOrEqual(src.y + src.height + 8)
+
+    // Wide horizontal gap (>= labelWidth + 16) stays centered on the horizontal segment.
+    const wideTgt = { x: 292, y: 100, width: 172, height: 62 } // 120px clear gap
+    const [, lxWide, lyWide] = computeOrthogonalEdgePath({
+      sourceX: src.x + src.width,
+      sourceY: src.y + src.height / 2,
+      sourcePosition: Position.Right,
+      targetX: wideTgt.x,
+      targetY: wideTgt.y + wideTgt.height / 2,
+      targetPosition: Position.Left,
+      sourceWidth: src.width,
+      targetWidth: wideTgt.width,
+      endpointBoxes: [src, wideTgt],
+      labelSize,
+    })
+    expect(lyWide).toBe(src.y + src.height / 2)
+    expect(overlaps({ x: lxWide - labelSize.width / 2, y: lyWide - labelSize.height / 2, ...labelSize }, src)).toBe(false)
+    expect(overlaps({ x: lxWide - labelSize.width / 2, y: lyWide - labelSize.height / 2, ...labelSize }, wideTgt)).toBe(false)
+
+    // Parallel narrow-gap edges separate cleanly above and below without colliding with nodes or each other.
+    const nodes = new Map([
+      ['a', { id: 'a', ...src, isFrame: false }],
+      ['b', { id: 'b', ...tgt, isFrame: false }],
+    ])
+    const edges = [
+      { id: 'e1', source: 'a', target: 'b', label: '订阅状态' },
+      { id: 'e2', source: 'b', target: 'a', label: '状态回传' },
+    ]
+    const hints = buildGraphEdgeRoutingHints({ edges, nodes, routingMode: 'orthogonal' })
+    const placed = edges.map((edge) => {
+      const hint = hints.get(edge.id)!
+      const [, x, y] = hint.routedPath!
+      return {
+        x: x - hint.labelSize.width / 2,
+        y: y - hint.labelSize.height / 2,
+        width: hint.labelSize.width,
+        height: hint.labelSize.height,
+      }
+    })
+    expect(overlaps(placed[0]!, src)).toBe(false)
+    expect(overlaps(placed[0]!, tgt)).toBe(false)
+    expect(overlaps(placed[1]!, src)).toBe(false)
+    expect(overlaps(placed[1]!, tgt)).toBe(false)
+    expect(overlaps(placed[0]!, placed[1]!)).toBe(false)
+  })
 })

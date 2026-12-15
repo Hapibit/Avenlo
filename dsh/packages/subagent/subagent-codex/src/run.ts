@@ -8,7 +8,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, write } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, resolve } from 'node:path'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -253,16 +253,79 @@ export async function startCodexRun(
     spec.permissionMode,
     spec.model,
   )
+  const stderrQueue: Buffer[] = []
+  let stderrQueuedBytes = 0
+  const MAX_STDERR_QUEUE_BYTES = 1024 * 1024
+  let stderrWriting = false
+  let stderrDrainResolvers: (() => void)[] = []
+
+  const resolveStderrDrains = (): void => {
+    if (stderrWriting || stderrQueue.length > 0) return
+    const resolvers = stderrDrainResolvers
+    stderrDrainResolvers = []
+    for (const resolve of resolvers) resolve()
+  }
+
+  const pumpStderr = (): void => {
+    if (stderrWriting) return
+    const chunk = stderrQueue.shift()
+    if (chunk === undefined) {
+      resolveStderrDrains()
+      return
+    }
+    stderrQueuedBytes -= chunk.byteLength
+    stderrWriting = true
+    const writeNext = (offset: number): void => {
+      try {
+        write(process.stderr.fd, chunk, offset, chunk.byteLength - offset, null, (err, written) => {
+          if (err !== null) {
+            stderrWriting = false
+            // Host stderr is an observation sink, not a child-run failure authority.
+            stderrQueue.length = 0
+            stderrQueuedBytes = 0
+            resolveStderrDrains()
+            return
+          }
+          const nextOffset = offset + written
+          if (nextOffset < chunk.byteLength && written > 0) {
+            writeNext(nextOffset)
+            return
+          }
+          stderrWriting = false
+          pumpStderr()
+        })
+      } catch {
+        stderrWriting = false
+        stderrQueue.length = 0
+        stderrQueuedBytes = 0
+        resolveStderrDrains()
+      }
+    }
+    writeNext(0)
+  }
+
   const onStderr = (chunk: Buffer | string): void => {
     const bytes = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
-    try {
-      // Synchronous fd forwarding preserves byte order without owning a
-      // backpressure queue. A slow host sink can block this event-loop turn.
-      writeFileSync(process.stderr.fd, bytes)
-    } catch {
-      // Host stderr is an observation sink, not a child-run failure authority.
+    if (bytes.byteLength === 0) return
+    if (stderrQueuedBytes + bytes.byteLength > MAX_STDERR_QUEUE_BYTES) {
+      while (stderrQueue.length > 0 && stderrQueuedBytes + bytes.byteLength > MAX_STDERR_QUEUE_BYTES) {
+        const dropped = stderrQueue.shift()
+        if (dropped !== undefined) stderrQueuedBytes -= dropped.byteLength
+      }
+      if (bytes.byteLength > MAX_STDERR_QUEUE_BYTES) return
     }
+    stderrQueue.push(bytes)
+    stderrQueuedBytes += bytes.byteLength
+    pumpStderr()
   }
+
+  const flushStderr = (): Promise<void> => {
+    if (!stderrWriting && stderrQueue.length === 0) return Promise.resolve()
+    return new Promise<void>((resolve) => {
+      stderrDrainResolvers.push(resolve)
+    })
+  }
+
   const onStderrError = (): void => {
     // Stderr observation is auxiliary. JSON-RPC and child.done remain the
     // only terminal authorities if the diagnostic stream itself fails.
@@ -278,6 +341,7 @@ export async function startCodexRun(
     } finally {
       child.stderr?.off('data', onStderr)
       child.stderr?.off('error', onStderrError)
+      await flushStderr()
     }
   }
 
@@ -388,12 +452,14 @@ export async function startCodexRun(
         // Let stderr already queued with the terminal frame reach the Host
         // before the non-completed result settles.
         await new Promise<void>((resolve) => { setImmediate(resolve) })
+        await flushStderr()
         const facts = withProcessOutcome(wire.collectFailure())
         return { ...terminal, diagnostic: recordFailureDiagnostic(facts) }
       } catch (error: unknown) {
         // Give stderr data already queued in Node one turn to reach the Host
         // before error settlement.
         await new Promise<void>((resolve) => { setImmediate(resolve) })
+        await flushStderr()
         const endedBeforeTerminal = wire.endedBeforeTerminal()
         if (
           endedBeforeTerminal

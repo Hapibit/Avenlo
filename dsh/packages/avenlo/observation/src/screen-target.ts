@@ -16,6 +16,12 @@ export type WindowTargetSelector =
     readonly label: `process:${string}`
   }
   | { readonly kind: 'title'; readonly title: string; readonly key: `window:title:${string}`; readonly label: `title:${string}` }
+  | {
+    readonly kind: 'monitor'
+    readonly monitorNumber: number
+    readonly key: `window:monitor:${number}`
+    readonly label: `monitor:${number}`
+  }
   | { readonly kind: 'fallback'; readonly query: string; readonly key: `window:${string}`; readonly label: string }
 
 const MAX_WIN32_PID = 0xffffffff
@@ -119,6 +125,21 @@ export function parseWindowTargetSelector(rawTarget: string): WindowTargetSelect
       title: exactTitle,
       key: `window:title:${exactTitle.toLowerCase()}`,
       label: `title:${exactTitle}`,
+    }
+  }
+
+  if (lowered.startsWith('monitor:')) {
+    const rawMonitor = lowered.slice(8).trim()
+    const match = /^([1-9][0-9]{0,3})$/u.exec(rawMonitor)
+    const monitorNumber = Number(match?.[1])
+    if (!Number.isInteger(monitorNumber)) {
+      throw new ObservationError('INVALID_TARGET', 'observation: monitor:<n> 必须提供有效的正整数显示器编号')
+    }
+    return {
+      kind: 'monitor',
+      monitorNumber,
+      key: `window:monitor:${monitorNumber}`,
+      label: `monitor:${monitorNumber}`,
     }
   }
 

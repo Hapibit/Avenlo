@@ -6,8 +6,11 @@ import type { DayPlan, LifeOverview, Review } from './life.ts'
 import {
   canonicalJsonStringify,
   canonicalizeStringSet,
+  classifyMoodLevel,
   stabilizeAmbientForPrompt,
+  summarizeBodyCue,
 } from './kv-cache-shield.ts'
+import type { ExpressionBodyCueInput } from './kv-cache-shield.ts'
 import type {
   CompanionAmbientNow,
   CompanionGenerationKind,
@@ -17,14 +20,9 @@ import type {
   CompanionSnapshot,
   CompanionStyle,
   CompanionTeachingStyle,
+  UserAddressEntry,
+  UserAddressScene,
 } from './types.ts'
-
-/** 独立于长期人设正文的实时表达控制投影（全局静默、调皮度与主动度）。 */
-export interface CompanionExpressionState {
-  silent: boolean
-  playfulness: number
-  proactivity: number
-}
 
 const BASE_TUTORING_AFFECT_LINES = [
   '学习探索与情绪陪伴指引（仅限本主会话，严禁出题、测验、打分或考核）：',
@@ -206,6 +204,7 @@ export function renderTutoringAffectContext(
 /** `renderExpressionContext` 可选挂载的零冗余灵魂联动上下文输入。 */
 export interface ExpressionContextOptions {
   readonly ambient?: CompanionAmbientNow
+  readonly body?: ExpressionBodyCueInput
   readonly customSchedule?: boolean
   readonly recentPetMoment?: CompanionRecentPetMoment
   readonly desktopPulse?: {
@@ -221,6 +220,195 @@ export interface ExpressionContextOptions {
   readonly compactStaticProse?: boolean
   /** 可选粗粒度日程相位分桶宽度（分钟，默认 30），用于收敛 `now.start`/`now.end` 避免分钟抖动。 */
   readonly ambientBucketMinutes?: number
+}
+
+/** `renderExpressionContext` 接受的搭子快照（兼容极简 `{ silent, proactivity, persona: { style } }` 与完整 `CompanionSnapshot`）。 */
+export type ExpressionSnapshotInput = Pick<CompanionSnapshot, 'silent' | 'proactivity'> & {
+  readonly moodEnabled?: boolean | undefined
+  readonly mood?: {
+    readonly label?: string | undefined
+    readonly current?: Partial<Record<'energy' | 'warmth' | 'calm', number>> | undefined
+  } | undefined
+  readonly body?: ExpressionBodyCueInput | undefined
+  readonly persona: {
+    readonly style: Pick<CompanionStyle, 'playfulness' | 'proactivity'>
+      & Partial<Pick<CompanionStyle, 'length' | 'cute' | 'action' | 'custom' | 'filler' | 'selfMock' | 'userAddresses'>>
+  }
+}
+
+const DEFAULT_PERSONA_STYLE_CUSTOM = '用自然的中文交流，多用短句，日常回复简短，认真话题按需要展开。轻松时可以小小吐槽，带一点俏皮和自嘲。认真做事时表达清晰，说清楚依据和下一步。称呼跟随用户明确表达的喜好。'
+const NEUTRAL_MOOD_LEVEL = '平静|e:mid|w:low|c:mid'
+
+const USER_ADDRESS_SCENE_HINTS: Readonly<Record<UserAddressScene, string>> = {
+  default: '日常',
+  casual: '轻松闲聊',
+  focus: '专注做事',
+  late_night: '深夜',
+  hype: '开心庆祝',
+}
+
+function formatUserAddressCues(entries: readonly UserAddressEntry[] | undefined): string | undefined {
+  if (entries === undefined || entries.length === 0) return undefined
+  const formatted: string[] = []
+  for (const entry of entries.slice(0, 8)) {
+    const trimmed = entry.name.trim()
+    if (trimmed.length === 0 || !safeRoleText([trimmed])) continue
+    const safeName = clip(trimmed, 24)
+    const sceneLabel = entry.scene !== undefined && entry.scene !== 'default'
+      ? USER_ADDRESS_SCENE_HINTS[entry.scene]
+      : undefined
+    formatted.push(sceneLabel === undefined ? `「${safeName}」` : `「${safeName}」（${sceneLabel}）`)
+  }
+  return formatted.length > 0 ? formatted.join('、') : undefined
+}
+
+function isNeutralStyleBaseline(style: {
+  readonly playfulness: number
+  readonly proactivity: number
+  readonly styleLength: CompanionStyle['length'] | undefined
+  readonly cute: number | undefined
+  readonly action: number | undefined
+  readonly customStyle: string
+  readonly userAddressSummary: string | undefined
+}): boolean {
+  if (style.userAddressSummary !== undefined) return false
+  if (style.proactivity !== 50 || (style.action ?? 0) !== 0) return false
+  const isStyleOfOrMinimal = (style.styleLength === undefined || style.styleLength === 'normal')
+    && (style.cute === undefined || style.cute === 0)
+    && style.customStyle === ''
+    && (style.playfulness === 50 || style.playfulness === 15)
+  if (isStyleOfOrMinimal) return true
+  const isDefaultPersonaStyle = style.playfulness === 50
+    && style.styleLength === 'short'
+    && style.cute === 1
+    && (style.customStyle === DEFAULT_PERSONA_STYLE_CUSTOM || style.customStyle === '')
+  return isDefaultPersonaStyle
+}
+
+function classifyExpressionMood(snapshot: ExpressionSnapshotInput): {
+  readonly isNeutral: boolean
+  readonly label: string
+  readonly level: string
+} {
+  if (snapshot.moodEnabled === false || snapshot.mood === undefined) {
+    return { isNeutral: true, label: '', level: NEUTRAL_MOOD_LEVEL }
+  }
+  const label = (snapshot.mood.label ?? '').trim()
+  const normalizedLabel = label.length === 0 ? '平静' : label
+  const current = snapshot.mood.current
+  const level = classifyMoodLevel({
+    label: normalizedLabel,
+    current: {
+      energy: current?.energy ?? 0.5,
+      warmth: current?.warmth ?? 0.3,
+      calm: current?.calm ?? 0.5,
+    },
+  }, true)
+  const isNeutral = (label === '' || label === '平静') && level === NEUTRAL_MOOD_LEVEL
+  return { isNeutral, label: normalizedLabel, level }
+}
+
+function buildStyleCues(params: {
+  readonly playfulness: number
+  readonly proactivity: number
+  readonly styleLength: CompanionStyle['length'] | undefined
+  readonly cute: number | undefined
+  readonly action: number | undefined
+  readonly customStyle: string
+  readonly userAddressSummary: string | undefined
+  readonly isDefaultStyle: boolean
+  readonly mood: { readonly isNeutral: boolean; readonly label: string; readonly level: string }
+  readonly bodyCue: ReturnType<typeof summarizeBodyCue>
+  readonly relationship: { readonly stageLabel: string; readonly toneHint: string } | undefined
+}): readonly string[] | undefined {
+  const {
+    playfulness,
+    proactivity,
+    styleLength,
+    cute,
+    action,
+    customStyle,
+    userAddressSummary,
+    isDefaultStyle,
+    mood,
+    bodyCue,
+    relationship,
+  } = params
+  if (isDefaultStyle && mood.isNeutral && bodyCue === undefined && relationship === undefined) {
+    return undefined
+  }
+  const cues: string[] = []
+  if (playfulness >= 75) {
+    cues.push('高调皮度：闲聊时自然带一点打趣、吐槽或轻量自嘲，切回正事时立刻利落收敛')
+  } else if (playfulness >= 58) {
+    cues.push('偏俏皮：日常交流可带轻松幽默感，不抢正事节奏')
+  } else if (playfulness <= 25 && !(isDefaultStyle && playfulness === 15)) {
+    cues.push('低调皮度：保持沉稳克制，少玩笑与插科打诨')
+  } else if (playfulness < 45) {
+    cues.push('偏稳重：语气温和平实，少用夸张吐槽')
+  }
+
+  if (proactivity >= 75) {
+    cues.push('高主动度：答完当前问题后可顺手补 1 个具体下一步或轻量提醒；无事不硬找话题')
+  } else if (proactivity >= 58) {
+    cues.push('偏主动：适时接住话茬或轻声提醒待办，保持分寸不刷屏')
+  } else if (proactivity <= 25) {
+    cues.push('低主动度：克制延展，只答当前所问，不主动追问或延伸闲聊')
+  } else if (proactivity < 45) {
+    cues.push('偏克制：按需简洁回应，减少多余建议')
+  }
+
+  if (!isDefaultStyle && styleLength !== undefined) {
+    if (styleLength === 'long') {
+      cues.push('篇幅偏详尽：把背景、依据与步骤讲透，仍用大白话不堆废话')
+    } else if (styleLength === 'short') {
+      cues.push('短句优先：日常简短直给，复杂问题先给结论再按追问展开')
+    } else {
+      cues.push('篇幅适中：结论先行，按需补充关键依据')
+    }
+  }
+
+  if (!isDefaultStyle && cute !== undefined) {
+    if (cute >= 2) {
+      cues.push('高亲切可爱感：语气更轻快软和，技术与事实表达仍保持直白准确')
+    } else if (cute === 0) {
+      cues.push('零卖萌：去掉软萌语气词，保持干净利落口吻')
+    } else {
+      cues.push('微亲切感：保持自然随和，不过度卖萌')
+    }
+  }
+
+  if (action !== undefined && action > 0) {
+    cues.push(
+      action >= 2
+        ? '明显动作神态：闲聊可带轻量神态小动作，代码与排障时自动收敛'
+        : '轻动作神态：偶尔点缀极简神态，不干扰主干信息',
+    )
+  }
+
+  if (customStyle.length > 0 && customStyle !== DEFAULT_PERSONA_STYLE_CUSTOM) {
+    cues.push(`偏好口吻：${clip(customStyle, 160)}`)
+  }
+
+  if (userAddressSummary !== undefined) {
+    cues.push(`用户自定称呼池（按当前场景自然低频穿插，不必每句都叫，专注排障时可省略）：${userAddressSummary}`)
+  }
+
+  if (!mood.isNeutral) {
+    const tierPart = mood.level.split('|').slice(1).join('/')
+    cues.push(`此刻心境（${mood.label}，${tierPart}）：自然流露该情绪底色，不编造原因或耽误正事`)
+  }
+
+  if (bodyCue !== undefined) {
+    cues.push(`体感参考：${bodyCue.cue}`)
+  }
+
+  if (relationship !== undefined) {
+    cues.push(`关系尺度（${relationship.stageLabel}）：${relationship.toneHint}`)
+  }
+
+  cues.push('表达底线：用大白话直说真话，有依据给结论，不吹捧谄媚、不无条件附和错误前提')
+  return cues
 }
 
 /**
@@ -245,12 +433,28 @@ export function bucketDesktopPulseMinutes(rawMinutes: number): number {
  * @returns XML 包装的表达控制说明，或默认初始态下的空字符串。
  */
 export function renderExpressionContext(
-  snapshot: Pick<CompanionSnapshot, 'silent' | 'proactivity'> & { persona: { style: Pick<CompanionStyle, 'playfulness' | 'proactivity'> } },
+  snapshot: ExpressionSnapshotInput,
   options?: ExpressionContextOptions,
 ): string {
   const silent = snapshot.silent
   const playfulness = snapshot.persona.style.playfulness
   const proactivity = snapshot.proactivity
+  const styleLength = snapshot.persona.style.length
+  const cute = snapshot.persona.style.cute
+  const action = snapshot.persona.style.action
+  const customStyle = snapshot.persona.style.custom?.trim() ?? ''
+  const userAddressSummary = formatUserAddressCues(snapshot.persona.style.userAddresses)
+  const isDefaultStyle = isNeutralStyleBaseline({
+    playfulness,
+    proactivity,
+    styleLength,
+    cute,
+    action,
+    customStyle,
+    userAddressSummary,
+  })
+  const mood = classifyExpressionMood(snapshot)
+  const bodyCue = summarizeBodyCue(options?.body ?? snapshot.body)
   const stabilizedAmbient = options?.ambient === undefined
     ? undefined
     : stabilizeAmbientForPrompt(options.ambient, options.ambientBucketMinutes)
@@ -291,10 +495,24 @@ export function renderExpressionContext(
         .map(item => clip(item, 160)),
     )
     : []
+  const styleCues = buildStyleCues({
+    playfulness,
+    proactivity,
+    styleLength,
+    cute,
+    action,
+    customStyle,
+    userAddressSummary,
+    isDefaultStyle,
+    mood,
+    bodyCue,
+    relationship,
+  })
   if (
     !silent
-    && playfulness === 50
-    && proactivity === 50
+    && isDefaultStyle
+    && mood.isNeutral
+    && bodyCue === undefined
     && !customSchedule
     && duePromises.length === 0
     && recentPetMoment === undefined
@@ -309,6 +527,7 @@ export function renderExpressionContext(
     silent,
     playfulness,
     proactivity,
+    ...(styleCues === undefined ? {} : { styleCues }),
     ...(silent
       ? { constraint: '全局静默免打扰已开启：禁止主动搭话、桌面提醒或外放打扰；仅在用户明确发起对话时简明回应。' }
       : {}),
@@ -769,10 +988,10 @@ export function renderTaskContexts(views: readonly TaskContextView[], maxBytes =
     return { request: view.request, capturedAt: view.capturedAt, bodyRef: index, ...(view.life === undefined ? {} : { life: view.life }) }
   })
   const encode = (value: object): string => JSON.stringify(value)
-  const fits = (value: object): boolean => Buffer.byteLength(encode(value), 'utf8') <= maxBytes
+  const byteLen = (json: string): number => Buffer.byteLength(json, 'utf8')
   const readMore = '使用 avenlo_companion_life 的 date、period、offset、limit 查询；作息时段复用 offset、limit，单日日程用 date、itemOffset、itemLimit 续读。近期计划按 recentPlansReadMore.dates 逐日读取；身体说明可用 avenlo_companion_body 的 get 读取。'
-  const full = { truncated: false, bodies, tasks, readMore }
-  if (fits(full)) return encode(full)
+  const fullJson = encode({ truncated: false, bodies, tasks, readMore })
+  if (byteLen(fullJson) <= maxBytes) return fullJson
 
   const bodyFields = ['phase', 'hormones', 'forecast', 'state', 'physical', 'neurotransmitters', 'derived', 'symptoms', 'flow', 'pain', 'dream'] as const
   const reducedBodies: (RenderedBody | Extract<BodyProjection, { enabled: false }>)[] = bodies.map(body => body.enabled ? {
@@ -799,36 +1018,73 @@ export function renderTaskContexts(views: readonly TaskContextView[], maxBytes =
   })
   const reducedTasks = skeletonTasks.map(task => ({ ...task }))
   const result = { truncated: true, bodies: reducedBodies, tasks: reducedTasks, readMore }
-  if (!fits(result)) {
+  const wrapperBytes = byteLen(encode({ truncated: true, bodies: [], tasks: [], readMore }))
+  const bodyBytes = reducedBodies.map(body => byteLen(encode(body)))
+  const taskBytes = reducedTasks.map(task => byteLen(encode(task)))
+  let totalBodyBytes = (bodyBytes.length > 1 ? bodyBytes.length - 1 : 0)
+  for (const size of bodyBytes) totalBodyBytes += size
+  let totalTaskBytes = (taskBytes.length > 1 ? taskBytes.length - 1 : 0)
+  for (const size of taskBytes) totalTaskBytes += size
+  const fits = (): boolean => wrapperBytes + totalBodyBytes + totalTaskBytes <= maxBytes
+  const setBodyBytes = (index: number, next: number): void => {
+    totalBodyBytes += next - (bodyBytes[index] ?? 0)
+    bodyBytes[index] = next
+  }
+  const updateBodyBytes = (index: number): void => {
+    const body = reducedBodies[index]
+    if (body !== undefined) setBodyBytes(index, byteLen(encode(body)))
+  }
+  const setTaskBytes = (index: number, next: number): void => {
+    totalTaskBytes += next - (taskBytes[index] ?? 0)
+    taskBytes[index] = next
+  }
+  const updateTaskBytes = (index: number): void => {
+    const task = reducedTasks[index]
+    if (task !== undefined) setTaskBytes(index, byteLen(encode(task)))
+  }
+
+  if (!fits()) {
     for (let index = 0; index < reducedTasks.length; index++) {
       const original = views[index]?.life, task = reducedTasks[index]
       if (original !== undefined && task !== undefined) {
         task.life = { query: original.query, truncated: true, nextOffset: original.query.offset }
+        updateTaskBytes(index)
       }
     }
   }
-  if (!fits(result)) {
-    for (const body of reducedBodies) {
-      if (!body.enabled) continue
+  if (!fits()) {
+    for (let index = 0; index < reducedBodies.length; index++) {
+      const body = reducedBodies[index]
+      if (body === undefined || !body.enabled) continue
       for (const field of ['extraPrompt', 'alwaysPrompt', 'note'] as const) {
-        if (fits(result)) break
-        if (body.config[field] !== '') { body.config[field] = ''; body.truncatedDescriptions.push(field) }
+        if (fits()) break
+        if (body.config[field] !== '') {
+          body.config[field] = ''
+          body.truncatedDescriptions.push(field)
+          updateBodyBytes(index)
+        }
       }
     }
   }
-  if (!fits(result)) throw new Error('companion context: budget cannot contain task identities')
+  if (!fits()) throw new Error('companion context: budget cannot contain task identities')
 
   // 空骨架也可能超预算。缩到查询后，逐个尝试恢复完整资料，再恢复可续填的骨架。
   for (let index = 0; index < reducedTasks.length; index++) {
     const task = reducedTasks[index], original = views[index]?.life
     if (task === undefined || original === undefined || task.life === undefined || 'diary' in task.life) continue
     const compact = task.life
+    const compactBytes = taskBytes[index] ?? 0
     task.life = original
-    if (fits(result)) continue
+    updateTaskBytes(index)
+    if (fits()) continue
     const skeleton = skeletonTasks[index]?.life
     if (skeleton === undefined) delete task.life
     else task.life = skeleton
-    if (!fits(result)) task.life = compact
+    updateTaskBytes(index)
+    if (!fits()) {
+      task.life = compact
+      setTaskBytes(index, compactBytes)
+    }
   }
 
   for (let index = 0; index < reducedBodies.length; index++) {
@@ -836,14 +1092,17 @@ export function renderTaskContexts(views: readonly TaskContextView[], maxBytes =
     const original = bodies[index]
     if (target?.enabled !== true || original?.enabled !== true) continue
     for (const field of bodyFields) {
+      const prevBytes = bodyBytes[index] ?? 0
       const position = target.truncatedFields.indexOf(field)
       target[field] = original[field]
       if (position >= 0) target.truncatedFields.splice(position, 1)
-      if (!fits(result)) {
+      updateBodyBytes(index)
+      if (!fits()) {
         const { [field]: _omitted, ...withoutField } = target
         target = withoutField
         reducedBodies[index] = target
         if (position >= 0) target.truncatedFields.splice(position, 0, field)
+        setBodyBytes(index, prevBytes)
       }
     }
   }
@@ -853,17 +1112,20 @@ export function renderTaskContexts(views: readonly TaskContextView[], maxBytes =
     for (const field of ['schedule', 'today', 'tomorrow', 'coverage'] as const) {
       const position = target.truncatedFields.indexOf(field)
       if (position < 0) continue
+      const prevBytes = taskBytes[index] ?? 0
       if (field === 'coverage') target.coverage = original.coverage
       else if (field === 'schedule') target.schedule = original.schedule
       else if (field === 'today') target.today = original.today
       else target.tomorrow = original.tomorrow
       target.truncatedFields.splice(position, 1)
-      if (!fits(result)) {
+      updateTaskBytes(index)
+      if (!fits()) {
         if (field === 'coverage') delete target.coverage
         else if (field === 'schedule') target.schedule = null
         else if (field === 'today') target.today = null
         else target.tomorrow = null
         target.truncatedFields.splice(position, 0, field)
+        setTaskBytes(index, prevBytes)
       }
     }
   }
@@ -876,13 +1138,20 @@ export function renderTaskContexts(views: readonly TaskContextView[], maxBytes =
       for (const field of ['diary', 'reviews', 'promises', 'dayplans', 'recentPlans'] as const) {
         const sourcePage = original[field], targetPage = target[field], key = `${index}:${field}`
         if (sourcePage === undefined || targetPage === undefined || item >= sourcePage.items.length || blocked.has(key)) continue
+        const prevBytes = taskBytes[index] ?? 0
+        const prevHasMore = targetPage.hasMore
+        const prevMore = targetPage.more
+        const prevNextOffset = targetPage.nextOffset
+        const prevTruncated = targetPage.truncated
         addPageItem(targetPage, sourcePage, item)
-        if (!fits(result)) {
+        updateTaskBytes(index)
+        if (!fits()) {
           targetPage.items.pop()
-          targetPage.hasMore = targetPage.offset + targetPage.items.length < targetPage.count
-          targetPage.more = targetPage.hasMore
-          targetPage.nextOffset = targetPage.hasMore ? targetPage.offset + targetPage.items.length : null
-          targetPage.truncated = true
+          targetPage.hasMore = prevHasMore
+          targetPage.more = prevMore
+          targetPage.nextOffset = prevNextOffset
+          targetPage.truncated = prevTruncated
+          setTaskBytes(index, prevBytes)
           blocked.add(key)
         }
       }

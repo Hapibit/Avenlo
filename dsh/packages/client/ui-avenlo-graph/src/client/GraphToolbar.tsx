@@ -1,6 +1,6 @@
 /** Top graph toolbar, hierarchy breadcrumbs, switcher/overflow menus, rename modal, and version recovery bars. */
 import type { GraphSummaryItem } from '@deepseek-ai/dsh-avenlo-graph/types'
-import { Button, Input, MenuSurface, Modal } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Input, isImeComposing, MenuSurface, Modal } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type * as React from 'react'
 import { createPortal } from 'react-dom'
@@ -14,7 +14,6 @@ import {
   friendlyGraphTitle,
   GRAPH_MENU_HEIGHT,
   GRAPH_MENU_WIDTH,
-  isImeComposing,
   isLegacySessionSlug,
   LAYOUT_MENU_HEIGHT,
   LAYOUT_MENU_WIDTH,
@@ -97,9 +96,9 @@ export interface GraphToolbarProps {
 export function GraphToolbar(props: GraphToolbarProps): React.JSX.Element {
   const {
     t, selection, workspaceFilePath, displayTitle, dirty, graphMenuOpen, exportMenuOpen, moreMenuOpen,
-    shapeMenuOpen = false, templateMenuOpen = false, layoutMenuOpen = false, sendMenuOpen = false, searchOpen = false,
+    shapeMenuOpen = false, layoutMenuOpen = false, sendMenuOpen = false, searchOpen = false,
     graphButtonRef, exportButtonRef, moreButtonRef, layoutButtonRef, searchButtonRef, immediateParent, linkedGraph, linkedNodeId,
-    canCreateChildGraph, canExport, canUndo, canRedo, onToggleGraphMenu, onAddNode, onOpenShapeMenu, onOpenTemplateMenu,
+    canCreateChildGraph, canExport, canUndo, canRedo, onToggleGraphMenu, onAddNode, onOpenShapeMenu,
     onOpenLinkedGraph, onCreateChildGraph, onUndo, onRedo, onAutoLayout, onToggleLayoutMenu, onOpenSearch, onSave,
     onToggleExportMenu, onOpenSendMenu, onToggleMoreMenu,
   } = props
@@ -193,18 +192,6 @@ export function GraphToolbar(props: GraphToolbarProps): React.JSX.Element {
             onOpenShapeMenu(rect.left, rect.bottom + 6)
           }}
         ><ShapeIcon /></button>
-        <button
-          type="button"
-          title={t('templateMenuTitle')}
-          aria-label={t('templateMenuTitle')}
-          aria-haspopup="menu"
-          aria-expanded={templateMenuOpen}
-          data-open={templateMenuOpen ? '' : undefined}
-          onClick={(event) => {
-            const rect = event.currentTarget.getBoundingClientRect()
-            onOpenTemplateMenu(rect.left, rect.bottom + 6)
-          }}
-        ><TemplateIcon /></button>
         <span className={css.toolbarDivider} aria-hidden="true" />
         {immediateParent !== undefined && (
           <button
@@ -517,7 +504,9 @@ export function GraphToolbarOverlays(props: GraphToolbarOverlaysProps): React.JS
     exportMenuRef.current?.focus({ preventScroll: true })
     const onPointerDown = (event: MouseEvent): void => {
       const target = event.target as Node | null
-      if (target !== null && (exportMenuRef.current?.contains(target) === true || exportButtonRef.current?.contains(target) === true)) return
+      const insideMenu = target !== null && exportMenuRef.current?.contains(target) === true
+      const insideButton = target !== null && exportButtonRef.current?.contains(target) === true
+      if (insideMenu || insideButton) return
       onCloseExportMenu()
     }
     const onKeyDown = (event: KeyboardEvent): void => {

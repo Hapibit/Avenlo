@@ -27,14 +27,16 @@ kind: "package-bundle"
 <a id="workspace-scoping-caching-and-self-healing"></a>
 ## 工作区作用域、缓存与自愈
 
-默认 `./raglite` 模式下，每个已登记工作区在 Host 私有目录通过常驻 Worker 池（`node:sqlite`）维护 `raglite-sqlite-v1.sqlite`（FTS5 + Float32 词向量）与不可变原件槽位，按 16 上限 LRU 淘汰并释放过期存储；每个 Worker 同时维护有界 LRU 稠密向量矩阵缓存（`8` 项 / `32 MiB`，随修订替换、移除或数据库关闭立即失效），并支持基于 `SharedArrayBuffer` 的协作式读取消。可选 `./codfish` 入口针对全工作区目录扫描采用 `size + mtimeMs + ctimeMs`（避开 `>2s` 近期写入竞态窗口）增量快路径，并将快照读取、缺失词向量扫描、检索与写入统一留在同一常驻 Worker 池中执行（同样支持 `SharedArrayBuffer` 读取消）。
+默认 `./raglite` 模式下，每个已登记工作区在 Host 私有目录通过常驻 Worker 池（`node:sqlite`）维护 `raglite-sqlite-v1.sqlite`（FTS5 + Float32 词向量）与不可变原件槽位，按 16 上限 LRU 淘汰并释放过期存储；每个 Worker 同时维护有界 LRU 稠密向量矩阵缓存（`8` 项 / `32 MiB`，随修订替换、移除或数据库关闭立即失效），并支持基于 `SharedArrayBuffer` 的协作式读取消。多资料库挂载（`src/access.ts` 与 `src/raglite/multi-access.ts` 中的 `KnowledgeLibraryAccessManager`，经 `avenloKnowledge` Remote 暴露 `listLibraries`、`createLibrary`、`renameLibrary`、`deleteLibrary`、`workspaceLibraries` 与 `setWorkspaceLibraries`）支持拥有者创建独立命名 RAGLite 资料库并挂载到任意工作区（含默认写入库 `defaultLibraryId`）、在无工作区的 `forGlobal()` 视图跨库检索，并通过带分数下限的多库 RRF（`fuseMultiLibraryHits`）融合结果。可选 `./codfish` 入口针对全工作区目录扫描采用 `size + mtimeMs + ctimeMs`（避开 `>2s` 近期写入竞态窗口）增量快路径，并将快照读取、缺失词向量扫描、检索与写入统一留在同一常驻 Worker 池中执行（同样支持 `SharedArrayBuffer` 读取消）。
+
+可选交叉编码器精排（`src/rerank.ts`，动态 `Config` 字段 `rerankMode`：`'off' | 'local' | 'bailian'`、`localRerank` 与 `bailianRerank`）支持通过本机环回精排接口（`resolveLocalRerankConfig` / `createLocalRerankProvider`）或工作区显式授权的北京／新加坡阿里云百炼精排接口（`createBailianRerankProvider`）对有界 RRF 候选重排，单段截断至 `2,000` 字符并受 `RERANK_TIMEOUT_MS`（`3,500 ms`）硬超时约束，超时或上游故障时无感降级回 RRF（标记 `rerankDegraded: true`）。设置页连通性自检由 `testEmbeddingConnection`（`src/embedding-probe.ts`，同时在包入口与 `avenloKnowledge` Remote 暴露）执行防 SSRF 与凭据脱敏探测（`redirect: 'error'`、`credentials: 'omit'`、超时 `<= 8,000 ms`、所有错误路径经 `redactEmbeddingProbeSecrets` 清洗），返回向量维度 `dimensions` 与耗时 `latencyMs`。
 
 显式挂载 `./ragflow` 连接器时，可在「设置 → 知识库」配置外部 RAGFlow 地址与 API 密钥（或使用 `RAGFLOW_BASE_URL` 与 `RAGFLOW_API_KEY`）。内置多容器 Docker 编排与对应设置页本地服务按钮已移除，旧版启停状态接口保留兼容返回 `unavailable`，由用户直接连接外部独立服务。
 
 <a id="multi-format-and-pdf-extraction"></a>
 ## 多格式与 PDF 正文提取
 
-本地摄取在工作区规范边界内解析 PDF、DOCX、PPTX、XLSX、CSV/TSV、Markdown 与纯文本，并在配置本机 OCR 时按页识别扫描 PDF。在默认 `./raglite` 下，上传原件按 `.avenlo/knowledge/` 逻辑路径入库，提供 SHA-256 与 UUIDv4 发布修订绑定、设置页更新版本与确认删除、及聊天与检索面板的物理页 PDF 预览。
+本地摄取在工作区规范边界内解析 PDF、DOCX、PPTX、XLSX、CSV/TSV、Markdown 与纯文本，同时对 OOXML 压缩包施加解压体积上限（`MAX_OFFICE_UNCOMPRESSED_BYTES`）与 XML 嵌套深度上限（`MAX_OFFICE_XML_DEPTH = 64`），并在配置本机 OCR 时按页识别扫描 PDF。PDF 摄取提取原生 `pdfjs` 书签目录（`extractPdfOutline`、`extractDocumentOutline`、`buildPdfPageSectionMap`）写入分片 `section` 字段以激活 BM25F 章节加权（`section: 2.0`），标注图表密集页（`detectVisualDensePdfPage`、`visualHint`），并通过线性时间校验器 `verifyCitationSpans`（`src/raglite/citations.ts`）核验引文片段。在默认 `./raglite` 下，上传原件按 `.avenlo/knowledge/` 逻辑路径入库，提供 SHA-256 与 UUIDv4 发布修订绑定、设置页更新版本与确认删除、及聊天与检索面板的物理页 PDF 预览。
 
 <a id="source-reuse"></a>
 ## 来源复用
@@ -50,7 +52,7 @@ kind: "package-bundle"
 
 #### 模型看到什么
 
-根会话获得 `avenlo_kb_status`、`avenlo_kb_sync`、`avenlo_kb_search` 和 `avenlo_kb_read`。在默认 `./raglite` 后端下，`avenlo_kb_search` 与 `avenlo_kb_read` 返回绑定 `.avenlo/knowledge/` 逻辑路径、原件 SHA-256、UUIDv4 `revisionId`、物理 PDF 页码或工作表／行号坐标的已核实正文分片，并在复合规则或例外跨分片时附带相邻 `supportingHits`；`avenloKnowledgeCitations` 元数据仅驱动前端物理页预览而不进入提示词正文。可选 `./codfish` 按工作区相对路径、原件 SHA-256 与页码、工作表或行号核验全目录文件，纯远端 `./ragflow` 则返回绑定数据集的 `documentId`、`chunkId` 及服务端报告的 PDF 页码。
+根会话首轮常驻获得 `avenlo_kb_search`、`avenlo_kb_read` 与 `avenlo_kb_outline`，并获得 `avenlo_kb_status` 与 `avenlo_kb_sync`（挂载可选 `ctx.avenloToolDeferral` 时延迟注册）。在默认 `./raglite` 后端下，`avenlo_kb_outline` 在深读前返回文档目录与章节结构，`avenlo_kb_search` 与 `avenlo_kb_read` 返回绑定 `.avenlo/knowledge/` 逻辑路径、原件 SHA-256、UUIDv4 `revisionId`、物理 PDF 页码或工作表／行号坐标的已核实正文分片、复合规则跨分片时的相邻 `supportingHits`，以及确定性引文片段核验（查询含数值/条款时的 `queryTokenGrounding` 与向 `avenlo_kb_read` 传入 `verify_claim` 时的 `citationVerification`）；`avenloKnowledgeCitations` 元数据仅驱动前端物理页预览而不进入提示词正文。可选 `./codfish` 按工作区相对路径、原件 SHA-256 与页码、工作表或行号核验全目录文件，纯远端 `./ragflow` 则返回绑定数据集的 `documentId`、`chunkId` 及服务端报告的 PDF 页码。
 
 #### Token 影响
 

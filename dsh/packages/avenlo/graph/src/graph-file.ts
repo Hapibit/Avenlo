@@ -240,13 +240,53 @@ export function prepareGraphToolWrite(text: string): { graph: GraphRecord; text:
   return parseGraph(text, true)
 }
 
+/**
+ * 直接校验已解析的图 JSON 对象并在需要时执行单次自动布局与序列化，
+ * 避免调用方重复执行 `JSON.stringify` + `JSON.parse` 二次校验。
+ * @param value - 已解析或就地修补后的原始图对象。
+ * @param options - 可选缺失坐标布局开关与未变更时的原文复用。
+ * @returns 校验/布局后的图记录与规范化 JSON 文本。
+ */
+export function prepareGraphObjectWrite(
+  value: unknown,
+  options?: { readonly fillMissingCoordinates?: boolean; readonly originalText?: string },
+): { graph: GraphRecord; text: string } {
+  return validateAndPrepareGraphValue(value, options?.fillMissingCoordinates ?? true, options?.originalText)
+}
+
+let jsonParseCalls = 0
+let layoutCompoundCalls = 0
+let validateCalls = 0
+
+/**
+ * Return read-only graph JSON parse / validation / compound layout counters for tests.
+ * @returns Parse, validation, and compound-layout invocation counts.
+ */
+export function getGraphWritePerfStats(): {
+  readonly jsonParseCalls: number
+  readonly validateCalls: number
+  readonly layoutCompoundCalls: number
+} {
+  return { jsonParseCalls, validateCalls, layoutCompoundCalls }
+}
+
 function parseGraph(text: string, fillMissingCoordinates: boolean): { graph: GraphRecord; text: string } {
+  jsonParseCalls += 1
   let value: unknown
   try {
     value = JSON.parse(text)
   } catch (error) {
     throw new Error(`图文件不是合法 JSON：${error instanceof Error ? error.message : String(error)}`)
   }
+  return validateAndPrepareGraphValue(value, fillMissingCoordinates, text)
+}
+
+function validateAndPrepareGraphValue(
+  value: unknown,
+  fillMissingCoordinates: boolean,
+  originalText?: string,
+): { graph: GraphRecord; text: string } {
+  validateCalls += 1
   if (!isJsonObject(value)) throw new Error('图文件顶层必须是对象。')
   if (value.format !== 'avenlo-graph') throw new Error('图文件 format 必须是 "avenlo-graph"。')
   if (value.version !== 1) throw new Error('图文件 version 必须是数字 1。')
@@ -315,6 +355,7 @@ function parseGraph(text: string, fillMissingCoordinates: boolean): { graph: Gra
   if (fillMissingCoordinates && value.nodes.length > 0 && (runDagAutoLayout || hasStructuredCompound)) {
     const typedNodes = value.nodes as Array<Record<string, unknown>>
     if (runDagAutoLayout) {
+      layoutCompoundCalls += 1
       const laidOut = layoutCompoundGraph(
         {
           nodes: typedNodes.map(node => ({
@@ -414,7 +455,7 @@ function parseGraph(text: string, fillMissingCoordinates: boolean): { graph: Gra
     edges: value.edges,
     ...(extra === undefined ? {} : { extra }),
   }
-  return { graph, text: normalized ? `${JSON.stringify(value)}\n` : text }
+  return { graph, text: originalText !== undefined && !normalized ? originalText : `${JSON.stringify(value)}\n` }
 }
 
 /**

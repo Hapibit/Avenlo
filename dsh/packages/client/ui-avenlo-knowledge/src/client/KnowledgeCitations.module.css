@@ -8,15 +8,27 @@
 }
 
 .citation {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  min-block-size: 26px;
   max-width: 100%;
-  padding: 4px 8px;
+  padding: 4px 10px;
   border: 0.5px solid var(--dsw-alias-border-l3);
   border-radius: var(--dsw-radius-sm);
   color: var(--dsw-alias-label-primary);
   background: var(--dsw-alias-bg-layer-1);
   font: inherit;
+  font-size: 12px;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
   cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 100ms ease-out;
+}
+
+.citation:active:not(:disabled) {
+  transform: scale(0.98);
 }
 
 .citation:focus-visible {
@@ -44,8 +56,14 @@
   overflow: hidden;
 }
 
+.preview:modal {
+  overscroll-behavior: contain;
+}
+
 .preview::backdrop {
   background: var(--dsw-alias-bg-mask-3);
+  overflow: hidden;
+  overscroll-behavior: contain;
 }
 
 .header {
@@ -92,8 +110,12 @@
 }
 
 .studyChip {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  min-block-size: 26px;
   max-width: 100%;
-  padding: 3px 9px;
+  padding: 3px 10px;
   border: 0.5px solid var(--dsw-alias-border-l3);
   border-radius: 999px;
   corner-shape: round;
@@ -104,6 +126,11 @@
   line-height: 1.4;
   overflow-wrap: anywhere;
   cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 100ms ease-out;
+}
+
+.studyChip:active:not(:disabled) {
+  transform: scale(0.98);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -180,4 +207,16 @@
 .prefillErrorText {
   margin: 0;
   color: var(--dsw-alias-state-error-primary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .citation,
+  .studyChip {
+    transition: opacity 120ms ease;
+  }
+
+  .citation:active:not(:disabled),
+  .studyChip:active:not(:disabled) {
+    transform: none;
+  }
 }

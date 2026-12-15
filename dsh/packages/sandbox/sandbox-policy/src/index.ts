@@ -10,12 +10,12 @@
  * model history, so replay reconstructs the same mode and root the enforcing
  * consumers resolve without rewriting the stable system prompt.
  *
- * Enforcing filesystem, one-shot bash, and terminal backends read the SAME
- * resolved policy here. The context describes that policy without inventorying
- * capabilities, while each backend retains its own enforcement dialect and each
- * tool owns its operation-specific denial and escalation guidance. The service
- * reads session state once at each operation boundary; executors and providers
- * remain session-free.
+ * Structured file tools read file policy via `resolveFilePolicy`; raw process
+ * executors (bash, terminal, PTC) read `resolve` under `restrictProcesses`
+ * read-only clamps. The context describes that file policy without inventorying
+ * capabilities, while each backend keeps its dialect and each tool owns its
+ * denial/escalation guidance. The service reads session state once at each
+ * operation boundary; executors and providers remain session-free.
  *
  * @module @deepseek-ai/dsh-sandbox-policy
  */
@@ -78,6 +78,9 @@ export interface Config {
   workspaceRoot?: string
 }
 
+/** Deployment sandbox policy after schema defaults have been applied. */
+type ResolvedConfig = Config & { mode: SandboxMode }
+
 /** Inputs that select the sandbox policy for one capability call. */
 export interface SandboxPolicyRequest {
   /** Calling session; its immutable cwd becomes the workspace boundary. */
@@ -115,12 +118,13 @@ export type ProcessReadOnlyRestriction = (session: Session) => boolean
 /**
  * The sandbox-policy service (`ctx.sandboxPolicy`). Owns the deployment
  * default mode, fallback workspace root, and current request-time policy
- * section. Tool layers call {@link resolve} for each execution so a session's
- * mode log and immutable cwd travel together to every enforcing capability.
+ * section. Structured file tools call {@link resolveFilePolicy} and raw process
+ * executors call {@link resolve} for each execution so a session's mode log
+ * and immutable cwd travel together to every enforcing capability.
  */
 export class SandboxPolicyService extends Service {
   // Inline schema call: the config catalog walks `static Config` statically.
-  static Config: z<Config> = z.object({
+  static Config: z<Config, ResolvedConfig> = z.object({
     mode: z.union(['read-only', 'workspace-write', 'danger-full-access'] as const).default('read-only'),
     // No schema default: process.cwd() is resolved in the constructor so the
     // stored root is always absolute regardless of how it was supplied.
@@ -198,11 +202,9 @@ export class SandboxPolicyService extends Service {
 
   constructor(ctx: Context, config: Config) {
     super(ctx, 'sandboxPolicy')
-    // schemastery (static Config) already filled `mode`; the cast records that
-    // runtime fact. `workspaceRoot` has NO schema default, so its fallback to
-    // the process cwd is real branching, resolved absolute either way.
-    this.defaultMode = config.mode as SandboxMode
-    this.workspaceRoot = resolveWorkspaceRoot(config.workspaceRoot ?? process.cwd())
+    const resolved = SandboxPolicyService.Config(config)
+    this.defaultMode = resolved.mode
+    this.workspaceRoot = resolveWorkspaceRoot(resolved.workspaceRoot ?? process.cwd())
 
     ctx.sessionProjections.register({
       key: 'sandboxMode',
@@ -220,7 +222,7 @@ export class SandboxPolicyService extends Service {
           const session = context.agent?.session
           return session === undefined
             ? ''
-            : renderPolicyContext(this.resolve({ session }))
+            : renderPolicyContext(this.resolveFilePolicy({ session }))
         },
       })
     })
@@ -237,9 +239,22 @@ export class SandboxPolicyService extends Service {
    * @returns the fully resolved per-call mode and absolute workspace root.
    */
   resolve(request: SandboxPolicyRequest = {}): SandboxExecutionPolicy {
+    const filePolicy = this.resolveFilePolicy(request)
+    const mode: SandboxMode = this.requiresReadOnlyProcess(request.session) ? 'read-only' : filePolicy.mode
+    return mode === filePolicy.mode ? filePolicy : { ...filePolicy, mode }
+  }
+
+  /**
+   * Resolve the ordinary file-tool policy for one capability call without clamping
+   * by process-only {@link restrictProcesses} contributions. An approved explicit
+   * mode outranks the session's last `sandbox/mode` event, which outranks the
+   * deployment default.
+   * @param request - optional session and approved mode override.
+   * @returns the file-tool execution policy and absolute workspace root.
+   */
+  resolveFilePolicy(request: SandboxPolicyRequest = {}): SandboxExecutionPolicy {
     const { session } = request
-    const baseMode = request.mode ?? (session === undefined ? undefined : this.overrideOf(session)) ?? this.defaultMode
-    const mode: SandboxMode = this.requiresReadOnlyProcess(session) ? 'read-only' : baseMode
+    const mode = request.mode ?? (session === undefined ? undefined : this.overrideOf(session)) ?? this.defaultMode
     return {
       mode,
       workspaceRoot: resolveWorkspaceRoot(session?.header.cwd ?? this.workspaceRoot),

@@ -11,6 +11,7 @@ import {
   Menu,
   Modal,
   Toast,
+  writeClipboard,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import css from './SupportMenu.module.css'
@@ -125,25 +126,21 @@ export function SupportMenu({
     const isDiagnosticsOnly = !hasFeedbackBody && includeDiagnostics
     const payload = buildFeedbackPayload(feedbackDraft, includeDiagnostics, t)
     setCopying(true)
-    try {
-      /* oxlint-disable-next-line typescript/no-unnecessary-condition */
-      if (typeof navigator === 'undefined' || typeof navigator.clipboard?.writeText !== 'function') {
-        throw new Error('Clipboard API unavailable')
-      }
-      await navigator.clipboard.writeText(payload)
-      if (feedbackSession.current !== session) return
-      setCopying(false)
-      setFeedbackDraft('')
-      setActiveModal(null)
-      showToast(isDiagnosticsOnly ? t('feedbackDiagnosticsCopied') : t('feedbackCopied'), 'success')
-    } catch {
-      if (feedbackSession.current !== session) return
-      setCopying(false)
+    const copied = await writeClipboard(payload)
+    if (feedbackSession.current !== session) return
+    setCopying(false)
+    if (!copied) {
       showToast(t('feedbackCopyFailed'))
+      return
     }
+    setFeedbackDraft('')
+    setActiveModal(null)
+    showToast(isDiagnosticsOnly ? t('feedbackDiagnosticsCopied') : t('feedbackCopied'), 'success')
   }
 
-  const diagnosticsPreview = includeDiagnostics ? buildDiagnosticsBlock(t) : ''
+  const diagnosticsPreview = activeModal === 'feedback' && includeDiagnostics
+    ? buildDiagnosticsBlock(t)
+    : ''
 
   return (
     <div className={css.root}>

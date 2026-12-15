@@ -62,13 +62,20 @@ class MemoryPngAttachmentStore extends AttachmentStore {
   }
 
   override async readImage(ref: ImageAttachmentRef): Promise<StoredImageAttachment> {
-    return { ref, data: new Uint8Array([137, 80, 78, 71]) }
+    return { ref, data: VALID_PNG }
   }
 }
 
 const VALID_PNG = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
   0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+  0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+  0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41,
+  0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+  0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+  0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+  0x42, 0x60, 0x82,
 ])
 
 const cleanups: Array<() => Promise<void>> = []
@@ -104,24 +111,59 @@ describe('avenlo_observe_screen detail resolution budget', () => {
     }))
     ctx.llm.registerAdapter(['mock'], new ImageCapableAdapter())
 
-    const observedScripts: string[] = []
+    const observedMaxDims: Array<number | undefined> = []
     let nextDimensions: { width: number; height: number } = { width: 1568, height: 882 }
     const winBackend = observation.createLocalObservationBackend({
       platform: 'win32',
-      execPowerShell: async (cmd) => {
-        if (cmd.includes('AvenloWin32Capture')) {
-          observedScripts.push(cmd)
-          return JSON.stringify({
-            ok: true,
-            width: nextDimensions.width,
-            height: nextDimensions.height,
-            pngBase64: VALID_PNG.toString('base64'),
-          })
-        }
-        return JSON.stringify([
-          { Id: 512, ProcessName: 'Code', MainWindowTitle: 'Avenlo Workspace' },
-        ])
-      },
+      loadCuaDriver: async () => ({
+        CuaDriver: {
+          create: () => ({
+            isAvailable: () => true,
+            metadata: async () => ({ driverVersion: '0.28.0', contractVersion: '1' }),
+            listToolsJson: async () => '{"tools":[]}',
+            listWindows: async () => ({
+              windows: [
+                {
+                  windowId: 5120n,
+                  pid: 512,
+                  appName: 'Code',
+                  title: 'Avenlo Workspace',
+                  bounds: { x: 0, y: 0, width: nextDimensions.width, height: nextDimensions.height },
+                  isOnScreen: true,
+                },
+              ],
+            }),
+            getWindowState: async (input) => {
+              observedMaxDims.push(input.maxDimension)
+              return {
+                pid: input.pid,
+                windowId: input.windowId,
+                screenshotWidth: nextDimensions.width,
+                screenshotHeight: nextDimensions.height,
+                images: [{ mimeType: 'image/png', dataBase64: VALID_PNG.toString('base64') }],
+              }
+            },
+            click: async () => ({ effect: 0, route: 0 }),
+            drag: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            typeText: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            pressKey: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            hotkey: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            scroll: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            moveCursor: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            callTool: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+            shutdown: async () => {},
+          }),
+        },
+        ActionTarget: {
+          Window: class { constructor(readonly inner: { readonly pid: number; readonly windowId: bigint }) {} },
+          Desktop: class { constructor(readonly inner: { readonly displayId: string }) {} },
+        },
+        ClickPosition: {
+          Element: class { constructor(readonly inner: { readonly elementToken: string }) {} },
+          Coordinates: class { constructor(readonly inner: { readonly x: number; readonly y: number }) {} },
+        },
+        InputDeliveryMode: { Background: 0, Foreground: 1 },
+      }),
     })
     cleanups.push(async () => { winBackend.dispose?.() })
 
@@ -129,7 +171,7 @@ describe('avenlo_observe_screen detail resolution budget', () => {
     nextDimensions = { width: 2560, height: 1440 }
     const direct = await winBackend.inspectScreen({ target: 'Code' }, new AbortController().signal)
     expect(direct.screenshotWidth).toBe(2560)
-    expect(observedScripts[0]).toContain('$maxDim = 4096')
+    expect(observedMaxDims[0]).toBe(4096)
 
     ctx.provide('avenloObservationBackend', winBackend)
     await ctx.plugin(observation)
@@ -155,7 +197,7 @@ describe('avenlo_observe_screen detail resolution budget', () => {
       signal: new AbortController().signal,
     })
     expect(omittedRes.isError).toBe(false)
-    expect(observedScripts[1]).toContain('$maxDim = 1568')
+    expect(observedMaxDims[1]).toBe(1568)
     expect(JSON.parse((omittedRes.value as { result: string }).result)).toMatchObject({
       screenshotAttachmentId: 'detail-shot-1',
       untrustedUiWarning: observation.UNTRUSTED_UI_WARNING,
@@ -171,7 +213,7 @@ describe('avenlo_observe_screen detail resolution budget', () => {
       signal: new AbortController().signal,
     })
     expect(oversizedStandard.isError).toBe(false)
-    expect(observedScripts[2]).toContain('$maxDim = 1568')
+    expect(observedMaxDims[2]).toBe(1568)
     const oversizedValue = oversizedStandard.value as { result: string; image?: unknown }
     expect(oversizedValue.image).toBeUndefined()
     const oversizedPayload = JSON.parse(oversizedValue.result) as {
@@ -184,7 +226,7 @@ describe('avenlo_observe_screen detail resolution budget', () => {
     expect(oversizedPayload.elementsSummary).toContain('已回退为纯窗口元数据')
     expect(oversizedPayload.untrustedUiWarning).toBe(observation.UNTRUSTED_UI_WARNING)
 
-    // 3. Explicit detail='high' allows 4096 (e.g. 3840x2160)
+    // 3. Explicit detail='high' allows 4096 (e.g. 3840x2160) with a distinct PNG payload to bypass SHA-256 frame dedup.
     nextDimensions = { width: 3840, height: 2160 }
     const highRes = await ctx.tools.execute({
       name: 'avenlo_observe_screen',
@@ -194,10 +236,22 @@ describe('avenlo_observe_screen detail resolution budget', () => {
       signal: new AbortController().signal,
     })
     expect(highRes.isError).toBe(false)
-    expect(observedScripts[3]).toContain('$maxDim = 4096')
+    expect(observedMaxDims[3]).toBe(4096)
     expect(JSON.parse((highRes.value as { result: string }).result)).toMatchObject({
-      screenshotAttachmentId: 'detail-shot-2',
+      screenshotAttachmentId: 'detail-shot-1',
       untrustedUiWarning: observation.UNTRUSTED_UI_WARNING,
     })
+
+    // 4. Adaptive 1024px budget when include_ui_tree=true & detail is omitted!
+    nextDimensions = { width: 1024, height: 576 }
+    const uiTreeRes = await ctx.tools.execute({
+      name: 'avenlo_observe_screen',
+      callId: ToolCallId('obs-detail-ui-tree-1024'),
+      arguments: { target: 'Code', include_screenshot: true, include_ui_tree: true },
+      agent,
+      signal: new AbortController().signal,
+    })
+    expect(uiTreeRes.isError).toBe(false)
+    expect(observedMaxDims[4]).toBe(1024)
   })
 })

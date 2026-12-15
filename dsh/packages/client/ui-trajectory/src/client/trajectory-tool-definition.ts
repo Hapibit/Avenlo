@@ -8,8 +8,7 @@ import { PartialArguments } from '@deepseek-ai/dsh-util-values'
 import { trajectoryNode } from './trajectory-definition-common.ts'
 
 /* jscpd:ignore-start -- Target-owned Definitions intentionally keep their event
- * state machines independent; see ../../../../../.agents/notes/implemented/
- * architecture/2026-08-09-client-conversation-node-assembly.md. */
+ * state machines independent; see ../../../../../docs/subsystems/conversation.md. */
 const MAX_DEPTH = 256
 
 type ToolCallBlock = StartedToolCall | ToolResultNode

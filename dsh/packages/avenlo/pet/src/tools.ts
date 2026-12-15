@@ -97,7 +97,7 @@ export function registerPetTools(owner: Context, agent: Agent, store: PetStore, 
   ]
   const deferral = owner.get('avenloToolDeferral')
   for (const definition of definitions) {
-    if (deferral !== undefined) {
+    if (typeof deferral?.registerAgentTool === 'function') {
       owner.effect(() => deferral.registerAgentTool(agent, definition, {
         category: 'pet',
         keywords: ['桌宠', '宠物', '形象', '动作', '成长', 'pet', 'avatar', 'action', 'grow'],

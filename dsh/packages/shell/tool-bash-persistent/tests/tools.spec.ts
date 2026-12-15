@@ -355,37 +355,55 @@ describe('tool-bash-persistent', () => {
     const session = stub.sessions[0]!
 
     session.mode = 'idle-then-normal'
-    expect(text(await call(ctx, owner, 'silent then complete'))).toContain('hello from')
+    const idleThenNormal = text(await call(ctx, owner, 'silent then complete'))
+    expect(idleThenNormal).toContain('hel')
+    expect(idleThenNormal).toContain('om stub')
+    expect(idleThenNormal).toContain('<response clipped>')
 
     session.mode = 'incremental-fallback'
     session.scrollback = ''
-    expect(text(await call(ctx, owner, 'incremental fallback'))).toContain('increment')
+    const incrementalResult = text(await call(ctx, owner, 'incremental fallback'))
+    expect(incrementalResult).toContain('inc')
+    expect(incrementalResult).toContain('stub>')
+    expect(incrementalResult).toContain('<response clipped>')
 
     session.mode = 'prompt-only'
     const promptFallback = text(await call(ctx, owner, 'bad {'))
-    expect(promptFallback).toContain('bash: synt')
+    expect(promptFallback).toContain('bas')
+    expect(promptFallback).toContain('stub>')
+    expect(promptFallback).toContain('<response clipped>')
 
     session.mode = 'prompt-crlf'
     session.scrollback = ''
     const crlfPromptFallback = text(await call(ctx, owner, 'bad {'))
-    expect(crlfPromptFallback).toContain('bash: synt')
+    expect(crlfPromptFallback).toContain('bas')
+    expect(crlfPromptFallback).toContain('stub>')
+    expect(crlfPromptFallback).toContain('<response clipped>')
 
     session.mode = 'end-only'
     session.scrollback = ''
     const missingStart = text(await call(ctx, owner, 'recover marker'))
-    expect(missingStart).toContain('recovered')
+    expect(missingStart).toContain('rec')
+    expect(missingStart).toContain(' output')
     expect(missingStart).toContain('beginning of this command output was dropped')
     expect(missingStart).toContain('<response clipped>')
+    expect(missingStart).toContain('scrollback prefix truncated')
+    expect(missingStart).not.toContain('Select-String')
+    expect(missingStart).not.toContain('grep -n')
 
     session.mode = 'large'
-    expect(text(await call(ctx, owner, 'large'))).toContain('<response clipped>')
+    const largeResult = text(await call(ctx, owner, 'large'))
+    expect(largeResult).toContain('<response clipped>')
+    expect(largeResult).not.toContain('Select-String')
+    expect(largeResult).not.toContain('grep -n')
 
     session.mode = 'nonzero'
     expect(text(await call(ctx, owner, 'false'))).toBe('[Command finished with exit code 7]')
 
     session.mode = 'exit'
     const exited = text(await call(ctx, owner, 'exit'))
-    expect(exited).toContain('hello from')
+    expect(exited).toContain('hel')
+    expect(exited).toContain('om stub')
     expect(exited).toContain('[shell exited: code 9]')
     expect(exited).not.toContain('[Command finished with exit code 9]')
     expect(exited).toContain('next bash call starts from the workspace')
@@ -407,18 +425,68 @@ describe('tool-bash-persistent', () => {
     expect(stub.sessions[2]?.closed).toEqual(['external cleanup'])
   })
 
-  it('clips a split surrogate pair instead of leaving a lone half', async () => {
+  it('clips a split surrogate pair at both head and tail boundaries without leaving a lone half', async () => {
     const { ctx, owner, stub } = await setup({ backendType: 'stub', maxOutputChars: 10 })
     await call(ctx, owner, 'warm up')
     const session = stub.sessions[0]!
     session.mode = 'large'
-    // The tenth code unit is the emoji's high surrogate.
-    session.largeOutput = `${'x'.repeat(9)}😀tail`
+    // Head budget is 3 (splits the first 😀 at indices 2..3) and tail budget is 7
+    // (18 - 7 = 11 lands on the low surrogate of the second 😀 at indices 10..11).
+    session.largeOutput = 'xx😀middle😀zzzzzz'
 
     const rendered = text(await call(ctx, owner, 'emoji'))
 
-    expect(rendered.startsWith(`${'x'.repeat(9)}<response clipped>`)).toBe(true)
+    expect(rendered.startsWith('xx\n\n<response clipped>')).toBe(true)
+    expect(rendered).toContain('\n\nzzzzzz\n[Command finished with exit code 0]')
+    expect(rendered).toContain('Omitted 1 lines (10 chars); showing head 2 chars (30%) and tail 6 chars (70%).')
     expect(rendered).not.toContain('\uD83D')
+    expect(rendered).not.toContain('\uDE00')
+  })
+
+  it('retains head 30% and tail 70% with omission statistics to preserve trailing error stacks', async () => {
+    const { ctx, owner, stub } = await setup({ backendType: 'stub', maxOutputChars: 200 })
+    await call(ctx, owner, 'warm up')
+    const session = stub.sessions[0]!
+    session.mode = 'large'
+    const header = 'START_BANNER: initializing workspace pipeline\n'
+    const middleLines = Array.from({ length: 20 }, (_, i) => `step ${i + 1}: processing intermediate artifact item`).join('\n')
+    const stackTrace = [
+      'Error: FATAL_BUILD_FAILURE in module bundler',
+      '    at compileModule (src/compiler.ts:42:11)',
+      '    at runBuild (src/cli.ts:18:5)',
+    ].join('\n')
+    session.largeOutput = `${header}${middleLines}\n${stackTrace}`
+
+    const rendered = text(await call(ctx, owner, 'build'))
+
+    expect(rendered.startsWith(header)).toBe(true)
+    expect(rendered).toContain(stackTrace)
+    expect(rendered).toContain('<response clipped><NOTE>Omitted ')
+    expect(rendered).toContain('showing head 60 chars (30%) and tail 140 chars (70%).')
+    expect(rendered).not.toContain('Select-String')
+    expect(rendered).not.toContain('grep -n')
+  })
+
+  it('handles maybeTruncate edge cases, CRLF omission counts, and neutral scrollback notes', () => {
+    expect(ToolBashPersistent.maybeTruncate('abcdef', 0)).toBe('')
+    expect(ToolBashPersistent.maybeTruncate('abcdef', -4)).toBe('')
+    expect(ToolBashPersistent.maybeTruncate('', 10, true)).toBe(
+      '<response clipped><NOTE>The beginning of this command output was dropped by the terminal scrollback limit.</NOTE>',
+    )
+    const shortIncomplete = ToolBashPersistent.maybeTruncate('short', 10, true)
+    expect(shortIncomplete).toBe(
+      'short<response clipped><NOTE>The beginning of this command output was dropped by the terminal scrollback limit.</NOTE>',
+    )
+    expect(shortIncomplete).not.toContain('Select-String')
+    expect(shortIncomplete).not.toContain('grep -n')
+
+    const crlfOmitted = ToolBashPersistent.maybeTruncate('AAAa\r\nb\rcZZZZZZZ', 10)
+    expect(crlfOmitted).toContain('Omitted 3 lines (6 chars); showing head 3 chars (30%) and tail 7 chars (70%).')
+
+    // Exercise non-surrogate-pair boundaries at tailStart (10 -> head 3, tail 7):
+    expect(ToolBashPersistent.maybeTruncate('aaabbb\uE000zzzzzz', 10)).toContain('\n\n\uE000zzzzzz')
+    expect(ToolBashPersistent.maybeTruncate('aaabbbx\uDE00zzzzzz', 10)).toContain('\n\n\uDE00zzzzzz')
+    expect(ToolBashPersistent.maybeTruncate('aaabbb\uDE00\uDE00zzzzzz', 10)).toContain('\n\n\uDE00zzzzzz')
   })
 
   it('waits for status digits after a torn completion marker', async () => {

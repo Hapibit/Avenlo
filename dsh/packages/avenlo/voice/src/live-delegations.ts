@@ -11,6 +11,7 @@ type Entry = {
 /** Correlates inbox claims with replies, not with the latest question's wording. */
 export class LiveDelegations {
   private readonly entries = new Map<string, Entry>()
+  private readonly byMessageId = new Map<MessageId, Entry>()
   private readonly seenReplies = new Map<number, Set<number>>()
   private replyNumber = 0
 
@@ -18,18 +19,22 @@ export class LiveDelegations {
 
   create(liveId: string, messageId: MessageId): void {
     if (!this.entries.has(liveId)) {
-      this.entries.set(liveId, { liveId, messageId, replies: [], lastReply: 0 })
+      const entry: Entry = { liveId, messageId, replies: [], lastReply: 0 }
+      this.entries.set(liveId, entry)
+      this.byMessageId.set(messageId, entry)
     }
   }
 
   claim(messageId: MessageId, turn: number): void {
-    const entry = [...this.entries.values()].find(item => item.messageId === messageId)
+    const entry = this.byMessageId.get(messageId)
     if (entry && entry.turn === undefined) entry.turn = turn
   }
 
   discard(messageId: MessageId): void {
-    for (const entry of this.entries.values()) {
-      if (entry.messageId === messageId) this.entries.delete(entry.liveId)
+    const entry = this.byMessageId.get(messageId)
+    if (entry !== undefined) {
+      this.entries.delete(entry.liveId)
+      this.byMessageId.delete(messageId)
     }
   }
 
@@ -70,6 +75,9 @@ export class LiveDelegations {
       if (entry.turn !== turn) continue
       results.push({ liveId: entry.liveId, text: entry.replies.join('\n\n') })
       this.entries.delete(entry.liveId)
+      if (this.byMessageId.get(entry.messageId) === entry) {
+        this.byMessageId.delete(entry.messageId)
+      }
     }
     this.seenReplies.delete(turn)
     return results

@@ -453,13 +453,37 @@ function docxHeadingLevel(style: string | undefined): number | undefined {
   return undefined
 }
 
+function resolveDynamicMaxLine(
+  lines: readonly NumberedLine[],
+  maxLine?: number | ((firstLine: number) => number),
+): number | undefined {
+  if (maxLine === undefined) return undefined
+  if (typeof maxLine === 'number') return maxLine
+  const first = lines[0]?.lineNumber
+  return first === undefined ? undefined : maxLine(first)
+}
+
+function reachedMaxLine(
+  lines: readonly NumberedLine[],
+  maxLine?: number | ((firstLine: number) => number),
+): boolean {
+  const limit = resolveDynamicMaxLine(lines, maxLine)
+  if (limit === undefined || lines.length === 0) return false
+  return (lines[lines.length - 1]?.lineNumber ?? 0) >= limit
+}
+
 /**
  * Extract numbered paragraphs and table rows from a `.docx` archive with `Heading 1..6` path stacks and `<w:tbl>` first-row `tableHeader`.
  * @param bytes - Complete `.docx` archive bytes.
  * @param signal - Optional cancellation signal interrupting archive unzip and XML traversal.
+ * @param maxLine - Optional 1-based inclusive line cap (or callback derived from the first line) for fast early-exit slice reads.
  * @returns Ordered 1-based lines preserving exact document coordinates.
  */
-export async function extractDocxLines(bytes: Uint8Array, signal?: AbortSignal): Promise<NumberedLine[]> {
+export async function extractDocxLines(
+  bytes: Uint8Array,
+  signal?: AbortSignal,
+  maxLine?: number | ((firstLine: number) => number),
+): Promise<NumberedLine[]> {
   signal?.throwIfAborted()
   const archive = unzipOfficeXmlArchive(
     bytes,
@@ -491,8 +515,10 @@ export async function extractDocxLines(bytes: Uint8Array, signal?: AbortSignal):
       throw new Error(`Office XML 嵌套深度超出安全上限（上限 ${String(MAX_OFFICE_XML_DEPTH)} 层）`)
     }
     for (const node of nodes) {
+      if (reachedMaxLine(lines, maxLine)) return
       signal?.throwIfAborted()
       for (const [key, value] of Object.entries(node)) {
+        if (reachedMaxLine(lines, maxLine)) return
         if (key === ':@' || key === '#text') continue
         const local = localTagName(key)
         if (local === 'tbl' && isOrderedNodeArray(value)) {
@@ -513,6 +539,7 @@ export async function extractDocxLines(bytes: Uint8Array, signal?: AbortSignal):
               ...(isFirstTableRow ? { isTableHeaderRow: true } : {}),
               ...(inheritedHeader === undefined ? {} : { tableHeader: inheritedHeader }),
             })
+            if (reachedMaxLine(lines, maxLine)) return
           }
           processedParagraphs += 1
           if (processedParagraphs % YIELD_ROW_BATCH === 0) {
@@ -537,6 +564,7 @@ export async function extractDocxLines(bytes: Uint8Array, signal?: AbortSignal):
               ...(currentSection === undefined ? {} : { section: currentSection }),
               text: trimmed,
             })
+            if (reachedMaxLine(lines, maxLine)) return
           }
           processedParagraphs += 1
           if (processedParagraphs % YIELD_ROW_BATCH === 0) {
@@ -551,6 +579,7 @@ export async function extractDocxLines(bytes: Uint8Array, signal?: AbortSignal):
   }
 
   for (const partName of orderedParts) {
+    if (reachedMaxLine(lines, maxLine)) break
     signal?.throwIfAborted()
     const partBytes = archive[partName]
     if (partBytes === undefined) continue
@@ -619,6 +648,27 @@ function slideNotesPath(xml: string): string | undefined {
  * @param signal - Optional cancellation signal interrupting archive unzip and slide extraction.
  * @returns Ordered 1-based slide numbers and extracted plain text.
  */
+function collectPptxSlideParagraphs(nodes: readonly OrderedXmlNode[], paragraphs: string[]): void {
+  for (const node of nodes) {
+    for (const [key, value] of Object.entries(node)) {
+      if (key === ':@' || key === '#text') continue
+      const local = localTagName(key)
+      if ((local === 'p' || local === 'tr') && isOrderedNodeArray(value)) {
+        const paraText = local === 'tr' ? extractOfficeTableRow(value) : collectPlainXmlText(value, 't').trim()
+        if (paraText.length > 0) paragraphs.push(paraText)
+      } else if (isOrderedNodeArray(value)) {
+        collectPptxSlideParagraphs(value, paragraphs)
+      }
+    }
+  }
+}
+
+/**
+ * Extract ordered slide text (paragraphs, tables, and speaker notes) from a `.pptx` archive.
+ * @param bytes - Raw `.pptx` ZIP archive bytes.
+ * @param signal - Optional cancellation signal interrupting archive unzip and slide XML traversal.
+ * @returns Slides ordered by ascending 1-based `slideNumber` with extracted plain text.
+ */
 export async function extractPptxSlides(
   bytes: Uint8Array,
   signal?: AbortSignal,
@@ -645,21 +695,7 @@ export async function extractPptxSlides(
     signal?.throwIfAborted()
     const ast = parseOrderedXml(xml)
     const paragraphs: string[] = []
-    const walk = (nodes: readonly OrderedXmlNode[]): void => {
-      for (const node of nodes) {
-        for (const [key, value] of Object.entries(node)) {
-          if (key === ':@' || key === '#text') continue
-          const local = localTagName(key)
-          if ((local === 'p' || local === 'tr') && isOrderedNodeArray(value)) {
-            const paraText = local === 'tr' ? extractOfficeTableRow(value) : collectPlainXmlText(value, 't').trim()
-            if (paraText.length > 0) paragraphs.push(paraText)
-          } else if (isOrderedNodeArray(value)) {
-            walk(value)
-          }
-        }
-      }
-    }
-    walk(ast)
+    collectPptxSlideParagraphs(ast, paragraphs)
     const rels = archive[`ppt/slides/_rels/slide${slideNumber}.xml.rels`]
     const notesPath = rels === undefined ? undefined : slideNotesPath(strFromU8(rels))
     const notes = notesPath === undefined ? undefined : archive[notesPath]
@@ -801,9 +837,14 @@ function spreadsheetRowText(cells: ReadonlyMap<number, string>): string {
  * Extract worksheet rows with worksheet section names and per-sheet `tableHeader` metadata from an `.xlsx` archive.
  * @param bytes - Raw `.xlsx` ZIP archive bytes.
  * @param signal - Optional cancellation signal interrupting archive unzip, shared-strings parsing, and worksheet row traversal.
+ * @param options - Optional target worksheet name filter or early-stop line budget.
  * @returns Ordered numbered lines across all worksheets.
  */
-export async function extractXlsxLines(bytes: Uint8Array, signal?: AbortSignal): Promise<NumberedLine[]> {
+export async function extractXlsxLines(
+  bytes: Uint8Array,
+  signal?: AbortSignal,
+  options?: { readonly targetSheet?: string; readonly maxLine?: number | ((firstLine: number) => number) },
+): Promise<NumberedLine[]> {
   signal?.throwIfAborted()
   const archive = unzipOfficeXmlArchive(
     bytes,
@@ -918,6 +959,9 @@ export async function extractXlsxLines(bytes: Uint8Array, signal?: AbortSignal):
 
   const lines: NumberedLine[] = []
   for (const { sheetName, file } of orderedSheets) {
+    if (options?.targetSheet !== undefined && sheetName !== options.targetSheet) {
+      continue
+    }
     signal?.throwIfAborted()
     const sheetAst = parseOrderedXml(strFromU8(file.bytes))
     let fallbackRowNumber = 0
@@ -939,9 +983,11 @@ export async function extractXlsxLines(bytes: Uint8Array, signal?: AbortSignal):
 
     const walkSheet = async (nodes: readonly OrderedXmlNode[]): Promise<void> => {
       for (const node of nodes) {
+        if (reachedMaxLine(lines, options?.maxLine)) return
         signal?.throwIfAborted()
         const attrs = nodeAttributes(node)
         for (const [key, value] of Object.entries(node)) {
+          if (reachedMaxLine(lines, options?.maxLine)) return
           if (key === ':@' || key === '#text') continue
           const local = localTagName(key)
           if (local === 'row' && isOrderedNodeArray(value)) {
@@ -980,6 +1026,7 @@ export async function extractXlsxLines(bytes: Uint8Array, signal?: AbortSignal):
                   text: rowText,
                 })
               }
+              if (reachedMaxLine(lines, options?.maxLine)) return
             }
             processedRows += 1
             if (processedRows % YIELD_ROW_BATCH === 0) {
@@ -994,6 +1041,7 @@ export async function extractXlsxLines(bytes: Uint8Array, signal?: AbortSignal):
     }
 
     await walkSheet(sheetAst)
+    if (options?.targetSheet !== undefined || reachedMaxLine(lines, options?.maxLine)) break
     await yieldToEventLoop()
     signal?.throwIfAborted()
   }
@@ -1001,8 +1049,19 @@ export async function extractXlsxLines(bytes: Uint8Array, signal?: AbortSignal):
   return lines
 }
 
+function parsePptxSlideXml(slideXml: string, notesXml?: string): string {
+  const ast = parseOrderedXml(slideXml)
+  const paragraphs: string[] = []
+  collectPptxSlideParagraphs(ast, paragraphs)
+  if (notesXml !== undefined) {
+    const text = collectPlainXmlText(parseOrderedXml(notesXml), 't').trim()
+    if (text !== '') paragraphs.push(`备注：${text}`)
+  }
+  return paragraphs.join('\n')
+}
+
 /**
- * Read a single cited slide from PPTX bytes.
+ * Read a single cited slide from PPTX bytes without XML-parsing unrelated slides.
  * @param relativePath - Workspace-relative PPTX path used in diagnostics.
  * @param bytes - Raw PPTX archive bytes.
  * @param requestedPage - Optional 1-based slide number (defaults to the first slide).
@@ -1015,28 +1074,63 @@ export async function readPptxSlice(
   requestedPage?: number,
   signal?: AbortSignal,
 ): Promise<{ readonly format: 'pptx'; readonly page?: number; readonly content: string }> {
+  signal?.throwIfAborted()
+  if (requestedPage !== undefined) {
+    const slideName = `ppt/slides/slide${requestedPage}.xml`
+    const relsName = `ppt/slides/_rels/slide${requestedPage}.xml.rels`
+    const slideArchive = unzipOfficeXmlArchive(
+      bytes,
+      name => name === slideName || name === relsName,
+      MAX_ARCHIVE_INFLATED_BYTES,
+      signal,
+    )
+    const slideBytes = slideArchive[slideName]
+    if (slideBytes === undefined) {
+      throw new Error(`knowledge: PPTX 幻灯片页码不存在（请求第 ${requestedPage} 页）：${relativePath}`)
+    }
+    const relsBytes = slideArchive[relsName]
+    const notesPath = relsBytes === undefined ? undefined : slideNotesPath(strFromU8(relsBytes))
+    let notesXml: string | undefined
+    if (notesPath !== undefined) {
+      const notesArchive = unzipOfficeXmlArchive(
+        bytes,
+        name => name === notesPath,
+        MAX_ARCHIVE_INFLATED_BYTES,
+        signal,
+      )
+      const notesBytes = notesArchive[notesPath]
+      if (notesBytes !== undefined) {
+        notesXml = strFromU8(notesBytes)
+      }
+    }
+    return {
+      format: 'pptx',
+      page: requestedPage,
+      content: parsePptxSlideXml(strFromU8(slideBytes), notesXml),
+    }
+  }
   const slides = await extractPptxSlides(bytes, signal)
   if (slides.length === 0) {
     return { format: 'pptx', content: '' }
   }
-  const targetSlide = requestedPage ?? slides[0]?.slideNumber ?? 1
-  const found = slides.find(item => item.slideNumber === targetSlide)
-  if (found === undefined) {
-    throw new Error(`knowledge: PPTX 幻灯片页码不存在（请求第 ${targetSlide} 页）：${relativePath}`)
+  const first = slides[0]
+  if (first === undefined) {
+    return { format: 'pptx', content: '' }
   }
   return {
     format: 'pptx',
-    page: targetSlide,
-    content: found.text,
+    page: first.slideNumber,
+    content: first.text,
   }
 }
 
 /**
- * Extract XLSX worksheet lines optionally scoped to one named worksheet.
+ * Extract XLSX worksheet lines optionally scoped to one named worksheet and early-stop line bound.
  * @param relativePath - Workspace-relative XLSX path used in diagnostics.
  * @param bytes - Raw XLSX archive bytes.
  * @param rawSheet - Optional worksheet name filter.
  * @param signal - Optional cancellation signal.
+ * @param maxLine - Optional 1-based line cap for fast slice reads.
  * @returns Resolved lines and trimmed worksheet name (when filtered).
  */
 export async function extractScopedXlsxLines(
@@ -1044,21 +1138,26 @@ export async function extractScopedXlsxLines(
   bytes: Uint8Array,
   rawSheet?: string,
   signal?: AbortSignal,
+  maxLine?: number | ((firstLine: number) => number),
 ): Promise<{ readonly lines: readonly NumberedLine[]; readonly sheet?: string }> {
-  const lines = await extractXlsxLines(bytes, signal)
   const requestedSheet = rawSheet?.trim()
   if (requestedSheet === undefined) {
-    return { lines }
+    return { lines: await extractXlsxLines(bytes, signal, maxLine === undefined ? undefined : { maxLine }) }
   }
   if (requestedSheet.length === 0) {
     throw new Error(`knowledge: XLSX 工作表名不能为空：${relativePath}`)
   }
-  const scoped = lines.filter(line => line.section === requestedSheet)
-  if (scoped.length === 0) {
-    const available = [...new Set(lines.flatMap(line => line.section === undefined ? [] : [line.section]))]
-    throw new Error(`knowledge: XLSX 工作表不存在（请求 "${requestedSheet}"）：${relativePath}${available.length === 0 ? '' : `；可用工作表：${available.join('、')}`}`)
+  const lines = await extractXlsxLines(bytes, signal, {
+    targetSheet: requestedSheet,
+    ...(maxLine === undefined ? {} : { maxLine }),
+  })
+  if (lines.length === 0) {
+    const available = await extractXlsxSheetNames(bytes, signal)
+    if (!available.includes(requestedSheet)) {
+      throw new Error(`knowledge: XLSX 工作表不存在（请求 "${requestedSheet}"）：${relativePath}${available.length === 0 ? '' : `；可用工作表：${available.join('、')}`}`)
+    }
   }
-  return { lines: scoped, sheet: requestedSheet }
+  return { lines, sheet: requestedSheet }
 }
 
 /**

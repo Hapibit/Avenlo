@@ -25,6 +25,13 @@ import type { UploadWorkspaceFile } from './workspace-upload.ts'
 import type { RagflowActions } from './RagflowSettings.tsx'
 import type { PrefillKnowledgeDraft, RenderKnowledgeOriginal } from './KnowledgeCitations.tsx'
 
+declare module '@deepseek-ai/dsh-typert-protocol' {
+  interface RemoteErrorDetailsMap {
+    /** The active knowledge backend does not support standalone library management. */
+    'knowledge/libraries-unsupported': Record<string, never>
+  }
+}
+
 /** Mounted `remote.avenloKnowledge` namespace type. */
 export type KnowledgeRemoteNamespace = Context['remote']['avenloKnowledge']
 

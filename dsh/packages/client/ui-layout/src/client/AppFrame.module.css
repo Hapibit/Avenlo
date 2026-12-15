@@ -232,6 +232,26 @@
   -webkit-app-region: no-drag;
 }
 
+/* Compact mobile (<= 688px): hide the 56px rail column and left seam so the
+   main workspace occupies 100% viewport width; shell.leading sits flush at
+   top-left (12px) with zero macOS traffic-light offset. */
+.frame[data-mobile-rail-hidden] .centerCol {
+  border-left: none;
+}
+
+.frame[data-mobile-rail-hidden][data-sidebar-collapsed] .sidebarCol {
+  display: none;
+}
+
+.frame[data-mobile-rail-hidden][data-sidebar-collapsed] {
+  --dsh-frame-leading-clearance: 108px;
+}
+
+.frame[data-mobile-rail-hidden] .leadingSeat {
+  top: 8px;
+  left: 12px;
+}
+
 /* Drag handles are frame children (columns clip overflow): an 8px hit strip
    centered on the column border via inline left, above column content. No
    handle draws a visible pill: the details column was the only one that did,

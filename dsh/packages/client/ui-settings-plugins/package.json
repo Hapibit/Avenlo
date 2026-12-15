@@ -1,6 +1,6 @@
 {
   "name": "@deepseek-ai/dsh-client-ui-settings-plugins",
-  "description": "Built-in plugins settings section for the dsh web client: the Settings navigation entry and the tab chrome feature-owned tabs register into",
+  "description": "Compatibility entry for profiles that load the former Plugins settings section",
   "version": "0.2.1-rc.5",
   "publishConfig": {
     "access": "public"

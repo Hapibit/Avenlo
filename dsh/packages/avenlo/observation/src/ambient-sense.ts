@@ -197,6 +197,7 @@ export function computeLumaMadScore(previous: Uint8Array, next: Uint8Array): num
   if (previous.byteLength === 0 || previous.byteLength !== next.byteLength) {
     return 1
   }
+  if (previous === next) return 0
   let diffSum = 0
   for (let i = 0; i < previous.byteLength; i += 1) {
     const left = previous[i] ?? 0
@@ -864,7 +865,8 @@ export class AmbientSenseMonitor implements DesktopPulseService {
         return false
       }
 
-      const fullSample = thumbSample.pngBytes !== undefined
+      const hasInlinePng = thumbSample.pngBytes !== undefined && thumbSample.pngBytes.byteLength > 0
+      const fullSample = hasInlinePng
         ? thumbSample
         : await backend.sampleWatchThumbnail({ target: consented.target, includeFrame: true }, ctrl.signal)
       if (

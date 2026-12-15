@@ -66,6 +66,14 @@ At capacity, creation or cold resume rejects with `ACTIVATION_LIMIT_REACHED` (br
 
 In-process spawn accepts an independent `agentPreset`; fork and external backends reject this option. Without a selection, a local child joins the parent's current preset revision. An explicit id mounts the currently available revision, even when that id matches the parent's. Configure model choices through [`dsh-tool-subagent`](../tool-subagent/README.md#selecting-a-child-preset) and persona and tools in the [preset composition](../../preset/agent-preset-registry/README.md). Cold resume preserves persona and tool restrictions recorded in historical child descriptors.
 
+### Cost tiers, run guardrails, and bounded parent results
+
+Local child runs support three execution-cost tiers, runaway protection, and bounded settlement payloads:
+
+- **Cost tiers (`SUBAGENT_COST_TIERS`, [`src/cost-tier.ts`](src/cost-tier.ts))** — `'light'`, `'standard'`, and `'heavy'`. `resolveTierAgentOptions()` adapts child `agentOptions` from the parent's resolved route and optional `SubagentTierRoutes`: `light` downgrades reasoning effort to `'low'` and caps `maxTokens` at `DEFAULT_LIGHT_TIER_MAX_TOKENS` (`4,096`); `standard` caps `'high'` / `'xhigh'` / `'max'` effort down to `'medium'`; `heavy` preserves the parent's full route and effort. Switching routes without an explicit tier effort clears the parent's route-owned effort so provider defaults apply cleanly.
+- **Run guardrails (`SubagentRunGuard`, [`src/guardrails.ts`](src/guardrails.ts))** — `attachSubagentGuardrail()` bounds runaway local child loops via `maxSteps` (tier defaults `DEFAULT_MAX_STEPS_BY_TIER`: `light: 16`, `standard: 32`, `heavy: 64`) and `maxIdenticalToolRepeats` (default `6`, keyed by `canonicalToolCallKey()`). It listens on `agent/pre-step`, `session/event` (`tool/call`), and `tools/pre-execute`, halting runaway children cleanly without crashing the parent.
+- **Bounded parent result text (`DEFAULT_SUBAGENT_RESULT_MAX_CHARS`, [`src/parent-result.ts`](src/parent-result.ts))** — parent settlement notices pass child output through `boundSubagentResultBlocks()` / `boundSubagentResultText()` (default `16,000` chars), preserving a UTF-16 surrogate-safe head and tail around a `[... <omitted> chars omitted ...]` marker to protect the parent's context window and KV cache.
+
 ### Messaging, interrupting, and discovering
 
 Every exact live Agent can use `sendMessage()` with a direct continuable child; a resident continuable child can also use it with its direct parent. A working target receives the Agent message through Steer at its nearest step; an idle target starts a turn, and only a direct child can be cold-resumed. The parent can also interrupt a running descendant or list its children at any time. A browser continuation prompt independently selects Queue or Steer and may carry image parts: the Host admits and persists each image batch through the attachment store before the child inbox accepts the message, and refuses delivery when the child's declared model does not accept image input. Direct-child discovery reads the parent-owned `subagentCatalog` projection. `listChildren(parentSessionId, signal?)` owns a live-preferred Session observation and returns the catalog asynchronously without reading child logs. It forwards cancellation and releases the observation after materialization. Materialization preserves parent event order in O(D) time for D facts. External entries are leaves and require no child Session observation. Descendant discovery recursively reads local child catalogs in parent event order, observing each reachable Session once. It skips branches whose catalogs cannot be read and returns diagnostics for them; neither path loads or resumes a child Agent.
@@ -105,6 +113,9 @@ This section explains how the service is built and where the observable behavior
 | [`src/descriptor.ts`](src/descriptor.ts) | Versioned `subagent/descriptor` session-event vocabulary |
 | [`src/catalog.ts`](src/catalog.ts) | Parent-owned `subagent/catalog` event and chunked host projection |
 | [`src/child-agent.ts`](src/child-agent.ts) | Child composition, delegated policy, depth helpers |
+| [`src/cost-tier.ts`](src/cost-tier.ts) | `SUBAGENT_COST_TIERS` (`light`/`standard`/`heavy`), tier route mapping, effort & `maxTokens` capping |
+| [`src/guardrails.ts`](src/guardrails.ts) | `SubagentRunGuard`: per-tier `maxSteps` (`16`/`32`/`64`) and `maxIdenticalToolRepeats` (`6`) runaway stops |
+| [`src/parent-result.ts`](src/parent-result.ts) | `DEFAULT_SUBAGENT_RESULT_MAX_CHARS` (`16,000`) surrogate-safe head/tail bounding for parent notices |
 | [`src/list-children.ts`](src/list-children.ts) | Direct and recursive parent-catalog reads |
 | [`src/control.ts`](src/control.ts) | Browser control request validation and stable failure codes |
 | [`src/control-types.ts`](src/control-types.ts) | Client-safe catalog row, control requests, receipts, and failures |
@@ -149,8 +160,6 @@ Logs without that selection before the first own descriptor, including historica
 Read these pages when the package-level contract is not enough. They move from the shared seam to the backends, the model-facing tools, and the design decisions.
 
 - [Subagent subsystem](../../../docs/subsystems/subagent.md) — the service contract, provider contract, and terminal result semantics.
-- [historical Subagent capability seam](../../../.agents/notes/archived/feature/2026-06-21-subagent-capability-seam.md) — the design record for the delegation capability family.
-- [Continuable subagents](../../../.agents/notes/implemented/feature/2026-07-28-continuable-subagent-conversations.md) — durable children that accept follow-up turns.
 - [In-process spawn backend](../subagent-spawn-in-process/README.md) — the simplest provider to compose.
 - [Auto review](../../experimental/auto-review/README.md) — the current-session authorization mode inherited only by in-process DSH children.
 - [Out-of-process ACP backend](../subagent-acp/README.md) — children with their own runtime over the Agent Client Protocol.
@@ -166,7 +175,7 @@ Read these pages when the package-level contract is not enough. They move from t
 
 #### What the model sees
 
-Parent delivery emits a user-role status notice containing the child’s nonempty final text blocks, regardless of `send_message` availability or use. External notices also state that further messages are unsupported. Reasoning and other nontext blocks are excluded. Every parent notice includes available structured output as `Structured result: <JSON>` and the provider’s safe diagnostic as a separate text block. Empty closing text is reported as `It left no closing message.` Caller delivery emits no notice; SDK lifecycle notifications retain complete child output when cleanup succeeds.
+Parent delivery emits a user-role status notice containing the child’s nonempty final text blocks (bounded to `DEFAULT_SUBAGENT_RESULT_MAX_CHARS` = `16,000` chars via `boundSubagentResultBlocks()`), regardless of `send_message` availability or use. External notices also state that further messages are unsupported. Reasoning and other nontext blocks are excluded. Every parent notice includes available structured output as `Structured result: <JSON>` and the provider’s safe diagnostic as a separate text block. Empty closing text is reported as `It left no closing message.` Caller delivery emits no notice; SDK lifecycle notifications retain complete child output when cleanup succeeds.
 
 #### Token effect
 

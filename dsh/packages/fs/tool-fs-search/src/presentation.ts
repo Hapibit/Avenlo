@@ -80,6 +80,7 @@ type MetaFileMatches = { path: string; matches: MetaLineMatch[] }
 export function groupMatchesByFile(matches: GrepMatch[]): MetaFileMatches[] {
   const byFile = new Map<string, MetaLineMatch[]>()
   for (const match of matches) {
+    if (match.isContext === true) continue
     const entry: MetaLineMatch = { lineNumber: match.lineNumber, line: match.line }
     const group = byFile.get(match.path)
     if (group !== undefined) group.push(entry)

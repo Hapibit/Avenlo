@@ -25,6 +25,18 @@
   border: 0.5px solid var(--dsw-alias-border-l2);
   border-radius: var(--dsw-radius-lg);
   background: color-mix(in srgb, var(--dsw-alias-label-primary) 2.5%, var(--dsw-alias-bg-layer-1));
+  animation: inlineReveal 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes inlineReveal {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }
 
 .manualForm {
@@ -109,7 +121,7 @@
 }
 
 .records > .record[data-pinned="true"] {
-  box-shadow: inset 2px 0 0 var(--avenlo-hue-iris, var(--dsw-alias-state-business-primary));
+  box-shadow: inset 2px 0 0 var(--avenlo-hue-tangerine);
   padding-left: 14px;
 }
 
@@ -199,26 +211,27 @@
   align-items: center;
   padding: 0 7px;
   border-radius: var(--dsw-radius-xs);
-  background: color-mix(in srgb, var(--dsw-alias-label-primary) 5.5%, transparent);
-  color: var(--avenlo-ink-2, var(--dsw-alias-label-secondary));
   font-size: 11.5px;
   line-height: 19px;
-  font-weight: 550;
+}
+
+.metaKind,
+.pinnedChip {
+  background: color-mix(in srgb, var(--badge-hue, var(--dsw-alias-label-tertiary)) 11%, transparent);
+  color: color-mix(in srgb, var(--badge-hue, var(--dsw-alias-label-tertiary)) 60%, var(--dsw-alias-label-primary));
+  font-weight: 500;
 }
 
 .metaKind[data-category="user_fact"] {
-  background: color-mix(in srgb, var(--avenlo-hue-iris, var(--dsw-alias-state-business-primary)) 10%, transparent);
-  color: color-mix(in srgb, var(--avenlo-hue-iris, var(--dsw-alias-state-business-primary)) 82%, var(--dsw-alias-label-primary));
+  --badge-hue: var(--avenlo-hue-iris);
 }
 
 .metaKind[data-category="ai_background"] {
-  background: color-mix(in srgb, var(--avenlo-hue-violet, var(--dsw-alias-state-business-primary)) 11%, transparent);
-  color: color-mix(in srgb, var(--avenlo-hue-violet, var(--dsw-alias-state-business-primary)) 82%, var(--dsw-alias-label-primary));
+  --badge-hue: var(--avenlo-hue-violet);
 }
 
 .metaKind[data-category="shared_experience"] {
-  background: color-mix(in srgb, var(--avenlo-hue-coral, var(--dsw-alias-state-warn-primary)) 11%, transparent);
-  color: color-mix(in srgb, var(--avenlo-hue-coral, var(--dsw-alias-state-warn-primary)) 82%, var(--dsw-alias-label-primary));
+  --badge-hue: var(--avenlo-hue-coral);
 }
 
 .metaDomain {
@@ -234,31 +247,29 @@
   height: 5px;
   border-radius: 50%;
   corner-shape: round;
-  background: var(--avenlo-hue-iris, var(--dsw-alias-label-tertiary));
+  background: var(--dsw-alias-label-tertiary);
 }
 
 .metaDomain[data-domain="daily"]::before {
-  background: var(--avenlo-hue-amber, var(--dsw-alias-state-warn-primary));
+  background: var(--avenlo-hue-amber);
 }
 
 .metaDomain[data-domain="project"]::before {
-  background: var(--avenlo-hue-iris, var(--dsw-alias-state-business-primary));
+  background: var(--avenlo-hue-sky);
 }
 
 .metaDomain[data-domain="study"]::before {
-  background: var(--avenlo-hue-jade, var(--dsw-alias-state-success-primary));
+  background: var(--avenlo-hue-jade);
 }
 
 .pinnedChip {
+  --badge-hue: var(--avenlo-hue-tangerine);
   display: inline-flex;
   align-items: center;
   padding: 0 6px;
   border-radius: var(--dsw-radius-xs);
-  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 11%, transparent);
-  color: var(--dsw-alias-state-business-primary);
   font-size: 12px;
   line-height: 18px;
-  font-weight: 600;
 }
 
 .studyReviewRow {
@@ -445,22 +456,20 @@
 .manualCta {
   color: var(--dsw-alias-state-business-primary);
   border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 34%, transparent);
-  background: var(
-    --avenlo-gradient-primary-soft,
-    linear-gradient(135deg, rgba(79, 110, 247, 0.10) 0%, rgba(124, 92, 250, 0.11) 55%, rgba(220, 78, 152, 0.08) 100%)
-  );
-  box-shadow: 0 1px 2px rgba(67, 56, 202, 0.10);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 9%, transparent);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
   font-weight: 600;
+}
+
+:global(body[data-ds-dark-theme]) .manualCta {
+  color: var(--dsw-alias-link);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 42%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 16%, transparent);
 }
 
 @media (hover: hover) and (pointer: fine) {
   .manualCta:hover:not(:disabled) {
-    background: linear-gradient(
-      135deg,
-      color-mix(in srgb, var(--avenlo-hue-sky, var(--dsw-alias-state-business-primary)) 16%, transparent) 0%,
-      color-mix(in srgb, var(--avenlo-hue-iris, var(--dsw-alias-state-business-primary)) 18%, transparent) 55%,
-      color-mix(in srgb, var(--avenlo-hue-coral, var(--dsw-alias-state-business-primary)) 14%, transparent) 100%
-    );
+    background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 15%, transparent);
     border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 46%, transparent);
   }
 }
@@ -584,7 +593,7 @@
   border: 0.5px solid var(--companion-sheet-stroke, var(--dsw-alias-settings-card-stroke));
   border-radius: var(--dsw-radius-xl);
   background: var(--companion-sheet-bg, var(--dsw-alias-settings-card-fill));
-  box-shadow: var(--companion-sheet-shadow, none);
+  box-shadow: var(--companion-sheet-shadow, var(--avenlo-card-shadow));
 }
 
 .emptyState .emptyTitle {
@@ -838,11 +847,11 @@
 .pendingUpdatesCard {
   margin-bottom: 0;
   padding: 12px 16px;
-  border: 0.5px solid var(--companion-sheet-stroke, var(--dsw-alias-border-l2));
+  border: 0.5px solid var(--companion-sheet-stroke, var(--dsw-alias-settings-card-stroke));
   border-left: 3px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary) 78%, transparent);
   border-radius: var(--dsw-radius-lg);
   background: var(--companion-sheet-bg, var(--dsw-alias-settings-card-fill));
-  box-shadow: var(--companion-sheet-shadow, none);
+  box-shadow: var(--companion-sheet-shadow, var(--avenlo-card-shadow));
 }
 
 .pendingUpdatesHeader {
@@ -884,6 +893,7 @@
   display: flex;
   flex-direction: column;
   margin-top: 8px;
+  animation: inlineReveal 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .pendingDraftItem {
@@ -996,6 +1006,11 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .inlineManualWrap,
+  .pendingUpdatesList {
+    animation: none;
+  }
+
   .rowActions > button,
   .undoButton,
   .record,

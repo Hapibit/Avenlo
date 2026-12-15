@@ -70,16 +70,29 @@ export function GraphSelectionChip({ t, sessionId, selection, subscribeReconnect
   const total = state.selection.nodeCount + state.selection.edgeCount
   if (total === 0) return null
   const countText = counts(t, state)
-  const title = [t('selectionChipTitle'), state.graph.name, countText,
+  const singleNodeLabel = state.selection.nodeCount === 1
+    && state.selection.edgeCount === 0
+    ? state.selection.nodes[0]?.label.trim()
+    : undefined
+  const graphLabel = state.graph.name || t('selectionChipTitle')
+  const title = [t('selectionChipTitle'), graphLabel, singleNodeLabel ?? countText,
     state.graph.dirty ? t('selectionChipDirty') : undefined].filter(Boolean).join(' · ')
   return (
     <div className={css.chip} role="status" aria-live="polite" aria-label={title} title={title}>
       <span className={css.dot} aria-hidden="true" />
-      <span className={css.text}>
-        <span className={css.name}>{state.graph.name || t('selectionChipTitle')}</span>
-        <span className={css.counts}>{countText}</span>
-        {state.graph.dirty ? <span className={css.dirty} role="img" aria-label={t('selectionChipDirty')}>•</span> : null}
-      </span>
+      {singleNodeLabel !== undefined && singleNodeLabel.length > 0 ? (
+        <span className={css.text}>
+          <span className={css.srOnly}>{`${graphLabel} · `}</span>
+          <span className={css.name}>{singleNodeLabel}</span>
+          {state.graph.dirty ? <span className={css.dirty} role="img" aria-label={t('selectionChipDirty')}>•</span> : null}
+        </span>
+      ) : (
+        <span className={css.text}>
+          <span className={css.name}>{graphLabel}</span>
+          <span className={css.counts}>{countText}</span>
+          {state.graph.dirty ? <span className={css.dirty} role="img" aria-label={t('selectionChipDirty')}>•</span> : null}
+        </span>
+      )}
       <button
         type="button"
         className={css.clear}

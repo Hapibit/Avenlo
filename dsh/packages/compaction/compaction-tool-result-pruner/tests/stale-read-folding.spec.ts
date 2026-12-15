@@ -359,7 +359,7 @@ describe('ToolResultPruner.foldSupersededFileReads', () => {
     const firstEntry = result.pruned[0]
     if (firstEntry === undefined || seqAlphaOld === undefined) throw new Error('expected first pruned entry')
     const expectedAlphaNotice =
-      `[Stale file read of /repo/src/alpha.ts (${codePointLength(partialText)} chars) omitted — `
+      `[Stale file read of /repo/src/alpha.ts (lines 1-20, ${codePointLength(partialText)} chars) omitted — `
       + 'superseded by a newer covering read later in this conversation]'
     expect(isStaleReadOmissionNotice(expectedAlphaNotice)).toBe(true)
 
@@ -663,7 +663,7 @@ describe('ToolResultPruner.foldSupersededFileReads', () => {
     const replacement = session.snapshotEvents()[replacementSeq]
     if (replacement?.type !== 'tool/result') throw new Error('expected tool/result')
     const expectedNotice =
-      `[Stale file read of /repo/src/service.ts (${codePointLength(readText)} chars) omitted — `
+      `[Stale file read of /repo/src/service.ts (lines 1-30, ${codePointLength(readText)} chars) omitted — `
       + 'file was modified later in this conversation]'
     expect(isStaleReadOmissionNotice(expectedNotice)).toBe(true)
     expect(replacement.data.message.content).toEqual([{ type: 'text', text: expectedNotice }])
@@ -750,7 +750,7 @@ describe('ToolResultPruner.foldSupersededFileReads', () => {
     if (bothRepl?.type !== 'tool/result') throw new Error('expected tool/result')
     expect(bothRepl.data.message.content).toEqual([{
       type: 'text',
-      text: `[Stale file read of /repo/src/both.ts (${codePointLength(oldContent)} chars) omitted — superseded by a newer covering read later in this conversation]`,
+      text: `[Stale file read of /repo/src/both.ts (lines 1-20, ${codePointLength(oldContent)} chars) omitted — superseded by a newer covering read later in this conversation]`,
     }])
   })
 

@@ -2,7 +2,7 @@
 
 English | [中文](providers.zh.md)
 
-This guide assumes you started the Web UI through the [root README](../../../README.md#run). Model changes take effect on the next request without restarting the server.
+This guide assumes you started the Avenlo (`dsh`) Web UI through the [development guide](../../development.md#setup-tutorial). Model changes take effect on the next request without restarting the server.
 
 ## Configure DeepSeek
 
@@ -13,6 +13,10 @@ Open **Settings → Models**. The DeepSeek card exposes one API-key field; enter
 Keys are write-only. The page receives a redacted descriptor after saving, never the literal secret. The key is stored in `$DSH_HOME/.credentials.yaml`, while settings retain only its credential reference.
 
 With a key saved and the default endpoint, DeepSeek's models follow the list the DeepSeek API publishes. The list loads when the models are first needed, refreshes in the background about every ten minutes while they are in use, and falls back to the built-in models when it cannot load. Editing **Models** under **Customized settings** keeps your own list instead and stops following the published one; **Restore defaults** follows it again and reloads it. While the published list is in use, the card shows the built-in models, so a newly published model appears only in the model picker. The [API-key provider reference](../../../packages/llm/llm-deepseek-api-key/README.md) owns the listing, fallback, and gating rules.
+
+## Preconfigured Aliyun Bailian
+
+Avenlo's `dsh-web-app` bundle preconfigures the `aliyun-bailian` provider (`qwen-plus`, `qwen-flash`, and `qwen-vl-max` via DashScope's OpenAI-compatible endpoint). Set `DASHSCOPE_API_KEY` in the environment (or repository-root `.env`) or save its API key on the **Settings → Models** page to activate it immediately without adding a custom provider.
 
 ## Add a third-party provider
 
@@ -116,7 +120,7 @@ Both fields state a claim about your endpoint rather than checking it. A model t
 
 ### DeepSeek account models
 
-A signed-in DeepSeek account lists its models from the account service, so the Models page offers no model editor for it. Adjust a single model with `modelOverrides` in `$DSH_HOME/profiles/<profile>/cordis.patch.yml`; the fields match a DeepSeek `models` entry, and unset fields keep the listed values:
+DeepSeek account login (`deepseek-account` and `llm-deepseek-account`) is disabled by default (`disabled: true`) in Avenlo's shipped bundles; use API-key authentication instead. When explicitly re-enabled via a profile patch, a signed-in DeepSeek account lists its models from the account service, so the Models page offers no model editor for it. Adjust a single model with `modelOverrides` in `$DSH_HOME/profiles/<profile>/cordis.patch.yml`; the fields match a DeepSeek `models` entry, and unset fields keep the listed values:
 
 ```yaml
 - id: llm-deepseek-account

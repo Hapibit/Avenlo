@@ -77,12 +77,13 @@ export function NumberField({ label, value, min, max, step, onChange, disabled, 
  * @param props - 标签、当前字符串值、变更回调、禁用态、输入类型与可选最大长度。
  * @returns 垂直布局的文本输入字段组件。
  */
-export function TextField({ label, value, onChange, disabled, type = 'text', maxLength }: {
+export function TextField({ label, value, onChange, disabled, type = 'text', placeholder, maxLength }: {
   label: string
   value: string
   onChange: (value: string) => void
   disabled: boolean
   type?: string | undefined
+  placeholder?: string | undefined
   maxLength?: number | undefined
 }): React.JSX.Element {
   const numeric = type === 'date' || type === 'datetime-local'
@@ -91,6 +92,7 @@ export function TextField({ label, value, onChange, disabled, type = 'text', max
       <Input
         className={numeric ? `${homeCss.homeInput ?? ''} ${homeCss.numberInput ?? ''}` : (homeCss.homeInput ?? '')}
         type={type}
+        placeholder={placeholder}
         aria-label={label}
         value={value}
         disabled={disabled}

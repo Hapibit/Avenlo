@@ -10,9 +10,10 @@ interface IndicatorRect {
   readonly width: number
   readonly height: number
   readonly animated: boolean
+  readonly stretching: boolean
 }
 
-const ZERO_RECT: IndicatorRect = { left: 0, top: 0, width: 0, height: 0, animated: false }
+const ZERO_RECT: IndicatorRect = { left: 0, top: 0, width: 0, height: 0, animated: false, stretching: false }
 
 function useSlidingRect(
   containerRef: RefObject<HTMLElement | null>,
@@ -21,6 +22,14 @@ function useSlidingRect(
 ): IndicatorRect {
   const [rect, setRect] = useState<IndicatorRect>(ZERO_RECT)
   const measuredOnceRef = useRef(false)
+  const stretchTimerRef = useRef<number | null>(null)
+
+  useEffect(() => () => {
+    if (stretchTimerRef.current !== null) {
+      window.clearTimeout(stretchTimerRef.current)
+      stretchTimerRef.current = null
+    }
+  }, [])
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: dependencyKey triggers layout re-measurement on active item change.
   useLayoutEffect(() => {
@@ -49,12 +58,21 @@ function useSlidingRect(
         ) {
           return prev
         }
+        const horizontalTravel = shouldAnimate && Math.abs(prev.left - nextLeft) > 4
+        if (horizontalTravel) {
+          if (stretchTimerRef.current !== null) window.clearTimeout(stretchTimerRef.current)
+          stretchTimerRef.current = window.setTimeout(() => {
+            stretchTimerRef.current = null
+            setRect(current => (current.stretching ? { ...current, stretching: false } : current))
+          }, 180)
+        }
         return {
           left: nextLeft,
           top: nextTop,
           width: nextWidth,
           height: nextHeight,
           animated: shouldAnimate,
+          stretching: horizontalTravel,
         }
       })
     }
@@ -85,6 +103,7 @@ function useSlidingRect(
           && prev.width === nextWidth
           && prev.height === nextHeight
           && !prev.animated
+          && !prev.stretching
         ) {
           return prev
         }
@@ -94,6 +113,7 @@ function useSlidingRect(
           width: nextWidth,
           height: nextHeight,
           animated: false,
+          stretching: false,
         }
       })
     }
@@ -109,14 +129,21 @@ function useSlidingRect(
  * @param props - Visible heading, optional header content and card body.
  * @returns A named section with the original Card structure.
  */
-export function HomeCard({ title, extra, children, className }: {
+export function HomeCard({ title, subtitle, extra, children, className }: {
   title: string
+  subtitle?: ReactNode
   extra?: ReactNode
   children: ReactNode
   className?: string
 }) {
   return <section className={[css.homeCard, className ?? ''].join(' ')} aria-label={title}>
-    <div className={css.homeCardHeader}><h2>{title}</h2>{extra && <span className={css.homeCardExtra}>{extra}</span>}</div>
+    <div className={css.homeCardHeader}>
+      <div className={css.homeCardTitleGroup}>
+        <h2>{title}</h2>
+        {subtitle !== undefined && subtitle !== null && <p className={css.homeCardSubtitle}>{subtitle}</p>}
+      </div>
+      {extra && <span className={css.homeCardExtra}>{extra}</span>}
+    </div>
     {children}
   </section>
 }
@@ -157,6 +184,7 @@ export function HomeChoices<Value extends string | number>({ label, hint, value,
         className={css.choiceIndicator}
         data-choice-indicator=""
         data-animated={indicator.animated ? 'true' : 'false'}
+        data-stretching={indicator.stretching ? 'true' : undefined}
         aria-hidden="true"
         style={{
           transform: `translate3d(${indicator.left}px, ${indicator.top}px, 0)`,
@@ -183,7 +211,7 @@ export function HomeChoices<Value extends string | number>({ label, hint, value,
 export function HomeTabs<Value extends string>({ label, value, items, onChange, className }: {
   label: string
   value: Value
-  items: readonly { value: Value; label: string; id: string; panelId: string }[]
+  items: readonly { value: Value; label: string; id: string; panelId: string; dirty?: boolean | undefined }[]
   onChange: (value: Value) => void
   className?: string | undefined
 }) {
@@ -204,6 +232,7 @@ export function HomeTabs<Value extends string>({ label, value, items, onChange, 
       className={css.tabIndicator}
       data-tab-indicator=""
       data-animated={indicator.animated ? 'true' : 'false'}
+      data-stretching={indicator.stretching ? 'true' : undefined}
       aria-hidden="true"
       style={{
         transform: `translate3d(${indicator.left}px, ${indicator.top}px, 0)`,
@@ -214,8 +243,10 @@ export function HomeTabs<Value extends string>({ label, value, items, onChange, 
     />
     {items.map((item, index) => <button
       key={item.value} type="button" role="tab" id={item.id} aria-controls={item.panelId} aria-selected={value === item.value}
+      data-dirty={item.dirty === true ? 'true' : undefined}
       tabIndex={value === item.value ? 0 : -1} onClick={() => { onChange(item.value) }} onKeyDown={(event) => { keyDown(event, index) }}>
       {item.label}
+      {item.dirty === true && <span className={css.tabDirtyDot} data-tab-dirty="true" aria-hidden="true" />}
     </button>)}
   </div>
 }

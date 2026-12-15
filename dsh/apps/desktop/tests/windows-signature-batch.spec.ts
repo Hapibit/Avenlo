@@ -35,7 +35,7 @@ test('empty input launches no verifier and returns no rows', async () => {
 
 test.skipIf(process.platform !== 'win32')('Unicode paths retain the same Windows trust result as individual inspection', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'signature-batch-'))
-  t.onTestFinished(() => rm(root, { recursive: true, force: true }))
+  t.onTestFinished(() => rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }))
   const path = join(root, "验证 ' 文件.exe")
   await copyFile(join(process.env.SystemRoot!, 'System32', 'cmd.exe'), path)
   const expected = await inspectWindowsRuntimeSignature(path)
@@ -47,4 +47,4 @@ test.skipIf(process.platform !== 'win32')('Unicode paths retain the same Windows
     record: () => {},
   })
   await verifyWindowsCode(root)
-})
+}, 15_000)

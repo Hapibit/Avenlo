@@ -29,7 +29,7 @@ Mount this package to get automatic conversation condensation in a composition t
 
 ### What you get
 
-With the default settings you get four behaviors: automatic condensation as the conversation grows toward the model's context limit; recovery after a confirmed context-overflow error, where the conversation condenses and the request retries; on-demand condensation through the `/compact` command; and — when the pruner is mounted — trimming of oversized tool outputs before condensation.
+With the default settings you get five behaviors: 0-LLM progressive observation masking (`deduplicateRepeatedToolResults`, `foldSupersededFileReads`, and `pruneAgedToolResults`) below the hard compaction threshold when the pruner is mounted; automatic condensation as the conversation grows toward the model's context limit (with optional non-blocking background pre-compaction via `preCompactRatio` and opt-in AgentFold proactive subtask folding via `proactiveFold`); recovery after a confirmed context-overflow error, where the conversation condenses and the request retries; on-demand condensation through `/compact` or explicit subtask folding via `foldCompletedSubtask()`; and full oversized tool-result trimming before condensation.
 
 ### Smallest working composition
 
@@ -72,7 +72,10 @@ All settings are optional. With context window `W`, effective request output cap
 | `maxTokens` | `headroomTokens` (`65536`) | Positive summary output cap, including any provider-counted reasoning tokens. Explicit per-model caps override explicit global caps; otherwise the cap follows the resolved headroom. |
 | `compactionRetries` | `1` | Extra condensation attempts after the first when pressure remains above threshold. |
 | `maxOverflowRetries` | `1` | Maximum retries after a confirmed context-window overflow; `0` disables recovery only. |
-| `modelPolicies` | `[]` | Exact `{ provider, model, ...partialPolicy }` overrides for individual model routes. |
+| `progressiveMaskRatio` | `0.55` (`0.14` in shipped Web presets) | Pre-threshold window fraction for 0-LLM progressive masking (`deduplicateRepeatedToolResults`, `foldSupersededFileReads`, `pruneAgedToolResults`) when `toolResultPruner` is mounted; must be below `thresholdRatio`. Set `0` or `false` to disable. |
+| `preCompactRatio` | — (`0.72` in shipped Web presets) | Fraction of `thresholdTokens` in `(0, 1)` where non-blocking background pre-compaction launches into `PreCompactionCache`; set `false` or omit to disable. |
+| `proactiveFold` | disabled (`enabled: false`) | Opt-in AgentFold subtask-granularity folding object: `{ enabled?: false, triggerRatio?: 0.55, minSpanTokens?: 1500, minToolCalls?: 2, retainRecentSubtasks?: 1 }`. |
+| `modelPolicies` | `[]` | Exact `{ provider, model, ...partialPolicy }` overrides for individual model routes (including `progressiveMaskRatio` and `preCompactRatio`). |
 | `auto` | `true` | Enable automatic condensation and overflow recovery; set `false` for manual-only operation. |
 
 Misconfiguration fails fast: unknown settings, duplicate per-model overrides, invalid token counts, both retention forms together, or a retention ratio at least as large as the threshold ratio reject the plugin at load. When the model is first used, `W − O − B` must be positive and the resolved retained budget must be below the trigger. Zero headroom requires an explicit positive `maxTokens`, globally or in that model policy. Small-window deployments must configure headroom that fits their capacity; lower `thresholdRatio` to compact earlier.
@@ -85,9 +88,13 @@ The oldest balanced span is replaced by one summary message and the recent tail 
 
 With `dsh-command-compact` mounted, type `/compact` in a chat UI to condense immediately, even below the pressure threshold. The command reports how many history items were condensed and the estimated tokens saved. While the agent is mid-turn or condensation is already running, `/compact` reports that condensation is unavailable; prompts you send while it runs are accepted and start after it finishes.
 
-### Trimming oversized tool outputs
+### Progressive masking, background pre-compaction, and AgentFold
 
-Mount `dsh-compaction-tool-result-pruner` before this package to trim oversized tool results as part of condensation. Trimming makes no model call and can remove the need to summarize at all: when the trimmed conversation fits within the threshold, condensation skips the summary. Trimming only runs after a condensation trigger qualifies — a below-pressure conversation is never touched.
+Mount `dsh-compaction-tool-result-pruner` before this package to reclaim context without extra model calls:
+
+- **0-LLM progressive masking (`progressiveMaskRatio`)**: Below the hard `thresholdTokens` trigger, once token usage reaches `progressiveMaskTokens` (default `0.55` of the window; shipped Web presets set `0.14` per model policy), `compactIfNeeded` runs `deduplicateRepeatedToolResults` → `foldSupersededFileReads` → `pruneAgedToolResults` in order, remeasuring after each pass. Full `pruneSession` still runs before proactive folding, full threshold compaction, and context-overflow recovery; when pruning drops usage below `thresholdTokens`, summarization is skipped.
+- **Background pre-compaction (`preCompactRatio` / `PreCompactionCache`)**: When `preCompactRatio` is configured (for example `0.72` in shipped Web presets) and usage crosses `floor(thresholdTokens × preCompactRatio)` below `thresholdTokens`, a detached background summarization starts without stalling the active turn. `PreCompactionCache` (`src/precompact.ts`, default idle TTL 300 s with `.unref()` timers) keys each entry by `(start, end, replaceGeneration, targetKey, rangeDigest, toolsDigest)`, reuses a matching ready or in-flight summary when compaction fires, and deterministically aborts/invalidates on surface replacements, route or tool-catalog changes, session/agent disposal, or plugin teardown.
+- **AgentFold subtask folding (`proactiveFold` / `foldCompletedSubtask`)**: Partitioning non-system history into tool-pair-balanced user subtask spans (`src/agent-fold.ts`) enables either **granular** condensation of one heavy completed subtask or **deep** consolidation of prior checkpoints and completed subtasks while keeping `retainRecentSubtasks` verbatim. Enable automatically via `proactiveFold: { enabled: true, ... }` (which runs 0-LLM dedup/stale-read-fold/prune before any auxiliary LLM call) or invoke directly via `foldCompletedSubtask(agent, signal, options)` both mid-turn and on an idle session.
 
 -----
 
@@ -132,10 +139,12 @@ The transaction validates the surface span and the durable lock, appends `compac
 
 | File | Role |
 |---|---|
-| [`src/index.ts`](src/index.ts) | Plugin entry: `BasicCompactionEngine`, automatic listeners, entry-point dispatch |
+| [`src/index.ts`](src/index.ts) | Plugin entry: `BasicCompactionEngine`, automatic listeners, progressive masking, `foldCompletedSubtask`, entry-point dispatch |
+| [`src/agent-fold.ts`](src/agent-fold.ts) | AgentFold subtask span detection (`detectSubtaskSpans`) and granular/deep fold selection (`selectProactiveFoldRange`) |
+| [`src/precompact.ts`](src/precompact.ts) | Dual-watermark background `PreCompactionCache` and deterministic span/tools keying (`PreCompactionKey`) |
 | [`src/region.ts`](src/region.ts) | Retention selection and the shared bracket-first compaction transaction |
-| [`src/summarizer.ts`](src/summarizer.ts) | Default `ctx.llm.stream()` summarization, checkpoint framing, safe-summary projection |
-| [`src/config.ts`](src/config.ts) | Load-time validation and routed-model policy resolution |
+| [`src/summarizer.ts`](src/summarizer.ts) | Default `ctx.llm.stream()` summarization, structured anchor extraction, checkpoint framing, safe-summary projection |
+| [`src/config.ts`](src/config.ts) | Load-time validation (`progressiveMaskRatio`, `preCompactRatio`, `proactiveFold`) and routed-model policy resolution |
 | [`src/types.ts`](src/types.ts) | `BasicCompactionConfig` and resolved policy vocabulary |
 
 </details>

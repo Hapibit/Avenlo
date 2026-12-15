@@ -29,6 +29,10 @@
   font-size: 12px;
   line-height: 18px;
 }
+
+:global(body[data-ds-dark-theme]) .settingDescription {
+  color: var(--dsw-alias-label-secondary);
+}
 .button {
   display: inline-flex;
   align-items: center;
@@ -215,4 +219,22 @@ p.hint { margin: 6px 0; }
 .search::-webkit-search-cancel-button { -webkit-appearance: none; }
 .clearSearch { box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; flex: none; width: 16px; height: 16px; padding: 0; border: 0.5px solid var(--dsw-alias-label-tertiary); border-radius: 50%; corner-shape: round; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; }
 .clearSearch:hover { background: var(--dsw-alias-interactive-bg-hover); }
+@media (max-width: 688px) {
+  .setting {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding: 14px 0;
+  }
+
+  .settingText {
+    padding-right: 0;
+  }
+
+  .button {
+    align-self: flex-start;
+    min-height: 40px;
+  }
+}
+
 .clearSearch:focus-visible { outline: 1px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
